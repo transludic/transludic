@@ -789,10 +789,30 @@ fn create_directory(name: Option<&str>, what: &str) -> bool {
     }
 }
 
+/// What RemoveDirectory refuses before touching the directory: a name with a wildcard ('?' or
+/// '*') is ERROR_INVALID_NAME; the current directory is ERROR_SHARING_VIOLATION, as the
+/// process keeps a handle to it that doesn't share delete access (directory.c
+/// test_RemoveDirectoryA/W 461-484, 510-532).
+// Wine: dlls/kernelbase/file.c RemoveDirectoryW (NtOpenFile with DELETE: a wildcard name is
+// STATUS_OBJECT_NAME_INVALID; the PEB's CurrentDirectory.Handle makes it
+// STATUS_SHARING_VIOLATION)
+fn remove_dir_refusal(name: &str) -> Option<u32> {
+    if name.contains(['?', '*']) {
+        return Some(123); // ERROR_INVALID_NAME
+    }
+    let target = resolve_real(name);
+    let cwd = resolve_real(&super::cwd::current_dir_win());
+    (target == cwd).then_some(32) // ERROR_SHARING_VIOLATION
+}
+
 // Wine: dlls/kernelbase/file.c RemoveDirectoryA
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
+    if let Some(code) = remove_dir_refusal(&name) {
+        set_last_error(code);
+        return false;
+    }
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
@@ -806,6 +826,10 @@ pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
+    if let Some(code) = remove_dir_refusal(&name) {
+        set_last_error(code);
+        return false;
+    }
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
