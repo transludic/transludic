@@ -14,7 +14,7 @@
 //!   call notices the "DataObject" format is gone and releases the source then.
 //! - No marshalled data object ("Wine Marshalled DataObject"): the snapshot reaches the source
 //!   directly, as Wine's in-process unmarshal does.
-//! - The snapshot's EnumFormatEtc and GetDataHere are refused (E_NOTIMPL) for now.
+//! - The snapshot's GetDataHere is refused (E_NOTIMPL) for now.
 
 #![allow(non_snake_case)]
 
@@ -81,6 +81,7 @@ const PRIV_ENTRY: u32 = 32;
 
 const IID_IUNKNOWN: [u8; 16] = guid(0x0000_0000);
 const IID_IDATAOBJECT: [u8; 16] = guid(0x0000_010e);
+const IID_IENUMFORMATETC: [u8; 16] = guid(0x0000_0103);
 
 /// An OLE GUID {d1-0000-0000-C000-000000000046} as stored.
 const fn guid(d1: u32) -> [u8; 16] {
@@ -140,6 +141,23 @@ struct Clip {
     generation: u32,
     latest: Option<(u32, u32)>,
     snapshots: crate::fxhash::FxHashMap<u32, Snapshot>,
+    /// The snapshots' IEnumFORMATETCs.
+    enums: crate::fxhash::FxHashMap<u32, FormatEnum>,
+}
+
+/// A clipboard format as EnumFormatEtc lists it: its FORMATETC (ptd unused) and its target
+/// device's bytes (a DVTARGETDEVICE, its size first), if it has one.
+#[derive(Clone, Debug, PartialEq)]
+struct Listed {
+    fmt: FormatEtc,
+    td: Option<Vec<u8>>,
+}
+
+/// An IEnumFORMATETC over a copy of the formats taken when it was made (Wine: enum_fmtetc).
+struct FormatEnum {
+    refs: u32,
+    pos: u32,
+    formats: std::sync::Arc<Vec<Listed>>,
 }
 
 static CLIP: std::sync::Mutex<Option<Clip>> = std::sync::Mutex::new(None);
@@ -636,6 +654,100 @@ fn get_data_from_clipboard(ctx: &mut Context, fmt: FormatEtc, med: u32) -> u32 {
     S_OK
 }
 
+/// The open clipboard's formats for EnumFormatEtc: the "Ole Private Data" entries when the
+/// clipboard has them (target devices from the offsets they store), else each of its formats
+/// (EnumClipboardFormats) with the media tymed_of_nonole_cf gives it.
+// Wine: dlls/ole32/clipboard.c get_priv_data (Wine copies the header's size without checking
+// it; here entries and target devices past the block are left out)
+fn clipboard_formats(ctx: &mut Context) -> Vec<Listed> {
+    let h = user32::GetClipboardData(ctx, cf_ole_private_data());
+    let p = if h != 0 {
+        kernel32::GlobalLock(ctx, h)
+    } else {
+        0
+    };
+    if p != 0 {
+        let size = kernel32::GlobalSize(ctx, h).min(rd32(ctx, p.wrapping_add(4)).unwrap_or(0));
+        let count = rd32(ctx, p.wrapping_add(12)).unwrap_or(0);
+        let fits = size
+            .saturating_sub(PRIV_HEADER)
+            .checked_div(PRIV_ENTRY)
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count.min(fits) {
+            let at = p.wrapping_add(PRIV_HEADER.wrapping_add(PRIV_ENTRY.wrapping_mul(i)));
+            let Some(mut fmt) = FormatEtc::read(ctx, at) else {
+                break;
+            };
+            let off = std::mem::take(&mut fmt.ptd);
+            let td = (off != 0)
+                .then(|| {
+                    let len = rd32(ctx, p.wrapping_add(off))?;
+                    (off.checked_add(len)? <= size)
+                        .then(|| {
+                            crate::guest::bytes(&ctx.memory, p.wrapping_add(off), len as usize)
+                        })
+                        .flatten()
+                        .map(<[u8]>::to_vec)
+                })
+                .flatten();
+            out.push(Listed { fmt, td });
+        }
+        kernel32::GlobalUnlock(ctx, h);
+        return out;
+    }
+    let mut out = Vec::new();
+    let mut cf = 0;
+    while (out.len() as u32) < MAX_FORMATS {
+        cf = user32::EnumClipboardFormats(ctx, cf);
+        if cf == 0 {
+            break;
+        }
+        out.push(Listed {
+            fmt: FormatEtc {
+                cf,
+                ptd: 0,
+                aspect: DVASPECT_CONTENT,
+                lindex: u32::MAX,
+                tymed: tymed_of_nonole_cf(cf),
+            },
+            td: None,
+        });
+    }
+    out
+}
+
+/// A new IEnumFORMATETC over `formats`, at `pos`, written to `out`.
+// Wine: dlls/ole32/clipboard.c enum_fmtetc_construct
+fn new_format_enum(
+    ctx: &mut Context,
+    formats: std::sync::Arc<Vec<Listed>>,
+    pos: u32,
+    out: u32,
+) -> u32 {
+    let e = match com::try_new_object(
+        ctx,
+        DLL,
+        unsafe { &mut *std::ptr::addr_of_mut!(IEnumFORMATETC::VTABLE) },
+        IEnumFORMATETC::EXPORTS,
+    ) {
+        Ok(e) => e,
+        Err(hr) => return hr,
+    };
+    clip(|c| {
+        c.enums.insert(
+            e,
+            FormatEnum {
+                refs: 1,
+                pos,
+                formats,
+            },
+        )
+    });
+    put32(ctx, out, e);
+    S_OK
+}
+
 pub mod IDataObject {
     use super::*;
 
@@ -823,20 +935,32 @@ pub mod IDataObject {
         E_NOTIMPL
     }
 
+    // Wine: dlls/ole32/clipboard.c snapshot_EnumFormatEtc (the out pointer NULL first; only
+    // DATADIR_GET, else E_NOTIMPL; the clipboard opened around get_priv_data). A NULL out
+    // pointer is E_INVALIDARG here (Wine writes through it).
     #[win32_derive::dllexport]
     pub fn EnumFormatEtc(
         ctx: &mut Context,
         _this: u32,
-        _dwDirection: u32,
+        dwDirection: u32,
         ppenumFormatEtc: u32,
     ) -> u32 {
-        crate::faked::faked!(
-            kind: "refused",
-            "ole32",
-            "OleGetClipboard's IDataObject::EnumFormatEtc: not implemented yet (E_NOTIMPL; Wine enumerates Ole Private Data or the clipboard's formats)"
-        );
+        if ppenumFormatEtc == 0 {
+            return E_INVALIDARG;
+        }
         put32(ctx, ppenumFormatEtc, 0);
-        E_NOTIMPL
+        if dwDirection != DATADIR_GET {
+            return E_NOTIMPL;
+        }
+        if !open(ctx) {
+            return CLIPBRD_E_CANT_OPEN;
+        }
+        let formats = std::sync::Arc::new(clipboard_formats(ctx));
+        let mut hr = new_format_enum(ctx, formats, 0, ppenumFormatEtc);
+        if !user32::CloseClipboard(ctx) {
+            hr = CLIPBRD_E_CANT_CLOSE;
+        }
+        hr
     }
 
     // Wine: dlls/ole32/clipboard.c snapshot_DAdvise (E_NOTIMPL)
@@ -865,6 +989,183 @@ pub mod IDataObject {
     }
 }
 
+/// The IEnumFORMATETC of OleGetClipboard's IDataObject::EnumFormatEtc.
+pub mod IEnumFORMATETC {
+    use super::*;
+
+    com_methods!(
+        "IEnumFORMATETC",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "Next",
+            "Skip",
+            "Reset",
+            "Clone"
+        ]
+    );
+
+    pub static mut VTABLE: u32 = 0;
+
+    /// The enumerator's formats and position.
+    fn state(this: u32) -> Option<(std::sync::Arc<Vec<Listed>>, u32)> {
+        clip(|c| c.enums.get(&this).map(|e| (e.formats.clone(), e.pos)))
+    }
+
+    fn set_pos(this: u32, pos: u32) {
+        clip(|c| {
+            if let Some(e) = c.enums.get_mut(&this) {
+                e.pos = pos;
+            }
+        })
+    }
+
+    // Wine: dlls/ole32/clipboard.c OLEClipbrd_IEnumFORMATETC_QueryInterface (the out pointer
+    // NULL first; IUnknown and IEnumFORMATETC). A NULL out pointer is E_INVALIDARG here.
+    #[win32_derive::dllexport]
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        if ppv == 0 {
+            return E_INVALIDARG;
+        }
+        put32(ctx, ppv, 0);
+        let iid =
+            crate::guest::bytes(&ctx.memory, riid, 16).and_then(|b| <[u8; 16]>::try_from(b).ok());
+        match iid {
+            Some(i) if i == IID_IUNKNOWN || i == IID_IENUMFORMATETC => {
+                AddRef(ctx, this);
+                put32(ctx, ppv, this);
+                S_OK
+            }
+            _ => E_NOINTERFACE,
+        }
+    }
+
+    // Wine: dlls/ole32/clipboard.c OLEClipbrd_IEnumFORMATETC_AddRef
+    #[win32_derive::dllexport]
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        clip(|c| {
+            c.enums.get_mut(&this).map_or(0, |e| {
+                e.refs = e.refs.saturating_add(1);
+                e.refs
+            })
+        })
+    }
+
+    // Wine: dlls/ole32/clipboard.c OLEClipbrd_IEnumFORMATETC_Release (the last one frees it)
+    #[win32_derive::dllexport]
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let (refs, gone) = clip(|c| {
+            let Some(e) = c.enums.get_mut(&this) else {
+                return (0, false);
+            };
+            e.refs = e.refs.saturating_sub(1);
+            if e.refs > 0 {
+                return (e.refs, false);
+            }
+            c.enums.remove(&this);
+            (0, true)
+        });
+        if gone {
+            free(ctx, this);
+        }
+        refs
+    }
+
+    // Wine: dlls/ole32/clipboard.c OLEClipbrd_IEnumFORMATETC_Next (up to celt formats from the
+    // position: S_OK when celt were left, else S_FALSE; each target device copied with
+    // CoTaskMemAlloc; pceltFetched optional)
+    #[win32_derive::dllexport]
+    pub fn Next(ctx: &mut Context, this: u32, celt: u32, rgelt: u32, pceltFetched: u32) -> u32 {
+        let Some((formats, mut pos)) = state(this) else {
+            return E_INVALIDARG;
+        };
+        let count = formats.len() as u32;
+        let mut hr = S_FALSE;
+        let mut fetched = 0u32;
+        if pos < count {
+            let mut n = count - pos;
+            if n >= celt {
+                n = celt;
+                hr = S_OK;
+            }
+            for i in 0..n {
+                let Some(l) = formats.get(pos as usize) else {
+                    break;
+                };
+                pos = pos.saturating_add(1);
+                let mut f = l.fmt;
+                if let Some(td) = &l.td {
+                    f.ptd = crate::ole32::CoTaskMemAlloc(ctx, td.len() as u32);
+                    if f.ptd == 0 {
+                        set_pos(this, pos);
+                        return E_OUTOFMEMORY;
+                    }
+                    crate::guest::write_user(&mut ctx.memory, f.ptd, td);
+                }
+                crate::guest::write_user(
+                    &mut ctx.memory,
+                    rgelt.wrapping_add(i.wrapping_mul(20)),
+                    &f.bytes(),
+                );
+                fetched = i.wrapping_add(1);
+            }
+        }
+        set_pos(this, pos);
+        if pceltFetched != 0 {
+            put32(ctx, pceltFetched, fetched);
+        }
+        hr
+    }
+
+    // Wine: dlls/ole32/clipboard.c OLEClipbrd_IEnumFORMATETC_Skip (past the end: at the end,
+    // S_FALSE)
+    #[win32_derive::dllexport]
+    pub fn Skip(_ctx: &mut Context, this: u32, celt: u32) -> u32 {
+        let Some((formats, pos)) = state(this) else {
+            return E_INVALIDARG;
+        };
+        let count = formats.len() as u32;
+        match pos.checked_add(celt) {
+            Some(p) if p <= count => {
+                set_pos(this, p);
+                S_OK
+            }
+            _ => {
+                set_pos(this, count);
+                S_FALSE
+            }
+        }
+    }
+
+    // Wine: dlls/ole32/clipboard.c OLEClipbrd_IEnumFORMATETC_Reset
+    #[win32_derive::dllexport]
+    pub fn Reset(_ctx: &mut Context, this: u32) -> u32 {
+        if state(this).is_none() {
+            return E_INVALIDARG;
+        }
+        set_pos(this, 0);
+        S_OK
+    }
+
+    // Wine: dlls/ole32/clipboard.c OLEClipbrd_IEnumFORMATETC_Clone (NULL out E_INVALIDARG; a
+    // new enumerator over the same formats at the same position)
+    #[win32_derive::dllexport]
+    pub fn Clone(ctx: &mut Context, this: u32, ppenum: u32) -> u32 {
+        if ppenum == 0 {
+            return E_INVALIDARG;
+        }
+        let Some((formats, pos)) = state(this) else {
+            return E_INVALIDARG;
+        };
+        new_format_enum(ctx, formats, pos, ppenum)
+    }
+}
+
 #[cfg(test)]
 #[path = "ole32_clip_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ole32_clip_enum_tests.rs"]
+mod enum_tests;
