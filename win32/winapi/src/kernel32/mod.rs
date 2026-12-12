@@ -4,6 +4,7 @@ mod comm;
 mod console;
 mod console_wine;
 mod cp1252_bestfit;
+mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod cwd;
 mod datetime_format;
@@ -114,6 +115,8 @@ mod tests_minor;
 mod tests_minor_review;
 #[cfg(test)]
 mod tests_minor_review2;
+#[cfg(test)]
+mod tests_oem;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
