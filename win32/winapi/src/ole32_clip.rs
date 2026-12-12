@@ -1084,7 +1084,7 @@ pub mod IEnumFORMATETC {
         let mut hr = S_FALSE;
         let mut fetched = 0u32;
         if pos < count {
-            let mut n = count - pos;
+            let mut n = count.saturating_sub(pos);
             if n >= celt {
                 n = celt;
                 hr = S_OK;
