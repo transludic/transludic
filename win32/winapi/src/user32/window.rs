@@ -1621,6 +1621,7 @@ pub fn SetWindowTextW(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u16>) -> bool
 /// and queue input, MWMO_ALERTABLE (2) also ends the wait for queued APCs (they run,
 /// WAIT_IO_COMPLETION), MWMO_INPUTAVAILABLE (4) also counts input already waiting (the wake
 /// bits), not only new input (the changed bits), as Wine's.
+// Wine: dlls/win32u/message.c NtUserMsgWaitForMultipleObjectsEx
 #[win32_derive::dllexport]
 pub fn MsgWaitForMultipleObjectsEx(
     ctx: &mut Context,
@@ -1760,7 +1761,7 @@ fn msg_wait(
         let left = if dwMilliseconds == INFINITE {
             10
         } else {
-            (dwMilliseconds - waited).min(10)
+            dwMilliseconds.saturating_sub(waited).min(10)
         };
         if !wait_all && !waitable.is_empty() {
             // Blocked on the handles meanwhile, so a signalled one ends the wait at once.
