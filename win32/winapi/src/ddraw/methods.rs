@@ -1416,17 +1416,21 @@ pub fn get_display_mode(ctx: &mut Context, this: u32, out: u32) -> DD {
     DD::OK
 }
 
-/// Whether a live DirectDraw object other than `this` one holds DDSCL_EXCLUSIVE (Wine:
-/// dlls/ddraw/ddraw.c exclusive_ddraw, set and cleared by ddraw_set_cooperative_level).
+/// Whether another DirectDraw object than `this` one is exclusive_ddraw (Wine: dlls/ddraw/ddraw.c,
+/// the last object to take DDSCL_EXCLUSIVE; State::exclusive), still alive and exclusive.
 fn another_object_exclusive(this: u32) -> bool {
-    let other_exclusive = |dd: &crate::ddraw::ddraw::DirectDraw| {
-        !dd.ifaces.contains(&this)
+    let st = state();
+    let Some(owner) = st.exclusive.get() else {
+        return false;
+    };
+    let owner_is = |dd: &crate::ddraw::ddraw::DirectDraw| {
+        dd.generation == owner
+            && !dd.ifaces.contains(&this)
             && dd.cooperative_level & DDSCL_EXCLUSIVE != 0
             && dd.refs.iter().any(|&r| r != 0)
     };
-    let st = state();
-    let current = st.ddraw.borrow().as_ref().is_some_and(other_exclusive);
-    current || st.replaced.borrow().iter().any(other_exclusive)
+    let current = st.ddraw.borrow().as_ref().is_some_and(owner_is);
+    current || st.replaced.borrow().iter().any(owner_is)
 }
 
 /// IDirectDraw*::SetDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width
