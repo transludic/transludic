@@ -45,6 +45,8 @@ mod share;
 mod state;
 mod strings;
 mod sync;
+mod sysmsg;
+mod sysmsg_data;
 mod system;
 mod thread;
 mod time;
