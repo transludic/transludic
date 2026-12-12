@@ -47,7 +47,7 @@ fn setup() -> Context {
     ctx
 }
 
-/// ddraw1.c:12639: offscreenplain 128x128, Lock through IDirectDrawSurface with dwSize 108
+/// ddraw1.c:12639 (there 128x128; 32x32 fits the test heap): offscreenplain, Lock through IDirectDrawSurface with dwSize 108
 /// and 124.
 #[test]
 fn v1_lock_fills_a_desc2_sized_description() {
@@ -62,8 +62,8 @@ fn v1_lock_fills_a_desc2_sized_description() {
             clear(ctx, DESC, 108);
             wr(ctx, DESC, 108);
             wr(ctx, DESC + 4, 0x1 | 0x2 | 0x4); // CAPS | HEIGHT | WIDTH
-            wr(ctx, DESC + 8, 128);
-            wr(ctx, DESC + 12, 128);
+            wr(ctx, DESC + 8, 32);
+            wr(ctx, DESC + 12, 32);
             wr(ctx, DESC + 104, 0x40); // DDSCAPS_OFFSCREENPLAIN
             assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
             let s = rd(ctx, OUT);
@@ -75,8 +75,8 @@ fn v1_lock_fills_a_desc2_sized_description() {
                 assert_eq!(IDirectDrawSurface::Lock(ctx, s, 0, DESC, 0, 0), DD::OK);
                 assert_eq!(rd(ctx, DESC), size, "dwSize kept");
                 assert_eq!(ctx.memory.read::<u8>(DESC + 124), 0xef, "size {size}");
-                assert_eq!(rd(ctx, DESC + 8), 128, "height, size {size}");
-                assert_eq!(rd(ctx, DESC + 12), 128, "width, size {size}");
+                assert_eq!(rd(ctx, DESC + 8), 32, "height, size {size}");
+                assert_eq!(rd(ctx, DESC + 12), 32, "width, size {size}");
                 assert_eq!(rd(ctx, DESC + 120), stage, "texture stage, size {size}");
                 assert_eq!(IDirectDrawSurface::Unlock(ctx, s, 0), DD::OK);
             }
