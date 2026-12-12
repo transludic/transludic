@@ -13,6 +13,7 @@ mod dbcs;
 #[cfg(test)]
 mod dbcs_tests;
 mod dll;
+mod dosdev;
 mod env;
 mod event;
 mod expand_env_wine;
@@ -39,6 +40,7 @@ pub(crate) mod pipe;
 mod process;
 mod resource;
 mod seh;
+mod share;
 mod state;
 mod strings;
 mod sync;
@@ -58,6 +60,7 @@ pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
 pub use dll::*;
+pub use dosdev::*;
 pub use env::*;
 pub use event::*;
 pub use extra::*;
@@ -94,7 +97,13 @@ mod sort_locale_tests;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
+mod tests_cpvol;
+#[cfg(test)]
+mod tests_dosdev;
+#[cfg(test)]
 mod tests_drives;
+#[cfg(test)]
+mod tests_gsize;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
@@ -110,13 +119,19 @@ mod tests_retro;
 #[cfg(test)]
 mod tests_retro2;
 #[cfg(test)]
+mod tests_share;
+#[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]
 mod tests_sweep2;
 #[cfg(test)]
 mod tests_sweep3;
 #[cfg(test)]
+mod tests_terminate;
+#[cfg(test)]
 mod tests_tlj3;
+#[cfg(test)]
+mod tests_tlj4;
 #[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]

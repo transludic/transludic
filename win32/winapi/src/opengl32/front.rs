@@ -901,11 +901,19 @@ pub fn read_pixels(
     if width == 0 || height == 0 {
         return;
     }
+    if matches!(
+        format,
+        super::unpack::DEPTH_COMPONENT | super::unpack::STENCIL_INDEX
+    ) && super::pack::zs_supported(ty)
+    {
+        return read_depth_stencil(ctx, x, y, width, height, format, ty, pixels);
+    }
     if !super::pack::supported(format, ty) {
-        // Depth, stencil, colour index and packed types: the program's buffer is left as it was.
+        // Colour index, GL_BITMAP stencil and packed types: the program's buffer is left as it
+        // was.
         crate::faked::faked!(
             "opengl32",
-            "glReadPixels of a depth/stencil/index format or a packed type: nothing written"
+            "glReadPixels of colour index, GL_BITMAP stencil or a packed type: nothing written"
         );
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} not supported");
         return;
@@ -933,6 +941,77 @@ pub fn read_pixels(
     };
     // A row past the program's memory: Windows faults in the driver; here the call stops
     // there (guest::bad_pointer).
+    for (off, row) in rows {
+        let at = pixels.checked_add(off);
+        if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
+            return crate::guest::bad_pointer("glReadPixels", at.unwrap_or(pixels));
+        }
+    }
+}
+
+/// glReadPixels of GL_DEPTH_COMPONENT or GL_STENCIL_INDEX (GL 1.1 spec 4.3.2): the window's
+/// 24-bit depth or 8-bit stencil (render/zs.rs reads them as colour), whatever glReadBuffer
+/// selects (Mesa: main/framebuffer.c renderbuffer_exists reads the depth and stencil
+/// attachments), through the depth scale and bias or the stencil index arithmetic and map,
+/// then packed as Mesa packs them (pack.rs depth_bytes, stencil_bytes). Depth to
+/// GL_UNSIGNED_INT with no scale or bias is the 24 bits replicated into 32, as Mesa's
+/// main/readpix.c read_uint_depth_pixels reads a Z24 buffer (_mesa_unpack_uint_z_row).
+/// Mesa: main/readpix.c read_depth_pixels, read_stencil_pixels.
+#[allow(clippy::too_many_arguments)]
+fn read_depth_stencil(
+    ctx: &mut Context,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    let Some((zs, c, align)) = with(|g| {
+        let fb = (i64::from(g.r.width), i64::from(g.r.height));
+        let c = super::pack::clip(x.into(), y.into(), width.into(), height.into(), fb)?;
+        g.flush();
+        let (cx, cy) = (i32::try_from(c.x).ok()?, i32::try_from(c.y).ok()?);
+        let (cw, ch) = (i32::try_from(c.w).ok()?, i32::try_from(c.h).ok()?);
+        let zs = g.r.read_depth_stencil(cx, cy, cw, ch);
+        // The passes changed state the front mirrors: set it again.
+        g.apply_gles();
+        Some((zs?, c, g.pack_align as usize))
+    }) else {
+        return;
+    };
+    let packed: Vec<u8> = if format == super::unpack::STENCIL_INDEX {
+        let mut s: Vec<u8> = zs
+            .chunks_exact(4)
+            .filter_map(|p| p.get(3).copied())
+            .collect();
+        super::legacy::stencil_transfer(&mut s);
+        s.into_iter()
+            .flat_map(|v| super::pack::stencil_bytes(ty, v))
+            .collect()
+    } else {
+        let scale_bias = super::legacy::depth_scale_bias();
+        zs.chunks_exact(4)
+            .flat_map(|p| {
+                let &[r, g, b, _] = p else { return Vec::new() };
+                let n = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                if ty == super::pack::e::UNSIGNED_INT && scale_bias.is_none() {
+                    return ((n << 8) | (n >> 16)).to_le_bytes().to_vec();
+                }
+                // Mesa: _mesa_unpack_float_z_row of a 24-bit unorm, z * (1.0 / 0xffffff)
+                // formed in double and cast to float once.
+                let mut d = (f64::from(n) * (1.0 / 16777215.0)) as f32;
+                if let Some((scale, bias)) = scale_bias {
+                    d = (d * scale + bias).clamp(0., 1.);
+                }
+                super::pack::depth_bytes(ty, d)
+            })
+            .collect()
+    };
+    let Some(rows) = super::pack::place_single(&packed, c, width as usize, ty, align) else {
+        return;
+    };
     for (off, row) in rows {
         let at = pixels.checked_add(off);
         if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
@@ -2629,6 +2708,12 @@ fn upload(
     ty: u32,
     pixels: u32,
 ) {
+    if format == super::unpack::COLOR_INDEX {
+        return upload_index(ctx, level, offset, w, h, ty, pixels);
+    }
+    if converted_type(format, ty) {
+        return upload_converted(ctx, level, offset, w, h, format, ty, pixels);
+    }
     let Some(bpp) = format_bytes(format, ty) else {
         log::warn!("OpenGL: texture format {format:#x}/{ty:#x} not supported");
         return;
@@ -2658,6 +2743,145 @@ fn upload(
         return;
     }
     upload_bytes(level, offset, w, h, format, align, data);
+}
+
+/// A GL_COLOR_INDEX image of a type `upload_index` takes.
+fn index_type(format: u32, ty: u32) -> bool {
+    use super::unpack;
+    format == unpack::COLOR_INDEX
+        && ty != unpack::HALF_FLOAT
+        && unpack::check(unpack::COLOR_INDEX, ty).is_none()
+}
+
+/// glTexImage2D/glTexSubImage2D of a GL_COLOR_INDEX image (GL 1.1 spec 3.8.1: unpacked as
+/// glDrawPixels' colour indices, 3.6.3, then converted to RGBA by the index maps). The indices
+/// are unpacked when a list compiles the command and converted when it runs, with the pixel
+/// transfer state of that time (5.4; Mesa main/dlist.c save_TexImage2D keeps the unpacked
+/// image, and main/teximage.c converts it at execution).
+fn upload_index(
+    ctx: &Context,
+    level: i32,
+    offset: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
+    ty: u32,
+    pixels: u32,
+) {
+    use super::unpack;
+    const RGBA: u32 = 0x1908;
+    // GL_BITMAP, or an integer or float type (GL_INVALID_ENUM otherwise, as Mesa's
+    // _mesa_error_check_format_and_type for GL_COLOR_INDEX).
+    if !index_type(unpack::COLOR_INDEX, ty) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let (Ok(uw), Ok(uh)) = (u32::try_from(w), u32::try_from(h)) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    let (align, store) = unpack_store();
+    let indexes = match pixels {
+        0 => None,
+        p => {
+            let Some(len) = unpack::index_bytes(uw, uh, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            let Some(b) = crate::guest::bytes(&ctx.memory, p, len) else {
+                return crate::guest::bad_pointer("glTexImage2D", p);
+            };
+            let Some(v) = unpack::indexes(b, uw, uh, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            Some(std::rc::Rc::<[u32]>::from(v))
+        }
+    };
+    let run = move || {
+        let rgba = indexes.as_deref().map(super::legacy::index_rgba);
+        // The RGBA rows are packed: alignment 1.
+        upload_bytes(level, offset, w, h, RGBA, 1, rgba.as_deref());
+    };
+    if list::compiling() {
+        let saved = run.clone();
+        if !list::save(move |_| saved()) {
+            run();
+        }
+        return;
+    }
+    run();
+}
+
+/// A GL_RGBA, GL_RGB, GL_ALPHA, GL_LUMINANCE or GL_LUMINANCE_ALPHA image of a type other than
+/// GL_UNSIGNED_BYTE that `upload_converted` takes: a plain or packed type valid for the format.
+fn converted_type(format: u32, ty: u32) -> bool {
+    use super::unpack;
+    ty != GL_UNSIGNED_BYTE
+        && format_bytes(format, GL_UNSIGNED_BYTE).is_some()
+        && unpack::check(format, ty).is_none()
+        && unpack::supported(format, ty)
+}
+
+/// The components of an unpacked RGBA8 pixel that a `format` texel keeps, in order.
+fn texel_components(format: u32) -> &'static [usize] {
+    match format {
+        0x1907 => &[0, 1, 2], // GL_RGB
+        0x1906 => &[3],       // GL_ALPHA
+        0x1909 => &[0],       // GL_LUMINANCE (unpack puts L in R, G and B)
+        0x190a => &[0, 3],    // GL_LUMINANCE_ALPHA
+        _ => &[0, 1, 2, 3],   // GL_RGBA
+    }
+}
+
+/// glTexImage2D/glTexSubImage2D of a colour image of another type than GL_UNSIGNED_BYTE
+/// (GL_FLOAT, the other integer types, the packed types): the pixels are unpacked as
+/// glDrawPixels' (GL 1.1 spec 3.6.3, with the unpack state), converted to 8-bit components
+/// clamped to [0, 1] (3.8.1: the texture's components are fixed point) and uploaded as the
+/// same format of GL_UNSIGNED_BYTE. A compiled command keeps the converted image (5.4).
+/// Mesa: main/texstore.c texstore_rgba (_mesa_format_convert of the source to the texture's
+/// format). Mesa also applies the pixel transfer scale, bias and maps there
+/// (_mesa_apply_rgba_transfer_ops); here they are not, the gap legacy.rs registers for
+/// glPixelTransfer ("scale, bias and maps kept for glGet, not applied").
+fn upload_converted(
+    ctx: &Context,
+    level: i32,
+    offset: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    use super::unpack;
+    let (Ok(uw), Ok(uh)) = (u32::try_from(w), u32::try_from(h)) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    let (align, store) = unpack_store();
+    let data: Option<std::rc::Rc<[u8]>> = match pixels {
+        0 => None,
+        p => {
+            let Some((_, _, total)) = unpack::layout(uw, uh, format, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            let Some(b) = crate::guest::bytes(&ctx.memory, p, total) else {
+                return crate::guest::bad_pointer("glTexImage2D", p);
+            };
+            let Some(rgba) = unpack::unpack(b, uw, uh, format, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            let keep = texel_components(format);
+            let mut texels = Vec::with_capacity(rgba.len());
+            for px in rgba.chunks(4) {
+                texels.extend(keep.iter().filter_map(|&c| px.get(c)));
+            }
+            Some(texels.into())
+        }
+    };
+    // The converted rows are packed: alignment 1.
+    if list::compiling() {
+        let saved = data.clone();
+        if !list::save(move |_| upload_bytes(level, offset, w, h, format, 1, saved.as_deref())) {
+            upload_bytes(level, offset, w, h, format, 1, data.as_deref());
+        }
+        return;
+    }
+    upload_bytes(level, offset, w, h, format, 1, data.as_deref());
 }
 
 /// glTexImage2D's and glTexSubImage2D's upload of `data`, outside glBegin/glEnd.
@@ -2771,7 +2995,7 @@ pub fn glTexImage2D(
         with(|g| g.proxy.insert(level, l));
         return;
     }
-    if format_bytes(format, ty).is_some() {
+    if format_bytes(format, ty).is_some() || index_type(format, ty) || converted_type(format, ty) {
         define_level(
             level,
             Level {

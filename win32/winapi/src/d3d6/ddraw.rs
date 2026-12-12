@@ -226,7 +226,24 @@ const DDSCL_CREATEDEVICEWINDOW: u32 = 0x0200;
 /// when entering exclusive mode or changing its window; DDSCL_SETFOCUSWINDOW alone only sets the
 /// focus window). The flags are otherwise not checked (faked: Wine refuses EXCLUSIVE without
 /// FULLSCREEN and a window, DDERR_INVALIDPARAMS) and no device window is made.
-fn set_cooperative_level(hwnd: u32, flags: u32) -> u32 {
+fn set_cooperative_level(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
+    // Wine: ddraw_set_cooperative_level's DDRAW_SCL_RECURSIVE: a call from inside one (the
+    // program's WM_ACTIVATEAPP handler, ddraw*.c test_coop_level_activateapp) is DD_OK doing
+    // nothing, and clears the flag as it leaves (Wine's `done:`).
+    {
+        let mut st = lock();
+        if st.scl_recursive {
+            st.scl_recursive = false;
+            return DD_OK;
+        }
+        st.scl_recursive = true;
+    }
+    let r = set_cooperative_level_inner(ctx, hwnd, flags);
+    lock().scl_recursive = false;
+    r
+}
+
+fn set_cooperative_level_inner(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
     if flags & DDSCL_SETFOCUSWINDOW != 0 && flags & DDSCL_CREATEDEVICEWINDOW == 0 {
         return DD_OK;
     }
@@ -240,14 +257,75 @@ fn set_cooperative_level(hwnd: u32, flags: u32) -> u32 {
         return DD_OK;
     }
     let new = exclusive.then_some(hwnd);
-    let old = std::mem::replace(&mut lock().exclusive_window, new);
+    let old = {
+        let mut st = lock();
+        if new.is_some() {
+            st.device_lost = false; // Wine: ddraw_set_cooperative_level, NOT_RESTORED
+        }
+        std::mem::replace(&mut st.exclusive_window, new)
+    };
     if let Some(old) = old.filter(|_| old != new) {
         crate::ddraw::focus_window::release(old);
     }
     if let Some(new) = new.filter(|_| old != new) {
-        crate::ddraw::focus_window::acquire(new, DLL);
+        crate::ddraw::focus_window::acquire(ctx, new, DLL);
     }
     DD_OK
+}
+
+/// The exclusive window's WM_ACTIVATEAPP (Wine: dlls/wined3d/swapchain.c
+/// wined3d_swapchain_activate, through device_process_message; issue 1239). Deactivated, the
+/// registry's mode comes back (wined3d_restore_display_modes: WM_DISPLAYCHANGE on a change; the
+/// program's SetDisplayMode stays to be restored by RestoreDisplayMode or the last Release) and
+/// a shown window is minimized (ShowWindow(SW_MINIMIZE)); activated after that (only then: the
+/// web host's Activate sends WM_ACTIVATEAPP(TRUE) on every focus return), a minimized window is
+/// restored and the program's last SetDisplayMode mode is applied again
+/// (WINED3D_RESTORE_MODE_ON_ACTIVATE; Wine applies the swapchain's mode, ddraw's
+/// DirectDraw::swapchain_mode). Not for another window than d3d6's exclusive one.
+pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
+    let (proceed, mode) = {
+        let mut st = lock();
+        let exclusive = st.exclusive_window == Some(window);
+        let proceed = exclusive
+            && if activate {
+                std::mem::take(&mut st.device_lost)
+            } else {
+                st.device_lost = true;
+                true
+            };
+        (proceed, st.mode)
+    };
+    if !proceed {
+        return;
+    }
+    crate::faked::faked!(
+        "ddraw",
+        "d3d6: exclusive-mode WM_ACTIVATEAPP: no window refit to the mode, no device loss (TestCooperativeLevel stays DD_OK), no screensaver switch; activation sets the last SetDisplayMode's mode, not the swapchain's"
+    );
+    if activate {
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsIconic(ctx, hwnd) {
+            crate::faked::faked!(
+                kind: "differs",
+                "ddraw",
+                "d3d6: exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
+            );
+            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+        }
+        if let Some(mode) = mode {
+            if crate::user32::set_mode(Some(mode)) {
+                crate::user32::broadcast_display_change(ctx);
+            }
+        }
+    } else {
+        if crate::user32::set_mode(None) {
+            crate::user32::broadcast_display_change(ctx);
+        }
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsWindowVisible(ctx, hwnd) {
+            crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+        }
+    }
 }
 
 /// d3d6's exclusive-mode window procedure (crate::ddraw::focus_window; Wine:
@@ -549,10 +627,10 @@ pub mod IDirectDraw {
     /// HRESULT (HWND hWnd; DWORD dwFlags)
     // Wine: dlls/ddraw/ddraw.c ddraw1_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
+    pub fn SetCooperativeLevel(ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        set_cooperative_level(hWnd, dwFlags)
+        set_cooperative_level(ctx, hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP)
@@ -854,10 +932,10 @@ pub mod IDirectDraw4 {
     /// HRESULT (HWND hWnd; DWORD dwFlags)
     // Wine: dlls/ddraw/ddraw.c ddraw4_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
+    pub fn SetCooperativeLevel(ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw4::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        set_cooperative_level(hWnd, dwFlags)
+        set_cooperative_level(ctx, hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP; DWORD dwRefreshRate; DWORD dwFlags)

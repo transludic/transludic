@@ -56,6 +56,7 @@ pub mod dinput7;
 pub mod dinput8;
 mod dllexport;
 pub mod dplayx;
+pub mod dsdmo;
 pub mod dsound;
 pub mod dsound8;
 pub mod dsound_propset;
@@ -91,9 +92,12 @@ pub mod msvfw32;
 pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
+/// The compound file format (structured storage's container), from [MS-CFB].
+pub mod ole32_cfb;
 mod ole32_inproc;
 #[cfg(test)]
 mod ole32_inproc_tests;
+pub mod ole32_stg;
 pub mod oleacc;
 pub mod oleaut32;
 pub mod opengl32;
@@ -270,6 +274,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
     ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
     ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
+    // DirectSound's standard effects (dsdmo.rs), the DMOs SetFX makes: under "dsdmo" (a layout
+    // opts in with "dynamic dsdmo"), a DLL name of its own so no program's builtins renumber.
+    ("dsdmo", dsdmo::IMediaObject::EXPORTS),
+    ("dsdmo", dsdmo::IMediaObjectInPlace::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFX::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFXI3DL2Reverb::EXPORTS),
     // The factories, for programs that load d3d9.dll or dinput8.dll by name and look them up
     // (Halo; layouts opt in with "dynamic d3d9", "dynamic dinput8"). A program that imports
     // these DLLs imports the factory too, so its builtins keep their numbering. DirectSoundCreate8
@@ -324,6 +334,15 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // IStream and ILockBytes on an HGLOBAL (ole32's CreateStreamOnHGlobal,
+    // CreateILockBytesOnHGlobal; ole32_stg.rs), opt-in with "dynamic ole32_stg".
+    ("ole32_stg", ole32_stg::IStream::EXPORTS),
+    ("ole32_stg", ole32_stg::ILockBytes::EXPORTS),
+    // IStorage, its IStream and IEnumSTATSTG (StgCreateDocfile, StgOpenStorage...;
+    // ole32_stg/storage.rs), the same opt-in.
+    ("ole32_stg", ole32_stg::IStorage::EXPORTS),
+    ("ole32_stg", ole32_stg::StgStream::EXPORTS),
+    ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
     // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
     // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
     ("wing32", wing32::EXPORTS),
@@ -408,10 +427,13 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
 include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
 
 /// After every builtin (the dllexport wrapper's end): THESEUS_UCSNAP's sampling of real states
-/// for the differential test (ucdiff.rs); one relaxed load when off.
+/// for the differential test (ucdiff.rs); one relaxed load when off. Also where a thread that
+/// another one terminated stops (one more load when none was).
 #[inline(always)]
 pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
     kernel32::flush_last_error(ctx);
+    // A thread another one terminated (TerminateThread) runs none of its code again.
+    kernel32::stop_if_terminated();
     #[cfg(target_os = "linux")]
     if ucdiff::SNAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
         ucdiff::snap(ctx, return_addr);
@@ -931,6 +953,22 @@ pub(crate) mod test_util {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
         if envvar::var(VAR).as_deref() == Ok(test) {
+            // A bounded wait: a child that hangs (a guest callback popping the wrong number
+            // of arguments loops forever) ends itself and fails the test instead of holding a
+            // build slot.
+            // THESEUS_OWN_PROCESS_TIMEOUT: the limit in seconds (300; 0 for none), for a
+            // loaded host.
+            let secs = envvar::var("THESEUS_OWN_PROCESS_TIMEOUT")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300);
+            if secs != 0 {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    eprintln!("in_own_process: test still running after {secs} s, aborting");
+                    std::process::abort();
+                });
+            }
             f();
             return String::new();
         }

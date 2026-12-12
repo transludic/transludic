@@ -101,6 +101,18 @@ pub struct DirectDraw {
     pub mode_changed: bool,
     /// IDirectDraw::SetCooperativeLevel was used (Wine: DDRAW_SCL_DDRAW1).
     pub scl_ddraw1: bool,
+    /// The mode the exclusive window's activation applies again (Wine: the swapchain's
+    /// state.d3d_mode): the display mode when SetCooperativeLevel last ran (ddraw_create_swapchain)
+    /// or an exclusive primary surface was last made (ddraw_surface_create's wined3d_device_reset),
+    /// as (width, height, bits per pixel). None before either.
+    pub swapchain_mode: Option<(u32, u32, u32)>,
+    /// A SetCooperativeLevel is running (Wine: DDRAW_SCL_RECURSIVE).
+    pub scl_recursive: bool,
+    /// The exclusive window lost activation (Wine: DDRAW_DEVICE_STATE_LOST, set by
+    /// device_parent_activate(FALSE)): TestCooperativeLevel is DDERR_NOEXCLUSIVEMODE, and only
+    /// then does WM_ACTIVATEAPP(TRUE) set the mode again (methods::activate_app). An exclusive
+    /// SetCooperativeLevel or the activation clears it.
+    pub device_lost: bool,
     pub bytes_per_pixel: u32,
     pub window: Option<Rc<RefCell<user32::Window>>>,
     /// Initialize has run, or the object came from DirectDrawCreate(Ex) (Wine: DDRAW_INITIALIZED;
@@ -688,6 +700,10 @@ pub fn create_surface_chain(
         0
     };
     let mut dd = state().get_ddraw(this).ok_or(DD::ERR_INVALIDOBJECT)?;
+    if is_primary && dd.cooperative_level & crate::ddraw::methods::DDSCL_EXCLUSIVE != 0 {
+        // Wine: ddraw_surface_create resets the device to the current mode (d3d_mode).
+        dd.swapchain_mode = Some(crate::user32::display_mode());
+    }
     let window = dd.window.clone();
     let params = SurfaceParams {
         iface,

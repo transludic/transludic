@@ -254,13 +254,11 @@ pub fn FindWindowA(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HW
     super::find_window(ctx, 0, 0, lpClassName, lpWindowName, false)
 }
 
+/// Wine: dlls/win32u/input.c get_active_window (NtUserGetGUIThreadInfo hwndActive): the
+/// calling thread's active window (activate.rs; before any activation, the host window).
 #[win32_derive::dllexport]
-pub fn GetActiveWindow(_ctx: &mut Context) -> HWND {
-    // Only ever one window, and it's always the active one.
-    match state().window.borrow().as_ref() {
-        Some(window) => window.borrow().hwnd,
-        None => HWND::null(),
-    }
+pub fn GetActiveWindow(ctx: &mut Context) -> HWND {
+    super::activate::get_active(ctx)
 }
 
 // Wine: dlls/user32/msgbox.c MessageBoxW (the default button: message_box_answer)
@@ -805,9 +803,11 @@ pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) ->
     wsprintf_to(ctx, "wvsprintfA", lpOutput, lpFmt, arglist, false)
 }
 
+/// Wine: dlls/win32u/input.c NtUserGetForegroundWindow: the foreground thread's active window
+/// (activate.rs; 0 once the desktop was made the foreground window).
 #[win32_derive::dllexport]
-pub fn GetForegroundWindow(ctx: &mut Context) -> HWND {
-    GetActiveWindow(ctx)
+pub fn GetForegroundWindow(_ctx: &mut Context) -> HWND {
+    HWND::from_raw(super::activate::foreground_window())
 }
 
 /// The system colors, COLOR_SCROLLBAR (0) to COLOR_MENUBAR (30): SetSysColors changes them.

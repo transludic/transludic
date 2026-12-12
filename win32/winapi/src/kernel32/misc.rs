@@ -103,19 +103,49 @@ pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<
     true
 }
 
-/// TerminateThread: the calling thread exits; another thread can't be stopped from outside
-/// here (threads take turns, gil.rs), so it is left running and the call reports success.
-/// Halo stops its helper threads this way on the way out.
+/// TerminateThread: the calling thread exits here. Another one ends at once as the others see it
+/// (signalled with the code, its mutexes abandoned) and stops for good where it next resumes
+/// (thread.rs terminate_other). An ended thread: TRUE, and the code replaced, as Wine's server
+/// does. Halo stops its helper threads this way on the way out.
+// provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread)
 #[win32_derive::dllexport]
 pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u32) -> bool {
     if hThread.to_raw() == ctx.thread_handle {
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }
-    log::warn!("TerminateThread({hThread:?}, {dwExitCode}): another thread isn't stopped");
-    crate::faked::faked!(
-        "kernel32",
-        "TerminateThread of another thread: TRUE, but the thread keeps running (threads take turns here)"
-    );
+    let (tid, ended) = match crate::kernel32::lock().objects.get_mut(hThread) {
+        Some(crate::kernel32::Object::Thread(t)) => {
+            let ended = t.exit_code.is_some();
+            if ended {
+                t.exit_code = Some(dwExitCode);
+            }
+            (t.id, ended)
+        }
+        _ => {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return false;
+        }
+    };
+    if ended {
+        return true;
+    }
+    if tid == ctx.thread_id {
+        // Its own thread through another handle (DuplicateHandle).
+        crate::kernel32::exit_thread(ctx, dwExitCode);
+    }
+    if tid == 1 {
+        // The first thread's end is the process's here (exit_thread).
+        log::warn!(
+            "TerminateThread(first thread, {dwExitCode}) from thread {}",
+            ctx.thread_id
+        );
+        crate::faked::faked!(
+            "kernel32",
+            "TerminateThread of the first thread from another: TRUE, but it keeps running (its end would end the process here)"
+        );
+        return true;
+    }
+    super::thread::terminate_other(hThread, tid, dwExitCode);
     true
 }
 
@@ -434,13 +464,25 @@ fn virtual_alloc_at(
 /// 256 MB and commits a few MB of it; the clear made the whole 256 MB resident, on wasm for
 /// good).
 fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u32) -> u32 {
+    reserve_aligned(mem, k, dwSize, "VirtualAlloc")
+}
+
+/// A new GRANULARITY-aligned reservation of `dwSize` bytes mapped as `desc`, reading as zeros
+/// (VirtualAlloc's; also HeapCreate's, whose heaps start on 64 KiB boundaries as Windows'
+/// do), or 0 with ERROR_NOT_ENOUGH_MEMORY when the guest memory is full.
+pub(crate) fn reserve_aligned(
+    mem: &mut runtime::Memory,
+    k: &mut runtime::Mappings,
+    dwSize: u32,
+    desc: &str,
+) -> u32 {
     // In 64 bits: a size near 4 GB rounds past 32 bits, which wrapped to a 0-byte reservation
     // that "succeeded" (issue 1128). Wine: NtAllocateVirtualMemory's STATUS_NO_MEMORY,
     // ERROR_NOT_ENOUGH_MEMORY.
     let g = u64::from(GRANULARITY);
     let size = u64::from(dwSize.max(1)).div_ceil(g).saturating_mul(g);
     let fail = || {
-        log::warn!("VirtualAlloc({dwSize:#x}): out of guest memory");
+        log::warn!("{desc}({dwSize:#x}): out of guest memory");
         kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         0
     };
@@ -456,7 +498,7 @@ fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u
     }
     let clean_from = k.never_mapped_from() as usize;
     k.reserve(runtime::Mapping {
-        desc: "VirtualAlloc".into(),
+        desc: desc.into(),
         addr,
         size: size32,
         section: false,
