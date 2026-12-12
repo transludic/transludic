@@ -6,6 +6,8 @@ mod activate_tests;
 mod caret;
 #[cfg(test)]
 mod caret_tests;
+#[cfg(test)]
+mod charcase_tests;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
@@ -19,6 +21,8 @@ pub(crate) mod fullscreen;
 mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
+#[cfg(test)]
+mod window_tree_tests;
 pub use mfc::*;
 pub(crate) mod guestmem;
 mod input;

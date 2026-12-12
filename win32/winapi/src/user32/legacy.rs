@@ -82,36 +82,95 @@ pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool 
     }
 }
 
-/// A code page 1252 byte uppercased as Windows does: to UTF-16, LCMapStringW(LCMAP_UPPERCASE),
-/// back with '?' for a character 1252 lacks (Wine: dlls/kernelbase/string.c CharUpperBuffA;
-/// issue 1029: only ASCII was uppercased, "café" stayed "CAFé").
-fn upper_1252(c: u8) -> u8 {
-    let u = crate::kernel32::cp1252_to_unicode(c);
-    let up = crate::kernel32::uppercase_w(&[u]);
-    up.first()
-        .and_then(|&w| crate::kernel32::unicode_to_cp1252(w))
-        .unwrap_or(b'?')
+/// One ANSI (Windows-1252) byte through the default case map, as Wine's CharLowerBuffA and
+/// CharUpperBuffA convert it: MultiByteToWideChar(CP_ACP), LCMapStringW's case map, then
+/// WideCharToMultiByte(CP_ACP, 0). A mapping with no exact cp1252 byte keeps the original byte:
+/// that flag-less conversion best-fits it back (0x83 'ƒ' -> U+0191 -> 0x83; Windows leaves 0x83
+/// too), where '?' would stand only for a character with no best fit, and no cp1252 letter's
+/// single-character case map is one.
+fn ansi_case(b: u8, lower: bool) -> u8 {
+    let w = crate::kernel32::case_map(crate::kernel32::cp1252_to_unicode(b), lower);
+    crate::kernel32::unicode_to_cp1252(w).unwrap_or(b)
 }
 
-/// CharUpperA: one character (high word zero) or a string in place.
-// Wine: dlls/kernelbase/string.c CharUpperA
-#[win32_derive::dllexport]
-pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
+/// CharLowerA/CharUpperA: one character (high word zero: IS_INTRESOURCE) mapped and returned,
+/// or a string mapped in place. The string's length is measured first (Wine: strlen inside
+/// __TRY), so a string running into unmapped memory changes nothing: ERROR_INVALID_PARAMETER,
+/// NULL.
+#[track_caller]
+fn char_case_a(ctx: &mut Context, lpsz: u32, lower: bool, call: &str) -> u32 {
     if lpsz >> 16 == 0 {
-        return upper_1252(lpsz as u8) as u32;
+        return ansi_case(lpsz as u8, lower) as u32;
     }
-    let mut p = lpsz;
+    let mut len: u32 = 0;
     loop {
-        let c = ctx.memory.read::<u8>(p);
-        if c == 0 {
-            break;
+        match crate::guest::user_bytes(&ctx.memory, lpsz.wrapping_add(len), 1) {
+            Some([0]) => break,
+            Some(_) => len = len.wrapping_add(1),
+            None => {
+                crate::guest::bad_pointer(call, lpsz.wrapping_add(len));
+                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
         }
-        ctx.memory.write::<u8>(p, upper_1252(c));
-        // A string running to the top of the address space ends there.
-        let Some(next) = p.checked_add(1) else { break };
-        p = next;
+    }
+    for i in 0..len {
+        if let Some([b]) = crate::guest::user_bytes_mut(&mut ctx.memory, lpsz.wrapping_add(i), 1) {
+            *b = ansi_case(*b, lower);
+        }
     }
     lpsz
+}
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+// Wine: dlls/kernelbase/string.c CharUpperA, CharUpperBuffA
+#[win32_derive::dllexport]
+pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
+    char_case_a(ctx, lpsz, false, "CharUpperA")
+}
+
+// Wine: dlls/kernelbase/string.c CharLowerA, CharLowerBuffA
+#[win32_derive::dllexport]
+pub fn CharLowerA(ctx: &mut Context, lpsz: u32) -> u32 {
+    char_case_a(ctx, lpsz, true, "CharLowerA")
+}
+
+// provenance: wine-informed dlls/kernelbase/string.c CharPrevExA (own structure: Wine walks
+// forward from lpStart with CharNextExA; this looks back from lpCurrentChar)
+/// CharPrevExA: the character before `lpCurrentChar`, searching back from it (it is taken not
+/// to be a double-byte character's trail byte): itself at or before `lpStart`; two bytes back
+/// when the byte two back leads a double-byte character in `CodePage`; else one byte back.
+// Wine: dlls/kernelbase/string.c CharPrevExA
+#[win32_derive::dllexport]
+pub fn CharPrevExA(
+    ctx: &mut Context,
+    CodePage: u32,
+    lpStart: u32,
+    lpCurrentChar: u32,
+    _dwFlags: u32,
+) -> u32 {
+    if lpCurrentChar <= lpStart {
+        return lpCurrentChar;
+    }
+    if lpCurrentChar.wrapping_sub(lpStart) >= 2 {
+        let at = lpCurrentChar.wrapping_sub(2);
+        let Some(&[b]) = crate::guest::user_bytes(&ctx.memory, at, 1) else {
+            crate::guest::bad_pointer("CharPrevExA", at);
+            return 0;
+        };
+        // (CodePage is a WORD in a 4-byte stack slot.)
+        if crate::kernel32::IsDBCSLeadByteEx(ctx, CodePage & 0xffff, b as u32) {
+            return at;
+        }
+    }
+    lpCurrentChar.wrapping_sub(1)
+}
+
+// Wine: dlls/kernelbase/string.c CharPrevA (CharPrevExA in CP_ACP)
+#[win32_derive::dllexport]
+pub fn CharPrevA(ctx: &mut Context, lpStart: u32, lpCurrentChar: u32) -> u32 {
+    CharPrevExA(ctx, 0, lpStart, lpCurrentChar, 0)
 }
 
 /// CharNextA: the next character; the ANSI code page (GetACP: 1252) has no lead bytes, so one
@@ -124,6 +183,33 @@ pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
     } else {
         lpsz.wrapping_add(1)
     }
+}
+
+/// InternalGetWindowIcon (a Windows 10 export; Wine: dlls/win32u/window.c
+/// NtUserInternalGetWindowIcon): a copy of the window's icon, its class's, or IDI_APPLICATION.
+/// An invalid window is 0 with ERROR_INVALID_WINDOW_HANDLE, a type other than ICON_BIG,
+/// ICON_SMALL and ICON_SMALL2 0 with ERROR_INVALID_PARAMETER. The copy isn't made here (icons
+/// can't be copied): refused, 0.
+#[win32_derive::dllexport]
+pub fn InternalGetWindowIcon(_ctx: &mut Context, hwnd: HWND, iconType: u32) -> u32 {
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    const ICON_SMALL: u32 = 0;
+    const ICON_BIG: u32 = 1;
+    const ICON_SMALL2: u32 = 2;
+    if !super::wnd::is_window(hwnd.to_raw()) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    if !matches!(iconType, ICON_SMALL | ICON_BIG | ICON_SMALL2) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    crate::faked::faked!(
+        kind: "refused",
+        "user32",
+        "InternalGetWindowIcon: no copy of the window's icon (0)"
+    );
+    0
 }
 
 /// The installed hooks' handles (SetWindowsHookEx; UnhookWindowsHookEx removes them).
@@ -406,11 +492,14 @@ mod edge_tests {
         let r = r.read(&ctx.memory).unwrap();
         assert_eq!(r.left, i32::MIN.wrapping_sub(i32::MAX));
         assert_eq!(r.bottom, i32::MAX.wrapping_add(i32::MIN));
-        // A character (high word zero), and a string whose last byte is at 4 GB - 1.
+        // A character (high word zero), and a string running to 4 GB - 1 with no terminator:
+        // no overflow; Wine's strlen faults inside __TRY: NULL, ERROR_INVALID_PARAMETER, the
+        // string unchanged.
         assert_eq!(CharUpperA(&mut ctx, b'q' as u32), b'Q' as u32);
         ctx.memory.write::<u8>(u32::MAX, b'z');
-        assert_eq!(CharUpperA(&mut ctx, u32::MAX), u32::MAX);
-        assert_eq!(ctx.memory.read::<u8>(u32::MAX), b'Z');
+        assert_eq!(CharUpperA(&mut ctx, u32::MAX), 0);
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 87);
+        assert_eq!(ctx.memory.read::<u8>(u32::MAX), b'z');
         // Wine's validation (dlls/user32/tests/msg.c test_set_hook): a hook type outside
         // WH_MINHOOK..WH_WINEVENT is refused, never a crash.
         for id in [i32::MIN, -0x4802, 16, i32::MAX] {

@@ -54,6 +54,7 @@ fn table_window(hwnd: u32, parent: u32) {
             style,
             ex_style: 0,
             parent,
+            owner: 0,
             id: 0,
             hinstance: 0,
             userdata: 0,
