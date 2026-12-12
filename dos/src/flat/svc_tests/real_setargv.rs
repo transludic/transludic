@@ -206,3 +206,26 @@ fn real_setargv_and_enter_frame() {
         assert_eq!(c.cpu.regs.get_sp(), sp_in);
     });
 }
+
+/// The environment block ends with the program's DOS path (RBIL INT 21/AH=4Bh, DOS 3+: after
+/// the strings' terminating NUL, a word count of 1 and the full name), the one `load_path` is
+/// given: argv[0], and the name SCUMM opens PLAYFATE.000 by (issue 1529).
+#[test]
+fn real_environment_ends_with_program_path() {
+    run(|| {
+        let exe = EXEData {
+            image_base: (APSP as u32) << 4,
+            resources: 0..0,
+            blocks: &[],
+            funcs: &[],
+            init: |_, _, _| {},
+            entry_point: Cont(dummy_entry, 0),
+        };
+        let c = crate::load_image_path(&exe, None, "C:\\PLAYFATE.EXE");
+        let e = c.memory.read::<u16>((APSP as u32) * 16 + 0x2c);
+        let env = &c.memory.bytes[e as usize * 16..];
+        let end = env.windows(2).position(|w| w == [0, 0]).unwrap() + 2;
+        assert_eq!(&env[end..end + 2], &[1, 0], "the count word");
+        assert_eq!(&env[end + 2..end + 2 + 16], b"C:\\PLAYFATE.EXE\0");
+    });
+}
