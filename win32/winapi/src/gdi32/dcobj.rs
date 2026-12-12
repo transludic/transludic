@@ -80,6 +80,18 @@ pub fn CreateDCA(
     create_dc(ctx, driver, device)
 }
 
+// Wine: dlls/gdi32/dc.c CreateICA ("Nothing special yet for ICs": CreateDCA)
+#[win32_derive::dllexport]
+pub fn CreateICA(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
+    CreateDCA(ctx, pszDriver, pszDevice, pszPort, pdm)
+}
+
+// Wine: dlls/gdi32/dc.c CreateICW ("Nothing special yet for ICs": CreateDCW)
+#[win32_derive::dllexport]
+pub fn CreateICW(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
+    CreateDCW(ctx, pszDriver, pszDevice, pszPort, pdm)
+}
+
 // Wine: dlls/gdi32/dc.c CreateDCW
 #[win32_derive::dllexport]
 pub fn CreateDCW(
