@@ -8,12 +8,11 @@
 
 use runtime::Context;
 
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const ERROR_BAD_LENGTH: u32 = 24;
 
 /// VirtualQuery: inside a VirtualAlloc allocation, what was asked for (vprot.rs: its base and
 /// protection, the run of pages in the same state and protection, MEM_PRIVATE); anywhere else,
-/// a committed read/write/execute page of its own.
+/// a committed page of its own: an image section's protection, else read/write (`untracked`).
 /// MEMORY_BASIC_INFORMATION is 28 bytes in 32-bit code and 48 in 64-bit code.
 // Wine: dlls/kernelbase/memory.c VirtualQueryEx, ntdll/unix/virtual.c get_basic_memory_info
 #[win32_derive::dllexport]
@@ -29,14 +28,17 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
                 i.protect,
                 super::vprot::MEM_PRIVATE,
             ),
-            None => (
-                base,
-                PAGE_EXECUTE_READWRITE,
-                0x1000,
-                super::vprot::MEM_COMMIT,
-                PAGE_EXECUTE_READWRITE,
-                super::vprot::MEM_PRIVATE,
-            ),
+            None => {
+                let u = untracked(&ctx.memory, lpAddress);
+                (
+                    u.alloc_base,
+                    u.alloc_prot,
+                    u.size,
+                    super::vprot::MEM_COMMIT,
+                    u.protect,
+                    u.kind,
+                )
+            }
         };
     let (size, fields): (u32, &[(u32, u32)]) = if ctx.cpu.long_mode() {
         // BaseAddress, AllocationBase (u64), AllocationProtect, RegionSize (u64), State,
@@ -85,10 +87,111 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
     size
 }
 
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_READONLY: u32 = 0x02;
+const PAGE_READWRITE: u32 = 0x04;
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE: u32 = 0x10;
+const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+const MEM_IMAGE: u32 = 0x100_0000;
+
+/// What VirtualQuery reports for committed memory VirtualAlloc didn't make (vprot.rs has no
+/// record of it).
+struct Untracked {
+    alloc_base: u32,
+    alloc_prot: u32,
+    size: u32,
+    protect: u32,
+    kind: u32,
+}
+
+/// Memory outside VirtualAlloc's allocations (issue 1456): in a module's image, its section's
+/// protection from the section header (a writable section is copy-on-write, as Windows maps an
+/// image; the headers read-only), MEM_IMAGE, allocated as PAGE_EXECUTE_WRITECOPY from the
+/// image base; anywhere else (heaps, stacks, the DLLs' own data) a read/write private page, as
+/// Windows' heaps are. It was read/write/execute everywhere, so COM vtables failed Wine's
+/// ddraw protection check.
+// Wine: ntdll/unix/virtual.c get_basic_memory_info and map_image_into_view (the section
+// protections: get_prot_flags of IMAGE_SCN_MEM_*; AllocationProtect PAGE_EXECUTE_WRITECOPY)
+fn untracked(mem: &runtime::Memory, addr: u32) -> Untracked {
+    let page = addr & !0xfff;
+    if let Some(m) = crate::program::module_of(addr)
+        && let Some((start, len, protect)) = image_section(mem, m.base, addr.wrapping_sub(m.base))
+    {
+        // The rest of the section from this page.
+        let end = m.base.wrapping_add(start).wrapping_add(len);
+        return Untracked {
+            alloc_base: m.base,
+            alloc_prot: PAGE_EXECUTE_WRITECOPY,
+            size: end.saturating_sub(page).max(0x1000),
+            protect,
+            kind: MEM_IMAGE,
+        };
+    }
+    Untracked {
+        alloc_base: page,
+        alloc_prot: PAGE_READWRITE,
+        size: 0x1000,
+        protect: PAGE_READWRITE,
+        kind: super::vprot::MEM_PRIVATE,
+    }
+}
+
+/// The part of the image at `base` that holds `rva`: (start RVA, page-rounded length,
+/// protection), from the PE headers in guest memory. The headers (before the first section)
+/// are read-only. None: no PE headers there.
+pub(super) fn image_section(mem: &runtime::Memory, base: u32, rva: u32) -> Option<(u32, u32, u32)> {
+    let rd32 = |off: u32| -> Option<u32> {
+        let b = crate::guest::bytes(mem, base.checked_add(off)?, 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    };
+    let rd16 = |off: u32| rd32(off).map(|v| v & 0xffff);
+    if rd16(0)? != 0x5a4d {
+        return None;
+    }
+    let nt = rd32(0x3c)?;
+    if rd32(nt)? != 0x4550 {
+        return None;
+    }
+    let count = rd16(nt.checked_add(6)?)?;
+    let table = nt
+        .checked_add(24)?
+        .checked_add(rd16(nt.checked_add(20)?)?)?;
+    let round = |n: u32| n.checked_add(0xfff).map_or(n, |r| r & !0xfff);
+    let mut first = u32::MAX;
+    for i in 0..count.min(96) {
+        let h = table.checked_add(i.wrapping_mul(40))?;
+        let at = |off: u32| rd32(h.wrapping_add(off));
+        let va = at(12)?;
+        let len = round(at(8)?.max(at(16)?));
+        first = first.min(va);
+        if rva.wrapping_sub(va) < len {
+            let ch = at(36)?;
+            let (x, r, w) = (
+                ch & 0x2000_0000 != 0,
+                ch & 0x4000_0000 != 0,
+                ch & 0x8000_0000 != 0,
+            );
+            let protect = match (x, w, r) {
+                (true, true, _) => PAGE_EXECUTE_WRITECOPY,
+                (true, false, true) => PAGE_EXECUTE_READ,
+                (true, false, false) => PAGE_EXECUTE,
+                (false, true, _) => PAGE_WRITECOPY,
+                (false, false, true) => PAGE_READONLY,
+                (false, false, false) => PAGE_NOACCESS,
+            };
+            return Some((va, len, protect));
+        }
+    }
+    (rva < first).then(|| (0, round(first.min(0x1000)), PAGE_READONLY))
+}
+
 /// VirtualProtect: the old protection must have somewhere to go (NULL or a bad pointer:
 /// ERROR_NOACCESS), the new one is one base protection (else ERROR_INVALID_PARAMETER). Inside
 /// a VirtualAlloc allocation the pages' protection is recorded (vprot.rs; a page not committed:
-/// ERROR_INVALID_ADDRESS) and the one before returned; elsewhere it was read/write/execute.
+/// ERROR_INVALID_ADDRESS) and the one before returned; elsewhere it is what VirtualQuery
+/// reports (`untracked`).
 // Wine: dlls/kernelbase/memory.c VirtualProtectEx; expected values virtual.c 3546-3556 and the
 // test_VirtualProtect table
 #[win32_derive::dllexport]
@@ -123,7 +226,8 @@ pub fn VirtualProtect(
             crate::kernel32::set_last_error(e);
             return false;
         }
-        None => PAGE_EXECUTE_READWRITE,
+        // Not VirtualAlloc's: what VirtualQuery reports there (issue 1456).
+        None => untracked(&ctx.memory, lpAddress).protect,
     };
     // (Checked valid above, or NULL on Win9x.)
     if !no_old {
