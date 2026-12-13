@@ -335,9 +335,8 @@ fn run() -> anyhow::Result<()> {
     }
 
     let mut candidates = Vec::new();
-    if state.module.bitness() == 64 && !args.functions {
-        anyhow::bail!("64-bit code is translated in function mode only (--functions)");
-    }
+    // Before discovery: a mode the module's code can't be translated in fails now, not after it.
+    state.module.check_mode(args.functions)?;
     if let Module::Windows(m) = &state.module {
         entry_points.extend(
             m.exports
