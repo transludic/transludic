@@ -31,6 +31,7 @@ import { diag, installDiag } from "./diag.js";
 import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
+import { showNoStorageNote } from "./storagenote.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
 import { envKey, envParams, hasEnvParam } from "./envname.js";
@@ -2443,6 +2444,7 @@ async function main() {
         if (m.ready) ready(m.ready);
         else if (m.error) fail(new Error(m.error));
         else if (m.log) host.console_write(m.log);
+        else if (m.ephemeral !== undefined) showNoStorageNote(document);
         else if (m.stats) {
           (globalThis as any).fileStats = m.stats;
           load.fileStats(m.stats);
