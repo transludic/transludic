@@ -51,6 +51,7 @@ pub mod bridge;
 mod caps;
 mod d3d;
 mod device;
+pub(crate) use device::float_color_key;
 pub mod execbuf;
 mod light;
 mod material;
