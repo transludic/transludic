@@ -7,6 +7,7 @@ use runtime::Context;
 
 use crate::{
     Ptr, RECT,
+    gdi32::{self, HDC},
     user32::{HWND, state},
 };
 
@@ -133,8 +134,41 @@ pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: b
     pending
 }
 
+/// FillRect. Wine: dlls/user32/uitools.c FillRect: a brush handle up to COLOR_MAX + 1 is the
+/// brush of system color (handle - 1) (GetSysColorBrush; 0 gives NULL, so the DC's own brush
+/// fills, as uitools.c test_FillRect checks); the brush is selected, the rectangle PatBlt'd with
+/// PATCOPY (device units of the rectangle as given: right and bottom excluded), and the DC's
+/// brush selected back when the select worked. 1 in every case. An unreadable rectangle, which
+/// faults on Windows and in Wine, is 0 here (faked).
 #[win32_derive::dllexport]
-pub fn FillRect(_ctx: &mut Context, _hDC: u32, _lprc: u32, _hbr: u32) -> i32 {
+pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
+    const COLOR_MAX: u32 = 30; // COLOR_MENUBAR
+    const PATCOPY: u32 = 0x00f0_0021;
+    let Some(r) = lprc.read(&ctx.memory) else {
+        crate::faked::faked!(
+            "user32",
+            "FillRect with an unreadable rectangle: 0, not an access violation"
+        );
+        return 0;
+    };
+    let hbr = if hbr <= COLOR_MAX + 1 {
+        super::GetSysColorBrush(ctx, (hbr as i32).wrapping_sub(1))
+    } else {
+        hbr
+    };
+    let prev = gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hbr));
+    gdi32::PatBlt(
+        ctx,
+        hDC,
+        r.left,
+        r.top,
+        r.right.wrapping_sub(r.left),
+        r.bottom.wrapping_sub(r.top),
+        PATCOPY,
+    );
+    if !prev.is_null() {
+        gdi32::SelectObject(ctx, hDC, prev);
+    }
     1
 }
 
@@ -151,74 +185,6 @@ pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) ->
 #[win32_derive::dllexport]
 pub fn GetIconInfo(_ctx: &mut Context, _hIcon: u32, _piconinfo: u32) -> bool {
     false
-}
-
-// provenance: wine-informed dlls/win32u/menu.c get_menu_item_info (LGPL-2.1-or-later)
-/// Wine: dlls/win32u/menu.c get_menu_item_info (not done here: faked).
-#[win32_derive::dllexport]
-pub fn GetMenuItemInfoW(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPosition: bool,
-    _lpmii: u32,
-) -> bool {
-    crate::faked::faked!(
-        "user32",
-        "GetMenuItemInfoW: menu item info isn't read or changed (FALSE)"
-    );
-    false
-}
-
-// provenance: wine-informed dlls/win32u/menu.c get_menu_item_info (LGPL-2.1-or-later)
-/// Wine: dlls/win32u/menu.c get_menu_item_info (not done here: faked).
-#[win32_derive::dllexport]
-pub fn GetMenuItemInfoA(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPosition: bool,
-    _lpmii: u32,
-) -> bool {
-    crate::faked::faked!(
-        "user32",
-        "GetMenuItemInfoA: menu item info isn't read or changed (FALSE)"
-    );
-    false
-}
-
-// provenance: wine-informed dlls/win32u/menu.c set_menu_item_info (LGPL-2.1-or-later)
-/// Wine: dlls/win32u/menu.c set_menu_item_info (not done here: faked).
-#[win32_derive::dllexport]
-pub fn SetMenuItemInfoW(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPositon: bool,
-    _lpmii: u32,
-) -> bool {
-    crate::faked::faked!(
-        "user32",
-        "SetMenuItemInfoW: menu item info isn't read or changed (TRUE)"
-    );
-    true
-}
-
-// provenance: wine-informed dlls/win32u/menu.c set_menu_item_info (LGPL-2.1-or-later)
-/// Wine: dlls/win32u/menu.c set_menu_item_info (not done here: faked).
-#[win32_derive::dllexport]
-pub fn SetMenuItemInfoA(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPositon: bool,
-    _lpmii: u32,
-) -> bool {
-    crate::faked::faked!(
-        "user32",
-        "SetMenuItemInfoA: menu item info isn't read or changed (TRUE)"
-    );
-    true
 }
 
 // ---- clipboard and hotkeys
@@ -374,6 +340,32 @@ pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
     format != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == format))
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserEnumClipboardFormats, server/clipboard.c
+/// enum_clipboard_formats: not open by this thread is 0 with ERROR_CLIPBOARD_NOT_OPEN; else the
+/// format after `format` in the order they were set (the first for 0), 0 past the last or for a
+/// format the clipboard hasn't, with ERROR_SUCCESS. (Wine also lists the formats it would
+/// synthesize; none are synthesized here, see GetClipboardData.)
+// provenance: wine-informed dlls/win32u/clipboard.c NtUserEnumClipboardFormats
+#[win32_derive::dllexport]
+pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
+    with_clipboard(|c| {
+        if c.open_here(ctx.thread_id).is_none() {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return 0;
+        }
+        let next = if format == 0 {
+            c.formats.first()
+        } else {
+            c.formats
+                .iter()
+                .position(|(f, _)| *f == format)
+                .and_then(|i| c.formats.get(i.saturating_add(1)))
+        };
+        crate::kernel32::set_last_error(0);
+        next.map_or(0, |(f, _)| *f)
+    })
 }
 
 /// Wine: dlls/win32u/clipboard.c NtUserGetClipboardOwner (server get_clipboard_info).

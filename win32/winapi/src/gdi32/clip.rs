@@ -72,8 +72,9 @@ pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
         }
         None => (v, gdi32::SIMPLEREGION),
     };
-    if kind != gdi32::RGN_ERROR && v.left < v.right && v.top < v.bottom {
-        // intersect_rect with the device rectangle.
+    // get_dc_device_rect: the device rectangle (here the visible one) when it isn't empty;
+    // intersect_rect with it whatever the result so far, ERROR included (issue 1432).
+    if v.left < v.right && v.top < v.bottom {
         let i = RECT {
             left: r.left.max(v.left),
             top: r.top.max(v.top),

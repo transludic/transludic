@@ -20,9 +20,13 @@ mod structure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_dsbase;
+#[cfg(test)]
 mod tests_farcall;
 #[cfg(test)]
 mod tests_farptr;
+#[cfg(test)]
+mod tests_outs;
 #[cfg(test)]
 mod tests_tcdos;
 
@@ -85,10 +89,13 @@ fn install_quiet_hook() {
 
 /// Whether the module being translated is 64-bit (x86-64) code. tc translates one module per
 /// run, and the register helpers below are free functions used throughout codegen.
-static LONG_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per thread, like FLAT_DOS below (parallel unit tests).
+thread_local! {
+    static LONG_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub fn long_mode() -> bool {
-    LONG_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    LONG_MODE.with(|f| f.get())
 }
 
 /// tc --sse: translate SSE/SSE2/SSE3 in 32-bit code too (64-bit code always has it), and have
@@ -158,10 +165,15 @@ thread_local! {
     static PREV_MOV_SS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-static FLAT_DOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Per thread, not per process: CodeGen::new sets it and the same thread generates (tc's other
+// threads only format and write the parts). A process-wide flag let parallel unit tests reset it
+// under each other (codegen::tests_farptr failed on main 417a6cc8).
+thread_local! {
+    static FLAT_DOS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn flat_dos() -> bool {
-    FLAT_DOS.load(std::sync::atomic::Ordering::Relaxed)
+    FLAT_DOS.with(|f| f.get())
 }
 
 /// Index of a segment register for Context::get_sreg/set_sreg/seg_base (x86 encoding order).
@@ -252,6 +264,11 @@ impl<'a> CodeGen<'a> {
                     "ctx.seg_base({})",
                     sreg_index(instr.memory_segment()).unwrap()
                 )),
+                // ds has base 0 except in a function that loads another selector into it
+                // (Watcom's startup reads the environment with ds = its selector).
+                DS if self.module.is_flat_dos() && self.ds_moves.get() => {
+                    expr.push("ctx.seg_base(3)".to_string())
+                }
                 CS | DS | ES | GS | SS => {}
                 FS => expr.push(format!("ctx.cpu.regs.fs_base")),
                 None => {}
@@ -659,16 +676,17 @@ pub struct CodeGen<'a> {
     cold: BTreeSet<u32>,
     cur_cold: std::cell::Cell<bool>,
     cold_edges: std::cell::Cell<usize>,
+    /// A flat DOS program's function that loads ds (mov/pop/lds): its ds-relative accesses
+    /// add ds's selector base, which the rest of the program's code takes as 0 (see
+    /// func::loads_ds).
+    ds_moves: std::cell::Cell<bool>,
 }
 
 impl<'a> CodeGen<'a> {
     pub fn new(state: &'a State, trace: bool, functions: bool, abi_trust: bool) -> Self {
-        FLAT_DOS.store(
-            state.module.is_flat_dos(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        FLAT_DOS.with(|f| f.set(state.module.is_flat_dos()));
         let long = state.module.bitness() == 64;
-        LONG_MODE.store(long, std::sync::atomic::Ordering::Relaxed);
+        LONG_MODE.with(|f| f.set(long));
         // 64-bit code doesn't have --abi-trust's register rules or frame lifting (EBP-keyed)
         // yet: see x64/PLAN.md.
         let abi_trust = abi_trust && !long;
@@ -739,6 +757,7 @@ impl<'a> CodeGen<'a> {
             cold: Default::default(),
             cur_cold: Default::default(),
             cold_edges: Default::default(),
+            ds_moves: Default::default(),
         }
     }
 
