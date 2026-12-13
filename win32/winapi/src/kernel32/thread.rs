@@ -789,10 +789,18 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 }
 
 /// A suspended thread (CREATE_SUSPENDED) starts when its count reaches 0. Returns the previous
-/// count.
+/// count. A child process's thread handle keeps its own count (child.rs).
+// Wine: dlls/kernelbase/thread.c ResumeThread (server/thread.c resume_thread)
 #[win32_derive::dllexport]
 pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
     let prev = match kernel32::lock().objects.get_mut(hThread) {
+        Some(Object::Process(p)) if p.thread => {
+            return p
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resume_thread();
+        }
         Some(Object::Thread(t)) => {
             let prev = t.suspend;
             t.suspend = prev.saturating_sub(1);
@@ -830,10 +838,23 @@ pub fn self_suspended() -> bool {
 /// The count goes up. Threads take turns (gil.rs), so another thread isn't running now: it
 /// stays where it is (in a wait, or waiting for its turn) until ResumeThread brings the count
 /// back to 0. A thread suspending itself hands the turn over now. Returns the previous count.
-/// (The Dark Engine's worker threads suspend themselves when told to stop.)
+/// (The Dark Engine's worker threads suspend themselves when told to stop.) A child process's
+/// thread handle keeps its own count (child.rs).
+// Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
+        Some(Object::Process(p)) if p.thread => {
+            let r = p
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .suspend_thread();
+            return r.unwrap_or_else(|err| {
+                kernel32::set_last_error(err);
+                u32::MAX
+            });
+        }
         // An ended thread can't be suspended (Wine: server/thread.c suspend_thread handler,
         // STATUS_ACCESS_DENIED; Wine's thread.c:609-610).
         Some(Object::Thread(t)) if t.exit_code.is_some() => {
