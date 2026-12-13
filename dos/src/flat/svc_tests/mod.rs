@@ -22,6 +22,7 @@ mod bios;
 mod default_vectors;
 mod dpmi;
 mod int21;
+mod planar;
 mod ports;
 mod real;
 mod retro;
