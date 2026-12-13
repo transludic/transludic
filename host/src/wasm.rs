@@ -135,6 +135,11 @@ impl AudioStream {
         true
     }
 
+    /// The stream's id in logs: its ring's address, as the page's audio lines give it.
+    pub fn id(&self) -> u32 {
+        self.ring as *const Ring as u32
+    }
+
     /// Whether the page is playing the stream now (its AudioContext runs): not before the user's
     /// first touch, nor while the page or the browser holds it suspended (a pause, a call).
     pub fn is_playing(&self) -> bool {

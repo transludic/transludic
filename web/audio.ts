@@ -326,6 +326,7 @@ export async function openAudio(
   await loaded;
   if (closedEarly.delete(countersAddr)) {
     // No player ever read it: the program may reuse the ring.
+    report(`audio: ring ${hex(countersAddr)} closed before its player was made: released`);
     Atomics.store(new Int32Array(memory.buffer, countersAddr, 4), RELEASED, 1);
     return;
   }
@@ -351,7 +352,7 @@ export async function openAudio(
   // Closed meanwhile: the ring may be another stream's already (RELEASED), not to be touched.
   if (rings.get(countersAddr)?.node !== node) return;
   publishAudioState(c.state, counters);
-  report(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
+  report(`audio: ring ${hex(countersAddr)}: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
     (c.state === "running" ? "" : " (tap to start)"));
   (globalThis as any).audioStats = audioStats;
   (globalThis as any).audioContext = c; // for tests (tools/dx_web.mjs)
@@ -403,14 +404,19 @@ function recordAudio(c: AudioContext, node: AudioNode) {
   node.connect(recorder.dest);
 }
 
+/** A ring's address as the program's logs give it (host/src/wasm.rs AudioStream::id). */
+const hex = (addr: number) => `0x${(addr >>> 0).toString(16)}`;
+
 /** The program closed the stream whose ring has its counters at `countersAddr` (host's
  * AudioStream dropped): its player stops and leaves the context. */
 export function closeAudio(countersAddr: number) {
   const ring = rings.get(countersAddr);
   if (!ring) {
+    report(`audio: ring ${hex(countersAddr)} closed before its player was made`);
     closedEarly.add(countersAddr);
     return;
   }
+  report(`audio: ring ${hex(countersAddr)} closed (${rings.size - 1} still open)`);
   rings.delete(countersAddr);
   // (Before the stop: once the player has it, it says the ring is free, RELEASED.)
   Atomics.store(ring.counters, RUNNING, 0);

@@ -13,6 +13,9 @@ use runtime::Context;
 
 use crate::{dllexport::win32flags, kernel32, winmm::state};
 
+#[path = "wave_trace.rs"]
+mod wave_trace;
+
 const MMSYSERR_NOERROR: u32 = 0;
 const MMSYSERR_BADDEVICEID: u32 = 2;
 const MMSYSERR_INVALHANDLE: u32 = 5;
@@ -259,13 +262,27 @@ fn thread_proc(
     notify: Notify,
     layout: wave_format::Layout,
     shared: Shared,
+    open_no: u32,
 ) {
     let mut blocks = Blocks::default();
+    // (THESEUS_WAVEOUT_TRACE) The blocks this thread leaves undone as it ends.
+    let left = |why: &str, blocks: &Blocks, receiver: &std::sync::mpsc::Receiver<u32>| {
+        if wave_trace::on() {
+            let waiting = receiver.try_iter().count();
+            wave_trace::event(format_args!(
+                "open #{open_no} (stream {:#x}): mixer thread ends ({why}); {} blocks handed to \
+                 the stream and {waiting} not yet taken are left without WHDR_DONE",
+                stream.id(),
+                blocks.queued.iter().filter(|b| b.0 != 0).count()
+            ));
+        }
+    };
     let done = |ctx: &mut Context, addr: u32| block_done(ctx, &notify, &shared.closed, addr);
 
     loop {
         // waveOutClose: the device is stopped; nothing more is played or reported.
         if shared.closed.load(std::sync::atomic::Ordering::Acquire) {
+            left("closed", &blocks, &receiver);
             return;
         }
         // waveOutReset: every block written so far is done, in order, without playing on.
@@ -307,7 +324,10 @@ fn thread_proc(
             let addr = match crate::gil::blocking(|| recv_within(&receiver, 50)) {
                 Ok(addr) => addr,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    left("its device closed or reopened", &blocks, &receiver);
+                    return;
+                }
             };
             // (waveOutWrite checked the header is guest memory; a WAVEHDR needn't be aligned, so
             // it is copied out rather than referenced.)
@@ -345,9 +365,22 @@ fn thread_proc(
             }
             stream.put_data(&samples);
             blocks.push(addr, block_len, out_len);
+            wave_trace::count(&wave_trace::RECEIVED);
         }
 
-        let (finished, played) = blocks.retire(stream.queued_bytes() as u32);
+        let in_stream = stream.queued_bytes() as u32;
+        let (finished, played) = blocks.retire(in_stream);
+        if wave_trace::on() {
+            use std::sync::atomic::Ordering::Relaxed;
+            wave_trace::PASSES.fetch_add(1, Relaxed);
+            wave_trace::OPEN_NO.store(open_no, Relaxed);
+            wave_trace::STREAM.store(stream.id(), Relaxed);
+            wave_trace::QUEUED.store(in_stream, Relaxed);
+            wave_trace::PLAYING.store(u32::from(stream.is_playing()), Relaxed);
+            wave_trace::PENDING.store(blocks.queued.len() as u32, Relaxed);
+            wave_trace::DONE.fetch_add(finished.len() as u32, Relaxed);
+            wave_trace::tick("mixer");
+        }
         for addr in finished {
             done(ctx, addr);
         }
@@ -520,6 +553,23 @@ pub fn waveOutOpen(
     };
     // A device opened again without waveOutClose: the old mixer thread stops (its sender goes
     // too, but a paused thread doesn't wait on it).
+    let open_no = if wave_trace::on() {
+        wave_trace::OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    } else {
+        0
+    };
+    wave_trace::event(format_args!(
+        "open #{open_no}: {} Hz {} ch {} bit, {notify:?}, stream {:#x}{}",
+        fmt.nSamplesPerSec,
+        fmt.nChannels,
+        fmt.wBitsPerSample,
+        stream.id(),
+        if state().wave.is_some() {
+            ", replacing the open device without waveOutClose"
+        } else {
+            ""
+        }
+    ));
     if let Some(old) = state().wave.as_ref() {
         old.closed.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -535,7 +585,7 @@ pub fn waveOutOpen(
     });
 
     kernel32::lock().create_thread(ctx, "winmm thread".to_string(), false, move |ctx| {
-        thread_proc(ctx, stream, receiver, notify, layout, shared)
+        thread_proc(ctx, stream, receiver, notify, layout, shared, open_no)
     });
 
     let hwo = HWO;
@@ -553,6 +603,7 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
     }
+    wave_trace::event(format_args!("waveOutReset"));
     drain_reset_blocks(ctx);
     let Some((reset, notify, closed, paused)) = state().wave.as_ref().map(|w| {
         (
@@ -659,6 +710,14 @@ fn set_paused(hwo: u32, paused: bool) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
     }
+    wave_trace::event(format_args!(
+        "{}",
+        if paused {
+            "waveOutPause"
+        } else {
+            "waveOutRestart"
+        }
+    ));
     let Some(w) = state().wave.as_ref().map(|w| w.paused.clone()) else {
         return MMSYSERR_INVALHANDLE;
     };
@@ -702,6 +761,7 @@ pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
     let Some(wave) = state().wave.take() else {
         return MMSYSERR_INVALHANDLE;
     };
+    wave_trace::event(format_args!("waveOutClose"));
     // The mixer thread stops reporting blocks now; dropping the sender ends it at its next wait.
     wave.closed
         .store(true, std::sync::atomic::Ordering::Release);
@@ -892,7 +952,9 @@ pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     const WAVERR_UNPREPARED: u32 = 34;
     // The handle first; the size isn't checked, as Wine's (issue 0943: a short size was
     // refused and the header read before the handle was checked).
+    wave_trace::tick("waveOutWrite");
     if !open_device(hwo) {
+        wave_trace::count(&wave_trace::INVALID);
         return MMSYSERR_INVALHANDLE;
     }
     if cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
@@ -911,9 +973,11 @@ pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     drain_reset_blocks(ctx);
     let flags = header.dwFlags.bits();
     if header.lpData == 0 || flags & WHDR::PREPARED.bits() == 0 {
+        wave_trace::count(&wave_trace::UNPREPARED);
         return WAVERR_UNPREPARED;
     }
     if flags & WHDR::INQUEUE.bits() != 0 {
+        wave_trace::count(&wave_trace::STILL_PLAYING);
         return WAVERR_STILLPLAYING;
     }
     let _ = crate::Ptr::<u32>::new(pwh.wrapping_add(24)).write(&mut ctx.memory, 0); // lpNext
@@ -929,6 +993,7 @@ pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     if wave.sender.send(pwh).is_err() {
         return MMSYSERR_INVALHANDLE;
     }
+    wave_trace::count(&wave_trace::WRITTEN);
     MMSYSERR_NOERROR
 }
 
