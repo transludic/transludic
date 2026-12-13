@@ -320,6 +320,18 @@ pub(crate) fn font_object(raw: &LogFontW, count: u32, out: u32, ansi: bool) -> (
 
 // --- strings ---------------------------------------------------------------------------------
 
+/// An "A" string's characters converted through the DC font's code page, and that code page.
+// Wine: dlls/gdi32/text.c text_mbtowc (GdiGetCodePage, then MultiByteToWideChar)
+fn text_a(mem: &Memory, hdc: HDC, addr: u32, count: usize) -> (Vec<u32>, u32) {
+    let cp = dc_code_page(hdc);
+    let bytes = guest::bytes(mem, addr, count).unwrap_or_default();
+    let text = crate::kernel32::mb_to_unicode(cp, 0, bytes)
+        .into_iter()
+        .map(u32::from)
+        .collect();
+    (text, cp)
+}
+
 fn read_a(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
     guest::bytes(mem, addr, count)
         .unwrap_or_default()
@@ -701,10 +713,12 @@ fn get_text_metrics(ctx: &mut Context, hdc: HDC, out: u32, ansi: bool) -> bool {
     if out == 0 {
         return false;
     }
+    let DcFont::Real(r, _) = &f;
+    let tm = with_realized_charset(r);
     let bytes = if ansi {
-        textmetric_a(f.tm())
+        textmetric_a(&tm)
     } else {
-        textmetric_w(f.tm())
+        textmetric_w(&tm)
     };
     guest::write_bytes(&mut ctx.memory, out, &bytes)
 }
@@ -999,7 +1013,16 @@ pub fn GetTextExtentExPointA(
     ) {
         return false;
     }
-    let text = read_a(&ctx.memory, lpszString, cchString as usize);
+    let (text, _) = text_a(&ctx.memory, hdc, lpszString, cchString as usize);
+    if text.len() != cchString as usize && (lpnFit != 0 || lpnDx != 0) {
+        // Wine copies each double-byte character's extent to both its bytes, and counts the fit
+        // in bytes (WideCharToMultiByte).
+        crate::faked::faked!(
+            kind: "differs",
+            "gdi32",
+            "GetTextExtentExPointA: a double-byte string's lpnFit and lpnDx are per character, not per byte"
+        );
+    }
     text_extent(ctx, hdc, &text, false, nMaxExtent, lpnFit, lpnDx, lpSize)
 }
 
@@ -1181,6 +1204,22 @@ fn realized_charset(r: &font::Realized, f: Option<&ttf_parser::Face>) -> u32 {
         Some(&(_, _, bit)) if r.font_signature(f)[4] & bit != 0 => want,
         _ => own,
     }
+}
+
+/// The font's TEXTMETRIC with tmCharSet the charset it realized with (realized_charset; Wine
+/// sets font->charset in select_font and reports it as tmCharSet). The face is parsed only when
+/// the LOGFONT asks for another charset than the face's own.
+// Wine: dlls/win32u/font.c select_font, freetype.c get_nearest_charset
+fn with_realized_charset(r: &Realized) -> TextMetric {
+    let mut tm = r.tm.clone();
+    if r.lf.charset != r.tm.charset {
+        let data = r.data();
+        let face = data
+            .as_deref()
+            .and_then(|d| ttf_parser::Face::parse(d, 0).ok());
+        tm.charset = realized_charset(r, face.as_ref()) as u8;
+    }
+    tm
 }
 
 /// The DC font's code page (Wine's dc_attr->font_code_page): its charset's ANSI code page
@@ -1716,7 +1755,7 @@ fn character_placement(
     text: &[u32],
     results: u32,
     flags: u32,
-    ansi: bool,
+    ansi: Option<u32>,
 ) -> u32 {
     if text.is_empty() {
         return 0;
@@ -1787,10 +1826,10 @@ fn character_placement(
         );
     }
     if r.out_string != 0 {
-        let bytes: Vec<u8> = if ansi {
-            set.iter()
-                .map(|&c| font::ansi_byte(c).map_or(b'?', |b| b as u8))
-                .collect()
+        // Wine: GetCharacterPlacementA converts lpOutString back with the font's code page.
+        let bytes: Vec<u8> = if let Some(cp) = ansi {
+            let units: Vec<u16> = set.iter().map(|&c| c as u16).collect();
+            crate::kernel32::unicode_to_mb(cp, &units)
         } else {
             set.iter().flat_map(|&c| (c as u16).to_le_bytes()).collect()
         };
@@ -1858,7 +1897,7 @@ pub fn GetCharacterPlacementW(
         return 0;
     }
     let text = read_w(&ctx.memory, lpString, nCount.max(0) as usize);
-    character_placement(ctx, hdc, &text, lpResults, dwFlags, false)
+    character_placement(ctx, hdc, &text, lpResults, dwFlags, None)
 }
 
 // Wine: dlls/gdi32/text.c GetCharacterPlacementA (the string through the ANSI code page,
@@ -1878,8 +1917,8 @@ pub fn GetCharacterPlacementA(
     if unreadable_string(&ctx.memory, "GetCharacterPlacementA", lpString, len) {
         return 0;
     }
-    let text = read_a(&ctx.memory, lpString, nCount.max(0) as usize);
-    character_placement(ctx, hdc, &text, lpResults, dwFlags, true)
+    let (text, cp) = text_a(&ctx.memory, hdc, lpString, nCount.max(0) as usize);
+    character_placement(ctx, hdc, &text, lpResults, dwFlags, Some(cp))
 }
 
 // --- font resources --------------------------------------------------------------------------
@@ -2520,7 +2559,14 @@ pub(crate) fn dc_bk_mode(hdc: HDC) -> i32 {
     gdi32::lock().dcs.get(hdc).map_or(0, |dc| dc.bk_mode)
 }
 
-pub(crate) fn read_text_a(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
+/// An "A" string through the DC font's code page (user32 DrawTextExA; Wine: GdiGetCodePage).
+pub(crate) fn read_text_a(mem: &Memory, hdc: HDC, addr: u32, count: usize) -> Vec<u32> {
+    text_a(mem, hdc, addr, count).0
+}
+
+/// An "A" string through CP_ACP (user32 TabbedTextOutA, GetTabbedTextExtentA: Wine's
+/// MultiByteToWideChar(CP_ACP)).
+pub(crate) fn read_text_acp(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
     read_a(mem, addr, count)
 }
 
@@ -2773,9 +2819,36 @@ pub fn ExtTextOutA(
     if unreadable_string(&ctx.memory, "ExtTextOutA", lpString, c as usize) {
         return false;
     }
-    let text = read_a(&ctx.memory, lpString, c as usize);
+    let (text, cp) = text_a(&ctx.memory, hdc, lpString, c as usize);
     let n = if options & ETO_PDY != 0 { 2 } else { 1 };
-    let dx = (lpDx != 0).then(|| read_ints(&ctx.memory, lpDx, (c as usize).saturating_mul(n)));
+    let dx = (lpDx != 0).then(|| {
+        let dx = read_ints(&ctx.memory, lpDx, (c as usize).saturating_mul(n));
+        if text.len() == c as usize {
+            return dx;
+        }
+        // A double-byte character's offset is the sum of its two bytes' (Wine: ExtTextOutA).
+        let bytes = guest::bytes(&ctx.memory, lpString, c as usize).unwrap_or_default();
+        let mut out = Vec::with_capacity(text.len().saturating_mul(n));
+        let mut i = 0;
+        while i < bytes.len() {
+            let step = if bytes
+                .get(i)
+                .is_some_and(|&b| crate::kernel32::is_lead_byte(cp, b))
+            {
+                2
+            } else {
+                1
+            };
+            for k in 0..n {
+                let sum = (0..step)
+                    .filter_map(|j| dx.get(i.saturating_add(j).saturating_mul(n).saturating_add(k)))
+                    .fold(0i32, |a, &v| a.wrapping_add(v));
+                out.push(sum);
+            }
+            i = i.saturating_add(step);
+        }
+        out
+    });
     let rect = read_rect(&ctx.memory, lprect);
     ext_text_out(ctx, hdc, x, y, options, rect, &text, dx)
 }
@@ -2903,10 +2976,11 @@ fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool)
     let Some((rest, names)) = outline_fields(r) else {
         return 0;
     };
+    let realized = with_realized_charset(r);
     let (tm, base) = if ansi {
-        (textmetric_a(&r.tm), OTM_A_SIZE)
+        (textmetric_a(&realized), OTM_A_SIZE)
     } else {
-        (textmetric_w(&r.tm), OTM_W_SIZE)
+        (textmetric_w(&realized), OTM_W_SIZE)
     };
     let encoded: Vec<Vec<u8>> = names
         .iter()
