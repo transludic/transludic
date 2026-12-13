@@ -75,6 +75,9 @@ pub fn StretchBlt(
     let bmp_dst = dc_dst.bitmap.1.clone();
     let mode = dc_dst.stretch_mode;
     drop(state);
+    // Wine: dibdrv_StretchBlt -> dibdrv_PutImage writes only get_clipped_rects of the DC's
+    // region; the stretch plan stays the unclipped one, so the pixels left are sampled the same.
+    let clip = super::draw_clip::DrawClip::of(hdcDest);
     // What is drawn: SRCCOPY into a 32-bit bitmap, from any source depth read_pixels converts.
     // Anything else draws nothing (faked): Wine does it all.
     if rop != SRCCOPY || bmp_dst.bit_count != 32 || !bmp_dst.palette.is_empty() {
@@ -209,6 +212,7 @@ pub fn StretchBlt(
         let at = usize::try_from(stored(&bmp_dst, r.dst))
             .unwrap_or(usize::MAX)
             .saturating_mul(dst_stride);
+        let row_clip = clip.row(i32::try_from(r.dst).unwrap_or(i32::MAX));
         let Some(dst_row) = u32::try_from(at)
             .ok()
             .and_then(|at| bmp_dst.pixels.checked_add(at))
@@ -217,6 +221,9 @@ pub fn StretchBlt(
             continue;
         };
         for (c, v) in cols.iter().zip(out.chunks_exact(4)) {
+            if !row_clip.contains(i32::try_from(c.dst).unwrap_or(i32::MAX)) {
+                continue;
+            }
             let i = usize::try_from(c.dst)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(4);
@@ -296,6 +303,12 @@ pub fn SetDIBitsToDevice(
     };
     let bmp_dst = dc_dst.bitmap.1.clone();
     drop(state);
+    if super::draw_clip::DrawClip::of(hdc).is_set() {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice on a DC with a clip region: drawn unclipped (Wine clips to it)"
+        );
+    }
     // What is drawn: all of a DIB_RGB_COLORS image from scan 0, rows inside both bitmaps,
     // into a 32-bit top-down bitmap. Anything else draws nothing (faked): Wine does it all.
     let inside = |x: u32, y: u32, w: u32, h: u32, bw: u32, bh: u32| {

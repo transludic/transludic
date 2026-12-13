@@ -690,11 +690,12 @@ pub(crate) fn unicode_to_cp1252(u: u16) -> Option<u8> {
 /// Convert between the ANSI code page (Windows-1252, or UTF-8 when asked for) and UTF-16.
 /// Lengths of -1 mean "nul-terminated, including the nul"; a destination size of 0 asks for
 /// the size needed.
+// Wine: dlls/kernelbase/locale.c MultiByteToWideChar (mbstowcs_sbcs)
 #[win32_derive::dllexport]
 pub fn MultiByteToWideChar(
     ctx: &mut Context,
     CodePage: u32,
-    _dwFlags: u32, /* MULTI_BYTE_TO_WIDE_CHAR_FLAGS */
+    dwFlags: u32, /* MULTI_BYTE_TO_WIDE_CHAR_FLAGS */
     lpMultiByteStr: Ptr<u8>,
     cbMultiByte: i32,
     lpWideCharStr: Ptr<u16>,
@@ -728,7 +729,11 @@ pub fn MultiByteToWideChar(
     let out: Vec<u16> = if CodePage == CP_UTF8 {
         String::from_utf8_lossy(&src).encode_utf16().collect()
     } else {
-        src.iter().map(|&b| cp1252_to_unicode(b)).collect()
+        // Wine: dlls/kernelbase/locale.c mbstowcs_sbcs (MB_USEGLYPHCHARS: the glyph table, which
+        // only 437 of ours has).
+        let cp = Sbcs::of(CodePage);
+        let glyphs = dwFlags & MB_USEGLYPHCHARS != 0;
+        src.iter().map(|&b| cp.to_unicode(b, glyphs)).collect()
     };
     if cchWideChar == 0 {
         return out.len() as i32;
@@ -745,11 +750,12 @@ pub fn MultiByteToWideChar(
     }
     n as i32
 }
+// Wine: dlls/kernelbase/locale.c WideCharToMultiByte (wcstombs_sbcs, wcstombs_sbcs_slow)
 #[win32_derive::dllexport]
 pub fn WideCharToMultiByte(
     ctx: &mut Context,
     CodePage: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
     lpWideCharStr: Ptr<u16>,
     cchWideChar: i32,
     lpMultiByteStr: Ptr<u8>,
@@ -786,12 +792,33 @@ pub fn WideCharToMultiByte(
     let out: Vec<u8> = if CodePage == CP_UTF8 {
         String::from_utf16_lossy(&src).into_bytes()
     } else {
+        if dwFlags & WC_COMPOSITECHECK != 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "WideCharToMultiByte WC_COMPOSITECHECK: a base character and a combining mark aren't composed first"
+            );
+        }
+        // Wine: dlls/kernelbase/locale.c wcstombs_sbcs (the WideCharTable: the character's
+        // own byte, else its best fit, else '?'), and wcstombs_sbcs_slow when there are flags,
+        // a default character or a used-default flag: a mapping is kept unless it is a best
+        // fit with WC_NO_BEST_FIT_CHARS, or '?' for a character that isn't '?'
+        // (is_valid_sbcs_mapping); the others become the default character.
+        let cp = Sbcs::of(CodePage);
+        let slow = dwFlags != 0 || lpDefaultChar.addr != 0 || lpUsedDefaultChar.addr != 0;
         src.iter()
             .map(|&u| {
-                unicode_to_cp1252(u).unwrap_or_else(|| {
+                let b = cp.table(u);
+                if !slow {
+                    return b;
+                }
+                let checked = dwFlags & WC_NO_BEST_FIT_CHARS != 0 || b == b'?';
+                if checked && cp.to_unicode(b, false) != u {
                     used_default = true;
                     default
-                })
+                } else {
+                    b
+                }
             })
             .collect()
     };
@@ -818,6 +845,64 @@ pub fn WideCharToMultiByte(
     }
     n as i32
 }
+const MB_USEGLYPHCHARS: u32 = 0x4;
+const WC_COMPOSITECHECK: u32 = 0x200;
+const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
+
+/// A single-byte code page's tables (Wine: the CPTABLEINFO of nls/c_<cp>.nls): CP_OEMCP is 437,
+/// every other one (CP_ACP, 1252, ...) Windows-1252 as before.
+#[derive(Clone, Copy)]
+enum Sbcs {
+    Cp1252,
+    Cp437,
+}
+
+impl Sbcs {
+    fn of(code_page: u32) -> Self {
+        match code_page {
+            CP_OEMCP | 437 => Sbcs::Cp437,
+            _ => Sbcs::Cp1252,
+        }
+    }
+
+    /// MultiByteTable (with `glyphs`, the glyph table where the code page has one).
+    fn to_unicode(self, b: u8, glyphs: bool) -> u16 {
+        match self {
+            Sbcs::Cp1252 => cp1252_to_unicode(b),
+            Sbcs::Cp437 => {
+                if glyphs && let Some(&(_, g)) = super::cp437::GLYPHS.iter().find(|&&(x, _)| x == b)
+                {
+                    return g;
+                }
+                match b.checked_sub(0x80) {
+                    Some(i) => super::cp437::HIGH.get(usize::from(i)).copied().unwrap_or(0),
+                    None => u16::from(b),
+                }
+            }
+        }
+    }
+
+    /// WideCharTable: `u`'s own byte, else its best fit, else '?'.
+    fn table(self, u: u16) -> u8 {
+        match self {
+            Sbcs::Cp1252 => super::unicode_to_cp1252_best_fit(u),
+            Sbcs::Cp437 => {
+                if u < 0x80 {
+                    return u as u8;
+                }
+                if let Some(i) = super::cp437::HIGH.iter().position(|&c| c == u) {
+                    return 0x80u8.wrapping_add(i as u8);
+                }
+                super::cp437::BEST_FIT
+                    .binary_search_by_key(&u, |&(c, _)| c)
+                    .ok()
+                    .and_then(|i| super::cp437::BEST_FIT.get(i))
+                    .map_or(b'?', |&(_, b)| b)
+            }
+        }
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn GetOEMCP(_ctx: &mut Context) -> u32 {
     437 // the US OEM code page, alongside GetACP's 1252
