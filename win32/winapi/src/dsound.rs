@@ -526,9 +526,36 @@ struct Buffer {
     /// A DSBCAPS_LOCDEFER buffer has been placed (AcquireResources or Play): GetStatus reports
     /// DSBSTATUS_LOCSOFTWARE only then (issue 1365; dsound8.c test_AcquireResources, Windows).
     placed: bool,
+    /// A one-shot the mixer has read to its end, not yet heard to its end: it still reports
+    /// DSBSTATUS_PLAYING (Windows: dsound.c:1108 reads PLAYING right after Play of a 10 ms
+    /// one-shot) and holds the notifications of its last mix, until `Ending::at` (State::settle).
+    ending: Option<Ending>,
+}
+
+/// See `Buffer::ending`.
+struct Ending {
+    /// Host milliseconds (host().time()) when it is heard to its end, at most PLAY_LAG_MS after
+    /// the mixer read it: Wine keeps a one-shot STATE_STOPPING, playing, for one mixing period
+    /// more (dlls/dsound/mixer.c cp_fields).
+    at: u32,
+    /// The notification events its last mix passed (offsets, then DSBPN_OFFSETSTOP), signalled
+    /// once it stops: Windows reads it stopped once its end notification fired (dsound.c:1786).
+    events: Vec<u32>,
 }
 
 impl Buffer {
+    /// Stop a one-shot that is being heard to its end (`ending`) now: its held events, to
+    /// signal. Play, Stop and the mixer's settling end it this way.
+    fn end_now(&mut self) -> Vec<u32> {
+        match self.ending.take() {
+            Some(ending) => {
+                self.playing = false;
+                ending.events
+            }
+            None => Vec::new(),
+        }
+    }
+
     /// Source frames written ahead of the cursor by a streaming buffer the program refills as
     /// it plays (see `refills`), or None for any other buffer.
     fn fresh_frames(&self) -> Option<f64> {
@@ -1039,8 +1066,11 @@ impl State {
     fn mix_chunk(&mut self, mem: &Memory, frames: usize, fresh_only: bool) {
         let mut mixed = [(0f32, 0f32); CHUNK_FRAMES];
         let mixed = &mut mixed[..frames];
-        for buffer in self.buffers.values_mut() {
-            if !buffer.playing || buffer.primary || buffer.size == 0 {
+        // One-shots the mixer reads to their end here: (buffer, output frames of theirs, the
+        // index of their first event from this chunk).
+        let mut ended: Vec<(u32, usize, usize)> = Vec::new();
+        for (&id, buffer) in self.buffers.iter_mut() {
+            if !buffer.playing || buffer.ending.is_some() || buffer.primary || buffer.size == 0 {
                 continue;
             }
             let mut n = frames;
@@ -1067,7 +1097,35 @@ impl State {
                 .filters
                 .entry(rate)
                 .or_insert_with(|| Filter::new(rate, HOST_RATE));
+            let (before, first_event) = (buffer.mixed, buffer.events.len());
             buffer.mix(mem, &mut mixed[..n], filter, &mut self.scratch);
+            if !buffer.playing {
+                let step = buffer.format.rate as f64 / HOST_RATE as f64;
+                let frames = ((buffer.mixed - before) / step).ceil() as usize;
+                ended.push((id, frames, first_event));
+            }
+        }
+        if !ended.is_empty() {
+            // Heard to its end once the host has played what it holds now and this chunk's
+            // frames of it; at most PLAY_LAG_MS on, as its play cursor (Buffer::positions).
+            let queued = self.stream().queued_bytes() / HOST_FRAME_BYTES;
+            let now = host::host().time();
+            for (id, frames, first_event) in ended {
+                let Some(buffer) = self.buffers.get_mut(&id) else {
+                    continue;
+                };
+                let ms = ((queued as usize + frames) as f64 * 1000.0 / HOST_RATE as f64)
+                    .min(PLAY_LAG_MS)
+                    .ceil() as u32;
+                let events = buffer
+                    .events
+                    .split_off(first_event.min(buffer.events.len()));
+                buffer.playing = true;
+                buffer.ending = Some(Ending {
+                    at: now.wrapping_add(ms),
+                    events,
+                });
+            }
         }
 
         let mut bytes = Vec::with_capacity(frames * HOST_FRAME_BYTES as usize);
@@ -1092,6 +1150,24 @@ impl State {
         self.buffers
             .values_mut()
             .flat_map(|b| std::mem::take(&mut b.events))
+            .collect()
+    }
+
+    /// Stop the one-shots heard to their end by now (`Buffer::ending`): their held events, to
+    /// signal once the lock is let go.
+    fn settle(&mut self) -> Vec<u32> {
+        if !self.buffers.values().any(|b| b.ending.is_some()) {
+            return Vec::new();
+        }
+        let now = host::host().time();
+        self.buffers
+            .values_mut()
+            .filter(|b| {
+                b.ending
+                    .as_ref()
+                    .is_some_and(|e| now.wrapping_sub(e.at) as i32 >= 0)
+            })
+            .flat_map(|b| b.end_now())
             .collect()
     }
 }
@@ -1357,6 +1433,7 @@ fn top_up(mem: &Memory) {
     if state.buffers.is_empty() || !state.stream.as_ref().is_some_and(|s| s.is_playing()) {
         return;
     }
+    let mut events = state.settle();
     let target = target_queue_bytes();
     for _ in 0..MAX_CHUNKS_PER_PUMP {
         let queued = state.stream().queued_bytes();
@@ -1367,7 +1444,7 @@ fn top_up(mem: &Memory) {
         state.mix_chunk(mem, frames.min(CHUNK_FRAMES), fresh_only());
         MIXER_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let events = state.take_events();
+    events.extend(state.take_events());
     drop(guard);
     signal_events(events);
 }
@@ -1378,15 +1455,17 @@ fn pump_with(ctx: &mut Context, run_timers: bool) {
     if crate::winmm::in_timer() {
         return;
     }
-    let Ok(state) = STATE.lock() else { return };
+    let Ok(mut state) = STATE.lock() else { return };
     let idle = match state.as_ref() {
         Some(state) => state.buffers.is_empty(),
         None => true,
     };
-    drop(state);
     if idle {
         return;
     }
+    let settled = state.as_mut().map(State::settle).unwrap_or_default();
+    drop(state);
+    signal_events(settled);
 
     let target = target_queue_bytes();
     for _ in 0..MAX_CHUNKS_PER_PUMP {
@@ -2064,6 +2143,7 @@ pub mod IDirectSound {
                 orig_rate: format.rate,
                 locks: Vec::new(),
                 placed: false,
+                ending: None,
                 raw_format,
                 format,
                 primary,
@@ -2198,6 +2278,7 @@ pub mod IDirectSound {
             orig_rate: original.orig_rate,
             locks: Vec::new(),
             placed: false,
+            ending: None,
             raw_format: original.raw_format.clone(),
             primary: original.primary,
             caps_flags: original.caps_flags,
@@ -2714,8 +2795,12 @@ pub mod IDirectSoundBuffer {
             return DSERR_INVALIDPARAM;
         }
         pump_from_app(ctx);
-        let state = lock();
+        let mut state = lock();
+        // A one-shot heard to its end stops here too (pump doesn't run inside a timer callback).
+        let settled = state.settle();
         let Some(buffer) = state.buffers.get(&this) else {
+            drop(state);
+            signal_events(settled);
             return DSERR_INVALIDPARAM;
         };
         let mut status = 0;
@@ -2732,6 +2817,7 @@ pub mod IDirectSoundBuffer {
             status |= DSBSTATUS_LOCSOFTWARE;
         }
         drop(state);
+        signal_events(settled);
         ctx.memory.write::<u32>(lpdwStatus, status);
         DS_OK
     }
@@ -2990,6 +3076,9 @@ pub mod IDirectSoundBuffer {
             ));
         }
         let buffer = state.buffers.get_mut(&this).unwrap();
+        // A one-shot still being heard to its end stops first, its held events signalled: this
+        // Play starts it over, as one after its end.
+        let ended = buffer.end_now();
         if !buffer.playing {
             buffer.mixed = 0.0;
             buffer.refills = 0;
@@ -3000,6 +3089,7 @@ pub mod IDirectSoundBuffer {
             buffer.cursor = 0.0;
         }
         drop(state);
+        signal_events(ended);
         // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play: IMediaObject::Discontinuity(0)
         // on each effect, every Play (dsound8.c test_effects counts one per Play).
         crate::dsound8::fx_discontinuity(ctx, this);
@@ -3012,14 +3102,17 @@ pub mod IDirectSoundBuffer {
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        // Stop leaves the cursor alone; a later Play resumes from here.
+        // Stop leaves the cursor alone; a later Play resumes from here. A one-shot being heard
+        // to its end stops now, signalling the events its end held (DSBPN_OFFSETSTOP among
+        // them), once.
+        let ended = buffer.end_now();
         let was_playing = buffer.playing;
         buffer.playing = false;
         buffer.trace.stops += 1;
         // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop
         // Wine: buffer.c IDirectSoundBufferImpl_Stop -> DSOUND_CheckEvent(This, 0, 0): a buffer
         // that was playing signals its DSBPN_OFFSETSTOP events.
-        let stops: Vec<u32> = if was_playing {
+        let mut stops: Vec<u32> = if was_playing {
             buffer
                 .notifies
                 .iter()
@@ -3029,6 +3122,7 @@ pub mod IDirectSoundBuffer {
         } else {
             Vec::new()
         };
+        stops.extend(ended);
         drop(state);
         signal_events(stops);
         DS_OK
@@ -3471,6 +3565,7 @@ mod tests {
             orig_rate: rate,
             locks: Vec::new(),
             placed: false,
+            ending: None,
             raw_format: Vec::new(),
             primary: false,
             caps_flags: DSBCAPS_FLAGS::empty(),
@@ -3877,6 +3972,10 @@ mod dsound_setfx_tests;
 #[cfg(test)]
 #[path = "dsound_waitpump_tests.rs"]
 mod dsound_waitpump_tests;
+
+#[cfg(test)]
+#[path = "dsound_ending_tests.rs"]
+mod dsound_ending_tests;
 
 /// Whether `buffer` is the primary buffer.
 pub(crate) fn is_primary(buffer: u32) -> bool {
