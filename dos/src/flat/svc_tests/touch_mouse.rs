@@ -39,7 +39,7 @@ fn mouse_to_puts_the_pointer_under_the_finger() {
         // A drag: the counters get the frame pixels moved.
         mouse_to(&mut state(), 65, 140, false);
         assert_eq!(pos(&mut c), (130, 140));
-        assert_eq!(mickeys(&mut c), (30, -20));
+        assert_eq!(mickeys(&mut c), (15, -10), "the frame pixels moved");
         // A program's own range (X-COM: 0-319 x 0-199) maps the frame onto it.
         c.cpu.regs.set_ax(0x0007);
         c.cpu.regs.set_cx(0);
@@ -143,7 +143,7 @@ fn a_landing_moves_a_cursor_drawn_from_the_counters() {
         assert_eq!(mickeys(&mut c), (0, 0));
         // A drag after it: the frame pixels moved, as before.
         mouse_to(&mut state(), 80, 160, false);
-        assert_eq!(mickeys(&mut c), (10, -10));
+        assert_eq!(mickeys(&mut c), (5, -5));
         // A program that stops reading the counters still gets its buttons.
         mouse_to(&mut state(), 5, 5, true);
         state().mouse.button(0, true);

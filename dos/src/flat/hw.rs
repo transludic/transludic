@@ -1546,9 +1546,11 @@ pub(crate) fn mouse_to(st: &mut super::State, x: i32, y: i32, home: bool) {
             .unwrap_or(0)
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     };
-    let (x, y) = (up(x, size.0, frame.0), up(y, size.1, frame.1));
+    // The counters get the frame pixels moved, as before the scaling: a 3D view's turn rate
+    // (Duke Nukem 3D, published, turns by them without pointer lock) stays what it was.
     let moved = st.hw.last_abs.filter(|_| !home);
     let mickeys = moved.map_or((0, 0), |(lx, ly)| (x.wrapping_sub(lx), y.wrapping_sub(ly)));
-    st.mouse.place((x, y), size, mickeys, home);
     st.hw.last_abs = Some((x, y));
+    let at = (up(x, size.0, frame.0), up(y, size.1, frame.1));
+    st.mouse.place(at, size, mickeys, home);
 }
