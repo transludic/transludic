@@ -496,7 +496,12 @@ impl SoundBlaster {
             return;
         }
         let rate = self.stream.as_ref().map_or(22050, |s| s.1);
-        let dry = rate * 4 * DRY_MS / 1000;
+        // Bytes (16-bit stereo) and frames per 10 ms block at `rate`.
+        let dry = rate
+            .saturating_mul(4 * DRY_MS)
+            .checked_div(1000)
+            .unwrap_or(0);
+        let block = (rate as usize).checked_div(100).unwrap_or(0);
         while self.stream_wants(rate)
             && (!dry_only
                 || self
@@ -505,7 +510,7 @@ impl SoundBlaster {
                     .is_some_and(|s| s.0.queued_bytes() < dry))
         {
             self.frames.clear();
-            self.frames.resize(rate as usize / 100, (0, 0));
+            self.frames.resize(block, (0, 0));
             self.send(rate, ticks);
         }
     }
