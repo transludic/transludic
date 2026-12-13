@@ -62,14 +62,14 @@ fn cp_table(code_page: u32) -> Option<CpTable> {
         }
     };
     let mut lead_bytes = [0u8; 12];
-    for (i, &(lo, hi)) in super::dbcs::lead_byte_ranges(code_page)
-        .unwrap_or(&[])
-        .iter()
-        .take(6)
-        .enumerate()
+    // At most 6 ranges: the pairs run out with the 12 bytes.
+    for (pair, &(lo, hi)) in lead_bytes
+        .chunks_exact_mut(2)
+        .zip(super::dbcs::lead_byte_ranges(code_page).unwrap_or(&[]))
     {
-        if let Some(pair) = lead_bytes.get_mut(2 * i..2 * i + 2) {
-            pair.copy_from_slice(&[lo, hi]);
+        if let [a, b] = pair {
+            *a = lo;
+            *b = hi;
         }
     }
     Some(CpTable {
