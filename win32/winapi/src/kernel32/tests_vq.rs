@@ -166,3 +166,61 @@ fn protection_set_outside_virtualalloc_sticks() {
         },
     );
 }
+
+// Wine: dlls/kernel32/tests/virtual.c 3864-3877 and 3906-3929 (test_mapping protections; they
+// pass on Windows): a view is MEM_MAPPED, allocated with the protection its access asks for
+// (kernelbase/memory.c MapViewOfFileEx: FILE_MAP_WRITE read/write, FILE_MAP_READ read-only,
+// FILE_MAP_EXECUTE the execute form), and a VirtualProtect of a view ends with it (issue 1515).
+/// A view of a file mapping reports MEM_MAPPED with its access's protection, and a view mapped
+/// again after UnmapViewOfFile starts from that protection, not the old view's VirtualProtect.
+#[test]
+fn mapped_views_have_their_access_protection() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::mapped_views_have_their_access_protection"
+        ),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x40_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
+            let info = |ctx: &mut runtime::Context, a: u32| -> [u32; 7] {
+                assert_eq!(VirtualQuery(ctx, a, INFO, 28), 28);
+                std::array::from_fn(|i| ctx.memory.read::<u32>(INFO + 4 * i as u32))
+            };
+            let paging = crate::HANDLE::invalid();
+            // PAGE_EXECUTE_READWRITE mapping, one page.
+            let m = CreateFileMappingA(&mut ctx, paging, 0, 0x40, 0, 0x1000, 0);
+            assert!(!m.is_null());
+            for _ in 0..2 {
+                // FILE_MAP_READ | FILE_MAP_WRITE | FILE_MAP_EXECUTE
+                let view = MapViewOfFile(&mut ctx, m, 0x26, 0, 0, 0);
+                assert_ne!(view, 0);
+                assert!(VirtualProtect(&mut ctx, view, 0x1000, 0x01, 0x3100));
+                assert_eq!(ctx.memory.read::<u32>(0x3100), 0x40, "old protection");
+                // Base, allocation base, PAGE_EXECUTE_READWRITE, a page, MEM_COMMIT,
+                // PAGE_NOACCESS, MEM_MAPPED.
+                assert_eq!(
+                    info(&mut ctx, view),
+                    [view, view, 0x40, 0x1000, 0x1000, 0x01, 0x4_0000]
+                );
+                assert!(VirtualProtect(&mut ctx, view, 0x1000, 0x80, 0x3100));
+                assert!(UnmapViewOfFile(&mut ctx, view));
+            }
+            // FILE_MAP_READ: read-only.
+            let view = MapViewOfFile(&mut ctx, m, 0x04, 0, 0, 0);
+            assert_ne!(view, 0);
+            assert_eq!(
+                info(&mut ctx, view),
+                [view, view, 0x02, 0x1000, 0x1000, 0x02, 0x4_0000]
+            );
+            assert!(UnmapViewOfFile(&mut ctx, view));
+            assert!(CloseHandle(&mut ctx, m));
+        },
+    );
+}
