@@ -36,6 +36,7 @@ mod locale;
 mod locale_data;
 #[cfg(test)]
 mod lstrcatw_tests;
+pub(crate) mod mailslot;
 mod memstatus_wine;
 mod misc;
 pub(crate) mod ms_sort;
@@ -83,6 +84,7 @@ pub use legacy::*;
 pub use lfile::*;
 pub use load_module::*;
 pub use locale::*;
+pub use mailslot::*;
 pub use misc::*;
 pub use nls::*;
 pub use pipe::*;
@@ -133,6 +135,8 @@ mod tests_gsize;
 mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_load_file;
+#[cfg(test)]
+mod tests_mailslot;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
