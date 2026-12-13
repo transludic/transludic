@@ -98,6 +98,13 @@ fn open_mutex() {
         for _ in 0..31 {
             assert_eq!(WaitForSingleObject(&mut ctx, created, u32::MAX), 0);
         }
+        // sync.c 319-323: GENERIC_READ | GENERIC_WRITE has no SYNCHRONIZE: the wait fails (and
+        // takes no count, so the 32 releases below leave the mutex unowned).
+        set_last_error(DEADBEEF);
+        let opened = OpenMutexA(&mut ctx, 0x8000_0000 | 0x4000_0000, false, Ptr::new(name));
+        assert!(!opened.is_null());
+        assert_eq!(WaitForSingleObject(&mut ctx, opened, u32::MAX), u32::MAX);
+        assert!(CloseHandle(&mut ctx, opened));
 
         let mut failed = 0u32;
         for i in 0..32 {
@@ -202,37 +209,6 @@ fn open_semaphore_and_timer() {
             assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
             assert!(CloseHandle(&mut ctx, timer));
             assert!(CloseHandle(&mut ctx, sem));
-        },
-    );
-}
-
-/// sync.c test_mutex 320-323: a handle opened with GENERIC_READ | GENERIC_WRITE has no
-/// SYNCHRONIZE, so Windows fails the wait on it. Handles alias objects here, so the wait
-/// succeeds: the open names the "differs" site (never silent). GENERIC_ALL doesn't.
-#[test]
-fn open_with_less_access_is_logged() {
-    in_own_process(
-        concat!(module_path!(), "::open_with_less_access_is_logged"),
-        || {
-            let mut ctx = context();
-            init_state(0x40_0000, 0..0);
-            let name = put_a(&mut ctx, 0x2000, "WineTestMutex");
-            let created = CreateMutexA(&mut ctx, Ptr::new(0), false, Ptr::new(name));
-            assert!(!created.is_null());
-            let hits = |kind: &str| {
-                crate::faked::snapshot()
-                    .into_iter()
-                    .filter(|(k, area, what, _)| {
-                        *k == kind && *area == "kernel32" && what.contains("per-handle access")
-                    })
-                    .count()
-            };
-            let h = OpenMutexA(&mut ctx, 0x1000_0000, false, Ptr::new(name)); // GENERIC_ALL
-            assert!(!h.is_null());
-            assert_eq!(hits("differs"), 0);
-            let h = OpenMutexA(&mut ctx, 0x8000_0000 | 0x4000_0000, false, Ptr::new(name));
-            assert!(!h.is_null());
-            assert_eq!(hits("differs"), 1);
         },
     );
 }

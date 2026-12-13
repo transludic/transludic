@@ -159,6 +159,8 @@ mod tests_sweep2;
 #[cfg(test)]
 mod tests_sweep3;
 #[cfg(test)]
+mod tests_sync_alias;
+#[cfg(test)]
 mod tests_sync_open;
 #[cfg(test)]
 mod tests_terminate;
