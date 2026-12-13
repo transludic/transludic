@@ -269,6 +269,44 @@ const TABLE_8: [[u8; 3]; 256] = [
     [0xff, 0xff, 0xff],
 ];
 
+// provenance: wine-data dlls/win32u/dib.c get_default_color_table (LGPL-2.1-or-later)
+/// Wine's 4-bit default colour table (get_default_color_table, table_4: the 16 VGA colours,
+/// RGBQUADs, blue first).
+const TABLE_4: [[u8; 3]; 16] = [
+    [0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x80],
+    [0x00, 0x80, 0x00],
+    [0x00, 0x80, 0x80],
+    [0x80, 0x00, 0x00],
+    [0x80, 0x00, 0x80],
+    [0x80, 0x80, 0x00],
+    [0x80, 0x80, 0x80],
+    [0xc0, 0xc0, 0xc0],
+    [0x00, 0x00, 0xff],
+    [0x00, 0xff, 0x00],
+    [0x00, 0xff, 0xff],
+    [0xff, 0x00, 0x00],
+    [0xff, 0x00, 0xff],
+    [0xff, 0xff, 0x00],
+    [0xff, 0xff, 0xff],
+];
+
+/// The colour table Wine gives a device bitmap of `bpp` bits (dlls/win32u/dib.c
+/// get_default_color_table: black and white at 1 bit, table_4 at 4, table_8 at 8); none at
+/// other depths.
+pub(crate) fn default_color_table(bpp: u8) -> Box<[COLORREF]> {
+    let rgb = |&[b, g, r]: &[u8; 3]| COLORREF::from_rgb(r, g, b);
+    match bpp {
+        1 => Box::new([
+            COLORREF::from_rgb(0, 0, 0),
+            COLORREF::from_rgb(0xff, 0xff, 0xff),
+        ]),
+        4 => TABLE_4.iter().map(rgb).collect(),
+        8 => TABLE_8.iter().map(rgb).collect(),
+        _ => Box::new([]),
+    }
+}
+
 // provenance: wine-port dlls/win32u/palette.c NtGdiCreateHalftonePalette (LGPL-2.1-or-later)
 /// CreateHalftonePalette: a logical palette of Wine's 256 halftone colours, flags 0.
 // Wine: dlls/win32u/palette.c NtGdiCreateHalftonePalette (get_default_color_table(8) whatever
