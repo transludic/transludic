@@ -52,6 +52,9 @@ guest_feature() {
         dxp_prog) echo "-F runtime/guest-256m" ;;
         # Duke Nukem 3D: its heap ends near 14 MB (duke3d/NOTES.md).
         duk_prog) echo "-F runtime/guest-64m" ;;
+        # The DOS demos (deusex-web demosweb/demos.sh): dos::flat's heap ends at the VBE framebuffer
+        # (LFB_BASE, 56 MB), which a 64 MB guest still holds; the real-mode ones (foa, gk1) use 1 MB.
+        sam_prog|ihnm_prog|sw_prog|foa_prog|ewj_prog|xcm_prog|gk1_prog|ssk_prog) echo "-F runtime/guest-64m" ;;
         # Hitman: Blood Money: its guest top reaches 643 MB (deusex-web hitmanbm/NOTES.md).
         hbm_prog) echo "-F runtime/guest-768m" ;;
         # The Blood Money demo hybrid (deusex-web hbmdemo/NOTES.md): the same exe, M00 only.

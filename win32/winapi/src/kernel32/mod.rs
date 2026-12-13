@@ -122,6 +122,8 @@ mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;
 #[cfg(test)]
+mod tests_datafile;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_dots;
@@ -168,6 +170,8 @@ mod tests_sync_alias;
 #[cfg(test)]
 mod tests_sync_open;
 #[cfg(test)]
+mod tests_teblocale;
+#[cfg(test)]
 mod tests_terminate;
 #[cfg(test)]
 mod tests_threadcp;
@@ -183,6 +187,8 @@ mod tests_tlj6;
 mod tests_tlj_review;
 #[cfg(test)]
 mod tests_volguid;
+#[cfg(test)]
+mod tests_volpath;
 #[cfg(test)]
 mod tests_vprot;
 #[cfg(test)]

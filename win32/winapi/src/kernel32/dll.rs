@@ -428,7 +428,7 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
 // provenance: wine-informed dlls/kernelbase/loader.c LoadLibraryExW (lines 573-583) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A library name without its trailing spaces (all but the first character's).
 // Wine: dlls/kernelbase/loader.c LoadLibraryExW ("library name has trailing spaces")
-fn trim_trailing_spaces(name: &str) -> &str {
+pub(super) fn trim_trailing_spaces(name: &str) -> &str {
     let t = name.trim_end_matches(' ');
     if t.is_empty() {
         name.get(..1).unwrap_or(name)

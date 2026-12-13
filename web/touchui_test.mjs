@@ -27,6 +27,12 @@ writeFileSync(join(hostedDir, "touchui.mjs"), readFileSync(join(dir, "touchui.mj
 writeFileSync(join(hostedDir, "frames.mjs"), readFileSync(join(dir, "frames.mjs"), "utf8"));
 writeFileSync(join(hostedDir, "config.mjs"), "export const HOSTED = true, SHIP_DUKE = false, SHIP_SC = false, SHIP_UT = false;\n");
 const hosted = await import(join(hostedDir, "touchui.mjs"));
+// And as a page that ships Duke (SHIP_DUKE).
+const dukeDir = mkdtempSync(join(tmpdir(), "touchui-test-duke-"));
+writeFileSync(join(dukeDir, "touchui.mjs"), readFileSync(join(dir, "touchui.mjs"), "utf8"));
+writeFileSync(join(dukeDir, "frames.mjs"), readFileSync(join(dir, "frames.mjs"), "utf8"));
+writeFileSync(join(dukeDir, "config.mjs"), "export const HOSTED = false, SHIP_DUKE = true, SHIP_SC = false, SHIP_UT = false;\n");
+const withDuke = await import(join(dukeDir, "touchui.mjs"));
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** The controls' press timing alone: act() on an object with only the state it uses. */
@@ -205,6 +211,53 @@ await test("the Oddworld: Abe's Oddysee demo: the arrows on the stick, Shift at 
   assert(l.press >= 100, `press ${l.press}`);
   assert(l.strip.map((k) => k.key).join() === "Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit0", "GameSpeak strip");
   assert(hosted.touchLayoutFor("abe_prog") === undefined, "not in a hosted build");
+});
+
+await test("the translated DOS demos: a layout each on the dev page, none hosted; their games' keys", async () => {
+  const progs = ["sam_prog", "ihnm_prog", "foa_prog", "gk1_prog", "xcm_prog", "sw_prog", "ewj_prog", "ssk_prog"];
+  for (const p of progs) {
+    const l = touchLayoutFor(p);
+    assert(l, `${p}: a layout on the dev page`);
+    assert(hosted.touchLayoutFor(p) === undefined, `${p}: not in a hosted build`);
+    const keys = l.buttons.map((b) => b.action?.key ?? `mouse${b.action?.mouse}`);
+    // Every demo can answer a prompt and leave a screen by touch alone.
+    assert(keys.includes("Escape"), `${p}: Escape (${keys})`);
+    assert(keys.includes("Enter"), `${p}: Enter (${keys})`);
+  }
+  const by = (p) => Object.fromEntries(touchLayoutFor(p).buttons.map((b) => [b.label, b.action]));
+  // The point-and-click ones: no stick and no look (a tap is a click where the finger is); the
+  // right button where the game cycles its cursor with it; presses outlast a slow game's frame.
+  for (const p of ["sam_prog", "ihnm_prog", "foa_prog", "gk1_prog", "xcm_prog"]) {
+    const l = touchLayoutFor(p);
+    assert(!l.stick && !l.look, `${p}: touch is the mouse`);
+    assert(l.press >= 100, `${p}: press ${l.press}`);
+  }
+  assert(by("sam_prog").Cursor?.mouse === 2 && by("gk1_prog").Cursor?.mouse === 2, "Cursor: the right button");
+  // Shadow Warrior: the Build engine's defaults (SW.CFG), as Duke's.
+  const sw = touchLayoutFor("sw_prog");
+  assert(JSON.stringify(sw.stick.keys) === JSON.stringify(["ArrowUp", "ArrowDown", "Comma", "Period"]), `sw stick ${JSON.stringify(sw.stick)}`);
+  assert(JSON.stringify(sw.stick.turn) === JSON.stringify(["ArrowLeft", "ArrowRight"]) && sw.stick.runKey === "ShiftLeft", "sw turn/run");
+  assert(sw.look > 0 && sw.lookY === 0, "sw: a drag turns, its vertical part dropped (the mouse's Y walks)");
+  // A landing finger homes the dos driver's motion counters (issue 1667), which the Build engine
+  // turns by: Play mode's taps stay put (host.ts lookTapsMove false).
+  assert(sw.playTapsStay === true, "sw: taps don't move the (turning) mouse");
+  assert(withDuke.touchLayoutFor("duk_prog")?.playTapsStay === true, "duke: taps don't move the (turning) mouse");
+  const swk = by("sw_prog");
+  for (const [label, key] of Object.entries({ Fire: "ControlLeft", Open: "Space", Jump: "KeyA", Crouch: "KeyZ", "Weapon ›": "Quote", Map: "Tab" }))
+    assert(swk[label]?.key === key, `sw ${label}: ${JSON.stringify(swk[label])}`);
+  assert(sw.strip.map((k) => k.key).join() === "Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit9,Digit0", "sw weapons strip");
+  // Earthworm Jim (README): the arrows, Ctrl jumps, Alt fires, Shift whips.
+  const ewj = touchLayoutFor("ewj_prog");
+  assert(JSON.stringify(ewj.stick.keys) === JSON.stringify(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]) && !ewj.look, "ewj stick");
+  const ek = by("ewj_prog");
+  for (const [label, key] of Object.entries({ Jump: "ControlLeft", Fire: "AltLeft", Whip: "ShiftLeft", Pause: "KeyP" }))
+    assert(ek[label]?.key === key, `ewj ${label}: ${JSON.stringify(ek[label])}`);
+  // System Shock (SSHELP.TXT): S/X walk and back, A/D turn, Enter fires; the mouse is a cursor.
+  const ssk = touchLayoutFor("ssk_prog");
+  assert(JSON.stringify(ssk.stick.keys) === JSON.stringify(["KeyS", "KeyX", "KeyA", "KeyD"]) && !ssk.look && ssk.keyboard, "ssk stick, no look, keyboard");
+  const sk = by("ssk_prog");
+  for (const [label, key] of Object.entries({ Fire: "Enter", Jump: "Space", Crouch: "KeyG", Stand: "KeyT", "‹ Step": "KeyZ", "Step ›": "KeyC", Weapon: "Tab" }))
+    assert(sk[label]?.key === key, `ssk ${label}: ${JSON.stringify(sk[label])}`);
 });
 
 if (failed) {
