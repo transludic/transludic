@@ -252,11 +252,12 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let Some(size) = get_u32(ctx, out) else {
+    let Some(asked) = get_u32(ctx, out) else {
         crate::guest::bad_pointer("IDirectDrawSurface::Lock", out);
         return DD::ERR_INVALIDPARAMS;
     };
     let (s, iface) = surf!("Lock", this);
+    let size = asked;
     let (d1, d2) = (
         std::mem::size_of::<DDSURFACEDESC>() as u32,
         std::mem::size_of::<DDSURFACEDESC2>() as u32,
@@ -333,11 +334,15 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     desc.lpSurface = base.wrapping_add(offset);
     // Wine: DD_STRUCT_COPY_BYSIZE_ of the DDSURFACEDESC2, then for the older interfaces
     // DDSD2_to_DDSD with the caller's dwSize kept.
+    // The caller's dwSize stays as it was, also an odd one a version-7 system-memory texture
+    // accepts (DD_STRUCT_COPY_BYSIZE_ restores it; ddraw7.c test_surface_desc_size: dwSize 109
+    // reads back 109).
     if iface.desc2() {
         copy_by_size(ctx, out, size, desc.as_bytes());
+        put_u32(ctx, "IDirectDrawSurface::Lock", out, asked);
     } else {
         let mut d1v = DDSURFACEDESC::from_desc2(&desc);
-        d1v.dwSize = size;
+        d1v.dwSize = asked;
         let mut bytes = d1v.as_bytes().to_vec();
         // Windows fills a DDSURFACEDESC2-sized description whole even through IDirectDrawSurface
         // 1-3 (ddraw/tests ddraw1.c test_surface_desc_size: dwTextureStage reads 0; Wine writes
@@ -456,7 +461,15 @@ pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
 /// surface's; a primary's palette is the screen's (DDPCAPS_PRIMARYSURFACE moves to it) and the
 /// screen is shown with it.
 fn set_palette_inner(ctx: &mut Context, this: u32, palette: u32) -> DD {
-    let (s, _) = surf!("SetPalette", this);
+    let (s, iface) = surf!("SetPalette", this);
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetPalette: a mipmap sublevel is
+    // DDERR_NOTONMIPMAPSUBLEVEL through IDirectDrawSurface7 (dsurface.c CubeTestPaletteEnum;
+    // issue 1579).
+    if iface == SurfIface::V7
+        && s.borrow().desc.ddsCaps.dwCaps2 & crate::ddraw::ddraw::DDSCAPS2_MIPMAPSUBLEVEL != 0
+    {
+        return DD::ERR_NOTONMIPMAPSUBLEVEL;
+    }
     let new = if palette == 0 {
         None
     } else {

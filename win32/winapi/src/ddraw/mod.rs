@@ -23,6 +23,8 @@ mod tests_clipper_vtable;
 #[cfg(test)]
 mod tests_color_key;
 #[cfg(test)]
+mod tests_cubemap;
+#[cfg(test)]
 mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_depth_fill;
