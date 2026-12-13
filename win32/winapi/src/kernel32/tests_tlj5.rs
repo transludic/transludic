@@ -221,3 +221,178 @@ fn exit_thread_ends_its_thread() {
         },
     );
 }
+
+// ---- ReplaceFile: Wine's file.c test_ReplaceFileA (4122-4407) and test_ReplaceFileW (4409-4525)
+
+/// test_ReplaceFileA/W: with a backup, the backup gets the replaced file's data and the
+/// replaced name the replacement's; without one, the replaced data is gone. A read-only or
+/// directory replaced file, and a read-only replacement, are ERROR_ACCESS_DENIED; a replacement
+/// open (GENERIC_READ, sharing read and delete) ERROR_SHARING_VIOLATION; a missing replaced
+/// file ERROR_FILE_NOT_FOUND (Windows may also say ERROR_ACCESS_DENIED); a NULL name
+/// ERROR_INVALID_PARAMETER (Wine: kernelbase/file.c ReplaceFileW, "First two arguments are
+/// mandatory"). ReplaceFile is ReplaceFileW (kernel32.spec).
+#[test]
+fn replace_file() {
+    in_own_process(concat!(module_path!(), "::replace_file"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        let dir = super::test_tmpdir::fresh_dir("winapi-k32tlj5-replace");
+        let read = |name: &str| std::fs::read(dir.join(name)).ok();
+        let write = |name: &str, data: &[u8]| std::fs::write(dir.join(name), data).unwrap();
+        put_a(&mut ctx, 0x1000, b"replaced\0");
+        put_a(&mut ctx, 0x1100, b"replacement\0");
+        put_a(&mut ctx, 0x1200, b"backup\0");
+        put_a(&mut ctx, 0x1300, b"missing\0");
+
+        // With a backup.
+        write("replaced", b"file-to-replace");
+        write("replacement", b"new-file");
+        write("backup", b"backup-file");
+        assert!(ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0x1000),
+            Ptr::new(0x1100),
+            Ptr::new(0x1200),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(read("replaced").as_deref(), Some(&b"new-file"[..]));
+        assert_eq!(read("backup").as_deref(), Some(&b"file-to-replace"[..]));
+        assert_eq!(read("replacement"), None);
+
+        // Without one.
+        write("replacement", b"newer-file");
+        assert!(ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0x1000),
+            Ptr::new(0x1100),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(read("replaced").as_deref(), Some(&b"newer-file"[..]));
+        assert_eq!(read("replacement"), None);
+
+        // A read-only replaced file, then a read-only replacement: nothing moves.
+        write("replacement", b"new-file");
+        assert!(SetFileAttributesA(&mut ctx, Ptr::new(0x1000), 1));
+        set_last_error(0xdead_beef);
+        assert!(!ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0x1000),
+            Ptr::new(0x1100),
+            Ptr::new(0x1200),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(last_error(), 5);
+        assert!(SetFileAttributesA(&mut ctx, Ptr::new(0x1000), 0x80));
+        assert!(SetFileAttributesA(&mut ctx, Ptr::new(0x1100), 1));
+        set_last_error(0xdead_beef);
+        assert!(!ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0x1000),
+            Ptr::new(0x1100),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(last_error(), 5);
+        assert!(SetFileAttributesA(&mut ctx, Ptr::new(0x1100), 0x80));
+        assert_eq!(read("replaced").as_deref(), Some(&b"newer-file"[..]));
+        assert_eq!(read("replacement").as_deref(), Some(&b"new-file"[..]));
+
+        // The replacement open, sharing read and delete only.
+        put_w(&mut ctx, 0x1400, "replacement");
+        let h = CreateFileW(
+            &mut ctx,
+            Ptr::new(0x1400),
+            0x8010_0000, // GENERIC_READ | SYNCHRONIZE
+            1 | 4,       // FILE_SHARE_READ | FILE_SHARE_DELETE
+            Ptr::new(0),
+            Ok(CreationDisposition::OPEN_EXISTING),
+            0,
+            0,
+        );
+        assert!(!h.is_invalid());
+        set_last_error(0xdead_beef);
+        assert!(!ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0x1000),
+            Ptr::new(0x1100),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(last_error(), 32); // ERROR_SHARING_VIOLATION
+        assert!(CloseHandle(&mut ctx, h));
+
+        // A missing replaced file; a NULL name.
+        set_last_error(0xdead_beef);
+        assert!(!ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0x1300),
+            Ptr::new(0x1100),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(last_error(), ERROR_FILE_NOT_FOUND);
+        set_last_error(0xdead_beef);
+        assert!(!ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0),
+            Ptr::new(0x1100),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+
+        // ReplaceFileW and ReplaceFile; a directory as the replaced file.
+        put_w(&mut ctx, 0x1500, "replaced");
+        assert!(ReplaceFileW(
+            &mut ctx,
+            Ptr::new(0x1500),
+            Ptr::new(0x1400),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(read("replaced").as_deref(), Some(&b"new-file"[..]));
+        write("replacement", b"newest-file");
+        assert!(ReplaceFile(
+            &mut ctx,
+            Ptr::new(0x1500),
+            Ptr::new(0x1400),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(read("replaced").as_deref(), Some(&b"newest-file"[..]));
+        std::fs::remove_file(dir.join("replaced")).unwrap();
+        std::fs::create_dir(dir.join("replaced")).unwrap();
+        write("replacement", b"new-file");
+        set_last_error(0xdead_beef);
+        assert!(!ReplaceFileW(
+            &mut ctx,
+            Ptr::new(0x1500),
+            Ptr::new(0x1400),
+            Ptr::new(0),
+            0,
+            0,
+            0
+        ));
+        assert_eq!(last_error(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
