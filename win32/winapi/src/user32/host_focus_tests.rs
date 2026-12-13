@@ -379,9 +379,10 @@ fn host_activate_during_deactivate_delivery() {
 /// The mirror: a loss arrives while the return is being delivered (WM_ACTIVATEAPP(TRUE)'s
 /// handler pumps). It is delivered there, nested: the window's WM_NCACTIVATE(FALSE),
 /// WM_ACTIVATE(WA_INACTIVE), WM_ACTIVATEAPP(FALSE) (no WM_KILLFOCUS: the focus left at the
-/// first loss and hasn't come back). The return, superseded, sends nothing more (no
-/// WM_NCACTIVATE/WM_ACTIVATE telling the window it is active, no WM_SETFOCUS): the window
-/// ends inactive, without the focus or the foreground.
+/// first loss and hasn't come back). The return's set_active_window then goes on as Wine's
+/// (dlls/win32u/input.c): WM_NCACTIVATE (FALSE: the window isn't the foreground one) and
+/// WM_ACTIVATE(WA_ACTIVE) are still sent, but not the focus ("Do not change focus if the
+/// window is no more active"): the window ends inactive, without the focus or the foreground.
 #[test]
 fn host_deactivate_during_activate_delivery() {
     in_own_process(
@@ -401,7 +402,7 @@ fn host_deactivate_during_activate_delivery() {
             super::input::inject_host(host::Message::Activate);
             assert!(pump(ctx).is_empty(), "sent, not posted");
             let got = calls.borrow().clone();
-            assert_eq!(got.len(), 5, "{got:x?}");
+            assert_eq!(got.len(), 7, "{got:x?}");
             assert_eq!(
                 got[..4],
                 [
@@ -413,6 +414,7 @@ fn host_deactivate_during_activate_delivery() {
                 "{got:x?}"
             );
             assert_eq!(got[4][..3], [w, WM_ACTIVATEAPP, 0]);
+            assert_eq!(got[5..], [[w, WM_NCACTIVATE, 0, 0], [w, WM_ACTIVATE, 1, 0]]);
             assert!(GetActiveWindow(ctx).is_null());
             assert!(GetFocus(ctx).is_null());
             assert_ne!(GetForegroundWindow(ctx).to_raw(), w);
