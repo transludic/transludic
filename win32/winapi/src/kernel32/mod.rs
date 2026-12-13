@@ -171,6 +171,8 @@ mod tests_volguid;
 #[cfg(test)]
 mod tests_vprot;
 #[cfg(test)]
+mod tests_vq;
+#[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]
 mod tests_whiteout2;
