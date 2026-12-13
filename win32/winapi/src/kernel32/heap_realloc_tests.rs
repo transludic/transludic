@@ -62,3 +62,26 @@ fn zero_memory_growth_over_dirty_memory() {
     assert!(mem[b + 16..][..48].iter().all(|&x| x == 0));
     assert_eq!(heap.size(&mut mem, b), 64);
 }
+
+/// Issue 1600: a flags argument with bits winapi doesn't name (HeapAlloc's dwFlags 0xd08 below)
+/// is the guest's to pass: from_abi keeps the bits it knows and ignores the rest (logged as a
+/// "flag" fake) instead of panicking, so HeapAlloc still allocates, and zeroes as asked.
+// provenance: clean
+// Wine: dlls/kernel32/tests/heap.c 3113 calls HeapAlloc(heap, 0xc00|HEAP_ADD_USER_INFO, size);
+// Wine's RtlAllocateHeap masks them to the bits it handles (dlls/ntdll/heap.c heap_get_flags,
+// line 581) and allocates.
+#[test]
+fn unknown_flag_bits_are_ignored() {
+    use crate::FromABIParam;
+    let flags = HEAP_FLAGS::from_abi(0xc00 | 0x100 | 0x08);
+    assert_eq!(flags, HEAP_FLAGS::ZERO_MEMORY);
+    assert_eq!(GMEM::from_abi(0x1000 | 0x40), GMEM::ZEROINIT);
+
+    let mut mem = runtime::Memory::leak_new(0x2000);
+    mem.null_page = false;
+    mem[0x1000..][..0x400].fill(0x77);
+    let heap = Heap::new(0x1000, 0x400);
+    let a = heap_alloc(&heap, &mut mem, flags, 32);
+    assert_ne!(a, 0);
+    assert!(mem[a..][..32].iter().all(|&x| x == 0));
+}
