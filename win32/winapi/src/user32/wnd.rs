@@ -2334,7 +2334,9 @@ pub(crate) fn min_max_for_show(hwnd: HWND, cmd: u32) {
     let (set, clear) = match cmd {
         2 | 6 | 7 | 11 => (WS_MINIMIZE, 0), // SHOWMINIMIZED, MINIMIZE, SHOWMINNOACTIVE, FORCEMINIMIZE
         3 => (WS_MAXIMIZE, WS_MINIMIZE),    // SW_SHOWMAXIMIZED
-        1 | 9 | 10 => (0, WS_MINIMIZE | WS_MAXIMIZE), // SHOWNORMAL, RESTORE, SHOWDEFAULT
+        // SHOWNORMAL, SHOWNOACTIVATE, RESTORE, SHOWDEFAULT (Wine: dlls/win32u/window.c
+        // window_min_maximize: SW_SHOWNOACTIVATE falls through to SW_RESTORE).
+        1 | 4 | 9 | 10 => (0, WS_MINIMIZE | WS_MAXIMIZE),
         _ => return,
     };
     with_window(hwnd, |w| w.style = (w.style & !clear) | set);
