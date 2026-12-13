@@ -695,6 +695,8 @@ pub struct Mouse {
 const PIN_MICKEYS: i32 = 16000;
 /// Button reads (0003h, 0005h, 0006h) after which staged motion no longer holds buttons back.
 const STAGE_POLLS: u32 = 16;
+/// Button events held behind staged motion at most: one more ends the staging.
+const HELD_MAX: usize = 16;
 
 impl Default for Mouse {
     fn default() -> Self {
@@ -834,6 +836,11 @@ impl Mouse {
         };
         // (Motion that came while staging is dropped: the staged motion already ends under the
         // finger.)
+        if moved != (0, 0) {
+            super::info_once(
+                "int 33h: motion that came while the counters were staged is dropped".into(),
+            );
+        }
         if self.staged.is_empty() {
             self.release_held();
         }
@@ -848,9 +855,32 @@ impl Mouse {
         }
         self.stage_polls += 1;
         if self.stage_polls >= STAGE_POLLS {
-            self.staged.clear();
-            self.release_held();
+            super::info_once(format!(
+                "int 33h: staged counters ended after {STAGE_POLLS} button reads without 000Bh: \
+                 the held buttons go now"
+            ));
+            self.end_staging();
         }
+    }
+
+    /// The program has a handler for buttons (000Ch, a mask with button bits): it takes its
+    /// buttons from the handler, not after counter reads it may never make, so staged motion
+    /// holds nothing back from it.
+    fn handler_poll(&mut self) {
+        if self.staged.is_empty() {
+            return;
+        }
+        super::info_once(
+            "int 33h: staged counters ended for a button handler (000Ch): the held buttons go \
+             now"
+            .into(),
+        );
+        self.end_staging();
+    }
+
+    fn end_staging(&mut self) {
+        self.staged.clear();
+        self.release_held();
     }
 
     fn release_held(&mut self) {
@@ -874,9 +904,16 @@ impl Mouse {
 
     pub fn button(&mut self, index: usize, down: bool) {
         if !self.staged.is_empty() {
-            // The cursor is still on its way under the finger: the click waits for it.
-            self.held_buttons.push((index, down));
-            return;
+            if self.held_buttons.len() < HELD_MAX {
+                // The cursor is still on its way under the finger: the click waits for it.
+                self.held_buttons.push((index, down));
+                return;
+            }
+            super::info_once(format!(
+                "int 33h: {HELD_MAX} button events held behind staged counters: the staging \
+                 ends and they go now"
+            ));
+            self.end_staging();
         }
         let bit = 1 << index;
         if down && self.held_up & bit != 0 {
@@ -902,6 +939,12 @@ impl Mouse {
         }
         // Event bits: 1/2 left pressed/released, 3/4 right, 5/6 middle.
         self.events |= 1 << (1 + index * 2 + if down { 0 } else { 1 });
+    }
+
+    /// Button events queued behind staged motion.
+    #[cfg(test)]
+    pub fn held_count(&self) -> usize {
+        self.held_buttons.len()
     }
 
     /// The program read the buttons (0003h, 0005h, its handler): the releases held back for it
@@ -936,6 +979,10 @@ impl Mouse {
 /// the motion counters (RBIL INT 33/AX=000Ch). Not again while one runs.
 pub fn mouse_events(ctx: &mut Context) {
     static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+        // One runs: the events wait for the next call after it.
+        return;
+    }
     let call = {
         let mut st = state();
         let m = &mut st.mouse;
@@ -943,6 +990,11 @@ pub fn mouse_events(ctx: &mut Context) {
             m.events = 0;
             return;
         };
+        // RBIL INT 33/AX=000Ch: mask bits 1-6 are the button presses and releases.
+        let buttons_mask = mask & 0x7e != 0;
+        if buttons_mask {
+            m.handler_poll();
+        }
         let events = std::mem::take(&mut m.events) & mask;
         let call = (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, seg, ofs));
         if call.is_some() {
