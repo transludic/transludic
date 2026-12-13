@@ -550,7 +550,8 @@ pub fn WriteConsoleW(
     true
 }
 
-/// ReadConsoleW: no console input is ever available here: *count 0, FALSE with
+/// ReadConsoleW: a length past INT_MAX is ERROR_NOT_ENOUGH_MEMORY; otherwise no console input
+/// is ever available here: *count 0, FALSE with
 /// ERROR_INVALID_HANDLE (as ReadConsoleA). Wine's would block on the console's input.
 // provenance: wine-informed dlls/kernelbase/console.c ReadConsoleW
 #[win32_derive::dllexport]
@@ -558,10 +559,16 @@ pub fn ReadConsoleW(
     ctx: &mut Context,
     _hConsoleInput: u32,
     _lpBuffer: u32,
-    _nNumberOfCharsToRead: u32,
+    nNumberOfCharsToRead: u32,
     lpNumberOfCharsRead: u32,
     _pInputControl: u32,
 ) -> bool {
+    // Wine: dlls/kernelbase/console.c ReadConsoleW (length > INT_MAX: ERROR_NOT_ENOUGH_MEMORY,
+    // *count untouched; Windows 8 and 10 say ERROR_NOACCESS: console.c test_ReadConsole).
+    if nNumberOfCharsToRead > i32::MAX as u32 {
+        super::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return false;
+    }
     crate::faked::faked!(
         "kernel32",
         "ReadConsoleW: no console input (ERROR_INVALID_HANDLE)"
