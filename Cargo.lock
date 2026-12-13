@@ -290,6 +290,7 @@ dependencies = [
  "envvar",
  "exe",
  "host",
+ "libc",
  "log",
  "runtime",
  "zerocopy",

@@ -20,6 +20,7 @@ use super::{SEL_DATA, State, state};
 
 mod bios;
 mod biossel;
+mod default_vectors;
 mod dpmi;
 mod dpmi_realcode;
 mod exc;
