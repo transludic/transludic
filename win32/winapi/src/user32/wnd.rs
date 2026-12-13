@@ -2812,7 +2812,8 @@ pub fn GetWindowThreadProcessId(ctx: &mut Context, hWnd: HWND, lpdwProcessId: u3
 /// its creation place (a child below the earlier ones, a top-level window above them).
 fn z_key(ws: &Windows, hwnd: u32, top: bool) -> i64 {
     ws.zorder.get(&hwnd).copied().unwrap_or(if top {
-        -i64::from(hwnd)
+        // a u32 handle negated as i64 cannot overflow
+        i64::from(hwnd).wrapping_neg()
     } else {
         i64::from(hwnd)
     })
