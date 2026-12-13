@@ -121,6 +121,12 @@ pub fn reg_set(ctx: &mut Context, r: Register, v: u32) {
 /// program's es, fs and gs selectors may have bases (runtime::dos, 0 without the seg-bases
 /// feature); ds, ss and cs are flat (tc gen_addr_offset).
 pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
+    if ctx.cpu.real_mode {
+        // Real mode (interp/real.rs): the segment register times 16 plus the offset, which
+        // wraps at 64K with 16-bit addressing (Intel SDM vol. 1 3.3.6, 3.7.5).
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        return crate::segofs::segofs(seg, 0).wrapping_add(ea_offset(ctx, i));
+    }
     let mut a = i.memory_displacement32();
     if i.memory_base() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_base()));
@@ -204,7 +210,7 @@ fn get_int(ctx: &Context, i: &Instruction, n: u32) -> i64 {
 
 // ---- Conditions.
 
-fn cond(ctx: &Context, cc: ConditionCode) -> bool {
+pub(super) fn cond(ctx: &Context, cc: ConditionCode) -> bool {
     let f = &ctx.cpu.flags;
     let c = |x: Flags| f.contains(x);
     use ConditionCode::*;
@@ -903,7 +909,14 @@ fn ea_offset(ctx: &Context, i: &Instruction) -> u32 {
     if i.memory_index() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
     }
-    a
+    if addr16(i) { a & 0xffff } else { a }
+}
+
+/// Whether the memory operand uses 16-bit addressing (real-mode code without an address-size
+/// prefix: [bx+si+disp16] and the like), whose offset wraps at 64K.
+fn addr16(i: &Instruction) -> bool {
+    let wide = |r: Register| r != Register::None && r.size() == 4;
+    !wide(i.memory_base()) && !wide(i.memory_index()) && i.memory_displ_size() <= 2
 }
 
 /// cmp (`sub`) or test (`and`) for their flags.
