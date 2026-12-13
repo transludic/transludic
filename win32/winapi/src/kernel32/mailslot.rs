@@ -159,7 +159,9 @@ pub fn CreateMailslotW(
 /// accept), else ERROR_FILE_NOT_FOUND.
 pub(crate) fn open_client(name: &str) -> Option<HANDLE> {
     let n = name.replace('/', "\\").to_ascii_uppercase();
-    if !n.contains(r"\MAILSLOT\") || !n.starts_with(r"\\") {
+    // \\<host>\mailslot\...: the second component names it a mailslot.
+    let mut parts = n.strip_prefix(r"\\")?.split('\\');
+    if parts.nth(1) != Some("MAILSLOT") {
         return None;
     }
     let Some(key) = mailslot_name(name) else {
