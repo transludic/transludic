@@ -3,6 +3,7 @@ mod accel_tests;
 mod activate;
 #[cfg(test)]
 mod activate_tests;
+mod broadcast;
 mod caret;
 #[cfg(test)]
 mod caret_tests;
@@ -68,6 +69,8 @@ mod resource;
 pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
+#[cfg(test)]
+mod tests_broadcast;
 #[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
@@ -140,6 +143,7 @@ use std::{
     rc::Rc,
 };
 
+pub use broadcast::*;
 pub use caret::*;
 pub use cursor_file::*;
 pub use dde::*;
