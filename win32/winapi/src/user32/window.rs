@@ -1422,21 +1422,45 @@ fn set_window_pos(
     const SWP_SHOWWINDOW: u32 = 0x40;
     const SWP_HIDEWINDOW: u32 = 0x80;
     const WS_EX_TOPMOST: u32 = 0x8;
+    // Wine: dlls/win32u/window.c set_window_pos: hWndInsertAfter must be a sibling: no window
+    // is FALSE (ERROR_INVALID_WINDOW_HANDLE, GetAncestor's), another parent's child is TRUE
+    // with nothing done.
+    if uFlags & SWP_NOZORDER == 0 && !matches!(_hWndInsertAfter, 0 | 1 | 0xffff_fffe | 0xffff_ffff)
+    {
+        let parent_of = |h: u32| super::wnd::with_window(HWND::from_raw(h), |w| w.parent);
+        let Some(after_parent) = parent_of(_hWndInsertAfter) else {
+            crate::kernel32::set_last_error(1400);
+            return false;
+        };
+        if parent_of(hWnd.to_raw()) != Some(after_parent) {
+            return true;
+        }
+    }
     if uFlags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) == SWP_HIDEWINDOW {
         super::set_visible(hWnd, 0); // SW_HIDE
     }
     // HWND_TOPMOST (-1) and HWND_NOTOPMOST (-2) set and clear WS_EX_TOPMOST (Wine:
-    // dlls/win32u/window.c set_window_pos -> the server's z-order update keeps the bit); the
-    // order itself isn't kept.
+    // dlls/win32u/window.c set_window_pos -> the server's z-order update keeps the bit). The
+    // sibling order (wnd.rs set_z_order): HWND_TOP, HWND_BOTTOM or after a sibling.
     if uFlags & SWP_NOZORDER == 0 {
         match _hWndInsertAfter {
-            0xffff_ffff => super::wnd::update_ex_style(hWnd.to_raw(), WS_EX_TOPMOST, 0),
-            0xffff_fffe => super::wnd::update_ex_style(hWnd.to_raw(), 0, WS_EX_TOPMOST),
-            _ => {}
+            0xffff_ffff => {
+                super::wnd::update_ex_style(hWnd.to_raw(), WS_EX_TOPMOST, 0);
+                crate::faked::faked!(
+                    "user32",
+                    "SetWindowPos(HWND_TOPMOST): to the top, but there's no topmost band (later windows can go above it)"
+                );
+                super::wnd::set_z_order(hWnd.to_raw(), 0);
+            }
+            0xffff_fffe => {
+                super::wnd::update_ex_style(hWnd.to_raw(), 0, WS_EX_TOPMOST);
+                crate::faked::faked!(
+                    "user32",
+                    "SetWindowPos(HWND_NOTOPMOST): the order is unchanged (no topmost band to leave)"
+                );
+            }
+            after => super::wnd::set_z_order(hWnd.to_raw(), after),
         }
-    }
-    if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
-        crate::faked::faked!("user32", "SetWindowPos: the z-order isn't kept");
     }
     // Wine: dlls/win32u/window.c calc_ncsize: the client area is recomputed when the window is
     // sized or SWP_FRAMECHANGED is given (a style change takes effect then).
