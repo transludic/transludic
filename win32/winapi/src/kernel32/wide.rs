@@ -789,10 +789,33 @@ fn create_directory(name: Option<&str>, what: &str) -> bool {
     }
 }
 
+/// What RemoveDirectory refuses before touching the directory: a name with a wildcard ('?' or
+/// '*') is ERROR_INVALID_NAME; the current directory is ERROR_SHARING_VIOLATION, as the
+/// process keeps a handle to it that doesn't share delete access (directory.c
+/// test_RemoveDirectoryA/W 461-484, 510-532).
+// Wine: dlls/kernelbase/file.c RemoveDirectoryW (NtOpenFile with DELETE: a wildcard name is
+// STATUS_OBJECT_NAME_INVALID; the PEB's CurrentDirectory.Handle makes it
+// STATUS_SHARING_VIOLATION)
+fn remove_dir_refusal(name: &str) -> Option<u32> {
+    // The \\?\ prefix (a path not to be normalised; path.c test_GetLongPathNameW removes one)
+    // isn't a wildcard.
+    let rest = name.strip_prefix("\\\\?\\").unwrap_or(name);
+    if rest.contains(['?', '*']) {
+        return Some(123); // ERROR_INVALID_NAME
+    }
+    let target = resolve_real(name);
+    let cwd = resolve_real(&super::cwd::current_dir_win());
+    (target == cwd).then_some(32) // ERROR_SHARING_VIOLATION
+}
+
 // Wine: dlls/kernelbase/file.c RemoveDirectoryA
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
+    if let Some(code) = remove_dir_refusal(&name) {
+        set_last_error(code);
+        return false;
+    }
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
@@ -806,6 +829,10 @@ pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
+    if let Some(code) = remove_dir_refusal(&name) {
+        set_last_error(code);
+        return false;
+    }
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
@@ -890,6 +917,150 @@ pub fn MoveFileExW(
 ) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
     move_file(&from, &to, dwFlags & 1 != 0) // MOVEFILE_REPLACE_EXISTING
+}
+
+/// ReplaceFile: `replacement` takes `replaced`'s name, `replaced` going to `backup` first when
+/// one is named. Both must exist; a read-only or directory `replaced` and a replacement that
+/// can't be opened for writing and deleting (read-only, or open without sharing those) are
+/// refused before anything moves.
+// Wine: dlls/kernelbase/file.c ReplaceFileW. Wine moves `replaced` aside to a temporary file
+// and deletes it before moving the replacement in; the host's rename replaces it in one step
+// (the same result, and `replaced` survives a failed move). The reserved arguments are ignored,
+// as in Wine. Wine FIXMEs any dwReplaceFlags and goes on; here IGNORE_MERGE_ERRORS (0x2) and
+// IGNORE_ACL_ERRORS (0x4) need nothing (there's no merge or ACL step to fail), while
+// WRITE_THROUGH (0x1) and unknown bits are logged as ignored (faked.rs) and the call goes on.
+fn replace_file(
+    call: &'static str,
+    flags: u32,
+    replaced: Option<&str>,
+    replacement: Option<&str>,
+    backup: Option<&str>,
+) -> bool {
+    crate::faked::flags(
+        "kernel32",
+        call,
+        flags,
+        &[(0x1, "REPLACEFILE_WRITE_THROUGH")],
+    );
+    let unknown = flags & !0x7;
+    if unknown != 0 {
+        crate::faked::value(
+            "kernel32",
+            call,
+            format_args!("dwReplaceFlags {unknown:#x}"),
+        );
+    }
+    let (Some(replaced), Some(replacement)) = (replaced, replacement) else {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
+    let attrs = file_attributes(replaced);
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false; // (its last error: file or path not found)
+    }
+    if attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
+    // NtOpenFile(GENERIC_READ | GENERIC_WRITE | DELETE, no sharing, FILE_NON_DIRECTORY_FILE).
+    let attrs = file_attributes(replacement);
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false;
+    }
+    if attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
+    if super::share::conflicts(&super::share::key(replacement), 0xc001_0000, 0) {
+        set_last_error(32); // ERROR_SHARING_VIOLATION
+        return false;
+    }
+    if let Some(backup) = backup {
+        if !move_file(replaced, backup, true) {
+            return false;
+        }
+    }
+    if !move_file(replacement, replaced, true) {
+        // ERROR_UNABLE_TO_MOVE_REPLACEMENT(_2): whether `replaced` already went to `backup`.
+        set_last_error(if backup.is_some() { 1177 } else { 1176 });
+        return false;
+    }
+    true
+}
+
+// Wine: dlls/kernelbase/file.c ReplaceFileW
+#[win32_derive::dllexport]
+pub fn ReplaceFileW(
+    ctx: &mut Context,
+    lpReplacedFileName: Ptr<u16>,
+    lpReplacementFileName: Ptr<u16>,
+    lpBackupFileName: Ptr<u16>,
+    dwReplaceFlags: u32,
+    _lpExclude: u32,
+    _lpReserved: u32,
+) -> bool {
+    let s = |p: Ptr<u16>| (p.addr != 0).then(|| wstr(ctx, p));
+    let (a, b, c) = (
+        s(lpReplacedFileName),
+        s(lpReplacementFileName),
+        s(lpBackupFileName),
+    );
+    replace_file(
+        "ReplaceFileW",
+        dwReplaceFlags,
+        a.as_deref(),
+        b.as_deref(),
+        c.as_deref(),
+    )
+}
+
+/// ReplaceFile: kernel32's export of ReplaceFileW under the plain name.
+// Wine: dlls/kernel32/kernel32.spec ReplaceFile (-import ReplaceFileW)
+#[win32_derive::dllexport]
+pub fn ReplaceFile(
+    ctx: &mut Context,
+    lpReplacedFileName: Ptr<u16>,
+    lpReplacementFileName: Ptr<u16>,
+    lpBackupFileName: Ptr<u16>,
+    dwReplaceFlags: u32,
+    lpExclude: u32,
+    lpReserved: u32,
+) -> bool {
+    ReplaceFileW(
+        ctx,
+        lpReplacedFileName,
+        lpReplacementFileName,
+        lpBackupFileName,
+        dwReplaceFlags,
+        lpExclude,
+        lpReserved,
+    )
+}
+
+// Wine: dlls/kernel32/file.c ReplaceFileA (ReplaceFileW of the converted names)
+#[win32_derive::dllexport]
+pub fn ReplaceFileA(
+    ctx: &mut Context,
+    lpReplacedFileName: Ptr<u8>,
+    lpReplacementFileName: Ptr<u8>,
+    lpBackupFileName: Ptr<u8>,
+    dwReplaceFlags: u32,
+    _lpExclude: u32,
+    _lpReserved: u32,
+) -> bool {
+    let s = |p: Ptr<u8>| (p.addr != 0).then(|| ctx.memory.read_str(p.addr).to_string());
+    let (a, b, c) = (
+        s(lpReplacedFileName),
+        s(lpReplacementFileName),
+        s(lpBackupFileName),
+    );
+    replace_file(
+        "ReplaceFileA",
+        dwReplaceFlags,
+        a.as_deref(),
+        b.as_deref(),
+        c.as_deref(),
+    )
 }
 
 // Wine: dlls/kernelbase/file.c CopyFileW (copy_file)

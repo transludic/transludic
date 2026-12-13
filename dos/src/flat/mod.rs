@@ -22,6 +22,7 @@
 
 pub(crate) mod bios;
 mod dpmi;
+mod exc;
 pub(crate) mod files;
 mod fm;
 pub(crate) mod hw;
@@ -83,6 +84,9 @@ const HEAP_MAX: u32 = vga::LFB_BASE;
 pub const DEFAULT_HANDLER: u32 = 0xffff_fe00;
 /// The default handler of IRQ0, which counts the BIOS ticks.
 pub const DEFAULT_TIMER: u32 = 0xffff_fe10;
+/// The host's default processor exception handler (DPMI 0202h for an exception no 0203h set):
+/// a program's handler that doesn't handle the exception chains here (exc.rs; issue 1535).
+pub const DEFAULT_EXCEPTION: u32 = 0xffff_fe20;
 
 static STATE: LazyLock<SingleThreader<RefCell<State>>> =
     LazyLock::new(|| SingleThreader::new(RefCell::new(State::new())));
@@ -94,8 +98,16 @@ pub fn state() -> RefMut<'static, State> {
 pub struct State {
     /// Protected-mode interrupt vectors (selector, offset).
     pub pm_vectors: Vec<(u16, u32)>,
+    /// Processor exception handlers (selector, offset) set with DPMI 0203h, exceptions
+    /// 00h-1Fh; None: the host's default (exc.rs).
+    pub exc_handlers: [Option<(u16, u32)>; 32],
+    /// Set by default_exception: the program's exception handler chained to the host's default.
+    pub exc_unhandled: bool,
     pub dos_mem: dpmi::Arena,
     pub heap: dpmi::Arena,
+    /// Where the program's objects end (page-aligned): its flat block (int 21h 4Ah on its
+    /// data selector) is always at least this large.
+    pub prog_top: u32,
     pub selectors: dpmi::Selectors,
     pub files: files::Files,
     pub hw: hw::Hardware,
@@ -132,6 +144,8 @@ impl State {
     fn new() -> Self {
         let heap_end = heap_end();
         State {
+            exc_handlers: [None; 32],
+            exc_unhandled: false,
             pm_vectors: (0..256)
                 .map(|n| {
                     (
@@ -146,6 +160,7 @@ impl State {
                 .collect(),
             dos_mem: dpmi::Arena::new(DOS_ARENA.0, DOS_ARENA.1, 16, DOS_GUARD),
             heap: dpmi::Arena::new(HEAP_START, heap_end, 0x1000, 0),
+            prog_top: 0,
             selectors: dpmi::Selectors::new(),
             files: files::Files::new(),
             hw: hw::Hardware::default(),
@@ -333,6 +348,18 @@ fn default_handler(ctx: &mut Context) -> Cont {
     ctx.indirect32(eip)
 }
 
+/// The default exception handler's code (see DEFAULT_EXCEPTION): reached by a jump with the
+/// DPMI 0.9 4.5 frame on the stack (return EIP, return CS, error code, ...), either from the
+/// trampoline or from dispatch, whose run_builtin has already taken the return EIP and put its
+/// own marker in its place (as default_handler). Marks the exception unhandled and returns to
+/// the host (exc.rs deliver), the stack at the frame's error code.
+pub(crate) fn default_exception(ctx: &mut Context) -> Cont {
+    state().exc_unhandled = true;
+    let eip = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
+    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8); // return eip, return cs
+    ctx.indirect32(eip)
+}
+
 fn default_timer(ctx: &mut Context) -> Cont {
     bios_tick(&mut ctx.memory);
     user_tick(ctx, true);
@@ -480,7 +507,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     memory.write::<u32>(PSP + 0x5c, top);
     // The heap starts above the image (objects and BSS), which may reach past HEAP_START.
     let (heap_start, heap_end) = heap_range(top, heap_end());
-    state().heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+    {
+        let mut st = state();
+        st.heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+        st.prog_top = top.checked_next_multiple_of(0x1000).unwrap_or(heap_end);
+    }
     log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
     set_fixed_bases();
@@ -489,11 +520,13 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         port_in: hw::port_in,
         port_out: hw::port_out,
     });
+    runtime::set_divide_error_hook(exc::divide_error);
 
     let mut blocks: Vec<(u32, runtime::ContFn)> = exe.blocks.to_vec();
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
     blocks.push((DEFAULT_HANDLER, default_handler));
     blocks.push((DEFAULT_TIMER, default_timer));
+    blocks.push((DEFAULT_EXCEPTION, default_exception));
     blocks.sort_by_key(|(a, _)| *a);
     let blocks: &'static [(u32, runtime::ContFn)] = Box::leak(blocks.into_boxed_slice());
 

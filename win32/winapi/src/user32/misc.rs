@@ -28,7 +28,7 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
     let (w, h, _) = crate::user32::display_mode();
     if matches!(nIndex, 0 | 1 | 16 | 17) && (w, h) != crate::user32::desktop_size() {
         // On Windows the screen, the desktop window's rect and the display mode agree; here the
-        // screen (THESEUS_SCREEN, 640x480) and the desktop (DESKTOP_SIZE, Direct3D 9's mode)
+        // screen (THESEUS_SCREEN, default 1024x768) and the desktop (DESKTOP_SIZE, Direct3D 9's mode)
         // are still two sizes (branch desktop-unify-fixes makes them one).
         crate::faked::faked!(
             "user32",

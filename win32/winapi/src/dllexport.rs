@@ -153,9 +153,32 @@ macro_rules! win32flags {
             impl $name: u32 $body
         }
 
+        // A flags argument is the guest's to pass: bits this type doesn't name are ignored (the
+        // type's first such call logged with its bits, every one counted as a "flag" fake), never
+        // a panic (issue 1600: HeapAlloc's dwFlags 0xd08 from Wine's kernel32 heap.c test).
+        // Wine: dlls/ntdll/heap.c heap_get_flags masks HeapAlloc's flags to the ones it handles.
         impl crate::FromABIParam for $name {
             fn from_abi(val: u32) -> Self {
-                $name::from_bits(val).unwrap()
+                let flags = $name::from_bits_truncate(val);
+                if flags.bits() != val {
+                    // The bit values on this type's first such call; faked! counts every one.
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        log::warn!(
+                            "{}: unknown flag bits {:#x} ignored (of {:#x})",
+                            stringify!($name),
+                            val & !flags.bits(),
+                            val
+                        );
+                    }
+                    crate::faked::faked!(
+                        kind: "flag",
+                        "flags",
+                        concat!(stringify!($name), ": unknown bits ignored")
+                    );
+                }
+                flags
             }
         }
 
