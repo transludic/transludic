@@ -66,3 +66,36 @@ fn mouse_to_puts_the_pointer_under_the_finger() {
         assert_eq!(pos(&mut c), (412, 377));
     });
 }
+
+fn buttons(c: &mut Context) -> u16 {
+    c.cpu.regs.set_ax(0x0003);
+    int33(c);
+    c.cpu.regs.get_bx()
+}
+
+/// A tap's press and release in one host batch (or faster than the program polls): a program
+/// that polls 0003h (X-COM) still reads the button down once, at the tap's place, and up after.
+#[test]
+fn a_tap_between_two_polls_is_seen() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_ax(0x0000);
+        int33(&mut c);
+        state().vga.window_size = (640, 400);
+        mouse_to(&mut state(), 100, 300, true);
+        state().mouse.button(0, true);
+        state().mouse.button(0, false);
+        assert_eq!(buttons(&mut c), 1, "the press is read");
+        assert_eq!(pos(&mut c), (100, 150));
+        assert_eq!(buttons(&mut c), 0, "then the release");
+        c.cpu.regs.set_ax(0x0006);
+        c.cpu.regs.set_bx(0);
+        int33(&mut c);
+        assert_eq!(c.cpu.regs.get_bx(), 1, "one release counted");
+        // A press the program has read is released at once.
+        state().mouse.button(0, true);
+        assert_eq!(buttons(&mut c), 1);
+        state().mouse.button(0, false);
+        assert_eq!(buttons(&mut c), 0);
+    });
+}

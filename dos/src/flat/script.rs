@@ -2,8 +2,9 @@
 //! are the program's: timer interrupts delivered):
 //! `wait:S` delays the steps after it by S seconds; `key:K` presses and releases K (held for
 //! KEY_HOLD_MS, so a program polling its key table once a frame sees it); `down:K` and `up:K` hold and release
-//! it; `look:DX,DY` is relative mouse motion; `click` and `rclick` press and release a mouse
-//! button.
+//! it; `look:DX,DY` is relative mouse motion; `to:X,Y` is a finger landing at pixel (X, Y) of the
+//! frame (host::Message::MouseTo, homed, as the web page sends for a touch); `click` and `rclick`
+//! press and release a mouse button.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -14,6 +15,7 @@ enum Step {
     Wait(u32),
     Key(u8, bool, bool),
     Look(i32, i32),
+    To(i32, i32),
     Button(MouseButton, bool),
 }
 
@@ -96,10 +98,11 @@ fn parse(spec: &str) -> VecDeque<Step> {
                 }
                 None => log::warn!("THESEUS_INPUT: unknown key {arg:?}"),
             },
-            "look" => match arg
+            "look" | "to" => match arg
                 .split_once(',')
                 .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))
             {
+                Some((x, y)) if cmd == "to" => steps.push_back(Step::To(x, y)),
                 Some((x, y)) => steps.push_back(Step::Look(x, y)),
                 None => log::warn!("THESEUS_INPUT: can't parse {tok:?}"),
             },
@@ -167,6 +170,7 @@ pub fn due_events(now: u32) -> Vec<Message> {
                 });
             }
             Step::Look(x, y) => out.push(Message::MouseMotion(x, y)),
+            Step::To(x, y) => out.push(Message::MouseTo { x, y, home: true }),
             Step::Button(b, down) => {
                 let m = MouseMessage {
                     x: host::AT_CURSOR,

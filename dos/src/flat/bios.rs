@@ -672,6 +672,12 @@ pub struct Mouse {
     /// Fractions of a pixel carried between motions, and the host time (ms) of the last one.
     frac: (f32, f32),
     last_ms: Option<u32>,
+    /// Buttons pressed that the program hasn't read yet (0003h, 0005h, the handler), and
+    /// releases held back until it has: a tap's press and release can come in one host batch, or
+    /// faster than a slow program polls 0003h (a frame at 5 fps), and a program that polls the
+    /// button state would never see the click.
+    unseen: u16,
+    held_up: u16,
 }
 
 impl Default for Mouse {
@@ -698,6 +704,8 @@ impl Default for Mouse {
             threshold: 64,
             frac: (0.0, 0.0),
             last_ms: None,
+            unseen: 0,
+            held_up: 0,
         }
     }
 }
@@ -777,7 +785,19 @@ impl Mouse {
 
     pub fn button(&mut self, index: usize, down: bool) {
         let bit = 1 << index;
+        if down && self.held_up & bit != 0 {
+            // A held-back release goes first: the program sees this press as a new one.
+            self.held_up &= !bit;
+            self.unseen &= !bit;
+            self.button(index, false);
+        }
+        if !down && self.unseen & bit != 0 {
+            // Not read yet: the button stays down until the program has seen it (seen).
+            self.held_up |= bit;
+            return;
+        }
         if down {
+            self.unseen |= bit;
             self.buttons |= bit;
             let p = &mut self.presses[index];
             *p = (p.0.wrapping_add(1), self.x, self.y);
@@ -788,6 +808,18 @@ impl Mouse {
         }
         // Event bits: 1/2 left pressed/released, 3/4 right, 5/6 middle.
         self.events |= 1 << (1 + index * 2 + if down { 0 } else { 1 });
+    }
+
+    /// The program read the buttons (0003h, 0005h, its handler): the releases held back for it
+    /// happen now.
+    pub fn seen(&mut self) {
+        self.unseen = 0;
+        let held = std::mem::take(&mut self.held_up);
+        for index in 0..3 {
+            if held & (1 << index) != 0 {
+                self.button(index, false);
+            }
+        }
     }
 
     /// The cursor to draw over the frame, if shown: its top-left pixel in a 320-pixel mode
@@ -818,7 +850,12 @@ pub fn mouse_events(ctx: &mut Context) {
             return;
         };
         let events = std::mem::take(&mut m.events) & mask;
-        (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, seg, ofs))
+        let call = (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, seg, ofs));
+        if call.is_some() {
+            // The handler sees the buttons now; a release held back comes as the next event.
+            m.seen();
+        }
+        call
     };
     let Some((events, buttons, x, y, mickeys, seg, ofs)) = call else {
         return;
@@ -847,6 +884,16 @@ pub fn mouse_events(ctx: &mut Context) {
 pub fn int33(ctx: &mut Context) {
     super::hw::poll_host(ctx);
     let ax = ctx.cpu.regs.get_ax();
+    // Which driver functions a program uses (once each): how it reads the mouse decides what a
+    // touch must change (the position, the motion counters, the handler's registers).
+    static SEEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    if ax < 64 {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if *seen & (1 << ax) == 0 {
+            *seen |= 1 << ax;
+            log::info!("int 33h {ax:04x}h: first call");
+        }
+    }
 
     let mut st = state();
     let m = &mut st.mouse;
@@ -868,6 +915,7 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_bx(m.buttons);
             ctx.cpu.regs.set_cx(m.x as u16);
             ctx.cpu.regs.set_dx(m.y as u16);
+            m.seen();
         }
         0x0004 => {
             m.x = ctx.cpu.regs.get_cx() as i16 as i32;
@@ -881,6 +929,8 @@ pub fn int33(ctx: &mut Context) {
                 std::mem::take(&mut m.releases[b])
             };
             ctx.cpu.regs.set_ax(m.buttons);
+            // (A release held back for this read counts in the next 0006h.)
+            m.seen();
             ctx.cpu.regs.set_bx(n);
             ctx.cpu.regs.set_cx(x as u16);
             ctx.cpu.regs.set_dx(y as u16);
