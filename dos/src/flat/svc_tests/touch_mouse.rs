@@ -25,9 +25,11 @@ fn mouse_to_puts_the_pointer_under_the_finger() {
         let mut c = ctx();
         c.cpu.regs.set_ax(0x0000);
         int33(&mut c);
-        // Mode 13h shown at 2x: a 640x400 frame over the reset's 640x200 range.
+        // Mode 13h: the page shows the 320x200 surface (the native window is 2x: 640x400); the
+        // frame maps onto the reset's 640x200 range (deusex-web issue 1672).
         state().vga.window_size = (640, 400);
-        mouse_to(&mut state(), 100, 300, true);
+        state().vga.frame_size = (320, 200);
+        mouse_to(&mut state(), 50, 150, true);
         assert_eq!(pos(&mut c), (100, 150));
         assert_eq!(
             mickeys(&mut c),
@@ -35,7 +37,7 @@ fn mouse_to_puts_the_pointer_under_the_finger() {
             "a finger landing doesn't move the counters"
         );
         // A drag: the counters get the frame pixels moved.
-        mouse_to(&mut state(), 130, 280, false);
+        mouse_to(&mut state(), 65, 140, false);
         assert_eq!(pos(&mut c), (130, 140));
         assert_eq!(mickeys(&mut c), (30, -20));
         // A program's own range (X-COM: 0-319 x 0-199) maps the frame onto it.
@@ -47,13 +49,14 @@ fn mouse_to_puts_the_pointer_under_the_finger() {
         c.cpu.regs.set_cx(0);
         c.cpu.regs.set_dx(199);
         int33(&mut c);
-        mouse_to(&mut state(), 506, 24, true);
+        mouse_to(&mut state(), 253, 12, true);
         assert_eq!(pos(&mut c), (253, 12));
         // Past the frame's edge: clamped to the range.
-        mouse_to(&mut state(), 5000, -40, true);
+        mouse_to(&mut state(), 2500, -20, true);
         assert_eq!(pos(&mut c), (319, 0));
         // A VBE 640x480 frame over a 640x480 range: one to one.
         state().vga.window_size = (640, 480);
+        state().vga.frame_size = (640, 480);
         c.cpu.regs.set_ax(0x0007);
         c.cpu.regs.set_cx(0);
         c.cpu.regs.set_dx(639);
@@ -82,7 +85,8 @@ fn a_tap_between_two_polls_is_seen() {
         c.cpu.regs.set_ax(0x0000);
         int33(&mut c);
         state().vga.window_size = (640, 400);
-        mouse_to(&mut state(), 100, 300, true);
+        state().vga.frame_size = (320, 200);
+        mouse_to(&mut state(), 50, 150, true);
         state().mouse.button(0, true);
         state().mouse.button(0, false);
         assert_eq!(buttons(&mut c), 1, "the press is read");
@@ -111,8 +115,9 @@ fn a_landing_moves_a_cursor_drawn_from_the_counters() {
         c.cpu.regs.set_ax(0x0000);
         int33(&mut c);
         state().vga.window_size = (640, 400);
+        state().vga.frame_size = (320, 200);
         assert_eq!(mickeys(&mut c), (0, 0), "the program reads the counters");
-        mouse_to(&mut state(), 150, 330, true);
+        mouse_to(&mut state(), 75, 165, true);
         state().mouse.button(0, true);
         state().mouse.button(0, false);
         assert_eq!(buttons(&mut c), 0, "the click waits for the cursor");
@@ -137,10 +142,10 @@ fn a_landing_moves_a_cursor_drawn_from_the_counters() {
         assert_eq!(buttons(&mut c), 0);
         assert_eq!(mickeys(&mut c), (0, 0));
         // A drag after it: the frame pixels moved, as before.
-        mouse_to(&mut state(), 160, 320, false);
+        mouse_to(&mut state(), 80, 160, false);
         assert_eq!(mickeys(&mut c), (10, -10));
         // A program that stops reading the counters still gets its buttons.
-        mouse_to(&mut state(), 10, 10, true);
+        mouse_to(&mut state(), 5, 5, true);
         state().mouse.button(0, true);
         for _ in 0..16 {
             assert_eq!(buttons(&mut c), 0);

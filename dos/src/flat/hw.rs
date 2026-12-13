@@ -1531,13 +1531,24 @@ mod tests {
 }
 
 /// host::Message::MouseTo (a touch, or a pointer without lock, at pixel (x, y) of the page's
-/// frame): the pointer goes there (Mouse::place: the cursor under the finger, a tap clicks what is
+/// frame, the surface: deusex-web issue 1672): the pointer goes there (Mouse::place: the cursor under the finger, a tap clicks what is
 /// there; deusex-web issue 1657); the motion counters get the pixels moved since the last
 /// position, none when homed (a finger landing).
 pub(crate) fn mouse_to(st: &mut super::State, x: i32, y: i32, home: bool) {
+    // The frame's pixels to the window's, which the pointer's range and the counters are
+    // worked out in (mode 13h is shown at 2x natively; the page's frame is the surface: a tap
+    // at frame (160, 100) of a 320x200 frame is the window's (320, 200), its middle).
+    let size = st.vga.window_size;
+    let frame = st.vga.frame_size;
+    let up = |v: i32, to: u32, from: u32| -> i32 {
+        (i64::from(v) * i64::from(to))
+            .checked_div(i64::from(from.max(1)))
+            .unwrap_or(0)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    let (x, y) = (up(x, size.0, frame.0), up(y, size.1, frame.1));
     let moved = st.hw.last_abs.filter(|_| !home);
     let mickeys = moved.map_or((0, 0), |(lx, ly)| (x.wrapping_sub(lx), y.wrapping_sub(ly)));
-    let size = st.vga.window_size;
     st.mouse.place((x, y), size, mickeys, home);
     st.hw.last_abs = Some((x, y));
 }
