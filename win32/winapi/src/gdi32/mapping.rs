@@ -317,6 +317,17 @@ fn write_size(ctx: &mut Context, p: u32, s: (i32, i32)) {
     }
 }
 
+/// Whether the DC's window and viewport y extents differ in sign, so logical y grows upward:
+/// DrawText then lays lines out downward by subtracting (Wine: dlls/user32/text.c DrawTextExW,
+/// invert_y, set only in GM_COMPATIBLE: FALSE in GM_ADVANCED, issue 1479). FALSE for an
+/// invalid DC.
+pub fn dc_y_inverted(hdc: HDC) -> bool {
+    with_mapping(hdc, |m| {
+        m.graphics_mode == GM_COMPATIBLE && (m.wnd_ext.1 > 0) != (m.vport_ext.1 > 0)
+    })
+    .unwrap_or(false)
+}
+
 // Wine: dlls/gdi32/dc.c GetMapMode (0 for an invalid DC)
 #[win32_derive::dllexport]
 pub fn GetMapMode(_ctx: &mut Context, hdc: HDC) -> i32 {

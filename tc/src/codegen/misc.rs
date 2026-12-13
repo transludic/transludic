@@ -245,6 +245,24 @@ impl<'a> CodeGen<'a> {
                 self.line("let x = ctx.pop64();");
                 self.line("ctx.cpu64.regs.rbp = x;");
             }
+            // Real-mode code: BP as a word on SS:SP (Intel SDM ENTER/LEAVE, operand size 16;
+            // issue 1527). The 32-bit forms (66h prefix) there have no runtime op yet.
+            Leave if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Leavew {
+                    return false;
+                }
+                self.line("ctx.leave16();")
+            }
+            Enter if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Enterw_imm16_imm8 {
+                    return false;
+                }
+                let level = instr.immediate8_2nd();
+                self.line(format!(
+                    "ctx.enter16({}, {level:#x});",
+                    self.get_op(instr, 0)
+                ));
+            }
             Leave => self.line("ctx.leave();"),
             Enter => {
                 assert!(instr.op1_kind() == iced_x86::OpKind::Immediate8_2nd);
@@ -593,6 +611,10 @@ impl<'a> CodeGen<'a> {
             Lds | Les | Lfs | Lgs | Lss => {
                 assert_eq!(instr.op_count(), 2);
                 if self.module.bitness() != 16 {
+                    if self.module.is_flat_dos() {
+                        self.flat_far_pointer_load(instr);
+                        return true;
+                    }
                     // Usually a junk block from a misidentified code pointer.
                     super::unsupported(format_args!("far pointer load outside 16-bit code"));
                 }
@@ -619,6 +641,39 @@ impl<'a> CodeGen<'a> {
             _ => return false,
         }
         true
+    }
+
+    /// lds/les/lfs/lgs/lss in a flat DOS program's 32-bit code: a far pointer (offset, then a
+    /// 16-bit selector) loaded into the register and the segment register (Intel SDM
+    /// LDS/LES/LFS/LGS/LSS: a 32-bit operand reads a 6-byte m16:32, a 16-bit one a 4-byte
+    /// m16:16; both parts are read before either register is written). Accesses through es, fs
+    /// and gs then add the selector's base; ds and ss keep base 0 for translated accesses, but
+    /// the selector is what DOS services read (X-COM: `lds edx,[saved int 08h vector]` before
+    /// int 21h AX=2508h). Watcom's runtime reads the environment through the PSP:2Ch selector
+    /// with lfs (samdemo; issue 1500).
+    fn flat_far_pointer_load(&mut self, instr: &iced_x86::Instruction) {
+        use iced_x86::Mnemonic::*;
+        use iced_x86::Register;
+        let sreg = match instr.mnemonic() {
+            Lds => Register::DS,
+            Les => Register::ES,
+            Lfs => Register::FS,
+            Lgs => Register::GS,
+            _ => Register::SS,
+        };
+        let wide = op_size(instr, 0) == 32;
+        let (typ, sel_at) = if wide { ("u32", 4u32) } else { ("u16", 2) };
+        self.line(format!("let fp_addr: u32 = {};", self.gen_addr(instr)));
+        self.line(format!(
+            "let fp_off = {}; let fp_sel = {};",
+            get_mem(typ.into(), "fp_addr".into()),
+            get_mem("u16".into(), format!("fp_addr.wrapping_add({sel_at})")),
+        ));
+        // The module, not the codegen-wide flat-DOS flag set_reg reads: the same text whichever
+        // module another CodeGen last set it for.
+        let n = super::sreg_index(sreg).unwrap_or(0);
+        self.line(format!("ctx.set_sreg({n}, fp_sel);"));
+        self.line(self.set_op(instr, 0, "fp_off".into()));
     }
 }
 

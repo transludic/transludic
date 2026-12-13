@@ -141,6 +141,93 @@ impl<'a> CodeGen<'a> {
                 };
             }
 
+            // OUTS/INS in a DOS program (Sam & Max uploads its palette with `rep outsb` to
+            // 3C9h): Intel SDM OUTS/OUTSB/OUTSW: the byte or word at ds:esi (segment
+            // overridable) goes to port dx, then esi steps by the size (back when DF is set);
+            // INS/INSB/INSW: port dx's input to es:edi (no override), edi steps. A rep prefix
+            // (repne acts as rep here, as for movs/stos) repeats ecx times. The dword forms
+            // stay gaps: the DOS layer has no 32-bit port access.
+            Outsb | Outsw | Insb | Insw if self.module.is_dos() || self.module.is_flat_dos() => {
+                // The address size (a 67h prefix flips it) picks si/di and cx or esi/edi and ecx
+                // (Intel SDM OUTS/INS, REP), not the code's bitness.
+                let addr16 = (0..instr.op_count()).any(|n| {
+                    matches!(
+                        instr.op_kind(n),
+                        iced_x86::OpKind::MemorySegSI | iced_x86::OpKind::MemoryESDI
+                    )
+                });
+                let bitness = if addr16 { 16 } else { 32 };
+                let word = matches!(instr.mnemonic(), Outsw | Insw);
+                // A flat program's ports go through runtime::dos (its hooks reach the DOS
+                // layer); a real-mode program's through the dos crate, as `in`/`out` do.
+                let flat = self.module.is_flat_dos();
+                let (ty, n) = if word { ("u16", 2) } else { ("u8", 1) };
+                let (reg, get, set) = match (instr.mnemonic(), bitness) {
+                    (Outsb | Outsw, 16) => ("si", "get_si()", "set_si"),
+                    (Outsb | Outsw, _) => ("esi", "esi", ""),
+                    (_, 16) => ("di", "get_di()", "set_di"),
+                    _ => ("edi", "edi", ""),
+                };
+                let step = |op: &str| {
+                    if set.is_empty() {
+                        format!("ctx.cpu.regs.{reg} = ctx.cpu.regs.{reg}.{op}({n});")
+                    } else {
+                        format!("ctx.cpu.regs.{set}(ctx.cpu.regs.{get}.{op}({n}));")
+                    }
+                };
+                let advance = format!(
+                    "if ctx.cpu.flags.contains(Flags::DF) {{ {} }} else {{ {} }}",
+                    step("wrapping_sub"),
+                    step("wrapping_add")
+                );
+                let body = if matches!(instr.mnemonic(), Outsb | Outsw) {
+                    let f = if flat {
+                        format!("runtime::dos::port_out(ctx, port, {}, v as u32)", n * 8)
+                    } else if word {
+                        "::dos::out16(ctx, port, v)".to_string()
+                    } else {
+                        "::dos::out(ctx, port, v)".to_string()
+                    };
+                    format!(
+                        "let a = ctx.addr(seg, ctx.cpu.regs.{get} as u32); \
+                         let v = ctx.memory.read::<{ty}>(a); let port = ctx.cpu.regs.get_dx(); \
+                         {f}; {advance}"
+                    )
+                } else {
+                    let f = if flat {
+                        format!("runtime::dos::port_in(ctx, port, {}) as {ty}", n * 8)
+                    } else if word {
+                        "::dos::in16(ctx, port)".to_string()
+                    } else {
+                        "::dos::in_(ctx, port)".to_string()
+                    };
+                    format!(
+                        "let port = ctx.cpu.regs.get_dx(); let v = {f}; \
+                         let a = ctx.addr(seg, ctx.cpu.regs.{get} as u32); \
+                         ctx.memory.write::<{ty}>(a, v); {advance}"
+                    )
+                };
+                let sreg = if matches!(instr.mnemonic(), Outsb | Outsw) {
+                    instr.memory_segment()
+                } else {
+                    iced_x86::Register::ES
+                };
+                // A flat DOS program reads its selectors through get_sreg; decided by the
+                // module, not the codegen-wide flag get_reg reads.
+                let seg = match super::sreg_index(sreg) {
+                    Some(n) if self.module.is_flat_dos() => format!("ctx.get_sreg({n})"),
+                    _ => get_reg(sreg),
+                };
+                self.line(format!("let seg = {seg};"));
+                if instr.has_rep_prefix() || instr.has_repne_prefix() {
+                    self.line(format!(
+                        "ctx.rep{bitness}(Rep::REP, |ctx: &mut Context| {{ {body} }});"
+                    ));
+                } else {
+                    self.line(format!("{{ {body} }}"));
+                }
+            }
+
             _ => return false,
         }
         true

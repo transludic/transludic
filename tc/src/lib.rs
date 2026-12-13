@@ -643,6 +643,11 @@ impl State {
                         }
                     }
                 }
+                // A placeholder operand: the code patches it at run time through an address tc
+                // can't follow (System Shock's texture mappers, issue 1517).
+                if placeholder_operand(x) {
+                    targets.push((x.ip32(), x.len() as u32, x.ip32()));
+                }
                 // Track constants: a mov of an immediate sets one; any other write forgets it.
                 let set_const = x.mnemonic() == iced_x86::Mnemonic::Mov
                     && x.op0_kind() == iced_x86::OpKind::Register
@@ -777,6 +782,65 @@ fn overlapped(instrs: &[(u32, u32)], at: u32, size: u32) -> Vec<(u32, u32)> {
         .filter(|&&(_, end)| end > at)
         .copied()
         .collect()
+}
+
+/// The operand value Looking Glass's texture mappers (System Shock's, the Dark Engine's) hold
+/// until their setup code patches in the real one.
+const PATCH_PLACEHOLDER: u32 = 0xdead_beef;
+
+/// Whether `x` has an immediate or displacement that is the patch placeholder: its code is
+/// written at run time, often through a register tc can't follow (System Shock's mappers patch
+/// their texture base, mask and steps through computed addresses), so codegen must read those
+/// operands from memory. A false match only costs the memory read.
+fn placeholder_operand(x: &iced_x86::Instruction) -> bool {
+    use iced_x86::OpKind;
+    let imm = (0..x.op_count()).any(|i| {
+        matches!(
+            x.op_kind(i),
+            OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate8to32
+        ) && x.immediate(i) as u32 == PATCH_PLACEHOLDER
+    });
+    let disp = (0..x.op_count()).any(|i| x.op_kind(i) == OpKind::Memory)
+        && x.memory_displ_size() == 4
+        && x.memory_displacement32() == PATCH_PLACEHOLDER;
+    imm || disp
+}
+
+#[cfg(test)]
+mod tests_smc_placeholders {
+    use super::placeholder_operand;
+
+    fn decode(bytes: &[u8]) -> iced_x86::Instruction {
+        iced_x86::Decoder::with_ip(32, bytes, 0x499910, iced_x86::DecoderOptions::NONE).decode()
+    }
+
+    /// System Shock's mapper loop at 499910 (issue 1517): its placeholder immediates and
+    /// displacements are patched; ordinary operands are not.
+    #[test]
+    fn deadbeef_operands_are_patched() {
+        // and ecx,0DEADBEEFh
+        assert!(placeholder_operand(&decode(&[
+            0x81, 0xe1, 0xef, 0xbe, 0xad, 0xde
+        ])));
+        // mov al,[ecx-21524111h]
+        assert!(placeholder_operand(&decode(&[
+            0x8a, 0x81, 0xef, 0xbe, 0xad, 0xde
+        ])));
+        // mov [ebx-21524111h],al
+        assert!(placeholder_operand(&decode(&[
+            0x88, 0x83, 0xef, 0xbe, 0xad, 0xde
+        ])));
+        // add esi,0DEADBEEFh
+        assert!(placeholder_operand(&decode(&[
+            0x81, 0xc6, 0xef, 0xbe, 0xad, 0xde
+        ])));
+        // add eax,12345678h; mov al,[ecx+10h]; mov eax,eax
+        assert!(!placeholder_operand(&decode(&[
+            0x05, 0x78, 0x56, 0x34, 0x12
+        ])));
+        assert!(!placeholder_operand(&decode(&[0x8a, 0x41, 0x10])));
+        assert!(!placeholder_operand(&decode(&[0x8b, 0xc0])));
+    }
 }
 
 #[cfg(test)]

@@ -648,6 +648,8 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
     let code = match kernel32::lock().objects.get(hThread) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
+        // A child process's thread: it ends with the process (child.rs).
+        Some(Object::Process(p)) if p.thread => p.exit_code().unwrap_or(STILL_ACTIVE),
         _ => {
             kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
             return false;

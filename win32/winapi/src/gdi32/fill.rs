@@ -162,7 +162,7 @@ fn selected_logbrush(brush: HGDIOBJ) -> Option<LogBrush> {
 }
 
 /// Fills the device rectangle from (x0, y0) to (x1, y1) (either corner first) of `hdc`'s bitmap
-/// with its brush under `rop2`, clipped to the bitmap. R2_BLACK, R2_WHITE, R2_NOT and R2_NOP
+/// with its brush under `rop2`, clipped to the bitmap and clip region (draw_clip.rs). R2_BLACK, R2_WHITE, R2_NOT and R2_NOP
 /// don't use the brush (Wine dibdrv_PatBlt's shortcuts); a BS_NULL brush draws nothing (Wine's
 /// null_brush).
 pub(crate) fn fill_rect(
@@ -213,7 +213,11 @@ pub(crate) fn fill_rect(
         }
     };
     let (and, xor) = rop2_masks(rop2, pixel);
-    solid_rect(memory, &bmp, (x0, y0, x1, y1), and, xor);
+    // Wine: dibdrv_PatBlt fills get_clipped_rects of the ordered rectangle and the DC's region.
+    let ordered = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    for r in super::draw_clip::DrawClip::of(hdc).rects(ordered) {
+        solid_rect(memory, &bmp, r, and, xor);
+    }
 }
 
 /// Every pixel of the rectangle (normalised, clipped to the bitmap) becomes (pixel & and) ^ xor

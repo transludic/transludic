@@ -167,9 +167,19 @@ pub mod IDirectDrawClipper {
         clipper_addref(this)
     }
 
-    /// Wine: dlls/ddraw/clipper.c ddraw_clipper_Release.
+    /// Wine: dlls/ddraw/clipper.c ddraw_clipper_Release. Windows goes through the object's
+    /// vtable: with its vtable pointer overwritten, Release returns 0 and leaves the clipper
+    /// (ddraw/tests ddraw1.c test_clipper_refcount, "with the exception of Release"; Wine's
+    /// todo_wine there). The program's own Release only; surfaces drop theirs directly.
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let vtable = unsafe { *std::ptr::addr_of!(VTABLE) };
+        if crate::guest::bytes(&ctx.memory, this, 4).is_some()
+            && ctx.memory.read::<u32>(this) != vtable
+            && clippers().contains_key(&this)
+        {
+            return 0;
+        }
         clipper_release(this)
     }
 

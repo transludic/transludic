@@ -1,9 +1,11 @@
 mod apc;
 mod change;
+mod child;
 mod comm;
 mod console;
 mod console_wine;
 mod cp1252_bestfit;
+mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod cwd;
 mod datetime_format;
@@ -55,6 +57,7 @@ mod wide;
 
 pub use apc::*;
 pub use change::*;
+pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
 pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
@@ -97,11 +100,15 @@ mod sort_locale_tests;
 #[cfg(test)]
 mod test_tmpdir;
 #[cfg(test)]
+mod tests_child;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
 mod tests_dosdev;
+#[cfg(test)]
+mod tests_dots;
 #[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
@@ -115,11 +122,17 @@ mod tests_minor_review;
 #[cfg(test)]
 mod tests_minor_review2;
 #[cfg(test)]
+mod tests_module_file_name;
+#[cfg(test)]
+mod tests_oem;
+#[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]
 mod tests_retro2;
+#[cfg(test)]
+mod tests_rmdir;
 #[cfg(test)]
 mod tests_share;
 #[cfg(test)]
@@ -128,6 +141,8 @@ mod tests_sweep;
 mod tests_sweep2;
 #[cfg(test)]
 mod tests_sweep3;
+#[cfg(test)]
+mod tests_sync_open;
 #[cfg(test)]
 mod tests_terminate;
 #[cfg(test)]

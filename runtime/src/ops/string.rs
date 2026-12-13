@@ -101,6 +101,8 @@ impl Context {
             && s as u64 + n <= len
             && d as u64 + n <= len
             && (d <= s || d as u64 >= s as u64 + n)
+            && !crate::vga_planar::overlaps(gs, n)
+            && !crate::vga_planar::overlaps(gd, n)
         {
             let n = n as usize;
             self.memory.bytes.copy_within(s..s + n, d);
@@ -133,6 +135,7 @@ impl Context {
             && n <= u32::MAX as u64
             && crate::folds_contiguous(gd, n as u32)
             && d as u64 + n <= self.memory.bytes.len() as u64
+            && !crate::vga_planar::overlaps(gd, n)
         {
             let n = n as usize;
             let v = self.cpu.regs.eax.to_le_bytes();

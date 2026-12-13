@@ -100,9 +100,16 @@ mod regions;
 pub use regions::*;
 mod clip_region;
 pub use clip_region::*;
+mod ddb_bits;
+pub use ddb_bits::*;
+pub(crate) mod draw_clip;
 mod refusals;
 #[cfg(test)]
+mod tests_clip_draw;
+#[cfg(test)]
 mod tests_clip_region;
+#[cfg(test)]
+mod tests_ddb_bits;
 pub use refusals::*;
 mod clip;
 pub use clip::*;
