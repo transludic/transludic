@@ -337,11 +337,17 @@ pub enum Message {
     ViewScroll(i32, i32),
     KeyDown(KeyMessage),
     KeyUp(KeyMessage),
-    /// The page is shown and focused again (web): user32 tells the program it is the active,
-    /// focused application again. A program that went inactive (Halo: on WM_KILLFOCUS,
-    /// WM_ACTIVATEAPP 0, a minimizing WM_SIZE) stops drawing until it hears so, and nothing
-    /// else would say it.
+    /// The host window or page has the focus again (SDL WINDOW_FOCUS_GAINED; web focus or shown
+    /// again) after a Deactivate: user32 tells the program it is the active, focused application
+    /// again, as Windows does when the user switches back to it (WM_ACTIVATEAPP(TRUE),
+    /// WM_NCACTIVATE, WM_ACTIVATE, WM_SETFOCUS). A program that went inactive (Halo: on
+    /// WM_KILLFOCUS, WM_ACTIVATEAPP 0, a minimizing WM_SIZE) stops drawing until it hears so.
+    /// Without a Deactivate before it, nothing changes.
     Activate,
+    /// The host window or page lost the focus (SDL WINDOW_FOCUS_LOST; web blur or hidden):
+    /// user32 tells the program another application took the foreground (WM_NCACTIVATE(FALSE),
+    /// WM_ACTIVATE(WA_INACTIVE), WM_ACTIVATEAPP(FALSE), WM_KILLFOCUS). Issue 1626.
+    Deactivate,
 }
 
 /// A report for test runs (winapi crash.rs): `kind` "fail" (a failure: a JSON object) or

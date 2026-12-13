@@ -1276,6 +1276,15 @@ fn mouse_input(
     out
 }
 
+/// Tests: `msg` arrives from the host, as the queue's next poll takes it.
+#[cfg(test)]
+pub(super) fn inject_host(msg: host::Message) {
+    INJECTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(msg);
+}
+
 /// Queue synthesized input (`inputs`, in order) and take it into the input state at once, as
 /// the queue's next poll would: on Windows it is the raw input thread's at once too.
 fn inject(inputs: Vec<host::Message>) {

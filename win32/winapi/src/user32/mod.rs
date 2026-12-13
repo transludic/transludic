@@ -18,6 +18,8 @@ mod dialog_wine_tests;
 mod display;
 mod extra;
 pub(crate) mod fullscreen;
+#[cfg(test)]
+mod host_focus_tests;
 mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;

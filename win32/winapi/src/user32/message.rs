@@ -270,8 +270,9 @@ pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
 /// themselves (sdl2): paint messages are left out.
 pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
     crate::winmm::run_timers(ctx);
+    state().message_queue.borrow_mut().poll_host_all();
+    deliver_host_focus(ctx);
     let mut queue = state().message_queue.borrow_mut();
-    queue.poll_host_all();
     queue.looked_at(0, true);
     if let Some(Queued { msg, .. }) = queue.messages.pop_front() {
         state()
@@ -281,6 +282,38 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
         return Some((msg.message, msg.wParam, msg.lParam));
     }
     queue.quit.take().map(|m| (m.message, m.wParam, m.lParam))
+}
+
+/// The host's focus changes waiting in the main thread's queue (host::Message::Activate and
+/// Deactivate, as activate::WM_HOST_FOCUS markers), delivered now: Windows delivers another
+/// thread's sent messages inside PeekMessage/GetMessage before any posted message is taken
+/// (Wine: dlls/win32u/message.c peek_message, process_sent_messages). Issue 1626.
+pub(crate) fn deliver_host_focus(ctx: &mut Context) {
+    if ctx.thread_id != MAIN_THREAD_ID {
+        return;
+    }
+    let changes: Vec<bool> = {
+        let Ok(mut queue) = state().message_queue.try_borrow_mut() else {
+            return;
+        };
+        // (Only the markers set QS_SENDMESSAGE: a GetMessage wait that took one leaves it.)
+        queue.changed &= !QS_SENDMESSAGE;
+        let marker = |q: &Queued| q.msg.message == super::activate::WM_HOST_FOCUS;
+        if !queue.messages.iter().any(marker) {
+            return;
+        }
+        let changes = queue
+            .messages
+            .iter()
+            .filter(|q| marker(q))
+            .map(|q| q.msg.wParam != 0)
+            .collect();
+        queue.messages.retain(|q| !marker(q));
+        changes
+    };
+    for active in changes {
+        super::activate::host_focus(ctx, active);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -490,27 +523,22 @@ impl MessageQueue {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
-            host::Message::Activate => {
-                let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
-                    return;
-                };
-                // WM_ACTIVATEAPP(TRUE), WM_ACTIVATE(WA_ACTIVE), WM_SETFOCUS, as Windows sends
-                // them when the user switches back to the program.
-                for (message, wParam) in
-                    [(WM::ACTIVATEAPP, 1), (WM::ACTIVATE, 1), (WM::SETFOCUS, 0)]
-                {
-                    self.push_back(
-                        MSG {
-                            hwnd,
-                            message: message as u32,
-                            wParam,
-                            lParam: 0,
-                            time: 0,
-                            pt: POINT::default(),
-                        },
-                        QS_POSTED,
-                    );
-                }
+            host::Message::Activate | host::Message::Deactivate => {
+                // The activation change is sent messages (another application's thread changes
+                // the foreground), delivered with a context by deliver_host_focus: it waits here
+                // as a marker, which also ends a wait for messages (issue 1626).
+                let active = matches!(msg, host::Message::Activate);
+                self.push_back(
+                    MSG {
+                        hwnd: HWND::null(),
+                        message: super::activate::WM_HOST_FOCUS,
+                        wParam: active as u32,
+                        lParam: 0,
+                        time: 0,
+                        pt: POINT::default(),
+                    },
+                    QS_SENDMESSAGE,
+                );
                 return;
             }
             host::Message::ViewScroll(dx, dy) => {
@@ -823,7 +851,8 @@ impl MessageQueue {
             | MouseRebase { .. }
             | MouseWheel(..)
             | ViewScroll(..)
-            | Activate => {
+            | Activate
+            | Deactivate => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),
@@ -1195,6 +1224,9 @@ fn peek_message(
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
     queue_due_timers(&mut queue);
+    drop(queue);
+    deliver_host_focus(ctx);
+    let mut queue = state().message_queue.borrow_mut();
     // Filters: a message range (0, 0 = all) and a window (null = any, -1 = thread messages).
     // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
@@ -1321,10 +1353,21 @@ pub fn GetMessageW(
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return -1;
     }
-    let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
-        get_main_message()
-    } else {
-        get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+    let msg = loop {
+        // Host input that came meanwhile first, so a focus change in it goes before the posted
+        // messages already waiting (sent messages come first on Windows).
+        state().message_queue.borrow_mut().poll_host();
+        deliver_host_focus(ctx);
+        let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
+            get_main_message()
+        } else {
+            get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+        };
+        // A host focus change that ended the wait: delivered, and the wait goes on.
+        if msg.message != super::activate::WM_HOST_FOCUS {
+            break msg;
+        }
+        super::activate::host_focus(ctx, msg.wParam != 0);
     };
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
