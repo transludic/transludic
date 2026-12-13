@@ -1222,15 +1222,28 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
     }
     if exclusive {
         // Wine: an exclusive SetCooperativeLevel on another window than the global
-        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED.
+        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED: the
+        // surfaces are lost. Windows also loses them when exclusive mode is entered again on the
+        // same window after a non-exclusive level (ddraw1.c test_flip 5516, todo_wine there;
+        // ddraw7.c test_lost_device 10871, 11017; issue 1580).
+        let was_window = EXCLUSIVE_WINDOW.with(|w| w.replace(window));
         if let Some(mut dd) = state().get_ddraw(this) {
             dd.device_lost = false;
+            if was_window != window || !was_exclusive {
+                dd.mode_changed = true;
+            }
         }
     }
     if exclusive && (window != old_window || !was_exclusive) {
         super::focus_window::acquire(ctx, window, "ddraw");
     }
     DD::OK
+}
+
+thread_local! {
+    /// Wine: dlls/ddraw/ddraw.c exclusive_window: the window of the last exclusive
+    /// SetCooperativeLevel, of any DirectDraw object; 0 after a deactivation.
+    static EXCLUSIVE_WINDOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The exclusive window's WM_ACTIVATEAPP, from ddraw's window procedure (Wine:
@@ -1267,6 +1280,8 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         } else {
             dd.device_lost = true;
             dd.mode_changed = true;
+            // Wine: device_parent_activate(FALSE): exclusive_window = NULL.
+            EXCLUSIVE_WINDOW.with(|w| w.set(0));
             dd.bytes_per_pixel = 4; // the registry mode's 32 bits, as RestoreDisplayMode
         }
         Some(dd.swapchain_mode)

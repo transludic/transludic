@@ -1258,9 +1258,12 @@ impl Surface {
                 // Rows a pitch apart (surface_pitch).
                 let size = self.stride().saturating_mul(self.height);
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
-                // scribble on pixels so we can see it
+                // A new surface reads as zeros, as on Windows and Wine (ddraw1.c
+                // test_cross_device_blt 11465-11480: an untouched surface's pixel is 0; Wine's
+                // wined3d allocates its system memory zeroed). It used to be scribbled with 0x8f
+                // (issue 1582).
                 if let Some(px) = crate::guest::bytes_mut(mem, addr, size as usize) {
-                    px.fill(0x8F);
+                    px.fill(0);
                 }
                 self.pixels = Some(addr);
                 addr
