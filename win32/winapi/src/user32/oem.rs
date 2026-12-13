@@ -140,3 +140,109 @@ pub fn OemToCharA(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
     };
     convert(ctx, "OemToCharA", pSrc, pDst, len, &OEM_TO_ANSI)
 }
+
+/// The string's length in UTF-16 units with its NUL; None (after guest::bad_pointer) if it runs
+/// out of the guest's memory first.
+fn wlen_with_nul(ctx: &Context, call: &str, s: u32) -> Option<u32> {
+    let mut n = 0u32;
+    loop {
+        let at = s.wrapping_add(n.wrapping_mul(2));
+        let Some(c) = crate::guest::user_bytes(&ctx.memory, at, 2)
+            .and_then(|b| b.first_chunk::<2>())
+            .map(|b| u16::from_le_bytes(*b))
+        else {
+            crate::guest::bad_pointer(call, at);
+            return None;
+        };
+        if c == 0 {
+            return n.checked_add(1);
+        }
+        n = n.checked_add(1)?;
+    }
+}
+
+/// Wine: dlls/user32/lstr.c CharToOemBuffW: FALSE for a NULL source or destination; else
+/// WideCharToMultiByte(CP_OEMCP, 0, s, len, d, len * 2, "_", NULL): one byte per character,
+/// embedded NULs too, '_' for a character code page 437 lacks; TRUE.
+#[win32_derive::dllexport]
+pub fn CharToOemBuffW(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
+    if lpszSrc == 0 || lpszDst == 0 {
+        return false;
+    }
+    let call = "CharToOemBuffW";
+    let Some(src) = (cchDstLength as usize)
+        .checked_mul(2)
+        .and_then(|n| crate::guest::user_bytes(&ctx.memory, lpszSrc, n))
+        .map(|b| b.to_vec())
+    else {
+        crate::guest::bad_pointer(call, lpszSrc);
+        return false;
+    };
+    let Some(dst) = crate::guest::user_bytes_mut(&mut ctx.memory, lpszDst, cchDstLength as usize)
+    else {
+        crate::guest::bad_pointer(call, lpszDst);
+        return false;
+    };
+    for (o, c) in dst.iter_mut().zip(src.chunks(2)) {
+        let u = c.first_chunk::<2>().map_or(0, |b| u16::from_le_bytes(*b));
+        *o = crate::kernel32::unicode_to_oem(u, b'_');
+    }
+    true
+}
+
+/// Wine: dlls/user32/lstr.c CharToOemW: CharToOemBuffW over the string and its NUL.
+#[win32_derive::dllexport]
+pub fn CharToOemW(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
+    if pSrc == 0 || pDst == 0 {
+        return false;
+    }
+    let Some(len) = wlen_with_nul(ctx, "CharToOemW", pSrc) else {
+        return false;
+    };
+    CharToOemBuffW(ctx, pSrc, pDst, len)
+}
+
+/// Wine: dlls/user32/lstr.c OemToCharBuffW: FALSE for a NULL source or destination; else
+/// MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED | MB_USEGLYPHCHARS, s, len, d, len): one
+/// character per byte, the glyph characters for the control bytes; TRUE.
+#[win32_derive::dllexport]
+pub fn OemToCharBuffW(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
+    if lpszSrc == 0 || lpszDst == 0 {
+        return false;
+    }
+    let call = "OemToCharBuffW";
+    let Some(src) =
+        crate::guest::user_bytes(&ctx.memory, lpszSrc, cchDstLength as usize).map(|b| b.to_vec())
+    else {
+        crate::guest::bad_pointer(call, lpszSrc);
+        return false;
+    };
+    let Some(dst) = (cchDstLength as usize)
+        .checked_mul(2)
+        .and_then(|n| crate::guest::user_bytes_mut(&mut ctx.memory, lpszDst, n))
+    else {
+        crate::guest::bad_pointer(call, lpszDst);
+        return false;
+    };
+    for (o, &b) in dst.chunks_mut(2).zip(&src) {
+        for (x, y) in o
+            .iter_mut()
+            .zip(crate::kernel32::oem_to_unicode_glyphs(b).to_le_bytes())
+        {
+            *x = y;
+        }
+    }
+    true
+}
+
+/// Wine: dlls/user32/lstr.c OemToCharW: OemToCharBuffW over the string and its NUL.
+#[win32_derive::dllexport]
+pub fn OemToCharW(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
+    if pSrc == 0 || pDst == 0 {
+        return false;
+    }
+    let Some(len) = len_with_nul(ctx, "OemToCharW", pSrc) else {
+        return false;
+    };
+    OemToCharBuffW(ctx, pSrc, pDst, len)
+}

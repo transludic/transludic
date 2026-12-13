@@ -64,7 +64,12 @@ pub fn set_mode(mode: Option<(u32, u32, u32)>) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         mode.filter(|m| *m != registry_mode());
-    display_mode() != before
+    let changed = display_mode() != before;
+    if changed {
+        // Wine: server/window.c: the desktop's resize resets the cursor clip rect.
+        super::cursor_clip::reset_clip_cursor();
+    }
+    changed
 }
 
 /// WM_DISPLAYCHANGE (bits per pixel, MAKELPARAM(width, height) of the current mode) to every

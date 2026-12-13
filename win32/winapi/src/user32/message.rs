@@ -270,8 +270,9 @@ pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
 /// themselves (sdl2): paint messages are left out.
 pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
     crate::winmm::run_timers(ctx);
+    state().message_queue.borrow_mut().poll_host_all();
+    deliver_host_focus(ctx);
     let mut queue = state().message_queue.borrow_mut();
-    queue.poll_host_all();
     queue.looked_at(0, true);
     if let Some(Queued { msg, .. }) = queue.messages.pop_front() {
         state()
@@ -281,6 +282,36 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
         return Some((msg.message, msg.wParam, msg.lParam));
     }
     queue.quit.take().map(|m| (m.message, m.wParam, m.lParam))
+}
+
+/// The host's focus changes waiting in the main thread's queue (host::Message::Activate and
+/// Deactivate, as activate::WM_HOST_FOCUS markers), delivered now: Windows delivers another
+/// thread's sent messages inside PeekMessage/GetMessage before any posted message is taken
+/// (Wine: dlls/win32u/message.c peek_message, process_sent_messages). Issue 1626.
+pub(crate) fn deliver_host_focus(ctx: &mut Context) {
+    if ctx.thread_id != MAIN_THREAD_ID {
+        return;
+    }
+    // One at a time: a window procedure's PeekMessage/GetMessage inside one change's messages
+    // takes the next, nested, as Windows delivers sent messages there (activate::host_focus).
+    loop {
+        let active = {
+            let Ok(mut queue) = state().message_queue.try_borrow_mut() else {
+                return;
+            };
+            // (Only the markers set QS_SENDMESSAGE: a GetMessage wait that took one leaves it.)
+            queue.changed &= !QS_SENDMESSAGE;
+            let marker = |q: &Queued| q.msg.message == super::activate::WM_HOST_FOCUS;
+            let Some(at) = queue.messages.iter().position(marker) else {
+                return;
+            };
+            let Some(q) = queue.messages.remove(at) else {
+                return;
+            };
+            q.msg.wParam != 0
+        };
+        super::activate::host_focus(ctx, active);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -330,8 +361,9 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
 /// Wine: dlls/win32u/input.c NtUserGetQueueStatus: flags outside QS_ALLINPUT,
 /// QS_ALLPOSTMESSAGE and QS_SMRESULT are ERROR_INVALID_FLAGS and 0; else MAKELONG(changed
 /// bits, wake bits) of `flags`, and the changed bits of `flags` are cleared (server/queue.c
-/// get_queue_status). No cross-thread sent messages wait here, so QS_SENDMESSAGE and
-/// QS_SMRESULT are never set.
+/// get_queue_status). The only cross-thread sent messages waiting here are the host's focus
+/// changes (activate::WM_HOST_FOCUS markers, issue 1626): they set QS_SENDMESSAGE. QS_SMRESULT
+/// is never set.
 #[win32_derive::dllexport]
 pub fn GetQueueStatus(ctx: &mut Context, flags: u32) -> u32 {
     const ERROR_INVALID_FLAGS: u32 = 1004;
@@ -490,27 +522,22 @@ impl MessageQueue {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
-            host::Message::Activate => {
-                let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
-                    return;
-                };
-                // WM_ACTIVATEAPP(TRUE), WM_ACTIVATE(WA_ACTIVE), WM_SETFOCUS, as Windows sends
-                // them when the user switches back to the program.
-                for (message, wParam) in
-                    [(WM::ACTIVATEAPP, 1), (WM::ACTIVATE, 1), (WM::SETFOCUS, 0)]
-                {
-                    self.push_back(
-                        MSG {
-                            hwnd,
-                            message: message as u32,
-                            wParam,
-                            lParam: 0,
-                            time: 0,
-                            pt: POINT::default(),
-                        },
-                        QS_POSTED,
-                    );
-                }
+            host::Message::Activate | host::Message::Deactivate => {
+                // The activation change is sent messages (another application's thread changes
+                // the foreground), delivered with a context by deliver_host_focus: it waits here
+                // as a marker, which also ends a wait for messages (issue 1626).
+                let active = matches!(msg, host::Message::Activate);
+                self.push_back(
+                    MSG {
+                        hwnd: HWND::null(),
+                        message: super::activate::WM_HOST_FOCUS,
+                        wParam: active as u32,
+                        lParam: 0,
+                        time: 0,
+                        pt: POINT::default(),
+                    },
+                    QS_SENDMESSAGE,
+                );
                 return;
             }
             host::Message::ViewScroll(dx, dy) => {
@@ -823,7 +850,8 @@ impl MessageQueue {
             | MouseRebase { .. }
             | MouseWheel(..)
             | ViewScroll(..)
-            | Activate => {
+            | Activate
+            | Deactivate => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),
@@ -958,9 +986,27 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     true
 }
 
-// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage)
+// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage, then map_wparam_WtoA:
+// a character message's wParam in the ANSI code page)
 #[win32_derive::dllexport]
 pub fn PeekMessageA(
+    ctx: &mut Context,
+    lpMsg: Ptr<MSG>,
+    hWnd: HWND,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
+    wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
+) -> bool {
+    let at = lpMsg.addr;
+    let got = peek_message_w(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+    if got {
+        msg_to_ansi(ctx, at);
+    }
+    got
+}
+
+/// PeekMessage(W): the message as posted (a character message's wParam in Unicode).
+fn peek_message_w(
     ctx: &mut Context,
     lpMsg: Ptr<MSG>,
     hWnd: HWND,
@@ -1195,6 +1241,9 @@ fn peek_message(
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
     queue_due_timers(&mut queue);
+    drop(queue);
+    deliver_host_focus(ctx);
+    let mut queue = state().message_queue.borrow_mut();
     // Filters: a message range (0, 0 = all) and a window (null = any, -1 = thread messages).
     // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
@@ -1264,6 +1313,7 @@ fn peek_message(
     }
 }
 
+// Wine: dlls/user32/message.c PeekMessageW (win32u NtUserPeekMessage: the message as queued)
 #[win32_derive::dllexport]
 pub fn PeekMessageW(
     ctx: &mut Context,
@@ -1273,7 +1323,7 @@ pub fn PeekMessageW(
     wMsgFilterMax: u32,
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
-    PeekMessageA(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)
+    peek_message_w(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)
 }
 
 #[win32_derive::dllexport]
@@ -1285,7 +1335,64 @@ pub fn GetMessageA(
     wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax)
+    // Wine: dlls/user32/message.c GetMessageA (map_wparam_WtoA after GetMessageW).
+    let at = lpMsg.addr;
+    let ret = GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax);
+    if ret >= 0 {
+        msg_to_ansi(ctx, at);
+    }
+    ret
+}
+
+// provenance: wine-informed dlls/user32/message.c map_wparam_AtoW, map_wparam_WtoA (LGPL-2.1-or-later)
+/// The character messages whose wParam is a character (low word, and a second in the high
+/// word): WM_CHAR, WM_CHARTOITEM, EM_SETPASSWORDCHAR, WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR,
+/// WM_MENUCHAR. WM_IME_CHAR (0x286) has one character in its low word.
+const CHAR_MESSAGES: [u32; 7] = [0x102, 0x2f, 0xcc, 0x103, 0x106, 0x107, 0x120];
+const WM_IME_CHAR: u32 = 0x286;
+
+/// A posted character message's ANSI wParam in Unicode, as queued (Wine: dlls/user32/message.c
+/// map_wparam_AtoW for PostMessageA/PostThreadMessageA: each byte through the input code page,
+/// Windows-1252 here; a DBCS lead byte isn't kept, there being none in 1252).
+pub(crate) fn char_wparam_a_to_w(message: u32, wp: WPARAM) -> WPARAM {
+    let u = |b: u32| u32::from(crate::kernel32::cp1252_to_unicode(b as u8));
+    if CHAR_MESSAGES.contains(&message) {
+        let hi = (wp >> 8) & 0xff;
+        u(wp & 0xff) | if hi != 0 { u(hi) << 16 } else { 0 }
+    } else if message == WM_IME_CHAR {
+        // (A double-byte character in the low word: its lead byte, the high byte, in 1252.)
+        let b = if (wp >> 8) & 0xff != 0 { wp >> 8 } else { wp };
+        u(b & 0xff) | (wp & 0xffff_0000)
+    } else {
+        wp
+    }
+}
+
+/// A character message's Unicode wParam in the ANSI code page, '?' for a character 1252 lacks
+/// (Wine: map_wparam_WtoA, WideCharToMultiByte's default character).
+fn char_wparam_w_to_a(message: u32, wp: WPARAM) -> WPARAM {
+    let a = |w: u32| u32::from(crate::kernel32::unicode_to_cp1252(w as u16).unwrap_or(b'?'));
+    if CHAR_MESSAGES.contains(&message) {
+        let hi = wp >> 16;
+        a(wp & 0xffff) | if hi != 0 { a(hi) << 8 } else { 0 }
+    } else if message == WM_IME_CHAR {
+        a(wp & 0xffff) | (wp & 0xffff_0000)
+    } else {
+        wp
+    }
+}
+
+/// GetMessageA/PeekMessageA: the message just stored at `at` with an ANSI character.
+fn msg_to_ansi(ctx: &mut Context, at: u32) {
+    let lp_msg = Ptr::<MSG>::new(at);
+    let Some(mut msg) = lp_msg.read(&ctx.memory) else {
+        return;
+    };
+    let wp = char_wparam_w_to_a(msg.message, msg.wParam);
+    if wp != msg.wParam {
+        msg.wParam = wp;
+        let _ = lp_msg.write(&mut ctx.memory, msg); // (read just above)
+    }
 }
 
 // Wine: dlls/user32/message.c GetMessageW (win32u NtUserGetMessage: WM_TIMER is made when
@@ -1321,10 +1428,21 @@ pub fn GetMessageW(
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return -1;
     }
-    let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
-        get_main_message()
-    } else {
-        get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+    let msg = loop {
+        // Host input that came meanwhile first, so a focus change in it goes before the posted
+        // messages already waiting (sent messages come first on Windows).
+        state().message_queue.borrow_mut().poll_host();
+        deliver_host_focus(ctx);
+        let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
+            get_main_message()
+        } else {
+            get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+        };
+        // A host focus change that ended the wait: delivered, and the wait goes on.
+        if msg.message != super::activate::WM_HOST_FOCUS {
+            break msg;
+        }
+        super::activate::host_focus(ctx, msg.wParam != 0);
     };
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
@@ -1481,6 +1599,19 @@ fn take_thread_quit(_posted: &ThreadMessages, thread_id: u32, remove: bool) -> O
 /// the thread's queue; its WM_QUIT is PostQuitMessage's, take_thread_quit).
 #[win32_derive::dllexport]
 pub fn PostThreadMessageA(
+    ctx: &mut Context,
+    idThread: u32,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    // Wine: dlls/user32/message.c PostThreadMessageA (map_wparam_AtoW, then the W post).
+    let wParam = char_wparam_a_to_w(Msg, wParam);
+    PostThreadMessageW(ctx, idThread, Msg, wParam, lParam)
+}
+
+/// PostThreadMessage(W): the message as given.
+fn post_thread_message(
     _ctx: &mut Context,
     idThread: u32,
     Msg: u32,
@@ -1554,6 +1685,7 @@ fn thread_stats(depth: usize) {
     );
 }
 
+// Wine: dlls/win32u/message.c NtUserPostThreadMessage (PostThreadMessageW: no mapping)
 #[win32_derive::dllexport]
 pub fn PostThreadMessageW(
     ctx: &mut Context,
@@ -1562,7 +1694,7 @@ pub fn PostThreadMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
+    post_thread_message(ctx, idThread, Msg, wParam, lParam)
 }
 
 /// One accelerator of a table (RT_ACCELERATOR's ACCELTABLEENTRY: fFlags, wAnsi, wId, padding;
@@ -1733,7 +1865,8 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
     const HWND_BROADCAST: u32 = 0xffff;
     let hwnd = hWnd.to_raw();
     if hwnd == 0 {
-        return PostThreadMessageA(ctx, ctx.thread_id, msg, w, l);
+        // The W post: PostMessageA has already mapped a character (no second mapping).
+        return post_thread_message(ctx, ctx.thread_id, msg, w, l);
     }
     if hwnd == HWND_BROADCAST {
         let tops: Vec<u32> = state()
@@ -1772,7 +1905,8 @@ pub fn PostMessageW(
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
-// Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)
+// Wine: dlls/user32/message.c PostMessageA (map_wparam_AtoW: a character message is queued
+// in Unicode), dlls/win32u/message.c NtUserPostMessage (post_window_message)
 #[win32_derive::dllexport]
 pub fn PostMessageA(
     ctx: &mut Context,
@@ -1781,6 +1915,7 @@ pub fn PostMessageA(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
+    let wParam = char_wparam_a_to_w(Msg, wParam);
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 

@@ -224,6 +224,11 @@ impl MainThread {
             let typ: sdl::events::SDL_EventType = std::mem::transmute(event.r#type);
             match typ {
                 SDL_EventType::WINDOW_EXPOSED => return Some(host::Message::Paint),
+                // The window lost or got the keyboard focus (another application took it, or
+                // the user switched back): user32 delivers the activation change (issue 1626).
+                // user32 ignores a gain without a loss before it (the first show's).
+                SDL_EventType::WINDOW_FOCUS_LOST => return Some(host::Message::Deactivate),
+                SDL_EventType::WINDOW_FOCUS_GAINED => return Some(host::Message::Activate),
                 SDL_EventType::MOUSE_MOTION => {
                     let event = &event.motion;
                     // Motion events do carry the mask, so resync from them.

@@ -3,11 +3,13 @@ mod accel_tests;
 mod activate;
 #[cfg(test)]
 mod activate_tests;
+mod broadcast;
 mod caret;
 #[cfg(test)]
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod cursor_clip;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
@@ -18,6 +20,8 @@ mod dialog_wine_tests;
 mod display;
 mod extra;
 pub(crate) mod fullscreen;
+#[cfg(test)]
+mod host_focus_tests;
 mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
@@ -69,11 +73,19 @@ pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
 #[cfg(test)]
+mod tests_broadcast;
+#[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
 mod tests_class_instance;
 #[cfg(test)]
+mod tests_class_sys_color;
+#[cfg(test)]
+mod tests_clip_cursor;
+#[cfg(test)]
 mod tests_create_builtin_class;
+#[cfg(test)]
+mod tests_create_maximized;
 #[cfg(test)]
 mod tests_create_minmax;
 #[cfg(test)]
@@ -99,17 +111,29 @@ mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
+mod tests_msg_char_ansi;
+#[cfg(test)]
 mod tests_msgwait_review;
+#[cfg(test)]
+mod tests_oem_wide;
 #[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
+#[cfg(test)]
+mod tests_set_cursor;
+#[cfg(test)]
+mod tests_show_noactivate;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
 mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
+#[cfg(test)]
+mod tests_vkkeyscan;
+#[cfg(test)]
+mod tests_window_long_index;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
@@ -136,7 +160,9 @@ use std::{
     rc::Rc,
 };
 
+pub use broadcast::*;
 pub use caret::*;
+pub use cursor_clip::*;
 pub use cursor_file::*;
 pub use dde::*;
 pub use dialog::*;

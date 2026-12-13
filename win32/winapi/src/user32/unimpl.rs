@@ -65,11 +65,6 @@ pub fn FlashWindowEx(_ctx: &mut Context, _a0: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetClipCursor(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetClipCursor", 0x0u32, a0)
-}
-
-#[win32_derive::dllexport]
 pub fn GetClipboardSequenceNumber(_ctx: &mut Context) -> u32 {
     0x0
 }
