@@ -51,6 +51,7 @@ mod menu_sysmenu_tests;
 mod menu_tests;
 #[cfg(test)]
 mod menu_track_tests;
+mod menubar;
 mod message;
 mod misc;
 #[cfg(test)]

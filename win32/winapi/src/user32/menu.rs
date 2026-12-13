@@ -94,6 +94,26 @@ pub(crate) fn is_menu(h: u32) -> bool {
     with_menus(|m| m.menus.contains_key(&h))
 }
 
+/// A menu item's type, text and bitmap: what the menu bar's layout (menubar.rs) measures.
+pub(super) struct BarItem {
+    pub(super) f_type: u32,
+    pub(super) text: Option<Vec<u16>>,
+    pub(super) bmp_item: u32,
+}
+
+/// A menu's items for the bar's layout, and whether it's a popup. None: not a menu.
+pub(super) fn bar_items(hmenu: u32) -> Option<(bool, Vec<BarItem>)> {
+    with_menus(|m| {
+        let menu = m.menus.get(&hmenu)?;
+        let items = menu.items.iter().map(|i| BarItem {
+            f_type: i.f_type,
+            text: i.text.clone(),
+            bmp_item: i.bmp_item,
+        });
+        Some((menu.popup, items.collect()))
+    })
+}
+
 /// win32u/menu.c find_menu_item: an item by position (MF_BYPOSITION) or by command id, searched
 /// depth first through the popups; a popup whose own id matches is the fallback. (menu, pos).
 fn find_item(m: &Menus, handle: u32, id: u32, flags: u32, depth: u32) -> Option<(u32, usize)> {
@@ -1769,40 +1789,97 @@ pub fn GetMenuCheckMarkDimensions(ctx: &mut Context) -> u32 {
     cx | (cy << 16)
 }
 
-/// GetMenuItemRect: menus aren't laid out or drawn here, so an item has no rect: FALSE
-/// (faked: Wine's dlls/win32u/menu.c NtUserGetMenuItemRect gives its place on the screen).
+/// GetMenuItemRect: an item's place on the screen (menubar.rs lays out a window's bar; a popup,
+/// never shown here, has an empty rect at the client area's origin). FALSE for a null rect
+/// pointer or no such item. Wine: dlls/win32u/menu.c NtUserGetMenuItemRect.
 #[win32_derive::dllexport]
 pub fn GetMenuItemRect(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _hMenu: HMENU,
-    _uItem: u32,
-    _lprcItem: Ptr<RECT>,
+    ctx: &mut Context,
+    hWnd: HWND,
+    hMenu: HMENU,
+    uItem: u32,
+    lprcItem: Ptr<RECT>,
 ) -> bool {
-    crate::faked::faked!("user32", "GetMenuItemRect: menus aren't laid out, FALSE");
-    false
+    if lprcItem.addr == 0 {
+        return false;
+    }
+    let Some(r) = super::menubar::item_screen_rect(ctx, hWnd.to_raw(), hMenu, uItem) else {
+        return false;
+    };
+    if lprcItem.write(&mut ctx.memory, r).is_none() {
+        crate::guest::bad_pointer("GetMenuItemRect", lprcItem.addr);
+        return false;
+    }
+    true
 }
 
-/// GetMenuBarInfo: menus aren't laid out here: FALSE (faked: Wine's dlls/win32u/menu.c
-/// NtUserGetMenuBarInfo gives the bar's or an item's place on the screen).
+/// GetMenuBarInfo: a window's menu bar (OBJID_MENU) or system menu (OBJID_SYSMENU): rcBar is the
+/// whole bar for item 0 (Windows' rect: the first item's left and top, the window's right less
+/// the same margin), else item n - 1's; hMenu; no menu window and no focus here. FALSE: no such
+/// menu, item out of range (the error untouched), cbSize not sizeof(MENUBARINFO)
+/// (ERROR_INVALID_PARAMETER), OBJID_CLIENT on a window that isn't a popup menu's
+/// (ERROR_INVALID_MENU_HANDLE; ERROR_INVALID_WINDOW_HANDLE for no window).
+/// Wine: dlls/win32u/menu.c NtUserGetMenuBarInfo.
 #[win32_derive::dllexport]
 pub fn GetMenuBarInfo(
-    _ctx: &mut Context,
-    _hwnd: HWND,
-    _idObject: i32,
-    _idItem: i32,
-    _pmbi: u32,
+    ctx: &mut Context,
+    hwnd: HWND,
+    idObject: i32,
+    idItem: i32,
+    pmbi: u32,
 ) -> bool {
-    crate::faked::faked!("user32", "GetMenuBarInfo: menus aren't laid out, FALSE");
-    false
+    const OBJID_SYSMENU: i32 = -1;
+    const OBJID_MENU: i32 = -3;
+    const OBJID_CLIENT: i32 = -4;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const MENUBARINFO_SIZE: u32 = 32;
+    let hmenu = match idObject {
+        OBJID_CLIENT => {
+            // No popup menu windows here (popups aren't shown).
+            crate::kernel32::set_last_error(if super::wnd::is_window(hwnd.to_raw()) {
+                ERROR_INVALID_MENU_HANDLE
+            } else {
+                ERROR_INVALID_WINDOW_HANDLE
+            });
+            return false;
+        }
+        OBJID_MENU => GetMenu(ctx, hwnd),
+        OBJID_SYSMENU => GetSystemMenu(ctx, hwnd, false),
+        _ => return false,
+    };
+    if hmenu == 0 {
+        return false;
+    }
+    let Some(size) = Ptr::<u32>::new(pmbi).read(&ctx.memory) else {
+        crate::guest::bad_pointer("GetMenuBarInfo", pmbi);
+        return false;
+    };
+    if size != MENUBARINFO_SIZE {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(bar) = super::menubar::bar_rect(ctx, hwnd.to_raw(), hmenu, idItem) else {
+        return false;
+    };
+    // MENUBARINFO: cbSize, rcBar, hMenu, hwndMenu, fBarFocused/fFocused bits.
+    let ok = Ptr::<RECT>::new(pmbi.wrapping_add(4))
+        .write(&mut ctx.memory, bar)
+        .is_some()
+        && Ptr::<[u32; 3]>::new(pmbi.wrapping_add(20))
+            .write(&mut ctx.memory, [hmenu, 0, 0])
+            .is_some();
+    if !ok {
+        crate::guest::bad_pointer("GetMenuBarInfo", pmbi);
+    }
+    ok
 }
 
-/// MenuItemFromPoint: menus aren't laid out here: -1, no item (faked: Wine's
-/// dlls/win32u/menu.c NtUserMenuItemFromPoint finds the item under the point).
+/// MenuItemFromPoint: the position of the item of `hWnd`'s bar `hMenu` under a screen point, or
+/// -1 (a popup isn't shown here: -1). Wine: dlls/win32u/menu.c NtUserMenuItemFromPoint.
 #[win32_derive::dllexport]
-pub fn MenuItemFromPoint(_ctx: &mut Context, _hWnd: HWND, _hMenu: HMENU, _x: i32, _y: i32) -> i32 {
-    crate::faked::faked!("user32", "MenuItemFromPoint: menus aren't laid out, -1");
-    -1
+pub fn MenuItemFromPoint(ctx: &mut Context, hWnd: HWND, hMenu: HMENU, x: i32, y: i32) -> i32 {
+    super::menubar::item_from_point(ctx, hWnd.to_raw(), hMenu, x, y)
 }
 
 /// user32/menu.c MENU_ParseResource: a standard menu template's items (flags, an id unless a

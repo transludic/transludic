@@ -5,7 +5,7 @@
 //! first item's left and top to the window's right less the same margin, the items' height.
 
 use crate::{
-    FromABIParam, Ptr, RECT,
+    FromABIParam, Ptr,
     test_util::{CALLBACK_4, ON_CALLBACK, context_of, in_own_process},
     user32::*,
 };
