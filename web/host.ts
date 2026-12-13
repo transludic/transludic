@@ -1858,6 +1858,18 @@ const PROGRAMS = new Map<string, Program>([
     memory: [96, 256],
     env: [["THESEUS_CWD", "DUKE3D"]],
   }] as [string, Program]] : []),
+  // The Curse of Monkey Island demo (deusex-web comidemo): C:\Curse_demo is public/comidemo (the
+  // demo's files less DIRECTX), listed in comidemo-index.json. Never in a hosted build yet.
+  ...(HOSTED ? [] : [["comi_prog", {
+    title: "The Curse of Monkey Island (demo)",
+    files: tree("comidemo"),
+    // A 128 MB guest (build-wasm.sh; its guest top is 65 MB): the module's minimum is about 133 MB.
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\Curse_demo\\COMI.EXE"],
+      ["THESEUS_CWD", "C:\\Curse_demo"],
+    ],
+  }] as [string, Program]]),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.

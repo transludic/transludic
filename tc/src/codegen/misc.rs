@@ -287,7 +287,7 @@ impl<'a> CodeGen<'a> {
                 // non-DOS code, where there's nothing to call.
                 if self.module.is_dos() {
                     self.line(format!(
-                        "dos::int(ctx, {:#x}, {:#x})",
+                        "::dos::int(ctx, {:#x}, {:#x})",
                         instr.next_ip32(),
                         instr.immediate8()
                     ));
@@ -578,6 +578,7 @@ impl<'a> CodeGen<'a> {
             }
             Out if !self.module.is_dos() => {}
             // Port I/O in a real-mode program: dos::in_/out for bytes, dos::in16/out16 for words
+            // (the dos crate by its absolute path: `use runtime::*` brings in runtime::dos; issue 1520)
             // (`in ax,dx`, `out dx,ax`: two byte accesses, port then port + 1).
             In => {
                 assert_eq!(instr.op_count(), 2);
@@ -587,7 +588,7 @@ impl<'a> CodeGen<'a> {
                     "in_"
                 };
                 self.line(format!(
-                    "let input = dos::{f}(ctx, {} as u16);",
+                    "let input = ::dos::{f}(ctx, {} as u16);",
                     self.get_op(instr, 1)
                 ));
                 self.line(self.set_op(instr, 0, "input".into()));
@@ -605,7 +606,10 @@ impl<'a> CodeGen<'a> {
                 } else {
                     "out"
                 };
-                self.line(format!("dos::{f}(ctx, {port}, {});", self.get_op(instr, 1)));
+                self.line(format!(
+                    "::dos::{f}(ctx, {port}, {});",
+                    self.get_op(instr, 1)
+                ));
             }
 
             Lds | Les | Lfs | Lgs | Lss => {

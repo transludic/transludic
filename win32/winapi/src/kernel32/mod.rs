@@ -7,6 +7,7 @@ mod console_wine;
 mod cp1252_bestfit;
 mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
+mod atom;
 mod cwd;
 mod datetime_format;
 #[cfg(test)]
@@ -25,6 +26,7 @@ mod fls;
 mod format_msg;
 mod ftime;
 mod heap;
+mod image_file;
 mod iocb;
 mod legacy;
 mod lfile;
@@ -59,6 +61,7 @@ mod whiteout;
 mod wide;
 
 pub use apc::*;
+pub use atom::*;
 pub use change::*;
 pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
 pub use comm::*;
@@ -85,7 +88,7 @@ pub use pipe::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, init_state, lock, mappings, start_ns};
+pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
@@ -104,6 +107,8 @@ mod sort_locale_tests;
 #[cfg(test)]
 mod test_tmpdir;
 #[cfg(test)]
+mod tests_atom;
+#[cfg(test)]
 mod tests_child;
 #[cfg(test)]
 mod tests_cow;
@@ -121,6 +126,8 @@ mod tests_format_sysmsg;
 mod tests_gsize;
 #[cfg(test)]
 mod tests_ini_mapping;
+#[cfg(test)]
+mod tests_load_file;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
@@ -158,9 +165,15 @@ mod tests_tlj4;
 #[cfg(test)]
 mod tests_tlj5;
 #[cfg(test)]
+mod tests_tlj6;
+#[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
+mod tests_volguid;
+#[cfg(test)]
 mod tests_vprot;
+#[cfg(test)]
+mod tests_vq;
 #[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]

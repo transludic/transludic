@@ -2214,7 +2214,6 @@ kernel32/vista.rs::GetTempPathA::arith::s.len()asu32+1 1
 kernel32/vista.rs::MapViewOfFile::arith::addr+offsetasu32 1
 kernel32/vista.rs::MapViewOfFile::arith::total+=n 1
 kernel32/vista.rs::MapViewOfFile::slice::buf[total..] 1
-kernel32/vista.rs::MapViewOfFile::unwrap::VIEWS.lock().unwrap() 1
 kernel32/vista.rs::SizeofResource::unwrap::RESOURCE_SIZES.lock().unwrap() 1
 kernel32/vista.rs::find_resource_addr::unwrap::RESOURCE_SIZES.lock().unwrap() 1
 kernel32/vista.rs::lstrcpynA::arith::i+=1 1
@@ -3253,7 +3252,6 @@ user32/wnd.rs::create_dialog::arith::ws.next_hwnd.max(0x1_0010)+4 1
 user32/wnd.rs::create_window_ex::arith::(saved_esp-0x40) 1
 user32/wnd.rs::create_window_ex::arith::cs+4*iasu32 1
 user32/wnd.rs::create_window_ex::arith::ws.next_hwnd.max(0x1_0010)+4 1
-user32/wnd.rs::create_window_ex::unwrap::ws.classes.iter().find(|c|c.atom==atom).unwrap() 1
 user32/wnd.rs::get_window_long::arith::(iasusize+4) 1
 user32/wnd.rs::get_window_long::arith::iasusize+4 1
 user32/wnd.rs::get_window_long::slice::w.extra[iasusize..iasusize+4] 1

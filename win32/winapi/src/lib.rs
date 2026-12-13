@@ -723,6 +723,7 @@ pub(crate) fn init_guest_size() {
 fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
+    runtime::set_divide_error_hook(kernel32::seh_divide_error);
     crate::trace::init(&host::trace_spec());
 
     // Room for the program's image, its heaps and the flat pool games of this

@@ -71,6 +71,8 @@ mod scrollinfo_tests;
 #[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
+mod tests_class_instance;
+#[cfg(test)]
 mod tests_create_builtin_class;
 #[cfg(test)]
 mod tests_create_missing_class;
@@ -78,6 +80,8 @@ mod tests_create_missing_class;
 mod tests_create_size;
 #[cfg(test)]
 mod tests_create_styles;
+#[cfg(test)]
+mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
