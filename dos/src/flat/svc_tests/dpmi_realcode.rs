@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::flat::dpmi::{int31, reflect_irq};
+use runtime::{Cont, ContFn, RETURN_FROM_X86_ADDR32};
 
 /// 1100:0000 int 66h driver: cmp ax,0300h; jne done; mov bp,ds; push 1234h; mov ah,30h;
 /// int 21h; mov cx,ax; pop ax; mov byte [cs:100h],1; done: iret.
@@ -190,6 +191,107 @@ fn irq_during_real_mode_code_goes_dpmi_way() {
             "the real-mode IRQ handler ran during the procedure"
         );
         assert_eq!(c.memory.read::<u8>(LIN + 0x101), 1);
+        assert!(!c.cpu.real_mode);
+        assert!(!state().in_irq);
+    });
+}
+
+/// The program's protected-mode IRQ1 handler: records the mode, segment registers and stack it
+/// runs on at 3800h, counts its calls at 3818h, clobbers EDX/EBX, sends the EOI, irets.
+fn pm_irq1(ctx: &mut Context) -> Cont {
+    let r = ctx.cpu.regs;
+    let rec = [
+        ctx.cpu.real_mode as u32,
+        r.cs as u32,
+        r.ds as u32,
+        r.ss as u32,
+        r.esp,
+    ];
+    for (k, v) in rec.into_iter().enumerate() {
+        ctx.memory.write::<u32>(0x3800 + 4 * k as u32, v);
+    }
+    let n = ctx.memory.read::<u32>(0x3818);
+    ctx.memory.write::<u32>(0x3818, n + 1);
+    (ctx.cpu.regs.edx, ctx.cpu.regs.ebx) = (0xffff_ffff, 0xffff_ffff);
+    crate::flat::hw::port_out(ctx, 0x20, 8, 0x20);
+    ctx.pop32(); // eip
+    ctx.pop32(); // cs
+    ctx.pop32(); // eflags
+    Cont(Context::return_from_x86, 0)
+}
+
+const PM_IRQ1: u32 = 0x40_0300;
+
+static PM_IRQ_BLOCKS: [(u32, ContFn); 2] = [
+    (PM_IRQ1, pm_irq1),
+    (RETURN_FROM_X86_ADDR32, Context::return_from_x86),
+];
+
+/// The other leg (DPMI 0.9, "Interrupts": a hardware interrupt goes to the protected-mode
+/// handler first, whatever mode it arrives in): with a protected-mode handler installed, an IRQ
+/// arriving while the program's real-mode code runs in the interpreter runs that handler in
+/// protected mode -- flat code and data selectors, on the host's interrupt stack -- not the
+/// real-mode handler in the IVT, and the real-mode procedure then goes on with its own segment
+/// registers and stack, its registers as they were.
+#[test]
+fn irq_during_real_mode_code_pm_handler() {
+    run(|| {
+        let mut c = ctx_with(&PM_IRQ_BLOCKS);
+        runtime::dos::set_hooks(runtime::dos::Hooks {
+            int: crate::flat::interrupt,
+            port_in: crate::flat::hw::port_in,
+            port_out: crate::flat::hw::port_out,
+        });
+        crate::flat::setup_bios(&mut c.memory);
+        c.memory.bytes[LIN as usize..LIN as usize + CODE.len()].copy_from_slice(CODE);
+        c.memory.bytes[AT as usize..AT as usize + 0x32].fill(0);
+        c.memory.bytes[LIN as usize + 0xa0..LIN as usize + 0xa0 + RETRACE_PROC.len()]
+            .copy_from_slice(RETRACE_PROC);
+        // The IVT's real-mode handler too, which must not run.
+        c.memory.write::<u16>(0x09 * 4, 0x80);
+        c.memory.write::<u16>(0x09 * 4 + 2, SEG);
+        state().pm_vectors[9] = (crate::flat::SEL_CODE, PM_IRQ1);
+        runtime::dos::set_if(true);
+        crate::flat::hw::port_out(&mut c, 0x21, 8, 0xfd); // IRQ1 only
+        state().hw.kbd_queue.push_back(0x1e);
+
+        c.memory.write::<u16>(AT + 0x20, 0x0202);
+        c.memory.write::<u16>(AT + 0x30, 0x1200); // ss:sp 1200:0F00 (DPMI 0.9 0301h)
+        c.memory.write::<u16>(AT + 0x2e, 0x0f00);
+        rm_call(&mut c, 0x0301, 0, (SEG, 0xa0), 0);
+        assert!(!cf(&c));
+        assert_eq!(
+            c.memory.read::<u32>(0x3818),
+            1,
+            "the protected-mode handler ran"
+        );
+        assert_eq!(
+            c.memory.read::<u8>(LIN + 0x101),
+            0,
+            "the real-mode handler did not"
+        );
+        let rec: [u32; 5] = std::array::from_fn(|k| c.memory.read::<u32>(0x3800 + 4 * k as u32));
+        assert_eq!(rec[0], 0, "protected mode");
+        assert_eq!(
+            rec[1..4],
+            [
+                crate::flat::SEL_CODE,
+                crate::flat::SEL_DATA,
+                crate::flat::SEL_DATA
+            ]
+            .map(u32::from),
+            "cs, ds, ss: the flat selectors"
+        );
+        let (lo, hi) = crate::flat::ISR_STACK;
+        assert!(
+            (lo..hi).contains(&rec[4]),
+            "esp {:#x}: the interrupt stack",
+            rec[4]
+        );
+        // The procedure went on with its own registers: DX = 3DAh's high byte, DL = no
+        // real-mode handler run.
+        assert_eq!(c.memory.read::<u32>(AT + 0x14) & 0xffff, 0x0300);
+        assert_eq!(c.memory.read::<u32>(AT + 0x10) & 0xffff, 0, "ebx as it was");
         assert!(!c.cpu.real_mode);
         assert!(!state().in_irq);
     });
