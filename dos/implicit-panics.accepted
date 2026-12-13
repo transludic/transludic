@@ -128,7 +128,6 @@ flat/dpmi.rs::Arena::resize_in_place::arith::i+1 1  # baseline
 flat/dpmi.rs::Arena::resize_in_place::arith::limit-addr 1  # baseline
 flat/dpmi.rs::Arena::resize_in_place::index::self.used[i] 1  # baseline
 flat/dpmi.rs::Arena::size_of::arith::s-self.guard 1  # baseline
-flat/dpmi.rs::Arena::total::arith::self.end-self.start 1  # baseline
 flat/dpmi.rs::RmRegs::read::arith::at+16 1  # baseline
 flat/dpmi.rs::RmRegs::read::arith::at+20 1  # baseline
 flat/dpmi.rs::RmRegs::read::arith::at+24 1  # baseline
