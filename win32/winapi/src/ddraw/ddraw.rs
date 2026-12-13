@@ -1529,7 +1529,7 @@ impl Surface {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// The least time (ms) between two frames of a primary sent to the host: half a 60 Hz
 /// display's refresh, so a program showing one frame per refresh sends every one.
