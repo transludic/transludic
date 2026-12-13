@@ -75,7 +75,8 @@ fn unknown_flag_bits_are_ignored() {
     use crate::FromABIParam;
     let flags = HEAP_FLAGS::from_abi(0xc00 | 0x100 | 0x08);
     assert_eq!(flags, HEAP_FLAGS::ZERO_MEMORY);
-    assert_eq!(GMEM::from_abi(0x1000 | 0x40), GMEM::ZEROINIT);
+    // GMEM declares every bit (`const _ = !0`: obsolete flags), so its unknown bits are kept.
+    assert!(GMEM::from_abi(0x1000 | 0x40).contains(GMEM::ZEROINIT));
 
     let mut mem = runtime::Memory::leak_new(0x2000);
     mem.null_page = false;
