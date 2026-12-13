@@ -425,16 +425,21 @@ impl<'a> Traverse<'a> {
                 .any(|m| m.addr != 0 && (m.addr..m.addr + m.size).contains(&addr))
     }
 
-    /// Whether the bytes before `addr` end a function: int3/nop padding, ret, ret n, or a jmp.
+    /// Whether the bytes before `addr` end a function: int3/nop padding, ret, ret n, or a jmp,
+    /// possibly followed by alignment padding (see ends_function).
     fn follows_function_end(&self, addr: u32) -> bool {
-        let Some(start) = addr.checked_sub(5) else {
+        let code = self.module.code_memory();
+        // Up to PAD_WINDOW bytes before addr, all within the code.
+        let Some(n) = (5..=PAD_WINDOW)
+            .rev()
+            .find(|&n| addr.checked_sub(n).is_some_and(|s| code.contains(&s)))
+        else {
             return false;
         };
-        if !self.module.code_memory().contains(&start) {
+        let Some(before) = self.mem.slice_all(addr - n).get(..n as usize) else {
             return false;
-        }
-        let p = &self.mem.slice_all(start)[..5];
-        matches!(p[4], 0xcc | 0x90 | 0xc3) || p[2] == 0xc2 || p[0] == 0xe9 || p[3] == 0xeb
+        };
+        ends_function(before)
     }
 
     /// Process the high-confidence queue to exhaustion, interleaved with promoting
@@ -659,8 +664,77 @@ fn looks_constant(addr: u32) -> bool {
     addr & 0xffff == 0 || (b0 == b1 && b1 == b2)
 }
 
+/// How far back ends_function looks for a function's end through alignment padding.
+const PAD_WINDOW: u32 = 16;
+
+/// Whether `before` (the bytes just before an address) ends with the end of a function: ret,
+/// ret n, a jmp, or int3/nop padding, possibly followed by alignment padding. Watcom pads
+/// between functions with zero bytes and no-op instructions (`mov eax,eax`, `lea eax,[eax+0]`
+/// in its 3-, 4-, 6- and 7-byte encodings: Intel SDM vol. 2, LEA and MOV, ModRM/SIB tables), so
+/// a callback such as a qsort comparator (`push offset cmp`) often follows those rather than
+/// the previous function's ret (issue 1534).
+fn ends_function(before: &[u8]) -> bool {
+    const PADS: [&[u8]; 5] = [
+        &[0x8d, 0x84, 0x20, 0, 0, 0, 0], // lea eax,[eax+eiz*1+00000000h]
+        &[0x8d, 0x80, 0, 0, 0, 0],       // lea eax,[eax+00000000h]
+        &[0x8d, 0x44, 0x20, 0],          // lea eax,[eax+eiz*1+00h]
+        &[0x8d, 0x40, 0],                // lea eax,[eax+00h]
+        &[0x8b, 0xc0],                   // mov eax,eax
+    ];
+    let mut b = before;
+    loop {
+        let n = b.len();
+        let at = |back: usize| n.checked_sub(back).and_then(|i| b.get(i)).copied();
+        // ...ret / int3 / nop, ...ret n (c2 iw), ...jmp rel32 (e9 id), ...jmp rel8 (eb ib).
+        if matches!(at(1), Some(0xcc | 0x90 | 0xc3))
+            || at(3) == Some(0xc2)
+            || at(5) == Some(0xe9)
+            || at(2) == Some(0xeb)
+        {
+            return true;
+        }
+        if let Some(rest) = PADS.iter().find_map(|pad| b.strip_suffix(*pad)) {
+            b = rest;
+        } else if let Some((&0, rest)) = b.split_last() {
+            b = rest;
+        } else {
+            return false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn padding_after_function_end() {
+        use super::ends_function;
+        // Shadow Warrior's qsort comparator at 442914: ret, zero bytes, a 4-byte no-op lea.
+        let sw = [0x5b, 0xc3, 0, 0, 0, 0, 0, 0, 0x8d, 0x44, 0x20, 0x00];
+        assert!(ends_function(&sw));
+        for pad in [
+            &[0xc3, 0x8d, 0x40, 0x00][..],
+            &[0x5b, 0xc3, 0x8b, 0xc0],
+            &[0x5a, 0xc3, 0x8d, 0x80, 0, 0, 0, 0],
+            &[0xc3, 0x8d, 0x84, 0x20, 0, 0, 0, 0],
+            &[0xc3, 0, 0, 0],
+            &[0xe9, 1, 2, 3, 4, 0x8b, 0xc0],
+            &[0x01, 0xc3, 0x90, 0x90],
+        ] {
+            assert!(ends_function(pad), "{pad:02x?}");
+        }
+        // Not after a function's end: code running on, data, a lea that isn't a no-op.
+        for not in [
+            &[0x0f, 0xbe, 0x1c, 0x5d][..],
+            &[0x89, 0xd8, 0x8b, 0xc0],
+            &[0x01, 0x02, 0, 0, 0],
+            &[0x50, 0x8d, 0x41, 0x00],
+            &[0, 0, 0, 0],
+            &[],
+        ] {
+            assert!(!ends_function(not), "{not:02x?}");
+        }
+    }
+
     #[test]
     fn constant_immediates() {
         use super::looks_constant;
