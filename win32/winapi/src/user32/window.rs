@@ -1104,8 +1104,20 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     let background = if wndclass.hbrBackground.is_null() {
         None
     } else if wndclass.hbrBackground.to_raw() < 32 {
-        let color = COLOR::from_abi(wndclass.hbrBackground.to_raw());
-        Some(Brush(color.to_colorref()))
+        // A system color value COLOR doesn't name (it stops at 20) erases nothing, logged,
+        // instead of panicking (issue 1600).
+        match COLOR::try_from(wndclass.hbrBackground.to_raw()) {
+            Ok(color) => Some(Brush(color.to_colorref())),
+            Err(v) => {
+                log::warn!("RegisterClass: hbrBackground system color {v} not modelled");
+                crate::faked::faked!(
+                    kind: "flag",
+                    "user32",
+                    "RegisterClass hbrBackground system color past COLOR_BTNHIGHLIGHT ignored"
+                );
+                None
+            }
+        }
     } else {
         // Wine keeps hbrBackground as given (win32u class.c): a handle that isn't a brush
         // erases nothing (NtGdiFillRgn with it fails), so no background here.
