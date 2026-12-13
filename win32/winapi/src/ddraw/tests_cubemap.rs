@@ -7,7 +7,7 @@
 // provenance: wine-informed dlls/ddraw/tests/dsurface.c CubeMapTest
 
 use super::*;
-use crate::test_util::{CALLBACK_3, ON_CALLBACK, context, in_own_process};
+use crate::test_util::{CALLBACK_3, ON_CALLBACK, context_with, in_own_process};
 use runtime::Context;
 use std::{cell::RefCell, rc::Rc};
 
@@ -17,7 +17,9 @@ const IID: u32 = 0x2000;
 const ENTRIES: u32 = 0x2800;
 
 fn setup() -> Context {
-    let ctx = context();
+    // The process heap below (EnumAttachedSurfaces' descriptions, system-memory pixels) lies
+    // inside guest memory, so its addresses read back what was written (issue 1496's lesson).
+    let ctx = context_with(0x50_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x40_0000);
     crate::user32::create_host_window("t", 640, 480);
