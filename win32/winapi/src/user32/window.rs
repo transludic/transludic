@@ -978,8 +978,14 @@ pub fn DefWindowProcW(
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
+        // WM_WINDOWPOSCHANGING: the new size held to the track sizes (Wine:
+        // dlls/win32u/defwnd.c handle_window_pos_changing; issue 1664); 0.
+        Err(0x46) => {
+            super::fullscreen::window_pos_changing(_ctx, _hWnd.to_raw(), _lParam);
+            return 0;
+        }
         // WM_WINDOWPOSCHANGED: WM_MOVE and WM_SIZE (Wine: dlls/win32u/defwnd.c
-        // handle_window_pos_changed). WM_WINDOWPOSCHANGING and WM_DISPLAYCHANGE: nothing.
+        // handle_window_pos_changed). WM_DISPLAYCHANGE: nothing.
         Err(0x47) => {
             super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
             return 0;

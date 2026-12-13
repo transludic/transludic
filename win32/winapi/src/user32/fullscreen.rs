@@ -195,6 +195,43 @@ fn window_pos_with_messages(
     Some(activated)
 }
 
+/// DefWindowProc's WM_WINDOWPOSCHANGING: unless SWP_NOSIZE, a resizable (WS_THICKFRAME) or
+/// overlapped window asks WM_GETMINMAXINFO (wnd::min_max_info) and its new size is held to
+/// ptMaxTrackSize and, unless it's minimized, at least ptMinTrackSize (issue 1664). Wine:
+/// dlls/win32u/defwnd.c handle_window_pos_changing.
+pub fn window_pos_changing(ctx: &mut Context, hwnd: u32, winpos: u32) {
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    let p = crate::Ptr::<[u32; 7]>::new(winpos);
+    let Some(mut v) = p.read(&ctx.memory) else {
+        crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGING)", winpos);
+        return;
+    };
+    if v[6] & SWP_NOSIZE != 0 {
+        return;
+    }
+    // (The legacy host window has no window record and isn't held.)
+    let Some(style) = super::wnd::with_window(HWND::from_raw(hwnd), |w| w.style) else {
+        return;
+    };
+    if style & WS_THICKFRAME == 0 && style & (WS_POPUP | WS_CHILD) != 0 {
+        return;
+    }
+    let [.., min_x, min_y, max_x, max_y] = super::wnd::min_max_info(ctx, hwnd);
+    let (mut cx, mut cy) = ((v[4] as i32).min(max_x), (v[5] as i32).min(max_y));
+    if style & WS_MINIMIZE == 0 {
+        cx = cx.max(min_x);
+        cy = cy.max(min_y);
+    }
+    v[4] = cx as u32;
+    v[5] = cy as u32;
+    if p.write(&mut ctx.memory, v).is_none() {
+        crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGING)", winpos);
+    }
+}
+
 /// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE (the
 /// state's SIZE_x, the client size) unless SWP_NOCLIENTSIZE, or on SWP_STATECHANGED. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
 pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
