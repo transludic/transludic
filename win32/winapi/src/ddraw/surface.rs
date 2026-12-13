@@ -223,7 +223,7 @@ pub fn get_surface_desc(ctx: &mut Context, this: u32, out: u32) -> DD {
         return DD::ERR_INVALIDPARAMS;
     }
     let (s, iface) = surf!("GetSurfaceDesc", this);
-    let desc = s.borrow().desc.clone();
+    let desc = s.borrow().reported_desc();
     if iface.desc2() {
         if size != std::mem::size_of::<DDSURFACEDESC2>() as u32 {
             return DD::ERR_INVALIDPARAMS;
@@ -326,6 +326,8 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
             .wrapping_mul(pitch)
             .wrapping_add((r.left as u32).wrapping_mul(bpp))
     });
+    // The surface's own description: its pixels keep `desc`'s format after a mode change,
+    // which only GetSurfaceDesc reports (issue 1495).
     let mut desc = sb.desc.clone();
     drop(sb);
     desc.lpSurface = base.wrapping_add(offset);
@@ -336,7 +338,16 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     } else {
         let mut d1v = DDSURFACEDESC::from_desc2(&desc);
         d1v.dwSize = size;
-        let bytes = d1v.as_bytes().to_vec();
+        let mut bytes = d1v.as_bytes().to_vec();
+        // Windows fills a DDSURFACEDESC2-sized description whole even through IDirectDrawSurface
+        // 1-3 (ddraw/tests ddraw1.c test_surface_desc_size: dwTextureStage reads 0; Wine writes
+        // only the DDSURFACEDESC there, todo_wine): the DDSURFACEDESC2's dwCaps2..dwTextureStage
+        // follow (issue 1454).
+        if size == d2 {
+            if let Some(tail) = desc.as_bytes().get(d1 as usize..d2 as usize) {
+                bytes.extend_from_slice(tail);
+            }
+        }
         crate::guest::write_bytes(&mut ctx.memory, out, &bytes);
     }
     DD::OK
@@ -582,7 +593,7 @@ pub fn set_color_key(ctx: &mut Context, this: u32, flags: u32, key: u32) -> DD {
         }
         None => {
             match flags {
-                DDCKEY_DESTBLT => s.dst_color_key = None,
+                // DESTBLT keeps its value for later DDBLT_KEYDEST blits (see Surface::dst_color_key).
                 DDCKEY_SRCBLT => s.src_color_key = None,
                 _ => {}
             }
@@ -1185,7 +1196,7 @@ pub fn blt(
     const SRCCOPY: u32 = 0x00cc_0020;
     const BLACKNESS: u32 = 0x0000_0042;
     const WHITENESS: u32 = 0x00ff_0062;
-    let (dst, _) = surf!("Blt", this);
+    let (dst, iface) = surf!("Blt", this);
     let src_s = if src != 0 {
         match surface_of(src) {
             Some((s, _)) => Some(s),
@@ -1327,8 +1338,21 @@ pub fn blt(
             low,
             high: fx_word(ctx, 88).unwrap_or(low),
         })
+    } else if flags & DDBLT_KEYDEST != 0 && iface.desc2() {
+        // Windows: through IDirectDrawSurface4 and 7 the key is the DESTINATION surface's
+        // (ddraw4.c:15976, ddraw7.c:15610, ddraw1.c:13183; todo_wine there, Wine takes the
+        // source's for every version; issue 1494). It has DDSD_CKDESTBLT (checked above).
+        Some(
+            dst.borrow()
+                .dst_color_key
+                .unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 }),
+        )
     } else if flags & DDBLT_KEYDEST != 0 {
-        dst.borrow().dst_color_key
+        // IDirectDrawSurface1-3, Windows and Wine: dlls/wined3d/surface.c surface_cpu_blt
+        // "Destination color keys are taken from the source surface!" (its last DESTBLT key, 0
+        // if it never had one). The destination only has to have DDSD_CKDESTBLT (checked above,
+        // ddraw_surface7_Blt).
+        Some(src_dst_key(&src_s))
     } else {
         None
     };
@@ -1348,6 +1372,11 @@ pub fn blt(
     if filling && clip.is_none() {
         let r = [drect.left, drect.top, drect.right, drect.bottom];
         if crate::d3dim::bridge::gpu_fill(ctx, this, Some(r), fill, flags & DDBLT_DEPTHFILL != 0) {
+            if flags & DDBLT_DEPTHFILL != 0 {
+                // The guest copy too, so a Lock reads the fill without a read-back of the GL
+                // depth mirror (issue 1452).
+                fill_rect(ctx, &dst, drect, depth_fill_value(&dst, fill));
+            }
             if !crate::d3dim::bridge::present_from_gpu(ctx, this) {
                 dst.borrow_mut().present(&mut ctx.memory);
             }
@@ -1385,6 +1414,7 @@ pub fn blt(
             continue;
         }
         if flags & DDBLT_DEPTHFILL != 0 {
+            fill_rect(ctx, &dst, piece, depth_fill_value(&dst, fill));
             continue;
         }
         let (Some(s), Some(sr)) = (&src_s, &srect) else {
@@ -1482,7 +1512,9 @@ pub fn blt_fast(
         None
     };
     let dst_key = if trans & DDBLTFAST_DESTCOLORKEY != 0 {
-        dst.borrow().dst_color_key
+        // Wine: ddraw_surface7_BltFast passes WINED3D_BLT_DST_CKEY; surface_cpu_blt takes the
+        // key from the source surface.
+        Some(src_dst_key(&Some(s.clone())))
     } else {
         None
     };
@@ -1508,6 +1540,23 @@ fn px(row: &[u8], i: usize, bpp: usize) -> u32 {
         *d = *s;
     }
     u32::from_le_bytes(b)
+}
+
+/// The value a DDBLT_DEPTHFILL of `fill` (DDBLTFX dwFillDepth) stores in a Z buffer: its
+/// dwZBitMask bits (all of the pixel's bits when the mask is 0). Wine: dlls/ddraw/surface.c
+/// ddraw_surface_clear -> utils.c wined3d_colour_from_ddraw_colour (colour_to_float over
+/// dwZBitMask), then a depth clear (wined3d_device_context_clear_sysmem_texture for system
+/// memory); ddraw/tests ddraw1.c test_sysmem_depth_fill reads 0xffff / 0x8000 back from D16.
+fn depth_fill_value(dst: &SurfRc, fill: u32) -> u32 {
+    let d = dst.borrow();
+    let zmask = d.desc.ddpfPixelFormat.dwGBitMask;
+    let full = match d.bytes_per_pixel {
+        0..=3 => 1u32
+            .checked_shl(d.bytes_per_pixel.saturating_mul(8))
+            .map_or(u32::MAX, |v| v.wrapping_sub(1)),
+        _ => u32::MAX,
+    };
+    fill & if zmask == 0 { full } else { zmask }
 }
 
 /// A colour fill of `rect` with the raw pixel value `color`. Wine: dlls/ddraw/surface.c
@@ -1545,6 +1594,14 @@ fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
 /// destination key (only pixels in its range are written) and DDBLTFX_MIRRORLEFTRIGHT /
 /// MIRRORUPDOWN. Both surfaces must have the same format (wined3d converts; DDERR_UNSUPPORTED
 /// here, faked).
+/// The DESTBLT key a DDBLT_KEYDEST / DDBLTFAST_DESTCOLORKEY blit uses: the source surface's
+/// last one, or 0..0 when it never had one (wined3d's zero-initialised async.dst_blt_color_key).
+fn src_dst_key(src: &Option<SurfRc>) -> crate::ddraw::ddraw::ColorKey {
+    src.as_ref()
+        .and_then(|s| s.borrow().dst_color_key)
+        .unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stretch(
     ctx: &mut Context,
@@ -1590,6 +1647,7 @@ fn stretch(
         }
         (rows, bpp, s.desc.ddpfPixelFormat.clone())
     };
+    let key_mask = crate::ddraw::ddraw::color_key_mask(bpp as u32, &src_fmt);
     let mut d = dst.borrow_mut();
     if d.bytes_per_pixel as usize != bpp
         || d.desc.ddpfPixelFormat.dwRBitMask != src_fmt.dwRBitMask
@@ -1633,7 +1691,7 @@ fn stretch(
                 sx = sw.saturating_sub(1).saturating_sub(sx);
             }
             let v = px(srow, sx, bpp);
-            if src_key.is_some_and(|k| k.matches(v)) {
+            if src_key.is_some_and(|k| k.matches_masked(v, key_mask)) {
                 continue;
             }
             if let Some(k) = dst_key {

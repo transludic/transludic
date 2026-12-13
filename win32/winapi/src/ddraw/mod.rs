@@ -17,17 +17,31 @@ pub mod surface;
 mod surface1;
 mod surface7;
 #[cfg(test)]
+mod tests_caps;
+#[cfg(test)]
+mod tests_clipper_vtable;
+#[cfg(test)]
+mod tests_color_key;
+#[cfg(test)]
 mod tests_dc_pitch;
+#[cfg(test)]
+mod tests_depth_fill;
 #[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
 mod tests_enum_surfaces;
+#[cfg(test)]
+mod tests_exclusive_mode;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
 mod tests_getdc;
 #[cfg(test)]
 mod tests_getdc_lock;
+#[cfg(test)]
+mod tests_lock_desc_size;
+#[cfg(test)]
+mod tests_primary_palette;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
@@ -104,6 +118,11 @@ pub struct State {
     /// surface's GetDDInterface, GetSurfaceFromDC) answers for the current object (faked! in
     /// `create`).
     pub replaced: RefCell<Vec<DirectDraw>>,
+    /// The generation of the object that last took DDSCL_EXCLUSIVE (Wine: ddraw.c
+    /// exclusive_ddraw, set by ddraw_set_cooperative_level). It counts only while that object is
+    /// alive and still exclusive (Wine clears it on a non-exclusive level, which ddraw_destroy
+    /// sets).
+    pub exclusive: std::cell::Cell<Option<u64>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
     pub clipper: RefCell<HashMap<u32, clipper::Clipper>>,
