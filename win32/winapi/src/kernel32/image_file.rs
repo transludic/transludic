@@ -28,6 +28,15 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Image>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// DLL files refused (code to run, or not an image): their full paths and the error.
+static REFUSED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+fn refused() -> std::sync::MutexGuard<'static, Vec<(String, u32)>> {
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -73,6 +82,9 @@ fn candidates(name: &str) -> Vec<String> {
 /// A loaded image whose path is `full` (case-insensitively) or that was read from the same host
 /// file.
 fn find_path(images: &[Image], full: &str) -> Option<usize> {
+    if images.is_empty() {
+        return None;
+    }
     let host = super::resolve_path(full);
     images
         .iter()
@@ -82,6 +94,9 @@ fn find_path(images: &[Image], full: &str) -> Option<usize> {
 /// GetModuleHandle of `name`: an image loaded from a file, by its full path or, for a bare
 /// name, by its file name.
 pub(super) fn module_handle(name: &str) -> Option<u32> {
+    if images().is_empty() {
+        return None;
+    }
     let name = with_default_ext(name);
     let images = images();
     if name.contains(['\\', '/']) || super::drive_letter(&name).is_some() {
@@ -135,12 +150,24 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str) -> Option<u32> {
                 return Some(img.base);
             }
         }
+        // A file refused before is refused again without reading it (programs retry a DLL
+        // every frame).
+        if let Some(&(_, err)) = refused()
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(&full))
+        {
+            super::set_last_error(err);
+            return Some(0);
+        }
         let Ok(data) = host::fs::read(super::resolve_path(&full)) else {
             continue;
         };
         return Some(match map(ctx, &full, &data) {
             Ok(base) => base,
             Err(err) => {
+                if err != ERROR_NOT_ENOUGH_MEMORY {
+                    refused().push((full.clone(), err));
+                }
                 super::set_last_error(err);
                 0
             }
@@ -177,6 +204,8 @@ fn parse(d: &[u8]) -> Option<Headers> {
     if d.get(..2)? != b"MZ" {
         return None;
     }
+    // (Offsets past `nt` stay small: nt + 4 is within `d`, whose length is below isize::MAX,
+    // and what's added to it is at most 0xffff + 96 * 40.)
     let nt = u32_at(d, 0x3c)? as usize;
     if d.get(nt..nt.checked_add(4)?)? != b"PE\0\0" {
         return None;
@@ -233,6 +262,9 @@ fn map(ctx: &mut runtime::Context, full: &str, data: &[u8]) -> Result<u32, u32> 
         );
         log::warn!("LoadLibrary({full}): a DLL file with code isn't translated; refused");
         return Err(ERROR_MOD_NOT_FOUND);
+    }
+    if h.size_of_image > 0xffff_f000 {
+        return Err(ERROR_BAD_EXE_FORMAT);
     }
     let size = runtime::round_to_page(h.size_of_image.max(1));
     let d = desc(full);

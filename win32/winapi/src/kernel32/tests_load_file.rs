@@ -96,3 +96,118 @@ fn load_library_a_of_a_data_only_dll_file() {
         },
     );
 }
+
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, u) in s.encode_utf16().chain(std::iter::once(0)).enumerate() {
+        ctx.memory.write::<u16>(addr.wrapping_add(2 * i as u32), u);
+    }
+}
+
+/// Memory, mappings and a fresh current directory holding 1\winetestdll.dll (`image`).
+fn setup(name: &str, image: Vec<u8>) -> (runtime::Context, std::path::PathBuf) {
+    let mut ctx = context();
+    ctx.memory = runtime::Memory::leak_new(0x40_0000);
+    init_state(0x40_0000, 0..0);
+    {
+        let mut m = mappings();
+        m.set_limit(0x40_0000);
+        assert!(m.reserve_at("null".into(), 0, 0x10000));
+    }
+    let dir = super::test_tmpdir::fresh_dir(name);
+    std::fs::create_dir(dir.join("1")).unwrap();
+    std::fs::write(dir.join("1").join("winetestdll.dll"), image).unwrap();
+    (ctx, dir)
+}
+
+// Wine: dlls/kernel32/tests/loader.c test_filenames (1500-1530: FreeLibrary of each reference,
+// then LoadLibrary again loads it afresh); module.c test_LoadLibraryEx_search
+/// The last FreeLibrary unloads the module (GetModuleHandle no longer finds it) and a later
+/// LoadLibrary loads it again; the W forms and a name without its ".dll" find the same module.
+#[test]
+fn free_library_unloads_at_the_last_reference() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::free_library_unloads_at_the_last_reference"
+        ),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32loadfree", dll_image());
+            put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
+            put_w(&mut ctx, 0x1100, "1\\WINETESTDLL");
+            let m = LoadLibraryA(&mut ctx, Ptr::new(0x1000));
+            assert_ne!(m, 0, "err {}", last_error());
+            assert_eq!(LoadLibraryW(&mut ctx, Ptr::new(0x1100)), m);
+            assert_eq!(GetModuleHandleW(&mut ctx, Ptr::new(0x1100)), m);
+            assert!(FreeLibrary(&mut ctx, m));
+            assert_eq!(GetModuleHandleA(&mut ctx, Ptr::new(0x1000)), m);
+            assert!(FreeLibrary(&mut ctx, m));
+            assert_eq!(GetModuleHandleA(&mut ctx, Ptr::new(0x1000)), 0);
+            assert_eq!(GetModuleFileNameA(&mut ctx, m, Ptr::new(0x2000), 260), 0);
+            let again = LoadLibraryA(&mut ctx, Ptr::new(0x1000));
+            assert_ne!(again, 0, "err {}", last_error());
+            assert_eq!(ctx.memory.read::<u16>(again), 0x5a4d);
+            assert!(FreeLibrary(&mut ctx, again));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// A DLL file with an entry point (code to run) is refused with ERROR_MOD_NOT_FOUND: faked
+/// "LoadLibrary of a DLL file with code (an entry point or imports) found at run time" (only
+/// translated DLLs run code). The answer stays the same when asked again.
+#[test]
+fn dll_file_with_code_is_refused() {
+    in_own_process(
+        concat!(module_path!(), "::dll_file_with_code_is_refused"),
+        || {
+            let mut image = dll_image();
+            // AddressOfEntryPoint (optional header + 16) = 0x1000
+            image[0x40 + 24 + 16..0x40 + 24 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+            let (mut ctx, dir) = setup("winapi-k32loadcode", image);
+            put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
+            for _ in 0..2 {
+                set_last_error(0xdead_beef);
+                assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0x1000)), 0);
+                assert_eq!(last_error(), 126);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// A file that isn't a PE image is ERROR_BAD_EXE_FORMAT (Wine: dlls/ntdll/loader.c
+/// load_dll -> STATUS_INVALID_IMAGE_FORMAT).
+#[test]
+fn dll_file_not_an_image_is_bad_format() {
+    in_own_process(
+        concat!(module_path!(), "::dll_file_not_an_image_is_bad_format"),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32loadbad", b"not a dll".to_vec());
+            put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
+            assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0x1000)), 0);
+            assert_eq!(last_error(), 193);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// A DLL file whose ImageBase is taken and that has relocations is refused: faked "LoadLibrary
+/// of a DLL file whose ImageBase is taken and that has relocations" (relocating isn't done;
+/// Windows and Wine relocate it). Here ImageBase 0x10000000 lies past the 4 MiB of memory.
+#[test]
+fn dll_file_needing_relocation_is_refused() {
+    in_own_process(
+        concat!(module_path!(), "::dll_file_needing_relocation_is_refused"),
+        || {
+            let mut image = dll_image();
+            let oh = 0x40 + 24;
+            image[oh + 92..oh + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+            image[oh + 96 + 40..oh + 96 + 44].copy_from_slice(&0x1000u32.to_le_bytes()); // .reloc RVA
+            let (mut ctx, dir) = setup("winapi-k32loadreloc", image);
+            put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
+            assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0x1000)), 0);
+            assert_eq!(last_error(), 8);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
