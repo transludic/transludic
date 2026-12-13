@@ -10,7 +10,10 @@
 //! program for the block. Windows' device plays the tail and goes on with silence; here the mixer
 //! thread does that, when the stream has held the same bytes for HELD_MS with a block of the
 //! program's among them and none more to hand: it writes PAD_MS of silence after them, which the
-//! player plays (tail and all), and the block is done.
+//! player plays (tail and all), and the block is done. Only a tail: the player holds what it has
+//! left after fading out (at most 8 ms of the stream), so a stream holding a pad's worth or more
+//! isn't one, and after a pad the stream holds more than that until the player plays it, so a
+//! consumer that never drains gets one pad, not one every HELD_MS.
 
 /// How long the stream must hold the same bytes, with a program block among them and no block
 /// written since, before the silence goes in (ms). The player itself resumes within 150 ms when
@@ -20,6 +23,7 @@ pub const HELD_MS: u32 = 300;
 /// most 50 ms) plus a render quantum's frames.
 pub const PAD_MS: u32 = 60;
 
+// provenance: wine-informed dlls/winmm/waveform.c WOD_PushData (the device plays a partial tail, then silence)
 /// What the stream held at the mixer thread's last pass, and since when.
 #[derive(Default)]
 pub struct Held {
@@ -42,7 +46,11 @@ impl Held {
         frame: u32,
         per_sec: u32,
     ) -> u32 {
-        if !waiting || fresh || !playing || in_stream == 0 {
+        // PAD_MS of the stream, rounded up to whole frames.
+        let pad = u64::from(per_sec).saturating_mul(u64::from(PAD_MS)) / 1000;
+        let frame = u64::from(frame.max(1));
+        let pad = u32::try_from(pad.div_ceil(frame).saturating_mul(frame)).unwrap_or(0);
+        if !waiting || fresh || !playing || in_stream == 0 || in_stream >= pad {
             self.since = None;
             return 0;
         }
@@ -52,11 +60,7 @@ impl Held {
                     return 0;
                 }
                 self.since = None;
-                // PAD_MS of the stream, rounded up to whole frames.
-                let pad = u64::from(per_sec).saturating_mul(u64::from(PAD_MS)) / 1000;
-                let frame = u64::from(frame.max(1));
-                let pad = pad.div_ceil(frame).saturating_mul(frame);
-                u32::try_from(pad).unwrap_or(0)
+                pad
             }
             _ => {
                 self.since = Some((in_stream, now));
@@ -126,6 +130,34 @@ mod tests {
                 let pad = held.pass(in_stream, waiting, fresh, playing, t, FRAME, PER_SEC);
                 assert_eq!(pad, 0, "{what} at {t}");
             }
+        }
+    }
+
+    /// A stream that never drains (a consumer stopped while the page says it plays, or
+    /// THESEUS_VCLOCK's instant passes): one pad, after the held tail, and never another, over
+    /// 10 s of passes (the review of issue 1668's fix).
+    #[test]
+    fn a_stream_that_never_drains_gets_one_pad() {
+        let mut held = Held::default();
+        let mut in_stream = 448;
+        let mut pads = 0;
+        for t in (0..10_000).step_by(50) {
+            let pad = held.pass(in_stream, true, false, true, t, FRAME, PER_SEC);
+            if pad != 0 {
+                pads += 1;
+                in_stream += pad;
+            }
+        }
+        assert_eq!(pads, 1);
+
+        // Nor does a stream that was never a tail (more than a pad held) get one.
+        let mut held = Held::default();
+        for t in (0..10_000).step_by(50) {
+            assert_eq!(
+                held.pass(8192, true, false, true, t, FRAME, PER_SEC),
+                0,
+                "at {t}"
+            );
         }
     }
 

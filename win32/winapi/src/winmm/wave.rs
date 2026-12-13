@@ -377,13 +377,14 @@ fn thread_proc(
         let in_stream = stream.queued_bytes() as u32;
         let (finished, played) = blocks.retire(in_stream);
         // A tail the page's player holds while the program waits for it: silence after it, as
-        // a device plays on (wave_held, issue 1668).
+        // a device plays on (wave_held, issue 1668). Not under THESEUS_VCLOCK: its HELD_MS
+        // there is virtual time, which passes with no real time for the player to play in.
         let frame = u32::from(shared.channels).saturating_mul(2);
         let pad = held.pass(
             in_stream,
             blocks.queued.iter().any(|b| b.0 != 0),
             fresh,
-            stream.is_playing(),
+            stream.is_playing() && !host::vclock::on(),
             host::host().time(),
             frame,
             shared.position.sample_rate.saturating_mul(frame),
