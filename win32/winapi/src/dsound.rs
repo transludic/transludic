@@ -1108,18 +1108,21 @@ impl State {
         if !ended.is_empty() {
             // Heard to its end once the host has played what it holds now and this chunk's
             // frames of it; at most PLAY_LAG_MS on, as its play cursor (Buffer::positions).
-            let queued = self.stream().queued_bytes() / HOST_FRAME_BYTES;
+            let queued = f64::from(self.stream().queued_bytes()) / f64::from(HOST_FRAME_BYTES);
             let now = host::host().time();
             for (id, frames, first_event) in ended {
                 let Some(buffer) = self.buffers.get_mut(&id) else {
                     continue;
                 };
-                let ms = ((queued as usize + frames) as f64 * 1000.0 / HOST_RATE as f64)
+                let ms = ((queued + frames as f64) * 1000.0 / f64::from(HOST_RATE))
                     .min(PLAY_LAG_MS)
                     .ceil() as u32;
                 let events = buffer
                     .events
-                    .split_off(first_event.min(buffer.events.len()));
+                    .get(first_event..)
+                    .map(<[u32]>::to_vec)
+                    .unwrap_or_default();
+                buffer.events.truncate(first_event);
                 buffer.playing = true;
                 buffer.ending = Some(Ending {
                     at: now.wrapping_add(ms),
