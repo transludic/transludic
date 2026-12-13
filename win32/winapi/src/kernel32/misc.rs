@@ -75,11 +75,21 @@ pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
     flush_last_error(ctx);
 }
 
+// Wine: dlls/kernel32/computername.c GetComputerNameA: a buffer smaller than the name and its
+// NUL fails with ERROR_BUFFER_OVERFLOW and *nSize = the size needed (with the NUL), as Microsoft
+// documents; an unreadable nSize faults, which Wine turns into ERROR_INVALID_PARAMETER.
 #[win32_derive::dllexport]
 pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -> bool {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
     let name = b"THESEUS";
-    let size = nSize.read(&ctx.memory).unwrap_or(0);
+    let Some(size) = nSize.read(&ctx.memory) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
     if (size as usize) < name.len() + 1 {
+        nSize.write(&mut ctx.memory, name.len() as u32 + 1);
+        set_last_error(ERROR_BUFFER_OVERFLOW);
         return false;
     }
     // Wine: dlls/kernel32/computername.c GetComputerNameA stores the string (a bad pointer faults: guest::bad_pointer).
