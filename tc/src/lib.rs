@@ -156,7 +156,7 @@ impl Module {
         }
     }
 
-    fn code_memory(&self) -> std::ops::Range<u32> {
+    pub fn code_memory(&self) -> std::ops::Range<u32> {
         match self {
             Module::DOS(m) => m.code_memory.clone(),
             Module::Windows(m) => m.code_memory.clone(),
@@ -186,6 +186,31 @@ pub struct State {
     /// Indirect call/jump address -> the code address discovery found it reaches (constflow; 0:
     /// an import, through a register loaded from its IAT slot).
     pub resolved_indirect: HashMap<u32, u32>,
+    /// Self-modifying code that rewrites instructions, not only their operands (see detect_smc):
+    /// the sites, sorted by start.
+    pub smc_sites: Vec<SmcSite>,
+    /// tc --smc-sites-file: bytes seen in code at run time (address, bytes; a memory-dump diff
+    /// of a run), for patches whose writer tc can't follow. They count as constant stores.
+    pub smc_observed: Vec<(u32, Vec<u8>)>,
+    /// A real-mode program's instructions (linear address ranges) whose immediates its own
+    /// `cs:[abs]` stores rewrite (see detect_smc16); codegen reads those from memory.
+    pub smc_writable16: Vec<std::ops::Range<u32>>,
+}
+
+/// Instructions the program rewrites, not only in their operands: a store hits an opcode,
+/// prefix, ModRM or SIB byte (System Shock's u/v setup turns `imul esi; dec edx` into
+/// `shl eax, N`; Build's mappers swap the registers of their ModRM bytes). Codegen emits one
+/// translation per byte string in `variants`, picked at run time by the bytes that decide
+/// the instruction (opcode, prefix, ModRM, SIB; operands are read from memory anyway), and
+/// interprets the site for any other bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmcSite {
+    /// [start, end): whole instructions in every variant.
+    pub start: u32,
+    pub end: u32,
+    /// The bytes of [start, end): the original first, then each one the program's constant
+    /// stores (or tc --smc-sites-file) make.
+    pub variants: Vec<Vec<u8>>,
 }
 
 impl Default for State {
@@ -200,6 +225,9 @@ impl Default for State {
             layout: None,
             entries: Default::default(),
             resolved_indirect: Default::default(),
+            smc_sites: Default::default(),
+            smc_observed: Default::default(),
+            smc_writable16: Default::default(),
         }
     }
 }
@@ -602,6 +630,10 @@ impl State {
     /// instruction there. Those patched instructions join the module's `writable` ranges, whose
     /// displacements and immediates codegen reads from memory at run time.
     fn detect_smc(&mut self) {
+        if matches!(self.module, Module::DOS(_)) {
+            self.detect_smc16();
+            return;
+        }
         let opted_in = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
         let Module::Windows(m) = &mut self.module else {
             return;
@@ -612,6 +644,8 @@ impl State {
         let code = m.code_memory.clone();
         let mut info = iced_x86::InstructionInfoFactory::new();
         let mut targets = Vec::new();
+        // Constant stores into code: (address, the bytes stored).
+        let mut stored: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut instrs: Vec<(u32, u32)> = Vec::new();
         for b in self.blocks.values() {
             let BlockType::Instrs(is) = &b.ty else {
@@ -639,7 +673,22 @@ impl State {
                         );
                         let at = (mem.displacement() as u32).wrapping_add(base_const.unwrap());
                         if writes && code.contains(&at) {
-                            targets.push((at, mem.memory_size().size() as u32, x.ip32()));
+                            let size = mem.memory_size().size() as u32;
+                            targets.push((at, size, x.ip32()));
+                            // `mov [abs], imm`: the bytes it stores.
+                            if x.mnemonic() == iced_x86::Mnemonic::Mov
+                                && x.op_count() == 2
+                                && matches!(
+                                    x.op1_kind(),
+                                    iced_x86::OpKind::Immediate8
+                                        | iced_x86::OpKind::Immediate16
+                                        | iced_x86::OpKind::Immediate32
+                                )
+                                && size <= 4
+                            {
+                                let v = (x.immediate(1) as u32).to_le_bytes();
+                                stored.push((at, v[..size as usize].to_vec()));
+                            }
                         }
                     }
                 }
@@ -677,9 +726,15 @@ impl State {
             |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
         for i in 0..bytes.len().saturating_sub(10) {
             let (op, modrm) = (bytes[i], bytes[i + 1]);
+            // An operand-size prefix (66h) makes the store a word.
+            let word = i > 0 && bytes[i - 1] == 0x66;
             let (at, size) = match op {
                 0x88 | 0x89 | 0xc6 | 0xc7 if modrm & 0xc7 == 0x05 => {
-                    let size = if op & 1 == 0 { 1 } else { 4 };
+                    let size = match (op & 1, word) {
+                        (0, _) => 1,
+                        (_, true) => 2,
+                        _ => 4,
+                    };
                     (rd(i + 2), size)
                 }
                 0xa2 | 0xa3 => (rd(i + 1), if op == 0xa2 { 1 } else { 4 }),
@@ -688,13 +743,41 @@ impl State {
             let from = code.start + i as u32;
             if code.contains(&at) && (at as i64 - from as i64).abs() < 0x1_0000 {
                 scanned.push((at, size, from));
+                // mov [abs], imm (C6/C7 /0): the immediate follows the address.
+                if matches!(op, 0xc6 | 0xc7) && modrm & 0x38 == 0 {
+                    if let Some(imm) = bytes.get(i + 6..i + 6 + size as usize) {
+                        stored.push((at, imm.to_vec()));
+                    }
+                }
             }
         }
         let found = targets.len();
         targets.extend(scanned);
+        // Bytes a run saw (tc --smc-sites-file) are stores too, of constants.
+        for (at, b) in &self.smc_observed {
+            if code.contains(at) {
+                targets.push((*at, b.len() as u32, *at));
+                stored.push((*at, b.clone()));
+            }
+        }
         instrs.sort();
         instrs.dedup();
-        let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        let hits: Vec<(u32, u32)> = targets.iter().map(|&(at, size, _)| (at, size)).collect();
+        self.smc_sites = smc_sites(
+            &bytes,
+            code.start,
+            &instrs,
+            &hits,
+            &stored,
+            if m.bits == 64 { 64 } else { 32 },
+        );
+        let variants: usize = self.smc_sites.iter().map(|s| s.variants.len() - 1).sum();
+        log::info!(
+            "smc: {} rewritten instruction sites, {variants} variants",
+            self.smc_sites.len()
+        );
+        let mut ranges: Vec<std::ops::Range<u32>> =
+            self.smc_sites.iter().map(|s| s.start..s.end).collect();
         for (k, (at, size, from)) in targets.into_iter().enumerate() {
             let hit = overlapped(&instrs, at, size);
             if hit.is_empty() && k < found {
@@ -713,6 +796,89 @@ impl State {
             // A PE module's writable sections stay writable (code found there may be patched).
             m.writable.extend(ranges);
         }
+    }
+
+    /// Self-modifying real-mode code: a constant-offset store through cs (`mov byte ptr
+    /// cs:[701Dh],3`; Fate of Atlantis's image decoders set the shift count and mask of their
+    /// unpack loops to 4/0Fh or 3/07h) into a translated instruction of the code. A hit on an
+    /// immediate makes codegen read that immediate from memory (smc_writable16); a hit on any
+    /// other byte (opcode, ModRM, displacement) stays baked and is logged (issue 1597).
+    fn detect_smc16(&mut self) {
+        let code = self.module.code_memory();
+        let mut instrs: Vec<(u32, u32)> = Vec::new();
+        // (linear target, size, writer's address)
+        let mut targets: Vec<(u32, u32, IP)> = Vec::new();
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        for b in self.blocks.values() {
+            let BlockType::Instrs(is) = &b.ty else {
+                continue;
+            };
+            for i in is {
+                let x = &i.iced;
+                let IP::Seg(addr) = i.ip else {
+                    continue;
+                };
+                let lin = i.ip.to_addr();
+                instrs.push((lin, lin + x.len() as u32));
+                if x.memory_segment() != iced_x86::Register::CS
+                    || x.memory_base() != iced_x86::Register::None
+                    || x.memory_index() != iced_x86::Register::None
+                {
+                    continue;
+                }
+                for mem in info.info(x).used_memory() {
+                    let writes = matches!(
+                        mem.access(),
+                        iced_x86::OpAccess::Write
+                            | iced_x86::OpAccess::ReadWrite
+                            | iced_x86::OpAccess::CondWrite
+                            | iced_x86::OpAccess::ReadCondWrite
+                    );
+                    let at = runtime::SegOfs::new(addr.seg, mem.displacement() as u16).abs();
+                    if writes && code.contains(&at) {
+                        targets.push((at, mem.memory_size().size() as u32, i.ip));
+                    }
+                }
+            }
+        }
+        instrs.sort();
+        instrs.dedup();
+        let mut ranges = Vec::new();
+        for (at, size, from) in targets {
+            for (start, end) in overlapped(&instrs, at, size) {
+                let bytes = self.mem.slice(start, end - start);
+                let mut d =
+                    iced_x86::Decoder::with_ip(16, bytes, 0, iced_x86::DecoderOptions::NONE);
+                let x = d.decode();
+                let co = d.get_constant_offsets(&x);
+                let imm = |a: u32| {
+                    let o = (a - start) as usize;
+                    (co.has_immediate()
+                        && (co.immediate_offset()..co.immediate_offset() + co.immediate_size())
+                            .contains(&o))
+                        || (co.has_immediate2()
+                            && (co.immediate_offset2()
+                                ..co.immediate_offset2() + co.immediate_size2())
+                                .contains(&o))
+                };
+                let hit = at.max(start)..(at + size).min(end);
+                if hit.clone().all(imm) {
+                    ranges.push(start..end);
+                } else {
+                    log::warn!(
+                        "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
+                         immediate: translated as the image has it"
+                    );
+                }
+            }
+        }
+        ranges.sort_by_key(|r| r.start);
+        ranges.dedup();
+        log::info!(
+            "smc: {} real-mode instructions with patched immediates",
+            ranges.len()
+        );
+        self.smc_writable16 = ranges;
     }
 
     pub fn generate(
@@ -784,6 +950,185 @@ fn overlapped(instrs: &[(u32, u32)], at: u32, size: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Which bytes of the instructions in `bytes` (decoded from `ip`) decide what they do: every
+/// byte but displacements and immediates (prefixes, opcode, ModRM, SIB). Those operands are read
+/// from guest memory in patched code (codegen smc_offsets), so only these bytes need checking.
+pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
+    let mut fixed = vec![true; bytes.len()];
+    let mut d = iced_x86::Decoder::with_ip(bits, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
+    while d.can_decode() {
+        let at = (d.ip() as u32 - ip) as usize;
+        let x = d.decode();
+        let co = d.get_constant_offsets(&x);
+        let mut clear = |o: usize, n: usize| {
+            for f in fixed.iter_mut().skip(at + o).take(n) {
+                *f = false;
+            }
+        };
+        if co.has_displacement() {
+            clear(co.displacement_offset(), co.displacement_size());
+        }
+        if co.has_immediate() {
+            clear(co.immediate_offset(), co.immediate_size());
+        }
+        if co.has_immediate2() {
+            clear(co.immediate_offset2(), co.immediate_size2());
+        }
+    }
+    fixed
+}
+
+/// The end of the instructions decoded from `bytes` at `ip` when they end at or after `min_end`
+/// on one of `bounds` (addresses where original instructions end), None if they don't within
+/// `bytes`, or some don't decode or transfer control.
+fn smc_align(bytes: &[u8], ip: u32, bits: u32, min_end: u32, bounds: &[u32]) -> Option<u32> {
+    let mut d = iced_x86::Decoder::with_ip(bits, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
+    while d.can_decode() {
+        let x = d.decode();
+        // A variant that jumps is never translated in place (codegen smc.rs): no reason to
+        // grow the site for it.
+        if x.is_invalid() || x.flow_control() != iced_x86::FlowControl::Next {
+            return None;
+        }
+        let end = x.next_ip32();
+        if end >= min_end && bounds.contains(&end) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// The rewritten-instruction sites (see SmcSite) of code `bytes` at `base`: instructions
+/// (`instrs`, (start, end) sorted) where a store (`hits`, (address, size)) reaches a byte that
+/// isn't a displacement or immediate, with a variant for each constant store (`stored`,
+/// (address, bytes)) over the site, alone and all together. A variant must end on an
+/// instruction boundary of the original code; the site grows (to 32 bytes) until they do.
+pub fn smc_sites(
+    bytes: &[u8],
+    base: u32,
+    instrs: &[(u32, u32)],
+    hits: &[(u32, u32)],
+    stored: &[(u32, Vec<u8>)],
+    bits: u32,
+) -> Vec<SmcSite> {
+    const MAX: u32 = 32;
+    let end_of_code = base + bytes.len() as u32;
+    // Out-of-range requests (callers check, but never panic on it) give no bytes.
+    let orig = |a: u32, b: u32| -> &[u8] {
+        let lo = a.saturating_sub(base) as usize;
+        let hi = b.min(end_of_code).saturating_sub(base) as usize;
+        bytes.get(lo..hi).unwrap_or(&[])
+    };
+    // Instructions with a rewritten fixed byte.
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for &(at, size) in hits {
+        for (start, end) in overlapped(instrs, at, size) {
+            if end > end_of_code || start < base {
+                continue;
+            }
+            let fixed = smc_fixed_bytes(orig(start, end), start, bits);
+            let hit = (at.max(start)..(at + size).min(end))
+                .any(|a| fixed.get((a - start) as usize).copied().unwrap_or(false));
+            if hit {
+                spans.push((start, end));
+            }
+        }
+    }
+    spans.sort();
+    spans.dedup();
+    // The bytes of `start..start+MAX` with `stores` over them.
+    let overlay = |start: u32, stores: &[&(u32, Vec<u8>)]| -> Vec<u8> {
+        let mut v = orig(start, start + MAX).to_vec();
+        for (at, b) in stores {
+            for (k, &byte) in b.iter().enumerate() {
+                let a = at + k as u32;
+                if a >= start && a < start + v.len() as u32 {
+                    v[(a - start) as usize] = byte;
+                }
+            }
+        }
+        v
+    };
+    let touching = |s: u32, e: u32| -> Vec<&(u32, Vec<u8>)> {
+        stored
+            .iter()
+            .filter(|(at, b)| *at < e && at + b.len() as u32 > s)
+            .collect()
+    };
+    let candidates = |s: u32, e: u32| -> Vec<Vec<u8>> {
+        let t = touching(s, e);
+        let mut c: Vec<Vec<u8>> = t.iter().map(|st| overlay(s, &[*st])).collect();
+        if t.len() > 1 {
+            c.push(overlay(s, &t));
+        }
+        c
+    };
+    // Grow the spans until every variant that can ends on an original boundary; merge overlaps.
+    for _ in 0..8 {
+        let mut changed = false;
+        let mut next: Vec<(u32, u32)> = Vec::new();
+        for &(s, e) in &spans {
+            let bounds: Vec<u32> = iced_x86::Decoder::with_ip(
+                bits,
+                orig(s, s + MAX),
+                s as u64,
+                iced_x86::DecoderOptions::NONE,
+            )
+            .into_iter()
+            .map(|x| x.next_ip32())
+            .collect();
+            let mut new_e = e;
+            for v in candidates(s, e) {
+                if let Some(a) = smc_align(&v, s, bits, e, &bounds) {
+                    new_e = new_e.max(a);
+                }
+            }
+            changed |= new_e != e;
+            match next.last_mut() {
+                Some(last) if last.1 > s => {
+                    last.1 = last.1.max(new_e);
+                    changed = true;
+                }
+                _ => next.push((s, new_e)),
+            }
+        }
+        spans = next;
+        if !changed {
+            break;
+        }
+    }
+    let mut sites = Vec::new();
+    for (s, e) in spans {
+        let original = orig(s, e).to_vec();
+        let key = |b: &[u8]| -> Vec<Option<u8>> {
+            let fixed = smc_fixed_bytes(b, s, bits);
+            b.iter().zip(fixed).map(|(&x, f)| f.then_some(x)).collect()
+        };
+        let mut keys = vec![key(&original)];
+        let mut variants = vec![original];
+        for v in candidates(s, e) {
+            let bounds = [e];
+            if smc_align(&v, s, bits, e, &bounds) != Some(e) {
+                continue;
+            }
+            let Some(v) = v.get(..(e - s) as usize).map(<[u8]>::to_vec) else {
+                continue;
+            };
+            let k = key(&v);
+            if !keys.contains(&k) {
+                keys.push(k);
+                variants.push(v);
+            }
+        }
+        sites.push(SmcSite {
+            start: s,
+            end: e,
+            variants,
+        });
+    }
+    sites
+}
+
 /// The operand value Looking Glass's texture mappers (System Shock's, the Dark Engine's) hold
 /// until their setup code patches in the real one.
 const PATCH_PLACEHOLDER: u32 = 0xdead_beef;
@@ -803,7 +1148,20 @@ fn placeholder_operand(x: &iced_x86::Instruction) -> bool {
     let disp = (0..x.op_count()).any(|i| x.op_kind(i) == OpKind::Memory)
         && x.memory_displ_size() == 4
         && x.memory_displacement32() == PATCH_PLACEHOLDER;
-    imm || disp
+    imm || disp || shift_placeholder(x)
+}
+
+/// A shift or rotate by an immediate count of 20h or more: the processor masks the count to 5
+/// bits (Intel SDM vol. 2B, SAL/SAR/SHL/SHR and RCL/RCR/ROL/ROR: "the count is masked to 5
+/// bits"; SHLD/SHRD: "the count operand is masked to 5 bits"), so no assembler emits one for a
+/// real count. Code that writes its shift counts at run time holds such a placeholder there
+/// (System Shock's mappers: 20h; Build's: 0FFh), so the count is read from memory.
+pub(crate) fn shift_placeholder(x: &iced_x86::Instruction) -> bool {
+    use iced_x86::{Mnemonic::*, OpKind};
+    matches!(
+        x.mnemonic(),
+        Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr | Shld | Shrd
+    ) && (0..x.op_count()).any(|i| x.op_kind(i) == OpKind::Immediate8 && x.immediate(i) >= 0x20)
 }
 
 #[cfg(test)]

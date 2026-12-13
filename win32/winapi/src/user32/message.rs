@@ -1017,6 +1017,8 @@ pub fn PeekMessageA(
     }
     let peek =
         |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove, qs);
+    // A frame's held writes to a DirectDraw primary show before the program looks for input.
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false);
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
     crate::pace::before_peek(ctx);
     if ctx.thread_id == MAIN_THREAD_ID {
@@ -1297,6 +1299,7 @@ pub fn GetMessageW(
     wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     crate::crash::poll(ctx);
     // Windows' GetMessage returns -1 for an invalid lpMsg (Wine's stores *msg, which faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.

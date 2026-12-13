@@ -45,3 +45,7 @@ mod period_tests;
 #[cfg(test)]
 #[path = "tests_playsound_async.rs"]
 mod tests_playsound_async;
+
+#[cfg(test)]
+#[path = "tests_mcistring.rs"]
+mod tests_mcistring;

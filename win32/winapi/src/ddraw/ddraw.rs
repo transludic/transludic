@@ -1,4 +1,5 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+use std::sync::atomic::Ordering::Relaxed;
 use std::{cell::RefCell, rc::Rc};
 
 use runtime::*;
@@ -125,10 +126,10 @@ pub struct DirectDraw {
     pub create_mode: CreateMode,
 }
 
-/// DirectDrawCreate's driver: the default, DDCREATE_HARDWAREONLY ((GUID *)2) or
-/// DDCREATE_EMULATIONONLY ((GUID *)1). Wine: dlls/ddraw/main.c DDRAW_Create (EMULATIONONLY is
-/// WINED3D_DEVICE_TYPE_REF). What GetCaps reports for each follows Windows (ddraw/tests
-/// test_caps): a hardware-only object has no HEL surface caps, an emulation-only one no HAL
+/// DirectDrawCreate's driver: the default, DDCREATE_HARDWAREONLY ((GUID *)1) or
+/// DDCREATE_EMULATIONONLY ((GUID *)2; include/ddraw.h, issue 1574). Wine: dlls/ddraw/main.c
+/// DDRAW_Create (EMULATIONONLY is WINED3D_DEVICE_TYPE_REF). What GetCaps reports for each
+/// follows Windows (ddraw/tests test_caps): a hardware-only object has no HEL surface caps, an emulation-only one no HAL
 /// caps, and puts its Z buffers in system memory, without 24-bit ones.
 #[derive(Default, Copy, Clone, PartialEq, Eq, Debug)]
 pub enum CreateMode {
@@ -141,13 +142,12 @@ pub enum CreateMode {
 impl DirectDraw {
     pub fn set_cooperative_level(&mut self, _hwnd: HWND, flags: u32) {
         self.cooperative_level = flags;
-        // Wine: ddraw_set_cooperative_level: DDSCL_EXCLUSIVE makes this exclusive_ddraw; another
-        // level clears it if it was this one.
-        let exclusive = &super::state().exclusive;
-        if flags & crate::ddraw::methods::DDSCL_EXCLUSIVE != 0 {
-            exclusive.set(Some(self.generation));
-        } else if exclusive.get() == Some(self.generation) {
-            exclusive.set(None);
+        // Wine: ddraw_set_cooperative_level: exclusive_ddraw is the object that last asked for
+        // DDSCL_EXCLUSIVE, cleared when that object leaves it.
+        if flags & 0x10 != 0 {
+            EXCLUSIVE_DDRAW.store(self.generation, Relaxed);
+        } else {
+            let _ = EXCLUSIVE_DDRAW.compare_exchange(self.generation, 0, Relaxed, Relaxed);
         }
         // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
         // read the video memory), there is none to keep: the display stays the desktop's.
@@ -447,19 +447,15 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
     result.unwrap_or(0)
 }
 
-/// A new surface's row pitch: video-memory rows are aligned to 8 bytes, system-memory rows
-/// touch. Wine: dlls/ddraw/ddraw_private.h DDRAW_STRIDE_ALIGNMENT (8, the wined3d device's
-/// surface alignment; wined3d/utils.c wined3d_format_calculate_pitch); ddraw/tests ddraw1.c
+/// A new surface's row pitch: rows are aligned to 8 bytes, in video and in system memory.
+/// Wine: dlls/ddraw/ddraw_private.h DDRAW_STRIDE_ALIGNMENT (8, the wined3d device's surface
+/// alignment; wined3d/utils.c wined3d_format_calculate_pitch); ddraw/tests ddraw1-7.c
 /// test_create_surface_pitch: a 63-pixel X8R8G8B8 surface has pitch 0x100 in video memory and
-/// 0xfc in system memory (issue 1457). Blits, locks, fills, GetDC, presenting and the d3dim
-/// copies all step rows by the pitch (Surface::stride).
-pub fn surface_pitch(width: u32, bytes_per_pixel: u32, video_memory: bool) -> u32 {
-    let row = width.saturating_mul(bytes_per_pixel);
-    if video_memory {
-        row.saturating_add(7) & !7
-    } else {
-        row
-    }
+/// in system memory from 32-bit ddraw (pitch_out32; the 0xfc of system memory is 64-bit
+/// ddraw's pitch_out64, issues 1457 and 1578). Blits, locks, fills, GetDC, presenting and the
+/// d3dim copies all step rows by the pitch (Surface::stride).
+pub fn surface_pitch(width: u32, bytes_per_pixel: u32) -> u32 {
+    width.saturating_mul(bytes_per_pixel).saturating_add(7) & !7
 }
 
 #[derive(Clone, Copy)]
@@ -476,7 +472,7 @@ const DDSCAPS2_CUBEMAP: u32 = 0x200;
 const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0xfc00;
 const DDSCAPS2_TEXTUREMANAGE: u32 = 0x10;
 const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x20000;
-const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x10000;
+pub(crate) const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x10000;
 
 /// Whether surfaces of this pixel format can be made here: 8-bit palette-indexed, and RGB at
 /// 16, 24 and 32 bits (what Surface::to_rgba converts), as Wine's
@@ -540,8 +536,10 @@ pub fn create_surface_chain(
         return Err(DD::CLASS_E_NOAGGREGATION);
     }
     // Wine: dlls/ddraw/surface.c ddraw_surface_create: ddraw_update_lost_surfaces before the
-    // new surface joins the list (the surfaces made before a mode change are lost).
-    crate::ddraw::surface::update_lost_surfaces();
+    // new surface joins the list (this object's surfaces made before its mode change are lost).
+    if let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) {
+        crate::ddraw::surface::update_lost_surfaces(generation);
+    }
     let Some((coop, mode, create_mode)) = state()
         .get_ddraw(this)
         .map(|dd| (dd.cooperative_level, dd.display_mode(), dd.create_mode))
@@ -731,13 +729,18 @@ pub fn create_surface_chain(
     let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
         .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
         .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
-    let pitch = surface_pitch(
-        desc.dwWidth,
-        bytes_per_pixel,
-        has(&desc, DDSCAPS::VIDEOMEMORY),
-    );
+    let pitch = surface_pitch(desc.dwWidth, bytes_per_pixel);
     if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
+    } else {
+        // Wine: dlls/ddraw/surface.c ddraw_texture_init, "Validate the pitch": a program's
+        // memory needs a pitch of at least the row's bytes, a multiple of 4 (ddraw7.c
+        // test_create_surface_pitch tests 10-12: 0xfe and 0xf8 are DDERR_INVALIDPARAMS for a
+        // 63-pixel 32-bit row, 0xfc is accepted; issue 1578).
+        let p = desc.lPitch_dwLinearSize;
+        if p < desc.dwWidth.saturating_mul(bytes_per_pixel) || p & 3 != 0 {
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
     }
     // Wine: dlls/ddraw/surface.c ddraw_texture_init: every level's description has DDSD_PITCH
     // (and not DDSD_LINEARSIZE) for an uncompressed format. Without it a DDSURFACEDESC
@@ -777,6 +780,12 @@ pub fn create_surface_chain(
         if desc.dwFlags.contains(DDSD::LPSURFACE) {
             r.pixels = Some(desc.lpSurface);
             r.user_memory = true;
+            // The surface's description has neither (Wine: ddraw_texture_init clears
+            // DDSD_LPSURFACE and lpSurface on every level; ddraw7.c test_create_surface_pitch:
+            // GetSurfaceDesc flags DDSD_PITCH only, lpSurface NULL; issue 1578). Lock hands out
+            // the memory.
+            r.desc.dwFlags.remove(DDSD::LPSURFACE);
+            r.desc.lpSurface = 0;
         }
         if desc.dwFlags.contains(DDSD::CKSRCBLT) {
             r.src_color_key = Some(ColorKey {
@@ -940,11 +949,7 @@ impl LevelMaker {
             let mut d = r.desc.clone();
             d.dwWidth = w;
             d.dwHeight = h;
-            d.lPitch_dwLinearSize = surface_pitch(
-                w,
-                self.bytes_per_pixel,
-                d.ddsCaps.dwCaps.contains(DDSCAPS::VIDEOMEMORY),
-            );
+            d.lPitch_dwLinearSize = surface_pitch(w, self.bytes_per_pixel);
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
             if d.ddsCaps.dwCaps.contains(DDSCAPS::MIPMAP) {
@@ -1081,6 +1086,7 @@ impl DirectDraw {
             dst_color_key: None,
             screen: None,
             shown: None,
+            held: false,
         }));
         state().surf.borrow_mut().insert(addr, surf.clone());
         surf
@@ -1228,6 +1234,8 @@ pub struct Surface {
     /// The palettized pixels and palette last shown through `screen`, kept under
     /// THESEUS_PACE_2D to skip showing the same frame again (pace::unchanged).
     pub shown: Option<Vec<u8>>,
+    /// A write to this primary not yet sent to the host (see `present`).
+    pub held: bool,
 }
 
 impl Surface {
@@ -1258,9 +1266,12 @@ impl Surface {
                 // Rows a pitch apart (surface_pitch).
                 let size = self.stride().saturating_mul(self.height);
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
-                // scribble on pixels so we can see it
+                // A new surface reads as zeros, as on Windows and Wine (ddraw1.c
+                // test_cross_device_blt 11465-11480: an untouched surface's pixel is 0; Wine's
+                // wined3d allocates its system memory zeroed). It used to be scribbled with 0x8f
+                // (issue 1582).
                 if let Some(px) = crate::guest::bytes_mut(mem, addr, size as usize) {
-                    px.fill(0x8F);
+                    px.fill(0);
                 }
                 self.pixels = Some(addr);
                 addr
@@ -1433,23 +1444,57 @@ impl Surface {
     /// Present this surface's own pixel buffer to the window it targets, used
     /// when an app draws directly to the primary surface (via Lock or Blt)
     /// instead of flipping, or changes its palette. No-op for non-primary surfaces.
+    ///
+    /// Windows has no present for such a primary: the display scans the surface out at its
+    /// refresh, so every write between two refreshes shows at once, and a write costs the
+    /// program no more than the write itself. Here the host is sent the frame at most once
+    /// per PRIMARY_PRESENT_MS; a write sooner than that is held (`held`) and sent at the
+    /// program's next look for messages or wait, at a clock read once the interval has passed
+    /// (flush_held_presents), or by its next write after the interval. Abe's Oddysee doubles
+    /// its movie's lines with 240 BltFasts on the primary per frame (issue 1607): sent one by
+    /// one they showed half-doubled frames and slowed the movie below its sound. The frame
+    /// count (scripts, THESEUS_EXIT_AFTER_FRAMES, shots) still counts every write.
     pub fn present(&mut self, mem: &mut Memory) {
-        let Target::Window(window) = &self.target else {
+        let Target::Window(_) = &self.target else {
             return;
         };
         #[cfg(test)]
         PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // THESEUS_PACE_2D: the palettized frame shown last again is no frame (pace::unchanged).
+        if self.bytes_per_pixel == 1 && crate::pace::on() {
+            if let Some(Frame::Indexed(pixels, colors)) = self.frame(mem, &self.palette) {
+                if crate::pace::unchanged(&mut self.shown, &pixels, &colors) {
+                    host::heartbeat();
+                    crate::idle::progress(crate::idle::Progress::Frame);
+                    crate::pace::presented();
+                    return;
+                }
+            }
+        }
+        if present_due() {
+            self.show(mem);
+        } else {
+            self.held = true;
+            HELD.store(true, Relaxed);
+        }
+        crate::idle::progress(crate::idle::Progress::Frame);
+        crate::pace::presented();
+        let (width, height) = (self.width, self.height);
+        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
+    }
+
+    /// Send this primary's pixels to the host now (see `present`).
+    fn show(&mut self, mem: &mut Memory) {
+        self.held = false;
+        let Target::Window(window) = &self.target else {
+            return;
+        };
+        LAST_PRESENT.store(host::host().time() as u64, Relaxed);
+        #[cfg(test)]
+        HOST_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
-        if let Frame::Indexed(pixels, colors) = &frame {
-            if crate::pace::unchanged(&mut self.shown, pixels, colors) {
-                host::heartbeat();
-                crate::idle::progress(crate::idle::Progress::Frame);
-                crate::pace::presented();
-                return;
-            }
-        }
         let (width, height) = (self.width, self.height);
         let mut window = window.borrow_mut();
         let screen = self
@@ -1457,9 +1502,6 @@ impl Surface {
             .get_or_insert_with(|| window.host.create_surface(width, height));
         frame.send(screen, width);
         window.host.render(screen);
-        crate::idle::progress(crate::idle::Progress::Frame);
-        crate::pace::presented();
-        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
     }
 
     /// Show the back buffer (Flip). Only a primary flip chain's root shows anything: another
@@ -1471,6 +1513,7 @@ impl Surface {
         let Some(back) = self.attached.as_ref() else {
             return;
         };
+        self.held = false; // the flip shows the back buffer instead
         let mut back = back.borrow_mut();
         if self.palette.is_some() {
             back.update_texture(mem, &self.palette);
@@ -1486,9 +1529,62 @@ impl Surface {
     }
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+/// The least time (ms) between two frames of a primary sent to the host: half a 60 Hz
+/// display's refresh, so a program showing one frame per refresh sends every one.
+pub(crate) const PRIMARY_PRESENT_MS: u32 = 8;
+
+// (Process-wide, as the surfaces are (state()): a thread other than the one that draws may be
+// the one that looks for messages.)
+/// When (host::time, ms) a primary's pixels were last sent to the host; NEVER before the first.
+static LAST_PRESENT: AtomicU64 = AtomicU64::new(NEVER);
+const NEVER: u64 = u64::MAX;
+/// Some primary holds a write not yet sent (Surface::held).
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether PRIMARY_PRESENT_MS have passed since a primary was last sent to the host.
+fn present_due() -> bool {
+    match LAST_PRESENT.load(Relaxed) {
+        NEVER => true,
+        t => host::host().time().wrapping_sub(t as u32) >= PRIMARY_PRESENT_MS,
+    }
+}
+
+/// Send the primaries' held writes (Surface::present) to the host: always when the program
+/// looks for messages or waits (`due_only` false: its frame is done), and at a clock read only
+/// once PRIMARY_PRESENT_MS have passed (a program spinning on the clock between frames).
+pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
+    if !HELD.load(Relaxed) || (due_only && !present_due()) {
+        return;
+    }
+    HELD.store(false, Relaxed);
+    let held: Vec<_> = state()
+        .surf
+        .borrow()
+        .values()
+        // A surface in use can't be checked: kept, and HELD again below unless it's sent.
+        .filter(|s| s.try_borrow().map_or(true, |s| s.held))
+        .cloned()
+        .collect();
+    for s in held {
+        match s.try_borrow_mut() {
+            Ok(mut s) if s.held => s.show(mem),
+            Ok(_) => {}
+            // In use (a Lock or Blt on the stack): still held, sent at the next flush.
+            Err(_) => HELD.store(true, Relaxed),
+        }
+    }
+}
+
 /// Primary surface presents (Surface::present), for the tests.
 #[cfg(test)]
 pub(crate) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Primary frames sent to the host (Surface::show), for the tests.
+#[cfg(test)]
+pub(crate) static HOST_PRESENTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Offscreen surfaces' host texture uploads (Surface::update_texture), for the tests.
 #[cfg(test)]
@@ -1850,8 +1946,8 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
         initialized: true,
         generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         create_mode: match guid {
-            1 => CreateMode::EmulationOnly,
-            2 => CreateMode::HardwareOnly,
+            1 => CreateMode::HardwareOnly,
+            2 => CreateMode::EmulationOnly,
             _ => CreateMode::Default,
         },
         ..Default::default()
@@ -1951,6 +2047,7 @@ pub fn ddraw_release(this: u32) -> u32 {
         if dd.refs.iter().all(|&r| r == 0) {
             let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
             let restore = dd.restore_mode;
+            drop_exclusive(dd.generation);
             *slot = None;
             drop(slot);
             destroy_teardown(exclusive, restore);
@@ -1972,6 +2069,9 @@ pub fn ddraw_release(this: u32) -> u32 {
     let gone = dd.refs.iter().all(|&r| r == 0);
     let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
     let restore = dd.restore_mode;
+    if gone {
+        drop_exclusive(dd.generation);
+    }
     replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
     drop(replaced);
     if gone {
@@ -1992,9 +2092,38 @@ fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
         // wined3d_device_release_focus_window: the program's window procedure goes back.
         super::focus_window::release(window);
     }
-    if restore && user32::set_mode(None) {
+    // Wine: ddraw_destroy's RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is
+    // exclusive (exclusive_ddraw): that object's mode stays (ddraw1.c
+    // test_coop_level_mode_set_multi; issue 1567). This object is already out of the state.
+    if restore && !another_exclusive(0) && user32::set_mode(None) {
         DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// The `generation` of the DirectDraw object that holds exclusive mode, 0 for none (Wine:
+/// dlls/ddraw/ddraw.c exclusive_ddraw: the last object to ask for DDSCL_EXCLUSIVE; an earlier
+/// exclusive object keeps the flag in its cooperative level but is no longer the owner).
+static EXCLUSIVE_DDRAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether exclusive mode is held by an object other than the one `this` is an interface of
+/// (`this` 0: by any object). Wine: `exclusive_ddraw && exclusive_ddraw != ddraw`.
+pub fn another_exclusive(this: u32) -> bool {
+    let owner = EXCLUSIVE_DDRAW.load(Relaxed);
+    if owner == 0 {
+        return false;
+    }
+    if this == 0 {
+        return true;
+    }
+    state()
+        .get_ddraw(this)
+        .is_none_or(|dd| dd.generation != owner)
+}
+
+/// A destroyed object gives up exclusive mode (Wine: ddraw_destroy's
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) clears exclusive_ddraw if it was this object).
+fn drop_exclusive(generation: u64) {
+    let _ = EXCLUSIVE_DDRAW.compare_exchange(generation, 0, Relaxed, Relaxed);
 }
 
 /// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode

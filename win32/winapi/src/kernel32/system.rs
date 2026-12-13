@@ -8,12 +8,11 @@
 
 use runtime::Context;
 
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const ERROR_BAD_LENGTH: u32 = 24;
 
 /// VirtualQuery: inside a VirtualAlloc allocation, what was asked for (vprot.rs: its base and
 /// protection, the run of pages in the same state and protection, MEM_PRIVATE); anywhere else,
-/// a committed read/write/execute page of its own.
+/// a committed page of its own: an image section's protection, else read/write (`untracked`).
 /// MEMORY_BASIC_INFORMATION is 28 bytes in 32-bit code and 48 in 64-bit code.
 // Wine: dlls/kernelbase/memory.c VirtualQueryEx, ntdll/unix/virtual.c get_basic_memory_info
 #[win32_derive::dllexport]
@@ -29,14 +28,17 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
                 i.protect,
                 super::vprot::MEM_PRIVATE,
             ),
-            None => (
-                base,
-                PAGE_EXECUTE_READWRITE,
-                0x1000,
-                super::vprot::MEM_COMMIT,
-                PAGE_EXECUTE_READWRITE,
-                super::vprot::MEM_PRIVATE,
-            ),
+            None => {
+                let u = untracked(&ctx.memory, lpAddress);
+                (
+                    u.alloc_base,
+                    u.alloc_prot,
+                    u.size,
+                    super::vprot::MEM_COMMIT,
+                    u.protect,
+                    u.kind,
+                )
+            }
         };
     let (size, fields): (u32, &[(u32, u32)]) = if ctx.cpu.long_mode() {
         // BaseAddress, AllocationBase (u64), AllocationProtect, RegionSize (u64), State,
@@ -85,10 +87,213 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
     size
 }
 
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_READONLY: u32 = 0x02;
+const PAGE_READWRITE: u32 = 0x04;
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE: u32 = 0x10;
+const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+const MEM_IMAGE: u32 = 0x100_0000;
+const MEM_MAPPED: u32 = 0x4_0000;
+
+/// What VirtualQuery reports for committed memory VirtualAlloc didn't make (vprot.rs has no
+/// record of it).
+struct Untracked {
+    alloc_base: u32,
+    alloc_prot: u32,
+    size: u32,
+    protect: u32,
+    kind: u32,
+}
+
+/// Memory outside VirtualAlloc's allocations (issue 1456): in a module's image, its section's
+/// protection from the section header (a writable section is copy-on-write, as Windows maps an
+/// image; the headers read-only), MEM_IMAGE, allocated as PAGE_EXECUTE_WRITECOPY from the
+/// image base; anywhere else (heaps, stacks, the DLLs' own data) a read/write private page, as
+/// Windows' heaps are. It was read/write/execute everywhere, so COM vtables failed Wine's
+/// ddraw protection check.
+// Wine: ntdll/unix/virtual.c get_basic_memory_info and map_image_into_view (the section
+// protections: get_prot_flags of IMAGE_SCN_MEM_*; AllocationProtect PAGE_EXECUTE_WRITECOPY)
+fn untracked(mem: &runtime::Memory, addr: u32) -> Untracked {
+    let page = addr & !0xfff;
+    let u = untracked_mapped(mem, addr);
+    // VirtualProtect's protections over the mapping's: the region is the run of pages from
+    // this one with the same protection, within the section (Wine: get_basic_memory_info
+    // walks the view's per-page vprot).
+    let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+    if set.is_empty() {
+        return u;
+    }
+    let end = page.saturating_add(u.size);
+    note_copied(mem, &mut set, page, end);
+    let at = |p: u32| set.get(&p).copied().unwrap_or(u.protect);
+    let protect = at(page);
+    let mut next = page.saturating_add(0x1000);
+    while next < end && at(next) == protect {
+        next = next.saturating_add(0x1000);
+    }
+    Untracked {
+        size: next.saturating_sub(page),
+        protect,
+        ..u
+    }
+}
+
+/// The protections VirtualProtect set outside VirtualAlloc's memory, by page (Wine: set_vprot
+/// records them in the view; issue 1456).
+static PROTECT_SET: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Drops VirtualProtect's protections over [addr, addr+len): UnmapViewOfFile, whose view's
+/// protections end with it (issue 1515).
+pub(super) fn forget_protections(addr: u32, len: u32) {
+    let start = addr & !0xfff;
+    let end = addr.saturating_add(len);
+    let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|&p, _| p < start || p >= end);
+    let mut copy = COPY_ON_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    copy.retain(|&p, _| p < start || p >= end);
+}
+
+/// Pages VirtualProtect made PAGE_WRITECOPY or PAGE_EXECUTE_WRITECOPY outside VirtualAlloc's
+/// memory: Some(hash of the bytes then) until a write is seen, None once written. Windows
+/// gives a written copy-on-write page the process's own copy, reported PAGE_READWRITE or
+/// PAGE_EXECUTE_READWRITE from then on, also when made write-copy again. We don't trap the
+/// write; a page whose bytes changed counts as written (rewriting the same bytes doesn't).
+// Wine: dlls/kernel32/tests/virtual.c 4410-4458 (map_prot_written); Wine itself doesn't
+// emulate it there (todo_wine).
+static COPY_ON_WRITE: std::sync::Mutex<std::collections::BTreeMap<u32, Option<u64>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// PAGE_WRITECOPY as PAGE_READWRITE, PAGE_EXECUTE_WRITECOPY as PAGE_EXECUTE_READWRITE.
+fn written_protection(prot: u32) -> u32 {
+    match prot {
+        PAGE_WRITECOPY => PAGE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY => 0x40, // PAGE_EXECUTE_READWRITE
+        p => p,
+    }
+}
+
+fn page_hash(mem: &runtime::Memory, page: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::guest::bytes(mem, page, 0x1000).hash(&mut h);
+    h.finish()
+}
+
+/// The copy-on-write pages in [page, end) written since they were made so now hold their
+/// written protection in `set`.
+fn note_copied(
+    mem: &runtime::Memory,
+    set: &mut std::collections::BTreeMap<u32, u32>,
+    page: u32,
+    end: u32,
+) {
+    let mut copy = COPY_ON_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    for (&p, state) in copy.range_mut(page..end) {
+        if let Some(h) = *state
+            && h != page_hash(mem, p)
+        {
+            *state = None;
+            if let Some(prot) = set.get_mut(&p) {
+                *prot = written_protection(*prot);
+            }
+        }
+    }
+}
+
+/// `untracked` as mapped, before VirtualProtect.
+fn untracked_mapped(mem: &runtime::Memory, addr: u32) -> Untracked {
+    let page = addr & !0xfff;
+    if let Some((view, len, protect)) = super::vista::view_of(addr) {
+        // A file mapping's view: MEM_MAPPED, allocated with the protection its access asked
+        // for (issue 1515; Wine: get_basic_memory_info of a mapped view).
+        let end = view.wrapping_add(len).wrapping_add(0xfff) & !0xfff;
+        return Untracked {
+            alloc_base: view & !0xfff,
+            alloc_prot: protect,
+            size: end.saturating_sub(page).max(0x1000),
+            protect,
+            kind: MEM_MAPPED,
+        };
+    }
+    if let Some(m) = crate::program::module_of(addr)
+        && let Some((start, len, protect)) = image_section(mem, m.base, addr.wrapping_sub(m.base))
+    {
+        // The rest of the section from this page.
+        let end = m.base.wrapping_add(start).wrapping_add(len);
+        return Untracked {
+            alloc_base: m.base,
+            alloc_prot: PAGE_EXECUTE_WRITECOPY,
+            size: end.saturating_sub(page).max(0x1000),
+            protect,
+            kind: MEM_IMAGE,
+        };
+    }
+    Untracked {
+        alloc_base: page,
+        alloc_prot: PAGE_READWRITE,
+        size: 0x1000,
+        protect: PAGE_READWRITE,
+        kind: super::vprot::MEM_PRIVATE,
+    }
+}
+
+/// The part of the image at `base` that holds `rva`: (start RVA, page-rounded length,
+/// protection), from the PE headers in guest memory. The headers (before the first section)
+/// are read-only. None: no PE headers there.
+pub(super) fn image_section(mem: &runtime::Memory, base: u32, rva: u32) -> Option<(u32, u32, u32)> {
+    let rd32 = |off: u32| -> Option<u32> {
+        let b = crate::guest::bytes(mem, base.checked_add(off)?, 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    };
+    let rd16 = |off: u32| rd32(off).map(|v| v & 0xffff);
+    if rd16(0)? != 0x5a4d {
+        return None;
+    }
+    let nt = rd32(0x3c)?;
+    if rd32(nt)? != 0x4550 {
+        return None;
+    }
+    let count = rd16(nt.checked_add(6)?)?;
+    let table = nt
+        .checked_add(24)?
+        .checked_add(rd16(nt.checked_add(20)?)?)?;
+    let round = |n: u32| n.checked_add(0xfff).map_or(n, |r| r & !0xfff);
+    let mut first = u32::MAX;
+    for i in 0..count.min(96) {
+        let h = table.checked_add(i.wrapping_mul(40))?;
+        let at = |off: u32| rd32(h.wrapping_add(off));
+        let va = at(12)?;
+        let len = round(at(8)?.max(at(16)?));
+        first = first.min(va);
+        if rva.wrapping_sub(va) < len {
+            let ch = at(36)?;
+            let (x, r, w) = (
+                ch & 0x2000_0000 != 0,
+                ch & 0x4000_0000 != 0,
+                ch & 0x8000_0000 != 0,
+            );
+            let protect = match (x, w, r) {
+                (true, true, _) => PAGE_EXECUTE_WRITECOPY,
+                (true, false, true) => PAGE_EXECUTE_READ,
+                (true, false, false) => PAGE_EXECUTE,
+                (false, true, _) => PAGE_WRITECOPY,
+                (false, false, true) => PAGE_READONLY,
+                (false, false, false) => PAGE_NOACCESS,
+            };
+            return Some((va, len, protect));
+        }
+    }
+    (rva < first).then(|| (0, round(first.min(0x1000)), PAGE_READONLY))
+}
+
 /// VirtualProtect: the old protection must have somewhere to go (NULL or a bad pointer:
 /// ERROR_NOACCESS), the new one is one base protection (else ERROR_INVALID_PARAMETER). Inside
 /// a VirtualAlloc allocation the pages' protection is recorded (vprot.rs; a page not committed:
-/// ERROR_INVALID_ADDRESS) and the one before returned; elsewhere it was read/write/execute.
+/// ERROR_INVALID_ADDRESS) and the one before returned; elsewhere it is what VirtualQuery
+/// reports (`untracked`).
 // Wine: dlls/kernelbase/memory.c VirtualProtectEx; expected values virtual.c 3546-3556 and the
 // test_VirtualProtect table
 #[win32_derive::dllexport]
@@ -96,7 +301,7 @@ pub fn VirtualProtect(
     ctx: &mut Context,
     lpAddress: u32,
     dwSize: u32,
-    flNewProtect: u32,
+    mut flNewProtect: u32,
     lpflOldProtect: u32,
 ) -> bool {
     let old_ptr = crate::Ptr::<u32>::new(lpflOldProtect);
@@ -123,7 +328,62 @@ pub fn VirtualProtect(
             crate::kernel32::set_last_error(e);
             return false;
         }
-        None => PAGE_EXECUTE_READWRITE,
+        // Not VirtualAlloc's: what VirtualQuery reports there (issue 1456).
+        None => {
+            // A mapped view's pages take no protection needing access beyond the view's
+            // (issue 1515). Wine: dlls/ntdll/unix/virtual.c set_protection
+            // (STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER here).
+            // An image view's pages are copy-on-write: a writable protection is the write-copy
+            // one, within its PAGE_EXECUTE_WRITECOPY allocation whatever the view's access (Wine:
+            // get_vprot_flags' image case; kernel32 virtual test map_prot_no_write).
+            if super::vista::image_view(lpAddress) {
+                flNewProtect = match flNewProtect & 0xff {
+                    0x04 => flNewProtect & !0xff | 0x08, // PAGE_READWRITE -> PAGE_WRITECOPY
+                    0x40 => flNewProtect & !0xff | 0x80, // PAGE_EXECUTE_READWRITE -> _WRITECOPY
+                    _ => flNewProtect,
+                };
+            } else if let Some((_, _, view_prot)) = super::vista::view_of(lpAddress) {
+                let needed = page_access(flNewProtect);
+                if page_access(view_prot) & needed != needed {
+                    crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+                    return false;
+                }
+            }
+            let old = untracked(&ctx.memory, lpAddress).protect;
+            // Every page the range touches (Wine: VirtualProtectEx rounds it out to pages).
+            let first = lpAddress & !0xfff;
+            let end = lpAddress
+                .saturating_add(dwSize.max(1))
+                .saturating_add(0xfff)
+                & !0xfff;
+            let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+            note_copied(&ctx.memory, &mut set, first, end);
+            let mut copy = COPY_ON_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+            let write_copy = written_protection(flNewProtect) != flNewProtect;
+            let mut page = first;
+            while page < end {
+                // A page already written is the process's own copy (issue 1515).
+                let written = matches!(copy.get(&page), Some(None));
+                let prot = if written {
+                    written_protection(flNewProtect)
+                } else {
+                    flNewProtect
+                };
+                set.insert(page, prot);
+                if write_copy && !written {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "PAGE_WRITECOPY outside VirtualAlloc's memory: a page counts as written when its bytes' hash changes (a write of the same bytes stays PAGE_WRITECOPY; Windows: any write makes the copy)"
+                    );
+                    copy.insert(page, Some(page_hash(&ctx.memory, page)));
+                } else if !written {
+                    copy.remove(&page);
+                }
+                page = page.saturating_add(0x1000);
+            }
+            old
+        }
     };
     // (Checked valid above, or NULL on Win9x.)
     if !no_old {
@@ -131,6 +391,18 @@ pub fn VirtualProtect(
     }
     crate::interp::note_protection(lpAddress, dwSize, flNewProtect);
     true
+}
+
+/// A protection's access as read 1, write 2, execute 4. PAGE_WRITECOPY and PAGE_EXECUTE count as
+/// read, as Windows has them (Wine's kernel32 virtual test, page_prot_to_access).
+fn page_access(prot: u32) -> u32 {
+    match prot & 0xff {
+        0x02 | 0x08 => 1,            // PAGE_READONLY, PAGE_WRITECOPY
+        0x04 => 1 | 2,               // PAGE_READWRITE
+        0x10 | 0x20 | 0x80 => 1 | 4, // PAGE_EXECUTE, _READ, _WRITECOPY
+        0x40 => 1 | 2 | 4,           // PAGE_EXECUTE_READWRITE
+        _ => 0,                      // PAGE_NOACCESS
+    }
 }
 
 #[win32_derive::dllexport]
@@ -144,6 +416,7 @@ pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
 // Wine: dlls/kernelbase/sync.c SleepEx
 #[win32_derive::dllexport]
 pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     // Completion routines are queued when the I/O is issued (apc.rs), so an alertable sleep
     // finds them before sleeping, as it would once they completed on Windows; one queued by
     // another thread (QueueUserAPC) during the sleep ends it.

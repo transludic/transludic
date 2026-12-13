@@ -484,6 +484,20 @@ fn volume_guid_name(letter: u8) -> String {
     )
 }
 
+/// The drive root ("C:\\") whose volume GUID path (volume_name_for_mount_point's) `name` is, if
+/// "\\?\Volume{...}\" as the volume's device (kernel32 tests volume.c 568-575: the
+/// "\\?\\Volume{...}\\" as the volume's device (kernel32 tests volume.c 568-575: the
+/// GetVolumeNameForVolumeMountPointA name of the Windows drive gives its information).
+fn drive_of_volume_name(name: &str) -> Option<String> {
+    let hex = name
+        .strip_prefix("\\\\?\\Volume{6a1c3f40-9b1e-11ef-8000-0000000000")?
+        .strip_suffix("}\\")?;
+    let letter = u8::from_str_radix(hex, 16).ok()?;
+    let root = format!("{}:\\", char::from(letter));
+    let canonical = volume_name_for_mount_point(&root, 50).ok()?;
+    canonical.eq_ignore_ascii_case(name).then_some(root)
+}
+
 /// GetLogicalDrives without a Context: C: and the CD-ROM's letter (file::cdrom).
 fn logical_drives_mask() -> u32 {
     let cd = super::file::cdrom().map_or(0, |cd| {
@@ -609,6 +623,8 @@ pub fn GetVolumeInformationA(
     nFileSystemNameSize: u32,
 ) -> bool {
     let root = (lpRootPathName != 0).then(|| ctx.memory.read_str(lpRootPathName));
+    // A volume GUID path (GetVolumeNameForVolumeMountPoint's) names its drive's root.
+    let root = root.map(|r| drive_of_volume_name(&r).unwrap_or(r));
     if let Some(err) = volume_root_error(root.as_deref()) {
         set_last_error(err);
         return false;
@@ -894,12 +910,6 @@ pub fn MulDiv(_ctx: &mut Context, nNumber: i32, nNumerator: i32, nDenominator: i
     let q = (p.abs() + d.abs() / 2) / d.abs();
     let q = if (p < 0) != (d < 0) { -q } else { q };
     i32::try_from(q).unwrap_or(-1)
-}
-
-#[win32_derive::dllexport]
-pub fn GlobalAddAtomW(_ctx: &mut Context, _lpString: u32) -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0xc000);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 // provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)

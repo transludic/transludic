@@ -90,6 +90,11 @@ fn caps(ctx: &mut Context, dd: u32) -> (u32, u32, u32, u32) {
     )
 }
 
+/// include/ddraw.h: DDCREATE_HARDWAREONLY is (GUID *)1, DDCREATE_EMULATIONONLY (GUID *)2
+/// (Wine: dlls/ddraw/main.c DDRAW_Create). Issue 1574: they were swapped.
+const DDCREATE_HARDWAREONLY: u32 = 1;
+const DDCREATE_EMULATIONONLY: u32 = 2;
+
 fn create(ctx: &mut Context, guid: u32) -> u32 {
     assert_eq!(DirectDrawCreate(ctx, guid, OUT, 0), DD::OK);
     let dd = rd(ctx, OUT);
@@ -156,7 +161,7 @@ fn hardware_only_object_has_no_hel_caps() {
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
-            assert_eq!(DirectDrawCreate(ctx, 2, OUT, 0), DD::OK);
+            assert_eq!(DirectDrawCreate(ctx, DDCREATE_HARDWAREONLY, OUT, 0), DD::OK);
             let dd = rd(ctx, OUT);
             let (hal, hel, _, _) = caps(ctx, dd);
             assert_eq!(!hal & CAPS_ALWAYS, 0, "HAL {hal:#x}");
@@ -174,7 +179,7 @@ fn emulation_only_object_caps_and_zbuffers() {
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
-            let dd = create(ctx, 1);
+            let dd = create(ctx, DDCREATE_EMULATIONONLY);
             let (hal, hel, _, _) = caps(ctx, dd);
             assert_eq!(hal & !(0x4000_0000 | 0x20_0000), 0, "HAL {hal:#x}");
             assert_eq!(hel, CAPS_HEL);

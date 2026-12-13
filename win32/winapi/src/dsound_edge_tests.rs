@@ -31,6 +31,7 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
         orig_rate: 22050,
         locks: Vec::new(),
         placed: false,
+        ending: None,
         raw_format: Vec::new(),
         primary: false,
         notifies: Vec::new(),
@@ -161,9 +162,13 @@ fn lock_tiny_buffers_past_the_end() {
                                 assert_eq!(hr, DSERR_INVALIDPARAM, "{what}");
                                 assert_eq!((a1, n1, a2, n2), (0, 0, 0, 0), "{what}");
                             }
-                            if plain && offset < size && bytes <= size {
+                            // Windows (tests/dsound.c:1912): zero bytes is DSERR_INVALIDPARAM.
+                            if plain && offset < size && bytes == 0 {
+                                assert_eq!(hr, DSERR_INVALIDPARAM, "{what}");
+                                assert_eq!((a1, n1, a2, n2), (0, 0, 0, 0), "{what}");
+                            }
+                            if plain && offset < size && bytes <= size && bytes != 0 {
                                 assert_eq!(hr, DS_OK, "{what}");
-                                // The first region is at the cursor even when empty.
                                 assert_eq!(a1, DATA + offset, "{what}");
                                 assert_eq!(a2 != 0, n2 != 0, "{what}");
                             }

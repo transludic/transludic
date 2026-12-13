@@ -1684,6 +1684,10 @@ impl<'a> CodeGen<'a> {
             _ => return None,
         };
         let last = body.last()?;
+        // A compare the program may rewrite (smc.rs) isn't the one to regenerate.
+        if super::smc::in_site(last.iced.ip32()) {
+            return None;
+        }
         let cmp = &last.iced;
         // A cmp that became a translation gap has no operands to compare (issue 881).
         if cmp.mnemonic() != Mnemonic::Cmp || self.last_gap == Some(last.ip.to_addr()) {
@@ -1881,7 +1885,31 @@ impl<'a> CodeGen<'a> {
                 None => {}
             }
         }
-        for instr in body {
+        let mut skip = 0;
+        for (k, instr) in body.iter().enumerate() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            // Instructions the program rewrites (smc.rs). The interpreter's exit is appended
+            // as is: localize would rewrite its spill to ctx.
+            match self.smc_emit(body, k) {
+                super::smc::SiteEmit::None => {}
+                super::smc::SiteEmit::Check(site) => {
+                    let what = Self::smc_what(site);
+                    // Resume at this instruction (a jump may enter a site in its middle).
+                    let exit = format!("{};", self.gap_exit(mode, instr.iced.ip32(), &what));
+                    self.gen_smc_check(site, instr.iced.ip32(), &exit, "mem");
+                }
+                super::smc::SiteEmit::Full(site, n) => {
+                    let what = Self::smc_what(site);
+                    let exit = format!("{};", self.gap_exit(mode, site.start, &what));
+                    let mut emit = |cg: &mut Self, i: &Instr| cg.gen_func_instr(i, mode);
+                    self.gen_smc_site(site, &body[k..k + n], &mut emit, &exit, "mem");
+                    skip = n - 1;
+                    continue;
+                }
+            }
             self.gen_func_instr(instr, mode);
         }
         if !is_terminator {

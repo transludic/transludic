@@ -174,7 +174,10 @@ export class ProgramFiles {
   private have = new Set<string>();
   /** The browser can write OPFS files here (WebKitGTK's workers can't: no createWritable or
    * createSyncAccessHandle), so downloads are stored, not kept in memory. */
-  private canStore = "createWritable" in FileSystemFileHandle.prototype || "createSyncAccessHandle" in FileSystemFileHandle.prototype;
+  private canStore = typeof FileSystemFileHandle !== "undefined" &&
+    ("createWritable" in FileSystemFileHandle.prototype || "createSyncAccessHandle" in FileSystemFileHandle.prototype);
+  /** Why the browser gave no storage, where it gave none (open): the files are in memory. */
+  ephemeral: string | undefined;
   /** Per file read in parts: where its recent reads ended, the most recently read last. */
   private readers = new Map<string, Reader[]>();
   /** Chunks to fetch ahead, in order, and how many fetches of them are under way. */
@@ -257,14 +260,25 @@ export class ProgramFiles {
    * files ([path, size, hash, URL]) from elsewhere. `reset` deletes what it wrote and the
    * downloads. Problems are reported through `log`. */
   static async open(name: string, index: string, base: string, reset: boolean, log: (text: string) => void, extra: [string, number, string, string][] = []) {
-    const root = await navigator.storage.getDirectory();
-    if (reset) {
-      // Fails while another tab of the program has its files open.
-      await root.removeEntry(name, { recursive: true }).catch((e) => {
-        if (e?.name !== "NotFoundError") log(`Couldn't delete the saved files and downloads (${e}): close other tabs running the game.\n`);
-      });
+    // Without OPFS (Safari's and WebKit's private browsing: getDirectory fails with UnknownError,
+    // issue 1598) the program's files live in memory for this session: what it writes is kept
+    // until the page closes, downloads in the bounded memory cache, and there's no fill.
+    let dir: Dir;
+    let ephemeral: string | undefined;
+    try {
+      const root = await navigator.storage.getDirectory();
+      if (reset) {
+        // Fails while another tab of the program has its files open.
+        await root.removeEntry(name, { recursive: true }).catch((e) => {
+          if (e?.name !== "NotFoundError") log(`Couldn't delete the saved files and downloads (${e}): close other tabs running the game.\n`);
+        });
+      }
+      dir = await root.getDirectoryHandle(name, { create: true });
+    } catch (e) {
+      ephemeral = String(e);
+      log(`This browser gives the page no storage (${ephemeral}; private browsing?): saves last only until the page closes.\n`);
+      dir = new MemDir() as unknown as Dir;
     }
-    const dir = await root.getDirectoryHandle(name, { create: true });
     // The index is what says a file changed: never an old copy of it.
     // A row's optional fourth element: where the file is, relative to the program's files (a file
     // the site keeps once for every program, e.g. ../shared/fonts/<hash>/tahoma.ttf, which the
@@ -290,8 +304,10 @@ export class ProgramFiles {
       await dir.getDirectoryHandle("cache", { create: true }),
       log,
     );
-    const proto = FileSystemFileHandle.prototype;
-    if (!("createWritable" in proto) && !("createSyncAccessHandle" in proto)) log("This browser can't save files: saves won't be kept.\n");
+    if (ephemeral !== undefined) {
+      files.canStore = false;
+      files.ephemeral = ephemeral;
+    } else if (!files.canStore) log("This browser can't save files: saves won't be kept.\n");
     await files.migrate(dir);
     await files.prune();
     for (const [path, size] of await listFiles(files.files)) files.written.set(path, size);
@@ -523,6 +539,7 @@ export class ProgramFiles {
    * now and then. */
   async downloadAll(progress: (have: number, total: number) => void): Promise<{ have: number; total: number; failed: string[] }> {
     // (WebKitGTK: neither, so nothing downloaded could be kept.)
+    if (this.ephemeral !== undefined) throw new Error("this browser gives the page no storage (private browsing?): open it in a normal window to play offline");
     if (!this.canStore) throw new Error("this browser can't store files (no createWritable or createSyncAccessHandle)");
     this.fill.started = true;
     this.stats.fill.started = true;
@@ -1522,6 +1539,65 @@ async function parent(dir: Dir, path: string, create: boolean): Promise<[Dir, st
   const parts = path.split("/").filter(Boolean);
   for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create });
   return [dir, parts[parts.length - 1]!];
+}
+
+/** A file of MemDir: its bytes; written whole through createWritable (store). */
+class MemFile {
+  readonly kind = "file";
+  data = new Uint8Array(0);
+  constructor(readonly name: string) {}
+  async getFile(): Promise<File> {
+    return new File([this.data as BlobPart], this.name);
+  }
+  async createWritable() {
+    const parts: Uint8Array[] = [];
+    return {
+      write: async (d: BufferSource | string) => {
+        parts.push(typeof d === "string" ? new TextEncoder().encode(d) : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice() : new Uint8Array(d).slice());
+      },
+      close: async () => {
+        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+        let at = 0;
+        for (const p of parts) out.set(p, (at += p.length) - p.length);
+        this.data = out;
+      },
+      abort: async () => {},
+    };
+  }
+}
+
+/** A directory in memory, with the part of FileSystemDirectoryHandle this file uses: where the
+ * browser gives no OPFS (open). */
+class MemDir {
+  readonly kind = "directory";
+  private items = new Map<string, MemDir | MemFile>();
+  constructor(readonly name = "") {}
+  private get(name: string, kind: "file" | "directory", create: boolean | undefined) {
+    let h = this.items.get(name);
+    if (!h) {
+      if (!create) throw new DOMException(`${name} not found`, "NotFoundError");
+      this.items.set(name, (h = kind === "file" ? new MemFile(name) : new MemDir(name)));
+    } else if (h.kind !== kind) throw new DOMException(`${name} is not a ${kind}`, "TypeMismatchError");
+    return h;
+  }
+  async getDirectoryHandle(name: string, o: { create?: boolean } = {}) {
+    return this.get(name, "directory", o.create);
+  }
+  async getFileHandle(name: string, o: { create?: boolean } = {}) {
+    return this.get(name, "file", o.create);
+  }
+  async removeEntry(name: string, o: { recursive?: boolean } = {}) {
+    const h = this.items.get(name);
+    if (!h) throw new DOMException(`${name} not found`, "NotFoundError");
+    if (h instanceof MemDir && h.items.size && !o.recursive) throw new DOMException(`${name} is not empty`, "InvalidModificationError");
+    this.items.delete(name);
+  }
+  async *entries(): AsyncIterable<[string, MemDir | MemFile]> {
+    for (const e of [...this.items]) yield e;
+  }
+  async *keys(): AsyncIterable<string> {
+    for (const k of [...this.items.keys()]) yield k;
+  }
 }
 
 function entries(dir: Dir): AsyncIterable<[string, FileSystemHandle]> {

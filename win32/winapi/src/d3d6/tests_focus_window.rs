@@ -164,3 +164,82 @@ fn activate_app_only_after_deactivation_and_restores_the_window() {
         },
     );
 }
+
+/// Wine's ddraw1.c test_coop_level_mode_set_multi on d3d6 (issues 1566 and 1567): a
+/// DirectDrawCreate while the object is alive makes another object; the Release that destroys
+/// an object which set a mode puts the registry's mode back (ddraw_destroy ->
+/// RestoreDisplayMode), unless another object holds exclusive mode (DDERR_NOEXCLUSIVEMODE: the
+/// exclusive object's mode stays). The registry mode isn't 640x480, so a mode left over from
+/// the second object shows.
+#[test]
+fn mode_restore_with_two_objects_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::mode_restore_with_two_objects_as_wine"),
+        || {
+            let (mut ctx, w, dd1) = setup();
+            let ctx = &mut ctx;
+            // The vtable of a further DirectDrawCreate's object (no export layout here).
+            unsafe { IDirectDraw::VTABLE = 0x8100 };
+            let (rw, rh, _) = crate::user32::registry_mode();
+            let reg = (rw, rh);
+            assert_ne!(reg, (640, 480));
+            let screen = |ctx: &mut runtime::Context| {
+                (
+                    crate::user32::GetSystemMetrics(ctx, 0) as u32,
+                    crate::user32::GetSystemMetrics(ctx, 1) as u32,
+                )
+            };
+            let create = |ctx: &mut runtime::Context| {
+                assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD_OK);
+                ctx.memory.read::<u32>(OUT)
+            };
+            let mode = |ctx: &mut runtime::Context, dd: u32, w: u32, h: u32| {
+                assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, w, h, 32), DD_OK);
+            };
+
+            // ddraw1.c:3984-4012: the second object's Release restores the registry mode.
+            let a = create(ctx);
+            assert_eq!(a, dd1);
+            mode(ctx, a, 800, 600);
+            let b = create(ctx);
+            assert_ne!(b, a);
+            mode(ctx, b, 640, 480);
+            assert_eq!(screen(ctx), (640, 480));
+            assert_eq!(IDirectDraw::Release(ctx, b), 0);
+            assert_eq!(screen(ctx), reg); // ddraw1.c:4005
+            assert_eq!(IDirectDraw::Release(ctx, a), 0);
+            assert_eq!(screen(ctx), reg);
+
+            // ddraw1.c:4014-4044: regardless of release ordering.
+            let a = create(ctx);
+            mode(ctx, a, 800, 600);
+            let b = create(ctx);
+            mode(ctx, b, 640, 480);
+            assert_eq!(IDirectDraw::Release(ctx, a), 0);
+            assert_eq!(screen(ctx), reg); // ddraw1.c:4036
+            assert_eq!(IDirectDraw::Release(ctx, b), 0);
+            assert_eq!(screen(ctx), reg);
+
+            // ddraw1.c:4080-4103: while the second object is exclusive, the first's Release
+            // leaves its mode; the second's Release restores.
+            let a = create(ctx);
+            mode(ctx, a, 800, 600);
+            let b = create(ctx);
+            mode(ctx, b, 640, 480);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, b, w.to_raw(), EXCLUSIVE_FULLSCREEN),
+                DD_OK
+            );
+            // ddraw1.c:4120: exclusive mode blocks mode setting on the other object.
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, a, 800, 600, 32),
+                DDERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(screen(ctx), (640, 480));
+            assert_eq!(IDirectDraw::Release(ctx, a), 0);
+            assert_eq!(screen(ctx), (640, 480)); // ddraw1.c:4095
+            assert_eq!(IDirectDraw::Release(ctx, b), 0);
+            assert_eq!(screen(ctx), reg); // ddraw1.c:4103
+        },
+    );
+}
