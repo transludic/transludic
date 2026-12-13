@@ -1496,6 +1496,28 @@ impl Surface {
             return;
         };
         let (width, height) = (self.width, self.height);
+        // A windowed (DDSCL_NORMAL) primary: the canvas shows the host client area's part of
+        // the screen, from its screen origin (user32 canvas_origin).
+        let origin = {
+            let w = window.borrow();
+            crate::user32::canvas_origin_of(w.hwnd.to_raw(), w.mode_canvas)
+        };
+        let frame = match (usize::try_from(origin.0), usize::try_from(origin.1)) {
+            (Ok(ox), Ok(oy)) if (ox, oy) != (0, 0) => {
+                let (w, h) = (width as usize, height as usize);
+                match frame {
+                    Frame::Indexed(p, c) => Frame::Indexed(
+                        super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
+                        c,
+                    ),
+                    Frame::Rgba(p) => Frame::Rgba(
+                        super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
+                            .into(),
+                    ),
+                }
+            }
+            _ => frame,
+        };
         let mut window = window.borrow_mut();
         let screen = self
             .screen

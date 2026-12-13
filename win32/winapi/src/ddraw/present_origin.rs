@@ -5,8 +5,7 @@
 //! part of the screen).
 
 /// `pixels` (`height` rows of `row` bytes, `bpp` bytes a pixel) moved so the pixel at (ox, oy)
-/// is at (0,0), the same size, the rows and columns past the edge 0. (Red: unchanged.)
-#[cfg_attr(not(test), allow(dead_code))] // (red: not used yet)
+/// is at (0,0), the same size, the rows and columns past the edge 0.
 pub(super) fn from_origin(
     pixels: &[u8],
     row: usize,
@@ -15,6 +14,20 @@ pub(super) fn from_origin(
     ox: usize,
     oy: usize,
 ) -> Vec<u8> {
-    let _ = (row, height, bpp, ox, oy);
-    pixels.to_vec()
+    let mut out = vec![0u8; row.saturating_mul(height)];
+    let skip = ox.saturating_mul(bpp).min(row);
+    let keep = row - skip; // (skip <= row)
+    for (y, dst) in out.chunks_mut(row.max(1)).enumerate() {
+        let Some(src_y) = y.checked_add(oy).filter(|&v| v < height) else {
+            break;
+        };
+        let start = src_y.saturating_mul(row).saturating_add(skip);
+        if let (Some(src), Some(d)) = (
+            pixels.get(start..start.saturating_add(keep)),
+            dst.get_mut(..keep),
+        ) {
+            d.copy_from_slice(src);
+        }
+    }
+    out
 }
