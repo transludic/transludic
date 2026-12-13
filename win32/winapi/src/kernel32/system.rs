@@ -121,11 +121,12 @@ fn untracked(mem: &runtime::Memory, addr: u32) -> Untracked {
     // VirtualProtect's protections over the mapping's: the region is the run of pages from
     // this one with the same protection, within the section (Wine: get_basic_memory_info
     // walks the view's per-page vprot).
-    let set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
     if set.is_empty() {
         return u;
     }
     let end = page.saturating_add(u.size);
+    note_copied(mem, &mut set, page, end);
     let at = |p: u32| set.get(&p).copied().unwrap_or(u.protect);
     let protect = at(page);
     let mut next = page.saturating_add(0x1000);
@@ -151,6 +152,55 @@ pub(super) fn forget_protections(addr: u32, len: u32) {
     let end = addr.saturating_add(len);
     let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
     set.retain(|&p, _| p < start || p >= end);
+    let mut copy = COPY_ON_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    copy.retain(|&p, _| p < start || p >= end);
+}
+
+/// Pages VirtualProtect made PAGE_WRITECOPY or PAGE_EXECUTE_WRITECOPY outside VirtualAlloc's
+/// memory: Some(hash of the bytes then) until a write is seen, None once written. Windows
+/// gives a written copy-on-write page the process's own copy, reported PAGE_READWRITE or
+/// PAGE_EXECUTE_READWRITE from then on, also when made write-copy again. We don't trap the
+/// write; a page whose bytes changed counts as written (rewriting the same bytes doesn't).
+// Wine: dlls/kernel32/tests/virtual.c 4410-4458 (map_prot_written); Wine itself doesn't
+// emulate it there (todo_wine).
+static COPY_ON_WRITE: std::sync::Mutex<std::collections::BTreeMap<u32, Option<u64>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// PAGE_WRITECOPY as PAGE_READWRITE, PAGE_EXECUTE_WRITECOPY as PAGE_EXECUTE_READWRITE.
+fn written_protection(prot: u32) -> u32 {
+    match prot {
+        PAGE_WRITECOPY => PAGE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY => 0x40, // PAGE_EXECUTE_READWRITE
+        p => p,
+    }
+}
+
+fn page_hash(mem: &runtime::Memory, page: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::guest::bytes(mem, page, 0x1000).hash(&mut h);
+    h.finish()
+}
+
+/// The copy-on-write pages in [page, end) written since they were made so now hold their
+/// written protection in `set`.
+fn note_copied(
+    mem: &runtime::Memory,
+    set: &mut std::collections::BTreeMap<u32, u32>,
+    page: u32,
+    end: u32,
+) {
+    let mut copy = COPY_ON_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    for (&p, state) in copy.range_mut(page..end) {
+        if let Some(h) = *state
+            && h != page_hash(mem, p)
+        {
+            *state = None;
+            if let Some(prot) = set.get_mut(&p) {
+                *prot = written_protection(*prot);
+            }
+        }
+    }
 }
 
 /// `untracked` as mapped, before VirtualProtect.
@@ -298,9 +348,24 @@ pub fn VirtualProtect(
                 .saturating_add(0xfff)
                 & !0xfff;
             let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+            note_copied(&ctx.memory, &mut set, first, end);
+            let mut copy = COPY_ON_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+            let write_copy = written_protection(flNewProtect) != flNewProtect;
             let mut page = first;
             while page < end {
-                set.insert(page, flNewProtect);
+                // A page already written is the process's own copy (issue 1515).
+                let written = matches!(copy.get(&page), Some(None));
+                let prot = if written {
+                    written_protection(flNewProtect)
+                } else {
+                    flNewProtect
+                };
+                set.insert(page, prot);
+                if write_copy && !written {
+                    copy.insert(page, Some(page_hash(&ctx.memory, page)));
+                } else if !written {
+                    copy.remove(&page);
+                }
                 page = page.saturating_add(0x1000);
             }
             old
