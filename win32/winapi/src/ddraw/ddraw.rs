@@ -373,7 +373,7 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
                 let mut dropped = 0u32;
                 for (r, n) in surface.iface_refs.0.iter_mut().zip(extra.0) {
                     let n = n.min(*r);
-                    *r -= n;
+                    *r = r.saturating_sub(n);
                     dropped = dropped.saturating_add(n);
                 }
                 surface.refs = surface.refs.saturating_sub(dropped);
