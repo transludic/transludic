@@ -394,7 +394,12 @@ pub fn LCMapStringEx(
 
 // --- modules ---------------------------------------------------------------------------------
 
-/// LoadLibraryW; the flags (LOAD_LIBRARY_AS_DATAFILE, the search-path ones) aren't honoured.
+/// LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE.
+const LOAD_LIBRARY_AS_DATAFILE_ANY: u32 = 0x2 | 0x40 | 0x20;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// LoadLibraryW; a data-file load of a path that doesn't exist fails (image_file::
+/// datafile_missing); otherwise the flags (LOAD_LIBRARY_AS_DATAFILE, the search-path ones) aren't honoured.
 // Wine: dlls/kernelbase/loader.c LoadLibraryExW
 #[win32_derive::dllexport]
 pub fn LoadLibraryExW(
@@ -403,6 +408,13 @@ pub fn LoadLibraryExW(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY != 0 && lpLibFileName.addr != 0 {
+        let name = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
+        if kernel32::image_file::datafile_missing(&name) {
+            kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+            return 0;
+        }
+    }
     if dwFlags != 0 {
         crate::faked::faked!(
             "kernel32",
@@ -421,6 +433,13 @@ pub fn LoadLibraryExA(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY != 0 && lpLibFileName.addr != 0 {
+        let name = ctx.memory.read_str(lpLibFileName.addr);
+        if kernel32::image_file::datafile_missing(&name) {
+            kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+            return 0;
+        }
+    }
     if dwFlags != 0 {
         crate::faked::faked!(
             "kernel32",
