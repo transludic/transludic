@@ -1,4 +1,5 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+use std::sync::atomic::Ordering::Relaxed;
 use std::{cell::RefCell, rc::Rc};
 
 use runtime::*;
@@ -126,6 +127,13 @@ pub struct DirectDraw {
 impl DirectDraw {
     pub fn set_cooperative_level(&mut self, _hwnd: HWND, flags: u32) {
         self.cooperative_level = flags;
+        // Wine: ddraw_set_cooperative_level: exclusive_ddraw is the object that last asked for
+        // DDSCL_EXCLUSIVE, cleared when that object leaves it.
+        if flags & 0x10 != 0 {
+            EXCLUSIVE_DDRAW.store(self.generation, Relaxed);
+        } else {
+            let _ = EXCLUSIVE_DDRAW.compare_exchange(self.generation, 0, Relaxed, Relaxed);
+        }
         // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
         // read the video memory), there is none to keep: the display stays the desktop's.
         self.window = user32::state().window.borrow().clone();
@@ -1844,6 +1852,7 @@ pub fn ddraw_release(this: u32) -> u32 {
         if dd.refs.iter().all(|&r| r == 0) {
             let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
             let restore = dd.restore_mode;
+            drop_exclusive(dd.generation);
             *slot = None;
             drop(slot);
             destroy_teardown(exclusive, restore);
@@ -1865,6 +1874,9 @@ pub fn ddraw_release(this: u32) -> u32 {
     let gone = dd.refs.iter().all(|&r| r == 0);
     let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
     let restore = dd.restore_mode;
+    if gone {
+        drop_exclusive(dd.generation);
+    }
     replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
     drop(replaced);
     if gone {
@@ -1893,15 +1905,30 @@ fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
     }
 }
 
-/// Whether a live DirectDraw object (the current one or a replaced one) other than the one
-/// `this` is an interface of holds DDSCL_EXCLUSIVE (Wine: dlls/ddraw/ddraw.c exclusive_ddraw).
+/// The `generation` of the DirectDraw object that holds exclusive mode, 0 for none (Wine:
+/// dlls/ddraw/ddraw.c exclusive_ddraw: the last object to ask for DDSCL_EXCLUSIVE; an earlier
+/// exclusive object keeps the flag in its cooperative level but is no longer the owner).
+static EXCLUSIVE_DDRAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether exclusive mode is held by an object other than the one `this` is an interface of
+/// (`this` 0: by any object). Wine: `exclusive_ddraw && exclusive_ddraw != ddraw`.
 pub fn another_exclusive(this: u32) -> bool {
-    // `this` 0: any exclusive object (an object's unmade interfaces are 0 in `ifaces`).
-    let other = |dd: &DirectDraw| {
-        dd.cooperative_level & 0x10 != 0 && (this == 0 || !dd.ifaces.contains(&this)) // DDSCL_EXCLUSIVE
-    };
-    let st = state();
-    st.ddraw.borrow().as_ref().is_some_and(other) || st.replaced.borrow().iter().any(other)
+    let owner = EXCLUSIVE_DDRAW.load(Relaxed);
+    if owner == 0 {
+        return false;
+    }
+    if this == 0 {
+        return true;
+    }
+    state()
+        .get_ddraw(this)
+        .is_none_or(|dd| dd.generation != owner)
+}
+
+/// A destroyed object gives up exclusive mode (Wine: ddraw_destroy's
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) clears exclusive_ddraw if it was this object).
+fn drop_exclusive(generation: u64) {
+    let _ = EXCLUSIVE_DDRAW.compare_exchange(generation, 0, Relaxed, Relaxed);
 }
 
 /// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode
