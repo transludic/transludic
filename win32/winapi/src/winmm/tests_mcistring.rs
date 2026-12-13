@@ -8,6 +8,7 @@ use super::*;
 
 const MCIERR_BASE: u32 = 256;
 const MCIERR_UNRECOGNIZED_COMMAND: u32 = MCIERR_BASE + 5;
+const MCIERR_INVALID_DEVICE_NAME: u32 = MCIERR_BASE + 7;
 const MCIERR_CANNOT_LOAD_DRIVER: u32 = MCIERR_BASE + 10;
 const MCIERR_MISSING_COMMAND_STRING: u32 = MCIERR_BASE + 11;
 const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
@@ -74,4 +75,14 @@ fn all_takes_core_verbs_only() {
     assert_eq!(send(ctx, "open all"), MCIERR_CANNOT_USE_ALL);
     assert_eq!(send(ctx, "cue all"), MCIERR_UNRECOGNIZED_COMMAND);
     assert_eq!(send(ctx, "close all"), 0);
+    assert_eq!(ctx.memory.read::<u8>(BUF), 0);
+}
+
+#[test]
+fn a_name_that_isnt_an_installed_type_is_invalid() {
+    let mut ctx = crate::test_util::context();
+    let ctx = &mut ctx;
+    // mci.c: "play x" MCIERR_INVALID_DEVICE_NAME; "open notify" the same on native (todo_wine).
+    assert_eq!(send(ctx, "play x"), MCIERR_INVALID_DEVICE_NAME);
+    assert_eq!(send(ctx, "open notify"), MCIERR_INVALID_DEVICE_NAME);
 }

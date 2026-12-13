@@ -203,6 +203,8 @@ pub fn mciSendCommandA(
 /// - an empty string: MCIERR_MISSING_COMMAND_STRING; a known verb without a device:
 ///   MCIERR_MISSING_DEVICE_NAME; an unknown verb: MCIERR_UNRECOGNIZED_COMMAND (faked: no
 ///   driver command tables are parsed);
+/// - a device name that isn't an installed type (MCI_INSTALLED_TYPES) or a file name:
+///   MCIERR_INVALID_DEVICE_NAME;
 /// - `open <device>`: MCI_OPEN by type name, or by element for a file name (a '.', '\\' or
 ///   ':' in it), so MCIERR_CANNOT_LOAD_DRIVER (CD audio included) or MCIERR_EXTENSION_NOT_FOUND;
 /// - `close all`: 0 (nothing open); another core verb to `all`: MCIERR_CANNOT_USE_ALL, a
@@ -211,7 +213,7 @@ pub fn mciSendCommandA(
 /// - any other verb to a device: the device is auto-opened first, which with `notify` is
 ///   MCIERR_NOTIFY_ON_AUTO_OPEN (native, before the open is tried), and otherwise fails as
 ///   `open <device>` does (CD audio: the "set cdaudio audio all on|off" of Abe's Oddysee).
-/// On an error, a non-NULL return buffer of non-zero length holds "" (Windows writes no text).
+/// A non-NULL return buffer of non-zero length holds "" (no command here returns text).
 // provenance: wine-informed dlls/winmm/tests/mci.c and mcicda.c expectations (LGPL-2.1-or-later):
 // "" MCIERR_MISSING_COMMAND_STRING and "open" MCIERR_MISSING_DEVICE_NAME with the buffer
 // emptied (mci.c test_mciParser); "open cdaudio ..." without a drive MCIERR_CANNOT_LOAD_DRIVER
@@ -230,7 +232,8 @@ pub fn mciSendStringA(
 ) -> u32 {
     let _ = hwndCallback;
     let err = mci_string(ctx, lpstrCommand);
-    if err != 0 && lpstrReturnString != 0 && uReturnLength != 0 {
+    // No command here returns text: the buffer holds "" on success too, as on Windows.
+    if lpstrReturnString != 0 && uReturnLength != 0 {
         if !crate::guest::write_bytes(&mut ctx.memory, lpstrReturnString, &[0]) {
             crate::guest::bad_pointer("mciSendStringA lpstrReturnString", lpstrReturnString);
         }
@@ -278,6 +281,17 @@ const MCI_VERBS: &[(&str, u32)] = &[
     ("update", 0x854),
     ("resume", 0x855),
     ("delete", 0x856),
+];
+
+/// The installed MCI device types (Windows' system.ini [mci], Wine's loader/wine.inf [MCI]).
+const MCI_INSTALLED_TYPES: &[&str] = &[
+    "avivideo",
+    "cdaudio",
+    "sequencer",
+    "waveaudio",
+    "mpegvideo",
+    "mpegvideo2",
+    "vcr",
 ];
 
 /// The words of a command string: blank-separated, a "quoted" word whole without its quotes.
@@ -363,8 +377,16 @@ fn mci_string(ctx: &mut Context, command: u32) -> u32 {
         return mciSendCommandA(ctx, MCI_ALL_DEVICE_ID, msg, 0, 0);
     }
     let is_file = device.iter().any(|&c| c == b'.' || c == b'\\' || c == b':');
+    // A device name (not a file) must be an installed MCI type (Windows' system.ini [mci], Wine's
+    // wine.inf [MCI]); any other is MCIERR_INVALID_DEVICE_NAME (mci.c "play x", "open notify").
+    let installed = is_file
+        || MCI_INSTALLED_TYPES
+            .iter()
+            .any(|t| device.eq_ignore_ascii_case(t.as_bytes()));
     let open = || {
-        if is_file {
+        if !installed {
+            MCIERR_INVALID_DEVICE_NAME
+        } else if is_file {
             let typed = if has(b"type") { MCI_OPEN_TYPE } else { 0 };
             mci_open_fields(MCI_OPEN_ELEMENT | typed, 1, 1, 0)
         } else {
@@ -382,6 +404,9 @@ fn mci_string(ctx: &mut Context, command: u32) -> u32 {
         return MCIERR_INVALID_DEVICE_NAME;
     }
     // Not an open alias (none is), so the device is auto-opened for the command.
+    if !installed {
+        return MCIERR_INVALID_DEVICE_NAME;
+    }
     if has(b"notify") {
         return MCIERR_NOTIFY_ON_AUTO_OPEN;
     }
