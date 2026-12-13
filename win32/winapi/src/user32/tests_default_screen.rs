@@ -107,7 +107,10 @@ fn default_window_is_not_the_screen() {
             let mut ctx = context_of(0x2_0000);
             let ctx = &mut ctx;
             crate::kernel32::init_state(0, 0..0);
-            crate::guest::write_bytes(&mut ctx.memory, STR, b"NoSuchClassAtAll\0");
+            // The single-window path: a program whose RegisterClass window.rs keeps (no
+            // THESEUS_CLASS_WINDOWS) creates its window there, by any class name.
+            state().windows.borrow_mut().legacy_class = true;
+            crate::guest::write_bytes(&mut ctx.memory, STR, b"LegacyClass\0");
             crate::guest::write_bytes(&mut ctx.memory, STR + 0x40, b"t\0");
             let use_default = 0x8000_0000u32;
             let _ = CreateWindowExA(
