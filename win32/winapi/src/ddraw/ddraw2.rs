@@ -254,8 +254,8 @@ pub mod IDirectDraw2 {
 
     // Wine: dlls/ddraw/ddraw.c ddraw2_WaitForVerticalBlank
     #[win32_derive::dllexport]
-    pub fn WaitForVerticalBlank(_ctx: &mut Context, this: u32, dwFlags: u32, _hEvent: u32) -> DD {
-        crate::ddraw::methods::wait_for_vertical_blank(this, dwFlags)
+    pub fn WaitForVerticalBlank(ctx: &mut Context, this: u32, dwFlags: u32, _hEvent: u32) -> DD {
+        crate::ddraw::methods::wait_for_vertical_blank(ctx, this, dwFlags)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw2_GetAvailableVidMem
@@ -532,8 +532,8 @@ pub mod IDirectDraw4 {
 
     // Wine: dlls/ddraw/ddraw.c ddraw4_WaitForVerticalBlank
     #[win32_derive::dllexport]
-    pub fn WaitForVerticalBlank(_ctx: &mut Context, this: u32, dwFlags: u32, _hEvent: u32) -> DD {
-        crate::ddraw::methods::wait_for_vertical_blank(this, dwFlags)
+    pub fn WaitForVerticalBlank(ctx: &mut Context, this: u32, dwFlags: u32, _hEvent: u32) -> DD {
+        crate::ddraw::methods::wait_for_vertical_blank(ctx, this, dwFlags)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw4_GetAvailableVidMem

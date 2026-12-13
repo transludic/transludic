@@ -639,3 +639,69 @@ fn cold_code_until_ready() {
     assert_eq!(call(&mut ctx), 9, "and from then on");
     assert_eq!(hits(0x20100), before + 2);
 }
+
+/// A memory operand through ds uses ds's base: AIL/32's A32SBDG.DLL retrace wait does
+/// `mov ebx,63h; push ds; mov eax,40h; mov ds,ax; mov eax,[ebx]; pop ds` to read the CRTC port
+/// from the BIOS data area (RBIL MEM 0040h:0063h). Without the base it read linear 63h (the
+/// interrupt table) and polled port 19F6h forever (issue 1507).
+#[cfg(feature = "seg-bases")]
+#[test]
+fn ds_base_applies() {
+    const DS40: &[u8] = &[
+        0xbb, 0x63, 0x00, 0x00, 0x00, // mov ebx,63h
+        0x1e, // push ds
+        0xb8, 0x40, 0x00, 0x00, 0x00, // mov eax,40h
+        0x8e, 0xd8, // mov ds,ax
+        0x8b, 0x03, // mov eax,[ebx]
+        0x1f, // pop ds
+        0xc3, // ret
+    ];
+    let _serial = serial();
+    let mut ctx = context(DS40);
+    crate::dos::set_seg_base(0x40, 0x400);
+    ctx.memory[0x63..0x67].copy_from_slice(&[0xf0, 0x19, 0x00, 0xf0]);
+    ctx.memory[0x463..0x467].copy_from_slice(&[0xd4, 0x03, 0x00, 0x00]);
+    run_code(&mut ctx);
+    crate::dos::set_seg_base(0x40, 0);
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.ds), (0x3d4, 0));
+}
+
+/// iretd returns through a protected-mode interrupt frame (eip, cs, eflags) like translated
+/// iretd: an interpreted A32SBDG.DLL IRQ handler ends with it (issue 1507).
+#[test]
+fn iretd_pops_interrupt_frame() {
+    const IRET1: &[u8] = &[
+        0x9c, // pushfd
+        0x6a, 0x00, // push 0 (cs)
+        0xe8, 0x06, 0x00, 0x00, 0x00, // call handler
+        0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax,42
+        0xc3, // ret
+        0xbb, 0x07, 0x00, 0x00, 0x00, // handler: mov ebx,7
+        0xcf, // iretd
+    ];
+    let _serial = serial();
+    let mut ctx = context(IRET1);
+    run_code(&mut ctx);
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.ebx), (42, 7));
+}
+
+/// les/lfs load a far pointer (offset, then selector): A32SBDG.DLL's `les esi,[ebp+0Ch]`
+/// (issue 1507).
+#[test]
+fn far_pointer_loads() {
+    const LES1: &[u8] = &[
+        0xc4, 0x35, 0x00, 0x00, 0x03, 0x00, // les esi,[30000h]
+        0x0f, 0xb4, 0x3d, 0x08, 0x00, 0x03, 0x00, // lfs edi,[30008h]
+        0xc3, // ret
+    ];
+    let _serial = serial();
+    let mut ctx = context(LES1);
+    ctx.memory[0x30000..0x30006].copy_from_slice(&[0x78, 0x56, 0x34, 0x12, 0x40, 0x00]);
+    ctx.memory[0x30008..0x3000e].copy_from_slice(&[0x21, 0x43, 0x65, 0x87, 0x2f, 0x00]);
+    run_code(&mut ctx);
+    let r = &ctx.cpu.regs;
+    assert_eq!(
+        (r.esi, r.es, r.edi, r.fs),
+        (0x1234_5678, 0x40, 0x8765_4321, 0x2f)
+    );
+}

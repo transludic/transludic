@@ -5,6 +5,7 @@ mod codemap;
 mod cold;
 mod coverage;
 mod exe;
+mod fault;
 mod flags;
 mod fpu;
 mod hooks;
@@ -36,8 +37,8 @@ pub use hooks::{
 /// reports, set by the platform layer.
 pub mod interp_api {
     pub use crate::interp::{
-        EntryHookFn, ReportFn, add_code_range, interp_enabled, set_enabled, set_entry_hook,
-        set_force, set_force_suspended, set_heap_code, set_log, set_report,
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
+        set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
     };
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
@@ -51,6 +52,7 @@ pub use exe::{
 };
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
+pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
     FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
@@ -204,6 +206,9 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
         self.depth = depth;
+        if interrupt::take_after_return() {
+            interrupt::request();
+        }
         self.indirect32(ret)
     }
 

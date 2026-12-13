@@ -180,6 +180,7 @@ fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
 /// Bind the device's textures (their GPU copies, uploaded if the program wrote them since;
 /// Wine: d3d_device_sync_surfaces) before a draw.
 fn bind_textures(ctx: &mut Context, d: &Device) {
+    let mut color_key = None;
     for (stage, &addr) in d.textures.iter().enumerate() {
         // No texture, or (on a hardware device) a surface made without DDSCAPS_TEXTURE: the
         // stage samples nothing (Wine: such a surface's wined3d texture has no shader-resource
@@ -216,14 +217,57 @@ fn bind_textures(ctx: &mut Context, d: &Device) {
                 .copied()
                 .unwrap_or(0)
                 != 0
-            && surface_of(addr).is_some_and(|(s, _)| s.borrow().src_color_key.is_some())
+            && let Some((s, _)) = surface_of(addr)
+            && let Some(key) = s.borrow().src_color_key
         {
-            crate::faked::faked!(
-                "d3dim",
-                "COLORKEYENABLE with a color-keyed texture: the keyed texels are drawn (Wine discards them)"
-            );
+            // Wine: stateblock.c (COLORKEYENABLE with a WINED3D_CKEY_SRC_BLT stage-0 texture)
+            // -> the fragment shader discards stage 0's texels in the key's range.
+            color_key = float_color_key(&s.borrow().desc.ddpfPixelFormat, key);
+            if color_key.is_none() {
+                crate::faked::faked!(
+                    "d3dim",
+                    "COLORKEYENABLE with a color-keyed P8 (palettized) texture: the keyed texels are drawn (Wine discards them by palette index)"
+                );
+            }
         }
     }
+    crate::d3d9::lock().color_key = color_key;
+}
+
+// provenance: wine-informed dlls/wined3d/utils.c wined3d_format_get_float_color_key
+/// The colour key of an RGB texture format as the shader's low and high RGBA bounds: each
+/// channel's key value, normalized, minus and plus half a step (Wine's slop), so a texel equal
+/// to the key in that format falls inside whatever precision the GPU samples it at. A channel
+/// the format lacks matches anything. None for a palettized (P8) format, keyed by palette
+/// index in Wine (no luminance or FourCC texture reaches here: format_supported refuses them).
+pub(crate) fn float_color_key(
+    pf: &crate::ddraw::types::DDPIXELFORMAT,
+    key: crate::ddraw::ddraw::ColorKey,
+) -> Option<[f32; 8]> {
+    const DDPF_ALPHAPIXELS: u32 = 0x1;
+    const DDPF_RGB: u32 = 0x40;
+    if pf.dwFlags & DDPF_RGB == 0 || pf.dwFlags & 0x20 != 0 {
+        return None; // not RGB, or DDPF_PALETTEINDEXED8
+    }
+    let alpha = if pf.dwFlags & DDPF_ALPHAPIXELS != 0 {
+        pf.dwRGBAlphaBitMask
+    } else {
+        0
+    };
+    let bounds = |mask: u32| {
+        if mask == 0 {
+            // Wine: INFINITY slop; texels are in [0, 1], so +-2 is as good.
+            (-2.0, 2.0)
+        } else {
+            let shift = mask.trailing_zeros();
+            let max = (mask >> shift) as f32;
+            let slop = 0.5 / max;
+            let v = |k: u32| ((k & mask) >> shift) as f32 / max;
+            (v(key.low) - slop, v(key.high) + slop)
+        }
+    };
+    let [r, g, b, a] = [pf.dwRBitMask, pf.dwGBitMask, pf.dwBBitMask, alpha].map(bounds);
+    Some([r.0, g.0, b.0, a.0, r.1, g.1, b.1, a.1])
 }
 
 // provenance: wine-port dlls/ddraw/device.c d3d_device3_DrawPrimitive (LGPL-2.1-or-later)

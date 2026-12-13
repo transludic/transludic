@@ -245,6 +245,24 @@ impl<'a> CodeGen<'a> {
                 self.line("let x = ctx.pop64();");
                 self.line("ctx.cpu64.regs.rbp = x;");
             }
+            // Real-mode code: BP as a word on SS:SP (Intel SDM ENTER/LEAVE, operand size 16;
+            // issue 1527). The 32-bit forms (66h prefix) there have no runtime op yet.
+            Leave if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Leavew {
+                    return false;
+                }
+                self.line("ctx.leave16();")
+            }
+            Enter if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Enterw_imm16_imm8 {
+                    return false;
+                }
+                let level = instr.immediate8_2nd();
+                self.line(format!(
+                    "ctx.enter16({}, {level:#x});",
+                    self.get_op(instr, 0)
+                ));
+            }
             Leave => self.line("ctx.leave();"),
             Enter => {
                 assert!(instr.op1_kind() == iced_x86::OpKind::Immediate8_2nd);
@@ -269,7 +287,7 @@ impl<'a> CodeGen<'a> {
                 // non-DOS code, where there's nothing to call.
                 if self.module.is_dos() {
                     self.line(format!(
-                        "dos::int(ctx, {:#x}, {:#x})",
+                        "::dos::int(ctx, {:#x}, {:#x})",
                         instr.next_ip32(),
                         instr.immediate8()
                     ));
@@ -560,6 +578,7 @@ impl<'a> CodeGen<'a> {
             }
             Out if !self.module.is_dos() => {}
             // Port I/O in a real-mode program: dos::in_/out for bytes, dos::in16/out16 for words
+            // (the dos crate by its absolute path: `use runtime::*` brings in runtime::dos; issue 1520)
             // (`in ax,dx`, `out dx,ax`: two byte accesses, port then port + 1).
             In => {
                 assert_eq!(instr.op_count(), 2);
@@ -569,7 +588,7 @@ impl<'a> CodeGen<'a> {
                     "in_"
                 };
                 self.line(format!(
-                    "let input = dos::{f}(ctx, {} as u16);",
+                    "let input = ::dos::{f}(ctx, {} as u16);",
                     self.get_op(instr, 1)
                 ));
                 self.line(self.set_op(instr, 0, "input".into()));
@@ -587,7 +606,10 @@ impl<'a> CodeGen<'a> {
                 } else {
                     "out"
                 };
-                self.line(format!("dos::{f}(ctx, {port}, {});", self.get_op(instr, 1)));
+                self.line(format!(
+                    "::dos::{f}(ctx, {port}, {});",
+                    self.get_op(instr, 1)
+                ));
             }
 
             Lds | Les | Lfs | Lgs | Lss => {

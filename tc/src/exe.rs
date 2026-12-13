@@ -29,6 +29,47 @@ pub fn load_exe_at(
     })
 }
 
+/// Code a DOS program loads at run time (tc --load seg:path), placed at `seg`:0 where the
+/// program puts it: an MZ image (relocated to `seg`), or raw code copied as is (a Sierra SCI
+/// .DRV driver, which its interpreter reads into a block of its own and enters at its first
+/// byte). Returns the linear range the part occupies. A raw part must fit in one segment and
+/// may not overlap memory already loaded.
+pub fn load_runtime_part(
+    mem: &mut Memory,
+    buf: Vec<u8>,
+    seg: u16,
+) -> anyhow::Result<std::ops::Range<u32>> {
+    if buf.starts_with(b"MZ") {
+        return Ok(load_exe(mem, buf, Some(seg))?.code_memory());
+    }
+    let len = u32::try_from(buf.len())
+        .ok()
+        .filter(|&l| l > 0 && l <= 0x1_0000)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--load {seg:04x}: raw code of {} bytes (1..=64K)",
+                buf.len()
+            )
+        })?;
+    let addr = segofs(seg, 0);
+    let end = addr + len;
+    if let Some(m) = mem
+        .mappings
+        .vec()
+        .iter()
+        .find(|m| m.addr < end && addr < m.addr + m.size)
+    {
+        anyhow::bail!(
+            "--load {seg:04x}: {addr:#x}..{end:#x} overlaps {} at {:#x}",
+            m.desc,
+            m.addr
+        );
+    }
+    mem.reserve(format!("loaded code {seg:04x}"), addr, len);
+    mem.write_bytes(addr, &buf);
+    Ok(addr..end)
+}
+
 fn load_dos(
     mem: &mut Memory,
     buf: &[u8],
@@ -482,3 +523,7 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
 #[cfg(test)]
 #[path = "exe_tests_le.rs"]
 mod tests_le;
+
+#[cfg(test)]
+#[path = "exe_tests_load.rs"]
+mod tests_load;

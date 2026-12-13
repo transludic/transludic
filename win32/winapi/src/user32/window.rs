@@ -205,30 +205,53 @@ pub fn host_window_size() -> Option<(u32, u32)> {
     })
 }
 
-/// The screen size the program sees: `THESEUS_SCREEN=<w>x<h>` (default 640x480). It is the
-/// current display mode SDL reads (EnumDisplaySettings) and sizes a full-display window to, the
-/// screen GetSystemMetrics reports, and the size of a Win32 window created with none given. It
-/// lets a program that fills the display (a game) run wider than 4:3; a page can pass the
-/// device's size with `?env.THESEUS_SCREEN=`.
-pub fn screen() -> (u32, u32) {
-    static SCREEN: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+/// The screen when THESEUS_SCREEN doesn't set one: 1024x768, a desktop of the games' era and
+/// larger than their 640x480 main windows (648x507 with an overlapped frame), which
+/// WM_GETMINMAXINFO's max-track size (the screen plus the frame) must not cut. GetDeviceCaps
+/// HORZRES/VERTRES and SPI_GETWORKAREA report it too. Wine: dlls/win32u/sysparams.c
+/// monitor_get_rect (a monitor's rect defaults to 0, 0, 1024, 768; the null driver's modes are
+/// 640x480, 800x600 and 1024x768). The desktop window's rect and Direct3D 9's adapter mode are
+/// still DESKTOP_SIZE (issue 487, faked).
+pub const SCREEN_DEFAULT: (u32, u32) = (1024, 768);
+
+/// THESEUS_SCREEN=<w>x<h>, if set (and valid).
+fn screen_env() -> Option<(u32, u32)> {
+    static SCREEN: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
     *SCREEN.get_or_init(|| {
-        let Some(v) = host::env_var("THESEUS_SCREEN") else {
-            return (640, 480);
-        };
+        let v = host::env_var("THESEUS_SCREEN")?;
         let parsed = v.split_once(['x', 'X']).and_then(|(w, h)| {
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
         match parsed {
-            Some((w, h)) if (320..=8192).contains(&w) && (240..=8192).contains(&h) => (w, h),
+            Some((w, h)) if (320..=8192).contains(&w) && (240..=8192).contains(&h) => Some((w, h)),
             _ => {
                 log::warn!(
-                    "THESEUS_SCREEN={v:?} is not <w>x<h> in 320..=8192 by 240..=8192; using 640x480"
+                    "THESEUS_SCREEN={v:?} is not <w>x<h> in 320..=8192 by 240..=8192; using {}x{}",
+                    SCREEN_DEFAULT.0,
+                    SCREEN_DEFAULT.1
                 );
-                (640, 480)
+                None
             }
         }
     })
+}
+
+/// The screen size the program sees: `THESEUS_SCREEN=<w>x<h>`, else SCREEN_DEFAULT (1024x768).
+/// It is the current (and registry) display mode SDL reads (EnumDisplaySettings), the screen
+/// GetSystemMetrics reports, and the mode a fullscreen DirectDraw game's restore returns to. The
+/// host canvas follows the program's window or its DirectDraw mode, not this. A page can pass
+/// the device's size with `?env.THESEUS_SCREEN=` (or `auto`).
+pub fn screen() -> (u32, u32) {
+    screen_env().unwrap_or(SCREEN_DEFAULT)
+}
+
+/// The size of a window made on the single-window path without one (CW_USEDEFAULT): the screen
+/// when THESEUS_SCREEN sets it (a program that fills the display runs at the device's size),
+/// else 640x480, as create_window_ex's CW_USEDEFAULT: a default window isn't the size of the
+/// screen on Windows either (Wine: dlls/win32u/window.c fix_cs_coordinates, three quarters of
+/// the work area).
+pub fn default_window_size() -> (u32, u32) {
+    screen_env().unwrap_or((640, 480))
 }
 
 /// Show a frame rendered elsewhere (OpenGL): RGBA rows, bottom row first as GL reads them.
@@ -377,7 +400,7 @@ impl std::fmt::Debug for CW {
 impl State {
     fn create_window(&self, args: CreateWindowArgs) -> HWND {
         let hwnd = HWND::from_raw(1);
-        let (sw, sh) = screen();
+        let (sw, sh) = default_window_size();
         let (w, h) = (args.width.unwrap_or(sw), args.height.unwrap_or(sh));
         self.create_host_window(hwnd, &args.name, args.x, args.y, w, h);
         // Its text: what DefWindowProc's WM_NCCREATE sets (Wine: dlls/win32u/defwnd.c); this
@@ -1104,8 +1127,20 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     let background = if wndclass.hbrBackground.is_null() {
         None
     } else if wndclass.hbrBackground.to_raw() < 32 {
-        let color = COLOR::from_abi(wndclass.hbrBackground.to_raw());
-        Some(Brush(color.to_colorref()))
+        // A system color value COLOR doesn't name (it stops at 20) erases nothing, logged,
+        // instead of panicking (issue 1600).
+        match COLOR::try_from(wndclass.hbrBackground.to_raw()) {
+            Ok(color) => Some(Brush(color.to_colorref())),
+            Err(v) => {
+                log::warn!("RegisterClass: hbrBackground system color {v} not modelled");
+                crate::faked::faked!(
+                    kind: "flag",
+                    "user32",
+                    "RegisterClass hbrBackground system color past COLOR_BTNHIGHLIGHT ignored"
+                );
+                None
+            }
+        }
     } else {
         // Wine keeps hbrBackground as given (win32u class.c): a handle that isn't a brush
         // erases nothing (NtGdiFillRgn with it fails), so no background here.
@@ -1298,7 +1333,7 @@ pub const DESKTOP_SIZE: (u32, u32) = (1920, 1080);
 
 /// The desktop window's size: the screen's when THESEUS_SCREEN sets it (on Windows the desktop
 /// window is the screen: Wine's dlls/win32u/sysparams.c get_virtual_screen_rect), else
-/// DESKTOP_SIZE, which stays apart from the 640x480 default screen (faked; theseus branch
+/// DESKTOP_SIZE, which stays apart from the 1024x768 default screen (faked; theseus branch
 /// desktop-unify-fixes makes them one, pending a decision on the default).
 pub fn desktop_size() -> (u32, u32) {
     if host::env_var("THESEUS_SCREEN").is_some() {
@@ -1345,8 +1380,8 @@ pub(crate) fn client_rect_of(hWnd: HWND) -> RECT {
                     None => w.rect(),
                 }
             }
-            // No window yet (a null handle): 640x480, the screen GetSystemMetrics reports.
-            // The Dark Engine asks before it makes its window.
+            // No window yet (a null handle): 640x480, the size a default window gets
+            // (default_window_size). The Dark Engine asks before it makes its window.
             None => RECT {
                 left: 0,
                 top: 0,
@@ -1422,21 +1457,45 @@ fn set_window_pos(
     const SWP_SHOWWINDOW: u32 = 0x40;
     const SWP_HIDEWINDOW: u32 = 0x80;
     const WS_EX_TOPMOST: u32 = 0x8;
+    // Wine: dlls/win32u/window.c set_window_pos: hWndInsertAfter must be a sibling: no window
+    // is FALSE (ERROR_INVALID_WINDOW_HANDLE, GetAncestor's), another parent's child is TRUE
+    // with nothing done.
+    if uFlags & SWP_NOZORDER == 0 && !matches!(_hWndInsertAfter, 0 | 1 | 0xffff_fffe | 0xffff_ffff)
+    {
+        let parent_of = |h: u32| super::wnd::with_window(HWND::from_raw(h), |w| w.parent);
+        let Some(after_parent) = parent_of(_hWndInsertAfter) else {
+            crate::kernel32::set_last_error(1400);
+            return false;
+        };
+        if parent_of(hWnd.to_raw()) != Some(after_parent) {
+            return true;
+        }
+    }
     if uFlags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) == SWP_HIDEWINDOW {
         super::set_visible(hWnd, 0); // SW_HIDE
     }
     // HWND_TOPMOST (-1) and HWND_NOTOPMOST (-2) set and clear WS_EX_TOPMOST (Wine:
-    // dlls/win32u/window.c set_window_pos -> the server's z-order update keeps the bit); the
-    // order itself isn't kept.
+    // dlls/win32u/window.c set_window_pos -> the server's z-order update keeps the bit). The
+    // sibling order (wnd.rs set_z_order): HWND_TOP, HWND_BOTTOM or after a sibling.
     if uFlags & SWP_NOZORDER == 0 {
         match _hWndInsertAfter {
-            0xffff_ffff => super::wnd::update_ex_style(hWnd.to_raw(), WS_EX_TOPMOST, 0),
-            0xffff_fffe => super::wnd::update_ex_style(hWnd.to_raw(), 0, WS_EX_TOPMOST),
-            _ => {}
+            0xffff_ffff => {
+                super::wnd::update_ex_style(hWnd.to_raw(), WS_EX_TOPMOST, 0);
+                crate::faked::faked!(
+                    "user32",
+                    "SetWindowPos(HWND_TOPMOST): to the top, but there's no topmost band (later windows can go above it)"
+                );
+                super::wnd::set_z_order(hWnd.to_raw(), 0);
+            }
+            0xffff_fffe => {
+                super::wnd::update_ex_style(hWnd.to_raw(), 0, WS_EX_TOPMOST);
+                crate::faked::faked!(
+                    "user32",
+                    "SetWindowPos(HWND_NOTOPMOST): the order is unchanged (no topmost band to leave)"
+                );
+            }
+            after => super::wnd::set_z_order(hWnd.to_raw(), after),
         }
-    }
-    if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
-        crate::faked::faked!("user32", "SetWindowPos: the z-order isn't kept");
     }
     // Wine: dlls/win32u/window.c calc_ncsize: the client area is recomputed when the window is
     // sized or SWP_FRAMECHANGED is given (a style change takes effect then).
@@ -1809,6 +1868,7 @@ fn msg_wait(
     mask: u32,
     flags: u32,
 ) -> u32 {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     use crate::kernel32::{WAIT_FAILED, WAIT_TIMEOUT};
     const INFINITE: u32 = 0xffff_ffff;
     const MAXIMUM_WAIT_OBJECTS: u32 = 64;

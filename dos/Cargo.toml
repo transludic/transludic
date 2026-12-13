@@ -14,7 +14,8 @@ zerocopy = { workspace = true }
 
 [dev-dependencies]
 # The planar (mode X) VGA tests (svc_tests/planar.rs) need the runtime's memory hook.
-runtime = { workspace = true, features = ["seg-bases", "vga_planar"] }
+# The real-mode code tests (svc_tests/dpmi_realcode.rs) need the interpreter.
+runtime = { workspace = true, features = ["seg-bases", "vga_planar", "interp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

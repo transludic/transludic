@@ -1,6 +1,8 @@
 //! DPMI (int 31h), as DOS/4GW provides it: memory blocks, conventional memory, descriptors,
 //! interrupt vectors and real-mode interrupt simulation.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
 use runtime::Context;
 
 use super::{SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once};
@@ -19,7 +21,14 @@ pub struct Selectors {
 impl Selectors {
     const COUNT: usize = 8192;
     const FIRST: usize = 0x200 >> 3;
-    const FIXED: [u16; 4] = [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA];
+    const FIXED: [u16; 6] = [
+        SEL_PSP,
+        SEL_ENV,
+        SEL_CODE,
+        SEL_DATA,
+        super::SEL_ISR_STACK,
+        super::SEL_BIOS_DATA,
+    ];
 
     pub fn new() -> Self {
         let mut used = vec![false; Self::COUNT];
@@ -331,9 +340,20 @@ impl RmRegs {
 /// Simulate a real-mode interrupt (0300h): run the same services the protected-mode
 /// interrupt runs, with the structure's registers. Real-mode pointers (seg:ofs) become linear
 /// addresses through the segment registers, which the services read as `real` addresses.
+/// A vector the program pointed at real-mode code of its own (Miles AIL 3 points int 66h at
+/// the .DIG/.MDI driver it loaded into DOS memory, issue 1522) runs that code (run_rm_code).
 fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
     let rm = RmRegs::read(ctx, at);
     crate::services::note_int(n, rm.eax as u16);
+    let v = (n as u32).wrapping_mul(4);
+    let vector = (
+        ctx.memory.read::<u16>(v.wrapping_add(2)),
+        ctx.memory.read::<u16>(v),
+    );
+    if program_vector(n, vector) {
+        run_rm_code(ctx, at, vector, Frame::Int);
+        return;
+    }
     let saved = (ctx.cpu.regs, ctx.cpu.flags);
     let r = &mut ctx.cpu.regs;
     r.eax = rm.eax;
@@ -344,20 +364,38 @@ fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
     r.edi = rm.edi;
     r.ebp = rm.ebp;
     ctx.cpu.flags = runtime::Flags::from_bits_retain(rm.flags as u32);
-    let real = bios::Real {
-        es: rm.es as u32 * 16,
-        ds: rm.ds as u32 * 16,
-    };
     // ES as the service leaves it (int 21h 35h, 2Fh return far pointers in it).
-    let mut sim_es = rm.es;
+    let sim_es = rm_service(ctx, n, rm.ds, rm.es);
+    let out = RmRegs {
+        eax: ctx.cpu.regs.eax,
+        ebx: ctx.cpu.regs.ebx,
+        ecx: ctx.cpu.regs.ecx,
+        edx: ctx.cpu.regs.edx,
+        esi: ctx.cpu.regs.esi,
+        edi: ctx.cpu.regs.edi,
+        ebp: ctx.cpu.regs.ebp,
+        flags: ctx.cpu.flags.bits() as u16,
+        es: sim_es,
+        ..rm
+    };
+    (ctx.cpu.regs, ctx.cpu.flags) = saved;
+    out.write(ctx, at);
+}
+
+/// The host's real-mode service for interrupt `n` on the registers in `ctx.cpu` (general
+/// registers and flags), with real-mode DS and ES `ds`, `es`: the BIOS and DOS services the
+/// protected-mode interrupts run. Returns ES as the service leaves it.
+fn rm_service(ctx: &mut Context, n: u8, ds: u16, es: u16) -> u16 {
+    let real = bios::Real {
+        es: (es as u32).wrapping_mul(16),
+        ds: (ds as u32).wrapping_mul(16),
+    };
+    let mut sim_es = es;
     match n {
         0x10 => bios::int10_real(ctx, Some(&real)),
         0x33 => bios::int33(ctx),
         0x21 => {
-            let mut segs = int21::SimSegs {
-                ds: rm.ds,
-                es: rm.es,
-            };
+            let mut segs = int21::SimSegs { ds, es };
             int21::int21_sim(ctx, &mut segs);
             sim_es = segs.es;
         }
@@ -378,25 +416,321 @@ fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
         _ => {
             todo_once(format!(
                 "DPMI 0300h: real-mode int {n:02x}h ax={:04x}",
-                rm.eax as u16
+                ctx.cpu.regs.get_ax()
             ));
             ctx.cpu.flags.insert(runtime::Flags::CF);
         }
     }
+    sim_es
+}
+
+/// How DPMI entered real-mode code: 0300h (an interrupt: flags, CS, IP pushed), 0301h (a far
+/// call: CS, IP) or 0302h (a far call with an iret frame: flags, CS, IP), DPMI 0.9.
+#[derive(Clone, Copy, PartialEq)]
+enum Frame {
+    Int,
+    Far,
+    Iret,
+}
+
+/// Where real-mode code entered through DPMI 0300h-0302h returns to: never executed, the
+/// interpreter stops when CS:IP gets there (F000:FFF0h is the reset vector's address, which
+/// nothing returns to).
+const RM_STOP: (u16, u16) = (0xf000, 0xfff0);
+/// The host's real-mode stack for 0300h-0302h called with SS:SP 0 (DPMI 0.9: "the DPMI host
+/// will provide a real mode stack"; at least 30 words): F000:E000h-E800h, free BIOS-area memory.
+const RM_STACK: (u16, u16) = (0xf000, 0xe800);
+/// The most instructions one real-mode call may run before it is reported as hung.
+const RM_BUDGET: u64 = 50_000_000;
+/// How many real-mode runs are in progress (a hardware interrupt reflected while one runs).
+static RM_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the program's real-mode code is running in the interpreter (DPMI 0300h-0302h, a
+/// reflected hardware interrupt).
+pub(super) fn in_real_code() -> bool {
+    RM_DEPTH.load(Ordering::Relaxed) != 0
+}
+
+/// The protected-mode SS:ESP the outermost real-mode run was entered from: where a 0303h
+/// callback that real-mode code calls runs its procedure (below the caller's frame).
+static PM_STACK: AtomicU64 = AtomicU64::new(0);
+
+/// run_real, counted in RM_DEPTH. `pm_stack`: the protected-mode SS:ESP it was entered from.
+fn run_real_counted(
+    ctx: &mut Context,
+    target: (u16, u16),
+    pm_stack: (u16, u32),
+) -> Result<u64, String> {
+    if RM_DEPTH.fetch_add(1, Ordering::Relaxed) == 0 {
+        PM_STACK.store(
+            u64::from(pm_stack.0) << 32 | u64::from(pm_stack.1),
+            Ordering::Relaxed,
+        );
+    }
+    let r = runtime::interp_api::run_real(
+        ctx,
+        target.0,
+        target.1,
+        RM_STOP,
+        &mut DosRealHost,
+        RM_BUDGET,
+    );
+    RM_DEPTH.fetch_sub(1, Ordering::Relaxed);
+    r
+}
+
+/// Whether real-mode vector `n`, at `cs_ip`, is real-mode code of the program's own: not the
+/// BIOS's iret (setup_bios), not one of the 0303h callbacks (protected-mode procedures), not
+/// null (no code there).
+fn program_vector(n: u8, cs_ip: (u16, u16)) -> bool {
+    cs_ip != super::bios_vector(n)
+        && cs_ip != (0, 0)
+        && !(0..CALLBACKS).any(|i| callback_address(i) == cs_ip)
+}
+
+/// The services real-mode code reaches through `int n`: the host's own (a vector still at the
+/// BIOS's address) or the handler in the IVT.
+struct DosRealHost;
+
+impl runtime::interp_api::RealHost for DosRealHost {
+    fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
+        let v = (n as u32).wrapping_mul(4);
+        let vector = (
+            ctx.memory.read::<u16>(v.wrapping_add(2)),
+            ctx.memory.read::<u16>(v),
+        );
+        if program_vector(n, vector) {
+            return false;
+        }
+        crate::services::note_int(n, ctx.cpu.regs.get_ax());
+        // The services are the flat layer's: they address real-mode memory through `real`.
+        ctx.cpu.real_mode = false;
+        let (ds, es) = (ctx.cpu.regs.ds, ctx.cpu.regs.es);
+        ctx.cpu.regs.es = rm_service(ctx, n, ds, es);
+        ctx.cpu.real_mode = true;
+        true
+    }
+
+    /// The host's real-mode addresses, reached by a far call or jump rather than `int`: a
+    /// BIOS vector stub (a program's handler chaining to the vector it found, `pushf; call far`)
+    /// runs the service and returns as an iret would, keeping the service's result flags; a
+    /// 0303h callback address runs the callback (DPMI 0.9 0303h: the procedure gets the
+    /// real-mode registers in the callback's structure and sets the CS:IP and SS:SP to go on
+    /// at); an unallocated one is an error.
+    fn host_code(
+        &mut self,
+        ctx: &mut Context,
+        cs: u16,
+        ip: u16,
+    ) -> Option<Result<(u16, u16), String>> {
+        if cs != 0xf000 {
+            return None;
+        }
+        if let Some(n) = (0..=255u8).find(|&n| super::bios_vector(n) == (cs, ip)) {
+            const IF_TF: u32 = 0x300;
+            // The hardware interrupts' BIOS handlers (but the timer's) have nothing to do here.
+            let hw = matches!(n, 0x09..=0x0f | 0x70..=0x77);
+            if !hw {
+                self.int(ctx, n);
+            }
+            let ret_ip = ctx.pop16();
+            let ret_cs = ctx.pop16();
+            let popped = u32::from(ctx.pop16());
+            let f = if hw {
+                popped
+            } else {
+                ctx.cpu.flags.bits() & !IF_TF | popped & IF_TF
+            };
+            ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+            return Some(Ok((ret_cs, ret_ip)));
+        }
+        let i = (0..CALLBACKS).find(|&i| callback_address(i) == (cs, ip))?;
+        let Some(Some((_, _, regs_sel, regs_ofs))) = state().callbacks.get(i).copied() else {
+            return Some(Err(format!(
+                "real mode: far call/jump to {cs:04x}:{ip:04x}, callback {i}, which isn't allocated"
+            )));
+        };
+        let at = runtime::dos::seg_base_of(regs_sel).wrapping_add(regs_ofs);
+        if (at as usize).saturating_add(0x32) > ctx.memory.bytes.len() {
+            return Some(Err(format!(
+                "real mode: callback {i}'s call structure at {at:#x} is past the end of memory"
+            )));
+        }
+        let r = ctx.cpu.regs;
+        let rm = RmRegs {
+            edi: r.edi,
+            esi: r.esi,
+            ebp: r.ebp,
+            ebx: r.ebx,
+            edx: r.edx,
+            ecx: r.ecx,
+            eax: r.eax,
+            flags: ctx.cpu.flags.bits() as u16,
+            es: r.es,
+            ds: r.ds,
+            fs: r.fs,
+            gs: r.gs,
+            ip,
+            cs,
+            sp: r.esp as u16,
+            ss: r.ss,
+        };
+        rm.write(ctx, at);
+        // write() is 0300h's output (the general registers, flags, ES, DS); the procedure gets
+        // the whole structure (DPMI 0.9 0303h), FS, GS, CS:IP and SS:SP too.
+        let m = &mut ctx.memory;
+        m.write::<u16>(at.wrapping_add(38), rm.fs);
+        m.write::<u16>(at.wrapping_add(40), rm.gs);
+        m.write::<u16>(at.wrapping_add(42), rm.ip);
+        m.write::<u16>(at.wrapping_add(44), rm.cs);
+        m.write::<u16>(at.wrapping_add(46), rm.sp);
+        m.write::<u16>(at.wrapping_add(48), rm.ss);
+        // The procedure runs in protected mode: flat selectors, on the stack the real-mode run
+        // was entered from, below the caller's frame.
+        let rm_segs = ctx.cpu.regs;
+        let pm = PM_STACK.load(Ordering::Relaxed);
+        let r = &mut ctx.cpu.regs;
+        (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
+        (r.ss, r.esp) = ((pm >> 32) as u16, (pm as u32).wrapping_sub(0x100));
+        ctx.cpu.real_mode = false;
+        let ran = run_callback_with(ctx, (cs, ip), at, false);
+        ctx.cpu.real_mode = true;
+        ctx.cpu.regs = rm_segs;
+        if !ran {
+            return Some(Err(format!(
+                "real mode: callback {i} at {cs:04x}:{ip:04x} didn't run"
+            )));
+        }
+        let back = RmRegs::read(ctx, at);
+        let r = &mut ctx.cpu.regs;
+        (r.edi, r.esi, r.ebp, r.ebx, r.edx, r.ecx, r.eax) = (
+            back.edi, back.esi, back.ebp, back.ebx, back.edx, back.ecx, back.eax,
+        );
+        (r.es, r.ds, r.fs, r.gs, r.ss) = (back.es, back.ds, back.fs, back.gs, back.ss);
+        r.esp = u32::from(back.sp);
+        let f = ctx.cpu.flags.bits() & !0xffff | u32::from(back.flags);
+        ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+        Some(Ok((back.cs, back.ip)))
+    }
+}
+
+/// A hardware interrupt no protected-mode handler took: reflected to real mode (DPMI 0.9,
+/// "Interrupts": the host passes it down to the real-mode vector), where the program's own
+/// handler runs if it installed one in the IVT (a real-mode sound driver's IRQ handler). False
+/// if the vector is still the BIOS's.
+pub(super) fn reflect_irq(ctx: &mut Context, vector: u8) -> bool {
+    let v = (vector as u32).wrapping_mul(4);
+    let target = (
+        ctx.memory.read::<u16>(v.wrapping_add(2)),
+        ctx.memory.read::<u16>(v),
+    );
+    if !program_vector(vector, target) {
+        return false;
+    }
+    let saved = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode);
+    // Inside real-mode code already (a service it called delivered the interrupt): its stack
+    // goes on; otherwise the host's.
+    if RM_DEPTH.load(Ordering::Relaxed) == 0 {
+        let r = &mut ctx.cpu.regs;
+        (r.ss, r.esp) = (RM_STACK.0, RM_STACK.1 as u32);
+    }
+    ctx.push16(saved.1.bits() as u16);
+    ctx.push16(RM_STOP.0);
+    ctx.push16(RM_STOP.1);
+    let f = ctx.cpu.flags.bits() & !0x300;
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+    super::stats::count(super::stats::Stat::RmIrq);
+    let result = run_real_counted(ctx, target, (saved.0.ss, saved.0.esp));
+    (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode) = saved;
+    if let Err(e) = result {
+        todo_once(format!(
+            "irq vector {vector:02x}h: real-mode handler at {:04x}:{:04x}: {e}",
+            target.0, target.1
+        ));
+    }
+    true
+}
+
+/// Run the program's own real-mode code at `target` (DPMI 0300h-0302h) in the interpreter
+/// (runtime interp/real.rs), with the registers of the call structure at `at`, and write the
+/// registers it returns with back into the structure. CX words of the caller's stack are
+/// copied to the real-mode stack (DPMI 0.9). Code that can't run (not interpreted, hung) is
+/// logged and fails the call with CF set.
+fn run_rm_code(ctx: &mut Context, at: u32, target: (u16, u16), frame: Frame) {
+    let rm = RmRegs::read(ctx, at);
+    let saved = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode);
+    let words = saved.0.get_cx() as u32;
+    let pm_stack = saved.0.esp.wrapping_add(ctx.seg_base(2));
+    let r = &mut ctx.cpu.regs;
+    r.eax = rm.eax;
+    r.ebx = rm.ebx;
+    r.ecx = rm.ecx;
+    r.edx = rm.edx;
+    r.esi = rm.esi;
+    r.edi = rm.edi;
+    r.ebp = rm.ebp;
+    r.es = rm.es;
+    r.ds = rm.ds;
+    r.fs = rm.fs;
+    r.gs = rm.gs;
+    (r.ss, r.esp) = if (rm.ss, rm.sp) == (0, 0) {
+        (RM_STACK.0, RM_STACK.1 as u32)
+    } else {
+        (rm.ss, rm.sp as u32)
+    };
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(rm.flags as u32);
+    for k in (0..words.min(0x100)).rev() {
+        let w = ctx
+            .memory
+            .read::<u16>(pm_stack.wrapping_add(k.wrapping_mul(2)));
+        ctx.push16(w);
+    }
+    if frame != Frame::Far {
+        ctx.push16(rm.flags);
+    }
+    ctx.push16(RM_STOP.0);
+    ctx.push16(RM_STOP.1);
+    if frame == Frame::Int {
+        // An interrupt handler starts with IF and TF clear (Intel SDM INT n).
+        let f = ctx.cpu.flags.bits() & !0x300;
+        ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+    }
+    super::stats::count(super::stats::Stat::RmCall);
+    let result = run_real_counted(ctx, target, (saved.0.ss, saved.0.esp));
+    let g = ctx.cpu.regs;
     let out = RmRegs {
-        eax: ctx.cpu.regs.eax,
-        ebx: ctx.cpu.regs.ebx,
-        ecx: ctx.cpu.regs.ecx,
-        edx: ctx.cpu.regs.edx,
-        esi: ctx.cpu.regs.esi,
-        edi: ctx.cpu.regs.edi,
-        ebp: ctx.cpu.regs.ebp,
+        eax: g.eax,
+        ebx: g.ebx,
+        ecx: g.ecx,
+        edx: g.edx,
+        esi: g.esi,
+        edi: g.edi,
+        ebp: g.ebp,
         flags: ctx.cpu.flags.bits() as u16,
-        es: sim_es,
+        es: g.es,
+        ds: g.ds,
+        fs: g.fs,
+        gs: g.gs,
         ..rm
     };
-    (ctx.cpu.regs, ctx.cpu.flags) = saved;
-    out.write(ctx, at);
+    (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode) = saved;
+    match result {
+        Ok(_) => {
+            super::info_once(format!(
+                "DPMI real-mode code at {:04x}:{:04x} runs (interpreted)",
+                target.0, target.1
+            ));
+            out.write(ctx, at);
+            set_cf(ctx, false);
+        }
+        Err(e) => {
+            todo_once(format!(
+                "DPMI real-mode code at {:04x}:{:04x}: {e}",
+                target.0, target.1
+            ));
+            fail(ctx, 0x8001);
+        }
+    }
 }
 
 pub fn int31(ctx: &mut Context) {
@@ -557,12 +891,39 @@ pub fn int31(ctx: &mut Context) {
             ctx.memory.write::<u16>(n * 4, ofs);
             ctx.memory.write::<u16>(n * 4 + 2, seg);
         }
-        // Get processor exception handler: a default one.
-        0x0202 => {
-            ctx.cpu.regs.set_cx(SEL_CODE);
-            ctx.cpu.regs.edx = super::DEFAULT_HANDLER;
+        // Get (0202h) or set (0203h) processor exception handler bl: cx:edx (DPMI 0.9; BL
+        // 00h-1Fh, else error 8021h). Programs save the old handler to restore it: 0202h gives
+        // back what 0203h set, the host's default before. Only divide errors (00h) are raised
+        // (exc.rs, issue 1528): other handlers are kept, never called.
+        0x0202 | 0x0203 => {
+            let n = ctx.cpu.regs.get_bl() as usize;
+            let slot = state().exc_handlers.get(n).copied();
+            if let Some(slot) = slot
+                && ax == 0x0202
+            {
+                let (sel, ofs) = slot.unwrap_or((SEL_CODE, super::DEFAULT_EXCEPTION));
+                ctx.cpu.regs.set_cx(sel);
+                ctx.cpu.regs.edx = ofs;
+            } else if slot.is_some() {
+                let (sel, ofs) = (ctx.cpu.regs.get_cx(), ctx.cpu.regs.edx);
+                if n == 0 {
+                    log::info!(
+                        "dpmi: 0203h exception 00h (divide error) handler -> {sel:04x}:{ofs:08x}"
+                    );
+                } else {
+                    log::warn!(
+                        "dpmi: 0203h exception {n:02x}h handler -> {sel:04x}:{ofs:08x} stored, never called (only divide errors are raised; issue 1528)"
+                    );
+                }
+                // The default 0202h gave, set back: the host's again.
+                let handler = (ofs != super::DEFAULT_EXCEPTION).then_some((sel, ofs));
+                if let Some(h) = state().exc_handlers.get_mut(n) {
+                    *h = handler;
+                }
+            } else {
+                fail(ctx, 0x8021);
+            }
         }
-        0x0203 => {}
         // Get protected-mode interrupt vector bl -> cx:edx.
         0x0204 => {
             let n = ctx.cpu.regs.get_bl() as usize;
@@ -588,7 +949,7 @@ pub fn int31(ctx: &mut Context) {
         // (DPMI 0.9). See real_mode_call for which procedures exist.
         0x0301 | 0x0302 => {
             let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
-            real_mode_call(ctx, at);
+            real_mode_call(ctx, at, ctx.cpu.regs.get_ax() == 0x0302);
         }
         // Allocate a real-mode callback (DPMI 0.9 0303h): ds:esi the protected-mode procedure,
         // es:edi its real-mode call structure -> cx:dx the real-mode address that calls it;
@@ -796,7 +1157,7 @@ fn map_absent(ctx: &mut Context, phys: u32, size: u32) -> Option<u32> {
 /// - a real-mode callback (0303h): its protected-mode procedure.
 /// A procedure of the program's own (real-mode code it copied into conventional memory) can't
 /// run: refused, CF set (logged).
-fn real_mode_call(ctx: &mut Context, at: u32) {
+fn real_mode_call(ctx: &mut Context, at: u32, iret: bool) {
     let rm = RmRegs::read(ctx, at);
     let (vseg, vofs) = super::bios_vector(0);
     if rm.cs == vseg && (vofs..=vofs + 0xff).contains(&rm.ip) {
@@ -820,11 +1181,9 @@ fn real_mode_call(ctx: &mut Context, at: u32) {
     if run_callback_with(ctx, (rm.cs, rm.ip), at, false) {
         return;
     }
-    todo_once(format!(
-        "DPMI 0301h/0302h: the program's own real-mode procedure at {:04x}:{:04x} (no real-mode code runs here)",
-        rm.cs, rm.ip
-    ));
-    fail(ctx, 0x8001);
+    // The program's own real-mode procedure: interpreted.
+    let frame = if iret { Frame::Iret } else { Frame::Far };
+    run_rm_code(ctx, at, (rm.cs, rm.ip), frame);
 }
 
 /// A real-mode interrupt handler at `cs_ip` (int 1Ch's) that is one of the program's 0303h
@@ -1098,7 +1457,7 @@ mod tests {
     #[test]
     fn selectors_fixed_never_handed_out() {
         let mut s = Selectors::new();
-        for sel in [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA] {
+        for sel in Selectors::FIXED {
             assert!(!s.free(sel));
         }
         let mut seen = Vec::new();
@@ -1106,7 +1465,7 @@ mod tests {
             seen.push(sel >> 3);
         }
         assert_eq!(seen.len(), 8192 - 64);
-        for sel in [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA] {
+        for sel in Selectors::FIXED {
             assert!(!seen.contains(&(sel >> 3)));
         }
         // Exhausted: none left, even for 0002h, and a large run fails without overflowing.

@@ -22,6 +22,7 @@
 
 pub(crate) mod bios;
 mod dpmi;
+mod exc;
 pub(crate) mod files;
 mod fm;
 pub(crate) mod hw;
@@ -45,6 +46,20 @@ pub const SEL_CODE: u16 = 0x170;
 pub const SEL_DATA: u16 = 0x178;
 pub const SEL_PSP: u16 = 0x24;
 pub const SEL_ENV: u16 = 0x2c;
+/// The BIOS data area (real-mode segment 0040h, linear 400h) at selector 0040h, as DOS/4GW
+/// and Windows' DPMI host (its KERNEL exports the selector as __0040H) give it: code written
+/// for real mode that loads 40h into a segment register keeps reading the BIOS data area. The
+/// IHNM demo's retrace wait (4299fdh) loads DS=40h and reads the CRTC port at 40h:63h; with
+/// base 0 it read the IVT and spun on a port no device answers. Below the first selector DPMI
+/// 0000h hands out, so never allocated.
+pub const SEL_BIOS_DATA: u16 = 0x40;
+/// The host's locked stack for hardware interrupts (ISR_STACK): base 0 like SEL_DATA, but a
+/// selector of its own. DPMI 0.9 ("Hardware Interrupts"): the host switches to a locked stack
+/// it provides, so a handler sees an SS that isn't the program's. Watcom's stack check
+/// (__CHK) relies on that: it reports "Stack Overflow!" only when SS is the program's own and
+/// ESP is below the program's stack (X-COM's timer handler, issue 1503). Below the first
+/// selector DPMI 0000h hands out, so never allocated.
+pub const SEL_ISR_STACK: u16 = 0x180;
 
 /// Real-mode memory.
 const PSP: u32 = 0x1000;
@@ -74,11 +89,15 @@ const HEAP_MAX: u32 = vga::LFB_BASE;
 pub const DEFAULT_HANDLER: u32 = 0x000f_f000;
 /// The default handler of IRQ0, which counts the BIOS ticks.
 pub const DEFAULT_TIMER: u32 = 0x000f_f010;
-/// The bytes at DEFAULT_HANDLER and DEFAULT_TIMER. Never executed (the addresses are dispatch
-/// keys for default_handler and default_timer); a program that looks sees a handler that isn't
-/// a bare IRET, as a DPMI host's default handlers, which reflect the interrupt to real mode
-/// (DPMI 0.9 spec, "Interrupts"), aren't. UD2 (0F 0B; Intel SDM vol. 2) in case anything ever
-/// does run them as code.
+/// The host's default processor exception handler (DPMI 0202h for an exception no 0203h set):
+/// a program's handler that doesn't handle the exception chains here (exc.rs; issue 1535). Under
+/// 1 MB beside the others, for the same reason: a program may read the code 0202h points at.
+pub const DEFAULT_EXCEPTION: u32 = 0x000f_f020;
+/// The bytes at DEFAULT_HANDLER, DEFAULT_TIMER and DEFAULT_EXCEPTION. Never executed (the
+/// addresses are dispatch keys for default_handler, default_timer and default_exception); a
+/// program that looks sees a handler that isn't a bare IRET, as a DPMI host's default handlers,
+/// which reflect the interrupt to real mode (DPMI 0.9 spec, "Interrupts"), aren't. UD2 (0F 0B;
+/// Intel SDM vol. 2) in case anything ever does run them as code.
 pub const DEFAULT_CODE: [u8; 2] = [0x0f, 0x0b];
 
 static STATE: LazyLock<SingleThreader<RefCell<State>>> =
@@ -91,6 +110,11 @@ pub fn state() -> RefMut<'static, State> {
 pub struct State {
     /// Protected-mode interrupt vectors (selector, offset).
     pub pm_vectors: Vec<(u16, u32)>,
+    /// Processor exception handlers (selector, offset) set with DPMI 0203h, exceptions
+    /// 00h-1Fh; None: the host's default (exc.rs).
+    pub exc_handlers: [Option<(u16, u32)>; 32],
+    /// Set by default_exception: the program's exception handler chained to the host's default.
+    pub exc_unhandled: bool,
     pub dos_mem: dpmi::Arena,
     pub heap: dpmi::Arena,
     /// Where the program's objects end (page-aligned): its flat block (int 21h 4Ah on its
@@ -132,6 +156,8 @@ impl State {
     fn new() -> Self {
         let heap_end = heap_end();
         State {
+            exc_handlers: [None; 32],
+            exc_unhandled: false,
             pm_vectors: (0..256)
                 .map(|n| {
                     (
@@ -239,6 +265,14 @@ fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
     setup_psp(memory, args, exe_path);
 }
 
+/// The bases of the fixed selectors that aren't flat: the PSP, the environment and the BIOS
+/// data area.
+pub(crate) fn set_fixed_bases() {
+    runtime::dos::set_seg_base(SEL_PSP, PSP);
+    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    runtime::dos::set_seg_base(SEL_BIOS_DATA, 0x400);
+}
+
 /// The BIOS's part of real-mode memory, the same for both layers: the IVT and the BIOS data
 /// area.
 pub(crate) fn setup_bios(memory: &mut Memory) {
@@ -255,7 +289,7 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
     }
     memory.write::<u8>(0xfff53, 0xcf); // iret
     // The flat layer's default protected-mode handlers (DEFAULT_HANDLER).
-    for at in [DEFAULT_HANDLER, DEFAULT_TIMER] {
+    for at in [DEFAULT_HANDLER, DEFAULT_TIMER, DEFAULT_EXCEPTION] {
         for (i, &b) in DEFAULT_CODE.iter().enumerate() {
             memory.write::<u8>(at.wrapping_add(i as u32), b);
         }
@@ -329,6 +363,18 @@ fn setup_psp(memory: &mut Memory, args: &str, exe_path: &str) {
 fn default_handler(ctx: &mut Context) -> Cont {
     let eip = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
     ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(12); // eip, cs, eflags
+    ctx.indirect32(eip)
+}
+
+/// The default exception handler's code (see DEFAULT_EXCEPTION): reached by a jump with the
+/// DPMI 0.9 4.5 frame on the stack (return EIP, return CS, error code, ...), either from the
+/// trampoline or from dispatch, whose run_builtin has already taken the return EIP and put its
+/// own marker in its place (as default_handler). Marks the exception unhandled and returns to
+/// the host (exc.rs deliver), the stack at the frame's error code.
+pub(crate) fn default_exception(ctx: &mut Context) -> Cont {
+    state().exc_unhandled = true;
+    let eip = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
+    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8); // return eip, return cs
     ctx.indirect32(eip)
 }
 
@@ -486,18 +532,19 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     }
     log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
-    runtime::dos::set_seg_base(SEL_PSP, PSP);
-    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    set_fixed_bases();
     runtime::dos::set_hooks(runtime::dos::Hooks {
         int: interrupt,
         port_in: hw::port_in,
         port_out: hw::port_out,
     });
+    runtime::set_divide_error_hook(exc::divide_error);
 
     let mut blocks: Vec<(u32, runtime::ContFn)> = exe.blocks.to_vec();
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
     blocks.push((DEFAULT_HANDLER, default_handler));
     blocks.push((DEFAULT_TIMER, default_timer));
+    blocks.push((DEFAULT_EXCEPTION, default_exception));
     blocks.sort_by_key(|(a, _)| *a);
     let blocks: &'static [(u32, runtime::ContFn)] = Box::leak(blocks.into_boxed_slice());
     // Nothing is laid out past the image, the heap and the VBE framebuffer: accesses there log
@@ -675,11 +722,24 @@ pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
 /// `call_handler` with the procedure's DS and ES (a real-mode callback's: DPMI 0.9 0303h gives
 /// it DS:ESI and ES:EDI as selector:offset).
 pub fn call_handler_with(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
-    watch_check(ctx, "before handler");
+    // The program's state when interrupted, for the watch line: only with THESEUS_WATCH.
+    let interrupted = watch_addr().map(|_| {
+        let r = &ctx.cpu.regs;
+        format!(
+            "{:x} ecx={:x} edx={:x} esi={:x} edi={:x} trail {:x?}",
+            ctx.cont_pc,
+            r.ecx,
+            r.edx,
+            r.esi,
+            r.edi,
+            stack_trail(ctx)
+        )
+    });
+    watch_check(ctx, "before handler", interrupted.as_deref());
     let outer = HANDLER_NOW.swap(handler, Ordering::Relaxed);
     call_handler_inner(ctx, handler, hw, ds_es);
     HANDLER_NOW.store(outer, Ordering::Relaxed);
-    watch_check(ctx, "in handler");
+    watch_check(ctx, "in handler", interrupted.as_deref());
 }
 
 fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
@@ -691,7 +751,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
     // ESP may not point at a stack at all (Build's slopevlin walks ESP through a table).
     if hw && !(ISR_STACK.0..ISR_STACK.1).contains(&ctx.cpu.regs.esp) {
         ctx.cpu.regs.esp = ISR_STACK.1;
-        ctx.cpu.regs.ss = SEL_DATA;
+        ctx.cpu.regs.ss = SEL_ISR_STACK;
     }
     let esp = ctx.cpu.regs.esp;
     ctx.push32(saved_flags.bits() & !0x200 | runtime::dos::if_bit());
@@ -736,6 +796,8 @@ fn serve_interrupts(ctx: &mut Context) {
     deliver_pending(ctx);
     if frames > 0 {
         pace::frames_done(ctx, frames);
+    } else {
+        pace::serve_owed(ctx);
     }
 }
 
@@ -797,6 +859,11 @@ pub fn deliver_pending(ctx: &mut Context) {
         if !runtime::dos::interrupts_enabled() {
             break;
         }
+        // Interpreted real-mode code (DPMI 0300h-0302h) keeps its own IF in its flags (cli/sti
+        // run in the interpreter).
+        if dpmi::in_real_code() && ctx.cpu.real_mode && ctx.cpu.flags.bits() & 0x200 == 0 {
+            break;
+        }
         let next = {
             let mut st = state();
             if st.in_irq {
@@ -828,16 +895,35 @@ pub fn deliver_pending(ctx: &mut Context) {
         // The one difference between the layers: where the interrupt goes. A real-mode
         // program's handlers are in the IVT (crate::irq16); a flat program's are its
         // protected-mode vectors.
-        if ctx.cpu.real_mode {
+        // A flat program's real-mode code running in the interpreter (DPMI 0300h-0302h, a
+        // reflected IRQ) is interrupted the DPMI way: the protected-mode handler if the program
+        // installed one, otherwise its real-mode handler (DPMI 0.9, "Interrupts").
+        let in_rm_code = dpmi::in_real_code();
+        if ctx.cpu.real_mode && !in_rm_code {
             crate::irq16(ctx, vector);
+        } else if handler == DEFAULT_HANDLER {
+            dpmi::reflect_irq(ctx, vector);
         } else {
+            // Protected mode for the handler: segment registers that are selectors (the real-
+            // mode code's paragraphs come back after it).
+            let rm = (ctx.cpu.regs, ctx.cpu.real_mode);
+            if in_rm_code {
+                let r = &mut ctx.cpu.regs;
+                (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
+                // The real-mode stack's offset may fall inside ISR_STACK: start at its top (no
+                // handler is running: in_irq).
+                (r.ss, r.esp) = (SEL_ISR_STACK, ISR_STACK.1);
+                ctx.cpu.real_mode = false;
+            }
             match handler {
                 DEFAULT_TIMER => {
                     bios_tick(&mut ctx.memory);
                     user_tick(ctx, false);
                 }
-                DEFAULT_HANDLER => {}
                 h => call_handler(ctx, h, true),
+            }
+            if in_rm_code {
+                (ctx.cpu.regs, ctx.cpu.real_mode) = rm;
             }
         }
         let mut st = state();
@@ -854,15 +940,18 @@ pub fn watch_addr() -> Option<u32> {
     *W.get_or_init(|| host::env_var("THESEUS_WATCH").and_then(|v| u32::from_str_radix(&v, 16).ok()))
 }
 
-fn watch_check(ctx: &Context, when: &str) {
+/// `interrupted`: the program's address when the handler was called (after it runs, cont_pc is
+/// the handler's).
+fn watch_check(ctx: &Context, when: &str, interrupted: Option<&str>) {
     static LAST: AtomicU32 = AtomicU32::new(0);
     if let Some(w) = watch_addr() {
         let v = ctx.memory.read::<u32>(w);
         let old = LAST.swap(v, Ordering::Relaxed);
         if v != old {
             log::warn!(
-                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x})",
-                ctx.cont_pc
+                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x}{})",
+                ctx.cont_pc,
+                interrupted.map_or(String::new(), |i| format!(", interrupted at {i}"))
             );
         }
     }

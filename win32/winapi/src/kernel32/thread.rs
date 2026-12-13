@@ -43,6 +43,44 @@ pub struct TEB {
     pub TlsSlots: [u32; 64],
 }
 
+thread_local! {
+    /// The thread locale of a context without a TEB (unit tests; 0 = not set yet).
+    static NO_TEB_LOCALE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The address of the running thread's TEB CurrentLocale (Windows: TEB 0xc4, TEB64 0x108), None
+/// without a TEB.
+fn current_locale_at(ctx: &Context) -> Option<u32> {
+    let fs = ctx.cpu.regs.fs_base;
+    if fs == 0 {
+        return None;
+    }
+    Some(fs.wrapping_add(if ctx.cpu.long_mode() { 0x108 } else { 0xc4 }))
+}
+
+/// The running thread's locale (GetThreadLocale). Wine: dlls/kernelbase/thread.c
+/// GetThreadLocale: the TEB's CurrentLocale, set to the user default the first time it is 0.
+pub fn thread_locale(ctx: &mut Context) -> u32 {
+    let lcid = match current_locale_at(ctx) {
+        Some(at) => ctx.memory.read::<u32>(at),
+        None => NO_TEB_LOCALE.with(|l| l.get()),
+    };
+    if lcid != 0 {
+        return lcid;
+    }
+    let lcid = super::locale::LCID_DEFAULT;
+    set_thread_locale(ctx, lcid);
+    lcid
+}
+
+/// Set the running thread's locale (the TEB's CurrentLocale).
+pub fn set_thread_locale(ctx: &mut Context, lcid: u32) {
+    match current_locale_at(ctx) {
+        Some(at) => ctx.memory.write::<u32>(at, lcid),
+        None => NO_TEB_LOCALE.with(|l| l.set(lcid)),
+    }
+}
+
 #[allow(unused)]
 pub fn teb<'a>(ctx: &'a mut Context) -> &'a TEB {
     let teb_ptr = Ptr::<TEB>::new(ctx.cpu.regs.fs_base);
@@ -789,10 +827,18 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 }
 
 /// A suspended thread (CREATE_SUSPENDED) starts when its count reaches 0. Returns the previous
-/// count.
+/// count. A child process's thread handle keeps its own count (child.rs).
+// Wine: dlls/kernelbase/thread.c ResumeThread (server/thread.c resume_thread)
 #[win32_derive::dllexport]
 pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
     let prev = match kernel32::lock().objects.get_mut(hThread) {
+        Some(Object::Process(p)) if p.thread => {
+            return p
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resume_thread();
+        }
         Some(Object::Thread(t)) => {
             let prev = t.suspend;
             t.suspend = prev.saturating_sub(1);
@@ -830,10 +876,23 @@ pub fn self_suspended() -> bool {
 /// The count goes up. Threads take turns (gil.rs), so another thread isn't running now: it
 /// stays where it is (in a wait, or waiting for its turn) until ResumeThread brings the count
 /// back to 0. A thread suspending itself hands the turn over now. Returns the previous count.
-/// (The Dark Engine's worker threads suspend themselves when told to stop.)
+/// (The Dark Engine's worker threads suspend themselves when told to stop.) A child process's
+/// thread handle keeps its own count (child.rs).
+// Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
+        Some(Object::Process(p)) if p.thread => {
+            let r = p
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .suspend_thread();
+            return r.unwrap_or_else(|err| {
+                kernel32::set_last_error(err);
+                u32::MAX
+            });
+        }
         // An ended thread can't be suspended (Wine: server/thread.c suspend_thread handler,
         // STATUS_ACCESS_DENIED; Wine's thread.c:609-610).
         Some(Object::Thread(t)) if t.exit_code.is_some() => {

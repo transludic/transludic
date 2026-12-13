@@ -17,17 +17,41 @@ pub mod surface;
 mod surface1;
 mod surface7;
 #[cfg(test)]
+mod tests_attach;
+#[cfg(test)]
+mod tests_caps;
+#[cfg(test)]
+mod tests_clipper_vtable;
+#[cfg(test)]
+mod tests_color_key;
+#[cfg(test)]
+mod tests_cubemap;
+#[cfg(test)]
 mod tests_dc_pitch;
+#[cfg(test)]
+mod tests_depth_fill;
 #[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
 mod tests_enum_surfaces;
+#[cfg(test)]
+mod tests_exclusive_mode;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
 mod tests_getdc;
 #[cfg(test)]
 mod tests_getdc_lock;
+#[cfg(test)]
+mod tests_lock_desc_size;
+#[cfg(test)]
+mod tests_lost_device;
+#[cfg(test)]
+mod tests_pitch;
+#[cfg(test)]
+mod tests_primary_palette;
+#[cfg(test)]
+mod tests_primary_present;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
@@ -110,6 +134,21 @@ pub struct State {
 }
 
 impl State {
+    /// The live DirectDraw object of a generation (the object a surface was made by,
+    /// Surface::ddraw_generation), current or replaced.
+    pub fn ddraw_of_generation(&self, generation: u64) -> Option<RefMut<'_, DirectDraw>> {
+        RefMut::filter_map(self.ddraw.borrow_mut(), |ddraw| {
+            ddraw.as_mut().filter(|dd| dd.generation == generation)
+        })
+        .ok()
+        .or_else(|| {
+            RefMut::filter_map(self.replaced.borrow_mut(), |r| {
+                r.iter_mut().find(|dd| dd.generation == generation)
+            })
+            .ok()
+        })
+    }
+
     /// The live DirectDraw object `ptr` is an interface of, or None (a released or unknown
     /// object: callers answer DDERR_INVALIDOBJECT).
     pub fn get_ddraw(&self, ptr: u32) -> Option<RefMut<'_, DirectDraw>> {

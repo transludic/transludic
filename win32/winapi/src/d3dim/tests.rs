@@ -14,6 +14,8 @@ use super::*;
 use crate::ddraw::{DirectDrawCreate, IDirectDraw, IDirectDrawSurface};
 use crate::test_util::{context_with, in_own_process};
 
+mod color_key;
+
 const WINE: &str = include_str!("wine_probe_d3dim.txt");
 
 /// Lines whose answer differs from Wine's on purpose: the label and the reason.

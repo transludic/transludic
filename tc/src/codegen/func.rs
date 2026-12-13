@@ -1498,6 +1498,49 @@ impl<'a> CodeGen<'a> {
         )
     }
 
+    /// Function mode's divide-error path (see math.rs codegen_divide): all of the function's
+    /// state to ctx, as for a translation gap, for the handler to see and change; then either
+    /// the division completes truncated (no handler: nothing changed), the code carries on
+    /// after the instruction with the state the handler left, or it leaves for where the
+    /// handler resumed. Lifted frame slots are written through (frame.rs); a handler that
+    /// writes the faulting function's locals isn't covered.
+    pub(super) fn func_divide_error(
+        &self,
+        mode: &FnMode,
+        ip: u32,
+        next: u32,
+        trunc: &str,
+    ) -> String {
+        let (mut pre, mut back, mut fpu_back) = (String::new(), String::new(), String::new());
+        if let Some(d) = self.fpu_depth.get() {
+            pre.push_str(&Self::fpu_to_ctx(d));
+            pre.push(' ');
+            fpu_back = Self::fpu_from_ctx(d);
+        }
+        if mode.fpu.is_some() {
+            pre.push_str("ctx.cpu.fpu.cc = fcc; ");
+            back.push_str("fcc = ctx.cpu.fpu.cc; ");
+        }
+        let reload = if long_mode() {
+            "regs.reload64(&ctx.cpu64.regs);"
+        } else {
+            "regs.reload(&ctx.cpu.regs);"
+        };
+        let mmx = if mode.mmx {
+            " mmx.reload(&ctx.cpu.mmx);"
+        } else {
+            ""
+        };
+        format!(
+            "{pre}{} ctx.cpu.flags = flags.to_flags(); \
+             match ctx.divide_error({ip:#x}, {next:#x}, y == 0) {{ \
+             None => {{ {fpu_back} {trunc}(x, y) }} \
+             Some(to) if to == {next:#x} => {{ {reload}{mmx} flags = LFlags::from_flags(ctx.cpu.flags); {fpu_back} {back}break 'de }} \
+             Some(to) => {{ ctx.unwinding = true; return to; }} }}",
+            self.spill_full(mode)
+        )
+    }
+
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
@@ -1544,7 +1587,9 @@ impl<'a> CodeGen<'a> {
             ),
             None => {
                 log::warn!("function-mode jump to unknown block {t:08x}");
-                format!("{spill} return ctx.dispatch({t:#x});")
+                // The flags too: the code there may read them (SSHOCK.EXE's divide-error
+                // handler jumps to an instruction it writes, then branches on its own flags).
+                format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
             }
         }
     }
@@ -1616,8 +1661,11 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let text = self.buf.split_off(start);
-        self.buf
-            .push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
+        let text = localize(&text, mode.mmx, mode.fpu.is_some());
+        let text = super::math::expand_divide_errors(&text, |ip, next, trunc| {
+            self.func_divide_error(mode, ip, next, trunc)
+        });
+        self.buf.push_str(&text);
         let check = self.frame_store_check(&instr.iced);
         self.buf.push_str(&check);
     }
@@ -1636,6 +1684,10 @@ impl<'a> CodeGen<'a> {
             _ => return None,
         };
         let last = body.last()?;
+        // A compare the program may rewrite (smc.rs) isn't the one to regenerate.
+        if super::smc::in_site(last.iced.ip32()) {
+            return None;
+        }
         let cmp = &last.iced;
         // A cmp that became a translation gap has no operands to compare (issue 881).
         if cmp.mnemonic() != Mnemonic::Cmp || self.last_gap == Some(last.ip.to_addr()) {
@@ -1833,7 +1885,31 @@ impl<'a> CodeGen<'a> {
                 None => {}
             }
         }
-        for instr in body {
+        let mut skip = 0;
+        for (k, instr) in body.iter().enumerate() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            // Instructions the program rewrites (smc.rs). The interpreter's exit is appended
+            // as is: localize would rewrite its spill to ctx.
+            match self.smc_emit(body, k) {
+                super::smc::SiteEmit::None => {}
+                super::smc::SiteEmit::Check(site) => {
+                    let what = Self::smc_what(site);
+                    // Resume at this instruction (a jump may enter a site in its middle).
+                    let exit = format!("{};", self.gap_exit(mode, instr.iced.ip32(), &what));
+                    self.gen_smc_check(site, instr.iced.ip32(), &exit, "mem");
+                }
+                super::smc::SiteEmit::Full(site, n) => {
+                    let what = Self::smc_what(site);
+                    let exit = format!("{};", self.gap_exit(mode, site.start, &what));
+                    let mut emit = |cg: &mut Self, i: &Instr| cg.gen_func_instr(i, mode);
+                    self.gen_smc_site(site, &body[k..k + n], &mut emit, &exit, "mem");
+                    skip = n - 1;
+                    continue;
+                }
+            }
             self.gen_func_instr(instr, mode);
         }
         if !is_terminator {
@@ -2047,8 +2123,19 @@ impl<'a> CodeGen<'a> {
                     call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
                     (reload, check) = (String::new(), String::new());
                 }
+                let far = last.iced.op0_kind() == OpKind::Memory
+                    && last.iced.memory_size() == iced_x86::MemorySize::SegPtr32;
                 let push = if long_mode() {
                     format!("push64(&mut regs, &mut mem, {next:#x})")
+                } else if far && self.module.is_flat_dos() {
+                    // `call fword ptr [m]` (m16:32) in a flat DOS program: Intel SDM CALL, far
+                    // call: CS then EIP, 4 bytes each, which the callee's retf or iretd pops
+                    // (X-COM's timer handler chains to the old int 08h vector with `pushfd;
+                    // call fword ptr [old]`; issue 1505). The offset is the target; CS stays the
+                    // flat code selector's, as every flat code segment has base 0.
+                    format!(
+                        "push32(&mut regs, &mut mem, ctx.get_sreg(1) as u32); push32(&mut regs, &mut mem, {next:#x})"
+                    )
                 } else {
                     format!("push32(&mut regs, &mut mem, {next:#x})")
                 };

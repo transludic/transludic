@@ -1,0 +1,361 @@
+//! Lost surfaces as Wine's dlls/ddraw/tests/ddraw7.c test_lost_device and ddraw1.c test_flip
+//! check them (issue 1580): entering exclusive mode (again, or on another window) loses the
+//! surfaces (Wine: ddraw_set_cooperative_level, exclusive_window; Windows also on the same window
+//! after a non-exclusive level, ddraw1.c:5516); a lost surface's Flip and GetAttachedSurface are
+//! DDERR_SURFACELOST (ddraw_surface1_Flip, ddraw_surface7_GetAttachedSurface); while the
+//! exclusive window is deactivated Restore is DDERR_WRONGMODE (ddraw_surface7_Restore).
+// provenance: wine-informed dlls/ddraw/tests/ddraw7.c test_lost_device
+
+use std::{cell::RefCell, rc::Rc};
+
+use super::*;
+use crate::{
+    FromABIParam, Ptr,
+    test_util::{CALLBACK_4, CALLBACK_A, ON_CALLBACK, context_of, in_own_process},
+    user32::{CreateWindowExA, HWND, RegisterClassExA},
+};
+use runtime::Context;
+
+const OUT: u32 = 0x2010;
+const CAPS: u32 = 0x2080;
+const DESC: u32 = 0x2100;
+const EXCLUSIVE_FULLSCREEN: u32 = 0x10 | 0x1;
+const NORMAL: u32 = 0x8;
+const TEST_PROC: u32 = CALLBACK_4;
+const HOOK: u32 = CALLBACK_A;
+
+fn setup(dll: &str) -> (Context, u32) {
+    let mut ctx = context_of(0x20_0000);
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+    crate::kernel32::register_export(dll, focus_window::EXPORT, HOOK);
+    unsafe {
+        IDirectDraw::VTABLE = 0x8100;
+        IDirectDrawSurface::VTABLE = 0x8110;
+    }
+    let log: Rc<RefCell<Vec<(u32, u32, u32)>>> = Rc::default();
+    let l = log.clone();
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
+            // HOOK (a five-argument callback) stands for ddraw's procedure, which takes four:
+            // messages user32 sends the subclassed window (SetCooperativeLevel's activation)
+            // must not pop a fifth. Only the program's procedure is logged.
+            if addr == HOOK {
+                ctx.cpu.regs.esp -= 4;
+            } else {
+                l.borrow_mut().push((addr, a[0], a[1]));
+            }
+            ctx.cpu.regs.eax = u32::from(a[1] == 0x81); // WM_NCCREATE
+        }))
+    });
+    let name = 0x1_0400;
+    crate::guest::write_bytes(&mut ctx.memory, name, b"ddraw_test_wndproc_wc\0");
+    let wcx: [u32; 12] = [48, 0, TEST_PROC, 0, 0, 0x40_0000, 0, 0, 0, 0, name, 0];
+    ctx.memory.write(0x1_0900, wcx);
+    let _ = RegisterClassExA(&mut ctx, 0x1_0900);
+    let hwnd = CreateWindowExA(
+        &mut ctx,
+        0,
+        Ptr::new(name),
+        Ptr::new(0),
+        0x0100_0000 | 0x00c0_0000, // WS_MAXIMIZE | WS_CAPTION
+        0,
+        0,
+        FromABIParam::from_abi(640),
+        FromABIParam::from_abi(480),
+        HWND::null(),
+        0,
+        0,
+        Ptr::new(0),
+    );
+    assert!(!hwnd.is_null());
+    (ctx, hwnd.to_raw())
+}
+
+/// An exclusive DirectDraw object on the test window with a primary flip chain of one back
+/// buffer.
+fn exclusive_flip_chain() -> (Context, u32, u32, u32) {
+    let (mut ctx, w) = setup("ddraw");
+    let ctx_ = &mut ctx;
+    assert_eq!(DirectDrawCreate(ctx_, 0, OUT, 0), DD::OK);
+    let dd = ctx_.memory.read::<u32>(OUT);
+    assert_eq!(
+        IDirectDraw::SetCooperativeLevel(ctx_, dd, w, EXCLUSIVE_FULLSCREEN),
+        DD::OK
+    );
+    ctx_.memory[DESC..][..108].fill(0);
+    ctx_.memory.write::<u32>(DESC, 108);
+    ctx_.memory.write::<u32>(DESC + 4, 0x1 | 0x20); // CAPS | BACKBUFFERCOUNT
+    ctx_.memory.write::<u32>(DESC + 20, 1);
+    ctx_.memory.write::<u32>(DESC + 104, 0x200 | 0x8 | 0x10); // PRIMARYSURFACE | COMPLEX | FLIP
+    assert_eq!(IDirectDraw::CreateSurface(ctx_, dd, DESC, OUT, 0), DD::OK);
+    let primary = ctx_.memory.read::<u32>(OUT);
+    (ctx, dd, w, primary)
+}
+
+/// ddraw1.c test_flip 5503-5516 and ddraw7.c test_lost_device 10867-10877: a non-exclusive level
+/// keeps the surfaces, entering exclusive mode again loses them; Flip and GetAttachedSurface of
+/// the lost primary are DDERR_SURFACELOST until Restore.
+#[test]
+fn entering_exclusive_mode_loses_the_surfaces() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::entering_exclusive_mode_loses_the_surfaces"
+        ),
+        || {
+            let (mut ctx, dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            // Exclusive again on the same window, still exclusive: nothing is lost.
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, NORMAL | 0x1),
+                DD::OK
+            );
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_SURFACELOST
+            );
+            ctx.memory.write::<u32>(CAPS, 0x4); // DDSCAPS_BACKBUFFER
+            ctx.memory.write::<u32>(OUT, 0xdead);
+            assert_eq!(
+                IDirectDrawSurface::GetAttachedSurface(ctx, primary, CAPS, OUT),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+            assert_eq!(IDirectDrawSurface::Restore(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+            assert_eq!(
+                IDirectDrawSurface::GetAttachedSurface(ctx, primary, CAPS, OUT),
+                DD::OK
+            );
+        },
+    );
+}
+
+/// ddraw7.c test_lost_device 10736-10777: while the exclusive window is deactivated the primary
+/// is lost, Flip is DDERR_SURFACELOST and Restore DDERR_WRONGMODE; after the activation the
+/// surface stays lost until Restore, which then works.
+#[test]
+fn deactivated_device_restore_is_wrongmode() {
+    in_own_process(
+        concat!(module_path!(), "::deactivated_device_restore_is_wrongmode"),
+        || {
+            let (mut ctx, dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0); // WM_ACTIVATEAPP(FALSE)
+            assert_eq!(
+                crate::ddraw::methods::test_cooperative_level(dd),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(IDirectDrawSurface::Restore(ctx, primary), DD::ERR_WRONGMODE);
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST
+            );
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0); // WM_ACTIVATEAPP(TRUE)
+            assert_eq!(crate::ddraw::methods::test_cooperative_level(dd), DD::OK);
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(IDirectDrawSurface::Restore(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+        },
+    );
+}
+
+/// ddraw1.c test_cross_device_blt 11455-11480 (issue 1582): an exclusive object's primary flips
+/// while a second, non-exclusive object exists (Flip asks the surface's own object), and a new
+/// surface reads as zeros.
+#[test]
+fn flip_asks_the_surfaces_own_object_and_new_surfaces_are_zero() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::flip_asks_the_surfaces_own_object_and_new_surfaces_are_zero"
+        ),
+        || {
+            let (mut ctx, _dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd2 = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd2, w, NORMAL),
+                DD::OK
+            );
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory
+                .write::<[u32; 3]>(DESC + 4, [0x1 | 0x2 | 0x4, 4, 4]);
+            ctx.memory.write::<u32>(DESC + 104, 0x40 | 0x800); // OFFSCREENPLAIN | SYSTEMMEMORY
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd2, DESC, OUT, 0), DD::OK);
+            let s = ctx.memory.read::<u32>(OUT);
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            assert_eq!(IDirectDrawSurface::Lock(ctx, s, 0, DESC, 0x1, 0), DD::OK);
+            let (bits, pitch) = (
+                ctx.memory.read::<u32>(DESC + 36),
+                ctx.memory.read::<u32>(DESC + 16),
+            );
+            for y in 0..4 {
+                for x in 0..pitch {
+                    assert_eq!(ctx.memory.read::<u8>(bits + y * pitch + x), 0, "({x},{y})");
+                }
+            }
+            assert_eq!(IDirectDrawSurface::Unlock(ctx, s, 0), DD::OK);
+        },
+    );
+}
+
+/// ddraw7.c test_lost_device 10867-10877 with a second, later object alive (the older one is
+/// exclusive and no longer the current one): re-entering exclusive mode loses the older object's
+/// surfaces only, and Restore of its primary accounts for its own mode change (Wine:
+/// ddraw_update_lost_surfaces(surface->ddraw)), so Flip works again. The newer object's surface
+/// is not lost.
+#[test]
+fn older_exclusive_objects_restore_clears_its_own_change() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::older_exclusive_objects_restore_clears_its_own_change"
+        ),
+        || {
+            let (mut ctx, dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd2 = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd2, w, NORMAL),
+                DD::OK
+            );
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory
+                .write::<[u32; 3]>(DESC + 4, [0x1 | 0x2 | 0x4, 4, 4]);
+            ctx.memory.write::<u32>(DESC + 104, 0x40); // OFFSCREENPLAIN (video memory)
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd2, DESC, OUT, 0), DD::OK);
+            let other = ctx.memory.read::<u32>(OUT);
+
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, NORMAL | 0x1),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, other), DD::OK);
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(IDirectDrawSurface::Restore(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, other), DD::OK);
+        },
+    );
+}
+
+/// ddraw7.c test_coop_level_mode_set exclusive_focus_loss_messages (3245-3259, test_proc 822):
+/// on the exclusive window's deactivation the display mode is restored (WM_WINDOWPOSCHANGING ..
+/// WM_DISPLAYCHANGE) while TestCooperativeLevel is still DD_OK; the device is lost only after
+/// that (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_activate: wined3d_restore_display_modes,
+/// then device_parent_activate(FALSE), then ShowWindow(SW_MINIMIZE)). The restore's
+/// WM_DISPLAYCHANGE reaches device_process_message first (wined3d/device.c:5691-5694), whose
+/// device_parent_mode_changed marks the surfaces NOT_RESTORED (ddraw.c:5036-5040) before the
+/// program's handler runs: there IsLost is already DDERR_SURFACELOST.
+#[test]
+fn deactivation_restores_the_mode_before_the_device_is_lost() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::deactivation_restores_the_mode_before_the_device_is_lost"
+        ),
+        || {
+            let (mut ctx, dd, w, _primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);
+            // A video-memory surface made after the mode change (its creation accounts for the
+            // change: Wine ddraw_surface_create -> ddraw_update_lost_surfaces) is not lost.
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory.write::<u32>(DESC + 4, 0x1 | 0x2 | 0x4); // CAPS | HEIGHT | WIDTH
+            ctx.memory.write::<u32>(DESC + 8, 16);
+            ctx.memory.write::<u32>(DESC + 12, 16);
+            ctx.memory.write::<u32>(DESC + 104, 0x40); // OFFSCREENPLAIN
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let surface = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, surface), DD::OK);
+            let states: Rc<RefCell<Vec<(u32, DD, DD)>>> = Rc::default();
+            let st = states.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
+                    if addr == HOOK {
+                        ctx.cpu.regs.esp -= 4;
+                        let coop = crate::ddraw::methods::test_cooperative_level(dd);
+                        let lost = IDirectDrawSurface::IsLost(ctx, surface);
+                        st.borrow_mut().push((a[1], coop, lost));
+                    }
+                    ctx.cpu.regs.eax = 0;
+                }))
+            });
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0); // WM_ACTIVATEAPP(FALSE)
+            let states = states.borrow();
+            let first = states.iter().find(|s| s.0 == 0x0046); // WM_WINDOWPOSCHANGING
+            assert_eq!(
+                first.map(|s| (s.1, s.2)),
+                Some((DD::OK, DD::OK)),
+                "{states:x?}"
+            );
+            let display = states.iter().find(|s| s.0 == 0x007e); // WM_DISPLAYCHANGE
+            assert_eq!(
+                display.map(|s| (s.1, s.2)),
+                Some((DD::OK, DD::ERR_SURFACELOST)),
+                "{states:x?}"
+            );
+            assert_eq!(
+                crate::ddraw::methods::test_cooperative_level(dd),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+        },
+    );
+}

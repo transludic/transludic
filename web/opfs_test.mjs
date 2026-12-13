@@ -82,7 +82,11 @@ class DirH {
 const fs = { root: new DirH(""), getFileDelay: 0, writeDelay: 0, writes: 0, syncOnly: false, quota: Infinity, failWrite: false, aborts: 0 };
 globalThis.FileSystemFileHandle = FileH;
 Object.defineProperty(globalThis, "navigator", {
-  value: { storage: { getDirectory: async () => fs.root, estimate: async () => ({ quota: 1e12, usage: 0 }) } },
+  value: { storage: { getDirectory: async () => {
+    // (WebKit's private browsing, issue 1598.)
+    if (fs.noOpfs) throw new DOMException("The operation failed for an unknown transient reason (e.g. out of memory).", "UnknownError");
+    return fs.root;
+  }, estimate: async () => ({ quota: 1e12, usage: 0 }) } },
   configurable: true,
 });
 globalThis.location = { search: "?fetchtimeout=300", href: "http://x/" };
@@ -170,7 +174,7 @@ function reset() {
   fs.getFileDelay = 0;
   fs.writeDelay = 0;
   fs.writes = 0;
-  Object.assign(fs, { syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0 });
+  Object.assign(fs, { noOpfs: false, syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0 });
   Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
@@ -496,6 +500,33 @@ await test("an index row with a URL of its own (a shared file) is fetched from t
   assert(server.log.some(([p]) => p === "/shared/fonts/abc/tahoma.ttf"), "fetched from the shared URL");
   assert(!server.log.some(([p]) => p.includes("windows/Fonts")), "not from the program's files");
   assert(await read(files, "game.dat", 0, 100), "the program's own file");
+});
+
+// Issue 1598: WebKit's private browsing has no OPFS (getDirectory: UnknownError); the page died.
+await test("no OPFS (private browsing): the files open in memory, reads and saves work, downloads stay bounded", async () => {
+  reset();
+  game({ "game.dat": 1000, "big.u": 8 << 20 });
+  fs.noOpfs = true;
+  logs.length = 0;
+  const files = await open();
+  assert(files.ephemeral?.includes("UnknownError"), `flagged: ${files.ephemeral}`);
+  assert(logs.some((l) => l.includes("saves last only until the page closes")), "logged");
+  assert(await read(files, "game.dat", 0, 100), "a read");
+  assert(await read(files, "big.u", 3 * CHUNK + 5, 100), "a chunked read");
+  assert(await files.write("dir/save.sav", new Uint8Array(300).fill(7)), "a save");
+  assert(await files.write("dir/save.sav", new Uint8Array(200).fill(8)), "a save over it");
+  assert(files.list().some(([p, n]) => p === "dir/save.sav" && n === 200), "listed with its size");
+  const into = new Uint8Array(200);
+  assert((await files.read("dir/save.sav", into, 0)) && into.every((v) => v === 8), "the save reads back");
+  const out = await files.readWritten();
+  assert(out.length === 1 && out[0][0] === "dir/save.sav" && out[0][1].length === 200, `exported: ${JSON.stringify(out.map(([p, d]) => [p, d.length]))}`);
+  assert(files.memBytes > 0 && files.memBytes <= 256 << 20, `downloads in the bounded memory cache (${files.memBytes} bytes)`);
+  files.startFill(true);
+  assert(files.fill.rest.length === 0, "no fill into memory");
+  let threw = false;
+  await files.downloadAll(() => {}).catch(() => (threw = true));
+  assert(threw, "Download for offline refused");
+  assert(!(await fs.root.getDirectoryHandle("game").then(() => true, () => false)), "nothing in the (failing) OPFS");
 });
 
 if (failed) {

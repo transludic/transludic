@@ -454,10 +454,48 @@ fn volume_name_for_mount_point(path: &str, size: u32) -> Result<String, u32> {
     if logical_drives_mask() & 1u32.checked_shl(index).unwrap_or(0) == 0 {
         return Err(ERROR_FILE_NOT_FOUND);
     }
-    Ok(format!(
+    Ok(volume_guid_name(letter))
+}
+
+/// For a "\\?\Volume{GUID}\" root: Some(the drive letter whose name
+/// GetVolumeNameForVolumeMountPoint gives it), Some(None) for a GUID no drive has; None for any
+/// other name.
+fn volume_guid_drive(name: &str) -> Option<Option<u8>> {
+    let guid = name.strip_prefix("\\\\?\\")?;
+    if !(guid.len() > 9 && guid.get(..7)?.eq_ignore_ascii_case("Volume{") && guid.ends_with("}\\"))
+    {
+        return None;
+    }
+    let mask = logical_drives_mask();
+    Some((b'A'..=b'Z').find(|&l| {
+        mask & 1u32
+            .checked_shl(u32::from(l.saturating_sub(b'A')))
+            .unwrap_or(0)
+            != 0
+            && volume_guid_name(l).eq_ignore_ascii_case(name)
+    }))
+}
+
+/// The "\\?\Volume{GUID}\" name of drive `letter`.
+fn volume_guid_name(letter: u8) -> String {
+    format!(
         "\\\\?\\Volume{{6a1c3f40-9b1e-11ef-8000-0000000000{:02x}}}\\",
         letter
-    ))
+    )
+}
+
+/// The drive root ("C:\\") whose volume GUID path (volume_name_for_mount_point's) `name` is, if
+/// "\\?\Volume{...}\" as the volume's device (kernel32 tests volume.c 568-575: the
+/// "\\?\\Volume{...}\\" as the volume's device (kernel32 tests volume.c 568-575: the
+/// GetVolumeNameForVolumeMountPointA name of the Windows drive gives its information).
+fn drive_of_volume_name(name: &str) -> Option<String> {
+    let hex = name
+        .strip_prefix("\\\\?\\Volume{6a1c3f40-9b1e-11ef-8000-0000000000")?
+        .strip_suffix("}\\")?;
+    let letter = u8::from_str_radix(hex, 16).ok()?;
+    let root = format!("{}:\\", char::from(letter));
+    let canonical = volume_name_for_mount_point(&root, 50).ok()?;
+    canonical.eq_ignore_ascii_case(name).then_some(root)
 }
 
 /// GetLogicalDrives without a Context: C: and the CD-ROM's letter (file::cdrom).
@@ -546,6 +584,11 @@ fn volume_root_error(root: Option<&str>) -> Option<u32> {
     const ERROR_INVALID_NAME: u32 = 123;
     const ERROR_DIR_NOT_ROOT: u32 = 144;
     let name = root.unwrap_or("\\");
+    // A volume GUID name with its one trailing backslash passes Wine's root check and opens
+    // when the volume exists (NtOpenFile of \??\Volume{...}: ERROR_FILE_NOT_FOUND otherwise).
+    if let Some(letter) = volume_guid_drive(name) {
+        return letter.is_none().then_some(2); // ERROR_FILE_NOT_FOUND
+    }
     let full = full_path(strip_device_prefix(name));
     if let [d, b':', b'\\'] = full.as_bytes()
         && d.is_ascii_alphabetic()
@@ -580,10 +623,17 @@ pub fn GetVolumeInformationA(
     nFileSystemNameSize: u32,
 ) -> bool {
     let root = (lpRootPathName != 0).then(|| ctx.memory.read_str(lpRootPathName));
+    // A volume GUID path (GetVolumeNameForVolumeMountPoint's) names its drive's root.
+    let root = root.map(|r| drive_of_volume_name(&r).unwrap_or(r));
     if let Some(err) = volume_root_error(root.as_deref()) {
         set_last_error(err);
         return false;
     }
+    // A volume GUID name is its drive's root (the CD-ROM's is CDFS).
+    let root = match root.as_deref().and_then(volume_guid_drive) {
+        Some(Some(letter)) => Some(format!("{}:\\", char::from(letter))),
+        _ => root,
+    };
     let (label, serial, max_len, flags, fs) = match super::file::cdrom() {
         Some(cd) if is_cdrom(root) => (cd.label.as_str(), 0x1996_1108, 110, 0x8_0004, "CDFS"),
         _ => ("", 0x1234_5678, 255, 0x0000_00ff, "NTFS"),
@@ -860,12 +910,6 @@ pub fn MulDiv(_ctx: &mut Context, nNumber: i32, nNumerator: i32, nDenominator: i
     let q = (p.abs() + d.abs() / 2) / d.abs();
     let q = if (p < 0) != (d < 0) { -q } else { q };
     i32::try_from(q).unwrap_or(-1)
-}
-
-#[win32_derive::dllexport]
-pub fn GlobalAddAtomW(_ctx: &mut Context, _lpString: u32) -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0xc000);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 // provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
@@ -1199,16 +1243,29 @@ mod tests {
     }
 }
 
+/// GetThreadLocale. Wine: dlls/kernelbase/thread.c GetThreadLocale: the TEB's CurrentLocale,
+/// set to the user default (GetUserDefaultLCID, en-US here) the first time it is still 0.
 #[win32_derive::dllexport]
-pub fn GetThreadLocale(_ctx: &mut Context) -> u32 {
-    LCID_EN_US
+pub fn GetThreadLocale(ctx: &mut Context) -> u32 {
+    super::thread_locale(ctx)
 }
 
-/// Only US English is modelled: accepted and ignored.
+/// SetThreadLocale. Wine: dlls/kernelbase/thread.c SetThreadLocale: ConvertDefaultLocale first
+/// (the defaults are the user locale, a neutral language its default sublanguage); a locale
+/// other than the thread's must pass IsValidLocale(LCID_SUPPORTED), else FALSE with
+/// ERROR_INVALID_PARAMETER; then the TEB's CurrentLocale. Recorded under Wine 12 (deusex-web
+/// tools/wineprobe/codepage_thread.c): 0x400/0x800/0 give 409, 0x19 gives 419, 0x12345 fails
+/// with 87; success leaves the last error alone. Locales kernel32 doesn't carry are refused
+/// (marked in locale.rs by_lcid).
 #[win32_derive::dllexport]
-pub fn SetThreadLocale(_ctx: &mut Context, Locale: u32) -> bool {
-    if Locale & 0xffff != LCID_EN_US {
-        log::warn!("SetThreadLocale({Locale:#x}): stays US English");
+pub fn SetThreadLocale(ctx: &mut Context, Locale: u32) -> bool {
+    let lcid = super::ConvertDefaultLocale(ctx, Locale);
+    if lcid != super::thread_locale(ctx) {
+        if !super::IsValidLocale(ctx, lcid, 2 /* LCID_SUPPORTED */) {
+            super::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return false;
+        }
+        super::set_thread_locale(ctx, lcid);
     }
     true
 }
