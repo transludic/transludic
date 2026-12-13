@@ -898,9 +898,31 @@ pub fn MoveFileExW(
 /// refused before anything moves.
 // Wine: dlls/kernelbase/file.c ReplaceFileW. Wine moves `replaced` aside to a temporary file
 // and deletes it before moving the replacement in; the host's rename replaces it in one step
-// (the same result, and `replaced` survives a failed move). The flags (merge/ACL errors) and
-// the reserved arguments are ignored, as in Wine.
-fn replace_file(replaced: Option<&str>, replacement: Option<&str>, backup: Option<&str>) -> bool {
+// (the same result, and `replaced` survives a failed move). The reserved arguments are ignored,
+// as in Wine. Wine FIXMEs any dwReplaceFlags and goes on; here IGNORE_MERGE_ERRORS (0x2) and
+// IGNORE_ACL_ERRORS (0x4) need nothing (there's no merge or ACL step to fail), while
+// WRITE_THROUGH (0x1) and unknown bits are logged as ignored (faked.rs) and the call goes on.
+fn replace_file(
+    call: &'static str,
+    flags: u32,
+    replaced: Option<&str>,
+    replacement: Option<&str>,
+    backup: Option<&str>,
+) -> bool {
+    crate::faked::flags(
+        "kernel32",
+        call,
+        flags,
+        &[(0x1, "REPLACEFILE_WRITE_THROUGH")],
+    );
+    let unknown = flags & !0x7;
+    if unknown != 0 {
+        crate::faked::value(
+            "kernel32",
+            call,
+            format_args!("dwReplaceFlags {unknown:#x}"),
+        );
+    }
     let (Some(replaced), Some(replacement)) = (replaced, replacement) else {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
@@ -946,7 +968,7 @@ pub fn ReplaceFileW(
     lpReplacedFileName: Ptr<u16>,
     lpReplacementFileName: Ptr<u16>,
     lpBackupFileName: Ptr<u16>,
-    _dwReplaceFlags: u32,
+    dwReplaceFlags: u32,
     _lpExclude: u32,
     _lpReserved: u32,
 ) -> bool {
@@ -956,7 +978,13 @@ pub fn ReplaceFileW(
         s(lpReplacementFileName),
         s(lpBackupFileName),
     );
-    replace_file(a.as_deref(), b.as_deref(), c.as_deref())
+    replace_file(
+        "ReplaceFileW",
+        dwReplaceFlags,
+        a.as_deref(),
+        b.as_deref(),
+        c.as_deref(),
+    )
 }
 
 /// ReplaceFile: kernel32's export of ReplaceFileW under the plain name.
@@ -989,7 +1017,7 @@ pub fn ReplaceFileA(
     lpReplacedFileName: Ptr<u8>,
     lpReplacementFileName: Ptr<u8>,
     lpBackupFileName: Ptr<u8>,
-    _dwReplaceFlags: u32,
+    dwReplaceFlags: u32,
     _lpExclude: u32,
     _lpReserved: u32,
 ) -> bool {
@@ -999,7 +1027,13 @@ pub fn ReplaceFileA(
         s(lpReplacementFileName),
         s(lpBackupFileName),
     );
-    replace_file(a.as_deref(), b.as_deref(), c.as_deref())
+    replace_file(
+        "ReplaceFileA",
+        dwReplaceFlags,
+        a.as_deref(),
+        b.as_deref(),
+        c.as_deref(),
+    )
 }
 
 // Wine: dlls/kernelbase/file.c CopyFileW (copy_file)
