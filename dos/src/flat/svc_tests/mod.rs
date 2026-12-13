@@ -26,6 +26,7 @@ mod planar;
 mod ports;
 mod real;
 mod real_setargv;
+mod retrace;
 mod retro;
 mod stubs;
 
