@@ -280,3 +280,54 @@ fn view_protection_limits_virtualprotect() {
         },
     );
 }
+
+/// A written PAGE_WRITECOPY page of a view is the process's own copy: Windows reports it
+/// PAGE_READWRITE (a region of that one page), the untouched page beside it stays
+/// PAGE_WRITECOPY, and VirtualProtect returns the written protection as the old one and maps a
+/// new PAGE_WRITECOPY on that page to PAGE_READWRITE (Wine's kernel32 virtual test, 4410-4458:
+/// map PAGE_READONLY, view FILE_MAP_COPY; map_prot_written).
+#[test]
+fn written_writecopy_page_reports_readwrite() {
+    in_own_process(
+        concat!(module_path!(), "::written_writecopy_page_reports_readwrite"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x40_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
+            let paging = crate::HANDLE::invalid();
+            // PAGE_READONLY mapping, two pages, viewed FILE_MAP_COPY (PAGE_WRITECOPY).
+            let m = CreateFileMappingA(&mut ctx, paging, 0, 0x02, 0, 0x2000, 0);
+            assert!(!m.is_null());
+            let view = MapViewOfFile(&mut ctx, m, 0x01, 0, 0, 0);
+            assert_ne!(view, 0);
+            assert_eq!(protect(&mut ctx, view, 0x2000, 0x08), 0x08);
+            assert_eq!(query(&mut ctx, view), (0x08, 0x2000), "before the write");
+            ctx.memory.write::<u32>(view, 0xdead_beef);
+            assert_eq!(query(&mut ctx, view), (0x04, 0x1000), "written page");
+            assert_eq!(query(&mut ctx, view + 0x1000).0, 0x08, "untouched page");
+            assert_eq!(
+                protect(&mut ctx, view, 0x1000, 0x02),
+                0x04,
+                "old protection"
+            );
+            assert_eq!(protect(&mut ctx, view, 0x1000, 0x08), 0x02);
+            assert_eq!(
+                query(&mut ctx, view).0,
+                0x04,
+                "PAGE_WRITECOPY on a written page"
+            );
+            assert_eq!(
+                query(&mut ctx, view + 0x1000).0,
+                0x08,
+                "untouched page after"
+            );
+            assert!(UnmapViewOfFile(&mut ctx, view));
+            assert!(CloseHandle(&mut ctx, m));
+        },
+    );
+}
