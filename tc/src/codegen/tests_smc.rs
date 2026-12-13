@@ -178,6 +178,66 @@ fn function_mode_site() {
     );
 }
 
+/// A jump into the middle of a site (here to `dec edx`, the second instruction of 1800..1803):
+/// when the bytes don't match, the interpreter resumes at that instruction, so the ones
+/// before it don't run twice.
+#[test]
+fn mid_site_entry_resumes_at_its_own_address() {
+    let s = state(
+        &[
+            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
+            0xc3,
+        ],
+        &[
+            (0x1800, &[0xf7, 0xee, 0x4a, 0xc3]), // imul esi; dec edx; ret
+            (0x1802, &[0x4a, 0xc3]),             // the same dec edx; ret, entered by a jump
+        ],
+    );
+    let text = block_text(&s, 0x1802);
+    assert!(text.contains("checked only"), "{text}");
+    assert!(
+        text.contains("return ctx.translation_gap_cont(0x1802, \"smc: "),
+        "{text}"
+    );
+    assert!(!text.contains("translation_gap_cont(0x1800"), "{text}");
+}
+
+/// Flag liveness treats a site's instructions like `int` (a variant or the interpreter runs
+/// there and may read any flag): the flags are live into the site, though the original
+/// `imul` writes them all. A placeholder shift count (Build's 0FFh, patched at run time,
+/// maybe to 0) may keep the flags.
+#[test]
+fn flags_are_live_into_a_site() {
+    let s = state(
+        &[
+            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
+            0xc3,
+        ],
+        &[(0x1800, &[0xf7, 0xee, 0x4a, 0xc3])], // imul esi; dec edx; ret
+    );
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1800, &[]);
+    let _cg = super::CodeGen::new(&s, false, true, false); // registers the sites (in_site)
+    let f = part.funcs.iter().find(|f| f.entry == 0x1800).unwrap();
+    let live =
+        super::flaglive::live_in(&super::dataflow::Cfg::new(f, &s.blocks, &part.jump_targets));
+    let all = iced_x86::RflagsBits::CF
+        | iced_x86::RflagsBits::PF
+        | iced_x86::RflagsBits::ZF
+        | iced_x86::RflagsBits::SF
+        | iced_x86::RflagsBits::OF;
+    assert_eq!(
+        live.get(&0x1800).copied().unwrap_or(0) & all,
+        all,
+        "{live:x?}"
+    );
+    let shl = |count: u8| {
+        iced_x86::Decoder::with_ip(32, &[0xc1, 0xe0, count], 0, iced_x86::DecoderOptions::NONE)
+            .decode()
+    };
+    assert!(super::flaglive::may_keep_flags(&shl(0xff)));
+    assert!(!super::flaglive::may_keep_flags(&shl(8)));
+}
+
 /// Real-mode code (Fate of Atlantis's image decoders, issue 1597): a `cs:[abs]` store into an
 /// instruction's immediate makes the translation read it from memory through cs; a store into
 /// an opcode byte leaves the instruction as the image has it (logged).

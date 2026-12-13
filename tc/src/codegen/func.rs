@@ -1849,7 +1849,8 @@ impl<'a> CodeGen<'a> {
                 super::smc::SiteEmit::None => {}
                 super::smc::SiteEmit::Check(site) => {
                     let what = Self::smc_what(site);
-                    let exit = format!("{};", self.gap_exit(mode, site.start, &what));
+                    // Resume at this instruction (a jump may enter a site in its middle).
+                    let exit = format!("{};", self.gap_exit(mode, instr.iced.ip32(), &what));
                     self.gen_smc_check(site, instr.iced.ip32(), &exit, "mem");
                 }
                 super::smc::SiteEmit::Full(site, n) => {

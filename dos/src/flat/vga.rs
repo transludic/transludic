@@ -643,6 +643,14 @@ fn dump_memory(n: u64, bytes: &[u8]) {
         if n.checked_rem(every.max(1)) != Some(0) {
             return;
         }
+        // At most THESEUS_MEMDUMP_MAX (40) dumps of up to 16 MB each.
+        let max = envvar::var("THESEUS_MEMDUMP_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40u64);
+        if n.checked_div(every.max(1)).is_none_or(|k| k > max) {
+            return;
+        }
         let len = bytes.len().min(16 << 20);
         let _ = std::fs::write(
             format!("{dir}/mem-{n:05}.bin"),
