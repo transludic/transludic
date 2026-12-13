@@ -105,6 +105,8 @@ mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
 #[cfg(test)]
+mod tests_set_cursor;
+#[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
 mod tests_sys_color_brush;

@@ -1679,14 +1679,36 @@ pub fn SetWindowTextA(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u8>) -> bool 
 
 /// The cursor SetCursor last set (nothing is drawn: the host shows its own).
 static CURSOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Whether SetCursor was called yet (Wine: win32u/cursoricon.c has_set_cursor).
+static HAS_SET_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether `h` is one of the cursor and icon handles this user32 hands out: LoadCursor/LoadIcon/
+/// LoadImage's 0xc_0000 | id, CreateCursor/CreateIcon's and LoadCursorFromFile's 0xd_xxxx.
+fn is_cursor_handle(h: u32) -> bool {
+    matches!(h >> 16, 0xc | 0xd) || super::cursor_file::is_file_cursor(h)
+}
+
+/// Wine: dlls/win32u/cursoricon.c NtUserSetCursor: a handle that isn't a cursor fails (the
+/// server's set_cursor: NULL, ERROR_INVALID_CURSOR_HANDLE) and keeps the cursor; NULL hides it.
 #[win32_derive::dllexport]
 pub fn SetCursor(_ctx: &mut Context, hCursor: u32) -> u32 {
+    const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
+    HAS_SET_CURSOR.store(true, std::sync::atomic::Ordering::Relaxed);
+    if hCursor != 0 && !is_cursor_handle(hCursor) {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return 0;
+    }
     CURSOR.swap(hCursor, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Wine: dlls/win32u/cursoricon.c NtUserGetCursor: before the first SetCursor, the IDC_WAIT
+/// cursor (LoadImage's shared one: LoadCursor's handle here).
 #[win32_derive::dllexport]
 pub fn GetCursor(_ctx: &mut Context) -> u32 {
+    const IDC_WAIT: u32 = 32514;
+    if !HAS_SET_CURSOR.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0xc_0000 | IDC_WAIT; // (resource.rs LoadCursorA's handle for it)
+    }
     CURSOR.load(std::sync::atomic::Ordering::Relaxed)
 }
 
