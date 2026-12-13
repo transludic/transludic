@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// min_max_info follows Wine's get_min_max_info (issue 1447); the rest is this project's. See
+// NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/window.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Window classes and windows as Unreal's WWindow framework uses them: several classes and
 //! windows, per-window procedures and longs (subclassing through GWL_WNDPROC and
 //! CallWindowProc), and the messages CreateWindowEx sends synchronously.
@@ -889,21 +897,34 @@ pub fn create_window_ex(
         if wi.style & (WS_DLGFRAME | WS_THICKFRAME) != 0 && wi.style & (WS_CHILD | WS_POPUP) == 0 {
             wi.ex_style |= WS_EX_WINDOWEDGE;
         }
+    });
+    // WM_GETMINMAXINFO for a resizable or overlapped window (from the CBT hook's cs.style), and
+    // the size kept within its track sizes (issue 1447). Wine: dlls/win32u/window.c
+    // NtUserCreateWindowEx ("send the WM_GETMINMAXINFO message and fix the size if needed",
+    // after HCBT_CREATEWND, before WM_NCCREATE; cs, which WM_NCCREATE and WM_CREATE get, keeps
+    // the hook's size).
+    let (rw, rh) = if cs_style & WS_THICKFRAME != 0 || cs_style & (WS_POPUP | WS_CHILD) == 0 {
+        let [.., min_x, min_y, max_x, max_y] = min_max_info(ctx, hwnd);
+        (w.min(max_x).max(min_x), h.min(max_y).max(min_y))
+    } else {
+        (w, h)
+    };
+    let _ = with_window(HWND::from_raw(hwnd), |wi| {
         // The size as the CBT hook left it, clamped as at the first rect above (Wine:
         // create_window clamps cx/cy after HCBT_CREATEWND, then checks for wraparound).
         wi.rect = RECT {
             left: x,
             top: y,
-            right: x.saturating_add(w.max(0)),
-            bottom: y.saturating_add(h.max(0)),
+            right: x.saturating_add(rw.max(0)),
+            bottom: y.saturating_add(rh.max(0)),
         };
     });
     // Its client area: the window less the style's frame (Wine: dlls/win32u/window.c
     // create_window sends WM_NCCALCSIZE before WM_CREATE).
     recalc_client(hwnd);
-    let (cw, ch) = client_size(hwnd).unwrap_or((w, h));
+    let (cw, ch) = client_size(hwnd).unwrap_or((rw, rh));
     log::info!(
-        "CreateWindowEx({key:?}, {title:?}, {w}x{h} (client {cw}x{ch}), style {style:#x}) = {hwnd:#x}"
+        "CreateWindowEx({key:?}, {title:?}, {rw}x{rh} (client {cw}x{ch}), style {style:#x}) = {hwnd:#x}"
     );
     state()
         .windows
@@ -961,7 +982,7 @@ pub fn create_window_ex(
         return Some(HWND::null());
     }
     // WM_SIZE: the client area's size (Wine: dlls/win32u/window.c create_window).
-    let (cw, ch) = client_size(hwnd).unwrap_or((w, h));
+    let (cw, ch) = client_size(hwnd).unwrap_or((rw, rh));
     send_message(
         ctx,
         hwnd,
@@ -1623,6 +1644,86 @@ fn fix_exstyle(style: u32, ex_style: u32) -> u32 {
     } else {
         ex_style & !WS_EX_WINDOWEDGE
     }
+}
+
+// provenance: wine-port dlls/win32u/window.c get_min_max_info (lines 4591-4676) (LGPL-2.1-or-later)
+/// A window's MINMAXINFO as WM_GETMINMAXINFO leaves it (ptReserved, ptMaxSize, ptMaxPosition,
+/// ptMinTrackSize, ptMaxTrackSize): the defaults, then the message on the guest stack.
+// Wine: dlls/win32u/window.c get_min_max_info (ptMaxSize its parent's client area grown by the
+// frame; the min track SM_CXMINTRACK/SM_CYMINTRACK for a bordered window that isn't a tool
+// window, else twice the frame; the max track SM_CXMAXTRACK/SM_CYMAXTRACK, then at least the
+// min track). The work area is the screen here, so Wine's adaptation of ptMaxSize and
+// ptMaxPosition to the monitor's maximized rect changes nothing.
+pub(crate) fn min_max_info(ctx: &mut Context, hwnd: u32) -> [i32; 10] {
+    use super::misc::system_metric as m;
+    const WM_GETMINMAXINFO: u32 = 0x0024;
+    let Some((style, ex_style, id, parent, rect)) = with_window(HWND::from_raw(hwnd), |w| {
+        (w.style, w.ex_style, w.id, w.parent, w.rect)
+    }) else {
+        return [0; 10];
+    };
+    let adjusted = if style & WS_CAPTION == WS_CAPTION {
+        style & !WS_BORDER
+    } else {
+        style
+    };
+    let (pw, ph) = if parent == 0 {
+        (m(0), m(1)) // the desktop: SM_CXSCREEN x SM_CYSCREEN
+    } else {
+        client_size(parent).unwrap_or((m(0), m(1)))
+    };
+    let menu = style & WS_POPUP != 0 && id != 0;
+    let rc = adjust_window_rect(
+        RECT {
+            left: 0,
+            top: 0,
+            right: pw,
+            bottom: ph,
+        },
+        adjusted,
+        menu,
+        ex_style,
+    );
+    let (xinc, yinc) = (rc.left.wrapping_neg(), rc.top.wrapping_neg());
+    let (min_x, min_y) =
+        if style & (WS_DLGFRAME | WS_BORDER) != 0 && ex_style & WS_EX_TOOLWINDOW == 0 {
+            (m(34), m(35)) // SM_CXMINTRACK, SM_CYMINTRACK
+        } else {
+            (xinc.wrapping_mul(2), yinc.wrapping_mul(2))
+        };
+    let info = [
+        rect.left,
+        rect.top,
+        rc.right.wrapping_sub(rc.left),
+        rc.bottom.wrapping_sub(rc.top),
+        xinc.wrapping_neg(),
+        yinc.wrapping_neg(),
+        min_x,
+        min_y,
+        m(59), // SM_CXMAXTRACK
+        m(60), // SM_CYMAXTRACK
+    ];
+    let saved_esp = ctx.cpu.regs.esp;
+    let at = saved_esp.wrapping_sub(0x40) & !0xf;
+    ctx.cpu.regs.esp = at;
+    ctx.memory.write(at, info);
+    send_message(ctx, hwnd, WM_GETMINMAXINFO, 0, at);
+    let info: [i32; 10] = ctx.memory.read(at);
+    ctx.cpu.regs.esp = saved_esp;
+    // ptMaxTrackSize is at least ptMinTrackSize.
+    let [a, b, c, d, e, f, min_x, min_y, max_x, max_y] = info;
+    [
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        min_x,
+        min_y,
+        max_x.max(min_x),
+        max_y.max(min_y),
+    ]
 }
 
 /// Grow a client rect to its window's rect: the frame, caption, menu bar and client edge the

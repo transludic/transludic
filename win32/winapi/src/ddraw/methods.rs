@@ -1438,23 +1438,6 @@ pub fn get_display_mode(ctx: &mut Context, this: u32, out: u32) -> DD {
     DD::OK
 }
 
-/// Whether another DirectDraw object than `this` one is exclusive_ddraw (Wine: dlls/ddraw/ddraw.c,
-/// the last object to take DDSCL_EXCLUSIVE; State::exclusive), still alive and exclusive.
-fn another_object_exclusive(this: u32) -> bool {
-    let st = state();
-    let Some(owner) = st.exclusive.get() else {
-        return false;
-    };
-    let owner_is = |dd: &crate::ddraw::ddraw::DirectDraw| {
-        dd.generation == owner
-            && !dd.ifaces.contains(&this)
-            && dd.cooperative_level & DDSCL_EXCLUSIVE != 0
-            && dd.refs.iter().any(|&r| r != 0)
-    };
-    let current = st.ddraw.borrow().as_ref().is_some_and(owner_is);
-    current || st.replaced.borrow().iter().any(owner_is)
-}
-
 /// IDirectDraw*::SetDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width
 /// or height is DD_OK doing nothing; the bit depth names the format (8, 15, 16, 24, 32); a mode
 /// the output doesn't have fails (wined3d_output_set_display_mode, WINED3DERR_NOTAVAILABLE:
@@ -1472,9 +1455,10 @@ pub fn set_display_mode(
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    // Wine: ddraw7_SetDisplayMode: exclusive_ddraw && exclusive_ddraw != ddraw (before the
-    // zero-size check) -> DDERR_NOEXCLUSIVEMODE.
-    if another_object_exclusive(this) {
+    // Wine: ddraw7_SetDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive
+    // (exclusive_ddraw), before any other check (ddraw1.c test_coop_level_mode_set_multi
+    // 4105-4120; issue 1567).
+    if super::ddraw::another_exclusive(this) {
         return DD::ERR_NOEXCLUSIVEMODE;
     }
     if width == 0 || height == 0 {
@@ -1572,19 +1556,17 @@ pub fn set_display_mode(
 /// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
 /// this one call, 12-10). The depth goes back to the desktop's 32 bits.
 pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
-    let Some(restore) = state().get_ddraw(this).map(|dd| dd.restore_mode) else {
-        return DD::ERR_INVALIDOBJECT;
-    };
-    if !restore {
-        return DD::OK;
-    }
-    // Wine: ddraw7_RestoreDisplayMode: exclusive_ddraw && exclusive_ddraw != ddraw.
-    if another_object_exclusive(this) {
-        return DD::ERR_NOEXCLUSIVEMODE;
-    }
+    // Wine: ddraw7_RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive.
+    let other_exclusive = super::ddraw::another_exclusive(this);
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
+    if !dd.restore_mode {
+        return DD::OK;
+    }
+    if other_exclusive {
+        return DD::ERR_NOEXCLUSIVEMODE;
+    }
     dd.restore_mode = false;
     dd.bytes_per_pixel = 4;
     dd.mode_changed = true;

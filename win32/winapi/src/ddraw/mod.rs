@@ -126,11 +126,6 @@ pub struct State {
     /// surface's GetDDInterface, GetSurfaceFromDC) answers for the current object (faked! in
     /// `create`).
     pub replaced: RefCell<Vec<DirectDraw>>,
-    /// The generation of the object that last took DDSCL_EXCLUSIVE (Wine: ddraw.c
-    /// exclusive_ddraw, set by ddraw_set_cooperative_level). It counts only while that object is
-    /// alive and still exclusive (Wine clears it on a non-exclusive level, which ddraw_destroy
-    /// sets).
-    pub exclusive: std::cell::Cell<Option<u64>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
     pub clipper: RefCell<HashMap<u32, clipper::Clipper>>,
