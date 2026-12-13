@@ -224,3 +224,59 @@ fn mapped_views_have_their_access_protection() {
         },
     );
 }
+
+/// VirtualProtect refuses a protection that needs more access than the view was mapped with
+/// (ERROR_INVALID_PARAMETER), and keeps the page's protection then (issue 1515).
+// Wine: dlls/kernel32/tests/virtual.c test_mapping (is_compatible_protection: a protection's
+// read/write/execute access must be within the view's; PAGE_WRITECOPY and PAGE_EXECUTE count as
+// read, as Windows does), lines 4364/4365 and 4462/4463; dlls/ntdll/unix/virtual.c
+// set_protection (STATUS_INVALID_PAGE_PROTECTION).
+#[test]
+fn view_protection_limits_virtualprotect() {
+    in_own_process(
+        concat!(module_path!(), "::view_protection_limits_virtualprotect"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x40_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
+            let paging = crate::HANDLE::invalid();
+            // PAGE_READWRITE mapping, two pages, viewed FILE_MAP_READ (PAGE_READONLY).
+            let m = CreateFileMappingA(&mut ctx, paging, 0, 0x04, 0, 0x2000, 0);
+            assert!(!m.is_null());
+            let view = MapViewOfFile(&mut ctx, m, 0x04, 0, 0, 0);
+            assert_ne!(view, 0);
+            for refused in [0x04, 0x40, 0x10, 0x20, 0x80] {
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert!(
+                    !VirtualProtect(&mut ctx, view, 0x1000, refused, 0x3100),
+                    "{refused:#x} on a read-only view"
+                );
+                assert_eq!(GetLastError(&mut ctx), 87);
+            }
+            // Read-only kinds are within it: PAGE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY.
+            for (prot, old) in [(0x08, 0x02), (0x01, 0x08), (0x02, 0x01)] {
+                ctx.memory.write::<u32>(0x3100, 0xdead_beef);
+                assert!(VirtualProtect(&mut ctx, view, 0x1000, prot, 0x3100));
+                assert_eq!(ctx.memory.read::<u32>(0x3100), old, "old protection");
+            }
+            // A refused change leaves the page as it was.
+            assert!(!VirtualProtect(&mut ctx, view, 0x1000, 0x04, 0x3100));
+            assert!(VirtualProtect(&mut ctx, view, 0x1000, 0x02, 0x3100));
+            assert_eq!(ctx.memory.read::<u32>(0x3100), 0x02);
+            assert!(UnmapViewOfFile(&mut ctx, view));
+            // FILE_MAP_COPY (PAGE_WRITECOPY): PAGE_READWRITE needs write access it lacks.
+            let view = MapViewOfFile(&mut ctx, m, 0x01, 0, 0, 0);
+            assert_ne!(view, 0);
+            assert!(!VirtualProtect(&mut ctx, view, 0x1000, 0x04, 0x3100));
+            assert!(VirtualProtect(&mut ctx, view, 0x1000, 0x02, 0x3100));
+            assert_eq!(ctx.memory.read::<u32>(0x3100), 0x08);
+            assert!(UnmapViewOfFile(&mut ctx, view));
+            assert!(CloseHandle(&mut ctx, m));
+        },
+    );
+}
