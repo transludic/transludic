@@ -521,7 +521,17 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     if addr == 0 {
         // The exe (NULL) or a module we know without that export: the name is missing; any
         // other handle isn't a module.
-        let known = hModule == 0 || dll.is_some();
+        let image = super::image_file::path_of(hModule).is_some();
+        if image {
+            // A data-only image file LoadLibrary mapped (image_file.rs): its export table isn't
+            // read, so every name is missing.
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "GetProcAddress on a data-only DLL file LoadLibrary mapped: its exports aren't resolved (ERROR_PROC_NOT_FOUND)"
+            );
+        }
+        let known = hModule == 0 || dll.is_some() || image;
         super::set_last_error(if known {
             ERROR_PROC_NOT_FOUND
         } else {

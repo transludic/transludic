@@ -28,10 +28,12 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Image>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// DLL files refused (code to run, or not an image): their full paths and the error.
-static REFUSED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+/// DLL files refused (code to run, or not an image): their full paths, the error, and
+/// host::fs::generation() then. A file created, deleted or renamed since is read again (Wine's
+/// loader test deletes and rewrites the same name; review of k32-fixes7 071dd0f0).
+static REFUSED: Mutex<Vec<(String, u32, u64)>> = Mutex::new(Vec::new());
 
-fn refused() -> std::sync::MutexGuard<'static, Vec<(String, u32)>> {
+fn refused() -> std::sync::MutexGuard<'static, Vec<(String, u32, u64)>> {
     REFUSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -152,12 +154,17 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str) -> Option<u32> {
         }
         // A file refused before is refused again without reading it (programs retry a DLL
         // every frame).
-        if let Some(&(_, err)) = refused()
-            .iter()
-            .find(|(p, _)| p.eq_ignore_ascii_case(&full))
+        let generation = host::fs::generation();
         {
-            super::set_last_error(err);
-            return Some(0);
+            let mut refused = refused();
+            refused.retain(|&(_, _, g)| g == generation);
+            if let Some(&(_, err, _)) = refused
+                .iter()
+                .find(|(p, _, _)| p.eq_ignore_ascii_case(&full))
+            {
+                super::set_last_error(err);
+                return Some(0);
+            }
         }
         let Ok(data) = host::fs::read(super::resolve_path(&full)) else {
             continue;
@@ -166,7 +173,7 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str) -> Option<u32> {
             Ok(base) => base,
             Err(err) => {
                 if err != ERROR_NOT_ENOUGH_MEMORY {
-                    refused().push((full.clone(), err));
+                    refused().push((full.clone(), err, generation));
                 }
                 super::set_last_error(err);
                 0
