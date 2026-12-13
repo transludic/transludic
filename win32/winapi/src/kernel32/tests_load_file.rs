@@ -1,0 +1,92 @@
+//! LoadLibraryA of a DLL file the program wrote itself (issue 1570): module.c
+//! test_LoadLibraryEx_search (541-558) and loader.c test_filenames (1480-1530) write a
+//! data-only DLL (no code, no entry point, no imports) and load it by a relative or full path.
+//! RCT2's kernel32 rows (LoadLibraryA) wait on these checks. A topic module of its own, so new
+//! tests don't append to the shared test files.
+// provenance: wine-data dlls/kernel32/tests/module.c dll_image, test_LoadLibraryEx_search (test expectations)
+
+use super::*;
+use crate::Ptr;
+use crate::test_util::{context, in_own_process};
+
+/// module.c's dll_image (i386): a DOS header, PE headers with one data section (.rodata at RVA
+/// 0x1000, nothing in the file), SizeOfImage 0x2000, the file padded to that size.
+fn dll_image() -> Vec<u8> {
+    let mut f = vec![0u8; 0x2000];
+    let mut put = |at: usize, bytes: &[u8]| {
+        for (i, b) in bytes.iter().enumerate() {
+            if let Some(slot) = f.get_mut(at + i) {
+                *slot = *b;
+            }
+        }
+    };
+    put(0, b"MZ");
+    put(0x3c, &0x40u32.to_le_bytes()); // e_lfanew
+    let nt = 0x40;
+    put(nt, b"PE\0\0");
+    let fh = nt + 4;
+    put(fh, &0x14cu16.to_le_bytes()); // IMAGE_FILE_MACHINE_I386
+    put(fh + 2, &1u16.to_le_bytes()); // NumberOfSections
+    put(fh + 16, &0xe0u16.to_le_bytes()); // SizeOfOptionalHeader
+    put(fh + 18, &0x2002u16.to_le_bytes()); // EXECUTABLE_IMAGE | DLL
+    let oh = fh + 20;
+    put(oh, &0x10bu16.to_le_bytes()); // IMAGE_NT_OPTIONAL_HDR32_MAGIC
+    put(oh + 2, &[1]); // MajorLinkerVersion
+    put(oh + 20, &0x1000u32.to_le_bytes()); // BaseOfCode
+    put(oh + 28, &0x1000_0000u32.to_le_bytes()); // ImageBase
+    put(oh + 32, &0x1000u32.to_le_bytes()); // SectionAlignment
+    put(oh + 36, &0x1000u32.to_le_bytes()); // FileAlignment
+    put(oh + 40, &4u16.to_le_bytes()); // MajorOperatingSystemVersion
+    put(oh + 44, &1u16.to_le_bytes()); // MajorImageVersion
+    put(oh + 48, &4u16.to_le_bytes()); // MajorSubsystemVersion
+    put(oh + 56, &0x2000u32.to_le_bytes()); // SizeOfImage
+    put(oh + 60, &(0x40u32 + 0xf8).to_le_bytes()); // SizeOfHeaders
+    put(oh + 68, &3u16.to_le_bytes()); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    put(oh + 70, &0x140u16.to_le_bytes()); // DYNAMIC_BASE | NX_COMPAT
+    let sh = oh + 0xe0;
+    put(sh, b".rodata\0");
+    put(sh + 8, &0x1000u32.to_le_bytes()); // VirtualSize
+    put(sh + 12, &0x1000u32.to_le_bytes()); // VirtualAddress
+    put(sh + 36, &0x4000_0040u32.to_le_bytes()); // CNT_INITIALIZED_DATA | MEM_READ
+    f
+}
+
+fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
+    for (i, b) in s.iter().enumerate() {
+        ctx.memory.write::<u8>(addr.wrapping_add(i as u32), *b);
+    }
+}
+
+/// module.c 541-558: LoadLibraryA("1\\winetestdll.dll") from the directory that holds 1\ loads
+/// it (Windows and Wine); the module's headers are mapped at its handle, the same name finds
+/// the same module, and GetModuleFileNameA names the file's full path.
+#[test]
+fn load_library_a_of_a_data_only_dll_file() {
+    in_own_process(
+        concat!(module_path!(), "::load_library_a_of_a_data_only_dll_file"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32loadfile");
+            std::fs::create_dir(dir.join("1")).unwrap();
+            std::fs::write(dir.join("1").join("winetestdll.dll"), dll_image()).unwrap();
+            put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
+
+            set_last_error(0xdead_beef);
+            let m = LoadLibraryA(&mut ctx, Ptr::new(0x1000));
+            assert_ne!(m, 0, "LoadLibrary failed err {}", last_error());
+            assert_eq!(ctx.memory.read::<u16>(m), 0x5a4d); // "MZ" at the module's base
+            assert_eq!(GetModuleHandleA(&mut ctx, Ptr::new(0x1000)), m);
+            assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0x1000)), m);
+
+            let n = GetModuleFileNameA(&mut ctx, m, Ptr::new(0x2000), 260);
+            let name = ctx.memory.read_str(0x2000).to_ascii_lowercase();
+            assert_eq!(n as usize, name.len());
+            assert!(name.ends_with("\\1\\winetestdll.dll"), "{name}");
+
+            assert!(FreeLibrary(&mut ctx, m));
+            assert!(FreeLibrary(&mut ctx, m));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
