@@ -331,7 +331,10 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         pid,
         tid: pid.wrapping_add(4),
         exit: None,
-        suspend: 0,
+        // CREATE_SUSPENDED: the first thread starts at count 1 (the first ResumeThread gives 1).
+        // Wine: dlls/kernelbase/process.c CreateProcessInternalW (the first thread is made suspended
+        // and resumed only without CREATE_SUSPENDED)
+        suspend: u32::from(req.flags & CREATE_SUSPENDED != 0),
     }));
     let mut k = lock();
     let process = k.objects.add(Object::Process(Process {

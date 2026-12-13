@@ -169,6 +169,43 @@ fn suspend_a_childs_thread() {
     });
 }
 
+/// A CREATE_SUSPENDED child's first thread starts at suspend count 1: the first ResumeThread
+/// returns 1, the next 0 (Wine: dlls/kernel32/tests/process.c test_SuspendFlag 1517).
+#[test]
+fn create_suspended_starts_at_count_one() {
+    in_own_process(
+        concat!(module_path!(), "::create_suspended_starts_at_count_one"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32child-suspflag");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            set_spawner(sh("exec sleep 60"));
+            put_a(&mut ctx, 0x2000, "prog");
+            const CREATE_SUSPENDED: u32 = 0x4;
+            assert!(CreateProcessA(
+                &mut ctx,
+                0,
+                0x2000,
+                0,
+                0,
+                false,
+                CREATE_SUSPENDED,
+                0,
+                0,
+                0,
+                0x3000
+            ));
+            let hp = ctx.memory.read::<u32>(0x3000);
+            let t = crate::HANDLE::from_raw(ctx.memory.read::<u32>(0x3004));
+            assert_eq!(ResumeThread(&mut ctx, t), 1);
+            assert_eq!(ResumeThread(&mut ctx, t), 0);
+            assert!(TerminateProcess(&mut ctx, hp, 0));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
 /// A program that isn't there (nor this program's own name) is ERROR_FILE_NOT_FOUND, and nothing
 /// is started; so is any program on a host with no spawner. The child's environment is the
 /// parent's, with what the program set or deleted; lpEnvironment replaces it.
