@@ -71,7 +71,8 @@ pub fn StretchBlt(
     let (Some(dc_src), Some(dc_dst)) = (state.dcs.get(hdcSrc), state.dcs.get(hdcDest)) else {
         return false;
     };
-    let bmp_src = dc_src.bitmap.1.clone();
+    let bmp_src =
+        super::ddb_bits::blit_source(dc_src.bitmap.1.clone(), dc_dst.text_color, dc_dst.bk_color);
     let bmp_dst = dc_dst.bitmap.1.clone();
     let mode = dc_dst.stretch_mode;
     drop(state);

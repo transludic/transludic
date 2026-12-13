@@ -46,6 +46,8 @@ mod share;
 mod state;
 mod strings;
 mod sync;
+mod sysmsg;
+mod sysmsg_data;
 mod system;
 mod thread;
 mod time;
@@ -112,6 +114,8 @@ mod tests_dots;
 #[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
+mod tests_format_sysmsg;
+#[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
 mod tests_ini_mapping;
@@ -149,6 +153,8 @@ mod tests_terminate;
 mod tests_tlj3;
 #[cfg(test)]
 mod tests_tlj4;
+#[cfg(test)]
+mod tests_tlj5;
 #[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]

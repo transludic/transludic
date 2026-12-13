@@ -51,6 +51,7 @@ mod menu_sysmenu_tests;
 mod menu_tests;
 #[cfg(test)]
 mod menu_track_tests;
+mod menubar;
 mod message;
 mod misc;
 #[cfg(test)]
@@ -82,7 +83,11 @@ mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
+mod tests_get_message_threads;
+#[cfg(test)]
 mod tests_guest_ptrs;
+#[cfg(test)]
+mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
@@ -103,6 +108,8 @@ mod tests_wndproc_guard;
 mod tests_wndproc_kind;
 #[cfg(test)]
 mod tests_wsprintf_bounds;
+#[cfg(test)]
+mod tests_zorder;
 mod text;
 #[cfg(test)]
 mod tlj_basics_tests;
