@@ -1,10 +1,13 @@
 mod apc;
 mod change;
+mod child;
 mod comm;
 mod console;
 mod console_wine;
 mod cp1252_bestfit;
+mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
+mod atom;
 mod cwd;
 mod datetime_format;
 #[cfg(test)]
@@ -23,6 +26,8 @@ mod fls;
 mod format_msg;
 mod ftime;
 mod heap;
+mod image_file;
+mod iocb;
 mod legacy;
 mod lfile;
 mod load_module;
@@ -44,6 +49,8 @@ mod share;
 mod state;
 mod strings;
 mod sync;
+mod sysmsg;
+mod sysmsg_data;
 mod system;
 mod thread;
 mod time;
@@ -54,7 +61,9 @@ mod whiteout;
 mod wide;
 
 pub use apc::*;
+pub use atom::*;
 pub use change::*;
+pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
 pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
@@ -68,6 +77,7 @@ pub use file::*;
 pub use fls::*;
 pub use format_msg::*;
 pub use heap::*;
+pub use iocb::*;
 pub use legacy::*;
 pub use lfile::*;
 pub use load_module::*;
@@ -78,7 +88,7 @@ pub use pipe::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, init_state, lock, mappings, start_ns};
+pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
@@ -97,17 +107,29 @@ mod sort_locale_tests;
 #[cfg(test)]
 mod test_tmpdir;
 #[cfg(test)]
+mod tests_atom;
+#[cfg(test)]
+mod tests_child;
+#[cfg(test)]
+mod tests_cname;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
+mod tests_dots;
+#[cfg(test)]
 mod tests_drives;
+#[cfg(test)]
+mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
 mod tests_ini_mapping;
+#[cfg(test)]
+mod tests_load_file;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
@@ -115,11 +137,17 @@ mod tests_minor_review;
 #[cfg(test)]
 mod tests_minor_review2;
 #[cfg(test)]
+mod tests_module_file_name;
+#[cfg(test)]
+mod tests_oem;
+#[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]
 mod tests_retro2;
+#[cfg(test)]
+mod tests_rmdir;
 #[cfg(test)]
 mod tests_share;
 #[cfg(test)]
@@ -129,15 +157,25 @@ mod tests_sweep2;
 #[cfg(test)]
 mod tests_sweep3;
 #[cfg(test)]
+mod tests_sync_open;
+#[cfg(test)]
 mod tests_terminate;
 #[cfg(test)]
 mod tests_tlj3;
 #[cfg(test)]
 mod tests_tlj4;
 #[cfg(test)]
+mod tests_tlj5;
+#[cfg(test)]
+mod tests_tlj6;
+#[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
+mod tests_volguid;
+#[cfg(test)]
 mod tests_vprot;
+#[cfg(test)]
+mod tests_vq;
 #[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]

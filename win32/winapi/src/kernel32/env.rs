@@ -102,6 +102,17 @@ pub fn env_get(name: &str) -> Option<String> {
     host::env_var(&format!("THESEUS_ENV_{name}"))
 }
 
+/// What the program set (Some) or deleted (None), by the name as it spelled it: a child process
+/// starts with these over the THESEUS_ENV_ variables (child.rs).
+pub(crate) fn set_vars() -> Vec<(String, Option<String>)> {
+    SET_VARS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default()
+}
+
 pub fn env_set(name: &str, value: Option<String>) {
     SET_VARS
         .lock()

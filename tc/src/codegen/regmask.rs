@@ -56,8 +56,9 @@ fn regs_of(blocks: &HashMap<u32, Block>, i: &Instr) -> (u8, u8) {
             written |= b;
         }
     }
-    if i.iced.mnemonic() == Mnemonic::Int {
-        // A DOS software interrupt (flat DOS programs) reads and may change any register.
+    if i.iced.mnemonic() == Mnemonic::Int || super::smc::in_site(i.iced.ip32()) {
+        // A DOS software interrupt (flat DOS programs) reads and may change any register; so
+        // may an instruction the program rewrites (smc.rs).
         used = ALL;
         written |= ALL & !ESP;
     }

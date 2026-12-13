@@ -1,6 +1,5 @@
-//! Issue 1394: dsound.c:1961, reached once the suite stopped crashing. (1108 is left open: see
-//! the issue; a heard-until status broke dsound.c:1786, where Windows reads stopped once the
-//! end notification fired.)
+//! Issue 1394: dsound.c:1961, reached once the suite stopped crashing. (1108 is
+//! dsound_ending_tests: the end notification waits for the status too, so 1786 holds.)
 //!
 //! Adapted from Wine's dlls/dsound/tests/dsound.c (LGPL, attribution only: test expectations,
 //! Windows' values).

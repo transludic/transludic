@@ -294,17 +294,24 @@ pub fn get_gdi_surface(ctx: &mut Context, this: u32, out: u32) -> DD {
     }
 }
 
-/// Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface: the GDI surface's error without one; the
-/// GDI surface is the front buffer here (flips show the back buffer without swapping the
-/// surfaces), so DD_OK.
+/// Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface: the GDI surface's error without one; DD_OK
+/// when the GDI surface (the primary) is a flip chain's front buffer, else the result of
+/// flipping the primary to itself, which ddraw_surface1_Flip refuses with DDERR_NOTFLIPPABLE
+/// (ddraw7.c test_gdi_surface: a primary without back buffers is not flippable).
 pub fn flip_to_gdi_surface(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    if primary_surface(this).is_none() {
+    let Some(primary) = primary_surface(this) else {
         return DD::ERR_NOTFOUND;
-    }
-    DD::OK
+    };
+    let front = primary
+        .borrow()
+        .desc
+        .ddsCaps
+        .dwCaps
+        .contains(DDSCAPS::FRONTBUFFER);
+    if front { DD::OK } else { DD::ERR_NOTFLIPPABLE }
 }
 
 /// Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel: DDERR_NOEXCLUSIVEMODE while the
@@ -478,9 +485,47 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
         | DDSCAPS::VIDEOMEMORY
         | DDSCAPS::VISIBLE
         | DDSCAPS::LOCALVIDMEM;
-    put(0x84, surface_caps.bits());
-    put(0x16c, surface_caps.bits());
-    for p in [driver, hel] {
+    let create_mode = state()
+        .get_ddraw(this)
+        .map_or(Default::default(), |dd| dd.create_mode);
+    // The HAL block also has the 3D surface caps d3dim gives (Windows' caps_always in
+    // ddraw/tests ddraw1.c test_caps: TEXTURE, 3DDEVICE, ZBUFFER, MIPMAP) and 16/24/32-bit Z
+    // buffers (DDBD_16 | DDBD_24 | DDBD_32; Wine: ddraw.c get_z_buffer_caps). The HEL block is
+    // Windows' caps_hel with DDBD_16. Wine copies one block to both (todo_wine there): Windows
+    // is the reference. A hardware-only object has no HEL surface caps, an emulation-only one
+    // no HAL ones.
+    const DDBD_16: u32 = 0x400;
+    const DDBD_24: u32 = 0x200;
+    const DDBD_32: u32 = 0x100;
+    let hal_caps =
+        surface_caps | DDSCAPS::TEXTURE | DDSCAPS::_3DDEVICE | DDSCAPS::ZBUFFER | DDSCAPS::MIPMAP;
+    let hel_caps = DDSCAPS::FLIP
+        | DDSCAPS::OFFSCREENPLAIN
+        | DDSCAPS::PALETTE
+        | DDSCAPS::PRIMARYSURFACE
+        | DDSCAPS::TEXTURE
+        | DDSCAPS::ZBUFFER
+        | DDSCAPS::MIPMAP;
+    let (hal_caps, hal_z) = match create_mode {
+        crate::ddraw::ddraw::CreateMode::EmulationOnly => (0, 0),
+        _ => (hal_caps.bits(), DDBD_16 | DDBD_24 | DDBD_32),
+    };
+    let (hel_caps, hel_z) = match create_mode {
+        crate::ddraw::ddraw::CreateMode::HardwareOnly => (0, 0),
+        _ => (hel_caps.bits(), DDBD_16),
+    };
+    let mut hal_block = caps;
+    let mut hel_block = caps;
+    for (block, sc, z) in [
+        (&mut hal_block, hal_caps, hal_z),
+        (&mut hel_block, hel_caps, hel_z),
+    ] {
+        // ddsOldCaps (0x84) and ddsCaps (0x16c) agree (Wine: ddraw7_GetCaps).
+        put_le(block, 0x84, &sc.to_le_bytes());
+        put_le(block, 0x16c, &sc.to_le_bytes());
+        put_le(block, 0x38, &z.to_le_bytes());
+    }
+    for (p, caps) in [(driver, &hal_block), (hel, &hel_block)] {
         if p == 0 {
             continue;
         }
@@ -1184,15 +1229,28 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
     }
     if exclusive {
         // Wine: an exclusive SetCooperativeLevel on another window than the global
-        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED.
+        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED: the
+        // surfaces are lost. Windows also loses them when exclusive mode is entered again on the
+        // same window after a non-exclusive level (ddraw1.c test_flip 5516, todo_wine there;
+        // ddraw7.c test_lost_device 10871, 11017; issue 1580).
+        let was_window = EXCLUSIVE_WINDOW.with(|w| w.replace(window));
         if let Some(mut dd) = state().get_ddraw(this) {
             dd.device_lost = false;
+            if was_window != window || !was_exclusive {
+                dd.mode_changed = true;
+            }
         }
     }
     if exclusive && (window != old_window || !was_exclusive) {
         super::focus_window::acquire(ctx, window, "ddraw");
     }
     DD::OK
+}
+
+thread_local! {
+    /// Wine: dlls/ddraw/ddraw.c exclusive_window: the window of the last exclusive
+    /// SetCooperativeLevel, of any DirectDraw object; 0 after a deactivation.
+    static EXCLUSIVE_WINDOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The exclusive window's WM_ACTIVATEAPP, from ddraw's window procedure (Wine:
@@ -1229,6 +1287,8 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         } else {
             dd.device_lost = true;
             dd.mode_changed = true;
+            // Wine: device_parent_activate(FALSE): exclusive_window = NULL.
+            EXCLUSIVE_WINDOW.with(|w| w.set(0));
             dd.bytes_per_pixel = 4; // the registry mode's 32 bits, as RestoreDisplayMode
         }
         Some(dd.swapchain_mode)
@@ -1395,6 +1455,12 @@ pub fn set_display_mode(
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
+    // Wine: ddraw7_SetDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive
+    // (exclusive_ddraw), before any other check (ddraw1.c test_coop_level_mode_set_multi
+    // 4105-4120; issue 1567).
+    if super::ddraw::another_exclusive(this) {
+        return DD::ERR_NOEXCLUSIVEMODE;
+    }
     if width == 0 || height == 0 {
         return DD::OK;
     }
@@ -1423,6 +1489,12 @@ pub fn set_display_mode(
     let exclusive = (dd.cooperative_level & DDSCL_EXCLUSIVE != 0).then_some(dd.dest_window);
     let host = dd.window.clone();
     drop(dd);
+    // Wine: ddraw7_SetDisplayMode: the primary takes the new mode's format
+    // (ddrawformat_from_wined3dformat on ddraw->primary); see Surface::mode_format.
+    if let Some(primary) = primary_surface(this) {
+        let mut p = primary.borrow_mut();
+        p.mode_format = (p.bytes_per_pixel != bpp >> 3).then(|| crate::ddraw::pixel_format(bpp));
+    }
     let changed = crate::user32::set_mode(Some(mode));
     match exclusive {
         // The current mode again: no mode change, so no WM_DISPLAYCHANGE and no window move
@@ -1484,11 +1556,16 @@ pub fn set_display_mode(
 /// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
 /// this one call, 12-10). The depth goes back to the desktop's 32 bits.
 pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
+    // Wine: ddraw7_RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive.
+    let other_exclusive = super::ddraw::another_exclusive(this);
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
     if !dd.restore_mode {
         return DD::OK;
+    }
+    if other_exclusive {
+        return DD::ERR_NOEXCLUSIVEMODE;
     }
     dd.restore_mode = false;
     dd.bytes_per_pixel = 4;

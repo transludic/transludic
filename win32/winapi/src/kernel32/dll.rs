@@ -60,6 +60,12 @@ pub struct Exports {
 /// distinguishable.
 const MODULE_HANDLE_BASE: HMODULE = 0xd11_0000;
 
+/// A builtin DLL's synthetic module handle (Exports::module_handle): these sit one apart, in one
+/// 64 KB, unlike real modules' image bases.
+pub fn is_builtin_module_handle(h: HMODULE) -> bool {
+    h.wrapping_sub(MODULE_HANDLE_BASE) < 0x1_0000
+}
+
 fn normalize_module_name(name: &str) -> String {
     let name = name.rsplit(['\\', '/']).next().unwrap();
     // Lowercase first: stripping ".dll" before folding case misses "Foo.Dll".
@@ -160,6 +166,9 @@ pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, 
     if let Some(m) = crate::program::find_by_base(base) {
         return Some(m.path.into());
     }
+    if let Some(path) = super::image_file::path_of(base) {
+        return Some(path.into());
+    }
     let name = lock().dlls.module_name(base)?;
     Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
@@ -186,6 +195,16 @@ fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) 
     (out, ret)
 }
 
+/// GetModuleFileName's last error once the path is copied: 0 when it fit with its terminator,
+/// ERROR_INSUFFICIENT_BUFFER (122) when it was truncated (a 0-size buffer included).
+// Wine: dlls/kernelbase/loader.c GetModuleFileNameW (SetLastError(RtlNtStatusToDosError(status))
+// after LdrGetDllFullName: STATUS_BUFFER_TOO_SMALL when truncated), GetModuleFileNameA
+// (ERROR_INSUFFICIENT_BUFFER when len >= size)
+fn set_copy_error(len: usize, size: u32) {
+    let fits = len < size as usize;
+    crate::kernel32::set_last_error(if fits { 0 } else { 122 });
+}
+
 /// A module's path (`module_path`); 0 with ERROR_MOD_NOT_FOUND for an unknown handle.
 // Wine: dlls/kernelbase/loader.c GetModuleFileNameA
 #[win32_derive::dllexport]
@@ -203,6 +222,7 @@ pub fn GetModuleFileNameA(
     for (i, b) in out.iter().enumerate() {
         ctx.memory.write::<u8>(lpFilename.addr + i as u32, *b);
     }
+    set_copy_error(path.len(), nSize);
     ret
 }
 
@@ -224,10 +244,15 @@ pub fn GetModuleFileNameW(
     for (i, u) in out.iter().enumerate() {
         ctx.memory.write::<u16>(lpFilename.addr + 2 * i as u32, *u);
     }
+    set_copy_error(units.len(), nSize);
     ret
 }
 
 fn module_handle(name: Option<String>) -> HMODULE {
+    // A DLL file loaded from disk (issue 1570).
+    if let Some(h) = name.as_deref().and_then(super::image_file::module_handle) {
+        return h;
+    }
     let kernel32 = lock();
     let Some(name) = name else {
         // A null name asks for the running executable itself.
@@ -272,6 +297,10 @@ pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
         let name = ctx.memory.read_str(lpModuleName.addr);
         if let Some(data) = crate::program::find_by_name(&name) {
             return crate::program::loaded_handle(ctx, data).unwrap_or(0);
+        }
+        // A DLL file loaded from disk (issue 1570).
+        if let Some(h) = super::image_file::module_handle(&name) {
+            return h;
         }
     }
     let kernel32 = lock();
@@ -367,6 +396,13 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
         None => {}
     }
     let addr = lock().dlls.load_library(filename);
+    if addr == 0
+        && let Some(h) = super::image_file::load(ctx, filename)
+    {
+        // A data-only DLL file on disk (issue 1570); 0 has its own last error.
+        log_lookup(lookup_line("LoadLibrary", None, filename, h));
+        return h;
+    }
     log_lookup(lookup_line("LoadLibrary", None, filename, addr));
     if addr == 0 {
         super::set_last_error(ERROR_MOD_NOT_FOUND);
@@ -415,6 +451,13 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
         return load_library(ctx, &filename);
     }
     let addr = lock().dlls.load_library(&filename);
+    if addr == 0
+        && let Some(h) = super::image_file::load(ctx, &filename)
+    {
+        // A data-only DLL file on disk (issue 1570); 0 has its own last error.
+        log_lookup(lookup_line("LoadLibrary", None, &filename, h));
+        return h;
+    }
     log_lookup(lookup_line("LoadLibrary", None, &filename, addr));
     if addr == 0 {
         super::set_last_error(ERROR_MOD_NOT_FOUND);
@@ -426,9 +469,10 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
 }
 
 #[win32_derive::dllexport]
-pub fn FreeLibrary(_ctx: &mut Context, _hLibModule: HMODULE) -> bool {
-    // Our modules are always resident.
-    true
+pub fn FreeLibrary(_ctx: &mut Context, hLibModule: HMODULE) -> bool {
+    // A DLL file loaded from disk counts its references and is unmapped at the last one
+    // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident.
+    super::image_file::free(hLibModule).unwrap_or(true)
 }
 
 // Wine: dlls/kernelbase/loader.c GetProcAddress (a name pointer below 0x10000 is an ordinal,
@@ -483,7 +527,17 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     if addr == 0 {
         // The exe (NULL) or a module we know without that export: the name is missing; any
         // other handle isn't a module.
-        let known = hModule == 0 || dll.is_some();
+        let image = super::image_file::path_of(hModule).is_some();
+        if image {
+            // A data-only image file LoadLibrary mapped (image_file.rs): its export table isn't
+            // read, so every name is missing.
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "GetProcAddress on a data-only DLL file LoadLibrary mapped: its exports aren't resolved (ERROR_PROC_NOT_FOUND)"
+            );
+        }
+        let known = hModule == 0 || dll.is_some() || image;
         super::set_last_error(if known {
             ERROR_PROC_NOT_FOUND
         } else {

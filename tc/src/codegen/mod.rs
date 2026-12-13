@@ -14,6 +14,7 @@ mod misc;
 mod mmx;
 mod regflow;
 mod regmask;
+mod smc;
 mod sse;
 mod string;
 mod structure;
@@ -21,6 +22,8 @@ mod structure;
 mod tests;
 #[cfg(test)]
 mod tests_addr16;
+#[cfg(test)]
+mod tests_divide;
 #[cfg(test)]
 mod tests_dsbase;
 #[cfg(test)]
@@ -30,7 +33,15 @@ mod tests_farptr;
 #[cfg(test)]
 mod tests_outs;
 #[cfg(test)]
+mod tests_outs16;
+#[cfg(test)]
+mod tests_realmode;
+#[cfg(test)]
+mod tests_smc;
+#[cfg(test)]
 mod tests_tcdos;
+#[cfg(test)]
+mod tests_wordframe;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -91,10 +102,13 @@ fn install_quiet_hook() {
 
 /// Whether the module being translated is 64-bit (x86-64) code. tc translates one module per
 /// run, and the register helpers below are free functions used throughout codegen.
-static LONG_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per thread, like FLAT_DOS below (parallel unit tests).
+thread_local! {
+    static LONG_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub fn long_mode() -> bool {
-    LONG_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    LONG_MODE.with(|f| f.get())
 }
 
 /// tc --sse: translate SSE/SSE2/SSE3 in 32-bit code too (64-bit code always has it), and have
@@ -164,10 +178,15 @@ thread_local! {
     static PREV_MOV_SS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-static FLAT_DOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Per thread, not per process: CodeGen::new sets it and the same thread generates (tc's other
+// threads only format and write the parts). A process-wide flag let parallel unit tests reset it
+// under each other (codegen::tests_farptr failed on main 417a6cc8).
+thread_local! {
+    static FLAT_DOS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn flat_dos() -> bool {
-    FLAT_DOS.load(std::sync::atomic::Ordering::Relaxed)
+    FLAT_DOS.with(|f| f.get())
 }
 
 /// Index of a segment register for Context::get_sreg/set_sreg/seg_base (x86 encoding order).
@@ -538,7 +557,13 @@ impl<'a> CodeGen<'a> {
         if !m.writable.iter().any(|r| r.contains(&ip)) {
             return None;
         }
-        let bytes = &self.mem.bytes[ip as usize..ip as usize + instr.len()];
+        let overlay = self.smc_overlay.borrow();
+        let bytes = match overlay.as_ref() {
+            Some((at, b)) if ip >= *at && ip + instr.len() as u32 <= at + b.len() as u32 => {
+                &b[(ip - at) as usize..][..instr.len()]
+            }
+            _ => &self.mem.bytes[ip as usize..ip as usize + instr.len()],
+        };
         let mut d = iced_x86::Decoder::with_ip(
             self.module.bitness(),
             bytes,
@@ -549,8 +574,34 @@ impl<'a> CodeGen<'a> {
         Some(d.get_constant_offsets(&i))
     }
 
+    /// smc_offsets for real-mode code (detect_smc16): only its immediates are read (get_op).
+    fn smc_offsets16(&self, instr: &iced_x86::Instruction) -> Option<iced_x86::ConstantOffsets> {
+        // Only for the instruction gen_instr is at (by its offset): never another one's address.
+        let (lin, ofs) = self.smc_cur16.get()?;
+        if ofs != instr.ip32() {
+            return None;
+        }
+        if !self.smc_writable16.iter().any(|r| r.contains(&lin)) {
+            return None;
+        }
+        let bytes = self
+            .mem
+            .bytes
+            .get(lin as usize..lin as usize + instr.len())?;
+        let mut d = iced_x86::Decoder::with_ip(16, bytes, 0, iced_x86::DecoderOptions::NONE);
+        let i = d.decode();
+        Some(d.get_constant_offsets(&i))
+    }
+
     /// A patchable constant: the bytes at `offset` within the instruction, as `typ`.
     fn smc_read(instr: &iced_x86::Instruction, offset: usize, typ: &str) -> String {
+        if !FLAT_DOS.with(|f| f.get()) && instr.code_size() == iced_x86::CodeSize::Code16 {
+            // Real mode: the instruction's segment is cs.
+            return format!(
+                "ctx.memory.read::<{typ}>(segofs(ctx.cpu.regs.get_cs(), {:#x}u16))",
+                instr.ip32().wrapping_add(offset as u32) as u16
+            );
+        }
         format!(
             "ctx.memory.read::<{typ}>({:#x})",
             instr.ip32() + offset as u32
@@ -559,7 +610,10 @@ impl<'a> CodeGen<'a> {
 
     pub fn get_op(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
-        if let Some(co) = self.smc_offsets(instr).filter(|c| c.has_immediate()) {
+        let co = self
+            .smc_offsets(instr)
+            .or_else(|| self.smc_offsets16(instr));
+        if let Some(co) = co.filter(|c| c.has_immediate()) {
             let o = co.immediate_offset();
             match instr.op_kind(n) {
                 Immediate8 => return Self::smc_read(instr, o, "u8"),
@@ -724,16 +778,23 @@ pub struct CodeGen<'a> {
     /// add ds's selector base, which the rest of the program's code takes as 0 (see
     /// func::loads_ds).
     ds_moves: std::cell::Cell<bool>,
+    /// Rewritten-instruction sites (State::smc_sites; see smc.rs).
+    smc_sites: &'a [crate::SmcSite],
+    /// While a site's variant is generated: its address and bytes, which smc_offsets decodes
+    /// instead of the image's.
+    smc_overlay: std::cell::RefCell<Option<(u32, Vec<u8>)>>,
+    /// State::smc_writable16, and the linear address of the real-mode instruction being
+    /// generated (gen_instr) with its offset, whose immediates smc_offsets16 checks against it.
+    smc_writable16: &'a [std::ops::Range<u32>],
+    smc_cur16: std::cell::Cell<Option<(u32, u32)>>,
 }
 
 impl<'a> CodeGen<'a> {
     pub fn new(state: &'a State, trace: bool, functions: bool, abi_trust: bool) -> Self {
-        FLAT_DOS.store(
-            state.module.is_flat_dos(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        FLAT_DOS.with(|f| f.set(state.module.is_flat_dos()));
+        smc::set_site_ips(&state.smc_sites);
         let long = state.module.bitness() == 64;
-        LONG_MODE.store(long, std::sync::atomic::Ordering::Relaxed);
+        LONG_MODE.with(|f| f.set(long));
         // 64-bit code doesn't have --abi-trust's register rules or frame lifting (EBP-keyed)
         // yet: see x64/PLAN.md.
         let abi_trust = abi_trust && !long;
@@ -805,6 +866,10 @@ impl<'a> CodeGen<'a> {
             cur_cold: Default::default(),
             cold_edges: Default::default(),
             ds_moves: Default::default(),
+            smc_sites: &state.smc_sites,
+            smc_overlay: Default::default(),
+            smc_writable16: &state.smc_writable16,
+            smc_cur16: Default::default(),
         }
     }
 
@@ -845,11 +910,54 @@ impl<'a> CodeGen<'a> {
                     name = block.name()
                 ));
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
-                for instr in instrs {
+                let mut skip = 0;
+                for (k, instr) in instrs.iter().enumerate() {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
                     // --trace (DOSBox-format state dumps) is DOS-only: main rejects it for
                     // Windows modules.
                     if self.trace && matches!(self.module, Module::DOS(_)) {
                         self.line(format!("ctx.dump_dosbox({:#x});", instr.iced.ip32()));
+                    }
+                    // Instructions the program rewrites (smc.rs).
+                    match self.smc_emit(instrs, k) {
+                        smc::SiteEmit::None => {}
+                        smc::SiteEmit::Check(site) => {
+                            // The interpreter resumes here: a jump into the middle of a site
+                            // must not run the instructions before it again.
+                            let what = Self::smc_what(site);
+                            let gap = format!(
+                                "return ctx.translation_gap_cont({:#x}, {what:?});",
+                                instr.iced.ip32()
+                            );
+                            self.gen_smc_check(site, instr.iced.ip32(), &gap, "ctx.memory");
+                        }
+                        smc::SiteEmit::Full(site, n) => {
+                            let what = Self::smc_what(site);
+                            let gap = format!(
+                                "return ctx.translation_gap_cont({:#x}, {what:?});",
+                                site.start
+                            );
+                            let mut emit = |cg: &mut Self, i: &Instr| {
+                                let start = cg.buf.len();
+                                if let Err(what) = cg.gen_instr_caught(i) {
+                                    cg.buf.truncate(start);
+                                    let line = cg.gap_line(i, &what);
+                                    cg.line(format!("return {line};"));
+                                }
+                            };
+                            self.gen_smc_site(
+                                site,
+                                &instrs[k..k + n],
+                                &mut emit,
+                                &gap,
+                                "ctx.memory",
+                            );
+                            skip = n - 1;
+                            continue;
+                        }
                     }
                     let start = self.buf.len();
                     if let Err(what) = self.gen_instr_caught(instr) {
@@ -861,6 +969,9 @@ impl<'a> CodeGen<'a> {
                         self.line(format!("return {line};"));
                         break;
                     }
+                    let text = self.buf.split_off(start);
+                    self.buf
+                        .push_str(&math::expand_divide_errors(&text, math::block_divide_error));
                 }
 
                 let last = instrs.last().unwrap();
@@ -915,6 +1026,10 @@ impl<'a> CodeGen<'a> {
     }
 
     fn gen_instr(&mut self, instr: &Instr) -> anyhow::Result<()> {
+        self.smc_cur16.set(match instr.ip {
+            crate::IP::Seg(_) => Some((instr.ip.to_addr(), instr.iced.ip32())),
+            crate::IP::Flat(_) => None,
+        });
         // log::info!("gen: {:08x} {}", instr.iced.ip32(), instr.iced);
         self.line(format!("// {} {}", instr.ip, instr.iced));
         // 16-bit addressing in flat 32-bit code only comes from data decoded as code, except in
@@ -1002,6 +1117,15 @@ impl<'a> CodeGen<'a> {
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
         if self.functions && coverage::on() {
             self.line("cov_register();");
+        }
+        // Code the program rewrites (smc.rs) runs in the interpreter when its bytes match no
+        // translation: the module's code is code it may run, there as anywhere else.
+        if !self.smc_sites.is_empty() {
+            let code = self.module.code_memory();
+            self.line(format!(
+                "runtime::interp_api::add_code_range({:#x}, {:#x}, true);",
+                code.start, code.end
+            ));
         }
 
         // A DLL of a program may have its image placed only when the program loads it (cargo

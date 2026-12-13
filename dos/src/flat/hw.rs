@@ -3,7 +3,7 @@
 //! interrupts the program when the next timer tick is due).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use runtime::{Context, Memory};
 
@@ -707,7 +707,8 @@ fn cmos(index: u8) -> u8 {
 /// Programs wait for the retrace by polling (for its end, then its start). When reads are further
 /// apart than the retrace is long (a read can present a frame or run interrupt handlers), they
 /// would miss most retraces; so a read after a retrace began since the previous one sees it,
-/// unless the previous read already reported one.
+/// unless the previous read already reported one. That retrace starts at the read (the frame
+/// clock's phase moves; Retrace), so it lasts its length and the next comes a frame later.
 ///
 /// Bit 0 also pulses with each scan line (31.5 kHz, set 4 us of every 31.7 us), which programs
 /// poll between palette entries so that writing them causes no snow: Duke waits for its end and
@@ -720,28 +721,76 @@ fn cmos(index: u8) -> u8 {
 /// over the pulse, a wait takes at most 8 reads however coarse the clock, and a palette takes
 /// 1.5-4 ms, about what it took on the hardware.
 fn vga_status() -> u8 {
-    use std::sync::atomic::AtomicU64;
-    // The frame of the last read, and whether that read reported the retrace (bit 63).
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    // Reads so far: 4 us each on the scan line's clock.
-    static READS: AtomicU64 = AtomicU64::new(0);
-    const FRAME_NS: u64 = 14_285_714;
-    const LINE_NS: u64 = 31_746;
-    const PULSE_NS: u64 = 4_000;
-    let now = host::host().time_ns() as u64;
-    let (frame, t) = (now / FRAME_NS, now % FRAME_NS);
-    let line = (t + READS.fetch_add(1, Ordering::Relaxed) * PULSE_NS) % LINE_NS;
-    let last = LAST.load(Ordering::Relaxed);
-    let missed = frame != (last & !(1 << 63)) && last >> 63 == 0;
-    let v = if t < 700_000 || missed {
-        0x09
-    } else if line < PULSE_NS {
-        0x01
-    } else {
-        0x00
-    };
-    LAST.store(frame | ((v as u64 & 8) << 60), Ordering::Relaxed);
-    v
+    static RETRACE: Retrace = Retrace::new();
+    RETRACE.status(host::host().time_ns() as u64)
+}
+
+/// The 3DAh timing state (vga_status): the frame of the last read and whether it reported the
+/// retrace (bit 63), the reads so far (the scan line's clock), and the frame clock's phase.
+pub(crate) struct Retrace {
+    last: AtomicU64,
+    reads: AtomicU64,
+    /// Nanoseconds the frame clock runs behind the host's: a retrace a read reports because it
+    /// missed one (see vga_status) after a stall starts at that read, so the retrace lasts its length from
+    /// there and the next one comes a whole frame later, as on the hardware. Before (issue 1539)
+    /// it was reported mid-frame and the next read saw it end at once, so a program timing
+    /// retrace start to retrace start (Earthworm Jim's refresh test, 4056ef) measured a part of
+    /// a frame and quit ("above 85 Hz").
+    phase: AtomicU64,
+    /// Host time of the last read.
+    last_ns: AtomicU64,
+}
+
+impl Retrace {
+    pub(crate) const fn new() -> Self {
+        Retrace {
+            last: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            phase: AtomicU64::new(0),
+            last_ns: AtomicU64::new(0),
+        }
+    }
+
+    // provenance: clean IBM VGA Technical Reference (Input Status Register One, 3DAh)
+    pub(crate) fn status(&self, host_ns: u64) -> u8 {
+        const FRAME_NS: u64 = 14_285_714;
+        const LINE_NS: u64 = 31_746;
+        const PULSE_NS: u64 = 4_000;
+        const RETRACE_NS: u64 = 700_000;
+        const STALL_NS: u64 = 2_000_000;
+        let gap = host_ns.saturating_sub(self.last_ns.swap(host_ns, Ordering::Relaxed));
+        let now = host_ns.saturating_sub(self.phase.load(Ordering::Relaxed));
+        let (frame, t) = (
+            now.checked_div(FRAME_NS).unwrap_or(0),
+            now.checked_rem(FRAME_NS).unwrap_or(0),
+        );
+        let pulses = self
+            .reads
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(PULSE_NS);
+        let line = t.wrapping_add(pulses).checked_rem(LINE_NS).unwrap_or(0);
+        let last = self.last.load(Ordering::Relaxed);
+        let missed = frame != (last & !(1 << 63)) && last >> 63 == 0;
+        let (frame, v) = if t < RETRACE_NS {
+            (frame, 0x09)
+        } else if missed {
+            // After a stall (no read for longer than the retrace's own length plus a coarse
+            // clock's step) the retrace starts now: the frame clock moves back by `t`. Reads
+            // closer together (a poll on a browser's 1 ms clock that stepped over the retrace)
+            // keep the phase, so the rate stays 70 Hz.
+            if gap > STALL_NS {
+                self.phase.fetch_add(t, Ordering::Relaxed);
+            }
+            (frame, 0x09)
+        } else if line < PULSE_NS {
+            (frame, 0x01)
+        } else {
+            (frame, 0x00)
+        };
+        self.last
+            .store(frame | ((v as u64 & 8) << 60), Ordering::Relaxed);
+        v
+    }
 }
 
 /// A port read of `size` bits. A 16-bit one reads `port` (the low byte) and the next port (the
@@ -799,7 +848,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
             return vga_status() as u32;
         }
         0x3c0 => st.vga.attr_index,
-        0x3c1 => 0,
+        0x3c1 => st.vga.attr_in(),
         0x3c2 => 0,
         // The game port: no joystick.
         0x201 => 0xff,
@@ -870,26 +919,19 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
         0x3c0 => {
             if !st.vga.attr_flip {
                 st.vga.attr_index = v;
+            } else {
+                st.vga.attr_out(v);
             }
             st.vga.attr_flip = !st.vga.attr_flip;
         }
         0x3c2 => {}
         0x3c4 => st.vga.seq_index = v,
-        0x3c5 => {
-            let i = (st.vga.seq_index & 7) as usize;
-            st.vga.seq[i] = v;
-        }
+        0x3c5 => st.vga.seq_out(v, &mut ctx.memory),
         0x3c6..=0x3c9 => st.vga.dac_out(port, v),
         0x3ce => st.vga.gc_index = v,
-        0x3cf => {
-            let i = (st.vga.gc_index as usize).min(8);
-            st.vga.gc[i] = v;
-        }
+        0x3cf => st.vga.gc_out(v),
         0x3d4 => st.vga.crtc_index = v,
-        0x3d5 => {
-            let i = (st.vga.crtc_index & 0x1f) as usize;
-            st.vga.crtc[i] = v;
-        }
+        0x3d5 => st.vga.crtc_out(v),
         0x201 | 0x330 | 0x331 => {}
         // No parallel port (see port_in).
         0x278..=0x27a | 0x378..=0x37a | 0x3bc..=0x3be => {

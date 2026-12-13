@@ -184,9 +184,9 @@ impl<'a> CodeGen<'a> {
                     let f = if flat {
                         format!("runtime::dos::port_out(ctx, port, {}, v as u32)", n * 8)
                     } else if word {
-                        "dos::out16(ctx, port, v)".to_string()
+                        "::dos::out16(ctx, port, v)".to_string()
                     } else {
-                        "dos::out(ctx, port, v)".to_string()
+                        "::dos::out(ctx, port, v)".to_string()
                     };
                     format!(
                         "let a = ctx.addr(seg, ctx.cpu.regs.{get} as u32); \
@@ -197,9 +197,9 @@ impl<'a> CodeGen<'a> {
                     let f = if flat {
                         format!("runtime::dos::port_in(ctx, port, {}) as {ty}", n * 8)
                     } else if word {
-                        "dos::in16(ctx, port)".to_string()
+                        "::dos::in16(ctx, port)".to_string()
                     } else {
-                        "dos::in_(ctx, port)".to_string()
+                        "::dos::in_(ctx, port)".to_string()
                     };
                     format!(
                         "let port = ctx.cpu.regs.get_dx(); let v = {f}; \

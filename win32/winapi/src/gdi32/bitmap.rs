@@ -71,7 +71,8 @@ pub fn StretchBlt(
     let (Some(dc_src), Some(dc_dst)) = (state.dcs.get(hdcSrc), state.dcs.get(hdcDest)) else {
         return false;
     };
-    let bmp_src = dc_src.bitmap.1.clone();
+    let bmp_src =
+        super::ddb_bits::blit_source(dc_src.bitmap.1.clone(), dc_dst.text_color, dc_dst.bk_color);
     let bmp_dst = dc_dst.bitmap.1.clone();
     let mode = dc_dst.stretch_mode;
     drop(state);
@@ -107,9 +108,22 @@ pub fn StretchBlt(
             "StretchBlt in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
         );
     }
+    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip);
+    true
+}
+
+/// Draws `plan` from `bmp_src` (its pixels at its guest address) into `bmp_dst`, a 32-bit
+/// bitmap without a colour table, as SRCCOPY: StretchBlt's and StretchDIBits' pixel step.
+fn draw_plan(
+    ctx: &mut Context,
+    plan: &super::stretch_wine::Plan,
+    bmp_src: &Bitmap,
+    bmp_dst: &Bitmap,
+    clip: &super::draw_clip::DrawClip,
+) {
     let (cols, rows) = (&plan.cols, &plan.rows);
     if cols.is_empty() || rows.is_empty() {
-        return true;
+        return;
     }
     let stored = |bmp: &Bitmap, y: u32| {
         if bmp.is_bottom_up {
@@ -129,7 +143,7 @@ pub fn StretchBlt(
     let (y_lo, y_hi) = span(rows);
     let x_hi = x_hi.min(bmp_src.width.saturating_sub(1));
     // The stored rows those are (a bottom-up bitmap keeps them in reverse).
-    let (s0, s1) = (stored(&bmp_src, y_lo), stored(&bmp_src, y_hi));
+    let (s0, s1) = (stored(bmp_src, y_lo), stored(bmp_src, y_hi));
     let (row_lo, row_hi) = (s0.min(s1), s0.max(s1));
     let src_stride = usize::try_from(bmp_src.stride()).unwrap_or(0);
     // The source is copied first: it may be the destination bitmap itself (a blit within one
@@ -164,7 +178,7 @@ pub fn StretchBlt(
     let mut cached: Option<u32> = None;
     let mut read_row = |y: u32, row: &mut Vec<u8>| {
         if cached != Some(y) {
-            let at = stored(&bmp_src, y).saturating_sub(row_lo);
+            let at = stored(bmp_src, y).saturating_sub(row_lo);
             bmp_src.read_pixels(&src_pixels, at, x_lo, x_hi.saturating_add(1), row);
             if raw32 {
                 let start = usize::try_from(at)
@@ -209,7 +223,7 @@ pub fn StretchBlt(
         }
         // Into the destination row, in its byte order (B, G, R, X for a DIB the program
         // describes; R, G, B, A for our own surfaces).
-        let at = usize::try_from(stored(&bmp_dst, r.dst))
+        let at = usize::try_from(stored(bmp_dst, r.dst))
             .unwrap_or(usize::MAX)
             .saturating_mul(dst_stride);
         let row_clip = clip.row(i32::try_from(r.dst).unwrap_or(i32::MAX));
@@ -242,7 +256,6 @@ pub fn StretchBlt(
             }
         }
     }
-    true
 }
 
 pub type HBITMAP = HANDLE;
@@ -384,6 +397,152 @@ pub fn SetDIBitsToDevice(
     }
     cLines
 }
+
+/// StretchDIBits' colour uses (wingdi.h) and the rop flag Wine strips.
+const DIB_RGB_COLORS: u32 = 0;
+const DIB_PAL_INDICES: u32 = 2;
+const NOMIRRORBITMAP: u32 = 0x8000_0000;
+const BI_RGB: u32 = 0;
+const BI_BITFIELDS: u32 = 3;
+
+/// A DIB (header `lpbmi`, pixels `lpBits`) stretched onto the DC. The number of scan lines:
+/// |biHeight| for SRCCOPY, biHeight (negative for a top-down image) for any other rop; 0 for an
+/// unknown DC (ERROR_INVALID_HANDLE), NULL bits, a BITMAPINFO or colour use Wine refuses
+/// (ERROR_INVALID_PARAMETER), or a source rectangle that misses the image. Drawn: a SRCCOPY of an
+/// uncompressed DIB_RGB_COLORS image into a 32-bit bitmap; anything else is counted but not
+/// drawn (faked).
+// Wine: dlls/gdi32/dc.c StretchDIBits (get_dc_attr: an unknown DC is 0, ERROR_INVALID_HANDLE as
+// recorded in tools/wineprobe/gdi32_stretchdibits.wine.txt) -> dlls/win32u/dib.c
+// NtGdiStretchDIBitsInternal (NULL bits: 0; bitmapinfo_from_user_bitmapinfo with compression
+// allowed refuses: ERROR_INVALID_PARAMETER, 0) -> nulldrv_StretchDIBits (the rectangles:
+// stretch_wine.rs stretch_dibits_coords; the destination through lp_to_dp; the return value set
+// once the source rectangle meets the image, kept when nothing of the destination is visible) ->
+// dibdrv_PutImage (copy or stretch: stretch_wine.rs plan_put).
+#[win32_derive::dllexport]
+pub fn StretchDIBits(
+    ctx: &mut Context,
+    hdc: HDC,
+    xDest: i32,
+    yDest: i32,
+    wDest: i32,
+    hDest: i32,
+    xSrc: i32,
+    ySrc: i32,
+    wSrc: i32,
+    hSrc: i32,
+    lpBits: u32,
+    lpbmi: u32,
+    iUsage: u32,
+    rop: u32,
+) -> i32 {
+    let state = gdi32::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
+        drop(state);
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    };
+    let bmp_dst = dc.bitmap.1.clone();
+    let mode = dc.stretch_mode;
+    let p0 = dc.mapping.lp_to_dp(crate::POINT { x: xDest, y: yDest });
+    let p1 = dc.mapping.lp_to_dp(crate::POINT {
+        x: xDest.saturating_add(wDest),
+        y: yDest.saturating_add(hDest),
+    });
+    drop(state);
+    if lpBits == 0 {
+        return 0;
+    }
+    let header = super::extra::dib_header(&ctx.memory, lpbmi).filter(|h| {
+        iUsage <= DIB_PAL_INDICES
+            && h.valid_format(true)
+            && (iUsage != DIB_PAL_INDICES || (h.bit_count == 1 && h.compression == BI_RGB))
+    });
+    let Some(header) = header else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    // (No DC here has a right-to-left layout, so NOMIRRORBITMAP has nothing to undo.)
+    let rop = rop & !NOMIRRORBITMAP;
+    let dst = (
+        p0.x,
+        p0.y,
+        p1.x.saturating_sub(p0.x),
+        p1.y.saturating_sub(p0.y),
+    );
+    let Some((dst, src)) = super::stretch_wine::stretch_dibits_coords(
+        dst,
+        (xSrc, ySrc, wSrc, hSrc),
+        (header.width, header.height),
+        rop == SRCCOPY,
+    ) else {
+        return 0;
+    };
+    let lines = if rop == SRCCOPY {
+        header.height.saturating_abs()
+    } else {
+        header.height
+    };
+    let uncompressed = header.compression == BI_RGB || header.compression == BI_BITFIELDS;
+    if rop != SRCCOPY
+        || iUsage != DIB_RGB_COLORS
+        || !uncompressed
+        || bmp_dst.bit_count != 32
+        || !bmp_dst.palette.is_empty()
+    {
+        crate::faked::faked!(
+            "gdi32",
+            "StretchDIBits other than a SRCCOPY of an uncompressed DIB_RGB_COLORS image into a 32-bit bitmap: nothing drawn (the scan lines returned)"
+        );
+        return lines;
+    }
+    let parsed = usize::try_from(lpbmi)
+        .ok()
+        .and_then(|at| ctx.memory.bytes.get(at..))
+        .and_then(Bitmap::parse);
+    let Some((mut bmp_src, _)) = parsed else {
+        // The colour table runs past the end of memory (Wine would fault reading it).
+        return 0;
+    };
+    bmp_src.pixels = lpBits;
+    let Some(plan) = super::stretch_wine::plan_put(
+        dst,
+        src,
+        (bmp_dst.width, bmp_dst.height),
+        (bmp_src.width, bmp_src.height),
+        mode,
+    ) else {
+        return lines;
+    };
+    if mode == HALFTONE && plan.stretch {
+        // Wine: dibdrv/bitblt.c stretch_bitmapinfo hands HALFTONE to the dib's halftone
+        // primitive (an averaging filter); here it samples as COLORONCOLOR.
+        crate::faked::faked!(
+            "gdi32",
+            "StretchDIBits in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
+        );
+    }
+    // Wine clips StretchDIBits to the DC's region too (dibdrv PutImage, get_clipped_rects); here
+    // it is drawn unclipped, as before the shared draw_plan, and said so.
+    let clip = super::draw_clip::DrawClip::of(hdc);
+    if clip.is_set() {
+        crate::faked::faked!(
+            "gdi32",
+            "StretchDIBits on a DC with a clip region: drawn unclipped (Wine clips to it)"
+        );
+    }
+    draw_plan(
+        ctx,
+        &plan,
+        &bmp_src,
+        &bmp_dst,
+        &super::draw_clip::DrawClip::none(),
+    );
+    lines
+}
+
+#[cfg(test)]
+#[path = "tests_stretch_dibits.rs"]
+mod tests_stretch_dibits;
 
 #[cfg(test)]
 #[path = "stretch_blt_wine_tests.rs"]

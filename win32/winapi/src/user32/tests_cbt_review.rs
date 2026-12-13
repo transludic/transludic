@@ -101,7 +101,12 @@ fn hook_createstruct_edits_are_applied() {
             let hwnd = create(ctx, 0);
             assert_ne!(hwnd, 0);
             assert!(GetWindowRect(ctx, HWND::from_raw(hwnd), Ptr::new(RECTP)));
-            assert_eq!(ctx.memory.read::<[i32; 4]>(RECTP), [7, 9, 57, 69]);
+            // The window is the hook's cs, kept within its track sizes (issue 1447): 50 wide is
+            // grown to SM_CXMINTRACK (112), as Windows does. Wine: dlls/win32u/window.c
+            // NtUserCreateWindowEx clamps cx/cy to get_min_max_info's track sizes after
+            // HCBT_CREATEWND; dlls/user32/tests/win.c test_thick_child_size (a 0x0 framed
+            // window comes out SM_CXMINTRACK x SM_CYMINTRACK). cs itself keeps 50 (below).
+            assert_eq!(ctx.memory.read::<[i32; 4]>(RECTP), [7, 9, 7 + 112, 69]);
             assert_eq!(GetMenu(ctx, HWND::from_raw(hwnd)), menu.get());
             let cs = nccreate.get();
             assert_eq!(cs[0], 0x1234);
