@@ -1763,6 +1763,9 @@ pub fn SetMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
         return true;
     }
     super::SetWindowLongA(ctx, hWnd, -12, hMenu);
+    // Wine: dlls/win32u/menu.c NtUserSetMenu: SetWindowPos(SWP_FRAMECHANGED), so the client
+    // area is recomputed with (or without) the bar (issue 1697: ClientToScreen now uses it).
+    super::wnd::recalc_client(hWnd.to_raw());
     true
 }
 
