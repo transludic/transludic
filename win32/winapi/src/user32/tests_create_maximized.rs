@@ -19,6 +19,7 @@ use crate::{
 const STR: u32 = 0x1_0000;
 const WCX: u32 = 0x1_0900;
 const RC: u32 = 0x1_0a00;
+const WINDOWPOS: u32 = 0x1_0b00;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_MAXIMIZE: u32 = 0x0100_0000;
 const WS_CAPTION: u32 = 0x00c0_0000;
@@ -32,6 +33,9 @@ const WM_NCCREATE: u32 = 0x81;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_FRAMECHANGED: u32 = 0x20;
 const SWP_STATECHANGED: u32 = 0x8000;
+const SIZE_MAXIMIZED: u32 = 2;
+const SWP_NOCLIENTSIZE: u32 = 0x0800;
+const SWP_NOCLIENTMOVE: u32 = 0x1000;
 
 /// Each call: [msg, wParam, the WINDOWPOS flags for WM_WINDOWPOSCHANGING/CHANGED].
 type Calls = std::rc::Rc<std::cell::RefCell<Vec<[u32; 3]>>>;
@@ -59,6 +63,10 @@ fn wndproc(calls: &Calls) {
 }
 
 fn create(ctx: &mut Context, style: u32) -> HWND {
+    create_at(ctx, style, [100, 100, 200, 200])
+}
+
+fn create_at(ctx: &mut Context, style: u32, [x, y, w, h]: [i32; 4]) -> HWND {
     let name = STR + 0x400;
     crate::guest::write_bytes(&mut ctx.memory, name, b"MaxCreateTest\0");
     let wcx: [u32; 12] = [48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 0, name, 0];
@@ -70,15 +78,36 @@ fn create(ctx: &mut Context, style: u32) -> HWND {
         Ptr::new(name),
         Ptr::new(0),
         style,
-        100,
-        100,
-        CW::from_abi(200),
-        CW::from_abi(200),
+        x,
+        y,
+        CW::from_abi(w as u32),
+        CW::from_abi(h as u32),
         HWND::null(),
         0,
         0x40_0000,
         Ptr::new(0),
     )
+}
+
+/// DefWindowProc's answer to a WM_WINDOWPOSCHANGED with these WINDOWPOS flags: the
+/// [msg, wParam] it sends. (Test callbacks don't nest, so the procedure can't call
+/// DefWindowProc itself; the test hands it the message instead.)
+fn def_pos_changed(ctx: &mut Context, calls: &Calls, hwnd: HWND, flags: u32) -> Vec<[u32; 2]> {
+    let r = window_rect(ctx, hwnd);
+    let pos: [u32; 7] = [
+        hwnd.to_raw(),
+        0,
+        r[0] as u32,
+        r[1] as u32,
+        r[2].wrapping_sub(r[0]) as u32,
+        r[3].wrapping_sub(r[1]) as u32,
+        flags,
+    ];
+    ctx.memory.write(WINDOWPOS, pos);
+    calls.borrow_mut().clear();
+    let msg = <Result<WM, u32> as FromABIParam>::from_abi(WM_WINDOWPOSCHANGED);
+    DefWindowProcA(ctx, hwnd, msg, 0, WINDOWPOS);
+    calls.borrow().iter().map(|c| [c[0], c[1]]).collect()
 }
 
 fn window_rect(ctx: &mut Context, hwnd: HWND) -> [i32; 4] {
@@ -103,6 +132,7 @@ fn maximized_popup_takes_the_screen() {
 
             // WmCreateMaxPopupSeq after WM_CREATE: WM_SIZE (SIZE_RESTORED), WM_MOVE, then
             // WM_GETMINMAXINFO and the SetWindowPos's WM_WINDOWPOSCHANGING ... CHANGED.
+            let calls_rc = calls.clone();
             let calls = calls.borrow();
             let at = calls
                 .iter()
@@ -115,7 +145,56 @@ fn maximized_popup_takes_the_screen() {
             let changing = calls[at + 4][2];
             let want_flags = SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_STATECHANGED;
             assert_eq!(changing & want_flags, want_flags, "{changing:#x}");
-            assert!(after.contains(&WM_WINDOWPOSCHANGED));
+            // Then DefWindowProc's WM_MOVE and WM_SIZE(SIZE_MAXIMIZED) (msg.c:760-762; Wine:
+            // dlls/win32u/defwnd.c handle_window_pos_changed).
+            let changed = calls
+                .iter()
+                .find(|c| c[0] == WM_WINDOWPOSCHANGED)
+                .expect("WM_WINDOWPOSCHANGED")[2];
+            drop(calls);
+            assert_eq!(
+                def_pos_changed(ctx, &calls_rc, hwnd, changed),
+                [[WM_MOVE, 0], [WM_SIZE, SIZE_MAXIMIZED]],
+                "{changed:#x}"
+            );
+        },
+    );
+}
+
+/// A WS_POPUP | WS_MAXIMIZE window created screen-sized at (0, 0), as fullscreen games make:
+/// the maximize moves and sizes nothing, yet its SWP_STATECHANGED still brings
+/// WM_SIZE(SIZE_MAXIMIZED), and no WM_MOVE (Wine: dlls/win32u/defwnd.c
+/// handle_window_pos_changed sends WM_SIZE on !SWP_NOCLIENTSIZE or SWP_STATECHANGED).
+#[test]
+fn screen_sized_maximized_popup_gets_size_maximized() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::screen_sized_maximized_popup_gets_size_maximized"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            let (sw, sh) = (GetSystemMetrics(ctx, 0), GetSystemMetrics(ctx, 1));
+            let hwnd = create_at(ctx, WS_POPUP | WS_MAXIMIZE, [0, 0, sw, sh]);
+            assert!(IsZoomed(ctx, hwnd));
+            let changed = calls
+                .borrow()
+                .iter()
+                .find(|c| c[0] == WM_WINDOWPOSCHANGED)
+                .expect("WM_WINDOWPOSCHANGED")[2];
+            assert_ne!(changed & SWP_STATECHANGED, 0, "{changed:#x}");
+            assert_eq!(changed & SWP_NOCLIENTSIZE, SWP_NOCLIENTSIZE, "{changed:#x}");
+            assert_eq!(
+                def_pos_changed(ctx, &calls, hwnd, changed),
+                [[WM_SIZE, SIZE_MAXIMIZED]],
+                "{changed:#x}"
+            );
+            // Without SWP_STATECHANGED, an unchanged size and place: nothing.
+            let still = SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE;
+            assert!(def_pos_changed(ctx, &calls, hwnd, still).is_empty());
         },
     );
 }

@@ -18,6 +18,10 @@ pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_NOCLIENTSIZE: u32 = 0x0800;
 const SWP_NOCLIENTMOVE: u32 = 0x1000;
+const SWP_STATECHANGED: u32 = 0x8000;
+const SIZE_RESTORED: u32 = 0;
+const SIZE_MINIMIZED: u32 = 1;
+const SIZE_MAXIMIZED: u32 = 2;
 
 /// A window's rect: a table window's, or the legacy host window's (its position and size).
 pub fn window_rect(hwnd: u32) -> Option<RECT> {
@@ -142,8 +146,8 @@ pub(crate) fn set_window_pos_messages(
     true
 }
 
-/// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE
-/// (SIZE_RESTORED, the client size) unless SWP_NOCLIENTSIZE. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
+/// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE (the
+/// state's SIZE_x, the client size) unless SWP_NOCLIENTSIZE, or on SWP_STATECHANGED. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
 pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
     let Some(v) = crate::Ptr::<[u32; 7]>::new(winpos).read(&ctx.memory) else {
         crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGED)", winpos);
@@ -157,11 +161,22 @@ pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
         let l = ((r.top as u32) & 0xffff) << 16 | ((r.left as u32) & 0xffff);
         super::wnd::send_to_window(ctx, hwnd, WM_MOVE, 0, l);
     }
-    if flags & SWP_NOCLIENTSIZE == 0 {
-        // The client area's size (the window less its frame; the legacy host's whole window).
-        let (w, h) = super::wnd::client_size(hwnd).unwrap_or(rect_size(r));
-        let (w, h) = (w as u32, h as u32);
-        super::wnd::send_to_window(ctx, hwnd, WM_SIZE, 0, (h & 0xffff) << 16 | (w & 0xffff));
+    // Also on a minimize/maximize/restore (SWP_STATECHANGED) that kept the size, with the
+    // new state: SIZE_MINIMIZED (lParam 0), SIZE_MAXIMIZED or SIZE_RESTORED.
+    if flags & SWP_NOCLIENTSIZE == 0 || flags & SWP_STATECHANGED != 0 {
+        if super::IsIconic(ctx, HWND::from_raw(hwnd)) {
+            super::wnd::send_to_window(ctx, hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
+        } else {
+            let wp = if super::IsZoomed(ctx, HWND::from_raw(hwnd)) {
+                SIZE_MAXIMIZED
+            } else {
+                SIZE_RESTORED
+            };
+            // The client area's size (the window less its frame; the legacy host's whole window).
+            let (w, h) = super::wnd::client_size(hwnd).unwrap_or(rect_size(r));
+            let (w, h) = (w as u32, h as u32);
+            super::wnd::send_to_window(ctx, hwnd, WM_SIZE, wp, (h & 0xffff) << 16 | (w & 0xffff));
+        }
     }
 }
 
