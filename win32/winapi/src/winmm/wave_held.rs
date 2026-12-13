@@ -47,7 +47,10 @@ impl Held {
         per_sec: u32,
     ) -> u32 {
         // PAD_MS of the stream, rounded up to whole frames.
-        let pad = u64::from(per_sec).saturating_mul(u64::from(PAD_MS)) / 1000;
+        let pad = u64::from(per_sec)
+            .saturating_mul(u64::from(PAD_MS))
+            .checked_div(1000)
+            .unwrap_or(0);
         let frame = u64::from(frame.max(1));
         let pad = u32::try_from(pad.div_ceil(frame).saturating_mul(frame)).unwrap_or(0);
         if !waiting || fresh || !playing || in_stream == 0 || in_stream >= pad {

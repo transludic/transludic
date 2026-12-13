@@ -585,7 +585,9 @@ pub fn waveOutOpen(
     // A device opened again without waveOutClose: the old mixer thread stops (its sender goes
     // too, but a paused thread doesn't wait on it).
     let open_no = if wave_trace::on() {
-        wave_trace::OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        wave_trace::OPENS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
     } else {
         0
     };
