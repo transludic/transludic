@@ -1713,7 +1713,8 @@ pub mod IDirect3DViewport3 {
             let v = st.viewports.entry(this).or_default();
             (v.x, v.y, v.w, v.h) = (d[1], d[2], d[3], d[4]);
             // D3DVIEWPORT { dwSize, dwX, dwY, dwWidth, dwHeight, dvScaleX, dvScaleY, dvMaxX,
-            // dvMaxY, dvMinZ, dvMaxZ }: the scale and the z range as given, for ProcessVertices.
+            // dvMaxY, dvMinZ, dvMaxZ }: the scale and the z range as given, for ProcessVertices
+            // (Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport keeps the D3DVIEWPORT).
             v.scale = [d[5], d[6]].map(f32::from_bits);
             v.raw_z = [d[9], d[10]].map(f32::from_bits);
             v.version = 1;
@@ -1871,6 +1872,8 @@ pub mod IDirect3DViewport3 {
             let v = st.viewports.entry(this).or_default();
             (v.x, v.y, v.w, v.h) = (d[1], d[2], d[3], d[4]);
             v.clip = [d[5], d[6], d[7], d[8]].map(f32::from_bits);
+            // Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport2 keeps the D3DVIEWPORT2 as
+            // given (viewport_activate maps its z range unclamped).
             v.raw_z = [d[9], d[10]].map(f32::from_bits);
             v.version = 2;
             (v.min_z, v.max_z) = (f32::from_bits(d[9]), f32::from_bits(d[10]));

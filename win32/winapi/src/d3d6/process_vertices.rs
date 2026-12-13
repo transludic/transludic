@@ -21,18 +21,30 @@ const D3DFVF_POSITION_MASK: u32 = 0x400e;
 const D3DFVF_XYZ: u32 = 0x2;
 const D3DFVF_XYZRHW: u32 = 0x4;
 
+/// A D3DMATRIX's rows.
+fn rows(m: &[f32; 16]) -> [[f32; 4]; 4] {
+    #[rustfmt::skip]
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *m;
+    [[a, b, c, d], [e, f, g, h], [i, j, k, l], [m, n, o, p]]
+}
+
 /// a × b, D3DMATRIX order (row vectors: a vertex goes through a, then b).
 pub(super) fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
-    std::array::from_fn(|i| {
-        let (r, c) = (i / 4, i % 4);
-        (0..4)
-            .map(|k| {
-                let x = a.get(r * 4 + k).copied().unwrap_or(0.0);
-                let y = b.get(k * 4 + c).copied().unwrap_or(0.0);
-                x * y
-            })
-            .sum()
-    })
+    let rb = rows(b);
+    let product = rows(a).map(|row| {
+        let col = |c: usize| -> f32 {
+            row.iter()
+                .zip(rb.iter())
+                .map(|(x, b_row)| x * b_row.get(c).copied().unwrap_or(0.0))
+                .sum()
+        };
+        [col(0), col(1), col(2), col(3)]
+    });
+    let mut m = [0f32; 16];
+    for (out, v) in m.iter_mut().zip(product.iter().flatten()) {
+        *out = *v;
+    }
+    m
 }
 
 /// The viewport's clip-space matrix and its screen rectangle (x, y, width, height). Wine:
