@@ -62,6 +62,8 @@ mod tests_flip_rotate;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
+mod tests_mip_sublevel_caps;
+#[cfg(test)]
 mod tests_texture_load;
 #[cfg(test)]
 mod tests_viewports;
@@ -159,8 +161,8 @@ pub const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x2_0000;
 pub const DDSCAPS_WRITEONLY: u32 = 0x1_0000;
 /// DDSCAPS_ALLOCONLOAD.
 pub const DDSCAPS_ALLOCONLOAD: u32 = 0x400_0000;
-/// DDSCAPS2_MIPMAPSUBLEVEL.
-pub const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x1000;
+/// DDSCAPS2_MIPMAPSUBLEVEL (ddraw.h; 0x1000 is DDSCAPS2_CUBEMAP_POSITIVEY, issue 1673).
+pub const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x1_0000;
 pub const DDSCAPS_LOCALVIDMEM: u32 = 0x1000_0000;
 
 // DDPIXELFORMAT flags.
@@ -894,7 +896,7 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
                 Surf {
                     refs: 1,
                     caps: caps & !DDSCAPS_PRIMARYSURFACE,
-                    caps2: caps2 | 0x1000, // DDSCAPS2_MIPMAPSUBLEVEL
+                    caps2: caps2 | DDSCAPS2_MIPMAPSUBLEVEL,
                     width: lw,
                     height: lh,
                     format,
