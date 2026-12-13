@@ -1089,6 +1089,7 @@ pub fn create_window_ex(
         0,
         (y as u32) << 16 | (x as u32 & 0xffff),
     );
+    maximize_created(ctx, hwnd, style);
     // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
     // WS_VISIBLE window, which exposes it), and a top-level one activated (its show is a
     // set_window_pos without SWP_NOACTIVATE).
@@ -1099,6 +1100,50 @@ pub fn create_window_ex(
         }
     }
     Some(HWND::from_raw(hwnd))
+}
+
+/// Wine: dlls/win32u/window.c create_window ("Show the window, maximizing or minimizing if
+/// needed"): a window created WS_MAXIMIZE is moved to its maximized rect, window_min_maximize's
+/// (get_min_max_info's ptMaxPosition and ptMaxSize, WM_GETMINMAXINFO asked), with
+/// SWP_FRAMECHANGED | SWP_STATECHANGED, and SWP_NOACTIVATE unless it is a visible top-level
+/// window with no active window yet. It keeps WS_MAXIMIZE. (The HCBT_MINMAX hook isn't called,
+/// and a WS_MINIMIZE window isn't moved to an icon position: both faked.)
+fn maximize_created(ctx: &mut Context, hwnd: u32, style: u32) {
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    const WS_MAXIMIZE: u32 = 0x0100_0000;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_FRAMECHANGED: u32 = 0x20;
+    const SWP_STATECHANGED: u32 = 0x8000;
+    if style & (WS_MINIMIZE | WS_MAXIMIZE) == 0 || !is_window(hwnd) {
+        return;
+    }
+    crate::faked::faked!(
+        "user32",
+        "CreateWindowEx(WS_MINIMIZE/WS_MAXIMIZE): no HCBT_MINMAX hook call; a minimized one keeps its rect"
+    );
+    if style & WS_MINIMIZE != 0 {
+        return;
+    }
+    let [.., max_w, max_h, max_x, max_y, _, _, _, _] = min_max_info(ctx, hwnd);
+    let mut flags = SWP_FRAMECHANGED | SWP_STATECHANGED;
+    if style & WS_VISIBLE == 0
+        || style & WS_CHILD != 0
+        || super::activate::active_window(ctx.thread_id) != 0
+    {
+        flags |= SWP_NOACTIVATE;
+    }
+    // (Its messages: WM_WINDOWPOSCHANGING, the move, WM_WINDOWPOSCHANGED.)
+    super::fullscreen::set_window_pos_messages(
+        ctx,
+        hwnd,
+        0,
+        [max_x, max_y, max_w, max_h],
+        flags,
+        false,
+    );
+    let _ = with_window(HWND::from_raw(hwnd), |w| {
+        w.style = (w.style & !WS_MINIMIZE) | WS_MAXIMIZE;
+    });
 }
 
 #[win32_derive::dllexport]
@@ -1322,8 +1367,11 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
         i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
             u32::from_le_bytes(w.extra[i as usize..i as usize + 4].try_into().unwrap())
         }
+        // Wine: dlls/win32u/window.c get_window_long: an offset outside the extra bytes (or
+        // an unknown index) is 0 with ERROR_INVALID_INDEX.
         i => {
-            log::warn!("GetWindowLong({hwnd:?}, {i}): unsupported index");
+            log::warn!("GetWindowLong({hwnd:?}, {i}): invalid index");
+            crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
             0
         }
     })
@@ -1419,8 +1467,11 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
                 r.copy_from_slice(&value.to_le_bytes());
                 return old;
             }
+            // Wine: server/window.c set_window_info: an offset < 0 or past the extra bytes is
+            // ERROR_INVALID_INDEX (0, nothing set).
             i => {
-                log::warn!("SetWindowLong({hwnd:?}, {i}): unsupported index");
+                log::warn!("SetWindowLong({hwnd:?}, {i}): invalid index");
+                crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
                 return 0;
             }
         };
@@ -2289,7 +2340,9 @@ pub(crate) fn min_max_for_show(hwnd: HWND, cmd: u32) {
     let (set, clear) = match cmd {
         2 | 6 | 7 | 11 => (WS_MINIMIZE, 0), // SHOWMINIMIZED, MINIMIZE, SHOWMINNOACTIVE, FORCEMINIMIZE
         3 => (WS_MAXIMIZE, WS_MINIMIZE),    // SW_SHOWMAXIMIZED
-        1 | 9 | 10 => (0, WS_MINIMIZE | WS_MAXIMIZE), // SHOWNORMAL, RESTORE, SHOWDEFAULT
+        // SHOWNORMAL, SHOWNOACTIVATE, RESTORE, SHOWDEFAULT (Wine: dlls/win32u/window.c
+        // window_min_maximize: SW_SHOWNOACTIVATE falls through to SW_RESTORE).
+        1 | 4 | 9 | 10 => (0, WS_MINIMIZE | WS_MAXIMIZE),
         _ => return,
     };
     with_window(hwnd, |w| w.style = (w.style & !clear) | set);

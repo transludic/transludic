@@ -61,10 +61,11 @@ fn chain(ctx: &mut Context, _entry: u32) -> u32 {
 
 static FUNCS: [(u32, FuncFn); 1] = [(CHAIN, chain)];
 
+// Sorted by address (ctx_with): DEFAULT_EXCEPTION is under 1 MB.
 static BLOCKS: [(u32, ContFn); 4] = [
+    (DEFAULT_EXCEPTION, default_exception),
     (EMULATE, emulate),
     (REDIRECT, redirect),
-    (DEFAULT_EXCEPTION, default_exception),
     (RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
