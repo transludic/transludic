@@ -61,6 +61,10 @@ const PLAY_LAG_MS: f64 = 10.0;
 /// write ahead of the write cursor by their latency (Galaxy: 40 ms by default), and the mixer
 /// runs their timers before each chunk (see `pump`), so a chunk must stay shorter than that.
 const CHUNK_FRAMES: usize = 1024;
+/// How near its end a mixer chunk may leave a one-shot and still end it (`Buffer::mix`): the
+/// notify Windows was seen to signal together with the stop sits 4 bytes before the end
+/// (dsound.c test_notifications_noloop).
+const END_SLACK_BYTES: u32 = 4;
 /// Safety cap on chunks produced in a single pump, in case a buffer is
 /// misconfigured and the queue never fills.
 const MAX_CHUNKS_PER_PUMP: usize = 12;
@@ -719,6 +723,21 @@ impl Buffer {
             self.trace.mixed += own.len() as u64;
         } else {
             self.mix_frames(mem, out, filter, scratch);
+        }
+        // A one-shot this chunk leaves at its end, or within END_SLACK_BYTES of it, is read to its
+        // end now, not by the next chunk: its notifies near the end and its stop then come from
+        // the same chunk, so the program never sees the end notification while it reads
+        // PLAYING. Windows reads it stopped once that notification fired (dsound.c:1786,
+        // test_notifications_noloop's notify 4 bytes before the end). What is skipped, at most a
+        // couple of frames, counts as mixed, so its notifies are passed.
+        if self.playing && !self.looping && !out.is_empty() {
+            let left = self.frame_count() - self.cursor;
+            let slack = f64::from(END_SLACK_BYTES / self.format.frame_bytes().max(1));
+            if left <= slack {
+                self.mixed += left.max(0.0);
+                self.playing = false;
+                self.cursor = 0.0;
+            }
         }
         self.ahead = (self.ahead - (self.mixed - before)).max(0.0);
         if self.caps_flags.contains(DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY) && !self.notifies.is_empty()
