@@ -164,20 +164,21 @@ fn style_bits_follow_visibility_and_topmost() {
             let ctx = &mut ctx;
             let hwnd = window(ctx, 0x00cf_0000, 100, 100);
             let h = HWND::from_raw(hwnd);
-            assert_eq!(GetWindowLongA(ctx, h, -16), 0x00cf_0000);
+            // (WS_CLIPSIBLINGS: CreateWindowEx gives it to a top-level window, issue 1448.)
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x04cf_0000);
             ShowWindow(ctx, h, 5); // SW_SHOW
-            assert_eq!(GetWindowLongA(ctx, h, -16), 0x10cf_0000);
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x14cf_0000);
             ShowWindow(ctx, h, 0); // SW_HIDE
-            assert_eq!(GetWindowLongA(ctx, h, -16), 0x00cf_0000);
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x04cf_0000);
             assert!(SetWindowPos(ctx, h, 0xffff_ffff, 0, 0, 0, 0, 0x3));
-            assert_eq!(GetWindowLongA(ctx, h, -20), 0x8);
+            assert_eq!(GetWindowLongA(ctx, h, -20), 0x108); // WS_EX_TOPMOST | WS_EX_WINDOWEDGE (issue 1448)
             assert!(SetWindowPos(ctx, h, 0xffff_fffe, 0, 0, 0, 0, 0x3));
-            assert_eq!(GetWindowLongA(ctx, h, -20), 0);
+            assert_eq!(GetWindowLongA(ctx, h, -20), 0x100);
             // SWP_SHOWWINDOW / SWP_HIDEWINDOW (ddraw7.c test_window_style hides it this way).
             assert!(SetWindowPos(ctx, h, 0, 0, 0, 0, 0, 0x3 | 0x4 | 0x40));
-            assert_eq!(GetWindowLongA(ctx, h, -16), 0x10cf_0000);
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x14cf_0000);
             assert!(SetWindowPos(ctx, h, 0xffff_fffe, 0, 0, 0, 0, 0x3 | 0x80));
-            assert_eq!(GetWindowLongA(ctx, h, -16), 0x00cf_0000);
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x04cf_0000);
         },
     );
 }
@@ -195,12 +196,12 @@ fn set_style_sets_visibility() {
             let hwnd = window(ctx, 0x00cf_0000, 100, 100);
             let h = HWND::from_raw(hwnd);
             ShowWindow(ctx, h, 5); // SW_SHOW
-            assert_eq!(SetWindowLongA(ctx, h, -16, 0x00cf_0000), 0x10cf_0000);
+            assert_eq!(SetWindowLongA(ctx, h, -16, 0x00cf_0000), 0x14cf_0000);
             assert!(!IsWindowVisible(ctx, h));
-            assert_eq!(GetWindowLongA(ctx, h, -16), 0x00cf_0000);
-            assert_eq!(SetWindowLongA(ctx, h, -16, 0x10cf_0000), 0x00cf_0000);
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x04cf_0000);
+            assert_eq!(SetWindowLongA(ctx, h, -16, 0x10cf_0000), 0x04cf_0000);
             assert!(IsWindowVisible(ctx, h));
-            assert_eq!(GetWindowLongA(ctx, h, -16), 0x10cf_0000);
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x14cf_0000);
         },
     );
 }

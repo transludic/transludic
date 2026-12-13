@@ -41,9 +41,23 @@ fn put_str(ctx: &mut Context, buf: u32, size: u32, s: &str, wide: bool) -> u32 {
     need
 }
 
+// Wine: dlls/kernelbase/process.c GetCurrentProcessId (the TEB's ClientId.UniqueProcess)
 #[win32_derive::dllexport]
 pub fn GetCurrentProcessId(_ctx: &mut Context) -> u32 {
-    0x100
+    current_process_id()
+}
+
+/// This process's id: 0x100, or for a child process the id its parent's CreateProcess reported
+/// (THESEUS_PROCESS_ID, child.rs).
+pub(crate) fn current_process_id() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let id = host::env_var(super::PROCESS_ID_VAR)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x100);
+        super::child::init_ids(id);
+        id
+    })
 }
 
 // ---- pointer checks

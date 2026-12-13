@@ -74,6 +74,9 @@ pub struct Windows {
     pub focus: Option<u32>,
     /// The mouse capture window (SetCapture), 0 for none.
     pub capture: u32,
+    /// Sibling z-order keys SetWindowPos set (z_key: lower is higher up); a window without one
+    /// keeps its creation place. Handles aren't reused, so a destroyed window's key is inert.
+    pub zorder: BTreeMap<u32, i64>,
     /// A class was registered on the single-window path (window.rs's RegisterClass, without
     /// THESEUS_CLASS_WINDOWS), which keeps no name.
     pub legacy_class: bool,
@@ -165,10 +168,42 @@ const SYSTEM_CLASSES: &[&str] = &[
     "tooltips_class32",
 ];
 
+/// Builtin classes user32 doesn't model yet, registered as DefWindowProc stand-ins (issue 1549):
+/// user32's own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls. Their
+/// controls' messages do nothing, so registering one is logged (faked!).
+const STAND_IN_CLASSES: &[&str] = &[
+    "combolbox",
+    "message",
+    "ime",
+    "msctls_statusbar32",
+    "toolbarwindow32",
+    "msctls_updown32",
+    "sysheader32",
+    "rebarwindow32",
+    "msctls_hotkey32",
+    "sysanimate32",
+    "sysdatetimepick32",
+    "sysmonthcal32",
+    "sysipaddress32",
+    "comboboxex32",
+    "syspager",
+    "nativefontctl",
+];
+
 fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     let Err(name) = key else { return };
-    if !SYSTEM_CLASSES.contains(&name.as_str()) || find_class_registered(key).is_some() {
+    let stand_in = STAND_IN_CLASSES.contains(&name.as_str());
+    if !(stand_in || SYSTEM_CLASSES.contains(&name.as_str()))
+        || find_class_registered(key).is_some()
+    {
         return;
+    }
+    if stand_in {
+        crate::faked::faked!(
+            "user32",
+            "a builtin class user32 doesn't model (ComboLBox, Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
+        );
+        log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
     }
     // DefWindowProc, as the program has it: W, else A (a program importing only one has only
     // that one; Prey's engine imports DefWindowProcA); 0 (call_wndproc's DefWindowProc) with
@@ -572,6 +607,7 @@ pub fn GetClassInfoExA(ctx: &mut Context, _hInstance: u32, lpszClass: u32, lpwcx
 
 const HWND_MESSAGE: u32 = 0xffff_fffd;
 const ERROR_TLW_WITH_WSCHILD: u32 = 1406;
+const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
 
 /// The top-level window a would-be owner stands for: itself, or for a child window its first
 /// ancestor that isn't a child (Wine: server/window.c create_window "owner must be a top-level
@@ -687,7 +723,18 @@ pub fn create_window_ex(
     wide: bool,
 ) -> Option<HWND> {
     let key = class_key(ctx, class, wide);
-    let atom = find_class(ctx, &key)?;
+    let Some(atom) = find_class(ctx, &key) else {
+        // A program on the single-window path (RegisterClass without THESEUS_CLASS_WINDOWS) has
+        // its one class kept by window.rs, which keeps no name: its CreateWindowEx goes there.
+        if state().windows.borrow().legacy_class {
+            return None;
+        }
+        // Windows: NULL with ERROR_CANNOT_FIND_WND_CLASS (Wine's win.c test_CreateWindow
+        // "invalid class" takes it or ERROR_CLASS_DOES_NOT_EXIST).
+        log::warn!("CreateWindowEx: class {key:?} isn't registered");
+        crate::kernel32::set_last_error(ERROR_CANNOT_FIND_WND_CLASS);
+        return Some(HWND::null());
+    };
     let (wndproc, wnd_extra, unicode, class_menu) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
@@ -738,6 +785,9 @@ pub fn create_window_ex(
     }
     // (WS_CHILD|WS_POPUP is top-level: Wine's (style & (WS_CHILD|WS_POPUP)) == WS_CHILD test.)
     let top_level = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
+    // The CBT hook and the CREATESTRUCT see the ex style with its WS_EX_WINDOWEDGE fixed
+    // (Wine: NtUserCreateWindowEx's fix_exstyle before create_window_handle).
+    let ex_style = fix_exstyle(style, ex_style);
     let Some((tree_parent, owner)) = parent_and_owner(parent, style) else {
         return Some(HWND::null());
     };
@@ -759,11 +809,13 @@ pub fn create_window_ex(
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
+                // Wine: dlls/win32u/window.c create_window: a negative size is 0, and right
+                // and bottom stop at 0x7fffffff ("check for wraparound"; win.c 7043-7092).
                 rect: RECT {
                     left: x,
                     top: y,
-                    right: x + w,
-                    bottom: y + h,
+                    right: x.saturating_add(w.max(0)),
+                    bottom: y.saturating_add(h.max(0)),
                 },
                 visible: style & WS_VISIBLE != 0,
                 style_hidden: false,
@@ -826,12 +878,27 @@ pub fn create_window_ex(
     let name = cs_name;
     let _ = with_window(HWND::from_raw(hwnd), |wi| {
         wi.id = menu;
+        // The window's own styles, corrected after the hook (Wine: NtUserCreateWindowEx
+        // "Correct the window styles"): a top-level window gets WS_CLIPSIBLINGS, and WS_CAPTION
+        // unless it's WS_POPUP; a framed window that's neither child nor popup WS_EX_WINDOWEDGE.
+        // The CREATESTRUCT keeps the style as passed.
+        if wi.style & (WS_CHILD | WS_POPUP) != WS_CHILD {
+            wi.style |= WS_CLIPSIBLINGS;
+            if wi.style & WS_POPUP == 0 {
+                wi.style |= WS_CAPTION;
+            }
+        }
         wi.ex_style = ex_style;
+        if wi.style & (WS_DLGFRAME | WS_THICKFRAME) != 0 && wi.style & (WS_CHILD | WS_POPUP) == 0 {
+            wi.ex_style |= WS_EX_WINDOWEDGE;
+        }
+        // The size as the CBT hook left it, clamped as at the first rect above (Wine:
+        // create_window clamps cx/cy after HCBT_CREATEWND, then checks for wraparound).
         wi.rect = RECT {
             left: x,
             top: y,
-            right: x.wrapping_add(w),
-            bottom: y.wrapping_add(h),
+            right: x.saturating_add(w.max(0)),
+            bottom: y.saturating_add(h.max(0)),
         };
     });
     // Its client area: the window less the style's frame (Wine: dlls/win32u/window.c
@@ -1216,8 +1283,18 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             }
             w.style_hidden = (w.visible || w.style_hidden) && value & WS_VISIBLE == 0;
             w.visible = value & WS_VISIBLE != 0;
-            w.style = value;
+            // Wine: set_window_long GWL_STYLE: a top-level window keeps WS_CLIPSIBLINGS, and the
+            // ex style's WS_EX_WINDOWEDGE follows the new style (fix_exstyle).
+            w.style = if w.parent == 0 { value | WS_CLIPSIBLINGS } else { value };
+            w.ex_style = fix_exstyle(w.style, w.ex_style);
             return old;
+        }
+        if index == GWL_EXSTYLE {
+            // Wine: set_window_long GWL_EXSTYLE: WS_EX_TOPMOST only changes through SetWindowPos,
+            // and WS_EX_WINDOWEDGE follows the style (fix_exstyle).
+            const WS_EX_TOPMOST: u32 = 0x8;
+            let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
+            return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
         }
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
@@ -1535,6 +1612,21 @@ const WS_EX_TOOLWINDOW: u32 = 0x80;
 const WS_EX_CLIENTEDGE: u32 = 0x200;
 const WS_EX_STATICEDGE: u32 = 0x2_0000;
 const WS_EX_LEFTSCROLLBAR: u32 = 0x4000;
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+const WS_EX_WINDOWEDGE: u32 = 0x100;
+
+/// WS_EX_WINDOWEDGE follows the other styles: set with WS_EX_DLGMODALFRAME, or WS_DLGFRAME or
+/// WS_THICKFRAME without WS_EX_STATICEDGE; cleared otherwise.
+// Wine: dlls/win32u/window.c fix_exstyle.
+fn fix_exstyle(style: u32, ex_style: u32) -> u32 {
+    if ex_style & WS_EX_DLGMODALFRAME != 0
+        || (ex_style & WS_EX_STATICEDGE == 0 && style & (WS_DLGFRAME | WS_THICKFRAME) != 0)
+    {
+        ex_style | WS_EX_WINDOWEDGE
+    } else {
+        ex_style & !WS_EX_WINDOWEDGE
+    }
+}
 
 /// Grow a client rect to its window's rect: the frame, caption, menu bar and client edge the
 /// style has. The sizes are GetSystemMetrics' (SPI_GETNONCLIENTMETRICS' iBorderWidth is the
@@ -2716,18 +2808,64 @@ pub fn GetWindowThreadProcessId(ctx: &mut Context, hWnd: HWND, lpdwProcessId: u3
     super::message::MAIN_THREAD_ID
 }
 
+/// A window's place among its siblings, lower is higher up: the key SetWindowPos gave it, else
+/// its creation place (a child below the earlier ones, a top-level window above them).
+fn z_key(ws: &Windows, hwnd: u32, top: bool) -> i64 {
+    ws.zorder.get(&hwnd).copied().unwrap_or(if top {
+        // a u32 handle negated as i64 cannot overflow
+        i64::from(hwnd).wrapping_neg()
+    } else {
+        i64::from(hwnd)
+    })
+}
+
+/// SetWindowPos's z-order (Wine: dlls/win32u/window.c set_window_pos -> server/window.c
+/// link_window): `hwnd` moves among its siblings to the top (HWND_TOP, 0), the bottom
+/// (HWND_BOTTOM, 1) or just below the sibling `after`. The siblings are renumbered from the
+/// lowest key up, so no key passes the largest (a later child, keyed by its larger handle,
+/// stays below them all; a later top-level window, keyed by minus its handle, above).
+pub(crate) fn set_z_order(hwnd: u32, after: u32) {
+    let Some(parent) = with_window(HWND::from_raw(hwnd), |w| w.parent) else {
+        return;
+    };
+    let top = parent == 0;
+    let mut list = children(parent);
+    let Some(i) = list.iter().position(|&h| h == hwnd) else {
+        return;
+    };
+    let mut ws = state().windows.borrow_mut();
+    let Some(base) = list.iter().map(|&h| z_key(&ws, h, top)).min() else {
+        return;
+    };
+    list.remove(i);
+    let at = match after {
+        0 => 0,
+        1 => list.len(),
+        h => match list.iter().position(|&s| s == h) {
+            Some(j) => j.saturating_add(1),
+            None => return, // itself (Wine: SWP_NOZORDER), or no sibling
+        },
+    };
+    list.insert(at, hwnd);
+    for (k, h) in (base..).zip(list) {
+        ws.zorder.insert(h, k);
+    }
+}
+
 /// The children of `parent` (0: the top-level windows) in z-order, top first. Wine links a new
 /// child below its siblings and a new top-level window above the others (server/window.c
 /// set_parent_window: link_window(WINPTR_TOP) for top-level, user32 tests dialog.c
 /// test_GetDlgItem: the first child created is the top one); here z-order is creation order
-/// (SetWindowPos's hWndInsertAfter doesn't reorder).
+/// (handles grow, so creation order is handle order), until SetWindowPos moves one
+/// (set_z_order).
 pub(crate) fn children(parent: u32) -> Vec<u32> {
     let ws = state().windows.borrow();
+    let top = parent == 0 || parent == super::DESKTOP_HWND;
     let mut list: Vec<u32> = ws
         .windows
         .iter()
         .filter(|(_, w)| {
-            if parent == 0 || parent == super::DESKTOP_HWND {
+            if top {
                 w.parent == 0
             } else {
                 w.parent == parent
@@ -2735,9 +2873,7 @@ pub(crate) fn children(parent: u32) -> Vec<u32> {
         })
         .map(|(&h, _)| h)
         .collect();
-    if parent == 0 || parent == super::DESKTOP_HWND {
-        list.reverse();
-    }
+    list.sort_by_key(|&h| z_key(&ws, h, top));
     list
 }
 
@@ -2907,7 +3043,7 @@ pub fn IsChild(_ctx: &mut Context, hWndParent: HWND, hWnd: HWND) -> bool {
 /// client area is at the screen origin here (the host window is the screen: GetCursorPos and
 /// the mouse messages are in its coordinates); a child's is its position in its parent's client
 /// area plus its parent's offset (no frames). None for an invalid window.
-fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
+pub(crate) fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
     if hwnd == super::DESKTOP_HWND || legacy_host_window() == Some(hwnd) {
         return Some((0, 0));
     }

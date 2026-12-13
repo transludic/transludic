@@ -1085,6 +1085,45 @@ fn register() {
     }
 }
 
+/// The program this process runs (its host path, absolute): a CreateProcess of its own name
+/// re-runs it.
+static OWN_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// winapi's spawner (kernel32 child.rs): this interpreter on `exe`, or on the program it runs.
+fn spawn(exe: Option<&std::path::Path>) -> Option<std::process::Command> {
+    let me = std::env::current_exe().ok()?;
+    let exe = match exe {
+        Some(p) => p.to_path_buf(),
+        None => OWN_EXE.get()?.clone(),
+    };
+    let mut cmd = std::process::Command::new(me);
+    cmd.arg(exe);
+    Some(cmd)
+}
+
+/// A child process (THESEUS_PARENT_PID) exits once its parent has: Windows would keep it
+/// running, but a harness that stops a test program must not leave its children behind
+/// (counted as faked by kernel32's CreateProcess).
+fn watch_parent() {
+    #[cfg(unix)]
+    if let Some(parent) = envvar::var(winapi::kernel32::PARENT_PID_VAR)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        let _ = std::thread::Builder::new()
+            .name("parent-watch".into())
+            .spawn(move || {
+                loop {
+                    if std::os::unix::process::parent_id() != parent {
+                        eprintln!("pe-interp: parent process {parent} has exited; exiting");
+                        std::process::exit(1);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+    }
+}
+
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
         eprintln!("usage: pe-interp <exe>  (the guest's command line: THESEUS_CMDLINE)");
@@ -1092,6 +1131,10 @@ fn main() {
     };
     let _ = ALIASES.set(read_aliases());
     let path = std::path::PathBuf::from(path);
+    // CreateProcess (issue 1459): children are more pe-interp processes.
+    let _ = OWN_EXE.set(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+    winapi::kernel32::set_spawner(spawn);
+    watch_parent();
     let program = match load_program(&path) {
         Ok(p) => p,
         Err(e) => {

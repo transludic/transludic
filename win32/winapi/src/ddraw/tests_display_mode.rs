@@ -476,9 +476,10 @@ fn exclusive_fullscreen_keeps_style_client_is_window() {
             // (ddraw7.c:2928/2931, after SetForegroundWindow(window); todo_wine on Wine).
             assert_eq!(
                 crate::user32::GetWindowLongA(ctx, h, -16),
-                WS_OVERLAPPEDWINDOW | 0x1000_0000 // WS_VISIBLE
+                // WS_VISIBLE, and the WS_CLIPSIBLINGS CreateWindowEx gives a top-level window.
+                WS_OVERLAPPEDWINDOW | 0x1000_0000 | 0x0400_0000
             );
-            assert_eq!(crate::user32::GetWindowLongA(ctx, h, -20), 0x8); // WS_EX_TOPMOST
+            assert_eq!(crate::user32::GetWindowLongA(ctx, h, -20), 0x108); // WS_EX_TOPMOST | WS_EX_WINDOWEDGE
             // ddraw1.c:2715: the window rect is the mode's.
             assert_eq!(rect(h.to_raw()), fullscreen);
             // ddraw1.c:2718: the client rect isn't the window rect: the WS_OVERLAPPEDWINDOW
