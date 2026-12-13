@@ -88,6 +88,15 @@ fn broadcast(
                 return 0;
             }
         } else if flags & BSF_POSTMESSAGE != 0 {
+            // Wine: BroadcastSystemMessageExA maps a character to Unicode (map_wparam_AtoW)
+            // before the W broadcast; the queue holds Unicode. The sends above stay in the
+            // caller's kind instead, so an ANSI procedure gets its ANSI character (call_wndproc
+            // doesn't map W->A yet: issue 1634).
+            let wp = if wide {
+                wp
+            } else {
+                super::message::char_wparam_a_to_w(msg, wp)
+            };
             super::post_message(HWND::from_raw(hwnd), msg, wp, lp);
         } else {
             super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, wp, lp));

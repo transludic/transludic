@@ -1823,7 +1823,8 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
     const HWND_BROADCAST: u32 = 0xffff;
     let hwnd = hWnd.to_raw();
     if hwnd == 0 {
-        return PostThreadMessageA(ctx, ctx.thread_id, msg, w, l);
+        // The W post: PostMessageA has already mapped a character (no second mapping).
+        return post_thread_message(ctx, ctx.thread_id, msg, w, l);
     }
     if hwnd == HWND_BROADCAST {
         let tops: Vec<u32> = state()

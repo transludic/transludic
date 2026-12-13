@@ -110,3 +110,48 @@ fn posted_char_messages_map_between_ansi_and_unicode() {
         },
     );
 }
+
+/// Review of 131755b7 (round 1): PostMessage with a null window posts to the thread through
+/// the W post, mapping only once. Wine: dlls/win32u/message.c NtUserPostMessage (a null hwnd:
+/// NtUserPostThreadMessage, no mapping) and dlls/user32/message.c PostMessageA (map_wparam_AtoW).
+/// Also BroadcastSystemMessageA/ExA map the character before posting (Wine: message.c
+/// BroadcastSystemMessageExA, map_wparam_AtoW then the W broadcast).
+#[test]
+fn null_window_and_broadcast_posts_map_once() {
+    in_own_process(
+        concat!(module_path!(), "::null_window_and_broadcast_posts_map_once"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let hwnd = window(ctx);
+            assert!(!hwnd.is_null());
+            while PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE) {}
+
+            assert!(PostMessageA(ctx, HWND::null(), WM_CHAR, 0x80, 0));
+            assert_eq!(next(ctx, HWND::null(), 0), [WM_CHAR, 0x80, 0]);
+            assert!(PostMessageA(ctx, HWND::null(), WM_CHAR, 0x80, 0));
+            assert_eq!(next(ctx, HWND::null(), 1), [WM_CHAR, 0x20ac, 0]);
+            assert!(PostMessageW(ctx, HWND::null(), WM_CHAR, 0x20ac, 0));
+            assert_eq!(next(ctx, HWND::null(), 1), [WM_CHAR, 0x20ac, 0]);
+
+            const BSF_POSTMESSAGE: u32 = 0x10;
+            const RECIPS: u32 = 0x1_0a00;
+            ctx.memory.write::<u32>(RECIPS, 0x8); // BSM_APPLICATIONS
+            assert_eq!(
+                BroadcastSystemMessageA(ctx, BSF_POSTMESSAGE, RECIPS, WM_CHAR, 0x80, 0),
+                1
+            );
+            assert_eq!(next(ctx, hwnd, 1), [WM_CHAR, 0x20ac, 0]);
+            assert_eq!(
+                BroadcastSystemMessageExA(ctx, BSF_POSTMESSAGE, RECIPS, WM_CHAR, 0x80, 0, 0),
+                1
+            );
+            assert_eq!(next(ctx, hwnd, 0), [WM_CHAR, 0x80, 0]);
+            assert_eq!(
+                BroadcastSystemMessageW(ctx, BSF_POSTMESSAGE, RECIPS, WM_CHAR, 0x20ac, 0),
+                1
+            );
+            assert_eq!(next(ctx, hwnd, 1), [WM_CHAR, 0x20ac, 0]);
+        },
+    );
+}
