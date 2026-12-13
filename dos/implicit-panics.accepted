@@ -204,8 +204,6 @@ flat/dpmi.rs::map_absent::slice::ctx.memory.bytes[linasusize..(lin+size)asusize]
 flat/dpmi.rs::real_mode_call::arith::(rm.ip-vofs) 1  # baseline
 flat/dpmi.rs::real_mode_call::arith::at+28 1  # baseline
 flat/dpmi.rs::real_mode_call::arith::vofs+0xff 1  # baseline
-flat/dpmi.rs::simulate_rm_int::arith::rm.dsasu32*16 1  # baseline
-flat/dpmi.rs::simulate_rm_int::arith::rm.esasu32*16 1  # baseline
 flat/files.rs::Files::add::arith::i+5 1  # baseline
 flat/files.rs::Files::add::arith::self.handles.len()-1 1  # baseline
 flat/files.rs::Files::add::index::self.handles[i] 1  # baseline
