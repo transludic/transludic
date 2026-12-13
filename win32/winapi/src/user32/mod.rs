@@ -116,6 +116,8 @@ mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
 #[cfg(test)]
+mod tests_screen_coords;
+#[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
 mod tests_show_noactivate;
