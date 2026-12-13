@@ -1783,6 +1783,28 @@ pub fn GetMenuItemRect(
     false
 }
 
+/// GetMenuBarInfo: menus aren't laid out here: FALSE (faked: Wine's dlls/win32u/menu.c
+/// NtUserGetMenuBarInfo gives the bar's or an item's place on the screen).
+#[win32_derive::dllexport]
+pub fn GetMenuBarInfo(
+    _ctx: &mut Context,
+    _hwnd: HWND,
+    _idObject: i32,
+    _idItem: i32,
+    _pmbi: u32,
+) -> bool {
+    crate::faked::faked!("user32", "GetMenuBarInfo: menus aren't laid out, FALSE");
+    false
+}
+
+/// MenuItemFromPoint: menus aren't laid out here: -1, no item (faked: Wine's
+/// dlls/win32u/menu.c NtUserMenuItemFromPoint finds the item under the point).
+#[win32_derive::dllexport]
+pub fn MenuItemFromPoint(_ctx: &mut Context, _hWnd: HWND, _hMenu: HMENU, _x: i32, _y: i32) -> i32 {
+    crate::faked::faked!("user32", "MenuItemFromPoint: menus aren't laid out, -1");
+    -1
+}
+
 /// user32/menu.c MENU_ParseResource: a standard menu template's items (flags, an id unless a
 /// popup, a NUL-terminated UTF-16 name), popups recursively, up to MF_END. The bytes after.
 fn word(r: &[u8]) -> Option<(u16, &[u8])> {

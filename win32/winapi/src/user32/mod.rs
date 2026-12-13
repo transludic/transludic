@@ -82,6 +82,8 @@ mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_guest_ptrs;
 #[cfg(test)]
+mod tests_menu_bar;
+#[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
 mod tests_msgwait_review;
