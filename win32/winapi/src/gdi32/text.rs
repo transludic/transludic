@@ -1165,6 +1165,24 @@ pub fn GetGlyphIndicesA(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u3
     glyph_indices(ctx, hdc, &text, pgi, fl)
 }
 
+/// The charset a font realizes with: the LOGFONT's when the face's code page bits (fsCsb[0])
+/// cover it, else the face's own (ANSI_CHARSET, or SYMBOL_CHARSET for a symbol face). Wine picks
+/// the requested charset when the face supports it (gdi32 font.c test_font_charset: Arial with
+/// RUSSIAN_CHARSET reports RUSSIAN_CHARSET and code page 1251; issue 1651).
+// Wine: dlls/win32u/font.c select_font / freetype.c get_nearest_charset
+fn realized_charset(r: &font::Realized, f: Option<&ttf_parser::Face>) -> u32 {
+    const SYMBOL_CHARSET: u32 = 2;
+    let own = u32::from(r.tm.charset);
+    let want = u32::from(r.lf.charset);
+    if own == SYMBOL_CHARSET || want == SYMBOL_CHARSET {
+        return own;
+    }
+    match CHARSET_INFO.iter().find(|&&(cs, _, _)| cs == want) {
+        Some(&(_, _, bit)) if r.font_signature(f)[4] & bit != 0 => want,
+        _ => own,
+    }
+}
+
 /// The DC font's code page (Wine's dc_attr->font_code_page): its charset's ANSI code page
 /// (CHARSET_INFO), CP_OEMCP for OEM_CHARSET, else CP_ACP (DEFAULT_CHARSET and the made-up
 /// ones); CP_ACP for a DC without a font.
@@ -1173,7 +1191,7 @@ fn dc_code_page(hdc: HDC) -> u32 {
     const CP_ACP: u32 = 0;
     const CP_OEMCP: u32 = 1;
     const OEM_CHARSET: u32 = 255;
-    let Some(charset) = with_face(hdc, |r, _| r.tm.charset as u32) else {
+    let Some(charset) = with_face(hdc, realized_charset) else {
         return CP_ACP;
     };
     if let Some(&(_, cp, _)) = CHARSET_INFO.iter().find(|&&(cs, _, _)| cs == charset) {
@@ -2229,7 +2247,7 @@ pub fn TranslateCharsetInfo(ctx: &mut Context, lpSrc: u32, lpCs: u32, dwFlags: u
 #[win32_derive::dllexport]
 pub fn GetTextCharsetInfo(ctx: &mut Context, hdc: HDC, lpSig: u32, dwFlags: u32) -> u32 {
     let _ = dwFlags;
-    let Some(info) = with_face(hdc, |r, f| (r.tm.charset as u32, r.font_signature(f))) else {
+    let Some(info) = with_face(hdc, |r, f| (realized_charset(r, f), r.font_signature(f))) else {
         return 1; // DEFAULT_CHARSET
     };
     if lpSig != 0 {
