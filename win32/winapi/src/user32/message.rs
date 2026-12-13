@@ -485,7 +485,7 @@ impl MessageQueue {
         self.enqueue_message(message);
     }
 
-    fn enqueue_message(&mut self, msg: host::Message) {
+    pub(super) fn enqueue_message(&mut self, msg: host::Message) {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),

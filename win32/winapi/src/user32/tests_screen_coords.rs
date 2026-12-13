@@ -201,3 +201,105 @@ fn map_window_points_rejects_an_invalid_window() {
         },
     );
 }
+
+/// The next mouse message (WM_MOUSEFIRST..WM_MOUSEWHEEL), removed: (message, lParam, pt).
+fn take_mouse(ctx: &mut Context) -> (u32, i32, (i32, i32)) {
+    const M: u32 = 0x1_0b00;
+    assert!(PeekMessageA(
+        ctx,
+        Ptr::new(M),
+        HWND::null(),
+        0x0200,
+        0x020a,
+        1
+    ));
+    let m: [u32; 7] = ctx.memory.read(M);
+    (m[1], m[3] as i32, (m[5] as i32, m[6] as i32))
+}
+
+fn cursor(ctx: &mut Context) -> (i32, i32) {
+    assert!(GetCursorPos(ctx, Ptr::new(P)));
+    let r: POINT = ctx.memory.read(P);
+    (r.x, r.y)
+}
+
+fn canvas_cursor() -> (i32, i32) {
+    let input = crate::user32::state().input.borrow();
+    (input.mouse.x, input.mouse.y)
+}
+
+fn move_to(x: i32, y: i32) {
+    let mouse = crate::user32::state().input.borrow().mouse.at(x, y);
+    let mut queue = crate::user32::state().message_queue.borrow_mut();
+    queue.enqueue_message(host::Message::MouseMove(mouse));
+}
+
+/// A windowed (overlapped, not mode-pinned) host window shows its client area on the canvas, so
+/// the screen is the canvas moved by the client area's origin: GetCursorPos, MSG.pt and
+/// GetMessagePos are the canvas position plus (14, 33), SetCursorPos round-trips through it,
+/// WM_MOUSEMOVE's lParam stays in client (= canvas) coordinates and WM_MOUSEWHEEL's is the
+/// screen position (MSDN WM_MOUSEWHEEL: "relative to the upper-left corner of the screen").
+/// ScreenToClient(GetCursorPos) equals WM_MOUSEMOVE's lParam.
+#[test]
+fn a_windowed_host_puts_the_canvas_at_its_client_origin() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_windowed_host_puts_the_canvas_at_its_client_origin"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let h = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, [10, 10, 640, 480], 0);
+            assert_ne!(h, 0);
+            let (ox, oy) = (10 + INSET.0, 10 + INSET.1);
+            assert!(SetCursorPos(ctx, 100, 100));
+            assert_eq!(canvas_cursor(), (100 - ox, 100 - oy));
+            assert_eq!(cursor(ctx), (100, 100));
+            move_to(5, 7);
+            let (msg, lparam, pt) = take_mouse(ctx);
+            assert_eq!(msg, 0x0200);
+            assert_eq!(lparam, makelong(5, 7));
+            assert_eq!(pt, (ox + 5, oy + 7));
+            assert_eq!(GetMessagePos(ctx), makelong(ox + 5, oy + 7) as u32);
+            let screen = cursor(ctx);
+            assert_eq!(screen, (ox + 5, oy + 7));
+            assert_eq!(to_client(ctx, h, screen), (5, 7));
+            crate::user32::state()
+                .message_queue
+                .borrow_mut()
+                .enqueue_message(host::Message::MouseWheel(120));
+            let (msg, lparam, _) = take_mouse(ctx);
+            assert_eq!(msg, 0x020a);
+            assert_eq!(lparam, makelong(ox + 5, oy + 7));
+        },
+    );
+}
+
+/// The same window under a display mode (mode-pinned canvas: the canvas is the screen): the
+/// canvas offset is 0, so GetCursorPos and MSG.pt are the canvas position, while WM_MOUSEMOVE's
+/// lParam is in the window's client coordinates, the screen position less its client origin
+/// (ScreenToClient(GetCursorPos) == lParam, as on Windows for a framed exclusive window).
+#[test]
+fn a_mode_pinned_canvas_is_the_screen() {
+    in_own_process(
+        concat!(module_path!(), "::a_mode_pinned_canvas_is_the_screen"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let h = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, [10, 10, 640, 480], 0);
+            assert_ne!(h, 0);
+            crate::user32::resize_host_window(ctx, 640, 480);
+            let (ox, oy) = (10 + INSET.0, 10 + INSET.1);
+            assert!(SetCursorPos(ctx, 100, 100));
+            assert_eq!(canvas_cursor(), (100, 100));
+            assert_eq!(cursor(ctx), (100, 100));
+            move_to(50, 60);
+            let (_, lparam, pt) = take_mouse(ctx);
+            assert_eq!(pt, (50, 60));
+            assert_eq!(lparam, makelong(50 - ox, 60 - oy));
+            let screen = cursor(ctx);
+            assert_eq!(to_client(ctx, h, screen), (50 - ox, 60 - oy));
+        },
+    );
+}
