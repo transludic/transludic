@@ -1875,6 +1875,7 @@ impl Realized {
                     None
                 }
             })
+            .or_else(|| symbol_cmap_glyph(f, c))
             .unwrap_or(ttf_parser::GlyphId(0))
     }
 
@@ -2711,6 +2712,25 @@ fn blit_strike_scaled(
             }
         }
     }
+}
+
+/// A character's glyph in the face's MS symbol cmap (3,0), which ttf_parser's glyph_index skips
+/// (it reads only Unicode tables): Wingdings and Symbol have no other Windows cmap. A
+/// character below 0x100 is looked up at U+F000 + it first, then as itself ("old pre-Unicode
+/// broken TTFs"); None without such a table or a glyph (issue 1676).
+// Wine: dlls/win32u/freetype.c get_glyph_index_symbol, freetype_get_glyph_index
+fn symbol_cmap_glyph(f: &ttf_parser::Face, c: u32) -> Option<ttf_parser::GlyphId> {
+    let sub = f
+        .tables()
+        .cmap?
+        .subtables
+        .into_iter()
+        .find(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0)?;
+    let code = if c < 0x100 { c | 0xf000 } else { c };
+    sub.glyph_index(code)
+        .filter(|g| g.0 != 0)
+        .or_else(|| code.checked_sub(0xf000).and_then(|b| sub.glyph_index(b)))
+        .filter(|g| g.0 != 0)
 }
 
 /// A character's byte in the ANSI code page (1252), None when it has none. The bytes 1252
