@@ -95,6 +95,7 @@ const PAGE_EXECUTE: u32 = 0x10;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 const MEM_IMAGE: u32 = 0x100_0000;
+const MEM_MAPPED: u32 = 0x4_0000;
 
 /// What VirtualQuery reports for committed memory VirtualAlloc didn't make (vprot.rs has no
 /// record of it).
@@ -143,9 +144,30 @@ fn untracked(mem: &runtime::Memory, addr: u32) -> Untracked {
 static PROTECT_SET: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Drops VirtualProtect's protections over [addr, addr+len): UnmapViewOfFile, whose view's
+/// protections end with it (issue 1515).
+pub(super) fn forget_protections(addr: u32, len: u32) {
+    let start = addr & !0xfff;
+    let end = addr.saturating_add(len);
+    let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+    set.retain(|&p, _| p < start || p >= end);
+}
+
 /// `untracked` as mapped, before VirtualProtect.
 fn untracked_mapped(mem: &runtime::Memory, addr: u32) -> Untracked {
     let page = addr & !0xfff;
+    if let Some((view, len, protect)) = super::vista::view_of(addr) {
+        // A file mapping's view: MEM_MAPPED, allocated with the protection its access asked
+        // for (issue 1515; Wine: get_basic_memory_info of a mapped view).
+        let end = view.wrapping_add(len).wrapping_add(0xfff) & !0xfff;
+        return Untracked {
+            alloc_base: view & !0xfff,
+            alloc_prot: protect,
+            size: end.saturating_sub(page).max(0x1000),
+            protect,
+            kind: MEM_MAPPED,
+        };
+    }
     if let Some(m) = crate::program::module_of(addr)
         && let Some((start, len, protect)) = image_section(mem, m.base, addr.wrapping_sub(m.base))
     {

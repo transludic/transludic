@@ -1026,13 +1026,61 @@ impl FileMapping {
     }
 }
 
-/// The file views mapped: (address, length, mapping name for Mappings::remove).
-static VIEWS: Mutex<Vec<(u32, u32, String)>> = Mutex::new(Vec::new());
+/// The file views mapped: (address, length, mapping name for Mappings::remove, protection).
+static VIEWS: Mutex<Vec<(u32, u32, String, u32)>> = Mutex::new(Vec::new());
 
 /// The views of shared memory handed out: (view address, the shared memory's base). Each
 /// holds the memory until UnmapViewOfFile lets go of it (issue 492: an unmap of an address
-/// that is no view must not drop a hold that another view or the mapping handle owns).
-static SHARED_VIEWS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// that is no view must not drop a hold that another view or the mapping handle owns), and
+/// the view's protection.
+static SHARED_VIEWS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+/// The protection a view is mapped with, from MapViewOfFile's access (issue 1515).
+// Wine: dlls/kernelbase/memory.c MapViewOfFileEx
+fn view_protection(access: u32) -> u32 {
+    const FILE_MAP_COPY: u32 = 1;
+    const FILE_MAP_WRITE: u32 = 2;
+    const FILE_MAP_READ: u32 = 4;
+    const FILE_MAP_EXECUTE: u32 = 0x20;
+    let exec = access & FILE_MAP_EXECUTE != 0;
+    let access = access & !FILE_MAP_EXECUTE;
+    let (plain, with_exec) = if access == FILE_MAP_COPY {
+        (0x08, 0x80) // PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY
+    } else if access & FILE_MAP_WRITE != 0 {
+        (0x04, 0x40) // PAGE_READWRITE, PAGE_EXECUTE_READWRITE
+    } else if access & FILE_MAP_READ != 0 {
+        (0x02, 0x20) // PAGE_READONLY, PAGE_EXECUTE_READ
+    } else {
+        (0x01, 0x01) // PAGE_NOACCESS
+    };
+    if exec { with_exec } else { plain }
+}
+
+/// The view holding `addr`: (view address, length, protection it was mapped with). A view of
+/// shared memory runs to the end of the memory.
+pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
+    let views = VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&(v, len, _, prot)) = views
+        .iter()
+        .find(|&&(v, len, _, _)| addr >= v && addr.wrapping_sub(v) < len)
+    {
+        return Some((v, len, prot));
+    }
+    drop(views);
+    let shared_views = SHARED_VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let size_of = |base: u32| shared().iter().find(|e| e.0 == base).map_or(0, |e| e.1);
+    shared_views
+        .iter()
+        .filter(|&&(v, base, _)| {
+            v <= addr && addr >= base && addr.wrapping_sub(base) < size_of(base)
+        })
+        .max_by_key(|&&(v, _, _)| v)
+        .map(|&(v, base, prot)| (v, base.wrapping_add(size_of(base)).wrapping_sub(v), prot))
+}
 
 /// Paging-file backed mappings' memory: (address, size, holds). A mapping object holds its
 /// memory until its last handle is closed, and each view of it until unmapped; the memory is
@@ -1287,7 +1335,7 @@ pub fn MapViewOfFile(
         SHARED_VIEWS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((view, addr));
+            .push((view, addr, view_protection(dwDesiredAccess)));
         return view;
     }
     let (file_h, size) = (m.file, m.size);
@@ -1331,7 +1379,10 @@ pub fn MapViewOfFile(
     }
     let _ = file.seek(SeekFrom::Start(pos));
     drop(k);
-    VIEWS.lock().unwrap().push((addr, len.max(1), desc));
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((addr, len.max(1), desc, view_protection(dwDesiredAccess)));
     addr
 }
 
@@ -1349,10 +1400,12 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(i) = views
         .iter()
-        .position(|&(v, len, _)| a >= v && a.wrapping_sub(v) < len)
+        .position(|&(v, len, _, _)| a >= v && a.wrapping_sub(v) < len)
     {
-        let (addr, _, desc) = views.remove(i);
+        let (addr, len, desc, _) = views.remove(i);
         drop(views);
+        // A view's VirtualProtect ends with it (issue 1515).
+        super::system::forget_protections(addr, len);
         super::state::mappings().remove(addr, &desc);
         return true;
     }
@@ -1365,16 +1418,18 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     let found = shared_views
         .iter()
         .enumerate()
-        .filter(|&(_, &(v, base))| v <= a && a >= base && a.wrapping_sub(base) < size_of(base))
-        .max_by_key(|&(_, &(v, _))| v)
+        .filter(|&(_, &(v, base, _))| v <= a && a >= base && a.wrapping_sub(base) < size_of(base))
+        .max_by_key(|&(_, &(v, _, _))| v)
         .map(|(i, _)| i);
     let Some(i) = found else {
         drop(shared_views);
         set_last_error(ERROR_INVALID_ADDRESS);
         return false;
     };
-    let (_, base) = shared_views.remove(i);
+    let (view, base, _) = shared_views.remove(i);
     drop(shared_views);
+    let len = base.wrapping_add(size_of(base)).wrapping_sub(view);
+    super::system::forget_protections(view, len);
     shared_release(base)
 }
 
