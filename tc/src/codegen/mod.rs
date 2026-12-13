@@ -14,6 +14,7 @@ mod misc;
 mod mmx;
 mod regflow;
 mod regmask;
+mod smc;
 mod sse;
 mod string;
 mod structure;
@@ -27,6 +28,8 @@ mod tests_farptr;
 mod tests_outs;
 #[cfg(test)]
 mod tests_outs16;
+#[cfg(test)]
+mod tests_smc;
 #[cfg(test)]
 mod tests_tcdos;
 #[cfg(test)]
@@ -496,7 +499,13 @@ impl<'a> CodeGen<'a> {
         if !m.writable.iter().any(|r| r.contains(&ip)) {
             return None;
         }
-        let bytes = &self.mem.bytes[ip as usize..ip as usize + instr.len()];
+        let overlay = self.smc_overlay.borrow();
+        let bytes = match overlay.as_ref() {
+            Some((at, b)) if ip >= *at && ip + instr.len() as u32 <= at + b.len() as u32 => {
+                &b[(ip - at) as usize..][..instr.len()]
+            }
+            _ => &self.mem.bytes[ip as usize..ip as usize + instr.len()],
+        };
         let mut d = iced_x86::Decoder::with_ip(
             self.module.bitness(),
             bytes,
@@ -682,11 +691,17 @@ pub struct CodeGen<'a> {
     /// add ds's selector base, which the rest of the program's code takes as 0 (see
     /// func::loads_ds).
     ds_moves: std::cell::Cell<bool>,
+    /// Rewritten-instruction sites (State::smc_sites; see smc.rs).
+    smc_sites: &'a [crate::SmcSite],
+    /// While a site's variant is generated: its address and bytes, which smc_offsets decodes
+    /// instead of the image's.
+    smc_overlay: std::cell::RefCell<Option<(u32, Vec<u8>)>>,
 }
 
 impl<'a> CodeGen<'a> {
     pub fn new(state: &'a State, trace: bool, functions: bool, abi_trust: bool) -> Self {
         FLAT_DOS.with(|f| f.set(state.module.is_flat_dos()));
+        smc::set_site_ips(&state.smc_sites);
         let long = state.module.bitness() == 64;
         LONG_MODE.with(|f| f.set(long));
         // 64-bit code doesn't have --abi-trust's register rules or frame lifting (EBP-keyed)
@@ -760,6 +775,8 @@ impl<'a> CodeGen<'a> {
             cur_cold: Default::default(),
             cold_edges: Default::default(),
             ds_moves: Default::default(),
+            smc_sites: &state.smc_sites,
+            smc_overlay: Default::default(),
         }
     }
 
@@ -800,11 +817,52 @@ impl<'a> CodeGen<'a> {
                     name = block.name()
                 ));
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
-                for instr in instrs {
+                let mut skip = 0;
+                for (k, instr) in instrs.iter().enumerate() {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
                     // --trace (DOSBox-format state dumps) is DOS-only: main rejects it for
                     // Windows modules.
                     if self.trace && matches!(self.module, Module::DOS(_)) {
                         self.line(format!("ctx.dump_dosbox({:#x});", instr.iced.ip32()));
+                    }
+                    // Instructions the program rewrites (smc.rs).
+                    match self.smc_emit(instrs, k) {
+                        smc::SiteEmit::None => {}
+                        smc::SiteEmit::Check(site) => {
+                            let what = Self::smc_what(site);
+                            let gap = format!(
+                                "return ctx.translation_gap_cont({:#x}, {what:?});",
+                                site.start
+                            );
+                            self.gen_smc_check(site, instr.iced.ip32(), &gap, "ctx.memory");
+                        }
+                        smc::SiteEmit::Full(site, n) => {
+                            let what = Self::smc_what(site);
+                            let gap = format!(
+                                "return ctx.translation_gap_cont({:#x}, {what:?});",
+                                site.start
+                            );
+                            let mut emit = |cg: &mut Self, i: &Instr| {
+                                let start = cg.buf.len();
+                                if let Err(what) = cg.gen_instr_caught(i) {
+                                    cg.buf.truncate(start);
+                                    let line = cg.gap_line(i, &what);
+                                    cg.line(format!("return {line};"));
+                                }
+                            };
+                            self.gen_smc_site(
+                                site,
+                                &instrs[k..k + n],
+                                &mut emit,
+                                &gap,
+                                "ctx.memory",
+                            );
+                            skip = n - 1;
+                            continue;
+                        }
                     }
                     let start = self.buf.len();
                     if let Err(what) = self.gen_instr_caught(instr) {
@@ -955,6 +1013,15 @@ impl<'a> CodeGen<'a> {
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
         if self.functions && coverage::on() {
             self.line("cov_register();");
+        }
+        // Code the program rewrites (smc.rs) runs in the interpreter when its bytes match no
+        // translation: the module's code is code it may run, there as anywhere else.
+        if !self.smc_sites.is_empty() {
+            let code = self.module.code_memory();
+            self.line(format!(
+                "runtime::interp_api::add_code_range({:#x}, {:#x}, true);",
+                code.start, code.end
+            ));
         }
 
         // A DLL of a program may have its image placed only when the program loads it (cargo

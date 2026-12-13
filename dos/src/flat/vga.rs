@@ -558,6 +558,7 @@ impl Vga {
         self.frames += 1;
         super::stats::count(super::stats::Stat::Presented);
         dump_frame(self.frames, width, height, pixels, &palette);
+        dump_memory(self.frames, &memory.bytes);
         self.planar_frame = frame;
     }
 
@@ -623,6 +624,33 @@ fn dump_frame(n: u64, width: u32, height: u32, pixels: &[u8], palette: &[u8; 102
     }
     #[cfg(target_family = "wasm")]
     let _ = (n, width, height, pixels, palette);
+}
+
+/// THESEUS_MEMDUMP=<dir> (native): guest memory's first 16 MB to <dir>/mem-<frame>.bin every
+/// THESEUS_MEMDUMP_EVERY (350) presented frames. A diff of the dumps against the image finds the
+/// instructions the program rewrites at run time (deusex-web tools/smcsites.py, which writes
+/// tc's --smc-sites-file; issue 1591).
+fn dump_memory(n: u64, bytes: &[u8]) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let Ok(dir) = envvar::var("THESEUS_MEMDUMP") else {
+            return;
+        };
+        let every = envvar::var("THESEUS_MEMDUMP_EVERY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(350u64);
+        if n % every.max(1) != 0 {
+            return;
+        }
+        let len = bytes.len().min(16 << 20);
+        let _ = std::fs::write(
+            format!("{dir}/mem-{n:05}.bin"),
+            bytes.get(..len).unwrap_or(&[]),
+        );
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = (n, bytes);
 }
 
 fn ppm(width: u32, height: u32, pixels: &[u8], palette: &[u8; 1024]) -> Vec<u8> {

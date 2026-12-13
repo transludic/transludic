@@ -61,6 +61,12 @@ struct Args {
     #[argh(switch)]
     force_entries: bool,
 
+    /// instruction bytes a run of the program wrote into its code (one "<hex address> <hex
+    /// bytes>" per line; a memory-dump diff): rewrites whose writer tc can't follow, translated
+    /// as variants like the program's constant stores (issue 1591)
+    #[argh(option)]
+    smc_sites_file: Option<String>,
+
     /// additional addresses containing pointers to code
     #[argh(option, from_str_fn(parse_ip_range))]
     jump_table: Vec<std::ops::Range<IP>>,
@@ -376,6 +382,10 @@ fn run() -> anyhow::Result<()> {
         // The traces are DOSBox-format state dumps (Context::dump_dosbox).
         anyhow::bail!("--trace is only supported for DOS modules");
     }
+    if let Some(path) = &args.smc_sites_file {
+        state.smc_observed = parse_smc_sites(&std::fs::read_to_string(path)?)
+            .map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
+    }
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }
 
@@ -395,4 +405,30 @@ fn main() {
         log::error!("error: {err}");
         std::process::exit(1);
     }
+}
+
+/// tc --smc-sites-file: "<hex address> <hex bytes>" lines, `#` comments.
+fn parse_smc_sites(text: &str) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let mut sites = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (addr, hex) = line
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| format!("bad line {line:?}"))?;
+        let addr = u32::from_str_radix(addr, 16).map_err(|e| format!("{line:?}: {e}"))?;
+        let hex = hex.trim();
+        if hex.is_empty() || hex.len() % 2 != 0 {
+            return Err(format!("{line:?}: odd hex bytes"));
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or(""), 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(|e| format!("{line:?}: {e}"))?;
+        sites.push((addr, bytes));
+    }
+    Ok(sites)
 }
