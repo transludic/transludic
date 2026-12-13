@@ -183,8 +183,47 @@ pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
 #[path = "ntdll_sysinfo_tests.rs"]
 mod sysinfo_tests;
 
-/// NtQuerySystemInformation.
-// Wine: dlls/ntdll/unix/system.c NtQuerySystemInformation
+/// The system memory figures as page counts, for NtQuerySystemInformation and
+/// NtQueryInformationProcess: kernel32's memory_status (GlobalMemoryStatusEx's made-up sizes,
+/// faked there) in 4 KB pages, so GlobalMemoryStatusEx is these in bytes as Wine's
+/// (dlls/kernelbase/memory.c GlobalMemoryStatusEx). Returns (physical pages, available
+/// pages, commit limit, committed pages, working set bytes).
+fn memory_pages() -> (u32, u32, u32, u32, u32) {
+    let (
+        _,
+        [
+            total_phys,
+            avail_phys,
+            total_pf,
+            avail_pf,
+            total_virtual,
+            avail_virtual,
+        ],
+    ) = crate::kernel32::memory_status();
+    let pages = |b: u64| u32::try_from(b / PAGE_SIZE as u64).unwrap_or(u32::MAX);
+    (
+        pages(total_phys),
+        pages(avail_phys),
+        pages(total_pf),
+        pages(total_pf.saturating_sub(avail_pf)),
+        u32::try_from(total_virtual.saturating_sub(avail_virtual)).unwrap_or(u32::MAX),
+    )
+}
+
+const PAGE_SIZE: u32 = 0x1000;
+const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
+
+/// NtQuerySystemInformation. SystemBasicInformation (0): exactly sizeof(SYSTEM_BASIC_
+/// INFORMATION) (44), else STATUS_INFO_LENGTH_MISMATCH; 4 KB pages, physical pages 1..=highest
+/// (MmNumberOfPhysicalPages = highest - lowest, as Wine's virtual_get_system_info), 64 KB
+/// granularity, user addresses 0x10000..=0x7ffeffff (GetSystemInfo's), one processor.
+/// SystemPerformanceInformation (2): at least sizeof (312); zero but AvailablePages,
+/// TotalCommittedPages and TotalCommitLimit (Wine's get_performance_info fills only those and
+/// IdleTime). Other classes: STATUS_INVALID_INFO_CLASS, Wine's default. *ret_len is the
+/// class's size (0 for an unknown class), whatever the result.
+// Wine: dlls/ntdll/unix/system.c NtQuerySystemInformation, get_performance_info;
+// dlls/ntdll/unix/virtual.c virtual_get_system_info
 #[win32_derive::dllexport]
 pub fn NtQuerySystemInformation(
     ctx: &mut Context,
@@ -193,15 +232,75 @@ pub fn NtQuerySystemInformation(
     size: u32,
     ret_len: u32,
 ) -> u32 {
-    let _ = (class, info, size);
+    let (phys, avail, limit, committed, _) = memory_pages();
+    let (status, len) = match class {
+        0 => {
+            let len = 44u32;
+            let status = if size != len {
+                STATUS_INFO_LENGTH_MISMATCH
+            } else {
+                let vals: [u32; 11] = [
+                    0,                      // unknown
+                    0,                      // KeMaximumIncrement (Wine: 0, FIXME)
+                    PAGE_SIZE,              // PageSize
+                    phys,                   // MmNumberOfPhysicalPages
+                    1,                      // MmLowestPhysicalPage
+                    phys.saturating_add(1), // MmHighestPhysicalPage
+                    0x1_0000,               // AllocationGranularity
+                    0x1_0000,               // LowestUserAddress
+                    0x7ffe_ffff,            // HighestUserAddress
+                    1,                      // ActiveProcessorsAffinityMask
+                    1,                      // NumberOfProcessors (BYTE, padded)
+                ];
+                write_u32s(ctx, info, vals)
+            };
+            (status, len)
+        }
+        2 => {
+            let len = 312u32;
+            let status = if size < len {
+                STATUS_INFO_LENGTH_MISMATCH
+            } else {
+                // IdleTime and the transfer counts (8 u32s), then the operation counts, then
+                // AvailablePages (offset 0x2c), TotalCommittedPages, TotalCommitLimit.
+                let vals = std::iter::repeat_n(0, 11)
+                    .chain([avail, committed, limit])
+                    .chain(std::iter::repeat_n(0, 64));
+                write_u32s(ctx, info, vals)
+            };
+            (status, len)
+        }
+        _ => {
+            crate::faked::faked!(
+                "ntdll",
+                "NtQuerySystemInformation: only the basic and performance classes: STATUS_INVALID_INFO_CLASS"
+            );
+            (STATUS_INVALID_INFO_CLASS, 0)
+        }
+    };
     if ret_len != 0 {
-        ctx.memory.write::<u32>(ret_len, 0);
+        ctx.memory.write::<u32>(ret_len, len);
     }
-    STATUS_INVALID_INFO_CLASS
+    status
 }
 
-/// NtQueryInformationProcess.
-// Wine: dlls/ntdll/unix/process.c NtQueryInformationProcess
+/// `vals` written at `ptr`, or STATUS_ACCESS_VIOLATION for a pointer outside guest memory
+/// (Wine: a NULL buffer).
+fn write_u32s(ctx: &mut Context, ptr: u32, vals: impl IntoIterator<Item = u32>) -> u32 {
+    let bytes: Vec<u8> = vals.into_iter().flat_map(u32::to_le_bytes).collect();
+    if ptr == 0 || !crate::guest::write_bytes(&mut ctx.memory, ptr, &bytes) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    STATUS_SUCCESS
+}
+
+/// NtQueryInformationProcess. ProcessVmCounters (3) of this process: VM_COUNTERS (44 bytes)
+/// or VM_COUNTERS_EX (48, PrivateUsage = PagefileUsage); another size is
+/// STATUS_INFO_LENGTH_MISMATCH (a larger one is still filled, as Wine's). The working set is
+/// what GlobalMemoryStatusEx takes off the virtual range (its AvailVirtual, Wine's
+/// "approximate" formula); virtual size and page-file use are that too (faked: no measured
+/// counters). Another process, or another class: STATUS_INVALID_INFO_CLASS (logged).
+// Wine: dlls/ntdll/unix/process.c NtQueryInformationProcess (ProcessVmCounters)
 #[win32_derive::dllexport]
 pub fn NtQueryInformationProcess(
     ctx: &mut Context,
@@ -211,9 +310,47 @@ pub fn NtQueryInformationProcess(
     size: u32,
     ret_len: u32,
 ) -> u32 {
-    let _ = (handle, class, info, size);
+    let current = handle.to_raw() == crate::kernel32::CURRENT_PROCESS_HANDLE;
+    let (status, len) = if class == 3 && current {
+        if size < 44 {
+            (STATUS_INFO_LENGTH_MISMATCH, 48)
+        } else {
+            crate::faked::faked!(
+                "ntdll",
+                "NtQueryInformationProcess(ProcessVmCounters): sizes derived from GlobalMemoryStatusEx's made-up figures"
+            );
+            let (_, _, _, committed, working_set) = memory_pages();
+            let pagefile = committed.saturating_mul(PAGE_SIZE);
+            let vals: [u32; 12] = [
+                working_set, // PeakVirtualSize
+                working_set, // VirtualSize
+                0,           // PageFaultCount
+                working_set, // PeakWorkingSetSize
+                working_set, // WorkingSetSize
+                0,
+                0,
+                0,
+                0,        // pool usage
+                pagefile, // PagefileUsage
+                pagefile, // PeakPagefileUsage
+                pagefile, // PrivateUsage
+            ];
+            let n = if size == 44 { 11 } else { 12 };
+            let mut status = write_u32s(ctx, info, vals.into_iter().take(n));
+            if status == STATUS_SUCCESS && size != 44 && size != 48 {
+                status = STATUS_INFO_LENGTH_MISMATCH;
+            }
+            (status, if size == 44 { 44 } else { 48 })
+        }
+    } else {
+        crate::faked::faked!(
+            "ntdll",
+            "NtQueryInformationProcess: only ProcessVmCounters of the current process: STATUS_INVALID_INFO_CLASS"
+        );
+        (STATUS_INVALID_INFO_CLASS, 0)
+    };
     if ret_len != 0 {
-        ctx.memory.write::<u32>(ret_len, 0);
+        ctx.memory.write::<u32>(ret_len, len);
     }
-    STATUS_INVALID_INFO_CLASS
+    status
 }
