@@ -28,7 +28,8 @@ pub struct Timer {
 }
 
 #[win32_derive::dllexport]
-pub fn timeGetTime(_ctx: &mut Context) -> u32 {
+pub fn timeGetTime(ctx: &mut Context) -> u32 {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     (crate::idle::clock_ns() / 1_000_000) as u32 // host().time(), unless the program spins on it
 }

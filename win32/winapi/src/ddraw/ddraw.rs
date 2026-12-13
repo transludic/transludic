@@ -1081,6 +1081,7 @@ impl DirectDraw {
             dst_color_key: None,
             screen: None,
             shown: None,
+            held: false,
         }));
         state().surf.borrow_mut().insert(addr, surf.clone());
         surf
@@ -1228,6 +1229,8 @@ pub struct Surface {
     /// The palettized pixels and palette last shown through `screen`, kept under
     /// THESEUS_PACE_2D to skip showing the same frame again (pace::unchanged).
     pub shown: Option<Vec<u8>>,
+    /// A write to this primary not yet sent to the host (see `present`).
+    pub held: bool,
 }
 
 impl Surface {
@@ -1433,23 +1436,57 @@ impl Surface {
     /// Present this surface's own pixel buffer to the window it targets, used
     /// when an app draws directly to the primary surface (via Lock or Blt)
     /// instead of flipping, or changes its palette. No-op for non-primary surfaces.
+    ///
+    /// Windows has no present for such a primary: the display scans the surface out at its
+    /// refresh, so every write between two refreshes shows at once, and a write costs the
+    /// program no more than the write itself. Here the host is sent the frame at most once
+    /// per PRIMARY_PRESENT_MS; a write sooner than that is held (`held`) and sent at the
+    /// program's next look for messages or wait, at a clock read once the interval has passed
+    /// (flush_held_presents), or by its next write after the interval. Abe's Oddysee doubles
+    /// its movie's lines with 240 BltFasts on the primary per frame (issue 1607): sent one by
+    /// one they showed half-doubled frames and slowed the movie below its sound. The frame
+    /// count (scripts, THESEUS_EXIT_AFTER_FRAMES, shots) still counts every write.
     pub fn present(&mut self, mem: &mut Memory) {
-        let Target::Window(window) = &self.target else {
+        let Target::Window(_) = &self.target else {
             return;
         };
         #[cfg(test)]
         PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // THESEUS_PACE_2D: the palettized frame shown last again is no frame (pace::unchanged).
+        if self.bytes_per_pixel == 1 && crate::pace::on() {
+            if let Some(Frame::Indexed(pixels, colors)) = self.frame(mem, &self.palette) {
+                if crate::pace::unchanged(&mut self.shown, &pixels, &colors) {
+                    host::heartbeat();
+                    crate::idle::progress(crate::idle::Progress::Frame);
+                    crate::pace::presented();
+                    return;
+                }
+            }
+        }
+        if present_due() {
+            self.show(mem);
+        } else {
+            self.held = true;
+            HELD.store(true, Relaxed);
+        }
+        crate::idle::progress(crate::idle::Progress::Frame);
+        crate::pace::presented();
+        let (width, height) = (self.width, self.height);
+        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
+    }
+
+    /// Send this primary's pixels to the host now (see `present`).
+    fn show(&mut self, mem: &mut Memory) {
+        self.held = false;
+        let Target::Window(window) = &self.target else {
+            return;
+        };
+        LAST_PRESENT.store(host::host().time() as u64, Relaxed);
+        #[cfg(test)]
+        HOST_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
-        if let Frame::Indexed(pixels, colors) = &frame {
-            if crate::pace::unchanged(&mut self.shown, pixels, colors) {
-                host::heartbeat();
-                crate::idle::progress(crate::idle::Progress::Frame);
-                crate::pace::presented();
-                return;
-            }
-        }
         let (width, height) = (self.width, self.height);
         let mut window = window.borrow_mut();
         let screen = self
@@ -1457,9 +1494,6 @@ impl Surface {
             .get_or_insert_with(|| window.host.create_surface(width, height));
         frame.send(screen, width);
         window.host.render(screen);
-        crate::idle::progress(crate::idle::Progress::Frame);
-        crate::pace::presented();
-        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
     }
 
     /// Show the back buffer (Flip). Only a primary flip chain's root shows anything: another
@@ -1471,6 +1505,7 @@ impl Surface {
         let Some(back) = self.attached.as_ref() else {
             return;
         };
+        self.held = false; // the flip shows the back buffer instead
         let mut back = back.borrow_mut();
         if self.palette.is_some() {
             back.update_texture(mem, &self.palette);
@@ -1486,9 +1521,58 @@ impl Surface {
     }
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+/// The least time (ms) between two frames of a primary sent to the host: half a 60 Hz
+/// display's refresh, so a program showing one frame per refresh sends every one.
+pub(crate) const PRIMARY_PRESENT_MS: u32 = 8;
+
+// (Process-wide, as the surfaces are (state()): a thread other than the one that draws may be
+// the one that looks for messages.)
+/// When (host::time, ms) a primary's pixels were last sent to the host; NEVER before the first.
+static LAST_PRESENT: AtomicU64 = AtomicU64::new(NEVER);
+const NEVER: u64 = u64::MAX;
+/// Some primary holds a write not yet sent (Surface::held).
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether PRIMARY_PRESENT_MS have passed since a primary was last sent to the host.
+fn present_due() -> bool {
+    match LAST_PRESENT.load(Relaxed) {
+        NEVER => true,
+        t => host::host().time().wrapping_sub(t as u32) >= PRIMARY_PRESENT_MS,
+    }
+}
+
+/// Send the primaries' held writes (Surface::present) to the host: always when the program
+/// looks for messages or waits (`due_only` false: its frame is done), and at a clock read only
+/// once PRIMARY_PRESENT_MS have passed (a program spinning on the clock between frames).
+pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
+    if !HELD.load(Relaxed) || (due_only && !present_due()) {
+        return;
+    }
+    HELD.store(false, Relaxed);
+    let held: Vec<_> = state()
+        .surf
+        .borrow()
+        .values()
+        .filter(|s| s.try_borrow().is_ok_and(|s| s.held))
+        .cloned()
+        .collect();
+    for s in held {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.show(mem);
+        }
+    }
+}
+
 /// Primary surface presents (Surface::present), for the tests.
 #[cfg(test)]
 pub(crate) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Primary frames sent to the host (Surface::show), for the tests.
+#[cfg(test)]
+pub(crate) static HOST_PRESENTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Offscreen surfaces' host texture uploads (Surface::update_texture), for the tests.
 #[cfg(test)]

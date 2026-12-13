@@ -2,7 +2,8 @@
 use runtime::Context;
 
 #[win32_derive::dllexport]
-pub fn GetTickCount(_ctx: &mut Context) -> u32 {
+pub fn GetTickCount(ctx: &mut Context) -> u32 {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
     if crate::kernel32::sync::LOCK_YIELD.2 {
         crate::gil::yield_now(); // a thread spinning on the clock should let a waiter run
     }
@@ -18,6 +19,7 @@ pub fn GetTickCount(_ctx: &mut Context) -> u32 {
 #[win32_derive::dllexport]
 pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     if ctx.thread_id == 1 {
         crate::idle::main_heartbeat(); // (the page's stall check: the main thread waits, not stuck)
     }
@@ -181,6 +183,7 @@ pub fn FileTimeToSystemTime(
 /// Millisecond-resolution performance counter backed by the host clock.
 #[win32_derive::dllexport]
 pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr<u64>) -> bool {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
     if crate::kernel32::sync::LOCK_YIELD.2 {
         crate::gil::yield_now(); // a thread spinning on the clock should let a waiter run
     }
