@@ -2697,7 +2697,7 @@ impl Gpu {
                 if k.color_key {
                     let ck = st.color_key.unwrap_or_default();
                     let at = ps::COLORKEY as usize;
-                    if let Some([lo, hi]) = b.get_mut(at..at + 2) {
+                    if let Some([lo, hi, ..]) = b.get_mut(at..) {
                         *lo = f4([ck[0], ck[1], ck[2], ck[3]]);
                         *hi = f4([ck[4], ck[5], ck[6], ck[7]]);
                     }

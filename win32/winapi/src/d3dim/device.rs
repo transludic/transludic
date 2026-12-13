@@ -254,12 +254,8 @@ pub(crate) fn float_color_key(
     } else {
         0
     };
-    let mut out = [0f32; 8];
-    for (c, mask) in [pf.dwRBitMask, pf.dwGBitMask, pf.dwBBitMask, alpha]
-        .into_iter()
-        .enumerate()
-    {
-        let (lo, hi) = if mask == 0 {
+    let bounds = |mask: u32| {
+        if mask == 0 {
             // Wine: INFINITY slop; texels are in [0, 1], so +-2 is as good.
             (-2.0, 2.0)
         } else {
@@ -268,11 +264,10 @@ pub(crate) fn float_color_key(
             let slop = 0.5 / max;
             let v = |k: u32| ((k & mask) >> shift) as f32 / max;
             (v(key.low) - slop, v(key.high) + slop)
-        };
-        out[c] = lo;
-        out[4 + c] = hi;
-    }
-    Some(out)
+        }
+    };
+    let [r, g, b, a] = [pf.dwRBitMask, pf.dwGBitMask, pf.dwBBitMask, alpha].map(bounds);
+    Some([r.0, g.0, b.0, a.0, r.1, g.1, b.1, a.1])
 }
 
 // provenance: wine-port dlls/ddraw/device.c d3d_device3_DrawPrimitive (LGPL-2.1-or-later)
