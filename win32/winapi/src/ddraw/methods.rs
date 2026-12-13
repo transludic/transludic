@@ -1192,6 +1192,12 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
     if iface == DdIface::V1 {
         dd.scl_ddraw1 = true;
     }
+    // Windows loses the surfaces when leaving exclusive mode this way (ddraw2.c test_lost_device
+    // 9397-9405, ddraw4.c 10779-10786, ddraw7.c 10801-10808: todo_wine, so Windows; Wine keeps
+    // them); through IDirectDraw it keeps them (ddraw1.c 8859-8871). Issue 1638.
+    if restore {
+        dd.mode_changed = true;
+    }
     drop(dd);
     if flags & DDSCL_EXCLUSIVE != 0 && window != 0 {
         setup_fullscreen_window(ctx, window, flags & DDSCL_NOWINDOWCHANGES != 0);

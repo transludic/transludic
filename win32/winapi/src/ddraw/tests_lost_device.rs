@@ -294,3 +294,77 @@ fn older_exclusive_objects_restore_clears_its_own_change() {
         },
     );
 }
+
+/// ddraw2.c test_lost_device 9393-9406 (ddraw4.c 10777-10786, ddraw7.c 10799-10808; todo_wine
+/// there, so Windows): leaving exclusive mode through IDirectDraw2 and later loses the primary
+/// and the video-memory surfaces (Flip of the primary: DDERR_SURFACELOST, not
+/// DDERR_NOEXCLUSIVEMODE); system-memory surfaces stay. Through IDirectDraw nothing is lost
+/// (ddraw1.c 8859-8871, entering_exclusive_mode_loses_the_surfaces above).
+#[test]
+fn leaving_exclusive_mode_through_ddraw2_loses_the_surfaces() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::leaving_exclusive_mode_through_ddraw2_loses_the_surfaces"
+        ),
+        || {
+            let (mut ctx, w) = setup("ddraw");
+            let ctx = &mut ctx;
+            unsafe {
+                IDirectDraw2::VTABLE = 0x8104;
+            }
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            const IID: u32 = 0x2000;
+            let g = crate::iids::KNOWN
+                .iter()
+                .find(|(n, _, _)| *n == "IID_IDirectDraw2")
+                .map(|(_, g, _)| *g)
+                .expect("IID_IDirectDraw2");
+            crate::guest::write_bytes(&mut ctx.memory, IID, &g);
+            assert_eq!(IDirectDraw::QueryInterface(ctx, dd, IID, OUT), DD::OK);
+            let dd2 = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw2::SetCooperativeLevel(ctx, dd2, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            let make = |ctx: &mut Context, flags: u32, caps: u32| {
+                ctx.memory[DESC..][..108].fill(0);
+                ctx.memory.write::<u32>(DESC, 108);
+                ctx.memory.write::<u32>(DESC + 4, flags);
+                ctx.memory.write::<[u32; 2]>(DESC + 8, [64, 64]); // height, width
+                ctx.memory.write::<u32>(DESC + 20, 1); // dwBackBufferCount
+                ctx.memory.write::<u32>(DESC + 104, caps);
+                assert_eq!(IDirectDraw2::CreateSurface(ctx, dd2, DESC, OUT, 0), DD::OK);
+                ctx.memory.read::<u32>(OUT)
+            };
+            // 9293-9325: a complex flipping primary, a system-memory and a video-memory surface.
+            let primary = make(ctx, 0x1 | 0x20, 0x200 | 0x8 | 0x10);
+            let sysmem = make(ctx, 0x1 | 0x2 | 0x4, 0x40 | 0x800); // OFFSCREENPLAIN | SYSTEMMEMORY
+            let vidmem = make(ctx, 0x1 | 0x2 | 0x4, 0x40 | 0x4000); // OFFSCREENPLAIN | VIDEOMEMORY
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, vidmem), DD::OK);
+
+            assert_eq!(
+                IDirectDraw2::SetCooperativeLevel(ctx, dd2, w, NORMAL),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST,
+                "9397"
+            );
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_SURFACELOST,
+                "9399"
+            );
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, sysmem), DD::OK, "9401");
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, vidmem),
+                DD::ERR_SURFACELOST,
+                "9405"
+            );
+        },
+    );
+}
