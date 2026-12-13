@@ -131,7 +131,7 @@ impl Vga {
 
     /// The window and a surface of `width` x `height` pixels, shown at `scale`.
     fn ensure_window(&mut self, width: u32, height: u32, scale: u32) {
-        self.window_size = (width * scale, height * scale);
+        self.window_size = (width.saturating_mul(scale), height.saturating_mul(scale));
         self.frame_size = (width, height);
         match &mut self.window {
             Some((window, surface, size)) => {

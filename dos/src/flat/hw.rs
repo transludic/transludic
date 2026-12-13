@@ -1547,10 +1547,13 @@ pub(crate) fn mouse_to(st: &mut super::State, x: i32, y: i32, home: bool) {
     let size = st.vga.window_size;
     let frame = st.vga.frame_size;
     let up = |v: i32, to: u32, from: u32| -> i32 {
-        (i64::from(v) * i64::from(to))
-            .checked_div(i64::from(from.max(1)))
-            .unwrap_or(0)
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        i32::try_from(
+            i64::from(v)
+                .saturating_mul(i64::from(to))
+                .checked_div(i64::from(from.max(1)))
+                .unwrap_or(0),
+        )
+        .unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
     };
     // The counters get the frame pixels moved, as before the scaling: a 3D view's turn rate
     // (Duke Nukem 3D, published, turns by them without pointer lock) stays what it was.

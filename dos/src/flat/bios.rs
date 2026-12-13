@@ -791,12 +791,17 @@ impl Mouse {
         stage: bool,
     ) {
         let map = |f: i32, n: u32, (a, b): (i32, i32)| -> i32 {
+            // (i64 from 32-bit values: no overflow; max/min, not clamp: no bounds to cross.)
             let n = i64::from(n.max(1));
-            let span = i64::from(b) - i64::from(a) + 1;
-            let at = (i64::from(f).clamp(0, n - 1) * span)
+            let (a, b) = (i64::from(a), i64::from(b));
+            let span = b.saturating_sub(a).saturating_add(1);
+            let at = i64::from(f)
+                .min(n.saturating_sub(1))
+                .max(0)
+                .saturating_mul(span)
                 .checked_div(n)
                 .unwrap_or(0);
-            (i64::from(a) + at).clamp(i64::from(a), i64::from(b)) as i32
+            a.saturating_add(at).min(b).max(a) as i32
         };
         self.mickeys.0 = self.mickeys.0.wrapping_add(mickeys.0);
         self.mickeys.1 = self.mickeys.1.wrapping_add(mickeys.1);
@@ -813,8 +818,12 @@ impl Mouse {
                     .into(),
             );
             let to = |d: i32, ratio: i32, per: i32| -> i32 {
-                (i64::from(d) * i64::from(ratio.max(1)) / i64::from(per))
-                    .clamp(0, i64::from(PIN_MICKEYS)) as i32
+                i64::from(d)
+                    .saturating_mul(i64::from(ratio.max(1)))
+                    .checked_div(i64::from(per))
+                    .unwrap_or(0)
+                    .min(i64::from(PIN_MICKEYS))
+                    .max(0) as i32
             };
             self.staged.clear();
             self.staged.push_back((-PIN_MICKEYS, -PIN_MICKEYS));
@@ -853,7 +862,7 @@ impl Mouse {
         if self.staged.is_empty() {
             return;
         }
-        self.stage_polls += 1;
+        self.stage_polls = self.stage_polls.saturating_add(1);
         if self.stage_polls >= STAGE_POLLS {
             super::info_once(format!(
                 "int 33h: staged counters ended after {STAGE_POLLS} button reads without 000Bh: \
