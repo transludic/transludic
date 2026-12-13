@@ -222,6 +222,35 @@ impl Notify {
 ///
 /// Strategy: waveOutWrite pushes the pointer to the buffer to the queue,
 /// and we pull it out here and pass it to SDL.
+/// The poll step of `recv_within`, in ms.
+const RECV_POLL_MS: u32 = 2;
+
+/// The next block written, waiting at most about `ms`: `Receiver::recv_timeout` without its
+/// clock. std's timed receive takes its deadline from `Instant::now`, which wasm32 doesn't have
+/// (it panics: "time not implemented on this platform", issue 1594); this polls the channel in
+/// short sleeps (std's sleep is an atomics wait there) and counts them instead of reading a clock.
+fn recv_within(
+    receiver: &std::sync::mpsc::Receiver<u32>,
+    ms: u32,
+) -> Result<u32, std::sync::mpsc::RecvTimeoutError> {
+    let mut left = ms;
+    loop {
+        match receiver.try_recv() {
+            Ok(addr) => return Ok(addr),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if left == 0 {
+            return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        }
+        let step = left.min(RECV_POLL_MS);
+        left = left.saturating_sub(step);
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(step)));
+    }
+}
+
 // provenance: wine-informed dlls/winmm/waveform.c WOD_PushData, WINMM_Reset
 fn thread_proc(
     ctx: &mut Context,
@@ -275,9 +304,7 @@ fn thread_proc(
             // The device was closed or reopened (the sender gone): this stream is done. The
             // wait hands the turn over (crate::gil): holding it, the program could never write
             // the block this waits for. It wakes every 50 ms to see to a waveOutReset.
-            let addr = match crate::gil::blocking(|| {
-                receiver.recv_timeout(std::time::Duration::from_millis(50))
-            }) {
+            let addr = match crate::gil::blocking(|| recv_within(&receiver, 50)) {
                 Ok(addr) => addr,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1328,6 +1355,10 @@ mod wave_flags_tests;
 #[cfg(test)]
 #[path = "blocks_tests.rs"]
 mod blocks_tests;
+
+#[cfg(test)]
+#[path = "tests_recv_within.rs"]
+mod tests_recv_within;
 
 #[path = "wave_format.rs"]
 mod wave_format;
