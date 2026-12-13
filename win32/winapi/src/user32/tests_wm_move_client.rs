@@ -113,3 +113,29 @@ fn wm_move_carries_the_client_origin() {
         },
     );
 }
+
+/// Issue 1664: CreateWindowEx's WM_MOVE has the client origin too (Wine: dlls/win32u/window.c
+/// create_window: get_client_rect_rel(COORDS_PARENT), then WM_SIZE and WM_MOVE with its
+/// left/top). Wine's metrics: SM_CXDLGFRAME 3, SM_CYDLGFRAME 3, SM_CYCAPTION 19.
+#[test]
+fn create_wm_move_carries_the_client_origin() {
+    in_own_process(
+        concat!(module_path!(), "::create_wm_move_carries_the_client_origin"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            let hwnd = create(ctx, WS_POPUP | WS_CAPTION);
+            assert!(!hwnd.is_null());
+            let moves: Vec<[u32; 3]> = calls
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|c| c[0] == WM_MOVE)
+                .collect();
+            let want = (100 + 3 + 19) << 16 | (100 + 3);
+            assert_eq!(moves, [[WM_MOVE, 0, want]]);
+        },
+    );
+}
