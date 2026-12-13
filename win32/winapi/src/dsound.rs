@@ -732,7 +732,11 @@ impl Buffer {
         // couple of frames, counts as mixed, so its notifies are passed.
         if self.playing && !self.looping && !out.is_empty() {
             let left = self.frame_count() - self.cursor;
-            let slack = f64::from(END_SLACK_BYTES / self.format.frame_bytes().max(1));
+            let slack = f64::from(
+                END_SLACK_BYTES
+                    .checked_div(self.format.frame_bytes())
+                    .unwrap_or(0),
+            );
             if left <= slack {
                 self.mixed += left.max(0.0);
                 self.playing = false;
