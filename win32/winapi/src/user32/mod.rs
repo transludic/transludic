@@ -24,6 +24,8 @@ mod tests_fullscreen;
 #[cfg(test)]
 mod window_tree_tests;
 pub use mfc::*;
+#[cfg(test)]
+mod fillrect_tests;
 pub(crate) mod guestmem;
 pub(crate) mod hooks;
 #[cfg(test)]
@@ -38,13 +40,22 @@ mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
 #[cfg(test)]
+mod menu_info_tests;
+#[cfg(test)]
+mod menu_iteminfo_tests;
+#[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_sysmenu_tests;
 #[cfg(test)]
 mod menu_tests;
 #[cfg(test)]
 mod menu_track_tests;
+mod menubar;
 mod message;
 mod misc;
+#[cfg(test)]
+mod monitorinfo_tests;
 mod msgbox_ex;
 #[cfg(test)]
 mod ncframe_tests;
@@ -56,13 +67,35 @@ mod rect;
 mod resource;
 pub(crate) mod script;
 #[cfg(test)]
+mod scrollinfo_tests;
+#[cfg(test)]
 mod tests_cbt_review;
+#[cfg(test)]
+mod tests_class_instance;
+#[cfg(test)]
+mod tests_create_builtin_class;
+#[cfg(test)]
+mod tests_create_minmax;
+#[cfg(test)]
+mod tests_create_missing_class;
+#[cfg(test)]
+mod tests_create_size;
+#[cfg(test)]
+mod tests_create_styles;
+#[cfg(test)]
+mod tests_cursor_thread;
+#[cfg(test)]
+mod tests_default_screen;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
+mod tests_get_message_threads;
+#[cfg(test)]
 mod tests_guest_ptrs;
+#[cfg(test)]
+mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
@@ -80,10 +113,16 @@ mod tests_thread_quit;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
+mod tests_wndproc_kind;
+#[cfg(test)]
 mod tests_wsprintf_bounds;
+#[cfg(test)]
+mod tests_zorder;
 mod text;
 #[cfg(test)]
 mod tlj_basics_tests;
+#[cfg(test)]
+mod tljgaps_tests;
 mod window;
 #[cfg(test)]
 mod wine_tests;

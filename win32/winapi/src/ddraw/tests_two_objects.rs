@@ -136,8 +136,110 @@ fn gdi_surface_is_the_callers_primary() {
             for &(dd, prim) in &objects {
                 assert_eq!(IDirectDraw::GetGDISurface(ctx, dd, OUT), DD::OK);
                 assert_eq!(ctx.memory.read::<u32>(OUT), prim, "object {dd:#x}");
-                assert_eq!(IDirectDraw::FlipToGDISurface(ctx, dd), DD::OK);
+                // A primary without back buffers isn't flippable (Wine: ddraw.c
+                // ddraw7_FlipToGDISurface; ddraw7.c test_gdi_surface, line 17906).
+                assert_eq!(
+                    IDirectDraw::FlipToGDISurface(ctx, dd),
+                    DD::ERR_NOTFLIPPABLE,
+                    "object {dd:#x}"
+                );
             }
+        },
+    );
+}
+
+/// FlipToGDISurface of a flipping primary is DD_OK: the GDI surface is the chain's front
+/// buffer (Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface, DDSCAPS_FRONTBUFFER), before and
+/// after a Flip; a plain primary is DDERR_NOTFLIPPABLE (above).
+#[test]
+fn flip_to_gdi_surface_of_a_flipping_primary() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::flip_to_gdi_surface_of_a_flipping_primary"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, HWND, 0x10 | 0x1), // EXCLUSIVE | FULLSCREEN
+                DD::OK
+            );
+            for i in 0..27u32 {
+                ctx.memory.write::<u32>(DESC + 4 * i, 0);
+            }
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory.write::<u32>(DESC + 4, 0x1 | 0x20); // CAPS | BACKBUFFERCOUNT
+            ctx.memory.write::<u32>(DESC + 20, 1);
+            ctx.memory.write::<u32>(DESC + 104, 0x200 | 0x8 | 0x10); // PRIMARYSURFACE | COMPLEX | FLIP
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let primary = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDraw::FlipToGDISurface(ctx, dd), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 0), DD::OK);
+            assert_eq!(IDirectDraw::FlipToGDISurface(ctx, dd), DD::OK);
+        },
+    );
+}
+
+/// Wine's ddraw1.c test_coop_level_mode_set_multi, lines 4080-4103 (issue 1567): while the
+/// second object is exclusive, releasing the first (which set a mode too) leaves the second's
+/// mode (ddraw_destroy -> RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE); releasing the second
+/// restores the registry's. The registry mode isn't 640x480, so a wrong restore shows.
+#[test]
+fn release_keeps_another_exclusive_objects_mode() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::release_keeps_another_exclusive_objects_mode"
+        ),
+        || {
+            let ctx = &mut setup();
+            let (rw, rh, _) = crate::user32::registry_mode();
+            assert_ne!((rw, rh), (640, 480));
+            let screen = || {
+                let (w, h, _) = crate::user32::display_mode();
+                (w, h)
+            };
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let first = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, first, 800, 600, 32),
+                DD::OK
+            );
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let second = ctx.memory.read::<u32>(OUT);
+            assert_ne!(first, second);
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, second, 640, 480, 32),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, second, HWND, 0x11),
+                DD::OK
+            );
+            assert_eq!(
+                screen(),
+                (640, 480),
+                "after the exclusive SetCooperativeLevel"
+            );
+            // RestoreDisplayMode on the first: another object is exclusive.
+            assert_eq!(
+                IDirectDraw::RestoreDisplayMode(ctx, first),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(screen(), (640, 480), "after the refused RestoreDisplayMode");
+            // ddraw1.c:4120: exclusive mode blocks mode setting on the other object.
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, first, 800, 600, 32),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(screen(), (640, 480), "after the refused SetDisplayMode");
+            assert_eq!(IDirectDraw::Release(ctx, first), 0);
+            assert_eq!(screen(), (640, 480)); // ddraw1.c:4095
+            assert_eq!(IDirectDraw::Release(ctx, second), 0);
+            assert_eq!(screen(), (rw, rh)); // ddraw1.c:4103
         },
     );
 }

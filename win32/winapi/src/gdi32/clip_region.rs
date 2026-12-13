@@ -1,7 +1,8 @@
 //! A DC's clip region (Wine: dc->hClipRgn, device units): SelectClipRgn, ExtSelectClipRgn,
 //! IntersectClipRect, ExcludeClipRect, OffsetClipRgn, GetClipRgn, with SaveDC/RestoreDC
-//! keeping it. GetClipBox, PtVisible and RectVisible (clip.rs) see it. Drawing doesn't clip to
-//! it yet (faked where a clip region is set). The Longest Journey's MFC (CDC) reaches these.
+//! keeping it. GetClipBox, PtVisible and RectVisible (clip.rs) see it, and drawing clips to it
+//! through draw_clip.rs (the writers that don't yet log faked!). The Longest Journey's MFC (CDC)
+//! reaches these.
 // provenance-default: wine-informed dlls/win32u/clipping.c, dlls/gdi32/dc.c, dlls/gdi32/objects.c
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -43,12 +44,6 @@ pub(crate) fn dc_clip(hdc: HDC) -> Option<Region> {
 }
 
 fn set_clip(hdc: HDC, clip: Option<Region>) {
-    if clip.is_some() {
-        crate::faked::faked!(
-            "gdi32",
-            "clip region (SelectClipRgn, IntersectClipRect, ExcludeClipRect...): kept and reported, but drawing isn't clipped to it"
-        );
-    }
     let mut all = clips();
     match all.iter_mut().find(|c| c.hdc == hdc) {
         Some(c) => c.clip = clip,

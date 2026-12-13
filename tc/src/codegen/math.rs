@@ -73,7 +73,96 @@ impl<'a> CodeGen<'a> {
     }
 }
 
+/// The placeholder `codegen_divide` leaves for a divide error's slow path, which depends on the
+/// mode the instruction is emitted in: `@DE <ip> <next> <truncating fn>@`. It holds no `ctx` so
+/// that function mode's `localize` doesn't put the whole instruction behind a register sync.
+const DE_MARK: &str = "@DE ";
+
+/// Replace each divide-error placeholder in `text` with `exit(ip, next, truncating fn)`.
+pub(super) fn expand_divide_errors(text: &str, exit: impl Fn(u32, u32, &str) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(DE_MARK) {
+        out.push_str(&rest[..at]);
+        let body = &rest[at + DE_MARK.len()..];
+        let end = body.find('@').expect("divide-error placeholder is closed");
+        let mut parts = body[..end].split(' ');
+        let mut num = || {
+            let p = parts.next().expect("divide-error placeholder fields");
+            u32::from_str_radix(p.trim_start_matches("0x"), 16).expect("divide-error address")
+        };
+        let (ip, next) = (num(), num());
+        let trunc = parts.next().expect("divide-error truncating fn");
+        out.push_str(&exit(ip, next, trunc));
+        rest = &body[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Block (dispatcher) mode's divide-error path: registers live in ctx; resuming anywhere but
+/// the next instruction leaves the block.
+pub(super) fn block_divide_error(ip: u32, next: u32, trunc: &str) -> String {
+    format!(
+        "match ctx.divide_error({ip:#x}, {next:#x}, y == 0) {{ None => {trunc}(x, y), \
+         Some(to) if to == {next:#x} => break 'de, Some(to) => return ctx.indirect32(to) }}"
+    )
+}
+
 impl<'a> CodeGen<'a> {
+    /// div/idiv r/m (16- and 32-bit code): the quotient and remainder, or a divide error (#DE:
+    /// Intel SDM vol. 2A DIV/IDIV, a zero divisor or a quotient too large for its register)
+    /// delivered to the program through Context::divide_error before any register changes.
+    /// Its handler resumes after the instruction (the code carries on, with the registers it
+    /// left: `break 'de` skips the stores) or elsewhere (the code exits there); with no handler
+    /// an overflowing quotient is truncated, as before (issue 1528).
+    fn codegen_divide(&mut self, instr: &iced_x86::Instruction) {
+        assert_eq!(instr.op_count(), 1);
+        let size = op_size(instr, 0);
+        let signed = instr.mnemonic() == iced_x86::Mnemonic::Idiv;
+        let x = match size {
+            8 => "ctx.cpu.regs.get_ax()".to_string(),
+            16 => "ctx.cpu.regs.get_dx_ax()".to_string(),
+            32 => "ctx.cpu.regs.get_edx_eax()".to_string(),
+            _ => unreachable!(),
+        };
+        let (x, y, f) = if signed {
+            (
+                format!("{x} as i{}", size * 2),
+                format!("{} as i{size}", self.get_op(instr, 0)),
+                format!("idiv{size}"),
+            )
+        } else {
+            (
+                x,
+                format!("{} as u{size}", self.get_op(instr, 0)),
+                format!("div{size}"),
+            )
+        };
+        let (ip, next) = (instr.ip32(), instr.next_ip32());
+        self.line("'de: {");
+        self.line(format!("let x = {x};"));
+        self.line(format!("let y = {y};"));
+        self.line(format!(
+            "let (q, m) = match {f}(x, y) {{ Some(v) => v, None => {{ {DE_MARK}{ip:#x} {next:#x} {f}_truncated@ }} }};"
+        ));
+        match size {
+            8 => {
+                self.line("ctx.cpu.regs.set_al(q as u8);");
+                self.line("ctx.cpu.regs.set_ah(m as u8);");
+            }
+            16 => {
+                self.line("ctx.cpu.regs.set_ax(q as u16);");
+                self.line("ctx.cpu.regs.set_dx(m as u16);");
+            }
+            _ => {
+                self.line("ctx.cpu.regs.eax = q as u32;");
+                self.line("ctx.cpu.regs.edx = m as u32;");
+            }
+        }
+        self.line("}");
+    }
+
     pub fn codegen_math(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
         if long_mode()
@@ -142,34 +231,7 @@ impl<'a> CodeGen<'a> {
                 }
             }
 
-            Div => {
-                assert_eq!(instr.op_count(), 1);
-                let size = op_size(instr, 0);
-                let size2 = size * 2;
-                let x = match size {
-                    8 => get_reg(iced_x86::Register::AX),
-                    16 => format!("ctx.cpu.regs.get_dx_ax()"),
-                    32 => format!("ctx.cpu.regs.get_edx_eax()"),
-                    _ => unreachable!(),
-                };
-                let y = format!("{} as u{size2}", self.get_op(instr, 0));
-                self.line(format!("let (quot, rem) = div({x}, {y});"));
-                match size {
-                    8 => {
-                        self.line("ctx.cpu.regs.set_al(quot as u8);");
-                        self.line("ctx.cpu.regs.set_ah(rem as u8);");
-                    }
-                    16 => {
-                        self.line("ctx.cpu.regs.set_ax(quot as u16);");
-                        self.line("ctx.cpu.regs.set_dx(rem as u16);");
-                    }
-                    32 => {
-                        self.line("ctx.cpu.regs.eax = quot as u32;");
-                        self.line("ctx.cpu.regs.edx = rem as u32;");
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            Div | Idiv => self.codegen_divide(instr),
 
             Imul => {
                 let size = op_size(instr, 0);
@@ -202,38 +264,6 @@ impl<'a> CodeGen<'a> {
                         0,
                         format!("imul2_{size}({x}, {y}, &mut ctx.cpu.flags)"),
                     ));
-                }
-            }
-
-            Idiv => {
-                assert_eq!(instr.op_count(), 1);
-                let size = op_size(instr, 0);
-                let size2 = size * 2;
-                let x = match size {
-                    8 => format!("ctx.cpu.regs.get_ax() as i16"),
-                    16 => format!("ctx.cpu.regs.get_dx_ax() as i32"),
-                    32 => format!("ctx.cpu.regs.get_edx_eax() as i64"),
-                    _ => unreachable!(),
-                };
-                let y = format!("{} as i{size} as i{size2}", self.get_op(instr, 0));
-                self.line(format!("let x = {x};"));
-                self.line(format!("let y = {y};"));
-                let quot = format!("(x / y) as i{size} as u{size}");
-                let rem = format!("(x % y) as i{size} as u{size}");
-                match size {
-                    8 => {
-                        self.line(format!("ctx.cpu.regs.set_al({quot});"));
-                        self.line(format!("ctx.cpu.regs.set_ah({rem});"));
-                    }
-                    16 => {
-                        self.line(format!("ctx.cpu.regs.set_ax({quot});"));
-                        self.line(format!("ctx.cpu.regs.set_dx({rem});"));
-                    }
-                    32 => {
-                        self.line(format!("ctx.cpu.regs.eax = {quot};"));
-                        self.line(format!("ctx.cpu.regs.edx = {rem};"));
-                    }
-                    _ => unreachable!(),
                 }
             }
 

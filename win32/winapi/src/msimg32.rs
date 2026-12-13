@@ -48,6 +48,12 @@ pub fn TransparentBlt(
     let src = src.bitmap().clone();
     let dst = dst.bitmap().clone();
     drop(state);
+    if crate::gdi32::draw_clip::DrawClip::of(hdcDest).is_set() {
+        crate::faked::faked!(
+            "msimg32",
+            "TransparentBlt on a DC with a clip region: drawn unclipped (Wine clips to it)"
+        );
+    }
     if dst.bit_count != 32 {
         // winapi's GDI draws into 32-bit bitmaps only (the window surface and the DIBs games
         // select); Wine would convert into any format. Refused, not silently skipped.
@@ -210,6 +216,12 @@ pub fn AlphaBlend(
     let src = src_dc.bitmap().clone();
     let dst = dst_dc.bitmap().clone();
     drop(state);
+    if crate::gdi32::draw_clip::DrawClip::of(hdcDest).is_set() {
+        crate::faked::faked!(
+            "msimg32",
+            "AlphaBlend on a DC with a clip region: drawn unclipped (Wine clips to it)"
+        );
+    }
     let past = |at: i32, len: i32, size: u32| {
         i64::from(len) > i64::from(size).saturating_sub(i64::from(at))
     };

@@ -346,6 +346,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
     // OleGetClipboard's IDataObject (ole32_clip.rs), opt-in with "dynamic ole32_clip".
     ("ole32_clip", ole32_clip::IDataObject::EXPORTS),
+    ("ole32_clip", ole32_clip::IEnumFORMATETC::EXPORTS),
     // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
     // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
     ("wing32", wing32::EXPORTS),
@@ -722,6 +723,7 @@ pub(crate) fn init_guest_size() {
 fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
+    runtime::set_divide_error_hook(kernel32::seh_divide_error);
     crate::trace::init(&host::trace_spec());
 
     // Room for the program's image, its heaps and the flat pool games of this

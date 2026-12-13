@@ -708,12 +708,9 @@ pub fn abi_enum(item: proc_macro::TokenStream) -> proc_macro::TokenStream {
             }
         }
 
-        impl ::winapi::FromABIParam for #name {
-            #[allow(unused)]
-            fn from_abi(value: u32) -> Self {
-                #name::try_from(value).unwrap()
-            }
-        }
+        // No FromABIParam for the enum itself: a guest value outside it would have to panic
+        // (issue 1600's class). An export takes `Result<#name, u32>` (dllexport.rs), which
+        // gives the program's other values to the function to refuse or log.
     }
     .into()
 }

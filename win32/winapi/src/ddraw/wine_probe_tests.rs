@@ -1210,7 +1210,10 @@ fn short_palette_on_8_bit_surface() {
             let (surf, _) = crate::ddraw::ddraw::surface_of(s).unwrap();
             let addr = surf.borrow_mut().lock(&mut ctx.memory);
             let surf = surf.borrow();
-            crate::guest::write_bytes(&mut ctx.memory, addr, &[1, 200, 3, 255]);
+            // Row by row: a system-memory surface's pitch is a multiple of 8 bytes (issue 1578).
+            let stride = surf.stride();
+            crate::guest::write_bytes(&mut ctx.memory, addr, &[1, 200]);
+            crate::guest::write_bytes(&mut ctx.memory, addr + stride, &[3, 255]);
             let rgba = surf.to_rgba(&ctx.memory, &surf.palette).unwrap();
             // Entry 1; 200 past the end (wined3d's zeroed table); entry 3; 255, white without
             // DDPCAPS_ALLOW256 whatever the palette's size (wined3d_palette_set_entries).

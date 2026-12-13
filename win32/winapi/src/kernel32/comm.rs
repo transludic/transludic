@@ -138,7 +138,10 @@ pub fn PeekConsoleInputA(
     fail(ERROR_INVALID_HANDLE)
 }
 
-/// ReadConsoleA: *count is 0.
+/// ReadConsoleA: a length past INT_MAX is ERROR_NOT_ENOUGH_MEMORY with *count untouched (Wine,
+/// and Windows before 8; Windows 8 and 10 say ERROR_NOACCESS: console.c test_ReadConsole);
+/// otherwise no console input is ever available here: *count 0, FALSE with
+/// ERROR_INVALID_HANDLE (as ReadConsoleW). Wine's would block on the console's input.
 // provenance: wine-informed dlls/kernelbase/console.c ReadConsoleA
 // Wine: dlls/kernelbase/console.c ReadConsoleA
 #[win32_derive::dllexport]
@@ -146,10 +149,17 @@ pub fn ReadConsoleA(
     ctx: &mut Context,
     _hConsoleInput: u32,
     _lpBuffer: u32,
-    _nNumberOfCharsToRead: u32,
+    nNumberOfCharsToRead: u32,
     lpNumberOfCharsRead: u32,
     _pInputControl: u32,
 ) -> bool {
+    if nNumberOfCharsToRead > i32::MAX as u32 {
+        return fail(8); // ERROR_NOT_ENOUGH_MEMORY
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "ReadConsoleA: no console input (ERROR_INVALID_HANDLE)"
+    );
     if lpNumberOfCharsRead != 0 {
         ctx.memory.write::<u32>(lpNumberOfCharsRead, 0);
     }

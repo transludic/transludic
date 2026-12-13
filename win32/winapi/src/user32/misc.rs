@@ -28,7 +28,7 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
     let (w, h, _) = crate::user32::display_mode();
     if matches!(nIndex, 0 | 1 | 16 | 17) && (w, h) != crate::user32::desktop_size() {
         // On Windows the screen, the desktop window's rect and the display mode agree; here the
-        // screen (THESEUS_SCREEN, 640x480) and the desktop (DESKTOP_SIZE, Direct3D 9's mode)
+        // screen (THESEUS_SCREEN, default 1024x768) and the desktop (DESKTOP_SIZE, Direct3D 9's mode)
         // are still two sizes (branch desktop-unify-fixes makes them one).
         crate::faked::faked!(
             "user32",
@@ -80,10 +80,79 @@ pub fn CreateCursor(
     _pvANDPlane: Ptr<u8>,
     _pvXORPlane: Ptr<u8>,
 ) -> HCURSOR {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     crate::faked::faked!("user32", "CreateCursor: a handle whose cursor isn't drawn");
-    // (Above LoadCursorA's 0xc_0000 | id range.)
+    new_cursor_handle()
+}
+
+/// A new HCURSOR/HICON (one kind of object in Windows) for CreateCursor and CreateIcon. (Above
+/// LoadCursorA's and LoadIconA's 0xc_0000 | id range.)
+fn new_cursor_handle() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     0xd_0000 | (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff)
+}
+
+/// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of a mask and color bitmap
+/// made from the planes, hotspot at the centre). Icons aren't drawn here (DrawIcon does
+/// nothing, GetIconInfo is FALSE): a handle of its own, as CreateCursor's (faked).
+#[win32_derive::dllexport]
+pub fn CreateIcon(
+    _ctx: &mut Context,
+    _hInstance: u32,
+    _nWidth: i32,
+    _nHeight: i32,
+    _cPlanes: u32,
+    _cBitsPixel: u32,
+    _lpbANDbits: u32,
+    _lpbXORbits: u32,
+) -> u32 {
+    crate::faked::faked!("user32", "CreateIcon: a handle whose icon isn't drawn");
+    new_cursor_handle()
+}
+
+/// Wine: dlls/user32/mdi.c CreateMDIWindowA is CreateWindowExA(WS_EX_MDICHILD, ...), and
+/// dlls/user32/win.c WIN_CreateWindowEx returns NULL when the parent isn't an MDI client. There
+/// is no MDICLIENT class here, so no parent is one: NULL (faked, Wine's result for such a parent).
+#[win32_derive::dllexport]
+pub fn CreateMDIWindowA(
+    _ctx: &mut Context,
+    _lpClassName: u32,
+    _lpWindowName: u32,
+    _dwStyle: u32,
+    _X: i32,
+    _Y: i32,
+    _nWidth: i32,
+    _nHeight: i32,
+    _hWndParent: u32,
+    _hInstance: u32,
+    _lParam: u32,
+) -> u32 {
+    crate::faked::faked!(
+        "user32",
+        "CreateMDIWindowA: no MDICLIENT class, so no MDI child (NULL)"
+    );
+    0
+}
+
+/// Wine: dlls/user32/mdi.c CreateMDIWindowW, as CreateMDIWindowA (NULL here: no MDI client).
+#[win32_derive::dllexport]
+pub fn CreateMDIWindowW(
+    _ctx: &mut Context,
+    _lpClassName: u32,
+    _lpWindowName: u32,
+    _dwStyle: u32,
+    _X: i32,
+    _Y: i32,
+    _nWidth: i32,
+    _nHeight: i32,
+    _hWndParent: u32,
+    _hInstance: u32,
+    _lParam: u32,
+) -> u32 {
+    crate::faked::faked!(
+        "user32",
+        "CreateMDIWindowW: no MDICLIENT class, so no MDI child (NULL)"
+    );
+    0
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA
