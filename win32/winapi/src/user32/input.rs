@@ -1029,6 +1029,10 @@ const US_VK_CHARS: &[(u8, &[u16])] = &[
 /// by their lower and upper case (the tables list the letter keys among the two-state keys,
 /// after VK_OEM_7; no other key types a letter, so their place doesn't change an answer);
 /// then control+letter for 1..=0x1a; 0 for other ASCII, -1 beyond.
+/// Issue 1639: the wtrace Wine fixture records VkKeyScanA('(') and (')') as -1; that recording
+/// came from winex11's X11DRV_VkKeyScanEx over the recording Xvfb keymap, which had no
+/// parenleft/parenright key. Microsoft's US layout (kbdus) and Wine's own kbdus tables give
+/// shift+9 (0x139) and shift+0 (0x130), which is what this returns (known.txt lists the two).
 fn us_vk_key_scan(ch: u16) -> i16 {
     if ch == 0x1b {
         return 0x1b; // VK_ESCAPE
