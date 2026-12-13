@@ -1001,6 +1001,9 @@ pub struct TextMetric {
 pub struct Realized {
     pub face: &'static Face,
     data: std::sync::OnceLock<Option<Arc<Vec<u8>>>>,
+    /// The charset this font realized with (text.rs realized_charset), worked out on first use:
+    /// the A text functions ask for it on every call (issue 1671).
+    pub(crate) charset: std::sync::OnceLock<u32>,
     pub lf: LogFont,
     pub ppem: i64,
     pub units_per_em: i64,
@@ -1641,6 +1644,7 @@ impl Realized {
         let mut r = Realized {
             face,
             data: std::sync::OnceLock::new(),
+            charset: std::sync::OnceLock::new(),
             lf: lf.clone(),
             ppem,
             units_per_em,

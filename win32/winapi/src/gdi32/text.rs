@@ -1206,19 +1206,36 @@ fn realized_charset(r: &font::Realized, f: Option<&ttf_parser::Face>) -> u32 {
     }
 }
 
-/// The font's TEXTMETRIC with tmCharSet the charset it realized with (realized_charset; Wine
-/// sets font->charset in select_font and reports it as tmCharSet). The face is parsed only when
-/// the LOGFONT asks for another charset than the face's own.
-// Wine: dlls/win32u/font.c select_font, freetype.c get_nearest_charset
-fn with_realized_charset(r: &Realized) -> TextMetric {
-    let mut tm = r.tm.clone();
-    if r.lf.charset != r.tm.charset {
+/// The charset `r` realized with (realized_charset), cached on the font (issue 1671: the A text
+/// functions ask on every call). The face is parsed only when the LOGFONT asks for another
+/// charset than the face's own that has code page bits to check: ANSI and DEFAULT fonts, and
+/// symbol ones, never parse it.
+// Wine: dlls/win32u/font.c select_font (font->charset, set once when the font is selected)
+fn charset_of(r: &Realized) -> u32 {
+    const SYMBOL_CHARSET: u8 = 2;
+    *r.charset.get_or_init(|| {
+        let (own, want) = (r.tm.charset, r.lf.charset);
+        if own == want
+            || own == SYMBOL_CHARSET
+            || want == SYMBOL_CHARSET
+            || !CHARSET_INFO.iter().any(|&(cs, _, _)| cs == u32::from(want))
+        {
+            return realized_charset(r, None);
+        }
         let data = r.data();
         let face = data
             .as_deref()
             .and_then(|d| ttf_parser::Face::parse(d, 0).ok());
-        tm.charset = realized_charset(r, face.as_ref()) as u8;
-    }
+        realized_charset(r, face.as_ref())
+    })
+}
+
+/// The font's TEXTMETRIC with tmCharSet the charset it realized with (charset_of; Wine sets
+/// font->charset in select_font and reports it as tmCharSet).
+// Wine: dlls/win32u/font.c select_font, freetype.c get_nearest_charset
+fn with_realized_charset(r: &Realized) -> TextMetric {
+    let mut tm = r.tm.clone();
+    tm.charset = charset_of(r) as u8;
     tm
 }
 
@@ -1230,9 +1247,10 @@ fn dc_code_page(hdc: HDC) -> u32 {
     const CP_ACP: u32 = 0;
     const CP_OEMCP: u32 = 1;
     const OEM_CHARSET: u32 = 255;
-    let Some(charset) = with_face(hdc, realized_charset) else {
+    let Some(DcFont::Real(r, _)) = realize(&mut gdi32::lock(), hdc) else {
         return CP_ACP;
     };
+    let charset = charset_of(&r);
     if let Some(&(_, cp, _)) = CHARSET_INFO.iter().find(|&&(cs, _, _)| cs == charset) {
         return cp;
     }
@@ -2286,7 +2304,7 @@ pub fn TranslateCharsetInfo(ctx: &mut Context, lpSrc: u32, lpCs: u32, dwFlags: u
 #[win32_derive::dllexport]
 pub fn GetTextCharsetInfo(ctx: &mut Context, hdc: HDC, lpSig: u32, dwFlags: u32) -> u32 {
     let _ = dwFlags;
-    let Some(info) = with_face(hdc, |r, f| (realized_charset(r, f), r.font_signature(f))) else {
+    let Some(info) = with_face(hdc, |r, f| (charset_of(r), r.font_signature(f))) else {
         return 1; // DEFAULT_CHARSET
     };
     if lpSig != 0 {
