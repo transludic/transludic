@@ -103,6 +103,8 @@ mod tests_wndproc_guard;
 mod tests_wndproc_kind;
 #[cfg(test)]
 mod tests_wsprintf_bounds;
+#[cfg(test)]
+mod tests_zorder;
 mod text;
 #[cfg(test)]
 mod tlj_basics_tests;
