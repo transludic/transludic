@@ -1038,7 +1038,7 @@ static VIEWS: Mutex<Vec<(u32, u32, String, u32, bool)>> = Mutex::new(Vec::new())
 static SHARED_VIEWS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
 /// The protection a view is mapped with, from MapViewOfFile's access (issue 1515).
-// provenance: wine-informed dlls/kernelbase/memory.c MapViewOfFileEx
+// provenance: wine-port dlls/kernelbase/memory.c MapViewOfFileEx (LGPL-2.1-or-later)
 fn view_protection(access: u32) -> u32 {
     const FILE_MAP_COPY: u32 = 1;
     const FILE_MAP_WRITE: u32 = 2;

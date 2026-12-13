@@ -371,6 +371,11 @@ pub fn VirtualProtect(
                 };
                 set.insert(page, prot);
                 if write_copy && !written {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "PAGE_WRITECOPY outside VirtualAlloc's memory: a page counts as written when its bytes' hash changes (a write of the same bytes stays PAGE_WRITECOPY; Windows: any write makes the copy)"
+                    );
                     copy.insert(page, Some(page_hash(&ctx.memory, page)));
                 } else if !written {
                     copy.remove(&page);
