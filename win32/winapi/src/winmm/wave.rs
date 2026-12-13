@@ -13,6 +13,8 @@ use runtime::Context;
 
 use crate::{dllexport::win32flags, kernel32, winmm::state};
 
+#[path = "wave_held.rs"]
+mod wave_held;
 #[path = "wave_trace.rs"]
 mod wave_trace;
 
@@ -265,6 +267,7 @@ fn thread_proc(
     open_no: u32,
 ) {
     let mut blocks = Blocks::default();
+    let mut held = wave_held::Held::default();
     // (THESEUS_WAVEOUT_TRACE) The blocks this thread leaves undone as it ends.
     let left = |why: &str, blocks: &Blocks, receiver: &std::sync::mpsc::Receiver<u32>| {
         if wave_trace::on() {
@@ -317,6 +320,8 @@ fn thread_proc(
             crate::gil::sleep(20);
             continue;
         }
+        // Whether a block was handed to the stream this pass (wave_held).
+        let mut fresh = false;
         while stream.queued_bytes() < 8 << 10 {
             // The device was closed or reopened (the sender gone): this stream is done. The
             // wait hands the turn over (crate::gil): holding it, the program could never write
@@ -365,11 +370,36 @@ fn thread_proc(
             }
             stream.put_data(&samples);
             blocks.push(addr, block_len, out_len);
+            fresh = true;
             wave_trace::count(&wave_trace::RECEIVED);
         }
 
         let in_stream = stream.queued_bytes() as u32;
         let (finished, played) = blocks.retire(in_stream);
+        // A tail the page's player holds while the program waits for it: silence after it, as
+        // a device plays on (wave_held, issue 1668).
+        let frame = u32::from(shared.channels).saturating_mul(2);
+        let pad = held.pass(
+            in_stream,
+            blocks.queued.iter().any(|b| b.0 != 0),
+            fresh,
+            stream.is_playing(),
+            host::host().time(),
+            frame,
+            shared.position.sample_rate.saturating_mul(frame),
+        );
+        if pad != 0 {
+            log::info!(
+                "waveOut: the page's player held the last {in_stream} bytes of a block for \
+                 {} ms with no block written since: {pad} bytes of silence after them (issue 1668)",
+                wave_held::HELD_MS
+            );
+            wave_trace::event(format_args!(
+                "open #{open_no}: held tail {in_stream} B padded with {pad} B of silence"
+            ));
+            stream.put_data(&vec![0u8; pad as usize]);
+            blocks.push(0, 0, pad);
+        }
         if wave_trace::on() {
             use std::sync::atomic::Ordering::Relaxed;
             wave_trace::PASSES.fetch_add(1, Relaxed);
