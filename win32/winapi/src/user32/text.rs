@@ -78,6 +78,11 @@ fn width(hdc: HDC, s: &[u32]) -> i32 {
     fit(hdc, s, -1).1
 }
 
+/// A line's width in `hdc`'s font (no prefix or tab handling), for the menu bar's layout.
+pub(crate) fn text_width(hdc: HDC, s: &[u32]) -> i32 {
+    width(hdc, s)
+}
+
 /// Wine: TEXT_WordBreak (ScriptBreak's soft breaks: the start of a word after white space).
 /// Returns the line's length, the characters it used and its width.
 fn word_break(hdc: HDC, s: &[u32], format: u32, chars_fit: usize) -> (usize, usize, i32) {

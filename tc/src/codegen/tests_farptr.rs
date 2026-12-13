@@ -14,7 +14,7 @@ fn flat_lfs_loads_offset_and_selector() {
         s.contains("ctx.memory.read::<u16>(fp_addr.wrapping_add(4))"),
         "{s}"
     );
-    assert!(s.contains("ctx.set_sreg(4, v as u16)"), "{s}");
+    assert!(s.contains("ctx.set_sreg(4, fp_sel)"), "{s}");
     assert!(s.contains("0x4424d4"), "{s}");
     assert!(!s.contains("translation_gap"), "{s}");
 }
@@ -23,9 +23,9 @@ fn flat_lfs_loads_offset_and_selector() {
 fn flat_lgs_les_set_their_register() {
     // lgs eax,[ebp-14h] (0F B5 45 EC) sets gs; les esi,[eax-8] (C4 70 F8) sets es.
     let gs = gen32_in(&[0x0f, 0xb5, 0x45, 0xec], true);
-    assert!(gs.contains("ctx.set_sreg(5, v as u16)"), "{gs}");
+    assert!(gs.contains("ctx.set_sreg(5, fp_sel)"), "{gs}");
     let es = gen32_in(&[0xc4, 0x70, 0xf8], true);
-    assert!(es.contains("ctx.set_sreg(0, v as u16)"), "{es}");
+    assert!(es.contains("ctx.set_sreg(0, fp_sel)"), "{es}");
     // Both reads happen before esi/eax is written: the address is taken once, up front.
     let addr = es.find("let fp_addr").unwrap_or(usize::MAX);
     let write = es
@@ -48,10 +48,10 @@ fn flat_lds_lss_load_the_selector() {
     // lds edx,[46220Eh] (C5 15 ...): X-COM's saved int 08h vector, then int 21h AX=2508h reads
     // ds. lss esp,[esp] (0F B2 24 24) sets ss.
     let ds = gen32_in(&[0xc5, 0x15, 0x0e, 0x22, 0x46, 0x00], true);
-    assert!(ds.contains("ctx.set_sreg(3, v as u16)"), "{ds}");
+    assert!(ds.contains("ctx.set_sreg(3, fp_sel)"), "{ds}");
     assert!(ds.contains("fp_addr.wrapping_add(4)"), "{ds}");
     let ss = gen32_in(&[0x0f, 0xb2, 0x24, 0x24], true);
-    assert!(ss.contains("ctx.set_sreg(2, v as u16)"), "{ss}");
+    assert!(ss.contains("ctx.set_sreg(2, fp_sel)"), "{ss}");
 }
 
 #[test]

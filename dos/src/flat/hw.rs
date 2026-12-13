@@ -848,7 +848,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
             return vga_status() as u32;
         }
         0x3c0 => st.vga.attr_index,
-        0x3c1 => 0,
+        0x3c1 => st.vga.attr_in(),
         0x3c2 => 0,
         // The game port: no joystick.
         0x201 => 0xff,
@@ -919,26 +919,19 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
         0x3c0 => {
             if !st.vga.attr_flip {
                 st.vga.attr_index = v;
+            } else {
+                st.vga.attr_out(v);
             }
             st.vga.attr_flip = !st.vga.attr_flip;
         }
         0x3c2 => {}
         0x3c4 => st.vga.seq_index = v,
-        0x3c5 => {
-            let i = (st.vga.seq_index & 7) as usize;
-            st.vga.seq[i] = v;
-        }
+        0x3c5 => st.vga.seq_out(v, &mut ctx.memory),
         0x3c6..=0x3c9 => st.vga.dac_out(port, v),
         0x3ce => st.vga.gc_index = v,
-        0x3cf => {
-            let i = (st.vga.gc_index as usize).min(8);
-            st.vga.gc[i] = v;
-        }
+        0x3cf => st.vga.gc_out(v),
         0x3d4 => st.vga.crtc_index = v,
-        0x3d5 => {
-            let i = (st.vga.crtc_index & 0x1f) as usize;
-            st.vga.crtc[i] = v;
-        }
+        0x3d5 => st.vga.crtc_out(v),
         0x201 | 0x330 | 0x331 => {}
         // No parallel port (see port_in).
         0x278..=0x27a | 0x378..=0x37a | 0x3bc..=0x3be => {

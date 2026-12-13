@@ -283,6 +283,11 @@ impl<'a> Memory<'a> {
     #[inline(always)]
     pub fn read<T: MemRead>(&self, addr: u32) -> T {
         self.check_access(addr);
+        // Mode X: the VGA window reads the planes (vga_planar.rs; only with the feature).
+        #[cfg(feature = "vga_planar")]
+        if crate::vga_planar::hit(addr) {
+            return self.read_planar(addr);
+        }
         let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
@@ -295,6 +300,12 @@ impl<'a> Memory<'a> {
     #[inline(always)]
     pub fn write<T: MemWrite>(&mut self, addr: u32, val: T) {
         self.check_access(addr);
+        // Mode X: the VGA window writes the planes (vga_planar.rs; only with the feature).
+        #[cfg(feature = "vga_planar")]
+        if crate::vga_planar::hit(addr) {
+            crate::vga_planar::write_bytes(addr, val.as_bytes(), self.bytes);
+            return;
+        }
         let addr = fold(addr);
         if std::mem::size_of::<T>() > SLACK {
             let addr = addr as usize;
@@ -304,6 +315,19 @@ impl<'a> Memory<'a> {
         }
         // Safety: as in read.
         unsafe { std::ptr::write_unaligned(self.base().add(addr as usize) as *mut T, val) }
+    }
+
+    /// `read` of the VGA window while its planes are on: the bytes the planes give.
+    #[cfg(feature = "vga_planar")]
+    #[cold]
+    #[inline(never)]
+    fn read_planar<T: MemRead>(&self, addr: u32) -> T {
+        let n = std::mem::size_of::<T>();
+        let buf = crate::vga_planar::read_bytes::<16>(addr, n, self.bytes);
+        match buf.get(..n) {
+            Some(b) => T::read_from_bytes(b).unwrap_or_else(|_| T::new_zeroed()),
+            None => T::new_zeroed(),
+        }
     }
 
     /// `read` of an address known to be in the low guest memory, where folding (guest-fold)

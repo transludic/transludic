@@ -5,7 +5,7 @@ use crate::{Instr, Module, State, WindowsModule};
 
 /// The text tc generates for the instruction in `bytes`, decoded as 32-bit code at 0x1000 in a
 /// Windows module, block mode, translated with --sse.
-fn gen32(bytes: &[u8]) -> String {
+pub(super) fn gen32(bytes: &[u8]) -> String {
     gen32_fpu(bytes, None)
 }
 
@@ -330,7 +330,7 @@ fn fnstsw_top_with_static_stack() {
 
 /// The text tc generates for the instruction in `bytes`, decoded as 16-bit real-mode code at
 /// 0823:0100h in a DOS (MZ/COM) module.
-fn gen16(bytes: &[u8]) -> String {
+pub(super) fn gen16(bytes: &[u8]) -> String {
     let state = State {
         module: Module::DOS(crate::DOSModule {
             is_com: true,
