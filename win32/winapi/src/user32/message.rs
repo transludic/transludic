@@ -958,9 +958,27 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     true
 }
 
-// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage)
+// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage, then map_wparam_WtoA:
+// a character message's wParam in the ANSI code page)
 #[win32_derive::dllexport]
 pub fn PeekMessageA(
+    ctx: &mut Context,
+    lpMsg: Ptr<MSG>,
+    hWnd: HWND,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
+    wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
+) -> bool {
+    let at = lpMsg.addr;
+    let got = peek_message_w(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+    if got {
+        msg_to_ansi(ctx, at);
+    }
+    got
+}
+
+/// PeekMessage(W): the message as posted (a character message's wParam in Unicode).
+fn peek_message_w(
     ctx: &mut Context,
     lpMsg: Ptr<MSG>,
     hWnd: HWND,
@@ -1273,7 +1291,7 @@ pub fn PeekMessageW(
     wMsgFilterMax: u32,
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
-    PeekMessageA(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)
+    peek_message_w(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)
 }
 
 #[win32_derive::dllexport]
@@ -1285,7 +1303,64 @@ pub fn GetMessageA(
     wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax)
+    // Wine: dlls/user32/message.c GetMessageA (map_wparam_WtoA after GetMessageW).
+    let at = lpMsg.addr;
+    let ret = GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax);
+    if ret >= 0 {
+        msg_to_ansi(ctx, at);
+    }
+    ret
+}
+
+// provenance: wine-informed dlls/user32/message.c map_wparam_AtoW, map_wparam_WtoA (LGPL-2.1-or-later)
+/// The character messages whose wParam is a character (low word, and a second in the high
+/// word): WM_CHAR, WM_CHARTOITEM, EM_SETPASSWORDCHAR, WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR,
+/// WM_MENUCHAR. WM_IME_CHAR (0x286) has one character in its low word.
+const CHAR_MESSAGES: [u32; 7] = [0x102, 0x2f, 0xcc, 0x103, 0x106, 0x107, 0x120];
+const WM_IME_CHAR: u32 = 0x286;
+
+/// A posted character message's ANSI wParam in Unicode, as queued (Wine: dlls/user32/message.c
+/// map_wparam_AtoW for PostMessageA/PostThreadMessageA: each byte through the input code page,
+/// Windows-1252 here; a DBCS lead byte isn't kept, there being none in 1252).
+pub(crate) fn char_wparam_a_to_w(message: u32, wp: WPARAM) -> WPARAM {
+    let u = |b: u32| u32::from(crate::kernel32::cp1252_to_unicode(b as u8));
+    if CHAR_MESSAGES.contains(&message) {
+        let hi = (wp >> 8) & 0xff;
+        u(wp & 0xff) | if hi != 0 { u(hi) << 16 } else { 0 }
+    } else if message == WM_IME_CHAR {
+        // (A double-byte character in the low word: its lead byte, the high byte, in 1252.)
+        let b = if (wp >> 8) & 0xff != 0 { wp >> 8 } else { wp };
+        u(b & 0xff) | (wp & 0xffff_0000)
+    } else {
+        wp
+    }
+}
+
+/// A character message's Unicode wParam in the ANSI code page, '?' for a character 1252 lacks
+/// (Wine: map_wparam_WtoA, WideCharToMultiByte's default character).
+fn char_wparam_w_to_a(message: u32, wp: WPARAM) -> WPARAM {
+    let a = |w: u32| u32::from(crate::kernel32::unicode_to_cp1252(w as u16).unwrap_or(b'?'));
+    if CHAR_MESSAGES.contains(&message) {
+        let hi = wp >> 16;
+        a(wp & 0xffff) | if hi != 0 { a(hi) << 8 } else { 0 }
+    } else if message == WM_IME_CHAR {
+        a(wp & 0xffff) | (wp & 0xffff_0000)
+    } else {
+        wp
+    }
+}
+
+/// GetMessageA/PeekMessageA: the message just stored at `at` with an ANSI character.
+fn msg_to_ansi(ctx: &mut Context, at: u32) {
+    let lp_msg = Ptr::<MSG>::new(at);
+    let Some(mut msg) = lp_msg.read(&ctx.memory) else {
+        return;
+    };
+    let wp = char_wparam_w_to_a(msg.message, msg.wParam);
+    if wp != msg.wParam {
+        msg.wParam = wp;
+        let _ = lp_msg.write(&mut ctx.memory, msg); // (read just above)
+    }
 }
 
 // Wine: dlls/user32/message.c GetMessageW (win32u NtUserGetMessage: WM_TIMER is made when
@@ -1481,6 +1556,19 @@ fn take_thread_quit(_posted: &ThreadMessages, thread_id: u32, remove: bool) -> O
 /// the thread's queue; its WM_QUIT is PostQuitMessage's, take_thread_quit).
 #[win32_derive::dllexport]
 pub fn PostThreadMessageA(
+    ctx: &mut Context,
+    idThread: u32,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    // Wine: dlls/user32/message.c PostThreadMessageA (map_wparam_AtoW, then the W post).
+    let wParam = char_wparam_a_to_w(Msg, wParam);
+    PostThreadMessageW(ctx, idThread, Msg, wParam, lParam)
+}
+
+/// PostThreadMessage(W): the message as given.
+fn post_thread_message(
     _ctx: &mut Context,
     idThread: u32,
     Msg: u32,
@@ -1562,7 +1650,7 @@ pub fn PostThreadMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
+    post_thread_message(ctx, idThread, Msg, wParam, lParam)
 }
 
 /// One accelerator of a table (RT_ACCELERATOR's ACCELTABLEENTRY: fFlags, wAnsi, wId, padding;
@@ -1772,7 +1860,8 @@ pub fn PostMessageW(
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
-// Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)
+// Wine: dlls/user32/message.c PostMessageA (map_wparam_AtoW: a character message is queued
+// in Unicode), dlls/win32u/message.c NtUserPostMessage (post_window_message)
 #[win32_derive::dllexport]
 pub fn PostMessageA(
     ctx: &mut Context,
@@ -1781,6 +1870,7 @@ pub fn PostMessageA(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
+    let wParam = char_wparam_a_to_w(Msg, wParam);
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
