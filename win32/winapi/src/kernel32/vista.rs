@@ -959,6 +959,8 @@ pub struct FileMapping {
     file: HANDLE,
     size: u64,
     memory: Option<u32>,
+    /// SEC_IMAGE: its views' pages are copy-on-write (issue 1515).
+    image: bool,
     /// Open handles to it (a named one is shared: CreateFileMapping of its name again).
     pub(super) refs: u32,
 }
@@ -1027,7 +1029,7 @@ impl FileMapping {
 }
 
 /// The file views mapped: (address, length, mapping name for Mappings::remove, protection).
-static VIEWS: Mutex<Vec<(u32, u32, String, u32)>> = Mutex::new(Vec::new());
+static VIEWS: Mutex<Vec<(u32, u32, String, u32, bool)>> = Mutex::new(Vec::new());
 
 /// The views of shared memory handed out: (view address, the shared memory's base). Each
 /// holds the memory until UnmapViewOfFile lets go of it (issue 492: an unmap of an address
@@ -1036,7 +1038,7 @@ static VIEWS: Mutex<Vec<(u32, u32, String, u32)>> = Mutex::new(Vec::new());
 static SHARED_VIEWS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
 /// The protection a view is mapped with, from MapViewOfFile's access (issue 1515).
-// Wine: dlls/kernelbase/memory.c MapViewOfFileEx
+// provenance: wine-informed dlls/kernelbase/memory.c MapViewOfFileEx
 fn view_protection(access: u32) -> u32 {
     const FILE_MAP_COPY: u32 = 1;
     const FILE_MAP_WRITE: u32 = 2;
@@ -1062,9 +1064,9 @@ pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
     let views = VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&(v, len, _, prot)) = views
+    if let Some(&(v, len, _, prot, _)) = views
         .iter()
-        .find(|&&(v, len, _, _)| addr >= v && addr.wrapping_sub(v) < len)
+        .find(|&&(v, len, _, _, _)| addr >= v && addr.wrapping_sub(v) < len)
     {
         return Some((v, len, prot));
     }
@@ -1080,6 +1082,15 @@ pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
         })
         .max_by_key(|&&(v, _, _)| v)
         .map(|&(v, base, prot)| (v, base.wrapping_add(size_of(base)).wrapping_sub(v), prot))
+}
+
+/// Whether `addr` is in a view of a SEC_IMAGE mapping (issue 1515).
+pub(super) fn image_view(addr: u32) -> bool {
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(v, len, _, _, image)| image && addr >= v && addr.wrapping_sub(v) < len)
 }
 
 /// Paging-file backed mappings' memory: (address, size, holds). A mapping object holds its
@@ -1259,6 +1270,7 @@ fn create_file_mapping(
             file: HANDLE::null(),
             size: size as u64,
             memory: Some(addr),
+            image: false,
             refs: 1,
         }));
         if let Some(name) = name {
@@ -1287,6 +1299,15 @@ fn create_file_mapping(
         let _ = file.seek(SeekFrom::Start(pos));
         len
     };
+    const SEC_IMAGE: u32 = 0x0100_0000;
+    let image = flProtect & SEC_IMAGE != 0;
+    if image {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateFileMapping SEC_IMAGE: views are the file's bytes, not laid out by section (Windows: sections at their RVAs with their own protections, MEM_IMAGE)"
+        );
+    }
     if flProtect & 0x0e != 0 {
         log::warn!(
             "CreateFileMappingA: protect {flProtect:#x}: writes to views aren't written back"
@@ -1296,6 +1317,7 @@ fn create_file_mapping(
         file: hFile,
         size,
         memory: None,
+        image,
         refs: 1,
     }));
     if let Some(name) = name {
@@ -1338,7 +1360,7 @@ pub fn MapViewOfFile(
             .push((view, addr, view_protection(dwDesiredAccess)));
         return view;
     }
-    let (file_h, size) = (m.file, m.size);
+    let (file_h, size, image) = (m.file, m.size, m.image);
     let len = if dwNumberOfBytesToMap != 0 {
         dwNumberOfBytesToMap as u64
     } else {
@@ -1382,7 +1404,13 @@ pub fn MapViewOfFile(
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((addr, len.max(1), desc, view_protection(dwDesiredAccess)));
+        .push((
+            addr,
+            len.max(1),
+            desc,
+            view_protection(dwDesiredAccess),
+            image,
+        ));
     addr
 }
 
@@ -1400,9 +1428,9 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(i) = views
         .iter()
-        .position(|&(v, len, _, _)| a >= v && a.wrapping_sub(v) < len)
+        .position(|&(v, len, _, _, _)| a >= v && a.wrapping_sub(v) < len)
     {
-        let (addr, len, desc, _) = views.remove(i);
+        let (addr, len, desc, _, _) = views.remove(i);
         drop(views);
         // A view's VirtualProtect ends with it (issue 1515).
         super::system::forget_protections(addr, len);

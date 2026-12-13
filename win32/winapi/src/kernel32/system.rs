@@ -301,7 +301,7 @@ pub fn VirtualProtect(
     ctx: &mut Context,
     lpAddress: u32,
     dwSize: u32,
-    flNewProtect: u32,
+    mut flNewProtect: u32,
     lpflOldProtect: u32,
 ) -> bool {
     let old_ptr = crate::Ptr::<u32>::new(lpflOldProtect);
@@ -333,7 +333,16 @@ pub fn VirtualProtect(
             // A mapped view's pages take no protection needing access beyond the view's
             // (issue 1515). Wine: dlls/ntdll/unix/virtual.c set_protection
             // (STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER here).
-            if let Some((_, _, view_prot)) = super::vista::view_of(lpAddress) {
+            // An image view's pages are copy-on-write: a writable protection is the write-copy
+            // one, within its PAGE_EXECUTE_WRITECOPY allocation whatever the view's access (Wine:
+            // get_vprot_flags' image case; kernel32 virtual test map_prot_no_write).
+            if super::vista::image_view(lpAddress) {
+                flNewProtect = match flNewProtect & 0xff {
+                    0x04 => flNewProtect & !0xff | 0x08, // PAGE_READWRITE -> PAGE_WRITECOPY
+                    0x40 => flNewProtect & !0xff | 0x80, // PAGE_EXECUTE_READWRITE -> _WRITECOPY
+                    _ => flNewProtect,
+                };
+            } else if let Some((_, _, view_prot)) = super::vista::view_of(lpAddress) {
                 let needed = page_access(flNewProtect);
                 if page_access(view_prot) & needed != needed {
                     crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
