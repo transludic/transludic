@@ -1096,12 +1096,15 @@ pub fn create_window_ex(
         0,
         (ch as u32) << 16 | (cw as u32 & 0xffff),
     );
+    // WM_MOVE: the client area's origin in the parent's coordinates (create_window's
+    // get_client_rect_rel(COORDS_PARENT); issue 1664: the window's origin was sent).
+    let (mx, my) = client_rect_in_parent(hwnd).map_or((x, y), |c| (c.left, c.top));
     send_message(
         ctx,
         hwnd,
         WM_MOVE,
         0,
-        (y as u32) << 16 | (x as u32 & 0xffff),
+        (my as u32 & 0xffff) << 16 | (mx as u32 & 0xffff),
     );
     maximize_created(ctx, hwnd, style);
     // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
