@@ -78,3 +78,47 @@ fn function_mode_refuses_real_mode() {
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+/// The text tc generates for `bytes` decoded as 16-bit real-mode code at 0823:0100.
+fn gen_real_mode(bytes: &[u8]) -> String {
+    let state = State {
+        module: Module::DOS(crate::DOSModule {
+            load_segment: 0x823,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cg = super::CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
+    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
+    let instr = Instr {
+        ip: state.module.local_addr(0x100),
+        iced,
+        hint: None,
+    };
+    cg.gen_instr(&instr).unwrap();
+    cg.buf
+}
+
+/// Real-mode services (int, port I/O) are the dos crate's, named by its absolute path: the
+/// generated code's `use runtime::*` brings in runtime::dos (the flat layer's hooks), which a
+/// bare `dos::` resolves to instead, so PLAYFATE.EXE's crate didn't build (issue 1520).
+#[test]
+fn real_mode_services_name_the_dos_crate() {
+    // in al,dx / in ax,dx / out dx,al / out 40h,ax / int 21h
+    for bytes in [
+        &[0xecu8][..],
+        &[0xed],
+        &[0xee],
+        &[0xe7, 0x40],
+        &[0xcd, 0x21],
+    ] {
+        let text = gen_real_mode(bytes);
+        assert!(text.contains("::dos::"), "{bytes:02x?}: {text}");
+        let bare = text
+            .match_indices("dos::")
+            .any(|(i, _)| !text[..i].ends_with("::"));
+        assert!(!bare, "{bytes:02x?}: bare dos:: in {text}");
+    }
+}
