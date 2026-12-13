@@ -574,6 +574,30 @@ pub fn GetVolumeNameForVolumeMountPointA(
     }
 }
 
+// Wine: dlls/kernelbase/volume.c GetVolumePathNameW
+#[win32_derive::dllexport]
+pub fn GetVolumePathNameW(
+    _ctx: &mut Context,
+    lpszFileName: u32,
+    lpszVolumePathName: u32,
+    cchBufferLength: u32,
+) -> bool {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    false
+}
+
+// Wine: dlls/kernel32/volume.c GetVolumePathNameA
+#[win32_derive::dllexport]
+pub fn GetVolumePathNameA(
+    _ctx: &mut Context,
+    lpszFileName: u32,
+    lpszVolumePathName: u32,
+    cchBufferLength: u32,
+) -> bool {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    false
+}
+
 /// Why GetVolumeInformation refuses `root` (None: NULL), if it does. Wine: dlls/kernelbase/
 /// volume.c GetVolumeInformationW: NULL is "\"; the root's full NT path ("\??\C:\") must
 /// hold exactly one backslash after the drive, at its end. Otherwise ERROR_DIR_NOT_ROOT when
