@@ -142,7 +142,7 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     DD_OK
 }
 
-fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
+fn set_display_mode(ctx: &mut Context, this: u32, w: u32, h: u32, bpp: u32) -> u32 {
     log::info!("d3d6: SetDisplayMode({w}x{h}x{bpp})");
     // Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width or height is DD_OK doing
     // nothing; a depth with no format (ddraw's: 8, 16 and 32 are shown) is DDERR_UNSUPPORTED
@@ -153,7 +153,15 @@ fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
     if !matches!(bpp, 8 | 16 | 32) {
         return DDERR_UNSUPPORTED;
     }
-    lock().mode = Some((w, h, bpp));
+    {
+        let mut st = lock();
+        st.mode = Some((w, h, bpp));
+        // Wine: ddraw7_SetDisplayMode sets DDRAW_RESTORE_MODE on the object.
+        let obj = object_of(&st, this);
+        if !st.restore_mode.contains(&obj) {
+            st.restore_mode.push(obj);
+        }
+    }
     // The mode is the screen: the host window takes its size (before the GL backend starts,
     // which renders at the window's size).
     crate::user32::resize_host_window(ctx, w, h);
@@ -167,11 +175,41 @@ fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
     DD_OK
 }
 
-/// RestoreDisplayMode: user32's display mode goes back to the registry's (WM_DISPLAYCHANGE on a
-/// change; Wine: ddraw7_RestoreDisplayMode -> wined3d_restore_display_modes). The d3d6 mode the
-/// primary and the host window are sized from stays the program's last SetDisplayMode (faked:
-/// Wine's GetDisplayMode reports the registry's mode again).
-fn restore_display_mode(ctx: &mut Context) -> u32 {
+/// The DirectDraw object an IDirectDraw or IDirectDraw4 pointer belongs to: `ddraw1` for the
+/// first object's two interfaces, else the pointer (one of `more_ddraws`).
+fn object_of(st: &State, this: u32) -> u32 {
+    if this != 0 && this == st.ddraw4 {
+        st.ddraw1
+    } else {
+        this
+    }
+}
+
+/// RestoreDisplayMode: DD_OK doing nothing unless the object set a mode since its last restore;
+/// DDERR_NOEXCLUSIVEMODE while another object is exclusive; else user32's display mode goes back
+/// to the registry's (Wine: dlls/ddraw/ddraw.c ddraw7_RestoreDisplayMode: DDRAW_RESTORE_MODE,
+/// exclusive_ddraw, then wined3d_restore_display_modes).
+fn restore_display_mode(ctx: &mut Context, this: u32) -> u32 {
+    {
+        let mut st = lock();
+        let obj = object_of(&st, this);
+        let Some(k) = st.restore_mode.iter().position(|&o| o == obj) else {
+            return DD_OK;
+        };
+        if st.exclusive_owner != 0 && st.exclusive_owner != obj {
+            return DDERR_NOEXCLUSIVEMODE;
+        }
+        st.restore_mode.swap_remove(k);
+    }
+    put_back_registry_mode(ctx);
+    DD_OK
+}
+
+/// User32's display mode goes back to the registry's (WM_DISPLAYCHANGE on a change; Wine:
+/// wined3d_restore_display_modes). The d3d6 mode the primary and the host window are sized from
+/// stays the program's last SetDisplayMode (faked: Wine's GetDisplayMode reports the registry's
+/// mode again).
+fn put_back_registry_mode(ctx: &mut Context) {
     if crate::user32::set_mode(None) {
         crate::user32::broadcast_display_change(ctx);
     }
@@ -182,35 +220,43 @@ fn restore_display_mode(ctx: &mut Context) -> u32 {
             "d3d6: RestoreDisplayMode keeps the program's mode for its surfaces and window (Wine: the registry's mode)"
         );
     }
-    DD_OK
 }
 
-/// IDirectDraw::Release and IDirectDraw4::Release: the last reference on the DirectDraw object
-/// (both interfaces at 0) puts back the registry's display mode after a SetDisplayMode (Wine:
-/// ddraw_destroy -> ddraw7_RestoreDisplayMode, which restores only with DDRAW_RESTORE_MODE; Wine's
-/// ddraw1.c test_coop_level_mode_set_multi). The object itself stays (one per process here).
-///
-/// The last reference also lets an exclusive window go (Wine: ddraw_destroy ->
-/// SetCooperativeLevel(NULL, DDSCL_NORMAL) -> wined3d_device_release_focus_window): its
-/// procedure goes back (ddraw1.c test_wndproc).
+/// IDirectDraw::Release and IDirectDraw4::Release. The release that destroys an object (the
+/// first object: both its interfaces at 0; a further one from DirectDrawCreate: its own count)
+/// lets its exclusive window go (Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL)
+/// -> wined3d_device_release_focus_window: its procedure goes back, ddraw1.c test_wndproc), then
+/// puts back the registry's mode if the object set one (ddraw_destroy -> RestoreDisplayMode,
+/// which does nothing while another object is exclusive: ddraw1.c
+/// test_coop_level_mode_set_multi). The first object's pointers stay (reused by the next
+/// DirectDrawCreate).
 fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
     let left = obj_release(this);
-    let (last, exclusive, mode) = {
+    let (exclusive, restore) = {
         let mut st = lock();
         let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
-        let last = left == 0 && refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0;
-        let exclusive = if last {
+        let obj = object_of(&st, this);
+        let gone =
+            left == 0 && (obj != st.ddraw1 || (refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0));
+        if !gone {
+            return left;
+        }
+        st.more_ddraws.retain(|&o| o != obj);
+        let exclusive = if st.exclusive_owner == obj || st.exclusive_owner == 0 {
+            st.exclusive_owner = 0;
             st.exclusive_window.take()
         } else {
             None
         };
-        (last, exclusive, st.mode.is_some())
+        let set = st.restore_mode.contains(&obj);
+        st.restore_mode.retain(|&o| o != obj);
+        (exclusive, set && st.exclusive_owner == 0)
     };
     if let Some(window) = exclusive {
         crate::ddraw::focus_window::release(window);
     }
-    if last && mode {
-        restore_display_mode(ctx);
+    if restore {
+        put_back_registry_mode(ctx);
     }
     left
 }
@@ -226,7 +272,7 @@ const DDSCL_CREATEDEVICEWINDOW: u32 = 0x0200;
 /// when entering exclusive mode or changing its window; DDSCL_SETFOCUSWINDOW alone only sets the
 /// focus window). The flags are otherwise not checked (faked: Wine refuses EXCLUSIVE without
 /// FULLSCREEN and a window, DDERR_INVALIDPARAMS) and no device window is made.
-fn set_cooperative_level(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
+fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32) -> u32 {
     // Wine: ddraw_set_cooperative_level's DDRAW_SCL_RECURSIVE: a call from inside one (the
     // program's WM_ACTIVATEAPP handler, ddraw*.c test_coop_level_activateapp) is DD_OK doing
     // nothing, and clears the flag as it leaves (Wine's `done:`).
@@ -238,12 +284,12 @@ fn set_cooperative_level(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
         }
         st.scl_recursive = true;
     }
-    let r = set_cooperative_level_inner(ctx, hwnd, flags);
+    let r = set_cooperative_level_inner(ctx, this, hwnd, flags);
     lock().scl_recursive = false;
     r
 }
 
-fn set_cooperative_level_inner(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
+fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u32) -> u32 {
     if flags & DDSCL_SETFOCUSWINDOW != 0 && flags & DDSCL_CREATEDEVICEWINDOW == 0 {
         return DD_OK;
     }
@@ -259,9 +305,16 @@ fn set_cooperative_level_inner(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 
     let new = exclusive.then_some(hwnd);
     let old = {
         let mut st = lock();
+        let obj = object_of(&st, this);
+        if new.is_none() && st.exclusive_owner != 0 && st.exclusive_owner != obj {
+            // Another object's exclusive mode isn't this one's to leave (Wine: the
+            // cooperative level is per object).
+            return DD_OK;
+        }
         if new.is_some() {
             st.device_lost = false; // Wine: ddraw_set_cooperative_level, NOT_RESTORED
         }
+        st.exclusive_owner = if new.is_some() { obj } else { 0 };
         std::mem::replace(&mut st.exclusive_window, new)
     };
     if let Some(old) = old.filter(|_| old != new) {
@@ -619,31 +672,31 @@ pub mod IDirectDraw {
     // Wine: dlls/ddraw/ddraw.c ddraw1_RestoreDisplayMode
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(ctx: &mut Context, _this: u32) -> u32 {
+    pub fn RestoreDisplayMode(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw::RestoreDisplayMode");
-        restore_display_mode(ctx)
+        restore_display_mode(ctx, this)
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)
     // Wine: dlls/ddraw/ddraw.c ddraw1_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
+    pub fn SetCooperativeLevel(ctx: &mut Context, this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        set_cooperative_level(ctx, hWnd, dwFlags)
+        set_cooperative_level(ctx, this, hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP)
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         dwWidth: u32,
         dwHeight: u32,
         dwBPP: u32,
     ) -> u32 {
         note("IDirectDraw::SetDisplayMode");
-        set_display_mode(ctx, dwWidth, dwHeight, dwBPP)
+        set_display_mode(ctx, this, dwWidth, dwHeight, dwBPP)
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)
@@ -924,25 +977,25 @@ pub mod IDirectDraw4 {
     // Wine: dlls/ddraw/ddraw.c ddraw4_RestoreDisplayMode
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(ctx: &mut Context, _this: u32) -> u32 {
+    pub fn RestoreDisplayMode(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw4::RestoreDisplayMode");
-        restore_display_mode(ctx)
+        restore_display_mode(ctx, this)
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)
     // Wine: dlls/ddraw/ddraw.c ddraw4_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
+    pub fn SetCooperativeLevel(ctx: &mut Context, this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw4::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        set_cooperative_level(ctx, hWnd, dwFlags)
+        set_cooperative_level(ctx, this, hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP; DWORD dwRefreshRate; DWORD dwFlags)
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         dwWidth: u32,
         dwHeight: u32,
         dwBPP: u32,
@@ -950,7 +1003,7 @@ pub mod IDirectDraw4 {
         _dwFlags: u32,
     ) -> u32 {
         note("IDirectDraw4::SetDisplayMode");
-        set_display_mode(ctx, dwWidth, dwHeight, dwBPP)
+        set_display_mode(ctx, this, dwWidth, dwHeight, dwBPP)
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)

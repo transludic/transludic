@@ -85,6 +85,7 @@ pub const DD_OK: u32 = 0;
 pub const DDERR_GENERIC: u32 = 0x8000_4005;
 pub const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
+pub const DDERR_NOEXCLUSIVEMODE: u32 = 0x8876_00e1;
 pub const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
 pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
@@ -326,6 +327,15 @@ pub struct State {
     /// ddraw->dest_window with DDSCL_EXCLUSIVE in cooperative_level): its procedure is ddraw's
     /// (crate::ddraw::focus_window).
     pub exclusive_window: Option<u32>,
+    /// The DirectDraw object holding DDSCL_EXCLUSIVE (Wine: exclusive_ddraw), 0 for none; an
+    /// object is `ddraw1` (the first) or one of `more_ddraws`.
+    pub exclusive_owner: u32,
+    /// The IDirectDraw pointers of the objects DirectDrawCreate made while the first was alive
+    /// (Wine: every call makes its own object; issue 1566). They share this state and have their
+    /// own reference count, mode to restore and exclusive mode.
+    pub more_ddraws: Vec<u32>,
+    /// The objects that set a display mode not restored since (Wine: DDRAW_RESTORE_MODE).
+    pub restore_mode: Vec<u32>,
     /// A SetCooperativeLevel is running (Wine: DDRAW_SCL_RECURSIVE): one the program makes from
     /// a message it sends (WM_ACTIVATEAPP) returns DD_OK doing nothing.
     pub scl_recursive: bool,
@@ -2084,9 +2094,27 @@ fn guest_str(ctx: &mut Context, s: &str) -> u32 {
 pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: u32) -> u32 {
     note("DirectDrawCreate");
     log::info!("d3d6: DirectDrawCreate({lpGUID:#x}, {lplpDD:#x}, {pUnkOuter:#x})");
-    let dd = ddraw_object(ctx);
+    let dd = if ddraw_alive() {
+        // Wine: each DirectDrawCreate makes its own object (ddraw1.c
+        // test_coop_level_mode_set_multi releases them one by one). A further one shares the
+        // first's state (QueryInterface hands out the first's interfaces).
+        let more = IDirectDraw::new(ctx);
+        let mut st = lock();
+        st.refs.insert(more, 1);
+        st.more_ddraws.push(more);
+        more
+    } else {
+        ddraw_object(ctx)
+    };
     out_ptr(ctx, lplpDD, dd);
     DD_OK
+}
+
+/// Whether the first DirectDraw object is alive: a reference on either of its interfaces.
+fn ddraw_alive() -> bool {
+    let st = lock();
+    let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
+    st.ddraw1 != 0 && (refs(st.ddraw1) != 0 || refs(st.ddraw4) != 0)
 }
 
 /// The DirectDraw object's IDirectDraw interface (made on first use, with its IDirectDraw4).
