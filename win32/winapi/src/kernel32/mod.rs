@@ -104,6 +104,8 @@ mod test_tmpdir;
 #[cfg(test)]
 mod tests_child;
 #[cfg(test)]
+mod tests_cname;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpvol;
