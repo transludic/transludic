@@ -1049,7 +1049,7 @@ fn us_vk_key_scan(ch: u16) -> i16 {
         }
     }
     match ch {
-        0x01..=0x1a => 0x200 | (0x40 + ch as i16), // control + A..Z
+        0x01..=0x1a => 0x200 | 0x40 | ch as i16, // control + A..Z (0x41..=0x5a)
         0x80.. => -1,
         _ => 0,
     }
