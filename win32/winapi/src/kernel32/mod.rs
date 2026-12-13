@@ -116,6 +116,8 @@ mod tests_cname;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
+mod tests_cpsymbol;
+#[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;

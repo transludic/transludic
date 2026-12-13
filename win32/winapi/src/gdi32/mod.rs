@@ -134,3 +134,5 @@ mod tests_memory_dib;
 mod tests_patblt;
 #[cfg(test)]
 mod tests_strict_gate;
+#[cfg(test)]
+mod tests_text_cp;
