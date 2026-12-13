@@ -1351,6 +1351,26 @@ pub(crate) fn char_wparam_w_to_a(message: u32, wp: WPARAM) -> WPARAM {
     }
 }
 
+// provenance: wine-informed dlls/user32/winproc.c WINPROC_CallProcWtoA, map_wparam_char_WtoA (LGPL-2.1-or-later)
+/// A character message's Unicode wParam for an ANSI window procedure, as a W message sent or
+/// dispatched to it is mapped (Wine: dlls/user32/winproc.c WINPROC_CallProcWtoA): WM_CHAR is
+/// its low word's character alone (`WCHAR wch = wParam`); WM_CHARTOITEM, WM_MENUCHAR,
+/// WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR and EM_SETPASSWORDCHAR map the low word and keep the
+/// high word (map_wparam_char_WtoA(wParam, 1)); WM_IME_CHAR (map_wparam_char_WtoA(wParam, 2)) is
+/// one byte under 1252, the high word kept. Unlike GetMessageA's char_wparam_w_to_a, the high
+/// word is never a second character.
+pub(crate) fn char_wparam_w_to_a_proc(message: u32, wp: WPARAM) -> WPARAM {
+    let a = |w: u32| u32::from(crate::kernel32::unicode_to_cp1252(w as u16).unwrap_or(b'?'));
+    const WM_CHAR: u32 = 0x102;
+    if message == WM_CHAR {
+        a(wp & 0xffff)
+    } else if CHAR_MESSAGES.contains(&message) || message == WM_IME_CHAR {
+        a(wp & 0xffff) | (wp & 0xffff_0000)
+    } else {
+        wp
+    }
+}
+
 /// GetMessageA/PeekMessageA: the message just stored at `at` with an ANSI character.
 fn msg_to_ansi(ctx: &mut Context, at: u32) {
     let lp_msg = Ptr::<MSG>::new(at);

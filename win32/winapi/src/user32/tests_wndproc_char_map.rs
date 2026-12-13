@@ -2,7 +2,8 @@
 //! a W message (SendMessageW, DispatchMessageW) to an ANSI procedure arrives in the ANSI code
 //! page, an A message (SendMessageA) to a Unicode procedure in Unicode, and
 //! BroadcastSystemMessageA's sends map the same way. Wine: dlls/user32/winproc.c
-//! WINPROC_CallProcWtoA / WINPROC_CallProcAtoW (map_wparam_WtoA / map_wparam_AtoW),
+//! WINPROC_CallProcWtoA (map_wparam_char_WtoA; WM_CHAR its low word alone) /
+//! WINPROC_CallProcAtoW (map_wparam_AtoW),
 //! dlls/user32/message.c BroadcastSystemMessageExA (map_wparam_AtoW, then the W broadcast).
 //! Windows-1252: 0x80 is U+20AC.
 

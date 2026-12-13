@@ -167,13 +167,16 @@ fn max_size_fits_the_max_track_size() {
                     ctx.cpu.regs.eax = u32::from(a[1] == WM_NCCREATE);
                 }))
             });
+            // Literals for a 640x480 screen, not our own metrics (review u32cov5 round 1): a
+            // WS_OVERLAPPEDWINDOW's 4-pixel frame gives ptMaxSize 648x488 at -4,-4, and
+            // ptMaxTrackSize is SM_CXMAXTRACK/SM_CYMAXTRACK, the screen + 12: 652x492.
+            crate::user32::set_mode(Some((640, 480, 32)));
             let hwnd = create(ctx, WS_OVERLAPPEDWINDOW);
             assert!(!hwnd.is_null());
             let [_, _, max_w, max_h, max_x, max_y, _, _, track_w, track_h] =
                 crate::user32::wnd::min_max_info(ctx, hwnd.to_raw());
-            let (sw, sh) = (GetSystemMetrics(ctx, 0), GetSystemMetrics(ctx, 1));
-            assert_eq!([max_x, max_y, max_w, max_h], [-4, -4, sw + 8, sh + 8]);
-            assert!(max_w <= track_w && max_h <= track_h, "{track_w}x{track_h}");
+            assert_eq!([max_x, max_y, max_w, max_h], [-4, -4, 648, 488]);
+            assert_eq!([track_w, track_h], [652, 492]);
         },
     );
 }
