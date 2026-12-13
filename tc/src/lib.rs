@@ -722,7 +722,9 @@ impl State {
                 scanned.push((at, size, from));
                 // mov [abs], imm (C6/C7 /0): the immediate follows the address.
                 if matches!(op, 0xc6 | 0xc7) && modrm & 0x38 == 0 {
-                    stored.push((at, bytes[i + 6..i + 6 + size as usize].to_vec()));
+                    if let Some(imm) = bytes.get(i + 6..i + 6 + size as usize) {
+                        stored.push((at, imm.to_vec()));
+                    }
                 }
             }
         }
@@ -904,7 +906,12 @@ pub fn smc_sites(
 ) -> Vec<SmcSite> {
     const MAX: u32 = 32;
     let end_of_code = base + bytes.len() as u32;
-    let orig = |a: u32, b: u32| &bytes[(a - base) as usize..(b.min(end_of_code) - base) as usize];
+    // Out-of-range requests (callers check, but never panic on it) give no bytes.
+    let orig = |a: u32, b: u32| -> &[u8] {
+        let lo = a.saturating_sub(base) as usize;
+        let hi = b.min(end_of_code).saturating_sub(base) as usize;
+        bytes.get(lo..hi).unwrap_or(&[])
+    };
     // Instructions with a rewritten fixed byte.
     let mut spans: Vec<(u32, u32)> = Vec::new();
     for &(at, size) in hits {
@@ -913,7 +920,8 @@ pub fn smc_sites(
                 continue;
             }
             let fixed = smc_fixed_bytes(orig(start, end), start, bits);
-            let hit = (at.max(start)..(at + size).min(end)).any(|a| fixed[(a - start) as usize]);
+            let hit = (at.max(start)..(at + size).min(end))
+                .any(|a| fixed.get((a - start) as usize).copied().unwrap_or(false));
             if hit {
                 spans.push((start, end));
             }
@@ -996,7 +1004,9 @@ pub fn smc_sites(
             if smc_align(&v, s, bits, e, &bounds) != Some(e) {
                 continue;
             }
-            let v = v[..(e - s) as usize].to_vec();
+            let Some(v) = v.get(..(e - s) as usize).map(<[u8]>::to_vec) else {
+                continue;
+            };
             let k = key(&v);
             if !keys.contains(&k) {
                 keys.push(k);
