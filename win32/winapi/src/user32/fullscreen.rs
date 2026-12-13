@@ -87,19 +87,21 @@ pub(crate) fn set_window_pos_messages(
     flags: u32,
     covering: bool,
 ) -> bool {
-    window_pos_with_messages(ctx, hwnd, insert_after, rect_args, flags, covering, false)
+    window_pos_with_messages(ctx, hwnd, insert_after, rect_args, flags, covering, false).is_some()
 }
 
 /// ShowWindow's minimize, maximize or restore (issue 1644): set_window_pos_messages with the
 /// WINDOWPOS flags Wine's show_window gives (SWP_STATECHANGED, SWP_SHOWWINDOW...), while
-/// ShowWindow itself keeps showing and activating the window: the move here neither shows nor
-/// activates it.
+/// ShowWindow itself keeps showing the window: the move here doesn't show it. It activates it
+/// between WM_WINDOWPOSCHANGING and WM_WINDOWPOSCHANGED unless the flags, as the procedure left
+/// them, have SWP_NOACTIVATE (issue 1664). None: no such window; else whether the host window
+/// was activated quietly (activate::activate_shown).
 pub(crate) fn show_window_state_messages(
     ctx: &mut Context,
     hwnd: u32,
     rect: [i32; 4],
     flags: u32,
-) -> bool {
+) -> Option<bool> {
     window_pos_with_messages(ctx, hwnd, 0, rect, flags, false, true)
 }
 
@@ -111,11 +113,9 @@ fn window_pos_with_messages(
     flags: u32,
     covering: bool,
     shown_by_caller: bool,
-) -> bool {
+) -> Option<bool> {
     const SWP_SHOWWINDOW: u32 = 0x40;
-    let Some(old) = window_rect(hwnd) else {
-        return false;
-    };
+    let old = window_rect(hwnd)?;
     let old_client = client_rect(hwnd).unwrap_or(old);
     let saved_esp = ctx.cpu.regs.esp;
     let wp = (saved_esp.wrapping_sub(0x40)) & !0xf;
@@ -172,6 +172,12 @@ fn window_pos_with_messages(
     } else if nflags & SWP_NOMOVE == 0 && moved {
         changed &= !SWP_NOCLIENTMOVE;
     }
+    // ShowWindow's move activates here, after the move and before WM_WINDOWPOSCHANGED (Wine:
+    // dlls/win32u/window.c set_window_pos: set_foreground_window unless SWP_NOACTIVATE, a
+    // child or a minimized window; issue 1664: ShowWindow activated after WM_SIZE).
+    let activated = shown_by_caller
+        && nflags & SWP_NOACTIVATE == 0
+        && super::activate::activate_shown(ctx, hwnd, true);
     write(
         ctx,
         [
@@ -186,7 +192,7 @@ fn window_pos_with_messages(
     );
     super::wnd::send_to_window(ctx, hwnd, WM_WINDOWPOSCHANGED, 0, wp);
     ctx.cpu.regs.esp = saved_esp;
-    true
+    Some(activated)
 }
 
 /// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE (the
