@@ -168,6 +168,7 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_adjust_fdiv",
     "__mb_cur_max",
     "_pctype",
+    "_mbctype",
     "_osver",
     "_winmajor",
     "_winminor",
@@ -223,6 +224,8 @@ struct State {
     pushback: HashMap<u32, Vec<u8>>,
     /// _setmbcp's multibyte code page: 0 for a single-byte one (mbcp.rs).
     mbcp: u32,
+    /// The code page _mbctype describes (mbcp.rs): the one _setmbcp was given, 0 for ANSI.
+    mbctype_cp: u32,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -446,6 +449,8 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
                 ctx.memory.write::<u32>(a, value)
             })
         }
+        // The multibyte character classes, indexed -1 (EOF)..255 (mbcp.rs).
+        "_mbctype" => mbcp::mbctype_var(ctx),
         _ => return None,
     })
 }
