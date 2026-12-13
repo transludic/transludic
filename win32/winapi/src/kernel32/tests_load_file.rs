@@ -221,3 +221,57 @@ fn dll_file_needing_relocation_is_refused() {
         },
     );
 }
+
+/// A refused DLL file deleted and written again under the same name is read afresh, not refused
+/// from the cache (Wine: dlls/kernel32/tests/loader.c 1092-1096 delete and rewrite one dll_name;
+/// review of k32-fixes7 071dd0f0).
+#[test]
+fn refused_dll_file_rewritten_loads() {
+    in_own_process(
+        concat!(module_path!(), "::refused_dll_file_rewritten_loads"),
+        || {
+            let mut image = dll_image();
+            set32(&mut image, 0x40 + 24 + 16, 0x1000); // an entry point: refused
+            let (mut ctx, dir) = setup("winapi-k32loadrewrite", image);
+            put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
+            assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0x1000)), 0);
+            assert_eq!(last_error(), 126);
+            let file = dir.join("1").join("winetestdll.dll");
+            // (As DeleteFile does: through the host's file layer.)
+            host::fs::remove_file(&file).expect("delete");
+            std::fs::write(&file, dll_image()).expect("rewrite");
+            set_last_error(0xdead_beef);
+            let m = LoadLibraryA(&mut ctx, Ptr::new(0x1000));
+            assert_ne!(m, 0, "rewritten file still refused: err {}", last_error());
+            assert!(FreeLibrary(&mut ctx, m));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// GetProcAddress on a data-only DLL file's module: its exports aren't resolved, so the name is
+/// missing (ERROR_PROC_NOT_FOUND), not the module (review of k32-fixes7 071dd0f0).
+#[test]
+fn get_proc_address_on_a_dll_file_is_proc_not_found() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::get_proc_address_on_a_dll_file_is_proc_not_found"
+        ),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32loadproc", dll_image());
+            put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
+            let m = LoadLibraryA(&mut ctx, Ptr::new(0x1000));
+            assert_ne!(m, 0, "LoadLibrary failed err {}", last_error());
+            put_a(&mut ctx, 0x1100, b"SomeExport\0");
+            set_last_error(0xdead_beef);
+            assert_eq!(
+                crate::kernel32::GetProcAddress(&mut ctx, m, Ptr::new(0x1100)),
+                0
+            );
+            assert_eq!(last_error(), 127);
+            assert!(FreeLibrary(&mut ctx, m));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
