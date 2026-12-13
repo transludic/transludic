@@ -614,7 +614,7 @@ fn dump_frame(n: u64, width: u32, height: u32, pixels: &[u8], palette: &[u8; 102
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(70u64);
-        if n % every.max(1) != 0 {
+        if n.checked_rem(every.max(1)) != Some(0) {
             return;
         }
         let _ = std::fs::write(
@@ -640,7 +640,7 @@ fn dump_memory(n: u64, bytes: &[u8]) {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(350u64);
-        if n % every.max(1) != 0 {
+        if n.checked_rem(every.max(1)) != Some(0) {
             return;
         }
         let len = bytes.len().min(16 << 20);
