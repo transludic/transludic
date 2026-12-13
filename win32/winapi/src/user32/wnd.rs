@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// min_max_info follows Wine's get_min_max_info (issue 1447); the rest is this project's. See
+// NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/window.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Window classes and windows as Unreal's WWindow framework uses them: several classes and
 //! windows, per-window procedures and longs (subclassing through GWL_WNDPROC and
 //! CallWindowProc), and the messages CreateWindowEx sends synchronously.
@@ -1603,6 +1611,7 @@ fn fix_exstyle(style: u32, ex_style: u32) -> u32 {
     }
 }
 
+// provenance: wine-port dlls/win32u/window.c get_min_max_info (lines 4591-4676) (LGPL-2.1-or-later)
 /// A window's MINMAXINFO as WM_GETMINMAXINFO leaves it (ptReserved, ptMaxSize, ptMaxPosition,
 /// ptMinTrackSize, ptMaxTrackSize): the defaults, then the message on the guest stack.
 // Wine: dlls/win32u/window.c get_min_max_info (ptMaxSize its parent's client area grown by the
