@@ -2996,7 +2996,7 @@ pub fn IsChild(_ctx: &mut Context, hWndParent: HWND, hWnd: HWND) -> bool {
 /// client area is at the screen origin here (the host window is the screen: GetCursorPos and
 /// the mouse messages are in its coordinates); a child's is its position in its parent's client
 /// area plus its parent's offset (no frames). None for an invalid window.
-fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
+pub(crate) fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
     if hwnd == super::DESKTOP_HWND || legacy_host_window() == Some(hwnd) {
         return Some((0, 0));
     }

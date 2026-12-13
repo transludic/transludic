@@ -51,6 +51,7 @@ mod menu_sysmenu_tests;
 mod menu_tests;
 #[cfg(test)]
 mod menu_track_tests;
+mod menubar;
 mod message;
 mod misc;
 #[cfg(test)]
@@ -85,6 +86,8 @@ mod tests_dialog_proc;
 mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
+#[cfg(test)]
+mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
