@@ -1,0 +1,289 @@
+//! DLL files the program loads that are neither translated nor builtin (issue 1570): a data-only
+//! PE image found on disk at run time (no entry point, no imports, no relocations needed), as
+//! Wine's module.c and loader.c tests write and load. The image is mapped section by section
+//! into fresh guest memory (at its ImageBase when free); LoadLibrary of it again, by any name
+//! that finds the same file, counts a reference, and FreeLibrary unmaps it at the last one.
+//! An image with code to run (an entry point or imports) or that would need relocating is
+//! refused with a faked! line: those need the translator.
+// Wine: dlls/ntdll/loader.c load_dll / load_native_dll (find the file, map it, refcount),
+// dlls/ntdll/unix/virtual.c virtual_map_image (headers + sections into the view, zero-filled)
+// provenance: wine-informed dlls/ntdll/loader.c load_dll (search and refcount shape only)
+
+use std::sync::Mutex;
+
+/// A loaded image: its Windows full path, base and page-rounded size, and LoadLibrary count.
+struct Image {
+    path: String,
+    base: u32,
+    size: u32,
+    refs: u32,
+}
+
+static IMAGES: Mutex<Vec<Image>> = Mutex::new(Vec::new());
+
+fn images() -> std::sync::MutexGuard<'static, Vec<Image>> {
+    IMAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+
+fn desc(path: &str) -> String {
+    format!("image {path}")
+}
+
+/// `name` with Windows' default extension: ".dll" when its last component has none (a trailing
+/// '.' means "no extension" and is dropped).
+// Wine: dlls/ntdll/loader.c get_dll_load_path / find_dll_file (default ".dll")
+fn with_default_ext(name: &str) -> String {
+    let last = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    if let Some(stem) = name.strip_suffix('.')
+        && !last.trim_end_matches('.').contains('.')
+    {
+        return stem.to_string();
+    }
+    if last.contains('.') {
+        name.to_string()
+    } else {
+        format!("{name}.dll")
+    }
+}
+
+/// The candidate full paths for `name`: a name with a directory part is relative to the current
+/// directory; a bare name is looked for in the executable's directory, then the current one.
+fn candidates(name: &str) -> Vec<String> {
+    let name = with_default_ext(name);
+    if name.contains(['\\', '/']) || super::drive_letter(&name).is_some() {
+        return vec![super::extra::full_path(&name)];
+    }
+    let mut out = Vec::new();
+    if let Some(exe) = super::dll::module_path(0)
+        && let Some((dir, _)) = exe.rsplit_once('\\')
+    {
+        out.push(format!("{dir}\\{name}"));
+    }
+    out.push(super::extra::full_path(&name));
+    out
+}
+
+/// A loaded image whose path is `full` (case-insensitively).
+fn find_path(images: &[Image], full: &str) -> Option<usize> {
+    images
+        .iter()
+        .position(|i| i.path.eq_ignore_ascii_case(full))
+}
+
+/// GetModuleHandle of `name`: an image loaded from a file, by its full path or, for a bare
+/// name, by its file name.
+pub(super) fn module_handle(name: &str) -> Option<u32> {
+    let name = with_default_ext(name);
+    let images = images();
+    if name.contains(['\\', '/']) || super::drive_letter(&name).is_some() {
+        let full = super::extra::full_path(&name);
+        return find_path(&images, &full)
+            .and_then(|i| images.get(i))
+            .map(|i| i.base);
+    }
+    images
+        .iter()
+        .find(|i| {
+            i.path
+                .rsplit('\\')
+                .next()
+                .is_some_and(|f| f.eq_ignore_ascii_case(&name))
+        })
+        .map(|i| i.base)
+}
+
+/// The Windows path of the image loaded at `base`.
+pub(super) fn path_of(base: u32) -> Option<String> {
+    images()
+        .iter()
+        .find(|i| i.base == base)
+        .map(|i| i.path.clone())
+}
+
+/// FreeLibrary of an image loaded from a file: Some(true) when `base` is one (unmapped at its
+/// last reference), None when it isn't.
+pub(super) fn free(base: u32) -> Option<bool> {
+    let mut images = images();
+    let i = images.iter().position(|i| i.base == base)?;
+    let img = images.get_mut(i)?;
+    img.refs = img.refs.saturating_sub(1);
+    if img.refs == 0 {
+        let img = images.remove(i);
+        drop(images);
+        super::state::mappings().remove(img.base, &desc(&img.path));
+    }
+    Some(true)
+}
+
+/// LoadLibrary of a DLL file on disk: Some(handle) when the file was found (0 and the last
+/// error when it can't be loaded), None when no candidate file exists.
+pub(super) fn load(ctx: &mut runtime::Context, name: &str) -> Option<u32> {
+    for full in candidates(name) {
+        {
+            let mut images = images();
+            if let Some(img) = find_path(&images, &full).and_then(|i| images.get_mut(i)) {
+                img.refs = img.refs.saturating_add(1);
+                return Some(img.base);
+            }
+        }
+        let Ok(data) = host::fs::read(super::resolve_path(&full)) else {
+            continue;
+        };
+        return Some(match map(ctx, &full, &data) {
+            Ok(base) => base,
+            Err(err) => {
+                super::set_last_error(err);
+                0
+            }
+        });
+    }
+    None
+}
+
+fn u16_at(d: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        d.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn u32_at(d: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        d.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// The parts of a 32-bit PE image the mapping needs.
+struct Headers {
+    image_base: u32,
+    size_of_image: u32,
+    size_of_headers: u32,
+    entry: u32,
+    imports: u32,
+    relocs: u32,
+    /// (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData)
+    sections: Vec<(u32, u32, u32, u32)>,
+}
+
+fn parse(d: &[u8]) -> Option<Headers> {
+    if d.get(..2)? != b"MZ" {
+        return None;
+    }
+    let nt = u32_at(d, 0x3c)? as usize;
+    if d.get(nt..nt.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let fh = nt + 4;
+    let nsec = u16_at(d, fh + 2)? as usize;
+    let opt_size = u16_at(d, fh + 16)? as usize;
+    let oh = fh + 20;
+    if u16_at(d, oh)? != 0x10b {
+        return None; // not PE32
+    }
+    let ndirs = u32_at(d, oh + 92)?;
+    let dir = |i: u32| -> Option<u32> {
+        if i >= ndirs {
+            return Some(0);
+        }
+        // A directory's RVA and size; either nonzero means it's there.
+        let at = oh + 96 + 8 * i as usize;
+        Some(u32_at(d, at)? | u32_at(d, at + 4)?)
+    };
+    let table = oh.checked_add(opt_size)?;
+    let sections = (0..nsec.min(96))
+        .map(|i| {
+            let h = table + 40 * i;
+            Some((
+                u32_at(d, h + 12)?,
+                u32_at(d, h + 8)?,
+                u32_at(d, h + 20)?,
+                u32_at(d, h + 16)?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Headers {
+        image_base: u32_at(d, oh + 28)?,
+        size_of_image: u32_at(d, oh + 56)?,
+        size_of_headers: u32_at(d, oh + 60)?,
+        entry: u32_at(d, oh + 16)?,
+        imports: dir(1)?,
+        relocs: dir(5)?,
+        sections,
+    })
+}
+
+/// Map the image file `data` (at Windows path `full`): its base, or the error to set.
+fn map(ctx: &mut runtime::Context, full: &str, data: &[u8]) -> Result<u32, u32> {
+    let Some(h) = parse(data) else {
+        return Err(ERROR_BAD_EXE_FORMAT);
+    };
+    if h.entry != 0 || h.imports != 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "LoadLibrary of a DLL file with code (an entry point or imports) found at run time: refused (ERROR_MOD_NOT_FOUND); only data-only images load"
+        );
+        log::warn!("LoadLibrary({full}): a DLL file with code isn't translated; refused");
+        return Err(ERROR_MOD_NOT_FOUND);
+    }
+    let size = runtime::round_to_page(h.size_of_image.max(1));
+    let d = desc(full);
+    let base = {
+        let mut m = super::state::mappings();
+        if h.image_base & 0xffff == 0 && m.reserve_at(d.clone(), h.image_base, size) {
+            h.image_base
+        } else if h.relocs != 0 {
+            drop(m);
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "LoadLibrary of a DLL file whose ImageBase is taken and that has relocations: refused (relocation isn't done)"
+            );
+            log::warn!(
+                "LoadLibrary({full}): ImageBase {:#x} taken; relocating isn't done",
+                h.image_base
+            );
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        } else if m.has_room(size) {
+            m.alloc(d.clone(), size)
+        } else {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+    };
+    let Some(view) = crate::guest::bytes_mut(&mut ctx.memory, base, size as usize) else {
+        super::state::mappings().remove(base, &d);
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    };
+    view.fill(0);
+    let mut copy = |to: u32, from: u32, len: u32| {
+        let (to, from) = (to as usize, from as usize);
+        let len = (len as usize)
+            .min(view.len().saturating_sub(to))
+            .min(data.len().saturating_sub(from));
+        if let (Some(dst), Some(src)) = (view.get_mut(to..to + len), data.get(from..from + len)) {
+            dst.copy_from_slice(src);
+        }
+    };
+    copy(0, 0, h.size_of_headers);
+    for &(va, vsize, raw, raw_size) in &h.sections {
+        let len = if vsize == 0 {
+            raw_size
+        } else {
+            raw_size.min(vsize)
+        };
+        copy(va, raw, len);
+    }
+    images().push(Image {
+        path: full.to_string(),
+        base,
+        size,
+        refs: 1,
+    });
+    log::info!("LoadLibrary({full}): data-only image at {base:#x} ({size:#x} bytes)");
+    Ok(base)
+}

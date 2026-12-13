@@ -25,6 +25,7 @@ mod fls;
 mod format_msg;
 mod ftime;
 mod heap;
+mod image_file;
 mod legacy;
 mod lfile;
 mod load_module;

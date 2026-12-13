@@ -160,6 +160,9 @@ pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, 
     if let Some(m) = crate::program::find_by_base(base) {
         return Some(m.path.into());
     }
+    if let Some(path) = super::image_file::path_of(base) {
+        return Some(path.into());
+    }
     let name = lock().dlls.module_name(base)?;
     Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
@@ -240,6 +243,10 @@ pub fn GetModuleFileNameW(
 }
 
 fn module_handle(name: Option<String>) -> HMODULE {
+    // A DLL file loaded from disk (issue 1570).
+    if let Some(h) = name.as_deref().and_then(super::image_file::module_handle) {
+        return h;
+    }
     let kernel32 = lock();
     let Some(name) = name else {
         // A null name asks for the running executable itself.
@@ -284,6 +291,10 @@ pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
         let name = ctx.memory.read_str(lpModuleName.addr);
         if let Some(data) = crate::program::find_by_name(&name) {
             return crate::program::loaded_handle(ctx, data).unwrap_or(0);
+        }
+        // A DLL file loaded from disk (issue 1570).
+        if let Some(h) = super::image_file::module_handle(&name) {
+            return h;
         }
     }
     let kernel32 = lock();
@@ -379,6 +390,13 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
         None => {}
     }
     let addr = lock().dlls.load_library(filename);
+    if addr == 0
+        && let Some(h) = super::image_file::load(ctx, filename)
+    {
+        // A data-only DLL file on disk (issue 1570); 0 has its own last error.
+        log_lookup(lookup_line("LoadLibrary", None, filename, h));
+        return h;
+    }
     log_lookup(lookup_line("LoadLibrary", None, filename, addr));
     if addr == 0 {
         super::set_last_error(ERROR_MOD_NOT_FOUND);
@@ -427,6 +445,13 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
         return load_library(ctx, &filename);
     }
     let addr = lock().dlls.load_library(&filename);
+    if addr == 0
+        && let Some(h) = super::image_file::load(ctx, &filename)
+    {
+        // A data-only DLL file on disk (issue 1570); 0 has its own last error.
+        log_lookup(lookup_line("LoadLibrary", None, &filename, h));
+        return h;
+    }
     log_lookup(lookup_line("LoadLibrary", None, &filename, addr));
     if addr == 0 {
         super::set_last_error(ERROR_MOD_NOT_FOUND);
@@ -438,9 +463,10 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
 }
 
 #[win32_derive::dllexport]
-pub fn FreeLibrary(_ctx: &mut Context, _hLibModule: HMODULE) -> bool {
-    // Our modules are always resident.
-    true
+pub fn FreeLibrary(_ctx: &mut Context, hLibModule: HMODULE) -> bool {
+    // A DLL file loaded from disk counts its references and is unmapped at the last one
+    // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident.
+    super::image_file::free(hLibModule).unwrap_or(true)
 }
 
 // Wine: dlls/kernelbase/loader.c GetProcAddress (a name pointer below 0x10000 is an ordinal,

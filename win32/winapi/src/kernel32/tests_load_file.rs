@@ -66,7 +66,13 @@ fn load_library_a_of_a_data_only_dll_file() {
         concat!(module_path!(), "::load_library_a_of_a_data_only_dll_file"),
         || {
             let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
             init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x40_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
             let dir = super::test_tmpdir::fresh_dir("winapi-k32loadfile");
             std::fs::create_dir(dir.join("1")).unwrap();
             std::fs::write(dir.join("1").join("winetestdll.dll"), dll_image()).unwrap();
