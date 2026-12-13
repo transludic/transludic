@@ -138,7 +138,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/dinput.rs (when present) | `objects`, `input_guid`, `object_table_like_wine` (data; comes with todo2-fixes) | dlls/dinput/keyboard.c, dlls/dinput/mouse.c, include/dinput.h |
 | win32/winapi/src/gdi32/dc.rs (when present) | `rop2_pixel`, `line_tests::rop2_modes` (data; comes with todo2-fixes) | dlls/win32u/dibdrv/objects.c |
 | win32/winapi/src/gdi32/palette.rs (when present) | `TABLE_8`, `CreateHalftonePalette`, `AnimatePalette`, `GetNearestPaletteIndex` (port; comes with wing-fixes) | dlls/win32u/dib.c |
-| win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c |
+| win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c, dlls/win32u/dib.c (nulldrv_StretchDIBits) |
 | win32/winapi/src/kernel32/file.rs (when present) | `fixup_mask`, `is_wildcard`, `match_filename_part`, `dos_match` (port; comes with reviewfix-fixes) | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
 | win32/winapi/src/msvcrt/cxx_eh.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/except.c, dlls/msvcrt/except_i386.c |
 | win32/winapi/src/msvcrt/locale.rs (when present) | (data; comes with crtcov8-fixes) | dlls/msvcrt/locale.c |

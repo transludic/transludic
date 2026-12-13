@@ -3253,8 +3253,6 @@ user32/wnd.rs::create_dialog::arith::ws.next_hwnd.max(0x1_0010)+4 1
 user32/wnd.rs::create_window_ex::arith::(saved_esp-0x40) 1
 user32/wnd.rs::create_window_ex::arith::cs+4*iasu32 1
 user32/wnd.rs::create_window_ex::arith::ws.next_hwnd.max(0x1_0010)+4 1
-user32/wnd.rs::create_window_ex::arith::x+w 1
-user32/wnd.rs::create_window_ex::arith::y+h 1
 user32/wnd.rs::create_window_ex::unwrap::ws.classes.iter().find(|c|c.atom==atom).unwrap() 1
 user32/wnd.rs::get_window_long::arith::(iasusize+4) 1
 user32/wnd.rs::get_window_long::arith::iasusize+4 1

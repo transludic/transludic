@@ -1118,7 +1118,10 @@ fn get_main_message() -> MSG {
         let next = super::misc::next_timer_in();
         let mut queue = state().message_queue.borrow_mut();
         queue.looked_at(0, true);
-        if next.is_none() {
+        // Only with no other thread may the wait block in the host's event wait: it holds the
+        // turn, so another thread's post (or its first instruction) would never come (issue
+        // 1422: Wine's clipboard.c test_messages). Otherwise the loop below looks every 10 ms.
+        if next.is_none() && crate::gil::thread_count() <= 1 {
             return queue.read();
         }
         queue.poll_host();
@@ -1129,7 +1132,7 @@ fn get_main_message() -> MSG {
         }
         drop(queue);
         // Input is looked for again at least every 10 ms meanwhile; other threads run.
-        let ms = next.unwrap_or(0).clamp(1, 10);
+        let ms = next.unwrap_or(10).clamp(1, 10);
         crate::gil::sleep(ms);
     }
 }

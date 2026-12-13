@@ -22,8 +22,10 @@ mod bios;
 mod dpmi;
 mod exc;
 mod int21;
+mod planar;
 mod ports;
 mod real;
+mod real_setargv;
 mod retro;
 mod stubs;
 

@@ -274,21 +274,30 @@ pub fn load_surfaces(ctx: &mut Context, mut dst: u32, mut src: u32) -> u32 {
         // wined3d_resource_map), row pitch x height bytes.
         super::bridge::before_cpu_read(ctx, src);
         super::bridge::before_cpu_read(ctx, dst);
-        let (sp, dp, bytes) = {
+        // Wine: dlls/ddraw/surface.c d3d_texture2_Load memcpys the source's row pitch x height.
+        // A video-memory level's rows are 8-byte aligned and a system-memory one's touch
+        // (ddraw::surface_pitch), so where the pitches differ the rows are copied one by one
+        // (each the shorter pitch's bytes) instead, keeping them in place (issue 1457).
+        let (sp, dp, s_pitch, d_pitch, rows) = {
             let (mut s, mut d) = (ss.borrow_mut(), ds.borrow_mut());
             let sp = s.lock(&mut ctx.memory);
             let dp = d.lock(&mut ctx.memory);
-            (
-                sp,
-                dp,
-                s.stride()
-                    .saturating_mul(s.height)
-                    .min(d.stride().saturating_mul(d.height)),
-            )
+            (sp, dp, s.stride(), d.stride(), s.height.min(d.height))
         };
-        let copied = crate::guest::bytes(&ctx.memory, sp, bytes as usize)
-            .map(|b| b.to_vec())
-            .is_some_and(|b| crate::guest::write_bytes(&mut ctx.memory, dp, &b));
+        let copied = if s_pitch == d_pitch {
+            crate::guest::bytes(&ctx.memory, sp, s_pitch.saturating_mul(rows) as usize)
+                .map(|b| b.to_vec())
+                .is_some_and(|b| crate::guest::write_bytes(&mut ctx.memory, dp, &b))
+        } else {
+            let row = s_pitch.min(d_pitch);
+            (0..rows).all(|y| {
+                let from = sp.wrapping_add(y.wrapping_mul(s_pitch));
+                let to = dp.wrapping_add(y.wrapping_mul(d_pitch));
+                crate::guest::bytes(&ctx.memory, from, row as usize)
+                    .map(|b| b.to_vec())
+                    .is_some_and(|b| crate::guest::write_bytes(&mut ctx.memory, to, &b))
+            })
+        };
         if !copied {
             return D3DERR_TEXTURE_LOAD_FAILED;
         }
