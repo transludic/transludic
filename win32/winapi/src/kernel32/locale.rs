@@ -351,7 +351,7 @@ fn enum_system_locales(ctx: &mut Context, proc_: u32, flags: u32, wide: bool) ->
     let flags = if flags == 0 { 2 } else { flags };
     crate::faked::faked!(
         "kernel32",
-        "EnumSystemLocales: only de-DE (00000407) and en-US (00000409) are enumerated, no alternate sorts; Wine lists every locale"
+        "EnumSystemLocales: only the carried locales (de-DE, en-US, hi-IN, ja-JP, ka-GE, ru-RU, zh-CN) are enumerated, no alternate sorts; Wine lists every locale"
     );
     if flags & 3 == 0 {
         return true;
