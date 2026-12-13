@@ -1367,8 +1367,11 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
         i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
             u32::from_le_bytes(w.extra[i as usize..i as usize + 4].try_into().unwrap())
         }
+        // Wine: dlls/win32u/window.c get_window_long: an offset outside the extra bytes (or
+        // an unknown index) is 0 with ERROR_INVALID_INDEX.
         i => {
-            log::warn!("GetWindowLong({hwnd:?}, {i}): unsupported index");
+            log::warn!("GetWindowLong({hwnd:?}, {i}): invalid index");
+            crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
             0
         }
     })
@@ -1464,8 +1467,11 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
                 r.copy_from_slice(&value.to_le_bytes());
                 return old;
             }
+            // Wine: server/window.c set_window_info: an offset < 0 or past the extra bytes is
+            // ERROR_INVALID_INDEX (0, nothing set).
             i => {
-                log::warn!("SetWindowLong({hwnd:?}, {i}): unsupported index");
+                log::warn!("SetWindowLong({hwnd:?}, {i}): invalid index");
+                crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
                 return 0;
             }
         };
