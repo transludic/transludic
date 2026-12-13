@@ -1289,7 +1289,8 @@ fn cube_map_faces_as_wine() {
 }
 
 // provenance: clean (values recorded by running tools/wineprobe/ddraw_flip.c under Wine 12: the
-// caps 0x30/0x14/0x10, SURFACEALREADYATTACHED, SURFACENOTATTACHED, b's references 2 then 1)
+// caps 0x30/0x14/0x10, SURFACEALREADYATTACHED, SURFACENOTATTACHED; b's references are Windows'
+// instead, one more than the probe's 2 then 1: issue 1630)
 /// A flip chain built with AddAttachedSurface from IDirectDraw surfaces, step by step as Wine's
 /// dlls/ddraw/surface.c ddraw_surface_attach_surface, ddraw_surface_delete_attached_surface and
 /// ddraw_surface_cleanup do it (ddraw1.c test_surface_attachment checks the same caps): the
@@ -1350,13 +1351,15 @@ fn explicit_flip_chain_as_wine() {
                 (FLIP | FRONT, FLIP | BACK, 0)
             );
             assert_eq!(next(ctx, a), b);
-            // b holds the attachment's reference: 2, then 1 once a is gone.
-            assert_eq!(IDirectDrawSurface::AddRef(ctx, b), 3);
-            assert_eq!(IDirectDrawSurface::Release(ctx, b), 2);
+            // b holds the attachment's reference, and (Windows, not Wine 12: issue 1630,
+            // ddraw1.c test_surface_attachment 6478 todo_wine) the extra one deleting c, the
+            // surface before it, gave it: 3, then 2 once a is gone.
+            assert_eq!(IDirectDrawSurface::AddRef(ctx, b), 4);
+            assert_eq!(IDirectDrawSurface::Release(ctx, b), 3);
             assert_eq!(IDirectDrawSurface::Release(ctx, a), 0);
             assert_eq!(caps(ctx, b), 0);
-            assert_eq!(IDirectDrawSurface::AddRef(ctx, b), 2);
-            assert_eq!(IDirectDrawSurface::Release(ctx, b), 1);
+            assert_eq!(IDirectDrawSurface::AddRef(ctx, b), 3);
+            assert_eq!(IDirectDrawSurface::Release(ctx, b), 2);
             // Free to join another chain.
             assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, c, b), DD::OK);
         },

@@ -39,6 +39,8 @@ mod tests_enum_surfaces;
 #[cfg(test)]
 mod tests_exclusive_mode;
 #[cfg(test)]
+mod tests_flip_detach_ref;
+#[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
 mod tests_getdc;

@@ -24,7 +24,7 @@ const NORMAL: u32 = 0x8;
 const TEST_PROC: u32 = CALLBACK_4;
 const HOOK: u32 = CALLBACK_A;
 
-fn setup(dll: &str) -> (Context, u32) {
+pub(super) fn setup(dll: &str) -> (Context, u32) {
     let mut ctx = context_of(0x20_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);

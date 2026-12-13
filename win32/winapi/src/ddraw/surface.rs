@@ -1937,13 +1937,23 @@ pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD 
 /// DDERR_CANNOTDETACHSURFACE, one attached through another interface DDERR_SURFACENOTATTACHED.
 /// Detached, it loses the reference the attachment held.
 fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> DD {
-    let (s, _) = surf!("DeleteAttachedSurface", this);
+    let (s, iface) = surf!("DeleteAttachedSurface", this);
     let Some((a, _)) = surface_of(attach) else {
         return DD::ERR_CANNOTDETACHSURFACE;
     };
     if attachable_for_flip(&a.borrow()) {
+        // Windows gives the surface after the detached one in the ring an extra reference,
+        // unless that is this surface (a two-surface ring): ddraw1.c test_flip 5771 and
+        // test_surface_attachment 6478 (todo_wine; Wine adds none).
+        let after = complex_next(&a).filter(|n| !Rc::ptr_eq(n, &s));
         let r = detach_from_flip(ctx, &s, &a);
         if r == DD::OK {
+            if let Some(n) = after {
+                let addr = n.borrow().ifaces.at(iface);
+                if addr != 0 {
+                    crate::ddraw::ddraw::surface_addref(addr);
+                }
+            }
             crate::d3dim::bridge::detached(ctx, this, attach);
         }
         return r;
