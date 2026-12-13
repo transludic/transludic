@@ -177,3 +177,62 @@ fn function_mode_site() {
         "{text}"
     );
 }
+
+/// Real-mode code (Fate of Atlantis's image decoders, issue 1597): a `cs:[abs]` store into an
+/// instruction's immediate makes the translation read it from memory through cs; a store into
+/// an opcode byte leaves the instruction as the image has it (logged).
+#[test]
+fn real_mode_patched_immediate() {
+    let mut state = State {
+        module: Module::DOS(crate::DOSModule {
+            is_com: true,
+            psp_segment: 0x813,
+            load_segment: 0x823,
+            stack_segment: 0x823,
+            stack_pointer: 0xfffe,
+            entry_point: 0x100,
+            code_memory: 0x8230..0x18230,
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x8230, 0x10000);
+    let blocks: [(u16, &[u8]); 2] = [
+        // mov byte ptr cs:[010Ch],3; mov byte ptr cs:[010Dh],90h
+        (
+            0x100,
+            &[
+                0x2e, 0xc6, 0x06, 0x0c, 0x01, 0x03, 0x2e, 0xc6, 0x06, 0x0d, 0x01, 0x90,
+            ],
+        ),
+        // shr bl,4; and al,0Fh
+        (0x10a, &[0xc0, 0xeb, 0x04, 0x24, 0x0f]),
+    ];
+    for (ofs, bytes) in blocks {
+        let ip = state.module.local_addr(ofs as u32);
+        state.mem.write_bytes(ip.to_addr(), bytes);
+        let instrs: Vec<Instr> =
+            iced_x86::Decoder::with_ip(16, bytes, ofs as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: ip.with_local(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        state.blocks.insert(
+            ip.to_addr(),
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+    }
+    state.detect_smc();
+    assert_eq!(state.smc_writable16, vec![0x833a..0x833d]);
+    let text = block_text(&state, 0x833a);
+    assert!(
+        text.contains("shr(ctx.cpu.regs.get_bl(), ctx.memory.read::<u8>(segofs(ctx.cpu.regs.get_cs(), 0x10cu16))"),
+        "{text}"
+    );
+    assert!(text.contains("and(ctx.cpu.regs.get_al(), 0xfu8"), "{text}");
+}
