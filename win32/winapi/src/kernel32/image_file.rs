@@ -14,8 +14,9 @@ use std::sync::Mutex;
 /// A loaded image: its Windows full path, base and page-rounded size, and LoadLibrary count.
 struct Image {
     path: String,
+    /// The host file it was read from: another name for the same file finds it.
+    host: std::path::PathBuf,
     base: u32,
-    size: u32,
     refs: u32,
 }
 
@@ -69,11 +70,13 @@ fn candidates(name: &str) -> Vec<String> {
     out
 }
 
-/// A loaded image whose path is `full` (case-insensitively).
+/// A loaded image whose path is `full` (case-insensitively) or that was read from the same host
+/// file.
 fn find_path(images: &[Image], full: &str) -> Option<usize> {
+    let host = super::resolve_path(full);
     images
         .iter()
-        .position(|i| i.path.eq_ignore_ascii_case(full))
+        .position(|i| i.path.eq_ignore_ascii_case(full) || i.host == host)
 }
 
 /// GetModuleHandle of `name`: an image loaded from a file, by its full path or, for a bare
@@ -280,8 +283,8 @@ fn map(ctx: &mut runtime::Context, full: &str, data: &[u8]) -> Result<u32, u32> 
     }
     images().push(Image {
         path: full.to_string(),
+        host: super::resolve_path(full),
         base,
-        size,
         refs: 1,
     });
     log::info!("LoadLibrary({full}): data-only image at {base:#x} ({size:#x} bytes)");
