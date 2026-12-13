@@ -93,3 +93,37 @@ fn cp_symbol_refuses_flags_and_default_chars() {
     // codepage.c 306: flags with a used-default flag are ERROR_INVALID_FLAGS for CP_SYMBOL.
     assert_eq!(wc(&mut ctx, 1, 0, USED), (0, 1004));
 }
+
+/// Wine 12 wcstombs_cpsymbol (dlls/kernelbase/locale.c 2849-2862): a size query (no output
+/// size) is srclen before any character is checked; with a buffer only the characters that fit
+/// are checked, and a source longer than the buffer is ERROR_INSUFFICIENT_BUFFER (issue 1671).
+#[test]
+fn cp_symbol_size_query_checks_no_characters() {
+    let mut ctx = context();
+    ctx.memory.write::<u16>(DST, 0xf041);
+    ctx.memory.write::<u16>(DST + 2, u16::from(b'A')); // no CP_SYMBOL byte
+    let wc = |ctx: &mut runtime::Context, len: i32, out: u32, size: i32| -> (i32, u32) {
+        set_last_error(0xdead_beef);
+        let n = WideCharToMultiByte(
+            ctx,
+            CP_SYMBOL,
+            0,
+            Ptr::new(DST),
+            len,
+            Ptr::new(out),
+            size,
+            Ptr::new(0),
+            Ptr::new(0),
+        );
+        (n, last_error())
+    };
+    assert_eq!(wc(&mut ctx, 2, 0, 0), (2, 0xdead_beef));
+    // One byte of room: the bad character isn't reached, the buffer is too small.
+    ctx.memory.write::<u8>(SRC + 0x100, 0);
+    assert_eq!(wc(&mut ctx, 2, SRC + 0x100, 1), (0, 122)); // ERROR_INSUFFICIENT_BUFFER
+    assert_eq!(ctx.memory.read::<u8>(SRC + 0x100), 0x41);
+    // Room for both: the bad character fails the call after the good one is written.
+    ctx.memory.write::<u8>(SRC + 0x100, 0);
+    assert_eq!(wc(&mut ctx, 2, SRC + 0x100, 2), (0, 1113));
+    assert_eq!(ctx.memory.read::<u8>(SRC + 0x100), 0x41);
+}
