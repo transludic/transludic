@@ -20,7 +20,13 @@ const ts = async (name) => (await transformWithOxc(readFileSync(new URL(`./${nam
 writeFileSync(join(dir, "touchui.mjs"), (await ts("touchui")).replace('"./frames.js"', '"./frames.mjs"').replace('"./config.js"', '"./config.mjs"'));
 writeFileSync(join(dir, "frames.mjs"), await ts("frames"));
 writeFileSync(join(dir, "config.mjs"), "export const HOSTED = false, SHIP_DUKE = false, SHIP_SC = false, SHIP_UT = false;\n");
-const { TouchControls, hasTouch, charKey } = await import(join(dir, "touchui.mjs"));
+const { TouchControls, hasTouch, charKey, touchLayoutFor } = await import(join(dir, "touchui.mjs"));
+// The same module built as a hosted page (HOSTED): layouts of programs not published there drop out.
+const hostedDir = mkdtempSync(join(tmpdir(), "touchui-test-hosted-"));
+writeFileSync(join(hostedDir, "touchui.mjs"), readFileSync(join(dir, "touchui.mjs"), "utf8"));
+writeFileSync(join(hostedDir, "frames.mjs"), readFileSync(join(dir, "frames.mjs"), "utf8"));
+writeFileSync(join(hostedDir, "config.mjs"), "export const HOSTED = true, SHIP_DUKE = false, SHIP_SC = false, SHIP_UT = false;\n");
+const hosted = await import(join(hostedDir, "touchui.mjs"));
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** The controls' press timing alone: act() on an object with only the state it uses. */
@@ -174,6 +180,18 @@ for (const [coarse, points, want] of [[true, 0, false], [true, 5, true], [false,
     }
   });
 }
+
+await test("the Curse of Monkey Island demo: Skip is Escape, Inventory the right button, touch stays a mouse", async () => {
+  const l = touchLayoutFor("comi_prog");
+  assert(l, "a layout on the dev page");
+  const by = Object.fromEntries(l.buttons.map((b) => [b.label, b.action]));
+  assert(by.Skip?.key === "Escape", `Skip: ${JSON.stringify(by.Skip)}`);
+  assert(by.Inventory?.mouse === 2, `Inventory: ${JSON.stringify(by.Inventory)}`);
+  assert(l.buttons.length === 2, `buttons: ${l.buttons.map((b) => b.label)}`);
+  // No stick and no look: a tap clicks, a finger held still holds the left button (the verb coin).
+  assert(l.stick === undefined && l.look === undefined && l.lookStick === undefined, "no stick or look");
+  assert(hosted.touchLayoutFor("comi_prog") === undefined, "not in a hosted build");
+});
 
 if (failed) {
   console.log(`${failed} failed`);
