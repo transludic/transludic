@@ -226,7 +226,7 @@ fn bind_textures(ctx: &mut Context, d: &Device) {
             if color_key.is_none() {
                 crate::faked::faked!(
                     "d3dim",
-                    "COLORKEYENABLE with a color-keyed palettized, luminance or FourCC texture: the keyed texels are drawn (Wine discards them)"
+                    "COLORKEYENABLE with a color-keyed P8 (palettized) texture: the keyed texels are drawn (Wine discards them by palette index)"
                 );
             }
         }
@@ -238,8 +238,8 @@ fn bind_textures(ctx: &mut Context, d: &Device) {
 /// The colour key of an RGB texture format as the shader's low and high RGBA bounds: each
 /// channel's key value, normalized, minus and plus half a step (Wine's slop), so a texel equal
 /// to the key in that format falls inside whatever precision the GPU samples it at. A channel
-/// the format lacks matches anything. None for formats this doesn't cover (palettized,
-/// luminance, FourCC).
+/// the format lacks matches anything. None for a palettized (P8) format, keyed by palette
+/// index in Wine (no luminance or FourCC texture reaches here: format_supported refuses them).
 pub(crate) fn float_color_key(
     pf: &crate::ddraw::types::DDPIXELFORMAT,
     key: crate::ddraw::ddraw::ColorKey,

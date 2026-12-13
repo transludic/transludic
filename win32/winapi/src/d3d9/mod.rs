@@ -850,6 +850,7 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     // Wine: dlls/wined3d/device.c wined3d_device_reset ends a scene in progress.
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_reset
     st.in_scene = false;
+    st.color_key = None;
     let f = |v: f32| v.to_bits();
     let mut r = vec![0u32; 256];
     let set = |r: &mut Vec<u32>, k: usize, v: u32| r[k] = v;
