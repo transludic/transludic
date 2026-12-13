@@ -18,6 +18,12 @@ fn put_a(ctx: &mut runtime::Context, addr: u32, s: &str) {
     }
 }
 
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, u) in s.encode_utf16().chain([0]).enumerate() {
+        ctx.memory.write::<u16>(addr.wrapping_add(2 * i as u32), u);
+    }
+}
+
 #[test]
 fn datafile_of_a_missing_absolute_path_is_file_not_found() {
     in_own_process(
@@ -49,12 +55,93 @@ fn datafile_of_a_missing_absolute_path_is_file_not_found() {
             assert_eq!(m, 0, "{path}");
             assert_eq!(last_error(), ERROR_FILE_NOT_FOUND, "{path}");
 
+            // The same through LoadLibraryExW. fresh_dir made the empty directory current, so
+            // the path can't name a file cargo's own directory has.
+            let missing = path.replace("kernel32.dll", "shell32.dll");
+            put_w(&mut ctx, 0x3000, &missing);
+            set_last_error(0xdead_beef);
+            let m = LoadLibraryExW(&mut ctx, Ptr::new(0x3000), 0, LOAD_LIBRARY_AS_DATAFILE);
+            assert_eq!(m, 0, "{missing}");
+            assert_eq!(last_error(), ERROR_FILE_NOT_FOUND, "{missing}");
+
             // The system directory has no files here (as a Wine prefix's has builtins): a
             // path there still names the builtin, as module.c 434-440 expects.
             assert!(!super::image_file::datafile_missing(
                 "C:\\WINDOWS\\SYSTEM\\kernel32.dll"
             ));
             let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+static GAME_EXE: runtime::ModuleData = runtime::ModuleData {
+    name: "game.exe",
+    path: "C:\\Game\\game.exe",
+    base: 0x40_0000,
+    size: 0x1000,
+    entry: 0,
+    is_dll: false,
+    exports: &[],
+    ordinals: &[],
+    imports: &[],
+    resources: 0..0,
+    blocks: &[],
+    funcs: &[],
+    init: |_, _, _| {},
+};
+
+static GAME_DLL: runtime::ModuleData = runtime::ModuleData {
+    name: "res.dll",
+    path: "C:\\Game\\res.dll",
+    base: 0x10_0000,
+    size: 0x1000,
+    entry: 0,
+    is_dll: true,
+    exports: &[],
+    ordinals: &[],
+    imports: &[],
+    resources: 0..0,
+    blocks: &[],
+    funcs: &[],
+    init: |_, _, _| {},
+};
+
+/// Windows looks a data-file name up as a loaded module first (LdrGetDllHandleEx by its full
+/// name): the program's own exe (GetModuleFileName(NULL), the common way to read one's own
+/// resources) and its translated DLLs have no host files here but are there. Trailing spaces
+/// are trimmed first (kernelbase/loader.c LoadLibraryExW). Builtins in System32/SysWOW64 load
+/// as they do from C:\WINDOWS\SYSTEM.
+#[test]
+fn datafile_of_a_loaded_module_or_system_path_is_not_missing() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::datafile_of_a_loaded_module_or_system_path_is_not_missing"
+        ),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            crate::program::set_modules_for_tests(&[&GAME_EXE, &GAME_DLL]);
+
+            // The game's own exe, by the path GetModuleFileName gives it.
+            let n = GetModuleFileNameA(&mut ctx, 0, Ptr::new(0x2000), 260);
+            assert!(n > 0);
+            let exe = ctx.memory.read_str(0x2000);
+            assert!(!super::image_file::datafile_missing(&exe), "{exe}");
+            assert!(!super::image_file::datafile_missing("c:\\game\\GAME.EXE"));
+            assert!(!super::image_file::datafile_missing("C:\\Game\\res.dll"));
+            assert!(!super::image_file::datafile_missing("C:\\Game\\res.dll   "));
+            assert!(super::image_file::datafile_missing("C:\\Game\\other.dll"));
+
+            for sys in [
+                "C:\\Windows\\System32\\shell32.dll",
+                "c:\\windows\\syswow64\\shell32.dll",
+                "C:\\WINDOWS\\SYSTEM\\shell32.dll",
+                "C:\\WINDOWS\\shell32.dll",
+            ] {
+                assert!(!super::image_file::datafile_missing(sys), "{sys}");
+            }
         },
     );
 }

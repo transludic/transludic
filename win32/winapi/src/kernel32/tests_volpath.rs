@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::Ptr;
-use crate::test_util::context;
+use crate::test_util::{context, in_own_process};
 
 const NO_ERROR: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -62,8 +62,16 @@ fn vpn_a(
 }
 
 /// volume.c 776-938: the test_paths table (file name, expected path, length, error).
+/// Run alone: the tables read the process's current directory and drives.
 #[test]
 fn volume_path_name_a_table() {
+    in_own_process(
+        concat!(module_path!(), "::volume_path_name_a_table"),
+        volume_path_name_a_table_body,
+    );
+}
+
+fn volume_path_name_a_table_body() {
     let mut ctx = context();
     let cases: &[(Option<&str>, Option<&str>, u32, u32)] = &[
         (None, None, 0, ERROR_INVALID_PARAMETER),
@@ -166,8 +174,19 @@ fn volume_path_name_a_table() {
 
 /// volume.c 962-1003: relative names, "\??\" names, "C:.", "C::" and "C:ABC:DEF:\..." all give
 /// the current directory's volume ("\??\" ones its first three characters).
+/// Run alone: the tables read the process's current directory and drives.
 #[test]
 fn volume_path_name_a_relative_and_global_prefix() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::volume_path_name_a_relative_and_global_prefix"
+        ),
+        volume_path_name_a_relative_and_global_prefix_body,
+    );
+}
+
+fn volume_path_name_a_relative_and_global_prefix_body() {
     let mut ctx = context();
     let n = GetCurrentDirectoryA(&mut ctx, 260, Ptr::new(0x4000));
     assert!(n > 0);
@@ -211,8 +230,16 @@ fn volume_path_name_a_relative_and_global_prefix() {
 }
 
 /// volume.c 1006-1040: the W form with 1..4 WCHARs of room for "C:\".
+/// Run alone: the tables read the process's current directory and drives.
 #[test]
 fn volume_path_name_w_lengths() {
+    in_own_process(
+        concat!(module_path!(), "::volume_path_name_w_lengths"),
+        volume_path_name_w_lengths_body,
+    );
+}
+
+fn volume_path_name_w_lengths_body() {
     let mut ctx = context();
     put_w(&mut ctx, NAME, "C:\\");
     for len in 1..=4u32 {
