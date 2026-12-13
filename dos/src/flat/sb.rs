@@ -14,6 +14,9 @@ use super::todo_once;
 /// IRQ and DMA channels, as in the BLASTER variable and the program's setup.
 pub const IRQ: u8 = 5;
 const LEAD_MS: u32 = 60;
+/// Below this much queued the host is about to run dry (music alone while a block's interrupt
+/// waits).
+const DRY_MS: u32 = 10;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DmaChannel {
@@ -202,6 +205,11 @@ pub struct SoundBlaster {
     /// THESEUS_WAV=<path>: everything sent to the host, also to a WAV file (native only).
     #[cfg(not(target_family = "wasm"))]
     wav: Option<WavDump>,
+    /// Why the last pump sent no digital block (logged when it changes), and the last DSP
+    /// command: to see where playback stands.
+    gate: &'static str,
+    last_cmd: u8,
+    irq_wait: u32,
 }
 
 impl SoundBlaster {
@@ -232,6 +240,27 @@ impl SoundBlaster {
             speaker_phase: 0.0,
             #[cfg(not(target_family = "wasm"))]
             wav: None,
+            gate: "",
+            last_cmd: 0,
+            irq_wait: 0,
+        }
+    }
+
+    /// The frames last sent to the host (tests).
+    #[cfg(test)]
+    pub fn last_sent(&self) -> &[(i16, i16)] {
+        &self.frames
+    }
+
+    /// Note why pump stands where it does, logged when that changes.
+    fn set_gate(&mut self, gate: &'static str) {
+        if self.gate != gate {
+            log::info!(
+                "sb: pump {gate} (last DSP command {:02x}h, transfer {:?})",
+                self.last_cmd,
+                self.transfer
+            );
+            self.gate = gate;
         }
     }
 
@@ -321,6 +350,7 @@ impl SoundBlaster {
             return;
         }
         let a = std::mem::take(&mut self.cmd);
+        self.last_cmd = c;
         let len16 = |lo: u8, hi: u8| (lo as u32 | (hi as u32) << 8) + 1;
         match c {
             0x10 => {} // direct DAC
@@ -459,27 +489,62 @@ impl SoundBlaster {
         }
     }
 
+    /// The music (and the speaker) alone, in 10 ms blocks, up to LEAD_MS queued; with
+    /// `dry_only`, only while the host has less than DRY_MS left.
+    fn music_alone(&mut self, ticks: u64, dry_only: bool) {
+        if !self.fm.active && self.speaker.is_none() {
+            return;
+        }
+        let rate = self.stream.as_ref().map_or(22050, |s| s.1);
+        let dry = rate * 4 * DRY_MS / 1000;
+        while self.stream_wants(rate)
+            && (!dry_only
+                || self
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| s.0.queued_bytes() < dry))
+        {
+            self.frames.clear();
+            self.frames.resize(rate as usize / 100, (0, 0));
+            self.send(rate, ticks);
+        }
+    }
+
     /// Feed the host. `ticks`: the program's time (PIT ticks delivered), for the FM music.
     pub fn pump(&mut self, memory: &Memory, ticks: u64) {
         let Some((fmt, block_len, auto)) = self.transfer else {
-            // No digital audio running: the music (and the speaker) alone, in 10 ms blocks.
-            if self.fm.active || self.speaker.is_some() {
-                let rate = self.stream.as_ref().map_or(22050, |s| s.1);
-                while self.stream_wants(rate) {
-                    self.frames.clear();
-                    self.frames.resize(rate as usize / 100, (0, 0));
-                    self.send(rate, ticks);
-                }
-            }
+            self.set_gate("idle");
+            self.music_alone(ticks, false);
             return;
         };
-        if self.paused || self.irq_pending() {
+        // While no digital block can go out, the music (and the speaker) still play: on the
+        // card the FM chip reaches the mixer on its own path, whatever the DSP does (issue
+        // 1662: a driver that pauses the DSP after a sample, or stops its DMA, and leaves the
+        // transfer there).
+        if self.paused {
+            self.set_gate("paused");
+            self.music_alone(ticks, false);
             return;
         }
+        if self.irq_pending() {
+            self.irq_wait = self.irq_wait.saturating_add(1);
+            if self.irq_wait > 5000 {
+                self.set_gate("waits for an interrupt acknowledge");
+            }
+            // Between blocks this is the normal state (the handler refills the buffer, then
+            // the next block goes out): music alone only once the host has run dry, so a
+            // late acknowledge doesn't put gaps into the digital stream.
+            self.music_alone(ticks, true);
+            return;
+        }
+        self.irq_wait = 0;
         let c = if fmt.bits16 { 5 } else { 1 };
         if self.dma.ch[c].masked {
+            self.set_gate("dma masked");
+            self.music_alone(ticks, false);
             return;
         }
+        self.set_gate("playing");
         let rate = self.rate.clamp(4000, 48000);
         if !self.stream_wants(rate) {
             return;
