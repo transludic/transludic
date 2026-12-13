@@ -28,6 +28,8 @@ mod tests_outs;
 #[cfg(test)]
 mod tests_outs16;
 #[cfg(test)]
+mod tests_realmode;
+#[cfg(test)]
 mod tests_tcdos;
 #[cfg(test)]
 mod tests_wordframe;
