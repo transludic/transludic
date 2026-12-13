@@ -88,8 +88,8 @@ static DEBUG_INFOS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
 #[win32_derive::dllexport]
 pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     let cs = lpCriticalSection;
-    for i in 0..6u32 {
-        ctx.memory.write::<u32>(cs.wrapping_add(4 * i), 0);
+    for off in [0u32, 4, 8, 12, 16, 20] {
+        ctx.memory.write::<u32>(cs.wrapping_add(off), 0);
     }
     ctx.memory.write::<u32>(cs, NO_DEBUG_INFO_MARKER);
     ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount -1: free
