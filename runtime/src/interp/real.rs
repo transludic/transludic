@@ -25,6 +25,18 @@ pub trait RealHost {
     /// `int n` (also `int3`, `into`): true if the host serviced it (registers, flags and
     /// segment registers updated in `ctx`); false runs the handler in the IVT.
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool;
+    /// Code reached at `cs:ip` (by a far call or jump, a chained vector) that is the host's own,
+    /// not bytes to run: Some(Ok(cs:ip)) once the host has done its work there and returned
+    /// (registers, flags and stack updated in `ctx`), Some(Err) for an address it can't run.
+    /// None runs the bytes there.
+    fn host_code(
+        &mut self,
+        _ctx: &mut Context,
+        _cs: u16,
+        _ip: u16,
+    ) -> Option<Result<(u16, u16), String>> {
+        None
+    }
 }
 
 /// The interrupt flag (EFLAGS bit 9; Flags has no name for it).
@@ -66,6 +78,12 @@ fn run(
         }
         n += 1;
         let cs = ctx.cpu.regs.cs;
+        if let Some(r) = host.host_code(ctx, cs, ip) {
+            let (cs, at) = r?;
+            ctx.cpu.regs.cs = cs;
+            ip = at;
+            continue;
+        }
         let bytes = ctx.memory.read::<[u8; 15]>(segofs(cs, ip));
         let mut d = Decoder::with_ip(16, &bytes, ip as u64, DecoderOptions::NONE);
         let i = d.decode();
@@ -136,7 +154,7 @@ fn far_ptr(ctx: &Context, i: &Instruction, size: u32) -> (u16, u32) {
     } else {
         ctx.memory.read::<u16>(a) as u32
     };
-    (ctx.memory.read::<u16>(a + size), ofs)
+    (ctx.memory.read::<u16>(a.wrapping_add(size)), ofs)
 }
 
 /// Whether a loop counts with CX (no address-size prefix in 16-bit code) rather than ECX.

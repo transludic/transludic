@@ -31,7 +31,11 @@ const LIN: u32 = 0x11000;
 const AT: u32 = 0x2000;
 
 fn setup() -> Context {
-    let mut c = ctx();
+    setup_with(&[])
+}
+
+fn setup_with(blocks: &'static [(u32, ContFn)]) -> Context {
+    let mut c = ctx_with(blocks);
     runtime::dos::set_hooks(runtime::dos::Hooks {
         int: crate::flat::interrupt,
         port_in: crate::flat::hw::port_in,
@@ -222,8 +226,9 @@ fn pm_irq1(ctx: &mut Context) -> Cont {
 
 const PM_IRQ1: u32 = 0x40_0300;
 
-static PM_IRQ_BLOCKS: [(u32, ContFn); 2] = [
+static PM_IRQ_BLOCKS: [(u32, ContFn); 3] = [
     (PM_IRQ1, pm_irq1),
+    (PM_CB, pm_cb),
     (RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
@@ -294,5 +299,73 @@ fn irq_during_real_mode_code_pm_handler() {
         assert_eq!(c.memory.read::<u32>(AT + 0x10) & 0xffff, 0, "ebx as it was");
         assert!(!c.cpu.real_mode);
         assert!(!state().in_irq);
+    });
+}
+
+/// 1100:00C0 a handler chaining to the vector it found, the BIOS's int 21h stub: mov ah,30h;
+/// pushf; call far F000:FE21h; mov cx,ax; retf.
+const CHAIN_PROC: &[u8] = &[
+    0xb4, 0x30, 0x9c, 0x9a, 0x21, 0xfe, 0x00, 0xf0, 0x89, 0xc1, 0xcb,
+];
+
+/// Real-mode code chaining to a vector that is still the BIOS's (the stub at F000:FE00h+n, an
+/// iret) gets the service, as the BIOS handler there would give it (RBIL INT 21/AH=30h), and
+/// returns to the code after the call: it ran only the iret before (the review of 1522).
+#[test]
+fn real_mode_chain_to_bios_stub_runs_the_service() {
+    run(|| {
+        let mut c = setup();
+        c.memory.bytes[LIN as usize + 0xc0..LIN as usize + 0xc0 + CHAIN_PROC.len()]
+            .copy_from_slice(CHAIN_PROC);
+        rm_call(&mut c, 0x0301, 0, (SEG, 0xc0), 0);
+        assert!(!cf(&c));
+        assert_eq!(
+            c.memory.read::<u32>(AT + 0x18) & 0xffff,
+            0x1406,
+            "ecx: int 21h 30h's DOS 6.20, through the stub"
+        );
+    });
+}
+
+/// The callback's protected-mode procedure (DPMI 0.9 0303h): ES:EDI the call structure, DS:ESI
+/// the real-mode stack; it simulates the far return (pops CS:IP into the structure), sets
+/// EAX = 4242h there, and irets.
+fn pm_cb(ctx: &mut Context) -> Cont {
+    let (stack, at) = (ctx.cpu.regs.esi, ctx.cpu.regs.edi);
+    let ip = ctx.memory.read::<u16>(stack);
+    let cs = ctx.memory.read::<u16>(stack + 2);
+    ctx.memory.write::<u16>(at + 0x2a, ip);
+    ctx.memory.write::<u16>(at + 0x2c, cs);
+    let sp = ctx.memory.read::<u16>(at + 0x2e);
+    ctx.memory.write::<u16>(at + 0x2e, sp + 4);
+    ctx.memory.write::<u32>(at + 0x1c, 0x4242);
+    ctx.pop32();
+    ctx.pop32();
+    ctx.pop32();
+    Cont(Context::return_from_x86, 0)
+}
+
+const PM_CB: u32 = 0x40_0400;
+
+/// 1100:00D0: call far F000:FF00h (callback 0's address); retf.
+const CB_PROC: &[u8] = &[0x9a, 0x00, 0xff, 0x00, 0xf0, 0xcb];
+
+/// Real-mode code far-calling a 0303h callback's address runs the callback's procedure (DPMI
+/// 0.9 0303h) and goes on where it said; an unallocated callback address fails the call (CF)
+/// instead of running the zero bytes there.
+#[test]
+fn real_mode_far_call_to_callback() {
+    run(|| {
+        let mut c = setup_with(&PM_IRQ_BLOCKS);
+        c.memory.bytes[LIN as usize + 0xd0..LIN as usize + 0xd0 + CB_PROC.len()]
+            .copy_from_slice(CB_PROC);
+        state().callbacks[0] = Some((crate::flat::SEL_CODE, PM_CB, SEL_DATA, 0x2100));
+        c.cpu.regs.esp = 0x8000; // the program's protected-mode stack
+        rm_call(&mut c, 0x0301, 0, (SEG, 0xd0), 0);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.read::<u32>(AT + 0x1c), 0x4242, "the callback ran");
+        state().callbacks[0] = None;
+        rm_call(&mut c, 0x0301, 0, (SEG, 0xd0), 0);
+        assert!(cf(&c), "an unallocated callback: the call fails");
     });
 }
