@@ -83,12 +83,14 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
     let name = b"THESEUS";
+    // The size the name needs with its NUL (a constant: no arithmetic on guest values).
+    let needed = b"THESEUS\0".len() as u32;
     let Some(size) = nSize.read(&ctx.memory) else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    if (size as usize) < name.len() + 1 {
-        nSize.write(&mut ctx.memory, name.len() as u32 + 1);
+    if size < needed {
+        nSize.write(&mut ctx.memory, needed);
         set_last_error(ERROR_BUFFER_OVERFLOW);
         return false;
     }
