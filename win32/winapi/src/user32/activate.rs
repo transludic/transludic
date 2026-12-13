@@ -9,6 +9,7 @@
 // provenance: wine-informed dlls/win32u/input.c set_active_window, NtUserSetActiveWindow, set_foreground_window (LGPL-2.1-or-later)
 // provenance: wine-informed dlls/win32u/window.c activate_other_window, can_activate_window (LGPL-2.1-or-later)
 // provenance: wine-informed server/queue.c set_foreground_window, set_active_window handlers (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/win32u/message.c handle_internal_message WM_WINE_SETACTIVEWINDOW (LGPL-2.1-or-later)
 
 use runtime::Context;
 
@@ -453,4 +454,174 @@ pub(crate) fn forget(hwnd: u32) {
 /// GetActiveWindow's HWND for the calling thread.
 pub(crate) fn get_active(ctx: &Context) -> HWND {
     HWND::from_raw(active_window(ctx.thread_id))
+}
+
+/// The thread of the application the host's focus loss gives the foreground to (another
+/// process's: no window or thread of the program has it). WM_ACTIVATEAPP(FALSE)'s lParam.
+pub(crate) const OTHER_APP_THREAD: u32 = 0x7fff_0626;
+
+/// The internal message a host focus change waits as in the main thread's queue (a value no
+/// program posts: Wine's internal messages are 0x80000000 and up too). message.rs's
+/// deliver_host_focus takes it before any posted message; wParam: 1 activate, 0 deactivate.
+pub(crate) const WM_HOST_FOCUS: u32 = 0x8000_1626;
+
+/// After the host's focus loss: the window that was active then, to activate on its return
+/// (0: none was). None: the program has the foreground.
+static HOST_LOST: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+fn host_lost() -> std::sync::MutexGuard<'static, Option<u32>> {
+    HOST_LOST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+thread_local! {
+    /// Counts the host focus changes applied: a change whose sends a newer one came inside (a
+    /// handler pumping messages) sees it moved, and skips its own remaining steps.
+    static HOST_FOCUS_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of host focus changes applied so far (see HOST_FOCUS_GEN).
+fn host_focus_generation() -> u64 {
+    HOST_FOCUS_GEN.with(std::cell::Cell::get)
+}
+
+fn next_host_focus_generation() -> u64 {
+    HOST_FOCUS_GEN.with(|g| {
+        let n = g.get().wrapping_add(1);
+        g.set(n);
+        n
+    })
+}
+
+/// The host's focus changed (host::Message::Deactivate / Activate, issue 1626), delivered on the
+/// main thread inside PeekMessage/GetMessage, as Windows delivers the other thread's sent
+/// messages there. A loss is another application taking the foreground; a return, the user
+/// switching back. A second loss, or a return without a loss before it, changes nothing.
+///
+/// Re-entrant, as Windows delivers sent messages inside a window procedure's own
+/// PeekMessage/GetMessage: the change is recorded before its messages are sent, so a change
+/// heard inside them (a WM_ACTIVATEAPP(FALSE) handler's pause loop waiting for the return; a
+/// surface restore pumping messages) is delivered there, nested (issue 1637). The outer change
+/// then goes on as Wine's set_active_window does (it leaves the focus alone once its window is
+/// no longer the active one, and sends the rest); only this file's own steps after it (the
+/// legacy host window's sends, the minimized window's restore) are skipped once superseded.
+pub(crate) fn host_focus(ctx: &mut Context, active: bool) {
+    let lost = *host_lost();
+    match (active, lost) {
+        (false, None) => {
+            let was = active_window(ctx.thread_id);
+            *host_lost() = Some(was);
+            let generation = next_host_focus_generation();
+            lose_foreground(ctx, was, generation);
+        }
+        (true, Some(was)) => {
+            *host_lost() = None;
+            let generation = next_host_focus_generation();
+            regain_foreground(ctx, was, generation);
+        }
+        (false, Some(_)) => log::debug!("host focus lost again: already inactive"),
+        (true, None) => log::debug!("host focus gained without a loss before it: already active"),
+    }
+}
+
+/// Whether a host focus change came after the one numbered `generation` (it superseded it).
+fn superseded(generation: u64) -> bool {
+    host_focus_generation() != generation
+}
+
+/// Another application takes the foreground. Wine: its SetForegroundWindow (win32u input.c
+/// set_foreground_window) sends this thread WM_WINE_SETACTIVEWINDOW(0, its thread), whose
+/// handler (win32u message.c) runs set_active_window(0, focus, that thread): the active window
+/// gets WM_NCACTIVATE(FALSE) and WM_ACTIVATE(WA_INACTIVE), each top-level window
+/// WM_ACTIVATEAPP(FALSE, that thread), the focus window WM_KILLFOCUS (msg.c
+/// SetForegroundWindowSeq, which passes on Windows). The legacy host window (no table window,
+/// no recorded activation) gets the same from its class procedure. `was`: the window that was
+/// active. A return heard inside these sends supersedes the loss: nothing more of it is sent.
+fn lose_foreground(ctx: &mut Context, was: u32, generation: u64) {
+    crate::faked::faked!(
+        kind: "differs",
+        "user32",
+        "host focus loss: GetForegroundWindow is NULL while another application has the foreground (Windows: that application's window)"
+    );
+    let thread = ctx.thread_id;
+    state().windows.borrow_mut().foreground = Some(OTHER_APP_THREAD);
+    if recorded_active(thread).is_some_and(|w| w != 0) {
+        set_active_window(ctx, 0, false, true, OTHER_APP_THREAD, false);
+        return;
+    }
+    // Nothing recorded active: the legacy host window (active and focused since it was shown).
+    state().windows.borrow_mut().active.insert(thread, 0);
+    if was != 0 && is_window(was) {
+        let sends = [
+            (WM_NCACTIVATE, 0, 0),
+            (WM_ACTIVATE, WA_INACTIVE, 0),
+            (WM_ACTIVATEAPP, 0, OTHER_APP_THREAD),
+        ];
+        for (msg, wparam, lparam) in sends {
+            if superseded(generation) {
+                return;
+            }
+            send_to_window(ctx, was, msg, wparam, lparam);
+        }
+    }
+    if !superseded(generation) && focus_window() != 0 {
+        set_focus_window_ex(ctx, 0, true);
+    }
+}
+
+/// The user switches back to the program (Windows: the shell's SetForegroundWindow of its
+/// window, which this thread hears as WM_WINE_SETACTIVEWINDOW(window): set_active_window with
+/// the focus): WM_QUERYNEWPALETTE, WM_ACTIVATEAPP(TRUE) to each top-level window,
+/// WM_NCACTIVATE(TRUE), WM_ACTIVATE(WA_ACTIVE), WM_SETFOCUS (msg.c WmSWP_ShowOverlappedSeq).
+/// `was`: the window active at the loss; if it is gone, the host window. A minimized window is
+/// restored afterwards, as the taskbar click that brings it back does. A loss heard inside these
+/// sends supersedes the return: nothing more of it is sent.
+fn regain_foreground(ctx: &mut Context, was: u32, generation: u64) {
+    let to = if was != 0 && is_window(was) {
+        was
+    } else {
+        host_window()
+    };
+    if to == 0 || !is_window(to) {
+        state().windows.borrow_mut().foreground = None;
+        return;
+    }
+    if is_table_window(to) {
+        set_foreground_window(ctx, to, false, false);
+    } else {
+        // The legacy host window: back to having no recorded activation (it is the active and
+        // foreground window then).
+        let thread = ctx.thread_id;
+        {
+            let mut ws = state().windows.borrow_mut();
+            ws.active.remove(&thread);
+            ws.foreground = None;
+        }
+        let sends = [
+            (WM_QUERYNEWPALETTE, 0, 0),
+            (WM_ACTIVATEAPP, 1, 0),
+            (WM_NCACTIVATE, 1, 0),
+            (WM_ACTIVATE, WA_ACTIVE, 0),
+        ];
+        for (msg, wparam, lparam) in sends {
+            if superseded(generation) {
+                return;
+            }
+            send_to_window(ctx, to, msg, wparam, lparam);
+        }
+        if !superseded(generation) && focus_window() == 0 {
+            set_focus_window_ex(ctx, to, true);
+        }
+    }
+    if superseded(generation) {
+        return;
+    }
+    if style_vis(to).is_some_and(|(s, _)| s & WS_MINIMIZE != 0) {
+        crate::faked::faked!(
+            "user32",
+            "host focus return: a minimized window is restored (Windows: the user's taskbar click restores it)"
+        );
+        super::ShowWindow(ctx, HWND::from_raw(to), 9); // SW_RESTORE
+    }
 }
