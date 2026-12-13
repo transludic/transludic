@@ -2,6 +2,9 @@
 //! GetStatus still reads PLAYING right after Play however short it is, and its end notification
 //! comes once it reads stopped.
 //!
+//! The ending is timed against `test_clock`, held still and stepped by each test: a loaded machine
+//! taking more than PLAY_LAG_MS between two calls can't end it under them (issue 1656).
+//!
 //! Adapted from Wine's dlls/dsound/tests/dsound.c test_notify and test_notifications_noloop
 //! (LGPL, attribution only: test expectations, Windows' values).
 
@@ -15,6 +18,24 @@ const THIS: u32 = 0x7400_0001;
 const STATUS: u32 = 0x3000;
 const DSBSTATUS_PLAYING: u32 = 1;
 const WAIT_TIMEOUT: u32 = 0x102;
+/// Where each test holds `test_clock` until it steps it.
+const T0: u32 = 5_000;
+
+/// When the one-shot being heard to its end stops (`Ending::at`), checked to be within
+/// PLAY_LAG_MS of T0, when the mixer read it.
+fn ending_at() -> u32 {
+    let at = lock().buffers[&THIS]
+        .ending
+        .as_ref()
+        .expect("being heard to its end")
+        .at;
+    let lag = at.wrapping_sub(T0);
+    assert!(
+        (1..=PLAY_LAG_MS as u32).contains(&lag),
+        "heard to its end {lag} ms after the mixer read it"
+    );
+    at
+}
 
 fn status(ctx: &mut Context) -> u32 {
     assert_eq!(IDirectSoundBuffer::GetStatus(ctx, THIS, STATUS), DS_OK);
@@ -25,6 +46,7 @@ fn status(ctx: &mut Context) -> u32 {
 fn short_one_shot(ctx: &mut Context) -> u32 {
     init_state(0x40_0000, 0..0);
     init();
+    test_clock::set(T0);
     let h = CreateEventA(ctx, Ptr::new(0), false, false, Ptr::new(0));
     let mut b = buffer(440, 1, 16);
     b.caps_flags = DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY;
@@ -63,7 +85,8 @@ fn short_one_shot_playing_until_stop() {
 }
 
 /// Left alone, it stops once heard to its end (at most PLAY_LAG_MS after the mixer read it), and
-/// its DSBPN_OFFSETSTOP event comes then, not before.
+/// its DSBPN_OFFSETSTOP event comes then, not before: a millisecond short of it, it still reads
+/// PLAYING with the event unsignalled.
 #[test]
 fn short_one_shot_stops_once_heard() {
     in_own_process(
@@ -73,6 +96,19 @@ fn short_one_shot_stops_once_heard() {
             let h = crate::HANDLE::from_raw(short_one_shot(&mut ctx));
             assert_eq!(IDirectSoundBuffer::Play(&mut ctx, THIS, 0, 0, 0), DS_OK);
             assert_eq!(status(&mut ctx), DSBSTATUS_PLAYING);
+            let at = ending_at();
+            test_clock::set(at - 1);
+            assert_eq!(
+                status(&mut ctx),
+                DSBSTATUS_PLAYING,
+                "not yet heard to its end"
+            );
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, h, 0),
+                WAIT_TIMEOUT,
+                "not before"
+            );
+            test_clock::set(at);
             assert_eq!(
                 WaitForSingleObject(&mut ctx, h, 1000),
                 0,
@@ -186,6 +222,7 @@ fn near_end_notify_waits_for_the_stop() {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             init();
+            test_clock::set(T0);
             let h = CreateEventA(&mut ctx, Ptr::new(0), false, false, Ptr::new(0));
             let mut b = near_end_one_shot();
             b.notifies = vec![(796, h.to_raw())];
@@ -198,6 +235,15 @@ fn near_end_notify_waits_for_the_stop() {
                 assert!(state.buffers[&THIS].ending.is_some(), "read to its end");
             }
             assert_eq!(status(&mut ctx), DSBSTATUS_PLAYING);
+            let at = ending_at();
+            test_clock::set(at - 1);
+            assert_eq!(status(&mut ctx), DSBSTATUS_PLAYING);
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, h, 0),
+                WAIT_TIMEOUT,
+                "held to its stop"
+            );
+            test_clock::set(at);
             assert_eq!(WaitForSingleObject(&mut ctx, h, 1000), 0, "its notify");
             assert_eq!(status(&mut ctx), 0, "dsound.c:1786");
         },
