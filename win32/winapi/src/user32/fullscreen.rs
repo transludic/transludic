@@ -16,6 +16,7 @@ pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 const SWP_NOCLIENTSIZE: u32 = 0x0800;
 const SWP_NOCLIENTMOVE: u32 = 0x1000;
 const SWP_STATECHANGED: u32 = 0x8000;
@@ -115,6 +116,7 @@ fn window_pos_with_messages(
     let Some(old) = window_rect(hwnd) else {
         return false;
     };
+    let old_client = client_rect(hwnd).unwrap_or(old);
     let saved_esp = ctx.cpu.regs.esp;
     let wp = (saved_esp.wrapping_sub(0x40)) & !0xf;
     ctx.cpu.regs.esp = wp;
@@ -153,12 +155,22 @@ fn window_pos_with_messages(
     super::SetWindowPos(ctx, HWND::from_raw(hwnd), after, px, py, pw, ph, inner);
     COVERING_MODE.set(false);
     let now = window_rect(hwnd).unwrap_or(old);
-    let mut changed = nflags;
-    if (now.left, now.top) == (old.left, old.top) {
-        changed |= SWP_NOCLIENTMOVE;
-    }
-    if rect_size(now) == rect_size(old) {
-        changed |= SWP_NOCLIENTSIZE;
+    let client = client_rect(hwnd).unwrap_or(now);
+    // Wine: dlls/win32u/window.c calc_ncsize: SWP_NOCLIENTMOVE/NOCLIENTSIZE unless the client
+    // rect's origin/size changed; with neither a size nor SWP_FRAMECHANGED only a move's client
+    // origin is compared (the client size stays). Issue 1645: the window rect was compared, so
+    // a frame change (same window rect, new client rect) sent no WM_SIZE/WM_MOVE.
+    let mut changed = nflags | SWP_NOCLIENTMOVE | SWP_NOCLIENTSIZE;
+    let moved = (client.left, client.top) != (old_client.left, old_client.top);
+    if nflags & (SWP_FRAMECHANGED | SWP_NOSIZE) != SWP_NOSIZE {
+        if moved {
+            changed &= !SWP_NOCLIENTMOVE;
+        }
+        if rect_size(client) != rect_size(old_client) {
+            changed &= !SWP_NOCLIENTSIZE;
+        }
+    } else if nflags & SWP_NOMOVE == 0 && moved {
+        changed &= !SWP_NOCLIENTMOVE;
     }
     write(
         ctx,
@@ -209,6 +221,12 @@ pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
             super::wnd::send_to_window(ctx, hwnd, WM_SIZE, wp, (h & 0xffff) << 16 | (w & 0xffff));
         }
     }
+}
+
+/// A window's client rect in its parent's coordinates (None: not a table window; the legacy
+/// host window's is its window rect).
+fn client_rect(hwnd: u32) -> Option<RECT> {
+    super::wnd::client_rect_in_parent(hwnd)
 }
 
 /// A rectangle's width and height (wrapping, as Win32's LONG arithmetic on a bad rectangle).
