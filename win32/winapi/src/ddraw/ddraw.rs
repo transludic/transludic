@@ -536,8 +536,10 @@ pub fn create_surface_chain(
         return Err(DD::CLASS_E_NOAGGREGATION);
     }
     // Wine: dlls/ddraw/surface.c ddraw_surface_create: ddraw_update_lost_surfaces before the
-    // new surface joins the list (the surfaces made before a mode change are lost).
-    crate::ddraw::surface::update_lost_surfaces();
+    // new surface joins the list (this object's surfaces made before its mode change are lost).
+    if let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) {
+        crate::ddraw::surface::update_lost_surfaces(generation);
+    }
     let Some((coop, mode, create_mode)) = state()
         .get_ddraw(this)
         .map(|dd| (dd.cooperative_level, dd.display_mode(), dd.create_mode))

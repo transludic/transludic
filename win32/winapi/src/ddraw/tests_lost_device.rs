@@ -240,3 +240,57 @@ fn flip_asks_the_surfaces_own_object_and_new_surfaces_are_zero() {
         },
     );
 }
+
+/// ddraw7.c test_lost_device 10867-10877 with a second, later object alive (the older one is
+/// exclusive and no longer the current one): re-entering exclusive mode loses the older object's
+/// surfaces only, and Restore of its primary accounts for its own mode change (Wine:
+/// ddraw_update_lost_surfaces(surface->ddraw)), so Flip works again. The newer object's surface
+/// is not lost.
+#[test]
+fn older_exclusive_objects_restore_clears_its_own_change() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::older_exclusive_objects_restore_clears_its_own_change"
+        ),
+        || {
+            let (mut ctx, dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd2 = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd2, w, NORMAL),
+                DD::OK
+            );
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory
+                .write::<[u32; 3]>(DESC + 4, [0x1 | 0x2 | 0x4, 4, 4]);
+            ctx.memory.write::<u32>(DESC + 104, 0x40); // OFFSCREENPLAIN (video memory)
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd2, DESC, OUT, 0), DD::OK);
+            let other = ctx.memory.read::<u32>(OUT);
+
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, NORMAL | 0x1),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, other), DD::OK);
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(IDirectDrawSurface::Restore(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, other), DD::OK);
+        },
+    );
+}

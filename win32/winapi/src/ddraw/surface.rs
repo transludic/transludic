@@ -81,21 +81,23 @@ fn can_be_lost(s: &Surface) -> bool {
     !caps_has(s, DDSCAPS::SYSTEMMEMORY) || caps_has(s, DDSCAPS::PRIMARYSURFACE | DDSCAPS::ZBUFFER)
 }
 
-/// After a display mode change (DirectDraw::mode_changed), every surface that can be lost is
-/// lost; the change is then accounted for. Wine: dlls/ddraw/ddraw.c ddraw_update_lost_surfaces
-/// (called by surface creation and Restore).
-pub fn update_lost_surfaces() {
+/// After a display mode change (DirectDraw::mode_changed of the object `generation` names),
+/// every surface of that object that can be lost is lost; the change is then accounted for.
+/// Another object's flag and surfaces are left alone. Wine: dlls/ddraw/ddraw.c
+/// ddraw_update_lost_surfaces(ddraw) (its own surface_list; called by surface creation and
+/// Restore with the surface's object).
+pub fn update_lost_surfaces(generation: u64) {
     let changed = state()
-        .ddraw
-        .borrow_mut()
-        .as_mut()
-        .is_some_and(|dd| std::mem::take(&mut dd.mode_changed));
+        .ddraw_of_generation(generation)
+        .is_some_and(|mut dd| std::mem::take(&mut dd.mode_changed));
     if !changed {
         return;
     }
     for s in state().surf.borrow().values() {
         if let Ok(mut s) = s.try_borrow_mut() {
-            s.is_lost = can_be_lost(&s);
+            if s.ddraw_generation == generation {
+                s.is_lost = can_be_lost(&s);
+            }
         }
     }
 }
@@ -148,10 +150,12 @@ pub fn restore(this: u32) -> DD {
             return DD::OK;
         }
     }
-    update_lost_surfaces();
+    // Wine: ddraw_surface7_Restore -> ddraw_update_lost_surfaces(surface->ddraw): the surface's
+    // own object.
+    let generation = s.borrow().ddraw_generation;
+    update_lost_surfaces(generation);
     // Wine: ddraw_surface7_Restore: DDERR_WRONGMODE while the device is lost (the exclusive
     // window deactivated; ddraw7.c test_lost_device 10745, 10759; issue 1580).
-    let generation = s.borrow().ddraw_generation;
     if state()
         .ddraw_of_generation(generation)
         .is_some_and(|dd| dd.device_lost)
