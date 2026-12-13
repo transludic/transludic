@@ -60,6 +60,7 @@ pub(super) fn forget(handle: u32) {
     }
 }
 
+// Wine: dlls/kernel32/sync.c BindIoCompletionCallback
 /// BindIoCompletionCallback: NULL or a handle that isn't a file is ERROR_INVALID_HANDLE (Vista
 /// on: ERROR_INVALID_PARAMETER, which the test also takes), a NULL callback, a file not opened
 /// FILE_FLAG_OVERLAPPED and one bound already ERROR_INVALID_PARAMETER. Flags are ignored, as
@@ -192,12 +193,12 @@ mod tests {
             concat!(module_path!(), "::callback_runs_on_a_pool_thread"),
             || {
                 let mut ctx = context();
-                // (Room for a thread's 4 MB stack above the image.)
-                ctx.memory = runtime::Memory::leak_new(0x100_0000);
+                // (Room above the image for 4 MB stacks: POOL_THREADS pool threads and a few ending.)
+                ctx.memory = runtime::Memory::leak_new(0x300_0000);
                 init_state(0x40_0000, 0..0);
                 {
                     let mut m = mappings();
-                    m.set_limit(0x100_0000);
+                    m.set_limit(0x300_0000);
                     assert!(m.reserve_at("null".into(), 0, 0x10000));
                 }
                 assert!(mappings().reserve_at("heap".into(), 0x20_0000, 0x4_0000));
