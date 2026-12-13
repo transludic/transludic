@@ -141,3 +141,64 @@ fn gdi_surface_is_the_callers_primary() {
         },
     );
 }
+
+/// Wine's ddraw1.c test_coop_level_mode_set_multi, lines 4080-4103 (issue 1567): while the
+/// second object is exclusive, releasing the first (which set a mode too) leaves the second's
+/// mode (ddraw_destroy -> RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE); releasing the second
+/// restores the registry's. The registry mode isn't 640x480, so a wrong restore shows.
+#[test]
+fn release_keeps_another_exclusive_objects_mode() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::release_keeps_another_exclusive_objects_mode"
+        ),
+        || {
+            let ctx = &mut setup();
+            let (rw, rh, _) = crate::user32::registry_mode();
+            assert_ne!((rw, rh), (640, 480));
+            let screen = || {
+                let (w, h, _) = crate::user32::display_mode();
+                (w, h)
+            };
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let first = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, first, 800, 600, 32),
+                DD::OK
+            );
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let second = ctx.memory.read::<u32>(OUT);
+            assert_ne!(first, second);
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, second, 640, 480, 32),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, second, HWND, 0x11),
+                DD::OK
+            );
+            assert_eq!(
+                screen(),
+                (640, 480),
+                "after the exclusive SetCooperativeLevel"
+            );
+            // RestoreDisplayMode on the first: another object is exclusive.
+            assert_eq!(
+                IDirectDraw::RestoreDisplayMode(ctx, first),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(screen(), (640, 480), "after the refused RestoreDisplayMode");
+            // ddraw1.c:4120: exclusive mode blocks mode setting on the other object.
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, first, 800, 600, 32),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(screen(), (640, 480), "after the refused SetDisplayMode");
+            assert_eq!(IDirectDraw::Release(ctx, first), 0);
+            assert_eq!(screen(), (640, 480)); // ddraw1.c:4095
+            assert_eq!(IDirectDraw::Release(ctx, second), 0);
+            assert_eq!(screen(), (rw, rh)); // ddraw1.c:4103
+        },
+    );
+}

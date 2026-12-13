@@ -2098,6 +2098,10 @@ pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: 
         // Wine: each DirectDrawCreate makes its own object (ddraw1.c
         // test_coop_level_mode_set_multi releases them one by one). A further one shares the
         // first's state (QueryInterface hands out the first's interfaces).
+        crate::faked::faked!(
+            "ddraw",
+            "d3d6: a further DirectDrawCreate object shares the first one's state (surfaces, palettes, Direct3D) and its QueryInterface hands out the first one's interfaces; only its reference count, mode to restore and exclusive mode are its own"
+        );
         let more = IDirectDraw::new(ctx);
         let mut st = lock();
         st.refs.insert(more, 1);

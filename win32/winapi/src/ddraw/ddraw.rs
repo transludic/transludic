@@ -1885,9 +1885,23 @@ fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
         // wined3d_device_release_focus_window: the program's window procedure goes back.
         super::focus_window::release(window);
     }
-    if restore && user32::set_mode(None) {
+    // Wine: ddraw_destroy's RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is
+    // exclusive (exclusive_ddraw): that object's mode stays (ddraw1.c
+    // test_coop_level_mode_set_multi; issue 1567). This object is already out of the state.
+    if restore && !another_exclusive(0) && user32::set_mode(None) {
         DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Whether a live DirectDraw object (the current one or a replaced one) other than the one
+/// `this` is an interface of holds DDSCL_EXCLUSIVE (Wine: dlls/ddraw/ddraw.c exclusive_ddraw).
+pub fn another_exclusive(this: u32) -> bool {
+    // `this` 0: any exclusive object (an object's unmade interfaces are 0 in `ifaces`).
+    let other = |dd: &DirectDraw| {
+        dd.cooperative_level & 0x10 != 0 && (this == 0 || !dd.ifaces.contains(&this)) // DDSCL_EXCLUSIVE
+    };
+    let st = state();
+    st.ddraw.borrow().as_ref().is_some_and(other) || st.replaced.borrow().iter().any(other)
 }
 
 /// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode

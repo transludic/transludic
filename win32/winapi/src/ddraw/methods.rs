@@ -1395,6 +1395,12 @@ pub fn set_display_mode(
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
+    // Wine: ddraw7_SetDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive
+    // (exclusive_ddraw), before any other check (ddraw1.c test_coop_level_mode_set_multi
+    // 4105-4120; issue 1567).
+    if super::ddraw::another_exclusive(this) {
+        return DD::ERR_NOEXCLUSIVEMODE;
+    }
     if width == 0 || height == 0 {
         return DD::OK;
     }
@@ -1484,11 +1490,16 @@ pub fn set_display_mode(
 /// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
 /// this one call, 12-10). The depth goes back to the desktop's 32 bits.
 pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
+    // Wine: ddraw7_RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive.
+    let other_exclusive = super::ddraw::another_exclusive(this);
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
     if !dd.restore_mode {
         return DD::OK;
+    }
+    if other_exclusive {
+        return DD::ERR_NOEXCLUSIVEMODE;
     }
     dd.restore_mode = false;
     dd.bytes_per_pixel = 4;

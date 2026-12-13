@@ -230,6 +230,12 @@ fn mode_restore_with_two_objects_as_wine() {
                 IDirectDraw::SetCooperativeLevel(ctx, b, w.to_raw(), EXCLUSIVE_FULLSCREEN),
                 DD_OK
             );
+            // ddraw1.c:4120: exclusive mode blocks mode setting on the other object.
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(ctx, a, 800, 600, 32),
+                DDERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(screen(ctx), (640, 480));
             assert_eq!(IDirectDraw::Release(ctx, a), 0);
             assert_eq!(screen(ctx), (640, 480)); // ddraw1.c:4095
             assert_eq!(IDirectDraw::Release(ctx, b), 0);

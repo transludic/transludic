@@ -144,6 +144,16 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
 
 fn set_display_mode(ctx: &mut Context, this: u32, w: u32, h: u32, bpp: u32) -> u32 {
     log::info!("d3d6: SetDisplayMode({w}x{h}x{bpp})");
+    // Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: DDERR_NOEXCLUSIVEMODE while another object
+    // is exclusive (exclusive_ddraw), before any other check (ddraw1.c
+    // test_coop_level_mode_set_multi 4105-4120; issue 1567).
+    {
+        let st = lock();
+        let obj = object_of(&st, this);
+        if st.exclusive_owner != 0 && st.exclusive_owner != obj {
+            return DDERR_NOEXCLUSIVEMODE;
+        }
+    }
     // Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width or height is DD_OK doing
     // nothing; a depth with no format (ddraw's: 8, 16 and 32 are shown) is DDERR_UNSUPPORTED
     // (wined3d_output_set_display_mode fails for it), as winapi ddraw's set_display_mode.
