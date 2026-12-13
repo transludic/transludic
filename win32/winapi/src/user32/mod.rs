@@ -110,6 +110,8 @@ mod tests_msg_char_ansi;
 #[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]
+mod tests_oem_wide;
+#[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
@@ -125,6 +127,8 @@ mod tests_sys_color_brush;
 mod tests_thread_quit;
 #[cfg(test)]
 mod tests_vkkeyscan;
+#[cfg(test)]
+mod tests_window_long_index;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
