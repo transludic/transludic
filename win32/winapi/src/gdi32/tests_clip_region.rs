@@ -218,6 +218,27 @@ fn intersect_exclude_offset() {
             assert_eq!(clip_rgn(ctx, dc2), (1, rect(50, 50, 200, 200)));
             // An unknown DC or mode.
             assert_eq!(gdi32::ExtSelectClipRgn(ctx, dc2, big, 9), gdi32::RGN_ERROR);
+            // NtGdiExtSelectClipRgn makes the default clip region before NtGdiCombineRgn fails:
+            // a DC without one has the whole surface afterwards (issue 1432).
+            let dc3 = memory_dc(ctx, 100, 100);
+            assert_eq!(gdi32::ExtSelectClipRgn(ctx, dc3, big, 9), gdi32::RGN_ERROR);
+            assert_eq!(
+                clip_rgn(ctx, dc3),
+                (1, rect(0, 0, 100, 100)),
+                "unknown mode"
+            );
+            let dc4 = memory_dc(ctx, 100, 100);
+            let gone = gdi32::CreateRectRgn(ctx, 0, 0, 10, 10);
+            assert!(gdi32::DeleteObject(ctx, gone));
+            assert_eq!(
+                gdi32::ExtSelectClipRgn(ctx, dc4, gone, RGN_COPY),
+                gdi32::RGN_ERROR
+            );
+            assert_eq!(
+                clip_rgn(ctx, dc4),
+                (1, rect(0, 0, 100, 100)),
+                "not a region"
+            );
             let bad = gdi32::HDC::from_raw(0x1234);
             assert_eq!(
                 gdi32::IntersectClipRect(ctx, bad, 0, 0, 1, 1),

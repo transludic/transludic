@@ -255,6 +255,12 @@ pub fn LoadStringW(
             // (No resource to point into: user32's builtin strings aren't in guest memory.)
             if user32_builtin_string(hInstance, uID & 0xffff).is_none() {
                 kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+            } else {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "user32",
+                    "LoadStringW(cch 0) of a user32.dll string: 0 where Windows returns its length and a pointer"
+                );
             }
             return 0;
         };

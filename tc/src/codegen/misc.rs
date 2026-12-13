@@ -651,7 +651,10 @@ impl<'a> CodeGen<'a> {
             get_mem(typ.into(), "fp_addr".into()),
             get_mem("u16".into(), format!("fp_addr.wrapping_add({sel_at})")),
         ));
-        self.line(set_reg(sreg, "fp_sel".into()));
+        // The module, not the codegen-wide flat-DOS flag set_reg reads: the same text whichever
+        // module another CodeGen last set it for.
+        let n = super::sreg_index(sreg).unwrap_or(0);
+        self.line(format!("ctx.set_sreg({n}, fp_sel);"));
         self.line(self.set_op(instr, 0, "fp_off".into()));
     }
 }

@@ -100,7 +100,10 @@ mod regions;
 pub use regions::*;
 mod clip_region;
 pub use clip_region::*;
+pub(crate) mod draw_clip;
 mod refusals;
+#[cfg(test)]
+mod tests_clip_draw;
 #[cfg(test)]
 mod tests_clip_region;
 pub use refusals::*;

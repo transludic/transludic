@@ -186,6 +186,16 @@ fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) 
     (out, ret)
 }
 
+/// GetModuleFileName's last error once the path is copied: 0 when it fit with its terminator,
+/// ERROR_INSUFFICIENT_BUFFER (122) when it was truncated (a 0-size buffer included).
+// Wine: dlls/kernelbase/loader.c GetModuleFileNameW (SetLastError(RtlNtStatusToDosError(status))
+// after LdrGetDllFullName: STATUS_BUFFER_TOO_SMALL when truncated), GetModuleFileNameA
+// (ERROR_INSUFFICIENT_BUFFER when len >= size)
+fn set_copy_error(len: usize, size: u32) {
+    let fits = len < size as usize;
+    crate::kernel32::set_last_error(if fits { 0 } else { 122 });
+}
+
 /// A module's path (`module_path`); 0 with ERROR_MOD_NOT_FOUND for an unknown handle.
 // Wine: dlls/kernelbase/loader.c GetModuleFileNameA
 #[win32_derive::dllexport]
@@ -203,6 +213,7 @@ pub fn GetModuleFileNameA(
     for (i, b) in out.iter().enumerate() {
         ctx.memory.write::<u8>(lpFilename.addr + i as u32, *b);
     }
+    set_copy_error(path.len(), nSize);
     ret
 }
 
@@ -224,6 +235,7 @@ pub fn GetModuleFileNameW(
     for (i, u) in out.iter().enumerate() {
         ctx.memory.write::<u16>(lpFilename.addr + 2 * i as u32, *u);
     }
+    set_copy_error(units.len(), nSize);
     ret
 }
 
