@@ -77,9 +77,10 @@ struct Args {
     #[argh(option)]
     exe: String,
 
-    /// path to runtime-loaded DOS executable
+    /// code a DOS program loads at run time, as seg:path (repeatable): an MZ image, or raw
+    /// code (a Sierra SCI .DRV) placed at seg:0
     #[argh(option)]
-    load: Option<String>,
+    load: Vec<String>,
 
     /// path to output directory
     #[argh(option)]
@@ -257,13 +258,21 @@ fn run() -> anyhow::Result<()> {
     } else {
         anyhow::bail!("unexpected file extension");
     }
-    if let Some(load) = &args.load {
+    for load in &args.load {
         let Some((seg, path)) = load.split_once(':') else {
             anyhow::bail!("--load: should be of the form 'seg:path'");
         };
-        let seg = parse_hex(seg).map_err(|_| anyhow!("--load: bad segment"))? as u16;
+        let seg = parse_hex(seg)
+            .ok()
+            .and_then(|s| u16::try_from(s).ok())
+            .ok_or_else(|| anyhow!("--load: bad segment"))?;
         let buf = std::fs::read(path)?;
-        tc::exe::load_exe(&mut state.mem, buf, Some(seg))?;
+        let at = tc::exe::load_runtime_part(&mut state.mem, buf, seg)?;
+        log::info!(
+            "--load {path} at {seg:04x}:0000 ({:#x}..{:#x})",
+            at.start,
+            at.end
+        );
     }
 
     state.init_system_hooks();
@@ -329,9 +338,8 @@ fn run() -> anyhow::Result<()> {
     }
 
     let mut candidates = Vec::new();
-    if state.module.bitness() == 64 && !args.functions {
-        anyhow::bail!("64-bit code is translated in function mode only (--functions)");
-    }
+    // Before discovery: a mode the module's code can't be translated in fails now, not after it.
+    state.module.check_mode(args.functions)?;
     if let Module::Windows(m) = &state.module {
         entry_points.extend(
             m.exports

@@ -271,8 +271,6 @@ flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # base
 flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
 flat/hw.rs::trace_mem::unwrap::TRACE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
 flat/hw.rs::trace_shot::div::first%step 1  # THESEUS_TRACE_MEM debugging option; step is .max(1)
-flat/hw.rs::vga_status::arith::(t+READS.fetch_add(1,Ordering::Relaxed)*PULSE_NS) 1  # baseline
-flat/hw.rs::vga_status::arith::now/FRAME_NS 1  # baseline
 flat/int21.rs::dump_on_open::slice::ctx.memory.bytes[..len] 1  # THESEUS_DUMP_ON_OPEN debugging option; len min'd with memory
 flat/int21.rs::services::arith::(dta+0x1e) 1  # baseline
 flat/int21.rs::services::arith::at+13 1  # baseline

@@ -39,6 +39,16 @@ impl State {
             return self.find_resource(ctx, typ, name);
         }
         let Some(data) = crate::program::find_by_base(hmodule) else {
+            if super::image_file::path_of(hmodule).is_some() {
+                // A data-only DLL file LoadLibrary mapped: its resource directory isn't walked;
+                // never the exe's resources in its place (review of k32-fixes7 071dd0f0).
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "FindResource/LoadString on a data-only DLL file LoadLibrary mapped: its resources aren't read (not found)"
+                );
+                return None;
+            }
             return self.find_resource(ctx, typ, name);
         };
         if data.resources.is_empty() {
@@ -63,6 +73,9 @@ impl State {
         } else {
             match crate::program::find_by_base(hmodule) {
                 Some(data) => data.resources.clone(),
+                // A data-only DLL file (image_file.rs): its resources aren't read, so it has none
+                // here (find_resource_in's faked! line), never the exe's.
+                None if super::image_file::path_of(hmodule).is_some() => 0..0,
                 None => self.resources.clone(),
             }
         };
