@@ -47,6 +47,9 @@ pub struct Vga {
     pub vesa: Option<Vesa>,
     /// The window, its surface and the surface's size.
     window: Option<(host::Window, host::Surface, (u32, u32))>,
+    /// The window's size in pixels (the surface's at its scale): the page's frame size, which
+    /// a touch's or an unlocked pointer's position is in (host::Message::MouseTo).
+    pub window_size: (u32, u32),
     /// The window's title (see super::window_title).
     pub title: String,
     /// The DAC: 6-bit R, G, B.
@@ -95,6 +98,7 @@ impl Vga {
             mode: 3,
             vesa: None,
             window: None,
+            window_size: (640, 400),
             title: String::new(),
             dac,
             write_index: (0, 0),
@@ -124,6 +128,7 @@ impl Vga {
 
     /// The window and a surface of `width` x `height` pixels, shown at `scale`.
     fn ensure_window(&mut self, width: u32, height: u32, scale: u32) {
+        self.window_size = (width * scale, height * scale);
         match &mut self.window {
             Some((window, surface, size)) => {
                 if *size != (width, height) {

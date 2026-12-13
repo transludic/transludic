@@ -736,6 +736,32 @@ impl Mouse {
         self.motion_at(dx, dy, host::host().time())
     }
 
+    /// Put the pointer at pixel (fx, fy) of the page's `size` (w, h) frame: a touch, or a pointer
+    /// without lock (host::Message::MouseTo). The frame maps linearly onto the range (0007h/0008h,
+    /// or the reset's 640x200), so a program that reads the position (0003h, the handler's CX/DX)
+    /// draws its cursor under the finger and a tap clicks what is there; a mouse has no absolute
+    /// position, but a real driver's pointer sits where the user moved it, which is what this
+    /// stands for. `mickeys` is the motion counters' share as before (the frame pixels moved since
+    /// the last position; none when a finger lands, which must not turn a 3D view: Duke).
+    pub fn place(&mut self, (fx, fy): (i32, i32), (w, h): (u32, u32), mickeys: (i32, i32)) {
+        let map = |f: i32, n: u32, (a, b): (i32, i32)| -> i32 {
+            let n = i64::from(n.max(1));
+            let span = i64::from(b) - i64::from(a) + 1;
+            let at = (i64::from(f).clamp(0, n - 1) * span)
+                .checked_div(n)
+                .unwrap_or(0);
+            (i64::from(a) + at).clamp(i64::from(a), i64::from(b)) as i32
+        };
+        self.mickeys.0 = self.mickeys.0.wrapping_add(mickeys.0);
+        self.mickeys.1 = self.mickeys.1.wrapping_add(mickeys.1);
+        let (x, y) = (map(fx, w, self.range_x), map(fy, h, self.range_y));
+        if (x, y) != (self.x, self.y) || mickeys != (0, 0) {
+            self.events |= 1;
+        }
+        (self.x, self.y) = (x, y);
+        self.frac = (0.0, 0.0);
+    }
+
     /// int 33h 07h/08h: the range of x (or y), the bounds in either order; the pointer moves
     /// into it.
     pub fn set_range(&mut self, vertical: bool, a: i32, b: i32) {

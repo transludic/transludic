@@ -33,6 +33,7 @@ mod real_setargv;
 mod retrace;
 mod retro;
 mod stubs;
+mod touch_mouse;
 
 /// The payload of `super::exit` in tests: the exit code.
 #[derive(Debug)]
