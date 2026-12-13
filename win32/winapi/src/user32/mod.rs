@@ -110,6 +110,8 @@ mod tests_msg_char_ansi;
 #[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]
+mod tests_oem_wide;
+#[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
