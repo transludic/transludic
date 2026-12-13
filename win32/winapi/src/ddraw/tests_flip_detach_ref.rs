@@ -115,6 +115,7 @@ fn detaching_from_a_three_surface_ring_adds_a_reference_to_the_next() {
             assert_eq!(IDirectDrawSurface::Release(ctx, front), 0);
             assert_eq!(IDirectDrawSurface::Release(ctx, back1), 0);
             assert_eq!(IDirectDrawSurface::Release(ctx, back2), 0);
+            assert_eq!(state().surf.borrow().len(), 0, "surfaces left");
         },
     );
 }
@@ -191,6 +192,9 @@ fn detaching_from_a_complex_ring_adds_a_reference_to_the_next() {
             assert_eq!(IDirectDrawSurface::Release(ctx, bb1), 1);
             assert_eq!(IDirectDrawSurface::Release(ctx, front), 0, "6507");
             assert_eq!(IDirectDrawSurface::Release(ctx, added), 0, "6511");
+            // The implicit bb2 went with the front although the second detach gave it an
+            // extra reference (6508: "supposed to be released during surface1 destruction").
+            assert_eq!(state().surf.borrow().len(), 0, "surfaces left");
         },
     );
 }

@@ -1952,10 +1952,23 @@ fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> D
         let r = detach_from_flip(ctx, &s, &a);
         if r == DD::OK {
             if let Some(n) = after {
-                let addr = n.borrow().ifaces.at(iface);
-                if addr != 0 {
-                    crate::ddraw::ddraw::surface_addref(addr);
+                // On the interface of `this`'s version; the next surface without one (a
+                // QueryInterface'd version on one side only) takes it on the interface it was
+                // created as: which one Windows counts it on then is untested.
+                let mut n = n.borrow_mut();
+                let mut on = iface;
+                if n.ifaces.at(on) == 0 {
+                    crate::faked::faked!(
+                        "ddraw",
+                        "DeleteAttachedSurface's extra reference on the ring's next surface goes on the interface it was created as when it has none of the caller's version (Windows' choice untested)"
+                    );
+                    on = n.version;
                 }
+                n.refs = n.refs.saturating_add(1);
+                let r = n.iface_refs.at(on).saturating_add(1);
+                n.iface_refs.set(on, r);
+                let e = n.detach_extra.at(on).saturating_add(1);
+                n.detach_extra.set(on, e);
             }
             crate::d3dim::bridge::detached(ctx, this, attach);
         }
