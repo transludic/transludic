@@ -382,6 +382,40 @@ fn replace_file() {
             0
         ));
         assert_eq!(read("replaced").as_deref(), Some(&b"newest-file"[..]));
+
+        // Flags: the error-ignoring ones need nothing here; write-through and unknown bits are
+        // accepted (as in Wine) but logged as ignored.
+        let ignored = |what: &str| {
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_, area, w, _)| *area == "kernel32" && *w == what)
+        };
+        assert!(!ignored("ReplaceFileW: REPLACEFILE_WRITE_THROUGH ignored"));
+        write("replacement", b"flagged-file");
+        assert!(ReplaceFileW(
+            &mut ctx,
+            Ptr::new(0x1500),
+            Ptr::new(0x1400),
+            Ptr::new(0),
+            0x1 | 0x2 | 0x4 | 0x100,
+            0,
+            0
+        ));
+        assert_eq!(read("replaced").as_deref(), Some(&b"flagged-file"[..]));
+        assert!(ignored("ReplaceFileW: REPLACEFILE_WRITE_THROUGH ignored"));
+        assert!(ignored("ReplaceFileW: dwReplaceFlags 0x100 ignored"));
+        assert!(!ignored("ReplaceFileW: dwReplaceFlags 0x106 ignored"));
+        write("replacement", b"flagged-a");
+        assert!(ReplaceFileA(
+            &mut ctx,
+            Ptr::new(0x1000),
+            Ptr::new(0x1100),
+            Ptr::new(0),
+            0x1,
+            0,
+            0
+        ));
+        assert!(ignored("ReplaceFileA: REPLACEFILE_WRITE_THROUGH ignored"));
         std::fs::remove_file(dir.join("replaced")).unwrap();
         std::fs::create_dir(dir.join("replaced")).unwrap();
         write("replacement", b"new-file");
