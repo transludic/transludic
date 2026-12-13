@@ -48,7 +48,18 @@ impl Host {
     /// state belong to that thread, and there is none to read here (Wine's tests create
     /// windows and pump messages on threads of their own).
     fn headless_elsewhere(&self) -> bool {
-        self.headless && !self.main_thread.is_current()
+        self.headless && self.elsewhere()
+    }
+
+    /// On a thread other than SDL's, headless or not: SDL's event queue is that thread's alone
+    /// (issue 1588: the Curse of Monkey Island demo's input thread calls GetCursorPos). Such a
+    /// thread reads no host input itself; user32's input state, which SDL's thread updates
+    /// as it pumps, is shared by every thread, so its GetCursorPos still sees the cursor where
+    /// the last pump left it: Windows' cursor position is the desktop's, not a thread's
+    /// (Wine: dlls/win32u/input.c NtUserGetCursorPos reads the shared desktop cursor, for any
+    /// thread).
+    fn elsewhere(&self) -> bool {
+        !self.main_thread.is_current()
     }
 }
 
@@ -524,15 +535,15 @@ impl AudioStream {
 
 impl Host {
     pub fn poll(&self) -> Option<host::Message> {
-        if self.headless_elsewhere() {
+        if self.elsewhere() {
             return None;
         }
         self.main_thread.get().poll()
     }
     pub fn wait(&self) -> host::Message {
-        if self.headless_elsewhere() {
-            // Headless, on another thread: SDL's queue isn't this thread's to read, and no host
-            // input ever comes here (see `poll`). A message that does nothing (no view scroll)
+        if self.elsewhere() {
+            // On another thread (headless or not): SDL's queue isn't this thread's to read, and
+            // no host input ever comes here (see `poll`, `elsewhere`). A message that does nothing (no view scroll)
             // after a moment, so the caller looks at its own queue again (other threads' posts,
             // scripted input) rather than blocking for good (issue 962).
             // (A real sleep, also under the virtual clock: advancing it here would let a
@@ -654,3 +665,7 @@ impl Host {
 #[cfg(test)]
 #[path = "sdl_tests_headless.rs"]
 mod tests_headless;
+
+#[cfg(test)]
+#[path = "sdl_tests_elsewhere.rs"]
+mod tests_elsewhere;

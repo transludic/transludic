@@ -78,6 +78,8 @@ mod tests_create_size;
 #[cfg(test)]
 mod tests_create_styles;
 #[cfg(test)]
+mod tests_cursor_thread;
+#[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
