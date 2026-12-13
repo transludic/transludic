@@ -30,6 +30,8 @@ fn critical_section_debug_info() {
 fn debug_info_checks() {
     let mut ctx = context();
     init_state(0x40_0000, 0..0);
+    // A process heap for the forced RTL_CRITICAL_SECTION_DEBUG (alone, the test has none).
+    lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
     // A process heap in the 64 KB test memory, as a real process has (the forced
     // RTL_CRITICAL_SECTION_DEBUG comes from it, as RtlInitializeCriticalSectionEx's does).
     lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
