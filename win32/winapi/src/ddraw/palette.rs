@@ -201,6 +201,21 @@ pub fn palette_unref(palette: &Rc<RefCell<Palette>>) -> u32 {
         (p.refs, p.addr, p.holder)
     };
     if left == 0 {
+        // Wine: ddraw_palette_Release: a freed DDPCAPS_PRIMARYSURFACE palette is taken off the
+        // primary (ddraw->primary->palette = NULL), so its GetPalette is DDERR_NOPALETTEATTACHED.
+        if palette.borrow().flags & DDPCAPS_PRIMARYSURFACE != 0 {
+            // (try_borrow: a surface being torn down holds its own borrow and drops the palette
+            // itself.)
+            if let Ok(surfaces) = crate::ddraw::state().surf.try_borrow() {
+                for s in surfaces.values() {
+                    if let Ok(mut s) = s.try_borrow_mut() {
+                        if s.palette.as_ref().is_some_and(|p| Rc::ptr_eq(p, palette)) {
+                            s.palette = None;
+                        }
+                    }
+                }
+            }
+        }
         state().palette.borrow_mut().remove(&addr);
         if let Some(h) = holder {
             release_by_holder(h);

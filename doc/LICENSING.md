@@ -104,6 +104,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/kernel32/vista.rs | `temp_file_name`: GetTempFileNameW, line by line (in part; issue 628) | dlls/kernelbase/file.c |
 | win32/winapi/src/kernel32/file.rs (when present) | the FindFirstFile pattern-matching functions `fixup_mask` and `match_filename_part` (in part; issue 628). They come with the branch reviewfix-fixes. Whichever of utsushi-fixes and reviewfix-fixes merges second adds the `// provenance: wine-port dlls/kernelbase/file.c dlls/ntdll/unix/file.c [...] (LGPL-2.1-or-later)` marker beside each function, and the file's SPDX header | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
 | win32/winapi/src/user32/text.rs | DrawText and tabbed text, function by function (port) | dlls/user32/text.c |
+| win32/winapi/src/user32/wnd.rs | `min_max_info`: get_min_max_info, line by line (port, in part; issue 1447) | dlls/win32u/window.c |
 | win32/winapi/src/kernel32/format_msg.rs | the message formatter: RtlFormatMessageEx, add_format, get_arg (in part; judgement) | dlls/ntdll/rtlstr.c, dlls/kernelbase/locale.c |
 | win32/winapi/src/gdi32/font.rs | the font metric formulas (in part; judgement) | dlls/win32u/freetype.c, dlls/win32u/font.c |
 | gdi32/text.rs | `enum_entry` (in part) | dlls/win32u/font.c |
@@ -138,7 +139,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/dinput.rs (when present) | `objects`, `input_guid`, `object_table_like_wine` (data; comes with todo2-fixes) | dlls/dinput/keyboard.c, dlls/dinput/mouse.c, include/dinput.h |
 | win32/winapi/src/gdi32/dc.rs (when present) | `rop2_pixel`, `line_tests::rop2_modes` (data; comes with todo2-fixes) | dlls/win32u/dibdrv/objects.c |
 | win32/winapi/src/gdi32/palette.rs (when present) | `TABLE_8`, `CreateHalftonePalette`, `AnimatePalette`, `GetNearestPaletteIndex` (port; comes with wing-fixes) | dlls/win32u/dib.c |
-| win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c |
+| win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c, dlls/win32u/dib.c (nulldrv_StretchDIBits) |
 | win32/winapi/src/kernel32/file.rs (when present) | `fixup_mask`, `is_wildcard`, `match_filename_part`, `dos_match` (port; comes with reviewfix-fixes) | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
 | win32/winapi/src/msvcrt/cxx_eh.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/except.c, dlls/msvcrt/except_i386.c |
 | win32/winapi/src/msvcrt/locale.rs (when present) | (data; comes with crtcov8-fixes) | dlls/msvcrt/locale.c |
@@ -193,7 +194,7 @@ file-level summary.
     wgpu files, and d3dx9_27's compile, mod, sdk and store.
   - **Input and sound:** dinput, dinput8, dsound, dsound8, dsound_propset, xinput1_3, winmm/.
   - **GDI:** gdi32/ (except font.rs and text.rs), msimg32.
-  - **Kernel and user:** kernel32/ (except format_msg.rs), user32/ (except text.rs).
+  - **Kernel and user:** kernel32/ (except format_msg.rs), user32/ (except text.rs, and wnd.rs's `min_max_info`).
   - **C runtime:** msvcrt/'s heap, math, mod, setjmp, startup, stdio, time and version.
   - **Other small DLLs:** advapi32, avifil32, comctl32, comdlg32, crypt32, imagehlp, iphlpapi, ole32,
     oleaut32, shell32, shlwapi, urlmon, version, wininet, wintrust, ws2_32, wsock32 and the rest.

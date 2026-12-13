@@ -20,11 +20,15 @@ use super::{SEL_DATA, State, state};
 
 mod bios;
 mod dpmi;
+mod exc;
 mod int21;
 mod isrstack;
 mod pace;
+mod planar;
 mod ports;
 mod real;
+mod real_setargv;
+mod retrace;
 mod retro;
 mod stubs;
 

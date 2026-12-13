@@ -1065,6 +1065,10 @@ pub(super) fn create_file(
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = add_file_handle(file, &path, dwDesiredAccess);
+            if dwFlagsAndAttributes & 0x4000_0000 != 0 {
+                // FILE_FLAG_OVERLAPPED: BindIoCompletionCallback takes only these (issue 1571).
+                super::iocb::note_overlapped(handle.to_raw());
+            }
             if let (Some(share), Some(key)) = (share, share_key) {
                 super::share::add(handle.to_raw(), key, share_access, share);
             }
@@ -1274,7 +1278,7 @@ fn seek_overlapped(
 /// Complete an overlapped operation: its IO_STATUS_BLOCK (Internal = status, InternalHigh =
 /// bytes) and its hEvent signaled, at the end of the file too (Wine 12: NtReadFile/NtWriteFile
 /// complete synchronous I/O in the call and set the event; kernel32_push_missing.c).
-fn overlapped_done(ctx: &mut Context, ov: u32, status: u32, bytes: u32) {
+fn overlapped_done(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: u32) {
     ctx.memory.write::<u32>(ov, status);
     ctx.memory.write::<u32>(ov.wrapping_add(4), bytes);
     let event = ctx.memory.read::<u32>(ov.wrapping_add(16));
@@ -1283,6 +1287,11 @@ fn overlapped_done(ctx: &mut Context, ov: u32, status: u32, bytes: u32) {
     // low bit is part of the handle and is kept.
     if event != 0 {
         super::event::signal_event(crate::HANDLE::from_raw(event));
+    }
+    // A success queues a completion packet: BindIoCompletionCallback's callback (issue 1571).
+    // A failure reported by the call itself (end of file) queues none.
+    if status == 0 {
+        super::iocb::completed(ctx, handle, ov, bytes);
     }
 }
 
@@ -1393,6 +1402,7 @@ pub fn ReadFile(
         let eof = total == 0 && nNumberOfBytesToRead != 0;
         overlapped_done(
             ctx,
+            hFile.to_raw(),
             lpOverlapped.addr,
             if eof { STATUS_END_OF_FILE } else { 0 },
             total as u32,
@@ -1496,7 +1506,7 @@ pub fn WriteFile(
                 );
             }
             if lpOverlapped.addr != 0 {
-                overlapped_done(ctx, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
+                overlapped_done(ctx, hFile, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
             }
             written(ctx)
         }
@@ -1673,6 +1683,7 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     }
     if lock().objects.get(hObject).is_none() {
         super::share::forget(hObject.to_raw());
+        super::iocb::forget(hObject.to_raw());
     }
     true
 }

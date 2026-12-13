@@ -31,6 +31,7 @@ import { diag, installDiag } from "./diag.js";
 import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
+import { showNoStorageNote } from "./storagenote.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
 import { envKey, envParams, hasEnvParam } from "./envname.js";
@@ -1858,6 +1859,33 @@ const PROGRAMS = new Map<string, Program>([
     memory: [96, 256],
     env: [["THESEUS_CWD", "DUKE3D"]],
   }] as [string, Program]] : []),
+  // The Curse of Monkey Island demo (deusex-web comidemo): C:\Curse_demo is public/comidemo (the
+  // demo's files less DIRECTX), listed in comidemo-index.json. Never in a hosted build yet.
+  ...(HOSTED ? [] : [["comi_prog", {
+    title: "The Curse of Monkey Island (demo)",
+    files: tree("comidemo"),
+    // A 128 MB guest (build-wasm.sh; its guest top is 65 MB): the module's minimum is about 133 MB.
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\Curse_demo\\COMI.EXE"],
+      ["THESEUS_CWD", "C:\\Curse_demo"],
+    ],
+  }] as [string, Program]]),
+  // Oddworld: Abe's Oddysee demo (deusex-web abedemo): C:\abeodd is public/abedemo's abeodd\ (the
+  // demo's files as unpacked), listed in abedemo-index.json. Never in a hosted build yet (its licence
+  // decision is pending). THESEUS_CLASS_WINDOWS: the engine subclasses its window (the catalog's run
+  // env for the alive engine, deusex-web issue 1605); without it the game exits at VGA_DisplaySet.
+  ...(HOSTED ? [] : [["abe_prog", {
+    title: "Oddworld: Abe's Oddysee (demo)",
+    files: tree("abedemo"),
+    // A 128 MB guest (build-wasm.sh; its guest top is 50 MB into the first level).
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\abeodd\\AbeDemo.exe"],
+      ["THESEUS_CWD", "C:\\abeodd"],
+      ["THESEUS_CLASS_WINDOWS", "1"],
+    ],
+  }] as [string, Program]]),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
@@ -2416,6 +2444,7 @@ async function main() {
         if (m.ready) ready(m.ready);
         else if (m.error) fail(new Error(m.error));
         else if (m.log) host.console_write(m.log);
+        else if (m.ephemeral !== undefined) showNoStorageNote(document);
         else if (m.stats) {
           (globalThis as any).fileStats = m.stats;
           load.fileStats(m.stats);

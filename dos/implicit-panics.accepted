@@ -269,13 +269,8 @@ flat/hw.rs::poll_host::arith::y-ly 2  # baseline
 flat/hw.rs::port_in::index::st.vga.crtc[(st.vga.crtc_index&0x1f)asusize] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
-flat/hw.rs::port_out::index::st.vga.crtc[i] 1  # baseline
-flat/hw.rs::port_out::index::st.vga.gc[i] 1  # baseline
-flat/hw.rs::port_out::index::st.vga.seq[i] 1  # baseline
 flat/hw.rs::trace_mem::unwrap::TRACE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
 flat/hw.rs::trace_shot::div::first%step 1  # THESEUS_TRACE_MEM debugging option; step is .max(1)
-flat/hw.rs::vga_status::arith::(t+READS.fetch_add(1,Ordering::Relaxed)*PULSE_NS) 1  # baseline
-flat/hw.rs::vga_status::arith::now/FRAME_NS 1  # baseline
 flat/int21.rs::dump_on_open::slice::ctx.memory.bytes[..len] 1  # THESEUS_DUMP_ON_OPEN debugging option; len min'd with memory
 flat/int21.rs::services::arith::(dta+0x1e) 1  # baseline
 flat/int21.rs::services::arith::at+13 1  # baseline
@@ -511,7 +506,6 @@ flat/vga.rs::draw_cursor::arith::at.1+row 1  # baseline
 flat/vga.rs::draw_cursor::index::buf[(yasu32*width+xasu32)asusize] 1  # baseline
 flat/vga.rs::draw_cursor::index::shape.cursor[rowasusize] 1  # baseline
 flat/vga.rs::draw_cursor::index::shape.screen[rowasusize] 1  # baseline
-flat/vga.rs::dump_frame::arith::n%every.max(1) 1  # baseline
 flat/vga.rs::flush_log::unwrap::CONSOLE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
 flat/vga.rs::ppm::arith::pasusize*4 1  # baseline
 flat/vga.rs::ppm::slice::palette[pasusize*4..][..3] 1  # p is a u8 index into a 256-entry RGBA palette
