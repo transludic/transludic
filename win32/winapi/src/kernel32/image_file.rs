@@ -81,6 +81,28 @@ fn candidates(name: &str) -> Vec<String> {
     out
 }
 
+/// Whether LoadLibraryEx(name, LOAD_LIBRARY_AS_DATAFILE...) must fail with ERROR_FILE_NOT_FOUND:
+/// a name with a directory part naming a file that isn't there. Windows looks a path up as a
+/// loaded module by its full name (LdrGetDllHandleEx: a loaded kernel32 is
+/// C:\windows\system32\kernel32.dll, not <cwd>\kernel32.dll), then SearchPathW finds no file.
+/// Our builtins have no files: a path in the Windows or system directory keeps naming the
+/// builtin, as in a Wine prefix whose system32 holds builtin stubs (module.c 434-440).
+// Wine: dlls/kernelbase/loader.c load_library, load_library_as_datafile
+pub(super) fn datafile_missing(name: &str) -> bool {
+    let name = with_default_ext(name);
+    if !(name.contains(['\\', '/']) || super::drive_letter(&name).is_some()) {
+        return false;
+    }
+    let full = super::extra::full_path(&name);
+    let dir = full.rsplit_once('\\').map_or("", |(d, _)| d);
+    if dir.eq_ignore_ascii_case(super::wide::SYSTEM_DIR)
+        || dir.eq_ignore_ascii_case(super::wide::WINDOWS_DIR)
+    {
+        return false;
+    }
+    !host::fs::exists(&super::resolve_path(&full))
+}
+
 /// A loaded image whose path is `full` (case-insensitively) or that was read from the same host
 /// file.
 fn find_path(images: &[Image], full: &str) -> Option<usize> {

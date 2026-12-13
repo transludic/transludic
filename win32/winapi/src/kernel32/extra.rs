@@ -574,28 +574,131 @@ pub fn GetVolumeNameForVolumeMountPointA(
     }
 }
 
+/// GetVolumePathNameW's answer for `path` (None: NULL) with room for `length` characters (and
+/// `out`: whether there is an output buffer): the string to store, lstrcpyn-truncated to
+/// `length - 1` characters. There are no mount points or reparse points here, so a DOS path's
+/// volume is its drive's root, which must exist (GetLogicalDrives). Wine strips the NT name
+/// ("\??\C:\...") back to "\??\C:\", checks it exists, and returns it without the "\??\"
+/// (the drive letter upper-cased), or after the caller's own "\\?\" / "\\.\" prefix as given;
+/// "\??\" names give the current directory's drive (volume.c 767-1040).
+// Wine: dlls/kernelbase/volume.c GetVolumePathNameW, is_dos_path
+fn volume_path_name(path: Option<&str>, out: bool, length: u32) -> Result<String, u32> {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_INVALID_NAME: u32 = 123;
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    let keep = |s: &str, n: u32| -> String {
+        s.chars()
+            .take(usize::try_from(n.saturating_sub(1)).unwrap_or(usize::MAX))
+            .collect()
+    };
+    if let Some(p) = path
+        && p.starts_with("\\??\\")
+    {
+        if length < 3 {
+            return Err(ERROR_FILENAME_EXCED_RANGE);
+        }
+        let drive = current_dir_win().chars().next().unwrap_or('C');
+        return Ok(keep(&format!("{drive}:\\"), length));
+    }
+    // RtlDosPathNameToNtPathName_U fails on an empty name.
+    let Some(p) = path.filter(|p| !p.is_empty() && out && length != 0) else {
+        return Err(ERROR_INVALID_PARAMETER);
+    };
+    let prefixed = p.starts_with("\\\\?\\") || p.starts_with("\\\\.\\");
+    // The NT name past "\??\": a "\\?\" name as given, a UNC name (not a DOS path), else the
+    // full path, of which only the drive part matters.
+    let rest: String = if let Some(r) = p.strip_prefix("\\\\?\\") {
+        r.to_string()
+    } else if prefixed {
+        full_path(p).chars().skip(4).collect()
+    } else if p.starts_with("\\\\") || p.starts_with("//") {
+        return Err(ERROR_INVALID_NAME);
+    } else if p.chars().nth(1) == Some(':') {
+        // "X:" names, absolute or drive-relative: Wine's full path keeps the drive.
+        format!("{}:\\", p.chars().next().unwrap_or('C'))
+    } else {
+        current_dir_win()
+    };
+    let mut chars = rest.chars();
+    let (Some(drive), Some(':'), Some('\\')) = (chars.next(), chars.next(), chars.next()) else {
+        return Err(ERROR_INVALID_NAME);
+    };
+    let bit = if drive.is_ascii_alphabetic() {
+        1u32.checked_shl(u32::from(drive.to_ascii_uppercase()).wrapping_sub(u32::from('A')))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if logical_drives_mask() & bit == 0 {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    if prefixed {
+        if length < 7 {
+            return Err(ERROR_FILENAME_EXCED_RANGE);
+        }
+        let head: String = p.chars().take(4).collect();
+        return Ok(head + &keep(&format!("{drive}:\\"), length.saturating_sub(4)));
+    }
+    if length < 3 {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    Ok(keep(&format!("{}:\\", drive.to_ascii_uppercase()), length))
+}
+
 // Wine: dlls/kernelbase/volume.c GetVolumePathNameW
 #[win32_derive::dllexport]
 pub fn GetVolumePathNameW(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     lpszFileName: u32,
     lpszVolumePathName: u32,
     cchBufferLength: u32,
 ) -> bool {
-    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
-    false
+    let path = (lpszFileName != 0).then(|| ctx.memory.read_wstr(lpszFileName).to_string_lossy());
+    match volume_path_name(path.as_deref(), lpszVolumePathName != 0, cchBufferLength) {
+        Ok(v) => {
+            let bytes: Vec<u8> = v
+                .encode_utf16()
+                .chain([0])
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            if !crate::guest::write_user(&mut ctx.memory, lpszVolumePathName, &bytes) {
+                crate::guest::bad_pointer("GetVolumePathNameW", lpszVolumePathName);
+                return false;
+            }
+            true
+        }
+        Err(code) => {
+            super::set_last_error(code);
+            false
+        }
+    }
 }
 
+/// GetVolumePathNameA: the W call, the path converted back (Wine: FILE_name_WtoA into buflen).
 // Wine: dlls/kernel32/volume.c GetVolumePathNameA
 #[win32_derive::dllexport]
 pub fn GetVolumePathNameA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     lpszFileName: u32,
     lpszVolumePathName: u32,
     cchBufferLength: u32,
 ) -> bool {
-    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
-    false
+    let path = (lpszFileName != 0).then(|| ctx.memory.read_str(lpszFileName));
+    match volume_path_name(path.as_deref(), lpszVolumePathName != 0, cchBufferLength) {
+        Ok(v) => {
+            let mut bytes = v.into_bytes();
+            bytes.push(0);
+            if !crate::guest::write_user(&mut ctx.memory, lpszVolumePathName, &bytes) {
+                crate::guest::bad_pointer("GetVolumePathNameA", lpszVolumePathName);
+                return false;
+            }
+            true
+        }
+        Err(code) => {
+            super::set_last_error(code);
+            false
+        }
+    }
 }
 
 /// Why GetVolumeInformation refuses `root` (None: NULL), if it does. Wine: dlls/kernelbase/
