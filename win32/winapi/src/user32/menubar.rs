@@ -88,7 +88,7 @@ fn layout(ctx: &mut Context, items: &[BarItem], width: i32) -> Vec<RECT> {
     let mut overflow = false;
     for item in items {
         let (w, h) = if item.f_type & MF_SEPARATOR != 0 {
-            (0, m(55) / 2) // SM_CYMENUSIZE / 2
+            (0, m(55).checked_div(2).unwrap_or(0)) // SM_CYMENUSIZE / 2
         } else if item.f_type & (MF_OWNERDRAW | MF_BITMAP) != 0 || item.bmp_item != 0 {
             crate::faked::faked!(
                 "user32",
