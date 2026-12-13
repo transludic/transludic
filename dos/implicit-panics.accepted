@@ -262,8 +262,8 @@ flat/hw.rs::cmos::arith::(y/100) 1  # baseline
 flat/hw.rs::cmos::arith::wd+1 1  # baseline
 flat/hw.rs::ns_to_pit::arith::(nsasu128*PIT_HZasu128/1_000_000_000) 1  # baseline
 flat/hw.rs::ns_to_pit::arith::nsasu128*PIT_HZasu128 1  # baseline
-flat/hw.rs::poll_host::arith::x-lx 2  # baseline
-flat/hw.rs::poll_host::arith::y-ly 2  # baseline
+flat/hw.rs::poll_host::arith::x-lx 1  # baseline
+flat/hw.rs::poll_host::arith::y-ly 1  # baseline
 flat/hw.rs::port_in::index::st.vga.crtc[(st.vga.crtc_index&0x1f)asusize] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
@@ -430,7 +430,6 @@ flat/sb.rs::SoundBlaster::pump::arith::ch.pos*unit 1  # baseline
 flat/sb.rs::SoundBlaster::pump::arith::i*2 1  # baseline
 flat/sb.rs::SoundBlaster::pump::arith::i*2+1 1  # baseline
 flat/sb.rs::SoundBlaster::pump::arith::pos+=1 1  # baseline
-flat/sb.rs::SoundBlaster::pump::arith::rateasusize/100 1  # baseline
 flat/sb.rs::SoundBlaster::pump::arith::vasi16-128 1  # baseline
 flat/sb.rs::SoundBlaster::pump::div::(pos%len.max(1))/unit 1  # unit is 1 or 2
 flat/sb.rs::SoundBlaster::pump::index::f[i*2+1] 1  # baseline
