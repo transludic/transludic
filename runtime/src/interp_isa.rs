@@ -118,8 +118,11 @@ pub fn reg_set(ctx: &mut Context, r: Register, v: u32) {
 // ---- Operands.
 
 /// The linear address of the memory operand: fs has the thread block's base; a flat DOS
-/// program's es, fs and gs selectors may have bases (runtime::dos, 0 without the seg-bases
-/// feature); ds, ss and cs are flat (tc gen_addr_offset).
+/// program's ds, es, fs and gs selectors may have bases (runtime::dos, 0 without the seg-bases
+/// feature); ss and cs are flat. ds counts because interpreted code is what loads other
+/// selectors into it: AIL/32's A32*.DLL drivers wait for retrace with ds = 0040h and read the
+/// CRTC port from [63h] (BIOS data area 0040:0063, RBIL MEM 0040h:0063h); tc adds ds's base in
+/// functions that move into ds (gen_addr_offset).
 pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
     if ctx.cpu.real_mode {
         // Real mode (interp/real.rs): the segment register times 16 plus the offset, which
@@ -139,6 +142,7 @@ pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
         Register::FS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.fs)),
         Register::ES => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.es)),
         Register::GS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.gs)),
+        Register::DS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.ds)),
         _ => a,
     }
 }
@@ -327,6 +331,14 @@ fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
             if i.op_count() == 1 {
                 ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(i.immediate16() as u32);
             }
+            Flow::Ret(t)
+        }
+        // A protected-mode interrupt handler's return (an interpreted AIL/32 driver's IRQ
+        // handler): eip, then cs and eflags, which the caller restores, as translated iretd
+        // does (tc codegen func.rs).
+        Iretd => {
+            let t = ctx.pop32();
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
             Flow::Ret(t)
         }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
@@ -675,6 +687,29 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
         // pushaw/popaw (an operand-size prefix): 16-bit registers, on esp.
         Pusha => ctx.pushaw(),
         Popa => ctx.popaw(),
+        // les/lds/lfs/lgs/lss r, m16:32 (m16:16 under 66): the offset, then the selector (Intel
+        // SDM vol. 2 LDS/LES/LFS/LGS/LSS). AIL/32's A32SBDG.DLL takes far pointers with les.
+        Les | Lds | Lfs | Lgs | Lss => {
+            let a = ea(ctx, i);
+            let wide = size_of(i, 0) == 4;
+            let off = if wide {
+                ctx.memory.read::<u32>(a)
+            } else {
+                ctx.memory.read::<u16>(a) as u32
+            };
+            let sel = ctx
+                .memory
+                .read::<u16>(a.wrapping_add(if wide { 4 } else { 2 }));
+            let seg = match m {
+                Les => Register::ES,
+                Lds => Register::DS,
+                Lfs => Register::FS,
+                Lgs => Register::GS,
+                _ => Register::SS,
+            };
+            set(ctx, i, 0, off);
+            reg_set(ctx, seg, sel as u32);
+        }
         // smsw: CR0 as Windows user mode sees it (tc misc.rs); a 16-bit destination gets 0x0033.
         Smsw => {
             let v = if size_of(i, 0) == 2 {
