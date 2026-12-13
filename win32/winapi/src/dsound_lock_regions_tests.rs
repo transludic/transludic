@@ -2,8 +2,7 @@
 //!
 //! Adapted from Wine's dlls/dsound/tests/dsound.c test_lock (LGPL, attribution only: these are
 //! test expectations). The expected values are Windows' (the todo_wine lines count), not Wine's,
-//! which keeps only a byte count. One divergence: a zero-length Lock (dsound.c:1912) stays DS_OK
-//! with the cursor pointer, as Wine, for Galaxy (see `zero_length_lock_kept`).
+//! which keeps only a byte count.
 
 use super::edge_tests::buffer;
 use super::*;
@@ -119,7 +118,7 @@ fn lock_ranges_and_out_pointers() {
             unlock_one(c, 1908, 0, 48000, -3, 0, OK);
             lock_one(c, 1909, 24000, 48000, NONE, OK, 24000, 24000, 0, 24000);
             unlock_one(c, 1910, 24000, 24000, 0, 24000, OK);
-            // 1912 (zero length) is the divergence below.
+            lock_one(c, 1912, 24000, 0, NONE, INVAL, -1, 0, -1, 0);
             lock_one(c, 1913, 48000, 0, NONE, INVAL, -1, 0, -1, 0);
             lock_one(c, 1914, 48000, 12000, NONE, INVAL, -1, 0, -1, 0);
             lock_one(c, 1915, 48008, 8, NONE, INVAL, -1, 0, -1, 0);
@@ -207,17 +206,15 @@ fn lock_regions_tracked() {
     });
 }
 
-/// Divergence from Windows (dsound.c:1912 refuses a zero-length Lock with DSERR_INVALIDPARAM):
-/// Galaxy, Deus Ex's sound library, locks 0 bytes and mixes into the pointer it gets, so it gets
-/// DS_OK and the cursor, as under Wine (buffer.c IDirectSoundBufferImpl_Lock). Its Unlock is fine,
-/// and it doesn't block a lock over the same place.
+/// Windows (dsound.c:1912) refuses a zero-length Lock and locks nothing: a later lock over the
+/// same place is taken, and an Unlock at it is DSERR_INVALIDPARAM.
 #[test]
-fn zero_length_lock_kept() {
-    with_buffer(concat!(module_path!(), "::zero_length_lock_kept"), |c| {
-        lock_one(c, 1912, 24000, 0, NONE, OK, 24000, 0, -1, 0);
-        lock_one(c, 0, 24000, 0, NONE, OK, 24000, 0, -1, 0);
+fn zero_length_lock_refused() {
+    with_buffer(concat!(module_path!(), "::zero_length_lock_refused"), |c| {
+        lock_one(c, 1912, 24000, 0, NONE, INVAL, -1, 0, -1, 0);
+        assert!(!is_locked(THIS));
+        unlock_one(c, 0, 24000, 0, -1, 0, INVAL);
         lock_one(c, 0, 0, 48000, NONE, OK, 0, 48000, -1, 0);
-        unlock_one(c, 0, 24000, 0, -1, 0, OK);
         unlock_one(c, 0, 0, 48000, -1, 0, OK);
         assert!(!is_locked(THIS));
     });
@@ -258,24 +255,6 @@ fn wrap_without_second_pointers_locks_first_only() {
             assert!(!is_locked(THIS));
             lock_one(c, 0, 0, 0, ENTIRE, OK, 0, 48000, -1, 0);
             unlock_one(c, 0, 0, 48000, -1, 0, OK);
-        },
-    );
-}
-
-/// Review of 1338 (b): Galaxy's empty region at an offset doesn't take the Unlock meant for a
-/// real region starting there, and an empty region alone isn't "locked" (SetFX).
-#[test]
-fn empty_region_never_shadows_a_real_one() {
-    with_buffer(
-        concat!(module_path!(), "::empty_region_never_shadows_a_real_one"),
-        |c| {
-            lock_one(c, 0, 24000, 0, NONE, OK, 24000, 0, -1, 0);
-            assert!(!is_locked(THIS), "an empty region locks nothing");
-            lock_one(c, 0, 24000, 100, NONE, OK, 24000, 100, -1, 0);
-            unlock_one(c, 0, 24000, 100, -1, 0, OK);
-            assert!(!is_locked(THIS), "the real region was the one unlocked");
-            lock_one(c, 0, 24000, 100, NONE, OK, 24000, 100, -1, 0);
-            unlock_one(c, 0, 24000, 100, -1, 0, OK);
         },
     );
 }
