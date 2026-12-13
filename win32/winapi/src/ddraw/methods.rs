@@ -1332,6 +1332,11 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
     } else {
         if crate::user32::set_mode(None) {
             fit_window_to_registry_mode(ctx, window);
+            // Wine: the restore's WM_DISPLAYCHANGE reaches device_process_message first
+            // (wined3d/device.c:5691-5694), whose device_parent_mode_changed resizes the window
+            // and then sets NOT_RESTORED (ddraw.c:5036-5040) before the program's handler runs:
+            // the surfaces read as lost there while TestCooperativeLevel is still DD_OK.
+            with_exclusive_owner(window, |dd| dd.mode_changed = true);
             crate::user32::broadcast_display_change(ctx);
         }
         // Wine: wined3d_swapchain_activate(FALSE) restores the display modes first, then
