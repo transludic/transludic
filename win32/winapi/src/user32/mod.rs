@@ -132,6 +132,8 @@ mod tests_vkkeyscan;
 #[cfg(test)]
 mod tests_window_long_index;
 #[cfg(test)]
+mod tests_window_pos_client;
+#[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
 mod tests_wndproc_kind;
