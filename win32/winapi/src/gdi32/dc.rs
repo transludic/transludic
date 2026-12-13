@@ -535,8 +535,18 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         bitmap.height as i64,
         bitmap.stride() as i64,
     );
+    drop(state);
+    // Wine: dibdrv_LineTo draws only the parts of the line in the DC's region (solid_pen_line's
+    // get_clipped_rects); the position moves either way.
+    let clip = super::draw_clip::DrawClip::of(hdc);
     let pixels = bitmap.pixels_mut(&mut ctx.memory);
     for_each_line_point(from, POINT { x, y }, w, h, |px, py| {
+        if !clip.contains(
+            i32::try_from(px).unwrap_or(i32::MAX),
+            i32::try_from(py).unwrap_or(i32::MAX),
+        ) {
+            return;
+        }
         let i = py
             .saturating_mul(stride)
             .saturating_add(px.saturating_mul(4));
@@ -584,7 +594,7 @@ pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
 // provenance: wine-informed dlls/win32u/painting.c NtGdiSetPixel, dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel
 /// Wine: dlls/win32u/painting.c NtGdiSetPixel (an unknown DC is CLR_INVALID) and
 /// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel: the pixel set with the DC's ROP2 when it is
-/// inside the bitmap, and the color set returned either way. Drawn into a 32-bit top-down
+/// inside the bitmap and the clip region, and the color set returned either way. Drawn into a 32-bit top-down
 /// bitmap in device units (as LineTo); other bitmaps draw nothing (faked). Issue 1015: it drew
 /// nothing, logged only as a warning.
 #[win32_derive::dllexport]
@@ -608,6 +618,11 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         return set;
     };
     if px >= bitmap.width || py >= bitmap.height {
+        return set;
+    }
+    // Wine: dibdrv_SetPixel sets nothing outside the DC's region (get_clipped_rects of the
+    // pixel's rectangle is empty) and still returns the colour.
+    if !super::draw_clip::DrawClip::of(hdc).contains(x, y) {
         return set;
     }
     let at = u64::from(py)

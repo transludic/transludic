@@ -2317,12 +2317,29 @@ struct Canvas<'a, 'm> {
     bmp: &'a Bitmap,
     mem: &'a mut Memory<'m>,
     clip: (i32, i32, i32, i32),
+    /// The DC's clip region (draw_clip.rs), on top of `clip`.
+    region: super::draw_clip::DrawClip,
 }
 
 impl<'a, 'm> Canvas<'a, 'm> {
     fn new(bmp: &'a Bitmap, mem: &'a mut Memory<'m>) -> Self {
         let clip = (0, 0, bmp.width as i32, bmp.height as i32);
-        Canvas { bmp, mem, clip }
+        let region = super::draw_clip::DrawClip::none();
+        Canvas {
+            bmp,
+            mem,
+            clip,
+            region,
+        }
+    }
+
+    /// The canvas of `hdc`'s bitmap, clipped to its clip region too. Wine: dibdrv_ExtTextOut
+    /// fills and draws glyphs through get_clipped_rects of the DC's region.
+    fn of_dc(hdc: HDC, bmp: &'a Bitmap, mem: &'a mut Memory<'m>) -> Self {
+        Canvas {
+            region: super::draw_clip::DrawClip::of(hdc),
+            ..Canvas::new(bmp, mem)
+        }
     }
 
     fn row(&self, y: i32) -> u32 {
@@ -2352,7 +2369,7 @@ impl<'a, 'm> Canvas<'a, 'm> {
     /// Blend `rgb` over (x, y) by coverage `cov` (255: replace).
     fn put(&mut self, x: i32, y: i32, rgb: [u8; 3], cov: u8) {
         let (l, t, r, b) = self.clip;
-        if x < l || y < t || x >= r || y >= b || cov == 0 {
+        if x < l || y < t || x >= r || y >= b || cov == 0 || !self.region.contains(x, y) {
             return;
         }
         let rgb = if cov == 255 {
@@ -2475,7 +2492,7 @@ pub(crate) fn draw_text_hline(ctx: &mut Context, hdc: HDC, x0: i32, x1: i32, y: 
     };
     let (rgb, bmp, hwnd) = (colorref_rgb(dc.text_color), dc.bitmap().clone(), dc.hwnd);
     drop(state);
-    Canvas::new(&bmp, &mut ctx.memory)
+    Canvas::of_dc(hdc, &bmp, &mut ctx.memory)
         .fill((x0, y, x1.saturating_add(1), y.saturating_add(1)), rgb);
     if hwnd != 0 {
         WINDOW_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2582,7 +2599,7 @@ pub(crate) fn ext_text_out(
     let bmp = dc.bitmap().clone();
     drop(state);
 
-    let mut canvas = Canvas::new(&bmp, &mut ctx.memory);
+    let mut canvas = Canvas::of_dc(hdc, &bmp, &mut ctx.memory);
     // Wine: win32u/font.c NtGdiExtTextOutW orders the rect (order_rect) before using it.
     let rect = rect.map(|(l, t, r, b)| (l.min(r), t.min(b), l.max(r), t.max(b)));
     let rc = if let Some(rc) = rect.filter(|_| flags & (ETO_OPAQUE | ETO_CLIPPED) != 0) {

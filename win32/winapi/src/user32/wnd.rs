@@ -165,10 +165,42 @@ const SYSTEM_CLASSES: &[&str] = &[
     "tooltips_class32",
 ];
 
+/// Builtin classes user32 doesn't model yet, registered as DefWindowProc stand-ins (issue 1549):
+/// user32's own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls. Their
+/// controls' messages do nothing, so registering one is logged (faked!).
+const STAND_IN_CLASSES: &[&str] = &[
+    "combolbox",
+    "message",
+    "ime",
+    "msctls_statusbar32",
+    "toolbarwindow32",
+    "msctls_updown32",
+    "sysheader32",
+    "rebarwindow32",
+    "msctls_hotkey32",
+    "sysanimate32",
+    "sysdatetimepick32",
+    "sysmonthcal32",
+    "sysipaddress32",
+    "comboboxex32",
+    "syspager",
+    "nativefontctl",
+];
+
 fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     let Err(name) = key else { return };
-    if !SYSTEM_CLASSES.contains(&name.as_str()) || find_class_registered(key).is_some() {
+    let stand_in = STAND_IN_CLASSES.contains(&name.as_str());
+    if !(stand_in || SYSTEM_CLASSES.contains(&name.as_str()))
+        || find_class_registered(key).is_some()
+    {
         return;
+    }
+    if stand_in {
+        crate::faked::faked!(
+            "user32",
+            "a builtin class user32 doesn't model (ComboLBox, Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
+        );
+        log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
     }
     // DefWindowProc, as the program has it: W, else A (a program importing only one has only
     // that one; Prey's engine imports DefWindowProcA); 0 (call_wndproc's DefWindowProc) with
@@ -267,6 +299,23 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
             .unwrap_or_else(|| with_window(HWND::from_raw(hwnd), |w| w.unicode).unwrap_or(false));
         return super::message::in_window_proc(|| {
             super::dialog::def_dlg_proc(ctx, hwnd, msg, w, l, wide)
+        });
+    }
+    // The builtin DefWindowProcA/W at the program's import address as a window's procedure (a
+    // predefined class's, ensure_system_class): likewise run as the message's kind, else as
+    // the procedure's own (Wine: dlls/user32/winproc.c client_procs registers DefWindowProcA/W
+    // as a builtin pair, and a message reaches the procedure of its kind instead of being
+    // passed raw: SendMessageA's ANSI text to DefWindowProcW was read as UTF-16, and its
+    // WM_GETTEXT wrote UTF-16 past an ANSI buffer: issue 1422, Wine's edit.c test).
+    let def_w = ctx.try_proc_addr(super::DefWindowProcW_stdcall) == Some(wndproc);
+    if def_w || ctx.try_proc_addr(super::DefWindowProcA_stdcall) == Some(wndproc) {
+        let h = HWND::from_raw(hwnd);
+        return super::message::in_window_proc(|| {
+            if kind.unwrap_or(def_w) {
+                super::DefWindowProcW(ctx, h, msg.try_into(), w, l)
+            } else {
+                super::DefWindowProcA(ctx, h, msg.try_into(), w, l)
+            }
         });
     }
     // (A procedure address that isn't code, set by the program: Windows faults calling it;
@@ -503,7 +552,9 @@ fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 
     let Some((atom, vals)) = class_info(ctx, name, wide) else {
         return 0;
     };
-    for (i, v) in vals.iter().enumerate() {
+    // Every field but cbSize, which stays as the caller set it (Wine's NtUserGetClassInfoEx
+    // doesn't write it; class.c 461, 1162-1178).
+    for (i, v) in vals.iter().enumerate().skip(1) {
         ctx.memory
             .write::<u32>(out.wrapping_add((i as u32).wrapping_mul(4)), *v);
     }
@@ -553,6 +604,7 @@ pub fn GetClassInfoExA(ctx: &mut Context, _hInstance: u32, lpszClass: u32, lpwcx
 
 const HWND_MESSAGE: u32 = 0xffff_fffd;
 const ERROR_TLW_WITH_WSCHILD: u32 = 1406;
+const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
 
 /// The top-level window a would-be owner stands for: itself, or for a child window its first
 /// ancestor that isn't a child (Wine: server/window.c create_window "owner must be a top-level
@@ -668,7 +720,18 @@ pub fn create_window_ex(
     wide: bool,
 ) -> Option<HWND> {
     let key = class_key(ctx, class, wide);
-    let atom = find_class(ctx, &key)?;
+    let Some(atom) = find_class(ctx, &key) else {
+        // A program on the single-window path (RegisterClass without THESEUS_CLASS_WINDOWS) has
+        // its one class kept by window.rs, which keeps no name: its CreateWindowEx goes there.
+        if state().windows.borrow().legacy_class {
+            return None;
+        }
+        // Windows: NULL with ERROR_CANNOT_FIND_WND_CLASS (Wine's win.c test_CreateWindow
+        // "invalid class" takes it or ERROR_CLASS_DOES_NOT_EXIST).
+        log::warn!("CreateWindowEx: class {key:?} isn't registered");
+        crate::kernel32::set_last_error(ERROR_CANNOT_FIND_WND_CLASS);
+        return Some(HWND::null());
+    };
     let (wndproc, wnd_extra, unicode, class_menu) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
@@ -719,6 +782,9 @@ pub fn create_window_ex(
     }
     // (WS_CHILD|WS_POPUP is top-level: Wine's (style & (WS_CHILD|WS_POPUP)) == WS_CHILD test.)
     let top_level = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
+    // The CBT hook and the CREATESTRUCT see the ex style with its WS_EX_WINDOWEDGE fixed
+    // (Wine: NtUserCreateWindowEx's fix_exstyle before create_window_handle).
+    let ex_style = fix_exstyle(style, ex_style);
     let Some((tree_parent, owner)) = parent_and_owner(parent, style) else {
         return Some(HWND::null());
     };
@@ -740,11 +806,13 @@ pub fn create_window_ex(
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
+                // Wine: dlls/win32u/window.c create_window: a negative size is 0, and right
+                // and bottom stop at 0x7fffffff ("check for wraparound"; win.c 7043-7092).
                 rect: RECT {
                     left: x,
                     top: y,
-                    right: x + w,
-                    bottom: y + h,
+                    right: x.saturating_add(w.max(0)),
+                    bottom: y.saturating_add(h.max(0)),
                 },
                 visible: style & WS_VISIBLE != 0,
                 style_hidden: false,
@@ -807,12 +875,27 @@ pub fn create_window_ex(
     let name = cs_name;
     let _ = with_window(HWND::from_raw(hwnd), |wi| {
         wi.id = menu;
+        // The window's own styles, corrected after the hook (Wine: NtUserCreateWindowEx
+        // "Correct the window styles"): a top-level window gets WS_CLIPSIBLINGS, and WS_CAPTION
+        // unless it's WS_POPUP; a framed window that's neither child nor popup WS_EX_WINDOWEDGE.
+        // The CREATESTRUCT keeps the style as passed.
+        if wi.style & (WS_CHILD | WS_POPUP) != WS_CHILD {
+            wi.style |= WS_CLIPSIBLINGS;
+            if wi.style & WS_POPUP == 0 {
+                wi.style |= WS_CAPTION;
+            }
+        }
         wi.ex_style = ex_style;
+        if wi.style & (WS_DLGFRAME | WS_THICKFRAME) != 0 && wi.style & (WS_CHILD | WS_POPUP) == 0 {
+            wi.ex_style |= WS_EX_WINDOWEDGE;
+        }
+        // The size as the CBT hook left it, clamped as at the first rect above (Wine:
+        // create_window clamps cx/cy after HCBT_CREATEWND, then checks for wraparound).
         wi.rect = RECT {
             left: x,
             top: y,
-            right: x.wrapping_add(w),
-            bottom: y.wrapping_add(h),
+            right: x.saturating_add(w.max(0)),
+            bottom: y.saturating_add(h.max(0)),
         };
     });
     // Its client area: the window less the style's frame (Wine: dlls/win32u/window.c
@@ -1022,7 +1105,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     if let Some(m) = menu {
         super::DestroyMenu(ctx, m);
     }
-    super::menu::set_host_menu(hwnd, 0);
+    super::menu::window_destroyed(ctx, hwnd);
     let mut ws = state().windows.borrow_mut();
     ws.windows.remove(&hwnd);
     ws.client.remove(&hwnd);
@@ -1197,8 +1280,18 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             }
             w.style_hidden = (w.visible || w.style_hidden) && value & WS_VISIBLE == 0;
             w.visible = value & WS_VISIBLE != 0;
-            w.style = value;
+            // Wine: set_window_long GWL_STYLE: a top-level window keeps WS_CLIPSIBLINGS, and the
+            // ex style's WS_EX_WINDOWEDGE follows the new style (fix_exstyle).
+            w.style = if w.parent == 0 { value | WS_CLIPSIBLINGS } else { value };
+            w.ex_style = fix_exstyle(w.style, w.ex_style);
             return old;
+        }
+        if index == GWL_EXSTYLE {
+            // Wine: set_window_long GWL_EXSTYLE: WS_EX_TOPMOST only changes through SetWindowPos,
+            // and WS_EX_WINDOWEDGE follows the style (fix_exstyle).
+            const WS_EX_TOPMOST: u32 = 0x8;
+            let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
+            return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
         }
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
@@ -1516,6 +1609,21 @@ const WS_EX_TOOLWINDOW: u32 = 0x80;
 const WS_EX_CLIENTEDGE: u32 = 0x200;
 const WS_EX_STATICEDGE: u32 = 0x2_0000;
 const WS_EX_LEFTSCROLLBAR: u32 = 0x4000;
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+const WS_EX_WINDOWEDGE: u32 = 0x100;
+
+/// WS_EX_WINDOWEDGE follows the other styles: set with WS_EX_DLGMODALFRAME, or WS_DLGFRAME or
+/// WS_THICKFRAME without WS_EX_STATICEDGE; cleared otherwise.
+// Wine: dlls/win32u/window.c fix_exstyle.
+fn fix_exstyle(style: u32, ex_style: u32) -> u32 {
+    if ex_style & WS_EX_DLGMODALFRAME != 0
+        || (ex_style & WS_EX_STATICEDGE == 0 && style & (WS_DLGFRAME | WS_THICKFRAME) != 0)
+    {
+        ex_style | WS_EX_WINDOWEDGE
+    } else {
+        ex_style & !WS_EX_WINDOWEDGE
+    }
+}
 
 /// Grow a client rect to its window's rect: the frame, caption, menu bar and client edge the
 /// style has. The sizes are GetSystemMetrics' (SPI_GETNONCLIENTMETRICS' iBorderWidth is the
@@ -2722,6 +2830,73 @@ pub(crate) fn children(parent: u32) -> Vec<u32> {
     list
 }
 
+const CWP_SKIPINVISIBLE: u32 = 0x1;
+const CWP_SKIPDISABLED: u32 = 0x2;
+const CWP_SKIPTRANSPARENT: u32 = 0x4;
+const WS_EX_TRANSPARENT: u32 = 0x20;
+
+/// The child of `parent` at (x, y), in its client coordinates: NULL for a point outside the
+/// client area or a parent that isn't a window; else the first child in z-order whose rect has
+/// the point and that `flags` doesn't skip, or `parent`. Wine: dlls/win32u/window.c
+/// NtUserChildWindowFromPointEx.
+fn child_window_from_point(parent: u32, x: i32, y: i32, flags: u32) -> u32 {
+    let inside = |r: &RECT| r.left <= x && x < r.right && r.top <= y && y < r.bottom;
+    if !is_window(parent) && parent != super::DESKTOP_HWND {
+        return 0;
+    }
+    if !inside(&super::client_rect_of(HWND::from_raw(parent))) {
+        return 0;
+    }
+    let ws = state().windows.borrow();
+    for h in children(parent) {
+        let Some(w) = ws.windows.get(&h) else {
+            continue;
+        };
+        if !inside(&w.rect) {
+            continue;
+        }
+        // (WS_VISIBLE is the window's shown state: get_window_long.)
+        if flags & CWP_SKIPINVISIBLE != 0 && !w.visible {
+            continue;
+        }
+        if flags & CWP_SKIPDISABLED != 0 && w.style & WS_DISABLED != 0 {
+            continue;
+        }
+        if flags & CWP_SKIPTRANSPARENT != 0 && w.ex_style & WS_EX_TRANSPARENT != 0 {
+            continue;
+        }
+        return h;
+    }
+    parent
+}
+
+/// Wine: dlls/win32u/window.c NtUserChildWindowFromPointEx (POINT by value: x, y).
+#[win32_derive::dllexport]
+pub fn ChildWindowFromPointEx(
+    _ctx: &mut Context,
+    hwndParent: u32,
+    x: i32,
+    y: i32,
+    flags: u32,
+) -> u32 {
+    child_window_from_point(hwndParent, x, y, flags)
+}
+
+/// Wine: dlls/user32/win.c ChildWindowFromPoint: ChildWindowFromPointEx with CWP_ALL.
+#[win32_derive::dllexport]
+pub fn ChildWindowFromPoint(_ctx: &mut Context, hWndParent: u32, x: i32, y: i32) -> u32 {
+    child_window_from_point(hWndParent, x, y, 0)
+}
+
+/// Wine: dlls/win32u/window.c NtUserRealChildWindowFromPoint: ChildWindowFromPointEx with
+/// CWP_SKIPTRANSPARENT | CWP_SKIPINVISIBLE. (Windows also skips group boxes and HTTRANSPARENT
+/// children: Wine's user32/tests/win.c test_child_window_from_point todo_wine rows; Wine
+/// doesn't, nor do we.)
+#[win32_derive::dllexport]
+pub fn RealChildWindowFromPoint(_ctx: &mut Context, hwndParent: u32, x: i32, y: i32) -> u32 {
+    child_window_from_point(hwndParent, x, y, CWP_SKIPTRANSPARENT | CWP_SKIPINVISIBLE)
+}
+
 const GW_HWNDFIRST: u32 = 0;
 const GW_HWNDLAST: u32 = 1;
 const GW_HWNDNEXT: u32 = 2;
@@ -3061,7 +3236,7 @@ pub fn UnregisterClassW(ctx: &mut Context, lpClassName: u32, _hInstance: u32) ->
 
 /// A window's class name, as registered (Wine: dlls/win32u/class.c NtUserGetClassName reads
 /// the class's name; ours is its atom's in the user atom table).
-fn class_name_of(hwnd: u32) -> Option<String> {
+pub(crate) fn class_name_of(hwnd: u32) -> Option<String> {
     let ws = state().windows.borrow();
     let atom = ws.windows.get(&hwnd)?.class;
     let spelled = atom
