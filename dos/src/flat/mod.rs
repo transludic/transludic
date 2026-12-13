@@ -45,6 +45,8 @@ pub const SEL_CODE: u16 = 0x170;
 pub const SEL_DATA: u16 = 0x178;
 pub const SEL_PSP: u16 = 0x24;
 pub const SEL_ENV: u16 = 0x2c;
+/// The BIOS data area's selector (base 400h).
+pub const SEL_BIOS: u16 = 0x40;
 
 /// Real-mode memory.
 const PSP: u32 = 0x1000;
@@ -471,6 +473,9 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
 
     runtime::dos::set_seg_base(SEL_PSP, PSP);
     runtime::dos::set_seg_base(SEL_ENV, ENV);
+    // Selector 0040h: the BIOS data area (segment 0040h), as DOS/4GW gives programs. IHNM's
+    // retrace wait reads the CRTC port from 0040:0063h through it (issue 1522).
+    runtime::dos::set_seg_base(SEL_BIOS, 0x400);
     runtime::dos::set_hooks(runtime::dos::Hooks {
         int: interrupt,
         port_in: hw::port_in,
@@ -775,6 +780,11 @@ pub fn deliver_pending(ctx: &mut Context) {
         if !runtime::dos::interrupts_enabled() {
             break;
         }
+        // Interpreted real-mode code (DPMI 0300h-0302h) keeps its own IF in its flags (cli/sti
+        // run in the interpreter).
+        if dpmi::in_real_code() && ctx.cpu.real_mode && ctx.cpu.flags.bits() & 0x200 == 0 {
+            break;
+        }
         let next = {
             let mut st = state();
             if st.in_irq {
@@ -806,18 +816,35 @@ pub fn deliver_pending(ctx: &mut Context) {
         // The one difference between the layers: where the interrupt goes. A real-mode
         // program's handlers are in the IVT (crate::irq16); a flat program's are its
         // protected-mode vectors.
-        if ctx.cpu.real_mode {
+        // A flat program's real-mode code running in the interpreter (DPMI 0300h-0302h, a
+        // reflected IRQ) is interrupted the DPMI way: the protected-mode handler if the program
+        // installed one, otherwise its real-mode handler (DPMI 0.9, "Interrupts").
+        let in_rm_code = dpmi::in_real_code();
+        if ctx.cpu.real_mode && !in_rm_code {
             crate::irq16(ctx, vector);
+        } else if handler == DEFAULT_HANDLER {
+            dpmi::reflect_irq(ctx, vector);
         } else {
+            // Protected mode for the handler: segment registers that are selectors (the real-
+            // mode code's paragraphs come back after it).
+            let rm = (ctx.cpu.regs, ctx.cpu.real_mode);
+            if in_rm_code {
+                let r = &mut ctx.cpu.regs;
+                (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
+                // The real-mode stack's offset may fall inside ISR_STACK: start at its top (no
+                // handler is running: in_irq).
+                (r.ss, r.esp) = (SEL_DATA, ISR_STACK.1);
+                ctx.cpu.real_mode = false;
+            }
             match handler {
                 DEFAULT_TIMER => {
                     bios_tick(&mut ctx.memory);
                     user_tick(ctx, false);
                 }
-                DEFAULT_HANDLER => {
-                    dpmi::reflect_irq(ctx, vector);
-                }
                 h => call_handler(ctx, h, true),
+            }
+            if in_rm_code {
+                (ctx.cpu.regs, ctx.cpu.real_mode) = rm;
             }
         }
         let mut st = state();

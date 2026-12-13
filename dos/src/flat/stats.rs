@@ -33,6 +33,12 @@ pub enum Stat {
     /// Idle waits (idle.rs) and their total time in microseconds.
     Waits,
     WaitUs,
+    /// Runs of the program's real-mode code: DPMI 0300h-0302h, reflected IRQs.
+    RmCall,
+    RmIrq,
+    /// Writes to the Sound Blaster's DSP (2x Ch) and to the OPL (388h-38Bh, 2x0h-2x3h, 2x8h-2x9h).
+    Dsp,
+    Opl,
     Count,
 }
 
@@ -53,6 +59,10 @@ const NAMES: [&str; Stat::Count as usize] = [
     "unchanged",
     "waits",
     "wait_us",
+    "rmcall",
+    "rmirq",
+    "dsp",
+    "opl",
 ];
 
 static COUNTS: [AtomicU32; Stat::Count as usize] =

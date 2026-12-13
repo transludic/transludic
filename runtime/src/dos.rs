@@ -23,6 +23,11 @@ pub fn set_hooks(hooks: Hooks) {
     let _ = HOOKS.set(hooks);
 }
 
+/// Whether the hooks are installed (a flat DOS program is running).
+pub fn installed() -> bool {
+    HOOKS.get().is_some()
+}
+
 fn hooks() -> &'static Hooks {
     HOOKS.get().expect("runtime::dos hooks not installed")
 }

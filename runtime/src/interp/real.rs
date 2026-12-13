@@ -411,14 +411,14 @@ fn step(
         // ---- Ports (runtime::dos's hooks: the dos crate's devices).
         In => {
             let port = isa::get(ctx, i, 1) as u16;
-            let size = i.op0_register().size();
+            let size = i.op0_register().size() * 8; // bits, as the hooks take them
             let v = crate::dos::port_in(ctx, port, size);
             isa::set(ctx, i, 0, v);
             None
         }
         Out => {
             let port = isa::get(ctx, i, 0) as u16;
-            let size = i.op1_register().size();
+            let size = i.op1_register().size() * 8;
             let v = isa::get(ctx, i, 1);
             crate::dos::port_out(ctx, port, size, v);
             None

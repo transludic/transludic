@@ -883,13 +883,28 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
         Cld => ctx.cpu.flags.set(Flags::DF, false),
         Cli => ctx.cli(),
         Sti => ctx.sti(),
-        // Windows 95's virtualized ports (runtime::port_in); writes are ignored.
+        // A flat DOS program (runtime::dos hooks installed): the dos crate's ports and
+        // interrupts, as translated code reaches them. Otherwise Windows 95's virtualized ports
+        // (runtime::port_in), writes ignored.
         In => {
             let port = get(ctx, i, 1) as u16;
-            let v = crate::port_in(port);
+            let v = if crate::dos::installed() {
+                crate::dos::port_in(ctx, port, size_of(i, 0) as usize * 8)
+            } else {
+                crate::port_in(port)
+            };
             set(ctx, i, 0, v);
         }
-        Out => {}
+        Out => {
+            if crate::dos::installed() {
+                let port = get(ctx, i, 0) as u16;
+                let v = get(ctx, i, 1);
+                crate::dos::port_out(ctx, port, size_of(i, 1) as usize * 8, v);
+            }
+        }
+        Int if crate::dos::installed() => {
+            crate::dos::int(ctx, i.immediate8(), i.next_ip32());
+        }
         Xlatb => {
             let s = reg_get(ctx, i.memory_segment()) as u16;
             ctx.xlat(s);

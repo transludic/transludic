@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::Context;
 
-use super::{SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once};
+use super::{
+    SEL_BIOS, SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once,
+};
 
 /// LDT selectors handed out by DPMI (0000h, 0002h, 000Ah, 0100h) and int 21h 48h, from 0x200 up
 /// to the runtime's 8192 descriptors; freed ones are reused. DOS/4GW's fixed selectors (PSP,
@@ -21,7 +23,7 @@ pub struct Selectors {
 impl Selectors {
     const COUNT: usize = 8192;
     const FIRST: usize = 0x200 >> 3;
-    const FIXED: [u16; 4] = [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA];
+    const FIXED: [u16; 5] = [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA, SEL_BIOS];
 
     pub fn new() -> Self {
         let mut used = vec![false; Self::COUNT];
@@ -435,6 +437,12 @@ const RM_BUDGET: u64 = 50_000_000;
 /// How many real-mode runs are in progress (a hardware interrupt reflected while one runs).
 static RM_DEPTH: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the program's real-mode code is running in the interpreter (DPMI 0300h-0302h, a
+/// reflected hardware interrupt).
+pub(super) fn in_real_code() -> bool {
+    RM_DEPTH.load(Ordering::Relaxed) != 0
+}
+
 /// run_real, counted in RM_DEPTH.
 fn run_real_counted(ctx: &mut Context, target: (u16, u16)) -> Result<u64, String> {
     RM_DEPTH.fetch_add(1, Ordering::Relaxed);
@@ -502,6 +510,7 @@ pub(super) fn reflect_irq(ctx: &mut Context, vector: u8) -> bool {
     ctx.push16(RM_STOP.1);
     let f = ctx.cpu.flags.bits() & !0x300;
     ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
+    super::stats::count(super::stats::Stat::RmIrq);
     let result = run_real_counted(ctx, target);
     (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode) = saved;
     if let Err(e) = result {
@@ -555,6 +564,7 @@ fn run_rm_code(ctx: &mut Context, at: u32, target: (u16, u16), frame: Frame) {
         let f = ctx.cpu.flags.bits() & !0x300;
         ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
     }
+    super::stats::count(super::stats::Stat::RmCall);
     let result = run_real_counted(ctx, target);
     let g = ctx.cpu.regs;
     let out = RmRegs {
@@ -1289,7 +1299,7 @@ mod tests {
     #[test]
     fn selectors_fixed_never_handed_out() {
         let mut s = Selectors::new();
-        for sel in [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA] {
+        for sel in Selectors::FIXED {
             assert!(!s.free(sel));
         }
         let mut seen = Vec::new();
@@ -1297,7 +1307,7 @@ mod tests {
             seen.push(sel >> 3);
         }
         assert_eq!(seen.len(), 8192 - 64);
-        for sel in [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA] {
+        for sel in Selectors::FIXED {
             assert!(!seen.contains(&(sel >> 3)));
         }
         // Exhausted: none left, even for 0002h, and a large run fails without overflowing.

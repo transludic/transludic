@@ -32,10 +32,12 @@ const HANDLER: &[u8] = &[0x55, 0x89, 0xe5, 0x89, 0x1e, 0x12, 0x00, 0x40, 0x5d, 0
 static PORTS: Mutex<Vec<(u16, u32)>> = Mutex::new(Vec::new());
 
 fn hook_int(_: &mut Context, _: u8, _: u32) {}
-fn hook_in(_: &mut Context, port: u16, _: usize) -> u32 {
+fn hook_in(_: &mut Context, port: u16, size: usize) -> u32 {
+    assert_eq!(size, 8, "hook sizes are in bits");
     if port == 0x22e { 0x80 } else { 0xff }
 }
-fn hook_out(_: &mut Context, port: u16, _: usize, v: u32) {
+fn hook_out(_: &mut Context, port: u16, size: usize, v: u32) {
+    assert_eq!(size, 8, "hook sizes are in bits");
     PORTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
