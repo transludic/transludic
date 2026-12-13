@@ -1065,7 +1065,7 @@ fn placeholder_operand(x: &iced_x86::Instruction) -> bool {
 /// bits"; SHLD/SHRD: "the count operand is masked to 5 bits"), so no assembler emits one for a
 /// real count. Code that writes its shift counts at run time holds such a placeholder there
 /// (System Shock's mappers: 20h; Build's: 0FFh), so the count is read from memory.
-fn shift_placeholder(x: &iced_x86::Instruction) -> bool {
+pub(crate) fn shift_placeholder(x: &iced_x86::Instruction) -> bool {
     use iced_x86::{Mnemonic::*, OpKind};
     matches!(
         x.mnemonic(),

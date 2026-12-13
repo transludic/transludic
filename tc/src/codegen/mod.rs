@@ -834,10 +834,12 @@ impl<'a> CodeGen<'a> {
                     match self.smc_emit(instrs, k) {
                         smc::SiteEmit::None => {}
                         smc::SiteEmit::Check(site) => {
+                            // The interpreter resumes here: a jump into the middle of a site
+                            // must not run the instructions before it again.
                             let what = Self::smc_what(site);
                             let gap = format!(
                                 "return ctx.translation_gap_cont({:#x}, {what:?});",
-                                site.start
+                                instr.iced.ip32()
                             );
                             self.gen_smc_check(site, instr.iced.ip32(), &gap, "ctx.memory");
                         }
