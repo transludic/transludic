@@ -151,6 +151,11 @@ pub struct PsKey {
     /// User clip planes: the clip distance interpolators to test (wgsl::clip_vec4s; WebGPU
     /// only).
     pub clip: u8,
+    /// Direct3D-immediate-mode colour keying (D3DRENDERSTATE_COLORKEYENABLE with a stage-0
+    /// texture that has a source colour key): stage 0's texel is discarded when it lies in the
+    /// key's range (State::color_key). Wine: wined3d_ffp_get_fs_settings color_key_enabled,
+    /// glsl_shader.c shader_glsl_generate_colour_key_test.
+    pub color_key: bool,
 }
 
 // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)
@@ -476,6 +481,12 @@ fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 
     let _ = writeln!(out, "    {d}{m} = {e};");
 }
 
+/// Stage `i` samples its texture: its ops read it, or (stage 0) the colour key tests it (Wine:
+/// shader_glsl_generate_ffp_fragment_shader samples stage 0 for color_key_enabled).
+pub(super) fn samples(k: &PsKey, i: usize, st: &Stage) -> bool {
+    uses_texture(st) || (i == 0 && k.color_key)
+}
+
 fn uses_texture(st: &Stage) -> bool {
     let any = |args: [u8; 3]| args.iter().any(|&a| a & ta::SELECTMASK == ta::TEXTURE);
     any(st.carg)
@@ -497,9 +508,12 @@ pub fn fragment(k: &PsKey) -> String {
     s.push_str(glsl::VARYINGS_IN);
     s.push_str(glsl::FRAG_COMMON_UNIFORMS);
     s.push_str("uniform vec4 u_tfactor;\nuniform vec4 u_tssconst[8];\nuniform vec4 u_bumpenv[8];\nuniform vec2 u_bumplum[8];\n");
+    if k.color_key {
+        s.push_str("uniform vec4 u_colorkey[2];\n");
+    }
     let n = (k.count as usize).min(8);
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if uses_texture(st) {
+        if samples(k, i, st) {
             let t = match st.tex_type {
                 1 => "samplerCube",
                 2 => "sampler3D",
@@ -513,7 +527,7 @@ pub fn fragment(k: &PsKey) -> String {
         "    vec4 ret = d3d_c0;\n    vec4 temp_reg = vec4(0.0);\n    vec4 arg0, arg1, arg2;\n",
     );
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if !uses_texture(st) {
+        if !samples(k, i, st) {
             let _ = writeln!(s, "    vec4 tex{i} = vec4(1.0);");
             continue;
         }
@@ -548,6 +562,12 @@ pub fn fragment(k: &PsKey) -> String {
                 "    tex{i}.rgb *= clamp(tex{b}.z * u_bumplum[{b}].x + u_bumplum[{b}].y, 0.0, 1.0);"
             );
         }
+    }
+    if k.color_key && n > 0 {
+        // Wine: shader_glsl_generate_colour_key_test (low and high carry the half-step slop).
+        s.push_str(
+            "    if (all(greaterThanEqual(tex0, u_colorkey[0])) && all(lessThan(tex0, u_colorkey[1])))\n        discard;\n",
+        );
     }
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {

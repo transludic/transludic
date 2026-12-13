@@ -727,6 +727,24 @@ pub(crate) fn unicode_to_cp1252(u: u16) -> Option<u8> {
     }
 }
 
+/// MultiByteToWideChar's conversion of `src` from `code_page` (already resolved by
+/// thread_code_page), for callers in other DLLs: gdi32's "A" text functions convert through the
+/// DC font's code page (Wine: dlls/gdi32/text.c text_mbtowc).
+// Wine: dlls/kernelbase/locale.c MultiByteToWideChar (mbstowcs_sbcs, mbstowcs_dbcs, utf8)
+pub(crate) fn mb_to_unicode(code_page: u32, flags: u32, src: &[u8]) -> Vec<u16> {
+    if code_page == CP_UTF8 {
+        String::from_utf8_lossy(src).encode_utf16().collect()
+    } else if let Some(default) = dbcs_default(code_page) {
+        dbcs_to_unicode(code_page, default, src)
+    } else {
+        // Wine: dlls/kernelbase/locale.c mbstowcs_sbcs (MB_USEGLYPHCHARS: the glyph table, which
+        // only 437 of ours has).
+        let cp = Sbcs::of(code_page);
+        let glyphs = flags & MB_USEGLYPHCHARS != 0;
+        src.iter().map(|&b| cp.to_unicode(b, glyphs)).collect()
+    }
+}
+
 /// Convert between the ANSI code page (Windows-1252, or UTF-8 when asked for) and UTF-16.
 /// Lengths of -1 mean "nul-terminated, including the nul"; a destination size of 0 asks for
 /// the size needed.
@@ -767,17 +785,7 @@ pub fn MultiByteToWideChar(
             }
         },
     };
-    let out: Vec<u16> = if CodePage == CP_UTF8 {
-        String::from_utf8_lossy(&src).encode_utf16().collect()
-    } else if let Some(default) = dbcs_default(CodePage) {
-        dbcs_to_unicode(CodePage, default, &src)
-    } else {
-        // Wine: dlls/kernelbase/locale.c mbstowcs_sbcs (MB_USEGLYPHCHARS: the glyph table, which
-        // only 437 of ours has).
-        let cp = Sbcs::of(CodePage);
-        let glyphs = dwFlags & MB_USEGLYPHCHARS != 0;
-        src.iter().map(|&b| cp.to_unicode(b, glyphs)).collect()
-    };
+    let out = mb_to_unicode(CodePage, dwFlags, &src);
     if cchWideChar == 0 {
         return out.len() as i32;
     }
