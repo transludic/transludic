@@ -3,7 +3,7 @@
 //! forced one is a real pointer; DeleteCriticalSection sets it NULL.
 
 use super::*;
-use crate::test_util::context;
+use crate::test_util::{context, in_own_process};
 
 const CS: u32 = 0x2000;
 const FORCE_DEBUG_INFO: u32 = 0x1000_0000; // RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO
@@ -21,8 +21,18 @@ fn debug_info(ctx: &runtime::Context) -> u32 {
 
 #[test]
 fn critical_section_debug_info() {
+    in_own_process(
+        concat!(module_path!(), "::critical_section_debug_info"),
+        debug_info_checks,
+    );
+}
+
+fn debug_info_checks() {
     let mut ctx = context();
     init_state(0x40_0000, 0..0);
+    // A process heap in the 64 KB test memory, as a real process has (the forced
+    // RTL_CRITICAL_SECTION_DEBUG comes from it, as RtlInitializeCriticalSectionEx's does).
+    lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
     zero(&mut ctx);
     InitializeCriticalSection(&mut ctx, CS);
     assert_eq!(debug_info(&ctx), u32::MAX);
