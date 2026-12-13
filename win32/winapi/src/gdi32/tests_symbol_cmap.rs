@@ -28,9 +28,13 @@ fn symbol_dc(ctx: &mut runtime::Context, face: &[u8]) -> HDC {
 #[test]
 fn symbol_faces_map_their_characters() {
     let mut ctx = context();
-    for face in [&b"Wingdings\0"[..], b"Symbol\0"] {
+    // Wine's wingding.ttf is a subset: 'G' and 'l' are among its characters (U+F047, U+F06C).
+    for (face, c) in [
+        (&b"Wingdings\0"[..], [0x47u16, 0x6c, 0xf047]),
+        (b"Symbol\0", [0x41, 0x42, 0xf041]),
+    ] {
         let hdc = symbol_dc(&mut ctx, face);
-        for (i, c) in [0x41u16, 0x42, 0xf041].into_iter().enumerate() {
+        for (i, c) in c.into_iter().enumerate() {
             ctx.memory.write::<u16>(TEXT + 2 * i as u32, c);
         }
         assert_eq!(
@@ -42,8 +46,8 @@ fn symbol_faces_map_their_characters() {
             .collect();
         let name = String::from_utf8_lossy(face);
         assert!(!idx.contains(&0xffff), "{name}: missing glyphs {idx:x?}");
-        assert_ne!(idx[0], idx[1], "{name}: 'A' and 'B' are one glyph");
-        assert_eq!(idx[0], idx[2], "{name}: 'A' and U+F041 differ");
+        assert_ne!(idx[0], idx[1], "{name}: two characters are one glyph");
+        assert_eq!(idx[0], idx[2], "{name}: a byte and U+F000 + it differ");
     }
 }
 
@@ -53,14 +57,14 @@ fn symbol_glyph_bitmaps_differ() {
     let hdc = symbol_dc(&mut ctx, b"Wingdings\0");
     let mat2 = [0u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
     crate::guest::write_bytes(&mut ctx.memory, MAT2, &mat2);
-    let a = GetGlyphOutlineW(&mut ctx, hdc, 0x41, GGO_BITMAP, GM, 0x4000, BITS_A, MAT2);
-    let b = GetGlyphOutlineW(&mut ctx, hdc, 0x4a, GGO_BITMAP, GM, 0x4000, BITS_B, MAT2);
+    let a = GetGlyphOutlineW(&mut ctx, hdc, 0x47, GGO_BITMAP, GM, 0x4000, BITS_A, MAT2);
+    let b = GetGlyphOutlineW(&mut ctx, hdc, 0x6c, GGO_BITMAP, GM, 0x4000, BITS_B, MAT2);
     assert!(a != 0xffff_ffff && b != 0xffff_ffff && a > 0 && b > 0);
     let bits =
         |at: u32, n: u32| -> Vec<u8> { (0..n).map(|i| ctx.memory.read::<u8>(at + i)).collect() };
     assert_ne!(
         bits(BITS_A, a),
         bits(BITS_B, b),
-        "'A' and 'J' draw the same glyph (.notdef?)"
+        "'G' and 'l' draw the same glyph (.notdef?)"
     );
 }
