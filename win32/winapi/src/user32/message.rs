@@ -363,8 +363,9 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
 /// Wine: dlls/win32u/input.c NtUserGetQueueStatus: flags outside QS_ALLINPUT,
 /// QS_ALLPOSTMESSAGE and QS_SMRESULT are ERROR_INVALID_FLAGS and 0; else MAKELONG(changed
 /// bits, wake bits) of `flags`, and the changed bits of `flags` are cleared (server/queue.c
-/// get_queue_status). No cross-thread sent messages wait here, so QS_SENDMESSAGE and
-/// QS_SMRESULT are never set.
+/// get_queue_status). The only cross-thread sent messages waiting here are the host's focus
+/// changes (activate::WM_HOST_FOCUS markers, issue 1626): they set QS_SENDMESSAGE. QS_SMRESULT
+/// is never set.
 #[win32_derive::dllexport]
 pub fn GetQueueStatus(ctx: &mut Context, flags: u32) -> u32 {
     const ERROR_INVALID_FLAGS: u32 = 1004;

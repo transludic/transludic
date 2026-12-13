@@ -255,3 +255,162 @@ fn host_deactivate_reaches_get_message() {
         },
     );
 }
+
+/// Like wndproc, and on the message `on` (with wParam `wparam`) the procedure first injects the
+/// host focus change `inject` and pumps the queue once, as a pause loop or a surface restore in
+/// a WM_ACTIVATEAPP handler does. The injection is armed by setting the returned cell (after the
+/// window's own activation at creation).
+fn wndproc_pumping(
+    calls: &Calls,
+    on: u32,
+    wparam: u32,
+) -> std::rc::Rc<std::cell::Cell<Option<host::Message>>> {
+    let calls = calls.clone();
+    let armed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let inject = armed.clone();
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+            if matches!(
+                a[1],
+                WM_ACTIVATE
+                    | WM_SETFOCUS
+                    | WM_KILLFOCUS
+                    | WM_ACTIVATEAPP
+                    | WM_NCACTIVATE
+                    | WM_QUERYNEWPALETTE
+            ) {
+                calls.borrow_mut().push([a[0], a[1], a[2], a[3]]);
+            }
+            if a[1] == on && a[2] == wparam {
+                if let Some(m) = inject.take() {
+                    super::input::inject_host(m);
+                    let at = MSGP + 0x40;
+                    PeekMessageA(ctx, Ptr::new(at), HWND::null(), 0, 0, PM_REMOVE);
+                }
+            }
+            ctx.cpu.regs.eax = (a[1] == WM_NCCREATE || a[1] == WM_NCACTIVATE) as u32;
+        }))
+    });
+    armed
+}
+
+const LOSS_LEN: usize = 4;
+
+fn assert_loss(got: &[[u32; 4]], w: u32) {
+    assert_eq!(got.len(), LOSS_LEN, "{got:x?}");
+    assert_eq!(got[0], [w, WM_NCACTIVATE, 0, 0]);
+    assert_eq!(got[1], [w, WM_ACTIVATE, 0, 0]);
+    assert_eq!(got[2][..3], [w, WM_ACTIVATEAPP, 0]);
+    assert_eq!(got[3], [w, WM_KILLFOCUS, 0, 0]);
+}
+
+fn assert_return(got: &[[u32; 4]], w: u32) {
+    assert_eq!(
+        got,
+        [
+            [w, WM_QUERYNEWPALETTE, 0, 0],
+            [w, WM_ACTIVATEAPP, 1, 0],
+            [w, WM_NCACTIVATE, 1, 0],
+            [w, WM_ACTIVATE, 1, 0],
+            [w, WM_SETFOCUS, 0, 0],
+        ],
+        "{got:x?}"
+    );
+}
+
+/// The return arrives while the loss is being delivered: WM_ACTIVATEAPP(FALSE)'s handler pumps
+/// the queue. The return is delivered after the loss's sends, not dropped: the program hears
+/// WM_ACTIVATEAPP(TRUE) and its window is active and focused again.
+#[test]
+fn host_activate_during_deactivate_delivery() {
+    in_own_process(
+        concat!(module_path!(), "::host_activate_during_deactivate_delivery"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            let arm = wndproc_pumping(&calls, WM_ACTIVATEAPP, 0);
+            let w = table_window(ctx);
+            pump(ctx);
+            arm.set(Some(host::Message::Activate));
+            calls.borrow_mut().clear();
+            super::input::inject_host(host::Message::Deactivate);
+            assert!(pump(ctx).is_empty(), "sent, not posted");
+            let got = calls.borrow().clone();
+            assert!(got.len() >= LOSS_LEN, "{got:x?}");
+            assert_loss(&got[..LOSS_LEN], w);
+            assert_return(&got[LOSS_LEN..], w);
+            assert_eq!(GetActiveWindow(ctx).to_raw(), w);
+            assert_eq!(GetFocus(ctx).to_raw(), w);
+            assert_eq!(GetForegroundWindow(ctx).to_raw(), w);
+        },
+    );
+}
+
+/// The mirror: a loss arrives while the return is being delivered (WM_ACTIVATEAPP(TRUE)'s
+/// handler pumps). The return's sends finish first, then the loss is delivered.
+#[test]
+fn host_deactivate_during_activate_delivery() {
+    in_own_process(
+        concat!(module_path!(), "::host_deactivate_during_activate_delivery"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            let arm = wndproc_pumping(&calls, WM_ACTIVATEAPP, 1);
+            let w = table_window(ctx);
+            pump(ctx);
+            super::input::inject_host(host::Message::Deactivate);
+            pump(ctx);
+            assert!(GetActiveWindow(ctx).is_null());
+            arm.set(Some(host::Message::Deactivate));
+            calls.borrow_mut().clear();
+            super::input::inject_host(host::Message::Activate);
+            assert!(pump(ctx).is_empty(), "sent, not posted");
+            let got = calls.borrow().clone();
+            assert!(got.len() >= 5, "{got:x?}");
+            assert_return(&got[..5], w);
+            assert_loss(&got[5..], w);
+            assert!(GetActiveWindow(ctx).is_null());
+            assert!(GetFocus(ctx).is_null());
+            assert_ne!(GetForegroundWindow(ctx).to_raw(), w);
+        },
+    );
+}
+
+/// A filtered PM_NOREMOVE peek (keyboard messages only) delivers a waiting loss, as Windows
+/// processes sent messages on any peek, and returns no message: the internal marker is
+/// consumed, never returned, and isn't left in the queue.
+#[test]
+fn host_deactivate_filtered_noremove_peek() {
+    in_own_process(
+        concat!(module_path!(), "::host_deactivate_filtered_noremove_peek"),
+        || {
+            const PM_NOREMOVE: u32 = 0;
+            const WM_KEYFIRST: u32 = 0x0100;
+            const WM_KEYLAST: u32 = 0x0109;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            let w = table_window(ctx);
+            pump(ctx);
+            calls.borrow_mut().clear();
+            super::input::inject_host(host::Message::Deactivate);
+            assert!(!PeekMessageA(
+                ctx,
+                Ptr::new(MSGP),
+                HWND::null(),
+                WM_KEYFIRST,
+                WM_KEYLAST,
+                PM_NOREMOVE
+            ));
+            assert_loss(&calls.borrow(), w);
+            // No sent message waits (the marker's QS_SENDMESSAGE wake bit is gone with it).
+            let qs = GetQueueStatus(ctx, super::message::QS_SENDMESSAGE);
+            assert_eq!(qs, 0, "marker left in the queue: {qs:#x}");
+            assert!(pump(ctx).is_empty());
+            assert_eq!(calls.borrow().len(), LOSS_LEN, "{:x?}", calls.borrow());
+        },
+    );
+}

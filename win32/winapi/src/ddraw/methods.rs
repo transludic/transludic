@@ -1261,9 +1261,9 @@ thread_local! {
 /// WINED3D_RESTORE_MODE_ON_ACTIVATE and
 /// WINED3D_FOCUS_MESSAGES; issue 1239; tests/ddraw1.c test_coop_level_mode_set,
 /// exclusive_focus_loss_messages and exclusive_focus_restore_messages).
-/// - Activated, only after a deactivation (DirectDraw::device_lost; the web host's Activate sends
-///   WM_ACTIVATEAPP(TRUE) on every focus return, Windows only after a loss): a minimized window
-///   is restored (the web host has no taskbar to do it), the window takes the swapchain mode's
+/// - Activated, only after a deactivation (DirectDraw::device_lost; the host's focus return
+///   follows its loss, as on Windows, but a program may send WM_ACTIVATEAPP(TRUE) itself): a
+///   minimized window is restored (the web host has no taskbar to do it), the window takes the swapchain mode's
 ///   size (SetWindowPos(NULL, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER)), then that mode is set
 ///   again; a change refits the window and
 ///   is broadcast as for SetDisplayMode, and the surfaces are lost
@@ -1301,7 +1301,7 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         crate::faked::faked!(
             kind: "differs",
             "ddraw",
-            "exclusive window's WM_ACTIVATEAPP(TRUE) with no deactivation before it (the web host's focus return) does nothing (Wine reapplies the mode on every one)"
+            "exclusive window's WM_ACTIVATEAPP(TRUE) with no deactivation before it (a program's own) does nothing (Wine reapplies the mode on every one)"
         );
         return;
     };

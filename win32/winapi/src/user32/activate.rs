@@ -475,11 +475,48 @@ fn host_lost() -> std::sync::MutexGuard<'static, Option<u32>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+thread_local! {
+    /// Host focus changes not yet delivered, in arrival order, and whether a delivery is running
+    /// (a window procedure's PeekMessage/GetMessage inside one of its sends takes the next).
+    static HOST_FOCUS_PENDING: std::cell::RefCell<std::collections::VecDeque<bool>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static HOST_FOCUS_DELIVERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The host's focus changed (host::Message::Deactivate / Activate, issue 1626), delivered on the
 /// main thread inside PeekMessage/GetMessage, as Windows delivers the other thread's sent
 /// messages there. A loss is another application taking the foreground; a return, the user
 /// switching back. A second loss, or a return without a loss before it, changes nothing.
+///
+/// Not re-entrant: a change that arrives while one is being delivered (the program's
+/// WM_ACTIVATEAPP or WM_KILLFOCUS handler pumps messages, as old games' pause loops and DDraw
+/// surface restores do) waits, and the outer call delivers it once its own sends are done, in
+/// order (issue 1626 review: a return heard inside the loss's sends was dropped). A handler
+/// that waits inside the loss's sends for the return hears it only after it returns.
 pub(crate) fn host_focus(ctx: &mut Context, active: bool) {
+    HOST_FOCUS_PENDING.with(|p| p.borrow_mut().push_back(active));
+    if HOST_FOCUS_DELIVERING.with(|d| d.replace(true)) {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "host focus change during another's delivery (a handler pumping messages) waits until that delivery ends (Windows delivers it nested)"
+        );
+        return;
+    }
+    /// Clears the flag however the delivery ends (a panic in a window procedure included).
+    struct Delivering;
+    impl Drop for Delivering {
+        fn drop(&mut self) {
+            HOST_FOCUS_DELIVERING.with(|d| d.set(false));
+        }
+    }
+    let _delivering = Delivering;
+    while let Some(active) = HOST_FOCUS_PENDING.with(|p| p.borrow_mut().pop_front()) {
+        apply_host_focus(ctx, active);
+    }
+}
+
+fn apply_host_focus(ctx: &mut Context, active: bool) {
     let lost = *host_lost();
     match (active, lost) {
         (false, None) => {
