@@ -979,6 +979,114 @@ pub fn MapVirtualKeyExA(ctx: &mut Context, uCode: u32, uMapType: u32, _dwhkl: u3
     MapVirtualKeyA(ctx, uCode, uMapType)
 }
 
+/// No character for this shift state (the keyboard tables' WCH_NONE).
+const WCH_NONE: u16 = 0xf000;
+
+/// The US layout's characters by virtual key, one per shift state (none, shift, control,
+/// control+shift), in the order VkKeyScan searches them: the first match wins, so '*' is
+/// shift+8 rather than the keypad's VK_MULTIPLY and '0' the digit row's key. The keypad digits
+/// follow the digit row and so are never a VkKeyScan answer; they are left out.
+/// Wine: dlls/win32u/input.c vk_to_wchars3, vk_to_wchars4, vk_to_wchars2 (data, US layout).
+const US_VK_CHARS: &[(u8, &[u16])] = &[
+    (0xdb, &[0x5b, 0x7b, 0x1b]), // VK_OEM_4 [ {
+    (0xdd, &[0x5d, 0x7d, 0x1d]), // VK_OEM_6 ] }
+    (0xdc, &[0x5c, 0x7c, 0x1c]), // VK_OEM_5 \ |
+    (0xe2, &[0x5c, 0x7c, 0x1c]), // VK_OEM_102
+    (0x08, &[0x08, 0x08, 0x7f]), // VK_BACK
+    (0x1b, &[0x1b, 0x1b, 0x1b]), // VK_ESCAPE
+    (0x0d, &[0x0d, 0x0d, 0x0a]), // VK_RETURN
+    (0x20, &[0x20, 0x20, 0x20]), // VK_SPACE
+    (0x03, &[0x03, 0x03, 0x03]), // VK_CANCEL
+    (b'2', &[0x32, 0x40, WCH_NONE, 0x00]),
+    (b'6', &[0x36, 0x5e, WCH_NONE, 0x1e]),
+    (0xbd, &[0x2d, 0x5f, WCH_NONE, 0x1f]), // VK_OEM_MINUS - _
+    (0xc0, &[0x60, 0x7e]),                 // VK_OEM_3 ` ~
+    (b'1', &[0x31, 0x21]),
+    (b'3', &[0x33, 0x23]),
+    (b'4', &[0x34, 0x24]),
+    (b'5', &[0x35, 0x25]),
+    (b'7', &[0x37, 0x26]),
+    (b'8', &[0x38, 0x2a]),
+    (b'9', &[0x39, 0x28]),
+    (b'0', &[0x30, 0x29]),
+    (0xbb, &[0x3d, 0x2b]), // VK_OEM_PLUS = +
+    (0xba, &[0x3b, 0x3a]), // VK_OEM_1 ; :
+    (0xde, &[0x27, 0x22]), // VK_OEM_7 ' "
+    (0xbc, &[0x2c, 0x3c]), // VK_OEM_COMMA
+    (0xbe, &[0x2e, 0x3e]), // VK_OEM_PERIOD
+    (0xbf, &[0x2f, 0x3f]), // VK_OEM_2 / ?
+    (0x6e, &[0x2e, 0x2e]), // VK_DECIMAL
+    (0x09, &[0x09, 0x09]), // VK_TAB
+    (0x6b, &[0x2b, 0x2b]), // VK_ADD
+    (0x6f, &[0x2f, 0x2f]), // VK_DIVIDE
+    (0x6a, &[0x2a, 0x2a]), // VK_MULTIPLY
+    (0x6d, &[0x2d, 0x2d]), // VK_SUBTRACT
+];
+
+/// The virtual key (low byte) and shift state (high byte: 1 shift, 2 control, 4 alt) that type
+/// `ch` on the US layout, -1 if none does. Our own lookup over the layout's facts.
+/// Wine: dlls/win32u/input.c kbd_tables_wchar_to_vkey: escape first; then the tables, letters
+/// by their lower and upper case (the tables list the letter keys among the two-state keys,
+/// after VK_OEM_7; no other key types a letter, so their place doesn't change an answer);
+/// then control+letter for 1..=0x1a; 0 for other ASCII, -1 beyond.
+fn us_vk_key_scan(ch: u16) -> i16 {
+    if ch == 0x1b {
+        return 0x1b; // VK_ESCAPE
+    }
+    if let Ok(b) = u8::try_from(ch) {
+        if b.is_ascii_lowercase() {
+            return i16::from(b.to_ascii_uppercase());
+        }
+        if b.is_ascii_uppercase() {
+            return 0x100 | i16::from(b);
+        }
+    }
+    for &(vk, chars) in US_VK_CHARS {
+        if let Some(state) = chars.iter().position(|&c| c != WCH_NONE && c == ch) {
+            // Shift states 0..=3 are modifier bits 0..=3 on the US layout (its ModNumber table
+            // maps bits 0-3 to themselves).
+            return ((state as i16) << 8) | i16::from(vk);
+        }
+    }
+    match ch {
+        0x01..=0x1a => 0x200 | (0x40 + ch as i16), // control + A..Z
+        0x80.. => -1,
+        _ => 0,
+    }
+}
+
+/// Wine: dlls/user32/input.c VkKeyScanW -> NtUserVkKeyScanEx with the (US) layout.
+#[win32_derive::dllexport]
+pub fn VkKeyScanW(_ctx: &mut Context, ch: u16) -> i16 {
+    us_vk_key_scan(ch)
+}
+
+/// Wine: dlls/user32/input.c VkKeyScanA: the character through the ANSI code page (1252, single
+/// byte: no lead bytes; ASCII stays ASCII and 0x80-0xff become characters past ASCII, which no
+/// US key types), then VkKeyScanW.
+#[win32_derive::dllexport]
+pub fn VkKeyScanA(_ctx: &mut Context, ch: u32) -> i16 {
+    // A CHAR argument: its stack slot's low byte.
+    let ch = ch as u8;
+    if ch >= 0x80 {
+        -1
+    } else {
+        us_vk_key_scan(u16::from(ch))
+    }
+}
+
+/// Wine: dlls/user32/input.c VkKeyScanExA; every layout handle is the US layout here.
+#[win32_derive::dllexport]
+pub fn VkKeyScanExA(ctx: &mut Context, ch: u32, _dwhkl: u32) -> i16 {
+    VkKeyScanA(ctx, ch)
+}
+
+/// Wine: dlls/win32u/input.c NtUserVkKeyScanEx; every layout handle is the US layout here.
+#[win32_derive::dllexport]
+pub fn VkKeyScanExW(ctx: &mut Context, ch: u16, _dwhkl: u32) -> i16 {
+    VkKeyScanW(ctx, ch)
+}
+
 /// ToAsciiEx: ToAscii, for the one (US) layout there is.
 #[win32_derive::dllexport]
 pub fn ToAsciiEx(
