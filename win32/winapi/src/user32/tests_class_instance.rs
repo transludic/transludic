@@ -45,7 +45,7 @@ fn info(ctx: &mut runtime::Context, inst: u32, name: &str) -> Option<(String, u3
     }
     let menu = ctx.memory.read::<u32>(OUT + 32);
     let menu = crate::user32::guestmem::str_a(&ctx.memory, menu).unwrap_or_default();
-    Some((menu, ctx.memory.read::<u32>(OUT + 20)))
+    Some((menu, ctx.memory.read::<u32>(OUT + 16)))
 }
 
 fn create(ctx: &mut runtime::Context, name: &str, inst: u32) -> HWND {
