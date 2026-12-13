@@ -340,8 +340,11 @@ impl RmRegs {
 fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
     let rm = RmRegs::read(ctx, at);
     crate::services::note_int(n, rm.eax as u16);
-    let v = n as u32 * 4;
-    let vector = (ctx.memory.read::<u16>(v + 2), ctx.memory.read::<u16>(v));
+    let v = (n as u32).wrapping_mul(4);
+    let vector = (
+        ctx.memory.read::<u16>(v.wrapping_add(2)),
+        ctx.memory.read::<u16>(v),
+    );
     if program_vector(n, vector) {
         run_rm_code(ctx, at, vector, Frame::Int);
         return;
@@ -379,8 +382,8 @@ fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
 /// protected-mode interrupts run. Returns ES as the service leaves it.
 fn rm_service(ctx: &mut Context, n: u8, ds: u16, es: u16) -> u16 {
     let real = bios::Real {
-        es: es as u32 * 16,
-        ds: ds as u32 * 16,
+        es: (es as u32).wrapping_mul(16),
+        ds: (ds as u32).wrapping_mul(16),
     };
     let mut sim_es = es;
     match n {
@@ -473,8 +476,11 @@ struct DosRealHost;
 
 impl runtime::interp_api::RealHost for DosRealHost {
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
-        let v = n as u32 * 4;
-        let vector = (ctx.memory.read::<u16>(v + 2), ctx.memory.read::<u16>(v));
+        let v = (n as u32).wrapping_mul(4);
+        let vector = (
+            ctx.memory.read::<u16>(v.wrapping_add(2)),
+            ctx.memory.read::<u16>(v),
+        );
         if program_vector(n, vector) {
             return false;
         }
@@ -493,8 +499,11 @@ impl runtime::interp_api::RealHost for DosRealHost {
 /// handler runs if it installed one in the IVT (a real-mode sound driver's IRQ handler). False
 /// if the vector is still the BIOS's.
 pub(super) fn reflect_irq(ctx: &mut Context, vector: u8) -> bool {
-    let v = vector as u32 * 4;
-    let target = (ctx.memory.read::<u16>(v + 2), ctx.memory.read::<u16>(v));
+    let v = (vector as u32).wrapping_mul(4);
+    let target = (
+        ctx.memory.read::<u16>(v.wrapping_add(2)),
+        ctx.memory.read::<u16>(v),
+    );
     if !program_vector(vector, target) {
         return false;
     }
@@ -551,7 +560,9 @@ fn run_rm_code(ctx: &mut Context, at: u32, target: (u16, u16), frame: Frame) {
     };
     ctx.cpu.flags = runtime::Flags::from_bits_retain(rm.flags as u32);
     for k in (0..words.min(0x100)).rev() {
-        let w = ctx.memory.read::<u16>(pm_stack.wrapping_add(k * 2));
+        let w = ctx
+            .memory
+            .read::<u16>(pm_stack.wrapping_add(k.wrapping_mul(2)));
         ctx.push16(w);
     }
     if frame != Frame::Far {
