@@ -165,10 +165,42 @@ const SYSTEM_CLASSES: &[&str] = &[
     "tooltips_class32",
 ];
 
+/// Builtin classes user32 doesn't model yet, registered as DefWindowProc stand-ins (issue 1549):
+/// user32's own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls. Their
+/// controls' messages do nothing, so registering one is logged (faked!).
+const STAND_IN_CLASSES: &[&str] = &[
+    "combolbox",
+    "message",
+    "ime",
+    "msctls_statusbar32",
+    "toolbarwindow32",
+    "msctls_updown32",
+    "sysheader32",
+    "rebarwindow32",
+    "msctls_hotkey32",
+    "sysanimate32",
+    "sysdatetimepick32",
+    "sysmonthcal32",
+    "sysipaddress32",
+    "comboboxex32",
+    "syspager",
+    "nativefontctl",
+];
+
 fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     let Err(name) = key else { return };
-    if !SYSTEM_CLASSES.contains(&name.as_str()) || find_class_registered(key).is_some() {
+    let stand_in = STAND_IN_CLASSES.contains(&name.as_str());
+    if !(stand_in || SYSTEM_CLASSES.contains(&name.as_str()))
+        || find_class_registered(key).is_some()
+    {
         return;
+    }
+    if stand_in {
+        crate::faked::faked!(
+            "user32",
+            "a builtin class user32 doesn't model (ComboLBox, Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
+        );
+        log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
     }
     // DefWindowProc, as the program has it: W, else A (a program importing only one has only
     // that one; Prey's engine imports DefWindowProcA); 0 (call_wndproc's DefWindowProc) with
@@ -1255,7 +1287,10 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             return old;
         }
         if index == GWL_EXSTYLE {
-            // Wine: set_window_long GWL_EXSTYLE: WS_EX_WINDOWEDGE follows the style (fix_exstyle).
+            // Wine: set_window_long GWL_EXSTYLE: WS_EX_TOPMOST only changes through SetWindowPos,
+            // and WS_EX_WINDOWEDGE follows the style (fix_exstyle).
+            const WS_EX_TOPMOST: u32 = 0x8;
+            let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
             return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
         }
         let slot = match index {
