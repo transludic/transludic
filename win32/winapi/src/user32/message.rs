@@ -151,20 +151,29 @@ fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
         wParam |= MK::RBUTTON;
     }
 
+    // pt: the screen position (canvas + canvas_origin); lParam: hwnd's client coordinates, the
+    // screen position less its client origin (the canvas position for a windowed host window),
+    // WM_MOUSEWHEEL's the screen position (wheel). Wine: server/queue.c queue_mouse_message
+    // (msg->x/y: screen), dlls/win32u/message.c process_mouse_message (map to the client).
+    let (ox, oy) = super::window::canvas_origin();
+    let (sx, sy) = (
+        (message.x as i32).wrapping_add(ox),
+        (message.y as i32).wrapping_add(oy),
+    );
+    let (cx, cy) = super::wnd::client_offset(hwnd.to_raw())
+        .map_or((message.x as i32, message.y as i32), |(hx, hy)| {
+            (sx.wrapping_sub(hx), sy.wrapping_sub(hy))
+        });
     MSG {
         hwnd,
         message: wm as u32,
         wParam: wParam.bits(),
-        lParam: (message.y as u16 as u32) << 16 | message.x as u16 as u32,
+        lParam: (cy as u16 as u32) << 16 | cx as u16 as u32,
         // When the event happened, where the host knows (the page's event.timeStamp), else now.
         // Wine: server/queue.c queue_mouse_message (input->mouse.time, else the cursor's last
         // change).
         time: message.time.unwrap_or_else(|| host::host().time()),
-        // TODO: screen coordinates
-        pt: POINT {
-            x: message.x as i32,
-            y: message.y as i32,
-        },
+        pt: POINT { x: sx, y: sy },
     }
 }
 
@@ -233,10 +242,12 @@ pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
 /// hands them to the thread as its message time and position when the message is taken).
 pub(crate) fn message_stamp() -> (u32, POINT) {
     let time = crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32;
+    let (ox, oy) = super::window::canvas_origin();
     let pt = match state().input.try_borrow() {
+        // (The screen position: canvas + canvas_origin.)
         Ok(input) => POINT {
-            x: input.mouse.x,
-            y: input.mouse.y,
+            x: input.mouse.x.wrapping_add(ox),
+            y: input.mouse.y.wrapping_add(oy),
         },
         Err(_) => POINT::default(), // (mid-update: not reachable from the posting paths)
     };
@@ -804,6 +815,8 @@ impl MessageQueue {
             &input.mouse.at(input.mouse.x, input.mouse.y),
         );
         msg.wParam |= (delta as i16 as u16 as u32) << 16;
+        // MSDN WM_MOUSEWHEEL: lParam is the cursor's screen position.
+        msg.lParam = (msg.pt.y as u16 as u32) << 16 | msg.pt.x as u16 as u32;
         drop(input);
         self.push_back(msg, QS_MOUSEBUTTON);
     }
@@ -1930,10 +1943,9 @@ fn note_consumed(msg: &MSG) {
     if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&msg.message)
         && msg.message != WM::MOUSEWHEEL as u32
     {
-        host::note_cursor(
-            msg.lParam as u16 as i16 as i32,
-            (msg.lParam >> 16) as u16 as i16 as i32,
-        );
+        // (In canvas coordinates: pt less the canvas origin.)
+        let (ox, oy) = super::window::canvas_origin();
+        host::note_cursor(msg.pt.x.wrapping_sub(ox), msg.pt.y.wrapping_sub(oy));
     }
 }
 

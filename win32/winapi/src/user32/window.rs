@@ -1697,25 +1697,67 @@ pub fn GetCursor(_ctx: &mut Context) -> u32 {
     CURSOR.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where the host canvas's (0,0) is on the screen. While the canvas shows the host window's
+/// client area (a windowed program, a DDSCL_NORMAL primary's included: ddraw present_origin),
+/// that client area's screen origin, so screen = canvas + it; while the canvas is the screen (a
+/// display mode's canvas, DirectDraw's exclusive window being fit to the mode, or exclusive
+/// DirectDraw: the primary is the screen), (0,0). The cursor (input.mouse) and DirectInput
+/// stay in canvas coordinates; GetCursorPos, SetCursorPos, MSG.pt and GetMessagePos convert.
+pub(crate) fn canvas_origin() -> (i32, i32) {
+    let host = {
+        let Ok(slot) = state().window.try_borrow() else {
+            return (0, 0);
+        };
+        let Some(w) = slot.as_ref() else {
+            return (0, 0);
+        };
+        let Ok(w) = w.try_borrow() else {
+            return (0, 0);
+        };
+        (w.hwnd.to_raw(), w.mode_canvas)
+    };
+    canvas_origin_of(host.0, host.1)
+}
+
+/// canvas_origin for host window `hwnd` whose canvas has a display mode's size (`mode_canvas`)
+/// or not.
+pub(crate) fn canvas_origin_of(hwnd: u32, mode_canvas: bool) -> (i32, i32) {
+    if mode_canvas || super::fullscreen::covering_mode() || crate::ddraw::another_exclusive(0) {
+        return (0, 0);
+    }
+    super::wnd::client_offset(hwnd).unwrap_or((0, 0))
+}
+
+/// Wine: dlls/win32u/input.c NtUserSetCursorPos: the cursor goes to the screen point (X, Y).
 #[win32_derive::dllexport]
 pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // We can't warp the host's cursor, but tracking where the app put it keeps
     // GetCursorPos and DirectInput's relative motion consistent with each other.
-    state().input.borrow_mut().mouse.warp(X, Y);
+    let (ox, oy) = canvas_origin();
+    state()
+        .input
+        .borrow_mut()
+        .mouse
+        .warp(X.wrapping_sub(ox), Y.wrapping_sub(oy));
     true
 }
 
 #[win32_derive::dllexport]
 pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
     crate::user32::pump_host_input();
-    let mouse = &state().input.borrow().mouse;
-    host::note_cursor(mouse.x, mouse.y);
+    let (x, y) = {
+        let mouse = &state().input.borrow().mouse;
+        host::note_cursor(mouse.x, mouse.y);
+        (mouse.x, mouse.y)
+    };
+    // Wine: dlls/win32u/input.c NtUserGetCursorPos: screen coordinates.
+    let (ox, oy) = canvas_origin();
     lpPoint
         .write(
             &mut ctx.memory,
             POINT {
-                x: mouse.x,
-                y: mouse.y,
+                x: x.wrapping_add(ox),
+                y: y.wrapping_add(oy),
             },
         )
         .is_some()
