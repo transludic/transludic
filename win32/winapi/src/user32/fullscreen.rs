@@ -201,7 +201,11 @@ pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
     };
     let flags = v[6];
     if flags & SWP_NOCLIENTMOVE == 0 {
-        let l = ((r.top as u32) & 0xffff) << 16 | ((r.left as u32) & 0xffff);
+        // The client area's origin in the parent's coordinates (Wine: handle_window_pos_changed's
+        // get_client_rect_rel(COORDS_PARENT); issue 1646: the window's origin was sent); the
+        // legacy host window's is its window rect's.
+        let c = super::wnd::client_rect_in_parent(hwnd).unwrap_or(r);
+        let l = ((c.top as u32) & 0xffff) << 16 | ((c.left as u32) & 0xffff);
         super::wnd::send_to_window(ctx, hwnd, WM_MOVE, 0, l);
     }
     // Also on a minimize/maximize/restore (SWP_STATECHANGED) that kept the size, with the
