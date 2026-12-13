@@ -7,6 +7,7 @@ mod console_wine;
 mod cp1252_bestfit;
 mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
+mod atom;
 mod cwd;
 mod datetime_format;
 #[cfg(test)]
@@ -59,6 +60,7 @@ mod whiteout;
 mod wide;
 
 pub use apc::*;
+pub use atom::*;
 pub use change::*;
 pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
 pub use comm::*;
@@ -102,6 +104,8 @@ mod locale_tests;
 mod sort_locale_tests;
 #[cfg(test)]
 mod test_tmpdir;
+#[cfg(test)]
+mod tests_atom;
 #[cfg(test)]
 mod tests_child;
 #[cfg(test)]

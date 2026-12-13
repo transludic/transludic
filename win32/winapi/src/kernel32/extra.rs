@@ -896,12 +896,6 @@ pub fn MulDiv(_ctx: &mut Context, nNumber: i32, nNumerator: i32, nDenominator: i
     i32::try_from(q).unwrap_or(-1)
 }
 
-#[win32_derive::dllexport]
-pub fn GlobalAddAtomW(_ctx: &mut Context, _lpString: u32) -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0xc000);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 // provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
 
 /// FILETIME (100 ns units since 1601) for a SYSTEMTIME.
