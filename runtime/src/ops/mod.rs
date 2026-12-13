@@ -8,6 +8,8 @@ mod shift;
 mod string;
 #[cfg(test)]
 mod tests_retro;
+#[cfg(test)]
+mod tests_stack16;
 
 pub use flags::*;
 pub use math::*;

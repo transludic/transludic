@@ -406,11 +406,7 @@ fn snapshot_get_data() {
         assert_eq!(IDataObject::DAdvise(ctx, s, f, 0, 0, OUT), E_NOTIMPL);
         assert_eq!(IDataObject::DUnadvise(ctx, s, 1), E_NOTIMPL);
         assert_eq!(IDataObject::EnumDAdvise(ctx, s, OUT), E_NOTIMPL);
-        // Refused for now: EnumFormatEtc and GetDataHere.
-        ctx.memory.write::<u32>(OUT, 0xdead_beef);
-        assert_eq!(IDataObject::EnumFormatEtc(ctx, s, 1, OUT), E_NOTIMPL);
-        assert_eq!(ctx.memory.read::<u32>(OUT), 0);
-        assert!(faked_hit("IDataObject::EnumFormatEtc: not implemented yet"));
+        // Refused for now: GetDataHere (EnumFormatEtc: ole32_clip_enum_tests.rs).
         assert_eq!(IDataObject::GetDataHere(ctx, s, f, MED), E_NOTIMPL);
         assert!(faked_hit("IDataObject::GetDataHere: not implemented yet"));
 

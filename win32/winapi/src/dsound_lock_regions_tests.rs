@@ -16,7 +16,7 @@ const DUMMY: u32 = 0xdead_beef;
 /// For the last four, as Wine's test_lock_one: -1 expect NULL (pointer only), -2 expect it left
 /// unchanged, -3 pass NULL as the argument; >= 0 that size, or that offset from the start.
 #[allow(clippy::too_many_arguments)]
-fn lock_one(
+pub(super) fn lock_one(
     ctx: &mut Context,
     line: u32,
     at: u32,
@@ -71,7 +71,15 @@ fn lock_one(
 }
 
 /// As Wine's test_unlock_one: -2 passes 0xdeadbeef, other negatives NULL.
-fn unlock_one(ctx: &mut Context, line: u32, p1: i64, s1: u32, p2: i64, s2: u32, exp: u32) {
+pub(super) fn unlock_one(
+    ctx: &mut Context,
+    line: u32,
+    p1: i64,
+    s1: u32,
+    p2: i64,
+    s2: u32,
+    exp: u32,
+) {
     let ptr = |e: i64| match e {
         -2 => DUMMY,
         e if e < 0 => 0,
@@ -81,7 +89,7 @@ fn unlock_one(ctx: &mut Context, line: u32, p1: i64, s1: u32, p2: i64, s2: u32, 
     assert_eq!(hr, exp, "dsound.c:{line}: Unlock returned {hr:#x}");
 }
 
-fn with_buffer(name: &str, f: impl FnOnce(&mut Context)) {
+pub(super) fn with_buffer(name: &str, f: impl FnOnce(&mut Context)) {
     in_own_process(name, || {
         let mut ctx = context();
         init();
