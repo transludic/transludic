@@ -127,6 +127,8 @@ mod tests_gdifix;
 #[cfg(test)]
 mod tests_get_pixel;
 #[cfg(test)]
+mod tests_glyph_a_cp;
+#[cfg(test)]
 mod tests_glyph_cp;
 #[cfg(test)]
 mod tests_memory_dib;

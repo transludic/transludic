@@ -1716,15 +1716,21 @@ pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u3
     let Some(pairs) = kerning_pairs(hdc) else {
         return 0;
     };
-    let byte = |c: u16| font::ansi_byte(c as u32).filter(|&b| b != b'?' as u32);
-    let ansi: Vec<(u16, u16, i32)> = pairs
-        .iter()
-        .filter_map(|&(a, b, k)| Some((byte(a)? as u16, byte(b)? as u16, k)))
-        .collect();
+    let ansi = kerning_pairs_a(dc_code_page(hdc), &pairs);
     if lpKernPair == 0 {
         return ansi.len() as u32;
     }
     write_kerning_pairs(ctx, &ansi, nPairs, lpKernPair)
+}
+
+/// GetKerningPairsA's pairs: those whose characters both have a byte in code page `cp` (not its
+/// default character, '?'), as bytes.
+pub(super) fn kerning_pairs_a(_cp: u32, pairs: &[(u16, u16, i32)]) -> Vec<(u16, u16, i32)> {
+    let byte = |c: u16| font::ansi_byte(c as u32).filter(|&b| b != b'?' as u32);
+    pairs
+        .iter()
+        .filter_map(|&(a, b, k)| Some((byte(a)? as u16, byte(b)? as u16, k)))
+        .collect()
 }
 
 const GCP_REORDER: u32 = 0x0002;
@@ -2844,31 +2850,37 @@ pub fn ExtTextOutA(
         if text.len() == c as usize {
             return dx;
         }
-        // A double-byte character's offset is the sum of its two bytes' (Wine: ExtTextOutA).
         let bytes = guest::bytes(&ctx.memory, lpString, c as usize).unwrap_or_default();
-        let mut out = Vec::with_capacity(text.len().saturating_mul(n));
-        let mut i = 0;
-        while i < bytes.len() {
-            let step = if bytes
-                .get(i)
-                .is_some_and(|&b| crate::kernel32::is_lead_byte(cp, b))
-            {
-                2
-            } else {
-                1
-            };
-            for k in 0..n {
-                let sum = (0..step)
-                    .filter_map(|j| dx.get(i.saturating_add(j).saturating_mul(n).saturating_add(k)))
-                    .fold(0i32, |a, &v| a.wrapping_add(v));
-                out.push(sum);
-            }
-            i = i.saturating_add(step);
-        }
-        out
+        fold_dbcs_dx(cp, &bytes, &dx, n)
     });
     let rect = read_rect(&ctx.memory, lprect);
     ext_text_out(ctx, hdc, x, y, options, rect, &text, dx)
+}
+
+/// ExtTextOutA's lpDx for the converted string: a double-byte character's offset is the sum of
+/// its two bytes' (each pair with ETO_PDY, `n` = 2); a single byte's is its own.
+// Wine: dlls/gdi32/text.c ExtTextOutA (the lpDxW loop)
+pub(super) fn fold_dbcs_dx(cp: u32, bytes: &[u8], dx: &[i32], n: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(dx.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let step = if bytes
+            .get(i)
+            .is_some_and(|&b| crate::kernel32::is_lead_byte(cp, b))
+        {
+            2
+        } else {
+            1
+        };
+        for k in 0..n {
+            let sum = (0..step)
+                .filter_map(|j| dx.get(i.saturating_add(j).saturating_mul(n).saturating_add(k)))
+                .fold(0i32, |a, &v| a.wrapping_add(v));
+            out.push(sum);
+        }
+        i = i.saturating_add(step);
+    }
+    out
 }
 
 // Wine: dlls/gdi32/text.c TextOutW
