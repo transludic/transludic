@@ -699,11 +699,24 @@ pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
 /// `call_handler` with the procedure's DS and ES (a real-mode callback's: DPMI 0.9 0303h gives
 /// it DS:ESI and ES:EDI as selector:offset).
 pub fn call_handler_with(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
-    watch_check(ctx, "before handler");
+    // The program's state when interrupted, for the watch line: only with THESEUS_WATCH.
+    let interrupted = watch_addr().map(|_| {
+        let r = &ctx.cpu.regs;
+        format!(
+            "{:x} ecx={:x} edx={:x} esi={:x} edi={:x} trail {:x?}",
+            ctx.cont_pc,
+            r.ecx,
+            r.edx,
+            r.esi,
+            r.edi,
+            stack_trail(ctx)
+        )
+    });
+    watch_check(ctx, "before handler", interrupted.as_deref());
     let outer = HANDLER_NOW.swap(handler, Ordering::Relaxed);
     call_handler_inner(ctx, handler, hw, ds_es);
     HANDLER_NOW.store(outer, Ordering::Relaxed);
-    watch_check(ctx, "in handler");
+    watch_check(ctx, "in handler", interrupted.as_deref());
 }
 
 fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
@@ -760,6 +773,8 @@ fn serve_interrupts(ctx: &mut Context) {
     deliver_pending(ctx);
     if frames > 0 {
         pace::frames_done(ctx, frames);
+    } else {
+        pace::serve_owed(ctx);
     }
 }
 
@@ -878,15 +893,18 @@ pub fn watch_addr() -> Option<u32> {
     *W.get_or_init(|| host::env_var("THESEUS_WATCH").and_then(|v| u32::from_str_radix(&v, 16).ok()))
 }
 
-fn watch_check(ctx: &Context, when: &str) {
+/// `interrupted`: the program's address when the handler was called (after it runs, cont_pc is
+/// the handler's).
+fn watch_check(ctx: &Context, when: &str, interrupted: Option<&str>) {
     static LAST: AtomicU32 = AtomicU32::new(0);
     if let Some(w) = watch_addr() {
         let v = ctx.memory.read::<u32>(w);
         let old = LAST.swap(v, Ordering::Relaxed);
         if v != old {
             log::warn!(
-                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x})",
-                ctx.cont_pc
+                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x}{})",
+                ctx.cont_pc,
+                interrupted.map_or(String::new(), |i| format!(", interrupted at {i}"))
             );
         }
     }

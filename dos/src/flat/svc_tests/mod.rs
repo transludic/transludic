@@ -24,6 +24,7 @@ mod dpmi;
 mod exc;
 mod int21;
 mod isrstack;
+mod pace;
 mod planar;
 mod ports;
 mod real;
