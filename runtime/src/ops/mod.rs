@@ -1,4 +1,5 @@
 mod control_flow;
+mod divide;
 mod flags;
 mod int;
 mod math;
@@ -11,6 +12,7 @@ mod tests_retro;
 #[cfg(test)]
 mod tests_stack16;
 
+pub use divide::*;
 pub use flags::*;
 pub use math::*;
 pub use misc::{pop32, pop64, push32, push64};

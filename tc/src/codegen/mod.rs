@@ -20,6 +20,8 @@ mod structure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_divide;
+#[cfg(test)]
 mod tests_dsbase;
 #[cfg(test)]
 mod tests_farptr;
@@ -818,6 +820,9 @@ impl<'a> CodeGen<'a> {
                         self.line(format!("return {line};"));
                         break;
                     }
+                    let text = self.buf.split_off(start);
+                    self.buf
+                        .push_str(&math::expand_divide_errors(&text, math::block_divide_error));
                 }
 
                 let last = instrs.last().unwrap();
