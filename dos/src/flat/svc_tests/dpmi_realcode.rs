@@ -150,3 +150,47 @@ fn irq_reflected_to_real_mode_handler() {
         assert_eq!(c.cpu.regs.ds, ds);
     });
 }
+
+/// 1100:00A0 far procedure: mov dx,3DAh; in al,dx (the retrace wait lets interrupts in:
+/// hw.rs); mov dl,[cs:101h]; retf. DL is what the IRQ handler at 1100:0080 counted by then.
+const RETRACE_PROC: &[u8] = &[0xba, 0xda, 0x03, 0xec, 0x2e, 0x8a, 0x16, 0x01, 0x01, 0xcb];
+
+/// A hardware interrupt arriving while the program's real-mode code runs in the interpreter
+/// (DPMI 0301h) goes the DPMI way (DPMI 0.9, "Interrupts"): with no protected-mode handler, to
+/// the real-mode handler in the IVT, run in the interpreter on the interrupted code's stack, and
+/// the interrupted code goes on. It is held while that code's own IF is clear. (It went to the
+/// real-mode-program path, crate::irq16, which has no translated code at that address.)
+#[test]
+fn irq_during_real_mode_code_goes_dpmi_way() {
+    run(|| {
+        let mut c = setup();
+        c.memory.bytes[LIN as usize + 0xa0..LIN as usize + 0xa0 + RETRACE_PROC.len()]
+            .copy_from_slice(RETRACE_PROC);
+        c.memory.write::<u16>(0x09 * 4, 0x80);
+        c.memory.write::<u16>(0x09 * 4 + 2, SEG);
+        runtime::dos::set_if(true);
+        crate::flat::hw::port_out(&mut c, 0x21, 8, 0xfd); // IRQ1 only
+        state().hw.kbd_queue.push_back(0x1e);
+        let edx = |c: &Context| c.memory.read::<u32>(AT + 0x14) & 0xff;
+
+        // The real-mode code's IF clear (the structure's flags): the key waits.
+        c.memory.write::<u16>(AT + 0x20, 0x0002);
+        rm_call(&mut c, 0x0301, 0, (SEG, 0xa0), 0);
+        assert!(!cf(&c));
+        assert_eq!(edx(&c), 0, "held while the real-mode code's IF is clear");
+        assert_eq!(c.memory.read::<u8>(LIN + 0x101), 0);
+
+        // IF set: the handler runs in the middle of the procedure, which then finishes.
+        c.memory.write::<u16>(AT + 0x20, 0x0202);
+        rm_call(&mut c, 0x0301, 0, (SEG, 0xa0), 0);
+        assert!(!cf(&c));
+        assert_eq!(
+            edx(&c),
+            1,
+            "the real-mode IRQ handler ran during the procedure"
+        );
+        assert_eq!(c.memory.read::<u8>(LIN + 0x101), 1);
+        assert!(!c.cpu.real_mode);
+        assert!(!state().in_irq);
+    });
+}
