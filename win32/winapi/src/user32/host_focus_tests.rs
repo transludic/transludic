@@ -256,10 +256,43 @@ fn host_deactivate_reaches_get_message() {
     );
 }
 
-/// Like wndproc, and on the message `on` (with wParam `wparam`) the procedure first injects the
-/// host focus change `inject` and pumps the queue once, as a pause loop or a surface restore in
-/// a WM_ACTIVATEAPP handler does. The injection is armed by setting the returned cell (after the
-/// window's own activation at creation).
+type Handler = std::rc::Rc<dyn Fn(&mut Context, [u32; 5])>;
+
+thread_local! {
+    static HANDLER: std::cell::RefCell<Option<Handler>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Installs the trampoline to HANDLER as the test callback. test_util takes the callback out
+/// while it runs, so a handler that pumps messages reinstalls it first: the messages sent
+/// inside its own PeekMessage (nested, as Windows sends them) reach it too.
+fn install_trampoline() {
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
+            if let Some(h) = HANDLER.with(|h| h.borrow().clone()) {
+                h(ctx, a);
+            }
+        }))
+    });
+}
+
+fn record(calls: &Calls, a: [u32; 5]) {
+    if matches!(
+        a[1],
+        WM_ACTIVATE
+            | WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_ACTIVATEAPP
+            | WM_NCACTIVATE
+            | WM_QUERYNEWPALETTE
+    ) {
+        calls.borrow_mut().push([a[0], a[1], a[2], a[3]]);
+    }
+}
+
+/// Like wndproc, and on the message `on` (with wParam `wparam`) the procedure injects the host
+/// focus change set in the returned cell and pumps the queue once, as a surface restore in a
+/// WM_ACTIVATEAPP handler does. The injection is armed by setting the cell (after the window's
+/// own activation at creation).
 fn wndproc_pumping(
     calls: &Calls,
     on: u32,
@@ -268,29 +301,19 @@ fn wndproc_pumping(
     let calls = calls.clone();
     let armed = std::rc::Rc::new(std::cell::Cell::new(None));
     let inject = armed.clone();
-    ON_CALLBACK.with(|c| {
-        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
-            if matches!(
-                a[1],
-                WM_ACTIVATE
-                    | WM_SETFOCUS
-                    | WM_KILLFOCUS
-                    | WM_ACTIVATEAPP
-                    | WM_NCACTIVATE
-                    | WM_QUERYNEWPALETTE
-            ) {
-                calls.borrow_mut().push([a[0], a[1], a[2], a[3]]);
+    let h: Handler = std::rc::Rc::new(move |ctx: &mut Context, a| {
+        record(&calls, a);
+        if a[1] == on && a[2] == wparam {
+            if let Some(m) = inject.take() {
+                super::input::inject_host(m);
+                install_trampoline();
+                PeekMessageA(ctx, Ptr::new(MSGP + 0x40), HWND::null(), 0, 0, PM_REMOVE);
             }
-            if a[1] == on && a[2] == wparam {
-                if let Some(m) = inject.take() {
-                    super::input::inject_host(m);
-                    let at = MSGP + 0x40;
-                    PeekMessageA(ctx, Ptr::new(at), HWND::null(), 0, 0, PM_REMOVE);
-                }
-            }
-            ctx.cpu.regs.eax = (a[1] == WM_NCCREATE || a[1] == WM_NCACTIVATE) as u32;
-        }))
+        }
+        ctx.cpu.regs.eax = (a[1] == WM_NCCREATE || a[1] == WM_NCACTIVATE) as u32;
     });
+    HANDLER.with(|x| *x.borrow_mut() = Some(h));
+    install_trampoline();
     armed
 }
 
@@ -304,23 +327,14 @@ fn assert_loss(got: &[[u32; 4]], w: u32) {
     assert_eq!(got[3], [w, WM_KILLFOCUS, 0, 0]);
 }
 
-fn assert_return(got: &[[u32; 4]], w: u32) {
-    assert_eq!(
-        got,
-        [
-            [w, WM_QUERYNEWPALETTE, 0, 0],
-            [w, WM_ACTIVATEAPP, 1, 0],
-            [w, WM_NCACTIVATE, 1, 0],
-            [w, WM_ACTIVATE, 1, 0],
-            [w, WM_SETFOCUS, 0, 0],
-        ],
-        "{got:x?}"
-    );
-}
-
 /// The return arrives while the loss is being delivered: WM_ACTIVATEAPP(FALSE)'s handler pumps
-/// the queue. The return is delivered after the loss's sends, not dropped: the program hears
-/// WM_ACTIVATEAPP(TRUE) and its window is active and focused again.
+/// the queue. Windows delivers it there, nested (a sent message from another thread). Wine's
+/// set_active_window order: the loss's WM_NCACTIVATE(FALSE), WM_ACTIVATE(WA_INACTIVE),
+/// WM_ACTIVATEAPP(FALSE), and inside that the return's set_active_window(window):
+/// WM_QUERYNEWPALETTE, WM_ACTIVATEAPP(TRUE), WM_NCACTIVATE(TRUE), WM_ACTIVATE(WA_ACTIVE), with
+/// no WM_SETFOCUS (the focus never left the window: the focus window's root is the window).
+/// The loss then leaves the focus alone (input.c set_active_window: "Do not change focus if the
+/// window is no more active"): no WM_KILLFOCUS. The window ends active and focused.
 #[test]
 fn host_activate_during_deactivate_delivery() {
     in_own_process(
@@ -337,18 +351,37 @@ fn host_activate_during_deactivate_delivery() {
             super::input::inject_host(host::Message::Deactivate);
             assert!(pump(ctx).is_empty(), "sent, not posted");
             let got = calls.borrow().clone();
-            assert!(got.len() >= LOSS_LEN, "{got:x?}");
-            assert_loss(&got[..LOSS_LEN], w);
-            assert_return(&got[LOSS_LEN..], w);
+            assert_eq!(got.len(), 7, "{got:x?}");
+            assert_eq!(got[..2], [[w, WM_NCACTIVATE, 0, 0], [w, WM_ACTIVATE, 0, 0]]);
+            assert_eq!(got[2][..3], [w, WM_ACTIVATEAPP, 0]);
+            assert_eq!(
+                got[3..],
+                [
+                    [w, WM_QUERYNEWPALETTE, 0, 0],
+                    [w, WM_ACTIVATEAPP, 1, 0],
+                    [w, WM_NCACTIVATE, 1, 0],
+                    [w, WM_ACTIVATE, 1, 0],
+                ],
+                "{got:x?}"
+            );
             assert_eq!(GetActiveWindow(ctx).to_raw(), w);
             assert_eq!(GetFocus(ctx).to_raw(), w);
             assert_eq!(GetForegroundWindow(ctx).to_raw(), w);
+            // A loss after that is a whole one again.
+            calls.borrow_mut().clear();
+            super::input::inject_host(host::Message::Deactivate);
+            pump(ctx);
+            assert_loss(&calls.borrow(), w);
         },
     );
 }
 
 /// The mirror: a loss arrives while the return is being delivered (WM_ACTIVATEAPP(TRUE)'s
-/// handler pumps). The return's sends finish first, then the loss is delivered.
+/// handler pumps). It is delivered there, nested: the window's WM_NCACTIVATE(FALSE),
+/// WM_ACTIVATE(WA_INACTIVE), WM_ACTIVATEAPP(FALSE) (no WM_KILLFOCUS: the focus left at the
+/// first loss and hasn't come back). The return, superseded, sends nothing more (no
+/// WM_NCACTIVATE/WM_ACTIVATE telling the window it is active, no WM_SETFOCUS): the window
+/// ends inactive, without the focus or the foreground.
 #[test]
 fn host_deactivate_during_activate_delivery() {
     in_own_process(
@@ -368,12 +401,101 @@ fn host_deactivate_during_activate_delivery() {
             super::input::inject_host(host::Message::Activate);
             assert!(pump(ctx).is_empty(), "sent, not posted");
             let got = calls.borrow().clone();
-            assert!(got.len() >= 5, "{got:x?}");
-            assert_return(&got[..5], w);
-            assert_loss(&got[5..], w);
+            assert_eq!(got.len(), 5, "{got:x?}");
+            assert_eq!(
+                got[..4],
+                [
+                    [w, WM_QUERYNEWPALETTE, 0, 0],
+                    [w, WM_ACTIVATEAPP, 1, 0],
+                    [w, WM_NCACTIVATE, 0, 0],
+                    [w, WM_ACTIVATE, 0, 0],
+                ],
+                "{got:x?}"
+            );
+            assert_eq!(got[4][..3], [w, WM_ACTIVATEAPP, 0]);
             assert!(GetActiveWindow(ctx).is_null());
             assert!(GetFocus(ctx).is_null());
             assert_ne!(GetForegroundWindow(ctx).to_raw(), w);
+            // The return after that is a whole one again.
+            arm.set(None);
+            calls.borrow_mut().clear();
+            super::input::inject_host(host::Message::Activate);
+            pump(ctx);
+            assert_eq!(calls.borrow().len(), 5, "{:x?}", calls.borrow());
+            assert_eq!(GetActiveWindow(ctx).to_raw(), w);
+            assert_eq!(GetFocus(ctx).to_raw(), w);
+        },
+    );
+}
+
+/// An old game's pause loop: WM_ACTIVATEAPP(FALSE)'s handler pumps messages until its own
+/// WM_ACTIVATEAPP(TRUE) handler says the program is active again. The user switches back while
+/// it loops; Windows delivers the return inside the loop's PeekMessage, so the loop ends.
+/// (Bounded: a regression fails instead of hanging.)
+#[test]
+fn host_pause_loop_waits_for_activate() {
+    in_own_process(
+        concat!(module_path!(), "::host_pause_loop_waits_for_activate"),
+        || {
+            const STEPS: u32 = 50;
+            const RETURN_AT: u32 = 3;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            let active = std::rc::Rc::new(std::cell::Cell::new(true));
+            let armed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let steps = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let h: Handler = {
+                let (calls, active, armed, steps) =
+                    (calls.clone(), active.clone(), armed.clone(), steps.clone());
+                std::rc::Rc::new(move |ctx: &mut Context, a| {
+                    record(&calls, a);
+                    if a[1] == WM_ACTIVATEAPP {
+                        active.set(a[2] != 0);
+                        if a[2] == 0 && armed.replace(false) {
+                            install_trampoline();
+                            let at = MSGP + 0x40;
+                            let mut n = 0;
+                            while !active.get() && n < STEPS {
+                                if n == RETURN_AT {
+                                    super::input::inject_host(host::Message::Activate);
+                                }
+                                if PeekMessageA(ctx, Ptr::new(at), HWND::null(), 0, 0, PM_REMOVE) {
+                                    DispatchMessageA(ctx, Ptr::new(at));
+                                }
+                                n += 1;
+                            }
+                            steps.set(n);
+                        }
+                    }
+                    ctx.cpu.regs.eax = (a[1] == WM_NCCREATE || a[1] == WM_NCACTIVATE) as u32;
+                })
+            };
+            HANDLER.with(|x| *x.borrow_mut() = Some(h));
+            install_trampoline();
+            let w = table_window(ctx);
+            pump(ctx);
+            armed.set(true);
+            calls.borrow_mut().clear();
+            super::input::inject_host(host::Message::Deactivate);
+            pump(ctx);
+            assert!(
+                active.get(),
+                "the pause loop never heard WM_ACTIVATEAPP(TRUE)"
+            );
+            assert_eq!(
+                steps.get(),
+                RETURN_AT + 1,
+                "the return ends the loop at once"
+            );
+            let got = calls.borrow().clone();
+            assert_eq!(got.len(), 7, "{got:x?}");
+            assert_eq!(
+                got[3..5],
+                [[w, WM_QUERYNEWPALETTE, 0, 0], [w, WM_ACTIVATEAPP, 1, 0]]
+            );
+            assert_eq!(GetActiveWindow(ctx).to_raw(), w);
+            assert_eq!(GetFocus(ctx).to_raw(), w);
         },
     );
 }

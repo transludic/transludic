@@ -292,26 +292,24 @@ pub(crate) fn deliver_host_focus(ctx: &mut Context) {
     if ctx.thread_id != MAIN_THREAD_ID {
         return;
     }
-    let changes: Vec<bool> = {
-        let Ok(mut queue) = state().message_queue.try_borrow_mut() else {
-            return;
+    // One at a time: a window procedure's PeekMessage/GetMessage inside one change's messages
+    // takes the next, nested, as Windows delivers sent messages there (activate::host_focus).
+    loop {
+        let active = {
+            let Ok(mut queue) = state().message_queue.try_borrow_mut() else {
+                return;
+            };
+            // (Only the markers set QS_SENDMESSAGE: a GetMessage wait that took one leaves it.)
+            queue.changed &= !QS_SENDMESSAGE;
+            let marker = |q: &Queued| q.msg.message == super::activate::WM_HOST_FOCUS;
+            let Some(at) = queue.messages.iter().position(marker) else {
+                return;
+            };
+            let Some(q) = queue.messages.remove(at) else {
+                return;
+            };
+            q.msg.wParam != 0
         };
-        // (Only the markers set QS_SENDMESSAGE: a GetMessage wait that took one leaves it.)
-        queue.changed &= !QS_SENDMESSAGE;
-        let marker = |q: &Queued| q.msg.message == super::activate::WM_HOST_FOCUS;
-        if !queue.messages.iter().any(marker) {
-            return;
-        }
-        let changes = queue
-            .messages
-            .iter()
-            .filter(|q| marker(q))
-            .map(|q| q.msg.wParam != 0)
-            .collect();
-        queue.messages.retain(|q| !marker(q));
-        changes
-    };
-    for active in changes {
         super::activate::host_focus(ctx, active);
     }
 }
