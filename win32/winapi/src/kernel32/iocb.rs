@@ -116,7 +116,7 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
         );
         return;
     }
-    pool.threads += 1;
+    pool.threads = pool.threads.saturating_add(1);
     drop(pool);
     let mut k = lock();
     let name = format!("io completion pool {}", k.next_thread_id);
@@ -133,7 +133,7 @@ fn pool_thread(ctx: &mut Context) {
             let next = pool.queue.pop_front();
             if next.is_none() {
                 // (Under the lock: a completion queued now starts a thread of its own.)
-                pool.threads -= 1;
+                pool.threads = pool.threads.saturating_sub(1);
             }
             next
         };
