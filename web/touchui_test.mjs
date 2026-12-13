@@ -193,6 +193,20 @@ await test("the Curse of Monkey Island demo: Skip is Escape, Inventory the right
   assert(hosted.touchLayoutFor("comi_prog") === undefined, "not in a hosted build");
 });
 
+await test("the Oddworld: Abe's Oddysee demo: the arrows on the stick, Shift at its rim, keys held a frame", async () => {
+  const l = touchLayoutFor("abe_prog");
+  assert(l, "a layout on the dev page");
+  assert(JSON.stringify(l.stick?.keys) === JSON.stringify(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]), `stick: ${JSON.stringify(l.stick)}`);
+  assert(l.stick.runKey === "ShiftLeft" && l.stick.pulse === undefined, "Shift at the rim, no pulses");
+  const by = Object.fromEntries(l.buttons.map((b) => [b.label, b.action]));
+  const want = { Jump: "Space", Action: "ControlLeft", Throw: "KeyZ", Sneak: "AltLeft", Run: "ShiftLeft", Enter: "Enter", Menu: "Escape" };
+  for (const [label, key] of Object.entries(want)) assert(by[label]?.key === key, `${label}: ${JSON.stringify(by[label])}`);
+  // A tap must outlast a frame of the game's keyboard reads (GetKeyboardState once a frame).
+  assert(l.press >= 100, `press ${l.press}`);
+  assert(l.strip.map((k) => k.key).join() === "Digit1,Digit2,Digit3,Digit4,Digit5,Digit6,Digit7,Digit8,Digit0", "GameSpeak strip");
+  assert(hosted.touchLayoutFor("abe_prog") === undefined, "not in a hosted build");
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
