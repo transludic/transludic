@@ -124,6 +124,8 @@ pub fn add_ref(handle: HANDLE) {
 /// CloseHandle: drop the object with its last handle (a running thread keeps its own).
 pub fn close(handle: HANDLE) -> bool {
     let mut k = lock();
+    // An alias (OpenMutex & co. with less than all access) goes, and its object loses a reference.
+    let handle = k.objects.remove_alias(handle).unwrap_or(handle);
     match k.objects.get_mut(handle) {
         None => false,
         Some(obj) => {
@@ -247,6 +249,18 @@ pub fn wait_handles_ex(
     // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
     // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
     // object under the waiter (issue 0670); end_wait releases them before user APCs run.
+    // Wine: server/thread.c wait_on_handles -> get_handle_obj(handle, SYNCHRONIZE): a handle opened
+    // without SYNCHRONIZE (OpenMutex(GENERIC_READ | GENERIC_WRITE)) can't be waited on,
+    // STATUS_ACCESS_DENIED (kernel32 sync.c 320-323).
+    if handles.iter().any(|&h| {
+        lock()
+            .objects
+            .alias_access(h)
+            .is_some_and(|a| a & SYNCHRONIZE == 0)
+    }) {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return WAIT_FAILED;
+    }
     let held = WaitRefs::take(handles);
     wait_handles_held(ctx, handles, all, ms, alertable, held)
 }
@@ -260,10 +274,10 @@ struct WaitRefs(Vec<HANDLE>);
 impl WaitRefs {
     fn take(handles: &[HANDLE]) -> Self {
         let mut k = lock();
+        // The objects' own handles: closing an alias would drop the alias itself.
+        let own: Vec<HANDLE> = handles.iter().map(|&h| k.objects.resolve(h)).collect();
         WaitRefs(
-            handles
-                .iter()
-                .copied()
+            own.into_iter()
                 .filter(|&h| match k.objects.get_mut(h).and_then(Object::refs) {
                     Some(refs) => {
                         *refs = refs.saturating_add(1);
@@ -535,6 +549,55 @@ fn named(
 const MUTANT_ALL_ACCESS: u32 = 0x001f_0001;
 const SEMAPHORE_ALL_ACCESS: u32 = 0x001f_0003;
 const TIMER_ALL_ACCESS: u32 = 0x001f_0003;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+// STANDARD_RIGHTS_READ, _WRITE and _EXECUTE are all READ_CONTROL (winnt.h).
+const READ_CONTROL: u32 = 0x0002_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_EXECUTE: u32 = 0x2000_0000;
+
+/// An object type's generic mapping: what GENERIC_READ, _WRITE, _EXECUTE and _ALL grant.
+// Wine: server/mutex.c, semaphore.c, timer.c (each type's GENERIC_MAPPING)
+type GenericMapping = [u32; 4];
+const MUTANT_MAPPING: GenericMapping = [
+    READ_CONTROL | 0x0001, // MUTANT_QUERY_STATE
+    READ_CONTROL,
+    READ_CONTROL | SYNCHRONIZE,
+    MUTANT_ALL_ACCESS,
+];
+const SEMAPHORE_MAPPING: GenericMapping = [
+    READ_CONTROL | 0x0001, // SEMAPHORE_QUERY_STATE
+    READ_CONTROL | 0x0002, // SEMAPHORE_MODIFY_STATE
+    READ_CONTROL | SYNCHRONIZE,
+    SEMAPHORE_ALL_ACCESS,
+];
+const TIMER_MAPPING: GenericMapping = [
+    READ_CONTROL | 0x0001, // TIMER_QUERY_STATE
+    READ_CONTROL | 0x0002, // TIMER_MODIFY_STATE
+    READ_CONTROL | SYNCHRONIZE,
+    TIMER_ALL_ACCESS,
+];
+
+/// The access an Open* call is granted: its specific bits, plus the mapping of its GENERIC_*
+/// bits, and all access for MAXIMUM_ALLOWED.
+// Wine: server/object.h map_access (generic bits through the type's mapping); server/handle.c
+// alloc_handle: MAXIMUM_ALLOWED is all access
+fn granted_access(access: u32, map: &GenericMapping) -> u32 {
+    let [read, write, execute, all] = *map;
+    let mut granted = access & !(GENERIC_ALL_BITS | MAXIMUM_ALLOWED);
+    for (bit, grant) in [
+        (GENERIC_READ, read),
+        (GENERIC_WRITE, write),
+        (GENERIC_EXECUTE, execute),
+        (GENERIC_ALL, all),
+        (MAXIMUM_ALLOWED, all),
+    ] {
+        if access & bit != 0 {
+            granted |= grant;
+        }
+    }
+    granted
+}
 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const GENERIC_ALL_BITS: u32 = 0xf000_0000;
@@ -568,9 +631,10 @@ fn open_access_error(access: u32, all_access: u32) -> Option<u32> {
 fn open_named(
     name: Option<String>,
     access: u32,
-    all_access: u32,
+    map: &GenericMapping,
     same_kind: fn(&Object) -> bool,
 ) -> HANDLE {
+    let all_access = map[3];
     let Some(name) = name else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return HANDLE::null();
@@ -588,21 +652,17 @@ fn open_named(
                 if let Some(refs) = obj.refs() {
                     *refs = refs.wrapping_add(1);
                 }
-                drop(k);
-                // Windows grants full access only for GENERIC_ALL, MAXIMUM_ALLOWED or every
-                // ALL_ACCESS bit; anything less (GENERIC_READ | GENERIC_WRITE has no SYNCHRONIZE:
-                // sync.c 320-323 expects the wait to fail) is where this handle does more.
-                if access & (GENERIC_ALL | MAXIMUM_ALLOWED) == 0
-                    && access & all_access != all_access
-                {
-                    crate::faked::faked!(
-                        kind: "differs",
-                        "kernel32",
-                        "Open{Mutex,Semaphore,WaitableTimer}: the handle is the object's own, \
-                         with all access (per-handle access rights aren't kept)"
-                    );
+                // A handle of its own with the access granted (Windows and Wine: each open is
+                // a new handle; sync.c 318-323: GENERIC_READ | GENERIC_WRITE can't wait on a
+                // mutex), unless that is all access: then the object's own handle serves.
+                let granted = granted_access(access, map);
+                if granted & all_access == all_access {
+                    return h;
                 }
-                return h;
+                return match k.objects.alias(h, granted) {
+                    Some(alias) => alias,
+                    None => h, // (found just above)
+                };
             }
         },
         _ => ERROR_INVALID_HANDLE,
@@ -632,7 +692,7 @@ pub fn OpenMutexA(
     open_named(
         open_name_a(ctx, lpName),
         dwDesiredAccess,
-        MUTANT_ALL_ACCESS,
+        &MUTANT_MAPPING,
         is_mutex,
     )
 }
@@ -648,7 +708,7 @@ pub fn OpenMutexW(
     open_named(
         open_name_w(ctx, lpName),
         dwDesiredAccess,
-        MUTANT_ALL_ACCESS,
+        &MUTANT_MAPPING,
         is_mutex,
     )
 }
@@ -664,7 +724,7 @@ pub fn OpenSemaphoreA(
     open_named(
         open_name_a(ctx, lpName),
         dwDesiredAccess,
-        SEMAPHORE_ALL_ACCESS,
+        &SEMAPHORE_MAPPING,
         is_semaphore,
     )
 }
@@ -680,7 +740,7 @@ pub fn OpenSemaphoreW(
     open_named(
         open_name_w(ctx, lpName),
         dwDesiredAccess,
-        SEMAPHORE_ALL_ACCESS,
+        &SEMAPHORE_MAPPING,
         is_semaphore,
     )
 }
@@ -696,7 +756,7 @@ pub fn OpenWaitableTimerA(
     open_named(
         open_name_a(ctx, lpTimerName),
         dwDesiredAccess,
-        TIMER_ALL_ACCESS,
+        &TIMER_MAPPING,
         is_timer,
     )
 }
@@ -712,7 +772,7 @@ pub fn OpenWaitableTimerW(
     open_named(
         open_name_w(ctx, lpTimerName),
         dwDesiredAccess,
-        TIMER_ALL_ACCESS,
+        &TIMER_MAPPING,
         is_timer,
     )
 }
@@ -945,6 +1005,24 @@ pub fn CreateSemaphoreW(
     })
 }
 
+/// Whether `h` is an alias (an Open* handle with less than all access) without `right`: the
+/// call fails with ERROR_ACCESS_DENIED, as Wine's server get_handle_obj(handle, right) does.
+fn alias_denies(h: HANDLE, right: u32) -> bool {
+    let denied = lock()
+        .objects
+        .alias_access(h)
+        .is_some_and(|a| a & right == 0);
+    if denied {
+        set_last_error(ERROR_ACCESS_DENIED);
+    }
+    denied
+}
+
+const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
+const TIMER_MODIFY_STATE: u32 = 0x0002;
+
+// Wine: dlls/kernelbase/sync.c ReleaseSemaphore (server/semaphore.c release_semaphore needs
+// SEMAPHORE_MODIFY_STATE)
 #[win32_derive::dllexport]
 pub fn ReleaseSemaphore(
     ctx: &mut Context,
@@ -952,6 +1030,9 @@ pub fn ReleaseSemaphore(
     lReleaseCount: u32,
     lpPreviousCount: Ptr<u32>,
 ) -> bool {
+    if alias_denies(hSemaphore, SEMAPHORE_MODIFY_STATE) {
+        return false;
+    }
     let prev = match lock().objects.get_mut(hSemaphore) {
         Some(Object::Semaphore(s)) => {
             if s.count as u64 + lReleaseCount as u64 > s.max as u64 {
@@ -1065,6 +1146,10 @@ pub fn SetWaitableTimer(
         (due as u64).saturating_sub(now)
     };
     let ms = ticks.checked_div(10_000).unwrap_or(0).min(i32::MAX as u64) as u32;
+    // (server/timer.c set_timer needs TIMER_MODIFY_STATE)
+    if alias_denies(hTimer, TIMER_MODIFY_STATE) {
+        return false;
+    }
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
@@ -1090,6 +1175,10 @@ pub fn SetWaitableTimer(
 // Wine: dlls/kernelbase/sync.c CancelWaitableTimer
 #[win32_derive::dllexport]
 pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
+    // (server/timer.c cancel_timer needs TIMER_MODIFY_STATE)
+    if alias_denies(hTimer, TIMER_MODIFY_STATE) {
+        return false;
+    }
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
