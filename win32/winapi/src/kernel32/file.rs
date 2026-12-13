@@ -1290,7 +1290,9 @@ fn overlapped_done(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: 
     }
     // A success queues a completion packet: BindIoCompletionCallback's callback (issue 1571).
     // A failure reported by the call itself (end of file) queues none.
-    let _ = (status, handle); // (red: no completion queued yet)
+    if status == 0 {
+        super::iocb::completed(ctx, handle, ov, bytes);
+    }
 }
 
 /// GetOverlappedResult. Handles here are synchronous, so an operation is complete when this is
