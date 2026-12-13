@@ -74,6 +74,9 @@ pub struct Windows {
     pub focus: Option<u32>,
     /// The mouse capture window (SetCapture), 0 for none.
     pub capture: u32,
+    /// Sibling z-order keys SetWindowPos set (z_key: lower is higher up); a window without one
+    /// keeps its creation place. Handles aren't reused, so a destroyed window's key is inert.
+    pub zorder: BTreeMap<u32, i64>,
     /// A class was registered on the single-window path (window.rs's RegisterClass, without
     /// THESEUS_CLASS_WINDOWS), which keeps no name.
     pub legacy_class: bool,
@@ -2805,18 +2808,63 @@ pub fn GetWindowThreadProcessId(ctx: &mut Context, hWnd: HWND, lpdwProcessId: u3
     super::message::MAIN_THREAD_ID
 }
 
+/// A window's place among its siblings, lower is higher up: the key SetWindowPos gave it, else
+/// its creation place (a child below the earlier ones, a top-level window above them).
+fn z_key(ws: &Windows, hwnd: u32, top: bool) -> i64 {
+    ws.zorder.get(&hwnd).copied().unwrap_or(if top {
+        -i64::from(hwnd)
+    } else {
+        i64::from(hwnd)
+    })
+}
+
+/// SetWindowPos's z-order (Wine: dlls/win32u/window.c set_window_pos -> server/window.c
+/// link_window): `hwnd` moves among its siblings to the top (HWND_TOP, 0), the bottom
+/// (HWND_BOTTOM, 1) or just below the sibling `after`. The siblings are renumbered from the
+/// lowest key up, so no key passes the largest (a later child, keyed by its larger handle,
+/// stays below them all; a later top-level window, keyed by minus its handle, above).
+pub(crate) fn set_z_order(hwnd: u32, after: u32) {
+    let Some(parent) = with_window(HWND::from_raw(hwnd), |w| w.parent) else {
+        return;
+    };
+    let top = parent == 0;
+    let mut list = children(parent);
+    let Some(i) = list.iter().position(|&h| h == hwnd) else {
+        return;
+    };
+    let mut ws = state().windows.borrow_mut();
+    let Some(base) = list.iter().map(|&h| z_key(&ws, h, top)).min() else {
+        return;
+    };
+    list.remove(i);
+    let at = match after {
+        0 => 0,
+        1 => list.len(),
+        h => match list.iter().position(|&s| s == h) {
+            Some(j) => j.saturating_add(1),
+            None => return, // itself (Wine: SWP_NOZORDER), or no sibling
+        },
+    };
+    list.insert(at, hwnd);
+    for (k, h) in (base..).zip(list) {
+        ws.zorder.insert(h, k);
+    }
+}
+
 /// The children of `parent` (0: the top-level windows) in z-order, top first. Wine links a new
 /// child below its siblings and a new top-level window above the others (server/window.c
 /// set_parent_window: link_window(WINPTR_TOP) for top-level, user32 tests dialog.c
 /// test_GetDlgItem: the first child created is the top one); here z-order is creation order
-/// (SetWindowPos's hWndInsertAfter doesn't reorder).
+/// (handles grow, so creation order is handle order), until SetWindowPos moves one
+/// (set_z_order).
 pub(crate) fn children(parent: u32) -> Vec<u32> {
     let ws = state().windows.borrow();
+    let top = parent == 0 || parent == super::DESKTOP_HWND;
     let mut list: Vec<u32> = ws
         .windows
         .iter()
         .filter(|(_, w)| {
-            if parent == 0 || parent == super::DESKTOP_HWND {
+            if top {
                 w.parent == 0
             } else {
                 w.parent == parent
@@ -2824,9 +2872,7 @@ pub(crate) fn children(parent: u32) -> Vec<u32> {
         })
         .map(|(&h, _)| h)
         .collect();
-    if parent == 0 || parent == super::DESKTOP_HWND {
-        list.reverse();
-    }
+    list.sort_by_key(|&h| z_key(&ws, h, top));
     list
 }
 
