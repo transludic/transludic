@@ -59,7 +59,20 @@ impl Host {
     /// (Wine: dlls/win32u/input.c NtUserGetCursorPos reads the shared desktop cursor, for any
     /// thread).
     fn elsewhere(&self) -> bool {
-        !self.main_thread.is_current()
+        let elsewhere = !self.main_thread.is_current();
+        if elsewhere && !self.headless {
+            // Windowed, a program whose message loop runs on another thread gets no host input
+            // there and may look hung: say so once (headless runs have no host input anyway).
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "host input polled on thread {:?}: host input is read only on SDL's thread; \
+                     this thread sees user32's shared input state, never SDL events itself",
+                    std::thread::current().id()
+                )
+            });
+        }
+        elsewhere
     }
 }
 
