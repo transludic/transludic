@@ -1882,6 +1882,8 @@ impl Backend {
         }
         k.count = n;
         k.specular_add = st.render_states[rs::SPECULARENABLE] != 0;
+        // Wine: wined3d_ffp_get_fs_settings color_key_enabled (stage 0 only).
+        k.color_key = n > 0 && st.color_key.is_some();
         k
     }
 
@@ -2699,7 +2701,11 @@ impl Backend {
             }
         }
         match key.1 {
-            PsHalf::Ffp(_) => {
+            PsHalf::Ffp(k) => {
+                if k.color_key {
+                    let ck = st.color_key.unwrap_or_default();
+                    self.set(key, "u_colorkey", 3, &fw(&ck));
+                }
                 self.set(key, "u_tfactor", 3, &fw(&color(r[rs::TEXTUREFACTOR])));
                 let tc: Vec<f32> = st
                     .stage_states

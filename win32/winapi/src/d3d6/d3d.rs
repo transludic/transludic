@@ -148,6 +148,9 @@ pub(crate) fn draw(
         up_indices: indices.map(|(at, _)| (at, 101)), // D3DFMT_INDEX16
     };
     backend::draw(ctx, &mut st, &d);
+    // The colour key is the draw's own (d3dim sets it right before; issue 1623): it never
+    // carries over to a later draw.
+    st.color_key = None;
     let rt = st.render_targets[0];
     drop(st);
     mark_gl(rt);
@@ -1138,6 +1141,14 @@ pub mod IDirect3DDevice3 {
         note("IDirect3DDevice3::SetRenderState");
         if d3d9::tracing() {
             log::info!("trace d3d6 SetRenderState {dwRenderStateType} {dwRenderState:#x}");
+        }
+        // COLORKEYENABLE is kept, but this device's draws don't key (d3dim's do: issue 1623;
+        // issue 1641).
+        if dwRenderStateType == 41 && dwRenderState != 0 {
+            crate::faked::faked!(
+                "d3d6",
+                "IDirect3DDevice3 COLORKEYENABLE: colour-keyed textures draw their keyed texels (Wine discards them)"
+            );
         }
         set_render_state(dwRenderStateType, dwRenderState);
         DD_OK
