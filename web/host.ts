@@ -1891,7 +1891,10 @@ const PROGRAMS = new Map<string, Program>([
   // A 64 MB guest each (build-wasm.sh), as Duke. Dev server only: their licences aren't checked
   // for hosting.
   ...(HOSTED ? [] : ([
-    ["sam_prog", "samdemo", "Sam & Max Hit the Road (demo)", []],
+    // Sam draws its cursor from the motion counters (int 33h 000Bh): a finger landing stages
+    // them (dos/src/flat/hw.rs counter_cursor). Off for every other program: Duke and Shadow
+    // Warrior turn by 000Bh, so a click must not move them.
+    ["sam_prog", "samdemo", "Sam & Max Hit the Road (demo)", [["THESEUS_DOS_COUNTER_CURSOR", "1"]]],
     ["ihnm_prog", "ihnmdemo", "I Have No Mouth, and I Must Scream (demo)", [["THESEUS_CWD", "SCREAM"]]],
     ["sw_prog", "swdemo", "Shadow Warrior (shareware)", []],
     // The command tail its native runs use (deusex-web foademo).

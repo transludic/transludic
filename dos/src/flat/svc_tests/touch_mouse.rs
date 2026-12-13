@@ -116,6 +116,8 @@ fn a_landing_moves_a_cursor_drawn_from_the_counters() {
         int33(&mut c);
         state().vga.window_size = (640, 400);
         state().vga.frame_size = (320, 200);
+        // Opted in (THESEUS_DOS_COUNTER_CURSOR, the page's PROGRAMS entry for sam_prog).
+        state().hw.counter_cursor = true;
         assert_eq!(mickeys(&mut c), (0, 0), "the program reads the counters");
         mouse_to(&mut state(), 75, 165, true);
         state().mouse.button(0, true);
@@ -151,5 +153,25 @@ fn a_landing_moves_a_cursor_drawn_from_the_counters() {
             assert_eq!(buttons(&mut c), 0);
         }
         assert_eq!(buttons(&mut c), 1, "held for 16 button reads, then pressed");
+    });
+}
+
+/// Without the opt-in (THESEUS_DOS_COUNTER_CURSOR), a finger landing or a pointer without lock
+/// feeds no motion even to a program that reads the counters: Duke Nukem 3D and Shadow Warrior
+/// turn by 000Bh, and a click must not turn the view (deusex-web review of issue 1667).
+#[test]
+fn a_landing_moves_no_counters_without_the_opt_in() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_ax(0x0000);
+        int33(&mut c);
+        state().vga.window_size = (640, 400);
+        state().vga.frame_size = (320, 200);
+        assert_eq!(mickeys(&mut c), (0, 0), "the program reads the counters");
+        mouse_to(&mut state(), 75, 165, true);
+        state().mouse.button(0, true);
+        assert_eq!(mickeys(&mut c), (0, 0), "no motion on a homed MouseTo");
+        assert_eq!(mickeys(&mut c), (0, 0));
+        assert_eq!(buttons(&mut c), 1, "the click comes at once");
     });
 }

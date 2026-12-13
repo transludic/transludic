@@ -491,6 +491,10 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     if let Some(cwd) = host::env_var("THESEUS_CWD") {
         state().files.cwd = cwd.trim_matches('\\').to_string();
     }
+    // THESEUS_DOS_COUNTER_CURSOR=1: the program draws its cursor from the motion counters
+    // (Sam & Max), so a finger landing stages them (hw.rs counter_cursor).
+    state().hw.counter_cursor =
+        host::env_var("THESEUS_DOS_COUNTER_CURSOR").is_some_and(|v| v == "1");
     setup_real_mode(&mut memory, &args, exe_path);
 
     let mut regs = Regs::default();

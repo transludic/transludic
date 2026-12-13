@@ -517,6 +517,11 @@ pub struct Hardware {
     last_poll: u32,
     /// The pointer's last absolute position (for programs that only see relative motion).
     last_abs: Option<(i32, i32)>,
+    /// THESEUS_DOS_COUNTER_CURSOR=1 (the page's PROGRAMS entry, the native iter script): the
+    /// program draws its cursor from the motion counters (Sam & Max), so a finger landing stages
+    /// them (Mouse::place). Off by default: Duke Nukem 3D and Shadow Warrior turn by 000Bh, and
+    /// a click must not turn the view.
+    pub counter_cursor: bool,
 }
 
 impl Hardware {
@@ -1533,7 +1538,8 @@ mod tests {
 /// host::Message::MouseTo (a touch, or a pointer without lock, at pixel (x, y) of the page's
 /// frame, the surface: deusex-web issue 1672): the pointer goes there (Mouse::place: the cursor under the finger, a tap clicks what is
 /// there; deusex-web issue 1657); the motion counters get the pixels moved since the last
-/// position, none when homed (a finger landing).
+/// position, none when homed (a finger landing), unless the program opted in to staged
+/// counters (`counter_cursor`).
 pub(crate) fn mouse_to(st: &mut super::State, x: i32, y: i32, home: bool) {
     // The frame's pixels to the window's, which the pointer's range and the counters are
     // worked out in (mode 13h is shown at 2x natively; the page's frame is the surface: a tap
@@ -1552,5 +1558,6 @@ pub(crate) fn mouse_to(st: &mut super::State, x: i32, y: i32, home: bool) {
     let mickeys = moved.map_or((0, 0), |(lx, ly)| (x.wrapping_sub(lx), y.wrapping_sub(ly)));
     st.hw.last_abs = Some((x, y));
     let at = (up(x, size.0, frame.0), up(y, size.1, frame.1));
-    st.mouse.place(at, size, mickeys, home);
+    let stage = home && st.hw.counter_cursor;
+    st.mouse.place(at, size, mickeys, stage);
 }

@@ -772,8 +772,9 @@ impl Mouse {
     /// stands for. `mickeys` is the motion counters' share as before (the frame pixels moved since
     /// the last position; none when a finger lands, which must not turn a 3D view: Duke).
     ///
-    /// `home` (a finger landing) for a program that reads the counters (000Bh): the counters
-    /// are staged instead (see `staged`), as user32's cursor_to homes a DirectInput cursor: the
+    /// `stage` (a finger landing, for a program opted in with THESEUS_DOS_COUNTER_CURSOR: hw.rs
+    /// counter_cursor) for a program that reads the counters (000Bh): the counters are staged
+    /// instead (see `staged`), as user32's cursor_to homes a DirectInput cursor: the
     /// way from the range's top-left corner to the pointer is in mickeys at the program's mickey
     /// ratio (000Fh; RBIL INT 33/AX=000Fh: mickeys per 8 pixels, 8 and 16 after a reset), what a
     /// driver's counters would have counted for that motion: twice the pixels vertically by
@@ -785,7 +786,7 @@ impl Mouse {
         (fx, fy): (i32, i32),
         (w, h): (u32, u32),
         mickeys: (i32, i32),
-        home: bool,
+        stage: bool,
     ) {
         let map = |f: i32, n: u32, (a, b): (i32, i32)| -> i32 {
             let n = i64::from(n.max(1));
@@ -803,7 +804,12 @@ impl Mouse {
         }
         (self.x, self.y) = (x, y);
         self.frac = (0.0, 0.0);
-        if home && self.reads_counters {
+        if stage && self.reads_counters {
+            super::info_once(
+                "int 33h: a finger landing stages synthetic motion counters (top-left, then to \
+                 the finger) for a cursor drawn from them (THESEUS_DOS_COUNTER_CURSOR)"
+                    .into(),
+            );
             let to = |d: i32, ratio: i32, per: i32| -> i32 {
                 (i64::from(d) * i64::from(ratio.max(1)) / i64::from(per))
                     .clamp(0, i64::from(PIN_MICKEYS)) as i32
