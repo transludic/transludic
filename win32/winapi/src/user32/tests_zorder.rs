@@ -1,7 +1,9 @@
 //! Sibling z-order from SetWindowPos's hWndInsertAfter (issue 1565). Ported from Wine's
 //! dlls/user32/tests/dialog.c test_GetDlgItem (the first child created is the top one; after
 //! SetWindowPos(child1, child2, ..., SWP_NOMOVE) child2 is), plus HWND_TOP, HWND_BOTTOM and
-//! SWP_NOZORDER (Windows' documented SetWindowPos z-order flags).
+//! SWP_NOZORDER (Windows' documented SetWindowPos z-order flags), and Wine's set_window_pos
+//! sibling checks (dlls/win32u/window.c).
+// provenance: wine-data dlls/user32/tests/dialog.c test_GetDlgItem (test expectations)
 
 use crate::{
     FromABIParam, Ptr,
@@ -17,6 +19,7 @@ const SWP_NOMOVE: u32 = 0x2;
 const SWP_NOZORDER: u32 = 0x4;
 const HWND_TOP: u32 = 0;
 const HWND_BOTTOM: u32 = 1;
+const HWND_TOPMOST: u32 = 0xffff_ffff;
 const GW_HWNDLAST: u32 = 1;
 const GW_HWNDNEXT: u32 = 2;
 const GW_HWNDPREV: u32 = 3;
@@ -130,6 +133,47 @@ fn set_window_pos_z_order() {
         // A new child still goes to the bottom.
         let c4 = create(ctx, WS_VISIBLE | WS_CHILD, parent).to_raw();
         assert_eq!(order(ctx, parent), [c1, c3, c2, c4]);
+        let before = order(ctx, parent);
+        let flags = SWP_NOMOVE | SWP_NOSIZE;
+        // hWndInsertAfter that isn't a window: FALSE, ERROR_INVALID_WINDOW_HANDLE.
+        crate::kernel32::set_last_error(0xdead_beef);
+        assert!(!SetWindowPos(
+            ctx,
+            HWND::from_raw(c4),
+            0xdead_0000,
+            0,
+            0,
+            0,
+            0,
+            flags
+        ));
+        assert_eq!(crate::kernel32::last_error(), 1400);
+        assert_eq!(order(ctx, parent), before);
+        // Another parent's child: TRUE, nothing done.
+        let other = create(ctx, WS_VISIBLE, HWND::null());
+        let o1 = create(ctx, WS_VISIBLE | WS_CHILD, other).to_raw();
+        assert!(SetWindowPos(ctx, HWND::from_raw(c4), o1, 0, 0, 0, 0, flags));
+        assert_eq!(order(ctx, parent), before);
+        // HWND_TOPMOST: to the top.
+        assert!(SetWindowPos(
+            ctx,
+            HWND::from_raw(c2),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            flags
+        ));
+        assert_eq!(order(ctx, parent), [c2, c1, c3, c4]);
+        // Top-level windows: a new one goes above the others, after HWND_BOTTOM too.
+        let top = order(ctx, HWND::null());
+        assert_eq!(top.first(), Some(&other.to_raw()));
+        assert!(SetWindowPos(ctx, other, HWND_BOTTOM, 0, 0, 0, 0, flags));
+        assert_eq!(order(ctx, HWND::null()).last(), Some(&other.to_raw()));
+        let newest = create(ctx, WS_VISIBLE, HWND::null()).to_raw();
+        assert_eq!(GetTopWindow(ctx, 0), newest);
+        assert_eq!(order(ctx, HWND::null()).last(), Some(&other.to_raw()));
         assert!(DestroyWindow(ctx, parent));
     });
 }
