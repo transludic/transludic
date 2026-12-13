@@ -218,6 +218,8 @@ pub fn mciSendCommandA(
 // (mcicda.c, and deusex-web tools/wineprobe/jksw_misc.c's mci_open_cdaudio ret=266); an
 // auto-open's error is the open's (mci.c "mci auto-open play returned"); with notify, native's
 // MCIERR_NOTIFY_ON_AUTO_OPEN (mci.c, todo_wine). Not from Wine's implementation.
+// Wine: dlls/winmm/mci.c mciSendStringA (cited for its answers as the tests above check them;
+// its source wasn't read)
 #[win32_derive::dllexport]
 pub fn mciSendStringA(
     ctx: &mut Context,
