@@ -256,7 +256,9 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
     memory.write::<u8>(0xfff53, 0xcf); // iret
     // The flat layer's default protected-mode handlers (DEFAULT_HANDLER).
     for at in [DEFAULT_HANDLER, DEFAULT_TIMER] {
-        memory.bytes[at as usize..][..DEFAULT_CODE.len()].copy_from_slice(&DEFAULT_CODE);
+        for (i, &b) in DEFAULT_CODE.iter().enumerate() {
+            memory.write::<u8>(at.wrapping_add(i as u32), b);
+        }
     }
     // BIOS data area.
     memory.write::<u16>(0x410, 0x0021); // equipment: 80x25 color, FPU

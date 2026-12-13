@@ -63,13 +63,23 @@ mod imp {
 
     pub fn install(mem: &Memory, from: u32, blocks: &[(u32, ContFn)]) {
         let base = mem.as_ptr() as usize;
-        let from = (base + from as usize + PAGE - 1) & !(PAGE - 1);
-        let to = (base + (1usize << 32)) & !(PAGE - 1);
+        let round = |a: usize| a.checked_add(PAGE - 1).map(|a| a & !(PAGE - 1));
+        let from = base.checked_add(from as usize).and_then(round);
+        let to = base.checked_add(1usize << 32).map(|a| a & !(PAGE - 1));
+        let (Some(from), Some(to)) = (from, to) else {
+            return;
+        };
         if from >= to {
             return;
         }
         // Safety: whole pages inside the guest memory's own 4 GiB allocation, past the layout.
-        let r = unsafe { libc::mprotect(from as *mut libc::c_void, to - from, libc::PROT_NONE) };
+        let r = unsafe {
+            libc::mprotect(
+                from as *mut libc::c_void,
+                to.saturating_sub(from),
+                libc::PROT_NONE,
+            )
+        };
         if r != 0 {
             log::warn!("dos: guest memory guard: mprotect failed");
             return;
@@ -84,7 +94,7 @@ mod imp {
         FROM.store(from, Ordering::Release);
         log::info!(
             "dos: guest accesses from {:#x} up are logged (THESEUS_GUARD=0: off)",
-            from - base
+            from.saturating_sub(base)
         );
         INSTALLED.call_once(|| unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
@@ -105,7 +115,7 @@ mod imp {
         // Safety: leaked by install, never freed or changed after.
         let code = unsafe { std::slice::from_raw_parts(p, CODE_LEN.load(Ordering::Relaxed)) };
         let i = code.partition_point(|&(h, _)| h <= pc);
-        i.checked_sub(1).map(|i| code[i].1)
+        i.checked_sub(1).and_then(|i| code.get(i)).map(|&(_, g)| g)
     }
 
     fn host_pc(uctx: *mut libc::c_void) -> usize {
@@ -115,7 +125,12 @@ mod imp {
         #[cfg(target_arch = "x86_64")]
         // Safety: the kernel passes a ucontext_t to an SA_SIGINFO handler.
         return unsafe {
-            (*(uctx as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize]
+            (*(uctx as *const libc::ucontext_t))
+                .uc_mcontext
+                .gregs
+                .get(libc::REG_RIP as usize)
+                .copied()
+                .unwrap_or(0)
         } as usize;
         #[cfg(target_arch = "aarch64")]
         return unsafe { (*(uctx as *const libc::ucontext_t)).uc_mcontext.pc } as usize;
@@ -130,9 +145,12 @@ mod imp {
     }
     impl Write for Buf {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            let n = s.len().min(self.b.len() - self.len);
-            self.b[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
-            self.len += n;
+            let mut n = 0usize;
+            for (d, c) in self.b.iter_mut().skip(self.len).zip(s.bytes()) {
+                *d = c;
+                n = n.saturating_add(1);
+            }
+            self.len = self.len.saturating_add(n);
             Ok(())
         }
     }
@@ -151,7 +169,7 @@ mod imp {
                 )
             };
             if r == 0 {
-                let n = PAGES.fetch_add(1, Ordering::Relaxed) + 1;
+                let n = PAGES.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                 if n <= LOG_PAGES || n.is_power_of_two() {
                     let base = BASE.load(Ordering::Relaxed);
                     let pc = host_pc(uctx);
@@ -162,7 +180,7 @@ mod imp {
                     let _ = write!(
                         b,
                         "dos: guest access at {:#x} past the DOS layout (web: a trap; natively 0); in block ",
-                        at - base
+                        at.wrapping_sub(base)
                     );
                     let _ = match guest_block(pc) {
                         Some(g) => write!(b, "{g:#x}"),
