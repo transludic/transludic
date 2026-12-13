@@ -143,6 +143,8 @@ self.onmessage = async (e: MessageEvent<{ init?: IoInit; port?: MessagePort; fir
       return;
     }
     diag("files listed", { files: files.list().length });
+    // No storage (private browsing, issue 1598): the page tells the player saves won't last.
+    if (files.ephemeral !== undefined) postMessage({ ephemeral: files.ephemeral });
     // (Often in a hosted build: its start screen shows the download.)
     setInterval(() => postMessage({ stats: files.stats }), HOSTED ? 250 : 1000);
     setInterval(() => {

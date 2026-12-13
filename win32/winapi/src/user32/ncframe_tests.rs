@@ -504,8 +504,8 @@ fn legacy_host_has_no_frame() {
 
 /// Review r1 (3): exclusive DirectDraw on a captioned host window: the window covers the mode
 /// (Wine's ddraw1.c test_coop_level_mode_set: the window rect is the mode's; the client rect
-/// isn't, ddraw1.c:2718), and the canvas shows the mode, the screen (not the 632x453 client
-/// area under 640x480), before and after the primary is made.
+/// isn't, ddraw1.c:2718), and the canvas shows the mode, the screen (not the client area, the
+/// mode less the frame), before and after the primary is made.
 #[test]
 fn exclusive_ddraw_canvas_is_the_mode() {
     in_own_process(
@@ -530,7 +530,10 @@ fn exclusive_ddraw_canvas_is_the_mode() {
                 [0, 0, 100, 100],
                 0,
             );
-            assert_eq!(crate::user32::host_window_size(), Some((92, 73)));
+            // 100 wide is grown to SM_CXMINTRACK, 112, at creation (issue 1447; Wine:
+            // dlls/win32u/window.c NtUserCreateWindowEx keeps cx within get_min_max_info's
+            // track sizes): a 104x73 client area.
+            assert_eq!(crate::user32::host_window_size(), Some((104, 73)));
             let (mw, mh, _) = crate::user32::registry_mode();
             assert_eq!(crate::ddraw::DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
             let dd = ctx.memory.read::<u32>(OUT);

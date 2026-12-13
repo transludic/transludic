@@ -27,6 +27,7 @@ mod format_msg;
 mod ftime;
 mod heap;
 mod image_file;
+mod iocb;
 mod legacy;
 mod lfile;
 mod load_module;
@@ -76,6 +77,7 @@ pub use file::*;
 pub use fls::*;
 pub use format_msg::*;
 pub use heap::*;
+pub use iocb::*;
 pub use legacy::*;
 pub use lfile::*;
 pub use load_module::*;
@@ -86,7 +88,7 @@ pub use pipe::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, init_state, lock, mappings, start_ns};
+pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
@@ -108,6 +110,8 @@ mod test_tmpdir;
 mod tests_atom;
 #[cfg(test)]
 mod tests_child;
+#[cfg(test)]
+mod tests_cname;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
@@ -170,6 +174,8 @@ mod tests_tlj_review;
 mod tests_volguid;
 #[cfg(test)]
 mod tests_vprot;
+#[cfg(test)]
+mod tests_vq;
 #[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]

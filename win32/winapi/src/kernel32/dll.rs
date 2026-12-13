@@ -60,6 +60,12 @@ pub struct Exports {
 /// distinguishable.
 const MODULE_HANDLE_BASE: HMODULE = 0xd11_0000;
 
+/// A builtin DLL's synthetic module handle (Exports::module_handle): these sit one apart, in one
+/// 64 KB, unlike real modules' image bases.
+pub fn is_builtin_module_handle(h: HMODULE) -> bool {
+    h.wrapping_sub(MODULE_HANDLE_BASE) < 0x1_0000
+}
+
 fn normalize_module_name(name: &str) -> String {
     let name = name.rsplit(['\\', '/']).next().unwrap();
     // Lowercase first: stripping ".dll" before folding case misses "Foo.Dll".

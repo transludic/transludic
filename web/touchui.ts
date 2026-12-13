@@ -343,6 +343,29 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Inventory", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
     ],
   } }),
+  // The Oddworld: Abe's Oddysee demo (deusex-web abedemo), its default keys (the exe's key table at
+  // 0x4c1db8, names at 0x4c30c8): the arrows move Abe (Up hoists, Down crouches), Shift runs, Alt
+  // sneaks, Space jumps, Ctrl is Action (levers), Z throws, Escape pauses, and 1-8 and 0 are its
+  // GameSpeak words (each a Speak button with an action one; 0 chants). The menus are keyboard only
+  // (the arrows and Enter), so the controls stay up in them. The stick isn't pulsed: a lean holds the
+  // arrow (Abe walks) and the rim adds Shift (he runs). A tap holds its key for 100 ms, three of
+  // the game's frames: the game reads the keyboard once a frame (GetKeyboardState), so a shorter
+  // press can fall between two reads.
+  ...(HOSTED ? {} : { abe_prog: {
+    stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], runKey: "ShiftLeft" },
+    press: 100,
+    buttons: [
+      { label: "Jump", action: { key: "Space" }, at: ["br", 1.1, 1.3], big: true },
+      { label: "Action", action: { key: "ControlLeft" }, at: ["br", 2.5, 0.75] },
+      { label: "Throw", action: { key: "KeyZ" }, at: ["br", 0.75, 2.75] },
+      { label: "Sneak", action: { key: "AltLeft" }, at: ["br", 2.35, 2.2] },
+      { label: "Run", action: { key: "ShiftLeft" }, at: ["br", 3.6, 1.6] },
+      { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+    ],
+    // GameSpeak: 1-8, and 0 (chant).
+    strip: [..."123456780"].map((d) => ({ label: d, key: `Digit${d}` })),
+  } }),
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
   // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
   // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the

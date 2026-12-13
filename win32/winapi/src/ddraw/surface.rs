@@ -81,41 +81,48 @@ fn can_be_lost(s: &Surface) -> bool {
     !caps_has(s, DDSCAPS::SYSTEMMEMORY) || caps_has(s, DDSCAPS::PRIMARYSURFACE | DDSCAPS::ZBUFFER)
 }
 
-/// After a display mode change (DirectDraw::mode_changed), every surface that can be lost is
-/// lost; the change is then accounted for. Wine: dlls/ddraw/ddraw.c ddraw_update_lost_surfaces
-/// (called by surface creation and Restore).
-pub fn update_lost_surfaces() {
+/// After a display mode change (DirectDraw::mode_changed of the object `generation` names),
+/// every surface of that object that can be lost is lost; the change is then accounted for.
+/// Another object's flag and surfaces are left alone. Wine: dlls/ddraw/ddraw.c
+/// ddraw_update_lost_surfaces(ddraw) (its own surface_list; called by surface creation and
+/// Restore with the surface's object).
+pub fn update_lost_surfaces(generation: u64) {
     let changed = state()
-        .ddraw
-        .borrow_mut()
-        .as_mut()
-        .is_some_and(|dd| std::mem::take(&mut dd.mode_changed));
+        .ddraw_of_generation(generation)
+        .is_some_and(|mut dd| std::mem::take(&mut dd.mode_changed));
     if !changed {
         return;
     }
     for s in state().surf.borrow().values() {
         if let Ok(mut s) = s.try_borrow_mut() {
-            s.is_lost = can_be_lost(&s);
+            if s.ddraw_generation == generation {
+                s.is_lost = can_be_lost(&s);
+            }
         }
     }
 }
 
+/// Wine: dlls/ddraw/surface.c ddraw_surface_is_lost: it can be lost, and the device isn't in
+/// its OK state (the display mode changed or exclusive mode was entered since: NOT_RESTORED;
+/// the exclusive window was deactivated: LOST), or it was marked lost and not restored.
+fn surface_is_lost(s: &Surface) -> bool {
+    // The surface's own object (a second DirectDraw object doesn't speak for it).
+    let device_not_ok = state()
+        .ddraw_of_generation(s.ddraw_generation)
+        .is_some_and(|dd| dd.mode_changed || dd.device_lost);
+    can_be_lost(s) && (device_not_ok || s.is_lost)
+}
+
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface
 /// (ddraw_surface_is_lost: it can be lost, and the mode changed since, or it was marked lost and
-/// not restored). Blt, Lock and Flip of a lost surface still work here (faked: Wine's return
-/// DDERR_SURFACELOST).
+/// not restored). Blt and Lock of a lost surface still work here (faked: Wine's return
+/// DDERR_SURFACELOST); Flip and GetAttachedSurface refuse it.
 pub fn is_lost(this: u32) -> DD {
     let (s, _) = surf!("IsLost", this);
-    let s = s.borrow();
-    let mode_changed = state()
-        .ddraw
-        .borrow()
-        .as_ref()
-        .is_some_and(|dd| dd.mode_changed);
-    if can_be_lost(&s) && (mode_changed || s.is_lost) {
+    if surface_is_lost(&s.borrow()) {
         crate::faked::faked!(
             "ddraw",
-            "a lost surface (display mode changed) still takes Blt, Lock and Flip (Wine: DDERR_SURFACELOST)"
+            "a lost surface (display mode changed) still takes Blt and Lock (Wine: DDERR_SURFACELOST)"
         );
         DD::ERR_SURFACELOST
     } else {
@@ -143,7 +150,18 @@ pub fn restore(this: u32) -> DD {
             return DD::OK;
         }
     }
-    update_lost_surfaces();
+    // Wine: ddraw_surface7_Restore -> ddraw_update_lost_surfaces(surface->ddraw): the surface's
+    // own object.
+    let generation = s.borrow().ddraw_generation;
+    update_lost_surfaces(generation);
+    // Wine: ddraw_surface7_Restore: DDERR_WRONGMODE while the device is lost (the exclusive
+    // window deactivated; ddraw7.c test_lost_device 10745, 10759; issue 1580).
+    if state()
+        .ddraw_of_generation(generation)
+        .is_some_and(|dd| dd.device_lost)
+    {
+        return DD::ERR_WRONGMODE;
+    }
     // The surface and its flip chain (Wine: the complex_array attachments, a ring).
     let mut next = Some(s.clone());
     for _ in 0..64 {
@@ -252,11 +270,12 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let Some(size) = get_u32(ctx, out) else {
+    let Some(asked) = get_u32(ctx, out) else {
         crate::guest::bad_pointer("IDirectDrawSurface::Lock", out);
         return DD::ERR_INVALIDPARAMS;
     };
     let (s, iface) = surf!("Lock", this);
+    let size = asked;
     let (d1, d2) = (
         std::mem::size_of::<DDSURFACEDESC>() as u32,
         std::mem::size_of::<DDSURFACEDESC2>() as u32,
@@ -333,11 +352,15 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     desc.lpSurface = base.wrapping_add(offset);
     // Wine: DD_STRUCT_COPY_BYSIZE_ of the DDSURFACEDESC2, then for the older interfaces
     // DDSD2_to_DDSD with the caller's dwSize kept.
+    // The caller's dwSize stays as it was, also an odd one a version-7 system-memory texture
+    // accepts (DD_STRUCT_COPY_BYSIZE_ restores it; ddraw7.c test_surface_desc_size: dwSize 109
+    // reads back 109).
     if iface.desc2() {
         copy_by_size(ctx, out, size, desc.as_bytes());
+        put_u32(ctx, "IDirectDrawSurface::Lock", out, asked);
     } else {
         let mut d1v = DDSURFACEDESC::from_desc2(&desc);
-        d1v.dwSize = size;
+        d1v.dwSize = asked;
         let mut bytes = d1v.as_bytes().to_vec();
         // Windows fills a DDSURFACEDESC2-sized description whole even through IDirectDrawSurface
         // 1-3 (ddraw/tests ddraw1.c test_surface_desc_size: dwTextureStage reads 0; Wine writes
@@ -456,7 +479,15 @@ pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
 /// surface's; a primary's palette is the screen's (DDPCAPS_PRIMARYSURFACE moves to it) and the
 /// screen is shown with it.
 fn set_palette_inner(ctx: &mut Context, this: u32, palette: u32) -> DD {
-    let (s, _) = surf!("SetPalette", this);
+    let (s, iface) = surf!("SetPalette", this);
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetPalette: a mipmap sublevel is
+    // DDERR_NOTONMIPMAPSUBLEVEL through IDirectDrawSurface7 (dsurface.c CubeTestPaletteEnum;
+    // issue 1579).
+    if iface == SurfIface::V7
+        && s.borrow().desc.ddsCaps.dwCaps2 & crate::ddraw::ddraw::DDSCAPS2_MIPMAPSUBLEVEL != 0
+    {
+        return DD::ERR_NOTONMIPMAPSUBLEVEL;
+    }
     let new = if palette == 0 {
         None
     } else {
@@ -851,6 +882,14 @@ pub fn drop_private_data(ctx: &mut Context, entries: Vec<(bool, Vec<u8>)>) {
 /// DDERR_NOTFOUND.
 pub fn get_attached_surface(ctx: &mut Context, this: u32, caps: u32, out: u32) -> DD {
     let (s, iface) = surf!("GetAttachedSurface", this);
+    // Wine: ddraw_surface7_GetAttachedSurface: a lost surface hands out NULL and
+    // DDERR_SURFACELOST (ddraw7.c test_lost_device 11032; issue 1580).
+    if surface_is_lost(&s.borrow()) {
+        if out != 0 {
+            put_u32(ctx, "IDirectDrawSurface::GetAttachedSurface", out, 0);
+        }
+        return DD::ERR_SURFACELOST;
+    }
     let want: DDSCAPS2 = if iface.desc2() {
         match crate::ddraw::methods::read::<DDSCAPS2>(ctx, caps) {
             Some(mut c) => {
@@ -1723,11 +1762,17 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
         {
             return DD::ERR_NOTFLIPPABLE;
         }
+        // Wine: ddraw_surface1_Flip: a lost surface is DDERR_SURFACELOST, before the exclusive
+        // mode check (ddraw7.c test_lost_device 10743, 10771, 10803; issue 1580).
+        if surface_is_lost(&sb) {
+            return DD::ERR_SURFACELOST;
+        }
         if caps_has(&sb, DDSCAPS::PRIMARYSURFACE) {
+            // Wine: dst_impl->ddraw->cooperative_level: the surface's own object, not the newest
+            // one (ddraw1.c test_cross_device_blt 11461: an exclusive object's primary flips
+            // while a second, normal object exists; issue 1582).
             let coop = state()
-                .ddraw
-                .borrow()
-                .as_ref()
+                .ddraw_of_generation(sb.ddraw_generation)
                 .map_or(0, |dd| dd.cooperative_level);
             if coop & crate::ddraw::methods::DDSCL_EXCLUSIVE == 0 {
                 return DD::ERR_NOEXCLUSIVEMODE;
@@ -1827,7 +1872,11 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
         return r;
     }
     let (sb, ab) = (s.borrow(), a.borrow());
+    // Wine: "already attached somewhere": `next_attached` (something is attached to it: ddraw2.c
+    // test_surface_attachment 7129, the reverse of a live attachment; issue 1581) or
+    // `first_attached != Surf` (it is attached to another surface).
     if ab.primary.is_some()
+        || !ab.explicit.is_empty()
         || sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
         || sb.attached.as_ref().is_some_and(|e| Rc::ptr_eq(e, &a))
     {

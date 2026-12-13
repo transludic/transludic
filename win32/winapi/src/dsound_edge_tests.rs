@@ -31,6 +31,7 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
         orig_rate: 22050,
         locks: Vec::new(),
         placed: false,
+        ending: None,
         raw_format: Vec::new(),
         primary: false,
         notifies: Vec::new(),
