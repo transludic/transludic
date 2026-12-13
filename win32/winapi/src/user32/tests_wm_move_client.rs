@@ -88,12 +88,11 @@ fn wm_move_carries_the_client_origin() {
             let calls = Calls::default();
             wndproc(&calls);
             let hwnd = create(ctx, WS_POPUP | WS_CAPTION | WS_VISIBLE);
-            // The client origin: inside WS_DLGFRAME's frame (SM_CXDLGFRAME, SM_CYDLGFRAME) and
-            // below the caption (SM_CYCAPTION), as AdjustWindowRect's rules for WS_CAPTION
-            // (Microsoft docs; Wine: dlls/win32u/defwnd.c adjust_window_rect).
-            let (fx, fy) = (GetSystemMetrics(ctx, 7), GetSystemMetrics(ctx, 8));
-            let caption = GetSystemMetrics(ctx, 4);
-            let (cx, cy) = (100 + fx, 100 + fy + caption);
+            // The client origin: inside WS_DLGFRAME's frame (SM_CXDLGFRAME, SM_CYDLGFRAME: 3)
+            // and below the caption (SM_CYCAPTION: 19), as AdjustWindowRect's rules for
+            // WS_CAPTION (Microsoft docs; Wine: dlls/win32u/defwnd.c adjust_window_rect; the
+            // metrics are Wine's defaults, the Windows 9x/2000 classic ones).
+            let (cx, cy) = (100 + 3, 100 + 3 + 19);
             let r = window_rect(ctx, hwnd);
             assert_eq!((r[0], r[1]), (100, 100));
             let pos: [u32; 7] = [

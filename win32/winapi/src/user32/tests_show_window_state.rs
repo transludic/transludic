@@ -21,6 +21,7 @@ const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WM_SIZE: u32 = 0x5;
 const WM_ACTIVATE: u32 = 0x6;
+const WM_GETMINMAXINFO: u32 = 0x24;
 const WM_WINDOWPOSCHANGING: u32 = 0x46;
 const WM_WINDOWPOSCHANGED: u32 = 0x47;
 const WM_NCCREATE: u32 = 0x81;
@@ -83,6 +84,15 @@ fn create(ctx: &mut Context, style: u32) -> HWND {
         0x40_0000,
         Ptr::new(0),
     )
+}
+
+/// A shown popup that takes the host canvas (wnd.rs take_host_window), before the window
+/// under test.
+fn host_decoy(ctx: &mut Context) {
+    const WS_POPUP: u32 = 0x8000_0000;
+    let decoy = create(ctx, WS_POPUP);
+    assert!(!decoy.is_null());
+    ShowWindow(ctx, decoy, SW_SHOW);
 }
 
 /// The WINDOWPOS flags of the first `msg` (WM_WINDOWPOSCHANGING/CHANGED) recorded.
@@ -182,6 +192,9 @@ fn show_maximized_sends_state_changed_and_activates_once() {
             let ctx = &mut ctx;
             let calls = Calls::default();
             wndproc(&calls);
+            // Another window shown first holds the host canvas, so this one's activation is
+            // the sent one (the host window's is posted: activate.rs activate_shown).
+            host_decoy(ctx);
             let hwnd = create(ctx, WS_OVERLAPPEDWINDOW);
             calls.borrow_mut().clear();
             ShowWindow(ctx, hwnd, SW_SHOWMAXIMIZED);
@@ -195,9 +208,10 @@ fn show_maximized_sends_state_changed_and_activates_once() {
             let activates = calls
                 .borrow()
                 .iter()
-                .filter(|c| c[0] == WM_ACTIVATE)
+                .filter(|c| c[0] == WM_ACTIVATE && c[1] != 0)
                 .count();
-            assert!(activates <= 1, "{:x?}", calls.borrow());
+            assert_eq!(activates, 1, "{:x?}", calls.borrow());
+            assert_eq!(GetActiveWindow(ctx), hwnd);
             let changed = pos_flags(&calls, WM_WINDOWPOSCHANGED);
             let sent = def_pos_changed(ctx, &calls, hwnd, changed);
             let size = size_msgs(&sent);
