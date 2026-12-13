@@ -53,6 +53,15 @@ pub fn translation_gap(_: &mut Context, pc: u32, what: &'static str) -> u32 {
 /// Real-mode code (interp/real.rs) needs the interpreter.
 pub trait RealHost {
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool;
+    /// interp/real.rs's RealHost::host_code, never called here.
+    fn host_code(
+        &mut self,
+        _ctx: &mut Context,
+        _cs: u16,
+        _ip: u16,
+    ) -> Option<Result<(u16, u16), String>> {
+        None
+    }
 }
 
 pub fn run_real(
