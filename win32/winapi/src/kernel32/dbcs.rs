@@ -20,7 +20,7 @@ pub fn IsDBCSLeadByte(_ctx: &mut Context, _TestChar: u32) -> bool {
 
 /// The lead-byte ranges of Windows' double-byte code pages (their CPINFO LeadByte pairs: ABI
 /// facts): Shift-JIS 932; GBK 936, Korean 949 and Big5 950; Johab 1361.
-fn lead_byte_ranges(code_page: u32) -> Option<&'static [(u8, u8)]> {
+pub(super) fn lead_byte_ranges(code_page: u32) -> Option<&'static [(u8, u8)]> {
     Some(match code_page {
         932 => &[(0x81, 0x9f), (0xe0, 0xfc)],
         936 | 949 | 950 => &[(0x81, 0xfe)],
@@ -30,10 +30,12 @@ fn lead_byte_ranges(code_page: u32) -> Option<&'static [(u8, u8)]> {
 }
 
 /// Wine: dlls/kernelbase/locale.c IsDBCSLeadByteEx (get_codepage_table): the double-byte code
-/// pages answer from their lead-byte ranges; FALSE for the single-byte and UTF code pages; a
+/// pages (CP_THREAD_ACP the thread locale's) answer from their lead-byte ranges; FALSE for the single-byte and UTF code pages; a
 /// code page with no table is FALSE with ERROR_INVALID_PARAMETER.
 #[win32_derive::dllexport]
-pub fn IsDBCSLeadByteEx(_ctx: &mut Context, CodePage: u32, TestChar: u32) -> bool {
+pub fn IsDBCSLeadByteEx(ctx: &mut Context, CodePage: u32, TestChar: u32) -> bool {
+    // CP_THREAD_ACP: the thread locale's ANSI code page (932 for ja-JP, 936 for zh-CN).
+    let CodePage = super::nls::thread_code_page(ctx, CodePage);
     if let Some(ranges) = lead_byte_ranges(CodePage) {
         // (A BYTE in a 4-byte stack slot: its low byte.)
         let b = TestChar as u8;
