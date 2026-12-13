@@ -164,6 +164,8 @@ mod tests_sweep3;
 #[cfg(test)]
 mod tests_sync_open;
 #[cfg(test)]
+mod tests_teblocale;
+#[cfg(test)]
 mod tests_terminate;
 #[cfg(test)]
 mod tests_threadcp;
