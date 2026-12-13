@@ -35,9 +35,43 @@ pub struct ChildState {
     pub pid: u32,
     pub tid: u32,
     exit: Option<u32>,
+    /// Its first thread's suspend count (SuspendThread/ResumeThread on the thread handle).
+    suspend: u32,
 }
 
+/// MAXIMUM_SUSPEND_COUNT (winnt.h).
+const MAXIMUM_SUSPEND_COUNT: u32 = 127;
+
 impl ChildState {
+    /// SuspendThread on the child's thread handle: the previous count, or the Win32 error. The
+    /// count is kept and reported; the child (another host process) keeps running.
+    // Wine: server/thread.c suspend_thread (STATUS_SUSPEND_COUNT_EXCEEDED at MAXIMUM_SUSPEND_COUNT,
+    // ERROR_SIGNAL_REFUSED; an ended thread STATUS_ACCESS_DENIED)
+    pub(crate) fn suspend_thread(&mut self) -> Result<u32, u32> {
+        if self.exit_code().is_some() {
+            return Err(5); // ERROR_ACCESS_DENIED
+        }
+        let prev = self.suspend;
+        if prev >= MAXIMUM_SUSPEND_COUNT {
+            return Err(156); // ERROR_SIGNAL_REFUSED
+        }
+        self.suspend = prev.saturating_add(1);
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "SuspendThread on a child process's thread: the count is kept, the child keeps running"
+        );
+        Ok(prev)
+    }
+
+    /// ResumeThread on the child's thread handle: the previous count (0 stays 0).
+    // Wine: server/thread.c resume_thread
+    pub(crate) fn resume_thread(&mut self) -> u32 {
+        let prev = self.suspend;
+        self.suspend = prev.saturating_sub(1);
+        prev
+    }
+
     /// Its exit code once it has exited, else None (STILL_ACTIVE).
     pub fn exit_code(&mut self) -> Option<u32> {
         if self.exit.is_none()
@@ -297,6 +331,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         pid,
         tid: pid.wrapping_add(4),
         exit: None,
+        suspend: 0,
     }));
     let mut k = lock();
     let process = k.objects.add(Object::Process(Process {
