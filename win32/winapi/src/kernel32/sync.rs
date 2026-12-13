@@ -72,12 +72,27 @@ fn cs_try(ctx: &mut Context, cs: u32) -> bool {
     true
 }
 
+/// DebugInfo with no debug info: (void*)-1, as Windows 8 and later leave it.
+const NO_DEBUG_INFO_MARKER: u32 = u32::MAX;
+/// RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO (winnt.h).
+const FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+/// sizeof(RTL_CRITICAL_SECTION_DEBUG), 32-bit.
+const DEBUG_INFO_SIZE: u32 = 32;
+
+/// The RTL_CRITICAL_SECTION_DEBUG blocks InitializeCriticalSectionEx made (DeleteCriticalSection
+/// frees only these).
+static DEBUG_INFOS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+// Wine: dlls/ntdll/sync.c RtlInitializeCriticalSectionEx (DebugInfo = no_debug_info_marker, (void*)-1)
 #[win32_derive::dllexport]
 pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
-    for i in 0..6 {
-        ctx.memory.write::<u32>(lpCriticalSection + 4 * i, 0);
+    let cs = lpCriticalSection;
+    for i in 0..6u32 {
+        ctx.memory.write::<u32>(cs.wrapping_add(4 * i), 0);
     }
-    ctx.memory.write::<u32>(lpCriticalSection + 4, u32::MAX); // LockCount -1: free
+    ctx.memory.write::<u32>(cs, NO_DEBUG_INFO_MARKER);
+    ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount -1: free
 }
 
 #[win32_derive::dllexport]
@@ -92,14 +107,32 @@ pub fn InitializeCriticalSectionAndSpinCount(
     true
 }
 
+/// RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO gets a real RTL_CRITICAL_SECTION_DEBUG (Type 0,
+/// CriticalSection pointing back, an empty ProcessLocksList); without it DebugInfo is (void*)-1.
+// Wine: dlls/ntdll/sync.c RtlInitializeCriticalSectionEx
 #[win32_derive::dllexport]
 pub fn InitializeCriticalSectionEx(
     ctx: &mut Context,
     lpCriticalSection: u32,
     _dwSpinCount: u32,
-    _Flags: u32,
+    Flags: u32,
 ) -> bool {
-    InitializeCriticalSection(ctx, lpCriticalSection);
+    let cs = lpCriticalSection;
+    InitializeCriticalSection(ctx, cs);
+    if Flags & FORCE_DEBUG_INFO != 0 {
+        let d = crate::d3dim::heap_alloc(ctx, DEBUG_INFO_SIZE);
+        if d != 0 {
+            ctx.memory.write::<u32>(d.wrapping_add(4), cs); // CriticalSection
+            let list = d.wrapping_add(8); // ProcessLocksList: empty, pointing at itself
+            ctx.memory.write::<u32>(list, list);
+            ctx.memory.write::<u32>(list.wrapping_add(4), list);
+            ctx.memory.write::<u32>(cs, d);
+            DEBUG_INFOS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(d);
+        }
+    }
     true
 }
 
@@ -113,14 +146,22 @@ pub fn SetCriticalSectionSpinCount(
 }
 
 /// DeleteCriticalSection. Wine: dlls/ntdll/sync.c RtlDeleteCriticalSection: LockCount -1,
-/// RecursionCount 0, OwningThread 0, DebugInfo NULL, LockSemaphore 0 (the SpinCount stays).
-/// A section this thread still held stops counting as held.
+/// RecursionCount 0, OwningThread 0, DebugInfo NULL (one it made is freed), LockSemaphore 0
+/// (the SpinCount stays). A section this thread still held stops counting as held.
 #[win32_derive::dllexport]
 pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     let cs = lpCriticalSection;
     if ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
         let n = ctx.memory.read::<u32>(cs.wrapping_add(CS_RECURSION));
         HELD.set(HELD.get().saturating_sub(n));
+    }
+    let d = ctx.memory.read::<u32>(cs);
+    let ours = DEBUG_INFOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&d);
+    if ours {
+        crate::d3dim::heap_free(ctx, d);
     }
     ctx.memory.write::<u32>(cs, 0); // DebugInfo
     ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount
