@@ -84,7 +84,13 @@ impl ArgSource {
                 (ctx.memory.read::<u32>(at) as u64, 4)
             };
             self.list = Some(at.wrapping_add(step));
-            self.fetched.push(v);
+            // arglist[last++] = v: `last` can have been moved back (a '*' width), so the
+            // value goes at `last`, not after everything fetched so far.
+            if let Some(slot) = self.fetched.get_mut(self.last) {
+                *slot = v;
+            } else {
+                self.fetched.push(v);
+            }
             self.last = self.last.saturating_add(1);
         }
         nr.checked_sub(1)
