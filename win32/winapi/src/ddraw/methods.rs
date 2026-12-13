@@ -1199,6 +1199,17 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
     // 8859-8871). Issue 1638.
     if restore && flags & DDSCL_FULLSCREEN == 0 {
         dd.mode_changed = true;
+    } else if leaving_exclusive
+        && iface != DdIface::V1
+        && dd.scl_ddraw1
+        && flags & DDSCL_FULLSCREEN == 0
+    {
+        // The loss follows Wine's mode-restore gating (DDRAW_SCL_DDRAW1); no test shows what
+        // Windows does for an object that also went through IDirectDraw. Issue 1674.
+        crate::faked::faked!(
+            "ddraw",
+            "leaving exclusive mode through IDirectDraw2+ for DDSCL_NORMAL after an IDirectDraw SetCooperativeLevel keeps the surfaces (Windows untested)"
+        );
     }
     drop(dd);
     if flags & DDSCL_EXCLUSIVE != 0 && window != 0 {

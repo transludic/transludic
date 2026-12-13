@@ -50,8 +50,9 @@ fn the_root_takes_held_faces_and_levels_with_it() {
             let cube = ctx.memory.read::<u32>(OUT);
             assert!(state().surf.borrow().len() > 6);
 
-            // Hold the root's first mipmap sublevel and that one's own sublevel (references
-            // the program never gives back, as CubeTestLvl2Enum).
+            // Hold a DDSCAPS_MIPMAP attachment of the root (a face: faces are searched before
+            // the root's own sublevels) and that face's first sublevel (references the program
+            // never gives back, as CubeTestLvl2Enum).
             ctx.memory[CAPS..][..16].fill(0);
             ctx.memory.write::<u32>(CAPS, 0x40_0000); // DDSCAPS_MIPMAP
             assert_eq!(

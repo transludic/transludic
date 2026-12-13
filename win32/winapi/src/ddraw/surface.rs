@@ -122,7 +122,7 @@ pub fn is_lost(this: u32) -> DD {
     if surface_is_lost(&s.borrow()) {
         crate::faked::faked!(
             "ddraw",
-            "a lost surface (display mode changed) still takes Blt and Lock (Wine: DDERR_SURFACELOST)"
+            "a lost surface (display mode changed, or exclusive mode left for DDSCL_NORMAL) still takes Blt and Lock (Wine: DDERR_SURFACELOST)"
         );
         DD::ERR_SURFACELOST
     } else {
