@@ -247,3 +247,55 @@ fn no_state_change_sends_no_window_pos() {
         },
     );
 }
+
+/// Issue 1664: show_window's one SetWindowPos does the activation, between
+/// WM_WINDOWPOSCHANGING and WM_WINDOWPOSCHANGED (Wine: dlls/win32u/window.c set_window_pos ->
+/// set_foreground_window before WM_WINDOWPOSCHANGED), and a maximize asks WM_GETMINMAXINFO
+/// first (window_min_maximize -> get_min_max_info). WmShowMaxOverlappedSeq: WM_GETMINMAXINFO,
+/// WM_WINDOWPOSCHANGING, ... WM_ACTIVATE ..., WM_WINDOWPOSCHANGED.
+#[test]
+fn show_maximized_activates_between_changing_and_changed() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::show_maximized_activates_between_changing_and_changed"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            // Another window shown first holds the host canvas, so this one's activation is
+            // the sent one (the host window's is posted: activate.rs activate_shown).
+            host_decoy(ctx);
+            let hwnd = create(ctx, WS_OVERLAPPEDWINDOW);
+            calls.borrow_mut().clear();
+            ShowWindow(ctx, hwnd, SW_SHOWMAXIMIZED);
+            let order: Vec<u32> = calls
+                .borrow()
+                .iter()
+                // (WM_ACTIVATE(WA_INACTIVE) to the decoy left out.)
+                .filter(|c| c[0] != WM_ACTIVATE || c[1] != 0)
+                .map(|c| c[0])
+                .filter(|&m| {
+                    matches!(
+                        m,
+                        WM_GETMINMAXINFO | WM_WINDOWPOSCHANGING | WM_ACTIVATE | WM_WINDOWPOSCHANGED
+                    )
+                })
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    WM_GETMINMAXINFO,
+                    WM_WINDOWPOSCHANGING,
+                    WM_ACTIVATE,
+                    WM_WINDOWPOSCHANGED
+                ],
+                "{:x?}",
+                calls.borrow()
+            );
+            assert_eq!(GetActiveWindow(ctx), hwnd);
+        },
+    );
+}
