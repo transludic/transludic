@@ -58,6 +58,8 @@ mod locale_tests;
 mod locale_wine;
 mod math;
 mod mbcp;
+#[cfg(test)]
+mod mbctype_tests;
 mod mblen;
 #[cfg(test)]
 mod misc_mutant_tests;
