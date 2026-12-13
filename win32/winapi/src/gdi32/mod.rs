@@ -136,3 +136,5 @@ mod tests_patblt;
 mod tests_strict_gate;
 #[cfg(test)]
 mod tests_text_cp;
+#[cfg(test)]
+mod tests_text_cp_bench;
