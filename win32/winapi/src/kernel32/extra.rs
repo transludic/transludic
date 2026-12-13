@@ -1243,16 +1243,29 @@ mod tests {
     }
 }
 
+/// GetThreadLocale. Wine: dlls/kernelbase/thread.c GetThreadLocale: the TEB's CurrentLocale,
+/// set to the user default (GetUserDefaultLCID, en-US here) the first time it is still 0.
 #[win32_derive::dllexport]
-pub fn GetThreadLocale(_ctx: &mut Context) -> u32 {
-    LCID_EN_US
+pub fn GetThreadLocale(ctx: &mut Context) -> u32 {
+    super::thread_locale(ctx)
 }
 
-/// Only US English is modelled: accepted and ignored.
+/// SetThreadLocale. Wine: dlls/kernelbase/thread.c SetThreadLocale: ConvertDefaultLocale first
+/// (the defaults are the user locale, a neutral language its default sublanguage); a locale
+/// other than the thread's must pass IsValidLocale(LCID_SUPPORTED), else FALSE with
+/// ERROR_INVALID_PARAMETER; then the TEB's CurrentLocale. Recorded under Wine 12 (deusex-web
+/// tools/wineprobe/codepage_thread.c): 0x400/0x800/0 give 409, 0x19 gives 419, 0x12345 fails
+/// with 87; success leaves the last error alone. Locales kernel32 doesn't carry are refused
+/// (marked in locale.rs by_lcid).
 #[win32_derive::dllexport]
-pub fn SetThreadLocale(_ctx: &mut Context, Locale: u32) -> bool {
-    if Locale & 0xffff != LCID_EN_US {
-        log::warn!("SetThreadLocale({Locale:#x}): stays US English");
+pub fn SetThreadLocale(ctx: &mut Context, Locale: u32) -> bool {
+    let lcid = super::ConvertDefaultLocale(ctx, Locale);
+    if lcid != super::thread_locale(ctx) {
+        if !super::IsValidLocale(ctx, lcid, 2 /* LCID_SUPPORTED */) {
+            super::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return false;
+        }
+        super::set_thread_locale(ctx, lcid);
     }
     true
 }

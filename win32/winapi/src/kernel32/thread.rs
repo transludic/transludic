@@ -43,6 +43,44 @@ pub struct TEB {
     pub TlsSlots: [u32; 64],
 }
 
+thread_local! {
+    /// The thread locale of a context without a TEB (unit tests; 0 = not set yet).
+    static NO_TEB_LOCALE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The address of the running thread's TEB CurrentLocale (Windows: TEB 0xc4, TEB64 0x108), None
+/// without a TEB.
+fn current_locale_at(ctx: &Context) -> Option<u32> {
+    let fs = ctx.cpu.regs.fs_base;
+    if fs == 0 {
+        return None;
+    }
+    Some(fs.wrapping_add(if ctx.cpu.long_mode() { 0x108 } else { 0xc4 }))
+}
+
+/// The running thread's locale (GetThreadLocale). Wine: dlls/kernelbase/thread.c
+/// GetThreadLocale: the TEB's CurrentLocale, set to the user default the first time it is 0.
+pub fn thread_locale(ctx: &mut Context) -> u32 {
+    let lcid = match current_locale_at(ctx) {
+        Some(at) => ctx.memory.read::<u32>(at),
+        None => NO_TEB_LOCALE.with(|l| l.get()),
+    };
+    if lcid != 0 {
+        return lcid;
+    }
+    let lcid = super::locale::LCID_DEFAULT;
+    set_thread_locale(ctx, lcid);
+    lcid
+}
+
+/// Set the running thread's locale (the TEB's CurrentLocale).
+pub fn set_thread_locale(ctx: &mut Context, lcid: u32) {
+    match current_locale_at(ctx) {
+        Some(at) => ctx.memory.write::<u32>(at, lcid),
+        None => NO_TEB_LOCALE.with(|l| l.set(lcid)),
+    }
+}
+
 #[allow(unused)]
 pub fn teb<'a>(ctx: &'a mut Context) -> &'a TEB {
     let teb_ptr = Ptr::<TEB>::new(ctx.cpu.regs.fs_base);
