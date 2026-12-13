@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use runtime::Context;
 
-use super::{
-    SEL_BIOS, SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once,
-};
+use super::{SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once};
 
 /// LDT selectors handed out by DPMI (0000h, 0002h, 000Ah, 0100h) and int 21h 48h, from 0x200 up
 /// to the runtime's 8192 descriptors; freed ones are reused. DOS/4GW's fixed selectors (PSP,
@@ -23,7 +21,14 @@ pub struct Selectors {
 impl Selectors {
     const COUNT: usize = 8192;
     const FIRST: usize = 0x200 >> 3;
-    const FIXED: [u16; 5] = [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA, SEL_BIOS];
+    const FIXED: [u16; 6] = [
+        SEL_PSP,
+        SEL_ENV,
+        SEL_CODE,
+        SEL_DATA,
+        super::SEL_ISR_STACK,
+        super::SEL_BIOS_DATA,
+    ];
 
     pub fn new() -> Self {
         let mut used = vec![false; Self::COUNT];

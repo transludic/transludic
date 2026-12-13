@@ -46,8 +46,20 @@ pub const SEL_CODE: u16 = 0x170;
 pub const SEL_DATA: u16 = 0x178;
 pub const SEL_PSP: u16 = 0x24;
 pub const SEL_ENV: u16 = 0x2c;
-/// The BIOS data area's selector (base 400h).
-pub const SEL_BIOS: u16 = 0x40;
+/// The BIOS data area (real-mode segment 0040h, linear 400h) at selector 0040h, as DOS/4GW
+/// and Windows' DPMI host (its KERNEL exports the selector as __0040H) give it: code written
+/// for real mode that loads 40h into a segment register keeps reading the BIOS data area. The
+/// IHNM demo's retrace wait (4299fdh) loads DS=40h and reads the CRTC port at 40h:63h; with
+/// base 0 it read the IVT and spun on a port no device answers. Below the first selector DPMI
+/// 0000h hands out, so never allocated.
+pub const SEL_BIOS_DATA: u16 = 0x40;
+/// The host's locked stack for hardware interrupts (ISR_STACK): base 0 like SEL_DATA, but a
+/// selector of its own. DPMI 0.9 ("Hardware Interrupts"): the host switches to a locked stack
+/// it provides, so a handler sees an SS that isn't the program's. Watcom's stack check
+/// (__CHK) relies on that: it reports "Stack Overflow!" only when SS is the program's own and
+/// ESP is below the program's stack (X-COM's timer handler, issue 1503). Below the first
+/// selector DPMI 0000h hands out, so never allocated.
+pub const SEL_ISR_STACK: u16 = 0x180;
 
 /// Real-mode memory.
 const PSP: u32 = 0x1000;
@@ -239,6 +251,14 @@ pub fn bios_vector(n: u8) -> (u16, u16) {
 fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
     setup_bios(memory);
     setup_psp(memory, args, exe_path);
+}
+
+/// The bases of the fixed selectors that aren't flat: the PSP, the environment and the BIOS
+/// data area.
+pub(crate) fn set_fixed_bases() {
+    runtime::dos::set_seg_base(SEL_PSP, PSP);
+    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    runtime::dos::set_seg_base(SEL_BIOS_DATA, 0x400);
 }
 
 /// The BIOS's part of real-mode memory, the same for both layers: the IVT and the BIOS data
@@ -494,11 +514,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     }
     log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
-    runtime::dos::set_seg_base(SEL_PSP, PSP);
-    runtime::dos::set_seg_base(SEL_ENV, ENV);
-    // Selector 0040h: the BIOS data area (segment 0040h), as DOS/4GW gives programs. IHNM's
-    // retrace wait reads the CRTC port from 0040:0063h through it (issue 1522).
-    runtime::dos::set_seg_base(SEL_BIOS, 0x400);
+    set_fixed_bases();
     runtime::dos::set_hooks(runtime::dos::Hooks {
         int: interrupt,
         port_in: hw::port_in,
@@ -683,11 +699,24 @@ pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
 /// `call_handler` with the procedure's DS and ES (a real-mode callback's: DPMI 0.9 0303h gives
 /// it DS:ESI and ES:EDI as selector:offset).
 pub fn call_handler_with(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
-    watch_check(ctx, "before handler");
+    // The program's state when interrupted, for the watch line: only with THESEUS_WATCH.
+    let interrupted = watch_addr().map(|_| {
+        let r = &ctx.cpu.regs;
+        format!(
+            "{:x} ecx={:x} edx={:x} esi={:x} edi={:x} trail {:x?}",
+            ctx.cont_pc,
+            r.ecx,
+            r.edx,
+            r.esi,
+            r.edi,
+            stack_trail(ctx)
+        )
+    });
+    watch_check(ctx, "before handler", interrupted.as_deref());
     let outer = HANDLER_NOW.swap(handler, Ordering::Relaxed);
     call_handler_inner(ctx, handler, hw, ds_es);
     HANDLER_NOW.store(outer, Ordering::Relaxed);
-    watch_check(ctx, "in handler");
+    watch_check(ctx, "in handler", interrupted.as_deref());
 }
 
 fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
@@ -699,7 +728,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
     // ESP may not point at a stack at all (Build's slopevlin walks ESP through a table).
     if hw && !(ISR_STACK.0..ISR_STACK.1).contains(&ctx.cpu.regs.esp) {
         ctx.cpu.regs.esp = ISR_STACK.1;
-        ctx.cpu.regs.ss = SEL_DATA;
+        ctx.cpu.regs.ss = SEL_ISR_STACK;
     }
     let esp = ctx.cpu.regs.esp;
     ctx.push32(saved_flags.bits() & !0x200 | runtime::dos::if_bit());
@@ -744,6 +773,8 @@ fn serve_interrupts(ctx: &mut Context) {
     deliver_pending(ctx);
     if frames > 0 {
         pace::frames_done(ctx, frames);
+    } else {
+        pace::serve_owed(ctx);
     }
 }
 
@@ -858,7 +889,7 @@ pub fn deliver_pending(ctx: &mut Context) {
                 (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
                 // The real-mode stack's offset may fall inside ISR_STACK: start at its top (no
                 // handler is running: in_irq).
-                (r.ss, r.esp) = (SEL_DATA, ISR_STACK.1);
+                (r.ss, r.esp) = (SEL_ISR_STACK, ISR_STACK.1);
                 ctx.cpu.real_mode = false;
             }
             match handler {
@@ -886,15 +917,18 @@ pub fn watch_addr() -> Option<u32> {
     *W.get_or_init(|| host::env_var("THESEUS_WATCH").and_then(|v| u32::from_str_radix(&v, 16).ok()))
 }
 
-fn watch_check(ctx: &Context, when: &str) {
+/// `interrupted`: the program's address when the handler was called (after it runs, cont_pc is
+/// the handler's).
+fn watch_check(ctx: &Context, when: &str, interrupted: Option<&str>) {
     static LAST: AtomicU32 = AtomicU32::new(0);
     if let Some(w) = watch_addr() {
         let v = ctx.memory.read::<u32>(w);
         let old = LAST.swap(v, Ordering::Relaxed);
         if v != old {
             log::warn!(
-                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x})",
-                ctx.cont_pc
+                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x}{})",
+                ctx.cont_pc,
+                interrupted.map_or(String::new(), |i| format!(", interrupted at {i}"))
             );
         }
     }

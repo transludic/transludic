@@ -282,10 +282,10 @@ fn irq_during_real_mode_code_pm_handler() {
             [
                 crate::flat::SEL_CODE,
                 crate::flat::SEL_DATA,
-                crate::flat::SEL_DATA
+                crate::flat::SEL_ISR_STACK
             ]
             .map(u32::from),
-            "cs, ds, ss: the flat selectors"
+            "cs, ds: the flat selectors; ss: the host's interrupt stack"
         );
         let (lo, hi) = crate::flat::ISR_STACK;
         assert!(
