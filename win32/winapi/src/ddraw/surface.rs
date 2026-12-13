@@ -1943,9 +1943,12 @@ fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> D
     };
     if attachable_for_flip(&a.borrow()) {
         // Windows gives the surface after the detached one in the ring an extra reference,
-        // unless that is this surface (a two-surface ring): ddraw1.c test_flip 5771 and
-        // test_surface_attachment 6478 (todo_wine; Wine adds none).
-        let after = complex_next(&a).filter(|n| !Rc::ptr_eq(n, &s));
+        // unless that is this surface (a two-surface ring) or it was itself attached with
+        // AddAttachedSurface (its attachment's reference stands for the new link):
+        // ddraw1.c test_flip 5771 and test_surface_attachment 6478 (todo_wine; Wine adds
+        // none), 6328 and 6344 (none).
+        let after =
+            complex_next(&a).filter(|n| !Rc::ptr_eq(n, &s) && n.borrow().attached_by.is_none());
         let r = detach_from_flip(ctx, &s, &a);
         if r == DD::OK {
             if let Some(n) = after {

@@ -194,3 +194,43 @@ fn detaching_from_a_complex_ring_adds_a_reference_to_the_next() {
         },
     );
 }
+
+/// ddraw1.c test_surface_attachment 6287-6328: front -> s5 -> s6 -> front built with
+/// AddAttachedSurface; detaching s5 from the front gives s6 no extra reference: s6's own
+/// attachment reference stands for its new link (6328, 6344: 2 before and after).
+#[test]
+fn detaching_before_an_attached_surface_adds_no_reference() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::detaching_before_an_attached_surface_adds_no_reference"
+        ),
+        || {
+            let (mut ctx, dd) = exclusive();
+            let ctx = &mut ctx;
+            let front = surface(ctx, dd, PRIMARY, None);
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, front, DESC), DD::OK);
+            let (h, w) = (
+                ctx.memory.read::<u32>(DESC + 8),
+                ctx.memory.read::<u32>(DESC + 12),
+            );
+            let s5 = surface(ctx, dd, 0x40, Some((w, h))); // OFFSCREENPLAIN
+            let s6 = surface(ctx, dd, 0x40, Some((w, h)));
+            assert_eq!(
+                IDirectDrawSurface::AddAttachedSurface(ctx, front, s5),
+                DD::OK
+            );
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, s5, s6), DD::OK);
+            assert_eq!(refcount(ctx, s5), 2, "6326");
+            assert_eq!(refcount(ctx, s6), 2, "6328");
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, front, 0, s5),
+                DD::OK
+            );
+            assert_eq!(refcount(ctx, s5), 1, "6342");
+            assert_eq!(refcount(ctx, s6), 2, "6344");
+        },
+    );
+}
