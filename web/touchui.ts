@@ -366,6 +366,127 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     // GameSpeak: 1-8, and 0 (chant).
     strip: [..."123456780"].map((d) => ({ label: d, key: `Digit${d}` })),
   } }),
+  // The translated DOS demos (deusex-web demosweb/; dev page only, as their PROGRAMS entries). A tap
+  // puts the int 33h pointer under the finger and clicks there (dos Mouse::place, deusex-web issue
+  // 1657), so the point-and-click ones are played by tapping; their buttons add the right button
+  // and the keys a finger lacks. Presses are held 100 ms: these games poll the keyboard and the
+  // mouse once a frame, some at 3-15 frames a second (GK1, FoA).
+  ...(HOSTED ? {} : {
+    // Sam & Max Hit the Road (SCUMM 6): the right button cycles the cursor (walk, look, use, talk,
+    // pick up), the inventory is the box at the bottom left (a tap). Enter answers the start's
+    // "Sound drivers failed to initialize. Press Enter"; Escape skips cutscenes.
+    sam_prog: {
+      press: 100,
+      buttons: [
+        { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Cursor", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+      ],
+    },
+    // I Have No Mouth, and I Must Scream (SAGA): the verbs and the inventory are on the screen (taps);
+    // Right is its right button. Any tap or key leaves the rolling demo for
+    // the book; Escape skips a scene.
+    ihnm_prog: {
+      press: 100,
+      buttons: [
+        { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Right", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+      ],
+    },
+    // Indiana Jones and the Fate of Atlantis (SCUMM 5): the verbs, inventory and dialogue choices
+    // are on the screen (taps); Escape skips a cutscene, Enter picks (its keyboard menus).
+    foa_prog: {
+      press: 100,
+      buttons: [
+        { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      ],
+    },
+    // Gabriel Knight: Sins of the Fathers (SCI 1.1): the right button cycles the cursor (look, hand,
+    // talk, walk; deusex-web gk1demo notes); the icon bar drops down at the top of the screen.
+    gk1_prog: {
+      press: 100,
+      buttons: [
+        { label: "Esc", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Cursor", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+      ],
+    },
+    // X-COM: UFO Defense (the battlescape demo): touch is its mouse (a tap selects or moves, a
+    // finger held still right-clicks where it lifts: turn, Program.holdRight; two fingers scroll the
+    // map, the cursor on its edge). Enter and Escape for its dialogs.
+    xcm_prog: {
+      press: 100,
+      buttons: [
+        { label: "Esc", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      ],
+    },
+    // Shadow Warrior (shareware), its default keys (SETMAIN's key table: deusex-web swdemo/SW.CFG),
+    // the Build engine's as Duke's: the stick walks (Up/Down) and strafes (",", "."), runs at the
+    // rim; "Stick: turn" puts Left/Right on it. A drag turns (its mouse; Y walks, so it is dropped).
+    // Enter uses the selected inventory item and picks in menus.
+    sw_prog: {
+      stick: {
+        keys: ["ArrowUp", "ArrowDown", "Comma", "Period"],
+        turn: ["ArrowLeft", "ArrowRight"],
+        pulse: { period: 133, min: 50 },
+        runKey: "ShiftLeft",
+      },
+      look: 0.5,
+      lookY: 0,
+      lookStick: true,
+      buttons: [
+        { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
+        { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75], atLook: ["br", 4.95, 1.05] },
+        { label: "Jump", action: { key: "KeyA" }, at: ["br", 0.75, 2.75], atLook: ["br", 1.95, 4.15] },
+        { label: "Crouch", action: { key: "KeyZ" }, at: ["br", 2.35, 2.2], atLook: ["br", 3.15, 4.15] },
+        { label: "Weapon ›", action: { key: "Quote" }, at: ["br", 3.6, 1.6], atLook: ["br", 4.35, 4.15] }, // Next_Weapon
+        { label: "Map", action: { key: "Tab" }, at: ["tr", 0.75, 2.95] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      ],
+      // Weapon_1-9, 0.
+      strip: [..."1234567890"].map((d) => ({ label: d, key: `Digit${d}` })),
+    },
+    // Earthworm Jim (its README): the arrows move (Down ducks, Up aims up), Ctrl jumps, Alt fires,
+    // Shift whips, P pauses, Escape is the title; Enter picks in its menus. No mouse.
+    ewj_prog: {
+      stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] },
+      press: 100,
+      buttons: [
+        { label: "Jump", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], big: true },
+        { label: "Fire", action: { key: "AltLeft" }, at: ["br", 2.5, 0.75], big: true },
+        { label: "Whip", action: { key: "ShiftLeft" }, at: ["br", 0.75, 2.75] },
+        { label: "Pause", action: { key: "KeyP" }, at: ["tl", 1.95, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      ],
+    },
+    // System Shock (its SSHELP.TXT): S walks, X backs, A/D turn (on the stick, Shift at its rim
+    // runs and turns fast), Z/C sidestep, Enter fires, Space jumps, T/G stand and crouch, R/F/V look
+    // up, centre and down, Tab changes weapon, Escape is the options panel. The mouse is a cursor
+    // (taps: use, pick up, the MFD buttons), not a look. The start screen takes a typed name.
+    ssk_prog: {
+      stick: { keys: ["KeyS", "KeyX", "KeyA", "KeyD"], runKey: "ShiftLeft" },
+      press: 100,
+      keyboard: true,
+      buttons: [
+        { label: "Fire", action: { key: "Enter" }, at: ["br", 1.1, 1.3], big: true },
+        { label: "Jump", action: { key: "Space" }, at: ["br", 2.5, 0.75] },
+        { label: "Crouch", action: { key: "KeyG" }, at: ["br", 0.75, 2.75] },
+        { label: "Stand", action: { key: "KeyT" }, at: ["br", 2.35, 2.2] },
+        { label: "Weapon", action: { key: "Tab" }, at: ["br", 3.6, 1.6] },
+        { label: "‹ Step", action: { key: "KeyZ" }, at: ["bl", 0.75, 3.35] },
+        { label: "Step ›", action: { key: "KeyC" }, at: ["bl", 1.95, 3.35] },
+        { label: "Look ↑", action: { key: "KeyR" }, at: ["tr", 0.75, 2.95] },
+        { label: "Centre", action: { key: "KeyF" }, at: ["tr", 0.75, 4.15] },
+        { label: "Look ↓", action: { key: "KeyV" }, at: ["tr", 0.75, 5.35] },
+        { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      ],
+    },
+  }),
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
   // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
   // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the

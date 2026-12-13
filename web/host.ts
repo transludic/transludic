@@ -1902,7 +1902,9 @@ const PROGRAMS = new Map<string, Program>([
     ["gk1_prog", "gk1demo", "Gabriel Knight: Sins of the Fathers (demo)", []],
     ["ssk_prog", "sshockdemo", "System Shock (demo)", [["THESEUS_CWD", "SHOKTEMP"]]],
   ] as [string, string, string, [string, string][]][]).map(([prog, dir, title, env]) =>
-    [prog, { title, files: tree(dir), memory: [96, 256], env }] as [string, Program])),
+    // X-COM's right button turns a soldier: on touch, a finger held still right-clicks where it
+    // lifts; two fingers scroll the battlescape (the cursor on its edge).
+    [prog, { title, files: tree(dir), memory: [96, 256], env, ...(prog === "xcm_prog" ? { holdRight: "lift", twoFingerScroll: true } : {}) }] as [string, Program])),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
