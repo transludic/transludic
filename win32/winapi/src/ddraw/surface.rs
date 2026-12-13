@@ -1144,13 +1144,9 @@ pub fn set_surface_desc(ctx: &mut Context, this: u32, desc: u32, flags: u32) -> 
     sb.height = height;
     sb.desc.dwWidth = width;
     sb.desc.dwHeight = height;
+    // A pitch other than the row's bytes is honored everywhere rows are stepped (Surface::stride:
+    // blits, fills, GetDC, presenting through packed_pixels, the d3dim copies).
     sb.desc.lPitch_dwLinearSize = pitch;
-    if width.checked_mul(sb.bytes_per_pixel) != Some(pitch) {
-        crate::faked::faked!(
-            "ddraw",
-            "SetSurfaceDesc: a pitch other than the row's bytes is honored by fills and blits only (not by presenting or GetDC)"
-        );
-    }
     DD::OK
 }
 
