@@ -211,11 +211,17 @@ pub fn GetProcessTimes(
 // provenance: wine-informed dlls/kernelbase/process.c GetProcessId
 #[win32_derive::dllexport]
 pub fn GetProcessId(ctx: &mut Context, Process: u32) -> u32 {
-    if Process != super::process::CURRENT_PROCESS_HANDLE {
-        super::set_last_error(6); // ERROR_INVALID_HANDLE
-        return 0;
+    if Process == super::process::CURRENT_PROCESS_HANDLE {
+        return super::GetCurrentProcessId(ctx);
     }
-    super::GetCurrentProcessId(ctx)
+    // A child process (child.rs): the id CreateProcess reported.
+    match super::child::child_of(Process, false) {
+        Some(state) => state.lock().unwrap_or_else(|e| e.into_inner()).pid,
+        None => {
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            0
+        }
+    }
 }
 
 /// GetThreadTimes: as GetProcessTimes, for a thread handle (a bad one is ERROR_INVALID_HANDLE).
@@ -493,10 +499,30 @@ pub fn find_resource_addr(
     name: exe::ResourceName,
     typ: exe::ResourceName,
 ) -> u32 {
-    let Some(buf) = kernel32::lock().find_resource_in(ctx, hmodule, typ, name) else {
-        set_last_error(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
+    // The lookup's error, as Windows sets it: ERROR_RESOURCE_DATA_NOT_FOUND (1812) without a
+    // resource directory, ERROR_RESOURCE_TYPE_NOT_FOUND (1813) without the type,
+    // ERROR_RESOURCE_NAME_NOT_FOUND (1814) without the name, ERROR_RESOURCE_LANG_NOT_FOUND
+    // (1815) without a language (issue 1558).
+    // Wine: dlls/kernelbase/loader.c FindResourceExW (LdrFindResource_U's status);
+    // dlls/kernel32/tests/resource.c test_find_resource.
+    fn copy<'a>(n: &exe::ResourceName<'a>) -> exe::ResourceName<'a> {
+        match *n {
+            exe::ResourceName::Id(id) => exe::ResourceName::Id(id),
+            exe::ResourceName::Name(s) => exe::ResourceName::Name(s),
+        }
+    }
+    let (typ2, name2) = (copy(&typ), copy(&name));
+    let k = kernel32::lock();
+    let Some(buf) = k.find_resource_in(ctx, hmodule, typ, name) else {
+        let err = k
+            .resource_languages_in(ctx, hmodule, Ok(typ2), Ok(name2))
+            .err()
+            .unwrap_or(1815); // the name without a language: ERROR_RESOURCE_LANG_NOT_FOUND
+        drop(k);
+        set_last_error(err);
         return 0;
     };
+    drop(k);
     let addr = unsafe { buf.as_ptr().byte_offset_from(ctx.memory.as_ptr()) as u32 };
     RESOURCE_SIZES
         .lock()

@@ -245,6 +245,24 @@ impl<'a> CodeGen<'a> {
                 self.line("let x = ctx.pop64();");
                 self.line("ctx.cpu64.regs.rbp = x;");
             }
+            // Real-mode code: BP as a word on SS:SP (Intel SDM ENTER/LEAVE, operand size 16;
+            // issue 1527). The 32-bit forms (66h prefix) there have no runtime op yet.
+            Leave if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Leavew {
+                    return false;
+                }
+                self.line("ctx.leave16();")
+            }
+            Enter if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Enterw_imm16_imm8 {
+                    return false;
+                }
+                let level = instr.immediate8_2nd();
+                self.line(format!(
+                    "ctx.enter16({}, {level:#x});",
+                    self.get_op(instr, 0)
+                ));
+            }
             Leave => self.line("ctx.leave();"),
             Enter => {
                 assert!(instr.op1_kind() == iced_x86::OpKind::Immediate8_2nd);
@@ -651,7 +669,10 @@ impl<'a> CodeGen<'a> {
             get_mem(typ.into(), "fp_addr".into()),
             get_mem("u16".into(), format!("fp_addr.wrapping_add({sel_at})")),
         ));
-        self.line(set_reg(sreg, "fp_sel".into()));
+        // The module, not the codegen-wide flat-DOS flag set_reg reads: the same text whichever
+        // module another CodeGen last set it for.
+        let n = super::sreg_index(sreg).unwrap_or(0);
+        self.line(format!("ctx.set_sreg({n}, fp_sel);"));
         self.line(self.set_op(instr, 0, "fp_off".into()));
     }
 }

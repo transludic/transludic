@@ -96,26 +96,24 @@ fn create_bitmap_24_bit_rows_are_word_aligned() {
 }
 
 #[test]
-fn create_bitmap_other_depths_report_ignored_bits() {
+fn create_bitmap_1_bit_keeps_its_bits() {
     crate::test_util::in_own_process(
-        concat!(
-            module_path!(),
-            "::create_bitmap_other_depths_report_ignored_bits"
-        ),
+        concat!(module_path!(), "::create_bitmap_1_bit_keeps_its_bits"),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
+            // Issue 1483: a 1-bit bitmap's initial bits are kept (NtGdiSetBitmapBits), and
+            // GetBitmapBits hands them back: 8 rows of get_bitmap_stride(8, 1) = 2 bytes.
             crate::guest::fill(&mut ctx.memory, BITS_IN, 64, 0xff);
             let hbm = CreateBitmap(ctx, 8, 8, 1, 1, BITS_IN);
             assert!(!hbm.is_null());
-            assert!(
-                crate::faked::snapshot()
-                    .iter()
-                    .any(|(_, area, what, _)| *area == "gdi32"
-                        && what.starts_with("CreateBitmap: initial bits")),
-                "the ignored 1-bit bits are reported"
-            );
-            // No bits: nothing to report, a zeroed bitmap.
+            crate::guest::fill(&mut ctx.memory, OUT, 32, 0);
+            assert_eq!(gdi32::GetBitmapBits(ctx, hbm, 32, OUT), 16);
+            let got = crate::guest::bytes(&ctx.memory, OUT, 32).unwrap().to_vec();
+            let mut want = vec![0xffu8; 16];
+            want.extend([0; 16]);
+            assert_eq!(got, want);
+            // No bits: a zeroed bitmap.
             let hbm = CreateBitmap(ctx, 2, 2, 1, 32, 0);
             assert_eq!(read_back(ctx, hbm, 2, 2), [0; 4]);
         },

@@ -20,9 +20,19 @@ mod structure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_dsbase;
+#[cfg(test)]
 mod tests_farptr;
 #[cfg(test)]
+mod tests_outs;
+#[cfg(test)]
+mod tests_outs16;
+#[cfg(test)]
+mod tests_realmode;
+#[cfg(test)]
 mod tests_tcdos;
+#[cfg(test)]
+mod tests_wordframe;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -258,6 +268,11 @@ impl<'a> CodeGen<'a> {
                     "ctx.seg_base({})",
                     sreg_index(instr.memory_segment()).unwrap()
                 )),
+                // ds has base 0 except in a function that loads another selector into it
+                // (Watcom's startup reads the environment with ds = its selector).
+                DS if self.module.is_flat_dos() && self.ds_moves.get() => {
+                    expr.push("ctx.seg_base(3)".to_string())
+                }
                 CS | DS | ES | GS | SS => {}
                 FS => expr.push(format!("ctx.cpu.regs.fs_base")),
                 None => {}
@@ -665,6 +680,10 @@ pub struct CodeGen<'a> {
     cold: BTreeSet<u32>,
     cur_cold: std::cell::Cell<bool>,
     cold_edges: std::cell::Cell<usize>,
+    /// A flat DOS program's function that loads ds (mov/pop/lds): its ds-relative accesses
+    /// add ds's selector base, which the rest of the program's code takes as 0 (see
+    /// func::loads_ds).
+    ds_moves: std::cell::Cell<bool>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -742,6 +761,7 @@ impl<'a> CodeGen<'a> {
             cold: Default::default(),
             cur_cold: Default::default(),
             cold_edges: Default::default(),
+            ds_moves: Default::default(),
         }
     }
 

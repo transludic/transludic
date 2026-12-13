@@ -66,6 +66,11 @@ pub struct Vga {
     pub gc: [u8; 9],
     pub attr_flip: bool,
     pub attr_index: u8,
+    /// The attribute controller's registers (10h mode control, 13h horizontal pel panning...).
+    pub attr: [u8; 0x15],
+    /// The frame composed from the planes in planar (mode X) memory (present, ppm).
+    planar_frame: Vec<u8>,
+    planar_planes: Vec<u8>,
     /// Host time (ms) of the last frame presented, and how many have been.
     last_present: u32,
     pub frames: u64,
@@ -104,6 +109,9 @@ impl Vga {
             gc: [0; 9],
             attr_flip: false,
             attr_index: 0,
+            attr: [0; 0x15],
+            planar_frame: Vec::new(),
+            planar_planes: Vec::new(),
             last_present: 0,
             frames: 0,
             frame_done_at: None,
@@ -138,8 +146,28 @@ impl Vga {
         self.vesa = None;
         match mode {
             0x13 => {
+                // Chain 4 again: the planes (if mode X had them on) back into plain memory.
+                if let Some(window) = memory.bytes.get_mut(0xa0000..0xb0000) {
+                    runtime::vga_planar::set_active(false, window);
+                }
                 self.seq[4] = 0x0e; // chain 4
                 self.seq[2] = 0x0f;
+                runtime::vga_planar::set_seq(2, 0x0f);
+                // Mode 13h's CRTC as the BIOS programs it (IBM VGA Technical Reference, BIOS
+                // mode 13h parameter table): 40 characters (320 pixels), 400 scan lines shown
+                // as 200 rows (maximum scan line 1), offset 28h, doubleword addressing.
+                self.crtc[0x01] = 0x4f;
+                self.crtc[0x07] = 0x1f;
+                self.crtc[0x09] = 0x41;
+                self.crtc[0x12] = 0x8f;
+                self.crtc[0x13] = 0x28;
+                self.crtc[0x14] = 0x40;
+                self.crtc[0x17] = 0xa3;
+                self.crtc[0x18] = 0xff;
+                self.attr[0x10] = 0x41;
+                self.attr[0x13] = 0;
+                self.crtc[0x0c] = 0;
+                self.crtc[0x0d] = 0;
                 if clear {
                     memory.bytes[0xa0000..0xb0000].fill(0);
                 }
@@ -276,6 +304,152 @@ impl Vga {
         p
     }
 
+    /// Sequencer data (3C5h) at the current index. Memory Mode (04h) bit 3 is Chain 4: clearing
+    /// it in a 256-colour mode turns planar (mode X) memory on, when the program's build has the
+    /// runtime's vga_planar feature (vga_planar.rs); setting it turns it off again.
+    pub fn seq_out(&mut self, v: u8, memory: &mut Memory) {
+        let i = (self.seq_index & 7) as usize;
+        if let Some(r) = self.seq.get_mut(i) {
+            *r = v;
+        }
+        if !runtime::vga_planar::HOOKED {
+            return;
+        }
+        runtime::vga_planar::set_seq(i as u8, v);
+        if i == 4 && self.mode == 0x13 && self.vesa.is_none() {
+            if v & 4 == 0 {
+                // Odd/even host addressing (text modes' plane pairs) isn't modelled.
+                super::todo_once(
+                    "vga: odd/even host addressing (sequencer 04h bit 2 clear) with planar memory"
+                        .into(),
+                );
+            }
+            if let Some(window) = memory.bytes.get_mut(0xa0000..0xb0000) {
+                runtime::vga_planar::set_active(v & 8 == 0, window);
+            }
+        }
+    }
+
+    /// Graphics controller data (3CFh) at the current index.
+    pub fn gc_out(&mut self, v: u8) {
+        let i = (self.gc_index as usize).min(8);
+        if let Some(r) = self.gc.get_mut(i) {
+            *r = v;
+        }
+        if runtime::vga_planar::HOOKED {
+            runtime::vga_planar::set_gc(i as u8, v);
+            // Miscellaneous (06h) bits 2-3: the window. Planar memory is modelled at A0000h-AFFFFh
+            // only (memory map 01b, as mode 13h and mode X set it).
+            if i == 6 && (v >> 2) & 3 != 1 && runtime::vga_planar::active() {
+                super::todo_once(format!(
+                    "vga: graphics controller memory map {}b with planar memory (only A0000h 64 KB is modelled)",
+                    (v >> 2) & 3
+                ));
+            }
+        }
+    }
+
+    /// CRT controller data (3D5h) at the current index. In planar memory the program flips pages
+    /// and scrolls by the start address (0Ch/0Dh), not by copying a frame in: the low byte, which
+    /// it writes last, finishes a frame (pace.rs, as a copy into A0000h does in chained mode).
+    pub fn crtc_out(&mut self, v: u8) {
+        let i = (self.crtc_index & 0x1f) as usize;
+        if let Some(r) = self.crtc.get_mut(i) {
+            *r = v;
+        }
+        if i == 0x0d && runtime::vga_planar::active() {
+            runtime::dos::note_frame();
+        }
+    }
+
+    /// Attribute controller data (the 3C0h write after the index).
+    pub fn attr_out(&mut self, v: u8) {
+        if let Some(r) = self.attr.get_mut((self.attr_index & 0x1f) as usize) {
+            *r = v;
+        }
+    }
+
+    /// 3C1h: the attribute controller register at the current index.
+    pub fn attr_in(&self) -> u8 {
+        self.attr
+            .get((self.attr_index & 0x1f) as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The frame planar memory shows, composed into `planar_frame`: (width, height). From the
+    /// CRT controller as the IBM VGA Technical Reference describes its registers: Horizontal
+    /// Display End (01h) characters of 4 pixels in 256-colour mode, Vertical Display End (12h,
+    /// overflow 07h bits 1 and 6) scan lines, Maximum Scan Line (09h bits 0-4, bit 7 double
+    /// scan) scan lines a row, Offset (13h) times 2 address units a row, Start Address (0Ch/0Dh),
+    /// Line Compare (18h, 07h bit 4, 09h bit 6: the scan line after which the address restarts
+    /// at 0), byte/word/doubleword addressing (17h bit 6, 14h bit 6), and the attribute
+    /// controller's Horizontal Pel Panning (13h; in 256-colour mode in steps of 2 = 1 pixel),
+    /// which Mode Control (10h) bit 5 resets below the line compare.
+    // provenance: clean IBM VGA Technical Reference (CRT Controller and Attribute Controller registers)
+    pub fn compose_planar(&mut self) -> (u32, u32) {
+        let c = |i: usize| self.crtc.get(i).copied().unwrap_or(0) as u32;
+        let width = (c(0x01).saturating_add(1).saturating_mul(4)).clamp(8, 1024);
+        let lines = c(0x12) | ((c(0x07) & 2) << 7) | ((c(0x07) & 0x40) << 3);
+        let lines = lines.saturating_add(1);
+        let per_row = (c(0x09) & 0x1f).wrapping_add(1).wrapping_shl(c(0x09) >> 7);
+        let height = lines.checked_div(per_row).unwrap_or(lines).clamp(1, 1024);
+        let line_compare = c(0x18) | ((c(0x07) & 0x10) << 4) | ((c(0x09) & 0x40) << 3);
+        let shift = if c(0x14) & 0x40 != 0 {
+            2
+        } else if c(0x17) & 0x40 == 0 {
+            super::todo_once("vga: word addressing (CRTC 17h bit 6 clear) with planar memory: shown without the address rotation".into());
+            1
+        } else {
+            0
+        };
+        let stride = c(0x13).wrapping_mul(2);
+        let start = (c(0x0c) << 8) | c(0x0d);
+        let pan_reg = self.attr.get(0x13).copied().unwrap_or(0) as u32 & 0x0f;
+        let pan = if pan_reg < 8 { pan_reg >> 1 } else { 0 };
+        let pan_resets = self.attr.get(0x10).copied().unwrap_or(0) & 0x20 != 0;
+        runtime::vga_planar::snapshot(&mut self.planar_planes);
+        let planes = &self.planar_planes;
+        let size = runtime::vga_planar::PLANE_SIZE as u32;
+        const PLANE_MASK: u32 = runtime::vga_planar::PLANE_SIZE as u32 - 1;
+        self.planar_frame.clear();
+        self.planar_frame
+            .resize(width.saturating_mul(height) as usize, 0);
+        let mut split_row = None;
+        for row in 0..height {
+            let scan = row.saturating_mul(per_row);
+            if split_row.is_none() && scan > line_compare {
+                split_row = Some(row);
+            }
+            let (base, pan) = match split_row {
+                Some(r) => (
+                    row.wrapping_sub(r).wrapping_mul(stride),
+                    if pan_resets { 0 } else { pan },
+                ),
+                None => (start.wrapping_add(row.wrapping_mul(stride)), pan),
+            };
+            let out = row.wrapping_mul(width);
+            for x in 0..width {
+                let px = x.wrapping_add(pan);
+                let addr = base.wrapping_add(px >> 2).wrapping_shl(shift) & PLANE_MASK;
+                let plane = (px & 3).wrapping_mul(size);
+                let v = planes
+                    .get(plane.wrapping_add(addr) as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(o) = self.planar_frame.get_mut(out.wrapping_add(x) as usize) {
+                    *o = v;
+                }
+            }
+        }
+        (width, height)
+    }
+
+    /// The frame compose_planar made last.
+    pub fn planar_frame(&self) -> &[u8] {
+        &self.planar_frame
+    }
+
     /// The frame shown now as a PPM image (debugging).
     pub fn ppm(&self, memory: &Memory) -> Vec<u8> {
         let palette = self.palette();
@@ -323,17 +497,24 @@ impl Vga {
                 return;
             }
         }
+        let planar = self.vesa.is_none() && runtime::vga_planar::active();
         let (width, height, base) = match self.vesa {
             Some(v) => {
                 let size = v.width * v.height;
                 let start = v.start.min(VRAM - size);
                 (v.width, v.height, (LFB_BASE + start) as usize)
             }
+            None if planar => {
+                let (w, h) = self.compose_planar();
+                self.ensure_window(w, h, 2);
+                (w, h, 0)
+            }
             None => {
                 if self.seq[4] & 8 == 0 && !self.warned_unchained {
                     self.warned_unchained = true;
                     log::warn!(
-                        "vga: unchained (mode X) memory is not emulated; frames show chained"
+                        "vga: unchained (mode X) memory is not emulated (the program's build lacks the \
+                         runtime's vga_planar feature); frames show chained"
                     );
                 }
                 // The CRTC start address (pages in chained mode are 4-byte units).
@@ -343,7 +524,12 @@ impl Vga {
             }
         };
         self.last_present = now;
-        let mut pixels = &memory.bytes[base..][..(width * height) as usize];
+        let frame = std::mem::take(&mut self.planar_frame);
+        let mut pixels = if planar {
+            &frame[..]
+        } else {
+            &memory.bytes[base..][..(width * height) as usize]
+        };
         // The mouse cursor (int 33h), over the frame in mode 13h.
         let with_cursor;
         if let (Some((at, shape)), None) = (cursor, self.vesa) {
@@ -372,6 +558,7 @@ impl Vga {
         self.frames += 1;
         super::stats::count(super::stats::Stat::Presented);
         dump_frame(self.frames, width, height, pixels, &palette);
+        self.planar_frame = frame;
     }
 
     /// The program finished a frame (pace.rs): show it now.
