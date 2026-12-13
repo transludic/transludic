@@ -83,3 +83,83 @@ fn v1_lock_fills_a_desc2_sized_description() {
         },
     );
 }
+
+fn guid(ctx: &mut Context, at: u32, name: &str) {
+    let g = crate::iids::KNOWN
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, g, _)| *g)
+        .unwrap_or_else(|| panic!("no IID {name}"));
+    crate::guest::write_bytes(&mut ctx.memory, at, &g);
+}
+
+/// ddraw7.c test_surface_desc_size, Lock part (lines 15104, 15130, 15156): a version-7
+/// system-memory texture accepts any dwSize (Wine: dlls/ddraw/surface.c
+/// surface_validate_lock_desc), and the caller's dwSize stays as it was
+/// (DD_STRUCT_COPY_BYSIZE_ restores it) through IDirectDrawSurface, IDirectDrawSurface3 and
+/// IDirectDrawSurface7 alike; the byte after a DDSURFACEDESC2 is untouched.
+#[test]
+fn v7_sysmem_texture_lock_keeps_an_odd_dwsize() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::v7_sysmem_texture_lock_keeps_an_odd_dwsize"
+        ),
+        || {
+            const IID: u32 = 0x2000;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            guid(ctx, IID, "IID_IDirectDraw7");
+            assert_eq!(DirectDrawCreateEx(ctx, 0, OUT, IID, 0), DD::OK);
+            let dd = rd(ctx, OUT);
+            assert_eq!(IDirectDraw7::SetCooperativeLevel(ctx, dd, HWND, 8), DD::OK);
+            clear(ctx, DESC, 124);
+            wr(ctx, DESC, 124);
+            wr(ctx, DESC + 4, 0x1 | 0x2 | 0x4); // CAPS | HEIGHT | WIDTH
+            wr(ctx, DESC + 8, 32);
+            wr(ctx, DESC + 12, 32);
+            wr(ctx, DESC + 104, 0x1000 | 0x800); // DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY
+            assert_eq!(IDirectDraw7::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let s7 = rd(ctx, OUT);
+            guid(ctx, IID, "IID_IDirectDrawSurface");
+            assert_eq!(
+                IDirectDrawSurface7::QueryInterface(ctx, s7, IID, OUT),
+                DD::OK
+            );
+            let s1 = rd(ctx, OUT);
+            guid(ctx, IID, "IID_IDirectDrawSurface3");
+            assert_eq!(
+                IDirectDrawSurface7::QueryInterface(ctx, s7, IID, OUT),
+                DD::OK
+            );
+            let s3 = rd(ctx, OUT);
+            for size in [0u32, 107, 109, 123, 125] {
+                for which in 0..3 {
+                    clear(ctx, DESC, 128);
+                    wr(ctx, DESC, size);
+                    ctx.memory.write::<u8>(DESC + 124, 0xef);
+                    let (hr, unlock) = match which {
+                        0 => (
+                            IDirectDrawSurface::Lock(ctx, s1, 0, DESC, 0, 0),
+                            IDirectDrawSurface::Unlock(ctx, s1, 0),
+                        ),
+                        1 => (
+                            IDirectDrawSurface3::Lock(ctx, s3, 0, DESC, 0, 0),
+                            IDirectDrawSurface3::Unlock(ctx, s3, 0),
+                        ),
+                        _ => (
+                            IDirectDrawSurface7::Lock(ctx, s7, 0, DESC, 0, 0),
+                            IDirectDrawSurface7::Unlock(ctx, s7, 0),
+                        ),
+                    };
+                    assert_eq!(hr, DD::OK, "size {size}, iface {which}");
+                    assert_eq!(unlock, DD::OK, "size {size}, iface {which}");
+                    assert_eq!(rd(ctx, DESC), size, "dwSize kept, iface {which}");
+                    assert_eq!(rd(ctx, DESC + 8), 32, "height, size {size}");
+                    assert_eq!(rd(ctx, DESC + 12), 32, "width, size {size}");
+                    assert_eq!(ctx.memory.read::<u8>(DESC + 124), 0xef, "size {size}");
+                }
+            }
+        },
+    );
+}

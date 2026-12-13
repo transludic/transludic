@@ -294,17 +294,24 @@ pub fn get_gdi_surface(ctx: &mut Context, this: u32, out: u32) -> DD {
     }
 }
 
-/// Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface: the GDI surface's error without one; the
-/// GDI surface is the front buffer here (flips show the back buffer without swapping the
-/// surfaces), so DD_OK.
+/// Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface: the GDI surface's error without one; DD_OK
+/// when the GDI surface (the primary) is a flip chain's front buffer, else the result of
+/// flipping the primary to itself, which ddraw_surface1_Flip refuses with DDERR_NOTFLIPPABLE
+/// (ddraw7.c test_gdi_surface: a primary without back buffers is not flippable).
 pub fn flip_to_gdi_surface(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    if primary_surface(this).is_none() {
+    let Some(primary) = primary_surface(this) else {
         return DD::ERR_NOTFOUND;
-    }
-    DD::OK
+    };
+    let front = primary
+        .borrow()
+        .desc
+        .ddsCaps
+        .dwCaps
+        .contains(DDSCAPS::FRONTBUFFER);
+    if front { DD::OK } else { DD::ERR_NOTFLIPPABLE }
 }
 
 /// Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel: DDERR_NOEXCLUSIVEMODE while the
@@ -1222,15 +1229,28 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
     }
     if exclusive {
         // Wine: an exclusive SetCooperativeLevel on another window than the global
-        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED.
+        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED: the
+        // surfaces are lost. Windows also loses them when exclusive mode is entered again on the
+        // same window after a non-exclusive level (ddraw1.c test_flip 5516, todo_wine there;
+        // ddraw7.c test_lost_device 10871, 11017; issue 1580).
+        let was_window = EXCLUSIVE_WINDOW.with(|w| w.replace(window));
         if let Some(mut dd) = state().get_ddraw(this) {
             dd.device_lost = false;
+            if was_window != window || !was_exclusive {
+                dd.mode_changed = true;
+            }
         }
     }
     if exclusive && (window != old_window || !was_exclusive) {
         super::focus_window::acquire(ctx, window, "ddraw");
     }
     DD::OK
+}
+
+thread_local! {
+    /// Wine: dlls/ddraw/ddraw.c exclusive_window: the window of the last exclusive
+    /// SetCooperativeLevel, of any DirectDraw object; 0 after a deactivation.
+    static EXCLUSIVE_WINDOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The exclusive window's WM_ACTIVATEAPP, from ddraw's window procedure (Wine:
@@ -1267,6 +1287,8 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         } else {
             dd.device_lost = true;
             dd.mode_changed = true;
+            // Wine: device_parent_activate(FALSE): exclusive_window = NULL.
+            EXCLUSIVE_WINDOW.with(|w| w.set(0));
             dd.bytes_per_pixel = 4; // the registry mode's 32 bits, as RestoreDisplayMode
         }
         Some(dd.swapchain_mode)
@@ -1416,23 +1438,6 @@ pub fn get_display_mode(ctx: &mut Context, this: u32, out: u32) -> DD {
     DD::OK
 }
 
-/// Whether another DirectDraw object than `this` one is exclusive_ddraw (Wine: dlls/ddraw/ddraw.c,
-/// the last object to take DDSCL_EXCLUSIVE; State::exclusive), still alive and exclusive.
-fn another_object_exclusive(this: u32) -> bool {
-    let st = state();
-    let Some(owner) = st.exclusive.get() else {
-        return false;
-    };
-    let owner_is = |dd: &crate::ddraw::ddraw::DirectDraw| {
-        dd.generation == owner
-            && !dd.ifaces.contains(&this)
-            && dd.cooperative_level & DDSCL_EXCLUSIVE != 0
-            && dd.refs.iter().any(|&r| r != 0)
-    };
-    let current = st.ddraw.borrow().as_ref().is_some_and(owner_is);
-    current || st.replaced.borrow().iter().any(owner_is)
-}
-
 /// IDirectDraw*::SetDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width
 /// or height is DD_OK doing nothing; the bit depth names the format (8, 15, 16, 24, 32); a mode
 /// the output doesn't have fails (wined3d_output_set_display_mode, WINED3DERR_NOTAVAILABLE:
@@ -1450,9 +1455,10 @@ pub fn set_display_mode(
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    // Wine: ddraw7_SetDisplayMode: exclusive_ddraw && exclusive_ddraw != ddraw (before the
-    // zero-size check) -> DDERR_NOEXCLUSIVEMODE.
-    if another_object_exclusive(this) {
+    // Wine: ddraw7_SetDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive
+    // (exclusive_ddraw), before any other check (ddraw1.c test_coop_level_mode_set_multi
+    // 4105-4120; issue 1567).
+    if super::ddraw::another_exclusive(this) {
         return DD::ERR_NOEXCLUSIVEMODE;
     }
     if width == 0 || height == 0 {
@@ -1550,19 +1556,17 @@ pub fn set_display_mode(
 /// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
 /// this one call, 12-10). The depth goes back to the desktop's 32 bits.
 pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
-    let Some(restore) = state().get_ddraw(this).map(|dd| dd.restore_mode) else {
-        return DD::ERR_INVALIDOBJECT;
-    };
-    if !restore {
-        return DD::OK;
-    }
-    // Wine: ddraw7_RestoreDisplayMode: exclusive_ddraw && exclusive_ddraw != ddraw.
-    if another_object_exclusive(this) {
-        return DD::ERR_NOEXCLUSIVEMODE;
-    }
+    // Wine: ddraw7_RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is exclusive.
+    let other_exclusive = super::ddraw::another_exclusive(this);
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
+    if !dd.restore_mode {
+        return DD::OK;
+    }
+    if other_exclusive {
+        return DD::ERR_NOEXCLUSIVEMODE;
+    }
     dd.restore_mode = false;
     dd.bytes_per_pixel = 4;
     dd.mode_changed = true;

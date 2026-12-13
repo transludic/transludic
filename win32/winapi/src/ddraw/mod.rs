@@ -17,11 +17,15 @@ pub mod surface;
 mod surface1;
 mod surface7;
 #[cfg(test)]
+mod tests_attach;
+#[cfg(test)]
 mod tests_caps;
 #[cfg(test)]
 mod tests_clipper_vtable;
 #[cfg(test)]
 mod tests_color_key;
+#[cfg(test)]
+mod tests_cubemap;
 #[cfg(test)]
 mod tests_dc_pitch;
 #[cfg(test)]
@@ -40,6 +44,8 @@ mod tests_getdc;
 mod tests_getdc_lock;
 #[cfg(test)]
 mod tests_lock_desc_size;
+#[cfg(test)]
+mod tests_lost_device;
 #[cfg(test)]
 mod tests_pitch;
 #[cfg(test)]
@@ -120,17 +126,27 @@ pub struct State {
     /// surface's GetDDInterface, GetSurfaceFromDC) answers for the current object (faked! in
     /// `create`).
     pub replaced: RefCell<Vec<DirectDraw>>,
-    /// The generation of the object that last took DDSCL_EXCLUSIVE (Wine: ddraw.c
-    /// exclusive_ddraw, set by ddraw_set_cooperative_level). It counts only while that object is
-    /// alive and still exclusive (Wine clears it on a non-exclusive level, which ddraw_destroy
-    /// sets).
-    pub exclusive: std::cell::Cell<Option<u64>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
     pub clipper: RefCell<HashMap<u32, clipper::Clipper>>,
 }
 
 impl State {
+    /// The live DirectDraw object of a generation (the object a surface was made by,
+    /// Surface::ddraw_generation), current or replaced.
+    pub fn ddraw_of_generation(&self, generation: u64) -> Option<RefMut<'_, DirectDraw>> {
+        RefMut::filter_map(self.ddraw.borrow_mut(), |ddraw| {
+            ddraw.as_mut().filter(|dd| dd.generation == generation)
+        })
+        .ok()
+        .or_else(|| {
+            RefMut::filter_map(self.replaced.borrow_mut(), |r| {
+                r.iter_mut().find(|dd| dd.generation == generation)
+            })
+            .ok()
+        })
+    }
+
     /// The live DirectDraw object `ptr` is an interface of, or None (a released or unknown
     /// object: callers answer DDERR_INVALIDOBJECT).
     pub fn get_ddraw(&self, ptr: u32) -> Option<RefMut<'_, DirectDraw>> {

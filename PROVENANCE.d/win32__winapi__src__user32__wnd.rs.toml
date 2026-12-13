@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/wnd.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/wnd.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["min_max_info"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/window.c get_min_max_info (lines 4591-4676)"]
+introduced_by = ["0af15728"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "the WM_GETMINMAXINFO defaults (max size, min/max track) and the max-track >= min-track clamp, line by line (issue 1447); the rest of the file is wine-informed"
