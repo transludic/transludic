@@ -294,3 +294,45 @@ fn older_exclusive_objects_restore_clears_its_own_change() {
         },
     );
 }
+
+/// ddraw7.c test_coop_level_mode_set exclusive_focus_loss_messages (3245-3259, test_proc 822):
+/// on the exclusive window's deactivation the display mode is restored (WM_WINDOWPOSCHANGING ..
+/// WM_DISPLAYCHANGE) while TestCooperativeLevel is still DD_OK; the device is lost only after
+/// that (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_activate: wined3d_restore_display_modes,
+/// then device_parent_activate(FALSE), then ShowWindow(SW_MINIMIZE)).
+#[test]
+fn deactivation_restores_the_mode_before_the_device_is_lost() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::deactivation_restores_the_mode_before_the_device_is_lost"
+        ),
+        || {
+            let (mut ctx, dd, w, _primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);
+            let states: Rc<RefCell<Vec<(u32, DD)>>> = Rc::default();
+            let st = states.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
+                    if addr == HOOK {
+                        ctx.cpu.regs.esp -= 4;
+                        st.borrow_mut()
+                            .push((a[1], crate::ddraw::methods::test_cooperative_level(dd)));
+                    }
+                    ctx.cpu.regs.eax = 0;
+                }))
+            });
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0); // WM_ACTIVATEAPP(FALSE)
+            let states = states.borrow();
+            let first = states.iter().find(|(m, _)| *m == 0x0046); // WM_WINDOWPOSCHANGING
+            assert_eq!(first.map(|s| s.1), Some(DD::OK), "{states:x?}");
+            let display = states.iter().find(|(m, _)| *m == 0x007e); // WM_DISPLAYCHANGE
+            assert_eq!(display.map(|s| s.1), Some(DD::OK), "{states:x?}");
+            assert_eq!(
+                crate::ddraw::methods::test_cooperative_level(dd),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+        },
+    );
+}
