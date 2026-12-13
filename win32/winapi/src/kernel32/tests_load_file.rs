@@ -51,6 +51,16 @@ fn dll_image() -> Vec<u8> {
     f
 }
 
+/// Writes little-endian `v` at `at` in the image, which must hold all four bytes.
+fn set32(image: &mut [u8], at: usize, v: u32) {
+    let mut n = 0;
+    for (d, s) in image.iter_mut().skip(at).zip(v.to_le_bytes()) {
+        *d = s;
+        n += 1;
+    }
+    assert_eq!(n, 4, "field at {at:#x} is inside the image");
+}
+
 fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
     for (i, b) in s.iter().enumerate() {
         ctx.memory.write::<u8>(addr.wrapping_add(i as u32), *b);
@@ -162,7 +172,7 @@ fn dll_file_with_code_is_refused() {
         || {
             let mut image = dll_image();
             // AddressOfEntryPoint (optional header + 16) = 0x1000
-            image[0x40 + 24 + 16..0x40 + 24 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+            set32(&mut image, 0x40 + 24 + 16, 0x1000);
             let (mut ctx, dir) = setup("winapi-k32loadcode", image);
             put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
             for _ in 0..2 {
@@ -201,8 +211,8 @@ fn dll_file_needing_relocation_is_refused() {
         || {
             let mut image = dll_image();
             let oh = 0x40 + 24;
-            image[oh + 92..oh + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
-            image[oh + 96 + 40..oh + 96 + 44].copy_from_slice(&0x1000u32.to_le_bytes()); // .reloc RVA
+            set32(&mut image, oh + 92, 16); // NumberOfRvaAndSizes
+            set32(&mut image, oh + 96 + 40, 0x1000); // .reloc RVA
             let (mut ctx, dir) = setup("winapi-k32loadreloc", image);
             put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
             assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0x1000)), 0);

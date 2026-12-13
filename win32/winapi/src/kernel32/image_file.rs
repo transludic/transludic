@@ -204,45 +204,41 @@ fn parse(d: &[u8]) -> Option<Headers> {
     if d.get(..2)? != b"MZ" {
         return None;
     }
-    // (Offsets past `nt` stay small: nt + 4 is within `d`, whose length is below isize::MAX,
-    // and what's added to it is at most 0xffff + 96 * 40.)
+    // Offsets come from the guest's file: every sum is checked (a bad one is not an image).
     let nt = u32_at(d, 0x3c)? as usize;
     if d.get(nt..nt.checked_add(4)?)? != b"PE\0\0" {
         return None;
     }
-    let fh = nt + 4;
-    let nsec = u16_at(d, fh + 2)? as usize;
-    let opt_size = u16_at(d, fh + 16)? as usize;
-    let oh = fh + 20;
+    let fh = nt.checked_add(4)?;
+    let nsec = u16_at(d, fh.checked_add(2)?)? as usize;
+    let opt_size = u16_at(d, fh.checked_add(16)?)? as usize;
+    let oh = fh.checked_add(20)?;
+    let oh_at = |off: usize| -> Option<u32> { u32_at(d, oh.checked_add(off)?) };
     if u16_at(d, oh)? != 0x10b {
         return None; // not PE32
     }
-    let ndirs = u32_at(d, oh + 92)?;
+    let ndirs = oh_at(92)?;
     let dir = |i: u32| -> Option<u32> {
         if i >= ndirs {
             return Some(0);
         }
         // A directory's RVA and size; either nonzero means it's there.
-        let at = oh + 96 + 8 * i as usize;
-        Some(u32_at(d, at)? | u32_at(d, at + 4)?)
+        let at = (i as usize).checked_mul(8)?.checked_add(96)?;
+        Some(oh_at(at)? | oh_at(at.checked_add(4)?)?)
     };
     let table = oh.checked_add(opt_size)?;
     let sections = (0..nsec.min(96))
         .map(|i| {
-            let h = table + 40 * i;
-            Some((
-                u32_at(d, h + 12)?,
-                u32_at(d, h + 8)?,
-                u32_at(d, h + 20)?,
-                u32_at(d, h + 16)?,
-            ))
+            let h = i.checked_mul(40)?.checked_add(table)?;
+            let at = |off: usize| -> Option<u32> { u32_at(d, h.checked_add(off)?) };
+            Some((at(12)?, at(8)?, at(20)?, at(16)?))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(Headers {
-        image_base: u32_at(d, oh + 28)?,
-        size_of_image: u32_at(d, oh + 56)?,
-        size_of_headers: u32_at(d, oh + 60)?,
-        entry: u32_at(d, oh + 16)?,
+        image_base: oh_at(28)?,
+        size_of_image: oh_at(56)?,
+        size_of_headers: oh_at(60)?,
+        entry: oh_at(16)?,
         imports: dir(1)?,
         relocs: dir(5)?,
         sections,
@@ -300,8 +296,14 @@ fn map(ctx: &mut runtime::Context, full: &str, data: &[u8]) -> Result<u32, u32> 
         let len = (len as usize)
             .min(view.len().saturating_sub(to))
             .min(data.len().saturating_sub(from));
-        if let (Some(dst), Some(src)) = (view.get_mut(to..to + len), data.get(from..from + len)) {
-            dst.copy_from_slice(src);
+        // (len fits both by the min above; checked all the same.)
+        let (Some(to_end), Some(from_end)) = (to.checked_add(len), from.checked_add(len)) else {
+            return;
+        };
+        if let (Some(dst), Some(src)) = (view.get_mut(to..to_end), data.get(from..from_end)) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = *s;
+            }
         }
     };
     copy(0, 0, h.size_of_headers);
