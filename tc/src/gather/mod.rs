@@ -439,7 +439,25 @@ impl<'a> Traverse<'a> {
         let Some(before) = self.mem.slice_all(addr - n).get(..n as usize) else {
             return false;
         };
-        ends_function(before)
+        // Cheap first: most candidates fail on the bytes alone.
+        if !ends_function(before, |_, _| true) {
+            return false;
+        }
+        let ends = follows_end(before, addr, |a| self.block_instrs_at(a));
+        if !ends {
+            log::debug!("{addr:x}: function end before it is not on an instruction boundary");
+        }
+        ends
+    }
+
+    /// The instructions of the decoded block covering `addr`, if any.
+    fn block_instrs_at(&self, addr: u32) -> Option<&[crate::Instr]> {
+        let (_, block) = self.blocks.range(..=addr).next_back()?;
+        let BlockType::Instrs(instrs) = &block.ty else {
+            return None;
+        };
+        let range = instrs.first()?.ip.to_addr()..instrs.last()?.next_ip().to_addr();
+        range.contains(&addr).then_some(&instrs[..])
     }
 
     /// Process the high-confidence queue to exhaustion, interleaved with promoting
@@ -673,7 +691,9 @@ const PAD_WINDOW: u32 = 16;
 /// in its 3-, 4-, 6- and 7-byte encodings: Intel SDM vol. 2, LEA and MOV, ModRM/SIB tables), so
 /// a callback such as a qsort comparator (`push offset cmp`) often follows those rather than
 /// the previous function's ret (issue 1534).
-fn ends_function(before: &[u8]) -> bool {
+///
+/// `is_end(i, len)` vets a match: the `len`-byte ret/jmp/int3/nop at `before[i..]`.
+fn ends_function(before: &[u8], is_end: impl Fn(usize, usize) -> bool) -> bool {
     const PADS: [&[u8]; 5] = [
         &[0x8d, 0x84, 0x20, 0, 0, 0, 0], // lea eax,[eax+eiz*1+00000000h]
         &[0x8d, 0x80, 0, 0, 0, 0],       // lea eax,[eax+00000000h]
@@ -686,11 +706,13 @@ fn ends_function(before: &[u8]) -> bool {
         let n = b.len();
         let at = |back: usize| n.checked_sub(back).and_then(|i| b.get(i)).copied();
         // ...ret / int3 / nop, ...ret n (c2 iw), ...jmp rel32 (e9 id), ...jmp rel8 (eb ib).
-        if matches!(at(1), Some(0xcc | 0x90 | 0xc3))
-            || at(3) == Some(0xc2)
-            || at(5) == Some(0xe9)
-            || at(2) == Some(0xeb)
-        {
+        let ends = [
+            (1, matches!(at(1), Some(0xcc | 0x90 | 0xc3))),
+            (3, at(3) == Some(0xc2)),
+            (5, at(5) == Some(0xe9)),
+            (2, at(2) == Some(0xeb)),
+        ];
+        if ends.iter().any(|&(len, m)| m && is_end(n - len, len)) {
             return true;
         }
         if let Some(rest) = PADS.iter().find_map(|pad| b.strip_suffix(*pad)) {
@@ -703,6 +725,41 @@ fn ends_function(before: &[u8]) -> bool {
     }
 }
 
+/// Whether `before` (the bytes just before `addr`) ends a function (ends_function), with the
+/// ret/jmp/int3/nop on an instruction boundary (issue 1546): `83 65 cc 00` (`and dword
+/// [ebp-34h],0`) ends in what reads as int3 then a zero pad byte. `block_of(a)` gives the
+/// decoded block covering `a`. Where one covers the match, an instruction of it must end where
+/// the match ends and be a ret, jmp, int3 or nop (`rep ret` included). No block there: no
+/// evidence against the bytes. A block running over `addr` mid-instruction is a decode at the
+/// wrong offset (see promote), so it isn't evidence either.
+fn follows_end<'b>(
+    before: &[u8],
+    addr: u32,
+    block_of: impl Fn(u32) -> Option<&'b [crate::Instr]>,
+) -> bool {
+    let base = addr - before.len() as u32;
+    ends_function(before, |i, len| {
+        let start = base + i as u32;
+        let Some(instrs) = block_of(start) else {
+            return true;
+        };
+        let block_end = instrs.last().map_or(0, |x| x.next_ip().to_addr());
+        if block_end > addr && !instrs.iter().any(|x| x.ip.to_addr() == addr) {
+            return true;
+        }
+        let end = start + len as u32;
+        instrs.iter().any(|x| {
+            use iced_x86::FlowControl::*;
+            x.next_ip().to_addr() == end
+                && (matches!(x.iced.flow_control(), Return | UnconditionalBranch)
+                    || matches!(
+                        x.iced.mnemonic(),
+                        iced_x86::Mnemonic::Int3 | iced_x86::Mnemonic::Nop
+                    ))
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -710,7 +767,7 @@ mod tests {
         use super::ends_function;
         // Shadow Warrior's qsort comparator at 442914: ret, zero bytes, a 4-byte no-op lea.
         let sw = [0x5b, 0xc3, 0, 0, 0, 0, 0, 0, 0x8d, 0x44, 0x20, 0x00];
-        assert!(ends_function(&sw));
+        assert!(ends_function(&sw, |_, _| true));
         for pad in [
             &[0xc3, 0x8d, 0x40, 0x00][..],
             &[0x5b, 0xc3, 0x8b, 0xc0],
@@ -720,7 +777,7 @@ mod tests {
             &[0xe9, 1, 2, 3, 4, 0x8b, 0xc0],
             &[0x01, 0xc3, 0x90, 0x90],
         ] {
-            assert!(ends_function(pad), "{pad:02x?}");
+            assert!(ends_function(pad, |_, _| true), "{pad:02x?}");
         }
         // Not after a function's end: code running on, data, a lea that isn't a no-op.
         for not in [
@@ -731,8 +788,71 @@ mod tests {
             &[0, 0, 0, 0],
             &[],
         ] {
-            assert!(!ends_function(not), "{not:02x?}");
+            assert!(!ends_function(not, |_, _| true), "{not:02x?}");
         }
+    }
+
+    /// A decoded block at `ip`: `code` up to its first ret/jmp, inclusive.
+    fn block_at(code: &[u8], ip: u32) -> Vec<crate::Instr> {
+        let mut d = iced_x86::Decoder::with_ip(32, code, ip as u64, iced_x86::DecoderOptions::NONE);
+        let mut v = Vec::new();
+        while d.can_decode() {
+            let iced = d.decode();
+            use iced_x86::FlowControl::*;
+            let end = matches!(iced.flow_control(), Return | UnconditionalBranch);
+            v.push(crate::Instr {
+                ip: crate::IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            });
+            if end {
+                break;
+            }
+        }
+        v
+    }
+
+    /// follows_end for `code[..at]` before a candidate at `BASE + at`, with `block` (decoded at
+    /// BASE) the only known code.
+    fn follows(code: &[u8], at: usize, block: Option<&[u8]>) -> bool {
+        const BASE: u32 = 0x622830;
+        let instrs = block.map(|b| block_at(b, BASE)).unwrap_or_default();
+        let covers = |a: u32| {
+            let end = instrs.last().map_or(BASE, |x| x.next_ip().to_addr());
+            (BASE..end).contains(&a).then_some(&instrs[..])
+        };
+        super::follows_end(&code[..at], BASE + at as u32, covers)
+    }
+
+    #[test]
+    fn function_end_on_instruction_boundary() {
+        use super::ends_function;
+        // Halo's _CallSETranslator lSetup (622840) follows `and dword [ebp-34h],0` (83 65 cc 00):
+        // the bytes read as int3 then a zero pad byte, but the cc is the instruction's disp8.
+        let halo = [
+            0x55, 0x8b, 0xec, 0x83, 0x65, 0xcc, 0x00, 0x83, 0x7d, 0xfc, 0x00, 0xc3,
+        ];
+        assert!(ends_function(&halo[..7], |_, _| true));
+        assert!(!follows(&halo, 7, Some(&halo)));
+        // Mid-instruction ret and mov eax,eax: mov [ebp-4],0c3h; mov eax,0c08bc300h.
+        let imm = [0xc7, 0x45, 0xfc, 0xc3, 0x00, 0x00, 0x00, 0xc3];
+        assert!(!follows(&imm, 7, Some(&imm)));
+        let mov = [0xb8, 0x00, 0xc3, 0x8b, 0xc0, 0xc3];
+        assert!(!follows(&mov, 5, Some(&mov)));
+
+        // Real ends: ret then Watcom padding (the padding in no block), rep ret, a jmp whose
+        // rel32 ends in c3.
+        let sw = [0x5b, 0xc3, 0, 0, 0x8d, 0x44, 0x20, 0x00, 0x55];
+        assert!(follows(&sw, 8, Some(&sw)));
+        let rep = [0x5d, 0xf3, 0xc3, 0x8b, 0xc0, 0x55];
+        assert!(follows(&rep, 5, Some(&rep)));
+        let jmp = [0x50, 0xe9, 0x01, 0x02, 0x03, 0xc3, 0x55];
+        assert!(follows(&jmp, 6, Some(&jmp)));
+        // No decoded code there, or a decode running over the candidate mid-instruction (at the
+        // wrong offset): no evidence against the bytes.
+        assert!(follows(&halo, 7, None));
+        let wrong = [0xb8, 0xc3, 0x55, 0x8b, 0xec, 0xc3];
+        assert!(follows(&wrong, 2, Some(&wrong)));
     }
 
     #[test]
