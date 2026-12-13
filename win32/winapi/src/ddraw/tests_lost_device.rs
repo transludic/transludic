@@ -433,3 +433,56 @@ fn leaving_exclusive_mode_through_ddraw2_loses_the_surfaces() {
         },
     );
 }
+
+/// ddraw2.c test_lost_device 9500-9519 (ddraw4.c 10929-10931, ddraw7.c 10953-10955) and
+/// test_flip 6062-6066: leaving exclusive mode through IDirectDraw2 for DDSCL_NORMAL |
+/// DDSCL_FULLSCREEN keeps the surfaces (IsLost DD_OK, the primary's Flip
+/// DDERR_NOEXCLUSIVEMODE), unlike DDSCL_NORMAL alone (issue 1638).
+#[test]
+fn leaving_exclusive_mode_for_normal_fullscreen_keeps_the_surfaces() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::leaving_exclusive_mode_for_normal_fullscreen_keeps_the_surfaces"
+        ),
+        || {
+            let (mut ctx, w) = setup("ddraw");
+            let ctx = &mut ctx;
+            unsafe {
+                IDirectDraw2::VTABLE = 0x8104;
+            }
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            const IID: u32 = 0x2000;
+            let g = crate::iids::KNOWN
+                .iter()
+                .find(|(n, _, _)| *n == "IID_IDirectDraw2")
+                .map(|(_, g, _)| *g)
+                .expect("IID_IDirectDraw2");
+            crate::guest::write_bytes(&mut ctx.memory, IID, &g);
+            assert_eq!(IDirectDraw::QueryInterface(ctx, dd, IID, OUT), DD::OK);
+            let dd2 = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw2::SetCooperativeLevel(ctx, dd2, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory.write::<u32>(DESC + 4, 0x1 | 0x20);
+            ctx.memory.write::<u32>(DESC + 20, 1);
+            ctx.memory.write::<u32>(DESC + 104, 0x200 | 0x8 | 0x10);
+            assert_eq!(IDirectDraw2::CreateSurface(ctx, dd2, DESC, OUT, 0), DD::OK);
+            let primary = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw2::SetCooperativeLevel(ctx, dd2, w, NORMAL | 0x1),
+                DD::OK
+            );
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK, "9516");
+            assert_eq!(
+                IDirectDrawSurface::Flip(ctx, primary, 0, 1),
+                DD::ERR_NOEXCLUSIVEMODE,
+                "9519"
+            );
+        },
+    );
+}
