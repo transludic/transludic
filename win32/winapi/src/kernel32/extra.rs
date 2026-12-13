@@ -637,7 +637,8 @@ fn volume_path_name(path: Option<&str>, out: bool, length: u32) -> Result<String
             return Err(ERROR_FILENAME_EXCED_RANGE);
         }
         let head: String = p.chars().take(4).collect();
-        return Ok(head + &keep(&format!("{drive}:\\"), length.saturating_sub(4)));
+        let tail = keep(&format!("{drive}:\\"), length.saturating_sub(4));
+        return Ok(format!("{head}{tail}"));
     }
     if length < 3 {
         return Err(ERROR_FILENAME_EXCED_RANGE);
