@@ -814,7 +814,9 @@ pub fn deliver_pending(ctx: &mut Context) {
                     bios_tick(&mut ctx.memory);
                     user_tick(ctx, false);
                 }
-                DEFAULT_HANDLER => {}
+                DEFAULT_HANDLER => {
+                    dpmi::reflect_irq(ctx, vector);
+                }
                 h => call_handler(ctx, h, true),
             }
         }
