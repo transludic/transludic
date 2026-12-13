@@ -55,3 +55,15 @@ fn glyph_indices_a_use_the_font_code_page() {
     assert_eq!(rus_a, rus_w, "1: indices don't match");
     assert_ne!(ansi_w, rus_w, "0 vs 1: indices shouldn't match");
 }
+
+/// The SYMBOL_CHARSET case (font.c:2698, i = 2): Arial asked for with SYMBOL_CHARSET realizes a
+/// symbol face, and the A indices of 0x80..0xff through CP_SYMBOL match the W indices of
+/// MultiByteToWideChar(CP_SYMBOL) of them (issue 1696).
+#[test]
+fn glyph_indices_a_symbol_charset() {
+    let mut ctx = context();
+    font::use_wine_fonts();
+    crate::guest::write_bytes(&mut ctx.memory, FACE, b"Arial\0");
+    let (sym_a, sym_w) = indices(&mut ctx, 2, 42); // SYMBOL_CHARSET, CP_SYMBOL
+    assert_eq!(sym_a, sym_w, "2: indices don't match");
+}
