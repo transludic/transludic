@@ -926,6 +926,10 @@ pub(super) fn create_file(
         super::set_last_error(3); // ERROR_PATH_NOT_FOUND
         return crate::HANDLE::invalid();
     }
+    // Wine: a \\.\mailslot\ name opens a client of that mailslot (server/mailslot.c).
+    if let Some(h) = super::mailslot::open_client(name) {
+        return h;
+    }
     if let Some(h) = console_device(name, dwDesiredAccess) {
         return h;
     }
@@ -1357,6 +1361,15 @@ pub fn ReadFile(
     ) {
         return r;
     }
+    if let Some(r) = super::mailslot::mailslot_read(
+        ctx,
+        hFile,
+        lpBuffer.addr,
+        nNumberOfBytesToRead,
+        lpNumberOfBytesRead.addr,
+    ) {
+        return r;
+    }
     let offset = overlapped_pos(ctx, lpOverlapped.addr, false);
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
@@ -1466,6 +1479,15 @@ pub fn WriteFile(
     }
 
     if let Some(r) = super::pipe::pipe_write(
+        ctx,
+        crate::HANDLE::from_raw(hFile),
+        lpBuffer.addr,
+        nNumberOfBytesToWrite,
+        lpNumberOfBytesWritten.addr,
+    ) {
+        return r as u32;
+    }
+    if let Some(r) = super::mailslot::mailslot_write(
         ctx,
         crate::HANDLE::from_raw(hFile),
         lpBuffer.addr,
