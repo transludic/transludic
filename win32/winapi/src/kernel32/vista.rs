@@ -211,11 +211,17 @@ pub fn GetProcessTimes(
 // provenance: wine-informed dlls/kernelbase/process.c GetProcessId
 #[win32_derive::dllexport]
 pub fn GetProcessId(ctx: &mut Context, Process: u32) -> u32 {
-    if Process != super::process::CURRENT_PROCESS_HANDLE {
-        super::set_last_error(6); // ERROR_INVALID_HANDLE
-        return 0;
+    if Process == super::process::CURRENT_PROCESS_HANDLE {
+        return super::GetCurrentProcessId(ctx);
     }
-    super::GetCurrentProcessId(ctx)
+    // A child process (child.rs): the id CreateProcess reported.
+    match super::child::child_of(Process, false) {
+        Some(state) => state.lock().unwrap_or_else(|e| e.into_inner()).pid,
+        None => {
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            0
+        }
+    }
 }
 
 /// GetThreadTimes: as GetProcessTimes, for a thread handle (a bad one is ERROR_INVALID_HANDLE).

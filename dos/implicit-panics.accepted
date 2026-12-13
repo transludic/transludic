@@ -128,7 +128,6 @@ flat/dpmi.rs::Arena::resize_in_place::arith::i+1 1  # baseline
 flat/dpmi.rs::Arena::resize_in_place::arith::limit-addr 1  # baseline
 flat/dpmi.rs::Arena::resize_in_place::index::self.used[i] 1  # baseline
 flat/dpmi.rs::Arena::size_of::arith::s-self.guard 1  # baseline
-flat/dpmi.rs::Arena::total::arith::self.end-self.start 1  # baseline
 flat/dpmi.rs::RmRegs::read::arith::at+16 1  # baseline
 flat/dpmi.rs::RmRegs::read::arith::at+20 1  # baseline
 flat/dpmi.rs::RmRegs::read::arith::at+24 1  # baseline
@@ -270,9 +269,6 @@ flat/hw.rs::poll_host::arith::y-ly 2  # baseline
 flat/hw.rs::port_in::index::st.vga.crtc[(st.vga.crtc_index&0x1f)asusize] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
-flat/hw.rs::port_out::index::st.vga.crtc[i] 1  # baseline
-flat/hw.rs::port_out::index::st.vga.gc[i] 1  # baseline
-flat/hw.rs::port_out::index::st.vga.seq[i] 1  # baseline
 flat/hw.rs::trace_mem::unwrap::TRACE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
 flat/hw.rs::trace_shot::div::first%step 1  # THESEUS_TRACE_MEM debugging option; step is .max(1)
 flat/hw.rs::vga_status::arith::(t+READS.fetch_add(1,Ordering::Relaxed)*PULSE_NS) 1  # baseline

@@ -234,6 +234,13 @@ fn client_rect_and_nccalcsize_follow_the_frame() {
                     let h = create(ctx, ex, style, [10, 20, 200, 150], p);
                     assert_ne!(h, 0);
                     let hwnd = HWND::from_raw(h);
+                    // The window's own styles, as win.c test_nonclient_area reads them: a
+                    // top-level window's have the WS_CAPTION and WS_EX_WINDOWEDGE CreateWindowEx
+                    // adds (issue 1448).
+                    let (style, ex) = (
+                        GetWindowLongA(ctx, hwnd, -16),
+                        GetWindowLongA(ctx, hwnd, -20),
+                    );
                     assert!(GetWindowRect(ctx, hwnd, Ptr::new(R)));
                     let window = ctx.memory.read::<[i32; 4]>(R);
                     assert!(GetClientRect(ctx, hwnd, Ptr::new(R)));

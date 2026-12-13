@@ -82,6 +82,9 @@ pub struct State {
     pub pm_vectors: Vec<(u16, u32)>,
     pub dos_mem: dpmi::Arena,
     pub heap: dpmi::Arena,
+    /// Where the program's objects end (page-aligned): its flat block (int 21h 4Ah on its
+    /// data selector) is always at least this large.
+    pub prog_top: u32,
     pub selectors: dpmi::Selectors,
     pub files: files::Files,
     pub hw: hw::Hardware,
@@ -132,6 +135,7 @@ impl State {
                 .collect(),
             dos_mem: dpmi::Arena::new(DOS_ARENA.0, DOS_ARENA.1, 16, DOS_GUARD),
             heap: dpmi::Arena::new(HEAP_START, heap_end, 0x1000, 0),
+            prog_top: 0,
             selectors: dpmi::Selectors::new(),
             files: files::Files::new(),
             hw: hw::Hardware::default(),
@@ -458,7 +462,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     memory.write::<u32>(PSP + 0x5c, top);
     // The heap starts above the image (objects and BSS), which may reach past HEAP_START.
     let (heap_start, heap_end) = heap_range(top, heap_end());
-    state().heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+    {
+        let mut st = state();
+        st.heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+        st.prog_top = top.checked_next_multiple_of(0x1000).unwrap_or(heap_end);
+    }
     log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
     runtime::dos::set_seg_base(SEL_PSP, PSP);

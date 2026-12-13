@@ -125,10 +125,10 @@ pub struct DirectDraw {
     pub create_mode: CreateMode,
 }
 
-/// DirectDrawCreate's driver: the default, DDCREATE_HARDWAREONLY ((GUID *)2) or
-/// DDCREATE_EMULATIONONLY ((GUID *)1). Wine: dlls/ddraw/main.c DDRAW_Create (EMULATIONONLY is
-/// WINED3D_DEVICE_TYPE_REF). What GetCaps reports for each follows Windows (ddraw/tests
-/// test_caps): a hardware-only object has no HEL surface caps, an emulation-only one no HAL
+/// DirectDrawCreate's driver: the default, DDCREATE_HARDWAREONLY ((GUID *)1) or
+/// DDCREATE_EMULATIONONLY ((GUID *)2; include/ddraw.h, issue 1574). Wine: dlls/ddraw/main.c
+/// DDRAW_Create (EMULATIONONLY is WINED3D_DEVICE_TYPE_REF). What GetCaps reports for each
+/// follows Windows (ddraw/tests test_caps): a hardware-only object has no HEL surface caps, an emulation-only one no HAL
 /// caps, and puts its Z buffers in system memory, without 24-bit ones.
 #[derive(Default, Copy, Clone, PartialEq, Eq, Debug)]
 pub enum CreateMode {
@@ -447,19 +447,15 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
     result.unwrap_or(0)
 }
 
-/// A new surface's row pitch: video-memory rows are aligned to 8 bytes, system-memory rows
-/// touch. Wine: dlls/ddraw/ddraw_private.h DDRAW_STRIDE_ALIGNMENT (8, the wined3d device's
-/// surface alignment; wined3d/utils.c wined3d_format_calculate_pitch); ddraw/tests ddraw1.c
+/// A new surface's row pitch: rows are aligned to 8 bytes, in video and in system memory.
+/// Wine: dlls/ddraw/ddraw_private.h DDRAW_STRIDE_ALIGNMENT (8, the wined3d device's surface
+/// alignment; wined3d/utils.c wined3d_format_calculate_pitch); ddraw/tests ddraw1-7.c
 /// test_create_surface_pitch: a 63-pixel X8R8G8B8 surface has pitch 0x100 in video memory and
-/// 0xfc in system memory (issue 1457). Blits, locks, fills, GetDC, presenting and the d3dim
-/// copies all step rows by the pitch (Surface::stride).
-pub fn surface_pitch(width: u32, bytes_per_pixel: u32, video_memory: bool) -> u32 {
-    let row = width.saturating_mul(bytes_per_pixel);
-    if video_memory {
-        row.saturating_add(7) & !7
-    } else {
-        row
-    }
+/// in system memory from 32-bit ddraw (pitch_out32; the 0xfc of system memory is 64-bit
+/// ddraw's pitch_out64, issues 1457 and 1578). Blits, locks, fills, GetDC, presenting and the
+/// d3dim copies all step rows by the pitch (Surface::stride).
+pub fn surface_pitch(width: u32, bytes_per_pixel: u32) -> u32 {
+    width.saturating_mul(bytes_per_pixel).saturating_add(7) & !7
 }
 
 #[derive(Clone, Copy)]
@@ -476,7 +472,7 @@ const DDSCAPS2_CUBEMAP: u32 = 0x200;
 const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0xfc00;
 const DDSCAPS2_TEXTUREMANAGE: u32 = 0x10;
 const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x20000;
-const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x10000;
+pub(crate) const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x10000;
 
 /// Whether surfaces of this pixel format can be made here: 8-bit palette-indexed, and RGB at
 /// 16, 24 and 32 bits (what Surface::to_rgba converts), as Wine's
@@ -731,13 +727,18 @@ pub fn create_surface_chain(
     let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
         .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
         .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
-    let pitch = surface_pitch(
-        desc.dwWidth,
-        bytes_per_pixel,
-        has(&desc, DDSCAPS::VIDEOMEMORY),
-    );
+    let pitch = surface_pitch(desc.dwWidth, bytes_per_pixel);
     if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
+    } else {
+        // Wine: dlls/ddraw/surface.c ddraw_texture_init, "Validate the pitch": a program's
+        // memory needs a pitch of at least the row's bytes, a multiple of 4 (ddraw7.c
+        // test_create_surface_pitch tests 10-12: 0xfe and 0xf8 are DDERR_INVALIDPARAMS for a
+        // 63-pixel 32-bit row, 0xfc is accepted; issue 1578).
+        let p = desc.lPitch_dwLinearSize;
+        if p < desc.dwWidth.saturating_mul(bytes_per_pixel) || p & 3 != 0 {
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
     }
     // Wine: dlls/ddraw/surface.c ddraw_texture_init: every level's description has DDSD_PITCH
     // (and not DDSD_LINEARSIZE) for an uncompressed format. Without it a DDSURFACEDESC
@@ -777,6 +778,12 @@ pub fn create_surface_chain(
         if desc.dwFlags.contains(DDSD::LPSURFACE) {
             r.pixels = Some(desc.lpSurface);
             r.user_memory = true;
+            // The surface's description has neither (Wine: ddraw_texture_init clears
+            // DDSD_LPSURFACE and lpSurface on every level; ddraw7.c test_create_surface_pitch:
+            // GetSurfaceDesc flags DDSD_PITCH only, lpSurface NULL; issue 1578). Lock hands out
+            // the memory.
+            r.desc.dwFlags.remove(DDSD::LPSURFACE);
+            r.desc.lpSurface = 0;
         }
         if desc.dwFlags.contains(DDSD::CKSRCBLT) {
             r.src_color_key = Some(ColorKey {
@@ -940,11 +947,7 @@ impl LevelMaker {
             let mut d = r.desc.clone();
             d.dwWidth = w;
             d.dwHeight = h;
-            d.lPitch_dwLinearSize = surface_pitch(
-                w,
-                self.bytes_per_pixel,
-                d.ddsCaps.dwCaps.contains(DDSCAPS::VIDEOMEMORY),
-            );
+            d.lPitch_dwLinearSize = surface_pitch(w, self.bytes_per_pixel);
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
             if d.ddsCaps.dwCaps.contains(DDSCAPS::MIPMAP) {
@@ -1853,8 +1856,8 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
         initialized: true,
         generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         create_mode: match guid {
-            1 => CreateMode::EmulationOnly,
-            2 => CreateMode::HardwareOnly,
+            1 => CreateMode::HardwareOnly,
+            2 => CreateMode::EmulationOnly,
             _ => CreateMode::Default,
         },
         ..Default::default()

@@ -65,7 +65,7 @@ fn flat_dos_ret_hands_flags_back() {
 }
 
 /// The 32-bit instructions in `bytes`, decoded at 0x1000, as a Windows module's.
-fn instrs32(bytes: &[u8]) -> (crate::State, Vec<crate::Instr>) {
+pub(super) fn instrs32(bytes: &[u8]) -> (crate::State, Vec<crate::Instr>) {
     let state = crate::State {
         module: crate::Module::Windows(crate::WindowsModule {
             bits: 32,
@@ -103,7 +103,7 @@ fn cmp_cond_skips_a_gap_cmp() {
 
 /// The text tc generates for the 32-bit instruction in `bytes` (as tests.rs gen32), in a flat
 /// DOS module when `flat_dos`.
-fn gen32_in(bytes: &[u8], flat_dos: bool) -> String {
+pub(super) fn gen32_in(bytes: &[u8], flat_dos: bool) -> String {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
     let (mut state, i) = instrs32(bytes);
     assert_eq!(i.len(), 1, "{bytes:02x?}");

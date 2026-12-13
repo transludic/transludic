@@ -294,17 +294,24 @@ pub fn get_gdi_surface(ctx: &mut Context, this: u32, out: u32) -> DD {
     }
 }
 
-/// Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface: the GDI surface's error without one; the
-/// GDI surface is the front buffer here (flips show the back buffer without swapping the
-/// surfaces), so DD_OK.
+/// Wine: dlls/ddraw/ddraw.c ddraw7_FlipToGDISurface: the GDI surface's error without one; DD_OK
+/// when the GDI surface (the primary) is a flip chain's front buffer, else the result of
+/// flipping the primary to itself, which ddraw_surface1_Flip refuses with DDERR_NOTFLIPPABLE
+/// (ddraw7.c test_gdi_surface: a primary without back buffers is not flippable).
 pub fn flip_to_gdi_surface(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    if primary_surface(this).is_none() {
+    let Some(primary) = primary_surface(this) else {
         return DD::ERR_NOTFOUND;
-    }
-    DD::OK
+    };
+    let front = primary
+        .borrow()
+        .desc
+        .ddsCaps
+        .dwCaps
+        .contains(DDSCAPS::FRONTBUFFER);
+    if front { DD::OK } else { DD::ERR_NOTFLIPPABLE }
 }
 
 /// Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel: DDERR_NOEXCLUSIVEMODE while the
