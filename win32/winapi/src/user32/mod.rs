@@ -99,6 +99,8 @@ mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
+mod tests_dialog_create;
+#[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
