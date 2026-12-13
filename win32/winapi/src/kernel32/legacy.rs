@@ -411,7 +411,7 @@ pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
                 None => {
                     crate::faked::faked!(
                         "kernel32",
-                        "ConvertDefaultLocale: a neutral language other than English and German isn't mapped to its default sublanguage"
+                        "ConvertDefaultLocale: a neutral language other than the carried locales' (German, English, Hindi, Japanese, Georgian, Russian, Chinese) isn't mapped to its default sublanguage"
                     );
                     l
                 }
