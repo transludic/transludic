@@ -563,6 +563,14 @@ pub fn fragment(k: &PsKey) -> String {
             );
         }
     }
+    if k.color_key && n > 0 {
+        // Wine: shader_glsl_generate_colour_key_test (low and high carry the half-step slop).
+        let (lo, hi) = (p(ps::COLORKEY), p(ps::COLORKEY + 1));
+        let _ = writeln!(
+            s,
+            "    if (all(tex0 >= {lo}) && all(tex0 < {hi})) {{ discard; }}"
+        );
+    }
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {
             break;
