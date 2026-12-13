@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use runtime::Context;
 
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| host::env_var("THESEUS_PACE_2D").as_deref() == Some("1"))
 }

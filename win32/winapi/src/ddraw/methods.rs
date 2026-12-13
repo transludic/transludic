@@ -211,7 +211,7 @@ pub fn get_vertical_blank_status(ctx: &mut Context, this: u32, out: u32) -> DD {
 
 /// Wine: dlls/ddraw/ddraw.c ddraw7_WaitForVerticalBlank (a stub there: it doesn't wait):
 /// DDWAITVB_BLOCKBEGINEVENT is DDERR_UNSUPPORTED, else DD_OK.
-pub fn wait_for_vertical_blank(this: u32, flags: u32) -> DD {
+pub fn wait_for_vertical_blank(ctx: &mut Context, this: u32, flags: u32) -> DD {
     const DDWAITVB_BLOCKBEGINEVENT: u32 = 2;
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
@@ -223,6 +223,8 @@ pub fn wait_for_vertical_blank(this: u32, flags: u32) -> DD {
         "ddraw",
         "IDirectDraw::WaitForVerticalBlank returns at once (as Wine's)"
     );
+    // The program waits for the blank: its frame is done, so a held primary write shows.
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false);
     DD::OK
 }
 

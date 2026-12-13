@@ -51,6 +51,8 @@ mod tests_pitch;
 #[cfg(test)]
 mod tests_primary_palette;
 #[cfg(test)]
+mod tests_primary_present;
+#[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
 mod tests_replaced_teardown;

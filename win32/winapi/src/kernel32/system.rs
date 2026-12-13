@@ -416,6 +416,7 @@ pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
 // Wine: dlls/kernelbase/sync.c SleepEx
 #[win32_derive::dllexport]
 pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     // Completion routines are queued when the I/O is issued (apc.rs), so an alertable sleep
     // finds them before sleeping, as it would once they completed on Windows; one queued by
     // another thread (QueueUserAPC) during the sleep ends it.

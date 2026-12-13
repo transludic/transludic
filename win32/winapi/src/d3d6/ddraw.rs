@@ -711,14 +711,11 @@ pub mod IDirectDraw {
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)
+    // Wine: dlls/ddraw/ddraw.c ddraw1_WaitForVerticalBlank (-> ddraw7_WaitForVerticalBlank: DD_OK at once)
     #[win32_derive::dllexport]
-    pub fn WaitForVerticalBlank(
-        _ctx: &mut Context,
-        _this: u32,
-        _dwFlags: u32,
-        _hEvent: u32,
-    ) -> u32 {
+    pub fn WaitForVerticalBlank(ctx: &mut Context, _this: u32, _dwFlags: u32, _hEvent: u32) -> u32 {
         note("IDirectDraw::WaitForVerticalBlank");
+        crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
         DD_OK
     }
 }
@@ -1019,14 +1016,11 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_WaitForVerticalBlank (-> ddraw7_WaitForVerticalBlank: DD_OK at once)
     #[win32_derive::dllexport]
-    pub fn WaitForVerticalBlank(
-        _ctx: &mut Context,
-        _this: u32,
-        _dwFlags: u32,
-        _hEvent: u32,
-    ) -> u32 {
+    pub fn WaitForVerticalBlank(ctx: &mut Context, _this: u32, _dwFlags: u32, _hEvent: u32) -> u32 {
         note("IDirectDraw4::WaitForVerticalBlank");
+        crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
         DD_OK
     }
 
