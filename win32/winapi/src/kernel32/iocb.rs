@@ -202,7 +202,7 @@ mod tests {
                 }
                 assert!(mappings().reserve_at("heap".into(), 0x20_0000, 0x4_0000));
                 lock().process_heap = crate::heap::Heap::new(0x20_0000, 0x4_0000);
-                let sem = CreateSemaphoreA(&mut ctx, crate::Ptr::new(0), 0, 1, crate::Ptr::new(0));
+                let sem = CreateSemaphoreA(&mut ctx, crate::Ptr::new(0), 0, 32, crate::Ptr::new(0));
                 *SEM.lock().unwrap() = sem.to_raw();
                 // A guest-relative name in a scratch working directory (the file layer refuses a
                 // host absolute path).
@@ -238,6 +238,31 @@ mod tests {
                 assert_eq!(seen.len(), 1, "{seen:x?}");
                 assert_ne!(seen[0].0, ctx.thread_id, "callback on the I/O's own thread");
                 assert_eq!(seen[0].1, [0, 4, OV]);
+
+                // A burst of completions: every callback runs, on at most POOL_THREADS pool
+                // threads, none of them the I/O's (coordinator: no unbounded threads).
+                const BURST: u32 = 12;
+                for _ in 0..BURST {
+                    let ok = WriteFile(
+                        &mut ctx,
+                        h.to_raw(),
+                        crate::Ptr::new(BUF),
+                        4,
+                        crate::Ptr::new(0x3200),
+                        crate::Ptr::new(OV),
+                    );
+                    assert_ne!(ok, 0);
+                    assert!(POOL.lock().unwrap().threads <= POOL_THREADS);
+                }
+                for _ in 0..BURST {
+                    assert_eq!(WaitForSingleObject(&mut ctx, sem, 5000), 0);
+                }
+                let seen = SEEN.lock().unwrap().clone();
+                assert_eq!(seen.len() as u32, 1 + BURST, "{seen:x?}");
+                let threads: std::collections::BTreeSet<u32> =
+                    seen.iter().skip(1).map(|s| s.0).collect();
+                assert!(threads.len() as u32 <= POOL_THREADS, "{threads:?}");
+                assert!(!threads.contains(&ctx.thread_id));
 
                 set_last_error(0xdead_beef);
                 assert!(!BindIoCompletionCallback(&mut ctx, h, CALLBACK_3, 0));
