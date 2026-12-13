@@ -678,7 +678,23 @@ pub struct Mouse {
     /// button state would never see the click.
     unseen: u16,
     held_up: u16,
+    /// The program has read the motion counters (000Bh): it may draw its cursor from them (Sam
+    /// & Max), so a touch must move the counters, not only the position.
+    reads_counters: bool,
+    /// Motion for the next 000Bh reads, one each, after a finger landed (place): far up and left,
+    /// which pins a cursor the program drives from the counters in the top-left corner however
+    /// it scales them, then from there to the finger. `stage_polls` counts the button reads
+    /// while it waits, so a program that stopped reading the counters gets its buttons anyway.
+    staged: std::collections::VecDeque<(i32, i32)>,
+    stage_polls: u32,
+    /// Button events that came while motion was staged: the press goes where the cursor ends.
+    held_buttons: Vec<(usize, bool)>,
 }
+
+/// A move larger than any screen in mickeys, within 000Bh's 16 bits.
+const PIN_MICKEYS: i32 = 16000;
+/// Button reads (0003h, 0005h, 0006h) after which staged motion no longer holds buttons back.
+const STAGE_POLLS: u32 = 16;
 
 impl Default for Mouse {
     fn default() -> Self {
@@ -706,6 +722,10 @@ impl Default for Mouse {
             last_ms: None,
             unseen: 0,
             held_up: 0,
+            reads_counters: false,
+            staged: Default::default(),
+            stage_polls: 0,
+            held_buttons: Vec::new(),
         }
     }
 }
@@ -751,7 +771,22 @@ impl Mouse {
     /// position, but a real driver's pointer sits where the user moved it, which is what this
     /// stands for. `mickeys` is the motion counters' share as before (the frame pixels moved since
     /// the last position; none when a finger lands, which must not turn a 3D view: Duke).
-    pub fn place(&mut self, (fx, fy): (i32, i32), (w, h): (u32, u32), mickeys: (i32, i32)) {
+    ///
+    /// `home` (a finger landing) for a program that reads the counters (000Bh): the counters
+    /// are staged instead (see `staged`), as user32's cursor_to homes a DirectInput cursor: the
+    /// way from the range's top-left corner to the pointer is in mickeys at the program's mickey
+    /// ratio (000Fh; RBIL INT 33/AX=000Fh: mickeys per 8 pixels, 8 and 16 after a reset), what a
+    /// driver's counters would have counted for that motion: twice the pixels vertically by
+    /// default. (Sam & Max halves both counters for its 320x200 cursor: the finger's 640x200
+    /// point is 2x and 1x of its pixels, which only these ratios give.) Buttons wait for it
+    /// (`held_buttons`).
+    pub fn place(
+        &mut self,
+        (fx, fy): (i32, i32),
+        (w, h): (u32, u32),
+        mickeys: (i32, i32),
+        home: bool,
+    ) {
         let map = |f: i32, n: u32, (a, b): (i32, i32)| -> i32 {
             let n = i64::from(n.max(1));
             let span = i64::from(b) - i64::from(a) + 1;
@@ -768,6 +803,54 @@ impl Mouse {
         }
         (self.x, self.y) = (x, y);
         self.frac = (0.0, 0.0);
+        if home && self.reads_counters {
+            let to = |d: i32, ratio: i32, per: i32| -> i32 {
+                (i64::from(d) * i64::from(ratio.max(1)) / i64::from(per))
+                    .clamp(0, i64::from(PIN_MICKEYS)) as i32
+            };
+            self.staged.clear();
+            self.staged.push_back((-PIN_MICKEYS, -PIN_MICKEYS));
+            self.staged.push_back((
+                to(x.saturating_sub(self.range_x.0), self.ratio.0, 8),
+                to(y.saturating_sub(self.range_y.0), self.ratio.1, 8),
+            ));
+            self.stage_polls = 0;
+            self.events |= 1;
+        }
+    }
+
+    /// int 33h 000Bh: the motion counters since the last read, or the next staged motion.
+    pub fn read_counters(&mut self) -> (i32, i32) {
+        self.reads_counters = true;
+        let moved = std::mem::take(&mut self.mickeys);
+        let Some(step) = self.staged.pop_front() else {
+            return moved;
+        };
+        // (Motion that came while staging is dropped: the staged motion already ends under the
+        // finger.)
+        if self.staged.is_empty() {
+            self.release_held();
+        }
+        step
+    }
+
+    /// A button read (0003h, 0005h, 0006h) while motion is staged: after STAGE_POLLS of them
+    /// without the counters read, the program isn't reading them now and gets its buttons.
+    fn button_poll(&mut self) {
+        if self.staged.is_empty() {
+            return;
+        }
+        self.stage_polls += 1;
+        if self.stage_polls >= STAGE_POLLS {
+            self.staged.clear();
+            self.release_held();
+        }
+    }
+
+    fn release_held(&mut self) {
+        for (index, down) in std::mem::take(&mut self.held_buttons) {
+            self.button(index, down);
+        }
     }
 
     /// int 33h 07h/08h: the range of x (or y), the bounds in either order; the pointer moves
@@ -784,6 +867,11 @@ impl Mouse {
     }
 
     pub fn button(&mut self, index: usize, down: bool) {
+        if !self.staged.is_empty() {
+            // The cursor is still on its way under the finger: the click waits for it.
+            self.held_buttons.push((index, down));
+            return;
+        }
         let bit = 1 << index;
         if down && self.held_up & bit != 0 {
             // A held-back release goes first: the program sees this press as a new one.
@@ -916,6 +1004,7 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_cx(m.x as u16);
             ctx.cpu.regs.set_dx(m.y as u16);
             m.seen();
+            m.button_poll();
         }
         0x0004 => {
             m.x = ctx.cpu.regs.get_cx() as i16 as i32;
@@ -931,6 +1020,7 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_ax(m.buttons);
             // (A release held back for this read counts in the next 0006h.)
             m.seen();
+            m.button_poll();
             ctx.cpu.regs.set_bx(n);
             ctx.cpu.regs.set_cx(x as u16);
             ctx.cpu.regs.set_dx(y as u16);
@@ -956,7 +1046,7 @@ pub fn int33(ctx: &mut Context) {
         }
         // Motion counters since the last call.
         0x000b => {
-            let (dx, dy) = std::mem::take(&mut m.mickeys);
+            let (dx, dy) = m.read_counters();
             ctx.cpu.regs.set_cx(dx.clamp(-32768, 32767) as u16);
             ctx.cpu.regs.set_dx(dy.clamp(-32768, 32767) as u16);
         }

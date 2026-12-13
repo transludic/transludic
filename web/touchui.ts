@@ -437,6 +437,9 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       look: 0.5,
       lookY: 0,
       lookStick: true,
+      // A tap fires where the view points (the dos driver would turn the view to put the
+      // counters under a landing finger: issue 1667).
+      playTapsStay: true,
       buttons: [
         { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
         { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75], atLook: ["br", 4.95, 1.05] },
@@ -505,6 +508,9 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     look: 0.5,
     lookY: 0,
     lookStick: true,
+    // A tap fires where the view points: homing the dos driver's counters under a landing finger
+    // (issue 1667) would turn the view.
+    playTapsStay: true,
     buttons: [
       // Fire also aims, as in Deus Ex and UT: a drag that starts on it turns.
       { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },

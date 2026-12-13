@@ -99,3 +99,52 @@ fn a_tap_between_two_polls_is_seen() {
         assert_eq!(buttons(&mut c), 0);
     });
 }
+
+/// A program that draws its cursor from the motion counters (Sam & Max: 0003h and 000Bh only):
+/// a finger landing moves the counters too, staged over two 000Bh reads (pinned top-left, then
+/// to the finger, in mickeys at the reset's ratios), and the tap's click waits for them, so it
+/// lands where the cursor ends (deusex-web issue 1667).
+#[test]
+fn a_landing_moves_a_cursor_drawn_from_the_counters() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_ax(0x0000);
+        int33(&mut c);
+        state().vga.window_size = (640, 400);
+        assert_eq!(mickeys(&mut c), (0, 0), "the program reads the counters");
+        mouse_to(&mut state(), 150, 330, true);
+        state().mouse.button(0, true);
+        state().mouse.button(0, false);
+        assert_eq!(buttons(&mut c), 0, "the click waits for the cursor");
+        assert_eq!(mickeys(&mut c), (-16000, -16000), "pinned top-left");
+        assert_eq!(buttons(&mut c), 0);
+        assert_eq!(
+            mickeys(&mut c),
+            (150, 330),
+            "then to the finger, at the reset's 8 and 16 mickeys per 8 pixels"
+        );
+        c.cpu.regs.set_ax(0x0003);
+        int33(&mut c);
+        assert_eq!(
+            (
+                c.cpu.regs.get_bx(),
+                c.cpu.regs.get_cx(),
+                c.cpu.regs.get_dx()
+            ),
+            (1, 150, 165),
+            "the click, where the cursor is"
+        );
+        assert_eq!(buttons(&mut c), 0);
+        assert_eq!(mickeys(&mut c), (0, 0));
+        // A drag after it: the frame pixels moved, as before.
+        mouse_to(&mut state(), 160, 320, false);
+        assert_eq!(mickeys(&mut c), (10, -10));
+        // A program that stops reading the counters still gets its buttons.
+        mouse_to(&mut state(), 10, 10, true);
+        state().mouse.button(0, true);
+        for _ in 0..16 {
+            assert_eq!(buttons(&mut c), 0);
+        }
+        assert_eq!(buttons(&mut c), 1, "held for 16 button reads, then pressed");
+    });
+}

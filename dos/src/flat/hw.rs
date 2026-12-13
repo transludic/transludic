@@ -1538,6 +1538,6 @@ pub(crate) fn mouse_to(st: &mut super::State, x: i32, y: i32, home: bool) {
     let moved = st.hw.last_abs.filter(|_| !home);
     let mickeys = moved.map_or((0, 0), |(lx, ly)| (x.wrapping_sub(lx), y.wrapping_sub(ly)));
     let size = st.vga.window_size;
-    st.mouse.place((x, y), size, mickeys);
+    st.mouse.place((x, y), size, mickeys, home);
     st.hw.last_abs = Some((x, y));
 }

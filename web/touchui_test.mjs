@@ -27,6 +27,12 @@ writeFileSync(join(hostedDir, "touchui.mjs"), readFileSync(join(dir, "touchui.mj
 writeFileSync(join(hostedDir, "frames.mjs"), readFileSync(join(dir, "frames.mjs"), "utf8"));
 writeFileSync(join(hostedDir, "config.mjs"), "export const HOSTED = true, SHIP_DUKE = false, SHIP_SC = false, SHIP_UT = false;\n");
 const hosted = await import(join(hostedDir, "touchui.mjs"));
+// And as a page that ships Duke (SHIP_DUKE).
+const dukeDir = mkdtempSync(join(tmpdir(), "touchui-test-duke-"));
+writeFileSync(join(dukeDir, "touchui.mjs"), readFileSync(join(dir, "touchui.mjs"), "utf8"));
+writeFileSync(join(dukeDir, "frames.mjs"), readFileSync(join(dir, "frames.mjs"), "utf8"));
+writeFileSync(join(dukeDir, "config.mjs"), "export const HOSTED = false, SHIP_DUKE = true, SHIP_SC = false, SHIP_UT = false;\n");
+const withDuke = await import(join(dukeDir, "touchui.mjs"));
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 /** The controls' press timing alone: act() on an object with only the state it uses. */
@@ -232,6 +238,10 @@ await test("the translated DOS demos: a layout each on the dev page, none hosted
   assert(JSON.stringify(sw.stick.keys) === JSON.stringify(["ArrowUp", "ArrowDown", "Comma", "Period"]), `sw stick ${JSON.stringify(sw.stick)}`);
   assert(JSON.stringify(sw.stick.turn) === JSON.stringify(["ArrowLeft", "ArrowRight"]) && sw.stick.runKey === "ShiftLeft", "sw turn/run");
   assert(sw.look > 0 && sw.lookY === 0, "sw: a drag turns, its vertical part dropped (the mouse's Y walks)");
+  // A landing finger homes the dos driver's motion counters (issue 1667), which the Build engine
+  // turns by: Play mode's taps stay put (host.ts lookTapsMove false).
+  assert(sw.playTapsStay === true, "sw: taps don't move the (turning) mouse");
+  assert(withDuke.touchLayoutFor("duk_prog")?.playTapsStay === true, "duke: taps don't move the (turning) mouse");
   const swk = by("sw_prog");
   for (const [label, key] of Object.entries({ Fire: "ControlLeft", Open: "Space", Jump: "KeyA", Crouch: "KeyZ", "Weapon ›": "Quote", Map: "Tab" }))
     assert(swk[label]?.key === key, `sw ${label}: ${JSON.stringify(swk[label])}`);
