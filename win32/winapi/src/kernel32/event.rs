@@ -404,6 +404,7 @@ fn wait_handles_held(
     }
 }
 
+// Wine: dlls/kernelbase/sync.c WaitForSingleObject
 #[win32_derive::dllexport]
 pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
@@ -411,6 +412,7 @@ pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u
     wait_handles(ctx, &[hHandle], false, dwMilliseconds)
 }
 
+// Wine: dlls/kernelbase/sync.c WaitForSingleObjectEx
 #[win32_derive::dllexport]
 pub fn WaitForSingleObjectEx(
     ctx: &mut Context,

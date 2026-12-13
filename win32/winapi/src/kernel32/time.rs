@@ -1,6 +1,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
+// Wine: dlls/kernelbase/sync.c GetTickCount
 #[win32_derive::dllexport]
 pub fn GetTickCount(ctx: &mut Context) -> u32 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
