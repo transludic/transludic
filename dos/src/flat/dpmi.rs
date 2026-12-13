@@ -574,12 +574,12 @@ impl runtime::interp_api::RealHost for DosRealHost {
         // write() is 0300h's output (the general registers, flags, ES, DS); the procedure gets
         // the whole structure (DPMI 0.9 0303h), FS, GS, CS:IP and SS:SP too.
         let m = &mut ctx.memory;
-        m.write::<u16>(at + 38, rm.fs);
-        m.write::<u16>(at + 40, rm.gs);
-        m.write::<u16>(at + 42, rm.ip);
-        m.write::<u16>(at + 44, rm.cs);
-        m.write::<u16>(at + 46, rm.sp);
-        m.write::<u16>(at + 48, rm.ss);
+        m.write::<u16>(at.wrapping_add(38), rm.fs);
+        m.write::<u16>(at.wrapping_add(40), rm.gs);
+        m.write::<u16>(at.wrapping_add(42), rm.ip);
+        m.write::<u16>(at.wrapping_add(44), rm.cs);
+        m.write::<u16>(at.wrapping_add(46), rm.sp);
+        m.write::<u16>(at.wrapping_add(48), rm.ss);
         // The procedure runs in protected mode: flat selectors, on the stack the real-mode run
         // was entered from, below the caller's frame.
         let rm_segs = ctx.cpu.regs;
