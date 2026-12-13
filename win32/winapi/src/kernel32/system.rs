@@ -280,6 +280,16 @@ pub fn VirtualProtect(
         }
         // Not VirtualAlloc's: what VirtualQuery reports there (issue 1456).
         None => {
+            // A mapped view's pages take no protection needing access beyond the view's
+            // (issue 1515). Wine: dlls/ntdll/unix/virtual.c set_protection
+            // (STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER here).
+            if let Some((_, _, view_prot)) = super::vista::view_of(lpAddress) {
+                let needed = page_access(flNewProtect);
+                if page_access(view_prot) & needed != needed {
+                    crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+                    return false;
+                }
+            }
             let old = untracked(&ctx.memory, lpAddress).protect;
             // Every page the range touches (Wine: VirtualProtectEx rounds it out to pages).
             let first = lpAddress & !0xfff;
@@ -302,6 +312,18 @@ pub fn VirtualProtect(
     }
     crate::interp::note_protection(lpAddress, dwSize, flNewProtect);
     true
+}
+
+/// A protection's access as read 1, write 2, execute 4. PAGE_WRITECOPY and PAGE_EXECUTE count as
+/// read, as Windows has them (Wine's kernel32 virtual test, page_prot_to_access).
+fn page_access(prot: u32) -> u32 {
+    match prot & 0xff {
+        0x02 | 0x08 => 1,            // PAGE_READONLY, PAGE_WRITECOPY
+        0x04 => 1 | 2,               // PAGE_READWRITE
+        0x10 | 0x20 | 0x80 => 1 | 4, // PAGE_EXECUTE, _READ, _WRITECOPY
+        0x40 => 1 | 2 | 4,           // PAGE_EXECUTE_READWRITE
+        _ => 0,                      // PAGE_NOACCESS
+    }
 }
 
 #[win32_derive::dllexport]
