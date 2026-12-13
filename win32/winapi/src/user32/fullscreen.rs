@@ -82,10 +82,36 @@ pub(crate) fn set_window_pos_messages(
     ctx: &mut Context,
     hwnd: u32,
     insert_after: u32,
-    [x, y, cx, cy]: [i32; 4],
+    rect_args: [i32; 4],
     flags: u32,
     covering: bool,
 ) -> bool {
+    window_pos_with_messages(ctx, hwnd, insert_after, rect_args, flags, covering, false)
+}
+
+/// ShowWindow's minimize, maximize or restore (issue 1644): set_window_pos_messages with the
+/// WINDOWPOS flags Wine's show_window gives (SWP_STATECHANGED, SWP_SHOWWINDOW...), while
+/// ShowWindow itself keeps showing and activating the window: the move here neither shows nor
+/// activates it.
+pub(crate) fn show_window_state_messages(
+    ctx: &mut Context,
+    hwnd: u32,
+    rect: [i32; 4],
+    flags: u32,
+) -> bool {
+    window_pos_with_messages(ctx, hwnd, 0, rect, flags, false, true)
+}
+
+fn window_pos_with_messages(
+    ctx: &mut Context,
+    hwnd: u32,
+    insert_after: u32,
+    [x, y, cx, cy]: [i32; 4],
+    flags: u32,
+    covering: bool,
+    shown_by_caller: bool,
+) -> bool {
+    const SWP_SHOWWINDOW: u32 = 0x40;
     let Some(old) = window_rect(hwnd) else {
         return false;
     };
@@ -118,8 +144,13 @@ pub(crate) fn set_window_pos_messages(
     } else {
         (ncx, ncy)
     };
+    let inner = if shown_by_caller {
+        (nflags & !SWP_SHOWWINDOW) | SWP_NOACTIVATE
+    } else {
+        nflags
+    };
     COVERING_MODE.set(covering);
-    super::SetWindowPos(ctx, HWND::from_raw(hwnd), after, px, py, pw, ph, nflags);
+    super::SetWindowPos(ctx, HWND::from_raw(hwnd), after, px, py, pw, ph, inner);
     COVERING_MODE.set(false);
     let now = window_rect(hwnd).unwrap_or(old);
     let mut changed = nflags;

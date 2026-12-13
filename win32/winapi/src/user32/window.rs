@@ -576,15 +576,16 @@ pub fn ShowWindow(
     });
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
-    // A minimized or restored window's client area is recomputed (empty while minimized), and
-    // the host canvas follows it (Wine: dlls/win32u/window.c NtUserMinMaximize ->
-    // set_window_pos with SWP_FRAMECHANGED -> calc_ncsize; review r1 (4)).
+    // A minimize, maximize or restore is a SetWindowPos with SWP_FRAMECHANGED |
+    // SWP_STATECHANGED and its messages (issue 1644): WM_WINDOWPOSCHANGING, the client area
+    // recomputed (empty while minimized) with the host canvas following it, then
+    // WM_WINDOWPOSCHANGED, whose DefWindowProc sends WM_SIZE(SIZE_x). Wine:
+    // dlls/win32u/window.c show_window -> window_min_maximize -> NtUserSetWindowPos.
     let after = super::wnd::with_window(hWnd, |w| w.style);
-    if let (Some((_, old, _)), Some(new)) = (before, after)
+    if let (Some((visible, old, _)), Some(new)) = (before, after)
         && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
     {
-        super::wnd::recalc_client(hWnd.to_raw());
-        resize_host_to_client(_ctx, hWnd);
+        state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);
     }
     if _nCmdShow != 0 {
         super::take_host_window(_ctx, hWnd.to_raw());
@@ -642,6 +643,45 @@ pub fn ShowWindow(
         post_message(hWnd, WM::SETFOCUS as u32, 0, 0);
     }
     true
+}
+
+/// ShowWindow's SetWindowPos for a changed minimized/maximized state (issue 1644), with show_window's
+/// flags (Wine: dlls/win32u/window.c show_window): SW_MINIMIZE, SW_SHOWMINNOACTIVE and
+/// SW_FORCEMINIMIZE add SWP_NOACTIVATE | SWP_NOZORDER, SW_SHOWNOACTIVATE too; the minimizing
+/// commands always SWP_SHOWWINDOW, the others when the window was hidden. A child's restore adds
+/// nothing (SWP_STATECHANGED is set). ShowWindow itself shows and activates.
+fn state_change_window_pos(ctx: &mut Context, hwnd: HWND, cmd: u32, was_visible: bool) {
+    const SWP_NOZORDER: u32 = 0x4;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_FRAMECHANGED: u32 = 0x20;
+    const SWP_SHOWWINDOW: u32 = 0x40;
+    const SWP_STATECHANGED: u32 = 0x8000;
+    crate::faked::faked!(
+        "user32",
+        "ShowWindow(minimize/maximize/restore): the window keeps its rect (no iconic, maximized or saved normal placement); no HCBT_MINMAX hook or WM_QUERYOPEN"
+    );
+    let mut flags = SWP_FRAMECHANGED | SWP_STATECHANGED;
+    match cmd {
+        6 | 7 | 11 => flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+        2 => flags |= SWP_SHOWWINDOW,
+        4 => flags |= SWP_NOACTIVATE | SWP_NOZORDER,
+        _ => {}
+    }
+    if !was_visible {
+        flags |= SWP_SHOWWINDOW;
+    }
+    let Some(r) = super::get_rect(hwnd) else {
+        super::wnd::recalc_client(hwnd.to_raw());
+        resize_host_to_client(ctx, hwnd);
+        return;
+    };
+    let rect = [
+        r.left,
+        r.top,
+        r.right.wrapping_sub(r.left),
+        r.bottom.wrapping_sub(r.top),
+    ];
+    super::fullscreen::show_window_state_messages(ctx, hwnd.to_raw(), rect, flags);
 }
 
 #[win32_derive::dllexport]
