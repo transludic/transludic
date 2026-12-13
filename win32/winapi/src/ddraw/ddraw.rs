@@ -339,16 +339,31 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
 /// When no interface has one left the surface is freed (ddraw_surface_release_iface), and a
 /// flipping chain dies with its root: the chain's reference on the attached (back buffer)
 /// surface is dropped too, freeing it unless the program still holds one (from
-/// GetAttachedSurface, which adds one, as real DirectDraw does).
+/// GetAttachedSurface, which adds one, as real DirectDraw does). A mipmap's sublevels and a
+/// cube map's other faces go with their root whatever the program still holds on them (Wine:
+/// ddraw_surface_cleanup destroys the implicit complex children; dsurface.c CubeMapTest:635
+/// finds none left after the root's release although CubeTestLvl2Enum kept references).
 pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
+    release_surface_as(ctx, addr, false)
+}
+
+/// release_surface; `force`: `addr`'s surface is freed whatever references it has left (a
+/// sublevel or face going with its root).
+fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
     let mut result = None;
     let mut next = Some(addr);
+    let mut force = force;
     while let Some(addr) = next.take() {
         let (remaining, iface_left) = {
             let Some((surface, iface)) = surface_of(addr) else {
                 break;
             };
             let mut surface = surface.borrow_mut();
+            if std::mem::take(&mut force) {
+                surface.refs = 1;
+                surface.iface_refs.0.fill(0);
+                surface.iface_refs.set(iface, 1);
+            }
             surface.refs = surface.refs.saturating_sub(1);
             let r = surface.iface_refs.at(iface).saturating_sub(1);
             surface.iface_refs.set(iface, r);
@@ -417,6 +432,7 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             let mut attached = attached.borrow_mut();
             attached.primary = None;
             next = Some(attached.addr);
+            force = attached.desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL != 0;
         }
         let gone_addr = surface.addr;
         drop(surface);
@@ -430,7 +446,7 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
                 f.primary = None;
                 f.addr
             };
-            release_surface(ctx, addr);
+            release_surface_as(ctx, addr, true);
         }
         // Explicitly attached surfaces lose the reference the attachment held.
         for e in explicit {

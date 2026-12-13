@@ -16,7 +16,7 @@ const OUT: u32 = 0x2010;
 const IID: u32 = 0x2000;
 const ENTRIES: u32 = 0x2800;
 
-fn setup() -> Context {
+pub(super) fn setup() -> Context {
     // The process heap below (EnumAttachedSurfaces' descriptions, system-memory pixels) lies
     // inside guest memory, so its addresses read back what was written (issue 1496's lesson).
     let ctx = context_with(0x50_0000);

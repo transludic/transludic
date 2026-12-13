@@ -27,6 +27,8 @@ mod tests_color_key;
 #[cfg(test)]
 mod tests_cubemap;
 #[cfg(test)]
+mod tests_cubemap_release;
+#[cfg(test)]
 mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_depth_fill;
