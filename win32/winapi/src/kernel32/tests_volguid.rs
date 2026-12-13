@@ -9,8 +9,9 @@ const BUF: u32 = 0x3000;
 const FS: u32 = 0x3400;
 
 fn put_a(ctx: &mut runtime::Context, s: &str) {
-    let b = format!("{s}\0");
-    ctx.memory[PATH..][..b.len()].copy_from_slice(b.as_bytes());
+    for (i, &b) in s.as_bytes().iter().chain(&[0]).enumerate() {
+        ctx.memory.write::<u8>(PATH + i as u32, b);
+    }
 }
 
 fn info(ctx: &mut runtime::Context) -> (bool, u32) {
