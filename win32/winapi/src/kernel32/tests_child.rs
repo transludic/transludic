@@ -128,6 +128,84 @@ fn terminate_a_running_child() {
     );
 }
 
+/// SuspendThread and ResumeThread take a child's thread handle and return its previous suspend
+/// count, as Windows does (Wine's sync.c test_apc_deadlock: Suspend gives 0, Resume 1); Resume at
+/// 0 gives 0; the process handle isn't a thread (ERROR_INVALID_HANDLE); an ended child's thread
+/// can't be suspended (ERROR_ACCESS_DENIED, Wine: server/thread.c).
+#[test]
+fn suspend_a_childs_thread() {
+    in_own_process(concat!(module_path!(), "::suspend_a_childs_thread"), || {
+        let dir = super::test_tmpdir::fresh_dir("winapi-k32child-suspend");
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+        set_spawner(sh("exec sleep 60"));
+        let (hp, ht, _, _) = create(&mut ctx, "prog").expect("started");
+        let t = crate::HANDLE::from_raw(ht);
+        assert_eq!(SuspendThread(&mut ctx, t), 0);
+        assert_eq!(SuspendThread(&mut ctx, t), 1);
+        assert_eq!(ResumeThread(&mut ctx, t), 2);
+        assert_eq!(ResumeThread(&mut ctx, t), 1);
+        assert_eq!(ResumeThread(&mut ctx, t), 0);
+        // The process handle isn't a thread.
+        assert_eq!(
+            SuspendThread(&mut ctx, crate::HANDLE::from_raw(hp)),
+            u32::MAX
+        );
+        assert_eq!(last_error(), 6);
+        // MAXIMUM_SUSPEND_COUNT (127): the next one fails with -1 (Wine: server/thread.c
+        // suspend_thread, kernelbase/thread.c SuspendThread), the count stays.
+        for i in 0..127 {
+            assert_eq!(SuspendThread(&mut ctx, t), i);
+        }
+        assert_eq!(SuspendThread(&mut ctx, t), u32::MAX);
+        assert_eq!(last_error(), 156); // ERROR_SIGNAL_REFUSED (STATUS_SUSPEND_COUNT_EXCEEDED)
+        assert_eq!(ResumeThread(&mut ctx, t), 127);
+        assert!(TerminateProcess(&mut ctx, hp, 3));
+        assert_eq!(WaitForSingleObject(&mut ctx, t, 5_000), 0);
+        assert_eq!(SuspendThread(&mut ctx, t), u32::MAX);
+        assert_eq!(last_error(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A CREATE_SUSPENDED child's first thread starts at suspend count 1: the first ResumeThread
+/// returns 1, the next 0 (Wine: dlls/kernel32/tests/process.c test_SuspendFlag 1517).
+#[test]
+fn create_suspended_starts_at_count_one() {
+    in_own_process(
+        concat!(module_path!(), "::create_suspended_starts_at_count_one"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32child-suspflag");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            set_spawner(sh("exec sleep 60"));
+            put_a(&mut ctx, 0x2000, "prog");
+            const CREATE_SUSPENDED: u32 = 0x4;
+            assert!(CreateProcessA(
+                &mut ctx,
+                0,
+                0x2000,
+                0,
+                0,
+                false,
+                CREATE_SUSPENDED,
+                0,
+                0,
+                0,
+                0x3000
+            ));
+            let hp = ctx.memory.read::<u32>(0x3000);
+            let t = crate::HANDLE::from_raw(ctx.memory.read::<u32>(0x3004));
+            assert_eq!(ResumeThread(&mut ctx, t), 1);
+            assert_eq!(ResumeThread(&mut ctx, t), 0);
+            assert!(TerminateProcess(&mut ctx, hp, 0));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
 /// A program that isn't there (nor this program's own name) is ERROR_FILE_NOT_FOUND, and nothing
 /// is started; so is any program on a host with no spawner. The child's environment is the
 /// parent's, with what the program set or deleted; lpEnvironment replaces it.
