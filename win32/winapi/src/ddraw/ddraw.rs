@@ -370,11 +370,13 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
                 // DeleteAttachedSurface's extra references are not the program's: only those
                 // it took keep a back buffer alive past its root (b70f9d61).
                 let extra = std::mem::take(&mut surface.detach_extra);
-                for (i, &n) in extra.0.iter().enumerate() {
-                    let n = n.min(surface.iface_refs.0[i]);
-                    surface.iface_refs.0[i] -= n;
-                    surface.refs = surface.refs.saturating_sub(n);
+                let mut dropped = 0u32;
+                for (r, n) in surface.iface_refs.0.iter_mut().zip(extra.0) {
+                    let n = n.min(*r);
+                    *r -= n;
+                    dropped = dropped.saturating_add(n);
                 }
+                surface.refs = surface.refs.saturating_sub(dropped);
             }
             surface.refs = surface.refs.saturating_sub(1);
             let r = surface.iface_refs.at(iface).saturating_sub(1);
