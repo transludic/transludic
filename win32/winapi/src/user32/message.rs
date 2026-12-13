@@ -1282,6 +1282,7 @@ fn peek_message(
     }
 }
 
+// Wine: dlls/user32/message.c PeekMessageW (win32u NtUserPeekMessage: the message as queued)
 #[win32_derive::dllexport]
 pub fn PeekMessageW(
     ctx: &mut Context,
@@ -1642,6 +1643,7 @@ fn thread_stats(depth: usize) {
     );
 }
 
+// Wine: dlls/win32u/message.c NtUserPostThreadMessage (PostThreadMessageW: no mapping)
 #[win32_derive::dllexport]
 pub fn PostThreadMessageW(
     ctx: &mut Context,

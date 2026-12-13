@@ -1117,7 +1117,10 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
         // A system color value, COLOR_x + 1: system color x (issue 1601: it took x + 1, and
         // stopped at COLOR_BTNHIGHLIGHT). Wine: dlls/win32u/defwnd.c (WM_ERASEBKGND: up to
         // COLOR_MENUBAR + 1, get_sys_color_brush(value - 1)).
-        let c = super::GetSysColor(ctx, wndclass.hbrBackground.to_raw() as i32 - 1);
+        let c = super::GetSysColor(
+            ctx,
+            (wndclass.hbrBackground.to_raw() as i32).wrapping_sub(1),
+        );
         Some(Brush(COLORREF::from_rgb(
             c as u8,
             (c >> 8) as u8,
