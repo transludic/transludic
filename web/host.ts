@@ -1886,6 +1886,23 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CLASS_WINDOWS", "1"],
     ],
   }] as [string, Program]]),
+  // The translated DOS demos (deusex-web demosweb/: demos.sh, stage.sh): each one's C:\ is
+  // public/<game> (the demo's files as its native run tree has them), listed in <game>-index.json.
+  // A 64 MB guest each (build-wasm.sh), as Duke. Dev server only: their licences aren't checked
+  // for hosting.
+  ...(HOSTED ? [] : ([
+    ["sam_prog", "samdemo", "Sam & Max Hit the Road (demo)", []],
+    ["ihnm_prog", "ihnmdemo", "I Have No Mouth, and I Must Scream (demo)", [["THESEUS_CWD", "SCREAM"]]],
+    ["sw_prog", "swdemo", "Shadow Warrior (shareware)", []],
+    // The command tail its native runs use (deusex-web foademo).
+    ["foa_prog", "foademo", "Indiana Jones and the Fate of Atlantis (demo)", [["THESEUS_CMDLINE", " s"]]],
+    // -f skips the refresh-rate test (deusex-web issue 1542).
+    ["ewj_prog", "ewjdemo", "Earthworm Jim (demo)", [["THESEUS_CWD", "EWJ"], ["THESEUS_CMDLINE", "-f"]]],
+    ["xcm_prog", "xcomdemo", "X-COM: UFO Defense (demo)", [["THESEUS_CWD", "XCOMDEMO"], ["THESEUS_CMDLINE", '"1"']]],
+    ["gk1_prog", "gk1demo", "Gabriel Knight: Sins of the Fathers (demo)", []],
+    ["ssk_prog", "sshockdemo", "System Shock (demo)", [["THESEUS_CWD", "SHOKTEMP"]]],
+  ] as [string, string, string, [string, string][]][]).map(([prog, dir, title, env]) =>
+    [prog, { title, files: tree(dir), memory: [96, 256], env }] as [string, Program])),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
