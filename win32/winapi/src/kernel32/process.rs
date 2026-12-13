@@ -332,6 +332,7 @@ pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
     lock().process_heap.addr
 }
 
+// Wine: dlls/kernelbase/process.c TerminateProcess (NULL: ERROR_INVALID_HANDLE)
 #[win32_derive::dllexport]
 pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> bool {
     // The program's own process (the CRT's abort path, or the end of a fatal error box) exits
@@ -339,7 +340,16 @@ pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> 
     if hProcess == CURRENT_PROCESS_HANDLE {
         ExitProcess(ctx, uExitCode);
     }
-    log::warn!("TerminateProcess({hProcess:?}): not this process");
+    // A child process (child.rs) ends with uExitCode.
+    if let Some(state) = super::child::child_of(hProcess, false) {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate(uExitCode);
+        return true;
+    }
+    log::warn!("TerminateProcess({hProcess:?}): not a process");
+    kernel32::set_last_error(ERROR_INVALID_HANDLE);
     false
 }
 
@@ -386,8 +396,9 @@ pub fn SetPriorityClass(
     true
 }
 
-/// Other programs (a web browser for a menu's link, a tool, a chat client): there are none, as
-/// for ShellExecute. The program sees the file as missing.
+/// CreateProcess: another program runs as a child process (child.rs), when the host can start
+/// one (pe-interp); otherwise ERROR_FILE_NOT_FOUND, as for a missing program.
+// Wine: dlls/kernelbase/process.c CreateProcessA (the strings converted, then CreateProcessW)
 #[win32_derive::dllexport]
 pub fn CreateProcessA(
     ctx: &mut Context,
@@ -396,32 +407,25 @@ pub fn CreateProcessA(
     _lpProcessAttributes: u32,
     _lpThreadAttributes: u32,
     _bInheritHandles: bool,
-    _dwCreationFlags: u32,
-    _lpEnvironment: u32,
-    _lpCurrentDirectory: u32,
-    _lpStartupInfo: u32,
-    _lpProcessInformation: u32,
+    dwCreationFlags: u32,
+    lpEnvironment: u32,
+    lpCurrentDirectory: u32,
+    lpStartupInfo: u32,
+    lpProcessInformation: u32,
 ) -> bool {
-    let s = |p: u32| {
-        if p == 0 {
-            String::new()
-        } else {
-            ctx.memory.read_str(p)
-        }
+    let s = |p: u32| (p != 0).then(|| ctx.memory.read_str(p).to_string());
+    let req = super::child::Request {
+        application: s(lpApplicationName),
+        command_line: s(lpCommandLine),
+        current_directory: s(lpCurrentDirectory),
+        environment: read_environment(ctx, lpEnvironment, dwCreationFlags),
+        flags: dwCreationFlags,
+        startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
     };
-    log::warn!(
-        "CreateProcess({:?}, {:?}): no other programs",
-        s(lpApplicationName),
-        s(lpCommandLine)
-    );
-    crate::faked::faked!(
-        "kernel32",
-        "CreateProcess: no other programs run; ERROR_FILE_NOT_FOUND"
-    );
-    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
-    false
+    create_process(ctx, &req, lpProcessInformation)
 }
 
+// Wine: dlls/kernelbase/process.c CreateProcessW (CreateProcessInternalW)
 #[win32_derive::dllexport]
 pub fn CreateProcessW(
     ctx: &mut Context,
@@ -430,30 +434,79 @@ pub fn CreateProcessW(
     _lpProcessAttributes: u32,
     _lpThreadAttributes: u32,
     _bInheritHandles: bool,
-    _dwCreationFlags: u32,
-    _lpEnvironment: u32,
-    _lpCurrentDirectory: u32,
-    _lpStartupInfo: u32,
-    _lpProcessInformation: u32,
+    dwCreationFlags: u32,
+    lpEnvironment: u32,
+    lpCurrentDirectory: u32,
+    lpStartupInfo: u32,
+    lpProcessInformation: u32,
 ) -> bool {
-    let s = |p: u32| {
-        if p == 0 {
-            String::new()
-        } else {
-            ctx.memory.read_wstr(p).to_string_lossy()
-        }
+    let s = |p: u32| (p != 0).then(|| ctx.memory.read_wstr(p).to_string_lossy());
+    let req = super::child::Request {
+        application: s(lpApplicationName),
+        command_line: s(lpCommandLine),
+        current_directory: s(lpCurrentDirectory),
+        environment: read_environment(ctx, lpEnvironment, dwCreationFlags),
+        flags: dwCreationFlags,
+        startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
     };
-    log::warn!(
-        "CreateProcess({:?}, {:?}): no other programs",
-        s(lpApplicationName),
-        s(lpCommandLine)
-    );
-    crate::faked::faked!(
-        "kernel32",
-        "CreateProcess: no other programs run; ERROR_FILE_NOT_FOUND"
-    );
-    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
-    false
+    create_process(ctx, &req, lpProcessInformation)
+}
+
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+const STARTF_USESTDHANDLES: u32 = 0x100;
+
+/// STARTUPINFO.dwFlags (offset 44) has STARTF_USESTDHANDLES.
+fn uses_std_handles(ctx: &Context, startup: u32) -> bool {
+    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(44)) & STARTF_USESTDHANDLES != 0
+}
+
+/// lpEnvironment's variables: ANSI, or UTF-16 with CREATE_UNICODE_ENVIRONMENT, up to the empty
+/// entry (at most 64K units read).
+fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String, String)>> {
+    if block == 0 {
+        return None;
+    }
+    let wide = flags & CREATE_UNICODE_ENVIRONMENT != 0;
+    let mut units = Vec::new();
+    let mut prev = 1u16;
+    for i in 0..0x1_0000u32 {
+        let u = if wide {
+            ctx.memory
+                .read::<u16>(block.wrapping_add(i.wrapping_mul(2)))
+        } else {
+            super::nls::cp1252_to_unicode(ctx.memory.read::<u8>(block.wrapping_add(i)))
+        };
+        if u == 0 && prev == 0 {
+            break;
+        }
+        units.push(u);
+        prev = u;
+    }
+    Some(super::child::parse_environment(&units))
+}
+
+fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> bool {
+    match super::child::create_process(req) {
+        Ok(started) => {
+            if info != 0 {
+                ctx.memory.write::<u32>(info, started.process);
+                ctx.memory
+                    .write::<u32>(info.wrapping_add(4), started.thread);
+                ctx.memory.write::<u32>(info.wrapping_add(8), started.pid);
+                ctx.memory.write::<u32>(info.wrapping_add(12), started.tid);
+            }
+            true
+        }
+        Err(code) => {
+            log::warn!(
+                "CreateProcess({:?}, {:?}): error {code}",
+                req.application,
+                req.command_line
+            );
+            kernel32::set_last_error(code);
+            false
+        }
+    }
 }
 
 /// IsWow64Process: FALSE. The program runs as on 32-bit Windows (GetSystemInfo reports an x86
@@ -473,15 +526,25 @@ pub fn IsWow64Process(ctx: &mut Context, hProcess: HANDLE, Wow64Process: u32) ->
     true
 }
 
-/// No process was ever started (CreateProcess), so no handle is one.
+/// A child's exit code, or STILL_ACTIVE (259) while it runs, as for this process itself.
+// Wine: dlls/kernelbase/process.c GetExitCodeProcess (NtQueryInformationProcess
+// ProcessBasicInformation's ExitStatus)
 #[win32_derive::dllexport]
-pub fn GetExitCodeProcess(_ctx: &mut Context, _hProcess: u32, _lpExitCode: u32) -> bool {
-    kernel32::set_last_error(ERROR_INVALID_HANDLE);
-    false
+pub fn GetExitCodeProcess(ctx: &mut Context, hProcess: u32, lpExitCode: u32) -> bool {
+    let code = if hProcess == CURRENT_PROCESS_HANDLE {
+        259 // STILL_ACTIVE
+    } else if let Some(state) = super::child::child_of(hProcess, false) {
+        super::child::exit_code_or_active(&state)
+    } else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    if lpExitCode != 0 {
+        ctx.memory.write::<u32>(lpExitCode, code);
+    }
+    true
 }
 
-/// Pipes connect to other programs' standard streams (CreateProcess): not supported.
-const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 #[cfg(test)]

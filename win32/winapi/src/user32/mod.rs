@@ -72,6 +72,12 @@ mod tests_cbt_review;
 #[cfg(test)]
 mod tests_create_minmax;
 #[cfg(test)]
+mod tests_create_missing_class;
+#[cfg(test)]
+mod tests_create_size;
+#[cfg(test)]
+mod tests_create_styles;
+#[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
 mod tests_dialog_keys;
