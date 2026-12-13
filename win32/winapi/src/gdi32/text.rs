@@ -1155,8 +1155,35 @@ pub fn GetGlyphIndicesA(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u3
     if unreadable_string(&ctx.memory, "GetGlyphIndicesA", lpstr, c.max(0) as usize) {
         return GDI_ERROR;
     }
-    let text = read_a(&ctx.memory, lpstr, c.max(0) as usize);
+    // Wine: dlls/gdi32/text.c GetGlyphIndicesA converts with text_mbtowc, through the DC font's
+    // code page (GdiGetCodePage), not the ANSI one (issue 1651).
+    let bytes = guest::bytes(&ctx.memory, lpstr, c.max(0) as usize).unwrap_or_default();
+    let text: Vec<u32> = crate::kernel32::mb_to_unicode(dc_code_page(hdc), 0, bytes)
+        .into_iter()
+        .map(u32::from)
+        .collect();
     glyph_indices(ctx, hdc, &text, pgi, fl)
+}
+
+/// The DC font's code page (Wine's dc_attr->font_code_page): its charset's ANSI code page
+/// (CHARSET_INFO), CP_OEMCP for OEM_CHARSET, else CP_ACP (DEFAULT_CHARSET and the made-up
+/// ones); CP_ACP for a DC without a font.
+// Wine: dlls/win32u/font.c update_font_code_page; dlls/gdi32/text.c GdiGetCodePage
+fn dc_code_page(hdc: HDC) -> u32 {
+    const CP_ACP: u32 = 0;
+    const CP_OEMCP: u32 = 1;
+    const OEM_CHARSET: u32 = 255;
+    let Some(charset) = with_face(hdc, |r, _| r.tm.charset as u32) else {
+        return CP_ACP;
+    };
+    if let Some(&(_, cp, _)) = CHARSET_INFO.iter().find(|&&(cs, _, _)| cs == charset) {
+        return cp;
+    }
+    if charset == OEM_CHARSET {
+        CP_OEMCP
+    } else {
+        CP_ACP
+    }
 }
 
 /// GLYPHMETRICS: gmBlackBoxX, gmBlackBoxY (UINT), gmptGlyphOrigin (POINT), gmCellIncX,
