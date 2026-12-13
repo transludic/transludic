@@ -520,8 +520,34 @@ impl<'a> CodeGen<'a> {
         Some(d.get_constant_offsets(&i))
     }
 
+    /// smc_offsets for real-mode code (detect_smc16): only its immediates are read (get_op).
+    fn smc_offsets16(&self, instr: &iced_x86::Instruction) -> Option<iced_x86::ConstantOffsets> {
+        // Only for the instruction gen_instr is at (by its offset): never another one's address.
+        let (lin, ofs) = self.smc_cur16.get()?;
+        if ofs != instr.ip32() {
+            return None;
+        }
+        if !self.smc_writable16.iter().any(|r| r.contains(&lin)) {
+            return None;
+        }
+        let bytes = self
+            .mem
+            .bytes
+            .get(lin as usize..lin as usize + instr.len())?;
+        let mut d = iced_x86::Decoder::with_ip(16, bytes, 0, iced_x86::DecoderOptions::NONE);
+        let i = d.decode();
+        Some(d.get_constant_offsets(&i))
+    }
+
     /// A patchable constant: the bytes at `offset` within the instruction, as `typ`.
     fn smc_read(instr: &iced_x86::Instruction, offset: usize, typ: &str) -> String {
+        if !FLAT_DOS.with(|f| f.get()) && instr.code_size() == iced_x86::CodeSize::Code16 {
+            // Real mode: the instruction's segment is cs.
+            return format!(
+                "ctx.memory.read::<{typ}>(segofs(ctx.cpu.regs.get_cs(), {:#x}u16))",
+                instr.ip32().wrapping_add(offset as u32) as u16
+            );
+        }
         format!(
             "ctx.memory.read::<{typ}>({:#x})",
             instr.ip32() + offset as u32
@@ -530,7 +556,10 @@ impl<'a> CodeGen<'a> {
 
     pub fn get_op(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
-        if let Some(co) = self.smc_offsets(instr).filter(|c| c.has_immediate()) {
+        let co = self
+            .smc_offsets(instr)
+            .or_else(|| self.smc_offsets16(instr));
+        if let Some(co) = co.filter(|c| c.has_immediate()) {
             let o = co.immediate_offset();
             match instr.op_kind(n) {
                 Immediate8 => return Self::smc_read(instr, o, "u8"),
@@ -700,6 +729,10 @@ pub struct CodeGen<'a> {
     /// While a site's variant is generated: its address and bytes, which smc_offsets decodes
     /// instead of the image's.
     smc_overlay: std::cell::RefCell<Option<(u32, Vec<u8>)>>,
+    /// State::smc_writable16, and the linear address of the real-mode instruction being
+    /// generated (gen_instr) with its offset, whose immediates smc_offsets16 checks against it.
+    smc_writable16: &'a [std::ops::Range<u32>],
+    smc_cur16: std::cell::Cell<Option<(u32, u32)>>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -781,6 +814,8 @@ impl<'a> CodeGen<'a> {
             ds_moves: Default::default(),
             smc_sites: &state.smc_sites,
             smc_overlay: Default::default(),
+            smc_writable16: &state.smc_writable16,
+            smc_cur16: Default::default(),
         }
     }
 
@@ -937,6 +972,10 @@ impl<'a> CodeGen<'a> {
     }
 
     fn gen_instr(&mut self, instr: &Instr) -> anyhow::Result<()> {
+        self.smc_cur16.set(match instr.ip {
+            crate::IP::Seg(_) => Some((instr.ip.to_addr(), instr.iced.ip32())),
+            crate::IP::Flat(_) => None,
+        });
         // log::info!("gen: {:08x} {}", instr.iced.ip32(), instr.iced);
         self.line(format!("// {} {}", instr.ip, instr.iced));
         // 16-bit addressing in flat 32-bit code only comes from data decoded as code.

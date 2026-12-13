@@ -192,6 +192,9 @@ pub struct State {
     /// tc --smc-sites-file: bytes seen in code at run time (address, bytes; a memory-dump diff
     /// of a run), for patches whose writer tc can't follow. They count as constant stores.
     pub smc_observed: Vec<(u32, Vec<u8>)>,
+    /// A real-mode program's instructions (linear address ranges) whose immediates its own
+    /// `cs:[abs]` stores rewrite (see detect_smc16); codegen reads those from memory.
+    pub smc_writable16: Vec<std::ops::Range<u32>>,
 }
 
 /// Instructions the program rewrites, not only in their operands: a store hits an opcode,
@@ -224,6 +227,7 @@ impl Default for State {
             resolved_indirect: Default::default(),
             smc_sites: Default::default(),
             smc_observed: Default::default(),
+            smc_writable16: Default::default(),
         }
     }
 }
@@ -626,6 +630,10 @@ impl State {
     /// instruction there. Those patched instructions join the module's `writable` ranges, whose
     /// displacements and immediates codegen reads from memory at run time.
     fn detect_smc(&mut self) {
+        if matches!(self.module, Module::DOS(_)) {
+            self.detect_smc16();
+            return;
+        }
         let opted_in = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
         let Module::Windows(m) = &mut self.module else {
             return;
@@ -788,6 +796,89 @@ impl State {
             // A PE module's writable sections stay writable (code found there may be patched).
             m.writable.extend(ranges);
         }
+    }
+
+    /// Self-modifying real-mode code: a constant-offset store through cs (`mov byte ptr
+    /// cs:[701Dh],3`; Fate of Atlantis's image decoders set the shift count and mask of their
+    /// unpack loops to 4/0Fh or 3/07h) into a translated instruction of the code. A hit on an
+    /// immediate makes codegen read that immediate from memory (smc_writable16); a hit on any
+    /// other byte (opcode, ModRM, displacement) stays baked and is logged (issue 1597).
+    fn detect_smc16(&mut self) {
+        let code = self.module.code_memory();
+        let mut instrs: Vec<(u32, u32)> = Vec::new();
+        // (linear target, size, writer's address)
+        let mut targets: Vec<(u32, u32, IP)> = Vec::new();
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        for b in self.blocks.values() {
+            let BlockType::Instrs(is) = &b.ty else {
+                continue;
+            };
+            for i in is {
+                let x = &i.iced;
+                let IP::Seg(addr) = i.ip else {
+                    continue;
+                };
+                let lin = i.ip.to_addr();
+                instrs.push((lin, lin + x.len() as u32));
+                if x.memory_segment() != iced_x86::Register::CS
+                    || x.memory_base() != iced_x86::Register::None
+                    || x.memory_index() != iced_x86::Register::None
+                {
+                    continue;
+                }
+                for mem in info.info(x).used_memory() {
+                    let writes = matches!(
+                        mem.access(),
+                        iced_x86::OpAccess::Write
+                            | iced_x86::OpAccess::ReadWrite
+                            | iced_x86::OpAccess::CondWrite
+                            | iced_x86::OpAccess::ReadCondWrite
+                    );
+                    let at = runtime::SegOfs::new(addr.seg, mem.displacement() as u16).abs();
+                    if writes && code.contains(&at) {
+                        targets.push((at, mem.memory_size().size() as u32, i.ip));
+                    }
+                }
+            }
+        }
+        instrs.sort();
+        instrs.dedup();
+        let mut ranges = Vec::new();
+        for (at, size, from) in targets {
+            for (start, end) in overlapped(&instrs, at, size) {
+                let bytes = self.mem.slice(start, end - start);
+                let mut d =
+                    iced_x86::Decoder::with_ip(16, bytes, 0, iced_x86::DecoderOptions::NONE);
+                let x = d.decode();
+                let co = d.get_constant_offsets(&x);
+                let imm = |a: u32| {
+                    let o = (a - start) as usize;
+                    (co.has_immediate()
+                        && (co.immediate_offset()..co.immediate_offset() + co.immediate_size())
+                            .contains(&o))
+                        || (co.has_immediate2()
+                            && (co.immediate_offset2()
+                                ..co.immediate_offset2() + co.immediate_size2())
+                                .contains(&o))
+                };
+                let hit = at.max(start)..(at + size).min(end);
+                if hit.clone().all(imm) {
+                    ranges.push(start..end);
+                } else {
+                    log::warn!(
+                        "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
+                         immediate: translated as the image has it"
+                    );
+                }
+            }
+        }
+        ranges.sort_by_key(|r| r.start);
+        ranges.dedup();
+        log::info!(
+            "smc: {} real-mode instructions with patched immediates",
+            ranges.len()
+        );
+        self.smc_writable16 = ranges;
     }
 
     pub fn generate(
