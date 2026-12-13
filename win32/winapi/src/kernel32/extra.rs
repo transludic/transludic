@@ -454,10 +454,34 @@ fn volume_name_for_mount_point(path: &str, size: u32) -> Result<String, u32> {
     if logical_drives_mask() & 1u32.checked_shl(index).unwrap_or(0) == 0 {
         return Err(ERROR_FILE_NOT_FOUND);
     }
-    Ok(format!(
+    Ok(volume_guid_name(letter))
+}
+
+/// For a "\\?\Volume{GUID}\" root: Some(the drive letter whose name
+/// GetVolumeNameForVolumeMountPoint gives it), Some(None) for a GUID no drive has; None for any
+/// other name.
+fn volume_guid_drive(name: &str) -> Option<Option<u8>> {
+    let guid = name.strip_prefix("\\\\?\\")?;
+    if !(guid.len() > 9 && guid.get(..7)?.eq_ignore_ascii_case("Volume{") && guid.ends_with("}\\"))
+    {
+        return None;
+    }
+    let mask = logical_drives_mask();
+    Some((b'A'..=b'Z').find(|&l| {
+        mask & 1u32
+            .checked_shl(u32::from(l.saturating_sub(b'A')))
+            .unwrap_or(0)
+            != 0
+            && volume_guid_name(l).eq_ignore_ascii_case(name)
+    }))
+}
+
+/// The "\\?\Volume{GUID}\" name of drive `letter`.
+fn volume_guid_name(letter: u8) -> String {
+    format!(
         "\\\\?\\Volume{{6a1c3f40-9b1e-11ef-8000-0000000000{:02x}}}\\",
         letter
-    ))
+    )
 }
 
 /// GetLogicalDrives without a Context: C: and the CD-ROM's letter (file::cdrom).
@@ -546,6 +570,11 @@ fn volume_root_error(root: Option<&str>) -> Option<u32> {
     const ERROR_INVALID_NAME: u32 = 123;
     const ERROR_DIR_NOT_ROOT: u32 = 144;
     let name = root.unwrap_or("\\");
+    // A volume GUID name with its one trailing backslash passes Wine's root check and opens
+    // when the volume exists (NtOpenFile of \??\Volume{...}: ERROR_FILE_NOT_FOUND otherwise).
+    if let Some(letter) = volume_guid_drive(name) {
+        return letter.is_none().then_some(2); // ERROR_FILE_NOT_FOUND
+    }
     let full = full_path(strip_device_prefix(name));
     if let [d, b':', b'\\'] = full.as_bytes()
         && d.is_ascii_alphabetic()
@@ -584,6 +613,11 @@ pub fn GetVolumeInformationA(
         set_last_error(err);
         return false;
     }
+    // A volume GUID name is its drive's root (the CD-ROM's is CDFS).
+    let root = match root.as_deref().and_then(volume_guid_drive) {
+        Some(Some(letter)) => Some(format!("{}:\\", char::from(letter))),
+        _ => root,
+    };
     let (label, serial, max_len, flags, fs) = match super::file::cdrom() {
         Some(cd) if is_cdrom(root) => (cd.label.as_str(), 0x1996_1108, 110, 0x8_0004, "CDFS"),
         _ => ("", 0x1234_5678, 255, 0x0000_00ff, "NTFS"),

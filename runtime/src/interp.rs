@@ -746,6 +746,8 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_divide;
+#[cfg(test)]
 mod tests_real;
 #[cfg(test)]
 mod tests_retro;

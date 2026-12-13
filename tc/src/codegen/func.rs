@@ -1498,6 +1498,49 @@ impl<'a> CodeGen<'a> {
         )
     }
 
+    /// Function mode's divide-error path (see math.rs codegen_divide): all of the function's
+    /// state to ctx, as for a translation gap, for the handler to see and change; then either
+    /// the division completes truncated (no handler: nothing changed), the code carries on
+    /// after the instruction with the state the handler left, or it leaves for where the
+    /// handler resumed. Lifted frame slots are written through (frame.rs); a handler that
+    /// writes the faulting function's locals isn't covered.
+    pub(super) fn func_divide_error(
+        &self,
+        mode: &FnMode,
+        ip: u32,
+        next: u32,
+        trunc: &str,
+    ) -> String {
+        let (mut pre, mut back, mut fpu_back) = (String::new(), String::new(), String::new());
+        if let Some(d) = self.fpu_depth.get() {
+            pre.push_str(&Self::fpu_to_ctx(d));
+            pre.push(' ');
+            fpu_back = Self::fpu_from_ctx(d);
+        }
+        if mode.fpu.is_some() {
+            pre.push_str("ctx.cpu.fpu.cc = fcc; ");
+            back.push_str("fcc = ctx.cpu.fpu.cc; ");
+        }
+        let reload = if long_mode() {
+            "regs.reload64(&ctx.cpu64.regs);"
+        } else {
+            "regs.reload(&ctx.cpu.regs);"
+        };
+        let mmx = if mode.mmx {
+            " mmx.reload(&ctx.cpu.mmx);"
+        } else {
+            ""
+        };
+        format!(
+            "{pre}{} ctx.cpu.flags = flags.to_flags(); \
+             match ctx.divide_error({ip:#x}, {next:#x}, y == 0) {{ \
+             None => {{ {fpu_back} {trunc}(x, y) }} \
+             Some(to) if to == {next:#x} => {{ {reload}{mmx} flags = LFlags::from_flags(ctx.cpu.flags); {fpu_back} {back}break 'de }} \
+             Some(to) => {{ ctx.unwinding = true; return to; }} }}",
+            self.spill_full(mode)
+        )
+    }
+
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
@@ -1544,7 +1587,9 @@ impl<'a> CodeGen<'a> {
             ),
             None => {
                 log::warn!("function-mode jump to unknown block {t:08x}");
-                format!("{spill} return ctx.dispatch({t:#x});")
+                // The flags too: the code there may read them (SSHOCK.EXE's divide-error
+                // handler jumps to an instruction it writes, then branches on its own flags).
+                format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
             }
         }
     }
@@ -1616,8 +1661,11 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let text = self.buf.split_off(start);
-        self.buf
-            .push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
+        let text = localize(&text, mode.mmx, mode.fpu.is_some());
+        let text = super::math::expand_divide_errors(&text, |ip, next, trunc| {
+            self.func_divide_error(mode, ip, next, trunc)
+        });
+        self.buf.push_str(&text);
         let check = self.frame_store_check(&instr.iced);
         self.buf.push_str(&check);
     }

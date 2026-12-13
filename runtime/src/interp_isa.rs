@@ -286,6 +286,9 @@ pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
     if let Some(flow) = control_flow(ctx, i) {
         return flow;
     }
+    if let Some(flow) = divide(ctx, i) {
+        return flow;
+    }
     let any_xmm =
         (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm());
     if any_xmm
@@ -366,6 +369,81 @@ fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
     })
 }
 
+/// div and idiv (tc math.rs): a divide error goes to the program's handler
+/// (Context::divide_error), which resumes after the instruction or somewhere else; with none,
+/// an overflowing quotient is truncated as the translation has it.
+fn divide(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
+    let signed = match i.mnemonic() {
+        Mnemonic::Div => false,
+        Mnemonic::Idiv => true,
+        _ => return None,
+    };
+    let y = get(ctx, i, 0);
+    let r = &ctx.cpu.regs;
+    let (ax, dx_ax, edx_eax) = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
+    let size = size_of(i, 0);
+    // (quotient, remainder) zero-extended, or None for #DE.
+    let res = match (size, signed) {
+        (1, false) => div8(ax, y as u8).map(|(q, m)| (q as u32, m as u32)),
+        (2, false) => div16(dx_ax, y as u16).map(|(q, m)| (q as u32, m as u32)),
+        (_, false) => div32(edx_eax, y),
+        (1, true) => idiv8(ax as i16, y as i8).map(|(q, m)| (q as u8 as u32, m as u8 as u32)),
+        (2, true) => {
+            idiv16(dx_ax as i32, y as i16).map(|(q, m)| (q as u16 as u32, m as u16 as u32))
+        }
+        (_, true) => idiv32(edx_eax as i64, y as i32).map(|(q, m)| (q as u32, m as u32)),
+    };
+    let (q, m) = match res {
+        Some(v) => v,
+        None => {
+            let (ip, next) = (i.ip32(), i.next_ip32());
+            match ctx.divide_error(ip, next, y == 0) {
+                Some(to) if to == next => return Some(Flow::Next),
+                Some(to) => return Some(Flow::Jump(to)),
+                None => match (size, signed) {
+                    (1, false) => {
+                        let (q, m) = div8_truncated(ax, y as u8);
+                        (q as u32, m as u32)
+                    }
+                    (2, false) => {
+                        let (q, m) = div16_truncated(dx_ax, y as u16);
+                        (q as u32, m as u32)
+                    }
+                    (_, false) => div32_truncated(edx_eax, y),
+                    (1, true) => {
+                        let (q, m) = idiv8_truncated(ax as i16, y as i8);
+                        (q as u8 as u32, m as u8 as u32)
+                    }
+                    (2, true) => {
+                        let (q, m) = idiv16_truncated(dx_ax as i32, y as i16);
+                        (q as u16 as u32, m as u16 as u32)
+                    }
+                    (_, true) => {
+                        let (q, m) = idiv32_truncated(edx_eax as i64, y as i32);
+                        (q as u32, m as u32)
+                    }
+                },
+            }
+        }
+    };
+    let r = &mut ctx.cpu.regs;
+    match size {
+        1 => {
+            r.set_al(q as u8);
+            r.set_ah(m as u8);
+        }
+        2 => {
+            r.set_ax(q as u16);
+            r.set_dx(m as u16);
+        }
+        _ => {
+            r.eax = q;
+            r.edx = m;
+        }
+    }
+    Some(Flow::Next)
+}
+
 /// tc math.rs.
 fn math(ctx: &mut Context, i: &Instruction) -> bool {
     use Mnemonic::*;
@@ -416,30 +494,6 @@ fn math(ctx: &mut Context, i: &Instruction) -> bool {
                 }
             }
         }
-        Div => {
-            let y = get(ctx, i, 0);
-            if y == 0 {
-                unimplemented(ctx, i, "division by zero (the translation panics too)");
-            }
-            let r = &mut ctx.cpu.regs;
-            match size_of(i, 0) {
-                1 => {
-                    let (q, rem) = div(r.get_ax(), y as u16);
-                    r.set_al(q as u8);
-                    r.set_ah(rem as u8);
-                }
-                2 => {
-                    let (q, rem) = div(r.get_dx_ax(), y);
-                    r.set_ax(q as u16);
-                    r.set_dx(rem as u16);
-                }
-                _ => {
-                    let (q, rem) = div(r.get_edx_eax(), y as u64);
-                    r.eax = q as u32;
-                    r.edx = rem as u32;
-                }
-            }
-        }
         Imul if i.op_count() == 1 => {
             let y = get(ctx, i, 0);
             let eax = ctx.cpu.regs.eax;
@@ -471,36 +525,6 @@ fn math(ctx: &mut Context, i: &Instruction) -> bool {
                 _ => imul2_32(x, y, f),
             };
             set(ctx, i, 0, v);
-        }
-        Idiv => {
-            let y = get(ctx, i, 0);
-            let r = &mut ctx.cpu.regs;
-            match size_of(i, 0) {
-                1 => {
-                    let (x, y) = (r.get_ax() as i16, y as u8 as i8 as i16);
-                    if y == 0 || (x == i16::MIN && y == -1) {
-                        unimplemented(ctx, i, "division fault (the translation panics too)");
-                    }
-                    r.set_al((x / y) as i8 as u8);
-                    r.set_ah((x % y) as i8 as u8);
-                }
-                2 => {
-                    let (x, y) = (r.get_dx_ax() as i32, y as u16 as i16 as i32);
-                    if y == 0 || (x == i32::MIN && y == -1) {
-                        unimplemented(ctx, i, "division fault (the translation panics too)");
-                    }
-                    r.set_ax((x / y) as i16 as u16);
-                    r.set_dx((x % y) as i16 as u16);
-                }
-                _ => {
-                    let (x, y) = (r.get_edx_eax() as i64, y as i32 as i64);
-                    if y == 0 || (x == i64::MIN && y == -1) {
-                        unimplemented(ctx, i, "division fault (the translation panics too)");
-                    }
-                    r.eax = (x / y) as i32 as u32;
-                    r.edx = (x % y) as i32 as u32;
-                }
-            }
         }
         Neg | Dec | Inc => {
             let x = get(ctx, i, 0);

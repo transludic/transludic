@@ -760,12 +760,39 @@ pub fn int31(ctx: &mut Context) {
             ctx.memory.write::<u16>(n * 4, ofs);
             ctx.memory.write::<u16>(n * 4 + 2, seg);
         }
-        // Get processor exception handler: a default one.
-        0x0202 => {
-            ctx.cpu.regs.set_cx(SEL_CODE);
-            ctx.cpu.regs.edx = super::DEFAULT_HANDLER;
+        // Get (0202h) or set (0203h) processor exception handler bl: cx:edx (DPMI 0.9; BL
+        // 00h-1Fh, else error 8021h). Programs save the old handler to restore it: 0202h gives
+        // back what 0203h set, the host's default before. Only divide errors (00h) are raised
+        // (exc.rs, issue 1528): other handlers are kept, never called.
+        0x0202 | 0x0203 => {
+            let n = ctx.cpu.regs.get_bl() as usize;
+            let slot = state().exc_handlers.get(n).copied();
+            if let Some(slot) = slot
+                && ax == 0x0202
+            {
+                let (sel, ofs) = slot.unwrap_or((SEL_CODE, super::DEFAULT_EXCEPTION));
+                ctx.cpu.regs.set_cx(sel);
+                ctx.cpu.regs.edx = ofs;
+            } else if slot.is_some() {
+                let (sel, ofs) = (ctx.cpu.regs.get_cx(), ctx.cpu.regs.edx);
+                if n == 0 {
+                    log::info!(
+                        "dpmi: 0203h exception 00h (divide error) handler -> {sel:04x}:{ofs:08x}"
+                    );
+                } else {
+                    log::warn!(
+                        "dpmi: 0203h exception {n:02x}h handler -> {sel:04x}:{ofs:08x} stored, never called (only divide errors are raised; issue 1528)"
+                    );
+                }
+                // The default 0202h gave, set back: the host's again.
+                let handler = (ofs != super::DEFAULT_EXCEPTION).then_some((sel, ofs));
+                if let Some(h) = state().exc_handlers.get_mut(n) {
+                    *h = handler;
+                }
+            } else {
+                fail(ctx, 0x8021);
+            }
         }
-        0x0203 => {}
         // Get protected-mode interrupt vector bl -> cx:edx.
         0x0204 => {
             let n = ctx.cpu.regs.get_bl() as usize;
