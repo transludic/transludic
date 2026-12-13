@@ -205,3 +205,34 @@ fn open_semaphore_and_timer() {
         },
     );
 }
+
+/// sync.c test_mutex 320-323: a handle opened with GENERIC_READ | GENERIC_WRITE has no
+/// SYNCHRONIZE, so Windows fails the wait on it. Handles alias objects here, so the wait
+/// succeeds: the open names the "differs" site (never silent). GENERIC_ALL doesn't.
+#[test]
+fn open_with_less_access_is_logged() {
+    in_own_process(
+        concat!(module_path!(), "::open_with_less_access_is_logged"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let name = put_a(&mut ctx, 0x2000, "WineTestMutex");
+            let created = CreateMutexA(&mut ctx, Ptr::new(0), false, Ptr::new(name));
+            assert!(!created.is_null());
+            let hits = |kind: &str| {
+                crate::faked::snapshot()
+                    .into_iter()
+                    .filter(|(k, area, what, _)| {
+                        *k == kind && *area == "kernel32" && what.contains("per-handle access")
+                    })
+                    .count()
+            };
+            let h = OpenMutexA(&mut ctx, 0x1000_0000, false, Ptr::new(name)); // GENERIC_ALL
+            assert!(!h.is_null());
+            assert_eq!(hits("differs"), 0);
+            let h = OpenMutexA(&mut ctx, 0x8000_0000 | 0x4000_0000, false, Ptr::new(name));
+            assert!(!h.is_null());
+            assert_eq!(hits("differs"), 1);
+        },
+    );
+}
