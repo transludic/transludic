@@ -86,9 +86,14 @@ fn variant_ok(x: &iced_x86::Instruction) -> bool {
         return false;
     }
     let mut info = iced_x86::InstructionInfoFactory::new();
+    // A memory operand reads its segment register (ds, or ss/es by default; overrides are
+    // refused above): that's the same in every variant.
     info.info(x).used_registers().iter().all(|u| {
         let r = u.register();
-        r.is_gpr() && r.size() <= 4 && !(frame(r) && u.access() != iced_x86::OpAccess::Read)
+        (r.is_segment_register() && u.access() == iced_x86::OpAccess::Read)
+            || (r.is_gpr()
+                && r.size() <= 4
+                && !(frame(r) && u.access() != iced_x86::OpAccess::Read))
     })
 }
 

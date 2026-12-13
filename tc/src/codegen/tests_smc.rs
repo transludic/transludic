@@ -296,3 +296,18 @@ fn real_mode_patched_immediate() {
     );
     assert!(text.contains("and(ctx.cpu.regs.get_al(), 0xfu8"), "{text}");
 }
+
+/// A variant with a memory operand is translated: System Shock's mappers swap the source
+/// register of their texel stores (`mov [ebx+disp], dl` -> `cl`; issue 1591), and the
+/// memory operand's implicit ds isn't a reason to interpret it.
+#[test]
+fn memory_operand_variant_is_translated() {
+    let s = state(
+        &[0xc6, 0x05, 0x21, 0x18, 0x00, 0x00, 0x8b, 0xc3], // mov byte [1821h], 8Bh
+        &[(0x1820, &[0x88, 0x93, 0xef, 0xbe, 0xad, 0xde, 0xc3])], // mov [ebx-21524111h], dl; ret
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let text = block_text(&s, 0x1820);
+    assert!(text.contains("} else if "), "{text}");
+    assert!(text.contains("ctx.cpu.regs.get_cl()"), "{text}");
+}
