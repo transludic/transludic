@@ -113,6 +113,8 @@ mod tests_cow;
 #[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
+mod tests_critsec_debug;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_dots;
