@@ -1092,8 +1092,8 @@ pub fn GetCharWidthW(ctx: &mut Context, hdc: HDC, iFirst: u32, iLast: u32, lpBuf
     GetCharWidth32W(ctx, hdc, iFirst, iLast, lpBuffer)
 }
 
-// Wine: dlls/gdi32/text.c GetCharWidth32A (the bytes first..last through the ANSI code page,
-// get_chars_by_range)
+// Wine: dlls/gdi32/text.c GetCharWidth32A (the bytes first..last through the DC font's code
+// page, get_chars_by_range)
 #[win32_derive::dllexport]
 pub fn GetCharWidth32A(
     ctx: &mut Context,
@@ -1102,12 +1102,9 @@ pub fn GetCharWidth32A(
     iLast: u32,
     lpBuffer: u32,
 ) -> bool {
-    if iLast < iFirst || iLast > 0xff {
+    let Some(chars) = chars_by_range(hdc, iFirst, iLast) else {
         return false;
-    }
-    let chars: Vec<u32> = (iFirst..=iLast)
-        .map(|b| crate::kernel32::cp1252_to_unicode(b as u8) as u32)
-        .collect();
+    };
     char_widths(ctx, hdc, &chars, lpBuffer)
 }
 
@@ -1375,8 +1372,8 @@ pub fn GetGlyphOutlineW(
     ret
 }
 
-// Wine: dlls/gdi32/text.c GetGlyphOutlineA (a character, not an index, through the ANSI code
-// page; 1252 has no lead bytes)
+// Wine: dlls/gdi32/text.c GetGlyphOutlineA (a character, not an index, through the DC font's
+// code page, GdiGetCodePage)
 #[win32_derive::dllexport]
 pub fn GetGlyphOutlineA(
     ctx: &mut Context,
@@ -1394,7 +1391,15 @@ pub fn GetGlyphOutlineA(
     let ch = if fuFormat & GGO_GLYPH_INDEX != 0 {
         uChar
     } else {
-        crate::kernel32::cp1252_to_unicode(uChar as u8) as u32
+        // A lead byte in bits 8-15 makes a two-byte character; else the low byte alone.
+        let cp = dc_code_page(hdc);
+        let bytes = if crate::kernel32::is_lead_byte(cp, (uChar >> 8) as u8) {
+            vec![(uChar >> 8) as u8, uChar as u8]
+        } else {
+            vec![uChar as u8]
+        };
+        let w = crate::kernel32::mb_to_unicode(cp, 0, &bytes);
+        u32::from(w.first().copied().unwrap_or(0))
     };
     GetGlyphOutlineW(ctx, hdc, ch, fuFormat, lpgm, cjBuffer, pvBuffer, lpmat2)
 }
@@ -1454,15 +1459,34 @@ fn char_range(first: u32, last: u32) -> Option<Vec<u32>> {
     (last >= first).then(|| (first..=last.min(first.saturating_add(0xffff))).collect())
 }
 
-/// The A functions' ranges: bytes, through the ANSI code page. Wine: dlls/gdi32/text.c
-/// get_chars_by_range (an empty range or a last past 0xff: FALSE).
-fn ansi_range(first: u32, last: u32) -> Option<Vec<u32>> {
-    if last < first || last > 0xff {
+/// The A functions' ranges: first..=last as bytes (a double-byte code page's characters above
+/// 0xff as a lead and a trail byte, all in one lead byte's row; a single-byte one's up to 0xff),
+/// converted through the DC font's code page.
+// Wine: dlls/gdi32/text.c get_chars_by_range (a lone lead byte is 0x1f there: its FIXME)
+fn chars_by_range(hdc: HDC, first: u32, last: u32) -> Option<Vec<u32>> {
+    if last < first {
         return None;
     }
+    let cp = dc_code_page(hdc);
+    let dbcs = matches!(cp, 932 | 936 | 949 | 950 | 1361);
+    if dbcs && (last > 0xffff || (first ^ last) > 0xff) || !dbcs && last > 0xff {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for c in first..=last {
+        if dbcs && c > 0xff {
+            bytes.push((c >> 8) as u8);
+        }
+        if dbcs && c <= 0xff && crate::kernel32::is_lead_byte(cp, c as u8) {
+            bytes.push(0x1f);
+        } else {
+            bytes.push(c as u8);
+        }
+    }
     Some(
-        (first..=last)
-            .map(|b| crate::kernel32::cp1252_to_unicode(b as u8) as u32)
+        crate::kernel32::mb_to_unicode(cp, 0, &bytes)
+            .into_iter()
+            .map(u32::from)
             .collect(),
     )
 }
@@ -1489,7 +1513,7 @@ pub fn GetCharABCWidthsW(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, l
 // Wine: dlls/gdi32/text.c GetCharABCWidthsA
 #[win32_derive::dllexport]
 pub fn GetCharABCWidthsA(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, lpABC: u32) -> bool {
-    let chars = ansi_range(wFirst, wLast);
+    let chars = chars_by_range(hdc, wFirst, wLast);
     get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, false)
 }
 
@@ -1515,7 +1539,7 @@ pub fn GetCharABCWidthsFloatA(
     iLast: u32,
     lpABC: u32,
 ) -> bool {
-    let chars = ansi_range(iFirst, iLast);
+    let chars = chars_by_range(hdc, iFirst, iLast);
     get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, true)
 }
 
@@ -1609,7 +1633,7 @@ pub fn GetCharWidthFloatA(
     iLast: u32,
     pxBuffer: u32,
 ) -> bool {
-    char_widths_float(ctx, hdc, ansi_range(iFirst, iLast), pxBuffer)
+    char_widths_float(ctx, hdc, chars_by_range(hdc, iFirst, iLast), pxBuffer)
 }
 
 /// Wine: dlls/win32u/font.c NtGdiGetFontData, freetype.c freetype_get_font_data: the table's
@@ -1705,8 +1729,7 @@ pub fn GetKerningPairsW(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u3
 }
 
 // Wine: dlls/gdi32/text.c GetKerningPairsA: the pairs whose characters both have a byte in the
-// ANSI code page (not its default character, '?'), as bytes. WideCharToMultiByte's best-fit
-// mappings aren't made here: such a pair is left out.
+// DC font's code page (kerning_pairs_a), as bytes.
 #[win32_derive::dllexport]
 pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u32) -> u32 {
     if nPairs == 0 && lpKernPair != 0 {
@@ -1723,13 +1746,21 @@ pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u3
     write_kerning_pairs(ctx, &ansi, nPairs, lpKernPair)
 }
 
-/// GetKerningPairsA's pairs: those whose characters both have a byte in code page `cp` (not its
-/// default character, '?'), as bytes.
-pub(super) fn kerning_pairs_a(_cp: u32, pairs: &[(u16, u16, i32)]) -> Vec<(u16, u16, i32)> {
-    let byte = |c: u16| font::ansi_byte(c as u32).filter(|&b| b != b'?' as u32);
+/// GetKerningPairsA's pairs: those whose characters both convert to one byte in code page `cp`
+/// that isn't its default character ('?'; CP_SYMBOL has none, and fails a character without a
+/// byte), as bytes.
+// Wine: dlls/gdi32/text.c GetKerningPairsA (WideCharToMultiByte into a 1-byte buffer,
+// GetCPInfo's DefaultChar[0])
+pub(super) fn kerning_pairs_a(cp: u32, pairs: &[(u16, u16, i32)]) -> Vec<(u16, u16, i32)> {
+    const CP_SYMBOL: u32 = 42;
+    let default = if cp == CP_SYMBOL { 0 } else { b'?' };
+    let byte = |c: u16| match crate::kernel32::unicode_char_to_mb(cp, c)?.as_slice() {
+        &[b] if b != default => Some(u16::from(b)),
+        _ => None,
+    };
     pairs
         .iter()
-        .filter_map(|&(a, b, k)| Some((byte(a)? as u16, byte(b)? as u16, k)))
+        .filter_map(|&(a, b, k)| Some((byte(a)?, byte(b)?, k)))
         .collect()
 }
 

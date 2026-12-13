@@ -761,6 +761,16 @@ pub(crate) fn unicode_to_mb(code_page: u32, src: &[u16]) -> Vec<u8> {
     }
 }
 
+/// WideCharToMultiByte of one character into `code_page` (resolved), without flags or a default
+/// character: its bytes; None for a CP_SYMBOL character without a byte (the call fails there).
+// Wine: dlls/kernelbase/locale.c WideCharToMultiByte (wcstombs_cpsymbol and the others)
+pub(crate) fn unicode_char_to_mb(code_page: u32, u: u16) -> Option<Vec<u8>> {
+    if code_page == CP_SYMBOL {
+        return symbol_byte(u).map(|b| vec![b]);
+    }
+    Some(unicode_to_mb(code_page, &[u]))
+}
+
 /// Whether `b` is a lead byte of double-byte `code_page` (resolved; IsDBCSLeadByteEx).
 pub(crate) fn is_lead_byte(code_page: u32, b: u8) -> bool {
     super::dbcs::lead_byte_ranges(code_page)
