@@ -118,9 +118,18 @@ pub fn reg_set(ctx: &mut Context, r: Register, v: u32) {
 // ---- Operands.
 
 /// The linear address of the memory operand: fs has the thread block's base; a flat DOS
-/// program's es, fs and gs selectors may have bases (runtime::dos, 0 without the seg-bases
-/// feature); ds, ss and cs are flat (tc gen_addr_offset).
+/// program's ds, es, fs and gs selectors may have bases (runtime::dos, 0 without the seg-bases
+/// feature); ss and cs are flat. ds counts because interpreted code is what loads other
+/// selectors into it: AIL/32's A32*.DLL drivers wait for retrace with ds = 0040h and read the
+/// CRTC port from [63h] (BIOS data area 0040:0063, RBIL MEM 0040h:0063h); tc adds ds's base in
+/// functions that move into ds (gen_addr_offset).
 pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
+    if ctx.cpu.real_mode {
+        // Real mode (interp/real.rs): the segment register times 16 plus the offset, which
+        // wraps at 64K with 16-bit addressing (Intel SDM vol. 1 3.3.6, 3.7.5).
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        return crate::segofs::segofs(seg, 0).wrapping_add(ea_offset(ctx, i));
+    }
     let mut a = i.memory_displacement32();
     if i.memory_base() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_base()));
@@ -133,6 +142,7 @@ pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
         Register::FS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.fs)),
         Register::ES => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.es)),
         Register::GS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.gs)),
+        Register::DS => a.wrapping_add(crate::dos::seg_base_of(ctx.cpu.regs.ds)),
         _ => a,
     }
 }
@@ -204,7 +214,7 @@ fn get_int(ctx: &Context, i: &Instruction, n: u32) -> i64 {
 
 // ---- Conditions.
 
-fn cond(ctx: &Context, cc: ConditionCode) -> bool {
+pub(super) fn cond(ctx: &Context, cc: ConditionCode) -> bool {
     let f = &ctx.cpu.flags;
     let c = |x: Flags| f.contains(x);
     use ConditionCode::*;
@@ -321,6 +331,14 @@ fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
             if i.op_count() == 1 {
                 ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(i.immediate16() as u32);
             }
+            Flow::Ret(t)
+        }
+        // A protected-mode interrupt handler's return (an interpreted AIL/32 driver's IRQ
+        // handler): eip, then cs and eflags, which the caller restores, as translated iretd
+        // does (tc codegen func.rs).
+        Iretd => {
+            let t = ctx.pop32();
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
             Flow::Ret(t)
         }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
@@ -669,6 +687,29 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
         // pushaw/popaw (an operand-size prefix): 16-bit registers, on esp.
         Pusha => ctx.pushaw(),
         Popa => ctx.popaw(),
+        // les/lds/lfs/lgs/lss r, m16:32 (m16:16 under 66): the offset, then the selector (Intel
+        // SDM vol. 2 LDS/LES/LFS/LGS/LSS). AIL/32's A32SBDG.DLL takes far pointers with les.
+        Les | Lds | Lfs | Lgs | Lss => {
+            let a = ea(ctx, i);
+            let wide = size_of(i, 0) == 4;
+            let off = if wide {
+                ctx.memory.read::<u32>(a)
+            } else {
+                ctx.memory.read::<u16>(a) as u32
+            };
+            let sel = ctx
+                .memory
+                .read::<u16>(a.wrapping_add(if wide { 4 } else { 2 }));
+            let seg = match m {
+                Les => Register::ES,
+                Lds => Register::DS,
+                Lfs => Register::FS,
+                Lgs => Register::GS,
+                _ => Register::SS,
+            };
+            set(ctx, i, 0, off);
+            reg_set(ctx, seg, sel as u32);
+        }
         // smsw: CR0 as Windows user mode sees it (tc misc.rs); a 16-bit destination gets 0x0033.
         Smsw => {
             let v = if size_of(i, 0) == 2 {
@@ -901,13 +942,28 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
         Cld => ctx.cpu.flags.set(Flags::DF, false),
         Cli => ctx.cli(),
         Sti => ctx.sti(),
-        // Windows 95's virtualized ports (runtime::port_in); writes are ignored.
+        // A flat DOS program (runtime::dos hooks installed): the dos crate's ports and
+        // interrupts, as translated code reaches them. Otherwise Windows 95's virtualized ports
+        // (runtime::port_in), writes ignored.
         In => {
             let port = get(ctx, i, 1) as u16;
-            let v = crate::port_in(port);
+            let v = if crate::dos::installed() {
+                crate::dos::port_in(ctx, port, size_of(i, 0) as usize * 8)
+            } else {
+                crate::port_in(port)
+            };
             set(ctx, i, 0, v);
         }
-        Out => {}
+        Out => {
+            if crate::dos::installed() {
+                let port = get(ctx, i, 0) as u16;
+                let v = get(ctx, i, 1);
+                crate::dos::port_out(ctx, port, size_of(i, 1) as usize * 8, v);
+            }
+        }
+        Int if crate::dos::installed() => {
+            crate::dos::int(ctx, i.immediate8(), i.next_ip32());
+        }
         Xlatb => {
             let s = reg_get(ctx, i.memory_segment()) as u16;
             ctx.xlat(s);
@@ -927,7 +983,14 @@ fn ea_offset(ctx: &Context, i: &Instruction) -> u32 {
     if i.memory_index() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_index()).wrapping_mul(i.memory_index_scale()));
     }
-    a
+    if addr16(i) { a & 0xffff } else { a }
+}
+
+/// Whether the memory operand uses 16-bit addressing (real-mode code without an address-size
+/// prefix: [bx+si+disp16] and the like), whose offset wraps at 64K.
+fn addr16(i: &Instruction) -> bool {
+    let wide = |r: Register| r != Register::None && r.size() == 4;
+    !wide(i.memory_base()) && !wide(i.memory_index()) && i.memory_displ_size() <= 2
 }
 
 /// cmp (`sub`) or test (`and`) for their flags.

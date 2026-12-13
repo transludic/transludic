@@ -37,8 +37,8 @@ pub use hooks::{
 /// reports, set by the platform layer.
 pub mod interp_api {
     pub use crate::interp::{
-        EntryHookFn, ReportFn, add_code_range, interp_enabled, set_enabled, set_entry_hook,
-        set_force, set_force_suspended, set_heap_code, set_log, set_report,
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
+        set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
     };
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};

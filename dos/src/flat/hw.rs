@@ -889,6 +889,13 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     }
     let v = value as u8;
     crate::services::note_port(port, true);
+    if stats::on() {
+        match port {
+            0x22c | 0x24c => stats::count(Stat::Dsp),
+            0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => stats::count(Stat::Opl),
+            _ => {}
+        }
+    }
     let mut st = state();
     match port {
         0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => st.sb.dma.out(port, v),

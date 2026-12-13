@@ -836,6 +836,11 @@ pub fn deliver_pending(ctx: &mut Context) {
         if !runtime::dos::interrupts_enabled() {
             break;
         }
+        // Interpreted real-mode code (DPMI 0300h-0302h) keeps its own IF in its flags (cli/sti
+        // run in the interpreter).
+        if dpmi::in_real_code() && ctx.cpu.real_mode && ctx.cpu.flags.bits() & 0x200 == 0 {
+            break;
+        }
         let next = {
             let mut st = state();
             if st.in_irq {
@@ -867,16 +872,35 @@ pub fn deliver_pending(ctx: &mut Context) {
         // The one difference between the layers: where the interrupt goes. A real-mode
         // program's handlers are in the IVT (crate::irq16); a flat program's are its
         // protected-mode vectors.
-        if ctx.cpu.real_mode {
+        // A flat program's real-mode code running in the interpreter (DPMI 0300h-0302h, a
+        // reflected IRQ) is interrupted the DPMI way: the protected-mode handler if the program
+        // installed one, otherwise its real-mode handler (DPMI 0.9, "Interrupts").
+        let in_rm_code = dpmi::in_real_code();
+        if ctx.cpu.real_mode && !in_rm_code {
             crate::irq16(ctx, vector);
+        } else if handler == DEFAULT_HANDLER {
+            dpmi::reflect_irq(ctx, vector);
         } else {
+            // Protected mode for the handler: segment registers that are selectors (the real-
+            // mode code's paragraphs come back after it).
+            let rm = (ctx.cpu.regs, ctx.cpu.real_mode);
+            if in_rm_code {
+                let r = &mut ctx.cpu.regs;
+                (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
+                // The real-mode stack's offset may fall inside ISR_STACK: start at its top (no
+                // handler is running: in_irq).
+                (r.ss, r.esp) = (SEL_ISR_STACK, ISR_STACK.1);
+                ctx.cpu.real_mode = false;
+            }
             match handler {
                 DEFAULT_TIMER => {
                     bios_tick(&mut ctx.memory);
                     user_tick(ctx, false);
                 }
-                DEFAULT_HANDLER => {}
                 h => call_handler(ctx, h, true),
+            }
+            if in_rm_code {
+                (ctx.cpu.regs, ctx.cpu.real_mode) = rm;
             }
         }
         let mut st = state();

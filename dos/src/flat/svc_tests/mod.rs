@@ -21,6 +21,7 @@ use super::{SEL_DATA, State, state};
 mod bios;
 mod biossel;
 mod dpmi;
+mod dpmi_realcode;
 mod exc;
 mod int21;
 mod isrstack;

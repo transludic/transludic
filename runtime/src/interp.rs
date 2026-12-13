@@ -40,7 +40,9 @@ use crate::{Context, FuncFn};
 
 #[path = "interp_isa.rs"]
 mod isa;
+mod real;
 use isa::Flow;
+pub use real::{RealHost, run_real};
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
 
@@ -745,5 +747,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
 mod tests;
 #[cfg(test)]
 mod tests_divide;
+#[cfg(test)]
+mod tests_real;
 #[cfg(test)]
 mod tests_retro;
