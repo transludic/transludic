@@ -14,20 +14,20 @@ pub(super) fn from_origin(
     ox: usize,
     oy: usize,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; row.saturating_mul(height)];
+    let mut out = Vec::with_capacity(row.saturating_mul(height));
     let skip = ox.saturating_mul(bpp).min(row);
-    let keep = row - skip; // (skip <= row)
-    for (y, dst) in out.chunks_mut(row.max(1)).enumerate() {
-        let Some(src_y) = y.checked_add(oy).filter(|&v| v < height) else {
-            break;
-        };
-        let start = src_y.saturating_mul(row).saturating_add(skip);
-        if let (Some(src), Some(d)) = (
-            pixels.get(start..start.saturating_add(keep)),
-            dst.get_mut(..keep),
-        ) {
-            d.copy_from_slice(src);
-        }
+    let keep = row.saturating_sub(skip);
+    for y in 0..height {
+        let line = y
+            .checked_add(oy)
+            .filter(|&v| v < height)
+            .map(|v| v.saturating_mul(row).saturating_add(skip))
+            .and_then(|start| pixels.get(start..start.saturating_add(keep)));
+        let n = line.map_or(0, |l| {
+            out.extend_from_slice(l);
+            l.len()
+        });
+        out.extend(std::iter::repeat_n(0u8, row.saturating_sub(n)));
     }
     out
 }
