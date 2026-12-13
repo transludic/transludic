@@ -1339,7 +1339,7 @@ pub(crate) fn char_wparam_a_to_w(message: u32, wp: WPARAM) -> WPARAM {
 
 /// A character message's Unicode wParam in the ANSI code page, '?' for a character 1252 lacks
 /// (Wine: map_wparam_WtoA, WideCharToMultiByte's default character).
-fn char_wparam_w_to_a(message: u32, wp: WPARAM) -> WPARAM {
+pub(crate) fn char_wparam_w_to_a(message: u32, wp: WPARAM) -> WPARAM {
     let a = |w: u32| u32::from(crate::kernel32::unicode_to_cp1252(w as u16).unwrap_or(b'?'));
     if CHAR_MESSAGES.contains(&message) {
         let hi = wp >> 16;

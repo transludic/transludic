@@ -78,28 +78,27 @@ fn broadcast(
     if flags & BSF_IGNORECURRENTTASK != 0 {
         return 1;
     }
+    // Wine: dlls/user32/message.c BroadcastSystemMessageExA: a character is mapped to Unicode
+    // (map_wparam_AtoW) and the broadcast is the W one; each send reaches an ANSI procedure
+    // mapped back (call_wndproc, issue 1634), and a post is queued in Unicode.
+    let wp = if wide {
+        wp
+    } else {
+        super::message::char_wparam_a_to_w(msg, wp)
+    };
     for hwnd in super::extra::top_level_windows() {
         if !super::wnd::is_window(hwnd) {
             continue;
         }
         if flags & BSF_QUERY != 0 {
-            let r = super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, wp, lp));
+            let r = super::wnd::send_kind(true, || super::send_message(ctx, hwnd, msg, wp, lp));
             if r == BROADCAST_QUERY_DENY {
                 return 0;
             }
         } else if flags & BSF_POSTMESSAGE != 0 {
-            // Wine: BroadcastSystemMessageExA maps a character to Unicode (map_wparam_AtoW)
-            // before the W broadcast; the queue holds Unicode. The sends above stay in the
-            // caller's kind instead, so an ANSI procedure gets its ANSI character (call_wndproc
-            // doesn't map W->A yet: issue 1634).
-            let wp = if wide {
-                wp
-            } else {
-                super::message::char_wparam_a_to_w(msg, wp)
-            };
             super::post_message(HWND::from_raw(hwnd), msg, wp, lp);
         } else {
-            super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, wp, lp));
+            super::wnd::send_kind(true, || super::send_message(ctx, hwnd, msg, wp, lp));
         }
     }
     1

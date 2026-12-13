@@ -392,6 +392,20 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
         return 0;
     };
     let f: Cont = f;
+    // A character message of the other kind than the window's procedure is mapped to the
+    // procedure's: a W message (SendMessageW, DispatchMessageW) to an ANSI procedure through the
+    // ANSI code page, an A one to a Unicode procedure from it (Wine: dlls/user32/winproc.c
+    // WINPROC_CallProcWtoA / WINPROC_CallProcAtoW: map_wparam_WtoA / map_wparam_AtoW; issue
+    // 1634). Only for the window's own procedure: a CallWindowProc of another isn't marked.
+    let proc_unicode = with_window(HWND::from_raw(hwnd), |x| {
+        (x.wndproc == wndproc).then_some(x.unicode)
+    })
+    .flatten();
+    let w = match (kind, proc_unicode) {
+        (Some(true), Some(false)) => super::message::char_wparam_w_to_a(msg, w),
+        (Some(false), Some(true)) => super::message::char_wparam_a_to_w(msg, w),
+        _ => w,
+    };
     super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
 }
 
