@@ -35,6 +35,8 @@ mod retrace;
 mod retro;
 mod sb_music;
 mod stubs;
+mod touch_handler;
+mod touch_mouse;
 
 /// The payload of `super::exit` in tests: the exit code.
 #[derive(Debug)]
