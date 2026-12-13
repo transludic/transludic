@@ -88,41 +88,45 @@ fn create_process_w_of_a_missing_program() {
 /// RT_MENU (4), each with resource id 1 in US English, both "MENU".
 const SECTION: u32 = 0x4000;
 
-fn resource_section() -> Vec<u8> {
-    let mut s = vec![0u8; 0xa4];
-    let dir = |s: &mut Vec<u8>, at: usize, named: u16, ids: u16| {
-        s[at + 12..at + 14].copy_from_slice(&named.to_le_bytes());
-        s[at + 14..at + 16].copy_from_slice(&ids.to_le_bytes());
-    };
-    let entry = |s: &mut Vec<u8>, at: usize, name: u32, off: u32| {
-        s[at..at + 4].copy_from_slice(&name.to_le_bytes());
-        s[at + 4..at + 8].copy_from_slice(&off.to_le_bytes());
+/// Writes the section into guest memory and returns its length.
+fn resource_section(ctx: &mut runtime::Context) -> u32 {
+    let s = SECTION;
+    let w32 = |ctx: &mut runtime::Context, at: u32, v: u32| ctx.memory.write::<u32>(s + at, v);
+    let dir = |ctx: &mut runtime::Context, at: u32, named: u16, ids: u16| {
+        ctx.memory.write::<u16>(s + at + 12, named);
+        ctx.memory.write::<u16>(s + at + 14, ids);
     };
     const SUB: u32 = 0x8000_0000;
     // Root: the named type first, then the ids.
-    dir(&mut s, 0x00, 1, 1);
-    entry(&mut s, 0x10, SUB | 0x90, SUB | 0x20);
-    entry(&mut s, 0x18, 4, SUB | 0x38);
+    dir(ctx, 0x00, 1, 1);
+    w32(ctx, 0x10, SUB | 0x90);
+    w32(ctx, 0x14, SUB | 0x20);
+    w32(ctx, 0x18, 4);
+    w32(ctx, 0x1c, SUB | 0x38);
     // Names: id 1 of each type.
-    dir(&mut s, 0x20, 0, 1);
-    entry(&mut s, 0x30, 1, SUB | 0x50);
-    dir(&mut s, 0x38, 0, 1);
-    entry(&mut s, 0x48, 1, SUB | 0x68);
+    dir(ctx, 0x20, 0, 1);
+    w32(ctx, 0x30, 1);
+    w32(ctx, 0x34, SUB | 0x50);
+    dir(ctx, 0x38, 0, 1);
+    w32(ctx, 0x48, 1);
+    w32(ctx, 0x4c, SUB | 0x68);
     // Languages: 0x409, to the one data entry.
-    dir(&mut s, 0x50, 0, 1);
-    entry(&mut s, 0x60, 0x409, 0x80);
-    dir(&mut s, 0x68, 0, 1);
-    entry(&mut s, 0x78, 0x409, 0x80);
+    dir(ctx, 0x50, 0, 1);
+    w32(ctx, 0x60, 0x409);
+    w32(ctx, 0x64, 0x80);
+    dir(ctx, 0x68, 0, 1);
+    w32(ctx, 0x78, 0x409);
+    w32(ctx, 0x7c, 0x80);
     // The data entry: RVA and size.
-    s[0x80..0x84].copy_from_slice(&(SECTION + 0xa0).to_le_bytes());
-    s[0x84..0x88].copy_from_slice(&4u32.to_le_bytes());
+    w32(ctx, 0x80, SECTION + 0xa0);
+    w32(ctx, 0x84, 4);
     // The type's name, counted UTF-16.
-    s[0x90..0x92].copy_from_slice(&4u16.to_le_bytes());
+    ctx.memory.write::<u16>(s + 0x90, 4);
     for (i, u) in "WINE".encode_utf16().enumerate() {
-        s[0x92 + 2 * i..0x94 + 2 * i].copy_from_slice(&u.to_le_bytes());
+        ctx.memory.write::<u16>(s + 0x92 + 2 * i as u32, u);
     }
-    s[0xa0..0xa4].copy_from_slice(b"MENU");
-    s
+    put_a(ctx, s + 0xa0, b"MENU");
+    0xa4
 }
 
 /// FindResourceA (resource.c test_find_resource 467-484, there as FindResourceW): id 1 of
@@ -133,9 +137,8 @@ fn resource_section() -> Vec<u8> {
 fn find_resource_a() {
     in_own_process(concat!(module_path!(), "::find_resource_a"), || {
         let mut ctx = context_of(0x20000);
-        let section = resource_section();
-        put_a(&mut ctx, SECTION, &section);
-        init_state(0, SECTION..SECTION + section.len() as u32);
+        let len = resource_section(&mut ctx);
+        init_state(0, SECTION..SECTION + len);
         put_a(&mut ctx, 0x10100, b"WINE\0");
 
         for typ in [4, 0x10100] {
