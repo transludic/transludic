@@ -157,6 +157,8 @@ mod tests_sync_open;
 #[cfg(test)]
 mod tests_terminate;
 #[cfg(test)]
+mod tests_threadcp;
+#[cfg(test)]
 mod tests_tlj3;
 #[cfg(test)]
 mod tests_tlj4;
