@@ -4,6 +4,7 @@ mod child;
 mod comm;
 mod console;
 mod console_wine;
+mod cp1251;
 mod cp1252_bestfit;
 mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
@@ -117,6 +118,8 @@ mod tests_cow;
 #[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
+mod tests_critsec_debug;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_dots;
@@ -160,6 +163,8 @@ mod tests_sweep3;
 mod tests_sync_open;
 #[cfg(test)]
 mod tests_terminate;
+#[cfg(test)]
+mod tests_threadcp;
 #[cfg(test)]
 mod tests_tlj3;
 #[cfg(test)]

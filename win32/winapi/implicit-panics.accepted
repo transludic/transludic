@@ -2135,8 +2135,6 @@ kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontin
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1
 kernel32/state.rs::mappings::unwrap::MAPPINGS.lock().unwrap() 1
-kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4 1
-kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4*i 1
 kernel32/sync.rs::LeaveCriticalSection::arith::cs+CS_OWNER 2
 kernel32/sync.rs::LeaveCriticalSection::arith::cs+CS_RECURSION 2
 kernel32/sync.rs::cs_reacquire::arith::HELD.get()+n-1 1

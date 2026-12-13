@@ -1293,10 +1293,7 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
                 dd.bytes_per_pixel = bpp >> 3;
             }
         } else {
-            dd.device_lost = true;
-            dd.mode_changed = true;
-            // Wine: device_parent_activate(FALSE): exclusive_window = NULL.
-            EXCLUSIVE_WINDOW.with(|w| w.set(0));
+            // The device is lost below, after the mode is restored.
             dd.bytes_per_pixel = 4; // the registry mode's 32 bits, as RestoreDisplayMode
         }
         Some(dd.swapchain_mode)
@@ -1343,8 +1340,23 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
     } else {
         if crate::user32::set_mode(None) {
             fit_window_to_registry_mode(ctx, window);
+            // Wine: the restore's WM_DISPLAYCHANGE reaches device_process_message first
+            // (wined3d/device.c:5691-5694), whose device_parent_mode_changed resizes the window
+            // and then sets NOT_RESTORED (ddraw.c:5036-5040) before the program's handler runs:
+            // the surfaces read as lost there while TestCooperativeLevel is still DD_OK.
+            with_exclusive_owner(window, |dd| dd.mode_changed = true);
             crate::user32::broadcast_display_change(ctx);
         }
+        // Wine: wined3d_swapchain_activate(FALSE) restores the display modes first, then
+        // device_parent_activate(FALSE): device_state LOST (TestCooperativeLevel is
+        // DDERR_NOEXCLUSIVEMODE from here on, not during the restore's messages; ddraw7.c
+        // test_coop_level_mode_set exclusive_focus_loss_messages) and exclusive_window = NULL;
+        // then ShowWindow(SW_MINIMIZE).
+        with_exclusive_owner(window, |dd| {
+            dd.device_lost = true;
+            dd.mode_changed = true;
+        });
+        EXCLUSIVE_WINDOW.with(|w| w.set(0));
         let hwnd = crate::user32::HWND::from_raw(window);
         if crate::user32::IsWindowVisible(ctx, hwnd) {
             crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE

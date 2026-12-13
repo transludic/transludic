@@ -295,6 +295,71 @@ fn older_exclusive_objects_restore_clears_its_own_change() {
     );
 }
 
+/// ddraw7.c test_coop_level_mode_set exclusive_focus_loss_messages (3245-3259, test_proc 822):
+/// on the exclusive window's deactivation the display mode is restored (WM_WINDOWPOSCHANGING ..
+/// WM_DISPLAYCHANGE) while TestCooperativeLevel is still DD_OK; the device is lost only after
+/// that (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_activate: wined3d_restore_display_modes,
+/// then device_parent_activate(FALSE), then ShowWindow(SW_MINIMIZE)). The restore's
+/// WM_DISPLAYCHANGE reaches device_process_message first (wined3d/device.c:5691-5694), whose
+/// device_parent_mode_changed marks the surfaces NOT_RESTORED (ddraw.c:5036-5040) before the
+/// program's handler runs: there IsLost is already DDERR_SURFACELOST.
+#[test]
+fn deactivation_restores_the_mode_before_the_device_is_lost() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::deactivation_restores_the_mode_before_the_device_is_lost"
+        ),
+        || {
+            let (mut ctx, dd, w, _primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);
+            // A video-memory surface made after the mode change (its creation accounts for the
+            // change: Wine ddraw_surface_create -> ddraw_update_lost_surfaces) is not lost.
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<u32>(DESC, 108);
+            ctx.memory.write::<u32>(DESC + 4, 0x1 | 0x2 | 0x4); // CAPS | HEIGHT | WIDTH
+            ctx.memory.write::<u32>(DESC + 8, 16);
+            ctx.memory.write::<u32>(DESC + 12, 16);
+            ctx.memory.write::<u32>(DESC + 104, 0x40); // OFFSCREENPLAIN
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let surface = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, surface), DD::OK);
+            let states: Rc<RefCell<Vec<(u32, DD, DD)>>> = Rc::default();
+            let st = states.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
+                    if addr == HOOK {
+                        ctx.cpu.regs.esp -= 4;
+                        let coop = crate::ddraw::methods::test_cooperative_level(dd);
+                        let lost = IDirectDrawSurface::IsLost(ctx, surface);
+                        st.borrow_mut().push((a[1], coop, lost));
+                    }
+                    ctx.cpu.regs.eax = 0;
+                }))
+            });
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0); // WM_ACTIVATEAPP(FALSE)
+            let states = states.borrow();
+            let first = states.iter().find(|s| s.0 == 0x0046); // WM_WINDOWPOSCHANGING
+            assert_eq!(
+                first.map(|s| (s.1, s.2)),
+                Some((DD::OK, DD::OK)),
+                "{states:x?}"
+            );
+            let display = states.iter().find(|s| s.0 == 0x007e); // WM_DISPLAYCHANGE
+            assert_eq!(
+                display.map(|s| (s.1, s.2)),
+                Some((DD::OK, DD::ERR_SURFACELOST)),
+                "{states:x?}"
+            );
+            assert_eq!(
+                crate::ddraw::methods::test_cooperative_level(dd),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+        },
+    );
+}
+
 /// ddraw2.c test_lost_device 9393-9406 (ddraw4.c 10777-10786, ddraw7.c 10799-10808; todo_wine
 /// there, so Windows): leaving exclusive mode through IDirectDraw2 and later loses the primary
 /// and the video-memory surfaces (Flip of the primary: DDERR_SURFACELOST, not
