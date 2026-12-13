@@ -331,3 +331,73 @@ fn written_writecopy_page_reports_readwrite() {
         },
     );
 }
+
+/// An image (SEC_IMAGE) view's pages are copy-on-write: VirtualProtect turns PAGE_READWRITE into
+/// PAGE_WRITECOPY and PAGE_EXECUTE_READWRITE into PAGE_EXECUTE_WRITECOPY, which any view of it
+/// allows (Wine's kernel32 virtual test 4339-4360 with SEC_IMAGE: map_prot_no_write, the
+/// allocation PAGE_EXECUTE_WRITECOPY; dlls/ntdll/unix/virtual.c get_vprot_flags' image case).
+/// A plain mapping's FILE_MAP_COPY view still refuses PAGE_READWRITE
+/// (view_protection_limits_virtualprotect).
+#[test]
+fn image_view_takes_readwrite_as_writecopy() {
+    in_own_process(
+        concat!(module_path!(), "::image_view_takes_readwrite_as_writecopy"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x40_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
+            let root = std::env::temp_dir().join(format!("winapi-vq-img-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("temp dir");
+            let mut image = b"MZ".to_vec();
+            image.resize(0x2000, 0);
+            std::fs::write(root.join("img.dll"), &image).expect("image file");
+            std::env::set_current_dir(&root).expect("cd");
+            for (i, &b) in b"img.dll\0".iter().enumerate() {
+                ctx.memory.write::<u8>(0x2000 + i as u32, b);
+            }
+            // GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ, OPEN_EXISTING.
+            let h = CreateFileA(
+                &mut ctx,
+                crate::Ptr::new(0x2000),
+                0xa000_0000,
+                1,
+                crate::Ptr::new(0),
+                Ok(CreationDisposition::OPEN_EXISTING),
+                0,
+                0,
+            );
+            assert!(!h.is_null() && h != crate::HANDLE::invalid());
+            // PAGE_READONLY | SEC_IMAGE.
+            let m = CreateFileMappingA(&mut ctx, h, 0, 0x0100_0002, 0, 0, 0);
+            assert!(!m.is_null());
+            for access in [0x01, 0x04] {
+                // FILE_MAP_COPY, FILE_MAP_READ
+                let view = MapViewOfFile(&mut ctx, m, access, 0, 0, 0);
+                assert_ne!(view, 0);
+                let first = query(&mut ctx, view).0;
+                assert_eq!(
+                    protect(&mut ctx, view, 0x1000, 0x04),
+                    first,
+                    "view {access:#x}"
+                );
+                assert_eq!(
+                    query(&mut ctx, view).0,
+                    0x08,
+                    "PAGE_READWRITE -> PAGE_WRITECOPY"
+                );
+                assert_eq!(protect(&mut ctx, view, 0x1000, 0x40), 0x08);
+                assert_eq!(query(&mut ctx, view).0, 0x80, "-> PAGE_EXECUTE_WRITECOPY");
+                assert_eq!(protect(&mut ctx, view, 0x1000, 0x02), 0x80);
+                assert!(UnmapViewOfFile(&mut ctx, view));
+            }
+            assert!(CloseHandle(&mut ctx, m));
+            assert!(CloseHandle(&mut ctx, h));
+        },
+    );
+}
