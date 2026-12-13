@@ -332,6 +332,17 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Shift", action: { key: "ShiftLeft" }, at: ["tl", 1.95, 4.35], toggle: true },
     ],
   } } : {}),
+  // The Curse of Monkey Island demo (deusex-web comidemo): point and click, so touch stays a mouse
+  // (no stick, no look). A tap clicks (walk, use); a finger held still presses the left button, which
+  // opens the verb coin, and the drag to a verb and the lift pick it. The buttons add what a finger
+  // lacks: the right button (the inventory chest, again to close it) and Escape (skips the intro and
+  // a cutscene).
+  ...(HOSTED ? {} : { comi_prog: {
+    buttons: [
+      { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      { label: "Inventory", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+    ],
+  } }),
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
   // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
   // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the
