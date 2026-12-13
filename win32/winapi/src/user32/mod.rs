@@ -80,6 +80,8 @@ mod tests_class_sys_color;
 #[cfg(test)]
 mod tests_create_builtin_class;
 #[cfg(test)]
+mod tests_create_maximized;
+#[cfg(test)]
 mod tests_create_minmax;
 #[cfg(test)]
 mod tests_create_missing_class;

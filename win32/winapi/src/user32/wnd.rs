@@ -1089,6 +1089,7 @@ pub fn create_window_ex(
         0,
         (y as u32) << 16 | (x as u32 & 0xffff),
     );
+    maximize_created(ctx, hwnd, style);
     // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
     // WS_VISIBLE window, which exposes it), and a top-level one activated (its show is a
     // set_window_pos without SWP_NOACTIVATE).
@@ -1099,6 +1100,50 @@ pub fn create_window_ex(
         }
     }
     Some(HWND::from_raw(hwnd))
+}
+
+/// Wine: dlls/win32u/window.c create_window ("Show the window, maximizing or minimizing if
+/// needed"): a window created WS_MAXIMIZE is moved to its maximized rect, window_min_maximize's
+/// (get_min_max_info's ptMaxPosition and ptMaxSize, WM_GETMINMAXINFO asked), with
+/// SWP_FRAMECHANGED | SWP_STATECHANGED, and SWP_NOACTIVATE unless it is a visible top-level
+/// window with no active window yet. It keeps WS_MAXIMIZE. (The HCBT_MINMAX hook isn't called,
+/// and a WS_MINIMIZE window isn't moved to an icon position: both faked.)
+fn maximize_created(ctx: &mut Context, hwnd: u32, style: u32) {
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    const WS_MAXIMIZE: u32 = 0x0100_0000;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_FRAMECHANGED: u32 = 0x20;
+    const SWP_STATECHANGED: u32 = 0x8000;
+    if style & (WS_MINIMIZE | WS_MAXIMIZE) == 0 || !is_window(hwnd) {
+        return;
+    }
+    crate::faked::faked!(
+        "user32",
+        "CreateWindowEx(WS_MINIMIZE/WS_MAXIMIZE): no HCBT_MINMAX hook call; a minimized one keeps its rect"
+    );
+    if style & WS_MINIMIZE != 0 {
+        return;
+    }
+    let [.., max_w, max_h, max_x, max_y, _, _, _, _] = min_max_info(ctx, hwnd);
+    let mut flags = SWP_FRAMECHANGED | SWP_STATECHANGED;
+    if style & WS_VISIBLE == 0
+        || style & WS_CHILD != 0
+        || super::activate::active_window(ctx.thread_id) != 0
+    {
+        flags |= SWP_NOACTIVATE;
+    }
+    // (Its messages: WM_WINDOWPOSCHANGING, the move, WM_WINDOWPOSCHANGED.)
+    super::fullscreen::set_window_pos_messages(
+        ctx,
+        hwnd,
+        0,
+        [max_x, max_y, max_w, max_h],
+        flags,
+        false,
+    );
+    let _ = with_window(HWND::from_raw(hwnd), |w| {
+        w.style = (w.style & !WS_MINIMIZE) | WS_MAXIMIZE;
+    });
 }
 
 #[win32_derive::dllexport]

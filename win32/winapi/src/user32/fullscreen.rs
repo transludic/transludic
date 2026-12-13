@@ -68,6 +68,20 @@ pub fn set_window_pos_notified(
     cy: i32,
     flags: u32,
 ) -> bool {
+    set_window_pos_messages(ctx, hwnd, insert_after, [x, y, cx, cy], flags, true)
+}
+
+/// set_window_pos_notified's messages and move; `covering`: DirectDraw's fit of its exclusive
+/// window to the mode (covering_mode), else an ordinary SetWindowPos with its messages (e.g.
+/// CreateWindowEx's maximize, wnd.rs maximize_created).
+pub(crate) fn set_window_pos_messages(
+    ctx: &mut Context,
+    hwnd: u32,
+    insert_after: u32,
+    [x, y, cx, cy]: [i32; 4],
+    flags: u32,
+    covering: bool,
+) -> bool {
     let Some(old) = window_rect(hwnd) else {
         return false;
     };
@@ -100,7 +114,7 @@ pub fn set_window_pos_notified(
     } else {
         (ncx, ncy)
     };
-    COVERING_MODE.set(true);
+    COVERING_MODE.set(covering);
     super::SetWindowPos(ctx, HWND::from_raw(hwnd), after, px, py, pw, ph, nflags);
     COVERING_MODE.set(false);
     let now = window_rect(hwnd).unwrap_or(old);
