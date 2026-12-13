@@ -25,6 +25,7 @@ mod fls;
 mod format_msg;
 mod ftime;
 mod heap;
+mod image_file;
 mod legacy;
 mod lfile;
 mod load_module;
@@ -119,6 +120,8 @@ mod tests_format_sysmsg;
 mod tests_gsize;
 #[cfg(test)]
 mod tests_ini_mapping;
+#[cfg(test)]
+mod tests_load_file;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
