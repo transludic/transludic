@@ -997,8 +997,9 @@ pub fn mouse_events(ctx: &mut Context) {
         }
         let events = std::mem::take(&mut m.events) & mask;
         let call = (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, seg, ofs));
-        if call.is_some() {
+        if call.is_some() && buttons_mask {
             // The handler sees the buttons now; a release held back comes as the next event.
+            // (A motion-only handler isn't a button read: 0003h still has to see the press.)
             m.seen();
         }
         call

@@ -1,6 +1,7 @@
 //! A touch with a program that takes the mouse through its event handler (int 33h 000Ch, RBIL
 //! INT 33/AX=000Ch: a far procedure called with AX = the events, BX the buttons): staged motion
-//! (deusex-web issue 1667) never keeps a press from it.
+//! (deusex-web issue 1667) never keeps a press from it, and a motion-only handler doesn't use up
+//! a press that the program reads with 0003h.
 
 use std::cell::RefCell;
 
@@ -104,5 +105,25 @@ fn taps_held_behind_staged_motion_are_bounded() {
         c.cpu.regs.set_bx(0);
         int33(&mut c);
         assert!(c.cpu.regs.get_bx() >= 1, "the presses were counted");
+    });
+}
+
+/// A handler for motion only (mask 01h) with 0003h polling for the buttons: the handler's
+/// call doesn't count as reading the buttons, so a tap between two polls is still read down.
+#[test]
+fn a_motion_handler_doesnt_use_up_a_tap() {
+    run(|| {
+        let mut c = machine();
+        install(&mut c, 0x01);
+        mouse_to(&mut state(), 50, 150, true);
+        state().mouse.button(0, true);
+        state().mouse.button(0, false);
+        mouse_events(&mut c);
+        assert_eq!(calls().len(), 1, "the motion handler is called");
+        c.cpu.regs.set_ax(0x0003);
+        int33(&mut c);
+        assert_eq!(c.cpu.regs.get_bx(), 1, "0003h still reads the tap's press");
+        int33(&mut c);
+        assert_eq!(c.cpu.regs.get_bx(), 0, "then the release");
     });
 }
