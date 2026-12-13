@@ -1008,6 +1008,25 @@ const MB_USEGLYPHCHARS: u32 = 0x4;
 const WC_COMPOSITECHECK: u32 = 0x200;
 const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
 
+/// WideCharToMultiByte(CP_OEMCP, 0, ..., `default`) of one character: code page 437's byte (its
+/// best fit allowed), or `default` where 437 has none (the slow path's '?' check of
+/// is_valid_sbcs_mapping). For user32's CharToOemBuffW.
+pub(crate) fn unicode_to_oem(u: u16, default: u8) -> u8 {
+    let cp = Sbcs::Cp437;
+    let b = cp.table(u);
+    if b == b'?' && cp.to_unicode(b, false) != u {
+        default
+    } else {
+        b
+    }
+}
+
+/// MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED | MB_USEGLYPHCHARS, ...) of one byte. For
+/// user32's OemToCharBuffW.
+pub(crate) fn oem_to_unicode_glyphs(b: u8) -> u16 {
+    Sbcs::Cp437.to_unicode(b, true)
+}
+
 /// A single-byte code page's tables (Wine: the CPTABLEINFO of nls/c_<cp>.nls): CP_OEMCP is 437,
 /// CP_ACP Windows-1252; CP_SYMBOL has no table (Wine mbstowcs_cpsymbol / wcstombs_cpsymbol).
 /// Any other code page is converted as Windows-1252, logged.

@@ -51,11 +51,17 @@ thread_local! {
 /// The address of the running thread's TEB CurrentLocale (Windows: TEB 0xc4, TEB64 0x108), None
 /// without a TEB.
 fn current_locale_at(ctx: &Context) -> Option<u32> {
+    // 64-bit code's TEB64 is gs's (init_thread64), not fs's.
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let gs = ctx.cpu64.regs.gs_base as u32;
+        return (gs != 0).then(|| gs.wrapping_add(0x108));
+    }
     let fs = ctx.cpu.regs.fs_base;
     if fs == 0 {
         return None;
     }
-    Some(fs.wrapping_add(if ctx.cpu.long_mode() { 0x108 } else { 0xc4 }))
+    Some(fs.wrapping_add(0xc4))
 }
 
 /// The running thread's locale (GetThreadLocale). Wine: dlls/kernelbase/thread.c
@@ -343,6 +349,11 @@ impl kernel32::State {
         teb.Peb = peb_addr;
         teb.Tib._Self = teb_addr;
         teb.ClientId_UniqueThread = ctx.thread_id;
+        // Windows' kernel fills a new TEB's CurrentLocale with the default thread locale when it
+        // creates the thread (k32cp review: nonzero before any call), so CP_THREAD_ACP is right
+        // before any GetThreadLocale. Wine sets it lazily instead (dlls/kernelbase/thread.c
+        // GetThreadLocale: 0 becomes GetUserDefaultLCID()); Microsoft's behaviour wins.
+        teb.CurrentLocale = super::locale::LCID_DEFAULT;
         ctx.cpu.regs.fs_base = teb_addr;
         self.tebs.push(teb_addr);
 
@@ -377,6 +388,7 @@ impl kernel32::State {
         m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
         // TODO: a PEB64 (this is the 32-bit layout's address).
         m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
+        m.write::<u32>(teb + 0x108, super::locale::LCID_DEFAULT); // CurrentLocale
         ctx.cpu64.regs.gs_base = teb as u64;
         ctx.cpu64.regs.rsp = stack_hi as u64;
         ctx.cpu64.regs.rbp = 0;
