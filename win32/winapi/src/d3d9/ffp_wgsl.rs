@@ -14,7 +14,7 @@
 //! ffp.rs (same keys, same math), with the conventions of wgsl.rs (constants from the frame's
 //! storage buffer at the draw's bases, textures in group 1, no y flip).
 
-use super::ffp::{PsKey, Stage, VsKey, attr, ta, top};
+use super::ffp::{PsKey, VsKey, attr, ta, top};
 use super::wgsl;
 use std::fmt::Write;
 
@@ -62,6 +62,19 @@ pub mod ps {
     /// The samplers' array layers (wgsl::layer).
     pub const LAYERS: u32 = 28;
     pub const SIZE: u32 = 32;
+    /// The colour key's low and high bounds (PsKey::color_key; State::color_key), after the
+    /// block: only a keyed shader's block is longer (SIZE_KEYED), the others keep SIZE.
+    pub const COLORKEY: u32 = 32;
+    pub const SIZE_KEYED: u32 = 34;
+}
+
+/// The size of a key's pixel constant block (vec4s).
+pub fn ps_size(k: &PsKey) -> u32 {
+    if k.color_key {
+        ps::SIZE_KEYED
+    } else {
+        ps::SIZE
+    }
 }
 
 /// The vertex attributes a draw provides, by fixed-function location (ffp::attr): which are
@@ -476,26 +489,12 @@ fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 
     }
 }
 
-fn uses_texture(st: &Stage) -> bool {
-    let any = |args: [u8; 3]| args.iter().any(|&a| a & ta::SELECTMASK == ta::TEXTURE);
-    any(st.carg)
-        || any(st.aarg)
-        || matches!(
-            st.cop,
-            top::BLENDTEXTUREALPHA
-                | top::BLENDTEXTUREALPHAPM
-                | top::BUMPENVMAP
-                | top::BUMPENVMAPLUMINANCE
-        )
-        || matches!(st.aop, top::BLENDTEXTUREALPHA | top::BLENDTEXTUREALPHAPM)
-}
-
 /// The stages whose texture the fragment shader samples (bit per stage).
 pub fn samplers(k: &PsKey) -> u16 {
     let n = (k.count as usize).min(8);
     let mut m = 0;
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if uses_texture(st) {
+        if super::ffp::samples(k, i, st) {
             m |= 1 << i;
         }
     }
@@ -523,7 +522,7 @@ pub fn fragment(k: &PsKey) -> String {
     s.push_str(wgsl::PS_INPUTS);
     s.push_str("    var ret = d3d_c0;\n    var temp_reg = vec4f(0.0);\n    var arg0 = vec4f(0.0);\n    var arg1 = vec4f(0.0);\n    var arg2 = vec4f(0.0);\n");
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if !uses_texture(st) {
+        if !super::ffp::samples(k, i, st) {
             let _ = writeln!(s, "    var tex{i} = vec4f(1.0);");
             continue;
         }
@@ -564,6 +563,14 @@ pub fn fragment(k: &PsKey) -> String {
             );
         }
     }
+    if k.color_key && n > 0 {
+        // Wine: shader_glsl_generate_colour_key_test (low and high carry the half-step slop).
+        let (lo, hi) = (p(ps::COLORKEY), p(ps::COLORKEY + 1));
+        let _ = writeln!(
+            s,
+            "    if (all(tex0 >= {lo}) && all(tex0 < {hi})) {{ discard; }}"
+        );
+    }
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {
             break;
@@ -591,6 +598,7 @@ pub fn fragment(k: &PsKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::d3d9::ffp::Stage;
 
     fn save(name: &str, s: &str) {
         if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {

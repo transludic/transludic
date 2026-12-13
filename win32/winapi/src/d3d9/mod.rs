@@ -42,6 +42,8 @@ mod glbackend;
 pub(crate) mod glsl;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gltest;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod gltest_color_key;
 mod pipeline;
 #[allow(dead_code)]
 pub(crate) mod shader;
@@ -285,6 +287,11 @@ pub struct State {
     /// issued) their result.
     pub queries: HashMap<u32, (u64, Option<u32>)>,
     pub render_targets: [u32; 4],
+    /// Direct3D immediate mode's colour key for the next draws (d3dim sets it per draw:
+    /// D3DRENDERSTATE_COLORKEYENABLE with a stage-0 texture that has a source colour key): the
+    /// low and high RGBA bounds the stage-0 texel is discarded between (low <= texel < high;
+    /// Wine: wined3d_format_get_float_color_key). None: no colour keying (Direct3D 9 has none).
+    pub color_key: Option<[f32; 8]>,
     /// Render states by D3DRENDERSTATETYPE, texture stage states by stage and type, sampler
     /// states by sampler (`sampler_index`) and type: Wine's defaults from CreateDevice/Reset.
     pub render_states: Vec<u32>,
@@ -843,6 +850,7 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     // Wine: dlls/wined3d/device.c wined3d_device_reset ends a scene in progress.
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_reset
     st.in_scene = false;
+    st.color_key = None;
     let f = |v: f32| v.to_bits();
     let mut r = vec![0u32; 256];
     let set = |r: &mut Vec<u32>, k: usize, v: u32| r[k] = v;
@@ -8798,6 +8806,8 @@ mod edge_tests_query_lock;
 mod edge_tests_surface_copy;
 #[cfg(test)]
 mod edge_tests_unlock_autogen;
+#[cfg(test)]
+mod ffp_color_key_tests;
 #[cfg(test)]
 mod format_check_tests;
 #[cfg(test)]

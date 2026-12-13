@@ -280,6 +280,31 @@ pub fn DuplicateHandle(
         (ctx.thread_handle, true)
     } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
         (src, false) // the standard handles: no object, always open
+    } else if let Some(dup) = {
+        // An alias (OpenMutex & co. with less than all access): a new alias with the same
+        // access, one more reference to the object; DUPLICATE_CLOSE_SOURCE closes the source.
+        let mut k = lock();
+        let h = crate::HANDLE::from_raw(src);
+        k.objects
+            .alias_access(h)
+            .and_then(|access| k.objects.alias(h, access))
+    } {
+        kernel32::add_ref(dup);
+        if lpTargetHandle != 0
+            && !crate::guest::write_bytes(
+                &mut ctx.memory,
+                lpTargetHandle,
+                &dup.to_raw().to_le_bytes(),
+            )
+        {
+            kernel32::close(dup);
+            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+            return false;
+        }
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+            kernel32::close(crate::HANDLE::from_raw(src));
+        }
+        return true;
     } else {
         let mut k = lock();
         match k.objects.get_mut(crate::HANDLE::from_raw(src)) {
