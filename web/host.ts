@@ -1870,6 +1870,21 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CWD", "C:\\Curse_demo"],
     ],
   }] as [string, Program]]),
+  // Oddworld: Abe's Oddysee demo (deusex-web abedemo): C:\abeodd is public/abedemo's abeodd\ (the
+  // demo's files as unpacked), listed in abedemo-index.json. Never in a hosted build yet (its licence
+  // decision is pending). THESEUS_CLASS_WINDOWS: the engine subclasses its window (the catalog's run
+  // env for the alive engine, deusex-web issue 1605); without it the game exits at VGA_DisplaySet.
+  ...(HOSTED ? [] : [["abe_prog", {
+    title: "Oddworld: Abe's Oddysee (demo)",
+    files: tree("abedemo"),
+    // A 128 MB guest (build-wasm.sh; its guest top is 50 MB into the first level).
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\abeodd\\AbeDemo.exe"],
+      ["THESEUS_CWD", "C:\\abeodd"],
+      ["THESEUS_CLASS_WINDOWS", "1"],
+    ],
+  }] as [string, Program]]),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
