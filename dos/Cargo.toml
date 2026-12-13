@@ -11,3 +11,6 @@ host = { workspace = true }
 log = { workspace = true }
 runtime = { workspace = true, features = ["seg-bases"] }
 zerocopy = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

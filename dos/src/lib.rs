@@ -14,6 +14,7 @@
 
 mod dosapi;
 pub mod flat;
+pub mod guard;
 pub mod services;
 
 use std::{
@@ -172,6 +173,10 @@ pub(crate) fn with_bios(blocks: &[(u32, runtime::ContFn)]) -> &'static [(u32, ru
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(ctx.cpu.real_mode);
+    // A real-mode program reaches at most 1 MB + 64 KB: accesses past its memory log natively
+    // what traps on the web.
+    guard::install(&ctx.memory, REAL_MEMORY as u32 + 0x1_0000, ctx.blocks);
+    guard::set_regs(&ctx.cpu.regs);
     let exited = state().exited.clone();
     run_loop(ctx, exe.entry_point, true, |_ctx| {
         !exited.load(std::sync::atomic::Ordering::Relaxed)

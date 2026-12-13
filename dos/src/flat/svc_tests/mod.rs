@@ -19,6 +19,7 @@ use runtime::{CPU, Context, Flags, Memory};
 use super::{SEL_DATA, State, state};
 
 mod bios;
+mod default_vectors;
 mod dpmi;
 mod int21;
 mod ports;
