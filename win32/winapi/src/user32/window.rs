@@ -1729,13 +1729,21 @@ pub fn MapWindowPoints(
     lpPoints: Ptr<POINT>,
     cPoints: u32,
 ) -> i32 {
-    // Every window's client area is at the screen origin here (faked, as ClientToScreen's: no
-    // window position or frame), the desktop's and the screen's (a null hWnd) too: no window
-    // need exist yet (MapWindowPoints(GetDesktopWindow(), ...) before CreateWindow).
-    let window_origin = |_hwnd: HWND| -> POINT { POINT::default() };
-
-    let from = window_origin(hWndFrom);
-    let to = window_origin(hWndTo);
+    // Wine: dlls/win32u/window.c map_window_points -> get_windows_offset: each window's client
+    // origin on the screen (a null hWnd or the desktop: the screen's, (0,0); no window need exist
+    // yet: MapWindowPoints(GetDesktopWindow(), ...) before CreateWindow). An invalid window: 0,
+    // ERROR_INVALID_WINDOW_HANDLE, before any point is touched.
+    let window_origin = |hwnd: HWND| -> Option<POINT> {
+        if hwnd.is_null() {
+            return Some(POINT::default());
+        }
+        let (x, y) = super::wnd::client_offset(hwnd.to_raw())?;
+        Some(POINT { x, y })
+    };
+    let (Some(from), Some(to)) = (window_origin(hWndFrom), window_origin(hWndTo)) else {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    };
     let delta = from.sub(to);
 
     // Wine: dlls/user32/win.c MapWindowPoints updates each of the points (a bad pointer faults:
