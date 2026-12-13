@@ -78,8 +78,15 @@ impl Into<crate::dllexport::ABIReturn> for HANDLE {
 }
 
 /// Maintains a mapping of HANDLE -> V, vending out new handles.
+///
+/// A handle is normally its object's key. An alias (`alias`) is a second handle value for the
+/// same object with its own granted access, as Windows gives each Open* call a handle of its
+/// own (kernel32 OpenMutex with GENERIC_READ | GENERIC_WRITE: a wait on that handle fails,
+/// though the creator's handle can wait). `get`/`get_mut` resolve an alias to its object.
 pub struct Handles<V> {
     map: HashMap<HANDLE, V>,
+    /// alias -> (the object's own handle, the access granted to the alias)
+    aliases: HashMap<HANDLE, (HANDLE, u32)>,
     next: HANDLE,
 }
 
@@ -93,6 +100,7 @@ impl<V> Handles<V> {
     pub fn new(start: u32) -> Self {
         Handles {
             map: HashMap::default(),
+            aliases: HashMap::default(),
             next: HANDLE::from_raw(start),
         }
     }
@@ -114,11 +122,43 @@ impl<V> Handles<V> {
     }
 
     pub fn get(&self, handle: HANDLE) -> Option<&V> {
-        self.map.get(&handle)
+        self.map.get(&self.resolve(handle))
     }
 
     pub fn get_mut(&mut self, handle: HANDLE) -> Option<&mut V> {
+        let handle = self.resolve(handle);
         self.map.get_mut(&handle)
+    }
+
+    /// The object's own handle: `handle` itself unless it is an alias.
+    pub fn resolve(&self, handle: HANDLE) -> HANDLE {
+        match self.aliases.get(&handle) {
+            Some(&(target, _)) => target,
+            None => handle,
+        }
+    }
+
+    /// A new handle for the object of `target` (resolved first), granted only `access`.
+    /// None if there is no such object.
+    pub fn alias(&mut self, target: HANDLE, access: u32) -> Option<HANDLE> {
+        let target = self.resolve(target);
+        if !self.map.contains_key(&target) {
+            return None;
+        }
+        let handle = self.reserve();
+        self.aliases.insert(handle, (target, access));
+        Some(handle)
+    }
+
+    /// The access an alias was granted; None for an object's own handle (all access) and for
+    /// anything else.
+    pub fn alias_access(&self, handle: HANDLE) -> Option<u32> {
+        self.aliases.get(&handle).map(|&(_, access)| access)
+    }
+
+    /// Drop an alias (its CloseHandle), returning its object's handle; None if `handle` isn't one.
+    pub fn remove_alias(&mut self, handle: HANDLE) -> Option<HANDLE> {
+        self.aliases.remove(&handle).map(|(target, _)| target)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (HANDLE, &V)> {
@@ -129,7 +169,12 @@ impl<V> Handles<V> {
         self.map.iter_mut().map(|(k, v)| (*k, v))
     }
 
+    /// Remove an object by its own handle; its aliases go with it.
     pub fn remove(&mut self, handle: HANDLE) -> Option<V> {
-        self.map.remove(&handle)
+        let v = self.map.remove(&handle);
+        if v.is_some() && !self.aliases.is_empty() {
+            self.aliases.retain(|_, (target, _)| *target != handle);
+        }
+        v
     }
 }
