@@ -395,9 +395,6 @@ flat/opl3.rs::bitfield::arith::((1<<length)-1) 1  # baseline
 flat/opl3.rs::clamp::clamp::.clamp(min,max) 1  # ymfm's clamp, called with constant bounds
 flat/opl3.rs::effective_rate::arith::(rawrate+ksr) 1  # baseline
 flat/opl3.rs::opl_key_scale_atten::index::FNUM_TO_ATTEN[fnum_4msbasusize] 1  # baseline
-flat/pace.rs::frames_done::arith::(waited/1000) 1  # baseline
-flat/pace.rs::frames_done::arith::DUE_NS.get()+interval_ns() 1  # baseline
-flat/pace.rs::frames_done::arith::start+MAX_WAIT_NS 1  # baseline
 flat/pace.rs::wait::arith::now+STEP_NS 1  # baseline
 flat/sb.rs::Dma::buffer::arith::(ch.base_countasu32+1)*2 1  # baseline
 flat/sb.rs::Dma::buffer::arith::ch.base_countasu32+1 1  # baseline
