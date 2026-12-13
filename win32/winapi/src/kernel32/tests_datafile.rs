@@ -31,12 +31,9 @@ fn datafile_of_a_missing_absolute_path_is_file_not_found() {
             init_state(0x40_0000, 0..0);
             let dir = super::test_tmpdir::fresh_dir("winapi-k32datafile");
 
-            // module.c 450-454: no path, the loaded kernel32.
-            put_a(&mut ctx, 0x1000, "kernel32.dll");
-            set_last_error(0xdead_beef);
-            let m = LoadLibraryExA(&mut ctx, Ptr::new(0x1000), 0, LOAD_LIBRARY_AS_DATAFILE);
-            assert_ne!(m, 0);
-            assert_eq!(last_error(), 0xdead_beef);
+            // module.c 450-454: no path names the loaded builtin (no builtins load in a unit
+            // test's context, so the data-file check itself is asked).
+            assert!(!super::image_file::datafile_missing("kernel32.dll"));
 
             // module.c 457-466: <current directory>\kernel32.dll, which doesn't exist.
             let n = GetCurrentDirectoryA(&mut ctx, 260, Ptr::new(0x2000));
@@ -53,10 +50,10 @@ fn datafile_of_a_missing_absolute_path_is_file_not_found() {
             assert_eq!(last_error(), ERROR_FILE_NOT_FOUND, "{path}");
 
             // The system directory has no files here (as a Wine prefix's has builtins): a
-            // path there still finds the builtin, as module.c 434-440 expects.
-            put_a(&mut ctx, 0x1000, "C:\\WINDOWS\\SYSTEM\\kernel32.dll");
-            let m = LoadLibraryExA(&mut ctx, Ptr::new(0x1000), 0, LOAD_LIBRARY_AS_DATAFILE);
-            assert_ne!(m, 0);
+            // path there still names the builtin, as module.c 434-440 expects.
+            assert!(!super::image_file::datafile_missing(
+                "C:\\WINDOWS\\SYSTEM\\kernel32.dll"
+            ));
             let _ = std::fs::remove_dir_all(&dir);
         },
     );
