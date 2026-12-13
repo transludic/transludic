@@ -989,7 +989,7 @@ fn class_background(ctx: &mut Context, hwnd: HWND) -> Option<COLORREF> {
         if hbr == 0 {
             return None;
         }
-        if hbr <= 32 {
+        if hbr <= COLOR_MENUBAR + 1 {
             let c = super::GetSysColor(ctx, (hbr as i32).wrapping_sub(1));
             return Some(COLORREF::from_rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8));
         }
@@ -1063,6 +1063,9 @@ impl State {
     }
 }
 
+/// The last system color (GetSysColor's index 30).
+const COLOR_MENUBAR: u32 = 30;
+
 /// COLOR_xxx for GetSysColor etc.
 #[derive(Debug, Eq, PartialEq, win32_derive::ABIEnum)]
 pub enum COLOR {
@@ -1089,22 +1092,6 @@ pub enum COLOR {
     BTNHIGHLIGHT = 20,
 }
 
-impl COLOR {
-    fn to_colorref(&self) -> COLORREF {
-        use COLOR::*;
-        match self {
-            WINDOW | WINDOWFRAME | MENU | BTNFACE => COLORREF::from_rgb(0xc0, 0xc0, 0xc0),
-            APPWORKSPACE | BTNSHADOW | GRAYTEXT | INACTIVECAPTION | INACTIVEBORDER => {
-                COLORREF::from_rgb(0x80, 0x80, 0x80)
-            }
-            ACTIVECAPTION | HIGHLIGHT => COLORREF::from_rgb(0x00, 0x00, 0x80),
-            HIGHLIGHTTEXT | CAPTIONTEXT | BTNHIGHLIGHT => COLORREF::from_rgb(0xff, 0xff, 0xff),
-            MENUTEXT | WINDOWTEXT | BTNTEXT | INACTIVECAPTIONTEXT => COLORREF::from_rgb(0, 0, 0),
-            SCROLLBAR | BACKGROUND | ACTIVEBORDER => COLORREF::from_rgb(0xc0, 0xc0, 0xc0),
-        }
-    }
-}
-
 #[win32_derive::dllexport]
 pub fn RegisterClassA(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     if super::wnd::class_windows() {
@@ -1126,21 +1113,16 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     };
     let background = if wndclass.hbrBackground.is_null() {
         None
-    } else if wndclass.hbrBackground.to_raw() < 32 {
-        // A system color value COLOR doesn't name (it stops at 20) erases nothing, logged,
-        // instead of panicking (issue 1600).
-        match COLOR::try_from(wndclass.hbrBackground.to_raw()) {
-            Ok(color) => Some(Brush(color.to_colorref())),
-            Err(v) => {
-                log::warn!("RegisterClass: hbrBackground system color {v} not modelled");
-                crate::faked::faked!(
-                    kind: "flag",
-                    "user32",
-                    "RegisterClass hbrBackground system color past COLOR_BTNHIGHLIGHT ignored"
-                );
-                None
-            }
-        }
+    } else if wndclass.hbrBackground.to_raw() <= COLOR_MENUBAR + 1 {
+        // A system color value, COLOR_x + 1: system color x (issue 1601: it took x + 1, and
+        // stopped at COLOR_BTNHIGHLIGHT). Wine: dlls/win32u/defwnd.c (WM_ERASEBKGND: up to
+        // COLOR_MENUBAR + 1, get_sys_color_brush(value - 1)).
+        let c = super::GetSysColor(ctx, wndclass.hbrBackground.to_raw() as i32 - 1);
+        Some(Brush(COLORREF::from_rgb(
+            c as u8,
+            (c >> 8) as u8,
+            (c >> 16) as u8,
+        )))
     } else {
         // Wine keeps hbrBackground as given (win32u class.c): a handle that isn't a brush
         // erases nothing (NtGdiFillRgn with it fails), so no background here.
