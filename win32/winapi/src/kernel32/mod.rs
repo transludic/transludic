@@ -4,6 +4,7 @@ mod child;
 mod comm;
 mod console;
 mod console_wine;
+mod cp1251;
 mod cp1252_bestfit;
 mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;

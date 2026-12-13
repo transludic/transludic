@@ -27,50 +27,85 @@ pub const CP_THREAD_ACP: u32 = 3;
 pub const CP_UTF7: u32 = 65000;
 
 /// The header of the code page table a code page number names (Wine: dlls/kernelbase/locale.c
-/// get_codepage_table): CP_ACP and CP_THREAD_ACP are 1252, CP_OEMCP 437, CP_MACCP 10000.
-/// UnicodeDefaultChar is the table's UniDefaultChar: 0x3f in Wine's nls/c_437, c_850, c_1252
-/// and c_10000.nls headers, 0xfffd for UTF-7 and UTF-8 (utf7_cpinfo, utf8_cpinfo).
+/// get_codepage_table): CP_ACP is 1252, CP_OEMCP 437, CP_MACCP 10000; CP_THREAD_ACP is resolved
+/// by the caller (thread_code_page). UnicodeDefaultChar is the table's UniDefaultChar: 0x3f in
+/// Wine's nls/c_437, c_850, c_1251, c_1252, c_936 and c_10000.nls headers, 0x30fb in c_932.nls,
+/// 0xfffd for UTF-7 and UTF-8 (utf7_cpinfo, utf8_cpinfo). The double-byte ones (932, 936) carry
+/// their lead-byte ranges; their conversion tables aren't carried (dbcs_to_unicode).
 struct CpTable {
     code_page: u32,
     max_char_size: u32,
     unicode_default_char: u16,
+    lead_bytes: [u8; 12],
 }
 
 fn cp_table(code_page: u32) -> Option<CpTable> {
     let (code_page, max_char_size, unicode_default_char) = match code_page {
         CP_UTF7 => (CP_UTF7, 5, 0xfffd),
         CP_UTF8 => (CP_UTF8, 4, 0xfffd),
-        CP_ACP | CP_THREAD_ACP => (1252, 1, 0x3f),
+        CP_ACP => (1252, 1, 0x3f),
         CP_OEMCP => (437, 1, 0x3f),
         CP_MACCP => (10000, 1, 0x3f),
-        437 | 850 | 1252 | 10000 => (code_page, 1, 0x3f),
+        437 | 850 | 1251 | 1252 | 10000 => (code_page, 1, 0x3f),
+        932 => (932, 2, 0x30fb),
+        936 => (936, 2, 0x3f),
         _ => {
             if code_page != 42 {
                 // Wine loads c_<cp>.nls for any code page it ships (the double-byte ones
-                // included, with lead bytes); winapi knows only these single-byte ones.
+                // included, with lead bytes); winapi knows only these.
                 crate::faked::faked!(
                     "kernel32",
-                    "GetCPInfo: a code page other than 437, 850, 1252, 10000, UTF-7, UTF-8 is reported as missing"
+                    "GetCPInfo: a code page other than 437, 850, 932, 936, 1251, 1252, 10000, UTF-7, UTF-8 is reported as missing"
                 );
             }
             return None;
         }
     };
+    let mut lead_bytes = [0u8; 12];
+    for (i, &(lo, hi)) in super::dbcs::lead_byte_ranges(code_page)
+        .unwrap_or(&[])
+        .iter()
+        .take(6)
+        .enumerate()
+    {
+        if let Some(pair) = lead_bytes.get_mut(2 * i..2 * i + 2) {
+            pair.copy_from_slice(&[lo, hi]);
+        }
+    }
     Some(CpTable {
         code_page,
         max_char_size,
         unicode_default_char,
+        lead_bytes,
     })
+}
+
+/// The code page CP_THREAD_ACP names: the thread locale's ANSI code page. Wine:
+/// dlls/kernelbase/locale.c get_codepage_table (get_lcid_codepage of the TEB's CurrentLocale).
+/// A locale without one (hi-IN, ka-GE: LOCALE_IDEFAULTANSICODEPAGE 0) is UTF-8, as Wine 12
+/// answers (recorded: deusex-web tools/wineprobe/codepage_thread.c). Other code page numbers are
+/// returned as they are.
+pub(crate) fn thread_code_page(ctx: &mut Context, code_page: u32) -> u32 {
+    if code_page != CP_THREAD_ACP {
+        return code_page;
+    }
+    let lcid = super::thread_locale(ctx);
+    match super::locale::ansi_code_page(lcid) {
+        Some(0) => CP_UTF8,
+        Some(cp) => cp,
+        None => 1252,
+    }
 }
 
 /// GetCPInfo. Wine: dlls/kernelbase/locale.c GetCPInfo and get_codepage_table: no CPINFO or a
 /// code page without a table (CP_SYMBOL, an unknown number) is ERROR_INVALID_PARAMETER;
 /// UTF-7 and UTF-8 have no table but answer MaxCharSize 5 and 4 (utf7_cpinfo, utf8_cpinfo);
-/// CP_ACP/CP_THREAD_ACP are the ANSI code page (1252), CP_OEMCP the OEM one (437), CP_MACCP
-/// the Mac one (10000). Every single-byte table's default character is '?' and it has no lead
-/// bytes.
+/// CP_ACP is the ANSI code page (1252), CP_THREAD_ACP the thread locale's (thread_code_page),
+/// CP_OEMCP the OEM one (437), CP_MACCP the Mac one (10000). Every table's default character is
+/// '?'; the double-byte ones (932, 936) list their lead-byte ranges.
 #[win32_derive::dllexport]
 pub fn GetCPInfo(ctx: &mut Context, CodePage: u32, lpCPInfo: Ptr<CPINFO>) -> bool {
+    let CodePage = thread_code_page(ctx, CodePage);
     let Some(table) = cp_table(CodePage) else {
         super::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -83,7 +118,7 @@ pub fn GetCPInfo(ctx: &mut Context, CodePage: u32, lpCPInfo: Ptr<CPINFO>) -> boo
     let info = CPINFO {
         MaxCharSize: max,
         DefaultChar: [b'?', 0],
-        LeadByte: [0; 12],
+        LeadByte: table.lead_bytes,
         _pad: [0; 2],
     };
     let bytes = zerocopy::IntoBytes::as_bytes(&info);
@@ -105,6 +140,9 @@ fn cp_name(code_page: u32) -> &'static str {
     match code_page {
         437 => "OEM United States",
         850 => "OEM Multilingual Latin 1",
+        932 => "ANSI/OEM Japanese Shift-JIS",
+        936 => "ANSI/OEM Simplified Chinese GBK",
+        1251 => "ANSI Cyrillic",
         1252 => "ANSI Latin 1",
         10000 => "Mac Roman",
         CP_UTF7 => "65000 (UTF-7)",
@@ -127,7 +165,7 @@ fn cpinfoex_head(CodePage: u32, lpCPInfoEx: u32) -> Option<(Vec<u8>, u32)> {
     let mut head = Vec::with_capacity(24);
     head.extend_from_slice(&table.max_char_size.to_le_bytes());
     head.extend_from_slice(&[b'?', 0]);
-    head.extend_from_slice(&[0; 12]);
+    head.extend_from_slice(&table.lead_bytes);
     head.extend_from_slice(&table.unicode_default_char.to_le_bytes());
     head.extend_from_slice(&table.code_page.to_le_bytes());
     Some((head, table.code_page))
@@ -140,6 +178,7 @@ fn cpinfoex_head(CodePage: u32, lpCPInfoEx: u32) -> Option<(Vec<u8>, u32)> {
 #[win32_derive::dllexport]
 pub fn GetCPInfoExW(ctx: &mut Context, CodePage: u32, dwFlags: u32, lpCPInfoEx: u32) -> bool {
     let _ = dwFlags;
+    let CodePage = thread_code_page(ctx, CodePage);
     let Some((mut out, cp)) = cpinfoex_head(CodePage, lpCPInfoEx) else {
         return false;
     };
@@ -160,6 +199,7 @@ pub fn GetCPInfoExW(ctx: &mut Context, CodePage: u32, dwFlags: u32, lpCPInfoEx: 
 #[win32_derive::dllexport]
 pub fn GetCPInfoExA(ctx: &mut Context, CodePage: u32, dwFlags: u32, lpCPInfoEx: u32) -> bool {
     let _ = dwFlags;
+    let CodePage = thread_code_page(ctx, CodePage);
     let Some((mut out, cp)) = cpinfoex_head(CodePage, lpCPInfoEx) else {
         return false;
     };
@@ -701,6 +741,7 @@ pub fn MultiByteToWideChar(
     lpWideCharStr: Ptr<u16>,
     cchWideChar: i32,
 ) -> i32 {
+    let CodePage = thread_code_page(ctx, CodePage);
     // Wine: dlls/kernelbase/locale.c MultiByteToWideChar: no source, a zero source length, a
     // destination size without a destination or a negative one is ERROR_INVALID_PARAMETER.
     if lpMultiByteStr.addr == 0
@@ -728,6 +769,8 @@ pub fn MultiByteToWideChar(
     };
     let out: Vec<u16> = if CodePage == CP_UTF8 {
         String::from_utf8_lossy(&src).encode_utf16().collect()
+    } else if let Some(default) = dbcs_default(CodePage) {
+        dbcs_to_unicode(CodePage, default, &src)
     } else {
         // Wine: dlls/kernelbase/locale.c mbstowcs_sbcs (MB_USEGLYPHCHARS: the glyph table, which
         // only 437 of ours has).
@@ -763,6 +806,7 @@ pub fn WideCharToMultiByte(
     lpDefaultChar: Ptr<u8>,
     lpUsedDefaultChar: Ptr<bool>,
 ) -> i32 {
+    let CodePage = thread_code_page(ctx, CodePage);
     // Wine: dlls/kernelbase/locale.c WideCharToMultiByte: no source, a zero source length, a
     // destination size without a destination or a negative one is ERROR_INVALID_PARAMETER.
     if lpWideCharStr.addr == 0
@@ -791,6 +835,8 @@ pub fn WideCharToMultiByte(
     let mut used_default = false;
     let out: Vec<u8> = if CodePage == CP_UTF8 {
         String::from_utf16_lossy(&src).into_bytes()
+    } else if dbcs_default(CodePage).is_some() {
+        unicode_to_dbcs(&src, default, &mut used_default)
     } else {
         if dwFlags & WC_COMPOSITECHECK != 0 {
             crate::faked::faked!(
@@ -845,6 +891,65 @@ pub fn WideCharToMultiByte(
     }
     n as i32
 }
+/// The Unicode default character of a double-byte code page kernel32 knows the header of (932,
+/// 936: cp_table), None for the others.
+fn dbcs_default(code_page: u32) -> Option<u16> {
+    match code_page {
+        932 => Some(0x30fb),
+        936 => Some(0x3f),
+        _ => None,
+    }
+}
+
+/// MultiByteToWideChar of a double-byte code page whose tables kernel32 doesn't carry (932, 936:
+/// 163 KB and 197 KB in Wine's nls/c_932.nls and c_936.nls). Wine: dlls/kernelbase/locale.c
+/// mbstowcs_dbcs: a lead byte and the byte after it are one character. ASCII is exact and the
+/// character count is Wine's; every other character becomes the code page's default character
+/// (Wine maps it through the table: 932's 0x82 0xa0 is U+3042), marked faked.
+fn dbcs_to_unicode(code_page: u32, default: u16, src: &[u8]) -> Vec<u16> {
+    let ranges = super::dbcs::lead_byte_ranges(code_page).unwrap_or(&[]);
+    let is_lead = |b: u8| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&b));
+    let mut out = Vec::with_capacity(src.len());
+    let mut it = src.iter().copied().peekable();
+    while let Some(b) = it.next() {
+        if b < 0x80 {
+            out.push(u16::from(b));
+            continue;
+        }
+        dbcs_faked();
+        if is_lead(b) && it.peek().is_some() {
+            it.next();
+        }
+        out.push(default);
+    }
+    out
+}
+
+/// WideCharToMultiByte of a double-byte code page whose tables kernel32 doesn't carry: ASCII is
+/// exact, every other character becomes the default character (Wine writes its one or two bytes
+/// from the table), marked faked.
+fn unicode_to_dbcs(src: &[u16], default: u8, used_default: &mut bool) -> Vec<u8> {
+    src.iter()
+        .map(|&u| {
+            if u < 0x80 {
+                u as u8
+            } else {
+                dbcs_faked();
+                *used_default = true;
+                default
+            }
+        })
+        .collect()
+}
+
+fn dbcs_faked() {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "MultiByteToWideChar/WideCharToMultiByte: code pages 932 and 936 carry no conversion tables: a non-ASCII character converts to the default character"
+    );
+}
+
 const MB_USEGLYPHCHARS: u32 = 0x4;
 const WC_COMPOSITECHECK: u32 = 0x200;
 const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
@@ -855,12 +960,14 @@ const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
 enum Sbcs {
     Cp1252,
     Cp437,
+    Cp1251,
 }
 
 impl Sbcs {
     fn of(code_page: u32) -> Self {
         match code_page {
             CP_OEMCP | 437 => Sbcs::Cp437,
+            1251 => Sbcs::Cp1251,
             _ => Sbcs::Cp1252,
         }
     }
@@ -869,6 +976,13 @@ impl Sbcs {
     fn to_unicode(self, b: u8, glyphs: bool) -> u16 {
         match self {
             Sbcs::Cp1252 => cp1252_to_unicode(b),
+            Sbcs::Cp1251 => match b.checked_sub(0x80) {
+                Some(i) => super::cp1251::HIGH
+                    .get(usize::from(i))
+                    .copied()
+                    .unwrap_or(0),
+                None => u16::from(b),
+            },
             Sbcs::Cp437 => {
                 if glyphs && let Some(&(_, g)) = super::cp437::GLYPHS.iter().find(|&&(x, _)| x == b)
                 {
@@ -886,6 +1000,7 @@ impl Sbcs {
     fn table(self, u: u16) -> u8 {
         match self {
             Sbcs::Cp1252 => super::unicode_to_cp1252_best_fit(u),
+            Sbcs::Cp1251 => table_from(&super::cp1251::HIGH, &super::cp1251::BEST_FIT, u),
             Sbcs::Cp437 => {
                 if u < 0x80 {
                     return u as u8;
@@ -901,6 +1016,22 @@ impl Sbcs {
             }
         }
     }
+}
+
+/// A single-byte WideCharTable from its high half and best-fit list: `u`'s own byte, else its
+/// best fit, else '?'.
+fn table_from(high: &[u16; 128], best_fit: &[(u16, u8)], u: u16) -> u8 {
+    if u < 0x80 {
+        return u as u8;
+    }
+    if let Some(i) = high.iter().position(|&c| c == u) {
+        return 0x80u8.wrapping_add(i as u8);
+    }
+    best_fit
+        .binary_search_by_key(&u, |&(c, _)| c)
+        .ok()
+        .and_then(|i| best_fit.get(i))
+        .map_or(b'?', |&(_, b)| b)
 }
 
 #[win32_derive::dllexport]
