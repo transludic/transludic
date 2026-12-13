@@ -75,13 +75,29 @@ impl PSP {
 }
 
 pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
+    load_path(exe, command_line, "S:\\READ.EXE")
+}
+
+/// `load` with the program's DOS path (`C:\PLAYFATE.EXE`), which the environment block ends
+/// with (RBIL INT 21/AH=4Bh: DOS 3+ appends the program's full name). C start-ups take argv[0]
+/// from it, and programs such as LucasArts' SCUMM open their data files by it (issue 1529).
+pub fn load_path(exe: &EXEData, command_line: Option<&str>, exe_path: &str) -> Context {
     host::init();
-    load_image(exe, command_line)
+    load_image_path(exe, command_line, exe_path)
 }
 
 /// `load` after the host's set-up: memory, the IVT and BIOS data, the arena, the environment
 /// and the PSP, the program's image and registers.
 pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
+    load_image_path(exe, command_line, "S:\\READ.EXE")
+}
+
+/// `load_image` with the program's DOS path for the environment block.
+pub(crate) fn load_image_path(
+    exe: &EXEData,
+    command_line: Option<&str>,
+    exe_path: &str,
+) -> Context {
     let mut memory = Memory::leak_new(REAL_MEMORY);
     // programs can write to memory address zero to overwrite the IVT
     memory.null_page = false;
@@ -107,7 +123,7 @@ pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
         b"BLASTER=A220 I5 D1 H5 P330 T6",
         b"",     // list terminator
         b"\x01", // count of following strings
-        b"S:\\READ.EXE",
+        exe_path.as_bytes(),
         //b"UNT.COM\0",  // observed in a running DOS environment's memory, but likely not needed
     ]
     .join(b"\0".as_slice());

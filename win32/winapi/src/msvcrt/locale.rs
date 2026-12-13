@@ -170,7 +170,7 @@ const TIME_NAMES: [&str; 43] = [
 ];
 
 /// Code page 1252's lower-case letters with or without an upper case (mbctype's _SBLOW).
-fn is_lower_1252(c: u8) -> bool {
+pub(super) fn is_lower_1252(c: u8) -> bool {
     c.is_ascii_lowercase()
         || matches!(c, 0x83 | 0x9a | 0x9c | 0x9e | 0xaa | 0xb5 | 0xba | 0xdf..=0xf6 | 0xf8..=0xff)
 }
