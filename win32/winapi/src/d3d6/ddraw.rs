@@ -203,13 +203,13 @@ fn restore_display_mode(ctx: &mut Context, this: u32) -> u32 {
     {
         let mut st = lock();
         let obj = object_of(&st, this);
-        let Some(k) = st.restore_mode.iter().position(|&o| o == obj) else {
+        if !st.restore_mode.contains(&obj) {
             return DD_OK;
-        };
+        }
         if st.exclusive_owner != 0 && st.exclusive_owner != obj {
             return DDERR_NOEXCLUSIVEMODE;
         }
-        st.restore_mode.swap_remove(k);
+        st.restore_mode.retain(|&o| o != obj);
     }
     put_back_registry_mode(ctx);
     DD_OK
@@ -697,6 +697,7 @@ pub mod IDirectDraw {
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP)
+    // Wine: dlls/ddraw/ddraw.c ddraw1_SetDisplayMode
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
         ctx: &mut Context,
@@ -1002,6 +1003,7 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP; DWORD dwRefreshRate; DWORD dwFlags)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_SetDisplayMode
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
         ctx: &mut Context,
