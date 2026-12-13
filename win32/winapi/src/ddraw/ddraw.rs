@@ -1555,12 +1555,16 @@ pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
         .surf
         .borrow()
         .values()
-        .filter(|s| s.try_borrow().is_ok_and(|s| s.held))
+        // A surface in use can't be checked: kept, and HELD again below unless it's sent.
+        .filter(|s| s.try_borrow().map_or(true, |s| s.held))
         .cloned()
         .collect();
     for s in held {
-        if let Ok(mut s) = s.try_borrow_mut() {
-            s.show(mem);
+        match s.try_borrow_mut() {
+            Ok(mut s) if s.held => s.show(mem),
+            Ok(_) => {}
+            // In use (a Lock or Blt on the stack): still held, sent at the next flush.
+            Err(_) => HELD.store(true, Relaxed),
         }
     }
 }

@@ -30,6 +30,11 @@ fn clear(ctx: &mut Context, at: u32, len: u32) {
 
 /// A 320x200x16 exclusive mode and its primary surface (what Abe's Oddysee makes, smaller).
 fn primary(ctx: &mut Context) -> u32 {
+    primary_and_ddraw(ctx).1
+}
+
+/// primary's IDirectDraw and surface.
+fn primary_and_ddraw(ctx: &mut Context) -> (u32, u32) {
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
     crate::user32::create_host_window("t", 320, 200);
@@ -54,7 +59,7 @@ fn primary(ctx: &mut Context) -> u32 {
     wr(ctx, DESC + 4, 0x1); // DDSD_CAPS
     wr(ctx, DESC + 104, 0x200); // DDSCAPS_PRIMARYSURFACE
     assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
-    rd(ctx, OUT)
+    (dd, rd(ctx, OUT))
 }
 
 fn held(s: u32) -> bool {
@@ -155,6 +160,31 @@ fn a_lone_write_is_sent_at_once() {
             lock_unlock(ctx, s);
             assert!(!held(s));
             assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 1);
+        },
+    );
+}
+
+/// WaitForVerticalBlank ends the program's frame like a wait: a held write is sent at once, not
+/// left until the next look for messages (a program that waits for the blank, then draws).
+#[test]
+fn wait_for_vertical_blank_sends_a_held_write() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::wait_for_vertical_blank_sends_a_held_write"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (dd, s) = primary_and_ddraw(ctx);
+            let host0 = HOST_PRESENTS.load(Relaxed);
+            lock_unlock(ctx, s);
+            lock_unlock(ctx, s);
+            assert!(held(s), "a second write at once is held");
+            // DDWAITVB_BLOCKBEGIN
+            assert_eq!(IDirectDraw::WaitForVerticalBlank(ctx, dd, 1, 0), DD::OK);
+            assert!(!held(s));
+            assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 2);
         },
     );
 }

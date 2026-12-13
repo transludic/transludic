@@ -407,6 +407,7 @@ fn wait_handles_held(
 #[win32_derive::dllexport]
 pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     wait_handles(ctx, &[hHandle], false, dwMilliseconds)
 }
 
@@ -417,6 +418,7 @@ pub fn WaitForSingleObjectEx(
     dwMilliseconds: u32,
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     wait_handles_ex(ctx, &[hHandle], false, dwMilliseconds, bAlertable)
 }
 
@@ -461,6 +463,7 @@ pub fn WaitForMultipleObjects(
     bWaitAll: bool,
     dwMilliseconds: u32,
 ) -> u32 /* WAIT_EVENT */ {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     if !wait_count_ok(nCount) {
         return WAIT_FAILED;
     }
@@ -478,6 +481,7 @@ pub fn WaitForMultipleObjectsEx(
     dwMilliseconds: u32,
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     if !wait_count_ok(nCount) {
         return WAIT_FAILED;
     }

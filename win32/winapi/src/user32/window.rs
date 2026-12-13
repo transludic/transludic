@@ -1833,6 +1833,7 @@ fn msg_wait(
     mask: u32,
     flags: u32,
 ) -> u32 {
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     use crate::kernel32::{WAIT_FAILED, WAIT_TIMEOUT};
     const INFINITE: u32 = 0xffff_ffff;
     const MAXIMUM_WAIT_OBJECTS: u32 = 64;
