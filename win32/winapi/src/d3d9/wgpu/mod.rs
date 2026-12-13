@@ -1346,7 +1346,7 @@ impl Gpu {
                     ffp_wgsl::fragment(&k),
                     Module {
                         h: 0,
-                        size: ffp_wgsl::ps::SIZE,
+                        size: ffp_wgsl::ps_size(&k),
                         layout: wgsl::Layout::default(),
                         samplers: ffp_wgsl::samplers(&k),
                         tex_types,
@@ -2692,8 +2692,16 @@ impl Gpu {
                     b[bo as usize][0] = bits;
                 }
             }
-            ModKey::FfpPs(_) => {
+            ModKey::FfpPs(k) => {
                 use ffp_wgsl::ps;
+                if k.color_key {
+                    let ck = st.color_key.unwrap_or_default();
+                    let at = ps::COLORKEY as usize;
+                    if let Some([lo, hi, ..]) = b.get_mut(at..) {
+                        *lo = f4([ck[0], ck[1], ck[2], ck[3]]);
+                        *hi = f4([ck[4], ck[5], ck[6], ck[7]]);
+                    }
+                }
                 b[ps::TFACTOR as usize] = f4(gl::color(r[rs::TEXTUREFACTOR]));
                 for (i, s) in st.stage_states.iter().take(8).enumerate() {
                     b[ps::TSSCONST as usize + i] = f4(gl::color(s[tss::CONSTANT]));

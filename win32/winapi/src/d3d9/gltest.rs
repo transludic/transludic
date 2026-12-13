@@ -10,7 +10,7 @@ use super::shader::{self, asm::*, op, reg, srcmod, usage};
 use super::{ffp, glsl};
 use glow::HasContext;
 
-fn context() -> Option<glow::Context> {
+pub(super) fn context() -> Option<glow::Context> {
     match crate::opengl32::egl::create() {
         Ok(gl) => Some(gl),
         Err(e) => {
@@ -20,7 +20,7 @@ fn context() -> Option<glow::Context> {
     }
 }
 
-unsafe fn link(
+pub(super) unsafe fn link(
     gl: &glow::Context,
     vs: &str,
     fs: &str,
@@ -48,7 +48,7 @@ unsafe fn link(
     }
 }
 
-fn ffp_attribs() -> Vec<(&'static str, u32)> {
+pub(super) fn ffp_attribs() -> Vec<(&'static str, u32)> {
     ffp::ATTRIB_NAMES.to_vec()
 }
 
@@ -249,7 +249,7 @@ fn effect_shaders_compile() {
 /// Draw `verts` (with `stride` bytes per vertex and the given attributes) as a triangle strip
 /// into an 8x8 RGBA8 target with `tex` bound on unit 0; return the target's pixels, row 0
 /// first (Direct3D's top row: frames are drawn flipped).
-unsafe fn draw_quad(
+pub(super) unsafe fn draw_quad(
     gl: &glow::Context,
     program: glow::Program,
     verts: &[u8],
@@ -309,7 +309,7 @@ unsafe fn draw_quad(
 }
 
 /// An 8x8 texture of distinct texels, row 0 first.
-unsafe fn test_texture(gl: &glow::Context) -> (glow::Texture, Vec<u8>) {
+pub(super) unsafe fn test_texture(gl: &glow::Context) -> (glow::Texture, Vec<u8>) {
     let texels: Vec<u8> = (0..64u32)
         .flat_map(|i| {
             [
@@ -347,7 +347,7 @@ unsafe fn test_texture(gl: &glow::Context) -> (glow::Texture, Vec<u8>) {
     }
 }
 
-fn f32s(v: &[f32]) -> Vec<u8> {
+pub(super) fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
