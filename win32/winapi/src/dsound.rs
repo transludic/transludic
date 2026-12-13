@@ -2808,26 +2808,19 @@ pub mod IDirectSoundBuffer {
         if offset >= size || len > size {
             return DSERR_INVALIDPARAM;
         }
+        // Zero bytes without DSBLOCK_ENTIREBUFFER: refused, every out-parameter left null and 0
+        // (Windows, tests/dsound.c:1912, todo_wine: Wine hands out the cursor's pointer).
         if len == 0 {
-            crate::faked::faked!(
-                kind: "differs",
-                "dsound",
-                "IDirectSoundBuffer::Lock(0 bytes): DS_OK as Wine (Windows: DSERR_INVALIDPARAM, dsound.c:1912); Galaxy (Deus Ex) needs it"
-            );
+            return DSERR_INVALIDPARAM;
         }
-        // The first region always points at the cursor, even when empty (Galaxy, Deus Ex's
-        // sound library, locks 0 bytes and mixes into the pointer it gets: a null one had it
-        // write over low memory, the stack included). The second is non-null only when the
-        // region wraps; otherwise it stays null, as some callers expect.
+        // The second region is non-null only when the region wraps; otherwise it stays null, as
+        // some callers expect.
         let len1 = len.min(size.saturating_sub(offset));
         let len2 = len.saturating_sub(len1);
         let ptr1 = buffer.addr.wrapping_add(offset);
         let ptr2 = if len2 == 0 { 0 } else { buffer.addr };
         // Windows refuses a lock overlapping a region still locked (tests/dsound.c:1944/1951,
         // todo_wine: Wine takes it). A wrapping lock is two regions, unlocked one at a time.
-        // Divergence: Windows refuses a zero-length Lock (dsound.c:1912); Galaxy (above) needs
-        // it, so it is taken as under Wine, kept as an empty region (once per offset) so its
-        // Unlock is fine too, overlapping nothing.
         let new = [(offset, len1), (0, len2)];
         let overlaps = |(a, n): (u32, u32), (b, m): (u32, u32)| {
             n != 0 && m != 0 && a < b.saturating_add(m) && b < a.saturating_add(n)
@@ -2848,7 +2841,7 @@ pub mod IDirectSoundBuffer {
         let second = ppvAudioPtr2 != 0 || pdwAudioBytes2 != 0;
         if let Some(b) = state.buffers.get_mut(&this).filter(|b| b.addr != 0) {
             for (i, r) in new.into_iter().enumerate() {
-                if (i == 0 || (second && r.1 != 0)) && !(r.1 == 0 && b.locks.contains(&r)) {
+                if i == 0 || (second && r.1 != 0) {
                     b.locks.push(r);
                 }
             }
@@ -2911,20 +2904,14 @@ pub mod IDirectSoundBuffer {
         // regions (Lock), so its Unlock is taken as before.
         let addr = state.buffers.get(&this).map_or(0, |b| b.addr);
         if addr != 0 {
-            for (p, n) in [(pvAudioPtr1, dwAudioBytes1), (pvAudioPtr2, dwAudioBytes2)] {
+            for p in [pvAudioPtr1, pvAudioPtr2] {
                 if p == 0 {
                     continue;
                 }
-                if !take_region(&mut state, this, addr, p.wrapping_sub(addr), n) {
+                if !take_region(&mut state, this, addr, p.wrapping_sub(addr)) {
                     hr = DSERR_INVALIDPARAM;
                     break;
                 }
-            }
-            // An empty region (Galaxy's zero-length Lock, which Windows refuses) lasts until the
-            // next Unlock: one it didn't answer leaves it stale, so it never answers a later
-            // Unlock meant for a real region (dsound.c:1961, issue 1394).
-            for b in state.buffers.values_mut().filter(|b| b.addr == addr) {
-                b.locks.retain(|r| r.1 != 0);
             }
         }
         if let Some(buffer) = state.buffers.get_mut(&this) {
@@ -3969,10 +3956,8 @@ pub(crate) fn is_playing(buffer: u32) -> bool {
 }
 
 /// Unlock's region starting at `at`, among the buffers over `addr` (issue 1270: a duplicate's
-/// too, `this`'s own first): removed, true; none, false. Windows ignores the size for a real
-/// region; an Unlock of 0 bytes takes an empty region there (Galaxy's zero-length Lock) before
-/// a real one, any other a real one first.
-fn take_region(state: &mut State, this: u32, addr: u32, at: u32, size: u32) -> bool {
+/// too, `this`'s own first): removed, true; none, false. Windows ignores the size.
+fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
     let mut keys: Vec<u32> = state
         .buffers
         .iter()
@@ -3980,26 +3965,13 @@ fn take_region(state: &mut State, this: u32, addr: u32, at: u32, size: u32) -> b
         .map(|(&k, _)| k)
         .collect();
     keys.sort_by_key(|&k| k != this);
-    let order = if size == 0 {
-        [false, true]
-    } else {
-        [true, false]
-    };
-    for nonempty in order {
-        let pred = |&(s, n): &(u32, u32)| s == at && (n != 0) == nonempty;
-        for k in &keys {
-            let Some(b) = state.buffers.get_mut(k) else {
-                continue;
-            };
-            if b.locks.iter().any(pred) {
-                let mut taken = false;
-                b.locks.retain(|r| {
-                    let take = !taken && pred(r);
-                    taken |= take;
-                    !take
-                });
-                return true;
-            }
+    for k in keys {
+        let Some(b) = state.buffers.get_mut(&k) else {
+            continue;
+        };
+        if let Some(i) = b.locks.iter().position(|&(s, _)| s == at) {
+            b.locks.remove(i);
+            return true;
         }
     }
     false
