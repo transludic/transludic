@@ -9,6 +9,7 @@ const STATUS_SUCCESS: u32 = 0;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
 const STATUS_INVALID_BUFFER_SIZE: u32 = 0xc000_0206;
+const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
 
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
 /// wait as QueueUserAPC's (whose single argument is the one-argument case of this).
@@ -176,4 +177,43 @@ pub fn RtlInitAnsiString(ctx: &mut Context, target: u32, source: u32) {
 pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
     crate::kernel32::GetSystemTimeAsFileTime(ctx, time);
     STATUS_SUCCESS
+}
+
+#[cfg(test)]
+#[path = "ntdll_sysinfo_tests.rs"]
+mod sysinfo_tests;
+
+/// NtQuerySystemInformation.
+// Wine: dlls/ntdll/unix/system.c NtQuerySystemInformation
+#[win32_derive::dllexport]
+pub fn NtQuerySystemInformation(
+    ctx: &mut Context,
+    class: u32,
+    info: u32,
+    size: u32,
+    ret_len: u32,
+) -> u32 {
+    let _ = (class, info, size);
+    if ret_len != 0 {
+        ctx.memory.write::<u32>(ret_len, 0);
+    }
+    STATUS_INVALID_INFO_CLASS
+}
+
+/// NtQueryInformationProcess.
+// Wine: dlls/ntdll/unix/process.c NtQueryInformationProcess
+#[win32_derive::dllexport]
+pub fn NtQueryInformationProcess(
+    ctx: &mut Context,
+    handle: HANDLE,
+    class: u32,
+    info: u32,
+    size: u32,
+    ret_len: u32,
+) -> u32 {
+    let _ = (handle, class, info, size);
+    if ret_len != 0 {
+        ctx.memory.write::<u32>(ret_len, 0);
+    }
+    STATUS_INVALID_INFO_CLASS
 }
