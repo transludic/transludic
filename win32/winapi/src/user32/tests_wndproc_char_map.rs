@@ -176,3 +176,51 @@ fn ansi_broadcast_to_an_ansi_procedure_round_trips() {
         },
     );
 }
+
+/// A W character message sent to an ANSI procedure is mapped as WINPROC_CallProcWtoA maps it,
+/// not as GetMessageA does: WM_CHAR keeps one byte of its low word (`WCHAR wch = wParam`), and
+/// WM_MENUCHAR, WM_CHARTOITEM and the other character messages map the low word and keep the
+/// high word (map_wparam_char_WtoA(wParam, 1)). Wine: dlls/user32/winproc.c:659-680.
+#[test]
+fn w_messages_to_an_ansi_procedure_keep_the_high_word_as_winproc_does() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::w_messages_to_an_ansi_procedure_keep_the_high_word_as_winproc_does"
+        ),
+        || {
+            const WM_MENUCHAR: u32 = 0x120;
+            const WM_CHARTOITEM: u32 = 0x2f;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, u32)>::new()));
+            let g = got.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                    if [WM_CHAR, WM_MENUCHAR, WM_CHARTOITEM].contains(&a[1]) {
+                        g.borrow_mut().push((a[1], a[2]));
+                    }
+                    ctx.cpu.regs.eax = u32::from(a[1] == WM_NCCREATE);
+                }))
+            });
+            let hwnd = window(ctx, false);
+            assert!(!hwnd.is_null());
+            // MAKEWPARAM('a', MF_POPUP): the flags reach the procedure.
+            SendMessageW(ctx, hwnd, WM_MENUCHAR, 0x0010_0061, 0);
+            // MAKEWPARAM(U+20AC, caret 5): 0x80 with the caret index.
+            SendMessageW(ctx, hwnd, WM_CHARTOITEM, 0x0005_20ac, 0);
+            // WM_CHAR: the low word only, one byte.
+            SendMessageW(ctx, hwnd, WM_CHAR, 0x0001_20ac, 0);
+            SendMessageW(ctx, hwnd, WM_CHAR, 0x0062_0061, 0);
+            assert_eq!(
+                *got.borrow(),
+                [
+                    (WM_MENUCHAR, 0x0010_0061),
+                    (WM_CHARTOITEM, 0x0005_0080),
+                    (WM_CHAR, 0x80),
+                    (WM_CHAR, 0x61)
+                ]
+            );
+        },
+    );
+}
