@@ -33,6 +33,7 @@ mod real;
 mod real_setargv;
 mod retrace;
 mod retro;
+mod sb_music;
 mod stubs;
 
 /// The payload of `super::exit` in tests: the exit code.
