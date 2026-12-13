@@ -137,6 +137,8 @@ mod tests_patblt;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
+mod tests_symbol_cmap;
+#[cfg(test)]
 mod tests_text_cp;
 #[cfg(test)]
 mod tests_text_cp_bench;
