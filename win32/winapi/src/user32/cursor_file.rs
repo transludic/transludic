@@ -172,6 +172,13 @@ fn ani_first_frame(b: &[u8]) -> Option<&[u8]> {
 /// could exhaust it).
 const MAX_CURSOR_FILE: u64 = 16 << 20;
 
+/// Whether `h` is a handle LoadCursorFromFile gave.
+pub(crate) fn is_file_cursor(h: u32) -> bool {
+    let n = NEXT.load(std::sync::atomic::Ordering::Relaxed);
+    h.checked_sub(FILE_CURSOR_BASE)
+        .is_some_and(|d| d & 3 == 0 && d >> 2 < n)
+}
+
 fn load_cursor_from_file(name: &str) -> HCURSOR {
     use std::io::{Read, Seek, SeekFrom};
     let path = crate::kernel32::resolve_path(name);

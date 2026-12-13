@@ -86,13 +86,19 @@ pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lP
 /// legacy host window among them. Strict import gate (StarCraft): it was unimplemented.
 #[win32_derive::dllexport]
 pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
+    enum_windows(ctx, top_level_windows(), lpEnumFunc, lParam, false)
+}
+
+/// The top-level windows, top first, the legacy host window among them (EnumWindows's, and
+/// BroadcastSystemMessage's recipients).
+pub(crate) fn top_level_windows() -> Vec<u32> {
     let mut list = Vec::new();
     let host = super::wnd::LEGACY_HOST_HWND;
     if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
         list.push(host);
     }
     list.extend(super::wnd::children(0));
-    enum_windows(ctx, list, lpEnumFunc, lParam, false)
+    list
 }
 
 /// Wine: dlls/win32u/dce.c NtUserGetUpdateRgn: the window's update region into `hRgn` (here its
