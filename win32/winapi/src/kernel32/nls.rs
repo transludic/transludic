@@ -871,14 +871,13 @@ pub fn WideCharToMultiByte(
     };
     let mut used_default = false;
     // Wine: dlls/kernelbase/locale.c wcstombs_cpsymbol: no flags, no default character or
-    // used flag, and a character without a byte fails the call.
+    // used flag; a size query is the source length, unchecked; else the characters that fit
+    // are stored one at a time and one without a byte fails the call there.
     if CodePage == CP_SYMBOL {
         let err = if dwFlags != 0 {
             ERROR_INVALID_FLAGS
         } else if lpDefaultChar.addr != 0 || lpUsedDefaultChar.addr != 0 {
             ERROR_INVALID_PARAMETER
-        } else if src.iter().any(|&u| symbol_byte(u).is_none()) {
-            1113 // ERROR_NO_UNICODE_TRANSLATION
         } else {
             0
         };
@@ -886,6 +885,25 @@ pub fn WideCharToMultiByte(
             super::set_last_error(err);
             return 0;
         }
+        if cbMultiByte == 0 {
+            return src.len() as i32;
+        }
+        let room = src.len().min(cbMultiByte as usize);
+        let fit = src.get(..room).unwrap_or_default();
+        let out: Vec<u8> = fit.iter().map_while(|&u| symbol_byte(u)).collect();
+        if !crate::guest::write_bytes(&mut ctx.memory, lpMultiByteStr.addr, &out) {
+            crate::guest::bad_pointer("WideCharToMultiByte", lpMultiByteStr.addr);
+            return 0;
+        }
+        if out.len() < room {
+            super::set_last_error(1113); // ERROR_NO_UNICODE_TRANSLATION
+            return 0;
+        }
+        if room < src.len() {
+            super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+            return 0;
+        }
+        return room as i32;
     }
     let out: Vec<u8> = if CodePage == CP_UTF8 {
         String::from_utf16_lossy(&src).into_bytes()
