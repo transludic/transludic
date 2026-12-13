@@ -878,8 +878,7 @@ fn semaphores() {
 /// ntdll/tests/rtl.c:3044-3052 (test_RtlInitializeCriticalSectionEx): a fresh section has
 /// LockCount -1, RecursionCount 0, LockSemaphore NULL and SpinCount 0 (one processor);
 /// kernel32/tests/sync.c:2996-3004: it can be entered, and DeleteCriticalSection leaves
-/// DebugInfo NULL. (rtl.c's DebugInfo == ~0 check after initializing is left out: winapi's
-/// sections have no debug info marker, which programs don't read.)
+/// DebugInfo NULL; after initializing it is the no-debug-info marker ~0 (rtl.c).
 #[test]
 fn delete_critical_section() {
     let mut ctx = context();
@@ -888,6 +887,7 @@ fn delete_critical_section() {
         ctx.memory.write::<u32>(cs + 4 * i, 0x1111_1111);
     }
     assert!(InitializeCriticalSectionAndSpinCount(&mut ctx, cs, 4000));
+    assert_eq!(ctx.memory.read::<u32>(cs), u32::MAX); // DebugInfo
     assert_eq!(ctx.memory.read::<u32>(cs + 4), u32::MAX); // LockCount
     assert_eq!(ctx.memory.read::<u32>(cs + 8), 0); // RecursionCount
     assert_eq!(ctx.memory.read::<u32>(cs + 16), 0); // LockSemaphore
