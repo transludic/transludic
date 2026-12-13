@@ -152,6 +152,8 @@ mod tests_tlj4;
 #[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
+mod tests_volguid;
+#[cfg(test)]
 mod tests_vprot;
 #[cfg(test)]
 mod tests_whiteout;
