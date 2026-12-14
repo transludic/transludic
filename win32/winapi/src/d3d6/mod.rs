@@ -98,8 +98,9 @@ pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
 
-/// MAKE_DDHRESULT(774) (Wine: include/d3d.h).
+/// MAKE_DDHRESULT(773) (Wine: include/d3d.h).
 pub const D3DERR_VIEWPORTDATANOTSET: u32 = 0x8876_0305;
+/// MAKE_DDHRESULT(774).
 pub const D3DERR_VIEWPORTHASNODEVICE: u32 = 0x8876_0306;
 
 /// D3DVERTEXBUFFERDESC dwCaps: the buffer was optimized (Wine: include/d3dtypes.h).

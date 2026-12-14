@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// map_blend and fixup_modulate follow Wine's TEXTUREMAPBLEND handling; the rest is this project's.
-// See NOTICE and doc/LICENSING.md.
+// map_blend and fixup_modulate follow Wine's TEXTUREMAPBLEND handling (dlls/ddraw/device.c), and
+// get_viewport (IDirect3DViewport3::GetViewport and GetViewport2) is ported from Wine's
+// d3d_viewport_GetViewport and d3d_viewport_GetViewport2 (dlls/ddraw/viewport.c); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/ddraw/device.c:
 //   Copyright (c) 1998-2004 Lionel Ulmer
 //   Copyright (c) 2002-2005 Christian Costa
 //   Copyright (c) 2006-2009, 2011-2013 Stefan Dösinger
 //   Copyright (c) 2008 Alexander Dorofeyev
+// Wine 12.0-rc1 dlls/ddraw/viewport.c:
+//   Copyright (c) 1998 Lionel Ulmer
+//   Copyright (c) 2006-2007 Stefan Dösinger
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -1747,6 +1752,11 @@ pub mod IDirect3DViewport3 {
     pub fn SetViewport(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport3::SetViewport");
         let d: [u32; 11] = ctx.memory.read(data);
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport: a dwSize other than
+        // sizeof(D3DVIEWPORT) is DDERR_INVALIDPARAMS (ddraw4.c 2051-2052, Windows too).
+        if d[0] != 44 {
+            return DDERR_INVALIDPARAMS;
+        }
         {
             let mut st = lock();
             let v = st.viewports.entry(this).or_default();
@@ -1891,6 +1901,11 @@ pub mod IDirect3DViewport3 {
         // D3DVIEWPORT2 { dwSize, dwX, dwY, dwWidth, dwHeight, dvClipX, dvClipY, dvClipWidth,
         // dvClipHeight, dvMinZ, dvMaxZ }.
         let d: [u32; 11] = ctx.memory.read(data);
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport2: a dwSize other than
+        // sizeof(D3DVIEWPORT2) is DDERR_INVALIDPARAMS (ddraw4.c 2053-2054, Windows too).
+        if d[0] != 44 {
+            return DDERR_INVALIDPARAMS;
+        }
         {
             let mut st = lock();
             let v = st.viewports.entry(this).or_default();

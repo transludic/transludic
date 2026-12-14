@@ -147,6 +147,7 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
             // Wine: device_process_message's WM_DISPLAYCHANGE -> device_parent_mode_changed
             // (ddraw's own mode sets do it inline: methods::display_changed skips those).
             WM_DISPLAYCHANGE if e.dll == "ddraw" => super::methods::display_changed(ctx, hwnd),
+            WM_DISPLAYCHANGE => crate::d3d6::display_changed(hwnd),
             _ => {}
         }
     }
