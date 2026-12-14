@@ -1004,3 +1004,7 @@ mod tests {
         assert_eq!(turn.serving, b);
     }
 }
+
+#[cfg(test)]
+#[path = "gil_wait_tests.rs"]
+mod gil_wait_tests;
