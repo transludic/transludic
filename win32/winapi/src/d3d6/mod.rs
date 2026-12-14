@@ -99,6 +99,7 @@ pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
 
 /// MAKE_DDHRESULT(774) (Wine: include/d3d.h).
+pub const D3DERR_VIEWPORTDATANOTSET: u32 = 0x8876_0305;
 pub const D3DERR_VIEWPORTHASNODEVICE: u32 = 0x8876_0306;
 
 /// D3DVERTEXBUFFERDESC dwCaps: the buffer was optimized (Wine: include/d3dtypes.h).
@@ -290,6 +291,9 @@ pub struct Viewport {
     /// dvMinZ and dvMaxZ as given: min_z/max_z are clamped to 0..1 for rendering, while
     /// ProcessVertices uses these (ddraw4.c test_process_vertices: dvMinZ 3, dvMaxZ -2).
     pub raw_z: [f32; 2],
+    /// The D3DVIEWPORT (version 1) or D3DVIEWPORT2 (version 2) as given: GetViewport and
+    /// GetViewport2 return it, or the other version converted from it.
+    pub raw: [u32; 11],
     pub set: bool,
     /// The background material's handle (SetBackground): Clear's color.
     pub background: u32,

@@ -1681,25 +1681,63 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn GetViewport(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport3::GetViewport");
+        get_viewport(ctx, this, data, 1)
+    }
+
+    // provenance: wine-port dlls/ddraw/viewport.c d3d_viewport_GetViewport, d3d_viewport_GetViewport2 (LGPL-2.1-or-later)
+    /// GetViewport (`version` 1, D3DVIEWPORT) and GetViewport2 (2, D3DVIEWPORT2): the viewport
+    /// as set, or the other version converted from it (Wine: d3d_viewport_GetViewport and
+    /// GetViewport2; issue 1700). Nothing set is D3DERR_VIEWPORTDATANOTSET. A dwSize other
+    /// than 44 is DDERR_INVALIDPARAMS, as on Windows (ddraw4.c 1899-1916 todo_wine; Wine
+    /// copies dwSize bytes).
+    fn get_viewport(ctx: &mut Context, this: u32, data: u32, version: u8) -> u32 {
+        if data == 0 || crate::Ptr::<u32>::new(data).read(&ctx.memory) != Some(44) {
+            return DDERR_INVALIDPARAMS;
+        }
         let v = lock().viewports.get(&this).copied().unwrap_or_default();
-        // D3DVIEWPORT { dwSize, dwX, dwY, dwWidth, dwHeight, dvScaleX, dvScaleY, dvMaxX,
-        // dvMaxY, dvMinZ, dvMaxZ }.
-        ctx.memory.write::<[u32; 11]>(
-            data,
+        if v.version == 0 {
+            return D3DERR_VIEWPORTDATANOTSET;
+        }
+        let p = v.raw;
+        let f = f32::from_bits;
+        let b = f32::to_bits;
+        let out = if v.version == version {
+            p
+        } else if version == 1 {
+            // From a D3DVIEWPORT2: dvScale = size / clip size, dvMaxX = clip width + clip x,
+            // dvMaxY = clip y, z 0..1.
             [
                 44,
-                v.x,
-                v.y,
-                v.w,
-                v.h,
-                (v.w as f32 / 2.0).to_bits(),
-                (v.h as f32 / 2.0).to_bits(),
-                1f32.to_bits(),
-                1f32.to_bits(),
-                v.min_z.to_bits(),
-                v.max_z.to_bits(),
-            ],
-        );
+                p[1],
+                p[2],
+                p[3],
+                p[4],
+                b(p[3] as f32 / f(p[7])),
+                b(p[4] as f32 / f(p[8])),
+                b(f(p[7]) + f(p[5])),
+                p[6],
+                b(0.0),
+                b(1.0),
+            ]
+        } else {
+            // From a D3DVIEWPORT: clip size = size / dvScale, centred on 0, z 0..1.
+            let cw = p[3] as f32 / f(p[5]);
+            let ch = p[4] as f32 / f(p[6]);
+            [
+                44,
+                p[1],
+                p[2],
+                p[3],
+                p[4],
+                b(-cw / 2.0),
+                b(ch / 2.0),
+                b(cw),
+                b(ch),
+                b(0.0),
+                b(1.0),
+            ]
+        };
+        ctx.memory.write::<[u32; 11]>(data, out);
         DD_OK
     }
 
@@ -1718,6 +1756,7 @@ pub mod IDirect3DViewport3 {
             v.scale = [d[5], d[6]].map(f32::from_bits);
             v.raw_z = [d[9], d[10]].map(f32::from_bits);
             v.version = 1;
+            v.raw = d;
             (v.min_z, v.max_z) = (f32::from_bits(d[9]), f32::from_bits(d[10]));
             if v.max_z <= v.min_z {
                 (v.min_z, v.max_z) = (0.0, 1.0);
@@ -1840,24 +1879,7 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn GetViewport2(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport3::GetViewport2");
-        let v = lock().viewports.get(&this).copied().unwrap_or_default();
-        ctx.memory.write::<[u32; 11]>(
-            data,
-            [
-                44,
-                v.x,
-                v.y,
-                v.w,
-                v.h,
-                v.clip[0].to_bits(),
-                v.clip[1].to_bits(),
-                v.clip[2].to_bits(),
-                v.clip[3].to_bits(),
-                v.min_z.to_bits(),
-                v.max_z.to_bits(),
-            ],
-        );
-        DD_OK
+        get_viewport(ctx, this, data, 2)
     }
 
     /// HRESULT (D3DVIEWPORT2 *data)
@@ -1876,6 +1898,7 @@ pub mod IDirect3DViewport3 {
             // given (viewport_activate maps its z range unclamped).
             v.raw_z = [d[9], d[10]].map(f32::from_bits);
             v.version = 2;
+            v.raw = d;
             (v.min_z, v.max_z) = (f32::from_bits(d[9]), f32::from_bits(d[10]));
             if v.max_z <= v.min_z {
                 (v.min_z, v.max_z) = (0.0, 1.0);
