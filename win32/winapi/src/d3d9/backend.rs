@@ -2581,10 +2581,11 @@ impl Backend {
                 let (mode, verts, idx) = match flat {
                     None => (mode, verts, idx),
                     Some((mode, order)) => {
-                        let chunks: Vec<&[u8]> = idx.chunks_exact(isz as usize).collect();
+                        let n = isz as usize;
                         let mut out = Vec::with_capacity(idx.len());
                         for &i in &order {
-                            if let Some(c) = chunks.get(i) {
+                            let at = i.wrapping_mul(n);
+                            if let Some(c) = idx.get(at..at.wrapping_add(n)) {
                                 out.extend_from_slice(c);
                             }
                         }

@@ -73,13 +73,13 @@ pub fn flat_order(prim: u32, n: usize) -> Option<(u32, Vec<usize>)> {
     let at = |i: usize, k: usize, d: usize| i.wrapping_mul(k).wrapping_add(d);
     let tris = n.saturating_sub(2);
     let order: Vec<usize> = match prim {
-        2 => (0..n / 2)
+        2 => (0..n >> 1)
             .flat_map(|i| [at(i, 2, 1), at(i, 2, 0)])
             .collect(),
         3 => (0..n.saturating_sub(1))
             .flat_map(|i| [at(i, 1, 1), i])
             .collect(),
-        4 => (0..n / 3)
+        4 => (0..n.checked_div(3).unwrap_or(0))
             .flat_map(|i| [at(i, 3, 1), at(i, 3, 2), at(i, 3, 0)])
             .collect(),
         // GL draws strip triangle i as (i, i+1, i+2), odd ones as (i+1, i, i+2).
