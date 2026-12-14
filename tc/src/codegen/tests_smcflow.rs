@@ -214,10 +214,14 @@ fn patched_branch_displacement_is_a_variant() {
     // The variant's target and the fall-through are gotos inside the function, not nested
     // dispatch calls (a long loop through them would grow the stack).
     assert!(!text.contains("ctx.dispatch("), "{text}");
-    assert!(
-        text.contains("fn_00001800") || text.contains("0x1810"),
-        "{text}"
-    );
+    assert!(!text.contains("return fn_"), "{text}");
+    // The structurer places 1810 (inc edx; jmp 1800h) inside the variant's arm.
+    let arm = text.split("(1 retargets)").nth(1).unwrap_or_default();
+    let arm = arm
+        .split("translation_gap(ctx, 0x1801")
+        .next()
+        .unwrap_or_default();
+    assert!(arm.contains("regs.edx = inc(regs.edx"), "{text}");
     // Other bytes still run in the interpreter.
     assert!(
         text.contains("translation_gap(ctx, 0x1801, \"smc: "),

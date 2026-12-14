@@ -1965,7 +1965,12 @@ impl<'a> CodeGen<'a> {
         if let Some((site, alts, exit)) = retargets {
             let mut arms = String::new();
             for (c, t) in &alts {
+                // Only a jump inside the function: a goto elsewhere is a call (another
+                // function) or ctx.dispatch, so those run in the interpreter instead.
+                let inside = |a: u32| f.blocks.contains(&a);
                 let go = match (flow, &cond) {
+                    _ if !inside(*t) => exit.clone(),
+                    (FlowControl::ConditionalBranch, _) if !inside(next) => exit.clone(),
                     (FlowControl::UnconditionalBranch, _) => {
                         format!("{{ {} }}", self.goto(f, part, mode, *t))
                     }
