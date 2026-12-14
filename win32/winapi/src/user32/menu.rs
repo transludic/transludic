@@ -1763,9 +1763,11 @@ pub fn SetMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
         return true;
     }
     super::SetWindowLongA(ctx, hWnd, -12, hMenu);
-    // Wine: dlls/win32u/menu.c NtUserSetMenu: SetWindowPos(SWP_FRAMECHANGED), so the client
-    // area is recomputed with (or without) the bar (issue 1697: ClientToScreen now uses it).
-    super::wnd::recalc_client(hWnd.to_raw());
+    // Wine: dlls/win32u/menu.c NtUserSetMenu: SetWindowPos(NOSIZE|NOMOVE|NOACTIVATE|NOZORDER|
+    // FRAMECHANGED), so the client area is recomputed with (or without) the bar, the host canvas
+    // refit to it and the position messages sent (issue 1697: ClientToScreen uses it).
+    const SWP_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x10 | 0x20;
+    super::SetWindowPos(ctx, hWnd, 0, 0, 0, 0, 0, SWP_FLAGS);
     true
 }
 

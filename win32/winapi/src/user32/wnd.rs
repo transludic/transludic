@@ -1673,8 +1673,23 @@ pub fn GetWindowRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
             .write(&mut ctx.memory, super::desktop_rect())
             .is_some();
     }
-    let Some(rect) = with_window(hWnd, |w| w.rect) else {
+    let Some((rect, style, parent)) = with_window(hWnd, |w| (w.rect, w.style, w.parent)) else {
         return false;
+    };
+    // Wine: dlls/win32u/window.c get_window_rect -> get_window_rects(COORDS_SCREEN): a child's
+    // rect (kept in its parent's client coordinates) moved by the parent's client origin on the
+    // screen (issue 1697: GetWindowRect + ScreenToClient(parent) gives back its position).
+    let rect = match (style & WS_CHILD != 0)
+        .then(|| client_offset(parent))
+        .flatten()
+    {
+        Some((dx, dy)) => RECT {
+            left: rect.left.wrapping_add(dx),
+            top: rect.top.wrapping_add(dy),
+            right: rect.right.wrapping_add(dx),
+            bottom: rect.bottom.wrapping_add(dy),
+        },
+        None => rect,
     };
     lpRect.write(&mut ctx.memory, rect).is_some()
 }

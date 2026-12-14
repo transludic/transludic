@@ -155,26 +155,46 @@ fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
     // screen position less its client origin (the canvas position for a windowed host window),
     // WM_MOUSEWHEEL's the screen position (wheel). Wine: server/queue.c queue_mouse_message
     // (msg->x/y: screen), dlls/win32u/message.c process_mouse_message (map to the client).
-    let (ox, oy) = super::window::canvas_origin();
-    let (sx, sy) = (
-        (message.x as i32).wrapping_add(ox),
-        (message.y as i32).wrapping_add(oy),
-    );
-    let (cx, cy) = super::wnd::client_offset(hwnd.to_raw())
-        .map_or((message.x as i32, message.y as i32), |(hx, hy)| {
-            (sx.wrapping_sub(hx), sy.wrapping_sub(hy))
-        });
-    MSG {
+    let (pt, lParam) = mouse_coords(hwnd, message.x as i32, message.y as i32);
+    let msg = MSG {
         hwnd,
         message: wm as u32,
         wParam: wParam.bits(),
-        lParam: (cy as u16 as u32) << 16 | cx as u16 as u32,
+        lParam,
         // When the event happened, where the host knows (the page's event.timeStamp), else now.
         // Wine: server/queue.c queue_mouse_message (input->mouse.time, else the cursor's last
         // change).
         time: message.time.unwrap_or_else(|| host::host().time()),
-        pt: POINT { x: sx, y: sy },
+        pt,
+    };
+    let (cx, cy) = (lParam as u16 as i16, (lParam >> 16) as u16 as i16);
+    if msg.message != WM::MOUSEWHEEL as u32 && (cx < 0 || cy < 0) {
+        // Windows hit-tests a point outside the client area (WM_NCHITTEST) and sends WM_NC*
+        // messages (HTCAPTION over a framed window's caption) unless the mouse is captured
+        // (Wine: dlls/win32u/message.c process_mouse_message); here it stays a client message.
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "a mouse message over the caption/frame is sent as a client message, negative lParam (Windows: WM_NC* after WM_NCHITTEST)"
+        );
     }
+    msg
+}
+
+/// A mouse message's pt and lParam for the canvas position (x, y): pt the screen position
+/// (canvas + canvas_origin), lParam hwnd's client coordinates (the screen position less its
+/// client origin; the canvas position for an unknown window). Shared by mouse_msg and the
+/// MouseTo moves (cursor_to, whose positions may be past the canvas: not clamped).
+fn mouse_coords(hwnd: HWND, x: i32, y: i32) -> (POINT, u32) {
+    let (ox, oy) = super::window::canvas_origin();
+    let (sx, sy) = (x.wrapping_add(ox), y.wrapping_add(oy));
+    let (cx, cy) = super::wnd::client_offset(hwnd.to_raw()).map_or((x, y), |(hx, hy)| {
+        (sx.wrapping_sub(hx), sy.wrapping_sub(hy))
+    });
+    (
+        POINT { x: sx, y: sy },
+        (cy as u16 as u32) << 16 | cx as u16 as u32,
+    )
 }
 
 fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
@@ -750,14 +770,17 @@ impl MessageQueue {
         let wParam = mouse_msg(WM::MOUSEMOVE, hwnd, &input.mouse.at(0, 0)).wParam;
         for &(px, py) in &path {
             input.move_to(px, py);
+            // pt and lParam as every mouse message's (mouse_msg; issue 1697: the touch path's
+            // moves agree with GetCursorPos and the pointer's own messages).
+            let (pt, lParam) = mouse_coords(hwnd, px, py);
             self.push_back(
                 MSG {
                     hwnd,
                     message: WM::MOUSEMOVE as u32,
                     wParam,
-                    lParam: (py as u16 as u32) << 16 | px as u16 as u32,
+                    lParam,
                     time: 0,
-                    pt: POINT { x: px, y: py },
+                    pt,
                 },
                 QS_MOUSEMOVE,
             );

@@ -3397,6 +3397,8 @@ pub mod IDirect3D9 {
         // wined3d_swapchain_init, desc->device_window ? : create_parms.focus_window).
         let window = if pp[7] != 0 { pp[7] } else { hFocusWindow };
         crate::user32::set_device_window(device, Some(window));
+        // A fullscreen device: the canvas is the screen (user32 canvas_origin, issue 1697).
+        crate::user32::set_device_fullscreen(device, pp[8] == 0);
         // The page can now tell this program of a lost device (DEVICE_STATE). Wine:
         // dlls/d3d9/directx.c d3d9_CreateDevice: the device is calloc'd, so it starts in
         // D3D9_DEVICE_STATE_OK (0, d3d9_private.h), as DEVICE_STATE does.
@@ -3882,6 +3884,7 @@ pub mod IDirect3DDevice9 {
         if window != 0 {
             crate::user32::set_device_window(this, Some(window));
         }
+        crate::user32::set_device_fullscreen(this, pp[8] == 0);
         let mut state = lock();
         state.present_params = pp;
         // Wine: device.c d3d9_device_reset: a block being recorded is dropped (state blocks the

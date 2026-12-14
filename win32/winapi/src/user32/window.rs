@@ -163,7 +163,24 @@ pub fn set_device_window(device: u32, window: Option<u32>) {
         }
         None => {
             devices.remove(&device);
+            set_device_fullscreen(device, false);
         }
+    }
+}
+
+/// The Direct3D 8/9 device that is fullscreen (Windowed FALSE), 0 for none (canvas_origin).
+static FULLSCREEN_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Direct3D 8/9 `device` was made or Reset fullscreen (Windowed FALSE) or not, or released
+/// (not). While one is, the canvas is the screen (canvas_origin 0), as under exclusive
+/// DirectDraw: its back buffer is the screen (Wine: dlls/d3d9/tests/device.c test_window_style,
+/// the device window at fullscreen_rect).
+pub fn set_device_fullscreen(device: u32, fullscreen: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if fullscreen {
+        FULLSCREEN_DEVICE.store(device, Relaxed);
+    } else {
+        let _ = FULLSCREEN_DEVICE.compare_exchange(device, 0, Relaxed, Relaxed);
     }
 }
 
@@ -1700,8 +1717,9 @@ pub fn GetCursor(_ctx: &mut Context) -> u32 {
 /// Where the host canvas's (0,0) is on the screen. While the canvas shows the host window's
 /// client area (a windowed program, a DDSCL_NORMAL primary's included: ddraw present_origin),
 /// that client area's screen origin, so screen = canvas + it; while the canvas is the screen (a
-/// display mode's canvas, DirectDraw's exclusive window being fit to the mode, or exclusive
-/// DirectDraw: the primary is the screen), (0,0). The cursor (input.mouse) and DirectInput
+/// display mode's canvas, DirectDraw's exclusive window being fit to the mode, exclusive
+/// DirectDraw: the primary is the screen, or a fullscreen Direct3D 8/9 device: its back buffer
+/// is), (0,0). The cursor (input.mouse) and DirectInput
 /// stay in canvas coordinates; GetCursorPos, SetCursorPos, MSG.pt and GetMessagePos convert.
 pub(crate) fn canvas_origin() -> (i32, i32) {
     let host = {
@@ -1722,7 +1740,11 @@ pub(crate) fn canvas_origin() -> (i32, i32) {
 /// canvas_origin for host window `hwnd` whose canvas has a display mode's size (`mode_canvas`)
 /// or not.
 pub(crate) fn canvas_origin_of(hwnd: u32, mode_canvas: bool) -> (i32, i32) {
-    if mode_canvas || super::fullscreen::covering_mode() || crate::ddraw::another_exclusive(0) {
+    if mode_canvas
+        || super::fullscreen::covering_mode()
+        || crate::ddraw::another_exclusive(0)
+        || FULLSCREEN_DEVICE.load(std::sync::atomic::Ordering::Relaxed) != 0
+    {
         return (0, 0);
     }
     super::wnd::client_offset(hwnd).unwrap_or((0, 0))
