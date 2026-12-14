@@ -296,11 +296,13 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
                         disabled: None,
                         vis: None,
                     });
-                    list.len() - 1
+                    list.len().saturating_sub(1)
                 }
             };
             flags |= DCX_NORESETATTRS;
-            let d = &mut list[i];
+            let Some(d) = list.get_mut(i) else {
+                return HDC::null();
+            };
             if d.hwnd != hwnd {
                 // (Wine: "we should free dce->clip_rgn here, but Windows apparently doesn't".)
                 d.flags &= !(DCX_EXCLUDERGN | DCX_INTERSECTRGN);
@@ -332,7 +334,9 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
             }
             match found.or(empty) {
                 Some(i) => {
-                    let d = &mut list[i];
+                    let Some(d) = list.get_mut(i) else {
+                        return HDC::null();
+                    };
                     d.in_use = true;
                     // Enabled again (DCHF_ENABLEDC): back into gdi32's table.
                     if let Some(dc) = d.disabled.take() {
@@ -355,13 +359,15 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
                         disabled: None,
                         vis: None,
                     });
-                    list.len() - 1
+                    list.len().saturating_sub(1)
                 }
             }
         }
     };
 
-    let d = &mut list[index];
+    let Some(d) = list.get_mut(index) else {
+        return HDC::null();
+    };
     if flags & (DCX_INTERSECTRGN | DCX_EXCLUDERGN) != 0 {
         // A changed extra clip region replaces (deletes) the old one.
         if d.clip_rgn != clip_rgn || (flags ^ d.flags) & (DCX_INTERSECTRGN | DCX_EXCLUDERGN) != 0 {
