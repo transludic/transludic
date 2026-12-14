@@ -22,17 +22,29 @@ use crate::{
 #[win32_derive::dllexport]
 pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
     const HWND_BROADCAST: u32 = 0xffff;
+    const HWND_TOPMOST: u32 = 0xffff_ffff;
+    const HWND_MESSAGE: u32 = 0xffff_fffd;
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    // Wine: dlls/win32u/win32u_private.h is_broadcast (HWND_BROADCAST or HWND_TOPMOST).
+    let is_broadcast = |h: u32| h == HWND_BROADCAST || h == HWND_TOPMOST;
     let (child, parent) = (hWndChild.to_raw(), hWndNewParent.to_raw());
-    if child == HWND_BROADCAST || parent == HWND_BROADCAST {
+    if is_broadcast(child) || is_broadcast(parent) {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return HWND::null();
     }
-    let parent = if parent == 0 {
-        super::DESKTOP_HWND
-    } else {
-        parent
+    let parent = match parent {
+        0 => super::DESKTOP_HWND,
+        // Wine: dlls/win32u/window.c NtUserSetParent maps HWND_MESSAGE to the message-only
+        // parent; there's none here, so the window becomes top-level (as CreateWindowEx's).
+        HWND_MESSAGE => {
+            crate::faked::faked!(
+                "user32",
+                "SetParent(HWND_MESSAGE): a message-only window is a top-level window here"
+            );
+            super::DESKTOP_HWND
+        }
+        p => p,
     };
     if parent != super::DESKTOP_HWND && !super::wnd::is_window(parent) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);

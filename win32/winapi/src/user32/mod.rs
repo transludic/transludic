@@ -139,6 +139,8 @@ mod tests_screen_coords;
 #[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
+mod tests_set_parent;
+#[cfg(test)]
 mod tests_show_noactivate;
 #[cfg(test)]
 mod tests_show_window_state;
