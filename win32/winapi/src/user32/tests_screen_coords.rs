@@ -303,3 +303,139 @@ fn a_mode_pinned_canvas_is_the_screen() {
         },
     );
 }
+
+/// GetWindowRect of a WS_CHILD is in screen coordinates (Wine: dlls/win32u/window.c
+/// get_window_rect -> get_window_rects(COORDS_SCREEN)), so the usual idiom GetWindowRect(child)
+/// then MapWindowPoints(NULL, parent) gives back its place in the parent's client area.
+#[test]
+fn a_childs_window_rect_is_in_screen_coordinates() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_childs_window_rect_is_in_screen_coordinates"
+        ),
+        || {
+            const RC: u32 = 0x1_0c00;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let parent = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, [10, 10, 640, 480], 0);
+            let child = create(ctx, WS_CHILD | WS_VISIBLE, [20, 30, 100, 50], parent);
+            assert_ne!(child, 0);
+            assert!(GetWindowRect(ctx, HWND::from_raw(child), Ptr::new(RC)));
+            let r: [i32; 4] = ctx.memory.read(RC);
+            let (l, t) = (10 + INSET.0 + 20, 10 + INSET.1 + 30);
+            assert_eq!(r, [l, t, l + 100, t + 50]);
+            let (_, back) = map_rect(ctx, 0, parent, r);
+            assert_eq!(back, [20, 30, 120, 80]);
+            // A top-level window's rect is unchanged: already in screen coordinates.
+            assert!(GetWindowRect(ctx, HWND::from_raw(parent), Ptr::new(RC)));
+            let r: [i32; 4] = ctx.memory.read(RC);
+            assert_eq!(r, [10, 10, 650, 490]);
+        },
+    );
+}
+
+/// The host's MouseTo (the page's tap/touch path) for a program that draws its own cursor
+/// from WM_MOUSEMOVE distances: each move it queues converts as any mouse message does, pt the
+/// screen position (canvas + the client origin) and lParam the canvas (client) position.
+#[test]
+fn mouse_to_moves_carry_screen_pt_and_client_lparam() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::mouse_to_moves_carry_screen_pt_and_client_lparam"
+        ),
+        || {
+            const M: u32 = 0x1_0b00;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let h = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, [10, 10, 640, 480], 0);
+            assert_ne!(h, 0);
+            let (ox, oy) = (10 + INSET.0, 10 + INSET.1);
+            ShowCursor(ctx, false);
+            assert!(SetCursorPos(ctx, 100, 100));
+            let (x0, y0) = canvas_cursor();
+            assert!(crate::user32::state().input.borrow().mouse.drives_own());
+            crate::user32::state()
+                .message_queue
+                .borrow_mut()
+                .enqueue_message(host::Message::MouseTo {
+                    x: 5,
+                    y: 7,
+                    home: false,
+                });
+            let mut last = None;
+            let mut n = 0;
+            while PeekMessageA(ctx, Ptr::new(M), HWND::null(), 0x0200, 0x0200, 1) {
+                let m: [u32; 7] = ctx.memory.read(M);
+                let (lx, ly) = (m[3] as u16 as i16 as i32, (m[3] >> 16) as u16 as i16 as i32);
+                let pt = (m[5] as i32, m[6] as i32);
+                assert_eq!(pt, (lx + ox, ly + oy), "move {n}");
+                last = Some(((lx, ly), pt));
+                n += 1;
+            }
+            assert!(n > 0);
+            assert_eq!(last, Some(((x0, y0), (x0 + ox, y0 + oy))));
+        },
+    );
+}
+
+/// A fullscreen (Windowed FALSE) Direct3D 9 device makes the canvas the screen, as exclusive
+/// DirectDraw does: the back buffer is the screen, so GetCursorPos is the back-buffer (canvas)
+/// position, and WM_MOUSEMOVE's lParam that less the framed window's client origin (Wine:
+/// dlls/d3d9/tests/device.c test_window_style: the device window is at fullscreen_rect and
+/// keeps its style). A Reset to windowed puts the canvas back at the client origin.
+#[test]
+fn a_fullscreen_d3d9_device_makes_the_canvas_the_screen() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_fullscreen_d3d9_device_makes_the_canvas_the_screen"
+        ),
+        || {
+            use crate::d3d9::{Direct3DCreate9, IDirect3D9, IDirect3DDevice9};
+            const A: u32 = 0x1_0d00;
+            const OUT: u32 = 0x1_0e00;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            unsafe {
+                IDirect3D9::VTABLE = 0x1_0f00;
+                IDirect3DDevice9::VTABLE = 0x1_0f04;
+                crate::d3d9::IDirect3DSurface9::VTABLE = 0x1_0f08;
+                crate::d3d9::IDirect3DSwapChain9::VTABLE = 0x1_0f0c;
+                let ret = crate::test_util::RET;
+                crate::d3d9::IDirect3DVertexDeclaration9::VTABLE = ret;
+                crate::d3d9::IDirect3DStateBlock9::VTABLE = ret;
+            }
+            let h = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, [10, 10, 640, 480], 0);
+            assert_ne!(h, 0);
+            let (ox, oy) = (10 + INSET.0, 10 + INSET.1);
+            let d3d = Direct3DCreate9(ctx, 32);
+            // 16x16 X8R8G8B8, one back buffer, DISCARD, Windowed FALSE.
+            let mut pp = [0u32; 14];
+            (pp[0], pp[1], pp[2], pp[3], pp[6], pp[8]) = (16, 16, 22, 1, 1, 0);
+            ctx.memory.write(A, pp);
+            assert_eq!(IDirect3D9::CreateDevice(ctx, d3d, 0, 1, h, 0x40, A, OUT), 0);
+            let dev: u32 = ctx.memory.read(OUT);
+            assert!(SetCursorPos(ctx, 100, 100));
+            assert_eq!(canvas_cursor(), (100, 100));
+            assert_eq!(cursor(ctx), (100, 100));
+            move_to(50, 60);
+            let (_, lparam, pt) = take_mouse(ctx);
+            assert_eq!(pt, (50, 60));
+            assert_eq!(lparam, makelong(50 - ox, 60 - oy));
+            // Back to windowed: the canvas is the client area again.
+            pp[8] = 1;
+            ctx.memory.write(A, pp);
+            assert_eq!(IDirect3DDevice9::Reset(ctx, dev, A), 0);
+            assert_eq!(cursor(ctx), (50 + ox, 60 + oy));
+            // Fullscreen again, then the device released: windowed.
+            pp[8] = 0;
+            ctx.memory.write(A, pp);
+            assert_eq!(IDirect3DDevice9::Reset(ctx, dev, A), 0);
+            assert_eq!(cursor(ctx), (50, 60));
+            assert_eq!(IDirect3DDevice9::Release(ctx, dev), 0);
+            assert_eq!(cursor(ctx), (50 + ox, 60 + oy));
+        },
+    );
+}
