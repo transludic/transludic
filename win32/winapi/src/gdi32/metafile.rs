@@ -325,6 +325,7 @@ pub fn CreateMetaFileA(_ctx: &mut Context, file: u32) -> HDC {
     create_metafile(file)
 }
 
+// Wine: dlls/gdi32/metadc.c CreateMetaFileW
 #[win32_derive::dllexport]
 pub fn CreateMetaFileW(_ctx: &mut Context, file: u32) -> HDC {
     create_metafile(file)
@@ -353,6 +354,7 @@ pub fn CreateEnhMetaFileA(_ctx: &mut Context, hdc: HDC, file: u32, rect: u32, de
     create_enh_metafile(hdc, file, rect, desc)
 }
 
+// Wine: dlls/gdi32/emfdc.c CreateEnhMetaFileW
 #[win32_derive::dllexport]
 pub fn CreateEnhMetaFileW(_ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
     create_enh_metafile(hdc, file, rect, desc)
@@ -411,7 +413,7 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             push_u16(&mut bits, MEMORYMETAFILE);
             push_u16(&mut bits, METAHEADER_WORDS);
             push_u16(&mut bits, METAVERSION);
-            let words = METAHEADER_SIZE.saturating_add(records.len()) / 2;
+            let words = METAHEADER_SIZE.saturating_add(records.len()) >> 1;
             push_u32(&mut bits, u32::try_from(words).unwrap_or(u32::MAX));
             push_u16(&mut bits, u16::try_from(slots.len()).unwrap_or(u16::MAX));
             push_u32(&mut bits, max_record);
@@ -476,8 +478,8 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             for x in [
                 w,
                 h,
-                w.saturating_mul(254) / 960,
-                h.saturating_mul(254) / 960,
+                w.saturating_mul(254).checked_div(960).unwrap_or(0),
+                h.saturating_mul(254).checked_div(960).unwrap_or(0),
             ] {
                 push_u32(&mut bits, x); // szlDevice, szlMillimeters (96 dpi)
             }
@@ -485,8 +487,8 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             push_u32(&mut bits, 0); // offPixelFormat
             push_u32(&mut bits, 0); // bOpenGL
             for x in [
-                w.saturating_mul(254_000) / 960,
-                h.saturating_mul(254_000) / 960,
+                w.saturating_mul(254_000).checked_div(960).unwrap_or(0),
+                h.saturating_mul(254_000).checked_div(960).unwrap_or(0),
             ] {
                 push_u32(&mut bits, x); // szlMicrometers
             }
@@ -608,8 +610,8 @@ pub fn SetMetaFileBitsEx(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
         return HGDIOBJ::null();
     }
     let mut bits = src.to_vec();
-    if let Some(t) = bits.get_mut(0..2) {
-        t.copy_from_slice(&MEMORYMETAFILE.to_le_bytes());
+    if let [lo, hi, ..] = bits.as_mut_slice() {
+        [*lo, *hi] = MEMORYMETAFILE.to_le_bytes();
     }
     // mtSize from the header, not the buffer size, when it fits (Wine: mh->mtSize * 2).
     if let Some(words) = u32_at(&bits, 6) {

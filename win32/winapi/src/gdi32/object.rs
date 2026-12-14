@@ -663,6 +663,7 @@ pub(crate) fn forget_dc_palette(hdc: HDC) {
 
 /// How many entries of the selected palette changed the system palette: none (the screen's
 /// colors are DirectDraw's palette, or true color).
+// Wine: dlls/gdi32/objects.c RealizePalette (METADC_RealizePalette, EMFDC_RealizePalette)
 #[win32_derive::dllexport]
 pub fn RealizePalette(_ctx: &mut Context, hdc: HDC) -> u32 {
     // A metafile DC records it: WMF answers TRUE, EMF 0 (metafile.rs).
