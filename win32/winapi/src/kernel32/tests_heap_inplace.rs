@@ -169,3 +169,74 @@ fn freed_body() {
         }
     }
 }
+
+/// Issue 1813 item 4. Wine: dlls/ntdll/heap.c RtlSizeHeap and RtlFreeHeap -> unsafe_block_from_ptr
+/// (a free block isn't valid): HeapSize of a freed pointer is ~0 and HeapFree of one is FALSE,
+/// both with ERROR_INVALID_PARAMETER, for a block waiting in a bin (100 bytes) and one back in
+/// the free list (0x800). The double free leaves the block in its bin once: two allocations
+/// after it are distinct.
+#[test]
+fn size_and_free_of_a_freed_block_are_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::size_and_free_of_a_freed_block_are_refused"
+        ),
+        freed_size_free_body,
+    );
+}
+
+fn freed_size_free_body() {
+    let mut ctx = context_of(0x40000);
+    kernel32::init_state(0, 0..0);
+    kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0x20000);
+    let ctx = &mut ctx;
+
+    for bytes in [100, 0x800] {
+        let p = alloc(ctx, bytes);
+        let q = alloc(ctx, 16);
+        assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+        kernel32::set_last_error(0xdead_beef);
+        assert_eq!(size(ctx, p), u32::MAX, "HeapSize {bytes:#x}");
+        assert_eq!(kernel32::last_error(), 87);
+        kernel32::set_last_error(0xdead_beef);
+        assert!(!HeapFree(ctx, HEAP, 0, Ptr::new(p)), "HeapFree {bytes:#x}");
+        assert_eq!(kernel32::last_error(), 87);
+        let a = alloc(ctx, bytes);
+        let b = alloc(ctx, bytes);
+        assert_ne!(a, b);
+        for x in [a, b, q] {
+            assert!(HeapFree(ctx, HEAP, 0, Ptr::new(x)));
+        }
+    }
+}
+
+/// Wine's dlls/kernel32/tests/heap.c 307-314: HeapReAlloc(ptr, 0) of a 1-byte block (no flags)
+/// gives a block of size 0, and HeapFree of the original pointer then succeeds: a shrink stays in
+/// place (Wine heap.c RtlReAllocateHeap -> heap_resize_block).
+#[test]
+fn shrink_without_flags_stays_in_place() {
+    in_own_process(
+        concat!(module_path!(), "::shrink_without_flags_stays_in_place"),
+        shrink_body,
+    );
+}
+
+fn shrink_body() {
+    let mut ctx = context_of(0x40000);
+    kernel32::init_state(0, 0..0);
+    kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0x20000);
+    let ctx = &mut ctx;
+
+    for (from, to) in [(1, 0)] {
+        let p = alloc(ctx, from);
+        let q = realloc(ctx, HEAP_FLAGS::empty(), p, to);
+        assert_eq!(q, p, "{from:#x}->{to:#x}");
+        assert_eq!(size(ctx, q), to);
+        kernel32::set_last_error(0xdead_beef);
+        assert!(
+            HeapFree(ctx, HEAP, 0, Ptr::new(p)),
+            "HeapFree after {from:#x}->{to:#x}"
+        );
+    }
+}
