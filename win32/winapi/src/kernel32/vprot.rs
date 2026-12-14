@@ -23,6 +23,9 @@ const PAGE: u32 = 0x1000;
 struct Region {
     alloc_prot: u32,
     pages: Vec<u16>,
+    /// A heap's first segment (HeapCreate's): its blocks may run on into the segment the heap
+    /// grew next to it, so VirtualProtect clips a range there to the region (see protect).
+    heap: bool,
 }
 
 /// Reservations by base address.
@@ -81,8 +84,17 @@ pub fn reserved(base: u32, size: u32, alloc_type: u32, prot: u32) {
         Region {
             alloc_prot: prot,
             pages: vec![page; n],
+            heap: false,
         },
     );
+}
+
+/// HeapCreate's first segment at `base`: `size` bytes committed with `prot`, as one allocation.
+pub fn reserved_heap(base: u32, size: u32, prot: u32) {
+    reserved(base, size, MEM_COMMIT, prot);
+    if let Some(region) = regions().get_mut(&base) {
+        region.heap = true;
+    }
 }
 
 /// VirtualAlloc(MEM_COMMIT) at `addr` inside a reservation: those pages are committed with
@@ -147,8 +159,21 @@ pub fn protect(addr: u32, size: u32, prot: u32) -> Option<Result<u32, u32>> {
     let mut r = regions();
     let base = region_of(&r, addr)?;
     let region = r.get_mut(&base)?;
-    let Some(pages) = page_span(base, region.pages.len(), addr, size.max(1))
-        .and_then(|s| region.pages.get_mut(s))
+    let mut size = size.max(1);
+    let region_end = u64::from(base).saturating_add((region.pages.len() as u64) << 12);
+    let range_end = u64::from(addr).saturating_add(u64::from(size));
+    if region.heap && range_end > region_end {
+        // A heap block straddling the first segment and a growth segment after it: the pages
+        // past the region are untracked (left as they are), as they were before HeapCreate's
+        // reservation was tracked.
+        crate::faked::faked!(
+            "kernel32",
+            "VirtualProtect: a range running out of a heap's first segment is clipped to it (Windows heaps never straddle segments)"
+        );
+        size = u32::try_from(region_end.saturating_sub(u64::from(addr))).unwrap_or(size);
+    }
+    let Some(pages) =
+        page_span(base, region.pages.len(), addr, size).and_then(|s| region.pages.get_mut(s))
     else {
         return Some(Err(487));
     };

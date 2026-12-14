@@ -83,12 +83,12 @@ pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes:
 #[win32_derive::dllexport]
 pub fn HeapCreate(
     ctx: &mut Context,
-    _flOptions: u32, /* HEAP_FLAGS */
+    flOptions: u32, /* HEAP_FLAGS */
     dwInitialSize: u32,
     dwMaximumSize: u32,
 ) -> HANDLE {
-    // Currently none of the flags will affect behavior, but we might need to revisit this
-    // with exceptions or threads support...
+    // Of the flags only HEAP_CREATE_ENABLE_EXECUTE changes anything (the protection VirtualQuery
+    // reports); HEAP_NO_SERIALIZE and HEAP_GENERATE_EXCEPTIONS don't.
     // The heap grows as needed (heap.rs), so its first segment needn't be large.
     // Wine: dlls/ntdll/heap.c RtlCreateHeap reserves the heap's first subheap with
     // NtAllocateVirtualMemory, so a heap (its handle) starts on a 64 KiB boundary (kernel32
@@ -112,7 +112,24 @@ pub fn HeapCreate(
     // committed here: the heap carves blocks anywhere in it, and Wine's own committed size
     // differs from Windows' (a todo_wine there, heap.c 3738-3740). Segments the heap grows
     // later stay untracked.
-    super::vprot::reserved(addr, size, super::vprot::MEM_COMMIT, 0x04); // PAGE_READWRITE
+    crate::faked::faked!(
+        "kernel32",
+        "HeapCreate: VirtualQuery reports the whole reservation committed (Windows commits the initial size and grows the commit)"
+    );
+    if dwMaximumSize != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "HeapCreate: a heap with a maximum size still grows past it (Windows fails the allocation)"
+        );
+    }
+    // Wine: RtlCreateHeap get_protection_type: HEAP_CREATE_ENABLE_EXECUTE (0x40000) is
+    // PAGE_EXECUTE_READWRITE, else PAGE_READWRITE.
+    let prot = if flOptions & 0x0004_0000 != 0 {
+        0x40
+    } else {
+        0x04
+    };
+    super::vprot::reserved_heap(addr, size, prot);
     let heap = Heap::at("HeapCreate", addr, size, 4 << 20);
     kernel32::lock().heaps.insert(addr, heap);
     addr
@@ -168,6 +185,9 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
 pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
     if state.heaps.remove(&hHeap).is_some() {
+        drop(state);
+        // VirtualQuery no longer reports HeapCreate's reservation.
+        super::vprot::released(hHeap);
         crate::faked::faked!(
             "kernel32",
             "HeapDestroy: the heap's memory stays reserved (not unmapped)"
