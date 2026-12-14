@@ -1918,6 +1918,17 @@ impl<'a> CodeGen<'a> {
             self.line(close);
             return;
         }
+        // A rewritten terminator (a jcc patched into jmp, a branch's displacement, ret's count;
+        // issues 1764/1765): its bytes are checked as block mode checks them, the interpreter
+        // running it otherwise. A site that starts in `body` was checked there (None here).
+        match self.smc_emit(instrs, instrs.len() - 1) {
+            super::smc::SiteEmit::None => {}
+            super::smc::SiteEmit::Check(site) | super::smc::SiteEmit::Full(site, _) => {
+                let what = Self::smc_what(site);
+                let exit = format!("{};", self.gap_exit(mode, last.iced.ip32(), &what));
+                self.gen_smc_check(site, last.iced.ip32(), &exit, "mem");
+            }
+        }
         self.line(format!("// {} {}", last.ip, last.iced));
         let c = if long_mode() { "rcx" } else { "ecx" };
         let cond = match m {
