@@ -891,7 +891,7 @@ fn vkey_to_char_mods(vkey: u8, m: Mods) -> Option<u8> {
         return None;
     }
     if vkey.is_ascii_uppercase() {
-        return Some(vkey - b'A' + 1);
+        return Some(vkey.wrapping_sub(b'A' - 1)); // (1..=26)
     }
     Some(match (vkey, m.shift) {
         (0xdb, false) => 0x1b,        // VK_OEM_4 '['
@@ -925,7 +925,7 @@ pub fn char_for_key(vkey: u8) -> Option<u8> {
     let input = state().input.borrow();
     let m = mods_of(|vk| {
         let k = input.msg_key_state(vk);
-        (k & KEY_DOWN != 0) as u8 * 0x80 | (k & KEY_TOGGLED != 0) as u8
+        (if k & KEY_DOWN != 0 { 0x80 } else { 0 }) | (k & KEY_TOGGLED != 0) as u8
     });
     vkey_to_char_mods(vkey, m)
 }
@@ -1179,7 +1179,7 @@ pub fn ToAscii(
     if lpKeyState == 0 {
         return 0;
     }
-    let m = mods_of(|vk| ctx.memory.read::<u8>(lpKeyState + vk as u32));
+    let m = mods_of(|vk| ctx.memory.read::<u8>(lpKeyState.wrapping_add(vk as u32)));
     match vkey_to_char_mods(uVirtKey as u8, m) {
         Some(c) => {
             ctx.memory.write::<u16>(lpChar, c as u16);
