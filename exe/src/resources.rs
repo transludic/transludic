@@ -186,3 +186,98 @@ pub fn resource_languages(
         .map(|e| e.Name & 0xffff)
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory header with `named` named and `ids` id entries, then the entries.
+    fn dir(named: u16, ids: u16, entries: &[(u32, u32)]) -> Vec<u8> {
+        let mut v = vec![0u8; 12];
+        v.extend_from_slice(&named.to_le_bytes());
+        v.extend_from_slice(&ids.to_le_bytes());
+        for (name, off) in entries {
+            v.extend_from_slice(&name.to_le_bytes());
+            v.extend_from_slice(&off.to_le_bytes());
+        }
+        v
+    }
+
+    fn find(section: &[u8]) -> Option<Range<u32>> {
+        find_resource(section, ResourceName::Id(16), ResourceName::Id(1))
+    }
+
+    // Issue 1813 item 1: a truncated or malformed .rsrc read from a file (GetFileMUIInfo) is "not
+    // found", never a panic.
+    #[test]
+    fn truncated_directory_counts_more_entries_than_it_holds() {
+        assert_eq!(find(&dir(0, 5, &[])), None);
+        assert_eq!(
+            resource_languages(&dir(0, 5, &[]), ResourceName::Id(16), ResourceName::Id(1)),
+            Err(1813)
+        );
+    }
+
+    #[test]
+    fn entry_offsets_past_the_section() {
+        // The type's subdirectory past the end.
+        assert_eq!(find(&dir(0, 1, &[(16, 0x8000_1000)])), None);
+        // A named entry whose name is past the end.
+        assert_eq!(find(&dir(1, 0, &[(0x8000_1000, 0x8000_0000)])), None);
+        // A name whose length runs past the end.
+        let mut s = dir(1, 0, &[(0x8000_0018, 0x8000_0000)]);
+        s.extend_from_slice(&0xffffu16.to_le_bytes());
+        assert_eq!(find(&s), None);
+        // A data entry cut short.
+        let mut s = dir(0, 1, &[(16, 0x8000_0018)]);
+        s.extend(dir(0, 1, &[(1, 0x8000_0030)]));
+        s.extend(dir(0, 1, &[(0x409, 0x48)]));
+        s.extend_from_slice(&[0; 4]);
+        assert_eq!(find(&s), None);
+    }
+
+    #[test]
+    fn data_where_a_directory_belongs() {
+        // Type level points at data, name level points at data.
+        assert_eq!(find(&dir(0, 1, &[(16, 0x18)])), None);
+        let mut s = dir(0, 1, &[(16, 0x8000_0018)]);
+        s.extend(dir(0, 1, &[(1, 0x30)]));
+        assert_eq!(find(&s), None);
+        // Language level points at a directory.
+        let mut s = dir(0, 1, &[(16, 0x8000_0018)]);
+        s.extend(dir(0, 1, &[(1, 0x8000_0030)]));
+        s.extend(dir(0, 1, &[(0x409, 0x8000_0000)]));
+        assert_eq!(find(&s), None);
+    }
+
+    #[test]
+    fn data_span_that_wraps() {
+        let mut s = dir(0, 1, &[(16, 0x8000_0018)]);
+        s.extend(dir(0, 1, &[(1, 0x8000_0030)]));
+        s.extend(dir(0, 1, &[(0x409, 0x48)]));
+        for v in [0xffff_f000u32, 0x2000, 0, 0] {
+            s.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(find(&s), None);
+        // A good one for contrast.
+        let n = s.len();
+        s[n - 16..n - 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert_eq!(find(&s), Some(0x1000..0x3000));
+    }
+
+    #[test]
+    fn unpaired_surrogate_names_compare() {
+        let a = [0xd800u16];
+        let b = [0xd800u16];
+        assert_eq!(
+            ResourceName::Name(U16Str::from_slice(&a)),
+            ResourceName::Name(U16Str::from_slice(&b))
+        );
+        let c = [u16::from(b'a')];
+        let d = [u16::from(b'A')];
+        assert_eq!(
+            ResourceName::Name(U16Str::from_slice(&c)),
+            ResourceName::Name(U16Str::from_slice(&d))
+        );
+    }
+}
