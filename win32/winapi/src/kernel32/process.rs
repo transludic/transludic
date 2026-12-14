@@ -126,8 +126,8 @@ impl kernel32::State {
         // dlls/kernel32/tests/process.c 1166-1175).
         let chars = command_line.len().saturating_sub(1); // without the NUL
         params.CommandLine = UNICODE_STRING {
-            Length: (chars * 2) as u16,
-            MaximumLength: (command_line.len() * 2) as u16, // with the NUL
+            Length: chars.saturating_mul(2) as u16,
+            MaximumLength: command_line.len().saturating_mul(2) as u16, // with the NUL
             Buffer: self.command_line.command_line_16,
         };
 
