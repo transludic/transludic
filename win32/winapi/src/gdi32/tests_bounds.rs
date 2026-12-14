@@ -101,6 +101,31 @@ fn bounds_rect_body(ctx: &mut Context) {
         SetBoundsRect(ctx, hdc, Ptr::new(0), DCB_ENABLE | DCB_DISABLE),
         0
     );
+    let faked = crate::faked::snapshot();
+    assert!(
+        faked
+            .iter()
+            .any(|(_, _, w, _)| w.starts_with("SetBoundsRect(DCB_ENABLE)")),
+        "the partial accumulation isn't logged"
+    );
+
+    // The empty answer goes through dp_to_lp too (Wine dc.c NtGdiGetBoundsRect): with the
+    // viewport origin at (20, 30) it is (-20,-30)-(-20,-30).
+    gdi32::SetViewportOrgEx(ctx, hdc, 20, 30, 0);
+    assert_eq!(get(ctx, hdc), (DCB_RESET, (-20, -30, -20, -30)));
+    gdi32::SetViewportOrgEx(ctx, hdc, 0, 0, 0);
+
+    // A display DC clips to its visible rectangle (the screen), not to its 1x1 bitmap.
+    crate::guest::write_bytes(&mut ctx.memory, 0x2300, b"DISPLAY\0");
+    let screen = gdi32::CreateDCA(ctx, 0x2300, 0, 0, 0);
+    let vis = super::clip::vis_rect(screen).unwrap();
+    let r = set(ctx, 10, 20, 40, 50);
+    SetBoundsRect(ctx, screen, r, DCB_SET);
+    assert_eq!(
+        get(ctx, screen),
+        (DCB_SET, (10, 20, 40.min(vis.right), 50.min(vis.bottom)))
+    );
+    assert!(vis.right > 10 && vis.bottom > 20, "{vis:?}");
 }
 
 #[test]

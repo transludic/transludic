@@ -123,33 +123,32 @@ fn lp_to_dp(dc: &DC, r: RECT) -> RECT {
 /// DCB_RESET.)
 #[win32_derive::dllexport]
 pub fn GetBoundsRect(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>, flags: u32) -> u32 {
+    // The visible rectangle (the bitmap, or a window DC's window), read before the gdi lock
+    // (vis_rect takes it).
+    let Some(vis) = super::clip::vis_rect(hdc) else {
+        return 0;
+    };
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.get_mut(hdc) else {
         return 0;
     };
     let mut ret = 0;
     if lprect.addr != 0 {
-        let rect = if is_empty(&dc.bounds) {
+        let device = if is_empty(&dc.bounds) {
             ret = DCB_RESET;
             RECT::default()
         } else {
-            let bitmap = dc.bitmap();
-            let (w, h) = (
-                i32::try_from(bitmap.width).unwrap_or(i32::MAX),
-                i32::try_from(bitmap.height).unwrap_or(i32::MAX),
-            );
             let b = dc.bounds;
             ret = DCB_SET;
-            dp_to_lp(
-                dc,
-                RECT {
-                    left: b.left.max(0),
-                    top: b.top.max(0),
-                    right: b.right.min(w),
-                    bottom: b.bottom.min(h),
-                },
-            )
+            RECT {
+                left: b.left.max(0),
+                top: b.top.max(0),
+                right: b.right.min(vis.right.saturating_sub(vis.left)),
+                bottom: b.bottom.min(vis.bottom.saturating_sub(vis.top)),
+            }
         };
+        // Wine dc.c: dp_to_lp applies to the empty answer too.
+        let rect = dp_to_lp(dc, device);
         if lprect.write(&mut ctx.memory, rect).is_none() {
             crate::guest::bad_pointer("GetBoundsRect", lprect.addr);
         }
@@ -200,6 +199,10 @@ pub fn SetBoundsRect(ctx: &mut Context, hdc: HDC, lprc: Ptr<RECT>, flags: u32) -
     }
     if flags & DCB_ENABLE != 0 {
         dc.bounds_enabled = true;
+        crate::faked::faked!(
+            "gdi32",
+            "SetBoundsRect(DCB_ENABLE): only LineTo and Rectangle accumulate bounds (SetPixel, blits, fills and text don't), and pens count as 1 pixel wide"
+        );
     }
     if flags & DCB_DISABLE != 0 {
         dc.bounds_enabled = false;
