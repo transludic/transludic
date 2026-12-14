@@ -121,14 +121,14 @@ fn patched_call_target_is_a_site() {
     );
 }
 
-/// Issue 1765, real mode: `mov byte cs:[0105h], 20h` retargets `jmp short`. Real-mode code
+/// Issue 1765, real mode: `mov byte cs:[0109h], 20h` retargets `jmp short`. Real-mode code
 /// has no sites: the jmp isn't taken as a patched immediate (it would bake the old target
 /// silently); detect_smc16 warns that it's translated as the image has it.
 #[test]
 fn real_mode_patched_jmp_is_not_an_immediate() {
     let s = real_mode(&[
-        (0x100, &[0x2e, 0xc6, 0x06, 0x05, 0x01, 0x20]), // mov byte cs:[0105h], 20h
-        (0x104, &[0xeb, 0x00]),                         // jmp short 0106h
+        (0x100, &[0x2e, 0xc6, 0x06, 0x09, 0x01, 0x20]), // mov byte cs:[0109h], 20h
+        (0x108, &[0xeb, 0x00]),                         // jmp short 010Ah
     ]);
     assert!(s.smc_writable16.is_empty(), "{:x?}", s.smc_writable16);
 }
