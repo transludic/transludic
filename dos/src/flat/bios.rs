@@ -811,10 +811,6 @@ impl Mouse {
         }
         (self.x, self.y) = (x, y);
         self.frac = (0.0, 0.0);
-        log::debug!(
-            "int 33h: placed at ({x}, {y}), stage {stage}, reads counters {}",
-            self.reads_counters
-        );
         if stage && self.reads_counters {
             super::info_once(
                 "int 33h: a finger landing stages synthetic motion counters (top-left, then to \
@@ -1120,9 +1116,6 @@ pub fn int33(ctx: &mut Context) {
         // Motion counters since the last call.
         0x000b => {
             let (dx, dy) = m.read_counters();
-            if (dx, dy) != (0, 0) {
-                log::debug!("int 33h 000bh: ({dx}, {dy}) at ({}, {})", m.x, m.y);
-            }
             ctx.cpu.regs.set_cx(dx.clamp(-32768, 32767) as u16);
             ctx.cpu.regs.set_dx(dy.clamp(-32768, 32767) as u16);
         }
