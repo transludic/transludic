@@ -1732,12 +1732,10 @@ fn surface_copy(
     let (dx, dy) = (u32::try_from(dx).ok()?, u32::try_from(dy).ok()?);
     let [l, t, r, b] = match rect {
         Some(rc) => rc.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
-        None => [
-            0,
-            0,
-            src.0.min(dst.0.saturating_sub(dx)),
-            src.1.min(dst.1.saturating_sub(dy)),
-        ],
+        // No rectangle: the whole source, which must fit at the point (Wine:
+        // d3d9_device_UpdateSurface's src_box; visual.c test_updatesurface_blocks' level 0 into
+        // level 1 is D3DERR_INVALIDCALL).
+        None => [0, 0, src.0, src.1],
     };
     // A box inside its surface, its edges on blocks (but for the surface's own edge).
     let inside = |l: u32, t: u32, r: u32, b: u32, (w, h): (u32, u32)| {
