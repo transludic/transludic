@@ -214,8 +214,9 @@ pub fn HeapSize(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     };
-    // A pointer that isn't a block of the heap: the same (its header isn't read).
-    if !heap.owns(lpMem.addr) {
+    // A pointer that isn't a block of the heap, or a freed block (unsafe_block_from_ptr; issue
+    // 1813): the same (its header isn't read).
+    if !heap.is_live(&ctx.memory, lpMem.addr) {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     }
@@ -242,6 +243,13 @@ pub fn HeapFree(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
+    // RtlFreeHeap -> unsafe_block_from_ptr: a pointer that isn't a live block of the heap (a
+    // stray one, or one freed already: freeing it again would put it in its bin twice and hand
+    // it out twice, issue 1813) is FALSE, ERROR_INVALID_PARAMETER, and nothing is freed.
+    if !heap.is_live(&ctx.memory, lpMem.addr) {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     heap.free(&mut ctx.memory, lpMem.addr);
     true
 }
