@@ -47,7 +47,10 @@ function isolated(response) {
   return new Response(body, { status: response.status, statusText: response.statusText, headers });
 }
 
-async function answer(request) {
+/** `keep(promise)`: the fetch event's waitUntil, so the worker lives until the copy is stored (a
+ * browser may end a worker once its answer is given: WebKit, a large wasm half written, and an
+ * offline return visit has nothing to load). Called while respondWith still waits, as it must be. */
+async function answer(request, keep) {
   const key = cacheKey(request.url, request.mode === "navigate");
   try {
     const response = await fetch(request);
@@ -56,7 +59,7 @@ async function answer(request) {
     const url = new URL(request.url);
     if (response.status === 200 && (response.type === "basic" || response.type === "cors") && !url.pathname.startsWith("/__")) {
       const copy = response.clone();
-      caches.open(CACHE).then((cache) => cache.put(key, copy)).catch(() => {});
+      keep(caches.open(CACHE).then((cache) => cache.put(key, copy)).catch(() => {}));
     }
     return isolated(response);
   } catch (e) {
@@ -77,5 +80,5 @@ self.addEventListener("fetch", (e) => {
   // Another origin's files other than modules, wasm and indexes: game data (a data server or an
   // archive whose URLs may carry no ?v=), never kept here.
   if (url.origin !== self.location.origin && !/\.(wasm|js|mjs|json)$/.test(url.pathname)) return;
-  e.respondWith(answer(r));
+  e.respondWith(answer(r, (p) => e.waitUntil(p)));
 });
