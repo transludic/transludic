@@ -97,10 +97,11 @@ impl kernel32::State {
         // the copies below widen bytes).
         const MAX_CHARS: usize = 32766;
         if command_line.len() > MAX_CHARS {
-            let mut n = MAX_CHARS;
-            while !command_line.is_char_boundary(n) {
-                n -= 1;
-            }
+            // (0 is always a boundary.)
+            let n = (0..=MAX_CHARS)
+                .rev()
+                .find(|&i| command_line.is_char_boundary(i))
+                .unwrap_or(0);
             log::warn!("command line of {} bytes cut to {n}", command_line.len());
             command_line.truncate(n);
         }
@@ -111,12 +112,20 @@ impl kernel32::State {
         // The command line (UTF-16 and ANSI), the environment, the process parameters and the
         // PEB, sized to hold them.
         let data_size = runtime::round_to_page(
-            (len * 3 + 8 + size_of::<RTL_USER_PROCESS_PARAMETERS>() + size_of::<PEB>()) as u32,
+            len.saturating_mul(3)
+                .saturating_add(8 + size_of::<RTL_USER_PROCESS_PARAMETERS>() + size_of::<PEB>())
+                as u32,
         );
         let process_data_addr = kernel32::mappings().alloc("process data".into(), data_size);
 
         let origin = ctx.memory.as_ptr() as usize;
-        let buf = &mut ctx.memory[process_data_addr..][..data_size as usize];
+        // (Just mapped: always guest memory.)
+        let Some(buf) =
+            crate::guest::bytes_mut(&mut ctx.memory, process_data_addr, data_size as usize)
+        else {
+            log::error!("init_process: process data {process_data_addr:#x} isn't guest memory");
+            return;
+        };
 
         let (command_line_16, buf) = buf.split_at_mut(len * 2);
         let (command_line_8, buf) = buf.split_at_mut(len);
