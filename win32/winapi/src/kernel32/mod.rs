@@ -130,6 +130,8 @@ mod tests_critsec_debug;
 #[cfg(test)]
 mod tests_datafile;
 #[cfg(test)]
+mod tests_dont_resolve;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_dots;
