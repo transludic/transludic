@@ -288,7 +288,8 @@ impl Heap {
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
         let header = mem.read::<u32>(addr - 4) & !BINNED;
-        ((header & !SLACK) - 4 - (header & SLACK)).saturating_sub(self.padding(addr))
+        let size = (header & !SLACK) - 4 - (header & SLACK);
+        size.saturating_sub(self.padding(addr))
     }
 
     /// The bytes past its size the block at `addr` keeps: PADDING if it was allocated with

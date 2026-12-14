@@ -113,8 +113,9 @@ impl kernel32::State {
         // PEB, sized to hold them.
         let data_size = runtime::round_to_page(
             len.saturating_mul(3)
-                .saturating_add(8 + size_of::<RTL_USER_PROCESS_PARAMETERS>() + size_of::<PEB>())
-                as u32,
+                .saturating_add(8)
+                .saturating_add(size_of::<RTL_USER_PROCESS_PARAMETERS>())
+                .saturating_add(size_of::<PEB>()) as u32,
         );
         let process_data_addr = kernel32::mappings().alloc("process data".into(), data_size);
 
