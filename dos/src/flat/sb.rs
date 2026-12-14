@@ -180,6 +180,11 @@ pub struct SoundBlaster {
     out: std::collections::VecDeque<u8>,
     reset_latch: bool,
     rate: u32,
+    /// `rate` came from a time constant (40h): on SB Pro stereo that counts both channels'
+    /// samples, so frames go at half of it (issue 1788).
+    rate_tc: bool,
+    /// A DSP 80h silence block (frames) waiting to play; its end raises the 8-bit interrupt.
+    silence: Option<u32>,
     block_len: u32,
     /// The running transfer: format, block length in units of its DMA channel, auto-init;
     /// and how far into the block playback is.
@@ -224,6 +229,8 @@ impl SoundBlaster {
             out: Default::default(),
             reset_latch: false,
             rate: 11025,
+            rate_tc: false,
+            silence: None,
             block_len: 0x800,
             transfer: None,
             paused: false,
@@ -325,6 +332,7 @@ impl SoundBlaster {
                     self.out.clear();
                     self.out.push_back(0xaa);
                     self.transfer = None;
+                    self.silence = None;
                     self.irq_status = 0;
                     self.irq_raised = false;
                 }
@@ -341,8 +349,9 @@ impl SoundBlaster {
     fn command(&mut self) {
         let c = self.cmd[0];
         let args = match c {
-            0x10 | 0x40 | 0xe0 | 0xe4 | 0x38 => 1,
-            0x14 | 0x16 | 0x17 | 0x24 | 0x41 | 0x42 | 0x48 | 0x74..=0x77 => 2,
+            // 04h/0Fh, 05h/0Eh: SB16 ASP mode, codec parameter, register set/get (issue 1787).
+            0x04 | 0x0f | 0x10 | 0x40 | 0xe0 | 0xe4 | 0x38 => 1,
+            0x05 | 0x0e | 0x14 | 0x16 | 0x17 | 0x24 | 0x41 | 0x42 | 0x48 | 0x74..=0x77 | 0x80 => 2,
             0xb0..=0xcf => 3,
             _ => 0,
         };
@@ -354,8 +363,18 @@ impl SoundBlaster {
         let len16 = |lo: u8, hi: u8| (lo as u32 | (hi as u32) << 8) + 1;
         match c {
             0x10 => {} // direct DAC
-            0x40 => self.rate = 1_000_000 / (256 - a[1] as u32),
-            0x41 | 0x42 => self.rate = ((a[1] as u32) << 8) | a[2] as u32,
+            0x40 => {
+                self.rate = 1_000_000 / (256 - a[1] as u32);
+                self.rate_tc = true;
+            }
+            0x41 | 0x42 => {
+                self.rate = ((a[1] as u32) << 8) | a[2] as u32;
+                self.rate_tc = false;
+            }
+            // Silence for length samples (no DMA), then the 8-bit interrupt.
+            0x80 => self.silence = Some(len16(a[1], a[2])),
+            // No ASP on this card: the arguments are taken, nothing is answered.
+            0x04 | 0x05 | 0x0e | 0x0f => todo_once(format!("SB16 ASP command {c:02x}h")),
             0x48 => self.block_len = len16(a[1], a[2]),
             // 8-bit single cycle / auto-init (DSP 1-3 style, mono unless the SB Pro mixer says).
             0x14 | 0x1c | 0x90 | 0x91 => {
@@ -515,8 +534,46 @@ impl SoundBlaster {
         }
     }
 
+    /// Frames per second for a transfer in `stereo`: the 40h time constant's rate counts the
+    /// samples of both channels (Creative: tc = 256 - 1000000 / (channels * rate)).
+    fn frame_rate(&self, stereo: bool) -> u32 {
+        if self.rate_tc && stereo {
+            self.rate / 2
+        } else {
+            self.rate
+        }
+    }
+
+    /// The running transfer's frame rate (tests).
+    #[cfg(test)]
+    pub fn play_rate(&self) -> Option<u32> {
+        self.transfer.map(|(fmt, _, _)| self.frame_rate(fmt.stereo))
+    }
+
+    /// Whether the DSP has bytes for the program to read (tests).
+    #[cfg(test)]
+    pub fn dsp_output_pending(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// Feed the host. `ticks`: the program's time (PIT ticks delivered), for the FM music.
     pub fn pump(&mut self, memory: &Memory, ticks: u64) {
+        if let Some(n) = self.silence
+            && !self.irq_pending()
+        {
+            self.set_gate("silence");
+            let rate = self.frame_rate(false).clamp(4000, 48000);
+            if !self.stream_wants(rate) {
+                return;
+            }
+            self.frames.clear();
+            self.frames.resize(n as usize, (0, 0));
+            self.send(rate, ticks);
+            self.silence = None;
+            self.irq_status |= 1;
+            self.irq_raised = true;
+            return;
+        }
         let Some((fmt, block_len, auto)) = self.transfer else {
             self.set_gate("idle");
             self.music_alone(ticks, false);
@@ -550,7 +607,7 @@ impl SoundBlaster {
             return;
         }
         self.set_gate("playing");
-        let rate = self.rate.clamp(4000, 48000);
+        let rate = self.frame_rate(fmt.stereo).clamp(4000, 48000);
         if !self.stream_wants(rate) {
             return;
         }

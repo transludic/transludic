@@ -34,6 +34,7 @@ mod real;
 mod real_setargv;
 mod retrace;
 mod retro;
+mod sb_dsp;
 mod sb_music;
 mod stubs;
 mod touch_handler;
