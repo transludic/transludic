@@ -174,6 +174,8 @@ mod tests_rmdir;
 #[cfg(test)]
 mod tests_share;
 #[cfg(test)]
+mod tests_startupinfo;
+#[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]
 mod tests_sweep2;
