@@ -11,7 +11,7 @@ use crate::test_util::{context, in_own_process};
 
 /// module.c's dll_image (i386): a DOS header, PE headers with one data section (.rodata at RVA
 /// 0x1000, nothing in the file), SizeOfImage 0x2000, the file padded to that size.
-fn dll_image() -> Vec<u8> {
+pub(super) fn dll_image() -> Vec<u8> {
     let mut f = vec![0u8; 0x2000];
     let mut put = |at: usize, bytes: &[u8]| {
         for (i, b) in bytes.iter().enumerate() {
@@ -52,7 +52,7 @@ fn dll_image() -> Vec<u8> {
 }
 
 /// Writes little-endian `v` at `at` in the image, which must hold all four bytes.
-fn set32(image: &mut [u8], at: usize, v: u32) {
+pub(super) fn set32(image: &mut [u8], at: usize, v: u32) {
     let mut n = 0;
     for (d, s) in image.iter_mut().skip(at).zip(v.to_le_bytes()) {
         *d = s;
@@ -114,7 +114,7 @@ fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
 }
 
 /// Memory, mappings and a fresh current directory holding 1\winetestdll.dll (`image`).
-fn setup(name: &str, image: Vec<u8>) -> (runtime::Context, std::path::PathBuf) {
+pub(super) fn setup(name: &str, image: Vec<u8>) -> (runtime::Context, std::path::PathBuf) {
     let mut ctx = context();
     ctx.memory = runtime::Memory::leak_new(0x40_0000);
     init_state(0x40_0000, 0..0);
