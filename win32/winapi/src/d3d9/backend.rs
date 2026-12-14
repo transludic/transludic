@@ -2042,8 +2042,9 @@ impl Backend {
                     // The bytes of vertices first..first+count of this stream.
                     // In u64: a count or StartVertex of the program's that overflows is past
                     // the guest memory, like any other range it doesn't hold.
-                    let start = addr as u64 + first as u64 * stride as u64;
-                    let len = count as u64 * stride.max(1) as u64;
+                    let start =
+                        (addr as u64).saturating_add((first as u64).saturating_mul(stride as u64));
+                    let len = (count as u64).saturating_mul(stride.max(1) as u64);
                     let (Ok(start), Ok(len)) = (u32::try_from(start), usize::try_from(len)) else {
                         log::warn!(
                             "d3d9: draw skipped: stream {} vertex range overflows",
