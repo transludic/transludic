@@ -19,8 +19,59 @@ const MUI_QUERY_TYPE: u32 = 1;
 const MUI_QUERY_CHECKSUM: u32 = 2;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
-/// LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE, as Wine loads the file.
-const AS_DATAFILE_IMAGE_RESOURCE: u32 = 0x2 | 0x20;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// Whether the module file `path` carries a MUI resource (type "MUI", id 1), looked at as data
+/// as Windows and Wine do (LoadLibraryExW with LOAD_LIBRARY_AS_DATAFILE |
+/// LOAD_LIBRARY_AS_IMAGE_RESOURCE): nothing is loaded, mapped or run, and no module stays loaded
+/// (a DLL not loaded yet ran its DllMain and stayed loaded through LoadLibraryW). An
+/// already-loaded module is looked at in memory, a DLL file on disk is read (image_file), and
+/// a builtin DLL has no MUI resource (Wine's carry none). Err: the error to set, as
+/// LoadLibraryEx's (a file that isn't there: ERROR_FILE_NOT_FOUND, resource.c 669-672).
+fn has_mui(ctx: &Context, path: &str) -> Result<bool, u32> {
+    if super::image_file::datafile_missing(path) {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    let name: Vec<u16> = "MUI".encode_utf16().collect();
+    let typ = || exe::ResourceName::Name(kernel32::memory_wstr(&name));
+    let is_exe = super::dll::module_path(0).is_some_and(|p| {
+        p.eq_ignore_ascii_case(&super::extra::full_path(super::dll::trim_trailing_spaces(
+            path,
+        )))
+    });
+    let program = crate::program::find_by_name(path);
+    let loaded = if is_exe {
+        Some(0) // (find_resource_in: the exe's resources)
+    } else if let Some(h) = super::image_file::module_handle(path) {
+        Some(h)
+    } else {
+        program
+            .filter(|d| crate::program::is_loaded(d))
+            .map(|d| d.base)
+    };
+    if let Some(h) = loaded {
+        let err = kernel32::last_error();
+        let found = kernel32::find_resource_addr(ctx, h, exe::ResourceName::Id(1), typ());
+        kernel32::set_last_error(err);
+        return Ok(found != 0);
+    }
+    if program.is_some() {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetFileMUIInfo of a translated DLL not loaded yet: its resources aren't read without loading it (no MUI resource)"
+        );
+        return Ok(false);
+    }
+    if let Some(found) = super::image_file::file_has_resource(path, typ(), exe::ResourceName::Id(1))
+    {
+        return found;
+    }
+    if kernel32::lock().dlls.module_handle(path).is_some() {
+        return Ok(false);
+    }
+    Err(ERROR_FILE_NOT_FOUND)
+}
 
 fn read_u32(ctx: &Context, addr: u32) -> Option<u32> {
     let b = crate::guest::bytes(&ctx.memory, addr, 4)?;
@@ -70,24 +121,15 @@ pub fn GetFileMUIInfo(
         dwFlags
     };
 
-    let hmod = kernel32::LoadLibraryExW(ctx, pcwszFilePath, 0, AS_DATAFILE_IMAGE_RESOURCE);
-    if hmod == 0 {
-        return false;
-    }
-    let mui = {
-        let err = kernel32::last_error();
-        let name: Vec<u16> = "MUI".encode_utf16().collect();
-        let found = kernel32::find_resource_addr(
-            ctx,
-            hmod,
-            exe::ResourceName::Id(1),
-            exe::ResourceName::Name(kernel32::memory_wstr(&name)),
-        );
-        kernel32::set_last_error(err);
-        found
+    let path = ctx.memory.read_wstr(pcwszFilePath.addr).to_string_lossy();
+    let mui = match has_mui(ctx, &path) {
+        Ok(mui) => mui,
+        Err(err) => {
+            kernel32::set_last_error(err);
+            return false;
+        }
     };
-    kernel32::FreeLibrary(ctx, hmod);
-    if mui != 0 {
+    if mui {
         crate::faked::faked!(
             "kernel32",
             "GetFileMUIInfo of a language-neutral file (a MUI resource): not read, FALSE with ERROR_CALL_NOT_IMPLEMENTED"

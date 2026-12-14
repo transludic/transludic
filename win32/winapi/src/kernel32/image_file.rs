@@ -261,6 +261,8 @@ struct Headers {
     entry: u32,
     imports: u32,
     relocs: u32,
+    /// The resource directory's RVA and size (0 without one).
+    resources: (u32, u32),
     /// (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData)
     sections: Vec<(u32, u32, u32, u32)>,
 }
@@ -306,8 +308,52 @@ fn parse(d: &[u8]) -> Option<Headers> {
         entry: oh_at(16)?,
         imports: dir(1)?,
         relocs: dir(5)?,
+        resources: if ndirs > 2 {
+            (oh_at(112)?, oh_at(116)?)
+        } else {
+            (0, 0)
+        },
         sections,
     })
+}
+
+/// Whether the DLL file `name` has the resource `typ`/`id`, read from the file as data
+/// (LoadLibraryEx's LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE): nothing is mapped
+/// or loaded and none of its code runs, whatever code it has. None when no candidate file
+/// exists; Some(Err(ERROR_BAD_EXE_FORMAT)) for a file that isn't a PE32 image.
+// Wine: dlls/kernelbase/loader.c load_library_as_datafile (a SEC_IMAGE view, no loader)
+pub(super) fn file_has_resource(
+    name: &str,
+    typ: exe::ResourceName,
+    id: exe::ResourceName,
+) -> Option<Result<bool, u32>> {
+    let name = strip_long_prefix(super::dll::trim_trailing_spaces(name));
+    for full in candidates(name) {
+        let Ok(data) = host::fs::read(super::resolve_path(&full)) else {
+            continue;
+        };
+        let Some(h) = parse(&data) else {
+            return Some(Err(ERROR_BAD_EXE_FORMAT));
+        };
+        let (rva, size) = h.resources;
+        if rva == 0 || size == 0 {
+            return Some(Ok(false));
+        }
+        // The resource directory's bytes in the file: through the section holding its RVA.
+        let dir = h.sections.iter().find_map(|&(va, vsize, raw, raw_size)| {
+            let off = rva.checked_sub(va)?;
+            if off >= vsize.max(raw_size) || off >= raw_size {
+                return None;
+            }
+            let start = raw.checked_add(off)? as usize;
+            let end = raw.checked_add(raw_size)? as usize;
+            data.get(start..end.min(data.len()))
+        });
+        return Some(Ok(
+            dir.is_some_and(|dir| exe::find_resource(dir, typ, id).is_some())
+        ));
+    }
+    None
 }
 
 /// Map the image file `data` (at Windows path `full`): its base, or the error to set.
