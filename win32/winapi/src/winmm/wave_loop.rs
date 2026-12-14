@@ -98,7 +98,7 @@ impl Looper {
     /// The next pass of a loop whose ENDLOOP came, if any is left: its blocks for the stream.
     pub(super) fn replay(&mut self) -> Option<Vec<Out>> {
         let lp = self.active.as_mut().filter(|lp| lp.ended && lp.left != 0)?;
-        lp.left -= 1;
+        lp.left = lp.left.saturating_sub(1);
         // A body with no samples ends at once: replaying it would never fill the stream.
         if lp.body.iter().all(|b| b.samples.is_empty()) {
             lp.left = 0;

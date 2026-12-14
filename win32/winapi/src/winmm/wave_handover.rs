@@ -46,11 +46,11 @@ impl HandOver {
         if self.gave_up || *budget == 0 || !pending() {
             return Waited::No;
         }
-        let mut waited = 0;
+        let mut waited = 0u32;
         while *budget > 0 {
             sleep_1ms();
-            *budget -= 1;
-            waited += 1;
+            *budget = budget.saturating_sub(1);
+            waited = waited.saturating_add(1);
             if !pending() {
                 return Waited::Taken;
             }

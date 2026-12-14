@@ -722,7 +722,7 @@ impl Buffer {
         if self.format.bits > 16 || self.format.float {
             // 24/32-bit integer and 32-bit float, to the 16-bit scale the mixer works in.
             // Wine: dlls/dsound/mixer.c get24, get32, getieee32.
-            let bytes = self.format.bits / 8;
+            let bytes = self.format.bits >> 3;
             let sample = |at: u32| -> i32 {
                 match (self.format.float, self.format.bits) {
                     (true, 32) => {
