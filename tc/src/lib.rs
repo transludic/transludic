@@ -195,6 +195,10 @@ pub struct State {
     /// A real-mode program's instructions (linear address ranges) whose immediates its own
     /// `cs:[abs]` stores rewrite (see detect_smc16); codegen reads those from memory.
     pub smc_writable16: Vec<std::ops::Range<u32>>,
+    /// Branches (start addresses) whose target a store patches while codegen bakes the image's
+    /// target: miscompiled when the store runs (issue 1765), warned about once each (detect_smc,
+    /// detect_smc16).
+    pub smc_baked_branches: Vec<u32>,
 }
 
 /// Instructions the program rewrites, not only in their operands: a store hits an opcode,
@@ -228,6 +232,7 @@ impl Default for State {
             smc_sites: Default::default(),
             smc_observed: Default::default(),
             smc_writable16: Default::default(),
+            smc_baked_branches: Default::default(),
         }
     }
 }
@@ -784,6 +789,16 @@ impl State {
                 log::warn!("smc: store at {from:x} to {at:x}, which holds no translated code");
             }
             for (start, end) in hit {
+                let b = self.mem.slice(start, end - start);
+                if smc_hits_branch_target(b, start, if m.bits == 64 { 64 } else { 32 }, at, size)
+                    && !self.smc_baked_branches.contains(&start)
+                {
+                    log::warn!(
+                        "smc: MISCOMPILE: store at {from:x} patches the target of the branch at \
+                         {start:x}, translated with the image's target (issue 1765)"
+                    );
+                    self.smc_baked_branches.push(start);
+                }
                 ranges.push(start..end);
             }
         }
@@ -851,7 +866,6 @@ impl State {
                     iced_x86::Decoder::with_ip(16, bytes, 0, iced_x86::DecoderOptions::NONE);
                 let x = d.decode();
                 let co = d.get_constant_offsets(&x);
-                // A branch's target is baked (smc_imm_read): a store into it is warned about below.
                 // Only immediates codegen reads (smc_imm_read): a store into another (a branch's
                 // target, enter's level) is warned about below.
                 let read = smc_imm_read(&x, true);
@@ -864,6 +878,15 @@ impl State {
                 let hit = at.max(start)..(at + size).min(end);
                 if hit.clone().all(imm) {
                     ranges.push(start..end);
+                } else if smc_hits_branch_target(bytes, start, 16, at, size) {
+                    if !self.smc_baked_branches.contains(&start) {
+                        log::warn!(
+                            "smc: MISCOMPILE: real-mode store at {from} patches the target of \
+                             the branch at {start:x}, translated with the image's target (issue \
+                             1765)"
+                        );
+                        self.smc_baked_branches.push(start);
+                    }
                 } else {
                     log::warn!(
                         "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
@@ -968,18 +991,53 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
         if co.has_displacement() {
             clear(co.displacement_offset(), co.displacement_size());
         }
-        if co.has_immediate() && smc_imm_read(&x, false) {
+        // A branch's target is baked too, but isn't a site: detect_smc warns (issue 1765).
+        if co.has_immediate() && (smc_imm_read(&x, false) || is_direct_branch(&x)) {
             clear(co.immediate_offset(), co.immediate_size());
         }
     }
     fixed
 }
 
+/// Whether `x` is a direct near or far branch (iced reports its target as an immediate).
+fn is_direct_branch(x: &iced_x86::Instruction) -> bool {
+    use iced_x86::OpKind as K;
+    (0..x.op_count()).any(|n| {
+        matches!(
+            x.op_kind(n),
+            K::NearBranch16 | K::NearBranch32 | K::NearBranch64 | K::FarBranch16 | K::FarBranch32
+        )
+    })
+}
+
+/// Whether a store of `size` bytes at `at` hits the target (displacement or far pointer) of the
+/// direct branch that `bytes` (decoded from `ip` in `bits`-bit code) begins with.
+fn smc_hits_branch_target(bytes: &[u8], ip: u32, bits: u32, at: u32, size: u32) -> bool {
+    let mut d = iced_x86::Decoder::with_ip(bits, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
+    let x = d.decode();
+    if x.is_invalid() || !is_direct_branch(&x) {
+        return false;
+    }
+    let co = d.get_constant_offsets(&x);
+    let mut target = Vec::new();
+    if co.has_immediate() {
+        target.push(co.immediate_offset()..co.immediate_offset() + co.immediate_size());
+    }
+    if co.has_immediate2() {
+        target.push(co.immediate_offset2()..co.immediate_offset2() + co.immediate_size2());
+    }
+    (at..at.saturating_add(size)).any(|a| {
+        a.checked_sub(ip)
+            .is_some_and(|o| target.iter().any(|r| r.contains(&(o as usize))))
+    })
+}
+
 /// Whether codegen reads instruction `x`'s immediate from guest memory when it is patched
 /// (get_op or patched_imm through smc_offsets/smc_offsets16), so a store into it needs no
 /// check; `real_mode` for real-mode code (block mode). Not:
 /// - a branch's target: iced reports near and far branch displacements as immediates, but
-///   codegen bakes the target (control_flow.rs jmp_target, func.rs near_target; issue 1765);
+///   codegen bakes the target (control_flow.rs jmp_target, func.rs near_target). It isn't a
+///   site either (smc_fixed_bytes): detect_smc warns of the miscompile (issue 1765);
 /// - an immediate a generator bakes (issue 1766): ret's count outside real mode (function
 ///   mode's stack analyses use it), MMX/SSE shuffle, compare and shift immediates, and a
 ///   second immediate (enter's nesting level, a far pointer's selector).

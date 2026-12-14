@@ -1,7 +1,8 @@
 //! Self-modifying code that rewrites control flow or an immediate codegen bakes (issues
 //! 1764-1766): a patched branch (opcode or displacement), `int`/`in`/`out` imm8, `ret imm16`.
 //! Such an instruction is either read from memory at run time or checked as an SMC site, with
-//! the interpreter behind the check; never silently translated as the image has it.
+//! the interpreter behind the check; never silently translated as the image has it. A patched
+//! branch target (issue 1765) is still baked, with a once-per-branch warning.
 
 use super::tests_smc::{block_text, state};
 use std::collections::HashMap;
@@ -84,10 +85,11 @@ fn real_mode(blocks: &[(u16, &[u8])]) -> crate::State {
     state
 }
 
-/// Issue 1765: a store into a jcc's displacement retargets it. That byte decides where the
-/// branch goes (codegen bakes the target), so the jcc is a site, checked in function mode.
+/// Issue 1765 (scope cut; the fix is on tcvariant-fixes): a store into a jcc's displacement
+/// retargets it. Codegen bakes the image's target and the jcc isn't a site, but detect_smc
+/// records the branch and warns once.
 #[test]
-fn patched_branch_displacement_is_a_site() {
+fn patched_branch_displacement_warns() {
     let s = state(
         &[0xc6, 0x05, 0x01, 0x18, 0x00, 0x00, 0x00, 0xc3], // mov byte [1801h], 0; ret
         &[
@@ -96,28 +98,40 @@ fn patched_branch_displacement_is_a_site() {
             (0x1803, &[0xc3]),       // ret
         ],
     );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    let text = func_text(&s, 0x1800);
-    assert!(
-        text.contains("translation_gap(ctx, 0x1800, \"smc: "),
-        "{text}"
-    );
+    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
+    assert_eq!(s.smc_baked_branches, vec![0x1800]);
 }
 
-/// Issue 1765: `mov [1801h], eax` retargets a call rel32 (a register store: no variant). The
-/// call is a site, interpreted when its bytes differ.
+/// Issue 1765: `mov [1801h], eax` retargets a call rel32: warned about once, like a jcc.
 #[test]
-fn patched_call_target_is_a_site() {
+fn patched_call_target_warns() {
     let s = state(
-        &[0xa3, 0x01, 0x18, 0x00, 0x00, 0xc3], // mov [1801h], eax; ret
+        &[
+            0xa3, 0x01, 0x18, 0x00, 0x00, // mov [1801h], eax
+            0xc6, 0x05, 0x03, 0x18, 0x00, 0x00, 0x00, // mov byte [1803h], 0
+            0xc3, // ret
+        ],
         &[(0x1800, &[0xe8, 0xfb, 0x07, 0x00, 0x00, 0xc3])], // call 2000h; ret
     );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    assert_eq!((s.smc_sites[0].start, s.smc_sites[0].end), (0x1800, 0x1805));
-    let text = block_text(&s, 0x1800);
+    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
+    assert_eq!(s.smc_baked_branches, vec![0x1800]);
+}
+
+/// A store into a branch's opcode isn't a target patch: it is a site (issue 1764), no warning.
+#[test]
+fn patched_branch_opcode_does_not_warn() {
+    let s = state(
+        &[0xc6, 0x05, 0x00, 0x18, 0x00, 0x00, 0xeb, 0xc3], // mov byte [1800h], 0EBh; ret
+        &[
+            (0x1800, &[0x75, 0x01]), // jnz 1803h
+            (0x1802, &[0xc3]),       // ret
+            (0x1803, &[0xc3]),       // ret
+        ],
+    );
     assert!(
-        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
-        "{text}"
+        s.smc_baked_branches.is_empty(),
+        "{:x?}",
+        s.smc_baked_branches
     );
 }
 
@@ -131,6 +145,7 @@ fn real_mode_patched_jmp_is_not_an_immediate() {
         (0x108, &[0xeb, 0x00]),                         // jmp short 010Ah
     ]);
     assert!(s.smc_writable16.is_empty(), "{:x?}", s.smc_writable16);
+    assert_eq!(s.smc_baked_branches.len(), 1, "{:x?}", s.smc_baked_branches);
 }
 
 /// Issue 1766, the DOS pattern `mov cs:[intn+1], al; intn: int 0`: the vector is read from
