@@ -127,6 +127,8 @@ mod tests_set_cursor;
 #[cfg(test)]
 mod tests_show_noactivate;
 #[cfg(test)]
+mod tests_show_window_state;
+#[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
 mod tests_sys_color_brush;
@@ -136,6 +138,10 @@ mod tests_thread_quit;
 mod tests_vkkeyscan;
 #[cfg(test)]
 mod tests_window_long_index;
+#[cfg(test)]
+mod tests_window_pos_client;
+#[cfg(test)]
+mod tests_wm_move_client;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
