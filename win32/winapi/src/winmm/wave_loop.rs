@@ -8,10 +8,10 @@
 //! ENDLOOP header's, going back to loop_start while any are left; but going back replays the
 //! BEGINLOOP header, whose end sets loop_counter = dwLoops again, so a Wine loop of dwLoops >= 2
 //! never ends. We follow Microsoft's count (divergence noted here; Wine is the one doing more).
-//! dwLoops 0 (Wine's DWORD wraps) loops on until waveOutReset or waveOutBreakLoop. A
-//! BEGINLOOP whose ENDLOOP doesn't come before the program stops writing and the stream runs
-//! dry (Microsoft's docs don't say what happens) plays through, its held headers done and the
-//! loop cleared (reset), faked!. WOD_MarkDoneHeaders marks a
+//! dwLoops 0 (Wine's DWORD wraps) loops on until waveOutReset. A BEGINLOOP whose ENDLOOP never
+//! comes isn't emulated: its blocks play once as written, as before loops were handled, but the
+//! headers held back stay held until waveOutReset or waveOutClose (faked! when a reset finds
+//! one). waveOutBreakLoop is a no-op (faked!, wave.rs). WOD_MarkDoneHeaders marks a
 //! looped header done only once its loop is through. Here the mixer thread hands a block to the
 //! stream as it is written: a loop body's first pass plays as it comes, its samples kept, and
 //! each later pass is handed over whole (one per refill). A pass that isn't the last goes to the
@@ -122,26 +122,6 @@ impl Looper {
         Some(out)
     }
 
-    /// No pass after those already handed to the stream: waveOutBreakLoop ("the blocks making
-    /// up the loop are played to the end before the loop is terminated", Microsoft's
-    /// waveOutBreakLoop doc; Wine's waveOutBreakLoop sets loop_counter = 0). The headers held back by passes already handed over,
-    /// in order, to report once those play; blocks written after it up to an ENDLOOP play once,
-    /// with their headers.
-    pub(super) fn finish(&mut self) -> Vec<u32> {
-        let Some(lp) = self.active.as_mut() else {
-            return Vec::new();
-        };
-        lp.left = 0;
-        let held = std::mem::take(&mut lp.body)
-            .into_iter()
-            .map(|b| b.addr)
-            .collect();
-        if lp.ended {
-            self.active = None;
-        }
-        held
-    }
-
     /// A loop begun whose ENDLOOP hasn't come, holding headers back.
     pub(super) fn open_without_end(&self) -> bool {
         self.active
@@ -152,6 +132,13 @@ impl Looper {
     /// waveOutReset: the loop is dropped; the headers it holds that no pass has reported yet,
     /// in order (Wine: WINMM_Reset marks every queued header done, loop_counter = 0).
     pub(super) fn reset(&mut self) -> Vec<u32> {
+        if self.open_without_end() {
+            crate::faked::faked!(
+                "winmm",
+                "waveOutWrite: a WHDR_BEGINLOOP loop with no WHDR_ENDLOOP isn't emulated; its \
+                 blocks played once, its headers held until waveOutReset or waveOutClose"
+            );
+        }
         self.active
             .take()
             .map(|lp| lp.body.into_iter().map(|b| b.addr).collect())

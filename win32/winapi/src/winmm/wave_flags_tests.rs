@@ -30,7 +30,6 @@ fn open(played: u32) -> std::sync::mpsc::Receiver<u32> {
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
         paused: Default::default(),
-        break_loop: Default::default(),
         position: std::sync::Arc::new(position),
     });
     receiver
@@ -184,7 +183,6 @@ fn position_bytes_round_as_muldiv() {
                 reset: std::sync::Arc::default(),
                 closed: std::sync::Arc::default(),
                 paused: Default::default(),
-                break_loop: Default::default(),
                 position: std::sync::Arc::new(Position {
                     played: std::sync::atomic::AtomicU32::new(1),
                     sample_rate: 3,
