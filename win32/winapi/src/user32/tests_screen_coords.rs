@@ -439,3 +439,30 @@ fn a_fullscreen_d3d9_device_makes_the_canvas_the_screen() {
         },
     );
 }
+
+/// SetMenu frames the window again as SetWindowPos(SWP_FRAMECHANGED) does (Wine:
+/// dlls/win32u/menu.c NtUserSetMenu): the client area loses the bar's height and the host canvas
+/// is refit to it, so the canvas and GetClientRect agree.
+#[test]
+fn set_menu_refits_the_host_canvas() {
+    in_own_process(
+        concat!(module_path!(), "::set_menu_refits_the_host_canvas"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let h = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, [10, 10, 640, 480], 0);
+            assert_ne!(h, 0);
+            let before = super::wnd::client_size(h).unwrap();
+            let menu = CreateMenu(ctx);
+            let item = cstr(ctx, STR + 0x500, "File");
+            assert!(AppendMenuA(ctx, menu, 0, 1, item));
+            assert!(SetMenu(ctx, HWND::from_raw(h), menu));
+            let after = super::wnd::client_size(h).unwrap();
+            assert!(after.1 < before.1, "{after:?} {before:?}");
+            assert_eq!(
+                crate::user32::host_window_size(),
+                Some((after.0 as u32, after.1 as u32))
+            );
+        },
+    );
+}

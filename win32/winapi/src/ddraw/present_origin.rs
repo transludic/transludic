@@ -4,6 +4,14 @@
 //! primary's pixels from there are what the canvas shows (on Windows the client area shows that
 //! part of the screen).
 
+/// The (x, y) shift for a client area whose screen origin is `origin`, or None for none.
+pub(super) fn shift(origin: (i32, i32)) -> Option<(usize, usize)> {
+    match (usize::try_from(origin.0), usize::try_from(origin.1)) {
+        (Ok(ox), Ok(oy)) if (ox, oy) != (0, 0) => Some((ox, oy)),
+        _ => None,
+    }
+}
+
 /// `pixels` (`height` rows of `row` bytes, `bpp` bytes a pixel) moved so the pixel at (ox, oy)
 /// is at (0,0), the same size, the rows and columns past the edge 0.
 pub(super) fn from_origin(

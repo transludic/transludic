@@ -1502,8 +1502,8 @@ impl Surface {
             let w = window.borrow();
             crate::user32::canvas_origin_of(w.hwnd.to_raw(), w.mode_canvas)
         };
-        let frame = match (usize::try_from(origin.0), usize::try_from(origin.1)) {
-            (Ok(ox), Ok(oy)) if (ox, oy) != (0, 0) => {
+        let frame = match super::present_origin::shift(origin) {
+            Some((ox, oy)) => {
                 let (w, h) = (width as usize, height as usize);
                 match frame {
                     Frame::Indexed(p, c) => Frame::Indexed(
@@ -1516,7 +1516,7 @@ impl Surface {
                     ),
                 }
             }
-            _ => frame,
+            None => frame,
         };
         let mut window = window.borrow_mut();
         let screen = self

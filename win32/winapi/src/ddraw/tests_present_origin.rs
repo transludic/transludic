@@ -25,3 +25,15 @@ fn moves_whole_pixels() {
     assert_eq!(from_origin(&px, 8, 2, 4, 0, 0), px);
     assert_eq!(from_origin(&px, 8, 2, 4, 5, 5), [0; 16]);
 }
+
+/// The shift for a client origin: each axis on its own, a negative one (a window partly off the
+/// screen's left or top) clamped to 0 while the other still shifts; none at (0,0).
+#[test]
+fn clamps_each_axis() {
+    use super::present_origin::shift;
+    assert_eq!(shift((14, 33)), Some((14, 33)));
+    assert_eq!(shift((-5, 33)), Some((0, 33)));
+    assert_eq!(shift((14, -5)), Some((14, 0)));
+    assert_eq!(shift((-5, -5)), None);
+    assert_eq!(shift((0, 0)), None);
+}
