@@ -145,6 +145,29 @@ export class Presenter {
     return id;
   }
 
+  /** The program released surface `id` (deusex-web issue 1792): its textures and framebuffer go.
+   * The surface shown keeps them until another is shown (redraw draws it again on a resize). */
+  freeSurface(id: number) {
+    const s = this.surfaces.get(id);
+    if (!s) return;
+    this.surfaces.delete(id);
+    this.stale.delete(s);
+    if (this.shown === s) {
+      if (this.retired) this.release(...this.retired);
+      this.retired = [id, s];
+    } else this.release(id, s);
+  }
+
+  /** A released surface still shown, freed when another is shown. */
+  private retired: [number, Surface] | undefined;
+
+  private release(id: number, s: Surface) {
+    const gl = this.gl;
+    if (this.targets.get(`surface${id}`) === s.rgba) this.targets.delete(`surface${id}`);
+    gl.deleteFramebuffer(s.rgba.fb);
+    for (const t of [s.rgba, s.index, s.palette]) if (t) gl.deleteTexture(t.tex);
+  }
+
   /** RGBA pixels (a view of wasm memory, read now; uploaded at the next draw). */
   setRgba(id: number, pixels: Uint8Array) {
     const s = this.surfaces.get(id)!;
@@ -189,6 +212,10 @@ export class Presenter {
    * display's next refresh. */
   show(id: number) {
     this.shown = this.surfaces.get(id);
+    if (this.retired && this.retired[1] !== this.shown) {
+      this.release(...this.retired);
+      this.retired = undefined;
+    }
     if (this.queued) return;
     this.queued = true;
     requestAnimationFrame(() => {

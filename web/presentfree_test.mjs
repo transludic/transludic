@@ -1,0 +1,53 @@
+// Offline check of present.ts freeSurface (deusex-web issue 1792): a released DirectDraw surface's
+// textures and framebuffer are deleted on the page (they were kept for the session: a game making
+// and releasing offscreen surfaces grew GPU memory until iPad Safari killed the tab). The surface
+// shown keeps its texture until another is shown.
+// Run: third_party/node22/bin/node web/presentfree_test.mjs (needs web/node_modules: vite's oxc
+// transform turns the TypeScript into JavaScript).
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { transformWithOxc } from "vite";
+
+const dir = mkdtempSync(join(tmpdir(), "presentfree-test-"));
+const src = readFileSync(new URL("./present.ts", import.meta.url), "utf8");
+writeFileSync(join(dir, "present.js"), (await transformWithOxc(src, "present.ts", { lang: "ts" })).code);
+writeFileSync(join(dir, "gpuloss.js"), "export function watchRestore() {} export function verifyWebGL() { return { ok: true }; }\n");
+writeFileSync(join(dir, "screen.js"), 'export const SCALE = "sharp"; export function fit() { return [0, 0, 1, 1]; } export function setGameSize() {}\n');
+writeFileSync(join(dir, "scalers.js"), "export const vertex = ''; export const sharp = '';\n");
+writeFileSync(join(dir, "frames.js"), "export function frameShown() {} export function framesShown() { return 0; }\n");
+const { Presenter } = await import(join(dir, "present.js"));
+
+// A WebGL2 context that counts live textures and framebuffers.
+const live = { tex: new Set(), fb: new Set() };
+let n = 0;
+const gl = new Proxy({}, {
+  get: (_, k) => {
+    if (k === "getExtension") return () => null;
+    if (k === "createTexture") return () => { const t = { t: ++n }; live.tex.add(t); return t; };
+    if (k === "deleteTexture") return (t) => live.tex.delete(t);
+    if (k === "createFramebuffer") return () => { const f = { f: ++n }; live.fb.add(f); return f; };
+    if (k === "deleteFramebuffer") return (f) => live.fb.delete(f);
+    return typeof k === "string" && /^[A-Z_0-9]+$/.test(k) ? 1 : () => ({});
+  },
+});
+const canvas = { width: 0, height: 0, style: {}, addEventListener() {}, getContext: () => gl };
+globalThis.requestAnimationFrame = () => 0;
+const p = Presenter.create(canvas, () => {}, () => ({ ok: true, why: "" }));
+assert.ok(p);
+const base = [live.tex.size, live.fb.size];
+const a = p.createSurface(320, 200);
+const b = p.createSurface(64, 64);
+assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 2, base[1] + 2]);
+p.freeSurface(b);
+assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 1, base[1] + 1], "a released surface's texture and framebuffer are deleted");
+// The surface shown is kept until another is shown (a resize draws it again).
+p.show(a);
+p.freeSurface(a);
+assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 1, base[1] + 1], "the shown surface kept");
+const c = p.createSurface(32, 32);
+p.show(c);
+assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 1, base[1] + 1], "freed once another is shown");
+p.freeSurface(12345); // unknown: nothing
+console.log("presentfree_test: ok");

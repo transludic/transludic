@@ -1162,6 +1162,12 @@ class Host implements exe.WasmHost {
     return id;
   }
 
+  /** The program released surface `id` (wasm.rs Surface's drop; deusex-web issue 1792). */
+  free_surface(id: number): void {
+    if (this.presenter) this.presenter.freeSurface(id);
+    else this.surfaces.delete(id);
+  }
+
   /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
    * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
   private presenter: Presenter | undefined;
