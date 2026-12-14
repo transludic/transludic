@@ -145,12 +145,12 @@ static FUNCS: &[(u32, FuncFn)] = &[
 /// turns, so one test's request doesn't refuse another's entry.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
 
-fn context(code: &[u8]) -> Context {
+pub(super) fn context(code: &[u8]) -> Context {
     let mut memory = Memory::leak_new(1 << 20);
     memory[CODE..][..code.len()].copy_from_slice(code);
     memory[0x20100..][..TAIL2.len()].copy_from_slice(TAIL2);
@@ -163,7 +163,7 @@ fn context(code: &[u8]) -> Context {
 }
 
 /// Run from CODE until the code returns to DONE.
-fn run_code(ctx: &mut Context) {
+pub(super) fn run_code(ctx: &mut Context) {
     ctx.push32(DONE);
     assert_eq!(run(ctx, CODE), DONE);
     assert_eq!(ctx.cpu.regs.esp, STACK);
