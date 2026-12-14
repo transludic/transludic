@@ -175,6 +175,10 @@ impl Heap {
             self.desc,
             seg >> 10
         );
+        crate::faked::faked!(
+            "kernel32",
+            "heap growth: a new segment isn't a VirtualAlloc allocation to VirtualQuery (untracked: committed read/write/execute)"
+        );
         self.segments.borrow_mut().push(addr..addr + seg);
         let mut freelist = self.freelist.borrow_mut();
         freelist.add_segment(mem, addr, seg);
