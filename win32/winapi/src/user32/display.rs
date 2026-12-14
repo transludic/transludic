@@ -42,10 +42,13 @@ pub fn registry_mode() -> (u32, u32, u32) {
     let stored = *REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    stored.unwrap_or_else(|| {
-        let (w, h) = crate::user32::screen();
-        (w, h, 32)
-    })
+    stored.unwrap_or_else(start_mode)
+}
+
+/// The mode the display started in: `screen()` at 32 bits per pixel.
+fn start_mode() -> (u32, u32, u32) {
+    let (w, h) = crate::user32::screen();
+    (w, h, 32)
 }
 
 /// CDS_UPDATEREGISTRY: `mode` becomes the registry's (what ChangeDisplaySettings(NULL) and
@@ -55,10 +58,7 @@ pub fn registry_mode() -> (u32, u32, u32) {
 /// put back the registry's mode as changed since.
 fn set_registry_mode(mode: (u32, u32, u32)) {
     let current = display_mode();
-    let start = {
-        let (w, h) = crate::user32::screen();
-        (w, h, 32)
-    };
+    let start = start_mode();
     *REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode).filter(|&m| m != start);
@@ -176,11 +176,12 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
     if flags & CDS_NORESET != 0 {
         return DISP_CHANGE_SUCCESSFUL;
     }
-    let set = target.filter(|m| *m != registry_mode());
     if set_mode(target) {
         broadcast_display_change(ctx);
     }
-    if set.is_some() {
+    // The screen stays at the start mode whatever the registry says, so any other mode is
+    // faked (one CDS_UPDATEREGISTRY stored and ChangeDisplaySettings(NULL) applied included).
+    if display_mode() != start_mode() {
         // Wine changes the screen; here the canvas doesn't follow yet (ddmode step 1).
         crate::faked::faked!(
             "user32",
