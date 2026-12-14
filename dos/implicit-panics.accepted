@@ -264,9 +264,6 @@ flat/hw.rs::ns_to_pit::arith::(nsasu128*PIT_HZasu128/1_000_000_000) 1  # baselin
 flat/hw.rs::ns_to_pit::arith::nsasu128*PIT_HZasu128 1  # baseline
 flat/hw.rs::poll_host::arith::x-lx 1  # baseline
 flat/hw.rs::poll_host::arith::y-ly 1  # baseline
-flat/hw.rs::port_in::index::st.vga.crtc[(st.vga.crtc_index&0x1f)asusize] 1  # baseline
-flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # baseline
-flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
 flat/hw.rs::trace_mem::unwrap::TRACE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
 flat/hw.rs::trace_shot::div::first%step 1  # THESEUS_TRACE_MEM debugging option; step is .max(1)
 flat/int21.rs::dump_on_open::slice::ctx.memory.bytes[..len] 1  # THESEUS_DUMP_ON_OPEN debugging option; len min'd with memory
@@ -416,8 +413,7 @@ flat/sb.rs::Dma::out::index::self.ch[c] 4  # baseline
 flat/sb.rs::Dma::out::index::self.flip_flop[(port==0xda)asusize] 1  # baseline
 flat/sb.rs::SoundBlaster::command::arith::(loasu32|(hiasu32)<<8)+1 1  # baseline
 flat/sb.rs::SoundBlaster::command::arith::1+args 1  # baseline
-flat/sb.rs::SoundBlaster::command::div::1_000_000/(256-a[1]asu32) 1  # 256 - a u8 is at least 1
-flat/sb.rs::SoundBlaster::command::index::a[1] 8  # baseline
+flat/sb.rs::SoundBlaster::command::index::a[1] 7  # baseline
 flat/sb.rs::SoundBlaster::command::index::a[2] 4  # baseline
 flat/sb.rs::SoundBlaster::command::index::a[3] 1  # baseline
 flat/sb.rs::SoundBlaster::command::index::self.cmd[0] 1  # baseline
