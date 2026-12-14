@@ -19,11 +19,7 @@ mod color_key;
 const WINE: &str = include_str!("wine_probe_d3dim.txt");
 
 /// Lines whose answer differs from Wine's on purpose: the label and the reason.
-const DIVERGENT: &[(&str, &str)] = &[(
-    "eb.copy.flat",
-    "D3DRS_SHADEMODE FLAT isn't applied by the d3d9 backends (d3d9 ignored_render_state: a \
-     faked flag, logged); Wine shades the triangle with its first vertex's color",
-)];
+const DIVERGENT: &[(&str, &str)] = &[];
 
 // Guest memory: scratch below the stack (0x8000), the heap from 0x10000.
 const IID: u32 = 0x2000;

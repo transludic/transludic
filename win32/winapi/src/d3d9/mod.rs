@@ -817,7 +817,8 @@ fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
 fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
     Some(match state {
         8 => ("D3DRS_FILLMODE", 3),
-        9 => ("D3DRS_SHADEMODE", 2),
+        // Applied by the GL backend (flat varyings), not by WebGPU.
+        9 if backend::webgpu() => ("D3DRS_SHADEMODE", 2),
         128..=135 | 198..=205 => ("D3DRS_WRAPn", 0),
         151 => ("D3DRS_VERTEXBLEND", 0),
         // Applied by the WebGPU backend (clip distances; MRT write masks), not by GL.

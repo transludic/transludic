@@ -110,6 +110,7 @@ const UNSIGNED_BYTE: u32 = 0x1401;
 pub mod rs {
     pub const ZENABLE: usize = 7;
     pub const FILLMODE: usize = 8;
+    pub const SHADEMODE: usize = 9;
     pub const ZWRITEENABLE: usize = 14;
     pub const ALPHATESTENABLE: usize = 15;
     pub const SRCBLEND: usize = 19;
@@ -1591,6 +1592,14 @@ impl Backend {
         }
     }
 
+    /// The draw shades flat (FragCommon::flat).
+    fn flat(ps: PsHalf) -> bool {
+        match ps {
+            PsHalf::Ffp(k) => k.common.flat,
+            PsHalf::Shader(_, k) => k.common.flat,
+        }
+    }
+
     fn program(&mut self, st: &State, vs: VsHalf, ps: PsHalf) -> Option<(VsHalf, PsHalf)> {
         let key = (vs, ps);
         if self.programs.contains_key(&key) {
@@ -1640,6 +1649,11 @@ impl Backend {
                     .ok()?;
                 (t.glsl, t.consts, t.samplers)
             }
+        };
+        let (vs_src, fs_src) = if Self::flat(ps) {
+            (glsl::flat_varyings(&vs_src), glsl::flat_varyings(&fs_src))
+        } else {
+            (vs_src, fs_src)
         };
         log::debug!("d3d9: new program {vs:?} / {ps:?}");
         let program = self.compile(&vs_src, &fs_src, &attribs)?;
@@ -1819,7 +1833,13 @@ impl Backend {
         } else {
             0
         };
-        glsl::FragCommon { alpha_func, fog }
+        // D3DSHADE_FLAT (1); GOURAUD and PHONG (which no hardware implements) interpolate.
+        let flat = r[rs::SHADEMODE] == 1 && !super::backend::webgpu();
+        glsl::FragCommon {
+            alpha_func,
+            fog,
+            flat,
+        }
     }
 
     // provenance: wine-port dlls/wined3d/utils.c is_invalid_op (lines 5496-5515) and wined3d_ffp_get_fs_settings (lines 6100-6180) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
@@ -2445,7 +2465,15 @@ impl Backend {
             6 => (0x0006, d.count + 2),
             _ => return,
         };
-        if self.caching && self.draw_buffers(ctx, st, d, &locations, mode, verts) {
+        // D3DSHADE_FLAT: the vertices go in the order that puts Direct3D's shading vertex last
+        // (glsl::flat_order), from the upload path below.
+        let flat = if Self::flat(ps) {
+            glsl::flat_order(d.prim, verts as usize)
+        } else {
+            None
+        };
+        if self.caching && flat.is_none() && self.draw_buffers(ctx, st, d, &locations, mode, verts)
+        {
             if let Some(s) = self.stats.as_mut() {
                 s.buffer_draws += 1;
             }
@@ -2468,8 +2496,22 @@ impl Backend {
                 ) {
                     return;
                 }
-                if !crate::bot::draws_skipped() {
-                    unsafe { self.gl().draw_arrays(mode, 0, verts as i32) };
+                match flat {
+                    _ if crate::bot::draws_skipped() => {}
+                    None => unsafe { self.gl().draw_arrays(mode, 0, verts as i32) },
+                    Some((mode, order)) => {
+                        let idx: Vec<u8> = order
+                            .iter()
+                            .flat_map(|&i| (i as u32).to_le_bytes())
+                            .collect();
+                        self.count_upload(idx.len());
+                        let gl = &self.r.gl;
+                        unsafe {
+                            gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(self.ibuf));
+                            gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &idx, STREAM_DRAW);
+                            gl.draw_elements(mode, order.len() as i32, UNSIGNED_INT, 0);
+                        }
+                    }
                 }
             }
             _ => {
@@ -2536,6 +2578,19 @@ impl Backend {
                     }
                 }
                 let _ = gl;
+                let (mode, verts, idx) = match flat {
+                    None => (mode, verts, idx),
+                    Some((mode, order)) => {
+                        let n = isz as usize;
+                        let mut out = Vec::with_capacity(order.len() * n);
+                        for &i in &order {
+                            if let Some(c) = idx.get(i * n..i * n + n) {
+                                out.extend_from_slice(c);
+                            }
+                        }
+                        (mode, order.len() as u32, out)
+                    }
+                };
                 if !self.setup_vertices(ctx, st, &elems, &locations, d, first, num) {
                     return;
                 }
