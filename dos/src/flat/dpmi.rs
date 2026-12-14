@@ -493,6 +493,18 @@ fn program_vector(n: u8, cs_ip: (u16, u16)) -> bool {
 struct DosRealHost;
 
 impl runtime::interp_api::RealHost for DosRealHost {
+    /// Hardware interrupts (the PIT, the Sound Blaster's) reach real-mode code while it runs,
+    /// as on the CPU (DPMI 0.9 "Interrupts": a hardware interrupt in real mode goes to the
+    /// protected-mode handler if one is installed, else the real-mode one; deliver_pending
+    /// does both and keeps the code's IF), and the host's audio and input are serviced
+    /// meanwhile (issues 1711, 1717: a long 0300h-0302h run starved the sound). The interrupted code's
+    /// registers and flags come back as an iret leaves them.
+    fn poll(&mut self, ctx: &mut Context, _ip: u16) {
+        let saved = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode);
+        super::deliver_pending(ctx);
+        (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode) = saved;
+    }
+
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
         let v = (n as u32).wrapping_mul(4);
         let vector = (
