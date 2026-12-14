@@ -1848,6 +1848,30 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
         .is_some()
 }
 
+/// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the current
+/// cursor (GetCursor's), CURSOR_SHOWING while the ShowCursor count is >= 0, and the cursor's
+/// screen position (GetCursorPos). Like Wine, cbSize isn't checked.
+#[win32_derive::dllexport]
+pub fn GetCursorInfo(ctx: &mut Context, pci: u32) -> bool {
+    const CURSOR_SHOWING: u32 = 1;
+    if pci == 0 {
+        return false;
+    }
+    let showing = state().input.borrow().mouse.show_count >= 0;
+    let cursor = GetCursor(ctx);
+    let pos = pci.wrapping_add(12);
+    if !GetCursorPos(ctx, Ptr::new(pos)) {
+        return false;
+    }
+    let flags = if showing { CURSOR_SHOWING } else { 0 };
+    Ptr::<u32>::new(pci.wrapping_add(4))
+        .write(&mut ctx.memory, flags)
+        .is_some()
+        && Ptr::<u32>::new(pci.wrapping_add(8))
+            .write(&mut ctx.memory, cursor)
+            .is_some()
+}
+
 #[win32_derive::dllexport]
 pub fn MapWindowPoints(
     ctx: &mut Context,
