@@ -85,6 +85,8 @@ mod tests_cbt_activate;
 #[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
+mod tests_child_activate;
+#[cfg(test)]
 mod tests_class_instance;
 #[cfg(test)]
 mod tests_class_sys_color;

@@ -1484,10 +1484,20 @@ pub fn SetWindowPos(
         super::take_host_window(ctx, hWnd.to_raw());
     }
     // Wine: dlls/win32u/window.c set_window_pos: without SWP_NOACTIVATE (or SWP_HIDEWINDOW), a
-    // top-level window that isn't minimized is made the foreground one (a child's
-    // WM_CHILDACTIVATE isn't sent).
+    // child window is sent WM_CHILDACTIVATE (DefMDIChildProc activates on it; issue 1805), and a
+    // top-level window that isn't minimized is made the foreground one.
     if uFlags & (SWP_NOACTIVATE | SWP_HIDEWINDOW) == 0 {
-        super::activate::activate_shown(ctx, hWnd.to_raw(), false);
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_POPUP: u32 = 0x8000_0000;
+        const WM_CHILDACTIVATE: u32 = 0x0022;
+        let h = hWnd.to_raw();
+        let child = super::activate::style_vis(h)
+            .is_some_and(|(style, _)| style & (WS_CHILD | WS_POPUP) == WS_CHILD);
+        if child {
+            super::wnd::send_message(ctx, h, WM_CHILDACTIVATE, 0, 0);
+        } else {
+            super::activate::activate_shown(ctx, h, false);
+        }
     }
     true
 }
