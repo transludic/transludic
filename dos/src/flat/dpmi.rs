@@ -334,8 +334,8 @@ impl RmRegs {
         m.write(at + 32, self.flags);
         m.write(at + 34, self.es);
         m.write(at + 36, self.ds);
-        m.write(at + 38, self.fs);
-        m.write(at + 40, self.gs);
+        m.write(at.wrapping_add(38), self.fs);
+        m.write(at.wrapping_add(40), self.gs);
     }
 }
 

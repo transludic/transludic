@@ -364,11 +364,15 @@ impl SoundBlaster {
         match c {
             0x10 => {} // direct DAC
             0x40 => {
-                self.rate = 1_000_000 / (256 - a[1] as u32);
+                let tc = a.get(1).copied().unwrap_or(0) as u32;
+                self.rate = 1_000_000u32
+                    .checked_div(256u32.saturating_sub(tc))
+                    .unwrap_or(1_000_000);
                 self.rate_tc = true;
             }
             0x41 | 0x42 => {
-                self.rate = ((a[1] as u32) << 8) | a[2] as u32;
+                let b = |i: usize| a.get(i).copied().unwrap_or(0) as u32;
+                self.rate = (b(1) << 8) | b(2);
                 self.rate_tc = false;
             }
             // Silence for length samples (no DMA), then the 8-bit interrupt.
@@ -538,7 +542,7 @@ impl SoundBlaster {
     /// samples of both channels (Creative: tc = 256 - 1000000 / (channels * rate)).
     fn frame_rate(&self, stereo: bool) -> u32 {
         if self.rate_tc && stereo {
-            self.rate / 2
+            self.rate >> 1
         } else {
             self.rate
         }

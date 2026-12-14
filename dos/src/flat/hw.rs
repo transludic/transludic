@@ -817,7 +817,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
     if n > 1 {
         let mut v = 0;
         for i in 0..n {
-            v |= port_in(ctx, port.wrapping_add(i), 8) << (8 * i);
+            v |= port_in(ctx, port.wrapping_add(i), 8).wrapping_shl(u32::from(i).wrapping_mul(8));
         }
         return v;
     }
@@ -903,7 +903,12 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     let n = port_bytes(size);
     if n > 1 {
         for i in 0..n {
-            port_out(ctx, port.wrapping_add(i), 8, (value >> (8 * i)) & 0xff);
+            port_out(
+                ctx,
+                port.wrapping_add(i),
+                8,
+                value.wrapping_shr(u32::from(i).wrapping_mul(8)) & 0xff,
+            );
         }
         return;
     }
@@ -1017,14 +1022,14 @@ fn bios_key(scan: u8, flags: u8) -> Option<(u8, u8)> {
     let fkey = (0x3b..=0x44).contains(&scan);
     if flags & 8 != 0 {
         return Some(match scan {
-            0x02..=0x0d => (scan + 0x76, 0),
-            _ if fkey => (scan + 0x2d, 0),
+            0x02..=0x0d => (scan.wrapping_add(0x76), 0),
+            _ if fkey => (scan.wrapping_add(0x2d), 0),
             _ => (scan, 0),
         });
     }
     if flags & 4 != 0 {
         if fkey {
-            return Some((scan + 0x23, 0));
+            return Some((scan.wrapping_add(0x23), 0));
         }
         let a = ascii(scan, false);
         return match a {
@@ -1038,7 +1043,7 @@ fn bios_key(scan: u8, flags: u8) -> Option<(u8, u8)> {
         };
     }
     if flags & 3 != 0 && fkey {
-        return Some((scan + 0x19, 0));
+        return Some((scan.wrapping_add(0x19), 0));
     }
     Some((scan, ascii(scan, flags & 3 != 0)))
 }
