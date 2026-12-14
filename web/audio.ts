@@ -86,10 +86,12 @@ class RingPlayer extends AudioWorkletProcessor {
   }
   starve(out, n) {
     // Silence for want of data: a decay from the last sample out (not a step), and the episode
-    // counted.
+    // counted. Not before the stream has played at all: that wait (a stream opened before the
+    // program feeds it, as the Miles driver's 1-sample Sound Blaster probe opens IHNM's seconds
+    // early) is no sound cut off, and counting it hid real dropouts behind start-up ones.
     const st = this.stats;
-    st.underruns++;
-    if (!this.starving) {
+    if (st.frames > 0) st.underruns++;
+    if (!this.starving && st.frames > 0) {
       this.starving = true;
       this.starveStart = currentTime;
       st.dropouts++;
