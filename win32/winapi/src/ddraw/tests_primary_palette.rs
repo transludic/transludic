@@ -113,10 +113,11 @@ fn primary_palette_release_and_mode_change() {
     );
 }
 
-/// Issue 1495 (review of the issue 1490 fix): Lock of the primary after SetDisplayMode changed
-/// the depth describes the memory it hands out, the surface's own 8-bit format and pitch, not
-/// the new mode's (GetSurfaceDesc reports the mode's; Windows and Wine fail the Lock of a lost
-/// surface with DDERR_SURFACELOST, which our faked path does not).
+/// Issue 1495 (review of the issue 1490 fix): Lock of the primary before the depth changes
+/// describes its 8-bit memory; after SetDisplayMode changed the depth the primary is lost, and
+/// its Lock is DDERR_SURFACELOST with the description untouched, as in Windows and Wine
+/// (dlls/ddraw/surface.c ddraw_surface_lock_ddsd; issue 1622), while GetSurfaceDesc reports the
+/// mode's format.
 #[test]
 fn lock_after_depth_change_describes_its_memory() {
     in_own_process(
@@ -158,7 +159,15 @@ fn lock_after_depth_change_describes_its_memory() {
             assert!(pitch >= 640);
             assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);
             assert_eq!(desc(ctx, primary), (640, 480, 32));
-            assert_eq!(lock(ctx), (pitch, 8));
+            clear(ctx, DESC, 108);
+            wr(ctx, DESC, 108);
+            wr(ctx, DESC + 36, 0xdead_beef); // lpSurface
+            assert_eq!(
+                IDirectDrawSurface::Lock(ctx, primary, 0, DESC, 0x1, 0),
+                DD::ERR_SURFACELOST
+            );
+            assert_eq!(rd(ctx, DESC + 36), 0xdead_beef);
+            assert_eq!(rd(ctx, DESC + 16), 0);
         },
     );
 }

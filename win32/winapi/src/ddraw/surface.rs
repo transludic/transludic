@@ -115,8 +115,9 @@ fn surface_is_lost(s: &Surface) -> bool {
 
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface
 /// (ddraw_surface_is_lost: it can be lost, and the mode changed since, or it was marked lost and
-/// not restored). Blt and Lock of a lost surface still work here (faked: Wine's return
-/// DDERR_SURFACELOST); Flip and GetAttachedSurface refuse it.
+/// not restored). Lock, Flip and GetAttachedSurface refuse it. Blt of a lost surface still
+/// works here, as in Wine 12 (its Blt path never checks; Microsoft's documentation lists
+/// DDERR_SURFACELOST among Blt's returns, untested): the faked! text below predates issue 1622.
 pub fn is_lost(this: u32) -> DD {
     let (s, _) = surf!("IsLost", this);
     if surface_is_lost(&s.borrow()) {
@@ -293,6 +294,13 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
             return DD::ERR_INVALIDPARAMS;
         }
     };
+    // Wine: dlls/ddraw/surface.c ddraw_surface7_Lock (and _4, ddraw_surface_lock_ddsd): a lost
+    // surface is DDERR_SURFACELOST after surface_validate_lock_desc and before surface_lock, so
+    // the description is left untouched (ddraw1.c test_coop_level_d3d_state 1334-1335; issue
+    // 1622).
+    if surface_is_lost(&s.borrow()) {
+        return DD::ERR_SURFACELOST;
+    }
     // Windows zeroes lpSurface first (offset 36 in both structures).
     if !put_u32(ctx, "IDirectDrawSurface::Lock", out.wrapping_add(36), 0) {
         return DD::ERR_INVALIDPARAMS;
