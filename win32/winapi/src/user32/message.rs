@@ -345,13 +345,16 @@ pub(crate) fn deliver_host_focus(ctx: &mut Context) {
     }
 }
 
+/// Waits until new input of any kind comes to the calling thread's queue (a changed bit of
+/// QS_ALLINPUT: a message posted or input since the queue was last looked at, a SetTimer timer
+/// due, a window needing paint). It waits as MsgWaitForMultipleObjectsEx does, so winapi's
+/// periodic work goes on and other threads run meanwhile (issue 1798: it blocked in the host's
+/// event wait, holding the turn).
+// Wine: dlls/win32u/message.c NtUserWaitMessage: NtUserMsgWaitForMultipleObjectsEx(0, NULL,
+// INFINITE, QS_ALLINPUT, 0), TRUE.
 #[win32_derive::dllexport]
-pub fn WaitMessage(_ctx: &mut Context) -> bool {
-    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    let mut queue = state().message_queue.borrow_mut();
-    if queue.peek().is_none() {
-        queue.wait_host();
-    }
+pub fn WaitMessage(ctx: &mut Context) -> bool {
+    super::window::msg_wait(ctx, 0, Ptr::new(0), u32::MAX, QS_ALLINPUT, 0);
     true
 }
 

@@ -2002,7 +2002,7 @@ const MWMO_WAITALL: u32 = 1;
 const MWMO_ALERTABLE: u32 = 2;
 const MWMO_INPUTAVAILABLE: u32 = 4;
 
-fn msg_wait(
+pub(super) fn msg_wait(
     ctx: &mut Context,
     nCount: u32,
     pHandles: Ptr<u32>,

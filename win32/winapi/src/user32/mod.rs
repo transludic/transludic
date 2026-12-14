@@ -149,6 +149,8 @@ mod tests_thread_quit;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
+mod tests_wait_message;
+#[cfg(test)]
 mod tests_window_long_index;
 #[cfg(test)]
 mod tests_window_pos_changing;
