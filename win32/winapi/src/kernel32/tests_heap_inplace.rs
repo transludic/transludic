@@ -97,3 +97,40 @@ fn body() {
     assert_eq!(kernel32::last_error(), 8);
     assert_eq!(size(ctx, p), 0x1000);
 }
+
+/// Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> unsafe_block_from_ptr (1394: a free block isn't
+/// valid; 2262: STATUS_INVALID_PARAMETER): HeapReAlloc of a freed pointer, moving or in place,
+/// growing or shrinking, is NULL with ERROR_INVALID_PARAMETER, for a block waiting in a bin
+/// (100 bytes) and one back in the free list (0x800). The freed block is handed out once.
+#[test]
+fn realloc_of_a_freed_block_is_refused() {
+    in_own_process(
+        concat!(module_path!(), "::realloc_of_a_freed_block_is_refused"),
+        freed_body,
+    );
+}
+
+fn freed_body() {
+    let mut ctx = context_of(0x40000);
+    kernel32::init_state(0, 0..0);
+    kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0x20000);
+    let ctx = &mut ctx;
+
+    for bytes in [100, 0x800] {
+        let p = alloc(ctx, bytes);
+        let q = alloc(ctx, 16);
+        assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+        for flags in [HEAP_FLAGS::empty(), IN_PLACE] {
+            for new in [bytes / 2, bytes + 8, bytes * 2] {
+                assert_eq!(realloc(ctx, flags, p, new), 0, "{bytes:#x}->{new:#x}");
+                assert_eq!(kernel32::last_error(), 87);
+            }
+        }
+        let a = alloc(ctx, bytes);
+        let b = alloc(ctx, bytes);
+        assert_ne!(a, b);
+        for x in [a, b, q] {
+            assert!(HeapFree(ctx, HEAP, 0, Ptr::new(x)));
+        }
+    }
+}
