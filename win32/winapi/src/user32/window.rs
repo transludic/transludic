@@ -163,7 +163,24 @@ pub fn set_device_window(device: u32, window: Option<u32>) {
         }
         None => {
             devices.remove(&device);
+            set_device_fullscreen(device, false);
         }
+    }
+}
+
+/// The Direct3D 8/9 device that is fullscreen (Windowed FALSE), 0 for none (canvas_origin).
+static FULLSCREEN_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Direct3D 8/9 `device` was made or Reset fullscreen (Windowed FALSE) or not, or released
+/// (not). While one is, the canvas is the screen (canvas_origin 0), as under exclusive
+/// DirectDraw: its back buffer is the screen (Wine: dlls/d3d9/tests/device.c test_window_style,
+/// the device window at fullscreen_rect).
+pub fn set_device_fullscreen(device: u32, fullscreen: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if fullscreen {
+        FULLSCREEN_DEVICE.store(device, Relaxed);
+    } else {
+        let _ = FULLSCREEN_DEVICE.compare_exchange(device, 0, Relaxed, Relaxed);
     }
 }
 
@@ -576,18 +593,22 @@ pub fn ShowWindow(
     });
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
-    // A minimized or restored window's client area is recomputed (empty while minimized), and
-    // the host canvas follows it (Wine: dlls/win32u/window.c NtUserMinMaximize ->
-    // set_window_pos with SWP_FRAMECHANGED -> calc_ncsize; review r1 (4)).
-    let after = super::wnd::with_window(hWnd, |w| w.style);
-    if let (Some((_, old, _)), Some(new)) = (before, after)
-        && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
-    {
-        super::wnd::recalc_client(hWnd.to_raw());
-        resize_host_to_client(_ctx, hWnd);
-    }
     if _nCmdShow != 0 {
         super::take_host_window(_ctx, hWnd.to_raw());
+    }
+    // A minimize, maximize or restore is a SetWindowPos with SWP_FRAMECHANGED |
+    // SWP_STATECHANGED and its messages (issue 1644): WM_WINDOWPOSCHANGING, the client area
+    // recomputed (empty while minimized) with the host canvas following it, then
+    // WM_WINDOWPOSCHANGED, whose DefWindowProc sends WM_SIZE(SIZE_x). Wine:
+    // dlls/win32u/window.c show_window -> window_min_maximize -> NtUserSetWindowPos.
+    // That SetWindowPos also activates the window (show_window has no other activation):
+    // Some(whether the host window was activated quietly) when it ran.
+    let after = super::wnd::with_window(hWnd, |w| w.style);
+    let mut state_activated = None;
+    if let (Some((visible, old, _)), Some(new)) = (before, after)
+        && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
+    {
+        state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);
     }
     // Wine: dlls/win32u/window.c show_window. SW_HIDE: once hidden, the active window has
     // another activated (activate_other_window) and the focus goes back to the parent.
@@ -617,7 +638,10 @@ pub fn ShowWindow(
                 _ => true,
             };
             if !done {
-                activated_host = super::activate::activate_shown(_ctx, hWnd.to_raw(), true);
+                activated_host = match state_activated {
+                    Some(a) => a,
+                    None => super::activate::activate_shown(_ctx, hWnd.to_raw(), true),
+                };
             }
         }
     }
@@ -642,6 +666,56 @@ pub fn ShowWindow(
         post_message(hWnd, WM::SETFOCUS as u32, 0, 0);
     }
     true
+}
+
+/// ShowWindow's SetWindowPos for a changed minimized/maximized state (issue 1644), with show_window's
+/// flags (Wine: dlls/win32u/window.c show_window): SW_MINIMIZE, SW_SHOWMINNOACTIVE and
+/// SW_FORCEMINIMIZE add SWP_NOACTIVATE | SWP_NOZORDER, SW_SHOWNOACTIVATE too; the minimizing
+/// commands always SWP_SHOWWINDOW, the others when the window was hidden. A child's restore adds
+/// nothing (SWP_STATECHANGED is set). A maximize asks WM_GETMINMAXINFO first (window_min_maximize
+/// -> get_min_max_info). ShowWindow itself shows; the move activates (issue 1664). None: no
+/// window rect (nothing sent); else whether the host window was activated quietly.
+fn state_change_window_pos(
+    ctx: &mut Context,
+    hwnd: HWND,
+    cmd: u32,
+    was_visible: bool,
+) -> Option<bool> {
+    const SWP_NOZORDER: u32 = 0x4;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_FRAMECHANGED: u32 = 0x20;
+    const SWP_SHOWWINDOW: u32 = 0x40;
+    const SWP_STATECHANGED: u32 = 0x8000;
+    crate::faked::faked!(
+        "user32",
+        "ShowWindow(minimize/maximize/restore): the window keeps its rect (no iconic, maximized or saved normal placement; a maximize asks WM_GETMINMAXINFO but doesn't take its rect); no HCBT_MINMAX hook or WM_QUERYOPEN"
+    );
+    if cmd == 3 {
+        // SW_SHOWMAXIMIZED (SW_MAXIMIZE): Wine's window_min_maximize asks before the move.
+        let _ = super::wnd::min_max_info(ctx, hwnd.to_raw());
+    }
+    let mut flags = SWP_FRAMECHANGED | SWP_STATECHANGED;
+    match cmd {
+        6 | 7 | 11 => flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+        2 => flags |= SWP_SHOWWINDOW,
+        4 => flags |= SWP_NOACTIVATE | SWP_NOZORDER,
+        _ => {}
+    }
+    if !was_visible {
+        flags |= SWP_SHOWWINDOW;
+    }
+    let Some(r) = super::get_rect(hwnd) else {
+        super::wnd::recalc_client(hwnd.to_raw());
+        resize_host_to_client(ctx, hwnd);
+        return None;
+    };
+    let rect = [
+        r.left,
+        r.top,
+        r.right.wrapping_sub(r.left),
+        r.bottom.wrapping_sub(r.top),
+    ];
+    super::fullscreen::show_window_state_messages(ctx, hwnd.to_raw(), rect, flags)
 }
 
 #[win32_derive::dllexport]
@@ -921,8 +995,14 @@ pub fn DefWindowProcW(
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
+        // WM_WINDOWPOSCHANGING: the new size held to the track sizes (Wine:
+        // dlls/win32u/defwnd.c handle_window_pos_changing; issue 1664); 0.
+        Err(0x46) => {
+            super::fullscreen::window_pos_changing(_ctx, _hWnd.to_raw(), _lParam);
+            return 0;
+        }
         // WM_WINDOWPOSCHANGED: WM_MOVE and WM_SIZE (Wine: dlls/win32u/defwnd.c
-        // handle_window_pos_changed). WM_WINDOWPOSCHANGING and WM_DISPLAYCHANGE: nothing.
+        // handle_window_pos_changed). WM_DISPLAYCHANGE: nothing.
         Err(0x47) => {
             super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
             return 0;
@@ -1697,25 +1777,72 @@ pub fn GetCursor(_ctx: &mut Context) -> u32 {
     CURSOR.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where the host canvas's (0,0) is on the screen. While the canvas shows the host window's
+/// client area (a windowed program, a DDSCL_NORMAL primary's included: ddraw present_origin),
+/// that client area's screen origin, so screen = canvas + it; while the canvas is the screen (a
+/// display mode's canvas, DirectDraw's exclusive window being fit to the mode, exclusive
+/// DirectDraw: the primary is the screen, or a fullscreen Direct3D 8/9 device: its back buffer
+/// is), (0,0). The cursor (input.mouse) and DirectInput
+/// stay in canvas coordinates; GetCursorPos, SetCursorPos, MSG.pt and GetMessagePos convert.
+pub(crate) fn canvas_origin() -> (i32, i32) {
+    let host = {
+        let Ok(slot) = state().window.try_borrow() else {
+            return (0, 0);
+        };
+        let Some(w) = slot.as_ref() else {
+            return (0, 0);
+        };
+        let Ok(w) = w.try_borrow() else {
+            return (0, 0);
+        };
+        (w.hwnd.to_raw(), w.mode_canvas)
+    };
+    canvas_origin_of(host.0, host.1)
+}
+
+/// canvas_origin for host window `hwnd` whose canvas has a display mode's size (`mode_canvas`)
+/// or not.
+pub(crate) fn canvas_origin_of(hwnd: u32, mode_canvas: bool) -> (i32, i32) {
+    if mode_canvas
+        || super::fullscreen::covering_mode()
+        || crate::ddraw::another_exclusive(0)
+        || FULLSCREEN_DEVICE.load(std::sync::atomic::Ordering::Relaxed) != 0
+    {
+        return (0, 0);
+    }
+    super::wnd::client_offset(hwnd).unwrap_or((0, 0))
+}
+
+/// Wine: dlls/win32u/input.c NtUserSetCursorPos: the cursor goes to the screen point (X, Y).
 #[win32_derive::dllexport]
 pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // We can't warp the host's cursor, but tracking where the app put it keeps
     // GetCursorPos and DirectInput's relative motion consistent with each other.
-    state().input.borrow_mut().mouse.warp(X, Y);
+    let (ox, oy) = canvas_origin();
+    state()
+        .input
+        .borrow_mut()
+        .mouse
+        .warp(X.wrapping_sub(ox), Y.wrapping_sub(oy));
     true
 }
 
 #[win32_derive::dllexport]
 pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
     crate::user32::pump_host_input();
-    let mouse = &state().input.borrow().mouse;
-    host::note_cursor(mouse.x, mouse.y);
+    let (x, y) = {
+        let mouse = &state().input.borrow().mouse;
+        host::note_cursor(mouse.x, mouse.y);
+        (mouse.x, mouse.y)
+    };
+    // Wine: dlls/win32u/input.c NtUserGetCursorPos: screen coordinates.
+    let (ox, oy) = canvas_origin();
     lpPoint
         .write(
             &mut ctx.memory,
             POINT {
-                x: mouse.x,
-                y: mouse.y,
+                x: x.wrapping_add(ox),
+                y: y.wrapping_add(oy),
             },
         )
         .is_some()
@@ -1729,13 +1856,21 @@ pub fn MapWindowPoints(
     lpPoints: Ptr<POINT>,
     cPoints: u32,
 ) -> i32 {
-    // Every window's client area is at the screen origin here (faked, as ClientToScreen's: no
-    // window position or frame), the desktop's and the screen's (a null hWnd) too: no window
-    // need exist yet (MapWindowPoints(GetDesktopWindow(), ...) before CreateWindow).
-    let window_origin = |_hwnd: HWND| -> POINT { POINT::default() };
-
-    let from = window_origin(hWndFrom);
-    let to = window_origin(hWndTo);
+    // Wine: dlls/win32u/window.c map_window_points -> get_windows_offset: each window's client
+    // origin on the screen (a null hWnd or the desktop: the screen's, (0,0); no window need exist
+    // yet: MapWindowPoints(GetDesktopWindow(), ...) before CreateWindow). An invalid window: 0,
+    // ERROR_INVALID_WINDOW_HANDLE, before any point is touched.
+    let window_origin = |hwnd: HWND| -> Option<POINT> {
+        if hwnd.is_null() {
+            return Some(POINT::default());
+        }
+        let (x, y) = super::wnd::client_offset(hwnd.to_raw())?;
+        Some(POINT { x, y })
+    };
+    let (Some(from), Some(to)) = (window_origin(hWndFrom), window_origin(hWndTo)) else {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    };
     let delta = from.sub(to);
 
     // Wine: dlls/user32/win.c MapWindowPoints updates each of the points (a bad pointer faults:

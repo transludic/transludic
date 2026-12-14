@@ -85,11 +85,25 @@ pub fn clipper_release(addr: u32) -> u32 {
 }
 
 /// The window's visible region in screen coordinates (Wine: clipper.c get_window_region,
-/// GetRandomRgn(SYSRGN)), or None when it isn't a window (E_FAIL). The one window's client
-/// area is the screen's top left (user32 ClientToScreen), and nothing covers it.
+/// GetRandomRgn(SYSRGN)), or None when it isn't a window (E_FAIL): the window's client area at
+/// its screen origin (user32 ClientToScreen; ddraw7.c test_clipper_blt: rcBound is the
+/// MapWindowPoints'd client rect), nothing covering it. A window not in user32's table (the
+/// legacy host window): the host window's rect, as before.
 fn window_region(ctx: &mut Context, window: u32) -> Option<Region> {
     if !crate::user32::IsWindow(ctx, HWND::from_raw(window)) {
         return None;
+    }
+    if let (Some((x, y)), Some((w, h))) = (
+        crate::user32::client_offset(window),
+        crate::user32::client_size(window),
+    ) && crate::user32::with_window(HWND::from_raw(window), |_| ()).is_some()
+    {
+        return Some(Region::from_rect(RECT {
+            left: x,
+            top: y,
+            right: x.wrapping_add(w),
+            bottom: y.wrapping_add(h),
+        }));
     }
     let rect = crate::user32::state()
         .window

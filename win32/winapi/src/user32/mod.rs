@@ -122,9 +122,13 @@ mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
 #[cfg(test)]
+mod tests_screen_coords;
+#[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
 mod tests_show_noactivate;
+#[cfg(test)]
+mod tests_show_window_state;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
@@ -135,6 +139,14 @@ mod tests_thread_quit;
 mod tests_vkkeyscan;
 #[cfg(test)]
 mod tests_window_long_index;
+#[cfg(test)]
+mod tests_window_pos_changing;
+#[cfg(test)]
+mod tests_window_pos_client;
+#[cfg(test)]
+mod tests_wm_move_client;
+#[cfg(test)]
+mod tests_wndproc_char_map;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]

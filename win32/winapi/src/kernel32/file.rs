@@ -901,7 +901,7 @@ const GENERIC_ALL: u32 = 0x1000_0000;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
 /// Whether an access mask grants reading (or writing) file data (see file_access_error).
-fn access_grants(access: u32, write: bool) -> bool {
+pub(super) fn access_grants(access: u32, write: bool) -> bool {
     let rights = if write {
         GENERIC_WRITE | 0x2 | 0x4 // FILE_WRITE_DATA, FILE_APPEND_DATA
     } else {
@@ -925,6 +925,10 @@ pub(super) fn create_file(
     if name.is_empty() {
         super::set_last_error(3); // ERROR_PATH_NOT_FOUND
         return crate::HANDLE::invalid();
+    }
+    // Wine: a \\.\mailslot\ name opens a client of that mailslot (server/mailslot.c).
+    if let Some(h) = super::mailslot::open_client(name, dwDesiredAccess) {
+        return h;
     }
     if let Some(h) = console_device(name, dwDesiredAccess) {
         return h;
@@ -1357,6 +1361,19 @@ pub fn ReadFile(
     ) {
         return r;
     }
+    if let Some(r) = super::mailslot::mailslot_read(
+        ctx,
+        hFile,
+        lpBuffer.addr,
+        nNumberOfBytesToRead,
+        lpNumberOfBytesRead.addr,
+    ) {
+        // Completed in the call: an overlapped read's OVERLAPPED and event say so.
+        if let (Some(n), true) = (r, lpOverlapped.addr != 0) {
+            overlapped_done(ctx, hFile.to_raw(), lpOverlapped.addr, 0, n);
+        }
+        return r.is_some();
+    }
     let offset = overlapped_pos(ctx, lpOverlapped.addr, false);
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
@@ -1473,6 +1490,19 @@ pub fn WriteFile(
         lpNumberOfBytesWritten.addr,
     ) {
         return r as u32;
+    }
+    if let Some(r) = super::mailslot::mailslot_write(
+        ctx,
+        crate::HANDLE::from_raw(hFile),
+        lpBuffer.addr,
+        nNumberOfBytesToWrite,
+        lpNumberOfBytesWritten.addr,
+    ) {
+        // Completed in the call: an overlapped write's OVERLAPPED and event say so.
+        if let (Some(n), true) = (r, lpOverlapped.addr != 0) {
+            overlapped_done(ctx, hFile, lpOverlapped.addr, 0, n);
+        }
+        return r.is_some() as u32;
     }
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(hFile)) else {
