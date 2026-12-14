@@ -806,9 +806,17 @@ class MessageQueue implements PadSink {
     // Escape (its menu) is what the player meant, so send one. But only for a loss Escape explains:
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
     // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
+    // (Nor when the locked canvas left the page: gl_run's swap to the GL canvas, issue 1793.)
+    let locked: Element | null = null;
     document.addEventListener("pointerlockchange", () => {
       this.fresh = true;
-      if (document.pointerLockElement) return;
+      const was = locked;
+      locked = document.pointerLockElement;
+      if (locked) return;
+      if (was && !was.isConnected) {
+        console.log("pointer lock lost with its canvas replaced: no Escape sent to the game");
+        return;
+      }
       const now = performance.now();
       if (now - this.lastEscape < 200) return;
       if (now - this.lastOtherKey < 300 || document.hidden || !document.hasFocus()) {
