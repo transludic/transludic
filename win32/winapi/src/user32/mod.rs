@@ -115,6 +115,8 @@ mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_foreground_lock;
 #[cfg(test)]
+mod tests_get_message_gone;
+#[cfg(test)]
 mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
