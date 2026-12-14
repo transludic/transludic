@@ -51,7 +51,9 @@ pub fn ddraw_of(ctx: &mut Context, this: u32) -> u32 {
 /// IDirect3D2 (2) or IDirect3D3 (3) with a reference added, written to `out` (Wine:
 /// ddraw7_QueryInterface's IID_IDirect3D* arms: interfaces of that ddraw object).
 pub fn query(ctx: &mut Context, version: u32, dd: u32, out: u32) -> u32 {
-    let Some(dd) = dd1_of(ctx, dd) else {
+    // The device's DirectDraw object may be gone: the live one answers, as before devices
+    // remembered theirs.
+    let Some(dd) = dd1_of(ctx, dd).or_else(|| dd1_of(ctx, 0)) else {
         out_ptr(ctx, out, 0);
         return E_NOINTERFACE;
     };
@@ -117,6 +119,7 @@ fn qi(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
     }
 }
 
+// provenance: wine-port dlls/ddraw/ddraw.c d3d3_CreateLight (LGPL-2.1-or-later)
 /// Wine: d3d3_CreateLight (d3d1/d3d2 forward to it).
 fn create_light(ctx: &mut Context, light: u32, outer: u32) -> u32 {
     if outer != 0 {
@@ -549,7 +552,7 @@ pub mod IDirect3D3 {
         context: u32,
     ) -> u32 {
         note("IDirect3D3::EnumZBufferFormats");
-        super::caps::enum_pixel_formats(ctx, &super::caps::DEPTH_FORMATS, cb, context)
+        super::caps::enum_z_formats(ctx, cb, context)
     }
 
     /// Wine: d3d3_EvictManagedTextures -> d3d7_EvictManagedTextures: D3D_OK (nothing managed

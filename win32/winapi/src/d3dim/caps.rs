@@ -464,6 +464,34 @@ pub const DEPTH_FORMATS: [u32; 3] = [
 /// LPD3DENUMPIXELFORMATSCALLBACK, until it answers other than DDENUMRET_OK. A NULL callback is
 /// DDERR_INVALIDPARAMS.
 pub fn enum_pixel_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) -> u32 {
+    enum_pixel_formats_then(ctx, formats, None, cb, context)
+}
+
+/// Wine's d3d7_EnumZBufferFormats tail: X8D24 again with dwZBufferBitDepth 24, after the list
+/// (unless the callback stopped it), its answer ignored ("Some games expect 24", Wine bug 22434).
+const X8D24_AS_24: [u32; 8] = [32, 0x400, 0, 24, 0, 0x00ff_ffff, 0, 0];
+
+// provenance: wine-port dlls/ddraw/ddraw.c d3d7_EnumZBufferFormats (LGPL-2.1-or-later)
+/// IDirect3D3::EnumZBufferFormats: DEPTH_FORMATS, then the 24-bit X8D24 entry. Wine's S1D15,
+/// S4X4D24 and D32 aren't offered (logged as faked).
+pub fn enum_z_formats(ctx: &mut Context, cb: u32, context: u32) -> u32 {
+    if cb != 0 {
+        crate::faked::faked!(
+            "d3dim",
+            "IDirect3D3::EnumZBufferFormats: S1D15, S4X4D24 and D32 not offered (Wine lists them when wined3d has them)"
+        );
+    }
+    enum_pixel_formats_then(ctx, &DEPTH_FORMATS, Some(X8D24_AS_24), cb, context)
+}
+
+/// enum_pixel_formats, and `then` once more after the list when the callback didn't stop it.
+fn enum_pixel_formats_then(
+    ctx: &mut Context,
+    formats: &[u32],
+    then: Option<[u32; 8]>,
+    cb: u32,
+    context: u32,
+) -> u32 {
     if cb == 0 {
         return DDERR_INVALIDPARAMS;
     }
@@ -479,8 +507,13 @@ pub fn enum_pixel_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: 
         wr_words(ctx, pf, &words);
         let r = ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[pf, context]);
         if r != 1 {
-            break;
+            heap_free(ctx, pf);
+            return D3D_OK;
         }
+    }
+    if let Some(words) = then {
+        wr_words(ctx, pf, &words);
+        ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[pf, context]);
     }
     heap_free(ctx, pf);
     D3D_OK

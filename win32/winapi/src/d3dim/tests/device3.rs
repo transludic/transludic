@@ -279,13 +279,12 @@ fn set_and_get_texture() {
         let before = surf_ref(ctx, tex);
         assert_eq!(IDirect3DDevice3::GetTexture(ctx, d.dev, 0, OUT), 0);
         assert_eq!(r32(ctx, OUT), t2);
-        assert_eq!(surf_ref(ctx, tex), before + 1);
-        IDirect3DTexture2::Release(ctx, t2);
+        // Wine: the reference goes on IDirectDrawSurface7 (d3d_device7_GetTexture), not on
+        // the IDirectDrawSurface the texture was made through.
+        assert_eq!(surf_ref(ctx, tex), before);
         assert_eq!(IDirect3DDevice3::GetRenderState(ctx, d.dev, 1, OUT), 0);
-        assert_eq!(
-            r32(ctx, OUT),
-            texture::handle_of(bridge::addr_of(tex).unwrap_or(0))
-        );
+        // No GetHandle was called: the texture has no handle (Wine: root->Handle 0).
+        assert_eq!(r32(ctx, OUT), 0);
         assert_eq!(
             IDirect3DDevice3::GetTexture(ctx, d.dev, 0, 0),
             DDERR_INVALIDPARAMS
@@ -501,6 +500,52 @@ fn each_directdraw_has_its_own_direct3d() {
                 IDirectDraw::Release(ctx, dd);
                 IDirect3D3::Release(ctx, d3d);
             }
+        },
+    );
+}
+
+/// A garbage vertex count with a stride-0 array (which never fails its read) is refused with
+/// DDERR_OUTOFMEMORY before any host allocation, as Wine's streaming-buffer map fails; a vertex
+/// is padded with zeros to the FVF's size (XYZB1's blend weight Wine doesn't copy).
+#[test]
+fn strided_garbage_count_is_refused_and_vertices_padded() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::strided_garbage_count_is_refused_and_vertices_padded"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            fill(ctx, STRIDED, 96, 0);
+            w32(ctx, STRIDED, POS); // position, stride 0
+            w32(ctx, STRIDED + 16, COL); // diffuse, stride 0
+            assert_eq!(
+                super::super::device::pack_strided(ctx, STRIDED, FVF_RHW_DIFFUSE, 0x4000_0000),
+                Err(0x8007_000e)
+            );
+            let dd = new_dd(ctx);
+            let d = device3(ctx, dd);
+            assert_eq!(
+                IDirect3DDevice3::DrawPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    0x4000_0000,
+                    0
+                ),
+                0x8007_000e
+            );
+            // D3DFVF_XYZB1 | DIFFUSE: 16-byte position slot, Wine copies 12, then the colour.
+            fill(ctx, POS, 16, 0x11);
+            w32(ctx, COL, 0xc0c0_c0c0);
+            let v = super::super::device::pack_strided(ctx, STRIDED, 0x6 | 0x40, 1).unwrap();
+            assert_eq!(v.len(), 20);
+            assert_eq!(&v[..12], &[0x11; 12]);
+            assert_eq!(&v[12..16], &[0xc0; 4]);
+            assert_eq!(&v[16..], &[0; 4]);
         },
     );
 }

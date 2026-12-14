@@ -2049,18 +2049,31 @@ pub fn current(id: u32) -> Option<Device> {
     device(id)
 }
 
+/// The most a strided draw packs (a guest vertex count is not trusted with host memory; a
+/// stride-0 array never fails its read).
+const MAX_STRIDED_BYTES: usize = 64 << 20;
+
 // provenance: wine-port dlls/ddraw/device.c pack_strided_data (LGPL-2.1-or-later)
 /// Wine: pack_strided_data: `count` vertices of `fvf` gathered from a
 /// D3DDRAWPRIMITIVESTRIDEDDATA at `strided` (position, normal, diffuse, specular, then eight
 /// texture coordinate sets, each a {pointer, stride}) into one interleaved buffer. What's read
-/// is the FVF's, not which pointers are set. None when guest memory can't be read.
-pub(super) fn pack_strided(ctx: &Context, strided: u32, fvf: u32, count: u32) -> Option<Vec<u8>> {
-    let src = rd_words::<24>(ctx, strided)?;
-    let ptr = |i: usize| -> Option<(u32, u32)> {
-        Some((
-            *src.get(i.checked_mul(2)?)?,
-            *src.get(i.checked_mul(2)?.checked_add(1)?)?,
-        ))
+/// is the FVF's, not which pointers are set. Err(DDERR_INVALIDPARAMS) when guest memory can't
+/// be read, Err(DDERR_OUTOFMEMORY) past MAX_STRIDED_BYTES.
+pub(super) fn pack_strided(
+    ctx: &Context,
+    strided: u32,
+    fvf: u32,
+    count: u32,
+) -> Result<Vec<u8>, u32> {
+    let src = rd_words::<24>(ctx, strided).ok_or(DDERR_INVALIDPARAMS)?;
+    let ptr = |i: usize| -> Result<(u32, u32), u32> {
+        let at = i.checked_mul(2).ok_or(DDERR_INVALIDPARAMS)?;
+        let p = src.get(at).copied().ok_or(DDERR_INVALIDPARAMS)?;
+        let st = at
+            .checked_add(1)
+            .and_then(|k| src.get(k).copied())
+            .ok_or(DDERR_INVALIDPARAMS)?;
+        Ok((p, st))
     };
     // (source pointer and stride, bytes per vertex) in FVF order.
     let mut parts: Vec<((u32, u32), u32)> = Vec::new();
@@ -2091,16 +2104,38 @@ pub(super) fn pack_strided(ctx: &Context, strided: u32, fvf: u32, count: u32) ->
             2 => 16,
             _ => 4,
         };
-        parts.push((ptr((t as usize).checked_add(4)?)?, bytes));
+        parts.push((
+            ptr((t as usize).checked_add(4).ok_or(DDERR_INVALIDPARAMS)?)?,
+            bytes,
+        ));
     }
+    // Wine packs into a streaming buffer of count x the FVF's vertex size (its map fails
+    // past what it can hold); here a host buffer bounded the same way, each vertex
+    // zero-padded to the FVF's size (XYZBn weights, RESERVED1).
+    let (_, vsize) = crate::d3d9::backend::fvf_elements(fvf);
+    let total = (count as usize)
+        .checked_mul(vsize as usize)
+        .filter(|&n| n <= MAX_STRIDED_BYTES)
+        .ok_or(DDERR_OUTOFMEMORY)?;
     let mut out = Vec::new();
-    for i in 0..count {
+    out.try_reserve_exact(total)
+        .map_err(|_| DDERR_OUTOFMEMORY)?;
+    out.resize(total, 0u8);
+    for (i, vert) in out.chunks_mut((vsize as usize).max(1)).enumerate() {
+        let i = i as u32;
+        let mut off = 0usize;
         for &((at, stride), len) in &parts {
             let from = at.wrapping_add(i.wrapping_mul(stride));
-            out.extend_from_slice(crate::guest::bytes(&ctx.memory, from, len as usize)?);
+            let src =
+                crate::guest::bytes(&ctx.memory, from, len as usize).ok_or(DDERR_INVALIDPARAMS)?;
+            let end = off.saturating_add(src.len());
+            if let Some(dst) = vert.get_mut(off..end) {
+                dst.copy_from_slice(src);
+            }
+            off = end;
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 // provenance: wine-port dlls/ddraw/device.c d3d_device7_DrawPrimitiveStrided d3d_device7_DrawIndexedPrimitiveStrided (LGPL-2.1-or-later)
@@ -2121,9 +2156,16 @@ fn draw_strided(
     if count == 0 || indices.is_some_and(|(_, n)| n == 0) {
         return D3D_OK;
     }
-    let Some(verts) = pack_strided(ctx, strided, fvf, count) else {
-        crate::guest::bad_pointer(name, strided);
-        return DDERR_INVALIDPARAMS;
+    let verts = match pack_strided(ctx, strided, fvf, count) {
+        Ok(v) => v,
+        Err(hr) => {
+            if hr == DDERR_INVALIDPARAMS {
+                crate::guest::bad_pointer(name, strided);
+            } else {
+                log::warn!("{name}: {count} vertices of FVF {fvf:#x}: too many to pack, refused");
+            }
+            return hr;
+        }
     };
     let idx: Option<Vec<u16>> = match indices {
         None => None,

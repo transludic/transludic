@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// provenance-file: wine-port dlls/ddraw/surface.c d3d_texture1_*/d3d_texture2_* and d3d_texture2_Load (LGPL-2.1-or-later)
+// provenance-file: wine-port dlls/ddraw/surface.c d3d_texture1_*/d3d_texture2_* and d3d_texture2_Load, dlls/ddraw/device.c d3d_device3_GetTexture (LGPL-2.1-or-later)
 // A port of Wine 12.0-rc1 code (see NOTICE and doc/LICENSING.md):
 // dlls/ddraw/surface.c:
 //   Copyright (c) 1997-2000 Marcus Meissner
@@ -473,11 +473,22 @@ pub mod IDirect3DTexture2 {
 
 // provenance: wine-port dlls/ddraw/device.c d3d_device3_GetTexture (LGPL-2.1-or-later)
 /// IDirect3DDevice3::GetTexture's answer for surface `addr` (0: none): its IDirect3DTexture2,
-/// a reference added on the surface (Wine: d3d_device7_GetTexture's AddRef), or NULL.
+/// or NULL. The reference goes on the surface's IDirectDrawSurface7 (Wine:
+/// d3d_device7_GetTexture AddRefs that interface; d3d_device3_GetTexture hands back the
+/// texture interface without moving it).
 pub fn texture2_of(ctx: &mut Context, addr: u32, out: u32) -> u32 {
     let Some(o) = (addr != 0).then(|| outer(ctx, addr)).flatten() else {
         out_ptr(ctx, out, 0);
         return D3D_OK;
     };
-    query(ctx, o, 2, out)
+    let hr = query(ctx, o, 2, out);
+    if hr == D3D_OK {
+        // query referenced the texture's outer interface: moved to IDirectDrawSurface7.
+        release_surface(ctx, o);
+        if let Some(s7) = surface_of(addr).and_then(|(s, _)| surface_iface(ctx, &s, SurfIface::V7))
+        {
+            surface_addref(s7);
+        }
+    }
+    hr
 }
