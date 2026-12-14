@@ -122,6 +122,14 @@ impl kernel32::State {
         let (params, buf) = RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(buf).unwrap();
         params.hStdOutput = 0xF11E_0002;
         params.hStdError = 0xF11E_0003;
+        // GetCommandLineW is the PEB's command line (kernelbase caches the pointer at start:
+        // dlls/kernel32/tests/process.c 1166-1175).
+        let chars = command_line.len().saturating_sub(1); // without the NUL
+        params.CommandLine = UNICODE_STRING {
+            Length: (chars * 2) as u16,
+            MaximumLength: (len * 2) as u16,
+            Buffer: self.command_line.command_line_16,
+        };
 
         let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
         peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
