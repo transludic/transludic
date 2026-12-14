@@ -1123,6 +1123,15 @@ pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
         .map(|&(v, base, prot)| (v, base.wrapping_add(size_of(base)).wrapping_sub(v), prot))
 }
 
+/// Whether `addr` is in a view of a file's mapping (an image's too), not the paging file's.
+pub(super) fn file_view(addr: u32) -> bool {
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(v, len, _, _, _)| addr >= v && addr.wrapping_sub(v) < len)
+}
+
 /// Whether `addr` is in a view of a SEC_IMAGE mapping (issue 1515).
 pub(super) fn image_view(addr: u32) -> bool {
     VIEWS
