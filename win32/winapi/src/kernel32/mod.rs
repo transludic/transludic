@@ -41,6 +41,7 @@ mod memstatus_wine;
 mod misc;
 pub(crate) mod ms_sort;
 pub(crate) mod ms_sort_table;
+mod mui;
 mod nls;
 pub mod osversion;
 pub(crate) mod pipe;
@@ -86,6 +87,7 @@ pub use load_module::*;
 pub use locale::*;
 pub use mailslot::*;
 pub use misc::*;
+pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
 pub use process::*;
@@ -153,6 +155,8 @@ mod tests_minor_review;
 mod tests_minor_review2;
 #[cfg(test)]
 mod tests_module_file_name;
+#[cfg(test)]
+mod tests_mui;
 #[cfg(test)]
 mod tests_oem;
 #[cfg(test)]
