@@ -301,6 +301,13 @@ fn heap_realloc(
         heap.shrink(mem, addr, bytes);
         return addr;
     }
+    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> heap_resize_block: a shrink stays in place
+    // whatever the flags (kernel32 tests heap.c 307-314 free the old pointer after a realloc to
+    // 0 bytes).
+    if bytes <= old_size {
+        heap.shrink(mem, addr, bytes);
+        return addr;
+    }
     let Some(new_addr) = heap.try_alloc(mem, bytes) else {
         alloc_failed("HeapReAlloc", heap, flags, bytes);
         return 0;
