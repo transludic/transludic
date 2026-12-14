@@ -132,3 +132,59 @@ fn real_mode_patched_jmp_is_not_an_immediate() {
     ]);
     assert!(s.smc_writable16.is_empty(), "{:x?}", s.smc_writable16);
 }
+
+/// Issue 1766, the DOS pattern `mov cs:[intn+1], al; intn: int 0`: the vector is read from
+/// memory at run time.
+#[test]
+fn real_mode_patched_int_vector_is_read() {
+    let s = real_mode(&[
+        (0x100, &[0x2e, 0xa2, 0x07, 0x01]), // mov cs:[0107h], al
+        (0x106, &[0xcd, 0x00]),             // int 0
+    ]);
+    assert_eq!(s.smc_writable16, vec![0x8336..0x8338]);
+    let text = block_text(&s, 0x8336);
+    assert!(text.contains("::dos::int(ctx, 0x108, "), "{text}");
+    assert!(
+        text.contains("ctx.memory.read::<u8>(segofs(ctx.cpu.regs.get_cs(), 0x107u16))"),
+        "{text}"
+    );
+}
+
+/// Issue 1766: a patched port of `out imm8, al` and count of `ret imm16` in real mode.
+#[test]
+fn real_mode_patched_port_and_ret_count_are_read() {
+    let s = real_mode(&[
+        (0x100, &[0x2e, 0xa2, 0x0b, 0x01, 0x2e, 0xa2, 0x0d, 0x01]), // mov cs:[10Bh],al; mov cs:[10Dh],al
+        (0x10a, &[0xe6, 0x40]),                                     // out 40h, al
+        (0x10c, &[0xc2, 0x04, 0x00]),                               // ret 4
+    ]);
+    assert_eq!(s.smc_writable16, vec![0x833a..0x833c, 0x833c..0x833f]);
+    let out = block_text(&s, 0x833a);
+    assert!(
+        out.contains("ctx.memory.read::<u8>(segofs(ctx.cpu.regs.get_cs(), 0x10bu16))"),
+        "{out}"
+    );
+    let ret = block_text(&s, 0x833c);
+    assert!(
+        ret.contains("ctx.memory.read::<u16>(segofs(ctx.cpu.regs.get_cs(), 0x10du16))"),
+        "{ret}"
+    );
+}
+
+/// Issue 1766, flat DOS: a patched `int` vector is read from memory; a patched `ret imm16`
+/// (function mode's stack analyses use its count) is a site instead.
+#[test]
+fn flat_patched_int_is_read_and_ret_count_is_a_site() {
+    let s = state(
+        &[0xa2, 0x01, 0x18, 0x00, 0x00, 0xc3], // mov [1801h], al; ret
+        &[(0x1800, &[0xcd, 0x21, 0xc3])],      // int 21h; ret
+    );
+    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
+    let text = block_text(&s, 0x1800);
+    assert!(text.contains("ctx.memory.read::<u8>(0x1801)"), "{text}");
+    let s = state(
+        &[0xa2, 0x01, 0x18, 0x00, 0x00, 0xc3], // mov [1801h], al; ret
+        &[(0x1800, &[0xc2, 0x04, 0x00])],      // ret 4
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+}
