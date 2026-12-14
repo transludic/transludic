@@ -916,6 +916,17 @@ pub fn DefWindowProcW(
             return r;
         }
     }
+    // A dialog's push button under THE SWITCH's real mode clicks (dialog_canvas::button_proc;
+    // switched off, None: the stand-in as before).
+    let raw = match &msg {
+        Ok(WM::LBUTTONDOWN) => 0x0201,
+        Ok(WM::LBUTTONUP) => 0x0202,
+        Ok(_) => 0,
+        Err(r) => *r,
+    };
+    if let Some(r) = super::dialog_canvas::button_proc(_ctx, _hWnd.to_raw(), raw, _lParam) {
+        return r;
+    }
     let msg = match msg {
         Ok(msg) => msg,
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with

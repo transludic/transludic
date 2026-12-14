@@ -44,10 +44,10 @@ pub enum WM {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct MSG {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     pub(crate) message: u32,
     pub(crate) wParam: WPARAM,
-    lParam: LPARAM,
+    pub(crate) lParam: LPARAM,
     time: u32,
     pt: POINT,
 }
