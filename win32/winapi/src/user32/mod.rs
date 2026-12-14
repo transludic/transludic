@@ -149,6 +149,8 @@ mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
+mod tests_to_ascii;
+#[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
 mod tests_wait_message;

@@ -864,13 +864,70 @@ fn shifted(shift: bool, plain: u8, shifted: u8) -> u8 {
     if shift { shifted } else { plain }
 }
 
+/// The modifier keys a key's character depends on, from a keyboard state.
+#[derive(Clone, Copy, Default)]
+struct Mods {
+    shift: bool,
+    caps: bool,
+    ctrl: bool,
+    alt: bool,
+}
+
+/// The character of `vkey` with the modifiers, from the US layout's tables (Wine: dlls/win32u/
+/// input.c kbdus_tables, kbd_tables_vkey_to_wchar; issue 1800). Ctrl+Alt make none (no AltGr);
+/// Ctrl+A..Z make 1..26; otherwise Ctrl picks the layout's Ctrl column (Ctrl+[ \ ] are
+/// 0x1b 0x1c 0x1d, Ctrl+Backspace 0x7f, Ctrl+Return '\n', Ctrl+Escape, Space and Break as
+/// plain) and Ctrl+Shift its Ctrl+Shift column (Ctrl+Shift+2 0, +6 0x1e, +- 0x1f); keys with
+/// no entry in that column make none. Alt alone doesn't change the character.
+fn vkey_to_char_mods(vkey: u8, m: Mods) -> Option<u8> {
+    if !m.ctrl {
+        return match vkey {
+            0x03 => Some(0x03),                          // VK_CANCEL (Ctrl+Break's key)
+            0xe2 => Some(shifted(m.shift, b'\\', b'|')), // VK_OEM_102
+            _ => vkey_to_char(vkey, m.shift, m.caps),
+        };
+    }
+    if m.alt {
+        return None;
+    }
+    if vkey.is_ascii_uppercase() {
+        return Some(vkey - b'A' + 1);
+    }
+    Some(match (vkey, m.shift) {
+        (0xdb, false) => 0x1b,        // VK_OEM_4 '['
+        (0xdd, false) => 0x1d,        // VK_OEM_6 ']'
+        (0xdc | 0xe2, false) => 0x1c, // VK_OEM_5, VK_OEM_102 '\\'
+        (0x08, false) => 0x7f,        // VK_BACK
+        (0x1b, false) => 0x1b,        // VK_ESCAPE
+        (0x0d, false) => b'\n',       // VK_RETURN
+        (0x20, false) => b' ',        // VK_SPACE
+        (0x03, false) => 0x03,        // VK_CANCEL
+        (b'2', true) => 0x00,
+        (b'6', true) => 0x1e,
+        (0xbd, true) => 0x1f, // VK_OEM_MINUS
+        _ => return None,
+    })
+}
+
+/// The modifiers of a 256-byte keyboard state (high bit: down; caps lock's low bit: toggled).
+fn mods_of(key: impl Fn(u8) -> u8) -> Mods {
+    Mods {
+        shift: key(0x10) & 0x80 != 0,
+        caps: key(0x14) & 1 != 0,
+        ctrl: key(0x11) & 0x80 != 0,
+        alt: key(0x12) & 0x80 != 0,
+    }
+}
+
 /// The character a WM_KEYDOWN translates to, or None for keys that produce no
 /// text. Used by TranslateMessage.
 pub fn char_for_key(vkey: u8) -> Option<u8> {
     let input = state().input.borrow();
-    let shift = input.msg_key_state(0x10) & KEY_DOWN != 0;
-    let caps = input.msg_key_state(0x14) & KEY_TOGGLED != 0;
-    vkey_to_char(vkey, shift, caps)
+    let m = mods_of(|vk| {
+        let k = input.msg_key_state(vk);
+        (k & KEY_DOWN != 0) as u8 * 0x80 | (k & KEY_TOGGLED != 0) as u8
+    });
+    vkey_to_char_mods(vkey, m)
 }
 
 /// Set-1 scan codes of a US keyboard, by virtual key: (vkey, scancode). Extended keys (arrows,
@@ -1106,25 +1163,24 @@ pub fn ToAsciiEx(
 }
 
 /// The character a key makes given a keyboard state (256 bytes, high bit = down, low bit of
-/// caps lock = toggled): 1 and the character, or 0 for keys that make none.
+/// caps lock = toggled): 1 and the character, or 0 for keys that make none, a key release
+/// (scan code bit 15) and a NULL state.
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (0 for a NULL state; a release makes none) and
+// kbd_tables_vkey_to_wchar with the US tables; dlls/user32/tests/input.c test_ToAscii.
 #[win32_derive::dllexport]
 pub fn ToAscii(
     ctx: &mut Context,
     uVirtKey: u32,
-    _uScanCode: u32,
+    uScanCode: u32,
     lpKeyState: u32,
     lpChar: u32,
     _uFlags: u32,
 ) -> i32 {
-    let (shift, caps) = if lpKeyState != 0 {
-        (
-            ctx.memory.read::<u8>(lpKeyState + 0x10) & 0x80 != 0,
-            ctx.memory.read::<u8>(lpKeyState + 0x14) & 1 != 0,
-        )
-    } else {
-        (false, false)
-    };
-    match vkey_to_char(uVirtKey as u8, shift, caps) {
+    if lpKeyState == 0 || uScanCode & 0x8000 != 0 {
+        return 0;
+    }
+    let m = mods_of(|vk| ctx.memory.read::<u8>(lpKeyState + vk as u32));
+    match vkey_to_char_mods(uVirtKey as u8, m) {
         Some(c) => {
             ctx.memory.write::<u16>(lpChar, c as u16);
             1
