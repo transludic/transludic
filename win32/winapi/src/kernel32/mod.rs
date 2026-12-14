@@ -138,6 +138,8 @@ mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
+mod tests_heap_inplace;
+#[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_load_file;

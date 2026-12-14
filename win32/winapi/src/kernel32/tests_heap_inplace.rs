@@ -1,0 +1,99 @@
+//! HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY) growth: into the free space right after the block, or
+//! NULL with ERROR_NOT_ENOUGH_MEMORY. Expected values: Wine's dlls/kernel32/tests/heap.c 398-402
+//! and 418-426 (todo_wine there is Windows' answer), and deusex-web
+//! tools/wine_oracle/heap_inplace_oracle.c, recorded under Wine 12.0-rc1 in
+//! heap_inplace_oracle.wine.txt. A topic module of its own, so new tests don't append to the
+//! shared test files.
+
+use super::*;
+use crate::test_util::{context_of, in_own_process};
+use crate::{Ptr, kernel32};
+
+const IN_PLACE: HEAP_FLAGS = HEAP_FLAGS::REALLOC_IN_PLACE_ONLY;
+const HEAP: u32 = 0x10000;
+
+fn realloc(ctx: &mut crate::Context, flags: HEAP_FLAGS, p: u32, bytes: u32) -> u32 {
+    kernel32::set_last_error(0xdead_beef);
+    HeapReAlloc(ctx, HEAP, flags, Ptr::new(p), bytes)
+}
+
+fn size(ctx: &mut crate::Context, p: u32) -> u32 {
+    HeapSize(ctx, HEAP, 0, Ptr::new(p))
+}
+
+fn alloc(ctx: &mut crate::Context, bytes: u32) -> u32 {
+    let p = HeapAlloc(ctx, HEAP, HEAP_FLAGS::empty(), bytes);
+    assert_ne!(p, 0);
+    p
+}
+
+/// heap.c 398-402 (scaled): a block shrunk in place grows back in place; with
+/// HEAP_ZERO_MEMORY the grown part is zero and the kept part kept (oracle: "shrink
+/// 0x6000->0x3000 same=1", "grow 0x3000->0x4000 ZERO same=1 ... grown_zero=4096 kept55=12288").
+/// Then growth past a block in use fails (oracle: "grow 100->400 next in use: null=1 err=8
+/// size=100"); into a freed neighbour succeeds and no further (oracle: "grow 100->180 next
+/// freed: same=1", "grow 180->400 past the freed one: null=1 err=8 size=180"); a small block
+/// never grows in place into a large one (oracle: "grow 0x1000->0x80000 (large): null=1 err=8").
+#[test]
+fn in_place_growth_takes_the_free_space_after_the_block() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::in_place_growth_takes_the_free_space_after_the_block"
+        ),
+        body,
+    );
+}
+
+fn body() {
+    let mut ctx = context_of(0x40000);
+    kernel32::init_state(0, 0..0);
+    kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0x20000);
+    let ctx = &mut ctx;
+
+    let p = alloc(ctx, 0x6000);
+    ctx.memory[p..][..0x6000].fill(0x55);
+    assert_eq!(realloc(ctx, IN_PLACE, p, 0x3000), p);
+    assert_eq!(size(ctx, p), 0x3000);
+    assert_eq!(
+        realloc(ctx, IN_PLACE | HEAP_FLAGS::ZERO_MEMORY, p, 0x4000),
+        p
+    );
+    assert_eq!(size(ctx, p), 0x4000);
+    assert!(ctx.memory[p..][..0x3000].iter().all(|&b| b == 0x55));
+    assert!(ctx.memory[p + 0x3000..][..0x1000].iter().all(|&b| b == 0));
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+
+    // The next block in use.
+    let p = alloc(ctx, 100);
+    let f = alloc(ctx, 100);
+    assert!(f > p && f - p < 200);
+    assert_eq!(realloc(ctx, IN_PLACE, p, 400), 0);
+    assert_eq!(kernel32::last_error(), 8);
+    assert_eq!(size(ctx, p), 100);
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(f)));
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+
+    // A freed (binned) neighbour, then a block in use.
+    let p = alloc(ctx, 100);
+    let n = alloc(ctx, 100);
+    let f = alloc(ctx, 100);
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(n)));
+    assert_eq!(realloc(ctx, IN_PLACE, p, 180), p);
+    assert_eq!(size(ctx, p), 180);
+    assert_eq!(realloc(ctx, IN_PLACE, p, 400), 0);
+    assert_eq!(kernel32::last_error(), 8);
+    assert_eq!(size(ctx, p), 180);
+    // The block's tail past 180 bytes is still free: a 20-byte block fits before `f`.
+    let t = alloc(ctx, 20);
+    assert!(t > p && t < f, "{t:#x} not between {p:#x} and {f:#x}");
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(t)));
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(f)));
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+
+    // Small to large.
+    let p = alloc(ctx, 0x1000);
+    assert_eq!(realloc(ctx, IN_PLACE, p, 0x80000), 0);
+    assert_eq!(kernel32::last_error(), 8);
+    assert_eq!(size(ctx, p), 0x1000);
+}
