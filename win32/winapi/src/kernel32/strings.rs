@@ -155,7 +155,7 @@ fn cstr_result(ord: std::cmp::Ordering) -> i32 {
 pub(crate) fn compare_nocase(locale: u32, a: &[u16], b: &[u16]) -> i32 {
     sort_for_lcid(locale);
     super::ms_sort::set_locale(locale);
-    compare_string_ex(1, Some(a), Some(b)) - 2
+    compare_string_ex(1, Some(a), Some(b)).wrapping_sub(2)
 }
 
 // provenance: wine-informed dlls/kernelbase/locale.c CompareStringEx

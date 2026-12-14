@@ -89,13 +89,13 @@ impl Edit {
     fn line_starts(&self) -> Vec<usize> {
         let mut v = vec![0];
         if self.multi() {
-            let mut i = 0;
-            while i + 1 < self.text.len() {
-                if self.text.get(i..i + 2) == Some(&[13, 10][..]) {
-                    v.push(i + 2);
-                    i += 2;
+            let mut i = 0usize;
+            while i.saturating_add(1) < self.text.len() {
+                if self.text.get(i..i.saturating_add(2)) == Some(&[13, 10][..]) {
+                    v.push(i.saturating_add(2));
+                    i = i.saturating_add(2);
                 } else {
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
             }
         }
@@ -108,7 +108,9 @@ impl Edit {
     fn line_len(&self, line: usize) -> usize {
         let starts = self.line_starts();
         let s = starts.get(line).copied().unwrap_or(0);
-        let e = starts.get(line + 1).map_or(self.len(), |n| n - 2);
+        let e = starts
+            .get(line.saturating_add(1))
+            .map_or(self.len(), |n| n.saturating_sub(2));
         e.saturating_sub(s)
     }
 
@@ -119,36 +121,40 @@ impl Edit {
         let mut too_large = false;
         let mut f = match rc {
             Some(r) if r[2] > r[0] && r[3] > r[1] => {
-                too_large = r[3] - r[1] > ch;
+                too_large = r[3].wrapping_sub(r[1]) > ch;
                 r
             }
             _ => [0, 0, cw, ch],
         };
         if ex_style(hwnd) & WS_EX_CLIENTEDGE != 0 && !too_large {
-            f[0] += 1;
-            f[2] -= 1;
-            if f[3] - f[1] >= self.line_height + 2 {
-                f[1] += 1;
-                f[3] -= 1;
+            f[0] = f[0].wrapping_add(1);
+            f[2] = f[2].wrapping_sub(1);
+            if f[3].wrapping_sub(f[1]) >= self.line_height.wrapping_add(2) {
+                f[1] = f[1].wrapping_add(1);
+                f[3] = f[3].wrapping_sub(1);
             }
         } else if self.style & WS_BORDER != 0 {
             // SM_CXBORDER/SM_CYBORDER + 1
-            let (bw, bh) = (2, 2);
-            f[0] += bw;
-            f[2] -= bw;
-            if f[3] - f[1] >= self.line_height + 2 * bh {
-                f[1] += bh;
-                f[3] -= bh;
+            let (bw, bh) = (2i32, 2i32);
+            f[0] = f[0].wrapping_add(bw);
+            f[2] = f[2].wrapping_sub(bw);
+            if f[3].wrapping_sub(f[1]) >= self.line_height.wrapping_add(bh.wrapping_mul(2)) {
+                f[1] = f[1].wrapping_add(bh);
+                f[3] = f[3].wrapping_sub(bh);
             }
         }
-        f[0] += self.left_margin;
-        f[2] -= self.right_margin;
-        f[2] = f[2].max(f[0] + self.char_width);
+        f[0] = f[0].wrapping_add(self.left_margin);
+        f[2] = f[2].wrapping_sub(self.right_margin);
+        f[2] = f[2].max(f[0].wrapping_add(self.char_width));
         if self.multi() {
-            let lines = ((f[3] - f[1]) / self.line_height.max(1)).max(1);
-            f[3] = f[1] + lines * self.line_height;
+            let lines = f[3]
+                .wrapping_sub(f[1])
+                .checked_div(self.line_height.max(1))
+                .unwrap_or(1)
+                .max(1);
+            f[3] = f[1].wrapping_add(lines.wrapping_mul(self.line_height));
         } else {
-            f[3] = (f[1] + self.line_height).min(ch);
+            f[3] = f[1].wrapping_add(self.line_height).min(ch);
         }
         self.format = f;
     }
@@ -249,8 +255,12 @@ fn replace_sel(
             // A single-line control without ES_AUTOHSCROLL takes only what fits its format
             // rectangle (Wine: EDIT_EM_ReplaceSel's text-width check; here by the font's
             // average character width).
-            let fit = ((e.format[2] - e.format[0]) / e.char_width.max(1)).max(0) as usize;
-            let room = fit.saturating_sub(e.len() - (b - a));
+            let fit = e.format[2]
+                .wrapping_sub(e.format[0])
+                .checked_div(e.char_width.max(1))
+                .unwrap_or(0)
+                .max(0) as usize;
+            let room = fit.saturating_sub(e.len().saturating_sub(b.saturating_sub(a)));
             if s.len() > room {
                 s.truncate(room);
                 maxed = true;
@@ -259,18 +269,23 @@ fn replace_sel(
         if honor_limit && e.multi() && e.style & ES_AUTOVSCROLL == 0 {
             // A multi-line control without ES_AUTOVSCROLL refuses an insertion that leaves
             // more lines than it shows (Wine: EDIT_EM_ReplaceSel; lines split at CR LF only).
-            let visible = ((e.format[3] - e.format[1]) / e.line_height.max(1)).max(1) as usize;
+            let visible = e.format[3]
+                .wrapping_sub(e.format[1])
+                .checked_div(e.line_height.max(1))
+                .unwrap_or(1)
+                .max(1) as usize;
             let mut t: Vec<u16> = e.text.get(..a).unwrap_or(&[]).to_vec();
             t.extend_from_slice(&s);
             t.extend_from_slice(e.text.get(b..).unwrap_or(&[]));
-            let lines = 1 + t.windows(2).filter(|w| w == &[13, 10]).count();
+            let lines = 1usize.saturating_add(t.windows(2).filter(|w| w == &[13, 10]).count());
             if lines > visible {
                 s.clear();
                 maxed = true;
             }
         }
         if honor_limit {
-            let room = (e.limit as usize).saturating_sub(e.len() - (b - a));
+            let room =
+                (e.limit as usize).saturating_sub(e.len().saturating_sub(b.saturating_sub(a)));
             if s.len() > room {
                 s.truncate(room);
                 maxed = true;
@@ -283,7 +298,7 @@ fn replace_sel(
             e.undo = Some((e.text.clone(), e.sel_start, e.sel_end));
         }
         e.text.splice(a..b, s.iter().copied());
-        e.sel_start = a + s.len();
+        e.sel_start = a.saturating_add(s.len());
         e.sel_end = e.sel_start;
         e.modified = true;
         (true, maxed)
@@ -347,13 +362,15 @@ fn char_msg(ctx: &mut Context, hwnd: u32, c: u16) {
             with(hwnd, |e| {
                 let (a, b) = e.sel();
                 if a == b && a > 0 {
-                    let back = if e.multi() && a >= 2 && e.text.get(a - 2..a) == Some(&[13, 10][..])
+                    let back = if e.multi()
+                        && a >= 2
+                        && e.text.get(a.saturating_sub(2)..a) == Some(&[13, 10][..])
                     {
                         2
                     } else {
                         1
                     };
-                    e.sel_start = a - back;
+                    e.sel_start = a.saturating_sub(back);
                     e.sel_end = a;
                 }
             });
@@ -402,13 +419,13 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) {
         with(hwnd, |e| {
             let (a, b) = e.sel();
             if a == b && a < e.len() {
-                let n = if e.multi() && e.text.get(a..a + 2) == Some(&[13, 10][..]) {
+                let n = if e.multi() && e.text.get(a..a.saturating_add(2)) == Some(&[13, 10][..]) {
                     2
                 } else {
                     1
                 };
                 e.sel_start = a;
-                e.sel_end = a + n;
+                e.sel_end = a.saturating_add(n);
             }
         });
         replace_sel(ctx, hwnd, &[], true, true, false);
@@ -420,18 +437,28 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) {
         let starts = e.line_starts();
         let ls = starts.get(line).copied().unwrap_or(0);
         let new = match vk {
-            0x25 => caret.saturating_sub(1),  // VK_LEFT
-            0x27 => (caret + 1).min(e.len()), // VK_RIGHT
-            0x24 => ls,                       // VK_HOME
-            0x23 => ls + e.line_len(line),    // VK_END
+            0x25 => caret.saturating_sub(1),              // VK_LEFT
+            0x27 => caret.saturating_add(1).min(e.len()), // VK_RIGHT
+            0x24 => ls,                                   // VK_HOME
+            0x23 => ls.saturating_add(e.line_len(line)),  // VK_END
             0x26 if line > 0 => {
                 // VK_UP: the same column on the line above.
-                let col = caret - ls;
-                starts.get(line - 1).copied().unwrap_or(0) + col.min(e.line_len(line - 1))
+                let col = caret.saturating_sub(ls);
+                let up = line.saturating_sub(1);
+                starts
+                    .get(up)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(col.min(e.line_len(up)))
             }
-            0x28 if line + 1 < starts.len() => {
-                let col = caret - ls;
-                starts.get(line + 1).copied().unwrap_or(0) + col.min(e.line_len(line + 1))
+            0x28 if line.saturating_add(1) < starts.len() => {
+                let col = caret.saturating_sub(ls);
+                let dn = line.saturating_add(1);
+                starts
+                    .get(dn)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(col.min(e.line_len(dn)))
             }
             _ => return,
         };
@@ -456,7 +483,11 @@ fn paint(ctx: &mut Context, hwnd: u32) {
             .skip(e.first_line.max(0) as usize)
             .map(|l| {
                 let s = starts.get(l).copied().unwrap_or(0);
-                let t: Vec<u16> = e.text.get(s..s + e.line_len(l)).unwrap_or(&[]).to_vec();
+                let t: Vec<u16> = e
+                    .text
+                    .get(s..s.saturating_add(e.line_len(l)))
+                    .unwrap_or(&[])
+                    .to_vec();
                 if e.password != 0 {
                     vec![e.password; t.len()]
                 } else {
@@ -488,7 +519,11 @@ fn paint(ctx: &mut Context, hwnd: u32) {
         let (cw, ch) = client(hwnd);
         let at = ctx.cpu.regs.esp.wrapping_sub(0x20) & !0xf;
         for (k, v) in [0, 0, cw, ch].iter().enumerate() {
-            crate::guest::write_bytes(&mut ctx.memory, at + 4 * k as u32, &v.to_le_bytes());
+            crate::guest::write_bytes(
+                &mut ctx.memory,
+                at.wrapping_add(4u32.wrapping_mul(k as u32)),
+                &v.to_le_bytes(),
+            );
         }
         super::FillRect(ctx, dc, crate::Ptr::new(at), brush);
         if font != 0 {
@@ -502,10 +537,15 @@ fn paint(ctx: &mut Context, hwnd: u32) {
                 break;
             }
             let s: Vec<u8> = t.iter().flat_map(|c| c.to_le_bytes()).collect();
-            let sp = ctx.cpu.regs.esp.wrapping_sub(s.len() as u32 + 0x40) & !0xf;
+            let sp = ctx
+                .cpu
+                .regs
+                .esp
+                .wrapping_sub((s.len() as u32).wrapping_add(0x40))
+                & !0xf;
             crate::guest::write_bytes(&mut ctx.memory, sp, &s);
             crate::gdi32::TextOutW(ctx, dc, f[0], y, sp, t.len() as i32);
-            y += lh;
+            y = y.wrapping_add(lh);
         }
     }
     super::EndPaint(ctx, h, crate::Ptr::new(ps));
@@ -569,9 +609,9 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             }
             let unit = if wide { 2 } else { 1 };
             let mut b = controls::encode(&text, wide);
-            let max = (w as usize - 1) * unit;
+            let max = (w as usize).saturating_sub(1).saturating_mul(unit);
             b.truncate(max);
-            let n = b.len() / unit;
+            let n = b.len().checked_div(unit).unwrap_or(0);
             b.extend_from_slice(if wide { &[0, 0] } else { &[0] });
             if !crate::guest::write_user(&mut ctx.memory, l, &b) {
                 return 0;
@@ -579,7 +619,9 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             n as u32
         }
         0xe => with(hwnd, |e| {
-            controls::encode(&e.text, wide).len() as u32 / if wide { 2 } else { 1 }
+            (controls::encode(&e.text, wide).len() as u32)
+                .checked_div(if wide { 2 } else { 1 })
+                .unwrap_or(0)
         })
         .unwrap_or(0), // WM_GETTEXTLENGTH
         0xb0 => {
@@ -608,7 +650,8 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         }
         0xb3 | 0xb4 => {
             // EM_SETRECT, EM_SETRECTNP (lParam NULL: the client rectangle)
-            let r = (l != 0).then(|| [0, 4, 8, 12].map(|o| ctx.memory_read(l + o) as i32));
+            let r =
+                (l != 0).then(|| [0, 4, 8, 12].map(|o| ctx.memory_read(l.wrapping_add(o)) as i32));
             with(hwnd, |e| e.set_rect(hwnd, r));
             if msg == 0xb3 {
                 invalidate(ctx, hwnd);
@@ -642,8 +685,12 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                 let (la, lb) = (e.line_of(a), e.line_of(b));
                 let starts = e.line_starts();
                 let sa = starts.get(la).copied().unwrap_or(0);
-                let eb = starts.get(lb).copied().unwrap_or(0) + e.line_len(lb);
-                return (a.saturating_sub(sa) + eb.saturating_sub(b)) as u32;
+                let eb = starts
+                    .get(lb)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(e.line_len(lb));
+                return a.saturating_sub(sa).saturating_add(eb.saturating_sub(b)) as u32;
             }
             if w as usize > e.len() {
                 return 0;
@@ -662,9 +709,12 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             let Some(line) = with(hwnd, |e| {
                 let line = if e.multi() { w as usize } else { 0 };
                 let starts = e.line_starts();
-                starts
-                    .get(line)
-                    .map(|&s| e.text.get(s..s + e.line_len(line)).unwrap_or(&[]).to_vec())
+                starts.get(line).map(|&s| {
+                    e.text
+                        .get(s..s.saturating_add(e.line_len(line)))
+                        .unwrap_or(&[])
+                        .to_vec()
+                })
             })
             .flatten() else {
                 return 0;
@@ -677,9 +727,9 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             }) as usize;
             let unit = if wide { 2 } else { 1 };
             let mut b = controls::encode(&line, wide);
-            b.truncate(max * unit);
+            b.truncate(max.saturating_mul(unit));
             crate::guest::write_user(&mut ctx.memory, l, &b);
-            (b.len() / unit) as u32
+            b.len().checked_div(unit).unwrap_or(0) as u32
         }
         0xc5 => {
             // EM_LIMITTEXT / EM_SETLIMITTEXT (Wine: EDIT_EM_SetLimitText)
@@ -788,9 +838,13 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                 return u32::MAX;
             }
             let line = e.line_of(i);
-            let col = i - e.line_starts().get(line).copied().unwrap_or(0);
-            let x = e.format[0] + col as i32 * e.char_width;
-            let y = e.format[1] + (line as i32 - e.first_line) * e.line_height;
+            let col = i.saturating_sub(e.line_starts().get(line).copied().unwrap_or(0));
+            let x = e.format[0].wrapping_add((col as i32).wrapping_mul(e.char_width));
+            let y = e.format[1].wrapping_add(
+                (line as i32)
+                    .wrapping_sub(e.first_line)
+                    .wrapping_mul(e.line_height),
+            );
             (x as u32 & 0xffff) | ((y as u32 & 0xffff) << 16)
         })
         .unwrap_or(u32::MAX),
@@ -798,11 +852,24 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             // EM_CHARFROMPOS
             let (x, y) = ((l & 0xffff) as i16 as i32, (l >> 16) as i16 as i32);
             let starts = e.line_starts();
-            let line = (((y - e.format[1]) / e.line_height.max(1)) + e.first_line)
-                .clamp(0, starts.len() as i32 - 1) as usize;
-            let col =
-                (((x - e.format[0]) + e.char_width / 2) / e.char_width.max(1)).max(0) as usize;
-            let ch = starts.get(line).copied().unwrap_or(0) + col.min(e.line_len(line));
+            let line = y
+                .wrapping_sub(e.format[1])
+                .checked_div(e.line_height.max(1))
+                .unwrap_or(0)
+                .wrapping_add(e.first_line)
+                .max(0)
+                .min((starts.len() as i32).wrapping_sub(1).max(0)) as usize;
+            let col = x
+                .wrapping_sub(e.format[0])
+                .wrapping_add(e.char_width.checked_div(2).unwrap_or(0))
+                .checked_div(e.char_width.max(1))
+                .unwrap_or(0)
+                .max(0) as usize;
+            let ch = starts
+                .get(line)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(col.min(e.line_len(line)));
             (ch as u32 & 0xffff) | ((line as u32) << 16)
         })
         .unwrap_or(0),

@@ -136,28 +136,31 @@ impl Lb {
     fn page_size(&self, hwnd: u32) -> i32 {
         let (_, h) = client(hwnd);
         if self.variable() {
-            let mut y = 0;
-            let mut n = 0;
+            let mut y = 0i32;
+            let mut n = 0i32;
             let mut i = self.top;
             while i < self.count() {
-                y += self.height_of(i);
+                y = y.saturating_add(self.height_of(i));
                 if y > h {
                     break;
                 }
-                n += 1;
-                i += 1;
+                n = n.saturating_add(1);
+                i = i.saturating_add(1);
             }
             n.max(1)
         } else {
-            (h / self.item_height.max(1)).max(1)
+            h.checked_div(self.item_height.max(1)).unwrap_or(1).max(1)
         }
     }
 
     /// Items per column and visible columns (LBS_MULTICOLUMN).
     fn columns(&self, hwnd: u32) -> (i32, i32) {
         let (w, h) = client(hwnd);
-        let per = (h / self.item_height.max(1)).max(1);
-        (per, (w / self.column_width.max(1)).max(1))
+        let per = h.checked_div(self.item_height.max(1)).unwrap_or(1).max(1);
+        (
+            per,
+            w.checked_div(self.column_width.max(1)).unwrap_or(1).max(1),
+        )
     }
 
     /// The item's rectangle in client coordinates. Wine: LISTBOX_GetItemRect.
@@ -165,23 +168,33 @@ impl Lb {
         let (w, _) = client(hwnd);
         if self.style & LBS_MULTICOLUMN != 0 {
             let (per, _) = self.columns(hwnd);
-            let col = i.div_euclid(per) - self.top.div_euclid(per);
+            let col = i.div_euclid(per).wrapping_sub(self.top.div_euclid(per));
             let row = i.rem_euclid(per);
-            let left = col * self.column_width;
-            let top = row * self.item_height;
-            return [left, top, left + self.column_width, top + self.item_height];
+            let left = col.wrapping_mul(self.column_width);
+            let top = row.wrapping_mul(self.item_height);
+            return [
+                left,
+                top,
+                left.wrapping_add(self.column_width),
+                top.wrapping_add(self.item_height),
+            ];
         }
         let right = w.max(self.horz_extent);
         let top = if self.variable() {
             if i >= self.top {
-                (self.top..i).map(|k| self.height_of(k)).sum()
+                (self.top..i)
+                    .map(|k| self.height_of(k))
+                    .fold(0i32, |a, b| a.wrapping_add(b))
             } else {
-                -(i..self.top).map(|k| self.height_of(k)).sum::<i32>()
+                (i..self.top)
+                    .map(|k| self.height_of(k))
+                    .fold(0i32, |a, b| a.wrapping_add(b))
+                    .wrapping_neg()
             }
         } else {
-            (i - self.top) * self.item_height
+            i.wrapping_sub(self.top).wrapping_mul(self.item_height)
         };
-        [0, top, right, top + self.height_of(i)]
+        [0, top, right, top.wrapping_add(self.height_of(i))]
     }
 
     /// The item at client (x, y), or -1 past the last one. Wine: LISTBOX_GetItemFromPoint.
@@ -189,27 +202,35 @@ impl Lb {
         if self.style & LBS_MULTICOLUMN != 0 {
             let (per, _) = self.columns(hwnd);
             let col = x.div_euclid(self.column_width.max(1));
-            let row = y.div_euclid(self.item_height.max(1)).clamp(0, per - 1);
-            let i = self.top.div_euclid(per) * per + col * per + row;
+            let row = y
+                .div_euclid(self.item_height.max(1))
+                .max(0)
+                .min(per.saturating_sub(1).max(0));
+            let i = self
+                .top
+                .div_euclid(per)
+                .wrapping_mul(per)
+                .wrapping_add(col.wrapping_mul(per))
+                .wrapping_add(row);
             return if self.valid(i) { i } else { -1 };
         }
         let mut i = self.top;
         if y < 0 {
             let mut yy = y;
             while i > 0 && yy < 0 {
-                i -= 1;
-                yy += self.height_of(i);
+                i = i.saturating_sub(1);
+                yy = yy.saturating_add(self.height_of(i));
             }
             return i;
         }
-        let mut top = 0;
+        let mut top = 0i32;
         while i < self.count() {
             let h = self.height_of(i);
-            if y < top + h {
+            if y < top.saturating_add(h) {
                 return i;
             }
-            top += h;
-            i += 1;
+            top = top.saturating_add(h);
+            i = i.saturating_add(1);
         }
         -1
     }
@@ -218,30 +239,37 @@ impl Lb {
     fn max_top(&self, hwnd: u32) -> i32 {
         if self.style & LBS_MULTICOLUMN != 0 {
             let (per, cols) = self.columns(hwnd);
-            let total_cols = (self.count() + per - 1).div_euclid(per);
-            return ((total_cols - cols).max(0)) * per;
+            let total_cols = self
+                .count()
+                .saturating_add(per)
+                .saturating_sub(1)
+                .div_euclid(per);
+            return total_cols.saturating_sub(cols).max(0).saturating_mul(per);
         }
         if self.variable() {
             let (_, h) = client(hwnd);
-            let mut i = self.count() - 1;
-            let mut y = 0;
+            let mut i = self.count().saturating_sub(1);
+            let mut y = 0i32;
             while i >= 0 {
-                y += self.height_of(i);
+                y = y.saturating_add(self.height_of(i));
                 if y > h {
                     break;
                 }
-                i -= 1;
+                i = i.saturating_sub(1);
             }
-            return (i + 1).clamp(0, self.count().max(1) - 1);
+            return i
+                .saturating_add(1)
+                .max(0)
+                .min(self.count().max(1).saturating_sub(1).max(0));
         }
-        (self.count() - self.page_size(hwnd)).max(0)
+        self.count().saturating_sub(self.page_size(hwnd)).max(0)
     }
 
     fn set_top(&mut self, hwnd: u32, i: i32) {
         let mut i = i.min(self.max_top(hwnd)).max(0);
         if self.style & LBS_MULTICOLUMN != 0 {
             let (per, _) = self.columns(hwnd);
-            i -= i.rem_euclid(per);
+            i = i.saturating_sub(i.rem_euclid(per));
         }
         self.top = i;
     }
@@ -255,13 +283,19 @@ impl Lb {
             self.set_top(hwnd, i);
         } else if self.style & LBS_MULTICOLUMN == 0 {
             let page = self.page_size(hwnd);
-            if i >= self.top + page {
-                self.set_top(hwnd, i - page + 1);
+            if i >= self.top.saturating_add(page) {
+                self.set_top(hwnd, i.saturating_sub(page).saturating_add(1));
             }
         } else {
             let (per, cols) = self.columns(hwnd);
-            if i >= self.top + per * cols {
-                self.set_top(hwnd, (i.div_euclid(per) - cols + 1) * per);
+            if i >= self.top.saturating_add(per.saturating_mul(cols)) {
+                self.set_top(
+                    hwnd,
+                    i.div_euclid(per)
+                        .saturating_sub(cols)
+                        .saturating_add(1)
+                        .saturating_mul(per),
+                );
             }
         }
     }
@@ -276,7 +310,7 @@ impl Lb {
             return LB_OKAY;
         }
         let last = if last == -1 || last >= self.count() {
-            self.count() - 1
+            self.count().saturating_sub(1)
         } else {
             last
         };
@@ -322,9 +356,9 @@ impl Lb {
             if self.anchor != -1 {
                 let (first, last) = (i.min(self.anchor), i.max(self.anchor));
                 if first > 0 {
-                    self.select_range(0, first - 1, false);
+                    self.select_range(0, first.saturating_sub(1), false);
                 }
-                self.select_range(last + 1, -1, false);
+                self.select_range(last.saturating_add(1), -1, false);
                 self.select_range(first, last, true);
             }
         } else if self.style & LBS_MULTIPLESEL == 0 {
@@ -339,7 +373,7 @@ impl Lb {
         let mut lo = 0;
         let mut hi = self.count();
         while lo < hi {
-            let mid = lo + (hi - lo) / 2;
+            let mid = lo.wrapping_add(hi.wrapping_sub(lo).wrapping_shr(1));
             let Some(it) = self.item(mid) else { break };
             let less = if self.has_strings() {
                 // Windows ranks "[dir]" and "[-d-]" entries after plain strings (Wine's
@@ -376,7 +410,7 @@ impl Lb {
             if less {
                 hi = mid;
             } else {
-                lo = mid + 1;
+                lo = mid.saturating_add(1);
             }
         }
         lo
@@ -439,7 +473,7 @@ impl Lb {
                     return index as u32;
                 }
             }
-            index += 1;
+            index = index.saturating_add(1);
             if index >= n {
                 index = 0;
             }
@@ -491,7 +525,7 @@ fn directory(hwnd: u32, attrib: u32, spec: &str) -> u32 {
             );
             let pos = pos as i64;
             if pos <= maxinsert {
-                maxinsert += 1;
+                maxinsert = maxinsert.saturating_add(1);
             } else {
                 maxinsert = pos;
             }
@@ -504,7 +538,7 @@ fn directory(hwnd: u32, attrib: u32, spec: &str) -> u32 {
                 height,
                 ..Default::default()
             });
-            ret = lb.count() as u32 - 1;
+            ret = (lb.count() as u32).wrapping_sub(1);
         }
         ret
     })
@@ -620,13 +654,13 @@ fn insert(ctx: &mut Context, hwnd: u32, at: Option<i32>, l: u32, wide: bool) -> 
         lb.items.insert(index as usize, item);
         // The selection, caret and anchor follow their items.
         if lb.style & LBS_MULTIPLESEL == 0 && lb.selected >= index {
-            lb.selected += 1;
+            lb.selected = lb.selected.saturating_add(1);
         }
         if lb.anchor >= index && lb.anchor != -1 {
-            lb.anchor += 1;
+            lb.anchor = lb.anchor.saturating_add(1);
         }
         if lb.focus >= index && lb.count() > 1 {
-            lb.focus += 1;
+            lb.focus = lb.focus.saturating_add(1);
         }
         Some((index, lb.variable(), lb.item_height))
     })
@@ -673,8 +707,8 @@ fn measure(
     let saved = ctx.cpu.regs.esp;
     let mut item_data = data;
     if has_strings {
-        let len = (text.len() as u32 + 1) * 2;
-        let at = (saved.wrapping_sub(len + 0x40)) & !0xf;
+        let len = (text.len() as u32).wrapping_add(1).wrapping_mul(2);
+        let at = (saved.wrapping_sub(len.wrapping_add(0x40))) & !0xf;
         let mut b: Vec<u8> = text.iter().flat_map(|c| c.to_le_bytes()).collect();
         b.extend_from_slice(&[0, 0]);
         crate::guest::write_bytes(&mut ctx.memory, at, &b);
@@ -727,17 +761,17 @@ fn remove(ctx: &mut Context, hwnd: u32, i: i32) -> u32 {
             if lb.selected == i {
                 lb.selected = -1;
             } else if lb.selected > i {
-                lb.selected -= 1;
+                lb.selected = lb.selected.saturating_sub(1);
             }
         }
         if lb.focus > i || (lb.focus == i && lb.focus >= n) {
-            lb.focus = (lb.focus - 1).max(0);
+            lb.focus = lb.focus.saturating_sub(1).max(0);
         }
         if lb.anchor > i || lb.anchor >= n {
-            lb.anchor -= 1;
+            lb.anchor = lb.anchor.saturating_sub(1);
         }
         if lb.top > i {
-            lb.top -= 1;
+            lb.top = lb.top.saturating_sub(1);
         }
         lb.set_top(hwnd, lb.top);
         n as u32
@@ -807,7 +841,7 @@ fn paint(ctx: &mut Context, hwnd: u32) {
                 };
                 let it = lb.item(i).cloned().unwrap_or_default();
                 items.push((i, r, st, it));
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
         (lb.redraw, lb.ownerdraw(), lb.font, items, w, ht)
@@ -854,26 +888,25 @@ fn paint(ctx: &mut Context, hwnd: u32) {
             let fgc = super::GetSysColor(ctx, fg);
             crate::gdi32::SetBkColor(ctx, dc, bkc);
             crate::gdi32::SetTextColor(ctx, dc, fgc);
-            let at = ctx
-                .cpu
-                .regs
-                .esp
-                .wrapping_sub(16 + 2 * it.text.len() as u32 + 0x20)
-                & !0xf;
+            let at = ctx.cpu.regs.esp.wrapping_sub(
+                16u32
+                    .wrapping_add(2u32.wrapping_mul(it.text.len() as u32))
+                    .wrapping_add(0x20),
+            ) & !0xf;
             for (k, v) in r.iter().enumerate() {
-                ctx.memory_write_u32(at + 4 * k as u32, *v as u32);
+                ctx.memory_write_u32(at.wrapping_add(4u32.wrapping_mul(k as u32)), *v as u32);
             }
             let s: Vec<u8> = it.text.iter().flat_map(|c| c.to_le_bytes()).collect();
-            crate::guest::write_bytes(&mut ctx.memory, at + 16, &s);
+            crate::guest::write_bytes(&mut ctx.memory, at.wrapping_add(16), &s);
             const ETO_OPAQUE: u32 = 2;
             crate::gdi32::ExtTextOutW(
                 ctx,
                 dc,
-                r[0] + 1,
+                r[0].wrapping_add(1),
                 r[1],
                 ETO_OPAQUE,
                 at,
-                at + 16,
+                at.wrapping_add(16),
                 it.text.len() as u32,
                 0,
             );
@@ -881,7 +914,7 @@ fn paint(ctx: &mut Context, hwnd: u32) {
         if bottom < ht {
             let at = ctx.cpu.regs.esp.wrapping_sub(0x20) & !0xf;
             for (k, v) in [0, bottom, w, ht].iter().enumerate() {
-                ctx.memory_write_u32(at + 4 * k as u32, *v as u32);
+                ctx.memory_write_u32(at.wrapping_add(4u32.wrapping_mul(k as u32)), *v as u32);
             }
             super::FillRect(ctx, dc, crate::Ptr::new(at), brush);
         }
@@ -927,16 +960,19 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) -> u32 {
         let per = with(hwnd, |lb| lb.columns(hwnd).0).unwrap_or(1);
         let multicol = style & LBS_MULTICOLUMN != 0;
         caret = match vk {
-            0x26 if focus > 0 => focus - 1,               // VK_UP
-            0x28 if focus < n - 1 => focus + 1,           // VK_DOWN
-            0x25 if multicol => (focus - per).max(0),     // VK_LEFT
-            0x27 if multicol => (focus + per).min(n - 1), // VK_RIGHT
-            0x25 if focus > 0 => focus - 1,
-            0x27 if focus < n - 1 => focus + 1,
-            0x21 => (focus - page + 1).max(0),     // VK_PRIOR
-            0x22 => (focus + page - 1).min(n - 1), // VK_NEXT
-            0x24 => 0,                             // VK_HOME
-            0x23 => n - 1,                         // VK_END
+            0x26 if focus > 0 => focus.saturating_sub(1), // VK_UP
+            0x28 if focus < n.saturating_sub(1) => focus.saturating_add(1), // VK_DOWN
+            0x25 if multicol => focus.saturating_sub(per).max(0), // VK_LEFT
+            0x27 if multicol => focus.saturating_add(per).min(n.saturating_sub(1)), // VK_RIGHT
+            0x25 if focus > 0 => focus.saturating_sub(1),
+            0x27 if focus < n.saturating_sub(1) => focus.saturating_add(1),
+            0x21 => focus.saturating_sub(page).saturating_add(1).max(0), // VK_PRIOR
+            0x22 => focus
+                .saturating_add(page)
+                .saturating_sub(1)
+                .min(n.saturating_sub(1)), // VK_NEXT
+            0x24 => 0,                                                   // VK_HOME
+            0x23 => n.saturating_sub(1),                                 // VK_END
             0x20 if style & LBS_MULTIPLESEL != 0 && style & LBS_EXTENDEDSEL == 0 => {
                 // VK_SPACE: toggles the caret item (Wine: LISTBOX_HandleKeyDown).
                 with(hwnd, |lb| {
@@ -1139,13 +1175,17 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             if !controls::write_text(ctx, l, &text, wide) {
                 return LB_ERR;
             }
-            controls::encode(&text, wide).len() as u32 / if wide { 2 } else { 1 }
+            (controls::encode(&text, wide).len() as u32)
+                .checked_div(if wide { 2 } else { 1 })
+                .unwrap_or(0)
         }
         0x18a => with(hwnd, |lb| match lb.item(ix) {
             // LB_GETTEXTLEN
             None => LB_ERR,
             Some(_) if !lb.has_strings() => 4,
-            Some(it) => controls::encode(&it.text, wide).len() as u32 / if wide { 2 } else { 1 },
+            Some(it) => (controls::encode(&it.text, wide).len() as u32)
+                .checked_div(if wide { 2 } else { 1 })
+                .unwrap_or(0),
         })
         .unwrap_or(LB_ERR),
         0x18b => with(hwnd, |lb| lb.count() as u32).unwrap_or(0), // LB_GETCOUNT
@@ -1202,7 +1242,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             // LB_SETTABSTOPS
             let n = w.min(256);
             let tabs = (0..n)
-                .map(|k| ctx.memory_read_i32(l.wrapping_add(4 * k)))
+                .map(|k| ctx.memory_read_i32(l.wrapping_add(4u32.wrapping_mul(k))))
                 .collect();
             with(hwnd, |lb| lb.tabs = tabs);
             1
@@ -1342,7 +1382,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                     lb.selected = -1;
                 }
                 if lb.focus >= lb.count() {
-                    lb.focus = (lb.count() - 1).max(0);
+                    lb.focus = lb.count().saturating_sub(1).max(0);
                 }
                 if lb.anchor >= lb.count() {
                     lb.anchor = -1;
@@ -1361,11 +1401,11 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         0x1a8 => with(hwnd, |lb| {
             // LB_INITSTORAGE: room for wParam more items; the reserved count, which only grows.
             // Wine: LISTBOX_InitStorage, resize_storage.
-            let round = |n: i64| ((n + 15) & !15).min(i64::from(i32::MAX)) as i32;
+            let round = |n: i64| (n.saturating_add(15) & !15).min(i64::from(i32::MAX)) as i32;
             if lb.count() > lb.reserved {
                 lb.reserved = round(i64::from(lb.count()));
             }
-            let need = i64::from(lb.count()) + i64::from(w as i32).max(0);
+            let need = i64::from(lb.count()).saturating_add(i64::from(w as i32).max(0));
             if need > i64::from(lb.reserved) {
                 lb.reserved = round(need);
             }
@@ -1381,13 +1421,13 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             let (mut x, mut y) = ((l & 0xffff) as i16 as i32, (l >> 16) as i16 as i32);
             let mut hit = true;
             if x < 0 || y < 0 || x >= cw || y >= ch {
-                x = x.min(cw - 1).max(0);
-                y = y.min(ch - 1).max(0);
+                x = x.min(cw.saturating_sub(1)).max(0);
+                y = y.min(ch.saturating_sub(1)).max(0);
                 hit = false;
             }
             let mut i = lb.item_at(hwnd, x, y);
             if i == -1 {
-                i = lb.count() - 1;
+                i = lb.count().saturating_sub(1);
                 hit = false;
             }
             (i as u32 & 0xffff) | if hit { 0 } else { 0x10000 }
