@@ -506,7 +506,7 @@ fn each_directdraw_has_its_own_direct3d() {
 
 /// A garbage vertex count with a stride-0 array (which never fails its read) is refused with
 /// DDERR_OUTOFMEMORY before any host allocation, as Wine's streaming-buffer map fails; a vertex
-/// is padded with zeros to the FVF's size (XYZB1's blend weight Wine doesn't copy).
+/// is packed as Wine's pack_strided_data does (XYZB1's position by the XYZRHW bit test).
 #[test]
 fn strided_garbage_count_is_refused_and_vertices_padded() {
     in_own_process(
@@ -538,14 +538,14 @@ fn strided_garbage_count_is_refused_and_vertices_padded() {
                 ),
                 0x8007_000e
             );
-            // D3DFVF_XYZB1 | DIFFUSE: 16-byte position slot, Wine copies 12, then the colour.
+            // D3DFVF_XYZB1 | DIFFUSE (0x46): Wine's pack_strided_data tests the XYZRHW bit
+            // (0x4), which XYZB1 (0x6) has, so it copies 16 position bytes, then the colour.
             fill(ctx, POS, 16, 0x11);
             w32(ctx, COL, 0xc0c0_c0c0);
             let v = super::super::device::pack_strided(ctx, STRIDED, 0x6 | 0x40, 1).unwrap();
             assert_eq!(v.len(), 20);
-            assert_eq!(&v[..12], &[0x11; 12]);
-            assert_eq!(&v[12..16], &[0xc0; 4]);
-            assert_eq!(&v[16..], &[0; 4]);
+            assert_eq!(&v[..16], &[0x11; 16]);
+            assert_eq!(&v[16..], &[0xc0; 4]);
         },
     );
 }
