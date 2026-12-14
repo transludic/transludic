@@ -77,6 +77,8 @@ mod scrollinfo_tests;
 #[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
+mod tests_cbt_activate;
+#[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
 mod tests_class_instance;

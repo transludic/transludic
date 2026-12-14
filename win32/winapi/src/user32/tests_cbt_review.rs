@@ -180,8 +180,8 @@ fn hook_destroying_the_window_fails_creation() {
     );
 }
 
-/// WH_CBT codes other than HCBT_CREATEWND, HCBT_DESTROYWND and HCBT_SYSCOMMAND (ACTIVATE,
-/// SETFOCUS, MINMAX, MOVESIZE...) are never delivered: installing a WH_CBT hook says so.
+/// WH_CBT codes other than HCBT_CREATEWND, HCBT_DESTROYWND, HCBT_SYSCOMMAND and HCBT_ACTIVATE
+/// (SETFOCUS, MINMAX, MOVESIZE...) are never delivered: installing a WH_CBT hook says so.
 #[test]
 fn undelivered_cbt_codes_are_reported() {
     in_own_process(
@@ -194,7 +194,7 @@ fn undelivered_cbt_codes_are_reported() {
             assert!(
                 crate::faked::snapshot()
                     .iter()
-                    .any(|s| s.2.contains("HCBT_ACTIVATE")),
+                    .any(|s| s.2.contains("HCBT_SETFOCUS") && !s.2.contains("HCBT_ACTIVATE")),
                 "{:?}",
                 crate::faked::snapshot()
             );
