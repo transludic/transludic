@@ -13,6 +13,7 @@ mod flip_chain;
 pub mod focus_window;
 pub mod methods;
 pub mod palette;
+mod present_origin;
 pub mod surface;
 mod surface1;
 mod surface7;
@@ -48,6 +49,8 @@ mod tests_lock_desc_size;
 mod tests_lost_device;
 #[cfg(test)]
 mod tests_pitch;
+#[cfg(test)]
+mod tests_present_origin;
 #[cfg(test)]
 mod tests_primary_palette;
 #[cfg(test)]
