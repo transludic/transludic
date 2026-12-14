@@ -232,7 +232,7 @@ fn heap_realloc(
                 if !crate::guest::fill(
                     mem,
                     addr.wrapping_add(old_size),
-                    (bytes - old_size) as usize,
+                    bytes.saturating_sub(old_size) as usize,
                     0,
                 ) {
                     log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");

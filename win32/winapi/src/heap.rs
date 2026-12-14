@@ -342,7 +342,7 @@ impl Heap {
         if self.big.borrow().contains_key(&addr) {
             return false;
         }
-        let at = addr - 4;
+        let at = addr.wrapping_sub(4);
         let old_block = mem.read::<u32>(at) & !BINNED & !SLACK;
         let Some(new_block) = size.checked_add(4 + SLACK).map(|b| b & !SLACK) else {
             return false;
@@ -355,7 +355,8 @@ impl Heap {
         {
             return false;
         }
-        mem.write::<u32>(at, new_block | (new_block - 4 - size));
+        // (new_block >= size + 4 by its rounding above.)
+        mem.write::<u32>(at, new_block | new_block.wrapping_sub(4).wrapping_sub(size));
         true
     }
 
@@ -527,33 +528,36 @@ impl FreeList {
         if new_block >= LARGE_BLOCK || self.large.contains(&at) {
             return false;
         }
-        let end = at + old_block;
-        let need = new_block - old_block;
+        let (Some(end), Some(need)) = (at.checked_add(old_block), new_block.checked_sub(old_block))
+        else {
+            return false;
+        };
         loop {
             let i = self.nodes.partition_point(|n| n.addr < end);
             let mut cur = end;
             if let Some(n) = self.nodes.get_mut(i).filter(|n| n.addr == end) {
                 if n.size >= need {
-                    n.addr += need;
-                    n.size -= need;
+                    // (n.size >= need, and the node lies in guest memory.)
+                    n.addr = n.addr.wrapping_add(need);
+                    n.size = n.size.wrapping_sub(need);
                     if n.size == 0 {
                         self.nodes.remove(i);
                     }
-                    let top = at + new_block;
+                    let top = at.wrapping_add(new_block);
                     if top > self.top {
                         self.top = top;
                         runtime::note_guest_top(top);
                     }
                     return true;
                 }
-                cur = n.addr + n.size;
+                cur = n.addr.wrapping_add(n.size);
             }
             // A binned free block right after the free space: back into the list (it coalesces
             // with what's before it) and look again.
             let binned = self.bins.iter_mut().find_map(|(&s, v)| {
-                let p = v.iter().position(|&a| a == cur)?;
-                v.swap_remove(p);
-                Some(s)
+                let before = v.len();
+                v.retain(|&a| a != cur);
+                (v.len() != before).then_some(s)
             });
             let Some(s) = binned else {
                 return false;

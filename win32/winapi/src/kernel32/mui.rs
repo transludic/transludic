@@ -104,12 +104,16 @@ pub fn GetFileMUIInfo(
         );
     }
     // (Wine checks info->dwSize < sizeof(FILEMUIINFO) here too: the validation above has.)
-    let mut info = [0u8; FILEMUIINFO_SIZE as usize];
-    info[0..4].copy_from_slice(&size.to_le_bytes());
-    info[4..8].copy_from_slice(&MUI_FILEINFO_VERSION.to_le_bytes());
-    if flags & MUI_QUERY_TYPE != 0 {
-        info[8..12].copy_from_slice(&MUI_FILETYPE_NOT_LANGUAGE_NEUTRAL.to_le_bytes());
+    let file_type = if flags & MUI_QUERY_TYPE != 0 {
+        MUI_FILETYPE_NOT_LANGUAGE_NEUTRAL
+    } else {
+        0
+    };
+    let mut info = Vec::with_capacity(FILEMUIINFO_SIZE as usize);
+    for field in [size, MUI_FILEINFO_VERSION, file_type] {
+        info.extend_from_slice(&field.to_le_bytes());
     }
+    info.resize(FILEMUIINFO_SIZE as usize, 0);
     if !crate::guest::write_bytes(&mut ctx.memory, pFileMUIInfo, &info) {
         crate::guest::bad_pointer("GetFileMUIInfo", pFileMUIInfo);
         return false;
