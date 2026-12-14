@@ -1312,3 +1312,7 @@ mod wait_ref_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests_pulse_event.rs"]
+mod tests_pulse_event;
