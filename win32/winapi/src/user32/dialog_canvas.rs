@@ -198,7 +198,7 @@ pub(crate) fn origin(dlg: u32) -> Option<RECT> {
     let place = |at: i32, host: i32, size: i32, canvas: i32| {
         let x = at.saturating_sub(host);
         if host == i32::MIN || x < 0 || x.saturating_add(size) > canvas {
-            (canvas.saturating_sub(size) / 2).max(0)
+            (canvas.saturating_sub(size) >> 1).max(0)
         } else {
             x
         }
@@ -430,7 +430,9 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
     if len == 0 {
         return;
     }
-    let scratch_len = 16 + 2 * TEXT_MAX as u32;
+    // (A RECT, then TEXT_MAX UTF-16 units.)
+    const SCRATCH_LEN: u32 = 2064;
+    let scratch_len = SCRATCH_LEN;
     let Some(total) = len.checked_add(scratch_len) else {
         return;
     };
@@ -443,8 +445,8 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
         return;
     };
     let sc = Scratch {
-        rect: overlay + len,
-        text: overlay + len + 16,
+        rect: overlay.wrapping_add(len),
+        text: overlay.wrapping_add(len).wrapping_add(16),
     };
     let (o, l) = (overlay as usize, len as usize);
     let copied = pixels.is_some_and(|p| {
@@ -454,7 +456,7 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
             && o.checked_add(l)
                 .is_some_and(|end| end <= ctx.memory.bytes.len())
             && {
-                ctx.memory.bytes.copy_within(p..p + l, o);
+                ctx.memory.bytes.copy_within(p..p.wrapping_add(l), o);
                 true
             }
     });
@@ -488,7 +490,7 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
             let s = win.host.create_surface(w, h);
             win.surface = Some(s);
         }
-        if let Some(bytes) = ctx.memory.bytes.get(o..o + l) {
+        if let Some(bytes) = ctx.memory.bytes.get(o..o.wrapping_add(l)) {
             #[cfg(test)]
             {
                 *LAST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = (w, h, bytes.to_vec());
@@ -499,7 +501,7 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
             super::window::dump_frame(w, h, || Some(bytes.into()));
             let win = &mut *win;
             if let Some(surface) = win.surface.as_mut() {
-                surface.set_pixels(bytes, w * 4);
+                surface.set_pixels(bytes, w.wrapping_mul(4));
                 win.host.render(surface);
             }
         }
@@ -633,9 +635,10 @@ fn draw_dialog(ctx: &mut Context, hdc: crate::gdi32::HDC, sc: &Scratch, dlg: u32
             COLOR_3DLIGHT,
             COLOR_3DSHADOW,
         );
-        for i in 0..6 {
-            let (x0, y0) = (bx.saturating_add(4 + i), by.saturating_add(3 + i));
-            let x1 = bx.saturating_add(9 - i);
+        for (i, j) in (4..10).zip((4..10).rev()) {
+            // (Two diagonals: i runs right, j left, one row each.)
+            let (x0, y0) = (bx.saturating_add(i), by.saturating_add(i).saturating_sub(1));
+            let x1 = bx.saturating_add(j);
             fill(
                 ctx,
                 hdc,
