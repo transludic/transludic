@@ -4410,6 +4410,19 @@ pub mod IDirect3DDevice9 {
         if Format == 0 {
             return D3DERR_INVALIDCALL;
         }
+        // Nor of a depth format or a FOURCC one (ATI2, DXTn) that can't be a render target
+        // (Wine: wined3d_texture_init, a render target bind on a format without
+        // WINED3D_FORMAT_CAP_RENDERTARGET: D3DERR_INVALIDCALL; dlls/d3d9/tests/device.c
+        // test_resource_access's SURFACE_RT rows).
+        {
+            const SURFACE: u32 = 1; // D3DRTYPE_SURFACE
+            let webgpu = backend::webgpu();
+            let ok =
+                |usage| check_format(0, D3DFMT_X8R8G8B8, usage, SURFACE, Format, webgpu) == S_OK;
+            if ok(usage_bits::DEPTHSTENCIL) || (Format > 0xff && !ok(usage_bits::RENDERTARGET)) {
+                return D3DERR_INVALIDCALL;
+            }
+        }
         if !image_fits(Format, Width, Height, 1) {
             log::warn!("d3d9: CreateRenderTarget: a size beyond memory");
             return D3DERR_INVALIDCALL;
