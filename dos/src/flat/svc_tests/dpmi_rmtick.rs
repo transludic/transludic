@@ -93,3 +93,52 @@ fn real_mode_user_tick_hook_runs() {
         assert!(!c.cpu.real_mode);
     });
 }
+
+/// Review round 1: a host service for interpreted real-mode code (its registers in the context,
+/// protected mode on) delivers IRQ0 at the BIOS's default: the tick's 1Ch reflection must not
+/// take the interrupt handler's SEL_ISR_STACK:ESP as a real-mode stack. It is refused (logged).
+#[test]
+fn tick_from_rm_service_doesnt_reflect_on_isr_stack() {
+    run(|| {
+        let mut c = setup();
+        c.memory.write::<u16>(0x1c * 4, 0x20);
+        c.memory.write::<u16>(0x1c * 4 + 2, SEG);
+        // Real-mode code's registers, as rm_host_service leaves them for the service.
+        c.cpu.regs.ss = 0x2000;
+        c.cpu.regs.esp = 0x0100;
+        c.cpu.real_mode = false;
+        crate::flat::dpmi::set_rm_depth(1, 1);
+        let t = c.memory.read::<u32>(0x46c);
+        ticks(&mut c);
+        crate::flat::dpmi::set_rm_depth(0, 0);
+        assert!(c.memory.read::<u32>(0x46c) > t, "ticks counted");
+        assert_eq!(
+            c.memory.read::<u8>(LIN + 0x101),
+            0,
+            "the 1Ch hook didn't run on the ISR stack"
+        );
+    });
+}
+
+/// Issue 1722: protected-mode code inside a real-mode run (a 0303h callback's procedure, its
+/// own SS:ESP) gets no reflection to a real-mode IRQ hook: refused, the hook not run, and
+/// nothing pushed at selector*16+ESP.
+#[test]
+fn reflect_refused_from_pm_inside_rm_run() {
+    run(|| {
+        let mut c = setup();
+        c.memory.write::<u16>(0x08 * 4, 0);
+        c.memory.write::<u16>(0x08 * 4 + 2, SEG);
+        c.cpu.real_mode = false;
+        c.cpu.regs.ss = 0x0010;
+        c.cpu.regs.esp = 0x0400;
+        let below = 0x100 + 0x400 - 6;
+        c.memory.bytes[below..below + 6].fill(0xaa);
+        crate::flat::dpmi::set_rm_depth(1, 0);
+        let ran = crate::flat::dpmi::reflect_irq(&mut c, 8);
+        crate::flat::dpmi::set_rm_depth(0, 0);
+        assert!(!ran, "refused");
+        assert_eq!(c.memory.read::<u8>(LIN + 0x100), 0, "the hook didn't run");
+        assert!(c.memory.bytes[below..below + 6].iter().all(|&b| b == 0xaa));
+    });
+}

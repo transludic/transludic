@@ -1017,7 +1017,9 @@ fn ascii(scan: u8, shift: bool) -> u8 {
 /// bits 0-1 Shift, 2 Ctrl, 3 Alt), as the BIOS's int 09h stores it (RBIL INT 16/AH=00h's
 /// keystroke table; issue 1731): Alt gives ASCII 00h (digits and -= move to scans 78h-83h, F1-F10
 /// to 68h-71h); Ctrl gives the control code (Ctrl+C 03h, Ctrl+[ 1Bh, Ctrl+Enter 0Ah, Ctrl+2 00h,
-/// F1-F10 to 5Eh-67h); Shift+F1-F10 is 54h-5Dh. None for a combination the BIOS ignores.
+/// F1-F10 to 5Eh-67h, the cursor keys to their own scans: Left 73h, Right 74h, Home 77h, End
+/// 75h, PgUp 84h, PgDn 76h, Up 8Dh, Down 91h; Ctrl+Space 3920h, Ctrl+Esc 011Bh; any other key
+/// (scan, 00h)); Shift+F1-F10 is 54h-5Dh.
 fn bios_key(scan: u8, flags: u8) -> Option<(u8, u8)> {
     let fkey = (0x3b..=0x44).contains(&scan);
     if flags & 8 != 0 {
@@ -1031,6 +1033,20 @@ fn bios_key(scan: u8, flags: u8) -> Option<(u8, u8)> {
         if fkey {
             return Some((scan.wrapping_add(0x23), 0));
         }
+        let cursor = match scan {
+            0x4b => Some(0x73),
+            0x4d => Some(0x74),
+            0x47 => Some(0x77),
+            0x4f => Some(0x75),
+            0x49 => Some(0x84),
+            0x51 => Some(0x76),
+            0x48 => Some(0x8d),
+            0x50 => Some(0x91),
+            _ => None,
+        };
+        if let Some(s) = cursor {
+            return Some((s, 0));
+        }
         let a = ascii(scan, false);
         return match a {
             b'a'..=b'z' | b'[' | b'\\' | b']' => Some((scan, a & 0x1f)),
@@ -1038,8 +1054,8 @@ fn bios_key(scan: u8, flags: u8) -> Option<(u8, u8)> {
             0x08 => Some((scan, 0x7f)),
             b'-' => Some((scan, 0x1f)),
             b'6' => Some((scan, 0x1e)),
-            b'2' => Some((scan, 0)),
-            _ => None,
+            b' ' | 0x1b => Some((scan, a)),
+            _ => Some((scan, 0)),
         };
     }
     if flags & 3 != 0 && fkey {
@@ -1303,7 +1319,16 @@ mod tests {
         assert_eq!(bios_key(0x1c, 4), Some((0x1c, 0x0a)), "Ctrl+Enter");
         assert_eq!(bios_key(0x1a, 4), Some((0x1a, 0x1b)), "Ctrl+[");
         assert_eq!(bios_key(0x03, 4), Some((0x03, 0x00)), "Ctrl+2");
-        assert_eq!(bios_key(0x04, 4), None, "Ctrl+3: ignored");
+        assert_eq!(bios_key(0x04, 4), Some((0x04, 0x00)), "Ctrl+3");
+        // Review round 1: Ctrl with the cursor keys, Space and Esc still store a keystroke.
+        assert_eq!(bios_key(0x4b, 4), Some((0x73, 0)), "Ctrl+Left");
+        assert_eq!(bios_key(0x4d, 4), Some((0x74, 0)), "Ctrl+Right");
+        assert_eq!(bios_key(0x47, 4), Some((0x77, 0)), "Ctrl+Home");
+        assert_eq!(bios_key(0x4f, 4), Some((0x75, 0)), "Ctrl+End");
+        assert_eq!(bios_key(0x49, 4), Some((0x84, 0)), "Ctrl+PgUp");
+        assert_eq!(bios_key(0x51, 4), Some((0x76, 0)), "Ctrl+PgDn");
+        assert_eq!(bios_key(0x39, 4), Some((0x39, 0x20)), "Ctrl+Space");
+        assert_eq!(bios_key(0x01, 4), Some((0x01, 0x1b)), "Ctrl+Esc");
     }
 
     #[test]

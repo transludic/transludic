@@ -454,6 +454,23 @@ static RM_DEPTH: AtomicU32 = AtomicU32::new(0);
 /// while a host service runs for it in protected mode (rm_host_service); 0 for none.
 static RM_REGS_AT: AtomicU32 = AtomicU32::new(0);
 
+/// The context now holds protected-mode registers (an interrupt handler's, swapped in by
+/// deliver_pending): no real-mode stack in it until `pm_regs_end` puts the mark back.
+pub(super) fn pm_regs_begin() -> u32 {
+    RM_REGS_AT.swap(0, Ordering::Relaxed)
+}
+
+pub(super) fn pm_regs_end(prev: u32) {
+    RM_REGS_AT.store(prev, Ordering::Relaxed);
+}
+
+/// Tests: a real-mode run `depth` deep, whose registers are in the context at `regs_at`.
+#[cfg(test)]
+pub(super) fn set_rm_depth(depth: u32, regs_at: u32) {
+    RM_DEPTH.store(depth, Ordering::Relaxed);
+    RM_REGS_AT.store(regs_at, Ordering::Relaxed);
+}
+
 /// Whether the program's real-mode code is running in the interpreter (DPMI 0300h-0302h, a
 /// reflected hardware interrupt).
 pub(super) fn in_real_code() -> bool {

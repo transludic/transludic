@@ -921,6 +921,8 @@ pub fn deliver_pending(ctx: &mut Context) {
             // Protected mode for the handler: segment registers that are selectors (the real-
             // mode code's paragraphs come back after it).
             let rm = (ctx.cpu.regs, ctx.cpu.real_mode);
+            // Whatever service delivered this, the handler's registers aren't real-mode code's.
+            let regs_at = dpmi::pm_regs_begin();
             if in_rm_code {
                 let r = &mut ctx.cpu.regs;
                 (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
@@ -939,6 +941,7 @@ pub fn deliver_pending(ctx: &mut Context) {
             if in_rm_code {
                 (ctx.cpu.regs, ctx.cpu.real_mode) = rm;
             }
+            dpmi::pm_regs_end(regs_at);
         }
         let mut st = state();
         st.in_irq = false;
