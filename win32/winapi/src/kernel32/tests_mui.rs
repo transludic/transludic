@@ -60,3 +60,89 @@ fn body() {
     assert_eq!(call(ctx, PATH, INFO, 96), (false, 87, 0));
     assert_eq!(call(ctx, PATH, 0, 0), (false, 2, 0));
 }
+
+const MUI_QUERY_CHECKSUM: u32 = 2;
+
+/// The FILEMUIINFO at INFO after a call: (dwSize, dwVersion, dwFileType), whether its other
+/// 68 bytes are zero, and the byte past it (sizeof(FILEMUIINFO) is 80).
+fn info_out(ctx: &runtime::Context) -> (u32, u32, u32, bool, u8) {
+    let zero = (12..80).all(|i| ctx.memory.read::<u8>(INFO + i) == 0);
+    (
+        ctx.memory.read::<u32>(INFO),
+        ctx.memory.read::<u32>(INFO + 4),
+        ctx.memory.read::<u32>(INFO + 8),
+        zero,
+        ctx.memory.read::<u8>(INFO + 80),
+    )
+}
+
+fn fill_info(ctx: &mut runtime::Context) {
+    for i in 0..256 {
+        ctx.memory.write::<u8>(INFO + i, 0xfe);
+    }
+    set_info(ctx, 96, 1);
+}
+
+/// A DLL file without a MUI resource, by the oracle's "self" lines (the test exe: a file with
+/// code and an entry point): "self size query: r=1 size=80"; "self flags 0: r=1 size=96",
+/// "dwSize=96 dwVersion=1 dwFileType=1 cksum0=0 lastbuf=0 past=254"; "self
+/// MUI_QUERY_CHECKSUM: r=1 size=96", "dwFileType=0". The file is looked at as data
+/// (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE, dlls/kernelbase/locale.c): its
+/// code never runs and no module stays loaded (GetModuleHandle of it is NULL after).
+fn success_path(entry: u32) {
+    let mut image = super::tests_load_file::dll_image();
+    // AddressOfEntryPoint (optional header + 16)
+    super::tests_load_file::set32(&mut image, 0x40 + 24 + 16, entry);
+    let (mut ctx, dir) = super::tests_load_file::setup("winapi-k32mui", image);
+    let ctx = &mut ctx;
+    put_w(ctx, PATH, "1\\winetestdll.dll");
+
+    let (r, err, size) = call(ctx, PATH, 0, 0);
+    assert!(r, "size query failed, err {err}");
+    assert_eq!(size, 80);
+
+    fill_info(ctx);
+    let (r, err, size) = call(ctx, PATH, INFO, 96);
+    assert!(r, "flags 0 failed, err {err}");
+    assert_eq!(size, 96);
+    assert_eq!(info_out(ctx), (96, 1, 1, true, 0xfe));
+
+    fill_info(ctx);
+    ctx.memory.write::<u32>(SIZE, 96);
+    assert!(GetFileMUIInfo(
+        ctx,
+        MUI_QUERY_CHECKSUM,
+        Ptr::new(PATH),
+        INFO,
+        SIZE
+    ));
+    assert_eq!(ctx.memory.read::<u32>(SIZE), 96);
+    assert_eq!(info_out(ctx).2, 0);
+
+    assert_eq!(GetModuleHandleW(ctx, Ptr::new(PATH)), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_file_mui_info_of_a_dll_file_without_mui() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::get_file_mui_info_of_a_dll_file_without_mui"
+        ),
+        || success_path(0),
+    );
+}
+
+/// The same for a DLL file with code (an entry point, as the oracle's exe has): read as data,
+/// not refused as LoadLibrary refuses it (tests_load_file dll_file_with_code_is_refused).
+#[test]
+fn get_file_mui_info_of_a_dll_file_with_code_runs_none() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::get_file_mui_info_of_a_dll_file_with_code_runs_none"
+        ),
+        || success_path(0x1000),
+    );
+}
