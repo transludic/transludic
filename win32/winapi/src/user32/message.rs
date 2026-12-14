@@ -1014,7 +1014,9 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
             message,
             wParam: ch as u32,
             lParam: msg.lParam,
-            time: 0,
+            // Posted now: the time it's posted at, as every posted message's (Wine's server
+            // post_message stamps the tick count; tests/input.c:624 requires a nonzero time).
+            time: host::host().time(),
             pt: POINT::default(),
         },
         QS_POSTED,

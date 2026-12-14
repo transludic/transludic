@@ -117,6 +117,8 @@ mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
 #[cfg(test)]
+mod tests_load_keyboard_layout;
+#[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
@@ -146,6 +148,8 @@ mod tests_strict_gate;
 mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
+#[cfg(test)]
+mod tests_translate_time;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
