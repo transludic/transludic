@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Device context entries (DCEs): which DC GetDC/GetDCEx/BeginPaint hand out for a window and
 //! what it shows. As Wine's (dlls/win32u/dce.c): a CS_OWNDC window keeps one DC of its own, a
 //! CS_CLASSDC class shares one between its windows, and other windows borrow a cache DC that
@@ -9,7 +10,7 @@
 //! Where we do less than Wine (faked): the visible area is a rectangle, not a region (an
 //! excluded region only empties it when it covers it), and every window DC still draws into the
 //! host window's pixels from their top-left corner (window.rs GetDC).
-// provenance-default: wine-port dlls/win32u/dce.c NtUserGetDCEx, release_dc, NtUserWindowFromDC, free_dce (LGPL-2.1-or-later)
+// provenance-default: wine-port dlls/win32u/dce.c NtUserGetDCEx, release_dc, NtUserWindowFromDC, free_dce, NtUserScrollWindowEx (LGPL-2.1-or-later)
 
 use std::sync::Mutex;
 
