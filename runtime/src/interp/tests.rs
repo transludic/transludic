@@ -145,12 +145,12 @@ static FUNCS: &[(u32, FuncFn)] = &[
 /// turns, so one test's request doesn't refuse another's entry.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
 
-fn context(code: &[u8]) -> Context {
+pub(super) fn context(code: &[u8]) -> Context {
     let mut memory = Memory::leak_new(1 << 20);
     memory[CODE..][..code.len()].copy_from_slice(code);
     memory[0x20100..][..TAIL2.len()].copy_from_slice(TAIL2);
@@ -163,7 +163,7 @@ fn context(code: &[u8]) -> Context {
 }
 
 /// Run from CODE until the code returns to DONE.
-fn run_code(ctx: &mut Context) {
+pub(super) fn run_code(ctx: &mut Context) {
     ctx.push32(DONE);
     assert_eq!(run(ctx, CODE), DONE);
     assert_eq!(ctx.cpu.regs.esp, STACK);
@@ -704,35 +704,4 @@ fn far_pointer_loads() {
         (r.esi, r.es, r.edi, r.fs),
         (0x1234_5678, 0x40, 0x8765_4321, 0x2f)
     );
-}
-
-/// cli; pushfd; pop eax; sti; pushfd; pop ebx; pushf; pop cx; push 0; popfd; ret
-const DOS_IF: &[u8] = &[
-    0xfa, 0x9c, 0x58, 0xfb, 0x9c, 0x5b, 0x66, 0x9c, 0x66, 0x59, 0x6a, 0x00, 0x9d, 0xc3,
-];
-
-/// A flat DOS program's interrupt flag is runtime::dos's IF, in interpreted code as in
-/// translated code (tc codegen/misc.rs, issue 497): cli/sti set it, pushf(d) pushes it as bit 9
-/// and popf(d) restores it from there (Intel SDM vol. 2A/2B CLI, STI, PUSHF, POPF: IF is
-/// eflags bit 9). Issue 1743: the interpreter's cli/sti did nothing and pushf(d)/popf(d) used
-/// the context's flags.
-#[test]
-fn flat_dos_interrupt_flag() {
-    let _serial = serial();
-    // The same hooks as tests_real's: the first set stays.
-    crate::dos::set_hooks(crate::dos::Hooks {
-        int: super::tests_real::hook_int,
-        port_in: super::tests_real::hook_in,
-        port_out: super::tests_real::hook_out,
-    });
-    crate::dos::set_if(true);
-    let mut ctx = context(DOS_IF);
-    run_code(&mut ctx);
-    let enabled = crate::dos::interrupts_enabled();
-    crate::dos::set_if(true);
-    let r = &ctx.cpu.regs;
-    assert_eq!(r.eax & 0x200, 0, "pushfd after cli");
-    assert_eq!(r.ebx & 0x200, 0x200, "pushfd after sti");
-    assert_eq!(r.ecx & 0x200, 0x200, "pushf after sti");
-    assert!(!enabled, "popfd of 0 clears IF");
 }

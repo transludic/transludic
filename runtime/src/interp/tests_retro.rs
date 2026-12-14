@@ -46,11 +46,13 @@ fn word_push_pop_flat() {
     assert_eq!(c.cpu.regs.ebx & 0xffff, 0xabcd);
     step(&mut c, &decode(&[0x66, 0x9c])); // pushfw
     assert_eq!(c.cpu.regs.esp, 0x9ffe);
-    // (IF, bit 9, is runtime::dos's once another test installed its hooks: issue 1743.)
-    assert_eq!(
-        c.memory.read::<u16>(0x9ffe) & !0x200,
-        c.cpu.flags.bits() as u16 & !0x200
-    );
+    // IF (bit 9) is runtime::dos's once a test installed its hooks, else the context's (issue
+    // 1743); every other bit is the context's.
+    let mut expected = c.cpu.flags.bits() as u16;
+    if crate::dos::installed() {
+        expected = (expected & !0x200) | crate::dos::if_bit() as u16;
+    }
+    assert_eq!(c.memory.read::<u16>(0x9ffe), expected);
 }
 
 #[test]
