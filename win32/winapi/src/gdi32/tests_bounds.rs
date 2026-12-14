@@ -40,13 +40,28 @@ fn get(ctx: &mut Context, hdc: HDC) -> (u32, (i32, i32, i32, i32)) {
     (ret, rect(ctx))
 }
 
+/// A context whose kernel32 heap can hold a bitmap's pixels (as tests_clip_region's setup).
+fn setup() -> Context {
+    let mut ctx = crate::test_util::context_of(4 << 20);
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x38_0000, 0x4_0000);
+    crate::kernel32::mappings().set_limit(4 << 20);
+    ctx.memory.null_page = false;
+    ctx
+}
+
 #[test]
 fn bounds_rect_set_and_get() {
-    let mut ctx = crate::test_util::context();
-    let ctx = &mut ctx;
+    crate::test_util::in_own_process(concat!(module_path!(), "::bounds_rect_set_and_get"), || {
+        bounds_rect_body(&mut setup())
+    });
+}
+
+fn bounds_rect_body(ctx: &mut Context) {
     let hdc = CreateCompatibleDC(ctx, HDC::null());
     let bmp = CreateCompatibleBitmap(ctx, hdc, 200, 200);
-    SelectObject(ctx, hdc, bmp);
+    assert!(!bmp.is_null(), "CreateCompatibleBitmap");
+    assert!(!SelectObject(ctx, hdc, bmp).is_null(), "SelectObject");
     assert_eq!(GetBoundsRect(ctx, hdc, Ptr::new(0), 0), 0);
     assert_eq!(GetBoundsRect(ctx, hdc, Ptr::new(0), !0), 0);
     let r = set(ctx, 10, 20, 40, 50);
