@@ -174,6 +174,7 @@ fn name_text(ctx: &Context, p: u32, wide: bool) -> String {
 const SYSTEM_CLASSES: &[&str] = &[
     "button",
     "combobox",
+    "combolbox",
     "edit",
     "listbox",
     "mdiclient",
@@ -195,7 +196,6 @@ const SYSTEM_CLASSES: &[&str] = &[
 /// user32's own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls. Their
 /// controls' messages do nothing, so registering one is logged (faked!).
 const STAND_IN_CLASSES: &[&str] = &[
-    "combolbox",
     "message",
     "ime",
     "msctls_statusbar32",
@@ -228,7 +228,7 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     if stand_in {
         crate::faked::faked!(
             "user32",
-            "a builtin class user32 doesn't model (ComboLBox, Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
+            "a builtin class user32 doesn't model (Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
         );
         log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
     }

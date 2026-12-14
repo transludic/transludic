@@ -409,6 +409,17 @@ fn char_msg(ctx: &mut Context, hwnd: u32, c: u16) {
 }
 
 fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) {
+    // A combo's edit passes F4, the arrows and the page keys to its combo (Wine:
+    // EDIT_WM_KeyDown's EDIT_CheckCombo).
+    if with(hwnd, |e| {
+        e.style & super::combo::ES_COMBO != 0 && !e.multi()
+    })
+    .unwrap_or(false)
+        && matches!(vk, 0x73 | 0x26 | 0x28 | 0x21 | 0x22)
+        && super::combo::edit_key(ctx, hwnd, 0x100, vk)
+    {
+        return;
+    }
     let shift = super::GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0;
     let readonly = with(hwnd, |e| e.style & ES_READONLY != 0).unwrap_or(true);
     if vk == 0x2e {
@@ -578,10 +589,11 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             // WM_SETTEXT (Wine: EDIT_WM_SetText: no limit, the caret at 0, EN_UPDATE and
             // EN_CHANGE for a single-line control only)
             let text = controls::read_text(ctx, l, wide).unwrap_or_default();
+            // (Nor for a combo's edit: Wine's es->hwndListBox.)
             let multi = with(hwnd, |e| {
                 e.sel_start = 0;
                 e.sel_end = e.len();
-                e.multi()
+                e.multi() || e.style & super::combo::ES_COMBO != 0
             })
             .unwrap_or(false);
             replace_sel(ctx, hwnd, &text, false, false, false);
@@ -917,6 +929,15 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         0x08 => {
             with(hwnd, |e| e.in_focus = false);
             notify(ctx, hwnd, EN_KILLFOCUS);
+            0
+        }
+        0x104
+            if (w == 0x26 || w == 0x28)
+                && l & 0x2000_0000 != 0
+                && with(hwnd, |e| e.style & super::combo::ES_COMBO != 0).unwrap_or(false)
+                && super::combo::edit_key(ctx, hwnd, 0x104, w) =>
+        {
+            // WM_SYSKEYDOWN: Alt+Up/Down in a combo's edit (Wine: EDIT_WindowProc).
             0
         }
         0x87 => {

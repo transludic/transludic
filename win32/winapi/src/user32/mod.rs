@@ -10,6 +10,7 @@ mod caret;
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod combo;
 mod controls;
 mod cursor_clip;
 mod cursor_file;
@@ -29,6 +30,8 @@ pub(crate) mod fullscreen;
 #[cfg(test)]
 mod host_focus_tests;
 mod mfc;
+#[cfg(test)]
+mod tests_combo;
 #[cfg(test)]
 mod tests_edit;
 #[cfg(test)]
@@ -193,7 +196,11 @@ use std::{
 
 pub use broadcast::*;
 pub use caret::*;
-pub use controls::{EDIT_PROC, LISTBOX_PROC, edit_proc_stdcall, listbox_proc_stdcall};
+pub use combo::*;
+pub use controls::{
+    COMBO_PROC, EDIT_PROC, LISTBOX_PROC, combo_proc_stdcall, edit_proc_stdcall,
+    listbox_proc_stdcall,
+};
 pub use cursor_clip::*;
 pub use cursor_file::*;
 pub use dde::*;

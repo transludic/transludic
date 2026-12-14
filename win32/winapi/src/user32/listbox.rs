@@ -8,7 +8,8 @@
 //! as a unit. Copyright the Wine project authors; LGPL-2.1-or-later.
 // provenance-file: wine-port dlls/user32/listbox.c LISTBOX_Create LISTBOX_SetSelection LISTBOX_SelectItemRange LISTBOX_MoveCaret LISTBOX_HandleLButtonDown LISTBOX_HandleKeyDown LISTBOX_WindowProc (LGPL-2.1-or-later)
 
-use super::controls::{self, client, notify, send_struct};
+use super::combo;
+use super::controls::{self, client, send_struct};
 use crate::user32::HWND;
 use runtime::Context;
 use std::collections::HashMap;
@@ -81,6 +82,9 @@ struct Lb {
     tabs: Vec<i32>,
     /// LB_INITSTORAGE's reserved item count (Wine: items_size, LB_ARRAY_GRANULARITY steps).
     reserved: i32,
+    /// The combo this list is the part of (Wine: lphc), 0 for a plain list: the list's
+    /// owner, whose drop-down its keys and clicks drive.
+    combo: u32,
 }
 
 thread_local! {
@@ -388,7 +392,7 @@ impl Lb {
                 }
             } else {
                 // Wine: LISTBOX_FindStringPos's WM_COMPAREITEM to the owner.
-                let (_, parent, id) = controls::window_info(hwnd);
+                let (parent, id) = owner_id(hwnd);
                 let (r, _) = send_struct(
                     ctx,
                     parent,
@@ -594,8 +598,21 @@ fn create(ctx: &mut Context, hwnd: u32) {
         locale: 0x409,
         ..Default::default()
     };
+    // A ComboLBox made by a combo (Wine: LISTBOX_Create with lphc): owned by the combo, the
+    // caret off until it drops down, a drop-down's fixed owner-draw height the combo's.
+    if style & combo::LBS_COMBOBOX != 0 && combo::is_combo(parent) {
+        lb.combo = parent;
+        lb.caret_on = false;
+    }
     lb.item_height = controls::font_height(ctx, hwnd, 0).max(1);
-    if style & LBS_OWNERDRAWFIXED != 0 && parent != 0 {
+    let combo_fixed = if style & LBS_OWNERDRAWFIXED != 0 && lb.combo != 0 {
+        combo::fixed_height(lb.combo)
+    } else {
+        None
+    };
+    if let Some(h) = combo_fixed {
+        lb.item_height = h.max(1);
+    } else if style & LBS_OWNERDRAWFIXED != 0 && parent != 0 {
         // Wine: LISTBOX_Create's WM_MEASUREITEM for a fixed owner-draw list.
         let (_, mis) = send_struct(
             ctx,
@@ -668,7 +685,7 @@ fn insert(ctx: &mut Context, hwnd: u32, at: Option<i32>, l: u32, wide: bool) -> 
         return LB_ERR;
     };
     if variable {
-        let (_, parent, id) = controls::window_info(hwnd);
+        let (parent, id) = owner_id(hwnd);
         if parent != 0 {
             // MEASUREITEMSTRUCT; itemData is the string (UTF-16, on the stack) when the list
             // has strings.
@@ -734,7 +751,7 @@ fn delete_item(ctx: &mut Context, hwnd: u32, i: i32) {
     }) else {
         return;
     };
-    let (_, parent, id) = controls::window_info(hwnd);
+    let (parent, id) = owner_id(hwnd);
     if send && parent != 0 {
         send_struct(
             ctx,
@@ -802,6 +819,23 @@ fn invalidate(ctx: &mut Context, hwnd: u32) {
     }
 }
 
+/// The list's owner and id: its combo for a combo's list (Wine: descr->owner), else its
+/// parent.
+fn owner_id(hwnd: u32) -> (u32, u32) {
+    let (_, parent, id) = controls::window_info(hwnd);
+    let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+    (if combo != 0 { combo } else { parent }, id)
+}
+
+/// WM_COMMAND(MAKEWPARAM(id, code), list) to the owner (Wine: SEND_NOTIFICATION).
+fn notify(ctx: &mut Context, hwnd: u32, code: u32) {
+    let (owner, id) = owner_id(hwnd);
+    if owner != 0 {
+        const WM_COMMAND: u32 = 0x111;
+        super::wnd::send_message(ctx, owner, WM_COMMAND, (id & 0xffff) | (code << 16), hwnd);
+    }
+}
+
 fn notify_if(ctx: &mut Context, hwnd: u32, code: u32) {
     if with(hwnd, |lb| {
         lb.style & LBS_NOTIFY != 0 && !lb.items.is_empty()
@@ -847,7 +881,7 @@ fn paint(ctx: &mut Context, hwnd: u32) {
         (lb.redraw, lb.ownerdraw(), lb.font, items, w, ht)
     });
     if let Some((true, ownerdraw, font, items, w, ht)) = state {
-        let (_, parent, id) = controls::window_info(hwnd);
+        let (parent, id) = owner_id(hwnd);
         let brush = if parent != 0 {
             super::wnd::send_message(ctx, parent, WM_CTLCOLORLISTBOX, dc.to_raw(), hwnd)
         } else {
@@ -938,7 +972,7 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) -> u32 {
     };
     let mut caret = -1;
     if style & LBS_WANTKEYBOARDINPUT != 0 {
-        let (_, parent, _) = controls::window_info(hwnd);
+        let (parent, _) = owner_id(hwnd);
         if parent != 0 {
             let r = super::wnd::send_message(
                 ctx,
@@ -1001,6 +1035,11 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) -> u32 {
             lb.set_selection(caret, true);
         }
     });
+    // (A combo's shown list keeps showing while the arrows move its selection.)
+    let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+    if combo != 0 && style & LBS_NOTIFY != 0 && super::IsWindowVisible(ctx, HWND::from_raw(hwnd)) {
+        combo::set_norollup(combo);
+    }
     notify_if(ctx, hwnd, LBN_SELCHANGE);
     invalidate(ctx, hwnd);
     0
@@ -1014,7 +1053,14 @@ fn button_down(ctx: &mut Context, hwnd: u32, keys: u32, x: i32, y: i32) {
         return;
     }
     if !in_focus {
-        super::SetFocus(ctx, HWND::from_raw(hwnd));
+        // A combo's list gives the focus to the combo's edit, else the combo.
+        let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+        let target = match combo::list_view(combo) {
+            Some((_, _, _, edit, _)) if edit != 0 => edit,
+            Some(_) => combo,
+            None => hwnd,
+        };
+        super::SetFocus(ctx, HWND::from_raw(target));
     }
     let index = with(hwnd, |lb| lb.item_at(hwnd, x, y)).unwrap_or(-1);
     if index == -1 {
@@ -1053,6 +1099,63 @@ fn button_down(ctx: &mut Context, hwnd: u32, keys: u32, x: i32, y: i32) {
     invalidate(ctx, hwnd);
 }
 
+/// A combo's list's WM_KEYDOWN: F4 (Up/Down with the extended UI) drops the combo down or
+/// rolls it up. Wine: LISTBOX_WindowProc's WM_KEYDOWN.
+fn combo_key(ctx: &mut Context, hwnd: u32, vk: u32) -> bool {
+    let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+    let Some((drop, eui, dropped, _, _)) = combo::list_view(combo) else {
+        return false;
+    };
+    if drop && ((!eui && vk == 0x73) || (eui && !dropped && (vk == 0x26 || vk == 0x28))) {
+        combo::flip(ctx, combo, false, false);
+        return true;
+    }
+    false
+}
+
+/// The selection back to the one the list dropped down with. Wine: LISTBOX_SetCaretIndex and
+/// LISTBOX_SetSelection with lphc->droppedIndex.
+fn combo_revert(hwnd: u32, combo: u32) {
+    let di = combo::list_view(combo).map_or(-1, |v| v.4);
+    with(hwnd, |lb| {
+        lb.move_caret(hwnd, di);
+        if di == -1 {
+            lb.set_selection(-1, false);
+        }
+    });
+}
+
+/// A combo's list's WM_LBUTTONDOWN/DBLCLK: inside, as a list; outside the list, the selection
+/// reverted and the list rolled up. Wine: LISTBOX_HandleLButtonDownCombo (its scroll bar
+/// hand-over aside: the list has no scroll bars here).
+fn combo_button(ctx: &mut Context, hwnd: u32, combo: u32, msg: u32, keys: u32, l: u32) {
+    let (x, y) = ((l & 0xffff) as i16 as i32, (l >> 16) as i16 as i32);
+    let (w, h) = client(hwnd);
+    if x >= 0 && x < w && y >= 0 && y < h {
+        if msg == 0x201 {
+            let sel = with(
+                hwnd,
+                |lb| if lb.items.is_empty() { -1 } else { lb.selected },
+            )
+            .unwrap_or(-1);
+            combo::set_dropped_index(combo, sel);
+            button_down(ctx, hwnd, keys, x, y);
+        } else {
+            notify_if(ctx, hwnd, LBN_DBLCLK);
+        }
+        return;
+    }
+    super::ReleaseCapture(ctx);
+    let wr = controls::window_rect(ctx, hwnd);
+    let p = controls::map_rect(ctx, hwnd, 0, [x, y, x, y]);
+    if !(p[0] >= wr[0] && p[0] < wr[2] && p[1] >= wr[1] && p[1] < wr[3]) {
+        combo_revert(hwnd, combo);
+        combo::flip(ctx, combo, false, false);
+    } else if super::IsWindowVisible(ctx, HWND::from_raw(hwnd)) {
+        super::SetCapture(ctx, HWND::from_raw(hwnd));
+    }
+}
+
 pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u32 {
     const WM_CREATE: u32 = 0x1;
     const WM_NCDESTROY: u32 = 0x82;
@@ -1067,6 +1170,10 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
     let ix = w as i32;
     match msg {
         WM_NCDESTROY => {
+            let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+            if combo != 0 {
+                combo::list_gone(combo, hwnd);
+            }
             reset(ctx, hwnd);
             LISTBOXES.with(|m| m.borrow_mut().remove(&hwnd));
             controls::def(ctx, hwnd, msg, w, l, wide)
@@ -1506,7 +1613,25 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             0
         }
         0x87 => 0x1 | 0x4, // WM_GETDLGCODE: DLGC_WANTARROWS | DLGC_WANTCHARS
-        0x100 => key_down(ctx, hwnd, w), // WM_KEYDOWN
+        0x100 => {
+            // WM_KEYDOWN
+            if combo_key(ctx, hwnd, w) {
+                return 0;
+            }
+            key_down(ctx, hwnd, w)
+        }
+        0x1a3 => {
+            // LB_CARETON
+            with(hwnd, |lb| lb.caret_on = true);
+            invalidate(ctx, hwnd);
+            LB_OKAY
+        }
+        0x1a4 => {
+            // LB_CARETOFF
+            with(hwnd, |lb| lb.caret_on = false);
+            invalidate(ctx, hwnd);
+            LB_OKAY
+        }
         0x102 => {
             // WM_CHAR: the next item starting with the character (WM_CHARTOITEM for a list
             // without strings).
@@ -1519,7 +1644,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             }) else {
                 return 0;
             };
-            let (_, parent, _) = controls::window_info(hwnd);
+            let (parent, _) = owner_id(hwnd);
             let mut target = -1;
             if (!has || want) && parent != 0 {
                 let r = super::wnd::send_message(
@@ -1553,6 +1678,11 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             }
             0
         }
+        0x201 | 0x203 if with(hwnd, |lb| lb.combo).unwrap_or(0) != 0 => {
+            let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+            combo_button(ctx, hwnd, combo, msg, w, l);
+            0
+        }
         0x201 => {
             // WM_LBUTTONDOWN
             button_down(
@@ -1566,6 +1696,16 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         }
         0x202 => {
             // WM_LBUTTONUP (Wine: LISTBOX_HandleLButtonUp: LBN_SELCHANGE once the capture ends)
+            // A combo's list released outside it (or the combo's (-1, -1) on focus loss)
+            // reverts to the selection it dropped down with.
+            let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+            if combo != 0 {
+                let (x, y) = ((l & 0xffff) as i16 as i32, (l >> 16) as i16 as i32);
+                let (cw, ch) = client(hwnd);
+                if l == u32::MAX || !(x >= 0 && x < cw && y >= 0 && y < ch) {
+                    combo_revert(hwnd, combo);
+                }
+            }
             if with(hwnd, |lb| std::mem::take(&mut lb.captured)).unwrap_or(false) {
                 if super::GetCapture(ctx).to_raw() == hwnd {
                     super::ReleaseCapture(ctx);
@@ -1580,8 +1720,23 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             0
         }
         0x200 => {
-            // WM_MOUSEMOVE: a drag with the button down moves the selection.
-            if with(hwnd, |lb| lb.captured).unwrap_or(false) {
+            // WM_MOUSEMOVE: a drag with the button down moves the selection; over a combo's
+            // dropped list, the pointer alone does (Wine: the capture simulated).
+            let (cx, cy) = ((l & 0xffff) as i16 as i32, (l >> 16) as i16 as i32);
+            let (cw, ch) = client(hwnd);
+            let combo = with(hwnd, |lb| lb.combo).unwrap_or(0);
+            let tracks = combo::list_view(combo).is_some_and(|v| v.0)
+                && cx >= 0
+                && cx < cw
+                && cy >= 0
+                && cy < ch;
+            if tracks {
+                let i = with(hwnd, |lb| lb.item_at(hwnd, cx, cy)).unwrap_or(-1);
+                if i >= 0 {
+                    with(hwnd, |lb| lb.move_caret(hwnd, i));
+                    invalidate(ctx, hwnd);
+                }
+            } else if with(hwnd, |lb| lb.captured).unwrap_or(false) {
                 let (x, y) = ((l & 0xffff) as i16 as i32, (l >> 16) as i16 as i32);
                 let i = with(hwnd, |lb| lb.item_at(hwnd, x, y)).unwrap_or(-1);
                 if i >= 0 {
