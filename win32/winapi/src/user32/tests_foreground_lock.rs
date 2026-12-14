@@ -55,3 +55,47 @@ fn set_foreground_refused_after_host_loss() {
         },
     );
 }
+
+// provenance: wine-informed server/queue.c DECL_HANDLER(set_foreground_window)
+/// A window first shown during the blur (a launcher's game window, a MessageBox) doesn't take
+/// the foreground either (Microsoft's per-process rule; Wine's once-per-window pass isn't
+/// followed); the return activates the window active at the loss.
+#[test]
+fn window_first_shown_in_background_stays_inactive() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::window_first_shown_in_background_stays_inactive"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            let w = table_window(ctx);
+            pump(ctx);
+            super::input::inject_host(host::Message::Deactivate);
+            pump(ctx);
+
+            calls.borrow_mut().clear();
+            let w2 = table_window(ctx);
+            pump(ctx);
+            assert_ne!(GetForegroundWindow(ctx).to_raw(), w2);
+            set_last_error(0xdead_beef);
+            assert!(!SetForegroundWindow(ctx, HWND::from_raw(w2)));
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+            assert!(
+                !calls
+                    .borrow()
+                    .iter()
+                    .any(|c| c[1] == WM_ACTIVATEAPP && c[2] == 1),
+                "{:x?}",
+                calls.borrow()
+            );
+
+            super::input::inject_host(host::Message::Activate);
+            pump(ctx);
+            assert_eq!(GetForegroundWindow(ctx).to_raw(), w);
+        },
+    );
+}
