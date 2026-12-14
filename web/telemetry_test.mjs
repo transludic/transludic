@@ -83,6 +83,7 @@ g.release();
 await g.flush();
 assert.equal(kinds().filter((k) => k === "unhandledrejection").length, 50, "distinct rejections: capped at MAX_CRASHES");
 assert.ok(!kinds().includes("fail"), "and they use up the same cap");
+assert.equal(g["rejections"].size, 50, "signatures past the cap aren't kept (memory stays bounded)");
 
 // Who sends the full log: a random fraction of sessions; a ?telemetry link only in a browser whose
 // visitor allowed it here before (stored). Someone else's link turns nothing on.

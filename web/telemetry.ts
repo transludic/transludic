@@ -306,6 +306,9 @@ export class Telemetry {
     if (kind === "unhandledrejection") {
       const signature = String(sample["signature"] ?? `${sample["message"]} @ ${sample["at"]}`);
       if (this.rejections.has(signature)) return;
+      // Past the cap nothing more is sent, so nothing more is kept: a loop whose text varies
+      // would otherwise grow the set without bound (iPad memory).
+      if (this.rejections.size >= MAX_CRASHES || (this.hosted && this.crashes >= MAX_CRASHES)) return;
       this.rejections.add(signature);
     }
     if (this.hosted) {
