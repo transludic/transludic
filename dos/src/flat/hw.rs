@@ -798,15 +798,28 @@ impl Retrace {
     }
 }
 
-/// A port read of `size` bits. A 16-bit one reads `port` (the low byte) and the next port (the
-/// high byte; Intel SDM vol. 1 ch. 19); after FFFFh the port number wraps to 0000h (SPEC.md
-/// §3's choice).
+/// The byte ports a `size`-bit access covers: 1, 2 or 4 (Intel SDM vol. 1 ch. 19: a word or
+/// doubleword port is 2 or 4 consecutive byte ports).
+fn port_bytes(size: usize) -> u16 {
+    match size {
+        16 => 2,
+        32 => 4,
+        _ => 1,
+    }
+}
+
+/// A port read of `size` bits. A 16- or 32-bit one reads `port` (the low byte) and the next
+/// ports (the higher bytes; Intel SDM vol. 1 ch. 19; issue 1733 for 32-bit); after FFFFh the
+/// port number wraps to 0000h (SPEC.md §3's choice).
 // provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 IN; SPEC.md §3
 pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
-    if size == 16 {
-        let lo = port_in(ctx, port, 8);
-        let hi = port_in(ctx, port.wrapping_add(1), 8);
-        return lo | hi << 8;
+    let n = port_bytes(size);
+    if n > 1 {
+        let mut v = 0;
+        for i in 0..n {
+            v |= port_in(ctx, port.wrapping_add(i), 8) << (8 * i);
+        }
+        return v;
     }
     crate::services::note_port(port, false);
     if stats::on() {
@@ -838,13 +851,13 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => st.sb.fm.read(port),
         0x224..=0x22f => st.sb.in_(port),
         0x3c4 => st.vga.seq_index,
-        0x3c5 => st.vga.seq[(st.vga.seq_index & 7) as usize],
+        0x3c5 => st.vga.seq_in(),
         0x3c6..=0x3c9 => st.vga.dac_in(port),
         0x3cc => 0x63, // misc output: color
         0x3ce => st.vga.gc_index,
-        0x3cf => st.vga.gc[(st.vga.gc_index as usize).min(8)],
+        0x3cf => st.vga.gc_in(),
         0x3d4 => st.vga.crtc_index,
-        0x3d5 => st.vga.crtc[(st.vga.crtc_index & 0x1f) as usize],
+        0x3d5 => st.vga.crtc_in(),
         0x3da | 0x3ba => {
             st.vga.attr_flip = false;
             drop(st);
@@ -882,14 +895,16 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
     v as u32
 }
 
-/// A port write of `size` bits. A 16-bit one writes the low byte to `port` and the high byte
-/// to the next port (Intel SDM vol. 1 ch. 19); after FFFFh the port number wraps to 0000h
-/// (SPEC.md §3's choice).
+/// A port write of `size` bits. A 16- or 32-bit one writes the low byte to `port` and the
+/// higher bytes to the next ports (Intel SDM vol. 1 ch. 19; issue 1733 for 32-bit); after
+/// FFFFh the port number wraps to 0000h (SPEC.md §3's choice).
 // provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 OUT; SPEC.md §3
 pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
-    if size == 16 {
-        port_out(ctx, port, 8, value & 0xff);
-        port_out(ctx, port.wrapping_add(1), 8, (value >> 8) & 0xff);
+    let n = port_bytes(size);
+    if n > 1 {
+        for i in 0..n {
+            port_out(ctx, port.wrapping_add(i), 8, (value >> (8 * i)) & 0xff);
+        }
         return;
     }
     let v = value as u8;
@@ -993,6 +1008,41 @@ fn ascii(scan: u8, shift: bool) -> u8 {
     t.get(scan as usize).copied().unwrap_or(0)
 }
 
+/// A key press's BIOS keystroke (scan code, ASCII) under the shift state `flags` (0040:0017h:
+/// bits 0-1 Shift, 2 Ctrl, 3 Alt), as the BIOS's int 09h stores it (RBIL INT 16/AH=00h's
+/// keystroke table; issue 1731): Alt gives ASCII 00h (digits and -= move to scans 78h-83h, F1-F10
+/// to 68h-71h); Ctrl gives the control code (Ctrl+C 03h, Ctrl+[ 1Bh, Ctrl+Enter 0Ah, Ctrl+2 00h,
+/// F1-F10 to 5Eh-67h); Shift+F1-F10 is 54h-5Dh. None for a combination the BIOS ignores.
+fn bios_key(scan: u8, flags: u8) -> Option<(u8, u8)> {
+    let fkey = (0x3b..=0x44).contains(&scan);
+    if flags & 8 != 0 {
+        return Some(match scan {
+            0x02..=0x0d => (scan + 0x76, 0),
+            _ if fkey => (scan + 0x2d, 0),
+            _ => (scan, 0),
+        });
+    }
+    if flags & 4 != 0 {
+        if fkey {
+            return Some((scan + 0x23, 0));
+        }
+        let a = ascii(scan, false);
+        return match a {
+            b'a'..=b'z' | b'[' | b'\\' | b']' => Some((scan, a & 0x1f)),
+            b'\r' => Some((scan, 0x0a)),
+            0x08 => Some((scan, 0x7f)),
+            b'-' => Some((scan, 0x1f)),
+            b'6' => Some((scan, 0x1e)),
+            b'2' => Some((scan, 0)),
+            _ => None,
+        };
+    }
+    if flags & 3 != 0 && fkey {
+        return Some((scan + 0x19, 0));
+    }
+    Some((scan, ascii(scan, flags & 3 != 0)))
+}
+
 /// A key pressed or released: its scancode (E0-prefixed for an extended key) for IRQ1; the
 /// shift state at 0040:0017h; and, for a press, a keystroke in the BIOS buffer. The shift,
 /// Ctrl, Alt and lock keys change the shift state only: the BIOS's int 09h puts no keystroke
@@ -1026,9 +1076,12 @@ pub(super) fn key_event(
     // alone), so it needs the host's modifier state (issue 1198).
     // Left/right Shift, Ctrl, Alt, Caps Lock, Num Lock, Scroll Lock.
     let modifier = matches!(scancode, 0x2a | 0x36 | 0x1d | 0x38 | 0x3a | 0x45 | 0x46);
-    if !up && !modifier && st.bios_keys.len() < 16 {
-        let a = ascii(scancode, flags & 3 != 0);
-        st.bios_keys.push_back((scancode, a));
+    if !up
+        && !modifier
+        && st.bios_keys.len() < 16
+        && let Some(k) = bios_key(scancode, flags)
+    {
+        st.bios_keys.push_back(k);
     }
 }
 
@@ -1229,6 +1282,23 @@ mod tests {
         assert!(hw.kbd_queue.is_empty());
         // Reading again repeats the last byte, as the hardware does.
         assert_eq!(hw.read_60(), 0x1c);
+    }
+
+    /// Ctrl and Alt change the BIOS keystroke (issue 1731; RBIL INT 16/AH=00h table).
+    #[test]
+    fn bios_keystroke_ctrl_alt() {
+        assert_eq!(bios_key(0x2e, 0), Some((0x2e, b'c')));
+        assert_eq!(bios_key(0x2e, 1), Some((0x2e, b'C')));
+        assert_eq!(bios_key(0x2e, 4), Some((0x2e, 0x03)), "Ctrl+C");
+        assert_eq!(bios_key(0x2d, 8), Some((0x2d, 0x00)), "Alt+X");
+        assert_eq!(bios_key(0x02, 8), Some((0x78, 0x00)), "Alt+1");
+        assert_eq!(bios_key(0x3b, 8), Some((0x68, 0x00)), "Alt+F1");
+        assert_eq!(bios_key(0x3b, 4), Some((0x5e, 0x00)), "Ctrl+F1");
+        assert_eq!(bios_key(0x3b, 2), Some((0x54, 0x00)), "Shift+F1");
+        assert_eq!(bios_key(0x1c, 4), Some((0x1c, 0x0a)), "Ctrl+Enter");
+        assert_eq!(bios_key(0x1a, 4), Some((0x1a, 0x1b)), "Ctrl+[");
+        assert_eq!(bios_key(0x03, 4), Some((0x03, 0x00)), "Ctrl+2");
+        assert_eq!(bios_key(0x04, 4), None, "Ctrl+3: ignored");
     }
 
     #[test]
