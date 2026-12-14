@@ -483,11 +483,13 @@ impl Blocks {
     /// A reset: the blocks queued (to report done), and the `left` stream bytes still to play
     /// counted ahead of anything written next.
     fn reset(&mut self, left: u32) -> Vec<u32> {
-        let taken = std::mem::take(&mut self.queued)
-            .into_iter()
-            .filter(|b| b.0 != 0)
-            .map(|b| b.0)
-            .collect();
+        // A header queued twice (a loop's first and last pass, wave_loop) is reported once.
+        let mut taken: Vec<u32> = Vec::new();
+        for (addr, _, _) in std::mem::take(&mut self.queued) {
+            if addr != 0 && !taken.contains(&addr) {
+                taken.push(addr);
+            }
+        }
         self.played = 0;
         self.pending = left;
         if left != 0 {

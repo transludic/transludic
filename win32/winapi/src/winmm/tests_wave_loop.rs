@@ -6,7 +6,7 @@
 //! loop_counter = dwLoops each time the BEGINLOOP header is replayed, so a Wine loop of
 //! dwLoops >= 2 never ends; its WINMM_Reset (every queued header done) agrees with the docs. dwLoops 0 (Wine's DWORD wraps) loops until a reset.
 
-use super::wave_loop::{Looper, Out, WHDR_BEGINLOOP, WHDR_ENDLOOP};
+use super::wave_loop::{BODY_CAP, Looper, Out, WHDR_BEGINLOOP, WHDR_ENDLOOP};
 
 fn out(addr: u32, s: u8) -> Out {
     Out {
@@ -177,6 +177,55 @@ fn break_loop_export_is_a_faked_no_op() {
             assert_eq!(waveOutBreakLoop(ctx, 1), 0);
             assert!(faked("waveOutBreakLoop"), "the no-op is logged");
             assert_eq!(waveOutBreakLoop(ctx, 2), 5);
+        },
+    );
+}
+
+/// A dwLoops 2 block queued for both passes (first and last carry its header) before a
+/// waveOutReset: the reset reports it once, not twice (one WHDR_DONE and WOM_DONE).
+#[test]
+fn a_reset_reports_a_header_queued_twice_once() {
+    let mut l = Looper::default();
+    let mut b = super::Blocks::default();
+    let both = WHDR_BEGINLOOP | WHDR_ENDLOOP;
+    let o = l.written(0xa, both, 2, 2, vec![1, 1]);
+    b.push(o.addr, o.len, o.samples.len() as u32);
+    for o in l.replay().expect("the last pass") {
+        b.push(o.addr, o.len, o.samples.len() as u32);
+    }
+    let mut taken = b.reset(0);
+    for addr in l.reset() {
+        if !taken.contains(&addr) {
+            taken.push(addr);
+        }
+    }
+    assert_eq!(taken, [0xa]);
+}
+
+/// A loop body past BODY_CAP with no ENDLOOP yet isn't kept (with no loop handling nothing is):
+/// the loop is dropped, logged faked!, and it and what follows play through once.
+#[test]
+fn a_body_past_the_cap_is_dropped_and_plays_through() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::a_body_past_the_cap_is_dropped_and_plays_through"
+        ),
+        || {
+            let mut l = Looper::default();
+            let half = vec![1u8; BODY_CAP / 2];
+            l.written(0xa, WHDR_BEGINLOOP, 3, 2, half.clone());
+            l.written(0xb, 0, 0, 2, half.clone());
+            assert!(!faked("over 4 MB"));
+            let o = l.written(0xc, 0, 0, 2, vec![2, 2]);
+            assert_eq!(o, out(0xc, 2));
+            assert!(faked("over 4 MB"), "the dropped loop is logged");
+            // Nothing is held: every header is done as it plays, nothing replays.
+            assert!(l.played(0xa) && l.played(0xb) && l.played(0xc));
+            assert_eq!(l.written(0xd, WHDR_ENDLOOP, 0, 2, vec![3, 3]), out(0xd, 3));
+            assert!(l.played(0xd));
+            assert!(l.replay().is_none());
+            assert_eq!(l.reset(), Vec::<u32>::new());
         },
     );
 }

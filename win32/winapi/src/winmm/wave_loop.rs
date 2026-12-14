@@ -24,6 +24,11 @@
 pub(super) const WHDR_BEGINLOOP: u32 = 0x4;
 pub(super) const WHDR_ENDLOOP: u32 = 0x8;
 
+/// The most stream bytes a loop body is kept for before its ENDLOOP comes; past it the loop is
+/// dropped and plays through as with no loop handling (faked!). (With no loop handling nothing
+/// is kept.)
+pub(super) const BODY_CAP: usize = 4 << 20;
+
 /// One block to hand to the stream: its header (0: a pass that isn't the last, nothing to
 /// report), program bytes, and stream samples.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +52,8 @@ struct Loop {
     ended: bool,
     /// Passes still to play after the one being written.
     left: u32,
+    /// The stream bytes of `body`.
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -80,6 +87,7 @@ impl Looper {
                 body: Vec::new(),
                 ended: false,
                 left: loops.wrapping_sub(1),
+                bytes: 0,
             });
         }
         let Some(lp) = self.active.as_mut() else {
@@ -90,6 +98,17 @@ impl Looper {
             // The only pass: the headers go with it.
             Out { addr, len, samples }
         } else {
+            lp.bytes = lp.bytes.saturating_add(samples.len());
+            if !lp.ended && flags & WHDR_ENDLOOP == 0 && lp.bytes > BODY_CAP {
+                crate::faked::faked!(
+                    "winmm",
+                    "waveOutWrite: a WHDR_BEGINLOOP loop body over 4 MB with no WHDR_ENDLOOP yet \
+                     isn't kept; the loop is dropped and plays through once"
+                );
+                // Its headers are queued with their blocks, done as they play (`played`).
+                self.active = None;
+                return Out { addr, len, samples };
+            }
             lp.body.push(Body {
                 addr,
                 reported: false,
