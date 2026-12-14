@@ -750,6 +750,8 @@ mod tests_divide;
 #[cfg(test)]
 mod tests_divide_sizes;
 #[cfg(test)]
+mod tests_exit_flags;
+#[cfg(test)]
 mod tests_real;
 #[cfg(test)]
 mod tests_retro;
