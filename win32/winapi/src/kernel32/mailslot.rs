@@ -184,6 +184,11 @@ pub(crate) fn open_client(name: &str) -> Option<HANDLE> {
     })))
 }
 
+/// The host time a read waiting `timeout` ms from `now` gives up at (None: no limit).
+pub(crate) fn read_deadline(now: u32, timeout: u32) -> Option<u32> {
+    (timeout != MAILSLOT_WAIT_FOREVER).then(|| now.wrapping_add(timeout))
+}
+
 /// ReadFile on a mailslot handle: Some(result) when `h` is one. The oldest message whole,
 /// waiting up to the read timeout while there's none (then ERROR_SEM_TIMEOUT); a message larger
 /// than the buffer stays queued (ERROR_INSUFFICIENT_BUFFER); a client can't read
@@ -203,8 +208,7 @@ pub(crate) fn mailslot_read(
         return Some(false);
     }
     let timeout = guard(&slot).timeout;
-    let deadline =
-        (timeout != MAILSLOT_WAIT_FOREVER).then(|| host::host().time().wrapping_add(timeout));
+    let deadline = read_deadline(host::host().time(), timeout);
     let got = crate::gil::wait_until(
         deadline,
         || {

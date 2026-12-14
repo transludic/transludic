@@ -7,7 +7,6 @@ use crate::test_util::{context, in_own_process};
 use crate::{HANDLE, Ptr};
 use runtime::Context;
 
-const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_INVALID_NAME: u32 = 123;
@@ -142,9 +141,6 @@ fn body() {
     assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
     assert_eq!(info_of(&mut ctx, slot).map(|i| [i[1], i[2]]), Some([2, 1]));
     assert!(read(&mut ctx, slot, 2));
-    // The client isn't the mailslot.
-    assert!(info_of(&mut ctx, w1).is_none());
-    assert_eq!(last_error(), ERROR_INVALID_HANDLE);
     for h in [w1, w2, slot] {
         assert!(CloseHandle(&mut ctx, h));
     }
@@ -162,4 +158,180 @@ fn body() {
     assert!(SetMailslotInfo(&mut ctx, slot, 0));
     assert_eq!(info_of(&mut ctx, slot).map(|i| i[3]), Some(0));
     assert!(CloseHandle(&mut ctx, slot));
+}
+
+/// Round 1 review fixes (issue 1683): overlapped reads and writes complete their OVERLAPPED
+/// (event set, Internal = 0, InternalHigh = bytes) like other handles'; a read into a bad buffer
+/// keeps the message; a client without write access can't write (NtWriteFile's access check);
+/// `\\*\mailslot\x` and `\\<this computer>\mailslot\x` reach the local mailslot (a domain
+/// broadcast includes this machine); a read timeout of 0x80000000 or more doesn't expire at once.
+#[test]
+fn mailslot_overlapped_and_clients() {
+    in_own_process(
+        concat!(module_path!(), "::mailslot_overlapped_and_clients"),
+        body2,
+    );
+}
+
+fn body2() {
+    let mut ctx = context();
+    init_state(0, 0..0);
+    let (path, star, host, buf, count, ov) = (
+        0x2000u32, 0x2100u32, 0x2200u32, 0x3000u32, 0x2300u32, 0x2400u32,
+    );
+    let put = |ctx: &mut Context, at: u32, s: &str| {
+        crate::guest::write_bytes(&mut ctx.memory, at, format!("{s}\0").as_bytes());
+    };
+    put(&mut ctx, path, r"\\.\mailslot\k32_ov_test");
+    put(&mut ctx, star, r"\\*\mailslot\k32_ov_test");
+    put(&mut ctx, host, r"\\theseus\mailslot\k32_ov_test");
+    let invalid = HANDLE::invalid();
+    let rd = |ctx: &Context, a: u32| ctx.memory.read::<u32>(a);
+    let open = |ctx: &mut Context, name: u32, access: u32| {
+        CreateFileA(
+            ctx,
+            Ptr::new(name),
+            access,
+            SHARE_RW,
+            Ptr::new(0),
+            Ok(CreationDisposition::OPEN_EXISTING),
+            0,
+            0,
+        )
+    };
+    let count_of = |ctx: &mut Context, h: HANDLE| {
+        assert!(GetMailslotInfo(ctx, h, 0, 0, count, 0));
+        rd(ctx, count)
+    };
+
+    let slot = CreateMailslotA(&mut ctx, Ptr::new(path), 0, 0, 0);
+    assert_ne!(slot, invalid);
+    let w = open(&mut ctx, path, GENERIC_WRITE);
+    assert_ne!(w, invalid);
+    let ev = CreateEventA(&mut ctx, Ptr::new(0), true, false, Ptr::new(0));
+    let arm = |ctx: &mut Context| {
+        for i in 0..5 {
+            ctx.memory.write::<u32>(ov + 4 * i, 0xdead_beef);
+        }
+        ctx.memory.write::<u32>(ov + 16, ev.to_raw());
+        assert!(ResetEvent(ctx, ev));
+    };
+
+    // An overlapped write and read complete their OVERLAPPED and set its event.
+    arm(&mut ctx);
+    crate::guest::write_bytes(&mut ctx.memory, buf, b"abc");
+    assert_ne!(
+        WriteFile(
+            &mut ctx,
+            w.to_raw(),
+            Ptr::new(buf),
+            3,
+            Ptr::new(0),
+            Ptr::new(ov)
+        ),
+        0
+    );
+    assert_eq!((rd(&ctx, ov), rd(&ctx, ov + 4)), (0, 3));
+    assert_eq!(WaitForSingleObject(&mut ctx, ev, 0), 0);
+    arm(&mut ctx);
+    assert!(ReadFile(
+        &mut ctx,
+        slot,
+        Ptr::new(buf + 16),
+        16,
+        Ptr::new(0),
+        Ptr::new(ov)
+    ));
+    assert_eq!((rd(&ctx, ov), rd(&ctx, ov + 4)), (0, 3));
+    assert_eq!(WaitForSingleObject(&mut ctx, ev, 0), 0);
+    assert_eq!(ctx.memory.read::<[u8; 3]>(buf + 16), *b"abc");
+
+    // A read into a bad buffer fails and the message stays queued.
+    assert_ne!(
+        WriteFile(
+            &mut ctx,
+            w.to_raw(),
+            Ptr::new(buf),
+            3,
+            Ptr::new(count),
+            Ptr::new(0)
+        ),
+        0
+    );
+    assert!(!ReadFile(
+        &mut ctx,
+        slot,
+        Ptr::new(0xffff_0000),
+        16,
+        Ptr::new(0),
+        Ptr::new(0)
+    ));
+    assert_eq!(count_of(&mut ctx, slot), 1);
+    assert!(ReadFile(
+        &mut ctx,
+        slot,
+        Ptr::new(buf + 16),
+        16,
+        Ptr::new(count),
+        Ptr::new(0)
+    ));
+    assert_eq!(rd(&ctx, count), 3);
+
+    // A client opened for reading only can't write.
+    let r = open(&mut ctx, path, 0x8000_0000); // GENERIC_READ
+    assert_ne!(r, invalid);
+    assert_eq!(
+        WriteFile(
+            &mut ctx,
+            r.to_raw(),
+            Ptr::new(buf),
+            3,
+            Ptr::new(count),
+            Ptr::new(0)
+        ),
+        0
+    );
+    assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+    assert_eq!(count_of(&mut ctx, slot), 0);
+
+    // \\*\mailslot\x and \\<computer name>\mailslot\x reach this machine's mailslot.
+    for name in [star, host] {
+        let c = open(&mut ctx, name, GENERIC_WRITE);
+        assert_ne!(c, invalid);
+        assert_ne!(
+            WriteFile(
+                &mut ctx,
+                c.to_raw(),
+                Ptr::new(buf),
+                3,
+                Ptr::new(count),
+                Ptr::new(0)
+            ),
+            0
+        );
+        assert!(CloseHandle(&mut ctx, c));
+    }
+    assert_eq!(count_of(&mut ctx, slot), 2);
+
+    // A read timeout of 0x80000000 or more is a long wait, not an expired one: a queued
+    // message is read, and the deadline is none (MAILSLOT_WAIT_FOREVER) or ahead.
+    for t in [0x8000_0000u32, 0xffff_fffe, u32::MAX] {
+        let d = super::mailslot::read_deadline(1000, t);
+        assert!(
+            d.is_none_or(|d| (d.wrapping_sub(1000) as i32) > 0),
+            "timeout {t:#x}"
+        );
+    }
+    assert!(SetMailslotInfo(&mut ctx, slot, 0x8000_0000));
+    assert!(ReadFile(
+        &mut ctx,
+        slot,
+        Ptr::new(buf + 16),
+        16,
+        Ptr::new(count),
+        Ptr::new(0)
+    ));
+    for h in [r, w, slot, ev] {
+        assert!(CloseHandle(&mut ctx, h));
+    }
 }

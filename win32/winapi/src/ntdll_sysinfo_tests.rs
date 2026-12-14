@@ -101,3 +101,52 @@ fn system_basic_and_performance_information() {
     let load = (total_phys - avail_phys) / (total_phys / 100);
     assert_eq!(rd(&ctx, ms + 4) as u64, load); // 3663
 }
+
+/// ProcessVmCounters writes min(size, 48) bytes, never past the caller's buffer (Wine's
+/// process.c:1220 memcpy(info, &pvmi, min(size, sizeof(pvmi)))); PrivateUsage is filled only
+/// for size >= 48; ReturnLength is 44 for 44, else 48; sizes other than 44/48 are
+/// STATUS_INFO_LENGTH_MISMATCH.
+#[test]
+fn process_vm_counters_copies_at_most_size() {
+    let mut ctx = context();
+    let (vmc, len) = (0x2300u32, 0x2400u32);
+    for size in 44u32..=48 {
+        for i in 0..64 {
+            ctx.memory.write::<u8>(vmc + i, 0xcc);
+        }
+        let status = NtQueryInformationProcess(
+            &mut ctx,
+            HANDLE::from_raw(CURRENT_PROCESS),
+            3,
+            vmc,
+            size,
+            len,
+        );
+        let want = if size == 44 || size == 48 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_INFO_LENGTH_MISMATCH
+        };
+        assert_eq!(status, want, "size {size}");
+        assert_eq!(
+            ctx.memory.read::<u32>(len),
+            if size == 44 { 44 } else { 48 }
+        );
+        for i in size..64 {
+            assert_eq!(
+                ctx.memory.read::<u8>(vmc + i),
+                0xcc,
+                "size {size}: byte {i} overwritten"
+            );
+        }
+        if size < 48 {
+            for i in 44..size {
+                assert_eq!(
+                    ctx.memory.read::<u8>(vmc + i),
+                    0,
+                    "size {size}: PrivateUsage byte {i}"
+                );
+            }
+        }
+    }
+}
