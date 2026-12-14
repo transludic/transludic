@@ -114,6 +114,8 @@ mod test_tmpdir;
 #[cfg(test)]
 mod tests_atom;
 #[cfg(test)]
+mod tests_builtin_unload;
+#[cfg(test)]
 mod tests_child;
 #[cfg(test)]
 mod tests_cmdline_peb;
