@@ -49,3 +49,69 @@ fn hide_owner_activates_owned_popup() {
         },
     );
 }
+
+// provenance: wine-informed dlls/win32u/window.c NtUserCreateWindowEx
+/// A window whose WM_CREATE fails is destroyed as DestroyWindow does: the popup its WM_CREATE
+/// made, which it owns, goes first, so it isn't left active with its owner gone (issue 1801).
+#[test]
+fn failed_create_destroys_owned_popup() {
+    in_own_process(
+        concat!(module_path!(), "::failed_create_destroys_owned_popup"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            table_window(ctx); // (registers the class)
+            let popup = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let p = popup.clone();
+            crate::test_util::ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut runtime::Context, _addr, a| {
+                    let mut ret = (a[1] == 0x0081) as u32; // WM_NCCREATE
+                    if a[1] == 0x0001 && p.get() == 0 {
+                        // WM_CREATE of the owner: an owned popup, then failure.
+                        p.set(u32::MAX);
+                        let h = CreateWindowExA(
+                            ctx,
+                            0,
+                            Ptr::new(CLASS),
+                            Ptr::new(0),
+                            WS_POPUP | WS_VISIBLE,
+                            0,
+                            0,
+                            CW::from_abi(10),
+                            CW::from_abi(10),
+                            HWND::from_raw(a[0]),
+                            0,
+                            0x40_0000,
+                            Ptr::new(0),
+                        );
+                        p.set(h.to_raw());
+                        ret = u32::MAX;
+                    }
+                    ctx.cpu.regs.eax = ret;
+                }))
+            });
+            let owner = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(CLASS),
+                Ptr::new(0),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                CW::from_abi(50),
+                CW::from_abi(50),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            assert!(owner.is_null());
+            let p = popup.get();
+            assert!(p != 0 && p != u32::MAX);
+            assert!(!IsWindow(ctx, HWND::from_raw(p)));
+            assert_ne!(GetActiveWindow(ctx).to_raw(), p);
+        },
+    );
+}

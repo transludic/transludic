@@ -1103,7 +1103,14 @@ pub fn create_window_ex(
     ctx.cpu.regs.esp = saved_esp;
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
-        // (WM_CREATE may have activated it: Wine destroys it, so another is activated.)
+        // Wine destroys it (NtUserDestroyWindow): the windows it owns first (one WM_CREATE made,
+        // say), so none of them is activated with its owner gone (issue 1801); then, as
+        // WM_CREATE may have activated it, another is activated.
+        for owned in windows_with(hwnd, |w| if w.parent == 0 { w.owner } else { 0 }) {
+            if owned != hwnd && cbt_destroy_allowed(ctx, owned) {
+                destroy_window_tree(ctx, owned, 1);
+            }
+        }
         super::activate::leaving(ctx, hwnd);
         {
             let mut ws = state().windows.borrow_mut();
