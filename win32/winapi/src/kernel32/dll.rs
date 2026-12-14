@@ -267,7 +267,7 @@ fn module_handle(name: Option<String>) -> HMODULE {
         };
     }
     match kernel32.dlls.module_handle(&name) {
-        Some(handle) => handle,
+        Some(handle) => builtin_if_loaded(handle, &normalize_module_name(&name)),
         None => {
             warn_once(format!("GetModuleHandle({name}): not loaded"));
             0
@@ -310,7 +310,7 @@ pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
         return kernel32.image_base;
     };
     match kernel32.dlls.module_handle(&name) {
-        Some(handle) => handle,
+        Some(handle) => builtin_if_loaded(handle, &normalize_module_name(&name)),
         None => {
             warn_once(format!("GetModuleHandleA({name}): not loaded"));
             0
@@ -396,6 +396,7 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
         None => {}
     }
     let addr = lock().dlls.load_library(filename);
+    count_builtin_load(addr);
     if addr == 0
         && let Some(h) = super::image_file::load(ctx, filename)
     {
@@ -451,6 +452,7 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
         return load_library(ctx, &filename);
     }
     let addr = lock().dlls.load_library(&filename);
+    count_builtin_load(addr);
     if addr == 0
         && let Some(h) = super::image_file::load(ctx, &filename)
     {
@@ -469,10 +471,45 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
 }
 
 #[win32_derive::dllexport]
-pub fn FreeLibrary(_ctx: &mut Context, hLibModule: HMODULE) -> bool {
+pub fn FreeLibrary(ctx: &mut Context, hLibModule: HMODULE) -> bool {
     // A DLL file loaded from disk counts its references and is unmapped at the last one
-    // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident.
-    super::image_file::free(hLibModule).unwrap_or(true)
+    // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident;
+    // a builtin LoadLibrary counted is unloaded as far as GetModuleHandle sees (builtin_refs).
+    if let Some(ok) = super::image_file::free(hLibModule) {
+        return ok;
+    }
+    if is_builtin_module_handle(hLibModule) {
+        let (name, base) = {
+            let k = lock();
+            (k.dlls.module_name(hLibModule), k.image_base)
+        };
+        if let Some(name) = name {
+            super::builtin_refs::freed(&name, || {
+                super::builtin_refs::image_imports(&ctx.memory, base, &name)
+            });
+        }
+    }
+    true
+}
+
+/// LoadLibrary found builtin `addr` (0: none): count the reference (builtin_refs).
+fn count_builtin_load(addr: HMODULE) {
+    if addr == 0 || !is_builtin_module_handle(addr) {
+        return;
+    }
+    if let Some(name) = lock().dlls.module_name(addr) {
+        super::builtin_refs::loaded(&name);
+    }
+}
+
+/// GetModuleHandle's answer for builtin `handle` named `name` (normalized): NULL with
+/// ERROR_MOD_NOT_FOUND once FreeLibrary has unloaded it (builtin_refs).
+fn builtin_if_loaded(handle: HMODULE, name: &str) -> HMODULE {
+    if super::builtin_refs::is_unloaded(name) {
+        super::set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    handle
 }
 
 // Wine: dlls/kernelbase/loader.c GetProcAddress (a name pointer below 0x10000 is an ordinal,

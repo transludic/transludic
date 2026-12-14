@@ -9,6 +9,7 @@ mod cp1252_bestfit;
 mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
+mod builtin_refs;
 mod cwd;
 mod datetime_format;
 #[cfg(test)]
