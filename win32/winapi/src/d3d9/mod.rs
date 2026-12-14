@@ -3165,16 +3165,69 @@ pub mod IDirect3D9 {
 
     /// HRESULT (UINT iAdapter; D3DDEVTYPE DevType; D3DFORMAT DisplayFormat; D3DFORMAT BackBufferFormat; BOOL bWindowed)
     #[win32_derive::dllexport]
+    // provenance: wine-informed dlls/d3d9/directx.c d3d9_CheckDeviceType, dlls/wined3d/directx.c wined3d_check_device_type
     pub fn CheckDeviceType(
         _ctx: &mut Context,
         _this: u32,
-        _iAdapter: u32,
+        iAdapter: u32,
         _DevType: u32,
-        _DisplayFormat: u32,
-        _BackBufferFormat: u32,
-        _bWindowed: u32,
+        DisplayFormat: u32,
+        BackBufferFormat: u32,
+        bWindowed: u32,
     ) -> u32 {
         note("IDirect3D9::CheckDeviceType");
+        const D3DFMT_X1R5G5B5: u32 = 24;
+        const D3DFMT_A8R8G8B8: u32 = 21;
+        const RENDERTARGET: u32 = 1; // D3DUSAGE_RENDERTARGET
+        const SURFACE: u32 = 1; // D3DRTYPE_SURFACE
+        if iAdapter != 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        let windowed = bWindowed != 0;
+        // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceType: fullscreen, only X8R8G8B8 and R5G6B5
+        // displays (with modes: wined3d_check_device_type), and the back buffer the display
+        // format, or it with alpha.
+        let backbuffer = if windowed {
+            // Wine: dlls/wined3d/directx.c wined3d_check_device_type: windowed, any of the
+            // display formats (X8R8G8B8, R5G6B5, X1R5G5B5) presents with a conversion from a
+            // back buffer of any render target format (CheckDeviceFormatConversion: all are
+            // allowed here); UNKNOWN is the display format.
+            if !matches!(
+                DisplayFormat,
+                D3DFMT_X8R8G8B8 | D3DFMT_R5G6B5 | D3DFMT_X1R5G5B5
+            ) {
+                return D3DERR_NOTAVAILABLE;
+            }
+            if BackBufferFormat == 0 {
+                DisplayFormat
+            } else {
+                BackBufferFormat
+            }
+        } else {
+            let pairs = match DisplayFormat {
+                D3DFMT_X8R8G8B8 => {
+                    BackBufferFormat == D3DFMT_X8R8G8B8 || BackBufferFormat == D3DFMT_A8R8G8B8
+                }
+                D3DFMT_R5G6B5 => BackBufferFormat == D3DFMT_R5G6B5,
+                _ => return D3DERR_NOTAVAILABLE,
+            };
+            if !pairs || mode_count(iAdapter, DisplayFormat) == 0 {
+                return D3DERR_NOTAVAILABLE;
+            }
+            BackBufferFormat
+        };
+        // The back buffer must be a render target format.
+        if check_format(
+            iAdapter,
+            DisplayFormat,
+            RENDERTARGET,
+            SURFACE,
+            backbuffer,
+            backend::webgpu(),
+        ) != S_OK
+        {
+            return D3DERR_NOTAVAILABLE;
+        }
         S_OK
     }
 
