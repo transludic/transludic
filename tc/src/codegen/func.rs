@@ -1541,6 +1541,23 @@ impl<'a> CodeGen<'a> {
         )
     }
 
+    /// Leave the function for `to` through dispatch, with all of its state in ctx (as
+    /// gap_exit leaves for the interpreter).
+    fn dispatch_exit(&self, mode: &FnMode, to: u32) -> String {
+        let mut s = String::new();
+        if let Some(d) = self.fpu_depth.get() {
+            s.push_str(&Self::fpu_to_ctx(d));
+            s.push(' ');
+        }
+        if mode.fpu.is_some() {
+            s.push_str("ctx.cpu.fpu.cc = fcc; ");
+        }
+        format!(
+            "{s}{} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({to:#x});",
+            self.spill_full(mode)
+        )
+    }
+
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
@@ -1921,12 +1938,20 @@ impl<'a> CodeGen<'a> {
         // A rewritten terminator (a jcc patched into jmp, a branch's displacement, ret's count;
         // issues 1764/1765): its bytes are checked as block mode checks them, the interpreter
         // running it otherwise. A site that starts in `body` was checked there (None here).
+        // A site that is only this branch, with variants that retarget it (another
+        // displacement: Thief II's span loop), is checked below, once its condition is known.
+        let mut retargets = None;
         match self.smc_emit(instrs, instrs.len() - 1) {
             super::smc::SiteEmit::None => {}
             super::smc::SiteEmit::Check(site) | super::smc::SiteEmit::Full(site, _) => {
                 let what = Self::smc_what(site);
                 let exit = format!("{};", self.gap_exit(mode, last.iced.ip32(), &what));
-                self.gen_smc_check(site, last.iced.ip32(), &exit, "mem");
+                let alts = self.smc_retargets(site, last.iced.ip32());
+                if alts.is_empty() {
+                    self.gen_smc_check(site, last.iced.ip32(), &exit, "mem");
+                } else {
+                    retargets = Some((site, alts, exit));
+                }
             }
         }
         self.line(format!("// {} {}", last.ip, last.iced));
@@ -1945,6 +1970,31 @@ impl<'a> CodeGen<'a> {
             )),
             _ => self.cmp_cond(body, last).or_else(|| jcc_cond(m)),
         };
+        // A retargeted branch: its condition decides between the variant's target and the
+        // fall-through, both left through dispatch (the target isn't an edge the function's
+        // analyses or structure saw); bytes no variant has run in the interpreter.
+        if let Some((site, alts, exit)) = retargets {
+            let mut arms = String::new();
+            for (c, t) in &alts {
+                let leave = |to: u32| format!("{{ {} }}", self.dispatch_exit(mode, to));
+                let go = match (flow, &cond) {
+                    (FlowControl::UnconditionalBranch, _) => leave(*t),
+                    (FlowControl::ConditionalBranch, Some(cond)) => {
+                        format!("if {cond} {} else {}", leave(*t), leave(next))
+                    }
+                    _ => exit.clone(),
+                };
+                arms.push_str(&format!("if {c} {{ {go} }} else "));
+            }
+            self.line(format!(
+                "// smc: {:x}..{:x} rewritten at run time ({} retargets)",
+                site.start,
+                site.end,
+                alts.len()
+            ));
+            let orig = self.smc_check_cond(site, last.iced.ip32(), "mem");
+            self.line(format!("if !({orig}) {{ {arms}{{ {exit} }} }}"));
+        }
         let spill = self.spill_at(mode, last.iced.ip32());
         let spill_df = self.spill_flags();
         match flow {

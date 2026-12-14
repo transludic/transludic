@@ -376,8 +376,8 @@ fn run() -> anyhow::Result<()> {
         scan_immediates: args.scan_immediates,
         scan_memory: args.scan_memory,
         scan_prologues: args.scan_prologues,
-        entry_points,
-        candidates,
+        entry_points: entry_points.clone(),
+        candidates: candidates.clone(),
     });
 
     if let Some(out) = &args.report_dos_services {
@@ -393,6 +393,25 @@ fn run() -> anyhow::Result<()> {
     if let Some(path) = &args.smc_sites_file {
         state.smc_observed = parse_smc_sites(&std::fs::read_to_string(path)?)
             .map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
+    }
+    // Code only a patched branch reaches (Thief II's span loop retargets a jg to code no
+    // other path jumps to): gather again with those targets, so the branch's variant leaves
+    // for translated code there.
+    let missing = state.smc_missing_targets();
+    if !missing.is_empty() {
+        log::info!(
+            "smc: gathering again from {} patched branch targets: {missing:x?}",
+            missing.len()
+        );
+        let mut entry_points = entry_points;
+        entry_points.extend(missing.iter().map(|&a| tc::EntryPoint::Single(IP::Flat(a))));
+        state.gather(tc::Gather {
+            scan_immediates: args.scan_immediates,
+            scan_memory: args.scan_memory,
+            scan_prologues: args.scan_prologues,
+            entry_points,
+            candidates,
+        });
     }
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }
