@@ -15,7 +15,10 @@
 //! seconds until it does (a button that only takes clicks once the game is ready for them).
 //! The frame steps need presented frames to go through user32's frame hook (dump_frame).
 //! `view:DX,DY` scrolls a program's view (host::Message::ViewScroll); `snap` asks for a snapshot
-//! of guest memory (THESEUS_SNAP_DIR, a debugging aid).
+//! of guest memory (THESEUS_SNAP_DIR, a debugging aid). `deactivate` and `activate` are the host
+//! window losing and getting back the focus (another application taking the foreground, the
+//! user switching back: host::Message::Deactivate and Activate); e.g. `deactivate wait:3
+//! activate` (a paused game may present no frames meanwhile: wait on the clock, not frames).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -50,6 +53,9 @@ enum Step {
     Snap,
     /// Scroll the view (host::Message::ViewScroll).
     View(i32, i32),
+    /// The host window loses (false) or gets back (true) the focus: host::Message::Deactivate
+    /// or Activate (issue 1626).
+    Focus(bool),
 }
 
 /// Snapshots asked for (`snap` steps) and not yet taken: THESEUS_SNAP_DIR/snap-<n>.bin, the
@@ -93,6 +99,20 @@ pub(crate) fn parse_exit_after_frames(value: Option<&str>) -> Option<u64> {
 /// `limit` (0: no limit).
 pub(crate) fn exit_after_frames_due(limit: u64, presented: u64) -> bool {
     limit != 0 && presented >= limit
+}
+
+#[cfg(test)]
+mod focus_step_tests {
+    use super::*;
+
+    /// `deactivate` and `activate` (issue 1626) parse to the host's focus loss and return.
+    #[test]
+    fn focus_steps_parse() {
+        let steps = parse("deactivate wait:3 activate");
+        assert!(matches!(steps[0], Step::Focus(false)));
+        assert!(matches!(steps[1], Step::Wait(3000)));
+        assert!(matches!(steps[2], Step::Focus(true)));
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +252,8 @@ fn parse(spec: &str) -> VecDeque<Step> {
             "wheel" => arg.parse().ok().map(Step::Wheel),
             "frames" => arg.parse().ok().map(|n| Step::Frames(n, None)),
             "snap" => Some(Step::Snap),
+            "deactivate" => Some(Step::Focus(false)),
+            "activate" => Some(Step::Focus(true)),
             "view" => arg
                 .split_once(',')
                 .and_then(|(x, y)| Some(Step::View(x.parse().ok()?, y.parse().ok()?))),
@@ -457,6 +479,8 @@ pub fn due_events() -> Vec<Message> {
             }
             Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),
             Step::View(dx, dy) => out.push(Message::ViewScroll(dx, dy)),
+            Step::Focus(true) => out.push(Message::Activate),
+            Step::Focus(false) => out.push(Message::Deactivate),
             Step::Snap => {
                 SNAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

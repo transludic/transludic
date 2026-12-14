@@ -39,6 +39,7 @@ mod ddraw;
 mod edge_tests;
 #[cfg(test)]
 mod edge_tests_review;
+mod process_vertices;
 #[cfg(test)]
 mod tests_batch_a;
 #[cfg(test)]
@@ -61,6 +62,10 @@ mod tests_flip_review;
 mod tests_flip_rotate;
 #[cfg(test)]
 mod tests_focus_window;
+#[cfg(test)]
+mod tests_mip_sublevel_caps;
+#[cfg(test)]
+mod tests_process_vertices;
 #[cfg(test)]
 mod tests_texture_load;
 #[cfg(test)]
@@ -159,8 +164,8 @@ pub const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x2_0000;
 pub const DDSCAPS_WRITEONLY: u32 = 0x1_0000;
 /// DDSCAPS_ALLOCONLOAD.
 pub const DDSCAPS_ALLOCONLOAD: u32 = 0x400_0000;
-/// DDSCAPS2_MIPMAPSUBLEVEL.
-pub const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x1000;
+/// DDSCAPS2_MIPMAPSUBLEVEL (ddraw.h; 0x1000 is DDSCAPS2_CUBEMAP_POSITIVEY, issue 1673).
+pub const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x1_0000;
 pub const DDSCAPS_LOCALVIDMEM: u32 = 0x1000_0000;
 
 // DDPIXELFORMAT flags.
@@ -275,6 +280,14 @@ pub struct Viewport {
     pub max_z: f32,
     /// D3DVIEWPORT2's clip volume (dvClipX, dvClipY, dvClipWidth, dvClipHeight).
     pub clip: [f32; 4],
+    /// Which call set it last: 1 SetViewport (D3DVIEWPORT), 2 SetViewport2 (D3DVIEWPORT2), 0
+    /// neither. ProcessVertices' clip space depends on it (Wine: viewport_activate).
+    pub version: u8,
+    /// D3DVIEWPORT's dvScaleX and dvScaleY.
+    pub scale: [f32; 2],
+    /// dvMinZ and dvMaxZ as given: min_z/max_z are clamped to 0..1 for rendering, while
+    /// ProcessVertices uses these (ddraw4.c test_process_vertices: dvMinZ 3, dvMaxZ -2).
+    pub raw_z: [f32; 2],
     pub set: bool,
     /// The background material's handle (SetBackground): Clear's color.
     pub background: u32,
@@ -894,7 +907,7 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
                 Surf {
                     refs: 1,
                     caps: caps & !DDSCAPS_PRIMARYSURFACE,
-                    caps2: caps2 | 0x1000, // DDSCAPS2_MIPMAPSUBLEVEL
+                    caps2: caps2 | DDSCAPS2_MIPMAPSUBLEVEL,
                     width: lw,
                     height: lh,
                     format,

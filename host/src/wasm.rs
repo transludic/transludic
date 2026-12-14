@@ -1070,6 +1070,7 @@ impl WebHostSendChannel {
             9 => host::Message::MouseWheel(buf[1]),
             10 => host::Message::ViewScroll(buf[1], buf[2]),
             11 => host::Message::Activate,
+            12 => host::Message::Deactivate,
             msg => {
                 // A page newer than this module (or a corrupt message): skipped, and reported
                 // once per kind, rather than ending the program.

@@ -47,6 +47,11 @@ pub struct Vga {
     pub vesa: Option<Vesa>,
     /// The window, its surface and the surface's size.
     window: Option<(host::Window, host::Surface, (u32, u32))>,
+    /// The window's size in pixels (the surface's at its scale): the native window's.
+    pub window_size: (u32, u32),
+    /// The surface's size in pixels: the frame the web page shows (it maps a touch to the
+    /// frame's pixels, screen.ts frameBox), which host::Message::MouseTo's position is in.
+    pub frame_size: (u32, u32),
     /// The window's title (see super::window_title).
     pub title: String,
     /// The DAC: 6-bit R, G, B.
@@ -95,6 +100,8 @@ impl Vga {
             mode: 3,
             vesa: None,
             window: None,
+            window_size: (640, 400),
+            frame_size: (320, 200),
             title: String::new(),
             dac,
             write_index: (0, 0),
@@ -124,6 +131,8 @@ impl Vga {
 
     /// The window and a surface of `width` x `height` pixels, shown at `scale`.
     fn ensure_window(&mut self, width: u32, height: u32, scale: u32) {
+        self.window_size = (width.saturating_mul(scale), height.saturating_mul(scale));
+        self.frame_size = (width, height);
         match &mut self.window {
             Some((window, surface, size)) => {
                 if *size != (width, height) {

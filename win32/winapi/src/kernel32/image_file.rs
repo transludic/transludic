@@ -81,6 +81,49 @@ fn candidates(name: &str) -> Vec<String> {
     out
 }
 
+/// Whether LoadLibraryEx(name, LOAD_LIBRARY_AS_DATAFILE...) must fail with ERROR_FILE_NOT_FOUND:
+/// a name with a directory part naming a file that isn't there. Trailing spaces go first
+/// (LoadLibraryExW). Windows looks a path up as a loaded module by its full name first
+/// (LdrGetDllHandleEx: a loaded kernel32 is C:\windows\system32\kernel32.dll, not
+/// <cwd>\kernel32.dll): an image loaded from a file, the program's translated modules and the
+/// exe GetModuleFileName names have no host files here, but are there. Then SearchPathW finds no
+/// file. Our builtins have no files either: a path in the Windows directory, its SYSTEM, System32
+/// or SysWOW64 keeps naming the builtin, as in a Wine prefix whose system32 holds builtin stubs
+/// (module.c 434-440).
+// Wine: dlls/kernelbase/loader.c LoadLibraryExW, load_library, load_library_as_datafile
+pub(super) fn datafile_missing(name: &str) -> bool {
+    let name = with_default_ext(super::dll::trim_trailing_spaces(name));
+    if !(name.contains(['\\', '/']) || super::drive_letter(&name).is_some()) {
+        return false;
+    }
+    let full = super::extra::full_path(&name);
+    let dir = full.rsplit_once('\\').map_or("", |(d, _)| d);
+    let windows = super::wide::WINDOWS_DIR;
+    let system_dirs = [
+        windows.to_string(),
+        super::wide::SYSTEM_DIR.to_string(),
+        format!("{windows}\\System32"),
+        format!("{windows}\\SysWOW64"),
+    ];
+    if system_dirs.iter().any(|d| dir.eq_ignore_ascii_case(d)) {
+        return false;
+    }
+    if module_handle(&full).is_some() || is_program_module(&full) {
+        return false;
+    }
+    !host::fs::exists(&super::resolve_path(&full))
+}
+
+/// Whether `full` is the path of one of the program's translated modules or of the exe
+/// (GetModuleFileName(NULL)).
+fn is_program_module(full: &str) -> bool {
+    crate::program::bases()
+        .into_iter()
+        .filter_map(crate::program::find_by_base)
+        .any(|m| m.path.eq_ignore_ascii_case(full))
+        || super::dll::module_path(0).is_some_and(|p| p.eq_ignore_ascii_case(full))
+}
+
 /// A loaded image whose path is `full` (case-insensitively) or that was read from the same host
 /// file.
 fn find_path(images: &[Image], full: &str) -> Option<usize> {

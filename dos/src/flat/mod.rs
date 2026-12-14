@@ -80,13 +80,25 @@ const HEAP_START: u32 = 0x80_0000;
 const HEAP_MAX: u32 = vga::LFB_BASE;
 
 /// Where translated code jumps to call a default ("BIOS") interrupt handler: a vector the
-/// program never set, but chained to (Watcom's _chain_intr) or saved and restored.
-pub const DEFAULT_HANDLER: u32 = 0xffff_fe00;
+/// program never set, but chained to (Watcom's _chain_intr) or saved and restored. Inside the
+/// guest (unused BIOS ROM space, F000:F000h, well below the real-mode stubs at F000:FE00h and
+/// their scratch stack just under them), because programs read the code a vector points at:
+/// I Have No Mouth's mouse check reads the first byte of vector 33h's handler and takes an
+/// IRET (CFh) for "no driver" (issue 1575; at 0xFFFFFE00 that read trapped on the web, past
+/// the guest). setup_bios puts DEFAULT_CODE there.
+pub const DEFAULT_HANDLER: u32 = 0x000f_f000;
 /// The default handler of IRQ0, which counts the BIOS ticks.
-pub const DEFAULT_TIMER: u32 = 0xffff_fe10;
+pub const DEFAULT_TIMER: u32 = 0x000f_f010;
 /// The host's default processor exception handler (DPMI 0202h for an exception no 0203h set):
-/// a program's handler that doesn't handle the exception chains here (exc.rs; issue 1535).
-pub const DEFAULT_EXCEPTION: u32 = 0xffff_fe20;
+/// a program's handler that doesn't handle the exception chains here (exc.rs; issue 1535). Under
+/// 1 MB beside the others, for the same reason: a program may read the code 0202h points at.
+pub const DEFAULT_EXCEPTION: u32 = 0x000f_f020;
+/// The bytes at DEFAULT_HANDLER, DEFAULT_TIMER and DEFAULT_EXCEPTION. Never executed (the
+/// addresses are dispatch keys for default_handler, default_timer and default_exception); a
+/// program that looks sees a handler that isn't a bare IRET, as a DPMI host's default handlers,
+/// which reflect the interrupt to real mode (DPMI 0.9 spec, "Interrupts"), aren't. UD2 (0F 0B;
+/// Intel SDM vol. 2) in case anything ever does run them as code.
+pub const DEFAULT_CODE: [u8; 2] = [0x0f, 0x0b];
 
 static STATE: LazyLock<SingleThreader<RefCell<State>>> =
     LazyLock::new(|| SingleThreader::new(RefCell::new(State::new())));
@@ -276,6 +288,12 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
         memory.write::<u8>(seg as u32 * 16 + ofs as u32, 0xcf); // iret
     }
     memory.write::<u8>(0xfff53, 0xcf); // iret
+    // The flat layer's default protected-mode handlers (DEFAULT_HANDLER).
+    for at in [DEFAULT_HANDLER, DEFAULT_TIMER, DEFAULT_EXCEPTION] {
+        for (i, &b) in DEFAULT_CODE.iter().enumerate() {
+            memory.write::<u8>(at.wrapping_add(i as u32), b);
+        }
+    }
     // BIOS data area.
     memory.write::<u16>(0x410, 0x0021); // equipment: 80x25 color, FPU
     memory.write::<u16>(0x413, 640); // KB of conventional memory
@@ -491,6 +509,10 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     if let Some(cwd) = host::env_var("THESEUS_CWD") {
         state().files.cwd = cwd.trim_matches('\\').to_string();
     }
+    // THESEUS_DOS_COUNTER_CURSOR=1: the program draws its cursor from the motion counters
+    // (Sam & Max), so a finger landing stages them (hw.rs counter_cursor).
+    state().hw.counter_cursor =
+        host::env_var("THESEUS_DOS_COUNTER_CURSOR").is_some_and(|v| v == "1");
     setup_real_mode(&mut memory, &args, exe_path);
 
     let mut regs = Regs::default();
@@ -529,6 +551,10 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     blocks.push((DEFAULT_EXCEPTION, default_exception));
     blocks.sort_by_key(|(a, _)| *a);
     let blocks: &'static [(u32, runtime::ContFn)] = Box::leak(blocks.into_boxed_slice());
+    // Nothing is laid out past the image, the heap and the VBE framebuffer: accesses there log
+    // natively what traps on the web (64 KB on, for reads that run a little past a block's end).
+    let layout_top = top.max(heap_end).max(vga::LFB_BASE + vga::VRAM);
+    crate::guard::install(&memory, layout_top.saturating_add(0x1_0000), blocks);
 
     let mut ctx = Context {
         cpu: CPU::default(),
@@ -560,6 +586,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         Cont(f, addr) if addr != 0 => Cont(f, addr),
         c => c,
     };
+    crate::guard::set_regs(&ctx.cpu.regs);
     ctx.call32_x86(entry, vec![]);
     let code = state().exit_code.unwrap_or(0);
     crate::services::flush();

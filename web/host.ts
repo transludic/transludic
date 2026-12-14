@@ -12,6 +12,7 @@ import { WebGL } from "./webgl.js";
 import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
+import { watchFocus } from "./focus.js";
 import { d3d9Backend, type D3d9Backend } from "./d3d9backend.js";
 import { linkAllowed, Telemetry, telemetryAllowed, telemetryNotice, telemetrySampled } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
@@ -792,29 +793,17 @@ class MessageQueue implements PadSink {
     };
     window.addEventListener("keydown", key);
     window.addEventListener("keyup", key);
-    // The page shown or focused again after it was hidden or lost focus: the program hears it
-    // is the active application again (user32: WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS), once.
-    // A program that went inactive on some other message stops drawing until then (Halo, back
-    // at its menu on a MacBook, 2026-12-06). Coming back is both a focus and a
-    // visibilitychange: only the first posts it.
-    let deactivated = false;
-    window.addEventListener("blur", () => {
+    // The page losing focus or hidden, and focused and shown again: the program hears it lost and
+    // got back the activation (user32: WM_ACTIVATEAPP and the rest, issue 1626), once per change
+    // (focus.ts). A program that went inactive stops drawing until it hears it is back (Halo, back
+    // at its menu on a MacBook, 2026-12-06). Keys held are released at every blur.
+    watchFocus(window, document, (active) => {
+      this.enqueue(new CustomEvent(active ? "activate" : "deactivate"));
+      if (active) this.fresh = true;
+    }, () => {
       for (const code of this.held) this.enqueue(new KeyboardEvent("keyup", { code }));
       this.held.clear();
-      deactivated = true;
     });
-    const activate = () => {
-      if (document.visibilityState !== "visible") {
-        deactivated = true;
-        return;
-      }
-      if (!deactivated) return;
-      deactivated = false;
-      this.enqueue(new CustomEvent("activate"));
-      this.fresh = true;
-    };
-    window.addEventListener("focus", activate);
-    document.addEventListener("visibilitychange", activate);
     // The browser takes Escape to release the pointer and doesn't pass it on; the game's
     // Escape (its menu) is what the player meant, so send one. But only for a loss Escape explains:
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
@@ -1356,6 +1345,7 @@ class Host implements exe.WasmHost {
       mousewheel: 9,
       viewscroll: 10,
       activate: 11,
+      deactivate: 12,
       mousebutton: 2,
       keydown: 5,
       keyup: 6,
@@ -1385,6 +1375,8 @@ class Host implements exe.WasmHost {
       }
       case "activate":
         return [11, 0, 0, 0];
+      case "deactivate":
+        return [12, 0, 0, 0];
       case "mousebutton": {
         // A gamepad's button, where the guest's cursor is.
         const [down, button, buttons] = (event as CustomEvent).detail;
@@ -1886,6 +1878,28 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CLASS_WINDOWS", "1"],
     ],
   }] as [string, Program]]),
+  // The translated DOS demos (deusex-web demosweb/: demos.sh, stage.sh): each one's C:\ is
+  // public/<game> (the demo's files as its native run tree has them), listed in <game>-index.json.
+  // A 64 MB guest each (build-wasm.sh), as Duke. Dev server only: their licences aren't checked
+  // for hosting.
+  ...(HOSTED ? [] : ([
+    // Sam draws its cursor from the motion counters (int 33h 000Bh): a finger landing stages
+    // them (dos/src/flat/hw.rs counter_cursor). Off for every other program: Duke and Shadow
+    // Warrior turn by 000Bh, so a click must not move them.
+    ["sam_prog", "samdemo", "Sam & Max Hit the Road (demo)", [["THESEUS_DOS_COUNTER_CURSOR", "1"]]],
+    ["ihnm_prog", "ihnmdemo", "I Have No Mouth, and I Must Scream (demo)", [["THESEUS_CWD", "SCREAM"]]],
+    ["sw_prog", "swdemo", "Shadow Warrior (shareware)", []],
+    // The command tail its native runs use (deusex-web foademo).
+    ["foa_prog", "foademo", "Indiana Jones and the Fate of Atlantis (demo)", [["THESEUS_CMDLINE", " s"]]],
+    // -f skips the refresh-rate test (deusex-web issue 1542).
+    ["ewj_prog", "ewjdemo", "Earthworm Jim (demo)", [["THESEUS_CWD", "EWJ"], ["THESEUS_CMDLINE", "-f"]]],
+    ["xcm_prog", "xcomdemo", "X-COM: UFO Defense (demo)", [["THESEUS_CWD", "XCOMDEMO"], ["THESEUS_CMDLINE", '"1"']]],
+    ["gk1_prog", "gk1demo", "Gabriel Knight: Sins of the Fathers (demo)", []],
+    ["ssk_prog", "sshockdemo", "System Shock (demo)", [["THESEUS_CWD", "SHOKTEMP"]]],
+  ] as [string, string, string, [string, string][]][]).map(([prog, dir, title, env]) =>
+    // X-COM's right button turns a soldier: on touch, a finger held still right-clicks where it
+    // lifts; two fingers scroll the battlescape (the cursor on its edge).
+    [prog, { title, files: tree(dir), memory: [96, 256], env, ...(prog === "xcm_prog" ? { holdRight: "lift", twoFingerScroll: true } : {}) }] as [string, Program])),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.

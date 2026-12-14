@@ -397,12 +397,12 @@ fn light_state_render_state(t: u32) -> Option<usize> {
 }
 
 /// The device's viewport (x, y, width, height), as d3d9 keeps it.
-fn clip_status_viewport() -> (u32, u32, u32, u32) {
+pub(super) fn clip_status_viewport() -> (u32, u32, u32, u32) {
     let v = d3d9::lock().viewport;
     (v[0], v[1], v[2], v[3])
 }
 
-fn transform_state(s: u32) -> u32 {
+pub(super) fn transform_state(s: u32) -> u32 {
     match s {
         1 => 256,
         s => s,
@@ -1712,6 +1712,12 @@ pub mod IDirect3DViewport3 {
             let mut st = lock();
             let v = st.viewports.entry(this).or_default();
             (v.x, v.y, v.w, v.h) = (d[1], d[2], d[3], d[4]);
+            // D3DVIEWPORT { dwSize, dwX, dwY, dwWidth, dwHeight, dvScaleX, dvScaleY, dvMaxX,
+            // dvMaxY, dvMinZ, dvMaxZ }: the scale and the z range as given, for ProcessVertices
+            // (Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport keeps the D3DVIEWPORT).
+            v.scale = [d[5], d[6]].map(f32::from_bits);
+            v.raw_z = [d[9], d[10]].map(f32::from_bits);
+            v.version = 1;
             (v.min_z, v.max_z) = (f32::from_bits(d[9]), f32::from_bits(d[10]));
             if v.max_z <= v.min_z {
                 (v.min_z, v.max_z) = (0.0, 1.0);
@@ -1866,6 +1872,10 @@ pub mod IDirect3DViewport3 {
             let v = st.viewports.entry(this).or_default();
             (v.x, v.y, v.w, v.h) = (d[1], d[2], d[3], d[4]);
             v.clip = [d[5], d[6], d[7], d[8]].map(f32::from_bits);
+            // Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport2 keeps the D3DVIEWPORT2 as
+            // given (viewport_activate maps its z range unclamped).
+            v.raw_z = [d[9], d[10]].map(f32::from_bits);
+            v.version = 2;
             (v.min_z, v.max_z) = (f32::from_bits(d[9]), f32::from_bits(d[10]));
             if v.max_z <= v.min_z {
                 (v.min_z, v.max_z) = (0.0, 1.0);
@@ -2205,21 +2215,22 @@ pub mod IDirect3DVertexBuffer {
 
     /// HRESULT (DWORD vertex_op; DWORD dst_idx; DWORD count; IDirect3DVertexBuffer *src_buffer; DWORD src_idx; IDirect3DDevice3 *device; DWORD flags)
     #[win32_derive::dllexport]
+    /// Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_ProcessVertices (process_vertices.rs;
+    /// issue 1677). The device is the current one (one device here); flags are ignored, as
+    /// Wine's are (dlls/wined3d/device.c process_vertices_strided never reads them).
     pub fn ProcessVertices(
-        _ctx: &mut Context,
-        _this: u32,
-        _vertex_op: u32,
-        _dst_idx: u32,
-        _count: u32,
-        _src_buffer: u32,
-        _src_idx: u32,
+        ctx: &mut Context,
+        this: u32,
+        vertex_op: u32,
+        dst_idx: u32,
+        count: u32,
+        src_buffer: u32,
+        src_idx: u32,
         _device: u32,
         _flags: u32,
     ) -> u32 {
         note("IDirect3DVertexBuffer::ProcessVertices");
-        log::warn!("d3d6: ProcessVertices: not supported");
-        crate::faked::faked!("d3d6", "ProcessVertices: not supported");
-        DDERR_UNSUPPORTED
+        super::process_vertices::process(ctx, this, vertex_op, dst_idx, count, src_buffer, src_idx)
     }
 
     /// HRESULT (D3DVERTEXBUFFERDESC *desc)

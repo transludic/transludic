@@ -9,6 +9,7 @@ mod caret;
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod cursor_clip;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
@@ -19,6 +20,8 @@ mod dialog_wine_tests;
 mod display;
 mod extra;
 pub(crate) mod fullscreen;
+#[cfg(test)]
+mod host_focus_tests;
 mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
@@ -77,6 +80,8 @@ mod tests_cbt_review;
 mod tests_class_instance;
 #[cfg(test)]
 mod tests_class_sys_color;
+#[cfg(test)]
+mod tests_clip_cursor;
 #[cfg(test)]
 mod tests_create_builtin_class;
 #[cfg(test)]
@@ -159,6 +164,7 @@ use std::{
 
 pub use broadcast::*;
 pub use caret::*;
+pub use cursor_clip::*;
 pub use cursor_file::*;
 pub use dde::*;
 pub use dialog::*;

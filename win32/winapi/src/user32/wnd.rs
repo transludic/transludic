@@ -2112,11 +2112,6 @@ pub fn SetForegroundWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     super::activate::set_foreground_window(ctx, hWnd.to_raw(), false, false)
 }
 
-#[win32_derive::dllexport]
-pub fn ClipCursor(_ctx: &mut Context, _lpRect: u32) -> bool {
-    true
-}
-
 /// Wine: dlls/user32/message.c RegisterWindowMessageW (win32u NtUserRegisterWindowMessage).
 #[win32_derive::dllexport]
 pub fn RegisterWindowMessageW(ctx: &mut Context, lpString: Ptr<u16>) -> u32 {

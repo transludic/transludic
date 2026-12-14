@@ -327,6 +327,15 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
         st.exclusive_owner = if new.is_some() { obj } else { 0 };
         std::mem::replace(&mut st.exclusive_window, new)
     };
+    if old.is_some() && new.is_none() && flags & DDSCL_FULLSCREEN == 0 {
+        // Windows loses the surfaces here through IDirectDraw2 and later (ddraw4.c
+        // test_lost_device 10779-10786, todo_wine; the ddraw module does, issue 1638); Thief
+        // and Thief II go EXCLUSIVE -> NORMAL -> EXCLUSIVE this way. Issue 1675.
+        crate::faked::faked!(
+            "ddraw",
+            "d3d6: leaving exclusive mode for DDSCL_NORMAL keeps the surfaces (Windows loses them)"
+        );
+    }
     if let Some(old) = old.filter(|_| old != new) {
         crate::ddraw::focus_window::release(old);
     }
