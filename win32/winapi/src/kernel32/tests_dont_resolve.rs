@@ -53,3 +53,67 @@ fn dont_resolve_maps_a_dll_file_with_code() {
         },
     );
 }
+
+/// Reads the guest u32 at `addr`.
+fn r32(ctx: &runtime::Context, addr: u32) -> u32 {
+    ctx.memory.read::<u32>(addr)
+}
+
+/// The DllBase, TlsIndex and BaseDllName of each entry on PEB_LDR_DATA's InLoadOrderModuleList.
+fn load_order(ctx: &runtime::Context, ldr: u32) -> Vec<(u32, u16, String)> {
+    let head = ldr + 0x0c;
+    let mut out = Vec::new();
+    let mut link = r32(ctx, head);
+    while link != head && out.len() < 16 {
+        let name = ctx
+            .memory
+            .read_wstr(r32(ctx, link + 0x30))
+            .to_string_lossy();
+        out.push((
+            r32(ctx, link + 0x18),
+            ctx.memory.read::<u16>(link + 0x3a),
+            name,
+        ));
+        link = r32(ctx, link);
+    }
+    out
+}
+
+/// loader.c check_tls_index (2214-2238), after a DONT_RESOLVE_DLL_REFERENCES load: the module is
+/// on PEB->LdrData's InLoadOrderModuleList (DllBase the handle, TlsIndex 0, a BaseDllName to
+/// compare); the last FreeLibrary takes it off; the memory-order list mirrors the load-order one.
+#[test]
+fn dont_resolve_module_is_on_the_loader_lists() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dont_resolve_module_is_on_the_loader_lists"
+        ),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32ldrlist", image_with_code());
+            let ldr = 0x3000;
+            {
+                let mut state = lock();
+                state.process_heap = crate::heap::Heap::new(0x8000, 0x4000);
+                assert!(super::ldr::init(&mut ctx.memory, ldr));
+                state.ldr_data = ldr;
+            }
+            assert!(load_order(&ctx, ldr).is_empty());
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            let m = LoadLibraryExW(&mut ctx, Ptr::new(0x1100), 0, 1);
+            assert_ne!(m, 0, "failed to load err {}", last_error());
+            let list = load_order(&ctx, ldr);
+            assert_eq!(list.len(), 1, "{list:?}");
+            let (base, tls, name) = &list[0];
+            assert_eq!((*base, *tls), (m, 0));
+            assert!(name.eq_ignore_ascii_case("winetestdll.dll"), "{name}");
+            // InMemoryOrderModuleList holds the same entry (links at +8).
+            let mem_link = r32(&ctx, ldr + 0x14);
+            assert_eq!(r32(&ctx, mem_link + 0x10), m);
+            assert!(FreeLibrary(&mut ctx, m));
+            assert!(load_order(&ctx, ldr).is_empty());
+            assert_eq!(r32(&ctx, ldr + 0x14), ldr + 0x14);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}

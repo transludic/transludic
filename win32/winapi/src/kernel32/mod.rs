@@ -29,6 +29,7 @@ mod ftime;
 mod heap;
 mod image_file;
 mod iocb;
+mod ldr;
 mod legacy;
 mod lfile;
 mod load_module;

@@ -30,6 +30,8 @@ pub struct State {
     pub objects: Handles<Object>,
     /// host::time_ns at init_state: the process's start (msvcrt's clock counts from it).
     pub start_ns: u64,
+    /// PEB->LdrData (ldr.rs), 0 before init_process.
+    pub ldr_data: u32,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -74,6 +76,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         dlls: Box::new(kernel32::Exports::default()),
         objects: Handles::new(0x1000),
         start_ns: host::host().time_ns(),
+        ldr_data: 0,
     });
 }
 
