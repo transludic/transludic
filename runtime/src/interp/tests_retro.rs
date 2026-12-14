@@ -35,6 +35,7 @@ fn segment_push_pop_operand_size() {
 
 #[test]
 fn word_push_pop_flat() {
+    let _serial = super::tests::serial();
     // Issue 903. push ax / pushfw in 32-bit code write at esp-2, not ss*16+sp.
     let mut c = ctx();
     c.cpu.regs.eax = 0x5555_abcd;
