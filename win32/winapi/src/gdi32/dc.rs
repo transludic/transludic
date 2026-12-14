@@ -107,6 +107,10 @@ pub struct DC {
     /// The selected brush; null is the stock WHITE_BRUSH, a new DC's (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, GetStockObject(WHITE_BRUSH)). PatBlt fills with it (fill.rs).
     pub(crate) brush: HGDIOBJ,
+    /// SetBoundsRect's accumulated bounds (device units; bounds.rs) and whether drawing adds to
+    /// them. Wine: dlls/win32u/dc.c alloc_dc_ptr (reset_bounds, disabled).
+    pub(crate) bounds: crate::RECT,
+    pub(crate) bounds_enabled: bool,
 }
 
 impl DC {
@@ -134,6 +138,8 @@ impl DC {
             miter_limit: 10.0,
             stretch_mode: super::BLACKONWHITE,
             brush: HGDIOBJ::null(),
+            bounds: super::bounds::RESET_BOUNDS,
+            bounds_enabled: false,
         }
     }
 
@@ -504,6 +510,21 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let Some(dc) = state.dcs.get_mut(hdc) else {
         return false;
     };
+    // Wine: dibdrv_LineTo adds the line's extent to the bounds (add_pen_lines_bounds) whatever
+    // the bitmap and pen, a NULL pen too.
+    let line = super::bounds::line_bounds(&[
+        dc.mapping.lp_to_dp(dc.pos),
+        dc.mapping.lp_to_dp(POINT { x, y }),
+    ]);
+    let bounds_on = dc.bounds_enabled;
+    if bounds_on {
+        drop(state);
+        super::bounds::add_clipped_bounds(hdc, line);
+        state = gdi32::lock();
+    }
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        return false;
+    };
     let bitmap = dc.bitmap().clone();
     if !bitmap.is_simple() {
         // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
@@ -589,6 +610,13 @@ pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
         crate::faked::faked!("gdi32", "SetLayout(LAYOUT_RTL): drawing isn't mirrored");
     }
     0 // the previous layout: left to right
+}
+
+// provenance: wine-informed dlls/gdi32/dc.c SetPixelV
+/// Wine: dlls/gdi32/dc.c SetPixelV: SetPixel, TRUE unless it answered CLR_INVALID.
+#[win32_derive::dllexport]
+pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> bool {
+    SetPixel(ctx, hdc, x, y, color).0 != 0xffff_ffff
 }
 
 // provenance: wine-informed dlls/win32u/painting.c NtGdiSetPixel, dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel

@@ -98,7 +98,11 @@ mod stretch_wine;
 pub use stretch_wine::*;
 mod regions;
 pub use regions::*;
+mod bounds;
+pub use bounds::*;
 mod clip_region;
+#[cfg(test)]
+mod tests_bounds;
 pub use clip_region::*;
 mod ddb_bits;
 pub use ddb_bits::*;
