@@ -234,33 +234,48 @@ fn notify(ctx: &mut Context, hwnd: u32, code: u32) {
 /// A guest buffer of `units` UTF-16 units filled by `msg` to `to` (LB_GETTEXT, WM_GETTEXT):
 /// the text it wrote, up to the returned length.
 fn get_text_w(ctx: &mut Context, to: u32, msg: u32, w: u32, units: u32) -> Option<Vec<u16>> {
-    let bytes = vec![
-        0u8;
-        (units as usize)
-            .saturating_add(1)
-            .min(0x7f0)
-            .saturating_mul(2)
-    ];
-    controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
-        let n = send_as(ctx, to, msg, w, at, true);
-        if n as i32 == LB_ERR {
-            return None;
-        }
-        let n = (n as usize).min(bytes.len().wrapping_shr(1).saturating_sub(1));
-        Some(
-            (0..n as u32)
-                .map(|i| ctx.memory.read::<u16>(at.wrapping_add(i.wrapping_mul(2))))
-                .collect(),
-        )
-    })
+    // (A heap buffer of the whole size: LB_GETTEXT writes all of the item whatever the
+    // buffer, so stack scratch space could be overrun.)
+    let cap = units.saturating_add(1);
+    let size = cap.checked_mul(2)?;
+    let at = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, size.max(4));
+    if at == 0 {
+        return None;
+    }
+    let n = send_as(ctx, to, msg, w, at, true);
+    let text = (n as i32 != LB_ERR).then(|| {
+        let n = n.min(cap.saturating_sub(1));
+        (0..n)
+            .map(|i| ctx.memory.read::<u16>(at.wrapping_add(i.wrapping_mul(2))))
+            .collect()
+    });
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, at);
+    text
 }
 
 /// `text` sent as a W string to `to` (WM_SETTEXT, LB_FINDSTRING).
 fn send_text_w(ctx: &mut Context, to: u32, msg: u32, w: u32, text: &[u16]) -> u32 {
-    let text = text.get(..text.len().min(0x7e0)).unwrap_or(&[]);
+    // (On the guest heap: an item's text has no length limit.)
     let mut b: Vec<u8> = text.iter().flat_map(|c| c.to_le_bytes()).collect();
     b.extend_from_slice(&[0, 0]);
-    controls::with_guest_bytes(ctx, &b, |ctx, at| send_as(ctx, to, msg, w, at, true))
+    let Ok(size) = u32::try_from(b.len()) else {
+        return 0;
+    };
+    let at = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, size);
+    if at == 0 || !crate::guest::write_bytes(&mut ctx.memory, at, &b) {
+        return 0;
+    }
+    let r = send_as(ctx, to, msg, w, at, true);
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, at);
+    r
 }
 
 /// The list item `i`'s text (LB_GETTEXTLEN, LB_GETTEXT).
@@ -1406,10 +1421,10 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             let (_, _, id) = controls::window_info(hwnd);
             if l != 0 {
                 let mut words = vec![ODT_COMBOBOX, id];
-                // The item's window: DELETEITEMSTRUCT +16, DRAWITEMSTRUCT +20,
-                // COMPAREITEMSTRUCT +8.
+                // The item's window: DELETEITEMSTRUCT +12 (hwndItem, before itemData),
+                // DRAWITEMSTRUCT +20, COMPAREITEMSTRUCT +8.
                 let hwnd_at = match msg {
-                    0x2d => Some(16),
+                    0x2d => Some(12),
                     0x2b => Some(20),
                     0x39 => Some(8),
                     _ => None,

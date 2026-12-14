@@ -895,6 +895,8 @@ pub fn create_window_ex(
     let (wndproc, unicode) = match super::dialog::builtin_dlg_proc(ctx, wndproc) {
         Some(kind) if kind == wide => (wndproc, wide),
         Some(_) => (super::dialog::def_dlg_proc_addr(ctx, wide), wide),
+        // (A modelled builtin control likewise: Wine's builtin winprocs have both kinds.)
+        None if super::controls::is_control_proc(wndproc) => (wndproc, wide),
         None => (wndproc, unicode),
     };
     // The window's menu: a window that isn't a child (WS_POPUP | WS_CHILD counts as not one)

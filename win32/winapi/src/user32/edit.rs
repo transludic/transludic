@@ -23,6 +23,7 @@ const ES_PASSWORD: u32 = 0x20;
 const ES_AUTOVSCROLL: u32 = 0x40;
 const ES_AUTOHSCROLL: u32 = 0x80;
 const ES_READONLY: u32 = 0x800;
+const ES_WANTRETURN: u32 = 0x1000;
 const ES_NUMBER: u32 = 0x2000;
 const WS_BORDER: u32 = 0x0080_0000;
 const WS_HSCROLL: u32 = 0x0010_0000;
@@ -55,6 +56,9 @@ struct Edit {
     right_margin: i32,
     format: [i32; 4],
     undo: Option<(Vec<u16>, usize, usize)>,
+    /// WM_GETDLGCODE was asked with a message: the control is in a dialog's keyboard
+    /// handling (Wine: EF_DIALOGMODE).
+    dialog_mode: bool,
     first_line: i32,
     in_focus: bool,
     wordbreak: u32,
@@ -376,6 +380,11 @@ fn char_msg(ctx: &mut Context, hwnd: u32, c: u16) {
             });
             replace_sel(ctx, hwnd, &[], true, true, false);
         }
+        // A multi-line control without ES_WANTRETURN leaves Return to its dialog (Wine:
+        // EDIT_WM_Char's '\r').
+        13 if multi
+            && style & ES_WANTRETURN == 0
+            && with(hwnd, |e| e.dialog_mode).unwrap_or(false) => {}
         13 | 10 if multi => {
             if style & ES_READONLY == 0 {
                 replace_sel(ctx, hwnd, &[13, 10], true, true, true);
@@ -408,6 +417,50 @@ fn char_msg(ctx: &mut Context, hwnd: u32, c: u16) {
     }
 }
 
+/// Return, Escape and Tab in a dialog (Wine: EDIT_WM_KeyDown): Return without ES_WANTRETURN
+/// goes to the dialog's default button, Escape closes the dialog and Tab moves the focus, for
+/// a multi-line control (a single-line one's dialog handles them before it). True when
+/// handled here.
+fn dialog_key(ctx: &mut Context, hwnd: u32, vk: u32, shift: bool) -> bool {
+    let Some((style, dialog)) = with(hwnd, |e| (e.style, e.dialog_mode)) else {
+        return false;
+    };
+    let multi = style & ES_MULTILINE != 0;
+    let (_, parent, _) = controls::window_info(hwnd);
+    const DM_GETDEFID: u32 = 0x400;
+    const WM_NEXTDLGCTL: u32 = 0x28;
+    const WM_CLOSE: u32 = 0x10;
+    match vk {
+        0x0d => {
+            if multi && style & ES_WANTRETURN != 0 {
+                return false;
+            }
+            let control = super::GetKeyState(ctx, 0x11) as u16 & 0x8000 != 0;
+            if dialog && !control && parent != 0 {
+                const DC_HASDEFID: u32 = 0x534b;
+                let dw = super::wnd::send_message(ctx, parent, DM_GETDEFID, 0, 0);
+                if dw >> 16 == DC_HASDEFID {
+                    let def = super::GetDlgItem(ctx, HWND::from_raw(parent), (dw & 0xffff) as i32);
+                    if !def.is_null() {
+                        super::wnd::send_message(ctx, parent, WM_NEXTDLGCTL, def.to_raw(), 1);
+                        super::PostMessageW(ctx, def, 0x100, 0x0d, 0);
+                    }
+                }
+            }
+            true
+        }
+        0x1b if multi && dialog && parent != 0 => {
+            super::PostMessageW(ctx, HWND::from_raw(parent), WM_CLOSE, 0, 0);
+            true
+        }
+        0x09 if multi && dialog && parent != 0 => {
+            super::wnd::send_message(ctx, parent, WM_NEXTDLGCTL, shift as u32, 0);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) {
     // A combo's edit passes F4, the arrows and the page keys to its combo (Wine:
     // EDIT_WM_KeyDown's EDIT_CheckCombo).
@@ -421,6 +474,9 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) {
         return;
     }
     let shift = super::GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0;
+    if matches!(vk, 0x0d | 0x1b | 0x09) && dialog_key(ctx, hwnd, vk, shift) {
+        return;
+    }
     let readonly = with(hwnd, |e| e.style & ES_READONLY != 0).unwrap_or(true);
     if vk == 0x2e {
         // VK_DELETE: the selection, else the character after the caret.
@@ -547,6 +603,9 @@ fn paint(ctx: &mut Context, hwnd: u32) {
             if y >= ch {
                 break;
             }
+            // (A line's text capped, so the scratch space below the stack pointer stays
+            // small; a longer line runs past the control anyway.)
+            let t = t.get(..t.len().min(0x400)).unwrap_or(&[]);
             let s: Vec<u8> = t.iter().flat_map(|c| c.to_le_bytes()).collect();
             let sp = ctx
                 .cpu
@@ -820,6 +879,10 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         }
         0xd0 => {
             with(hwnd, |e| e.wordbreak = l); // EM_SETWORDBREAKPROC
+            crate::faked::faked!(
+                "user32",
+                "Edit EM_SETWORDBREAKPROC: kept for EM_GETWORDBREAKPROC but never called (no word wrap or word moves)"
+            );
             0
         }
         0xd1 => with(hwnd, |e| e.wordbreak).unwrap_or(0), // EM_GETWORDBREAKPROC
@@ -943,7 +1006,14 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         0x87 => {
             // WM_GETDLGCODE: DLGC_WANTCHARS | DLGC_HASSETSEL | DLGC_WANTARROWS, plus
             // DLGC_WANTALLKEYS for a multi-line control.
-            let multi = with(hwnd, |e| e.multi()).unwrap_or(false);
+            // Asked with a message (lParam): in a dialog's keyboard handling from now on.
+            let multi = with(hwnd, |e| {
+                if l != 0 {
+                    e.dialog_mode = true;
+                }
+                e.multi()
+            })
+            .unwrap_or(false);
             0x80 | 0x8 | 0x1 | if multi { 0x4 } else { 0 }
         }
         0x102 => {

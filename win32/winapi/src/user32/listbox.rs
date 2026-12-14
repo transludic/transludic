@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 const LB_OKAY: u32 = 0;
 const LB_ERR: u32 = u32::MAX;
+const LB_ERRSPACE: u32 = 0xffff_fffe;
 
 const LBS_NOTIFY: u32 = 0x1;
 const LBS_SORT: u32 = 0x2;
@@ -916,21 +917,28 @@ fn paint(ctx: &mut Context, hwnd: u32) {
                 send_struct(ctx, parent, WM_DRAWITEM, id, d);
                 continue;
             }
-            let sel = st & ODS_SELECTED != 0;
-            let (bk, fg) = if sel { (13, 14) } else { (5, 8) };
-            let bkc = super::GetSysColor(ctx, bk);
-            let fgc = super::GetSysColor(ctx, fg);
-            crate::gdi32::SetBkColor(ctx, dc, bkc);
-            crate::gdi32::SetTextColor(ctx, dc, fgc);
+            // Only a selected item takes the highlight colours; the others keep the
+            // DC's, which WM_CTLCOLORLISTBOX may have set (Wine: LISTBOX_PaintItem).
+            let saved = (st & ODS_SELECTED != 0).then(|| {
+                let bkc = super::GetSysColor(ctx, 13);
+                let fgc = super::GetSysColor(ctx, 14);
+                (
+                    crate::gdi32::SetBkColor(ctx, dc, bkc),
+                    crate::gdi32::SetTextColor(ctx, dc, fgc),
+                )
+            });
+            // (One line of an item is drawn: its text capped, so the scratch space below
+            // the stack pointer stays small.)
+            let text = it.text.get(..it.text.len().min(0x400)).unwrap_or(&[]);
             let at = ctx.cpu.regs.esp.wrapping_sub(
                 16u32
-                    .wrapping_add(2u32.wrapping_mul(it.text.len() as u32))
+                    .wrapping_add(2u32.wrapping_mul(text.len() as u32))
                     .wrapping_add(0x20),
             ) & !0xf;
             for (k, v) in r.iter().enumerate() {
                 ctx.memory_write_u32(at.wrapping_add(4u32.wrapping_mul(k as u32)), *v as u32);
             }
-            let s: Vec<u8> = it.text.iter().flat_map(|c| c.to_le_bytes()).collect();
+            let s: Vec<u8> = text.iter().flat_map(|c| c.to_le_bytes()).collect();
             crate::guest::write_bytes(&mut ctx.memory, at.wrapping_add(16), &s);
             const ETO_OPAQUE: u32 = 2;
             crate::gdi32::ExtTextOutW(
@@ -941,9 +949,13 @@ fn paint(ctx: &mut Context, hwnd: u32) {
                 ETO_OPAQUE,
                 at,
                 at.wrapping_add(16),
-                it.text.len() as u32,
+                text.len() as u32,
                 0,
             );
+            if let Some((bk, fg)) = saved {
+                crate::gdi32::SetBkColor(ctx, dc, bk);
+                crate::gdi32::SetTextColor(ctx, dc, fg);
+            }
         }
         if bottom < ht {
             let at = ctx.cpu.regs.esp.wrapping_sub(0x20) & !0xf;
@@ -967,9 +979,19 @@ impl WriteU32 for Context {
 }
 
 fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) -> u32 {
-    let Some((style, focus, n)) = with(hwnd, |lb| (lb.style, lb.focus, lb.count())) else {
+    let Some((style, focus, n, force)) = with(hwnd, |lb| {
+        (
+            lb.style,
+            lb.focus,
+            lb.count(),
+            !lb.multi() && lb.selected != lb.focus,
+        )
+    }) else {
         return 0;
     };
+    // Wine's bForceSelection: a single-selection list whose focus item isn't the selected
+    // one selects the focus item itself on a navigation key.
+    let mut force = force;
     let mut caret = -1;
     if style & LBS_WANTKEYBOARDINPUT != 0 {
         let (parent, _) = owner_id(hwnd);
@@ -994,19 +1016,25 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) -> u32 {
         let per = with(hwnd, |lb| lb.columns(hwnd).0).unwrap_or(1);
         let multicol = style & LBS_MULTICOLUMN != 0;
         caret = match vk {
-            0x26 if focus > 0 => focus.saturating_sub(1), // VK_UP
-            0x28 if focus < n.saturating_sub(1) => focus.saturating_add(1), // VK_DOWN
-            0x25 if multicol => focus.saturating_sub(per).max(0), // VK_LEFT
-            0x27 if multicol => focus.saturating_add(per).min(n.saturating_sub(1)), // VK_RIGHT
-            0x25 if focus > 0 => focus.saturating_sub(1),
-            0x27 if focus < n.saturating_sub(1) => focus.saturating_add(1),
+            0x25 if multicol => {
+                // VK_LEFT
+                force = false;
+                focus.saturating_sub(per).max(0)
+            }
+            0x27 if multicol => {
+                // VK_RIGHT
+                force = false;
+                focus.saturating_add(per).min(n.saturating_sub(1))
+            }
+            0x25 | 0x26 => focus.saturating_sub(1).max(0), // VK_LEFT, VK_UP
+            0x27 | 0x28 => focus.saturating_add(1).min(n.saturating_sub(1)), // VK_RIGHT, VK_DOWN
             0x21 => focus.saturating_sub(page).saturating_add(1).max(0), // VK_PRIOR
             0x22 => focus
                 .saturating_add(page)
                 .saturating_sub(1)
                 .min(n.saturating_sub(1)), // VK_NEXT
-            0x24 => 0,                                                   // VK_HOME
-            0x23 => n.saturating_sub(1),                                 // VK_END
+            0x24 => 0,                                     // VK_HOME
+            0x23 => n.saturating_sub(1),                   // VK_END
             0x20 if style & LBS_MULTIPLESEL != 0 && style & LBS_EXTENDEDSEL == 0 => {
                 // VK_SPACE: toggles the caret item (Wine: LISTBOX_HandleKeyDown).
                 with(hwnd, |lb| {
@@ -1017,8 +1045,14 @@ fn key_down(ctx: &mut Context, hwnd: u32, vk: u32) -> u32 {
                 invalidate(ctx, hwnd);
                 return 0;
             }
-            _ => -1,
+            _ => {
+                force = false;
+                -1
+            }
         };
+    }
+    if force {
+        caret = focus;
     }
     if caret < 0 || caret >= n {
         return 0;
@@ -1347,6 +1381,10 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         }
         0x192 => {
             // LB_SETTABSTOPS
+            crate::faked::faked!(
+                "user32",
+                "ListBox LB_SETTABSTOPS: the stops are kept but items are drawn without tab expansion"
+            );
             let n = w.min(256);
             let tabs = (0..n)
                 .map(|k| ctx.memory_read_i32(l.wrapping_add(4u32.wrapping_mul(k))))
@@ -1445,7 +1483,8 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             if l > 0xff {
                 return LB_ERR;
             }
-            let h = l as i32;
+            // (0 is 1: Wine's LISTBOX_SetItemHeight.)
+            let h = (l as i32).max(1);
             with(hwnd, |lb| {
                 if lb.variable() {
                     if let Some(it) = lb.item_mut(ix) {
@@ -1477,7 +1516,17 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                 if lb.style & LBS_NODATA == 0 {
                     return LB_ERR;
                 }
+                // (Each item is kept here, not a bare count as Windows': a count past what a
+                // list can hold is LB_ERRSPACE, never a host allocation the guest sizes.)
+                const MAX_NODATA_ITEMS: usize = 0x10_0000;
                 let n = (w as i32).max(0) as usize;
+                if n > MAX_NODATA_ITEMS {
+                    crate::faked::faked!(
+                        "user32",
+                        "ListBox LB_SETCOUNT: an LBS_NODATA list holds at most 1M items (LB_ERRSPACE past that)"
+                    );
+                    return LB_ERRSPACE;
+                }
                 lb.items.resize(
                     n,
                     Item {
@@ -1612,7 +1661,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             invalidate(ctx, hwnd);
             0
         }
-        0x87 => 0x1 | 0x4, // WM_GETDLGCODE: DLGC_WANTARROWS | DLGC_WANTCHARS
+        0x87 => 0x1 | 0x80, // WM_GETDLGCODE: DLGC_WANTARROWS | DLGC_WANTCHARS (Wine)
         0x100 => {
             // WM_KEYDOWN
             if combo_key(ctx, hwnd, w) {
@@ -1633,8 +1682,8 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             LB_OKAY
         }
         0x102 => {
-            // WM_CHAR: the next item starting with the character (WM_CHARTOITEM for a list
-            // without strings).
+            // WM_CHAR: the next item starting with the character (WM_CHARTOITEM first for
+            // LBS_WANTKEYBOARDINPUT: Wine's LISTBOX_HandleChar).
             let Some((has, focus, want)) = with(hwnd, |lb| {
                 (
                     lb.has_strings(),
@@ -1646,7 +1695,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             };
             let (parent, _) = owner_id(hwnd);
             let mut target = -1;
-            if (!has || want) && parent != 0 {
+            if want && parent != 0 {
                 let r = super::wnd::send_message(
                     ctx,
                     parent,

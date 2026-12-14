@@ -33,6 +33,8 @@ mod mfc;
 #[cfg(test)]
 mod tests_combo;
 #[cfg(test)]
+mod tests_controls_review;
+#[cfg(test)]
 mod tests_edit;
 #[cfg(test)]
 mod tests_fullscreen;

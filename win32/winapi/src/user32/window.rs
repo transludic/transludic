@@ -1026,6 +1026,9 @@ pub fn DefWindowProcW(
             return 0;
         }
         Err(0x46 | 0x7e) => return 0,
+        // WM_VKEYTOITEM, WM_CHARTOITEM: -1, the list box's default action (Wine:
+        // dlls/win32u/defwnd.c default_window_proc).
+        Err(0x2e | 0x2f) => return u32::MAX,
         // WM_SYSCOMMAND: Wine: dlls/win32u/defwnd.c handle_sys_command: the WH_CBT hooks'
         // HCBT_SYSCOMMAND first (a nonzero result: 0, nothing done).
         Err(0x112) => {
