@@ -130,6 +130,43 @@ fn create(ctx: &mut Context, style: u32, param: u32) -> HWND {
     )
 }
 
+/// THE SWITCH on (dialog_modal): dialogs are made from their templates.
+fn switch_on() {
+    // SAFETY: in its own process (in_own_process), single-threaded here.
+    unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+}
+
+/// The window the host canvas shows, if there is one.
+fn host() -> Option<u32> {
+    state()
+        .window
+        .borrow()
+        .as_ref()
+        .map(|w| w.borrow().hwnd.to_raw())
+}
+
+/// Where the resource directory goes: RT_DIALOG (5), id 1, language 0x409, its data `tpl`.
+const RSRC: u32 = 0x3_0000;
+const RSRC_TEMPLATE: u32 = RSRC + 0x80;
+fn dialog_resource(ctx: &mut Context, tpl: &[u8]) {
+    crate::kernel32::init_state(0, RSRC..RSRC + 0x80);
+    let w32 = |ctx: &mut Context, off: u32, v: u32| ctx.memory.write::<u32>(RSRC + off, v);
+    let ids = |ctx: &mut Context, off: u32| ctx.memory.write::<u16>(RSRC + off + 14, 1);
+    ids(ctx, 0);
+    w32(ctx, 0x10, 5);
+    w32(ctx, 0x14, 0x8000_0018);
+    ids(ctx, 0x18);
+    w32(ctx, 0x28, 1);
+    w32(ctx, 0x2c, 0x8000_0030);
+    ids(ctx, 0x30);
+    w32(ctx, 0x40, 0x409);
+    w32(ctx, 0x44, 0x50);
+    w32(ctx, 0x50, RSRC_TEMPLATE); // (image base 0: the RVA is the address)
+    w32(ctx, 0x54, tpl.len() as u32);
+    crate::guest::write_bytes(&mut ctx.memory, RSRC_TEMPLATE, tpl);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+}
+
 fn text(ctx: &mut Context, hwnd: HWND) -> String {
     let n = GetWindowTextA(ctx, hwnd, OUT, 64);
     let b = ctx.memory.bytes[OUT as usize..][..n.max(0) as usize].to_vec();
@@ -153,6 +190,7 @@ fn client(ctx: &mut Context, hwnd: HWND) -> (i32, i32) {
 #[test]
 fn controls_from_template() {
     in_own_process(concat!(module_path!(), "::controls_from_template"), || {
+        switch_on();
         let mut ctx = context();
         let ctx = &mut ctx;
         with_proc(ctx);
@@ -182,6 +220,7 @@ fn controls_from_template() {
 #[test]
 fn dialog_units_to_pixels() {
     in_own_process(concat!(module_path!(), "::dialog_units_to_pixels"), || {
+        switch_on();
         let mut ctx = context();
         let ctx = &mut ctx;
         with_proc(ctx);
@@ -215,6 +254,7 @@ fn initdialog_after_controls() {
     in_own_process(
         concat!(module_path!(), "::initdialog_after_controls"),
         || {
+            switch_on();
             let mut ctx = context();
             let ctx = &mut ctx;
             let calls = with_proc(ctx);
@@ -236,6 +276,7 @@ fn initdialog_after_controls() {
 #[test]
 fn visible_from_template() {
     in_own_process(concat!(module_path!(), "::visible_from_template"), || {
+        switch_on();
         let mut ctx = context();
         let ctx = &mut ctx;
         with_proc(ctx);
@@ -244,5 +285,116 @@ fn visible_from_template() {
         let hidden = create(ctx, WS_POPUP | WS_CAPTION, 0);
         assert!(!hidden.is_null());
         assert!(!IsWindowVisible(ctx, hidden));
+    });
+}
+
+/// THE SWITCH off: CreateDialogIndirectParamA makes nothing (NULL), as before dlgmodal.
+#[test]
+fn switch_off_indirect_is_null() {
+    in_own_process(
+        concat!(module_path!(), "::switch_off_indirect_is_null"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            with_proc(ctx);
+            let dlg = create(ctx, WS_POPUP | WS_CAPTION | WS_VISIBLE, 0);
+            assert!(dlg.is_null());
+            assert_eq!(host(), None);
+        },
+    );
+}
+
+/// THE SWITCH off: CreateDialogParam's resource template still gives the stand-in dialog
+/// (wnd::create_dialog) whatever the template says: hidden although WS_VISIBLE, no controls,
+/// made although a control's class (ordinal 0x99) is unknown, and never the host canvas
+/// although no main window exists yet (Deus Ex and UT create one at startup).
+#[test]
+fn switch_off_param_is_stand_in() {
+    in_own_process(
+        concat!(module_path!(), "::switch_off_param_is_stand_in"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            with_proc(ctx);
+            let items: &[Item] = &[(WS_CHILD | WS_VISIBLE, 1, 1, 9, 9, 100, 0x99, "?")];
+            dialog_resource(
+                ctx,
+                &template(WS_POPUP | WS_CAPTION | WS_VISIBLE, "T", items),
+            );
+            let dlg = CreateDialogParamA(ctx, 0, 1, HWND::null(), CALLBACK_4, 0);
+            assert!(!dlg.is_null());
+            assert!(!IsWindowVisible(ctx, dlg));
+            assert!(GetDlgItem(ctx, dlg, 100).is_null());
+            assert_eq!(host(), None);
+        },
+    );
+}
+
+/// THE SWITCH on: a dialog made before the main window, even WS_VISIBLE, never becomes the
+/// host canvas (dialogs go on the canvas, not in place of it); the main window made after
+/// does.
+#[test]
+fn dialog_never_host_canvas() {
+    in_own_process(
+        concat!(module_path!(), "::dialog_never_host_canvas"),
+        || {
+            switch_on();
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            with_proc(ctx);
+            let dlg = create(ctx, WS_POPUP | WS_CAPTION | WS_VISIBLE, 0);
+            assert!(!dlg.is_null());
+            assert!(IsWindowVisible(ctx, dlg));
+            assert_ne!(host(), Some(dlg.to_raw()));
+            crate::guest::write_bytes(&mut ctx.memory, OUT, b"static\0");
+            let main = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(OUT),
+                Ptr::new(0),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                crate::FromABIParam::from_abi(64),
+                crate::FromABIParam::from_abi(48),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            assert!(!main.is_null());
+            assert_eq!(host(), Some(main.to_raw()));
+        },
+    );
+}
+
+/// Control class ordinals 0..5 are 0x80..0x85's classes (Wine: DIALOG_GetControl32
+/// "if ((id >= 0x80) && (id <= 0x85)) id -= 0x80; if (id <= 5) className = class_names[id]").
+#[test]
+fn low_class_ordinals() {
+    in_own_process(concat!(module_path!(), "::low_class_ordinals"), || {
+        switch_on();
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        with_proc(ctx);
+        let items: &[Item] = &[
+            (WS_CHILD | WS_VISIBLE, 1, 1, 20, 9, 100, 0, "B"),
+            (WS_CHILD | WS_VISIBLE, 1, 20, 20, 9, 101, 2, "S"),
+        ];
+        let t = template(WS_POPUP | WS_CAPTION, "T", items);
+        crate::guest::write_bytes(&mut ctx.memory, TEMPLATE, &t);
+        let dlg = CreateDialogIndirectParamA(
+            ctx,
+            0x40_0000,
+            TEMPLATE,
+            HWND::null(),
+            Ptr::new(CALLBACK_4),
+            0,
+        );
+        assert!(!dlg.is_null());
+        let b = GetDlgItem(ctx, dlg, 100);
+        let st = GetDlgItem(ctx, dlg, 101);
+        assert!(class(ctx, b).eq_ignore_ascii_case("button"));
+        assert!(class(ctx, st).eq_ignore_ascii_case("static"));
     });
 }

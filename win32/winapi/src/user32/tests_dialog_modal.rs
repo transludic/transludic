@@ -223,3 +223,134 @@ fn default_is_still_answered() {
         },
     );
 }
+
+const WM_QUIT: u32 = 0x0012;
+const WM_ENTERIDLE: u32 = 0x0121;
+const PM_REMOVE: u32 = 1;
+
+/// A dialog procedure from `f` (dialog, msg, wParam) for the dialog's messages; messages to
+/// `owner` (subclassed to the same callback) go to `on_owner` (msg, wParam, lParam).
+fn install_raw(
+    owner: HWND,
+    f: impl Fn(&mut Context, HWND, u32, u32) -> u32 + 'static,
+    on_owner: impl Fn(&mut Context, u32, u32, u32) + 'static,
+) {
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+            if !owner.is_null() && a[0] == owner.to_raw() {
+                on_owner(ctx, a[1], a[2], a[3]);
+                ctx.cpu.regs.eax = 0;
+                return;
+            }
+            ctx.cpu.regs.eax = f(ctx, HWND::from_raw(a[0]), a[1], a[2]);
+        }))
+    });
+}
+
+/// A dialog destroyed in the loop (even after its EndDialog): DialogBox returns 0 (Wine:
+/// DIALOG_DoDialogBox checks IsWindow after each dispatch, before DF_END: "return 0").
+#[test]
+fn destroyed_dialog_returns_zero() {
+    in_own_process(
+        concat!(module_path!(), "::destroyed_dialog_returns_zero"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            install_raw(
+                HWND::null(),
+                |ctx, dlg, msg, _w| match msg {
+                    WM_INITDIALOG => {
+                        PostMessageA(ctx, dlg, WM_COMMAND, 100, 0);
+                        1
+                    }
+                    WM_COMMAND => {
+                        EndDialog(ctx, dlg, 7);
+                        DestroyWindow(ctx, dlg);
+                        1
+                    }
+                    _ => 0,
+                },
+                |_, _, _, _| {},
+            );
+            assert_eq!(dialog_box(ctx, HWND::null()), 0);
+        },
+    );
+}
+
+/// WM_QUIT in the loop ends it with the dialog's result (its default id, IDOK, as no EndDialog
+/// came) and is posted again for the program's own loop (Wine: DIALOG_DoDialogBox
+/// PostQuitMessage(msg.wParam), break, retval = dlgInfo->idResult).
+#[test]
+fn quit_ends_loop_with_result() {
+    in_own_process(
+        concat!(module_path!(), "::quit_ends_loop_with_result"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            install_raw(
+                HWND::null(),
+                |ctx, _dlg, msg, _w| match msg {
+                    WM_INITDIALOG => {
+                        PostQuitMessage(ctx, 5);
+                        1
+                    }
+                    _ => 0,
+                },
+                |_, _, _, _| {},
+            );
+            assert_eq!(dialog_box(ctx, HWND::null()), IDOK as i32);
+            // (The reposted WM_QUIT comes after anything DestroyWindow queued.)
+            let quit = (0..32).find_map(|_| {
+                if !PeekMessageA(ctx, Ptr::new(STR), HWND::null(), 0, 0, PM_REMOVE) {
+                    return None;
+                }
+                let m = Ptr::<MSG>::new(STR).read(&ctx.memory).unwrap();
+                (m.message == WM_QUIT).then_some(m.wParam)
+            });
+            assert_eq!(quit, Some(5));
+        },
+    );
+}
+
+/// When the loop's queue is empty the owner gets WM_ENTERIDLE (MSGF_DIALOGBOX, the dialog)
+/// (Wine: DIALOG_DoDialogBox, unless DS_NOIDLEMSG). Here the owner answers it by ending the
+/// dialog; the auto-answer click (control 100) only gets the loop going.
+#[test]
+fn enteridle_goes_to_owner() {
+    in_own_process(concat!(module_path!(), "::enteridle_goes_to_owner"), || {
+        // SAFETY: in its own process (in_own_process), single-threaded here.
+        unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "*:100") };
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let owner = owner_window(ctx);
+        SetWindowLongA(ctx, owner, -4, CALLBACK_4); // GWLP_WNDPROC
+        let idle: Rc<RefCell<Vec<(u32, u32)>>> = Rc::new(RefCell::new(Vec::new()));
+        let i2 = idle.clone();
+        install_raw(
+            owner,
+            |ctx, dlg, msg, w| match msg {
+                WM_INITDIALOG => 1,
+                WM_COMMAND if w & 0xffff == IDOK => {
+                    EndDialog(ctx, dlg, 0x42);
+                    1
+                }
+                _ => 0,
+            },
+            move |ctx, msg, w, l| {
+                if msg == WM_ENTERIDLE {
+                    i2.borrow_mut().push((w, l));
+                    PostMessageA(ctx, HWND::from_raw(l), WM_COMMAND, IDOK, 0);
+                }
+            },
+        );
+        assert_eq!(dialog_box(ctx, owner), 0x42);
+        let idle = idle.borrow();
+        assert!(!idle.is_empty());
+        assert_eq!(idle[0].0, 0); // MSGF_DIALOGBOX
+        assert_ne!(idle[0].1, 0); // the dialog
+    });
+}
