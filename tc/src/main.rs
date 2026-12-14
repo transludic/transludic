@@ -396,15 +396,21 @@ fn run() -> anyhow::Result<()> {
     }
     // Code only a patched branch reaches (Thief II's span loop retargets a jg to code no
     // other path jumps to): gather again with those targets, so the branch's variant leaves
-    // for translated code there.
-    let missing = state.smc_missing_targets();
+    // for translated code there. Function mode only (block mode interprets the variant), and
+    // as weak candidates: a target from a byte-scan false positive is validated like any
+    // other code pointer, and never becomes a (forced) entry point.
+    let missing = if args.functions {
+        state.smc_missing_targets()
+    } else {
+        Vec::new()
+    };
     if !missing.is_empty() {
         log::info!(
             "smc: gathering again from {} patched branch targets: {missing:x?}",
             missing.len()
         );
-        let mut entry_points = entry_points;
-        entry_points.extend(missing.iter().map(|&a| tc::EntryPoint::Single(IP::Flat(a))));
+        let mut candidates = candidates;
+        candidates.extend(missing.iter().copied());
         state.gather(tc::Gather {
             scan_immediates: args.scan_immediates,
             scan_memory: args.scan_memory,

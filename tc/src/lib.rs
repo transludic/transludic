@@ -623,25 +623,48 @@ impl State {
         let _ = std::fs::write(path, out);
     }
 
-    /// The targets of patched branches (smc_branch_retarget) that discovery didn't decode: entry
-    /// points for another gather pass, so the variant leaves for translated code (main.rs).
-    /// Runs detect_smc (generate runs it again).
+    /// The targets of patched branches (smc_branch_retarget) that discovery didn't decode:
+    /// candidates for another gather pass (main.rs, function mode), so the variant goes to
+    /// translated code. Runs detect_smc (generate runs it again).
     pub fn smc_missing_targets(&mut self) -> Vec<u32> {
+        self.detect_smc();
+        self.smc_retargets()
+            .into_iter()
+            .map(|(_, t)| t)
+            .filter(|t| !self.blocks.contains_key(t))
+            .collect()
+    }
+
+    /// Function mode: a patched branch's other targets that discovery decoded become its edges
+    /// (jump_targets, which func::edges reads), so the variant reaches them through goto.
+    pub(crate) fn add_smc_retarget_edges(&mut self) {
+        for (b, t) in self.smc_retargets() {
+            if self.blocks.contains_key(&t) {
+                let v = self.jump_targets.entry(b).or_default();
+                if !v.contains(&t) {
+                    v.push(t);
+                }
+            }
+        }
+    }
+
+    /// Each patched branch's other targets (smc_branch_retarget) among the sites detect_smc
+    /// found, as (branch, target), sorted.
+    fn smc_retargets(&self) -> Vec<(u32, u32)> {
         // Real mode makes no SmcSites (detect_smc16).
         if matches!(self.module, Module::DOS(_)) {
             return Vec::new();
         }
-        self.detect_smc();
         let bits = self.module.bitness();
-        let mut v: Vec<u32> = self
+        let mut v: Vec<(u32, u32)> = self
             .smc_sites
             .iter()
             .flat_map(|s| {
                 s.variants[1..]
                     .iter()
                     .filter_map(|b| smc_branch_retarget(&s.variants[0], b, s.start, bits))
+                    .map(|t| (s.start, t))
             })
-            .filter(|t| !self.blocks.contains_key(t))
             .collect();
         v.sort();
         v.dedup();
@@ -937,6 +960,9 @@ impl State {
         self.module.check_mode(functions)?;
         self.dump_blocks();
         self.detect_smc();
+        if functions {
+            self.add_smc_retarget_edges();
+        }
         if REPORT_INDIRECT.load(std::sync::atomic::Ordering::Relaxed) {
             self.report_indirect(out_dir)?;
         }

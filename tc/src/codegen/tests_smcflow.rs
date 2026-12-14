@@ -195,7 +195,7 @@ fn flat_patched_int_is_read_and_ret_count_is_a_site() {
 /// loop in the interpreter.
 #[test]
 fn patched_branch_displacement_is_a_variant() {
-    let s = state(
+    let mut s = state(
         &[0xb0, 0x0d, 0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3], // mov al, 0Dh; mov [1802h], al; ret
         &[
             (0x1800, &[0x49, 0x7f, 0xfd]), // dec ecx; jg 1800h
@@ -207,9 +207,17 @@ fn patched_branch_displacement_is_a_variant() {
     let site = &s.smc_sites[0];
     assert_eq!((site.start, site.end), (0x1801, 0x1803));
     assert_eq!(site.variants, vec![vec![0x7f, 0xfd], vec![0x7f, 0x0d]]);
+    s.add_smc_retarget_edges();
+    assert_eq!(s.jump_targets.get(&0x1801), Some(&vec![0x1810]));
     let text = func_text(&s, 0x1800);
     assert!(text.contains("mem.read::<u16>(0x1801) == 0xd7f"), "{text}");
-    assert!(text.contains("return ctx.dispatch(0x1810)"), "{text}");
+    // The variant's target and the fall-through are gotos inside the function, not nested
+    // dispatch calls (a long loop through them would grow the stack).
+    assert!(!text.contains("ctx.dispatch("), "{text}");
+    assert!(
+        text.contains("fn_00001800") || text.contains("0x1810"),
+        "{text}"
+    );
     // Other bytes still run in the interpreter.
     assert!(
         text.contains("translation_gap(ctx, 0x1801, \"smc: "),

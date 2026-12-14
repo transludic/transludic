@@ -120,7 +120,8 @@ pub(super) fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
 }
 
 /// Intra-procedural successors and direct call targets of a block. `jump_targets` gives the
-/// switch-table targets of indirect jumps, when gather found the table.
+/// switch-table targets of indirect jumps, when gather found the table, and the other targets
+/// of a direct branch the program retargets (State::add_smc_retarget_edges).
 pub(super) fn edges(
     block: &[Instr],
     jump_targets: &HashMap<u32, Vec<u32>>,
@@ -141,8 +142,12 @@ pub(super) fn edges(
         FlowControl::ConditionalBranch => {
             succ.extend(near_target(&last.iced));
             succ.push(next);
+            succ.extend(jump_targets.get(&last.ip.to_addr()).into_iter().flatten());
         }
-        FlowControl::UnconditionalBranch => succ.extend(near_target(&last.iced)),
+        FlowControl::UnconditionalBranch => {
+            succ.extend(near_target(&last.iced));
+            succ.extend(jump_targets.get(&last.ip.to_addr()).into_iter().flatten());
+        }
         FlowControl::IndirectBranch => {
             if let Some(t) = jump_targets.get(&last.ip.to_addr()) {
                 succ.extend(t.iter().copied());
@@ -1971,16 +1976,20 @@ impl<'a> CodeGen<'a> {
             _ => self.cmp_cond(body, last).or_else(|| jcc_cond(m)),
         };
         // A retargeted branch: its condition decides between the variant's target and the
-        // fall-through, both left through dispatch (the target isn't an edge the function's
-        // analyses or structure saw); bytes no variant has run in the interpreter.
+        // fall-through, both reached through goto (the targets are edges of the function:
+        // State::add_smc_retarget_edges), never a nested dispatch call that a long loop would
+        // grow the stack with; bytes no variant has run in the interpreter.
         if let Some((site, alts, exit)) = retargets {
             let mut arms = String::new();
             for (c, t) in &alts {
-                let leave = |to: u32| format!("{{ {} }}", self.dispatch_exit(mode, to));
                 let go = match (flow, &cond) {
-                    (FlowControl::UnconditionalBranch, _) => leave(*t),
+                    (FlowControl::UnconditionalBranch, _) => {
+                        format!("{{ {} }}", self.goto(f, part, mode, *t))
+                    }
                     (FlowControl::ConditionalBranch, Some(cond)) => {
-                        format!("if {cond} {} else {}", leave(*t), leave(next))
+                        let (taken, not) =
+                            (self.goto(f, part, mode, *t), self.goto(f, part, mode, next));
+                        format!("if {cond} {{ {taken} }} else {{ {not} }}")
                     }
                     _ => exit.clone(),
                 };
