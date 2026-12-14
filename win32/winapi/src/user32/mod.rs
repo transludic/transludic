@@ -10,6 +10,7 @@ mod caret;
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod controls;
 mod cursor_clip;
 mod cursor_file;
 #[cfg(test)]
@@ -22,11 +23,14 @@ mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
 mod display;
+mod edit;
 mod extra;
 pub(crate) mod fullscreen;
 #[cfg(test)]
 mod host_focus_tests;
 mod mfc;
+#[cfg(test)]
+mod tests_edit;
 #[cfg(test)]
 mod tests_fullscreen;
 #[cfg(test)]
@@ -42,6 +46,7 @@ mod input;
 #[cfg(test)]
 mod keystate_tests;
 mod legacy;
+mod listbox;
 #[cfg(test)]
 mod loadstring_tests;
 mod menu;
@@ -117,6 +122,8 @@ mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
 #[cfg(test)]
+mod tests_listbox;
+#[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
@@ -186,6 +193,7 @@ use std::{
 
 pub use broadcast::*;
 pub use caret::*;
+pub use controls::{EDIT_PROC, LISTBOX_PROC, edit_proc_stdcall, listbox_proc_stdcall};
 pub use cursor_clip::*;
 pub use cursor_file::*;
 pub use dde::*;
