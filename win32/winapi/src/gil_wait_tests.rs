@@ -66,3 +66,23 @@ fn single_thread_timed_wait_ends_at_a_host_signal() {
         },
     );
 }
+
+/// The single-thread wait's block is counted as waiting (on the web, not as the program's work
+/// in the telemetry's frame_busy_ms, host wasm.rs note_wait).
+#[test]
+fn single_thread_wait_counts_as_waiting() {
+    in_own_process(
+        "gil::gil_wait_tests::single_thread_wait_counts_as_waiting",
+        || {
+            watchdog(20);
+            assert!(!super::threaded());
+            let before = host::waits_counted();
+            let deadline = host::host().time().wrapping_add(30);
+            assert_eq!(
+                super::wait_until(Some(deadline), || None::<()>, || None),
+                None
+            );
+            assert!(host::waits_counted() > before);
+        },
+    );
+}

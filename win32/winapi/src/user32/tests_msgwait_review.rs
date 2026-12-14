@@ -182,3 +182,39 @@ fn status_reads_leave_the_internal_paint() {
         },
     );
 }
+
+static PULSED_EVENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Pulses PULSED_EVENT once, from the message pump: as another thread would while this one
+/// runs a timer callback between its looks at the handles.
+fn pulse_once(ctx: &mut runtime::Context) {
+    let h = PULSED_EVENT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if h != 0 {
+        assert!(crate::kernel32::PulseEvent(ctx, crate::HANDLE::from_raw(h)));
+    }
+}
+
+// provenance: wine-informed dlls/win32u/message.c NtUserMsgWaitForMultipleObjectsEx
+/// The thread waits on the event for the whole call (Wine: one server select over the handles
+/// and the queue), so a PulseEvent while it pumps (runs timer callbacks) releases it (Wine:
+/// server/event.c pulse_event). It used to count as a waiter only within each slice of the
+/// wait and missed the pulse.
+#[test]
+fn a_pulse_while_pumping_ends_the_wait() {
+    in_own_process(
+        concat!(module_path!(), "::a_pulse_while_pumping_ends_the_wait"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            ctx.thread_id = super::message::MAIN_THREAD_ID;
+            window(ctx);
+            let ev = CreateEventA(ctx, Ptr::new(0), false, false, Ptr::new(0));
+            ctx.memory.write::<u32>(HANDLES, ev.to_raw());
+            PULSED_EVENT.store(ev.to_raw(), std::sync::atomic::Ordering::SeqCst);
+            super::message::add_pump_hook(pulse_once);
+            let r = MsgWaitForMultipleObjects(ctx, 1, Ptr::new(HANDLES), false, 500, 0);
+            assert_eq!(r, WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(ctx, ev, 0), WAIT_TIMEOUT);
+        },
+    );
+}

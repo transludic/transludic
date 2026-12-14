@@ -36,3 +36,21 @@ fn shift_by_a_nonzero_immediate_writes_them() {
     // shr edx, 3; jz +0
     assert!(exit_ok(&at(&[0xc1, 0xea, 0x03, 0x74, 0x00]), PC));
 }
+
+#[test]
+fn rep_cmps_scas_then_jz_needs_the_live_flags() {
+    // A rep cmps/scas with ECX = 0 compares nothing and leaves the flags (Intel SDM vol. 2B
+    // REP/REPE/REPNE: "if the count register is 0, the instruction is not executed").
+    // repe cmpsb; jz +0
+    assert!(!exit_ok(&at(&[0xf3, 0xa6, 0x74, 0x00]), PC));
+    // repne scasb; jz +0
+    assert!(!exit_ok(&at(&[0xf2, 0xae, 0x74, 0x00]), PC));
+    // repe cmpsd; jz +0
+    assert!(!exit_ok(&at(&[0xf3, 0xa7, 0x74, 0x00]), PC));
+}
+
+#[test]
+fn a_single_cmps_writes_them() {
+    // cmpsb; jz +0
+    assert!(exit_ok(&at(&[0xa6, 0x74, 0x00]), PC));
+}
