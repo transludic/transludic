@@ -1930,10 +1930,11 @@ impl Backend {
             let mut lights: Vec<_> = st.lights.iter().filter(|(_, l)| l.1).collect();
             lights.sort_by_key(|(i, _)| **i);
             for (_, (l, _)) in lights.iter().take(8) {
-                k.lights[n] = l[0].clamp(1, 3) as u8;
+                k.lights[n] = l[0].clamp(1, 4) as u8;
                 n += 1;
             }
             k.local_viewer = r[rs::LOCALVIEWER] != 0;
+            k.legacy_lighting = st.legacy_lighting;
             k.normalize = r[rs::NORMALIZENORMALS] != 0;
             k.specular_enable = r[rs::SPECULARENABLE] != 0;
             let cv = r[rs::COLORVERTEX] != 0;
