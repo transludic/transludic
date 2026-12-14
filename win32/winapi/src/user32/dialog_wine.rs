@@ -104,7 +104,12 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         let para = para.strip_suffix('\r').unwrap_or(para);
         let mut line = String::new();
         for word in para.split(' ') {
-            let fits = line.chars().count() + 1 + word.chars().count() <= width;
+            let fits = line
+                .chars()
+                .count()
+                .saturating_add(1)
+                .saturating_add(word.chars().count())
+                <= width;
             if line.is_empty() || fits {
                 if !line.is_empty() {
                     line.push(' ');
@@ -147,46 +152,67 @@ fn template(caption: &str, text: &str, style: u32) -> Vec<u8> {
     // Wine: MSGBOX_OnInit "Position everything".
     let buttons = shown_buttons(style);
     let def = ((style & MB_DEFMASK) >> 8) as usize;
-    let measure = |s: &str| 4 * s.replace('&', "").chars().count() as i32;
-    let (mut bw, mut bh) = (1, 1);
+    // (Lengths saturate: a guest's text can be any length.)
+    let measure = |s: &str| {
+        i32::try_from(s.replace('&', "").chars().count())
+            .unwrap_or(i32::MAX)
+            .saturating_mul(4)
+    };
+    let (mut bw, mut bh) = (1i32, 1i32);
     for id in &buttons {
         if let Some((_, t)) = BUTTON_ORDER.iter().find(|b| b.0 == *id) {
             bw = bw.max(measure(t));
             bh = bh.max(8);
         }
     }
-    bw = bw.max(bh * 2);
-    bh *= 2;
-    bw *= 2;
-    let bspace = bw / 3;
-    let ileft = 8;
+    bw = bw.max(bh.saturating_mul(2));
+    bh = bh.saturating_mul(2);
+    bw = bw.saturating_mul(2);
+    let bspace = bw.checked_div(3).unwrap_or(0);
+    let ileft: i32 = 8;
     let (iwidth, iheight) = if style & MB_ICONMASK != 0 {
-        (16, 16)
+        (16i32, 16i32)
     } else {
         (0, 0)
     };
-    let lines = wrap(text, 176 / 4);
+    let lines = wrap(text, 44); // (the template's 176-unit text width)
     let text_w = lines.iter().map(|l| measure(l)).max().unwrap_or(0);
-    let theight = 8 * lines.len() as i32;
-    let n = buttons.len() as i32;
+    let theight = i32::try_from(lines.len())
+        .unwrap_or(i32::MAX)
+        .saturating_mul(8);
+    let n = i32::try_from(buttons.len()).unwrap_or(0);
     let tleft = if iwidth != 0 {
-        ileft + ileft + iwidth
+        ileft.saturating_add(ileft).saturating_add(iwidth)
     } else {
         ileft
     };
-    let twidth = ((bw + bspace) * n + bspace - tleft).max(text_w);
-    let tiheight = 16 + iheight.max(theight);
-    let wwidth = tleft + twidth + ileft;
-    let wheight = 8 + tiheight + bh;
+    let row = bw
+        .saturating_add(bspace)
+        .saturating_mul(n)
+        .saturating_sub(bspace); // (the buttons and the spaces between them)
+    let twidth = row
+        .saturating_add(bspace)
+        .saturating_add(bspace)
+        .saturating_sub(tleft)
+        .max(text_w);
+    let tiheight = iheight.max(theight).saturating_add(16);
+    let wwidth = tleft.saturating_add(twidth).saturating_add(ileft);
+    let wheight = tiheight.saturating_add(bh).saturating_add(8);
+    let half = |v: i32| v.checked_div(2).unwrap_or(0);
 
     let mut items = vec![Item {
         style: WS_CHILD | WS_VISIBLE | SS_ICON,
-        rect: [ileft, (tiheight - iheight) / 2, iwidth, iheight],
+        rect: [
+            ileft,
+            half(tiheight.saturating_sub(iheight)),
+            iwidth,
+            iheight,
+        ],
         id: MSGBOX_IDICON,
         class: 0x82,
         text: String::new(),
     }];
-    let mut bpos = (wwidth - (bw + bspace) * n + bspace) / 2;
+    let mut bpos = half(wwidth.saturating_sub(row));
     for (i, id) in buttons.iter().enumerate() {
         let t = BUTTON_ORDER.iter().find(|b| b.0 == *id).map_or("", |b| b.1);
         // (Wine: WS_GROUP on the type's first button; BS_DEFPUSHBUTTON on the default one.)
@@ -204,11 +230,16 @@ fn template(caption: &str, text: &str, style: u32) -> Vec<u8> {
             class: 0x80,
             text: t.to_string(),
         });
-        bpos += bw + bspace;
+        bpos = bpos.saturating_add(bw).saturating_add(bspace);
     }
     items.push(Item {
         style: WS_CHILD | WS_VISIBLE | WS_GROUP | SS_NOPREFIX,
-        rect: [tleft, (tiheight - theight) / 2, twidth, theight],
+        rect: [
+            tleft,
+            half(tiheight.saturating_sub(theight)),
+            twidth,
+            theight,
+        ],
         id: MSGBOX_IDTEXT,
         class: 0x82,
         text: text.to_string(),
