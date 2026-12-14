@@ -24,6 +24,8 @@ pub enum Object {
     Pipe(crate::kernel32::PipeEnd),
     /// A child process's process or thread handle (child.rs).
     Process(crate::kernel32::child::Process),
+    /// A mailslot or a client of one (mailslot.rs).
+    Mailslot(crate::kernel32::mailslot::MailslotEnd),
 }
 
 impl Object {
@@ -39,6 +41,7 @@ impl Object {
             Object::FileMapping(m) => Some(&mut m.refs),
             Object::Pipe(p) => Some(&mut p.refs),
             Object::Process(p) => Some(&mut p.refs),
+            Object::Mailslot(m) => Some(&mut m.refs),
             _ => None,
         }
     }

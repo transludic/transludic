@@ -74,7 +74,7 @@ fn zero_memory_growth_over_dirty_memory() {
 fn unknown_flag_bits_are_ignored() {
     use crate::FromABIParam;
     let flags = HEAP_FLAGS::from_abi(0xc00 | 0x100 | 0x08);
-    assert_eq!(flags, HEAP_FLAGS::ZERO_MEMORY);
+    assert_eq!(flags, HEAP_FLAGS::ZERO_MEMORY | HEAP_FLAGS::ADD_USER_INFO);
     // GMEM declares every bit (`const _ = !0`: obsolete flags), so its unknown bits are kept.
     assert!(GMEM::from_abi(0x1000 | 0x40).contains(GMEM::ZEROINIT));
 
@@ -85,4 +85,39 @@ fn unknown_flag_bits_are_ignored() {
     let a = heap_alloc(&heap, &mut mem, flags, 32);
     assert_ne!(a, 0);
     assert!(mem[a..][..32].iter().all(|&x| x == 0));
+}
+
+/// HEAP_ADD_USER_INFO (0x100) pads a block with 2 * sizeof(void *) zero bytes past its size, where
+/// Windows keeps the block's user info: a program writing them stays inside its own block (before
+/// the padding, kernel32 tests heap.c's write at ptr0 + 0x1000 clobbered the next block's header
+/// and its HeapFree failed, error 87).
+// provenance: wine-data dlls/kernel32/tests/heap.c test_block_layout (HEAP_ADD_USER_INFO)
+// Wine: dlls/kernel32/tests/heap.c 3113-3129 and 3178-3182: three 0x1000-byte blocks allocated
+// with HEAP_ADD_USER_INFO (and user flags 0xc00, 0x200) are ALIGN_BLOCK_SIZE(0x1000 + 8 + 2 * 4)
+// = 0x1010 bytes apart, the 8 bytes past each block's size are zero (padd_buf; no tail without
+// HEAP_TAIL_CHECKING_ENABLED), and after the test writes 0xdeadbeef, 0xdeadbee0 there all three
+// HeapFree.
+#[test]
+fn add_user_info_pads_the_block() {
+    use crate::FromABIParam;
+    let mut mem = runtime::Memory::leak_new(0x8000);
+    mem.null_page = false;
+    mem[0x1000..][..0x4000].fill(0x77);
+    let heap = Heap::new(0x1000, 0x4000);
+    let ptrs = [0xc00 | 0x100, 0x200 | 0x100, 0x100]
+        .map(|f| heap_alloc(&heap, &mut mem, HEAP_FLAGS::from_abi(f), 0x1000));
+    assert!(ptrs.iter().all(|&p| p != 0));
+    let diff = (ptrs[2].abs_diff(ptrs[1])).min(ptrs[1].abs_diff(ptrs[0]));
+    assert_eq!(diff, 0x1010);
+    for &p in &ptrs {
+        assert_eq!(mem.read::<u32>(p + 0x1000), 0, "padding");
+        assert_eq!(mem.read::<u32>(p + 0x1004), 0, "padding");
+    }
+    mem.write::<u32>(ptrs[0] + 0x1000, 0xdeadbeef);
+    mem.write::<u32>(ptrs[0] + 0x1004, 0xdeadbee0);
+    for &p in ptrs.iter().rev() {
+        assert!(heap.is_live(&mem, p), "block {p:#x} is live");
+        assert_eq!(heap.size(&mut mem, p), 0x1000);
+        heap.free(&mut mem, p);
+    }
 }

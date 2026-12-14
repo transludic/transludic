@@ -2068,7 +2068,6 @@ kernel32/process.rs::kernel32::init_process::arith::(paramsas*const_asusize-orig
 kernel32/process.rs::kernel32::init_process::arith::(pebas*const_asusize-origin) 1
 kernel32/process.rs::kernel32::init_process::arith::env.len()*2 1
 kernel32/process.rs::kernel32::init_process::arith::len*2 1
-kernel32/process.rs::kernel32::init_process::slice::ctx.memory[process_data_addr..][..0x1000] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/process.rs::kernel32::init_process::index::command_line_16[i] 1
 kernel32/process.rs::kernel32::init_process::index::command_line_8[i] 1
 kernel32/process.rs::kernel32::init_process::slice-api::.split_at_mut(len) 2
@@ -2077,10 +2076,6 @@ kernel32/process.rs::kernel32::init_process::unwrap::<[u16]>::mut_from_bytes(com
 kernel32/process.rs::kernel32::init_process::unwrap::PEB::mut_from_prefix(buf).unwrap() 1
 kernel32/process.rs::kernel32::init_process::unwrap::RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(buf).unwrap() 1
 kernel32/process.rs::peb_mut::unwrap::PEB::mut_from_prefix(&mutctx.memory[peb_addr..]).unwrap() 1
-kernel32/resource.rs::State::find_resource::arith::image_base+span.end 1
-kernel32/resource.rs::State::find_resource::arith::image_base+span.start 1
-kernel32/resource.rs::State::find_resource_in::arith::data.base+span.end 1
-kernel32/resource.rs::State::find_resource_in::arith::data.base+span.start 1
 kernel32/seh.rs::RaiseException_stdcall::arith::esp+12 1
 kernel32/seh.rs::RaiseException_stdcall::arith::esp+16 1
 kernel32/seh.rs::RaiseException_stdcall::arith::esp+4 1

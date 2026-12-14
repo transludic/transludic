@@ -4,6 +4,9 @@
 // - While the program isn't told it plays (RUNNING 0: a context just resumed, before the page
 //   skips what the ring held), the player leaves the ring alone; a skip the page makes while the
 //   player renders isn't undone by the player's own read (issue 969).
+// - A stream's wait for its first samples (opened before the program feeds it: IHNM's Miles
+//   driver probes the Sound Blaster with a 1-sample transfer, then starts its stream seconds later)
+//   is no dropout; starving once it has played is (issue 1735).
 // - Totals of two streams add up, rather than one stream's report overwriting the other's, and a
 //   closed stream's stay counted (issue 970).
 // Run: third_party/node22/bin/node web/audio_test.mjs (needs web/node_modules: vite's oxc
@@ -47,10 +50,10 @@ new Function("AudioWorkletProcessor", "registerProcessor", processor)(
 );
 
 const SIZE = 1 << 16;
-function player() {
+function player(fade = false) {
   const memory = new SharedArrayBuffer(16 + SIZE);
   const counters = new Int32Array(memory, 0, 4);
-  const p = new RingPlayer({ processorOptions: { memory, counters: 0, data: 16, size: SIZE, rate: 44100, channels: 2, fade: false } });
+  const p = new RingPlayer({ processorOptions: { memory, counters: 0, data: 16, size: SIZE, rate: 44100, channels: 2, fade } });
   const out = () => [[new Float32Array(128), new Float32Array(128)]];
   return { p, counters, out };
 }
@@ -99,6 +102,19 @@ test("the page's skip (READ = WRITE) during a render isn't undone by the player'
   p.resampler.push = (...a) => { Atomics.store(counters, READ, Atomics.load(counters, WRITE)); return push(...a); };
   p.process([], out());
   assert(counters[READ] === 32768, `READ ${counters[READ]}, the skip lost`);
+});
+
+for (const fade of [false, true]) test(`the wait for a stream's first samples is no dropout; a starve after is (fade ${fade})`, () => {
+  const { p, counters, out } = player(fade);
+  counters[RUNNING] = 1;
+  globalThis.currentTime = 0;
+  for (let i = 0; i < 100; i++, globalThis.currentTime += 128 / 44100) p.process([], out());
+  assert(p.stats.underruns === 0 && p.stats.dropouts === 0 && p.stats.frames === 0, `before any samples: ${JSON.stringify(p.stats)}`);
+  counters[WRITE] = 16384; // 4096 frames, 16-bit stereo
+  for (let i = 0; i < 200; i++, globalThis.currentTime += 128 / 44100) p.process([], out());
+  assert(p.stats.frames > 0, `played: ${JSON.stringify(p.stats)}`);
+  assert(p.stats.dropouts === 1, `the starve after playing counts: ${JSON.stringify(p.stats)}`);
+  globalThis.currentTime = 0;
 });
 
 test("two streams' totals add up; a closed stream's stay", () => {

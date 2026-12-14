@@ -320,11 +320,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
             ctx.cpu.regs.ebx = state().dta;
             ctx.set_sreg(0, super::SEL_DATA);
         }
-        // DOS version 6.20; with ebx = 'PHAR' asked by Watcom's startup, DOS/4GW answers with
-        // 'DX' in eax's high word.
+        // DOS version 6.20 (RBIL INT 21/AH=30h), whatever ebx holds. Watcom's startup asks with
+        // ebx = 'PHAR' for Phar Lap 386|DOS-Extender, which answers 'DX' in eax's high word;
+        // DOS/4GW passes the call to DOS, so eax's high word is 0 and the startup goes on to its
+        // DOS/4G check (FF00h). A 'DX' answer made it set up as under Phar Lap, leaving its
+        // B8000h screen pointer 0 (issue 1734: Shadow Warrior's banner over the IVT).
         0x30 => {
-            let phar = ctx.cpu.regs.ebx == 0x5048_4152;
-            ctx.cpu.regs.eax = if phar { 0x4458_1406 } else { 0x1406 };
+            ctx.cpu.regs.eax = 0x1406;
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(0);
         }
@@ -969,8 +971,8 @@ mod tests {
         Context::new(CPU::default(), 0, 1, Memory::leak_new(1 << 20), &[], &[])
     }
 
-    /// int21:30 (get DOS version): 6.20, and DOS/4GW's 'DX' in eax's high word when asked with
-    /// ebx = 'PHAR' (Watcom's startup).
+    /// int21:30 (get DOS version): 6.20 whatever ebx holds. ebx = 'PHAR' (Watcom's startup) asks
+    /// for Phar Lap, which DOS/4GW isn't: no 'DX' in eax's high word (issue 1734).
     #[test]
     fn int21_30_version() {
         let mut c = ctx();
@@ -982,6 +984,7 @@ mod tests {
         c.cpu.regs.eax = 0x3000;
         c.cpu.regs.ebx = 0x5048_4152;
         int21(&mut c);
-        assert_eq!(c.cpu.regs.eax, 0x4458_1406);
+        assert_eq!(c.cpu.regs.eax, 0x1406);
+        assert_eq!(c.cpu.regs.get_bx(), 0);
     }
 }

@@ -157,6 +157,26 @@ fn set_other_thread_active(thread: u32, hwnd: u32) {
     }
 }
 
+/// The WH_CBT hooks' HCBT_ACTIVATE for `hwnd`: wParam the window, lParam a CBTACTIVATESTRUCT
+/// {fMouse, hWndActive} (on the guest stack); true when a hook refused the activation. Wine:
+/// dlls/win32u/input.c set_active_window (after the same-window check, before the old window's
+/// WM_NCACTIVATE; a refusal returns FALSE).
+fn cbt_refuses(ctx: &mut Context, hwnd: u32, mouse: bool, previous: u32) -> bool {
+    const WH_CBT: i32 = 5;
+    const HCBT_ACTIVATE: i32 = 5;
+    if !super::hooks::has_hooks(ctx, WH_CBT) {
+        return false;
+    }
+    let saved_esp = ctx.cpu.regs.esp;
+    let at = saved_esp.wrapping_sub(0x10) & !0xf;
+    ctx.memory.write::<u32>(at, mouse as u32);
+    ctx.memory.write::<u32>(at.wrapping_add(4), previous);
+    ctx.cpu.regs.esp = at;
+    let r = super::hooks::call_hooks(ctx, WH_CBT, HCBT_ACTIVATE, hwnd, at);
+    ctx.cpu.regs.esp = saved_esp;
+    r != 0
+}
+
 /// Wine: dlls/win32u/input.c set_active_window: make `hwnd` (0: none) the calling thread's
 /// active window. The old one gets WM_NCACTIVATE(FALSE) and WM_ACTIVATE(WA_INACTIVE); when the
 /// thread owning the active window changes, each top-level window of the old thread gets
@@ -180,7 +200,9 @@ pub(crate) fn set_active_window(
     if previous == hwnd {
         return Some(hwnd);
     }
-    // (The WH_CBT hooks' HCBT_ACTIVATE isn't called: SetWindowsHookEx(WH_CBT) reports it.)
+    if cbt_refuses(ctx, hwnd, mouse, previous) {
+        return None;
+    }
     if is_window(previous) {
         send_to_window(ctx, previous, WM_NCACTIVATE, 0, hwnd);
         let iconic = style_vis(previous).is_some_and(|(s, _)| s & WS_MINIMIZE != 0);

@@ -464,8 +464,10 @@ fn int21_2a_date() {
     });
 }
 
-/// 30h get DOS version (RBIL INT 21/AH=30h): 6.20 in AL.AH, BX = CX = 0; with EBX = 'PHAR'
-/// (Watcom's startup asking for Phar Lap) DOS/4GW answers 'DX' in EAX's high word.
+/// 30h get DOS version (RBIL INT 21/AH=30h): 6.20 in AL.AH, BX = CX = 0. EBX = 'PHAR' is
+/// Watcom's startup asking for Phar Lap 386|DOS-Extender (RBIL: Phar Lap answers 'DX' in EAX's
+/// high word); DOS/4GW passes the call to DOS, so the high word stays 0 and the startup goes on
+/// to its DOS/4G check (FF00h). A 'DX' answer set Watcom's _Extender to Phar Lap (issue 1734).
 #[test]
 fn int21_30_version() {
     run(|| {
@@ -476,7 +478,9 @@ fn int21_30_version() {
         assert_eq!(c.cpu.regs.get_bx(), 0);
         c.cpu.regs.ebx = 0x5048_4152;
         call(&mut c, 0x3000);
-        assert_eq!(c.cpu.regs.eax, 0x4458_1406);
+        assert_eq!(c.cpu.regs.eax, 0x1406);
+        assert_eq!(c.cpu.regs.get_bx(), 0);
+        assert_eq!(c.cpu.regs.ebx >> 16, 0x5048);
     });
 }
 

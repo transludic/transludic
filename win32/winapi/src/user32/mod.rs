@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod accel_tests;
 mod activate;
+pub(crate) use activate::foreground_window;
 #[cfg(test)]
 mod activate_tests;
 mod broadcast;
@@ -15,6 +16,9 @@ mod cursor_file;
 mod cursor_file_tests;
 mod dde;
 mod dialog;
+mod dialog_create;
+mod dialog_modal;
+mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
 mod display;
@@ -75,6 +79,8 @@ mod scrollinfo_tests;
 #[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
+mod tests_cbt_activate;
+#[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
 mod tests_class_instance;
@@ -99,7 +105,11 @@ mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
+mod tests_dialog_create;
+#[cfg(test)]
 mod tests_dialog_keys;
+#[cfg(test)]
+mod tests_dialog_modal;
 #[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
@@ -113,6 +123,8 @@ mod tests_mfc;
 #[cfg(test)]
 mod tests_msg_char_ansi;
 #[cfg(test)]
+mod tests_msgbox_modal;
+#[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
@@ -121,9 +133,13 @@ mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
 #[cfg(test)]
+mod tests_screen_coords;
+#[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
 mod tests_show_noactivate;
+#[cfg(test)]
+mod tests_show_window_state;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
@@ -134,6 +150,14 @@ mod tests_thread_quit;
 mod tests_vkkeyscan;
 #[cfg(test)]
 mod tests_window_long_index;
+#[cfg(test)]
+mod tests_window_pos_changing;
+#[cfg(test)]
+mod tests_window_pos_client;
+#[cfg(test)]
+mod tests_wm_move_client;
+#[cfg(test)]
+mod tests_wndproc_char_map;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]

@@ -317,7 +317,9 @@ impl Vga {
     /// it in a 256-colour mode turns planar (mode X) memory on, when the program's build has the
     /// runtime's vga_planar feature (vga_planar.rs); setting it turns it off again.
     pub fn seq_out(&mut self, v: u8, memory: &mut Memory) {
-        let i = (self.seq_index & 7) as usize;
+        let Some(i) = vga_reg("sequencer", self.seq_index, SEQ_REGS) else {
+            return;
+        };
         if let Some(r) = self.seq.get_mut(i) {
             *r = v;
         }
@@ -339,9 +341,32 @@ impl Vga {
         }
     }
 
+    /// Sequencer data read (3C5h) at the current index.
+    pub fn seq_in(&self) -> u8 {
+        vga_reg("sequencer", self.seq_index, SEQ_REGS)
+            .and_then(|i| self.seq.get(i).copied())
+            .unwrap_or(0xff)
+    }
+
+    /// Graphics controller data read (3CFh) at the current index.
+    pub fn gc_in(&self) -> u8 {
+        vga_reg("graphics controller", self.gc_index, GC_REGS)
+            .and_then(|i| self.gc.get(i).copied())
+            .unwrap_or(0xff)
+    }
+
+    /// CRT controller data read (3D5h) at the current index.
+    pub fn crtc_in(&self) -> u8 {
+        vga_reg("CRT controller", self.crtc_index, CRTC_REGS)
+            .and_then(|i| self.crtc.get(i).copied())
+            .unwrap_or(0xff)
+    }
+
     /// Graphics controller data (3CFh) at the current index.
     pub fn gc_out(&mut self, v: u8) {
-        let i = (self.gc_index as usize).min(8);
+        let Some(i) = vga_reg("graphics controller", self.gc_index, GC_REGS) else {
+            return;
+        };
         if let Some(r) = self.gc.get_mut(i) {
             *r = v;
         }
@@ -362,7 +387,9 @@ impl Vga {
     /// and scrolls by the start address (0Ch/0Dh), not by copying a frame in: the low byte, which
     /// it writes last, finishes a frame (pace.rs, as a copy into A0000h does in chained mode).
     pub fn crtc_out(&mut self, v: u8) {
-        let i = (self.crtc_index & 0x1f) as usize;
+        let Some(i) = vga_reg("CRT controller", self.crtc_index, CRTC_REGS) else {
+            return;
+        };
         if let Some(r) = self.crtc.get_mut(i) {
             *r = v;
         }
@@ -708,5 +735,25 @@ pub fn flush_log() {
     if !buf.is_empty() {
         log::info!("console: {}", String::from_utf8_lossy(&buf));
         buf.clear();
+    }
+}
+
+/// The VGA's register counts (IBM VGA Technical Reference: sequencer 00h-04h, graphics
+/// controller 00h-08h, CRT controller 00h-18h).
+const SEQ_REGS: u8 = 5;
+const GC_REGS: u8 = 9;
+const CRTC_REGS: u8 = 0x19;
+
+/// The register at `index` if a plain VGA has it. Past the last one (an SVGA chipset's
+/// extension registers, which programs probe: Paradise GC 0Fh, S3 CRTC 38h) there is nothing:
+/// writes go nowhere, reads give FFh, and neither aliases onto a real register (issue 1732).
+fn vga_reg(unit: &str, index: u8, count: u8) -> Option<usize> {
+    if index < count {
+        Some(index as usize)
+    } else {
+        super::info_once(format!(
+            "vga: {unit} register {index:02x}h: none on a plain VGA (writes ignored, reads FFh)"
+        ));
+        None
     }
 }

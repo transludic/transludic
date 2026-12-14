@@ -799,6 +799,8 @@ mod tests_divide;
 #[cfg(test)]
 mod tests_divide_sizes;
 #[cfg(test)]
+mod tests_dos_vif;
+#[cfg(test)]
 mod tests_exit_flags;
 #[cfg(test)]
 mod tests_real;

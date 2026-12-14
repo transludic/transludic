@@ -705,7 +705,11 @@ fn real_vectors_11_12_67_misc() {
     run(|| {
         let mut c = real("vectors-misc", &[]);
         int(&mut c, 0x11, 0);
-        assert_eq!(ax(&c), 0x0021);
+        assert_eq!(
+            ax(&c),
+            0x0023,
+            "a floppy, an FPU (issue 1730), colour 80x25"
+        );
         c.memory.write::<u16>(0x410, 0x0031);
         int(&mut c, 0x11, 0);
         assert_eq!(ax(&c), 0x0031);

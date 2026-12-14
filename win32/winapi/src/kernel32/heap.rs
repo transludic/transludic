@@ -14,6 +14,7 @@ win32flags! {
         const GENERATE_EXCEPTIONS = 0x04;
         const ZERO_MEMORY         = 0x08;
         const REALLOC_IN_PLACE_ONLY = 0x10;
+        const ADD_USER_INFO       = 0x100;
     }
 }
 
@@ -53,7 +54,13 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
 
 /// HeapAlloc on `heap`: the block, or 0 (NULL) when the heap is full.
 fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: u32) -> u32 {
-    let Some(addr) = heap.try_alloc(mem, bytes) else {
+    // Wine: kernel32 tests heap.c 3113-3129: HEAP_ADD_USER_INFO pads the block (heap::PADDING).
+    let block = if flags.contains(HEAP_FLAGS::ADD_USER_INFO) {
+        heap.alloc_padded(mem, bytes)
+    } else {
+        heap.try_alloc(mem, bytes)
+    };
+    let Some(addr) = block else {
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
     };
@@ -83,18 +90,21 @@ pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes:
 #[win32_derive::dllexport]
 pub fn HeapCreate(
     ctx: &mut Context,
-    _flOptions: u32, /* HEAP_FLAGS */
+    flOptions: u32, /* HEAP_FLAGS */
     dwInitialSize: u32,
-    _dwMaximumSize: u32,
+    dwMaximumSize: u32,
 ) -> HANDLE {
-    // Currently none of the flags will affect behavior, but we might need to revisit this
-    // with exceptions or threads support...
+    // Of the flags only HEAP_CREATE_ENABLE_EXECUTE changes anything (the protection VirtualQuery
+    // reports); HEAP_NO_SERIALIZE and HEAP_GENERATE_EXCEPTIONS don't.
     // The heap grows as needed (heap.rs), so its first segment needn't be large.
     // Wine: dlls/ntdll/heap.c RtlCreateHeap reserves the heap's first subheap with
     // NtAllocateVirtualMemory, so a heap (its handle) starts on a 64 KiB boundary (kernel32
     // tests heap.c 211-216: "wrong heap alignment"); kernelbase HeapCreate: a failure is NULL
     // with ERROR_NOT_ENOUGH_MEMORY (reserve_aligned's).
-    let size = runtime::round_to_page(dwInitialSize.max(1 << 20));
+    let Some(size) = heap_reservation(dwInitialSize, dwMaximumSize) else {
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    };
     let addr = super::misc::reserve_aligned(
         &mut ctx.memory,
         &mut kernel32::mappings(),
@@ -104,9 +114,51 @@ pub fn HeapCreate(
     if addr == 0 {
         return 0;
     }
+    // VirtualQuery reports the reservation as one private read/write allocation from the heap's
+    // handle (Wine's get_valloc_info walk in kernel32 tests heap.c test_heap_size). It is all
+    // committed here: the heap carves blocks anywhere in it, and Wine's own committed size
+    // differs from Windows' (a todo_wine there, heap.c 3738-3740). Segments the heap grows
+    // later stay untracked.
+    crate::faked::faked!(
+        "kernel32",
+        "HeapCreate: VirtualQuery reports the whole reservation committed (Windows commits the initial size and grows the commit)"
+    );
+    if dwMaximumSize != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "HeapCreate: a heap with a maximum size still grows past it (Windows fails the allocation)"
+        );
+    }
+    // Wine: RtlCreateHeap get_protection_type: HEAP_CREATE_ENABLE_EXECUTE (0x40000) is
+    // PAGE_EXECUTE_READWRITE, else PAGE_READWRITE.
+    let prot = if flOptions & 0x0004_0000 != 0 {
+        0x40
+    } else {
+        0x04
+    };
+    super::vprot::reserved_heap(addr, size, prot);
     let heap = Heap::at("HeapCreate", addr, size, 4 << 20);
     kernel32::lock().heaps.insert(addr, heap);
     addr
+}
+
+/// The bytes HeapCreate reserves for a heap's first segment (None past 32 bits): with no
+/// maximum, ROUND(commit + 1, 64K) where commit is the initial size page-rounded (the + 1 is
+/// Wine's, intentional); with one, the larger of the maximum and the commit (64K when the
+/// initial size is 0), page-rounded.
+// Wine: dlls/ntdll/heap.c RtlCreateHeap (total_size, commit_size; INITIAL_COMMIT_ALIGN 0x1000
+// and REGION_ALIGN 0x10000 on 32-bit), allocate_region (whole pages); kernelbase HeapCreate
+// passes (max_size, init_size)
+pub(crate) fn heap_reservation(initial: u32, maximum: u32) -> Option<u32> {
+    let round = |n: u64, align: u64| n.div_ceil(align).saturating_mul(align);
+    let commit = round(u64::from(initial), 0x1000);
+    let total = if maximum == 0 {
+        round(commit.saturating_add(1), 0x10000)
+    } else {
+        let commit = if commit == 0 { 0x10000 } else { commit };
+        round(u64::from(maximum).max(commit).min(0xffff_0000), 0x1000)
+    };
+    u32::try_from(total).ok()
 }
 
 /// GetProcessHeaps: the number of heaps (the process heap, then HeapCreate's, oldest first; here
@@ -140,6 +192,9 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
 pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
     if state.heaps.remove(&hHeap).is_some() {
+        drop(state);
+        // VirtualQuery no longer reports HeapCreate's reservation.
+        super::vprot::released(hHeap);
         crate::faked::faked!(
             "kernel32",
             "HeapDestroy: the heap's memory stays reserved (not unmapped)"
@@ -166,8 +221,9 @@ pub fn HeapSize(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     };
-    // A pointer that isn't a block of the heap: the same (its header isn't read).
-    if !heap.owns(lpMem.addr) {
+    // A pointer that isn't a block of the heap, or a freed block (unsafe_block_from_ptr; issue
+    // 1813): the same (its header isn't read).
+    if !heap.is_live(&ctx.memory, lpMem.addr) {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     }
@@ -194,6 +250,13 @@ pub fn HeapFree(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
+    // RtlFreeHeap -> unsafe_block_from_ptr: a pointer that isn't a live block of the heap (a
+    // stray one, or one freed already: freeing it again would put it in its bin twice and hand
+    // it out twice, issue 1813) is FALSE, ERROR_INVALID_PARAMETER, and nothing is freed.
+    if !heap.is_live(&ctx.memory, lpMem.addr) {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     heap.free(&mut ctx.memory, lpMem.addr);
     true
 }
@@ -208,28 +271,47 @@ fn heap_realloc(
 ) -> u32 {
     // Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> unsafe_block_from_ptr: a pointer that isn't
     // a block of the heap is NULL with ERROR_INVALID_PARAMETER (issue 1074; its header was read
-    // and its bytes copied, past guest memory for a stray pointer).
-    if !heap.owns(addr) {
+    // and its bytes copied, past guest memory for a stray pointer), and so is a freed block's
+    // (heap.c 1394, a BLOCK_TYPE_FREE block: an in-place growth of one cleared BINNED, leaving it
+    // in its bin to be handed out twice).
+    if !heap.is_live(mem, addr) {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
     let old_size = heap.size(mem, addr);
     if flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
-        // new size (HeapSize, _msize); a growth fails.
+        // new size (HeapSize, _msize).
         if bytes > old_size {
-            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap
-            // Wine (RtlReAllocateHeap) grows a block in place when the space after it is free
-            // (dlls/kernel32/tests/heap.c: HEAP_REALLOC_IN_PLACE_ONLY to 3/2 the size succeeds);
-            // this heap doesn't, so the growth fails where Wine's may succeed. Reported.
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY) growth: refused where Wine grows into free space after the block"
-            );
-            kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
+            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap, heap_resize_block
+            // A growth takes the free space right after the block (Heap::grow_in_place), the
+            // new bytes zeroed with HEAP_ZERO_MEMORY (Wine initialize_block); without room,
+            // NULL with ERROR_NOT_ENOUGH_MEMORY and the block as it was (dlls/kernel32/tests/
+            // heap.c 398-402, 418-426).
+            if !heap.grow_in_place(mem, addr, bytes) {
+                kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            if flags.contains(HEAP_FLAGS::ZERO_MEMORY) {
+                // (The grown block is guest memory: Heap::grow_in_place took it from the heap.)
+                if !crate::guest::fill(
+                    mem,
+                    addr.wrapping_add(old_size),
+                    bytes.saturating_sub(old_size) as usize,
+                    0,
+                ) {
+                    log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
+                }
+            }
+            return addr;
         }
+        heap.shrink(mem, addr, bytes);
+        return addr;
+    }
+    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> heap_resize_block: a shrink stays in place
+    // whatever the flags (kernel32 tests heap.c 307-314 free the old pointer after a realloc to
+    // 0 bytes).
+    if bytes <= old_size {
         heap.shrink(mem, addr, bytes);
         return addr;
     }
@@ -629,8 +711,8 @@ mod tests {
 
     /// HEAP_REALLOC_IN_PLACE_ONLY (_expand): the same size or a shrink keeps the block and
     /// HeapSize reports the new size, whether it stays within the block's 8-byte units or frees
-    /// some of them; a growth fails (a reported divergence: Wine may grow in place). The freed
-    /// tail is usable again.
+    /// some of them; a growth within the block's 8-byte units keeps it too (Wine
+    /// heap_resize_block). The freed tail is usable again.
     #[test]
     fn realloc_in_place_shrink_updates_size() {
         let mut mem = memory();
@@ -661,8 +743,10 @@ mod tests {
         assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 10), a);
         assert_eq!(heap.size(&mut mem, a), 10);
         assert!(mem[a..][..10].iter().all(|&b| b == 0x11));
-        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 11), 0);
-        assert_eq!(heap.size(&mut mem, a), 10);
+        // provenance: wine-informed dlls/ntdll/heap.c heap_resize_block
+        // (A growth within the block's units: Wine's heap_resize_block keeps the block.)
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 11), a);
+        assert_eq!(heap.size(&mut mem, a), 11);
 
         // The 104 - 16 = 88 bytes freed between `a` and `fence` hold an 84-byte block.
         let b = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 84);

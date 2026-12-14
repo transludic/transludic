@@ -45,8 +45,8 @@ pub enum WM {
 #[derive(Copy, Clone, Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct MSG {
     hwnd: HWND,
-    message: u32,
-    wParam: WPARAM,
+    pub(crate) message: u32,
+    pub(crate) wParam: WPARAM,
     lParam: LPARAM,
     time: u32,
     pt: POINT,
@@ -151,21 +151,50 @@ fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
         wParam |= MK::RBUTTON;
     }
 
-    MSG {
+    // pt: the screen position (canvas + canvas_origin); lParam: hwnd's client coordinates, the
+    // screen position less its client origin (the canvas position for a windowed host window),
+    // WM_MOUSEWHEEL's the screen position (wheel). Wine: server/queue.c queue_mouse_message
+    // (msg->x/y: screen), dlls/win32u/message.c process_mouse_message (map to the client).
+    let (pt, lParam) = mouse_coords(hwnd, message.x as i32, message.y as i32);
+    let msg = MSG {
         hwnd,
         message: wm as u32,
         wParam: wParam.bits(),
-        lParam: (message.y as u16 as u32) << 16 | message.x as u16 as u32,
+        lParam,
         // When the event happened, where the host knows (the page's event.timeStamp), else now.
         // Wine: server/queue.c queue_mouse_message (input->mouse.time, else the cursor's last
         // change).
         time: message.time.unwrap_or_else(|| host::host().time()),
-        // TODO: screen coordinates
-        pt: POINT {
-            x: message.x as i32,
-            y: message.y as i32,
-        },
+        pt,
+    };
+    let (cx, cy) = (lParam as u16 as i16, (lParam >> 16) as u16 as i16);
+    if msg.message != WM::MOUSEWHEEL as u32 && (cx < 0 || cy < 0) {
+        // Windows hit-tests a point outside the client area (WM_NCHITTEST) and sends WM_NC*
+        // messages (HTCAPTION over a framed window's caption) unless the mouse is captured
+        // (Wine: dlls/win32u/message.c process_mouse_message); here it stays a client message.
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "a mouse message over the caption/frame is sent as a client message, negative lParam (Windows: WM_NC* after WM_NCHITTEST)"
+        );
     }
+    msg
+}
+
+/// A mouse message's pt and lParam for the canvas position (x, y): pt the screen position
+/// (canvas + canvas_origin), lParam hwnd's client coordinates (the screen position less its
+/// client origin; the canvas position for an unknown window). Shared by mouse_msg and the
+/// MouseTo moves (cursor_to, whose positions may be past the canvas: not clamped).
+fn mouse_coords(hwnd: HWND, x: i32, y: i32) -> (POINT, u32) {
+    let (ox, oy) = super::window::canvas_origin();
+    let (sx, sy) = (x.wrapping_add(ox), y.wrapping_add(oy));
+    let (cx, cy) = super::wnd::client_offset(hwnd.to_raw()).map_or((x, y), |(hx, hy)| {
+        (sx.wrapping_sub(hx), sy.wrapping_sub(hy))
+    });
+    (
+        POINT { x: sx, y: sy },
+        (cy as u16 as u32) << 16 | cx as u16 as u32,
+    )
 }
 
 fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
@@ -233,10 +262,12 @@ pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
 /// hands them to the thread as its message time and position when the message is taken).
 pub(crate) fn message_stamp() -> (u32, POINT) {
     let time = crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32;
+    let (ox, oy) = super::window::canvas_origin();
     let pt = match state().input.try_borrow() {
+        // (The screen position: canvas + canvas_origin.)
         Ok(input) => POINT {
-            x: input.mouse.x,
-            y: input.mouse.y,
+            x: input.mouse.x.wrapping_add(ox),
+            y: input.mouse.y.wrapping_add(oy),
         },
         Err(_) => POINT::default(), // (mid-update: not reachable from the posting paths)
     };
@@ -517,7 +548,7 @@ impl MessageQueue {
         self.enqueue_message(message);
     }
 
-    fn enqueue_message(&mut self, msg: host::Message) {
+    pub(super) fn enqueue_message(&mut self, msg: host::Message) {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),
@@ -766,14 +797,17 @@ impl MessageQueue {
         let wParam = mouse_msg(WM::MOUSEMOVE, hwnd, &input.mouse.at(0, 0)).wParam;
         for &(px, py) in &path {
             input.move_to(px, py);
+            // pt and lParam as every mouse message's (mouse_msg; issue 1697: the touch path's
+            // moves agree with GetCursorPos and the pointer's own messages).
+            let (pt, lParam) = mouse_coords(hwnd, px, py);
             self.push_back(
                 MSG {
                     hwnd,
                     message: WM::MOUSEMOVE as u32,
                     wParam,
-                    lParam: (py as u16 as u32) << 16 | px as u16 as u32,
+                    lParam,
                     time: 0,
-                    pt: POINT { x: px, y: py },
+                    pt,
                 },
                 QS_MOUSEMOVE,
             );
@@ -831,6 +865,8 @@ impl MessageQueue {
             &input.mouse.at(input.mouse.x, input.mouse.y),
         );
         msg.wParam |= (delta as i16 as u16 as u32) << 16;
+        // MSDN WM_MOUSEWHEEL: lParam is the cursor's screen position.
+        msg.lParam = (msg.pt.y as u16 as u32) << 16 | msg.pt.x as u16 as u32;
         drop(input);
         self.push_back(msg, QS_MOUSEBUTTON);
     }
@@ -1370,12 +1406,32 @@ pub(crate) fn char_wparam_a_to_w(message: u32, wp: WPARAM) -> WPARAM {
 
 /// A character message's Unicode wParam in the ANSI code page, '?' for a character 1252 lacks
 /// (Wine: map_wparam_WtoA, WideCharToMultiByte's default character).
-fn char_wparam_w_to_a(message: u32, wp: WPARAM) -> WPARAM {
+pub(crate) fn char_wparam_w_to_a(message: u32, wp: WPARAM) -> WPARAM {
     let a = |w: u32| u32::from(crate::kernel32::unicode_to_cp1252(w as u16).unwrap_or(b'?'));
     if CHAR_MESSAGES.contains(&message) {
         let hi = wp >> 16;
         a(wp & 0xffff) | if hi != 0 { a(hi) << 8 } else { 0 }
     } else if message == WM_IME_CHAR {
+        a(wp & 0xffff) | (wp & 0xffff_0000)
+    } else {
+        wp
+    }
+}
+
+// provenance: wine-informed dlls/user32/winproc.c WINPROC_CallProcWtoA, map_wparam_char_WtoA (LGPL-2.1-or-later)
+/// A character message's Unicode wParam for an ANSI window procedure, as a W message sent or
+/// dispatched to it is mapped (Wine: dlls/user32/winproc.c WINPROC_CallProcWtoA): WM_CHAR is
+/// its low word's character alone (`WCHAR wch = wParam`); WM_CHARTOITEM, WM_MENUCHAR,
+/// WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR and EM_SETPASSWORDCHAR map the low word and keep the
+/// high word (map_wparam_char_WtoA(wParam, 1)); WM_IME_CHAR (map_wparam_char_WtoA(wParam, 2)) is
+/// one byte under 1252, the high word kept. Unlike GetMessageA's char_wparam_w_to_a, the high
+/// word is never a second character.
+pub(crate) fn char_wparam_w_to_a_proc(message: u32, wp: WPARAM) -> WPARAM {
+    let a = |w: u32| u32::from(crate::kernel32::unicode_to_cp1252(w as u16).unwrap_or(b'?'));
+    const WM_CHAR: u32 = 0x102;
+    if message == WM_CHAR {
+        a(wp & 0xffff)
+    } else if CHAR_MESSAGES.contains(&message) || message == WM_IME_CHAR {
         a(wp & 0xffff) | (wp & 0xffff_0000)
     } else {
         wp
@@ -1972,10 +2028,9 @@ fn note_consumed(msg: &MSG) {
     if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&msg.message)
         && msg.message != WM::MOUSEWHEEL as u32
     {
-        host::note_cursor(
-            msg.lParam as u16 as i16 as i32,
-            (msg.lParam >> 16) as u16 as i16 as i32,
-        );
+        // (In canvas coordinates: pt less the canvas origin.)
+        let (ox, oy) = super::window::canvas_origin();
+        host::note_cursor(msg.pt.x.wrapping_sub(ox), msg.pt.y.wrapping_sub(oy));
     }
 }
 

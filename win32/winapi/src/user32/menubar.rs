@@ -23,9 +23,9 @@ const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_CLIENTEDGE: u32 = 0x200;
 
 /// Where `hwnd`'s window rect and its bar `hmenu` sit on the screen: the window's top-left and
-/// the bar's, and the bar's width. Taken from the client area's place (ClientToScreen's
-/// client_offset: a top-level client area is at the screen origin here) less the frame, so menu
-/// rects agree with the cursor and ClientToScreen. None: not a top-level window with this menu.
+/// the bar's, and the bar's width. Taken from the client area's place on the screen
+/// (ClientToScreen's client_offset: the window rect's origin plus the frame's inset) less the
+/// frame, so menu rects agree with the cursor and ClientToScreen. None: not a top-level window with this menu.
 fn bar_origin(hwnd: u32, hmenu: u32) -> Option<((i32, i32), (i32, i32), i32)> {
     let (style, ex_style, id, rect) = super::wnd::with_window(HWND::from_raw(hwnd), |w| {
         (w.style, w.ex_style, w.id, w.rect)

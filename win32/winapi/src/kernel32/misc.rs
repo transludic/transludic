@@ -373,6 +373,17 @@ pub fn VirtualAlloc(
         kernel32::set_last_error(87);
         return 0;
     }
+    // A commit inside a view of a file: its pages are the file's, already committed
+    // (STATUS_ALREADY_COMMITTED), ERROR_ACCESS_DENIED whatever the protection (kernel32 tests
+    // virtual.c 3879-3881, 4402-4404). Wine: dlls/ntdll/unix/virtual.c allocate_virtual_memory
+    // (a SEC_FILE view).
+    if commit_in_view
+        && _flAllocationType & super::vprot::MEM_COMMIT != 0
+        && super::vista::file_view(lpAddress.addr)
+    {
+        kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
     let addr = if lpAddress.addr != 0 {
         let inside = kernel32::mappings().find(lpAddress.addr).is_some();
         // A commit inside a reservation must stay inside it (vprot::commit), checked before

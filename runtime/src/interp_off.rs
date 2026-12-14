@@ -62,6 +62,8 @@ pub trait RealHost {
     ) -> Option<Result<(u16, u16), String>> {
         None
     }
+    /// interp/real.rs's RealHost::poll, never called here.
+    fn poll(&mut self, _ctx: &mut Context, _ip: u16) {}
 }
 
 pub fn run_real(

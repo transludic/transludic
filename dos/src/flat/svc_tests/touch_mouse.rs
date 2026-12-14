@@ -175,3 +175,51 @@ fn a_landing_moves_no_counters_without_the_opt_in() {
         assert_eq!(buttons(&mut c), 1, "the click comes at once");
     });
 }
+
+/// Sets an environment variable for one test and removes it when dropped, a panicking
+/// assertion included, so later jobs on the worker don't see it.
+struct EnvVar(&'static str);
+
+impl EnvVar {
+    fn set(key: &'static str, value: &str) -> Self {
+        // SAFETY: the environment is process-wide and set_var needs no concurrent reader. The
+        // service tests run one at a time on the worker thread (mod.rs `run`), and nothing else
+        // in this crate's tests touches THESEUS_DOS_COUNTER_CURSOR.
+        unsafe { envvar::set_var(key, value) };
+        EnvVar(key)
+    }
+}
+
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`.
+        unsafe { envvar::remove_var(self.0) };
+    }
+}
+
+fn dummy_entry(_: &mut Context) -> runtime::Cont {
+    runtime::Cont(dummy_entry, 0)
+}
+
+/// The opt-in reaches a real-mode program too (deusex-web issue 1691): Fate of Atlantis starts
+/// through crate::load_path and dos::start, never flat::run_titled, so the real-mode loader
+/// (load_image_path, through flat::setup_bios) must read THESEUS_DOS_COUNTER_CURSOR.
+#[test]
+fn the_counter_cursor_opt_in_reaches_a_real_mode_program() {
+    run(|| {
+        let _var = EnvVar::set("THESEUS_DOS_COUNTER_CURSOR", "1");
+        let exe = runtime::EXEData {
+            image_base: 0x2100 << 4,
+            resources: 0..0,
+            blocks: &[],
+            funcs: &[],
+            init: |_, _, _| {},
+            entry_point: runtime::Cont(dummy_entry, 0),
+        };
+        let _c = crate::load_image_path(&exe, None, "C:\\PLAYFATE.EXE");
+        assert!(
+            state().hw.counter_cursor,
+            "a real-mode program's loader takes the opt-in"
+        );
+    });
+}

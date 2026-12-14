@@ -184,6 +184,23 @@ pub(super) fn process(
             ctx.memory.write::<[f32; 4]>(out, [x, y, z, rhw]);
         } else {
             ctx.memory.write::<[f32; 3]>(out, [x, y, z]);
+            // A position-only XYZ destination: Windows writes rhw after z even here, onto the
+            // next vertex (ddraw7.c 985-990; Wine: process_vertices_strided "SIC, see ddraw
+            // test!"). Any other element after z (diffuse, normal...) is Wine's to write over it,
+            // so there rhw is not written. Not past the buffer.
+            if d.fvf & !D3DFVF_POSITION_MASK != 0 {
+                continue;
+            }
+            let rhw_at = out.wrapping_add(12);
+            let end = d.data.wrapping_add(d.count.wrapping_mul(d.stride));
+            if rhw_at.checked_add(4).is_some_and(|e| e <= end) {
+                ctx.memory.write::<f32>(rhw_at, rhw);
+            } else {
+                crate::faked::faked!(
+                    "d3d6",
+                    "ProcessVertices: an XYZ destination's last vertex's rhw is not written past the buffer (Windows writes it after z)"
+                );
+            }
         }
     }
     DD_OK

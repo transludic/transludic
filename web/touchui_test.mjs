@@ -331,4 +331,20 @@ if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);
 }
+await test("the counter-cursor DOS demos opt in on the page (deusex-web issue 1691)", async () => {
+  // Sam & Max and Fate of Atlantis draw their cursor from the int 33h motion counters (000Bh), so a
+  // tap lands the cursor only when the program's page env sets THESEUS_DOS_COUNTER_CURSOR=1.
+  const host = readFileSync(new URL("./host.ts", import.meta.url), "utf8");
+  for (const p of ["sam_prog", "foa_prog"]) {
+    const line = host.split("\n").find((l) => l.includes(`["${p}",`));
+    assert(line, `${p}: a PROGRAMS entry`);
+    assert(line.includes('["THESEUS_DOS_COUNTER_CURSOR", "1"]'), `${p}: the counter-cursor opt-in (${line.trim()})`);
+  }
+});
+
+// A failure fails the run (the gate runs this file by its exit status).
+if (failed) {
+  console.log(`${failed} failed`);
+  process.exit(1);
+}
 console.log("all passed");
