@@ -2303,8 +2303,12 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
         return hr as u32;
     }
     let v7 = ctx.memory.read::<u32>(ppv);
+    // Wine: dlls/ddraw/main.c CF_CreateDirectDraw passes riid to DDRAW_Create, so only an
+    // IDirectDraw7 request makes an object without legacy lighting.
+    let as_v7 = crate::Ptr::<GUID>::new(riid).read(&ctx.memory) == Some(IID_IDIRECTDRAW7);
     if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
         dd.initialized = false;
+        dd.created_as_v7 = as_v7;
     }
     let hr = ddraw_query_interface(ctx, v7, riid, ppv);
     ddraw_release(v7);

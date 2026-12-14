@@ -49,3 +49,29 @@ fn legacy_lighting_follows_the_creating_object() {
         },
     );
 }
+
+/// CoCreateInstance(CLSID_DirectDraw, riid): Wine's CF_CreateDirectDraw passes riid to
+/// DDRAW_Create, so only IID_IDirectDraw7 makes an object without legacy lighting (review of
+/// ddwl-fixes round 2: the class factory always made it as IDirectDraw7).
+#[test]
+fn class_factory_object_follows_its_riid() {
+    in_own_process(
+        concat!(module_path!(), "::class_factory_object_follows_its_riid"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let iid = set_iid(ctx, "IID_IDirectDraw2");
+            assert_eq!(crate::ddraw::class_create_ddraw(ctx, 0, iid, OUT), 0);
+            assert!(
+                !crate::ddraw::ddraw::current_created_as_v7(),
+                "IID_IDirectDraw2"
+            );
+            let iid = set_iid(ctx, "IID_IDirectDraw7");
+            assert_eq!(crate::ddraw::class_create_ddraw(ctx, 0, iid, OUT), 0);
+            assert!(
+                crate::ddraw::ddraw::current_created_as_v7(),
+                "IID_IDirectDraw7"
+            );
+        },
+    );
+}
