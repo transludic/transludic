@@ -632,6 +632,24 @@ fn bindings(st: &State) -> Vec<u32> {
 }
 
 /// The FVF a declaration was made from by SetFVF, or None (one the program created).
+/// The FVF Windows reports (GetFVF) for a program's declaration `blob` (D3DVERTEXELEMENT9s through
+/// D3DDECL_END) of one stream-0, offset-0, method-0, index-0 position element: D3DFVF_XYZ for
+/// POSITION FLOAT3, D3DFVF_XYZRHW for POSITIONT FLOAT4 (Wine: dlls/d3d9/tests/device.c
+/// test_fvf_decl_conversion's todo_wine rows); None for anything else (0 there).
+fn lone_position_fvf(blob: &[u8]) -> Option<u32> {
+    const END: [u8; 8] = [0xff, 0, 0, 0, 0x11, 0, 0, 0]; // D3DDECL_END(): stream 0xff, type UNUSED
+    let (first, rest) = (blob.get(..8)?, blob.get(8..16)?);
+    if rest != END {
+        return None;
+    }
+    // Stream 0, offset 0; type, method, usage, usage index.
+    match first {
+        [0, 0, 0, 0, 2, 0, 0, 0] => Some(0x2), // FLOAT3 POSITION: D3DFVF_XYZ
+        [0, 0, 0, 0, 3, 0, 9, 0] => Some(0x4), // FLOAT4 POSITIONT: D3DFVF_XYZRHW
+        _ => None,
+    }
+}
+
 fn fvf_of_decl(st: &State, decl: u32) -> Option<u32> {
     st.fvf_decls
         .iter()
@@ -5838,10 +5856,15 @@ pub mod IDirect3DDevice9 {
             log::info!("trace IDirect3DDevice9::GetFVF pFVF={:#x}", pFVF);
         }
         // Wine: dlls/d3d9/device.c d3d9_device_GetFVF: the bound declaration's FVF, 0 for one
-        // the program created or none.
+        // the program created or none; except that Windows maps a program's declaration of a
+        // lone position to its FVF (Wine's device.c test_fvf_decl_conversion, the todo_wine
+        // rows: POSITION FLOAT3 is D3DFVF_XYZ, POSITIONT FLOAT4 D3DFVF_XYZRHW).
         let f = {
             let st = lock();
-            fvf_of_decl(&st, st.vertex_declaration).unwrap_or(0)
+            let d = st.vertex_declaration;
+            fvf_of_decl(&st, d)
+                .or_else(|| st.objects.get(&d).and_then(|o| lone_position_fvf(&o.blob)))
+                .unwrap_or(0)
         };
         ctx.memory.write::<u32>(pFVF, f);
         S_OK
