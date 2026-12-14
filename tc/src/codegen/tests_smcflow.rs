@@ -191,7 +191,7 @@ fn flat_patched_int_is_read_and_ret_count_is_a_site() {
 
 /// Thief II's span loop (f_569da9): `mov al, 0B0h; mov ds:[569ECFh], al` retargets the `jg`
 /// closing the loop at 569ece, for good. The store's value is a variant of the branch, so the
-/// translation takes the patched target too (leaving through dispatch) instead of running the
+/// translation takes the patched target too (a goto inside the function) instead of running the
 /// loop in the interpreter.
 #[test]
 fn patched_branch_displacement_is_a_variant() {
@@ -225,6 +225,31 @@ fn patched_branch_displacement_is_a_variant() {
     // Other bytes still run in the interpreter.
     assert!(
         text.contains("translation_gap(ctx, 0x1801, \"smc: "),
+        "{text}"
+    );
+}
+
+/// A variant whose target isn't one of the function's blocks (here no retarget edge joined it)
+/// leaves through the SMC exit to the interpreter: never a call or a nested ctx.dispatch.
+#[test]
+fn variant_target_outside_the_function_takes_the_smc_exit() {
+    let s = state(
+        &[0xb0, 0x0d, 0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3], // mov al, 0Dh; mov [1802h], al; ret
+        &[
+            (0x1800, &[0x49, 0x7f, 0xfd]), // dec ecx; jg 1800h
+            (0x1803, &[0xc3]),             // ret
+            (0x1810, &[0x42, 0xeb, 0xed]), // inc edx; jmp 1800h
+        ],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let text = func_text(&s, 0x1800);
+    assert!(!text.contains("ctx.dispatch("), "{text}");
+    assert!(!text.contains("return fn_"), "{text}");
+    assert!(!text.contains("regs.edx = inc(regs.edx"), "{text}");
+    // The variant's arm and any other bytes both exit to the interpreter.
+    let arm = text.split("== 0xd7f {").nth(1).unwrap_or_default();
+    assert!(
+        arm.trim_start().starts_with("return { ") && arm.contains("translation_gap(ctx, 0x1801"),
         "{text}"
     );
 }
