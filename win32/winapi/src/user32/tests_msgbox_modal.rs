@@ -89,7 +89,6 @@ fn with_hook(
     press: impl Fn(&mut Context, HWND) + 'static,
 ) -> std::rc::Rc<std::cell::Cell<u32>> {
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    let c = calls.clone();
     let press = std::rc::Rc::new(press);
     fn install(
         press: std::rc::Rc<dyn Fn(&mut Context, HWND)>,

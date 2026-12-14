@@ -132,6 +132,11 @@ fn call_from(ctx: &mut Context, chain: Vec<u32>, mut at: usize, code: i32, w: u3
 
 /// Wine: dlls/win32u/hook.c call_hooks: the first hook of `id` for this thread, which may pass
 /// the call on with CallNextHookEx; 0 when there is none.
+/// Whether this thread has a hook of `id` (so a caller can skip building its arguments).
+pub(crate) fn has_hooks(ctx: &Context, id: i32) -> bool {
+    !chain(id, ctx.thread_id).is_empty()
+}
+
 pub(crate) fn call_hooks(ctx: &mut Context, id: i32, code: i32, w: u32, l: u32) -> u32 {
     let chain = chain(id, ctx.thread_id);
     if chain.is_empty() {

@@ -17,6 +17,7 @@ mod dde;
 mod dialog;
 mod dialog_create;
 mod dialog_modal;
+mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
 mod display;

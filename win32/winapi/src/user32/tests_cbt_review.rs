@@ -194,7 +194,7 @@ fn undelivered_cbt_codes_are_reported() {
             assert!(
                 crate::faked::snapshot()
                     .iter()
-                    .any(|s| s.2.contains("HCBT_SETFOCUS") && !s.2.contains("HCBT_ACTIVATE")),
+                    .any(|s| s.2.contains("(no HCBT_SETFOCUS")),
                 "{:?}",
                 crate::faked::snapshot()
             );

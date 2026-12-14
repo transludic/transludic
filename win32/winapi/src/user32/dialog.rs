@@ -703,6 +703,8 @@ pub(crate) fn def_dlg_proc(
     // not called, as no procedure. A non-zero address that isn't code: logged, not called.)
     let result = if proc == 0 {
         0
+    } else if proc == super::dialog_wine::MSGBOX_DLG_PROC {
+        super::dialog_wine::msgbox_dlg_proc(ctx, hwnd, msg, w, l)
     } else if builtin_dlg_proc(ctx, proc).is_some() {
         crate::faked::faked!(
             "user32",
