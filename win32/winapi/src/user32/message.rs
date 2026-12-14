@@ -1078,6 +1078,15 @@ fn peek_message_w(
         return false;
     }
     if only_sent {
+        // The host's focus changes are this queue's only sent messages (activate::
+        // WM_HOST_FOCUS): delivered here as well, as Wine's peek_message processes sent
+        // messages whatever the mask (issue 1802).
+        if ctx.thread_id == MAIN_THREAD_ID {
+            if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
+                queue.poll_host();
+            }
+            deliver_host_focus(ctx);
+        }
         crate::gil::yield_now();
         return false;
     }
@@ -1175,7 +1184,13 @@ fn run_pump_hooks(ctx: &mut Context) {
 
 /// SetTimer's WM_TIMERs that are due, when nothing else is waiting (PeekMessage, GetMessage).
 fn queue_due_timers(queue: &mut MessageQueue) {
-    let timers = super::misc::due_timers(queue.messages.is_empty(), |hwnd, id| {
+    // (A host focus marker waiting is a sent message, not a posted one: it holds no timer
+    // back, issue 1802.)
+    let none_posted = queue
+        .messages
+        .iter()
+        .all(|q| q.msg.message == super::activate::WM_HOST_FOCUS);
+    let timers = super::misc::due_timers(none_posted, |hwnd, id| {
         queue
             .messages
             .iter()

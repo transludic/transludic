@@ -121,6 +121,8 @@ mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
 #[cfg(test)]
+mod tests_host_focus_sent;
+#[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
