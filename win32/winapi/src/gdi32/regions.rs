@@ -148,3 +148,17 @@ pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
     }
     r.rects.iter().any(overlaps) || (r.contains(left, top) && overlaps(&r.bounds()))
 }
+
+/// Wine: dlls/win32u/region.c NtGdiGetRgnBox: ERROR (0) for a handle that isn't a region;
+/// else the region's extents (all 0 when empty) and its type.
+#[win32_derive::dllexport]
+pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
+    let Some(r) = region(hrgn) else {
+        return RGN_ERROR;
+    };
+    if lprc.write(&mut ctx.memory, r.bounds()).is_none() {
+        crate::guest::bad_pointer("GetRgnBox", lprc.addr);
+        return RGN_ERROR;
+    }
+    region_type(&r)
+}
