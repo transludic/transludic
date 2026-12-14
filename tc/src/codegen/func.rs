@@ -1546,23 +1546,6 @@ impl<'a> CodeGen<'a> {
         )
     }
 
-    /// Leave the function for `to` through dispatch, with all of its state in ctx (as
-    /// gap_exit leaves for the interpreter).
-    fn dispatch_exit(&self, mode: &FnMode, to: u32) -> String {
-        let mut s = String::new();
-        if let Some(d) = self.fpu_depth.get() {
-            s.push_str(&Self::fpu_to_ctx(d));
-            s.push(' ');
-        }
-        if mode.fpu.is_some() {
-            s.push_str("ctx.cpu.fpu.cc = fcc; ");
-        }
-        format!(
-            "{s}{} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({to:#x});",
-            self.spill_full(mode)
-        )
-    }
-
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
