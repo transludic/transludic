@@ -691,7 +691,14 @@ impl<'a> CodeGen<'a> {
         // module another CodeGen last set it for.
         let n = super::sreg_index(sreg).unwrap_or(0);
         self.line(format!("ctx.set_sreg({n}, fp_sel);"));
-        self.line(self.set_op(instr, 0, "fp_off".into()));
+        // `lss esp`: translated code addresses the stack linearly, so esp is the offset plus
+        // the new ss's base, as after `mov ss; mov esp` (gen_instr; issue 1767).
+        let off = if sreg == Register::SS && instr.op0_register() == Register::ESP {
+            "fp_off.wrapping_add(ctx.seg_base(2))"
+        } else {
+            "fp_off"
+        };
+        self.line(self.set_op(instr, 0, off.into()));
     }
 }
 
