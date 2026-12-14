@@ -111,6 +111,8 @@ pub struct DC {
     /// them. Wine: dlls/win32u/dc.c alloc_dc_ptr (reset_bounds, disabled).
     pub(crate) bounds: crate::RECT,
     pub(crate) bounds_enabled: bool,
+    /// A metafile DC's recorder (CreateMetaFile, CreateEnhMetaFile: metafile.rs); None for others.
+    pub(crate) meta: Option<Box<super::metafile::Recorder>>,
 }
 
 impl DC {
@@ -140,6 +142,7 @@ impl DC {
             brush: HGDIOBJ::null(),
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
+            meta: None,
         }
     }
 

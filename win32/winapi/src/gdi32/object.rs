@@ -62,6 +62,8 @@ pub enum Object {
     Palette(Vec<u32>),
     /// A region (regions.rs).
     Region(crate::region::Region),
+    /// A closed metafile, WMF or EMF (metafile.rs).
+    Metafile(std::sync::Arc<super::metafile::MetafileBits>),
 }
 
 impl Object {
@@ -322,6 +324,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         }
         return false;
     }
+    super::metafile::forget_object(&mut state, ho);
     let selected = state
         .dcs
         .iter()
@@ -466,6 +469,8 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),
         Object::Region(r) => super::select_region(hdc, r),
+        // A metafile isn't selected (Wine: no select function for OBJ_METAFILE).
+        Object::Metafile(_) => HGDIOBJ::null(),
     }
 }
 
@@ -599,6 +604,10 @@ pub fn SetPaletteEntries(
 /// DC took an entry; the entries outlived their DCs).
 #[win32_derive::dllexport]
 pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
+    // A metafile DC records it; a WMF DC answers TRUE (metafile.rs).
+    if let Some(r) = super::metafile::record_select_palette(hdc, hpal) {
+        return HGDIOBJ::from_raw(r);
+    }
     {
         let gdi = gdi32::lock();
         if !matches!(gdi.objects.get(hpal), Some(Object::Palette(_))) || gdi.dcs.get(hdc).is_none()
@@ -655,8 +664,9 @@ pub(crate) fn forget_dc_palette(hdc: HDC) {
 /// How many entries of the selected palette changed the system palette: none (the screen's
 /// colors are DirectDraw's palette, or true color).
 #[win32_derive::dllexport]
-pub fn RealizePalette(_ctx: &mut Context, _hdc: HDC) -> u32 {
-    0
+pub fn RealizePalette(_ctx: &mut Context, hdc: HDC) -> u32 {
+    // A metafile DC records it: WMF answers TRUE, EMF 0 (metafile.rs).
+    super::metafile::record_realize_palette(hdc).unwrap_or(0)
 }
 
 #[cfg(test)]

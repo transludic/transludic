@@ -109,6 +109,29 @@ pub(crate) fn pattern_brush(hbm: HGDIOBJ) -> HGDIOBJ {
     )
 }
 
+/// Wine: dlls/gdi32/objects.c CreateDIBPatternBrushPt -> dlls/win32u/brush.c
+/// NtGdiCreateDIBBrush and store_brush_pattern (BS_DIBPATTERNPT: lbColor the colour usage,
+/// lbHatch the packed DIB): NULL for a NULL DIB. The pattern isn't drawn: the brush paints
+/// mid-grey (faked, as CreatePatternBrush's).
+#[win32_derive::dllexport]
+pub fn CreateDIBPatternBrushPt(_ctx: &mut Context, lpPackedDIB: u32, iUsage: u32) -> HGDIOBJ {
+    if lpPackedDIB == 0 {
+        return HGDIOBJ::null();
+    }
+    crate::faked::faked!(
+        "gdi32",
+        "DIB pattern brush (CreateDIBPatternBrushPt): its pattern isn't drawn, it paints mid-grey"
+    );
+    add_brush(
+        COLORREF::from_rgb(0x80, 0x80, 0x80),
+        LogBrush {
+            style: BS_DIBPATTERNPT,
+            color: iUsage,
+            hatch: lpPackedDIB,
+        },
+    )
+}
+
 /// Wine: dlls/gdi32/objects.c CreateHatchBrush -> dlls/win32u/brush.c
 /// NtGdiCreateHatchBrushInternal and store_brush_pattern: a style past HS_DIAGCROSS is a solid
 /// brush (style BS_SOLID, hatch 0), one from HS_API_MAX on is refused (NULL, last error left
