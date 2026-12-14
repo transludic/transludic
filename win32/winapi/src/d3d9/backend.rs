@@ -2040,8 +2040,19 @@ impl Backend {
                 Some(&entry) => entry,
                 None => {
                     // The bytes of vertices first..first+count of this stream.
-                    let start = addr + first * stride;
-                    let len = (count * stride.max(1)) as usize;
+                    // In u64: a count or StartVertex of the program's that overflows is past
+                    // the guest memory, like any other range it doesn't hold.
+                    let start =
+                        (addr as u64).saturating_add((first as u64).saturating_mul(stride as u64));
+                    let len = (count as u64).saturating_mul(stride.max(1) as u64);
+                    let (Ok(start), Ok(len)) = (u32::try_from(start), usize::try_from(len)) else {
+                        log::warn!(
+                            "d3d9: draw skipped: stream {} vertex range overflows",
+                            e.stream
+                        );
+                        self.enabled |= want;
+                        return false;
+                    };
                     // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive doesn't check the
                     // vertex range against the buffer (wined3d draws what is there); the UP
                     // draws copy from the program's pointer, which faults past the memory. A
@@ -2467,13 +2478,10 @@ impl Backend {
         };
         // D3DSHADE_FLAT: the vertices go in the order that puts Direct3D's shading vertex last
         // (glsl::flat_order), from the upload path below.
-        let flat = if Self::flat(ps) {
-            glsl::flat_order(d.prim, verts as usize)
-        } else {
-            None
-        };
-        if self.caching && flat.is_none() && self.draw_buffers(ctx, st, d, &locations, mode, verts)
-        {
+        // The order itself is built only after the upload path below has checked the draw's
+        // range against guest memory (the count is the program's).
+        let flat = Self::flat(ps) && glsl::flat_prim(d.prim);
+        if self.caching && !flat && self.draw_buffers(ctx, st, d, &locations, mode, verts) {
             if let Some(s) = self.stats.as_mut() {
                 s.buffer_draws += 1;
             }
@@ -2496,7 +2504,18 @@ impl Backend {
                 ) {
                     return;
                 }
-                match flat {
+                let order = if flat {
+                    match glsl::flat_order(d.prim, verts as usize) {
+                        Some(o) => Some(o),
+                        None => {
+                            log::warn!("d3d9: flat draw of {verts} vertices skipped: no memory");
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                match order {
                     _ if crate::bot::draws_skipped() => {}
                     None => unsafe { self.gl().draw_arrays(mode, 0, verts as i32) },
                     Some((mode, order)) => {
@@ -2579,9 +2598,16 @@ impl Backend {
                 }
                 let _ = gl;
                 let (mode, verts, idx) = match flat {
-                    None => (mode, verts, idx),
-                    Some((mode, order)) => {
+                    false => (mode, verts, idx),
+                    true => {
                         let n = isz as usize;
+                        // The indices read (checked against guest memory above), not the count.
+                        let Some((mode, order)) =
+                            glsl::flat_order(d.prim, idx.len().checked_div(n).unwrap_or(0))
+                        else {
+                            log::warn!("d3d9: flat draw of {verts} indices skipped: no memory");
+                            return;
+                        };
                         let mut out = Vec::with_capacity(idx.len());
                         for &i in &order {
                             let at = i.wrapping_mul(n);
