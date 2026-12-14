@@ -5552,10 +5552,18 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT palette_idx; const PALETTEENTRY *entries)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetPaletteEntries
     #[win32_derive::dllexport]
     pub fn SetPaletteEntries(ctx: &mut Context, _this: u32, palette_idx: u32, entries: u32) -> u32 {
         note("IDirect3DDevice9::SetPaletteEntries");
         let e: [[u8; 4]; 256] = ctx.memory.read(entries);
+        // Windows: without D3DPTEXTURECAPS_ALPHAPALETTE (not in device_caps' TextureCaps) a
+        // palette's peFlags must all be 0xff, D3DERR_INVALIDCALL otherwise (Wine:
+        // dlls/d3d9/tests/device.c test_set_palette; Wine's d3d9_device_SetPaletteEntries
+        // accepts any, a todo there).
+        if e.iter().any(|p| p[3] != 0xff) {
+            return D3DERR_INVALIDCALL;
+        }
         let mut st = lock();
         st.palettes.insert(palette_idx, e);
         if st.current_palette == palette_idx {
