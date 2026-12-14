@@ -339,19 +339,57 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
 /// When no interface has one left the surface is freed (ddraw_surface_release_iface), and a
 /// flipping chain dies with its root: the chain's reference on the attached (back buffer)
 /// surface is dropped too, freeing it unless the program still holds one (from
-/// GetAttachedSurface, which adds one, as real DirectDraw does).
+/// GetAttachedSurface, which adds one, as real DirectDraw does). A mipmap's sublevels and a
+/// cube map's other faces go with their root whatever the program still holds on them (Wine:
+/// ddraw_surface_cleanup destroys the implicit complex children; dsurface.c CubeMapTest:635
+/// finds none left after the root's release although CubeTestLvl2Enum kept references).
 pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
+    release_surface_as(ctx, addr, false)
+}
+
+/// release_surface; `force`: `addr`'s surface is freed whatever references it has left (a
+/// sublevel or face going with its root).
+fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
     let mut result = None;
     let mut next = Some(addr);
+    let mut force = force;
+    // Past the first surface: a chain member going with its root (`next`).
+    let mut chained = false;
     while let Some(addr) = next.take() {
         let (remaining, iface_left) = {
             let Some((surface, iface)) = surface_of(addr) else {
                 break;
             };
             let mut surface = surface.borrow_mut();
+            if std::mem::take(&mut force) {
+                surface.refs = 1;
+                surface.iface_refs.0.fill(0);
+                surface.iface_refs.set(iface, 1);
+            }
+            if std::mem::take(&mut chained) {
+                // DeleteAttachedSurface's extra references are not the program's: only those
+                // it took keep a back buffer alive past its root (b70f9d61).
+                let extra = std::mem::take(&mut surface.detach_extra);
+                let mut dropped = 0u32;
+                for (r, n) in surface.iface_refs.0.iter_mut().zip(extra.0) {
+                    let n = n.min(*r);
+                    *r = r.saturating_sub(n);
+                    dropped = dropped.saturating_add(n);
+                }
+                surface.refs = surface.refs.saturating_sub(dropped);
+            }
             surface.refs = surface.refs.saturating_sub(1);
             let r = surface.iface_refs.at(iface).saturating_sub(1);
             surface.iface_refs.set(iface, r);
+            // A Release by the program uses up the extra references first: they cannot exceed
+            // what is left on the interface, less the chain's own reference on the one the
+            // surface was created as.
+            let chain_ref = u32::from(surface.version == iface && surface.primary.is_some());
+            let extra = surface
+                .detach_extra
+                .at(iface)
+                .min(r.saturating_sub(chain_ref));
+            surface.detach_extra.set(iface, extra);
             (surface.refs, r)
         };
         result.get_or_insert(iface_left);
@@ -417,6 +455,8 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             let mut attached = attached.borrow_mut();
             attached.primary = None;
             next = Some(attached.addr);
+            force = attached.desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL != 0;
+            chained = true;
         }
         let gone_addr = surface.addr;
         drop(surface);
@@ -430,7 +470,7 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
                 f.primary = None;
                 f.addr
             };
-            release_surface(ctx, addr);
+            release_surface_as(ctx, addr, true);
         }
         // Explicitly attached surfaces lose the reference the attachment held.
         for e in explicit {
@@ -1068,6 +1108,7 @@ impl DirectDraw {
             overlay: None,
             explicit: Vec::new(),
             attached_by: None,
+            detach_extra: PerIface::default(),
             ring_root: None,
             faces: Vec::new(),
             flip_next: None,
@@ -1189,6 +1230,12 @@ pub struct Surface {
     /// on the interface it was attached through (`attached_by`).
     pub explicit: Vec<Rc<RefCell<Surface>>>,
     pub attached_by: Option<u32>,
+    /// References DeleteAttachedSurface added on this surface as the ring's next (Windows'
+    /// extra reference, surface::delete_attached_surface_inner), by interface. The program
+    /// never took them, so its flip chain's root still frees an implicit back buffer holding
+    /// them (ddraw1.c test_surface_attachment 6508; Wine ddraw_surface_cleanup):
+    /// release_surface_as discounts them there. A Release by the program uses them up first.
+    pub detach_extra: PerIface<6>,
     /// A flip chain's last back buffer: the front buffer, the chain's next after it (Wine:
     /// ddraw_surface_create sets the last surface's complex_array[0] to the root, closing the
     /// ring). Weak: the front buffer owns the chain.

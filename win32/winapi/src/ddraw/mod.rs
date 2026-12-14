@@ -28,6 +28,8 @@ mod tests_color_key;
 #[cfg(test)]
 mod tests_cubemap;
 #[cfg(test)]
+mod tests_cubemap_release;
+#[cfg(test)]
 mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_depth_fill;
@@ -37,6 +39,8 @@ mod tests_display_mode;
 mod tests_enum_surfaces;
 #[cfg(test)]
 mod tests_exclusive_mode;
+#[cfg(test)]
+mod tests_flip_detach_ref;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
