@@ -35,6 +35,8 @@ export interface TelemetryOptions {
 const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "load-failure", "webgpu", "gpucheck", "d3d9", "webgl", "log", "faked", "gpu-blocked", "unhandledrejection"]);
 /** A hosted session's failure reports at most (a program failing in a loop). */
 const MAX_CRASHES = 50;
+/** The failure kinds MAX_CRASHES counts (each also takes the log's tail with it). */
+const COUNTED = new Set(["fail", "error", "load-failure", "unhandledrejection"]);
 /** The program's log sent with a hosted session's failure: its last this many characters. */
 const CRASH_LOG = 4096;
 /** A post's body at most (keepalive's limit is 64 KiB, as is the telemetry server's). */
@@ -51,6 +53,9 @@ export class Telemetry {
   private held: boolean;
   private off = false;
   private crashes = 0;
+  /** The unhandled rejections' signatures already sent (gpuloss.ts watchRejections): a
+   * rejection in a loop is one report, not one per turn (issue 1826). */
+  private rejections = new Set<string>();
   /** Called with each failure sample (the coverage upload posts what ran before it). */
   onFail: (() => void) | undefined;
   /** Frame-to-frame intervals and the page's time per frame (drawing or replaying GL), in ms. */
@@ -92,7 +97,8 @@ export class Telemetry {
       ...options.start,
     });
     addEventListener("error", (e) => this.push({ kind: "error", message: String(e.message), at: `${e.filename}:${e.lineno}` }));
-    addEventListener("unhandledrejection", (e) => this.push({ kind: "error", message: String(e.reason) }));
+    // (Unhandled rejections: gpuloss.ts watchRejections sends each once, as "unhandledrejection",
+    // so not here as an "error" too: issue 1826.)
     // A hidden tab's timers and frames slow down: mark it, so those windows aren't misread.
     document.addEventListener("visibilitychange", () => this.push({ kind: "visibility", state: document.visibilityState }));
     // Page zoom and resizes (rotation, Safari's bars): what the player actually sees.
@@ -297,10 +303,15 @@ export class Telemetry {
   private push(sample: Sample): void {
     if (this.off) return;
     const kind = String(sample["kind"]);
+    if (kind === "unhandledrejection") {
+      const signature = String(sample["signature"] ?? `${sample["message"]} @ ${sample["at"]}`);
+      if (this.rejections.has(signature)) return;
+      this.rejections.add(signature);
+    }
     if (this.hosted) {
       // Never the input recording (a dev feature), and only crash reports unless sampled.
       if (kind === "input" || kind === "coverage" || (!this.sampled && !CRASH_KINDS.has(kind))) return;
-      if (kind === "fail" || kind === "error" || kind === "load-failure") {
+      if (COUNTED.has(kind)) {
         if (this.crashes++ >= MAX_CRASHES) return;
         // What the program logged before it: its tail (a sampled session sends all of it anyway).
         if (!this.sampled && this.log) {
@@ -368,16 +379,37 @@ function hostedParams(): string {
   return q ? `?${q}` : "";
 }
 
-/** localStorage's key for a visitor's choice: "off" (no telemetry from this browser) or LINK_LOGS. */
+/** localStorage's key for a visitor's choice: "off" (no telemetry from this browser). (An older
+ * "logs" there, a grant for every ?telemetry link, grants nothing now: issue 1826.) */
 const OPT_OUT_KEY = "theseus-telemetry";
-/** The visitor allowed ?telemetry links in this browser to send the log (the notice's "Allow"). */
-const LINK_LOGS = "logs";
+/** localStorage's key for the links the visitor allowed (the notice's "Allow"): a JSON list of
+ * linkKey, so the grant covers the link it was asked on, as the notice says, and no other. */
+const LINKS_KEY = "theseus-telemetry-links";
+/** The links kept allowed at most (the oldest go first). */
+const MAX_LINKS = 20;
 
 function storage(): Storage | undefined {
   try {
     return localStorage;
   } catch {
     return undefined;
+  }
+}
+
+/** A link, as its grant is kept: its parameters, sorted (?telemetry's value, the game, ?cov...). */
+export function linkKey(params: URLSearchParams): string {
+  const p = new URLSearchParams(params);
+  p.delete("notelemetry");
+  p.sort();
+  return p.toString();
+}
+
+function allowedLinks(): string[] {
+  try {
+    const v = JSON.parse(storage()?.getItem(LINKS_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((k): k is string => typeof k === "string") : [];
+  } catch {
+    return [];
   }
 }
 
@@ -390,17 +422,18 @@ function choice(): string | null {
 }
 
 /** Whether a hosted session also sends frame statistics, marks and the program's log: a random
- * `fraction` of sessions (`random` below it), or one opened with ?telemetry in a browser whose
- * visitor allowed that here before (allowLinkLogs, stored). The parameter alone does nothing, so a
- * link someone else shares never turns on log upload. */
+ * `fraction` of sessions (`random` below it), or one opened with a ?telemetry link whose asking
+ * the visitor allowed in this browser before (allowLinkLogs, stored). The parameter alone does
+ * nothing, so a link someone else shares never turns on log upload. */
 export function telemetrySampled(params: URLSearchParams, fraction: number, random = Math.random()): boolean {
-  return (params.has("telemetry") && choice() === LINK_LOGS) || random < fraction;
+  return (params.has("telemetry") && linkAllowed(params)) || random < fraction;
 }
 
-/** Whether this browser's visitor allowed links that ask for more (?telemetry, ?cov=1): the
- * notice's "Allow", stored until "Turn off". */
-export function linkAllowed(): boolean {
-  return choice() === LINK_LOGS;
+/** Whether this browser's visitor allowed this link (`params`) to send what it asks for
+ * (?telemetry, ?cov=1): the notice's "Allow" on it, stored until "Turn off". Another link,
+ * even another ?telemetry one, isn't. */
+export function linkAllowed(params: URLSearchParams): boolean {
+  return choice() !== "off" && allowedLinks().includes(linkKey(params));
 }
 
 /** What a link asks this browser to send beyond the usual ("?telemetry": the full log; "?cov=1":
@@ -413,11 +446,13 @@ export function linkAsk(params: URLSearchParams): string {
   return `This link (${asks.map((a) => a[0]).join(", ")}) asks to send ${asks.map((a) => a[1]).join(", and ")} from every session opened with it in this browser. `;
 }
 
-/** The notice's "Allow": links opened in this browser that ask for more (linkAsk) get it, until
- * "Turn off". */
-export function allowLinkLogs(): void {
+/** The notice's "Allow": this link (`params`, linkAsk) gets what it asks for, from every session
+ * opened with it in this browser, until "Turn off". */
+export function allowLinkLogs(params: URLSearchParams): void {
+  const key = linkKey(params);
+  const links = [...allowedLinks().filter((k) => k !== key), key].slice(-MAX_LINKS);
   try {
-    storage()?.setItem(OPT_OUT_KEY, LINK_LOGS);
+    storage()?.setItem(LINKS_KEY, JSON.stringify(links));
   } catch {}
 }
 
@@ -440,7 +475,7 @@ export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; 
   const pct = `${+(s.fraction * 100).toFixed(1)}%`;
   const log = "the game's full log (the text the game and the emulator print: files it opens, settings, warnings and errors)";
   const extra = s.byLink
-    ? `This session sends ${log} and performance statistics, because this browser allowed it for ?telemetry links. `
+    ? `This session sends ${log} and performance statistics, because this browser allowed it for this link. `
     : s.sampled
       ? `This session is one of a random ${pct} that also send ${log} and performance statistics. `
       : s.fraction > 0
@@ -490,18 +525,18 @@ export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | unde
   // about the beacon only.
   const show = (on: boolean) => {
     link.textContent = on ? "Turn off" : "Turn on";
-    const byLink = on && params.has("telemetry") && linkAllowed();
+    const byLink = on && params.has("telemetry") && linkAllowed(params);
     line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction, coverage, events: events !== "", telemetry: hasTelemetry }), link);
     // (The control a ?telemetry or ?cov=1 link needs: the parameter alone turns nothing on.)
     const ask = linkAsk(params);
-    if (on && ask && !linkAllowed()) {
+    if (on && ask && !linkAllowed(params)) {
       const allow = document.createElement("a");
       allow.href = "#";
       allow.id = "telemetry-allow";
       allow.textContent = "Allow";
       allow.onclick = (e) => {
         e.preventDefault();
-        allowLinkLogs();
+        allowLinkLogs(params);
         if (params.has("telemetry")) telemetry?.sampleThis();
         show(true);
       };
@@ -515,6 +550,7 @@ export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | unde
       telemetry?.disable();
       try {
         store?.setItem(OPT_OUT_KEY, "off");
+        store?.removeItem(LINKS_KEY);
       } catch {}
       show(false);
     } else {

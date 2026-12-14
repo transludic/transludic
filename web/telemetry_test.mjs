@@ -16,8 +16,9 @@ if (!process.features.typescript) {
 
 // The browser globals the constructor touches.
 const posts = [];
+const listeners = new Map();
 Object.assign(globalThis, {
-  addEventListener() {},
+  addEventListener(type, f) { listeners.set(type, [...(listeners.get(type) ?? []), f]); },
   document: { addEventListener() {}, visibilityState: "visible" },
   location: { search: "?exe=sc_prog&secret=1", href: "https://example.test/play.html" },
   devicePixelRatio: 2, innerWidth: 800, innerHeight: 600, crossOriginIsolated: true,
@@ -62,17 +63,48 @@ u.release();
 await u.flush();
 assert.deepEqual(kinds(), ["start", "gpu-blocked", "unhandledrejection"], "unsampled: gpu-blocked and unhandledrejection go");
 
+// Issue 1826: a rejection is sent once, as "unhandledrejection" (gpuloss.ts watchRejections), not
+// also as an "error" by the Telemetry's own listener.
+assert.equal(listeners.get("unhandledrejection"), undefined, "Telemetry doesn't listen for rejections itself");
+assert.ok(listeners.get("error")?.length, "(it still takes uncaught errors)");
+// Issue 1826: a rejection in a loop is one report per signature, and rejections count against the
+// session's cap (MAX_CRASHES, 50) with the other failures.
+posts.length = 0;
+const f = new Telemetry("https://example.test/api/telemetry", { hosted: true, sampled: false });
+for (let i = 0; i < 1000; i++) f.sample({ kind: "unhandledrejection", signature: "TypeError: x is N @ a.js", name: "TypeError", message: `x is ${i}`, at: "a.js:1:2" });
+f.release();
+await f.flush();
+assert.deepEqual(kinds(), ["start", "unhandledrejection"], "a loop: one report");
+posts.length = 0;
+const g = new Telemetry("https://example.test/api/telemetry", { hosted: true, sampled: false });
+for (let i = 0; i < 1000; i++) g.sample({ kind: "unhandledrejection", signature: `E${i}`, name: "Error", message: `E${i}`, at: "" });
+g.sample({ kind: "fail", fail: "trap" });
+g.release();
+await g.flush();
+assert.equal(kinds().filter((k) => k === "unhandledrejection").length, 50, "distinct rejections: capped at MAX_CRASHES");
+assert.ok(!kinds().includes("fail"), "and they use up the same cap");
+
 // Who sends the full log: a random fraction of sessions; a ?telemetry link only in a browser whose
 // visitor allowed it here before (stored). Someone else's link turns nothing on.
 const link = new URLSearchParams("?exe=sc_prog&telemetry");
 assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.05), true, "the random draw");
 assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.5), false);
 assert.equal(telemetrySampled(link, 0.1, 0.5), false, "a ?telemetry link alone samples nothing");
-allowLinkLogs();
-assert.equal(store.get("theseus-telemetry"), "logs");
+allowLinkLogs(link);
 assert.equal(telemetrySampled(link, 0.1, 0.5), true, "the link, in a browser that allowed it");
+assert.equal(telemetrySampled(new URLSearchParams("?telemetry&exe=sc_prog"), 0.1, 0.5), true, "the same link (its parameters in another order)");
 assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.5), false, "the opt-in alone: the random draw as usual");
 assert.equal(telemetrySampled(link, 0, 0.5), true);
+// Issue 1826: "Allow" says "this link", so it allows this link only: not another ?telemetry link
+// (another game, another token), and not an older all-links grant ("logs").
+assert.equal(telemetrySampled(new URLSearchParams("?exe=duk_prog&telemetry"), 0.1, 0.5), false, "another game's ?telemetry link");
+assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog&telemetry=abc"), 0.1, 0.5), false, "another token");
+store.set("theseus-telemetry", "off");
+assert.equal(telemetrySampled(link, 0.1, 0.5), false, "turned off: no link either");
+store.clear();
+store.set("theseus-telemetry", "logs");
+assert.equal(telemetrySampled(link, 0.1, 0.5), false, "the old all-links grant grants nothing");
+store.clear();
 store.clear();
 
 // The notice says that logs go, from how many sessions, what is in them, and how to turn it off.
@@ -130,8 +162,11 @@ assert.equal(linkAsk(new URLSearchParams("?exe=sc_prog")), "");
 assert.match(linkAsk(new URLSearchParams("?cov=1")), /^This link \(\?cov=1\) asks to send which parts of the game's code ran/);
 assert.match(linkAsk(new URLSearchParams("?telemetry&cov=1")), /\(\?telemetry, \?cov=1\).*full log.*code ran/);
 assert.equal(linkAsk(new URLSearchParams("?cov=0")), "");
-assert.equal(linkAllowed(), false);
-allowLinkLogs();
-assert.equal(linkAllowed(), true);
+const covLink = new URLSearchParams("?exe=sc_prog&cov=1");
+assert.equal(linkAllowed(covLink), false);
+allowLinkLogs(covLink);
+assert.equal(linkAllowed(covLink), true);
+assert.equal(linkAllowed(new URLSearchParams("?exe=duk_prog&cov=1")), false, "another link: not allowed");
+assert.match(noticeText({ on: true, sampled: true, byLink: true, fraction: 0.1 }), /allowed it for this link\./);
 store.clear();
 console.log("telemetry: ok");
