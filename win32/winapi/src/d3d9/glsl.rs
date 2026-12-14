@@ -69,24 +69,32 @@ pub fn flat_varyings(src: &str) -> String {
 /// None for points, which have one vertex each.
 // provenance: wine-informed ddraw tests test_shademode (expected colours per primitive type)
 pub fn flat_order(prim: u32, n: usize) -> Option<(u32, Vec<usize>)> {
-    let tris = |count: usize| count.saturating_sub(2);
+    // Positions stay below n (a draw's vertex count), so the wrapping operations never wrap.
+    let at = |i: usize, k: usize, d: usize| i.wrapping_mul(k).wrapping_add(d);
+    let tris = n.saturating_sub(2);
     let order: Vec<usize> = match prim {
-        2 => (0..n / 2).flat_map(|i| [2 * i + 1, 2 * i]).collect(),
-        3 => (0..n.saturating_sub(1)).flat_map(|i| [i + 1, i]).collect(),
+        2 => (0..n / 2)
+            .flat_map(|i| [at(i, 2, 1), at(i, 2, 0)])
+            .collect(),
+        3 => (0..n.saturating_sub(1))
+            .flat_map(|i| [at(i, 1, 1), i])
+            .collect(),
         4 => (0..n / 3)
-            .flat_map(|i| [3 * i + 1, 3 * i + 2, 3 * i])
+            .flat_map(|i| [at(i, 3, 1), at(i, 3, 2), at(i, 3, 0)])
             .collect(),
         // GL draws strip triangle i as (i, i+1, i+2), odd ones as (i+1, i, i+2).
-        5 => (0..tris(n))
+        5 => (0..tris)
             .flat_map(|i| {
                 if i & 1 == 0 {
-                    [i + 1, i + 2, i]
+                    [at(i, 1, 1), at(i, 1, 2), i]
                 } else {
-                    [i + 2, i + 1, i]
+                    [at(i, 1, 2), at(i, 1, 1), i]
                 }
             })
             .collect(),
-        6 => (0..tris(n)).flat_map(|i| [i + 2, 0, i + 1]).collect(),
+        6 => (0..tris)
+            .flat_map(|i| [at(i, 1, 2), 0, at(i, 1, 1)])
+            .collect(),
         _ => return None,
     };
     let mode = if prim <= 3 { 0x0001 } else { 0x0004 };

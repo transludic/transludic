@@ -1834,7 +1834,7 @@ impl Backend {
             0
         };
         // D3DSHADE_FLAT (1); GOURAUD and PHONG (which no hardware implements) interpolate.
-        let flat = r[rs::SHADEMODE] == 1 && !super::backend::webgpu();
+        let flat = r.get(rs::SHADEMODE) == Some(&1) && !super::backend::webgpu();
         glsl::FragCommon {
             alpha_func,
             fog,
@@ -2581,10 +2581,10 @@ impl Backend {
                 let (mode, verts, idx) = match flat {
                     None => (mode, verts, idx),
                     Some((mode, order)) => {
-                        let n = isz as usize;
-                        let mut out = Vec::with_capacity(order.len() * n);
+                        let chunks: Vec<&[u8]> = idx.chunks_exact(isz as usize).collect();
+                        let mut out = Vec::with_capacity(idx.len());
                         for &i in &order {
-                            if let Some(c) = idx.get(i * n..i * n + n) {
+                            if let Some(c) = chunks.get(i) {
                                 out.extend_from_slice(c);
                             }
                         }
