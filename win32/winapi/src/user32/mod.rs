@@ -15,6 +15,9 @@ mod cursor_file;
 mod cursor_file_tests;
 mod dde;
 mod dialog;
+mod dialog_create;
+mod dialog_modal;
+mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
 mod display;
@@ -75,6 +78,8 @@ mod scrollinfo_tests;
 #[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
+mod tests_cbt_activate;
+#[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
 mod tests_class_instance;
@@ -99,7 +104,11 @@ mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
+mod tests_dialog_create;
+#[cfg(test)]
 mod tests_dialog_keys;
+#[cfg(test)]
+mod tests_dialog_modal;
 #[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
@@ -112,6 +121,8 @@ mod tests_menu_bar;
 mod tests_mfc;
 #[cfg(test)]
 mod tests_msg_char_ansi;
+#[cfg(test)]
+mod tests_msgbox_modal;
 #[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]

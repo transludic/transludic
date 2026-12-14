@@ -238,7 +238,8 @@ pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
     timers.len() != n
 }
 
-// Wine: dlls/user32/msgbox.c MessageBoxA (the default button: message_box_answer)
+// Wine: dlls/user32/msgbox.c MessageBoxA (the default button: message_box_answer; under THE
+// SWITCH, dialog_modal.rs, the real box: dialog_wine.rs message_box)
 #[win32_derive::dllexport]
 pub fn MessageBoxA(
     ctx: &mut Context,
@@ -275,6 +276,18 @@ pub fn MessageBoxA(
     // Programs show fatal errors this way (UE1's appError, the C runtime's): a failure for
     // test runs (crash.rs).
     crate::crash::report_fatal(&caption, &text);
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let caption = (lpCaption.addr != 0).then_some(caption.as_str());
+        return super::dialog_wine::message_box(
+            ctx,
+            &rules,
+            strict,
+            _hWnd.to_raw(),
+            &text,
+            caption,
+            _uType,
+        );
+    }
     message_box_answer(_uType)
 }
 
@@ -336,7 +349,8 @@ pub fn GetActiveWindow(ctx: &mut Context) -> HWND {
     super::activate::get_active(ctx)
 }
 
-// Wine: dlls/user32/msgbox.c MessageBoxW (the default button: message_box_answer)
+// Wine: dlls/user32/msgbox.c MessageBoxW (the default button: message_box_answer; under THE
+// SWITCH, dialog_modal.rs, the real box: dialog_wine.rs message_box)
 #[win32_derive::dllexport]
 pub fn MessageBoxW(
     ctx: &mut Context,
@@ -369,6 +383,18 @@ pub fn MessageBoxW(
     };
     log::warn!("MessageBoxW: {caption} / {text}");
     crate::crash::report_fatal(&caption, &text);
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let caption = (lpCaption.addr != 0).then_some(caption.as_str());
+        return super::dialog_wine::message_box(
+            ctx,
+            &rules,
+            strict,
+            _hWnd.to_raw(),
+            &text,
+            caption,
+            _uType,
+        );
+    }
     message_box_answer(_uType)
 }
 
