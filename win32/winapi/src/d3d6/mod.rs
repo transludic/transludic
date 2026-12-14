@@ -700,9 +700,6 @@ pub(crate) fn ensure_device(ctx: &Context, width: u32, height: u32) {
     drop(st6);
     let mut st = d3d9::lock();
     d3d9::reset_states(&mut st, false, width, height);
-    // Wine: dlls/ddraw/main.c DDRAW_Create: WINED3D_LEGACY_FFP_LIGHTING unless IDirectDraw7
-    // (there's no IDirect3DDevice7 here).
-    st.legacy_lighting = true;
     drop(st);
     backend::init(ctx.thread_id, width, height);
 }

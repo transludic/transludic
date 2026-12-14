@@ -3385,6 +3385,7 @@ pub mod IDirect3D9 {
         );
         let mut state = lock();
         state.device = device;
+        state.legacy_lighting = false; // a d3d8/d3d9 device (d3d6 and d3dim set their own)
         state.present_params = pp;
         state.creation = [Adapter, DeviceType, hFocusWindow, BehaviorFlags];
         state.backbuffer = backbuffer;
