@@ -1163,20 +1163,20 @@ pub fn ToAsciiEx(
 }
 
 /// The character a key makes given a keyboard state (256 bytes, high bit = down, low bit of
-/// caps lock = toggled): 1 and the character, or 0 for keys that make none, a key release
-/// (scan code bit 15) and a NULL state.
-// Wine: dlls/win32u/input.c NtUserToUnicodeEx (0 for a NULL state; a release makes none) and
+/// caps lock = toggled): 1 and the character, or 0 for keys that make none and for a NULL
+/// state. (The scan code isn't looked at.)
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (0 for a NULL state) and
 // kbd_tables_vkey_to_wchar with the US tables; dlls/user32/tests/input.c test_ToAscii.
 #[win32_derive::dllexport]
 pub fn ToAscii(
     ctx: &mut Context,
     uVirtKey: u32,
-    uScanCode: u32,
+    _uScanCode: u32,
     lpKeyState: u32,
     lpChar: u32,
     _uFlags: u32,
 ) -> i32 {
-    if lpKeyState == 0 || uScanCode & 0x8000 != 0 {
+    if lpKeyState == 0 {
         return 0;
     }
     let m = mods_of(|vk| ctx.memory.read::<u8>(lpKeyState + vk as u32));
