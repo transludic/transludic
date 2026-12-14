@@ -69,6 +69,8 @@ mod tests_process_vertices;
 #[cfg(test)]
 mod tests_texture_load;
 #[cfg(test)]
+mod tests_viewport_get;
+#[cfg(test)]
 mod tests_viewports;
 
 pub use d3d::*;
