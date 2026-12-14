@@ -33,6 +33,15 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Image>> {
 /// loader test deletes and rewrites the same name; review of k32-fixes7 071dd0f0).
 static REFUSED: Mutex<Vec<(String, u32, u64)>> = Mutex::new(Vec::new());
 
+/// How many refusals are remembered for `full` (tests: a retry adds none).
+#[cfg(test)]
+pub(super) fn refusals_of(full_suffix: &str) -> usize {
+    refused()
+        .iter()
+        .filter(|(p, _, _)| p.to_ascii_lowercase().ends_with(full_suffix))
+        .count()
+}
+
 fn refused() -> std::sync::MutexGuard<'static, Vec<(String, u32, u64)>> {
     REFUSED
         .lock()
@@ -223,10 +232,11 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str, dont_resolve: bool) -
         {
             let mut refused = refused();
             refused.retain(|&(_, _, g)| g == generation);
-            // (A file refused for its code may still load without resolving.)
+            // (A file refused for its code, ERROR_MOD_NOT_FOUND, may still load without
+            // resolving; any other refusal stands.)
             if let Some(&(_, err, _)) = refused
                 .iter()
-                .filter(|_| !dont_resolve)
+                .filter(|&&(_, err, _)| !(dont_resolve && err == ERROR_MOD_NOT_FOUND))
                 .find(|(p, _, _)| p.eq_ignore_ascii_case(&full))
             {
                 super::set_last_error(err);
@@ -239,8 +249,12 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str, dont_resolve: bool) -
         return Some(match map(ctx, &full, &data, dont_resolve) {
             Ok(base) => base,
             Err(err) => {
-                if err != ERROR_NOT_ENOUGH_MEMORY {
-                    refused().push((full.clone(), err, generation));
+                let mut refused = refused();
+                let known = refused
+                    .iter()
+                    .any(|(p, e, _)| *e == err && p.eq_ignore_ascii_case(&full));
+                if err != ERROR_NOT_ENOUGH_MEMORY && !known {
+                    refused.push((full.clone(), err, generation));
                 }
                 super::set_last_error(err);
                 0

@@ -117,3 +117,139 @@ fn dont_resolve_module_is_on_the_loader_lists() {
         },
     );
 }
+
+static GAME_EXE: runtime::ModuleData = runtime::ModuleData {
+    name: "game.exe",
+    path: "C:\\Game\\game.exe",
+    base: 0x40_0000,
+    size: 0x1000,
+    entry: 0,
+    is_dll: false,
+    exports: &[],
+    ordinals: &[],
+    imports: &[],
+    resources: 0..0,
+    blocks: &[],
+    funcs: &[],
+    init: |_, _, _| {},
+};
+
+static GAME_DLL: runtime::ModuleData = runtime::ModuleData {
+    name: "code.dll",
+    path: "C:\\Game\\code.dll",
+    base: 0x10_0000,
+    size: 0x1000,
+    entry: 0,
+    is_dll: true,
+    exports: &[],
+    ordinals: &[],
+    imports: &[],
+    resources: 0..0,
+    blocks: &[],
+    funcs: &[],
+    init: |_, _, _| {},
+};
+
+/// Review 1 of k32wl, bug 1: a translated DLL loads whole under DONT_RESOLVE_DLL_REFERENCES (its
+/// imports are bound at translation), said through the faked registry, never silently.
+#[test]
+fn dont_resolve_of_a_translated_dll_is_faked() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dont_resolve_of_a_translated_dll_is_faked"
+        ),
+        || {
+            let mut ctx = crate::test_util::context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            crate::program::set_modules_for_tests(&[&GAME_EXE, &GAME_DLL]);
+            put_w(&mut ctx, 0x1100, "code.dll");
+            assert_eq!(LoadLibraryExW(&mut ctx, Ptr::new(0x1100), 0, 1), 0x10_0000);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "kernel32"
+                        && what.contains("DONT_RESOLVE_DLL_REFERENCES of a translated DLL")),
+                "no faked line"
+            );
+        },
+    );
+}
+
+/// Review 1 of k32wl, bug 2: DONT_RESOLVE_DLL_REFERENCES with LOAD_LIBRARY_AS_DATAFILE (0x2),
+/// _EXCLUSIVE (0x40) or AS_IMAGE_RESOURCE (0x20) takes the data-file path: a DLL file with code
+/// isn't mapped as a module.
+#[test]
+fn dont_resolve_with_a_datafile_flag_is_not_a_module() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dont_resolve_with_a_datafile_flag_is_not_a_module"
+        ),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32dontresolvedata", image_with_code());
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            for flag in [0x2, 0x40, 0x20] {
+                let _ = LoadLibraryExW(&mut ctx, Ptr::new(0x1100), 0, 1 | flag);
+                assert_eq!(GetModuleHandleW(&mut ctx, Ptr::new(0x1100)), 0, "{flag:#x}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// Review 1 of k32wl, bug 3: under DONT_RESOLVE_DLL_REFERENCES only the refusal for code is
+/// passed over; a file that isn't an image stays ERROR_BAD_EXE_FORMAT and retries remember it once.
+#[test]
+fn dont_resolve_retries_of_a_bad_file_add_no_refusals() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dont_resolve_retries_of_a_bad_file_add_no_refusals"
+        ),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32dontresolvebad", b"not a PE".to_vec());
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            for _ in 0..3 {
+                set_last_error(0xdead_beef);
+                assert_eq!(LoadLibraryExW(&mut ctx, Ptr::new(0x1100), 0, 1), 0);
+                assert_eq!(last_error(), 193); // ERROR_BAD_EXE_FORMAT
+            }
+            assert_eq!(super::image_file::refusals_of("\\1\\winetestdll.dll"), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// Review 1 of k32wl, bug 4: an entry's HashLinks point to itself; an insert into a list whose
+/// last link isn't guest memory fails whole: the head is unchanged and nothing is listed.
+#[test]
+fn ldr_entry_hash_links_and_failed_insert() {
+    in_own_process(
+        concat!(module_path!(), "::ldr_entry_hash_links_and_failed_insert"),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32ldrhash", image_with_code());
+            let ldr = 0x3000;
+            let heap = crate::heap::Heap::new(0x8000, 0x4000);
+            assert!(super::ldr::init(&mut ctx.memory, ldr));
+            let m = super::ldr::Module {
+                base: 0x5000_0000,
+                size: 0x1000,
+                entry_point: 0,
+                path: "C:\\x\\a.dll",
+                dll: true,
+            };
+            let e = super::ldr::add(&mut ctx.memory, &heap, ldr, &m).unwrap();
+            assert_eq!(r32(&ctx, e + 0x3c), e + 0x3c);
+            assert_eq!(r32(&ctx, e + 0x40), e + 0x3c);
+            // The load-order list's last link (its head's Blink) out of guest memory.
+            let head = ldr + 0x0c;
+            ctx.memory.write::<u32>(head + 4, 0xffff_fff0);
+            assert!(super::ldr::add(&mut ctx.memory, &heap, ldr, &m).is_none());
+            assert_eq!(r32(&ctx, head), e);
+            assert_eq!(r32(&ctx, head + 4), 0xffff_fff0);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}

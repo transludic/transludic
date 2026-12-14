@@ -419,7 +419,10 @@ pub fn LoadLibraryExW(
     }
     // Wine: kernel32 tests loader.c 2437-2456: DONT_RESOLVE_DLL_REFERENCES maps the DLL
     // without resolving its imports or running its code; LoadLibrary of it later finds it as is.
-    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0 && lpLibFileName.addr != 0 {
+    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0
+        && dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY == 0
+        && lpLibFileName.addr != 0
+    {
         if dwFlags & !DONT_RESOLVE_DLL_REFERENCES != 0 {
             crate::faked::faked!(
                 "kernel32",
@@ -454,7 +457,10 @@ pub fn LoadLibraryExA(
             return 0;
         }
     }
-    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0 && lpLibFileName.addr != 0 {
+    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0
+        && dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY == 0
+        && lpLibFileName.addr != 0
+    {
         if dwFlags & !DONT_RESOLVE_DLL_REFERENCES != 0 {
             crate::faked::faked!(
                 "kernel32",

@@ -25,6 +25,7 @@ const ENTRY_SIZE: u32 = 0xa0;
 const MEMORY_LINKS: u32 = 0x08;
 const INIT_LINKS: u32 = 0x10;
 const DLL_BASE: u32 = 0x18;
+const HASH_LINKS: u32 = 0x3c;
 /// LDR_IMAGE_IS_DLL (Wine winternl.h).
 const IMAGE_IS_DLL: u32 = 0x4;
 /// A walk of a list in guest memory (which the program can change) stops after this many.
@@ -47,9 +48,13 @@ fn init_list(mem: &mut Memory, head: u32) -> bool {
 
 /// Link `link` in at the end of the list at `head`.
 fn insert_tail(mem: &mut Memory, head: u32, link: u32) -> bool {
+    // Every pointer it rewrites is checked first: a failed insert changes no list.
     let Some(last) = r32(mem, head.wrapping_add(4)) else {
         return false;
     };
+    if r32(mem, last).is_none() {
+        return false;
+    }
     w32(mem, link, head)
         && w32(mem, link.wrapping_add(4), last)
         && w32(mem, last, link)
@@ -130,14 +135,23 @@ pub fn add(mem: &mut Memory, heap: &Heap, ldr: u32, m: &Module) -> Option<u32> {
         // LoadCount 1, TlsIndex 0 (no TLS set up: check_tls_index's "not initialized").
         && w32(mem, e.wrapping_add(0x38), 1)
         && init_list(mem, e.wrapping_add(INIT_LINKS))
-        && insert_tail(mem, ldr.wrapping_add(IN_LOAD_ORDER), e)
-        && insert_tail(
-            mem,
-            ldr.wrapping_add(IN_MEMORY_ORDER),
-            e.wrapping_add(MEMORY_LINKS),
-        );
+        && init_list(mem, e.wrapping_add(HASH_LINKS));
     if !ok {
         log::error!("LdrData: entry {e:#x} for {} isn't guest memory", m.path);
+        heap.free(mem, e);
+        return None;
+    }
+    if !insert_tail(mem, ldr.wrapping_add(IN_LOAD_ORDER), e) {
+        heap.free(mem, e);
+        return None;
+    }
+    if !insert_tail(
+        mem,
+        ldr.wrapping_add(IN_MEMORY_ORDER),
+        e.wrapping_add(MEMORY_LINKS),
+    ) {
+        unlink(mem, e);
+        heap.free(mem, e);
         return None;
     }
     Some(e)

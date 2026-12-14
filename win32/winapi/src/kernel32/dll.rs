@@ -389,6 +389,15 @@ pub(super) fn load_library_ex(ctx: &mut Context, filename: &str, dont_resolve: b
     // A translated module of the program: run its DllMain (with no lock held).
     match crate::program::load(ctx, filename) {
         Some(Ok(base)) => {
+            if dont_resolve {
+                // A translated DLL's imports are bound when it's translated, and it's set up
+                // whole: Windows would run none of it (DONT_RESOLVE_DLL_REFERENCES).
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "LoadLibraryEx DONT_RESOLVE_DLL_REFERENCES of a translated DLL: its DllMain runs and its imports are bound (loaded as LoadLibrary)"
+                );
+            }
             log_lookup(lookup_line("LoadLibrary", None, filename, base));
             return base;
         }
