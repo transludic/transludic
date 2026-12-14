@@ -39,11 +39,11 @@ pub(super) fn freed(name: &str, imported: impl FnOnce() -> bool) {
     let Some(n) = r.count.get_mut(name) else {
         return;
     };
-    if *n == 0 {
+    let Some(left) = n.checked_sub(1) else {
         return;
-    }
-    *n -= 1;
-    if *n == 0 && !imported() {
+    };
+    *n = left;
+    if left == 0 && !imported() {
         r.unloaded.insert(name.to_string());
     }
 }
