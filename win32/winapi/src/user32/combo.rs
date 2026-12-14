@@ -246,7 +246,7 @@ fn get_text_w(ctx: &mut Context, to: u32, msg: u32, w: u32, units: u32) -> Optio
         if n as i32 == LB_ERR {
             return None;
         }
-        let n = (n as usize).min((bytes.len() / 2).saturating_sub(1));
+        let n = (n as usize).min(bytes.len().wrapping_shr(1).saturating_sub(1));
         Some(
             (0..n as u32)
                 .map(|i| ctx.memory.read::<u16>(at.wrapping_add(i.wrapping_mul(2))))
@@ -964,9 +964,9 @@ fn paint(ctx: &mut Context, hwnd: u32, wdc: u32) {
                 let face = super::GetSysColorBrush(ctx, 15);
                 controls::fill(ctx, dc, b, face);
                 let arrow = super::GetSysColorBrush(ctx, 18);
-                let cx = b[0].wrapping_add(b[2].wrapping_sub(b[0]) / 2);
+                let cx = b[0].wrapping_add(b[2].wrapping_sub(b[0]).wrapping_shr(1));
                 let cy = b[1]
-                    .wrapping_add(b[3].wrapping_sub(b[1]) / 2)
+                    .wrapping_add(b[3].wrapping_sub(b[1]).wrapping_shr(1))
                     .wrapping_sub(1);
                 for k in 0..4i32 {
                     let y = cy.wrapping_add(k);
@@ -1274,7 +1274,11 @@ fn convert_case(ctx: &mut Context, hwnd: u32, l: u32, wide: bool) -> Option<Vec<
                 s.to_uppercase()
             };
             let u: Vec<u16> = t.encode_utf16().collect();
-            if u.len() == 1 { u[0] } else { c }
+            if u.len() == 1 {
+                u.first().copied().unwrap_or(c)
+            } else {
+                c
+            }
         })
         .collect();
     if wide {
