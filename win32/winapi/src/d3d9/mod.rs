@@ -2261,7 +2261,8 @@ fn level_count(this: u32) -> u32 {
     o.children.len() as u32 / faces
 }
 
-const D3DERR_MOREDATA: u32 = 0x8876_00a3;
+// Wine: include/d3d9.h D3DERR_MOREDATA, MAKE_D3DHRESULT(2151) (d3d8.h's is the same).
+const D3DERR_MOREDATA: u32 = 0x8876_0867;
 /// D3DSPD_IUNKNOWN: the data is an IUnknown pointer, held with a reference.
 const D3DSPD_IUNKNOWN: u32 = 1;
 
