@@ -303,9 +303,11 @@ pub(crate) fn set_active_window(
 /// make `hwnd`'s thread the foreground one with `hwnd` its active window; the desktop window
 /// leaves no thread in the foreground. The calling thread's own active window changes through
 /// set_active_window (with its messages); another thread's is set directly. FALSE with
-/// ERROR_INVALID_WINDOW_HANDLE for a handle that isn't a window. (Windows' foreground lock,
-/// which refuses a program that isn't in the foreground, doesn't apply: there's no other
-/// program.)
+/// ERROR_INVALID_WINDOW_HANDLE for a handle that isn't a window. The foreground lock applies
+/// only while another application has the foreground (the host's focus loss, issue 1799): then
+/// a window that has been the foreground one before can't take it back (FALSE,
+/// ERROR_ACCESS_DENIED); a window never made foreground may, once. The user switching back
+/// (regain_foreground) is the shell's call, made after the loss is cleared, so it isn't locked.
 pub(crate) fn set_foreground_window(
     ctx: &mut Context,
     hwnd: u32,
@@ -323,6 +325,21 @@ pub(crate) fn set_foreground_window(
     // server/window.c make_window_foreground: a child window can't be (is_child).
     if !desktop && style_vis(hwnd).is_some_and(|(s, _)| s & (WS_POPUP | WS_CHILD) == WS_CHILD) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    // Wine: server/queue.c DECL_HANDLER(set_foreground_window): a non-internal call is refused
+    // (STATUS_ACCESS_DENIED) when the window was made foreground before
+    // (server/window.c make_window_foreground's set_foreground), the caller's process isn't the
+    // foreground one and its input is older than the foreground's: the other application's
+    // input is taken as the newer (the program gets no input while it is in the background).
+    // Every caller here is a non-internal one in Wine (SetForegroundWindow, ShowWindow,
+    // SetFocus, activate_other_window).
+    if !desktop
+        && !first_set_foreground(hwnd)
+        && foreground_thread() == Some(OTHER_APP_THREAD)
+        && host_lost().is_some()
+    {
+        crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
     let thread = ctx.thread_id;
@@ -481,6 +498,23 @@ pub(crate) fn get_active(ctx: &Context) -> HWND {
 /// The thread of the application the host's focus loss gives the foreground to (another
 /// process's: no window or thread of the program has it). WM_ACTIVATEAPP(FALSE)'s lParam.
 pub(crate) const OTHER_APP_THREAD: u32 = 0x7fff_0626;
+
+/// The windows made foreground (or asked to be) so far: Wine's per-window set_foreground flag
+/// (server/window.c make_window_foreground). A handle a destroyed window had keeps its entry.
+static SET_FOREGROUND: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Records `hwnd` as made foreground; true when it hadn't been before.
+fn first_set_foreground(hwnd: u32) -> bool {
+    SET_FOREGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hwnd)
+}
+
+fn foreground_thread() -> Option<u32> {
+    state().windows.borrow().foreground
+}
 
 /// The internal message a host focus change waits as in the main thread's queue (a value no
 /// program posts: Wine's internal messages are 0x80000000 and up too). message.rs's
