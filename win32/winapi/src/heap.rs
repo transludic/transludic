@@ -334,6 +334,31 @@ impl Heap {
         }
     }
 
+    /// Grow the block at `addr` to `size` bytes where it is (HeapReAlloc's
+    /// HEAP_REALLOC_IN_PLACE_ONLY): within its 8-byte units, or into the free space right after
+    /// it (FreeList::grow_in_place). False, the block untouched, when it can't; a big block
+    /// (BIG) never grows. The new bytes are left as they were.
+    pub fn grow_in_place(&self, mem: &mut Memory, addr: u32, size: u32) -> bool {
+        if self.big.borrow().contains_key(&addr) {
+            return false;
+        }
+        let at = addr - 4;
+        let old_block = mem.read::<u32>(at) & !BINNED & !SLACK;
+        let Some(new_block) = size.checked_add(4 + SLACK).map(|b| b & !SLACK) else {
+            return false;
+        };
+        if new_block > old_block
+            && !self
+                .freelist
+                .borrow_mut()
+                .grow_in_place(mem, at, old_block, new_block)
+        {
+            return false;
+        }
+        mem.write::<u32>(at, new_block | (new_block - 4 - size));
+        true
+    }
+
     pub fn free(&self, mem: &mut Memory, addr: u32) {
         if let Some(range) = self.big.borrow_mut().remove(&addr) {
             pool_give(range);
@@ -356,6 +381,9 @@ impl Heap {
 struct FreeList {
     nodes: Vec<FreeNode>,
     bins: std::collections::HashMap<u32, Vec<u32>>,
+    /// The headers of the live blocks allocated as large blocks (LARGE_BLOCK), which never grow
+    /// in place (grow_in_place).
+    large: std::collections::BTreeSet<u32>,
     /// The heap's first address, its size (all segments), and the end of the highest block
     /// handed out so far, logged as it grows (for sizing the guest memory per program: runtime
     /// GUEST_SIZE).
@@ -391,6 +419,7 @@ impl FreeList {
         FreeList {
             nodes: vec![FreeNode { addr: start, size }],
             bins: Default::default(),
+            large: Default::default(),
             base: addr,
             size,
             top: addr,
@@ -479,7 +508,59 @@ impl FreeList {
             runtime::note_guest_top(end);
         }
         mem.write::<u32>(addr, header);
+        if size >= LARGE_BLOCK {
+            self.large.insert(addr);
+        }
         Some(addr + 4)
+    }
+
+    /// Grow the block with its header at `at` from `old_block` to `new_block` bytes (8-byte
+    /// units, header included) where it is, taking the start of the free space right after it;
+    /// false, the block untouched, when that space isn't free or is too small.
+    // provenance: wine-informed dlls/ntdll/heap.c heap_resize_in_place, heap_resize_block
+    // Wine grows a block in place only into the free block that follows it (the free blocks
+    // there are coalesced: this list's bins aren't, so binned neighbours are put back into the
+    // list first), never a small block into a large one (HEAP_MIN_LARGE_BLOCK_SIZE). A large
+    // block doesn't grow: Windows decommits a shrunk large block's pages and fails to grow it
+    // back (dlls/kernel32/tests/heap.c 418-426, todo_wine: Wine's large blocks keep their size).
+    fn grow_in_place(&mut self, mem: &mut Memory, at: u32, old_block: u32, new_block: u32) -> bool {
+        if new_block >= LARGE_BLOCK || self.large.contains(&at) {
+            return false;
+        }
+        let end = at + old_block;
+        let need = new_block - old_block;
+        loop {
+            let i = self.nodes.partition_point(|n| n.addr < end);
+            let mut cur = end;
+            if let Some(n) = self.nodes.get_mut(i).filter(|n| n.addr == end) {
+                if n.size >= need {
+                    n.addr += need;
+                    n.size -= need;
+                    if n.size == 0 {
+                        self.nodes.remove(i);
+                    }
+                    let top = at + new_block;
+                    if top > self.top {
+                        self.top = top;
+                        runtime::note_guest_top(top);
+                    }
+                    return true;
+                }
+                cur = n.addr + n.size;
+            }
+            // A binned free block right after the free space: back into the list (it coalesces
+            // with what's before it) and look again.
+            let binned = self.bins.iter_mut().find_map(|(&s, v)| {
+                let p = v.iter().position(|&a| a == cur)?;
+                v.swap_remove(p);
+                Some(s)
+            });
+            let Some(s) = binned else {
+                return false;
+            };
+            mem.write::<u32>(cur, s);
+            self.release(mem, cur);
+        }
     }
 
     fn free(&mut self, mem: &mut Memory, addr: u32) {
@@ -488,6 +569,9 @@ impl FreeList {
         if header & BINNED != 0 {
             log::warn!("ignoring double free");
             return;
+        }
+        if !self.large.is_empty() {
+            self.large.remove(&addr);
         }
         let size = header & !SLACK;
         if size <= BIN_MAX {

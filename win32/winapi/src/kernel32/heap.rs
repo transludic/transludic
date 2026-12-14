@@ -216,19 +216,29 @@ fn heap_realloc(
     let old_size = heap.size(mem, addr);
     if flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
-        // new size (HeapSize, _msize); a growth fails.
+        // new size (HeapSize, _msize).
         if bytes > old_size {
-            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap
-            // Wine (RtlReAllocateHeap) grows a block in place when the space after it is free
-            // (dlls/kernel32/tests/heap.c: HEAP_REALLOC_IN_PLACE_ONLY to 3/2 the size succeeds);
-            // this heap doesn't, so the growth fails where Wine's may succeed. Reported.
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY) growth: refused where Wine grows into free space after the block"
-            );
-            kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
+            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap, heap_resize_block
+            // A growth takes the free space right after the block (Heap::grow_in_place), the
+            // new bytes zeroed with HEAP_ZERO_MEMORY (Wine initialize_block); without room,
+            // NULL with ERROR_NOT_ENOUGH_MEMORY and the block as it was (dlls/kernel32/tests/
+            // heap.c 398-402, 418-426).
+            if !heap.grow_in_place(mem, addr, bytes) {
+                kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            if flags.contains(HEAP_FLAGS::ZERO_MEMORY) {
+                // (The grown block is guest memory: Heap::grow_in_place took it from the heap.)
+                if !crate::guest::fill(
+                    mem,
+                    addr.wrapping_add(old_size),
+                    (bytes - old_size) as usize,
+                    0,
+                ) {
+                    log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
+                }
+            }
+            return addr;
         }
         heap.shrink(mem, addr, bytes);
         return addr;
@@ -629,8 +639,8 @@ mod tests {
 
     /// HEAP_REALLOC_IN_PLACE_ONLY (_expand): the same size or a shrink keeps the block and
     /// HeapSize reports the new size, whether it stays within the block's 8-byte units or frees
-    /// some of them; a growth fails (a reported divergence: Wine may grow in place). The freed
-    /// tail is usable again.
+    /// some of them; a growth within the block's 8-byte units keeps it too (Wine
+    /// heap_resize_block). The freed tail is usable again.
     #[test]
     fn realloc_in_place_shrink_updates_size() {
         let mut mem = memory();
@@ -661,8 +671,10 @@ mod tests {
         assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 10), a);
         assert_eq!(heap.size(&mut mem, a), 10);
         assert!(mem[a..][..10].iter().all(|&b| b == 0x11));
-        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 11), 0);
-        assert_eq!(heap.size(&mut mem, a), 10);
+        // provenance: wine-informed dlls/ntdll/heap.c heap_resize_block
+        // (A growth within the block's units: Wine's heap_resize_block keeps the block.)
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 11), a);
+        assert_eq!(heap.size(&mut mem, a), 11);
 
         // The 104 - 16 = 88 bytes freed between `a` and `fence` hold an 84-byte block.
         let b = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 84);
