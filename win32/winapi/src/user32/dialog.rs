@@ -293,23 +293,68 @@ pub fn DialogBoxIndirectParamA(
     )
 }
 
-/// A modeless dialog from a template in memory: none is created.
+/// A modeless dialog from a template in memory: the dialog and its controls (dialog_create).
+// Wine: dlls/user32/dialog.c CreateDialogIndirectParamA (DIALOG_CreateIndirect)
 #[win32_derive::dllexport]
 pub fn CreateDialogIndirectParamA(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
     lpTemplate: u32,
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
-    _dwInitParam: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
 ) -> HWND {
-    log::warn!("CreateDialogIndirectParamA(template at {lpTemplate:#x}): not created");
-    // (Issue 1032: logged only as a warning.)
-    crate::faked::faked!(
-        "user32",
-        "CreateDialogIndirectParam: no dialog is created (NULL)"
-    );
-    HWND::null()
+    super::dialog_create::create_indirect(
+        ctx,
+        hInstance,
+        lpTemplate,
+        hWndParent.to_raw(),
+        lpDialogFunc.addr,
+        dwInitParam,
+        false,
+    )
+}
+
+/// The guest address of dialog resource `p` (a name or MAKEINTRESOURCE) in `module`.
+fn named_template_at(ctx: &Context, module: u32, p: u32, wide: bool) -> Option<u32> {
+    let name: Vec<u16>;
+    let rname = if p < 0x1_0000 {
+        exe::ResourceName::Id(p)
+    } else {
+        name = template_name(ctx, p, wide).encode_utf16().collect();
+        exe::ResourceName::Name(widestring::U16Str::from_slice(&name))
+    };
+    let state = crate::kernel32::lock();
+    let b = state.find_resource_in(ctx, module, exe::ResourceName::Id(RT_DIALOG), rname)?;
+    // (The resource is a slice of guest memory: its offset there is its address.)
+    let off = (b.as_ptr() as usize).checked_sub(ctx.memory.bytes.as_ptr() as usize)?;
+    u32::try_from(off).ok()
+}
+
+/// CreateDialogParamA/W: the template's dialog (dialog_create); without a template, the old
+/// stand-in dialog without controls (faked, create_dialog).
+fn create_dialog_param(
+    ctx: &mut Context,
+    hinstance: u32,
+    template: u32,
+    parent: HWND,
+    dlgproc: u32,
+    param: u32,
+    wide: bool,
+) -> HWND {
+    if let Some(at) = named_template_at(ctx, hinstance, template, wide) {
+        return super::dialog_create::create_indirect(
+            ctx,
+            hinstance,
+            at,
+            parent.to_raw(),
+            dlgproc,
+            param,
+            wide,
+        );
+    }
+    no_dialog_controls(); // (no template: no controls; issue 1032)
+    super::create_dialog(ctx, parent.to_raw(), dlgproc, param, wide, None)
 }
 
 // Wine: dlls/user32/dialog.c CheckDlgButton (through GetDlgItem's control: none here, no_dialog_controls)
@@ -908,19 +953,14 @@ pub fn CreateDialogParamA(
     lpDialogFunc: u32, /* DLGPROC */
     dwInitParam: u32,
 ) -> HWND {
-    no_dialog_controls(); // (no controls are made from the template: issue 1032)
-    // (Its default push button's id: the dialog's idResult, as DIALOG_CreateControls.)
-    let default_id = named_template(ctx, hInstance, lpTemplateName, false)
-        .as_deref()
-        .and_then(parse_template)
-        .and_then(|t| t.default_id);
-    super::create_dialog(
+    create_dialog_param(
         ctx,
-        hWndParent.to_raw(),
+        hInstance,
+        lpTemplateName,
+        hWndParent,
         lpDialogFunc,
         dwInitParam,
         false,
-        default_id,
     )
 }
 
@@ -934,19 +974,14 @@ pub fn CreateDialogParamW(
     lpDialogFunc: u32, /* DLGPROC */
     dwInitParam: u32,
 ) -> HWND {
-    no_dialog_controls(); // (no controls are made from the template: issue 1032)
-    // (Its default push button's id: the dialog's idResult, as DIALOG_CreateControls.)
-    let default_id = named_template(ctx, hInstance, lpTemplateName, true)
-        .as_deref()
-        .and_then(parse_template)
-        .and_then(|t| t.default_id);
-    super::create_dialog(
+    create_dialog_param(
         ctx,
-        hWndParent.to_raw(),
+        hInstance,
+        lpTemplateName,
+        hWndParent,
         lpDialogFunc,
         dwInitParam,
         true,
-        default_id,
     )
 }
 
