@@ -34,9 +34,11 @@ impl IMAGE_RESOURCE_DIRECTORY {
         let Ok((header, body)) = <IMAGE_RESOURCE_DIRECTORY>::read_from_prefix(mem) else {
             return iter_pod_n::<IMAGE_RESOURCE_DIRECTORY_ENTRY>(&[], 0, 0);
         };
-        let count = (header.NumberOfIdEntries + header.NumberOfNamedEntries) as u32;
-        // Entries are in memory immediately after the directory.
-        iter_pod_n::<IMAGE_RESOURCE_DIRECTORY_ENTRY>(body, 0, count)
+        let count = u32::from(header.NumberOfIdEntries) + u32::from(header.NumberOfNamedEntries);
+        // Entries are in memory immediately after the directory; a directory counting more than
+        // its section holds (a truncated .rsrc read from a file, issue 1813) yields those it has.
+        let have = (body.len() / size_of::<IMAGE_RESOURCE_DIRECTORY_ENTRY>()) as u32;
+        iter_pod_n::<IMAGE_RESOURCE_DIRECTORY_ENTRY>(body, 0, count.min(have))
     }
 }
 
@@ -67,8 +69,18 @@ impl<'a> PartialEq for ResourceName<'a> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Name(name), Self::Name(name_other)) => {
-                name.to_string().unwrap().to_ascii_lowercase()
-                    == name_other.to_string().unwrap().to_ascii_lowercase()
+                // Unpaired surrogates compare as themselves (ASCII case folding only).
+                let fold = |c: &u16| {
+                    if (0x41..=0x5a).contains(c) {
+                        c + 0x20
+                    } else {
+                        *c
+                    }
+                };
+                name.as_slice()
+                    .iter()
+                    .map(fold)
+                    .eq(name_other.as_slice().iter().map(fold))
             }
             (Self::Id(id), Self::Id(id_other)) => id == id_other,
             _ => false,
@@ -82,33 +94,36 @@ enum ResourceValue<'a> {
 }
 
 impl IMAGE_RESOURCE_DIRECTORY_ENTRY {
-    fn name<'a>(&self, section: &'a [u8]) -> ResourceName<'a> {
+    /// None: a name outside the section (a malformed .rsrc).
+    fn name<'a>(&self, section: &'a [u8]) -> Option<ResourceName<'a>> {
         let is_id = self.Name >> 31 == 0;
         let val = self.Name & 0x7FFF_FFFF;
         if is_id {
-            ResourceName::Id(val)
+            Some(ResourceName::Id(val))
         } else {
-            let buf = &section[val as usize..];
-            let (len, buf) = <u16>::read_from_prefix(buf).unwrap();
-            let buf = <[u16]>::ref_from_bytes(&buf[..len as usize * 2]).unwrap();
-            let name = U16Str::from_slice(buf);
-            ResourceName::Name(name)
+            let buf = section.get(val as usize..)?;
+            let (len, buf) = <u16>::read_from_prefix(buf).ok()?;
+            let buf = <[u16]>::ref_from_bytes(buf.get(..len as usize * 2)?).ok()?;
+            Some(ResourceName::Name(U16Str::from_slice(buf)))
         }
     }
 
-    fn value<'a>(&self, section: &'a [u8]) -> ResourceValue<'a> {
+    /// None: a value outside the section.
+    fn value<'a>(&self, section: &'a [u8]) -> Option<ResourceValue<'a>> {
         let is_directory = self.OffsetToData >> 31 == 1;
         let offset = self.OffsetToData & 0x7FFF_FFFF;
-        let data = &section[offset as usize..];
+        let data = section.get(offset as usize..)?;
         if is_directory {
-            ResourceValue::Dir(data)
+            Some(ResourceValue::Dir(data))
         } else {
-            ResourceValue::Data(
-                <IMAGE_RESOURCE_DATA_ENTRY>::read_from_prefix(data)
-                    .unwrap()
-                    .0,
-            )
+            Some(ResourceValue::Data(
+                <IMAGE_RESOURCE_DATA_ENTRY>::read_from_prefix(data).ok()?.0,
+            ))
         }
+    }
+
+    fn is(&self, section: &[u8], query: &ResourceName) -> bool {
+        self.name(section).as_ref() == Some(query)
     }
 }
 
@@ -132,33 +147,27 @@ pub fn find_resource(
     // are always exactly three levels with known semantics.
     let mut dir = IMAGE_RESOURCE_DIRECTORY::entries(section);
 
-    let etype = dir.find(|entry| entry.name(section) == query_type)?;
-    let mut dir = match etype.value(section) {
-        ResourceValue::Dir(dir) => IMAGE_RESOURCE_DIRECTORY::entries(dir),
-        _ => todo!(),
+    // A malformed .rsrc (data where a directory belongs, or the reverse) is "not found".
+    let etype = dir.find(|entry| entry.is(section, &query_type))?;
+    let Some(ResourceValue::Dir(dir)) = etype.value(section) else {
+        return None;
     };
-
-    let eid = dir.find(|entry| entry.name(section) == query_id)?;
-    let dir = match eid.value(section) {
-        ResourceValue::Dir(dir) => IMAGE_RESOURCE_DIRECTORY::entries(dir),
-        _ => todo!(),
+    let eid = IMAGE_RESOURCE_DIRECTORY::entries(dir).find(|entry| entry.is(section, &query_id))?;
+    let Some(ResourceValue::Dir(dir)) = eid.value(section) else {
+        return None;
     };
 
     // One entry per language: US English (the locale winapi reports), else language-neutral,
     // else the first. Halo's Strings.dll has eight languages, and only its English strings are
     // complete.
-    let langs: Vec<_> = dir.collect();
-    let lang = |id: u32| {
-        langs
-            .iter()
-            .find(|e| e.name(section) == ResourceName::Id(id))
-    };
+    let langs: Vec<_> = IMAGE_RESOURCE_DIRECTORY::entries(dir).collect();
+    let lang = |id: u32| langs.iter().find(|e| e.is(section, &ResourceName::Id(id)));
     let first = lang(0x409).or_else(|| lang(0)).or(langs.first())?;
-    let data = match first.value(section) {
-        ResourceValue::Data(data) => data,
-        _ => todo!(),
+    let Some(ResourceValue::Data(data)) = first.value(section) else {
+        return None;
     };
-    Some(data.OffsetToData..(data.OffsetToData + data.Size))
+    let end = data.OffsetToData.checked_add(data.Size)?;
+    Some(data.OffsetToData..end)
 }
 
 /// The language ids of a resource (its third directory level), in directory order:
@@ -171,15 +180,15 @@ pub fn resource_languages(
 ) -> Result<Vec<u32>, u32> {
     let mut dir = IMAGE_RESOURCE_DIRECTORY::entries(section);
     let etype = dir
-        .find(|entry| entry.name(section) == query_type)
+        .find(|entry| entry.is(section, &query_type))
         .ok_or(1813u32)?;
-    let ResourceValue::Dir(names) = etype.value(section) else {
+    let Some(ResourceValue::Dir(names)) = etype.value(section) else {
         return Err(1813);
     };
     let eid = IMAGE_RESOURCE_DIRECTORY::entries(names)
-        .find(|entry| entry.name(section) == query_id)
+        .find(|entry| entry.is(section, &query_id))
         .ok_or(1814u32)?;
-    let ResourceValue::Dir(langs) = eid.value(section) else {
+    let Some(ResourceValue::Dir(langs)) = eid.value(section) else {
         return Err(1814);
     };
     Ok(IMAGE_RESOURCE_DIRECTORY::entries(langs)
