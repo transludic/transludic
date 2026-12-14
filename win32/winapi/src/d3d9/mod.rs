@@ -5469,9 +5469,8 @@ pub mod IDirect3DDevice9 {
     /// HRESULT (DWORD* pNumPasses): as Wine's, D3DERR_UNSUPPORTEDTEXTUREFILTER while any
     /// sampler's MINFILTER or MAGFILTER is D3DTEXF_NONE, D3DERR_CONFLICTINGRENDERSTATE when depth
     /// or stencil is on and the depth-stencil surface is smaller than render target 0; else one
-    /// pass. A failure leaves *pNumPasses as it was (Wine's test_filter checks both).
-    /// Wine's E_FAIL for a non-filterable texture with a filter other than point isn't here:
-    /// every format winapi offers answers D3DUSAGE_QUERY_FILTER, so there's no such texture.
+    /// pass. A failure leaves *pNumPasses as it was (Wine's test_filter checks both). E_FAIL for
+    /// a bound texture that can't be filtered with a filter other than point.
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_validate_device
     // Wine: dlls/wined3d/device.c wined3d_device_validate_device (d3d9/device.c
     // d3d9_device_ValidateDevice); checks: dlls/d3d9/tests/device.c test_filter.
@@ -5495,6 +5494,44 @@ pub mod IDirect3DDevice9 {
                 || t.get(D3DSAMP_MAGFILTER) == Some(&D3DTEXF_NONE)
         }) {
             return D3DERR_UNSUPPORTEDTEXTUREFILTER;
+        }
+        // A bound texture whose format can't be filtered (CheckDeviceFormat's
+        // D3DUSAGE_QUERY_FILTER fails for it: A32B32G32R32F on the GL backend) samples with
+        // point filters only: E_FAIL otherwise (Wine: wined3d_device_validate_device, after the
+        // D3DTEXF_NONE checks, sampler by sampler; here those come first for every sampler).
+        const E_FAIL: u32 = 0x8000_4005;
+        const D3DTEXF_POINT: u32 = 1;
+        const D3DSAMP_MIPFILTER: usize = 7;
+        let webgpu = backend::webgpu();
+        for (&stage, &tex) in &st.textures {
+            let Some(o) = st.objects.get(&tex) else {
+                continue;
+            };
+            // D3DRTYPE_TEXTURE 3, VOLUMETEXTURE 4, CUBETEXTURE 5.
+            let rtype = match o.kind {
+                Some(Kind::VolumeTexture) => 4,
+                Some(Kind::CubeTexture) => 5,
+                _ => 3,
+            };
+            let filters = check_format(
+                0,
+                D3DFMT_X8R8G8B8,
+                usage_bits::QUERY_FILTER,
+                rtype,
+                o.format,
+                webgpu,
+            ) == S_OK;
+            let Some(t) = sampler_index(stage).and_then(|i| st.sampler_states.get(i)) else {
+                continue;
+            };
+            let f = |i: usize| t.get(i).copied().unwrap_or(D3DTEXF_POINT);
+            if !filters
+                && (f(D3DSAMP_MAGFILTER) != D3DTEXF_POINT
+                    || f(D3DSAMP_MINFILTER) != D3DTEXF_POINT
+                    || !matches!(f(D3DSAMP_MIPFILTER), D3DTEXF_NONE | D3DTEXF_POINT))
+            {
+                return E_FAIL;
+            }
         }
         let rs = |i: usize| st.render_states.get(i).copied().unwrap_or(0);
         // D3DRS_ZENABLE 7, D3DRS_ZWRITEENABLE 14, D3DRS_STENCILENABLE 52.
