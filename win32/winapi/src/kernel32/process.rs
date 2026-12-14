@@ -127,7 +127,7 @@ impl kernel32::State {
         let chars = command_line.len().saturating_sub(1); // without the NUL
         params.CommandLine = UNICODE_STRING {
             Length: (chars * 2) as u16,
-            MaximumLength: (len * 2) as u16,
+            MaximumLength: (command_line.len() * 2) as u16, // with the NUL
             Buffer: self.command_line.command_line_16,
         };
 
