@@ -90,12 +90,47 @@ fn body() {
     assert!(HeapFree(ctx, HEAP, 0, Ptr::new(t)));
     assert!(HeapFree(ctx, HEAP, 0, Ptr::new(f)));
     assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+}
+
+/// On a heap with room for it: a small block never grows in place into a large one (oracle:
+/// "grow 0x1000->0x80000 (large): null=1 err=8 size=0x1000"; the room was there, a 0x80000
+/// block allocates), and heap.c 418-426 (alloc_size 0x20000 on 32-bit; todo_wine: Windows'
+/// answer): a 1 MB (large) block shrunk in place to 0x30000 doesn't grow back in place to
+/// 0x40000, NULL with ERROR_NOT_ENOUGH_MEMORY, though its freed tail is right after it.
+#[test]
+fn in_place_growth_never_makes_or_regrows_a_large_block() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::in_place_growth_never_makes_or_regrows_a_large_block"
+        ),
+        large_body,
+    );
+}
+
+fn large_body() {
+    let mut ctx = context_of(0x230000);
+    kernel32::init_state(0, 0..0);
+    kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0x200000);
+    let ctx = &mut ctx;
 
     // Small to large.
     let p = alloc(ctx, 0x1000);
     assert_eq!(realloc(ctx, IN_PLACE, p, 0x80000), 0);
     assert_eq!(kernel32::last_error(), 8);
     assert_eq!(size(ctx, p), 0x1000);
+    let big = alloc(ctx, 0x80000);
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(big)));
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+
+    // A shrunk large block.
+    let p = alloc(ctx, 1 << 20);
+    assert_eq!(realloc(ctx, IN_PLACE, p, 0x30000), p);
+    assert_eq!(size(ctx, p), 0x30000);
+    assert_eq!(realloc(ctx, IN_PLACE, p, 0x40000), 0);
+    assert_eq!(kernel32::last_error(), 8);
+    assert_eq!(size(ctx, p), 0x30000);
+    assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
 }
 
 /// Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> unsafe_block_from_ptr (1394: a free block isn't
