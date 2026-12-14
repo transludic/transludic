@@ -77,6 +77,8 @@ pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
 #[cfg(test)]
+mod tests_activate_owned;
+#[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
 mod tests_cbt_activate;

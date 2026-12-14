@@ -33,7 +33,7 @@ const WA_ACTIVE: u32 = 1;
 const WA_CLICKACTIVE: u32 = 2;
 
 /// A table window's style and visibility (None: not a table window).
-fn style_vis(hwnd: u32) -> Option<(u32, bool)> {
+pub(crate) fn style_vis(hwnd: u32) -> Option<(u32, bool)> {
     state()
         .windows
         .borrow()
@@ -375,24 +375,6 @@ pub(crate) fn set_foreground_window(
     ret
 }
 
-/// Whether top-level window `w` is owned, directly or through its owners, by `owner`.
-fn owned_by(w: u32, owner: u32) -> bool {
-    let ws = state().windows.borrow();
-    let mut h = w;
-    for _ in 0..64 {
-        match ws.windows.get(&h) {
-            Some(i) if i.parent == 0 && i.owner != 0 && i.owner != DESKTOP_HWND => {
-                if i.owner == owner {
-                    return true;
-                }
-                h = i.owner;
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Wine: dlls/win32u/window.c activate_other_window: `hwnd` (the active window) is hidden or
 /// destroyed; activate its owner, else the next window that can be, else none.
 pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
@@ -412,11 +394,12 @@ pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
         }
     }
     if to == 0 {
-        // (Wine destroys a window's owned windows before activate_other_window runs: never
-        // candidates.)
+        // Any other window that can be activated, the ones it owns included: hidden
+        // (SW_HIDE), its shown owned popups are left; destroyed, its owned windows are already
+        // gone (destroy_window_tree destroys them first). Issue 1801.
         to = top_level_windows()
             .into_iter()
-            .find(|&w| w != hwnd && !owned_by(w, hwnd) && can_activate_window(w))
+            .find(|&w| w != hwnd && can_activate_window(w))
             .unwrap_or(0);
     }
     let fg = foreground_window();
