@@ -31,6 +31,8 @@ mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_depth_fill;
 #[cfg(test)]
+mod tests_display_change;
+#[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
 mod tests_enum_surfaces;

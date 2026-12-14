@@ -17,12 +17,12 @@ const OUT: u32 = 0x2010;
 const DESC: u32 = 0x2100;
 const EXCLUSIVE_FULLSCREEN: u32 = 0x10 | 0x1;
 const NORMAL: u32 = 0x8;
-const TEST_PROC: u32 = CALLBACK_4;
-const HOOK: u32 = CALLBACK_A;
+pub(super) const TEST_PROC: u32 = CALLBACK_4;
+pub(super) const HOOK: u32 = CALLBACK_A;
 
 /// An exclusive DirectDraw object on a test window with a primary flip chain of one back
 /// buffer, in guest memory and a heap large enough to lock a 32-bit 640x480 primary.
-fn exclusive_flip_chain() -> (Context, u32, u32, u32) {
+pub(super) fn exclusive_flip_chain() -> (Context, u32, u32, u32) {
     let mut ctx = context_of(0x100_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0xc0_0000);
