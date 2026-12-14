@@ -1333,7 +1333,7 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
             // Wine: device_parent_mode_changed on the WM_DISPLAYCHANGE (SetWindowPos(HWND_TOP,
             // the desktop rect, SWP_SHOWWINDOW | SWP_NOACTIVATE)), before the program hears.
             set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
-            crate::user32::broadcast_display_change(ctx);
+            broadcast_own_display_change(ctx);
         }
     } else {
         if crate::user32::set_mode(None) {
@@ -1343,7 +1343,7 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
             // and then sets NOT_RESTORED (ddraw.c:5036-5040) before the program's handler runs:
             // the surfaces read as lost there while TestCooperativeLevel is still DD_OK.
             with_exclusive_owner(window, |dd| dd.mode_changed = true);
-            crate::user32::broadcast_display_change(ctx);
+            broadcast_own_display_change(ctx);
         }
         // Wine: wined3d_swapchain_activate(FALSE) restores the display modes first, then
         // device_parent_activate(FALSE): device_state LOST (TestCooperativeLevel is
@@ -1561,7 +1561,7 @@ pub fn set_display_mode(
         }
     }
     if changed {
-        crate::user32::broadcast_display_change(ctx);
+        broadcast_own_display_change(ctx);
     }
     DD::OK
 }
@@ -1597,9 +1597,45 @@ pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
         if let Some(window) = exclusive {
             fit_window_to_registry_mode(ctx, window);
         }
-        crate::user32::broadcast_display_change(ctx);
+        broadcast_own_display_change(ctx);
     }
     DD::OK
+}
+
+thread_local! {
+    /// Set while ddraw broadcasts the WM_DISPLAYCHANGE of a mode it set itself, whose window
+    /// refit and surface loss it has already done inline (see display_changed).
+    static OWN_DISPLAY_CHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// WM_DISPLAYCHANGE for a mode ddraw set (SetDisplayMode, RestoreDisplayMode, activation): the
+/// exclusive window was refitted and the surfaces lost before it, so display_changed skips it.
+fn broadcast_own_display_change(ctx: &mut Context) {
+    OWN_DISPLAY_CHANGE.with(|f| f.set(true));
+    crate::user32::broadcast_display_change(ctx);
+    OWN_DISPLAY_CHANGE.with(|f| f.set(false));
+}
+
+/// ddraw's window procedure's WM_DISPLAYCHANGE (Wine: dlls/wined3d/device.c
+/// device_process_message -> dlls/ddraw/ddraw.c device_parent_mode_changed): a mode change the
+/// program made itself (ChangeDisplaySettings) while an object is exclusive on `window`: the
+/// window covers the new mode (SetWindowPos(HWND_TOP, the desktop rect, SWP_SHOWWINDOW |
+/// SWP_NOACTIVATE)), then the device is NOT_RESTORED (the surfaces are lost), before the
+/// program hears of the mode (ddraw1.c test_coop_level_mode_set 3264-3279). Not exclusive:
+/// "Nothing to resize".
+// provenance: wine-informed dlls/ddraw/ddraw.c device_parent_mode_changed
+pub fn display_changed(ctx: &mut Context, window: u32) {
+    use crate::user32::fullscreen::{SWP_NOACTIVATE, set_window_pos_notified};
+    if OWN_DISPLAY_CHANGE.with(|f| f.get()) || with_exclusive_owner(window, |_| ()).is_none() {
+        return;
+    }
+    let (w, h, _) = crate::user32::display_mode();
+    let (w, h) = (
+        i32::try_from(w).unwrap_or(i32::MAX),
+        i32::try_from(h).unwrap_or(i32::MAX),
+    );
+    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+    with_exclusive_owner(window, |dd| dd.mode_changed = true);
 }
 
 /// The exclusive window covers the registry's mode again after it is restored (Wine:

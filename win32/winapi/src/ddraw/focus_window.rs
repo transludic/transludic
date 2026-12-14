@@ -41,6 +41,7 @@ fn table() -> MutexGuard<'static, Vec<Entry>> {
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_ACTIVATEAPP: u32 = 0x001c;
+const WM_DISPLAYCHANGE: u32 = 0x007e;
 
 /// The name of the hook's export in ddraw and d3d6.
 pub const EXPORT: &str = "DDrawWindowProc";
@@ -143,8 +144,9 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
                 "d3d6" => crate::d3d6::activate_app(ctx, hwnd, wparam != 0),
                 _ => super::methods::activate_app(ctx, hwnd, wparam != 0),
             },
-            // WM_DISPLAYCHANGE (Wine: device_parent_mode_changed marks the surfaces for
-            // restoring): SetDisplayMode marks them itself here (DirectDraw::mode_changed).
+            // Wine: device_process_message's WM_DISPLAYCHANGE -> device_parent_mode_changed
+            // (ddraw's own mode sets do it inline: methods::display_changed skips those).
+            WM_DISPLAYCHANGE if e.dll == "ddraw" => super::methods::display_changed(ctx, hwnd),
             _ => {}
         }
     }
