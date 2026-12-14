@@ -145,8 +145,7 @@ const SRC_DATA: u32 = 0x4000;
 const DST_DATA: u32 = 0x4100;
 
 /// ddraw7.c 985-990: an XYZ destination gets x, y, z and then rhw, which lands on the next
-/// vertex's x (the 4th vertex's rhw, 1.0, is vertex 4's x). Past the buffer's end it is not
-/// written (faked).
+/// vertex's x (the 4th vertex's rhw, 1.0, is vertex 4's x).
 #[test]
 fn xyz_destination_gets_rhw_after_z() {
     in_own_process(
@@ -174,13 +173,76 @@ fn xyz_destination_gets_rhw_after_z() {
             let got: [f32; 7] = ctx.memory.read(DST_DATA);
             assert_eq!(got[3], 1.0, "{got:?}");
             assert_eq!(got[4..], [9.0; 3], "{got:?}");
-            // Into the last slot: rhw would be past the buffer, so the word after stays.
+        },
+    );
+}
+
+/// The rhw after z is only an XYZ-only destination's: an XYZ | DIFFUSE destination's word after
+/// z is its diffuse colour (Wine: dlls/wined3d/device.c process_vertices_strided writes the
+/// diffuse over it).
+#[test]
+fn xyz_diffuse_destination_keeps_its_diffuse() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::xyz_diffuse_destination_keeps_its_diffuse"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let vb = |fvf, count, stride, data| Vb {
+                refs: 1,
+                fvf,
+                count,
+                stride,
+                data,
+                ..Default::default()
+            };
+            lock().vbs.insert(SRC_VB, vb(0x2, 2, 12, SRC_DATA));
+            // D3DFVF_XYZ | D3DFVF_DIFFUSE: x, y, z, diffuse.
+            lock().vbs.insert(DST_VB, vb(0x2 | 0x40, 2, 16, DST_DATA));
+            ctx.memory.write::<[f32; 6]>(SRC_DATA, [0.0; 6]);
+            ctx.memory.write::<[u32; 8]>(DST_DATA, [0xdead_beef; 8]);
             assert_eq!(
-                IDirect3DVertexBuffer::ProcessVertices(ctx, DST_VB, 1, 1, 1, SRC_VB, 0, 0, 0),
+                IDirect3DVertexBuffer::ProcessVertices(ctx, DST_VB, 1, 0, 2, SRC_VB, 0, 0, 0),
                 DD_OK
             );
-            let got: [f32; 7] = ctx.memory.read(DST_DATA);
-            assert_eq!(got[6], 9.0, "{got:?}");
+            let got: [u32; 8] = ctx.memory.read(DST_DATA);
+            // Windows writes the vertex's diffuse there (the material's colour; positions only
+            // here, faked), never the rhw (1.0).
+            assert_ne!(got[3], 1.0f32.to_bits(), "{got:x?}");
+            assert_ne!(got[7], 1.0f32.to_bits(), "{got:x?}");
+        },
+    );
+}
+
+/// SetViewport and SetViewport2 refuse a dwSize other than the structure's (44) and keep
+/// nothing of it (dlls/ddraw/tests/ddraw4.c 2035-2063, Windows' result; Wine: viewport.c
+/// d3d_viewport_SetViewport, d3d_viewport_SetViewport2).
+#[test]
+fn set_viewport_refuses_a_wrong_dw_size() {
+    in_own_process(
+        concat!(module_path!(), "::set_viewport_refuses_a_wrong_dw_size"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            lock().viewports.entry(VIEWPORT).or_default().refs = 1;
+            let vp = |size: u32| [size, 0, 0, 640, 480, 0, 0, 0, 0, 0, f(1.0)];
+            for size in [0, 43, 45] {
+                ctx.memory.write::<[u32; 11]>(ARG, vp(size));
+                assert_eq!(
+                    IDirect3DViewport3::SetViewport(ctx, VIEWPORT, ARG),
+                    DDERR_INVALIDPARAMS
+                );
+                assert_eq!(
+                    IDirect3DViewport3::SetViewport2(ctx, VIEWPORT, ARG),
+                    DDERR_INVALIDPARAMS
+                );
+                assert_eq!(get(ctx, 1).0, D3DERR_VIEWPORTDATANOTSET);
+            }
+            ctx.memory.write::<[u32; 11]>(ARG, vp(44));
+            assert_eq!(IDirect3DViewport3::SetViewport(ctx, VIEWPORT, ARG), DD_OK);
+            assert_eq!(IDirect3DViewport3::SetViewport2(ctx, VIEWPORT, ARG), DD_OK);
         },
     );
 }
