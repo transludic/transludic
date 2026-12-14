@@ -229,15 +229,15 @@ const WM_ENTERIDLE: u32 = 0x0121;
 const PM_REMOVE: u32 = 1;
 
 /// A dialog procedure from `f` (dialog, msg, wParam) for the dialog's messages; messages to
-/// `owner` (subclassed to the same callback) go to `on_owner` (msg, wParam, lParam).
+/// `owner` (a dialog of the same callback, once set) go to `on_owner` (msg, wParam, lParam).
 fn install_raw(
-    owner: HWND,
+    owner: Rc<std::cell::Cell<u32>>,
     f: impl Fn(&mut Context, HWND, u32, u32) -> u32 + 'static,
     on_owner: impl Fn(&mut Context, u32, u32, u32) + 'static,
 ) {
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
-            if !owner.is_null() && a[0] == owner.to_raw() {
+            if owner.get() != 0 && a[0] == owner.get() {
                 on_owner(ctx, a[1], a[2], a[3]);
                 ctx.cpu.regs.eax = 0;
                 return;
@@ -259,7 +259,7 @@ fn destroyed_dialog_returns_zero() {
             let mut ctx = context();
             let ctx = &mut ctx;
             install_raw(
-                HWND::null(),
+                Rc::default(),
                 |ctx, dlg, msg, _w| match msg {
                     WM_INITDIALOG => {
                         PostMessageA(ctx, dlg, WM_COMMAND, 100, 0);
@@ -292,7 +292,7 @@ fn quit_ends_loop_with_result() {
             let mut ctx = context();
             let ctx = &mut ctx;
             install_raw(
-                HWND::null(),
+                Rc::default(),
                 |ctx, _dlg, msg, _w| match msg {
                     WM_INITDIALOG => {
                         PostQuitMessage(ctx, 5);
@@ -326,12 +326,11 @@ fn enteridle_goes_to_owner() {
         unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "*:100") };
         let mut ctx = context();
         let ctx = &mut ctx;
-        let owner = owner_window(ctx);
-        SetWindowLongA(ctx, owner, -4, CALLBACK_4); // GWLP_WNDPROC
         let idle: Rc<RefCell<Vec<(u32, u32)>>> = Rc::new(RefCell::new(Vec::new()));
         let i2 = idle.clone();
+        let owner_cell: Rc<std::cell::Cell<u32>> = Rc::default();
         install_raw(
-            owner,
+            owner_cell.clone(),
             |ctx, dlg, msg, w| match msg {
                 WM_INITDIALOG => 1,
                 WM_COMMAND if w & 0xffff == IDOK => {
@@ -347,6 +346,11 @@ fn enteridle_goes_to_owner() {
                 }
             },
         );
+        // The owner: a dialog of the same callback (its messages reach the test), the
+        // stand-in CreateDialogParam makes without a template.
+        let owner = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+        assert!(!owner.is_null());
+        owner_cell.set(owner.to_raw());
         assert_eq!(dialog_box(ctx, owner), 0x42);
         let idle = idle.borrow();
         assert!(!idle.is_empty());

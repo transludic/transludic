@@ -368,8 +368,8 @@ fn dialog_never_host_canvas() {
     );
 }
 
-/// Control class ordinals 0..5 are 0x80..0x85's classes (Wine: DIALOG_GetControl32
-/// "if ((id >= 0x80) && (id <= 0x85)) id -= 0x80; if (id <= 5) className = class_names[id]").
+/// Control class ordinals 0..5 name the same classes as 0x80..0x85 (Wine: DIALOG_GetControl32
+/// folds the one range onto the other).
 #[test]
 fn low_class_ordinals() {
     in_own_process(concat!(module_path!(), "::low_class_ordinals"), || {
@@ -397,4 +397,41 @@ fn low_class_ordinals() {
         assert!(class(ctx, b).eq_ignore_ascii_case("button"));
         assert!(class(ctx, st).eq_ignore_ascii_case("static"));
     });
+}
+
+/// THE SWITCH on: a WS_VISIBLE dialog shown while the main window is still hidden doesn't take
+/// the host canvas over from it (wnd::take_host_window; Unreal's hidden log window is the case
+/// that hand-over is for, not dialogs).
+#[test]
+fn dialog_never_takes_host_over() {
+    in_own_process(
+        concat!(module_path!(), "::dialog_never_takes_host_over"),
+        || {
+            switch_on();
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            with_proc(ctx);
+            crate::guest::write_bytes(&mut ctx.memory, OUT, b"static\0");
+            let main = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(OUT),
+                Ptr::new(0),
+                WS_POPUP,
+                0,
+                0,
+                crate::FromABIParam::from_abi(64),
+                crate::FromABIParam::from_abi(48),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            assert!(!main.is_null());
+            assert_eq!(host(), Some(main.to_raw()));
+            let dlg = create(ctx, WS_POPUP | WS_CAPTION | WS_VISIBLE, 0);
+            assert!(IsWindowVisible(ctx, dlg));
+            assert_eq!(host(), Some(main.to_raw()));
+        },
+    );
 }
