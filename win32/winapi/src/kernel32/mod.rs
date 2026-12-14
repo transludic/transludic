@@ -196,6 +196,8 @@ mod tests_tlj6;
 #[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
+mod tests_valloc_fileview;
+#[cfg(test)]
 mod tests_volguid;
 #[cfg(test)]
 mod tests_volpath;
