@@ -689,7 +689,7 @@ pub fn wait_until<T>(
         crate::kernel32::stop_if_terminated();
         // Read before `ready`: a signal between `ready` and the sleep below ends the sleep
         // (issue 1740).
-        let seen = *SIGNALS.lock().unwrap();
+        let seen = *SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = ready() {
             return Some(v);
         }
@@ -725,9 +725,13 @@ pub fn wait_until<T>(
                 }
                 continue;
             }
-            let signals = SIGNALS.lock().unwrap();
+            let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
             match cap {
-                None => drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap()),
+                None => drop(
+                    SIGNALED
+                        .wait_while(signals, |s| *s == seen)
+                        .unwrap_or_else(|e| e.into_inner()),
+                ),
                 Some(ms) => drop(timed_wait(signals, seen, ms)),
             }
             continue;

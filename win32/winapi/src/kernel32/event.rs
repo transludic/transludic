@@ -979,7 +979,7 @@ impl PulseWait {
     fn take(&self, i: usize, obj: &mut Object) -> bool {
         match (obj, self.seen.get(i)) {
             (Object::Event(e), Some(&Some(seen))) if e.pulses != seen && e.pulse_left > 0 => {
-                e.pulse_left -= 1;
+                e.pulse_left = e.pulse_left.saturating_sub(1);
                 true
             }
             _ => false,
