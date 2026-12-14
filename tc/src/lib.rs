@@ -852,16 +852,14 @@ impl State {
                 let x = d.decode();
                 let co = d.get_constant_offsets(&x);
                 // A branch's target is baked (smc_imm_read): a store into it is warned about below.
-                let read = smc_imm_read(&x);
+                // Only immediates codegen reads (smc_imm_read): a store into another (a branch's
+                // target, enter's level) is warned about below.
+                let read = smc_imm_read(&x, true);
                 let imm = |a: u32| {
                     let o = (a - start) as usize;
-                    read && ((co.has_immediate()
+                    read && co.has_immediate()
                         && (co.immediate_offset()..co.immediate_offset() + co.immediate_size())
-                            .contains(&o))
-                        || (co.has_immediate2()
-                            && (co.immediate_offset2()
-                                ..co.immediate_offset2() + co.immediate_size2())
-                                .contains(&o)))
+                            .contains(&o)
                 };
                 let hit = at.max(start)..(at + size).min(end);
                 if hit.clone().all(imm) {
@@ -970,28 +968,33 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
         if co.has_displacement() {
             clear(co.displacement_offset(), co.displacement_size());
         }
-        if co.has_immediate() && smc_imm_read(&x) {
+        if co.has_immediate() && smc_imm_read(&x, false) {
             clear(co.immediate_offset(), co.immediate_size());
-        }
-        if co.has_immediate2() && smc_imm_read(&x) {
-            clear(co.immediate_offset2(), co.immediate_size2());
         }
     }
     fixed
 }
 
-/// Whether codegen reads instruction `x`'s immediates from guest memory when it is patched
-/// (get_op through smc_offsets), so a store into them needs no check. Not a branch's target:
-/// iced reports near and far branch displacements as immediates, but codegen bakes the target
-/// (control_flow.rs jmp_target, func.rs near_target; issue 1765).
-pub(crate) fn smc_imm_read(x: &iced_x86::Instruction) -> bool {
-    use iced_x86::OpKind as K;
-    !(0..x.op_count()).any(|n| {
+/// Whether codegen reads instruction `x`'s immediate from guest memory when it is patched
+/// (get_op or patched_imm through smc_offsets/smc_offsets16), so a store into it needs no
+/// check; `real_mode` for real-mode code (block mode). Not:
+/// - a branch's target: iced reports near and far branch displacements as immediates, but
+///   codegen bakes the target (control_flow.rs jmp_target, func.rs near_target; issue 1765);
+/// - an immediate a generator bakes (issue 1766): ret's count outside real mode (function
+///   mode's stack analyses use it), MMX/SSE shuffle, compare and shift immediates, and a
+///   second immediate (enter's nesting level, a far pointer's selector).
+pub(crate) fn smc_imm_read(x: &iced_x86::Instruction, real_mode: bool) -> bool {
+    use iced_x86::{Mnemonic as M, OpKind as K};
+    let ops = || (0..x.op_count()).map(|n| (x.op_kind(n), x.op_register(n)));
+    if ops().any(|(k, r)| {
         matches!(
-            x.op_kind(n),
+            k,
             K::NearBranch16 | K::NearBranch32 | K::NearBranch64 | K::FarBranch16 | K::FarBranch32
-        )
-    })
+        ) || (k == K::Register && (r.is_mm() || r.is_xmm() || r.is_ymm()))
+    }) {
+        return false;
+    }
+    !matches!(x.mnemonic(), M::Ret | M::Retf) || real_mode
 }
 
 /// The end of the instructions decoded from `bytes` at `ip` when they end at or after `min_end`

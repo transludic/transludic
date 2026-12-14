@@ -285,20 +285,34 @@ impl<'a> CodeGen<'a> {
                 assert!(instr.op0_kind() == iced_x86::OpKind::Immediate8);
                 // A misidentified code pointer can land us on an `int` in
                 // non-DOS code, where there's nothing to call.
+                // A patched vector (DOS's `mov cs:[intn+1], al`) is read at run time (1766).
+                let patched = self.patched_imm(instr, "u8");
                 if self.module.is_dos() {
-                    self.line(format!(
-                        "::dos::int(ctx, {:#x}, {:#x})",
-                        instr.next_ip32(),
-                        instr.immediate8()
-                    ));
+                    self.line(match patched {
+                        Some(v) => format!(
+                            "{{ let vector = {v}; ::dos::int(ctx, {:#x}, vector) }}",
+                            instr.next_ip32()
+                        ),
+                        None => format!(
+                            "::dos::int(ctx, {:#x}, {:#x})",
+                            instr.next_ip32(),
+                            instr.immediate8()
+                        ),
+                    });
                 } else if self.module.is_flat_dos() {
                     // A software interrupt into the emulated DOS extender; execution continues
                     // with the next instruction.
-                    self.line(format!(
-                        "runtime::dos::int(ctx, {:#x}, {:#x});",
-                        instr.immediate8(),
-                        instr.next_ip32()
-                    ));
+                    self.line(match patched {
+                        Some(v) => format!(
+                            "{{ let vector = {v}; runtime::dos::int(ctx, vector, {:#x}); }}",
+                            instr.next_ip32()
+                        ),
+                        None => format!(
+                            "runtime::dos::int(ctx, {:#x}, {:#x});",
+                            instr.immediate8(),
+                            instr.next_ip32()
+                        ),
+                    });
                 } else {
                     super::unsupported(format_args!("software interrupt in Windows code"));
                 }
@@ -545,7 +559,7 @@ impl<'a> CodeGen<'a> {
             // Port I/O in a flat DOS program: the emulated hardware (runtime::dos).
             In if self.module.is_flat_dos() => {
                 let port = if instr.op1_kind() == iced_x86::OpKind::Immediate8 {
-                    format!("{:#x}u16", instr.immediate8())
+                    self.imm8_port(instr)
                 } else {
                     self.get_op(instr, 1)
                 };
@@ -557,7 +571,7 @@ impl<'a> CodeGen<'a> {
             }
             Out if self.module.is_flat_dos() => {
                 let port = if instr.op0_kind() == iced_x86::OpKind::Immediate8 {
-                    format!("{:#x}u16", instr.immediate8())
+                    self.imm8_port(instr)
                 } else {
                     self.get_op(instr, 0)
                 };
@@ -597,7 +611,7 @@ impl<'a> CodeGen<'a> {
                 assert_eq!(instr.op_count(), 2);
                 let port = if instr.op0_kind() == iced_x86::OpKind::Immediate8 {
                     // The Imm8 form can only reference the first 256 ports, but otherwise it's the same call.
-                    format!("{:#x}u16", instr.immediate8())
+                    self.imm8_port(instr)
                 } else {
                     self.get_op(instr, 0)
                 };
@@ -703,5 +717,19 @@ mod tests {
         assert!(bit_offset(Register::CX).ends_with(" as i16 as i32"));
         assert!(bit_offset(Register::ECX).ends_with(" as i32"));
         assert!(!bit_offset(Register::ECX).contains("i16"));
+    }
+}
+
+impl CodeGen<'_> {
+    /// The port of `in`/`out` imm8: read at run time when the instruction is patched (issue
+    /// 1766), first into a local, since the port expression sits in a call taking ctx.
+    fn imm8_port(&mut self, instr: &iced_x86::Instruction) -> String {
+        match self.patched_imm(instr, "u8") {
+            Some(v) => {
+                self.line(format!("let port = {v} as u16;"));
+                "port".into()
+            }
+            None => format!("{:#x}u16", instr.immediate8()),
+        }
     }
 }

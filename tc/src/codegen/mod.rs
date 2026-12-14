@@ -595,6 +595,17 @@ impl<'a> CodeGen<'a> {
         Some(d.get_constant_offsets(&i))
     }
 
+    /// The first immediate of a patched instruction (smc_offsets/smc_offsets16), read from
+    /// guest memory as `typ`; None when it isn't patched (the immediate is baked). For the
+    /// generators that don't go through get_op (int, in/out imm8, real-mode ret; issue 1766).
+    fn patched_imm(&self, instr: &iced_x86::Instruction, typ: &str) -> Option<String> {
+        let co = self
+            .smc_offsets(instr)
+            .or_else(|| self.smc_offsets16(instr))?;
+        co.has_immediate()
+            .then(|| Self::smc_read(instr, co.immediate_offset(), typ))
+    }
+
     /// A patchable constant: the bytes at `offset` within the instruction, as `typ`.
     fn smc_read(instr: &iced_x86::Instruction, offset: usize, typ: &str) -> String {
         if !FLAT_DOS.with(|f| f.get()) && instr.code_size() == iced_x86::CodeSize::Code16 {
