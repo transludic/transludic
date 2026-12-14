@@ -538,13 +538,44 @@ struct Buffer {
 
 /// See `Buffer::ending`.
 struct Ending {
-    /// Host milliseconds (host().time()) when it is heard to its end, at most PLAY_LAG_MS after
+    /// Host milliseconds (`ending_clock`) when it is heard to its end, at most PLAY_LAG_MS after
     /// the mixer read it: Wine keeps a one-shot STATE_STOPPING, playing, for one mixing period
     /// more (dlls/dsound/mixer.c cp_fields).
     at: u32,
     /// The notification events its last mix passed (offsets, then DSBPN_OFFSETSTOP), signalled
     /// once it stops: Windows reads it stopped once its end notification fired (dsound.c:1786).
     events: Vec<u32>,
+}
+
+/// The clock `Ending::at` is set and checked against: host().time(), in ms. Tests set it
+/// (`test_clock`), so how long the machine takes between two calls can't run a one-shot's ending
+/// out under them (issue 1656: wall-clock asserts within PLAY_LAG_MS failed under gate load).
+fn ending_clock() -> u32 {
+    #[cfg(test)]
+    if let Some(ms) = test_clock::get() {
+        return ms;
+    }
+    host::host().time()
+}
+
+/// A process-wide stand-in for `ending_clock`, for tests run in their own process
+/// (test_util::in_own_process): unset, it reads the host's clock.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const UNSET: u64 = u64::MAX;
+    static NOW: AtomicU64 = AtomicU64::new(UNSET);
+
+    pub fn get() -> Option<u32> {
+        let now = NOW.load(Ordering::Relaxed);
+        (now != UNSET).then_some(now as u32)
+    }
+
+    /// Hold the clock at `ms` until set again.
+    pub fn set(ms: u32) {
+        NOW.store(u64::from(ms), Ordering::Relaxed);
+    }
 }
 
 impl Buffer {
@@ -1132,7 +1163,7 @@ impl State {
             // Heard to its end once the host has played what it holds now and this chunk's
             // frames of it; at most PLAY_LAG_MS on, as its play cursor (Buffer::positions).
             let queued = f64::from(self.stream().queued_bytes()) / f64::from(HOST_FRAME_BYTES);
-            let now = host::host().time();
+            let now = ending_clock();
             for (id, frames, first_event) in ended {
                 let Some(buffer) = self.buffers.get_mut(&id) else {
                     continue;
@@ -1185,7 +1216,7 @@ impl State {
         if !self.buffers.values().any(|b| b.ending.is_some()) {
             return Vec::new();
         }
-        let now = host::host().time();
+        let now = ending_clock();
         self.buffers
             .values_mut()
             .filter(|b| {

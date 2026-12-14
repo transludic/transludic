@@ -672,7 +672,7 @@ fn draw_text_ex_a(
     if count == 0 {
         return empty_text(ctx, hdc, lprc, format);
     }
-    let text = gdi32::read_text_a(&ctx.memory, lpchText, count);
+    let text = gdi32::read_text_a(&ctx.memory, hdc, lpchText, count);
     draw_text(ctx, hdc, &text, lprc, format, dtp)
 }
 
@@ -693,7 +693,7 @@ pub fn DrawTextExW(
 }
 
 // Wine: dlls/user32/text.c DrawTextExA (no DC: ERROR_INVALID_HANDLE; the text through the
-// ANSI code page)
+// DC font's code page, GdiGetCodePage)
 #[win32_derive::dllexport]
 pub fn DrawTextExA(
     ctx: &mut Context,
@@ -895,7 +895,7 @@ pub fn TabbedTextOutA(
     if lpString == 0 {
         return 0;
     }
-    let s = gdi32::read_text_a(&ctx.memory, lpString, chCount.max(0) as usize);
+    let s = gdi32::read_text_acp(&ctx.memory, lpString, chCount.max(0) as usize);
     let stops = read_tab_stops(ctx, nTabPositions, lpnTabStopPositions);
     tabbed_text_out(ctx, hdc, x, y, &s, &stops, nTabOrigin, true)
 }
@@ -931,7 +931,7 @@ pub fn GetTabbedTextExtentA(
     if lpString == 0 {
         return 0;
     }
-    let s = gdi32::read_text_a(&ctx.memory, lpString, chCount.max(0) as usize);
+    let s = gdi32::read_text_acp(&ctx.memory, lpString, chCount.max(0) as usize);
     let stops = read_tab_stops(ctx, nTabPositions, lpnTabStopPositions);
     tabbed_text_out(ctx, hdc, 0, 0, &s, &stops, 0, false)
 }

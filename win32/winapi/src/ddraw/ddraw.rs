@@ -1495,7 +1495,7 @@ impl Surface {
         let Target::Window(window) = &self.target else {
             return;
         };
-        LAST_PRESENT.store(host::host().time() as u64, Relaxed);
+        LAST_PRESENT.store(present_clock() as u64, Relaxed);
         #[cfg(test)]
         HOST_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, &self.palette) else {
@@ -1553,7 +1553,39 @@ static HELD: AtomicBool = AtomicBool::new(false);
 fn present_due() -> bool {
     match LAST_PRESENT.load(Relaxed) {
         NEVER => true,
-        t => host::host().time().wrapping_sub(t as u32) >= PRIMARY_PRESENT_MS,
+        t => present_clock().wrapping_sub(t as u32) >= PRIMARY_PRESENT_MS,
+    }
+}
+
+/// The clock (ms) primary presents are timed by: host().time(), or in tests a process-wide
+/// present_test_clock the in-own-process tests hold at a fixed time and step. Against the host's
+/// clock a loaded machine (several gate jobs) could take PRIMARY_PRESENT_MS between two writes
+/// a test meant to be "at once" and see the second one sent, not held.
+fn present_clock() -> u32 {
+    #[cfg(test)]
+    if let Some(ms) = present_test_clock::get() {
+        return ms;
+    }
+    host::host().time()
+}
+
+/// A process-wide stand-in for `present_clock`, for tests run in their own process
+/// (test_util::in_own_process): unset, it reads the host's clock.
+#[cfg(test)]
+pub(crate) mod present_test_clock {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const UNSET: u64 = u64::MAX;
+    static NOW: AtomicU64 = AtomicU64::new(UNSET);
+
+    pub fn get() -> Option<u32> {
+        let now = NOW.load(Ordering::Relaxed);
+        (now != UNSET).then_some(now as u32)
+    }
+
+    /// Hold the clock at `ms` until set again.
+    pub fn set(ms: u32) {
+        NOW.store(u64::from(ms), Ordering::Relaxed);
     }
 }
 

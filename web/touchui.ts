@@ -1365,7 +1365,7 @@ export class TouchControls {
       const el = e.currentTarget as HTMLElement;
       if (el === zone && !floats()) return;
       finger = e.pointerId;
-      el.setPointerCapture(e.pointerId);
+      capture(el, e.pointerId);
       base.style.transition = "none";
       base.style.transform = "";
       const r = base.getBoundingClientRect();
@@ -1486,7 +1486,7 @@ export class TouchControls {
       e.preventDefault();
       if (finger !== undefined) return;
       finger = e.pointerId;
-      zone.setPointerCapture(e.pointerId);
+      capture(zone, e.pointerId);
       base.style.transform = "";
       base.classList.add("active");
       const r = base.getBoundingClientRect();
