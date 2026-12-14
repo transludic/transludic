@@ -74,7 +74,7 @@ fn zero_memory_growth_over_dirty_memory() {
 fn unknown_flag_bits_are_ignored() {
     use crate::FromABIParam;
     let flags = HEAP_FLAGS::from_abi(0xc00 | 0x100 | 0x08);
-    assert_eq!(flags, HEAP_FLAGS::ZERO_MEMORY);
+    assert_eq!(flags, HEAP_FLAGS::ZERO_MEMORY | HEAP_FLAGS::ADD_USER_INFO);
     // GMEM declares every bit (`const _ = !0`: obsolete flags), so its unknown bits are kept.
     assert!(GMEM::from_abi(0x1000 | 0x40).contains(GMEM::ZEROINIT));
 

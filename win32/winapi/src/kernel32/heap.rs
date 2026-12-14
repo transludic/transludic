@@ -14,6 +14,7 @@ win32flags! {
         const GENERATE_EXCEPTIONS = 0x04;
         const ZERO_MEMORY         = 0x08;
         const REALLOC_IN_PLACE_ONLY = 0x10;
+        const ADD_USER_INFO       = 0x100;
     }
 }
 
@@ -53,7 +54,13 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
 
 /// HeapAlloc on `heap`: the block, or 0 (NULL) when the heap is full.
 fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: u32) -> u32 {
-    let Some(addr) = heap.try_alloc(mem, bytes) else {
+    // Wine: kernel32 tests heap.c 3113-3129: HEAP_ADD_USER_INFO pads the block (heap::PADDING).
+    let block = if flags.contains(HEAP_FLAGS::ADD_USER_INFO) {
+        heap.alloc_padded(mem, bytes)
+    } else {
+        heap.try_alloc(mem, bytes)
+    };
+    let Some(addr) = block else {
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
     };
