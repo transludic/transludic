@@ -336,8 +336,20 @@ pub fn NtQueryInformationProcess(
                 pagefile, // PeakPagefileUsage
                 pagefile, // PrivateUsage
             ];
-            let n = if size == 44 { 11 } else { 12 };
-            let mut status = write_u32s(ctx, info, vals.into_iter().take(n));
+            let mut vals = vals;
+            if size < 48 {
+                vals[11] = 0; // older Windows versions have no PrivateUsage
+            }
+            // Wine: memcpy(info, &pvmi, min(size, sizeof(pvmi))) (process.c:1220): never more
+            // than the caller's buffer.
+            let bytes: Vec<u8> = vals.into_iter().flat_map(u32::to_le_bytes).collect();
+            let n = (size as usize).min(bytes.len());
+            let mut status = match bytes.get(..n) {
+                Some(b) if info != 0 && crate::guest::write_bytes(&mut ctx.memory, info, b) => {
+                    STATUS_SUCCESS
+                }
+                _ => STATUS_ACCESS_VIOLATION,
+            };
             if status == STATUS_SUCCESS && size != 44 && size != 48 {
                 status = STATUS_INFO_LENGTH_MISMATCH;
             }

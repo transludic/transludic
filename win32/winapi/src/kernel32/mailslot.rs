@@ -1,8 +1,8 @@
 //! Mailslots (CreateMailslotA/W): an in-process queue of messages under a name
 //! `\\.\mailslot\...`. The mailslot handle reads whole messages, oldest first, waiting up to
 //! its read timeout; clients opened with CreateFile on the name write them. Only this process
-//! sees the name: mailslots of other processes or machines (`\\*\mailslot\...`) aren't
-//! reachable (logged when a client name isn't local).
+//! sees the name: mailslots of other processes or machines aren't reachable (logged when a
+//! client name isn't local; `\\*\mailslot\...` reaches only this one's).
 // provenance-default: wine-informed (dlls/kernel32/sync.c CreateMailslotW, GetMailslotInfo,
 // SetMailslotInfo; server/mailslot.c)
 
@@ -42,6 +42,8 @@ pub struct MailslotEnd {
     /// The registered name (the server's, removed when it closes).
     name: String,
     pub(super) refs: u32,
+    /// A client opened with write access (NtWriteFile checks the handle's access).
+    write: bool,
 }
 
 fn guard(s: &Mutex<Slot>) -> std::sync::MutexGuard<'_, Slot> {
@@ -81,8 +83,13 @@ pub(crate) fn mailslot_name(name: &str) -> Option<String> {
 }
 
 fn end(h: HANDLE) -> Option<(Arc<Mutex<Slot>>, bool)> {
+    end_access(h).map(|(slot, server, _)| (slot, server))
+}
+
+/// A mailslot handle's queue, whether it is the mailslot itself, and whether it may write.
+fn end_access(h: HANDLE) -> Option<(Arc<Mutex<Slot>>, bool, bool)> {
     match lock().objects.get(h) {
-        Some(Object::Mailslot(m)) => Some((m.slot.clone(), m.server)),
+        Some(Object::Mailslot(m)) => Some((m.slot.clone(), m.server, m.write)),
         _ => None,
     }
 }
@@ -125,6 +132,7 @@ fn create(name: Option<String>, max_msg: u32, timeout: u32) -> HANDLE {
         server: true,
         name: key,
         refs: 1,
+        write: false,
     }))
 }
 
@@ -155,19 +163,36 @@ pub fn CreateMailslotW(
 }
 
 /// CreateFile of a mailslot name: Some(handle) when `name` is one. A client of a live local
-/// mailslot (any access and sharing: Vista and later let several clients open, as Wine's tests
-/// accept), else ERROR_FILE_NOT_FOUND.
-pub(crate) fn open_client(name: &str) -> Option<HANDLE> {
+/// mailslot (any sharing: Vista and later let several clients open, as Wine's tests accept;
+/// writing needs write access), else ERROR_FILE_NOT_FOUND. `\\.\`, `\\*\` (the primary
+/// domain: a broadcast, which this machine receives too) and `\\<this computer>\` all name
+/// this machine's mailslots.
+pub(crate) fn open_client(name: &str, access: u32) -> Option<HANDLE> {
     let n = name.replace('/', "\\").to_ascii_uppercase();
     // \\<host>\mailslot\...: the second component names it a mailslot.
     let mut parts = n.strip_prefix(r"\\")?.split('\\');
-    if parts.nth(1) != Some("MAILSLOT") {
+    let host = parts.next()?;
+    if parts.next() != Some("MAILSLOT") {
         return None;
     }
-    let Some(key) = mailslot_name(name) else {
+    let local = match host {
+        "." | "THESEUS" => Some(n.clone()), // GetComputerNameA's name
+        "*" => {
+            crate::faked::faked!(
+                "kernel32",
+                "CreateFile: a \\\\*\\mailslot\\ client reaches only this machine's mailslot (no other machines)"
+            );
+            Some(n.clone())
+        }
+        _ => None,
+    };
+    let Some(key) = local.and_then(|n| {
+        let rest = n.splitn(4, '\\').nth(3).unwrap_or("");
+        mailslot_name(&format!(r"\\.\{rest}"))
+    }) else {
         crate::faked::faked!(
             "kernel32",
-            "CreateFile: mailslots of other machines or domains (\\\\*\\mailslot\\...) are unreachable"
+            "CreateFile: mailslots of other machines or domains (\\\\<host>\\mailslot\\...) are unreachable"
         );
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return Some(HANDLE::invalid());
@@ -181,12 +206,21 @@ pub(crate) fn open_client(name: &str) -> Option<HANDLE> {
         server: false,
         name: key,
         refs: 1,
+        write: super::file::access_grants(access, true),
     })))
 }
 
 /// The host time a read waiting `timeout` ms from `now` gives up at (None: no limit).
 pub(crate) fn read_deadline(now: u32, timeout: u32) -> Option<u32> {
-    (timeout != MAILSLOT_WAIT_FOREVER).then(|| now.wrapping_add(timeout))
+    // Host time is a wrapping u32 of ms compared by signed difference, so a deadline 2^31 ms
+    // (24.8 days) or more away can't be told from a past one: those wait with no limit.
+    if timeout >= 0x8000_0000 && timeout != MAILSLOT_WAIT_FOREVER {
+        crate::faked::faked!(
+            "kernel32",
+            "ReadFile: a mailslot read timeout of 24.8 days or more waits with no limit"
+        );
+    }
+    (timeout < 0x8000_0000).then(|| now.wrapping_add(timeout))
 }
 
 /// ReadFile on a mailslot handle: Some(result) when `h` is one. The oldest message whole,
@@ -201,23 +235,24 @@ pub(crate) fn mailslot_read(
     buf: u32,
     n: u32,
     read: u32,
-) -> Option<bool> {
+) -> Option<Option<u32>> {
     let (slot, server) = end(h)?;
     if !server {
         set_last_error(ERROR_ACCESS_DENIED);
-        return Some(false);
+        return Some(None);
     }
     let timeout = guard(&slot).timeout;
     let deadline = read_deadline(host::host().time(), timeout);
     let got = crate::gil::wait_until(
         deadline,
         || {
-            let mut s = guard(&slot);
+            let s = guard(&slot);
             let len = s.msgs.front()?.len();
             if len > n as usize {
                 return Some(Err(ERROR_INSUFFICIENT_BUFFER));
             }
-            s.msgs.pop_front().map(Ok)
+            // A copy: the message leaves the queue only once it is in the buffer.
+            s.msgs.front().cloned().map(Ok)
         },
         || None,
     );
@@ -225,21 +260,22 @@ pub(crate) fn mailslot_read(
         Some(Ok(msg)) => msg,
         Some(Err(e)) => {
             set_last_error(e);
-            return Some(false);
+            return Some(None);
         }
         None => {
             set_last_error(ERROR_SEM_TIMEOUT);
-            return Some(false);
+            return Some(None);
         }
     };
     if !crate::guest::write_bytes(&mut ctx.memory, buf, &msg) {
         crate::guest::bad_pointer("ReadFile", buf);
-        return Some(false);
+        return Some(None);
     }
+    guard(&slot).msgs.pop_front();
     if read != 0 {
         ctx.memory.write::<u32>(read, msg.len() as u32);
     }
-    Some(true)
+    Some(Some(msg.len() as u32))
 }
 
 /// WriteFile on a mailslot handle: Some(result) when `h` is one. A client queues one message
@@ -251,18 +287,18 @@ pub(crate) fn mailslot_write(
     buf: u32,
     n: u32,
     written: u32,
-) -> Option<bool> {
-    let (slot, server) = end(h)?;
+) -> Option<Option<u32>> {
+    let (slot, server, may_write) = end_access(h)?;
     if written != 0 {
         ctx.memory.write::<u32>(written, 0);
     }
-    if server {
+    if server || !may_write {
         set_last_error(ERROR_ACCESS_DENIED);
-        return Some(false);
+        return Some(None);
     }
     let Some(bytes) = crate::guest::bytes(&ctx.memory, buf, n as usize).map(|b| b.to_vec()) else {
         crate::guest::bad_pointer("WriteFile", buf);
-        return Some(false);
+        return Some(None);
     };
     {
         let mut s = guard(&slot);
@@ -278,7 +314,7 @@ pub(crate) fn mailslot_write(
     if written != 0 {
         ctx.memory.write::<u32>(written, n);
     }
-    Some(true)
+    Some(Some(n))
 }
 
 /// GetMailslotInfo: the maximum message size, the next message's size (MAILSLOT_NO_MESSAGE
