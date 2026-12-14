@@ -276,6 +276,12 @@ pub(crate) fn set_fixed_bases() {
 /// The BIOS's part of real-mode memory, the same for both layers: the IVT and the BIOS data
 /// area.
 pub(crate) fn setup_bios(memory: &mut Memory) {
+    // THESEUS_DOS_COUNTER_CURSOR=1: the program draws its cursor from the motion counters
+    // (Sam & Max, Fate of Atlantis), so a finger landing stages them (hw.rs counter_cursor).
+    // Read here, the set-up both loaders share (run_titled, and crate::load_path for a
+    // real-mode program: deusex-web issue 1691).
+    state().hw.counter_cursor =
+        host::env_var("THESEUS_DOS_COUNTER_CURSOR").is_some_and(|v| v == "1");
     // The IVT points each real-mode vector at an iret of its own in the BIOS area (F000:FE00h
     // + n). In a flat program no real-mode code runs, but DPMI 0301h/0302h calls to these
     // addresses run the vector's service (dpmi.rs real_mode_call); in a real-mode program
@@ -509,10 +515,6 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     if let Some(cwd) = host::env_var("THESEUS_CWD") {
         state().files.cwd = cwd.trim_matches('\\').to_string();
     }
-    // THESEUS_DOS_COUNTER_CURSOR=1: the program draws its cursor from the motion counters
-    // (Sam & Max), so a finger landing stages them (hw.rs counter_cursor).
-    state().hw.counter_cursor =
-        host::env_var("THESEUS_DOS_COUNTER_CURSOR").is_some_and(|v| v == "1");
     setup_real_mode(&mut memory, &args, exe_path);
 
     let mut regs = Regs::default();
