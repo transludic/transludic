@@ -470,3 +470,14 @@ pub mod IDirect3DTexture2 {
         load(ctx, this, src)
     }
 }
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_GetTexture (LGPL-2.1-or-later)
+/// IDirect3DDevice3::GetTexture's answer for surface `addr` (0: none): its IDirect3DTexture2,
+/// a reference added on the surface (Wine: d3d_device7_GetTexture's AddRef), or NULL.
+pub fn texture2_of(ctx: &mut Context, addr: u32, out: u32) -> u32 {
+    let Some(o) = (addr != 0).then(|| outer(ctx, addr)).flatten() else {
+        out_ptr(ctx, out, 0);
+        return D3D_OK;
+    };
+    query(ctx, o, 2, out)
+}

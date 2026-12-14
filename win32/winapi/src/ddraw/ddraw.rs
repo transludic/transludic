@@ -2105,6 +2105,18 @@ pub fn ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
     Some(addr)
 }
 
+/// Interface `iface` of the DirectDraw object `this` is an interface of (the live one or one a
+/// newer DirectDraw replaced), made on first use. None: `this` is no DirectDraw object.
+pub fn ddraw_iface_on(ctx: &mut Context, this: u32, iface: DdIface) -> Option<u32> {
+    let have = state().get_ddraw(this)?.ifaces.at(iface);
+    if have != 0 {
+        return Some(have);
+    }
+    let addr = new_ddraw_iface(ctx, iface)?;
+    state().get_ddraw(this)?.ifaces.set(iface, addr);
+    Some(addr)
+}
+
 /// Which interface of the live DirectDraw object `this` is.
 pub fn ddraw_iface_of(this: u32) -> Option<DdIface> {
     let dd = state().get_ddraw(this)?;

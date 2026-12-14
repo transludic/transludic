@@ -447,3 +447,41 @@ pub fn enum_texture_formats(ctx: &mut Context, cb: u32, context: u32) -> u32 {
     heap_free(ctx, sd);
     D3D_OK
 }
+
+/// Wine's depth formats in d3d7_EnumZBufferFormats that the Direct3D 9 device has (16-bit
+/// first, which Wine keeps for BattleZone II): D16, X8D24 and D24S8. Wine's S1D15, S4X4D24 and
+/// D32 aren't offered: a driver lists the formats its hardware has, and these three are what
+/// the d3d9 backend makes depth buffers of.
+pub const DEPTH_FORMATS: [u32; 3] = [
+    crate::d3d9::fmt::D16,
+    crate::d3d9::fmt::D24X8,
+    crate::d3d9::fmt::D24S8,
+];
+
+// provenance: wine-port dlls/ddraw/ddraw.c d3d7_EnumZBufferFormats, dlls/ddraw/device.c d3d_device7_EnumTextureFormats (LGPL-2.1-or-later)
+/// Wine: d3d7_EnumZBufferFormats and d3d_device7_EnumTextureFormats: a DDPIXELFORMAT (dwSize
+/// set, the rest from the format) per format the Direct3D 9 device has, to an
+/// LPD3DENUMPIXELFORMATSCALLBACK, until it answers other than DDENUMRET_OK. A NULL callback is
+/// DDERR_INVALIDPARAMS.
+pub fn enum_pixel_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) -> u32 {
+    if cb == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let pf = heap_alloc(ctx, 32);
+    for &f in formats {
+        let words = crate::d3d6::pf_of_format(f);
+        // A colour format the GPU can't sample isn't offered (as d3d_device2_EnumTextureFormats
+        // above); depth formats are the backend's own.
+        let depth = words.get(1).is_some_and(|flags| flags & 0x400 != 0); // DDPF_ZBUFFER
+        if !depth && f != crate::d3d9::fmt::P8 && crate::d3d9::format::gl_format(f).is_none() {
+            continue;
+        }
+        wr_words(ctx, pf, &words);
+        let r = ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[pf, context]);
+        if r != 1 {
+            break;
+        }
+    }
+    heap_free(ctx, pf);
+    D3D_OK
+}
