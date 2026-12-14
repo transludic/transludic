@@ -210,3 +210,33 @@ fn freed_size_free_body() {
         }
     }
 }
+
+/// Wine's dlls/kernel32/tests/heap.c 307-314: HeapReAlloc(ptr, 0) of a 1-byte block (no flags)
+/// gives a block of size 0, and HeapFree of the original pointer then succeeds: a shrink stays in
+/// place (Wine heap.c RtlReAllocateHeap -> heap_resize_block). Also a 0x800 block shrunk to 0x10.
+#[test]
+fn shrink_without_flags_stays_in_place() {
+    in_own_process(
+        concat!(module_path!(), "::shrink_without_flags_stays_in_place"),
+        shrink_body,
+    );
+}
+
+fn shrink_body() {
+    let mut ctx = context_of(0x40000);
+    kernel32::init_state(0, 0..0);
+    kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0x20000);
+    let ctx = &mut ctx;
+
+    for (from, to) in [(1, 0), (0x800, 0x10)] {
+        let p = alloc(ctx, from);
+        let q = realloc(ctx, HEAP_FLAGS::empty(), p, to);
+        assert_eq!(q, p, "{from:#x}->{to:#x}");
+        assert_eq!(size(ctx, q), to);
+        kernel32::set_last_error(0xdead_beef);
+        assert!(
+            HeapFree(ctx, HEAP, 0, Ptr::new(p)),
+            "HeapFree after {from:#x}->{to:#x}"
+        );
+    }
+}
