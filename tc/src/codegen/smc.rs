@@ -252,27 +252,6 @@ impl<'a> CodeGen<'a> {
         self.line(format!("if !({cond}) {{ {fallback} }}"));
     }
 
-    /// The condition that the guest holds `site`'s original bytes from `ip` on.
-    pub(super) fn smc_check_cond(&self, site: &SmcSite, ip: u32, mem: &str) -> String {
-        self.smc_cond(site, &site.variants[0], (ip - site.start) as usize, mem)
-    }
-
-    /// For a site that is exactly the branch at `ip`: each variant that only retargets it
-    /// (crate::smc_branch_retarget), as (the condition that the guest holds it, its target).
-    pub(super) fn smc_retargets(&self, site: &SmcSite, ip: u32) -> Vec<(String, u32)> {
-        if site.start != ip {
-            return Vec::new();
-        }
-        let bits = self.module.bitness();
-        site.variants[1..]
-            .iter()
-            .filter_map(|b| {
-                let t = crate::smc_branch_retarget(&site.variants[0], b, ip, bits)?;
-                Some((self.smc_cond(site, b, 0, "mem"), t))
-            })
-            .collect()
-    }
-
     /// The interpreter's reason for a site whose bytes match no translation.
     pub(super) fn smc_what(site: &SmcSite) -> String {
         format!(
