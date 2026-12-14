@@ -265,3 +265,54 @@ fn shade_mode_switches_within_a_scene() {
         },
     );
 }
+
+/// A garbage primitive count under FLAT (the program's: d3d9 PrimitiveCount) is checked against
+/// guest memory before the flat order is built: the draw is skipped, as with Gouraud, with no
+/// panic or huge allocation, and the next good draw still renders.
+#[test]
+fn flat_garbage_count_skips_the_draw() {
+    in_own_process(
+        concat!(module_path!(), "::flat_garbage_count_skips_the_draw"),
+        || {
+            use crate::d3d9::IDirect3DDevice9 as D9;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let d = device(ctx);
+            // A good flat draw first: it leaves the d3d9 device's FVF at D3DTLVERTEX's.
+            assert_eq!(
+                draw(ctx, &d, 5, &strip_quad(), None, FLAT, CULL_NONE),
+                [RED, GREEN]
+            );
+            clear_rt(ctx, d.vp);
+            for (i, v) in [0u16, 1, 2, 3].iter().enumerate() {
+                ctx.memory.write::<u16>(IDX + 2 * i as u32, *v);
+            }
+            IDirect3DDevice2::BeginScene(ctx, d.dev);
+            assert_eq!(D9::SetRenderState(ctx, 0, 9, FLAT), 0);
+            for count in [0x2000_0000u32, 0x0fff_ffff] {
+                for prim in [4u32, 5, 6] {
+                    for stride in [32u32, 0] {
+                        assert_eq!(D9::DrawPrimitiveUP(ctx, 0, prim, count, VERTS, stride), 0);
+                        // 101: D3DFMT_INDEX16.
+                        assert_eq!(
+                            D9::DrawIndexedPrimitiveUP(
+                                ctx, 0, prim, 0, 4, count, IDX, 101, VERTS, stride
+                            ),
+                            0
+                        );
+                    }
+                }
+            }
+            IDirect3DDevice2::EndScene(ctx, d.dev);
+            assert_eq!(
+                pixels(ctx, d.rt, &[(8, 40), (40, 8)]),
+                [0, 0],
+                "garbage draws skipped"
+            );
+            assert_eq!(
+                draw(ctx, &d, 5, &strip_quad(), None, FLAT, CULL_NONE),
+                [RED, GREEN]
+            );
+        },
+    );
+}

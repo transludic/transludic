@@ -60,44 +60,50 @@ pub fn flat_varyings(src: &str) -> String {
     )
 }
 
+/// Whether `flat_order` reorders the D3DPRIMITIVETYPE `prim` (lines and triangles).
+pub fn flat_prim(prim: u32) -> bool {
+    matches!(prim, 2..=6)
+}
+
 /// The order to draw a primitive's vertices in for D3DSHADE_FLAT under GL's last-vertex
 /// convention: the D3DPRIMITIVETYPE `prim` over `n` vertices, as positions into them, and the
 /// GL mode (TRIANGLES or LINES) to draw that list with. Each triangle is rotated, keeping its
 /// winding, so that the vertex Direct3D shades it with comes last: a list's first vertex, a
 /// strip triangle i's vertex i, a fan triangle i's vertex i + 1 (Direct3D's first vertex of
 /// the triangle; GL's ARB_provoking_vertex first-vertex convention, which wined3d selects).
-/// None for points, which have one vertex each.
+/// None for points (one vertex each; `flat_prim`), or when the list can't be allocated (`n` is
+/// the program's: the caller has checked it against guest memory, and this doesn't abort).
 // provenance: wine-informed ddraw tests test_shademode (expected colours per primitive type)
 pub fn flat_order(prim: u32, n: usize) -> Option<(u32, Vec<usize>)> {
     // Positions stay below n (a draw's vertex count), so the wrapping operations never wrap.
     let at = |i: usize, k: usize, d: usize| i.wrapping_mul(k).wrapping_add(d);
     let tris = n.saturating_sub(2);
-    let order: Vec<usize> = match prim {
-        2 => (0..n >> 1)
-            .flat_map(|i| [at(i, 2, 1), at(i, 2, 0)])
-            .collect(),
-        3 => (0..n.saturating_sub(1))
-            .flat_map(|i| [at(i, 1, 1), i])
-            .collect(),
-        4 => (0..n.checked_div(3).unwrap_or(0))
-            .flat_map(|i| [at(i, 3, 1), at(i, 3, 2), at(i, 3, 0)])
-            .collect(),
-        // GL draws strip triangle i as (i, i+1, i+2), odd ones as (i+1, i, i+2).
-        5 => (0..tris)
-            .flat_map(|i| {
-                if i & 1 == 0 {
-                    [at(i, 1, 1), at(i, 1, 2), i]
-                } else {
-                    [at(i, 1, 2), at(i, 1, 1), i]
-                }
-            })
-            .collect(),
-        6 => (0..tris)
-            .flat_map(|i| [at(i, 1, 2), 0, at(i, 1, 1)])
-            .collect(),
+    let (len, mode) = match prim {
+        2 => (n & !1, 0x0001),
+        3 => (n.saturating_sub(1).saturating_mul(2), 0x0001),
+        4 => (n.saturating_sub(n.checked_rem(3).unwrap_or(0)), 0x0004),
+        5 | 6 => (tris.saturating_mul(3), 0x0004),
         _ => return None,
     };
-    let mode = if prim <= 3 { 0x0001 } else { 0x0004 };
+    let mut order: Vec<usize> = Vec::new();
+    order.try_reserve_exact(len).ok()?;
+    match prim {
+        2 => order.extend((0..n >> 1).flat_map(|i| [at(i, 2, 1), at(i, 2, 0)])),
+        3 => order.extend((0..n.saturating_sub(1)).flat_map(|i| [at(i, 1, 1), i])),
+        4 => order.extend(
+            (0..n.checked_div(3).unwrap_or(0))
+                .flat_map(|i| [at(i, 3, 1), at(i, 3, 2), at(i, 3, 0)]),
+        ),
+        // GL draws strip triangle i as (i, i+1, i+2), odd ones as (i+1, i, i+2).
+        5 => order.extend((0..tris).flat_map(|i| {
+            if i & 1 == 0 {
+                [at(i, 1, 1), at(i, 1, 2), i]
+            } else {
+                [at(i, 1, 2), at(i, 1, 1), i]
+            }
+        })),
+        _ => order.extend((0..tris).flat_map(|i| [at(i, 1, 2), 0, at(i, 1, 1)])),
+    }
     Some((mode, order))
 }
 
