@@ -104,6 +104,8 @@ mod tests_dialog_create;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
+mod tests_dialog_modal;
+#[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_get_message_threads;
