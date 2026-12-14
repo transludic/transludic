@@ -3,7 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
-import { WheelNotches } from "./wheel.js";
+import { discreteWheel, WheelNotches } from "./wheel.js";
 import { eventAge } from "./eventage.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
@@ -23,7 +23,7 @@ import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
-import { Presenter } from "./present.js";
+import { Presenter, unknownSurface } from "./present.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
@@ -397,7 +397,9 @@ class MessageQueue implements PadSink {
     // lists scroll. One browser click is one notch (wheel.ts, issue 1796).
     dom.onwheel = (e) => {
       e.preventDefault();
-      const notches = -this.wheelNotches.take(e.deltaY, e.deltaMode);
+      // (deltaMode first: Firefox reports lines only to a page that reads it before deltaY.)
+      const mode = e.deltaMode;
+      const notches = -this.wheelNotches.take(e.deltaY, mode, discreteWheel(e, mode));
       if (notches) this.wheel(notches);
     };
   }
@@ -1260,7 +1262,8 @@ class Host implements exe.WasmHost {
     if (this.presenter) {
       this.presenter.show(surface_id);
     } else {
-      const surface = this.surfaces.get(surface_id)!;
+      const surface = this.surfaces.get(surface_id);
+      if (!surface) return unknownSurface("show", surface_id);
       // Input maps to the frame's pixels (a DirectDraw display mode may differ from the
       // window's size).
       setGameSize(this.window_!, surface.width, surface.height);
@@ -1320,7 +1323,8 @@ class Host implements exe.WasmHost {
   }
 
   private putPixels(id: number, rgba: Uint8ClampedArray<ArrayBuffer>) {
-    const surface = this.surfaces.get(id)!;
+    const surface = this.surfaces.get(id);
+    if (!surface) return unknownSurface("pixels", id);
     surface.getContext("2d")!.putImageData(new ImageData(rgba, surface.width), 0, 0);
   }
 
@@ -2228,7 +2232,7 @@ async function main() {
       start.frame();
       beacon?.firstFrame();
     };
-    host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
+    host.onWorkerError = (json) => start.workerFailed(json);
   }
   host.pause = new Pause((text) => host.console_write(text + "\n"));
   host.pause.onChange = (paused) => host.messageQueue.nudge(paused);

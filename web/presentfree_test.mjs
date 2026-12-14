@@ -21,10 +21,11 @@ const { Presenter } = await import(join(dir, "present.js"));
 
 // A WebGL2 context that counts live textures and framebuffers.
 const live = { tex: new Set(), fb: new Set() };
-let n = 0;
+let n = 0, uploads = 0;
 const gl = new Proxy({}, {
   get: (_, k) => {
     if (k === "getExtension") return () => null;
+    if (k === "texSubImage2D") return () => uploads++;
     if (k === "createTexture") return () => { const t = { t: ++n }; live.tex.add(t); return t; };
     if (k === "deleteTexture") return (t) => live.tex.delete(t);
     if (k === "createFramebuffer") return () => { const f = { f: ++n }; live.fb.add(f); return f; };
@@ -53,4 +54,27 @@ const c = p.createSurface(32, 32);
 p.show(c);
 assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 1, base[1] + 1], "freed once another is shown");
 p.freeSurface(12345); // unknown: nothing
+// Pixels or a show for a surface already released (another thread's worker freed it first): ignored.
+p.setRgba(b, new Uint8Array(64 * 64 * 4));
+p.setIndexed(b, new Uint8Array(64 * 64), new Uint8Array(1024));
+p.show(b);
+assert.equal(p.shown, p.surfaces.get(c), "an unknown id's show replaced the shown surface");
+// host.ts's 2D path ignores them too (no surfaces.get(...)! left).
+assert.doesNotMatch(readFileSync(new URL("./host.ts", import.meta.url), "utf8"), /surfaces\.get\([^)]*\)!/);
+assert.doesNotMatch(src, /surfaces\.get\([^)]*\)!/);
+
+// A lost context's restore remakes the retired surface (released, still shown) too, with its last
+// pixels: the screen isn't black after it.
+const d = p.createSurface(16, 16);
+p.setRgba(d, new Uint8Array(16 * 16 * 4));
+p.show(d);
+p.freeSurface(d);
+p.flush();
+const before = p.retired[1].rgba.tex;
+uploads = 0;
+p.restore();
+assert.ok(p.retired, "the retired surface dropped");
+assert.notEqual(p.retired[1].rgba.tex, before, "the retired surface's texture not made again");
+assert.equal(uploads, 1, "the retired surface's pixels not uploaded again after restore");
+assert.ok(live.tex.has(p.retired[1].rgba.tex), "the retired surface has no texture after restore");
 console.log("presentfree_test: ok");

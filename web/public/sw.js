@@ -52,21 +52,28 @@ function isolated(response) {
  * offline return visit has nothing to load). Called while respondWith still waits, as it must be. */
 async function answer(request, keep) {
   const key = cacheKey(request.url, request.mode === "navigate");
+  let response, store;
   try {
-    const response = await fetch(request);
+    response = await fetch(request);
     // Kept: whole, readable answers (same origin, or CORS from the data server), not the dev
     // server's internals (its endpoints under /__, which Vite's websocket client keeps trying).
     const url = new URL(request.url);
     if (response.status === 200 && (response.type === "basic" || response.type === "cors") && !url.pathname.startsWith("/__")) {
-      const copy = response.clone();
-      keep(caches.open(CACHE).then((cache) => cache.put(key, copy)).catch(() => {}));
+      store = response.clone();
     }
-    return isolated(response);
   } catch (e) {
     const cached = await caches.match(key, { cacheName: CACHE });
     if (cached) return isolated(cached);
     throw e;
   }
+  // Outside the fetch's try: a waitUntil that throws (the event no longer extendable) only loses
+  // the copy, never turns the fresh answer into a stale one or a first visit into a failure.
+  if (store) {
+    try {
+      keep(caches.open(CACHE).then((cache) => cache.put(key, store)).catch(() => {}));
+    } catch {}
+  }
+  return isolated(response);
 }
 
 self.addEventListener("fetch", (e) => {

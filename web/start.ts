@@ -243,6 +243,13 @@ export class StartScreen {
   /** Called once, when a failure is shown (the beacon records the crash). */
   onFailed: (() => void) | undefined;
 
+  /** A failure the worker reported (host.ts report "fail"): shown, unless it is the game's own
+   * fatal error box ("kind":"fatal", worker.ts), which keeps the run going and shows itself. */
+  workerFailed(json: string) {
+    if (/"kind":"fatal"/.test(json)) return;
+    this.failed(`The game stopped: ${json.slice(0, 300)}`);
+  }
+
   /** A failure before the game could start (also after its first frame, while the screen shows). */
   private stopped = false;
   failed(text: string) {

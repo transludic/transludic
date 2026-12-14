@@ -35,4 +35,18 @@ assert.equal(failed, 1, "onFailed not called once");
 s.done(); // a later done() leaves it too
 assert.equal(s.dom.isConnected, true);
 assert.equal(done, 0);
+
+// The game's fatal error box (a report of "kind":"fatal", worker.ts) leaves the run going: the
+// start screen doesn't cover it, and the beacon doesn't record a crash (onFailed).
+const f = Object.create(StartScreen.prototype);
+Object.assign(f, { dom: node(), text: node(), bar: node(), pill: node(), stopped: false, wasm: 0, files: 0, filesAt: 0 });
+let fFailed = 0;
+f.onFailed = () => fFailed++;
+f.workerFailed('{"kind":"fatal","message":"Out of video memory"}');
+assert.equal(fFailed, 0, "a fatal box counted as a crash");
+assert.equal(f.stopped, false, "a fatal box stopped the start screen");
+f.workerFailed('{"kind":"trap","message":"unreachable"}');
+assert.equal(fFailed, 1);
+assert.match(f.text.textContent, /The game stopped: .*unreachable/);
+assert.match(readFileSync(join(web, "host.ts"), "utf8"), /onWorkerError = \(json\) => start\.workerFailed\(json\)/);
 console.log("start_test: ok");

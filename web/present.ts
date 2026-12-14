@@ -49,6 +49,16 @@ function keep(s: Surface, pixels: Uint8Array, palette?: Uint8Array) {
 
 export const SCALERS = ["sharp", "pixel", "smooth", "xbr", "scalefx", "mmpx", "crt", "fsr"];
 
+/** A call for a surface the page doesn't have (deusex-web issue 1792 review): the program's
+ * threads each have a worker, so one thread's free_surface can arrive before another's last
+ * pixels or show for it. Ignored, logged once. */
+let unknownLogged = false;
+export function unknownSurface(what: string, id: number): void {
+  if (unknownLogged) return;
+  unknownLogged = true;
+  console.warn(`present: ${what} for surface ${id}, already released (ignored; logged once)`);
+}
+
 export class Presenter {
   /** The scaler (?scale=; see the header). */
   scaler: string;
@@ -136,6 +146,14 @@ export class Presenter {
       delete s.palette;
       if (s.last) this.stale.add(s);
     }
+    // The released surface still shown too: else the screen is black until another is shown.
+    if (this.retired) {
+      const [id, s] = this.retired;
+      s.rgba = this.target(`surface${id}`, s.w, s.h);
+      delete s.index;
+      delete s.palette;
+      if (s.last) this.stale.add(s);
+    }
     this.redraw();
   }
 
@@ -170,7 +188,8 @@ export class Presenter {
 
   /** RGBA pixels (a view of wasm memory, read now; uploaded at the next draw). */
   setRgba(id: number, pixels: Uint8Array) {
-    const s = this.surfaces.get(id)!;
+    const s = this.surfaces.get(id);
+    if (!s) return unknownSurface("pixels", id);
     keep(s, pixels);
     this.stale.add(s);
   }
@@ -179,7 +198,8 @@ export class Presenter {
    * memory, read now): the colors are looked up at the next draw, into the surface's RGBA
    * texture. */
   setIndexed(id: number, pixels: Uint8Array, palette: Uint8Array) {
-    const s = this.surfaces.get(id)!;
+    const s = this.surfaces.get(id);
+    if (!s) return unknownSurface("pixels", id);
     keep(s, pixels, palette);
     this.stale.add(s);
   }
@@ -211,7 +231,9 @@ export class Presenter {
   /** Show surface `id` (and keep showing it when the canvas changes size, see redraw), at the
    * display's next refresh. */
   show(id: number) {
-    this.shown = this.surfaces.get(id);
+    const shown = this.surfaces.get(id);
+    if (!shown) return unknownSurface("show", id);
+    this.shown = shown;
     if (this.retired && this.retired[1] !== this.shown) {
       this.release(...this.retired);
       this.retired = undefined;
