@@ -28,6 +28,9 @@ struct Device {
     initialized: bool,
     priolevel: u32,
     primary: u32,
+    /// The buffers made on it (CreateSoundBuffer, DuplicateSoundBuffer) and not destroyed: they
+    /// go with it (Wine: DirectSoundDevice's buffers array, issue 1777).
+    buffers: Vec<u32>,
 }
 
 static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
@@ -63,6 +66,7 @@ pub(crate) fn register(obj: u32, initialized: bool) {
         initialized,
         priolevel: DSSCL_NORMAL,
         primary: 0,
+        buffers: Vec::new(),
     });
 }
 
@@ -112,12 +116,26 @@ pub(crate) fn set_primary(obj: u32, buffer: u32) {
     with(obj, |d, _| d.primary = buffer);
 }
 
-/// A buffer gone: no device's primary any more.
+/// A buffer gone: no device's primary or buffer any more.
 pub(crate) fn forget_buffer(buffer: u32) {
     let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
-    for d in all.iter_mut().filter(|d| d.primary == buffer) {
-        d.primary = 0;
+    for d in all.iter_mut() {
+        if d.primary == buffer {
+            d.primary = 0;
+        }
+        d.buffers.retain(|&b| b != buffer);
     }
+}
+
+/// A buffer made on `obj` (Wine: DirectSoundDevice_AddBuffer). On an object this table doesn't
+/// know it has no owner and lives until released, as before.
+// Wine: dlls/dsound/dsound.c DirectSoundDevice_AddBuffer
+pub(crate) fn adopt(obj: u32, buffer: u32) {
+    with(obj, |d, _| {
+        if !d.buffers.contains(&buffer) {
+            d.buffers.push(buffer);
+        }
+    });
 }
 
 /// AddRef: the IUnknown's own count, or the shared one (1 for an unknown object).
@@ -137,12 +155,20 @@ pub(crate) fn add_ref(obj: u32) -> u32 {
 /// table doesn't grow with every DirectSoundCreate; a stale pointer then behaves as an unknown
 /// object.
 pub(crate) fn release(obj: u32) -> u32 {
+    release_device(obj).0
+}
+
+/// Release, and the buffers of the devices it dropped, which the caller destroys (Wine:
+/// DirectSoundDevice_Release destroys every buffer left: "It is allowed to release this object
+/// even when buffers are playing", dsound.c:205-210).
+// Wine: dlls/dsound/dsound.c DirectSoundDevice_Release
+pub(crate) fn release_device(obj: u32) -> (u32, Vec<u32>) {
     let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(d) = all
         .iter_mut()
         .find(|d| d.obj == obj || (d.unk != 0 && d.unk == obj))
     else {
-        return 0;
+        return (0, Vec::new());
     };
     let is_unk = d.unk == obj && d.obj != obj;
     let r = if is_unk { &mut d.unk_refs } else { &mut d.refs };
@@ -155,8 +181,15 @@ pub(crate) fn release(obj: u32) -> u32 {
     for _ in 0..gone {
         crate::ole32::mta_usage(false);
     }
-    all.retain(|d| d.refs != 0 || d.unk_refs != 0);
-    left
+    let mut orphans = Vec::new();
+    all.retain_mut(|d| {
+        let keep = d.refs != 0 || d.unk_refs != 0;
+        if !keep {
+            orphans.append(&mut d.buffers);
+        }
+        keep
+    });
+    (left, orphans)
 }
 
 /// How many devices the table holds (tests: it shrinks as they are released).
