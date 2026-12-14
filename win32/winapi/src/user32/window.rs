@@ -100,6 +100,7 @@ impl Window {
     }
 
     /// Whether the window's GDI pixels stay off the screen.
+    /// (gdi_hidden_now: the host window's.)
     /// - A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels (a
     ///   background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
     ///   StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
@@ -921,10 +922,13 @@ pub fn DefWindowProcW(
     let raw = match &msg {
         Ok(WM::LBUTTONDOWN) => 0x0201,
         Ok(WM::LBUTTONUP) => 0x0202,
+        Ok(WM::KEYDOWN) => 0x0100,
+        Ok(WM::KEYUP) => 0x0101,
         Ok(_) => 0,
         Err(r) => *r,
     };
-    if let Some(r) = super::dialog_canvas::button_proc(_ctx, _hWnd.to_raw(), raw, _lParam) {
+    if let Some(r) = super::dialog_canvas::button_proc(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam)
+    {
         return r;
     }
     let msg = match msg {
@@ -963,9 +967,16 @@ pub fn DefWindowProcW(
             if super::hooks::call_hooks(_ctx, WH_CBT, HCBT_SYSCOMMAND, _wParam, _lParam) != 0 {
                 return 0;
             }
+            // SC_CLOSE: WM_CLOSE sent (Wine: handle_sys_command SC_CLOSE; a dialog's DefDlgProc
+            // makes it IDCANCEL).
+            const SC_CLOSE: u32 = 0xf060;
+            const WM_CLOSE: u32 = 0x0010;
+            if _wParam & 0xfff0 == SC_CLOSE {
+                return super::wnd::send_message(_ctx, _hWnd.to_raw(), WM_CLOSE, 0, 0);
+            }
             crate::faked::faked!(
                 "user32",
-                "DefWindowProc(WM_SYSCOMMAND): the system command isn't carried out"
+                "DefWindowProc(WM_SYSCOMMAND): the system command isn't carried out (SC_CLOSE is)"
             );
             return 0;
         }
@@ -1998,4 +2009,10 @@ fn msg_wait(
             crate::kernel32::Sleep(ctx, left);
         }
     }
+}
+
+/// Whether the host window's GDI pixels stay off the screen now (Window::gdi_hidden).
+pub(crate) fn gdi_hidden_now() -> bool {
+    let host = state().window.borrow().clone();
+    host.is_some_and(|h| h.borrow().gdi_hidden())
 }

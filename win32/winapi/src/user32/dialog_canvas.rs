@@ -13,8 +13,10 @@
 //!
 //! Where we do less than Windows (faked!): controls are drawn here, not by their own WM_PAINT
 //! (button.c/static.c's painting isn't ported); only push buttons and static text are drawn
-//! (other controls are a face-coloured box); a program whose DirectDraw primary or Direct3D
-//! device covers the window still gets the dialog drawn over its last frame.
+//! (other controls are a face-coloured box, group boxes an etched frame); a program whose
+//! DirectDraw primary or Direct3D device covers the window gets the dialog drawn over the
+//! window's GDI pixels (or the desktop colour), not over its last DirectDraw/Direct3D frame,
+//! and in the browser the page may keep its GL canvas over it.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -34,6 +36,13 @@ const WM_MOUSELAST: u32 = 0x020d;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_CLOSE: u32 = 0xf060;
+const VK_SPACE: u32 = 0x20;
+const BS_GROUPBOX: u32 = 7;
+const DT_CALCRECT: u32 = 0x400;
 const WM_COMMAND: u32 = 0x0111;
 const BN_CLICKED: u32 = 0;
 const BS_TYPEMASK: u32 = 0x0f;
@@ -69,9 +78,10 @@ const TRANSPARENT: i32 = 1;
 const CAPTION: i32 = 18;
 const FRAME: i32 = 3;
 
-/// The dialog the canvas shows (none: the host window's pixels as they are), and whether the
-/// overlay must be drawn again.
-static SHOWN: Mutex<Option<(u32, bool)>> = Mutex::new(None);
+/// The dialogs the canvas shows, bottom first (a dialog's MessageBox runs its own modal loop
+/// over it: the outer one stays drawn and takes the input again when the inner one ends; none:
+/// the host window's pixels as they are), and whether the overlay must be drawn again.
+static SHOWN: Mutex<(Vec<u32>, bool)> = Mutex::new((Vec::new(), false));
 /// Push buttons held down by the mouse (Wine: button.c's BUTTON_BTNPRESSED state bit).
 static PRESSED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
@@ -82,24 +92,29 @@ pub(crate) static LAST_FRAME: Mutex<(u32, u32, Vec<u8>)> = Mutex::new((0, 0, Vec
 #[cfg(test)]
 pub(crate) static SHOWN_FRAME: Mutex<(u32, u32, Vec<u8>)> = Mutex::new((0, 0, Vec::new()));
 
+/// The topmost dialog the canvas shows: the one whose modal loop runs.
 fn shown() -> Option<u32> {
-    SHOWN.lock().unwrap_or_else(|e| e.into_inner()).map(|s| s.0)
+    SHOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .last()
+        .copied()
 }
 
 /// The overlay is out of date: drawn again when the modal loop next goes idle.
 pub(crate) fn dirty() {
-    if let Some(s) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    let mut s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.0.is_empty() {
         s.1 = true;
     }
 }
 
-/// Whether the dialogs are drawn in the canvas: THE SWITCH's real mode, not its headless
-/// auto-answer-only mode.
+/// Whether the dialogs are drawn in the canvas: THE SWITCH's real mode (THESEUS_DIALOG=real),
+/// not its headless auto-answer-only mode (dialog_modal::mode's strict). Cheap: one variable,
+/// no rule parsing (DefWindowProc asks on every button click).
 pub(crate) fn wanted() -> bool {
-    matches!(
-        super::dialog_modal::mode(),
-        super::dialog_modal::Mode::Real { strict: false, .. }
-    )
+    std::env::var_os("THESEUS_DIALOG").is_some_and(|v| v.eq_ignore_ascii_case("real"))
 }
 
 /// A modal dialog is about to be made: with no host window yet (a message box before the
@@ -118,7 +133,19 @@ pub(crate) fn ensure_canvas() {
 /// The modal loop shows `dlg`: the canvas draws it from now on.
 pub(crate) fn begin(ctx: &mut Context, dlg: u32) {
     ensure_canvas();
-    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((dlg, true));
+    {
+        let mut s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        s.0.retain(|&d| d != dlg);
+        s.0.push(dlg);
+        s.1 = true;
+    }
+    if super::window::gdi_hidden_now() {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "a modal dialog over a DirectDraw primary or Direct3D device: drawn over the window's GDI pixels (or the desktop colour), not over the program's last DirectDraw/Direct3D frame; in the browser the page may keep showing its GL canvas, hiding the dialog"
+        );
+    }
     crate::faked::faked!(
         kind: "differs",
         "user32",
@@ -127,17 +154,24 @@ pub(crate) fn begin(ctx: &mut Context, dlg: u32) {
     paint_if_dirty(ctx);
 }
 
-/// The modal loop ended: the canvas shows the host window's own pixels again, and the window
-/// is repainted (what the dialog covered).
+/// The modal loop ended: the dialog under it (whose loop runs again) is drawn again; with none,
+/// the canvas shows the host window's own pixels again, and the window is repainted (what the
+/// dialog covered).
 pub(crate) fn end(ctx: &mut Context, dlg: u32) {
-    {
+    let under = {
         let mut s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        if s.is_none_or(|s| s.0 != dlg) {
+        if !s.0.contains(&dlg) {
             return;
         }
-        *s = None;
-    }
+        s.0.retain(|&d| d != dlg);
+        s.1 = !s.0.is_empty();
+        !s.0.is_empty()
+    };
     PRESSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if under {
+        paint_if_dirty(ctx);
+        return;
+    }
     let host = state().window.borrow().clone();
     let Some(host) = host else { return };
     let (hwnd, has_pixels) = {
@@ -148,25 +182,27 @@ pub(crate) fn end(ctx: &mut Context, dlg: u32) {
         host.borrow_mut().flush(ctx);
     } else {
         // (Nothing drawn by the program yet: the bare desktop.)
-        present(ctx, None);
+        present(ctx, &[]);
     }
     super::paint::invalidate_all(hwnd);
 }
 
 /// Draw the overlay if it is out of date (the modal loop calls this when its queue goes empty).
 pub(crate) fn paint_if_dirty(ctx: &mut Context) {
-    let dlg = {
+    let dlgs = {
         let mut s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        match s.as_mut() {
-            Some(s) if s.1 => {
-                s.1 = false;
-                s.0
-            }
-            _ => return,
+        if !s.1 || s.0.is_empty() {
+            return;
         }
+        s.1 = false;
+        s.0.clone()
     };
-    if super::wnd::is_window(dlg) {
-        present(ctx, Some(dlg));
+    let dlgs: Vec<u32> = dlgs
+        .into_iter()
+        .filter(|&d| super::wnd::is_window(d))
+        .collect();
+    if !dlgs.is_empty() {
+        present(ctx, &dlgs);
     }
 }
 
@@ -227,6 +263,45 @@ fn child_on_canvas(dlg: u32, at: &RECT, child: u32) -> Option<RECT> {
         right: r.right.saturating_add(dx),
         bottom: r.bottom.saturating_add(dy),
     })
+}
+
+/// Where a window's client area starts on the canvas: the dialog's (its client origin, past
+/// the frame and caption) or one of its controls'.
+fn client_origin(dlg: u32, at: &RECT, hwnd: u32) -> Option<(i32, i32)> {
+    if hwnd == dlg {
+        let client = super::wnd::client_rect_in_parent(dlg)?;
+        let win = super::wnd::get_rect(HWND::from_raw(dlg))?;
+        return Some((
+            at.left.saturating_add(client.left.saturating_sub(win.left)),
+            at.top.saturating_add(client.top.saturating_sub(win.top)),
+        ));
+    }
+    child_on_canvas(dlg, at, hwnd).map(|r| (r.left, r.top))
+}
+
+/// The caption bar of a dialog placed at `at` on the canvas.
+fn caption_bar(at: &RECT) -> RECT {
+    rect(
+        at.left.saturating_add(FRAME),
+        at.top.saturating_add(FRAME),
+        at.right.saturating_sub(FRAME),
+        at.top.saturating_add(FRAME + CAPTION),
+    )
+}
+
+/// The close box on a dialog's caption bar: a 16x14 button at the bar's right end.
+pub(crate) fn close_box(at: &RECT) -> RECT {
+    let bar = caption_bar(at);
+    let bx = bar.right.saturating_sub(18);
+    let by = bar.top.saturating_add(2);
+    rect(bx, by, bx.saturating_add(16), by.saturating_add(14))
+}
+
+/// Whether a control lets the mouse through to what is under it: a group box (Wine:
+/// dlls/user32/button.c ButtonWndProc_common WM_NCHITTEST: HTTRANSPARENT for BS_GROUPBOX).
+fn transparent(c: u32) -> bool {
+    style_of(c) & BS_TYPEMASK == BS_GROUPBOX
+        && super::wnd::class_name_of(c).is_some_and(|n| n.eq_ignore_ascii_case("button"))
 }
 
 /// A control's rect on the canvas (what `route` hit-tests and the overlay draws).
@@ -302,22 +377,36 @@ pub(crate) fn route(ctx: &mut Context, dlg: u32, m: &MSG) -> Route {
         return Route::Keep;
     };
     let capture = super::GetCapture(ctx).to_raw();
-    let target = if capture != 0 && super::wnd::root_window(capture) == dlg {
-        Some(capture)
+    let to = if capture != 0 && super::wnd::root_window(capture) == dlg {
+        capture
     } else if contains(&at, x, y) {
-        controls(dlg).into_iter().find(|&c| {
-            style_of(c) & WS_DISABLED == 0
-                && child_on_canvas(dlg, &at, c).is_some_and(|r| contains(&r, x, y))
-        })
+        if style_of(dlg) & WS_CAPTION == WS_CAPTION && contains(&close_box(&at), x, y) {
+            // The close box: released on it, WM_SYSCOMMAND SC_CLOSE (Wine: dlls/win32u/defwnd.c
+            // handle_nc_lbutton_down HTCLOSE -> track_close_button; handle_sys_command SC_CLOSE
+            // then sends WM_CLOSE, which DefDlgProc makes IDCANCEL: dlls/user32/defdlg.c).
+            if m.message != WM_LBUTTONUP {
+                return Route::Drop;
+            }
+            let mut out = *m;
+            out.hwnd = HWND::from_raw(dlg);
+            out.message = WM_SYSCOMMAND;
+            out.wParam = SC_CLOSE;
+            return Route::Retarget(out);
+        }
+        controls(dlg)
+            .into_iter()
+            .find(|&c| {
+                style_of(c) & WS_DISABLED == 0
+                    && !transparent(c)
+                    && child_on_canvas(dlg, &at, c).is_some_and(|r| contains(&r, x, y))
+            })
+            .unwrap_or(dlg)
     } else {
         return Route::Drop;
     };
-    let (to, origin) = match target {
-        Some(c) => match child_on_canvas(dlg, &at, c) {
-            Some(r) => (c, (r.left, r.top)),
-            None => return Route::Drop,
-        },
-        None => (dlg, (at.left, at.top)),
+    // (In the client coordinates of the window it goes to: the dialog's own past its frame.)
+    let Some(origin) = client_origin(dlg, &at, to) else {
+        return Route::Drop;
     };
     let (cx, cy) = (x.saturating_sub(origin.0), y.saturating_sub(origin.1));
     let mut out = *m;
@@ -326,23 +415,24 @@ pub(crate) fn route(ctx: &mut Context, dlg: u32, m: &MSG) -> Route {
     Route::Retarget(out)
 }
 
-/// A push button's mouse handling, for a button of a dialog under THE SWITCH's real mode (a
-/// DefWindowProc stand-in otherwise has none): None for every other window and message.
-// Wine: dlls/user32/button.c ButtonWndProc_common WM_LBUTTONDOWN (capture, pressed, focus),
-// WM_LBUTTONUP (released inside the client area: BN_CLICKED to the parent), WM_CAPTURECHANGED.
-pub(crate) fn button_proc(ctx: &mut Context, hwnd: u32, msg: u32, l: u32) -> Option<u32> {
-    if !matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED) {
+/// A push button's mouse and Space key handling, for a button of a dialog drawn in the canvas
+/// (THE SWITCH's real mode, not its auto-answer-only mode; a DefWindowProc stand-in otherwise
+/// has none): None for every other window and message.
+// Wine: dlls/user32/button.c ButtonWndProc_common WM_LBUTTONDOWN and WM_KEYDOWN VK_SPACE
+// (capture, pressed, focus), WM_LBUTTONUP and WM_KEYUP VK_SPACE (released inside the client
+// area, or the key: BN_CLICKED to the parent), WM_CAPTURECHANGED.
+pub(crate) fn button_proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> Option<u32> {
+    let key = matches!(msg, WM_KEYDOWN | WM_KEYUP);
+    if !(matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED) || key && w == VK_SPACE)
+        || !wanted()
+    {
         return None;
     }
     let (style, parent, id) =
         super::wnd::with_window(HWND::from_raw(hwnd), |w| (w.style, w.parent, w.id))?;
-    if !super::dialog::has_info(parent)
+    if !matches!(style & BS_TYPEMASK, BS_PUSHBUTTON | BS_DEFPUSHBUTTON)
+        || !super::dialog::has_info(parent)
         || !super::wnd::class_name_of(hwnd).is_some_and(|c| c.eq_ignore_ascii_case("button"))
-        || !matches!(style & BS_TYPEMASK, BS_PUSHBUTTON | BS_DEFPUSHBUTTON)
-        || !matches!(
-            super::dialog_modal::mode(),
-            super::dialog_modal::Mode::Real { .. }
-        )
     {
         return None;
     }
@@ -363,7 +453,12 @@ pub(crate) fn button_proc(ctx: &mut Context, hwnd: u32, msg: u32, l: u32) -> Opt
             super::SetFocus(ctx, HWND::from_raw(hwnd));
             dirty();
         }
-        WM_LBUTTONUP => {
+        WM_KEYDOWN => {
+            pressed(Some(true));
+            super::SetCapture(ctx, HWND::from_raw(hwnd));
+            dirty();
+        }
+        WM_LBUTTONUP | WM_KEYUP => {
             if !pressed(Some(false)) {
                 return Some(0);
             }
@@ -373,10 +468,11 @@ pub(crate) fn button_proc(ctx: &mut Context, hwnd: u32, msg: u32, l: u32) -> Opt
                 (l >> 16) as u16 as i16 as i32,
             );
             let r = super::wnd::get_rect(HWND::from_raw(hwnd))?;
-            let inside = x >= 0
-                && y >= 0
-                && x < r.right.saturating_sub(r.left)
-                && y < r.bottom.saturating_sub(r.top);
+            let inside = key
+                || x >= 0
+                    && y >= 0
+                    && x < r.right.saturating_sub(r.left)
+                    && y < r.bottom.saturating_sub(r.top);
             super::ReleaseCapture(ctx);
             if inside {
                 super::wnd::send_message(
@@ -414,9 +510,9 @@ struct Scratch {
 
 const TEXT_MAX: usize = 1024;
 
-/// Show the canvas: the host window's pixels with `dlg` drawn over them (None: the pixels, or
-/// the desktop's colour where the program has drawn none).
-fn present(ctx: &mut Context, dlg: Option<u32>) {
+/// Show the canvas: the host window's pixels with `dlgs` drawn over them, bottom first (none:
+/// the pixels, or the desktop's colour where the program has drawn none).
+fn present(ctx: &mut Context, dlgs: &[u32]) {
     let Some(host) = state().window.borrow().clone() else {
         return;
     };
@@ -460,12 +556,9 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
                 true
             }
     });
+    // (new_memory_dc: release_dc frees the bitmap object with the DC.)
     let bitmap = crate::gdi32::Bitmap::new_simple(w, h, overlay);
-    let hdc = {
-        let mut lock = crate::gdi32::lock();
-        let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
-        lock.dcs.add(crate::gdi32::DC::new(hbitmap, bitmap))
-    };
+    let hdc = crate::gdi32::lock().new_memory_dc(bitmap);
     if !copied {
         fill(
             ctx,
@@ -480,7 +573,7 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
             COLOR_BACKGROUND,
         );
     }
-    if let Some(dlg) = dlg {
+    for &dlg in dlgs {
         draw_dialog(ctx, hdc, &sc, dlg);
     }
     crate::gdi32::lock().release_dc(hdc);
@@ -494,7 +587,7 @@ fn present(ctx: &mut Context, dlg: Option<u32>) {
             #[cfg(test)]
             {
                 *LAST_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = (w, h, bytes.to_vec());
-                if dlg.is_some() {
+                if !dlgs.is_empty() {
                     *SHOWN_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = (w, h, bytes.to_vec());
                 }
             }
@@ -614,17 +707,11 @@ fn draw_dialog(ctx: &mut Context, hdc: crate::gdi32::HDC, sc: &Scratch, dlg: u32
         COLOR_3DSHADOW,
     );
     if style_of(dlg) & WS_CAPTION == WS_CAPTION {
-        let bar = rect(
-            at.left.saturating_add(FRAME),
-            at.top.saturating_add(FRAME),
-            at.right.saturating_sub(FRAME),
-            at.top.saturating_add(FRAME + CAPTION),
-        );
+        let bar = caption_bar(&at);
         fill(ctx, hdc, sc, bar, COLOR_ACTIVECAPTION);
-        // The close box: a raised 16x14 button at the bar's right end, an X on it.
-        let bx = bar.right.saturating_sub(18);
-        let by = bar.top.saturating_add(2);
-        let close = rect(bx, by, bx.saturating_add(16), by.saturating_add(14));
+        // The close box: a raised button at the bar's right end, an X on it.
+        let close = close_box(&at);
+        let (bx, by) = (close.left, close.top);
         fill(ctx, hdc, sc, close, COLOR_3DFACE);
         edge(ctx, hdc, sc, &close, COLOR_3DHILIGHT, COLOR_3DDKSHADOW);
         edge(
@@ -675,6 +762,8 @@ fn draw_dialog(ctx: &mut Context, hdc: crate::gdi32::HDC, sc: &Scratch, dlg: u32
     let focus = super::GetFocus(ctx).to_raw();
     let mut list = controls(dlg);
     list.reverse(); // (bottom first, so the top one is drawn last)
+    // (Group boxes first: they are frames around other controls, and paint no interior.)
+    list.sort_by_key(|&c| !transparent(c));
     for c in list {
         let Some(r) = child_on_canvas(dlg, &at, c) else {
             continue;
@@ -735,6 +824,46 @@ fn draw_control(
                 COLOR_BTNTEXT,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
+        }
+        "button" if style & BS_TYPEMASK == BS_GROUPBOX => {
+            // An etched frame through the middle of the text's first line, the text on a gap at
+            // its top left; the inside left as it is (Wine: button.c GB_Paint).
+            let mut tr = rect(
+                r.left.saturating_add(8),
+                r.top,
+                r.right.saturating_sub(8),
+                r.bottom,
+            );
+            let n = s.len().min(TEXT_MAX);
+            let bytes: Vec<u8> = s.iter().take(n).flat_map(|c| c.to_le_bytes()).collect();
+            crate::guest::write_bytes(&mut ctx.memory, sc.text, &bytes);
+            put_rect(ctx, sc, tr);
+            let fmt = DT_SINGLELINE | DT_NOPREFIX;
+            super::DrawTextW(ctx, hdc, sc.text, n as i32, sc.rect, fmt | DT_CALCRECT);
+            if let Some(m) = Ptr::<RECT>::new(sc.rect).read(&ctx.memory) {
+                tr = m;
+            }
+            let mid = r.top.saturating_add(tr.bottom.saturating_sub(tr.top) / 2);
+            let fr = rect(r.left, mid, r.right, r.bottom);
+            edge(ctx, hdc, sc, &fr, COLOR_3DSHADOW, COLOR_3DHILIGHT);
+            edge(
+                ctx,
+                hdc,
+                sc,
+                &inset(&fr, 1),
+                COLOR_3DHILIGHT,
+                COLOR_3DSHADOW,
+            );
+            if n > 0 {
+                let gap = rect(
+                    tr.left.saturating_sub(2),
+                    tr.top,
+                    tr.right.saturating_add(2),
+                    tr.bottom,
+                );
+                fill(ctx, hdc, sc, gap, COLOR_3DFACE);
+                text(ctx, hdc, sc, tr, &s, COLOR_BTNTEXT, fmt);
+            }
         }
         "static" if style & SS_TYPEMASK <= SS_RIGHT => {
             let align = match style & SS_TYPEMASK {
