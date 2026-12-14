@@ -175,3 +175,18 @@ fn a_landing_moves_no_counters_without_the_opt_in() {
         assert_eq!(buttons(&mut c), 1, "the click comes at once");
     });
 }
+
+/// The opt-in reaches a real-mode program too (deusex-web issue 1691): Fate of Atlantis starts
+/// through crate::load_path and dos::start, never flat::run_titled, so its set-up (flat::setup_bios,
+/// as real_with calls it) must read THESEUS_DOS_COUNTER_CURSOR.
+#[test]
+fn the_counter_cursor_opt_in_reaches_a_real_mode_program() {
+    run(|| {
+        // SAFETY: the variable is read only by the set-up, which runs on this test worker.
+        unsafe { envvar::set_var("THESEUS_DOS_COUNTER_CURSOR", "1") };
+        let _c = super::real::real_with("counter-cursor", &[], &[]);
+        let on = state().hw.counter_cursor;
+        unsafe { envvar::remove_var("THESEUS_DOS_COUNTER_CURSOR") };
+        assert!(on, "a real-mode program's set-up takes the opt-in");
+    });
+}

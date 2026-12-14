@@ -811,6 +811,10 @@ impl Mouse {
         }
         (self.x, self.y) = (x, y);
         self.frac = (0.0, 0.0);
+        log::debug!(
+            "int 33h: placed at ({x}, {y}), stage {stage}, reads counters {}",
+            self.reads_counters
+        );
         if stage && self.reads_counters {
             super::info_once(
                 "int 33h: a finger landing stages synthetic motion counters (top-left, then to \
@@ -1057,6 +1061,7 @@ pub fn int33(ctx: &mut Context) {
         // Reset (0000h hardware and software, 0021h software): installed (AX FFFFh), 3
         // buttons; the cursor hidden, centred, the arrow; no handler; default ratios.
         0x0000 | 0x0021 => {
+            log::debug!("int 33h {ax:04x}h: reset");
             *m = Mouse::default();
             ctx.cpu.regs.set_ax(0xffff);
             ctx.cpu.regs.set_bx(3);
@@ -1115,6 +1120,9 @@ pub fn int33(ctx: &mut Context) {
         // Motion counters since the last call.
         0x000b => {
             let (dx, dy) = m.read_counters();
+            if (dx, dy) != (0, 0) {
+                log::debug!("int 33h 000bh: ({dx}, {dy}) at ({}, {})", m.x, m.y);
+            }
             ctx.cpu.regs.set_cx(dx.clamp(-32768, 32767) as u16);
             ctx.cpu.regs.set_dx(dy.clamp(-32768, 32767) as u16);
         }
