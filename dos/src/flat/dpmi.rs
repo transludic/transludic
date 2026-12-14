@@ -403,7 +403,11 @@ fn rm_service(ctx: &mut Context, n: u8, ds: u16, es: u16) -> u16 {
         0x1a => bios::int1a(ctx),
         0x2f => bios::int2f(ctx),
         0x15 => bios::int15(ctx),
-        0x11 => ctx.cpu.regs.set_ax(0x0021),
+        // Equipment list (RBIL INT 11): the BIOS data area's word.
+        0x11 => {
+            let w = ctx.memory.read::<u16>(0x410);
+            ctx.cpu.regs.set_ax(w);
+        }
         0x12 => ctx.cpu.regs.set_ax(640),
         // The BIOS's timer tick: the count at 0040:006Ch, then its user hook, 1Ch: an iret,
         // unless the program put a real-mode handler there, which isn't run (logged).

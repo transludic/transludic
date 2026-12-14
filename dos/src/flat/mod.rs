@@ -301,7 +301,9 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
         }
     }
     // BIOS data area.
-    memory.write::<u16>(0x410, 0x0021); // equipment: 80x25 color, FPU
+    // Equipment (RBIL MEM 0040h:0010h): bit 0 a floppy, bit 1 a math coprocessor (DPMI 0E00h
+    // reports a 387 too; issue 1730), bits 5-4 10b an 80x25 color display.
+    memory.write::<u16>(0x410, 0x0023);
     memory.write::<u16>(0x413, 640); // KB of conventional memory
     memory.write::<u8>(0x449, 3); // video mode
     memory.write::<u16>(0x44a, 80); // columns
@@ -687,7 +689,11 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
                 ));
             }
         }
-        0x11 => ctx.cpu.regs.set_ax(0x0021),
+        // Equipment list (RBIL INT 11): the BIOS data area's word.
+        0x11 => {
+            let w = ctx.memory.read::<u16>(0x410);
+            ctx.cpu.regs.set_ax(w);
+        }
         0x12 => ctx.cpu.regs.set_ax(640),
         0x03 => {}
         // The user interrupts (RBIL INT 60h-67h, "reserved for user interrupt"): TSR drivers'
