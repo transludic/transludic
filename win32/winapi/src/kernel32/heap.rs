@@ -129,7 +129,7 @@ pub(crate) fn heap_reservation(initial: u32, maximum: u32) -> Option<u32> {
     let round = |n: u64, align: u64| n.div_ceil(align).saturating_mul(align);
     let commit = round(u64::from(initial), 0x1000);
     let total = if maximum == 0 {
-        round(commit + 1, 0x10000)
+        round(commit.saturating_add(1), 0x10000)
     } else {
         let commit = if commit == 0 { 0x10000 } else { commit };
         round(u64::from(maximum).max(commit).min(0xffff_0000), 0x1000)
