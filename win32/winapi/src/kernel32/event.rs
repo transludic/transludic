@@ -268,7 +268,35 @@ pub fn wait_handles_ex(
         return WAIT_FAILED;
     }
     let held = WaitRefs::take(handles);
-    wait_handles_held(ctx, handles, all, ms, alertable, held)
+    wait_handles_held(ctx, handles, all, ms, alertable, held, None)
+}
+
+/// A wait-any's registration as a waiter on the events among `handles` for a wait of `ms`, for
+/// a caller that waits on them in several calls (MsgWaitForMultipleObjects' slices) and counts
+/// as one waiter throughout (see PulseEvent).
+pub(crate) fn pulse_wait(handles: &[HANDLE], ms: u32) -> PulseWait {
+    PulseWait::begin(handles, false, ms)
+}
+
+/// wait_handles (a wait for any of them) under `pulses`, a registration from `pulse_wait` over
+/// the same handles, rather than one of its own.
+pub(crate) fn wait_handles_pulsed(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    ms: u32,
+    pulses: &PulseWait,
+) -> u32 {
+    if handles.iter().any(|&h| {
+        lock()
+            .objects
+            .alias_access(h)
+            .is_some_and(|a| a & SYNCHRONIZE == 0)
+    }) {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return WAIT_FAILED;
+    }
+    let held = WaitRefs::take(handles);
+    wait_handles_held(ctx, handles, false, ms, false, held, Some(pulses))
 }
 
 /// The references a wait holds on its objects, released when the wait ends (before its APCs
@@ -311,12 +339,16 @@ fn wait_handles_held(
     ms: u32,
     alertable: bool,
     held: WaitRefs,
+    outer: Option<&PulseWait>,
 ) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
     let mut first = true;
     let timers = !crate::kernel32::in_critical_section();
-    let pulses = PulseWait::begin(handles, all, ms);
+    let own = outer.is_none().then(|| PulseWait::begin(handles, all, ms));
+    let Some(pulses) = outer.or(own.as_ref()) else {
+        return WAIT_FAILED; // (one of the two is there)
+    };
     let r = crate::gil::wait_until(
         deadline(ms),
         || {
@@ -399,7 +431,7 @@ fn wait_handles_held(
         },
     );
     // The wait is over: give back its references before any APC runs (one may never return).
-    drop(pulses);
+    drop(own);
     drop(held);
     if !handles.is_empty() {
         crate::idle::note_wait(tid, r.is_none());
@@ -945,7 +977,7 @@ pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 /// A wait-any's registration as a waiter on the events among its handles (see PulseEvent).
 /// A wait-all registers nothing: on Windows a pulse ends it only if the other objects are
 /// signalled at that moment, which it doesn't look for (faked! when one is pulsed under it).
-struct PulseWait {
+pub(crate) struct PulseWait {
     /// Per handle: the event's pulse count when the wait began; None for no event.
     seen: Vec<Option<u32>>,
     handles: Vec<HANDLE>,
