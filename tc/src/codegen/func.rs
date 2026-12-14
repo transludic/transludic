@@ -1968,16 +1968,20 @@ impl<'a> CodeGen<'a> {
                 // Only a jump inside the function: a goto elsewhere is a call (another
                 // function) or ctx.dispatch, so those run in the interpreter instead.
                 let inside = |a: u32| f.blocks.contains(&a);
+                // The dispatcher form's goto only sets pc: `continue` takes it to the loop's
+                // match before the original terminator, emitted next, sets pc again. In a
+                // self-loop block the innermost loop is the block's own, so that exits instead.
+                let leave = if mode.structured { "" } else { " continue;" };
                 let go = match (flow, &cond) {
-                    _ if !inside(*t) => exit.clone(),
+                    _ if !inside(*t) || self_loop => exit.clone(),
                     (FlowControl::ConditionalBranch, _) if !inside(next) => exit.clone(),
                     (FlowControl::UnconditionalBranch, _) => {
-                        format!("{{ {} }}", self.goto(f, part, mode, *t))
+                        format!("{{ {}{leave} }}", self.goto(f, part, mode, *t))
                     }
                     (FlowControl::ConditionalBranch, Some(cond)) => {
                         let (taken, not) =
                             (self.goto(f, part, mode, *t), self.goto(f, part, mode, next));
-                        format!("if {cond} {{ {taken} }} else {{ {not} }}")
+                        format!("if {cond} {{ {taken}{leave} }} else {{ {not}{leave} }}")
                     }
                     _ => exit.clone(),
                 };

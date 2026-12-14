@@ -229,6 +229,35 @@ fn patched_branch_displacement_is_a_variant() {
     );
 }
 
+/// The same retarget in a function the structurer leaves in the dispatcher form (its loop
+/// 1804-1806 is entered at 1804 and at 1805): the variant's goto sets pc and continues the
+/// loop, or the original jg after it would set pc again (the branch would keep its image
+/// target, as both Thief II 569ece and Thief Gold 53f3ae are dispatcher-form functions).
+#[test]
+fn dispatcher_form_variant_leaves_before_the_original_branch() {
+    let mut s = state(
+        &[0xb0, 0x08, 0xa2, 0x07, 0x18, 0x00, 0x00, 0xc3], // mov al, 08h; mov [1807h], al; ret
+        &[
+            (0x1800, &[0x85, 0xc0, 0x74, 0x0c]), // test eax, eax; jz 1810h
+            (0x1804, &[0x43]),                   // inc ebx
+            (0x1805, &[0x49, 0x7f, 0xfc]),       // dec ecx; jg 1804h
+            (0x1808, &[0xc3]),                   // ret
+            (0x1810, &[0x42, 0xeb, 0xf2]),       // inc edx; jmp 1805h
+        ],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    s.add_smc_retarget_edges();
+    let text = func_text(&s, 0x1800);
+    assert!(text.contains("loop { match pc {"), "{text}");
+    assert!(!text.contains("ctx.dispatch("), "{text}");
+    let arm = text.split("(1 retargets)").nth(1).unwrap_or_default();
+    let arm = arm.split('\n').nth(1).unwrap_or_default();
+    assert!(arm.contains("== 0x87f {"), "{text}");
+    // Both ways out of the variant leave the block before the original jg's `pc =`.
+    assert!(arm.contains("pc = 0x1810; continue;"), "{text}");
+    assert!(arm.contains("pc = 0x1808; continue;"), "{text}");
+}
+
 /// A variant whose target isn't one of the function's blocks (here no retarget edge joined it)
 /// leaves through the SMC exit to the interpreter: never a call or a nested ctx.dispatch.
 #[test]
