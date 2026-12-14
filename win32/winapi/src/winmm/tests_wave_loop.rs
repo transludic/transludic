@@ -40,11 +40,17 @@ fn plain_blocks_play_once() {
 #[test]
 fn a_two_block_loop_plays_dw_loops_times_headers_on_the_last() {
     let mut l = Looper::default();
-    assert_eq!(l.written(0xa, WHDR_BEGINLOOP, 3, 2, vec![1, 1]), out(0, 1));
+    assert_eq!(
+        l.written(0xa, WHDR_BEGINLOOP, 3, 2, vec![1, 1]),
+        out(0xa, 1)
+    );
     // Nothing replays before the ENDLOOP header comes.
     assert!(l.replay().is_none());
-    assert_eq!(l.written(0xb, WHDR_ENDLOOP, 0, 2, vec![2, 2]), out(0, 2));
+    assert_eq!(l.written(0xb, WHDR_ENDLOOP, 0, 2, vec![2, 2]), out(0xb, 2));
+    // The first pass, still playing when the ENDLOOP came: its headers held for the last.
+    assert!(!l.played(0xa) && !l.played(0xb));
     assert_eq!(drain(&mut l), [(0, 1), (0, 2), (0xa, 1), (0xb, 2)]);
+    assert!(l.played(0xa) && l.played(0xb));
     // After the loop: played once.
     assert_eq!(l.written(0xc, 0, 0, 2, vec![3, 3]), out(0xc, 3));
 }
@@ -53,7 +59,7 @@ fn a_two_block_loop_plays_dw_loops_times_headers_on_the_last() {
 fn one_header_with_both_flags_loops_itself() {
     let mut l = Looper::default();
     let both = WHDR_BEGINLOOP | WHDR_ENDLOOP;
-    assert_eq!(l.written(0xa, both, 2, 2, vec![1, 1]), out(0, 1));
+    assert_eq!(l.written(0xa, both, 2, 2, vec![1, 1]), out(0xa, 1));
     assert_eq!(drain(&mut l), [(0xa, 1)]);
 }
 
@@ -72,7 +78,7 @@ fn dw_loops_one_plays_once() {
 fn dw_loops_zero_loops_until_reset() {
     let mut l = Looper::default();
     let both = WHDR_BEGINLOOP | WHDR_ENDLOOP;
-    assert_eq!(l.written(0xa, both, 0, 2, vec![1, 1]), out(0, 1));
+    assert_eq!(l.written(0xa, both, 0, 2, vec![1, 1]), out(0xa, 1));
     for _ in 0..1000 {
         let pass = l.replay().expect("still looping");
         assert_eq!(pass, [out(0, 1)]);
@@ -107,32 +113,50 @@ fn faked(what: &str) -> bool {
         .any(|(_, area, w, _)| area == "winmm" && w.contains(what))
 }
 
-/// A BEGINLOOP with no ENDLOOP isn't emulated: its blocks play once as written, nothing replays,
-/// its headers are held until a reset reports them (faked!); a late ENDLOOP still loops.
+/// A BEGINLOOP with no ENDLOOP isn't emulated (faked! once, when the loop starts): each header
+/// is done as its block plays, as with no loop handling, with no reset; nothing replays. A
+/// header so done isn't done again: a late ENDLOOP replays the body, reporting only the rest.
 #[test]
-fn a_loop_with_no_endloop_is_faked_at_reset() {
+fn a_loop_with_no_endloop_completes_its_headers_as_they_play() {
     crate::test_util::in_own_process(
-        concat!(module_path!(), "::a_loop_with_no_endloop_is_faked_at_reset"),
+        concat!(
+            module_path!(),
+            "::a_loop_with_no_endloop_completes_its_headers_as_they_play"
+        ),
         || {
+            let started = || {
+                crate::faked::snapshot()
+                    .into_iter()
+                    .find(|(_, area, w, _)| *area == "winmm" && w.contains("no WHDR_ENDLOOP"))
+                    .map_or(0, |(_, _, _, n)| n)
+            };
             let mut l = Looper::default();
-            assert!(!l.open_without_end());
-            assert_eq!(l.written(0xa, WHDR_BEGINLOOP, 3, 2, vec![1, 1]), out(0, 1));
-            assert_eq!(l.written(0xb, 0, 0, 2, vec![2, 2]), out(0, 2));
-            assert!(l.open_without_end());
+            assert_eq!(started(), 0);
+            assert_eq!(
+                l.written(0xa, WHDR_BEGINLOOP, 3, 2, vec![1, 1]),
+                out(0xa, 1)
+            );
+            assert_eq!(started(), 1, "logged when the loop starts");
+            assert_eq!(l.written(0xb, 0, 0, 2, vec![2, 2]), out(0xb, 2));
+            assert_eq!(started(), 1, "once per loop");
+            // The blocks play: both headers done, no reset.
+            assert!(l.played(0xa));
+            assert!(l.played(0xb));
             assert!(l.replay().is_none(), "no pass before an ENDLOOP");
-            assert!(!faked("no WHDR_ENDLOOP"));
-            assert_eq!(l.reset(), [0xa, 0xb]);
-            assert!(faked("no WHDR_ENDLOOP"), "the unterminated loop is logged");
-            assert!(!l.open_without_end());
-            // A late ENDLOOP (a 2-pass loop) still loops.
-            assert_eq!(l.written(0xc, WHDR_BEGINLOOP, 2, 2, vec![3, 3]), out(0, 3));
-            assert_eq!(l.written(0xd, 0, 0, 2, vec![4, 4]), out(0, 4));
-            assert_eq!(l.written(0xe, WHDR_ENDLOOP, 0, 2, vec![5, 5]), out(0, 5));
-            assert_eq!(drain(&mut l), [(0xc, 3), (0xd, 4), (0xe, 5)]);
-            // dwLoops 1 holds nothing back: never open.
+            // A late ENDLOOP: the body replays; only its own header is left to report.
+            assert_eq!(l.written(0xc, WHDR_ENDLOOP, 0, 2, vec![3, 3]), out(0xc, 3));
+            assert!(!l.played(0xc));
+            assert_eq!(
+                drain(&mut l),
+                [(0, 1), (0, 2), (0, 3), (0, 1), (0, 2), (0xc, 3)]
+            );
+            assert!(l.played(0xc));
+            // A reset after its headers played reports none again.
             let mut l = Looper::default();
-            l.written(0xa, WHDR_BEGINLOOP, 1, 2, vec![1, 1]);
-            assert!(!l.open_without_end());
+            l.written(0xa, WHDR_BEGINLOOP, 0, 2, vec![1, 1]);
+            assert_eq!(started(), 2, "a new loop logs again");
+            assert!(l.played(0xa));
+            assert_eq!(l.reset(), Vec::<u32>::new());
         },
     );
 }

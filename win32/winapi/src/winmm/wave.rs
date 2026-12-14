@@ -304,7 +304,12 @@ fn thread_proc(
             );
             let mut taken = blocks.reset(stream.queued_bytes() as u32);
             // A loop's headers no pass has reported yet, then those not yet taken.
-            taken.extend(looper.reset());
+            for addr in looper.reset() {
+                // A first-pass block still queued was taken already.
+                if !taken.contains(&addr) {
+                    taken.push(addr);
+                }
+            }
             taken.extend(receiver.try_iter());
             // The caller reports them (waveOutReset), as Wine's WINMM_Reset does on its thread.
             shared
@@ -397,7 +402,9 @@ fn thread_proc(
         }
 
         let in_stream = stream.queued_bytes() as u32;
-        let (finished, played) = blocks.retire(in_stream);
+        let (mut finished, played) = blocks.retire(in_stream);
+        // A loop's headers held for its last pass (wave_loop).
+        finished.retain(|&addr| looper.played(addr));
         // A tail the page's player holds while the program waits for it: silence after it, as
         // a device plays on (wave_held, issue 1668). Not under THESEUS_VCLOCK: its HELD_MS
         // there is virtual time, which passes with no real time for the player to play in.
