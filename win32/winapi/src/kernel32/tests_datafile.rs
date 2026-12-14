@@ -145,3 +145,32 @@ fn datafile_of_a_loaded_module_or_system_path_is_not_missing() {
         },
     );
 }
+
+/// A \\?\ (or NT \??\) prefix names the same file: Windows strips it before the loaded-module
+/// lookup and the file check (RtlDosPathNameToNtPathName_U), so the prefixed exe and System32
+/// paths aren't missing, and a prefixed missing path still is (issue 1665).
+#[test]
+fn datafile_with_a_long_path_prefix_is_the_same_path() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::datafile_with_a_long_path_prefix_is_the_same_path"
+        ),
+        || {
+            let _ctx = context();
+            init_state(0x40_0000, 0..0);
+            crate::program::set_modules_for_tests(&[&GAME_EXE, &GAME_DLL]);
+            for p in [
+                "\\\\?\\C:\\Game\\game.exe",
+                "\\??\\C:\\Game\\res.dll",
+                "\\\\?\\C:\\Windows\\System32\\shell32.dll",
+                "\\\\?\\C:\\WINDOWS\\SYSTEM\\kernel32.dll",
+            ] {
+                assert!(!super::image_file::datafile_missing(p), "{p}");
+            }
+            assert!(super::image_file::datafile_missing(
+                "\\\\?\\C:\\Game\\other.dll"
+            ));
+        },
+    );
+}

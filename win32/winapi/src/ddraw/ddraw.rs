@@ -344,19 +344,57 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
 /// When no interface has one left the surface is freed (ddraw_surface_release_iface), and a
 /// flipping chain dies with its root: the chain's reference on the attached (back buffer)
 /// surface is dropped too, freeing it unless the program still holds one (from
-/// GetAttachedSurface, which adds one, as real DirectDraw does).
+/// GetAttachedSurface, which adds one, as real DirectDraw does). A mipmap's sublevels and a
+/// cube map's other faces go with their root whatever the program still holds on them (Wine:
+/// ddraw_surface_cleanup destroys the implicit complex children; dsurface.c CubeMapTest:635
+/// finds none left after the root's release although CubeTestLvl2Enum kept references).
 pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
+    release_surface_as(ctx, addr, false)
+}
+
+/// release_surface; `force`: `addr`'s surface is freed whatever references it has left (a
+/// sublevel or face going with its root).
+fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
     let mut result = None;
     let mut next = Some(addr);
+    let mut force = force;
+    // Past the first surface: a chain member going with its root (`next`).
+    let mut chained = false;
     while let Some(addr) = next.take() {
         let (remaining, iface_left) = {
             let Some((surface, iface)) = surface_of(addr) else {
                 break;
             };
             let mut surface = surface.borrow_mut();
+            if std::mem::take(&mut force) {
+                surface.refs = 1;
+                surface.iface_refs.0.fill(0);
+                surface.iface_refs.set(iface, 1);
+            }
+            if std::mem::take(&mut chained) {
+                // DeleteAttachedSurface's extra references are not the program's: only those
+                // it took keep a back buffer alive past its root (b70f9d61).
+                let extra = std::mem::take(&mut surface.detach_extra);
+                let mut dropped = 0u32;
+                for (r, n) in surface.iface_refs.0.iter_mut().zip(extra.0) {
+                    let n = n.min(*r);
+                    *r = r.saturating_sub(n);
+                    dropped = dropped.saturating_add(n);
+                }
+                surface.refs = surface.refs.saturating_sub(dropped);
+            }
             surface.refs = surface.refs.saturating_sub(1);
             let r = surface.iface_refs.at(iface).saturating_sub(1);
             surface.iface_refs.set(iface, r);
+            // A Release by the program uses up the extra references first: they cannot exceed
+            // what is left on the interface, less the chain's own reference on the one the
+            // surface was created as.
+            let chain_ref = u32::from(surface.version == iface && surface.primary.is_some());
+            let extra = surface
+                .detach_extra
+                .at(iface)
+                .min(r.saturating_sub(chain_ref));
+            surface.detach_extra.set(iface, extra);
             (surface.refs, r)
         };
         result.get_or_insert(iface_left);
@@ -422,6 +460,8 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             let mut attached = attached.borrow_mut();
             attached.primary = None;
             next = Some(attached.addr);
+            force = attached.desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL != 0;
+            chained = true;
         }
         let gone_addr = surface.addr;
         drop(surface);
@@ -435,7 +475,7 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
                 f.primary = None;
                 f.addr
             };
-            release_surface(ctx, addr);
+            release_surface_as(ctx, addr, true);
         }
         // Explicitly attached surfaces lose the reference the attachment held.
         for e in explicit {
@@ -1073,6 +1113,7 @@ impl DirectDraw {
             overlay: None,
             explicit: Vec::new(),
             attached_by: None,
+            detach_extra: PerIface::default(),
             ring_root: None,
             faces: Vec::new(),
             flip_next: None,
@@ -1195,6 +1236,12 @@ pub struct Surface {
     /// on the interface it was attached through (`attached_by`).
     pub explicit: Vec<Rc<RefCell<Surface>>>,
     pub attached_by: Option<u32>,
+    /// References DeleteAttachedSurface added on this surface as the ring's next (Windows'
+    /// extra reference, surface::delete_attached_surface_inner), by interface. The program
+    /// never took them, so its flip chain's root still frees an implicit back buffer holding
+    /// them (ddraw1.c test_surface_attachment 6508; Wine ddraw_surface_cleanup):
+    /// release_surface_as discounts them there. A Release by the program uses them up first.
+    pub detach_extra: PerIface<6>,
     /// A flip chain's last back buffer: the front buffer, the chain's next after it (Wine:
     /// ddraw_surface_create sets the last surface's complex_array[0] to the root, closing the
     /// ring). Weak: the front buffer owns the chain.
@@ -1495,13 +1542,35 @@ impl Surface {
         let Target::Window(window) = &self.target else {
             return;
         };
-        LAST_PRESENT.store(host::host().time() as u64, Relaxed);
+        LAST_PRESENT.store(present_clock() as u64, Relaxed);
         #[cfg(test)]
         HOST_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
         let (width, height) = (self.width, self.height);
+        // A windowed (DDSCL_NORMAL) primary: the canvas shows the host client area's part of
+        // the screen, from its screen origin (user32 canvas_origin).
+        let origin = {
+            let w = window.borrow();
+            crate::user32::canvas_origin_of(w.hwnd.to_raw(), w.mode_canvas)
+        };
+        let frame = match super::present_origin::shift(origin) {
+            Some((ox, oy)) => {
+                let (w, h) = (width as usize, height as usize);
+                match frame {
+                    Frame::Indexed(p, c) => Frame::Indexed(
+                        super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
+                        c,
+                    ),
+                    Frame::Rgba(p) => Frame::Rgba(
+                        super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
+                            .into(),
+                    ),
+                }
+            }
+            None => frame,
+        };
         let mut window = window.borrow_mut();
         let screen = self
             .screen
@@ -1553,7 +1622,39 @@ static HELD: AtomicBool = AtomicBool::new(false);
 fn present_due() -> bool {
     match LAST_PRESENT.load(Relaxed) {
         NEVER => true,
-        t => host::host().time().wrapping_sub(t as u32) >= PRIMARY_PRESENT_MS,
+        t => present_clock().wrapping_sub(t as u32) >= PRIMARY_PRESENT_MS,
+    }
+}
+
+/// The clock (ms) primary presents are timed by: host().time(), or in tests a process-wide
+/// present_test_clock the in-own-process tests hold at a fixed time and step. Against the host's
+/// clock a loaded machine (several gate jobs) could take PRIMARY_PRESENT_MS between two writes
+/// a test meant to be "at once" and see the second one sent, not held.
+fn present_clock() -> u32 {
+    #[cfg(test)]
+    if let Some(ms) = present_test_clock::get() {
+        return ms;
+    }
+    host::host().time()
+}
+
+/// A process-wide stand-in for `present_clock`, for tests run in their own process
+/// (test_util::in_own_process): unset, it reads the host's clock.
+#[cfg(test)]
+pub(crate) mod present_test_clock {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const UNSET: u64 = u64::MAX;
+    static NOW: AtomicU64 = AtomicU64::new(UNSET);
+
+    pub fn get() -> Option<u32> {
+        let now = NOW.load(Ordering::Relaxed);
+        (now != UNSET).then_some(now as u32)
+    }
+
+    /// Hold the clock at `ms` until set again.
+    pub fn set(ms: u32) {
+        NOW.store(u64::from(ms), Ordering::Relaxed);
     }
 }
 

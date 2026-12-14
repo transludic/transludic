@@ -13,6 +13,7 @@ mod flip_chain;
 pub mod focus_window;
 pub mod methods;
 pub mod palette;
+mod present_origin;
 pub mod surface;
 mod surface1;
 mod surface7;
@@ -27,6 +28,8 @@ mod tests_color_key;
 #[cfg(test)]
 mod tests_cubemap;
 #[cfg(test)]
+mod tests_cubemap_release;
+#[cfg(test)]
 mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_depth_fill;
@@ -36,6 +39,8 @@ mod tests_display_mode;
 mod tests_enum_surfaces;
 #[cfg(test)]
 mod tests_exclusive_mode;
+#[cfg(test)]
+mod tests_flip_detach_ref;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
@@ -50,6 +55,8 @@ mod tests_lost_device;
 mod tests_lost_lock;
 #[cfg(test)]
 mod tests_pitch;
+#[cfg(test)]
+mod tests_present_origin;
 #[cfg(test)]
 mod tests_primary_palette;
 #[cfg(test)]

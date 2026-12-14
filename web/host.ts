@@ -1890,7 +1890,7 @@ const PROGRAMS = new Map<string, Program>([
     ["ihnm_prog", "ihnmdemo", "I Have No Mouth, and I Must Scream (demo)", [["THESEUS_CWD", "SCREAM"]]],
     ["sw_prog", "swdemo", "Shadow Warrior (shareware)", []],
     // The command tail its native runs use (deusex-web foademo).
-    ["foa_prog", "foademo", "Indiana Jones and the Fate of Atlantis (demo)", [["THESEUS_CMDLINE", " s"]]],
+    ["foa_prog", "foademo", "Indiana Jones and the Fate of Atlantis (demo)", [["THESEUS_CMDLINE", " s"], ["THESEUS_DOS_COUNTER_CURSOR", "1"]]],
     // -f skips the refresh-rate test (deusex-web issue 1542).
     ["ewj_prog", "ewjdemo", "Earthworm Jim (demo)", [["THESEUS_CWD", "EWJ"], ["THESEUS_CMDLINE", "-f"]]],
     ["xcm_prog", "xcomdemo", "X-COM: UFO Defense (demo)", [["THESEUS_CWD", "XCOMDEMO"], ["THESEUS_CMDLINE", '"1"']]],

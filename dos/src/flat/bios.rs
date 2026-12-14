@@ -1057,6 +1057,7 @@ pub fn int33(ctx: &mut Context) {
         // Reset (0000h hardware and software, 0021h software): installed (AX FFFFh), 3
         // buttons; the cursor hidden, centred, the arrow; no handler; default ratios.
         0x0000 | 0x0021 => {
+            log::debug!("int 33h {ax:04x}h: reset");
             *m = Mouse::default();
             ctx.cpu.regs.set_ax(0xffff);
             ctx.cpu.regs.set_bx(3);

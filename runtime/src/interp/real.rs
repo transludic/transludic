@@ -37,7 +37,19 @@ pub trait RealHost {
     ) -> Option<Result<(u16, u16), String>> {
         None
     }
+    /// Called every POLL_EVERY instructions, between instructions (CS and the registers are
+    /// the code's, with IP in `ip`): the host delivers the hardware interrupts that came due,
+    /// as the CPU would take them while this code runs (Intel SDM vol. 3 6.8.1: an external
+    /// interrupt is taken at an instruction boundary when IF is set).
+    fn poll(&mut self, _ctx: &mut Context, _ip: u16) {}
 }
+
+/// How often (in instructions) run_real gives the host a chance to deliver hardware interrupts.
+pub const POLL_EVERY: u64 = 0x2000;
+
+/// How many 00 00 instructions in a row mean the code ran off into zeroed memory (deusex-web
+/// issue 1717): a call to an address with no code fails at once rather than after the budget.
+pub const ZEROED_RUN: u32 = 256;
 
 /// The interrupt flag (EFLAGS bit 9; Flags has no name for it).
 const IF: u32 = 1 << 9;
@@ -69,6 +81,8 @@ fn run(
     budget: u64,
 ) -> Result<u64, String> {
     let mut n = 0u64;
+    // Consecutive `add [bx+si],al` (00 00): zeroed memory run as code, never a real loop.
+    let mut zeros = 0u32;
     while (ctx.cpu.regs.cs, ip) != stop {
         if n >= budget {
             return Err(format!(
@@ -77,6 +91,9 @@ fn run(
             ));
         }
         n += 1;
+        if n.is_multiple_of(POLL_EVERY) {
+            host.poll(ctx, ip);
+        }
         let cs = ctx.cpu.regs.cs;
         if let Some(r) = host.host_code(ctx, cs, ip) {
             let (cs, at) = r?;
@@ -85,6 +102,16 @@ fn run(
             continue;
         }
         let bytes = ctx.memory.read::<[u8; 15]>(segofs(cs, ip));
+        zeros = if bytes.starts_with(&[0, 0]) {
+            zeros + 1
+        } else {
+            0
+        };
+        if zeros >= ZEROED_RUN {
+            return Err(format!(
+                "real mode: running zeroed memory ({ZEROED_RUN} 00 00 instructions to {cs:04x}:{ip:04x})"
+            ));
+        }
         let mut d = Decoder::with_ip(16, &bytes, ip as u64, DecoderOptions::NONE);
         let i = d.decode();
         if i.is_invalid() {

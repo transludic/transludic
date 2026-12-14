@@ -9,6 +9,12 @@ use super::*;
 use crate::test_util::{context, in_own_process};
 use runtime::Context;
 
+use super::ddraw::present_test_clock as clock;
+
+/// Where the tests hold the present clock once the primary is made (at 0, primary_and_ddraw):
+/// well past anything sent while making it.
+const T0: u32 = 1000;
+
 const HWND: u32 = 1;
 const OUT: u32 = 0x2010;
 const DESC: u32 = 0x2100; // DDSURFACEDESC
@@ -35,6 +41,7 @@ fn primary(ctx: &mut Context) -> u32 {
 
 /// primary's IDirectDraw and surface.
 fn primary_and_ddraw(ctx: &mut Context) -> (u32, u32) {
+    clock::set(0);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
     crate::user32::create_host_window("t", 320, 200);
@@ -89,6 +96,7 @@ fn line_doubling_blits_reach_the_host_once() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let s = primary(ctx);
+            clock::set(T0);
             let host0 = HOST_PRESENTS.load(Relaxed);
             let frames0 = crate::user32::script::FRAMES.load(Relaxed);
             lock_unlock(ctx, s);
@@ -104,12 +112,16 @@ fn line_doubling_blits_reach_the_host_once() {
                 );
             }
             assert_eq!(crate::user32::script::FRAMES.load(Relaxed) - frames0, 101);
-            let sent = HOST_PRESENTS.load(Relaxed) - host0;
-            assert!(sent < 10, "{sent} of 101 writes sent to the host");
-            let was_held = held(s);
+            // The clock held still: the first write is sent, the other 100 held as one.
+            assert_eq!(
+                HOST_PRESENTS.load(Relaxed) - host0,
+                1,
+                "of 101 writes, sent"
+            );
+            assert!(held(s));
             crate::kernel32::Sleep(ctx, 0);
             assert!(!held(s));
-            assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, sent + was_held as u64);
+            assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 2);
         },
     );
 }
@@ -124,6 +136,7 @@ fn clock_read_sends_a_held_write_once_due() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let s = primary(ctx);
+            clock::set(T0);
             let host0 = HOST_PRESENTS.load(Relaxed);
             lock_unlock(ctx, s);
             assert_eq!(
@@ -133,9 +146,14 @@ fn clock_read_sends_a_held_write_once_due() {
             );
             lock_unlock(ctx, s);
             assert!(held(s), "a second write at once is held");
-            std::thread::sleep(std::time::Duration::from_millis(
-                PRIMARY_PRESENT_MS as u64 + 4,
-            ));
+            clock::set(T0 + PRIMARY_PRESENT_MS - 1);
+            crate::winmm::timeGetTime(ctx);
+            assert!(
+                held(s),
+                "a clock read before the interval has passed sends nothing"
+            );
+            assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 1);
+            clock::set(T0 + PRIMARY_PRESENT_MS);
             crate::winmm::timeGetTime(ctx);
             assert!(!held(s));
             assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 2);
@@ -153,10 +171,8 @@ fn a_lone_write_is_sent_at_once() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let s = primary(ctx);
+            clock::set(T0);
             let host0 = HOST_PRESENTS.load(Relaxed);
-            std::thread::sleep(std::time::Duration::from_millis(
-                PRIMARY_PRESENT_MS as u64 + 4,
-            ));
             lock_unlock(ctx, s);
             assert!(!held(s));
             assert_eq!(HOST_PRESENTS.load(Relaxed) - host0, 1);
@@ -177,6 +193,7 @@ fn wait_for_vertical_blank_sends_a_held_write() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let (dd, s) = primary_and_ddraw(ctx);
+            clock::set(T0);
             let host0 = HOST_PRESENTS.load(Relaxed);
             lock_unlock(ctx, s);
             lock_unlock(ctx, s);

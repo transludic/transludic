@@ -368,7 +368,11 @@ static REPLACED: &[&str] = &["Arial", "Times New Roman", "Courier New"];
 /// else the family matched. Wine: font.c get_gdi_font_name.
 pub fn reported_name(lf: &LogFont, face: &Face) -> String {
     let asked = lf.face_name.trim();
-    if let Some(r) = REPLACED.iter().find(|r| eq_nocase(r, asked)) {
+    // Only while its stand-in is the face: Arial asked for with SYMBOL_CHARSET is Symbol, and
+    // reports Symbol (issue 1696).
+    if let Some(r) = REPLACED.iter().find(|r| eq_nocase(r, asked))
+        && substitute(asked).is_some_and(|to| eq_nocase(to, face.family))
+    {
         return r.to_string();
     }
     // A FontSubstitutes name (MS Shell Dlg, Helv...) is reported as the LOGFONT has it
@@ -430,14 +434,19 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
     }
     // OUT_TT_ONLY_PRECIS: no bitmap faces (Wine: font.c font_SelectFont's can_use_bitmap and
     // can_select_face); the bitmap-only families then match as if unknown.
+    // A SYMBOL_CHARSET request takes only a symbol face (FS_SYMBOL): a named family without one
+    // (Arial) matches as if unknown, which falls to Symbol below (Wine: font.c can_select_face,
+    // fs.fsCsb[0] & face->fs.fsCsb[0]; gdi32 font.c test_font_charset, issue 1696). Other
+    // charsets still keep the named family: we don't check their code page bits here.
     let can_use_bitmap = lf.out_precision != OUT_TT_ONLY_PRECIS;
     let faces = all_faces();
     let family = |name: &str| {
         let name = name.to_string();
-        faces
-            .clone()
-            .into_iter()
-            .filter(move |f| eq_nocase(f.family, &name) && (can_use_bitmap || !is_bitmap(f)))
+        faces.clone().into_iter().filter(move |f| {
+            eq_nocase(f.family, &name)
+                && (can_use_bitmap || !is_bitmap(f))
+                && (lf.charset != SYMBOL_CHARSET || f.symbol)
+        })
     };
     let named = family(name).next().is_some();
     if !named && !name.is_empty() {
@@ -1001,6 +1010,9 @@ pub struct TextMetric {
 pub struct Realized {
     pub face: &'static Face,
     data: std::sync::OnceLock<Option<Arc<Vec<u8>>>>,
+    /// The charset this font realized with (text.rs realized_charset), worked out on first use:
+    /// the A text functions ask for it on every call (issue 1671).
+    pub(crate) charset: std::sync::OnceLock<u32>,
     pub lf: LogFont,
     pub ppem: i64,
     pub units_per_em: i64,
@@ -1641,6 +1653,7 @@ impl Realized {
         let mut r = Realized {
             face,
             data: std::sync::OnceLock::new(),
+            charset: std::sync::OnceLock::new(),
             lf: lf.clone(),
             ppem,
             units_per_em,
@@ -1871,6 +1884,7 @@ impl Realized {
                     None
                 }
             })
+            .or_else(|| symbol_cmap_glyph(f, c))
             .unwrap_or(ttf_parser::GlyphId(0))
     }
 
@@ -2707,6 +2721,25 @@ fn blit_strike_scaled(
             }
         }
     }
+}
+
+/// A character's glyph in the face's MS symbol cmap (3,0), which ttf_parser's glyph_index skips
+/// (it reads only Unicode tables): Wingdings and Symbol have no other Windows cmap. A
+/// character below 0x100 is looked up at U+F000 + it first, then as itself ("old pre-Unicode
+/// broken TTFs"); None without such a table or a glyph (issue 1676).
+// Wine: dlls/win32u/freetype.c get_glyph_index_symbol, freetype_get_glyph_index
+fn symbol_cmap_glyph(f: &ttf_parser::Face, c: u32) -> Option<ttf_parser::GlyphId> {
+    let sub = f
+        .tables()
+        .cmap?
+        .subtables
+        .into_iter()
+        .find(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0)?;
+    let code = if c < 0x100 { c | 0xf000 } else { c };
+    sub.glyph_index(code)
+        .filter(|g| g.0 != 0)
+        .or_else(|| code.checked_sub(0xf000).and_then(|b| sub.glyph_index(b)))
+        .filter(|g| g.0 != 0)
 }
 
 /// A character's byte in the ANSI code page (1252), None when it has none. The bytes 1252

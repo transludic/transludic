@@ -142,7 +142,7 @@ pub fn is_lost(this: u32) -> DD {
     if surface_is_lost(&s.borrow()) {
         crate::faked::faked!(
             "ddraw",
-            "a lost surface (display mode changed) still takes Blt (Microsoft's documentation: DDERR_SURFACELOST; Wine 12 doesn't check)"
+            "a lost surface (display mode changed, or exclusive mode left for DDSCL_NORMAL) still takes Blt (Microsoft's documentation: DDERR_SURFACELOST; Wine 12 doesn't check)"
         );
         DD::ERR_SURFACELOST
     } else {
@@ -1964,13 +1964,39 @@ pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD 
 /// DDERR_CANNOTDETACHSURFACE, one attached through another interface DDERR_SURFACENOTATTACHED.
 /// Detached, it loses the reference the attachment held.
 fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> DD {
-    let (s, _) = surf!("DeleteAttachedSurface", this);
+    let (s, iface) = surf!("DeleteAttachedSurface", this);
     let Some((a, _)) = surface_of(attach) else {
         return DD::ERR_CANNOTDETACHSURFACE;
     };
     if attachable_for_flip(&a.borrow()) {
+        // Windows gives the surface after the detached one in the ring an extra reference,
+        // unless that is this surface (a two-surface ring) or it was itself attached with
+        // AddAttachedSurface (its attachment's reference stands for the new link):
+        // ddraw1.c test_flip 5771 and test_surface_attachment 6478 (todo_wine; Wine adds
+        // none), 6328 and 6344 (none).
+        let after =
+            complex_next(&a).filter(|n| !Rc::ptr_eq(n, &s) && n.borrow().attached_by.is_none());
         let r = detach_from_flip(ctx, &s, &a);
         if r == DD::OK {
+            if let Some(n) = after {
+                // On the interface of `this`'s version; the next surface without one (a
+                // QueryInterface'd version on one side only) takes it on the interface it was
+                // created as: which one Windows counts it on then is untested.
+                let mut n = n.borrow_mut();
+                let mut on = iface;
+                if n.ifaces.at(on) == 0 {
+                    crate::faked::faked!(
+                        "ddraw",
+                        "DeleteAttachedSurface's extra reference on the ring's next surface goes on the interface it was created as when it has none of the caller's version (Windows' choice untested)"
+                    );
+                    on = n.version;
+                }
+                n.refs = n.refs.saturating_add(1);
+                let r = n.iface_refs.at(on).saturating_add(1);
+                n.iface_refs.set(on, r);
+                let e = n.detach_extra.at(on).saturating_add(1);
+                n.detach_extra.set(on, e);
+            }
             crate::d3dim::bridge::detached(ctx, this, attach);
         }
         return r;

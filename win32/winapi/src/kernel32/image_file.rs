@@ -92,7 +92,7 @@ fn candidates(name: &str) -> Vec<String> {
 /// (module.c 434-440).
 // Wine: dlls/kernelbase/loader.c LoadLibraryExW, load_library, load_library_as_datafile
 pub(super) fn datafile_missing(name: &str) -> bool {
-    let name = with_default_ext(super::dll::trim_trailing_spaces(name));
+    let name = with_default_ext(strip_long_prefix(super::dll::trim_trailing_spaces(name)));
     if !(name.contains(['\\', '/']) || super::drive_letter(&name).is_some()) {
         return false;
     }
@@ -112,6 +112,21 @@ pub(super) fn datafile_missing(name: &str) -> bool {
         return false;
     }
     !host::fs::exists(&super::resolve_path(&full))
+}
+
+/// `name` without a \\?\ (Win32 long path) or \??\ (NT) prefix before a drive letter: the
+/// same file (issue 1665). A \\?\UNC\ path keeps its prefix.
+// Wine: dlls/ntdll/path.c RtlDosPathNameToNtPathName_U (\\?\ becomes \??\, which names
+// the DOS path after it)
+fn strip_long_prefix(name: &str) -> &str {
+    for prefix in ["\\\\?\\", "\\??\\"] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && super::drive_letter(rest).is_some()
+        {
+            return rest;
+        }
+    }
+    name
 }
 
 /// Whether `full` is the path of one of the program's translated modules or of the exe

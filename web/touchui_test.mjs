@@ -260,6 +260,89 @@ await test("the translated DOS demos: a layout each on the dev page, none hosted
     assert(sk[label]?.key === key, `ssk ${label}: ${JSON.stringify(sk[label])}`);
 });
 
+// Issue 1690: setPointerCapture throws for a pointer the browser can't find (WebKit's synthetic
+// test pointers: "The object can not be found here."). The sticks still engage: the throw came
+// after `finger` was set and before `home`/`origin`, leaving the stick dead.
+const thrown = [];
+function fakeDom() {
+  const made = [];
+  const elem = () => {
+    const listeners = {};
+    const classes = new Set();
+    const e = {
+      style: {}, children: [], className: "",
+      classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)), contains: (c) => classes.has(c) },
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener(t, f) { (listeners[t] ??= []).push(f); },
+      getBoundingClientRect: () => ({ left: 100, top: 500, width: 120, height: 120 }),
+      setPointerCapture() { throw new Error("The object can not be found here."); },
+      releasePointerCapture() { throw new Error("The object can not be found here."); },
+      // As a browser dispatches: a listener's throw is reported, not passed to the dispatcher.
+      fire(type, ev) {
+        for (const f of listeners[type] ?? []) {
+          try { f({ type, preventDefault() {}, currentTarget: e, ...ev }); } catch (err) { thrown.push(err); }
+        }
+      },
+    };
+    made.push(e);
+    return e;
+  };
+  globalThis.document = { createElement: elem, querySelector: () => null };
+  return { made, root: elem() };
+}
+await test("the stick engages when setPointerCapture throws (issue 1690)", async () => {
+  const { made, root } = fakeDom();
+  const keys = [];
+  const c = Object.create(TouchControls.prototype);
+  Object.assign(c, { root, held: new Map(), layout: {}, sink: { key: (code, down) => keys.push([code, down]) } });
+  c.addStick({ keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] });
+  const base = made.find((e) => e.className === "stick");
+  const knob = made.find((e) => e.className === "knob");
+  base.fire("pointerdown", { pointerId: 7, clientX: 160, clientY: 560 });
+  assert(base.classList.contains("active"), "base not active after pointerdown");
+  base.fire("pointermove", { pointerId: 7, clientX: 260, clientY: 560 }); // lean right
+  await sleep(20); // (the axis presses from a timer)
+  assert(/translate\((?!0px)/.test(knob.style.transform ?? ""), `knob: ${knob.style.transform}`);
+  assert(keys.some(([k, d]) => k === "ArrowRight" && d), `keys: ${JSON.stringify(keys)}`);
+  base.fire("pointerup", { pointerId: 7, clientX: 260, clientY: 560 });
+  await sleep(150); // (a press lasts at least MIN_PRESS_MS)
+  assert(keys.some(([k, d]) => k === "ArrowRight" && !d), `released: ${JSON.stringify(keys)}`);
+  delete globalThis.document;
+});
+await test("the look stick engages when setPointerCapture throws (issue 1690)", async () => {
+  const { made, root } = fakeDom();
+  let rafs = 0;
+  globalThis.requestAnimationFrame = () => ++rafs;
+  globalThis.cancelAnimationFrame = () => {};
+  const c = Object.create(TouchControls.prototype);
+  Object.assign(c, { root, held: new Map(), layout: { lookStick: true }, sink: { key() {}, look() {}, touchLook: 1 } });
+  c.addLookStick();
+  const zone = made.find((e) => e.className === "zone look");
+  const base = made.find((e) => e.className === "stick look");
+  zone.fire("pointerdown", { pointerId: 9, clientX: 800, clientY: 500 });
+  assert(base.classList.contains("active"), "look base not active");
+  assert(rafs > 0, "no look frame requested");
+  delete globalThis.document;
+  delete globalThis.requestAnimationFrame;
+  delete globalThis.cancelAnimationFrame;
+});
+
+if (failed) {
+  console.log(`${failed} failed`);
+  process.exit(1);
+}
+await test("the counter-cursor DOS demos opt in on the page (deusex-web issue 1691)", async () => {
+  // Sam & Max and Fate of Atlantis draw their cursor from the int 33h motion counters (000Bh), so a
+  // tap lands the cursor only when the program's page env sets THESEUS_DOS_COUNTER_CURSOR=1.
+  const host = readFileSync(new URL("./host.ts", import.meta.url), "utf8");
+  for (const p of ["sam_prog", "foa_prog"]) {
+    const line = host.split("\n").find((l) => l.includes(`["${p}",`));
+    assert(line, `${p}: a PROGRAMS entry`);
+    assert(line.includes('["THESEUS_DOS_COUNTER_CURSOR", "1"]'), `${p}: the counter-cursor opt-in (${line.trim()})`);
+  }
+});
+
+// A failure fails the run (the gate runs this file by its exit status).
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

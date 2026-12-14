@@ -392,6 +392,21 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
         return 0;
     };
     let f: Cont = f;
+    // A character message of the other kind than the window's procedure is mapped to the
+    // procedure's: a W message (SendMessageW, DispatchMessageW) to an ANSI procedure through the
+    // ANSI code page, an A one to a Unicode procedure from it (Wine: dlls/user32/winproc.c
+    // WINPROC_CallProcWtoA: map_wparam_char_WtoA, not GetMessageA's map_wparam_WtoA; and
+    // WINPROC_CallProcAtoW: map_wparam_AtoW; issue 1634). Only for the window's own procedure:
+    // a CallWindowProc of another isn't marked.
+    let proc_unicode = with_window(HWND::from_raw(hwnd), |x| {
+        (x.wndproc == wndproc).then_some(x.unicode)
+    })
+    .flatten();
+    let w = match (kind, proc_unicode) {
+        (Some(true), Some(false)) => super::message::char_wparam_w_to_a_proc(msg, w),
+        (Some(false), Some(true)) => super::message::char_wparam_a_to_w(msg, w),
+        _ => w,
+    };
     super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
 }
 
@@ -1082,12 +1097,15 @@ pub fn create_window_ex(
         0,
         (ch as u32) << 16 | (cw as u32 & 0xffff),
     );
+    // WM_MOVE: the client area's origin in the parent's coordinates (create_window's
+    // get_client_rect_rel(COORDS_PARENT); issue 1664: the window's origin was sent).
+    let (mx, my) = client_rect_in_parent(hwnd).map_or((x, y), |c| (c.left, c.top));
     send_message(
         ctx,
         hwnd,
         WM_MOVE,
         0,
-        (y as u32) << 16 | (x as u32 & 0xffff),
+        (my as u32 & 0xffff) << 16 | (mx as u32 & 0xffff),
     );
     maximize_created(ctx, hwnd, style);
     // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
@@ -1673,8 +1691,23 @@ pub fn GetWindowRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
             .write(&mut ctx.memory, super::desktop_rect())
             .is_some();
     }
-    let Some(rect) = with_window(hWnd, |w| w.rect) else {
+    let Some((rect, style, parent)) = with_window(hWnd, |w| (w.rect, w.style, w.parent)) else {
         return false;
+    };
+    // Wine: dlls/win32u/window.c get_window_rect -> get_window_rects(COORDS_SCREEN): a child's
+    // rect (kept in its parent's client coordinates) moved by the parent's client origin on the
+    // screen (issue 1697: GetWindowRect + ScreenToClient(parent) gives back its position).
+    let rect = match (style & WS_CHILD != 0)
+        .then(|| client_offset(parent))
+        .flatten()
+    {
+        Some((dx, dy)) => RECT {
+            left: rect.left.wrapping_add(dx),
+            top: rect.top.wrapping_add(dy),
+            right: rect.right.wrapping_add(dx),
+            bottom: rect.bottom.wrapping_add(dy),
+        },
+        None => rect,
     };
     lpRect.write(&mut ctx.memory, rect).is_some()
 }
@@ -3273,10 +3306,12 @@ pub fn IsChild(_ctx: &mut Context, hWndParent: HWND, hWnd: HWND) -> bool {
     false
 }
 
-/// The offset of a window's client area from the screen's origin. Every top-level window's
-/// client area is at the screen origin here (the host window is the screen: GetCursorPos and
-/// the mouse messages are in its coordinates); a child's is its position in its parent's client
-/// area plus its parent's offset (no frames). None for an invalid window.
+/// The offset of a window's client area from the screen's origin: its client rect's place in
+/// its parent's client area (or, top-level, on the screen: the window rect's origin plus the
+/// frame's inset), plus its parent's offset. The desktop's and the legacy host window's (no
+/// frame, not in the window table) are at the screen origin. None for an invalid window.
+/// Wine: dlls/win32u/window.c get_windows_offset / client_to_screen (the client rect of each
+/// window up to the desktop).
 pub(crate) fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
     if hwnd == super::DESKTOP_HWND || legacy_host_window() == Some(hwnd) {
         return Some((0, 0));
@@ -3290,19 +3325,13 @@ pub(crate) fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
         if h != hwnd && (h == 0 || h == super::DESKTOP_HWND || legacy_host_window() == Some(h)) {
             break;
         }
-        let (style, parent, rect) =
-            with_window(HWND::from_raw(h), |w| (w.style, w.parent, w.rect))?;
+        let (style, parent) = with_window(HWND::from_raw(h), |w| (w.style, w.parent))?;
+        let client = client_rect_in_parent(h)?;
+        x = x.wrapping_add(client.left);
+        y = y.wrapping_add(client.top);
         if style & WS_CHILD == 0 {
-            if (rect.left, rect.top) != (0, 0) {
-                crate::faked::faked!(
-                    "user32",
-                    "ClientToScreen/ScreenToClient: a top-level window's client area is at the screen origin"
-                );
-            }
             break;
         }
-        x = x.wrapping_add(rect.left);
-        y = y.wrapping_add(rect.top);
         h = parent;
     }
     Some((x, y))
