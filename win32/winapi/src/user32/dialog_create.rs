@@ -245,15 +245,27 @@ pub(crate) fn base_units(font: Option<&(u16, String)>) -> (i32, i32) {
     (mul_div(6, p, 8).max(1), mul_div(13, p, 8).max(1))
 }
 
+/// Where a span of `size` starts centred between `lo` and `hi`: (lo + hi - size) / 2.
+fn centred(lo: i32, hi: i32, size: i32) -> i32 {
+    let twice = i64::from(lo)
+        .saturating_add(i64::from(hi))
+        .saturating_sub(i64::from(size));
+    i32::try_from(twice.checked_div(2).unwrap_or(0)).unwrap_or(0)
+}
+
 /// MulDiv for positive divisors: a * b / c rounded half away from zero.
 fn mul_div(a: i32, b: i32, c: i32) -> i32 {
-    let n = i64::from(a) * i64::from(b);
+    let n = i64::from(a).saturating_mul(i64::from(b));
     let c = i64::from(c);
-    let half = c / 2;
-    let q = if n >= 0 { n + half } else { n - half }
-        .checked_div(c)
-        .unwrap_or(0);
-    q.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    let half = c.checked_div(2).unwrap_or(0);
+    let q = if n >= 0 {
+        n.saturating_add(half)
+    } else {
+        n.saturating_sub(half)
+    }
+    .checked_div(c)
+    .unwrap_or(0);
+    i32::try_from(q).unwrap_or(if q < 0 { i32::MIN } else { i32::MAX })
 }
 
 /// Strings handed to CreateWindowEx (class names the template gives as ordinals, ANSI copies for
@@ -400,35 +412,44 @@ pub(crate) fn create_indirect(
         bottom: mul_div(tcy, by, 8),
     };
     let r = super::wnd::adjust_window_rect(client, style, false, ex_style);
-    let (cx, cy) = (r.right - r.left, r.bottom - r.top);
+    let (cx, cy) = (
+        r.right.saturating_sub(r.left),
+        r.bottom.saturating_sub(r.top),
+    );
     let (mut x, mut y) = (r.left, r.top);
     if tx == CW_USEDEFAULT16 {
         (x, y) = (CW_USEDEFAULT, CW_USEDEFAULT);
     } else {
         let work = super::window::desktop_rect();
         if style & DS_CENTER != 0 {
-            x = (work.left + work.right - cx) / 2;
-            y = (work.top + work.bottom - cy) / 2;
+            x = centred(work.left, work.right, cx);
+            y = centred(work.top, work.bottom, cy);
         } else {
-            x += mul_div(tx, bx, 4);
-            y += mul_div(ty, by, 8);
+            x = x.saturating_add(mul_div(tx, bx, 4));
+            y = y.saturating_add(mul_div(ty, by, 8));
             if style & (WS_CHILD | DS_ABSALIGN) == 0
                 && owner != 0
                 && let Some((dx, dy)) = super::wnd::client_offset(owner)
             {
-                x += dx;
-                y += dy;
+                x = x.saturating_add(dx);
+                y = y.saturating_add(dy);
             }
         }
         if style & WS_CHILD == 0 {
             // (Kept on the desktop's work area.)
-            let over_x = x + cx + DLG_FRAME - work.right;
+            let over_x = x
+                .saturating_add(cx)
+                .saturating_add(DLG_FRAME)
+                .saturating_sub(work.right);
             if over_x > 0 {
-                x -= over_x;
+                x = x.saturating_sub(over_x);
             }
-            let over_y = y + cy + DLG_FRAME - work.bottom;
+            let over_y = y
+                .saturating_add(cy)
+                .saturating_add(DLG_FRAME)
+                .saturating_sub(work.bottom);
             if over_y > 0 {
-                y -= over_y;
+                y = y.saturating_sub(over_y);
             }
             x = x.max(work.left);
             y = y.max(work.top);
