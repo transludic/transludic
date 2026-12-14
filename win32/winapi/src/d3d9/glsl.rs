@@ -60,6 +60,9 @@ pub fn flat_varyings(src: &str) -> String {
     )
 }
 
+/// D3DCAPS9.MaxPrimitiveCount as this device reports it (and Windows' HAL devices commonly do).
+pub const MAX_PRIMITIVE_COUNT: u32 = 0x00ff_ffff;
+
 /// Whether `flat_order` reorders the D3DPRIMITIVETYPE `prim` (lines and triangles).
 pub fn flat_prim(prim: u32) -> bool {
     matches!(prim, 2..=6)

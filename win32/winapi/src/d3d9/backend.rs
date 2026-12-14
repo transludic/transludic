@@ -300,6 +300,8 @@ pub struct Backend {
     samplers: Vec<Sampler>,
     /// Attribute arrays enabled now.
     enabled: u32,
+    /// Streams the last setup_vertices uploaded from guest memory (a flat draw needs one).
+    uploaded_streams: usize,
     /// The size of the render target drawn to now.
     rt_size: (u32, u32),
     frame: Vec<u8>,
@@ -446,6 +448,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             ibuf,
             samplers,
             enabled: 0,
+            uploaded_streams: 0,
             rt_size: (w, h),
             frame: Vec::new(),
             trash: Vec::new(),
@@ -2090,6 +2093,7 @@ impl Backend {
         }
         self.enabled = want;
         self.count_upload(uploaded_bytes);
+        self.uploaded_streams = uploaded.len();
         want & 1 != 0 || !locations.is_empty()
     }
 
@@ -2481,6 +2485,16 @@ impl Backend {
         // The order itself is built only after the upload path below has checked the draw's
         // range against guest memory (the count is the program's).
         let flat = Self::flat(ps) && glsl::flat_prim(d.prim);
+        // D3DCAPS9.MaxPrimitiveCount: a larger count is refused before it gets here (d3d9's
+        // draw calls, flat_count_refused); other callers' are skipped, since the flat copies
+        // are sized by the count.
+        if flat && d.count > glsl::MAX_PRIMITIVE_COUNT {
+            log::warn!(
+                "d3d9: flat draw of {} primitives skipped (MaxPrimitiveCount)",
+                d.count
+            );
+            return;
+        }
         if self.caching && !flat && self.draw_buffers(ctx, st, d, &locations, mode, verts) {
             if let Some(s) = self.stats.as_mut() {
                 s.buffer_draws += 1;
@@ -2504,6 +2518,12 @@ impl Backend {
                 ) {
                     return;
                 }
+                if flat && self.uploaded_streams == 0 {
+                    // No vertex range was read (an unbound stream, a NULL buffer): nothing
+                    // bounds the program's count, so the flat copies aren't made.
+                    log::warn!("d3d9: flat draw of {verts} vertices skipped: no vertex data");
+                    return;
+                }
                 let order = if flat {
                     match glsl::flat_order(d.prim, verts as usize) {
                         Some(o) => Some(o),
@@ -2519,10 +2539,15 @@ impl Backend {
                     _ if crate::bot::draws_skipped() => {}
                     None => unsafe { self.gl().draw_arrays(mode, 0, verts as i32) },
                     Some((mode, order)) => {
-                        let idx: Vec<u8> = order
-                            .iter()
-                            .flat_map(|&i| (i as u32).to_le_bytes())
-                            .collect();
+                        let mut idx: Vec<u8> = Vec::new();
+                        if idx
+                            .try_reserve_exact(order.len().saturating_mul(4))
+                            .is_err()
+                        {
+                            log::warn!("d3d9: flat draw of {verts} vertices skipped: no memory");
+                            return;
+                        }
+                        idx.extend(order.iter().flat_map(|&i| (i as u32).to_le_bytes()));
                         self.count_upload(idx.len());
                         let gl = &self.r.gl;
                         unsafe {
@@ -2582,7 +2607,11 @@ impl Backend {
                 };
                 // Rebase: index i addresses vertex start + i; uploaded from `first`.
                 let rebase = min;
-                let mut idx: Vec<u8> = Vec::with_capacity(ibytes.len());
+                let mut idx: Vec<u8> = Vec::new();
+                if idx.try_reserve_exact(ibytes.len()).is_err() {
+                    log::warn!("d3d9: draw of {verts} indices skipped: no memory");
+                    return;
+                }
                 for c in ibytes.chunks_exact(isz as usize) {
                     let v = if wide {
                         u32::from_le_bytes(c.try_into().unwrap())
@@ -2608,7 +2637,14 @@ impl Backend {
                             log::warn!("d3d9: flat draw of {verts} indices skipped: no memory");
                             return;
                         };
-                        let mut out = Vec::with_capacity(idx.len());
+                        let mut out = Vec::new();
+                        if out
+                            .try_reserve_exact(order.len().saturating_mul(n))
+                            .is_err()
+                        {
+                            log::warn!("d3d9: flat draw of {verts} indices skipped: no memory");
+                            return;
+                        }
                         for &i in &order {
                             let at = i.wrapping_mul(n);
                             if let Some(c) = idx.get(at..at.wrapping_add(n)) {

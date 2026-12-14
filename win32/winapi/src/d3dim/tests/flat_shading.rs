@@ -266,9 +266,9 @@ fn shade_mode_switches_within_a_scene() {
     );
 }
 
-/// A garbage primitive count under FLAT (the program's: d3d9 PrimitiveCount) is checked against
-/// guest memory before the flat order is built: the draw is skipped, as with Gouraud, with no
-/// panic or huge allocation, and the next good draw still renders.
+/// A garbage primitive count under FLAT (the program's: d3d9 PrimitiveCount): past
+/// MaxPrimitiveCount refused; at it, a range that isn't guest memory, an unbound stream or
+/// stride 0 skip the draw with no panic or huge allocation, and the next good draw renders.
 #[test]
 fn flat_garbage_count_skips_the_draw() {
     in_own_process(
@@ -289,18 +289,34 @@ fn flat_garbage_count_skips_the_draw() {
             }
             IDirect3DDevice2::BeginScene(ctx, d.dev);
             assert_eq!(D9::SetRenderState(ctx, 0, 9, FLAT), 0);
-            for count in [0x2000_0000u32, 0x0fff_ffff] {
-                for prim in [4u32, 5, 6] {
-                    for stride in [32u32, 0] {
-                        assert_eq!(D9::DrawPrimitiveUP(ctx, 0, prim, count, VERTS, stride), 0);
-                        // 101: D3DFMT_INDEX16.
+            // Past MaxPrimitiveCount (0xffffff): refused, D3DERR_INVALIDCALL.
+            for prim in [4u32, 5, 6] {
+                for stride in [32u32, 0] {
+                    for count in [0x0100_0000u32, 0x2000_0000, u32::MAX] {
+                        assert_eq!(
+                            D9::DrawPrimitiveUP(ctx, 0, prim, count, VERTS, stride),
+                            0x8876_086c
+                        );
                         assert_eq!(
                             D9::DrawIndexedPrimitiveUP(
                                 ctx, 0, prim, 0, 4, count, IDX, 101, VERTS, stride
                             ),
-                            0
+                            0x8876_086c
                         );
+                        assert_eq!(D9::DrawPrimitive(ctx, 0, prim, 0, count), 0x8876_086c);
                     }
+                    // At the cap: the vertex range (stride 32, and stride 0 read as 1 byte a
+                    // vertex) isn't guest memory: skipped. 101: D3DFMT_INDEX16.
+                    let max = 0x00ff_ffff;
+                    assert_eq!(D9::DrawPrimitiveUP(ctx, 0, prim, max, VERTS, stride), 0);
+                    assert_eq!(
+                        D9::DrawIndexedPrimitiveUP(
+                            ctx, 0, prim, 0, 4, max, IDX, 101, VERTS, stride
+                        ),
+                        0
+                    );
+                    // Stream 0 unbound (the UP draw unset it): no vertex data, skipped.
+                    assert_eq!(D9::DrawPrimitive(ctx, 0, prim, 0, max), 0);
                 }
             }
             IDirect3DDevice2::EndScene(ctx, d.dev);
