@@ -343,7 +343,11 @@ impl Heap {
             return false;
         }
         let at = addr.wrapping_sub(4);
-        let old_block = mem.read::<u32>(at) & !BINNED & !SLACK;
+        let header = mem.read::<u32>(at);
+        if header & BINNED != 0 {
+            return false; // (a freed block: callers check is_live first)
+        }
+        let old_block = header & !SLACK;
         let Some(new_block) = size.checked_add(4 + SLACK).map(|b| b & !SLACK) else {
             return false;
         };

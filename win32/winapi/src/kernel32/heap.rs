@@ -208,8 +208,10 @@ fn heap_realloc(
 ) -> u32 {
     // Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> unsafe_block_from_ptr: a pointer that isn't
     // a block of the heap is NULL with ERROR_INVALID_PARAMETER (issue 1074; its header was read
-    // and its bytes copied, past guest memory for a stray pointer).
-    if !heap.owns(addr) {
+    // and its bytes copied, past guest memory for a stray pointer), and so is a freed block's
+    // (heap.c 1394, a BLOCK_TYPE_FREE block: an in-place growth of one cleared BINNED, leaving it
+    // in its bin to be handed out twice).
+    if !heap.is_live(mem, addr) {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
