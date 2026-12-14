@@ -400,6 +400,18 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
     }
 }
 
+/// ddraw's window procedure's WM_DISPLAYCHANGE on d3d6's exclusive window. Wine
+/// (dlls/ddraw/ddraw.c device_parent_mode_changed) refits the window to the new mode and loses
+/// the surfaces; here nothing is done (d3d6's own SetDisplayMode does its part inline).
+pub fn display_changed(window: u32) {
+    if lock().exclusive_window == Some(window) {
+        crate::faked::faked!(
+            "d3d6",
+            "the exclusive window's WM_DISPLAYCHANGE neither refits the window nor loses the surfaces (Wine: device_parent_mode_changed does both)"
+        );
+    }
+}
+
 /// d3d6's exclusive-mode window procedure (crate::ddraw::focus_window; Wine:
 /// dlls/wined3d/wined3d_main.c wined3d_wndproc), a d3d6 builtin so it has an address in programs
 /// that use d3d6 for ddraw.

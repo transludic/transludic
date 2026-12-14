@@ -114,6 +114,11 @@ pub struct DirectDraw {
     /// then does WM_ACTIVATEAPP(TRUE) set the mode again (methods::activate_app). An exclusive
     /// SetCooperativeLevel or the activation clears it.
     pub device_lost: bool,
+    /// The exclusive window was deactivated and not activated since (Wine: the swapchain's
+    /// deactivation, wined3d_swapchain_activate): WM_ACTIVATEAPP(TRUE) then sets the mode
+    /// again. Unlike device_lost, a Restore in the foreground doesn't clear it
+    /// (surface::update_lost_surfaces).
+    pub deactivated: bool,
     pub bytes_per_pixel: u32,
     pub window: Option<Rc<RefCell<user32::Window>>>,
     /// Initialize has run, or the object came from DirectDrawCreate(Ex) (Wine: DDRAW_INITIALIZED;
@@ -1216,8 +1221,9 @@ pub struct Surface {
     pub is_lost: bool,
     /// The display format a SetDisplayMode gave this primary while it was alive (Wine:
     /// ddraw7_SetDisplayMode rewrites ddraw->primary's ddpfPixelFormat after resizing the
-    /// swapchain to the new format). GetSurfaceDesc and Lock report it; the pixels here keep the
-    /// format they were made in (`desc`), since a lost surface still takes blits (faked).
+    /// swapchain to the new format). The pixels here keep the
+    /// format they were made in (`desc`). GetSurfaceDesc reports it; Lock doesn't, as such a
+    /// primary is lost (DDERR_SURFACELOST) and Restore refuses it (DDERR_WRONGMODE).
     pub mode_format: Option<DDPIXELFORMAT>,
     /// SetLOD's and SetPriority's values (managed textures).
     pub lod: u32,

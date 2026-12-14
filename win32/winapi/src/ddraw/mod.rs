@@ -34,6 +34,8 @@ mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_depth_fill;
 #[cfg(test)]
+mod tests_display_change;
+#[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
 mod tests_enum_surfaces;
@@ -51,6 +53,8 @@ mod tests_getdc_lock;
 mod tests_lock_desc_size;
 #[cfg(test)]
 mod tests_lost_device;
+#[cfg(test)]
+mod tests_lost_lock;
 #[cfg(test)]
 mod tests_pitch;
 #[cfg(test)]
