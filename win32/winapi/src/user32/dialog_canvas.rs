@@ -843,7 +843,7 @@ fn draw_control(
             if let Some(m) = Ptr::<RECT>::new(sc.rect).read(&ctx.memory) {
                 tr = m;
             }
-            let mid = r.top.saturating_add(tr.bottom.saturating_sub(tr.top) / 2);
+            let mid = r.top.saturating_add(tr.bottom.saturating_sub(tr.top) >> 1);
             let fr = rect(r.left, mid, r.right, r.bottom);
             edge(ctx, hdc, sc, &fr, COLOR_3DSHADOW, COLOR_3DHILIGHT);
             edge(
