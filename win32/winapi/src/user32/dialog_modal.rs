@@ -10,12 +10,11 @@
 //! The default flips to real only after slice 4 AND each game on the startup-dialog list has its
 //! config staged so that it shows no startup dialog it doesn't show on Windows (Deus Ex: issue
 //! 1692). THESEUS_DIALOG_AUTO=<template>:<button>[,...] answers headless runs: <template> is the
-//! template's name or "#<id>" (or "*" for any), <button> a control id or its text; the button is
+//! template's name or "#<id>" (an in-memory template's caption, or "#indirect" without one;
+//! "*" for any), <button> a control id (decimal or 0x hex) or its text; the button is
 //! clicked (WM_COMMAND BN_CLICKED posted to the dialog), so the game's own procedure ends the
 //! dialog: no result is made up. A dialog no rule answers, or one that doesn't end after its
 //! click, fails fast: a logged fatal and -1 (DialogBox's failure), never a silent wait.
-
-use std::time::{Duration, Instant};
 
 use runtime::Context;
 
@@ -27,8 +26,12 @@ const WM_QUIT: u32 = 0x0012;
 const WM_COMMAND: u32 = 0x0111;
 const PM_REMOVE: u32 = 1;
 const SW_SHOWNORMAL: u32 = 1;
-/// How long an auto-answered dialog may take to end after its click.
-const AUTO_END_WITHIN: Duration = Duration::from_secs(5);
+const WM_ENTERIDLE: u32 = 0x0121;
+const MSGF_DIALOGBOX: u32 = 0;
+const DS_NOIDLEMSG: u32 = 0x100;
+/// How long an auto-answered dialog may take to end after its click, in ns of the program's
+/// clock (idle::clock_ns: the host's time, as GetTickCount's; std's Instant isn't on the web).
+const AUTO_END_WITHIN_NS: u64 = 5_000_000_000;
 
 /// How DialogBox runs (see THE SWITCH above).
 #[derive(Debug, PartialEq)]
@@ -75,10 +78,15 @@ pub(crate) fn parse_rules(s: &str) -> Vec<Rule> {
                 log::warn!("THESEUS_DIALOG_AUTO: {r:?} isn't <template>:<button>; skipped");
                 return None;
             };
+            let (t, b) = (t.trim(), b.trim());
             let template = (t != "*").then(|| t.to_string());
-            let button = match b.parse::<u32>() {
-                Ok(id) => Button::Id(id),
-                Err(_) => Button::Text(b.to_string()),
+            let id = match b.strip_prefix("0x").or_else(|| b.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => b.parse::<u32>().ok(),
+            };
+            let button = match id {
+                Some(id) => Button::Id(id),
+                None => Button::Text(b.to_string()),
             };
             Some(Rule { template, button })
         })
@@ -174,7 +182,7 @@ pub(crate) fn run(
     let result = if dlg == 0 {
         -1
     } else {
-        modal_loop(ctx, rules, strict, name, dlg, wide)
+        modal_loop(ctx, rules, strict, name, dlg, owner, wide)
     };
     if dlg != 0 && super::wnd::is_window(dlg) {
         super::DestroyWindow(ctx, HWND::from_raw(dlg));
@@ -185,14 +193,22 @@ pub(crate) fn run(
     result
 }
 
+/// The loop (Wine: DIALOG_DoDialogBox): EndDialog's result; 0 when the dialog is destroyed
+/// meanwhile; on WM_QUIT the dialog's result as it stands, the quit posted again; -1 when it
+/// fails fast (see the module comment).
 fn modal_loop(
     ctx: &mut Context,
     rules: &[Rule],
     strict: bool,
     name: &str,
     dlg: u32,
+    owner: u32,
     wide: bool,
 ) -> i32 {
+    // (EndDialog from WM_INITDIALOG: no loop, never shown.)
+    if let Some(r) = super::dialog::ended(dlg) {
+        return r as i32;
+    }
     let msg_at = crate::kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, std::mem::size_of::<super::MSG>() as u32);
@@ -203,16 +219,24 @@ fn modal_loop(
     let msg = || Ptr::<super::MSG>::new(msg_at);
     let h = HWND::from_raw(dlg);
     let mut shown = false;
-    let mut clicked: Option<Instant> = None;
+    let mut clicked: Option<u64> = None;
+    // (WM_ENTERIDLE once each time the queue goes empty: Wine sends it, then waits in
+    // GetMessage; here the wait is a poll.)
+    let mut idle_sent = false;
     let result = loop {
+        if !super::wnd::is_window(dlg) {
+            break 0;
+        }
         if let Some(r) = super::dialog::ended(dlg) {
             break r as i32;
         }
-        if !super::wnd::is_window(dlg) {
-            break -1;
-        }
         if !shown {
             // (Wine shows it when the queue first goes empty; here before the first wait.)
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "DialogBox: the dialog is shown before the loop's first message, not when its queue first goes empty"
+            );
             shown = true;
             if !super::IsWindowVisible(ctx, h) {
                 super::ShowWindow(ctx, h, SW_SHOWNORMAL);
@@ -225,7 +249,7 @@ fn modal_loop(
                     );
                     crate::faked::hit_dyn("dialog-auto", "user32", name);
                     super::PostMessageW(ctx, h, WM_COMMAND, id & 0xffff, button); // BN_CLICKED = 0
-                    clicked = Some(Instant::now());
+                    clicked = Some(crate::idle::clock_ns());
                 }
                 None if strict => {
                     fail(name, "no THESEUS_DIALOG_AUTO rule answers it");
@@ -237,7 +261,7 @@ fn modal_loop(
             }
             continue;
         }
-        if clicked.is_some_and(|t| t.elapsed() > AUTO_END_WITHIN) {
+        if clicked.is_some_and(|t| crate::idle::clock_ns().saturating_sub(t) > AUTO_END_WITHIN_NS) {
             fail(name, "it didn't end after its auto-answer click");
             break -1;
         }
@@ -247,18 +271,31 @@ fn modal_loop(
             super::PeekMessageA(ctx, msg(), HWND::null(), 0, 0, PM_REMOVE)
         };
         if !got {
+            if !idle_sent {
+                idle_sent = true;
+                let style = super::wnd::with_window(h, |w| w.style).unwrap_or(0);
+                if owner != 0 && style & DS_NOIDLEMSG == 0 {
+                    super::wnd::send_message(ctx, owner, WM_ENTERIDLE, MSGF_DIALOGBOX, dlg);
+                }
+                continue; // (WM_ENTERIDLE's handler may have posted something)
+            }
             crate::gil::sleep(10);
             continue;
         }
+        idle_sent = false;
         let Some(m) = msg().read(&ctx.memory) else {
             break -1;
         };
         if m.message == WM_QUIT {
-            // (Wine: the quit message is posted again for the program's own loop.)
+            // (Wine: the quit message is posted again for the program's own loop; the result
+            // is the dialog's as it stands, its default id when EndDialog wasn't called.)
             super::PostQuitMessage(ctx, m.wParam as i32);
-            break -1;
+            if !super::wnd::is_window(dlg) {
+                break 0;
+            }
+            break super::dialog::id_result(dlg).map_or(0, |r| r as i32);
         }
-        if !super::IsDialogMessageA(ctx, h, msg()) {
+        if super::dialog::ended(dlg).is_none() && !super::IsDialogMessageA(ctx, h, msg()) {
             super::TranslateMessage(ctx, msg());
             if wide {
                 super::DispatchMessageW(ctx, msg());

@@ -24,6 +24,10 @@ const DS_SETFONT: u32 = 0x40;
 const DS_MODALFRAME: u32 = 0x80;
 const DS_CONTROL: u32 = 0x400;
 const DS_CENTER: u32 = 0x800;
+const DS_CENTERMOUSE: u32 = 0x1000;
+const WM_GETDLGCODE: u32 = 0x0087;
+const EM_SETSEL: u32 = 0x00b1;
+const DLGC_HASSETSEL: u32 = 0x8;
 const BS_TYPEMASK: u32 = 0xf;
 const BS_DEFPUSHBUTTON: u32 = 1;
 const WM_INITDIALOG: u32 = 0x0110;
@@ -208,15 +212,16 @@ pub(crate) fn parse(mem: &[u8], at: u32) -> Option<Template> {
     })
 }
 
-/// The class of a predefined control's ordinal (DLGITEMTEMPLATE: 0x80 Button .. 0x85 ComboBox).
+/// The class of a predefined control's ordinal (DLGITEMTEMPLATE: 0x80 Button .. 0x85 ComboBox;
+/// 0 .. 5 name the same classes, as Wine's DIALOG_GetControl32 takes them).
 fn ordinal_class(ord: u16) -> Option<&'static str> {
     Some(match ord {
-        0x80 => "Button",
-        0x81 => "Edit",
-        0x82 => "Static",
-        0x83 => "ListBox",
-        0x84 => "ScrollBar",
-        0x85 => "ComboBox",
+        0 | 0x80 => "Button",
+        1 | 0x81 => "Edit",
+        2 | 0x82 => "Static",
+        3 | 0x83 => "ListBox",
+        4 | 0x84 => "ScrollBar",
+        5 | 0x85 => "ComboBox",
         _ => return None,
     })
 }
@@ -307,6 +312,8 @@ impl Strings {
 enum Arg {
     Guest(u32),
     Block(u32),
+    /// A value passed as is (the dialog class's ordinal: an atom).
+    Raw(u32),
 }
 
 fn text_arg(s: &mut Strings, name: &Name, ord_at: u32) -> Arg {
@@ -350,6 +357,24 @@ fn class_arg(s: &mut Strings, name: &Name, default: &str) -> Option<Arg> {
     })
 }
 
+/// The dialog's class: as class_arg, but an ordinal is passed on as an atom (Wine:
+/// DIALOG_ParseTemplate32 makes it an int resource).
+fn dialog_class_arg(s: &mut Strings, name: &Name) -> Arg {
+    match name {
+        Name::Ord(n) => Arg::Raw(u32::from(*n)),
+        _ => class_arg(s, name, "#32770").unwrap_or(Arg::Raw(0)),
+    }
+}
+
+/// The name THESEUS_DIALOG_AUTO and the log know an in-memory template by: its caption, stable
+/// across runs where its address may not be; "#indirect" without one.
+pub(crate) fn indirect_name(mem: &[u8], at: u32) -> String {
+    match parse(mem, at).map(|t| t.title) {
+        Some(Name::Str { text, .. }) if !text.is_empty() => text,
+        _ => "#indirect".to_string(),
+    }
+}
+
 /// The address of a string name in the template (0 for none or an ordinal).
 fn name_at(name: &Name) -> u32 {
     match name {
@@ -371,6 +396,21 @@ fn first_tab_stop(dlg: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The control a dialog's focus starts on: the first tab stop, else the first visible enabled
+/// control (Wine: DIALOG_CreateIndirect's GetNextDlgTabItem, then GetNextDlgGroupItem).
+fn first_focus(dlg: u32) -> u32 {
+    match first_tab_stop(dlg) {
+        0 => super::wnd::children(dlg)
+            .into_iter()
+            .find(|&h| {
+                super::wnd::with_window(HWND::from_raw(h), |w| w.style)
+                    .is_some_and(|s| s & (WS_VISIBLE | WS_DISABLED) == WS_VISIBLE)
+            })
+            .unwrap_or(0),
+        h => h,
+    }
+}
+
 /// CreateDialogIndirectParam (and CreateDialogParam's resource template): the dialog and its
 /// controls, WM_INITDIALOG, shown if the template says WS_VISIBLE. NULL when the template is
 /// unreadable, a class isn't known, or a control can't be made (without DS_NOFAILCREATE).
@@ -390,6 +430,12 @@ pub(crate) fn create_indirect(
     };
     if t.menu != Name::None {
         crate::faked::faked!("user32", "dialog template menu: not loaded");
+    }
+    if t.font.is_some() {
+        crate::faked::faked!(
+            "user32",
+            "dialog template font (DS_SETFONT): no font is made and no WM_SETFONT is sent to the dialog or its controls; only its base units are used"
+        );
     }
     let (bx, by) = base_units(t.font.as_ref());
     let mut style = t.style;
@@ -421,7 +467,13 @@ pub(crate) fn create_indirect(
         (x, y) = (CW_USEDEFAULT, CW_USEDEFAULT);
     } else {
         let work = super::window::desktop_rect();
-        if style & DS_CENTER != 0 {
+        if style & DS_CENTERMOUSE != 0 && style & DS_CENTER == 0 {
+            crate::faked::faked!(
+                "user32",
+                "dialog DS_CENTERMOUSE: centred on the work area, not on the mouse"
+            );
+        }
+        if style & (DS_CENTER | DS_CENTERMOUSE) != 0 {
             x = centred(work.left, work.right, cx);
             y = centred(work.top, work.bottom, cy);
         } else {
@@ -461,9 +513,7 @@ pub(crate) fn create_indirect(
         data: Vec::new(),
         wide,
     };
-    let Some(dlg_class) = class_arg(&mut s, &t.class, "#32770") else {
-        return HWND::null();
-    };
+    let dlg_class = dialog_class_arg(&mut s, &t.class);
     let dlg_title = text_arg(&mut s, &t.title, name_at(&t.title));
     let mut items = Vec::new();
     for item in &t.items {
@@ -495,7 +545,7 @@ pub(crate) fn create_indirect(
         at
     };
     let resolve = |a: &Arg| match a {
-        Arg::Guest(g) => *g,
+        Arg::Guest(g) | Arg::Raw(g) => *g,
         Arg::Block(off) => block.wrapping_add(*off),
     };
     let dlg = make(
@@ -525,17 +575,37 @@ pub(crate) fn create_indirect(
         return HWND::null();
     };
     if dlgproc != 0 {
-        let focus = first_tab_stop(dlg);
+        let focus = first_focus(dlg);
         let set = super::wnd::send_message(ctx, dlg, WM_INITDIALOG, focus, param);
-        if set != 0 && super::wnd::is_window(dlg) {
-            let focus = first_tab_stop(dlg);
-            if focus != 0 {
-                super::SetFocus(ctx, HWND::from_raw(focus));
+        // (TRUE: the default focus, found again as WM_INITDIALOG may have changed the tab order;
+        // not for a hidden DS_CONTROL dialog.)
+        if set != 0
+            && super::wnd::is_window(dlg)
+            && (t.style & DS_CONTROL == 0 || t.style & WS_VISIBLE != 0)
+        {
+            match first_focus(dlg) {
+                0 if t.style & WS_CHILD == 0 => {
+                    super::SetFocus(ctx, HWND::from_raw(dlg));
+                }
+                0 => {}
+                focus => {
+                    if super::wnd::send_message(ctx, focus, WM_GETDLGCODE, 0, 0) & DLGC_HASSETSEL
+                        != 0
+                    {
+                        super::wnd::send_message(ctx, focus, EM_SETSEL, 0, i32::MAX as u32);
+                    }
+                    super::SetFocus(ctx, HWND::from_raw(focus));
+                }
             }
         }
     }
-    if t.style & WS_VISIBLE != 0 && super::wnd::is_window(dlg) {
-        super::ShowWindow(ctx, HWND::from_raw(dlg), 1); // SW_SHOWNORMAL
+    // (Only when WM_INITDIALOG didn't show it already.)
+    let h = HWND::from_raw(dlg);
+    if t.style & WS_VISIBLE != 0
+        && super::wnd::is_window(dlg)
+        && super::GetWindowLongA(ctx, h, -16) & WS_VISIBLE == 0
+    {
+        super::ShowWindow(ctx, h, 1); // SW_SHOWNORMAL
     }
     HWND::from_raw(dlg)
 }
@@ -558,7 +628,7 @@ fn make(
     items: &[(&Item, u32, u32)],
 ) -> Option<u32> {
     // (Created hidden: shown after WM_INITDIALOG when the template has WS_VISIBLE.)
-    let dlg = super::wnd::create_window_ex(
+    let dlg = super::wnd::create_dialog_window(
         ctx,
         ex_style,
         class,
@@ -566,7 +636,6 @@ fn make(
         style & !WS_VISIBLE,
         xywh,
         owner,
-        0,
         hinstance,
         param,
         wide,
@@ -613,12 +682,13 @@ fn make(
         }
     }
     super::dialog::init_info(dlg, default_id);
+    super::dialog::mark_made(dlg);
     Some(dlg)
 }
 
 fn class_is_button(name: &Name) -> bool {
     match name {
-        Name::Ord(n) => *n == 0x80,
+        Name::Ord(n) => *n == 0x80 || *n == 0,
         Name::Str { text, .. } => text.eq_ignore_ascii_case("button"),
         Name::None => false,
     }

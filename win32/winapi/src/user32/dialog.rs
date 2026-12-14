@@ -319,7 +319,7 @@ pub fn DialogBoxIndirectParamA(
     dwInitParam: u32,
 ) -> i32 {
     if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
-        let name = format!("{hDialogTemplate:#x}");
+        let name = super::dialog_create::indirect_name(&ctx.memory.bytes, hDialogTemplate);
         return super::dialog_modal::run(
             ctx,
             &rules,
@@ -340,7 +340,8 @@ pub fn DialogBoxIndirectParamA(
     )
 }
 
-/// A modeless dialog from a template in memory: the dialog and its controls (dialog_create).
+/// A modeless dialog from a template in memory: the dialog and its controls (dialog_create)
+/// under THE SWITCH (dialog_modal); without it none is created (NULL), as before.
 // Wine: dlls/user32/dialog.c CreateDialogIndirectParamA (DIALOG_CreateIndirect)
 #[win32_derive::dllexport]
 pub fn CreateDialogIndirectParamA(
@@ -351,6 +352,15 @@ pub fn CreateDialogIndirectParamA(
     lpDialogFunc: Ptr<()>, /* DLGPROC */
     dwInitParam: u32,
 ) -> HWND {
+    if super::dialog_modal::mode() == super::dialog_modal::Mode::Fake {
+        log::warn!("CreateDialogIndirectParamA(template at {lpTemplate:#x}): not created");
+        // (Issue 1032: logged only as a warning.)
+        crate::faked::faked!(
+            "user32",
+            "CreateDialogIndirectParam: no dialog is created (NULL)"
+        );
+        return HWND::null();
+    }
     super::dialog_create::create_indirect(
         ctx,
         hInstance,
@@ -378,8 +388,9 @@ fn named_template_at(ctx: &Context, module: u32, p: u32, wide: bool) -> Option<u
     u32::try_from(off).ok()
 }
 
-/// CreateDialogParamA/W: the template's dialog (dialog_create); without a template, the old
-/// stand-in dialog without controls (faked, create_dialog).
+/// CreateDialogParamA/W: under THE SWITCH (dialog_modal) the template's dialog (dialog_create);
+/// without the switch or a template, the old stand-in dialog without controls (faked,
+/// create_dialog), which is never the host canvas.
 fn create_dialog_param(
     ctx: &mut Context,
     hinstance: u32,
@@ -389,6 +400,15 @@ fn create_dialog_param(
     param: u32,
     wide: bool,
 ) -> HWND {
+    if super::dialog_modal::mode() == super::dialog_modal::Mode::Fake {
+        no_dialog_controls(); // (no controls are made from the template: issue 1032)
+        // (Its default push button's id: the dialog's idResult, as DIALOG_CreateControls.)
+        let default_id = named_template(ctx, hinstance, template, wide)
+            .as_deref()
+            .and_then(parse_template)
+            .and_then(|t| t.default_id);
+        return super::create_dialog(ctx, parent.to_raw(), dlgproc, param, wide, default_id);
+    }
     if let Some(at) = named_template_at(ctx, hinstance, template, wide) {
         return super::dialog_create::create_indirect(
             ctx,
@@ -512,6 +532,9 @@ struct DlgInfo {
     id_result: u32,
     /// EndDialog was called (Wine: DF_END): id_result is its result.
     ended: bool,
+    /// Made from its template by dialog_create (mark_made): never the host canvas
+    /// (wnd::take_host_window). (create_dialog's stand-in keeps its old behaviour.)
+    made: bool,
 }
 
 static DLG_INFO: std::sync::Mutex<Option<std::collections::HashMap<u32, DlgInfo>>> =
@@ -532,6 +555,7 @@ pub(crate) fn init_info(hwnd: u32, default_id: Option<u32>) {
             DlgInfo {
                 id_result: default_id.unwrap_or(IDOK),
                 ended: false,
+                made: false,
             },
         )
     });
@@ -540,6 +564,25 @@ pub(crate) fn init_info(hwnd: u32, default_id: Option<u32>) {
 /// EndDialog's result once it was called for `hwnd` (Wine: DF_END and idResult).
 pub(crate) fn ended(hwnd: u32) -> Option<u32> {
     with_info(|m| m.get(&hwnd).filter(|i| i.ended).map(|i| i.id_result))
+}
+
+/// The dialog's result as it stands (Wine: dlgInfo->idResult): EndDialog's, else its default id.
+pub(crate) fn id_result(hwnd: u32) -> Option<u32> {
+    with_info(|m| m.get(&hwnd).map(|i| i.id_result))
+}
+
+/// Marks `hwnd` as made from its template (dialog_create).
+pub(crate) fn mark_made(hwnd: u32) {
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hwnd) {
+            i.made = true;
+        }
+    });
+}
+
+/// Whether `hwnd` was made from its template (mark_made).
+pub(crate) fn made(hwnd: u32) -> bool {
+    with_info(|m| m.get(&hwnd).is_some_and(|i| i.made))
 }
 
 /// Whether `hwnd` has dialog info (Wine: NtUserGetDialogInfo(hwnd) != NULL).
@@ -650,6 +693,7 @@ pub(crate) fn def_dlg_proc(
             m.entry(hwnd).or_insert(DlgInfo {
                 id_result: IDOK,
                 ended: false,
+                made: false,
             });
         });
     }
@@ -693,6 +737,7 @@ pub(crate) fn def_dlg_proc(
                         .or_insert(DlgInfo {
                             id_result: w,
                             ended: false,
+                            made: false,
                         })
                         .id_result = w;
                 });

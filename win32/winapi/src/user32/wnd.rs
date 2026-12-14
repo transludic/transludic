@@ -799,6 +799,34 @@ fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option
     Some(out)
 }
 
+thread_local! {
+    /// The next create_window_ex makes a dialog (dialog_create): it never becomes the host
+    /// canvas (dialogs are drawn on the canvas, not in its place; as create_dialog's).
+    static MAKING_DIALOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// create_window_ex for a dialog window (dialog_create): never the host canvas.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_dialog_window(
+    ctx: &mut Context,
+    ex_style: u32,
+    class: u32,
+    name: u32,
+    style: u32,
+    xywh: [i32; 4],
+    parent: u32,
+    hinstance: u32,
+    param: u32,
+    wide: bool,
+) -> Option<HWND> {
+    MAKING_DIALOG.with(|d| d.set(true));
+    let h = create_window_ex(
+        ctx, ex_style, class, name, style, xywh, parent, 0, hinstance, param, wide,
+    );
+    MAKING_DIALOG.with(|d| d.set(false));
+    h
+}
+
 /// CreateWindowEx for a class registered with RegisterClassEx. Returns None for classes
 /// only window.rs knows (RegisterClass), which keep the old single-window path.
 pub fn create_window_ex(
@@ -814,6 +842,8 @@ pub fn create_window_ex(
     param: u32,
     wide: bool,
 ) -> Option<HWND> {
+    // (Taken at once: windows its WM_CREATE makes aren't the dialog.)
+    let dialog = MAKING_DIALOG.with(|d| d.replace(false));
     let key = class_key(ctx, class, wide);
     // The class for the instance; a null one takes the first found (Wine: dlls/user32/win.c
     // WIN_CreateWindowEx's NtUserGetClassInfoEx(module), server/window.c create_window's
@@ -1023,7 +1053,9 @@ pub fn create_window_ex(
         .borrow_mut()
         .threads
         .insert(hwnd, ctx.thread_id);
-    if top_level && state().window.borrow().is_none() {
+    if dialog {
+        // (A dialog is never the host canvas: MAKING_DIALOG.)
+    } else if top_level && state().window.borrow().is_none() {
         // The host canvas is the client area.
         state().create_host_window(HWND::from_raw(hwnd), &title, x, y, cw as u32, ch as u32);
     } else if top_level && style & WS_VISIBLE != 0 {
@@ -1624,6 +1656,10 @@ pub fn GetLastActivePopup(_ctx: &mut Context, hWnd: HWND) -> HWND {
 /// window, hidden, then the game's viewport), the host window moves over to it: it takes the
 /// new window's handle (painting and input go there) and size.
 pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
+    // (A dialog made from its template never is: MAKING_DIALOG.)
+    if super::dialog::made(hwnd) {
+        return;
+    }
     let (top_level, rect) = match state().windows.borrow().windows.get(&hwnd) {
         Some(w) => (w.style & WS_CHILD == 0, w.rect),
         None => return,
