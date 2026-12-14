@@ -106,3 +106,50 @@ fn heap_create_with_maximum_reserves_it_page_rounded() {
         },
     );
 }
+
+/// Round 1 review (issue 1701): VirtualProtect of a range that starts in the heap's first
+/// segment and runs on into the next one (a block straddling them: segments here are carved as
+/// one free list) succeeds as it did before the reservation was tracked; HEAP_CREATE_ENABLE_EXECUTE
+/// maps the reservation PAGE_EXECUTE_READWRITE (Wine: RtlCreateHeap's
+/// get_protection_type(flags), HEAP_CREATE_ENABLE_EXECUTE -> PAGE_EXECUTE_READWRITE); HeapDestroy
+/// releases it.
+#[test]
+fn heap_reservation_protect_execute_destroy() {
+    in_own_process(
+        concat!(module_path!(), "::heap_reservation_protect_execute_destroy"),
+        || {
+            let mut ctx = heap_context();
+            let old = INFO + 0x40;
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            assert_ne!(heap, 0);
+            // Grow the heap past its 64 KB first segment.
+            let mut grown = false;
+            for _ in 0..64 {
+                let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x1000);
+                assert_ne!(p, 0);
+                if p < heap || p >= heap + 0x10000 {
+                    grown = true;
+                    break;
+                }
+            }
+            assert!(grown);
+            assert!(
+                VirtualProtect(&mut ctx, heap + 0xfff0, 0x20, 0x04, old),
+                "error {}",
+                last_error()
+            );
+            assert!(HeapDestroy(&mut ctx, heap));
+            assert!(
+                super::vprot::query(heap).is_none(),
+                "HeapDestroy keeps the region"
+            );
+
+            let heap = HeapCreate(&mut ctx, 0x0004_0000, 0, 0); // HEAP_CREATE_ENABLE_EXECUTE
+            assert_ne!(heap, 0);
+            assert_eq!(VirtualQuery(&mut ctx, heap, INFO, 28), 28);
+            let rd = |ctx: &runtime::Context, i: u32| ctx.memory.read::<u32>(INFO + 4 * i);
+            assert_eq!((rd(&ctx, 2), rd(&ctx, 5)), (0x40, 0x40)); // AllocationProtect, Protect
+            assert!(HeapDestroy(&mut ctx, heap));
+        },
+    );
+}
