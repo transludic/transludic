@@ -162,6 +162,10 @@ fn deactivated_device_restore_is_wrongmode() {
         || {
             let (mut ctx, dd, w, primary) = exclusive_flip_chain();
             let ctx = &mut ctx;
+            // SetForegroundWindow(another window): the window is no longer the foreground one
+            // (else a Restore would succeed: ddraw_update_lost_surfaces' foreground workaround).
+            let desktop = HWND::from_raw(crate::user32::DESKTOP_HWND);
+            assert!(crate::user32::SetForegroundWindow(ctx, desktop));
             DDrawWindowProc(ctx, w, 0x001c, 0, 0); // WM_ACTIVATEAPP(FALSE)
             assert_eq!(
                 crate::ddraw::methods::test_cooperative_level(dd),
@@ -180,6 +184,7 @@ fn deactivated_device_restore_is_wrongmode() {
                 IDirectDrawSurface::IsLost(ctx, primary),
                 DD::ERR_SURFACELOST
             );
+            assert!(crate::user32::SetForegroundWindow(ctx, HWND::from_raw(w)));
             DDrawWindowProc(ctx, w, 0x001c, 1, 0); // WM_ACTIVATEAPP(TRUE)
             assert_eq!(crate::ddraw::methods::test_cooperative_level(dd), DD::OK);
             assert_eq!(

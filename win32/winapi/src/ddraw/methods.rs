@@ -1238,6 +1238,7 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
         let was_window = EXCLUSIVE_WINDOW.with(|w| w.replace(window));
         if let Some(mut dd) = state().get_ddraw(this) {
             dd.device_lost = false;
+            dd.deactivated = false;
             if was_window != window || !was_exclusive {
                 dd.mode_changed = true;
             }
@@ -1280,7 +1281,10 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
     // Wine: device_parent_activate: LOST on deactivation; activation moves LOST on.
     let Some(owner) = with_exclusive_owner(window, |dd| {
         if activate {
-            if !std::mem::take(&mut dd.device_lost) {
+            // device_lost may already be cleared by a Restore in the foreground
+            // (surface::update_lost_surfaces); the mode is set again all the same.
+            dd.device_lost = false;
+            if !std::mem::take(&mut dd.deactivated) {
                 return None;
             }
             if let Some((_, _, bpp)) = dd.swapchain_mode {
@@ -1348,6 +1352,7 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         // then ShowWindow(SW_MINIMIZE).
         with_exclusive_owner(window, |dd| {
             dd.device_lost = true;
+            dd.deactivated = true;
             dd.mode_changed = true;
         });
         EXCLUSIVE_WINDOW.with(|w| w.set(0));

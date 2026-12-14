@@ -119,12 +119,9 @@ fn primary_palette_release_and_mode_change() {
 /// (dlls/ddraw/surface.c ddraw_surface_lock_ddsd; issue 1622), while GetSurfaceDesc reports the
 /// mode's format.
 #[test]
-fn lock_after_depth_change_describes_its_memory() {
+fn lock_after_depth_change_is_surfacelost() {
     in_own_process(
-        concat!(
-            module_path!(),
-            "::lock_after_depth_change_describes_its_memory"
-        ),
+        concat!(module_path!(), "::lock_after_depth_change_is_surfacelost"),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;

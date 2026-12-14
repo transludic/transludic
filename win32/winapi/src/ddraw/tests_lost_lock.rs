@@ -125,3 +125,39 @@ fn a_lost_surface_does_not_lock_until_restored() {
         },
     );
 }
+
+/// Wine: dlls/ddraw/ddraw.c ddraw_update_lost_surfaces' workaround (5063-5075): a device lost
+/// by a deactivation (DDRAW_DEVICE_STATE_LOST) whose focus window is the foreground one again
+/// is NOT_RESTORED, so a Restore made before WM_ACTIVATEAPP(TRUE) arrives succeeds and the
+/// surface locks again. Wine's motivating game is Railroad Tycoon 2 (restores from
+/// WM_QUERYNEWPALETTE); rct2demo is on our list. Without it the surfaces stay lost and every
+/// Lock is DDERR_SURFACELOST (issue 1622).
+#[test]
+fn restore_in_the_foreground_before_activation() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::restore_in_the_foreground_before_activation"
+        ),
+        || {
+            let (mut ctx, dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            const WM_ACTIVATEAPP: u32 = 0x1c;
+            DDrawWindowProc(ctx, w, WM_ACTIVATEAPP, 0, 0);
+            assert_eq!(methods::test_cooperative_level(dd), DD::ERR_NOEXCLUSIVEMODE);
+            // Another window (the desktop) in the foreground: still lost.
+            let desktop = HWND::from_raw(crate::user32::DESKTOP_HWND);
+            assert!(crate::user32::SetForegroundWindow(ctx, desktop));
+            assert_eq!(IDirectDrawSurface::Restore(ctx, primary), DD::ERR_WRONGMODE);
+            // The focus window is the foreground one again, before its WM_ACTIVATEAPP(TRUE).
+            assert!(crate::user32::SetForegroundWindow(ctx, HWND::from_raw(w)));
+            assert_eq!(crate::user32::GetForegroundWindow(ctx).to_raw(), w);
+            assert_eq!(IDirectDrawSurface::Restore(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(methods::test_cooperative_level(dd), DD::OK);
+            let (hr, _) = lock(ctx, primary);
+            assert_eq!(hr, DD::OK);
+            assert_eq!(IDirectDrawSurface::Unlock(ctx, primary, 0), DD::OK);
+        },
+    );
+}

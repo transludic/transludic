@@ -87,9 +87,28 @@ fn can_be_lost(s: &Surface) -> bool {
 /// ddraw_update_lost_surfaces(ddraw) (its own surface_list; called by surface creation and
 /// Restore with the surface's object).
 pub fn update_lost_surfaces(generation: u64) {
+    // provenance: wine-informed dlls/ddraw/ddraw.c ddraw_update_lost_surfaces
+    // Wine's workaround (ddraw.c 5063-5075; Railroad Tycoon 2, which restores from
+    // WM_QUERYNEWPALETTE before its WM_ACTIVATEAPP(TRUE); rct2demo): a device lost by a
+    // deactivation whose focus window (else the window SetCooperativeLevel was given) is the
+    // foreground one again is NOT_RESTORED: its surfaces are lost and can be restored.
+    let foreground = crate::user32::foreground_window();
     let changed = state()
         .ddraw_of_generation(generation)
-        .is_some_and(|mut dd| std::mem::take(&mut dd.mode_changed));
+        .is_some_and(|mut dd| {
+            if dd.device_lost {
+                let window = if dd.focus_window != 0 {
+                    dd.focus_window
+                } else {
+                    dd.dest_window
+                };
+                if window != 0 && foreground == window {
+                    dd.device_lost = false;
+                    dd.mode_changed = true;
+                }
+            }
+            !dd.device_lost && std::mem::take(&mut dd.mode_changed)
+        });
     if !changed {
         return;
     }
@@ -116,14 +135,14 @@ fn surface_is_lost(s: &Surface) -> bool {
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface
 /// (ddraw_surface_is_lost: it can be lost, and the mode changed since, or it was marked lost and
 /// not restored). Lock, Flip and GetAttachedSurface refuse it. Blt of a lost surface still
-/// works here, as in Wine 12 (its Blt path never checks; Microsoft's documentation lists
-/// DDERR_SURFACELOST among Blt's returns, untested): the faked! text below predates issue 1622.
+/// works here, as in Wine 12 (its Blt path never checks), where Microsoft's documentation lists
+/// DDERR_SURFACELOST among Blt's returns.
 pub fn is_lost(this: u32) -> DD {
     let (s, _) = surf!("IsLost", this);
     if surface_is_lost(&s.borrow()) {
         crate::faked::faked!(
             "ddraw",
-            "a lost surface (display mode changed) still takes Blt and Lock (Wine: DDERR_SURFACELOST)"
+            "a lost surface (display mode changed) still takes Blt (Microsoft's documentation: DDERR_SURFACELOST; Wine 12 doesn't check)"
         );
         DD::ERR_SURFACELOST
     } else {
@@ -353,8 +372,8 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
             .wrapping_mul(pitch)
             .wrapping_add((r.left as u32).wrapping_mul(bpp))
     });
-    // The surface's own description: its pixels keep `desc`'s format after a mode change,
-    // which only GetSurfaceDesc reports (issue 1495).
+    // The surface's own description (`desc`): a primary whose depth a mode change made differ
+    // is lost and refused above (issue 1622), so its mode_format never reaches Lock.
     let mut desc = sb.desc.clone();
     drop(sb);
     desc.lpSurface = base.wrapping_add(offset);
