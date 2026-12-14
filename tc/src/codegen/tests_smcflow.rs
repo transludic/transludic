@@ -123,7 +123,7 @@ fn patched_call_target_is_a_site() {
 
 /// Issue 1765, real mode: `mov byte cs:[0109h], 20h` retargets `jmp short`. Real-mode code
 /// has no sites: the jmp isn't taken as a patched immediate (it would bake the old target
-/// silently); detect_smc16 warns that it's translated as the image has it.
+/// silently); detect_smc16 warns of the miscompile (issue 1765).
 #[test]
 fn real_mode_patched_jmp_is_not_an_immediate() {
     let s = real_mode(&[
@@ -131,6 +131,7 @@ fn real_mode_patched_jmp_is_not_an_immediate() {
         (0x108, &[0xeb, 0x00]),                         // jmp short 010Ah
     ]);
     assert!(s.smc_writable16.is_empty(), "{:x?}", s.smc_writable16);
+    assert_eq!(s.smc_baked_branches.len(), 1, "{:x?}", s.smc_baked_branches);
 }
 
 /// Issue 1766, the DOS pattern `mov cs:[intn+1], al; intn: int 0`: the vector is read from
@@ -256,6 +257,33 @@ fn dispatcher_form_variant_leaves_before_the_original_branch() {
     // Both ways out of the variant leave the block before the original jg's `pc =`.
     assert!(arm.contains("pc = 0x1810; continue;"), "{text}");
     assert!(arm.contains("pc = 0x1808; continue;"), "{text}");
+}
+
+/// The same in a structured function's cold re-entry dispatcher (f_X_r): the retargeted jg at
+/// 1802 closes a loop nested in the loop at 1800, so its block is an inner one, which f_X_r
+/// holds; the handoff to an inner target sets pc and continues f_X_r's loop as well.
+#[test]
+fn reentry_dispatcher_variant_leaves_before_the_original_branch() {
+    let mut s = state(
+        &[0xb0, 0x0c, 0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3], // mov al, 0Ch; mov [1803h], al; ret
+        &[
+            (0x1800, &[0x40]),             // inc eax
+            (0x1801, &[0x49, 0x7f, 0xfd]), // dec ecx; jg 1801h
+            (0x1804, &[0x4a, 0x7f, 0xf9]), // dec edx; jg 1800h
+            (0x1807, &[0xc3]),             // ret
+            (0x1810, &[0x43, 0xeb, 0xee]), // inc ebx; jmp 1801h
+        ],
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    s.add_smc_retarget_edges();
+    let text = func_text(&s, 0x1800);
+    let cold = text.split("fn f_1800_r(").nth(1).unwrap_or_default();
+    assert!(cold.contains("loop { match pc {"), "{text}");
+    let arm = cold.split("(1 retargets)").nth(1).unwrap_or_default();
+    let arm = arm.split('\n').nth(1).unwrap_or_default();
+    assert!(arm.contains("== 0xc7f {"), "{text}");
+    assert!(arm.contains("pc = 0x1810; continue;"), "{text}");
+    assert!(arm.contains("pc = 0x1804; continue;"), "{text}");
 }
 
 /// A variant whose target isn't one of the function's blocks (here no retarget edge joined it)

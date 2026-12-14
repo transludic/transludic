@@ -195,6 +195,13 @@ pub struct State {
     /// A real-mode program's instructions (linear address ranges) whose immediates its own
     /// `cs:[abs]` stores rewrite (see detect_smc16); codegen reads those from memory.
     pub smc_writable16: Vec<std::ops::Range<u32>>,
+    /// Real-mode branches (start addresses) whose target a store patches while codegen bakes
+    /// the image's target: miscompiled when the store runs (issue 1765), warned about once each
+    /// (detect_smc16; real-mode code has no sites, so no variant either).
+    pub smc_baked_branches: Vec<u32>,
+    /// (store, target) pairs already warned about as holding no translated code: detect_smc
+    /// runs twice with --functions (the 2nd gather), and warns once.
+    pub smc_warned_stores: Vec<(u32, u32)>,
 }
 
 /// Instructions the program rewrites, not only in their operands: a store hits an opcode,
@@ -228,6 +235,8 @@ impl Default for State {
             smc_sites: Default::default(),
             smc_observed: Default::default(),
             smc_writable16: Default::default(),
+            smc_baked_branches: Default::default(),
+            smc_warned_stores: Default::default(),
         }
     }
 }
@@ -847,8 +856,9 @@ impl State {
             self.smc_sites.iter().map(|s| s.start..s.end).collect();
         for (k, (at, size, from)) in targets.into_iter().enumerate() {
             let hit = overlapped(&instrs, at, size);
-            if hit.is_empty() && k < found {
+            if hit.is_empty() && k < found && !self.smc_warned_stores.contains(&(from, at)) {
                 log::warn!("smc: store at {from:x} to {at:x}, which holds no translated code");
+                self.smc_warned_stores.push((from, at));
             }
             for (start, end) in hit {
                 ranges.push(start..end);
@@ -933,6 +943,15 @@ impl State {
                 let hit = at.max(start)..(at + size).min(end);
                 if hit.clone().all(imm) {
                     ranges.push(start..end);
+                } else if smc_hits_branch_target(bytes, start, 16, at, size) {
+                    if !self.smc_baked_branches.contains(&start) {
+                        log::warn!(
+                            "smc: MISCOMPILE: real-mode store at {from} patches the target of \
+                             the branch at {start:x}, translated with the image's target (issue \
+                             1765)"
+                        );
+                        self.smc_baked_branches.push(start);
+                    }
                 } else {
                     log::warn!(
                         "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
@@ -1045,6 +1064,39 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
         }
     }
     fixed
+}
+
+/// Whether `x` is a direct near or far branch (iced reports its target as an immediate).
+fn is_direct_branch(x: &iced_x86::Instruction) -> bool {
+    use iced_x86::OpKind as K;
+    (0..x.op_count()).any(|n| {
+        matches!(
+            x.op_kind(n),
+            K::NearBranch16 | K::NearBranch32 | K::NearBranch64 | K::FarBranch16 | K::FarBranch32
+        )
+    })
+}
+
+/// Whether a store of `size` bytes at `at` hits the target (displacement or far pointer) of the
+/// direct branch that `bytes` (decoded from `ip` in `bits`-bit code) begins with.
+fn smc_hits_branch_target(bytes: &[u8], ip: u32, bits: u32, at: u32, size: u32) -> bool {
+    let mut d = iced_x86::Decoder::with_ip(bits, bytes, ip as u64, iced_x86::DecoderOptions::NONE);
+    let x = d.decode();
+    if x.is_invalid() || !is_direct_branch(&x) {
+        return false;
+    }
+    let co = d.get_constant_offsets(&x);
+    let mut target = Vec::new();
+    if co.has_immediate() {
+        target.push(co.immediate_offset()..co.immediate_offset() + co.immediate_size());
+    }
+    if co.has_immediate2() {
+        target.push(co.immediate_offset2()..co.immediate_offset2() + co.immediate_size2());
+    }
+    (at..at.saturating_add(size)).any(|a| {
+        a.checked_sub(ip)
+            .is_some_and(|o| target.iter().any(|r| r.contains(&(o as usize))))
+    })
 }
 
 /// Whether codegen reads instruction `x`'s immediate from guest memory when it is patched

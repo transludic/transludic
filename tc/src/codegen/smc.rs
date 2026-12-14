@@ -259,7 +259,7 @@ impl<'a> CodeGen<'a> {
 
     /// For a site that is exactly the branch at `ip`: each variant that only retargets it
     /// (crate::smc_branch_retarget), as (the condition that the guest holds it, its target).
-    pub(super) fn smc_retargets(&self, site: &SmcSite, ip: u32) -> Vec<(String, u32)> {
+    pub(super) fn smc_retargets(&self, site: &SmcSite, ip: u32, mem: &str) -> Vec<(String, u32)> {
         if site.start != ip {
             return Vec::new();
         }
@@ -268,7 +268,7 @@ impl<'a> CodeGen<'a> {
             .iter()
             .filter_map(|b| {
                 let t = crate::smc_branch_retarget(&site.variants[0], b, ip, bits)?;
-                Some((self.smc_cond(site, b, 0, "mem"), t))
+                Some((self.smc_cond(site, b, 0, mem), t))
             })
             .collect()
     }

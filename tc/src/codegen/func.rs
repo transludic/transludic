@@ -1934,7 +1934,7 @@ impl<'a> CodeGen<'a> {
             super::smc::SiteEmit::Check(site) | super::smc::SiteEmit::Full(site, _) => {
                 let what = Self::smc_what(site);
                 let exit = format!("{};", self.gap_exit(mode, last.iced.ip32(), &what));
-                let alts = self.smc_retargets(site, last.iced.ip32());
+                let alts = self.smc_retargets(site, last.iced.ip32(), "mem");
                 if alts.is_empty() {
                     self.gen_smc_check(site, last.iced.ip32(), &exit, "mem");
                 } else {
@@ -2655,8 +2655,10 @@ impl<'a> CodeGen<'a> {
         for &b in &layout.inner {
             // A jump out of the inner blocks enters f_X there, with the state in ctx.
             let handoff = |t: u32| {
+                // `continue`: a retargeted branch's arm (see gen_block) is followed by the
+                // original branch, which would set pc again.
                 if inner.contains(&t) {
-                    return format!("pc = {t:#x};");
+                    return format!("pc = {t:#x}; continue;");
                 }
                 let fpu = match &mode.fpu {
                     Some(plan) => format!(
