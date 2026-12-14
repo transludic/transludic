@@ -2179,6 +2179,7 @@ async function main() {
   if (beacon && start) {
     beacon.bytes = () => start.received;
     start.onDone = () => beacon.ready();
+    start.onFailed = () => beacon.failed();
     beacon.play(await returning!);
   }
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).

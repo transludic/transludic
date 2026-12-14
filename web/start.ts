@@ -233,18 +233,24 @@ export class StartScreen {
   /** Out of the way (globalThis.startDone: the bytes fetched by then, for test harnesses). */
   done() {
     clearInterval(this.timer);
-    if (!this.dom.isConnected) return;
+    // (A failure stays up: the player reads why the game stopped, issue 1795.)
+    if (this.stopped || !this.dom.isConnected) return;
     this.dom.remove();
     this.onDone?.();
     (globalThis as any).startDone = { wasm: this.wasm, files: this.files, stats: (globalThis as any).fileStats };
   }
 
-  /** A failure before the game could start. */
+  /** Called once, when a failure is shown (the beacon records the crash). */
+  onFailed: (() => void) | undefined;
+
+  /** A failure before the game could start (also after its first frame, while the screen shows). */
   private stopped = false;
   failed(text: string) {
     if (this.stopped || !this.dom.isConnected) return;
     this.stopped = true;
     clearInterval(this.statusTimer);
+    clearInterval(this.timer);
+    this.onFailed?.();
     this.pill.remove();
     document.body.classList.remove("startstatus");
     this.bar.remove();
