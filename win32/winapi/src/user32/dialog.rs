@@ -238,40 +238,72 @@ fn memory_template(ctx: &Context, at: u32) -> Option<Vec<u8>> {
     Some(bytes.get(..0x1_0000).unwrap_or(bytes).to_vec())
 }
 
-/// Answered without being shown (see `dialog_box`).
+/// Answered without being shown (see `dialog_box`), or run modally (dialog_modal's switch).
 // Wine: dlls/user32/dialog.c DialogBoxParamA
 #[win32_derive::dllexport]
 pub fn DialogBoxParamA(
     ctx: &mut Context,
     hInstance: HINSTANCE,
     lpTemplateName: Ptr<u8>,
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
-    _dwInitParam: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
 ) -> i32 {
+    let name = template_name(ctx, lpTemplateName.addr, false);
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let Some(at) = named_template_at(ctx, hInstance, lpTemplateName.addr, false) else {
+            log::warn!("DialogBoxParam: no dialog template {name}");
+            return -1;
+        };
+        return super::dialog_modal::run(
+            ctx,
+            &rules,
+            strict,
+            &name,
+            hInstance,
+            at,
+            hWndParent.to_raw(),
+            lpDialogFunc.addr,
+            dwInitParam,
+            false,
+        );
+    }
     let template = named_template(ctx, hInstance, lpTemplateName.addr, false);
-    dialog_box(
-        template_name(ctx, lpTemplateName.addr, false),
-        template.as_deref(),
-    )
+    dialog_box(name, template.as_deref())
 }
 
-/// Answered without being shown (see `dialog_box`).
+/// Answered without being shown (see `dialog_box`), or run modally (dialog_modal's switch).
 // Wine: dlls/user32/dialog.c DialogBoxParamW
 #[win32_derive::dllexport]
 pub fn DialogBoxParamW(
     ctx: &mut Context,
     hInstance: HINSTANCE,
     lpTemplateName: Ptr<u16>, /* WSTR */
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
-    _dwInitParam: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
 ) -> i32 {
+    let name = template_name(ctx, lpTemplateName.addr, true);
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let Some(at) = named_template_at(ctx, hInstance, lpTemplateName.addr, true) else {
+            log::warn!("DialogBoxParam: no dialog template {name}");
+            return -1;
+        };
+        return super::dialog_modal::run(
+            ctx,
+            &rules,
+            strict,
+            &name,
+            hInstance,
+            at,
+            hWndParent.to_raw(),
+            lpDialogFunc.addr,
+            dwInitParam,
+            true,
+        );
+    }
     let template = named_template(ctx, hInstance, lpTemplateName.addr, true);
-    dialog_box(
-        template_name(ctx, lpTemplateName.addr, true),
-        template.as_deref(),
-    )
+    dialog_box(name, template.as_deref())
 }
 
 /// A dialog from a template in memory (Halo's warning, error and EULA dialogs): not shown, as
@@ -280,12 +312,27 @@ pub fn DialogBoxParamW(
 #[win32_derive::dllexport]
 pub fn DialogBoxIndirectParamA(
     ctx: &mut Context,
-    _hInstance: HINSTANCE,
+    hInstance: HINSTANCE,
     hDialogTemplate: u32,
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
     dwInitParam: u32,
 ) -> i32 {
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let name = format!("{hDialogTemplate:#x}");
+        return super::dialog_modal::run(
+            ctx,
+            &rules,
+            strict,
+            &name,
+            hInstance,
+            hDialogTemplate,
+            hWndParent.to_raw(),
+            lpDialogFunc.addr,
+            dwInitParam,
+            false,
+        );
+    }
     let template = memory_template(ctx, hDialogTemplate);
     dialog_box(
         format!("template at {hDialogTemplate:#x}, init param {dwInitParam:#x}"),
@@ -381,13 +428,20 @@ fn no_dialog_controls() {
 // provenance: wine-informed dlls/user32/dialog.c EndDialog (LGPL-2.1-or-later)
 /// Wine: dlls/user32/dialog.c EndDialog: FALSE for a window that isn't a dialog
 /// (DIALOG_get_info(hwnd, FALSE)); a dialog is hidden (SetWindowPos SWP_HIDEWINDOW), its owner
-/// enabled, and a WM_NULL posted to wake its loop. TRUE. (Modal dialogs aren't run here,
-/// DialogBoxParam answers for them, so there is no loop to end and the result isn't kept.)
+/// enabled, and a WM_NULL posted to wake its loop. TRUE. The result is kept for the modal loop
+/// (dialog_modal), which runs only under THE SWITCH there.
 #[win32_derive::dllexport]
-pub fn EndDialog(ctx: &mut Context, hDlg: HWND, _nResult: i32) -> bool {
+pub fn EndDialog(ctx: &mut Context, hDlg: HWND, nResult: i32) -> bool {
     if !super::wnd::is_dialog(ctx, hDlg.to_raw()) {
         return false;
     }
+    // (Wine: dlgInfo->idResult = retval, DF_END: the modal loop, dialog_modal, ends with it.)
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hDlg.to_raw()) {
+            i.id_result = nResult as u32;
+            i.ended = true;
+        }
+    });
     let owner = super::GetWindowLongA(ctx, hDlg, -8); // GWLP_HWNDPARENT
     if owner != 0 {
         super::EnableWindow(ctx, HWND::from_raw(owner), true);
@@ -456,6 +510,8 @@ const DWLP_DLGPROC: usize = 4;
 #[derive(Clone, Copy)]
 struct DlgInfo {
     id_result: u32,
+    /// EndDialog was called (Wine: DF_END): id_result is its result.
+    ended: bool,
 }
 
 static DLG_INFO: std::sync::Mutex<Option<std::collections::HashMap<u32, DlgInfo>>> =
@@ -475,9 +531,15 @@ pub(crate) fn init_info(hwnd: u32, default_id: Option<u32>) {
             hwnd,
             DlgInfo {
                 id_result: default_id.unwrap_or(IDOK),
+                ended: false,
             },
         )
     });
+}
+
+/// EndDialog's result once it was called for `hwnd` (Wine: DF_END and idResult).
+pub(crate) fn ended(hwnd: u32) -> Option<u32> {
+    with_info(|m| m.get(&hwnd).filter(|i| i.ended).map(|i| i.id_result))
 }
 
 /// Whether `hwnd` has dialog info (Wine: NtUserGetDialogInfo(hwnd) != NULL).
@@ -585,7 +647,10 @@ pub(crate) fn def_dlg_proc(
     // (Wine: DIALOG_get_info(hwnd, TRUE): any window DefDlgProc runs for becomes a dialog.)
     if super::wnd::is_window(hwnd) {
         with_info(|m| {
-            m.entry(hwnd).or_insert(DlgInfo { id_result: IDOK });
+            m.entry(hwnd).or_insert(DlgInfo {
+                id_result: IDOK,
+                ended: false,
+            });
         });
     }
     super::wnd::set_extra_dword(hwnd, DWLP_MSGRESULT, 0);
@@ -624,7 +689,12 @@ pub(crate) fn def_dlg_proc(
             DM_SETDEFID => {
                 // (DEFDLG_SetDefId: idResult = wParam; no buttons to restyle here.)
                 with_info(|m| {
-                    m.insert(hwnd, DlgInfo { id_result: w });
+                    m.entry(hwnd)
+                        .or_insert(DlgInfo {
+                            id_result: w,
+                            ended: false,
+                        })
+                        .id_result = w;
                 });
                 return 1;
             }

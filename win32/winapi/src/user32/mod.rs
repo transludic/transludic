@@ -16,6 +16,7 @@ mod cursor_file_tests;
 mod dde;
 mod dialog;
 mod dialog_create;
+mod dialog_modal;
 #[cfg(test)]
 mod dialog_wine_tests;
 mod display;
