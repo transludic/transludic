@@ -718,7 +718,11 @@ impl Buffer {
     fn volume_pan_gains(&self) -> (f32, f32) {
         let volume = gain(self.volume);
         // Panning attenuates the channel you're panning away from.
-        let left = if self.pan > 0 { gain(-self.pan) } else { 1.0 };
+        let left = if self.pan > 0 {
+            gain(self.pan.saturating_neg())
+        } else {
+            1.0
+        };
         let right = if self.pan < 0 { gain(self.pan) } else { 1.0 };
         (volume * left, volume * right)
     }
