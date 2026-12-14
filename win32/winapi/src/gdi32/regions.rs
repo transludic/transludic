@@ -47,6 +47,20 @@ pub fn CreateRectRgn(_ctx: &mut Context, x1: i32, y1: i32, x2: i32, y2: i32) -> 
     gdi32::lock().objects.add(Object::Region(r))
 }
 
+/// Wine: dlls/win32u/region.c NtGdiGetRgnBox: the region's bounding box and its type; ERROR
+/// for a handle that isn't a region (nothing written).
+#[win32_derive::dllexport]
+pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
+    let Some(r) = region(hrgn) else {
+        return RGN_ERROR;
+    };
+    if lprc.write(&mut ctx.memory, r.bounds()).is_none() {
+        crate::guest::bad_pointer("GetRgnBox", lprc.addr);
+        return RGN_ERROR;
+    }
+    region_type(&r)
+}
+
 /// Wine: dlls/win32u/region.c NtGdiSetRectRgn: the region becomes the (ordered) rectangle;
 /// FALSE for a handle that isn't a region.
 #[win32_derive::dllexport]

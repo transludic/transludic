@@ -1272,8 +1272,8 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
         crate::guest::bad_pointer("EndPaint", lpPaint.addr);
         return false;
     };
-    // (flush_window_surfaces: what was drawn shows.)
-    gdi32::lock().release_dc(paint.hdc);
+    // (flush_window_surfaces: what was drawn shows.) release_dc(hwnd, ps->hdc, TRUE).
+    super::dce::release_dc(ctx, paint.hdc, true);
     let window = state().window.borrow().clone();
     if let Some(window) = window {
         window.borrow_mut().flush(ctx);
@@ -1281,46 +1281,93 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
     true
 }
 
-// Wine: dlls/user32/painting.c GetDC (win32u dce.c NtUserGetDCEx): a DC drawing into the
-// window's surface, which ReleaseDC (or a message wait, flush_window_surfaces) shows.
+// Wine: dlls/user32/painting.c GetDC (win32u dce.c NtUserGetDC): NULL is the screen's
+// (DCX_CACHE | DCX_WINDOW), a window's is got with DCX_USESTYLE (dce.rs: its own, its class's
+// or a cache DC).
 #[win32_derive::dllexport]
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
-    if hWnd.is_null() || hWnd.to_raw() == DESKTOP_HWND {
+    if hWnd.is_null() {
+        return super::dce::get_dc_ex(ctx, 0, 0, super::dce::DCX_CACHE | super::dce::DCX_WINDOW);
+    }
+    super::dce::get_dc_ex(ctx, hWnd.to_raw(), 0, super::dce::DCX_USESTYLE)
+}
+
+/// A display DC (GetDC(NULL)'s): a memory DC that is OBJ_DC, whose visible area is the screen.
+fn display_dc(ctx: &mut Context) -> HDC {
+    let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+    if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+        dc.display = true;
+    }
+    hdc
+}
+
+/// A new DC for a DCE of `hwnd` (dce.rs): one drawing into the window's surface, which
+/// ReleaseDC (or a message wait, flush_window_surfaces) shows.
+pub(crate) fn new_window_dc(ctx: &mut Context, hwnd: u32) -> HDC {
+    if hwnd == 0 || hwnd == DESKTOP_HWND {
         // The screen: only used as a reference DC (device caps, CreateDIBSection), so a
         // memory DC will do; a display DC all the same (GetObjectType: OBJ_DC, as Wine's).
-        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
-        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-            dc.display = true;
-        }
-        return hdc;
+        return display_dc(ctx);
     }
-
     let state = state();
     let window = state.window.borrow();
     let Some(window) = window.as_ref() else {
         // No host window yet: a reference DC (nothing is shown).
         crate::faked::faked!(
             "user32",
-            "GetDC of a window before the host window: a display DC (the screen's area), not the window's"
+            "GetDC of a window before the host window: a DC with no pixels (its visible area is the window's client area)"
         );
-        // (A display DC as GetDC(NULL)'s, so its visible area (GetClipBox) is the screen, not
-        // the 1x1 placeholder bitmap.)
+        drop(window);
         let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
         if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-            dc.display = true;
+            dc.hwnd = hwnd;
         }
         return hdc;
     };
     let mut window = window.borrow_mut();
-
     let pixels = window.ensure_pixels(ctx);
     let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
-
     let mut lock = gdi32::lock();
     let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
     let mut dc = DC::new(hbitmap, bitmap);
-    dc.hwnd = hWnd.to_raw();
+    dc.hwnd = hwnd;
     lock.dcs.add(dc)
+}
+
+/// A kept DC (an own, class or reused cache DC) follows its window's pixels: a resized host
+/// window has new ones.
+pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
+    if hwnd == 0 || hwnd == DESKTOP_HWND {
+        return;
+    }
+    let state = state();
+    let window = state.window.borrow();
+    let Some(window) = window.as_ref() else {
+        return;
+    };
+    let mut window = window.borrow_mut();
+    let current = gdi32::lock().dcs.get(hdc).map(|dc| {
+        (
+            dc.display,
+            dc.bitmap.1.width,
+            dc.bitmap.1.height,
+            dc.bitmap.1.pixels,
+        )
+    });
+    let Some((display, w, h, px)) = current else {
+        return;
+    };
+    let pixels = window.ensure_pixels(ctx);
+    if !display && w == window.width && h == window.height && px == pixels {
+        return;
+    }
+    let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
+    let mut lock = gdi32::lock();
+    let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
+    if let Some(dc) = lock.dcs.get_mut(hdc) {
+        dc.bitmap = (hbitmap, bitmap);
+        dc.display = false;
+    }
 }
 
 /// GetWindowDC: a DC for the whole window, frame included. Our windows have no non-client
@@ -1344,7 +1391,12 @@ pub fn GetWindowDC(ctx: &mut Context, hWnd: HWND) -> HDC {
             return HDC::null();
         }
     }
-    GetDC(ctx, hWnd)
+    super::dce::get_dc_ex(
+        ctx,
+        hWnd.to_raw(),
+        0,
+        super::dce::DCX_USESTYLE | super::dce::DCX_WINDOW,
+    )
 }
 
 /// Whether `hwnd` is a live window: one CreateWindowEx registered, or the host window
@@ -1357,17 +1409,17 @@ pub fn window_exists(hwnd: u32) -> bool {
 
 #[win32_derive::dllexport]
 pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
-    // The screen's DC (GetDC of 0 or the desktop) is a memory DC with no window to show: Deus
-    // Ex's launcher releases one before it has a window (it panicked unwrapping the missing
-    // window). Wine: dlls/win32u/dce.c release_dc (1 for a DC in use; ours is always 1).
+    // Wine: dlls/win32u/dce.c NtUserReleaseDC -> release_dc: TRUE for a DCE in use (whatever
+    // window is named), FALSE for anything else (0, a released cache DC, a memory DC). What was
+    // drawn shows (the screen's DC has no window to show: Deus Ex's launcher releases one
+    // before it has a window).
     if !hWnd.is_null() && hWnd.to_raw() != DESKTOP_HWND {
         let window = user32::state().window.borrow();
         if let Some(window) = window.as_ref() {
             window.borrow_mut().flush(ctx);
         }
     }
-    gdi32::lock().release_dc(hDC);
-    1 // success
+    super::dce::release_dc(ctx, hDC, false) as i32
 }
 
 #[win32_derive::dllexport]
