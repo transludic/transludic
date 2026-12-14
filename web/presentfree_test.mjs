@@ -42,9 +42,12 @@ const b = p.createSurface(64, 64);
 assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 2, base[1] + 2]);
 p.freeSurface(b);
 assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 1, base[1] + 1], "a released surface's texture and framebuffer are deleted");
-// The surface shown is kept until another is shown (a resize draws it again).
+// The surface shown is kept until another is shown (a resize draws it again), with its last
+// pixels still to upload (set, shown and released before the display's next refresh).
+p.setRgba(a, new Uint8Array(320 * 200 * 4));
 p.show(a);
 p.freeSurface(a);
+assert.equal(p.stale.size, 1, "the shown surface's last pixels dropped");
 assert.deepEqual([live.tex.size, live.fb.size], [base[0] + 1, base[1] + 1], "the shown surface kept");
 const c = p.createSurface(32, 32);
 p.show(c);

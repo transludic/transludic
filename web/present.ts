@@ -151,7 +151,6 @@ export class Presenter {
     const s = this.surfaces.get(id);
     if (!s) return;
     this.surfaces.delete(id);
-    this.stale.delete(s);
     if (this.shown === s) {
       if (this.retired) this.release(...this.retired);
       this.retired = [id, s];
@@ -163,6 +162,7 @@ export class Presenter {
 
   private release(id: number, s: Surface) {
     const gl = this.gl;
+    this.stale.delete(s);
     if (this.targets.get(`surface${id}`) === s.rgba) this.targets.delete(`surface${id}`);
     gl.deleteFramebuffer(s.rgba.fb);
     for (const t of [s.rgba, s.index, s.palette]) if (t) gl.deleteTexture(t.tex);
