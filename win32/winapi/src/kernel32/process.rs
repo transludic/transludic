@@ -86,21 +86,38 @@ fn align_to_4(x: usize) -> usize {
 
 impl kernel32::State {
     pub fn init_process(&mut self, ctx: &mut Context) {
-        let process_data_addr = kernel32::mappings().alloc("process data".into(), 0x1000);
-
-        let origin = ctx.memory.as_ptr() as usize;
-        let buf = &mut ctx.memory[process_data_addr..][..0x1000];
-
         // THESEUS_CMDLINE (see host::env_var), else the quoted exe path, as Windows starts it.
-        let command_line = host::env_var("THESEUS_CMDLINE")
+        let mut command_line = host::env_var("THESEUS_CMDLINE")
             .or_else(|| {
                 crate::program::find_by_base(self.image_base).map(|m| format!("\"{}\"", m.path))
             })
             .unwrap_or_else(|| "TODO".into());
+        // Windows: a command line is at most 32767 characters with its NUL (CreateProcess's
+        // lpCommandLine limit, Microsoft docs); a longer one is cut (one byte per character here:
+        // the copies below widen bytes).
+        const MAX_CHARS: usize = 32766;
+        if command_line.len() > MAX_CHARS {
+            let mut n = MAX_CHARS;
+            while !command_line.is_char_boundary(n) {
+                n -= 1;
+            }
+            log::warn!("command line of {} bytes cut to {n}", command_line.len());
+            command_line.truncate(n);
+        }
         let command_line = format!("{command_line}\0");
         let command_line = command_line.as_str();
-
         let len = align_to_4(command_line.len());
+
+        // The command line (UTF-16 and ANSI), the environment, the process parameters and the
+        // PEB, sized to hold them.
+        let data_size = runtime::round_to_page(
+            (len * 3 + 8 + size_of::<RTL_USER_PROCESS_PARAMETERS>() + size_of::<PEB>()) as u32,
+        );
+        let process_data_addr = kernel32::mappings().alloc("process data".into(), data_size);
+
+        let origin = ctx.memory.as_ptr() as usize;
+        let buf = &mut ctx.memory[process_data_addr..][..data_size as usize];
+
         let (command_line_16, buf) = buf.split_at_mut(len * 2);
         let (command_line_8, buf) = buf.split_at_mut(len);
         let command_line_16: &mut [u16] = <[u16]>::mut_from_bytes(command_line_16).unwrap();
