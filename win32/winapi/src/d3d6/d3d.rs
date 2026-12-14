@@ -1680,6 +1680,7 @@ pub mod IDirect3DViewport3 {
     /// HRESULT (D3DVIEWPORT *data)
     #[win32_derive::dllexport]
     pub fn GetViewport(ctx: &mut Context, this: u32, data: u32) -> u32 {
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_GetViewport
         note("IDirect3DViewport3::GetViewport");
         get_viewport(ctx, this, data, 1)
     }
@@ -1878,6 +1879,7 @@ pub mod IDirect3DViewport3 {
     /// HRESULT (D3DVIEWPORT2 *data)
     #[win32_derive::dllexport]
     pub fn GetViewport2(ctx: &mut Context, this: u32, data: u32) -> u32 {
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_GetViewport2
         note("IDirect3DViewport3::GetViewport2");
         get_viewport(ctx, this, data, 2)
     }
