@@ -255,7 +255,7 @@ pub fn DuplicateHandle(
     hSourceHandle: u32,
     _hTargetProcessHandle: u32,
     lpTargetHandle: u32,
-    _dwDesiredAccess: u32,
+    dwDesiredAccess: u32,
     _bInheritHandle: bool,
     dwOptions: u32,
 ) -> bool {
@@ -266,6 +266,7 @@ pub fn DuplicateHandle(
     // (events, mutexes, semaphores, timers, threads, mappings). Files have one handle, which
     // the duplicate aliases: reported below. Searches aren't kernel handles: refused.
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
     const CURRENT_THREAD: u32 = 0xffff_fffe;
     let src = hSourceHandle;
     let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
@@ -280,16 +281,26 @@ pub fn DuplicateHandle(
         (ctx.thread_handle, true)
     } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
         (src, false) // the standard handles: no object, always open
-    } else if let Some(dup) = {
+    } else if let Some(dup) = if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
+        // A mutex, semaphore or timer: a handle with the requested access (issue 1654), one
+        // more reference to the object.
+        super::event::duplicate_with_access(crate::HANDLE::from_raw(src), dwDesiredAccess)
+    } else {
         // An alias (OpenMutex & co. with less than all access): a new alias with the same
-        // access, one more reference to the object; DUPLICATE_CLOSE_SOURCE closes the source.
+        // access, one more reference to the object.
         let mut k = lock();
         let h = crate::HANDLE::from_raw(src);
-        k.objects
+        let dup = k
+            .objects
             .alias_access(h)
-            .and_then(|access| k.objects.alias(h, access))
+            .and_then(|access| k.objects.alias(h, access));
+        drop(k);
+        if let Some(d) = dup {
+            kernel32::add_ref(d);
+        }
+        dup
     } {
-        kernel32::add_ref(dup);
+        // DUPLICATE_CLOSE_SOURCE closes the source.
         if lpTargetHandle != 0
             && !crate::guest::write_bytes(
                 &mut ctx.memory,
@@ -316,7 +327,16 @@ pub fn DuplicateHandle(
                 kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
                 return false;
             }
-            Some(o) => (src, o.refs().is_some()),
+            Some(o) => {
+                if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a mutex, semaphore or waitable timer keeps all access, not dwDesiredAccess"
+                    );
+                }
+                (src, o.refs().is_some())
+            }
         }
     };
     if lpTargetHandle != 0

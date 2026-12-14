@@ -777,6 +777,38 @@ pub fn OpenWaitableTimerW(
     )
 }
 
+/// DuplicateHandle without DUPLICATE_SAME_ACCESS of a mutex, semaphore or waitable timer (the
+/// objects whose handles carry their access here): a handle with `desired` granted, generic
+/// rights mapped through the type's mapping, and one more reference to the object. All access
+/// is the object's own handle, less an alias (issue 1654). None for other objects.
+// Wine: dlls/kernelbase/process.c DuplicateHandle -> NtDuplicateObject (server/handle.c
+// duplicate_handle: the access is map_access(access, type mapping) unless DUPLICATE_SAME_ACCESS)
+pub(super) fn duplicate_with_access(src: HANDLE, desired: u32) -> Option<HANDLE> {
+    let mut k = lock();
+    let obj = k.objects.get(src)?;
+    let map: &GenericMapping = if is_mutex(obj) {
+        &MUTANT_MAPPING
+    } else if is_semaphore(obj) {
+        &SEMAPHORE_MAPPING
+    } else if is_timer(obj) {
+        &TIMER_MAPPING
+    } else {
+        return None;
+    };
+    let all_access = map[3];
+    let granted = granted_access(desired, map);
+    let own = k.objects.resolve(src);
+    let h = if granted & all_access == all_access {
+        own
+    } else {
+        k.objects.alias(own, granted)?
+    };
+    if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
+        *refs = refs.wrapping_add(1);
+    }
+    Some(h)
+}
+
 fn is_event(o: &Object) -> bool {
     matches!(o, Object::Event(_))
 }

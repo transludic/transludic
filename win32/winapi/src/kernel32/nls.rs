@@ -24,6 +24,7 @@ pub const CP_ACP: u32 = 0;
 pub const CP_OEMCP: u32 = 1;
 pub const CP_MACCP: u32 = 2;
 pub const CP_THREAD_ACP: u32 = 3;
+pub const CP_SYMBOL: u32 = 42;
 pub const CP_UTF7: u32 = 65000;
 
 /// The header of the code page table a code page number names (Wine: dlls/kernelbase/locale.c
@@ -745,6 +746,29 @@ pub(crate) fn mb_to_unicode(code_page: u32, flags: u32, src: &[u8]) -> Vec<u16> 
     }
 }
 
+/// WideCharToMultiByte's conversion of `src` into `code_page` (resolved), without flags or a
+/// default character: for gdi32's "A" results (GetCharacterPlacementA's lpOutString).
+// Wine: dlls/kernelbase/locale.c WideCharToMultiByte (wcstombs_sbcs, wcstombs_dbcs, utf8)
+pub(crate) fn unicode_to_mb(code_page: u32, src: &[u16]) -> Vec<u8> {
+    if code_page == CP_UTF8 {
+        String::from_utf16_lossy(src).into_bytes()
+    } else if dbcs_default(code_page).is_some() {
+        let mut used = false;
+        unicode_to_dbcs(src, b'?', &mut used)
+    } else {
+        let cp = Sbcs::of(code_page);
+        src.iter().map(|&u| cp.table(u)).collect()
+    }
+}
+
+/// Whether `b` is a lead byte of double-byte `code_page` (resolved; IsDBCSLeadByteEx).
+pub(crate) fn is_lead_byte(code_page: u32, b: u8) -> bool {
+    super::dbcs::lead_byte_ranges(code_page)
+        .unwrap_or(&[])
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&b))
+}
+
 /// Convert between the ANSI code page (Windows-1252, or UTF-8 when asked for) and UTF-16.
 /// Lengths of -1 mean "nul-terminated, including the nul"; a destination size of 0 asks for
 /// the size needed.
@@ -785,6 +809,11 @@ pub fn MultiByteToWideChar(
             }
         },
     };
+    // Wine: dlls/kernelbase/locale.c mbstowcs_cpsymbol (no flags).
+    if CodePage == CP_SYMBOL && dwFlags != 0 {
+        super::set_last_error(ERROR_INVALID_FLAGS);
+        return 0;
+    }
     let out = mb_to_unicode(CodePage, dwFlags, &src);
     if cchWideChar == 0 {
         return out.len() as i32;
@@ -841,6 +870,23 @@ pub fn WideCharToMultiByte(
         b'?'
     };
     let mut used_default = false;
+    // Wine: dlls/kernelbase/locale.c wcstombs_cpsymbol: no flags, no default character or
+    // used flag, and a character without a byte fails the call.
+    if CodePage == CP_SYMBOL {
+        let err = if dwFlags != 0 {
+            ERROR_INVALID_FLAGS
+        } else if lpDefaultChar.addr != 0 || lpUsedDefaultChar.addr != 0 {
+            ERROR_INVALID_PARAMETER
+        } else if src.iter().any(|&u| symbol_byte(u).is_none()) {
+            1113 // ERROR_NO_UNICODE_TRANSLATION
+        } else {
+            0
+        };
+        if err != 0 {
+            super::set_last_error(err);
+            return 0;
+        }
+    }
     let out: Vec<u8> = if CodePage == CP_UTF8 {
         String::from_utf16_lossy(&src).into_bytes()
     } else if dbcs_default(CodePage).is_some() {
@@ -982,12 +1028,14 @@ pub(crate) fn oem_to_unicode_glyphs(b: u8) -> u16 {
 }
 
 /// A single-byte code page's tables (Wine: the CPTABLEINFO of nls/c_<cp>.nls): CP_OEMCP is 437,
-/// every other one (CP_ACP, 1252, ...) Windows-1252 as before.
+/// CP_ACP Windows-1252; CP_SYMBOL has no table (Wine mbstowcs_cpsymbol / wcstombs_cpsymbol).
+/// Any other code page is converted as Windows-1252, logged.
 #[derive(Clone, Copy)]
 enum Sbcs {
     Cp1252,
     Cp437,
     Cp1251,
+    Symbol,
 }
 
 impl Sbcs {
@@ -995,7 +1043,16 @@ impl Sbcs {
         match code_page {
             CP_OEMCP | 437 => Sbcs::Cp437,
             1251 => Sbcs::Cp1251,
-            _ => Sbcs::Cp1252,
+            CP_SYMBOL => Sbcs::Symbol,
+            CP_ACP | 1252 => Sbcs::Cp1252,
+            _ => {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "MultiByteToWideChar/WideCharToMultiByte: a code page without a table here (850, 10000, 125x but 1251/1252, UTF-7, ...) converts as Windows-1252"
+                );
+                Sbcs::Cp1252
+            }
         }
     }
 
@@ -1003,6 +1060,9 @@ impl Sbcs {
     fn to_unicode(self, b: u8, glyphs: bool) -> u16 {
         match self {
             Sbcs::Cp1252 => cp1252_to_unicode(b),
+            // Wine: dlls/kernelbase/locale.c mbstowcs_cpsymbol
+            Sbcs::Symbol if b < 0x20 => u16::from(b),
+            Sbcs::Symbol => 0xf000 | u16::from(b),
             Sbcs::Cp1251 => match b.checked_sub(0x80) {
                 Some(i) => super::cp1251::HIGH
                     .get(usize::from(i))
@@ -1027,6 +1087,9 @@ impl Sbcs {
     fn table(self, u: u16) -> u8 {
         match self {
             Sbcs::Cp1252 => super::unicode_to_cp1252_best_fit(u),
+            // Wine: dlls/kernelbase/locale.c wcstombs_cpsymbol (no byte: '?' here; the
+            // WideCharToMultiByte entry fails with ERROR_NO_UNICODE_TRANSLATION first).
+            Sbcs::Symbol => symbol_byte(u).unwrap_or(b'?'),
             Sbcs::Cp1251 => table_from(&super::cp1251::HIGH, &super::cp1251::BEST_FIT, u),
             Sbcs::Cp437 => {
                 if u < 0x80 {
@@ -1042,6 +1105,16 @@ impl Sbcs {
                     .map_or(b'?', |&(_, b)| b)
             }
         }
+    }
+}
+
+/// CP_SYMBOL's byte for `u`: itself below 0x20, the low byte of U+F020..U+F0FF.
+// Wine: dlls/kernelbase/locale.c wcstombs_cpsymbol
+fn symbol_byte(u: u16) -> Option<u8> {
+    match u {
+        0..0x20 => Some(u as u8),
+        0xf020..=0xf0ff => Some((u & 0xff) as u8),
+        _ => None,
     }
 }
 
