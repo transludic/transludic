@@ -1927,6 +1927,13 @@ fn msg_wait(
         // (WAIT_OBJECT_0 is 0: r is the index.)
         objects.get(r as usize).map_or(r, |&(n, _)| n)
     };
+    // The thread waits on the events for the whole call, also while it pumps (Wine: one server
+    // select over the handles and the queue), so a PulseEvent meanwhile releases it (issue 1738).
+    let pulses = (!wait_all).then(|| crate::kernel32::pulse_wait(&waitable, dwMilliseconds));
+    let wait_any = |ctx: &mut Context, ms: u32| match &pulses {
+        Some(p) => crate::kernel32::wait_handles_pulsed(ctx, &waitable, ms, p),
+        None => crate::kernel32::wait_handles(ctx, &waitable, false, ms),
+    };
     let start = host::host().time();
     loop {
         let (wake, changed) = super::message::queue_bits(ctx);
@@ -1944,7 +1951,7 @@ fn msg_wait(
         } else {
             // A signalled handle comes before the queue (Wine: the queue is the last handle).
             if !waitable.is_empty() {
-                match crate::kernel32::wait_handles(ctx, &waitable, false, 0) {
+                match wait_any(ctx, 0) {
                     WAIT_TIMEOUT => {}
                     r => return index(r),
                 }
@@ -1979,7 +1986,7 @@ fn msg_wait(
         };
         if !wait_all && !waitable.is_empty() {
             // Blocked on the handles meanwhile, so a signalled one ends the wait at once.
-            match crate::kernel32::wait_handles(ctx, &waitable, false, left) {
+            match wait_any(ctx, left) {
                 WAIT_TIMEOUT => {}
                 r => return index(r),
             }

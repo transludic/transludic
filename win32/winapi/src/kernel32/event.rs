@@ -353,6 +353,17 @@ fn wait_handles_held(
         deadline(ms),
         || {
             if alertable && crate::kernel32::apc_pending(tid) {
+                // A pulse released this wait when it happened, before the APC came (Wine:
+                // server/thread.c check_wait looks at the objects before other_checks' APCs):
+                // take it, and the APC waits for the next alertable wait.
+                if !all {
+                    let mut k = lock();
+                    for (i, &h) in handles.iter().enumerate() {
+                        if k.objects.get_mut(h).is_some_and(|o| pulses.take(i, o)) {
+                            return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32)));
+                        }
+                    }
+                }
                 return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
             }
             if timers && ms != 0 && !std::mem::take(&mut first) {
@@ -954,19 +965,20 @@ pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 }
 
 /// Let the threads waiting now go (all of them, or one for an auto-reset event) and leave it
-/// reset (Wine: server/event.c pulse_event: set, wake_up(obj, !manual_reset), reset). The
-/// threads blocked on it now are its `waiters`: each takes the pulse at its next look, however
-/// late it gets its turn (issue 1738: a waiter woken by the set hadn't queued for its turn yet,
-/// so the reset came first and it slept on).
+/// reset (Wine: dlls/ntdll/unix/sync.c NtPulseEvent -> server/event.c pulse_event: set,
+/// wake_up(obj, !manual_reset), reset). The threads blocked on it now are its `waiters`: each
+/// takes the pulse at its next look, however late it gets its turn (issue 1738: a waiter woken
+/// by the set hadn't queued for its turn yet, so the reset came first and it slept on).
 #[win32_derive::dllexport]
 pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     let ok = set_event(hEvent, |e| {
         e.signaled = false;
         e.pulses = e.pulses.wrapping_add(1);
+        // Each auto-reset pulse releases one more waiter: two before anyone ran release two.
         e.pulse_left = if e.manual_reset {
             e.waiters
         } else {
-            e.waiters.min(1)
+            e.pulse_left.saturating_add(1).min(e.waiters)
         };
     });
     crate::gil::signal();
@@ -1026,6 +1038,9 @@ impl Drop for PulseWait {
             if let (Some(Object::Event(e)), Some(seen)) = (k.objects.get_mut(h), seen) {
                 if !self.all {
                     e.waiters = e.waiters.saturating_sub(1);
+                    // A release owed to it and not taken (another handle ended its wait) isn't
+                    // kept for waiters that come later: on Windows it went to this thread.
+                    e.pulse_left = e.pulse_left.min(e.waiters);
                 } else if e.pulses != *seen {
                     crate::faked::faked!(
                         "kernel32",

@@ -684,6 +684,8 @@ pub fn wait_until<T>(
         }
     }
     let mut waiting = Waiting(false);
+    // The one-thread wait forever has said so (once a wait: each host signal looks again).
+    let mut warned = false;
     loop {
         // A thread another one terminated stops here, before it claims anything it waited for.
         crate::kernel32::stop_if_terminated();
@@ -725,15 +727,23 @@ pub fn wait_until<T>(
                 }
                 continue;
             }
-            let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
-            match cap {
-                None => drop(
-                    SIGNALED
-                        .wait_while(signals, |s| *s == seen)
-                        .unwrap_or_else(|e| e.into_inner()),
-                ),
-                Some(ms) => drop(timed_wait(signals, seen, ms)),
+            if cap.is_none() && !std::mem::replace(&mut warned, true) {
+                log::warn!(
+                    "wait with no other thread and no timeout: waiting forever unless a host thread signals"
+                );
             }
+            // Counted as waiting (the web's frame_busy_ms, host wasm.rs note_wait).
+            host::waiting(|| {
+                let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+                match cap {
+                    None => drop(
+                        SIGNALED
+                            .wait_while(signals, |s| *s == seen)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    ),
+                    Some(ms) => drop(timed_wait(signals, seen, ms)),
+                }
+            });
             continue;
         }
         if parked::on() {
@@ -771,7 +781,7 @@ fn timed_wait(
         }
         signals = SIGNALED
             .wait_timeout(signals, std::time::Duration::from_millis(left as u64))
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .0;
     }
     signals

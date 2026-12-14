@@ -547,6 +547,21 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
 /// iced rflags_modified stands.)
 fn count_may_be_zero(i: &Instruction) -> bool {
     use iced_x86::{Mnemonic, OpKind, Register};
+    // A rep cmps/scas with ECX = 0 compares nothing and leaves the flags (Intel SDM vol. 2B
+    // REP/REPE/REPNE; issue 1790).
+    if (i.has_repe_prefix() || i.has_repne_prefix())
+        && matches!(
+            i.mnemonic(),
+            Mnemonic::Cmpsb
+                | Mnemonic::Cmpsw
+                | Mnemonic::Cmpsd
+                | Mnemonic::Scasb
+                | Mnemonic::Scasw
+                | Mnemonic::Scasd
+        )
+    {
+        return true;
+    }
     if !matches!(
         i.mnemonic(),
         Mnemonic::Shl
