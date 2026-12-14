@@ -42,6 +42,8 @@ pub struct State {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// waveOutPause/waveOutRestart: while set, the mixer thread plays no more blocks.
     paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// waveOutBreakLoop: set until the mixer thread ends the loop (wave_loop::Looper::finish).
+    break_loop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// waveOutGetPosition's position and format.
     position: std::sync::Arc<Position>,
 }
@@ -320,6 +322,16 @@ fn thread_proc(
                 .store(0, std::sync::atomic::Ordering::Release);
             did.store(want, std::sync::atomic::Ordering::Release);
         }
+        // waveOutBreakLoop: the passes already handed over play out, then the loop's headers
+        // are done (zero-length blocks after them, so the position isn't counted twice).
+        if shared
+            .break_loop
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            for addr in looper.finish() {
+                blocks.push(addr, 0, 0);
+            }
+        }
         // waveOutPause: no block is played (or done) until waveOutRestart.
         if shared.paused.load(std::sync::atomic::Ordering::Acquire) {
             crate::gil::sleep(20);
@@ -343,7 +355,22 @@ fn thread_proc(
             // the block this waits for. It wakes every 50 ms to see to a waveOutReset.
             let addr = match crate::gil::blocking(|| recv_within(&receiver, 50)) {
                 Ok(addr) => addr,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // A BEGINLOOP with no ENDLOOP, the program waiting on its held headers and
+                    // the stream played dry: played through rather than frozen (wave_loop).
+                    if looper.open_without_end() && stream.queued_bytes() == 0 {
+                        crate::faked::faked!(
+                            "winmm",
+                            "waveOutWrite: a WHDR_BEGINLOOP loop with no WHDR_ENDLOOP before the \
+                             stream ran dry is played through once, its headers done"
+                        );
+                        // reset, not finish: the loop is cleared, so a later one loops.
+                        for addr in looper.reset() {
+                            blocks.push(addr, 0, 0);
+                        }
+                    }
+                    break;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     left("its device closed or reopened", &blocks, &receiver);
                     return;
@@ -440,10 +467,13 @@ fn thread_proc(
             .position
             .played
             .store(played, std::sync::atomic::Ordering::Release);
+        let reported = host::host().time();
         report_done(ctx, &notify, &shared.closed, &finished, &mut hand_over);
+        let spent = host::host().time().wrapping_sub(reported);
 
-        // (With the turn handed over, as Sleep does.)
-        crate::gil::sleep(50);
+        // (With the turn handed over, as Sleep does.) The hand-overs' waits come off it, so a
+        // pass is never longer than with none (issue 1648 review).
+        crate::gil::sleep(50u32.saturating_sub(spent));
     }
 }
 
@@ -596,6 +626,7 @@ pub fn waveOutOpen(
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
         paused: std::sync::Arc::default(),
+        break_loop: Default::default(),
         channels: layout.out_channels(),
         position: std::sync::Arc::new(Position {
             played: Default::default(),
@@ -636,6 +667,7 @@ pub fn waveOutOpen(
         reset: shared.reset.clone(),
         closed: shared.closed.clone(),
         paused: shared.paused.clone(),
+        break_loop: shared.break_loop.clone(),
         position: shared.position.clone(),
     });
 
@@ -702,6 +734,28 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     MMSYSERR_NOERROR
 }
 
+/// waveOutBreakLoop: the loop playing ends after the passes already handed to the stream; its
+/// headers are then done and the blocks after it play. MMSYSERR_INVALHANDLE unless `hwo` is the
+/// open device. Microsoft's waveOutBreakLoop doc: "The blocks making up the loop are played to
+/// the end before the loop is terminated."
+// Wine: dlls/winmm/waveform.c waveOutBreakLoop (device->loop_counter = 0)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutBreakLoop
+#[win32_derive::dllexport]
+pub fn waveOutBreakLoop(_ctx: &mut Context, hwo: u32) -> u32 {
+    if !open_device(hwo) {
+        return MMSYSERR_INVALHANDLE;
+    }
+    wave_trace::event(format_args!("waveOutBreakLoop"));
+    match state().wave.as_ref() {
+        Some(w) => {
+            w.break_loop
+                .store(true, std::sync::atomic::Ordering::Release);
+            MMSYSERR_NOERROR
+        }
+        None => MMSYSERR_INVALHANDLE,
+    }
+}
+
 /// waveOutPause: playback stops where it is (blocks written meanwhile wait, not done) until
 /// waveOutRestart; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutPause -> WINMM_Pause (the stream stopped, device->stopped)
@@ -756,6 +810,7 @@ pub(crate) fn open_for_test() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
         paused: paused.clone(),
+        break_loop: Default::default(),
         position: std::sync::Arc::default(),
     });
     paused
@@ -868,8 +923,8 @@ fn block_done(
 
 /// One pass's finished blocks reported (wave_handover::report): all marked done, then a
 /// WOM_DONE each. Before an auto-reset CALLBACK_EVENT's event is set again, the turn is handed
-/// over until the program took the last set, at most PASS_CAP_MS per pass; under THESEUS_VCLOCK
-/// (virtual time) no wait, a yield.
+/// over until the program took the last set, until PASS_CAP_MS elapsed from the pass's start;
+/// under THESEUS_VCLOCK (virtual time) no wait, a yield.
 // Wine: dlls/winmm/waveform.c WOD_PushData (WHDR_DONE per finished header, then
 // WINMM_NotifyClient WOM_DONE)
 // provenance: wine-informed dlls/winmm/waveform.c WOD_PushData, WINMM_NotifyClient
@@ -885,7 +940,7 @@ fn report_done(
         Notify::Event(h) => Some(crate::handle::HANDLE::from_raw(h)),
         _ => None,
     };
-    let mut budget = wave_handover::PASS_CAP_MS;
+    let started = host::host().time();
     let ctx = std::cell::RefCell::new(ctx);
     wave_handover::report(
         finished,
@@ -896,10 +951,14 @@ fn report_done(
             let Some(h) = event else { return };
             if host::vclock::on() {
                 crate::gil::yield_now();
+                if !closed.load(Acquire) && crate::kernel32::auto_event_is_set(h) == Some(true) {
+                    wave_handover::merged("virtual clock: one yield, the event still set");
+                }
                 return;
             }
             hand_over.wait(
-                &mut budget,
+                started,
+                || host::host().time(),
                 || !closed.load(Acquire) && crate::kernel32::auto_event_is_set(h) == Some(true),
                 || crate::gil::sleep(1),
             );
@@ -921,6 +980,7 @@ fn mark_done(ctx: &mut Context, addr: u32) {
 struct Shared {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    break_loop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: std::sync::Arc<std::sync::atomic::AtomicU32>,
     reset: Reset,
     channels: u16,
@@ -1350,6 +1410,7 @@ mod handle_tests {
                 reset: std::sync::Arc::default(),
                 closed: std::sync::Arc::default(),
                 paused: std::sync::Arc::default(),
+                break_loop: Default::default(),
                 position: std::sync::Arc::default(),
             });
             assert_eq!(waveOutGetID(ctx, HWO, id), MMSYSERR_NOERROR);
@@ -1392,6 +1453,7 @@ mod handle_tests {
                     reset: std::sync::Arc::default(),
                     closed: closed.clone(),
                     paused: Default::default(),
+                    break_loop: Default::default(),
                     position: std::sync::Arc::default(),
                 });
                 assert_eq!(waveOutClose(ctx, HWO), MMSYSERR_NOERROR);
@@ -1438,6 +1500,7 @@ mod handle_tests {
                 reset: reset.clone(),
                 closed: std::sync::Arc::default(),
                 paused: Default::default(),
+                break_loop: Default::default(),
                 position: std::sync::Arc::default(),
             });
             assert_eq!(waveOutReset(ctx, HWO), MMSYSERR_NOERROR);
@@ -1475,6 +1538,7 @@ mod handle_tests {
                     reset: reset.clone(),
                     closed: std::sync::Arc::default(),
                     paused: Default::default(),
+                    break_loop: Default::default(),
                     position: std::sync::Arc::default(),
                 });
                 assert_eq!(waveOutClose(ctx, HWO), MMSYSERR_NOERROR);

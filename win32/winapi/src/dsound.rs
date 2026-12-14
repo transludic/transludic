@@ -705,10 +705,18 @@ impl Buffer {
 
     /// Per-channel amplitude, combining volume and pan.
     fn gains(&self) -> (f32, f32) {
-        let volume = gain(self.volume);
         if let Some((left, right)) = self.gains3d {
+            let volume = gain(self.volume);
             return (volume * left, volume * right);
         }
+        self.volume_pan_gains()
+    }
+
+    /// Per-channel amplitude from volume and pan alone, without any 3D position: what a
+    /// primary buffer applies to the whole mix (a CTRL3D primary is how a game gets the
+    /// listener; its own 3D gains are not a mix level, issue 1781 review).
+    fn volume_pan_gains(&self) -> (f32, f32) {
+        let volume = gain(self.volume);
         // Panning attenuates the channel you're panning away from.
         let left = if self.pan > 0 { gain(-self.pan) } else { 1.0 };
         let right = if self.pan < 0 { gain(self.pan) } else { 1.0 };
@@ -1249,7 +1257,7 @@ impl State {
             .values()
             .filter(|b| b.primary)
             .fold((1.0, 1.0), |(l, r), b| {
-                let (gl, gr) = b.gains();
+                let (gl, gr) = b.volume_pan_gains();
                 (l * gl, r * gr)
             })
     }
@@ -3250,12 +3258,33 @@ pub mod IDirectSoundBuffer {
         // leaves a STATE_STOPPING buffer to stop, buffer.c IDirectSoundBufferImpl_Play; here
         // the ending is a stopped one-shot still being heard, so it restarts.)
         let mut ended = buffer.end_now();
-        ended.retain(|e| {
-            !buffer
-                .notifies
-                .iter()
-                .any(|&(o, n)| o == DSBPN_OFFSETSTOP && n == *e)
-        });
+        // The held events are the passed offsets', then the DSBPN_OFFSETSTOP ones (Ending):
+        // one trailing occurrence per OFFSETSTOP notify goes, so a position event sharing the
+        // stop's handle is kept (issue 1779 review).
+        let mut shared_handle = false;
+        for &(o, n) in buffer.notifies.iter().rev() {
+            if o != DSBPN_OFFSETSTOP {
+                continue;
+            }
+            if let Some(i) = ended.iter().rposition(|&e| e == n) {
+                ended = ended
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &e)| e)
+                    .collect();
+            }
+            shared_handle |= ended.contains(&n);
+        }
+        if shared_handle {
+            // The kept position event is also the stop's handle: a notify thread waiting on
+            // it may read the restarted buffer's status as it wakes, as on any position event.
+            crate::faked::faked!(
+                "dsound",
+                "IDirectSoundBuffer::Play during a one-shot's ending: a passed position event \
+                 shares the DSBPN_OFFSETSTOP event handle; it is signalled (the stop is not)"
+            );
+        }
         if !buffer.playing {
             buffer.mixed = 0.0;
             buffer.refills = 0;

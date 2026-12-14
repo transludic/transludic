@@ -59,3 +59,47 @@ fn replay_during_the_ending_drops_the_old_stop() {
         },
     );
 }
+
+/// A position event that shares the DSBPN_OFFSETSTOP event's handle is still signalled when Play
+/// restarts the ending shot (issue 1779 review: the filter dropped it by handle), logged faked!.
+#[test]
+fn replay_keeps_a_position_event_sharing_the_stop_handle() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::replay_keeps_a_position_event_sharing_the_stop_handle"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            init_state(0x40_0000, 0..0);
+            init();
+            test_clock::set(T0);
+            let shared = CreateEventA(ctx, Ptr::new(0), false, false, Ptr::new(0));
+            let mut b = buffer(440, 1, 16);
+            b.caps_flags = DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY;
+            b.notifies = vec![(DSBPN_OFFSETSTOP, shared.to_raw()), (100, shared.to_raw())];
+            lock().buffers.insert(THIS, b);
+            assert_eq!(IDirectSoundBuffer::Play(ctx, THIS, 0, 0, 0), DS_OK);
+            assert_eq!(IDirectSoundBuffer::GetStatus(ctx, THIS, 0x3000), DS_OK);
+            let held = lock().buffers[&THIS]
+                .ending
+                .as_ref()
+                .map(|e| e.events.clone())
+                .expect("being heard to its end");
+            // The offset-100 crossing and the stop: the same handle, twice.
+            assert_eq!(held, [shared.to_raw(), shared.to_raw()]);
+            assert_eq!(IDirectSoundBuffer::Play(ctx, THIS, 0, 0, 0), DS_OK);
+            assert_eq!(
+                WaitForSingleObject(ctx, shared, 0),
+                0,
+                "the position event is kept"
+            );
+            let logged = crate::faked::snapshot()
+                .into_iter()
+                .any(|(_, _, w, n)| w.contains("shares the DSBPN_OFFSETSTOP") && n > 0);
+            assert!(logged, "shared handle logged faked!");
+            assert!(lock().buffers[&THIS].playing);
+        },
+    );
+}

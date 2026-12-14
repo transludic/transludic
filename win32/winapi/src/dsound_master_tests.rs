@@ -47,3 +47,34 @@ fn master_volume_and_pan_scale_the_mix() {
         },
     );
 }
+
+/// A primary made with DSBCAPS_CTRL3D (how games get the listener) with the listener moved
+/// away from the origin: the mix level is the primary's volume and pan alone, not its 3D
+/// attenuation (issue 1781 review: the whole mix dropped ~3 dB and faded with distance).
+#[test]
+fn ctrl3d_primary_and_moved_listener_leave_the_mix_level() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::ctrl3d_primary_and_moved_listener_leave_the_mix_level"
+        ),
+        || {
+            init();
+            let mut p = buffer(0, 2, 16);
+            p.primary = true;
+            p.ds3d = Some(Box::default());
+            lock().buffers.insert(0x7200, p);
+            lock().update_all_3d();
+            assert_eq!(lock().master_gains(), (1.0, 1.0));
+            set_listener(false, |l| l.position = [500.0, 0.0, 300.0]);
+            assert!(lock().buffers[&0x7200].gains3d.is_some());
+            assert_eq!(lock().master_gains(), (1.0, 1.0));
+            // Its volume still applies.
+            if let Some(p) = lock().buffers.get_mut(&0x7200) {
+                p.volume = -600;
+            }
+            let (l, r) = lock().master_gains();
+            assert!((l - 0.501).abs() < 0.001 && (r - 0.501).abs() < 0.001);
+        },
+    );
+}
