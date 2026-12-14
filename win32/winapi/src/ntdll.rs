@@ -200,7 +200,8 @@ fn memory_pages() -> (u32, u32, u32, u32, u32) {
             avail_virtual,
         ],
     ) = crate::kernel32::memory_status();
-    let pages = |b: u64| u32::try_from(b / PAGE_SIZE as u64).unwrap_or(u32::MAX);
+    // (PAGE_SIZE is 0x1000: a shift by 12.)
+    let pages = |b: u64| u32::try_from(b >> 12).unwrap_or(u32::MAX);
     (
         pages(total_phys),
         pages(avail_phys),
