@@ -70,6 +70,9 @@ guest_feature() {
         # The Oddworld: Abe's Oddysee demo: its guest top is 50 MB into the first level (deusex-web
         # abedemo, native run r1); the default 1 GB guest made a 1 GB wasm memory minimum.
         abe_prog) echo "-F runtime/guest-128m" ;;
+        # The Oddworld: Abe's Exoddus demo, the same engine (deusex-web exoddusdemo): as abe_prog until
+        # its own native run measures the guest top.
+        exo_prog) echo "-F runtime/guest-128m" ;;
         # The Halo Trial: its game state is at a fixed 0x4BAD0000-0x4D610000, reached through a
         # 512 MB guest with the address fold (runtime guest-fold; deusex-web halo/translate.sh
         # translates with TC_FOLD_LOW=1, the stack unmasked): CPU within ~2.5% of a 1280 MB
