@@ -159,6 +159,25 @@ await (async () => {
     assert(c[READ] === 0 && c[RUNNING] === 7, `READ ${c[READ]}, RUNNING ${c[RUNNING]}`));
 })();
 
+await (async () => {
+  // Issue 1668: each open and close names its ring as the program's waveOut/dsound traces do
+  // (AudioStream::id), so a hosted log shows which stream a starving player is.
+  const addr = 0x4100;
+  const lines = [];
+  await openAudio(wasmMemory, addr, addr + 16, 4096, 22050, 2, (t) => lines.push(t));
+  closeAudio(addr);
+  const early = 0x5100;
+  const opening = openAudio(wasmMemory, early, early + 16, 4096, 22050, 2, (t) => lines.push(t));
+  closeAudio(early);
+  await opening;
+  test("open and close lines name the ring", () => {
+    assert(lines.some((l) => l.startsWith("audio: ring 0x4100: 22050 Hz")), lines.join(" | "));
+    assert(lines.some((l) => l.startsWith("audio: ring 0x4100 closed (")), lines.join(" | "));
+    assert(lines.some((l) => l === "audio: ring 0x5100 closed before its player was made"), lines.join(" | "));
+    assert(lines.some((l) => l.startsWith("audio: ring 0x5100 closed before its player was made: released")), lines.join(" | "));
+  });
+})();
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

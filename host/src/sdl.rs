@@ -509,6 +509,11 @@ impl AudioStream {
         !self.0.is_null()
     }
 
+    /// The stream's id in logs (its SDL stream's address).
+    pub fn id(&self) -> u32 {
+        self.0 as usize as u32
+    }
+
     /// Whether the stream plays now (the web's may wait for a touch or be suspended).
     pub fn is_playing(&self) -> bool {
         self.is_open()
