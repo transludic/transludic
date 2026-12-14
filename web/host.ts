@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
+import { WheelNotches } from "./wheel.js";
 import { eventAge } from "./eventage.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
@@ -393,17 +394,14 @@ class MessageQueue implements PadSink {
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
-    // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
+    // lists scroll. One browser click is one notch (wheel.ts, issue 1796).
     dom.onwheel = (e) => {
       e.preventDefault();
-      this.wheelPx -= e.deltaMode === 0 ? e.deltaY : e.deltaY * WHEEL_PX;
-      const notches = Math.trunc(this.wheelPx / WHEEL_PX);
-      if (!notches) return;
-      this.wheelPx -= notches * WHEEL_PX;
-      this.wheel(notches);
+      const notches = -this.wheelNotches.take(e.deltaY, e.deltaMode);
+      if (notches) this.wheel(notches);
     };
   }
-  private wheelPx = 0;
+  private wheelNotches = new WheelNotches();
   /** Motion under pointer lock, taken as it arrives (not as the lock is when the program polls).
    * Moves the program hasn't taken yet add up into one message: each message is a round trip
    * from the program's worker to the page, and a fast mouse sends more moves than the program has
@@ -866,8 +864,6 @@ const centroid = (at: Map<number, [number, number]>): [number, number] => {
 const TOUCH_HOLD_MS = Number(new URLSearchParams(window.location.search).get("touchhold") ?? 350);
 /** How far (canvas pixels) a finger may wander and still tap. */
 const TOUCH_SLOP = 10;
-/** Wheel pixels (trackpad scrolling) to a notch. */
-const WHEEL_PX = 40;
 
 /** An iPad or iPhone. iPadOS Safari presents itself as a Mac; its touch points give it away. */
 const APPLE_MOBILE =
