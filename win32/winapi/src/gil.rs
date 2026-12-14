@@ -651,11 +651,11 @@ static SIGNALS: Mutex<u64> = Mutex::new(0);
 static SIGNALED: Condvar = Condvar::new();
 
 /// Something a waiter may be waiting for changed: wake them all to look again (under their turn).
+///
+/// Also with one guest thread: a host thread (the web build's dsound mixer, dsound.rs top_up ->
+/// signal_events) sets events outside the turns, and that thread's wait must see it (issue 1740).
 pub fn signal() {
-    if !threaded() {
-        return;
-    }
-    if parked::on() {
+    if parked::on() && threaded() {
         // Waiters look again at each turn.
         return;
     }
@@ -687,6 +687,9 @@ pub fn wait_until<T>(
     loop {
         // A thread another one terminated stops here, before it claims anything it waited for.
         crate::kernel32::stop_if_terminated();
+        // Read before `ready`: a signal between `ready` and the sleep below ends the sleep
+        // (issue 1740).
+        let seen = *SIGNALS.lock().unwrap();
         if let Some(v) = ready() {
             return Some(v);
         }
@@ -706,15 +709,26 @@ pub fn wait_until<T>(
             (a, b) => a.or(b.map(|b| b.max(1))),
         };
         if !threaded() {
-            // Nobody else can signal: only time (a deadline, a timer callback) changes anything.
-            match cap {
-                Some(ms) => host::sleep(std::time::Duration::from_millis(ms as u64)),
-                None => {
-                    log::warn!("wait with no other thread and no timeout: waiting forever");
-                    loop {
-                        host::sleep(std::time::Duration::from_secs(3600));
+            // No other guest thread: time (a deadline, a timer callback) or a host thread's
+            // `signal` (the web dsound mixer, issue 1740) changes something. The virtual clock
+            // moves only through host::sleep, and no host thread signals under it (the mixer
+            // isn't started, dsound.rs).
+            if host::vclock::on() {
+                match cap {
+                    Some(ms) => host::sleep(std::time::Duration::from_millis(ms as u64)),
+                    None => {
+                        log::warn!("wait with no other thread and no timeout: waiting forever");
+                        loop {
+                            host::sleep(std::time::Duration::from_secs(3600));
+                        }
                     }
                 }
+                continue;
+            }
+            let signals = SIGNALS.lock().unwrap();
+            match cap {
+                None => drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap()),
+                Some(ms) => drop(timed_wait(signals, seen, ms)),
             }
             continue;
         }
@@ -728,7 +742,6 @@ pub fn wait_until<T>(
             pass_turn();
             continue;
         }
-        let seen = *SIGNALS.lock().unwrap();
         blocking(|| {
             let signals = SIGNALS.lock().unwrap();
             match cap {
