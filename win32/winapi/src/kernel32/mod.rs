@@ -172,6 +172,8 @@ mod tests_retro2;
 #[cfg(test)]
 mod tests_rmdir;
 #[cfg(test)]
+mod tests_rsrc_bounds;
+#[cfg(test)]
 mod tests_share;
 #[cfg(test)]
 mod tests_startupinfo;
