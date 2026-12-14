@@ -24,6 +24,7 @@ mod default_vectors;
 mod dpmi;
 mod dpmi_realcode;
 mod dpmi_rmirq;
+mod dpmi_rmtick;
 mod exc;
 mod int21;
 mod isrstack;

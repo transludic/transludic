@@ -409,8 +409,8 @@ fn rm_service(ctx: &mut Context, n: u8, ds: u16, es: u16) -> u16 {
             ctx.cpu.regs.set_ax(w);
         }
         0x12 => ctx.cpu.regs.set_ax(640),
-        // The BIOS's timer tick: the count at 0040:006Ch, then its user hook, 1Ch: an iret,
-        // unless the program put a real-mode handler there, which isn't run (logged).
+        // The BIOS's timer tick: the count at 0040:006Ch, then its user hook, 1Ch (the
+        // program's handler, protected- or real-mode; else an iret).
         0x08 => {
             super::bios_tick(&mut ctx.memory);
             super::user_tick(ctx, true);
@@ -448,6 +448,9 @@ const RM_STACK: (u16, u16) = (0xf000, 0xe800);
 const RM_BUDGET: u64 = 50_000_000;
 /// How many real-mode runs are in progress (a hardware interrupt reflected while one runs).
 static RM_DEPTH: AtomicU32 = AtomicU32::new(0);
+/// The RM_DEPTH whose real-mode code's registers (SS:SP a real-mode stack) are in the context
+/// while a host service runs for it in protected mode (rm_host_service); 0 for none.
+static RM_REGS_AT: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the program's real-mode code is running in the interpreter (DPMI 0300h-0302h, a
 /// reflected hardware interrupt).
@@ -492,6 +495,18 @@ fn program_vector(n: u8, cs_ip: (u16, u16)) -> bool {
         && !(0..CALLBACKS).any(|i| callback_address(i) == cs_ip)
 }
 
+/// The host's service for real-mode `int n` (the flat layer's, addressing real-mode memory
+/// through `real`), whatever handler the IVT holds.
+fn rm_host_service(ctx: &mut Context, n: u8) {
+    crate::services::note_int(n, ctx.cpu.regs.get_ax());
+    let prev = RM_REGS_AT.swap(RM_DEPTH.load(Ordering::Relaxed), Ordering::Relaxed);
+    ctx.cpu.real_mode = false;
+    let (ds, es) = (ctx.cpu.regs.ds, ctx.cpu.regs.es);
+    ctx.cpu.regs.es = rm_service(ctx, n, ds, es);
+    ctx.cpu.real_mode = true;
+    RM_REGS_AT.store(prev, Ordering::Relaxed);
+}
+
 /// The services real-mode code reaches through `int n`: the host's own (a vector still at the
 /// BIOS's address) or the handler in the IVT.
 struct DosRealHost;
@@ -518,12 +533,7 @@ impl runtime::interp_api::RealHost for DosRealHost {
         if program_vector(n, vector) {
             return false;
         }
-        crate::services::note_int(n, ctx.cpu.regs.get_ax());
-        // The services are the flat layer's: they address real-mode memory through `real`.
-        ctx.cpu.real_mode = false;
-        let (ds, es) = (ctx.cpu.regs.ds, ctx.cpu.regs.es);
-        ctx.cpu.regs.es = rm_service(ctx, n, ds, es);
-        ctx.cpu.real_mode = true;
+        rm_host_service(ctx, n);
         true
     }
 
@@ -546,8 +556,11 @@ impl runtime::interp_api::RealHost for DosRealHost {
             const IF_TF: u32 = 0x300;
             // The hardware interrupts' BIOS handlers (but the timer's) have nothing to do here.
             let hw = matches!(n, 0x09..=0x0f | 0x70..=0x77);
-            if !hw {
-                self.int(ctx, n);
+            // The service itself, whatever the IVT holds now: the program's hook there is what
+            // chained here (issue 1719). The BIOS's 1Ch is an iret (RBIL INT 1C): the user tick
+            // already ran the hook that chains to it.
+            if !hw && n != 0x1c {
+                rm_host_service(ctx, n);
             }
             let ret_ip = ctx.pop16();
             let ret_cs = ctx.pop16();
@@ -641,6 +654,18 @@ pub(super) fn reflect_irq(ctx: &mut Context, vector: u8) -> bool {
         ctx.memory.read::<u16>(v),
     );
     if !program_vector(vector, target) {
+        return false;
+    }
+    // Protected-mode code inside a real-mode run (a 0303h callback's procedure, an interrupt
+    // handler's registers): its SS:ESP is no real-mode stack, and the host's is the outer run's
+    // (issue 1722). Not run, logged. A host service for real-mode code (int 08h's tick calling
+    // 1Ch) still has that code's real-mode stack.
+    let depth = RM_DEPTH.load(Ordering::Relaxed);
+    if !ctx.cpu.real_mode && depth != 0 && RM_REGS_AT.load(Ordering::Relaxed) != depth {
+        todo_once(format!(
+            "irq vector {vector:02x}h: real-mode handler at {:04x}:{:04x} not run from protected-mode code inside a real-mode run",
+            target.0, target.1
+        ));
         return false;
     }
     let saved = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode);
@@ -1270,6 +1295,14 @@ fn copy_struct(bytes: &mut [u8], from: u32, to: u32) {
 
 /// real_mode_call's callback case: the callback at `cs_ip` with the call structure at `at`.
 fn run_callback_with(ctx: &mut Context, cs_ip: (u16, u16), at: u32, hw: bool) -> bool {
+    // The procedure's registers are protected-mode ones, whatever service called it.
+    let prev = RM_REGS_AT.swap(0, Ordering::Relaxed);
+    let ran = run_callback_inner(ctx, cs_ip, at, hw);
+    RM_REGS_AT.store(prev, Ordering::Relaxed);
+    ran
+}
+
+fn run_callback_inner(ctx: &mut Context, cs_ip: (u16, u16), at: u32, hw: bool) -> bool {
     let rm = RmRegs::read(ctx, at);
     if let Some(i) = (0..CALLBACKS).find(|&i| callback_address(i) == cs_ip) {
         let entry = state().callbacks.get(i).copied().flatten();
