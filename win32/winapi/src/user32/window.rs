@@ -593,19 +593,22 @@ pub fn ShowWindow(
     });
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
+    if _nCmdShow != 0 {
+        super::take_host_window(_ctx, hWnd.to_raw());
+    }
     // A minimize, maximize or restore is a SetWindowPos with SWP_FRAMECHANGED |
     // SWP_STATECHANGED and its messages (issue 1644): WM_WINDOWPOSCHANGING, the client area
     // recomputed (empty while minimized) with the host canvas following it, then
     // WM_WINDOWPOSCHANGED, whose DefWindowProc sends WM_SIZE(SIZE_x). Wine:
     // dlls/win32u/window.c show_window -> window_min_maximize -> NtUserSetWindowPos.
+    // That SetWindowPos also activates the window (show_window has no other activation):
+    // Some(whether the host window was activated quietly) when it ran.
     let after = super::wnd::with_window(hWnd, |w| w.style);
+    let mut state_activated = None;
     if let (Some((visible, old, _)), Some(new)) = (before, after)
         && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
     {
-        state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);
-    }
-    if _nCmdShow != 0 {
-        super::take_host_window(_ctx, hWnd.to_raw());
+        state_activated = state_change_window_pos(_ctx, hWnd, _nCmdShow, visible);
     }
     // Wine: dlls/win32u/window.c show_window. SW_HIDE: once hidden, the active window has
     // another activated (activate_other_window) and the focus goes back to the parent.
@@ -635,7 +638,10 @@ pub fn ShowWindow(
                 _ => true,
             };
             if !done {
-                activated_host = super::activate::activate_shown(_ctx, hWnd.to_raw(), true);
+                activated_host = match state_activated {
+                    Some(a) => a,
+                    None => super::activate::activate_shown(_ctx, hWnd.to_raw(), true),
+                };
             }
         }
     }
@@ -666,8 +672,15 @@ pub fn ShowWindow(
 /// flags (Wine: dlls/win32u/window.c show_window): SW_MINIMIZE, SW_SHOWMINNOACTIVE and
 /// SW_FORCEMINIMIZE add SWP_NOACTIVATE | SWP_NOZORDER, SW_SHOWNOACTIVATE too; the minimizing
 /// commands always SWP_SHOWWINDOW, the others when the window was hidden. A child's restore adds
-/// nothing (SWP_STATECHANGED is set). ShowWindow itself shows and activates.
-fn state_change_window_pos(ctx: &mut Context, hwnd: HWND, cmd: u32, was_visible: bool) {
+/// nothing (SWP_STATECHANGED is set). A maximize asks WM_GETMINMAXINFO first (window_min_maximize
+/// -> get_min_max_info). ShowWindow itself shows; the move activates (issue 1664). None: no
+/// window rect (nothing sent); else whether the host window was activated quietly.
+fn state_change_window_pos(
+    ctx: &mut Context,
+    hwnd: HWND,
+    cmd: u32,
+    was_visible: bool,
+) -> Option<bool> {
     const SWP_NOZORDER: u32 = 0x4;
     const SWP_NOACTIVATE: u32 = 0x10;
     const SWP_FRAMECHANGED: u32 = 0x20;
@@ -675,8 +688,12 @@ fn state_change_window_pos(ctx: &mut Context, hwnd: HWND, cmd: u32, was_visible:
     const SWP_STATECHANGED: u32 = 0x8000;
     crate::faked::faked!(
         "user32",
-        "ShowWindow(minimize/maximize/restore): the window keeps its rect (no iconic, maximized or saved normal placement); no HCBT_MINMAX hook or WM_QUERYOPEN"
+        "ShowWindow(minimize/maximize/restore): the window keeps its rect (no iconic, maximized or saved normal placement; a maximize asks WM_GETMINMAXINFO but doesn't take its rect); no HCBT_MINMAX hook or WM_QUERYOPEN"
     );
+    if cmd == 3 {
+        // SW_SHOWMAXIMIZED (SW_MAXIMIZE): Wine's window_min_maximize asks before the move.
+        let _ = super::wnd::min_max_info(ctx, hwnd.to_raw());
+    }
     let mut flags = SWP_FRAMECHANGED | SWP_STATECHANGED;
     match cmd {
         6 | 7 | 11 => flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
@@ -690,7 +707,7 @@ fn state_change_window_pos(ctx: &mut Context, hwnd: HWND, cmd: u32, was_visible:
     let Some(r) = super::get_rect(hwnd) else {
         super::wnd::recalc_client(hwnd.to_raw());
         resize_host_to_client(ctx, hwnd);
-        return;
+        return None;
     };
     let rect = [
         r.left,
@@ -698,7 +715,7 @@ fn state_change_window_pos(ctx: &mut Context, hwnd: HWND, cmd: u32, was_visible:
         r.right.wrapping_sub(r.left),
         r.bottom.wrapping_sub(r.top),
     ];
-    super::fullscreen::show_window_state_messages(ctx, hwnd.to_raw(), rect, flags);
+    super::fullscreen::show_window_state_messages(ctx, hwnd.to_raw(), rect, flags)
 }
 
 #[win32_derive::dllexport]
@@ -978,8 +995,14 @@ pub fn DefWindowProcW(
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
+        // WM_WINDOWPOSCHANGING: the new size held to the track sizes (Wine:
+        // dlls/win32u/defwnd.c handle_window_pos_changing; issue 1664); 0.
+        Err(0x46) => {
+            super::fullscreen::window_pos_changing(_ctx, _hWnd.to_raw(), _lParam);
+            return 0;
+        }
         // WM_WINDOWPOSCHANGED: WM_MOVE and WM_SIZE (Wine: dlls/win32u/defwnd.c
-        // handle_window_pos_changed). WM_WINDOWPOSCHANGING and WM_DISPLAYCHANGE: nothing.
+        // handle_window_pos_changed). WM_DISPLAYCHANGE: nothing.
         Err(0x47) => {
             super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
             return 0;

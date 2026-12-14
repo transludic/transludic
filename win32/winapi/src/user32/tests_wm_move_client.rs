@@ -88,12 +88,11 @@ fn wm_move_carries_the_client_origin() {
             let calls = Calls::default();
             wndproc(&calls);
             let hwnd = create(ctx, WS_POPUP | WS_CAPTION | WS_VISIBLE);
-            // The client origin: inside WS_DLGFRAME's frame (SM_CXDLGFRAME, SM_CYDLGFRAME) and
-            // below the caption (SM_CYCAPTION), as AdjustWindowRect's rules for WS_CAPTION
-            // (Microsoft docs; Wine: dlls/win32u/defwnd.c adjust_window_rect).
-            let (fx, fy) = (GetSystemMetrics(ctx, 7), GetSystemMetrics(ctx, 8));
-            let caption = GetSystemMetrics(ctx, 4);
-            let (cx, cy) = (100 + fx, 100 + fy + caption);
+            // The client origin: inside WS_DLGFRAME's frame (SM_CXDLGFRAME, SM_CYDLGFRAME: 3)
+            // and below the caption (SM_CYCAPTION: 19), as AdjustWindowRect's rules for
+            // WS_CAPTION (Microsoft docs; Wine: dlls/win32u/defwnd.c adjust_window_rect; the
+            // metrics are Wine's defaults, the Windows 9x/2000 classic ones).
+            let (cx, cy) = (100 + 3, 100 + 3 + 19);
             let r = window_rect(ctx, hwnd);
             assert_eq!((r[0], r[1]), (100, 100));
             let pos: [u32; 7] = [
@@ -111,6 +110,32 @@ fn wm_move_carries_the_client_origin() {
             DefWindowProcA(ctx, hwnd, msg, 0, WINDOWPOS);
             let want = ((cy as u32) & 0xffff) << 16 | ((cx as u32) & 0xffff);
             assert_eq!(*calls.borrow(), [[WM_MOVE, 0, want]]);
+        },
+    );
+}
+
+/// Issue 1664: CreateWindowEx's WM_MOVE has the client origin too (Wine: dlls/win32u/window.c
+/// create_window: get_client_rect_rel(COORDS_PARENT), then WM_SIZE and WM_MOVE with its
+/// left/top). Wine's metrics: SM_CXDLGFRAME 3, SM_CYDLGFRAME 3, SM_CYCAPTION 19.
+#[test]
+fn create_wm_move_carries_the_client_origin() {
+    in_own_process(
+        concat!(module_path!(), "::create_wm_move_carries_the_client_origin"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            let hwnd = create(ctx, WS_POPUP | WS_CAPTION);
+            assert!(!hwnd.is_null());
+            let moves: Vec<[u32; 3]> = calls
+                .borrow()
+                .iter()
+                .copied()
+                .filter(|c| c[0] == WM_MOVE)
+                .collect();
+            let want = (100 + 3 + 19) << 16 | (100 + 3);
+            assert_eq!(moves, [[WM_MOVE, 0, want]]);
         },
     );
 }

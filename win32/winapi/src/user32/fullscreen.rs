@@ -87,19 +87,21 @@ pub(crate) fn set_window_pos_messages(
     flags: u32,
     covering: bool,
 ) -> bool {
-    window_pos_with_messages(ctx, hwnd, insert_after, rect_args, flags, covering, false)
+    window_pos_with_messages(ctx, hwnd, insert_after, rect_args, flags, covering, false).is_some()
 }
 
 /// ShowWindow's minimize, maximize or restore (issue 1644): set_window_pos_messages with the
 /// WINDOWPOS flags Wine's show_window gives (SWP_STATECHANGED, SWP_SHOWWINDOW...), while
-/// ShowWindow itself keeps showing and activating the window: the move here neither shows nor
-/// activates it.
+/// ShowWindow itself keeps showing the window: the move here doesn't show it. It activates it
+/// between WM_WINDOWPOSCHANGING and WM_WINDOWPOSCHANGED unless the flags, as the procedure left
+/// them, have SWP_NOACTIVATE (issue 1664). None: no such window; else whether the host window
+/// was activated quietly (activate::activate_shown).
 pub(crate) fn show_window_state_messages(
     ctx: &mut Context,
     hwnd: u32,
     rect: [i32; 4],
     flags: u32,
-) -> bool {
+) -> Option<bool> {
     window_pos_with_messages(ctx, hwnd, 0, rect, flags, false, true)
 }
 
@@ -111,11 +113,9 @@ fn window_pos_with_messages(
     flags: u32,
     covering: bool,
     shown_by_caller: bool,
-) -> bool {
+) -> Option<bool> {
     const SWP_SHOWWINDOW: u32 = 0x40;
-    let Some(old) = window_rect(hwnd) else {
-        return false;
-    };
+    let old = window_rect(hwnd)?;
     let old_client = client_rect(hwnd).unwrap_or(old);
     let saved_esp = ctx.cpu.regs.esp;
     let wp = (saved_esp.wrapping_sub(0x40)) & !0xf;
@@ -172,6 +172,12 @@ fn window_pos_with_messages(
     } else if nflags & SWP_NOMOVE == 0 && moved {
         changed &= !SWP_NOCLIENTMOVE;
     }
+    // ShowWindow's move activates here, after the move and before WM_WINDOWPOSCHANGED (Wine:
+    // dlls/win32u/window.c set_window_pos: set_foreground_window unless SWP_NOACTIVATE, a
+    // child or a minimized window; issue 1664: ShowWindow activated after WM_SIZE).
+    let activated = shown_by_caller
+        && nflags & SWP_NOACTIVATE == 0
+        && super::activate::activate_shown(ctx, hwnd, true);
     write(
         ctx,
         [
@@ -186,7 +192,44 @@ fn window_pos_with_messages(
     );
     super::wnd::send_to_window(ctx, hwnd, WM_WINDOWPOSCHANGED, 0, wp);
     ctx.cpu.regs.esp = saved_esp;
-    true
+    Some(activated)
+}
+
+/// DefWindowProc's WM_WINDOWPOSCHANGING: unless SWP_NOSIZE, a resizable (WS_THICKFRAME) or
+/// overlapped window asks WM_GETMINMAXINFO (wnd::min_max_info) and its new size is held to
+/// ptMaxTrackSize and, unless it's minimized, at least ptMinTrackSize (issue 1664). Wine:
+/// dlls/win32u/defwnd.c handle_window_pos_changing.
+pub fn window_pos_changing(ctx: &mut Context, hwnd: u32, winpos: u32) {
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    let p = crate::Ptr::<[u32; 7]>::new(winpos);
+    let Some(mut v) = p.read(&ctx.memory) else {
+        crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGING)", winpos);
+        return;
+    };
+    if v[6] & SWP_NOSIZE != 0 {
+        return;
+    }
+    // (The legacy host window has no window record and isn't held.)
+    let Some(style) = super::wnd::with_window(HWND::from_raw(hwnd), |w| w.style) else {
+        return;
+    };
+    if style & WS_THICKFRAME == 0 && style & (WS_POPUP | WS_CHILD) != 0 {
+        return;
+    }
+    let [.., min_x, min_y, max_x, max_y] = super::wnd::min_max_info(ctx, hwnd);
+    let (mut cx, mut cy) = ((v[4] as i32).min(max_x), (v[5] as i32).min(max_y));
+    if style & WS_MINIMIZE == 0 {
+        cx = cx.max(min_x);
+        cy = cy.max(min_y);
+    }
+    v[4] = cx as u32;
+    v[5] = cy as u32;
+    if p.write(&mut ctx.memory, v).is_none() {
+        crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGING)", winpos);
+    }
 }
 
 /// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE (the
