@@ -535,6 +535,8 @@ struct DlgInfo {
     /// Made from its template by dialog_create (mark_made): never the host canvas
     /// (wnd::take_host_window). (create_dialog's stand-in keeps its old behaviour.)
     made: bool,
+    /// The control the focus goes back to (Wine: hwndFocus; DEFDLG_SaveFocus/RestoreFocus).
+    focus: u32,
 }
 
 static DLG_INFO: std::sync::Mutex<Option<std::collections::HashMap<u32, DlgInfo>>> =
@@ -556,6 +558,7 @@ pub(crate) fn init_info(hwnd: u32, default_id: Option<u32>) {
                 id_result: default_id.unwrap_or(IDOK),
                 ended: false,
                 made: false,
+                focus: 0,
             },
         )
     });
@@ -583,6 +586,64 @@ pub(crate) fn mark_made(hwnd: u32) {
 /// Whether `hwnd` was made from its template (mark_made).
 pub(crate) fn made(hwnd: u32) -> bool {
     with_info(|m| m.get(&hwnd).is_some_and(|i| i.made))
+}
+
+/// DEFDLG_SaveFocus: the focus, when it is in dialog `hwnd`, is where WM_ACTIVATE/WM_SETFOCUS
+/// put it back.
+// provenance: wine-informed dlls/user32/defdlg.c DEFDLG_SaveFocus (LGPL-2.1-or-later)
+fn save_focus(ctx: &mut Context, hwnd: u32) {
+    let focus = super::GetFocus(ctx).to_raw();
+    if focus == 0 || !super::IsChild(ctx, HWND::from_raw(hwnd), HWND::from_raw(focus)) {
+        return;
+    }
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hwnd) {
+            i.focus = focus;
+        }
+    });
+}
+
+/// DEFDLG_RestoreFocus: the focus back on the saved control; with none (or the dialog itself),
+/// unless `just_activate`, on the first visible enabled WS_TABSTOP control, else the first
+/// visible enabled one. Nothing for a minimized dialog or after EndDialog. The saved control is
+/// forgotten.
+// provenance: wine-informed dlls/user32/defdlg.c DEFDLG_RestoreFocus, DEFDLG_SetFocus (LGPL-2.1-or-later)
+fn restore_focus(ctx: &mut Context, hwnd: u32, just_activate: bool) {
+    const DLGC_HASSETSEL: u32 = 0x8;
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const EM_SETSEL: u32 = 0x00b1;
+    if super::IsIconic(ctx, HWND::from_raw(hwnd)) {
+        return;
+    }
+    let Some(info) = with_info(|m| m.get(&hwnd).copied()) else {
+        return;
+    };
+    if info.ended {
+        return;
+    }
+    let mut focus = info.focus;
+    if !super::wnd::is_window(focus) || focus == hwnd {
+        if just_activate {
+            return;
+        }
+        focus = super::wnd::next_tab_stop(hwnd, None, false)
+            .or_else(|| super::wnd::first_visible_enabled_child(hwnd))
+            .unwrap_or(0);
+        if !super::wnd::is_window(focus) {
+            return;
+        }
+    }
+    if !just_activate
+        && super::wnd::send_message(ctx, focus, WM_GETDLGCODE, 0, 0) & DLGC_HASSETSEL != 0
+    {
+        super::wnd::send_message(ctx, focus, EM_SETSEL, 0, u32::MAX);
+    }
+    super::SetFocus(ctx, HWND::from_raw(focus));
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hwnd) {
+            i.focus = 0;
+        }
+    });
 }
 
 /// Whether `hwnd` has dialog info (Wine: NtUserGetDialogInfo(hwnd) != NULL).
@@ -648,7 +709,8 @@ pub(crate) fn def_dlg_proc_addr(ctx: &Context, wide: bool) -> u32 {
 /// Wine: dlls/user32/defdlg.c USER_DefDlgProcA/W and DEFDLG_Proc. DWLP_MSGRESULT cleared, the
 /// dialog procedure (DWLP_DLGPROC) called; when it returns 0 (and the window lives), WM_CLOSE
 /// posts WM_COMMAND(IDCANCEL), DM_SETDEFID/DM_GETDEFID keep the default id, WM_GETFONT is 0 (no
-/// dialog font here), WM_ACTIVATE/WM_SETFOCUS/WM_NEXTDLGCTL move no focus (no controls: 0),
+/// dialog font here), WM_ACTIVATE saves or restores the focus and WM_SETFOCUS restores it
+/// (save_focus/restore_focus), WM_NEXTDLGCTL moves no focus (faked: 0),
 /// WM_ERASEBKGND is TRUE (faked: WM_CTLCOLORDLG's brush not painted), WM_SHOWWINDOW,
 /// WM_NCDESTROY and the menu/mouse ones go to DefWindowProcA, WM_INITDIALOG, WM_VKEYTOITEM,
 /// WM_COMPAREITEM and WM_CHARTOITEM to nothing, anything else to DefWindowProcA/W. The result
@@ -694,6 +756,7 @@ pub(crate) fn def_dlg_proc(
                 id_result: IDOK,
                 ended: false,
                 made: false,
+                focus: 0,
             });
         });
     }
@@ -740,6 +803,7 @@ pub(crate) fn def_dlg_proc(
                             id_result: w,
                             ended: false,
                             made: false,
+                            focus: 0,
                         })
                         .id_result = w;
                 });
@@ -761,10 +825,23 @@ pub(crate) fn def_dlg_proc(
                 );
                 return 0;
             }
-            WM_ACTIVATE | WM_SETFOCUS | WM_NEXTDLGCTL => {
+            // (Wine: DEFDLG_Proc WM_ACTIVATE: wParam nonzero restores, zero saves.)
+            WM_ACTIVATE if w != 0 => {
+                restore_focus(ctx, hwnd, true);
+                return 0;
+            }
+            WM_ACTIVATE => {
+                save_focus(ctx, hwnd);
+                return 0;
+            }
+            WM_SETFOCUS => {
+                restore_focus(ctx, hwnd, false);
+                return 0;
+            }
+            WM_NEXTDLGCTL => {
                 crate::faked::faked!(
                     "user32",
-                    "DefDlgProc: WM_ACTIVATE/WM_SETFOCUS/WM_NEXTDLGCTL move no focus (DEFDLG_SaveFocus/RestoreFocus, GetNextDlgTabItem not done)"
+                    "DefDlgProc: WM_NEXTDLGCTL moves no focus (GetNextDlgTabItem not done)"
                 );
                 return 0;
             }

@@ -73,6 +73,13 @@ pub(crate) fn mode() -> Mode {
     }
 }
 
+/// Whether THE SWITCH runs the real loop (mode() isn't Fake), without parsing the rules: cheap
+/// enough for every button click (dialog_canvas::button_proc).
+pub(crate) fn real_loop() -> bool {
+    std::env::var("THESEUS_DIALOG").is_ok_and(|v| v.eq_ignore_ascii_case("real"))
+        || std::env::var_os("THESEUS_DIALOG_AUTO").is_some()
+}
+
 /// "<template>:<button>" rules, comma separated; malformed ones logged and skipped.
 pub(crate) fn parse_rules(s: &str) -> Vec<Rule> {
     s.split(',')
