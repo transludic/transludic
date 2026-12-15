@@ -366,7 +366,12 @@ fn heap_realloc(
             // new bytes zeroed with HEAP_ZERO_MEMORY (Wine initialize_block); without room,
             // NULL with ERROR_NOT_ENOUGH_MEMORY and the block as it was (dlls/kernel32/tests/
             // heap.c 398-402, 418-426).
-            if !heap.grow_in_place(mem, addr, bytes) {
+            // A small block doesn't grow in place into a large one (Wine's block size of at
+            // least HEAP_MIN_LARGE_BLOCK_SIZE), on any heap: NULL, ERROR_NOT_ENOUGH_MEMORY.
+            // Wine: dlls/ntdll/heap.c heap_resize_block ("growing small block to large block")
+            if (is_large_block(bytes) && !heap.is_large(addr))
+                || !heap.grow_in_place(mem, addr, bytes)
+            {
                 kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return 0;
             }

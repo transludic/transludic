@@ -261,3 +261,44 @@ fn lfh_block_realloc() {
         assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(r)));
     });
 }
+
+/// HEAP_REALLOC_IN_PLACE_ONLY doesn't grow a small block into a large one (Wine's block size
+/// of at least HEAP_MIN_LARGE_BLOCK_SIZE, 0xffff * 8 - 0x1000), room after it or not: NULL,
+/// ERROR_NOT_ENOUGH_MEMORY, the block as it was. 0x7eff0 bytes is a large block for Wine
+/// (0x7eff8 with its header) though not for this heap's own rule.
+// Wine: dlls/ntdll/heap.c heap_resize_block 2206 ("growing small block to large block")
+#[test]
+fn in_place_growth_to_a_large_block_is_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::in_place_growth_to_a_large_block_is_refused"
+        ),
+        || {
+            let mut ctx = heap_context();
+            let heap = HeapCreate(&mut ctx, 0, 0x10_0000, 0);
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x1000);
+            assert_ne!(p, 0);
+            set_last_error(0xdeadbeef);
+            let q = HeapReAlloc(
+                &mut ctx,
+                heap,
+                HEAP_FLAGS::REALLOC_IN_PLACE_ONLY,
+                Ptr::new(p),
+                0x7eff0,
+            );
+            assert_eq!(q, 0);
+            assert_eq!(last_error(), 8); // ERROR_NOT_ENOUGH_MEMORY
+            assert_eq!(HeapSize(&mut ctx, heap, 0, Ptr::new(p)), 0x1000);
+            // Below the large-block size it grows where it is.
+            let q = HeapReAlloc(
+                &mut ctx,
+                heap,
+                HEAP_FLAGS::REALLOC_IN_PLACE_ONLY,
+                Ptr::new(p),
+                0x7efe0,
+            );
+            assert_eq!(q, p);
+        },
+    );
+}

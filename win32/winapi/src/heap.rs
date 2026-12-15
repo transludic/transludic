@@ -380,6 +380,13 @@ impl Heap {
             .is_some_and(|n| n.range().contains(&at))
     }
 
+    /// Whether the block at `addr` is a large block (Wine's: a region of its own): a big block,
+    /// or one the free list placed as a large block (LARGE_BLOCK).
+    pub fn is_large(&self, addr: u32) -> bool {
+        self.big.borrow().contains_key(&addr)
+            || self.freelist.borrow().large.contains(&addr.wrapping_sub(4))
+    }
+
     /// The size the block at `addr` was allocated with.
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
