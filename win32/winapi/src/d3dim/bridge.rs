@@ -251,7 +251,7 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
         };
         if ok {
             UPLOADS.fetch_add(1, Relaxed);
-            UPLOAD_BYTES.fetch_add(depth.len() as u64 * 4, Relaxed);
+            UPLOAD_BYTES.fetch_add((depth.len() as u64).saturating_mul(4), Relaxed);
         } else {
             crate::faked::faked!(
                 "d3dim",
