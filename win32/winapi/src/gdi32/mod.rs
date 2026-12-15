@@ -11,6 +11,8 @@ mod text;
 pub use dc::*;
 #[cfg(test)]
 mod tests_dc_state;
+#[cfg(test)]
+mod tests_save_dc;
 pub use text::*;
 mod extra;
 pub use extra::*;

@@ -118,6 +118,89 @@ pub struct DC {
     pub(crate) bounds_enabled: bool,
     /// A metafile DC's recorder (CreateMetaFile, CreateEnhMetaFile: metafile.rs); None for others.
     pub(crate) meta: Option<Box<super::metafile::Recorder>>,
+    /// The states SaveDC kept, oldest first (`saved[n]` is the one level n + 1 saved).
+    pub(crate) saved: Vec<SavedState>,
+}
+
+/// What SaveDC keeps and RestoreDC brings back. Wine: dlls/win32u/dc.c NtGdiRestoreDC (the
+/// attributes, then the bitmap, brush, font and pen selected again). (The palette and the path
+/// aren't kept: SaveDC's faked! says so.)
+#[derive(Clone)]
+pub(crate) struct SavedState {
+    bitmap: (HBITMAP, Arc<Bitmap>),
+    pen: (HPEN, Pen),
+    rop2: R2,
+    poly_fill_mode: i32,
+    arc_direction: i32,
+    brush_org: POINT,
+    pos: POINT,
+    font: HGDIOBJ,
+    realized: Option<super::text::DcFont>,
+    text_color: u32,
+    bk_color: u32,
+    bk_mode: i32,
+    text_align: u32,
+    char_extra: i32,
+    break_extra: i32,
+    break_rem: i32,
+    mapping: super::Mapping,
+    stretch_mode: i32,
+    brush: HGDIOBJ,
+}
+
+impl DC {
+    /// SaveDC: the state the new level keeps.
+    pub(crate) fn save_state(&mut self) {
+        let s = SavedState {
+            bitmap: self.bitmap.clone(),
+            pen: self.pen.clone(),
+            rop2: self.rop2,
+            poly_fill_mode: self.poly_fill_mode,
+            arc_direction: self.arc_direction,
+            brush_org: self.brush_org,
+            pos: self.pos,
+            font: self.font,
+            realized: self.realized.clone(),
+            text_color: self.text_color,
+            bk_color: self.bk_color,
+            bk_mode: self.bk_mode,
+            text_align: self.text_align,
+            char_extra: self.char_extra,
+            break_extra: self.break_extra,
+            break_rem: self.break_rem,
+            mapping: self.mapping,
+            stretch_mode: self.stretch_mode,
+            brush: self.brush,
+        };
+        self.saved.push(s);
+    }
+
+    /// RestoreDC back to `level` (0: none left): the state level `level` + 1 saved comes back,
+    /// and the levels after it are gone.
+    pub(crate) fn restore_state(&mut self, level: usize) {
+        if let Some(s) = self.saved.get(level).cloned() {
+            self.bitmap = s.bitmap;
+            self.pen = s.pen;
+            self.rop2 = s.rop2;
+            self.poly_fill_mode = s.poly_fill_mode;
+            self.arc_direction = s.arc_direction;
+            self.brush_org = s.brush_org;
+            self.pos = s.pos;
+            self.font = s.font;
+            self.realized = s.realized;
+            self.text_color = s.text_color;
+            self.bk_color = s.bk_color;
+            self.bk_mode = s.bk_mode;
+            self.text_align = s.text_align;
+            self.char_extra = s.char_extra;
+            self.break_extra = s.break_extra;
+            self.break_rem = s.break_rem;
+            self.mapping = s.mapping;
+            self.stretch_mode = s.stretch_mode;
+            self.brush = s.brush;
+        }
+        self.saved.truncate(level);
+    }
 }
 
 impl DC {
@@ -149,6 +232,7 @@ impl DC {
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
             meta: None,
+            saved: Vec::new(),
         }
     }
 

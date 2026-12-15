@@ -447,6 +447,20 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         log::warn!("SelectObject: ignoring null select, likely from a prior stub");
         return HGDIOBJ::null();
     }
+    // Wine: dlls/gdi32/metadc.c METADC_SelectObject: a WMF DC selects pens, brushes and fonts;
+    // anything else is NULL with ERROR_INVALID_FUNCTION.
+    if state.dcs.get(hdc).is_some_and(|dc| {
+        matches!(
+            dc.meta.as_deref(),
+            Some(super::metafile::Recorder::Wmf { .. })
+        )
+    }) && !matches!(
+        state.objects.get(h),
+        Some(Object::Pen(_) | Object::Brush(_) | Object::Font(_))
+    ) {
+        crate::kernel32::set_last_error(1); // ERROR_INVALID_FUNCTION
+        return HGDIOBJ::null();
+    }
     if let Some(Object::Font(_)) = state.objects.get(h) {
         return gdi32::select_font(state, hdc, h);
     }
