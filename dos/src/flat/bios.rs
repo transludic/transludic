@@ -747,7 +747,11 @@ impl Mouse {
         self.mickeys.1 += dy;
         let dt = self.last_ms.map_or(u32::MAX, |t| now.wrapping_sub(t));
         self.last_ms = Some(now);
-        let speed = ((dx.abs().max(dy.abs()) as u64) * 1000 / dt.max(1) as u64) as u32;
+        let speed = u64::from(dx.unsigned_abs().max(dy.unsigned_abs()))
+            .saturating_mul(1000)
+            .checked_div(u64::from(dt.max(1)))
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
         // Same host time as the last motion: part of its report, split off (by a button).
         let doubled = if dt == 0 {
             self.last_double
