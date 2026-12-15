@@ -110,6 +110,7 @@ const UNSIGNED_BYTE: u32 = 0x1401;
 pub mod rs {
     pub const ZENABLE: usize = 7;
     pub const FILLMODE: usize = 8;
+    pub const SHADEMODE: usize = 9;
     pub const ZWRITEENABLE: usize = 14;
     pub const ALPHATESTENABLE: usize = 15;
     pub const SRCBLEND: usize = 19;
@@ -299,6 +300,8 @@ pub struct Backend {
     samplers: Vec<Sampler>,
     /// Attribute arrays enabled now.
     enabled: u32,
+    /// Streams the last setup_vertices uploaded from guest memory (a flat draw needs one).
+    uploaded_streams: usize,
     /// The size of the render target drawn to now.
     rt_size: (u32, u32),
     frame: Vec<u8>,
@@ -445,6 +448,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             ibuf,
             samplers,
             enabled: 0,
+            uploaded_streams: 0,
             rt_size: (w, h),
             frame: Vec::new(),
             trash: Vec::new(),
@@ -1591,6 +1595,14 @@ impl Backend {
         }
     }
 
+    /// The draw shades flat (FragCommon::flat).
+    fn flat(ps: PsHalf) -> bool {
+        match ps {
+            PsHalf::Ffp(k) => k.common.flat,
+            PsHalf::Shader(_, k) => k.common.flat,
+        }
+    }
+
     fn program(&mut self, st: &State, vs: VsHalf, ps: PsHalf) -> Option<(VsHalf, PsHalf)> {
         let key = (vs, ps);
         if self.programs.contains_key(&key) {
@@ -1640,6 +1652,11 @@ impl Backend {
                     .ok()?;
                 (t.glsl, t.consts, t.samplers)
             }
+        };
+        let (vs_src, fs_src) = if Self::flat(ps) {
+            (glsl::flat_varyings(&vs_src), glsl::flat_varyings(&fs_src))
+        } else {
+            (vs_src, fs_src)
         };
         log::debug!("d3d9: new program {vs:?} / {ps:?}");
         let program = self.compile(&vs_src, &fs_src, &attribs)?;
@@ -1819,7 +1836,13 @@ impl Backend {
         } else {
             0
         };
-        glsl::FragCommon { alpha_func, fog }
+        // D3DSHADE_FLAT (1); GOURAUD and PHONG (which no hardware implements) interpolate.
+        let flat = r.get(rs::SHADEMODE) == Some(&1) && !super::backend::webgpu();
+        glsl::FragCommon {
+            alpha_func,
+            fog,
+            flat,
+        }
     }
 
     // provenance: wine-port dlls/wined3d/utils.c is_invalid_op (lines 5496-5515) and wined3d_ffp_get_fs_settings (lines 6100-6180) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
@@ -2020,8 +2043,19 @@ impl Backend {
                 Some(&entry) => entry,
                 None => {
                     // The bytes of vertices first..first+count of this stream.
-                    let start = addr + first * stride;
-                    let len = (count * stride.max(1)) as usize;
+                    // In u64: a count or StartVertex of the program's that overflows is past
+                    // the guest memory, like any other range it doesn't hold.
+                    let start =
+                        (addr as u64).saturating_add((first as u64).saturating_mul(stride as u64));
+                    let len = (count as u64).saturating_mul(stride.max(1) as u64);
+                    let (Ok(start), Ok(len)) = (u32::try_from(start), usize::try_from(len)) else {
+                        log::warn!(
+                            "d3d9: draw skipped: stream {} vertex range overflows",
+                            e.stream
+                        );
+                        self.enabled |= want;
+                        return false;
+                    };
                     // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive doesn't check the
                     // vertex range against the buffer (wined3d draws what is there); the UP
                     // draws copy from the program's pointer, which faults past the memory. A
@@ -2059,6 +2093,7 @@ impl Backend {
         }
         self.enabled = want;
         self.count_upload(uploaded_bytes);
+        self.uploaded_streams = uploaded.len();
         want & 1 != 0 || !locations.is_empty()
     }
 
@@ -2445,7 +2480,22 @@ impl Backend {
             6 => (0x0006, d.count + 2),
             _ => return,
         };
-        if self.caching && self.draw_buffers(ctx, st, d, &locations, mode, verts) {
+        // D3DSHADE_FLAT: the vertices go in the order that puts Direct3D's shading vertex last
+        // (glsl::flat_order), from the upload path below.
+        // The order itself is built only after the upload path below has checked the draw's
+        // range against guest memory (the count is the program's).
+        let flat = Self::flat(ps) && glsl::flat_prim(d.prim);
+        // D3DCAPS9.MaxPrimitiveCount: a larger count is refused before it gets here (d3d9's
+        // draw calls, flat_count_refused); other callers' are skipped, since the flat copies
+        // are sized by the count.
+        if flat && d.count > glsl::MAX_PRIMITIVE_COUNT {
+            log::warn!(
+                "d3d9: flat draw of {} primitives skipped (MaxPrimitiveCount)",
+                d.count
+            );
+            return;
+        }
+        if self.caching && !flat && self.draw_buffers(ctx, st, d, &locations, mode, verts) {
             if let Some(s) = self.stats.as_mut() {
                 s.buffer_draws += 1;
             }
@@ -2468,8 +2518,44 @@ impl Backend {
                 ) {
                     return;
                 }
-                if !crate::bot::draws_skipped() {
-                    unsafe { self.gl().draw_arrays(mode, 0, verts as i32) };
+                if flat && self.uploaded_streams == 0 {
+                    // No vertex range was read (an unbound stream, a NULL buffer): nothing
+                    // bounds the program's count, so the flat copies aren't made.
+                    log::warn!("d3d9: flat draw of {verts} vertices skipped: no vertex data");
+                    return;
+                }
+                let order = if flat {
+                    match glsl::flat_order(d.prim, verts as usize) {
+                        Some(o) => Some(o),
+                        None => {
+                            log::warn!("d3d9: flat draw of {verts} vertices skipped: no memory");
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                match order {
+                    _ if crate::bot::draws_skipped() => {}
+                    None => unsafe { self.gl().draw_arrays(mode, 0, verts as i32) },
+                    Some((mode, order)) => {
+                        let mut idx: Vec<u8> = Vec::new();
+                        if idx
+                            .try_reserve_exact(order.len().saturating_mul(4))
+                            .is_err()
+                        {
+                            log::warn!("d3d9: flat draw of {verts} vertices skipped: no memory");
+                            return;
+                        }
+                        idx.extend(order.iter().flat_map(|&i| (i as u32).to_le_bytes()));
+                        self.count_upload(idx.len());
+                        let gl = &self.r.gl;
+                        unsafe {
+                            gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(self.ibuf));
+                            gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &idx, STREAM_DRAW);
+                            gl.draw_elements(mode, order.len() as i32, UNSIGNED_INT, 0);
+                        }
+                    }
                 }
             }
             _ => {
@@ -2521,7 +2607,11 @@ impl Backend {
                 };
                 // Rebase: index i addresses vertex start + i; uploaded from `first`.
                 let rebase = min;
-                let mut idx: Vec<u8> = Vec::with_capacity(ibytes.len());
+                let mut idx: Vec<u8> = Vec::new();
+                if idx.try_reserve_exact(ibytes.len()).is_err() {
+                    log::warn!("d3d9: draw of {verts} indices skipped: no memory");
+                    return;
+                }
                 for c in ibytes.chunks_exact(isz as usize) {
                     let v = if wide {
                         u32::from_le_bytes(c.try_into().unwrap())
@@ -2536,6 +2626,34 @@ impl Backend {
                     }
                 }
                 let _ = gl;
+                let (mode, verts, idx) = match flat {
+                    false => (mode, verts, idx),
+                    true => {
+                        let n = isz as usize;
+                        // The indices read (checked against guest memory above), not the count.
+                        let Some((mode, order)) =
+                            glsl::flat_order(d.prim, idx.len().checked_div(n).unwrap_or(0))
+                        else {
+                            log::warn!("d3d9: flat draw of {verts} indices skipped: no memory");
+                            return;
+                        };
+                        let mut out = Vec::new();
+                        if out
+                            .try_reserve_exact(order.len().saturating_mul(n))
+                            .is_err()
+                        {
+                            log::warn!("d3d9: flat draw of {verts} indices skipped: no memory");
+                            return;
+                        }
+                        for &i in &order {
+                            let at = i.wrapping_mul(n);
+                            if let Some(c) = idx.get(at..at.wrapping_add(n)) {
+                                out.extend_from_slice(c);
+                            }
+                        }
+                        (mode, order.len() as u32, out)
+                    }
+                };
                 if !self.setup_vertices(ctx, st, &elems, &locations, d, first, num) {
                     return;
                 }

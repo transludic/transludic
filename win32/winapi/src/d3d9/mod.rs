@@ -831,12 +831,20 @@ fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
     d
 }
 
+/// A D3DSHADE_FLAT draw of more than D3DCAPS9.MaxPrimitiveCount primitives: refused with
+/// D3DERR_INVALIDCALL (the GL backend's flat copies are sized by the count; a Gouraud draw keeps
+/// Wine's unchecked behaviour, its range checked against guest memory when drawn).
+fn flat_count_refused(count: u32) -> bool {
+    count > glsl::MAX_PRIMITIVE_COUNT && lock().render_states.get(9) == Some(&1)
+}
+
 /// A render state the backends store but don't apply, with its default (reset_states): setting
 /// another value is a faked feature (faked.rs).
 fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
     Some(match state {
         8 => ("D3DRS_FILLMODE", 3),
-        9 => ("D3DRS_SHADEMODE", 2),
+        // Applied by the GL backend (flat varyings), not by WebGPU.
+        9 if backend::webgpu() => ("D3DRS_SHADEMODE", 2),
         128..=135 | 198..=205 => ("D3DRS_WRAPn", 0),
         151 => ("D3DRS_VERTEXBLEND", 0),
         // Applied by the WebGPU backend (clip distances; MRT write masks), not by GL.
@@ -5728,6 +5736,9 @@ pub mod IDirect3DDevice9 {
         PrimitiveCount: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawPrimitive");
+        if flat_count_refused(PrimitiveCount) {
+            return D3DERR_INVALIDCALL;
+        }
         if tracing() {
             log::info!("trace DrawPrimitive {PrimitiveType} {StartVertex} {PrimitiveCount}");
         }
@@ -5764,6 +5775,9 @@ pub mod IDirect3DDevice9 {
         primCount: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawIndexedPrimitive");
+        if flat_count_refused(primCount) {
+            return D3DERR_INVALIDCALL;
+        }
         let mut st = lock();
         st.draws += 1;
         let d = backend::Draw {
@@ -5795,6 +5809,9 @@ pub mod IDirect3DDevice9 {
         stride: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawPrimitiveUP");
+        if flat_count_refused(primitive_count) {
+            return D3DERR_INVALIDCALL;
+        }
         let mut st = lock();
         st.draws += 1;
         let d = backend::Draw {
@@ -5834,6 +5851,9 @@ pub mod IDirect3DDevice9 {
         stride: u32,
     ) -> u32 {
         note("IDirect3DDevice9::DrawIndexedPrimitiveUP");
+        if flat_count_refused(primitive_count) {
+            return D3DERR_INVALIDCALL;
+        }
         let mut st = lock();
         st.draws += 1;
         let d = backend::Draw {
