@@ -127,6 +127,8 @@ mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
+mod tests_mouse_ll;
+#[cfg(test)]
 mod tests_msg_char_ansi;
 #[cfg(test)]
 mod tests_msgbox_modal;
