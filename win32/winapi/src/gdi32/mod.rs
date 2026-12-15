@@ -107,6 +107,8 @@ pub use bounds::*;
 mod clip_region;
 #[cfg(test)]
 mod tests_bounds;
+#[cfg(test)]
+mod tests_set_dibits_to_device;
 pub use clip_region::*;
 mod ddb_bits;
 pub use ddb_bits::*;

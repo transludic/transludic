@@ -280,7 +280,7 @@ pub fn CreateDIBSection(
 /// palette (modulo the entries read), the rest of the 1 << biBitCount entries black. None (the
 /// DIB isn't made) for a DC without a palette or a palette without entries. Wine:
 /// dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo (the count), fill_color_table_from_pal_colors.
-fn pal_colors_table(
+pub(super) fn pal_colors_table(
     ctx: &mut Context,
     hdc: HDC,
     pbmi: u32,

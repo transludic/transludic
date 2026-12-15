@@ -369,6 +369,16 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) ->
     gdi32::new_bitmap(ctx, cx.unsigned_abs(), cy.unsigned_abs())
 }
 
+// provenance: wine-port dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal (NULL bits: 0; a BITMAPINFO
+/// bitmapinfo_from_user_bitmapinfo refuses, compression allowed: 0, ERROR_INVALID_PARAMETER; an
+/// unknown DC: 0) and nulldrv_SetDIBitsToDevice: `cLines` scan lines from `StartScan` (a
+/// bottom-up image's cut to its height) are an image `cLines` high; the source rectangle (x,
+/// y, w, h) in top-down terms is (xSrc, StartScan + cLines - (ySrc + h)), a bottom-up image's
+/// lines above it dropped; it is cut to the image (empty: 0 lines) and copied unstretched to the
+/// device point of (xDest, yDest), cut to the bitmap and clipped to the DC's region
+/// (dibdrv_PutImage). The answer is the lines (after the cuts). DIB_PAL_COLORS takes the DC
+/// palette's colours (none: 0). The unsigned arithmetic is C's (wrapping).
 #[win32_derive::dllexport]
 pub fn SetDIBitsToDevice(
     ctx: &mut Context,
@@ -385,118 +395,141 @@ pub fn SetDIBitsToDevice(
     lpbmi: Ptr<u8>, /* BITMAPINFO */
     ColorUse: u32,  /* DIB_USAGE */
 ) -> u32 {
-    // Wine: dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal: NULL bits or info, or an unknown
-    // DC, is 0; else the scan lines set.
-    if lpvBits.addr == 0 || lpbmi.addr == 0 {
+    const DIB_PAL_COLORS: u32 = 1;
+    const BI_RLE8: u32 = 1;
+    const BI_RLE4: u32 = 2;
+    if lpvBits.addr == 0 {
         return 0;
     }
-    let header_size = ctx.memory.read::<u32>(lpbmi.addr);
-    if header_size != 12 && header_size < 40 {
-        return 0;
-    }
-    // A BITMAPINFO Wine refuses, or one past the end of memory: 0 lines.
-    let Some((bmp_src, _)) = ctx
-        .memory
-        .bytes
-        .get(lpbmi.addr as usize..)
-        .and_then(Bitmap::parse)
-    else {
+    let header = super::extra::dib_header(&ctx.memory, lpbmi.addr).filter(|h| {
+        ColorUse <= DIB_PAL_INDICES
+            && h.valid_format(true)
+            && (ColorUse != DIB_PAL_INDICES || (h.bit_count == 1 && h.compression == BI_RGB))
+    });
+    let Some(header) = header else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
     let state = gdi32::lock();
-    let Some(dc_dst) = state.dcs.get(hdc) else {
+    let Some(dc) = state.dcs.get(hdc) else {
         return 0;
     };
-    let bmp_dst = dc_dst.bitmap.1.clone();
+    let bmp_dst = dc.bitmap.1.clone();
+    let mode = dc.stretch_mode;
+    let dst_pt = dc.mapping.lp_to_dp(crate::POINT {
+        x: xDest as i32,
+        y: yDest as i32,
+    });
     drop(state);
-    if super::draw_clip::DrawClip::of(hdc).is_set() {
-        crate::faked::faked!(
-            "gdi32",
-            "SetDIBitsToDevice on a DC with a clip region: drawn unclipped (Wine clips to it)"
-        );
-    }
-    // What is drawn: all of a DIB_RGB_COLORS image from scan 0, rows inside both bitmaps,
-    // into a 32-bit top-down bitmap. Anything else draws nothing (faked): Wine does it all.
-    let inside = |x: u32, y: u32, w: u32, h: u32, bw: u32, bh: u32| {
-        x.checked_add(w).is_some_and(|e| e <= bw) && y.checked_add(h).is_some_and(|e| e <= bh)
-    };
-    if StartScan != 0
-        || ColorUse != 0
-        || cLines != h
-        || !bmp_dst.is_simple()
-        || !inside(xDest, yDest, w, h, bmp_dst.width, bmp_dst.height)
-        || !inside(xSrc, ySrc, w, h, bmp_src.width, bmp_src.height)
-    {
-        crate::faked::faked!(
-            "gdi32",
-            "SetDIBitsToDevice other than a whole DIB_RGB_COLORS image into a 32-bit top-down bitmap: nothing drawn"
-        );
-        return cLines;
-    }
-    if bmp_dst.pixels == 0 {
-        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
-        crate::faked::faked!(
-            "gdi32",
-            "SetDIBitsToDevice into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
-        );
-        return cLines;
-    }
-    let src_len = (bmp_src.height as usize).saturating_mul(bmp_src.stride() as usize);
-    let Some(pixels_src) =
-        crate::guest::bytes(&ctx.memory, lpvBits.addr, src_len).map(<[u8]>::to_vec)
-    else {
+    let mut lines = cLines;
+    if lines == 0 {
         return 0;
+    }
+    let pal_table = if ColorUse == DIB_PAL_COLORS {
+        let Some(t) = super::extra::pal_colors_table(ctx, hdc, lpbmi.addr, &header) else {
+            return 0;
+        };
+        Some(t)
+    } else {
+        None
     };
-    let Some(pixels_dst) = ctx.memory.bytes.get_mut(bmp_dst.pixels_range()) else {
+    if header.compression == BI_RLE4 || header.compression == BI_RLE8 {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image: nothing drawn (its height returned)"
+        );
+        return header.height.unsigned_abs();
+    }
+    let top_down = header.height < 0;
+    let height = header.height.unsigned_abs();
+    if StartScan >= height {
         return 0;
-    };
-    let stride = bmp_dst.stride() as usize;
-    for y in 0..h {
-        let at = (yDest.saturating_add(y) as usize)
-            .saturating_mul(stride)
-            .saturating_add((xDest as usize).saturating_mul(4));
-        let Some(dst) = pixels_dst
-            .get_mut(at..)
-            .and_then(|d| d.get_mut(..(w as usize).saturating_mul(4)))
-        else {
-            break;
-        };
-        let row = ySrc.saturating_add(y);
-        let row = if bmp_src.is_bottom_up {
-            bmp_src.height.saturating_sub(row).saturating_sub(1)
-        } else {
-            row
-        };
-        bmp_src.read_pixels(&pixels_src, row, xSrc, xSrc.saturating_add(w), dst);
-        if bmp_dst.bgrx {
-            // A DIB section's pixels are B, G, R, X (issue 1001: read_pixels' R, G, B, A went in
-            // as they were, red and blue swapped). A 32-bit BI_RGB source's X byte is copied as
-            // it is, as StretchBlt does; otherwise it is 0 (Wine's rgb_to_pixel).
-            // (read_pixels makes A 0xff: the source's own byte 3 is read here.)
-            let raw32 = bmp_src.bit_count == 32 && bmp_src.bgrx && bmp_src.palette.is_empty();
-            let src_row = (row as usize)
-                .saturating_mul(bmp_src.stride() as usize)
-                .saturating_add((xSrc as usize).saturating_mul(4));
-            for (i, px) in dst.chunks_exact_mut(4).enumerate() {
-                if let [r, _, b, a] = px {
-                    std::mem::swap(r, b);
-                    *a = if raw32 {
-                        pixels_src
-                            .get(
-                                src_row
-                                    .saturating_add(i.saturating_mul(4))
-                                    .saturating_add(3),
-                            )
-                            .copied()
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                }
+    }
+    if !top_down && lines > height.wrapping_sub(StartScan) {
+        lines = height.wrapping_sub(StartScan);
+    }
+    // The source rectangle, top-down with StartScan as its origin.
+    let (sx, sw, sh) = (xSrc as i32, w as i32, h as i32);
+    let mut sy = StartScan
+        .wrapping_add(lines)
+        .wrapping_sub(ySrc.wrapping_add(h)) as i32;
+    if sy > 0 {
+        if !top_down {
+            // The lines above the rectangle aren't needed.
+            if sy as u32 >= lines {
+                return 0;
             }
+            lines = lines.wrapping_sub(sy as u32);
+            sy = 0;
+        } else if sy as u32 >= lines {
+            return lines;
         }
     }
-    cLines
+    let image_h = if top_down { lines.min(height) } else { lines };
+    // src.visrect: the rectangle cut to the image.
+    let left = sx.max(0);
+    let top = sy.max(0);
+    let right = sx.wrapping_add(sw).min(header.width);
+    let bottom = sy
+        .wrapping_add(sh)
+        .min(i32::try_from(image_h).unwrap_or(i32::MAX));
+    if left >= right || top >= bottom {
+        return 0;
+    }
+    let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
+        DstFormat::Rgb32
+    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
+        DstFormat::Mono1
+    } else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice into other than a 32-bit or a 1-bit DIB bitmap: nothing drawn (the lines returned)"
+        );
+        return lines;
+    };
+    let parsed = usize::try_from(lpbmi.addr)
+        .ok()
+        .and_then(|at| ctx.memory.bytes.get(at..))
+        .and_then(Bitmap::parse);
+    let Some((mut bmp_src, _)) = parsed else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of a BITMAPINFO Bitmap::parse doesn't read: nothing drawn (the lines returned)"
+        );
+        return lines;
+    };
+    bmp_src.pixels = lpvBits.addr;
+    bmp_src.height = image_h;
+    if let Some(t) = pal_table {
+        bmp_src.palette = t;
+    }
+    // The device rectangle the cut source lands on (Wine offsets the visible rectangles by the
+    // destination point minus the source one).
+    let (ox, oy) = (dst_pt.x.wrapping_sub(sx), dst_pt.y.wrapping_sub(sy));
+    let dst = (
+        left.wrapping_add(ox),
+        top.wrapping_add(oy),
+        right.wrapping_sub(left),
+        bottom.wrapping_sub(top),
+    );
+    let src = (
+        left,
+        top,
+        right.wrapping_sub(left),
+        bottom.wrapping_sub(top),
+    );
+    let Some(plan) = super::stretch_wine::plan_put(
+        dst,
+        src,
+        (bmp_dst.width, bmp_dst.height),
+        (bmp_src.width, bmp_src.height),
+        mode,
+    ) else {
+        return lines;
+    };
+    let clip = super::draw_clip::DrawClip::of(hdc);
+    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into);
+    lines
 }
 
 /// StretchDIBits' colour uses (wingdi.h) and the rop flag Wine strips.
