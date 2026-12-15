@@ -85,11 +85,14 @@ fn drag_query_file_as_wine() {
                 "a."
             );
             assert_eq!(DragQueryFileW(ctx, h, u32::MAX, 0, 0), 3);
-            // DragFinish frees the block: the heap hands the same block out again.
+            // DragFinish frees the block: the heap hands the same block out again (a moveable
+            // HDROP's data block, not its handle).
+            let block = crate::kernel32::GlobalLock(ctx, h);
+            crate::kernel32::GlobalUnlock(ctx, h);
             DragFinish(ctx, h);
             let size = 20 + NAMES.len() as u32 * if wide { 2 } else { 1 };
             let again = crate::kernel32::GlobalAlloc(ctx, crate::kernel32::GMEM::empty(), size);
-            assert_eq!(again, h, "DragFinish freed the HDROP");
+            assert_eq!(again, block, "DragFinish freed the HDROP");
             crate::kernel32::GlobalFree(ctx, crate::Ptr::new(again));
         }
         // "DragQueryFileA NULL: 0".

@@ -282,7 +282,9 @@ fn lockbytes_on_hglobal() {
         assert_eq!(ole32::GetHGlobalFromILockBytes(&mut ctx, lb, OUT + 4), 0);
         let h = ctx.memory.read::<u32>(OUT + 4);
         assert_eq!(crate::kernel32::GlobalSize(&mut ctx, h), 6);
-        assert_eq!(crate::guest::bytes(&ctx.memory, h + 4, 2).unwrap(), b"01");
+        let p = crate::kernel32::GlobalLock(&mut ctx, h);
+        assert_eq!(crate::guest::bytes(&ctx.memory, p + 4, 2).unwrap(), b"01");
+        crate::kernel32::GlobalUnlock(&mut ctx, h);
         assert_eq!(
             ole32::GetHGlobalFromILockBytes(&mut ctx, lb, 0),
             E_INVALIDARG
