@@ -391,8 +391,9 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
             let hi = (lo as u64 + u64::from(raw_size).min(map_size)).min(f.len() as u64) as usize;
             let at = va as usize;
             let n = hi.saturating_sub(lo).min(image.len().saturating_sub(at));
+            let inside = at < image.len();
             match (image.get_mut(at..at + n), f.get(lo..lo + n)) {
-                (Some(dst), Some(src)) if at < image.len() => dst.copy_from_slice(src),
+                (Some(dst), Some(src)) if inside => dst.copy_from_slice(src),
                 // Wine (map_image_into_view) fails the load of a section past SizeOfImage.
                 _ => eprintln!(
                     "pe-interp: {name}: section {sname} at {va:#x} is outside the image ({size:#x} bytes): its data isn't loaded"
