@@ -1,7 +1,8 @@
-//! Toolhelp snapshots: CreateToolhelp32Snapshot with TH32CS_SNAPPROCESS / TH32CS_SNAPTHREAD,
-//! walked by Process32First/Next and Thread32First/Next. The snapshot holds this process and
-//! its threads only: other processes (a parent, children, the rest of the host) aren't seen
-//! from here, reported through faked!.
+//! Toolhelp snapshots: CreateToolhelp32Snapshot with TH32CS_SNAPPROCESS / TH32CS_SNAPTHREAD /
+//! TH32CS_SNAPMODULE, walked by Process32First/Next, Thread32First/Next and Module32First/Next
+//! (A and W). The snapshot holds this process, its threads and its modules only: other
+//! processes (a parent, children, the rest of the host) aren't seen from here, reported
+//! through faked!.
 // provenance-default: wine-informed (dlls/kernel32/toolhelp.c; the structures are winnt.h/tlhelp32.h ABI)
 
 use runtime::Context;
@@ -22,6 +23,10 @@ const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 /// CHAR szExeFile[MAX_PATH]) and sizeof(THREADENTRY32) (seven DWORD/LONG fields), 32-bit.
 const PROCESSENTRY32_SIZE: u32 = 9 * 4 + 260;
 const THREADENTRY32_SIZE: u32 = 7 * 4;
+/// sizeof(MODULEENTRY32) and sizeof(MODULEENTRY32W) (tlhelp32.h: eight DWORD/pointer fields,
+/// then szModule[MAX_MODULE_NAME32 + 1 = 256] and szExePath[MAX_PATH], CHAR or WCHAR), 32-bit.
+const MODULEENTRY32_SIZE: u32 = 8 * 4 + 256 + 260;
+const MODULEENTRY32W_SIZE: u32 = 8 * 4 + 2 * (256 + 260);
 /// NORMAL_PRIORITY_CLASS's base priority, a normal thread's too.
 const NORMAL_BASE_PRIORITY: u32 = 8;
 
@@ -37,8 +42,12 @@ pub struct Snapshot {
     processes: Vec<ProcessEntry>,
     /// (thread id, owner process id)
     threads: Vec<(u32, u32)>,
+    /// (base, size, path) of each module, and the process they belong to.
+    modules: Vec<(u32, u32, String)>,
+    module_pid: u32,
     process_pos: usize,
     thread_pos: usize,
+    module_pos: usize,
 }
 
 /// This process's live threads: the first (1) and those create_thread made that haven't ended.
@@ -66,8 +75,7 @@ fn read_size(mem: &runtime::Memory, addr: u32) -> Option<u32> {
 // Wine: dlls/kernel32/toolhelp.c CreateToolhelp32Snapshot (fill_process: cntUsage, heap and
 // module ids 0, pcPriClassBase the process's base priority, dwFlags 0; fill_thread)
 #[win32_derive::dllexport]
-pub fn CreateToolhelp32Snapshot(_ctx: &mut Context, dwFlags: u32, th32ProcessID: u32) -> u32 {
-    let _ = th32ProcessID;
+pub fn CreateToolhelp32Snapshot(ctx: &mut Context, dwFlags: u32, th32ProcessID: u32) -> u32 {
     if dwFlags & (TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD | TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32)
         == 0
     {
@@ -78,10 +86,10 @@ pub fn CreateToolhelp32Snapshot(_ctx: &mut Context, dwFlags: u32, th32ProcessID:
         kernel32::set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
         return INVALID_HANDLE_VALUE;
     }
-    if dwFlags & (TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32 | TH32CS_SNAPHEAPLIST) != 0 {
+    if dwFlags & TH32CS_SNAPHEAPLIST != 0 {
         crate::faked::faked!(
             "kernel32",
-            "CreateToolhelp32Snapshot: modules and heaps aren't listed (Module32First/Heap32ListFirst aren't implemented)"
+            "CreateToolhelp32Snapshot: heaps aren't listed (Heap32ListFirst isn't implemented)"
         );
     }
     let me = super::extra::current_process_id();
@@ -89,9 +97,28 @@ pub fn CreateToolhelp32Snapshot(_ctx: &mut Context, dwFlags: u32, th32ProcessID:
     let mut snap = Snapshot {
         processes: vec![],
         threads: vec![],
+        modules: vec![],
+        module_pid: if th32ProcessID == 0 {
+            me
+        } else {
+            th32ProcessID
+        },
         process_pos: 0,
         thread_pos: 0,
+        module_pos: 0,
     };
+    // Modules only with TH32CS_SNAPMODULE (TH32CS_SNAPMODULE32 alone lists none: Wine
+    // fetch_module, toolhelp.c test_module32_only); those of th32ProcessID, 0 being this process.
+    if dwFlags & TH32CS_SNAPMODULE != 0 {
+        if snap.module_pid == me {
+            snap.modules = super::dll::module_list(ctx);
+        } else {
+            crate::faked::faked!(
+                "kernel32",
+                "CreateToolhelp32Snapshot: another process's modules aren't seen (an empty module list)"
+            );
+        }
+    }
     if dwFlags & (TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD) != 0 {
         crate::faked::faked!(
             kind: "differs",
@@ -248,4 +275,113 @@ pub fn Thread32First(ctx: &mut Context, hSnapshot: u32, lpte: u32) -> bool {
 #[win32_derive::dllexport]
 pub fn Thread32Next(ctx: &mut Context, hSnapshot: u32, lpte: u32) -> bool {
     thread_next(ctx, hSnapshot, lpte, false)
+}
+
+/// The bytes of `text` in `units` units of `T`, truncated to leave a NUL, then NUL-padded (an
+/// ANSI unit for a non-ASCII char is '?', as process_next's).
+fn fixed_text(text: &str, units: usize, wide: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(units.saturating_mul(if wide { 2 } else { 1 }));
+    if wide {
+        for u in text.encode_utf16().take(units.saturating_sub(1)) {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.resize(units.saturating_mul(2), 0);
+    } else {
+        for c in text.chars().take(units.saturating_sub(1)) {
+            out.push(if c.is_ascii() { c as u8 } else { b'?' });
+        }
+        out.resize(units, 0);
+    }
+    out
+}
+
+/// Module32First/Next (A and W): the next MODULEENTRY32(W), or FALSE with ERROR_NO_MORE_FILES.
+/// The W entry is copied whole (dwSize = sizeof(MODULEENTRY32W)); the A one from th32ModuleID
+/// on, keeping the caller's dwSize. th32ModuleID 1 and the usage counts 0xFFFF are Wine's.
+// Wine: dlls/kernel32/toolhelp.c module_nextW / module_nextA (dwSize checked first:
+// ERROR_INSUFFICIENT_BUFFER; a handle that isn't a snapshot fails in MapViewOfFile:
+// ERROR_INVALID_HANDLE), fill_module
+fn module_next(ctx: &mut Context, h: u32, lpme: u32, first: bool, wide: bool) -> bool {
+    let api = if wide {
+        "Module32FirstW/NextW"
+    } else {
+        "Module32First/Next"
+    };
+    let Some(size) = read_size(&ctx.memory, lpme) else {
+        crate::guest::bad_pointer(api, lpme);
+        return false;
+    };
+    let want = if wide {
+        MODULEENTRY32W_SIZE
+    } else {
+        MODULEENTRY32_SIZE
+    };
+    if size < want {
+        kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    let entry = with_snapshot(h, |s| {
+        if first {
+            s.module_pos = 0;
+        }
+        let e = s
+            .modules
+            .get(s.module_pos)
+            .cloned()
+            .map(|m| (m, s.module_pid));
+        if e.is_some() {
+            s.module_pos = s.module_pos.saturating_add(1);
+        }
+        e
+    });
+    let Some(entry) = entry else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    let Some(((base, image_size, path), pid)) = entry else {
+        kernel32::set_last_error(ERROR_NO_MORE_FILES);
+        return false;
+    };
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    let mut out = Vec::with_capacity(want as usize);
+    // dwSize (W only), th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage, modBaseAddr,
+    // modBaseSize, hModule
+    if wide {
+        out.extend_from_slice(&MODULEENTRY32W_SIZE.to_le_bytes());
+    }
+    for v in [1, pid, 0xFFFF, 0xFFFF, base, image_size, base] {
+        out.extend_from_slice(&u32::to_le_bytes(v));
+    }
+    out.extend(fixed_text(name, 256, wide));
+    out.extend(fixed_text(&path, 260, wide));
+    let at = if wide { lpme } else { lpme.wrapping_add(4) };
+    if !crate::guest::write_bytes(&mut ctx.memory, at, &out) {
+        crate::guest::bad_pointer(api, lpme);
+        return false;
+    }
+    true
+}
+
+// Wine: dlls/kernel32/toolhelp.c Module32First
+#[win32_derive::dllexport]
+pub fn Module32First(ctx: &mut Context, hSnapshot: u32, lpme: u32) -> bool {
+    module_next(ctx, hSnapshot, lpme, true, false)
+}
+
+// Wine: dlls/kernel32/toolhelp.c Module32Next
+#[win32_derive::dllexport]
+pub fn Module32Next(ctx: &mut Context, hSnapshot: u32, lpme: u32) -> bool {
+    module_next(ctx, hSnapshot, lpme, false, false)
+}
+
+// Wine: dlls/kernel32/toolhelp.c Module32FirstW
+#[win32_derive::dllexport]
+pub fn Module32FirstW(ctx: &mut Context, hSnapshot: u32, lpme: u32) -> bool {
+    module_next(ctx, hSnapshot, lpme, true, true)
+}
+
+// Wine: dlls/kernel32/toolhelp.c Module32NextW
+#[win32_derive::dllexport]
+pub fn Module32NextW(ctx: &mut Context, hSnapshot: u32, lpme: u32) -> bool {
+    module_next(ctx, hSnapshot, lpme, false, true)
 }

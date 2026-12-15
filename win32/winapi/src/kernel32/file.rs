@@ -1660,6 +1660,17 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     file.flush().is_ok()
 }
 
+/// Handles that are open without an object in the handle table: the pseudo-handles -1 to -6
+/// (the current process and thread among them; NtClose succeeds for them), the standard handles
+/// (STDIN/STDOUT/STDERR_HFILE) and advapi32's process token (OpenProcessToken; Halo closes it).
+/// CloseHandle closes them without effect; GetHandleInformation and NtQueryObject find them open.
+// Wine: server/handle.c get_handle_obj / close_handle (pseudo-handles), dlls/kernelbase/console.c
+pub(crate) fn always_open(raw: u32) -> bool {
+    raw >= !5
+        || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
+        || raw == crate::advapi32::TOKEN_HANDLE
+}
+
 // provenance: wine-informed dlls/kernelbase/process.c CloseHandle
 // Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
 #[win32_derive::dllexport]
@@ -1677,11 +1688,7 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         }
     }
     let raw = hObject.to_raw();
-    // advapi32's process token (OpenProcessToken) lives outside the objects too (Halo closes it).
-    if raw >= !5
-        || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
-        || raw == crate::advapi32::TOKEN_HANDLE
-    {
+    if always_open(raw) {
         return true;
     }
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes

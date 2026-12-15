@@ -44,6 +44,10 @@ struct Debuggee {
     /// The hProcess / hThread CREATE_PROCESS_DEBUG_INFO gave the debugger: the system's, closed
     /// when the debugger continues EXIT_PROCESS_DEBUG_EVENT (as on Windows).
     handles: Option<(u32, u32)>,
+    /// A process handle of this module's own, which WaitForDebugEvent waits on: the guest
+    /// never sees it, so its CloseHandle of hProcess (or a reuse of that handle value) doesn't
+    /// touch the wait. Closed with the debuggee.
+    wait: u32,
 }
 
 static DEBUGGEES: std::sync::Mutex<Vec<Debuggee>> = std::sync::Mutex::new(Vec::new());
@@ -73,7 +77,9 @@ pub(crate) fn attach(
         "debugging a child (DEBUG_PROCESS): only CREATE_PROCESS and EXIT_PROCESS debug events (no thread, DLL, exception or OutputDebugString events; hFile NULL), to any thread"
     );
     HAS_DEBUG_OBJECT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let wait = new_handle(&state, false);
     debuggees().push(Debuggee {
+        wait,
         state,
         pid,
         tid,
@@ -126,12 +132,14 @@ fn next_event() -> Option<(u32, u32, u32, Vec<u32>)> {
     None
 }
 
-/// A process handle of a debuggee still running (for the wait), if any.
-fn running_handle() -> Option<u32> {
+/// The internal process handles of the debuggees still running (for the wait): all of them,
+/// so any one's exit ends it.
+fn running_handles() -> Vec<crate::HANDLE> {
     debuggees()
         .iter()
-        .find(|d| d.stage == Stage::Running)
-        .and_then(|d| d.handles.map(|h| h.0))
+        .filter(|d| d.stage == Stage::Running)
+        .map(|d| crate::HANDLE::from_raw(d.wait))
+        .collect()
 }
 
 /// WaitForDebugEvent: the next debug event of a child this process debugs, waiting up to
@@ -161,7 +169,8 @@ pub fn WaitForDebugEvent(ctx: &mut Context, lpDebugEvent: u32, dwMilliseconds: u
             let spent = host::host().time().wrapping_sub(start);
             dwMilliseconds.saturating_sub(spent)
         };
-        let Some(h) = running_handle() else {
+        let running = running_handles();
+        if running.is_empty() {
             if !has_debug_object() {
                 kernel32::set_last_error(ERROR_INVALID_HANDLE);
                 return false;
@@ -178,9 +187,11 @@ pub fn WaitForDebugEvent(ctx: &mut Context, lpDebugEvent: u32, dwMilliseconds: u
             }
             kernel32::set_last_error(ERROR_SEM_TIMEOUT);
             return false;
-        };
-        match kernel32::wait_handles(ctx, &[crate::HANDLE::from_raw(h)], false, left) {
-            WAIT_OBJECT_0 => {}
+        }
+        // (MAXIMUM_WAIT_OBJECTS is 64: more debuggees than that wait on the first 64.)
+        let running = running.get(..running.len().min(64)).unwrap_or_default();
+        match kernel32::wait_handles(ctx, running, false, left) {
+            n if n.wrapping_sub(WAIT_OBJECT_0) < 64 => {}
             WAIT_TIMEOUT => {
                 kernel32::set_last_error(ERROR_SEM_TIMEOUT);
                 return false;
@@ -232,6 +243,28 @@ pub fn ContinueDebugEvent(
             kernel32::close(crate::HANDLE::from_raw(hp));
             kernel32::close(crate::HANDLE::from_raw(ht));
         }
+        kernel32::close(crate::HANDLE::from_raw(d.wait));
     }
     true
+}
+
+/// DebugActiveProcess: FALSE. This process itself is ERROR_ACCESS_DENIED, as Windows (Wine's
+/// loader.c 3490-3492). Attaching a debugger to another running process isn't supported (its
+/// debug events can't be seen from here): ERROR_NOT_SUPPORTED, logged (Windows attaches to a
+/// process it can open; ERROR_NOT_SUPPORTED is its answer for a 64-bit debugger and a 32-bit
+/// target, loader.c 4384).
+// Wine: dlls/kernelbase/debug.c DebugActiveProcess (DbgUiConnectToDbg, OpenProcess,
+// DbgUiDebugActiveProcess)
+#[win32_derive::dllexport]
+pub fn DebugActiveProcess(_ctx: &mut Context, dwProcessId: u32) -> bool {
+    if dwProcessId == super::extra::current_process_id() {
+        kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "DebugActiveProcess: attaching a debugger to a running process isn't supported (FALSE, ERROR_NOT_SUPPORTED)"
+    );
+    kernel32::set_last_error(50); // ERROR_NOT_SUPPORTED
+    false
 }

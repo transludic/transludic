@@ -173,3 +173,90 @@ fn errors_without_a_debuggee() {
         },
     );
 }
+
+/// The wait covers every running debuggee, through references of its own: a second child's exit
+/// is reported while the first still runs, and closing the hProcess the debugger was given
+/// doesn't end the wait early (before, it waited on the first debuggee's hProcess alone: the
+/// second exit went unseen until the timeout, and once that handle was closed every wait failed
+/// at once). Windows waits on the debug object, which reports any debuggee's events.
+#[test]
+fn wait_covers_all_debuggees_whatever_handles_are_closed() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::wait_covers_all_debuggees_whatever_handles_are_closed"
+        ),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32dbg-two");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            // The first child runs on; the second exits (5) a moment after it starts.
+            let marker = dir.join("first-started");
+            let script = format!(
+                "if [ -e '{m}' ]; then sleep 0.3; exit 5; else touch '{m}'; sleep 30; fi",
+                m = marker.display()
+            );
+            set_spawner(sh(Box::leak(script.into_boxed_str())));
+            let (hp1, _ht1, pid1, tid1) = start(&mut ctx);
+            while !marker.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let (_hp2, _ht2, pid2, tid2) = start(&mut ctx);
+            let mut debugger_hp = vec![];
+            for _ in 0..2 {
+                assert!(WaitForDebugEvent(&mut ctx, EV, 0));
+                assert_eq!(ev(&ctx, 0), CREATE_PROCESS_DEBUG_EVENT);
+                let (pid, tid) = (ev(&ctx, 1), ev(&ctx, 2));
+                debugger_hp.push((pid, ev(&ctx, 4)));
+                assert!(ContinueDebugEvent(&mut ctx, pid, tid, DBG_CONTINUE));
+            }
+            let t0 = std::time::Instant::now();
+            assert!(WaitForDebugEvent(&mut ctx, EV, 10_000));
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+            assert_eq!(
+                (ev(&ctx, 0), ev(&ctx, 1), ev(&ctx, 3)),
+                (EXIT_PROCESS_DEBUG_EVENT, pid2, 5)
+            );
+            assert!(ContinueDebugEvent(&mut ctx, pid2, tid2, DBG_CONTINUE));
+
+            // The debugger closes the first child's hProcess: a wait still runs its course.
+            let (_, dhp1) = debugger_hp
+                .iter()
+                .copied()
+                .find(|&(p, _)| p == pid1)
+                .unwrap();
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dhp1)));
+            set_last_error(0xdead_beef);
+            assert!(!WaitForDebugEvent(&mut ctx, EV, 50));
+            assert_eq!(GetLastError(&mut ctx), 121);
+            assert!(TerminateProcess(&mut ctx, hp1, 9));
+            assert!(WaitForDebugEvent(&mut ctx, EV, 10_000));
+            assert_eq!(
+                (ev(&ctx, 0), ev(&ctx, 1), ev(&ctx, 3)),
+                (EXIT_PROCESS_DEBUG_EVENT, pid1, 9)
+            );
+            assert!(ContinueDebugEvent(&mut ctx, pid1, tid1, DBG_CONTINUE));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// DebugActiveProcess of this process: FALSE, ERROR_ACCESS_DENIED (Wine's loader.c
+/// 3490-3492); another process: FALSE (attaching isn't supported here), ERROR_NOT_SUPPORTED.
+#[test]
+fn debug_active_process_fails() {
+    in_own_process(
+        concat!(module_path!(), "::debug_active_process_fails"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let me = GetCurrentProcessId(&mut ctx);
+            set_last_error(0xdead_beef);
+            assert!(!DebugActiveProcess(&mut ctx, me));
+            assert_eq!(GetLastError(&mut ctx), 5);
+            assert!(!DebugActiveProcess(&mut ctx, me.wrapping_add(0x40)));
+            assert_eq!(GetLastError(&mut ctx), 50);
+        },
+    );
+}

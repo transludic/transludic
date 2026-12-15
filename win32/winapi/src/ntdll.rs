@@ -31,10 +31,17 @@ pub fn NtQueueApcThread(
 }
 
 /// Whether `handle` names an open object for NtQueryObject's handle classes (and kernel32's
-/// GetHandleInformation, built on it as Wine's): the calling thread's own handle or one in the
-/// handle table.
+/// GetHandleInformation, built on it as Wine's): the calling thread's own handle, one in the
+/// handle table, or one that is open without an object (kernel32::always_open: the
+/// pseudo-handles -1 to -6, the standard handles, the process token), as CloseHandle treats them.
+// Wine: server/handle.c 537-541 (set_handle_flags: magic handles report flags 0), dlls/kernelbase/console.c (std handles)
 pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
-    handle.to_raw() == ctx.thread_handle || crate::kernel32::lock().objects.get(handle).is_some()
+    let raw = handle.to_raw();
+    if crate::kernel32::always_open(raw) {
+        log::info!("handle {raw:#x}: a pseudo, standard or token handle, open without an object");
+        return true;
+    }
+    raw == ctx.thread_handle || crate::kernel32::lock().objects.get(handle).is_some()
 }
 
 /// NtQueryObject. ObjectHandleFlagInformation (4) as Wine's: handles here are never inheritable
