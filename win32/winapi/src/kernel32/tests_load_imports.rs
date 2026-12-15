@@ -264,3 +264,128 @@ fn exe_image_loads_without_resolving() {
         },
     );
 }
+
+/// Each of `images` loaded (CreateEventA registered) in turn as 1\winetestdll.dll, the file
+/// rewritten between loads: (the module or 0, last error) of each.
+fn load_crafted(name: &str, images: Vec<Vec<u8>>) -> Vec<(u32, u32)> {
+    let mut images = images.into_iter();
+    let (mut ctx, dir) = setup(name, images.next().expect("an image"));
+    thread_and_loader(&mut ctx, 0x3000, 0x3800);
+    register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
+    put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+    let mut results = Vec::new();
+    loop {
+        set_last_error(0xdead_beef);
+        let m = LoadLibraryW(&mut ctx, Ptr::new(0x1100));
+        results.push((m, last_error()));
+        let Some(image) = images.next() else { break };
+        let file = dir.join("1").join("winetestdll.dll");
+        host::fs::remove_file(&file).expect("delete");
+        std::fs::write(&file, image).expect("rewrite");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    results
+}
+
+/// Review of k32sfp-fixes d01925d5: an import table pointing outside the image (an IAT slot,
+/// FirstThunk, or a hint/name entry) is never written or read there: ERROR_BAD_EXE_FORMAT.
+#[test]
+fn import_addresses_outside_the_image_are_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::import_addresses_outside_the_image_are_refused"
+        ),
+        || {
+            let raw = 0x1000usize;
+            let mut iat = import_image();
+            set32(&mut iat, raw + (DESCR + 16) as usize, 0x8000); // FirstThunk past the image
+            let mut name = import_image();
+            set32(&mut name, raw + ORIGINAL_THUNKS as usize, 0x8000); // hint/name past it
+            assert_eq!(
+                load_crafted("winapi-k32loadimportout", vec![iat, name]),
+                [(0, 193), (0, 193)]
+            );
+        },
+    );
+}
+
+/// Review of k32sfp-fixes d01925d5: TLS addresses outside the image (AddressOfIndex, or a
+/// callback list, here left unrelocated while the image moved) are refused
+/// (ERROR_BAD_EXE_FORMAT), never written to or called through.
+#[test]
+fn tls_addresses_outside_the_image_are_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::tls_addresses_outside_the_image_are_refused"
+        ),
+        || {
+            let raw = 0x1000usize;
+            let mut index = import_image();
+            set32(&mut index, raw + (TLS + 8) as usize, 0x3f_0000); // AddressOfIndex
+            let mut callbacks = import_image();
+            // AddressOfCallBacks at the ImageBase the image doesn't get (no relocation for it).
+            let va = IMAGE_BASE + DATA + TLS_DATA;
+            set32(&mut callbacks, raw + (TLS + 12) as usize, va);
+            assert_eq!(
+                load_crafted("winapi-k32loadtlsout", vec![index, callbacks]),
+                [(0, 193), (0, 193)]
+            );
+        },
+    );
+}
+
+/// The descriptor walk ends at a descriptor with no FirstThunk, even with a Name (Wine:
+/// dlls/ntdll/loader.c fixup_imports): nothing is bound through it (here it would write its
+/// thunk over the image's headers, RVA 0).
+#[test]
+fn import_walk_ends_without_first_thunk() {
+    in_own_process(
+        concat!(module_path!(), "::import_walk_ends_without_first_thunk"),
+        || {
+            let raw = 0x1000usize;
+            let mut image = import_image();
+            // A first descriptor with Name and OriginalFirstThunk but FirstThunk 0.
+            set32(&mut image, raw + (DESCR + 16) as usize, 0);
+            let (mut ctx, dir) = setup("winapi-k32loadnofirst", image);
+            thread_and_loader(&mut ctx, 0x3000, 0x3800);
+            register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            let m = LoadLibraryW(&mut ctx, Ptr::new(0x1100));
+            assert_ne!(m, 0, "failed to load err {}", last_error());
+            assert_eq!(ctx.memory.read::<u16>(m), 0x5a4d, "headers overwritten");
+            assert_eq!(ctx.memory.read::<u32>(m + DATA + THUNKS), 0xdead_beef);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// A load refused while resolving (here a missing export, 127) doesn't refuse a later
+/// LoadLibraryEx DONT_RESOLVE_DLL_REFERENCES of the same file, which resolves nothing; the
+/// relocated image's headers carry the ImageBase it was mapped at (Wine: virtual.c
+/// map_image_into_view).
+#[test]
+fn resolve_refusal_does_not_refuse_dont_resolve() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::resolve_refusal_does_not_refuse_dont_resolve"
+        ),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32loadrefresolve", import_image());
+            thread_and_loader(&mut ctx, 0x3000, 0x3800);
+            register_export("kernel32.dll", "CloseHandle", 0x7777_1000);
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            assert_eq!(LoadLibraryW(&mut ctx, Ptr::new(0x1100)), 0);
+            assert_eq!(last_error(), 127);
+            let m = LoadLibraryExW(&mut ctx, Ptr::new(0x1100), 0, 1);
+            assert_ne!(m, 0, "DONT_RESOLVE refused: err {}", last_error());
+            assert_ne!(m, IMAGE_BASE);
+            let nt = ctx.memory.read::<u32>(m + 0x3c);
+            assert_eq!(ctx.memory.read::<u32>(m + nt + 52), m, "mapped ImageBase");
+            assert!(FreeLibrary(&mut ctx, m));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}

@@ -500,6 +500,12 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     } else {
         ctx.memory.read_str(lpProcName.addr)
     };
+    proc_address(ctx, hModule, name)
+}
+
+/// GetProcAddress of `name` ("ordinal<n>" for an ordinal), already read: the image loader
+/// binds imports with names read from the image itself.
+pub(super) fn proc_address(ctx: &mut Context, hModule: HMODULE, name: String) -> u32 {
     if let Some(m) = crate::program::find_by_base(hModule) {
         let addr = crate::program::get_proc_address(hModule, &name).unwrap_or(0);
         log_lookup(lookup_line(
