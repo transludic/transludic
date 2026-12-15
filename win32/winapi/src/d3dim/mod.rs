@@ -53,6 +53,7 @@ pub mod bridge;
 mod caps;
 mod d3d;
 mod device;
+pub(crate) use caps::enum_z_formats;
 #[cfg(test)]
 pub(crate) use device::float_color_key;
 pub mod execbuf;

@@ -740,7 +740,11 @@ pub mod IDirect3D3 {
         DD_OK
     }
 
+    // provenance: wine-port dlls/ddraw/ddraw.c d3d7_EnumZBufferFormats (LGPL-2.1-or-later)
     /// HRESULT (REFCLSID device_iid; LPD3DENUMPIXELFORMATSCALLBACK cb; void *ctx)
+    /// Wine: d3d3_EnumZBufferFormats -> d3d7_EnumZBufferFormats, as crate::d3dim's: a NULL
+    /// callback is DDERR_INVALIDPARAMS; D16, D24X8, D24S8, then X8D24 again with
+    /// dwZBufferBitDepth 24 (the Vista+ tail, issue 1852), stopping when the callback does.
     #[win32_derive::dllexport]
     pub fn EnumZBufferFormats(
         ctx: &mut Context,
@@ -750,8 +754,7 @@ pub mod IDirect3D3 {
         context: u32,
     ) -> u32 {
         note("IDirect3D3::EnumZBufferFormats");
-        enum_formats(ctx, &[fmt::D16, fmt::D24X8, fmt::D24S8], cb, context);
-        DD_OK
+        crate::d3dim::enum_z_formats(ctx, cb, context)
     }
 
     /// HRESULT ()

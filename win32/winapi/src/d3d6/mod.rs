@@ -74,6 +74,8 @@ mod tests_texture_load;
 mod tests_viewport_get;
 #[cfg(test)]
 mod tests_viewports;
+#[cfg(test)]
+mod tests_zbuffer_formats;
 
 pub use d3d::*;
 pub use ddraw::*;
