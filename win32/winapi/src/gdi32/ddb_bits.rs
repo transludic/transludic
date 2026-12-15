@@ -32,6 +32,15 @@ fn is_rgba(bmp: &Bitmap) -> bool {
 
 /// The guest address of top-down row `y`'s first byte.
 fn row_addr(bmp: &Bitmap, y: u32) -> Option<u32> {
+    if bmp.pixels == 0 {
+        // A new memory DC's 1x1 default bitmap and screen bitmaps have no pixels: never read or
+        // write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "GetBitmapBits/SetBitmapBits of a bitmap without pixels (a new memory DC's 1x1 default): no bits moved"
+        );
+        return None;
+    }
     let stored = if bmp.is_bottom_up {
         bmp.height.checked_sub(y)?.checked_sub(1)?
     } else {

@@ -357,19 +357,23 @@ fn moveable_blocks_move_unless_locked() {
             let ghnd = super::GMEM::MOVEABLE | super::GMEM::ZEROINIT;
             let h = GlobalAlloc(&mut ctx, ghnd, 16);
             let _after = GlobalAlloc(&mut ctx, super::GMEM::empty(), 16);
-            assert_eq!(GlobalLock(&mut ctx, h), h);
+            // GlobalLock gives the block, not the handle (Wine heap.c 1452-1454).
+            let p = GlobalLock(&mut ctx, h);
+            assert_ne!(p, 0);
+            assert_ne!(p, h);
             set_last_error(0xdeadbeef);
             assert_eq!(GlobalReAlloc(&mut ctx, h, 0x1000, super::GMEM::ZEROINIT), 0);
             assert_eq!(last_error(), 8);
             assert!(!GlobalUnlock(&mut ctx, h)); // unlocked now
+            // The block moves; the handle stays (Wine LocalReAlloc: the same entry).
             let moved = GlobalReAlloc(&mut ctx, h, 0x1000, super::GMEM::ZEROINIT);
-            assert_ne!(moved, 0);
+            assert_eq!(moved, h);
             // A shrink keeps the handle; the lock count ends GlobalUnlock's loop.
             assert_eq!(
                 GlobalReAlloc(&mut ctx, moved, 8, super::GMEM::empty()),
                 moved
             );
-            assert_eq!(GlobalLock(&mut ctx, moved), moved);
+            assert_ne!(GlobalLock(&mut ctx, moved), 0);
             assert!(!GlobalUnlock(&mut ctx, moved));
             let l = LocalAlloc(&mut ctx, 0x42, 16); // LHND
             let _after = LocalAlloc(&mut ctx, 0, 16);
@@ -448,8 +452,9 @@ fn moveable_unlock_errors_and_growth() {
             lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let h = GlobalAlloc(&mut ctx, super::GMEM::MOVEABLE, 16);
             assert_ne!(h, 0);
-            assert_eq!(GlobalLock(&mut ctx, h), h);
-            assert_eq!(GlobalLock(&mut ctx, h), h);
+            let p = GlobalLock(&mut ctx, h);
+            assert_ne!(p, 0);
+            assert_eq!(GlobalLock(&mut ctx, h), p);
             assert!(GlobalUnlock(&mut ctx, h));
             set_last_error(0xdeadbeef);
             assert!(!GlobalUnlock(&mut ctx, h));
@@ -471,7 +476,7 @@ fn moveable_unlock_errors_and_growth() {
             let _after = GlobalAlloc(&mut ctx, super::GMEM::empty(), 16);
             set_last_error(0xdeadbeef);
             let moved = GlobalReAlloc(&mut ctx, g, 0x1000, super::GMEM::empty());
-            assert_ne!(moved, 0);
+            assert_eq!(moved, g);
             assert_eq!(last_error(), 0xdeadbeef);
         },
     );

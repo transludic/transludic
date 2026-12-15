@@ -10,7 +10,7 @@
  */
 
 interface Target {
-  addEventListener(type: string, f: () => void): void;
+  addEventListener(type: string, f: () => void, options?: AddEventListenerOptions): void;
 }
 
 interface Doc extends Target {
@@ -34,10 +34,32 @@ export function watchFocus(win: Target, doc: Doc, post: (active: boolean) => voi
     set(false);
   });
   win.addEventListener("focus", () => set(doc.visibilityState === "visible"));
+  // Shown again: active if it has the focus too (a tab switched back to has it; a page shown behind
+  // another window waits for its focus event). WebKit (an iPad app switch, a back-forward cache
+  // restore) may show the page with hasFocus() still false and never send a focus event (issue
+  // 1794): the program would stay inactive (Halo frozen). So hasFocus() is checked again a moment
+  // later, and any touch, click or key on the shown page activates it (input reaches only the
+  // page the player is using).
+  let recheck: ReturnType<typeof setTimeout> | undefined;
+  const shown = () => {
+    if (doc.visibilityState !== "visible") return;
+    const focused = () => (doc.hasFocus ? doc.hasFocus() : true);
+    if (focused()) return set(true);
+    if (recheck === undefined) recheck = setTimeout(() => {
+      recheck = undefined;
+      if (doc.visibilityState === "visible" && focused()) set(true);
+    }, RECHECK_MS);
+  };
   doc.addEventListener("visibilitychange", () => {
     if (doc.visibilityState !== "visible") set(false);
-    // Shown again: active if it has the focus too (a tab switched back to has it; a page shown
-    // behind another window waits for its focus event).
-    else set(doc.hasFocus ? doc.hasFocus() : true);
+    else shown();
   });
+  win.addEventListener("pageshow", shown);
+  const input = () => {
+    if (!active && doc.visibilityState === "visible") set(true);
+  };
+  for (const type of ["pointerdown", "touchstart", "keydown"]) win.addEventListener(type, input, { capture: true, passive: true });
 }
+
+/** How long after the page is shown without the focus hasFocus() is asked again. */
+const RECHECK_MS = 500;

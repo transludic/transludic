@@ -147,6 +147,8 @@ mod tests_memory_dib;
 #[cfg(test)]
 mod tests_patblt;
 #[cfg(test)]
+mod tests_screen_dc_draw;
+#[cfg(test)]
 mod tests_set_pixel;
 #[cfg(test)]
 mod tests_strict_gate;
