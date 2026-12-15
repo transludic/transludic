@@ -1145,6 +1145,80 @@ pub(super) fn key_event(
     }
 }
 
+/// A batch of the host's input (poll_host). True if it asked to quit.
+pub(crate) fn take_input(
+    st: &mut super::State,
+    memory: &mut Memory,
+    msgs: Vec<host::Message>,
+) -> bool {
+    // The batch's relative motion, as one report (issue 1868): the host's events come in
+    // batches (every 4 ms at most, more on the web, where the page queues them), and all of a
+    // batch's events would share one time, so the double-speed check (Mouse::motion_at) saw
+    // every event after a batch's first as instantaneous, and doubled it: the pointer's gain
+    // jumped between 1x and 2x with how events happened to batch. A mouse reports its motion
+    // at a steady rate, summed between reports; so does this, once per batch, flushed before
+    // a button or an absolute move in it (a button lands where the pointer was then); keys
+    // (the browser's auto-repeat among them) don't split it.
+    // The flag is only set natively (Quit).
+    #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+    let mut quit = false;
+    let mut moved: Option<(i32, i32)> = None;
+    for msg in msgs {
+        let up = matches!(msg, host::Message::KeyUp(_) | host::Message::MouseUp(_));
+        let flush = matches!(
+            msg,
+            host::Message::MouseDown(_) | host::Message::MouseUp(_) | host::Message::MouseTo { .. }
+        );
+        if flush {
+            if let Some((dx, dy)) = moved.take() {
+                st.mouse.motion(dx, dy);
+            }
+        }
+        let mut add = |dx: i32, dy: i32| {
+            let m = moved.get_or_insert((0, 0));
+            *m = (m.0.saturating_add(dx), m.1.saturating_add(dy));
+        };
+        match msg {
+            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
+                key_event(st, memory, k.scancode, k.extended, up)
+            }
+            host::Message::MouseMotion(dx, dy) => add(dx, dy),
+            host::Message::MouseMove(m) => {
+                if m.x != host::AT_CURSOR {
+                    let (x, y) = (m.x as i32, m.y as i32);
+                    if let Some((lx, ly)) = st.hw.last_abs {
+                        add(x.saturating_sub(lx), y.saturating_sub(ly));
+                    }
+                    st.hw.last_abs = Some((x, y));
+                }
+            }
+            // A touch or a pointer without lock, at a frame pixel: motion from the last
+            // position, except when homed (a finger landing), which must not turn the view.
+            // A fresh reference (the pointer entered, the page came back): no motion.
+            host::Message::MouseRebase { x, y } => st.hw.last_abs = Some((x, y)),
+            host::Message::MouseTo { x, y, home } => mouse_to(st, x, y, home),
+            host::Message::MouseDown(m) | host::Message::MouseUp(m) => {
+                let down = !up;
+                let index = if m.button.contains(host::MouseButton::Right) {
+                    1
+                } else if m.button.contains(host::MouseButton::Middle) {
+                    2
+                } else {
+                    0
+                };
+                st.mouse.button(index, down);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            host::Message::Quit => quit = true,
+            _ => {}
+        }
+    }
+    if let Some((dx, dy)) = moved {
+        st.mouse.motion(dx, dy);
+    }
+    quit
+}
+
 /// Take the host's input (and scripted input): keys become scancodes for IRQ1 and the BIOS
 /// buffer; the mouse moves the driver's state. Also presents the frame and feeds audio. At
 /// most every few milliseconds.
@@ -1163,44 +1237,11 @@ pub fn poll_host(ctx: &mut Context) {
         msgs.push(m);
     }
     let mut st = state();
-    for msg in msgs {
-        let up = matches!(msg, host::Message::KeyUp(_) | host::Message::MouseUp(_));
-        match msg {
-            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
-                key_event(&mut st, &mut ctx.memory, k.scancode, k.extended, up)
-            }
-            host::Message::MouseMotion(dx, dy) => st.mouse.motion(dx, dy),
-            host::Message::MouseMove(m) => {
-                if m.x != host::AT_CURSOR {
-                    let (x, y) = (m.x as i32, m.y as i32);
-                    if let Some((lx, ly)) = st.hw.last_abs {
-                        st.mouse.motion(x - lx, y - ly);
-                    }
-                    st.hw.last_abs = Some((x, y));
-                }
-            }
-            // A touch or a pointer without lock, at a frame pixel: motion from the last
-            // position, except when homed (a finger landing), which must not turn the view.
-            // A fresh reference (the pointer entered, the page came back): no motion.
-            host::Message::MouseRebase { x, y } => st.hw.last_abs = Some((x, y)),
-            host::Message::MouseTo { x, y, home } => mouse_to(&mut st, x, y, home),
-            host::Message::MouseDown(m) | host::Message::MouseUp(m) => {
-                let down = !up;
-                let index = if m.button.contains(host::MouseButton::Right) {
-                    1
-                } else if m.button.contains(host::MouseButton::Middle) {
-                    2
-                } else {
-                    0
-                };
-                st.mouse.button(index, down);
-            }
-            #[cfg(not(target_family = "wasm"))]
-            host::Message::Quit => {
-                drop(st);
-                super::exit(0);
-            }
-            _ => {}
+    if take_input(&mut st, &mut ctx.memory, msgs) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            drop(st);
+            super::exit(0);
         }
     }
     {

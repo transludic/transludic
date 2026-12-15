@@ -30,6 +30,8 @@ mod idle;
 mod idle_memspin;
 mod int21;
 mod isrstack;
+mod mouse_batch;
+mod mouse_rmcode;
 mod pace;
 mod planar;
 mod ports;
