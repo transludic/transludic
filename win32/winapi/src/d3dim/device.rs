@@ -2113,6 +2113,10 @@ pub(super) fn pack_strided(
     // past what it can hold); here a host buffer bounded the same way, each vertex
     // zero-padded to the FVF's size (XYZBn weights, RESERVED1).
     let (_, vsize) = crate::d3d9::backend::fvf_elements(fvf);
+    if vsize == 0 {
+        // Nothing per vertex (no FVF parts): nothing to read, however many vertices.
+        return Ok(Vec::new());
+    }
     let total = (count as usize)
         .checked_mul(vsize as usize)
         .filter(|&n| n <= MAX_STRIDED_BYTES)
@@ -2121,18 +2125,22 @@ pub(super) fn pack_strided(
     out.try_reserve_exact(total)
         .map_err(|_| DDERR_OUTOFMEMORY)?;
     out.resize(total, 0u8);
-    for (i, vert) in out.chunks_mut((vsize as usize).max(1)).enumerate() {
-        let i = i as u32;
-        let mut off = 0usize;
-        for &((at, stride), len) in &parts {
-            let from = at.wrapping_add(i.wrapping_mul(stride));
-            let src =
-                crate::guest::bytes(&ctx.memory, from, len as usize).ok_or(DDERR_INVALIDPARAMS)?;
-            let end = off.saturating_add(src.len());
-            if let Some(dst) = vert.get_mut(off..end) {
-                dst.copy_from_slice(src);
+    for i in 0..count {
+        let mut at = (i as usize).saturating_mul(vsize as usize);
+        let end_of_vertex = at.saturating_add(vsize as usize);
+        for &((from, stride), len) in &parts {
+            let src = crate::guest::bytes(
+                &ctx.memory,
+                from.wrapping_add(i.wrapping_mul(stride)),
+                len as usize,
+            )
+            .ok_or(DDERR_INVALIDPARAMS)?;
+            // Copied up to the vertex's end (an XYZBn position is 16 bytes, as Wine copies it).
+            let room = end_of_vertex.saturating_sub(at);
+            for (d, b) in out.iter_mut().skip(at).take(room).zip(src.iter()) {
+                *d = *b;
             }
-            off = end;
+            at = at.saturating_add(src.len());
         }
     }
     Ok(out)
