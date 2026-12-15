@@ -3,9 +3,10 @@
 //! Under load the mixer retires two blocks in one pass. With CALLBACK_EVENT and an auto-reset
 //! event, two SetEvents before the program's waiter ran were one wake-up (on Windows a waiter
 //! blocked on it is released by the first set), so Wine's winmm wave.c:785 waited 8 s for a
-//! WOM_DONE already sent. Each pass now marks every finished block done at once, then sends a
-//! WOM_DONE per block; before setting an auto-reset event again it waits, turn released, until
-//! the program has taken the last set. The waits are bounded so the mixer can't starve:
+//! WOM_DONE already sent. Each pass now marks each finished block done just before its own
+//! WOM_DONE (as Wine's WOD_PushData does), so a program polling WHDR_DONE never sees a block done
+//! whose WOM_DONE hasn't been sent; before setting an auto-reset event again it waits, turn
+//! released, until the program has taken the last set. The waits are bounded so the mixer can't starve:
 //! - only an auto-reset event that is still set is waited on (manual-reset events and the
 //!   other callback kinds never wait: nothing merges there);
 //! - one pass waits until PASS_CAP_MS of elapsed time (the host clock, virtual under
@@ -108,10 +109,13 @@ pub(super) fn merged(why: &'static str) {
     log::debug!("waveOut WOM_DONE hand-over not waited: {why}");
 }
 
-/// One pass's `finished` blocks: each `mark`ed done first (WHDR_DONE set, WHDR_INQUEUE cleared,
-/// as a device reports them together), then `send` a WOM_DONE per block in order, with a
-/// hand-over (`wait`) between two sends. Nothing more once `closed()` (no WOM_DONE after
-/// waveOutClose's WOM_CLOSE).
+/// One pass's `finished` blocks, in order: each `mark`ed done (WHDR_DONE set, WHDR_INQUEUE
+/// cleared) just before its own WOM_DONE is `send`t, with a hand-over (`wait`) between two blocks.
+/// A block is never done before the WOM_DONEs of the blocks ahead of it: a program polling
+/// WHDR_DONE could otherwise reuse a block whose WOM_DONE is still to come. Nothing more once
+/// `closed()` (no WOM_DONE after waveOutClose's WOM_CLOSE).
+// Wine: dlls/winmm/waveform.c WOD_PushData (per header: dwFlags |= WHDR_DONE, then
+// WINMM_NotifyClient WOM_DONE)
 pub(super) fn report(
     finished: &[u32],
     closed: impl Fn() -> bool,
@@ -119,12 +123,6 @@ pub(super) fn report(
     mut send: impl FnMut(u32),
     mut wait: impl FnMut(),
 ) {
-    if closed() {
-        return;
-    }
-    for &addr in finished {
-        mark(addr);
-    }
     for (i, &addr) in finished.iter().enumerate() {
         if i > 0 {
             wait();
@@ -132,6 +130,7 @@ pub(super) fn report(
         if closed() {
             return;
         }
+        mark(addr);
         send(addr);
     }
 }
