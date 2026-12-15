@@ -282,7 +282,7 @@ pub(crate) fn registered_class_object(
 
 /// Call method `slot` of the guest COM object `obj` with `args` after `this`; None if its vtable
 /// entry isn't code.
-fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+pub(crate) fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
     let vtable = ctx.memory.read::<u32>(obj);
     let method = ctx
         .memory

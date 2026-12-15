@@ -42,6 +42,11 @@ pub trait RealHost {
     /// as the CPU would take them while this code runs (Intel SDM vol. 3 6.8.1: an external
     /// interrupt is taken at an instruction boundary when IF is set).
     fn poll(&mut self, _ctx: &mut Context, _ip: u16) {}
+    /// HLT with IF set (IP in `ip`, past the HLT): wait for the next hardware interrupt and
+    /// deliver it, as `poll` does. False: the host can't (HLT is then an error).
+    fn halt(&mut self, _ctx: &mut Context, _ip: u16) -> bool {
+        false
+    }
 }
 
 /// How often (in instructions) run_real gives the host a chance to deliver hardware interrupts.
@@ -317,6 +322,11 @@ fn step(
                 };
             go.then(|| i.near_branch16())
         }
+        // HLT with interrupts on waits for the next one (Intel SDM vol. 2 HLT: "the processor
+        // ... resumes on an enabled interrupt"); the platform delivers it (issue 1718). With
+        // them off nothing would wake it: an error, as before.
+        // provenance: clean Intel SDM vol. 2 HLT
+        Hlt if ctx.cpu.flags.bits() & IF != 0 && host.halt(ctx, next) => None,
         Hlt => return Err(err(ctx, i, "hlt")),
 
         // ---- The stack.

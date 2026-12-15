@@ -409,6 +409,10 @@ fn port_70_71_cmos() {
         assert_eq!(reg(&mut c, 0x0a), 0x26);
         assert_eq!(reg(&mut c, 0x0b), 0x02);
         assert_eq!((reg(&mut c, 0x15), reg(&mut c, 0x16)), (0x80, 0x02));
+        // Extended memory: the default 16 MB machine's 15 MB (3C00h KB), as the DPMI heap is
+        // sized (issue 1860), in 17h/18h and 30h/31h alike.
+        assert_eq!((reg(&mut c, 0x17), reg(&mut c, 0x18)), (0x00, 0x3c));
+        assert_eq!((reg(&mut c, 0x30), reg(&mut c, 0x31)), (0x00, 0x3c));
         for i in [0x00, 0x02, 0x04, 0x07, 0x08, 0x09] {
             let v = reg(&mut c, i);
             assert!(
