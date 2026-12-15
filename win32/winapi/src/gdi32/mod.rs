@@ -92,6 +92,8 @@ mod dcobj;
 pub use dcobj::*;
 mod unimpl;
 pub use unimpl::*;
+mod metafile;
+pub use metafile::*;
 mod palette;
 pub use palette::*;
 mod stretch_wine;

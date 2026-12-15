@@ -15,6 +15,7 @@ use crate::ddraw::{DirectDrawCreate, IDirectDraw, IDirectDrawSurface};
 use crate::test_util::{context_with, in_own_process};
 
 mod color_key;
+mod device3;
 mod flat_shading;
 mod legacy_lighting;
 
@@ -191,6 +192,7 @@ fn setup_sized(size: u32) -> Context {
         IDirect3DLight::VTABLE = 0x8224;
         IDirect3DTexture::VTABLE = 0x8228;
         IDirect3DTexture2::VTABLE = 0x822c;
+        IDirect3DDevice3::VTABLE = 0x8234;
     }
     ctx
 }

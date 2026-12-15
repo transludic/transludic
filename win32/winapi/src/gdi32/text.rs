@@ -589,6 +589,15 @@ fn set_dc_value(hdc: HDC, invalid: u32, f: impl FnOnce(&mut gdi32::DC) -> u32) -
 // Wine: dlls/gdi32/dc.c SetTextColor (CLR_INVALID for an invalid DC)
 #[win32_derive::dllexport]
 pub fn SetTextColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
+    use super::metafile as mf;
+    let w = mf::color_words(color);
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETTEXTCOLOR, &w),
+        (mf::EMR_SETTEXTCOLOR, &[color]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, CLR_INVALID, |dc| {
         std::mem::replace(&mut dc.text_color, color)
     })
@@ -603,6 +612,15 @@ pub fn GetTextColor(_ctx: &mut Context, hdc: HDC) -> u32 {
 // Wine: dlls/gdi32/dc.c SetBkColor
 #[win32_derive::dllexport]
 pub fn SetBkColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
+    use super::metafile as mf;
+    let w = mf::color_words(color);
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETBKCOLOR, &w),
+        (mf::EMR_SETBKCOLOR, &[color]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, CLR_INVALID, |dc| {
         std::mem::replace(&mut dc.bk_color, color)
     })
@@ -621,6 +639,15 @@ pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    use super::metafile as mf;
+    let m = mode as u32;
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETBKMODE, &[m as u16]),
+        (mf::EMR_SETBKMODE, &[m]),
+    ) {
+        return r as i32;
+    }
     set_dc_value(hdc, 0, |dc| std::mem::replace(&mut dc.bk_mode, mode) as u32) as i32
 }
 
@@ -633,6 +660,17 @@ pub fn GetBkMode(_ctx: &mut Context, hdc: HDC) -> i32 {
 // Wine: dlls/gdi32/dc.c SetTextAlign (GDI_ERROR for an invalid DC)
 #[win32_derive::dllexport]
 pub fn SetTextAlign(_ctx: &mut Context, hdc: HDC, align: u32) -> u32 {
+    use super::metafile as mf;
+    // Wine: dlls/gdi32/metadc.c METADC_SetTextAlign: metadc_param2(HIWORD, LOWORD), a 5-word
+    // record whose rdParm[0] is the low word.
+    let w = [align as u16, (align >> 16) as u16];
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETTEXTALIGN, &w),
+        (mf::EMR_SETTEXTALIGN, &[align]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, GDI_ERROR, |dc| {
         std::mem::replace(&mut dc.text_align, align)
     })
@@ -3165,6 +3203,12 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
 pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
     let state = gdi32::lock();
     if let Some(dc) = state.dcs.get(h) {
+        // A metafile DC: OBJ_METADC (4) or OBJ_ENHMETADC (12) (Wine: dlls/gdi32/objects.c GetObjectType).
+        match dc.meta.as_deref() {
+            Some(super::metafile::Recorder::Wmf { .. }) => return 4,
+            Some(super::metafile::Recorder::Emf { .. }) => return 12,
+            None => {}
+        }
         // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.)
         return if dc.hwnd == 0 && !dc.display {
             OBJ_MEMDC
@@ -3179,6 +3223,13 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
         Some(Object::Font(_)) => OBJ_FONT,
         Some(Object::Bitmap(_)) => OBJ_BITMAP,
         Some(Object::Region(_)) => 8, // OBJ_REGION
+        Some(Object::Metafile(m)) => {
+            if m.enhanced {
+                13 // OBJ_ENHMETAFILE
+            } else {
+                9 // OBJ_METAFILE
+            }
+        }
         None => {
             crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
             0
