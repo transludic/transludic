@@ -672,6 +672,9 @@ pub struct Mouse {
     /// Fractions of a pixel carried between motions, and the host time (ms) of the last one.
     frac: (f32, f32),
     last_ms: Option<u32>,
+    /// Whether the last motion was doubled: a motion at the same host time as it (a batch split
+    /// by a button) takes the same decision rather than looking instantaneous (issue 1868).
+    last_double: bool,
     /// Buttons pressed that the program hasn't read yet (0003h, 0005h, the handler), and
     /// releases held back until it has: a tap's press and release can come in one host batch, or
     /// faster than a slow program polls 0003h (a frame at 5 fps), and a program that polls the
@@ -722,6 +725,7 @@ impl Default for Mouse {
             threshold: 64,
             frac: (0.0, 0.0),
             last_ms: None,
+            last_double: false,
             unseen: 0,
             held_up: 0,
             reads_counters: false,
@@ -741,13 +745,17 @@ impl Mouse {
     pub fn motion_at(&mut self, dx: i32, dy: i32, now: u32) {
         self.mickeys.0 += dx;
         self.mickeys.1 += dy;
-        let dt = self
-            .last_ms
-            .map_or(u32::MAX, |t| now.wrapping_sub(t))
-            .max(1);
+        let dt = self.last_ms.map_or(u32::MAX, |t| now.wrapping_sub(t));
         self.last_ms = Some(now);
-        let speed = ((dx.abs().max(dy.abs()) as u64) * 1000 / dt as u64) as u32;
-        let double = if speed > self.threshold { 2.0 } else { 1.0 };
+        let speed = ((dx.abs().max(dy.abs()) as u64) * 1000 / dt.max(1) as u64) as u32;
+        // Same host time as the last motion: part of its report, split off (by a button).
+        let doubled = if dt == 0 {
+            self.last_double
+        } else {
+            speed > self.threshold
+        };
+        self.last_double = doubled;
+        let double = if doubled { 2.0 } else { 1.0 };
         let sx = 8.0 / self.ratio.0 as f32 * self.sensitivity.0 as f32 / 50.0 * double;
         let sy = 16.0 / self.ratio.1 as f32 * self.sensitivity.1 as f32 / 50.0 * double;
         let fx = self.frac.0 + dx as f32 * sx;

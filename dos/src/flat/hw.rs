@@ -1112,22 +1112,25 @@ pub(crate) fn take_input(
     memory: &mut Memory,
     msgs: Vec<host::Message>,
 ) -> bool {
-    let mut quit = false;
     // The batch's relative motion, as one report (issue 1868): the host's events come in
     // batches (every 4 ms at most, more on the web, where the page queues them), and all of a
     // batch's events would share one time, so the double-speed check (Mouse::motion_at) saw
     // every event after a batch's first as instantaneous, and doubled it: the pointer's gain
     // jumped between 1x and 2x with how events happened to batch. A mouse reports its motion
     // at a steady rate, summed between reports; so does this, once per batch, flushed before
-    // anything else in it (a button lands where the pointer was then).
+    // a button or an absolute move in it (a button lands where the pointer was then); keys
+    // (the browser's auto-repeat among them) don't split it.
+    // The flag is only set natively (Quit).
+    #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+    let mut quit = false;
     let mut moved: Option<(i32, i32)> = None;
     for msg in msgs {
         let up = matches!(msg, host::Message::KeyUp(_) | host::Message::MouseUp(_));
-        let motion = matches!(
+        let flush = matches!(
             msg,
-            host::Message::MouseMotion(..) | host::Message::MouseMove(..)
+            host::Message::MouseDown(_) | host::Message::MouseUp(_) | host::Message::MouseTo { .. }
         );
-        if !motion {
+        if flush {
             if let Some((dx, dy)) = moved.take() {
                 st.mouse.motion(dx, dy);
             }

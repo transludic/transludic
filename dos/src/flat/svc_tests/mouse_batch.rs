@@ -62,5 +62,48 @@ fn a_batch_is_one_report() {
         c.cpu.regs.set_bx(0);
         int33(&mut c);
         assert_eq!((c.cpu.regs.get_bx(), c.cpu.regs.get_cx()), (1, x + 2));
+        // The motion after the button, at the same host time: the batch's own speed (7
+        // mickeys in 20 ms, under the threshold), not instantaneous and doubled (x + 12).
+        assert_eq!(pos(&mut c), (x + 7, y));
+    });
+}
+
+/// A key in a batch (the browser forwards key auto-repeat: a movement key held while
+/// mouse-looking) doesn't split the batch's motion into a second, doubled report.
+#[test]
+fn a_key_mid_batch_does_not_split_it() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_ax(0x0000);
+        int33(&mut c);
+        c.cpu.regs.set_ax(0x0013);
+        c.cpu.regs.set_dx(500);
+        int33(&mut c);
+        let start = pos(&mut c);
+        take_input(
+            &mut state(),
+            &mut c.memory,
+            vec![host::Message::MouseMotion(1, 0)],
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        let key = host::KeyMessage {
+            scancode: 0x11,
+            vkey: b'W',
+            extended: false,
+            repeat: true,
+            time: None,
+        };
+        take_input(
+            &mut state(),
+            &mut c.memory,
+            vec![
+                host::Message::MouseMotion(1, 0),
+                host::Message::KeyDown(key),
+                host::Message::MouseMotion(1, 0),
+                host::Message::MouseMotion(1, 0),
+            ],
+        );
+        // 3 mickeys in 20 ms: 3 pixels (with the key splitting the batch: 1 + 2 * 2).
+        assert_eq!(pos(&mut c), (start.0 + 4, start.1));
     });
 }
