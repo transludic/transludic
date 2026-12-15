@@ -23,7 +23,7 @@ pub fn load_exe_at(
     base: Option<u32>,
 ) -> anyhow::Result<Module> {
     Ok(match exe::parse(&buf)? {
-        exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe, base)),
+        exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe, base)?),
         exe::Parse::LE(le) => Module::Windows(load_le(mem, le)?),
         exe::Parse::DOS(dos) => Module::DOS(load_dos(mem, &buf, dos, load_segment)),
     })
@@ -113,14 +113,77 @@ pub const X64_EXE_BASE: u32 = 0x40_0000;
 
 /// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the size a section is mapped with,
 /// its VirtualSize (SizeOfRawData without one) rounded up to max(SectionAlignment - 1, page
-/// mask) + 1; at most that much of its raw data is loaded. As pe-interp's section_map_size.
+/// mask) + 1; at most that much of its raw data is loaded.
+/// Duplicated as pe-interp's main.rs section_map_size (issue 1912).
 fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
     let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
     let size = u64::from(if vsize != 0 { vsize } else { raw_size });
     (size + mask) & !mask
 }
 
-fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> WindowsModule {
+/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the file range a section's raw data is
+/// read from, in 0x200-byte sectors whatever FileAlignment says: PointerToRawData rounded down,
+/// its offset in that sector plus SizeOfRawData rounded up, at most the mapped size. None
+/// without a file offset or raw data (the section stays zero). Wine refuses the image (fails
+/// the load) when a section lies past SizeOfImage or its raw data past the file's end.
+fn section_file_range(
+    sec: &exe::pe::IMAGE_SECTION_HEADER,
+    section_alignment: u32,
+    image_size: u32,
+    file_len: usize,
+) -> anyhow::Result<Option<std::ops::Range<usize>>> {
+    const SECTOR: u64 = 0x1ff;
+    let round = |addr: u64, size: u64, mask: u64| ((addr & mask) + size + mask) & !mask;
+    let align_mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+    let map_size = section_map_size(sec.VirtualSize, sec.SizeOfRawData, section_alignment);
+    // The image's size: SizeOfImage rounded up as a section is (Wine: server/mapping.c
+    // get_image_params' map_size).
+    let total = round(0, u64::from(image_size), align_mask);
+    let va = u64::from(sec.VirtualAddress);
+    if va + round(va, map_size, align_mask) > total {
+        anyhow::bail!(
+            "section {} at {va:#x} (mapped size {map_size:#x}) is past SizeOfImage {total:#x}: Wine refuses the image",
+            sec.name().unwrap_or("?")
+        );
+    }
+    let ptr = u64::from(sec.PointerToRawData);
+    let file_size = round(ptr, u64::from(sec.SizeOfRawData), SECTOR).min(map_size);
+    if ptr == 0 || file_size == 0 {
+        return Ok(None);
+    }
+    let file_start = ptr & !SECTOR;
+    let len = file_len as u64;
+    if ptr >= len || file_start + file_size > (len + SECTOR) & !SECTOR {
+        anyhow::bail!(
+            "section {}: raw data {ptr:#x}+{:#x} is past the file's end ({len:#x}): Wine refuses the image",
+            sec.name().unwrap_or("?"),
+            sec.SizeOfRawData
+        );
+    }
+    Ok(Some(
+        file_start as usize..file_start as usize + file_size as usize,
+    ))
+}
+
+fn load_pe(
+    mem: &mut Memory,
+    buf: &[u8],
+    f: exe::PE,
+    base: Option<u32>,
+) -> anyhow::Result<WindowsModule> {
+    // Wine checks every section before an image is used (map_image_into_view).
+    let file_ranges = f
+        .sections
+        .iter()
+        .map(|sec| {
+            section_file_range(
+                sec,
+                f.opt_header.SectionAlignment,
+                f.opt_header.SizeOfImage,
+                buf.len(),
+            )
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     mem.mappings.alloc("null page".into(), 0x1000);
 
     let preferred_base = f.image_base;
@@ -132,9 +195,10 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
     let mut code_range = None;
     let mut writable = Vec::new();
-    for sec in &f.sections {
+    for (sec, file_range) in f.sections.iter().zip(file_ranges) {
         let addr = image_base + sec.VirtualAddress;
-        let size = runtime::round_to_page(sec.SizeOfRawData.max(sec.VirtualSize));
+        let file_size = file_range.as_ref().map_or(0, |r| r.len() as u32);
+        let size = runtime::round_to_page(sec.SizeOfRawData.max(sec.VirtualSize).max(file_size));
         mem.reserve(sec.name().unwrap().into(), addr, size);
 
         use exe::pe::IMAGE_SCN;
@@ -143,22 +207,11 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
             writable.push(addr..addr + size);
         }
         // Wine: dlls/ntdll/unix/virtual.c map_image_into_view: a section's raw data is mapped
-        // whatever its IMAGE_SCN_CNT_* flags say, up to its mapped size; only a section without
-        // a file offset or raw size stays zero. An unpacked dump keeps its packer's
-        // UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903).
-        // Raw data past the file's end is cut off (Wine refuses such an image).
-        if sec.PointerToRawData != 0 && sec.SizeOfRawData != 0 {
-            let map_size = section_map_size(
-                sec.VirtualSize,
-                sec.SizeOfRawData,
-                f.opt_header.SectionAlignment,
-            );
-            let lo = (sec.PointerToRawData as usize).min(buf.len());
-            let hi = (lo as u64 + u64::from(sec.SizeOfRawData).min(map_size)).min(buf.len() as u64)
-                as usize;
-            if let Some(data) = buf.get(lo..hi) {
-                mem.write_bytes(addr, data);
-            }
+        // whatever its IMAGE_SCN_CNT_* flags say (section_file_range). An unpacked dump keeps
+        // its packer's UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903). The part
+        // of the file's last sector past its end reads as zeros.
+        if let Some(data) = file_range.and_then(|r| buf.get(r.start..r.end.min(buf.len()))) {
+            mem.write_bytes(addr, data);
         }
         if flags.contains(IMAGE_SCN::CODE) || flags.contains(IMAGE_SCN::MEM_EXECUTE) {
             match &mut code_range {
@@ -311,7 +364,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     reloc_entries.sort();
     reloc_entries.dedup();
 
-    WindowsModule {
+    Ok(WindowsModule {
         imports,
         image_base,
         entry_point: image_base + f.opt_header.AddressOfEntryPoint,
@@ -331,7 +384,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         initial_esp: 0,
         bits: f.bits,
         func_starts,
-    }
+    })
 }
 
 /// An import of a variable (msvcrt's `_acmdln`, ...): the loader points its slot at the
