@@ -179,7 +179,7 @@ pub(crate) fn attach(ctx: &mut Context, hdc: HDC, h: u32, name: u32, wide: bool)
 fn full_name(ctx: &mut Context, name: u32, wide: bool) -> Option<Vec<u8>> {
     const CHARS: u32 = 261;
     let unit = if wide { 2 } else { 1 };
-    let buf = scratch(ctx, CHARS * unit, None)?;
+    let buf = scratch(ctx, CHARS.saturating_mul(unit), None)?;
     let n = if wide {
         kernel32::GetFullPathNameW(ctx, Ptr::new(name), CHARS, buf, 0)
     } else {
