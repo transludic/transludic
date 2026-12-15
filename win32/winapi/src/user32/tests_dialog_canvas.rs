@@ -489,3 +489,44 @@ fn route_group_box_body_capture() {
         },
     );
 }
+
+/// A message box before the program has a window (the blank canvas, ensure_canvas): the
+/// modal loop's queue goes empty, so an idle iteration dispatches nothing and waits. The
+/// canvas's WM_PAINT is validated by its one dispatch (it has no window procedure: Windows'
+/// DefWindowProc WM_PAINT validates; was dropped unvalidated, so PeekMessage returned it again
+/// forever, a busy loop logging "DispatchMessage to 0x1: no window" each time; issue 1913).
+#[test]
+fn idle_modal_loop_dispatches_nothing() {
+    in_own_process(
+        concat!(module_path!(), "::idle_modal_loop_dispatches_nothing"),
+        || {
+            real();
+            let mut ctx = context();
+            assert!(state().window.borrow().is_none());
+            with_hook(&mut ctx, |ctx, dlg| {
+                const MSGP: u32 = 0x1_a000;
+                const PM_REMOVE: u32 = 1;
+                let mut taken = Vec::new();
+                while PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE) {
+                    let m = ctx.memory.read::<MSG>(MSGP);
+                    taken.push((m.hwnd.to_raw(), m.message));
+                    assert!(taken.len() < 50, "the queue never goes empty: {taken:x?}");
+                    if m.hwnd.to_raw() == 1 || !IsDialogMessageA(ctx, dlg, Ptr::new(MSGP)) {
+                        DispatchMessageA(ctx, Ptr::new(MSGP));
+                    }
+                }
+                // Idle: nothing more to take.
+                assert!(!PeekMessageA(
+                    ctx,
+                    Ptr::new(MSGP),
+                    HWND::null(),
+                    0,
+                    0,
+                    PM_REMOVE
+                ));
+                PostMessageA(ctx, dlg, WM_COMMAND, IDOK, 0);
+            });
+            assert_eq!(message_box(&mut ctx, "Text", "Caption", MB_OK), IDOK);
+        },
+    );
+}
