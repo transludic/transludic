@@ -88,10 +88,14 @@ class RingPlayer extends AudioWorkletProcessor {
     // Silence for want of data: a decay from the last sample out (not a step), and the episode
     // counted. Not before the stream has played at all: that wait (a stream opened before the
     // program feeds it, as the Miles driver's 1-sample Sound Blaster probe opens IHNM's seconds
-    // early) is no sound cut off, and counting it hid real dropouts behind start-up ones.
+    // early) is no sound cut off, and counting it hid real dropouts behind start-up ones. Nor
+    // while all the stream has played is silence (issue 1880: COMI opens waveOut at its start and
+    // feeds it zeros between the blocking reads of its first seconds; on a 3.3 MB/s, 80 ms link
+    // that starve was 774 of a run's 947 underruns, with nothing audible to cut off): what
+    // counts is sound that stops, from the stream's first audible sample on.
     const st = this.stats;
-    if (st.frames > 0) st.underruns++;
-    if (!this.starving && st.frames > 0) {
+    if (st.audible > 0) st.underruns++;
+    if (!this.starving && st.audible > 0) {
       this.starving = true;
       this.starveStart = currentTime;
       st.dropouts++;
