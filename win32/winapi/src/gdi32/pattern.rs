@@ -50,7 +50,12 @@ fn copy_rows(fmt: &Bitmap, src: &[u8], src_stride: usize, bottom_up: bool) -> Op
         return None;
     }
     let mut rows = vec![0u8; stride.checked_mul(height)?];
-    for (y, dst) in rows.chunks_exact_mut(stride).enumerate() {
+    for y in 0..height {
+        let Some(dst) =
+            rows.get_mut(y.saturating_mul(stride)..y.saturating_add(1).saturating_mul(stride))
+        else {
+            break;
+        };
         let row = if bottom_up {
             height.saturating_sub(y).saturating_sub(1)
         } else {
@@ -59,7 +64,9 @@ fn copy_rows(fmt: &Bitmap, src: &[u8], src_stride: usize, bottom_up: bool) -> Op
         let at = row.saturating_mul(src_stride);
         let n = stride.min(src_stride);
         if let (Some(s), Some(d)) = (src.get(at..at.saturating_add(n)), dst.get_mut(..n)) {
-            d.copy_from_slice(s);
+            for (d, s) in d.iter_mut().zip(s) {
+                *d = *s;
+            }
         }
     }
     Some(rows.into_boxed_slice())
@@ -168,8 +175,9 @@ impl Pattern {
             }
             _ => {
                 let raw = crate::guest::bytes(mem, table_at, colors.checked_mul(entry)?)?;
-                for (t, q) in palette.iter_mut().zip(raw.chunks_exact(entry)) {
-                    let b = |i: usize| q.get(i).copied().unwrap_or(0);
+                for (k, t) in palette.iter_mut().enumerate().take(colors) {
+                    let at = k.saturating_mul(entry);
+                    let b = |i: usize| raw.get(at.saturating_add(i)).copied().unwrap_or(0);
                     *t = COLORREF::from_rgb(b(2), b(1), b(0));
                 }
             }
