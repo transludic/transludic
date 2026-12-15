@@ -170,6 +170,7 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
         .insert(tid);
     crate::user32::thread_exited(tid);
     super::apc::drop_thread_apcs(tid);
+    super::event::thread_terminated(tid);
     kernel32::thread_ended(handle, tid, code);
 }
 

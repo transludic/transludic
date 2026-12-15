@@ -78,20 +78,79 @@ pub struct Event {
     granted: Vec<u32>,
 }
 
+/// The threads holding a signal an auto-reset event handed them (Event::granted) that their
+/// wait hasn't claimed yet: a wait is satisfied once, so such a thread gets no second one from
+/// another event it waits for (Wine's server satisfies a wait and takes the thread off every
+/// object's queue at once: server/thread.c wake_thread, end_wait).
+static GRANTED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn granted_threads() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
+    GRANTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Thread `tid` was terminated mid-wait: signals auto-reset events handed it go on (to the next
+/// waiter, or set the event), and it waits no more (Wine: server/thread.c kill_thread ->
+/// end_wait; its wait is never satisfied, so the event keeps its signal for others).
+pub(super) fn thread_terminated(tid: u32) {
+    let mut k = lock();
+    let suspended = suspended_threads(&k);
+    let mut handed_back = false;
+    for (_, o) in k.objects.iter_mut() {
+        if let Object::Event(e) = o {
+            e.waiters.retain(|&t| t != tid);
+            if let Some(i) = e.granted.iter().position(|&t| t == tid) {
+                e.granted.remove(i);
+                granted_threads().remove(&tid);
+                e.set(&suspended);
+                handed_back = true;
+            }
+        }
+    }
+    drop(k);
+    if handed_back {
+        crate::gil::signal();
+    }
+}
+
+/// The threads with a suspend count above 0 (SuspendThread): Event::set passes over them.
+fn suspended_threads(k: &super::State) -> Vec<u32> {
+    if super::thread::SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    k.objects
+        .iter()
+        .filter_map(|(_, o)| match o {
+            Object::Thread(t) if t.suspend > 0 => Some(t.id),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Event {
     /// SetEvent: an auto-reset event with a blocked waiter releases it and stays unsignaled (as
     /// Wine's server: set_event wakes the waiters, and satisfying the first one's wait resets
-    /// the event); otherwise it is signalled.
-    // Wine: server/event.c set_event / event_satisfied, server/thread.c wake_up
-    fn set(&mut self) {
+    /// the event); otherwise it is signalled. Waiters passed over: one already released by
+    /// another event (GRANTED) and a suspended one (`suspended`), which stay registered and
+    /// check again when they run; a thread that ended mid-wait is dropped.
+    // Wine: server/event.c set_event / event_satisfied, server/thread.c wake_up, check_wait
+    // (a suspended thread's wait isn't satisfied: "if (thread->process->suspend + thread->suspend
+    // > 0) return -1")
+    fn set(&mut self, suspended: &[u32]) {
         if !self.manual_reset && !self.signaled {
-            while !self.waiters.is_empty() {
-                let tid = self.waiters.remove(0);
-                // (A thread that ended mid-wait never claims it.)
-                if !super::thread::has_ended(tid) {
-                    self.granted.push(tid);
-                    return;
-                }
+            self.waiters.retain(|&t| !super::thread::has_ended(t));
+            let mut granted = granted_threads();
+            let next = self
+                .waiters
+                .iter()
+                .position(|t| !granted.contains(t) && !suspended.contains(t));
+            if let Some(i) = next {
+                let tid = self.waiters.remove(i);
+                granted.insert(tid);
+                self.granted.push(tid);
+                return;
             }
         }
         self.signaled = true;
@@ -202,6 +261,14 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
 /// event, own a mutex, take a semaphore count). None: not waitable.
+/// Take the signal `e` handed thread `tid`.
+fn try_claim_granted(e: &mut Event, tid: u32) {
+    if let Some(i) = e.granted.iter().position(|&t| t == tid) {
+        e.granted.remove(i);
+        granted_threads().remove(&tid);
+    }
+}
+
 fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
     Some(match obj {
         Object::Thread(t) => t.exit_code.is_some(),
@@ -212,6 +279,7 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
             if let Some(i) = e.granted.iter().position(|&t| t == tid) {
                 if claim {
                     e.granted.remove(i);
+                    granted_threads().remove(&tid);
                 }
                 return Some(true);
             }
@@ -360,13 +428,15 @@ impl Drop for EventWaiter<'_> {
             return;
         }
         let mut k = lock();
+        let suspended = suspended_threads(&k);
         let mut handed_back = false;
         for &h in self.handles {
             if let Some(Object::Event(e)) = k.objects.get_mut(h) {
                 e.waiters.retain(|&t| t != self.tid);
                 if let Some(i) = e.granted.iter().position(|&t| t == self.tid) {
                     e.granted.remove(i);
-                    e.set();
+                    granted_threads().remove(&self.tid);
+                    e.set(&suspended);
                     handed_back = true;
                 }
             }
@@ -431,6 +501,16 @@ fn wait_handles_held(
                 } else {
                     WAIT_OBJECT_0
                 }));
+            }
+            // A signal an event handed this wait satisfied it already: that event is the one
+            // it returns, whatever comes before it in the list.
+            for (i, &h) in handles.iter().enumerate() {
+                if let Some(Object::Event(e)) = k.objects.get_mut(h)
+                    && e.granted.contains(&tid)
+                {
+                    try_claim_granted(e, tid);
+                    return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32)));
+                }
             }
             for (i, &h) in handles.iter().enumerate() {
                 let Some(o) = k.objects.get_mut(h) else {
@@ -963,10 +1043,12 @@ pub fn CreateEventW(
 }
 
 /// Change an event's state; false if `h` isn't one.
-fn set_event(h: HANDLE, f: impl FnOnce(&mut Event)) -> bool {
-    let ok = match lock().objects.get_mut(h) {
+fn set_event(h: HANDLE, f: impl FnOnce(&mut Event, &[u32])) -> bool {
+    let mut k = lock();
+    let suspended = suspended_threads(&k);
+    let ok = match k.objects.get_mut(h) {
         Some(Object::Event(e)) => {
-            f(e);
+            f(e, &suspended);
             true
         }
         _ => false,
@@ -996,7 +1078,7 @@ pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 
 #[win32_derive::dllexport]
 pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    set_event(hEvent, |e| e.signaled = false)
+    set_event(hEvent, |e, _| e.signaled = false)
 }
 
 /// Set, let the threads waiting now go (all of them, or one for an auto-reset event), reset.
@@ -1009,7 +1091,7 @@ pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     let ok = set_event(hEvent, Event::set);
     crate::gil::signal();
     crate::gil::yield_now();
-    set_event(hEvent, |e| e.signaled = false);
+    set_event(hEvent, |e, _| e.signaled = false);
     ok
 }
 

@@ -78,8 +78,8 @@ fn two_quick_sets_release_a_blocked_waiter_twice() {
     );
 }
 
-/// A signal handed to a waiter that returns before claiming it (it timed out meanwhile) isn't
-/// lost: with nobody waiting the event is simply set, and the next wait takes it.
+/// With nobody blocked on it, SetEvent signals an auto-reset event (nothing is handed out): the
+/// next wait takes the signal and a second set doesn't queue up.
 #[test]
 fn a_set_with_no_waiter_signals_the_event() {
     in_own_process(
@@ -99,6 +99,171 @@ fn a_set_with_no_waiter_signals_the_event() {
             assert!(SetEvent(&mut ctx, ev));
             assert_eq!(WaitForSingleObject(&mut ctx, ev, 0), 0);
             assert_eq!(WaitForSingleObject(&mut ctx, ev, 0), WAIT_TIMEOUT);
+        },
+    );
+}
+
+const PENDING: u32 = 0xeeee;
+
+/// A thread (id `tid`, a thread object of its own registered so SuspendThread can name it)
+/// that waits for any of `handles` with `ms` and stores the result in `out`; its handle.
+fn spawn_waiter(tid: u32, handles: Vec<u32>, ms: u32, out: &'static AtomicU32) -> crate::HANDLE {
+    out.store(PENDING, Ordering::SeqCst);
+    let h = lock().objects.add(Object::thread(tid, false));
+    let ticket = crate::gil::thread_created();
+    std::thread::spawn(move || {
+        crate::gil::thread_body(ticket, || {
+            let mut t = context();
+            t.thread_id = tid;
+            for (i, &h) in handles.iter().enumerate() {
+                t.memory.write::<u32>(0x2000 + 4 * i as u32, h);
+            }
+            let r = WaitForMultipleObjects(
+                &mut t,
+                handles.len() as u32,
+                crate::Ptr::new(0x2000),
+                false,
+                ms,
+            );
+            out.store(r, Ordering::SeqCst);
+        });
+    });
+    h
+}
+
+/// Hand the turn over until `done` holds, up to ~2 s.
+fn settle(ctx: &mut runtime::Context, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        Sleep(ctx, 10);
+    }
+}
+
+fn auto_event(ctx: &mut runtime::Context) -> crate::HANDLE {
+    CreateEventA(ctx, crate::Ptr::new(0), false, false, crate::Ptr::new(0))
+}
+
+static W: AtomicU32 = AtomicU32::new(PENDING);
+static X: AtomicU32 = AtomicU32::new(PENDING);
+
+/// Two threads blocked on one auto-reset event: one SetEvent releases exactly one of them, the
+/// next SetEvent the other (Microsoft's SetEvent: "a single waiting thread is released").
+#[test]
+fn one_set_releases_one_of_two_waiters() {
+    in_own_process(
+        concat!(module_path!(), "::one_set_releases_one_of_two_waiters"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let a = auto_event(&mut ctx);
+            spawn_waiter(9, vec![a.to_raw()], u32::MAX, &W);
+            spawn_waiter(10, vec![a.to_raw()], u32::MAX, &X);
+            Sleep(&mut ctx, 50);
+            assert!(SetEvent(&mut ctx, a));
+            let woke = || {
+                [&W, &X]
+                    .iter()
+                    .filter(|r| r.load(Ordering::SeqCst) != PENDING)
+                    .count()
+            };
+            settle(&mut ctx, || woke() == 2);
+            assert_eq!(woke(), 1, "one SetEvent, one waiter released");
+            assert!(SetEvent(&mut ctx, a));
+            settle(&mut ctx, || woke() == 2);
+            assert_eq!((W.load(Ordering::SeqCst), X.load(Ordering::SeqCst)), (0, 0));
+            assert_eq!(WaitForSingleObject(&mut ctx, a, 0), WAIT_TIMEOUT);
+        },
+    );
+}
+
+/// W waits for any of [B, A], X for B. SetEvent(A) releases W, so SetEvent(B) must not go to W
+/// too: W returns 1 (A), X is released by B, and neither event stays signalled (Wine's server
+/// satisfies W's wait once, by A, and takes W off B's queue: server/thread.c wake_thread).
+#[test]
+fn a_released_wait_any_takes_no_second_signal() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_released_wait_any_takes_no_second_signal"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let (a, b) = (auto_event(&mut ctx), auto_event(&mut ctx));
+            spawn_waiter(9, vec![b.to_raw(), a.to_raw()], u32::MAX, &W);
+            Sleep(&mut ctx, 30);
+            spawn_waiter(10, vec![b.to_raw()], u32::MAX, &X);
+            Sleep(&mut ctx, 30);
+            assert!(SetEvent(&mut ctx, a));
+            assert!(SetEvent(&mut ctx, b));
+            settle(&mut ctx, || {
+                W.load(Ordering::SeqCst) != PENDING && X.load(Ordering::SeqCst) != PENDING
+            });
+            assert_eq!(W.load(Ordering::SeqCst), 1, "W is released by A");
+            assert_eq!(X.load(Ordering::SeqCst), 0, "X is released by B");
+            assert_eq!(WaitForSingleObject(&mut ctx, a, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(&mut ctx, b, 0), WAIT_TIMEOUT);
+        },
+    );
+}
+
+/// A suspended waiter isn't released (Wine: server/thread.c check_wait fails for a suspended
+/// thread): SetEvent goes to the next waiter; once resumed, the first takes the next SetEvent.
+#[test]
+fn a_suspended_waiter_is_passed_over() {
+    in_own_process(
+        concat!(module_path!(), "::a_suspended_waiter_is_passed_over"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let a = auto_event(&mut ctx);
+            let w = spawn_waiter(9, vec![a.to_raw()], u32::MAX, &W);
+            Sleep(&mut ctx, 30);
+            spawn_waiter(10, vec![a.to_raw()], u32::MAX, &X);
+            Sleep(&mut ctx, 30);
+            assert_eq!(SuspendThread(&mut ctx, w), 0);
+            assert!(SetEvent(&mut ctx, a));
+            settle(&mut ctx, || X.load(Ordering::SeqCst) != PENDING);
+            assert_eq!(X.load(Ordering::SeqCst), 0, "the live waiter is released");
+            assert_eq!(W.load(Ordering::SeqCst), PENDING);
+            assert_eq!(ResumeThread(&mut ctx, w), 1);
+            assert!(SetEvent(&mut ctx, a));
+            settle(&mut ctx, || W.load(Ordering::SeqCst) != PENDING);
+            assert_eq!(W.load(Ordering::SeqCst), 0);
+            assert_eq!(WaitForSingleObject(&mut ctx, a, 0), WAIT_TIMEOUT);
+        },
+    );
+}
+
+/// A waiter released by SetEvent that is terminated before it claims the signal hands it back
+/// as its wait ends (EventWaiter's drop): the signal isn't lost but goes to the next waiter
+/// (Wine's server: a thread's wait that ends unsatisfied leaves the event signalled for others).
+#[test]
+fn an_unclaimed_signal_is_handed_back() {
+    in_own_process(
+        concat!(module_path!(), "::an_unclaimed_signal_is_handed_back"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            lock().next_thread_id = 11;
+            let a = auto_event(&mut ctx);
+            let w = spawn_waiter(9, vec![a.to_raw()], u32::MAX, &W);
+            Sleep(&mut ctx, 30);
+            spawn_waiter(10, vec![a.to_raw()], u32::MAX, &X);
+            Sleep(&mut ctx, 30);
+            // The signal goes to W (first blocked), which is terminated before it runs.
+            assert!(SetEvent(&mut ctx, a));
+            assert!(TerminateThread(&mut ctx, w, 1));
+            settle(&mut ctx, || X.load(Ordering::SeqCst) != PENDING);
+            assert_eq!(
+                X.load(Ordering::SeqCst),
+                0,
+                "X gets the signal W didn't claim"
+            );
+            assert_eq!(W.load(Ordering::SeqCst), PENDING);
+            assert_eq!(WaitForSingleObject(&mut ctx, a, 0), WAIT_TIMEOUT);
         },
     );
 }
