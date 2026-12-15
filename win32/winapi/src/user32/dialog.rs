@@ -1162,47 +1162,42 @@ pub fn GetDlgItemInt(
 /// strtoul accepts a '-' and negates the value modulo 2^32.
 // FreeBSD: lib/libc/stdlib/strtol.c, strtoul.c (the rules; written from them)
 fn dlg_item_int(s: &[u8], signed: bool) -> Option<u32> {
-    let mut i = 0;
-    while s
-        .get(i)
-        .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
-    {
-        i += 1;
-    }
-    let neg = match s.get(i) {
+    let mut rest = s
+        .iter()
+        .copied()
+        .skip_while(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        .peekable();
+    let neg = match rest.peek() {
         Some(b'-') => {
-            i += 1;
+            rest.next();
             true
         }
         Some(b'+') => {
-            i += 1;
+            rest.next();
             false
         }
         _ => false,
     };
-    let start = i;
+    let mut digits = 0usize;
     let mut acc: u64 = 0;
-    let mut over = false;
-    while let Some(c) = s.get(i).filter(|c| c.is_ascii_digit()) {
-        acc = acc.saturating_mul(10).saturating_add(u64::from(c - b'0'));
-        over |= acc > u64::from(u32::MAX) + 1;
-        i += 1;
+    for c in rest.take_while(u8::is_ascii_digit) {
+        digits = digits.saturating_add(1);
+        acc = acc
+            .saturating_mul(10)
+            .saturating_add(u64::from(c.saturating_sub(b'0')));
     }
-    if i == start {
+    if digits == 0 {
         return None;
     }
     if signed {
-        let limit = if neg { 1u64 << 31 } else { (1u64 << 31) - 1 };
-        if over || acc > limit {
-            return None;
-        }
-        let v = acc as i64;
-        Some((if neg { -v } else { v }) as i32 as u32)
-    } else {
-        if over || acc > u64::from(u32::MAX) {
+        let limit: u64 = if neg { 0x8000_0000 } else { 0x7fff_ffff };
+        if acc > limit {
             return None;
         }
         let v = acc as u32;
+        Some(if neg { v.wrapping_neg() } else { v })
+    } else {
+        let v = u32::try_from(acc).ok()?;
         Some(if neg { v.wrapping_neg() } else { v })
     }
 }
