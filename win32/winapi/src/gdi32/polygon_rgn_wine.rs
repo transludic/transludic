@@ -276,9 +276,13 @@ fn coalesce(rects: &mut Vec<RECT>, prev_start: usize, cur_start: usize) -> usize
             p.bottom = bottom;
         }
     }
-    if cur_start <= cur && cur <= rects.len() {
-        rects.drain(cur_start..cur);
-    }
+    // The current band's rectangles (cur_start..cur) go.
+    let mut i = 0usize;
+    rects.retain(|_| {
+        let keep = i < cur_start || i >= cur;
+        i = i.saturating_add(1);
+        keep
+    });
     if cur == end { prev_start } else { ret }
 }
 
