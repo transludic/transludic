@@ -725,9 +725,21 @@ fn cmos(index: u8) -> u8 {
 /// tinted. So each read also moves the scan line's clock by the pulse's width: a poll can't step
 /// over the pulse, a wait takes at most 8 reads however coarse the clock, and a palette takes
 /// 1.5-4 ms, about what it took on the hardware.
+static RETRACE: Retrace = Retrace::new();
+
 fn vga_status() -> u8 {
-    static RETRACE: Retrace = Retrace::new();
     RETRACE.status(host::host().time_ns() as u64)
+}
+
+/// Host ns from `host_ns` until the retrace bit (3DAh bit 3) next changes (idle.rs).
+pub fn retrace_change_in(host_ns: u64) -> u64 {
+    RETRACE.change_in(host_ns)
+}
+
+/// The next poll_host reads the host's input at once (an idle wait ended early for it).
+pub fn poll_soon() {
+    let mut st = state();
+    st.hw.last_poll = st.hw.last_poll.wrapping_sub(4);
 }
 
 /// The 3DAh timing state (vga_status): the frame of the last read and whether it reported the
@@ -756,12 +768,26 @@ impl Retrace {
         }
     }
 
+    const FRAME_NS: u64 = 14_285_714;
+    const RETRACE_NS: u64 = 700_000;
+
+    /// Host ns from `host_ns` until the retrace begins or ends (the frame clock's next edge).
+    pub(crate) fn change_in(&self, host_ns: u64) -> u64 {
+        let now = host_ns.saturating_sub(self.phase.load(Ordering::Relaxed));
+        let t = now.checked_rem(Self::FRAME_NS).unwrap_or(0);
+        if t < Self::RETRACE_NS {
+            Self::RETRACE_NS.saturating_sub(t)
+        } else {
+            Self::FRAME_NS.saturating_sub(t)
+        }
+    }
+
     // provenance: clean IBM VGA Technical Reference (Input Status Register One, 3DAh)
     pub(crate) fn status(&self, host_ns: u64) -> u8 {
-        const FRAME_NS: u64 = 14_285_714;
+        const FRAME_NS: u64 = Retrace::FRAME_NS;
         const LINE_NS: u64 = 31_746;
         const PULSE_NS: u64 = 4_000;
-        const RETRACE_NS: u64 = 700_000;
+        const RETRACE_NS: u64 = Retrace::RETRACE_NS;
         const STALL_NS: u64 = 2_000_000;
         let gap = host_ns.saturating_sub(self.last_ns.swap(host_ns, Ordering::Relaxed));
         let now = host_ns.saturating_sub(self.phase.load(Ordering::Relaxed));
@@ -840,7 +866,12 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         }
         0x21 => st.hw.pic.mask[0],
         0xa1 => st.hw.pic.mask[1],
-        0x40..=0x43 => st.hw.pit.in_(port),
+        0x40..=0x42 => {
+            drop(st);
+            super::idle::poll(ctx, super::idle::Poll::Pit);
+            state().hw.pit.in_(port)
+        }
+        0x43 => st.hw.pit.in_(port),
         0x60 => st.hw.read_60(),
         // Port B: the gate and speaker bits, the refresh toggle and channel 2's output.
         0x61 => st.hw.read_61_at(host::host().time_ns()),
@@ -862,6 +893,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
             st.vga.attr_flip = false;
             drop(st);
             // Programs spin on the retrace: let time pass for them.
+            super::idle::poll(ctx, super::idle::Poll::Retrace);
             super::deliver_pending(ctx);
             return vga_status() as u32;
         }
@@ -914,6 +946,9 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     }
     let v = value as u8;
     crate::services::note_port(port, true);
+    if !state().in_irq {
+        super::idle::port_written(port, v);
+    }
     if stats::on() {
         match port {
             0x22c | 0x24c => stats::count(Stat::Dsp),

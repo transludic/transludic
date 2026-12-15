@@ -26,6 +26,7 @@ mod exc;
 pub(crate) mod files;
 mod fm;
 pub(crate) mod hw;
+pub(crate) mod idle;
 pub(crate) mod int21;
 mod opl3;
 mod pace;
@@ -674,6 +675,8 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
         0x33 => bios::int33(ctx),
         0x2f => bios::int2f(ctx),
         0x15 => bios::int15(ctx),
+        // DOS idle (RBIL INT 28): no TSR hooks it unless the program did; the program is idle.
+        0x28 if state().pm_vectors[0x28].1 == DEFAULT_HANDLER => idle::poll(ctx, idle::Poll::Yield),
         // int 6 (RBIL INT 06: the CPU's invalid-opcode exception). An `int 6` instruction is a
         // software interrupt, not the exception: it runs the protected-mode handler the
         // program installed, else is reflected to real mode, whose vector 6 is the BIOS's
@@ -864,6 +867,8 @@ pub fn deliver_pending(ctx: &mut Context) {
     if DELIVERING.swap(1, Ordering::Relaxed) != 0 {
         return;
     }
+    // Not the program's own time between its polls (idle.rs).
+    let started = host::host().time_ns();
     hw::poll_host(ctx);
     status_log(ctx);
     loop {
@@ -949,6 +954,17 @@ pub fn deliver_pending(ctx: &mut Context) {
     }
     DELIVERING.store(0, Ordering::Relaxed);
     hw::update_ticker(&state().hw);
+    idle::exclude(host::host().time_ns().saturating_sub(started));
+}
+
+/// Hardware interrupts delivered so far (idle.rs halt).
+pub(crate) fn irqs_delivered() -> u32 {
+    IRQS.load(Ordering::Relaxed)
+}
+
+/// Whether deliver_pending is running (an interrupt handler or the host's work).
+pub(crate) fn delivering() -> bool {
+    DELIVERING.load(Ordering::Relaxed) != 0
 }
 
 /// THESEUS_WATCH=hex: a guest address whose u32 is checked at every interrupt (debugging).

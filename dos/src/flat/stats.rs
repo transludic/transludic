@@ -39,6 +39,9 @@ pub enum Stat {
     /// Writes to the Sound Blaster's DSP (2x Ch) and to the OPL (388h-38Bh, 2x0h-2x3h, 2x8h-2x9h).
     Dsp,
     Opl,
+    /// Poll idle waits (idle.rs) and their total time in microseconds.
+    IdleWaits,
+    IdleUs,
     Count,
 }
 
@@ -63,6 +66,8 @@ const NAMES: [&str; Stat::Count as usize] = [
     "rmirq",
     "dsp",
     "opl",
+    "iwaits",
+    "iwait_us",
 ];
 
 static COUNTS: [AtomicU32; Stat::Count as usize] =

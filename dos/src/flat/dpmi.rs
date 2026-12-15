@@ -543,6 +543,15 @@ impl runtime::interp_api::RealHost for DosRealHost {
         (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode) = saved;
     }
 
+    /// `sti; hlt` (issue 1718): wait for the next interrupt (idle.rs halt), delivered as `poll`
+    /// delivers them.
+    fn halt(&mut self, ctx: &mut Context, _ip: u16) -> bool {
+        let saved = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode);
+        super::idle::halt(ctx);
+        (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.real_mode) = saved;
+        true
+    }
+
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
         let v = (n as u32).wrapping_mul(4);
         let vector = (

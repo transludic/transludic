@@ -204,6 +204,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
     let ah = ctx.cpu.regs.get_ah();
     let al = ctx.cpu.regs.get_al();
     let edx = ctx.cpu.regs.edx;
+    super::idle::dos_call(ah);
     if let Some(segs) = sim.as_deref_mut() {
         if sim_service(ctx, ah, al, segs).is_some() {
             return;
@@ -308,6 +309,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
         }
         // Time.
         0x2c => {
+            // A clock read: the program may be watching it (idle.rs).
+            super::idle::poll(ctx, super::idle::Poll::Clock);
             let (h, m, s, cs) = bios::time();
             ctx.cpu.regs.set_ch(h);
             ctx.cpu.regs.set_cl(m);

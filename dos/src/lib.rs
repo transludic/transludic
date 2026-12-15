@@ -507,6 +507,8 @@ fn service_body(ctx: &mut Context, n: u8) -> Option<Cont> {
             // ignore the error; RBIL INT 24).
             0x03 | 0x1b | 0x1c | 0x23 => {}
             0x24 => ctx.cpu.regs.set_al(0),
+            // DOS idle (RBIL INT 28): the program is idle (idle.rs).
+            0x28 => flat::idle::poll(ctx, flat::idle::Poll::Yield),
             // int 20h (RBIL INT 20, the PSP's first bytes): terminate with code 0.
             0x20 => flat::exit(0),
             _ => flat::info_once(format!(

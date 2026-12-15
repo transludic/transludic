@@ -1,0 +1,324 @@
+//! Idle detection for DOS programs (issue 1867): a program that polls for something to do with
+//! nothing else going on is busy-waiting, and here it waits instead.
+//!
+//! The model and its parameters are win32/winapi/src/idle.rs's (read its header): a poll waits
+//! when the program has done nothing but poll for a while: since the last frame it finished,
+//! file it read, key it got or port it wrote (`progress`), its polls have come close together
+//! (its own time between two polls at most `gap`; a longer stretch is work) for at least `spin`.
+//! The wait ends when the next timer interrupt is due (the PIT's channel 0, if the PIC lets it
+//! through), when input arrives (on the web; natively within the wait), or after at most `wait`.
+//! The interrupts that came due are delivered after it, as at any other poll.
+//!
+//! A DOS program's polls (RBIL, the IBM VGA and 8253 references):
+//! - int 16h 01h/11h finding no key; int 33h 0003h (position and buttons);
+//! - the VGA's input status (3DAh): a wait here also ends when the retrace bit next changes;
+//! - the PIT's counters (40h-42h; a latch command to 43h is part of the poll, not progress);
+//! - the time: int 1Ah 00h (the tick count), int 21h 2Ch;
+//! - int 28h (DOS idle) and int 2Fh 1680h (release the time slice): the program says it is idle,
+//!   so these wait at once.
+//!
+//! The time interrupt handlers and the host's work (input, presenting, audio) take between two
+//! polls is not the program's own (deliver_pending: `exclude`): SCUMM's timer handler plays its
+//! music there while the main loop polls. A program that waits on the BIOS tick count at
+//! 0040:006Ch reads memory, which can't be seen from here; it polls something else as well, or
+//! spins (issue 1867).
+//!
+//! Never while interrupts are off (nothing would end the wait), inside an interrupt handler
+//! (in_irq; the mouse handler runs inside deliver_pending), or during a frame's wait (pace.rs).
+//!
+//! THESEUS_DOS_POLL_IDLE=0 turns waiting off; THESEUS_DOS_POLL_IDLE=<spin>,<gap>,<wait>,
+//! <clock_gap> (µs) tunes it. THESEUS_DOS_STATS=1 counts the waits (iwaits, iwait_us).
+
+use std::cell::Cell;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use runtime::Context;
+
+use super::state;
+use super::stats::{self, Stat};
+
+/// What polled.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Poll {
+    /// int 16h 01h/11h finding no key.
+    Key,
+    /// int 33h 0003h.
+    Mouse,
+    /// Port 3DAh (3BAh).
+    Retrace,
+    /// The PIT's counters.
+    Pit,
+    /// The time: int 1Ah 00h, int 21h 2Ch.
+    Clock,
+    /// int 28h, int 2Fh 1680h.
+    Yield,
+}
+
+struct Config {
+    on: bool,
+    spin_us: u64,
+    gap_us: u64,
+    clock_gap_us: u64,
+    wait_us: u64,
+}
+
+/// The host clock's step (µs): a coarse clock (a browser's performance.now()) reads a short gap
+/// between polls as 0 or one step, so a gap of up to two steps isn't taken for work (as idle.rs).
+fn clock_step_us() -> u64 {
+    let mut step = u64::MAX;
+    for _ in 0..3 {
+        let t0 = host::host().real_time_ns();
+        let mut t = t0;
+        for _ in 0..1_000_000 {
+            t = host::host().real_time_ns();
+            if t != t0 {
+                break;
+            }
+        }
+        step = step.min(t.saturating_sub(t0).div_ceil(1000));
+    }
+    step.clamp(1, 10_000)
+}
+
+static CONFIG: LazyLock<Config> = LazyLock::new(|| {
+    let spec = host::env_var("THESEUS_DOS_POLL_IDLE").unwrap_or_default();
+    let mut v = spec.split(',').map(|s| s.trim().parse::<u64>().ok());
+    let mut next = |default| v.next().flatten().unwrap_or(default);
+    // idle.rs's defaults: spin 500 µs, gap 100 µs, wait 1 ms, clock gap 20 µs.
+    let (spin_us, gap_us, wait_us, clock_gap_us) = (next(500), next(100), next(1000), next(20));
+    // On the virtual clock time stands still between waits: every poll would look like a spin.
+    let on = spec.trim() != "0" && !host::vclock::on();
+    let step = if on { clock_step_us() } else { 1 };
+    Config {
+        on,
+        spin_us,
+        gap_us: gap_us.max(step.saturating_mul(2)),
+        clock_gap_us: clock_gap_us.max(step.saturating_mul(2)),
+        wait_us,
+    }
+});
+
+/// The program's run of polls (host µs).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Streak {
+    /// When the run began.
+    start: u64,
+    /// When the last poll returned.
+    last: u64,
+    /// Something not a poll happened since the last poll.
+    progress: bool,
+    /// `EXCLUDED` at the last poll.
+    excluded: u64,
+}
+
+impl Streak {
+    /// A poll at `now` (host µs), `excluded` the time not the program's own so far: part of the
+    /// run if the program's own time since the last poll is at most `gap`. Whether the program
+    /// has been spinning for `spin`.
+    fn poll(&mut self, now: u64, excluded: u64, spin: u64, gap: u64) -> bool {
+        let own = now
+            .saturating_sub(self.last)
+            .saturating_sub(excluded.saturating_sub(self.excluded));
+        if self.progress || own > gap {
+            self.start = now;
+            self.progress = false;
+        }
+        self.last = now;
+        self.excluded = excluded;
+        now.saturating_sub(self.start) >= spin
+    }
+}
+
+thread_local! {
+    static STREAK: Cell<Streak> = const { Cell::new(Streak { start: 0, last: 0, progress: false, excluded: 0 }) };
+    /// Host µs spent delivering interrupts and doing the host's work (deliver_pending).
+    static EXCLUDED: Cell<u64> = const { Cell::new(0) };
+    /// Waits so far (tests).
+    static WAITS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Waits since the last reset, and a fresh streak (svc_tests).
+#[cfg(test)]
+pub fn take_waits() -> u32 {
+    STREAK.set(Streak::default());
+    WAITS.replace(0)
+}
+
+fn now_us() -> u64 {
+    host::host().time_ns() / 1000
+}
+
+/// The program did something besides polling: a frame, a file read, a key, a port write.
+#[inline]
+pub fn progress() {
+    STREAK.with(|s| {
+        let mut streak = s.get();
+        streak.progress = true;
+        s.set(streak);
+    });
+}
+
+/// Time (host ns) that wasn't the program's own between two polls (deliver_pending).
+#[inline]
+pub fn exclude(ns: u64) {
+    EXCLUDED.set(EXCLUDED.get().saturating_add(ns / 1000));
+}
+
+/// A port write: progress, except a PIT latch command (part of a counter poll).
+// provenance: clean Intel 8253/8254 datasheet (control word: RW bits 00 = counter latch)
+#[inline]
+pub fn port_written(port: u16, v: u8) {
+    if !(port == 0x43 && v & 0x30 == 0) {
+        progress();
+    }
+}
+
+/// int 21h: file reads, writes and seeks are progress (DOS's console and clock calls are not).
+#[inline]
+pub fn dos_call(ah: u8) {
+    if matches!(ah, 0x3d | 0x3e | 0x3f | 0x40 | 0x42) {
+        progress();
+    }
+}
+
+/// Whether a wait here could end: interrupts on, not in a handler or a frame's wait.
+fn can_wait(ctx: &Context) -> bool {
+    if !runtime::dos::interrupts_enabled() || super::delivering() || super::pace::waiting() {
+        return false;
+    }
+    // Interpreted real-mode code (DPMI 0300h-0302h) keeps its IF in its own flags.
+    if super::dpmi::in_real_code() && ctx.cpu.real_mode && ctx.cpu.flags.bits() & 0x200 == 0 {
+        return false;
+    }
+    !state().in_irq
+}
+
+/// The program polled `what` and found nothing to do. If it has been spinning (or yields), wait
+/// for the next interrupt or input (see the top), then deliver what came due.
+pub fn poll(ctx: &mut Context, what: Poll) {
+    let config = &*CONFIG;
+    if !config.on || !can_wait(ctx) {
+        return;
+    }
+    let now = now_us();
+    let gap = match what {
+        Poll::Key | Poll::Mouse | Poll::Yield => config.gap_us,
+        Poll::Retrace | Poll::Pit | Poll::Clock => config.clock_gap_us,
+    };
+    let mut streak = STREAK.get();
+    let spinning = streak.poll(now, EXCLUDED.get(), config.spin_us, gap);
+    STREAK.set(streak);
+    if spinning || what == Poll::Yield {
+        wait(ctx, what);
+    }
+}
+
+fn wait(ctx: &mut Context, what: Poll) {
+    // What is already due first: the wait is for the interrupt after it.
+    super::deliver_pending(ctx);
+    let now = host::host().time_ns();
+    let mut until = now.saturating_add(CONFIG.wait_us.saturating_mul(1000));
+    if let Some(tick) = state().hw.next_tick_ns() {
+        until = until.min(tick);
+    }
+    if what == Poll::Retrace {
+        until = until.min(now.saturating_add(super::hw::retrace_change_in(now)));
+    }
+    let ns = until.saturating_sub(now);
+    if ns == 0 {
+        return;
+    }
+    host::sleep_or_input(Duration::from_nanos(ns));
+    runtime::tsc_resync();
+    let waited = host::host().time_ns().saturating_sub(now);
+    // Input that ended the wait early is read now, not at poll_host's next 4 ms.
+    if waited < ns {
+        super::hw::poll_soon();
+    }
+    super::deliver_pending(ctx);
+    let end = now_us();
+    STREAK.with(|s| {
+        let mut streak = s.get();
+        streak.last = end;
+        streak.excluded = EXCLUDED.get();
+        s.set(streak);
+    });
+    WAITS.set(WAITS.get().saturating_add(1));
+    stats::count(Stat::IdleWaits);
+    stats::add(
+        Stat::IdleUs,
+        (waited / 1000).min(u64::from(u32::MAX)) as u32,
+    );
+}
+
+/// HLT with interrupts on (runtime::dos::halt; issue 1718): wait until an interrupt has been
+/// delivered, at most a default BIOS tick (55 ms: with every IRQ masked nothing would come,
+/// and the program's `sti; hlt` loop looks again).
+pub fn halt(ctx: &mut Context) {
+    let before = super::irqs_delivered();
+    let start = host::host().time_ns();
+    loop {
+        super::deliver_pending(ctx);
+        let now = host::host().time_ns();
+        if super::irqs_delivered() != before || now.saturating_sub(start) >= 55_000_000 {
+            return;
+        }
+        let mut until = now.saturating_add(1_000_000);
+        if let Some(tick) = state().hw.next_tick_ns() {
+            until = until.min(tick);
+        }
+        host::sleep_or_input(Duration::from_nanos(until.saturating_sub(now).max(50_000)));
+        super::hw::poll_soon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streak_spins_after_close_polls() {
+        let mut s = Streak::default();
+        assert!(!s.poll(1000, 0, 500, 100));
+        assert!(!s.poll(1050, 0, 500, 100));
+        let mut t = 1050;
+        while t < 1500 {
+            t += 50;
+            s.poll(t, 0, 500, 100);
+        }
+        assert!(s.poll(t + 50, 0, 500, 100));
+    }
+
+    #[test]
+    fn streak_work_or_progress_restarts() {
+        let mut s = Streak::default();
+        for t in (0..=600).step_by(50) {
+            s.poll(t, 0, 500, 100);
+        }
+        assert!(s.poll(650, 0, 500, 100));
+        // 200 µs of the program's own work between two polls: not a spin.
+        assert!(!s.poll(850, 0, 500, 100));
+        // ... unless it was an interrupt handler's (excluded).
+        let mut s = Streak::default();
+        for t in (0..=600).step_by(50) {
+            s.poll(t, 0, 500, 100);
+        }
+        assert!(s.poll(850, 180, 500, 100));
+        s.progress = true;
+        assert!(!s.poll(860, 180, 500, 100));
+    }
+
+    #[test]
+    fn pit_latch_is_not_progress() {
+        STREAK.set(Streak::default());
+        port_written(0x43, 0x00);
+        port_written(0x43, 0x40);
+        assert!(!STREAK.get().progress);
+        port_written(0x43, 0x36);
+        assert!(STREAK.get().progress);
+        STREAK.set(Streak::default());
+        port_written(0x3c9, 0x3f);
+        assert!(STREAK.get().progress);
+    }
+}
