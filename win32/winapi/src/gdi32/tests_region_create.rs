@@ -1,0 +1,135 @@
+//! ExtCreateRegion and CreatePolyPolygonRgn: Wine's dlls/gdi32/tests/clipping.c
+//! test_ExtCreateRegion (lines 177-262) and test_CreatePolyPolygonRgn (lines 514-559). Expected
+//! values are the test's (Windows': the todo_wine checks at 228-231 included).
+// provenance: wine-data dlls/gdi32/tests/clipping.c (ported checks: attribution only)
+
+use runtime::Context;
+
+use crate::{
+    Ptr, RECT,
+    gdi32::{self, HRGN, NULLREGION, SIMPLEREGION},
+};
+
+const RGN: u32 = 0x3f_0000;
+const XFORM: u32 = 0x3f_1000;
+const OUT: u32 = 0x3f_2000;
+const PTS: u32 = 0x3f_3000;
+const COUNTS: u32 = 0x3f_4000;
+const HEADER: u32 = 32; // sizeof(RGNDATAHEADER)
+const RGN_SIZE: u32 = HEADER + 2 * 16; // the test's union: a header and two RECTs
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+fn setup() -> Context {
+    let mut ctx = crate::test_util::context_of(4 << 20);
+    crate::kernel32::init_state(0, 0..0);
+    ctx.memory.null_page = false;
+    ctx
+}
+
+fn ext(ctx: &mut Context, xform: u32, count: u32, data: u32) -> HRGN {
+    crate::kernel32::SetLastError(ctx, 0xdead_beef);
+    gdi32::ExtCreateRegion(ctx, xform, count, data)
+}
+
+/// verify_region: the region's box (GetRgnBox) is `rc`, and it is one rectangle (none when empty).
+fn verify(ctx: &mut Context, hrgn: HRGN, rc: RECT) {
+    assert!(!hrgn.is_null());
+    let kind = gdi32::GetRgnBox(ctx, hrgn, Ptr::new(OUT));
+    let empty = rc.left == rc.right || rc.top == rc.bottom;
+    assert_eq!(kind, if empty { NULLREGION } else { SIMPLEREGION });
+    assert_eq!(
+        ctx.memory.read::<[i32; 4]>(OUT),
+        [rc.left, rc.top, rc.right, rc.bottom]
+    );
+    let words: [u32; 2] = [
+        gdi32::GetRegionData(ctx, hrgn, 0, 0),
+        u32::from(!empty) * 16 + HEADER,
+    ];
+    assert_eq!(words[0], words[1], "GetRegionData's size");
+    gdi32::DeleteObject(ctx, hrgn);
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+#[test]
+fn ext_create_region() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::ext_create_region"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let empty = rect(0, 0, 0, 0);
+        let rc = rect(111, 222, 333, 444);
+        // NULL data (191-193).
+        assert!(ext(ctx, 0, 0, 0).is_null());
+        assert_eq!(crate::kernel32::GetLastError(ctx), ERROR_INVALID_PARAMETER);
+        // dwSize 0, iType 0 (195-205): refused, the error untouched.
+        ctx.memory.write::<[u32; 8]>(RGN, [0, 0, 0, 0, 0, 0, 0, 0]);
+        ctx.memory
+            .write::<[i32; 4]>(RGN + HEADER, [111, 222, 333, 444]);
+        assert!(ext(ctx, 0, RGN_SIZE, RGN).is_null());
+        assert_eq!(crate::kernel32::GetLastError(ctx), 0xdead_beef);
+        // dwSize sizeof(RGNDATAHEADER) - 1 (207-212).
+        ctx.memory.write::<u32>(RGN, HEADER - 1);
+        assert!(ext(ctx, 0, RGN_SIZE, RGN).is_null());
+        assert_eq!(crate::kernel32::GetLastError(ctx), 0xdead_beef);
+        // RDH_RECTANGLES, a full header: a count of the header alone is enough (214-223).
+        ctx.memory.write::<[u32; 2]>(RGN, [HEADER, 1]);
+        let h = ext(ctx, 0, HEADER, RGN);
+        verify(ctx, h, empty);
+        // A count below the header is refused, ERROR_INVALID_PARAMETER (225-231: todo_wine).
+        assert!(ext(ctx, 0, HEADER - 1, RGN).is_null());
+        assert_eq!(crate::kernel32::GetLastError(ctx), ERROR_INVALID_PARAMETER);
+        let h = ext(ctx, 0, RGN_SIZE, RGN);
+        verify(ctx, h, empty);
+        // One rectangle, rcBound left empty (239-247).
+        ctx.memory.write::<u32>(RGN + 8, 1);
+        let h = ext(ctx, 0, RGN_SIZE, RGN);
+        verify(ctx, h, rc);
+        // Through a 50% scale and (20, 40) (249-261).
+        ctx.memory
+            .write::<[f32; 6]>(XFORM, [0.5, 0.0, 0.0, 0.5, 20.0, 40.0]);
+        let h = ext(ctx, XFORM, RGN_SIZE, RGN);
+        verify(ctx, h, rect(76, 151, 187, 262));
+    });
+}
+
+#[test]
+fn create_poly_polygon_rgn_degenerate() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::create_poly_polygon_rgn_degenerate"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let cases: [(&[(i32, i32)], &[i32]); 5] = [
+                (&[(0, 0), (0, 0), (0, 0)], &[3]),
+                (&[(6, 6), (6, 6), (6, 6)], &[3]),
+                (&[(1, 0), (11, 0), (21, 0)], &[3]),
+                (&[(0, 0), (0, 0), (0, 0), (6, 6), (6, 6), (6, 6)], &[3, 3]),
+                // Points that overflow the edge table.
+                (&[(0, 0), (1, 0), (0, i32::MIN)], &[3]),
+            ];
+            for (n, (pts, counts)) in cases.iter().enumerate() {
+                for (i, &(x, y)) in pts.iter().enumerate() {
+                    ctx.memory.write::<[i32; 2]>(PTS + 8 * i as u32, [x, y]);
+                }
+                for (i, &c) in counts.iter().enumerate() {
+                    ctx.memory.write::<i32>(COUNTS + 4 * i as u32, c);
+                }
+                let h = gdi32::CreatePolyPolygonRgn(ctx, PTS, COUNTS, counts.len() as i32, 1);
+                assert!(!h.is_null(), "case {n}: region must not be NULL");
+                assert_eq!(
+                    gdi32::GetRgnBox(ctx, h, Ptr::new(OUT)),
+                    NULLREGION,
+                    "case {n}"
+                );
+                gdi32::DeleteObject(ctx, h);
+            }
+        },
+    );
+}

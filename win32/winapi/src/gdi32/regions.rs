@@ -162,3 +162,127 @@ pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
     }
     region_type(&r)
 }
+
+/// The i32s at `addr`, little-endian (None: not all in guest memory).
+fn guest_i32s(ctx: &Context, addr: u32, n: usize) -> Option<Vec<i32>> {
+    let bytes = crate::guest::bytes(&ctx.memory, addr, n.checked_mul(4)?)?;
+    Some(
+        bytes
+            .chunks(4)
+            .map(|w| {
+                let mut b = [0u8; 4];
+                for (d, s) in b.iter_mut().zip(w) {
+                    *d = *s;
+                }
+                i32::from_le_bytes(b)
+            })
+            .collect(),
+    )
+}
+
+/// Wine: dlls/gdi32/objects.c ExtCreateRegion (NULL data: 0, ERROR_INVALID_PARAMETER) ->
+/// dlls/win32u/region.c NtGdiExtCreateRegion: a dwSize under sizeof(RGNDATAHEADER) is 0 with the
+/// error untouched; another iType is only warned about; nCount rectangles at Buffer (offset 32),
+/// the empty ones skipped, OR'd together; with an XFORM each rectangle's corners go through it
+/// and are filled as a WINDING polygon (polygon_rgn_wine.rs). Windows, unlike Wine, refuses a
+/// `count` under sizeof(RGNDATAHEADER) with ERROR_INVALID_PARAMETER (dlls/gdi32/tests/clipping.c
+/// 225-231, todo_wine); the count isn't otherwise checked against nCount (Wine doesn't).
+#[win32_derive::dllexport]
+pub fn ExtCreateRegion(ctx: &mut Context, lpx: u32, nCount: u32, lpData: u32) -> HRGN {
+    const HEADER: u32 = 32; // sizeof(RGNDATAHEADER)
+    if lpData == 0 || nCount < HEADER {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HRGN::null();
+    }
+    let Some(head) = guest_i32s(ctx, lpData, 8) else {
+        crate::guest::bad_pointer("ExtCreateRegion", lpData);
+        return HRGN::null();
+    };
+    let rect_count = head.get(2).map_or(0, |&n| n as u32 as usize);
+    let len = rect_count
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(HEADER as usize));
+    let Some(bytes) = len.and_then(|len| crate::guest::bytes(&ctx.memory, lpData, len)) else {
+        crate::guest::bad_pointer("ExtCreateRegion", lpData);
+        return HRGN::null();
+    };
+    let Some(plain) = Region::from_rgndata(bytes) else {
+        return HRGN::null(); // dwSize too small: no error set (Wine)
+    };
+    let r = if lpx == 0 {
+        plain
+    } else {
+        let Some(xf) = guest_i32s(ctx, lpx, 6) else {
+            crate::guest::bad_pointer("ExtCreateRegion", lpx);
+            return HRGN::null();
+        };
+        let xf = [0, 1, 2, 3, 4, 5].map(|i| f32::from_bits(xf.get(i).map_or(0, |&v| v as u32)));
+        let Some(words) = guest_i32s(
+            ctx,
+            lpData.wrapping_add(HEADER),
+            rect_count.saturating_mul(4),
+        ) else {
+            return HRGN::null();
+        };
+        let rects: Vec<RECT> = words
+            .chunks(4)
+            .map(|w| RECT {
+                left: w.first().copied().unwrap_or(0),
+                top: w.get(1).copied().unwrap_or(0),
+                right: w.get(2).copied().unwrap_or(0),
+                bottom: w.get(3).copied().unwrap_or(0),
+            })
+            .collect();
+        super::polygon_rgn_wine::transformed_rects(&rects, &xf)
+    };
+    gdi32::lock().objects.add(Object::Region(r))
+}
+
+/// Wine: dlls/gdi32/objects.c CreatePolyPolygonRgn -> dlls/win32u/painting.c NtGdiPolyPolyDraw
+/// (NtGdiPolyPolygonRgn) -> dlls/win32u/region.c create_polypolygon_region
+/// (polygon_rgn_wine.rs): `nCount` polygons of `lpPolyCounts` points each from `lppt`, filled
+/// ALTERNATE (any mode but WINDING) or WINDING. Polygons of fewer than 3 distinct rows make an
+/// empty region, not NULL. NULL when the counts or a point aren't in guest memory.
+#[win32_derive::dllexport]
+pub fn CreatePolyPolygonRgn(
+    ctx: &mut Context,
+    lppt: u32,
+    lpPolyCounts: u32,
+    nCount: i32,
+    iMode: i32,
+) -> HRGN {
+    let n = usize::try_from(nCount).unwrap_or(0);
+    let Some(counts) = guest_i32s(ctx, lpPolyCounts, n) else {
+        crate::guest::bad_pointer("CreatePolyPolygonRgn", lpPolyCounts);
+        return HRGN::null();
+    };
+    polypolygon(ctx, lppt, &counts, iMode)
+}
+
+/// Wine: dlls/gdi32/objects.c CreatePolygonRgn: CreatePolyPolygonRgn of the one polygon.
+#[win32_derive::dllexport]
+pub fn CreatePolygonRgn(ctx: &mut Context, lppt: u32, cPoints: i32, iMode: i32) -> HRGN {
+    polypolygon(ctx, lppt, &[cPoints], iMode)
+}
+
+fn polypolygon(ctx: &mut Context, lppt: u32, counts: &[i32], mode: i32) -> HRGN {
+    let mem = &ctx.memory;
+    let pt = |i: isize| {
+        let off = u32::try_from(i).ok()?.checked_mul(8)?;
+        let [x, y] = guest_i32s_mem(mem, lppt.checked_add(off)?)?;
+        Some(crate::POINT { x, y })
+    };
+    let Some(r) = super::polygon_rgn_wine::polypolygon_region(counts, mode, pt) else {
+        crate::guest::bad_pointer("CreatePolyPolygonRgn", lppt);
+        return HRGN::null();
+    };
+    gdi32::lock().objects.add(Object::Region(r))
+}
+
+/// One POINT's two i32s at `addr`.
+fn guest_i32s_mem(mem: &runtime::Memory, addr: u32) -> Option<[i32; 2]> {
+    let b = crate::guest::bytes(mem, addr, 8)?;
+    let x = i32::from_le_bytes(b.get(0..4)?.try_into().ok()?);
+    let y = i32::from_le_bytes(b.get(4..8)?.try_into().ok()?);
+    Some([x, y])
+}

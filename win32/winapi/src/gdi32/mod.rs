@@ -94,6 +94,7 @@ mod unimpl;
 pub use unimpl::*;
 mod palette;
 pub use palette::*;
+mod polygon_rgn_wine;
 mod stretch_wine;
 pub use stretch_wine::*;
 mod regions;
@@ -103,6 +104,8 @@ pub use bounds::*;
 mod clip_region;
 #[cfg(test)]
 mod tests_bounds;
+#[cfg(test)]
+mod tests_region_create;
 pub use clip_region::*;
 mod ddb_bits;
 pub use ddb_bits::*;
