@@ -343,3 +343,34 @@ fn stencil_survives_a_depth_write_lock() {
         },
     );
 }
+
+/// A CPU-written 24-bit depth goes up exactly through the stencil-keeping upload (draw_depth),
+/// 0xffffff (the far plane, what a clear to 1.0 leaves) and the values just under it included:
+/// after a draw elsewhere each reads back as written. Expected values: the values written (a
+/// D3DFMT_D24S8 Z-buffer holds the 24 bits it is given).
+#[test]
+fn cpu_written_depth_goes_up_exactly() {
+    in_own_process(
+        concat!(module_path!(), "::cpu_written_depth_goes_up_exactly"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let z = z_surface(ctx, dd, 32, 0xffff_ff00, 0xff);
+            let (dev, _vp) = device_on(ctx, dd, z);
+            const VALUES: [u32; 10] = [
+                0xff_ffff, 0xff_fffe, 0xff_fffd, 0xff_fff0, 0xc0_0001, 0x80_0001, 0x80_0000,
+                0x7f_ffff, 0x12_3456, 0x00_0001,
+            ];
+            for (i, v) in VALUES.iter().enumerate() {
+                z_px(ctx, z, 50 + i as u32, 50, 4, Some(v << 8 | 0x5a));
+            }
+            draw(ctx, dev);
+            let got: Vec<u32> = (0..VALUES.len())
+                .map(|i| z_px(ctx, z, 50 + i as u32, 50, 4, None) >> 8)
+                .collect();
+            assert_eq!(got, VALUES.to_vec());
+            IDirect3DDevice2::Release(ctx, dev);
+        },
+    );
+}

@@ -3370,6 +3370,14 @@ pub fn write_depth(
 /// write_depth for a depth-stencil texture whose stencil stays the GPU's: the 24-bit values go
 /// up in an RGBA8 texture (read_depth's packing) and a full-screen triangle writes them as
 /// gl_FragDepth into level `level` of `tex`, stencil and colour untouched.
+///
+/// The depth written for v is exact: GL stores round(f x 0xffffff) (or truncates), and
+/// v / 0xffffff in float32 lands within half a step of v, so near 1.0 it can come out
+/// v - 1 (0xffffff as 0xfffffe: a far-plane LESSEQUAL draw then fails). f is instead the
+/// float nearest the middle of v's interval, (v + 0.5) / 2^24, which maps to v + 0.5 -
+/// (v + 0.5) / 2^24, inside (v, v + 0.5) under either rule: exactly (2v + 1) x 2^-25 below
+/// 2^23, and (v + 1) x 2^-24 from there (float32's step; v + 1 - (v + 1) / 2^24 is then
+/// within [v, v + 0.5), v = 0xffffff giving 1.0).
 fn draw_depth(
     ctx: &Context,
     b: &mut Backend,
@@ -3383,7 +3391,7 @@ fn draw_depth(
     const RGBA8: u32 = 0x8058;
     const ALWAYS: u32 = 0x0207;
     const VS: &str = "#version 300 es\nvoid main() {\n    gl_Position = vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0);\n}\n";
-    const FS: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D d;\nvoid main() {\n    uvec4 c = uvec4(round(texelFetch(d, ivec2(gl_FragCoord.xy), 0) * 255.0));\n    uint v = (c.r << 16u) | (c.g << 8u) | c.b;\n    gl_FragDepth = float(v) / 16777215.0;\n}\n";
+    const FS: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D d;\nvoid main() {\n    uvec4 c = uvec4(round(texelFetch(d, ivec2(gl_FragCoord.xy), 0) * 255.0));\n    uint v = (c.r << 16u) | (c.g << 8u) | c.b;\n    gl_FragDepth = v >= 0x800000u ? float(v + 1u) * 5.9604644775390625e-8 : float(2u * v + 1u) * 2.98023223876953125e-8;\n}\n";
     let _ = ctx;
     let px: Vec<u8> = depth
         .iter()
@@ -3453,6 +3461,9 @@ fn draw_depth(
                 gl.disable(cap);
             }
             gl.enable(DEPTH_TEST);
+            // gl_FragDepth is window depth as is, but a guest viewport's MinZ/MaxZ stays out
+            // of the way all the same (apply_view sets it again at the next draw).
+            gl.depth_range_f32(0.0, 1.0);
             gl.depth_func(ALWAYS);
             gl.depth_mask(true);
             gl.color_mask(false, false, false, false);
