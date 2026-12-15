@@ -89,7 +89,9 @@ fn register(list: &mut Vec<Registered>, dev: Registered) {
             list.remove(at);
         }
     } else if same {
-        list[at] = dev;
+        if let Some(d) = list.get_mut(at) {
+            *d = dev;
+        }
     } else {
         list.insert(at, dev);
     }
@@ -233,16 +235,17 @@ pub fn GetRawInputData(
         0
     };
     if pData == 0 {
-        ctx.memory.write::<u32>(pcbSize, HEADER_SIZE + size);
+        ctx.memory
+            .write::<u32>(pcbSize, HEADER_SIZE.wrapping_add(size));
         return 0;
     }
-    if ctx.memory.read::<u32>(pcbSize) < HEADER_SIZE + size {
+    if ctx.memory.read::<u32>(pcbSize) < HEADER_SIZE.wrapping_add(size) {
         crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return u32::MAX;
     }
     let header = [
         event.kind,
-        HEADER_SIZE + event.data.len() as u32,
+        HEADER_SIZE.wrapping_add(event.data.len() as u32),
         event.device,
         event.wparam,
     ];
@@ -252,9 +255,9 @@ pub fn GetRawInputData(
     }
     for (i, b) in event.data.iter().enumerate() {
         ctx.memory
-            .write::<u8>(pData.wrapping_add(HEADER_SIZE + i as u32), *b);
+            .write::<u8>(pData.wrapping_add(HEADER_SIZE.wrapping_add(i as u32)), *b);
     }
-    HEADER_SIZE + size
+    HEADER_SIZE.wrapping_add(size)
 }
 
 /// The registration of the host's mouse or keyboard, if any.
