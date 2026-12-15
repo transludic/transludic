@@ -566,7 +566,15 @@ fn fixed_to_moveable(ctx: &mut Context, p: u32, flags: u32) -> u32 {
         super::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    crate::guest::copy(&mut ctx.memory, q, p, size as usize);
+    if !crate::guest::copy(&mut ctx.memory, q, p, size as usize) {
+        // (Both are live heap blocks of `size` bytes, so this can't happen: if it does, the
+        // conversion is undone and `p` stays as it was, as when there's no room.)
+        log::error!("GlobalReAlloc(GMEM_MODIFY | GMEM_MOVEABLE): copy of {p:#x} to {q:#x} failed");
+        lock().process_heap.free(&mut ctx.memory, q);
+        free_entry(ctx, mem);
+        super::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     lock().process_heap.free(&mut ctx.memory, p);
     owner().remove(&p);
     owner().insert(q, nh);
