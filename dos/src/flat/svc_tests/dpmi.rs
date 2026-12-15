@@ -513,3 +513,59 @@ fn int31_0a00_0e00_0e01() {
         assert!(!cf(&c));
     });
 }
+
+/// A DOS/4G-style client sizing a pool from 0500h (issue 1860: the Earthworm Jim demo, replayed):
+/// after its 0x8000 and 0x65e000 blocks it reads 0500h (RBIL INT 31/AX=0500h: 00h the largest
+/// free block in bytes, 14h the free pages, 18h the total), keeps 512 KB of the largest block
+/// and asks for the rest as 64 KB blocks that each cost 0x11000; its C heap's later 0x8000
+/// block must still fit. The machine's default memory (16 MB) leaves that reserve; a 48 MB pool
+/// (a 64 MB guest's heap, the old default) doesn't, and the game stopped ("ABNORMAL
+/// TERMINATION"). The fields agree with the cap: free pages cover the largest block, the total
+/// fits under the machine's memory.
+#[test]
+fn int31_0500_sized_pool_keeps_its_reserve() {
+    fn replay(end: u32) -> (u32, bool) {
+        let mut c = ctx();
+        state().heap = crate::flat::dpmi::Arena::new(crate::flat::HEAP_START, end, 0x1000, 0);
+        let alloc = |c: &mut Context, size: u32| -> bool {
+            c.cpu.regs.set_bx((size >> 16) as u16);
+            c.cpu.regs.set_cx(size as u16);
+            call(c, 0x0501);
+            !cf(c)
+        };
+        assert!(alloc(&mut c, 0x1000) && alloc(&mut c, 0x8000) && alloc(&mut c, 0x65e000));
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x0500);
+        let largest = c.memory.read::<u32>(0x2000);
+        let free_pages = c.memory.read::<u32>(0x2014);
+        let total_pages = c.memory.read::<u32>(0x2018);
+        assert!(
+            free_pages * 4096 >= largest,
+            "free pages cover the largest block"
+        );
+        assert!(
+            crate::flat::HEAP_START + total_pages * 4096 <= end,
+            "the total fits under the machine's memory"
+        );
+        let blocks = largest.saturating_sub(0x8_0000) / 0x1_0000;
+        let failed = (0..blocks).filter(|_| !alloc(&mut c, 0x11000)).count() as u32;
+        let later = alloc(&mut c, 0x8000);
+        (failed, later)
+    }
+    run(|| {
+        let end = crate::flat::ram_end(None, 0x380_0000);
+        assert_eq!(end, crate::flat::DEFAULT_RAM_MB << 20);
+        assert_eq!(
+            replay(end),
+            (0, true),
+            "16 MB: every block fits, the reserve holds"
+        );
+    });
+    run(|| {
+        let (failed, later) = replay(0x380_0000);
+        assert!(
+            failed > 0 && !later,
+            "48 MB: the blocks eat the reserve ({failed} failed)"
+        );
+    });
+}
