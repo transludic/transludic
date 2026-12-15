@@ -2166,7 +2166,6 @@ kernel32/time.rs::DosDateTimeToFileTime::arith::(secs*10_000_000+UNIX_EPOCH_FILE
 kernel32/time.rs::DosDateTimeToFileTime::arith::1980+(date>>9) 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::days*86400+(time>>11)*3600+(time>>5&63)*60+(time&31)*2 1
 kernel32/time.rs::GetTickCount::arith::(crate::idle::clock_ns()/1_000_000) 1
-kernel32/time.rs::QueryPerformanceCounter::arith::crate::idle::clock_ns()/1_000_000 1
 kernel32/time.rs::civil_from_days::arith::(153*mp+2)/5 1
 kernel32/time.rs::civil_from_days::arith::(5*doy+2)/153 1
 kernel32/time.rs::civil_from_days::arith::(doe-doe/1460+doe/36524-doe/146_096)/365 1
