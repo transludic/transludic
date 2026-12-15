@@ -98,12 +98,12 @@ fn enum_windows_and_update_rgn() {
     );
 }
 
-/// The dialog item functions find no control (dialogs here have none; Wine's would forward to
-/// GetDlgItem's control and fail the same way without one: SendDlgItemMessageA 0,
-/// SetDlgItemTextA FALSE, GetDlgItemTextA 0 with an empty string); DefDlgProcA does
+/// The dialog item functions with no such control (Wine: dlls/user32/dialog.c, through
+/// GetDlgItem's control: SendDlgItemMessageA 0, SetDlgItemTextA FALSE, GetDlgItemTextA 0 with an
+/// empty string); DefDlgProcA does
 /// DefWindowProcA's part; IsDialogMessageA is FALSE for a message not for the dialog and TRUE,
 /// dispatched, for one that is (Wine: dlls/user32/dialog.c IsDialogMessageW); CreateCursor
-/// gives a handle that isn't NULL. Each logged with faked!.
+/// gives a handle that isn't NULL. The last two logged with faked!.
 #[test]
 fn dialog_functions_and_cursor() {
     in_own_process(
@@ -157,7 +157,7 @@ fn dialog_functions_and_cursor() {
                 0
             );
             let faked = crate::faked::snapshot();
-            for what in ["dialog item functions", "IsDialogMessage", "CreateCursor"] {
+            for what in ["IsDialogMessage", "CreateCursor"] {
                 assert!(
                     faked.iter().any(|(_, _, w, _)| w.starts_with(what)),
                     "{what} not logged"
