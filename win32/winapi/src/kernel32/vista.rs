@@ -680,7 +680,7 @@ pub fn SetFilePointerEx(
             return false;
         }
     };
-    let mut k = lock();
+    let mut k = super::file::lock_io(hFile.to_raw());
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);

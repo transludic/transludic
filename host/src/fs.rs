@@ -89,10 +89,15 @@ std::thread_local! {
 /// read on Windows blocks only its own thread, so the program's audio and timer threads run on
 /// (issue 1880).
 pub fn local_only<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ONLY.with(|l| l.replace(true));
-    let r = f();
-    LOCAL_ONLY.with(|l| l.set(was));
-    r
+    /// Puts the flag back however `f` ends (a panic unwinding through it too).
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_ONLY.with(|l| l.set(self.0));
+        }
+    }
+    let _restore = Restore(LOCAL_ONLY.with(|l| l.replace(true)));
+    f()
 }
 
 fn is_local_only() -> bool {
@@ -147,6 +152,12 @@ pub fn fetch(f: &Fetch) -> bool {
 #[cfg(not(target_family = "wasm"))]
 pub fn simulate_slow_fetch(ms: u32) {
     imp::SLOW_FETCH_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// As `simulate_slow_fetch`, for the next open (the web's open of a small file reads it whole).
+#[cfg(not(target_family = "wasm"))]
+pub fn simulate_slow_open(ms: u32) {
+    imp::SLOW_OPEN_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn remove_file(path: &Path) -> Result<()> {
@@ -354,9 +365,13 @@ mod imp {
     /// `super::simulate_slow_fetch`: a download the next read waits for (ms; 0: none).
     pub static SLOW_FETCH_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-    /// Native files are all here: only `simulate_slow_fetch` waits.
+    /// `super::simulate_slow_open`: a download the next open waits for (ms; 0: none).
+    pub static SLOW_OPEN_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Native files are all here: only `simulate_slow_fetch` and `simulate_slow_open` wait.
     pub fn fetch(_: &Fetch) -> bool {
-        let ms = SLOW_FETCH_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let ms = SLOW_FETCH_MS.swap(0, std::sync::atomic::Ordering::SeqCst)
+            + SLOW_OPEN_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(ms as u64));
         true
     }
@@ -466,6 +481,13 @@ mod imp {
     }
 
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
+        // (simulate_slow_open: the download this open waits for.)
+        if SLOW_OPEN_MS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            if is_local_only() {
+                return Err(would_block());
+            }
+            fetch(&Fetch::whole(path));
+        }
         if overlay_on() {
             let writes = options.write || options.create || options.create_new || options.truncate;
             match lookup(path) {
@@ -692,7 +714,10 @@ mod mem {
     /// A stand-in for the page in unit tests: the files it keeps, by path.
     #[cfg(not(target_family = "wasm"))]
     pub(super) mod page {
-        use std::{collections::BTreeMap, sync::Mutex};
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            sync::Mutex,
+        };
 
         pub static FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
@@ -708,11 +733,18 @@ mod mem {
             buf.copy_from_slice(&data[at..at + buf.len()]);
             true
         }
-        /// Everything here is local: 1 read, 2 not.
+        /// Paths whose local reads would wait for a download (3) until fetched (tests).
+        pub static NOT_HERE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+        /// 1 read, 2 not, 3 it would wait (NOT_HERE).
         pub fn read_file_local(path: &str, offset: Option<u64>, buf: &mut [u8]) -> i32 {
+            if NOT_HERE.lock().unwrap().contains(path) {
+                return 3;
+            }
             if read_file(path, offset, buf) { 1 } else { 2 }
         }
-        pub fn fetch_file(_path: &str, _offset: u64, _len: Option<u64>) -> bool {
+        pub fn fetch_file(path: &str, _offset: u64, _len: Option<u64>) -> bool {
+            NOT_HERE.lock().unwrap().remove(path);
             true
         }
         /// A test's hook, run as the page is given a new version of the path it names, before
@@ -1045,6 +1077,17 @@ mod mem {
                     i
                 }
                 None => {
+                    // A read that would wait for a download (local_only) changes nothing here:
+                    // no block evicted for it, no ghost, no growth. It's read before a victim is
+                    // chosen (into a buffer of its own: a refused page read may have written part).
+                    let size = BLOCK.min(len - n * BLOCK) as usize;
+                    let fresh = if is_local_only() {
+                        let mut data = vec![0; size];
+                        read_version(path, id, n * BLOCK, &mut data)?;
+                        Some(data)
+                    } else {
+                        None
+                    };
                     self.misses += 1;
                     if self.size == 0 {
                         self.size = fixed_blocks().unwrap_or(MIN_BLOCKS);
@@ -1086,11 +1129,15 @@ mod mem {
                     };
                     let block = &mut self.blocks[i];
                     block.key = (id, n);
-                    block.data.resize(BLOCK.min(len - n * BLOCK) as usize, 0);
-                    if let Err(e) = read_version(path, id, n * BLOCK, &mut block.data) {
-                        block.used = 0;
-                        block.key = (0, 0);
-                        return Err(e);
+                    if let Some(data) = fresh {
+                        block.data = data;
+                    } else {
+                        block.data.resize(size, 0);
+                        if let Err(e) = read_version(path, id, n * BLOCK, &mut block.data) {
+                            block.used = 0;
+                            block.key = (0, 0);
+                            return Err(e);
+                        }
                     }
                     self.index.insert((id, n), i);
                     i
@@ -1487,6 +1534,45 @@ mod mem {
         }
         fs().as_mut().unwrap().cwd = path;
         Ok(())
+    }
+
+    /// Issue 1880 review: a read refused because it would wait for a download (local_only) took
+    /// a block for itself first: it evicted a live block and recorded a ghost of it.
+    #[cfg(test)]
+    #[test]
+    fn a_refused_block_read_evicts_nothing() {
+        let (a, b) = ("/t_probe_evict/a.u", "/t_probe_evict/b.u");
+        for path in [a, b] {
+            page::FILES
+                .lock()
+                .unwrap()
+                .insert(path.into(), vec![7; 2 * BLOCK as usize]);
+            mount_remote(path, 2 * BLOCK);
+        }
+        let mut cache = BlockCache {
+            size: 2,
+            ..Default::default()
+        };
+        let len = 2 * BLOCK;
+        cache.block(a, 901, len, 0).unwrap();
+        cache.block(a, 901, len, 1).unwrap();
+        page::NOT_HERE.lock().unwrap().insert(b.into());
+        let e = super::local_only(|| cache.block(b, 902, len, 0).map(|_| ())).unwrap_err();
+        assert!(super::would_wait(&e), "{e}");
+        assert!(
+            cache.index.contains_key(&(901, 0)) && cache.index.contains_key(&(901, 1)),
+            "the cached blocks stay"
+        );
+        assert!(cache.ghosts.is_empty(), "no ghost: {:?}", cache.ghosts);
+        assert_eq!(
+            (cache.size, cache.misses),
+            (2, 2),
+            "no growth, no miss counted"
+        );
+        // Once fetched, the read takes the least recently used block.
+        page::fetch_file(b, 0, None);
+        assert_eq!(cache.block(b, 902, len, 0).unwrap()[0], 7);
+        assert!(!cache.index.contains_key(&(901, 0)) && cache.index.contains_key(&(902, 0)));
     }
 }
 
