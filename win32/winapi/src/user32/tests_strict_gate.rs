@@ -133,6 +133,11 @@ fn dialog_functions_and_cursor() {
             assert!(!SetDlgItemTextA(ctx, dlg, 100, text));
             assert_eq!(GetDlgItemTextA(ctx, dlg, 100, text, 8), 0);
             assert_eq!(ctx.memory.read::<u8>(text), 0);
+            // (Wine: dlls/user32/tests/dialog.c test_GetDlgItemText: a NULL dialog has no
+            // items, though top-level windows have id 0.)
+            crate::guest::write_bytes(&mut ctx.memory, text, b"Overwrite\0");
+            assert_eq!(GetDlgItemTextA(ctx, HWND::null(), 0, text, 8), 0);
+            assert_eq!(ctx.memory.read::<u8>(text), 0);
 
             // WM_SETTEXT through DefDlgProcA is DefWindowProcA's: the title is set.
             let title = STR + 0x300;
