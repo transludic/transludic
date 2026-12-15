@@ -318,6 +318,8 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
     );
     let pid = NEXT_ID.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
     cmd.env(PROCESS_ID_VAR, pid.to_string());
+    // The channel for requests into the child (xproc.rs: NtAllocateVirtualMemory of its handle).
+    let channel = super::xproc::prepare(&mut cmd);
     let child = cmd.spawn().map_err(|e| {
         log::warn!("CreateProcess({command_line:?}): {e}");
         ERROR_FILE_NOT_FOUND
@@ -326,6 +328,9 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         "CreateProcess({command_line:?}): host pid {}, process id {pid:#x}",
         child.id()
     );
+    if let Some(c) = channel {
+        c.spawned(pid);
+    }
     let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
         child: Some(child),
         pid,

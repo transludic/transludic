@@ -170,6 +170,43 @@ pub fn RtlInitAnsiString(ctx: &mut Context, target: u32, source: u32) {
     ctx.memory.write::<u32>(target.wrapping_add(4), source);
 }
 
+/// NtAllocateVirtualMemory: VirtualAlloc's allocation with NT's in/out base and size, in this
+/// process (NtCurrentProcess) or in a child process (the request runs there: kernel32/xproc.rs).
+// Wine: dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
+#[win32_derive::dllexport]
+pub fn NtAllocateVirtualMemory(
+    ctx: &mut Context,
+    process: HANDLE,
+    base: u32,
+    zero_bits: u32,
+    size: u32,
+    alloc_type: u32,
+    protect: u32,
+) -> u32 {
+    crate::kernel32::xproc::nt_allocate(
+        ctx,
+        process.to_raw(),
+        base,
+        zero_bits,
+        size,
+        alloc_type,
+        protect,
+    )
+}
+
+/// NtFreeVirtualMemory: VirtualFree with NT's in/out base and size, in this process or a child's.
+// Wine: dlls/ntdll/unix/virtual.c NtFreeVirtualMemory
+#[win32_derive::dllexport]
+pub fn NtFreeVirtualMemory(
+    ctx: &mut Context,
+    process: HANDLE,
+    base: u32,
+    size: u32,
+    free_type: u32,
+) -> u32 {
+    crate::kernel32::xproc::nt_free(ctx, process.to_raw(), base, size, free_type)
+}
+
 /// NtQuerySystemTime: the time as a FILETIME (GetSystemTimeAsFileTime's).
 // provenance: wine-informed dlls/ntdll/unix/sync.c NtQuerySystemTime
 // Wine: dlls/ntdll/unix/sync.c NtQuerySystemTime
