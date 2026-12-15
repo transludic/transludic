@@ -37,11 +37,12 @@ pub(crate) fn rop2_masks(rop2: u32, p: u32) -> (u32, u32) {
 }
 
 /// The colour table a bitmap of 8 bits or fewer maps colours with: its own, or black and white
-/// for a monochrome device bitmap (Wine: get_dib_color_table's default for 1 bpp).
+/// for a monochrome device bitmap without both entries (Wine: get_dib_color_table's default
+/// for 1 bpp), as a new memory DC's 1x1 default bitmap, whose table here is black alone.
 /// Borrowed, not copied: it is looked up on every pixel colour.
 fn color_table(bmp: &Bitmap) -> &[COLORREF] {
     static MONO: [COLORREF; 2] = [COLORREF(0), COLORREF(0x00ff_ffff)];
-    if bmp.bit_count == 1 && !bmp.dib && bmp.palette.is_empty() {
+    if bmp.bit_count == 1 && !bmp.dib && bmp.palette.len() < 2 {
         &MONO
     } else {
         &bmp.palette
@@ -159,6 +160,16 @@ pub(crate) fn pixel_color(
 /// GetPixel reads it (the pixel is put into a one-pixel row and read back). Wine: dlls/win32u/
 /// dibdrv/primitives.c pixel_to_colorref_*.
 pub(crate) fn pixel_to_colorref(bmp: &Bitmap, pixel: u32) -> COLORREF {
+    if bmp.bit_count <= 8 {
+        // The entry of the table pixels map through (a 1-bit DDB's black and white whatever
+        // its own table), black past it.
+        let entry = usize::try_from(pixel)
+            .ok()
+            .and_then(|i| color_table(bmp).get(i).copied())
+            .unwrap_or_default();
+        let [r, g, b] = entry.to_rgb();
+        return COLORREF::from_rgb(r, g, b);
+    }
     let mut row = [0u8; 4];
     set_px(&mut row, 0, u32::from(bmp.bit_count), pixel);
     let mut rgba = [0u8; 4];

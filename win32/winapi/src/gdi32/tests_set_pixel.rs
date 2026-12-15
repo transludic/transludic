@@ -217,3 +217,37 @@ fn set_pixel_clip_and_mono() {
         assert_eq!(gdi32::SetPixel(ctx, mono, 0, 0, c(0x007f_7f7f)).0, 0);
     });
 }
+
+/// A new memory DC's 1x1 default bitmap (no pixels here) is monochrome: dibdrv_SetPixel
+/// answers get_pixel_color(FALSE) then pixel_to_colorref, so black or white by the nearer
+/// (rgb_to_pixel_colortable over get_dib_color_table's 1-bpp default), not the colour asked
+/// for; nothing is written, guest address 0 included. It answered the raw RGB colour.
+#[test]
+fn set_pixel_on_a_new_memory_dc() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::set_pixel_on_a_new_memory_dc"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            assert!(!dc.is_null());
+            crate::guest::write_bytes(&mut ctx.memory, 0, &[0x5a; 16]);
+            for (c, want) in [
+                (0x0080_8080, 0x00ff_ffff),
+                (0x007f_7f7f, 0),
+                (0x0012_3456, 0),
+                (0x00ff_ffff, 0x00ff_ffff),
+                (0x00c0_d0e0, 0x00ff_ffff),
+                (dibindex(1), 0x00ff_ffff),
+                (dibindex(2), 0),
+            ] {
+                let got = gdi32::SetPixel(ctx, dc, 0, 0, gdi32::COLORREF(c));
+                assert_eq!(got.0, want, "SetPixel({c:#x})");
+            }
+            assert_eq!(
+                crate::guest::bytes(&ctx.memory, 0, 16),
+                Some(&[0x5a; 16][..])
+            );
+        },
+    );
+}

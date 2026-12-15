@@ -679,14 +679,20 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         });
     }
     if bitmap.pixels == 0 {
-        // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here whose 1x1
-        // bitmap has no pixels behind it: nothing to draw into (Wine draws on the screen).
+        // A new memory DC's 1x1 default bitmap has no pixels behind it here: nothing to draw
+        // into, but the answer is still the colour its pixel gets (Wine: dibdrv_SetPixel
+        // answers get_pixel_color then pixel_to_colorref first): black or white, the nearer.
         crate::faked::faked!(
             "gdi32",
-            "SetPixel into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            "SetPixel into a bitmap without pixels (a new memory DC's 1x1 default): nothing drawn"
         );
-        let [r, g, b] = color.to_rgb();
-        return COLORREF::from_rgb(r, g, b);
+        return super::fill::pixel_color(hdc, &bitmap, color.0, bk, false).map_or_else(
+            || {
+                let [r, g, b] = color.to_rgb();
+                COLORREF::from_rgb(r, g, b)
+            },
+            |pixel| super::fill::pixel_to_colorref(&bitmap, pixel),
+        );
     }
     let Some(pixel) = super::fill::pixel_color(hdc, &bitmap, color.0, bk, false) else {
         crate::faked::faked!(
