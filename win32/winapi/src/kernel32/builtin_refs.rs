@@ -49,10 +49,17 @@ pub(super) fn pin(name: &str) {
 }
 
 /// GetModuleHandleEx without GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: one reference more
-/// on a builtin that is loaded (LdrAddRefDll); the FreeLibrary that matches it is counted.
+/// on a builtin LoadLibrary counted (LdrAddRefDll), which the matching FreeLibrary takes back.
+/// A builtin no LoadLibrary counted stays uncounted: it is loaded for good here (the program's
+/// static or implicit reference), so neither the reference nor its FreeLibrary may unload it.
 pub(super) fn add_ref(name: &str) {
-    if !is_unloaded(name) {
-        loaded(name);
+    let mut g = refs();
+    let Some(r) = g.as_mut() else { return };
+    if r.unloaded.contains(name) {
+        return;
+    }
+    if let Some(n) = r.count.get_mut(name) {
+        *n = n.saturating_add(1);
     }
 }
 

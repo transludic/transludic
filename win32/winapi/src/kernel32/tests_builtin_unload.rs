@@ -241,3 +241,39 @@ fn get_module_handle_ex_counts_references() {
         },
     );
 }
+
+/// GetModuleHandleExW on a builtin no LoadLibrary counted (one Windows has loaded statically)
+/// adds a reference to that static one: the FreeLibrary matching it leaves the module loaded
+/// (Windows: the load count goes 1 -> 2 -> 1, LdrAddRefDll / LdrUnloadDll).
+#[test]
+fn get_module_handle_ex_of_uncounted_builtin() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::get_module_handle_ex_of_uncounted_builtin"
+        ),
+        || {
+            let mut ctx = context();
+            crate::kernel32::init_state(0, 0..0);
+            register_export("user32.dll", "MessageBoxA", 0x100);
+            let name = put(&mut ctx, 0x2200, "user32.dll");
+            let wname = put_w(&mut ctx, 0x2300, "user32.dll");
+            let out = 0x2400;
+            let h = GetModuleHandleA(&mut ctx, Ptr::new(name));
+            assert_ne!(h, 0);
+            assert!(crate::kernel32::GetModuleHandleExW(
+                &mut ctx,
+                0,
+                Ptr::new(wname),
+                out
+            ));
+            assert_eq!(ctx.memory.read::<u32>(out), h);
+            assert!(FreeLibrary(&mut ctx, h));
+            assert_eq!(
+                GetModuleHandleA(&mut ctx, Ptr::new(name)),
+                h,
+                "still loaded"
+            );
+        },
+    );
+}
