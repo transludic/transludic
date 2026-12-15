@@ -114,10 +114,11 @@ fn dll_file_with_imports_and_tls_loads() {
             let (teb, ldr) = (0x3000, 0x3800);
             thread_and_loader(&mut ctx, teb, ldr);
             register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
-            put_a(&mut ctx, 0x1000, b"kernel32.dll\0");
-            put_a(&mut ctx, 0x1020, b"CreateEventA\0");
-            let k32 = GetModuleHandleA(&mut ctx, Ptr::new(0x1000));
-            let expect = GetProcAddress(&mut ctx, k32, Ptr::new(0x1020));
+            // (Names at 0x10000 or above: GetProcAddress takes a lower value for an ordinal.)
+            put_a(&mut ctx, 0x3f_f000, b"kernel32.dll\0");
+            put_a(&mut ctx, 0x3f_f020, b"CreateEventA\0");
+            let k32 = GetModuleHandleA(&mut ctx, Ptr::new(0x3f_f000));
+            let expect = GetProcAddress(&mut ctx, k32, Ptr::new(0x3f_f020));
             assert_ne!(expect, 0);
 
             put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
