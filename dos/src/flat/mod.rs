@@ -677,7 +677,13 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
         0x2f => bios::int2f(ctx),
         0x15 => bios::int15(ctx),
         // DOS idle (RBIL INT 28): no TSR hooks it unless the program did; the program is idle.
-        0x28 if state().pm_vectors[0x28].1 == DEFAULT_HANDLER => idle::poll(ctx, idle::Poll::Yield),
+        0x28 if state()
+            .pm_vectors
+            .get(0x28)
+            .is_some_and(|v| v.1 == DEFAULT_HANDLER) =>
+        {
+            idle::poll(ctx, idle::Poll::Yield)
+        }
         // int 6 (RBIL INT 06: the CPU's invalid-opcode exception). An `int 6` instruction is a
         // software interrupt, not the exception: it runs the protected-mode handler the
         // program installed, else is reflected to real mode, whose vector 6 is the BIOS's

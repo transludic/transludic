@@ -152,7 +152,7 @@ pub fn take_waits() -> u32 {
 }
 
 fn now_us() -> u64 {
-    host::host().time_ns() / 1000
+    host::host().time_ns().checked_div(1000).unwrap_or(0)
 }
 
 /// The program did something besides polling: a frame, a file read, a key, a port write.
@@ -168,7 +168,11 @@ pub fn progress() {
 /// Time (host ns) that wasn't the program's own between two polls (deliver_pending).
 #[inline]
 pub fn exclude(ns: u64) {
-    EXCLUDED.set(EXCLUDED.get().saturating_add(ns / 1000));
+    EXCLUDED.set(
+        EXCLUDED
+            .get()
+            .saturating_add(ns.checked_div(1000).unwrap_or(0)),
+    );
 }
 
 /// A port write: progress, except a PIT latch command (part of a counter poll).
@@ -254,7 +258,10 @@ fn wait(ctx: &mut Context, what: Poll) {
     stats::count(Stat::IdleWaits);
     stats::add(
         Stat::IdleUs,
-        (waited / 1000).min(u64::from(u32::MAX)) as u32,
+        waited
+            .checked_div(1000)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32,
     );
 }
 
