@@ -3233,6 +3233,8 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
         };
     }
     match state.objects.get(h) {
+        // Wine: dlls/win32u/pen.c NtGdiExtCreatePen makes NTGDI_OBJ_EXTPEN objects (pen.rs).
+        Some(Object::Pen(_)) if gdi32::is_ext_pen(h) => OBJ_EXTPEN,
         Some(Object::Pen(_)) => OBJ_PEN,
         Some(Object::Brush(_)) => OBJ_BRUSH,
         Some(Object::Palette(_)) => OBJ_PAL,
