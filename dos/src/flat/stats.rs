@@ -42,6 +42,8 @@ pub enum Stat {
     /// Poll idle waits (idle.rs) and their total time in microseconds.
     IdleWaits,
     IdleUs,
+    /// Memory spins found (idle.rs memory_spin), each followed by a wait for an interrupt.
+    Spins,
     Count,
 }
 
@@ -68,6 +70,7 @@ const NAMES: [&str; Stat::Count as usize] = [
     "opl",
     "iwaits",
     "iwait_us",
+    "spins",
 ];
 
 static COUNTS: [AtomicU32; Stat::Count as usize] =

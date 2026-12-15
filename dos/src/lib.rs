@@ -213,6 +213,8 @@ pub fn run_loop(
     let mut i = 0;
     while cond(ctx) {
         if allow_interrupts && i % 0x2000 == 0 {
+            // A program spinning on memory only an interrupt changes waits for it (idle.rs).
+            flat::idle::memory_spin(ctx, &mut f);
             // The hardware interrupts that came due (the shared machine's: flat/hw.rs), and
             // the host's input, frames and audio.
             flat::deliver_pending(ctx);
@@ -448,6 +450,7 @@ fn real_bases(ctx: &Context) -> flat::bios::Real {
 /// `int` (it ended).
 pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
     services::note_int(n, ctx.cpu.regs.get_ax());
+    flat::idle::io();
     as_bios(ctx, |ctx| service_body(ctx, n))
 }
 

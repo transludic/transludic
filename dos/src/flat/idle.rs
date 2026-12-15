@@ -24,6 +24,13 @@
 //! Mouth's start-up times a loop by int 21h 2Ch, and with those reads waiting it skipped its
 //! palette fades (a speed calibration that came out slow).
 //!
+//! A loop that reads only memory (issue 1867: Fate of Atlantis and Sam & Max wait on a variable
+//! their timer handler counts) is found another way, as a cycle (`memory_spin`): between two
+//! checks of the real-mode run loop the program did no I/O (port, BIOS or DOS call), and it
+//! came back to the same block with the same registers, flags and memory. Nothing but an
+//! interrupt can change what it does next, so it waits for one, as `sti; hlt` does: the same
+//! wait as `halt`. A loop that counts in memory (a delay loop) changes memory and runs on.
+//!
 //! Never while interrupts are off (nothing would end the wait), inside an interrupt handler
 //! (in_irq; the mouse handler runs inside deliver_pending), or during a frame's wait (pace.rs).
 //!
@@ -249,6 +256,145 @@ fn wait(ctx: &mut Context, what: Poll) {
         Stat::IdleUs,
         (waited / 1000).min(u64::from(u32::MAX)) as u32,
     );
+}
+
+/// I/O by the program (a port read or write, a BIOS or DOS call): not a memory spin.
+#[inline]
+pub fn io() {
+    IO.set(IO.get().wrapping_add(1));
+}
+
+/// The longest loop `memory_spin` looks for, in blocks.
+const SPIN_CYCLE: u32 = 64;
+/// The most run-loop checks skipped after a loop that changed memory (a delay loop).
+const SPIN_BACKOFF_MAX: u32 = 256;
+
+/// `memory_spin`'s state across the run loop's checks.
+#[derive(Clone, Copy, Default)]
+struct Spin {
+    /// `IO` at the last check.
+    io: u32,
+    /// Checks still to skip, and the next skip after a loop that changed memory.
+    skip: u32,
+    backoff: u32,
+}
+
+thread_local! {
+    static IO: Cell<u32> = const { Cell::new(0) };
+    static SPIN: Cell<Spin> = const { Cell::new(Spin { io: 0, skip: 0, backoff: 0 }) };
+    /// Memory at a cycle's start (`memory_spin`), kept to save an allocation per check.
+    static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What a cycle comes back to: the block about to run, the registers, the flags and IF.
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Head([u32; 20]);
+
+impl Head {
+    fn of(ctx: &Context, f: runtime::Cont) -> Head {
+        let r = &ctx.cpu.regs;
+        let cont = f.0 as usize as u64;
+        Head([
+            cont as u32,
+            (cont >> 32) as u32,
+            f.1,
+            r.eax,
+            r.ecx,
+            r.edx,
+            r.ebx,
+            r.esi,
+            r.edi,
+            r.esp,
+            r.ebp,
+            u32::from(r.cs),
+            u32::from(r.ds),
+            u32::from(r.es),
+            u32::from(r.fs),
+            u32::from(r.gs),
+            u32::from(r.ss),
+            r.fs_base,
+            ctx.cpu.flags.bits(),
+            u32::from(runtime::dos::interrupts_enabled()),
+        ])
+    }
+}
+
+/// The real-mode run loop's check (every few thousand blocks, before deliver_pending), with
+/// `f` the block about to run: if the program has done no I/O since the last check and runs a
+/// cycle of at most SPIN_CYCLE blocks that comes back to the same state (registers, flags,
+/// memory), it waits for the next interrupt (`halt`). The cycle's blocks run here (`f` moves
+/// on), as the run loop would have run them.
+pub fn memory_spin(ctx: &mut Context, f: &mut runtime::Cont) {
+    // Real mode's memory is small enough to compare (1 MB + 64 KB); a flat program's isn't.
+    if !CONFIG.on || !ctx.cpu.real_mode {
+        return;
+    }
+    let io = IO.get();
+    let mut spin = SPIN.get();
+    let quiet = spin.io == io;
+    spin.io = io;
+    if !quiet {
+        spin.backoff = 0;
+        spin.skip = 0;
+    } else if spin.skip > 0 {
+        spin.skip = spin.skip.saturating_sub(1);
+    }
+    let look = quiet && spin.skip == 0 && can_wait(ctx);
+    SPIN.set(spin);
+    if !look {
+        return;
+    }
+    // The cycle's length: the first return to the same registers (cheap; most loops that do
+    // work move a pointer or a count and never come back).
+    let head = Head::of(ctx, *f);
+    let mut len = 0;
+    for n in 1..=SPIN_CYCLE {
+        *f = f.0(ctx);
+        if IO.get() != io {
+            return;
+        }
+        if Head::of(ctx, *f) == head {
+            len = n;
+            break;
+        }
+    }
+    if len == 0 {
+        return;
+    }
+    // Once more, with the memory compared: a loop counting in memory comes back to the same
+    // registers too.
+    let same = SNAPSHOT.with_borrow_mut(|snap| {
+        let mem = &ctx.memory[0..];
+        snap.clear();
+        snap.extend_from_slice(mem);
+        for _ in 0..len {
+            *f = f.0(ctx);
+            if IO.get() != io {
+                return false;
+            }
+        }
+        IO.get() == io && Head::of(ctx, *f) == head && ctx.memory[0..] == snap[..]
+    });
+    if !same {
+        let mut spin = SPIN.get();
+        spin.backoff = spin.backoff.saturating_mul(2).clamp(1, SPIN_BACKOFF_MAX);
+        spin.skip = spin.backoff;
+        SPIN.set(spin);
+        return;
+    }
+    stats::count(Stat::Spins);
+    WAITS.set(WAITS.get().saturating_add(1));
+    // Where (once per loop): the head block's linear address, from the program's block table.
+    let at = ctx
+        .blocks
+        .iter()
+        .find(|(_, g)| *g as usize == f.0 as usize)
+        .map_or(0, |(a, _)| *a);
+    super::info_once(format!(
+        "dos idle: memory spin at {:05x} ({len} blocks, cs={:04x}): waits for interrupts",
+        at, ctx.cpu.regs.cs
+    ));
+    halt(ctx);
 }
 
 /// HLT with interrupts on (runtime::dos::halt; issue 1718): wait until an interrupt has been

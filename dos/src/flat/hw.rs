@@ -839,6 +839,7 @@ fn port_bytes(size: usize) -> u16 {
 /// port number wraps to 0000h (SPEC.md §3's choice).
 // provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 IN; SPEC.md §3
 pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
+    super::idle::io();
     let n = port_bytes(size);
     if n > 1 {
         let mut v = 0;
@@ -932,6 +933,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
 /// FFFFh the port number wraps to 0000h (SPEC.md §3's choice).
 // provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 OUT; SPEC.md §3
 pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
+    super::idle::io();
     let n = port_bytes(size);
     if n > 1 {
         for i in 0..n {

@@ -657,6 +657,7 @@ pub fn report_exit(code: u8) {
 /// `int n` from translated code.
 fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
     crate::services::note_int(n, ctx.cpu.regs.get_ax());
+    idle::io();
     if stats::on() {
         match n {
             0x1a => stats::count(stats::Stat::Int1a),
