@@ -1076,6 +1076,7 @@ pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     ok
 }
 
+// Wine: dlls/kernelbase/sync.c ResetEvent (NtResetEvent), server/event.c reset_event
 #[win32_derive::dllexport]
 pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     set_event(hEvent, |e, _| e.signaled = false)
