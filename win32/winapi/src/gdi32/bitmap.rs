@@ -643,7 +643,7 @@ fn put_rle(
         &mut image,
     );
     // The decoded indices as a top-down 8-bit image in guest scratch (draw_plan reads there).
-    let stride = iw.div_ceil(4) * 4;
+    let stride = iw.div_ceil(4).saturating_mul(4);
     let Some(scratch_len) = stride.checked_mul(ih) else {
         return 0;
     };
@@ -653,7 +653,7 @@ fn put_rle(
     else {
         return 0;
     };
-    for (y, row) in image.chunks_exact(iw as usize).enumerate() {
+    for (y, row) in image.chunks_exact((iw as usize).max(1)).enumerate() {
         let at = p.wrapping_add((y as u32).wrapping_mul(stride));
         crate::guest::write_bytes(&mut ctx.memory, at, row);
     }
@@ -715,7 +715,9 @@ pub(crate) fn decode_rle(
         return runs;
     };
     let put = |x: u32, y: u32, v: u8, out: &mut [u8]| {
-        let i = u64::from(y) * u64::from(width) + u64::from(x);
+        let i = u64::from(y)
+            .saturating_mul(u64::from(width))
+            .saturating_add(u64::from(x));
         if let Some(p) = usize::try_from(i).ok().and_then(|i| out.get_mut(i)) {
             *p = v;
         }
@@ -748,7 +750,7 @@ pub(crate) fn decode_rle(
                     left: left as i32,
                     top: y as i32,
                     right: right as i32,
-                    bottom: y as i32 + 1,
+                    bottom: (y as i32).saturating_add(1),
                 });
             }
             match data {
@@ -777,13 +779,13 @@ pub(crate) fn decode_rle(
             continue;
         }
         // Absolute mode: `data` pixels follow, padded to a word.
-        let bytes = (u32::from(data) * bpp).div_ceil(8);
+        let bytes = u32::from(data).saturating_mul(bpp).div_ceil(8);
         if bytes > size.wrapping_sub(i) {
             break;
         }
         let n = u32::from(data).min(width.saturating_sub(x));
         for k in 0..n {
-            let Some(b) = at(i.wrapping_add(if bpp == 8 { k } else { k / 2 })) else {
+            let Some(b) = at(i.wrapping_add(if bpp == 8 { k } else { k >> 1 })) else {
                 break;
             };
             let v = if bpp == 8 {
