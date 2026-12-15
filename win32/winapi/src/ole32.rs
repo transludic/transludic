@@ -5,6 +5,7 @@ const S_OK: u32 = 0;
 const S_FALSE: u32 = 1;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
+const CO_E_NOT_SUPPORTED: u32 = 0x8000_4021;
 const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const APTTYPE_CURRENT: u32 = -1i32 as u32;
@@ -41,6 +42,9 @@ struct Apartments {
     /// thread id -> its OleInitialize count (Wine's tlsdata->ole_inits), apart from `threads`'
     /// CoInitialize count: CoUninitialize doesn't change it.
     ole_inits: crate::fxhash::FxHashMap<u32, u32>,
+    /// Single-threaded apartment id (thread id + 1) -> its message filter
+    /// (CoRegisterMessageFilter; Wine's apt->filter), AddRef'd; released when it ends.
+    filters: crate::fxhash::FxHashMap<u64, u32>,
 }
 
 impl Apartments {
@@ -174,11 +178,58 @@ pub fn CoUninitialize(ctx: &mut Context) {
 /// The apartments that ended (Apartments::ended) take their registered class objects with
 /// them (issue 1342), outside the apartments' lock: Release calls back into the program.
 // Wine: dlls/combase/apartment.c apartment_release -> apartment_revoke_all_classes
+// Wine: dlls/combase/apartment.c apartment_release (apt->filter: IMessageFilter_Release)
 fn revoke_ended(ctx: &mut Context) {
     let ended = apartments(|a| std::mem::take(&mut a.ended));
     for apartment in ended {
         crate::ole32_inproc::revoke_apartment(ctx, apartment);
+        if let Some(filter) = apartments(|a| a.filters.remove(&apartment)) {
+            crate::ole32_inproc::call_method(ctx, filter, 2, &[]);
+        }
     }
+}
+
+/// CoRegisterMessageFilter: the calling thread's single-threaded apartment keeps
+/// `lpMessageFilter` (AddRef'd; NULL removes it) and hands back the previous one in
+/// *lplpMessageFilter (or releases it). In the multithreaded apartment, implicitly in it, or
+/// outside any apartment: CO_E_NOT_SUPPORTED, *lplpMessageFilter untouched. MFC's
+/// COleMessageFilter::Register (AfxOleInit) calls it through GetProcAddress and calls the NULL
+/// it got before this existed (issue 1862).
+/// The filter is never consulted: Windows calls IMessageFilter only around calls that cross
+/// apartments or processes, and there is no marshalling here (objects are called directly).
+// Wine: dlls/combase/combase.c CoRegisterMessageFilter (com_get_current_apt: the thread's own
+// apartment, not the implicit MTA; the new filter AddRef'd before the swap, the old one
+// returned or released after)
+#[win32_derive::dllexport]
+pub fn CoRegisterMessageFilter(
+    ctx: &mut Context,
+    lpMessageFilter: u32,
+    lplpMessageFilter: u32,
+) -> u32 /* HRESULT */ {
+    let sta = apartments(|a| match a.threads.get(&ctx.thread_id) {
+        Some((false, _)) => Some(u64::from(ctx.thread_id) + 1),
+        _ => None,
+    });
+    let Some(apartment) = sta else {
+        return CO_E_NOT_SUPPORTED;
+    };
+    if lpMessageFilter != 0 {
+        crate::ole32_inproc::call_method(ctx, lpMessageFilter, 1, &[]);
+    }
+    let old = apartments(|a| {
+        if lpMessageFilter != 0 {
+            a.filters.insert(apartment, lpMessageFilter)
+        } else {
+            a.filters.remove(&apartment)
+        }
+    })
+    .unwrap_or(0);
+    if lplpMessageFilter != 0 {
+        ctx.memory.write::<u32>(lplpMessageFilter, old);
+    } else if old != 0 {
+        crate::ole32_inproc::call_method(ctx, old, 2, &[]);
+    }
+    S_OK
 }
 
 /// A thread exits (kernel32 exit_thread): it leaves its apartment however many
@@ -1493,6 +1544,9 @@ pub fn CoSetProxyBlanket(
     0
 }
 
+#[cfg(test)]
+#[path = "ole32_msgfilter_tests.rs"]
+mod msgfilter_tests;
 #[path = "ole32_refusal_tests.rs"]
 mod refusal_tests;
 #[cfg(test)]
