@@ -120,14 +120,14 @@ fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
     let r = &ctx.cpu.regs;
     out.write_str("[")?;
     let limit = ctx.memory.bytes.len() as u32;
-    let (mut at, mut n) = (r.esp & !3, 0);
+    let (mut at, mut n) = (r.esp & !3, 0u32);
     let end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
     while at < end && n < 16 {
         let v = ctx.memory.read::<u32>(at);
         // Translated code first: that rules out small values before reading below them.
         if v >= 8 && v < limit && ctx.find_func(v).is_some() && after_call(&ctx.memory, v) {
             write!(out, "{}\"{v:#x}\"", if n > 0 { "," } else { "" })?;
-            n += 1;
+            n = n.saturating_add(1);
         }
         at = at.wrapping_add(4); // (at < end <= u32::MAX - 4)
     }
