@@ -473,6 +473,10 @@ pub(crate) fn reap_deferred_deletes(ctx: &mut Context) {
     }
 }
 
+/// SelectObject: the object selected into the DC, the previous one returned; objects deleted
+/// while selected are freed once deselected.
+// Wine: dlls/gdi32/objects.c SelectObject; dlls/win32u/gdiobj.c GDI_dec_ref_count (a pending
+// delete happens when the last selection goes)
 #[win32_derive::dllexport]
 pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     let prev = select_object(ctx, hdc, h);
