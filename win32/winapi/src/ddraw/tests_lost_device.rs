@@ -252,6 +252,70 @@ fn host_focus_loss_keeps_the_exclusive_device() {
     );
 }
 
+/// The same through user32: the host's Deactivate and Activate, delivered in PeekMessage, reach
+/// ddraw's procedure (the subclassed window's, which passes them on), and the device stays (issue
+/// 1858).
+#[test]
+fn host_deactivate_and_activate_keep_the_exclusive_device() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::host_deactivate_and_activate_keep_the_exclusive_device"
+        ),
+        || {
+            let (mut ctx, dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            // HOOK is ddraw's procedure here: run it (it passes each message on to TEST_PROC).
+            let heard: Rc<RefCell<Vec<(u32, u32)>>> = Rc::default();
+            let h = heard.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
+                    // (The program's procedure runs inside, while test_util has the callback
+                    // out: what ddraw's procedure heard, and passed on, is logged.)
+                    if addr == HOOK {
+                        h.borrow_mut().push((a[1], a[2]));
+                        let r = focus_window::window_proc(ctx, a[0], a[1], a[2], a[3]);
+                        ctx.cpu.regs.esp -= 4;
+                        ctx.cpu.regs.eax = r;
+                    } else {
+                        ctx.cpu.regs.eax = 0;
+                    }
+                }))
+            });
+            // (Bounded: a window keeps answering WM_PAINT.)
+            let pump = |ctx: &mut Context| {
+                for _ in 0..16 {
+                    if !crate::user32::PeekMessageA(ctx, Ptr::new(0x2400), HWND::null(), 0, 0, 1) {
+                        break;
+                    }
+                }
+            };
+            crate::user32::inject_host(host::Message::Deactivate);
+            pump(ctx);
+            assert_eq!(crate::ddraw::methods::test_cooperative_level(dd), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+            assert!(
+                !crate::user32::IsIconic(ctx, HWND::from_raw(w)),
+                "not minimized"
+            );
+            crate::user32::inject_host(host::Message::Activate);
+            pump(ctx);
+            assert_eq!(crate::ddraw::methods::test_cooperative_level(dd), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+            // The window heard both: WM_ACTIVATEAPP(FALSE), then WM_ACTIVATEAPP(TRUE).
+            let app: Vec<u32> = heard
+                .borrow()
+                .iter()
+                .filter(|m| m.0 == 0x001c)
+                .map(|m| m.1)
+                .collect();
+            assert_eq!(app, [0, 1], "{:x?}", heard.borrow());
+        },
+    );
+}
+
 /// ddraw1.c test_cross_device_blt 11455-11480 (issue 1582): an exclusive object's primary flips
 /// while a second, non-exclusive object exists (Flip asks the surface's own object), and a new
 /// surface reads as zeros.

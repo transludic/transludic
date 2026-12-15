@@ -1390,7 +1390,7 @@ fn mouse_input(
 
 /// Tests: `msg` arrives from the host, as the queue's next poll takes it.
 #[cfg(test)]
-pub(super) fn inject_host(msg: host::Message) {
+pub(crate) fn inject_host(msg: host::Message) {
     INJECTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
