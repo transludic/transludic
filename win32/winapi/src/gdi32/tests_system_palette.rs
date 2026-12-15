@@ -95,3 +95,55 @@ fn system_palette_entries_on_a_true_colour_display() {
 fn entry_raw(ctx: &Context, i: u32) -> u32 {
     ctx.memory.read::<u32>(ENTRIES + i * 4)
 }
+
+/// bitmap.c test_dibsection 598-600 and 719-721 (test_color's GetNearestColor): DIBINDEX past a
+/// 1-bit DIB's two entries is pixel 0, colour 0 (Wine: dibdrv/objects.c make_rgb_colorref, then
+/// dibdrv_GetNearestColor's pixel_to_colorref). Above 8 bits a DIBINDEX is pixel 0, black.
+#[test]
+fn nearest_color_of_dibindex_past_the_table() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::nearest_color_of_dibindex_past_the_table"),
+        || {
+            const BI: u32 = 0x3f_2000;
+            const BITS: u32 = 0x3f_3000;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            ctx.memory.write::<[u32; 3]>(BI, [40, 16, 16]);
+            ctx.memory.write::<[u16; 2]>(BI + 12, [1, 1]);
+            ctx.memory.write::<[u32; 6]>(BI + 16, [0; 6]);
+            // Colour 0 red, colour 1 blue (RGBQUAD B, G, R, 0).
+            ctx.memory
+                .write::<[u8; 8]>(BI + 40, [0, 0, 0xff, 0, 0xff, 0, 0, 0]);
+            let dib = gdi32::CreateDIBSection(
+                ctx,
+                HDC::null(),
+                crate::Ptr::new(BI),
+                0,
+                crate::Ptr::new(BITS),
+                0,
+                0,
+            );
+            assert!(!dib.is_null());
+            gdi32::SelectObject(ctx, hdc, dib);
+            let near =
+                |ctx: &mut Context, c: u32| gdi32::GetNearestColor(ctx, hdc, gdi32::COLORREF(c));
+            assert_eq!(near(ctx, 0x10ff_0000), 0x0000ff);
+            assert_eq!(near(ctx, 0x10ff_0001), 0xff0000);
+            assert_eq!(near(ctx, 0x10ff_0002), 0x0000ff);
+            // A 32-bit DIB: DIBINDEX is pixel 0.
+            ctx.memory.write::<[u16; 2]>(BI + 12, [1, 32]);
+            let dib32 = gdi32::CreateDIBSection(
+                ctx,
+                HDC::null(),
+                crate::Ptr::new(BI),
+                0,
+                crate::Ptr::new(BITS),
+                0,
+                0,
+            );
+            gdi32::SelectObject(ctx, hdc, dib32);
+            assert_eq!(near(ctx, 0x10ff_0002), 0);
+        },
+    );
+}
