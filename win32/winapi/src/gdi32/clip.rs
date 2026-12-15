@@ -34,9 +34,9 @@ pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
     if hwnd != 0 {
         // GetClientRect's rectangle: the host window's follows its host size (a DirectDraw
         // display-mode change), not the window table's.
-        return Some(crate::user32::client_rect_of(
-            crate::user32::HWND::from_raw(hwnd),
-        ));
+        let client = crate::user32::client_rect_of(crate::user32::HWND::from_raw(hwnd));
+        // Cut by user32's DCE (BeginPaint's update box, a GetDCEx region, CS_PARENTDC).
+        return Some(crate::user32::dce::vis_rect(hdc, client).unwrap_or(client));
     }
     Some(full(w, h))
 }

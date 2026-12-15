@@ -577,9 +577,10 @@ pub fn begin_paint(ctx: &mut Context, hwnd: u32) -> Option<(u32, RECT, bool)> {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return None;
     };
-    let hdc = super::GetDC(ctx, HWND::from_raw(hwnd)).to_raw();
     let u = update_of(hwnd);
     let rect = intersect(&u.rect, &client);
+    // The DC's visible area is the update region (dce.rs; send_erase's DCX_INTERSECTRGN).
+    let hdc = super::dce::begin_paint_dc(ctx, hwnd, rect).to_raw();
     let erase = if is_empty(&rect) {
         u.delayed_erase
     } else {

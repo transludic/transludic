@@ -341,8 +341,6 @@ d3d9/backend.rs::Backend::set_uniforms::index::view[8+c] 1
 d3d9/backend.rs::Backend::set_uniforms::index::view[c] 1
 d3d9/backend.rs::Backend::set_uniforms::slice::st.ps_const_f[..ps_consts.min(st.ps_const_f.len())] 1
 d3d9/backend.rs::Backend::set_uniforms::slice::st.vs_const_f[..vs_consts.min(st.vs_const_f.len())] 1
-d3d9/backend.rs::Backend::setup_vertices::arith::(count*stride.max(1)) 1
-d3d9/backend.rs::Backend::setup_vertices::arith::addr+first*stride 1
 d3d9/backend.rs::Backend::setup_vertices::arith::o.data+offset 1
 d3d9/backend.rs::Backend::setup_vertices::arith::uploaded_bytes+=len 1
 d3d9/backend.rs::Backend::setup_vertices::index::self.vbufs[e.streamasusize&15] 2
@@ -1364,7 +1362,6 @@ dsound.rs::Buffer::frame_at::arith::(mem[base]asi32-128) 1
 dsound.rs::Buffer::frame_at::arith::base+2 1
 dsound.rs::Buffer::frame_at::arith::self.addr+index*self.format.frame_bytes() 1
 dsound.rs::Buffer::frame_count::div::(self.size/self.format.frame_bytes()) 1
-dsound.rs::Buffer::gains::arith::-self.pan 1
 dsound.rs::Buffer::mix::arith::self.trace.mixed+=own.len()asu64 1
 dsound.rs::Buffer::mix::arith::self.trace.mixed_nonzero+=1 1
 dsound.rs::Buffer::mix_frames::arith::((out.len()-1)asf64*step+self.cursor.fract())asusize+filter.taps+1 1
@@ -1387,7 +1384,6 @@ dsound.rs::IDirectSoundBuffer::Unlock::div::(bytes/buffer.format.frame_bytes()) 
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[0] 1
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[1] 1
 dsound.rs::State::mix_chunk::arith::(frames-n) 1
-dsound.rs::State::mix_chunk::arith::frames*HOST_FRAME_BYTESasusize 1
 dsound.rs::State::mix_chunk::slice::mixed[..frames] 1
 dsound.rs::State::mix_chunk::slice::mixed[..n] 1
 dsound.rs::WavWrite::new::unwrap::std::fs::File::create(path).unwrap() 1
@@ -1419,8 +1415,6 @@ dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
 faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
-gdi32/misc.rs::GetSystemPaletteEntries::arith::addr+=1 1
-gdi32/misc.rs::GetSystemPaletteEntries::arith::iStart+cEntries 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
@@ -2104,26 +2098,9 @@ kernel32/seh.rs::describe::arith::s+=&format!("(C++{})",ctx.memory.read_str(td+8
 kernel32/seh.rs::describe::arith::s+=&format!(":{:?}",msg.chars().take(200).collect::<String>()) 1
 kernel32/seh.rs::describe::arith::throw_info+12 1
 kernel32/seh.rs::describe::arith::types+4 1
-kernel32/seh.rs::raise::arith::(below-0x40-RECORD_SIZE-CONTEXT_SIZE-STATE_SIZE) 1
-kernel32/seh.rs::raise::arith::base+12 1
-kernel32/seh.rs::raise::arith::base+16 1
-kernel32/seh.rs::raise::arith::base+20+4*iasu32 1
-kernel32/seh.rs::raise::arith::base+4 1
-kernel32/seh.rs::raise::arith::base+8 1
-kernel32/seh.rs::raise::arith::base+RECORD_SIZE 1
-kernel32/seh.rs::raise::arith::base+RECORD_SIZE+CONTEXT_SIZE+4 1
 kernel32/seh.rs::seh_after_handler::arith::base+4 1
 kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE 1
 kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE+CONTEXT_SIZE 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EAX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EBP 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EBX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_ECX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EDI 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EDX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EIP 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_ESI 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_ESP 1
 kernel32/seh.rs::seh_after_handler::arith::state+STATE_DISPATCHER_FRAME 1
 kernel32/seh.rs::seh_after_handler::explicit::panic!("exceptionhandlerdisposition{d}for{}",describe(ctx,base)) 1
 kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1
@@ -2166,7 +2143,6 @@ kernel32/time.rs::DosDateTimeToFileTime::arith::(secs*10_000_000+UNIX_EPOCH_FILE
 kernel32/time.rs::DosDateTimeToFileTime::arith::1980+(date>>9) 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::days*86400+(time>>11)*3600+(time>>5&63)*60+(time&31)*2 1
 kernel32/time.rs::GetTickCount::arith::(crate::idle::clock_ns()/1_000_000) 1
-kernel32/time.rs::QueryPerformanceCounter::arith::crate::idle::clock_ns()/1_000_000 1
 kernel32/time.rs::civil_from_days::arith::(153*mp+2)/5 1
 kernel32/time.rs::civil_from_days::arith::(5*doy+2)/153 1
 kernel32/time.rs::civil_from_days::arith::(doe-doe/1460+doe/36524-doe/146_096)/365 1
@@ -2423,6 +2399,7 @@ msvcrt/setjmp.rs::longjmp::arith::buf+x86::EIP 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::ESI 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::ESP 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::REGISTRATION 1
+msvcrt/setjmp.rs::longjmp::explicit::panic!("longjmpfromblock-modecode:translatewithtc--functions") 1  # longjmp never returns: block-mode code (no redirect after builtin calls) can't make the jump; returning val would run past a noreturn call (k32wl4 review round 2)
 msvcrt/setjmp.rs::save64::explicit::unreachable!() 1
 msvcrt/setjmp.rs::save::arith::buf+x86::EBX 1
 msvcrt/setjmp.rs::save::arith::buf+x86::EDI 1
@@ -3148,8 +3125,6 @@ user32/input.rs::Mouse::buttons_first::index::self.pressed[i] 1 # cursor warp an
 user32/input.rs::Mouse::take_state::index::self.buttons[i] 1
 user32/input.rs::Mouse::take_state::index::self.pressed[i] 1
 user32/input.rs::Mouse::take_state::index::self.reported[i] 1
-user32/input.rs::ToAscii::arith::lpKeyState+0x10 1
-user32/input.rs::ToAscii::arith::lpKeyState+0x14 1
 user32/input.rs::vkey_scancode::arith::0x3b+(vkey-0x70) 1
 user32/input.rs::vkey_scancode::arith::first+iasu8 1
 user32/input.rs::vkey_to_char::arith::(vkey-b'0') 1
@@ -3171,9 +3146,6 @@ user32/message.rs::MessageQueue::cursor_to::div::dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::dy*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sx+dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sy+dy*i/n 1
-user32/message.rs::MessageQueue::enqueue_message::arith::v.0+dx 1
-user32/message.rs::MessageQueue::enqueue_message::arith::v.1+dy 1
-user32/message.rs::MessageQueue::enqueue_message::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!() 1
 user32/message.rs::add_pump_hook::unwrap::PUMP_HOOKS.lock().unwrap() 1

@@ -1188,10 +1188,19 @@ export class TouchControls {
     let finger: number | undefined;
     let at: [number, number] = [0, 0];
     let downAt = 0;
+    // The fingers holding the button down (issue 1791): a second finger landing on a button already
+    // down presses nothing more, and only the last one's lift lets go.
+    const fingers = new Set<number>();
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       capture(el, e.pointerId);
+      if (el.classList.contains("down") && (b.mode || (b.action && !b.toggle && !b.opens && !(b.oneShot && this.latched.has(el))))) {
+        fingers.add(e.pointerId);
+        return;
+      }
+      fingers.clear();
       if (b.mode) {
+        fingers.add(e.pointerId);
         el.classList.add("down");
         this.sink.touchMode = b.mode;
       } else if (!b.action) {
@@ -1210,6 +1219,7 @@ export class TouchControls {
         this.unlatch(el);
       } else {
         el.classList.add("down");
+        fingers.add(e.pointerId);
         this.act(b.action, true);
         [finger, at, downAt] = [e.pointerId, [e.clientX, e.clientY], performance.now()];
       }
@@ -1222,9 +1232,10 @@ export class TouchControls {
         at = [e.clientX, e.clientY];
       });
     }
-    const up = () => {
-      finger = undefined;
-      if (!el.classList.contains("down")) return;
+    const up = (e: PointerEvent) => {
+      fingers.delete(e.pointerId);
+      if (e.pointerId === finger) finger = undefined;
+      if (fingers.size || !el.classList.contains("down")) return;
       el.classList.remove("down");
       if (b.mode) this.sink.touchMode = "select";
       else if (b.oneShot && b.action && performance.now() - downAt < ONE_SHOT_MS) {
