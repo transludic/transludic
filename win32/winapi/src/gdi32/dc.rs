@@ -31,6 +31,7 @@ impl State {
         let mut hwnd = 0;
         if let Some(dc) = self.dcs.remove(hdc) {
             super::forget_dc_palette(hdc);
+            super::metafile::forget_meta_dc(hdc);
             super::forget_dc_levels(hdc);
             hwnd = dc.hwnd;
             if !dc.own_bitmap.is_null() {

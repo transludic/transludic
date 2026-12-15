@@ -661,7 +661,9 @@ pub fn GetBkMode(_ctx: &mut Context, hdc: HDC) -> i32 {
 #[win32_derive::dllexport]
 pub fn SetTextAlign(_ctx: &mut Context, hdc: HDC, align: u32) -> u32 {
     use super::metafile as mf;
-    let w = [align as u16];
+    // Wine: dlls/gdi32/metadc.c METADC_SetTextAlign: metadc_param2(HIWORD, LOWORD), a 5-word
+    // record whose rdParm[0] is the low word.
+    let w = [align as u16, (align >> 16) as u16];
     if let Some(r) = mf::record_setter(
         hdc,
         (mf::META_SETTEXTALIGN, &w),

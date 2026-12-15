@@ -434,6 +434,7 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // A new DC's brush, handed back by its first brush selection (before the lock: GetStockObject
     // takes it).
     let white = GetStockObject(ctx, Ok(GetStockObjectArg::WHITE_BRUSH));
+    super::metafile::note_unrecorded(hdc, true);
     let state = &mut *gdi32::lock();
     if state.dcs.get(hdc).is_none() {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -651,6 +652,16 @@ pub(crate) fn dc_palette_rgb(hdc: HDC, index: u16) -> u32 {
             .map_or(0, |&e| e & 0x00ff_ffff),
         _ => 0,
     }
+}
+
+/// The palette `hdc` has selected, None for the default palette (or no DC).
+pub(crate) fn dc_selected_palette(hdc: HDC) -> Option<HGDIOBJ> {
+    SELECTED_PALETTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(dc, _)| *dc == hdc)
+        .map(|&(_, p)| p)
 }
 
 /// DC `hdc` is gone (DeleteDC, ReleaseDC): its palette is no longer selected.

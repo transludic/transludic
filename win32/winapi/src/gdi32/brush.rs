@@ -110,12 +110,23 @@ pub(crate) fn pattern_brush(hbm: HGDIOBJ) -> HGDIOBJ {
 }
 
 /// Wine: dlls/gdi32/objects.c CreateDIBPatternBrushPt -> dlls/win32u/brush.c
-/// NtGdiCreateDIBBrush and store_brush_pattern (BS_DIBPATTERNPT: lbColor the colour usage,
-/// lbHatch the packed DIB): NULL for a NULL DIB. The pattern isn't drawn: the brush paints
-/// mid-grey (faked, as CreatePatternBrush's).
+/// NtGdiCreateDIBBrush and store_brush_pattern: NULL for a NULL DIB or one copy_packed_dib
+/// refuses (dib.c bitmapinfo_from_user_bitmapinfo: a usage past DIB_PAL_INDICES, an invalid
+/// uncompressed format, DIB_PAL_INDICES other than 1-bit BI_RGB); else a BS_DIBPATTERN brush,
+/// lbColor 0, lbHatch the caller's DIB (brush.c test_pattern_brush). The pattern isn't drawn:
+/// the brush paints mid-grey (faked, as CreatePatternBrush's).
 #[win32_derive::dllexport]
-pub fn CreateDIBPatternBrushPt(_ctx: &mut Context, lpPackedDIB: u32, iUsage: u32) -> HGDIOBJ {
-    if lpPackedDIB == 0 {
+pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32) -> HGDIOBJ {
+    const DIB_PAL_INDICES: u32 = 2;
+    if lpPackedDIB == 0 || iUsage > DIB_PAL_INDICES {
+        return HGDIOBJ::null();
+    }
+    let Some(h) = super::extra::dib_header(&ctx.memory, lpPackedDIB) else {
+        return HGDIOBJ::null();
+    };
+    if !h.valid_format(false)
+        || (iUsage == DIB_PAL_INDICES && (h.bit_count != 1 || h.compression != 0))
+    {
         return HGDIOBJ::null();
     }
     crate::faked::faked!(
@@ -125,8 +136,8 @@ pub fn CreateDIBPatternBrushPt(_ctx: &mut Context, lpPackedDIB: u32, iUsage: u32
     add_brush(
         COLORREF::from_rgb(0x80, 0x80, 0x80),
         LogBrush {
-            style: BS_DIBPATTERNPT,
-            color: iUsage,
+            style: BS_DIBPATTERN,
+            color: 0,
             hatch: lpPackedDIB,
         },
     )

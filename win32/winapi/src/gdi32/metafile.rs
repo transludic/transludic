@@ -4,8 +4,10 @@
 //! A metafile DC is an ordinary DC of ours (a 1x1 memory DC) with a recorder (`DC::meta`).
 //! Records follow [MS-WMF] and [MS-EMF]. What is recorded: the DC state setters (SetBkMode,
 //! SetTextAlign, SetBkColor, SetTextColor), palettes (SelectPalette, RealizePalette, with the
-//! palette's creation record). Anything else drawn on a metafile DC isn't recorded (faked,
-//! logged once). A WMF DC answers TRUE to the setters and to SelectPalette (no state is kept);
+//! palette's creation record), and EMF DELETEOBJECT of a recorded palette. Anything else
+//! drawn on or selected into a metafile DC isn't recorded: `note_unrecorded` logs it (faked!)
+//! from DrawClip::of (every drawing path) and SelectObject. A WMF DC answers TRUE to the
+//! setters and to SelectPalette (no state is kept);
 //! an EMF DC is a real DC that also records, answering what a DC does.
 //! Playback (PlayMetaFile, EnumMetaFile, PlayEnhMetaFile) isn't here yet.
 // provenance-default: wine-informed dlls/gdi32/metadc.c, dlls/gdi32/emfdc.c, dlls/gdi32/enhmetafile.c, dlls/gdi32/metafile.c ([MS-WMF], [MS-EMF] record layouts)
@@ -33,6 +35,7 @@ pub(crate) const EMR_SETBKMODE: u32 = 18;
 pub(crate) const EMR_SETTEXTALIGN: u32 = 22;
 pub(crate) const EMR_SETTEXTCOLOR: u32 = 24;
 pub(crate) const EMR_SETBKCOLOR: u32 = 25;
+pub(crate) const EMR_DELETEOBJECT: u32 = 40;
 pub(crate) const EMR_SELECTPALETTE: u32 = 48;
 pub(crate) const EMR_CREATEPALETTE: u32 = 49;
 pub(crate) const EMR_REALIZEPALETTE: u32 = 52;
@@ -161,11 +164,16 @@ impl Recorder {
         slots.len().saturating_sub(1)
     }
 
-    /// The object-table index of palette `hpal` (entries `entries`), recording its creation the
-    /// first time ([MS-WMF] META_CREATEPALETTE, [MS-EMF] EMR_CREATEPALETTE: the LOGPALETTE;
-    /// an EMF's entries lose their flags).
+    /// The object-table index of palette `hpal` (entries `entries`), recording its creation
+    /// ([MS-WMF] META_CREATEPALETTE, [MS-EMF] EMR_CREATEPALETTE: the LOGPALETTE). A WMF
+    /// creates it again in a new slot on every selection (Wine metadc.c METADC_SelectPalette ->
+    /// metadc_create_palette, no find_object); an EMF only the first time (emfdc.c
+    /// EMFDC_SelectPalette's emfdc_find_object), its entries losing their flags and joining the
+    /// EOF record's list unless an entry of the same colour is there (emfdc_add_palette_entry).
     fn palette_slot(&mut self, hpal: u32, entries: &[u32]) -> usize {
-        if let Some(i) = self.find_slot(hpal) {
+        if matches!(self, Recorder::Emf { .. })
+            && let Some(i) = self.find_slot(hpal)
+        {
             return i;
         }
         let i = self.add_slot(hpal);
@@ -179,7 +187,13 @@ impl Recorder {
                 }
                 self.wmf_record(META_CREATEPALETTE, &p);
             }
-            Recorder::Emf { .. } => {
+            Recorder::Emf { pal_entries, .. } => {
+                for &e in entries.iter().take(usize::from(n)) {
+                    let rgb = e & 0x00ff_ffff;
+                    if !pal_entries.contains(&rgb) {
+                        pal_entries.push(rgb);
+                    }
+                }
                 let idx = u32::try_from(i).unwrap_or(u32::MAX);
                 let mut p = vec![idx, u32::from(METAVERSION) | (u32::from(n) << 16)];
                 p.extend(
@@ -257,12 +271,6 @@ pub(crate) fn record_select_palette(hdc: HDC, hpal: HGDIOBJ) -> Option<u32> {
                 let i = rec.palette_slot(hpal.to_raw(), &entries);
                 u32::try_from(i).unwrap_or(u32::MAX)
             };
-            if let Recorder::Emf { pal_entries, .. } = rec {
-                pal_entries.clone_from(&entries.iter().map(|&e| e & 0x00ff_ffff).collect());
-                if hpal == default {
-                    pal_entries.clear();
-                }
-            }
             rec.emf_record(EMR_SELECTPALETTE, &[idx]);
             None
         }
@@ -271,8 +279,10 @@ pub(crate) fn record_select_palette(hdc: HDC, hpal: HGDIOBJ) -> Option<u32> {
 
 /// RealizePalette on a metafile DC: recorded. WMF answers TRUE, EMF 0 (Wine metadc.c
 /// METADC_RealizePalette; gdi32 RealizePalette's EMF path goes on to the DC, which realizes
-/// nothing: test_emf_palette).
+/// nothing: test_emf_palette). An EMF DC with the default palette selected records nothing
+/// (emfdc.c EMFDC_RealizePalette).
 pub(crate) fn record_realize_palette(hdc: HDC) -> Option<u32> {
+    let default_selected = gdi32::dc_selected_palette(hdc).is_none();
     let mut gdi = gdi32::lock();
     let rec = gdi.dcs.get_mut(hdc)?.meta.as_deref_mut()?;
     match rec {
@@ -281,29 +291,73 @@ pub(crate) fn record_realize_palette(hdc: HDC) -> Option<u32> {
             Some(1)
         }
         Recorder::Emf { .. } => {
-            rec.emf_record(EMR_REALIZEPALETTE, &[]);
+            if !default_selected {
+                rec.emf_record(EMR_REALIZEPALETTE, &[]);
+            }
             Some(0)
         }
     }
 }
 
-/// DeleteObject of `h`: a metafile DC that recorded it frees its slot. (The META_DELETEOBJECT /
-/// EMR_DELETEOBJECT record isn't written: faked.)
+/// DeleteObject of `h`, before the object itself goes (Wine: dlls/gdi32/objects.c
+/// DeleteObject calls each interested DC's delete callback first, selected or not). An EMF DC
+/// that recorded it writes EMR_DELETEOBJECT of its index and frees the slot (emfdc.c
+/// emfdc_delete_object), so a later object can't take the index while playback still holds
+/// this one. A WMF DC is told of nothing: the only objects recorded here are palettes, which
+/// Wine's metadc_create_palette doesn't register (GDI_hdc_using_object), so their slots stay.
 pub(crate) fn forget_object(gdi: &mut gdi32::State, h: HGDIOBJ) {
     let raw = h.to_raw();
     for (_, dc) in gdi.dcs.iter_mut() {
-        if let Some(rec) = dc.meta.as_deref_mut() {
-            let slots = match rec {
-                Recorder::Wmf { slots, .. } | Recorder::Emf { slots, .. } => slots,
-            };
-            for s in slots.iter_mut().filter(|s| **s == Some(raw)) {
-                crate::faked::faked!(
-                    "gdi32",
-                    "metafile DC: DeleteObject of a recorded object frees its slot, no DELETEOBJECT record"
-                );
-                *s = None;
-            }
+        let Some(rec) = dc.meta.as_deref_mut() else {
+            continue;
+        };
+        if !matches!(rec, Recorder::Emf { .. }) {
+            continue;
         }
+        let Some(i) = rec.find_slot(raw) else {
+            continue;
+        };
+        rec.emf_record(EMR_DELETEOBJECT, &[u32::try_from(i).unwrap_or(u32::MAX)]);
+        if let Recorder::Emf { slots, .. } = rec
+            && let Some(s) = slots.get_mut(i)
+        {
+            *s = None;
+        }
+    }
+}
+
+/// The metafile DCs alive, for `note_unrecorded` (its own lock: drawing code calls it with or
+/// without the gdi32 state locked).
+static META_DCS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn meta_dcs() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    META_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// DC `hdc` is gone (closed, DeleteDC): no longer a metafile DC.
+pub(crate) fn forget_meta_dc(hdc: HDC) {
+    let raw = hdc.to_raw();
+    meta_dcs().retain(|&h| h != raw);
+}
+
+/// Drawing on, or SelectObject into, `hdc`: on a metafile DC it isn't recorded (only the
+/// setters and palettes are), so the metafile won't hold it. Logged (faked!).
+pub(crate) fn note_unrecorded(hdc: HDC, select: bool) {
+    if !meta_dcs().contains(&hdc.to_raw()) {
+        return;
+    }
+    if select {
+        crate::faked::faked!(
+            "gdi32",
+            "SelectObject on a metafile DC: selected, not recorded (no CREATE*/SELECTOBJECT record)"
+        );
+    } else {
+        crate::faked::faked!(
+            "gdi32",
+            "drawing on a metafile DC: drawn into its 1x1 bitmap, not recorded"
+        );
     }
 }
 
@@ -314,6 +368,7 @@ fn new_meta_dc(rec: Recorder) -> HDC {
     let hdc = gdi.new_memory_dc(bitmap);
     if let Some(dc) = gdi.dcs.get_mut(hdc) {
         dc.meta = Some(Box::new(rec));
+        meta_dcs().push(hdc.to_raw());
     }
     hdc
 }
@@ -583,42 +638,28 @@ pub fn GetEnhMetaFileBits(ctx: &mut Context, hemf: HGDIOBJ, size: u32, buf: u32)
     get_bits(ctx, hemf, true, size, buf, "GetEnhMetaFileBits")
 }
 
-/// Whether `bits` start with a METAHEADER this reads (Wine metafile.c MF_Create_HMETAFILE's
-/// checks: mtType 1 or 2, mtHeaderSize 9, version 0x100 or 0x300).
-fn valid_wmf(bits: &[u8]) -> bool {
-    matches!(u16_at(bits, 0), Some(1 | 2))
-        && u16_at(bits, 2) == Some(METAHEADER_WORDS)
-        && matches!(u16_at(bits, 4), Some(0x100 | 0x300))
-}
-
-/// Whether `bits` start with an ENHMETAHEADER (Wine enhmetafile.c EMF_Create_HENHMETAFILE:
-/// iType EMR_HEADER and dSignature " EMF").
-fn valid_emf(bits: &[u8]) -> bool {
-    u32_at(bits, 0) == Some(EMR_HEADER) && u32_at(bits, 40) == Some(ENHMETA_SIGNATURE)
-}
-
-/// Wine: dlls/gdi32/metafile.c SetMetaFileBitsEx: NULL (ERROR_INVALID_DATA) for bits that
-/// aren't a metafile; a disk metafile's header becomes a memory one's (mtType 1).
+/// Wine: dlls/gdi32/metafile.c SetMetaFileBitsEx: an odd size is NULL with the last error
+/// untouched; a zero size, or a header other than a memory metafile's (mtType 1, mtVersion
+/// 0x300, mtHeaderSize 9), is NULL with ERROR_INVALID_DATA. The bits are copied whole and mtSize
+/// becomes size / 2, whatever the header said (test_SetMetaFileBits).
 #[win32_derive::dllexport]
 pub fn SetMetaFileBitsEx(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
-    let Some(src) = crate::guest::user_bytes(&ctx.memory, data, size as usize) else {
-        crate::kernel32::set_last_error(13); // ERROR_INVALID_DATA
+    const ERROR_INVALID_DATA: u32 = 13;
+    if size & 1 != 0 {
         return HGDIOBJ::null();
-    };
-    if !valid_wmf(src) {
-        crate::kernel32::set_last_error(13);
+    }
+    let src = crate::guest::user_bytes(&ctx.memory, data, size as usize).unwrap_or_default();
+    if size == 0
+        || u16_at(src, 0) != Some(MEMORYMETAFILE)
+        || u16_at(src, 4) != Some(METAVERSION)
+        || u16_at(src, 2) != Some(METAHEADER_WORDS)
+    {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
         return HGDIOBJ::null();
     }
     let mut bits = src.to_vec();
-    if let [lo, hi, ..] = bits.as_mut_slice() {
-        [*lo, *hi] = MEMORYMETAFILE.to_le_bytes();
-    }
-    // mtSize from the header, not the buffer size, when it fits (Wine: mh->mtSize * 2).
-    if let Some(words) = u32_at(&bits, 6) {
-        let n = (words as usize).saturating_mul(2);
-        if n >= METAHEADER_SIZE && n <= bits.len() {
-            bits.truncate(n);
-        }
+    if let Some(mt_size) = bits.get_mut(6..10) {
+        mt_size.copy_from_slice(&(size / 2).to_le_bytes());
     }
     add_metafile(MetafileBits {
         enhanced: false,
@@ -626,21 +667,28 @@ pub fn SetMetaFileBitsEx(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
     })
 }
 
-/// Wine: dlls/gdi32/enhmetafile.c SetEnhMetaFileBits.
+/// Wine: dlls/gdi32/enhmetafile.c SetEnhMetaFileBits -> EMF_Create_HENHMETAFILE: NULL for a
+/// buffer shorter than an ENHMETAHEADER, a signature other than " EMF", an nBytes not a
+/// multiple of 4 or past the buffer (no last error); ERROR_INVALID_DATA for a first record that
+/// isn't EMR_HEADER.
 #[win32_derive::dllexport]
 pub fn SetEnhMetaFileBits(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
-    let Some(src) = crate::guest::user_bytes(&ctx.memory, data, size as usize) else {
-        crate::kernel32::set_last_error(13);
-        return HGDIOBJ::null();
-    };
-    if !valid_emf(src) {
-        crate::kernel32::set_last_error(13);
+    const ERROR_INVALID_DATA: u32 = 13;
+    let src = crate::guest::user_bytes(&ctx.memory, data, size as usize).unwrap_or_default();
+    if src.len() < EMR_HEADER_SIZE {
         return HGDIOBJ::null();
     }
-    let bits = src.to_vec();
+    if u32_at(src, 0) != Some(EMR_HEADER) {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return HGDIOBJ::null();
+    }
+    let n_bytes = u32_at(src, 48).unwrap_or(u32::MAX);
+    if u32_at(src, 40) != Some(ENHMETA_SIGNATURE) || n_bytes & 3 != 0 || size < n_bytes {
+        return HGDIOBJ::null();
+    }
     add_metafile(MetafileBits {
         enhanced: true,
-        bits,
+        bits: src.to_vec(),
     })
 }
 
@@ -688,74 +736,5 @@ pub fn GetEnhMetaFileHeader(ctx: &mut Context, hemf: HGDIOBJ, size: u32, buf: u3
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // provenance: wine-data dlls/gdi32/tests/metafile.c test_mf_palette (palette_bits)
-    /// Wine's test_mf_palette: a WMF with an 8-entry palette selected, realized, then the
-    /// default palette selected and realized.
-    #[test]
-    fn wmf_palette_records_as_windows() {
-        let mut r = Recorder::Wmf {
-            records: Vec::new(),
-            slots: Vec::new(),
-            max_record: 0,
-        };
-        let pal: Vec<u32> = (0..8u32)
-            .map(|i| {
-                0x0400_0000
-                    | ((0x30 + i * 0x10) << 16)
-                    | ((0x20 + i * 0x10) << 8)
-                    | (0x10 + i * 0x10)
-            })
-            .collect();
-        let i = r.palette_slot(0x1050, &pal);
-        r.wmf_record(META_SELECTPALETTE, &[i as u16]);
-        r.wmf_record(META_REALIZEPALETTE, &[]);
-        let def = [0u32; 20];
-        let j = r.palette_slot(0x1001, &def);
-        assert_eq!((i, j), (0, 1));
-        let Recorder::Wmf {
-            records,
-            max_record,
-            ..
-        } = &r
-        else {
-            panic!()
-        };
-        // META_CREATEPALETTE: rdSize 0x15 words, then palVersion 0x300, 8 entries.
-        assert_eq!(&records[..10], &[0x15, 0, 0, 0, 0xf7, 0, 0, 3, 8, 0]);
-        assert_eq!(&records[10..14], &[0x10, 0x20, 0x30, 0x04]);
-        // META_SELECTPALETTE index 0, META_REALIZEPALETTE.
-        assert_eq!(&records[42..54], &[4, 0, 0, 0, 0x34, 2, 0, 0, 3, 0, 0, 0]);
-        assert_eq!(*max_record, 0x2d);
-    }
-
-    #[test]
-    fn emf_object_indices_start_at_one() {
-        let mut r = Recorder::Emf {
-            records: Vec::new(),
-            nrecords: 0,
-            slots: Vec::new(),
-            pal_entries: Vec::new(),
-        };
-        assert_eq!(r.palette_slot(0x1050, &[0x0430_2010]), 1);
-        let Recorder::Emf { records, .. } = &r else {
-            panic!()
-        };
-        // EMR_CREATEPALETTE: size 0x14, ihPal 1, palVersion 0x300, 1 entry, its flags dropped.
-        assert_eq!(u32_at(records, 0), Some(EMR_CREATEPALETTE));
-        assert_eq!(u32_at(records, 4), Some(0x14));
-        assert_eq!(u32_at(records, 8), Some(1));
-        assert_eq!(u32_at(records, 12), Some(0x0008_0300 & 0xffff | (1 << 16)));
-        assert_eq!(u32_at(records, 16), Some(0x0030_2010));
-    }
-
-    #[test]
-    fn metafile_headers_checked() {
-        assert!(valid_wmf(&[1, 0, 9, 0, 0, 3]));
-        assert!(!valid_wmf(&[3, 0, 9, 0, 0, 3]));
-        assert!(!valid_wmf(&[1, 0]));
-        assert!(!valid_emf(&[1, 0, 0, 0]));
-    }
-}
+#[path = "tests_metafile.rs"]
+mod tests_metafile;
