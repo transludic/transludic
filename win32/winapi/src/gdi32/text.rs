@@ -3170,10 +3170,11 @@ const OBJ_EXTPEN: u32 = 11;
 #[win32_derive::dllexport]
 pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
     // A new DC's brush (before the lock: GetStockObject takes it).
-    let white = if type_ == OBJ_BRUSH {
-        gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH))
-    } else {
-        HGDIOBJ::null()
+    let white = match type_ {
+        OBJ_BRUSH => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH)),
+        // A new DC's pen: the stock BLACK_PEN.
+        OBJ_PEN | OBJ_EXTPEN => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::BLACK_PEN)),
+        _ => HGDIOBJ::null(),
     };
     // The selected palette, the stock DEFAULT_PALETTE for a DC that selected none (Wine:
     // dlls/win32u/dc.c set_initial_dc_state; dlls/gdi32/objects.c GetCurrentObject OBJ_PAL).
@@ -3206,6 +3207,7 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
         }
         OBJ_BITMAP => dc.bitmap.0,
         // Wine: dlls/win32u/gdiobj.c NtGdiGetDCObject: OBJ_EXTPEN is the pen too.
+        OBJ_PEN | OBJ_EXTPEN if dc.pen.0.is_null() => white,
         OBJ_PEN | OBJ_EXTPEN => dc.pen.0,
         OBJ_BRUSH if dc.brush.is_null() => white,
         OBJ_BRUSH => dc.brush,
