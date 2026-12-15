@@ -159,3 +159,28 @@ fn nearest_color_of_dibindex_past_the_table() {
         },
     );
 }
+
+/// SetPixel on a display DC (GetDC(NULL): a 1x1 mono placeholder here, the 32-bit screen in
+/// Windows and Wine) answers the colour asked for, not the placeholder's black or white
+/// (review of gdipal round 2; main's and Wine's answer on a 32-bpp screen).
+#[test]
+fn set_pixel_on_a_display_dc_answers_the_colour() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::set_pixel_on_a_display_dc_answers_the_colour"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = crate::user32::GetDC(ctx, crate::user32::HWND::null());
+            for c in [0x0000ff, 0x00ff00] {
+                assert_eq!(
+                    gdi32::SetPixel(ctx, hdc, 0, 0, gdi32::COLORREF(c)).0,
+                    c,
+                    "{c:06x}"
+                );
+            }
+        },
+    );
+}

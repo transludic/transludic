@@ -635,8 +635,23 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
-    let (bitmap, rop2) = (dc.bitmap().clone(), dc.rop2);
+    let (bitmap, rop2, display) = (dc.bitmap().clone(), dc.rop2, dc.display);
     drop(state);
+    // A display DC (GetDC(NULL), GetDC before the host window) sits on a 1x1 mono placeholder
+    // here, but stands for the 32-bit screen: its answer is the colour as a 32-bit DIB gives it
+    // (PALETTEINDEX through the DC's palette, DIBINDEX pixel 0, black), not the placeholder's
+    // nearest.
+    let near = if display {
+        if color.0 >> 16 == 0x10ff {
+            0
+        } else if color.0 & (1 << 24) != 0 {
+            gdi32::dc_palette_rgb(hdc, color.0 as u16)
+        } else {
+            color.0 & 0x00ff_ffff
+        }
+    } else {
+        near
+    };
     let set = COLORREF(near);
     let [r, g, b] = set.to_rgb();
     if !bitmap.is_simple() {
