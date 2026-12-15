@@ -16,8 +16,9 @@ const FILE_SHARE_READ: u32 = 1;
 /// sizeof(METAHEADER).
 const METAHEADER_SIZE: u32 = 18;
 
-/// A disk metafile DC's file: the kernel32 handle (Wine: struct metadc hFile) and the name it
-/// was created with (terminator included; UTF-16 when `wide`).
+/// A disk metafile DC's file: the kernel32 handle (Wine: struct metadc hFile) and its full
+/// path as CreateMetaFile resolved it (terminator included; UTF-16 when `wide`), so a later
+/// SetCurrentDirectory doesn't move the file reopened at CloseMetaFile.
 pub(crate) struct Disk {
     h: u32,
     name: Vec<u8>,
@@ -168,9 +169,25 @@ pub(crate) fn attach(ctx: &mut Context, hdc: HDC, h: u32, name: u32, wide: bool)
     if hdc.is_null() {
         close_handle(ctx, h);
     } else {
-        let name = name_bytes(ctx, name, wide);
+        let name = full_name(ctx, name, wide).unwrap_or_else(|| name_bytes(ctx, name, wide));
         meta_files().push((hdc.to_raw(), Disk { h, name, wide }));
     }
+}
+
+/// GetFullPathNameA/W of the guest name at `name` (MAX_PATH + 1 characters at most),
+/// terminator included; None when it doesn't resolve or fit.
+fn full_name(ctx: &mut Context, name: u32, wide: bool) -> Option<Vec<u8>> {
+    const CHARS: u32 = 261;
+    let unit = if wide { 2 } else { 1 };
+    let buf = scratch(ctx, CHARS * unit, None)?;
+    let n = if wide {
+        kernel32::GetFullPathNameW(ctx, Ptr::new(name), CHARS, buf, 0)
+    } else {
+        kernel32::GetFullPathNameA(ctx, Ptr::new(name), CHARS, buf, 0)
+    };
+    let full = (n != 0 && n < CHARS).then(|| name_bytes(ctx, buf, wide));
+    free(ctx, buf);
+    full
 }
 
 /// The file `hdc` records into, no longer the DC's.
@@ -194,25 +211,32 @@ pub(crate) fn forget(ctx: &mut Context, hdc: HDC) {
 /// mtSize words, metadc_free closes it): whether the write worked.
 /// The file is then opened again for reading, sharing reads only, and stays open with the
 /// metafile (Windows: `held`): that handle, None when the write failed.
+/// The name's scratch is taken before the write, so nothing fails after a successful one.
 pub(crate) fn write_and_close(ctx: &mut Context, disk: Disk, bits: &[u8]) -> Option<u32> {
+    let name = u32::try_from(disk.name.len())
+        .ok()
+        .and_then(|n| scratch(ctx, n, Some(&disk.name)));
     let ok = write_all(ctx, disk.h, bits);
     close_handle(ctx, disk.h);
-    if !ok {
-        return None;
-    }
-    let n = u32::try_from(disk.name.len()).ok()?;
-    let p = scratch(ctx, n, Some(&disk.name))?;
-    let h = open(
-        ctx,
-        p,
-        disk.wide,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        CreationDisposition::OPEN_EXISTING,
-    );
-    free(ctx, p);
-    // (A file that won't open again isn't held; the metafile is still good.)
-    Some(h.unwrap_or(0))
+    let h = name.and_then(|p| {
+        let h = ok
+            .then(|| {
+                open(
+                    ctx,
+                    p,
+                    disk.wide,
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    CreationDisposition::OPEN_EXISTING,
+                )
+            })
+            .flatten();
+        free(ctx, p);
+        h
+    });
+    // (A file that won't open again, or whose name had no room, isn't held; the metafile is
+    // still good.)
+    ok.then_some(h.unwrap_or(0))
 }
 
 /// The closed metafile `hmf` holds its file open (`h` from write_and_close; 0: none).

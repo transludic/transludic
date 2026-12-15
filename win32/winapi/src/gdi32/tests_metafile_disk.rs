@@ -213,10 +213,15 @@ fn disk_metafile_dc_deleted_unwritten() {
 
 /// CreateFileA of the guest name at NAME: the handle, or None (INVALID_HANDLE_VALUE).
 fn open_name(ctx: &mut Context, access: u32) -> Option<crate::HANDLE> {
+    open_at(ctx, NAME, access)
+}
+
+/// CreateFileA of the guest name at `at`, sharing everything, OPEN_EXISTING.
+fn open_at(ctx: &mut Context, at: u32, access: u32) -> Option<crate::HANDLE> {
     const SHARE_ALL: u32 = 3; // FILE_SHARE_READ | FILE_SHARE_WRITE
     let h = kernel32::CreateFileA(
         ctx,
-        Ptr::new(NAME),
+        Ptr::new(at),
         access,
         SHARE_ALL,
         Ptr::new(0),
@@ -236,8 +241,6 @@ fn disk_metafile_file_sharing() {
         concat!(module_path!(), "::disk_metafile_file_sharing"),
         || {
             const GENERIC_READ: u32 = 0x8000_0000;
-            const GENERIC_WRITE: u32 = 0x4000_0000;
-            const ERROR_SHARING_VIOLATION: u32 = 32;
             let (mut ctx, root) = setup("share");
             let ctx = &mut ctx;
             put_name(ctx, NAME, "share.wmf");
@@ -276,6 +279,96 @@ fn get_metafile_huge_mt_size_is_null() {
             std::fs::write(root.join("huge.wmf"), head).expect("write");
             put_name(ctx, NAME, "huge.wmf");
             assert!(gdi32::GetMetaFileA(ctx, NAME).is_null());
+            let _ = std::fs::remove_dir_all(&root);
+        },
+    );
+}
+
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const ERROR_SHARING_VIOLATION: u32 = 32;
+
+/// DeleteObject of a closed disk metafile removes it here, so the file it held open goes with
+/// it rather than leaking: writers may open it again (test_metafile_file 3638-3640 holds it
+/// only until the metafile is deleted).
+#[test]
+fn delete_object_releases_the_file() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::delete_object_releases_the_file"),
+        || {
+            let (mut ctx, root) = setup("delobj");
+            let ctx = &mut ctx;
+            put_name(ctx, NAME, "delobj.wmf");
+            let dc = gdi32::CreateMetaFileA(ctx, NAME);
+            let hmf = gdi32::CloseMetaFile(ctx, dc);
+            assert!(!hmf.is_null());
+            assert!(open_name(ctx, GENERIC_WRITE).is_none());
+            assert_eq!(kernel32::last_error(), ERROR_SHARING_VIOLATION);
+            assert!(gdi32::DeleteObject(ctx, hmf));
+            let w = open_name(ctx, GENERIC_WRITE).expect("released by DeleteObject");
+            kernel32::CloseHandle(ctx, w);
+            let _ = std::fs::remove_dir_all(&root);
+        },
+    );
+}
+
+/// The file stays held after CloseMetaFile even when the current directory changed since
+/// CreateMetaFile with a relative name: the name is the one CreateMetaFile resolved (Windows
+/// keeps the file it opened then).
+#[test]
+fn held_file_follows_the_create_time_path() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::held_file_follows_the_create_time_path"),
+        || {
+            let (mut ctx, root) = setup("cwd");
+            let ctx = &mut ctx;
+            std::fs::create_dir(root.join("sub")).expect("sub");
+            put_name(ctx, NAME, "rel.wmf");
+            let dc = gdi32::CreateMetaFileA(ctx, NAME);
+            assert!(!dc.is_null());
+            put_name(ctx, NAME2, "sub");
+            assert!(kernel32::SetCurrentDirectoryA(ctx, Ptr::new(NAME2)));
+            let hmf = gdi32::CloseMetaFile(ctx, dc);
+            assert!(!hmf.is_null());
+            assert_eq!(
+                std::fs::read(root.join("rel.wmf")).expect("written"),
+                MF_BLANK_BITS
+            );
+            put_name(ctx, NAME2, "..\\rel.wmf");
+            assert!(open_at(ctx, NAME2, GENERIC_WRITE).is_none());
+            assert_eq!(kernel32::last_error(), ERROR_SHARING_VIOLATION);
+            assert!(gdi32::DeleteMetaFile(ctx, hmf));
+            let w = open_at(ctx, NAME2, GENERIC_WRITE).expect("free after DeleteMetaFile");
+            kernel32::CloseHandle(ctx, w);
+            let _ = std::fs::remove_dir_all(&root);
+        },
+    );
+}
+
+/// A heap with room for the bits' write but not for the name to reopen the file by: the write
+/// still makes a metafile (nothing fails after a successful write; the file just isn't held).
+#[test]
+fn close_metafile_succeeds_when_the_name_scratch_does_not_fit() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::close_metafile_succeeds_when_the_name_scratch_does_not_fit"
+        ),
+        || {
+            let (mut ctx, root) = setup("noroom");
+            let ctx = &mut ctx;
+            let long = format!("{}.wmf", "n".repeat(120));
+            put_name(ctx, NAME, &long);
+            let dc = gdi32::CreateMetaFileA(ctx, NAME);
+            assert!(!dc.is_null());
+            // Room for MF_BLANK_BITS' 24-byte scratch, not for a 120-character name.
+            kernel32::lock().process_heap = crate::heap::Heap::new(0x3a_0000, 64);
+            let hmf = gdi32::CloseMetaFile(ctx, dc);
+            assert!(!hmf.is_null());
+            assert_eq!(
+                std::fs::read(root.join(&long)).expect("written"),
+                MF_BLANK_BITS
+            );
+            assert_eq!(metafile_bits(ctx, hmf), MF_BLANK_BITS);
             let _ = std::fs::remove_dir_all(&root);
         },
     );
