@@ -123,7 +123,7 @@ impl ThreadInputs {
     ) -> u8 {
         self.make_queue(thread, desktop);
         let Some(input) = self.input_of(thread).and_then(|i| self.inputs.get_mut(&i)) else {
-            return main[vkey as usize];
+            return main.get(usize::from(vkey)).copied().unwrap_or(0);
         };
         for ((key, synced), now) in input
             .keys
@@ -136,7 +136,7 @@ impl ThreadInputs {
                 *synced = *now;
             }
         }
-        input.keys[vkey as usize]
+        input.keys.get(usize::from(vkey)).copied().unwrap_or(0)
     }
 
     /// GetKeyboardState on thread `thread` (not the main one): its input's state unsynced; all

@@ -1315,7 +1315,7 @@ pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
         (ctx.thread_id != super::message::MAIN_THREAD_ID).then(|| input.thread_keys(ctx.thread_id));
     for vkey in 0..256u32 {
         let key = match &thread {
-            Some(keys) => keys[vkey as usize],
+            Some(keys) => keys.get(vkey as usize).copied().unwrap_or(0),
             None => input.msg_key_state(vkey as u8),
         };
         ctx.memory[lpKeyState + vkey] = key & (KEY_DOWN | KEY_TOGGLED);
