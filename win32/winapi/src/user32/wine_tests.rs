@@ -1012,7 +1012,7 @@ fn show_cursor() {
     });
 }
 
-/// MessageBox with no one to answer it: its default button, as pressing Enter at once would
+/// MessageBox under THESEUS_DIALOG=fake (no one to answer it): its default button, as pressing Enter at once would
 /// (Wine: dlls/user32/msgbox.c MSGBOX_OnInit: the (MB_DEFMASK >> 8)th button in buttonOrder;
 /// user32 tests dialog.c test_MessageBox answers IDCANCEL to MB_OKCANCEL by pressing it, which
 /// can't happen here).
@@ -1021,6 +1021,8 @@ fn message_box_default_button() {
     in_own_process(
         concat!(module_path!(), "::message_box_default_button"),
         || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let text = cstr(ctx, STR, "Text");

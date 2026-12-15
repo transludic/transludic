@@ -1312,18 +1312,26 @@ mod tests {
         assert_eq!(dialog_box("test".into(), None), IDOK as i32);
     }
 
-    /// DialogBoxIndirectParamA reads the template in guest memory.
+    /// DialogBoxIndirectParamA reads the template in guest memory (THESEUS_DIALOG=fake: the
+    /// template's default button is the answer).
     #[test]
     fn indirect_reads_guest_memory() {
-        let mut ctx = context();
-        let t = template_ex("Warn", &[(0x42, 0x5001_0001, "Go")]);
-        let at = 0x3000;
-        for (i, b) in t.iter().enumerate() {
-            ctx.memory.write::<u8>(at + i as u32, *b);
-        }
-        assert_eq!(
-            DialogBoxIndirectParamA(&mut ctx, 0, at, HWND::null(), Ptr::new(0), 0),
-            0x42
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::indirect_reads_guest_memory"),
+            || {
+                // SAFETY: in its own process (in_own_process), single-threaded here.
+                unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+                let mut ctx = context();
+                let t = template_ex("Warn", &[(0x42, 0x5001_0001, "Go")]);
+                let at = 0x3000;
+                for (i, b) in t.iter().enumerate() {
+                    ctx.memory.write::<u8>(at + i as u32, *b);
+                }
+                assert_eq!(
+                    DialogBoxIndirectParamA(&mut ctx, 0, at, HWND::null(), Ptr::new(0), 0),
+                    0x42
+                );
+            },
         );
     }
 }
