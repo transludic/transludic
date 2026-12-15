@@ -122,7 +122,7 @@ pub(super) fn image_imports(mem: &runtime::Memory, base: u32, dll: &str) -> bool
             0x20b => 0x78,
             _ => return None,
         };
-        let imports = u32_at(nt.checked_add(0x18 + dir)?)?;
+        let imports = u32_at(nt.checked_add(0x18)?.checked_add(dir)?)?;
         if imports == 0 {
             return Some(false);
         }
