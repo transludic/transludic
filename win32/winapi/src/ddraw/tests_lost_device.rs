@@ -201,6 +201,57 @@ fn deactivated_device_restore_is_wrongmode() {
     );
 }
 
+/// The host page's focus loss (user32's host_focus: WM_ACTIVATEAPP(FALSE) naming another
+/// application's thread, OTHER_APP_THREAD) keeps the exclusive mode: no other application takes
+/// the screen, the game's frame stays in the page. The Curse of Monkey Island demo locks its
+/// primary every frame, restores it once on DDERR_SURFACELOST, and exits on the Restore's
+/// DDERR_WRONGMODE (deusex-web issue 1858: it quit 3 s after every page blur). The return
+/// (WM_ACTIVATEAPP(TRUE)) changes nothing either; a program's own deactivation still loses the
+/// device (deactivated_device_restore_is_wrongmode).
+#[test]
+fn host_focus_loss_keeps_the_exclusive_device() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::host_focus_loss_keeps_the_exclusive_device"
+        ),
+        || {
+            let (mut ctx, dd, w, primary) = exclusive_flip_chain();
+            let ctx = &mut ctx;
+            let mode = crate::user32::display_mode();
+            let desktop = HWND::from_raw(crate::user32::DESKTOP_HWND);
+            assert!(crate::user32::SetForegroundWindow(ctx, desktop));
+            let other_app = crate::user32::OTHER_APP_THREAD;
+            DDrawWindowProc(ctx, w, 0x001c, 0, other_app); // WM_ACTIVATEAPP(FALSE), host
+            assert_eq!(crate::ddraw::methods::test_cooperative_level(dd), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+            assert_eq!(crate::user32::display_mode(), mode, "the mode stays");
+            assert!(
+                !crate::user32::IsIconic(ctx, HWND::from_raw(w)),
+                "not minimized"
+            );
+            assert!(crate::user32::SetForegroundWindow(ctx, HWND::from_raw(w)));
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0); // WM_ACTIVATEAPP(TRUE), host
+            assert_eq!(crate::ddraw::methods::test_cooperative_level(dd), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, primary), DD::OK);
+            assert_eq!(IDirectDrawSurface::Flip(ctx, primary, 0, 1), DD::OK);
+            // A later deactivation of the program's own (another of its windows, a test's
+            // SetForegroundWindow) still loses it, as on Windows.
+            assert!(crate::user32::SetForegroundWindow(ctx, desktop));
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0);
+            assert_eq!(
+                crate::ddraw::methods::test_cooperative_level(dd),
+                DD::ERR_NOEXCLUSIVEMODE
+            );
+            assert_eq!(
+                IDirectDrawSurface::IsLost(ctx, primary),
+                DD::ERR_SURFACELOST
+            );
+        },
+    );
+}
+
 /// ddraw1.c test_cross_device_blt 11455-11480 (issue 1582): an exclusive object's primary flips
 /// while a second, non-exclusive object exists (Flip asks the surface's own object), and a new
 /// surface reads as zeros.
