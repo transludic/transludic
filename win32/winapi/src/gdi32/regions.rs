@@ -186,7 +186,8 @@ fn guest_i32s(ctx: &Context, addr: u32, n: usize) -> Option<Vec<i32>> {
 /// the empty ones skipped, OR'd together; with an XFORM each rectangle's corners go through it
 /// and are filled as a WINDING polygon (polygon_rgn_wine.rs). Windows, unlike Wine, refuses a
 /// `count` under sizeof(RGNDATAHEADER) with ERROR_INVALID_PARAMETER (dlls/gdi32/tests/clipping.c
-/// 225-231, todo_wine); the count isn't otherwise checked against nCount (Wine doesn't).
+/// 225-231, todo_wine), and one under sizeof(RGNDATAHEADER) + nCount * sizeof(RECT) with NULL
+/// and the error untouched (clipping.c 266-271, todo_wine: Wine doesn't check it).
 #[win32_derive::dllexport]
 pub fn ExtCreateRegion(ctx: &mut Context, lpx: u32, nCount: u32, lpData: u32) -> HRGN {
     const HEADER: u32 = 32; // sizeof(RGNDATAHEADER)
@@ -202,6 +203,9 @@ pub fn ExtCreateRegion(ctx: &mut Context, lpx: u32, nCount: u32, lpData: u32) ->
     let len = rect_count
         .checked_mul(16)
         .and_then(|n| n.checked_add(HEADER as usize));
+    if len.is_none_or(|len| (nCount as usize) < len) {
+        return HRGN::null(); // Windows: the buffer is short of nCount rectangles
+    }
     let Some(bytes) = len.and_then(|len| crate::guest::bytes(&ctx.memory, lpData, len)) else {
         crate::guest::bad_pointer("ExtCreateRegion", lpData);
         return HRGN::null();
@@ -272,9 +276,14 @@ fn polypolygon(ctx: &mut Context, lppt: u32, counts: &[i32], mode: i32) -> HRGN 
         let [x, y] = guest_i32s_mem(mem, lppt.checked_add(off)?)?;
         Some(crate::POINT { x, y })
     };
-    let Some(r) = super::polygon_rgn_wine::polypolygon_region(counts, mode, pt) else {
-        crate::guest::bad_pointer("CreatePolyPolygonRgn", lppt);
-        return HRGN::null();
+    let r = match super::polygon_rgn_wine::polypolygon_region(counts, mode, pt) {
+        Ok(r) => r,
+        Err(super::polygon_rgn_wine::Refused::BadPoint) => {
+            crate::guest::bad_pointer("CreatePolyPolygonRgn", lppt);
+            return HRGN::null();
+        }
+        // Wine: create_polypolygon_region's alloc_region fails: NULL.
+        Err(super::polygon_rgn_wine::Refused::TooBig) => return HRGN::null(),
     };
     gdi32::lock().objects.add(Object::Region(r))
 }

@@ -277,18 +277,23 @@ fn coalesce(rects: &mut Vec<RECT>, prev_start: usize, cur_start: usize) -> usize
         }
     }
     // The current band's rectangles (cur_start..cur) go.
-    let mut i = 0usize;
-    rects.retain(|_| {
-        let keep = i < cur_start || i >= cur;
-        i = i.saturating_add(1);
-        keep
-    });
+    if cur == end {
+        rects.truncate(cur_start);
+    } else {
+        let mut i = 0usize;
+        rects.retain(|_| {
+            let keep = i < cur_start || i >= cur;
+            i = i.saturating_add(1);
+            keep
+        });
+    }
     if cur == end { prev_start } else { ret }
 }
 
 /// scan_convert (no clip rectangle): each scan line's spans between the active edges (every
 /// other one, ALTERNATE; the winding subset's, WINDING) as rectangles one line high.
-fn scan_convert(et: &EdgeTable, edges: &mut [Edge], mode: i32) -> Vec<RECT> {
+/// None when the rectangles can't be allocated (Wine: REGION_UnionRectWithRegion's grow fails).
+fn scan_convert(et: &EdgeTable, edges: &mut [Edge], mode: i32) -> Option<Vec<RECT>> {
     let mut rects: Vec<RECT> = Vec::new();
     let mut pending = RECT::default();
     let mut aet: Vec<usize> = Vec::new();
@@ -296,6 +301,22 @@ fn scan_convert(et: &EdgeTable, edges: &mut [Edge], mode: i32) -> Vec<RECT> {
     let (mut first, mut cur_band, mut prev_band) = (true, 0usize, 0usize);
     let mut y = et.ymin;
     while y < et.ymax {
+        // No active edges: the rows up to the next edge-table row add nothing (Wine walks them
+        // one by one, coalescing an unchanged region), so jump there.
+        if aet.is_empty() {
+            match sll.peek() {
+                Some((s, _)) if *s > y => {
+                    if !rects.is_empty() {
+                        prev_band = rects.len();
+                        cur_band = rects.len();
+                    }
+                    y = *s;
+                    continue;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
         if let Some((_, new)) = sll.next_if(|(s, _)| *s == y) {
             load_aet(&mut aet, new, edges);
             if mode == WINDING {
@@ -316,6 +337,7 @@ fn scan_convert(et: &EdgeTable, edges: &mut [Edge], mode: i32) -> Vec<RECT> {
                         .last()
                         .is_some_and(|l| l.top == y && l.right >= pending.left);
                     if !merge {
+                        rects.try_reserve(1).ok()?;
                         rects.push(pending);
                     }
                     if let Some(l) = rects.last_mut() {
@@ -330,6 +352,7 @@ fn scan_convert(et: &EdgeTable, edges: &mut [Edge], mode: i32) -> Vec<RECT> {
                 } else if pending.left != x {
                     pending.right = x;
                     pending.bottom = y.wrapping_add(1);
+                    rects.try_reserve(1).ok()?;
                     rects.push(pending);
                 }
                 first = !first;
@@ -344,31 +367,48 @@ fn scan_convert(et: &EdgeTable, edges: &mut [Edge], mode: i32) -> Vec<RECT> {
         }
         y = y.saturating_add(1);
     }
-    rects
+    Some(rects)
 }
 
 /// create_polypolygon_region (no clip rectangle): `counts` polygons of the points `pt` gives
 /// (by index; None: the points ran out, which Wine would read past), filled by `mode`
 /// (ALTERNATE 1, WINDING 2). One four-point polygon that is an axis-aligned rectangle is that
-/// rectangle. None only when a point can't be read.
+/// rectangle. None when a point can't be read, or the region would need more rectangles than
+/// Wine allocates (alloc_region(nb_points / 2) -> init_region: over INT_MAX / sizeof(RECT) is
+/// NULL), or they can't be allocated.
+/// Why polypolygon_region made no region.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// A point couldn't be read.
+    BadPoint,
+    /// More rectangles than Wine allocates, or they couldn't be allocated (Wine: NULL).
+    TooBig,
+}
+
 pub(crate) fn polypolygon_region(
     counts: &[i32],
     mode: i32,
     pt: impl Fn(isize) -> Option<POINT>,
-) -> Option<Region> {
+) -> Result<Region, Refused> {
     if let [count] = counts {
         let p = |i| pt(i);
         let four = *count == 4
             || (*count == 5 && {
-                let (p4, p0) = (p(4)?, p(0)?);
+                let (p4, p0) = (
+                    p(4).ok_or(Refused::BadPoint)?,
+                    p(0).ok_or(Refused::BadPoint)?,
+                );
                 p4.x == p0.x && p4.y == p0.y
             });
         if four {
-            let (p0, p1, p2, p3) = (p(0)?, p(1)?, p(2)?, p(3)?);
+            let [p0, p1, p2, p3] = [0, 1, 2, 3].map(&p);
+            let (Some(p0), Some(p1), Some(p2), Some(p3)) = (p0, p1, p2, p3) else {
+                return Err(Refused::BadPoint);
+            };
             if (p0.y == p1.y && p1.x == p2.x && p2.y == p3.y && p3.x == p0.x)
                 || (p0.x == p1.x && p1.y == p2.y && p2.x == p3.x && p3.y == p0.y)
             {
-                return Some(Region::from_rect_ordered(RECT {
+                return Ok(Region::from_rect_ordered(RECT {
                     left: p0.x.min(p2.x),
                     top: p0.y.min(p2.y),
                     right: p0.x.max(p2.x),
@@ -378,12 +418,16 @@ pub(crate) fn polypolygon_region(
         }
     }
     let mut edges = Vec::new();
-    let (et, total) = create_edge_table(counts, &pt, &mut edges)?;
-    if total == 0 {
-        return Some(Region::empty());
+    let (et, total) = create_edge_table(counts, &pt, &mut edges).ok_or(Refused::BadPoint)?;
+    // Wine: region.c init_region (n = nb_points / 2 rectangles; INT_MAX / sizeof(RECT)).
+    if total / 2 > (i32::MAX as u32) / 16 {
+        return Err(Refused::TooBig);
     }
-    Some(Region {
-        rects: scan_convert(&et, &mut edges, mode),
+    if total == 0 {
+        return Ok(Region::empty());
+    }
+    Ok(Region {
+        rects: scan_convert(&et, &mut edges, mode).ok_or(Refused::TooBig)?,
     })
 }
 

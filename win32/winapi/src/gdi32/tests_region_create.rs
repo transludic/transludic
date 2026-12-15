@@ -133,3 +133,90 @@ fn create_poly_polygon_rgn_degenerate() {
         },
     );
 }
+
+fn put_polys(ctx: &mut Context, pts: &[(i32, i32)], counts: &[i32]) {
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        ctx.memory.write::<[i32; 2]>(PTS + 8 * i as u32, [x, y]);
+    }
+    for (i, &c) in counts.iter().enumerate() {
+        ctx.memory.write::<i32>(COUNTS + 4 * i as u32, c);
+    }
+}
+
+/// A polygon needing more rectangles than Wine allocates is NULL (Wine: win32u region.c
+/// create_polypolygon_region -> alloc_region(nb_points / 2) -> init_region: over
+/// INT_MAX / sizeof(RECT) fails). A 1-pixel-wide triangle 2^27 + 1 rows tall: its edges span
+/// 2^28 + 2 rows, half of that past 0x7fffffff / 16.
+#[test]
+fn create_polygon_rgn_too_big_is_null() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::create_polygon_rgn_too_big_is_null"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            put_polys(ctx, &[(0, 0), (1, 0), (0, (1 << 27) + 1)], &[3]);
+            assert!(gdi32::CreatePolyPolygonRgn(ctx, PTS, COUNTS, 1, 1).is_null());
+        },
+    );
+}
+
+/// Rows with no active edges between two small triangles far apart are skipped, not walked
+/// (each row of Wine's walk adds nothing): two 10-row triangles 2^27 rows apart make their
+/// region at once, a complex region whose box spans both.
+#[test]
+fn create_poly_polygon_rgn_far_apart_is_quick() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::create_poly_polygon_rgn_far_apart_is_quick"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (a, b) = (-(1 << 26), 1 << 26);
+            put_polys(
+                ctx,
+                &[(0, a), (10, a), (0, a + 10), (0, b), (10, b), (0, b + 10)],
+                &[3, 3],
+            );
+            let t = std::time::Instant::now();
+            let h = gdi32::CreatePolyPolygonRgn(ctx, PTS, COUNTS, 2, 1);
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(2),
+                "{:?}",
+                t.elapsed()
+            );
+            assert!(!h.is_null());
+            assert_eq!(
+                gdi32::GetRgnBox(ctx, h, Ptr::new(OUT)),
+                gdi32::COMPLEXREGION
+            );
+            let [l, t, _, btm] = ctx.memory.read::<[i32; 4]>(OUT);
+            assert_eq!((l, t, btm), (0, a, b + 10));
+            gdi32::DeleteObject(ctx, h);
+        },
+    );
+}
+
+/// ExtCreateRegion with a buffer short of nCount rectangles: NULL, the last error untouched
+/// (clipping.c 263-271; todo_wine there, so Windows' answer, as at 228-231).
+#[test]
+fn ext_create_region_short_of_n_count() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::ext_create_region_short_of_n_count"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            // RGNDATAHEADER: dwSize, iType RDH_RECTANGLES, nCount 2, nRgnSize, rcBound empty.
+            ctx.memory
+                .write::<[u32; 8]>(RGN, [HEADER, 1, 2, 0, 0, 0, 0, 0]);
+            ctx.memory
+                .write::<[i32; 8]>(RGN + HEADER, [10, 10, 20, 20, 30, 30, 40, 40]);
+            assert!(ext(ctx, 0, HEADER + 2 * 16 - 1, RGN).is_null());
+            assert_eq!(crate::kernel32::GetLastError(ctx), 0xdead_beef);
+            let h = ext(ctx, 0, HEADER + 2 * 16, RGN);
+            assert!(!h.is_null());
+            gdi32::DeleteObject(ctx, h);
+        },
+    );
+}
