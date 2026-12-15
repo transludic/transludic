@@ -370,11 +370,16 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         let va = rd32(f, s + 12)?;
         let raw_size = rd32(f, s + 16)?;
         let raw_off = rd32(f, s + 20)?;
-        let flags = rd32(f, s + 36)?;
-        // As tc's load_pe: a section's raw data is loaded for code and initialized data.
-        if flags & (0x20 | 0x40) != 0 && raw_size != 0 {
+        // Wine: dlls/ntdll/unix/virtual.c map_image_into_view (and tc's load_pe): a section's
+        // raw data is mapped whatever its IMAGE_SCN_CNT_* flags say, up to its mapped size;
+        // only a section without a file offset or raw size stays zero. An unpacked dump keeps
+        // its packer's UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903).
+        let mapped_size = runtime::round_to_page(if vsize != 0 { vsize } else { raw_size });
+        if raw_off != 0 && raw_size != 0 {
             let lo = (raw_off as usize).min(f.len());
-            let hi = (lo + raw_size as usize).min(f.len());
+            let hi = lo
+                .saturating_add(raw_size.min(mapped_size) as usize)
+                .min(f.len());
             let at = va as usize;
             let n = (hi - lo).min(image.len().saturating_sub(at));
             image[at..at + n].copy_from_slice(&f[lo..lo + n]);

@@ -133,11 +133,23 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         if flags.contains(IMAGE_SCN::MEM_WRITE) {
             writable.push(addr..addr + size);
         }
-        let load_data =
-            flags.contains(IMAGE_SCN::CODE) || flags.contains(IMAGE_SCN::INITIALIZED_DATA);
-        if load_data {
-            let data = &buf[sec.PointerToRawData as usize..][..sec.SizeOfRawData as usize];
-            mem.write_bytes(addr, data);
+        // Wine: dlls/ntdll/unix/virtual.c map_image_into_view: a section's raw data is mapped
+        // whatever its IMAGE_SCN_CNT_* flags say, up to its mapped size; only a section without
+        // a file offset or raw size stays zero. An unpacked dump keeps its packer's
+        // UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903).
+        let mapped_size = runtime::round_to_page(if sec.VirtualSize != 0 {
+            sec.VirtualSize
+        } else {
+            sec.SizeOfRawData
+        });
+        if sec.PointerToRawData != 0 && sec.SizeOfRawData != 0 {
+            let lo = (sec.PointerToRawData as usize).min(buf.len());
+            let hi = lo
+                .saturating_add(sec.SizeOfRawData.min(mapped_size) as usize)
+                .min(buf.len());
+            if let Some(data) = buf.get(lo..hi) {
+                mem.write_bytes(addr, data);
+            }
         }
         if flags.contains(IMAGE_SCN::CODE) || flags.contains(IMAGE_SCN::MEM_EXECUTE) {
             match &mut code_range {
