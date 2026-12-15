@@ -475,7 +475,9 @@ fn map(
             return;
         };
         if let (Some(dst), Some(src)) = (img.get_mut(to..to_end), data.get(from..from_end)) {
-            dst.copy_from_slice(src);
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = *s;
+            }
         }
     };
     copy(0, 0, h.size_of_headers);
@@ -572,7 +574,7 @@ fn relocate(img: &mut [u8], dir: (u32, u32), delta: u32) -> Result<(), u32> {
         if block < 8 {
             break;
         }
-        let entries = (block.saturating_sub(8) / 2) as usize;
+        let entries = (block.saturating_sub(8) >> 1) as usize;
         for i in 0..entries {
             let Some(e) = u16_at(
                 img,
@@ -606,7 +608,9 @@ fn relocate(img: &mut [u8], dir: (u32, u32), delta: u32) -> Result<(), u32> {
 
 fn put32(img: &mut [u8], at: usize, v: u32) {
     if let Some(d) = img.get_mut(at..at.saturating_add(4)) {
-        d.copy_from_slice(&v.to_le_bytes());
+        for (d, s) in d.iter_mut().zip(v.to_le_bytes()) {
+            *d = s;
+        }
     }
 }
 
@@ -628,7 +632,7 @@ fn bind_imports(
     if rva == 0 {
         return Ok(());
     }
-    for i in 0..img.len() / 20 {
+    for i in 0..img.len().checked_div(20).unwrap_or(0) {
         let at = (rva as usize).saturating_add(i.saturating_mul(20));
         let field = |off: usize| u32_at(img, at.saturating_add(off)).ok_or(ERROR_BAD_EXE_FORMAT);
         let (oft, name, iat) = (field(0)?, field(12)?, field(16)?);
@@ -650,7 +654,7 @@ fn bind_imports(
             return Err(ERROR_MOD_NOT_FOUND);
         };
         let lookup = if oft != 0 { oft } else { iat };
-        for j in 0..img.len() / 4 {
+        for j in 0..img.len() >> 2 {
             let entry = u32_at(img, (lookup as usize).saturating_add(j.saturating_mul(4)))
                 .ok_or(ERROR_BAD_EXE_FORMAT)?;
             if entry == 0 {

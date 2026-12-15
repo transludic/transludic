@@ -49,24 +49,31 @@ fn import_image() -> Vec<u8> {
     set32(&mut f, at(DESCR), DATA + ORIGINAL_THUNKS); // OriginalFirstThunk
     set32(&mut f, at(DESCR + 12), DATA + MODULE); // Name
     set32(&mut f, at(DESCR + 16), DATA + THUNKS); // FirstThunk
-    f[at(MODULE)..at(MODULE) + 12].copy_from_slice(b"kernel32.dll");
-    f[at(FUNCTION) + 2..at(FUNCTION) + 14].copy_from_slice(b"CreateEventA");
+    put(&mut f, at(MODULE), b"kernel32.dll");
+    put(&mut f, at(FUNCTION) + 2, b"CreateEventA");
     set32(&mut f, at(ORIGINAL_THUNKS), DATA + FUNCTION);
     set32(&mut f, at(THUNKS), 0xdead_beef);
     set32(&mut f, at(TLS), IMAGE_BASE + DATA + TLS_DATA); // StartAddressOfRawData
     set32(&mut f, at(TLS + 4), IMAGE_BASE + DATA + TLS_DATA + 16); // EndAddressOfRawData
     set32(&mut f, at(TLS + 8), IMAGE_BASE + DATA + TLS_INDEX); // AddressOfIndex
-    f[at(TLS_DATA)..at(TLS_DATA) + 11].copy_from_slice(b"hello world");
+    put(&mut f, at(TLS_DATA), b"hello world");
     set32(&mut f, at(TLS_INDEX), 9999 | 9999 << 16);
     // Relocations of the three TLS addresses (HIGHLOW), padded to an even count.
     set32(&mut f, at(REL), DATA); // VirtualAddress
     set32(&mut f, at(REL + 4), 8 + 4 * 2); // SizeOfBlock
     for (i, field) in [TLS, TLS + 4, TLS + 8].into_iter().enumerate() {
         let e = (3u16 << 12 | field as u16).to_le_bytes();
-        f[at(REL + 8) + 2 * i..at(REL + 8) + 2 * i + 2].copy_from_slice(&e);
+        put(&mut f, at(REL + 8) + 2 * i, &e);
     }
     dir(&mut f, 5, DATA + REL, 16);
     f
+}
+
+/// Writes `bytes` at `at` in the image file.
+fn put(f: &mut [u8], at: usize, bytes: &[u8]) {
+    for (d, s) in f.iter_mut().skip(at).zip(bytes) {
+        *d = *s;
+    }
 }
 
 fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
@@ -189,8 +196,7 @@ fn unresolved_import_fails_the_load() {
             assert_eq!(GetModuleHandleW(&mut ctx, Ptr::new(0x1100)), 0);
 
             let mut image = import_image();
-            image[0x1000 + MODULE as usize..0x1000 + MODULE as usize + 12]
-                .copy_from_slice(b"nothere1.dll");
+            put(&mut image, 0x1000 + MODULE as usize, b"nothere1.dll");
             let file = dir.join("1").join("winetestdll.dll");
             host::fs::remove_file(&file).expect("delete");
             std::fs::write(&file, image).expect("rewrite");
