@@ -141,9 +141,15 @@ pub(crate) fn attach(ctx: &mut Context, hdc: HDC, h: u32) {
 
 /// The file `hdc` records into, no longer the DC's.
 pub(crate) fn detach(hdc: HDC) -> Option<u32> {
-    let mut files = meta_files();
-    let i = files.iter().position(|&(d, _)| d == hdc.to_raw())?;
-    Some(files.swap_remove(i).1)
+    let mut found = None;
+    meta_files().retain(|&(d, h)| {
+        let hit = found.is_none() && d == hdc.to_raw();
+        if hit {
+            found = Some(h);
+        }
+        !hit
+    });
+    found
 }
 
 /// DeleteDC of a disk metafile DC: its file is closed, nothing written (Wine: metadc_free).
