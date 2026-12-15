@@ -75,6 +75,11 @@ struct Menu {
     hbr_back: u32,
     help_id: u32,
     menu_data: u32,
+    /// A window's bar whose items changed since it was last laid out: Wine's `menu->Height = 0`
+    /// ("force size recalculate", insert_menu_item and NtUserSetMenuItemInfo), so GetMenuBarInfo's
+    /// rcBar is empty until something lays the bar out again (lay_out: SetMenu, DrawMenuBar,
+    /// GetMenuItemRect, MenuItemFromPoint, HiliteMenuItem; Wine menu.c test_GetMenuItemRect).
+    stale: bool,
 }
 
 #[derive(Default)]
@@ -99,6 +104,34 @@ pub(super) struct BarItem {
     pub(super) f_type: u32,
     pub(super) text: Option<Vec<u16>>,
     pub(super) bmp_item: u32,
+}
+
+/// Whether `h` is some window's menu bar (its id, on a window that may have one). A menu that
+/// isn't, laid out when it's attached (SetMenu, CreateWindowEx's NCCALCSIZE), never goes stale.
+fn is_window_bar(h: u32) -> bool {
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    super::state().windows.try_borrow().is_ok_and(|w| {
+        w.windows
+            .values()
+            .any(|w| w.id == h && w.style & (WS_CHILD | WS_POPUP) != WS_CHILD)
+    })
+}
+
+/// Wine: dlls/win32u/menu.c update_invalid_menu_bar_layout / calc_menu_bar_size: the bar
+/// `hmenu` is laid out again (its rects are computed on demand by menubar.rs; this clears the
+/// stale mark GetMenuBarInfo honours).
+pub(super) fn lay_out(hmenu: u32) {
+    with_menus(|m| {
+        if let Some(menu) = m.menus.get_mut(&hmenu) {
+            menu.stale = false;
+        }
+    });
+}
+
+/// Whether `hmenu`'s bar changed since it was last laid out (Wine: `!menu->Height`).
+pub(super) fn is_stale(hmenu: u32) -> bool {
+    with_menus(|m| m.menus.get(&hmenu).is_some_and(|menu| menu.stale))
 }
 
 /// A menu's items for the bar's layout, and whether it's a popup. None: not a menu.
@@ -469,6 +502,13 @@ fn set_item_info(m: &mut Menus, at: (u32, usize), mii: &Mii, text: Option<Vec<u1
     }
     if item.text.is_none() && item.f_type & MF_OWNERDRAW == 0 && item.bmp_item == 0 {
         item.f_type |= MF_SEPARATOR;
+    }
+    // Wine: insert_menu_item and NtUserThunkedMenuItemInfo(NtUserSetMenuItemInfo):
+    // menu->Height = 0, "force size recalculate".
+    if is_window_bar(at.0)
+        && let Some(menu) = m.menus.get_mut(&at.0)
+    {
+        menu.stale = true;
     }
     true
 }
@@ -1394,6 +1434,11 @@ pub fn HiliteMenuItem(
         } else {
             item.f_state &= !MF_HILITE;
         }
+        // Wine: NtUserHiliteMenuItem -> select_item draws the item's menu, laying a stale bar
+        // out first (calc_menu_bar_size when !menu->Height).
+        if let Some(menu) = m.menus.get_mut(&at.0) {
+            menu.stale = false;
+        }
         Some(())
     });
     true
@@ -1763,6 +1808,8 @@ pub fn SetMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
         return true;
     }
     super::SetWindowLongA(ctx, hWnd, -12, hMenu);
+    // (The SWP_FRAMECHANGED below lays the bar out: Wine's WM_NCCALCSIZE get_menu_bar_height.)
+    lay_out(hMenu);
     // Wine: dlls/win32u/menu.c NtUserSetMenu: SetWindowPos(NOSIZE|NOMOVE|NOACTIVATE|NOZORDER|
     // FRAMECHANGED), so the client area is recomputed with (or without) the bar, the host canvas
     // refit to it and the position messages sent (issue 1697: ClientToScreen uses it).
@@ -1779,7 +1826,11 @@ pub fn DrawMenuBar(ctx: &mut Context, hWnd: HWND) -> bool {
     if !super::wnd::is_window(hWnd.to_raw()) {
         return false;
     }
-    let _ = ctx;
+    // (Its SWP_FRAMECHANGED lays the window's bar out again: WM_NCCALCSIZE get_menu_bar_height.)
+    let menu = GetMenu(ctx, hWnd);
+    if menu != 0 {
+        lay_out(menu);
+    }
     true
 }
 
@@ -1808,6 +1859,8 @@ pub fn GetMenuItemRect(
     if lprcItem.addr == 0 {
         return false;
     }
+    // Wine: NtUserGetMenuItemRect -> update_invalid_menu_bar_layout.
+    lay_out(hMenu);
     let Some(r) = super::menubar::item_screen_rect(ctx, hWnd.to_raw(), hMenu, uItem) else {
         return false;
     };
@@ -1884,6 +1937,8 @@ pub fn GetMenuBarInfo(
 /// -1 (a popup isn't shown here: -1). Wine: dlls/win32u/menu.c NtUserMenuItemFromPoint.
 #[win32_derive::dllexport]
 pub fn MenuItemFromPoint(ctx: &mut Context, hWnd: HWND, hMenu: HMENU, x: i32, y: i32) -> i32 {
+    // Wine: find_item_by_coords -> update_invalid_menu_bar_layout.
+    lay_out(hMenu);
     super::menubar::item_from_point(ctx, hWnd.to_raw(), hMenu, x, y)
 }
 

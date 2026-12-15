@@ -1008,14 +1008,17 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     // The character is the next message the app gets: Windows retrieves posted messages
     // before pending input, so it arrives ahead of any keys pressed after this one.
     // (Posted: QS_POSTMESSAGE, as Wine's TranslateMessage posts it.)
+    let (time, pt) = message_stamp();
     state().message_queue.borrow_mut().push_front(
         MSG {
             hwnd: msg.hwnd,
             message,
             wParam: ch as u32,
             lParam: msg.lParam,
-            time: 0,
-            pt: POINT::default(),
+            // Posted now: its time and cursor position, as every posted message's (Wine:
+            // get_message_defaults; tests/input.c:624 requires a nonzero time).
+            time,
+            pt,
         },
         QS_POSTED,
     );
