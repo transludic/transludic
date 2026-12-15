@@ -50,12 +50,20 @@ fn last_error(ctx: &mut Context) -> u32 {
     crate::kernel32::GetLastError(ctx)
 }
 
-/// Every queued message (message, wParam, lParam), removed.
+/// Every queued input message (message, wParam, lParam), removed.
 fn drain(ctx: &mut Context) -> Vec<(u32, u32, u32)> {
     let mut out = Vec::new();
-    while PeekMessageA(ctx, Ptr::new(MSGBUF), HWND::null(), 0, 0, PM_REMOVE) {
+    // (The host window starts invalid: validated, or WM_PAINT comes back forever.)
+    ValidateRect(ctx, HWND::from_raw(1), Ptr::new(0));
+    for _ in 0..1000 {
+        if !PeekMessageA(ctx, Ptr::new(MSGBUF), HWND::null(), 0, 0, PM_REMOVE) {
+            break;
+        }
         let m = ctx.memory.read::<[u32; 4]>(MSGBUF);
-        out.push((m[1], m[2], m[3]));
+        // (Input messages only: no paints or timers.)
+        if matches!(m[1], 0xfe | 0xff | 0x100..=0x109 | 0x200..=0x20e) {
+            out.push((m[1], m[2], m[3]));
+        }
     }
     out
 }
