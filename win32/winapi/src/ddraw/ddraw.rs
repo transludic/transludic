@@ -617,7 +617,16 @@ pub fn create_surface_chain(
         if caps2(&desc) & DDSCAPS2_CUBEMAP != 0 {
             return Err(DD::ERR_INVALIDPARAMS);
         }
-        if has(&desc, DDSCAPS::TEXTURE) {
+        // Windows makes a flippable texture chain (ddraw1.c test_flip 5500, ddraw2.c 6059,
+        // ddraw4.c 7719, ddraw7.c 7794, all todo_wine: Wine's ddraw_surface_create refuses it
+        // with DDERR_INVALIDCAPS, "Flippable textures not implemented"). It is an ordinary
+        // chain here: Flip rotates the pixels and the d3dim bridge's GPU copies with them.
+        // A mipmapped one stays refused, as Wine.
+        if has(&desc, DDSCAPS::TEXTURE) && has(&desc, DDSCAPS::MIPMAP) {
+            crate::faked::faked!(
+                "ddraw",
+                "CreateSurface: a flippable mipmapped texture is refused (DDERR_INVALIDCAPS, as Wine; Windows may make it)"
+            );
             return Err(DD::ERR_INVALIDCAPS);
         }
     } else if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
