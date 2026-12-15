@@ -133,7 +133,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3dim/light.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/light.c |
 | win32/winapi/src/d3dim/material.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/material.c |
 | win32/winapi/src/d3dim/mod.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/main.c, dlls/ddraw/utils.c |
-| win32/winapi/src/d3dim/texture.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/surface.c |
+| win32/winapi/src/d3dim/texture.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/surface.c, dlls/ddraw/device.c (d3d_device3_GetTexture) |
 | win32/winapi/src/d3dim/vertex.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/wined3d/device.c |
 | win32/winapi/src/d3dim/viewport.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/viewport.c |
 | win32/winapi/src/ddraw/flip_chain.rs (when present) | the whole file: flip-chain attach, detach, back buffer counts and release cleanup (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |

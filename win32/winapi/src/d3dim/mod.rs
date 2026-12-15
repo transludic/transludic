@@ -15,8 +15,9 @@
 // Distributed under the GNU Lesser General Public License, version 2.1 or (at your
 // option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
 
-//! Direct3D 3 and 5 (Direct3D immediate mode before DirectX 6): IDirect3D and IDirect3D2,
-//! IDirect3DDevice (execute buffers) and IDirect3DDevice2 (DrawPrimitive), IDirect3DViewport,
+//! Direct3D 3, 5 and 6 immediate mode: IDirect3D, IDirect3D2 and IDirect3D3, IDirect3DDevice
+//! (execute buffers), IDirect3DDevice2 (DrawPrimitive) and IDirect3DDevice3 (FVF, texture
+//! stages, vertex buffers), IDirect3DViewport,
 //! IDirect3DMaterial(2), IDirect3DLight, IDirect3DTexture(2) and IDirect3DExecuteBuffer, on the
 //! DirectDraw of `crate::ddraw` (the module games bind ddraw.dll to) and drawn by the Direct3D 9
 //! device (`crate::d3d9`, GL natively and WebGL 2 in the browser) through the d3d6 front's
@@ -26,10 +27,11 @@
 //! - ddraw.c: IDirect3D/IDirect3D2 are interfaces of the DirectDraw object (their references
 //!   count on IDirectDraw), d3d1_/d3d2_ EnumDevices, FindDevice, CreateLight, CreateMaterial,
 //!   CreateViewport, CreateDevice; ddraw_get_d3dcaps and ddraw_d3dcaps1_from_7 for the caps.
-//! - device.c: one d3d_device with an IDirect3DDevice and an IDirect3DDevice2 interface; version
-//!   1 devices are aggregated by their surface (QueryInterface with IID_IDirect3DHALDevice or
-//!   IID_IDirect3DRGBDevice on a surface makes one), version 2 ones are made by
-//!   IDirect3D2::CreateDevice.
+//! - device.c: one d3d_device with IDirect3DDevice, IDirect3DDevice2 and IDirect3DDevice3
+//!   interfaces (the version's and the older ones); version 1 devices are aggregated by their
+//!   surface (QueryInterface with IID_IDirect3DHALDevice or IID_IDirect3DRGBDevice on a surface
+//!   makes one), version 2 ones are made by IDirect3D2::CreateDevice, version 3 ones by
+//!   IDirect3D3::CreateDevice. The interfaces share the device's state, as Wine's do.
 //! - viewport.c, material.c, light.c: one object each, the handle tables (ddraw_allocate_handle)
 //!   for materials, matrices and textures as Wine keeps them (global, index + 1).
 //! - surface.c: IDirect3DTexture/IDirect3DTexture2 are interfaces of the surface.
@@ -67,7 +69,7 @@ mod vertex;
 mod viewport;
 
 pub use d3d::{IDirect3D, IDirect3D2, IDirect3D3};
-pub use device::{IDirect3DDevice, IDirect3DDevice2};
+pub use device::{IDirect3DDevice, IDirect3DDevice2, IDirect3DDevice3};
 pub use execbuf::IDirect3DExecuteBuffer;
 pub use light::IDirect3DLight;
 pub use material::{IDirect3DMaterial, IDirect3DMaterial2, IDirect3DMaterial3};
@@ -100,6 +102,10 @@ pub const D3DERR_VIEWPORTDATANOTSET: u32 = 0x8876_0305;
 pub const D3DERR_VIEWPORTHASNODEVICE: u32 = 0x8876_0306;
 pub const D3DERR_LIGHTHASVIEWPORT: u32 = 0x8876_02ef;
 pub const D3DERR_SURFACENOTINVIDMEM: u32 = 0x8876_02eb;
+/// D3DERR_VERTEXBUFFERLOCKED (MAKE_DDHRESULT(2062)).
+pub const D3DERR_VERTEXBUFFERLOCKED: u32 = 0x8876_080e;
+/// D3DERR_TOOMANYVERTICES (MAKE_DDHRESULT(2085)).
+pub const D3DERR_TOOMANYVERTICES: u32 = 0x8876_0825;
 pub const D3DERR_TEXTURE_LOAD_FAILED: u32 = 0x8876_02d5;
 pub const D3DERR_SCENE_IN_SCENE: u32 = 0x8876_02f8;
 pub const D3DERR_SCENE_NOT_IN_SCENE: u32 = 0x8876_02f9;
@@ -227,9 +233,10 @@ pub(crate) fn new_iface(ctx: &mut Context, vtable: &mut u32, methods: &[&str]) -
 /// What an interface pointer of this module is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Obj {
-    /// IDirect3D (1) or IDirect3D2 (2) of the DirectDraw object.
-    D3d(u32),
-    /// A device (its id) through IDirect3DDevice (1) or IDirect3DDevice2 (2).
+    /// IDirect3D (1), IDirect3D2 (2) or IDirect3D3 (3) of the DirectDraw object whose
+    /// IDirectDraw interface is the second field.
+    D3d(u32, u32),
+    /// A device (its id) through IDirect3DDevice (1), IDirect3DDevice2 (2) or IDirect3DDevice3 (3).
     Device(u32, u32),
     /// A viewport (its id; one interface serves IDirect3DViewport, 2 and 3 as in Wine).
     Viewport(u32),
@@ -247,14 +254,19 @@ pub enum Obj {
 #[derive(Debug, Clone, Default)]
 pub struct Device {
     pub version: u32,
-    /// IDirect3DDevice and IDirect3DDevice2 interface pointers (0 until made).
+    /// IDirect3DDevice, IDirect3DDevice2 and IDirect3DDevice3 interface pointers (0 when the
+    /// version has none: Wine answers IDirect3DDevice2 for versions 2+, IDirect3DDevice3 for 3).
     pub iface1: u32,
     pub iface2: u32,
+    pub iface3: u32,
     /// The inner object's references (Wine: device->ref).
     pub refs: u32,
     /// Version 1: the surface aggregating the device (Wine: outer_unknown), whose references
     /// AddRef/Release count on. 0: the device's own count.
     pub outer: u32,
+    /// The IDirectDraw interface of the DirectDraw object whose IDirect3D made the device (0:
+    /// a version 1 device, made by a surface: the live DirectDraw object's).
+    pub ddraw: u32,
     /// The render target (ddraw::Surface::addr) and the interface it was given as (rt_iface,
     /// referenced for versions 2+).
     pub target: u32,
@@ -366,10 +378,9 @@ pub enum Handle {
 
 #[derive(Default)]
 pub struct State {
-    /// IDirect3D and IDirect3D2 interface pointers of the DirectDraw object.
-    pub d3d1: u32,
-    pub d3d2: u32,
-    pub d3d3: u32,
+    /// IDirect3D, IDirect3D2 and IDirect3D3 interface pointers of each DirectDraw object (by
+    /// its IDirectDraw interface): Wine's are interfaces of the ddraw object, one set each.
+    pub d3d_of: HashMap<u32, [u32; 3]>,
     pub objs: HashMap<u32, Obj>,
     pub devices: HashMap<u32, Device>,
     pub viewports: HashMap<u32, Viewport>,
