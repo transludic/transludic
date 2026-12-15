@@ -109,6 +109,40 @@ pub(crate) fn pattern_brush(hbm: HGDIOBJ) -> HGDIOBJ {
     )
 }
 
+/// Wine: dlls/gdi32/objects.c CreateDIBPatternBrushPt -> dlls/win32u/brush.c
+/// NtGdiCreateDIBBrush and store_brush_pattern: NULL for a NULL DIB or one copy_packed_dib
+/// refuses (dib.c bitmapinfo_from_user_bitmapinfo: a usage past DIB_PAL_INDICES, an invalid
+/// uncompressed format, DIB_PAL_INDICES other than 1-bit BI_RGB); else a BS_DIBPATTERN brush,
+/// lbColor 0, lbHatch the caller's DIB (brush.c test_pattern_brush). The pattern isn't drawn:
+/// the brush paints mid-grey (faked, as CreatePatternBrush's).
+#[win32_derive::dllexport]
+pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32) -> HGDIOBJ {
+    const DIB_PAL_INDICES: u32 = 2;
+    if lpPackedDIB == 0 || iUsage > DIB_PAL_INDICES {
+        return HGDIOBJ::null();
+    }
+    let Some(h) = super::extra::dib_header(&ctx.memory, lpPackedDIB) else {
+        return HGDIOBJ::null();
+    };
+    if !h.valid_format(false)
+        || (iUsage == DIB_PAL_INDICES && (h.bit_count != 1 || h.compression != 0))
+    {
+        return HGDIOBJ::null();
+    }
+    crate::faked::faked!(
+        "gdi32",
+        "DIB pattern brush (CreateDIBPatternBrushPt): its pattern isn't drawn, it paints mid-grey"
+    );
+    add_brush(
+        COLORREF::from_rgb(0x80, 0x80, 0x80),
+        LogBrush {
+            style: BS_DIBPATTERN,
+            color: 0,
+            hatch: lpPackedDIB,
+        },
+    )
+}
+
 /// Wine: dlls/gdi32/objects.c CreateHatchBrush -> dlls/win32u/brush.c
 /// NtGdiCreateHatchBrushInternal and store_brush_pattern: a style past HS_DIAGCROSS is a solid
 /// brush (style BS_SOLID, hatch 0), one from HS_API_MAX on is refused (NULL, last error left
@@ -233,8 +267,8 @@ fn nearest_entry(table: &[COLORREF], [r, g, b]: [u8; 3]) -> COLORREF {
 /// dlls/win32u/dibdrv/graphics.c dibdrv_GetNearestColor: the colour turned into a pixel of the
 /// DC's bitmap (get_pixel_color) and back (pixel_to_colorref).
 /// - The colour (make_rgb_colorref): PALETTEINDEX (bit 24) is that entry of the DC's palette
-///   (entry 0 past its end); DIBINDEX (0x10ffnnnn) is colour table entry n (black past the
-///   table, or without one); otherwise its low 24 bits.
+///   (entry 0 past its end); DIBINDEX (0x10ffnnnn) is colour table entry n (past 1 << bpp:
+///   pixel 0, entry 0; black past the entries, or above 8 bits); otherwise its low 24 bits.
 /// - The pixel and back: 24 and 32 bits keep the colour; 16 bits and BI_BITFIELDS keep each
 ///   field's top bits, widened again (5-5-5: 0x08 stays, 0x07 is 0); 8 bits and fewer give
 ///   the nearest colour table entry (a device bitmap of 1 bit: black or white).
@@ -259,9 +293,12 @@ pub fn GetNearestColor(_ctx: &mut Context, hdc: HDC, color: COLORREF) -> u32 {
     if color.0 >> 16 == 0x10ff {
         let index = usize::from(color.0 as u16);
         let size = 1usize.checked_shl(bitmap.bit_count.into()).unwrap_or(0);
-        if bitmap.bit_count > 8 || index >= size {
+        if bitmap.bit_count > 8 {
             return 0;
         }
+        // Past the table's size: pixel 0 (make_rgb_colorref's got_pixel, pixel 0), whose colour
+        // is entry 0 (gdi32 tests bitmap.c 600, 721: DIBINDEX(2) of a 1-bit DIB is colour 0).
+        let index = if index >= size { 0 } else { index };
         return table.get(index).map_or(0, |c| {
             let [r, g, b] = c.to_rgb();
             COLORREF::from_rgb(r, g, b).0

@@ -92,6 +92,8 @@ mod dcobj;
 pub use dcobj::*;
 mod unimpl;
 pub use unimpl::*;
+mod metafile;
+pub use metafile::*;
 mod palette;
 pub use palette::*;
 mod polygon_rgn_wine;
@@ -106,6 +108,10 @@ mod clip_region;
 mod tests_bounds;
 #[cfg(test)]
 mod tests_region_create;
+#[cfg(test)]
+mod tests_system_palette;
+#[cfg(test)]
+mod tests_system_palette_8bpp;
 pub use clip_region::*;
 mod ddb_bits;
 pub use ddb_bits::*;
@@ -141,6 +147,8 @@ mod tests_glyph_cp;
 mod tests_memory_dib;
 #[cfg(test)]
 mod tests_patblt;
+#[cfg(test)]
+mod tests_screen_dc_draw;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]

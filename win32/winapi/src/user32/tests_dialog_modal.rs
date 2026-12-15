@@ -208,6 +208,49 @@ fn auto_answer_clicks_button() {
     );
 }
 
+/// Strict mode (THESEUS_DIALOG_AUTO set, THESEUS_DIALOG not) with no rule for the dialog: a
+/// dialog that ends itself through the loop (here a command posted at WM_INITDIALOG, as Wine's
+/// conformance tests do) still runs to its EndDialog result; it isn't failed at its first show.
+#[test]
+fn strict_unanswered_dialog_may_end_itself() {
+    in_own_process(
+        concat!(module_path!(), "::strict_unanswered_dialog_may_end_itself"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "") };
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let seen = install(HWND::null(), |ctx, dlg| {
+                PostMessageA(ctx, dlg, WM_COMMAND, IDOK, 0);
+            });
+            assert_eq!(dialog_box(ctx, HWND::null()), 0x1001);
+            let kinds: Vec<u32> = seen.borrow().iter().map(|s| s.0).collect();
+            assert_eq!(kinds, vec![WM_INITDIALOG, WM_COMMAND]);
+        },
+    );
+}
+
+/// Strict mode with no rule: a dialog that never ends fails within AUTO_END_WITHIN_NS (-1,
+/// DialogBox's failure), never a silent wait.
+#[test]
+fn strict_unanswered_dialog_fails() {
+    in_own_process(
+        concat!(module_path!(), "::strict_unanswered_dialog_fails"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "Other:100") };
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let seen = install(HWND::null(), |_, _| {});
+            assert_eq!(dialog_box(ctx, HWND::null()), -1);
+            assert!(
+                seen.borrow().iter().all(|s| s.0 != WM_COMMAND),
+                "nothing clicked"
+            );
+        },
+    );
+}
+
 /// Without THESEUS_DIALOG/THESEUS_DIALOG_AUTO, the old answer: the default button's id, the
 /// procedure never run (faked, logged).
 #[test]

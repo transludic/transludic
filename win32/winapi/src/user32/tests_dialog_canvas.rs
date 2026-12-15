@@ -100,6 +100,31 @@ fn button_click_answers() {
     });
 }
 
+/// The same click headless, under THESEUS_DIALOG_AUTO without real (the strict auto-answer mode
+/// tools/conformance.py runs dialog.c in): the program's own click still answers IDCANCEL (Wine:
+/// dlls/user32/tests/dialog.c test_MessageBox, line 2356, sent with SendDlgItemMessageA as the
+/// test's hook does; was IDOK: the button ignored it, and SendDlgItemMessageA was a stub).
+#[test]
+fn button_click_answers_headless() {
+    in_own_process(
+        concat!(module_path!(), "::button_click_answers_headless"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "") };
+            let mut ctx = context();
+            with_hook(&mut ctx, |ctx, dlg| {
+                SendDlgItemMessageA(ctx, dlg, IDCANCEL as i32, WM_LBUTTONDOWN, 0, 0);
+                SendDlgItemMessageA(ctx, dlg, IDCANCEL as i32, WM_LBUTTONUP, 0, 0);
+                PostMessageA(ctx, dlg, WM_COMMAND, IDOK, 0);
+            });
+            assert_eq!(
+                message_box(&mut ctx, "Text", "MSGBOX caption", MB_OKCANCEL),
+                IDCANCEL
+            );
+        },
+    );
+}
+
 /// Wine: button.c WM_LBUTTONUP: released outside the button's client area, no BN_CLICKED.
 #[test]
 fn release_outside_doesnt_click() {

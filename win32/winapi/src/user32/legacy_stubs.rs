@@ -15,11 +15,6 @@ pub fn GetCaretPos(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("user32!GetCaretPos", 0x0u32, a0)
 }
 
-#[win32_derive::dllexport]
-pub fn GetDCEx(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetDCEx", 0x0u32, a0, a1, a2)
-}
-
 // Wine: dlls/win32u/window.c NtUserSetWindowPlacement (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SetWindowPlacement(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
