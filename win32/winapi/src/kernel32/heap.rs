@@ -428,7 +428,8 @@ pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
 }
 
 /// GlobalReAlloc, as Wine's: GMEM_MODIFY changes a moveable block's flags (GMEM_DISCARDABLE)
-/// and keeps the handle, and with GMEM_MOVEABLE makes a fixed block moveable (a new handle);
+/// and keeps the handle, and with GMEM_MOVEABLE makes a fixed block moveable (a new handle
+/// whose block is a copy of it, as Windows: Wine keeps the old block);
 /// GMEM_DISCARDABLE without it is ERROR_INVALID_PARAMETER; a null handle ERROR_INVALID_HANDLE.
 /// A fixed block, or a locked moveable one, is reallocated in place unless GMEM_MOVEABLE is
 /// given (NULL with ERROR_NOT_ENOUGH_MEMORY when it can't be); a moveable block's memory may
@@ -445,8 +446,9 @@ pub fn GlobalLock(ctx: &mut Context, hMem: u32) -> u32 {
     super::hlocal::local_lock(ctx, hMem)
 }
 
-// Wine: dlls/kernel32/heap.c GlobalUnlock (a fixed block: TRUE; else LocalUnlock: whether it
-// is still locked, NO_ERROR once the count reaches 0, ERROR_NOT_LOCKED when it wasn't)
+// Wine: dlls/kernel32/heap.c GlobalUnlock (a fixed block: TRUE; a moveable handle: LocalUnlock,
+// whether it is still locked, NO_ERROR once the count reaches 0, ERROR_NOT_LOCKED when it
+// wasn't; anything else TRUE with ERROR_INVALID_HANDLE, as Windows: Wine's is FALSE)
 #[win32_derive::dllexport]
 pub fn GlobalUnlock(ctx: &mut Context, hMem: u32) -> bool {
     super::hlocal::global_unlock(ctx, hMem)
@@ -508,7 +510,7 @@ mod tests {
 
     /// GlobalReAlloc, Wine's kernel32/tests/heap.c test_GlobalAlloc 1727-1757 for a fixed
     /// block: GMEM_MODIFY returns the same handle (1735); GMEM_MODIFY | GMEM_MOVEABLE leaves
-    /// the size as it was (1754; Wine's new moveable handle, 1741, isn't modelled: faked);
+    /// the size as it was (1754), as a new moveable handle whose block is a copy (1741-1743);
     /// GMEM_MOVEABLE | GMEM_DISCARDABLE fails (1736); GMEM_MOVEABLE resizes (1753). A null
     /// handle is ERROR_INVALID_HANDLE (LocalReAlloc's last branch) instead of reading the block
     /// header at address -4.
@@ -527,9 +529,18 @@ mod tests {
                 let modify = GMEM::MODIFY | GMEM::MOVEABLE;
                 let h = GlobalReAlloc(&mut ctx, a, 0x400, modify);
                 assert_ne!(h, 0);
-                assert_eq!(GlobalLock(&mut ctx, h), a);
-                assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, a), 0x20);
-                assert!(ctx.memory[a..][..0x20].iter().all(|&b| b == 0x5a));
+                // Windows copies the block into a new one (heap.c 1743, todo_wine on Wine,
+                // whose entry keeps `a`): same size and bytes.
+                let q = GlobalLock(&mut ctx, h);
+                assert_ne!(q, 0);
+                assert_ne!(q, a);
+                assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, q), 0x20);
+                assert!(ctx.memory[q..][..0x20].iter().all(|&b| b == 0x5a));
+                assert!(!GlobalUnlock(&mut ctx, h));
+                assert_eq!(GlobalFree(&mut ctx, crate::Ptr::new(h)), 0);
+                let a = GlobalAlloc(&mut ctx, GMEM::empty(), 0x20);
+                assert_ne!(a, 0);
+                ctx.memory[a..][..0x20].fill(0x5a);
 
                 kernel32::set_last_error(0);
                 assert_eq!(GlobalReAlloc(&mut ctx, 0, 0x40, GMEM::MOVEABLE), 0);

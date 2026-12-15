@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 // The moveable-memory functions are Wine's (LocalAlloc, LocalFree, LocalLock, LocalReAlloc,
-// LocalUnlock, GlobalReAlloc, GlobalFlags, LocalHandle, LocalSize), ported; the handle table's
+// LocalUnlock, GlobalAlloc, GlobalUnlock, GlobalReAlloc, GlobalFlags, LocalFlags, LocalHandle,
+// LocalSize), ported; the handle table's
 // storage (heap chunks) is this project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/kernelbase/memory.c:
 //   Copyright 1997 Alexandre Julliard
@@ -85,6 +86,15 @@ static OWNER: Mutex<std::collections::BTreeMap<u32, u32>> =
 
 fn owner() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, u32>> {
     OWNER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Block `p` is no longer handle `h`'s: its OWNER entry goes, unless `p` (freed behind our back
+/// and handed out again) now belongs to another handle.
+fn drop_owner(p: u32, h: u32) {
+    let mut o = owner();
+    if o.get(&p) == Some(&h) {
+        o.remove(&p);
+    }
 }
 
 /// A new process: no table, no moveable blocks.
@@ -320,7 +330,9 @@ pub(crate) fn local_free(ctx: &mut Context, h: u32) -> u32 {
         let p = ptr_of(ctx, mem);
         if p != 0 && heap_block(ctx, p) {
             lock().process_heap.free(&mut ctx.memory, p);
-            owner().remove(&p);
+        }
+        if p != 0 {
+            drop_owner(p, h);
         }
         free_entry(ctx, mem);
         return 0;
@@ -400,11 +412,19 @@ pub(crate) fn local_unlock(ctx: &mut Context, h: u32) -> bool {
     n > 1
 }
 
-/// GlobalUnlock: TRUE for a fixed block, else LocalUnlock.
+/// GlobalUnlock: TRUE for a fixed block; a moveable handle's LocalUnlock; TRUE with
+/// ERROR_INVALID_HANDLE for anything else (a freed handle, a stray value, resource data 4 mod 8).
 // Wine: dlls/kernel32/heap.c GlobalUnlock
 // provenance: wine-port dlls/kernel32/heap.c [GlobalUnlock] (LGPL-2.1-or-later)
 pub(crate) fn global_unlock(ctx: &mut Context, h: u32) -> bool {
     if ptr_from_handle(h).is_some() {
+        return true;
+    }
+    if mem_from_handle(ctx, h).is_none() {
+        // Windows returns TRUE here (Wine's LocalUnlock gives FALSE: kernel32/tests/heap.c
+        // 1586-1589 and 1620-1623 are todo_wine). We hold to Windows; programs GlobalUnlock
+        // resource data, which was TRUE before moveable handles existed here.
+        super::set_last_error(ERROR_INVALID_HANDLE);
         return true;
     }
     local_unlock(ctx, h)
@@ -468,19 +488,23 @@ pub(crate) fn local_realloc(ctx: &mut Context, h: u32, size: u32, flags: u32) ->
             super::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return 0;
         }
-        let mut o = owner();
-        o.remove(&old);
-        o.insert(p, h);
-        drop(o);
+        if old != 0 {
+            drop_owner(old, h);
+        }
+        owner().insert(p, h);
         let f = flags_of(ctx, mem) & !MEM_FLAG_DISCARDED;
         set_flags(ctx, mem, f);
         set_ptr(ctx, mem, p);
         return h;
     }
     if flags & LMEM_MOVEABLE != 0 && !locked {
-        if old != 0 {
+        // Only a live block is freed (Wine's HeapFree validates): an entry whose block the
+        // program already HeapFreed must not free it again (a double free corrupts the heap).
+        if old != 0 && heap_block(ctx, old) {
             lock().process_heap.free(&mut ctx.memory, old);
-            owner().remove(&old);
+        }
+        if old != 0 {
+            drop_owner(old, h);
         }
         let f = flags_of(ctx, mem) | MEM_FLAG_DISCARDED;
         set_flags(ctx, mem, f);
@@ -511,17 +535,45 @@ pub(crate) fn global_realloc(ctx: &mut Context, h: u32, size: u32, flags: u32) -
     if flags & (LMEM_MOVEABLE | LMEM_MODIFY) == LMEM_MOVEABLE | LMEM_MODIFY
         && let Some(p) = ptr_from_handle(h)
     {
-        let nh = local_alloc(ctx, flags, 0);
-        let Some(mem) = mem_from_handle(ctx, nh) else {
-            return 0;
-        };
-        owner().insert(p, nh);
-        let f = flags_of(ctx, mem) & !MEM_FLAG_DISCARDED;
-        set_flags(ctx, mem, f);
-        set_ptr(ctx, mem, p);
-        return nh;
+        return fixed_to_moveable(ctx, p, flags);
     }
     h
+}
+
+/// GlobalReAlloc(GMEM_MODIFY | GMEM_MOVEABLE) of fixed block `p`: a new moveable handle whose
+/// block is a copy of `p` (same size), and `p` freed. Windows moves the data: kernel32/tests/
+/// heap.c 1743 and 1772 (todo_wine) check the entry's ptr is no longer `p`; Wine keeps `p` as
+/// the moveable block. We hold to Windows. NULL with ERROR_NOT_ENOUGH_MEMORY (and `p` as it
+/// was) when there's no room.
+// Wine: dlls/kernel32/heap.c GlobalReAlloc (the handle set-up; the copy is Windows')
+// provenance: wine-port dlls/kernel32/heap.c [GlobalReAlloc] (LGPL-2.1-or-later)
+fn fixed_to_moveable(ctx: &mut Context, p: u32, flags: u32) -> u32 {
+    let size = lock().process_heap.size(&mut ctx.memory, p);
+    let nh = local_alloc(ctx, flags & !LMEM_ZEROINIT, 0);
+    let Some(mem) = mem_from_handle(ctx, nh) else {
+        return 0;
+    };
+    let state = lock();
+    let q = heap_alloc(
+        &state.process_heap,
+        &mut ctx.memory,
+        HEAP_FLAGS::empty(),
+        size,
+    );
+    drop(state);
+    if q == 0 {
+        free_entry(ctx, mem);
+        super::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    crate::guest::copy(&mut ctx.memory, q, p, size as usize);
+    lock().process_heap.free(&mut ctx.memory, p);
+    owner().remove(&p);
+    owner().insert(q, nh);
+    let f = flags_of(ctx, mem) & !MEM_FLAG_DISCARDED;
+    set_flags(ctx, mem, f);
+    set_ptr(ctx, mem, q);
+    nh
 }
 
 /// LocalSize/GlobalSize: a block's size (0 for a discarded one); 0 with ERROR_INVALID_HANDLE
@@ -597,7 +649,18 @@ pub(crate) fn local_handle(ctx: &mut Context, p: u32) -> u32 {
         super::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    owner().get(&p).copied().unwrap_or(p)
+    // A moveable block's handle, while its entry still holds the block: an OWNER entry whose
+    // handle was freed or now holds another block is stale (the block was HeapFreed behind
+    // our back and handed out again), and goes.
+    let h = owner().get(&p).copied();
+    match h {
+        Some(h) if mem_from_handle(ctx, h).is_some_and(|mem| ptr_of(ctx, mem) == p) => h,
+        Some(h) => {
+            drop_owner(p, h);
+            p
+        }
+        None => p,
+    }
 }
 
 /// `h` is a live moveable handle (ole32's HGLOBAL streams: a handle the caller freed under them
