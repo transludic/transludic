@@ -235,15 +235,16 @@ fn coalesce(rects: &mut Vec<RECT>, prev_start: usize, cur_start: usize) -> usize
     let band_top = rects.get(cur_start).map(|r| r.top);
     let mut cur = cur_start;
     while cur < end && rects.get(cur).map(|r| r.top) == band_top {
-        cur += 1;
+        cur = cur.saturating_add(1);
     }
-    let cur_n = cur - cur_start;
+    let cur_n = cur.saturating_sub(cur_start);
     let mut ret = cur_start;
     if cur != end {
         // More than one band: the next previous band is the last one.
-        let mut e = end - 1;
-        while e > 0 && rects.get(e - 1).map(|r| r.top) == rects.get(e).map(|r| r.top) {
-            e -= 1;
+        let mut e = end.saturating_sub(1);
+        while e > 0 && rects.get(e.saturating_sub(1)).map(|r| r.top) == rects.get(e).map(|r| r.top)
+        {
+            e = e.saturating_sub(1);
         }
         ret = e;
     }
@@ -255,7 +256,10 @@ fn coalesce(rects: &mut Vec<RECT>, prev_start: usize, cur_start: usize) -> usize
         return ret;
     }
     for k in 0..cur_n {
-        let (p, c) = (rects.get(prev_start + k), rects.get(cur_start + k));
+        let (p, c) = (
+            rects.get(prev_start.saturating_add(k)),
+            rects.get(cur_start.saturating_add(k)),
+        );
         let differ = match (p, c) {
             (Some(p), Some(c)) => p.left != c.left || p.right != c.right,
             _ => true,
@@ -265,12 +269,16 @@ fn coalesce(rects: &mut Vec<RECT>, prev_start: usize, cur_start: usize) -> usize
         }
     }
     for k in 0..cur_n {
-        let bottom = rects.get(cur_start + k).map_or(0, |r| r.bottom);
-        if let Some(p) = rects.get_mut(prev_start + k) {
+        let bottom = rects
+            .get(cur_start.saturating_add(k))
+            .map_or(0, |r| r.bottom);
+        if let Some(p) = rects.get_mut(prev_start.saturating_add(k)) {
             p.bottom = bottom;
         }
     }
-    rects.drain(cur_start..cur);
+    if cur_start <= cur && cur <= rects.len() {
+        rects.drain(cur_start..cur);
+    }
     if cur == end { prev_start } else { ret }
 }
 
@@ -330,7 +338,7 @@ fn scan_convert(et: &EdgeTable, edges: &mut [Edge], mode: i32) -> Vec<RECT> {
             prev_band = coalesce(&mut rects, prev_band, cur_band);
             cur_band = rects.len();
         }
-        y += 1;
+        y = y.saturating_add(1);
     }
     rects
 }
