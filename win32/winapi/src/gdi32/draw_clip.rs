@@ -28,6 +28,11 @@ impl DrawClip {
         self.0.is_some()
     }
 
+    /// The clip region's extents; None without one.
+    pub(crate) fn extents(&self) -> Option<RECT> {
+        self.0.as_ref().map(|r| r.bounds())
+    }
+
     /// Whether device pixel (x, y) may be drawn.
     pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
         self.0.as_ref().is_none_or(|r| r.contains(x, y))

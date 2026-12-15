@@ -263,8 +263,14 @@ pub fn GetDIBits(
         crate::faked::faked!(
             kind: "refused",
             "gdi32",
-            "GetDIBits into a palette (1/4/8-bit) DIB: 0 (Wine converts, with a colour table)"
+            "GetDIBits into a palette (1/4/8-bit) DIB: 0, only biSizeImage filled in (Wine converts, with a colour table)"
         );
+        // Wine (dlls/win32u/dib.c NtGdiGetDIBitsInternal) answers the image size in
+        // biSizeImage (get_dib_image_size); callers size their buffers from it, and an unset one
+        // is whatever the caller's malloc left there (gdi32/tests/bitmap.c
+        // test_GetDIBits_selected_DDB crashed on it).
+        let size = dib_stride(h.width.unsigned_abs(), bpp).saturating_mul(image_h);
+        let _ = put(ctx, lpbmi.saturating_add(20), size);
         return 0;
     }
     // BI_BITFIELDS output takes the source's own masks (Wine copies them over the header's

@@ -13,14 +13,32 @@ use crate::gdi32::{self, HDC};
 pub fn Rectangle(
     _ctx: &mut Context,
     hdc: HDC,
-    _left: i32,
-    _top: i32,
-    _right: i32,
-    _bottom: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 ) -> bool {
-    if gdi32::lock().dcs.get(hdc).is_none() {
-        return false;
-    }
+    let rect = {
+        let gdi = gdi32::lock();
+        let Some(dc) = gdi.dcs.get(hdc) else {
+            return false;
+        };
+        // Wine: dibdrv/graphics.c get_device_rect (lp_to_dp, then put in order).
+        let a = dc.mapping.lp_to_dp(crate::POINT { x: left, y: top });
+        let b = dc.mapping.lp_to_dp(crate::POINT {
+            x: right,
+            y: bottom,
+        });
+        crate::RECT {
+            left: a.x.min(b.x),
+            top: a.y.min(b.y),
+            right: a.x.max(b.x),
+            bottom: a.y.max(b.y),
+        }
+    };
+    // Wine: dibdrv_Rectangle adds the rectangle to the DC's bounds (add_clipped_bounds),
+    // though nothing is drawn here.
+    super::bounds::add_clipped_bounds(hdc, rect);
     crate::faked::faked!(
         "gdi32",
         "Rectangle: nothing drawn (neither the pen's outline nor the brush's fill)"

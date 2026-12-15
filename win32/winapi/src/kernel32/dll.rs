@@ -380,9 +380,24 @@ fn log_lookup(line: String) {
 }
 
 fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
+    load_library_ex(ctx, filename, false)
+}
+
+/// LoadLibrary, or with `dont_resolve` LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES): a DLL file
+/// on disk is mapped although it has code, and none of it runs (image_file::load).
+pub(super) fn load_library_ex(ctx: &mut Context, filename: &str, dont_resolve: bool) -> HMODULE {
     // A translated module of the program: run its DllMain (with no lock held).
     match crate::program::load(ctx, filename) {
         Some(Ok(base)) => {
+            if dont_resolve {
+                // A translated DLL's imports are bound when it's translated, and it's set up
+                // whole: Windows would run none of it (DONT_RESOLVE_DLL_REFERENCES).
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "LoadLibraryEx DONT_RESOLVE_DLL_REFERENCES of a translated DLL: its DllMain runs and its imports are bound (loaded as LoadLibrary)"
+                );
+            }
             log_lookup(lookup_line("LoadLibrary", None, filename, base));
             return base;
         }
@@ -398,7 +413,7 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
     let addr = lock().dlls.load_library(filename);
     count_builtin_load(addr);
     if addr == 0
-        && let Some(h) = super::image_file::load(ctx, filename)
+        && let Some(h) = super::image_file::load(ctx, filename, dont_resolve)
     {
         // A data-only DLL file on disk (issue 1570); 0 has its own last error.
         log_lookup(lookup_line("LoadLibrary", None, filename, h));
@@ -454,7 +469,7 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
     let addr = lock().dlls.load_library(&filename);
     count_builtin_load(addr);
     if addr == 0
-        && let Some(h) = super::image_file::load(ctx, &filename)
+        && let Some(h) = super::image_file::load(ctx, &filename, false)
     {
         // A data-only DLL file on disk (issue 1570); 0 has its own last error.
         log_lookup(lookup_line("LoadLibrary", None, &filename, h));
@@ -475,7 +490,7 @@ pub fn FreeLibrary(ctx: &mut Context, hLibModule: HMODULE) -> bool {
     // A DLL file loaded from disk counts its references and is unmapped at the last one
     // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident;
     // a builtin LoadLibrary counted is unloaded as far as GetModuleHandle sees (builtin_refs).
-    if let Some(ok) = super::image_file::free(hLibModule) {
+    if let Some(ok) = super::image_file::free(&mut ctx.memory, hLibModule) {
         return ok;
     }
     if is_builtin_module_handle(hLibModule) {
