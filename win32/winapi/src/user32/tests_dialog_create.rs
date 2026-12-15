@@ -133,13 +133,13 @@ fn create(ctx: &mut Context, style: u32, param: u32) -> HWND {
 /// THE SWITCH on (dialog_modal): dialogs are made from their templates.
 fn switch_on() {
     // SAFETY: in its own process (in_own_process), single-threaded here.
-    unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+    unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
 }
 
 /// THE SWITCH off (THESEUS_DIALOG=fake, the opt-out): the old stand-ins.
 fn switch_off() {
     // SAFETY: in its own process (in_own_process), single-threaded here.
-    unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+    unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
 }
 
 /// The window the host canvas shows, if there is one.
@@ -447,8 +447,10 @@ fn dialog_never_takes_host_over() {
 /// Wine: dlls/user32/tests/dialog.c test_focus, FOCUS_TEST_DIALOG_2 (one LTEXT, id 200, no
 /// WS_TABSTOP) made with no dialog procedure: after SetFocus(NULL), WM_ACTIVATE(WA_ACTIVE) sets
 /// no focus (DEFDLG_RestoreFocus(justActivate) with nothing saved), WM_SETFOCUS puts it on the
-/// label (no tab stop: the first visible enabled control). WM_ACTIVATE(WA_INACTIVE) saves the
-/// focus, and the next WM_ACTIVATE(WA_ACTIVE) restores it (defdlg.c DEFDLG_SaveFocus).
+/// label (no tab stop: the first visible enabled control). The last assertion comes from Wine's
+/// source, not a Wine test: WM_ACTIVATE(WA_INACTIVE) saves the focus, and the next
+/// WM_ACTIVATE(WA_ACTIVE) restores it (dlls/user32/defdlg.c DEFDLG_Proc WM_ACTIVATE,
+/// DEFDLG_SaveFocus, DEFDLG_RestoreFocus).
 #[test]
 fn setfocus_restores_focus() {
     in_own_process(concat!(module_path!(), "::setfocus_restores_focus"), || {

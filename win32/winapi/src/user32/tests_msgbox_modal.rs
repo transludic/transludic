@@ -57,7 +57,7 @@ fn auto_answer_picks_button() {
         concat!(module_path!(), "::auto_answer_picks_button"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "Question:No") };
+            unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "Question:No") };
             let mut ctx = context();
             assert_eq!(
                 message_box(&mut ctx, "Proceed?", "Question", MB_YESNO),
@@ -74,7 +74,7 @@ fn switch_off_default_answer() {
         concat!(module_path!(), "::switch_off_default_answer"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
             let mut ctx = context();
             assert_eq!(
                 message_box(&mut ctx, "Proceed?", "Question", MB_YESNO),
@@ -129,7 +129,7 @@ fn text_of(ctx: &mut Context, h: HWND) -> String {
 fn hook_presses_cancel() {
     in_own_process(concat!(module_path!(), "::hook_presses_cancel"), || {
         // SAFETY: in its own process (in_own_process), single-threaded here.
-        unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+        unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
         let mut ctx = context();
         let seen = std::rc::Rc::new(std::cell::RefCell::new((String::new(), String::new())));
         let s = seen.clone();
@@ -163,7 +163,7 @@ fn escape_needs_a_cancel_button() {
         concat!(module_path!(), "::escape_needs_a_cancel_button"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
             let mut ctx = context();
             with_hook(&mut ctx, |ctx, dlg| {
                 PostMessageA(ctx, dlg, WM_KEYDOWN, VK_ESCAPE, 0);
@@ -188,7 +188,7 @@ fn enter_clicks_the_default_button() {
         concat!(module_path!(), "::enter_clicks_the_default_button"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
             let mut ctx = context();
             with_hook(&mut ctx, |ctx, dlg| {
                 PostMessageA(ctx, dlg, WM_KEYDOWN, VK_RETURN, 0);
@@ -207,7 +207,7 @@ fn enter_clicks_the_default_button() {
 fn wide_auto_answer() {
     in_own_process(concat!(module_path!(), "::wide_auto_answer"), || {
         // SAFETY: in its own process (in_own_process), single-threaded here.
-        unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "Frage:Cancel") };
+        unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "Frage:Cancel") };
         let mut ctx = context();
         let w = |s: &str| {
             let mut b: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
@@ -237,7 +237,7 @@ fn switch_off_makes_no_window() {
         concat!(module_path!(), "::switch_off_makes_no_window"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
             let mut ctx = context();
             let calls = with_hook(&mut ctx, |_, _| {});
             assert_eq!(

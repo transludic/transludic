@@ -1022,7 +1022,7 @@ fn message_box_default_button() {
         concat!(module_path!(), "::message_box_default_button"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let text = cstr(ctx, STR, "Text");

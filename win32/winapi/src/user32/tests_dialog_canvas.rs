@@ -77,7 +77,7 @@ fn click_msg(ctx: &mut Context, dlg: HWND, id: i32, msg: u32, w: u32, l: u32) ->
 
 fn real() {
     // SAFETY: in its own process (in_own_process), single-threaded here.
-    unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+    unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
 }
 
 /// Wine: dlls/user32/tests/dialog.c test_MessageBox: WM_LBUTTONDOWN then WM_LBUTTONUP sent to
@@ -110,7 +110,7 @@ fn button_click_answers_headless() {
         concat!(module_path!(), "::button_click_answers_headless"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "") };
+            unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "") };
             let mut ctx = context();
             with_hook(&mut ctx, |ctx, dlg| {
                 SendDlgItemMessageA(ctx, dlg, IDCANCEL as i32, WM_LBUTTONDOWN, 0, 0);
