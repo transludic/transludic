@@ -91,27 +91,21 @@ fn granted_threads() -> std::sync::MutexGuard<'static, std::collections::BTreeSe
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Thread `tid` was terminated mid-wait: signals auto-reset events handed it go on (to the next
-/// waiter, or set the event), and it waits no more (Wine: server/thread.c kill_thread ->
-/// end_wait; its wait is never satisfied, so the event keeps its signal for others).
+/// Thread `tid` was terminated mid-wait: it waits no more, and a signal an auto-reset event
+/// already handed it is gone with it. A grant is a satisfied wait: SetEvent consumed the signal
+/// when it released the thread (Windows KeSetEvent; Wine: server/event.c set_event -> wake_up ->
+/// wake_thread -> event_satisfied resets the event then), so terminating the thread afterwards
+/// doesn't give it back: the other waiters stay blocked and the event unsignaled.
 pub(super) fn thread_terminated(tid: u32) {
     let mut k = lock();
-    let suspended = suspended_threads(&k);
-    let mut handed_back = false;
     for (_, o) in k.objects.iter_mut() {
         if let Object::Event(e) = o {
             e.waiters.retain(|&t| t != tid);
             if let Some(i) = e.granted.iter().position(|&t| t == tid) {
                 e.granted.remove(i);
                 granted_threads().remove(&tid);
-                e.set(&suspended);
-                handed_back = true;
             }
         }
-    }
-    drop(k);
-    if handed_back {
-        crate::gil::signal();
     }
 }
 

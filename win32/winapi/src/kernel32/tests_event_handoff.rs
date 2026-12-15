@@ -237,13 +237,17 @@ fn a_suspended_waiter_is_passed_over() {
     );
 }
 
-/// A waiter released by SetEvent that is terminated before it claims the signal hands it back
-/// as its wait ends (EventWaiter's drop): the signal isn't lost but goes to the next waiter
-/// (Wine's server: a thread's wait that ends unsatisfied leaves the event signalled for others).
+/// A waiter released by SetEvent that is terminated before it runs took the signal with it: the
+/// grant was a satisfied wait (Windows KeSetEvent; Wine: server/event.c set_event -> wake_up ->
+/// wake_thread -> event_satisfied resets the event at SetEvent time), so the other waiter stays
+/// blocked (its finite wait times out) and the event stays unsignaled.
 #[test]
-fn an_unclaimed_signal_is_handed_back() {
+fn a_terminated_waiters_signal_is_not_handed_back() {
     in_own_process(
-        concat!(module_path!(), "::an_unclaimed_signal_is_handed_back"),
+        concat!(
+            module_path!(),
+            "::a_terminated_waiters_signal_is_not_handed_back"
+        ),
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
@@ -251,7 +255,7 @@ fn an_unclaimed_signal_is_handed_back() {
             let a = auto_event(&mut ctx);
             let w = spawn_waiter(9, vec![a.to_raw()], u32::MAX, &W);
             Sleep(&mut ctx, 30);
-            spawn_waiter(10, vec![a.to_raw()], u32::MAX, &X);
+            spawn_waiter(10, vec![a.to_raw()], 300, &X);
             Sleep(&mut ctx, 30);
             // The signal goes to W (first blocked), which is terminated before it runs.
             assert!(SetEvent(&mut ctx, a));
@@ -259,8 +263,8 @@ fn an_unclaimed_signal_is_handed_back() {
             settle(&mut ctx, || X.load(Ordering::SeqCst) != PENDING);
             assert_eq!(
                 X.load(Ordering::SeqCst),
-                0,
-                "X gets the signal W didn't claim"
+                WAIT_TIMEOUT,
+                "X stays blocked: W's satisfied wait consumed the signal"
             );
             assert_eq!(W.load(Ordering::SeqCst), PENDING);
             assert_eq!(WaitForSingleObject(&mut ctx, a, 0), WAIT_TIMEOUT);
