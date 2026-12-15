@@ -102,6 +102,134 @@ fn dib_pal_colors_pattern_follows_the_dc_palette() {
     );
 }
 
+/// A 16x8 monochrome DDB (CreateBitmap), rows 0xaaaa, 0x5555, ...: the top-left pixel is a 1.
+fn mono_pattern(ctx: &mut Context) -> gdi32::HBITMAP {
+    for i in 0..8u32 {
+        let w: u16 = if i % 2 == 0 { 0xaaaa } else { 0x5555 };
+        ctx.memory.write::<u16>(PAT + i * 2, w);
+    }
+    let pattern = gdi32::CreateBitmap(ctx, 16, 8, 1, 1, PAT);
+    assert!(!pattern.is_null());
+    pattern
+}
+
+/// CreatePatternBrush (MS docs; Wine dibdrv/objects.c select_pattern_brush, "monochrome DDB
+/// pattern uses DC colors"): a monochrome bitmap's pattern draws its 0 bits in the DC's text
+/// colour and its 1 bits in its background colour.
+#[test]
+fn mono_ddb_pattern_into_colour_uses_text_and_bk() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::mono_ddb_pattern_into_colour_uses_text_and_bk"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let (dib, bits) = dib32(ctx, 16, 16);
+            gdi32::SelectObject(ctx, hdc, dib);
+            let pattern = mono_pattern(ctx);
+            let brush = gdi32::CreatePatternBrush(ctx, pattern);
+            assert!(!brush.is_null());
+            gdi32::SelectObject(ctx, hdc, brush);
+            // (text, bk) as COLORREFs, and the BGRX pixels they are.
+            for (fg, bg, fg_px, bg_px) in [
+                (0x0000ff, 0x00ff00, 0x00ff_0000u32, 0x0000_ff00u32),
+                (0x00ff00, 0x0000ff, 0x0000_ff00, 0x00ff_0000),
+                (0x000000, 0xffffff, 0x0000_0000, 0x00ff_ffff),
+            ] {
+                gdi32::SetTextColor(ctx, hdc, fg);
+                gdi32::SetBkColor(ctx, hdc, bg);
+                assert!(gdi32::PatBlt(ctx, hdc, 0, 0, 16, 16, PATCOPY));
+                for y in 0..16u32 {
+                    for x in 0..16u32 {
+                        // Row y's word: 0xaaaa (even rows; bit 1 at even x) or 0x5555.
+                        let one = (x + y) % 2 == 0;
+                        let at = bits + ((15 - y) * 16 + x) * 4;
+                        assert_eq!(
+                            ctx.memory.read::<u32>(at),
+                            if one { bg_px } else { fg_px },
+                            "({x}, {y}), fg {fg:x} bg {bg:x}"
+                        );
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// A 32-bit BI_BITFIELDS pattern is read through its masks (here red 0xff, green 0xff00, blue
+/// 0xff0000: the reverse of BI_RGB's B, G, R, X), into a BI_RGB DIB section and into one of the
+/// pattern's own format. Wine: dibdrv/primitives.c pixel_to_colorref_masks, convert_to_8888.
+#[test]
+fn bitfields_32_pattern_uses_its_masks() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::bitfields_32_pattern_uses_its_masks"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            const MASKS: [u32; 3] = [0xff, 0xff00, 0xff_0000];
+            // The packed DIB: 8x8, top-down; pixel x is red, green, blue, then white repeated
+            // (in the pattern's own layout: 0xRR at the red mask's byte).
+            let colours = [0x0000_00ffu32, 0x0000_ff00, 0x00ff_0000, 0x00ff_ffff];
+            ctx.memory.write::<[u32; 3]>(PAT, [40, 8, (-8i32) as u32]);
+            ctx.memory.write::<[u16; 2]>(PAT + 12, [1, 32]);
+            ctx.memory.write::<[u32; 6]>(PAT + 16, [3, 0, 0, 0, 0, 0]);
+            ctx.memory.write::<[u32; 3]>(PAT + 40, MASKS);
+            for i in 0..64u32 {
+                ctx.memory
+                    .write::<u32>(PAT + 52 + i * 4, colours[(i % 4) as usize]);
+            }
+            let brush = gdi32::CreateDIBPatternBrushPt(ctx, PAT, 0);
+            assert!(!brush.is_null());
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            gdi32::SelectObject(ctx, hdc, brush);
+            // Into BI_RGB (B, G, R, X): red, green, blue, white.
+            let (dib, bits) = dib32(ctx, 8, 8);
+            gdi32::SelectObject(ctx, hdc, dib);
+            assert!(gdi32::PatBlt(ctx, hdc, 0, 0, 8, 8, PATCOPY));
+            let bgrx = [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff];
+            for i in 0..64u32 {
+                assert_eq!(
+                    ctx.memory.read::<u32>(bits + i * 4),
+                    bgrx[(i % 4) as usize],
+                    "BI_RGB pixel {i}"
+                );
+            }
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0x0000ff);
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 2, 0), 0xff0000);
+            // Into a BI_BITFIELDS DIB section of the same masks: the pattern's own pixels.
+            ctx.memory.write::<[u32; 3]>(BI, [40, 8, 8]);
+            ctx.memory.write::<[u16; 2]>(BI + 12, [1, 32]);
+            ctx.memory.write::<[u32; 6]>(BI + 16, [3, 0, 0, 0, 0, 0]);
+            ctx.memory.write::<[u32; 3]>(BI + 40, MASKS);
+            let same = gdi32::CreateDIBSection(
+                ctx,
+                HDC::null(),
+                crate::Ptr::new(BI),
+                0,
+                crate::Ptr::new(BITS_OUT),
+                0,
+                0,
+            );
+            assert!(!same.is_null());
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            gdi32::SelectObject(ctx, hdc, same);
+            assert!(gdi32::PatBlt(ctx, hdc, 0, 0, 8, 8, PATCOPY));
+            for i in 0..64u32 {
+                assert_eq!(
+                    ctx.memory.read::<u32>(bits + i * 4),
+                    colours[(i % 4) as usize],
+                    "BI_BITFIELDS pixel {i}"
+                );
+            }
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0x0000ff);
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 2, 0), 0xff0000);
+        },
+    );
+}
+
 #[test]
 fn mono_ddb_pattern_into_mono_ddb_is_copied() {
     crate::test_util::in_own_process(
@@ -112,16 +240,10 @@ fn mono_ddb_pattern_into_mono_ddb_is_copied() {
             let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
             let dest = gdi32::CreateBitmap(ctx, 16, 16, 1, 1, 0);
             gdi32::SelectObject(ctx, hdc, dest);
-            // bitmap.c test_bitmap_colors: pattern_bits, a 16x8 monochrome DDB.
-            for (i, w) in [
-                0x5555u16, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa, 0x5555, 0xaaaa,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ctx.memory.write::<u16>(PAT + i as u32 * 2, w);
-            }
-            let pattern = gdi32::CreateBitmap(ctx, 16, 8, 1, 1, PAT);
+            // bitmap.c test_bitmap_colors: pattern_bits, a 16x8 monochrome DDB; here its rows
+            // start with 0xaaaa, so pixel (0, 0) is a 1 (white), the pixel a dither would turn
+            // black (Bayer threshold 0).
+            let pattern = mono_pattern(ctx);
             let brush = gdi32::CreatePatternBrush(ctx, pattern);
             assert!(!brush.is_null());
             gdi32::SelectObject(ctx, hdc, brush);
@@ -134,10 +256,14 @@ fn mono_ddb_pattern_into_mono_ddb_is_copied() {
             ] {
                 gdi32::SetTextColor(ctx, hdc, fg);
                 gdi32::SetBkColor(ctx, hdc, bg);
+                for y in 0..16u32 {
+                    ctx.memory.write::<u16>(OUT + y * 2, 0x0ff0);
+                }
+                assert_eq!(gdi32::SetBitmapBits(ctx, dest, 32, OUT), 32);
                 assert!(gdi32::PatBlt(ctx, hdc, 0, 0, 16, 16, PATCOPY));
                 assert_eq!(gdi32::GetBitmapBits(ctx, dest, 32, OUT), 32);
                 for y in 0..16u32 {
-                    let expect = if y % 2 == 0 { 0x5555 } else { 0xaaaa };
+                    let expect = if y % 2 == 0 { 0xaaaa } else { 0x5555 };
                     assert_eq!(
                         ctx.memory.read::<u16>(OUT + y * 2),
                         expect,

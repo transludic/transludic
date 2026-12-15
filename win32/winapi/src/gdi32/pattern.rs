@@ -36,9 +36,10 @@ pub(crate) struct Pattern {
     pal_indices: Option<Box<[u16]>>,
 }
 
-/// A monochrome device bitmap: 1 bpp without a colour table (Wine's DDBs have none).
+/// A monochrome device bitmap: 1 bpp and not a DIB section (Wine's DDBs have no colour table;
+/// ours carry a black and white one: CreateBitmap, extra.rs).
 fn is_mono_ddb(bmp: &Bitmap) -> bool {
-    bmp.bit_count == 1 && !bmp.dib && bmp.palette.is_empty()
+    bmp.bit_count == 1 && !bmp.dib
 }
 
 /// `fmt`'s rows from `src` (rows of `src_stride` bytes, the last row first when `bottom_up`),
@@ -97,8 +98,14 @@ impl Pattern {
                 "pattern brush of a bitmap without pixels: its pattern is all 0 pixels"
             );
             &[][..]
+        } else if let Some(bits) = crate::guest::bytes(mem, bmp.pixels, bmp.pixels_len()) {
+            bits
         } else {
-            crate::guest::bytes(mem, bmp.pixels, bmp.pixels_len()).unwrap_or(&[])
+            crate::faked::faked!(
+                "gdi32",
+                "pattern brush of a bitmap whose pixels can't be read: its pattern is all 0 pixels"
+            );
+            &[][..]
         };
         let rows = copy_rows(&fmt, src, bmp.stride() as usize, bmp.is_bottom_up)?;
         Some(Pattern {

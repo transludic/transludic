@@ -440,9 +440,16 @@ fn create_enh_metafile(ctx: &Context, _hdc: HDC, file: u32, rect: u32, desc: u32
     }
     // Wine: dlls/gdi32/emfdc.c CreateEnhMetaFileW: the frame given, else (0, 0, -1, -1). (One
     // that can't be read: the latter; Windows would fault.)
-    let frame = (rect != 0)
+    let readable = (rect != 0)
         .then(|| crate::guest::bytes(&ctx.memory, rect, 16))
-        .flatten()
+        .flatten();
+    if rect != 0 && readable.is_none() {
+        crate::faked::faked!(
+            "gdi32",
+            "CreateEnhMetaFile with an unreadable frame: frame (0, 0, -1, -1) (Windows faults)"
+        );
+    }
+    let frame = readable
         .map(|b| {
             let at = |i: usize| {
                 b.get(i..i.saturating_add(4))
