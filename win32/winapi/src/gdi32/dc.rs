@@ -627,14 +627,18 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 /// nothing, logged only as a warning.
 #[win32_derive::dllexport]
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
+    // Wine: dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel answers the colour the pixel gets
+    // (get_pixel_color, then pixel_to_colorref): GetNearestColor's (gdi32 tests bitmap.c 600,
+    // 721: DIBINDEX past a 1-bit DIB's table is entry 0's colour).
+    let near = super::GetNearestColor(ctx, hdc, color);
     let state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
     let (bitmap, rop2) = (dc.bitmap().clone(), dc.rop2);
     drop(state);
-    let [r, g, b] = color.to_rgb();
-    let set = COLORREF::from_rgb(r, g, b);
+    let set = COLORREF(near);
+    let [r, g, b] = set.to_rgb();
     if !bitmap.is_simple() {
         crate::faked::faked!(
             "gdi32",

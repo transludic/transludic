@@ -131,6 +131,18 @@ fn nearest_color_of_dibindex_past_the_table() {
             assert_eq!(near(ctx, 0x10ff_0000), 0x0000ff);
             assert_eq!(near(ctx, 0x10ff_0001), 0xff0000);
             assert_eq!(near(ctx, 0x10ff_0002), 0x0000ff);
+            // SetPixel answers the same colours (bitmap.c 598-600 test_color: c0, c1, c0).
+            for (c, want) in [
+                (0x10ff_0000, 0x0000ff),
+                (0x10ff_0001, 0xff0000),
+                (0x10ff_0002, 0x0000ff),
+            ] {
+                assert_eq!(
+                    gdi32::SetPixel(ctx, hdc, 0, 0, gdi32::COLORREF(c)).0,
+                    want,
+                    "{c:x}"
+                );
+            }
             // A 32-bit DIB: DIBINDEX is pixel 0.
             ctx.memory.write::<[u16; 2]>(BI + 12, [1, 32]);
             let dib32 = gdi32::CreateDIBSection(
