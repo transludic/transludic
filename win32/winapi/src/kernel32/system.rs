@@ -17,6 +17,54 @@ const ERROR_BAD_LENGTH: u32 = 24;
 // Wine: dlls/kernelbase/memory.c VirtualQueryEx, ntdll/unix/virtual.c get_basic_memory_info
 #[win32_derive::dllexport]
 pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: u32) -> u32 {
+    let mbi = own_region(ctx, lpAddress);
+    write_mbi(ctx, &mbi, lpBuffer, dwLength)
+}
+
+/// VirtualQueryEx: this process's memory is VirtualQuery's; a CREATE_SUSPENDED child that
+/// hasn't run is answered from its image (child_image.rs: the exe as the kernel mapped it, its
+/// PEB, free memory elsewhere). A child that runs is another host process: 0,
+/// ERROR_ACCESS_DENIED (faked). A handle that isn't a process: ERROR_INVALID_HANDLE.
+// Wine: dlls/kernelbase/memory.c VirtualQueryEx (NtQueryVirtualMemory; an address past the user
+// space: STATUS_INVALID_PARAMETER, ERROR_INVALID_PARAMETER)
+#[win32_derive::dllexport]
+pub fn VirtualQueryEx(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpAddress: u32,
+    lpBuffer: u32,
+    dwLength: u32,
+) -> u32 {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if hProcess == super::CURRENT_PROCESS_HANDLE {
+        return VirtualQuery(ctx, lpAddress, lpBuffer, dwLength);
+    }
+    match super::suspended_child(hProcess, |image, _| image.query(lpAddress)) {
+        Ok(Some(mbi)) => write_mbi(ctx, &mbi, lpBuffer, dwLength),
+        Ok(None) => {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+        Err(super::child::Target::Started) => {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "VirtualQueryEx of a running child process: its memory is another host process's; ERROR_ACCESS_DENIED"
+            );
+            crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
+            0
+        }
+        Err(super::child::Target::Own) => {
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+/// VirtualQuery's answer for `lpAddress` in this process.
+fn own_region(ctx: &Context, lpAddress: u32) -> super::child_image::Mbi {
     let base = lpAddress & !0xfff;
     let (alloc_base, alloc_prot, region, state, protect, kind) =
         match super::vprot::query(lpAddress) {
@@ -40,6 +88,34 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
                 )
             }
         };
+    super::child_image::Mbi {
+        base,
+        alloc_base,
+        alloc_prot,
+        size: region,
+        state,
+        protect,
+        kind,
+    }
+}
+
+/// Store `mbi` as a MEMORY_BASIC_INFORMATION at `lpBuffer` (`dwLength` bytes): its size, or 0
+/// with the error.
+fn write_mbi(
+    ctx: &mut Context,
+    mbi: &super::child_image::Mbi,
+    lpBuffer: u32,
+    dwLength: u32,
+) -> u32 {
+    let super::child_image::Mbi {
+        base,
+        alloc_base,
+        alloc_prot,
+        size: region,
+        state,
+        protect,
+        kind,
+    } = *mbi;
     let (size, fields): (u32, &[(u32, u32)]) = if ctx.cpu.long_mode() {
         // BaseAddress, AllocationBase (u64), AllocationProtect, RegionSize (u64), State,
         // Protect, Type.
@@ -82,7 +158,7 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
         return 0;
     }
     for &(off, v) in fields {
-        ctx.memory.write::<u32>(lpBuffer + off, v);
+        ctx.memory.write::<u32>(lpBuffer.wrapping_add(off), v);
     }
     size
 }

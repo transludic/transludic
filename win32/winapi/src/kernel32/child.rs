@@ -37,6 +37,9 @@ pub struct ChildState {
     child: Option<std::process::Child>,
     /// A CREATE_SUSPENDED child not yet resumed: the command that starts it.
     pending: Option<std::process::Command>,
+    /// Its exe's image and PEB until it starts (child_image.rs; None for a file that isn't a
+    /// PE image, or a child re-running this program).
+    image: Option<super::child_image::ChildImage>,
     /// The id CreateProcess reported (dwProcessId).
     pub pid: u32,
     pub tid: u32,
@@ -89,6 +92,7 @@ impl ChildState {
         let Some(mut cmd) = self.pending.take() else {
             return;
         };
+        self.image = None;
         match cmd.spawn() {
             Ok(child) => {
                 log::info!(
@@ -137,6 +141,7 @@ impl ChildState {
         }
         // Never started (CREATE_SUSPENDED): it ends without running.
         self.pending = None;
+        self.image = None;
         if let Some(mut child) = self.child.take() {
             // Our own child, through its handle.
             if let Err(e) = child.kill() {
@@ -366,9 +371,27 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         );
         (Some(child), None)
     };
+    // The file as it is now (a program may rewrite or delete it before the child runs).
+    let image = if pending.is_some() {
+        let image = host_exe
+            .as_deref()
+            .and_then(|p| host::fs::read(p).ok())
+            .and_then(|d| super::child_image::ChildImage::new(&d));
+        if image.is_none() {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "CreateProcess CREATE_SUSPENDED of this program itself or of a file that isn't a 32-bit PE image: VirtualQueryEx/ReadProcessMemory see no image of it"
+            );
+        }
+        image
+    } else {
+        None
+    };
     let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
         child,
         pending,
+        image,
         pid,
         tid: pid.wrapping_add(4),
         exit: None,
@@ -451,6 +474,34 @@ pub(crate) fn parse_environment(units: &[u16]) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+/// What a process handle names, for the calls that read another process's memory.
+pub(crate) enum Target {
+    /// This process (GetCurrentProcess, or a handle that isn't a child's).
+    Own,
+    /// A child process that is running or has ended: its memory is another host process's.
+    Started,
+}
+
+/// Run `f` on the image of the suspended child behind process handle `h` (child_image.rs),
+/// with its process id; Err(Target::Own or Target::Started) when it isn't one.
+pub(crate) fn suspended_child<R>(
+    h: u32,
+    f: impl FnOnce(&mut super::child_image::ChildImage, u32) -> R,
+) -> Result<R, Target> {
+    let Some(state) = child_of(h, false) else {
+        return Err(Target::Own);
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = s.pid;
+    if s.pending.is_none() {
+        return Err(Target::Started);
+    }
+    match s.image.as_mut() {
+        Some(image) => Ok(f(image, pid)),
+        None => Err(Target::Started),
+    }
 }
 
 /// GetExitCodeProcess / GetExitCodeThread of a child's handle: its code, or STILL_ACTIVE.

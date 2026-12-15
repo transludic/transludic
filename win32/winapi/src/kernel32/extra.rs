@@ -1209,17 +1209,38 @@ fn mapped_folded(mappings: &[runtime::Mapping], addr: u32, len: u32, mask: u32) 
 
 const ERROR_PARTIAL_COPY: u32 = 299;
 
-/// Reading this process's own memory (the only process there is). Either range not wholly in
-/// mapped guest memory fails as on Windows, with ERROR_PARTIAL_COPY and nothing copied.
+/// Reading this process's own memory. Either range not wholly in mapped guest memory fails as
+/// on Windows, with ERROR_PARTIAL_COPY and nothing copied. A CREATE_SUSPENDED child that hasn't
+/// run is read from its image (child_image.rs); a running child's memory is another host
+/// process's, so its handle reads this process's (faked).
 #[win32_derive::dllexport]
 pub fn ReadProcessMemory(
     ctx: &mut Context,
-    _hProcess: u32,
+    hProcess: u32,
     lpBaseAddress: u32,
     lpBuffer: u32,
     nSize: u32,
     lpNumberOfBytesRead: u32,
 ) -> bool {
+    match super::suspended_child(hProcess, |image, _| image.read(lpBaseAddress, nSize)) {
+        Ok(data) => {
+            let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));
+            if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, 4) {
+                ctx.memory
+                    .write::<u32>(lpNumberOfBytesRead, if ok { nSize } else { 0 });
+            }
+            if !ok {
+                set_last_error(ERROR_PARTIAL_COPY);
+            }
+            return ok;
+        }
+        Err(super::child::Target::Started) => crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "ReadProcessMemory of a running child process: reads this process's memory at that address"
+        ),
+        Err(super::child::Target::Own) => {}
+    }
     let ok = {
         let m = super::mappings();
         mapped(m.vec(), lpBaseAddress, nSize) && mapped(m.vec(), lpBuffer, nSize)

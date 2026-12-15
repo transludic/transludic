@@ -2140,7 +2140,6 @@ kernel32/sync.rs::cs_try::arith::n+1 1
 kernel32/sync.rs::lock_taken::arith::HELD.get()+1 1
 kernel32/sync.rs::srw_try::arith::v+2 1
 kernel32/system.rs::VerSetConditionMask::arith::(3*bit) 1
-kernel32/system.rs::VirtualQuery::arith::lpBuffer+off 1
 kernel32/thread.rs::SuspendThread::arith::t.suspend+=1 1
 kernel32/thread.rs::TlsFree::index::Ptr::<TEB>::new(teb_addr).aligned_mut(&mutctx.memory).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::TlsGetValue::index::teb(ctx).TlsSlots[dwTlsIndexasusize] 1

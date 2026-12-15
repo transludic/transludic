@@ -547,6 +547,94 @@ fn map(
     Ok(base)
 }
 
+/// A section as the kernel maps it.
+pub(super) struct Section {
+    pub va: u32,
+    pub virtual_size: u32,
+    pub raw_size: u32,
+    /// Characteristics (IMAGE_SCN_*).
+    pub flags: u32,
+}
+
+/// The optional header's fields SECTION_IMAGE_INFORMATION reports.
+pub(super) struct Optional {
+    pub entry: u32,
+    pub os_major: u16,
+    pub os_minor: u16,
+    pub subsystem_major: u16,
+    pub subsystem_minor: u16,
+    pub checksum: u32,
+    pub subsystem: u16,
+    pub dll_characteristics: u16,
+    pub stack_reserve: u32,
+    pub stack_commit: u32,
+    pub loader_flags: u32,
+}
+
+/// A 32-bit PE file laid out as the kernel maps it at its ImageBase, with nothing resolved or
+/// relocated (a CREATE_SUSPENDED child's exe before it runs: child_image.rs).
+pub(super) struct Layout {
+    pub image_base: u32,
+    pub size_of_headers: u32,
+    /// The image's bytes: SizeOfImage rounded up to whole pages.
+    pub image: Vec<u8>,
+    pub sections: Vec<Section>,
+    /// The file header's Machine and Characteristics.
+    pub machine: u16,
+    pub characteristics: u16,
+    pub optional: Optional,
+}
+
+/// `data` as an image (None when it isn't a 32-bit PE file, or too big to hold).
+pub(super) fn layout(data: &[u8]) -> Option<Layout> {
+    let h = parse(data)?;
+    if h.size_of_image > 0xffff_f000 {
+        return None;
+    }
+    let image = lay_out(data, &h, runtime::round_to_page(h.size_of_image.max(1)))?;
+    let nt = u32_at(data, 0x3c)? as usize;
+    let fh = nt.checked_add(4)?;
+    let oh = fh.checked_add(20)?;
+    let table = oh.checked_add(u16_at(data, fh.checked_add(16)?)? as usize)?;
+    let o16 = |off: usize| u16_at(data, oh.checked_add(off)?);
+    let o32 = |off: usize| u32_at(data, oh.checked_add(off)?);
+    let sections = h
+        .sections
+        .iter()
+        .enumerate()
+        .map(|(i, &(va, virtual_size, _, raw_size))| {
+            let at = i.checked_mul(40)?.checked_add(table)?.checked_add(36)?;
+            Some(Section {
+                va,
+                virtual_size,
+                raw_size,
+                flags: u32_at(data, at)?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Layout {
+        image_base: h.image_base,
+        size_of_headers: h.size_of_headers,
+        image,
+        sections,
+        machine: u16_at(data, fh)?,
+        characteristics: u16_at(data, fh.checked_add(18)?)?,
+        optional: Optional {
+            entry: h.entry,
+            os_major: o16(40)?,
+            os_minor: o16(42)?,
+            subsystem_major: o16(48)?,
+            subsystem_minor: o16(50)?,
+            checksum: o32(64)?,
+            subsystem: o16(68)?,
+            dll_characteristics: o16(70)?,
+            stack_reserve: o32(72)?,
+            stack_commit: o32(76)?,
+            loader_flags: o32(88)?,
+        },
+    })
+}
+
 /// The image of `data` (headers `h`) laid out in `size` bytes: the headers, then each
 /// section's raw data at its VirtualAddress (no more than its VirtualSize), the rest zero.
 /// None when `size` bytes can't be allocated.

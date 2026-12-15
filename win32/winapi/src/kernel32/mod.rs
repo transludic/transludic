@@ -1,6 +1,7 @@
 mod apc;
 mod change;
 mod child;
+mod child_image;
 mod comm;
 mod console;
 mod console_wine;
@@ -68,6 +69,8 @@ pub use apc::*;
 pub use atom::*;
 pub use change::*;
 pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
+pub(crate) use child::{Target as ChildTarget, suspended_child};
+pub(crate) use child_image::PEB as CHILD_PEB;
 pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
@@ -116,6 +119,8 @@ mod test_tmpdir;
 mod tests_atom;
 #[cfg(test)]
 mod tests_child;
+#[cfg(test)]
+mod tests_child_image;
 #[cfg(test)]
 mod tests_cmdline_peb;
 #[cfg(test)]
