@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (dlls/win32u/rawinput.c, server/queue.c behaviour)
 //! Raw input: RegisterRawInputDevices, GetRegisteredRawInputDevices, GetRawInputData and the
 //! WM_INPUT messages for the mouse and the keyboard. Written in this project's structure from
 //! Wine's behaviour (dlls/win32u/rawinput.c NtUserRegisterRawInputDevices,
@@ -63,20 +64,25 @@ struct Raw {
     /// Recent WM_INPUT events, oldest first.
     events: std::collections::VecDeque<Event>,
     next_handle: u32,
+    /// The host pointer's latest absolute position (mouse_from_host).
+    last_abs: Option<(i32, i32)>,
 }
 
 static RAW: Mutex<Raw> = Mutex::new(Raw {
     registered: Vec::new(),
     events: std::collections::VecDeque::new(),
     next_handle: 0,
+    last_abs: None,
 });
 
 fn raw() -> std::sync::MutexGuard<'static, Raw> {
     RAW.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How many WM_INPUT events GetRawInputData can still read (Wine keeps only the message being
-/// processed; a program reads it while it handles that message).
+/// How many WM_INPUT events are kept whose message is no longer queued (Wine keeps the data
+/// of the message being processed; a program reads it while it handles that message). Events
+/// whose WM_INPUT is still queued are always kept (prune), however many: GetRawInputData must
+/// work on each when it's retrieved.
 const KEPT_EVENTS: usize = 256;
 
 /// Wine: register_rawinput_device (insert or replace in usage order; RIDEV_REMOVE drops it).
@@ -200,7 +206,6 @@ pub fn GetRegisteredRawInputDevices(
             .write::<u32>(at, u32::from(d.page) | u32::from(d.usage) << 16);
         ctx.memory.write::<u32>(at.wrapping_add(4), d.flags);
         ctx.memory.write::<u32>(at.wrapping_add(8), d.target);
-        ctx.memory.write::<u32>(at.wrapping_add(12), 0);
     }
     count
 }
@@ -277,73 +282,149 @@ pub(crate) fn no_legacy(message: u32) -> bool {
         0x0100..=0x0109 => USAGE_KEYBOARD, // WM_KEYFIRST..WM_KEYLAST
         _ => return false,
     };
-    registration(usage).is_some_and(|d| d.flags & RIDEV_NOLEGACY == RIDEV_NOLEGACY)
+    // Wine: either bit of RIDEV_NOLEGACY (0x30) counts.
+    registration(usage).is_some_and(|d| d.flags & RIDEV_NOLEGACY != 0)
 }
 
-/// The WM_INPUT (window, wParam, lParam) to queue before legacy message `message` (`motion`: the mouse's own movement,
-/// device units), or None when its device isn't registered. Wine: server/queue.c
-/// queue_rawinput_message (to the registration's target, else the focus window; RIM_INPUTSINK
-/// when that isn't the foreground thread's).
-pub(crate) fn for_message(
-    msg_hwnd: u32,
-    message: u32,
-    msg_wparam: u32,
-    lp: u32,
-    motion: (i32, i32),
-    wheel: i32,
-) -> Option<(u32, u32, u32)> {
-    const WM_MOUSEWHEEL: u32 = 0x020a;
-    // Every input event passes here: build nothing unless its device is registered.
-    let usage = match message {
-        0x0100..=0x0109 => USAGE_KEYBOARD,
-        0x0200..=0x020e => USAGE_MOUSE,
+/// One input event's raw data (Wine: server/queue.c queue_mouse_message and
+/// queue_keyboard_message build one per event, whatever legacy messages it makes).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum RawEvent {
+    /// RAWMOUSE: usFlags (MOUSE_MOVE_RELATIVE 0, MOUSE_MOVE_ABSOLUTE 1), usButtonFlags,
+    /// usButtonData, lLastX, lLastY, ulExtraInformation.
+    Mouse {
+        flags: u16,
+        buttons: u16,
+        data: u16,
+        x: i32,
+        y: i32,
+        extra: u32,
+    },
+    /// RAWKEYBOARD: MakeCode, Flags (RI_KEY_BREAK 1, RI_KEY_E0 2), VKey, Message.
+    Key {
+        make: u16,
+        flags: u16,
+        vkey: u16,
+        message: u32,
+    },
+}
+
+/// RI_MOUSE_* button flags of a button going down or up (left, right, middle), and of the wheel.
+pub(crate) fn button_flag(button: host::MouseButton, down: bool) -> u16 {
+    use host::MouseButton as B;
+    let base = if button == B::Left {
+        0x0001
+    } else if button == B::Right {
+        0x0004
+    } else if button == B::Middle {
+        0x0010
+    } else {
+        return 0;
+    };
+    if down { base } else { base << 1 }
+}
+pub(crate) const RI_MOUSE_WHEEL: u16 = 0x0400;
+
+/// A host mouse event's raw data, or None (none of the mouse's own: a still move). Its motion is
+/// the device's: pointer-lock motion as it came, an absolute host position's distance from the
+/// previous one (0 for the first, and after a rebase), never from user32's cursor, which
+/// SetCursorPos warps (a program that re-centres the cursor would see its own warps as motion).
+pub(crate) fn mouse_from_host(msg: &host::Message) -> Option<RawEvent> {
+    let mut raw = raw();
+    let (x, y, buttons, data) = match msg {
+        host::Message::MouseMotion(dx, dy) => (*dx, *dy, 0, 0),
+        host::Message::MouseMove(m) => {
+            let at = (m.x as i32, m.y as i32);
+            let (x, y) = raw.last_abs.map_or((0, 0), |(lx, ly)| {
+                (at.0.wrapping_sub(lx), at.1.wrapping_sub(ly))
+            });
+            raw.last_abs = Some(at);
+            (x, y, 0, 0)
+        }
+        host::Message::MouseDown(m) => (0, 0, button_flag(m.button, true), 0),
+        host::Message::MouseUp(m) => (0, 0, button_flag(m.button, false), 0),
+        host::Message::MouseWheel(delta) => (0, 0, RI_MOUSE_WHEEL, *delta as i16 as u16),
         _ => return None,
     };
+    if (x, y, buttons) == (0, 0, 0) {
+        return None;
+    }
+    Some(RawEvent::Mouse {
+        flags: 0,
+        buttons,
+        data,
+        x,
+        y,
+        extra: 0,
+    })
+}
+
+/// Where the host pointer was is stale (host::Message::MouseRebase): its next position moves
+/// nothing.
+pub(crate) fn forget_position() {
+    raw().last_abs = None;
+}
+
+/// A key's raw data from its legacy message (WM_KEYDOWN..WM_SYSKEYUP), wParam and lParam: the
+/// legacy message's virtual key is already the generic one (VK_SHIFT, VK_CONTROL, VK_MENU), as
+/// Wine's rawkeyboard_init makes RAWKEYBOARD's VKey, which also leaves RI_KEY_E0 off either
+/// shift key.
+// Wine: server/queue.c rawkeyboard_init
+pub(crate) fn key_from_message(message: u32, vkey: u32, lp: u32) -> RawEvent {
+    const VK_SHIFT: u32 = 0x10;
+    let e0 = lp & (1 << 24) != 0 && vkey != VK_SHIFT;
+    RawEvent::Key {
+        make: ((lp >> 16) & 0xff) as u16,
+        flags: u16::from(lp & (1 << 31) != 0) | u16::from(e0) << 1,
+        vkey: vkey as u16,
+        message,
+    }
+}
+
+/// Note `event` for GetRawInputData and return its WM_INPUT (window, wParam, lParam), or None
+/// when its device isn't registered. Wine: server/queue.c queue_rawinput_message (to the
+/// registration's target, else the focus window, else `msg_hwnd`, the input's window here).
+pub(crate) fn queue_event(msg_hwnd: u32, event: RawEvent) -> Option<(u32, u32, u32)> {
+    let usage = match event {
+        RawEvent::Mouse { .. } => USAGE_MOUSE,
+        RawEvent::Key { .. } => USAGE_KEYBOARD,
+    };
+    // Every input event passes here: build nothing unless its device is registered.
     let reg = registration(usage)?;
-    let (kind, device, data) = match message {
-        0x0100..=0x0109 => {
-            // RAWKEYBOARD: MakeCode, Flags (RI_KEY_BREAK 1, RI_KEY_E0 2), Reserved, VKey,
-            // Message, ExtraInformation.
-            let flags = u16::from(lp & (1 << 31) != 0) | u16::from(lp & (1 << 24) != 0) << 1;
-            let mut d = Vec::with_capacity(16);
-            d.extend_from_slice(&(((lp >> 16) & 0xff) as u16).to_le_bytes());
+    let mut d = Vec::with_capacity(24);
+    let (kind, device) = match event {
+        RawEvent::Mouse {
+            flags,
+            buttons,
+            data,
+            x,
+            y,
+            extra,
+        } => {
             d.extend_from_slice(&flags.to_le_bytes());
-            d.extend_from_slice(&0u16.to_le_bytes());
-            d.extend_from_slice(&(msg_wparam as u16).to_le_bytes());
-            d.extend_from_slice(&message.to_le_bytes());
-            d.extend_from_slice(&0u32.to_le_bytes());
-            (RIM_TYPEKEYBOARD, KEYBOARD_DEVICE, d)
-        }
-        0x0200..=0x020e => {
-            // RAWMOUSE: usFlags (MOUSE_MOVE_RELATIVE 0), usButtonFlags, usButtonData,
-            // ulRawButtons, lLastX, lLastY, ulExtraInformation.
-            let (buttons, button_data): (u16, u16) = match message {
-                0x0201 => (0x0001, 0), // WM_LBUTTONDOWN: RI_MOUSE_LEFT_BUTTON_DOWN
-                0x0202 => (0x0002, 0),
-                0x0204 => (0x0004, 0), // RIGHT
-                0x0205 => (0x0008, 0),
-                0x0207 => (0x0010, 0), // MIDDLE
-                0x0208 => (0x0020, 0),
-                WM_MOUSEWHEEL => (0x0400, wheel as i16 as u16), // RI_MOUSE_WHEEL
-                0x0200 => (0, 0),
-                _ => return None, // (double clicks: a WM_INPUT went with the button down)
-            };
-            if message == 0x0200 && motion == (0, 0) {
-                return None;
-            }
-            let (dx, dy) = if message == 0x0200 { motion } else { (0, 0) };
-            let mut d = Vec::with_capacity(24);
-            d.extend_from_slice(&0u16.to_le_bytes());
             d.extend_from_slice(&0u16.to_le_bytes()); // (alignment of the button union)
             d.extend_from_slice(&buttons.to_le_bytes());
-            d.extend_from_slice(&button_data.to_le_bytes());
-            d.extend_from_slice(&0u32.to_le_bytes());
-            d.extend_from_slice(&dx.to_le_bytes());
-            d.extend_from_slice(&dy.to_le_bytes());
-            d.extend_from_slice(&0u32.to_le_bytes());
-            (RIM_TYPEMOUSE, MOUSE_DEVICE, d)
+            d.extend_from_slice(&data.to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes()); // ulRawButtons
+            d.extend_from_slice(&x.to_le_bytes());
+            d.extend_from_slice(&y.to_le_bytes());
+            d.extend_from_slice(&extra.to_le_bytes());
+            (RIM_TYPEMOUSE, MOUSE_DEVICE)
         }
-        _ => return None,
+        RawEvent::Key {
+            make,
+            flags,
+            vkey,
+            message,
+        } => {
+            d.extend_from_slice(&make.to_le_bytes());
+            d.extend_from_slice(&flags.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+            d.extend_from_slice(&vkey.to_le_bytes());
+            d.extend_from_slice(&message.to_le_bytes());
+            d.extend_from_slice(&0u32.to_le_bytes()); // ExtraInformation
+            (RIM_TYPEKEYBOARD, KEYBOARD_DEVICE)
+        }
     };
     let focus = super::wnd::focus_window();
     let hwnd = if reg.target != 0 {
@@ -356,9 +437,8 @@ pub(crate) fn for_message(
     if hwnd == 0 {
         return None;
     }
-    // RIM_INPUT (0) while the program is in front (its one window has the input); a sink's
-    // target that isn't is RIM_INPUTSINK (1).
-    let wparam = u32::from(reg.target != 0 && focus == 0 && reg.flags & RIDEV_INPUTSINK != 0);
+    // RIM_INPUT (0): the program's one window has the input (no other application takes it).
+    let wparam = 0;
     let mut raw = raw();
     raw.next_handle = raw.next_handle.wrapping_add(1).max(1);
     let handle = 0x0004_0000 | (raw.next_handle & 0xffff);
@@ -367,12 +447,28 @@ pub(crate) fn for_message(
         kind,
         device,
         wparam,
-        data,
+        data: d,
     });
-    while raw.events.len() > KEPT_EVENTS {
-        raw.events.pop_front();
-    }
     Some((hwnd, wparam, handle))
+}
+
+/// Past KEPT_EVENTS events, the oldest whose WM_INPUT is no longer queued go (`queued`: the
+/// handles of the WM_INPUTs still in the queue, asked only then). Wine: server/queue.c frees a
+/// raw input message's data with the message, once it's retrieved and done with.
+pub(crate) fn prune(queued: impl FnOnce() -> std::collections::HashSet<u32>) {
+    let mut raw = raw();
+    let Some(mut excess) = raw.events.len().checked_sub(KEPT_EVENTS) else {
+        return;
+    };
+    let queued = queued();
+    raw.events.retain(|e| {
+        if excess > 0 && !queued.contains(&e.handle) {
+            excess = excess.saturating_sub(1);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 /// Forget the registrations (a test's fresh process state).
@@ -381,4 +477,5 @@ pub(crate) fn reset() {
     let mut raw = raw();
     raw.registered.clear();
     raw.events.clear();
+    raw.last_abs = None;
 }
