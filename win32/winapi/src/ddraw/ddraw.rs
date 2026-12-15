@@ -1190,6 +1190,7 @@ impl DirectDraw {
             holder: None,
             user_memory: false,
             locked: false,
+            lock_readonly: false,
             is_lost: false,
             mode_format: None,
             lod: 0,
@@ -1302,6 +1303,9 @@ pub struct Surface {
     pub user_memory: bool,
     /// Between Lock and Unlock.
     pub locked: bool,
+    /// That Lock was DDLOCK_READONLY: its Unlock leaves the GPU copy current (Wine: a
+    /// read-only map invalidates no location).
+    pub lock_readonly: bool,
     /// Lost to a display mode change until Restore (Wine: surface->is_lost; see
     /// DirectDraw::mode_changed and surface::is_lost).
     pub is_lost: bool,

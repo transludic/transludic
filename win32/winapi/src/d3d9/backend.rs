@@ -290,6 +290,8 @@ pub struct Backend {
     skipped: u64,
     /// read_depth's depth-to-colour program, made at its first use.
     depth_read: Option<Program>,
+    /// write_depth's program (depth from an RGBA8 texture into gl_FragDepth).
+    depth_write: Option<Program>,
     textures: HashMap<u32, Tex>,
     fbos: HashMap<([Option<(u32, u32)>; 4], Option<(u32, u32)>), Framebuffer>,
     /// WebGL: depth textures standing in for a depth surface larger than the render target it
@@ -442,6 +444,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             thread,
             skipped: 0,
             depth_read: None,
+            depth_write: None,
             textures: HashMap::default(),
             fbos: HashMap::default(),
             depth_fit: HashMap::default(),
@@ -3286,8 +3289,11 @@ pub fn write_depth(
     st: &mut State,
     surface: u32,
     depth: &[u32],
-    stencil: &[u8],
+    stencil: Option<&[u8]>,
 ) -> bool {
+    // None: depth only, the GPU's stencil kept (it is never read back into the guest copy).
+    let keep_stencil = stencil.is_none();
+    let stencil = stencil.unwrap_or(&[]);
     let Some((owner, target, level)) = surface_place(st, surface) else {
         return false;
     };
@@ -3321,6 +3327,9 @@ pub fn write_depth(
                 .iter()
                 .flat_map(|&v| ((v & 0xff_ffff) >> 8).to_le_bytes().into_iter().take(2))
                 .collect(),
+            format::GL_UNSIGNED_INT_24_8 if keep_stencil => {
+                return draw_depth(ctx, b, tex, level, w, h, depth);
+            }
             format::GL_UNSIGNED_INT_24_8 => depth
                 .iter()
                 .enumerate()
@@ -3354,6 +3363,124 @@ pub fn write_depth(
     })
     .flatten()
     .is_some()
+}
+
+// provenance: clean (GLES 3 / WebGL2: a fragment shader's gl_FragDepth with the depth test
+// ALWAYS and the stencil test off writes depth alone into a DEPTH24_STENCIL8 attachment)
+/// write_depth for a depth-stencil texture whose stencil stays the GPU's: the 24-bit values go
+/// up in an RGBA8 texture (read_depth's packing) and a full-screen triangle writes them as
+/// gl_FragDepth into level `level` of `tex`, stencil and colour untouched.
+fn draw_depth(
+    ctx: &Context,
+    b: &mut Backend,
+    tex: glow::Texture,
+    level: u32,
+    w: u32,
+    h: u32,
+    depth: &[u32],
+) -> Option<()> {
+    const TRIANGLES: u32 = 0x0004;
+    const RGBA8: u32 = 0x8058;
+    const ALWAYS: u32 = 0x0207;
+    const VS: &str = "#version 300 es\nvoid main() {\n    gl_Position = vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0);\n}\n";
+    const FS: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D d;\nvoid main() {\n    uvec4 c = uvec4(round(texelFetch(d, ivec2(gl_FragCoord.xy), 0) * 255.0));\n    uint v = (c.r << 16u) | (c.g << 8u) | c.b;\n    gl_FragDepth = float(v) / 16777215.0;\n}\n";
+    let _ = ctx;
+    let px: Vec<u8> = depth
+        .iter()
+        .flat_map(|&v| [(v >> 16) as u8, (v >> 8) as u8, v as u8, 255])
+        .collect();
+    if b.depth_write.is_none() {
+        b.depth_write = b.compile(VS, FS, &[]);
+    }
+    let prog = b.depth_write?;
+    let main_vao = b.vao;
+    let gl = b.gl();
+    let ok = unsafe {
+        let made = (
+            gl.create_texture().ok(),
+            gl.create_framebuffer().ok(),
+            gl.create_sampler().ok(),
+            gl.create_vertex_array().ok(),
+        );
+        let (Some(src), Some(fb), Some(sampler), Some(vao)) = made else {
+            if let Some(t) = made.0 {
+                gl.delete_texture(t);
+            }
+            if let Some(f) = made.1 {
+                gl.delete_framebuffer(f);
+            }
+            if let Some(s) = made.2 {
+                gl.delete_sampler(s);
+            }
+            if let Some(v) = made.3 {
+                gl.delete_vertex_array(v);
+            }
+            return None;
+        };
+        gl.active_texture(TEXTURE0);
+        gl.bind_texture(TEXTURE_2D, Some(src));
+        gl.tex_storage_2d(TEXTURE_2D, 1, RGBA8, w as i32, h as i32);
+        gl.pixel_store_i32(UNPACK_ALIGNMENT, 1);
+        gl.tex_sub_image_2d(
+            TEXTURE_2D,
+            0,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            RGBA,
+            UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&px)),
+        );
+        gl.bind_framebuffer(FRAMEBUFFER, Some(fb));
+        gl.framebuffer_texture_2d(
+            FRAMEBUFFER,
+            DEPTH_STENCIL_ATTACHMENT,
+            TEXTURE_2D,
+            Some(tex),
+            level as i32,
+        );
+        gl.draw_buffers(&[glow::NONE]);
+        #[cfg(not(target_family = "wasm"))]
+        let complete = gl.check_framebuffer_status(FRAMEBUFFER) == 0x8cd5;
+        #[cfg(target_family = "wasm")]
+        let complete = true;
+        if complete {
+            gl.sampler_parameter_i32(sampler, TEXTURE_MIN_FILTER, NEAREST);
+            gl.sampler_parameter_i32(sampler, TEXTURE_MAG_FILTER, NEAREST);
+            gl.bind_vertex_array(Some(vao));
+            for cap in [STENCIL_TEST, BLEND, CULL_FACE, SCISSOR_TEST] {
+                gl.disable(cap);
+            }
+            gl.enable(DEPTH_TEST);
+            gl.depth_func(ALWAYS);
+            gl.depth_mask(true);
+            gl.color_mask(false, false, false, false);
+            gl.viewport(0, 0, w as i32, h as i32);
+            gl.use_program(Some(prog));
+            gl.uniform_1_i32(gl.get_uniform_location(prog, "d").as_ref(), 0);
+            gl.bind_sampler(0, Some(sampler));
+            gl.draw_arrays(TRIANGLES, 0, 3);
+            gl.bind_sampler(0, None);
+            gl.color_mask(true, true, true, true);
+        } else {
+            crate::faked::faked!(
+                "d3d9",
+                "depth upload: the depth-only framebuffer is incomplete; the Z-buffer keeps the GPU's depth"
+            );
+        }
+        gl.bind_vertex_array(Some(main_vao));
+        gl.bind_framebuffer(FRAMEBUFFER, None);
+        gl.delete_vertex_array(vao);
+        gl.delete_sampler(sampler);
+        gl.delete_framebuffer(fb);
+        gl.delete_texture(src);
+        complete && gl.get_error() == glow::NO_ERROR
+    };
+    // Program, framebuffer, VAO, texture and sampler bindings, enables, depth state, masks,
+    // viewport: all applied again at the next draw.
+    b.cache = GlState::default();
+    ok.then_some(())
 }
 
 /// Read a GL-backed surface back into its guest memory (LockRect of a render target,

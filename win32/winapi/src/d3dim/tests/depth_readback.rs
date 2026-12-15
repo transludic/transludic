@@ -264,3 +264,82 @@ fn depth_blt_reaches_the_gpu() {
         },
     );
 }
+
+/// Review of ddz-fixes: a DDLOCK_READONLY Lock/Unlock of the Z-buffer leaves the GPU copy
+/// current (Wine: a read-only map invalidates no location), so the next draw uploads nothing.
+#[test]
+fn read_only_lock_uploads_nothing() {
+    in_own_process(
+        concat!(module_path!(), "::read_only_lock_uploads_nothing"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let z = z_surface(ctx, dd, 32, 0xffff_ff00, 0xff);
+            let (dev, _vp) = device_on(ctx, dd, z);
+            draw(ctx, dev);
+            z_px(ctx, z, 5, 5, 4, None);
+            let before = crate::d3dim::bridge::UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+            draw(ctx, dev);
+            let after = crate::d3dim::bridge::UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(after, before, "a read-only lock re-uploaded the Z-buffer");
+            IDirect3DDevice2::Release(ctx, dev);
+        },
+    );
+}
+
+/// Review of ddz-fixes: the GPU's stencil (Clear2 D3DCLEAR_STENCIL 0x5a) survives a write
+/// lock of the depth: the upload writes depth only, so a draw with the stencil test EQUAL 0x5a
+/// still passes at the written pixel (the guest copy's stencil bits there are 0).
+#[test]
+fn stencil_survives_a_depth_write_lock() {
+    in_own_process(
+        concat!(module_path!(), "::stencil_survives_a_depth_write_lock"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let z = z_surface(ctx, dd, 32, 0xffff_ff00, 0xff);
+            let (dev, rt, vp) = bridge_device(ctx, dd, Some(z));
+            for (i, v) in [0u32, 0, 64, 64].iter().enumerate() {
+                w32(ctx, RECT + 4 * i as u32, *v);
+            }
+            // D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL: black, 1.0, 0x5a.
+            let hr = IDirect3DViewport3::Clear2(ctx, vp, 1, RECT, 7, 0, 1.0f32.to_bits(), 0x5a);
+            assert_eq!(hr, 0);
+            // Depth 0 written at (5, 5) with stencil bits 0.
+            z_px(ctx, z, 5, 5, 4, Some(0));
+            IDirect3DDevice2::SetRenderState(ctx, dev, 7, 0); // ZENABLE off
+            IDirect3DDevice2::SetRenderState(ctx, dev, 52, 1); // STENCILENABLE
+            IDirect3DDevice2::SetRenderState(ctx, dev, 56, 3); // STENCILFUNC EQUAL
+            IDirect3DDevice2::SetRenderState(ctx, dev, 57, 0x5a); // STENCILREF
+            IDirect3DDevice2::SetRenderState(ctx, dev, 58, 0xff); // STENCILMASK
+            draw(ctx, dev);
+            fill(ctx, DESC, 108, 0);
+            w32(ctx, DESC, 108);
+            assert_eq!(
+                IDirectDrawSurface::Lock(ctx, rt, 0, DESC, 0x11, 0) as u32,
+                0
+            );
+            let (pitch, bits, bpp) = (
+                r32(ctx, DESC + 16),
+                r32(ctx, DESC + 36),
+                r32(ctx, DESC + 84),
+            );
+            let at = bits + 5 * pitch + (bpp / 8) * 5;
+            let px = if bpp == 16 {
+                u32::from(ctx.memory.read::<u16>(at))
+            } else {
+                ctx.memory.read::<u32>(at) & 0xff_ffff
+            };
+            IDirectDrawSurface::Unlock(ctx, rt, 0);
+            assert_ne!(
+                px, 0,
+                "the stencil test failed at (5, 5): the GPU stencil was overwritten"
+            );
+            // And the depth went up: the CPU's 0 reads back.
+            assert_eq!(z_px(ctx, z, 5, 5, 4, None) & 0xffff_ff00, 0);
+            IDirect3DDevice2::Release(ctx, dev);
+        },
+    );
+}

@@ -244,10 +244,18 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
     if m.kind == Kind::Depth {
         // Wine: wined3d_texture_load_location to the GPU: the Z-buffer the program wrote (a
         // Lock, a Blt, DDBLT_DEPTHFILL) is uploaded (ddraw2.c test_depth_blit 1552).
-        let (depth, stencil) = get_depth(ctx, &s.borrow());
+        // Depth only: the GPU's stencil (draws, Clear(D3DCLEAR_STENCIL)) is never read back into
+        // the guest copy, so the guest's stencil bits are stale and must not overwrite it.
+        let (depth, _) = get_depth(ctx, &s.borrow());
+        if s.borrow().desc.ddpfPixelFormat.dwBBitMask != 0 {
+            crate::faked::faked!(
+                "d3dim",
+                "a Z-buffer's stencil written by the CPU (Lock, Blt) isn't uploaded; the GPU keeps its own (and the guest copy never gets the GPU's)"
+            );
+        }
         let ok = {
             let mut st = crate::d3d9::lock();
-            crate::d3d9::backend::write_depth(ctx, &mut st, m.key, &depth, &stencil)
+            crate::d3d9::backend::write_depth(ctx, &mut st, m.key, &depth, None)
         };
         if ok {
             UPLOADS.fetch_add(1, Relaxed);

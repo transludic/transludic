@@ -286,7 +286,7 @@ pub fn get_surface_desc(ctx: &mut Context, this: u32, out: u32) -> DD {
 /// its size) is DDERR_INVALIDPARAMS; a surface already locked, or with its GetDC DC out, is
 /// DDERR_SURFACEBUSY (wined3d's map); then the surface's description, by size, with lpSurface at the rectangle's first
 /// pixel. IDirectDrawSurface .. 3 get it as a DDSURFACEDESC (ddraw_surface_lock_ddsd).
-pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> DD {
+pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
@@ -367,6 +367,8 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     crate::d3dim::bridge::before_cpu_read(ctx, this);
     let mut sb = s.borrow_mut();
     sb.locked = true;
+    // DDLOCK_READONLY.
+    sb.lock_readonly = flags & 0x10 != 0;
     let base = sb.lock(&mut ctx.memory);
     // A DXTn surface's rect starts at the block holding its top-left pixel (Wine: wined3d's
     // map of a box in a block format, (top / block height) x row pitch + (left / block width)
@@ -420,9 +422,13 @@ pub fn unlock(ctx: &mut Context, this: u32) -> DD {
         return DD::ERR_NOTLOCKED;
     }
     s.locked = false;
+    let readonly = std::mem::take(&mut s.lock_readonly);
     drop(s);
-    // The guest copy is the newer one now (d3dim bridge).
-    crate::d3dim::bridge::after_cpu_write(this);
+    // The guest copy is the newer one now (d3dim bridge), unless the lock was read-only
+    // (Wine: wined3d_texture_unmap invalidates nothing for a read-only map).
+    if !readonly {
+        crate::d3dim::bridge::after_cpu_write(this);
+    }
     let (s, _) = surf!("Unlock", this);
     // unlock presents window-backed surfaces itself.
     s.borrow_mut().unlock(&mut ctx.memory);

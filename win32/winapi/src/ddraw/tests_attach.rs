@@ -155,6 +155,8 @@ fn z_buffer_attaches_to_two_render_targets() {
             };
             assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, rt1, z), DD::OK);
             assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, rt2, z), DD::OK);
+            // 3 is extrapolated (one reference per attachment, ddraw1.c 6591/6609/6615): Wine only
+            // tests the count with one attachment (2).
             assert_eq!(refs(ctx), 3);
             // The same pair again is still refused.
             assert_eq!(

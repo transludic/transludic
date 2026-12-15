@@ -178,14 +178,14 @@ dispatch! {
     dump_unlocked(ctx: &Context, st: &State, surface: u32);
 }
 
-/// A depth surface written from 24-bit values and 8-bit stencil (read_depth's layout): the GL
-/// backend only (gl::write_depth); WebGPU answers false.
+/// A depth surface written from 24-bit values and 8-bit stencil (read_depth's layout; None: the
+/// GPU's stencil kept): the GL backend only (gl::write_depth); WebGPU answers false.
 pub fn write_depth(
     ctx: &Context,
     st: &mut State,
     surface: u32,
     depth: &[u32],
-    stencil: &[u8],
+    stencil: Option<&[u8]>,
 ) -> bool {
     if webgpu() {
         crate::faked::faked!(
