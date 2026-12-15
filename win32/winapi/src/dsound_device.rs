@@ -192,6 +192,12 @@ pub(crate) fn release_device(obj: u32) -> (u32, Vec<u32>) {
     (left, orphans)
 }
 
+/// Whether a device is open (made and not released to 0): its output runs while it is, playing
+/// silence when none of its buffers plays.
+pub(crate) fn any_open() -> bool {
+    !DEVICES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 /// How many devices the table holds (tests: it shrinks as they are released).
 #[cfg(test)]
 pub(crate) fn count() -> usize {

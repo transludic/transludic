@@ -1561,11 +1561,13 @@ fn start_mixer(ctx: &mut Context) {
 /// The mixer thread's turn: top the host's queue up to `target_queue_bytes`, if the program has
 /// a stream playing.
 fn top_up(mem: &Memory) {
+    let open = device::any_open();
     let Ok(mut guard) = STATE.lock() else { return };
     let Some(state) = guard.as_mut() else { return };
     // Nothing plays (no touch yet, or the page paused or suspended): the program's own pumps
-    // keep their pace then, as before this thread.
-    if state.buffers.is_empty() || !state.stream.as_ref().is_some_and(|s| s.is_playing()) {
+    // keep their pace then, as before this thread. A device with no buffers left keeps its
+    // output running on silence (`idle`).
+    if !state.stream.as_ref().is_some_and(|s| s.is_playing()) || idle(state, open) {
         return;
     }
     let mut events = state.settle();
@@ -1584,18 +1586,28 @@ fn top_up(mem: &Memory) {
     signal_events(events);
 }
 
+/// Whether there's nothing to feed the host: no buffer, and no open device whose output already
+/// runs. A device's output runs on while the device is open, mixing silence when none of its
+/// buffers plays (as a sound card's DMA does, and Wine's mixer thread for its device): the
+/// page's player never runs dry because a program went quiet or released its last buffer
+/// (soundfix A/B: COMI's dsound stream starved for good once its buffers went). Not a stream
+/// that never started: a device made but never played has nothing to keep running.
+// Wine: dlls/dsound/mixer.c DSOUND_PerformMix (below DSSCL_WRITEPRIMARY each period mixes
+// DSOUND_MixToPrimary into the client's buffer, zeros when no buffer plays, for as long as the
+// device's mixer thread runs)
+fn idle(state: &State, device_open: bool) -> bool {
+    state.buffers.is_empty() && !(device_open && state.stream.is_some())
+}
+
 fn pump_with(ctx: &mut Context, run_timers: bool) {
     // A timer callback asking where playback is sees it as of the callback's start. Mixing
     // here would take what the callback is about to write.
     if crate::winmm::in_timer() {
         return;
     }
+    let open = device::any_open();
     let Ok(mut state) = STATE.lock() else { return };
-    let idle = match state.as_ref() {
-        Some(state) => state.buffers.is_empty(),
-        None => true,
-    };
-    if idle {
+    if state.as_ref().is_none_or(|state| idle(state, open)) {
         return;
     }
     let settled = state.as_mut().map(State::settle).unwrap_or_default();
@@ -2118,6 +2130,17 @@ pub mod IDirectSound {
         // Its buffers go with it, playing or not, with any interfaces still held (issue 1777).
         for buffer in buffers {
             super::IDirectSoundBuffer::destroy_with_device(ctx, buffer);
+        }
+        // The last device gone with nothing left to play: its output ends, and the host's stream
+        // is let go (Wine: DirectSoundDevice_Release stops its mixer and releases the audio
+        // client), rather than left open with nothing feeding it. The next device opens another.
+        // Wine: dlls/dsound/dsound.c DirectSoundDevice_destroy (mixer thread ended,
+        // DSOUND_PrimaryDestroy, IAudioClient_Release)
+        if left == 0 && !device::any_open() {
+            let mut state = lock();
+            if state.buffers.is_empty() {
+                state.stream = None;
+            }
         }
         left
     }
@@ -4163,6 +4186,10 @@ mod dsound_mta_tests;
 #[cfg(test)]
 #[path = "dsound_release_tests.rs"]
 mod dsound_release_tests;
+
+#[cfg(test)]
+#[path = "dsound_idle_tests.rs"]
+mod dsound_idle_tests;
 
 #[cfg(test)]
 #[path = "dsound_restart_tests.rs"]
