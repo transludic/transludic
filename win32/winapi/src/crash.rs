@@ -109,9 +109,16 @@ fn guest_state(out: &mut impl Write) -> std::fmt::Result {
     let r = &ctx.cpu.regs;
     write!(
         out,
-        ",\"esp\":\"{:#x}\",\"ret\":\"{:#x}\",\"depth\":{},\"thread\":{},\"chain\":[",
+        ",\"esp\":\"{:#x}\",\"ret\":\"{:#x}\",\"depth\":{},\"thread\":{},\"chain\":",
         r.esp, r.eip_context, ctx.depth, ctx.thread_id
     )?;
+    write_chain(ctx, out)
+}
+
+/// Up to 16 return addresses on the guest stack, innermost first, as a JSON array.
+fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
+    let r = &ctx.cpu.regs;
+    out.write_str("[")?;
     let limit = ctx.memory.bytes.len() as u32;
     let (mut at, mut n) = (r.esp & !3, 0);
     let end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
@@ -164,11 +171,43 @@ pub fn report_failure(kind: &str, fields: &str) {
 static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The program exits (ExitProcess): not a crash, but the end of the run.
+/// The program's last PostQuitMessage (code and its caller's chain), for the exit report.
+static QUIT_POSTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The program posted its quit (PostQuitMessage): logged with its caller's return addresses and
+/// the last window messages, and kept for the exit report (deusex-web issue 1858: every
+/// program-initiated end says who asked for it and after which message).
+pub fn note_quit_posted(ctx: &Context, code: i32) {
+    let mut chain = String::new();
+    let _ = write_chain(ctx, &mut chain);
+    let fields = format!(
+        "{{\"code\":{code},\"thread\":{},\"chain\":{chain}}}",
+        ctx.thread_id
+    );
+    log::warn!(
+        "PostQuitMessage({code}) by thread {}, return addresses {chain}, last messages {}",
+        ctx.thread_id,
+        crate::user32::recent_messages_json()
+    );
+    *QUIT_POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fields);
+}
+
 pub fn report_exit(code: u32) {
     ENDED.store(true, Ordering::Relaxed);
+    // What led to the exit: the window messages handled last and the quit posted, if any.
+    let quit = QUIT_POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| "null".into());
     report_failure(
         "exit",
-        &format!(",\"code\":{code},\"msg\":\"ExitProcess({code})\""),
+        &format!(
+            ",\"code\":{code},\"msg\":\"ExitProcess({code})\",\"last_msgs\":{},\"quit_posted\":{quit}",
+            crate::user32::recent_messages_json()
+        ),
     );
     #[cfg(not(target_family = "wasm"))]
     dump_coverage();

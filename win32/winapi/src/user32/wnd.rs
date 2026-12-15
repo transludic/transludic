@@ -341,10 +341,45 @@ pub(crate) fn send_kind<R>(wide: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The last window-procedure calls (window, message, wParam, lParam), for the exit report
+/// (crash::report_exit, deusex-web issue 1858): what the program was handling when it quit.
+/// A ring of RECENT_MESSAGES; `.1` is where the next one goes.
+const RECENT_MESSAGES: usize = 8;
+static RECENT: std::sync::Mutex<([[u32; 4]; RECENT_MESSAGES], usize)> =
+    std::sync::Mutex::new(([[0; 4]; RECENT_MESSAGES], 0));
+
+fn note_message(hwnd: u32, msg: u32, w: u32, l: u32) {
+    let mut r = RECENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = r.1 % RECENT_MESSAGES;
+    r.0[at] = [hwnd, msg, w, l];
+    r.1 = r.1.wrapping_add(1);
+}
+
+/// The last window-procedure calls, oldest first, as a JSON array of
+/// "hwnd msg wParam lParam" strings (hex).
+pub(crate) fn recent_messages_json() -> String {
+    let r = RECENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = r.1.min(RECENT_MESSAGES);
+    let items: Vec<String> = (0..n)
+        .map(|i| {
+            let [h, m, w, l] = r.0[(r.1.wrapping_sub(n) + i) % RECENT_MESSAGES];
+            format!("\"{h:#x} {m:#x} {w:#x} {l:#x}\"")
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
 /// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
 /// result. 0 is DefWindowProc: a system class registered for a program that imports neither
 /// DefWindowProcA nor W has no guest address for it.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    if wndproc != 0 {
+        note_message(hwnd, msg, w, l);
+    }
     // (The kind of the message that brought us here, if SendMessageA/W or DispatchMessageA/W
     // said: taken, so a send this procedure makes doesn't inherit it.)
     let kind = MSG_KIND.with(|k| k.take());

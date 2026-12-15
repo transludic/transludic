@@ -1044,7 +1044,7 @@ class Host implements exe.WasmHost {
     // fatal error box is on screen already; its exit follows when it's closed.)
     if (kind === "exit" || /"kind":"exit"/.test(json)) {
       this.wakeLock?.release();
-      showEnded(true);
+      showEnded(true, json);
     } else if (kind === "fail" && !/"kind":"fatal"/.test(json)) {
       // (A DOS program built before the dos crate reported its exit ends in a panic that says so.)
       showEnded(this.exitPanic, json);
