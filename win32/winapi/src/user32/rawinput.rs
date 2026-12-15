@@ -289,7 +289,14 @@ pub(crate) fn for_message(
     wheel: i32,
 ) -> Option<(u32, u32, u32)> {
     const WM_MOUSEWHEEL: u32 = 0x020a;
-    let (usage, kind, device, data) = match message {
+    // Every input event passes here: build nothing unless its device is registered.
+    let usage = match message {
+        0x0100..=0x0109 => USAGE_KEYBOARD,
+        0x0200..=0x020e => USAGE_MOUSE,
+        _ => return None,
+    };
+    let reg = registration(usage)?;
+    let (kind, device, data) = match message {
         0x0100..=0x0109 => {
             // RAWKEYBOARD: MakeCode, Flags (RI_KEY_BREAK 1, RI_KEY_E0 2), Reserved, VKey,
             // Message, ExtraInformation.
@@ -301,7 +308,7 @@ pub(crate) fn for_message(
             d.extend_from_slice(&(msg_wparam as u16).to_le_bytes());
             d.extend_from_slice(&message.to_le_bytes());
             d.extend_from_slice(&0u32.to_le_bytes());
-            (USAGE_KEYBOARD, RIM_TYPEKEYBOARD, KEYBOARD_DEVICE, d)
+            (RIM_TYPEKEYBOARD, KEYBOARD_DEVICE, d)
         }
         0x0200..=0x020e => {
             // RAWMOUSE: usFlags (MOUSE_MOVE_RELATIVE 0), usButtonFlags, usButtonData,
@@ -330,11 +337,10 @@ pub(crate) fn for_message(
             d.extend_from_slice(&dx.to_le_bytes());
             d.extend_from_slice(&dy.to_le_bytes());
             d.extend_from_slice(&0u32.to_le_bytes());
-            (USAGE_MOUSE, RIM_TYPEMOUSE, MOUSE_DEVICE, d)
+            (RIM_TYPEMOUSE, MOUSE_DEVICE, d)
         }
         _ => return None,
     };
-    let reg = registration(usage)?;
     let focus = super::wnd::focus_window();
     let hwnd = if reg.target != 0 {
         reg.target
