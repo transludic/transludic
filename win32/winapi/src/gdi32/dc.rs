@@ -535,6 +535,15 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         return false;
     };
     let bitmap = dc.bitmap().clone();
+    if bitmap.pixels == 0 {
+        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        dc.pos = POINT { x, y };
+        return true;
+    }
     if !bitmap.is_simple() {
         // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
         crate::faked::faked!(
