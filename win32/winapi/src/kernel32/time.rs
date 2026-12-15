@@ -181,7 +181,25 @@ pub fn FileTimeToSystemTime(
     true
 }
 
-/// Millisecond-resolution performance counter backed by the host clock.
+/// The performance counter's rate: the 8254 PIT's 1.193182 MHz, Windows 9x's and the NT
+/// uniprocessor HAL's QueryPerformanceFrequency (later Windows: 3.579545 MHz ACPI, the TSC,
+/// then 10 MHz, as Wine's TICKSPERSEC). Release-era Windows' lowest rate: a program's 32-bit
+/// tick maths has the most room, and 1 ms is more than 1000 ticks (issue 1856: it was 1 kHz,
+/// so frame timers measuring a few ms read 0 or 1 tick).
+pub(crate) const QPC_FREQUENCY: u64 = 1_193_182;
+
+/// Performance counter ticks (QPC_FREQUENCY per second) in `ns` nanoseconds of host time.
+pub(crate) fn qpc_ticks(ns: u64) -> u64 {
+    // (u64 * 21 bits fits in u128: saturating_mul never saturates.)
+    u128::from(ns)
+        .saturating_mul(u128::from(QPC_FREQUENCY))
+        .checked_div(1_000_000_000)
+        .unwrap_or(0) as u64
+}
+
+/// The performance counter, QPC_FREQUENCY ticks per second of the host's monotonic clock.
+// Wine: dlls/ntdll/time.c RtlQueryPerformanceCounter -> NtQueryPerformanceCounter (a monotonic
+// counter at the frequency RtlQueryPerformanceFrequency gives).
 #[win32_derive::dllexport]
 pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr<u64>) -> bool {
     crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
@@ -189,7 +207,7 @@ pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr
         crate::gil::yield_now(); // a thread spinning on the clock should let a waiter run
     }
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    let now = crate::idle::clock_ns() / 1_000_000; // host().time(), unless the program spins on it
+    let now = qpc_ticks(crate::idle::clock_ns()); // host().time(), unless the program spins on it
     // Wine: dlls/ntdll/time.c RtlQueryPerformanceCounter -> NtQueryPerformanceCounter stores *counter (a bad pointer faults:
     // guest::bad_pointer).
     if lpPerformanceCount.write(&mut ctx.memory, now).is_none() {
@@ -202,7 +220,7 @@ pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr
 #[win32_derive::dllexport]
 pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>) -> bool {
     // Wine: dlls/ntdll/time.c RtlQueryPerformanceFrequency stores *frequency (a bad pointer faults).
-    if lpFrequency.write(&mut ctx.memory, 1000).is_none() {
+    if lpFrequency.write(&mut ctx.memory, QPC_FREQUENCY).is_none() {
         crate::guest::bad_pointer("QueryPerformanceFrequency", lpFrequency.addr);
         return false;
     }
