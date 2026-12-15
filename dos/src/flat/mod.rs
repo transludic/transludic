@@ -469,6 +469,8 @@ pub fn run(exe: &'static EXEData, exe_path: &str) {
 /// program's name).
 pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     host::init();
+    #[cfg(not(test))]
+    crate::install_panic_report();
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
     #[cfg(not(target_family = "wasm"))]
@@ -647,6 +649,7 @@ pub fn exit(code: u8) -> ! {
 
 /// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
 pub fn report_exit(code: u8) {
+    crate::note_ended();
     host::report(
         "fail",
         &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"),

@@ -43,12 +43,15 @@ function stopped(err: unknown): void {
   const kind = err instanceof RangeError || /call stack|stack size|stack overflow|too much recursion/i.test(msg)
     ? "stack"
     : /out of memory|allocation failed|could not allocate/i.test(msg) ? "oom" : "trap";
-  const fields: Record<string, unknown> = { kind, msg };
+  // The engine's stack (the wasm functions' names: the build keeps them) says where a trap that
+  // isn't a reported panic came from (issue 1860).
+  const stack = err instanceof Error && typeof err.stack === "string" ? err.stack.slice(0, 3000) : undefined;
+  const fields: Record<string, unknown> = { kind, msg, ...(stack ? { stack } : {}) };
   try {
     const ptr = program?.crash_context?.();
     if (ptr && programMemory) {
       const bytes = new Uint8Array(programMemory.buffer, ptr, program.crash_context_len()).slice();
-      Object.assign(fields, JSON.parse(new TextDecoder().decode(bytes)), { kind, msg });
+      Object.assign(fields, JSON.parse(new TextDecoder().decode(bytes)), { kind, msg, ...(stack ? { stack } : {}) });
     }
   } catch {
     // The state is a bonus: the failure is reported without it.
