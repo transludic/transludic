@@ -1570,6 +1570,10 @@ class Host implements exe.WasmHost {
     return 2;
   }
 
+  fetch_file(): number {
+    return 2;
+  }
+
   write_file(): number {
     return 2;
   }

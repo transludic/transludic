@@ -529,6 +529,28 @@ await test("no OPFS (private browsing): the files open in memory, reads and save
   assert(!(await fs.root.getDirectoryHandle("game").then(() => true, () => false)), "nothing in the (failing) OPFS");
 });
 
+// Issue 1880: a read that waits for a download held the program thread's turn, so its waveOut
+// thread starved. A local read (host fs::local_only) answers WOULD_WAIT at once instead; the
+// thread waits in fetch with its turn handed over, then reads what came without the network.
+await test("a local read of bytes not here would wait; fetch brings them and it then reads locally", async () => {
+  reset();
+  game({ "big.u": 3 << 20, "small.bin": 5000 });
+  const files = await open();
+  for (const [path, at, len] of [["big.u", CHUNK + 5, 1000], ["big.u", 0, 2 << 20], ["small.bin", 10, 100]]) {
+    const into = new Uint8Array(len);
+    assert((await files.read(path, into, at, true)) === 3, `${path}@${at}: would wait`);
+    assert(await files.fetch(path, at, len), `${path}@${at}: fetched`);
+    const asked = server.log.length;
+    const r = await files.read(path, into, at, true);
+    const want = server.files.get(path).subarray(at, at + len);
+    assert(r === true && into.every((v, i) => v === want[i]), `${path}@${at}: read locally after the fetch (${r})`);
+    assert(server.log.length === asked, `${path}@${at}: without asking the server again`);
+  }
+  // The whole file (an open of a small one).
+  assert(await files.fetch("small.bin", 0), "whole fetched");
+  assert(files.stats.netWaits >= 3, `the fetches' waits are counted (${files.stats.netWaits})`);
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

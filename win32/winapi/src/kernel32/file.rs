@@ -913,6 +913,26 @@ pub(super) fn access_grants(access: u32, write: bool) -> bool {
 ///
 /// `share`: CreateFileA/W's share mode, checked against the file's open handles and recorded
 /// with the new one (share.rs, issue 1387); None for kernel32's own opens (GetTempFileName's).
+/// Open `path`; with other threads to run, an open that would wait for a download (the web reads
+/// a small file whole when it's opened) waits for it with the turn handed over (as ReadFile,
+/// issue 1880). No lock is held here.
+fn open_fetching(
+    opts: &host::fs::OpenOptions,
+    path: &std::path::Path,
+) -> std::io::Result<host::fs::File> {
+    if !crate::gil::threaded() {
+        return opts.open(path);
+    }
+    match host::fs::local_only(|| opts.open(path)) {
+        Err(e) if host::fs::would_wait(&e) => {
+            let fetch = host::fs::Fetch::whole(path);
+            crate::gil::blocking(|| host::fs::fetch(&fetch));
+            opts.open(path)
+        }
+        r => r,
+    }
+}
+
 pub(super) fn create_file(
     name: &str,
     dwDesiredAccess: u32,
@@ -1055,7 +1075,7 @@ pub(super) fn create_file(
         CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS
     );
     let existed = opens_or_creates && host::fs::exists(&path);
-    let opened = opts.open(&path);
+    let opened = open_fetching(&opts, &path);
     #[cfg(test)]
     let opened = if FAIL_NEXT_OPEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
         Err(std::io::Error::other("injected (fail_next_open)"))
@@ -1401,10 +1421,44 @@ pub fn ReadFile(
         return false;
     };
     let mut total = 0;
+    let mut file = file;
+    // With other threads to run, a read that would wait for a download (the web: bytes the page
+    // hasn't fetched yet) waits for it outside the kernel32 lock with the turn handed over, then
+    // reads what came: a blocking read on Windows blocks only its own thread, and COMI's waveOut
+    // thread starved while its program thread held the turn through ~20 network reads (issue
+    // 1880). Guest memory is written only with the turn held again.
+    let mut local = crate::gil::threaded();
     while total < buf.len() {
-        match file.read(&mut buf[total..]) {
+        let read = if local {
+            host::fs::local_only(|| file.read(&mut buf[total..]))
+        } else {
+            file.read(&mut buf[total..])
+        };
+        match read {
             Ok(0) => break,
             Ok(n) => total += n,
+            Err(err) if host::fs::would_wait(&err) => {
+                let fetch = file.fetch_for(buf.len() - total);
+                let at = file.stream_position().ok();
+                drop(kernel32);
+                crate::gil::blocking(|| host::fs::fetch(&fetch));
+                kernel32 = lock();
+                let Some(Object::File(again)) = kernel32.objects.get_mut(hFile) else {
+                    // Closed by another thread meanwhile.
+                    drop(kernel32);
+                    super::set_last_error(6); // ERROR_INVALID_HANDLE
+                    return false;
+                };
+                // The read goes on from where it was (another thread's seek on this handle
+                // meanwhile would, on Windows, wait for the read to end).
+                if let Some(at) = at {
+                    let _ = again.seek(std::io::SeekFrom::Start(at));
+                }
+                file = again;
+                // What came is read with the turn held (if it went again meanwhile, the read
+                // waits for it there).
+                local = false;
+            }
             Err(err) => {
                 log::warn!("ReadFile({hFile:?}): {err}");
                 return false;
@@ -2533,6 +2587,10 @@ pub fn UnlockFile(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "file_fetch_tests.rs"]
+mod file_fetch_tests;
 
 #[cfg(test)]
 #[path = "file_edge_tests.rs"]

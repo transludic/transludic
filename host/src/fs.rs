@@ -78,6 +78,77 @@ pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
     r
 }
 
+std::thread_local! {
+    static LOCAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` (reads, an open) so that one that would wait for the page to download bytes (the
+/// web, files not here yet) fails at once with `ErrorKind::WouldBlock` (`would_wait`) instead,
+/// having read nothing more. The caller then waits for them (`fetch`) holding nothing another
+/// thread needs, and reads again: winapi hands its thread's turn over meanwhile, as a blocking
+/// read on Windows blocks only its own thread, so the program's audio and timer threads run on
+/// (issue 1880).
+pub fn local_only<R>(f: impl FnOnce() -> R) -> R {
+    let was = LOCAL_ONLY.with(|l| l.replace(true));
+    let r = f();
+    LOCAL_ONLY.with(|l| l.set(was));
+    r
+}
+
+fn is_local_only() -> bool {
+    LOCAL_ONLY.with(|l| l.get())
+}
+
+fn would_block() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "waits for a download (local_only)",
+    )
+}
+
+/// The error of a read or open that `local_only` stopped before it waited for a download.
+pub fn would_wait(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock
+}
+
+/// What a read (`File::fetch_for`) or an open (`Fetch::whole`) waits for the page to download.
+/// (Natively nothing is downloaded: only the web reads it.)
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub struct Fetch {
+    path: String,
+    offset: u64,
+    /// None: the whole file.
+    len: Option<u64>,
+}
+
+impl Fetch {
+    /// The whole file at `path` (an open, which reads a small file whole).
+    pub fn whole(path: &Path) -> Self {
+        Fetch {
+            path: imp::fetch_path(path),
+            offset: 0,
+            len: None,
+        }
+    }
+}
+
+/// Wait until the page has what `f` names (downloaded, nothing copied): the read or open that
+/// `local_only` stopped then finds it. Takes no lock that a reader holds (nor the host's
+/// channel), so other threads read, play audio and run meanwhile. False if the page couldn't
+/// get it (the read that follows says what's wrong).
+pub fn fetch(f: &Fetch) -> bool {
+    imp::fetch(f)
+}
+
+/// Natively: the next read in `local_only` waits for a download of `ms` (it fails with
+/// WouldBlock, and `fetch` takes `ms`); one outside `local_only` takes `ms` itself, as the web's
+/// reads did while their thread held its turn. Tests of the hand-over (winapi kernel32
+/// file_fetch_tests.rs); 0: off.
+#[cfg(not(target_family = "wasm"))]
+pub fn simulate_slow_fetch(ms: u32) {
+    imp::SLOW_FETCH_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn remove_file(path: &Path) -> Result<()> {
     let r = imp::remove_file(path);
     changed();
@@ -280,8 +351,43 @@ mod imp {
         }
     }
 
+    /// `super::simulate_slow_fetch`: a download the next read waits for (ms; 0: none).
+    pub static SLOW_FETCH_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Native files are all here: only `simulate_slow_fetch` waits.
+    pub fn fetch(_: &Fetch) -> bool {
+        let ms = SLOW_FETCH_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        true
+    }
+
+    pub fn fetch_path(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    impl File {
+        /// What reading `n` bytes from here would download (see super::Fetch).
+        pub fn fetch_for(&self, n: usize) -> Fetch {
+            let pos = match self {
+                File::Disk(_, pos) | File::Mem(_, pos) => *pos,
+            };
+            Fetch {
+                path: String::new(),
+                offset: pos,
+                len: Some(n as u64),
+            }
+        }
+    }
+
     impl Read for File {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            // (simulate_slow_fetch: the download this read waits for.)
+            if SLOW_FETCH_MS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                if is_local_only() {
+                    return Err(would_block());
+                }
+                fetch(&self.fetch_for(buf.len()));
+            }
             match self {
                 File::Disk(f, pos) => {
                     let n = read_at(f, buf, *pos)?;
@@ -566,7 +672,14 @@ mod mem {
     #[cfg(target_family = "wasm")]
     mod page {
         pub fn read_file(path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
-            crate::host().read_file(path, offset, buf)
+            crate::host().read_file(path, offset, buf, false) == 1
+        }
+        /// As read_file, but 3 instead of waiting for a download (super::super::local_only).
+        pub fn read_file_local(path: &str, offset: Option<u64>, buf: &mut [u8]) -> i32 {
+            crate::host().read_file(path, offset, buf, true)
+        }
+        pub fn fetch_file(path: &str, offset: u64, len: Option<u64>) -> bool {
+            crate::host().fetch_file(path, offset, len)
         }
         pub fn persist_file(path: &str, data: &[u8]) -> bool {
             crate::host().persist_file(path, data)
@@ -593,6 +706,13 @@ mod mem {
                 return false;
             }
             buf.copy_from_slice(&data[at..at + buf.len()]);
+            true
+        }
+        /// Everything here is local: 1 read, 2 not.
+        pub fn read_file_local(path: &str, offset: Option<u64>, buf: &mut [u8]) -> i32 {
+            if read_file(path, offset, buf) { 1 } else { 2 }
+        }
+        pub fn fetch_file(_path: &str, _offset: u64, _len: Option<u64>) -> bool {
             true
         }
         /// A test's hook, run as the page is given a new version of the path it names, before
@@ -653,11 +773,32 @@ mod mem {
             Content::Remote(n, _) => *n,
         };
         let mut data = vec![0; len as usize];
-        Some(if page::read_file(path, None, &mut data) {
-            Ok(data)
+        Some(page_read(path, None, &mut data).map(|()| data))
+    }
+
+    /// page::read_file; under local_only, WouldBlock (and nothing read) instead of waiting for a
+    /// download.
+    fn page_read(path: &str, offset: Option<u64>, buf: &mut [u8]) -> Result<()> {
+        if is_local_only() {
+            return match page::read_file_local(path, offset, buf) {
+                1 => Ok(()),
+                3 => Err(would_block()),
+                _ => Err(not_found()),
+            };
+        }
+        if page::read_file(path, offset, buf) {
+            Ok(())
         } else {
             Err(not_found())
-        })
+        }
+    }
+
+    pub fn fetch(f: &Fetch) -> bool {
+        page::fetch_file(&f.path, f.offset, f.len)
+    }
+
+    pub fn fetch_path(path: &Path) -> String {
+        normalize(path)
     }
 
     /// Held while a file's contents change (its readers' version kept, the page given the new
@@ -719,19 +860,19 @@ mod mem {
 
     /// `buf.len()` bytes from `offset` of version `id` of the file at `path`: kept here if it
     /// was retired, else from the page.
-    fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> bool {
+    fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> Result<()> {
         // (Not while the file is being rewritten: the page's copy could be the new version by
         // the time it's read, cached as this one, issue 974. See CHANGING.)
         let _changing = changing();
         if let Some(data) = fs().as_ref().unwrap().retired.get(&id) {
             let at = offset as usize;
             let Some(part) = data.get(at..at + buf.len()) else {
-                return false;
+                return Err(not_found());
             };
             buf.copy_from_slice(part);
-            return true;
+            return Ok(());
         }
-        page::read_file(path, Some(offset), buf)
+        page_read(path, Some(offset), buf)
     }
 
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
@@ -946,10 +1087,10 @@ mod mem {
                     let block = &mut self.blocks[i];
                     block.key = (id, n);
                     block.data.resize(BLOCK.min(len - n * BLOCK) as usize, 0);
-                    if !read_version(path, id, n * BLOCK, &mut block.data) {
+                    if let Err(e) = read_version(path, id, n * BLOCK, &mut block.data) {
                         block.used = 0;
                         block.key = (0, 0);
-                        return Err(not_found());
+                        return Err(e);
                     }
                     self.index.insert((id, n), i);
                     i
@@ -1010,6 +1151,18 @@ mod mem {
         }
     }
 
+    impl File {
+        /// What reading `n` bytes from here would download (see super::Fetch).
+        pub fn fetch_for(&self, n: usize) -> Fetch {
+            let len = self.remote.map_or(0, |(len, _)| len);
+            Fetch {
+                path: self.path.clone(),
+                offset: self.pos,
+                len: Some((n as u64).min(len.saturating_sub(self.pos))),
+            }
+        }
+    }
+
     impl Drop for File {
         fn drop(&mut self) {
             self.store();
@@ -1037,9 +1190,7 @@ mod mem {
                 let buf = &mut buf[..n as usize];
                 if n >= DIRECT {
                     // Straight into the caller's buffer (for ReadFile, the guest's).
-                    if !read_version(&self.path, id, self.pos, buf) {
-                        return Err(not_found());
-                    }
+                    read_version(&self.path, id, self.pos, buf)?;
                 } else {
                     CACHE
                         .lock()

@@ -369,8 +369,17 @@ impl Host {
     /// Fill `buf` with a file's bytes from the page (see fs::mount_remote): all of it, or with an
     /// offset the part there (fs::File's reads on demand). The page writes straight into `buf`,
     /// which may be the guest's own buffer (ReadFile). False if the page couldn't.
-    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
-        self.chan.lock().unwrap().read_file(path, offset, buf)
+    /// 1 read, 2 failed; `local`: 3 instead of waiting for a download (fs::local_only). Not under
+    /// `chan` (as `wait`, issue 973): a read can wait for the network, and meanwhile the threads
+    /// whose turn it handed over (fs::fetch, issue 1880) open audio streams and log.
+    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8], local: bool) -> i32 {
+        WebHostSendChannel::new().read_file(path, offset, buf, local)
+    }
+
+    /// Wait until the page has `len` bytes of the file from `offset` (None: all of it), copying
+    /// nothing (fs::fetch). Not under `chan` (see read_file).
+    pub fn fetch_file(&self, path: &str, offset: u64, len: Option<u64>) -> bool {
+        WebHostSendChannel::new().fetch_file(path, offset, len)
     }
 
     /// Whether the page has the whole file without downloading anything (code_module_ready).
@@ -977,16 +986,31 @@ impl WebHostSendChannel {
     }
 
     /// `buf.len()` bytes of the file, from the start or from `offset`, into `buf`.
-    pub fn read_file(&mut self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+    pub fn read_file(
+        &mut self,
+        path: &str,
+        offset: Option<u64>,
+        buf: &mut [u8],
+        local: bool,
+    ) -> i32 {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
         args.push(&JsValue::from(buf.as_mut_ptr() as u32));
         args.push(&JsValue::from(buf.len()));
-        if let Some(offset) = offset {
-            args.push(&JsValue::from(offset as f64));
-        }
-        // 1: filled in; 2 (or FAILED): the page couldn't get it.
-        self.send_sync("read_file", args) == 1
+        args.push(&offset.map_or(JsValue::UNDEFINED, |o| JsValue::from(o as f64)));
+        args.push(&JsValue::from(local));
+        // 1: filled in; 2 (or FAILED): the page couldn't get it; 3 (`local`): it would wait for
+        // a download (io.ts read_file).
+        self.send_sync("read_file", args)
+    }
+
+    /// 1: the page has the bytes (io.ts fetch_file).
+    pub fn fetch_file(&mut self, path: &str, offset: u64, len: Option<u64>) -> bool {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        args.push(&JsValue::from(offset as f64));
+        args.push(&len.map_or(JsValue::UNDEFINED, |l| JsValue::from(l as f64)));
+        self.send_sync("fetch_file", args) == 1
     }
 
     /// Whether the page has the whole file in its store (or memory): reading it needs no
