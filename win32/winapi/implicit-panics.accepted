@@ -341,8 +341,6 @@ d3d9/backend.rs::Backend::set_uniforms::index::view[8+c] 1
 d3d9/backend.rs::Backend::set_uniforms::index::view[c] 1
 d3d9/backend.rs::Backend::set_uniforms::slice::st.ps_const_f[..ps_consts.min(st.ps_const_f.len())] 1
 d3d9/backend.rs::Backend::set_uniforms::slice::st.vs_const_f[..vs_consts.min(st.vs_const_f.len())] 1
-d3d9/backend.rs::Backend::setup_vertices::arith::(count*stride.max(1)) 1
-d3d9/backend.rs::Backend::setup_vertices::arith::addr+first*stride 1
 d3d9/backend.rs::Backend::setup_vertices::arith::o.data+offset 1
 d3d9/backend.rs::Backend::setup_vertices::arith::uploaded_bytes+=len 1
 d3d9/backend.rs::Backend::setup_vertices::index::self.vbufs[e.streamasusize&15] 2
@@ -3148,8 +3146,6 @@ user32/input.rs::Mouse::buttons_first::index::self.pressed[i] 1 # cursor warp an
 user32/input.rs::Mouse::take_state::index::self.buttons[i] 1
 user32/input.rs::Mouse::take_state::index::self.pressed[i] 1
 user32/input.rs::Mouse::take_state::index::self.reported[i] 1
-user32/input.rs::ToAscii::arith::lpKeyState+0x10 1
-user32/input.rs::ToAscii::arith::lpKeyState+0x14 1
 user32/input.rs::vkey_scancode::arith::0x3b+(vkey-0x70) 1
 user32/input.rs::vkey_scancode::arith::first+iasu8 1
 user32/input.rs::vkey_to_char::arith::(vkey-b'0') 1

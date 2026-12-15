@@ -80,11 +80,15 @@ pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
 #[cfg(test)]
+mod tests_activate_owned;
+#[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
 mod tests_cbt_activate;
 #[cfg(test)]
 mod tests_cbt_review;
+#[cfg(test)]
+mod tests_child_activate;
 #[cfg(test)]
 mod tests_class_instance;
 #[cfg(test)]
@@ -118,9 +122,15 @@ mod tests_dialog_modal;
 #[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
+mod tests_foreground_lock;
+#[cfg(test)]
+mod tests_get_message_gone;
+#[cfg(test)]
 mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
+#[cfg(test)]
+mod tests_host_focus_sent;
 #[cfg(test)]
 mod tests_load_keyboard_layout;
 #[cfg(test)]
@@ -156,9 +166,13 @@ mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
+mod tests_to_ascii;
+#[cfg(test)]
 mod tests_translate_time;
 #[cfg(test)]
 mod tests_vkkeyscan;
+#[cfg(test)]
+mod tests_wait_message;
 #[cfg(test)]
 mod tests_window_long_index;
 #[cfg(test)]
