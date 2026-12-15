@@ -42,8 +42,12 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
     );
     log::error!("{msg}");
     // A request larger than the whole address space can't be met anywhere (Wine's tests ask for
-    // ~4 GB to see NULL): not an out-of-memory condition worth reporting as a failure.
-    if bytes < 0x8000_0000 && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // ~4 GB to see NULL), and a heap made with a maximum size that is full is as Windows has it
+    // (heap.c 453, 477, 488): neither is an out-of-memory condition worth reporting as a failure.
+    if bytes < 0x8000_0000
+        && heap.growable()
+        && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         crate::crash::report_failure(
             "oom",
             &format!(",\"msg\":{}", crate::crash::json_str(&msg, 300)),
@@ -52,8 +56,30 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
     kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
 }
 
+/// sizeof(struct heap) on 32-bit Windows/Wine: a HeapCreate heap's first block's data starts
+/// this far into it (its 4-byte header just before).
+// Wine: dlls/ntdll/heap.c struct heap (0x48 bytes of the Windows 10 layout, then the list heads,
+// sizes, critical section, FREE_LIST_COUNT 0x3d free list entries of 16 bytes, bins and the
+// SUBHEAP whose block header is the first block's): 0x488, the first block header at 0x480.
+const HEAP_STRUCT_SIZE: u32 = 0x488;
+
+/// Whether a request of `bytes` is a large block (its own region) by Wine's rule: the block
+/// with its 8-byte header, 8-aligned, of at least HEAP_MIN_LARGE_BLOCK_SIZE (0xffff * 8 -
+/// 0x1000). A heap that can't grow can't allocate one (allocate_region refuses a new region of
+/// a heap that isn't HEAP_GROWABLE).
+// Wine: dlls/ntdll/heap.c heap_get_block_size, HEAP_MIN_LARGE_BLOCK_SIZE, RtlAllocateHeap,
+// allocate_region
+fn is_large_block(bytes: u32) -> bool {
+    const HEAP_MIN_LARGE_BLOCK_SIZE: u64 = 0xffff * 8 - 0x1000;
+    (u64::from(bytes.max(8)) + 8 + 7) & !7 >= HEAP_MIN_LARGE_BLOCK_SIZE
+}
+
 /// HeapAlloc on `heap`: the block, or 0 (NULL) when the heap is full.
 fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: u32) -> u32 {
+    if !heap.growable() && is_large_block(bytes) {
+        alloc_failed("HeapAlloc", heap, flags, bytes);
+        return 0;
+    }
     // Wine: kernel32 tests heap.c 3113-3129: HEAP_ADD_USER_INFO pads the block (heap::PADDING).
     let block = if flags.contains(HEAP_FLAGS::ADD_USER_INFO) {
         heap.alloc_padded(mem, bytes)
@@ -123,12 +149,14 @@ pub fn HeapCreate(
         "kernel32",
         "HeapCreate: VirtualQuery reports the whole reservation committed (Windows commits the initial size and grows the commit)"
     );
-    if dwMaximumSize != 0 {
-        crate::faked::faked!(
-            "kernel32",
-            "HeapCreate: a heap with a maximum size still grows past it (Windows fails the allocation)"
-        );
-    }
+    // A maximum size makes the heap fixed (not HEAP_GROWABLE), unless HEAP_SHARED, or on
+    // Windows 9x, whose fixed heaps still grow. Wine: dlls/ntdll/heap.c RtlCreateHeap
+    // (!total_size || HEAP_SHARED -> HEAP_GROWABLE), allocate_region (OSPlatformId check).
+    const HEAP_SHARED: u32 = 0x0400_0000;
+    const VER_PLATFORM_WIN32_WINDOWS: u32 = 1;
+    let growable = dwMaximumSize == 0
+        || flOptions & HEAP_SHARED != 0
+        || super::osversion::rtl_version().platform == VER_PLATFORM_WIN32_WINDOWS;
     // Wine: RtlCreateHeap get_protection_type: HEAP_CREATE_ENABLE_EXECUTE (0x40000) is
     // PAGE_EXECUTE_READWRITE, else PAGE_READWRITE.
     let prot = if flOptions & 0x0004_0000 != 0 {
@@ -137,7 +165,14 @@ pub fn HeapCreate(
         0x04
     };
     super::vprot::reserved_heap(addr, size, prot);
-    let heap = Heap::at("HeapCreate", addr, size, 4 << 20);
+    let heap = Heap::created(
+        "HeapCreate",
+        addr,
+        size,
+        HEAP_STRUCT_SIZE - 4,
+        growable,
+        prot,
+    );
     kernel32::lock().heaps.insert(addr, heap);
     addr
 }
@@ -191,10 +226,13 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
 #[win32_derive::dllexport]
 pub fn HeapDestroy(_ctx: &mut Context, hHeap: HANDLE) -> bool {
     let mut state = kernel32::lock();
-    if state.heaps.remove(&hHeap).is_some() {
+    if let Some(heap) = state.heaps.remove(&hHeap) {
         drop(state);
-        // VirtualQuery no longer reports HeapCreate's reservation.
+        // VirtualQuery no longer reports HeapCreate's reservation, nor the segments it grew.
         super::vprot::released(hHeap);
+        for (segment, _) in heap.segments() {
+            super::vprot::released(segment.start);
+        }
         crate::faked::faked!(
             "kernel32",
             "HeapDestroy: the heap's memory stays reserved (not unmapped)"
@@ -796,4 +834,51 @@ mod invalid_handle_tests {
         assert!(!HeapDestroy(&mut ctx, bad));
         assert_eq!(kernel32::last_error(), ERROR_INVALID_HANDLE);
     }
+}
+
+/// HeapSummary: the bytes allocated (the live blocks' sizes, as HeapSize reports them) and the
+/// heap's memory into the caller's HEAP_SUMMARY, whose cb must be its exact size (20 bytes on
+/// 32-bit: else FALSE, ERROR_INVALID_PARAMETER). The whole of the heap's memory counts as
+/// committed and reserved here (cbCommitted = cbReserved = cbMaxReserve; Windows commits as
+/// the heap fills). A handle that isn't a heap: FALSE, ERROR_INVALID_HANDLE (Wine's HeapLock
+/// fails it).
+// provenance: wine-informed dlls/kernelbase/memory.c HeapSummary
+// Wine: dlls/kernelbase/memory.c HeapSummary (cb checked first; HeapWalk sums cbData of the busy
+// entries and the regions' committed/uncommitted sizes; cbMaxReserve = cbReserved)
+#[win32_derive::dllexport]
+pub fn HeapSummary(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpSummary: u32) -> bool {
+    const HEAP_SUMMARY_SIZE: u32 = 20;
+    let _ = dwFlags;
+    let Some(cb) = crate::guest::bytes(&ctx.memory, lpSummary, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("HeapSummary", lpSummary);
+        return false;
+    };
+    if cb != HEAP_SUMMARY_SIZE {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(hHeap) else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    let (allocated, total) = heap.summary(&mut ctx.memory);
+    drop(state);
+    crate::faked::faked!(
+        "kernel32",
+        "HeapSummary: the heap's whole memory is reported committed (cbCommitted = cbReserved)"
+    );
+    let clamp = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(16);
+    for v in [clamp(allocated), clamp(total), clamp(total), clamp(total)] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, lpSummary.wrapping_add(4), &out) {
+        crate::guest::bad_pointer("HeapSummary", lpSummary);
+        return false;
+    }
+    true
 }

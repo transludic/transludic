@@ -5,6 +5,7 @@
 // expectations, 3717-3736 and 3789-3815)
 
 use super::*;
+use crate::Ptr;
 use crate::test_util::in_own_process;
 
 /// Where VirtualQuery writes its MEMORY_BASIC_INFORMATION: inside the "page" mapping below.
@@ -150,6 +151,164 @@ fn heap_reservation_protect_execute_destroy() {
             let rd = |ctx: &runtime::Context, i: u32| ctx.memory.read::<u32>(INFO + 4 * i);
             assert_eq!((rd(&ctx, 2), rd(&ctx, 5)), (0x40, 0x40)); // AllocationProtect, Protect
             assert!(HeapDestroy(&mut ctx, heap));
+        },
+    );
+}
+
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+
+/// heap.c 437-505 (fixed size heaps): HeapCreate with a maximum makes a heap that doesn't
+/// grow. In a 0x20000 one, 0x20000 - 0x800 bytes fit and 0x20000 - 0x400 don't (Wine's
+/// sizeof(struct heap), 0x488, comes first); an 8 * 0x20000 one refuses a 4 * 0x20000 block
+/// although it would fit (a large block needs a region of its own, which a fixed heap can't
+/// get), before and after an 0x20000 block; NULL with ERROR_NOT_ENOUGH_MEMORY. Before, the heap
+/// grew past its maximum and all three succeeded (453, 477, 488).
+#[test]
+fn fixed_heap_refuses_what_its_size_or_a_large_block_needs() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::fixed_heap_refuses_what_its_size_or_a_large_block_needs"
+        ),
+        || {
+            let mut ctx = heap_context();
+            let alloc_size = 0x8000 * 4;
+            let heap = HeapCreate(&mut ctx, 0, alloc_size, alloc_size);
+            assert!(heap != 0 && heap & 0xffff == 0);
+            let fits = alloc_size - (0x400 + 0x100 * 4);
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), fits);
+            assert_ne!(p, 0, "heap.c 443");
+            assert_eq!(HeapSize(&mut ctx, heap, 0, Ptr::new(p)), fits);
+            assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+            set_last_error(0xdead_beef);
+            let too_big = alloc_size - (0x200 + 0x80 * 4);
+            assert_eq!(
+                HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), too_big),
+                0,
+                "heap.c 453"
+            );
+            assert_eq!(last_error(), ERROR_NOT_ENOUGH_MEMORY, "heap.c 454");
+            assert!(HeapDestroy(&mut ctx, heap));
+
+            let heap = HeapCreate(&mut ctx, 0, 8 * alloc_size, 8 * alloc_size);
+            assert!(heap != 0 && heap & 0xffff == 0);
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0);
+            assert_ne!(p, 0);
+            assert_eq!(HeapSize(&mut ctx, heap, 0, Ptr::new(p)), 0);
+            assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+            set_last_error(0xdead_beef);
+            let large = 4 * alloc_size;
+            assert_eq!(
+                HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), large),
+                0,
+                "heap.c 477"
+            );
+            assert_eq!(last_error(), ERROR_NOT_ENOUGH_MEMORY, "heap.c 478");
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), alloc_size);
+            assert_ne!(p, 0);
+            assert_eq!(HeapSize(&mut ctx, heap, 0, Ptr::new(p)), alloc_size);
+            set_last_error(0xdead_beef);
+            assert_eq!(
+                HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), large),
+                0,
+                "heap.c 488"
+            );
+            assert_eq!(last_error(), ERROR_NOT_ENOUGH_MEMORY, "heap.c 489");
+            assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+            // A block that fits still comes from it after the refusals (heap.c 492-500).
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::ZERO_MEMORY, alloc_size);
+            assert_ne!(p, 0);
+            assert!(HeapDestroy(&mut ctx, heap));
+
+            // Without a maximum the heap grows: the same large block succeeds.
+            let heap = HeapCreate(&mut ctx, 0, 8 * alloc_size, 0);
+            assert_ne!(HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), large), 0);
+            assert!(HeapDestroy(&mut ctx, heap));
+        },
+    );
+}
+
+/// heap.c 3742-3778 (test_heap_size): a growable HeapCreate heap grows by subheaps that are
+/// allocations of their own: the first 0x100000 bytes, each next one twice the last up to
+/// 0xfd0000, as VirtualQuery sees the allocation holding each new 0x60000 block. Before, the
+/// heap grew by 4 MB segments VirtualQuery didn't know (3770: "got 0x1000").
+#[test]
+fn growable_heap_grows_by_wine_subheap_sizes() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::growable_heap_grows_by_wine_subheap_sizes"
+        ),
+        || {
+            let mut ctx = heap_context();
+            let heap = HeapCreate(&mut ctx, 1, 0, 0);
+            assert_ne!(heap, 0);
+            let (mut current_base, _, _) = valloc_info(&mut ctx, heap);
+            let (mut current_size, mut initial, mut max_reached) = (0, true, false);
+            for i in 0..100 {
+                let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x60000);
+                assert_ne!(p, 0, "i {i}");
+                let (base, size, _) = valloc_info(&mut ctx, p);
+                if base != current_base {
+                    current_base = base;
+                    current_size = if initial {
+                        0x10_0000
+                    } else {
+                        (current_size * 2).min(0xfd_0000)
+                    };
+                    initial = false;
+                    max_reached |= current_size == 0xfd_0000;
+                }
+                assert_eq!(size, current_size, "i {i}, p {p:#x}");
+            }
+            assert!(max_reached, "the maximum subheap size was reached");
+            // HeapDestroy: the subheaps go with the heap.
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x60000);
+            assert!(HeapDestroy(&mut ctx, heap));
+            assert_eq!(VirtualQuery(&mut ctx, p, INFO, 28), 28);
+            assert_ne!(ctx.memory.read::<u32>(INFO + 4), current_base);
+        },
+    );
+}
+
+/// heap.c 3818-3862 (test_HeapSummary): cb must be sizeof(HEAP_SUMMARY) (else FALSE,
+/// ERROR_INVALID_PARAMETER); cbAllocated is the live blocks' bytes (a freed one not counted, a
+/// 0x60000 one in a subheap counted), cbCommitted >= cbAllocated, cbReserved >= cbCommitted.
+/// HeapSummary was missing (3844-3851).
+#[test]
+fn heap_summary_counts_live_blocks() {
+    in_own_process(
+        concat!(module_path!(), "::heap_summary_counts_live_blocks"),
+        || {
+            let mut ctx = heap_context();
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            assert_ne!(heap, 0);
+            for size in [0x100, 0x200] {
+                assert_ne!(HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), size), 0);
+            }
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x300);
+            assert_ne!(HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x60000), 0);
+            assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+            const SUMMARY: u32 = 0x1_0200;
+            for i in 0..5 {
+                ctx.memory.write::<u32>(SUMMARY + 4 * i, 0);
+            }
+            set_last_error(0xdead_beef);
+            assert!(!HeapSummary(&mut ctx, heap, 0, SUMMARY));
+            assert_eq!(last_error(), 87);
+            ctx.memory.write::<u32>(SUMMARY, 20);
+            assert!(HeapSummary(&mut ctx, heap, 0, SUMMARY));
+            let f = |i: u32| ctx.memory.read::<u32>(SUMMARY + 4 * i);
+            assert_eq!(f(1), 0x100 + 0x200 + 0x60000, "cbAllocated");
+            assert!(
+                f(2) >= f(1) && f(3) >= f(2),
+                "committed {:#x} reserved {:#x}",
+                f(2),
+                f(3)
+            );
+            // Not a heap: FALSE.
+            ctx.memory.write::<u32>(SUMMARY, 20);
+            assert!(!HeapSummary(&mut ctx, 0x1234_0000, 0, SUMMARY));
         },
     );
 }
