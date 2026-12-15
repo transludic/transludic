@@ -413,6 +413,7 @@ pub fn fragment(k: &PsKey) -> String {
         crate::d3d9::glsl::FragCommon {
             alpha_func: k.alpha_func,
             fog: 0,
+            ..Default::default()
         },
         "c",
     );

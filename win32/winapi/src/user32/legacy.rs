@@ -213,9 +213,9 @@ pub fn InternalGetWindowIcon(_ctx: &mut Context, hwnd: HWND, iconType: u32) -> u
 }
 
 /// Wine: dlls/win32u/hook.c NtUserSetWindowsHookEx and server/hook.c set_hook: the checks a
-/// hook must pass. Then the hook joins its chain (hooks.rs). Only WH_CBT hooks are called so
-/// far; others are accepted and never called (id Tech 4's win_notaskkeys low-level keyboard
-/// hook): faked.
+/// hook must pass. Then the hook joins its chain (hooks.rs). Only WH_CBT hooks, and WH_MOUSE_LL
+/// hooks for injected mouse input, are called so far; others are accepted and never called (id
+/// Tech 4's win_notaskkeys low-level keyboard hook): faked.
 fn set_windows_hook(
     id: i32,
     proc_: u32,
@@ -276,11 +276,18 @@ fn set_windows_hook(
             "user32",
             "SetWindowsHookEx(WH_CBT): only HCBT_CREATEWND, HCBT_DESTROYWND, HCBT_SYSCOMMAND and HCBT_ACTIVATE are delivered (no HCBT_SETFOCUS, MINMAX, MOVESIZE, CLICKSKIPPED, KEYSKIPPED, QS)"
         );
+    } else if id == WH_MOUSE_LL {
+        log::info!("{func}({id}): accepted");
+        // (input.rs inject_mouse calls it for mouse_event and SendInput mouse input.)
+        crate::faked::faked!(
+            "user32",
+            "SetWindowsHookEx(WH_MOUSE_LL): called for injected mouse input only, not for the host's mouse"
+        );
     } else {
         log::info!("{func}({id}): accepted, not called");
         crate::faked::faked!(
             "user32",
-            "SetWindowsHookEx: a hook other than WH_CBT is accepted and never called"
+            "SetWindowsHookEx: a hook other than WH_CBT or WH_MOUSE_LL is accepted and never called"
         );
     }
     match super::hooks::install(id, proc_, tid, cur, unicode) {
