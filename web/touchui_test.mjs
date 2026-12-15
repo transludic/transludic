@@ -213,6 +213,13 @@ await test("the Oddworld: Abe's Oddysee demo: the arrows on the stick, Shift at 
   assert(hosted.touchLayoutFor("abe_prog") === undefined, "not in a hosted build");
 });
 
+await test("the Oddworld: Abe's Exoddus demo: Abe's layout (the same engine and default keys), dev page only", async () => {
+  const l = touchLayoutFor("exo_prog");
+  assert(l, "a layout on the dev page");
+  assert(JSON.stringify(l) === JSON.stringify(touchLayoutFor("abe_prog")), "the same layout as abe_prog");
+  assert(hosted.touchLayoutFor("exo_prog") === undefined, "not in a hosted build");
+});
+
 await test("the translated DOS demos: a layout each on the dev page, none hosted; their games' keys", async () => {
   const progs = ["sam_prog", "ihnm_prog", "foa_prog", "gk1_prog", "xcm_prog", "sw_prog", "ewj_prog", "ssk_prog"];
   for (const p of progs) {
