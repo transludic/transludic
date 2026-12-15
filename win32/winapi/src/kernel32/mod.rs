@@ -1,6 +1,7 @@
 mod apc;
 mod change;
 mod child;
+mod codepage_wine;
 mod comm;
 mod console;
 mod console_wine;
@@ -126,6 +127,8 @@ mod tests_cmdline_peb;
 mod tests_cname;
 #[cfg(test)]
 mod tests_cow;
+#[cfg(test)]
+mod tests_cpconv;
 #[cfg(test)]
 mod tests_cpsymbol;
 #[cfg(test)]
