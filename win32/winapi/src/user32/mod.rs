@@ -108,6 +108,8 @@ mod tests_create_size;
 #[cfg(test)]
 mod tests_create_styles;
 #[cfg(test)]
+mod tests_cursor_info;
+#[cfg(test)]
 mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;

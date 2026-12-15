@@ -1880,9 +1880,14 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
         .is_some()
 }
 
-/// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the current
-/// cursor (GetCursor's), CURSOR_SHOWING while the ShowCursor count is >= 0, and the cursor's
-/// screen position (GetCursorPos). Like Wine, cbSize isn't checked.
+/// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the global
+/// cursor: the foreground thread input's (get_shared_input(0): its cursor, CURSOR_SHOWING while
+/// its ShowCursor count is >= 0), and with no foreground input hCursor 0 and CURSOR_SHOWING;
+/// then the cursor's screen position (GetCursorPos). Like Wine, cbSize isn't checked. The cursor
+/// and the count are the process's here (one thread input for all threads), so the foreground
+/// input is the process's whenever one of its windows is the foreground one: a SetCursor without
+/// a foreground window doesn't change the global cursor (Wine dlls/user32/tests/cursoricon.c
+/// test_SetCursor: "global cursor doesn't change since we don't have a window").
 #[win32_derive::dllexport]
 pub fn GetCursorInfo(ctx: &mut Context, pci: u32) -> bool {
     const CURSOR_SHOWING: u32 = 1;
@@ -1890,9 +1895,12 @@ pub fn GetCursorInfo(ctx: &mut Context, pci: u32) -> bool {
         return false;
     }
     // As Wine: hCursor and flags first, then the position (GetCursorPos).
-    let showing = state().input.borrow().mouse.show_count >= 0;
-    let cursor = GetCursor(ctx);
-    let flags = if showing { CURSOR_SHOWING } else { 0 };
+    let (cursor, flags) = if super::activate::foreground_window() != 0 {
+        let showing = state().input.borrow().mouse.show_count >= 0;
+        (GetCursor(ctx), if showing { CURSOR_SHOWING } else { 0 })
+    } else {
+        (0, CURSOR_SHOWING)
+    };
     let fields = Ptr::<u32>::new(pci.wrapping_add(4))
         .write(&mut ctx.memory, flags)
         .is_some()
