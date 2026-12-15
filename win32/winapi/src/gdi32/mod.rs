@@ -97,6 +97,8 @@ pub use metafile::*;
 mod emf_play;
 mod metafile_disk;
 #[cfg(test)]
+mod tests_deferred_delete;
+#[cfg(test)]
 mod tests_metafile_disk;
 pub use emf_play::*;
 mod palette;

@@ -332,20 +332,22 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         return true;
     }
     super::metafile::forget_object(&mut state, ho);
-    let selected = state
-        .dcs
-        .iter()
-        .any(|(_, dc)| dc.bitmap.0 == ho || dc.pen.0 == ho || dc.font == ho)
-        || SELECTED_PALETTES
+    // Wine: win32u gdiobj.c NtGdiDeleteObjectApp: an object selected into a DC (selcount) is
+    // marked deleted and answers TRUE; it stays valid, and usable, until no DC has it selected
+    // (GDI_dec_ref_count then deletes it: reap_deferred_deletes).
+    if is_selected(&state, ho) {
+        if matches!(state.objects.get(ho), Some(Object::Palette(_))) {
+            crate::faked::faked!(
+                "gdi32",
+                "DeleteObject of a selected palette: kept until deselected (Wine deletes it at once)"
+            );
+        }
+        let mut pending = PENDING_DELETE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|&(_, p)| p == ho);
-    if selected {
-        crate::faked::faked!(
-            "gdi32",
-            "DeleteObject of an object selected into a DC: kept, not deleted on deselection"
-        );
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending.contains(&ho) {
+            pending.push(ho);
+        }
         return true;
     }
     // A DIB over memory it doesn't own (a DirectDraw surface's DC: Wine's
@@ -434,8 +436,51 @@ fn stock_object(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOB
     gdi32::lock().objects.add(object)
 }
 
+/// Objects DeleteObject deferred because a DC had them selected.
+static PENDING_DELETE: std::sync::Mutex<Vec<HGDIOBJ>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a DC has `h` selected (its bitmap, pen, brush, font or palette).
+fn is_selected(state: &gdi32::State, h: HGDIOBJ) -> bool {
+    state
+        .dcs
+        .iter()
+        .any(|(_, dc)| dc.bitmap.0 == h || dc.pen.0 == h || dc.font == h || dc.brush == h)
+        || SELECTED_PALETTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|&(_, p)| p == h)
+}
+
+/// Wine: win32u gdiobj.c GDI_dec_ref_count: a deferred DeleteObject runs once no DC has the
+/// object selected any more (after a selection replaces it or its DC goes).
+pub(crate) fn reap_deferred_deletes(ctx: &mut Context) {
+    let due: Vec<HGDIOBJ> = {
+        let state = gdi32::lock();
+        let mut pending = PENDING_DELETE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.is_empty() {
+            return;
+        }
+        let (due, kept): (Vec<HGDIOBJ>, Vec<HGDIOBJ>) =
+            pending.iter().partition(|&&h| !is_selected(&state, h));
+        *pending = kept;
+        due
+    };
+    for h in due {
+        DeleteObject(ctx, h);
+    }
+}
+
 #[win32_derive::dllexport]
 pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
+    let prev = select_object(ctx, hdc, h);
+    reap_deferred_deletes(ctx);
+    prev
+}
+
+fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC is NULL with ERROR_INVALID_HANDLE
     // (gdi32/dc.c get_dc_attr); an unknown object selects nothing (NULL).
     // A new DC's brush, handed back by its first brush selection (before the lock: GetStockObject
@@ -615,7 +660,7 @@ pub fn SetPaletteEntries(
 /// `hdc` isn't a DC. Wine: dlls/win32u/palette.c NtUserSelectPalette (issue 1003: an unknown
 /// DC took an entry; the entries outlived their DCs).
 #[win32_derive::dllexport]
-pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
+pub fn SelectPalette(ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
     // A metafile DC records it; a WMF DC answers TRUE (metafile.rs).
     if let Some(r) = super::metafile::record_select_palette(hdc, hpal) {
         return HGDIOBJ::from_raw(r);
@@ -642,6 +687,8 @@ pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: b
     if hpal != default {
         selected.push((hdc, hpal));
     }
+    drop(selected);
+    reap_deferred_deletes(ctx);
     prev
 }
 
