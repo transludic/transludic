@@ -141,6 +141,8 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_event_handoff;
+#[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;

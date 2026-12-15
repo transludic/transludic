@@ -112,6 +112,14 @@ pub fn unstarted(id: u32) -> bool {
 static ENDED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Whether thread `id` has ended (without kernel32's lock: callers may hold it).
+pub(super) fn has_ended(id: u32) -> bool {
+    ENDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&id)
+}
+
 /// Whether `id` names a thread of the process that hasn't ended: the first thread, or one
 /// create_thread made (an unstarted one included) that hasn't exited. (user32's
 /// PostThreadMessage: issue 1028.)

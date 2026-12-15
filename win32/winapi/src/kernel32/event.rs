@@ -70,6 +70,32 @@ pub struct Event {
     manual_reset: bool,
     signaled: bool,
     refs: u32,
+    /// Threads blocked in a wait for any of some objects, this one among them, in the order
+    /// they blocked: SetEvent of an auto-reset event hands its signal to the first of them.
+    waiters: Vec<u32>,
+    /// Threads an auto-reset event's signal was handed to, which their wait claims: the event
+    /// itself stays unsignaled, so a second SetEvent before they run sets it again.
+    granted: Vec<u32>,
+}
+
+impl Event {
+    /// SetEvent: an auto-reset event with a blocked waiter releases it and stays unsignaled (as
+    /// Wine's server: set_event wakes the waiters, and satisfying the first one's wait resets
+    /// the event); otherwise it is signalled.
+    // Wine: server/event.c set_event / event_satisfied, server/thread.c wake_up
+    fn set(&mut self) {
+        if !self.manual_reset && !self.signaled {
+            while !self.waiters.is_empty() {
+                let tid = self.waiters.remove(0);
+                // (A thread that ended mid-wait never claims it.)
+                if !super::thread::has_ended(tid) {
+                    self.granted.push(tid);
+                    return;
+                }
+            }
+        }
+        self.signaled = true;
+    }
 }
 
 pub struct Mutex {
@@ -182,6 +208,13 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
         // A child process (or its thread): signalled once it has exited.
         Object::Process(p) => p.exit_code().is_some(),
         Object::Event(e) => {
+            // The signal a SetEvent handed this thread (Event::set).
+            if let Some(i) = e.granted.iter().position(|&t| t == tid) {
+                if claim {
+                    e.granted.remove(i);
+                }
+                return Some(true);
+            }
             let s = e.signaled;
             if s && claim && !e.manual_reset {
                 e.signaled = false;
@@ -301,6 +334,50 @@ impl Drop for WaitRefs {
     }
 }
 
+/// A blocked wait's registration with the events it waits for (Event::waiters). Dropped when
+/// the wait ends: a signal handed to it that it didn't claim (it returned for another object,
+/// or timed out) goes back to its event, to the next waiter or set.
+struct EventWaiter<'a> {
+    tid: u32,
+    handles: &'a [HANDLE],
+}
+
+impl EventWaiter<'_> {
+    fn register(&self, k: &mut super::State) {
+        for &h in self.handles {
+            if let Some(Object::Event(e)) = k.objects.get_mut(h)
+                && !e.waiters.contains(&self.tid)
+            {
+                e.waiters.push(self.tid);
+            }
+        }
+    }
+}
+
+impl Drop for EventWaiter<'_> {
+    fn drop(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        let mut k = lock();
+        let mut handed_back = false;
+        for &h in self.handles {
+            if let Some(Object::Event(e)) = k.objects.get_mut(h) {
+                e.waiters.retain(|&t| t != self.tid);
+                if let Some(i) = e.granted.iter().position(|&t| t == self.tid) {
+                    e.granted.remove(i);
+                    e.set();
+                    handed_back = true;
+                }
+            }
+        }
+        drop(k);
+        if handed_back {
+            crate::gil::signal();
+        }
+    }
+}
+
 fn wait_handles_held(
     ctx: &mut Context,
     handles: &[HANDLE],
@@ -313,6 +390,12 @@ fn wait_handles_held(
     let tid = ctx.thread_id;
     let mut first = true;
     let timers = !crate::kernel32::in_critical_section();
+    // A wait for any of them that blocks registers with its events (Event::set hands an
+    // auto-reset one's signal to it); the registration ends with the wait.
+    let registered = EventWaiter {
+        tid,
+        handles: if all || ms == 0 { &[] } else { handles },
+    };
     let r = crate::gil::wait_until(
         deadline(ms),
         || {
@@ -362,6 +445,7 @@ fn wait_handles_held(
                     Some(false) => {}
                 }
             }
+            registered.register(&mut k);
             None
         },
         || {
@@ -392,6 +476,7 @@ fn wait_handles_held(
         },
     );
     // The wait is over: give back its references before any APC runs (one may never return).
+    drop(registered);
     drop(held);
     if !handles.is_empty() {
         crate::idle::note_wait(tid, r.is_none());
@@ -844,6 +929,8 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
         manual_reset,
         signaled,
         refs: 1,
+        waiters: Vec::new(),
+        granted: Vec::new(),
     })
 }
 
@@ -893,14 +980,14 @@ fn set_event(h: HANDLE, f: impl FnOnce(&mut Event)) -> bool {
 /// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
 /// event.
 pub(crate) fn signal_event(h: HANDLE) -> bool {
-    let ok = set_event(h, |e| e.signaled = true);
+    let ok = set_event(h, Event::set);
     crate::gil::signal();
     ok
 }
 
 #[win32_derive::dllexport]
 pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let ok = set_event(hEvent, |e| e.signaled = true);
+    let ok = set_event(hEvent, Event::set);
     crate::gil::signal();
     ok
 }
@@ -915,7 +1002,7 @@ pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 /// a turn, then reset.
 #[win32_derive::dllexport]
 pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let ok = set_event(hEvent, |e| e.signaled = true);
+    let ok = set_event(hEvent, Event::set);
     crate::gil::signal();
     crate::gil::yield_now();
     set_event(hEvent, |e| e.signaled = false);
