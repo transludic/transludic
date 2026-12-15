@@ -31,6 +31,7 @@ impl State {
         let mut hwnd = 0;
         if let Some(dc) = self.dcs.remove(hdc) {
             super::forget_dc_palette(hdc);
+            super::metafile::forget_meta_dc(hdc);
             super::forget_dc_levels(hdc);
             hwnd = dc.hwnd;
             if !dc.own_bitmap.is_null() {
@@ -111,6 +112,8 @@ pub struct DC {
     /// them. Wine: dlls/win32u/dc.c alloc_dc_ptr (reset_bounds, disabled).
     pub(crate) bounds: crate::RECT,
     pub(crate) bounds_enabled: bool,
+    /// A metafile DC's recorder (CreateMetaFile, CreateEnhMetaFile: metafile.rs); None for others.
+    pub(crate) meta: Option<Box<super::metafile::Recorder>>,
 }
 
 impl DC {
@@ -140,6 +143,7 @@ impl DC {
             brush: HGDIOBJ::null(),
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
+            meta: None,
         }
     }
 
@@ -178,10 +182,15 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 
 /// Wine: dlls/gdi32/dc.c DeleteDC (get_dc_attr: an unknown DC is FALSE with
 /// ERROR_INVALID_HANDLE) and dlls/win32u/dc.c DC_DeleteObject. A window's DC (GetDC) goes too:
-/// win32u/dce.c delete_dce frees a cached DCE (only a CS_OWNDC/CS_CLASSDC one is refused, and
-/// ours are all cached).
+/// win32u/dce.c delete_dce frees a cached DCE; a CS_OWNDC/CS_CLASSDC one stays and DeleteDC is
+/// TRUE, a released cache DC is FALSE (DC_DeleteObject).
 #[win32_derive::dllexport]
 pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+    // A window's own or class DC isn't deleted (TRUE), a released cache DC is no DC (FALSE),
+    // a cache one in use leaves user32's list (Wine: dlls/win32u/dc.c DC_DeleteObject).
+    if let Some(ret) = crate::user32::dce::delete_dce(hdc) {
+        return ret;
+    }
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.remove(hdc) else {
         drop(gdi);
@@ -526,6 +535,15 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         return false;
     };
     let bitmap = dc.bitmap().clone();
+    if bitmap.pixels == 0 {
+        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        dc.pos = POINT { x, y };
+        return true;
+    }
     if !bitmap.is_simple() {
         // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
         crate::faked::faked!(
@@ -627,14 +645,33 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 /// nothing, logged only as a warning.
 #[win32_derive::dllexport]
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
+    // Wine: dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel answers the colour the pixel gets
+    // (get_pixel_color, then pixel_to_colorref): GetNearestColor's (gdi32 tests bitmap.c 600,
+    // 721: DIBINDEX past a 1-bit DIB's table is entry 0's colour).
+    let near = super::GetNearestColor(ctx, hdc, color);
     let state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
-    let (bitmap, rop2) = (dc.bitmap().clone(), dc.rop2);
+    let (bitmap, rop2, display) = (dc.bitmap().clone(), dc.rop2, dc.display);
     drop(state);
-    let [r, g, b] = color.to_rgb();
-    let set = COLORREF::from_rgb(r, g, b);
+    // A display DC (GetDC(NULL), GetDC before the host window) sits on a 1x1 mono placeholder
+    // here, but stands for the 32-bit screen: its answer is the colour as a 32-bit DIB gives it
+    // (PALETTEINDEX through the DC's palette, DIBINDEX pixel 0, black), not the placeholder's
+    // nearest.
+    let near = if display {
+        if color.0 >> 16 == 0x10ff {
+            0
+        } else if color.0 & (1 << 24) != 0 {
+            gdi32::dc_palette_rgb(hdc, color.0 as u16)
+        } else {
+            color.0 & 0x00ff_ffff
+        }
+    } else {
+        near
+    };
+    let set = COLORREF(near);
+    let [r, g, b] = set.to_rgb();
     if !bitmap.is_simple() {
         crate::faked::faked!(
             "gdi32",

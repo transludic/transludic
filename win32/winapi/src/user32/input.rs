@@ -1247,10 +1247,19 @@ pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
 /// Input the program synthesized (SendInput, keybd_event, mouse_event), in the order sent:
 /// the message queue takes it as host input (poll_host), so window messages, GetKeyState,
 /// GetAsyncKeyState and DirectInput see it as they see the user's.
-static INJECTED: std::sync::Mutex<VecDeque<host::Message>> = std::sync::Mutex::new(VecDeque::new());
+static INJECTED: std::sync::Mutex<VecDeque<Injected>> = std::sync::Mutex::new(VecDeque::new());
+
+/// One piece of synthesized input.
+pub(super) enum Injected {
+    /// Input as the host's; `raw`: its WM_INPUT is made when it is queued (keys), else it
+    /// came as a Raw before it (mouse input: one per event, before the WH_MOUSE_LL hooks).
+    Host(host::Message, bool),
+    /// A mouse event's raw input (rawinput.rs), queued as its WM_INPUT.
+    Raw(super::rawinput::RawEvent),
+}
 
 /// The synthesized input not yet taken (message.rs's poll).
-pub(super) fn take_injected() -> Vec<host::Message> {
+pub(super) fn take_injected() -> Vec<Injected> {
     let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
     if q.is_empty() {
         return Vec::new();
@@ -1450,12 +1459,12 @@ pub(super) fn inject_host(msg: host::Message) {
     INJECTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back(msg);
+        .push_back(Injected::Host(msg, true));
 }
 
 /// Queue synthesized input (`inputs`, in order) and take it into the input state at once, as
 /// the queue's next poll would: on Windows it is the raw input thread's at once too.
-fn inject(inputs: Vec<host::Message>) {
+fn inject(inputs: Vec<Injected>) {
     if inputs.is_empty() {
         return;
     }
@@ -1488,20 +1497,36 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
         return 0;
     }
     let mut held = state().input.borrow().mouse.held();
+    let hooked = !super::hooks::ll_chain(ctx, WH_MOUSE_LL).is_empty();
     let mut out = Vec::new();
     let mut sent = 0;
     for i in 0..cInputs {
         let at = pInputs.wrapping_add(i.wrapping_mul(INPUT_SIZE));
         let read = |off: u32| ctx.memory.read::<u32>(at.wrapping_add(off));
         match read(0) {
-            0 => out.extend(mouse_input(
-                read(4) as i32,
-                read(8) as i32,
-                read(12),
-                read(16),
-                &mut held,
-            )),
-            1 => out.extend(key_input(read(4) as u16, (read(4) >> 16) as u16, read(8))),
+            0 => {
+                let inputs = mouse_input(
+                    read(4) as i32,
+                    read(8) as i32,
+                    read(12),
+                    read(16),
+                    &mut held,
+                );
+                let (data, time, extra) = (read(12), read(20), read(24));
+                let raw = raw_mouse(&inputs, read(16), data, extra);
+                if hooked {
+                    // (Through the hooks one INPUT at a time, in order with what came before.)
+                    inject(std::mem::take(&mut out));
+                    inject_mouse(ctx, inputs, raw, data, time, extra);
+                } else {
+                    out.extend(raw.map(Injected::Raw));
+                    out.extend(inputs.into_iter().map(|m| Injected::Host(m, false)));
+                }
+            }
+            1 => out.extend(
+                key_input(read(4) as u16, (read(4) >> 16) as u16, read(8))
+                    .map(|m| Injected::Host(m, true)),
+            ),
             2 => {
                 inject(out);
                 crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
@@ -1522,6 +1547,7 @@ pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwEx
     inject(
         key_input(bVk as u8 as u16, bScan as u8 as u16, dwFlags)
             .into_iter()
+            .map(|m| Injected::Host(m, true))
             .collect(),
     );
 }
@@ -1529,17 +1555,189 @@ pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwEx
 // Wine: dlls/user32/input.c mouse_event (one INPUT_MOUSE through SendInput).
 #[win32_derive::dllexport]
 pub fn mouse_event(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     dwFlags: u32,
     dx: u32,
     dy: u32,
     dwData: u32,
-    _dwExtraInfo: u32,
+    dwExtraInfo: u32,
 ) {
     let mut held = state().input.borrow().mouse.held();
-    inject(mouse_input(
-        dx as i32, dy as i32, dwData, dwFlags, &mut held,
-    ));
+    let inputs = mouse_input(dx as i32, dy as i32, dwData, dwFlags, &mut held);
+    let raw = raw_mouse(&inputs, dwFlags, dwData, dwExtraInfo);
+    inject_mouse(ctx, inputs, raw, dwData, 0, dwExtraInfo);
+}
+
+const WH_MOUSE_LL: i32 = 14;
+/// MSLLHOOKSTRUCT flags: the input came from SendInput or mouse_event.
+const LLMHF_INJECTED: u32 = 1;
+
+/// Injected mouse input (one INPUT_MOUSE's messages), through this thread's WH_MOUSE_LL hooks
+/// first. Wine: server/queue.c queue_mouse_message: every message of the event is at the one
+/// screen position the event moves the cursor to (else where it is), each goes to the hooks
+/// (send_hook_ll_message: an MSLLHOOKSTRUCT with mouseData = data << 16, LLMHF_INJECTED, the
+/// input's time or now, its extra info) before it is queued, and a nonzero hook result drops it.
+/// Without such a hook the input goes in at once, as before.
+fn inject_mouse(
+    ctx: &mut Context,
+    inputs: Vec<host::Message>,
+    raw: Option<super::rawinput::RawEvent>,
+    data: u32,
+    time: u32,
+    extra: u32,
+) {
+    // Wine: queue_mouse_message dispatches the raw input before the hooks see the messages:
+    // their verdict, or a SetCursorPos inside one, doesn't change it.
+    inject(raw.map(Injected::Raw).into_iter().collect());
+    let chain = super::hooks::ll_chain(ctx, WH_MOUSE_LL);
+    if chain.is_empty() || inputs.is_empty() {
+        inject(
+            inputs
+                .into_iter()
+                .map(|m| Injected::Host(m, false))
+                .collect(),
+        );
+        return;
+    }
+    // (Canvas coordinates, as the input state keeps them; the hook gets screen ones.)
+    let (cx, cy) = {
+        let mouse = &state().input.borrow().mouse;
+        (mouse.x, mouse.y)
+    };
+    let (x, y) = inputs
+        .iter()
+        .find_map(|m| match m {
+            host::Message::MouseMove(m) => Some((m.x as i32, m.y as i32)),
+            host::Message::MouseMotion(dx, dy) => {
+                Some((cx.wrapping_add(*dx), cy.wrapping_add(*dy)))
+            }
+            _ => None,
+        })
+        .unwrap_or((cx, cy));
+    let time = if time != 0 {
+        time
+    } else {
+        super::message::message_stamp().0
+    };
+    // Buttons a hook dropped the press or release of: the messages after it don't carry the
+    // change (the button's state stays as it was).
+    let mut dropped: Vec<(host::MouseButton, bool)> = Vec::new();
+    for mut msg in inputs {
+        use host::MouseButton as B;
+        if let host::Message::MouseDown(m)
+        | host::Message::MouseUp(m)
+        | host::Message::MouseMove(m) = &mut msg
+        {
+            for &(b, down) in &dropped {
+                m.buttons.set(b, !down);
+            }
+        }
+        let button = |m: &host::MouseMessage, l: u32, r: u32, mid: u32| {
+            if m.button == B::Left {
+                Some(l)
+            } else if m.button == B::Right {
+                Some(r)
+            } else if m.button == B::Middle {
+                Some(mid)
+            } else {
+                None
+            }
+        };
+        let wm = match &msg {
+            host::Message::MouseMove(_) | host::Message::MouseMotion(..) => Some(0x200), // WM_MOUSEMOVE
+            host::Message::MouseDown(m) => button(m, 0x201, 0x204, 0x207),
+            host::Message::MouseUp(m) => button(m, 0x202, 0x205, 0x208),
+            host::Message::MouseWheel(_) => Some(0x20a), // WM_MOUSEWHEEL
+            _ => None,
+        };
+        // (A move to where the cursor already is: Wine queues no WM_MOUSEMOVE, so no hook call.)
+        let still = matches!(&msg, host::Message::MouseMove(_)) && (x, y) == (cx, cy);
+        let Some(wm) = wm.filter(|_| !still) else {
+            inject(vec![Injected::Host(msg, false)]);
+            continue;
+        };
+        let (ox, oy) = super::window::canvas_origin();
+        let info = [
+            x.wrapping_add(ox) as u32,
+            y.wrapping_add(oy) as u32,
+            data << 16,
+            LLMHF_INJECTED,
+            time,
+            extra,
+        ];
+        // The MSLLHOOKSTRUCT below the stack, as cbt_create's CREATESTRUCT (wnd.rs).
+        let saved_esp = ctx.cpu.regs.esp;
+        let at = saved_esp.wrapping_sub(0x40) & !0xf;
+        for (i, v) in info.iter().enumerate() {
+            ctx.memory
+                .write::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)), *v);
+        }
+        ctx.cpu.regs.esp = at;
+        let r = super::hooks::call_ll_hooks(ctx, chain.clone(), wm, at);
+        ctx.cpu.regs.esp = saved_esp;
+        if r != 0 {
+            log::info!("WH_MOUSE_LL hook dropped mouse message {wm:#x}");
+            match &msg {
+                host::Message::MouseDown(m) => dropped.push((m.button, true)),
+                host::Message::MouseUp(m) => dropped.push((m.button, false)),
+                _ => {}
+            }
+            continue;
+        }
+        // A hook that moved the cursor (SetCursorPos) doesn't change where the move ends.
+        let msg = match msg {
+            host::Message::MouseMotion(..) => {
+                let mouse = &state().input.borrow().mouse;
+                host::Message::MouseMotion(x.wrapping_sub(mouse.x), y.wrapping_sub(mouse.y))
+            }
+            msg => msg,
+        };
+        inject(vec![Injected::Host(msg, false)]);
+    }
+}
+
+/// One MOUSEINPUT's raw input (`inputs`: its messages, mouse_input). Wine: server/queue.c
+/// queue_mouse_message and rawmouse_init: relative motion (MOUSE_MOVE_RELATIVE) the cursor's
+/// distance to where the input moves it, the buttons' and the wheel's RI_MOUSE_* flags, the
+/// input's extra info; none when it moves nothing and has no button or wheel.
+fn raw_mouse(
+    inputs: &[host::Message],
+    flags: u32,
+    data: u32,
+    extra: u32,
+) -> Option<super::rawinput::RawEvent> {
+    let (cx, cy) = {
+        let mouse = &state().input.borrow().mouse;
+        (mouse.x, mouse.y)
+    };
+    let (x, y) = inputs
+        .iter()
+        .find_map(|m| match m {
+            host::Message::MouseMove(m) => {
+                Some(((m.x as i32).wrapping_sub(cx), (m.y as i32).wrapping_sub(cy)))
+            }
+            host::Message::MouseMotion(dx, dy) => Some((*dx, *dy)),
+            _ => None,
+        })
+        .unwrap_or((0, 0));
+    // MOUSEEVENTF_LEFTDOWN.. MIDDLEUP (bits 1..6) -> RI_MOUSE_LEFT_BUTTON_DOWN.. (bits 0..5).
+    let mut buttons = ((flags >> 1) & 0x3f) as u16;
+    let mut button_data = 0;
+    if flags & MOUSEEVENTF_WHEEL != 0 {
+        buttons |= super::rawinput::RI_MOUSE_WHEEL;
+        button_data = data as u16;
+    }
+    if (x, y, buttons) == (0, 0, 0) {
+        return None;
+    }
+    Some(super::rawinput::RawEvent::Mouse {
+        flags: 0,
+        buttons,
+        data: button_data,
+        x,
+        y,
+        extra,
+    })
 }
 
 #[cfg(test)]
