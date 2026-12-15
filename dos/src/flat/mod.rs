@@ -194,34 +194,46 @@ impl State {
     }
 }
 
+/// The heap's end the guest allows (HEAP_MAX, under the guest's top MB).
 fn heap_end() -> u32 {
-    let end = HEAP_MAX.min(runtime::guest_size() as u32 - 0x10_0000);
-    ram_end(host::env_var("THESEUS_DOS_RAM_MB").as_deref(), end)
+    HEAP_MAX.min(runtime::guest_size() as u32 - 0x10_0000)
 }
 
 /// The memory of the machine a DOS program runs on, in MB, unless THESEUS_DOS_RAM_MB says
 /// otherwise: an era-typical 16 MB (the Earthworm Jim demo's README: "8MB RAM (16 Mb RAM is
-/// preferred)"). A real DPMI host's pool ends where the machine's memory does; a program that
+/// preferred)"). A real DPMI host's pool is what the machine's memory leaves; a program that
 /// sizes itself from 0500h's free memory can break with more than its era had (issue 1860).
 pub(crate) const DEFAULT_RAM_MB: u32 = 16;
 
-/// Where the extended-memory heap (DPMI 0501h, and what 0500h reports free) ends: at the
-/// machine's memory, `var` MB (THESEUS_DOS_RAM_MB; unset or unparsable: DEFAULT_RAM_MB), never
-/// past `end` (the guest's limit) nor below the heap's start. Why a cap: the Earthworm Jim demo
-/// keeps 512 KB of 0500h's largest block for later and asks for the rest as 64 KB blocks that
-/// cost 68 KB each (0x11000), so with more than about 8.5 MB free (a 64 MB guest's 48 MB pool)
-/// the reserve is gone and a later 32 KB allocation fails ("ABNORMAL TERMINATION", issue 1860).
+/// The machine's memory in MB: `var` (THESEUS_DOS_RAM_MB) when it parses, else DEFAULT_RAM_MB.
 /// A value other than the default is logged once.
-pub(crate) fn ram_end(var: Option<&str>, end: u32) -> u32 {
+pub(crate) fn ram_mb(var: Option<&str>) -> u32 {
     let parsed = var.and_then(|v| v.trim().parse::<u32>().ok());
-    let mb = parsed.unwrap_or(DEFAULT_RAM_MB);
-    let ram = mb.saturating_mul(0x10_0000).max(HEAP_START).min(end);
-    if parsed.is_some_and(|m| m != DEFAULT_RAM_MB) {
+    if let Some(mb) = parsed.filter(|&m| m != DEFAULT_RAM_MB) {
         info_once(format!(
-            "dos: THESEUS_DOS_RAM_MB={mb}: the machine's memory (the DPMI heap's end) is {ram:#x}"
+            "dos: THESEUS_DOS_RAM_MB={mb}: the machine has {mb} MB"
         ));
     }
-    ram
+    parsed.unwrap_or(DEFAULT_RAM_MB)
+}
+
+/// The machine's memory (THESEUS_DOS_RAM_MB, or the default).
+pub(crate) fn machine_ram_mb() -> u32 {
+    ram_mb(host::env_var("THESEUS_DOS_RAM_MB").as_deref())
+}
+
+/// The end of the extended-memory heap (DPMI 0501h, what 0500h reports free) starting at
+/// `start` for a program whose image ends at `image_top` on an `mb` MB machine: its extended
+/// memory, (mb - 1) MB (what CMOS reports: hw.rs), less what the image above the first MB
+/// takes, as DOS/4GW loads the image into extended memory and pools the rest; never past
+/// `guest_end` nor before `start`. Why a cap at all: the Earthworm Jim demo keeps 512 KB of
+/// 0500h's largest block for later and asks for the rest as 64 KB blocks that cost 68 KB each
+/// (0x11000), so with more than about 8.5 MB free (a 64 MB guest's 48 MB pool) the reserve is
+/// gone and a later 32 KB allocation fails ("ABNORMAL TERMINATION", issue 1860).
+pub(crate) fn pool_end(start: u32, image_top: u32, mb: u32, guest_end: u32) -> u32 {
+    let extended = mb.saturating_sub(1).saturating_mul(0x10_0000);
+    let pool = extended.saturating_sub(image_top.saturating_sub(0x10_0000));
+    start.saturating_add(pool).min(guest_end).max(start)
 }
 
 /// The extended-memory heap's range for a program whose objects end at `image_top`: from
@@ -559,7 +571,8 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         .unwrap_or(0);
     memory.write::<u32>(PSP + 0x5c, top);
     // The heap starts above the image (objects and BSS), which may reach past HEAP_START.
-    let (heap_start, heap_end) = heap_range(top, heap_end());
+    let (heap_start, guest_end) = heap_range(top, heap_end());
+    let heap_end = pool_end(heap_start, top, machine_ram_mb(), guest_end);
     {
         let mut st = state();
         st.heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
@@ -1051,18 +1064,28 @@ mod tests {
         assert_eq!(a.alloc(1), None);
     }
 
-    /// The heap ends at the machine's memory, 16 MB unless THESEUS_DOS_RAM_MB says otherwise
-    /// (issue 1860), never past the guest's limit nor below the heap's start.
+    /// The machine's memory: 16 MB unless THESEUS_DOS_RAM_MB parses (issue 1860).
     #[test]
-    fn ram_mb_ends_the_heap() {
-        let end = 0x380_0000;
-        assert_eq!(ram_end(None, end), DEFAULT_RAM_MB << 20);
-        assert_eq!(ram_end(Some("x"), end), DEFAULT_RAM_MB << 20);
-        assert_eq!(ram_end(Some("16"), end), 0x100_0000);
-        assert_eq!(ram_end(Some(" 32 "), end), 0x200_0000);
-        assert_eq!(ram_end(Some("64"), end), end);
-        assert_eq!(ram_end(Some("4"), end), HEAP_START);
-        assert_eq!(ram_end(Some("4294967295"), end), end);
-        assert_eq!(ram_end(None, 0xc0_0000), 0xc0_0000, "a small guest's limit");
+    fn ram_mb_default_and_override() {
+        assert_eq!(ram_mb(None), DEFAULT_RAM_MB);
+        assert_eq!(ram_mb(Some("x")), DEFAULT_RAM_MB);
+        assert_eq!(ram_mb(Some(" 32 ")), 32);
+    }
+
+    /// The pool is the machine's extended memory less the image above 1 MB (issue 1860): a
+    /// 16 MB machine and Earthworm Jim's image (to 0x484000) leave 11.5 MB from 8 MB; never
+    /// past the guest's limit nor before the start, whatever the sizes.
+    #[test]
+    fn pool_end_is_extended_memory_less_the_image() {
+        let guest = 0x380_0000;
+        assert_eq!(
+            pool_end(HEAP_START, 0x48_4000, 16, guest),
+            0x80_0000 + 0xf0_0000 - 0x38_4000
+        );
+        assert_eq!(pool_end(HEAP_START, 0x48_4000, 64, guest), guest);
+        assert_eq!(pool_end(HEAP_START, 0x48_4000, 0, guest), HEAP_START);
+        assert_eq!(pool_end(HEAP_START, 0x2000_0000, 16, guest), HEAP_START);
+        assert_eq!(pool_end(HEAP_START, 0, u32::MAX, guest), guest);
+        assert_eq!(pool_end(u32::MAX - 0x1000, 0, 16, u32::MAX), u32::MAX);
     }
 }

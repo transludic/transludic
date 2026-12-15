@@ -518,7 +518,8 @@ fn int31_0a00_0e00_0e01() {
 /// after its 0x8000 and 0x65e000 blocks it reads 0500h (RBIL INT 31/AX=0500h: 00h the largest
 /// free block in bytes, 14h the free pages, 18h the total), keeps 512 KB of the largest block
 /// and asks for the rest as 64 KB blocks that each cost 0x11000; its C heap's later 0x8000
-/// block must still fit. The machine's default memory (16 MB) leaves that reserve; a 48 MB pool
+/// block must still fit. The default 16 MB machine (its pool: 15 MB less the image) leaves that
+/// reserve; a 48 MB pool
 /// (a 64 MB guest's heap, the old default) doesn't, and the game stopped ("ABNORMAL
 /// TERMINATION"). The fields agree with the cap: free pages cover the largest block, the total
 /// fits under the machine's memory.
@@ -553,12 +554,17 @@ fn int31_0500_sized_pool_keeps_its_reserve() {
         (failed, later)
     }
     run(|| {
-        let end = crate::flat::ram_end(None, 0x380_0000);
-        assert_eq!(end, crate::flat::DEFAULT_RAM_MB << 20);
+        let start = crate::flat::HEAP_START;
+        let end = crate::flat::pool_end(start, 0x48_4000, crate::flat::ram_mb(None), 0x380_0000);
+        assert_eq!(
+            end - start,
+            0xb7_c000,
+            "15 MB of extended memory less the image's 3.5 MB"
+        );
         assert_eq!(
             replay(end),
             (0, true),
-            "16 MB: every block fits, the reserve holds"
+            "a 16 MB machine: every block fits, the reserve holds"
         );
     });
     run(|| {
