@@ -58,6 +58,7 @@ mod sysmsg_data;
 mod system;
 mod thread;
 mod time;
+mod toolhelp;
 mod verify_version_wine;
 mod vista;
 pub(crate) mod vprot;
@@ -100,6 +101,7 @@ pub use sync::*;
 pub use system::*;
 pub use thread::*;
 pub use time::*;
+pub use toolhelp::*;
 pub use vista::*;
 pub use wide::*;
 
@@ -144,6 +146,8 @@ mod tests_dup_access;
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
+#[cfg(test)]
+mod tests_handle_info;
 #[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
@@ -206,6 +210,8 @@ mod tests_tlj5;
 mod tests_tlj6;
 #[cfg(test)]
 mod tests_tlj_review;
+#[cfg(test)]
+mod tests_toolhelp;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]

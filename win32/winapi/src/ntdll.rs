@@ -30,6 +30,13 @@ pub fn NtQueueApcThread(
     STATUS_SUCCESS
 }
 
+/// Whether `handle` names an open object for NtQueryObject's handle classes (and kernel32's
+/// GetHandleInformation, built on it as Wine's): the calling thread's own handle or one in the
+/// handle table.
+pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
+    handle.to_raw() == ctx.thread_handle || crate::kernel32::lock().objects.get(handle).is_some()
+}
+
 /// NtQueryObject. ObjectHandleFlagInformation (4) as Wine's: handles here are never inheritable
 /// or protected from closing (SetHandleInformation keeps no flags), so both are FALSE. The
 /// classes that need the object's granted access, name or type (Basic 0, Name 1, Type 2,
@@ -53,9 +60,7 @@ pub fn NtQueryObject(
             if len < 2 {
                 return STATUS_INVALID_BUFFER_SIZE;
             }
-            let valid = handle.to_raw() == ctx.thread_handle
-                || crate::kernel32::lock().objects.get(handle).is_some();
-            if !valid {
+            if !handle_is_open(ctx, handle) {
                 return STATUS_INVALID_HANDLE;
             }
             ctx.memory.write::<[u8; 2]>(ptr, [0, 0]); // Inherit, ProtectFromClose
