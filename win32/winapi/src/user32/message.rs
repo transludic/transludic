@@ -1885,8 +1885,6 @@ pub fn TranslateAcceleratorW(
 
 #[win32_derive::dllexport]
 pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
-    // Who asked the program to end, after which messages (deusex-web issue 1858).
-    crate::crash::note_quit_posted(ctx, nExitCode);
     // Wine: server/queue.c post_quit_message: the quit flag is the calling thread's queue's
     // (issue 1024: StarCraft's standard.snp ends its own thread's loop with it; that quit the
     // main thread's loop, and the game).
@@ -1894,7 +1892,10 @@ pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
     // on the window's thread, and every window here is the main thread's
     // (GetWindowThreadProcessId): a WM_DESTROY handler a worker's SendMessage or DestroyWindow
     // ran quits the main thread's loop, as there.
-    if ctx.thread_id != MAIN_THREAD_ID && !in_window_procedure() {
+    let own_loop = ctx.thread_id != MAIN_THREAD_ID && !in_window_procedure();
+    // Who asked the program to end, after which messages (deusex-web issue 1858).
+    crate::crash::note_quit_posted(ctx, nExitCode, !own_loop);
+    if own_loop {
         let posted = thread_messages(); // (lock order: see THREAD_QUIT)
         let mut quit = THREAD_QUIT
             .lock()

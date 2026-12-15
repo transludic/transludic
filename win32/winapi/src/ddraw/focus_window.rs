@@ -185,5 +185,6 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
             _ => {}
         }
     }
-    crate::user32::call_wndproc(ctx, e.proc_, hwnd, msg, wparam, lparam)
+    // (Recorded for the exit report once, by the call that reached this procedure.)
+    crate::user32::call_subclassed_wndproc(ctx, e.proc_, hwnd, msg, wparam, lparam)
 }

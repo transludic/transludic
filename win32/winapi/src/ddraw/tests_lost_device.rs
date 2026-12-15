@@ -312,6 +312,11 @@ fn host_deactivate_and_activate_keep_the_exclusive_device() {
                 .map(|m| m.1)
                 .collect();
             assert_eq!(app, [0, 1], "{:x?}", heard.borrow());
+            // The exit report's message ring holds a message through ddraw's procedure once, not
+            // once for ddraw's and again for the program's (issue 1858).
+            crate::user32::call_wndproc(ctx, HOOK, w, 0x8123, 7, 9);
+            let ring = crate::user32::recent_messages_json();
+            assert_eq!(ring.matches(" 0x8123 0x7 0x9").count(), 1, "{ring}");
         },
     );
 }
