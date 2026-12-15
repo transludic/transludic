@@ -439,14 +439,10 @@ pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 
     }
 }
 
-// Wine: dlls/kernelbase/memory.c LocalFree
+// Wine: dlls/kernelbase/memory.c LocalFree: NULL, or the handle with ERROR_INVALID_HANDLE
 #[win32_derive::dllexport]
 pub fn LocalFree(ctx: &mut Context, hMem: u32) -> u32 {
-    if hMem != 0 {
-        super::lock().process_heap.free(&mut ctx.memory, hMem);
-        super::heap::moveable_free(hMem);
-    }
-    0
+    super::hlocal::local_free(ctx, hMem)
 }
 
 /// A %NAME% lookup for expand_env_wine: Wine's ENV_FindVariable never matches an empty name or

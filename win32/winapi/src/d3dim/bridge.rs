@@ -475,14 +475,14 @@ pub fn to_dd(hr: u32) -> crate::ddraw::types::DD {
 // provenance: wine-informed dlls/wined3d/texture.c ddraw_qi
 /// IDirectDraw*::QueryInterface for IID_IDirect3D and IID_IDirect3D2 (Wine:
 /// ddraw7_QueryInterface's d3d arms). None: not one of them (the caller refuses as before).
-pub fn ddraw_qi(ctx: &mut Context, _this: u32, riid: u32, out: u32) -> Option<u32> {
+pub fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, out: u32) -> Option<u32> {
     let version = match guid_name_at(ctx, riid)? {
         "IID_IDirect3D" => 1,
         "IID_IDirect3D2" => 2,
         "IID_IDirect3D3" => 3,
         _ => return None,
     };
-    Some(super::d3d::query(ctx, version, out))
+    Some(super::d3d::query(ctx, version, this, out))
 }
 
 // provenance: wine-informed dlls/wined3d/texture.c ddraw_surface7_QueryInterface

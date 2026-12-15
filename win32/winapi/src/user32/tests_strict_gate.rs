@@ -98,12 +98,12 @@ fn enum_windows_and_update_rgn() {
     );
 }
 
-/// The dialog item functions find no control (dialogs here have none; Wine's would forward to
-/// GetDlgItem's control and fail the same way without one: SendDlgItemMessageA 0,
-/// SetDlgItemTextA FALSE, GetDlgItemTextA 0 with an empty string); DefDlgProcA does
+/// The dialog item functions with no such control (Wine: dlls/user32/dialog.c, through
+/// GetDlgItem's control: SendDlgItemMessageA 0, SetDlgItemTextA FALSE, GetDlgItemTextA 0 with an
+/// empty string); DefDlgProcA does
 /// DefWindowProcA's part; IsDialogMessageA is FALSE for a message not for the dialog and TRUE,
 /// dispatched, for one that is (Wine: dlls/user32/dialog.c IsDialogMessageW); CreateCursor
-/// gives a handle that isn't NULL. Each logged with faked!.
+/// gives a handle that isn't NULL. The last two logged with faked!.
 #[test]
 fn dialog_functions_and_cursor() {
     in_own_process(
@@ -133,6 +133,11 @@ fn dialog_functions_and_cursor() {
             assert!(!SetDlgItemTextA(ctx, dlg, 100, text));
             assert_eq!(GetDlgItemTextA(ctx, dlg, 100, text, 8), 0);
             assert_eq!(ctx.memory.read::<u8>(text), 0);
+            // (Wine: dlls/user32/tests/dialog.c test_GetDlgItemText: a NULL dialog has no
+            // items, though top-level windows have id 0.)
+            crate::guest::write_bytes(&mut ctx.memory, text, b"Overwrite\0");
+            assert_eq!(GetDlgItemTextA(ctx, HWND::null(), 0, text, 8), 0);
+            assert_eq!(ctx.memory.read::<u8>(text), 0);
 
             // WM_SETTEXT through DefDlgProcA is DefWindowProcA's: the title is set.
             let title = STR + 0x300;
@@ -157,7 +162,7 @@ fn dialog_functions_and_cursor() {
                 0
             );
             let faked = crate::faked::snapshot();
-            for what in ["dialog item functions", "IsDialogMessage", "CreateCursor"] {
+            for what in ["IsDialogMessage", "CreateCursor"] {
                 assert!(
                     faked.iter().any(|(_, _, w, _)| w.starts_with(what)),
                     "{what} not logged"
@@ -167,8 +172,8 @@ fn dialog_functions_and_cursor() {
     );
 }
 
-/// A window DC's visible area is GetClientRect's (one asked for before the host window exists:
-/// the screen's): the host window's follows the host size (a
+/// A window DC's visible area is GetClientRect's (one asked for before the host window exists
+/// too): the host window's follows the host size (a
 /// DirectDraw display-mode change, resize_host_window), not the size the window was made with;
 /// a window with an empty client area clips to NULLREGION (Wine: dlls/win32u/clipping.c
 /// NtGdiGetAppClipBox, NtGdiGetRgnBox of the DC's empty visible region).
@@ -188,21 +193,45 @@ fn window_dc_clip_box() {
         ctx.memory.write(WCX, wcx);
         assert_ne!(RegisterClassExA(ctx, WCX), 0);
         let out = STR + 0x200;
-        // Before the host window: a display DC, the screen visible (not a 1x1 bitmap).
-        // (A window's DC before the host window exists, a dialog not making it: a display
-        // DC.)
+        // Before the host window (a dialog not making it): the window's DC, its visible
+        // area the window's client area (Wine: the DCE's visible region), not the 1x1
+        // placeholder bitmap.
         let dialog = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
         assert!(!dialog.is_null() && state().window.borrow().is_none());
-        let early = GetDC(ctx, dialog);
+        // Shown at 64x64, a visible 16x16 child of it, still no host window: the child DC's
+        // clip box is its client area (Wine: the visible region, cut by the parent's client
+        // area and the screen).
+        const SWP_NOZORDER_SHOWWINDOW: u32 = 0x0004 | 0x0040;
+        assert!(SetWindowPos(
+            ctx,
+            dialog,
+            0,
+            0,
+            0,
+            64,
+            64,
+            SWP_NOZORDER_SHOWWINDOW
+        ));
+        let kid = window(ctx, 0x5000_0000, dialog);
+        assert!(state().window.borrow().is_none());
+        let early = GetDC(ctx, kid);
         assert_eq!(
             crate::gdi32::GetClipBox(ctx, early, Ptr::new(out)),
             crate::gdi32::SIMPLEREGION
         );
-        let (sw, sh) = screen();
+        assert_eq!(ctx.memory.read::<[i32; 4]>(out), [0, 0, 16, 16]);
+        ReleaseDC(ctx, kid, early);
+        // The dialog's own DC: its client area (GetClientRect's, Wine's window DC clip box).
+        let early = GetDC(ctx, dialog);
+        assert!(GetClientRect(ctx, dialog, Ptr::new(out + 0x10)));
+        let client = ctx.memory.read::<[i32; 4]>(out + 0x10);
+        assert!(client[2] > 0 && client[3] > 0, "{client:?}");
         assert_eq!(
-            ctx.memory.read::<[i32; 4]>(out),
-            [0, 0, sw as i32, sh as i32]
+            crate::gdi32::GetClipBox(ctx, early, Ptr::new(out)),
+            crate::gdi32::SIMPLEREGION
         );
+        assert_eq!(ctx.memory.read::<[i32; 4]>(out), client);
+        ReleaseDC(ctx, dialog, early);
         let top = window(ctx, 0x9000_0000, HWND::null()); // the host window, 16x16
         let dc = GetDC(ctx, top);
         assert_eq!(

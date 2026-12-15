@@ -91,6 +91,9 @@ const fn make_dserror(code: u32) -> u32 {
 const DS_OK: u32 = 0;
 
 const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+/// Wine: include/dsound.h.
+const DSSCL_WRITEPRIMARY: u32 = 4;
 #[allow(dead_code)]
 const DSERR_NODRIVER: u32 = make_dserror(120);
 const DSERR_INVALIDPARAM: u32 = 0x80070057;
@@ -299,6 +302,8 @@ struct WaveFormat {
     channels: u32,
     bits: u32,
     rate: u32,
+    /// IEEE float samples (WAVE_FORMAT_IEEE_FLOAT, or an extensible one with that SubFormat).
+    float: bool,
 }
 
 impl Default for WaveFormat {
@@ -307,6 +312,7 @@ impl Default for WaveFormat {
             channels: 2,
             bits: 16,
             rate: 44100,
+            float: false,
         }
     }
 }
@@ -321,6 +327,17 @@ impl WaveFormat {
                 fmt.wBitsPerSample as u32
             },
             rate: fmt.nSamplesPerSec.max(1),
+            float: fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT,
+        }
+    }
+
+    /// Whether the mixer reads its samples: 8-, 16-, 24- and 32-bit integer PCM and 32-bit
+    /// float, as Wine's mixer does (dlls/dsound/mixer.c get8/get16/get24/get32/getieee32).
+    fn mixable(&self) -> bool {
+        if self.float {
+            self.bits == 32
+        } else {
+            matches!(self.bits, 8 | 16 | 24 | 32)
         }
     }
 
@@ -688,12 +705,24 @@ impl Buffer {
 
     /// Per-channel amplitude, combining volume and pan.
     fn gains(&self) -> (f32, f32) {
-        let volume = gain(self.volume);
         if let Some((left, right)) = self.gains3d {
+            let volume = gain(self.volume);
             return (volume * left, volume * right);
         }
+        self.volume_pan_gains()
+    }
+
+    /// Per-channel amplitude from volume and pan alone, without any 3D position: what a
+    /// primary buffer applies to the whole mix (a CTRL3D primary is how a game gets the
+    /// listener; its own 3D gains are not a mix level, issue 1781 review).
+    fn volume_pan_gains(&self) -> (f32, f32) {
+        let volume = gain(self.volume);
         // Panning attenuates the channel you're panning away from.
-        let left = if self.pan > 0 { gain(-self.pan) } else { 1.0 };
+        let left = if self.pan > 0 {
+            gain(self.pan.saturating_neg())
+        } else {
+            1.0
+        };
         let right = if self.pan < 0 { gain(self.pan) } else { 1.0 };
         (volume * left, volume * right)
     }
@@ -702,6 +731,34 @@ impl Buffer {
     fn frame_at(&self, mem: &Memory, index: u32) -> (i32, i32) {
         let base = self.addr + index * self.format.frame_bytes();
         let stereo = self.format.channels >= 2;
+        if self.format.bits > 16 || self.format.float {
+            // 24/32-bit integer and 32-bit float, to the 16-bit scale the mixer works in.
+            // Wine: dlls/dsound/mixer.c get24, get32, getieee32.
+            let bytes = self.format.bits >> 3;
+            let sample = |at: u32| -> i32 {
+                match (self.format.float, self.format.bits) {
+                    (true, 32) => {
+                        let f = f32::from_bits(mem.read::<u32>(at));
+                        (f * 32768.0).clamp(-32768.0, 32767.0) as i32
+                    }
+                    // The top 16 of the 24 bits.
+                    (false, 24) => {
+                        i32::from(mem.read::<i8>(at.wrapping_add(2))) << 8
+                            | i32::from(mem.read::<u8>(at.wrapping_add(1)))
+                    }
+                    (false, 32) => mem.read::<i32>(at) >> 16,
+                    // Refused loudly at CreateSoundBuffer (WaveFormat::mixable): silence.
+                    _ => 0,
+                }
+            };
+            let left = sample(base);
+            let right = if stereo {
+                sample(base.wrapping_add(bytes))
+            } else {
+                left
+            };
+            return (left, right);
+        }
         if self.format.bits >= 16 {
             let left = mem.read::<i16>(base) as i32;
             let right = if stereo {
@@ -1185,13 +1242,7 @@ impl State {
             }
         }
 
-        let mut bytes = Vec::with_capacity(frames * HOST_FRAME_BYTES as usize);
-        for &mut (left, right) in mixed {
-            for sample in [left, right] {
-                let sample = sample.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-        }
+        let bytes = host_bytes(mixed, self.master_gains());
         if tracing() {
             trace_report(self);
         }
@@ -1199,6 +1250,20 @@ impl State {
             write.write(&bytes);
         }
         self.stream().put_data(&bytes);
+    }
+
+    /// The primary buffer's volume and pan, applied to the whole mix: Wine's
+    /// PrimaryBufferImpl_SetVolume/SetPan set the device's channel volumes (issue 1781). Each
+    /// device has one primary; with several (rare) their amplitudes multiply.
+    // Wine: dlls/dsound/primary.c PrimaryBufferImpl_SetVolume, PrimaryBufferImpl_SetPan
+    fn master_gains(&self) -> (f32, f32) {
+        self.buffers
+            .values()
+            .filter(|b| b.primary)
+            .fold((1.0, 1.0), |(l, r), b| {
+                let (gl, gr) = b.volume_pan_gains();
+                (l * gl, r * gr)
+            })
     }
 
     /// The notification events the last mixes passed, taken: the caller signals them once the
@@ -1246,6 +1311,19 @@ fn signal_events(events: Vec<u32>) {
             crate::kernel32::signal_event(h);
         }
     }
+}
+
+/// The mix as the host stream's 16-bit stereo bytes, scaled by the primary buffer's amplitudes
+/// (`State::master_gains`) and clipped.
+fn host_bytes(mixed: &[(f32, f32)], (gl, gr): (f32, f32)) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(mixed.len().saturating_mul(4));
+    for &(left, right) in mixed {
+        for sample in [left * gl, right * gr] {
+            let sample = sample.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    bytes
 }
 
 /// Whether a waiting thread has something to mix for: a playing buffer with position
@@ -1483,11 +1561,13 @@ fn start_mixer(ctx: &mut Context) {
 /// The mixer thread's turn: top the host's queue up to `target_queue_bytes`, if the program has
 /// a stream playing.
 fn top_up(mem: &Memory) {
+    let open = device::any_open();
     let Ok(mut guard) = STATE.lock() else { return };
     let Some(state) = guard.as_mut() else { return };
     // Nothing plays (no touch yet, or the page paused or suspended): the program's own pumps
-    // keep their pace then, as before this thread.
-    if state.buffers.is_empty() || !state.stream.as_ref().is_some_and(|s| s.is_playing()) {
+    // keep their pace then, as before this thread. A device with no buffers left keeps its
+    // output running on silence (`idle`).
+    if !state.stream.as_ref().is_some_and(|s| s.is_playing()) || idle(state, open) {
         return;
     }
     let mut events = state.settle();
@@ -1506,18 +1586,28 @@ fn top_up(mem: &Memory) {
     signal_events(events);
 }
 
+/// Whether there's nothing to feed the host: no buffer, and no open device whose output already
+/// runs. A device's output runs on while the device is open, mixing silence when none of its
+/// buffers plays (as a sound card's DMA does, and Wine's mixer thread for its device): the
+/// page's player never runs dry because a program went quiet or released its last buffer
+/// (soundfix A/B: COMI's dsound stream starved for good once its buffers went). Not a stream
+/// that never started: a device made but never played has nothing to keep running.
+// Wine: dlls/dsound/mixer.c DSOUND_PerformMix (below DSSCL_WRITEPRIMARY each period mixes
+// DSOUND_MixToPrimary into the client's buffer, zeros when no buffer plays, for as long as the
+// device's mixer thread runs)
+fn idle(state: &State, device_open: bool) -> bool {
+    state.buffers.is_empty() && !(device_open && state.stream.is_some())
+}
+
 fn pump_with(ctx: &mut Context, run_timers: bool) {
     // A timer callback asking where playback is sees it as of the callback's start. Mixing
     // here would take what the callback is about to write.
     if crate::winmm::in_timer() {
         return;
     }
+    let open = device::any_open();
     let Ok(mut state) = STATE.lock() else { return };
-    let idle = match state.as_ref() {
-        Some(state) => state.buffers.is_empty(),
-        None => true,
-    };
-    if idle {
+    if state.as_ref().is_none_or(|state| idle(state, open)) {
         return;
     }
     let settled = state.as_mut().map(State::settle).unwrap_or_default();
@@ -2035,8 +2125,24 @@ pub mod IDirectSound {
     // Wine: dlls/dsound/dsound.c IDirectSound8Impl_Release, IUnknownImpl_Release
     // provenance: wine-informed dlls/dsound/dsound.c IDirectSound8Impl_Release
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        device::release(this)
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let (left, buffers) = device::release_device(this);
+        // Its buffers go with it, playing or not, with any interfaces still held (issue 1777).
+        for buffer in buffers {
+            super::IDirectSoundBuffer::destroy_with_device(ctx, buffer);
+        }
+        // The last device gone with nothing left to play: its output ends, and the host's stream
+        // is let go (Wine: DirectSoundDevice_Release stops its mixer and releases the audio
+        // client), rather than left open with nothing feeding it. The next device opens another.
+        // Wine: dlls/dsound/dsound.c DirectSoundDevice_destroy (mixer thread ended,
+        // DSOUND_PrimaryDestroy, IAudioClient_Release)
+        if left == 0 && !device::any_open() {
+            let mut state = lock();
+            if state.buffers.is_empty() {
+                state.stream = None;
+            }
+        }
+        left
     }
 
     // Wine: dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer
@@ -2152,16 +2258,25 @@ pub mod IDirectSound {
         let addr = IDirectSoundBuffer::new(ctx);
 
         let format = if let Some(fmt) = wave {
-            if fmt.wFormatTag != WAVE_FORMAT_PCM {
-                let tag = fmt.wFormatTag; // packed: copy before formatting
-                log::warn!("dsound: non-PCM format {tag}");
-                crate::faked::value(
+            let mut format = WaveFormat::from_wave(&fmt);
+            // WAVEFORMATEXTENSIBLE's SubFormat (its first byte: 1 PCM, 3 IEEE float; check_desc
+            // refused any other) at offset 24.
+            if fmt.wFormatTag == 0xfffe && !primary {
+                format.float =
+                    crate::guest::bytes(&ctx.memory, desc.lpwfxFormat.wrapping_add(24), 1)
+                        == Some(&[3][..]);
+            }
+            if !primary && !format.mixable() {
+                // Wine's mixer has no reader for it either (mixer.c getbpp, 1 to 4 bytes).
+                let (tag, bits) = (fmt.wFormatTag, format.bits);
+                log::warn!("dsound: format {tag} with {bits}-bit samples is mixed as silence");
+                crate::faked::faked!(
                     "dsound",
-                    "CreateSoundBuffer",
-                    format_args!("non-PCM wFormatTag {tag} (played as PCM)"),
+                    "CreateSoundBuffer: samples over 32 bits, or float other than 32-bit: mixed \
+                     as silence (Wine's mixer reads none of them either)"
                 );
             }
-            WaveFormat::from_wave(&fmt)
+            format
         } else {
             WaveFormat::default()
         };
@@ -2233,6 +2348,7 @@ pub mod IDirectSound {
         if primary {
             device::set_primary(this, addr);
         }
+        device::adopt(this, addr);
 
         ctx.memory.write(lplpDirectSoundBuffer, addr);
         DS_OK
@@ -2359,6 +2475,7 @@ pub mod IDirectSound {
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
+        device::adopt(this, addr);
 
         ctx.memory.write(ppDSBufferDuplicate, addr);
         DS_OK
@@ -2373,6 +2490,14 @@ pub mod IDirectSound {
     pub fn SetCooperativeLevel(_ctx: &mut Context, this: u32, _hwnd: u32, dwLevel: u32) -> u32 {
         if !device::initialized(this) {
             return DSERR_UNINITIALIZED;
+        }
+        if dwLevel == DSSCL_WRITEPRIMARY {
+            // Issue 1782: no self-mixed primary (Lock refuses it below).
+            crate::faked::faked!(
+                "dsound",
+                "SetCooperativeLevel(DSSCL_WRITEPRIMARY): accepted, but the primary buffer can't \
+                 be locked (DSERR_UNSUPPORTED): a program mixing into it is silent"
+            );
         }
         device::set_priolevel(this, dwLevel);
         DS_OK
@@ -2643,6 +2768,20 @@ pub mod IDirectSoundBuffer {
         }
     }
 
+    /// `this`'s device was released: the buffer goes whatever its counts, its 3D and notify
+    /// interfaces and effects with it.
+    // Wine: dlls/dsound/dsound.c DirectSoundDevice_Release -> buffer.c secondarybuffer_destroy,
+    // primary.c DSOUND_PrimaryDestroy
+    pub(crate) fn destroy_with_device(ctx: &mut Context, this: u32) {
+        let mut state = lock();
+        if !state.buffers.contains_key(&this) {
+            return;
+        }
+        destroy(ctx, &mut state, this);
+        drop(state);
+        crate::dsound8::release_fx(ctx, this);
+    }
+
     /// `this`'s IDirectSound3DBuffer was released to 0: the buffer goes too if its own count is
     /// 0 already (sound3d.c:419-430).
     pub(crate) fn destroy_if_released(ctx: &mut Context, this: u32) {
@@ -2668,6 +2807,11 @@ pub mod IDirectSoundBuffer {
         };
         let (flags, size) = (buffer.caps_flags, buffer.size);
         drop(state);
+        // Wine: buffer.c IDirectSoundBufferImpl_GetCaps: caps == NULL is DSERR_INVALIDPARAM
+        // (issue 1783: it read and wrote guest address 0).
+        if lpDSBufferCaps == 0 {
+            return DSERR_INVALIDPARAM;
+        }
         // dwSize is the caller's, and it tells us how much it expects back.
         let dwSize = ctx.memory.read::<u32>(lpDSBufferCaps);
         if (dwSize as usize) < std::mem::size_of::<DSBCAPS>() {
@@ -2935,6 +3079,20 @@ pub mod IDirectSoundBuffer {
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
+        if buffer.primary {
+            // Wine: dlls/dsound/primary.c PrimaryBufferImpl_Lock: below DSSCL_WRITEPRIMARY
+            // DSERR_PRIOLEVELNEEDED. Under it Wine hands out the device buffer to mix into; we
+            // have none (issue 1782): refused, logged.
+            if device::priolevel_of_primary(this) != Some(DSSCL_WRITEPRIMARY) {
+                return DSERR_PRIOLEVELNEEDED;
+            }
+            crate::faked::faked!(
+                "dsound",
+                "primary buffer Lock under DSSCL_WRITEPRIMARY: no device buffer to mix into, \
+                 DSERR_UNSUPPORTED (Wine hands one out)"
+            );
+            return DSERR_UNSUPPORTED;
+        }
 
         let size = buffer.size;
         let offset = if dwFlags.contains(DSBLOCK::FROMWRITECURSOR) {
@@ -3120,9 +3278,40 @@ pub mod IDirectSoundBuffer {
             ));
         }
         let buffer = state.buffers.get_mut(&this).unwrap();
-        // A one-shot still being heard to its end stops first, its held events signalled: this
-        // Play starts it over, as one after its end.
-        let ended = buffer.end_now();
+        // A one-shot still being heard to its end stops first, its held position events
+        // signalled: this Play starts it over, as one after its end. Its DSBPN_OFFSETSTOP ones
+        // are dropped (issue 1779): signalled after `playing` is set below, a notify thread
+        // would read "stopped" for the restarted buffer and Stop or reuse it. (Wine's Play
+        // leaves a STATE_STOPPING buffer to stop, buffer.c IDirectSoundBufferImpl_Play; here
+        // the ending is a stopped one-shot still being heard, so it restarts.)
+        let mut ended = buffer.end_now();
+        // The held events are the passed offsets', then the DSBPN_OFFSETSTOP ones (Ending):
+        // one trailing occurrence per OFFSETSTOP notify goes, so a position event sharing the
+        // stop's handle is kept (issue 1779 review).
+        let mut shared_handle = false;
+        for &(o, n) in buffer.notifies.iter().rev() {
+            if o != DSBPN_OFFSETSTOP {
+                continue;
+            }
+            if let Some(i) = ended.iter().rposition(|&e| e == n) {
+                ended = ended
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &e)| e)
+                    .collect();
+            }
+            shared_handle |= ended.contains(&n);
+        }
+        if shared_handle {
+            // The kept position event is also the stop's handle: a notify thread waiting on
+            // it may read the restarted buffer's status as it wakes, as on any position event.
+            crate::faked::faked!(
+                "dsound",
+                "IDirectSoundBuffer::Play during a one-shot's ending: a passed position event \
+                 shares the DSBPN_OFFSETSTOP event handle; it is signalled (the stop is not)"
+            );
+        }
         if !buffer.playing {
             buffer.mixed = 0.0;
             buffer.refills = 0;
@@ -3605,6 +3794,7 @@ mod tests {
                 channels,
                 bits: 16,
                 rate,
+                float: false,
             },
             orig_rate: rate,
             locks: Vec::new(),
@@ -3992,6 +4182,30 @@ mod dsound_ds8_3d_tests;
 #[cfg(test)]
 #[path = "dsound_mta_tests.rs"]
 mod dsound_mta_tests;
+
+#[cfg(test)]
+#[path = "dsound_release_tests.rs"]
+mod dsound_release_tests;
+
+#[cfg(test)]
+#[path = "dsound_idle_tests.rs"]
+mod dsound_idle_tests;
+
+#[cfg(test)]
+#[path = "dsound_restart_tests.rs"]
+mod dsound_restart_tests;
+
+#[cfg(test)]
+#[path = "dsound_bits_tests.rs"]
+mod dsound_bits_tests;
+
+#[cfg(test)]
+#[path = "dsound_master_tests.rs"]
+mod dsound_master_tests;
+
+#[cfg(test)]
+#[path = "dsound_writeprimary_tests.rs"]
+mod dsound_writeprimary_tests;
 
 #[cfg(test)]
 #[path = "dsound_primary_format_tests.rs"]
