@@ -1158,6 +1158,9 @@ pub(crate) fn take_input(
     memory: &mut Memory,
     msgs: Vec<host::Message>,
 ) -> bool {
+    // One host time for the whole batch: a flush before a button and the final one must not
+    // straddle a millisecond tick (dt = 1 ms would double the motion after the button).
+    let now = host::host().time();
     // The batch's relative motion, as one report (issue 1868): the host's events come in
     // batches (every 4 ms at most, more on the web, where the page queues them), and all of a
     // batch's events would share one time, so the double-speed check (Mouse::motion_at) saw
@@ -1178,7 +1181,7 @@ pub(crate) fn take_input(
         );
         if flush {
             if let Some((dx, dy)) = moved.take() {
-                st.mouse.motion(dx, dy);
+                st.mouse.motion_at(dx, dy, now);
             }
         }
         let mut add = |dx: i32, dy: i32| {
@@ -1221,7 +1224,7 @@ pub(crate) fn take_input(
         }
     }
     if let Some((dx, dy)) = moved {
-        st.mouse.motion(dx, dy);
+        st.mouse.motion_at(dx, dy, now);
     }
     quit
 }
