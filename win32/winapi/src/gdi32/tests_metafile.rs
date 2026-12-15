@@ -431,3 +431,27 @@ fn set_pixel_records() {
         );
     });
 }
+
+/// GetDeviceCaps on metafile DCs: a WMF DC is DT_METAFILE and 0 otherwise (metafile.c 3563-3565,
+/// dc.c 708-710; metadc.c METADC_GetDeviceCaps); an EMF DC answers for the display, whose
+/// curve, line and polygon caps are 511, 254 and 255 (metafile.c 9701-9708).
+#[test]
+fn device_caps_of_metafile_dcs() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::device_caps_of_metafile_dcs"),
+        || {
+            use gdi32::GetDeviceCapsArg::*;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let wmf = CreateMetaFileA(ctx, 0);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, wmf, Ok(TECHNOLOGY)), 5);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, wmf, Ok(HORZRES)), 0);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, wmf, Ok(CURVECAPS)), 0);
+            let emf = CreateEnhMetaFileA(ctx, gdi32::HDC::null(), 0, 0, 0);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(CURVECAPS)), 511);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(LINECAPS)), 254);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(POLYGONALCAPS)), 255);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(TECHNOLOGY)), 1);
+        },
+    );
+}
