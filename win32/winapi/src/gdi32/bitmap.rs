@@ -653,9 +653,12 @@ fn put_rle(
     else {
         return 0;
     };
-    for (y, row) in image.chunks_exact((iw as usize).max(1)).enumerate() {
-        let at = p.wrapping_add((y as u32).wrapping_mul(stride));
-        crate::guest::write_bytes(&mut ctx.memory, at, row);
+    for y in 0..ih {
+        let start = y.wrapping_mul(iw) as usize;
+        if let Some(row) = image.get(start..start.saturating_add(iw as usize)) {
+            let at = p.wrapping_add(y.wrapping_mul(stride));
+            crate::guest::write_bytes(&mut ctx.memory, at, row);
+        }
     }
     bmp_src.width = iw;
     bmp_src.height = ih;
