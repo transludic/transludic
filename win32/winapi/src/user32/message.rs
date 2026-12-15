@@ -588,8 +588,8 @@ impl MessageQueue {
                 return;
             }
             host::Message::ViewScroll(dx, dy) => {
-                let mut v = VIEW_SCROLL.lock().unwrap();
-                *v = (v.0 + dx, v.1 + dy);
+                let mut v = VIEW_SCROLL.lock().unwrap_or_else(|e| e.into_inner());
+                *v = (v.0.wrapping_add(dx), v.1.wrapping_add(dy));
                 return;
             }
             host::Message::MouseMotion(..) | host::Message::MouseMove(..) => {

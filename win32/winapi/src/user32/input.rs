@@ -1664,13 +1664,8 @@ fn raw_mouse(
             _ => None,
         })
         .unwrap_or((0, 0));
-    let mut buttons = 0u16;
     // MOUSEEVENTF_LEFTDOWN.. MIDDLEUP (bits 1..6) -> RI_MOUSE_LEFT_BUTTON_DOWN.. (bits 0..5).
-    for bit in 1..7 {
-        if flags & (1 << bit) != 0 {
-            buttons |= 1 << (bit - 1);
-        }
-    }
+    let mut buttons = ((flags >> 1) & 0x3f) as u16;
     let mut button_data = 0;
     if flags & MOUSEEVENTF_WHEEL != 0 {
         buttons |= super::rawinput::RI_MOUSE_WHEEL;
