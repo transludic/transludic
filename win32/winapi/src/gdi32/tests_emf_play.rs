@@ -285,3 +285,32 @@ fn play_enh_metafile_palette_not_leaked() {
         },
     );
 }
+
+/// rclFrame (issue 1861): the frame CreateEnhMetaFile was given is kept; without one, Wine's
+/// CloseEnhMetaFile (dlls/gdi32/emfdc.c) works it out from the bounds, (0, 0, -1, -1) when
+/// nothing was drawn, in .01 mm: bound * szlMillimeters * 100 / szlDevice (C division).
+#[test]
+fn emf_frame() {
+    in_own_process(concat!(module_path!(), "::emf_frame"), || {
+        const BITS: u32 = 0x3d_0000;
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let header = |ctx: &mut Context, hmf: HGDIOBJ| -> Vec<i32> {
+            assert!(gdi32::GetEnhMetaFileBits(ctx, hmf, 0x1000, BITS) >= 88);
+            (0..22)
+                .map(|i| ctx.memory.read::<i32>(BITS + 4 * i))
+                .collect()
+        };
+        let hmf = emf(ctx);
+        let h = header(ctx, hmf);
+        let (dev, mm) = ([h[18], h[19]], [h[20], h[21]]);
+        assert_eq!(&h[2..6], &[0, 0, -1, -1]); // rclBounds
+        let to = |v: i32, i: usize| v * mm[i] * 100 / dev[i].max(1) * i32::from(dev[i] != 0);
+        assert_eq!(&h[6..10], &[0, 0, to(-1, 0), to(-1, 1)]);
+
+        // A frame given (RECT_AT: 0, 0, 100, 100) is kept.
+        let mdc = gdi32::CreateEnhMetaFileA(ctx, HDC::null(), 0, RECT_AT, 0);
+        let hmf = gdi32::CloseEnhMetaFile(ctx, mdc);
+        assert_eq!(&header(ctx, hmf)[6..10], &[0, 0, 100, 100]);
+    });
+}

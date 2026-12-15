@@ -75,6 +75,9 @@ pub(crate) enum Recorder {
         nrecords: u32,
         slots: Vec<Option<u32>>,
         pal_entries: Vec<u32>,
+        /// rclFrame as CreateEnhMetaFile was given it (left, top, right, bottom), or Wine's
+        /// (0, 0, -1, -1) for none: worked out from the bounds at close when left > right.
+        frame: [i32; 4],
     },
 }
 
@@ -411,17 +414,17 @@ fn create_metafile(file: u32) -> HDC {
 /// refused, NULL, logged); the reference DC, frame and description aren't kept (the header's
 /// frame is the empty one, no description).
 #[win32_derive::dllexport]
-pub fn CreateEnhMetaFileA(_ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
-    create_enh_metafile(hdc, file, rect, desc)
+pub fn CreateEnhMetaFileA(ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
+    create_enh_metafile(ctx, hdc, file, rect, desc)
 }
 
 // Wine: dlls/gdi32/emfdc.c CreateEnhMetaFileW
 #[win32_derive::dllexport]
-pub fn CreateEnhMetaFileW(_ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
-    create_enh_metafile(hdc, file, rect, desc)
+pub fn CreateEnhMetaFileW(ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
+    create_enh_metafile(ctx, hdc, file, rect, desc)
 }
 
-fn create_enh_metafile(_hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
+fn create_enh_metafile(ctx: &Context, _hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
     if file != 0 {
         crate::faked::faked!(
             "gdi32",
@@ -429,17 +432,32 @@ fn create_enh_metafile(_hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
         );
         return HDC::null();
     }
-    if rect != 0 || desc != 0 {
+    if desc != 0 {
         crate::faked::faked!(
             "gdi32",
-            "CreateEnhMetaFile: the frame rectangle and description aren't kept in the header"
+            "CreateEnhMetaFile: the description isn't kept in the header"
         );
     }
+    // Wine: dlls/gdi32/emfdc.c CreateEnhMetaFileW: the frame given, else (0, 0, -1, -1). (One
+    // that can't be read: the latter; Windows would fault.)
+    let frame = (rect != 0)
+        .then(|| crate::guest::bytes(&ctx.memory, rect, 16))
+        .flatten()
+        .map(|b| {
+            let at = |i: usize| {
+                b.get(i..i.saturating_add(4))
+                    .and_then(|v| <[u8; 4]>::try_from(v).ok())
+                    .map_or(0, i32::from_le_bytes)
+            };
+            [at(0), at(4), at(8), at(12)]
+        })
+        .unwrap_or([0, 0, -1, -1]);
     let hdc = new_meta_dc(Recorder::Emf {
         records: Vec::new(),
         nrecords: 0,
         slots: Vec::new(),
         pal_entries: Vec::new(),
+        frame,
     });
     // An EMF DC draws like the display (GetDeviceCaps TECHNOLOGY DT_RASDISPLAY).
     if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
@@ -491,6 +509,7 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
                 nrecords,
                 slots,
                 pal_entries,
+                frame,
             } = rec
             else {
                 return None;
@@ -513,11 +532,41 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             let mut bits = Vec::with_capacity(total);
             push_u32(&mut bits, EMR_HEADER);
             push_u32(&mut bits, EMR_HEADER_SIZE as u32);
-            for x in [0u32, 0, u32::MAX, u32::MAX] {
-                push_u32(&mut bits, x); // rclBounds: nothing drawn
+            let bounds = [0i32, 0, -1, -1]; // nothing drawn
+            for x in bounds {
+                push_u32(&mut bits, x as u32); // rclBounds
             }
-            for x in [0u32, 0, u32::MAX, u32::MAX] {
-                push_u32(&mut bits, x); // rclFrame
+            let caps = |i| u32::try_from(gdi32::device_caps(i)).unwrap_or(0);
+            let (w, h) = (
+                caps(gdi32::GetDeviceCapsArg::HORZRES),
+                caps(gdi32::GetDeviceCapsArg::VERTRES),
+            );
+            let (mm_w, mm_h) = (
+                w.saturating_mul(254).checked_div(960).unwrap_or(0),
+                h.saturating_mul(254).checked_div(960).unwrap_or(0),
+            );
+            // Wine: emfdc.c CloseEnhMetaFile: a frame never set (left > right) is the bounds
+            // in .01 mm (bound * szlMillimeters * 100 / szlDevice, C's truncating division).
+            let frame = if frame[0] > frame[2] {
+                let to = |v: i32, mm: u32, dev: u32| {
+                    i64::from(v)
+                        .saturating_mul(i64::from(mm))
+                        .saturating_mul(100)
+                        .checked_div(i64::from(dev))
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(0)
+                };
+                [
+                    to(bounds[0], mm_w, w),
+                    to(bounds[1], mm_h, h),
+                    to(bounds[2], mm_w, w),
+                    to(bounds[3], mm_h, h),
+                ]
+            } else {
+                frame
+            };
+            for x in frame {
+                push_u32(&mut bits, x as u32); // rclFrame
             }
             push_u32(&mut bits, ENHMETA_SIGNATURE);
             push_u32(&mut bits, 0x10000); // nVersion
@@ -531,17 +580,7 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             push_u32(&mut bits, 0); // nDescription
             push_u32(&mut bits, 0); // offDescription
             push_u32(&mut bits, npal);
-            let caps = |i| u32::try_from(gdi32::device_caps(i)).unwrap_or(0);
-            let (w, h) = (
-                caps(gdi32::GetDeviceCapsArg::HORZRES),
-                caps(gdi32::GetDeviceCapsArg::VERTRES),
-            );
-            for x in [
-                w,
-                h,
-                w.saturating_mul(254).checked_div(960).unwrap_or(0),
-                h.saturating_mul(254).checked_div(960).unwrap_or(0),
-            ] {
+            for x in [w, h, mm_w, mm_h] {
                 push_u32(&mut bits, x); // szlDevice, szlMillimeters (96 dpi)
             }
             push_u32(&mut bits, 0); // cbPixelFormat
