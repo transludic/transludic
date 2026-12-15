@@ -116,6 +116,8 @@ mod tests_dialog_canvas;
 #[cfg(test)]
 mod tests_dialog_create;
 #[cfg(test)]
+mod tests_dialog_items;
+#[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_modal;
