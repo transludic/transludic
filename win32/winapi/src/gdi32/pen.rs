@@ -228,6 +228,48 @@ pub fn ExtCreatePen(
             .map_or(0, u32::from_le_bytes)
     };
     let (brush_style, color, client_hatch) = (word(0), word(4), word(8));
+    // Wine locks a BS_DIBPATTERN brush's memory before NtGdiExtCreatePen checks anything: a
+    // failed lock is 0 with GlobalLock's own last error.
+    let mut hatch = client_hatch;
+    let mut nt_brush_style = brush_style;
+    if brush_style == BS_DIBPATTERN {
+        hatch = crate::kernel32::GlobalLock(ctx, client_hatch);
+        if hatch == 0 {
+            return HPEN::null();
+        }
+        nt_brush_style = BS_DIBPATTERNPT;
+    }
+    let pen = nt_ext_create_pen(
+        ctx,
+        iPenStyle,
+        cWidth,
+        nt_brush_style,
+        color,
+        client_hatch,
+        hatch,
+        cStyle,
+        pstyle,
+    );
+    if brush_style == BS_DIBPATTERN {
+        crate::kernel32::GlobalUnlock(ctx, client_hatch);
+    }
+    pen
+}
+
+/// Wine: dlls/win32u/pen.c NtGdiExtCreatePen (`hatch` is the brush data, `client_hatch` what
+/// the caller passed and GetObject answers).
+#[allow(clippy::too_many_arguments)]
+fn nt_ext_create_pen(
+    ctx: &mut Context,
+    iPenStyle: u32,
+    cWidth: u32,
+    brush_style: u32,
+    color: u32,
+    client_hatch: u32,
+    hatch: u32,
+    cStyle: u32,
+    pstyle: u32,
+) -> HPEN {
     let (style, count) = (iPenStyle, cStyle);
 
     if (count != 0 || pstyle != 0) && style & PS_STYLE_MASK != PS_USERSTYLE {
@@ -294,19 +336,10 @@ pub fn ExtCreatePen(
             }
             (BS_PATTERN, 0)
         }
-        // ExtCreatePen passes BS_DIBPATTERN on as BS_DIBPATTERNPT (its memory locked);
-        // NtGdiExtCreatePen keeps BS_DIBPATTERNPT.
+        // ExtCreatePen passes BS_DIBPATTERN on as BS_DIBPATTERNPT with its memory locked (see
+        // there); NtGdiExtCreatePen stores BS_DIBPATTERNPT.
         BS_DIBPATTERN | BS_DIBPATTERNPT => {
-            let ptr = if brush_style == BS_DIBPATTERN {
-                crate::kernel32::GlobalLock(ctx, client_hatch)
-            } else {
-                client_hatch
-            };
-            let readable = ptr != 0 && crate::guest::bytes(&ctx.memory, ptr, 40).is_some();
-            if brush_style == BS_DIBPATTERN {
-                crate::kernel32::GlobalUnlock(ctx, client_hatch);
-            }
-            if !readable {
+            if hatch == 0 || crate::guest::bytes(&ctx.memory, hatch, 40).is_none() {
                 return invalid();
             }
             (BS_DIBPATTERNPT, 0)

@@ -2,7 +2,7 @@
 path = "win32/winapi/src/gdi32/pen.rs"
 class = "wine-port"
 scope = "file"
-functions = ["PenLog::cosmetic", "create_pen", "note_stock_pen", "logpen_of", "is_ext_pen", "pen_object", "CreatePenIndirect", "ExtCreatePen"]
+functions = ["PenLog::cosmetic", "create_pen", "note_stock_pen", "logpen_of", "is_ext_pen", "pen_object", "CreatePenIndirect", "ExtCreatePen", "nt_ext_create_pen"]
 licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 dlls/win32u/pen.c create_pen, NtGdiCreatePen, NtGdiExtCreatePen, PEN_GetObject", "wine-12.0-rc1 dlls/gdi32/objects.c CreatePenIndirect, ExtCreatePen", "wine-12.0-rc1 dlls/win32u/brush.c store_brush_pattern"]
 introduced_by = []

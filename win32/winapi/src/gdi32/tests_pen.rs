@@ -265,6 +265,8 @@ fn stock_pen_logpens() {
             (GetStockObjectArg::WHITE_PEN, [PS_SOLID, 0, 0, 0xff_ffff]),
             (GetStockObjectArg::BLACK_PEN, [PS_SOLID, 0, 0, 0]),
             (GetStockObjectArg::NULL_PEN, [PS_NULL, 1, 0, 0]),
+            // Wine: gdiobj.c init_gdi_objects NtGdiCreatePen( PS_SOLID, 0, RGB(0,0,0) ).
+            (GetStockObjectArg::DC_PEN, [PS_SOLID, 0, 0, 0]),
         ] {
             let h = gdi32::GetStockObject(ctx, Ok(which));
             fill_b0(ctx);
@@ -313,6 +315,111 @@ fn null_page_buffer_and_null_pen_line() {
             gdi32::SelectObject(ctx, hdc, null);
             assert!(gdi32::LineTo(ctx, hdc, 7, 0));
             assert_eq!(words(ctx, bits, 8), [0xffff_ffff; 8]);
+        },
+    );
+}
+
+/// PS_USERSTYLE bounds (pen.c 515-575 test_ps_userstyle): no style array, 0/17/-1 entries, all
+/// zero or negative entries are refused; 16 entries are kept and GetObject returns them.
+#[test]
+fn ext_create_pen_user_style_bounds() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::ext_create_pen_user_style_bounds"),
+        || {
+            const BAD: u32 = 0x20_1200;
+            const BAD2: u32 = 0x20_1300;
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            crate::kernel32::init_state(0, 0..0);
+            let ctx = &mut ctx;
+            let style: [u32; 17] = [0, 2, 0, 4, 5, 0, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 17];
+            put(ctx, USER_STYLE, &style);
+            put(ctx, BAD, &[0; 5]);
+            put(ctx, BAD2, &[4, 7, 8, 3, u32::MAX]);
+            put(ctx, LB, &[BS_SOLID, 0x00ff_0000, 0]);
+            let user = PS_GEOMETRIC | PS_USERSTYLE;
+            for (count, bits, err) in [
+                (3, 0, ERROR_INVALID_PARAMETER),
+                (0, USER_STYLE, 0xdead_beef),
+                (17, USER_STYLE, ERROR_INVALID_PARAMETER),
+                (u32::MAX, USER_STYLE, 0xdead_beef),
+                (5, BAD, ERROR_INVALID_PARAMETER),
+                (5, BAD2, ERROR_INVALID_PARAMETER),
+            ] {
+                crate::kernel32::SetLastError(ctx, 0xdead_beef);
+                let h = gdi32::ExtCreatePen(ctx, user, 50, LB, count, bits);
+                assert!(h.is_null(), "{count} {bits:#x}");
+                assert_eq!(crate::kernel32::GetLastError(ctx), err, "{count} {bits:#x}");
+            }
+            let h = gdi32::ExtCreatePen(ctx, user, 50, LB, 16, USER_STYLE);
+            assert!(!h.is_null());
+            fill_b0(ctx);
+            assert_eq!(get_object(ctx, h, 128, BUF), ELP_HEAD + 16 * 4);
+            assert_eq!(
+                words(ctx, BUF + ELP_HEAD, 16),
+                style.iter().take(16).copied().collect::<Vec<_>>()
+            );
+            gdi32::DeleteObject(ctx, h);
+        },
+    );
+}
+
+/// A wide geometric pen with a BS_PATTERN brush (dib.c 2826-2845 "brushed wide pen": a 16x16
+/// 1-bpp bitmap, widths 1-19 and 12, flat caps and bevel joins) is created; GetObject answers
+/// BS_PATTERN, colour 0 and the bitmap as the hatch (pen.c test_brush_pens 636-640).
+#[test]
+fn ext_create_pen_pattern_brush() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::ext_create_pen_pattern_brush"),
+        || {
+            const BS_PATTERN: u32 = 3;
+            const PS_ENDCAP_FLAT: u32 = 0x200;
+            const PS_JOIN_BEVEL: u32 = 0x1000;
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x38_0000, 0x4_0000);
+            let ctx = &mut ctx;
+            let bmp = gdi32::CreateBitmap(ctx, 16, 16, 1, 1, 0);
+            assert!(!bmp.is_null());
+            put(ctx, LB, &[BS_PATTERN, 0, bmp.to_raw()]);
+            let style = PS_GEOMETRIC | PS_ENDCAP_FLAT | PS_JOIN_BEVEL | PS_SOLID;
+            for width in std::iter::once(12).chain(1..20) {
+                let h = gdi32::ExtCreatePen(ctx, style, width, LB, 0, 0);
+                assert!(!h.is_null(), "{width}");
+                fill_b0(ctx);
+                assert_eq!(get_object(ctx, h, 128, BUF), ELP_HEAD, "{width}");
+                assert_eq!(
+                    words(ctx, BUF, 6),
+                    [style, width, BS_PATTERN, 0, bmp.to_raw(), 0],
+                    "{width}"
+                );
+                gdi32::DeleteObject(ctx, h);
+            }
+        },
+    );
+}
+
+/// ExtCreatePen locks a BS_DIBPATTERN brush's global memory before it checks anything else
+/// (Wine: dlls/gdi32/objects.c ExtCreatePen; kernelbase LocalLock(NULL) is NULL and leaves the
+/// last error alone): a NULL handle fails with the error untouched, even for a cosmetic pen of
+/// a refused width or a PS_NULL pen.
+#[test]
+fn ext_create_pen_dib_pattern_locks_first() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::ext_create_pen_dib_pattern_locks_first"),
+        || {
+            const BS_DIBPATTERN: u32 = 5;
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            crate::kernel32::init_state(0, 0..0);
+            let ctx = &mut ctx;
+            put(ctx, LB, &[BS_DIBPATTERN, 0, 0]);
+            for (style, width) in [(PS_SOLID, 2), (PS_NULL, 1)] {
+                crate::kernel32::SetLastError(ctx, 0xdead_beef);
+                assert!(
+                    gdi32::ExtCreatePen(ctx, style, width, LB, 0, 0).is_null(),
+                    "{style}"
+                );
+                assert_eq!(crate::kernel32::GetLastError(ctx), 0xdead_beef, "{style}");
+            }
         },
     );
 }
