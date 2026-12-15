@@ -3373,7 +3373,7 @@ pub fn write_depth(
 fn draw_depth(
     ctx: &Context,
     b: &mut Backend,
-    tex: glow::Texture,
+    tex: Texture,
     level: u32,
     w: u32,
     h: u32,
@@ -3475,7 +3475,7 @@ fn draw_depth(
         gl.delete_sampler(sampler);
         gl.delete_framebuffer(fb);
         gl.delete_texture(src);
-        complete && gl.get_error() == glow::NO_ERROR
+        complete
     };
     // Program, framebuffer, VAO, texture and sampler bindings, enables, depth state, masks,
     // viewport: all applied again at the next draw.
