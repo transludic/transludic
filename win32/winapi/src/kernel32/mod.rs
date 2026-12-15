@@ -16,6 +16,7 @@ mod datetime_format_tests;
 mod dbcs;
 #[cfg(test)]
 mod dbcs_tests;
+mod debug;
 mod dll;
 mod dosdev;
 mod env;
@@ -73,6 +74,7 @@ pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
+pub use debug::*;
 pub use dll::*;
 pub use dosdev::*;
 pub use env::*;
@@ -132,6 +134,8 @@ mod tests_cpvol;
 mod tests_critsec_debug;
 #[cfg(test)]
 mod tests_datafile;
+#[cfg(test)]
+mod tests_debug_events;
 #[cfg(test)]
 mod tests_dont_resolve;
 #[cfg(test)]

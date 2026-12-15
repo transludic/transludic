@@ -290,6 +290,11 @@ struct Headers {
     sections: Vec<(u32, u32, u32, u32)>,
 }
 
+/// A 32-bit PE image's preferred base (OptionalHeader.ImageBase), if `d` is one.
+pub(super) fn image_base_of(d: &[u8]) -> Option<u32> {
+    parse(d).map(|h| h.image_base)
+}
+
 fn parse(d: &[u8]) -> Option<Headers> {
     if d.get(..2)? != b"MZ" {
         return None;
