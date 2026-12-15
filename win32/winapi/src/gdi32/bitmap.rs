@@ -71,23 +71,57 @@ pub fn StretchBlt(
     let (Some(dc_src), Some(dc_dst)) = (state.dcs.get(hdcSrc), state.dcs.get(hdcDest)) else {
         return false;
     };
-    let bmp_src =
-        super::ddb_bits::blit_source(dc_src.bitmap.1.clone(), dc_dst.text_color, dc_dst.bk_color);
     let bmp_dst = dc_dst.bitmap.1.clone();
+    let mono_ddb_dst = super::ddb_bits::is_mono_ddb(&bmp_dst);
+    let mono_ddb_src = super::ddb_bits::is_mono_ddb(&dc_src.bitmap.1);
+    // Wine: nulldrv_StretchBlt: a 1-bit DDB into a 1-bit DDB is the same format, its bits
+    // copied as they are (black and white here: bit 1 is white); any other 1-bit DDB source
+    // takes the destination DC's text and background colours (get_mono_dc_colors).
+    let bmp_src = if mono_ddb_dst && mono_ddb_src {
+        super::ddb_bits::blit_source(dc_src.bitmap.1.clone(), 0, 0x00ff_ffff)
+    } else {
+        super::ddb_bits::blit_source(dc_src.bitmap.1.clone(), dc_dst.text_color, dc_dst.bk_color)
+    };
+    let src_bk = dc_src.bk_color;
     let mode = dc_dst.stretch_mode;
     drop(state);
     // Wine: dibdrv_StretchBlt -> dibdrv_PutImage writes only get_clipped_rects of the DC's
     // region; the stretch plan stays the unclipped one, so the pixels left are sampled the same.
     let clip = super::draw_clip::DrawClip::of(hdcDest);
-    // What is drawn: SRCCOPY into a 32-bit bitmap, from any source depth read_pixels converts.
-    // Anything else draws nothing (faked): Wine does it all.
-    if rop != SRCCOPY || bmp_dst.bit_count != 32 || !bmp_dst.palette.is_empty() {
+    // What is drawn: SRCCOPY into a 32-bit or a 1-bit bitmap, from any source depth
+    // read_pixels converts. Anything else draws nothing (faked): Wine does it all.
+    let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
+        DstFormat::Rgb32
+    } else if bmp_dst.bit_count == 1 && mono_ddb_dst && bmp_dst.pixels == 0 {
+        // A new memory DC's 1x1 default bitmap (and a screen DC's) has no pixels here: never
+        // written through guest address 0 (issue 1857).
         crate::faked::faked!(
             "gdi32",
-            "StretchBlt/BitBlt other than SRCCOPY into a 32-bit bitmap: nothing drawn"
+            "StretchBlt/BitBlt into a DC's pixel-less 1-bit default bitmap: nothing drawn"
         );
         return true;
-    }
+    } else if bmp_dst.bit_count == 1 && mono_ddb_dst {
+        // Wine: nulldrv_StretchBlt gives a 1-bit DDB destination a one-entry table of the
+        // source DC's background colour, and dibdrv/primitives.c convert_to_1 (rgb_to_pixel_mono)
+        // makes a source pixel equal to that colour's pixel in the source white, any other
+        // black: the colour the source's pixel for the background colour reads as.
+        let bg = if mono_ddb_src {
+            [0xff; 3]
+        } else {
+            let px = super::fill::pixel_color(hdcSrc, &bmp_src, src_bk, src_bk, false).unwrap_or(0);
+            super::fill::pixel_to_colorref(&bmp_src, px).to_rgb()
+        };
+        DstFormat::MonoDdb { bg }
+    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
+        // Wine: convert_to_1 with the DIB's own two-entry table: the nearest entry.
+        DstFormat::Mono1
+    } else {
+        crate::faked::faked!(
+            "gdi32",
+            "StretchBlt/BitBlt other than SRCCOPY into a 32-bit or 1-bit bitmap: nothing drawn"
+        );
+        return true;
+    };
     // provenance: wine-informed dlls/win32u/bitblt.c NtGdiStretchBlt
     // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt: what is drawn where, as stretch_wine.rs's
     // port of Wine's visible rectangles, copy-or-stretch choice and stretch walk lays it out.
@@ -108,18 +142,38 @@ pub fn StretchBlt(
             "StretchBlt in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
         );
     }
-    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip);
+    if !matches!(into, DstFormat::Rgb32) && plan.combine.is_some() {
+        // Wine converts to 1 bit first and then ANDs or ORs the bits; here the colours are
+        // combined, then converted.
+        crate::faked::faked!(
+            "gdi32",
+            "StretchBlt shrinking into a 1-bit bitmap in BLACKONWHITE/WHITEONBLACK: colours combined before the 1-bit conversion"
+        );
+    }
+    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into);
     true
 }
 
-/// Draws `plan` from `bmp_src` (its pixels at its guest address) into `bmp_dst`, a 32-bit
-/// bitmap without a colour table, as SRCCOPY: StretchBlt's and StretchDIBits' pixel step.
+/// The destination formats draw_plan writes.
+#[derive(Clone, Copy)]
+enum DstFormat {
+    /// 32 bits without a colour table.
+    Rgb32,
+    /// A 1-bit DDB: white where the source colour is `bg`, black elsewhere.
+    MonoDdb { bg: [u8; 3] },
+    /// A 1-bit DIB: its nearest colour table entry.
+    Mono1,
+}
+
+/// Draws `plan` from `bmp_src` (its pixels at its guest address) into `bmp_dst` as `into`
+/// says, as SRCCOPY: StretchBlt's and StretchDIBits' pixel step.
 fn draw_plan(
     ctx: &mut Context,
     plan: &super::stretch_wine::Plan,
     bmp_src: &Bitmap,
     bmp_dst: &Bitmap,
     clip: &super::draw_clip::DrawClip,
+    into: DstFormat,
 ) {
     let (cols, rows) = (&plan.cols, &plan.rows);
     if cols.is_empty() || rows.is_empty() {
@@ -244,6 +298,22 @@ fn draw_plan(
             let Ok([r, g, b, a]) = <[u8; 4]>::try_from(v) else {
                 continue;
             };
+            let bit = match into {
+                DstFormat::Rgb32 => None,
+                DstFormat::MonoDdb { bg } => Some(u32::from([r, g, b] == bg)),
+                DstFormat::Mono1 => {
+                    Some(super::fill::colorref_to_pixel(bmp_dst, [r, g, b]).unwrap_or(0))
+                }
+            };
+            if let Some(bit) = bit {
+                super::fill::set_px(
+                    dst_row,
+                    usize::try_from(c.dst).unwrap_or(usize::MAX),
+                    1,
+                    bit,
+                );
+                continue;
+            }
             let px = if bmp_dst.bgrx {
                 [b, g, r, if raw32 { a } else { 0 }]
             } else {
@@ -536,6 +606,7 @@ pub fn StretchDIBits(
         &bmp_src,
         &bmp_dst,
         &super::draw_clip::DrawClip::none(),
+        DstFormat::Rgb32,
     );
     lines
 }

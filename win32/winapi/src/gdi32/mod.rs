@@ -118,6 +118,8 @@ mod tests_clip_draw;
 mod tests_clip_region;
 #[cfg(test)]
 mod tests_ddb_bits;
+#[cfg(test)]
+mod tests_mono_blit;
 pub use refusals::*;
 mod clip;
 pub use clip::*;

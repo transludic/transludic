@@ -92,7 +92,7 @@ fn nearest_index(table: &[COLORREF], [r, g, b]: [u8; 3]) -> u32 {
 /// 16 and BI_BITFIELDS: each colour's top bits in its mask; 8 and fewer: the nearest colour
 /// table entry. Wine: dlls/win32u/dibdrv/primitives.c colorref_to_pixel_888, _masks, _555,
 /// _colortable.
-fn colorref_to_pixel(bmp: &Bitmap, [r, g, b]: [u8; 3]) -> Option<u32> {
+pub(super) fn colorref_to_pixel(bmp: &Bitmap, [r, g, b]: [u8; 3]) -> Option<u32> {
     let (r32, g32, b32) = (u32::from(r), u32::from(g), u32::from(b));
     match bmp.bit_count {
         32 if !bmp.bitfields && !bmp.bgrx => Some(r32 | g32 << 8 | b32 << 16),
@@ -319,7 +319,7 @@ fn get_px(line: &[u8], x: usize, bpp: u32) -> u32 {
 }
 
 /// Sets pixel `x` of a row of `bpp` bits to `v`'s low `bpp` bits.
-fn set_px(line: &mut [u8], x: usize, bpp: u32, v: u32) {
+pub(super) fn set_px(line: &mut [u8], x: usize, bpp: u32, v: u32) {
     let mut put = |i: usize, keep: u8, b: u8| {
         if let Some(o) = line.get_mut(i) {
             *o = (*o & keep) | (b & !keep);
