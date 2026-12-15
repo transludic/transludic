@@ -214,3 +214,74 @@ fn arc_direction_and_metafile_save_dc() {
         },
     );
 }
+
+/// A callback address that isn't code: the walk stops with FALSE (Windows would fault calling
+/// it) and the DC's state is put back, instead of a panic.
+#[test]
+fn enum_enh_metafile_bad_callback() {
+    in_own_process(
+        concat!(module_path!(), "::enum_enh_metafile_bad_callback"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hmf = emf(ctx);
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            gdi32::SetBkColor(ctx, hdc, 0x0000_00ff);
+            let before = state(ctx, hdc);
+            assert_eq!(gdi32::EnumEnhMetaFile(ctx, hdc, hmf, 0, 0, RECT_AT), 0);
+            assert_eq!(state(ctx, hdc), before);
+            assert_eq!(gdi32::EnumEnhMetaFile(ctx, HDC::null(), hmf, 0, 0, 0), 0);
+        },
+    );
+}
+
+/// The palettes in this process.
+fn palettes() -> usize {
+    gdi32::lock()
+        .objects
+        .iter()
+        .filter(|(_, o)| matches!(o, gdi32::Object::Palette(_)))
+        .count()
+}
+
+/// An EMF that creates, selects and realizes a palette (metafile.c test_emf_palette's
+/// recording): each play deletes the palette it made, and the DC's own palette is selected
+/// again after the play.
+#[test]
+fn play_enh_metafile_palette_not_leaked() {
+    in_own_process(
+        concat!(module_path!(), "::play_enh_metafile_palette_not_leaked"),
+        || {
+            const LOGPAL_AT: u32 = 0x3d_0000;
+            const OBJ_PAL: u32 = 5;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mut lp = vec![0x00, 0x03, 8, 0];
+            for i in 0..8u8 {
+                lp.extend_from_slice(&[0x10 + i * 0x10, 0x20 + i * 0x10, 0x30 + i * 0x10, 0x04]);
+            }
+            assert!(crate::guest::write_bytes(&mut ctx.memory, LOGPAL_AT, &lp));
+            let pal = gdi32::CreatePalette(ctx, LOGPAL_AT);
+            assert!(!pal.is_null());
+            let mdc = gdi32::CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
+            assert!(!gdi32::SelectPalette(ctx, mdc, pal, false).is_null());
+            gdi32::RealizePalette(ctx, mdc);
+            let hmf = gdi32::CloseEnhMetaFile(ctx, mdc);
+            assert!(!hmf.is_null());
+
+            let default = gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::DEFAULT_PALETTE));
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let n = palettes();
+            for _ in 0..2 {
+                assert!(gdi32::PlayEnhMetaFile(ctx, hdc, hmf, RECT_AT));
+                assert_eq!(palettes(), n);
+                assert_eq!(gdi32::GetCurrentObject(ctx, hdc, OBJ_PAL), default);
+            }
+            // A DC with its own palette gets it back.
+            gdi32::SelectPalette(ctx, hdc, pal, false);
+            assert!(gdi32::PlayEnhMetaFile(ctx, hdc, hmf, RECT_AT));
+            assert_eq!(palettes(), n);
+            assert_eq!(gdi32::GetCurrentObject(ctx, hdc, OBJ_PAL), pal);
+        },
+    );
+}
