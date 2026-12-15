@@ -365,7 +365,9 @@ struct SrwExclusiveWaiter(u32);
 
 impl SrwExclusiveWaiter {
     fn new(srw: u32) -> Self {
-        *srw_exclusive_waiters().entry(srw).or_insert(0) += 1;
+        let mut w = srw_exclusive_waiters();
+        let n = w.entry(srw).or_insert(0);
+        *n = n.saturating_add(1);
         SrwExclusiveWaiter(srw)
     }
 }
@@ -607,7 +609,7 @@ const SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE: u32 = 4;
 
 /// The barrier's thread count, as the signed LONG it is.
 fn barrier_total(ctx: &Context, barrier: u32) -> i32 {
-    ctx.memory.read::<i32>(barrier + BARRIER_TOTAL)
+    ctx.memory.read::<i32>(barrier.wrapping_add(BARRIER_TOTAL))
 }
 
 // Wine: dlls/kernelbase/sync.c InitializeSynchronizationBarrier (a thread count <= 0 or a spin
@@ -633,7 +635,8 @@ pub fn InitializeSynchronizationBarrier(
         (BARRIER_WAITING, 0),
         (BARRIER_COMPLETE, 0),
     ] {
-        ctx.memory.write::<u32>(lpBarrier + offset, value);
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(offset), value);
     }
     true
 }
@@ -664,10 +667,13 @@ pub fn EnterSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32, dwFlags: u
     let locked = dwFlags & SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE == 0;
     if locked {
         ctx.memory
-            .atomic_fetch_add::<u32>(lpBarrier + BARRIER_LOCKS, 1);
+            .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_LOCKS), 1);
     }
     // The previous round's threads haven't all left yet.
-    let reached = |ctx: &Context| ctx.memory.read::<i32>(lpBarrier + BARRIER_REACHED);
+    let reached = |ctx: &Context| {
+        ctx.memory
+            .read::<i32>(lpBarrier.wrapping_add(BARRIER_REACHED))
+    };
     if reached(ctx) >= barrier_total(ctx, lpBarrier) {
         crate::gil::wait_until(
             None,
@@ -676,14 +682,15 @@ pub fn EnterSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32, dwFlags: u
         );
     }
     ctx.memory
-        .atomic_fetch_add::<u32>(lpBarrier + BARRIER_WAITING, 1);
+        .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_WAITING), 1);
     let n = ctx
         .memory
-        .atomic_fetch_add::<u32>(lpBarrier + BARRIER_REACHED, 1)
+        .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_REACHED), 1)
         .wrapping_add(1) as i32;
     let last = n >= barrier_total(ctx, lpBarrier);
     if last {
-        ctx.memory.write::<u32>(lpBarrier + BARRIER_COMPLETE, 1);
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(BARRIER_COMPLETE), 1);
         crate::gil::signal();
     } else {
         crate::gil::wait_until(
@@ -694,17 +701,19 @@ pub fn EnterSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32, dwFlags: u
     }
     let waiting = ctx
         .memory
-        .atomic_fetch_add::<u32>(lpBarrier + BARRIER_WAITING, u32::MAX)
+        .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_WAITING), u32::MAX)
         .wrapping_sub(1);
     if waiting == 0 {
-        ctx.memory.write::<u32>(lpBarrier + BARRIER_COMPLETE, 0);
-        ctx.memory.write::<u32>(lpBarrier + BARRIER_REACHED, 0);
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(BARRIER_COMPLETE), 0);
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(BARRIER_REACHED), 0);
         crate::gil::signal();
     }
     if locked {
         let left = ctx
             .memory
-            .atomic_fetch_add::<u32>(lpBarrier + BARRIER_LOCKS, u32::MAX)
+            .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_LOCKS), u32::MAX)
             .wrapping_sub(1);
         if left == 0 {
             crate::gil::signal();
@@ -722,7 +731,10 @@ pub fn DeleteSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32) -> bool {
     if lpBarrier == 0 {
         return true;
     }
-    let locks = |ctx: &Context| ctx.memory.read::<u32>(lpBarrier + BARRIER_LOCKS);
+    let locks = |ctx: &Context| {
+        ctx.memory
+            .read::<u32>(lpBarrier.wrapping_add(BARRIER_LOCKS))
+    };
     if locks(ctx) != 0 {
         crate::gil::wait_until(None, || (locks(ctx) == 0).then_some(()), || None);
     }
