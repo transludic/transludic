@@ -22,9 +22,10 @@ const MIPMAP: u32 = 0x40_0000;
 
 fn create(ctx: &mut Context, dd: u32, caps: u32) -> DD {
     ctx.memory[DESC..][..108].fill(0);
-    // dwSize; DDSD_CAPS | HEIGHT | WIDTH | BACKBUFFERCOUNT; 512x512; three back buffers.
+    // dwSize; DDSD_CAPS | HEIGHT | WIDTH | BACKBUFFERCOUNT; 64x64 (test_flip has 512x512;
+    // the test heap is 1 MB); three back buffers.
     ctx.memory
-        .write::<[u32; 6]>(DESC, [108, 0x1 | 0x2 | 0x4 | 0x20, 512, 512, 0, 3]);
+        .write::<[u32; 6]>(DESC, [108, 0x1 | 0x2 | 0x4 | 0x20, 64, 64, 0, 3]);
     ctx.memory.write::<u32>(DESC + 104, caps);
     IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0)
 }
