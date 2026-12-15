@@ -195,10 +195,13 @@ pub struct State {
     /// A real-mode program's instructions (linear address ranges) whose immediates its own
     /// `cs:[abs]` stores rewrite (see detect_smc16); codegen reads those from memory.
     pub smc_writable16: Vec<std::ops::Range<u32>>,
-    /// Branches (start addresses) whose target a store patches while codegen bakes the image's
-    /// target: miscompiled when the store runs (issue 1765), warned about once each (detect_smc,
-    /// detect_smc16).
+    /// Real-mode branches (start addresses) whose target a store patches while codegen bakes
+    /// the image's target: miscompiled when the store runs (issue 1765), warned about once each
+    /// (detect_smc16; real-mode code has no sites, so no variant either).
     pub smc_baked_branches: Vec<u32>,
+    /// (store, target) pairs already warned about as holding no translated code: detect_smc
+    /// runs twice with --functions (the 2nd gather), and warns once.
+    pub smc_warned_stores: Vec<(u32, u32)>,
 }
 
 /// Instructions the program rewrites, not only in their operands: a store hits an opcode,
@@ -233,6 +236,7 @@ impl Default for State {
             smc_observed: Default::default(),
             smc_writable16: Default::default(),
             smc_baked_branches: Default::default(),
+            smc_warned_stores: Default::default(),
         }
     }
 }
@@ -628,6 +632,54 @@ impl State {
         let _ = std::fs::write(path, out);
     }
 
+    /// The targets of patched branches (smc_branch_retarget) that discovery didn't decode:
+    /// candidates for another gather pass (main.rs, function mode), so the variant goes to
+    /// translated code. Runs detect_smc (generate runs it again).
+    pub fn smc_missing_targets(&mut self) -> Vec<u32> {
+        self.detect_smc();
+        self.smc_retargets()
+            .into_iter()
+            .map(|(_, t)| t)
+            .filter(|t| !self.blocks.contains_key(t))
+            .collect()
+    }
+
+    /// Function mode: a patched branch's other targets that discovery decoded become its edges
+    /// (jump_targets, which func::edges reads), so the variant reaches them through goto.
+    pub(crate) fn add_smc_retarget_edges(&mut self) {
+        for (b, t) in self.smc_retargets() {
+            if self.blocks.contains_key(&t) {
+                let v = self.jump_targets.entry(b).or_default();
+                if !v.contains(&t) {
+                    v.push(t);
+                }
+            }
+        }
+    }
+
+    /// Each patched branch's other targets (smc_branch_retarget) among the sites detect_smc
+    /// found, as (branch, target), sorted.
+    fn smc_retargets(&self) -> Vec<(u32, u32)> {
+        // Real mode makes no SmcSites (detect_smc16).
+        if matches!(self.module, Module::DOS(_)) {
+            return Vec::new();
+        }
+        let bits = self.module.bitness();
+        let mut v: Vec<(u32, u32)> = self
+            .smc_sites
+            .iter()
+            .flat_map(|s| {
+                s.variants[1..]
+                    .iter()
+                    .filter_map(|b| smc_branch_retarget(&s.variants[0], b, s.start, bits))
+                    .map(|t| (s.start, t))
+            })
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     /// Self-modifying code in a flat DOS program, or in a PE module the layout marks `smc`:
     /// instructions that store to a fixed address inside code (Build's A.ASM writes shift counts
     /// and table addresses into the operands of its inner loops; the Dark Engine VirtualProtects
@@ -694,6 +746,17 @@ impl State {
                                 let v = (x.immediate(1) as u32).to_le_bytes();
                                 stored.push((at, v[..size as usize].to_vec()));
                             }
+                            // `mov [abs], r` of a register holding a constant (Thief II's
+                            // `mov al, 0B0h; mov ds:[569ECFh], al` retargets a jg).
+                            if x.mnemonic() == iced_x86::Mnemonic::Mov
+                                && x.op_count() == 2
+                                && x.op1_kind() == iced_x86::OpKind::Register
+                                && size <= 4
+                                && let Some(&c) = consts.get(&x.op1_register())
+                            {
+                                let v = c.to_le_bytes();
+                                stored.push((at, v[..size as usize].to_vec()));
+                            }
                         }
                     }
                 }
@@ -702,21 +765,29 @@ impl State {
                 if placeholder_operand(x) {
                     targets.push((x.ip32(), x.len() as u32, x.ip32()));
                 }
-                // Track constants: a mov of an immediate sets one; any other write forgets it.
+                // Track constants (in 32-, 16- or 8-bit registers, keyed by the register): a mov
+                // of an immediate sets one; any other write to the register's family forgets it.
                 let set_const = x.mnemonic() == iced_x86::Mnemonic::Mov
                     && x.op0_kind() == iced_x86::OpKind::Register
-                    && x.op0_register().size() == 4
-                    && matches!(x.op1_kind(), iced_x86::OpKind::Immediate32);
+                    && x.op0_register().is_gpr()
+                    && x.op0_register().size() <= 4
+                    && matches!(
+                        x.op1_kind(),
+                        iced_x86::OpKind::Immediate8
+                            | iced_x86::OpKind::Immediate16
+                            | iced_x86::OpKind::Immediate32
+                    );
                 for u in info.info(x).used_registers() {
                     if !matches!(
                         u.access(),
                         iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead
                     ) {
-                        consts.remove(&u.register().full_register32());
+                        let w = u.register().full_register32();
+                        consts.retain(|r, _| r.full_register32() != w);
                     }
                 }
                 if set_const {
-                    consts.insert(x.op0_register(), x.immediate32());
+                    consts.insert(x.op0_register(), x.immediate(1) as u32);
                 }
             }
         }
@@ -785,20 +856,11 @@ impl State {
             self.smc_sites.iter().map(|s| s.start..s.end).collect();
         for (k, (at, size, from)) in targets.into_iter().enumerate() {
             let hit = overlapped(&instrs, at, size);
-            if hit.is_empty() && k < found {
+            if hit.is_empty() && k < found && !self.smc_warned_stores.contains(&(from, at)) {
                 log::warn!("smc: store at {from:x} to {at:x}, which holds no translated code");
+                self.smc_warned_stores.push((from, at));
             }
             for (start, end) in hit {
-                let b = self.mem.slice(start, end - start);
-                if smc_hits_branch_target(b, start, if m.bits == 64 { 64 } else { 32 }, at, size)
-                    && !self.smc_baked_branches.contains(&start)
-                {
-                    log::warn!(
-                        "smc: MISCOMPILE: store at {from:x} patches the target of the branch at \
-                         {start:x}, translated with the image's target (issue 1765)"
-                    );
-                    self.smc_baked_branches.push(start);
-                }
                 ranges.push(start..end);
             }
         }
@@ -809,7 +871,10 @@ impl State {
             m.writable = ranges;
         } else {
             // A PE module's writable sections stay writable (code found there may be patched).
+            // detect_smc may run twice (smc_missing_targets, then generate): no duplicates.
             m.writable.extend(ranges);
+            m.writable.sort_by_key(|r| (r.start, r.end));
+            m.writable.dedup();
         }
     }
 
@@ -914,6 +979,9 @@ impl State {
         self.module.check_mode(functions)?;
         self.dump_blocks();
         self.detect_smc();
+        if functions {
+            self.add_smc_retarget_edges();
+        }
         if REPORT_INDIRECT.load(std::sync::atomic::Ordering::Relaxed) {
             self.report_indirect(out_dir)?;
         }
@@ -991,8 +1059,7 @@ pub fn smc_fixed_bytes(bytes: &[u8], ip: u32, bits: u32) -> Vec<bool> {
         if co.has_displacement() {
             clear(co.displacement_offset(), co.displacement_size());
         }
-        // A branch's target is baked too, but isn't a site: detect_smc warns (issue 1765).
-        if co.has_immediate() && (smc_imm_read(&x, false) || is_direct_branch(&x)) {
+        if co.has_immediate() && smc_imm_read(&x, false) {
             clear(co.immediate_offset(), co.immediate_size());
         }
     }
@@ -1036,8 +1103,7 @@ fn smc_hits_branch_target(bytes: &[u8], ip: u32, bits: u32, at: u32, size: u32) 
 /// (get_op or patched_imm through smc_offsets/smc_offsets16), so a store into it needs no
 /// check; `real_mode` for real-mode code (block mode). Not:
 /// - a branch's target: iced reports near and far branch displacements as immediates, but
-///   codegen bakes the target (control_flow.rs jmp_target, func.rs near_target). It isn't a
-///   site either (smc_fixed_bytes): detect_smc warns of the miscompile (issue 1765);
+///   codegen bakes the target (control_flow.rs jmp_target, func.rs near_target; issue 1765);
 /// - an immediate a generator bakes (issue 1766): ret's count outside real mode (function
 ///   mode's stack analyses use it), MMX/SSE shuffle, compare and shift immediates, and a
 ///   second immediate (enter's nesting level, a far pointer's selector).
@@ -1053,6 +1119,29 @@ pub(crate) fn smc_imm_read(x: &iced_x86::Instruction, real_mode: bool) -> bool {
         return false;
     }
     !matches!(x.mnemonic(), M::Ret | M::Retf) || real_mode
+}
+
+/// The target of `variant` (at `ip`) when it is `orig`, a direct near jcc or jmp, with another
+/// displacement: a variant codegen translates by leaving for its target (func.rs), not in place.
+pub fn smc_branch_retarget(orig: &[u8], variant: &[u8], ip: u32, bits: u32) -> Option<u32> {
+    let one = |b: &[u8]| {
+        let mut d = iced_x86::Decoder::with_ip(bits, b, ip as u64, iced_x86::DecoderOptions::NONE);
+        let x = d.decode();
+        (!x.is_invalid() && x.len() == b.len()).then_some(x)
+    };
+    let (o, v) = (one(orig)?, one(variant)?);
+    let near = |x: &iced_x86::Instruction| {
+        (x.is_jcc_short_or_near() || x.is_jmp_short_or_near())
+            && matches!(
+                x.op0_kind(),
+                iced_x86::OpKind::NearBranch16 | iced_x86::OpKind::NearBranch32
+            )
+    };
+    (o.code() == v.code()
+        && near(&o)
+        && near(&v)
+        && v.near_branch_target() != o.near_branch_target())
+    .then(|| v.near_branch_target() as u32)
 }
 
 /// The end of the instructions decoded from `bytes` at `ip` when they end at or after `min_end`
@@ -1182,15 +1271,18 @@ pub fn smc_sites(
             b.iter().zip(fixed).map(|(&x, f)| f.then_some(x)).collect()
         };
         let mut keys = vec![key(&original)];
-        let mut variants = vec![original];
+        let mut variants = vec![original.clone()];
         for v in candidates(s, e) {
             let bounds = [e];
-            if smc_align(&v, s, bits, e, &bounds) != Some(e) {
-                continue;
-            }
-            let Some(v) = v.get(..(e - s) as usize).map(<[u8]>::to_vec) else {
+            let Some(head) = v.get(..(e - s) as usize) else {
                 continue;
             };
+            if smc_align(&v, s, bits, e, &bounds) != Some(e)
+                && smc_branch_retarget(&original, head, s, bits).is_none()
+            {
+                continue;
+            }
+            let v = head.to_vec();
             let k = key(&v);
             if !keys.contains(&k) {
                 keys.push(k);
