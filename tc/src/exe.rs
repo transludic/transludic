@@ -527,3 +527,7 @@ mod tests_le;
 #[cfg(test)]
 #[path = "exe_tests_load.rs"]
 mod tests_load;
+
+#[cfg(test)]
+#[path = "exe_tests_pe.rs"]
+mod tests_pe;

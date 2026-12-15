@@ -1170,6 +1170,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "tests_sections.rs"]
+mod tests_sections;
+
+#[cfg(test)]
 mod tests {
     use super::{MISSING, SOFT, SOFT_GPA, STUB_BASE, SoftExports, parse_u32, soft_line};
     use winapi::kernel32::DLLs;
