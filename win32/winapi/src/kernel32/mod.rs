@@ -9,6 +9,7 @@ mod cp1252_bestfit;
 mod cp437;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
+mod builtin_refs;
 mod cwd;
 mod datetime_format;
 #[cfg(test)]
@@ -27,6 +28,7 @@ mod fls;
 mod format_msg;
 mod ftime;
 mod heap;
+mod hlocal;
 mod image_file;
 mod iocb;
 mod ldr;
@@ -115,6 +117,8 @@ mod test_tmpdir;
 #[cfg(test)]
 mod tests_atom;
 #[cfg(test)]
+mod tests_builtin_unload;
+#[cfg(test)]
 mod tests_child;
 #[cfg(test)]
 mod tests_cmdline_peb;
@@ -150,6 +154,8 @@ mod tests_heap_inplace;
 mod tests_heapcreate;
 #[cfg(test)]
 mod tests_heapwalk;
+#[cfg(test)]
+mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
@@ -210,6 +216,8 @@ mod tests_tlj6;
 mod tests_tlj_review;
 #[cfg(test)]
 mod tests_valloc_fileview;
+#[cfg(test)]
+mod tests_veh;
 #[cfg(test)]
 mod tests_volguid;
 #[cfg(test)]

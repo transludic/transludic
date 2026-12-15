@@ -26,6 +26,8 @@ mod dpmi_realcode;
 mod dpmi_rmirq;
 mod dpmi_rmtick;
 mod exc;
+mod idle;
+mod idle_memspin;
 mod int21;
 mod isrstack;
 mod mouse_batch;

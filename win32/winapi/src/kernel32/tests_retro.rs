@@ -493,7 +493,9 @@ fn heap_calls_on_stray_pointers_and_full_heap() {
                 assert_eq!(last_error(), 87);
                 set_last_error(0xdeadbeef);
                 assert_eq!(GlobalReAlloc(&mut ctx, stray, 0x100, GMEM::MOVEABLE), 0);
-                assert_eq!(last_error(), 87);
+                // Wine dlls/kernelbase/memory.c LocalReAlloc: neither a heap block
+                // (HeapValidate) nor a handle (unsafe_mem_from_HLOCAL): ERROR_INVALID_HANDLE.
+                assert_eq!(last_error(), 6);
                 set_last_error(0xdeadbeef);
                 assert_eq!(HeapSize(&mut ctx, heap, 0, Ptr::new(stray)), u32::MAX);
                 assert_eq!(last_error(), 87);
