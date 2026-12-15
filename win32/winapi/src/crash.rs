@@ -129,7 +129,7 @@ fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
             write!(out, "{}\"{v:#x}\"", if n > 0 { "," } else { "" })?;
             n += 1;
         }
-        at += 4;
+        at = at.wrapping_add(4); // (at < end <= u32::MAX - 4)
     }
     out.write_str("]")
 }

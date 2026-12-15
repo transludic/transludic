@@ -343,18 +343,19 @@ pub(crate) fn send_kind<R>(wide: bool, f: impl FnOnce() -> R) -> R {
 
 /// The last window-procedure calls (window, message, wParam, lParam), for the exit report
 /// (crash::report_exit, deusex-web issue 1858): what the program was handling when it quit.
-/// A ring of RECENT_MESSAGES; `.1` is where the next one goes.
+/// At most RECENT_MESSAGES, oldest first.
 const RECENT_MESSAGES: usize = 8;
-static RECENT: std::sync::Mutex<([[u32; 4]; RECENT_MESSAGES], usize)> =
-    std::sync::Mutex::new(([[0; 4]; RECENT_MESSAGES], 0));
+static RECENT: std::sync::Mutex<std::collections::VecDeque<[u32; 4]>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
 
 fn note_message(hwnd: u32, msg: u32, w: u32, l: u32) {
     let mut r = RECENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let at = r.1 % RECENT_MESSAGES;
-    r.0[at] = [hwnd, msg, w, l];
-    r.1 = r.1.wrapping_add(1);
+    if r.len() >= RECENT_MESSAGES {
+        r.pop_front();
+    }
+    r.push_back([hwnd, msg, w, l]);
 }
 
 /// The last window-procedure calls, oldest first, as a JSON array of
@@ -363,12 +364,9 @@ pub(crate) fn recent_messages_json() -> String {
     let r = RECENT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let n = r.1.min(RECENT_MESSAGES);
-    let items: Vec<String> = (0..n)
-        .map(|i| {
-            let [h, m, w, l] = r.0[(r.1.wrapping_sub(n) + i) % RECENT_MESSAGES];
-            format!("\"{h:#x} {m:#x} {w:#x} {l:#x}\"")
-        })
+    let items: Vec<String> = r
+        .iter()
+        .map(|[h, m, w, l]| format!("\"{h:#x} {m:#x} {w:#x} {l:#x}\""))
         .collect();
     format!("[{}]", items.join(","))
 }
