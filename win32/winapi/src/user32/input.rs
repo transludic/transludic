@@ -1150,7 +1150,7 @@ pub fn VkKeyScanExW(ctx: &mut Context, ch: u16, _dwhkl: u32) -> i16 {
 
 /// The character a key makes given a keyboard state (non-NULL): none for a key-up scan code
 /// (bit 15) or a key the US layout gives none.
-// provenance: wine-informed dlls/win32u/input.c NtUserToUnicodeEx (scan & 0x8000: key up)
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (scan & 0x8000: key up)
 fn key_char(ctx: &Context, virt: u32, scan: u32, state: u32) -> Option<u8> {
     if scan & 0x8000 != 0 {
         return None;
@@ -1162,7 +1162,7 @@ fn key_char(ctx: &Context, virt: u32, scan: u32, state: u32) -> Option<u8> {
 /// ToUnicodeEx: the key's character into `pwszBuff` (NUL-terminated when there's room), 1,
 /// or 0 with an empty string; 0 for a NULL state or a zero size (nothing written). Every
 /// layout is the US one, which has no dead keys (no -1 or 2+).
-// provenance: wine-informed dlls/win32u/input.c NtUserToUnicodeEx (kbdus_tables path)
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (the kbdus_tables path)
 #[win32_derive::dllexport]
 pub fn ToUnicodeEx(
     ctx: &mut Context,
