@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import { exeBase, setVariant, wasmBase } from "./config.js";
 import { diag, installDiag } from "./diag.js";
 import { loadModule } from "./modload.js";
+import { trapFields } from "./trapreport.js";
 
 installDiag("program worker");
 
@@ -39,20 +40,17 @@ let clockOrigin = performance.timeOrigin;
 function stopped(err: unknown): void {
   if (ended) return;
   ended = true;
-  const msg = String(err);
-  const kind = err instanceof RangeError || /call stack|stack size|stack overflow|too much recursion/i.test(msg)
-    ? "stack"
-    : /out of memory|allocation failed|could not allocate/i.test(msg) ? "oom" : "trap";
-  const fields: Record<string, unknown> = { kind, msg };
+  let guest: Record<string, unknown> | undefined;
   try {
     const ptr = program?.crash_context?.();
     if (ptr && programMemory) {
       const bytes = new Uint8Array(programMemory.buffer, ptr, program.crash_context_len()).slice();
-      Object.assign(fields, JSON.parse(new TextDecoder().decode(bytes)), { kind, msg });
+      guest = JSON.parse(new TextDecoder().decode(bytes));
     }
   } catch {
     // The state is a bonus: the failure is reported without it.
   }
+  const fields = trapFields(err, guest);
   self.postMessage({ func: "report", args: ["fail", JSON.stringify(fields)], retAddr: 0 });
 }
 

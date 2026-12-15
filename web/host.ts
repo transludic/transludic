@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
+import { discreteWheel, WheelNotches } from "./wheel.js";
 import { eventAge } from "./eventage.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
@@ -22,7 +23,7 @@ import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
-import { Presenter } from "./present.js";
+import { Presenter, unknownSurface } from "./present.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
@@ -393,17 +394,16 @@ class MessageQueue implements PadSink {
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
-    // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
+    // lists scroll. One browser click is one notch (wheel.ts, issue 1796).
     dom.onwheel = (e) => {
       e.preventDefault();
-      this.wheelPx -= e.deltaMode === 0 ? e.deltaY : e.deltaY * WHEEL_PX;
-      const notches = Math.trunc(this.wheelPx / WHEEL_PX);
-      if (!notches) return;
-      this.wheelPx -= notches * WHEEL_PX;
-      this.wheel(notches);
+      // (deltaMode first: Firefox reports lines only to a page that reads it before deltaY.)
+      const mode = e.deltaMode;
+      const notches = -this.wheelNotches.take(e.deltaY, mode, discreteWheel(e, mode));
+      if (notches) this.wheel(notches);
     };
   }
-  private wheelPx = 0;
+  private wheelNotches = new WheelNotches();
   /** Motion under pointer lock, taken as it arrives (not as the lock is when the program polls).
    * Moves the program hasn't taken yet add up into one message: each message is a round trip
    * from the program's worker to the page, and a fast mouse sends more moves than the program has
@@ -808,9 +808,17 @@ class MessageQueue implements PadSink {
     // Escape (its menu) is what the player meant, so send one. But only for a loss Escape explains:
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
     // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
+    // (Nor when the locked canvas left the page: gl_run's swap to the GL canvas, issue 1793.)
+    let locked: Element | null = null;
     document.addEventListener("pointerlockchange", () => {
       this.fresh = true;
-      if (document.pointerLockElement) return;
+      const was = locked;
+      locked = document.pointerLockElement;
+      if (locked) return;
+      if (was && !was.isConnected) {
+        console.log("pointer lock lost with its canvas replaced: no Escape sent to the game");
+        return;
+      }
       const now = performance.now();
       if (now - this.lastEscape < 200) return;
       if (now - this.lastOtherKey < 300 || document.hidden || !document.hasFocus()) {
@@ -866,8 +874,6 @@ const centroid = (at: Map<number, [number, number]>): [number, number] => {
 const TOUCH_HOLD_MS = Number(new URLSearchParams(window.location.search).get("touchhold") ?? 350);
 /** How far (canvas pixels) a finger may wander and still tap. */
 const TOUCH_SLOP = 10;
-/** Wheel pixels (trackpad scrolling) to a notch. */
-const WHEEL_PX = 40;
 
 /** An iPad or iPhone. iPadOS Safari presents itself as a Mac; its touch points give it away. */
 const APPLE_MOBILE =
@@ -1162,6 +1168,12 @@ class Host implements exe.WasmHost {
     return id;
   }
 
+  /** The program released surface `id` (wasm.rs Surface's drop; deusex-web issue 1792). */
+  free_surface(id: number): void {
+    if (this.presenter) this.presenter.freeSurface(id);
+    else this.surfaces.delete(id);
+  }
+
   /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
    * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
   private presenter: Presenter | undefined;
@@ -1250,7 +1262,8 @@ class Host implements exe.WasmHost {
     if (this.presenter) {
       this.presenter.show(surface_id);
     } else {
-      const surface = this.surfaces.get(surface_id)!;
+      const surface = this.surfaces.get(surface_id);
+      if (!surface) return unknownSurface("show", surface_id);
       // Input maps to the frame's pixels (a DirectDraw display mode may differ from the
       // window's size).
       setGameSize(this.window_!, surface.width, surface.height);
@@ -1310,7 +1323,8 @@ class Host implements exe.WasmHost {
   }
 
   private putPixels(id: number, rgba: Uint8ClampedArray<ArrayBuffer>) {
-    const surface = this.surfaces.get(id)!;
+    const surface = this.surfaces.get(id);
+    if (!surface) return unknownSurface("pixels", id);
     surface.getContext("2d")!.putImageData(new ImageData(rgba, surface.width), 0, 0);
   }
 
@@ -2179,10 +2193,11 @@ async function main() {
   if (beacon && start) {
     beacon.bytes = () => start.received;
     start.onDone = () => beacon.ready();
+    start.onFailed = () => beacon.failed();
     beacon.play(await returning!);
   }
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
-  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed())) setVariant("cov");
+  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed(params))) setVariant("cov");
   telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
   load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
@@ -2217,7 +2232,7 @@ async function main() {
       start.frame();
       beacon?.firstFrame();
     };
-    host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
+    host.onWorkerError = (json) => start.workerFailed(json);
   }
   host.pause = new Pause((text) => host.console_write(text + "\n"));
   host.pause.onChange = (paused) => host.messageQueue.nudge(paused);

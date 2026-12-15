@@ -270,9 +270,14 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                     );
                 }
                 if k.specular_enable {
+                    let power0 = if k.legacy_lighting {
+                        format!(" && {power} > 0.0")
+                    } else {
+                        String::new()
+                    };
                     let _ = writeln!(
                         s,
-                        "        if (dot(dir, normal) > 0.0 && t > 0.0) {{ specular += pow(t, {power}) * {ls} * att; }}"
+                        "        if (dot(dir, normal) > 0.0 && t > 0.0{power0}) {{ specular += pow(t, {power}) * {ls} * att; }}"
                     );
                 }
             };
@@ -287,15 +292,40 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                     }
                     s.push_str("    }\n");
                 }
+                4 => {
+                    // D3DLIGHT_PARALLELPOINT, as ffp.rs.
+                    let _ = writeln!(
+                        s,
+                        "    {{ ambient += {la}.xyz; att = 1.0; dir = ffp_normalize({lp}.xyz);"
+                    );
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
                 _ => {
                     let _ = writeln!(
                         s,
                         "    dir = {lp}.xyz - ec_pos.xyz;
-    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;
-    if (dst.y <= {lt}.x) {{
+    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;"
+                    );
+                    if k.legacy_lighting {
+                        // As ffp.rs: Wine's legacy (ddraw before 7) attenuation.
+                        let _ = writeln!(
+                            s,
+                            "    dst.y = ({lt}.x - dst.y) / {lt}.x; dst.z = dst.y * dst.y;
+    if (dst.y > 0.0) {{
+        dir = ffp_normalize(dir);
+        att = dot(dst, {lt}.yzw);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "    if (dst.y <= {lt}.x) {{
         dir = ffp_normalize(dir);
         att = 1.0 / dot(dst, {lt}.yzw);"
-                    );
+                        );
+                    }
                     if ty == 2 {
                         let _ = writeln!(
                             s,

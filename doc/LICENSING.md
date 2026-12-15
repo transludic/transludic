@@ -106,6 +106,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/user32/dialog_wine.rs | the message box: MSGBOX template, MSGBOX_OnInit's buttons and layout, MSGBOX_DlgProc (port) | dlls/user32/msgbox.c, dlls/user32/user32.rc |
 | win32/winapi/src/user32/text.rs | DrawText and tabbed text, function by function (port) | dlls/user32/text.c |
 | win32/winapi/src/user32/wnd.rs | `min_max_info`: get_min_max_info, line by line (port, in part; issue 1447) | dlls/win32u/window.c |
+| win32/winapi/src/kernel32/hlocal.rs | moveable memory: LocalAlloc, LocalFree, LocalLock, LocalReAlloc, LocalUnlock, GlobalAlloc, GlobalUnlock, GlobalReAlloc, GlobalFlags, LocalFlags, LocalHandle, LocalSize (port, in part) | dlls/kernelbase/memory.c, dlls/kernel32/heap.c |
 | win32/winapi/src/kernel32/format_msg.rs | the message formatter: RtlFormatMessageEx, add_format, get_arg (in part; judgement) | dlls/ntdll/rtlstr.c, dlls/kernelbase/locale.c |
 | win32/winapi/src/gdi32/font.rs | the font metric formulas (in part; judgement) | dlls/win32u/freetype.c, dlls/win32u/font.c |
 | gdi32/text.rs | `enum_entry` (in part) | dlls/win32u/font.c |
@@ -133,7 +134,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3dim/light.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/light.c |
 | win32/winapi/src/d3dim/material.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/material.c |
 | win32/winapi/src/d3dim/mod.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/main.c, dlls/ddraw/utils.c |
-| win32/winapi/src/d3dim/texture.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/surface.c |
+| win32/winapi/src/d3dim/texture.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/surface.c, dlls/ddraw/device.c (d3d_device3_GetTexture) |
 | win32/winapi/src/d3dim/vertex.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/wined3d/device.c |
 | win32/winapi/src/d3dim/viewport.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/viewport.c |
 | win32/winapi/src/ddraw/flip_chain.rs (when present) | the whole file: flip-chain attach, detach, back buffer counts and release cleanup (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
@@ -151,6 +152,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/strftime.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/time.c |
 | win32/winapi/src/opengl32/pixelformat.rs (when present) | `choose` (port; comes with glcov2-fixes) | dlls/opengl32/wgl.c |
 | win32/winapi/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
+| win32/winapi/src/user32/dce.rs (when present) | (port; comes with u32wl2-fixes) | dlls/win32u/dce.c |
 | win32/winapi/src/kernel32/memstatus_wine.rs (when present) | (port; comes with k32cov2-fixes) | dlls/kernel32/heap.c GlobalMemoryStatus |
 | win32/winapi/src/kernel32/console_wine.rs (when present) | (port; comes with jksw3-fixes) | programs/conhost/conhost.c, dlls/kernelbase/console.c |
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |
@@ -196,7 +198,7 @@ file-level summary.
     wgpu files, and d3dx9_27's compile, mod, sdk and store.
   - **Input and sound:** dinput, dinput8, dsound, dsound8, dsound_propset, xinput1_3, winmm/.
   - **GDI:** gdi32/ (except font.rs and text.rs), msimg32.
-  - **Kernel and user:** kernel32/ (except format_msg.rs), user32/ (except text.rs, dialog_wine.rs, and wnd.rs's `min_max_info`).
+  - **Kernel and user:** kernel32/ (except format_msg.rs and hlocal.rs), user32/ (except text.rs, dialog_wine.rs, and wnd.rs's `min_max_info`).
   - **C runtime:** msvcrt/'s heap, math, mod, setjmp, startup, stdio, time and version.
   - **Other small DLLs:** advapi32, avifil32, comctl32, comdlg32, crypt32, imagehlp, iphlpapi, ole32,
     oleaut32, shell32, shlwapi, urlmon, version, wininet, wintrust, ws2_32, wsock32 and the rest.
