@@ -28,6 +28,8 @@ mod dpmi_rmtick;
 mod exc;
 mod int21;
 mod isrstack;
+mod mouse_batch;
+mod mouse_rmcode;
 mod pace;
 mod planar;
 mod ports;
