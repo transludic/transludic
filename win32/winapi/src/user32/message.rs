@@ -549,6 +549,18 @@ impl MessageQueue {
     }
 
     pub(super) fn enqueue_message(&mut self, msg: host::Message) {
+        // The mouse's own movement, for a WM_INPUT (rawinput.rs): before the cursor moves.
+        let motion = {
+            let mouse = &state().input.borrow().mouse;
+            match &msg {
+                host::Message::MouseMotion(dx, dy) => (*dx, *dy),
+                host::Message::MouseMove(m) => (
+                    (m.x as i32).wrapping_sub(mouse.x),
+                    (m.y as i32).wrapping_sub(mouse.y),
+                ),
+                _ => (0, 0),
+            }
+        };
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),
@@ -670,7 +682,7 @@ impl MessageQueue {
         if msg.message == WM::QUIT as u32 {
             self.set_quit(msg);
         } else {
-            self.push_back(msg, hardware_bits(msg.message));
+            self.push_input(msg, motion, 0);
         }
     }
 
@@ -868,7 +880,33 @@ impl MessageQueue {
         // MSDN WM_MOUSEWHEEL: lParam is the cursor's screen position.
         msg.lParam = (msg.pt.y as u16 as u32) << 16 | msg.pt.x as u16 as u32;
         drop(input);
-        self.push_back(msg, QS_MOUSEBUTTON);
+        self.push_input(msg, (0, 0), delta);
+    }
+
+    /// Queue input message `msg`, after the WM_INPUT of a registered raw input device and
+    /// unless that device dropped legacy messages (rawinput.rs; Wine: server/queue.c).
+    fn push_input(&mut self, msg: MSG, motion: (i32, i32), wheel: i32) {
+        let raw = super::rawinput::for_message(
+            msg.hwnd.to_raw(),
+            msg.message,
+            msg.wParam,
+            msg.lParam,
+            motion,
+            wheel,
+        );
+        if let Some((hwnd, wParam, lParam)) = raw {
+            let raw = MSG {
+                hwnd: HWND::from_raw(hwnd),
+                message: super::rawinput::WM_INPUT,
+                wParam,
+                lParam,
+                ..msg
+            };
+            self.push_back(raw, QS_RAWINPUT);
+        }
+        if !super::rawinput::no_legacy(msg.message) {
+            self.push_back(msg, hardware_bits(msg.message));
+        }
     }
 
     fn msg_from_message(&self, message: host::Message) -> MSG {

@@ -38,6 +38,7 @@ mod tests_fullscreen;
 #[cfg(test)]
 mod window_tree_tests;
 pub use mfc::*;
+pub use rawinput::*;
 #[cfg(test)]
 mod fillrect_tests;
 pub(crate) mod guestmem;
@@ -77,6 +78,7 @@ mod oem;
 pub(crate) mod paint;
 #[cfg(test)]
 mod queue_status_tests;
+pub(crate) mod rawinput;
 mod rect;
 mod resource;
 pub(crate) mod script;
@@ -136,6 +138,8 @@ mod tests_msgbox_modal;
 mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
+#[cfg(test)]
+mod tests_rawinput;
 #[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
