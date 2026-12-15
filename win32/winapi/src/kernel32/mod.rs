@@ -157,6 +157,8 @@ mod tests_load_file;
 #[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
+mod tests_mapping_protect;
+#[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
 mod tests_minor_review;
