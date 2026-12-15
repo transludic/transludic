@@ -67,6 +67,9 @@ struct Dce {
     /// The visible rectangle (client coordinates) and the client rectangle it was computed for
     /// (gdi32 clip.rs vis_rect); None: the client area.
     vis: Option<(RECT, RECT)>,
+    /// Made for the desktop window (a screen DC): reused for the desktop only, as a window's
+    /// DC draws into the window's pixels.
+    screen: bool,
 }
 
 static DCES: Mutex<Vec<Dce>> = Mutex::new(Vec::new());
@@ -151,7 +154,9 @@ fn visible_rect(dce: &Dce) -> Option<RECT> {
             vis = offset(&a, x.wrapping_neg(), y.wrapping_neg());
             changed = true;
         }
-    } else if let Some(paint) = dce.paint {
+    }
+    if let Some(paint) = dce.paint {
+        // (BeginPaint's update clip, for a CS_PARENTDC window too.)
         vis = intersect(&vis, &paint);
         changed = true;
     }
@@ -169,9 +174,16 @@ fn visible_rect(dce: &Dce) -> Option<RECT> {
             if dce.flags & DCX_INTERSECTRGN != 0 {
                 vis = intersect(&vis, &b);
                 changed = true;
-            } else if dce.flags & DCX_EXCLUDERGN != 0 && intersect(&vis, &b) == vis {
-                vis = RECT::default();
-                changed = true;
+            } else if dce.flags & DCX_EXCLUDERGN != 0 {
+                if intersect(&vis, &b) == vis {
+                    vis = RECT::default();
+                    changed = true;
+                } else {
+                    crate::faked::faked!(
+                        "user32",
+                        "GetDCEx(DCX_EXCLUDERGN): a region that doesn't cover the visible area isn't cut out of it"
+                    );
+                }
             }
         }
     }
@@ -183,8 +195,14 @@ fn update_visible_region(dce: &mut Dce) {
     let client = super::client_rect_of(HWND::from_raw(dce.hwnd));
     dce.vis = visible_rect(dce).map(|v| (v, client));
     if let Some(dc) = gdi32::lock().dcs.get_mut(dce.hdc) {
-        dc.hwnd = dce.hwnd;
+        dc.hwnd = gdi_hwnd(dce.hwnd);
     }
+}
+
+/// The window gdi32 sees a DCE's DC drawing into: none for the desktop's (GetDC(NULL) is a
+/// screen DC, as main had it: OpenGL pixel formats and clip.rs treat it as no window's).
+fn gdi_hwnd(hwnd: u32) -> u32 {
+    if hwnd == DESKTOP_HWND { 0 } else { hwnd }
 }
 
 /// gdi32 clip.rs vis_rect: the visible rectangle of a DCE's DC while its window's client
@@ -260,6 +278,12 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
             }
         }
     }
+    if flags & (DCX_CLIPCHILDREN | DCX_CLIPSIBLINGS) != 0 {
+        crate::faked::faked!(
+            "user32",
+            "GetDCEx(DCX_CLIPCHILDREN/DCX_CLIPSIBLINGS): children and siblings aren't cut out of the visible area"
+        );
+    }
     const CLIP_FLAGS: u32 = DCX_PARENTCLIP | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN | DCX_WINDOW;
     const USER_FLAGS: u32 = CLIP_FLAGS | DCX_NORESETATTRS;
 
@@ -295,6 +319,7 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
                         paint: None,
                         disabled: None,
                         vis: None,
+                        screen: desktop,
                     });
                     list.len().saturating_sub(1)
                 }
@@ -319,7 +344,7 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
             let mut found = None;
             let mut empty = None;
             for (i, d) in list.iter().enumerate() {
-                if d.kind != Kind::Cache || d.in_use {
+                if d.kind != Kind::Cache || d.in_use || d.screen != desktop {
                     continue;
                 }
                 if d.hwnd == 0 {
@@ -344,23 +369,57 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
                     }
                     i
                 }
-                None => {
-                    drop(list);
-                    let hdc = new_dc(ctx, hwnd);
-                    list = dces();
-                    list.push(Dce {
-                        hdc,
-                        kind: Kind::Cache,
-                        hwnd,
-                        in_use: true,
-                        flags: DCX_CACHE,
-                        clip_rgn: 0,
-                        paint: None,
-                        disabled: None,
-                        vis: None,
-                    });
-                    list.len().saturating_sub(1)
-                }
+                None => usize::MAX,
+            }
+        }
+    };
+    // A reused entry whose DC is gone (deleted behind our back) is dropped for a new one.
+    let index = if list
+        .get(index)
+        .is_some_and(|d| gdi32::lock().dcs.get(d.hdc).is_some())
+    {
+        index
+    } else {
+        if index < list.len() {
+            list.remove(index);
+            update = true;
+        }
+        match window_kind.filter(|_| flags & DCX_CACHE == 0) {
+            Some(kind) => {
+                drop(list);
+                let hdc = new_dc(ctx, hwnd);
+                list = dces();
+                list.push(Dce {
+                    hdc,
+                    kind,
+                    hwnd,
+                    in_use: true,
+                    flags: DCX_NORESETATTRS,
+                    clip_rgn: 0,
+                    paint: None,
+                    disabled: None,
+                    vis: None,
+                    screen: desktop,
+                });
+                list.len().saturating_sub(1)
+            }
+            None => {
+                drop(list);
+                let hdc = new_dc(ctx, hwnd);
+                list = dces();
+                list.push(Dce {
+                    hdc,
+                    kind: Kind::Cache,
+                    hwnd,
+                    in_use: true,
+                    flags: DCX_CACHE,
+                    clip_rgn: 0,
+                    paint: None,
+                    disabled: None,
+                    vis: None,
+                    screen: desktop,
+                });
+                list.len().saturating_sub(1)
             }
         }
     };
@@ -387,7 +446,10 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
     // A DC whose window changed size is dirty (invalidate_dce): recomputed.
     let client = super::client_rect_of(HWND::from_raw(hwnd));
     let dirty = d.vis.is_some_and(|(_, at)| at != client)
-        || gdi32::lock().dcs.get(hdc).is_some_and(|dc| dc.hwnd != hwnd);
+        || gdi32::lock()
+            .dcs
+            .get(hdc)
+            .is_some_and(|dc| dc.hwnd != gdi_hwnd(hwnd));
     if dirty {
         d.paint = None;
         update = true;
@@ -421,7 +483,9 @@ pub fn release_dc(ctx: &mut Context, hdc: HDC, end_paint: bool) -> bool {
         rgn = std::mem::take(&mut d.clip_rgn);
         d.flags &= !(DCX_EXCLUDERGN | DCX_INTERSECTRGN);
         d.paint = None;
-        d.vis = None;
+        // What is left (a CS_PARENTDC window's parent clip) stays for the DC's next use.
+        let client = super::client_rect_of(HWND::from_raw(d.hwnd));
+        d.vis = visible_rect(d).map(|v| (v, client));
     }
     if d.flags & DCX_NORESETATTRS == 0 {
         // DCHF_RESETDC: the DC's attributes go back to a new DC's.
@@ -453,6 +517,9 @@ fn disable(gdi: &mut gdi32::Lock, hdc: HDC, hwnd: u32) -> Option<DC> {
 /// DCHF_RESETDC: a new DC's attributes, keeping the pixels and the window.
 fn reset_dc(hdc: HDC) {
     gdi32::forget_dc_clip(hdc);
+    // (The selected palette and the SaveDC levels go too, as a new DC has none.)
+    gdi32::forget_dc_palette(hdc);
+    gdi32::forget_dc_levels(hdc);
     let mut gdi = gdi32::lock();
     if let Some(dc) = gdi.dcs.get_mut(hdc) {
         let mut fresh = DC::new(dc.bitmap.0, dc.bitmap.1.clone());
@@ -481,6 +548,36 @@ pub fn window_from_dc(hdc: HDC) -> u32 {
         .map_or(0, |d| d.hwnd)
 }
 
+/// Wine: delete_dce (gdi32 DeleteDC's DCHC_DELETEDC hook): None for a DC that isn't a DCE;
+/// Some(false) for an own or class DC, which can't be deleted; Some(true) for a cache DC, whose
+/// entry goes (a released one is put back in gdi32's table so DeleteDC frees it).
+pub(crate) fn delete_dce(hdc: HDC) -> Option<bool> {
+    let mut list = dces();
+    let i = list.iter().position(|d| d.hdc == hdc)?;
+    if list.get(i).is_some_and(|d| d.kind != Kind::Cache) {
+        log::warn!(
+            "DeleteDC({:#x}): an application tried to delete an owned DC",
+            hdc.to_raw()
+        );
+        return Some(false);
+    }
+    let d = list.remove(i);
+    drop(list);
+    if let Some(dc) = d.disabled {
+        let mut gdi = gdi32::lock();
+        gdi.dcs.set(hdc, dc);
+        let raw = hdc.to_raw();
+        gdi.released.retain(|&(h, _)| h != raw);
+    }
+    Some(true)
+}
+
+/// How many DC entries there are (tests: WM_PAINT doesn't leak them).
+#[cfg(test)]
+pub(crate) fn dce_count() -> usize {
+    dces().len()
+}
+
 /// Whether `hdc` is one of the DCEs (ReleaseDC of anything else is FALSE).
 pub fn is_dce(hdc: HDC) -> bool {
     dces().iter().any(|d| d.hdc == hdc)
@@ -490,6 +587,7 @@ pub fn is_dce(hdc: HDC) -> bool {
 /// go (it keeps its attributes), and cache DCs it holds are released and disabled.
 pub fn forget_window(hwnd: u32) {
     let mut own = Vec::new();
+    let mut rgns = Vec::new();
     let mut list = dces();
     list.retain_mut(|d| {
         if d.kind == Kind::Own(hwnd) {
@@ -500,6 +598,10 @@ pub fn forget_window(hwnd: u32) {
             d.hwnd = 0;
             d.paint = None;
             d.vis = None;
+            // The window's GetDCEx region goes with it (release_dc's delete_clip_rgn), not to
+            // the entry's next window.
+            rgns.push(std::mem::take(&mut d.clip_rgn));
+            d.flags &= !(DCX_EXCLUDERGN | DCX_INTERSECTRGN);
             let mut gdi = gdi32::lock();
             if let Some(dc) = gdi.dcs.get_mut(d.hdc) {
                 dc.hwnd = 0;
@@ -515,6 +617,9 @@ pub fn forget_window(hwnd: u32) {
     let mut gdi = gdi32::lock();
     for (hdc, rgn) in own {
         gdi.release_dc(hdc);
+        rgns.push(rgn);
+    }
+    for rgn in rgns {
         if rgn != 0 {
             gdi.objects.remove(gdi32::HGDIOBJ::from_raw(rgn));
         }
@@ -565,11 +670,34 @@ fn subtract_box(a: &RECT, b: &RECT) -> RECT {
     r
 }
 
+/// Wine: dlls/win32u/dce.c NtUserScrollDC: the bits that land on `dst` (device coordinates of the
+/// window's client area) come from `dst` moved back by (dx, dy). Through a memory DC, so the
+/// overlapping copy reads the old pixels.
+fn move_pixels(ctx: &mut Context, hwnd: u32, dst: &RECT, dx: i32, dy: i32) {
+    let w = dst.right.saturating_sub(dst.left);
+    let h = dst.bottom.saturating_sub(dst.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    const SRCCOPY: u32 = 0x00cc_0020;
+    let hdc = get_dc_ex(ctx, hwnd, 0, DCX_CACHE);
+    let mem = gdi32::CreateCompatibleDC(ctx, hdc);
+    let bmp = gdi32::CreateCompatibleBitmap(ctx, hdc, w, h);
+    let old = gdi32::SelectObject(ctx, mem, bmp);
+    let (sx, sy) = (dst.left.wrapping_sub(dx), dst.top.wrapping_sub(dy));
+    gdi32::BitBlt(ctx, mem, 0, 0, w, h, hdc, sx, sy, SRCCOPY);
+    gdi32::BitBlt(ctx, hdc, dst.left, dst.top, w, h, mem, 0, 0, SRCCOPY);
+    gdi32::SelectObject(ctx, mem, old);
+    gdi32::DeleteObject(ctx, bmp);
+    gdi32::DeleteDC(ctx, mem);
+    release_dc(ctx, hdc, false);
+}
+
 /// Wine: dlls/win32u/dce.c NtUserScrollWindowEx (and NtUserScrollDC's update area): what the
 /// scroll uncovers inside the clip rectangle is invalidated; with SW_NODCCACHE (ScrollWindow) the
-/// rectangles are in the window DC's logical units. Faked: the pixels aren't moved, the window's
-/// pending update region isn't scrolled with them, and children aren't moved
-/// (SW_SCROLLCHILDREN). NULLREGION or SIMPLEREGION: whether the window had an update region.
+/// rectangles are in the window DC's logical units. The pixels in the scroll area move (NtUserScrollDC's
+/// BitBlt). Faked: the window's pending update region isn't scrolled with them, and children
+/// aren't moved (SW_SCROLLCHILDREN). NULLREGION or SIMPLEREGION: whether the window had an update region.
 pub fn scroll_window_ex(
     ctx: &mut Context,
     hwnd: u32,
@@ -583,7 +711,7 @@ pub fn scroll_window_ex(
     const SIMPLEREGION: i32 = 2;
     crate::faked::faked!(
         "user32",
-        "ScrollWindowEx: the pixels, the update region and child windows aren't moved; the uncovered area is invalidated"
+        "ScrollWindowEx: the update region and child windows aren't moved with the pixels"
     );
     let rdw = if flags & SW_ERASE != 0 && flags & SW_INVALIDATE != 0 {
         super::paint::RDW_INVALIDATE | super::paint::RDW_ERASE
@@ -633,6 +761,7 @@ pub fn scroll_window_ex(
     // of it stays valid.
     let area = intersect(&rc, &cliprc);
     let moved = intersect(&offset(&area, dx, dy), &area);
+    move_pixels(ctx, hwnd, &moved, dx, dy);
     let update = subtract_box(&area, &moved);
     if update != RECT::default() && flags & (SW_INVALIDATE | SW_ERASE) != 0 {
         super::paint::redraw(ctx, hwnd, Some(update), 0, rdw);

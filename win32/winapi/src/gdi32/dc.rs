@@ -178,10 +178,14 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 
 /// Wine: dlls/gdi32/dc.c DeleteDC (get_dc_attr: an unknown DC is FALSE with
 /// ERROR_INVALID_HANDLE) and dlls/win32u/dc.c DC_DeleteObject. A window's DC (GetDC) goes too:
-/// win32u/dce.c delete_dce frees a cached DCE (only a CS_OWNDC/CS_CLASSDC one is refused, and
-/// ours are all cached).
+/// win32u/dce.c delete_dce frees a cached DCE (a CS_OWNDC/CS_CLASSDC one is refused).
 #[win32_derive::dllexport]
 pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+    // A window's own or class DC can't be deleted; a cache one leaves user32's list
+    // (Wine: dlls/win32u/dce.c delete_dce).
+    if crate::user32::dce::delete_dce(hdc) == Some(false) {
+        return false;
+    }
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.remove(hdc) else {
         drop(gdi);

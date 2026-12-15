@@ -1055,7 +1055,8 @@ pub fn DefWindowProcW(
     // BeginPaint/EndPaint).
     if let WM::PAINT = msg {
         if let Some((hdc, _, _)) = super::paint::begin_paint(_ctx, _hWnd.to_raw()) {
-            gdi32::lock().release_dc(HDC::from_raw(hdc));
+            // (EndPaint: the DCE goes back, so an own DC stays and a cache one is reused.)
+            super::dce::release_dc(_ctx, HDC::from_raw(hdc), true);
         }
     }
     0
