@@ -1,7 +1,7 @@
 //! Modal dialogs (dlgmodal slice 2): DialogBoxIndirectParam runs the dialog's own procedure in a
 //! modal loop until EndDialog, and returns EndDialog's result; the owner is disabled meanwhile.
-//! Only with THESEUS_DIALOG=real or THESEUS_DIALOG_AUTO set until dialogs are drawn on the canvas
-//! (dlgmodal-NOTES "RULE"); without them the old answer stays (dialog.rs dialog_box). Expected
+//! The default since 2026-12-14 (headless, as these tests run, it is the strict auto-answer
+//! mode); THESEUS_DIALOG=fake keeps the old answer (dialog.rs dialog_box). Expected
 //! values from Wine 12 dlls/user32/dialog.c DIALOG_DoDialogBox, EndDialog and its tests
 //! (dlls/user32/tests/dialog.c test_DialogBoxParam: EndDialog from WM_INITDIALOG returns at once,
 //! the dialog never shown).
@@ -251,20 +251,42 @@ fn strict_unanswered_dialog_fails() {
     );
 }
 
-/// Without THESEUS_DIALOG/THESEUS_DIALOG_AUTO, the old answer: the default button's id, the
+/// THESEUS_DIALOG=fake, the explicit opt-out: the old answer, the default button's id, the
 /// procedure never run (faked, logged).
 #[test]
-fn default_is_still_answered() {
-    in_own_process(
-        concat!(module_path!(), "::default_is_still_answered"),
-        || {
-            let mut ctx = context();
-            let ctx = &mut ctx;
-            let seen = install(HWND::null(), |_, _| {});
-            assert_eq!(dialog_box(ctx, HWND::null()), IDOK as i32);
-            assert!(seen.borrow().is_empty());
-        },
-    );
+fn fake_is_still_answered() {
+    in_own_process(concat!(module_path!(), "::fake_is_still_answered"), || {
+        // SAFETY: in its own process (in_own_process), single-threaded here.
+        unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let seen = install(HWND::null(), |_, _| {});
+        assert_eq!(dialog_box(ctx, HWND::null()), IDOK as i32);
+        assert!(seen.borrow().is_empty());
+    });
+}
+
+/// THE SWITCH's default (no THESEUS_DIALOG): the real loop. Headless (THESEUS_HEADLESS, as unit
+/// tests run) it is the strict auto-answer mode: the procedure runs, and a dialog no rule answers
+/// and that doesn't end itself fails (-1), never the made-up default id.
+#[test]
+fn default_is_real() {
+    in_own_process(concat!(module_path!(), "::default_is_real"), || {
+        // SAFETY: in its own process (in_own_process), single-threaded here.
+        unsafe { std::env::remove_var("THESEUS_DIALOG") };
+        unsafe { std::env::remove_var("THESEUS_DIALOG_AUTO") };
+        assert!(matches!(
+            super::dialog_modal::mode(),
+            super::dialog_modal::Mode::Real { strict: true, .. }
+        ));
+        assert!(super::dialog_modal::real_loop());
+        assert!(!super::dialog_canvas::wanted(), "headless: not drawn");
+        unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+        assert!(super::dialog_canvas::wanted(), "THESEUS_DIALOG=real: drawn");
+        unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+        assert_eq!(super::dialog_modal::mode(), super::dialog_modal::Mode::Fake);
+        assert!(!super::dialog_modal::real_loop());
+    });
 }
 
 const WM_QUIT: u32 = 0x0012;

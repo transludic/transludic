@@ -1,8 +1,8 @@
 //! MessageBox on the modal dialog loop (dlgmodal slice 3): under THE SWITCH (dialog_modal) a
 //! message box is a real dialog made from a template in memory (Wine: dlls/user32/msgbox.c
 //! MSGBOX_OnInit's buttons for the MB_TYPEMASK type), run by DialogBox's loop, and its answer is
-//! the button clicked. THESEUS_DIALOG_AUTO names a message box by its caption. Without the
-//! switch the old answer stays (the default button, misc.rs message_box_answer).
+//! the button clicked. THESEUS_DIALOG_AUTO names a message box by its caption. With
+//! THESEUS_DIALOG=fake the old answer stays (the default button, misc.rs message_box_answer).
 
 use runtime::Context;
 
@@ -67,12 +67,14 @@ fn auto_answer_picks_button() {
     );
 }
 
-/// Without THE SWITCH: the default button's id, as before (no dialog).
+/// THE SWITCH off (THESEUS_DIALOG=fake): the default button's id, as before (no dialog).
 #[test]
 fn switch_off_default_answer() {
     in_own_process(
         concat!(module_path!(), "::switch_off_default_answer"),
         || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
             let mut ctx = context();
             assert_eq!(
                 message_box(&mut ctx, "Proceed?", "Question", MB_YESNO),
@@ -227,13 +229,15 @@ fn wide_auto_answer() {
     });
 }
 
-/// THE SWITCH off: exactly main's MessageBox: no window made (the hook never called), the
+/// THE SWITCH off (THESEUS_DIALOG=fake): exactly the old MessageBox: no window made (the hook never called), the
 /// default button's id, and the "no dialog is shown" faked line.
 #[test]
 fn switch_off_makes_no_window() {
     in_own_process(
         concat!(module_path!(), "::switch_off_makes_no_window"),
         || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
             let mut ctx = context();
             let calls = with_hook(&mut ctx, |_, _| {});
             assert_eq!(

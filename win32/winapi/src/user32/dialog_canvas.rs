@@ -1,8 +1,8 @@
 // provenance-default: wine-informed (own structure, 2026-12-13 dlgmodal slice 4; push button mouse behaviour from Wine's dlls/user32/button.c ButtonWndProc_common WM_LBUTTONDOWN/WM_LBUTTONUP/WM_CAPTURECHANGED; the 9x look from the system colours)
 //! Modal dialogs drawn in the canvas (dlgmodal slice 4, user decision 2026-12-13: a real
 //! MessageBox/DialogBox is an in-canvas Windows 9x-style modal dialog whose buttons work by click
-//! and by tap). Only under THE SWITCH's real mode (THESEUS_DIALOG=real, dialog_modal::mode):
-//! switched off nothing here runs.
+//! and by tap). Only under THE SWITCH's real mode for a player (the default; not headless, not
+//! THESEUS_DIALOG=fake: dialog_modal::drawn): switched off nothing here runs.
 //!
 //! While dialog_modal's loop runs a dialog, the canvas shows an overlay: the host window's
 //! pixels with the dialog drawn over them (its 3D frame, caption bar, push buttons and static
@@ -110,11 +110,11 @@ pub(crate) fn dirty() {
     }
 }
 
-/// Whether the dialogs are drawn in the canvas: THE SWITCH's real mode (THESEUS_DIALOG=real),
-/// not its headless auto-answer-only mode (dialog_modal::mode's strict). Cheap: one variable,
-/// no rule parsing (DefWindowProc asks on every button click).
+/// Whether the dialogs are drawn in the canvas: THE SWITCH's real mode for a player, not its
+/// headless auto-answer-only mode (dialog_modal::drawn). Cheap: no rule parsing (DefWindowProc
+/// asks on every button click).
 pub(crate) fn wanted() -> bool {
-    std::env::var_os("THESEUS_DIALOG").is_some_and(|v| v.eq_ignore_ascii_case("real"))
+    super::dialog_modal::drawn()
 }
 
 /// A modal dialog is about to be made: with no host window yet (a message box before the

@@ -3,21 +3,23 @@
 //! its owner, and run a message loop until the dialog procedure calls EndDialog; EndDialog's
 //! result is returned.
 //!
-//! THE SWITCH (coordinator ruling 2026-12-13, scratchpad dlgmodal-NOTES "RULE"): the real loop
-//! runs only with THESEUS_DIALOG=real or THESEUS_DIALOG_AUTO set. Otherwise dialog.rs's old answer
-//! stays (the default push button's id, the procedure never run, logged faked). Until dialogs
-//! are drawn on the canvas (dlgmodal slice 4) a real loop would wait on a dialog nobody can see.
-//! The default flips to real only after slice 4 AND each game on the startup-dialog list has its
-//! config staged so that it shows no startup dialog it doesn't show on Windows (Deus Ex: issue
-//! 1692). THESEUS_DIALOG_AUTO=<template>:<button>[,...] answers headless runs: <template> is the
+//! THE SWITCH (coordinator ruling 2026-12-13; default flipped to real 2026-12-14 at the user's
+//! request of 12-13: players get the real 9x-style dialog in the canvas, never a made-up answer).
+//! THESEUS_DIALOG (host::env_var: the page's ?env. too) picks the mode:
+//! - unset or "real": the real loop. Drawn in the canvas (dialog_canvas::wanted) and answered by
+//!   the player, unless the run is headless (THESEUS_HEADLESS) or THESEUS_DIALOG_AUTO is set
+//!   without THESEUS_DIALOG=real: then it is the strict auto-answer mode below (nobody can see
+//!   the dialog, so it must never wait silently).
+//! - "fake": the explicit opt-out for headless or bot runs that need the old answer (dialog.rs's
+//!   default push button's id, the procedure never run, logged faked).
+//! THESEUS_DIALOG_AUTO=<template>:<button>[,...] answers dialogs: <template> is the
 //! template's name or "#<id>" (an in-memory template's caption, or "#indirect" without one;
 //! "*" for any), <button> a control id (decimal or 0x hex) or its text; the button is
 //! clicked (WM_COMMAND BN_CLICKED posted to the dialog), so the game's own procedure ends the
-//! dialog: no result is made up. A dialog no rule answers that doesn't end by itself (its
-//! procedure, a hook, a click the program posts: Wine's conformance tests drive their own
-//! dialogs this way, tools/conformance.py DIALOG_TESTS), or one that doesn't end after its
-//! click, fails fast (within AUTO_END_WITHIN_NS): a logged fatal and -1 (DialogBox's failure),
-//! never a silent wait.
+//! dialog: no result is made up. In the strict mode a dialog no rule answers, or one that doesn't
+//! end after its click, fails fast: a logged fatal and -1 (DialogBox's failure), never a silent
+//! wait. Games whose first run shows a setup or safe-mode dialog they don't show on Windows need
+//! their config staged (Deus Ex: issue 1692).
 
 use runtime::Context;
 
@@ -60,24 +62,47 @@ enum Button {
     Text(String),
 }
 
-/// THE SWITCH (see the module comment): the mode from THESEUS_DIALOG and THESEUS_DIALOG_AUTO.
+/// THESEUS_DIALOG's value, lowercased (host::env_var: the environment, or the page's ?env.).
+fn switch_value() -> String {
+    host::env_var("THESEUS_DIALOG")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// A headless run (THESEUS_HEADLESS): no window, no input, so no one to answer a dialog.
+fn headless() -> bool {
+    host::env_var("THESEUS_HEADLESS").is_some_and(|v| !v.is_empty())
+}
+
+/// THE SWITCH (see the module comment): the mode from THESEUS_DIALOG, THESEUS_DIALOG_AUTO and
+/// THESEUS_HEADLESS.
 pub(crate) fn mode() -> Mode {
-    let real = std::env::var("THESEUS_DIALOG").is_ok_and(|v| v.eq_ignore_ascii_case("real"));
-    let auto = std::env::var("THESEUS_DIALOG_AUTO").ok();
-    match (real, auto) {
-        (false, None) => Mode::Fake,
-        (real, auto) => Mode::Real {
-            rules: auto.as_deref().map(parse_rules).unwrap_or_default(),
-            strict: !real,
-        },
+    let v = switch_value();
+    if v == "fake" {
+        return Mode::Fake;
+    }
+    let auto = host::env_var("THESEUS_DIALOG_AUTO");
+    let strict = v != "real" && (auto.is_some() || headless());
+    Mode::Real {
+        rules: auto.as_deref().map(parse_rules).unwrap_or_default(),
+        strict,
     }
 }
 
 /// Whether THE SWITCH runs the real loop (mode() isn't Fake), without parsing the rules: cheap
 /// enough for every button click (dialog_canvas::button_proc).
 pub(crate) fn real_loop() -> bool {
-    std::env::var("THESEUS_DIALOG").is_ok_and(|v| v.eq_ignore_ascii_case("real"))
-        || std::env::var_os("THESEUS_DIALOG_AUTO").is_some()
+    switch_value() != "fake"
+}
+
+/// Whether the real loop draws its dialogs in the canvas for the player (mode() is Real and not
+/// strict), without parsing the rules (dialog_canvas::wanted).
+pub(crate) fn drawn() -> bool {
+    match switch_value().as_str() {
+        "fake" => false,
+        "real" => true,
+        _ => host::env_var("THESEUS_DIALOG_AUTO").is_none() && !headless(),
+    }
 }
 
 /// "<template>:<button>" rules, comma separated; malformed ones logged and skipped.

@@ -136,6 +136,12 @@ fn switch_on() {
     unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
 }
 
+/// THE SWITCH off (THESEUS_DIALOG=fake, the opt-out): the old stand-ins.
+fn switch_off() {
+    // SAFETY: in its own process (in_own_process), single-threaded here.
+    unsafe { std::env::set_var("THESEUS_DIALOG", "fake") };
+}
+
 /// The window the host canvas shows, if there is one.
 fn host() -> Option<u32> {
     state()
@@ -288,12 +294,13 @@ fn visible_from_template() {
     });
 }
 
-/// THE SWITCH off: CreateDialogIndirectParamA makes nothing (NULL), as before dlgmodal.
+/// THE SWITCH off (THESEUS_DIALOG=fake): CreateDialogIndirectParamA makes nothing (NULL), as before dlgmodal.
 #[test]
 fn switch_off_indirect_is_null() {
     in_own_process(
         concat!(module_path!(), "::switch_off_indirect_is_null"),
         || {
+            switch_off();
             let mut ctx = context();
             let ctx = &mut ctx;
             with_proc(ctx);
@@ -313,6 +320,7 @@ fn switch_off_param_is_stand_in() {
     in_own_process(
         concat!(module_path!(), "::switch_off_param_is_stand_in"),
         || {
+            switch_off();
             let mut ctx = context();
             let ctx = &mut ctx;
             with_proc(ctx);
