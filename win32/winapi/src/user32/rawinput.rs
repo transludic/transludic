@@ -28,8 +28,9 @@ const RID_INPUT: u32 = 0x1000_0003;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-/// sizeof(RAWINPUTDEVICE), sizeof(RAWINPUTHEADER) (32-bit).
-const DEVICE_SIZE: u32 = 16;
+/// sizeof(RAWINPUTDEVICE) (USHORT, USHORT, DWORD, HWND) and sizeof(RAWINPUTHEADER), 32-bit
+/// (Wine: include/winuser.h; its input.c passes sizeof(rid) and expects TRUE).
+const DEVICE_SIZE: u32 = 12;
 const HEADER_SIZE: u32 = 16;
 const PAGE_GENERIC: u16 = 1;
 const USAGE_MOUSE: u16 = 2;
