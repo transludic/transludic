@@ -151,6 +151,7 @@ fn generated_shaders_compile() {
         key.common = glsl::FragCommon {
             alpha_func: 4,
             fog: 1,
+            ..Default::default()
         };
         let tps = glsl::pixel(&shader::parse(&glsl::tests::ps11()).unwrap(), key).unwrap();
         link(&gl, &tvs.glsl, &tps.glsl, &attribs).unwrap();

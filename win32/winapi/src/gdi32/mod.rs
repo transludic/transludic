@@ -154,6 +154,8 @@ mod tests_pattern_brush;
 #[cfg(test)]
 mod tests_pen;
 #[cfg(test)]
+mod tests_screen_dc_draw;
+#[cfg(test)]
 mod tests_set_pixel;
 #[cfg(test)]
 mod tests_strict_gate;

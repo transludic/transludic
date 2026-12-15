@@ -181,7 +181,9 @@ pub(super) fn bar_rect(ctx: &mut Context, hwnd: u32, hmenu: u32, item: i32) -> O
     if item > items.len() {
         return None;
     }
-    if items.is_empty() {
+    // Wine: NtUserGetMenuBarInfo: SetRectEmpty when !menu->Height (items changed since the bar
+    // was last laid out; GetMenuBarInfo doesn't lay it out itself).
+    if items.is_empty() || super::menu::is_stale(hmenu) {
         return Some(RECT::default());
     }
     if item > 0 {

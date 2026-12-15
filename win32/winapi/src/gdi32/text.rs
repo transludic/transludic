@@ -2500,7 +2500,17 @@ struct Canvas<'a, 'm> {
 
 impl<'a, 'm> Canvas<'a, 'm> {
     fn new(bmp: &'a Bitmap, mem: &'a mut Memory<'m>) -> Self {
-        let clip = (0, 0, bmp.width as i32, bmp.height as i32);
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) and a new memory DC's 1x1
+        // default have no pixels: an empty clip, so nothing writes through guest address 0.
+        let clip = if bmp.pixels == 0 {
+            crate::faked::faked!(
+                "gdi32",
+                "text or fill drawn into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            );
+            (0, 0, 0, 0)
+        } else {
+            (0, 0, bmp.width as i32, bmp.height as i32)
+        };
         let region = super::draw_clip::DrawClip::none();
         Canvas {
             bmp,

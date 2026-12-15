@@ -27,6 +27,7 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
             channels,
             bits,
             rate: 22050,
+            float: false,
         },
         orig_rate: 22050,
         locks: Vec::new(),

@@ -120,7 +120,8 @@ pub(super) fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
 }
 
 /// Intra-procedural successors and direct call targets of a block. `jump_targets` gives the
-/// switch-table targets of indirect jumps, when gather found the table.
+/// switch-table targets of indirect jumps, when gather found the table, and the other targets
+/// of a direct branch the program retargets (State::add_smc_retarget_edges).
 pub(super) fn edges(
     block: &[Instr],
     jump_targets: &HashMap<u32, Vec<u32>>,
@@ -141,8 +142,12 @@ pub(super) fn edges(
         FlowControl::ConditionalBranch => {
             succ.extend(near_target(&last.iced));
             succ.push(next);
+            succ.extend(jump_targets.get(&last.ip.to_addr()).into_iter().flatten());
         }
-        FlowControl::UnconditionalBranch => succ.extend(near_target(&last.iced)),
+        FlowControl::UnconditionalBranch => {
+            succ.extend(near_target(&last.iced));
+            succ.extend(jump_targets.get(&last.ip.to_addr()).into_iter().flatten());
+        }
         FlowControl::IndirectBranch => {
             if let Some(t) = jump_targets.get(&last.ip.to_addr()) {
                 succ.extend(t.iter().copied());
@@ -1918,6 +1923,25 @@ impl<'a> CodeGen<'a> {
             self.line(close);
             return;
         }
+        // A rewritten terminator (a jcc patched into jmp, a branch's displacement, ret's count;
+        // issues 1764/1765): its bytes are checked as block mode checks them, the interpreter
+        // running it otherwise. A site that starts in `body` was checked there (None here).
+        // A site that is only this branch, with variants that retarget it (another
+        // displacement: Thief II's span loop), is checked below, once its condition is known.
+        let mut retargets = None;
+        match self.smc_emit(instrs, instrs.len() - 1) {
+            super::smc::SiteEmit::None => {}
+            super::smc::SiteEmit::Check(site) | super::smc::SiteEmit::Full(site, _) => {
+                let what = Self::smc_what(site);
+                let exit = format!("{};", self.gap_exit(mode, last.iced.ip32(), &what));
+                let alts = self.smc_retargets(site, last.iced.ip32(), "mem");
+                if alts.is_empty() {
+                    self.gen_smc_check(site, last.iced.ip32(), &exit, "mem");
+                } else {
+                    retargets = Some((site, alts, exit));
+                }
+            }
+        }
         self.line(format!("// {} {}", last.ip, last.iced));
         let c = if long_mode() { "rcx" } else { "ecx" };
         let cond = match m {
@@ -1934,6 +1958,44 @@ impl<'a> CodeGen<'a> {
             )),
             _ => self.cmp_cond(body, last).or_else(|| jcc_cond(m)),
         };
+        // A retargeted branch: its condition decides between the variant's target and the
+        // fall-through, both reached through goto (the targets are edges of the function:
+        // State::add_smc_retarget_edges), never a nested dispatch call that a long loop would
+        // grow the stack with; bytes no variant has run in the interpreter.
+        if let Some((site, alts, exit)) = retargets {
+            let mut arms = String::new();
+            for (c, t) in &alts {
+                // Only a jump inside the function: a goto elsewhere is a call (another
+                // function) or ctx.dispatch, so those run in the interpreter instead.
+                let inside = |a: u32| f.blocks.contains(&a);
+                // The dispatcher form's goto only sets pc: `continue` takes it to the loop's
+                // match before the original terminator, emitted next, sets pc again. In a
+                // self-loop block the innermost loop is the block's own, so that exits instead.
+                let leave = if mode.structured { "" } else { " continue;" };
+                let go = match (flow, &cond) {
+                    _ if !inside(*t) || self_loop => exit.clone(),
+                    (FlowControl::ConditionalBranch, _) if !inside(next) => exit.clone(),
+                    (FlowControl::UnconditionalBranch, _) => {
+                        format!("{{ {}{leave} }}", self.goto(f, part, mode, *t))
+                    }
+                    (FlowControl::ConditionalBranch, Some(cond)) => {
+                        let (taken, not) =
+                            (self.goto(f, part, mode, *t), self.goto(f, part, mode, next));
+                        format!("if {cond} {{ {taken}{leave} }} else {{ {not}{leave} }}")
+                    }
+                    _ => exit.clone(),
+                };
+                arms.push_str(&format!("if {c} {{ {go} }} else "));
+            }
+            self.line(format!(
+                "// smc: {:x}..{:x} rewritten at run time ({} retargets)",
+                site.start,
+                site.end,
+                alts.len()
+            ));
+            let orig = self.smc_check_cond(site, last.iced.ip32(), "mem");
+            self.line(format!("if !({orig}) {{ {arms}{{ {exit} }} }}"));
+        }
         let spill = self.spill_at(mode, last.iced.ip32());
         let spill_df = self.spill_flags();
         match flow {
@@ -2593,8 +2655,10 @@ impl<'a> CodeGen<'a> {
         for &b in &layout.inner {
             // A jump out of the inner blocks enters f_X there, with the state in ctx.
             let handoff = |t: u32| {
+                // `continue`: a retargeted branch's arm (see gen_block) is followed by the
+                // original branch, which would set pc again.
                 if inner.contains(&t) {
-                    return format!("pc = {t:#x};");
+                    return format!("pc = {t:#x}; continue;");
                 }
                 let fpu = match &mode.fpu {
                     Some(plan) => format!(

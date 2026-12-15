@@ -45,6 +45,11 @@ pub fn on() -> bool {
     *ON.get_or_init(|| host::env_var("THESEUS_DOS_IDLE").is_none_or(|v| v != "0"))
 }
 
+/// A frame's wait is running (idle.rs doesn't wait inside it).
+pub fn waiting() -> bool {
+    WAITING.get()
+}
+
 /// The pace without a refresh count (natively): ns per frame.
 fn interval_ns() -> u64 {
     static NS: OnceLock<u64> = OnceLock::new();
@@ -84,6 +89,7 @@ const MAX_DEFER: u32 = 64;
 /// before is waited now.
 pub fn frames_done(ctx: &mut Context, n: u32) {
     stats::add(Stat::Drawn, n);
+    super::idle::progress();
     if !on() {
         return;
     }
