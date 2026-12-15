@@ -420,7 +420,8 @@ pub(crate) fn polypolygon_region(
     let mut edges = Vec::new();
     let (et, total) = create_edge_table(counts, &pt, &mut edges).ok_or(Refused::BadPoint)?;
     // Wine: region.c init_region (n = nb_points / 2 rectangles; INT_MAX / sizeof(RECT)).
-    if total / 2 > (i32::MAX as u32) / 16 {
+    const MAX_RECTS: u32 = 0x07ff_ffff; // INT_MAX / sizeof(RECT)
+    if total.checked_div(2).unwrap_or(0) > MAX_RECTS {
         return Err(Refused::TooBig);
     }
     if total == 0 {
