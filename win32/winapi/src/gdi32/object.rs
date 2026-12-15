@@ -324,6 +324,13 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         }
         return false;
     }
+    // Wine: HMETAFILE and HENHMETAFILE are client objects (gdi32 metafile.c/enhmetafile.c
+    // NtGdiCreateClientObj) with no gdi_obj_funcs, so win32u gdiobj.c NtGdiDeleteObjectApp
+    // answers TRUE and frees nothing: the handle stays valid and a disk metafile's file stays
+    // held until DeleteMetaFile/DeleteEnhMetaFile.
+    if let Some(Object::Metafile(_)) = state.objects.get(ho) {
+        return true;
+    }
     super::metafile::forget_object(&mut state, ho);
     let selected = state
         .dcs
@@ -345,18 +352,11 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     // NtGdiDdDDICreateDCFromMemory bitmap, whose memory_dib_DeleteObject frees only the handle)
     // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
     gdi32::forget_logbrush(ho);
-    let (dib_bits, metafile) = match state.objects.remove(ho) {
-        Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => {
-            (Some(b.pixels), false)
-        }
-        Some(Object::Metafile(m)) => (None, !m.enhanced),
-        _ => (None, false),
+    let dib_bits = match state.objects.remove(ho) {
+        Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
+        _ => None,
     };
     drop(state);
-    // A disk metafile's file is released as DeleteMetaFile releases it.
-    if metafile {
-        super::metafile_disk::release(ctx, ho.to_raw());
-    }
     if let Some(bits) = dib_bits {
         const MEM_RELEASE: u32 = 0x8000;
         crate::kernel32::VirtualFree(ctx, crate::Ptr::new(bits), 0, MEM_RELEASE);

@@ -287,13 +287,13 @@ fn get_metafile_huge_mt_size_is_null() {
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 
-/// DeleteObject of a closed disk metafile removes it here, so the file it held open goes with
-/// it rather than leaking: writers may open it again (test_metafile_file 3638-3640 holds it
-/// only until the metafile is deleted).
+/// DeleteObject on an HMETAFILE (Wine 12: a client object, so NtGdiDeleteObjectApp answers TRUE
+/// and frees nothing; probe tools/wineprobe/gdi32_delete_selected.c): the handle stays a valid
+/// metafile and a disk metafile's file stays held until DeleteMetaFile, which still succeeds.
 #[test]
-fn delete_object_releases_the_file() {
+fn delete_object_then_delete_metafile() {
     crate::test_util::in_own_process(
-        concat!(module_path!(), "::delete_object_releases_the_file"),
+        concat!(module_path!(), "::delete_object_then_delete_metafile"),
         || {
             let (mut ctx, root) = setup("delobj");
             let ctx = &mut ctx;
@@ -301,11 +301,25 @@ fn delete_object_releases_the_file() {
             let dc = gdi32::CreateMetaFileA(ctx, NAME);
             let hmf = gdi32::CloseMetaFile(ctx, dc);
             assert!(!hmf.is_null());
-            assert!(open_name(ctx, GENERIC_WRITE).is_none());
-            assert_eq!(kernel32::last_error(), ERROR_SHARING_VIOLATION);
             assert!(gdi32::DeleteObject(ctx, hmf));
-            let w = open_name(ctx, GENERIC_WRITE).expect("released by DeleteObject");
+            assert_eq!(gdi32::GetObjectType(ctx, hmf), OBJ_METAFILE);
+            assert_eq!(
+                gdi32::GetMetaFileBitsEx(ctx, hmf, 0, 0),
+                MF_BLANK_BITS.len() as u32
+            );
+            assert!(open_name(ctx, GENERIC_WRITE).is_none(), "still held");
+            assert_eq!(kernel32::last_error(), ERROR_SHARING_VIOLATION);
+            assert!(gdi32::DeleteMetaFile(ctx, hmf));
+            let w = open_name(ctx, GENERIC_WRITE).expect("released by DeleteMetaFile");
             kernel32::CloseHandle(ctx, w);
+
+            // A memory metafile the same way.
+            let dc = gdi32::CreateMetaFileA(ctx, 0);
+            let hmf = gdi32::CloseMetaFile(ctx, dc);
+            assert!(gdi32::DeleteObject(ctx, hmf));
+            assert_eq!(gdi32::GetObjectType(ctx, hmf), OBJ_METAFILE);
+            assert!(gdi32::DeleteMetaFile(ctx, hmf));
+            assert!(!gdi32::DeleteMetaFile(ctx, hmf));
             let _ = std::fs::remove_dir_all(&root);
         },
     );
