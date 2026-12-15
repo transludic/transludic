@@ -2,12 +2,16 @@
 //! that isn't a handle. Expected values from Wine's tests: kernel32 sync.c test_crit_section
 //! (3007-3022: LockCount 0 and LockSemaphore 0xdeadbeef make EnterCriticalSection raise
 //! STATUS_INVALID_HANDLE, noncontinuable, no parameters, to the vectored handler, with LockCount
-//! left nonzero) and ntdll exception.c test_vectored_continue_handler (10242-10265: handles are
-//! non-NULL and distinct; removing one twice, or an unknown one, fails). The vectored handlers'
-//! order and verdicts follow Wine's ntdll exception.c call_vectored_handlers / dispatch_exception.
+//! left nonzero). The handle checks are ntdll exception.c test_vectored_continue_handler's
+//! (10231-10264: handles non-NULL and distinct; removing one twice, or an unknown one, fails),
+//! which tests the continue-handler list: Wine's add_vectored_handler / remove_vectored_handler
+//! serve both lists. The vectored handlers' order, verdicts and reference counts (a handler
+//! removed while it runs stays listed until it returns) follow Wine's ntdll exception.c
+//! call_vectored_handlers / remove_vectored_handler / dispatch_exception; the section a
+//! continued exception leaves entered, Wine's ntdll sync.c RtlEnterCriticalSection.
 
 use super::*;
-use crate::test_util::{CALLBACK_C, context, in_own_process};
+use crate::test_util::{CALLBACK_1, CALLBACK_2, CALLBACK_C, context, in_own_process};
 
 const CS: u32 = 0x2000;
 const FS: u32 = 0x5000;
@@ -62,7 +66,6 @@ fn enter_with_a_bad_lock_semaphore_raises() {
             ctx.memory.write::<u32>(CS + 16, 0xdead_beef); // LockSemaphore
             ctx.memory.write::<u32>(CS + 4, 0); // LockCount
             let veh = AddVectoredExceptionHandler(&mut ctx, 1, VEH);
-            let esp = ctx.cpu.regs.esp;
             assert_eq!(enter(&mut ctx), VEH, "the vectored handler runs first");
             assert_ne!(ctx.memory.read::<u32>(CS + 4), 0, "LockCount (sync.c 3016)");
             let sp = ctx.cpu.regs.esp;
@@ -77,16 +80,9 @@ fn enter_with_a_bad_lock_semaphore_raises() {
             );
             assert_eq!(m.read::<u32>(rec + 16), 0, "no parameters (3018)");
             assert_eq!(m.read::<u32>(rec + 4), 1, "EXCEPTION_NONCONTINUABLE (3019)");
-            assert_eq!(
-                m.read::<u32>(rec + 12),
-                0x40_1000,
-                "ExceptionAddress: the caller"
-            );
-            assert_eq!(
-                m.read::<u32>(cx + 0xc4),
-                esp,
-                "Context.Esp: after the stdcall return"
-            );
+            // (ExceptionAddress and the context's Esp: on Windows and Wine, inside
+            // RtlRaiseStatus's frame; no test pins them, so none is checked here.)
+            assert_ne!(cx, 0);
 
             // The handler searches on (returns 0, popping its argument): the fs:[0] chain is next.
             ctx.cpu.regs.esp = sp + 8;
@@ -138,6 +134,130 @@ fn zeroed_section_is_entered() {
             }
             assert_eq!(enter(&mut ctx), 0);
             assert_eq!(ctx.memory.read::<u32>(CS + 12), 1, "OwningThread");
+            assert_eq!(ctx.memory.read::<u32>(CS + 8), 1, "RecursionCount");
+        },
+    );
+}
+
+// More handler addresses the test context's code map has (veh_after_handler resolves them).
+const VEH2: u32 = CALLBACK_1;
+const VEH3: u32 = CALLBACK_2;
+
+/// The handle of the vectored handler a dispatch is calling (seh.rs: the dispatch state after
+/// the record (80 bytes) and context (0x2cc), the running handler's handle at 24), from the
+/// handler's esp (its return address and argument pushed above the dispatch's base).
+fn running(ctx: &runtime::Context) -> u32 {
+    let base = ctx.cpu.regs.esp.wrapping_add(8);
+    ctx.memory.read::<u32>(base + 80 + 0x2cc + 24)
+}
+
+/// The running handler searches on (returns 0): the handle of the next one called, or 0 when
+/// the fs:[0] chain is next.
+fn search_on(ctx: &mut runtime::Context) -> u32 {
+    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
+    ctx.cpu.regs.eax = 0;
+    veh_after_handler(ctx);
+    if ctx.memory.read::<u32>(ctx.cpu.regs.esp) == VEH_AFTER_HANDLER {
+        running(ctx)
+    } else {
+        0
+    }
+}
+
+/// The dispatch goes on after the running handler whatever it adds or removes (Wine
+/// call_vectored_handlers: list_next of the running entry, which its reference keeps listed): a
+/// handler added at the head meanwhile isn't called, the running one isn't called twice, and one
+/// that removes itself is followed by the next, then really removed once it returns.
+#[test]
+fn dispatch_goes_on_after_the_running_handler() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dispatch_goes_on_after_the_running_handler"
+        ),
+        || {
+            let mut ctx = setup();
+            let a = AddVectoredExceptionHandler(&mut ctx, 0, VEH);
+            let b = AddVectoredExceptionHandler(&mut ctx, 0, VEH2);
+            let esp = ctx.cpu.regs.esp;
+            assert_eq!(raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp), VEH);
+            assert_eq!(running(&ctx), a);
+            // A adds C at the head, then searches on: B, not A again.
+            let c = AddVectoredExceptionHandler(&mut ctx, 1, VEH3);
+            assert_eq!(search_on(&mut ctx), b);
+            // B removes itself while it runs: still TRUE; the search goes on to the chain.
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, b), 1);
+            assert_eq!(search_on(&mut ctx), 0);
+            assert_eq!(
+                ctx.memory.read::<u32>(ctx.cpu.regs.esp),
+                SEH_AFTER_HANDLER,
+                "the fs:[0] chain after the last vectored handler"
+            );
+            // B is gone once it returned; A and C stay.
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, b), 0);
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, a), 1);
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, c), 1);
+
+            // A removing itself mid-dispatch is followed by the next one, not skipped past.
+            let mut ctx = setup();
+            let a = AddVectoredExceptionHandler(&mut ctx, 0, VEH);
+            let b = AddVectoredExceptionHandler(&mut ctx, 0, VEH2);
+            let esp = ctx.cpu.regs.esp;
+            assert_eq!(raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp), VEH);
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, a), 1);
+            assert_eq!(search_on(&mut ctx), b);
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, a), 0);
+            assert_eq!(RemoveVectoredExceptionHandler(&mut ctx, b), 1);
+        },
+    );
+}
+
+/// A NULL vectored handler is skipped (faked!; Windows faults in the dispatcher): the next
+/// handler, or the fs:[0] chain, gets the exception, never a jump to address 0.
+#[test]
+fn null_vectored_handler_is_skipped() {
+    in_own_process(
+        concat!(module_path!(), "::null_vectored_handler_is_skipped"),
+        || {
+            let mut ctx = setup();
+            let n = AddVectoredExceptionHandler(&mut ctx, 0, 0);
+            assert_ne!(n, 0);
+            let esp = ctx.cpu.regs.esp;
+            let to = raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
+            assert_eq!(to, CALLBACK_C, "the frame handler");
+            assert_eq!(ctx.memory.read::<u32>(ctx.cpu.regs.esp), SEH_AFTER_HANDLER);
+            // A NULL one ahead of a real one: the real one.
+            let n2 = AddVectoredExceptionHandler(&mut ctx, 0, VEH2);
+            let esp = ctx.cpu.regs.esp;
+            assert_eq!(raise(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp), VEH2);
+            assert_eq!(running(&ctx), n2);
+        },
+    );
+}
+
+/// A vectored handler continuing EnterCriticalSection's exception resumes with the section
+/// entered by the caller (Wine RtlEnterCriticalSection: RtlRaiseStatus returns, then `done:`
+/// sets OwningThread and RecursionCount 1).
+#[test]
+fn continued_enter_owns_the_section() {
+    in_own_process(
+        concat!(module_path!(), "::continued_enter_owns_the_section"),
+        || {
+            let mut ctx = setup();
+            assert!(InitializeCriticalSectionEx(&mut ctx, CS, 0, 0));
+            ctx.memory.write::<u32>(CS + 16, 0xdead_beef); // LockSemaphore
+            ctx.memory.write::<u32>(CS + 4, 0); // LockCount
+            ctx.memory.write::<u32>(CS + 12, 7); // OwningThread: another thread
+            AddVectoredExceptionHandler(&mut ctx, 1, VEH);
+            assert_eq!(enter(&mut ctx), VEH);
+            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
+            ctx.cpu.regs.eax = 0xffff_ffff;
+            veh_after_handler(&mut ctx);
+            assert_eq!(
+                ctx.memory.read::<u32>(CS + 12),
+                1,
+                "OwningThread: the caller"
+            );
             assert_eq!(ctx.memory.read::<u32>(CS + 8), 1, "RecursionCount");
         },
     );

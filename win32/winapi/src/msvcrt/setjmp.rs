@@ -5,8 +5,8 @@
 //! the function that called _setjmp right after the call: tc ends a block after every call
 //! to a returns-twice builtin (see tc's gather), so that address can be entered.
 //!
-//! Function mode only (`tc --functions`; all 64-bit code is): block-mode code doesn't follow
-//! redirects. No unwinding happens: the frame argument (x64) is kept but no handlers run,
+//! Function-mode code (`tc --functions`; all 64-bit code is) and the interpreter (pe-interp)
+//! follow redirects; block-mode code doesn't, and longjmp there is refused (faked!). No unwinding happens: the frame argument (x64) is kept but no handlers run,
 //! and the 32-bit SEH chain is just reset to its state at setjmp.
 
 use runtime::Context;
@@ -109,11 +109,23 @@ pub fn _setjmp3(ctx: &mut Context, buf: u32) -> i32 {
 /// Return to the _setjmp that filled `buf`, which then returns `val` (1 if 0).
 #[win32_derive::dllexport(cdecl)]
 pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
-    assert!(
-        !ctx.funcs.is_empty(),
-        "longjmp needs function-mode code (tc --functions)"
-    );
     let val = if val == 0 { 1 } else { val };
+    // Function-mode code and the interpreter (pe-interp, code tc didn't translate) follow
+    // ctx.redirect after a builtin call; block-mode code calls builtins inline and never looks
+    // at it, so there the jump can't be made. Block mode is told by the target being one of
+    // its blocks (tc ends a block after every call to _setjmp); interpreted code has none.
+    if !ctx.cpu.long_mode()
+        && ctx.funcs.is_empty()
+        && ctx
+            .find_block(ctx.memory.read::<u32>(buf.wrapping_add(x86::EIP)))
+            .is_some()
+    {
+        crate::faked::faked!(
+            "msvcrt",
+            "longjmp from block-mode code (tc without --functions): returns to its caller instead of jumping"
+        );
+        return val;
+    }
     let target = if ctx.cpu.long_mode() {
         longjmp64(ctx, buf)
     } else {

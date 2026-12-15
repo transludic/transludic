@@ -30,12 +30,13 @@ const RECORD_SIZE: u32 = 80; // EXCEPTION_RECORD: code flags record address npar
 const CONTEXT_SIZE: u32 = 0x2cc;
 // Dispatch state after the record and context: current frame, dispatcher context, the
 // dispatcher's registration frame (next, handler), the vectored handlers' EXCEPTION_POINTERS
-// (record, context), and the vectored handler running (its handle and list index).
+// (record, context), the vectored handler running (its handle), and the critical section a
+// continued exception enters (EnterCriticalSection's raise; 0 for none).
 const STATE_SIZE: u32 = 32;
 const STATE_DISPATCHER_FRAME: u32 = 8;
 const STATE_POINTERS: u32 = 16;
 const STATE_VEH: u32 = 24;
-const STATE_VEH_INDEX: u32 = 28;
+const STATE_ON_CONTINUE: u32 = 28;
 /// A vectored handler's verdict: EXCEPTION_CONTINUE_EXECUTION (-1); anything else searches on.
 const EXCEPTION_CONTINUE_EXECUTION: u32 = 0xffff_ffff;
 
@@ -161,6 +162,22 @@ pub(crate) fn raise(
     ret: u32,
     esp_after: u32,
 ) -> u32 {
+    raise_entering(ctx, code, flags, args, ret, esp_after, 0)
+}
+
+/// `raise`, for EnterCriticalSection's: a vectored handler continuing the exception resumes
+/// with critical section `cs` entered (0: none), as Wine's RtlEnterCriticalSection goes on to
+/// own the section once RtlRaiseStatus returns.
+// Wine: dlls/ntdll/sync.c RtlEnterCriticalSection (RtlRaiseStatus, then `done:`)
+pub(crate) fn raise_entering(
+    ctx: &mut Context,
+    code: u32,
+    flags: u32,
+    args: &[u32],
+    ret: u32,
+    esp_after: u32,
+    cs: u32,
+) -> u32 {
     let below = ctx.cpu.regs.esp.min(esp_after);
     let base = (below - 0x40 - RECORD_SIZE - CONTEXT_SIZE - STATE_SIZE) & !0xf;
     ctx.memory.write::<u32>(base, code);
@@ -190,6 +207,8 @@ pub(crate) fn raise(
         state.wrapping_add(STATE_POINTERS + 4),
         base.wrapping_add(RECORD_SIZE),
     );
+    ctx.memory
+        .write::<u32>(state.wrapping_add(STATE_ON_CONTINUE), cs);
     call_vectored(ctx, base, 0)
 }
 
@@ -201,29 +220,67 @@ pub(crate) fn raise(
 // head; each gets an EXCEPTION_POINTERS; EXCEPTION_CONTINUE_EXECUTION resumes with the context
 // (NtContinue, no noncontinuable check there) and stops the search, anything else goes on to the
 // next one and then to the fs:[0] chain. The handle is a process-heap block (Wine's
-// VECTORED_HANDLER, 16 bytes on 32-bit).
+// VECTORED_HANDLER, 16 bytes on 32-bit). Each entry has Wine's reference count: 1 while
+// registered, one more while its handler runs; RemoveVectoredExceptionHandler drops one, so a
+// handler removed while it runs stays in the list until it returns, and the search goes on
+// after it (Wine's list_next of the running entry), whatever was added or removed meanwhile.
 
-/// The vectored exception handlers in call order: (handle, function).
-static VECTORED: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+/// A registered vectored handler.
+#[derive(Clone, Copy)]
+struct Veh {
+    handle: u32,
+    func: u32,
+    /// Wine's VECTORED_HANDLER count: registration plus running calls.
+    count: u32,
+}
 
-fn vectored() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
+/// The vectored exception handlers in call order.
+static VECTORED: std::sync::Mutex<Vec<Veh>> = std::sync::Mutex::new(Vec::new());
+
+fn vectored() -> std::sync::MutexGuard<'static, Vec<Veh>> {
     VECTORED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drop one reference of the entry at `i`: true when none is left (the entry is to go).
+fn release(v: &mut [Veh], i: usize) -> bool {
+    v.get_mut(i).is_some_and(|e| {
+        e.count = e.count.saturating_sub(1);
+        e.count == 0
+    })
 }
 
 /// Set up the call of the vectored handler at `index` (or, past the last, of the fs:[0] chain's
 /// head) for the dispatch whose record is at `base`, returning its address.
 fn call_vectored(ctx: &mut Context, base: u32, index: usize) -> u32 {
-    let Some((handle, func)) = vectored().get(index).copied() else {
+    let picked = {
+        let mut v = vectored();
+        let mut i = index;
+        loop {
+            match v.get_mut(i) {
+                Some(e) if e.func == 0 => {
+                    // Windows and Wine call it and fault in the dispatcher; returning here would
+                    // leave the program with esp inside the exception's frame.
+                    crate::faked::faked!(
+                        "kernel32",
+                        "vectored exception handler NULL: skipped (Windows: an access violation in the dispatcher)"
+                    );
+                    i = i.saturating_add(1);
+                }
+                Some(e) => {
+                    e.count = e.count.saturating_add(1);
+                    break Some((e.handle, e.func));
+                }
+                None => break None,
+            }
+        }
+    };
+    let Some((handle, func)) = picked else {
         let head = chain_head(ctx);
         return call_handler(ctx, base, head);
     };
     let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
     ctx.memory
         .write::<u32>(state.wrapping_add(STATE_VEH), handle);
-    ctx.memory.write::<u32>(
-        state.wrapping_add(STATE_VEH_INDEX),
-        u32::try_from(index).unwrap_or(u32::MAX),
-    );
     ctx.cpu.regs.esp = base;
     // handler(EXCEPTION_POINTERS *), stdcall: on return esp is `base` again.
     ctx.push32(state.wrapping_add(STATE_POINTERS));
@@ -252,17 +309,36 @@ pub fn veh_after_handler(ctx: &mut Context) -> Cont {
     // The handler popped our address and its argument: esp is the dispatch's base again.
     let base = ctx.cpu.regs.esp;
     let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
+    let handle = ctx.memory.read::<u32>(state.wrapping_add(STATE_VEH));
+    // The next handler: the one after this one (still listed: its running call holds a
+    // reference), found by handle, whatever the handler added or removed meanwhile.
+    let (next, free) = {
+        let mut v = vectored();
+        match v.iter().position(|e| e.handle == handle) {
+            Some(i) => {
+                if release(&mut v, i) {
+                    // Removed while it ran: gone now.
+                    v.remove(i);
+                    (i, true)
+                } else {
+                    (i.saturating_add(1), false)
+                }
+            }
+            None => (v.len(), false),
+        }
+    };
+    if free {
+        crate::d3dim::heap_free(ctx, handle);
+    }
     if ctx.cpu.regs.eax == EXCEPTION_CONTINUE_EXECUTION {
+        let cs = ctx
+            .memory
+            .read::<u32>(state.wrapping_add(STATE_ON_CONTINUE));
+        if cs != 0 {
+            super::sync::cs_entered_after_raise(ctx, cs);
+        }
         return continue_with_context(ctx, base.wrapping_add(RECORD_SIZE));
     }
-    let handle = ctx.memory.read::<u32>(state.wrapping_add(STATE_VEH));
-    let index = ctx.memory.read::<u32>(state.wrapping_add(STATE_VEH_INDEX)) as usize;
-    // The next handler: after this one, or at its index if it removed itself meanwhile.
-    let next = if vectored().get(index).is_some_and(|e| e.0 == handle) {
-        index.saturating_add(1)
-    } else {
-        index
-    };
     let to = call_vectored(ctx, base, next);
     ctx.indirect32(to)
 }
@@ -276,10 +352,15 @@ pub fn AddVectoredExceptionHandler(ctx: &mut Context, First: u32, Handler: u32) 
     if handle != 0 {
         ctx.memory.write::<u32>(handle.wrapping_add(8), Handler);
         let mut v = vectored();
+        let e = Veh {
+            handle,
+            func: Handler,
+            count: 1,
+        };
         if First != 0 {
-            v.insert(0, (handle, Handler));
+            v.insert(0, e);
         } else {
-            v.push((handle, Handler));
+            v.push(e);
         }
     }
     handle
@@ -289,12 +370,23 @@ pub fn AddVectoredExceptionHandler(ctx: &mut Context, First: u32, Handler: u32) 
 // Wine: dlls/ntdll/exception.c RtlRemoveVectoredExceptionHandler (remove_vectored_handler)
 #[win32_derive::dllexport]
 pub fn RemoveVectoredExceptionHandler(ctx: &mut Context, Handle: u32) -> u32 {
-    let found = {
+    // Wine: the reference goes; a handler that is running stays listed (and its block
+    // allocated) until it returns (veh_after_handler).
+    let (found, free) = {
         let mut v = vectored();
-        let i = v.iter().position(|e| e.0 == Handle);
-        i.map(|i| v.remove(i)).is_some()
+        match v.iter().position(|e| e.handle == Handle) {
+            Some(i) => {
+                if release(&mut v, i) {
+                    v.remove(i);
+                    (true, true)
+                } else {
+                    (true, false)
+                }
+            }
+            None => (false, false),
+        }
     };
-    if found {
+    if free {
         crate::d3dim::heap_free(ctx, Handle);
     }
     u32::from(found)
