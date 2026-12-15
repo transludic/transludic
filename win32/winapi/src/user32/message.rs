@@ -521,9 +521,7 @@ impl MessageQueue {
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
-        for message in super::input::take_injected() {
-            self.enqueue_message(message);
-        }
+        self.take_injected();
         let Some(message) = host::host().poll() else {
             return;
         };
@@ -537,9 +535,7 @@ impl MessageQueue {
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
-        for message in super::input::take_injected() {
-            self.enqueue_message(message);
-        }
+        self.take_injected();
         while let Some(message) = host::host().poll() {
             self.enqueue_message(message);
         }
@@ -551,7 +547,27 @@ impl MessageQueue {
         self.enqueue_message(message);
     }
 
+    /// Queue the input the program synthesized (input.rs inject).
+    fn take_injected(&mut self) {
+        for injected in super::input::take_injected() {
+            match injected {
+                super::input::Injected::Host(message, raw) => self.enqueue(message, raw),
+                super::input::Injected::Raw(event) => self.push_raw(event),
+            }
+        }
+    }
+
     pub(super) fn enqueue_message(&mut self, msg: host::Message) {
+        self.enqueue(msg, true)
+    }
+
+    /// Take host input `msg`; `raw`: queue the WM_INPUT of a registered raw input device for it
+    /// (rawinput.rs: one per event, before its legacy messages; synthesized mouse input came
+    /// with its own, input.rs Injected::Raw).
+    fn enqueue(&mut self, msg: host::Message, raw: bool) {
+        if raw && let Some(event) = super::rawinput::mouse_from_host(&msg) {
+            self.push_raw(event);
+        }
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),
@@ -575,8 +591,8 @@ impl MessageQueue {
                 return;
             }
             host::Message::ViewScroll(dx, dy) => {
-                let mut v = VIEW_SCROLL.lock().unwrap();
-                *v = (v.0 + dx, v.1 + dy);
+                let mut v = VIEW_SCROLL.lock().unwrap_or_else(|e| e.into_inner());
+                *v = (v.0.wrapping_add(dx), v.1.wrapping_add(dy));
                 return;
             }
             host::Message::MouseMotion(..) | host::Message::MouseMove(..) => {
@@ -673,7 +689,14 @@ impl MessageQueue {
         if msg.message == WM::QUIT as u32 {
             self.set_quit(msg);
         } else {
-            self.push_back(msg, hardware_bits(msg.message));
+            if raw && (0x0100..=0x0109).contains(&msg.message) {
+                self.push_raw(super::rawinput::key_from_message(
+                    msg.message,
+                    msg.wParam,
+                    msg.lParam,
+                ));
+            }
+            self.push_input(msg);
         }
     }
 
@@ -798,22 +821,36 @@ impl MessageQueue {
         }
         input.mouse.own_cursor = Some((x, y));
         let wParam = mouse_msg(WM::MOUSEMOVE, hwnd, &input.mouse.at(0, 0)).wParam;
+        drop(input);
         for &(px, py) in &path {
-            input.move_to(px, py);
+            // Each step is the mouse's own motion too: a registered mouse's WM_INPUT first
+            // (rawinput.rs), and no WM_MOUSEMOVE under RIDEV_NOLEGACY (push_input).
+            let (x0, y0) = {
+                let mouse = &state().input.borrow().mouse;
+                (mouse.x, mouse.y)
+            };
+            if (px, py) != (x0, y0) {
+                self.push_raw(super::rawinput::RawEvent::Mouse {
+                    flags: 0,
+                    buttons: 0,
+                    data: 0,
+                    x: px.wrapping_sub(x0),
+                    y: py.wrapping_sub(y0),
+                    extra: 0,
+                });
+            }
+            state().input.borrow_mut().move_to(px, py);
             // pt and lParam as every mouse message's (mouse_msg; issue 1697: the touch path's
             // moves agree with GetCursorPos and the pointer's own messages).
             let (pt, lParam) = mouse_coords(hwnd, px, py);
-            self.push_back(
-                MSG {
-                    hwnd,
-                    message: WM::MOUSEMOVE as u32,
-                    wParam,
-                    lParam,
-                    time: 0,
-                    pt,
-                },
-                QS_MOUSEMOVE,
-            );
+            self.push_input(MSG {
+                hwnd,
+                message: WM::MOUSEMOVE as u32,
+                wParam,
+                lParam,
+                time: 0,
+                pt,
+            });
         }
     }
 
@@ -849,6 +886,8 @@ impl MessageQueue {
             ),
         );
         let mut input = state().input.borrow_mut();
+        // Where the host pointer was is stale for raw motion too (rawinput.rs).
+        super::rawinput::forget_position();
         if input.mouse.drives_own() {
             drop(input);
             return self.cursor_to(x, y, true);
@@ -871,7 +910,44 @@ impl MessageQueue {
         // MSDN WM_MOUSEWHEEL: lParam is the cursor's screen position.
         msg.lParam = (msg.pt.y as u16 as u32) << 16 | msg.pt.x as u16 as u32;
         drop(input);
-        self.push_back(msg, QS_MOUSEBUTTON);
+        self.push_input(msg);
+    }
+
+    /// Queue the WM_INPUT of raw input `event` if its device is registered (rawinput.rs; Wine:
+    /// server/queue.c queue_rawinput_message), at the time and cursor position of now.
+    fn push_raw(&mut self, event: super::rawinput::RawEvent) {
+        let msg_hwnd = self.window.as_ref().map_or(0, |w| w.borrow().hwnd.to_raw());
+        let Some((hwnd, wParam, lParam)) = super::rawinput::queue_event(msg_hwnd, event) else {
+            return;
+        };
+        let (time, pt) = message_stamp();
+        self.push_back(
+            MSG {
+                hwnd: HWND::from_raw(hwnd),
+                message: super::rawinput::WM_INPUT,
+                wParam,
+                lParam,
+                time,
+                pt,
+            },
+            QS_RAWINPUT,
+        );
+        let messages = &self.messages;
+        super::rawinput::prune(|| {
+            messages
+                .iter()
+                .filter(|q| q.msg.message == super::rawinput::WM_INPUT)
+                .map(|q| q.msg.lParam)
+                .collect()
+        });
+    }
+
+    /// Queue input message `msg`, unless its raw input device dropped legacy messages
+    /// (RIDEV_NOLEGACY; Wine: server/queue.c queue_mouse_message, queue_keyboard_message).
+    fn push_input(&mut self, msg: MSG) {
+        if !super::rawinput::no_legacy(msg.message) {
+            self.push_back(msg, hardware_bits(msg.message));
+        }
     }
 
     fn msg_from_message(&self, message: host::Message) -> MSG {

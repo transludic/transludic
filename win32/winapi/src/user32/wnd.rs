@@ -1340,6 +1340,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     drop(ws);
     super::activate::forget(hwnd);
     super::paint::forget(hwnd);
+    super::dce::forget_window(hwnd);
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);

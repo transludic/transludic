@@ -16,6 +16,8 @@ pub(crate) struct RowClip(Option<Vec<(i32, i32)>>);
 impl DrawClip {
     /// `hdc`'s clip (no allocation when it has no clip region).
     pub(crate) fn of(hdc: HDC) -> DrawClip {
+        // (Every drawing path asks for the clip: drawing on a metafile DC is logged here.)
+        super::metafile::note_unrecorded(hdc, false);
         DrawClip(super::clip_region::dc_clip(hdc))
     }
 
