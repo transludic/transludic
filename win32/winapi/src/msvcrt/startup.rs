@@ -254,7 +254,7 @@ fn crt_lock(ctx: &mut Context, locknum: i32) -> Option<u32> {
 #[win32_derive::dllexport(cdecl)]
 pub fn _lock(ctx: &mut Context, locknum: i32) {
     if let Some(cs) = crt_lock(ctx, locknum) {
-        kernel32::EnterCriticalSection(ctx, cs);
+        kernel32::enter_critical_section(ctx, cs);
     }
 }
 

@@ -22,6 +22,23 @@ pub struct Surface {
     id: i32,
 }
 
+impl Drop for Surface {
+    /// The page frees the surface's texture and framebuffer (or canvas): a game releasing
+    /// offscreen surfaces kept them for the session (deusex-web issue 1792). Sent after any
+    /// render naming it, on the same channel.
+    fn drop(&mut self) {
+        if self.id == FAILED {
+            return;
+        }
+        let args = js_sys::Array::of1(&JsValue::from(self.id));
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .send_async("free_surface", args);
+    }
+}
+
 impl Surface {
     pub fn new(width: u32, height: u32) -> Self {
         let id = host::host()

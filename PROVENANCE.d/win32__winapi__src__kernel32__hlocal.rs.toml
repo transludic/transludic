@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/hlocal.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/hlocal.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["mem_from_handle", "ptr_from_handle", "local_alloc", "global_alloc", "local_free", "local_lock", "local_unlock", "global_unlock", "local_realloc", "global_realloc", "local_size", "global_flags", "local_flags", "local_handle", "fixed_to_moveable"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/memory.c", "wine-12.0-rc1 dlls/kernel32/heap.c"]
+introduced_by = ["27874601"]
+found_by = "coverage"
+status = "tainted"
+replaced_by = {}
+note = "moveable GlobalAlloc/LocalAlloc handles (mem_entry table), ported function by function; the table's chunk storage, free list and owner map are this project's"

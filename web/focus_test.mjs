@@ -30,6 +30,12 @@ function page() {
     focus() { doc.focused = true; fire(lists.win, "focus"); },
     hide() { doc.visibilityState = "hidden"; fire(lists.doc, "visibilitychange"); },
     show() { doc.visibilityState = "visible"; fire(lists.doc, "visibilitychange"); },
+    // WebKit's return to the page (iPad app switch, issue 1794): shown, focus already back as far as
+    // hasFocus() goes or not, and no window focus event.
+    webkitShow(hasFocus) { doc.focused = hasFocus; doc.visibilityState = "visible"; fire(lists.doc, "visibilitychange"); fire(lists.win, "pageshow"); },
+    input(type) { fire(lists.win, type); },
+    setFocused(f) { doc.focused = f; },
+    setVisible() { doc.visibilityState = "visible"; },
   };
 }
 
@@ -83,6 +89,52 @@ function page() {
   p.blur();
   p.blur();
   assert.equal(p.blurs(), 2);
+  assert.deepEqual(p.posted, ["deactivate"]);
+}
+
+// Issue 1794: WebKit shows the page again with no window focus event. hasFocus() false then: the
+// first touch or key on the page activates it (a frozen Halo is woken by the player's tap).
+{
+  const p = page();
+  p.hide();
+  p.webkitShow(false);
+  assert.deepEqual(p.posted, ["deactivate"]);
+  p.input("pointerdown");
+  assert.deepEqual(p.posted, ["deactivate", "activate"]);
+  p.input("keydown");
+  assert.deepEqual(p.posted, ["deactivate", "activate"]);
+}
+{
+  const p = page();
+  p.hide();
+  p.webkitShow(false);
+  p.input("keydown");
+  assert.deepEqual(p.posted, ["deactivate", "activate"]);
+}
+// hasFocus() turns true a little after the visibilitychange, still with no focus event: a recheck
+// activates without any input.
+{
+  const p = page();
+  p.hide();
+  p.webkitShow(false);
+  p.setFocused(true);
+  await new Promise((ok) => setTimeout(ok, 700));
+  assert.deepEqual(p.posted, ["deactivate", "activate"]);
+}
+// A pageshow alone (back-forward cache restore) with the focus: active.
+{
+  const p = page();
+  p.hide();
+  p.setFocused(true);
+  p.setVisible();
+  p.input("pageshow");
+  assert.deepEqual(p.posted, ["deactivate", "activate"]);
+}
+// Input while hidden activates nothing.
+{
+  const p = page();
+  p.hide();
+  p.input("pointerdown");
   assert.deepEqual(p.posted, ["deactivate"]);
 }
 

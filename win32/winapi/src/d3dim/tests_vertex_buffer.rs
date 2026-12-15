@@ -47,12 +47,14 @@ fn create_vertex_buffer_as_wine() {
             );
             let [_, _, fvf, n] = c.memory.read::<[u32; 4]>(GOT);
             assert_eq!((fvf, n), (0x2, 256));
-            // A vertex count whose size wraps 32 bits: DDERR_INVALIDPARAMS (Wine's DWORD size
-            // wraps to 0 and wined3d refuses that; here the issue-1036 size check, faked!).
+            // A vertex count whose size wraps 32 bits: refused (Wine's DWORD size wraps to 0
+            // and wined3d refuses that; here the issue-1036 size check, faked!) with the
+            // Windows drivers' D3DERR_TOOMANYVERTICES for 65535+ vertices, which Wine's
+            // ddraw4.c test_draw_timing accepts.
             c.memory.write::<[u32; 4]>(DESC, [16, 0, 0x2, 0x8000_0000]);
             assert_eq!(
                 IDirect3D3::CreateVertexBuffer(c, 0, DESC, OUT, 0, 0),
-                DDERR_INVALIDPARAMS
+                super::D3DERR_TOOMANYVERTICES
             );
         },
     );

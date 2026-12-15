@@ -21,10 +21,14 @@ fn update_surface_rects() {
         rows,
         vec![(32 + 8, 2 * 64 + 40, 12), (64 + 8, 3 * 64 + 40, 12)]
     );
-    // No rect: as much as fits at the point.
-    let rows = surface_copy(D3DFMT_A8R8G8B8, (8, 8), (16, 4), None, Some([12, 1])).unwrap();
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], (0, 64 + 48, 16));
+    // No rect: the whole source at the point, which must fit (Wine: d3d9_device_UpdateSurface;
+    // dlls/d3d9/tests/visual.c test_updatesurface_blocks: a 64x64 level into 32x32 fails, a
+    // 32x32 one into 64x64 copies).
+    assert!(surface_copy(D3DFMT_A8R8G8B8, (8, 8), (16, 4), None, Some([12, 1])).is_none());
+    assert!(surface_copy(D3DFMT_DXT1, (64, 64), (32, 32), None, None).is_none());
+    let rows = surface_copy(D3DFMT_DXT1, (32, 32), (64, 64), None, None).unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[1], (64, 128, 64));
     // DXT1: 4x4 blocks of 8 bytes; a 16x16 surface's pitch is 32.
     let rows = surface_copy(
         D3DFMT_DXT1,

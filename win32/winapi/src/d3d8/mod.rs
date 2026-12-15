@@ -41,6 +41,8 @@ mod edge_tests;
 #[cfg(test)]
 mod edge_tests_gdi_window;
 mod ifaces;
+#[cfg(test)]
+mod tests_legacy_lighting_cleared;
 pub mod translate;
 
 pub use ifaces::*;
