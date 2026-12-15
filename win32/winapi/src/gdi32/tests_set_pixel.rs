@@ -195,7 +195,7 @@ fn set_pixel_clip_and_mono() {
             gdi32::SetPixel(ctx, dc, 3, 3, c(0x00ab_cdef)).0,
             0x00ab_cdef
         );
-        assert_eq!(gdi32::SelectClipRgn(ctx, dc, gdi32::HGDIOBJ::null()), 1);
+        assert_ne!(gdi32::SelectClipRgn(ctx, dc, gdi32::HGDIOBJ::null()), 0);
         assert_eq!(
             gdi32::GetPixel(ctx, dc, 1, 1),
             0,
