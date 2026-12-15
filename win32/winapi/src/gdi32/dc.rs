@@ -823,7 +823,7 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
-    let (bitmap, rop2, bk) = (dc.bitmap().clone(), dc.rop2, dc.bk_color);
+    let (bitmap, rop2, bk, display) = (dc.bitmap().clone(), dc.rop2, dc.bk_color, dc.display);
     let p = dc.mapping.lp_to_dp(POINT { x, y });
     drop(state);
     let rect = crate::RECT {
@@ -833,6 +833,22 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         bottom: p.y.saturating_add(1),
     };
     super::bounds::add_clipped_bounds(hdc, rect);
+    // A display DC (GetDC(NULL), GetDC before the host window) stands for the 32-bit screen:
+    // nothing is drawn into its placeholder bitmap, and its answer is the colour as a 32-bit
+    // DIB gives it (PALETTEINDEX through the DC's palette, DIBINDEX pixel 0, black).
+    if display {
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel on a display DC: nothing drawn (no screen surface), the colour answered"
+        );
+        return COLORREF(if color.0 >> 16 == 0x10ff {
+            0
+        } else if color.0 & (1 << 24) != 0 {
+            gdi32::dc_palette_rgb(hdc, color.0 as u16)
+        } else {
+            color.0 & 0x00ff_ffff
+        });
+    }
     if bitmap.pixels == 0 {
         // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here whose 1x1
         // bitmap has no pixels behind it: nothing to draw into (Wine draws on the screen).
