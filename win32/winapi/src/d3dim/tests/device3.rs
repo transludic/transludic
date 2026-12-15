@@ -675,3 +675,74 @@ fn vertex_buffer_past_the_cap_is_too_many_vertices() {
         },
     );
 }
+
+/// Each method reads and writes its own device's state, also while another device's is the
+/// live one (Wine: device->stateblock_state, a state block per d3d_device): a texture stage
+/// state set to the other device's value (d3d_device3_SetTextureStageState), the viewport
+/// extents GetClipStatus reports (d3d_device7_GetClipStatus: the device's viewport),
+/// transforms and light states.
+#[test]
+fn state_methods_act_on_their_own_device() {
+    in_own_process(
+        concat!(module_path!(), "::state_methods_act_on_their_own_device"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let a = device3(ctx, dd);
+            let b = device3(ctx, dd);
+            // b's viewport is 32x32 (a's 64x64).
+            fill(ctx, V, 44, 0);
+            w32(ctx, V, 44);
+            w32(ctx, V + 12, 32);
+            w32(ctx, V + 16, 32);
+            for (i, x) in [16.0f32, 16.0, 1.0, 1.0, 0.0, 1.0].iter().enumerate() {
+                wf(ctx, V + 20 + 4 * i as u32, *x);
+            }
+            assert_eq!(IDirect3DViewport3::SetViewport(ctx, b.vp, V), 0);
+            assert_eq!(IDirect3DDevice3::SetCurrentViewport(ctx, b.dev, b.vp), 0);
+            // D3DTSS_COLOROP: b's is D3DTOP_SELECTARG1 (2), a's the default MODULATE (4).
+            assert_eq!(
+                IDirect3DDevice3::SetTextureStageState(ctx, b.dev, 0, 1, 2),
+                0
+            );
+            // a sets the value b has: a's own state changes.
+            assert_eq!(
+                IDirect3DDevice3::SetTextureStageState(ctx, a.dev, 0, 1, 2),
+                0
+            );
+            assert_eq!(
+                IDirect3DDevice3::SetTextureStageState(ctx, b.dev, 0, 1, 2),
+                0
+            );
+            assert_eq!(
+                IDirect3DDevice3::GetTextureStageState(ctx, a.dev, 0, 1, OUT),
+                0
+            );
+            assert_eq!(r32(ctx, OUT), 2, "a's COLOROP");
+            // b is live: a's clip status has a's viewport (maxx, maxy 64).
+            assert_eq!(IDirect3DDevice3::SetRenderState(ctx, b.dev, 7, 0), 0);
+            fill(ctx, MISC, 32, 0);
+            assert_eq!(IDirect3DDevice3::GetClipStatus(ctx, a.dev, MISC), 0);
+            assert_eq!((rf(ctx, MISC + 12), rf(ctx, MISC + 20)), (64.0, 64.0), "a");
+            assert_eq!(IDirect3DDevice3::GetClipStatus(ctx, b.dev, MISC), 0);
+            assert_eq!((rf(ctx, MISC + 12), rf(ctx, MISC + 20)), (32.0, 32.0), "b");
+            // D3DTRANSFORMSTATE_WORLD (1) and D3DLIGHTSTATE_AMBIENT (2), each device its own.
+            for (dev, x, ambient) in [(a.dev, 2.0f32, 0x0011_2233u32), (b.dev, 3.0, 0x0044_5566)] {
+                fill(ctx, MAT, 64, 0);
+                for i in 0..4 {
+                    wf(ctx, MAT + 20 * i, x);
+                }
+                assert_eq!(IDirect3DDevice3::SetTransform(ctx, dev, 1, MAT), 0);
+                assert_eq!(IDirect3DDevice3::SetLightState(ctx, dev, 2, ambient), 0);
+            }
+            for (dev, x, ambient) in [(a.dev, 2.0f32, 0x0011_2233u32), (b.dev, 3.0, 0x0044_5566)] {
+                fill(ctx, MAT, 64, 0);
+                assert_eq!(IDirect3DDevice3::GetTransform(ctx, dev, 1, MAT), 0);
+                assert_eq!(rf(ctx, MAT), x, "world _11");
+                assert_eq!(IDirect3DDevice3::GetLightState(ctx, dev, 2, OUT), 0);
+                assert_eq!(r32(ctx, OUT), ambient, "ambient");
+            }
+        },
+    );
+}

@@ -160,8 +160,12 @@ pub fn rebind_targets(ctx: &mut Context) {
 /// Point the Direct3D 9 device at device `id`'s render target and depth buffer (their GPU
 /// copies, current: Wine's d3d_device_sync_rendertarget), and remember it as applied.
 fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
-    let d = device(id)?;
-    crate::d3dim::devstate::use_state(id);
+    // One lock: the device's state made live and the device read.
+    let d = {
+        let mut st = lock();
+        crate::d3dim::devstate::use_state_in(&mut st, id);
+        st.devices.get(&id).cloned()?
+    };
     let rt = bridge::before_gpu_use(ctx, d.target, Kind::RenderTarget)?;
     let ds = if d.target_ds != 0 {
         bridge::before_gpu_use(ctx, d.target_ds, Kind::Depth).map_or(0, |m| m.key)
@@ -291,15 +295,16 @@ fn draw(
     let Some(d) = device(id) else {
         return DDERR_INVALIDPARAMS;
     };
+    // bind_targets makes this device's state live: D3DRS_LIGHTING is written into it after.
+    if bind_targets(ctx, id).is_none() {
+        return D3D_OK;
+    }
     let lighting = d.material != 0 && fvf & 0x10 != 0 && flags & DP_DONOTLIGHT == 0;
     if let Some(r) = crate::d3d9::lock()
         .render_states
         .get_mut(RS_LIGHTING as usize)
     {
         *r = lighting as u32;
-    }
-    if bind_targets(ctx, id).is_none() {
-        return D3D_OK;
     }
     bind_textures(ctx, &d);
     crate::d3d6::draw(ctx, prim, fvf, verts, count, indices);
@@ -1386,10 +1391,8 @@ pub mod IDirect3DDevice2 {
     pub static mut VTABLE: u32 = 0;
 
     fn id(this: u32) -> u32 {
-        let id = dev_of(this).unwrap_or(0);
         // Each method acts on its own device's state (Wine: a state block per device).
-        crate::d3dim::devstate::use_state(id);
-        id
+        crate::d3dim::devstate::use_state_of(this)
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device2_QueryInterface.
@@ -1693,8 +1696,10 @@ pub mod IDirect3DDevice2 {
 
     /// Wine: dlls/ddraw/device.c d3d_device2_GetClipStatus.
     #[win32_derive::dllexport]
-    pub fn GetClipStatus(ctx: &mut Context, _this: u32, status: u32) -> u32 {
+    pub fn GetClipStatus(ctx: &mut Context, this: u32, status: u32) -> u32 {
         note("IDirect3DDevice2::GetClipStatus");
+        // The viewport read is this device's.
+        let _ = id(this);
         get_clip_status(ctx, status)
     }
 }
@@ -1734,10 +1739,8 @@ pub mod IDirect3DDevice {
     pub static mut VTABLE: u32 = 0;
 
     fn id(this: u32) -> u32 {
-        let id = dev_of(this).unwrap_or(0);
         // Each method acts on its own device's state (Wine: a state block per device).
-        crate::d3dim::devstate::use_state(id);
-        id
+        crate::d3dim::devstate::use_state_of(this)
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device1_QueryInterface.
@@ -2310,10 +2313,8 @@ pub mod IDirect3DDevice3 {
     const TSS_LAST: u32 = 24;
 
     fn id(this: u32) -> u32 {
-        let id = dev_of(this).unwrap_or(0);
         // Each method acts on its own device's state (Wine: a state block per device).
-        crate::d3dim::devstate::use_state(id);
-        id
+        crate::d3dim::devstate::use_state_of(this)
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device3_QueryInterface.
@@ -2603,8 +2604,10 @@ pub mod IDirect3DDevice3 {
 
     /// Wine: dlls/ddraw/device.c d3d_device3_GetClipStatus.
     #[win32_derive::dllexport]
-    pub fn GetClipStatus(ctx: &mut Context, _this: u32, status: u32) -> u32 {
+    pub fn GetClipStatus(ctx: &mut Context, this: u32, status: u32) -> u32 {
         note("IDirect3DDevice3::GetClipStatus");
+        // The viewport read is this device's.
+        let _ = id(this);
         get_clip_status(ctx, status)
     }
 
@@ -2839,11 +2842,12 @@ pub mod IDirect3DDevice3 {
         value: u32,
     ) -> u32 {
         note("IDirect3DDevice3::SetTextureStageState");
+        // The comparison is with this device's state, so it is made live first.
+        let id = id(this);
         let in_range = state <= TSS_LAST && stage < MAX_TEXTURES;
         if in_range && crate::d3d6::stage_state(stage, state) == value {
             return D3D_OK;
         }
-        let id = id(this);
         if let Some(d) = lock().devices.get_mut(&id) {
             d.legacy_blending = false;
         }

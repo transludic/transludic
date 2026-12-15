@@ -78,20 +78,33 @@ pub(super) fn use_state(id: u32) {
     use_state_in(&mut super::lock(), id);
 }
 
+/// `use_state` for the device whose interface is `this`, under one lock; returns its id (0
+/// when `this` isn't a device).
+pub(super) fn use_state_of(this: u32) -> u32 {
+    let mut st = super::lock();
+    let id = match st.objs.get(&this) {
+        Some(super::Obj::Device(id, _)) => *id,
+        _ => 0,
+    };
+    use_state_in(&mut st, id);
+    id
+}
+
 /// `use_state` with d3dim's state already locked (only d3d9's and d3d6's are taken here).
 pub(super) fn use_state_in(st: &mut super::State, id: u32) {
     if st.state_owner == id || !st.devices.contains_key(&id) {
         return;
     }
     let owner = std::mem::replace(&mut st.state_owner, id);
-    let live = DevState::save();
+    // The outgoing owner's state is kept only while that device lives.
+    let live = (owner != 0 && st.devices.contains_key(&owner)).then(DevState::save);
     match st.parked.remove(&id) {
         Some(m) => m.load(),
         // Every device but the owner is parked (create parks the owner before resetting), so
         // only a device whose owner went away gets here: it takes the live state.
         None => log::warn!("d3dim: device {id:#x} has no parked state; it takes the live one"),
     }
-    if owner != 0 && st.devices.contains_key(&owner) {
+    if let Some(live) = live {
         st.parked.insert(owner, live);
     }
 }
