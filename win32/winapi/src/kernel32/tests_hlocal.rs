@@ -215,3 +215,12 @@ fn lock_of_freed_handle_and_non_handle() {
         },
     );
 }
+
+/// MAX_CHUNKS is a literal: it must stay MAX_MEM_HANDLES / CHUNK (Wine's table size).
+#[test]
+fn max_chunks_covers_max_mem_handles() {
+    assert_eq!(
+        hlocal::MAX_CHUNKS as u64 * u64::from(hlocal::CHUNK),
+        u64::from(hlocal::MAX_MEM_HANDLES)
+    );
+}

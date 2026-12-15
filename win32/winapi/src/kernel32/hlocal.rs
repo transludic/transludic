@@ -31,7 +31,7 @@ const MEM_FLAG_DISCARDED: u16 = 8;
 const MEM_FLAG_DDESHARE: u16 = 0x8000;
 
 /// The handle table's size in entries (Wine's MAX_MEM_HANDLES).
-const MAX_MEM_HANDLES: u32 = 0x10000;
+pub(super) const MAX_MEM_HANDLES: u32 = 0x10000;
 const ENTRY: u32 = 8;
 
 const LMEM_MOVEABLE: u32 = 0x2;
@@ -64,12 +64,13 @@ struct Table {
 }
 
 /// Entries per chunk.
-const CHUNK: u32 = 512;
+pub(super) const CHUNK: u32 = 512;
 /// A chunk's entries, and its heap block (8 bytes more: no entry starts the block).
 const CHUNK_BYTES: u32 = CHUNK * ENTRY;
 const CHUNK_BLOCK: u32 = CHUNK_BYTES + ENTRY;
-/// The most chunks: MAX_MEM_HANDLES entries.
-const MAX_CHUNKS: usize = (MAX_MEM_HANDLES / CHUNK) as usize;
+/// The most chunks: MAX_MEM_HANDLES entries. A literal (the implicit-panic gate flags the
+/// division); tests_hlocal asserts the relation.
+pub(super) const MAX_CHUNKS: usize = 128; // MAX_MEM_HANDLES (0x10000) / CHUNK (512)
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 
