@@ -640,7 +640,7 @@ fn strided_draw_past_the_heap_is_out_of_memory() {
 }
 
 /// A buffer past the 64 MB cap or wrapping, of 65535+ vertices: D3DERR_TOOMANYVERTICES, the
-/// out pointer NULL (the Windows drivers' 16-bit-index limit that Wine's ddraw4.c
+/// out pointer left alone as Wine's d3d3_CreateVertexBuffer on failure (issue 1852; the Windows drivers' 16-bit-index limit that Wine's ddraw4.c
 /// test_draw_timing accepts before retrying with 65534).
 #[test]
 fn vertex_buffer_past_the_cap_is_too_many_vertices() {
@@ -661,7 +661,7 @@ fn vertex_buffer_past_the_cap_is_too_many_vertices() {
                 IDirect3D3::CreateVertexBuffer(ctx, d.d3d3, BUF, OUT, 0, 0),
                 0x8876_0825
             );
-            assert_eq!(r32(ctx, OUT), 0);
+            assert_eq!(r32(ctx, OUT), 0xdead);
             // A size that wraps (Wine: wined3d refuses it) is too many vertices as well: what
             // test_draw_timing asks for when its 1 ms timer gives a negative difference.
             w32(ctx, OUT, 0xdead);
@@ -671,7 +671,7 @@ fn vertex_buffer_past_the_cap_is_too_many_vertices() {
                 IDirect3D3::CreateVertexBuffer(ctx, d.d3d3, BUF, OUT, 0, 0),
                 0x8876_0825
             );
-            assert_eq!(r32(ctx, OUT), 0);
+            assert_eq!(r32(ctx, OUT), 0xdead);
         },
     );
 }

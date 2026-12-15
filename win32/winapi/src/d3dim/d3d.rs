@@ -536,7 +536,7 @@ pub mod IDirect3D3 {
                     "d3dim",
                     "IDirect3D3::CreateVertexBuffer past 64 MB or wrapping: D3DERR_TOOMANYVERTICES (Windows drivers' 64k limit; Wine makes the buffer or fails in wined3d)"
                 );
-                out_ptr(ctx, buffer, 0);
+                // *buffer is left alone, as Wine's d3d3_CreateVertexBuffer on any failure.
                 return D3DERR_TOOMANYVERTICES;
             }
         }
@@ -553,7 +553,6 @@ pub mod IDirect3D3 {
             "d3dim",
             "IDirect3D3::CreateVertexBuffer on a crate::ddraw object: refused, no IDirect3DVertexBuffer in this layout (Wine makes one)"
         );
-        out_ptr(ctx, buffer, 0);
         DDERR_INVALIDPARAMS
     }
 
