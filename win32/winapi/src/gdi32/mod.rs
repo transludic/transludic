@@ -150,3 +150,5 @@ mod tests_symbol_cmap;
 mod tests_text_cp;
 #[cfg(test)]
 mod tests_text_cp_bench;
+#[cfg(test)]
+mod tests_wmf_caps;

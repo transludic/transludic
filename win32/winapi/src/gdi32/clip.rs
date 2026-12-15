@@ -53,6 +53,11 @@ fn to_device(hdc: HDC, p: POINT) -> Option<POINT> {
 /// The box is returned in logical units (dp_to_lp).
 #[win32_derive::dllexport]
 pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
+    // A WMF DC isn't a device context to win32u (NtGdiGetAppClipBox: get_dc_ptr fails): ERROR,
+    // the rectangle untouched.
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
+        return gdi32::RGN_ERROR;
+    }
     let Some(v) = vis_rect(hdc) else {
         return gdi32::RGN_ERROR;
     };
