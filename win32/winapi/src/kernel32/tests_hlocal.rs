@@ -224,3 +224,95 @@ fn max_chunks_covers_max_mem_handles() {
         u64::from(hlocal::MAX_MEM_HANDLES)
     );
 }
+
+/// GlobalUnlock of a freed or invalid handle is TRUE with ERROR_INVALID_HANDLE on Windows
+/// (heap.c 1586-1589 and 1620-1623, todo_wine: Wine's is FALSE), and of a readable 4-mod-8
+/// address that is no handle (resource data) TRUE too; LocalUnlock's stays FALSE.
+#[test]
+fn global_unlock_of_freed_and_invalid() {
+    in_own_process(
+        concat!(module_path!(), "::global_unlock_of_freed_and_invalid"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 16);
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+            let invalid = 0xdeadbee0 + 4;
+            for h in [mem, invalid, 0x1004] {
+                crate::kernel32::set_last_error(0xdeadbeef);
+                assert!(GlobalUnlock(ctx, h), "{h:#x}");
+                assert_eq!(crate::kernel32::last_error(), 6, "{h:#x}");
+                crate::kernel32::set_last_error(0xdeadbeef);
+                assert!(!LocalUnlock(ctx, h), "{h:#x}");
+                assert_eq!(crate::kernel32::last_error(), 6, "{h:#x}");
+            }
+            // A live moveable handle still unlocks as LocalUnlock: FALSE, ERROR_NOT_LOCKED.
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 16);
+            crate::kernel32::set_last_error(0);
+            assert!(!GlobalUnlock(ctx, mem));
+            assert_eq!(crate::kernel32::last_error(), 158);
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+        },
+    );
+}
+
+/// GlobalReAlloc(GMEM_MODIFY | GMEM_MOVEABLE) of a fixed block: a new moveable handle whose
+/// block is a copy of the fixed one, of its old size, the fixed block freed (heap.c 1727-1772:
+/// entry flags 0x3 / 0x7 with GMEM_DISCARDABLE, size unchanged; entry.ptr != mem at 1743 and
+/// 1772 is todo_wine: Windows moves the data, Wine keeps the block).
+#[test]
+fn modify_moveable_copies_a_fixed_block() {
+    in_own_process(
+        concat!(module_path!(), "::modify_moveable_copies_a_fixed_block"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            for (extra, want) in [(GMEM::empty(), 3), (GMEM::DISCARDABLE, 7)] {
+                let fixed = GlobalAlloc(ctx, GMEM::empty(), 16);
+                ctx.memory[fixed..][..16].fill(0x5a);
+                let flags = GMEM::MODIFY | GMEM::MOVEABLE | extra;
+                let mem = GlobalReAlloc(ctx, fixed, 512, flags);
+                assert_eq!(mem & 7, 4);
+                let (f, ptr) = entry(ctx, mem);
+                assert_eq!(f & 0x7fff, want);
+                assert_ne!(ptr, fixed);
+                assert_eq!(GlobalSize(ctx, mem), 16);
+                assert!(ctx.memory[ptr..][..16].iter().all(|&b| b == 0x5a));
+                assert_eq!(GlobalHandle(ctx, ptr), mem);
+                assert!(
+                    !crate::kernel32::lock()
+                        .process_heap
+                        .is_live(&ctx.memory, fixed)
+                );
+                assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+            }
+        },
+    );
+}
+
+/// Discarding a moveable block (GlobalReAlloc(mem, 0, GMEM_MOVEABLE)) whose block the program
+/// already HeapFreed frees nothing (Wine's HeapFree validates): no double free handing one
+/// block out twice. LocalHandle of the reused block isn't the stale handle.
+#[test]
+fn discard_of_a_freed_block_frees_nothing() {
+    in_own_process(
+        concat!(module_path!(), "::discard_of_a_freed_block_frees_nothing"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 16);
+            let p = entry(ctx, mem).1;
+            assert!(HeapFree(ctx, process_heap(), 0, Ptr::new(p)));
+            assert_eq!(GlobalReAlloc(ctx, mem, 0, GMEM::MOVEABLE), mem);
+            assert_eq!(entry(ctx, mem), (0xb, 0));
+            let a = GlobalAlloc(ctx, GMEM::empty(), 16);
+            let b = GlobalAlloc(ctx, GMEM::empty(), 16);
+            assert_ne!(a, 0);
+            assert_ne!(a, b);
+            // The stale handle doesn't own the freed (maybe reused) block any more.
+            assert_eq!(GlobalHandle(ctx, a), a);
+            assert_eq!(GlobalHandle(ctx, b), b);
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+        },
+    );
+}
