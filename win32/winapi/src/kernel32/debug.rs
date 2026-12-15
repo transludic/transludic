@@ -189,6 +189,12 @@ pub fn WaitForDebugEvent(ctx: &mut Context, lpDebugEvent: u32, dwMilliseconds: u
             return false;
         }
         // (MAXIMUM_WAIT_OBJECTS is 64: more debuggees than that wait on the first 64.)
+        if running.len() > 64 {
+            crate::faked::faked!(
+                "kernel32",
+                "WaitForDebugEvent: more than 64 debuggees running: the wait covers the first 64 (an INFINITE wait misses the others' exits)"
+            );
+        }
         let running = running.get(..running.len().min(64)).unwrap_or_default();
         match kernel32::wait_handles(ctx, running, false, left) {
             n if n.wrapping_sub(WAIT_OBJECT_0) < 64 => {}

@@ -32,12 +32,19 @@ pub fn NtQueueApcThread(
 
 /// Whether `handle` names an open object for NtQueryObject's handle classes (and kernel32's
 /// GetHandleInformation, built on it as Wine's): the calling thread's own handle, one in the
-/// handle table, or one that is open without an object (kernel32::always_open: the
-/// pseudo-handles -1 to -6, the standard handles, the process token), as CloseHandle treats them.
-// Wine: server/handle.c 537-541 (set_handle_flags: magic handles report flags 0), dlls/kernelbase/console.c (std handles)
+/// handle table, or one that is open without an object: the magic pseudo-handles (the current
+/// process -1 and 0x7fffffff, thread -2, process token -4, impersonation token -6; not -3, nor
+/// -5, the thread token, which exists only while impersonating), the standard handles and the
+/// process token (kernel32::std_or_token). (CloseHandle accepts all of -1 to -6: NtClose's rule.)
+// Wine: server/handle.c 431-445 get_magic_handle, 537-541 (set_handle_flags: magic handles report
+// flags 0), dlls/kernelbase/console.c (std handles)
 pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
     let raw = handle.to_raw();
-    if crate::kernel32::always_open(raw) {
+    if matches!(
+        raw,
+        0xffff_ffff | 0xffff_fffe | 0xffff_fffc | 0xffff_fffa | 0x7fff_ffff
+    ) || crate::kernel32::std_or_token(raw)
+    {
         log::info!("handle {raw:#x}: a pseudo, standard or token handle, open without an object");
         return true;
     }

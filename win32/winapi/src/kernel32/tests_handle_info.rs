@@ -50,11 +50,11 @@ fn get_handle_information_of_open_and_bad_handles() {
     );
 }
 
-/// Handles open without an object, as CloseHandle treats them: the pseudo-handles -1 to -6 (the
-/// current process -1 and thread -2 among them), the standard handles and advapi32's process
-/// token: TRUE with flags 0. Wine: server/handle.c 537-541 (set_handle_flags reports 0 for a
-/// magic handle), dlls/kernelbase/console.c (console std handles); before, they were
-/// ERROR_INVALID_HANDLE.
+/// Handles open without an object: the magic pseudo-handles (-1 and 0x7fffffff the current
+/// process, -2 the thread, -4 and -6 the tokens), the standard handles and advapi32's process
+/// token: TRUE with flags 0; -3 and -5 aren't magic: ERROR_INVALID_HANDLE. Wine: server/handle.c
+/// 431-445 get_magic_handle, 537-541 (set_handle_flags reports 0 for a magic handle),
+/// dlls/kernelbase/console.c (console std handles); before, they were all ERROR_INVALID_HANDLE.
 #[test]
 fn get_handle_information_of_handles_without_objects() {
     in_own_process(
@@ -65,14 +65,24 @@ fn get_handle_information_of_handles_without_objects() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
-            let pseudo = (1u32..=6).map(|n| n.wrapping_neg());
+            let pseudo = [!0u32, !1, !3, !5, 0x7fff_ffff];
             let std = [0xF11E_0001u32, 0xF11E_0002, 0xF11E_0003];
-            for h in pseudo.chain(std).chain([crate::advapi32::TOKEN_HANDLE]) {
+            for h in pseudo
+                .into_iter()
+                .chain(std)
+                .chain([crate::advapi32::TOKEN_HANDLE])
+            {
                 ctx.memory.write::<u32>(FLAGS_AT, 0xdead_beef);
                 set_last_error(0xdead_beef);
                 assert!(GetHandleInformation(&mut ctx, h, FLAGS_AT), "{h:#x}");
                 assert_eq!(ctx.memory.read::<u32>(FLAGS_AT), 0, "{h:#x}");
                 assert_eq!(last_error(), 0xdead_beef, "{h:#x}");
+            }
+            // -3 and -5 aren't magic handles (get_magic_handle: -5 only while impersonating).
+            for h in [!2u32, !4] {
+                set_last_error(0xdead_beef);
+                assert!(!GetHandleInformation(&mut ctx, h, FLAGS_AT), "{h:#x}");
+                assert_eq!(last_error(), 6, "{h:#x}");
             }
         },
     );

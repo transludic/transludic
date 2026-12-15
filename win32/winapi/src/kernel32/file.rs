@@ -1666,9 +1666,13 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
 /// CloseHandle closes them without effect; GetHandleInformation and NtQueryObject find them open.
 // Wine: server/handle.c get_handle_obj / close_handle (pseudo-handles), dlls/kernelbase/console.c
 pub(crate) fn always_open(raw: u32) -> bool {
-    raw >= !5
-        || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
-        || raw == crate::advapi32::TOKEN_HANDLE
+    raw >= !5 || std_or_token(raw)
+}
+
+/// The standard handles (STDIN/STDOUT/STDERR_HFILE) and advapi32's process token: open, with no
+/// object in the handle table.
+pub(crate) fn std_or_token(raw: u32) -> bool {
+    matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE) || raw == crate::advapi32::TOKEN_HANDLE
 }
 
 // provenance: wine-informed dlls/kernelbase/process.c CloseHandle
