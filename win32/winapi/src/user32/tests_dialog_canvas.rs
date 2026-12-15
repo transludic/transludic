@@ -102,7 +102,8 @@ fn button_click_answers() {
 
 /// The same click headless, under THESEUS_DIALOG_AUTO without real (the strict auto-answer mode
 /// tools/conformance.py runs dialog.c in): the program's own click still answers IDCANCEL (Wine:
-/// dlls/user32/tests/dialog.c test_MessageBox, line 2356; was IDOK, the button ignored it).
+/// dlls/user32/tests/dialog.c test_MessageBox, line 2356, sent with SendDlgItemMessageA as the
+/// test's hook does; was IDOK: the button ignored it, and SendDlgItemMessageA was a stub).
 #[test]
 fn button_click_answers_headless() {
     in_own_process(
@@ -112,8 +113,8 @@ fn button_click_answers_headless() {
             unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "") };
             let mut ctx = context();
             with_hook(&mut ctx, |ctx, dlg| {
-                click_msg(ctx, dlg, IDCANCEL as i32, WM_LBUTTONDOWN, 0, 0);
-                click_msg(ctx, dlg, IDCANCEL as i32, WM_LBUTTONUP, 0, 0);
+                SendDlgItemMessageA(ctx, dlg, IDCANCEL as i32, WM_LBUTTONDOWN, 0, 0);
+                SendDlgItemMessageA(ctx, dlg, IDCANCEL as i32, WM_LBUTTONUP, 0, 0);
                 PostMessageA(ctx, dlg, WM_COMMAND, IDOK, 0);
             });
             assert_eq!(

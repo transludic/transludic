@@ -473,45 +473,49 @@ pub fn EndDialog(ctx: &mut Context, hDlg: HWND, nResult: i32) -> bool {
     true
 }
 
-/// Wine: dlls/user32/dialog.c SendDlgItemMessageA: the message to GetDlgItem's control, 0 when
-/// there is none, as here (no_dialog_controls). Strict import gate (StarCraft): a stub.
+/// SendDlgItemMessageA: the message to GetDlgItem's control (SendMessageA), 0 when the dialog
+/// has no such control.
+// Wine: dlls/user32/dialog.c SendDlgItemMessageA
 #[win32_derive::dllexport]
 pub fn SendDlgItemMessageA(
-    _ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDDlgItem: i32,
-    _Msg: u32,
-    _wParam: u32,
-    _lParam: u32,
+    ctx: &mut Context,
+    hDlg: HWND,
+    nIDDlgItem: i32,
+    Msg: u32,
+    wParam: u32,
+    lParam: u32,
 ) -> u32 {
-    no_dialog_controls();
-    0
+    let ctrl = super::GetDlgItem(ctx, hDlg, nIDDlgItem);
+    if ctrl.is_null() {
+        return 0;
+    }
+    super::SendMessageA(ctx, ctrl, Msg, wParam, lParam)
 }
 
-/// Wine: dlls/user32/dialog.c SetDlgItemTextA (SendDlgItemMessageA(WM_SETTEXT)): FALSE with no
-/// such control (no_dialog_controls). Strict import gate (StarCraft): it was unimplemented.
+/// SetDlgItemTextA: WM_SETTEXT to the control (SendDlgItemMessageA); FALSE with no such control.
+// Wine: dlls/user32/dialog.c SetDlgItemTextA
 #[win32_derive::dllexport]
-pub fn SetDlgItemTextA(_ctx: &mut Context, _hDlg: HWND, _nIDDlgItem: i32, _lpString: u32) -> bool {
-    no_dialog_controls();
-    false
+pub fn SetDlgItemTextA(ctx: &mut Context, hDlg: HWND, nIDDlgItem: i32, lpString: u32) -> bool {
+    const WM_SETTEXT: u32 = 0x000c;
+    SendDlgItemMessageA(ctx, hDlg, nIDDlgItem, WM_SETTEXT, 0, lpString) != 0
 }
 
-/// Wine: dlls/user32/dialog.c GetDlgItemTextA: the control's text (WM_GETTEXT); with no such
-/// control (no_dialog_controls) 0, and the buffer an empty string. Strict import gate
-/// (StarCraft): it was unimplemented.
+/// GetDlgItemTextA: the buffer emptied, then WM_GETTEXT to the control (SendDlgItemMessageA):
+/// the text's length, 0 with no such control.
+// Wine: dlls/user32/dialog.c GetDlgItemTextA
 #[win32_derive::dllexport]
 pub fn GetDlgItemTextA(
     ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDDlgItem: i32,
+    hDlg: HWND,
+    nIDDlgItem: i32,
     lpString: u32,
     cchMax: i32,
 ) -> u32 {
-    no_dialog_controls();
+    const WM_GETTEXT: u32 = 0x000d;
     if cchMax > 0 && lpString != 0 && !crate::guest::write_user(&mut ctx.memory, lpString, &[0]) {
         crate::guest::bad_pointer("GetDlgItemTextA", lpString);
     }
-    0
+    SendDlgItemMessageA(ctx, hDlg, nIDDlgItem, WM_GETTEXT, cchMax as u32, lpString)
 }
 
 /// The guest addresses of the builtin DefDlgProcA and DefDlgProcW for a program that doesn't
