@@ -258,15 +258,15 @@ fn nearest(table: &[[u8; 3]], c: [u8; 3]) -> u32 {
 fn index_at(row: &[u8], bit_count: u8, x: u32) -> usize {
     let x = x as usize;
     match bit_count {
-        1 => row.get(x / 8).map_or(0, |&b| {
+        1 => row.get(x >> 3).map_or(0, |&b| {
             usize::from(
-                b.checked_shr(7u32.saturating_sub((x % 8) as u32))
+                b.checked_shr(7u32.saturating_sub((x & 7) as u32))
                     .unwrap_or(0)
                     & 1,
             )
         }),
-        4 => row.get(x / 2).map_or(0, |b| {
-            usize::from(if x % 2 == 0 { b >> 4 } else { b & 0xf })
+        4 => row.get(x >> 1).map_or(0, |b| {
+            usize::from(if x & 1 == 0 { b >> 4 } else { b & 0xf })
         }),
         _ => row.get(x).map_or(0, |&b| usize::from(b)),
     }
@@ -312,9 +312,9 @@ impl PaletteOut {
         let mut out = vec![0u8; (cols as usize).saturating_mul(bpp as usize).div_ceil(8)];
         for (x, &i) in indices.iter().enumerate() {
             let bit = x.saturating_mul(bpp as usize);
-            if let Some(b) = out.get_mut(bit / 8) {
+            if let Some(b) = out.get_mut(bit >> 3) {
                 // (i < 2^bpp: an index into a table of at most 2^bpp entries.)
-                let shift = 8usize.saturating_sub(bit % 8).saturating_sub(bpp as usize);
+                let shift = 8usize.saturating_sub(bit & 7).saturating_sub(bpp as usize);
                 let v = u8::try_from(i).unwrap_or(0);
                 *b |= v.checked_shl(shift as u32).unwrap_or(0);
             }
