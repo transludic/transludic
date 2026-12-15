@@ -625,57 +625,44 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 
 // provenance: wine-informed dlls/win32u/painting.c NtGdiSetPixel, dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel
 /// Wine: dlls/win32u/painting.c NtGdiSetPixel (an unknown DC is CLR_INVALID) and
-/// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel: the pixel set with the DC's ROP2 when it is
-/// inside the bitmap and the clip region, and the color set returned either way. Drawn into a 32-bit top-down
-/// bitmap in device units (as LineTo); other bitmaps draw nothing (faked). Issue 1015: it drew
-/// nothing, logged only as a warning.
+/// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel, at every DIB depth: the point goes through the
+/// DC's mapping (lp_to_dp); its 1x1 rectangle joins the bounds (add_clipped_bounds); the colour
+/// becomes the bitmap's pixel without the 1-bpp background massaging (get_pixel_color(...,
+/// FALSE): PALETTEINDEX through the DC's palette, DIBINDEX the index itself); that pixel is
+/// filled with the DC's ROP2 where the clip region allows (fill_with_pixel); and the colour the
+/// pixel stands for (pixel_to_colorref) is returned whether or not anything was drawn. Issue
+/// 1015: it drew nothing, logged only as a warning; it drew only into 32-bit top-down bitmaps.
 #[win32_derive::dllexport]
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
     let state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
-    let (bitmap, rop2) = (dc.bitmap().clone(), dc.rop2);
+    let (bitmap, rop2, bk) = (dc.bitmap().clone(), dc.rop2, dc.bk_color);
+    let p = dc.mapping.lp_to_dp(POINT { x, y });
     drop(state);
-    let [r, g, b] = color.to_rgb();
-    let set = COLORREF::from_rgb(r, g, b);
-    if !bitmap.is_simple() {
+    let rect = crate::RECT {
+        left: p.x,
+        top: p.y,
+        right: p.x.saturating_add(1),
+        bottom: p.y.saturating_add(1),
+    };
+    super::bounds::add_clipped_bounds(hdc, rect);
+    let Some(pixel) = super::fill::pixel_color(hdc, &bitmap, color.0, bk, false) else {
         crate::faked::faked!(
             "gdi32",
-            "SetPixel into a bitmap that isn't 32-bit top-down: nothing drawn"
+            "SetPixel into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
         );
-        return set;
+        let [r, g, b] = color.to_rgb();
+        return COLORREF::from_rgb(r, g, b);
+    };
+    let set = super::fill::pixel_to_colorref(&bitmap, pixel);
+    let (and, xor) = super::fill::rop2_masks(rop2 as u32, pixel);
+    for r in
+        super::draw_clip::DrawClip::of(hdc).rects((rect.left, rect.top, rect.right, rect.bottom))
+    {
+        super::fill::solid_rect(&mut ctx.memory, &bitmap, r, and, xor);
     }
-    let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
-        return set;
-    };
-    if px >= bitmap.width || py >= bitmap.height {
-        return set;
-    }
-    // Wine: dibdrv_SetPixel sets nothing outside the DC's region (get_clipped_rects of the
-    // pixel's rectangle is empty) and still returns the colour.
-    if !super::draw_clip::DrawClip::of(hdc).contains(x, y) {
-        return set;
-    }
-    let at = u64::from(py)
-        .saturating_mul(u64::from(bitmap.stride()))
-        .saturating_add(u64::from(px).saturating_mul(4));
-    let Some(addr) = u32::try_from(at)
-        .ok()
-        .and_then(|at| bitmap.pixels.checked_add(at))
-    else {
-        return set;
-    };
-    let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, addr, 4)
-        .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
-    else {
-        return set;
-    };
-    *dst = if bitmap.bgrx {
-        rop2_pixel_32(rop2, [b, g, r, 0], *dst)
-    } else {
-        rop2_pixel(rop2, [r, g, b, 0xff], *dst)
-    };
     set
 }
 

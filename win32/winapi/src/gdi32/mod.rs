@@ -141,6 +141,8 @@ mod tests_memory_dib;
 #[cfg(test)]
 mod tests_patblt;
 #[cfg(test)]
+mod tests_set_pixel;
+#[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
 mod tests_symbol_cmap;

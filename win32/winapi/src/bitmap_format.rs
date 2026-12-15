@@ -391,9 +391,15 @@ impl Bitmap {
                     let s = bytes(x.saturating_mul(4), 4)
                         .and_then(|b| <[u8; 4]>::try_from(b).ok())
                         .unwrap_or_default();
+                    // Wine: pixel_to_colorref_masks for BI_BITFIELDS (0x3ff00000 and other
+                    // layouts than 8-8-8), pixel_to_colorref_888 for B, G, R, X.
                     put(
                         d,
-                        if self.bgrx {
+                        if self.bitfields {
+                            let p = u32::from_le_bytes(s);
+                            let [r, g, b] = self.masks.map(|m| field(p, m));
+                            [r, g, b, 0xff]
+                        } else if self.bgrx {
                             [s[2], s[1], s[0], 0xff]
                         } else {
                             s
