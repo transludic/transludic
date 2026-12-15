@@ -523,6 +523,23 @@ pub mod IDirect3D3 {
         if buffer == 0 || desc == 0 {
             return DDERR_INVALIDPARAMS;
         }
+        // A buffer crate::d3d6 would refuse (past its 64 MB cap, issue 1036, or a size that
+        // wraps) needs 65535+ vertices: D3DERR_TOOMANYVERTICES, the Windows drivers'
+        // 16-bit-index limit that Wine's ddraw4.c test_draw_timing accepts and retries with
+        // 65534 (Microsoft behaviour first). Wine allocates the buffer, or for a wrapped size
+        // fails in wined3d: faked "differs".
+        if let Some([_, _, fvf, count]) = crate::Ptr::<[u32; 4]>::new(desc).read(&ctx.memory) {
+            let (_, stride) = crate::d3d9::backend::fvf_elements(fvf);
+            if count >= 0xffff && stride.checked_mul(count).is_none_or(|n| n > 64 << 20) {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3dim",
+                    "IDirect3D3::CreateVertexBuffer past 64 MB or wrapping: D3DERR_TOOMANYVERTICES (Windows drivers' 64k limit; Wine makes the buffer or fails in wined3d)"
+                );
+                out_ptr(ctx, buffer, 0);
+                return D3DERR_TOOMANYVERTICES;
+            }
+        }
         if crate::com::can_make(crate::d3d6::DLL, vtable, vb) {
             crate::faked::faked!(
                 "d3dim",
