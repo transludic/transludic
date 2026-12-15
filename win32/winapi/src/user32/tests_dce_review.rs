@@ -301,3 +301,39 @@ fn scroll_window_ex_repaints_the_whole_area() {
         },
     );
 }
+
+/// Wine tests/dce.c test_scroll_window: ScrollWindow on a CS_OWNDC window invalidates only within
+/// the clip rectangle: BeginPaint's clip box stays inside (25, 25, 50, 50).
+#[test]
+fn scroll_window_invalidates_within_the_clip() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::scroll_window_invalidates_within_the_clip"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let own = class(ctx, b"own_scroll\0", CS_OWNDC, 0);
+            let hwnd = create(ctx, own);
+            ValidateRect(ctx, hwnd, Ptr::new(0));
+            let clip = rect_at(ctx, [25, 25, 50, 50]);
+            assert!(ScrollWindow(
+                ctx,
+                hwnd,
+                -5,
+                -10,
+                Ptr::new(0),
+                Ptr::new(clip)
+            ));
+            ctx.memory.write(STR + 0x800, [0u32; 16]);
+            let hdc = BeginPaint(ctx, hwnd, Ptr::new(STR + 0x800));
+            let b = clip_box(ctx, hdc);
+            assert!(
+                b[0] >= 25 && b[1] >= 25 && b[2] <= 50 && b[3] <= 50,
+                "invalid clip box {b:?}"
+            );
+            EndPaint(ctx, hwnd, Ptr::new(STR + 0x800));
+        },
+    );
+}
