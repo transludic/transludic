@@ -67,6 +67,19 @@ try {
   assert.equal(env.sent.length, 5);
   for (const s of env.sent) for (const k of Object.keys(s)) assert.ok(k === "url" || FIELDS.has(k), `unexpected field ${k}`);
 
+  // A crash after the first frame (issue 1795): no ready, ever, and the leave says "crashed".
+  {
+    const env = fakeEnv();
+    const b = new Beacon("https://api.test/v1/event", "play", "duk_prog", env);
+    b.play(false);
+    b.firstFrame();
+    b.failed();
+    b.ready();
+    assert.equal(b.stage, "crashed");
+    b.leave();
+    assert.deepEqual(env.sent.map((x) => [x.e, x.stage]), [["play", undefined], ["first_frame", undefined], ["leave", "crashed"]]);
+  }
+
   // Leaving before the first frame: the stage and the bytes so far, against what was expected.
   env = fakeEnv();
   b = new Beacon("/v1/event", "play", "dxd_prog", env);

@@ -37,7 +37,6 @@ flat/bios.rs::Mouse::motion_at::arith::self.mickeys.0+=dx 1  # baseline
 flat/bios.rs::Mouse::motion_at::arith::self.mickeys.1+=dy 1  # baseline
 flat/bios.rs::Mouse::motion_at::clamp::.clamp(self.range_x.0,self.range_x.1) 1  # set_range stores (min, max) of its bounds and the default range is ordered: lo <= hi always
 flat/bios.rs::Mouse::motion_at::clamp::.clamp(self.range_y.0,self.range_y.1) 1  # set_range stores (min, max) of its bounds and the default range is ordered: lo <= hi always
-flat/bios.rs::Mouse::motion_at::div::((dx.abs().max(dy.abs())asu64)*1000/dtasu64) 1  # dt is .max(1)
 flat/bios.rs::Mouse::set_range::clamp::.clamp(range.0,range.1) 2  # set_range stores (min, max) of its bounds and the default range is ordered: lo <= hi always
 flat/bios.rs::bcd::arith::(v/10) 1  # baseline
 flat/bios.rs::clock::arith::(t%1000.0) 1  # baseline
@@ -262,8 +261,6 @@ flat/hw.rs::cmos::arith::(y/100) 1  # baseline
 flat/hw.rs::cmos::arith::wd+1 1  # baseline
 flat/hw.rs::ns_to_pit::arith::(nsasu128*PIT_HZasu128/1_000_000_000) 1  # baseline
 flat/hw.rs::ns_to_pit::arith::nsasu128*PIT_HZasu128 1  # baseline
-flat/hw.rs::poll_host::arith::x-lx 1  # baseline
-flat/hw.rs::poll_host::arith::y-ly 1  # baseline
 flat/hw.rs::trace_mem::unwrap::TRACE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
 flat/hw.rs::trace_shot::div::first%step 1  # THESEUS_TRACE_MEM debugging option; step is .max(1)
 flat/int21.rs::dump_on_open::slice::ctx.memory.bytes[..len] 1  # THESEUS_DUMP_ON_OPEN debugging option; len min'd with memory

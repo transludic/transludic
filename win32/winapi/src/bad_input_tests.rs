@@ -88,7 +88,7 @@ fn bad_out_pointer_fails_with_noaccess() {
         &mut ctx,
         Ptr::new(0x2000)
     ));
-    assert_eq!(ctx.memory.read::<u64>(0x2000), 1000);
+    assert_eq!(ctx.memory.read::<u64>(0x2000), 1_193_182);
 }
 
 /// user32's rectangle and point helpers: NULL is FALSE (Wine: rect.c), a bad pointer fails
