@@ -460,6 +460,29 @@ let drive, at;
   });
 }
 
+// Issue 1793: the GL canvas replacing the locked 2D canvas (gl_run's replaceWith) ends the lock;
+// that loss is not the player's Escape, so the game gets none. A loss with the canvas still on
+// the page (the browser took Escape) still sends one.
+{
+  const mod = await load("");
+  const escapes = (removed) => {
+    const p = page(mod, { scale: 2, locked: false, touchLook: false });
+    p.q.listenKeys();
+    p.canvas.isConnected = true;
+    document.pointerLockElement = p.canvas;
+    for (const f of docListeners.pointerlockchange ?? []) f();
+    if (removed) p.canvas.isConnected = false;
+    document.pointerLockElement = null;
+    for (const f of docListeners.pointerlockchange ?? []) f();
+    const out = [];
+    for (let e; (e = p.q.poll());) if (e.code === "Escape") out.push(e.type);
+    docListeners.pointerlockchange = [];
+    return out;
+  };
+  test("a lock lost to the canvas swap sends no Escape (issue 1793)", () => eq(escapes(true), [], "Escape events"));
+  test("a lock lost to Escape still sends one", () => eq(escapes(false), ["keydown", "keyup"], "Escape events"));
+}
+
 if (failed) {
   console.log(`mouseinput_test: ${failed} failed`);
   process.exit(1);

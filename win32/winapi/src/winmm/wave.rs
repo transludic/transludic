@@ -280,7 +280,10 @@ fn thread_proc(
             ));
         }
     };
-    let done = |ctx: &mut Context, addr: u32| block_done(ctx, &notify, &shared.closed, addr);
+    // The WOM_DONE hand-over between one pass's blocks (wave_handover, issue 1648).
+    let mut hand_over = wave_handover::HandOver::default();
+    // WHDR_BEGINLOOP..WHDR_ENDLOOP blocks played dwLoops times (wave_loop, issue 1784).
+    let mut looper = wave_loop::Looper::default();
 
     loop {
         // waveOutClose: the device is stopped; nothing more is played or reported.
@@ -300,6 +303,13 @@ fn thread_proc(
                 "waveOutReset: the samples already queued to the host stream (up to 8 KB) play out"
             );
             let mut taken = blocks.reset(stream.queued_bytes() as u32);
+            // A loop's headers no pass has reported yet, then those not yet taken.
+            for addr in looper.reset() {
+                // A first-pass block still queued was taken already.
+                if !taken.contains(&addr) {
+                    taken.push(addr);
+                }
+            }
             taken.extend(receiver.try_iter());
             // The caller reports them (waveOutReset), as Wine's WINMM_Reset does on its thread.
             shared
@@ -323,6 +333,16 @@ fn thread_proc(
         // Whether a block was handed to the stream this pass (wave_held).
         let mut fresh = false;
         while stream.queued_bytes() < 8 << 10 {
+            // A loop's next pass comes before any block written after its ENDLOOP. (Its samples
+            // were scaled by the volume when first written.)
+            if let Some(pass) = looper.replay() {
+                for o in pass {
+                    stream.put_data(&o.samples);
+                    blocks.push(o.addr, o.len, o.samples.len() as u32);
+                }
+                fresh = true;
+                continue;
+            }
             // The device was closed or reopened (the sender gone): this stream is done. The
             // wait hands the turn over (crate::gil): holding it, the program could never write
             // the block this waits for. It wakes every 50 ms to see to a waveOutReset.
@@ -368,14 +388,23 @@ fn thread_proc(
                 // the low word, right the high, each of 0xffff).
                 scale(&mut samples, volume, shared.channels);
             }
-            stream.put_data(&samples);
-            blocks.push(addr, block_len, out_len);
+            let o = looper.written(
+                addr,
+                header.dwFlags.bits(),
+                header.dwLoops,
+                block_len,
+                samples,
+            );
+            stream.put_data(&o.samples);
+            blocks.push(o.addr, o.len, out_len);
             fresh = true;
             wave_trace::count(&wave_trace::RECEIVED);
         }
 
         let in_stream = stream.queued_bytes() as u32;
-        let (finished, played) = blocks.retire(in_stream);
+        let (mut finished, played) = blocks.retire(in_stream);
+        // A loop's headers held for its last pass (wave_loop).
+        finished.retain(|&addr| looper.played(addr));
         // A tail the page's player holds while the program waits for it: silence after it, as
         // a device plays on (wave_held, issue 1668). Not under THESEUS_VCLOCK: its HELD_MS
         // there is virtual time, which passes with no real time for the player to play in.
@@ -412,16 +441,19 @@ fn thread_proc(
             wave_trace::DONE.fetch_add(finished.len() as u32, Relaxed);
             wave_trace::tick("mixer");
         }
-        for addr in finished {
-            done(ctx, addr);
-        }
+        // The position and every finished block's flags at once, as a device reports them;
+        // then a WOM_DONE per block, handed over between them (wave_handover).
         shared
             .position
             .played
             .store(played, std::sync::atomic::Ordering::Release);
+        let reported = host::host().time();
+        report_done(ctx, &notify, &shared.closed, &finished, &mut hand_over);
+        let spent = host::host().time().wrapping_sub(reported);
 
-        // (With the turn handed over, as Sleep does.)
-        crate::gil::sleep(50);
+        // (With the turn handed over, as Sleep does.) The hand-overs' waits come off it, so a
+        // pass is never longer than with none (issue 1648 review).
+        crate::gil::sleep(50u32.saturating_sub(spent));
     }
 }
 
@@ -451,11 +483,13 @@ impl Blocks {
     /// A reset: the blocks queued (to report done), and the `left` stream bytes still to play
     /// counted ahead of anything written next.
     fn reset(&mut self, left: u32) -> Vec<u32> {
-        let taken = std::mem::take(&mut self.queued)
-            .into_iter()
-            .filter(|b| b.0 != 0)
-            .map(|b| b.0)
-            .collect();
+        // A header queued twice (a loop's first and last pass, wave_loop) is reported once.
+        let mut taken: Vec<u32> = Vec::new();
+        for (addr, _, _) in std::mem::take(&mut self.queued) {
+            if addr != 0 && !taken.contains(&addr) {
+                taken.push(addr);
+            }
+        }
         self.played = 0;
         self.pending = left;
         if left != 0 {
@@ -680,6 +714,21 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     MMSYSERR_NOERROR
 }
 
+/// waveOutBreakLoop: a no-op (faked!), returning MMSYSERR_NOERROR for the open device and
+/// MMSYSERR_INVALHANDLE otherwise; a loop playing keeps looping (until waveOutReset). Ending it
+/// is an open follow-up (see wave_loop).
+#[win32_derive::dllexport]
+pub fn waveOutBreakLoop(_ctx: &mut Context, hwo: u32) -> u32 {
+    if !open_device(hwo) {
+        return MMSYSERR_INVALHANDLE;
+    }
+    crate::faked::faked!(
+        "winmm",
+        "waveOutBreakLoop: not emulated; a loop playing keeps looping until waveOutReset"
+    );
+    MMSYSERR_NOERROR
+}
+
 /// waveOutPause: playback stops where it is (blocks written meanwhile wait, not done) until
 /// waveOutRestart; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutPause -> WINMM_Pause (the stream stopped, device->stopped)
@@ -840,13 +889,63 @@ fn block_done(
     if closed.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    mark_done(ctx, addr);
+    notify.send(ctx, HWO, MM_WOM::DONE as u32, addr);
+}
+
+/// One pass's finished blocks reported (wave_handover::report): all marked done, then a
+/// WOM_DONE each. Before an auto-reset CALLBACK_EVENT's event is set again, the turn is handed
+/// over until the program took the last set, until PASS_CAP_MS elapsed from the pass's start;
+/// under THESEUS_VCLOCK (virtual time) no wait, a yield.
+// Wine: dlls/winmm/waveform.c WOD_PushData (WHDR_DONE per finished header, then
+// WINMM_NotifyClient WOM_DONE)
+// provenance: wine-informed dlls/winmm/waveform.c WOD_PushData, WINMM_NotifyClient
+fn report_done(
+    ctx: &mut Context,
+    notify: &Notify,
+    closed: &std::sync::atomic::AtomicBool,
+    finished: &[u32],
+    hand_over: &mut wave_handover::HandOver,
+) {
+    use std::sync::atomic::Ordering::Acquire;
+    let event = match *notify {
+        Notify::Event(h) => Some(crate::handle::HANDLE::from_raw(h)),
+        _ => None,
+    };
+    let started = host::host().time();
+    let ctx = std::cell::RefCell::new(ctx);
+    wave_handover::report(
+        finished,
+        || closed.load(Acquire),
+        |addr| mark_done(&mut ctx.borrow_mut(), addr),
+        |addr| notify.send(&mut ctx.borrow_mut(), HWO, MM_WOM::DONE as u32, addr),
+        || {
+            let Some(h) = event else { return };
+            if host::vclock::on() {
+                crate::gil::yield_now();
+                if !closed.load(Acquire) && crate::kernel32::auto_event_is_set(h) == Some(true) {
+                    wave_handover::merged("virtual clock: one yield, the event still set");
+                }
+                return;
+            }
+            hand_over.wait(
+                started,
+                || host::host().time(),
+                || !closed.load(Acquire) && crate::kernel32::auto_event_is_set(h) == Some(true),
+                || crate::gil::sleep(1),
+            );
+        },
+    );
+}
+
+/// WHDR_DONE set and WHDR_INQUEUE cleared in a block's header.
+fn mark_done(ctx: &mut Context, addr: u32) {
     let ptr = crate::Ptr::<WAVEHDR>::new(addr);
     if let Some(mut header) = ptr.read(&ctx.memory) {
         header.dwFlags.insert(WHDR::DONE);
         header.dwFlags.remove(WHDR::INQUEUE);
         let _ = ptr.write(&mut ctx.memory, header);
     }
-    notify.send(ctx, HWO, MM_WOM::DONE as u32, addr);
 }
 
 /// What waveOutOpen shares with its mixer thread.
@@ -1460,6 +1559,20 @@ mod tests_recv_within;
 
 #[path = "wave_format.rs"]
 mod wave_format;
+
+#[path = "wave_handover.rs"]
+mod wave_handover;
+
+#[path = "wave_loop.rs"]
+mod wave_loop;
+
+#[cfg(test)]
+#[path = "tests_wave_loop.rs"]
+mod tests_wave_loop;
+
+#[cfg(test)]
+#[path = "tests_wave_handover.rs"]
+mod tests_wave_handover;
 
 #[cfg(test)]
 #[path = "wave_format_tests.rs"]

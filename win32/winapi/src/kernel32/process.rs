@@ -36,6 +36,9 @@ pub struct PEB {
     // TODO: more fields
 }
 
+/// sizeof(PEB), 32-bit: 0x210 on XP, 0x250 from Vista on (the larger is kept clear).
+const PEB_SIZE: u32 = 0x250;
+
 #[repr(C)]
 #[derive(Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::KnownLayout)]
 pub struct UNICODE_STRING {
@@ -115,7 +118,9 @@ impl kernel32::State {
             len.saturating_mul(3)
                 .saturating_add(8)
                 .saturating_add(size_of::<RTL_USER_PROCESS_PARAMETERS>())
-                .saturating_add(size_of::<PEB>()) as u32,
+                .saturating_add(size_of::<PEB>())
+                .saturating_add(PEB_SIZE.saturating_add(super::ldr::LDR_DATA_SIZE) as usize)
+                as u32,
         );
         let process_data_addr = kernel32::mappings().alloc("process data".into(), data_size);
 
@@ -160,6 +165,17 @@ impl kernel32::State {
 
         let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
         peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
+        // PEB->LdrData past the whole of a Windows PEB (sized in above; ldr.rs): the fields
+        // after ours stay zero, as before.
+        let peb_at = (peb as *const PEB as usize).wrapping_sub(origin) as u32;
+        let ldr_data = peb_at.wrapping_add(PEB_SIZE);
+        let room = (PEB_SIZE as usize)
+            .saturating_sub(size_of::<PEB>())
+            .saturating_add(super::ldr::LDR_DATA_SIZE as usize);
+        if _buf.len() >= room {
+            peb.LdrData = ldr_data;
+        }
+        let has_ldr = peb.LdrData != 0;
 
         // Games of this era load whole asset archives into the process heap. It grows as they
         // do (heap.rs), in large segments to keep it mostly contiguous.
@@ -168,7 +184,28 @@ impl kernel32::State {
         self.process_heap = process_heap;
 
         let peb_addr = (peb as *const _ as usize - origin) as u32;
+        if has_ldr && super::ldr::init(&mut ctx.memory, ldr_data) {
+            self.ldr_data = ldr_data;
+            self.list_exe(ctx);
+        }
         self.init_thread(ctx, peb_addr);
+    }
+}
+
+impl kernel32::State {
+    /// The exe, first on PEB->LdrData's lists (as Windows lists it).
+    fn list_exe(&mut self, ctx: &mut Context) {
+        let Some(m) = crate::program::find_by_base(self.image_base) else {
+            return;
+        };
+        let module = super::ldr::Module {
+            base: m.base,
+            size: m.size,
+            entry_point: m.entry,
+            path: m.path,
+            dll: false,
+        };
+        super::ldr::add(&mut ctx.memory, &self.process_heap, self.ldr_data, &module);
     }
 }
 
