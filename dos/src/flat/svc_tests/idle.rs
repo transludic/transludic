@@ -116,6 +116,24 @@ fn clock_polls_dont_wait_while_calibrating() {
         crate::flat::bios::int10(&mut c);
         spin(&mut c, 20, poll_pit);
         assert_eq!(idle::take_waits(), 0, "after a mode set");
+        // So does a VBE mode set (4F02h), but not one that fails (no such mode).
+        idle::end_calibration();
+        c.cpu.regs.set_ax(0x4f02);
+        c.cpu.regs.set_bx(0x01ff);
+        crate::flat::bios::int10(&mut c);
+        assert_ne!(c.cpu.regs.get_ax(), 0x004f, "no mode 1FFh");
+        let n = spin(&mut c, 30, poll_pit);
+        let waits = idle::take_waits();
+        assert!(
+            waits > 5,
+            "after a failed VBE mode set: {n} PIT polls, {waits} waits"
+        );
+        c.cpu.regs.set_ax(0x4f02);
+        c.cpu.regs.set_bx(0x4101);
+        crate::flat::bios::int10(&mut c);
+        assert_eq!(c.cpu.regs.get_ax(), 0x004f);
+        spin(&mut c, 20, poll_pit);
+        assert_eq!(idle::take_waits(), 0, "after a VBE mode set");
     });
 }
 
