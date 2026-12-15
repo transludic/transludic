@@ -388,3 +388,46 @@ fn unrecorded_drawing_logged() {
         },
     );
 }
+
+/// metafile.c test_mf_SetPixel (3690-3713): on a WMF DC SetPixel answers 1 and SetPixelV TRUE,
+/// GetPixel CLR_INVALID; each is a META_SETPIXEL record, parameters colour low, colour high, y, x
+/// (metadc.c METADC_SetPixel, metadc_param4). An EMF DC records EMR_SETPIXELV (x, y, colour:
+/// emfdc.c EMFDC_SetPixel).
+#[test]
+fn set_pixel_records() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::set_pixel_records"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let hdc = CreateMetaFileW(ctx, 0);
+        assert!(!hdc.is_null());
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 5, 5), 0xffff_ffff);
+        let rgb = gdi32::COLORREF(0x030201);
+        assert_eq!(gdi32::SetPixel(ctx, hdc, 5, 5, rgb).0, 1);
+        assert_eq!(gdi32::SetPixel(ctx, hdc, 5, 5, rgb).0, 1);
+        assert!(gdi32::SetPixelV(ctx, hdc, 5, 5, rgb));
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 5, 5), 0xffff_ffff);
+        let hmf = CloseMetaFile(ctx, hdc);
+        let bits = wmf_bits(ctx, hmf);
+        // META_SETPIXEL: rdSize 7, rdFunction 0x041f, 0x0201, 0x0003, 5, 5.
+        let rec = [7u8, 0, 0, 0, 0x1f, 0x04, 0x01, 0x02, 0x03, 0, 5, 0, 5, 0];
+        let n = bits.windows(rec.len()).filter(|w| *w == rec).count();
+        assert_eq!(n, 3, "META_SETPIXEL records");
+
+        let hdc = CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
+        assert!(!hdc.is_null());
+        gdi32::SetPixel(ctx, hdc, 4, 6, rgb);
+        let hemf = CloseEnhMetaFile(ctx, hdc);
+        let bits = emf_bits(ctx, hemf);
+        // EMR_SETPIXELV: iType 15, nSize 20, (4, 6), 0x030201.
+        let mut rec = Vec::new();
+        for v in [15u32, 20, 4, 6, 0x030201] {
+            rec.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            bits.windows(rec.len())
+                .filter(|w| *w == rec.as_slice())
+                .count(),
+            1
+        );
+    });
+}

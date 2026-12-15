@@ -684,6 +684,23 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 /// 1015: it drew nothing, logged only as a warning; it drew only into 32-bit top-down bitmaps.
 #[win32_derive::dllexport]
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
+    // Wine: dlls/gdi32/dc.c SetPixel: a WMF DC records META_SETPIXEL (metadc.c METADC_SetPixel:
+    // parameters color low, color high, y, x) and answers TRUE (1); an EMF DC records
+    // EMR_SETPIXELV (emfdc.c EMFDC_SetPixel) and goes on to draw.
+    let [lo, hi] = super::metafile::color_words(color.0);
+    if let Some(r) = super::metafile::record_setter(
+        hdc,
+        (
+            super::metafile::META_SETPIXEL,
+            &[lo, hi, y as u16, x as u16],
+        ),
+        (
+            super::metafile::EMR_SETPIXELV,
+            &[x as u32, y as u32, color.0],
+        ),
+    ) {
+        return COLORREF(r);
+    }
     let state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID

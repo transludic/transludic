@@ -30,10 +30,12 @@ pub(crate) const META_SELECTPALETTE: u16 = 0x0234;
 pub(crate) const META_CREATEPALETTE: u16 = 0x00f7;
 pub(crate) const META_SAVEDC: u16 = 0x001e;
 pub(crate) const META_RESTOREDC: u16 = 0x0127;
+pub(crate) const META_SETPIXEL: u16 = 0x041f;
 
 /// [MS-EMF] 2.1.1 RecordType values recorded here.
 pub(crate) const EMR_HEADER: u32 = 1;
 pub(crate) const EMR_EOF: u32 = 14;
+pub(crate) const EMR_SETPIXELV: u32 = 15;
 pub(crate) const EMR_SETBKMODE: u32 = 18;
 pub(crate) const EMR_SETTEXTALIGN: u32 = 22;
 pub(crate) const EMR_SETTEXTCOLOR: u32 = 24;
