@@ -18,6 +18,8 @@ struct Image {
     host: std::path::PathBuf,
     base: u32,
     refs: u32,
+    /// GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_PIN): never unmapped.
+    pinned: bool,
 }
 
 static IMAGES: Mutex<Vec<Image>> = Mutex::new(Vec::new());
@@ -193,6 +195,22 @@ pub(super) fn path_of(base: u32) -> Option<String> {
         .map(|i| i.path.clone())
 }
 
+/// GetModuleHandleEx of an image loaded from a file: one reference more (LdrAddRefDll), or
+/// with `pin` loaded for good (LDR_ADDREF_DLL_PIN). False when `base` isn't one.
+// Wine: dlls/ntdll/loader.c LdrAddRefDll
+pub(super) fn add_ref(base: u32, pin: bool) -> bool {
+    let mut images = images();
+    let Some(img) = images.iter_mut().find(|i| i.base == base) else {
+        return false;
+    };
+    if pin {
+        img.pinned = true;
+    } else {
+        img.refs = img.refs.saturating_add(1);
+    }
+    true
+}
+
 /// FreeLibrary of an image loaded from a file: Some(true) when `base` is one (unmapped at its
 /// last reference), None when it isn't.
 pub(super) fn free(mem: &mut runtime::Memory, base: u32) -> Option<bool> {
@@ -200,7 +218,7 @@ pub(super) fn free(mem: &mut runtime::Memory, base: u32) -> Option<bool> {
     let i = images.iter().position(|i| i.base == base)?;
     let img = images.get_mut(i)?;
     img.refs = img.refs.saturating_sub(1);
-    if img.refs == 0 {
+    if img.refs == 0 && !img.pinned {
         let img = images.remove(i);
         drop(images);
         {
@@ -459,6 +477,7 @@ fn map(
         host: super::resolve_path(full),
         base,
         refs: 1,
+        pinned: false,
     });
     {
         // On PEB->LdrData's lists (ldr.rs), TlsIndex 0: no TLS is set up.

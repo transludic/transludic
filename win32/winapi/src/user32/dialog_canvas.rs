@@ -415,16 +415,17 @@ pub(crate) fn route(ctx: &mut Context, dlg: u32, m: &MSG) -> Route {
     Route::Retarget(out)
 }
 
-/// A push button's mouse and Space key handling, for a button of a dialog drawn in the canvas
-/// (THE SWITCH's real mode, not its auto-answer-only mode; a DefWindowProc stand-in otherwise
-/// has none): None for every other window and message.
+/// A push button's mouse and Space key handling, for a button of a dialog under THE SWITCH's
+/// real loop, drawn in the canvas or not (dialog_modal::real_loop: a program's own click, as
+/// Wine's msgbox test's CBT hook sends, works headless too; under the fake there is no dialog
+/// and a DefWindowProc stand-in has none): None for every other window and message.
 // Wine: dlls/user32/button.c ButtonWndProc_common WM_LBUTTONDOWN and WM_KEYDOWN VK_SPACE
 // (capture, pressed, focus), WM_LBUTTONUP and WM_KEYUP VK_SPACE (released inside the client
 // area, or the key: BN_CLICKED to the parent), WM_CAPTURECHANGED.
 pub(crate) fn button_proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> Option<u32> {
     let key = matches!(msg, WM_KEYDOWN | WM_KEYUP);
     if !(matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED) || key && w == VK_SPACE)
-        || !wanted()
+        || !super::dialog_modal::real_loop()
     {
         return None;
     }

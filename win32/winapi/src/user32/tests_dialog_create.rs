@@ -435,3 +435,55 @@ fn dialog_never_takes_host_over() {
         },
     );
 }
+
+/// Wine: dlls/user32/tests/dialog.c test_focus, FOCUS_TEST_DIALOG_2 (one LTEXT, id 200, no
+/// WS_TABSTOP) made with no dialog procedure: after SetFocus(NULL), WM_ACTIVATE(WA_ACTIVE) sets
+/// no focus (DEFDLG_RestoreFocus(justActivate) with nothing saved), WM_SETFOCUS puts it on the
+/// label (no tab stop: the first visible enabled control). WM_ACTIVATE(WA_INACTIVE) saves the
+/// focus, and the next WM_ACTIVATE(WA_ACTIVE) restores it (defdlg.c DEFDLG_SaveFocus).
+#[test]
+fn setfocus_restores_focus() {
+    in_own_process(concat!(module_path!(), "::setfocus_restores_focus"), || {
+        const WM_ACTIVATE: u32 = 0x0006;
+        const WM_SETFOCUS: u32 = 0x0007;
+        switch_on();
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let items: &[Item] = &[(
+            WS_CHILD | WS_VISIBLE,
+            4,
+            4,
+            50,
+            14,
+            200,
+            0x82,
+            "Hello world",
+        )];
+        let t = template(
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME,
+            "Test dialog",
+            items,
+        );
+        crate::guest::write_bytes(&mut ctx.memory, TEMPLATE, &t);
+        let dlg =
+            CreateDialogIndirectParamA(ctx, 0x40_0000, TEMPLATE, HWND::null(), Ptr::new(0), 0);
+        assert!(!dlg.is_null());
+        let label = GetDlgItem(ctx, dlg, 200);
+        assert!(!label.is_null());
+        SetFocus(ctx, HWND::null());
+        SendMessageA(ctx, dlg, WM_ACTIVATE, 1, 0);
+        assert_eq!(GetFocus(ctx), HWND::null(), "focus set on WM_ACTIVATE");
+        SetFocus(ctx, HWND::null());
+        SendMessageA(ctx, dlg, WM_SETFOCUS, 0, 0);
+        assert_eq!(
+            GetFocus(ctx),
+            label,
+            "focus not on the label after WM_SETFOCUS"
+        );
+        SendMessageA(ctx, dlg, WM_ACTIVATE, 0, 0);
+        SetFocus(ctx, HWND::null());
+        SendMessageA(ctx, dlg, WM_ACTIVATE, 1, 0);
+        assert_eq!(GetFocus(ctx), label, "WA_ACTIVE restores the saved focus");
+        DestroyWindow(ctx, dlg);
+    });
+}

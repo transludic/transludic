@@ -32,17 +32,17 @@ const MSGP: u32 = 0x1_0800;
 const STR: u32 = 0x1_0000;
 const WCX: u32 = 0x1_0900;
 
-fn context() -> Context {
+pub(super) fn context() -> Context {
     let ctx = context_of(0x20_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
     ctx
 }
 
-type Calls = std::rc::Rc<std::cell::RefCell<Vec<[u32; 4]>>>;
+pub(super) type Calls = std::rc::Rc<std::cell::RefCell<Vec<[u32; 4]>>>;
 
 /// The test window procedure: records the activation and focus messages it is sent.
-fn wndproc(calls: &Calls) {
+pub(super) fn wndproc(calls: &Calls) {
     let calls = calls.clone();
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
@@ -69,7 +69,7 @@ fn cstr(ctx: &mut Context, at: u32, s: &str) -> u32 {
 }
 
 /// A visible overlapped table window of a RegisterClassEx class (the class-windows path).
-fn table_window(ctx: &mut Context) -> u32 {
+pub(super) fn table_window(ctx: &mut Context) -> u32 {
     let name = cstr(ctx, STR + 0x400, "WineTestHostFocus");
     let wcx: [u32; 12] = [48, 0x3, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 6, 0, name, 0];
     ctx.memory.write(WCX, wcx);
@@ -94,7 +94,7 @@ fn table_window(ctx: &mut Context) -> u32 {
 
 /// The program's message loop goes round once: every queued message taken and dispatched.
 /// Returns the activation and focus messages that came through the queue (posted ones).
-fn pump(ctx: &mut Context) -> Vec<[u32; 2]> {
+pub(super) fn pump(ctx: &mut Context) -> Vec<[u32; 2]> {
     let mut out = vec![];
     for _ in 0..100 {
         if !PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE) {

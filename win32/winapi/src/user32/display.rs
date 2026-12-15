@@ -30,16 +30,42 @@ pub fn display_mode() -> (u32, u32, u32) {
     let set = *MODE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    set.unwrap_or_else(|| {
-        let (w, h) = crate::user32::screen();
-        (w, h, 32)
-    })
+    set.unwrap_or_else(registry_mode)
 }
 
-/// The registry's mode: `screen()` at 32 bits per pixel.
+/// The mode ChangeDisplaySettings(CDS_UPDATEREGISTRY) stored in the registry; None: the one
+/// the display started in (`screen()`, 32 bits).
+static REGISTRY: std::sync::Mutex<Option<(u32, u32, u32)>> = std::sync::Mutex::new(None);
+
+/// The registry's mode: CDS_UPDATEREGISTRY's, else `screen()` at 32 bits per pixel.
 pub fn registry_mode() -> (u32, u32, u32) {
+    let stored = *REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stored.unwrap_or_else(start_mode)
+}
+
+/// The mode the display started in: `screen()` at 32 bits per pixel.
+fn start_mode() -> (u32, u32, u32) {
     let (w, h) = crate::user32::screen();
     (w, h, 32)
+}
+
+/// CDS_UPDATEREGISTRY: `mode` becomes the registry's (what ChangeDisplaySettings(NULL) and
+/// ENUM_REGISTRY_SETTINGS answer) while the current mode stays as it is. Wine:
+/// dlls/win32u/sysparams.c apply_display_settings writing the registry settings; ddraw1.c
+/// test_coop_level_mode_set_multi (3893-3917): a ddraw object's release and RestoreDisplayMode
+/// put back the registry's mode as changed since.
+fn set_registry_mode(mode: (u32, u32, u32)) {
+    let current = display_mode();
+    let start = start_mode();
+    *REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode).filter(|&m| m != start);
+    *MODE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(current).filter(|&m| m != registry_mode());
 }
 
 /// Whether (width, height, bits per pixel) is a mode the display has (EnumDisplaySettings'
@@ -89,6 +115,7 @@ pub fn broadcast_display_change(ctx: &mut Context) {
 const DM_BITSPERPEL: u32 = 0x0004_0000;
 const DM_PELSWIDTH: u32 = 0x0008_0000;
 const DM_PELSHEIGHT: u32 = 0x0010_0000;
+const CDS_UPDATEREGISTRY: u32 = 0x1;
 const CDS_TEST: u32 = 0x2;
 const CDS_NORESET: u32 = 0x1000_0000;
 const DISP_CHANGE_SUCCESSFUL: i32 = 0;
@@ -153,14 +180,23 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
             Some(mode)
         }
     };
-    if flags & (CDS_TEST | CDS_NORESET) != 0 {
+    if flags & CDS_TEST != 0 {
         return DISP_CHANGE_SUCCESSFUL;
     }
-    let set = target.filter(|m| *m != registry_mode());
+    if flags & CDS_UPDATEREGISTRY != 0 {
+        if let Some(mode) = target {
+            set_registry_mode(mode);
+        }
+    }
+    if flags & CDS_NORESET != 0 {
+        return DISP_CHANGE_SUCCESSFUL;
+    }
     if set_mode(target) {
         broadcast_display_change(ctx);
     }
-    if set.is_some() {
+    // The screen stays at the start mode whatever the registry says, so any other mode is
+    // faked (one CDS_UPDATEREGISTRY stored and ChangeDisplaySettings(NULL) applied included).
+    if display_mode() != start_mode() {
         // Wine changes the screen; here the canvas doesn't follow yet (ddmode step 1).
         crate::faked::faked!(
             "user32",
@@ -192,7 +228,11 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
         // The mode stored in the registry: the one the display started in, and since
         // ChangeDisplaySettings changes nothing (the window is the display), the current one.
         // Wine: dlls/win32u/sysparams.c NtUserEnumDisplaySettings, source_get_registry_settings
-        ENUM_REGISTRY_SETTINGS => crate::user32::screen(),
+        ENUM_REGISTRY_SETTINGS => {
+            let (rw, rh, rb) = registry_mode();
+            bpp = rb;
+            (rw, rh)
+        }
         m => match modes().get(m as usize) {
             Some(&mode) => mode,
             None => return false,

@@ -113,6 +113,10 @@ mod tests_decode_rle;
 mod tests_set_dibits;
 #[cfg(test)]
 mod tests_set_dibits_to_device;
+#[cfg(test)]
+mod tests_system_palette;
+#[cfg(test)]
+mod tests_system_palette_8bpp;
 pub use clip_region::*;
 mod ddb_bits;
 pub use ddb_bits::*;
