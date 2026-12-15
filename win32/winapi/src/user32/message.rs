@@ -345,13 +345,16 @@ pub(crate) fn deliver_host_focus(ctx: &mut Context) {
     }
 }
 
+/// Waits until new input of any kind comes to the calling thread's queue (a changed bit of
+/// QS_ALLINPUT: a message posted or input since the queue was last looked at, a SetTimer timer
+/// due, a window needing paint). It waits as MsgWaitForMultipleObjectsEx does, so winapi's
+/// periodic work goes on and other threads run meanwhile (issue 1798: it blocked in the host's
+/// event wait, holding the turn).
+// Wine: dlls/win32u/message.c NtUserWaitMessage: NtUserMsgWaitForMultipleObjectsEx(0, NULL,
+// INFINITE, QS_ALLINPUT, 0), TRUE.
 #[win32_derive::dllexport]
-pub fn WaitMessage(_ctx: &mut Context) -> bool {
-    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    let mut queue = state().message_queue.borrow_mut();
-    if queue.peek().is_none() {
-        queue.wait_host();
-    }
+pub fn WaitMessage(ctx: &mut Context) -> bool {
+    super::window::msg_wait(ctx, 0, Ptr::new(0), u32::MAX, QS_ALLINPUT, 0);
     true
 }
 
@@ -1078,6 +1081,15 @@ fn peek_message_w(
         return false;
     }
     if only_sent {
+        // The host's focus changes are this queue's only sent messages (activate::
+        // WM_HOST_FOCUS): delivered here as well, as Wine's peek_message processes sent
+        // messages whatever the mask (issue 1802).
+        if ctx.thread_id == MAIN_THREAD_ID {
+            if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
+                queue.poll_host();
+            }
+            deliver_host_focus(ctx);
+        }
         crate::gil::yield_now();
         return false;
     }
@@ -1175,7 +1187,13 @@ fn run_pump_hooks(ctx: &mut Context) {
 
 /// SetTimer's WM_TIMERs that are due, when nothing else is waiting (PeekMessage, GetMessage).
 fn queue_due_timers(queue: &mut MessageQueue) {
-    let timers = super::misc::due_timers(queue.messages.is_empty(), |hwnd, id| {
+    // (A host focus marker waiting is a sent message, not a posted one: it holds no timer
+    // back, issue 1802.)
+    let none_posted = queue
+        .messages
+        .iter()
+        .all(|q| q.msg.message == super::activate::WM_HOST_FOCUS);
+    let timers = super::misc::due_timers(none_posted, |hwnd, id| {
         queue
             .messages
             .iter()
@@ -1234,10 +1252,15 @@ fn filter_window_ok(hwnd: HWND) -> bool {
 
 /// GetMessage with a window or range filter: the first message peek_message's filter takes
 /// (posted, then WM_QUIT, then WM_PAINT: server/queue.c get_message's order), waiting for one.
-fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> MSG {
+/// None when the filter's window is gone (destroyed by a message sent meanwhile): Wine's server
+/// get_message checks it on each request (ERROR_INVALID_WINDOW_HANDLE; issue 1803).
+fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<MSG> {
     loop {
+        if !filter_window_ok(hWnd) {
+            return None;
+        }
         if let Some(msg) = peek_message(ctx, hWnd, min, max, true, 0) {
-            return msg;
+            return Some(msg);
         }
         // Input is looked for again at least every 10 ms meanwhile; other threads run.
         let ms = super::misc::next_timer_in().unwrap_or(10).clamp(1, 10);
@@ -1495,7 +1518,13 @@ pub fn GetMessageW(
         let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
             get_main_message()
         } else {
-            get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+            match get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax) {
+                Some(msg) => msg,
+                None => {
+                    crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+                    return -1;
+                }
+            }
         };
         // A host focus change that ended the wait: delivered, and the wait goes on.
         if msg.message != super::activate::WM_HOST_FOCUS {
