@@ -4,6 +4,13 @@ use crate::gdi32::HDC;
 
 pub type HGDIOBJ = u32;
 
+// provenance: wine-informed dlls/gdi32/objects.c GetSystemPaletteEntries, dlls/win32u/palette.c nulldrv_GetSystemPaletteEntries
+/// The display is true colour (GetDeviceCaps RASTERCAPS has no RC_PALETTE), so there is no
+/// system palette: the answer is 0 for any DC, even an invalid handle. The entries are filled all
+/// the same (Wine: dlls/gdi32/objects.c GetSystemPaletteEntries; gdi32 tests palette.c
+/// check_system_palette_entries): 0-9 are DEFAULT_PALETTE's first 10 colours, 246-255 its last 10,
+/// the rest black (flags 0); a NULL buffer or a start past 255 writes nothing, and a range past
+/// 255 is cut there.
 #[win32_derive::dllexport]
 pub fn GetSystemPaletteEntries(
     ctx: &mut Context,
@@ -12,16 +19,35 @@ pub fn GetSystemPaletteEntries(
     cEntries: u32,
     pPalEntries: crate::Ptr<u8>,
 ) -> u32 {
-    // PALETTEENTRY { peRed, peGreen, peBlue, peFlags }: report a gray ramp.
-    let mut addr = pPalEntries.addr;
-    for i in iStart..iStart + cEntries {
-        let level = (i & 0xff) as u8;
-        for value in [level, level, level, 0] {
-            ctx.memory.write::<u8>(addr, value);
-            addr += 1;
-        }
+    const SYSTEM: u32 = 256;
+    let addr = pPalEntries.addr;
+    if addr == 0 || iStart >= SYSTEM {
+        return 0;
     }
-    cEntries
+    let count = cEntries.min(SYSTEM.saturating_sub(iStart));
+    let stock = super::default_palette();
+    let statics: Vec<u32> = match super::lock().objects.get(stock) {
+        Some(super::Object::Palette(e)) => e.clone(),
+        _ => Vec::new(),
+    };
+    let len = (count as usize).saturating_mul(4);
+    let Some(out) = crate::guest::user_bytes_mut(&mut ctx.memory, addr, len) else {
+        crate::faked::faked!(
+            "gdi32",
+            "GetSystemPaletteEntries into an unwritable buffer: nothing written (Windows faults)"
+        );
+        return 0;
+    };
+    for (k, entry) in out.chunks_exact_mut(4).enumerate() {
+        let i = (iStart as usize).saturating_add(k);
+        let colour = match i {
+            0..=9 => statics.get(i),
+            246..=255 => statics.get(i.saturating_sub(236)),
+            _ => None,
+        };
+        entry.copy_from_slice(&colour.copied().unwrap_or(0).to_le_bytes());
+    }
+    0
 }
 
 #[derive(Debug, win32_derive::ABIEnum)]
