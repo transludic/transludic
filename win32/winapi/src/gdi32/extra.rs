@@ -71,10 +71,14 @@ pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITM
         kernel32::set_last_error(8);
         return HBITMAP::null();
     }
+    // Device bitmaps keep Windows' layout at every depth, 32 bits included: B, G, R and an X
+    // byte that blits between 32-bit bitmaps carry (gdi32 tests bitmap.c test_32bit_ddb,
+    // 4080/4109: StretchBlt to a 32-bit DIB keeps CreateBitmap's 0x40, where an R, G, B, A
+    // bitmap lost it). Only window surfaces are R, G, B, A (Bitmap::new_simple), their A kept opaque.
     let mut bitmap = Bitmap::new_simple(w, h, pixels);
+    bitmap.bgrx = true;
     if bpp != 32 {
         bitmap.bit_count = bpp;
-        bitmap.bgrx = true;
         bitmap.palette = super::palette::default_color_table(bpp);
     }
     let h = gdi32::lock().new_bitmap_handle(bitmap).0;
@@ -82,7 +86,7 @@ pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITM
     h
 }
 
-/// Device bitmaps of the depth asked for (1, 4, 8, 16, 24 or 32 bits; 32 in our RGBA layout).
+/// Device bitmaps of the depth asked for (1, 4, 8, 16, 24 or 32 bits; 32 as B, G, R, X).
 /// Initial bits are set as SetBitmapBits sets them (ddb_bits.rs). Wine: dlls/gdi32/objects.c
 /// CreateBitmap and dlls/win32u/bitmap.c NtGdiCreateBitmap (issue 1483: every depth was made
 /// 32-bit, so GetObject described 1-bit bitmaps as 32-bit and bitmap.c aborted).
