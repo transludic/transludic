@@ -985,6 +985,8 @@ pub(crate) fn signal_event(h: HANDLE) -> bool {
     ok
 }
 
+// Wine: dlls/kernelbase/sync.c SetEvent (NtSetEvent), server/event.c set_event (wake_up: an
+// auto-reset event's signal goes to one waiter, which consumes it)
 #[win32_derive::dllexport]
 pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     let ok = set_event(hEvent, Event::set);
@@ -1000,6 +1002,8 @@ pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 /// Set, let the threads waiting now go (all of them, or one for an auto-reset event), reset.
 /// Threads hand over only as they block, so "waiting now" is those blocked on it: give each
 /// a turn, then reset.
+// Wine: dlls/kernelbase/sync.c PulseEvent (NtPulseEvent), server/event.c event_op PULSE_EVENT
+// (set_event then reset_event)
 #[win32_derive::dllexport]
 pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     let ok = set_event(hEvent, Event::set);
