@@ -302,3 +302,157 @@ fn in_place_growth_to_a_large_block_is_refused() {
         },
     );
 }
+
+/// The bytes of the heap's segments (its commit, as segments go: each is one reservation).
+fn segment_bytes(heap: u32) -> u32 {
+    let state = super::lock();
+    let h = state.heap(heap).expect("heap");
+    h.segments().iter().map(|(r, _)| r.end - r.start).sum()
+}
+
+/// A block of a released LFH group freed again fails as a double free (Windows: FALSE,
+/// ERROR_INVALID_PARAMETER) instead of freeing a block inside the freed group: two groups of
+/// 0x20-byte slots (996 bytes: the released one is binned by the free list), emptied, release
+/// the second; its blocks then aren't live.
+#[test]
+fn stale_free_of_a_released_lfh_group_fails() {
+    in_own_process(
+        concat!(module_path!(), "::stale_free_of_a_released_lfh_group_fails"),
+        || {
+            let mut ctx = heap_context();
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            let size = 24;
+            let warm: Vec<u32> = (0..0x12)
+                .map(|_| HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), size))
+                .collect();
+            let ptrs: Vec<u32> = (0..62)
+                .map(|_| HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), size))
+                .collect();
+            let grouped = |p: u32| super::lock().heap(heap).unwrap().in_lfh_group(p);
+            assert!(ptrs.iter().all(|&p| grouped(p)), "LFH blocks");
+            for &p in warm.iter().chain(&ptrs) {
+                assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+            }
+            let stale: Vec<u32> = ptrs.iter().copied().filter(|&p| !grouped(p)).collect();
+            assert!(!stale.is_empty(), "a group was released");
+            for &p in &stale {
+                set_last_error(0xdeadbeef);
+                assert!(
+                    !HeapFree(&mut ctx, heap, 0, Ptr::new(p)),
+                    "stale free of {p:#x}"
+                );
+                assert_eq!(last_error(), 87); // ERROR_INVALID_PARAMETER
+            }
+            // No block handed out twice: blocks of the group's size don't overlap.
+            let mut got: Vec<u32> = (0..64)
+                .map(|_| HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x3e0))
+                .collect();
+            got.sort();
+            assert!(got.windows(2).all(|w| w[1] - w[0] >= 0x3e0), "{got:x?}");
+        },
+    );
+}
+
+fn lfh_after_pattern(ctx: &mut runtime::Context, heap: u32) -> bool {
+    let ptrs: Vec<u32> = (0..0x12)
+        .map(|_| HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 0))
+        .collect();
+    let p = HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 0);
+    let grouped = super::lock().heap(heap).unwrap().in_lfh_group(p);
+    for q in ptrs.into_iter().chain([p]) {
+        assert!(HeapFree(ctx, heap, 0, Ptr::new(q)));
+    }
+    grouped
+}
+
+/// Vista and later: the allocation pattern turns the LFH on by itself (heap.c 911-923).
+#[test]
+fn lfh_on_by_pattern_from_vista() {
+    in_own_process(
+        concat!(module_path!(), "::lfh_on_by_pattern_from_vista"),
+        || {
+            let mut ctx = heap_context();
+            super::osversion::set_for_test(Some(super::osversion::by_name("win7").unwrap()));
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            assert!(lfh_after_pattern(&mut ctx, heap));
+            assert_eq!(query(&mut ctx, heap), 2);
+        },
+    );
+}
+
+/// Windows XP: no LFH until HeapSetInformation sets HeapCompatibilityInformation 2 (MS docs,
+/// HeapSetInformation remarks; Wine has no such mode), and HeapQueryInformation reports 0 until
+/// then.
+#[test]
+fn lfh_opt_in_on_xp() {
+    in_own_process(concat!(module_path!(), "::lfh_opt_in_on_xp"), || {
+        let mut ctx = heap_context();
+        super::osversion::set_for_test(Some(super::osversion::by_name("winxp").unwrap()));
+        let heap = HeapCreate(&mut ctx, 0, 0, 0);
+        assert!(!lfh_after_pattern(&mut ctx, heap));
+        assert!(!lfh_after_pattern(&mut ctx, heap));
+        assert_eq!(query(&mut ctx, heap), 0);
+        assert_eq!(set(&mut ctx, heap, 2), Ok(()));
+        assert_eq!(query(&mut ctx, heap), 2);
+        assert!(lfh_after_pattern(&mut ctx, heap));
+    });
+}
+
+/// Windows 9x: no LFH, and HeapQueryInformation/HeapSetInformation (XP and later) fail.
+#[test]
+fn no_lfh_on_9x() {
+    in_own_process(concat!(module_path!(), "::no_lfh_on_9x"), || {
+        let mut ctx = heap_context();
+        super::osversion::set_for_test(Some(super::osversion::by_name("win98").unwrap()));
+        let heap = HeapCreate(&mut ctx, 0, 0, 0);
+        assert!(!lfh_after_pattern(&mut ctx, heap));
+        assert_eq!(set(&mut ctx, heap, 2), Err(120)); // ERROR_CALL_NOT_IMPLEMENTED
+        set_last_error(0xdeadbeef);
+        assert!(!HeapQueryInformation(&mut ctx, heap, 0, INFO, 4, SIZE));
+        assert_eq!(last_error(), 120);
+        assert!(!lfh_after_pattern(&mut ctx, heap));
+    });
+}
+
+/// A block freed and allocated again, alone in a grown segment, doesn't release and regrow the
+/// segment each time (at double the size): the commit stays as after the first growth.
+#[test]
+fn alloc_free_cycles_dont_grow_the_commit() {
+    in_own_process(
+        concat!(module_path!(), "::alloc_free_cycles_dont_grow_the_commit"),
+        || {
+            let mut ctx = heap_context();
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            // Fill the first segment until a block needs a grown one, then free and allocate
+            // that block again.
+            let base = segment_bytes(heap);
+            let mut filler = Vec::new();
+            let mut p = 0;
+            while segment_bytes(heap) == base {
+                filler.push(p);
+                p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x8000);
+                assert_ne!(p, 0);
+                assert!(filler.len() < 0x1000);
+            }
+            let grown = segment_bytes(heap);
+            for _ in 0..6 {
+                let pool = crate::heap::pool_stats();
+                assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+                assert_eq!(crate::heap::pool_stats(), pool, "the empty segment is kept");
+                p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x8000);
+                assert_ne!(p, 0);
+                assert_eq!(segment_bytes(heap), grown, "commit grew");
+            }
+            assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+            // A large block's segment is released each time, regrown at the same size.
+            let mut grown = None;
+            for _ in 0..6 {
+                let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x80000);
+                assert_ne!(p, 0);
+                let now = segment_bytes(heap);
+                assert_eq!(*grown.get_or_insert(now), now, "commit grew (large)");
+                assert!(HeapFree(&mut ctx, heap, 0, Ptr::new(p)));
+            }
+        },
+    );
+}

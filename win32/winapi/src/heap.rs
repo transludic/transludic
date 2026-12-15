@@ -39,6 +39,9 @@ pub struct Heap {
     fixed: bool,
     /// HeapCreate's HEAP_NO_SERIALIZE: HeapSetInformation can't turn the LFH on.
     no_serialize: bool,
+    /// Windows 2000/XP (NT 5.x): the LFH serves nothing until HeapSetInformation sets
+    /// HeapCompatibilityInformation 2 (Vista and later: on by allocation pattern).
+    lfh_opt_in: bool,
     /// HeapCompatibilityInformation (HeapQueryInformation): 0, or 2 once the LFH is on.
     compat: std::cell::Cell<u32>,
     /// The low-fragmentation front end of a growable HeapCreate heap (heap/lfh.rs); None for
@@ -147,6 +150,7 @@ impl Heap {
             segment_prot: None,
             fixed: false,
             no_serialize: false,
+            lfh_opt_in: false,
             compat: Default::default(),
             lfh: None,
         }
@@ -618,8 +622,20 @@ impl Heap {
     /// of.
     fn backend_free(&self, mem: &mut Memory, addr: u32) {
         let at = addr.wrapping_sub(4);
+        let large = self.freelist.borrow().large.contains(&at);
         self.freelist.borrow_mut().free(mem, addr);
-        self.release_empty_segment(at);
+        self.release_empty_segment(at, large);
+    }
+
+    /// The index of the free list node that is all of grown segment `r` (it is empty).
+    fn empty_segment_node(f: &FreeList, r: &std::ops::Range<u32>) -> Option<usize> {
+        let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
+        let size = r.end.saturating_sub(first) & !SLACK;
+        let i = f.nodes.partition_point(|n| n.addr < first);
+        f.nodes
+            .get(i)
+            .is_some_and(|n| n.addr == first && n.size == size)
+            .then_some(i)
     }
 
     /// A grown segment of a HeapCreate heap with nothing left in it but one free block is given
@@ -627,7 +643,13 @@ impl Heap {
     /// the first once it is empty. The first segment stays (it holds the heap).
     // Wine: dlls/ntdll/heap.c free_used_block ("free the subheap if it's empty and not the main
     // one": NtFreeVirtualMemory MEM_RELEASE)
-    fn release_empty_segment(&self, at: u32) {
+    //
+    // Two departures keep a block freed and allocated again from releasing and regrowing a
+    // segment each time (zero-filling it, at double the size each time): a segment emptied by
+    // freeing a small block stays while it is the heap's only empty grown segment (a large
+    // block's is released at once: Windows' large blocks are regions of their own, heap.c 737),
+    // and a release takes back the doubling of the next segment's size.
+    fn release_empty_segment(&self, at: u32, large: bool) {
         if self.segment_prot.is_none() {
             return;
         }
@@ -641,21 +663,36 @@ impl Heap {
         let Some(r) = segments.get(k).cloned() else {
             return;
         };
-        let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
-        let size = r.end.saturating_sub(first) & !SLACK;
         let mut f = self.freelist.borrow_mut();
-        let i = f.nodes.partition_point(|n| n.addr < first);
-        if f.nodes
-            .get(i)
-            .is_none_or(|n| n.addr != first || n.size != size)
+        let Some(i) = Self::empty_segment_node(&f, &r) else {
+            return;
+        };
+        if !large
+            && !segments
+                .iter()
+                .enumerate()
+                .skip(1)
+                .any(|(j, o)| j != k && Self::empty_segment_node(&f, o).is_some())
         {
+            log::debug!(
+                "heap {:#x} ({}): segment at {:#x} empty, kept (the only empty one)",
+                self.addr,
+                self.desc,
+                r.start
+            );
             return;
         }
+        let size = f.nodes.get(i).map_or(0, |n| n.size);
         f.nodes.remove(i);
         f.size = f.size.saturating_sub(size);
         segments.remove(k);
         drop(f);
         drop(segments);
+        if let Some(g) = &self.next_grow {
+            // (Undo one doubling: never below the released segment's size, nor above now.)
+            let seg = r.end.saturating_sub(r.start).max(WINE_INITIAL_GROW);
+            g.set(g.get().min(seg.max(g.get() >> 1)));
+        }
         crate::kernel32::vprot::released(r.start);
         log::info!(
             "heap {:#x} ({}): segment at {:#x} empty, released ({} KB)",

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use runtime::Memory;
 
-use super::{Heap, SLACK};
+use super::{BINNED, Heap, SLACK};
 
 /// Blocks in a group (Wine: GROUP_BLOCK_COUNT, the bits of free_bits less GROUP_FLAG_FREE).
 pub(super) const GROUP_SLOTS: u32 = 31;
@@ -108,11 +108,24 @@ fn wine_bin_size(bin: usize) -> u64 {
 impl Heap {
     /// HeapCreate's flags that matter after: HEAP_NO_SERIALIZE (no LFH, and HeapSetInformation
     /// can't turn it on). A growable heap without it gets the LFH front end (Wine: RtlCreateHeap
-    /// allocates heap->bins for HEAP_GROWABLE heaps).
+    /// allocates heap->bins for HEAP_GROWABLE heaps), as the reported Windows version has it:
+    /// Vista and later turn it on by allocation pattern; 2000/XP only once HeapSetInformation
+    /// sets HeapCompatibilityInformation 2 (MS docs, HeapSetInformation: "Windows XP and Windows
+    /// Server 2003: the LFH is enabled only if it is set"); 9x has none.
     pub fn with_create_flags(mut self, no_serialize: bool) -> Self {
+        const VER_PLATFORM_WIN32_NT: u32 = 2;
+        let v = crate::kernel32::osversion::rtl_version();
+        let nt = v.platform == VER_PLATFORM_WIN32_NT;
         self.no_serialize = no_serialize;
-        self.lfh = (self.growable() && !no_serialize).then(Default::default);
+        self.lfh_opt_in = v.major < 6;
+        self.lfh = (self.growable() && !no_serialize && nt).then(Default::default);
         self
+    }
+
+    /// Whether `addr` is a block of an LFH group (tests).
+    #[cfg(test)]
+    pub fn in_lfh_group(&self, addr: u32) -> bool {
+        self.lfh_find(addr).is_some_and(|(_, i)| i.is_some())
     }
 
     /// HeapQueryInformation(HeapCompatibilityInformation).
@@ -165,7 +178,8 @@ impl Heap {
             || (b < 0x30 && bin.alloc > 0x800)
             || (b < 0x30 && used > 0x10)
             || used > 0x40_0000u64.checked_div(wine_bin_size(b)).unwrap_or(0);
-        if enable {
+        // (2000/XP: only once HeapSetInformation has set 2.)
+        if enable && (!self.lfh_opt_in || self.compat.get() == 2) {
             bin.enabled = true;
             if self.compat.get() == 0 {
                 self.compat.set(2);
@@ -311,9 +325,15 @@ impl Heap {
                 open.remove(&g);
                 groups.remove(&g);
             }
-            other_empty
+            other_empty.then_some(slot)
         };
-        if release {
+        if let Some(slot) = release {
+            // The group's block headers read as freed: a stale HeapFree (or HeapSize...) of one
+            // of its blocks then fails as a double free does, rather than freeing a block inside
+            // the freed group (overlapping blocks, issue 1813).
+            for i in 0..GROUP_SLOTS {
+                mem.write::<u32>(g.wrapping_add(4).wrapping_add(i.wrapping_mul(slot)), BINNED);
+            }
             self.backend_free(mem, g);
         }
         true

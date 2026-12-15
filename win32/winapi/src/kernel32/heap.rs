@@ -892,6 +892,9 @@ pub fn HeapQueryInformation(
     HeapInformationLength: u32,
     ReturnLength: u32,
 ) -> bool {
+    if heap_information_absent("HeapQueryInformation") {
+        return false;
+    }
     if HeapInformationClass != HEAP_COMPATIBILITY_INFORMATION {
         log::warn!("HeapQueryInformation: class {HeapInformationClass} not implemented (Wine's)");
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -920,6 +923,26 @@ pub fn HeapQueryInformation(
     true
 }
 
+/// Windows 9x has neither HeapQueryInformation nor HeapSetInformation (MS docs: minimum client
+/// Windows XP): a program calling one there wouldn't load (or GetProcAddress gives NULL). The
+/// exports don't depend on the reported version here, so they fail with
+/// ERROR_CALL_NOT_IMPLEMENTED, as 9x kernel32's NT-only stubs do.
+fn heap_information_absent(name: &str) -> bool {
+    const VER_PLATFORM_WIN32_NT: u32 = 2;
+    if super::osversion::rtl_version().platform == VER_PLATFORM_WIN32_NT {
+        return false;
+    }
+    crate::faked::hit_dyn(
+        "differs",
+        "kernel32",
+        &format!(
+            "{name} on Windows 9x: fails ERROR_CALL_NOT_IMPLEMENTED (the export didn't exist there)"
+        ),
+    );
+    kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    true
+}
+
 /// HeapSetInformation: HeapCompatibilityInformation as Heap::set_compat_info (a buffer under 4
 /// bytes ERROR_INSUFFICIENT_BUFFER, a handle that isn't a heap ERROR_INVALID_HANDLE); any other
 /// class (HeapEnableTerminationOnCorruption, which CRTs set on the NULL heap) succeeds doing
@@ -935,6 +958,9 @@ pub fn HeapSetInformation(
     HeapInformation: u32,
     HeapInformationLength: u32,
 ) -> bool {
+    if heap_information_absent("HeapSetInformation") {
+        return false;
+    }
     if HeapInformationClass != HEAP_COMPATIBILITY_INFORMATION {
         crate::faked::faked!(
             "kernel32",
