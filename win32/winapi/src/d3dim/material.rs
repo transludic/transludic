@@ -142,8 +142,8 @@ fn release(ctx: &mut Context, this: u32) -> u32 {
     let left = m.refs;
     if left == 0 {
         let gone = st.materials.remove(&id).unwrap_or_default();
-        if gone.handle != 0 {
-            free_handle(&mut st, gone.handle, |h| matches!(h, Handle::Material(_)));
+        for &(_, h) in &gone.device_handles {
+            free_handle(&mut st, h, |h| matches!(h, Handle::Material(_)));
         }
         let ifaces: Vec<u32> = gone.ifaces.iter().copied().filter(|&i| i != 0).collect();
         for i in &ifaces {
@@ -197,22 +197,38 @@ fn get_material(ctx: &mut Context, this: u32, mat: u32) -> u32 {
 }
 
 // provenance: wine-port dlls/ddraw/material.c d3d_material3_GetHandle (LGPL-2.1-or-later)
-/// Wine: d3d_material3_GetHandle: allocated once, kept until the material dies.
-fn material_handle(ctx: &mut Context, this: u32, handle: u32) -> u32 {
+/// Wine: d3d_material3_GetHandle: allocated once, kept until the material dies. Windows instead
+/// gives each device its own handle (ddraw1.c:16650, ddraw2.c:16883: todo_wine in Wine), all
+/// valid on any device (the tests then use the first device's handle on the second).
+fn material_handle(ctx: &mut Context, this: u32, device: u32, handle: u32) -> u32 {
     let Some(id) = id_of(this) else {
         return DDERR_INVALIDPARAMS;
     };
+    // The same device through IDirect3DDevice or IDirect3DDevice2 is one device.
+    let key = match obj(device) {
+        Some(Obj::Device(dev, _)) => dev,
+        _ => device,
+    };
     let h = {
         let mut st = lock();
-        let have = st.materials.get(&id).map_or(0, |m| m.handle);
-        if have != 0 {
-            have
-        } else {
-            let h = alloc_handle(&mut st, Handle::Material(id));
-            if let Some(m) = st.materials.get_mut(&id) {
-                m.handle = h;
+        let have = st.materials.get(&id).and_then(|m| {
+            m.device_handles
+                .iter()
+                .find(|&&(d, _)| d == key)
+                .map(|&(_, h)| h)
+        });
+        match have {
+            Some(h) => h,
+            None => {
+                let h = alloc_handle(&mut st, Handle::Material(id));
+                if let Some(m) = st.materials.get_mut(&id) {
+                    if m.handle == 0 {
+                        m.handle = h;
+                    }
+                    m.device_handles.push((key, h));
+                }
+                h
             }
-            h
         }
     };
     out_ptr(ctx, handle, h);
@@ -310,9 +326,9 @@ pub mod IDirect3DMaterial {
 
     /// Wine: dlls/ddraw/material.c d3d_material1_GetHandle.
     #[win32_derive::dllexport]
-    pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
+    pub fn GetHandle(ctx: &mut Context, this: u32, device: u32, handle: u32) -> u32 {
         note("IDirect3DMaterial::GetHandle");
-        material_handle(ctx, this, handle)
+        material_handle(ctx, this, device, handle)
     }
 
     // provenance: wine-port dlls/ddraw/material.c d3d_material1_Reserve (LGPL-2.1-or-later)
@@ -389,9 +405,9 @@ pub mod IDirect3DMaterial2 {
 
     /// Wine: dlls/ddraw/material.c d3d_material2_GetHandle.
     #[win32_derive::dllexport]
-    pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
+    pub fn GetHandle(ctx: &mut Context, this: u32, device: u32, handle: u32) -> u32 {
         note("IDirect3DMaterial2::GetHandle");
-        material_handle(ctx, this, handle)
+        material_handle(ctx, this, device, handle)
     }
 }
 
@@ -450,8 +466,8 @@ pub mod IDirect3DMaterial3 {
 
     /// Wine: dlls/ddraw/material.c d3d_material3_GetHandle.
     #[win32_derive::dllexport]
-    pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
+    pub fn GetHandle(ctx: &mut Context, this: u32, device: u32, handle: u32) -> u32 {
         note("IDirect3DMaterial3::GetHandle");
-        material_handle(ctx, this, handle)
+        material_handle(ctx, this, device, handle)
     }
 }

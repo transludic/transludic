@@ -18,26 +18,51 @@
 use super::*;
 use crate::com::com_methods;
 use crate::ddraw::ddraw::{
-    DdIface, ddraw_addref, ddraw_iface, ddraw_query_interface, ddraw_release,
+    DdIface, ddraw_addref, ddraw_iface, ddraw_iface_on, ddraw_query_interface, ddraw_release,
 };
 
-/// IDirectDraw of the live DirectDraw object (what Direct3D's references count on).
-fn dd1(ctx: &mut Context) -> Option<u32> {
-    ddraw_iface(ctx, DdIface::V1)
+/// IDirectDraw of the DirectDraw object that `dd` (any of its interfaces) is, or of the live one
+/// when `dd` is 0 (what Direct3D's references count on).
+fn dd1_of(ctx: &mut Context, dd: u32) -> Option<u32> {
+    if dd == 0 {
+        ddraw_iface(ctx, DdIface::V1)
+    } else {
+        ddraw_iface_on(ctx, dd, DdIface::V1)
+    }
+}
+
+/// The IDirectDraw of the DirectDraw object an IDirect3D* interface belongs to.
+fn dd_of(ctx: &mut Context, this: u32) -> Option<u32> {
+    match obj(this) {
+        Some(Obj::D3d(_, dd)) => Some(dd),
+        // Not one of ours (a test calling with no object): the live DirectDraw object.
+        _ => dd1_of(ctx, 0),
+    }
+}
+
+/// The DirectDraw object (its IDirectDraw) behind IDirect3D* interface `this`, for the device
+/// it makes.
+pub fn ddraw_of(ctx: &mut Context, this: u32) -> u32 {
+    dd_of(ctx, this).unwrap_or(0)
 }
 
 // provenance: wine-port dlls/ddraw/ddraw.c ddraw7_QueryInterface (LGPL-2.1-or-later)
-/// The DirectDraw object's IDirect3D (`version` 1) or IDirect3D2 (2) with a reference added,
-/// written to `out` (Wine: ddraw7_QueryInterface's IID_IDirect3D / IID_IDirect3D2 arms).
-pub fn query(ctx: &mut Context, version: u32, out: u32) -> u32 {
-    let have = {
-        let st = lock();
-        match version {
-            1 => st.d3d1,
-            2 => st.d3d2,
-            _ => st.d3d3,
-        }
+/// DirectDraw object `dd`'s (any of its interfaces; 0: the live one) IDirect3D (`version` 1),
+/// IDirect3D2 (2) or IDirect3D3 (3) with a reference added, written to `out` (Wine:
+/// ddraw7_QueryInterface's IID_IDirect3D* arms: interfaces of that ddraw object).
+pub fn query(ctx: &mut Context, version: u32, dd: u32, out: u32) -> u32 {
+    // The device's DirectDraw object may be gone: the live one answers, as before devices
+    // remembered theirs.
+    let Some(dd) = dd1_of(ctx, dd).or_else(|| dd1_of(ctx, 0)) else {
+        out_ptr(ctx, out, 0);
+        return E_NOINTERFACE;
     };
+    let slot = version.clamp(1, 3).saturating_sub(1) as usize;
+    let have = lock()
+        .d3d_of
+        .get(&dd)
+        .and_then(|v| v.get(slot).copied())
+        .unwrap_or(0);
     let this = if have != 0 {
         have
     } else {
@@ -65,31 +90,27 @@ pub fn query(ctx: &mut Context, version: u32, out: u32) -> u32 {
             return E_NOINTERFACE;
         };
         let mut st = lock();
-        match version {
-            1 => st.d3d1 = this,
-            2 => st.d3d2 = this,
-            _ => st.d3d3 = this,
+        if let Some(p) = st.d3d_of.entry(dd).or_default().get_mut(slot) {
+            *p = this;
         }
-        st.objs.insert(this, Obj::D3d(version));
+        st.objs.insert(this, Obj::D3d(version, dd));
         this
     };
-    if let Some(dd) = dd1(ctx) {
-        ddraw_addref(dd);
-    }
+    ddraw_addref(dd);
     out_ptr(ctx, out, this);
     D3D_OK
 }
 
-fn addref(ctx: &mut Context) -> u32 {
-    dd1(ctx).map_or(0, ddraw_addref)
+fn addref(ctx: &mut Context, this: u32) -> u32 {
+    dd_of(ctx, this).map_or(0, ddraw_addref)
 }
 
-fn release(ctx: &mut Context) -> u32 {
-    dd1(ctx).map_or(0, ddraw_release)
+fn release(ctx: &mut Context, this: u32) -> u32 {
+    dd_of(ctx, this).map_or(0, ddraw_release)
 }
 
-fn qi(ctx: &mut Context, riid: u32, out: u32) -> u32 {
-    match dd1(ctx) {
+fn qi(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+    match dd_of(ctx, this) {
         Some(dd) => ddraw_query_interface(ctx, dd, riid, out) as u32,
         None => {
             out_ptr(ctx, out, 0);
@@ -166,7 +187,7 @@ pub mod IDirect3D {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3D::QueryInterface");
-        qi(ctx, riid, ppvObject)
+        qi(ctx, _this, riid, ppvObject)
     }
 
     // provenance: wine-port dlls/ddraw/ddraw.c d3d1_AddRef (LGPL-2.1-or-later)
@@ -174,7 +195,7 @@ pub mod IDirect3D {
     #[win32_derive::dllexport]
     pub fn AddRef(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3D::AddRef");
-        addref(ctx)
+        addref(ctx, _this)
     }
 
     // provenance: wine-port dlls/ddraw/ddraw.c d3d1_Release (LGPL-2.1-or-later)
@@ -182,7 +203,7 @@ pub mod IDirect3D {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3D::Release");
-        release(ctx)
+        release(ctx, _this)
     }
 
     // provenance: wine-port dlls/ddraw/ddraw.c d3d1_Initialize (LGPL-2.1-or-later)
@@ -271,7 +292,7 @@ pub mod IDirect3D2 {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3D2::QueryInterface");
-        qi(ctx, riid, ppvObject)
+        qi(ctx, _this, riid, ppvObject)
     }
 
     // provenance: wine-port dlls/ddraw/ddraw.c d3d2_AddRef (LGPL-2.1-or-later)
@@ -279,7 +300,7 @@ pub mod IDirect3D2 {
     #[win32_derive::dllexport]
     pub fn AddRef(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3D2::AddRef");
-        addref(ctx)
+        addref(ctx, _this)
     }
 
     // provenance: wine-port dlls/ddraw/ddraw.c d3d2_Release (LGPL-2.1-or-later)
@@ -287,7 +308,7 @@ pub mod IDirect3D2 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3D2::Release");
-        release(ctx)
+        release(ctx, _this)
     }
 
     // provenance: wine-port dlls/ddraw/ddraw.c d3d2_EnumDevices (LGPL-2.1-or-later)
@@ -353,16 +374,16 @@ pub mod IDirect3D2 {
     ) -> u32 {
         note("IDirect3D2::CreateDevice");
         let g = guid_at(ctx, rclsid).unwrap_or([0; 16]);
-        super::device::create_v2(ctx, &g, surface, device)
+        let dd = ddraw_of(ctx, _this);
+        super::device::create_v2(ctx, &g, surface, device, dd)
     }
 }
 
 // provenance: wine-port dlls/ddraw/ddraw.c d3d3_* (LGPL-2.1-or-later)
 /// IDirect3D3 (Direct3D 6's) of a crate::ddraw DirectDraw object: references and
-/// QueryInterface are IDirectDraw's, as Wine's d3d3_*; lights, materials and viewports are this
-/// module's. Direct3D 6 devices and vertex buffers on crate::ddraw surfaces aren't made here
-/// (DirectX 6 games bind crate::d3d6's DirectDraw): CreateDevice, CreateVertexBuffer and
-/// EnumZBufferFormats are refused, logged as faked.
+/// QueryInterface are IDirectDraw's, as Wine's d3d3_*; lights, materials, viewports and
+/// IDirect3DDevice3 devices are this module's; vertex buffers are crate::d3d6's (faked: see
+/// CreateVertexBuffer).
 pub mod IDirect3D3 {
     use super::*;
 
@@ -390,21 +411,21 @@ pub mod IDirect3D3 {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3D3::QueryInterface");
-        qi(ctx, riid, ppvObject)
+        qi(ctx, _this, riid, ppvObject)
     }
 
     /// Wine: d3d3_AddRef -> ddraw1_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3D3::AddRef");
-        addref(ctx)
+        addref(ctx, _this)
     }
 
     /// Wine: d3d3_Release -> ddraw1_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3D3::Release");
-        release(ctx)
+        release(ctx, _this)
     }
 
     /// Wine: d3d3_EnumDevices: version 3 (no Ramp device), whole D3DDEVICEDESCs.
@@ -458,14 +479,15 @@ pub mod IDirect3D3 {
         )
     }
 
-    /// Wine: d3d3_CreateDevice makes an IDirect3DDevice3 on the surface. Not here: refused
-    /// (faked), the out pointer NULL.
+    // provenance: wine-port dlls/ddraw/ddraw.c d3d3_CreateDevice (LGPL-2.1-or-later)
+    /// Wine: d3d3_CreateDevice: no aggregation; d3d_device_create(version 3) on the
+    /// IDirectDrawSurface4, its IDirect3DDevice3 out (NULL on failure).
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
         _this: u32,
-        _rclsid: u32,
-        _surface: u32,
+        rclsid: u32,
+        surface: u32,
         device: u32,
         outer: u32,
     ) -> u32 {
@@ -473,12 +495,9 @@ pub mod IDirect3D3 {
         if outer != 0 {
             return CLASS_E_NOAGGREGATION;
         }
-        crate::faked::faked!(
-            "d3dim",
-            "IDirect3D3::CreateDevice on a crate::ddraw surface: refused (Direct3D 6 devices are crate::d3d6's; Wine makes one)"
-        );
-        out_ptr(ctx, device, 0);
-        DDERR_INVALIDPARAMS
+        let g = guid_at(ctx, rclsid).unwrap_or([0; 16]);
+        let dd = ddraw_of(ctx, _this);
+        super::device::create_v3(ctx, &g, surface, device, dd)
     }
 
     /// Wine: d3d3_CreateVertexBuffer. A vertex buffer is device-independent memory: crate::d3d6's
@@ -504,6 +523,23 @@ pub mod IDirect3D3 {
         if buffer == 0 || desc == 0 {
             return DDERR_INVALIDPARAMS;
         }
+        // A buffer crate::d3d6 would refuse (past its 64 MB cap, issue 1036, or a size that
+        // wraps) needs 65535+ vertices: D3DERR_TOOMANYVERTICES, the Windows drivers'
+        // 16-bit-index limit that Wine's ddraw4.c test_draw_timing accepts and retries with
+        // 65534 (Microsoft behaviour first). Wine allocates the buffer, or for a wrapped size
+        // fails in wined3d: faked "differs".
+        if let Some([_, _, fvf, count]) = crate::Ptr::<[u32; 4]>::new(desc).read(&ctx.memory) {
+            let (_, stride) = crate::d3d9::backend::fvf_elements(fvf);
+            if count >= 0xffff && stride.checked_mul(count).is_none_or(|n| n > 64 << 20) {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3dim",
+                    "IDirect3D3::CreateVertexBuffer past 64 MB or wrapping: D3DERR_TOOMANYVERTICES (Windows drivers' 64k limit; Wine makes the buffer or fails in wined3d)"
+                );
+                out_ptr(ctx, buffer, 0);
+                return D3DERR_TOOMANYVERTICES;
+            }
+        }
         if crate::com::can_make(crate::d3d6::DLL, vtable, vb) {
             crate::faked::faked!(
                 "d3dim",
@@ -521,21 +557,19 @@ pub mod IDirect3D3 {
         DDERR_INVALIDPARAMS
     }
 
-    /// Wine: d3d3_EnumZBufferFormats. Not here: refused (faked), nothing enumerated.
+    // provenance: wine-port dlls/ddraw/ddraw.c d3d3_EnumZBufferFormats (LGPL-2.1-or-later)
+    /// Wine: d3d3_EnumZBufferFormats -> d3d7_EnumZBufferFormats: the depth formats, whatever
+    /// the device GUID (Wine asks wined3d per device type; every type has the same here).
     #[win32_derive::dllexport]
     pub fn EnumZBufferFormats(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
         _device_iid: u32,
-        _cb: u32,
-        _context: u32,
+        cb: u32,
+        context: u32,
     ) -> u32 {
         note("IDirect3D3::EnumZBufferFormats");
-        crate::faked::faked!(
-            "d3dim",
-            "IDirect3D3::EnumZBufferFormats on a crate::ddraw object: none enumerated, DDERR_INVALIDPARAMS (Wine lists the depth formats)"
-        );
-        DDERR_INVALIDPARAMS
+        super::caps::enum_z_formats(ctx, cb, context)
     }
 
     /// Wine: d3d3_EvictManagedTextures -> d3d7_EvictManagedTextures: D3D_OK (nothing managed
