@@ -206,6 +206,102 @@ fn create_suspended_starts_at_count_one() {
     );
 }
 
+/// CreateProcessA(NULL, "prog") with CREATE_SUSPENDED: (hProcess, hThread).
+fn create_suspended(ctx: &mut runtime::Context) -> (u32, u32) {
+    put_a(ctx, 0x2000, "prog");
+    const CREATE_SUSPENDED: u32 = 0x4;
+    assert!(CreateProcessA(
+        ctx,
+        0,
+        0x2000,
+        0,
+        0,
+        false,
+        CREATE_SUSPENDED,
+        0,
+        0,
+        0,
+        0x3000
+    ));
+    (
+        ctx.memory.read::<u32>(0x3000),
+        ctx.memory.read::<u32>(0x3004),
+    )
+}
+
+/// A CREATE_SUSPENDED child runs nothing until ResumeThread brings its count to 0: then it
+/// runs, its handles signal when it exits and it has its own exit code (Windows: the process
+/// is created with its first thread suspended; Wine: dlls/kernel32/tests/process.c
+/// test_SuspendFlag, resume then wait then GetExitCodeProcess).
+#[test]
+fn create_suspended_runs_nothing_until_resumed() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::create_suspended_runs_nothing_until_resumed"
+        ),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32child-suspran");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            set_spawner(sh("touch started.mark; exit 5"));
+            let (hp, ht) = create_suspended(&mut ctx);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                !dir.join("started.mark").exists(),
+                "ran before ResumeThread"
+            );
+            assert_eq!(exit_code(&mut ctx, hp), STILL_ACTIVE);
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 50),
+                WAIT_TIMEOUT
+            );
+            assert_eq!(ResumeThread(&mut ctx, crate::HANDLE::from_raw(ht)), 1);
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                0
+            );
+            assert_eq!(exit_code(&mut ctx, hp), 5);
+            assert!(dir.join("started.mark").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// TerminateProcess of a CREATE_SUSPENDED child that was never resumed: it never runs, its
+/// handles are signalled and its exit code is the one given; a later ResumeThread starts
+/// nothing.
+#[test]
+fn terminate_a_suspended_child() {
+    in_own_process(
+        concat!(module_path!(), "::terminate_a_suspended_child"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32child-suspterm");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            set_spawner(sh("touch started.mark; exit 5"));
+            let (hp, ht) = create_suspended(&mut ctx);
+            assert!(TerminateProcess(&mut ctx, hp, 3));
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 5_000),
+                0
+            );
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(ht), 0),
+                0
+            );
+            assert_eq!(exit_code(&mut ctx, hp), 3);
+            let _ = ResumeThread(&mut ctx, crate::HANDLE::from_raw(ht));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!dir.join("started.mark").exists(), "a terminated child ran");
+            assert_eq!(exit_code(&mut ctx, hp), 3);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
 /// A program that isn't there (nor this program's own name) is ERROR_FILE_NOT_FOUND, and nothing
 /// is started; so is any program on a host with no spawner. The child's environment is the
 /// parent's, with what the program set or deleted; lpEnvironment replaces it.

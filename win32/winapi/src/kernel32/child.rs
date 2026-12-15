@@ -7,6 +7,10 @@
 //! (events, mutexes, file mappings), windows and handles, which live in each process's own
 //! kernel32 state (counted as faked when a child starts). With no spawner registered (the web
 //! build, translated games), CreateProcess fails with ERROR_FILE_NOT_FOUND as before.
+//!
+//! CREATE_SUSPENDED: the host process isn't started until the first thread's suspend count
+//! reaches 0 (ResumeThread); until then nothing of the program has run, as on Windows, and
+//! TerminateProcess ends it without it ever running.
 
 use crate::kernel32::{self, Object, lock};
 
@@ -31,6 +35,8 @@ pub const PROCESS_ID_VAR: &str = "THESEUS_PROCESS_ID";
 /// A child's state, shared by its process and thread handles.
 pub struct ChildState {
     child: Option<std::process::Child>,
+    /// A CREATE_SUSPENDED child not yet resumed: the command that starts it.
+    pending: Option<std::process::Command>,
     /// The id CreateProcess reported (dwProcessId).
     pub pid: u32,
     pub tid: u32,
@@ -56,11 +62,13 @@ impl ChildState {
             return Err(156); // ERROR_SIGNAL_REFUSED
         }
         self.suspend = prev.saturating_add(1);
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "SuspendThread on a child process's thread: the count is kept, the child keeps running"
-        );
+        if self.pending.is_none() {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "SuspendThread on a child process's thread: the count is kept, the child keeps running"
+            );
+        }
         Ok(prev)
     }
 
@@ -69,7 +77,35 @@ impl ChildState {
     pub(crate) fn resume_thread(&mut self) -> u32 {
         let prev = self.suspend;
         self.suspend = prev.saturating_sub(1);
+        if prev == 1 {
+            self.start();
+        }
         prev
+    }
+
+    /// Start a CREATE_SUSPENDED child (its count reached 0). A host that can't start it ends it
+    /// with exit code 1 (on Windows CreateProcess would have failed instead).
+    fn start(&mut self) {
+        let Some(mut cmd) = self.pending.take() else {
+            return;
+        };
+        match cmd.spawn() {
+            Ok(child) => {
+                log::info!(
+                    "ResumeThread: child process {:#x} started, host pid {}",
+                    self.pid,
+                    child.id()
+                );
+                self.child = Some(child);
+            }
+            Err(e) => {
+                log::error!(
+                    "ResumeThread: child process {:#x} can't start: {e}",
+                    self.pid
+                );
+                self.exit = Some(1);
+            }
+        }
     }
 
     /// Its exit code once it has exited, else None (STILL_ACTIVE).
@@ -99,6 +135,8 @@ impl ChildState {
         if self.exit_code().is_some() {
             return;
         }
+        // Never started (CREATE_SUSPENDED): it ends without running.
+        self.pending = None;
         if let Some(mut child) = self.child.take() {
             // Our own child, through its handle.
             if let Err(e) = child.kill() {
@@ -297,13 +335,6 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
             "CreateProcess DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: the child runs with no debugger attached (WaitForDebugEvent gets no events)"
         );
     }
-    if req.flags & CREATE_SUSPENDED != 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "CreateProcess CREATE_SUSPENDED: the child starts running at once"
-        );
-    }
     if req.startf_usestdhandles {
         crate::faked::faked!(
             kind: "differs",
@@ -318,16 +349,26 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
     );
     let pid = NEXT_ID.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
     cmd.env(PROCESS_ID_VAR, pid.to_string());
-    let child = cmd.spawn().map_err(|e| {
-        log::warn!("CreateProcess({command_line:?}): {e}");
-        ERROR_FILE_NOT_FOUND
-    })?;
-    log::info!(
-        "CreateProcess({command_line:?}): host pid {}, process id {pid:#x}",
-        child.id()
-    );
+    // CREATE_SUSPENDED: started by the ResumeThread that brings its count to 0.
+    // Wine: dlls/kernelbase/process.c CreateProcessInternalW (NtResumeThread only without
+    // CREATE_SUSPENDED)
+    let (child, pending) = if req.flags & CREATE_SUSPENDED != 0 {
+        log::info!("CreateProcess({command_line:?}): process id {pid:#x}, suspended");
+        (None, Some(cmd))
+    } else {
+        let child = cmd.spawn().map_err(|e| {
+            log::warn!("CreateProcess({command_line:?}): {e}");
+            ERROR_FILE_NOT_FOUND
+        })?;
+        log::info!(
+            "CreateProcess({command_line:?}): host pid {}, process id {pid:#x}",
+            child.id()
+        );
+        (Some(child), None)
+    };
     let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
-        child: Some(child),
+        child,
+        pending,
         pid,
         tid: pid.wrapping_add(4),
         exit: None,
