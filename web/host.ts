@@ -36,7 +36,7 @@ import { IoClient, setupMenu } from "./menu.js";
 import { showNoStorageNote } from "./storagenote.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { envKey, envParams, hasEnvParam } from "./envname.js";
+import { envKey, envParams, hasEnvParam, runEnv } from "./envname.js";
 import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
@@ -1817,7 +1817,10 @@ const PROGRAMS = new Map<string, Program>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
   // and read when the game opens them (see Host.read_file). Never in a hosted build.
   ...(HOSTED ? [] : [["dxp_prog", {
-    files: tree("dx"),
+    // The game creates Running.ini at start and deletes it when it exits. Closing the tab
+    // leaves it, and the next start would open the safe-mode wizard #104 (a real modal dialog
+    // since dlgreal; deusex-web issue 1692), as the hosted demo's dxd_prog and UT's discard it.
+    files: tree("dx", ["System/Running.ini"]),
     memory: [320, 1024],
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
@@ -2412,6 +2415,9 @@ async function main() {
   // a game's strict.accepted, comma-separated). Off otherwise until the pages carry the games'
   // baselines; every page reports what was faked (the "faked" reports, testrun.ts).
   if (!HOSTED && params.has("strict")) env.push(["THESEUS_STRICT", "1"]);
+  // Browser automation has nobody to tap a dialog: THESEUS_UNATTENDED (envname.ts runEnv), before
+  // ?env. so a run can still override it.
+  env.push(...runEnv(typeof navigator === "undefined" ? undefined : navigator));
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults; NAME may use
   // the new prefix, ?env.UTSUSHI_X (envname.ts).
   for (const [key, value] of envParams(params)) env.push([key, value]);

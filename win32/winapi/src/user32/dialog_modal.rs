@@ -7,9 +7,10 @@
 //! request of 12-13: players get the real 9x-style dialog in the canvas, never a made-up answer).
 //! THESEUS_DIALOG (host::env_var: the page's ?env. too) picks the mode:
 //! - unset or "real": the real loop. Drawn in the canvas (dialog_canvas::wanted) and answered by
-//!   the player, unless the run is headless (THESEUS_HEADLESS) or THESEUS_DIALOG_AUTO is set
-//!   without THESEUS_DIALOG=real: then it is the strict auto-answer mode below (nobody can see
-//!   the dialog, so it must never wait silently).
+//!   the player, unless the run is unattended (`unattended`: THESEUS_HEADLESS, SDL's dummy video
+//!   driver, or THESEUS_UNATTENDED, the page's flag under browser automation) or
+//!   THESEUS_DIALOG_AUTO is set without THESEUS_DIALOG=real: then it is the strict auto-answer
+//!   mode below (nobody can see the dialog, so it must never wait silently).
 //! - "fake": the explicit opt-out for headless or bot runs that need the old answer (dialog.rs's
 //!   default push button's id, the procedure never run, logged faked).
 //! THESEUS_DIALOG_AUTO=<template>:<button>[,...] answers dialogs: <template> is the
@@ -69,9 +70,18 @@ fn switch_value() -> String {
         .to_ascii_lowercase()
 }
 
-/// A headless run (THESEUS_HEADLESS): no window, no input, so no one to answer a dialog.
-fn headless() -> bool {
+/// An unattended run: nobody to answer a dialog, so the real loop must never wait for a click.
+/// - THESEUS_HEADLESS: no window, no input;
+/// - SDL's dummy video driver (SDL_VIDEODRIVER=dummy): the window exists but is never shown;
+///   every *_iter.sh and smoke harness runs that way, with or without THESEUS_HEADLESS;
+/// - THESEUS_UNATTENDED (not empty or "0"): the web page sets it under browser automation
+///   (navigator.webdriver: Playwright, WebDriver), where nobody taps the canvas.
+///
+/// A player's run (a real video driver, an ordinary browser) is never unattended.
+pub(crate) fn unattended() -> bool {
     host::env_var("THESEUS_HEADLESS").is_some_and(|v| !v.is_empty())
+        || host::env_var("THESEUS_UNATTENDED").is_some_and(|v| !v.is_empty() && v != "0")
+        || host::env_var("SDL_VIDEODRIVER").is_some_and(|v| v.eq_ignore_ascii_case("dummy"))
 }
 
 /// THE SWITCH (see the module comment): the mode from THESEUS_DIALOG, THESEUS_DIALOG_AUTO and
@@ -82,7 +92,7 @@ pub(crate) fn mode() -> Mode {
         return Mode::Fake;
     }
     let auto = host::env_var("THESEUS_DIALOG_AUTO");
-    let strict = v != "real" && (auto.is_some() || headless());
+    let strict = v != "real" && (auto.is_some() || unattended());
     Mode::Real {
         rules: auto.as_deref().map(parse_rules).unwrap_or_default(),
         strict,
@@ -101,7 +111,7 @@ pub(crate) fn drawn() -> bool {
     match switch_value().as_str() {
         "fake" => false,
         "real" => true,
-        _ => host::env_var("THESEUS_DIALOG_AUTO").is_none() && !headless(),
+        _ => host::env_var("THESEUS_DIALOG_AUTO").is_none() && !unattended(),
     }
 }
 
