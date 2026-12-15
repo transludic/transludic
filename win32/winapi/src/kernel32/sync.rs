@@ -170,8 +170,81 @@ pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     ctx.memory.write::<u32>(cs.wrapping_add(16), 0); // LockSemaphore
 }
 
+/// CRITICAL_SECTION.LockCount and LockSemaphore offsets.
+const CS_LOCK_COUNT: u32 = 4;
+const CS_SEMAPHORE: u32 = 16;
+/// STATUS_INVALID_HANDLE (ntstatus.h).
+const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+/// EXCEPTION_NONCONTINUABLE (winnt.h): RtlRaiseStatus's records.
+const EXCEPTION_NONCONTINUABLE: u32 = 1;
+
+/// The status Wine's RtlEnterCriticalSection raises for `cs`, if any. Wine counts entries in
+/// LockCount (-1: free) and waits on LockSemaphore when the incremented count is nonzero and the
+/// section isn't the caller's; a LockSemaphore that isn't a handle fails that wait
+/// (STATUS_INVALID_HANDLE, raised by RtlRaiseStatus). Ours keeps LockCount at -1 (OwningThread
+/// decides who waits), so only a program that wrote LockCount gets here; it is then incremented,
+/// as Wine's is before the wait. A NULL (or 1) LockSemaphore, Wine's wait on the address, and a
+/// real handle are left to our wait on OwningThread (faked!).
+// provenance: wine-informed dlls/ntdll/sync.c RtlEnterCriticalSection, RtlpWaitForCriticalSection,
+// get_semaphore
+// Wine: InterlockedIncrement(&crit->LockCount) nonzero, OwningThread not the caller ->
+// RtlpWaitForCriticalSection -> NtWaitForSingleObject(LockSemaphore) -> RtlRaiseStatus(status).
+fn cs_semaphore_failure(ctx: &mut Context, cs: u32) -> Option<u32> {
+    let count = ctx.memory.read::<u32>(cs.wrapping_add(CS_LOCK_COUNT));
+    if count == u32::MAX || ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
+        return None;
+    }
+    let sem = ctx.memory.read::<u32>(cs.wrapping_add(CS_SEMAPHORE));
+    // (Pseudo-handles, -1 to -6, name the process or thread: a wait on them, not a failure.)
+    let handle = sem > 1
+        && sem < 0xffff_fffa
+        && crate::kernel32::lock()
+            .objects
+            .get(crate::HANDLE::from_raw(sem))
+            .is_some();
+    if sem <= 1 || sem >= 0xffff_fffa || handle || ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "kernel32",
+            "EnterCriticalSection: LockCount says held: our OwningThread wait, not Wine's LockSemaphore wait"
+        );
+        return None;
+    }
+    ctx.memory
+        .write::<u32>(cs.wrapping_add(CS_LOCK_COUNT), count.wrapping_add(1));
+    log::warn!(
+        "EnterCriticalSection({cs:#x}): LockSemaphore {sem:#x} isn't a handle: raising STATUS_INVALID_HANDLE"
+    );
+    Some(STATUS_INVALID_HANDLE)
+}
+
+/// EnterCriticalSection, which can raise (cs_semaphore_failure): the exception's dispatch starts
+/// through ctx.redirect, as longjmp's jump does.
+// Wine: dlls/ntdll/sync.c RtlEnterCriticalSection
 #[win32_derive::dllexport]
 pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    if let Some(status) = cs_semaphore_failure(ctx, lpCriticalSection) {
+        // esp is the wrapper's marker return address, the argument above it; the caller's own
+        // return address is eip_context. RtlRaiseStatus: no parameters, noncontinuable.
+        let esp = ctx.cpu.regs.esp;
+        let ret = ctx.cpu.regs.eip_context;
+        let handler = crate::kernel32::raise(
+            ctx,
+            status,
+            EXCEPTION_NONCONTINUABLE,
+            &[],
+            ret,
+            esp.wrapping_add(8),
+        );
+        // The wrapper pops 8 bytes (its return address and the argument) when this returns.
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(8);
+        ctx.redirect = handler;
+        return;
+    }
+    enter_critical_section(ctx, lpCriticalSection);
+}
+
+/// Enter `cs`, waiting while another thread owns it (winapi's own callers: no exception).
+pub fn enter_critical_section(ctx: &mut Context, lpCriticalSection: u32) {
     if LOCK_YIELD.1 {
         crate::gil::yield_now();
     }
@@ -220,7 +293,7 @@ fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
     if n == 0 {
         return;
     }
-    EnterCriticalSection(ctx, cs);
+    enter_critical_section(ctx, cs);
     ctx.memory.write::<u32>(cs + CS_RECURSION, n);
     HELD.set(HELD.get() + n - 1);
 }

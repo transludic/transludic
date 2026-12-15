@@ -23,13 +23,21 @@ const CXX_EXCEPTION: u32 = 0xe06d_7363;
 pub const SEH_AFTER_HANDLER: u32 = 0xfafa_0001;
 /// The handler of the dispatcher's own registration frame (see call_handler).
 pub const SEH_NESTED_HANDLER: u32 = 0xfafa_0002;
+/// Where vectored exception handlers called by the dispatcher return to (see call_vectored).
+pub const VEH_AFTER_HANDLER: u32 = 0xfafa_0009;
 
 const RECORD_SIZE: u32 = 80; // EXCEPTION_RECORD: code flags record address nparams info[15]
 const CONTEXT_SIZE: u32 = 0x2cc;
-// Dispatch state after the record and context: current frame, dispatcher context, and the
-// dispatcher's registration frame (next, handler).
-const STATE_SIZE: u32 = 16;
+// Dispatch state after the record and context: current frame, dispatcher context, the
+// dispatcher's registration frame (next, handler), the vectored handlers' EXCEPTION_POINTERS
+// (record, context), and the vectored handler running (its handle and list index).
+const STATE_SIZE: u32 = 32;
 const STATE_DISPATCHER_FRAME: u32 = 8;
+const STATE_POINTERS: u32 = 16;
+const STATE_VEH: u32 = 24;
+const STATE_VEH_INDEX: u32 = 28;
+/// A vectored handler's verdict: EXCEPTION_CONTINUE_EXECUTION (-1); anything else searches on.
+const EXCEPTION_CONTINUE_EXECUTION: u32 = 0xffff_ffff;
 
 // CONTEXT offsets.
 const CTX_EDI: u32 = 0x9c;
@@ -175,8 +183,121 @@ pub(crate) fn raise(
             "{{\"kind\":\"exception\",\"code\":\"{code:#x}\",\"at\":\"{ret:#x}\"}}"
         ));
     }
-    let head = chain_head(ctx);
-    call_handler(ctx, base, head)
+    let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
+    ctx.memory
+        .write::<u32>(state.wrapping_add(STATE_POINTERS), base);
+    ctx.memory.write::<u32>(
+        state.wrapping_add(STATE_POINTERS + 4),
+        base.wrapping_add(RECORD_SIZE),
+    );
+    call_vectored(ctx, base, 0)
+}
+
+// ---- vectored exception handlers
+//
+// provenance: wine-informed dlls/ntdll/exception.c add_vectored_handler, remove_vectored_handler,
+// call_vectored_handlers, dispatch_exception
+// Wine: the vectored handlers run before the frame-based ones, first-added-with-`first` at the
+// head; each gets an EXCEPTION_POINTERS; EXCEPTION_CONTINUE_EXECUTION resumes with the context
+// (NtContinue, no noncontinuable check there) and stops the search, anything else goes on to the
+// next one and then to the fs:[0] chain. The handle is a process-heap block (Wine's
+// VECTORED_HANDLER, 16 bytes on 32-bit).
+
+/// The vectored exception handlers in call order: (handle, function).
+static VECTORED: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn vectored() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
+    VECTORED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Set up the call of the vectored handler at `index` (or, past the last, of the fs:[0] chain's
+/// head) for the dispatch whose record is at `base`, returning its address.
+fn call_vectored(ctx: &mut Context, base: u32, index: usize) -> u32 {
+    let Some((handle, func)) = vectored().get(index).copied() else {
+        let head = chain_head(ctx);
+        return call_handler(ctx, base, head);
+    };
+    let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
+    ctx.memory
+        .write::<u32>(state.wrapping_add(STATE_VEH), handle);
+    ctx.memory.write::<u32>(
+        state.wrapping_add(STATE_VEH_INDEX),
+        u32::try_from(index).unwrap_or(u32::MAX),
+    );
+    ctx.cpu.regs.esp = base;
+    // handler(EXCEPTION_POINTERS *), stdcall: on return esp is `base` again.
+    ctx.push32(state.wrapping_add(STATE_POINTERS));
+    ctx.push32(VEH_AFTER_HANDLER);
+    func
+}
+
+/// Resume after an exception with the (possibly edited) CONTEXT at `c`.
+fn continue_with_context(ctx: &mut Context, c: u32) -> Cont {
+    let r = &mut ctx.cpu.regs;
+    let m = &ctx.memory;
+    r.edi = m.read::<u32>(c.wrapping_add(CTX_EDI));
+    r.esi = m.read::<u32>(c.wrapping_add(CTX_ESI));
+    r.ebx = m.read::<u32>(c.wrapping_add(CTX_EBX));
+    r.edx = m.read::<u32>(c.wrapping_add(CTX_EDX));
+    r.ecx = m.read::<u32>(c.wrapping_add(CTX_ECX));
+    r.eax = m.read::<u32>(c.wrapping_add(CTX_EAX));
+    r.ebp = m.read::<u32>(c.wrapping_add(CTX_EBP));
+    r.esp = m.read::<u32>(c.wrapping_add(CTX_ESP));
+    let eip = m.read::<u32>(c.wrapping_add(CTX_EIP));
+    ctx.indirect32(eip)
+}
+
+/// Where a vectored handler returns to: act on its verdict in eax.
+pub fn veh_after_handler(ctx: &mut Context) -> Cont {
+    // The handler popped our address and its argument: esp is the dispatch's base again.
+    let base = ctx.cpu.regs.esp;
+    let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
+    if ctx.cpu.regs.eax == EXCEPTION_CONTINUE_EXECUTION {
+        return continue_with_context(ctx, base.wrapping_add(RECORD_SIZE));
+    }
+    let handle = ctx.memory.read::<u32>(state.wrapping_add(STATE_VEH));
+    let index = ctx.memory.read::<u32>(state.wrapping_add(STATE_VEH_INDEX)) as usize;
+    // The next handler: after this one, or at its index if it removed itself meanwhile.
+    let next = if vectored().get(index).is_some_and(|e| e.0 == handle) {
+        index.saturating_add(1)
+    } else {
+        index
+    };
+    let to = call_vectored(ctx, base, next);
+    ctx.indirect32(to)
+}
+
+/// AddVectoredExceptionHandler: a handle (non-NULL) for RemoveVectoredExceptionHandler, NULL
+/// when the process heap is full.
+// Wine: dlls/ntdll/exception.c RtlAddVectoredExceptionHandler (add_vectored_handler)
+#[win32_derive::dllexport]
+pub fn AddVectoredExceptionHandler(ctx: &mut Context, First: u32, Handler: u32) -> u32 {
+    let handle = crate::d3dim::heap_alloc(ctx, 16);
+    if handle != 0 {
+        ctx.memory.write::<u32>(handle.wrapping_add(8), Handler);
+        let mut v = vectored();
+        if First != 0 {
+            v.insert(0, (handle, Handler));
+        } else {
+            v.push((handle, Handler));
+        }
+    }
+    handle
+}
+
+/// RemoveVectoredExceptionHandler: TRUE when `Handle` was registered (and is now gone).
+// Wine: dlls/ntdll/exception.c RtlRemoveVectoredExceptionHandler (remove_vectored_handler)
+#[win32_derive::dllexport]
+pub fn RemoveVectoredExceptionHandler(ctx: &mut Context, Handle: u32) -> u32 {
+    let found = {
+        let mut v = vectored();
+        let i = v.iter().position(|e| e.0 == Handle);
+        i.map(|i| v.remove(i)).is_some()
+    };
+    if found {
+        crate::d3dim::heap_free(ctx, Handle);
+    }
+    u32::from(found)
 }
 
 const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
@@ -254,19 +375,7 @@ pub fn seh_after_handler(ctx: &mut Context) -> Cont {
             if ctx.memory.read::<u32>(base + 4) & EXCEPTION_NONCONTINUABLE != 0 {
                 panic!("handler continued a noncontinuable {}", describe(ctx, base));
             }
-            let c = base + RECORD_SIZE;
-            let r = &mut ctx.cpu.regs;
-            let m = &ctx.memory;
-            r.edi = m.read::<u32>(c + CTX_EDI);
-            r.esi = m.read::<u32>(c + CTX_ESI);
-            r.ebx = m.read::<u32>(c + CTX_EBX);
-            r.edx = m.read::<u32>(c + CTX_EDX);
-            r.ecx = m.read::<u32>(c + CTX_ECX);
-            r.eax = m.read::<u32>(c + CTX_EAX);
-            r.ebp = m.read::<u32>(c + CTX_EBP);
-            r.esp = m.read::<u32>(c + CTX_ESP);
-            let eip = m.read::<u32>(c + CTX_EIP);
-            ctx.indirect32(eip)
+            continue_with_context(ctx, base + RECORD_SIZE)
         }
         d => panic!(
             "exception handler disposition {d} for {}",
