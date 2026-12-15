@@ -65,13 +65,11 @@ pub fn LoadImageA(
                     "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): LR_LOADTRANSPARENT/LR_LOADMAP3DCOLORS ignored (the color table isn't remapped)"
                 );
             }
-            if fuLoad & LR_CREATEDIBSECTION != 0 {
-                crate::faked::faked!(
-                    "user32",
-                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): LR_CREATEDIBSECTION ignored (a GDI bitmap of the file's format, not a DIB section)"
-                );
-            }
-            return bitmap_from_file(ctx, &String::from_utf16_lossy(&file));
+            return bitmap_from_file(
+                ctx,
+                &String::from_utf16_lossy(&file),
+                fuLoad & LR_CREATEDIBSECTION != 0,
+            );
         }
         crate::faked::faked!(
             "user32",
@@ -135,7 +133,7 @@ pub fn LoadImageA(
 /// a core, info, V4 or V5 header's) or a width or height over 65535. The bits are copied into
 /// the process heap (Wine maps the file and copies them into a new bitmap).
 // Wine: dlls/user32/cursoricon.c BITMAP_Load (the LR_LOADFROMFILE branch), DIB_GetBitmapInfo
-fn bitmap_from_file(ctx: &mut Context, name: &str) -> HANDLE {
+fn bitmap_from_file(ctx: &mut Context, name: &str, dib_section: bool) -> HANDLE {
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     let path = kernel32::resolve_path(name);
     let Ok(bytes) = host::fs::read(&path) else {
@@ -205,6 +203,27 @@ fn bitmap_from_file(ctx: &mut Context, name: &str) -> HANDLE {
     let Ok(len) = u32::try_from(pixels.len()) else {
         return HANDLE::null();
     };
+    if dib_section {
+        // LR_CREATEDIBSECTION: a DIB section in the file's format (Wine: BITMAP_Load's
+        // CreateDIBSection), its bits page-aligned memory of their own as CreateDIBSection's,
+        // released by DeleteObject; GetObject gives the DIBSECTION and its bmBits.
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const PAGE_READWRITE: u32 = 4;
+        let at = kernel32::VirtualAlloc(
+            ctx,
+            crate::Ptr::new(0),
+            len.max(4),
+            MEM_COMMIT_RESERVE,
+            PAGE_READWRITE,
+        );
+        if at == 0 {
+            return HANDLE::null();
+        }
+        crate::guest::write_bytes(&mut ctx.memory, at, pixels);
+        bitmap.pixels = at;
+        bitmap.dib = true;
+        return gdi32::lock().new_bitmap_handle(bitmap).0;
+    }
     let Some(at) = kernel32::lock()
         .process_heap
         .try_alloc(&mut ctx.memory, len)
@@ -213,7 +232,9 @@ fn bitmap_from_file(ctx: &mut Context, name: &str) -> HANDLE {
     };
     crate::guest::write_bytes(&mut ctx.memory, at, pixels);
     bitmap.pixels = at;
-    gdi32::lock().new_bitmap_handle(bitmap).0
+    let h = gdi32::lock().new_bitmap_handle(bitmap).0;
+    gdi32::note_heap_pixels(h, at); // (freed by DeleteObject)
+    h
 }
 
 /// LoadBitmapA: a bitmap resource of `hInstance` (the exe's or a DLL's of the program: Halo's

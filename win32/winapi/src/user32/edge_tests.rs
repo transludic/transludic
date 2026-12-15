@@ -482,7 +482,7 @@ fn load_image_bitmap_from_file() {
             std::env::set_current_dir(&dir).unwrap();
             // (The names and the GetObject buffer sit past 0x10000, so not MAKEINTRESOURCE; the
             // bits are copied into the process heap.)
-            let mut ctx = crate::test_util::context_with(0x4_0000);
+            let mut ctx = crate::test_util::context_with(0x40_0000);
             let ctx = &mut ctx;
             crate::kernel32::init_state(0, 0..0);
             crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x1_0000);
@@ -529,6 +529,19 @@ fn load_image_bitmap_from_file() {
             assert!(!h.is_null(), "bmpimage loads");
             assert_eq!(err, 0);
             assert_eq!(pixel(ctx, h), 0xff_ffff, "bits from bfOffBits: white");
+            // A file bitmap is a device bitmap: GetObject gives a BITMAP (24 bytes), no bits
+            // pointer. LR_CREATEDIBSECTION makes a DIB section: the DIBSECTION (84 bytes), bmBits
+            // set (Windows: GetObject's documented DIBSECTION for a DIB section; Wine's
+            // BITMAP_Load calls CreateDIBSection for it).
+            assert_eq!(crate::gdi32::GetObjectA(ctx, h, 84, BM), 24);
+            assert_eq!(ctx.memory.read::<u32>(BM + 20), 0, "a DDB's bmBits");
+            set_last_error(0xdead_beef);
+            let dib = crate::user32::LoadImageA(ctx, 0, Ptr::new(NAME), 0, 0, 0, 0x2010);
+            assert!(!dib.is_null(), "LR_CREATEDIBSECTION loads");
+            assert_eq!(crate::gdi32::GetObjectA(ctx, dib, 84, BM), 84);
+            assert_ne!(ctx.memory.read::<u32>(BM + 20), 0, "the section's bmBits");
+            assert_eq!(pixel(ctx, dib), 0xff_ffff);
+            assert!(crate::gdi32::DeleteObject(ctx, dib));
             let (h, err) = load(ctx, "core.bmp", Some(&bmpcoreimage));
             assert!(!h.is_null(), "bmpcoreimage loads");
             assert_eq!(err, 0);
