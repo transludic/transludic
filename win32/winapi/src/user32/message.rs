@@ -1684,8 +1684,11 @@ pub(super) fn take_injected_input() {
 /// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go, and
 /// its key state.
 pub fn thread_exited(thread_id: u32) {
-    if let Ok(mut input) = state().input.try_borrow_mut() {
-        input.thread_exited(thread_id);
+    match state().input.try_borrow_mut() {
+        Ok(mut input) => input.thread_exited(thread_id),
+        Err(_) => log::warn!(
+            "user32: thread {thread_id:#x} ended while input was borrowed: its key state and cursor count stay"
+        ),
     }
     let mut queue = thread_messages();
     queue.retain(|(id, _)| *id != thread_id);

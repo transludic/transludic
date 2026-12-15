@@ -588,6 +588,12 @@ impl Input {
             .attach(threads, attach, current, main_thread, &desktop, main)
     }
 
+    /// Tests: the main thread's input's key state, and how many other inputs there are.
+    #[cfg(test)]
+    pub fn main_keys_and_inputs(&self) -> ([u8; 256], usize) {
+        (self.msg_keys, self.threads.input_count())
+    }
+
     /// Thread `thread_id` (not the main one) ended: its queue goes from its input.
     pub fn thread_exited(&mut self, thread_id: u32) {
         let main = super::thread_input::MainInput {

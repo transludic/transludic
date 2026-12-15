@@ -73,7 +73,10 @@ pub struct ThreadInputs {
 /// Why AttachThreadInput failed, as its last error.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AttachError {
-    /// ERROR_INVALID_PARAMETER: a thread with no queue, or parting threads that weren't joined.
+    /// ERROR_INVALID_PARAMETER: a thread with no queue (as we track queues: Wine makes one in
+    /// more calls, e.g. SendMessage, SetCursor, SetFocus, SetCapture, MsgWaitForMultipleObjects).
+    NoQueue,
+    /// ERROR_INVALID_PARAMETER: parting threads that weren't joined.
     InvalidParameter,
     /// ERROR_ACCESS_DENIED: a thread joined to itself.
     AccessDenied,
@@ -253,7 +256,7 @@ impl ThreadInputs {
             }
         };
         let (Some(input_from), Some(input_to)) = (input(self, from), input(self, to)) else {
-            return Err(AttachError::InvalidParameter);
+            return Err(AttachError::NoQueue);
         };
         if from == to {
             return Err(AttachError::AccessDenied);
@@ -269,11 +272,16 @@ impl ThreadInputs {
             }
             return Ok(());
         }
+        // Joins are counted, either order alike: one goes, and the threads part only with the
+        // last (Wine: detach_thread_input; user32/tests/input.c "attachments are refcounted").
         let joined = |&(a, b): &(u32, u32)| (a == from || a == to) && (b == from || b == to);
         let Some(i) = self.attachments.iter().position(joined) else {
             return Err(AttachError::InvalidParameter);
         };
         self.attachments.remove(i);
+        if self.attachments.iter().any(joined) {
+            return Ok(());
+        }
         // `from` leaves with an input of its own, taking its queue's count along (Wine:
         // detach_thread_input). For the main thread, the others leave instead, to an input
         // that keeps the main one's key state.
@@ -303,7 +311,21 @@ impl ThreadInputs {
                 state.cursor_count = count;
             }
         }
+        self.drop_unused_inputs();
         Ok(())
+    }
+
+    /// Inputs no queue uses any more go (Wine: a thread_input is freed with its last queue).
+    fn drop_unused_inputs(&mut self) {
+        let queues = &self.queues;
+        self.inputs
+            .retain(|id, _| queues.values().any(|q| q.input == *id));
+    }
+
+    /// Tests: how many inputs there are besides the main thread's.
+    #[cfg(test)]
+    pub fn input_count(&self) -> usize {
+        self.inputs.len()
     }
 
     /// Thread `thread` (not the main one) ended: its queue's count leaves its input, which goes
@@ -318,8 +340,6 @@ impl ThreadInputs {
             Some(input) => input.cursor_count = input.cursor_count.wrapping_sub(queue.cursor_count),
             None => *main.cursor_count = main.cursor_count.wrapping_sub(queue.cursor_count),
         }
-        if queue.input != MAIN_INPUT && !self.queues.values().any(|q| q.input == queue.input) {
-            self.inputs.remove(&queue.input);
-        }
+        self.drop_unused_inputs();
     }
 }

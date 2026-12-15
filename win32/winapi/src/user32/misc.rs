@@ -121,6 +121,13 @@ pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAtt
             crate::kernel32::set_last_error(match e {
                 super::thread_input::AttachError::AccessDenied => ERROR_ACCESS_DENIED,
                 super::thread_input::AttachError::InvalidParameter => ERROR_INVALID_PARAMETER,
+                super::thread_input::AttachError::NoQueue => {
+                    crate::faked::faked!(
+                        "user32",
+                        "AttachThreadInput: FALSE/87 for a thread with no queue as we track them (Wine makes one in more calls: SendMessage, SetCursor, SetFocus, SetCapture, MsgWaitForMultipleObjects)"
+                    );
+                    ERROR_INVALID_PARAMETER
+                }
             });
             false
         }

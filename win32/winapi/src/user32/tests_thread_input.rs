@@ -254,7 +254,7 @@ fn attach_thread_input_errors_and_parting() {
     // Thread 2 has no queue and isn't the caller.
     assert_eq!(
         input.attach_thread_input((2, MAIN), true, MAIN, MAIN),
-        Err(InvalidParameter)
+        Err(NoQueue)
     );
     // The caller gets a queue; a thread with itself is access denied.
     assert_eq!(
@@ -290,4 +290,57 @@ fn attach_thread_input_shares_and_clears_key_state() {
     assert_eq!(input.thread_keys(2)[C as usize], 0);
     input.set_thread_keys(3, keys);
     assert_eq!(input.thread_keys(2)[C as usize], 0x80);
+}
+
+/// Wine user32/tests/input.c test_AttachThreadInput "thread input attachments are refcounted"
+/// (4931-4962): the thread joins the main thread to itself once, the main thread joins them
+/// twice each way, and five partings in either order all succeed; only the last parts them.
+/// One more parting has nothing left (Wine detach_thread_input: ERROR_INVALID_PARAMETER).
+#[test]
+fn attach_thread_input_is_counted() {
+    use super::thread_input::AttachError::*;
+    let mut input = super::input::Input::default();
+    let input = &mut input;
+    let mut c_down = [0u8; 256];
+    c_down[C as usize] = 0x80;
+    input.thread_has_queue(OTHER);
+    assert_eq!(show(input, OTHER, false), -1);
+    assert_eq!(
+        input.attach_thread_input((MAIN, OTHER), true, OTHER, MAIN),
+        Ok(())
+    );
+    for threads in [(MAIN, OTHER), (MAIN, OTHER), (OTHER, MAIN), (OTHER, MAIN)] {
+        assert_eq!(input.attach_thread_input(threads, true, MAIN, MAIN), Ok(()));
+    }
+    input.set_thread_keys(OTHER, c_down);
+    assert_eq!(input.main_keys_and_inputs(), (c_down, 0));
+    let mut count = -1;
+    for threads in [(MAIN, OTHER), (OTHER, MAIN), (OTHER, MAIN), (OTHER, MAIN)] {
+        assert_eq!(
+            input.attach_thread_input(threads, false, MAIN, MAIN),
+            Ok(())
+        );
+        // Still one input: one key state, one cursor count, no new input made.
+        assert_eq!(input.thread_keys(OTHER)[C as usize], 0x80);
+        assert_eq!(input.main_keys_and_inputs(), (c_down, 0));
+        count -= 1;
+        assert_eq!(show(input, MAIN, false), count);
+        count += 1;
+        assert_eq!(show(input, OTHER, true), count);
+    }
+    assert_eq!(
+        input.attach_thread_input((OTHER, MAIN), false, MAIN, MAIN),
+        Ok(())
+    );
+    // Parted: the thread has an input of its own (fresh keys) with its queue's count.
+    assert_eq!(input.thread_keys(OTHER)[C as usize], 0);
+    assert_eq!(input.main_keys_and_inputs(), (c_down, 1));
+    // The main thread's queue took -4 while joined, the thread's -1 then +4.
+    assert_eq!(show(input, MAIN, true), -3);
+    assert_eq!(show(input, OTHER, true), 4);
+    assert_eq!(
+        input.attach_thread_input((OTHER, MAIN), false, MAIN, MAIN),
+        Err(InvalidParameter)
+    );
+    assert_eq!(input.main_keys_and_inputs(), (c_down, 1));
 }
