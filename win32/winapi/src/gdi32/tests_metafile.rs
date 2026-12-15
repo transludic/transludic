@@ -410,7 +410,9 @@ fn set_pixel_records() {
         let bits = wmf_bits(ctx, hmf);
         // META_SETPIXEL: rdSize 7, rdFunction 0x041f, 0x0201, 0x0003, 5, 5.
         let rec = [7u8, 0, 0, 0, 0x1f, 0x04, 0x01, 0x02, 0x03, 0, 5, 0, 5, 0];
-        let n = bits.windows(rec.len()).filter(|w| *w == rec).count();
+        let n = (0..bits.len())
+            .filter(|&i| bits.get(i..i.saturating_add(rec.len())) == Some(&rec[..]))
+            .count();
         assert_eq!(n, 3, "META_SETPIXEL records");
 
         let hdc = CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
@@ -424,8 +426,8 @@ fn set_pixel_records() {
             rec.extend_from_slice(&v.to_le_bytes());
         }
         assert_eq!(
-            bits.windows(rec.len())
-                .filter(|w| *w == rec.as_slice())
+            (0..bits.len())
+                .filter(|&i| bits.get(i..i.saturating_add(rec.len())) == Some(rec.as_slice()))
                 .count(),
             1
         );
