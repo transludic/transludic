@@ -225,7 +225,7 @@ pub fn ContinueDebugEvent(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    if list[i].stage == Stage::Exited {
+    if list.get(i).is_some_and(|d| d.stage == Stage::Exited) {
         let d = list.remove(i);
         drop(list);
         if let Some((hp, ht)) = d.handles {

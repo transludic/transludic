@@ -142,7 +142,7 @@ fn process_next(ctx: &mut Context, h: u32, lppe: u32, first: bool) -> bool {
             s.process_pos = 0;
         }
         let e = s.processes.get(s.process_pos).map(|p| {
-            let mut out = Vec::with_capacity(PROCESSENTRY32_SIZE as usize - 4);
+            let mut out = Vec::with_capacity(PROCESSENTRY32_SIZE as usize);
             // cntUsage, th32ProcessID, th32DefaultHeapID, th32ModuleID, cntThreads,
             // th32ParentProcessID, pcPriClassBase, dwFlags
             for v in [0, p.id, 0, 0, p.threads, p.parent, NORMAL_BASE_PRIORITY, 0] {
@@ -156,7 +156,7 @@ fn process_next(ctx: &mut Context, h: u32, lppe: u32, first: bool) -> bool {
             out
         });
         if e.is_some() {
-            s.process_pos += 1;
+            s.process_pos = s.process_pos.saturating_add(1);
         }
         e
     });
@@ -192,7 +192,7 @@ fn thread_next(ctx: &mut Context, h: u32, lpte: u32, first: bool) -> bool {
         }
         let e = s.threads.get(s.thread_pos).copied();
         if e.is_some() {
-            s.thread_pos += 1;
+            s.thread_pos = s.thread_pos.saturating_add(1);
         }
         e
     });
@@ -226,21 +226,25 @@ fn thread_next(ctx: &mut Context, h: u32, lpte: u32, first: bool) -> bool {
     true
 }
 
+// Wine: dlls/kernel32/toolhelp.c Process32First
 #[win32_derive::dllexport]
 pub fn Process32First(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
     process_next(ctx, hSnapshot, lppe, true)
 }
 
+// Wine: dlls/kernel32/toolhelp.c Process32Next
 #[win32_derive::dllexport]
 pub fn Process32Next(ctx: &mut Context, hSnapshot: u32, lppe: u32) -> bool {
     process_next(ctx, hSnapshot, lppe, false)
 }
 
+// Wine: dlls/kernel32/toolhelp.c Thread32First
 #[win32_derive::dllexport]
 pub fn Thread32First(ctx: &mut Context, hSnapshot: u32, lpte: u32) -> bool {
     thread_next(ctx, hSnapshot, lpte, true)
 }
 
+// Wine: dlls/kernel32/toolhelp.c Thread32Next
 #[win32_derive::dllexport]
 pub fn Thread32Next(ctx: &mut Context, hSnapshot: u32, lpte: u32) -> bool {
     thread_next(ctx, hSnapshot, lpte, false)

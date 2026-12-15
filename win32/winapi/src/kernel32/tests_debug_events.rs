@@ -34,14 +34,19 @@ fn sh(script: &'static str) -> Spawner {
 
 /// A PE32 header with ImageBase 0x5000_0000 and nothing else.
 fn tiny_pe() -> Vec<u8> {
+    let put = |d: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+        for (slot, &b) in d.iter_mut().skip(at).zip(bytes) {
+            *slot = b;
+        }
+    };
     let mut d = vec![0u8; 0x200];
-    d[..2].copy_from_slice(b"MZ");
-    d[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-    d[0x40..0x44].copy_from_slice(b"PE\0\0");
-    d[0x44 + 16..0x44 + 18].copy_from_slice(&0xe0u16.to_le_bytes());
-    let oh = 0x58;
-    d[oh..oh + 2].copy_from_slice(&0x10bu16.to_le_bytes());
-    d[oh + 28..oh + 32].copy_from_slice(&0x5000_0000u32.to_le_bytes());
+    put(&mut d, 0, b"MZ");
+    put(&mut d, 0x3c, &0x40u32.to_le_bytes());
+    put(&mut d, 0x40, b"PE\0\0");
+    // FileHeader.SizeOfOptionalHeader; OptionalHeader.Magic (PE32) and ImageBase.
+    put(&mut d, 0x44 + 16, &0xe0u16.to_le_bytes());
+    put(&mut d, 0x58, &0x10bu16.to_le_bytes());
+    put(&mut d, 0x58 + 28, &0x5000_0000u32.to_le_bytes());
     d
 }
 
