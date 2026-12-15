@@ -314,19 +314,32 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
 }
 
 /// Write 24-bit depth values (`width` a row, as read_depth reads them) into a Z-buffer's guest
-/// pixels, scaled to its dwZBitMask (16 bits: the top 16; 32: the 24 bits widened) at its
-/// dwZBufferBitDepth's size a pixel (Wine: wined3d's depth download, d3dfmt D16/D24X8/D32).
+/// pixels at its dwZBitMask: scaled to the mask's width (narrower: the top bits; wider: the
+/// 24 bits repeated) and shifted to its place; the bits outside the mask (stencil, padding)
+/// keep their guest values. dwZBufferBitDepth's size a pixel (16 bits: 2 bytes, else 4).
+/// (Wine: wined3d's depth download into the D3DFMT the mask describes: D16, D15S1, D24X8,
+/// D24S8, X8D24, D32.)
 fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
     let Some(px) = s.pixels else {
         return 0;
     };
     let pf = &s.desc.ddpfPixelFormat;
-    let bits = pf.dwRGBBitCount;
-    let bytes = if bits <= 16 { 2 } else { 4 };
+    let bytes = if pf.dwRGBBitCount <= 16 { 2 } else { 4 };
     let mask = match pf.dwGBitMask {
         0 if bytes == 2 => 0xffff,
         0 => 0xffff_ffff,
         m => m,
+    };
+    let (bits, shift) = (mask.count_ones(), mask.trailing_zeros());
+    let scale = |v: u32| -> u32 {
+        let v = u64::from(v & 0xff_ffff);
+        let z = if bits <= 24 {
+            v.wrapping_shr(24u32.saturating_sub(bits))
+        } else {
+            // Widened: the top bits repeat below (0xffffff -> all ones).
+            v.wrapping_shl(bits.saturating_sub(24)) | v.wrapping_shr(48u32.saturating_sub(bits))
+        };
+        (z.wrapping_shl(shift) as u32) & mask
     };
     let stride = s.stride();
     let mut moved = 0u64;
@@ -338,16 +351,14 @@ fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
         };
         let base = px.wrapping_add((y as u32).wrapping_mul(stride));
         for (x, &v) in row.iter().enumerate().take(s.width as usize) {
-            let z = match mask.count_ones() {
-                0..=16 => v >> 8,
-                17..=24 => v,
-                _ => v << 8 | v >> 16,
-            } & mask;
             let at = base.wrapping_add((x as u32).wrapping_mul(bytes));
+            let z = scale(v);
             if bytes == 2 {
-                ctx.memory.write::<u16>(at, z as u16);
+                let old = u32::from(ctx.memory.read::<u16>(at));
+                ctx.memory.write::<u16>(at, (old & !mask | z) as u16);
             } else {
-                ctx.memory.write::<u32>(at, z);
+                let old = ctx.memory.read::<u32>(at);
+                ctx.memory.write::<u32>(at, old & !mask | z);
             }
             moved = moved.saturating_add(u64::from(bytes));
         }

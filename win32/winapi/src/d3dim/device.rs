@@ -303,8 +303,15 @@ fn draw(
     bind_textures(ctx, &d);
     crate::d3d6::draw(ctx, prim, fvf, verts, count, indices);
     bridge::after_gpu_write(d.target);
-    // The Z-buffer too: a Lock of it reads GL's depth back (bridge::before_cpu_read).
-    if ds != 0 {
+    // The Z-buffer too when the draw wrote depth (D3DRS_ZENABLE and D3DRS_ZWRITEENABLE): a
+    // Lock of it then reads GL's depth back (bridge::before_cpu_read). A CPU write to it isn't
+    // uploaded (faked! in bridge::before_gpu_use), so a depth-writing draw after one replaces it.
+    let writes_z = {
+        let st = crate::d3d9::lock();
+        let rs = |i: usize| st.render_states.get(i).copied().unwrap_or(0);
+        rs(7) != 0 && rs(14) != 0
+    };
+    if ds != 0 && writes_z {
         crate::d3d6::mark_gl(ds);
     }
     D3D_OK

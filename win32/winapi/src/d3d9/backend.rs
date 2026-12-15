@@ -3149,8 +3149,8 @@ pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32
     const TRIANGLES: u32 = 0x0004;
     const RGBA8: i32 = 0x8058;
     const VS: &str = "#version 300 es\nvoid main() {\n    gl_Position = vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0);\n}\n";
-    const FS: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D d;\nuniform int level;\nout vec4 o;\nvoid main() {\n    float z = clamp(texelFetch(d, ivec2(gl_FragCoord.xy), level).r, 0.0, 1.0);\n    uint v = uint(min(z * 16777215.0 + 0.5, 16777215.0));\n    o = vec4(float(v >> 16u), float((v >> 8u) & 255u), float(v & 255u), 255.0) / 255.0;\n}\n";
-    // (z * 0xffffff + 0.5 rounds to 2^24 in a float at z = 1.0: hence the min.)
+    const FS: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D d;\nuniform int level;\nout vec4 o;\nvoid main() {\n    float z = clamp(texelFetch(d, ivec2(gl_FragCoord.xy), level).r, 0.0, 1.0);\n    uint v = uint(round(z * 16777215.0));\n    o = vec4(float(v >> 16u), float((v >> 8u) & 255u), float(v & 255u), 255.0) / 255.0;\n}\n";
+    // (round, not + 0.5: past 2^23 a float can't hold the .5, and ties-to-even adds 1.)
     let (owner, target, level) = surface_place(st, surface)?;
     if target != TEXTURE_2D {
         return None;
@@ -3204,6 +3204,23 @@ pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32
             gl.tex_storage_2d(TEXTURE_2D, 1, RGBA8 as u32, w as i32, h as i32);
             gl.bind_framebuffer(FRAMEBUFFER, Some(fb));
             gl.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, Some(out), 0);
+            #[cfg(not(target_family = "wasm"))]
+            let complete = gl.check_framebuffer_status(FRAMEBUFFER) == 0x8cd5;
+            #[cfg(target_family = "wasm")]
+            let complete = true;
+            if !complete {
+                crate::faked::faked!(
+                    "d3d9",
+                    "depth read-back: its RGBA8 framebuffer is incomplete; the Z-buffer keeps its guest copy"
+                );
+                gl.bind_framebuffer(FRAMEBUFFER, None);
+                gl.delete_framebuffer(fb);
+                gl.delete_texture(out);
+                gl.delete_sampler(sampler);
+                gl.delete_vertex_array(vao);
+                b.cache = GlState::default();
+                return None;
+            }
             gl.sampler_parameter_i32(sampler, TEXTURE_MIN_FILTER, NEAREST);
             gl.sampler_parameter_i32(sampler, TEXTURE_MAG_FILTER, NEAREST);
             gl.bind_vertex_array(Some(vao));
