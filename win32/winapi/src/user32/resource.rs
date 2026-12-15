@@ -42,7 +42,20 @@ pub fn LoadImageA(
     fuLoad: u32,
 ) -> HANDLE {
     if fuLoad & LR_LOADFROMFILE != 0 {
-        crate::faked::faked!("user32", "LoadImageA(LR_LOADFROMFILE) refused: 0");
+        if typ == IMAGE_BITMAP {
+            // (An integer "name" has no file; Wine's map_fileW fails on it.)
+            let Some(file) = (!is_intresource(name.addr))
+                .then(|| super::guest_text(ctx, name.addr, true))
+                .flatten()
+            else {
+                return HANDLE::null();
+            };
+            return bitmap_from_file(ctx, &String::from_utf16_lossy(&file));
+        }
+        crate::faked::faked!(
+            "user32",
+            "LoadImageA(IMAGE_ICON/CURSOR, LR_LOADFROMFILE) refused: 0"
+        );
         return HANDLE::null();
     }
     match typ {
@@ -92,6 +105,75 @@ pub fn LoadImageA(
         crate::faked::faked!("user32", "LoadImageA: bitmap not stretched to cx/cy");
     }
     bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
+    gdi32::lock().new_bitmap_handle(bitmap).0
+}
+
+/// LoadImage(IMAGE_BITMAP, LR_LOADFROMFILE): a .bmp file (BITMAPFILEHEADER "BM", then a packed
+/// DIB whose bits are at bfOffBits, or after the color table when it is 0) as a GDI bitmap; 0 for
+/// a missing file, one that isn't "BM", a header DIB_GetBitmapInfo refuses (biSize other than
+/// a core, info, V4 or V5 header's) or a width or height over 65535. The bits are copied into
+/// the process heap (Wine maps the file and copies them into a new bitmap).
+// Wine: dlls/user32/cursoricon.c BITMAP_Load (the LR_LOADFROMFILE branch), DIB_GetBitmapInfo
+fn bitmap_from_file(ctx: &mut Context, name: &str) -> HANDLE {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let path = kernel32::resolve_path(name);
+    let Ok(bytes) = host::fs::read(&path) else {
+        kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+        return HANDLE::null();
+    };
+    // (CreateFile's success, Wine's map_fileW: the last error is 0 from here.)
+    kernel32::set_last_error(0);
+    let u32_at = |o: usize| {
+        bytes
+            .get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if bytes.get(..2) != Some(b"BM".as_slice()) {
+        return HANDLE::null();
+    }
+    let Some(info) = bytes.get(14..) else {
+        return HANDLE::null();
+    };
+    let Some(bi_size) = u32_at(14) else {
+        return HANDLE::null();
+    };
+    if !matches!(bi_size, 12 | 40 | 108 | 124) {
+        return HANDLE::null();
+    }
+    if bi_size != 12 {
+        let (w, h) = (
+            u32_at(18).unwrap_or(0) as i32,
+            u32_at(22).unwrap_or(0) as i32,
+        );
+        if w > 65535 || h > 65535 {
+            return HANDLE::null();
+        }
+    }
+    let Some((_, after_table)) = gdi32::Bitmap::parse(info) else {
+        return HANDLE::null();
+    };
+    // The packed DIB as parse reads it: the header and color table, then the bits from
+    // bfOffBits (counted from the file's start) when it is set.
+    // (parse's bits start right after the color table: their offset in `info`.)
+    let table_end = after_table.as_ptr() as usize - info.as_ptr() as usize;
+    let off = u32_at(10).unwrap_or(0) as usize;
+    let mut dib = info[..table_end].to_vec();
+    if off != 0 {
+        dib.extend_from_slice(bytes.get(off..).unwrap_or_default());
+    } else {
+        dib.extend_from_slice(after_table);
+    }
+    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(&dib) else {
+        return HANDLE::null();
+    };
+    let at = kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, pixels.len().max(1) as u32);
+    if at == 0 {
+        return HANDLE::null();
+    }
+    crate::guest::write_bytes(&mut ctx.memory, at, pixels);
+    bitmap.pixels = at;
     gdi32::lock().new_bitmap_handle(bitmap).0
 }
 
