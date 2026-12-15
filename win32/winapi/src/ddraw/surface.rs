@@ -1937,6 +1937,26 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
         return r;
     }
     let (sb, ab) = (s.borrow(), a.borrow());
+    // Windows: a Z-buffer attached to one surface attaches to another as well, which then
+    // draws with it too (ddraw2.c test_edge_antialiasing 12379 and ddraw4.c 14504, todo_wine:
+    // Wine's first_attached check answers DDERR_SURFACEALREADYATTACHED).
+    let here = sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
+        || sb.attached.as_ref().is_some_and(|e| Rc::ptr_eq(e, &a));
+    if ab.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
+        && ab.explicit.is_empty()
+        && ab.primary.as_ref().is_some_and(|p| !Rc::ptr_eq(p, &s))
+        && !here
+    {
+        let key = sb.addr;
+        drop((sb, ab));
+        surface_addref(attach);
+        a.borrow_mut()
+            .extra_parents
+            .push((Rc::downgrade(&s), key, attach));
+        s.borrow_mut().explicit.push(a.clone());
+        crate::d3dim::bridge::attached(ctx, this, attach);
+        return DD::OK;
+    }
     // Wine: "already attached somewhere": `next_attached` (something is attached to it: ddraw2.c
     // test_surface_attachment 7129, the reverse of a live attachment; issue 1581) or
     // `first_attached != Surf` (it is attached to another surface).
@@ -1955,6 +1975,19 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     // A Z-buffer on a Direct3D device's render target becomes its depth buffer (d3dim).
     crate::d3dim::bridge::attached(ctx, this, attach);
     DD::OK
+}
+
+/// A Z-buffer detached from (or outliving) its first surface: the next surface it is attached
+/// to (extra_parents) becomes its first, so `primary` and `attached_by` stay its attachment.
+pub(crate) fn promote_extra_parent(z: &mut crate::ddraw::Surface) {
+    while !z.extra_parents.is_empty() {
+        let (p, _, by) = z.extra_parents.remove(0);
+        if let Some(p) = p.upgrade() {
+            z.primary = Some(p);
+            z.attached_by = Some(by);
+            return;
+        }
+    }
 }
 
 // provenance: wine-informed dlls/ddraw/surface.c complex_array[0] (LGPL-2.1-or-later)
@@ -2044,12 +2077,29 @@ fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> D
     let Some(pos) = pos else {
         return DD::ERR_CANNOTDETACHSURFACE;
     };
+    // A further render target of a Z-buffer (extra_parents): its own attachment goes.
+    let key = s.borrow().addr;
+    let extra = a.borrow().extra_parents.iter().position(|x| x.1 == key);
+    if let Some(i) = extra {
+        if a.borrow().extra_parents.get(i).map(|x| x.2) != Some(attach) {
+            return DD::ERR_SURFACENOTATTACHED;
+        }
+        s.borrow_mut().explicit.remove(pos);
+        a.borrow_mut().extra_parents.remove(i);
+        crate::ddraw::ddraw::release_surface(ctx, attach);
+        crate::d3dim::bridge::detached(ctx, this, attach);
+        return DD::OK;
+    }
     if a.borrow().attached_by != Some(attach) {
         return DD::ERR_SURFACENOTATTACHED;
     }
     s.borrow_mut().explicit.remove(pos);
-    a.borrow_mut().primary = None;
-    a.borrow_mut().attached_by = None;
+    {
+        let mut ab = a.borrow_mut();
+        ab.primary = None;
+        ab.attached_by = None;
+        promote_extra_parent(&mut ab);
+    }
     crate::ddraw::ddraw::release_surface(ctx, attach);
     crate::d3dim::bridge::detached(ctx, this, attach);
     DD::OK

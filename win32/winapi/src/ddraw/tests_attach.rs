@@ -110,3 +110,82 @@ fn clear_desc(ctx: &mut Context) {
     ctx.memory[DESC..][..108].fill(0);
     ctx.memory.write::<u32>(DESC, 108);
 }
+
+/// One Z-buffer on two render targets (Windows: ddraw1.c test_surface_attachment 6600-6603,
+/// "attaching while already attached to other surface", AddAttachedSurface and then
+/// DeleteAttachedSurface on the second 3D surface DD_OK; ddraw2.c 12379 and ddraw4.c 14504 attach
+/// the device's Z-buffer to a second render target; all todo_wine, Wine's first_attached check
+/// answers DDERR_SURFACEALREADYATTACHED). An attachment holds a reference (ddraw1.c 6591, 6609,
+/// 6615: 2 while attached, 1 detached), each target finds the Z-buffer, detaching from the first
+/// leaves it on the second, and releasing the second gives its reference back.
+#[test]
+fn z_buffer_attaches_to_two_render_targets() {
+    in_own_process(
+        concat!(module_path!(), "::z_buffer_attaches_to_two_render_targets"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = rd(ctx, OUT);
+            let g = crate::iids::KNOWN
+                .iter()
+                .find(|(n, _, _)| *n == "IID_IDirectDraw2")
+                .map(|(_, g, _)| *g)
+                .expect("IID_IDirectDraw2");
+            crate::guest::write_bytes(&mut ctx.memory, IID, &g);
+            assert_eq!(IDirectDraw::QueryInterface(ctx, dd, IID, OUT), DD::OK);
+            let dd2 = rd(ctx, OUT);
+            assert_eq!(
+                IDirectDraw2::SetCooperativeLevel(ctx, dd2, HWND, 0x8),
+                DD::OK
+            );
+            // OFFSCREENPLAIN | 3DDEVICE
+            let rt1 = surface(ctx, dd2, 0x40 | 0x2000, Some((64, 48)));
+            let rt2 = surface(ctx, dd2, 0x40 | 0x2000, Some((64, 48)));
+            // A 16-bit Z-buffer: CAPS | HEIGHT | WIDTH | ZBUFFERBITDEPTH.
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory
+                .write::<[u32; 7]>(DESC, [108, 0x1 | 0x2 | 0x4 | 0x40, 48, 64, 0, 0, 16]);
+            ctx.memory.write::<u32>(DESC + 104, 0x2_0000);
+            assert_eq!(IDirectDraw2::CreateSurface(ctx, dd2, DESC, OUT, 0), DD::OK);
+            let z = rd(ctx, OUT);
+            let refs = |ctx: &mut Context| {
+                IDirectDrawSurface::AddRef(ctx, z);
+                IDirectDrawSurface::Release(ctx, z)
+            };
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, rt1, z), DD::OK);
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, rt2, z), DD::OK);
+            assert_eq!(refs(ctx), 3);
+            // The same pair again is still refused.
+            assert_eq!(
+                IDirectDrawSurface::AddAttachedSurface(ctx, rt2, z),
+                DD::ERR_SURFACEALREADYATTACHED
+            );
+            const CAPS: u32 = 0x2400;
+            for rt in [rt1, rt2] {
+                ctx.memory.write::<u32>(CAPS, 0x2_0000);
+                assert_eq!(
+                    IDirectDrawSurface::GetAttachedSurface(ctx, rt, CAPS, OUT),
+                    DD::OK
+                );
+                assert_eq!(rd(ctx, OUT), z);
+                IDirectDrawSurface::Release(ctx, z);
+            }
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, rt1, 0, z),
+                DD::OK
+            );
+            assert_eq!(refs(ctx), 2);
+            ctx.memory.write::<u32>(CAPS, 0x2_0000);
+            assert_eq!(
+                IDirectDrawSurface::GetAttachedSurface(ctx, rt2, CAPS, OUT),
+                DD::OK
+            );
+            IDirectDrawSurface::Release(ctx, z);
+            assert_eq!(IDirectDrawSurface::Release(ctx, rt2), 0);
+            assert_eq!(refs(ctx), 1);
+            IDirectDrawSurface::Release(ctx, rt1);
+            assert_eq!(IDirectDrawSurface::Release(ctx, z), 0);
+        },
+    );
+}

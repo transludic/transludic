@@ -484,8 +484,16 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
         for e in explicit {
             let by = {
                 let mut e = e.borrow_mut();
-                e.primary = None;
-                e.attached_by.take()
+                match e.extra_parents.iter().position(|x| x.1 == gone_addr) {
+                    // A further render target of a Z-buffer: its own attachment goes.
+                    Some(i) => Some(e.extra_parents.remove(i).2),
+                    None => {
+                        e.primary = None;
+                        let by = e.attached_by.take();
+                        crate::ddraw::surface::promote_extra_parent(&mut e);
+                        by
+                    }
+                }
             };
             if let Some(by) = by {
                 release_surface(ctx, by);
@@ -1189,6 +1197,7 @@ impl DirectDraw {
             private: Default::default(),
             overlay: None,
             explicit: Vec::new(),
+            extra_parents: Vec::new(),
             attached_by: None,
             detach_extra: PerIface::default(),
             ring_root: None,
@@ -1313,6 +1322,12 @@ pub struct Surface {
     /// on the interface it was attached through (`attached_by`).
     pub explicit: Vec<Rc<RefCell<Surface>>>,
     pub attached_by: Option<u32>,
+    /// A Z-buffer's attachments after the first (`primary`, `attached_by`): Windows lets one
+    /// Z-buffer serve several render targets (ddraw2.c test_edge_antialiasing 12379, ddraw4.c
+    /// 14504; todo_wine, Wine's first_attached check refuses it). Each is the surface it is
+    /// attached to (and that surface's `addr`) and the interface that attached it, which holds
+    /// a reference.
+    pub extra_parents: Vec<(std::rc::Weak<RefCell<Surface>>, u32, u32)>,
     /// References DeleteAttachedSurface added on this surface as the ring's next (Windows'
     /// extra reference, surface::delete_attached_surface_inner), by interface. The program
     /// never took them, so its flip chain's root still frees an implicit back buffer holding
@@ -1904,8 +1919,8 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     if dcs.iter().any(|&(s, _)| s == surface.addr) {
         return DD::ERR_DCALREADYCREATED;
     }
-    // A DXTn format has no GDI view (Wine: wined3d sets WINED3D_TEXTURE_GET_DC only for formats
-    // with WINED3D_FORMAT_CAP_GETDC, so wined3d_texture_get_dc fails with
+    // A DXTn format has no GDI view (Wine: DXTn has no DDI format, so wined3d_texture_create_dc
+    // makes no DC ("Cannot create a DC for format"), wined3d_texture_get_dc fails with
     // WINED3DERR_INVALIDCALL, which ddraw_surface7_GetDC answers DDERR_CANTCREATEDC).
     if surface.dxt_block().is_some() {
         return DD::ERR_CANTCREATEDC;

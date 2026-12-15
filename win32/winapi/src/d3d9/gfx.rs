@@ -178,6 +178,25 @@ dispatch! {
     dump_unlocked(ctx: &Context, st: &State, surface: u32);
 }
 
+/// A depth surface written from 24-bit values and 8-bit stencil (read_depth's layout): the GL
+/// backend only (gl::write_depth); WebGPU answers false.
+pub fn write_depth(
+    ctx: &Context,
+    st: &mut State,
+    surface: u32,
+    depth: &[u32],
+    stencil: &[u8],
+) -> bool {
+    if webgpu() {
+        crate::faked::faked!(
+            "d3d9",
+            "WebGPU: a depth surface isn't written from the CPU (depth24plus takes no copies in)"
+        );
+        return false;
+    }
+    gl::write_depth(ctx, st, surface, depth, stencil)
+}
+
 /// A depth surface read back as 24-bit values (0 for depth 0.0, 0xffffff for 1.0), row by row
 /// as read_back reads colour: the GL backend only (gl::read_depth); WebGPU answers None.
 pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {

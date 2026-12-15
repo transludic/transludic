@@ -186,3 +186,81 @@ fn cleared_depth_reads_back_exactly() {
         },
     );
 }
+
+/// A Z-buffer the CPU wrote reaches the GPU before the next draw (Wine:
+/// wined3d_texture_load_location to the GPU; ddraw2.c test_depth_blit 1552): Z 0 written at
+/// (5, 5) through Lock over a 1.0 clear keeps the sz 0.5 triangle out of that pixel (Z stays
+/// 0) while the pixel beside it takes the triangle's 0.5. D16, D24X8 and D24S8 (GL's
+/// DEPTH_COMPONENT16 and DEPTH24_STENCIL8 uploads); the stencil bits the program wrote stay.
+#[test]
+fn cpu_written_depth_reaches_the_gpu() {
+    in_own_process(
+        concat!(module_path!(), "::cpu_written_depth_reaches_the_gpu"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            for (bits, zmask, smask) in [
+                (16u32, 0xffffu32, 0u32),
+                (32, 0xffff_ffff, 0),
+                (32, 0xffff_ff00, 0xff),
+            ] {
+                let bytes = if bits == 16 { 2 } else { 4 };
+                let z = z_surface(ctx, dd, bits, zmask, smask);
+                let (dev, _vp) = device_on(ctx, dd, z);
+                z_px(ctx, z, 5, 5, bytes, Some(smask & 0xa5));
+                draw(ctx, dev);
+                let px = z_px(ctx, z, 5, 5, bytes, None);
+                assert_eq!(
+                    px & zmask,
+                    0,
+                    "{bits}-bit Z {zmask:#x}: the CPU's 0 at (5, 5)"
+                );
+                assert_eq!(px & smask, smask & 0xa5, "{bits}-bit stencil at (5, 5)");
+                let full = zmask >> zmask.trailing_zeros();
+                let got = (z_px(ctx, z, 6, 5, bytes, None) & zmask) >> zmask.trailing_zeros();
+                let max_diff = ((0.5f64 * 0.9 / 640.0) * f64::from(full)) as i64;
+                assert!(
+                    (i64::from(got) - (0.5 * f64::from(full)) as i64).abs() <= max_diff,
+                    "{bits}-bit Z at (6, 5): {got:#x}"
+                );
+                IDirect3DDevice2::Release(ctx, dev);
+            }
+        },
+    );
+}
+
+/// ddraw2.c test_depth_blit's sequence: an unbound Z-buffer filled with DDBLT_DEPTHFILL 0,
+/// Blt into the top-left quarter of the bound one (cleared to 1.0), then a draw at sz 0.5:
+/// the quarter keeps Z 0, the rest of the triangle takes 0.5.
+#[test]
+fn depth_blt_reaches_the_gpu() {
+    in_own_process(
+        concat!(module_path!(), "::depth_blt_reaches_the_gpu"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let z = z_surface(ctx, dd, 16, 0xffff, 0);
+            let z2 = z_surface(ctx, dd, 16, 0xffff, 0);
+            let (dev, _vp) = device_on(ctx, dd, z);
+            const FX: u32 = MISC;
+            fill(ctx, FX, 100, 0);
+            w32(ctx, FX, 100);
+            w32(ctx, FX + 80, 0); // dwFillDepth
+            // DDBLT_DEPTHFILL | DDBLT_WAIT
+            let hr = IDirectDrawSurface::Blt(ctx, z2, 0, 0, 0, 0x0200_0000 | 0x0100_0000, FX);
+            assert_eq!(hr as u32, 0);
+            for (i, v) in [0u32, 0, 32, 32].iter().enumerate() {
+                w32(ctx, RECT + 4 * i as u32, *v);
+            }
+            let hr = IDirectDrawSurface::Blt(ctx, z, RECT, z2, 0, 0x0100_0000, 0);
+            assert_eq!(hr as u32, 0);
+            draw(ctx, dev);
+            assert_eq!(z_px(ctx, z, 5, 5, 2, None), 0, "inside the blitted quarter");
+            let got = z_px(ctx, z, 40, 5, 2, None) as i64;
+            assert!((got - 0x7fff).abs() <= 0x2e, "outside it: {got:#x}");
+            IDirect3DDevice2::Release(ctx, dev);
+        },
+    );
+}

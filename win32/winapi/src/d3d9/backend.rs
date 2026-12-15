@@ -3274,6 +3274,88 @@ pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32
     )
 }
 
+// provenance: clean (GLES 3 / WebGL2 take depth texel data through glTexSubImage2D in the
+// texture's own format: DEPTH_COMPONENT16 as UNSIGNED_SHORT, DEPTH24_STENCIL8 as
+// UNSIGNED_INT_24_8, DEPTH_COMPONENT32F as FLOAT)
+/// Write depth surface `surface` (a GL depth texture) from 24-bit values (0 for Direct3D's
+/// depth 0.0 to 0xffffff for 1.0) and 8-bit stencil values, row by row as read_depth reads
+/// them: the inverse of read_depth, for a Z-buffer the CPU wrote (Lock, Blt, DDBLT_DEPTHFILL).
+/// False when the surface has no GL texture, isn't a plain 2D one, or `depth` is short.
+pub fn write_depth(
+    ctx: &Context,
+    st: &mut State,
+    surface: u32,
+    depth: &[u32],
+    stencil: &[u8],
+) -> bool {
+    let Some((owner, target, level)) = surface_place(st, surface) else {
+        return false;
+    };
+    if target != TEXTURE_2D {
+        return false;
+    }
+    let Some((w, h)) = st.objects.get(&surface).map(|o| (o.width, o.height)) else {
+        return false;
+    };
+    let Some(n) = (w as usize).checked_mul(h as usize) else {
+        return false;
+    };
+    let Some(depth) = depth.get(..n) else {
+        return false;
+    };
+    with(ctx, |b| {
+        let t = b.texture(ctx, st, owner)?;
+        let (tex, gl_fmt) = (t.tex, t.gl);
+        if !gl_fmt.depth {
+            return None;
+        }
+        if b.depth_fit.keys().any(|k| k.0 == owner) {
+            crate::faked::faked!(
+                "d3d9",
+                "WebGL: a depth upload goes to the Z-buffer's own texture, not the smaller stand-in a smaller render target draws with (see framebuffer)"
+            );
+        }
+        let st_at = |i: usize| u32::from(stencil.get(i).copied().unwrap_or(0));
+        let bytes: Vec<u8> = match gl_fmt.ty {
+            format::GL_UNSIGNED_SHORT => depth
+                .iter()
+                .flat_map(|&v| ((v & 0xff_ffff) >> 8).to_le_bytes().into_iter().take(2))
+                .collect(),
+            format::GL_UNSIGNED_INT_24_8 => depth
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &v)| ((v & 0xff_ffff) << 8 | st_at(i)).to_le_bytes())
+                .collect(),
+            format::GL_FLOAT => depth
+                .iter()
+                .flat_map(|&v| ((v & 0xff_ffff) as f32 / 16_777_215.0).to_le_bytes())
+                .collect(),
+            _ => return None,
+        };
+        let gl = b.gl();
+        unsafe {
+            gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
+            gl.bind_texture(TEXTURE_2D, Some(tex));
+            gl.pixel_store_i32(UNPACK_ALIGNMENT, 1);
+            gl.tex_sub_image_2d(
+                TEXTURE_2D,
+                level as i32,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                gl_fmt.format,
+                gl_fmt.ty,
+                glow::PixelUnpackData::Slice(Some(&bytes)),
+            );
+        }
+        b.cache = GlState::default();
+        Some(())
+    })
+    .flatten()
+    .is_some()
+}
+
 /// Read a GL-backed surface back into its guest memory (LockRect of a render target,
 /// GetRenderTargetData), converting to its Direct3D layout (8-bit BGRA formats only).
 pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
