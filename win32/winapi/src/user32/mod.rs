@@ -31,6 +31,8 @@ mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
 #[cfg(test)]
+mod tests_registry_mode;
+#[cfg(test)]
 mod window_tree_tests;
 pub use mfc::*;
 #[cfg(test)]

@@ -465,6 +465,9 @@ fn create(
         legacy_clipspace: IDENTITY,
         ..Default::default()
     };
+    // Wine: dlls/ddraw/main.c DDRAW_Create: WINED3D_LEGACY_FFP_LIGHTING unless the DirectDraw
+    // object was made as IDirectDraw7 (DirectDrawCreateEx).
+    crate::d3d9::lock().legacy_lighting = !crate::ddraw::ddraw::current_created_as_v7();
     {
         let mut st = lock();
         st.devices.insert(id, d);

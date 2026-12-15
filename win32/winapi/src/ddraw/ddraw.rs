@@ -84,6 +84,9 @@ impl PerIface<6> {
 
 #[derive(Default)]
 pub struct DirectDraw {
+    /// Made by DirectDrawCreateEx as IDirectDraw7 (Wine: DDRAW_Create without
+    /// WINED3D_LEGACY_FFP_LIGHTING): its Direct3D devices light as d3d9's.
+    pub created_as_v7: bool,
     /// Each interface's COM pointer, 0 until it is first handed out (QueryInterface makes it).
     pub ifaces: PerIface<4>,
     /// Each interface's reference count. Wine: ddraw1_AddRef .. ddraw7_AddRef count per
@@ -2057,6 +2060,7 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
             2 => CreateMode::EmulationOnly,
             _ => CreateMode::Default,
         },
+        created_as_v7: iface == DdIface::V7,
         ..Default::default()
     };
     dd.ifaces.set(iface, addr);
@@ -2065,6 +2069,15 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
 
     ctx.memory.write(lplpDD, addr);
     DD::OK
+}
+
+/// Whether the current DirectDraw object was made as IDirectDraw7 (DirectDrawCreateEx).
+pub fn current_created_as_v7() -> bool {
+    state()
+        .ddraw
+        .borrow()
+        .as_ref()
+        .is_some_and(|d| d.created_as_v7)
 }
 
 /// A new COM object for one interface of the DirectDraw object, or None (logged as faked)
@@ -2290,8 +2303,12 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
         return hr as u32;
     }
     let v7 = ctx.memory.read::<u32>(ppv);
+    // Wine: dlls/ddraw/main.c CF_CreateDirectDraw passes riid to DDRAW_Create, so only an
+    // IDirectDraw7 request makes an object without legacy lighting.
+    let as_v7 = crate::Ptr::<GUID>::new(riid).read(&ctx.memory) == Some(IID_IDIRECTDRAW7);
     if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
         dd.initialized = false;
+        dd.created_as_v7 = as_v7;
     }
     let hr = ddraw_query_interface(ctx, v7, riid, ppv);
     ddraw_release(v7);

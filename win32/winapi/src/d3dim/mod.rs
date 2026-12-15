@@ -59,6 +59,8 @@ mod material;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_material_handles;
+#[cfg(test)]
 mod tests_vertex_buffer;
 mod texture;
 mod vertex;
@@ -329,7 +331,12 @@ pub struct Viewport {
 pub struct Material {
     pub refs: u32,
     pub mat: [u32; 20],
+    /// The first handle given out (GetBackground answers it).
     pub handle: u32,
+    /// Every handle given out, one per device (device id, or the pointer GetHandle got when it
+    /// names no d3dim device): Windows answers each device its own handle (ddraw1.c:16650,
+    /// ddraw2.c:16883, todo_wine there: Wine keeps one handle per material).
+    pub device_handles: Vec<(u32, u32)>,
     /// Its IDirect3DMaterial, 2 and 3 interface pointers.
     pub ifaces: [u32; 3],
 }

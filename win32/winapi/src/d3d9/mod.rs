@@ -328,6 +328,9 @@ pub struct State {
     pub current_palette: u32,
     /// The last of SetFVF / SetVertexDeclaration was the declaration.
     pub use_decl: bool,
+    /// The device is DirectDraw's (DirectX 6 and before; crate::d3d6): legacy lighting
+    /// (ffp::VsKey::legacy_lighting).
+    pub legacy_lighting: bool,
     /// The automatic depth stencil surface (0 for none).
     pub auto_depth: u32,
     /// Additional swap chains presented since the device last did.
@@ -3453,6 +3456,7 @@ pub mod IDirect3D9 {
         );
         let mut state = lock();
         state.device = device;
+        state.legacy_lighting = false; // a d3d8/d3d9 device (d3d6 and d3dim set their own)
         state.present_params = pp;
         state.creation = [Adapter, DeviceType, hFocusWindow, BehaviorFlags];
         state.backbuffer = backbuffer;
@@ -8933,6 +8937,8 @@ mod edge_tests_scene;
 mod edge_tests_validate_filter;
 #[cfg(test)]
 mod ffp_fog_z_tests;
+#[cfg(test)]
+mod ffp_legacy_lighting_tests;
 #[cfg(test)]
 mod stateblock_tests;
 
