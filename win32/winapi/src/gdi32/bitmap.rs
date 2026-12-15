@@ -440,11 +440,18 @@ pub fn SetDIBitsToDevice(
         None
     };
     if header.compression == BI_RLE4 || header.compression == BI_RLE8 {
-        crate::faked::faked!(
-            "gdi32",
-            "SetDIBitsToDevice of an RLE image: nothing drawn (its height returned)"
+        let src = (xSrc as i32, ySrc as i32, w as i32, h as i32);
+        let at = (lpvBits.addr, lpbmi.addr);
+        return put_rle(
+            ctx,
+            hdc,
+            &header,
+            at,
+            src,
+            dst_pt,
+            pal_table,
+            (&bmp_dst, mode),
         );
-        return header.height.unsigned_abs();
     }
     let top_down = header.height < 0;
     let height = header.height.unsigned_abs();
@@ -547,6 +554,252 @@ pub fn SetDIBitsToDevice(
     let clip = super::draw_clip::DrawClip::of(hdc);
     draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into);
     lines
+}
+
+// provenance: wine-port dlls/win32u/dib.c nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
+/// SetDIBitsToDevice of an RLE8 or RLE4 image (Wine: nulldrv_SetDIBitsToDevice's RLE branch):
+/// StartScan and cLines don't matter (past the cLines == 0 check), the image decodes to
+/// x_src + cx by y_src + cy whatever biWidth and biHeight say (decode_rle), the source
+/// rectangle is (x_src, 0, cx, cy), and only the pixels the runs drew are put: the runs are a
+/// clip on top of the DC's (Wine: dibdrv_PutImage's clip). The answer is the image's biHeight;
+/// 0 when that size isn't positive, the decoded image can't be held, or the source rectangle
+/// misses it.
+#[allow(clippy::too_many_arguments)]
+fn put_rle(
+    ctx: &mut Context,
+    hdc: HDC,
+    header: &super::extra::DibHeader,
+    (bits, info): (u32, u32),
+    (sx, sy, sw, sh): (i32, i32, i32, i32),
+    dst_pt: crate::POINT,
+    pal_table: Option<Box<[gdi32::COLORREF]>>,
+    (bmp_dst, mode): (&Bitmap, i32),
+) -> u32 {
+    let lines = header.height.unsigned_abs();
+    let (iw, ih) = (sx.wrapping_add(sw), sy.wrapping_add(sh));
+    if iw <= 0 || ih <= 0 {
+        return 0;
+    }
+    let (iw, ih) = (iw.unsigned_abs(), ih.unsigned_abs());
+    // Wine callocs the decoded image (NULL: 0); one byte per pixel here.
+    let Some(len) = iw.checked_mul(ih).filter(|&n| n <= 0x400_0000) else {
+        return 0;
+    };
+    // src.visrect: (x_src, 0, cx, cy) cut to the decoded image.
+    let (left, top) = (sx.max(0), 0);
+    let right = sx.wrapping_add(sw).min(iw as i32);
+    let bottom = sh.min(ih as i32);
+    if left >= right || top >= bottom {
+        return 0;
+    }
+    let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
+        DstFormat::Rgb32
+    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
+        DstFormat::Mono1
+    } else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image into other than a 32-bit or a 1-bit DIB bitmap: nothing drawn (its height returned)"
+        );
+        return lines;
+    };
+    if bmp_dst.pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image into a bitmap without pixels: nothing drawn"
+        );
+        return lines;
+    }
+    // The colour table, read as an uncompressed 8- or 4-bit image's.
+    let table = 4usize << header.bit_count;
+    let head_len = usize::try_from(header.header_size)
+        .unwrap_or(usize::MAX)
+        .saturating_add(table);
+    let mut head = usize::try_from(info)
+        .ok()
+        .and_then(|at| ctx.memory.bytes.get(at..))
+        .map(|b| b.get(..head_len).unwrap_or(b).to_vec())
+        .unwrap_or_default();
+    if let Some(c) = head.get_mut(16..20) {
+        c.fill(0); // BI_RGB
+    }
+    let Some((mut bmp_src, _)) = Bitmap::parse(&head) else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image whose BITMAPINFO Bitmap::parse doesn't read: nothing drawn"
+        );
+        return lines;
+    };
+    let mut image = vec![0u8; len as usize];
+    let mem = &ctx.memory;
+    let at =
+        |i: u32| crate::guest::bytes(mem, bits.wrapping_add(i), 1).and_then(|b| b.first().copied());
+    let runs = decode_rle(
+        at,
+        header.size_image,
+        u32::from(header.bit_count),
+        iw,
+        ih,
+        &mut image,
+    );
+    // The decoded indices as a top-down 8-bit image in guest scratch (draw_plan reads there).
+    let stride = iw.div_ceil(4) * 4;
+    let Some(scratch_len) = stride.checked_mul(ih) else {
+        return 0;
+    };
+    let Some(p) = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, scratch_len.max(1))
+    else {
+        return 0;
+    };
+    for (y, row) in image.chunks_exact(iw as usize).enumerate() {
+        let at = p.wrapping_add((y as u32).wrapping_mul(stride));
+        crate::guest::write_bytes(&mut ctx.memory, at, row);
+    }
+    bmp_src.width = iw;
+    bmp_src.height = ih;
+    bmp_src.is_bottom_up = false;
+    bmp_src.bit_count = 8;
+    bmp_src.pixels = p;
+    if let Some(t) = pal_table {
+        bmp_src.palette = t;
+    }
+    let (ox, oy) = (dst_pt.x.wrapping_sub(sx), dst_pt.y);
+    let dst = (
+        left.wrapping_add(ox),
+        top.wrapping_add(oy),
+        right.wrapping_sub(left),
+        bottom.wrapping_sub(top),
+    );
+    let src = (
+        left,
+        top,
+        right.wrapping_sub(left),
+        bottom.wrapping_sub(top),
+    );
+    if let Some(plan) = super::stretch_wine::plan_put(
+        dst,
+        src,
+        (bmp_dst.width, bmp_dst.height),
+        (bmp_src.width, bmp_src.height),
+        mode,
+    ) {
+        let runs = crate::region::Region::from_rects(&runs).offset(ox, oy);
+        let clip = super::draw_clip::DrawClip::of(hdc).and(runs);
+        draw_plan(ctx, &plan, &bmp_src, bmp_dst, &clip, into);
+    }
+    kernel32::lock().process_heap.free(&mut ctx.memory, p);
+    lines
+}
+
+// provenance: wine-port dlls/win32u/dib.c build_rle_bitmap, nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
+/// An RLE8 or RLE4 image decoded as Wine's build_rle_bitmap decodes it into a `width` x
+/// `height` image: one palette index per pixel, top-down rows (the image is bottom-up: its
+/// first line is the last row). Also the rows' runs that were drawn (left, top, right, bottom,
+/// image coordinates): the pixels the stream skips (a delta, an early end of line) stay out of
+/// that clip. `at(i)` is the stream's byte i (None: unreadable, the stream ends there).
+/// Wine's absolute-mode skip is a BYTE, so a 255-pixel absolute run wraps it to 0; here it is
+/// the run's bytes rounded up to a word, as MS documents the format (Bitmap Compression).
+pub(crate) fn decode_rle(
+    at: impl Fn(u32) -> Option<u8>,
+    size: u32,
+    bpp: u32,
+    width: u32,
+    height: u32,
+    out: &mut [u8],
+) -> Vec<crate::RECT> {
+    let mut runs = Vec::new();
+    let (mut x, mut left, mut right) = (0u32, 0u32, 0u32);
+    let Some(mut y) = height.checked_sub(1) else {
+        return runs;
+    };
+    let put = |x: u32, y: u32, v: u8, out: &mut [u8]| {
+        let i = u64::from(y) * u64::from(width) + u64::from(x);
+        if let Some(p) = usize::try_from(i).ok().and_then(|i| out.get_mut(i)) {
+            *p = v;
+        }
+    };
+    let mut i = 0u32;
+    while i < size.saturating_sub(1) {
+        let (Some(num), Some(data)) = (at(i), at(i.wrapping_add(1))) else {
+            break;
+        };
+        i = i.wrapping_add(2);
+        if num != 0 {
+            let n = u32::from(num).min(width.saturating_sub(x));
+            for k in 0..n {
+                let v = if bpp == 8 {
+                    data
+                } else if k % 2 == 0 {
+                    data >> 4
+                } else {
+                    data & 0x0f
+                };
+                put(x.wrapping_add(k), y, v, out);
+            }
+            x = x.wrapping_add(n);
+            right = x;
+            continue;
+        }
+        if data < 3 {
+            if left != right {
+                runs.push(crate::RECT {
+                    left: left as i32,
+                    top: y as i32,
+                    right: right as i32,
+                    bottom: y as i32 + 1,
+                });
+            }
+            match data {
+                0 => {
+                    (x, left, right) = (0, 0, 0);
+                    let Some(up) = y.checked_sub(1) else { break };
+                    y = up;
+                }
+                1 => break,
+                _ => {
+                    if i >= size.saturating_sub(1) {
+                        break;
+                    }
+                    let (Some(dx), Some(dy)) = (at(i), at(i.wrapping_add(1))) else {
+                        break;
+                    };
+                    x = x.saturating_add(u32::from(dx)).min(width);
+                    (left, right) = (x, x);
+                    let Some(up) = y.checked_sub(u32::from(dy)) else {
+                        break;
+                    };
+                    y = up;
+                    i = i.wrapping_add(2);
+                }
+            }
+            continue;
+        }
+        // Absolute mode: `data` pixels follow, padded to a word.
+        let bytes = (u32::from(data) * bpp).div_ceil(8);
+        if bytes > size.wrapping_sub(i) {
+            break;
+        }
+        let n = u32::from(data).min(width.saturating_sub(x));
+        for k in 0..n {
+            let Some(b) = at(i.wrapping_add(if bpp == 8 { k } else { k / 2 })) else {
+                break;
+            };
+            let v = if bpp == 8 {
+                b
+            } else if k % 2 == 0 {
+                b >> 4
+            } else {
+                b & 0x0f
+            };
+            put(x.wrapping_add(k), y, v, out);
+        }
+        x = x.wrapping_add(n);
+        right = x;
+        i = i.wrapping_add(bytes.wrapping_add(1) & !1);
+    }
+    runs
 }
 
 // provenance: wine-port dlls/win32u/dib.c set_di_bits (LGPL-2.1-or-later)

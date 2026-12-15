@@ -382,3 +382,210 @@ fn set_dibits_to_device_mono_dib_sections() {
         },
     );
 }
+
+/// test_SetDIBitsToDevice_RLE8's image: 2, 2, 2, 2, f0, f0, f0, <eol>; 4, 5, 6 (absolute,
+/// padded); dx=1 dy=2; five 80s; <eod>.
+const RLE8: [u8; 20] = [
+    0x04, 0x02, 0x03, 0xf0, 0x00, 0x00, 0x00, 0x03, 0x04, 0x05, 0x06, 0x00, 0x00, 0x02, 0x01, 0x02,
+    0x05, 0x80, 0x00, 0x01,
+];
+const A: u32 = FILL;
+const RLE_BOTTOM_UP: [u32; 64] = [
+    0x00020202, 0x00020202, 0x00020202, 0x00020202, 0x00f0f0f0, 0x00f0f0f0, 0x00f0f0f0, A,
+    0x00040404, 0x00050505, 0x00060606, A, A, A, A, A, //
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, 0x00808080, 0x00808080, 0x00808080, 0x00808080, //
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, A, A, A, A,
+];
+const RLE_TOP_DOWN: [u32; 64] = [
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, A, A, A, A, //
+    A, A, A, A, 0x00808080, 0x00808080, 0x00808080, 0x00808080, //
+    A, A, A, A, A, A, A, A, //
+    0x00040404, 0x00050505, 0x00060606, A, A, A, A, A, //
+    0x00020202, 0x00020202, 0x00020202, 0x00020202, 0x00f0f0f0, 0x00f0f0f0, 0x00f0f0f0, A,
+];
+
+/// An 8-bit BI_RLE8 BITMAPINFO at INFO, w x h, biSizeImage sizeof(RLE8), a grey ramp table.
+fn rle8_header(ctx: &mut Context, w: i32, h: i32) {
+    const BI_RLE8: u32 = 1;
+    ctx.memory.write::<[u32; 3]>(INFO, [40, w as u32, h as u32]);
+    ctx.memory.write::<[u16; 2]>(INFO + 12, [1, 8]);
+    ctx.memory
+        .write::<[u32; 6]>(INFO + 16, [BI_RLE8, RLE8.len() as u32, 0, 0, 0, 0]);
+    for i in 0..256u32 {
+        ctx.memory.write::<u32>(INFO + 40 + i * 4, i * 0x01_0101);
+    }
+}
+
+/// The 8x8 DIB's pixels against `expect` (None: not checked), then refilled with 0xaa.
+fn check_some(ctx: &mut Context, bits: u32, what: &str, expect: impl Fn(u32) -> Option<u32>) {
+    for i in 0..64u32 {
+        if let Some(e) = expect(i) {
+            let got = ctx.memory.read::<u32>(bits + i * 4);
+            assert_eq!(got, e, "{what}: pixel {i}");
+        }
+    }
+    for i in 0..64u32 {
+        ctx.memory.write::<u32>(bits + i * 4, FILL);
+    }
+}
+
+/// A new 8x8 32-bit DIB section (`h` 8: bottom-up, -8: top-down), filled with 0xaa, selected
+/// into `hdc` (the previous one deleted): its bits.
+fn select_dib(ctx: &mut Context, hdc: HDC, h: i32) -> u32 {
+    header(ctx, 8, h, 32, 0);
+    let dib = gdi32::CreateDIBSection(
+        ctx,
+        HDC::null(),
+        Ptr::new(INFO),
+        0,
+        Ptr::new(BITS_OUT),
+        0,
+        0,
+    );
+    assert!(!dib.is_null());
+    let bits = ctx.memory.read::<u32>(BITS_OUT);
+    for i in 0..64u32 {
+        ctx.memory.write::<u32>(bits + i * 4, FILL);
+    }
+    let old = gdi32::SelectObject(ctx, hdc, dib);
+    gdi32::DeleteObject(ctx, old);
+    bits
+}
+
+/// test_SetDIBitsToDevice_RLE8 (bitmap.c 5488-5701): the image decodes to x_src + cx by
+/// y_src + cy whatever biWidth/biHeight say, StartScan and cLines are ignored unless cLines is
+/// 0, pixels the runs skip stay, the answer is biHeight; a top-down RLE image is
+/// ERROR_INVALID_PARAMETER.
+#[test]
+fn set_dibits_to_device_rle8() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::set_dibits_to_device_rle8"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let bits = select_dib(ctx, hdc, 8);
+            assert!(crate::guest::write_bytes(&mut ctx.memory, DATA, &RLE8));
+            rle8_header(ctx, 8, 8);
+            let bu = |i: u32| RLE_BOTTOM_UP[i as usize];
+            let td = |i: u32| RLE_TOP_DOWN[i as usize];
+            let full = (0, 0, 8, 8);
+
+            for (start, lines) in [(0, 8), (1, 8), (1, 1)] {
+                let r = sdtd(ctx, hdc, full, (0, 0), (start, lines), 0);
+                assert_eq!(r, 8, "{start},{lines}");
+                check_some(ctx, bits, "5543", |i| Some(bu(i)));
+            }
+            assert_eq!(sdtd(ctx, hdc, full, (0, 0), (1, 0), 0), 0);
+            check_some(ctx, bits, "5559", |_| Some(FILL));
+
+            ctx.memory.write::<i32>(INFO + 4, 2);
+            assert_eq!(sdtd(ctx, hdc, full, (0, 0), (0, 8), 0), 8);
+            check_some(ctx, bits, "5569", |i| (i % 8 < 2).then(|| bu(i)));
+
+            ctx.memory.write::<i32>(INFO + 4, 8);
+            set_height(ctx, 2);
+            assert_eq!(sdtd(ctx, hdc, full, (0, 0), (0, 8), 0), 2);
+            check_some(ctx, bits, "5577", |i| (i < 16).then(|| bu(i)));
+
+            set_height(ctx, 9);
+            for lines in [8, 9] {
+                assert_eq!(sdtd(ctx, hdc, full, (0, 0), (0, lines), 0), 9);
+                check_some(ctx, bits, "5583", |i| Some(bu(i)));
+            }
+            set_height(ctx, 8);
+            assert_eq!(sdtd(ctx, hdc, full, (0, 0), (1, 9), 0), 8);
+            check_some(ctx, bits, "5594", |i| Some(bu(i)));
+
+            assert_eq!(sdtd(ctx, hdc, (0, 3, 8, 8), (0, 0), (0, 8), 0), 8);
+            check_some(ctx, bits, "5599", |i| {
+                Some(if i < 40 { bu(i + 24) } else { FILL })
+            });
+
+            assert_eq!(sdtd(ctx, hdc, (0, 3, 4, 4), (0, 0), (0, 8), 0), 8);
+            check_some(ctx, bits, "5605", |i| {
+                Some(if !(8..40).contains(&i) || i & 4 != 0 {
+                    FILL
+                } else {
+                    bu(i - 8)
+                })
+            });
+            assert_eq!(sdtd(ctx, hdc, (3, 3, 8, 4), (0, 0), (0, 8), 0), 8);
+            check_some(ctx, bits, "5614", |i| {
+                Some(if !(8..40).contains(&i) || i & 7 < 3 {
+                    FILL
+                } else {
+                    bu(i - 11)
+                })
+            });
+            assert_eq!(sdtd(ctx, hdc, (2, 3, 8, 4), (2, 0), (0, 8), 0), 8);
+            check_some(ctx, bits, "5623", |i| {
+                Some(if !(8..40).contains(&i) || i & 7 < 2 {
+                    FILL
+                } else {
+                    bu(i - 8)
+                })
+            });
+
+            ctx.memory.write::<i32>(INFO + 4, 37);
+            set_height(ctx, 37);
+            assert_eq!(sdtd(ctx, hdc, (-2, 1, 10, 5), (2, -1), (12, 24), 0), 37);
+            check_some(ctx, bits, "5634", |i| {
+                Some(if i < 24 || (i != 52 && i & 4 != 0) {
+                    FILL
+                } else if i == 52 {
+                    0x0080_8080
+                } else {
+                    bu(i - 20)
+                })
+            });
+
+            // Top-down compressed DIBs are invalid.
+            ctx.memory.write::<i32>(INFO + 4, 8);
+            set_height(ctx, -8);
+            crate::kernel32::set_last_error(0xdead_beef);
+            assert_eq!(sdtd(ctx, hdc, full, (0, 0), (0, 8), 0), 0);
+            assert_eq!(crate::kernel32::last_error(), 87);
+
+            // A top-down destination.
+            let bits = select_dib(ctx, hdc, -8);
+            rle8_header(ctx, 8, 8);
+            for lines in [8, 9] {
+                assert_eq!(sdtd(ctx, hdc, full, (0, 0), (0, lines), 0), 8);
+                check_some(ctx, bits, "5666", |i| Some(td(i)));
+            }
+            set_height(ctx, 4);
+            assert_eq!(sdtd(ctx, hdc, full, (0, 0), (0, 8), 0), 4);
+            check_some(ctx, bits, "5677", |i| Some(td(i)));
+            set_height(ctx, 9);
+            for lines in [8, 9] {
+                assert_eq!(sdtd(ctx, hdc, full, (0, 0), (0, lines), 0), 9);
+                check_some(ctx, bits, "5682", |i| Some(td(i)));
+            }
+            assert_eq!(sdtd(ctx, hdc, (2, 3, 8, 6), (2, 2), (0, 8), 0), 9);
+            check_some(ctx, bits, "5692", |i| {
+                Some(if i < 24 { FILL } else { td(i - 24) })
+            });
+
+            ctx.memory.write::<i32>(INFO + 4, 37);
+            set_height(ctx, 37);
+            assert_eq!(sdtd(ctx, hdc, (-2, 1, 10, 5), (2, -1), (12, 24), 0), 37);
+            check_some(ctx, bits, "5698", |i| {
+                Some(if i >= 40 || (i != 12 && i & 4 != 0) {
+                    FILL
+                } else if i == 12 {
+                    0x0080_8080
+                } else {
+                    td(i + 28)
+                })
+            });
+        },
+    );
+}
