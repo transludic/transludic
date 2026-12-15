@@ -1103,7 +1103,14 @@ pub fn create_window_ex(
     ctx.cpu.regs.esp = saved_esp;
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
-        // (WM_CREATE may have activated it: Wine destroys it, so another is activated.)
+        // Wine destroys it (NtUserDestroyWindow): the windows it owns first (one WM_CREATE made,
+        // say), so none of them is activated with its owner gone (issue 1801); then, as
+        // WM_CREATE may have activated it, another is activated.
+        for owned in windows_with(hwnd, |w| if w.parent == 0 { w.owner } else { 0 }) {
+            if owned != hwnd && cbt_destroy_allowed(ctx, owned) {
+                destroy_window_tree(ctx, owned, 1);
+            }
+        }
         super::activate::leaving(ctx, hwnd);
         {
             let mut ws = state().windows.borrow_mut();
@@ -1333,6 +1340,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     drop(ws);
     super::activate::forget(hwnd);
     super::paint::forget(hwnd);
+    super::dce::forget_window(hwnd);
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);

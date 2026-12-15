@@ -162,6 +162,9 @@ pub(crate) fn run(
     wide: bool,
 ) -> i32 {
     let owner = modal_owner(owner);
+    if super::dialog_canvas::wanted() {
+        super::dialog_canvas::ensure_canvas();
+    }
     let disabled = owner != 0 && super::wnd::is_window(owner) && {
         let o = HWND::from_raw(owner);
         super::IsWindowEnabled(ctx, o) && {
@@ -223,6 +226,7 @@ fn modal_loop(
     // (WM_ENTERIDLE once each time the queue goes empty: Wine sends it, then waits in
     // GetMessage; here the wait is a poll.)
     let mut idle_sent = false;
+    let canvas = super::dialog_canvas::wanted();
     let result = loop {
         if !super::wnd::is_window(dlg) {
             break 0;
@@ -240,6 +244,10 @@ fn modal_loop(
             shown = true;
             if !super::IsWindowVisible(ctx, h) {
                 super::ShowWindow(ctx, h, SW_SHOWNORMAL);
+            }
+            // (Under THE SWITCH's real mode the dialog is drawn in the canvas: dialog_canvas.)
+            if canvas {
+                super::dialog_canvas::begin(ctx, dlg);
             }
             let target = rules.iter().find_map(|r| rule_target(ctx, r, name, dlg));
             match target {
@@ -271,6 +279,9 @@ fn modal_loop(
             super::PeekMessageA(ctx, msg(), HWND::null(), 0, 0, PM_REMOVE)
         };
         if !got {
+            if canvas {
+                super::dialog_canvas::paint_if_dirty(ctx);
+            }
             if !idle_sent {
                 idle_sent = true;
                 let style = super::wnd::with_window(h, |w| w.style).unwrap_or(0);
@@ -283,9 +294,23 @@ fn modal_loop(
             continue;
         }
         idle_sent = false;
-        let Some(m) = msg().read(&ctx.memory) else {
+        let Some(mut m) = msg().read(&ctx.memory) else {
             break -1;
         };
+        if canvas {
+            // (The host's input re-addressed to the dialog drawn in the canvas.)
+            match super::dialog_canvas::route(ctx, dlg, &m) {
+                super::dialog_canvas::Route::Keep => {}
+                super::dialog_canvas::Route::Drop => continue,
+                super::dialog_canvas::Route::Retarget(to) => {
+                    let _ = msg().write(&mut ctx.memory, to);
+                    m = to;
+                }
+            }
+            // (Whatever the message does may change what the dialog shows, or the program
+            // may present its own pixels over it.)
+            super::dialog_canvas::dirty();
+        }
         if m.message == WM_QUIT {
             // (Wine: the quit message is posted again for the program's own loop; the result
             // is the dialog's as it stands, its default id when EndDialog wasn't called.)
@@ -307,5 +332,8 @@ fn modal_loop(
     crate::kernel32::lock()
         .process_heap
         .free(&mut ctx.memory, msg_at);
+    if canvas {
+        super::dialog_canvas::end(ctx, dlg);
+    }
     result
 }
