@@ -37,6 +37,10 @@ const STATE_DISPATCHER_FRAME: u32 = 8;
 const STATE_POINTERS: u32 = 16;
 const STATE_VEH: u32 = 24;
 const STATE_ON_CONTINUE: u32 = 28;
+/// How far below the stack a raise puts its record, context and state (64 bytes of slack).
+const RAISE_BELOW: u32 = 0x40 + RECORD_SIZE + CONTEXT_SIZE + STATE_SIZE;
+/// The dispatch state's dispatcher context (its second DWORD), from the record.
+const STATE_DISPATCHER_CONTEXT: u32 = RECORD_SIZE + CONTEXT_SIZE + 4;
 /// A vectored handler's verdict: EXCEPTION_CONTINUE_EXECUTION (-1); anything else searches on.
 const EXCEPTION_CONTINUE_EXECUTION: u32 = 0xffff_ffff;
 
@@ -179,21 +183,21 @@ pub(crate) fn raise_entering(
     cs: u32,
 ) -> u32 {
     let below = ctx.cpu.regs.esp.min(esp_after);
-    let base = (below - 0x40 - RECORD_SIZE - CONTEXT_SIZE - STATE_SIZE) & !0xf;
+    let base = below.wrapping_sub(RAISE_BELOW) & !0xf;
+    let at = |off: u32| base.wrapping_add(off);
     ctx.memory.write::<u32>(base, code);
     ctx.memory
-        .write::<u32>(base + 4, flags & EXCEPTION_NONCONTINUABLE);
-    ctx.memory.write::<u32>(base + 8, 0);
-    ctx.memory.write::<u32>(base + 12, ret);
+        .write::<u32>(at(4), flags & EXCEPTION_NONCONTINUABLE);
+    ctx.memory.write::<u32>(at(8), 0);
+    ctx.memory.write::<u32>(at(12), ret);
     let n = args.len().min(15);
-    ctx.memory.write::<u32>(base + 16, n as u32);
-    for i in 0..15 {
+    ctx.memory.write::<u32>(at(16), n as u32);
+    for (i, off) in (20u32..).step_by(4).take(15).enumerate() {
         ctx.memory
-            .write::<u32>(base + 20 + 4 * i as u32, args.get(i).copied().unwrap_or(0));
+            .write::<u32>(at(off), args.get(i).copied().unwrap_or(0));
     }
-    write_context(ctx, base + RECORD_SIZE, ret, esp_after);
-    ctx.memory
-        .write::<u32>(base + RECORD_SIZE + CONTEXT_SIZE + 4, 0);
+    write_context(ctx, at(RECORD_SIZE), ret, esp_after);
+    ctx.memory.write::<u32>(at(STATE_DISPATCHER_CONTEXT), 0);
     log::info!("RaiseException: {}", describe(ctx, base));
     if crate::bot::on() {
         crate::bot::event(format!(
