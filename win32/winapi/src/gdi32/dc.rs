@@ -31,6 +31,7 @@ impl State {
         let mut hwnd = 0;
         if let Some(dc) = self.dcs.remove(hdc) {
             super::forget_dc_palette(hdc);
+            super::metafile::forget_meta_dc(hdc);
             super::forget_dc_levels(hdc);
             hwnd = dc.hwnd;
             if !dc.own_bitmap.is_null() {
@@ -111,6 +112,8 @@ pub struct DC {
     /// them. Wine: dlls/win32u/dc.c alloc_dc_ptr (reset_bounds, disabled).
     pub(crate) bounds: crate::RECT,
     pub(crate) bounds_enabled: bool,
+    /// A metafile DC's recorder (CreateMetaFile, CreateEnhMetaFile: metafile.rs); None for others.
+    pub(crate) meta: Option<Box<super::metafile::Recorder>>,
 }
 
 impl DC {
@@ -140,6 +143,7 @@ impl DC {
             brush: HGDIOBJ::null(),
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
+            meta: None,
         }
     }
 
