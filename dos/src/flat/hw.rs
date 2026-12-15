@@ -700,10 +700,17 @@ fn cmos(index: u8) -> u8 {
         0x14 => 0x2f,
         0x15 => 0x80, // 640 KB base memory
         0x16 => 0x02,
-        0x17 | 0x30 => 0x00, // extended memory (KB), low
-        0x18 | 0x31 => 0xfc, // 63 MB
+        // Extended memory in KB, (machine MB - 1) x 1024, at most FFFFh: the machine the DPMI
+        // heap is sized for (super::pool_end; 16 MB unless THESEUS_DOS_RAM_MB: issue 1860).
+        0x17 | 0x30 => extended_kb(super::machine_ram_mb()) as u8,
+        0x18 | 0x31 => (extended_kb(super::machine_ram_mb()) >> 8) as u8,
         _ => 0,
     }
+}
+
+/// CMOS 17h/18h (and 30h/31h): the extended memory above the first MB, in KB (16 bits).
+pub(crate) fn extended_kb(mb: u32) -> u16 {
+    mb.saturating_sub(1).saturating_mul(1024).min(0xffff) as u16
 }
 
 /// The VGA's input status register (3DAh): vertical retrace (bit 3) and display disabled
@@ -725,9 +732,21 @@ fn cmos(index: u8) -> u8 {
 /// tinted. So each read also moves the scan line's clock by the pulse's width: a poll can't step
 /// over the pulse, a wait takes at most 8 reads however coarse the clock, and a palette takes
 /// 1.5-4 ms, about what it took on the hardware.
+static RETRACE: Retrace = Retrace::new();
+
 fn vga_status() -> u8 {
-    static RETRACE: Retrace = Retrace::new();
     RETRACE.status(host::host().time_ns() as u64)
+}
+
+/// Host ns from `host_ns` until the retrace bit (3DAh bit 3) next changes (idle.rs).
+pub fn retrace_change_in(host_ns: u64) -> u64 {
+    RETRACE.change_in(host_ns)
+}
+
+/// The next poll_host reads the host's input at once (an idle wait ended early for it).
+pub fn poll_soon() {
+    let mut st = state();
+    st.hw.last_poll = st.hw.last_poll.wrapping_sub(4);
 }
 
 /// The 3DAh timing state (vga_status): the frame of the last read and whether it reported the
@@ -756,12 +775,26 @@ impl Retrace {
         }
     }
 
+    const FRAME_NS: u64 = 14_285_714;
+    const RETRACE_NS: u64 = 700_000;
+
+    /// Host ns from `host_ns` until the retrace begins or ends (the frame clock's next edge).
+    pub(crate) fn change_in(&self, host_ns: u64) -> u64 {
+        let now = host_ns.saturating_sub(self.phase.load(Ordering::Relaxed));
+        let t = now.checked_rem(Self::FRAME_NS).unwrap_or(0);
+        if t < Self::RETRACE_NS {
+            Self::RETRACE_NS.saturating_sub(t)
+        } else {
+            Self::FRAME_NS.saturating_sub(t)
+        }
+    }
+
     // provenance: clean IBM VGA Technical Reference (Input Status Register One, 3DAh)
     pub(crate) fn status(&self, host_ns: u64) -> u8 {
-        const FRAME_NS: u64 = 14_285_714;
+        const FRAME_NS: u64 = Retrace::FRAME_NS;
         const LINE_NS: u64 = 31_746;
         const PULSE_NS: u64 = 4_000;
-        const RETRACE_NS: u64 = 700_000;
+        const RETRACE_NS: u64 = Retrace::RETRACE_NS;
         const STALL_NS: u64 = 2_000_000;
         let gap = host_ns.saturating_sub(self.last_ns.swap(host_ns, Ordering::Relaxed));
         let now = host_ns.saturating_sub(self.phase.load(Ordering::Relaxed));
@@ -813,6 +846,7 @@ fn port_bytes(size: usize) -> u16 {
 /// port number wraps to 0000h (SPEC.md §3's choice).
 // provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 IN; SPEC.md §3
 pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
+    super::idle::io();
     let n = port_bytes(size);
     if n > 1 {
         let mut v = 0;
@@ -840,7 +874,12 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         }
         0x21 => st.hw.pic.mask[0],
         0xa1 => st.hw.pic.mask[1],
-        0x40..=0x43 => st.hw.pit.in_(port),
+        0x40..=0x42 => {
+            drop(st);
+            super::idle::poll(ctx, super::idle::Poll::Pit);
+            state().hw.pit.in_(port)
+        }
+        0x43 => st.hw.pit.in_(port),
         0x60 => st.hw.read_60(),
         // Port B: the gate and speaker bits, the refresh toggle and channel 2's output.
         0x61 => st.hw.read_61_at(host::host().time_ns()),
@@ -862,8 +901,11 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
             st.vga.attr_flip = false;
             drop(st);
             // Programs spin on the retrace: let time pass for them.
+            super::idle::poll(ctx, super::idle::Poll::Retrace);
             super::deliver_pending(ctx);
-            return vga_status() as u32;
+            let v = vga_status();
+            super::idle::retrace_read(v);
+            return v as u32;
         }
         0x3c0 => st.vga.attr_index,
         0x3c1 => st.vga.attr_in(),
@@ -900,6 +942,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
 /// FFFFh the port number wraps to 0000h (SPEC.md §3's choice).
 // provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 OUT; SPEC.md §3
 pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
+    super::idle::io();
     let n = port_bytes(size);
     if n > 1 {
         for i in 0..n {
@@ -914,6 +957,9 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     }
     let v = value as u8;
     crate::services::note_port(port, true);
+    if !state().in_irq {
+        super::idle::port_written(port, v);
+    }
     if stats::on() {
         match port {
             0x22c | 0x24c => stats::count(Stat::Dsp),
@@ -1106,6 +1152,83 @@ pub(super) fn key_event(
     }
 }
 
+/// A batch of the host's input (poll_host). True if it asked to quit.
+pub(crate) fn take_input(
+    st: &mut super::State,
+    memory: &mut Memory,
+    msgs: Vec<host::Message>,
+) -> bool {
+    // One host time for the whole batch: a flush before a button and the final one must not
+    // straddle a millisecond tick (dt = 1 ms would double the motion after the button).
+    let now = host::host().time();
+    // The batch's relative motion, as one report (issue 1868): the host's events come in
+    // batches (every 4 ms at most, more on the web, where the page queues them), and all of a
+    // batch's events would share one time, so the double-speed check (Mouse::motion_at) saw
+    // every event after a batch's first as instantaneous, and doubled it: the pointer's gain
+    // jumped between 1x and 2x with how events happened to batch. A mouse reports its motion
+    // at a steady rate, summed between reports; so does this, once per batch, flushed before
+    // a button or an absolute move in it (a button lands where the pointer was then); keys
+    // (the browser's auto-repeat among them) don't split it.
+    // The flag is only set natively (Quit).
+    #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+    let mut quit = false;
+    let mut moved: Option<(i32, i32)> = None;
+    for msg in msgs {
+        let up = matches!(msg, host::Message::KeyUp(_) | host::Message::MouseUp(_));
+        let flush = matches!(
+            msg,
+            host::Message::MouseDown(_) | host::Message::MouseUp(_) | host::Message::MouseTo { .. }
+        );
+        if flush {
+            if let Some((dx, dy)) = moved.take() {
+                st.mouse.motion_at(dx, dy, now);
+            }
+        }
+        let mut add = |dx: i32, dy: i32| {
+            let m = moved.get_or_insert((0, 0));
+            *m = (m.0.saturating_add(dx), m.1.saturating_add(dy));
+        };
+        match msg {
+            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
+                key_event(st, memory, k.scancode, k.extended, up)
+            }
+            host::Message::MouseMotion(dx, dy) => add(dx, dy),
+            host::Message::MouseMove(m) => {
+                if m.x != host::AT_CURSOR {
+                    let (x, y) = (m.x as i32, m.y as i32);
+                    if let Some((lx, ly)) = st.hw.last_abs {
+                        add(x.saturating_sub(lx), y.saturating_sub(ly));
+                    }
+                    st.hw.last_abs = Some((x, y));
+                }
+            }
+            // A touch or a pointer without lock, at a frame pixel: motion from the last
+            // position, except when homed (a finger landing), which must not turn the view.
+            // A fresh reference (the pointer entered, the page came back): no motion.
+            host::Message::MouseRebase { x, y } => st.hw.last_abs = Some((x, y)),
+            host::Message::MouseTo { x, y, home } => mouse_to(st, x, y, home),
+            host::Message::MouseDown(m) | host::Message::MouseUp(m) => {
+                let down = !up;
+                let index = if m.button.contains(host::MouseButton::Right) {
+                    1
+                } else if m.button.contains(host::MouseButton::Middle) {
+                    2
+                } else {
+                    0
+                };
+                st.mouse.button(index, down);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            host::Message::Quit => quit = true,
+            _ => {}
+        }
+    }
+    if let Some((dx, dy)) = moved {
+        st.mouse.motion_at(dx, dy, now);
+    }
+    quit
+}
+
 /// Take the host's input (and scripted input): keys become scancodes for IRQ1 and the BIOS
 /// buffer; the mouse moves the driver's state. Also presents the frame and feeds audio. At
 /// most every few milliseconds.
@@ -1124,44 +1247,11 @@ pub fn poll_host(ctx: &mut Context) {
         msgs.push(m);
     }
     let mut st = state();
-    for msg in msgs {
-        let up = matches!(msg, host::Message::KeyUp(_) | host::Message::MouseUp(_));
-        match msg {
-            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
-                key_event(&mut st, &mut ctx.memory, k.scancode, k.extended, up)
-            }
-            host::Message::MouseMotion(dx, dy) => st.mouse.motion(dx, dy),
-            host::Message::MouseMove(m) => {
-                if m.x != host::AT_CURSOR {
-                    let (x, y) = (m.x as i32, m.y as i32);
-                    if let Some((lx, ly)) = st.hw.last_abs {
-                        st.mouse.motion(x - lx, y - ly);
-                    }
-                    st.hw.last_abs = Some((x, y));
-                }
-            }
-            // A touch or a pointer without lock, at a frame pixel: motion from the last
-            // position, except when homed (a finger landing), which must not turn the view.
-            // A fresh reference (the pointer entered, the page came back): no motion.
-            host::Message::MouseRebase { x, y } => st.hw.last_abs = Some((x, y)),
-            host::Message::MouseTo { x, y, home } => mouse_to(&mut st, x, y, home),
-            host::Message::MouseDown(m) | host::Message::MouseUp(m) => {
-                let down = !up;
-                let index = if m.button.contains(host::MouseButton::Right) {
-                    1
-                } else if m.button.contains(host::MouseButton::Middle) {
-                    2
-                } else {
-                    0
-                };
-                st.mouse.button(index, down);
-            }
-            #[cfg(not(target_family = "wasm"))]
-            host::Message::Quit => {
-                drop(st);
-                super::exit(0);
-            }
-            _ => {}
+    if take_input(&mut st, &mut ctx.memory, msgs) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            drop(st);
+            super::exit(0);
         }
     }
     {
@@ -1257,6 +1347,15 @@ fn trace_shot(vga: &super::vga::Vga, memory: &Memory, first: u32, frame: u64) {
 
 #[cfg(test)]
 mod tests {
+    /// CMOS's extended memory is (MB - 1) x 1024 KB, at most FFFFh (issue 1860).
+    #[test]
+    fn extended_kb_of_the_machine() {
+        assert_eq!(super::extended_kb(16), 0x3c00);
+        assert_eq!(super::extended_kb(64), 0xfc00);
+        assert_eq!(super::extended_kb(1000), 0xffff);
+        assert_eq!(super::extended_kb(0), 0);
+    }
+
     use super::*;
 
     #[test]

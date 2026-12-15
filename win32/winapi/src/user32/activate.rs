@@ -33,7 +33,7 @@ const WA_ACTIVE: u32 = 1;
 const WA_CLICKACTIVE: u32 = 2;
 
 /// A table window's style and visibility (None: not a table window).
-fn style_vis(hwnd: u32) -> Option<(u32, bool)> {
+pub(crate) fn style_vis(hwnd: u32) -> Option<(u32, bool)> {
     state()
         .windows
         .borrow()
@@ -303,9 +303,10 @@ pub(crate) fn set_active_window(
 /// make `hwnd`'s thread the foreground one with `hwnd` its active window; the desktop window
 /// leaves no thread in the foreground. The calling thread's own active window changes through
 /// set_active_window (with its messages); another thread's is set directly. FALSE with
-/// ERROR_INVALID_WINDOW_HANDLE for a handle that isn't a window. (Windows' foreground lock,
-/// which refuses a program that isn't in the foreground, doesn't apply: there's no other
-/// program.)
+/// ERROR_INVALID_WINDOW_HANDLE for a handle that isn't a window. The foreground lock applies
+/// only while another application has the foreground (the host's focus loss, issue 1799): then
+/// no window of the program can take it (FALSE, ERROR_ACCESS_DENIED). The user switching back
+/// (regain_foreground) is the shell's call, made after the loss is cleared, so it isn't locked.
 pub(crate) fn set_foreground_window(
     ctx: &mut Context,
     hwnd: u32,
@@ -323,6 +324,18 @@ pub(crate) fn set_foreground_window(
     // server/window.c make_window_foreground: a child window can't be (is_child).
     if !desktop && style_vis(hwnd).is_some_and(|(s, _)| s & (WS_POPUP | WS_CHILD) == WS_CHILD) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    // Microsoft (SetForegroundWindow's documented rules, per process): a process that isn't
+    // the foreground one and received no newer input can't take the foreground. Wine:
+    // server/queue.c DECL_HANDLER(set_foreground_window) refuses it (STATUS_ACCESS_DENIED) too,
+    // but lets each window through once (make_window_foreground's set_foreground), which would
+    // unlock the program for the rest of the blur: not followed (a window first shown in the
+    // background, a launcher's game window or a MessageBox, would re-activate the program).
+    // Every caller here is a non-internal one in Wine (SetForegroundWindow, ShowWindow,
+    // SetFocus, activate_other_window).
+    if !desktop && foreground_thread() == Some(OTHER_APP_THREAD) && host_lost().is_some() {
+        crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
     let thread = ctx.thread_id;
@@ -358,24 +371,6 @@ pub(crate) fn set_foreground_window(
     ret
 }
 
-/// Whether top-level window `w` is owned, directly or through its owners, by `owner`.
-fn owned_by(w: u32, owner: u32) -> bool {
-    let ws = state().windows.borrow();
-    let mut h = w;
-    for _ in 0..64 {
-        match ws.windows.get(&h) {
-            Some(i) if i.parent == 0 && i.owner != 0 && i.owner != DESKTOP_HWND => {
-                if i.owner == owner {
-                    return true;
-                }
-                h = i.owner;
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Wine: dlls/win32u/window.c activate_other_window: `hwnd` (the active window) is hidden or
 /// destroyed; activate its owner, else the next window that can be, else none.
 pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
@@ -395,11 +390,12 @@ pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
         }
     }
     if to == 0 {
-        // (Wine destroys a window's owned windows before activate_other_window runs: never
-        // candidates.)
+        // Any other window that can be activated, the ones it owns included: hidden
+        // (SW_HIDE), its shown owned popups are left; destroyed, its owned windows are already
+        // gone (destroy_window_tree destroys them first). Issue 1801.
         to = top_level_windows()
             .into_iter()
-            .find(|&w| w != hwnd && !owned_by(w, hwnd) && can_activate_window(w))
+            .find(|&w| w != hwnd && can_activate_window(w))
             .unwrap_or(0);
     }
     let fg = foreground_window();
@@ -481,6 +477,10 @@ pub(crate) fn get_active(ctx: &Context) -> HWND {
 /// The thread of the application the host's focus loss gives the foreground to (another
 /// process's: no window or thread of the program has it). WM_ACTIVATEAPP(FALSE)'s lParam.
 pub(crate) const OTHER_APP_THREAD: u32 = 0x7fff_0626;
+
+fn foreground_thread() -> Option<u32> {
+    state().windows.borrow().foreground
+}
 
 /// The internal message a host focus change waits as in the main thread's queue (a value no
 /// program posts: Wine's internal messages are 0x80000000 and up too). message.rs's
