@@ -435,17 +435,18 @@ fn put_path(ctx: &mut Context, at: u32, path: &str) {
     }
 }
 
-/// LocalLock/LocalUnlock: LocalAlloc's memory is fixed (handle = pointer), as GlobalLock's.
 // Wine: dlls/kernelbase/memory.c LocalLock
 #[win32_derive::dllexport]
 pub fn LocalLock(ctx: &mut Context, hMem: u32) -> u32 {
-    super::GlobalLock(ctx, hMem)
+    super::hlocal::local_lock(ctx, hMem)
 }
 
+/// LocalUnlock: a fixed block is FALSE with ERROR_NOT_LOCKED (GlobalUnlock's TRUE is
+/// kernel32's own), a moveable one's lock count goes down.
 // Wine: dlls/kernelbase/memory.c LocalUnlock
 #[win32_derive::dllexport]
 pub fn LocalUnlock(ctx: &mut Context, hMem: u32) -> bool {
-    super::GlobalUnlock(ctx, hMem)
+    super::hlocal::local_unlock(ctx, hMem)
 }
 
 /// Whether a name component is a legal DOS 8.3 name (RtlIsNameLegalDOS8Dot3's rule, as far

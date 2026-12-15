@@ -53,7 +53,12 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
 }
 
 /// HeapAlloc on `heap`: the block, or 0 (NULL) when the heap is full.
-fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: u32) -> u32 {
+pub(super) fn heap_alloc(
+    heap: &Heap,
+    mem: &mut runtime::Memory,
+    flags: HEAP_FLAGS,
+    bytes: u32,
+) -> u32 {
     // Wine: kernel32 tests heap.c 3113-3129: HEAP_ADD_USER_INFO pads the block (heap::PADDING).
     let block = if flags.contains(HEAP_FLAGS::ADD_USER_INFO) {
         heap.alloc_padded(mem, bytes)
@@ -262,7 +267,7 @@ pub fn HeapFree(
 }
 
 /// HeapReAlloc on `heap`: the (maybe moved) block, or 0 (NULL) with the block left as it was.
-fn heap_realloc(
+pub(super) fn heap_realloc(
     heap: &Heap,
     mem: &mut runtime::Memory,
     flags: HEAP_FLAGS,
@@ -397,195 +402,60 @@ win32flags! {
     }
 }
 
-// Wine: dlls/kernelbase/memory.c GlobalAlloc, LocalAlloc: a fixed block is HeapAlloc on the
-// process heap (GMEM_ZEROINIT: HEAP_ZERO_MEMORY), and a fixed 0-byte GlobalAlloc is 1 byte. A
-// size the heap can't give: NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c), as
-// heap_alloc fails (it panicked on the full heap, then sliced past the memory).
+// GlobalAlloc's fixed blocks are process heap blocks (handle = pointer); moveable ones are
+// handles into a table (hlocal.rs), as on Windows.
+
+// Wine: dlls/kernelbase/memory.c GlobalAlloc -> LocalAlloc: a fixed block is HeapAlloc on the
+// process heap (GMEM_ZEROINIT: HEAP_ZERO_MEMORY), a fixed 0-byte GlobalAlloc 1 byte; a moveable
+// one a handle (a 0-byte one discarded). A size the heap can't give: NULL with
+// ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c).
 #[win32_derive::dllexport]
 pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
-    // Movable memory is a plain pointer here too (GlobalLock returns the handle, which is the
-    // pointer); it is recorded as moveable (see MOVEABLE).
-    let flags = if uFlags.contains(GMEM::ZEROINIT) {
-        HEAP_FLAGS::ZERO_MEMORY
-    } else {
-        HEAP_FLAGS::empty()
-    };
-    let bytes = if !uFlags.contains(GMEM::MOVEABLE) && dwBytes == 0 {
-        1
-    } else {
-        dwBytes
-    };
-    let state = lock();
-    let p = heap_alloc(&state.process_heap, &mut ctx.memory, flags, bytes);
-    if p != 0 {
-        if uFlags.contains(GMEM::MOVEABLE) {
-            moveable_alloc(p);
-        } else {
-            moveable_free(p); // (an address a freed moveable block had)
-        }
-    }
-    p
+    super::hlocal::global_alloc(ctx, uFlags.bits(), dwBytes)
 }
 
-/// The blocks allocated moveable (GMEM_MOVEABLE, LMEM_MOVEABLE) and their lock counts. Their
-/// handles are their pointers here, but Wine reallocates an unlocked moveable block wherever it
-/// fits, and only a fixed block or a locked moveable one in place (dlls/kernelbase/memory.c
-/// LocalReAlloc 1207-1210 and 1225), so the kind is kept per block.
-static MOVEABLE: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-fn moveable() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, u32>> {
-    MOVEABLE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// `p` was allocated moveable (unlocked).
-pub(crate) fn moveable_alloc(p: u32) {
-    moveable().insert(p, 0);
-}
-
-/// Forget every moveable block (a new process state: init_state).
-pub(crate) fn moveable_reset() {
-    moveable().clear();
-}
-
-/// `p` is a live moveable block's handle (GlobalFree forgets it): how ole32's HGLOBAL streams
-/// see a handle the caller freed under them (Wine: GlobalLock of it is NULL).
+/// `p` is a live moveable handle (GlobalFree forgets it): how ole32's HGLOBAL streams see a
+/// handle the caller freed under them (Windows: GlobalLock of it is NULL).
 pub(crate) fn is_moveable(p: u32) -> bool {
-    moveable().contains_key(&p)
+    super::hlocal::is_moveable(p)
 }
 
-/// `p` was freed (or reused for a fixed block): no longer a moveable block.
-pub(crate) fn moveable_free(p: u32) {
-    moveable().remove(&p);
-}
-
-// Wine: dlls/kernelbase/memory.c GlobalFree (LocalFree)
+// Wine: dlls/kernelbase/memory.c GlobalFree (LocalFree): NULL, or the handle with
+// ERROR_INVALID_HANDLE when it is no block
 #[win32_derive::dllexport]
 pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
-    lock().process_heap.free(&mut ctx.memory, hMem.addr);
-    moveable_free(hMem.addr);
-    0 // success
+    super::hlocal::local_free(ctx, hMem.addr)
 }
 
-/// GlobalReAlloc, as Wine's LocalReAlloc: GMEM_MODIFY changes only the block's flags (none are
-/// kept here) and returns the handle as it is; GMEM_DISCARDABLE without it is
-/// ERROR_INVALID_PARAMETER; a null handle is ERROR_INVALID_HANDLE. A fixed block, or a locked
-/// moveable one (MOVEABLE), is reallocated in place unless GMEM_MOVEABLE is given (NULL with
-/// ERROR_NOT_ENOUGH_MEMORY when it can't be); an unlocked moveable block may move. A moved
-/// moveable block's handle is its new pointer (Wine keeps the handle: here handle = pointer).
+/// GlobalReAlloc, as Wine's: GMEM_MODIFY changes a moveable block's flags (GMEM_DISCARDABLE)
+/// and keeps the handle, and with GMEM_MOVEABLE makes a fixed block moveable (a new handle);
+/// GMEM_DISCARDABLE without it is ERROR_INVALID_PARAMETER; a null handle ERROR_INVALID_HANDLE.
+/// A fixed block, or a locked moveable one, is reallocated in place unless GMEM_MOVEABLE is
+/// given (NULL with ERROR_NOT_ENOUGH_MEMORY when it can't be); a moveable block's memory may
+/// move, its handle stays. Size 0 discards an unlocked moveable block.
+// Wine: dlls/kernel32/heap.c GlobalReAlloc -> dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport]
 pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -> u32 {
-    const ERROR_INVALID_HANDLE: u32 = 6;
-    const ERROR_INVALID_PARAMETER: u32 = 87;
-    if hMem == 0 {
-        kernel32::set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    // Wine: dlls/kernel32/heap.c GlobalReAlloc -> kernelbase/memory.c LocalReAlloc: with
-    // GMEM_MODIFY a fixed block's handle comes back as it was.
-    if uFlags.contains(GMEM::MODIFY) {
-        if uFlags.contains(GMEM::MOVEABLE) {
-            // Wine makes the fixed block moveable here: a new handle whose GlobalLock is the
-            // block. Every block is fixed here (GlobalAlloc), so the handle stays the pointer.
-            crate::faked::faked!(
-                "kernel32",
-                "GlobalReAlloc(GMEM_MODIFY | GMEM_MOVEABLE): the block stays fixed (Wine: a new moveable handle)"
-            );
-        }
-        return hMem;
-    }
-    if uFlags.contains(GMEM::DISCARDABLE) {
-        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let mut flags = if uFlags.contains(GMEM::ZEROINIT) {
-        HEAP_FLAGS::ZERO_MEMORY
-    } else {
-        HEAP_FLAGS::empty()
-    };
-    // Wine: dlls/kernelbase/memory.c LocalReAlloc 1207-1210 and 1225: without LMEM_MOVEABLE a
-    // fixed block, or a locked moveable one, is reallocated in place only
-    // (HEAP_REALLOC_IN_PLACE_ONLY), NULL with ERROR_NOT_ENOUGH_MEMORY when it can't be
-    // (issue 1133); an unlocked moveable block may move.
-    let locks = moveable().get(&hMem).copied();
-    if !uFlags.contains(GMEM::MOVEABLE) && locks.is_none_or(|n| n > 0) {
-        flags |= HEAP_FLAGS::REALLOC_IN_PLACE_ONLY;
-    }
-    let state = lock();
-    // A moveable block keeps its handle on Windows: a shrink (or the same size) stays in
-    // place, since it always fits; a growth goes straight to the moving realloc (an in-place try
-    // would report a refused growth and leave ERROR_NOT_ENOUGH_MEMORY behind on success).
-    let mut p = 0;
-    if locks.is_some()
-        && !flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY)
-        && state.process_heap.owns(hMem)
-        && dwBytes <= state.process_heap.size(&mut ctx.memory, hMem)
-    {
-        p = heap_realloc(
-            &state.process_heap,
-            &mut ctx.memory,
-            flags | HEAP_FLAGS::REALLOC_IN_PLACE_ONLY,
-            hMem,
-            dwBytes,
-        );
-    }
-    if p == 0 {
-        p = heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes);
-    }
-    drop(state);
-    if p != 0
-        && p != hMem
-        && let Some(n) = locks
-    {
-        // Windows keeps a moveable block's handle and moves only its memory; here the handle
-        // is the pointer, so it changes with it (a caller keeping the old handle is wrong).
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "GlobalReAlloc/LocalReAlloc moved a moveable block: its handle changed (Windows keeps the handle)"
-        );
-        let mut m = moveable();
-        m.remove(&hMem);
-        m.insert(p, n);
-    }
-    p
+    super::hlocal::global_realloc(ctx, hMem, dwBytes, uFlags.bits())
 }
-
-// GlobalAlloc's handles and pointers are the same value (moveable blocks too); a moveable
-// block's lock count is kept (MOVEABLE), as GlobalReAlloc's in-place rule needs it.
 
 // Wine: dlls/kernel32/heap.c GlobalLock (LocalLock: a moveable block's lock count)
 #[win32_derive::dllexport]
-pub fn GlobalLock(_ctx: &mut Context, hMem: u32) -> u32 {
-    if let Some(n) = moveable().get_mut(&hMem) {
-        *n = n.saturating_add(1);
-    }
-    hMem
+pub fn GlobalLock(ctx: &mut Context, hMem: u32) -> u32 {
+    super::hlocal::local_lock(ctx, hMem)
 }
 
+// Wine: dlls/kernel32/heap.c GlobalUnlock (a fixed block: TRUE; else LocalUnlock: whether it
+// is still locked, NO_ERROR once the count reaches 0, ERROR_NOT_LOCKED when it wasn't)
 #[win32_derive::dllexport]
-pub fn GlobalUnlock(_ctx: &mut Context, hMem: u32) -> bool {
-    // Wine: dlls/kernelbase/memory.c LocalUnlock: a moveable block's answer is whether it is
-    // still locked (`while (GlobalUnlock(h));` ends), NO_ERROR once the count reaches 0, and
-    // FALSE with ERROR_NOT_LOCKED when it wasn't locked (kernel32 tests heap.c 1534-1543); a
-    // fixed one's stays TRUE here.
-    if let Some(n) = moveable().get_mut(&hMem) {
-        if *n == 0 {
-            kernel32::set_last_error(158); // ERROR_NOT_LOCKED
-            return false;
-        }
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            kernel32::set_last_error(0); // NO_ERROR
-        }
-        return *n > 0;
-    }
-    true
+pub fn GlobalUnlock(ctx: &mut Context, hMem: u32) -> bool {
+    super::hlocal::global_unlock(ctx, hMem)
 }
 
+// Wine: dlls/kernel32/heap.c GlobalHandle -> LocalHandle
 #[win32_derive::dllexport]
-pub fn GlobalHandle(_ctx: &mut Context, pMem: u32) -> u32 {
-    pMem
+pub fn GlobalHandle(ctx: &mut Context, pMem: u32) -> u32 {
+    super::hlocal::local_handle(ctx, pMem)
 }
 
 #[cfg(test)]

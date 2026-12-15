@@ -28,6 +28,7 @@ mod fls;
 mod format_msg;
 mod ftime;
 mod heap;
+mod hlocal;
 mod image_file;
 mod iocb;
 mod legacy;
@@ -148,6 +149,8 @@ mod tests_gsize;
 mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
+#[cfg(test)]
+mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]

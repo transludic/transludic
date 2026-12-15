@@ -123,7 +123,9 @@ fn stream_query_interface_clone_and_hglobal() {
         || {
             let mut ctx = setup();
             let h = crate::kernel32::GlobalAlloc(&mut ctx, crate::kernel32::GMEM::MOVEABLE, 8);
-            crate::guest::write_bytes(&mut ctx.memory, h, b"abcdefgh");
+            let p = crate::kernel32::GlobalLock(&mut ctx, h);
+            crate::guest::write_bytes(&mut ctx.memory, p, b"abcdefgh");
+            crate::kernel32::GlobalUnlock(&mut ctx, h);
             let s = new_stream(&mut ctx, h, false);
             // The size is the HGLOBAL's.
             assert_eq!(IStream::Stat(&mut ctx, s, STAT, 1), 0);
@@ -354,7 +356,9 @@ fn freed_hglobal() {
         let cap = n + 8; // sizeof(buffer)
         let h = crate::kernel32::GlobalAlloc(&mut ctx, crate::kernel32::GMEM::MOVEABLE, n);
         assert_ne!(h, 0);
-        crate::guest::write_bytes(&mut ctx.memory, h, text);
+        let p = crate::kernel32::GlobalLock(&mut ctx, h);
+        crate::guest::write_bytes(&mut ctx.memory, p, text);
+        crate::kernel32::GlobalUnlock(&mut ctx, h);
         let s = new_stream(&mut ctx, h, false);
         assert_eq!(IStream::Read(&mut ctx, s, BUF, cap, OUT + 4), 0);
         assert_eq!(ctx.memory.read::<u32>(OUT + 4), n);

@@ -1,0 +1,194 @@
+//! Moveable GlobalAlloc/LocalAlloc handles, checks ported from Wine's kernel32 tests heap.c
+//! test_GlobalAlloc (1388-1530) and test_LocalAlloc: the handle is the address of its entry's
+//! `ptr` field (`mem_entry_from_HANDLE`), the entry's flags DWORD reads 0xb / 0xf for a 0-byte
+//! (discarded) block, 3 | lock count << 16 for a live one, and the block is a process heap block
+//! HeapSize sizes exactly (heap.c 1436).
+
+use super::*;
+use crate::Ptr;
+use crate::test_util::{context_with, in_own_process};
+use runtime::Context;
+
+fn setup() -> Context {
+    let ctx = context_with(0x10_0000);
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x8_0000);
+    ctx
+}
+
+/// struct mem_entry { UINT_PTR flags; void *ptr; } of a handle: (flags, ptr).
+fn entry(ctx: &Context, h: u32) -> (u32, u32) {
+    (ctx.memory.read::<u32>(h - 4), ctx.memory.read::<u32>(h))
+}
+
+fn process_heap() -> u32 {
+    crate::kernel32::lock().process_heap.addr
+}
+
+#[test]
+fn moveable_handle_points_at_its_block() {
+    in_own_process(
+        concat!(module_path!(), "::moveable_handle_points_at_its_block"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            // heap.c 1388-1408: 0-byte moveable blocks are discarded entries.
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE | GMEM::DISCARDABLE, 0);
+            assert_ne!(mem, 0);
+            assert_eq!(GlobalSize(ctx, mem), 0);
+            assert_eq!(entry(ctx, mem), (0xf, 0));
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 0);
+            assert_eq!(entry(ctx, mem), (0xb, 0));
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+
+            for size in [1u32, 0x20, 0x400, 0x8000] {
+                // heap.c 1414-1419: a fixed block is 8-aligned.
+                let fixed = GlobalAlloc(ctx, GMEM::empty(), size);
+                assert_eq!(fixed & 7, 0, "{size:#x}");
+                assert_eq!(GlobalFree(ctx, Ptr::new(fixed)), 0);
+
+                // 1424-1436: a handle is 4 mod 8; its ptr is a heap block of exactly `size`.
+                let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, size);
+                assert_ne!(mem, 0);
+                assert_eq!(mem & 7, 4, "{size:#x}");
+                let (flags, ptr) = entry(ctx, mem);
+                assert_eq!(flags, 3);
+                assert_ne!(ptr, 0);
+                assert_eq!(
+                    HeapSize(ctx, process_heap(), 0, Ptr::new(ptr)),
+                    size,
+                    "{size:#x}"
+                );
+                // 1452-1456: GlobalLock gives the block, not the handle.
+                let p = GlobalLock(ctx, mem);
+                assert_eq!(p, ptr);
+                assert_ne!(p, mem);
+                assert_eq!(p & 7, 0);
+                // 1457-1474: the lock count is the flags' third byte, saturating at 0xff.
+                for i in 1u32..0xff {
+                    assert_eq!(entry(ctx, mem).0, (i << 16) | 3);
+                    assert_ne!(GlobalLock(ctx, mem), 0);
+                }
+                assert_ne!(GlobalLock(ctx, mem), 0);
+                assert_eq!(entry(ctx, mem).0, 0xff_0003);
+                for _ in 1..0xff {
+                    assert!(GlobalUnlock(ctx, mem));
+                }
+                assert!(!GlobalUnlock(ctx, mem));
+                assert_eq!(entry(ctx, mem).0, 3);
+                // 1476-1481: freed, the entry's first DWORD is non-zero and 8-aligned, ptr NULL.
+                assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+                let (flags, ptr) = entry(ctx, mem);
+                assert_ne!(flags, 0);
+                assert_eq!(flags & 7, 0);
+                assert_eq!(ptr, 0);
+
+                // 1483-1510: flags and GlobalFlags with GMEM_DISCARDABLE and GMEM_DDESHARE.
+                let md = GlobalAlloc(ctx, GMEM::MOVEABLE | GMEM::DISCARDABLE, 0);
+                assert_eq!(entry(ctx, md).0, 0xf);
+                assert_eq!(GlobalFlags(ctx, md), 0x4000 | 0x100);
+                assert_eq!(GlobalFree(ctx, Ptr::new(md)), 0);
+                let md = GlobalAlloc(ctx, GMEM::MOVEABLE | GMEM::DISCARDABLE, 1);
+                assert_eq!(entry(ctx, md).0, 0x7);
+                assert_eq!(GlobalFlags(ctx, md), 0x100);
+                assert_eq!(GlobalFree(ctx, Ptr::new(md)), 0);
+                let dde = GMEM::from_bits_retain(0x2002 | 0x100);
+                let md = GlobalAlloc(ctx, dde, 1);
+                assert_eq!(entry(ctx, md).0, 0x8007);
+                assert_eq!(GlobalFlags(ctx, md), 0x100 | 0x2000);
+                assert_eq!(GlobalFree(ctx, Ptr::new(md)), 0);
+            }
+
+            // 1513-1530: GlobalHandle of the block is the handle; GlobalFlags counts locks.
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 256);
+            let p = GlobalLock(ctx, mem);
+            assert_eq!(GlobalHandle(ctx, p), mem);
+            assert_eq!(GlobalFlags(ctx, mem), 1);
+            assert_eq!(GlobalLock(ctx, mem), p);
+            assert_eq!(GlobalFlags(ctx, mem), 2);
+            assert!(GlobalUnlock(ctx, mem));
+            assert!(!GlobalUnlock(ctx, mem));
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+        },
+    );
+}
+
+/// A moveable block keeps its handle when GlobalReAlloc moves its memory (Windows; Wine
+/// LocalReAlloc stores the new block in the same entry); size 0 with GMEM_MOVEABLE discards an
+/// unlocked block (GlobalSize 0, entry ptr NULL, GMEM_DISCARDED) and a later size brings it back.
+#[test]
+fn moveable_realloc_keeps_the_handle() {
+    in_own_process(
+        concat!(module_path!(), "::moveable_realloc_keeps_the_handle"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 16);
+            let p = GlobalLock(ctx, mem);
+            ctx.memory[p..][..16].fill(0x5a);
+            assert!(!GlobalUnlock(ctx, mem));
+            // A neighbour so the growth has to move the block.
+            let fence = GlobalAlloc(ctx, GMEM::empty(), 16);
+            assert_eq!(GlobalReAlloc(ctx, mem, 0x4000, GMEM::MOVEABLE), mem);
+            let q = entry(ctx, mem).1;
+            assert!(ctx.memory[q..][..16].iter().all(|&b| b == 0x5a));
+            assert_eq!(GlobalSize(ctx, mem), 0x4000);
+            // heap.c 1376-1378: GlobalReAlloc(mem, 0, GMEM_MOVEABLE) keeps mem, size 0.
+            assert_eq!(GlobalReAlloc(ctx, mem, 0, GMEM::MOVEABLE), mem);
+            assert_eq!(GlobalSize(ctx, mem), 0);
+            assert_eq!(entry(ctx, mem), (0xb, 0));
+            assert_eq!(GlobalFlags(ctx, mem), 0x4000);
+            assert_eq!(GlobalLock(ctx, mem), 0);
+            assert_eq!(crate::kernel32::last_error(), 157); // ERROR_DISCARDED
+            assert_eq!(GlobalReAlloc(ctx, mem, 10, GMEM::MOVEABLE), mem);
+            assert_eq!(GlobalSize(ctx, mem), 10);
+            assert_eq!(entry(ctx, mem).0, 3);
+            // A locked block can't be discarded (Wine dlls/kernel32/heap.c GlobalReAlloc).
+            assert_ne!(GlobalLock(ctx, mem), 0);
+            assert_eq!(GlobalReAlloc(ctx, mem, 0, GMEM::MOVEABLE), 0);
+            assert!(!GlobalUnlock(ctx, mem));
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+            // heap.c 1385: a freed handle is no longer a block.
+            assert_eq!(GlobalSize(ctx, mem), 0);
+            assert_eq!(GlobalFree(ctx, Ptr::new(fence)), 0);
+        },
+    );
+}
+
+/// LocalAlloc's moveable blocks are the same handles; LocalUnlock of a fixed block is FALSE with
+/// ERROR_NOT_LOCKED while GlobalUnlock's is TRUE; LocalFlags adds LMEM_DISCARDABLE (0xf00);
+/// LocalHandle(NULL) is ERROR_INVALID_PARAMETER (Wine dlls/kernel32/heap.c, kernelbase/memory.c;
+/// heap.c test_LocalAlloc).
+#[test]
+fn local_moveable_and_fixed() {
+    in_own_process(
+        concat!(module_path!(), "::local_moveable_and_fixed"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let fixed = LocalAlloc(ctx, 0, 0);
+            assert_ne!(fixed, 0);
+            assert_eq!(LocalSize(ctx, fixed), 0);
+            crate::kernel32::set_last_error(0);
+            assert!(!LocalUnlock(ctx, fixed));
+            assert_eq!(crate::kernel32::last_error(), 158);
+            assert!(GlobalUnlock(ctx, fixed));
+            assert_eq!(LocalHandle(ctx, fixed), fixed);
+            assert_eq!(LocalFree(ctx, fixed), 0);
+
+            let mem = LocalAlloc(ctx, 0x2 | 0xf00, 8); // LMEM_MOVEABLE | LMEM_DISCARDABLE
+            assert_eq!(mem & 7, 4);
+            assert_eq!(LocalSize(ctx, mem), 8);
+            assert_eq!(LocalFlags(ctx, mem), 0xf00);
+            let p = LocalLock(ctx, mem);
+            assert_eq!(LocalHandle(ctx, p), mem);
+            assert!(!LocalUnlock(ctx, mem));
+            assert_eq!(LocalFree(ctx, mem), 0);
+
+            crate::kernel32::set_last_error(0);
+            assert_eq!(LocalHandle(ctx, 0), 0);
+            assert_eq!(crate::kernel32::last_error(), 87);
+        },
+    );
+}

@@ -26,7 +26,9 @@ fn make_drop(ctx: &mut Context, wide: bool) -> u32 {
         crate::kernel32::GMEM::MOVEABLE | crate::kernel32::GMEM::ZEROINIT,
         block.len() as u32,
     );
-    assert!(crate::guest::write_bytes(&mut ctx.memory, h, &block));
+    let p = crate::kernel32::GlobalLock(ctx, h);
+    assert!(crate::guest::write_bytes(&mut ctx.memory, p, &block));
+    crate::kernel32::GlobalUnlock(ctx, h);
     h
 }
 
