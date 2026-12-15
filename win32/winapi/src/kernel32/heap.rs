@@ -202,7 +202,8 @@ pub fn HeapCreate(
         HEAP_STRUCT_SIZE - 4,
         growable,
         prot,
-    );
+    )
+    .with_create_flags(flOptions & 0x1 != 0); // HEAP_NO_SERIALIZE
     kernel32::lock().heaps.insert(addr, heap);
     let mut gen_exc = GENERATE_EXCEPTIONS
         .lock()
@@ -927,4 +928,155 @@ pub fn HeapSummary(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpSummary: u3
         return false;
     }
     true
+}
+
+/// HeapWalk: the heap's next entry after the PROCESS_HEAP_ENTRY at `lpEntry` (lpData NULL: the
+/// first), written back over it (heap::walk has the order); FALSE with ERROR_NO_MORE_ITEMS
+/// past the last. A NULL entry: ERROR_INVALID_PARAMETER; a handle that isn't a heap:
+/// ERROR_INVALID_HANDLE. Region (the entry's union) is written for a region and otherwise
+/// passed through, as Wine's kernelbase copies it both ways.
+// provenance: wine-informed dlls/kernelbase/memory.c HeapWalk
+// Wine: dlls/kernelbase/memory.c HeapWalk (PROCESS_HEAP_* <-> RTL_HEAP_ENTRY_* flags),
+// dlls/ntdll/heap.c RtlWalkHeap (STATUS_INVALID_HANDLE, STATUS_NO_MORE_ENTRIES)
+#[win32_derive::dllexport]
+pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
+    if lpEntry == 0 {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(head) = crate::guest::bytes(&ctx.memory, lpEntry, 12).map(|b| b.to_vec()) else {
+        crate::guest::bad_pointer("HeapWalk", lpEntry);
+        return false;
+    };
+    let word = |i: usize| {
+        head.get(i..i + 4)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let data = word(0);
+    let flags = (word(8) >> 16) as u16;
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(hHeap) else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    let next = heap.walk(&ctx.memory, data, flags);
+    drop(state);
+    let e = match next {
+        Ok(e) => e,
+        Err(error) => {
+            kernel32::set_last_error(error);
+            return false;
+        }
+    };
+    let mut out = Vec::with_capacity(28);
+    out.extend_from_slice(&e.data.to_le_bytes());
+    out.extend_from_slice(&e.size.to_le_bytes());
+    out.push(e.overhead);
+    out.push(e.region_index);
+    out.extend_from_slice(&e.flags.to_le_bytes());
+    if let Some(region) = e.region {
+        for v in region {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, lpEntry, &out) {
+        crate::guest::bad_pointer("HeapWalk", lpEntry);
+        return false;
+    }
+    true
+}
+
+/// HEAP_INFORMATION_CLASS HeapCompatibilityInformation.
+const HEAP_COMPATIBILITY_INFORMATION: u32 = 0;
+
+/// HeapQueryInformation(HeapCompatibilityInformation): the heap's 0, or 2 once its LFH is on
+/// (Heap::compat_info), with the size 4 at `ReturnLength` when given; a buffer under 4 bytes is
+/// ERROR_INSUFFICIENT_BUFFER, a handle that isn't a heap ERROR_NOACCESS (Wine's
+/// STATUS_ACCESS_VIOLATION), another class ERROR_INVALID_PARAMETER (STATUS_INVALID_INFO_CLASS:
+/// Wine implements no other).
+// provenance: wine-informed dlls/ntdll/heap.c RtlQueryHeapInformation
+// Wine: dlls/kernelbase/memory.c HeapQueryInformation, dlls/ntdll/heap.c RtlQueryHeapInformation
+#[win32_derive::dllexport]
+pub fn HeapQueryInformation(
+    ctx: &mut Context,
+    HeapHandle: HANDLE,
+    HeapInformationClass: u32,
+    HeapInformation: u32,
+    HeapInformationLength: u32,
+    ReturnLength: u32,
+) -> bool {
+    if HeapInformationClass != HEAP_COMPATIBILITY_INFORMATION {
+        log::warn!("HeapQueryInformation: class {HeapInformationClass} not implemented (Wine's)");
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let state = kernel32::lock();
+    let Some(info) = state.heap(HeapHandle).map(Heap::compat_info) else {
+        kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    };
+    drop(state);
+    if ReturnLength != 0
+        && !crate::guest::write_bytes(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes())
+    {
+        crate::guest::bad_pointer("HeapQueryInformation", ReturnLength);
+        return false;
+    }
+    if HeapInformationLength < 4 {
+        kernel32::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return false;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, HeapInformation, &info.to_le_bytes()) {
+        crate::guest::bad_pointer("HeapQueryInformation", HeapInformation);
+        return false;
+    }
+    true
+}
+
+/// HeapSetInformation: HeapCompatibilityInformation as Heap::set_compat_info (a buffer under 4
+/// bytes ERROR_INSUFFICIENT_BUFFER, a handle that isn't a heap ERROR_INVALID_HANDLE); any other
+/// class (HeapEnableTerminationOnCorruption, which CRTs set on the NULL heap) succeeds doing
+/// nothing, as Wine's.
+// provenance: wine-informed dlls/ntdll/heap.c RtlSetHeapInformation
+// Wine: dlls/kernelbase/memory.c HeapSetInformation, dlls/ntdll/heap.c RtlSetHeapInformation
+// (FIXME "HEAP_INFORMATION_CLASS %u not implemented!" -> STATUS_SUCCESS)
+#[win32_derive::dllexport]
+pub fn HeapSetInformation(
+    ctx: &mut Context,
+    HeapHandle: HANDLE,
+    HeapInformationClass: u32,
+    HeapInformation: u32,
+    HeapInformationLength: u32,
+) -> bool {
+    if HeapInformationClass != HEAP_COMPATIBILITY_INFORMATION {
+        crate::faked::faked!(
+            "kernel32",
+            "HeapSetInformation: classes other than HeapCompatibilityInformation (HeapEnableTerminationOnCorruption...) succeed doing nothing (Wine's)"
+        );
+        return true;
+    }
+    if HeapInformationLength < 4 {
+        kernel32::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return false;
+    }
+    let Some(value) = crate::guest::bytes(&ctx.memory, HeapInformation, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("HeapSetInformation", HeapInformation);
+        return false;
+    };
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(HeapHandle) else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    match heap.set_compat_info(value) {
+        Ok(()) => true,
+        Err(error) => {
+            kernel32::set_last_error(error);
+            false
+        }
+    }
 }

@@ -149,6 +149,8 @@ mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
+mod tests_heapwalk;
+#[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_load_file;

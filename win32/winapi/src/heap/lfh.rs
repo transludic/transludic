@@ -1,0 +1,369 @@
+// provenance-default: wine-informed dlls/ntdll/heap.c (bins, groups, bin_try_enable, RtlSetHeapInformation)
+
+//! The low-fragmentation heap (LFH) front end of HeapCreate's growable heaps, as Wine's: each
+//! size's allocations and frees are counted, and once a size is in heavy use (Wine's
+//! bin_try_enable rules) its blocks come from groups of GROUP_SLOTS equal blocks, each group one
+//! block of the heap's free list; the heap then reports HeapCompatibilityInformation 2. HeapWalk
+//! lists a group's blocks one by one, as Windows does (Wine lists the group as one block: a
+//! todo_wine in kernel32 tests heap.c 977-996).
+//!
+//! A group's blocks are laid out as the free list's (a 4-byte header at 4 mod 8, then the data):
+//! the group's data starts 8-aligned, block i's header at data + 4 + i * slot. The headers hold
+//! the slot size; the size each block was allocated with is kept in the group (HeapSize).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use runtime::Memory;
+
+use super::{Heap, SLACK};
+
+/// Blocks in a group (Wine: GROUP_BLOCK_COUNT, the bits of free_bits less GROUP_FLAG_FREE).
+pub(super) const GROUP_SLOTS: u32 = 31;
+const ALL_FREE: u32 = (1 << GROUP_SLOTS) - 1;
+/// Windows' LFH serves blocks under 16 KB (Wine's bins go to 32 KB): bigger ones come from the
+/// free list.
+const LFH_MAX_BLOCK: u32 = 0x4000;
+/// Wine's bins: BLOCK_SIZE_BIN_COUNT (0x80 bins of up to BIN_SIZE_MAX bytes, and one past it).
+const BIN_COUNT: usize = 0x81;
+
+pub(super) struct Group {
+    /// Each block's size with its header (a multiple of 8).
+    pub slot: u32,
+    /// Bit i set: block i is free.
+    pub free: u32,
+    /// The size each live block was allocated with.
+    pub sizes: [u32; GROUP_SLOTS as usize],
+}
+
+/// The bit of block `i` in a group's free bits (0 past the group).
+pub(super) fn bit(i: u32) -> u32 {
+    1u32.checked_shl(i).unwrap_or(0) & ALL_FREE
+}
+
+impl Group {
+    /// The group's bytes from its data address (`backend_alloc`'s block).
+    pub fn bytes(&self) -> u32 {
+        4 + GROUP_SLOTS * self.slot
+    }
+
+    /// Block i's data address in the group at `g`.
+    pub fn block(&self, g: u32, i: u32) -> u32 {
+        g.wrapping_add(8).wrapping_add(i.wrapping_mul(self.slot))
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Bin {
+    alloc: u32,
+    freed: u32,
+    enabled: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Lfh {
+    bins: Vec<Bin>,
+    /// The groups by their data address.
+    pub groups: BTreeMap<u32, Group>,
+    /// By slot size, the groups with a free block.
+    open: HashMap<u32, BTreeSet<u32>>,
+}
+
+/// Wine's bin for a request of `size` bytes: BLOCK_SIZE_BIN of heap_get_block_size's block
+/// (the size, at least 8, with the 8-byte header, 8-aligned).
+// Wine: dlls/ntdll/heap.c BIN_SIZE_MIN_*, BIN_SIZE_STEP_*, BLOCK_SIZE_BIN, heap_get_block_size
+fn wine_bin(size: u32) -> usize {
+    let block = (u64::from(size.max(8)) + 8 + 7) & !7;
+    if block > 0x8000 {
+        return 0x80;
+    }
+    let mut min = 0x4000u64;
+    for n in (1..8usize).rev() {
+        if block > min {
+            return n * 0x10
+                + (block
+                    .saturating_sub(1 + min)
+                    .checked_div(min >> 4)
+                    .unwrap_or(0)) as usize;
+        }
+        min >>= 1;
+    }
+    (block.saturating_sub(1) >> 4) as usize
+}
+
+/// Wine's BLOCK_BIN_SIZE: the largest block of `bin`.
+fn wine_bin_size(bin: usize) -> u64 {
+    if bin >= 0x80 {
+        return u64::MAX;
+    }
+    let (n, i) = (bin >> 4, (bin & 0xf) as u64);
+    let (min, step) = if n == 0 {
+        (0, 16)
+    } else {
+        let min = 0x100u64 << (n - 1);
+        (min, min >> 4)
+    };
+    min + (i + 1) * step
+}
+
+impl Heap {
+    /// HeapCreate's flags that matter after: HEAP_NO_SERIALIZE (no LFH, and HeapSetInformation
+    /// can't turn it on). A growable heap without it gets the LFH front end (Wine: RtlCreateHeap
+    /// allocates heap->bins for HEAP_GROWABLE heaps).
+    pub fn with_create_flags(mut self, no_serialize: bool) -> Self {
+        self.no_serialize = no_serialize;
+        self.lfh = (self.growable() && !no_serialize).then(Default::default);
+        self
+    }
+
+    /// HeapQueryInformation(HeapCompatibilityInformation).
+    pub fn compat_info(&self) -> u32 {
+        self.compat.get()
+    }
+
+    /// HeapSetInformation(HeapCompatibilityInformation): Err(Win32 error) as Wine's
+    /// RtlSetHeapInformation: HEAP_NO_SERIALIZE heaps refuse (ERROR_INVALID_PARAMETER), values
+    /// other than 0 and 2 fail, and once set it can't change (ERROR_GEN_FAILURE). Setting 2
+    /// doesn't start the LFH: that waits for the allocations (heap.c 939-957).
+    // Wine: dlls/ntdll/heap.c RtlSetHeapInformation (STATUS_INVALID_PARAMETER, STATUS_UNSUCCESSFUL)
+    pub fn set_compat_info(&self, value: u32) -> Result<(), u32> {
+        if self.no_serialize {
+            return Err(87); // ERROR_INVALID_PARAMETER
+        }
+        if (value != 0 && value != 2) || self.compat.get() != 0 {
+            return Err(31); // ERROR_GEN_FAILURE
+        }
+        self.compat.set(value);
+        Ok(())
+    }
+
+    /// Count an allocation (or free) of `size` bytes outside the groups, and start the LFH for
+    /// its bin when that bin is in heavy use.
+    // Wine: dlls/ntdll/heap.c RtlAllocateHeap, RtlFreeHeap (count_alloc, count_freed),
+    // bin_try_enable
+    pub(super) fn lfh_count(&self, size: u32, alloc: bool) {
+        let Some(lfh) = &self.lfh else {
+            return;
+        };
+        let mut lfh = lfh.borrow_mut();
+        if lfh.bins.is_empty() {
+            lfh.bins = vec![Bin::default(); BIN_COUNT];
+        }
+        let b = wine_bin(size);
+        let Some(bin) = lfh.bins.get_mut(b) else {
+            return;
+        };
+        if !alloc {
+            bin.freed = bin.freed.wrapping_add(1);
+            return;
+        }
+        bin.alloc = bin.alloc.wrapping_add(1);
+        if bin.enabled {
+            return;
+        }
+        let used = u64::from(bin.alloc.wrapping_sub(bin.freed));
+        let enable = (b == 0 && bin.alloc > 0x10)
+            || (b < 0x30 && bin.alloc > 0x800)
+            || (b < 0x30 && used > 0x10)
+            || used > 0x40_0000u64.checked_div(wine_bin_size(b)).unwrap_or(0);
+        if enable {
+            bin.enabled = true;
+            if self.compat.get() == 0 {
+                self.compat.set(2);
+            }
+        }
+    }
+
+    /// A block of `size` bytes from a group, when the LFH serves its bin; None otherwise (or when
+    /// no group could be made).
+    pub(super) fn lfh_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
+        let lfh = self.lfh.as_ref()?;
+        let slot = size.checked_add(4 + SLACK)? & !SLACK;
+        if slot > LFH_MAX_BLOCK {
+            return None;
+        }
+        let open = {
+            let l = lfh.borrow();
+            if !l.bins.get(wine_bin(size)).is_some_and(|b| b.enabled) {
+                return None;
+            }
+            l.open.get(&slot).and_then(|s| s.first().copied())
+        };
+        let g = match open {
+            Some(g) => g,
+            None => {
+                let g = self.backend_alloc(mem, 4 + GROUP_SLOTS * slot)?;
+                for i in 0..GROUP_SLOTS {
+                    mem.write::<u32>(g.wrapping_add(4).wrapping_add(i * slot), slot);
+                }
+                let mut l = lfh.borrow_mut();
+                l.groups.insert(
+                    g,
+                    Group {
+                        slot,
+                        free: ALL_FREE,
+                        sizes: [0; GROUP_SLOTS as usize],
+                    },
+                );
+                l.open.entry(slot).or_default().insert(g);
+                g
+            }
+        };
+        let mut l = lfh.borrow_mut();
+        let group = l.groups.get_mut(&g)?;
+        let i = group.free.trailing_zeros();
+        group.free &= !bit(i);
+        if let Some(s) = group.sizes.get_mut(i as usize) {
+            *s = size;
+        }
+        let full = group.free == 0;
+        let addr = group.block(g, i);
+        if full && let Some(s) = l.open.get_mut(&slot) {
+            s.remove(&g);
+        }
+        Some(addr)
+    }
+
+    /// The group holding `addr` and the index of the block whose data `addr` is (None when it
+    /// is inside the group but not a block's data address).
+    pub(super) fn lfh_find(&self, addr: u32) -> Option<(u32, Option<u32>)> {
+        let l = self.lfh.as_ref()?.borrow();
+        let (&g, group) = l.groups.range(..=addr).next_back()?;
+        if addr >= g.saturating_add(group.bytes()) {
+            return None;
+        }
+        let off = addr.wrapping_sub(g);
+        let rel = off.checked_sub(8);
+        let i = rel
+            .filter(|&r| r.checked_rem(group.slot) == Some(0))
+            .and_then(|r| r.checked_div(group.slot));
+        Some((g, i))
+    }
+
+    /// Whether `addr` is a live LFH block; None when it isn't in a group.
+    pub(super) fn lfh_is_live(&self, addr: u32) -> Option<bool> {
+        let (g, i) = self.lfh_find(addr)?;
+        let l = self.lfh.as_ref()?.borrow();
+        Some(i.is_some_and(|i| l.groups.get(&g).is_some_and(|gr| gr.free & bit(i) == 0)))
+    }
+
+    /// The size the LFH block at `addr` was allocated with; None when it isn't one.
+    pub(super) fn lfh_size(&self, addr: u32) -> Option<u32> {
+        let (g, i) = self.lfh_find(addr)?;
+        let l = self.lfh.as_ref()?.borrow();
+        l.groups.get(&g)?.sizes.get(i? as usize).copied()
+    }
+
+    /// Resize the LFH block at `addr` to `size` bytes where it is: Some(true) when the size fits
+    /// its slot, Some(false) when it doesn't (the block is left as it was), None when `addr`
+    /// isn't an LFH block.
+    pub(super) fn lfh_resize(&self, addr: u32, size: u32) -> Option<bool> {
+        let (g, i) = self.lfh_find(addr)?;
+        let i = i?;
+        let mut l = self.lfh.as_ref()?.borrow_mut();
+        let group = l.groups.get_mut(&g)?;
+        if size.checked_add(4).is_none_or(|n| n > group.slot) {
+            return Some(false);
+        }
+        if let Some(s) = group.sizes.get_mut(i as usize) {
+            *s = size;
+        }
+        Some(true)
+    }
+
+    /// Free the LFH block at `addr`: true when `addr` is in a group (freed if it was a live
+    /// block). A group left with no live block stays for the next allocations unless the slot
+    /// size has another such group, as Wine keeps a fully freed group in its bin (one per CPU
+    /// affinity there; here one per size), and is given back to the free list otherwise.
+    // Wine: dlls/ntdll/heap.c heap_free_block_lfh, heap_release_bin_group, group_release
+    pub(super) fn lfh_free(&self, mem: &mut Memory, addr: u32) -> bool {
+        let Some((g, i)) = self.lfh_find(addr) else {
+            return false;
+        };
+        let Some(lfh) = &self.lfh else {
+            return false;
+        };
+        let release = {
+            let mut l = lfh.borrow_mut();
+            let Lfh { groups, open, .. } = &mut *l;
+            let Some(group) = groups.get_mut(&g) else {
+                return false;
+            };
+            let Some(i) = i.filter(|&i| group.free & bit(i) == 0) else {
+                log::warn!(
+                    "heap {:#x}: free of {addr:#x}, not a live LFH block",
+                    self.addr
+                );
+                return true;
+            };
+            group.free |= bit(i);
+            if let Some(s) = group.sizes.get_mut(i as usize) {
+                *s = 0;
+            }
+            let (slot, empty) = (group.slot, group.free == ALL_FREE);
+            let open = open.entry(slot).or_default();
+            open.insert(g);
+            let other_empty = empty
+                && open
+                    .iter()
+                    .any(|&o| o != g && groups.get(&o).is_some_and(|x| x.free == ALL_FREE));
+            if other_empty {
+                open.remove(&g);
+                groups.remove(&g);
+            }
+            other_empty
+        };
+        if release {
+            self.backend_free(mem, g);
+        }
+        true
+    }
+
+    /// `live` (data addresses of the free list's live blocks) with each LFH group replaced by
+    /// its live blocks.
+    pub(super) fn lfh_expand_live(&self, live: Vec<u32>) -> Vec<u32> {
+        let Some(lfh) = &self.lfh else {
+            return live;
+        };
+        let l = lfh.borrow();
+        if l.groups.is_empty() {
+            return live;
+        }
+        let mut out = Vec::with_capacity(live.len());
+        for a in live {
+            match l.groups.get(&a) {
+                Some(group) => out.extend(
+                    (0..GROUP_SLOTS)
+                        .filter(|&i| group.free & bit(i) == 0)
+                        .map(|i| group.block(a, i)),
+                ),
+                None => out.push(a),
+            }
+        }
+        out
+    }
+
+    /// The group whose data starts at `g` (a block of the free list's): its slot size, free
+    /// bits and sizes, for HeapWalk.
+    pub(super) fn lfh_group(&self, g: u32) -> Option<(u32, u32, [u32; GROUP_SLOTS as usize])> {
+        let l = self.lfh.as_ref()?.borrow();
+        let group = l.groups.get(&g)?;
+        Some((group.slot, group.free, group.sizes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wine's BLOCK_SIZE_BIN C_ASSERTs (dlls/ntdll/heap.c 239-246), on block sizes: a request
+    /// of n bytes is the block max(n, 8) + 8.
+    #[test]
+    fn wine_bins() {
+        assert_eq!(wine_bin(0), 0); // block 0x10
+        assert_eq!(wine_bin(9), 1); // block 0x18 (0x11 and up)
+        assert_eq!(wine_bin(0x8000 - 8), 0x7f); // BIN_SIZE_MAX
+        assert_eq!(wine_bin(0x8000 - 7), 0x80);
+        assert_eq!(wine_bin_size(0), 0x10);
+        assert_eq!(wine_bin_size(0x7f), 0x8000);
+    }
+}

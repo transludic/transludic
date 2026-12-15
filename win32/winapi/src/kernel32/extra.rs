@@ -180,12 +180,6 @@ pub fn HeapCompact(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32) -> u32 {
     0
 }
 
-#[win32_derive::dllexport]
-pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
-    set_last_error(259); // ERROR_NO_MORE_ITEMS
-    false
-}
-
 // ---- paths and drives
 
 /// Absolute, normalized Windows path for `name` (relative to the current directory), as
