@@ -30,19 +30,37 @@ fn setup() -> Context {
     ctx
 }
 
-/// A screen DC, with guest memory 0..LOW filled with 0x5a.
+/// A screen DC, with guest memory 0..LOW filled with 0xa5.
 fn screen(ctx: &mut Context) -> HDC {
     crate::guest::write_bytes(&mut ctx.memory, STR, b"DISPLAY\0");
     let dc = gdi32::CreateDCA(ctx, STR, 0, 0, 0);
     assert!(!dc.is_null());
-    crate::guest::write_bytes(&mut ctx.memory, 0, &[0x5a; LOW]);
+    crate::guest::write_bytes(&mut ctx.memory, 0, &[0xa5; LOW]);
     dc
+}
+
+/// A memory DC holding a 32-bit top-down w x h bitmap without pixels, so the blit, DIB and
+/// line paths get past their format checks to the pixel guard.
+fn pixelless(ctx: &mut Context, w: u32, h: u32) -> HDC {
+    let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+    let bare = crate::bitmap_format::Bitmap::new_simple(w, h, 0);
+    let (bmp, _) = gdi32::lock().new_bitmap_handle(bare);
+    assert!(!gdi32::SelectObject(ctx, dc, bmp).is_null());
+    crate::guest::write_bytes(&mut ctx.memory, 0, &[0xa5; LOW]);
+    dc
+}
+
+/// Whether the faked! site starting `what` was hit.
+fn faked_hit(what: &str) -> bool {
+    crate::faked::snapshot()
+        .iter()
+        .any(|&(_, _, w, n)| w.starts_with(what) && n > 0)
 }
 
 fn low_untouched(ctx: &Context) {
     assert_eq!(
         crate::guest::bytes(&ctx.memory, 0, LOW),
-        Some(&[0x5a; LOW][..])
+        Some(&[0xa5; LOW][..])
     );
 }
 
@@ -77,6 +95,12 @@ fn blits_on_a_screen_dc() {
             ctx, scr, 0, 0, 16, 16, mem_dc, 0, 0, 8, 8, SRCCOPY
         ));
         low_untouched(ctx);
+        let bare = pixelless(ctx, 16, 16);
+        assert!(gdi32::BitBlt(ctx, bare, 0, 0, 8, 8, mem_dc, 0, 0, SRCCOPY));
+        assert!(faked_hit("blit into a bitmap without pixels"));
+        assert!(gdi32::BitBlt(ctx, mem_dc, 0, 0, 8, 8, bare, 0, 0, SRCCOPY));
+        assert!(faked_hit("blit from a bitmap without pixels"));
+        low_untouched(ctx);
     });
 }
 
@@ -108,6 +132,28 @@ fn dib_to_device_on_a_screen_dc() {
             let n = gdi32::StretchDIBits(ctx, scr, 0, 0, 8, 8, 0, 0, 8, 8, BITS, BI, 0, SRCCOPY);
             assert_eq!(n, 8);
             low_untouched(ctx);
+            let bare = pixelless(ctx, 16, 16);
+            let n = gdi32::SetDIBitsToDevice(
+                ctx,
+                bare,
+                0,
+                0,
+                8,
+                8,
+                0,
+                0,
+                0,
+                8,
+                Ptr::new(BITS),
+                Ptr::new(BI),
+                0,
+            );
+            assert_eq!(n, 8);
+            assert!(faked_hit("SetDIBitsToDevice into a bitmap without pixels"));
+            let n = gdi32::StretchDIBits(ctx, bare, 0, 0, 8, 8, 0, 0, 8, 8, BITS, BI, 0, SRCCOPY);
+            assert_eq!(n, 8);
+            assert!(faked_hit("blit into a bitmap without pixels"));
+            low_untouched(ctx);
         },
     );
 }
@@ -126,6 +172,12 @@ fn text_and_lines_on_a_screen_dc() {
             gdi32::TextOutA(ctx, scr, 2, 2, STR, 2);
             assert!(gdi32::MoveToEx(ctx, scr, 0, 0, Ptr::new(0)));
             assert!(gdi32::LineTo(ctx, scr, 16, 4));
+            assert!(faked_hit("text or fill drawn into a bitmap without pixels"));
+            low_untouched(ctx);
+            let bare = pixelless(ctx, 16, 16);
+            assert!(gdi32::MoveToEx(ctx, bare, 0, 0, Ptr::new(0)));
+            assert!(gdi32::LineTo(ctx, bare, 15, 3));
+            assert!(faked_hit("LineTo into a bitmap without pixels"));
             low_untouched(ctx);
         },
     );
@@ -142,10 +194,13 @@ fn bitmap_bits_of_the_default_bitmap() {
             let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
             let bmp = gdi32::GetCurrentObject(ctx, dc, OBJ_BITMAP);
             assert!(!bmp.is_null());
-            crate::guest::write_bytes(&mut ctx.memory, 0, &[0x5a; LOW]);
+            crate::guest::write_bytes(&mut ctx.memory, 0, &[0xa5; LOW]);
             crate::guest::write_bytes(&mut ctx.memory, BITS, &[0xff; 4]);
             gdi32::SetBitmapBits(ctx, bmp, 4, BITS);
             gdi32::GetBitmapBits(ctx, bmp, 4, BITS_OUT);
+            assert!(faked_hit(
+                "GetBitmapBits/SetBitmapBits of a bitmap without pixels"
+            ));
             low_untouched(ctx);
         },
     );
