@@ -90,6 +90,13 @@ pub fn StretchBlt(
     let clip = super::draw_clip::DrawClip::of(hdcDest);
     // What is drawn: SRCCOPY into a 32-bit or a 1-bit bitmap, from any source depth
     // read_pixels converts. Anything else draws nothing (faked): Wine does it all.
+    if rop != SRCCOPY {
+        crate::faked::faked!(
+            "gdi32",
+            "StretchBlt/BitBlt with a ROP other than SRCCOPY: nothing drawn"
+        );
+        return true;
+    }
     let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
         DstFormat::Rgb32
     } else if bmp_dst.bit_count == 1 && mono_ddb_dst && bmp_dst.pixels == 0 {

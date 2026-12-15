@@ -193,3 +193,101 @@ fn pen_on_mono_ddb() {
         }
     });
 }
+
+/// BitBlt with ROPs that combine source and destination (Wine: dibdrv copy_rect / mask_rect with
+/// the rop2 of SRCAND (dst & src) and SRCPAINT (dst | src)): an all-ones source under SRCAND and
+/// an all-zeros source under SRCPAINT leave the destination as it was. (Only SRCCOPY is drawn
+/// here; the others draw nothing, faked: what they must never do is draw as SRCCOPY.)
+#[test]
+fn combining_rops_never_copy() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::combining_rops_never_copy"),
+        || {
+            const SRCAND: u32 = 0x0088_00c6;
+            const SRCPAINT: u32 = 0x00ee_0086;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dst_dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let src_dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let (dst, dst_bits) = dib_section(ctx, 32, &[]);
+            gdi32::SelectObject(ctx, dst_dc, dst);
+            let (src, src_bits) = dib_section(ctx, 32, &[]);
+            gdi32::SelectObject(ctx, src_dc, src);
+            for (rop, src_px, name) in [
+                (SRCAND, 0x00ff_ffffu32, "SRCAND"),
+                (SRCPAINT, 0, "SRCPAINT"),
+            ] {
+                for i in 0..256u32 {
+                    ctx.memory.write::<u32>(dst_bits + i * 4, 0x0012_3456);
+                    ctx.memory.write::<u32>(src_bits + i * 4, src_px);
+                }
+                assert!(gdi32::BitBlt(ctx, dst_dc, 0, 0, 16, 16, src_dc, 0, 0, rop));
+                for i in 0..256u32 {
+                    assert_eq!(
+                        ctx.memory.read::<u32>(dst_bits + i * 4),
+                        0x0012_3456,
+                        "{name} 32-bit pixel {i}"
+                    );
+                }
+            }
+            // Into a 1-bit DDB from an all-ones 1-bit DDB under SRCAND: unchanged.
+            let mono_dst = gdi32::CreateBitmap(ctx, 16, 16, 1, 1, 0);
+            gdi32::SelectObject(ctx, dst_dc, mono_dst);
+            for y in 0..16u32 {
+                ctx.memory.write::<u16>(PATTERN + y * 2, 0x0ff0);
+            }
+            assert_eq!(gdi32::SetBitmapBits(ctx, mono_dst, 32, PATTERN), 32);
+            for y in 0..16u32 {
+                ctx.memory.write::<u16>(PATTERN + y * 2, 0xffff);
+            }
+            let mono_src = gdi32::CreateBitmap(ctx, 16, 16, 1, 1, PATTERN);
+            gdi32::SelectObject(ctx, src_dc, mono_src);
+            assert!(gdi32::BitBlt(
+                ctx, dst_dc, 0, 0, 16, 16, src_dc, 0, 0, SRCAND
+            ));
+            assert_eq!(first_word(ctx, dst_dc), 0x0ff0);
+        },
+    );
+}
+
+/// LineTo with a PS_NULL pen (the stock NULL_PEN, which CreatePen(PS_NULL) answers) draws
+/// nothing at any depth and moves the position (Wine: dibdrv null_pen_lines; LineTo TRUE).
+#[test]
+fn null_pen_draws_nothing() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::null_pen_draws_nothing"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        let pens = [
+            gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::NULL_PEN)),
+            gdi32::CreatePen(ctx, 5, 1, gdi32::COLORREF(0x0000ff)), // PS_NULL
+        ];
+        assert_eq!(pens[0], pens[1]);
+        // (bpp, colour table, bytes of bits).
+        let white = [0xffu8, 0xff, 0xff, 0];
+        let black = [0u8, 0, 0, 0];
+        let grey: Vec<[u8; 4]> = (0..=255u8).map(|i| [i, i, i, 0]).collect();
+        for (bpp, table, len) in [
+            (32u16, Vec::new(), 16 * 16 * 4),
+            (1, vec![black, white], 16 * 4),
+            (8, grey, 16 * 16),
+        ] {
+            let (h, bits) = dib_section(ctx, bpp, &table);
+            gdi32::SelectObject(ctx, hdc, h);
+            for i in 0..len {
+                ctx.memory.write::<u8>(bits + i, 0x5a);
+            }
+            for pen in pens {
+                gdi32::SelectObject(ctx, hdc, pen);
+                assert!(gdi32::MoveToEx(ctx, hdc, 0, 0, Ptr::new(0)));
+                assert!(gdi32::LineTo(ctx, hdc, 15, 15));
+                assert!(gdi32::LineTo(ctx, hdc, 0, 15));
+                for i in 0..len {
+                    assert_eq!(ctx.memory.read::<u8>(bits + i), 0x5a, "{bpp} bpp byte {i}");
+                }
+                assert!(gdi32::GetCurrentPositionEx(ctx, hdc, Ptr::new(BUF)));
+                assert_eq!(ctx.memory.read::<[i32; 2]>(BUF), [0, 15]);
+            }
+        }
+    });
+}

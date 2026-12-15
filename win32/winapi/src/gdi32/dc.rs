@@ -601,6 +601,9 @@ fn line_any_depth(
 // provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
+    // The stock NULL_PEN (CreatePen(PS_NULL) answers it too) is stored as a black pen: it is
+    // known by its handle. Wine: dibdrv null_pen_lines draws nothing.
+    let null_pen = super::GetStockObject(ctx, Ok(super::GetStockObjectArg::NULL_PEN));
     let mut state = gdi32::lock();
     // Wine: dlls/gdi32/painting.c LineTo (an unknown DC: FALSE).
     let Some(dc) = state.dcs.get_mut(hdc) else {
@@ -621,6 +624,11 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let Some(dc) = state.dcs.get_mut(hdc) else {
         return false;
     };
+    if dc.pen.0 == null_pen {
+        // A PS_NULL pen: the position moves, nothing is drawn (bounds added above).
+        dc.pos = POINT { x, y };
+        return true;
+    }
     let bitmap = dc.bitmap().clone();
     if bitmap.pixels == 0 {
         // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
