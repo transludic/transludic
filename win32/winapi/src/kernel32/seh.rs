@@ -30,13 +30,13 @@ const RECORD_SIZE: u32 = 80; // EXCEPTION_RECORD: code flags record address npar
 const CONTEXT_SIZE: u32 = 0x2cc;
 // Dispatch state after the record and context: current frame, dispatcher context, the
 // dispatcher's registration frame (next, handler), the vectored handlers' EXCEPTION_POINTERS
-// (record, context), the vectored handler running (its handle), and the critical section a
-// continued exception enters (EnterCriticalSection's raise; 0 for none).
+// (record, context), the vectored handler running (its handle), and whether a vectored handler
+// continuing the exception raises it again (RtlRaiseStatus's loop: 1; 0 for none).
 const STATE_SIZE: u32 = 32;
 const STATE_DISPATCHER_FRAME: u32 = 8;
 const STATE_POINTERS: u32 = 16;
 const STATE_VEH: u32 = 24;
-const STATE_ON_CONTINUE: u32 = 28;
+const STATE_RERAISE: u32 = 28;
 /// How far below the stack a raise puts its record, context and state (64 bytes of slack).
 const RAISE_BELOW: u32 = 0x40 + RECORD_SIZE + CONTEXT_SIZE + STATE_SIZE;
 /// The dispatch state's dispatcher context (its second DWORD), from the record.
@@ -166,21 +166,33 @@ pub(crate) fn raise(
     ret: u32,
     esp_after: u32,
 ) -> u32 {
-    raise_entering(ctx, code, flags, args, ret, esp_after, 0)
+    raise_with(ctx, code, flags, args, ret, esp_after, false)
 }
 
-/// `raise`, for EnterCriticalSection's: a vectored handler continuing the exception resumes
-/// with critical section `cs` entered (0: none), as Wine's RtlEnterCriticalSection goes on to
-/// own the section once RtlRaiseStatus returns.
-// Wine: dlls/ntdll/sync.c RtlEnterCriticalSection (RtlRaiseStatus, then `done:`)
-pub(crate) fn raise_entering(
+/// RtlRaiseStatus (EnterCriticalSection's raise): `raise`, but a vectored handler continuing the
+/// exception doesn't resume the raiser: the same record is dispatched again from the first
+/// vectored handler, as Wine's raise_status loops `for (;;) RtlRaiseException(&rec)` and never
+/// returns.
+// Wine: dlls/ntdll/exception.c raise_status, RtlRaiseStatus
+pub(crate) fn raise_status(
     ctx: &mut Context,
     code: u32,
     flags: u32,
     args: &[u32],
     ret: u32,
     esp_after: u32,
-    cs: u32,
+) -> u32 {
+    raise_with(ctx, code, flags, args, ret, esp_after, true)
+}
+
+fn raise_with(
+    ctx: &mut Context,
+    code: u32,
+    flags: u32,
+    args: &[u32],
+    ret: u32,
+    esp_after: u32,
+    reraise: bool,
 ) -> u32 {
     let below = ctx.cpu.regs.esp.min(esp_after);
     let base = below.wrapping_sub(RAISE_BELOW) & !0xf;
@@ -212,7 +224,7 @@ pub(crate) fn raise_entering(
         base.wrapping_add(RECORD_SIZE),
     );
     ctx.memory
-        .write::<u32>(state.wrapping_add(STATE_ON_CONTINUE), cs);
+        .write::<u32>(state.wrapping_add(STATE_RERAISE), u32::from(reraise));
     call_vectored(ctx, base, 0)
 }
 
@@ -335,11 +347,12 @@ pub fn veh_after_handler(ctx: &mut Context) -> Cont {
         crate::d3dim::heap_free(ctx, handle);
     }
     if ctx.cpu.regs.eax == EXCEPTION_CONTINUE_EXECUTION {
-        let cs = ctx
-            .memory
-            .read::<u32>(state.wrapping_add(STATE_ON_CONTINUE));
-        if cs != 0 {
-            super::sync::cs_entered_after_raise(ctx, cs);
+        if ctx.memory.read::<u32>(state.wrapping_add(STATE_RERAISE)) != 0 {
+            // RtlRaiseStatus never returns: the same record again, from the first handler.
+            // (Wine's loop captures a fresh context there; this one keeps the handler's edits.)
+            log::info!("RaiseException (RtlRaiseStatus, continued): raised again");
+            let to = call_vectored(ctx, base, 0);
+            return ctx.indirect32(to);
         }
         return continue_with_context(ctx, base.wrapping_add(RECORD_SIZE));
     }

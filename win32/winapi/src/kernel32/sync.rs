@@ -227,15 +227,14 @@ pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
         // return address is eip_context. RtlRaiseStatus: no parameters, noncontinuable.
         let esp = ctx.cpu.regs.esp;
         let ret = ctx.cpu.regs.eip_context;
-        // A vectored handler continuing it resumes with the section entered.
-        let handler = super::seh::raise_entering(
+        // RtlRaiseStatus never returns: a vectored handler continuing it gets it again.
+        let handler = super::seh::raise_status(
             ctx,
             status,
             EXCEPTION_NONCONTINUABLE,
             &[],
             ret,
             esp.wrapping_add(8),
-            lpCriticalSection,
         );
         // The wrapper pops 8 bytes (its return address and the argument) when this returns.
         ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(8);
@@ -243,17 +242,6 @@ pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
         return;
     }
     enter_critical_section(ctx, lpCriticalSection);
-}
-
-/// A vectored handler continued the exception EnterCriticalSection raised (seh.rs
-/// veh_after_handler): the caller owns `cs` now, recursion 1, as Wine's RtlEnterCriticalSection
-/// goes on to its `done:` once RtlRaiseStatus returns.
-// Wine: dlls/ntdll/sync.c RtlEnterCriticalSection
-pub(crate) fn cs_entered_after_raise(ctx: &mut Context, cs: u32) {
-    let tid = ctx.thread_id;
-    ctx.memory.write::<u32>(cs.wrapping_add(CS_OWNER), tid);
-    ctx.memory.write::<u32>(cs.wrapping_add(CS_RECURSION), 1);
-    lock_taken();
 }
 
 /// Enter `cs`, waiting while another thread owns it (winapi's own callers: no exception).
