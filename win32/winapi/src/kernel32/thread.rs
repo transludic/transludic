@@ -428,6 +428,11 @@ impl kernel32::State {
                 );
                 continue;
             };
+            // No data: no block (a slot an unloaded DLL freed reads NULL).
+            // Wine: dlls/ntdll/loader.c alloc_thread_tls ("if (!size && !dir->SizeOfZeroFill) continue")
+            if len == 0 && t.zero_fill == 0 {
+                continue;
+            }
             let Some(block) = len
                 .checked_add(t.zero_fill)
                 .and_then(|size| self.process_heap.try_alloc(&mut ctx.memory, size))
@@ -467,6 +472,95 @@ impl kernel32::State {
             return;
         }
         teb_mut(ctx).ThreadLocalStoragePointer = array;
+    }
+}
+
+impl kernel32::State {
+    /// A TLS slot for a DLL loaded at run time (image_file.rs): the first free slot (one an
+    /// unloaded DLL left) or a new one, and in every running thread's ThreadLocalStoragePointer
+    /// array a copy of the template there (the array grown when the slot is new; a thread
+    /// without an array, as when no module had TLS, gets one). Threads made later get theirs
+    /// from alloc_static_tls. None when the process heap is full. 32-bit threads only.
+    // Wine: dlls/ntdll/loader.c alloc_tls_slot (the old array isn't freed: another thread may
+    // still be reading it)
+    // provenance: wine-informed dlls/ntdll/loader.c alloc_tls_slot (slot reuse, per-thread copy)
+    pub(super) fn alloc_tls_slot(&mut self, ctx: &mut Context, t: TlsTemplate) -> Option<u32> {
+        let len = t.end.checked_sub(t.start)?;
+        let size = len.checked_add(t.zero_fill)?;
+        let free = self
+            .static_tls
+            .iter()
+            .position(|s| s.start == 0 && s.end == 0 && s.zero_fill == 0 && s.callbacks == 0);
+        let old_n = self.static_tls.len() as u32;
+        let (slot, n) = match free {
+            Some(i) => (i as u32, old_n),
+            None => (old_n, old_n.checked_add(1)?),
+        };
+        for teb in self.tebs.clone() {
+            let at = teb.wrapping_add(0x2c);
+            let old = ctx.memory.read::<u32>(at);
+            let array = if old == 0 || n > old_n {
+                let new = self
+                    .process_heap
+                    .try_alloc(&mut ctx.memory, n.checked_mul(4)?)?;
+                if !crate::guest::fill(&mut ctx.memory, new, n.saturating_mul(4) as usize, 0)
+                    || (old != 0
+                        && !crate::guest::copy(
+                            &mut ctx.memory,
+                            new,
+                            old,
+                            old_n.saturating_mul(4) as usize,
+                        ))
+                {
+                    log::error!("TLS slot {slot}: array {new:#x} or {old:#x} isn't guest memory");
+                }
+                ctx.memory.write::<u32>(at, new);
+                new
+            } else {
+                old
+            };
+            let block = self.process_heap.try_alloc(&mut ctx.memory, size.max(1))?;
+            if !crate::guest::copy(&mut ctx.memory, block, t.start, len as usize)
+                || !crate::guest::fill(
+                    &mut ctx.memory,
+                    block.wrapping_add(len),
+                    t.zero_fill as usize,
+                    0,
+                )
+            {
+                log::error!(
+                    "TLS slot {slot}: template {:#x}+{len:#x} isn't guest memory",
+                    t.start
+                );
+            }
+            let entry = array.wrapping_add(slot.wrapping_mul(4));
+            let prev = ctx.memory.read::<u32>(entry);
+            ctx.memory.write::<u32>(entry, block);
+            if prev != 0 {
+                self.process_heap.free(&mut ctx.memory, prev);
+            }
+        }
+        match self.static_tls.get_mut(slot as usize) {
+            Some(s) => *s = t,
+            None => self.static_tls.push(t),
+        }
+        Some(slot)
+    }
+
+    /// FreeLibrary of a DLL that had a TLS slot: the slot is free for the next one (threads
+    /// keep their blocks, as Wine's do).
+    // Wine: dlls/ntdll/loader.c free_tls_slot
+    pub(super) fn free_tls_slot(&mut self, slot: u32) {
+        if let Some(s) = self.static_tls.get_mut(slot as usize) {
+            *s = TlsTemplate {
+                start: 0,
+                end: 0,
+                zero_fill: 0,
+                callbacks: 0,
+                base: 0,
+                wide: false,
+            };
+        }
     }
 }
 

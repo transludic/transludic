@@ -1,13 +1,15 @@
-//! DLL files the program loads that are neither translated nor builtin (issue 1570): a data-only
-//! PE image found on disk at run time (no entry point, no imports, no relocations needed), as
-//! Wine's module.c and loader.c tests write and load. The image is mapped section by section
-//! into fresh guest memory (at its ImageBase when free); LoadLibrary of it again, by any name
+//! DLL files the program loads that are neither translated nor builtin (issue 1570): a PE image
+//! found on disk at run time with no code to run, as Wine's module.c and loader.c tests write
+//! and load. The image is laid out section by section (at its ImageBase when free, else
+//! elsewhere with its base relocations applied), its imports bound to builtin DLLs' exports and
+//! its TLS given a slot (loader.c test_import_resolution); LoadLibrary of it again, by any name
 //! that finds the same file, counts a reference, and FreeLibrary unmaps it at the last one.
-//! An image with code to run (an entry point or imports) or that would need relocating is
-//! refused with a faked! line: those need the translator.
+//! An image with code to run (an entry point, imports beside executable sections, TLS
+//! callbacks) is refused with a faked! line: those need the translator.
 // Wine: dlls/ntdll/loader.c load_dll / load_native_dll (find the file, map it, refcount),
-// dlls/ntdll/unix/virtual.c virtual_map_image (headers + sections into the view, zero-filled)
-// provenance: wine-informed dlls/ntdll/loader.c load_dll (search and refcount shape only)
+// import_dll, alloc_tls_slot; dlls/ntdll/unix/virtual.c virtual_map_image (headers + sections
+// into the view, zero-filled; relocation when the base is taken)
+// provenance: wine-informed dlls/ntdll/loader.c load_dll, import_dll, alloc_tls_slot (shape only)
 
 use std::sync::Mutex;
 
@@ -18,6 +20,8 @@ struct Image {
     host: std::path::PathBuf,
     base: u32,
     refs: u32,
+    /// Its TLS slot (kernel32 State::alloc_tls_slot), freed with it.
+    tls_slot: Option<u32>,
 }
 
 static IMAGES: Mutex<Vec<Image>> = Mutex::new(Vec::new());
@@ -51,6 +55,9 @@ fn refused() -> std::sync::MutexGuard<'static, Vec<(String, u32, u64)>> {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+const IMAGE_SCN_CNT_CODE: u32 = 0x20;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
 fn desc(path: &str) -> String {
     format!("image {path}")
@@ -204,8 +211,11 @@ pub(super) fn free(mem: &mut runtime::Memory, base: u32) -> Option<bool> {
         let img = images.remove(i);
         drop(images);
         {
-            // Off PEB->LdrData's lists (Windows: LdrUnloadDll).
-            let state = super::lock();
+            // Off PEB->LdrData's lists (Windows: LdrUnloadDll), its TLS slot free.
+            let mut state = super::lock();
+            if let Some(slot) = img.tls_slot {
+                state.free_tls_slot(slot);
+            }
             super::ldr::remove(mem, &state.process_heap, state.ldr_data, img.base);
         }
         super::state::mappings().remove(img.base, &desc(&img.path));
@@ -284,6 +294,12 @@ struct Headers {
     entry: u32,
     imports: u32,
     relocs: u32,
+    /// The import, base relocation and TLS directories' RVA and size ((0, 0) without one).
+    import_dir: (u32, u32),
+    reloc_dir: (u32, u32),
+    tls_dir: (u32, u32),
+    /// A section holds code (IMAGE_SCN_CNT_CODE or IMAGE_SCN_MEM_EXECUTE).
+    code: bool,
     /// The resource directory's RVA and size (0 without one).
     resources: (u32, u32),
     /// (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData)
@@ -316,7 +332,19 @@ fn parse(d: &[u8]) -> Option<Headers> {
         let at = (i as usize).checked_mul(8)?.checked_add(96)?;
         Some(oh_at(at)? | oh_at(at.checked_add(4)?)?)
     };
+    let rva_size = |i: u32| -> Option<(u32, u32)> {
+        if i >= ndirs {
+            return Some((0, 0));
+        }
+        let at = (i as usize).checked_mul(8)?.checked_add(96)?;
+        Some((oh_at(at)?, oh_at(at.checked_add(4)?)?))
+    };
     let table = oh.checked_add(opt_size)?;
+    let mut code = false;
+    for i in 0..nsec.min(96) {
+        let at = i.checked_mul(40)?.checked_add(table)?.checked_add(36)?;
+        code |= u32_at(d, at)? & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) != 0;
+    }
     let sections = (0..nsec.min(96))
         .map(|i| {
             let h = i.checked_mul(40)?.checked_add(table)?;
@@ -331,6 +359,10 @@ fn parse(d: &[u8]) -> Option<Headers> {
         entry: oh_at(16)?,
         imports: dir(1)?,
         relocs: dir(5)?,
+        import_dir: rva_size(1)?,
+        reloc_dir: rva_size(5)?,
+        tls_dir: rva_size(9)?,
+        code,
         resources: if ndirs > 2 {
             (oh_at(112)?, oh_at(116)?)
         } else {
@@ -379,7 +411,9 @@ pub(super) fn file_has_resource(
     None
 }
 
-/// Map the image file `data` (at Windows path `full`): its base, or the error to set.
+/// Map the image file `data` (at Windows path `full`): its base, or the error to set. The image
+/// is laid out in a host buffer (headers, sections, relocations, bound imports), then copied
+/// into its guest view, so a refusal part way leaves nothing behind but the released range.
 fn map(
     ctx: &mut runtime::Context,
     full: &str,
@@ -389,7 +423,10 @@ fn map(
     let Some(h) = parse(data) else {
         return Err(ERROR_BAD_EXE_FORMAT);
     };
-    if !dont_resolve && (h.entry != 0 || h.imports != 0) {
+    // Only translated DLLs run code: an image with an entry point, or with imports and code,
+    // is refused. Imports with no code (Wine's loader.c test_import_resolution writes one) are
+    // bound below; nothing calls them.
+    if !dont_resolve && (h.entry != 0 || (h.imports != 0 && h.code)) {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
@@ -407,42 +444,30 @@ fn map(
         let mut m = super::state::mappings();
         if h.image_base & 0xffff == 0 && m.reserve_at(d.clone(), h.image_base, size) {
             h.image_base
-        } else if h.relocs != 0 {
-            drop(m);
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "LoadLibrary of a DLL file whose ImageBase is taken and that has relocations: refused (relocation isn't done)"
-            );
-            log::warn!(
-                "LoadLibrary({full}): ImageBase {:#x} taken; relocating isn't done",
-                h.image_base
-            );
-            return Err(ERROR_NOT_ENOUGH_MEMORY);
         } else if m.has_room(size) {
+            // Elsewhere: relocated below when the image has relocations (without any, its
+            // absolute addresses stay as they are, as before).
             m.alloc(d.clone(), size)
         } else {
             return Err(ERROR_NOT_ENOUGH_MEMORY);
         }
     };
-    let Some(view) = crate::guest::bytes_mut(&mut ctx.memory, base, size as usize) else {
+    let release = |err: u32| {
         super::state::mappings().remove(base, &d);
-        return Err(ERROR_NOT_ENOUGH_MEMORY);
+        err
     };
-    view.fill(0);
+    let mut img = vec![0u8; size as usize];
     let mut copy = |to: u32, from: u32, len: u32| {
         let (to, from) = (to as usize, from as usize);
         let len = (len as usize)
-            .min(view.len().saturating_sub(to))
+            .min(img.len().saturating_sub(to))
             .min(data.len().saturating_sub(from));
         // (len fits both by the min above; checked all the same.)
         let (Some(to_end), Some(from_end)) = (to.checked_add(len), from.checked_add(len)) else {
             return;
         };
-        if let (Some(dst), Some(src)) = (view.get_mut(to..to_end), data.get(from..from_end)) {
-            for (d, s) in dst.iter_mut().zip(src) {
-                *d = *s;
-            }
+        if let (Some(dst), Some(src)) = (img.get_mut(to..to_end), data.get(from..from_end)) {
+            dst.copy_from_slice(src);
         }
     };
     copy(0, 0, h.size_of_headers);
@@ -454,14 +479,44 @@ fn map(
         };
         copy(va, raw, len);
     }
+    if base != h.image_base {
+        relocate(&mut img, h.reloc_dir, base.wrapping_sub(h.image_base)).map_err(&release)?;
+    }
+    let tls = if dont_resolve {
+        None
+    } else {
+        tls_template(&img, h.tls_dir, base).map_err(&release)?
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, base, &img) {
+        return Err(release(ERROR_NOT_ENOUGH_MEMORY));
+    }
+    if !dont_resolve {
+        bind_imports(ctx, &img, h.import_dir, base).map_err(&release)?;
+    }
+    // The DLL's TLS slot (Windows: LdrpHandleTlsData; Wine: alloc_tls_slot): its index in the
+    // DWORD at AddressOfIndex, the module's LdrData TlsIndex -1.
+    let mut tls_slot = None;
+    if let Some((t, index_at)) = tls {
+        if ctx.cpu.long_mode() {
+            return Err(release(ERROR_BAD_EXE_FORMAT));
+        }
+        let Some(slot) = super::lock().alloc_tls_slot(ctx, t) else {
+            return Err(release(ERROR_NOT_ENOUGH_MEMORY));
+        };
+        if !crate::guest::write_bytes(&mut ctx.memory, index_at, &slot.to_le_bytes()) {
+            log::error!("LoadLibrary({full}): AddressOfIndex {index_at:#x} isn't guest memory");
+        }
+        tls_slot = Some(slot);
+    }
     images().push(Image {
         path: full.to_string(),
         host: super::resolve_path(full),
         base,
         refs: 1,
+        tls_slot,
     });
     {
-        // On PEB->LdrData's lists (ldr.rs), TlsIndex 0: no TLS is set up.
+        // On PEB->LdrData's lists (ldr.rs); TlsIndex -1 with a TLS slot, else 0.
         let state = super::lock();
         let module = super::ldr::Module {
             base,
@@ -474,13 +529,189 @@ fn map(
             path: full,
             dll: true,
         };
-        super::ldr::add(
+        let entry = super::ldr::add(
             &mut ctx.memory,
             &state.process_heap,
             state.ldr_data,
             &module,
         );
+        if let (Some(e), Some(_)) = (entry, tls_slot) {
+            ctx.memory
+                .write::<u16>(e.wrapping_add(super::ldr::TLS_INDEX), 0xffff);
+        }
     }
-    log::info!("LoadLibrary({full}): data-only image at {base:#x} ({size:#x} bytes)");
+    log::info!("LoadLibrary({full}): image at {base:#x} ({size:#x} bytes)");
     Ok(base)
+}
+
+/// Apply the base relocations in `dir` (RVA, size) to the image laid out in `img`, moved by
+/// `delta`. IMAGE_REL_BASED_HIGHLOW entries are applied and ABSOLUTE ones (padding) skipped;
+/// any other type is refused (ERROR_BAD_EXE_FORMAT). An image without relocations keeps its
+/// absolute addresses, as before (a data-only image's are rarely used).
+// Wine: dlls/ntdll/unix/virtual.c relocate_image / dlls/ntdll/rtl.c LdrProcessRelocationBlock
+// (HIGHLOW adds the delta to the DWORD at page + offset; ABSOLUTE is padding)
+fn relocate(img: &mut [u8], dir: (u32, u32), delta: u32) -> Result<(), u32> {
+    let (rva, size) = dir;
+    if rva == 0 || size == 0 {
+        return Ok(());
+    }
+    let mut at = rva as usize;
+    let end = (rva as usize).saturating_add(size as usize).min(img.len());
+    while at.saturating_add(8) <= end {
+        let (Some(page), Some(block)) = (u32_at(img, at), u32_at(img, at.saturating_add(4))) else {
+            break;
+        };
+        if block < 8 {
+            break;
+        }
+        let entries = (block.saturating_sub(8) / 2) as usize;
+        for i in 0..entries {
+            let Some(e) = u16_at(
+                img,
+                at.saturating_add(8).saturating_add(i.saturating_mul(2)),
+            ) else {
+                return Err(ERROR_BAD_EXE_FORMAT);
+            };
+            match e >> 12 {
+                0 => {} // IMAGE_REL_BASED_ABSOLUTE
+                3 => {
+                    // IMAGE_REL_BASED_HIGHLOW
+                    let target = (page as usize).saturating_add(usize::from(e & 0xfff));
+                    let v = u32_at(img, target).ok_or(ERROR_BAD_EXE_FORMAT)?;
+                    put32(img, target, v.wrapping_add(delta));
+                }
+                kind => {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "LoadLibrary of a relocated DLL file with a base relocation type other than HIGHLOW: refused (ERROR_BAD_EXE_FORMAT)"
+                    );
+                    log::warn!("LoadLibrary: relocation type {kind} isn't applied; refused");
+                    return Err(ERROR_BAD_EXE_FORMAT);
+                }
+            }
+        }
+        at = at.saturating_add(block as usize);
+    }
+    Ok(())
+}
+
+fn put32(img: &mut [u8], at: usize, v: u32) {
+    if let Some(d) = img.get_mut(at..at.saturating_add(4)) {
+        d.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Bind the imports of the image mapped at `base` (`img`: its bytes, the directory in `dir`)
+/// into its import address tables: each name or ordinal looked up with GetProcAddress in a
+/// builtin DLL. A DLL that isn't builtin is ERROR_MOD_NOT_FOUND (another DLL file would need its
+/// own load: refused), a missing export ERROR_PROC_NOT_FOUND; either fails the load (Windows:
+/// STATUS_DLL_NOT_FOUND, STATUS_PROCEDURE_NOT_FOUND).
+// Wine: dlls/ntdll/loader.c import_dll (the lookup table is OriginalFirstThunk, else
+// FirstThunk; IMAGE_ORDINAL_FLAG32 marks an ordinal; a name entry is a hint WORD then the
+// name), find_named_export / find_ordinal_export
+fn bind_imports(
+    ctx: &mut runtime::Context,
+    img: &[u8],
+    dir: (u32, u32),
+    base: u32,
+) -> Result<(), u32> {
+    let (rva, _) = dir;
+    if rva == 0 {
+        return Ok(());
+    }
+    for i in 0..img.len() / 20 {
+        let at = (rva as usize).saturating_add(i.saturating_mul(20));
+        let field = |off: usize| u32_at(img, at.saturating_add(off)).ok_or(ERROR_BAD_EXE_FORMAT);
+        let (oft, name, iat) = (field(0)?, field(12)?, field(16)?);
+        if name == 0 && iat == 0 {
+            break;
+        }
+        let dll = img
+            .get(name as usize..)
+            .and_then(|s| s.split(|&b| b == 0).next())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .ok_or(ERROR_BAD_EXE_FORMAT)?;
+        let Some(module) = super::lock().dlls.module_handle(&dll) else {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "LoadLibrary of a DLL file importing from a DLL that isn't builtin: refused (ERROR_MOD_NOT_FOUND)"
+            );
+            log::warn!("LoadLibrary: import from {dll}, not a builtin DLL; refused");
+            return Err(ERROR_MOD_NOT_FOUND);
+        };
+        let lookup = if oft != 0 { oft } else { iat };
+        for j in 0..img.len() / 4 {
+            let entry = u32_at(img, (lookup as usize).saturating_add(j.saturating_mul(4)))
+                .ok_or(ERROR_BAD_EXE_FORMAT)?;
+            if entry == 0 {
+                break;
+            }
+            // An ordinal, or the name after the hint WORD (in the mapped image).
+            let name = if entry & 0x8000_0000 != 0 {
+                entry & 0xffff
+            } else {
+                base.wrapping_add(entry).wrapping_add(2)
+            };
+            let addr = super::GetProcAddress(ctx, module, crate::Ptr::new(name));
+            if addr == 0 {
+                log::warn!("LoadLibrary: import {dll} entry {entry:#x} not found; refused");
+                return Err(ERROR_PROC_NOT_FOUND);
+            }
+            let slot = base
+                .wrapping_add(iat)
+                .wrapping_add((j as u32).wrapping_mul(4));
+            if !crate::guest::write_bytes(&mut ctx.memory, slot, &addr.to_le_bytes()) {
+                return Err(ERROR_BAD_EXE_FORMAT);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The image's TLS directory (in `dir`) as a template, with where its index goes
+/// (AddressOfIndex), when it has TLS data; None without. TLS callbacks would need to run:
+/// refused (ERROR_MOD_NOT_FOUND).
+// Wine: dlls/ntdll/loader.c alloc_tls_slot (no data, zero fill or callbacks: no slot)
+fn tls_template(
+    img: &[u8],
+    dir: (u32, u32),
+    base: u32,
+) -> Result<Option<(super::TlsTemplate, u32)>, u32> {
+    let (rva, _) = dir;
+    if rva == 0 {
+        return Ok(None);
+    }
+    let field =
+        |off: usize| u32_at(img, (rva as usize).saturating_add(off)).ok_or(ERROR_BAD_EXE_FORMAT);
+    let (start, end, index_at, callbacks, zero_fill) =
+        (field(0)?, field(4)?, field(8)?, field(12)?, field(16)?);
+    if end < start {
+        return Err(ERROR_BAD_EXE_FORMAT);
+    }
+    if start == end && zero_fill == 0 && callbacks == 0 {
+        return Ok(None);
+    }
+    let first_callback = callbacks
+        .checked_sub(base)
+        .and_then(|r| u32_at(img, r as usize))
+        .unwrap_or(0);
+    if callbacks != 0 && first_callback != 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "LoadLibrary of a DLL file with TLS callbacks found at run time: refused (ERROR_MOD_NOT_FOUND); its code isn't translated"
+        );
+        return Err(ERROR_MOD_NOT_FOUND);
+    }
+    let t = super::TlsTemplate {
+        start,
+        end,
+        zero_fill,
+        callbacks,
+        base,
+        wide: false,
+    };
+    Ok(Some((t, index_at)))
 }

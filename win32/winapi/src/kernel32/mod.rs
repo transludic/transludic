@@ -153,6 +153,8 @@ mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]
+mod tests_load_imports;
+#[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
 mod tests_minor;

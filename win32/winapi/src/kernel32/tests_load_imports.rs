@@ -1,0 +1,232 @@
+//! LoadLibrary of a DLL file with imports and TLS but no code: kernel32 tests loader.c
+//! test_import_resolution case 0 (2417-2430) writes one (imports CreateEventA from kernel32 by
+//! name, a TLS directory whose AddressOfIndex the loader fills, base relocations, no entry
+//! point) and loads it. Windows binds the import to GetProcAddress's answer, gives the DLL a TLS
+//! slot (index < 32, written as a DWORD) holding a copy of its TLS data in the thread's
+//! ThreadLocalStoragePointer array, and marks its LdrData entry TlsIndex -1 (check_tls_index).
+//! SetFilePointer, which writes the file, waits on check 2419.
+// provenance: wine-data dlls/kernel32/tests/loader.c test_import_resolution (layout and test expectations)
+
+use super::*;
+use crate::Ptr;
+use crate::test_util::in_own_process;
+
+use super::tests_load_file::{dll_image, set32, setup};
+
+/// struct imports of loader.c (i386 layout) at RVA 0x1000, the section's start.
+const DATA: u32 = 0x1000;
+const DESCR: u32 = 0; // IMAGE_IMPORT_DESCRIPTOR descr[2]
+const ORIGINAL_THUNKS: u32 = 40;
+const THUNKS: u32 = 48;
+const MODULE: u32 = 56; // char module[16]
+const FUNCTION: u32 = 72; // { WORD hint; char name[32]; }
+const TLS: u32 = 108; // IMAGE_TLS_DIRECTORY32
+const TLS_DATA: u32 = 140; // char tls_data[16]
+const TLS_INDEX: u32 = 156; // SHORT tls_index, tls_index_hi
+const REL: u32 = 244; // IMAGE_BASE_RELOCATION + USHORT type_off[32]
+const SIZE: u32 = 316;
+const IMAGE_BASE: u32 = 0x1000_0000;
+
+/// loader.c's image for test 0: imports, TLS and relocations; .text holds initialized data,
+/// read/write, no execute; DYNAMIC_BASE; no entry point.
+fn import_image() -> Vec<u8> {
+    let mut f = dll_image();
+    let oh = 0x40 + 24;
+    let sh = oh + 0xe0;
+    let raw = 0x1000usize; // the section's data in the file
+    set32(&mut f, sh + 16, SIZE); // SizeOfRawData
+    set32(&mut f, sh + 20, raw as u32); // PointerToRawData
+    set32(&mut f, sh + 8, SIZE); // VirtualSize
+    set32(&mut f, sh + 36, 0xc000_0040); // INITIALIZED_DATA | MEM_READ | MEM_WRITE
+    set32(&mut f, oh + 92, 16); // NumberOfRvaAndSizes
+    let dir = |f: &mut Vec<u8>, i: usize, rva: u32, size: u32| {
+        set32(f, oh + 96 + 8 * i, rva);
+        set32(f, oh + 100 + 8 * i, size);
+    };
+    dir(&mut f, 1, DATA + DESCR, 40);
+    dir(&mut f, 9, DATA + TLS, 24);
+    let at = |off: u32| raw + off as usize;
+    set32(&mut f, at(DESCR), DATA + ORIGINAL_THUNKS); // OriginalFirstThunk
+    set32(&mut f, at(DESCR + 12), DATA + MODULE); // Name
+    set32(&mut f, at(DESCR + 16), DATA + THUNKS); // FirstThunk
+    f[at(MODULE)..at(MODULE) + 12].copy_from_slice(b"kernel32.dll");
+    f[at(FUNCTION) + 2..at(FUNCTION) + 14].copy_from_slice(b"CreateEventA");
+    set32(&mut f, at(ORIGINAL_THUNKS), DATA + FUNCTION);
+    set32(&mut f, at(THUNKS), 0xdead_beef);
+    set32(&mut f, at(TLS), IMAGE_BASE + DATA + TLS_DATA); // StartAddressOfRawData
+    set32(&mut f, at(TLS + 4), IMAGE_BASE + DATA + TLS_DATA + 16); // EndAddressOfRawData
+    set32(&mut f, at(TLS + 8), IMAGE_BASE + DATA + TLS_INDEX); // AddressOfIndex
+    f[at(TLS_DATA)..at(TLS_DATA) + 11].copy_from_slice(b"hello world");
+    set32(&mut f, at(TLS_INDEX), 9999 | 9999 << 16);
+    // Relocations of the three TLS addresses (HIGHLOW), padded to an even count.
+    set32(&mut f, at(REL), DATA); // VirtualAddress
+    set32(&mut f, at(REL + 4), 8 + 4 * 2); // SizeOfBlock
+    for (i, field) in [TLS, TLS + 4, TLS + 8].into_iter().enumerate() {
+        let e = (3u16 << 12 | field as u16).to_le_bytes();
+        f[at(REL + 8) + 2 * i..at(REL + 8) + 2 * i + 2].copy_from_slice(&e);
+    }
+    dir(&mut f, 5, DATA + REL, 16);
+    f
+}
+
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, u) in s.encode_utf16().chain(std::iter::once(0)).enumerate() {
+        ctx.memory.write::<u16>(addr.wrapping_add(2 * i as u32), u);
+    }
+}
+
+/// A thread (TEB at `teb`, no TLS array yet: the program had no static TLS), LdrData at `ldr`.
+fn thread_and_loader(ctx: &mut runtime::Context, teb: u32, ldr: u32) {
+    let mut state = lock();
+    state.process_heap = crate::heap::Heap::new(0x8000, 0x8000);
+    assert!(super::ldr::init(&mut ctx.memory, ldr));
+    state.ldr_data = ldr;
+    state.tebs.push(teb);
+    ctx.cpu.regs.fs_base = teb;
+}
+
+/// The TlsIndex of the LdrData entry for `base`.
+fn ldr_tls_index(ctx: &runtime::Context, ldr: u32, base: u32) -> Option<u16> {
+    let head = ldr + 0x0c;
+    let mut link = ctx.memory.read::<u32>(head);
+    for _ in 0..16 {
+        if link == head {
+            return None;
+        }
+        if ctx.memory.read::<u32>(link + 0x18) == base {
+            return Some(ctx.memory.read::<u16>(link + 0x3a));
+        }
+        link = ctx.memory.read::<u32>(link);
+    }
+    None
+}
+
+/// loader.c 2418-2428: the load succeeds; the thunk is GetProcAddress(kernel32, CreateEventA);
+/// tls_index < 32 with its high half 0; ThreadLocalStoragePointer[tls_index] is "hello world";
+/// check_tls_index: TlsIndex -1. Here the image can't sit at its ImageBase (past the 4 MiB of
+/// memory), so its relocations are applied too (the TLS addresses).
+#[test]
+fn dll_file_with_imports_and_tls_loads() {
+    in_own_process(
+        concat!(module_path!(), "::dll_file_with_imports_and_tls_loads"),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32loadimports", import_image());
+            let (teb, ldr) = (0x3000, 0x3800);
+            thread_and_loader(&mut ctx, teb, ldr);
+            register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
+            put_a(&mut ctx, 0x1000, b"kernel32.dll\0");
+            put_a(&mut ctx, 0x1020, b"CreateEventA\0");
+            let k32 = GetModuleHandleA(&mut ctx, Ptr::new(0x1000));
+            let expect = GetProcAddress(&mut ctx, k32, Ptr::new(0x1020));
+            assert_ne!(expect, 0);
+
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            set_last_error(0xdead_beef);
+            let m = LoadLibraryW(&mut ctx, Ptr::new(0x1100));
+            assert_ne!(m, 0, "failed to load err {}", last_error());
+            let ptr = m + DATA;
+            assert_eq!(ctx.memory.read::<u32>(ptr + THUNKS), expect, "thunk");
+            let index = ctx.memory.read::<u16>(ptr + TLS_INDEX);
+            assert!(index < 32, "wrong tls index {index}");
+            assert_eq!(
+                ctx.memory.read::<u16>(ptr + TLS_INDEX + 2),
+                0,
+                "tls_index_hi"
+            );
+            let array = ctx.memory.read::<u32>(teb + 0x2c);
+            assert_ne!(array, 0, "ThreadLocalStoragePointer");
+            let block = ctx.memory.read::<u32>(array + 4 * u32::from(index));
+            assert_eq!(ctx.memory.read_str(block), "hello world");
+            assert_eq!(ldr_tls_index(&ctx, ldr, m), Some(0xffff), "TlsIndex");
+            assert!(FreeLibrary(&mut ctx, m));
+            assert_eq!(ldr_tls_index(&ctx, ldr, m), None);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// The slot an unloaded DLL left is reused by the next (Wine alloc_tls_slot looks for a free
+/// tls_dirs entry first), and a thread's TLS array keeps the other slots' blocks.
+#[test]
+fn tls_slot_is_reused_after_free_library() {
+    in_own_process(
+        concat!(module_path!(), "::tls_slot_is_reused_after_free_library"),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32loadtlsreuse", import_image());
+            let (teb, ldr) = (0x3000, 0x3800);
+            thread_and_loader(&mut ctx, teb, ldr);
+            register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            let m = LoadLibraryW(&mut ctx, Ptr::new(0x1100));
+            assert_ne!(m, 0, "failed to load err {}", last_error());
+            let first = ctx.memory.read::<u16>(m + DATA + TLS_INDEX);
+            assert!(FreeLibrary(&mut ctx, m));
+            let m = LoadLibraryW(&mut ctx, Ptr::new(0x1100));
+            assert_ne!(m, 0, "failed to load err {}", last_error());
+            assert_eq!(ctx.memory.read::<u16>(m + DATA + TLS_INDEX), first);
+            assert!(FreeLibrary(&mut ctx, m));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// An import whose export isn't there fails the load with ERROR_PROC_NOT_FOUND, and one from a
+/// DLL that isn't loaded with ERROR_MOD_NOT_FOUND (Windows: STATUS_PROCEDURE_NOT_FOUND,
+/// STATUS_DLL_NOT_FOUND; Wine: dlls/ntdll/loader.c import_dll); nothing stays loaded.
+#[test]
+fn unresolved_import_fails_the_load() {
+    in_own_process(
+        concat!(module_path!(), "::unresolved_import_fails_the_load"),
+        || {
+            let (mut ctx, dir) = setup("winapi-k32loadnoproc", import_image());
+            thread_and_loader(&mut ctx, 0x3000, 0x3800);
+            register_export("kernel32.dll", "CloseHandle", 0x7777_1000);
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            set_last_error(0xdead_beef);
+            assert_eq!(LoadLibraryW(&mut ctx, Ptr::new(0x1100)), 0);
+            assert_eq!(last_error(), 127);
+            assert_eq!(GetModuleHandleW(&mut ctx, Ptr::new(0x1100)), 0);
+
+            let mut image = import_image();
+            image[0x1000 + MODULE as usize..0x1000 + MODULE as usize + 12]
+                .copy_from_slice(b"nothere1.dll");
+            let file = dir.join("1").join("winetestdll.dll");
+            host::fs::remove_file(&file).expect("delete");
+            std::fs::write(&file, image).expect("rewrite");
+            set_last_error(0xdead_beef);
+            assert_eq!(LoadLibraryW(&mut ctx, Ptr::new(0x1100)), 0);
+            assert_eq!(last_error(), 126);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
+    for (i, b) in s.iter().enumerate() {
+        ctx.memory.write::<u8>(addr.wrapping_add(i as u32), *b);
+    }
+}
+
+/// An image with imports and an executable section is still refused (its code would run
+/// untranslated), as is one with an entry point: ERROR_MOD_NOT_FOUND, faked "LoadLibrary of a
+/// DLL file with code (an entry point or imports) found at run time".
+#[test]
+fn dll_file_with_imports_and_code_is_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dll_file_with_imports_and_code_is_refused"
+        ),
+        || {
+            let mut image = import_image();
+            set32(&mut image, 0x40 + 24 + 0xe0 + 36, 0xe000_0020); // CNT_CODE | MEM_EXECUTE | RW
+            let (mut ctx, dir) = setup("winapi-k32loadimportcode", image);
+            thread_and_loader(&mut ctx, 0x3000, 0x3800);
+            register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            assert_eq!(LoadLibraryW(&mut ctx, Ptr::new(0x1100)), 0);
+            assert_eq!(last_error(), 126);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
