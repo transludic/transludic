@@ -550,6 +550,70 @@ fn strided_garbage_count_is_refused_and_vertices_padded() {
     );
 }
 
+/// Issue 1852: a garbage strided count under the 64 MB pack cap but past what the heap holds
+/// (10 MB of vertices against a 4 MB heap) is DDERR_OUTOFMEMORY, not a host panic in the
+/// guest-heap allocation; a garbage index count is refused before any index is copied.
+#[test]
+fn strided_draw_past_the_heap_is_out_of_memory() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::strided_draw_past_the_heap_is_out_of_memory"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            fill(ctx, STRIDED, 96, 0);
+            w32(ctx, STRIDED, POS); // position, stride 0
+            w32(ctx, STRIDED + 16, COL); // diffuse, stride 0
+            let dd = new_dd(ctx);
+            let d = device3(ctx, dd);
+            assert_eq!(
+                IDirect3DDevice3::DrawPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    0x8_0000,
+                    0
+                ),
+                0x8007_000e
+            );
+            assert_eq!(
+                IDirect3DDevice3::DrawIndexedPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    3,
+                    IDX,
+                    0x4000_0000,
+                    0
+                ),
+                0x8007_000e
+            );
+            // The device still draws afterwards (nothing was left allocated or locked).
+            fill(ctx, IDX, 6, 0);
+            assert_eq!(
+                IDirect3DDevice3::DrawIndexedPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    3,
+                    IDX,
+                    3,
+                    0
+                ),
+                0
+            );
+        },
+    );
+}
+
 /// A buffer past the 64 MB cap or wrapping, of 65535+ vertices: D3DERR_TOOMANYVERTICES, the
 /// out pointer NULL (the Windows drivers' 16-bit-index limit that Wine's ddraw4.c
 /// test_draw_timing accepts before retrying with 65534).

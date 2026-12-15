@@ -333,9 +333,23 @@ pub fn draw_host(
     indices: Option<&[u16]>,
     flags: u32,
 ) -> u32 {
-    let vlen = verts.len() as u32;
-    let ilen = indices.map_or(0, |i| (i.len() as u32).wrapping_mul(2));
-    let at = heap_alloc(ctx, vlen.saturating_add(ilen).max(4));
+    // Guest-sized (a garbage strided count can reach MAX_STRIDED_BYTES): a request the heap
+    // can't give is DDERR_OUTOFMEMORY, as Wine's wined3d_streaming_buffer_map failing.
+    let Some(vlen) = u32::try_from(verts.len()).ok() else {
+        return DDERR_OUTOFMEMORY;
+    };
+    let Some(total) = indices
+        .map_or(Some(0u32), |i| u32::try_from(i.len()).ok()?.checked_mul(2))
+        .and_then(|ilen| vlen.checked_add(ilen))
+    else {
+        return DDERR_OUTOFMEMORY;
+    };
+    let Some(at) = try_heap_alloc(ctx, total.max(4)) else {
+        log::warn!(
+            "d3dim draw: {total} bytes of vertices and indices: heap full, DDERR_OUTOFMEMORY"
+        );
+        return DDERR_OUTOFMEMORY;
+    };
     crate::guest::write_bytes(&mut ctx.memory, at, verts);
     let idx = indices.map(|i| {
         let bytes: Vec<u8> = i.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -2181,21 +2195,28 @@ fn draw_strided(
     let idx: Option<Vec<u16>> = match indices {
         None => None,
         Some((at, n)) => {
+            // Bounded like the vertices: a garbage index count is DDERR_OUTOFMEMORY (Wine's
+            // index streaming-buffer map fails), not a host allocation of up to 4 GB.
             let len = (n as usize).saturating_mul(2);
+            if len > MAX_STRIDED_BYTES {
+                log::warn!("{name}: {n} indices: too many to copy, DDERR_OUTOFMEMORY");
+                return DDERR_OUTOFMEMORY;
+            }
             let Some(b) = crate::guest::bytes(&ctx.memory, at, len) else {
                 crate::guest::bad_pointer(name, at);
                 return DDERR_INVALIDPARAMS;
             };
-            Some(
-                b.chunks_exact(2)
-                    .map(|c| {
-                        u16::from_le_bytes([
-                            c.first().copied().unwrap_or(0),
-                            c.get(1).copied().unwrap_or(0),
-                        ])
-                    })
-                    .collect(),
-            )
+            let mut v: Vec<u16> = Vec::new();
+            if v.try_reserve_exact(n as usize).is_err() {
+                return DDERR_OUTOFMEMORY;
+            }
+            v.extend(b.chunks_exact(2).map(|c| {
+                u16::from_le_bytes([
+                    c.first().copied().unwrap_or(0),
+                    c.get(1).copied().unwrap_or(0),
+                ])
+            }));
+            Some(v)
         }
     };
     draw_host(ctx, id, prim, fvf, &verts, count, idx.as_deref(), flags)

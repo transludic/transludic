@@ -212,6 +212,18 @@ pub(crate) fn heap_alloc(ctx: &mut Context, size: u32) -> u32 {
     a
 }
 
+/// `heap_alloc`, or None when the process heap can't give `size` bytes (a guest-sized request
+/// that must not panic the host: draw_host's packed vertices and indices).
+pub(crate) fn try_heap_alloc(ctx: &mut Context, size: u32) -> Option<u32> {
+    let a = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, size.max(4))?;
+    if let Some(b) = crate::guest::bytes_mut(&mut ctx.memory, a, size.max(4) as usize) {
+        b.fill(0);
+    }
+    Some(a)
+}
+
 pub(crate) fn heap_free(ctx: &mut Context, addr: u32) {
     crate::kernel32::lock()
         .process_heap
