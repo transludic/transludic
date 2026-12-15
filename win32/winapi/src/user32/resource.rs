@@ -125,8 +125,9 @@ fn bitmap_from_file(ctx: &mut Context, name: &str) -> HANDLE {
     kernel32::set_last_error(0);
     let u32_at = |o: usize| {
         bytes
-            .get(o..o + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .get(o..o.checked_add(4)?)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
     };
     if bytes.get(..2) != Some(b"BM".as_slice()) {
         return HANDLE::null();
@@ -155,9 +156,12 @@ fn bitmap_from_file(ctx: &mut Context, name: &str) -> HANDLE {
     // The packed DIB as parse reads it: the header and color table, then the bits from
     // bfOffBits (counted from the file's start) when it is set.
     // (parse's bits start right after the color table: their offset in `info`.)
-    let table_end = after_table.as_ptr() as usize - info.as_ptr() as usize;
+    let table_end = (after_table.as_ptr() as usize).saturating_sub(info.as_ptr() as usize);
     let off = u32_at(10).unwrap_or(0) as usize;
-    let mut dib = info[..table_end].to_vec();
+    let Some(head) = info.get(..table_end) else {
+        return HANDLE::null();
+    };
+    let mut dib = head.to_vec();
     if off != 0 {
         dib.extend_from_slice(bytes.get(off..).unwrap_or_default());
     } else {
