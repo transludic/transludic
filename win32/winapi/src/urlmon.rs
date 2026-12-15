@@ -132,9 +132,12 @@ pub fn CopyStgMedium(ctx: &mut Context, src: u32, dst: u32) -> u32 {
                 else {
                     return E_OUTOFMEMORY;
                 };
-                let Some(block) =
-                    crate::guest::bytes(&ctx.memory, data, size as usize).map(<[u8]>::to_vec)
-                else {
+                // A moveable HGLOBAL's memory is GlobalLock's (Wine: GlobalLock, memcpy).
+                let from = kernel32::GlobalLock(ctx, data);
+                let block =
+                    crate::guest::bytes(&ctx.memory, from, size as usize).map(<[u8]>::to_vec);
+                kernel32::GlobalUnlock(ctx, data);
+                let Some(block) = block else {
                     return E_POINTER;
                 };
                 crate::guest::write_bytes(&mut ctx.memory, copy, &block);

@@ -331,26 +331,12 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 
 // --- memory and strings ---------------------------------------------------------------------
 
-/// Local memory is global memory (fixed: handle = pointer).
+/// LocalAlloc: a fixed block's pointer (a 0-byte one allowed) or a moveable block's handle
+/// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
+// Wine: dlls/kernelbase/memory.c LocalAlloc
 #[win32_derive::dllexport]
 pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
-    // Wine: dlls/kernelbase/memory.c LocalAlloc -> RtlAllocateHeap: a heap that can't hold the
-    // size is NULL with ERROR_NOT_ENOUGH_MEMORY (issue 1086: the heap's alloc panicked).
-    let Some(ptr) = lock().process_heap.try_alloc(&mut ctx.memory, uBytes) else {
-        set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
-        return 0;
-    };
-    if uFlags & 0x40 != 0 {
-        // LMEM_ZEROINIT
-        crate::guest::fill(&mut ctx.memory, ptr, uBytes as usize, 0);
-    }
-    if uFlags & 0x2 != 0 {
-        // LMEM_MOVEABLE: GlobalReAlloc's in-place rule (heap.rs MOVEABLE).
-        super::heap::moveable_alloc(ptr);
-    } else {
-        super::heap::moveable_free(ptr); // (an address a freed moveable block had)
-    }
-    ptr
+    super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
 
 #[win32_derive::dllexport]

@@ -28,6 +28,7 @@ mod fls;
 mod format_msg;
 mod ftime;
 mod heap;
+mod hlocal;
 mod image_file;
 mod iocb;
 mod ldr;
@@ -152,6 +153,8 @@ mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
+mod tests_hlocal;
+#[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_load_file;
@@ -211,6 +214,8 @@ mod tests_tlj6;
 mod tests_tlj_review;
 #[cfg(test)]
 mod tests_valloc_fileview;
+#[cfg(test)]
+mod tests_veh;
 #[cfg(test)]
 mod tests_volguid;
 #[cfg(test)]
