@@ -312,3 +312,66 @@ fn heap_summary_counts_live_blocks() {
         },
     );
 }
+
+/// The hits of the faked! site whose text starts with `what` (crate::faked::snapshot).
+fn faked_hits(what: &str) -> u64 {
+    crate::faked::snapshot()
+        .into_iter()
+        .filter(|(_, _, w, _)| w.starts_with(what))
+        .map(|(_, _, _, n)| n)
+        .sum()
+}
+
+/// A fixed heap's HeapReAlloc to a large block moves it, so it is refused as HeapAlloc's
+/// (Wine: RtlReAllocateHeap falls back to an allocation, heap_allocate_large's allocate_region
+/// refuses a heap that isn't growable): NULL, ERROR_NOT_ENOUGH_MEMORY, the old block kept.
+/// Every fixed-heap refusal is counted for triage (faked!), and HEAP_GENERATE_EXCEPTIONS, on
+/// the heap or on the call, is logged as the exception not raised.
+#[test]
+fn fixed_heap_realloc_to_a_large_block_and_refusals_are_counted() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::fixed_heap_realloc_to_a_large_block_and_refusals_are_counted"
+        ),
+        || {
+            let mut ctx = heap_context();
+            let alloc_size = 0x8000 * 4;
+            // HEAP_GENERATE_EXCEPTIONS (4) on the heap.
+            let heap = HeapCreate(&mut ctx, 4, 8 * alloc_size, 8 * alloc_size);
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x100);
+            assert_ne!(p, 0);
+            ctx.memory.write::<u32>(p, 0x1234_5678);
+            let fixed = "HeapAlloc/HeapReAlloc: a full fixed-size heap";
+            let gen_exc = "HEAP_GENERATE_EXCEPTIONS: a failed HeapAlloc";
+            let (fixed0, exc0) = (faked_hits(fixed), faked_hits(gen_exc));
+            set_last_error(0xdead_beef);
+            let r = HeapReAlloc(
+                &mut ctx,
+                heap,
+                HEAP_FLAGS::empty(),
+                Ptr::new(p),
+                4 * alloc_size,
+            );
+            assert_eq!(r, 0);
+            assert_eq!(last_error(), ERROR_NOT_ENOUGH_MEMORY);
+            assert_eq!(HeapSize(&mut ctx, heap, 0, Ptr::new(p)), 0x100);
+            assert_eq!(ctx.memory.read::<u32>(p), 0x1234_5678);
+            assert_eq!(faked_hits(fixed), fixed0 + 1);
+            assert_eq!(faked_hits(gen_exc), exc0 + 1);
+            assert!(HeapDestroy(&mut ctx, heap));
+
+            // No HEAP_GENERATE_EXCEPTIONS on the heap: the call's flag alone counts.
+            let heap = HeapCreate(&mut ctx, 0, alloc_size, alloc_size);
+            let big = alloc_size - 0x400;
+            assert_eq!(HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), big), 0);
+            assert_eq!(faked_hits(gen_exc), exc0 + 1);
+            assert_eq!(faked_hits(fixed), fixed0 + 2);
+            assert_eq!(
+                HeapAlloc(&mut ctx, heap, HEAP_FLAGS::GENERATE_EXCEPTIONS, big),
+                0
+            );
+            assert_eq!(faked_hits(gen_exc), exc0 + 2);
+        },
+    );
+}

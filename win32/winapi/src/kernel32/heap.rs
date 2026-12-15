@@ -30,11 +30,30 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// here isn't supported (kernel32::seh raises only from raw builtins), so it returns NULL too.
 fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // HEAP_GENERATE_EXCEPTIONS on the call or given to HeapCreate (Wine: RtlAllocateHeap's
+    // heap_set_status raises STATUS_NO_MEMORY for either).
+    let exceptions =
+        flags.contains(HEAP_FLAGS::GENERATE_EXCEPTIONS) || generates_exceptions(heap.addr);
+    if exceptions {
+        crate::faked::faked!(
+            "kernel32",
+            "HEAP_GENERATE_EXCEPTIONS: a failed HeapAlloc/HeapReAlloc returns NULL instead of raising STATUS_NO_MEMORY (not a raw builtin)"
+        );
+    }
+    // A full fixed-size heap (HeapCreate with a maximum) fails as on NT; a program written for
+    // Windows 9x, whose fixed heaps grow, may not expect it: counted for triage.
+    if !heap.growable() {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "HeapAlloc/HeapReAlloc: a full fixed-size heap returns NULL (NT; Windows 9x grows it)"
+        );
+    }
     let msg = format!(
         "{api}({bytes:#x}): heap {:#x} ({}) out of memory, returning NULL{}",
         heap.addr,
         heap.desc(),
-        if flags.contains(HEAP_FLAGS::GENERATE_EXCEPTIONS) {
+        if exceptions {
             " (HEAP_GENERATE_EXCEPTIONS: no exception raised)"
         } else {
             ""
@@ -54,6 +73,17 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
         );
     }
     kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+}
+
+/// The heaps HeapCreate made with HEAP_GENERATE_EXCEPTIONS (by handle).
+static GENERATE_EXCEPTIONS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn generates_exceptions(heap: u32) -> bool {
+    GENERATE_EXCEPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&heap)
 }
 
 /// sizeof(struct heap) on 32-bit Windows/Wine: a HeapCreate heap's first block's data starts
@@ -174,6 +204,15 @@ pub fn HeapCreate(
         prot,
     );
     kernel32::lock().heaps.insert(addr, heap);
+    let mut gen_exc = GENERATE_EXCEPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if flOptions & 0x4 != 0 {
+        // HEAP_GENERATE_EXCEPTIONS
+        gen_exc.insert(addr);
+    } else {
+        gen_exc.remove(&addr);
+    }
     addr
 }
 
@@ -352,6 +391,13 @@ fn heap_realloc(
     if bytes <= old_size {
         heap.shrink(mem, addr, bytes);
         return addr;
+    }
+    // A moving growth allocates anew, so a large block on a fixed heap is refused as HeapAlloc's
+    // (Wine: RtlReAllocateHeap falls back to heap_allocate_large, whose allocate_region refuses a
+    // heap that isn't growable; ntdll/heap.c 2206, 2251).
+    if !heap.growable() && is_large_block(bytes) {
+        alloc_failed("HeapReAlloc", heap, flags, bytes);
+        return 0;
     }
     let Some(new_addr) = heap.try_alloc(mem, bytes) else {
         alloc_failed("HeapReAlloc", heap, flags, bytes);
