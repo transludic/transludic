@@ -80,7 +80,7 @@ fn fail_json(msg: &str, at: &str) -> String {
 
 /// `s` as a JSON string, at most `max` characters of it.
 fn json_str(s: &str, max: usize) -> String {
-    let mut out = String::with_capacity(s.len().min(max) + 2);
+    let mut out = String::with_capacity(s.len().min(max).saturating_add(2));
     out.push('"');
     for c in s.chars().take(max) {
         match c {
