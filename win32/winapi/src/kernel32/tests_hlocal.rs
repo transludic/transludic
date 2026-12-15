@@ -225,9 +225,13 @@ fn max_chunks_covers_max_mem_handles() {
     );
 }
 
-/// GlobalUnlock of a freed or invalid handle is TRUE with ERROR_INVALID_HANDLE on Windows
-/// (heap.c 1586-1589 and 1620-1623, todo_wine: Wine's is FALSE), and of a readable 4-mod-8
-/// address that is no handle (resource data) TRUE too; LocalUnlock's stays FALSE.
+/// GlobalUnlock of a freed or invalid handle (4 mod 8) is TRUE with ERROR_INVALID_HANDLE on
+/// Windows (heap.c 1586-1589 and 1620-1623, todo_wine: Wine's is FALSE), and of a value 0 mod 8
+/// TRUE with the last error untouched (heap.c 1662-1664, invalid_ptr); values neither 0 nor 4
+/// mod 8 take LocalUnlock's path in Wine (dlls/kernel32/heap.c GlobalUnlock,
+/// unsafe_ptr_from_HLOCAL NULL): FALSE, ERROR_INVALID_HANDLE (memory.c LocalUnlock). NULL: TRUE,
+/// error untouched, by Windows' 0-mod-8 rule (Wine: FALSE, 6; no test checks NULL).
+/// LocalUnlock of any of them stays FALSE.
 #[test]
 fn global_unlock_of_freed_and_invalid() {
     in_own_process(
@@ -238,14 +242,23 @@ fn global_unlock_of_freed_and_invalid() {
             let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 16);
             assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
             let invalid = 0xdeadbee0 + 4;
-            // NULL and values neither 0 nor 4 mod 8 aren't pointers either (Wine kernelbase
-            // unsafe_ptr_from_HLOCAL), so they take LocalUnlock's path, whose last error is
-            // ERROR_INVALID_HANDLE (Wine memory.c LocalUnlock; issue 1863: no test leaves it
-            // alone); TRUE as Windows' for invalid_mem.
-            for h in [mem, invalid, 0x1004, 0, 0x1001, 0x1002] {
+            // (h, GlobalUnlock's result, its last error)
+            let cases = [
+                (mem, true, 6),
+                (invalid, true, 6),
+                (0x1004, true, 6),
+                (0xdeadbee0, true, 0xdeadbeef),
+                (0, true, 0xdeadbeef),
+                (0x1001, false, 6),
+                (0x1002, false, 6),
+            ];
+            for (h, ret, err) in cases {
                 crate::kernel32::set_last_error(0xdeadbeef);
-                assert!(GlobalUnlock(ctx, h), "{h:#x}");
-                assert_eq!(crate::kernel32::last_error(), 6, "{h:#x}");
+                assert_eq!(GlobalUnlock(ctx, h), ret, "{h:#x}");
+                assert_eq!(crate::kernel32::last_error(), err, "{h:#x}");
+                if h & 7 == 0 && h != 0 {
+                    continue; // LocalUnlock of a pointer is ERROR_NOT_LOCKED
+                }
                 crate::kernel32::set_last_error(0xdeadbeef);
                 assert!(!LocalUnlock(ctx, h), "{h:#x}");
                 assert_eq!(crate::kernel32::last_error(), 6, "{h:#x}");

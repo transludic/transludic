@@ -412,15 +412,24 @@ pub(crate) fn local_unlock(ctx: &mut Context, h: u32) -> bool {
     n > 1
 }
 
-/// GlobalUnlock: TRUE for a fixed block; a moveable handle's LocalUnlock; TRUE with
-/// ERROR_INVALID_HANDLE for anything else (a freed handle, a stray value, resource data 4 mod 8).
+/// GlobalUnlock: TRUE for a fixed block (any value 0 mod 8, last error untouched); a moveable
+/// handle's LocalUnlock; TRUE with ERROR_INVALID_HANDLE for a 4-mod-8 value that is no live
+/// handle (a freed handle, a stray value, resource data); else LocalUnlock's FALSE,
+/// ERROR_INVALID_HANDLE (Wine).
 // Wine: dlls/kernel32/heap.c GlobalUnlock
 // provenance: wine-port dlls/kernel32/heap.c [GlobalUnlock] (LGPL-2.1-or-later)
 pub(crate) fn global_unlock(ctx: &mut Context, h: u32) -> bool {
     if ptr_from_handle(h).is_some() {
         return true;
     }
-    if mem_from_handle(ctx, h).is_none() {
+    if h == 0 {
+        // Windows' rule for values 0 mod 8 (kernel32/tests/heap.c 1662-1664: invalid_ptr is
+        // TRUE, last error untouched); NULL is one, so TRUE as well. Wine differs here:
+        // unsafe_ptr_from_HLOCAL(NULL) is NULL, so its LocalUnlock gives FALSE,
+        // ERROR_INVALID_HANDLE. No test checks NULL itself.
+        return true;
+    }
+    if h & 7 == 4 && mem_from_handle(ctx, h).is_none() {
         // Windows returns TRUE here (Wine's LocalUnlock gives FALSE: kernel32/tests/heap.c
         // 1586-1589 and 1620-1623 are todo_wine). We hold to Windows; programs GlobalUnlock
         // resource data, which was TRUE before moveable handles existed here.
