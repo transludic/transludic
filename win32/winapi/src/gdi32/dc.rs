@@ -74,6 +74,10 @@ pub struct DC {
     /// fills polygons or tiles hatched/pattern brushes yet, so they are only kept and answered.
     /// Wine: dlls/win32u/dc.c set_initial_dc_state (ALTERNATE, 0,0).
     pub(crate) poly_fill_mode: i32,
+    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE). Nothing draws arcs
+    /// yet, so it is only kept and answered. Wine: dlls/win32u/dc.c set_initial_dc_state
+    /// (AD_COUNTERCLOCKWISE).
+    pub(crate) arc_direction: i32,
     pub(crate) brush_org: POINT,
     pub(crate) pos: POINT,
     /// The selected font (null: the stock SYSTEM_FONT, a DC's default), and it realised
@@ -123,6 +127,7 @@ impl DC {
             pen: (HPEN::null(), Pen(COLORREF::default())),
             rop2: R2::COPYPEN,
             poly_fill_mode: ALTERNATE,
+            arc_direction: AD_COUNTERCLOCKWISE,
             brush_org: POINT::default(),
             pos: POINT::default(),
             font: HGDIOBJ::null(),
@@ -320,6 +325,51 @@ pub fn SetPolyFillMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
         return 0;
     }
     with_dc(hdc, 0, |dc| std::mem::replace(&mut dc.poly_fill_mode, mode))
+}
+
+pub const AD_COUNTERCLOCKWISE: i32 = 1;
+pub const AD_CLOCKWISE: i32 = 2;
+
+// provenance: wine-informed dlls/gdi32/dc.c GetArcDirection
+/// Wine: dlls/gdi32/dc.c GetArcDirection: the DC's direction; 0 for an unknown DC or a WMF one
+/// (get_dc_attr: ERROR_INVALID_HANDLE, it has no DC attributes).
+#[win32_derive::dllexport]
+pub fn GetArcDirection(_ctx: &mut Context, hdc: HDC) -> i32 {
+    arc_direction(hdc, None)
+}
+
+// provenance: wine-informed dlls/gdi32/dc.c SetArcDirection, dlls/gdi32/emfdc.c EMFDC_SetArcDirection
+/// Wine: dlls/gdi32/dc.c SetArcDirection: a direction other than AD_COUNTERCLOCKWISE or
+/// AD_CLOCKWISE is 0 with ERROR_INVALID_PARAMETER; an unknown or WMF DC 0 (as GetArcDirection);
+/// an EMF DC records EMR_SETARCDIRECTION first; the previous direction.
+#[win32_derive::dllexport]
+pub fn SetArcDirection(_ctx: &mut Context, hdc: HDC, dir: i32) -> i32 {
+    if dir != AD_COUNTERCLOCKWISE && dir != AD_CLOCKWISE {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    arc_direction(hdc, Some(dir))
+}
+
+fn arc_direction(hdc: HDC, set: Option<i32>) -> i32 {
+    use super::metafile as mf;
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if matches!(dc.meta.as_deref(), Some(mf::Recorder::Wmf { .. })) {
+        drop(gdi);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if let (Some(rec), Some(dir)) = (dc.meta.as_deref_mut(), set) {
+        rec.emf_record(mf::EMR_SETARCDIRECTION, &[dir as u32]);
+    }
+    match set {
+        Some(dir) => std::mem::replace(&mut dc.arc_direction, dir),
+        None => dc.arc_direction,
+    }
 }
 
 /// Wine: dlls/gdi32/dc.c GetBrushOrgEx (an unknown DC is FALSE). A null or unwritable

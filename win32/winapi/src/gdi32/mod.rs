@@ -94,6 +94,8 @@ mod unimpl;
 pub use unimpl::*;
 mod metafile;
 pub use metafile::*;
+mod emf_play;
+pub use emf_play::*;
 mod palette;
 pub use palette::*;
 mod stretch_wine;
