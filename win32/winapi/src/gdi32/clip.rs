@@ -43,12 +43,17 @@ pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
 
 /// Wine: dlls/gdi32/dc.c GetDCOrgEx: the top-left of the DC's vis_rect on the screen. A memory
 /// or display DC's is (0, 0); a window DC's is its client area's screen position (vis_rect
-/// above is the client area's, GetWindowDC's too: no window-rect origin). FALSE for an unknown DC (get_dc_attr: ERROR_INVALID_HANDLE)
-/// or a NULL point.
+/// above is the client area's, GetWindowDC's too: no window-rect origin). FALSE for an unknown DC (get_dc_attr: ERROR_INVALID_HANDLE),
+/// a WMF DC (its handle isn't NTGDI_OBJ_DC, so get_dc_attr refuses it the same way; an EMF DC is
+/// one) or a NULL point.
 #[win32_derive::dllexport]
 pub fn GetDCOrgEx(ctx: &mut Context, hdc: HDC, lpPoint: u32) -> bool {
     // (Wine checks the point first: a NULL one is FALSE with no last error.)
     if lpPoint == 0 {
+        return false;
+    }
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
     let Some(hwnd) = gdi32::lock()

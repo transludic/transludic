@@ -248,6 +248,48 @@ fn dc_org_rejects_null_point_and_unknown_dc() {
             assert!(!gdi32::GetDCOrgEx(ctx, hdc, 0));
             assert!(gdi32::DeleteDC(ctx, hdc));
             assert!(!gdi32::GetDCOrgEx(ctx, hdc, PT));
+
+            // Wine dlls/gdi32/dc.c GetDCOrgEx -> get_dc_attr: a WMF DC's handle type isn't
+            // NTGDI_OBJ_DC, so FALSE with ERROR_INVALID_HANDLE; an EMF DC is a DC, (0, 0).
+            let wmf = gdi32::CreateMetaFileA(ctx, 0);
+            assert!(!wmf.is_null());
+            crate::kernel32::set_last_error(0);
+            assert!(!gdi32::GetDCOrgEx(ctx, wmf, PT));
+            assert_eq!(crate::kernel32::last_error(), 6);
+            let emf = gdi32::CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
+            assert!(!emf.is_null());
+            ctx.memory.write::<[i32; 2]>(PT, [7, 7]);
+            assert!(gdi32::GetDCOrgEx(ctx, emf, PT));
+            assert_eq!(ctx.memory.read::<[i32; 2]>(PT), [0, 0]);
+        },
+    );
+}
+
+/// Wine dlls/win32u/dibdrv/graphics.c dibdrv_Rectangle: under GM_ADVANCED the corners go to
+/// dibdrv_PolyPolygon (no RTL correction; add_pen_lines_bounds: each corner's pixel, right and
+/// bottom edges included), under GM_COMPATIBLE get_device_rect moves both x edges one left in
+/// a right-to-left layout first. Expected: a 100-wide bitmap, RTL x' = 99 - x; GetBoundsRect
+/// answers dp_to_lp of the device bounds, not reordered (dc.c NtGdiGetBoundsRect).
+#[test]
+fn rectangle_bounds_rtl_by_graphics_mode() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::rectangle_bounds_rtl_by_graphics_mode"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let bitmap = gdi32::CreateCompatibleBitmap(ctx, hdc, 100, 100);
+            gdi32::SelectObject(ctx, hdc, bitmap);
+            assert_eq!(gdi32::SetLayout(ctx, hdc, LAYOUT_RTL), LAYOUT_LTR);
+            const DCB_RESET: u32 = 1;
+            const DCB_ENABLE: u32 = 4;
+            for (mode, want) in [(1, (19, 10, 9, 20)), (2, (20, 10, 9, 21))] {
+                assert_ne!(gdi32::SetGraphicsMode(ctx, hdc, mode), 0);
+                gdi32::SetBoundsRect(ctx, hdc, Ptr::new(0), DCB_ENABLE | DCB_RESET);
+                assert!(gdi32::Rectangle(ctx, hdc, 10, 10, 20, 20));
+                gdi32::GetBoundsRect(ctx, hdc, Ptr::new(R), DCB_RESET);
+                assert_eq!(rect(ctx), want, "graphics mode {mode}");
+            }
         },
     );
 }

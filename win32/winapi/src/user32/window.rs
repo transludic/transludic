@@ -1390,6 +1390,10 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     if let Some(dc) = lock.dcs.get_mut(hdc) {
         dc.bitmap = (hbitmap, bitmap);
         dc.display = false;
+        // Wine: dlls/win32u/clipping.c set_visible_region stores the new vis_rect and redoes
+        // the DC's transforms (DC_UpdateXforms): a right-to-left layout mirrors across the
+        // resized client area.
+        dc.mapping.vis_width = i32::try_from(window.width).unwrap_or(i32::MAX);
     }
 }
 
