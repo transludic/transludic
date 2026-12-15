@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SetLayout/GetLayout. Expected values are Wine's: dlls/gdi32/tests/mapping.c test_setlayout
-//! (the mirrored mapping and clipping; GetTransform and GetRandomRgn aren't exported here, so
+//! (the mirrored mapping and clipping, GetDCOrgEx's origin; GetTransform and GetRandomRgn aren't exported here, so
 //! their checks are left out as Wine's test skips them), dc.c test_boundsrect's LAYOUT_RTL part
 //! (lines 1060-1085) and metafile.c test_mf_SetLayout (MF_SETLAYOUT_BITS).
 // provenance: wine-data dlls/gdi32/tests/mapping.c, dc.c, metafile.c (ported checks: attribution only)
@@ -111,6 +111,8 @@ fn set_layout_body(ctx: &mut Context) {
     assert_eq!(lp_to_dp(ctx, hdc), (-1000 + 99, 1000));
     assert_eq!(pair(ctx, gdi32::GetViewportOrgEx, hdc), (0, 0));
     assert_eq!(pair(ctx, gdi32::GetWindowOrgEx, hdc), (0, 0));
+    // mapping.c 295: a memory DC's origin (its vis_rect's top-left).
+    assert_eq!(pair(ctx, gdi32::GetDCOrgEx, hdc), (0, 0));
 
     let hrgn = gdi32::CreateRectRgn(ctx, 0, 0, 0, 0);
     gdi32::IntersectClipRect(ctx, hdc, 10, 10, 20, 20);
@@ -232,4 +234,20 @@ fn wmf_set_layout_records() {
             .to_vec();
         assert_eq!(bits, MF_SETLAYOUT_BITS);
     });
+}
+
+/// Wine: dlls/gdi32/dc.c GetDCOrgEx: FALSE without a point or for an unknown DC (get_dc_attr).
+#[test]
+fn dc_org_rejects_null_point_and_unknown_dc() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::dc_org_rejects_null_point_and_unknown_dc"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            assert!(!gdi32::GetDCOrgEx(ctx, hdc, 0));
+            assert!(gdi32::DeleteDC(ctx, hdc));
+            assert!(!gdi32::GetDCOrgEx(ctx, hdc, PT));
+        },
+    );
 }

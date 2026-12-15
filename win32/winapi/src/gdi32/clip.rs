@@ -41,6 +41,36 @@ pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
     Some(full(w, h))
 }
 
+/// Wine: dlls/gdi32/dc.c GetDCOrgEx: the top-left of the DC's vis_rect on the screen. A memory
+/// or display DC's is (0, 0); a window DC's is its client area's screen position (vis_rect
+/// above is the client area's). FALSE for an unknown DC (get_dc_attr: ERROR_INVALID_HANDLE)
+/// or a NULL point.
+#[win32_derive::dllexport]
+pub fn GetDCOrgEx(ctx: &mut Context, hdc: HDC, lpPoint: u32) -> bool {
+    let Some(hwnd) = gdi32::lock()
+        .dcs
+        .get(hdc)
+        .map(|dc| if dc.display { 0 } else { dc.hwnd })
+    else {
+        crate::kernel32::set_last_error(6);
+        return false;
+    };
+    if lpPoint == 0 {
+        return false;
+    }
+    let (x, y) = if hwnd == 0 {
+        (0, 0)
+    } else {
+        crate::user32::client_offset(hwnd).unwrap_or((0, 0))
+    };
+    let ptr = Ptr::<POINT>::new(lpPoint);
+    if ptr.write(&mut ctx.memory, POINT { x, y }).is_none() {
+        crate::guest::bad_pointer("GetDCOrgEx", lpPoint);
+        return false;
+    }
+    true
+}
+
 /// Logical point `p` of `hdc` in device units (None for an unknown DC).
 fn to_device(hdc: HDC, p: POINT) -> Option<POINT> {
     Some(gdi32::lock().dcs.get(hdc)?.mapping.lp_to_dp(p))
