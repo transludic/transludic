@@ -93,7 +93,8 @@ mod link {
 
     /// One end of a channel.
     pub(crate) struct Link {
-        out: Mutex<UnixStream>,
+        /// None once the other end is gone (the descriptor closed with it).
+        out: Mutex<Option<UnixStream>>,
         replies: Mutex<Replies>,
         arrived: Condvar,
         next_id: AtomicU32,
@@ -109,7 +110,7 @@ mod link {
         ) -> std::io::Result<Arc<Link>> {
             let reader = stream.try_clone()?;
             let link = Arc::new(Link {
-                out: Mutex::new(stream),
+                out: Mutex::new(Some(stream)),
                 replies: Mutex::new(Replies {
                     got: HashMap::new(),
                     closed: false,
@@ -131,16 +132,39 @@ mod link {
                     r.got.insert(id, words);
                     self.arrived.notify_all();
                 } else {
-                    let reply = handler(kind, &words);
+                    // A handler that panics still answers (STATUS_UNSUCCESSFUL): the caller
+                    // would otherwise wait for good. (A lock it held is poisoned: kernel32's
+                    // mappings() then panics in every later request, each answered so too.)
+                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handler(kind, &words)
+                    }))
+                    .unwrap_or_else(|_| {
+                        log::warn!("xproc: request {kind} panicked");
+                        vec![super::STATUS_UNSUCCESSFUL]
+                    });
                     if let Err(e) = self.send(kind | super::REPLY, id, &reply) {
                         log::warn!("xproc: reply lost: {e}");
                         break;
                     }
                 }
             }
-            let mut r = self.replies.lock().unwrap_or_else(|e| e.into_inner());
-            r.closed = true;
-            self.arrived.notify_all();
+            {
+                let mut r = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+                r.closed = true;
+                self.arrived.notify_all();
+            }
+            // The other end sees the end of the stream (its callers get None, not a hang), and
+            // our descriptor closes now rather than with the last reference.
+            let _ = reader.shutdown(std::net::Shutdown::Both);
+            drop(self.out.lock().unwrap_or_else(|e| e.into_inner()).take());
+        }
+
+        /// The other end is gone.
+        pub(crate) fn is_closed(&self) -> bool {
+            self.replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .closed
         }
 
         fn send(&self, kind: u32, id: u32, words: &[u32]) -> std::io::Result<()> {
@@ -149,10 +173,10 @@ mod link {
             for w in [kind, id, n].iter().chain(words) {
                 buf.extend_from_slice(&w.to_le_bytes());
             }
-            self.out
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .write_all(&buf)
+            match self.out.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                Some(out) => out.write_all(&buf),
+                None => Err(std::io::ErrorKind::NotConnected.into()),
+            }
         }
 
         /// Send request `kind` and wait for its reply: None if the other end is gone.
@@ -196,6 +220,9 @@ mod link {
     /// The parent's links, by child process id.
     static CHILDREN: Mutex<Vec<(u32, Arc<Link>)>> = Mutex::new(Vec::new());
     /// The child's link to its parent.
+    ///
+    /// NOTE (not handled): a child that never reaches init_process (serve_parent) leaves the
+    /// parent's requests unanswered until it exits (then the end of stream answers them).
     static PARENT: std::sync::OnceLock<Arc<Link>> = std::sync::OnceLock::new();
 
     /// The link to child process `pid`, if it has one.
@@ -251,7 +278,8 @@ mod link {
             match Link::start(self.ours, &format!("xproc child {pid:#x}"), handler) {
                 Ok(link) => {
                     let mut c = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
-                    c.retain(|(p, _)| *p != pid);
+                    // Children that have exited go (their links closed at the end of stream).
+                    c.retain(|(p, l)| *p != pid && !l.is_closed());
                     c.push((pid, link));
                 }
                 Err(e) => log::warn!("xproc: child {pid:#x}: no reader: {e}"),
@@ -317,7 +345,7 @@ pub(crate) fn serve_parent(ctx: &mut Context) {
 fn serve(ctx: &mut Context, kind: u32, words: &[u32]) -> Vec<u32> {
     let w = |i: usize| words.get(i).copied().unwrap_or(0);
     match kind {
-        VM_ALLOC => alloc_local(ctx, w(0), w(1), w(2), w(3)).to_vec(),
+        VM_ALLOC => alloc_local(ctx, w(0), w(1), w(2), w(3), w(4)).to_vec(),
         VM_FREE => free_local(ctx, w(0), w(1), w(2)).to_vec(),
         _ => {
             log::info!("xproc: request kind {kind} from the parent: not handled");
@@ -342,12 +370,36 @@ fn alloc_status(error: u32) -> u32 {
 
 /// NtAllocateVirtualMemory in this process: (status, base, size). The base is the allocation's
 /// (a reservation's 64 KiB boundary, a commit's page), the size the pages from there through
-/// the last byte asked for.
+/// the last byte asked for. A new allocation (no base) with `zero_bits` ends at or below
+/// 0xffffffff >> zero_bits. The thread's last error is left as it was (Nt* never set it).
+pub(crate) fn alloc_local(
+    ctx: &mut Context,
+    base: u32,
+    size: u32,
+    ty: u32,
+    prot: u32,
+    zero_bits: u32,
+) -> [u32; 3] {
+    let saved = super::last_error();
+    let r = alloc_here(ctx, base, size, ty, prot, zero_bits);
+    super::restore_last_error(saved);
+    r
+}
+
 // provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory (its statuses and
 // the order of its checks; our own structure over VirtualAlloc)
-// Wine: dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory (type mask, size 0) and
-// allocate_virtual_memory (the rounded base and size); the allocation is VirtualAlloc's.
-pub(crate) fn alloc_local(ctx: &mut Context, base: u32, size: u32, ty: u32, prot: u32) -> [u32; 3] {
+// Wine: dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory (type mask, size 0, the zero_bits
+// limit only without a base: get_zero_bits_limit) and allocate_virtual_memory (the rounded base
+// and size; STATUS_NO_MEMORY when nothing fits under the limit); the allocation is
+// VirtualAlloc's.
+fn alloc_here(
+    ctx: &mut Context,
+    base: u32,
+    size: u32,
+    ty: u32,
+    prot: u32,
+    zero_bits: u32,
+) -> [u32; 3] {
     const TYPE_MASK: u32 = 0x1000 // MEM_COMMIT
         | 0x2000 // MEM_RESERVE
         | 0x8_0000 // MEM_RESET
@@ -358,13 +410,12 @@ pub(crate) fn alloc_local(ctx: &mut Context, base: u32, size: u32, ty: u32, prot
     if size == 0 || ty & !TYPE_MASK != 0 {
         return [STATUS_INVALID_PARAMETER, base, size];
     }
-    // A new reservation at an address must be free there (map_view's
-    // STATUS_CONFLICTING_ADDRESSES); a commit there goes on to VirtualAlloc.
-    if base != 0 && ty & MEM_RESERVE != 0 && super::mappings().find(base).is_some() {
-        return [STATUS_CONFLICTING_ADDRESSES, base, size];
-    }
     super::set_last_error(0);
-    let got = super::VirtualAlloc(ctx, crate::Ptr::new(base), size, ty, prot);
+    // A new reservation at an address must be free there (map_view's
+    // STATUS_CONFLICTING_ADDRESSES, from VirtualAlloc's ERROR_INVALID_ADDRESS), checked under
+    // the lock that makes it; a commit there is VirtualAlloc's.
+    let new_only = base != 0 && ty & MEM_RESERVE != 0;
+    let got = super::virtual_alloc_ex(ctx, crate::Ptr::new(base), size, ty, prot, new_only);
     if got == 0 {
         return [alloc_status(super::last_error()), base, size];
     }
@@ -380,16 +431,38 @@ pub(crate) fn alloc_local(ctx: &mut Context, base: u32, size: u32, ty: u32, prot
         .saturating_add(PAGE - 1))
         & !(PAGE - 1);
     let n = u32::try_from(end.saturating_sub(u64::from(got))).unwrap_or(u32::MAX);
+    // VirtualAlloc takes the lowest free range that fits, so one past the limit means none
+    // under it fits either: STATUS_NO_MEMORY, as allocate_virtual_memory's search under it.
+    // (zero_bits > 21 was refused before; 0 is no limit.)
+    if base == 0 && zero_bits != 0 {
+        let limit = 0xffff_ffffu64 >> zero_bits.min(31);
+        if u64::from(got)
+            .saturating_add(u64::from(n))
+            .saturating_sub(1)
+            > limit
+        {
+            let _ = super::VirtualFree(ctx, crate::Ptr::new(got), 0, MEM_RELEASE);
+            return [STATUS_NO_MEMORY, base, size];
+        }
+    }
     [STATUS_SUCCESS, got, n]
 }
 
-/// NtFreeVirtualMemory in this process: (status, base, size).
+/// NtFreeVirtualMemory in this process: (status, base, size). The thread's last error is left
+/// as it was.
+pub(crate) fn free_local(ctx: &mut Context, addr: u32, size: u32, ty: u32) -> [u32; 3] {
+    let saved = super::last_error();
+    let r = free_here(ctx, addr, size, ty);
+    super::restore_last_error(saved);
+    r
+}
+
 // provenance: wine-informed dlls/ntdll/unix/virtual.c NtFreeVirtualMemory (its statuses and
 // the order of its checks; our own structure over VirtualFree)
 // Wine: dlls/ntdll/unix/virtual.c NtFreeVirtualMemory (the order of its checks: NULL, no view,
 // not VirtualAlloc's, MEM_RELEASE of 0 bytes not at the base, the type); the freeing is
 // VirtualFree's.
-pub(crate) fn free_local(ctx: &mut Context, addr: u32, size: u32, ty: u32) -> [u32; 3] {
+fn free_here(ctx: &mut Context, addr: u32, size: u32, ty: u32) -> [u32; 3] {
     let base = addr & !0xfff;
     if base == 0 {
         return [STATUS_INVALID_PARAMETER, addr, size];
@@ -472,25 +545,33 @@ enum Target {
     Bad(u32),
 }
 
+// provenance: wine-informed server/handle.c get_handle_obj (its statuses)
+// Wine: server/handle.c get_handle_obj: a handle (or a pseudo-handle, get_magic_handle: -2 is
+// the current thread) of another type is STATUS_OBJECT_TYPE_MISMATCH, no handle
+// STATUS_INVALID_HANDLE. No handle here names this process but the pseudo-handle:
+// OpenProcess(GetCurrentProcessId()) and DuplicateHandle(GetCurrentProcess()) both give it.
 fn target(process: u32) -> Target {
-    if process == CURRENT_PROCESS {
-        return Target::Own;
+    const CURRENT_THREAD: u32 = 0xffff_fffe; // NtCurrentThread()
+    match process {
+        CURRENT_PROCESS => return Target::Own,
+        CURRENT_THREAD => return Target::Bad(STATUS_OBJECT_TYPE_MISMATCH),
+        _ => {}
     }
-    if let Some(state) = super::child::child_of(process, false) {
-        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.exit_code().is_some() {
-            return Target::Bad(STATUS_PROCESS_IS_TERMINATING);
-        }
-        return Target::Child(s.pid);
+    let state = match super::lock().objects.get(crate::HANDLE::from_raw(process)) {
+        Some(super::Object::Process(p)) if !p.thread => p.state.clone(),
+        Some(_) => return Target::Bad(STATUS_OBJECT_TYPE_MISMATCH),
+        None => return Target::Bad(STATUS_INVALID_HANDLE),
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.exit_code().is_some() {
+        return Target::Bad(STATUS_PROCESS_IS_TERMINATING);
     }
-    if super::child::child_of(process, true).is_some() {
-        return Target::Bad(STATUS_OBJECT_TYPE_MISMATCH);
-    }
-    Target::Bad(STATUS_INVALID_HANDLE)
+    Target::Child(s.pid)
 }
 
 /// Request `kind` of child `pid`: its reply's (status, base, size), or the status of no answer
 /// (Wine: server_queue_process_apc's, STATUS_PROCESS_IS_TERMINATING for a process gone).
+// provenance: wine-informed dlls/ntdll/unix/server.c server_queue_process_apc (its statuses)
 fn remote(pid: u32, kind: u32, words: &[u32]) -> [u32; 3] {
     #[cfg(unix)]
     {
@@ -529,7 +610,9 @@ fn write_user(ctx: &mut Context, at: u32, v: u32) {
     let _ = crate::guest::write_user(&mut ctx.memory, at, &v.to_le_bytes());
 }
 
-/// ntdll NtAllocateVirtualMemory: in this process or a child's (the request runs there).
+/// ntdll NtAllocateVirtualMemory: in this process or a child's (the request runs there, with
+/// its zero_bits).
+// provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
 // Wine: dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory (zero_bits checks for a 32-bit
 // process, then the other process's APC_VIRTUAL_ALLOC)
 pub(crate) fn nt_allocate(
@@ -551,8 +634,8 @@ pub(crate) fn nt_allocate(
         return STATUS_INVALID_PARAMETER_3;
     }
     let [status, got, n] = match target(process) {
-        Target::Own => alloc_local(ctx, base, size, ty, prot),
-        Target::Child(pid) => remote(pid, VM_ALLOC, &[base, size, ty, prot]),
+        Target::Own => alloc_local(ctx, base, size, ty, prot, zero_bits),
+        Target::Child(pid) => remote(pid, VM_ALLOC, &[base, size, ty, prot, zero_bits]),
         Target::Bad(status) => return status,
     };
     if status == STATUS_SUCCESS {
@@ -563,6 +646,7 @@ pub(crate) fn nt_allocate(
 }
 
 /// ntdll NtFreeVirtualMemory: in this process or a child's.
+// provenance: wine-informed dlls/ntdll/unix/virtual.c NtFreeVirtualMemory
 // Wine: dlls/ntdll/unix/virtual.c NtFreeVirtualMemory (the other process's APC_VIRTUAL_FREE)
 pub(crate) fn nt_free(
     ctx: &mut Context,

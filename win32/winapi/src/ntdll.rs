@@ -172,6 +172,7 @@ pub fn RtlInitAnsiString(ctx: &mut Context, target: u32, source: u32) {
 
 /// NtAllocateVirtualMemory: VirtualAlloc's allocation with NT's in/out base and size, in this
 /// process (NtCurrentProcess) or in a child process (the request runs there: kernel32/xproc.rs).
+// provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
 // Wine: dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
 #[win32_derive::dllexport]
 pub fn NtAllocateVirtualMemory(
@@ -195,6 +196,7 @@ pub fn NtAllocateVirtualMemory(
 }
 
 /// NtFreeVirtualMemory: VirtualFree with NT's in/out base and size, in this process or a child's.
+// provenance: wine-informed dlls/ntdll/unix/virtual.c NtFreeVirtualMemory
 // Wine: dlls/ntdll/unix/virtual.c NtFreeVirtualMemory
 #[win32_derive::dllexport]
 pub fn NtFreeVirtualMemory(
