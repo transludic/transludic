@@ -238,7 +238,7 @@ impl Heap {
             while !mappings.has_room(seg) {
                 match &self.next_grow {
                     Some(g) if g.get() > need && g.get() > 4 << 20 => {
-                        g.set(g.get() / 2);
+                        g.set(g.get() >> 1);
                         seg = runtime::round_to_page(need.max(g.get()));
                     }
                     _ => {
@@ -417,7 +417,10 @@ impl Heap {
     /// segments don't share blocks: each starts with its alignment gap).
     pub fn summary(&self, mem: &mut Memory) -> (u64, u64) {
         let merged = self.segments.borrow().clone();
-        let mut total: u64 = merged.iter().map(|r| u64::from(r.end - r.start)).sum();
+        let mut total: u64 = merged
+            .iter()
+            .map(|r| u64::from(r.end.saturating_sub(r.start)))
+            .fold(0, u64::saturating_add);
         let free: std::collections::HashMap<u32, u32> = self
             .freelist
             .borrow()
@@ -457,16 +460,17 @@ impl Heap {
             }
         }
         live.extend(self.big.borrow().keys().copied());
-        total += self
-            .big
-            .borrow()
-            .values()
-            .map(|r| u64::from(r.end - r.start))
-            .sum::<u64>();
+        total = total.saturating_add(
+            self.big
+                .borrow()
+                .values()
+                .map(|r| u64::from(r.end.saturating_sub(r.start)))
+                .fold(0, u64::saturating_add),
+        );
         let allocated = live
             .into_iter()
             .map(|addr| u64::from(self.size(mem, addr)))
-            .sum();
+            .fold(0, u64::saturating_add);
         (allocated, total)
     }
 

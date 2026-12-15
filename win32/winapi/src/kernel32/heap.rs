@@ -71,7 +71,7 @@ const HEAP_STRUCT_SIZE: u32 = 0x488;
 // allocate_region
 fn is_large_block(bytes: u32) -> bool {
     const HEAP_MIN_LARGE_BLOCK_SIZE: u64 = 0xffff * 8 - 0x1000;
-    (u64::from(bytes.max(8)) + 8 + 7) & !7 >= HEAP_MIN_LARGE_BLOCK_SIZE
+    u64::from(bytes.max(8)).saturating_add(8 + 7) & !7 >= HEAP_MIN_LARGE_BLOCK_SIZE
 }
 
 /// HeapAlloc on `heap`: the block, or 0 (NULL) when the heap is full.
