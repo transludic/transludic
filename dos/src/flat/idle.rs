@@ -13,7 +13,6 @@
 //! - int 16h 01h/11h finding no key; int 33h 0003h (position and buttons);
 //! - the VGA's input status (3DAh): a wait here also ends when the retrace bit next changes;
 //! - the PIT's counters (40h-42h; a latch command to 43h is part of the poll, not progress);
-//! - the time: int 1Ah 00h (the tick count), int 21h 2Ch;
 //! - int 28h (DOS idle) and int 2Fh 1680h (release the time slice): the program says it is idle,
 //!   so these wait at once.
 //!
@@ -21,7 +20,9 @@
 //! polls is not the program's own (deliver_pending: `exclude`): SCUMM's timer handler plays its
 //! music there while the main loop polls. A program that waits on the BIOS tick count at
 //! 0040:006Ch reads memory, which can't be seen from here; it polls something else as well, or
-//! spins (issue 1867).
+//! spins (issue 1867). Nor do reads of the time (int 1Ah 00h, int 21h 2Ch) wait: I Have No
+//! Mouth's start-up times a loop by int 21h 2Ch, and with those reads waiting it skipped its
+//! palette fades (a speed calibration that came out slow).
 //!
 //! Never while interrupts are off (nothing would end the wait), inside an interrupt handler
 //! (in_irq; the mouse handler runs inside deliver_pending), or during a frame's wait (pace.rs).
@@ -49,8 +50,6 @@ pub enum Poll {
     Retrace,
     /// The PIT's counters.
     Pit,
-    /// The time: int 1Ah 00h, int 21h 2Ch.
-    Clock,
     /// int 28h, int 2Fh 1680h.
     Yield,
 }
@@ -204,7 +203,7 @@ pub fn poll(ctx: &mut Context, what: Poll) {
     let now = now_us();
     let gap = match what {
         Poll::Key | Poll::Mouse | Poll::Yield => config.gap_us,
-        Poll::Retrace | Poll::Pit | Poll::Clock => config.clock_gap_us,
+        Poll::Retrace | Poll::Pit => config.clock_gap_us,
     };
     let mut streak = STREAK.get();
     let spinning = streak.poll(now, EXCLUDED.get(), config.spin_us, gap);

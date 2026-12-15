@@ -581,8 +581,6 @@ pub fn int1a(ctx: &mut Context) {
         // so midnight is where that count wrapped since the last read (the BDA's flag at
         // 0040:0070h, which the timer interrupt's own count sets, is cleared with it).
         0x00 => {
-            // A clock read: the program may be watching it (idle.rs).
-            super::idle::poll(ctx, super::idle::Poll::Clock);
             let adjust = state().tick_adjust;
             let ticks = (clock_ticks() as i64 + adjust).rem_euclid(TICKS_PER_DAY as i64) as u32;
             ctx.cpu.regs.set_cx((ticks >> 16) as u16);

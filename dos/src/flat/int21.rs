@@ -309,8 +309,6 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
         }
         // Time.
         0x2c => {
-            // A clock read: the program may be watching it (idle.rs).
-            super::idle::poll(ctx, super::idle::Poll::Clock);
             let (h, m, s, cs) = bios::time();
             ctx.cpu.regs.set_ch(h);
             ctx.cpu.regs.set_cl(m);
