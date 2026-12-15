@@ -740,7 +740,6 @@ pub mod IDirect3D3 {
         DD_OK
     }
 
-    // provenance: wine-port dlls/ddraw/ddraw.c d3d7_EnumZBufferFormats (LGPL-2.1-or-later)
     /// HRESULT (REFCLSID device_iid; LPD3DENUMPIXELFORMATSCALLBACK cb; void *ctx)
     /// Wine: d3d3_EnumZBufferFormats -> d3d7_EnumZBufferFormats, as crate::d3dim's: a NULL
     /// callback is DDERR_INVALIDPARAMS; D16, D24X8, D24S8, then X8D24 again with

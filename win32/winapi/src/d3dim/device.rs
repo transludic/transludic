@@ -2134,13 +2134,25 @@ pub(super) fn pack_strided(
         // Nothing per vertex (no FVF parts): nothing to read, however many vertices.
         return Ok(Vec::new());
     }
-    let total = (count as usize)
+    let Some(total) = (count as usize)
         .checked_mul(vsize as usize)
         .filter(|&n| n <= MAX_STRIDED_BYTES)
-        .ok_or(DDERR_OUTOFMEMORY)?;
+    else {
+        // Our cap, not Wine's (it maps a streaming buffer of any size and fails only when
+        // wined3d can't): logged as a deliberate difference.
+        crate::faked::faked!(
+            kind: "differs",
+            "d3dim",
+            "Draw(Indexed)PrimitiveStrided past 64 MB of packed vertices: DDERR_OUTOFMEMORY (Wine tries the allocation)"
+        );
+        return Err(DDERR_OUTOFMEMORY);
+    };
     let mut out = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| DDERR_OUTOFMEMORY)?;
+    if out.try_reserve_exact(total).is_err() {
+        // Within the cap, but the host had no memory: Wine's map fails the same way.
+        log::warn!("d3dim: strided draw: no host memory for {total} packed vertex bytes");
+        return Err(DDERR_OUTOFMEMORY);
+    }
     out.resize(total, 0u8);
     for i in 0..count {
         let mut at = (i as usize).saturating_mul(vsize as usize);
@@ -2184,16 +2196,9 @@ fn draw_strided(
     let verts = match pack_strided(ctx, strided, fvf, count) {
         Ok(v) => v,
         Err(hr) => {
+            // DDERR_OUTOFMEMORY was logged by pack_strided (the cap or the host).
             if hr == DDERR_INVALIDPARAMS {
                 crate::guest::bad_pointer(name, strided);
-            } else {
-                // Our cap, not Wine's (it maps a streaming buffer of any size and fails only
-                // when wined3d can't): logged as a deliberate difference.
-                crate::faked::faked!(
-                    kind: "differs",
-                    "d3dim",
-                    "Draw(Indexed)PrimitiveStrided past 64 MB of packed vertices: DDERR_OUTOFMEMORY (Wine tries the allocation)"
-                );
             }
             return hr;
         }

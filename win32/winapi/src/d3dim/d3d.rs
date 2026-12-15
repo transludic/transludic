@@ -502,8 +502,8 @@ pub mod IDirect3D3 {
 
     /// Wine: d3d3_CreateVertexBuffer. A vertex buffer is device-independent memory: crate::d3d6's
     /// (IDirect3DVertexBuffer), when the program's layout has its methods; otherwise refused.
-    /// Either way faked: d3d6's buffer doesn't keep the caps Wine's does (and a refused call
-    /// leaves the program a NULL buffer, which Wine's ddraw4 test_vb_desc then calls).
+    /// Either way faked: d3d6's buffer doesn't keep the caps Wine's does, and a refused call
+    /// leaves *buffer as the program had it (Wine's d3d3_CreateVertexBuffer on any failure).
     #[win32_derive::dllexport]
     pub fn CreateVertexBuffer(
         ctx: &mut Context,

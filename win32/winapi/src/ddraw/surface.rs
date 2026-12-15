@@ -1772,6 +1772,10 @@ fn stretch(
     Ok(())
 }
 
+/// Flips that fed the audio mixer (dsound::pump), for the tests.
+#[cfg(test)]
+pub(crate) static FLIP_PUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// IDirectDrawSurface*::Flip. Wine: dlls/ddraw/surface.c ddraw_surface1_Flip: the surface itself
 /// as the target, or one that isn't a flippable front buffer (DDSCAPS_FLIP with FRONTBUFFER or
 /// OVERLAY), is DDERR_NOTFLIPPABLE; a primary outside exclusive mode DDERR_NOEXCLUSIVEMODE; a
@@ -1856,14 +1860,30 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
         let addrs: Vec<u32> = ring.iter().map(|c| c.borrow().addr).collect();
         crate::d3dim::bridge::flip_rotated(ctx, &addrs);
     }
-    // A front buffer Direct3D drew is shown from GL, without reading it back (d3dim bridge).
-    let front = s.borrow().addr;
-    if !crate::d3dim::bridge::present_from_gpu(ctx, front) {
-        s.borrow_mut().present(&mut ctx.memory);
+    // Only a primary chain's flip reaches the screen (Wine: ddraw_surface1_Flip updates the front
+    // buffer only for DDSCAPS_PRIMARYSURFACE); a texture or offscreen chain just rotates.
+    let (primary, texture) = {
+        let sb = s.borrow();
+        (
+            caps_has(&sb, DDSCAPS::PRIMARYSURFACE),
+            caps_has(&sb, DDSCAPS::TEXTURE),
+        )
+    };
+    if primary {
+        // A front buffer Direct3D drew is shown from GL, without reading it back (d3dim bridge).
+        let front = s.borrow().addr;
+        if !crate::d3dim::bridge::present_from_gpu(ctx, front) {
+            s.borrow_mut().present(&mut ctx.memory);
+        }
     }
     // A frame flip is the one thing a game does every frame no matter what it's doing, so it's
-    // where the audio mixer is fed.
-    crate::dsound::pump(ctx);
+    // where the audio mixer is fed. Not on a texture chain's flip: a program may flip those
+    // several times a frame, in the middle of its own work, and the pump runs timer callbacks.
+    if !texture {
+        #[cfg(test)]
+        FLIP_PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::dsound::pump(ctx);
+    }
     DD::OK
 }
 
