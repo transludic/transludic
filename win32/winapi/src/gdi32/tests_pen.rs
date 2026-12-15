@@ -273,3 +273,46 @@ fn stock_pen_logpens() {
         }
     });
 }
+
+/// GetObject of a pen into a buffer in the null page: 0, ERROR_NOACCESS (gdi32 tests gdiobj.c
+/// 87-91); LineTo with the stock NULL_PEN draws nothing (Wine: dibdrv null_pen_lines) into a
+/// white 8x8 top-down 32-bit DIB section.
+#[test]
+fn null_page_buffer_and_null_pen_line() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::null_page_buffer_and_null_pen_line"),
+        || {
+            const INFO: u32 = 0x20_2000;
+            const BITS_OUT: u32 = 0x20_3000;
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            crate::kernel32::init_state(0, 0..0);
+            let ctx = &mut ctx;
+            let black = gdi32::GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
+            crate::kernel32::SetLastError(ctx, 0);
+            assert_eq!(get_object(ctx, black, 0x1000, 16), 0);
+            assert_eq!(crate::kernel32::GetLastError(ctx), 998);
+
+            put(ctx, INFO, &[40, 8, 8u32.wrapping_neg()]);
+            ctx.memory.write::<[u16; 2]>(INFO + 12, [1, 32]);
+            put(ctx, INFO + 16, &[0; 6]);
+            let dib = gdi32::CreateDIBSection(
+                ctx,
+                gdi32::HDC::null(),
+                crate::Ptr::new(INFO),
+                0,
+                crate::Ptr::new(BITS_OUT),
+                0,
+                0,
+            );
+            assert!(!dib.is_null());
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            assert!(crate::guest::fill(&mut ctx.memory, bits, 256, 0xff));
+            let hdc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            gdi32::SelectObject(ctx, hdc, dib);
+            let null = gdi32::GetStockObject(ctx, Ok(GetStockObjectArg::NULL_PEN));
+            gdi32::SelectObject(ctx, hdc, null);
+            assert!(gdi32::LineTo(ctx, hdc, 7, 0));
+            assert_eq!(words(ctx, bits, 8), [0xffff_ffff; 8]);
+        },
+    );
+}

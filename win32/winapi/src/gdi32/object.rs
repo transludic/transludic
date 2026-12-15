@@ -40,7 +40,7 @@ pub fn CreatePen(
     if style == PS_NULL {
         return GetStockObject(_ctx, Ok(GetStockObjectArg::NULL_PEN));
     }
-    if style != 0 || cWidth > 1 {
+    if style != 0 || cWidth.unsigned_abs() > 1 {
         crate::faked::faked!(
             kind: "flag",
             "gdi32",
@@ -179,10 +179,12 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bo
         }
         return n;
     }
-    // Wine: dlls/win32u/pen.c PEN_GetObject (pen.rs).
+    // Wine: dlls/win32u/pen.c PEN_GetObject (pen.rs). A buffer the program can't have (the
+    // null page) is 0, ERROR_NOACCESS (gdi32 tests gdiobj.c 87-91).
     if let Some((n, bytes)) = gdi32::pen_object(handle, count, out != 0) {
-        if out != 0 && !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, out, &bytes)
+        if out != 0 && !bytes.is_empty() && !crate::guest::write_user(&mut ctx.memory, out, &bytes)
         {
+            crate::kernel32::set_last_error(998); // ERROR_NOACCESS
             return 0;
         }
         return n;

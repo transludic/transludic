@@ -559,6 +559,12 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
 // provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
+    // A PS_NULL pen draws nothing (Wine: dlls/win32u/dibdrv/objects.c null_pen_lines); the
+    // bounds and the position still move. (Before the lock: logpen_of takes it.)
+    let pen = gdi32::lock().dcs.get(hdc).map(|dc| dc.pen.0);
+    let null_pen = pen
+        .and_then(super::pen::logpen_of)
+        .is_some_and(|l| l.style & 0xf == 5); // PS_NULL
     let mut state = gdi32::lock();
     // Wine: dlls/gdi32/painting.c LineTo (an unknown DC: FALSE).
     let Some(dc) = state.dcs.get_mut(hdc) else {
@@ -579,6 +585,10 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let Some(dc) = state.dcs.get_mut(hdc) else {
         return false;
     };
+    if null_pen {
+        dc.pos = POINT { x, y };
+        return true;
+    }
     let bitmap = dc.bitmap().clone();
     if !bitmap.is_simple() {
         // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
