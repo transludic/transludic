@@ -20,6 +20,9 @@ const IMAGE_BITMAP: u32 = 0;
 const IMAGE_ICON: u32 = 1;
 const IMAGE_CURSOR: u32 = 2;
 const LR_LOADFROMFILE: u32 = 0x10;
+const LR_LOADTRANSPARENT: u32 = 0x20;
+const LR_LOADMAP3DCOLORS: u32 = 0x1000;
+const LR_CREATEDIBSECTION: u32 = 0x2000;
 const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 
 fn is_intresource(x: u32) -> bool {
@@ -50,6 +53,24 @@ pub fn LoadImageA(
             else {
                 return HANDLE::null();
             };
+            if cx != 0 || cy != 0 {
+                crate::faked::faked!(
+                    "user32",
+                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): cx/cy ignored (the bitmap isn't stretched)"
+                );
+            }
+            if fuLoad & (LR_LOADTRANSPARENT | LR_LOADMAP3DCOLORS) != 0 {
+                crate::faked::faked!(
+                    "user32",
+                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): LR_LOADTRANSPARENT/LR_LOADMAP3DCOLORS ignored (the color table isn't remapped)"
+                );
+            }
+            if fuLoad & LR_CREATEDIBSECTION != 0 {
+                crate::faked::faked!(
+                    "user32",
+                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): LR_CREATEDIBSECTION ignored (a GDI bitmap of the file's format, not a DIB section)"
+                );
+            }
             return bitmap_from_file(ctx, &String::from_utf16_lossy(&file));
         }
         crate::faked::faked!(
@@ -170,12 +191,26 @@ fn bitmap_from_file(ctx: &mut Context, name: &str) -> HANDLE {
     let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(&dib) else {
         return HANDLE::null();
     };
-    let at = kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, pixels.len().max(1) as u32);
-    if at == 0 {
+    // (Bits cut short by the file's end, a bfOffBits past it, or a size the header doesn't
+    // describe (a negative biWidth): NULL. Wine's SetDIBits would read past its mapping there;
+    // a handle whose bitmap is bigger than its bits is never made.)
+    if pixels.len() != bitmap.pixels_len() || bitmap.pixels_len() == 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "LoadImage(LR_LOADFROMFILE): a .bmp whose bits are shorter than its header says is refused (NULL)"
+        );
         return HANDLE::null();
     }
+    let Ok(len) = u32::try_from(pixels.len()) else {
+        return HANDLE::null();
+    };
+    let Some(at) = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, len)
+    else {
+        return HANDLE::null();
+    };
     crate::guest::write_bytes(&mut ctx.memory, at, pixels);
     bitmap.pixels = at;
     gdi32::lock().new_bitmap_handle(bitmap).0

@@ -554,6 +554,7 @@ fn load_image_bitmap_from_file() {
                 26,
                 116,
                 0xdead_beef,
+                0xffff_ffff,
             ] {
                 let mut b = bmpimage;
                 b[14..18].copy_from_slice(&size.to_le_bytes());
@@ -563,6 +564,28 @@ fn load_image_bitmap_from_file() {
                     "biSize {size}"
                 );
             }
+            // (Ours: bits shorter than the header says (cut short, bfOffBits past the end, a
+            // negative biWidth) are refused, never a bitmap bigger than its bits. Wine's SetDIBits
+            // would read past the file's mapping.)
+            assert_eq!(
+                load(ctx, "short.bmp", Some(&bmpimage[..68])),
+                (HANDLE::null(), 0),
+                "bits cut short"
+            );
+            let mut b = bmpimage;
+            b[10] = 0xff; // bfOffBits 255, past the end
+            assert_eq!(
+                load(ctx, "off.bmp", Some(&b)),
+                (HANDLE::null(), 0),
+                "bfOffBits"
+            );
+            let mut b = bmpimage;
+            b[18..22].copy_from_slice(&(-1i32).to_le_bytes());
+            assert_eq!(
+                load(ctx, "negw.bmp", Some(&b)),
+                (HANDLE::null(), 0),
+                "biWidth -1"
+            );
             assert_eq!(
                 load(ctx, "test.gif", Some(b"GIF87a\x02\x00\x02\x00")),
                 (HANDLE::null(), 0)
