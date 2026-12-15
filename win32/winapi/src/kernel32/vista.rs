@@ -383,6 +383,8 @@ pub fn LCMapStringEx(
 /// LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE.
 const LOAD_LIBRARY_AS_DATAFILE_ANY: u32 = 0x2 | 0x40 | 0x20;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES.
+const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x1;
 
 /// LoadLibraryW; a data-file load of a path that doesn't exist fails (image_file::
 /// datafile_missing); otherwise the flags (LOAD_LIBRARY_AS_DATAFILE, the search-path ones) aren't honoured.
@@ -400,6 +402,21 @@ pub fn LoadLibraryExW(
             kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
             return 0;
         }
+    }
+    // Wine: kernel32 tests loader.c 2437-2456: DONT_RESOLVE_DLL_REFERENCES maps the DLL
+    // without resolving its imports or running its code; LoadLibrary of it later finds it as is.
+    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0
+        && dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY == 0
+        && lpLibFileName.addr != 0
+    {
+        if dwFlags & !DONT_RESOLVE_DLL_REFERENCES != 0 {
+            crate::faked::faked!(
+                "kernel32",
+                "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+            );
+        }
+        let name = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
+        return super::dll::load_library_ex(ctx, super::dll::trim_trailing_spaces(&name), true);
     }
     if dwFlags != 0 {
         crate::faked::faked!(
@@ -425,6 +442,19 @@ pub fn LoadLibraryExA(
             kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
             return 0;
         }
+    }
+    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0
+        && dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY == 0
+        && lpLibFileName.addr != 0
+    {
+        if dwFlags & !DONT_RESOLVE_DLL_REFERENCES != 0 {
+            crate::faked::faked!(
+                "kernel32",
+                "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+            );
+        }
+        let name = ctx.memory.read_str(lpLibFileName.addr);
+        return super::dll::load_library_ex(ctx, super::dll::trim_trailing_spaces(&name), true);
     }
     if dwFlags != 0 {
         crate::faked::faked!(

@@ -31,6 +31,7 @@ mod heap;
 mod hlocal;
 mod image_file;
 mod iocb;
+mod ldr;
 mod legacy;
 mod lfile;
 mod load_module;
@@ -133,6 +134,8 @@ mod tests_cpvol;
 mod tests_critsec_debug;
 #[cfg(test)]
 mod tests_datafile;
+#[cfg(test)]
+mod tests_dont_resolve;
 #[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]

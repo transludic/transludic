@@ -120,6 +120,15 @@ impl<'a> CodeGen<'a> {
                     }
                     n => unsupported(format_args!("{n} operands to ret")),
                 };
+                // A patched count in real mode is read at run time (smc_offsets16; issue 1766).
+                // Elsewhere ret's count is a fixed byte of an SMC site (lib.rs smc_imm_read).
+                let n = match self
+                    .smc_offsets16(&instr.iced)
+                    .filter(|co| co.has_immediate())
+                {
+                    Some(co) => Self::smc_read(&instr.iced, co.immediate_offset(), "u16"),
+                    None => n.to_string(),
+                };
                 self.line(format!(
                     "ctx.{name}{bitness}({n})",
                     name = instr_name(&instr.iced),
