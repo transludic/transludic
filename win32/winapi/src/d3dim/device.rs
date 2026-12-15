@@ -166,6 +166,15 @@ fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
         crate::d3dim::devstate::use_state_in(&mut st, id);
         st.devices.get(&id).cloned()?
     };
+    if surface_of(d.target)
+        .is_some_and(|(s, _)| s.borrow().desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8 != 0)
+    {
+        crate::faked::faked!(
+            "d3dim",
+            "a software device's palettized (P8) render target: draws and clears are skipped (Windows' RGB device renders to palette indices; GL has no P8 target)"
+        );
+        return None;
+    }
     let rt = bridge::before_gpu_use(ctx, d.target, Kind::RenderTarget)?;
     let ds = if d.target_ds != 0 {
         bridge::before_gpu_use(ctx, d.target_ds, Kind::Depth).map_or(0, |m| m.key)
@@ -437,9 +446,10 @@ fn create(
     if hardware && caps & DDSCAPS_VIDEOMEMORY == 0 {
         return Err(D3DERR_SURFACENOTINVIDMEM);
     }
-    // A palettized target (with its palette) can't be drawn to: wined3d makes no render
-    // target view of P8, and d3d_device_init passes the failure on (ddraw2.c test_rt_caps).
-    if palettized {
+    // A palettized target (with its palette): a hardware device refuses it; Windows' software
+    // (RGB, ramp, MMX) devices take it (ddraw1.c 5034, ddraw2.c 5537 test_rt_caps; Wine
+    // refuses both, todo_wine). Its draws and clears are skipped (bind_targets).
+    if palettized && hardware {
         return Err(DDERR_INVALIDPIXELFORMAT);
     }
     // The interfaces: the id is IDirect3DDevice's.
