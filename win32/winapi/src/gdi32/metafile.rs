@@ -3,8 +3,10 @@
 //!
 //! A metafile DC is an ordinary DC of ours (a 1x1 memory DC) with a recorder (`DC::meta`).
 //! Records follow [MS-WMF] and [MS-EMF]. What is recorded: the DC state setters (SetBkMode,
-//! SetTextAlign, SetBkColor, SetTextColor), palettes (SelectPalette, RealizePalette, with the
-//! palette's creation record), and EMF DELETEOBJECT of a recorded palette. Anything else
+//! SetTextAlign, SetBkColor, SetTextColor), SetPixel (META_SETPIXEL, EMR_SETPIXELV: an EMF
+//! DC's point joins its rclBounds, emf_update_bounds), palettes (SelectPalette,
+//! RealizePalette, with the palette's creation record), and EMF DELETEOBJECT of a recorded
+//! palette. GetPixel on a metafile DC is CLR_INVALID; a WMF DC answers GetCurrentObject NULL. Anything else
 //! drawn on or selected into a metafile DC isn't recorded: `note_unrecorded` logs it (faked!)
 //! from DrawClip::of (every drawing path) and SelectObject. A WMF DC answers TRUE to the
 //! setters and to SelectPalette (no state is kept);
@@ -80,6 +82,9 @@ pub(crate) enum Recorder {
         /// rclFrame as CreateEnhMetaFile was given it (left, top, right, bottom), or Wine's
         /// (0, 0, -1, -1) for none: worked out from the bounds at close when left > right.
         frame: [i32; 4],
+        /// rclBounds so far, in device units (Wine: dc_attr->emf_bounds), (0, 0, -1, -1)
+        /// while nothing that bounds has been drawn.
+        bounds: [i32; 4],
     },
 }
 
@@ -250,6 +255,28 @@ pub(crate) fn record_setter(hdc: HDC, wmf: (u16, &[u16]), emf: (u32, &[u32])) ->
             None
         }
     }
+}
+
+/// A drawing call's rectangle (left, top, right, bottom, logical units) joins an EMF DC's
+/// bounds: through the DC's mapping, put in order, then the first rectangle or the union with
+/// the bounds so far (Wine: dlls/win32u/emfdrv.c emfdrv_update_bounds). Other DCs: nothing.
+pub(crate) fn emf_update_bounds(hdc: HDC, [l, t, r, b]: [i32; 4]) {
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        return;
+    };
+    let p = dc.mapping.lp_to_dp(crate::POINT { x: l, y: t });
+    let q = dc.mapping.lp_to_dp(crate::POINT { x: r, y: b });
+    let Some(Recorder::Emf { bounds, .. }) = dc.meta.as_deref_mut() else {
+        return;
+    };
+    let [nl, nt, nr, nb] = [p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)];
+    let [bl, bt, br, bb] = *bounds;
+    *bounds = if bl > br {
+        [nl, nt, nr, nb]
+    } else {
+        [bl.min(nl), bt.min(nt), br.max(nr), bb.max(nb)]
+    };
 }
 
 /// A COLORREF as the two words a WMF record holds.
@@ -467,6 +494,7 @@ fn create_enh_metafile(ctx: &Context, _hdc: HDC, file: u32, rect: u32, desc: u32
         slots: Vec::new(),
         pal_entries: Vec::new(),
         frame,
+        bounds: [0, 0, -1, -1],
     });
     // An EMF DC draws like the display (GetDeviceCaps TECHNOLOGY DT_RASDISPLAY).
     if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
@@ -519,6 +547,7 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
                 slots,
                 pal_entries,
                 frame,
+                bounds,
             } = rec
             else {
                 return None;
@@ -541,7 +570,6 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             let mut bits = Vec::with_capacity(total);
             push_u32(&mut bits, EMR_HEADER);
             push_u32(&mut bits, EMR_HEADER_SIZE as u32);
-            let bounds = [0i32, 0, -1, -1]; // nothing drawn
             for x in bounds {
                 push_u32(&mut bits, x as u32); // rclBounds
             }

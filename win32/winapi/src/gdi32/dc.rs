@@ -686,7 +686,8 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
     // Wine: dlls/gdi32/dc.c SetPixel: a WMF DC records META_SETPIXEL (metadc.c METADC_SetPixel:
     // parameters color low, color high, y, x) and answers TRUE (1); an EMF DC records
-    // EMR_SETPIXELV (emfdc.c EMFDC_SetPixel) and goes on to draw.
+    // EMR_SETPIXELV (emfdc.c EMFDC_SetPixel), then its driver (dlls/win32u/emfdrv.c
+    // EMFDRV_SetPixel) adds the point to the bounds, draws nothing and answers CLR_INVALID.
     let [lo, hi] = super::metafile::color_words(color.0);
     if let Some(r) = super::metafile::record_setter(
         hdc,
@@ -700,6 +701,13 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         ),
     ) {
         return COLORREF(r);
+    }
+    if matches!(
+        super::metafile::meta_kind(hdc),
+        Some(super::metafile::MetaKind::Emf)
+    ) {
+        super::metafile::emf_update_bounds(hdc, [x, y, x, y]);
+        return COLORREF(0xffff_ffff); // CLR_INVALID
     }
     let state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {

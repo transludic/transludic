@@ -406,6 +406,10 @@ fn set_pixel_records() {
         assert_eq!(gdi32::SetPixel(ctx, hdc, 5, 5, rgb).0, 1);
         assert!(gdi32::SetPixelV(ctx, hdc, 5, 5, rgb));
         assert_eq!(gdi32::GetPixel(ctx, hdc, 5, 5), 0xffff_ffff);
+        // Inside the DC's 1x1 default bitmap too (issue 1886: it read guest address 0).
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0xffff_ffff);
+        // A WMF DC has no pen to answer (metafile.c 4531-4532).
+        assert!(gdi32::GetCurrentObject(ctx, hdc, 1).is_null()); // OBJ_PEN
         let hmf = CloseMetaFile(ctx, hdc);
         let bits = wmf_bits(ctx, hmf);
         // META_SETPIXEL: rdSize 7, rdFunction 0x041f, 0x0201, 0x0003, 5, 5.
@@ -415,11 +419,27 @@ fn set_pixel_records() {
             .count();
         assert_eq!(n, 3, "META_SETPIXEL records");
 
+        // An EMF DC records EMR_SETPIXELV and answers CLR_INVALID, so SetPixelV is FALSE, and
+        // GetPixel is CLR_INVALID (metafile.c 3852-3862); the point joins the EMF's bounds
+        // (dlls/win32u/emfdrv.c EMFDRV_SetPixel, emfdrv_update_bounds).
         let hdc = CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
         assert!(!hdc.is_null());
-        gdi32::SetPixel(ctx, hdc, 4, 6, rgb);
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0xffff_ffff);
+        assert_eq!(gdi32::SetPixel(ctx, hdc, 4, 6, rgb).0, 0xffff_ffff);
+        assert!(!gdi32::SetPixelV(ctx, hdc, 2, 9, rgb));
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0xffff_ffff);
         let hemf = CloseEnhMetaFile(ctx, hdc);
         let bits = emf_bits(ctx, hemf);
+        let bound = |k: usize| {
+            bits.get(8 + 4 * k..12 + 4 * k)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes)
+        };
+        assert_eq!(
+            [bound(0), bound(1), bound(2), bound(3)],
+            [Some(2), Some(6), Some(4), Some(9)],
+            "rclBounds"
+        );
         // EMR_SETPIXELV: iType 15, nSize 20, (4, 6), 0x030201.
         let mut rec = Vec::new();
         for v in [15u32, 20, 4, 6, 0x030201] {

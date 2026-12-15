@@ -159,6 +159,12 @@ pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     let Some(dc) = state.dcs.get(hdc) else {
         return CLR_INVALID;
     };
+    if dc.meta.is_some() {
+        // A metafile DC has no surface to read (Wine: a WMF DC isn't a win32u DC; an EMF DC's
+        // driver has no GetPixel, nulldrv's is CLR_INVALID; metafile.c 3852-3866). Its 1x1
+        // default bitmap has no pixels behind it (issue 1886: guest address 0 was read).
+        return CLR_INVALID;
+    }
     if dc.display {
         // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here, with no screen
         // behind it to read; Wine reads the screen.

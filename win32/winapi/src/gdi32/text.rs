@@ -3169,8 +3169,16 @@ const OBJ_EXTPEN: u32 = 11;
 // Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
 #[win32_derive::dllexport]
 pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+    // A WMF DC isn't a DC to win32u: NtGdiGetDCObject finds none behind its handle, so every
+    // type is NULL (Wine: dlls/gdi32/objects.c GetCurrentObject; metafile.c 4531-4532).
+    if matches!(
+        super::metafile::meta_kind(hdc),
+        Some(super::metafile::MetaKind::Wmf)
+    ) {
+        return HGDIOBJ::null();
+    }
     // A new DC's brush (before the lock: GetStockObject takes it).
-    let white = match type_ {
+    let default_obj = match type_ {
         OBJ_BRUSH => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH)),
         // A new DC's pen: the stock BLACK_PEN.
         OBJ_PEN | OBJ_EXTPEN => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::BLACK_PEN)),
@@ -3180,14 +3188,7 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
     // dlls/win32u/dc.c set_initial_dc_state; dlls/gdi32/objects.c GetCurrentObject OBJ_PAL).
     // (Before the lock: default_palette takes it.)
     if type_ == OBJ_PAL {
-        // A WMF DC has no palette to answer (Wine: dlls/gdi32/objects.c GetCurrentObject
-        // asks the DC's attributes, which a metafile DC's handle has none of: NULL).
-        if gdi32::lock().dcs.get(hdc).is_none()
-            || matches!(
-                super::metafile::meta_kind(hdc),
-                Some(super::metafile::MetaKind::Wmf)
-            )
-        {
+        if gdi32::lock().dcs.get(hdc).is_none() {
             return HGDIOBJ::null();
         }
         return gdi32::dc_selected_palette(hdc).unwrap_or_else(gdi32::default_palette);
@@ -3207,9 +3208,9 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
         }
         OBJ_BITMAP => dc.bitmap.0,
         // Wine: dlls/win32u/gdiobj.c NtGdiGetDCObject: OBJ_EXTPEN is the pen too.
-        OBJ_PEN | OBJ_EXTPEN if dc.pen.0.is_null() => white,
+        OBJ_PEN | OBJ_EXTPEN if dc.pen.0.is_null() => default_obj,
         OBJ_PEN | OBJ_EXTPEN => dc.pen.0,
-        OBJ_BRUSH if dc.brush.is_null() => white,
+        OBJ_BRUSH if dc.brush.is_null() => default_obj,
         OBJ_BRUSH => dc.brush,
         // (OBJ_PAL: above.) Wine: NtGdiGetDCObject's unknown types are NULL.
         _ => HGDIOBJ::null(),
