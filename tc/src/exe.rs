@@ -111,6 +111,15 @@ fn load_dos(
 /// (see x64/PLAN.md), so the image is rebased with its relocations.
 pub const X64_EXE_BASE: u32 = 0x40_0000;
 
+/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the size a section is mapped with,
+/// its VirtualSize (SizeOfRawData without one) rounded up to max(SectionAlignment - 1, page
+/// mask) + 1; at most that much of its raw data is loaded. As pe-interp's section_map_size.
+fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
+    let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+    let size = u64::from(if vsize != 0 { vsize } else { raw_size });
+    (size + mask) & !mask
+}
+
 fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> WindowsModule {
     mem.mappings.alloc("null page".into(), 0x1000);
 
@@ -137,16 +146,16 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         // whatever its IMAGE_SCN_CNT_* flags say, up to its mapped size; only a section without
         // a file offset or raw size stays zero. An unpacked dump keeps its packer's
         // UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903).
-        let mapped_size = runtime::round_to_page(if sec.VirtualSize != 0 {
-            sec.VirtualSize
-        } else {
-            sec.SizeOfRawData
-        });
+        // Raw data past the file's end is cut off (Wine refuses such an image).
         if sec.PointerToRawData != 0 && sec.SizeOfRawData != 0 {
+            let map_size = section_map_size(
+                sec.VirtualSize,
+                sec.SizeOfRawData,
+                f.opt_header.SectionAlignment,
+            );
             let lo = (sec.PointerToRawData as usize).min(buf.len());
-            let hi = lo
-                .saturating_add(sec.SizeOfRawData.min(mapped_size) as usize)
-                .min(buf.len());
+            let hi = (lo as u64 + u64::from(sec.SizeOfRawData).min(map_size)).min(buf.len() as u64)
+                as usize;
             if let Some(data) = buf.get(lo..hi) {
                 mem.write_bytes(addr, data);
             }

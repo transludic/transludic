@@ -310,6 +310,15 @@ struct Import {
     slot: u32,
 }
 
+/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the size a section is mapped with,
+/// its VirtualSize (SizeOfRawData without one) rounded up to max(SectionAlignment - 1, page
+/// mask) + 1; at most that much of its raw data is loaded. As tc's exe.rs section_map_size.
+fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
+    let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+    let size = u64::from(if vsize != 0 { vsize } else { raw_size });
+    (size + mask) & !mask
+}
+
 /// A PE file mapped as an image at its preferred base (not yet placed, relocated or bound).
 struct Pe {
     /// The file name, e.g. "Core.dll".
@@ -347,6 +356,7 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
     }
     let entry = rd32(f, opt + 16)?;
     let preferred = rd32(f, opt + 28)?;
+    let section_alignment = rd32(f, opt + 32)?;
     let size = runtime::round_to_page(rd32(f, opt + 56)?);
     let header_size = rd32(f, opt + 60)?;
     let ndirs = rd32(f, opt + 92)?.min(16);
@@ -374,15 +384,20 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         // raw data is mapped whatever its IMAGE_SCN_CNT_* flags say, up to its mapped size;
         // only a section without a file offset or raw size stays zero. An unpacked dump keeps
         // its packer's UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903).
-        let mapped_size = runtime::round_to_page(if vsize != 0 { vsize } else { raw_size });
+        // Raw data past the file's end is cut off (Wine refuses such an image).
         if raw_off != 0 && raw_size != 0 {
+            let map_size = section_map_size(vsize, raw_size, section_alignment);
             let lo = (raw_off as usize).min(f.len());
-            let hi = lo
-                .saturating_add(raw_size.min(mapped_size) as usize)
-                .min(f.len());
+            let hi = (lo as u64 + u64::from(raw_size).min(map_size)).min(f.len() as u64) as usize;
             let at = va as usize;
-            let n = (hi - lo).min(image.len().saturating_sub(at));
-            image[at..at + n].copy_from_slice(&f[lo..lo + n]);
+            let n = hi.saturating_sub(lo).min(image.len().saturating_sub(at));
+            match (image.get_mut(at..at + n), f.get(lo..lo + n)) {
+                (Some(dst), Some(src)) if at < image.len() => dst.copy_from_slice(src),
+                // Wine (map_image_into_view) fails the load of a section past SizeOfImage.
+                _ => eprintln!(
+                    "pe-interp: {name}: section {sname} at {va:#x} is outside the image ({size:#x} bytes): its data isn't loaded"
+                ),
+            }
         }
         let mapped = runtime::round_to_page(raw_size.max(vsize)).min(size.saturating_sub(va));
         sections.push((va, mapped, sname));
