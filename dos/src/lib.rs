@@ -284,6 +284,8 @@ pub fn run_loop(
     let mut i = 0;
     while cond(ctx) {
         if allow_interrupts && i % 0x2000 == 0 {
+            // A program spinning on memory only an interrupt changes waits for it (idle.rs).
+            flat::idle::memory_spin(ctx, &mut f);
             // The hardware interrupts that came due (the shared machine's: flat/hw.rs), and
             // the host's input, frames and audio.
             flat::deliver_pending(ctx);
@@ -519,6 +521,7 @@ fn real_bases(ctx: &Context) -> flat::bios::Real {
 /// `int` (it ended).
 pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
     services::note_int(n, ctx.cpu.regs.get_ax());
+    flat::idle::io();
     as_bios(ctx, |ctx| service_body(ctx, n))
 }
 
@@ -578,6 +581,8 @@ fn service_body(ctx: &mut Context, n: u8) -> Option<Cont> {
             // ignore the error; RBIL INT 24).
             0x03 | 0x1b | 0x1c | 0x23 => {}
             0x24 => ctx.cpu.regs.set_al(0),
+            // DOS idle (RBIL INT 28): the program is idle (idle.rs).
+            0x28 => flat::idle::poll(ctx, flat::idle::Poll::Yield),
             // int 20h (RBIL INT 20, the PSP's first bytes): terminate with code 0.
             0x20 => flat::exit(0),
             _ => flat::info_once(format!(
