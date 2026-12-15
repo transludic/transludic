@@ -190,7 +190,9 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 /// win32u/dce.c delete_dce frees a cached DCE (only a CS_OWNDC/CS_CLASSDC one is refused, and
 /// ours are all cached).
 #[win32_derive::dllexport]
-pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+pub fn DeleteDC(ctx: &mut Context, hdc: HDC) -> bool {
+    // A disk metafile DC's file is closed (Wine: METADC_DeleteDC -> metadc_free).
+    super::metafile_disk::forget(ctx, hdc);
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.remove(hdc) else {
         drop(gdi);
