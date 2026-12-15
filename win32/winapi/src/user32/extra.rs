@@ -12,17 +12,73 @@ use crate::{
 };
 
 // Wine: dlls/win32u/window.c NtUserSetParent: the old parent (the desktop for a top-level
-// window), 0 for a handle that isn't a window.
+// window), 0 for a handle that isn't a window. Refused (0) before anything changes:
+// HWND_BROADCAST either side or `hWndChild` its own parent (ERROR_INVALID_PARAMETER); a new
+// parent that isn't a window (ERROR_INVALID_WINDOW_HANDLE); a new parent that is a WS_CHILD
+// descendant of `hWndChild` ("Some applications try to set a child as a parent": is_child,
+// ERROR_INVALID_PARAMETER; Wine win.c test_SetParent), or `hWndChild` itself or any
+// descendant of it whatever the styles (server set_parent_window walks the new parent's
+// ancestors). A NULL parent is the desktop.
 #[win32_derive::dllexport]
-pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
+pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
+    const HWND_BROADCAST: u32 = 0xffff;
+    const HWND_TOPMOST: u32 = 0xffff_ffff;
+    const HWND_MESSAGE: u32 = 0xffff_fffd;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    // Wine: dlls/win32u/win32u_private.h is_broadcast (HWND_BROADCAST or HWND_TOPMOST).
+    let is_broadcast = |h: u32| h == HWND_BROADCAST || h == HWND_TOPMOST;
+    let (child, parent) = (hWndChild.to_raw(), hWndNewParent.to_raw());
+    if is_broadcast(child) || is_broadcast(parent) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HWND::null();
+    }
+    let parent = match parent {
+        0 => super::DESKTOP_HWND,
+        // Wine: dlls/win32u/window.c NtUserSetParent maps HWND_MESSAGE to the message-only
+        // parent; there's none here, so the window becomes top-level (as CreateWindowEx's).
+        HWND_MESSAGE => {
+            crate::faked::faked!(
+                "user32",
+                "SetParent(HWND_MESSAGE): a message-only window is a top-level window here"
+            );
+            super::DESKTOP_HWND
+        }
+        p => p,
+    };
+    if parent != super::DESKTOP_HWND && !super::wnd::is_window(parent) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return HWND::null();
+    }
+    if super::IsChild(ctx, hWndChild, HWND::from_raw(parent)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HWND::null();
+    }
+    if !super::wnd::is_window(child) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return HWND::null();
+    }
+    // (Wine: server/window.c set_parent_window: "make sure parent is not a child of window",
+    // every parent up to the desktop, whatever their styles; the window itself among them.)
+    let mut up = parent;
+    for _ in 0..0x1_0000 {
+        if up == child {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return HWND::null();
+        }
+        match super::wnd::with_window(HWND::from_raw(up), |w| w.parent) {
+            Some(p) if p != 0 => up = p,
+            _ => break,
+        }
+    }
     let old = state()
         .windows
         .borrow_mut()
         .windows
-        .get_mut(&hWndChild.to_raw())
+        .get_mut(&child)
         .map(|w| {
             // (0 stands for the desktop: a top-level window.)
-            let new = match hWndNewParent.to_raw() {
+            let new = match parent {
                 super::DESKTOP_HWND => 0,
                 p => p,
             };

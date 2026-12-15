@@ -54,10 +54,10 @@ fn pad4(v: &mut Vec<u8>) {
 }
 
 /// One item: (style, x, y, cx, cy, id, class ordinal, text).
-type Item = (u32, i16, i16, i16, i16, u16, u16, &'static str);
+pub(crate) type Item = (u32, i16, i16, i16, i16, u16, u16, &'static str);
 
 /// A DLGTEMPLATE with DS_SETFONT (MS Sans Serif 8), 100 x 48 dialog units, `items`.
-fn template(style: u32, title: &str, items: &[Item]) -> Vec<u8> {
+pub(crate) fn template(style: u32, title: &str, items: &[Item]) -> Vec<u8> {
     let mut v = Vec::new();
     v.extend_from_slice(&(style | DS_SETFONT).to_le_bytes());
     v.extend_from_slice(&0u32.to_le_bytes()); // dwExtendedStyle

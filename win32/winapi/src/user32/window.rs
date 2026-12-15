@@ -100,6 +100,7 @@ impl Window {
     }
 
     /// Whether the window's GDI pixels stay off the screen.
+    /// (gdi_hidden_now: the host window's.)
     /// - A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels (a
     ///   background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
     ///   StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
@@ -990,6 +991,20 @@ pub fn DefWindowProcW(
             return r;
         }
     }
+    // A dialog's push button under THE SWITCH's real mode clicks (dialog_canvas::button_proc;
+    // switched off, None: the stand-in as before).
+    let raw = match &msg {
+        Ok(WM::LBUTTONDOWN) => 0x0201,
+        Ok(WM::LBUTTONUP) => 0x0202,
+        Ok(WM::KEYDOWN) => 0x0100,
+        Ok(WM::KEYUP) => 0x0101,
+        Ok(_) => 0,
+        Err(r) => *r,
+    };
+    if let Some(r) = super::dialog_canvas::button_proc(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam)
+    {
+        return r;
+    }
     let msg = match msg {
         Ok(msg) => msg,
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
@@ -1032,9 +1047,16 @@ pub fn DefWindowProcW(
             if super::hooks::call_hooks(_ctx, WH_CBT, HCBT_SYSCOMMAND, _wParam, _lParam) != 0 {
                 return 0;
             }
+            // SC_CLOSE: WM_CLOSE sent (Wine: handle_sys_command SC_CLOSE; a dialog's DefDlgProc
+            // makes it IDCANCEL).
+            const SC_CLOSE: u32 = 0xf060;
+            const WM_CLOSE: u32 = 0x0010;
+            if _wParam & 0xfff0 == SC_CLOSE {
+                return super::wnd::send_message(_ctx, _hWnd.to_raw(), WM_CLOSE, 0, 0);
+            }
             crate::faked::faked!(
                 "user32",
-                "DefWindowProc(WM_SYSCOMMAND): the system command isn't carried out"
+                "DefWindowProc(WM_SYSCOMMAND): the system command isn't carried out (SC_CLOSE is)"
             );
             return 0;
         }
@@ -1848,6 +1870,28 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
         .is_some()
 }
 
+/// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the current
+/// cursor (GetCursor's), CURSOR_SHOWING while the ShowCursor count is >= 0, and the cursor's
+/// screen position (GetCursorPos). Like Wine, cbSize isn't checked.
+#[win32_derive::dllexport]
+pub fn GetCursorInfo(ctx: &mut Context, pci: u32) -> bool {
+    const CURSOR_SHOWING: u32 = 1;
+    if pci == 0 {
+        return false;
+    }
+    // As Wine: hCursor and flags first, then the position (GetCursorPos).
+    let showing = state().input.borrow().mouse.show_count >= 0;
+    let cursor = GetCursor(ctx);
+    let flags = if showing { CURSOR_SHOWING } else { 0 };
+    let fields = Ptr::<u32>::new(pci.wrapping_add(4))
+        .write(&mut ctx.memory, flags)
+        .is_some()
+        && Ptr::<u32>::new(pci.wrapping_add(8))
+            .write(&mut ctx.memory, cursor)
+            .is_some();
+    fields && GetCursorPos(ctx, Ptr::new(pci.wrapping_add(12)))
+}
+
 #[win32_derive::dllexport]
 pub fn MapWindowPoints(
     ctx: &mut Context,
@@ -2122,4 +2166,10 @@ fn msg_wait(
             crate::kernel32::Sleep(ctx, left);
         }
     }
+}
+
+/// Whether the host window's GDI pixels stay off the screen now (Window::gdi_hidden).
+pub(crate) fn gdi_hidden_now() -> bool {
+    let host = state().window.borrow().clone();
+    host.is_some_and(|h| h.borrow().gdi_hidden())
 }

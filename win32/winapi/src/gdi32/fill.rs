@@ -257,10 +257,11 @@ pub(crate) fn solid_rect(
         return;
     }
     if bmp.pixels == 0 {
-        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) or a new memory DC's 1x1
+        // default has no pixels here: never written through guest address 0 (issue 1857).
         crate::faked::faked!(
             "gdi32",
-            "fill into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            "brush fill into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
         return;
     }

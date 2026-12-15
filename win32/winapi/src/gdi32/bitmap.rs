@@ -179,6 +179,22 @@ fn draw_plan(
     if cols.is_empty() || rows.is_empty() {
         return;
     }
+    // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) and a new memory DC's 1x1 default
+    // have no pixels: never write through (or read from) guest address 0.
+    if bmp_dst.pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "blit into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return;
+    }
+    if bmp_src.pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "blit from a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return;
+    }
     let stored = |bmp: &Bitmap, y: u32| {
         if bmp.is_bottom_up {
             bmp.height.saturating_sub(y).saturating_sub(1)
@@ -407,6 +423,14 @@ pub fn SetDIBitsToDevice(
         crate::faked::faked!(
             "gdi32",
             "SetDIBitsToDevice other than a whole DIB_RGB_COLORS image into a 32-bit top-down bitmap: nothing drawn"
+        );
+        return cLines;
+    }
+    if bmp_dst.pixels == 0 {
+        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
         return cLines;
     }

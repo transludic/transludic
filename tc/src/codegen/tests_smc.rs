@@ -6,7 +6,7 @@ use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
 
 /// A flat DOS module with code at 1000h..2000h: the writer at 1000h (`stores`), then each
 /// (address, bytes) of `blocks` as a block of its own.
-fn state(stores: &[u8], blocks: &[(u32, &[u8])]) -> State {
+pub(super) fn state(stores: &[u8], blocks: &[(u32, &[u8])]) -> State {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
@@ -43,7 +43,7 @@ fn state(stores: &[u8], blocks: &[(u32, &[u8])]) -> State {
 }
 
 /// The block-mode text of the block at `addr`.
-fn block_text(state: &State, addr: u32) -> String {
+pub(super) fn block_text(state: &State, addr: u32) -> String {
     let mut cg = super::CodeGen::new(state, false, false, false);
     cg.gen_block(&state.blocks[&addr]);
     cg.buf.clone()

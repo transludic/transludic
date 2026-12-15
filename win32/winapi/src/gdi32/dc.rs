@@ -622,6 +622,15 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         return false;
     };
     let bitmap = dc.bitmap().clone();
+    if bitmap.pixels == 0 {
+        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        dc.pos = POINT { x, y };
+        return true;
+    }
     if !bitmap.is_simple() {
         // Other depths (and bottom-up 32 bits): the pen's pixel as Wine's dibdrv pens take it
         // (dlls/win32u/dibdrv/objects.c get_pixel_color(..., TRUE): at 1 bpp, a colour that

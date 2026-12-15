@@ -98,6 +98,21 @@ const DISP_CHANGE_BADMODE: i32 = -2;
 // Wine: dlls/win32u/sysparams.c NtUserChangeDisplaySettings: no devmode (or one naming no
 // field) is the registry mode; a field left out (or 0) keeps the current value; a mode the
 // adapter lacks is DISP_CHANGE_BADMODE; CDS_TEST and CDS_NORESET change nothing.
+/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsA/W: `devmode->dmDriverExtra = 0` (the
+/// caller's DEVMODE: the WORD after dmDeviceName, dmSpecVersion, dmDriverVersion and dmSize)
+/// before ChangeDisplaySettingsEx. Wine monitor.c test_ChangeDisplaySettingsEx.
+fn reset_driver_extra(ctx: &mut Context, devmode: u32, name_units: u32) {
+    if devmode != 0 {
+        let at = devmode.wrapping_add(name_units).wrapping_add(6);
+        if crate::Ptr::<u16>::new(at)
+            .write(&mut ctx.memory, 0)
+            .is_none()
+        {
+            crate::guest::bad_pointer("ChangeDisplaySettings", devmode);
+        }
+    }
+}
+
 fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, flags: u32) -> i32 {
     let target = if devmode == 0 {
         None
@@ -207,12 +222,14 @@ pub fn EnumDisplaySettingsW(ctx: &mut Context, device: u32, mode: u32, devmode: 
 #[win32_derive::dllexport]
 // Wine: dlls/user32/sysparams.c ChangeDisplaySettingsA (ChangeDisplaySettingsExA)
 pub fn ChangeDisplaySettingsA(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
+    reset_driver_extra(ctx, devmode, 32);
     change_display_settings(ctx, devmode, 32, flags)
 }
 
 #[win32_derive::dllexport]
 // Wine: dlls/user32/sysparams.c ChangeDisplaySettingsW (ChangeDisplaySettingsExW)
 pub fn ChangeDisplaySettingsW(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
+    reset_driver_extra(ctx, devmode, 64);
     change_display_settings(ctx, devmode, 64, flags)
 }
 

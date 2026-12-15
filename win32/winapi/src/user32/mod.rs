@@ -16,6 +16,7 @@ mod cursor_file;
 mod cursor_file_tests;
 mod dde;
 mod dialog;
+mod dialog_canvas;
 mod dialog_create;
 mod dialog_modal;
 mod dialog_wine;
@@ -105,6 +106,8 @@ mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
+mod tests_dialog_canvas;
+#[cfg(test)]
 mod tests_dialog_create;
 #[cfg(test)]
 mod tests_dialog_keys;
@@ -116,6 +119,8 @@ mod tests_dialog_proc;
 mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
+#[cfg(test)]
+mod tests_load_keyboard_layout;
 #[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
@@ -137,6 +142,8 @@ mod tests_screen_coords;
 #[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
+mod tests_set_parent;
+#[cfg(test)]
 mod tests_show_noactivate;
 #[cfg(test)]
 mod tests_show_window_state;
@@ -146,6 +153,8 @@ mod tests_strict_gate;
 mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
+#[cfg(test)]
+mod tests_translate_time;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
