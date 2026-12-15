@@ -21,7 +21,6 @@ const WM_NCCREATE: u32 = 0x81;
 const CS_OWNDC: u32 = 0x20;
 const CS_CLASSDC: u32 = 0x40;
 const R2_WHITE: u32 = 16;
-const WM_PAINT: u32 = 0xf;
 const WS_CHILD: u32 = 0x4000_0000;
 const CS_PARENTDC: u32 = 0x80;
 const DCX_CACHE: u32 = 0x2;
@@ -116,7 +115,10 @@ fn def_window_proc_paint_gives_the_dc_back() {
             set_rop2(ctx, hdc, R2_WHITE);
             ReleaseDC(ctx, hwnd, hdc);
             InvalidateRect(ctx, hwnd, Ptr::new(0), false);
-            DefWindowProcA(ctx, hwnd, Err(WM_PAINT), 0, 0);
+            assert!(GetUpdateRect(ctx, hwnd, Ptr::new(0), false));
+            DefWindowProcA(ctx, hwnd, Ok(WM::PAINT), 0, 0);
+            // BeginPaint ran: the update region is validated.
+            assert!(!GetUpdateRect(ctx, hwnd, Ptr::new(0), false));
             assert_eq!(GetDC(ctx, hwnd), hdc);
             assert_eq!(gdi32::GetROP2(ctx, hdc), R2_WHITE as i32);
 
@@ -124,15 +126,17 @@ fn def_window_proc_paint_gives_the_dc_back() {
             let before = super::dce::dce_count();
             for _ in 0..5 {
                 InvalidateRect(ctx, w, Ptr::new(0), false);
-                DefWindowProcA(ctx, w, Err(WM_PAINT), 0, 0);
+                DefWindowProcA(ctx, w, Ok(WM::PAINT), 0, 0);
+                assert!(!GetUpdateRect(ctx, w, Ptr::new(0), false));
             }
             assert!(super::dce::dce_count() <= before + 1);
         },
     );
 }
 
-/// Wine dlls/win32u/dce.c delete_dce: DeleteDC of an own DC fails and the DC stays the
-/// window's; DeleteDC of a cache DC frees it, and the next GetDC gives a working DC.
+/// Wine dlls/win32u/dc.c DC_DeleteObject with dce.c delete_dce: DeleteDC of an own DC is TRUE
+/// but the DC stays the window's; DeleteDC of a cache DC in use frees it, and the next GetDC
+/// gives a working DC; DeleteDC of a released cache DC (disabled) is FALSE.
 #[test]
 fn delete_dc_of_window_dcs() {
     in_own_process(concat!(module_path!(), "::delete_dc_of_window_dcs"), || {
@@ -142,7 +146,7 @@ fn delete_dc_of_window_dcs() {
         let cache = class(ctx, b"cache_del\0", 0, 0x40);
         let hwnd = create(ctx, own);
         let hdc = GetDC(ctx, hwnd);
-        assert!(!gdi32::DeleteDC(ctx, hdc));
+        assert!(gdi32::DeleteDC(ctx, hdc));
         assert_eq!(GetDC(ctx, hwnd), hdc);
         assert_ne!(gdi32::GetROP2(ctx, hdc), 0);
 
@@ -153,6 +157,8 @@ fn delete_dc_of_window_dcs() {
         assert_ne!(again, HDC::null());
         assert_ne!(gdi32::GetROP2(ctx, again), 0, "a live DC");
         assert_eq!(WindowFromDC(ctx, again), w);
+        assert_eq!(ReleaseDC(ctx, w, again), 1);
+        assert!(!gdi32::DeleteDC(ctx, again));
     });
 }
 
@@ -202,7 +208,7 @@ fn release_resets_save_levels() {
 }
 
 /// CS_PARENTDC (Wine test_parameters/test_begin_paint): the DC shows the parent's client area,
-/// also on the next GetDC after a ReleaseDC, and BeginPaint's DC is cut to the update area. A
+/// also on the next GetDC after a ReleaseDC and in BeginPaint's DC (not cut to the update area). A
 /// destroyed window's GetDCEx region doesn't carry over to its entry's next window.
 #[test]
 fn parent_dc_clip_and_region_carry_over() {
@@ -229,7 +235,9 @@ fn parent_dc_clip_and_region_carry_over() {
             InvalidateRect(ctx, c, Ptr::new(r), false);
             ctx.memory.write(STR + 0x800, [0u32; 16]);
             let hdc = BeginPaint(ctx, c, Ptr::new(STR + 0x800));
-            assert_eq!(clip_box(ctx, hdc), [5, 5, 8, 8]);
+            // Windows: still the parent's client area (Wine's test_begin_paint, todo_wine
+            // there), not the update box.
+            assert_eq!(clip_box(ctx, hdc), want);
             EndPaint(ctx, c, Ptr::new(STR + 0x800));
 
             let cache = class(ctx, b"cache_rgn\0", 0, 0x80);
@@ -249,52 +257,47 @@ fn parent_dc_clip_and_region_carry_over() {
     );
 }
 
-/// ScrollWindowEx moves the client area's pixels by (dx, dy) (MSDN ScrollWindowEx: "scrolls the
-/// contents of the specified window's client area"; Wine dlls/win32u/dce.c NtUserScrollWindowEx
-/// through NtUserScrollDC's BitBlt), and what the scroll uncovers keeps its old pixels when
-/// neither SW_INVALIDATE nor SW_ERASE is given. The host window has pixels (a popup made visible).
+/// ScrollWindowEx (scope cut, main's ScrollWindow behaviour): the update rectangle it reports is
+/// what the scroll uncovers (MSDN ScrollWindowEx prcUpdate; Wine NtUserScrollWindowEx: a scroll
+/// of 3 to the right uncovers the left 3 columns), but the pixels aren't moved, so the whole
+/// client area is invalidated, and that is logged with faked!.
 #[test]
-fn scroll_window_ex_moves_pixels() {
+fn scroll_window_ex_repaints_the_whole_area() {
     in_own_process(
-        concat!(module_path!(), "::scroll_window_ex_moves_pixels"),
+        concat!(module_path!(), "::scroll_window_ex_repaints_the_whole_area"),
         || {
-            const WS_POPUP_VISIBLE: u32 = 0x9000_0000;
             let mut ctx = context();
             let ctx = &mut ctx;
-            let cls = class(ctx, b"scroll_px\0", 0, 0);
-            let hwnd = CreateWindowExA(
+            let cls = class(ctx, b"scroll_rp\0", 0, 0);
+            let hwnd = create(ctx, cls);
+            let c = super::client_rect_of(hwnd);
+            ValidateRect(ctx, hwnd, Ptr::new(0));
+            let update = RC + 0x40;
+            ScrollWindowEx(
                 ctx,
+                hwnd,
+                3,
                 0,
-                Ptr::new(cls),
                 Ptr::new(0),
-                WS_POPUP_VISIBLE,
-                0,
-                0,
-                CW::from_abi(16),
-                CW::from_abi(16),
-                HWND::null(),
-                0,
-                0x40_0000,
                 Ptr::new(0),
+                0,
+                Ptr::new(update),
+                0,
             );
-            assert!(!hwnd.is_null() && state().window.borrow().is_some());
-            let red = gdi32::COLORREF::from_rgb(0xff, 0, 0);
-            let blue = gdi32::COLORREF::from_rgb(0, 0, 0xff);
-            let hdc = GetDC(ctx, hwnd);
-            gdi32::SetPixel(ctx, hdc, 2, 2, red);
-            gdi32::SetPixel(ctx, hdc, 7, 9, blue);
-            let uncovered = gdi32::GetPixel(ctx, hdc, 1, 0);
-            ReleaseDC(ctx, hwnd, hdc);
-
-            ScrollWindowEx(ctx, hwnd, 3, 1, Ptr::new(0), Ptr::new(0), 0, Ptr::new(0), 0);
-
-            let hdc = GetDC(ctx, hwnd);
-            assert_eq!(gdi32::GetPixel(ctx, hdc, 5, 3), red.as_win32());
-            assert_eq!(gdi32::GetPixel(ctx, hdc, 10, 10), blue.as_win32());
-            // Uncovered (left column and top row): not repainted, the old pixels stay.
-            assert_eq!(gdi32::GetPixel(ctx, hdc, 2, 2), red.as_win32());
-            assert_eq!(gdi32::GetPixel(ctx, hdc, 1, 0), uncovered);
-            ReleaseDC(ctx, hwnd, hdc);
+            assert_eq!(
+                ctx.memory.read::<[i32; 4]>(update),
+                [c.left, c.top, c.left + 3, c.bottom]
+            );
+            assert!(GetUpdateRect(ctx, hwnd, Ptr::new(RC), false));
+            assert_eq!(
+                ctx.memory.read::<[i32; 4]>(RC),
+                [c.left, c.top, c.right, c.bottom]
+            );
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, _, w, _)| w.starts_with("ScrollWindowEx: the pixels aren't moved"))
+            );
         },
     );
 }

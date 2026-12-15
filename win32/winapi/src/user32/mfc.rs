@@ -324,29 +324,25 @@ pub fn ShowScrollBar(_ctx: &mut Context, hWnd: HWND, wBar: i32, _bShow: bool) ->
     super::wnd::is_window(hWnd.to_raw()) && (0..=3).contains(&wBar)
 }
 
-/// Wine: dlls/user32/win.c ScrollWindow: NtUserScrollWindowEx with SW_INVALIDATE | SW_ERASE |
-/// SW_NODCCACHE (the window DC's logical units), and SW_SCROLLCHILDREN without a scroll
-/// rectangle (dce.rs scroll_window_ex, which says what is faked).
+/// Wine: dlls/user32/win.c ScrollWindow (ScrollWindowEx with SW_INVALIDATE | SW_ERASE): the
+/// window's pixels aren't moved here; all of it is invalidated, so it repaints (faked).
 #[win32_derive::dllexport]
 pub fn ScrollWindow(
-    ctx: &mut Context,
+    _ctx: &mut Context,
     hWnd: HWND,
-    xAmount: i32,
-    yAmount: i32,
-    lpRect: Ptr<RECT>,
-    lpClipRect: Ptr<RECT>,
+    _xAmount: i32,
+    _yAmount: i32,
+    _lpRect: Ptr<RECT>,
+    _lpClipRect: Ptr<RECT>,
 ) -> bool {
-    use super::dce::*;
     if !super::wnd::is_window(hWnd.to_raw()) {
         return false;
     }
-    let rect = lpRect.read(&ctx.memory);
-    let clip = lpClipRect.read(&ctx.memory);
-    let flags = SW_INVALIDATE
-        | SW_ERASE
-        | SW_NODCCACHE
-        | if rect.is_none() { SW_SCROLLCHILDREN } else { 0 };
-    scroll_window_ex(ctx, hWnd.to_raw(), xAmount, yAmount, rect, clip, flags);
+    crate::faked::faked!(
+        "user32",
+        "ScrollWindow: the pixels aren't moved; the window is repainted"
+    );
+    super::paint::invalidate_all(hWnd.to_raw());
     true
 }
 

@@ -126,6 +126,26 @@ fn client_on_screen(hwnd: u32) -> Option<RECT> {
     Some(offset(&c, x, y))
 }
 
+/// Whether DCX_CLIPCHILDREN or DCX_CLIPSIBLINGS would cut something out of `hwnd`'s visible
+/// area: a visible child, or a visible sibling over its client area (what is faked).
+fn clips_another(hwnd: u32, flags: u32) -> bool {
+    let visible = |h: u32| styles(h).is_some_and(|s| s.0 & WS_VISIBLE != 0);
+    let Some(mine) = client_on_screen(hwnd) else {
+        return false;
+    };
+    let overlaps = |h: u32| {
+        client_on_screen(h).is_some_and(|r| {
+            let i = intersect(&r, &mine);
+            i.left < i.right && i.top < i.bottom
+        })
+    };
+    (flags & DCX_CLIPCHILDREN != 0 && super::wnd::children(hwnd).into_iter().any(visible))
+        || (flags & DCX_CLIPSIBLINGS != 0
+            && super::wnd::children(parent_of(hwnd))
+                .into_iter()
+                .any(|h| h != hwnd && visible(h) && overlaps(h)))
+}
+
 /// Wine: update_visible_region: the DCE's visible rectangle (client coordinates of its window).
 /// None: the client area as it is (gdi32 clip.rs vis_rect).
 fn visible_rect(dce: &Dce) -> Option<RECT> {
@@ -154,9 +174,9 @@ fn visible_rect(dce: &Dce) -> Option<RECT> {
             vis = offset(&a, x.wrapping_neg(), y.wrapping_neg());
             changed = true;
         }
-    }
-    if let Some(paint) = dce.paint {
-        // (BeginPaint's update clip, for a CS_PARENTDC window too.)
+    } else if let Some(paint) = dce.paint {
+        // BeginPaint's update clip. A CS_PARENTDC window's paint DC keeps the parent's area
+        // (Windows; Wine has it as todo_wine in tests/dce.c test_begin_paint).
         vis = intersect(&vis, &paint);
         changed = true;
     }
@@ -278,7 +298,7 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
             }
         }
     }
-    if flags & (DCX_CLIPCHILDREN | DCX_CLIPSIBLINGS) != 0 {
+    if flags & (DCX_CLIPCHILDREN | DCX_CLIPSIBLINGS) != 0 && clips_another(hwnd, flags) {
         crate::faked::faked!(
             "user32",
             "GetDCEx(DCX_CLIPCHILDREN/DCX_CLIPSIBLINGS): children and siblings aren't cut out of the visible area"
@@ -548,28 +568,28 @@ pub fn window_from_dc(hdc: HDC) -> u32 {
         .map_or(0, |d| d.hwnd)
 }
 
-/// Wine: delete_dce (gdi32 DeleteDC's DCHC_DELETEDC hook): None for a DC that isn't a DCE;
-/// Some(false) for an own or class DC, which can't be deleted; Some(true) for a cache DC, whose
-/// entry goes (a released one is put back in gdi32's table so DeleteDC frees it).
+/// Wine: dlls/win32u/dc.c DC_DeleteObject with dce.c delete_dce: what DeleteDC answers without
+/// deleting, Some(true) for an own or class DC (delete_dce refuses, the DC stays) and
+/// Some(false) for a released cache DC (get_dc_ptr finds no disabled DC); None for a DC to
+/// delete: not a DCE, or a cache DC in use, whose entry goes.
 pub(crate) fn delete_dce(hdc: HDC) -> Option<bool> {
     let mut list = dces();
     let i = list.iter().position(|d| d.hdc == hdc)?;
-    if list.get(i).is_some_and(|d| d.kind != Kind::Cache) {
+    let d = list.get(i)?;
+    if d.disabled.is_some() {
+        // A released cache DC: get_dc_ptr finds no DC (dc->attr->disabled), FALSE.
+        return Some(false);
+    }
+    if d.kind != Kind::Cache {
+        // DC_DeleteObject: delete_dce refuses, the DC stays, DeleteDC is TRUE.
         log::warn!(
             "DeleteDC({:#x}): an application tried to delete an owned DC",
             hdc.to_raw()
         );
-        return Some(false);
+        return Some(true);
     }
-    let d = list.remove(i);
-    drop(list);
-    if let Some(dc) = d.disabled {
-        let mut gdi = gdi32::lock();
-        gdi.dcs.set(hdc, dc);
-        let raw = hdc.to_raw();
-        gdi.released.retain(|&(h, _)| h != raw);
-    }
-    Some(true)
+    list.remove(i);
+    None
 }
 
 /// How many DC entries there are (tests: WM_PAINT doesn't leak them).
@@ -670,34 +690,12 @@ fn subtract_box(a: &RECT, b: &RECT) -> RECT {
     r
 }
 
-/// Wine: dlls/win32u/dce.c NtUserScrollDC: the bits that land on `dst` (device coordinates of the
-/// window's client area) come from `dst` moved back by (dx, dy). Through a memory DC, so the
-/// overlapping copy reads the old pixels.
-fn move_pixels(ctx: &mut Context, hwnd: u32, dst: &RECT, dx: i32, dy: i32) {
-    let w = dst.right.saturating_sub(dst.left);
-    let h = dst.bottom.saturating_sub(dst.top);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    const SRCCOPY: u32 = 0x00cc_0020;
-    let hdc = get_dc_ex(ctx, hwnd, 0, DCX_CACHE);
-    let mem = gdi32::CreateCompatibleDC(ctx, hdc);
-    let bmp = gdi32::CreateCompatibleBitmap(ctx, hdc, w, h);
-    let old = gdi32::SelectObject(ctx, mem, bmp);
-    let (sx, sy) = (dst.left.wrapping_sub(dx), dst.top.wrapping_sub(dy));
-    gdi32::BitBlt(ctx, mem, 0, 0, w, h, hdc, sx, sy, SRCCOPY);
-    gdi32::BitBlt(ctx, hdc, dst.left, dst.top, w, h, mem, 0, 0, SRCCOPY);
-    gdi32::SelectObject(ctx, mem, old);
-    gdi32::DeleteObject(ctx, bmp);
-    gdi32::DeleteDC(ctx, mem);
-    release_dc(ctx, hdc, false);
-}
-
 /// Wine: dlls/win32u/dce.c NtUserScrollWindowEx (and NtUserScrollDC's update area): what the
-/// scroll uncovers inside the clip rectangle is invalidated; with SW_NODCCACHE (ScrollWindow) the
-/// rectangles are in the window DC's logical units. The pixels in the scroll area move (NtUserScrollDC's
-/// BitBlt). Faked: the window's pending update region isn't scrolled with them, and children
-/// aren't moved (SW_SCROLLCHILDREN). NULLREGION or SIMPLEREGION: whether the window had an update region.
+/// scroll uncovers inside the clip rectangle is the update area returned; with SW_NODCCACHE the
+/// rectangles are in the window DC's logical units. Faked (main's ScrollWindow behaviour): the
+/// pixels aren't moved; the whole scrolled area is invalidated so the window repaints it, the
+/// window's pending update region isn't scrolled, and children aren't moved
+/// (SW_SCROLLCHILDREN). NULLREGION or SIMPLEREGION: whether the window had an update region.
 pub fn scroll_window_ex(
     ctx: &mut Context,
     hwnd: u32,
@@ -711,7 +709,7 @@ pub fn scroll_window_ex(
     const SIMPLEREGION: i32 = 2;
     crate::faked::faked!(
         "user32",
-        "ScrollWindowEx: the update region and child windows aren't moved with the pixels"
+        "ScrollWindowEx: the pixels aren't moved; the whole scrolled area is invalidated and repainted"
     );
     let rdw = if flags & SW_ERASE != 0 && flags & SW_INVALIDATE != 0 {
         super::paint::RDW_INVALIDATE | super::paint::RDW_ERASE
@@ -761,10 +759,10 @@ pub fn scroll_window_ex(
     // of it stays valid.
     let area = intersect(&rc, &cliprc);
     let moved = intersect(&offset(&area, dx, dy), &area);
-    move_pixels(ctx, hwnd, &moved, dx, dy);
     let update = subtract_box(&area, &moved);
-    if update != RECT::default() && flags & (SW_INVALIDATE | SW_ERASE) != 0 {
-        super::paint::redraw(ctx, hwnd, Some(update), 0, rdw);
+    // (Faked: with no pixels moved, all of the scrolled area repaints, whatever the flags.)
+    if area != RECT::default() {
+        super::paint::redraw(ctx, hwnd, Some(area), 0, rdw);
     }
     (retval, update)
 }

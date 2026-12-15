@@ -216,6 +216,17 @@ fn window_dc_clip_box() {
         );
         assert_eq!(ctx.memory.read::<[i32; 4]>(out), [0, 0, 16, 16]);
         ReleaseDC(ctx, kid, early);
+        // The dialog's own DC: its client area (GetClientRect's, Wine's window DC clip box).
+        let early = GetDC(ctx, dialog);
+        assert!(GetClientRect(ctx, dialog, Ptr::new(out + 0x10)));
+        let client = ctx.memory.read::<[i32; 4]>(out + 0x10);
+        assert!(client[2] > 0 && client[3] > 0, "{client:?}");
+        assert_eq!(
+            crate::gdi32::GetClipBox(ctx, early, Ptr::new(out)),
+            crate::gdi32::SIMPLEREGION
+        );
+        assert_eq!(ctx.memory.read::<[i32; 4]>(out), client);
+        ReleaseDC(ctx, dialog, early);
         let top = window(ctx, 0x9000_0000, HWND::null()); // the host window, 16x16
         let dc = GetDC(ctx, top);
         assert_eq!(
