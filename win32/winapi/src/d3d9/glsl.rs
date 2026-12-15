@@ -42,6 +42,74 @@ in vec4 d3d_t7;
 in float d3d_fog;
 ";
 
+/// `src` (a vertex or fragment stage holding VARYINGS_OUT or VARYINGS_IN) with the colour
+/// varyings `flat`: Direct3D's D3DSHADE_FLAT shades a primitive with one vertex's colours, and
+/// GLSL ES 3.00 wants the same qualifier on both stages.
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+// (flat_shading: the colour varyings declared `flat`)
+pub fn flat_varyings(src: &str) -> String {
+    src.replacen(
+        "out vec4 d3d_c0;\nout vec4 d3d_c1;\n",
+        "flat out vec4 d3d_c0;\nflat out vec4 d3d_c1;\n",
+        1,
+    )
+    .replacen(
+        "in vec4 d3d_c0;\nin vec4 d3d_c1;\n",
+        "flat in vec4 d3d_c0;\nflat in vec4 d3d_c1;\n",
+        1,
+    )
+}
+
+/// D3DCAPS9.MaxPrimitiveCount as this device reports it (and Windows' HAL devices commonly do).
+pub const MAX_PRIMITIVE_COUNT: u32 = 0x00ff_ffff;
+
+/// Whether `flat_order` reorders the D3DPRIMITIVETYPE `prim` (lines and triangles).
+pub fn flat_prim(prim: u32) -> bool {
+    matches!(prim, 2..=6)
+}
+
+/// The order to draw a primitive's vertices in for D3DSHADE_FLAT under GL's last-vertex
+/// convention: the D3DPRIMITIVETYPE `prim` over `n` vertices, as positions into them, and the
+/// GL mode (TRIANGLES or LINES) to draw that list with. Each triangle is rotated, keeping its
+/// winding, so that the vertex Direct3D shades it with comes last: a list's first vertex, a
+/// strip triangle i's vertex i, a fan triangle i's vertex i + 1 (Direct3D's first vertex of
+/// the triangle; GL's ARB_provoking_vertex first-vertex convention, which wined3d selects).
+/// None for points (one vertex each; `flat_prim`), or when the list can't be allocated (`n` is
+/// the program's: the caller has checked it against guest memory, and this doesn't abort).
+// provenance: wine-informed ddraw tests test_shademode (expected colours per primitive type)
+pub fn flat_order(prim: u32, n: usize) -> Option<(u32, Vec<usize>)> {
+    // Positions stay below n (a draw's vertex count), so the wrapping operations never wrap.
+    let at = |i: usize, k: usize, d: usize| i.wrapping_mul(k).wrapping_add(d);
+    let tris = n.saturating_sub(2);
+    let (len, mode) = match prim {
+        2 => (n & !1, 0x0001),
+        3 => (n.saturating_sub(1).saturating_mul(2), 0x0001),
+        4 => (n.saturating_sub(n.checked_rem(3).unwrap_or(0)), 0x0004),
+        5 | 6 => (tris.saturating_mul(3), 0x0004),
+        _ => return None,
+    };
+    let mut order: Vec<usize> = Vec::new();
+    order.try_reserve_exact(len).ok()?;
+    match prim {
+        2 => order.extend((0..n >> 1).flat_map(|i| [at(i, 2, 1), at(i, 2, 0)])),
+        3 => order.extend((0..n.saturating_sub(1)).flat_map(|i| [at(i, 1, 1), i])),
+        4 => order.extend(
+            (0..n.checked_div(3).unwrap_or(0))
+                .flat_map(|i| [at(i, 3, 1), at(i, 3, 2), at(i, 3, 0)]),
+        ),
+        // GL draws strip triangle i as (i, i+1, i+2), odd ones as (i+1, i, i+2).
+        5 => order.extend((0..tris).flat_map(|i| {
+            if i & 1 == 0 {
+                [at(i, 1, 1), at(i, 1, 2), i]
+            } else {
+                [at(i, 1, 2), at(i, 1, 1), i]
+            }
+        })),
+        _ => order.extend((0..tris).flat_map(|i| [at(i, 1, 2), 0, at(i, 1, 1)])),
+    }
+    Some((mode, order))
+}
+
 /// Direct3D clip space to GL's, given `p` (a vec4) in Direct3D's:
 /// - y is flipped: frames are drawn upside down in GL terms, so that row 0 of every render
 ///   target is its top row as in Direct3D, and textures sample with Direct3D's coordinates
@@ -64,6 +132,10 @@ pub struct FragCommon {
     /// Fog: 0 none; 1-3 per pixel (table) linear, exp, exp2 on depth; 4 the vertex's fog
     /// factor (`d3d_fog`).
     pub fog: u8,
+    /// D3DSHADE_FLAT: the colour varyings aren't interpolated (`flat_varyings`). The GL
+    /// backend then also reorders each primitive's vertices (`flat_order`), since GL takes a
+    /// flat value from the last vertex and Direct3D from the first.
+    pub flat: bool,
 }
 
 /// The fragment shader's uniforms for `FragCommon`, and its tail: `c` is the color.
@@ -1159,6 +1231,29 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    /// D3DSHADE_FLAT orders: each triangle a rotation of GL's (winding kept) ending with the
+    /// vertex Direct3D shades it with (ddraw tests test_shademode: strip triangle 1 takes
+    /// vertex 1; list triangles their first index).
+    #[test]
+    fn flat_order_puts_the_shading_vertex_last() {
+        assert_eq!(flat_order(4, 6), Some((4, vec![1, 2, 0, 4, 5, 3])));
+        assert_eq!(flat_order(5, 5), Some((4, vec![1, 2, 0, 3, 2, 1, 3, 4, 2])));
+        assert_eq!(flat_order(6, 4), Some((4, vec![2, 0, 1, 3, 0, 2])));
+        assert_eq!(flat_order(2, 4), Some((1, vec![1, 0, 3, 2])));
+        assert_eq!(flat_order(3, 3), Some((1, vec![1, 0, 2, 1])));
+        assert_eq!(flat_order(1, 3), None);
+        assert_eq!(flat_order(5, 1), Some((4, vec![])));
+        let vs = "out vec4 d3d_c0;\nout vec4 d3d_c1;\nout vec4 d3d_t0;\n";
+        let fs = "in vec4 d3d_c0;\nin vec4 d3d_c1;\nin vec4 d3d_t0;\n";
+        assert_eq!(
+            flat_varyings(vs),
+            "flat out vec4 d3d_c0;\nflat out vec4 d3d_c1;\nout vec4 d3d_t0;\n"
+        );
+        assert_eq!(
+            flat_varyings(fs),
+            "flat in vec4 d3d_c0;\nflat in vec4 d3d_c1;\nin vec4 d3d_t0;\n"
+        );
+    }
     use super::super::shader::{asm::*, parse, usage};
     use super::*;
 

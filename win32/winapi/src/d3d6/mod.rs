@@ -63,6 +63,8 @@ mod tests_flip_rotate;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
+mod tests_legacy_lighting;
+#[cfg(test)]
 mod tests_mip_sublevel_caps;
 #[cfg(test)]
 mod tests_process_vertices;

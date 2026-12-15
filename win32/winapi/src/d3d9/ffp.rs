@@ -101,9 +101,13 @@ pub struct VsKey {
     pub tex_dims: [u8; 8],
     pub lighting: bool,
     /// Light types of the enabled lights, in order (D3DLIGHTTYPE: 1 point, 2 spot, 3
-    /// directional), 0 after the last.
+    /// directional, 4 DirectDraw's D3DLIGHT_PARALLELPOINT), 0 after the last.
     pub lights: [u8; 8],
     pub local_viewer: bool,
+    /// DirectDraw before 7's lighting (Wine: WINED3D_LEGACY_FFP_LIGHTING, set by ddraw for
+    /// every interface but IDirectDraw7): point and spot attenuation over (range - d) / range,
+    /// not divided by, and no specular at power 0.
+    pub legacy_lighting: bool,
     pub normalize: bool,
     pub specular_enable: bool,
     /// D3DMATERIALCOLORSOURCE of diffuse, specular, ambient, emissive (0 material, 1 color1,
@@ -263,9 +267,14 @@ void main() {
                     );
                 }
                 if k.specular_enable {
+                    let power0 = if k.legacy_lighting {
+                        " && u_mat_power > 0.0"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         s,
-                        "        if (dot(dir, normal) > 0.0 && t > 0.0) specular += pow(t, u_mat_power) * u_light_specular[{i}] * att;"
+                        "        if (dot(dir, normal) > 0.0 && t > 0.0{power0}) specular += pow(t, u_mat_power) * u_light_specular[{i}] * att;"
                     );
                 }
             };
@@ -280,15 +289,41 @@ void main() {
                     }
                     s.push_str("    }\n");
                 }
+                4 => {
+                    // D3DLIGHT_PARALLELPOINT (DirectDraw's; Wine: parallel_point_light_count):
+                    // the direction to the light's position, unattenuated.
+                    let _ = writeln!(
+                        s,
+                        "    {{ ambient += u_light_ambient[{i}].xyz; att = 1.0; dir = ffp_normalize(u_light_pos[{i}].xyz);"
+                    );
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
                 _ => {
                     let _ = writeln!(
                         s,
                         "    dir = u_light_pos[{i}].xyz - ec_pos.xyz;
-    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;
-    if (dst.y <= u_light_att[{i}].x) {{
+    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;"
+                    );
+                    if k.legacy_lighting {
+                        // Wine: the range-relative distance, and no reciprocal (below).
+                        let _ = writeln!(
+                            s,
+                            "    dst.y = (u_light_att[{i}].x - dst.y) / u_light_att[{i}].x; dst.z = dst.y * dst.y;
+    if (dst.y > 0.0) {{
+        dir = ffp_normalize(dir);
+        att = dot(dst, u_light_att[{i}].yzw);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "    if (dst.y <= u_light_att[{i}].x) {{
         dir = ffp_normalize(dir);
         att = 1.0 / dot(dst, u_light_att[{i}].yzw);"
-                    );
+                        );
+                    }
                     if ty == 2 {
                         // u_light_spot: cos(theta / 2), cos(phi / 2), falloff.
                         let _ = writeln!(

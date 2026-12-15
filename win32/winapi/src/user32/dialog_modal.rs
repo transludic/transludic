@@ -13,8 +13,11 @@
 //! template's name or "#<id>" (an in-memory template's caption, or "#indirect" without one;
 //! "*" for any), <button> a control id (decimal or 0x hex) or its text; the button is
 //! clicked (WM_COMMAND BN_CLICKED posted to the dialog), so the game's own procedure ends the
-//! dialog: no result is made up. A dialog no rule answers, or one that doesn't end after its
-//! click, fails fast: a logged fatal and -1 (DialogBox's failure), never a silent wait.
+//! dialog: no result is made up. A dialog no rule answers that doesn't end by itself (its
+//! procedure, a hook, a click the program posts: Wine's conformance tests drive their own
+//! dialogs this way, tools/conformance.py DIALOG_TESTS), or one that doesn't end after its
+//! click, fails fast (within AUTO_END_WITHIN_NS): a logged fatal and -1 (DialogBox's failure),
+//! never a silent wait.
 
 use runtime::Context;
 
@@ -29,7 +32,8 @@ const SW_SHOWNORMAL: u32 = 1;
 const WM_ENTERIDLE: u32 = 0x0121;
 const MSGF_DIALOGBOX: u32 = 0;
 const DS_NOIDLEMSG: u32 = 0x100;
-/// How long an auto-answered dialog may take to end after its click, in ns of the program's
+/// How long an auto-answered dialog may take to end after its click, and an unanswered one in
+/// strict mode to end by itself after it is shown, in ns of the program's
 /// clock (idle::clock_ns: the host's time, as GetTickCount's; std's Instant isn't on the web).
 const AUTO_END_WITHIN_NS: u64 = 5_000_000_000;
 
@@ -67,6 +71,13 @@ pub(crate) fn mode() -> Mode {
             strict: !real,
         },
     }
+}
+
+/// Whether THE SWITCH runs the real loop (mode() isn't Fake), without parsing the rules: cheap
+/// enough for every button click (dialog_canvas::button_proc).
+pub(crate) fn real_loop() -> bool {
+    std::env::var("THESEUS_DIALOG").is_ok_and(|v| v.eq_ignore_ascii_case("real"))
+        || std::env::var_os("THESEUS_DIALOG_AUTO").is_some()
 }
 
 /// "<template>:<button>" rules, comma separated; malformed ones logged and skipped.
@@ -223,6 +234,7 @@ fn modal_loop(
     let h = HWND::from_raw(dlg);
     let mut shown = false;
     let mut clicked: Option<u64> = None;
+    let mut unanswered: Option<u64> = None;
     // (WM_ENTERIDLE once each time the queue goes empty: Wine sends it, then waits in
     // GetMessage; here the wait is a poll.)
     let mut idle_sent = false;
@@ -260,8 +272,7 @@ fn modal_loop(
                     clicked = Some(crate::idle::clock_ns());
                 }
                 None if strict => {
-                    fail(name, "no THESEUS_DIALOG_AUTO rule answers it");
-                    break -1;
+                    unanswered = Some(crate::idle::clock_ns());
                 }
                 None => {
                     log::warn!("dialog|{name}: shown, waiting for the user");
@@ -269,8 +280,16 @@ fn modal_loop(
             }
             continue;
         }
-        if clicked.is_some_and(|t| crate::idle::clock_ns().saturating_sub(t) > AUTO_END_WITHIN_NS) {
+        let late = |t: &u64| crate::idle::clock_ns().saturating_sub(*t) > AUTO_END_WITHIN_NS;
+        if clicked.as_ref().is_some_and(late) {
             fail(name, "it didn't end after its auto-answer click");
+            break -1;
+        }
+        if unanswered.as_ref().is_some_and(late) {
+            fail(
+                name,
+                "no THESEUS_DIALOG_AUTO rule answers it, and it didn't end by itself",
+            );
             break -1;
         }
         let got = if wide {

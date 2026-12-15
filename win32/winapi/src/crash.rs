@@ -127,6 +127,46 @@ fn guest_state(out: &mut impl Write) -> std::fmt::Result {
     out.write_str("]")
 }
 
+/// The latest GetProcAddress that answered NULL, as "<module>!<name> from <its return address>":
+/// a jump to address 0 is most often a call through the pointer it gave (issue 1862: MFC42
+/// called ole32!CoRegisterMessageFilter through its delay-load slot), so the failure names it.
+/// The buffer is reused: a name probed every frame allocates nothing after the first.
+static NULL_PROC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// GetProcAddress (kernel32/dll.rs) found no `name` in `module`.
+pub fn note_null_proc(ctx: &Context, module: &str, name: &str) {
+    let ret = ctx.cpu.regs.eip_context;
+    let mut s = NULL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+    s.clear();
+    let _ = write!(s, "{module}!{name} from {ret:#x}");
+}
+
+/// A jump to address 0's fields: `caller`, the dword at the guest's esp when it follows a call
+/// instruction (a call through a NULL pointer pushed it: the call site is just before it), and
+/// `null_proc`, the latest GetProcAddress that answered NULL (note_null_proc). The panic hook
+/// only: it takes a lock (try_lock: never waits).
+fn null_jump_fields(fields: &mut String) {
+    let p = CTX.with(|c| c.get());
+    if !p.is_null() {
+        // SAFETY: as guest_state: read only once the thread panicked.
+        let ctx = unsafe { &*p };
+        let esp = ctx.cpu.regs.esp;
+        let limit = ctx.memory.bytes.len() as u32;
+        if esp < limit.saturating_sub(4) {
+            let v = ctx.memory.read::<u32>(esp);
+            if v >= 8 && v < limit && after_call(&ctx.memory, v) {
+                let _ = write!(fields, ",\"caller\":\"{v:#x}\"");
+            }
+        }
+    }
+    if let Ok(s) = NULL_PROC.try_lock()
+        && !s.is_empty()
+    {
+        let _ = write!(fields, ",\"null_proc\":{}", json_str(&s, 300));
+        log::error!("jump to address 0; the latest GetProcAddress that answered NULL: {s}");
+    }
+}
+
 /// `s` as a JSON string, at most `max` characters of it.
 pub fn json_str(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max) + 2);
@@ -208,6 +248,9 @@ fn panic_fields(info: &std::panic::PanicHookInfo) -> (&'static str, String) {
     match runtime::take_failure() {
         Some((kind, addr)) => {
             let _ = write!(fields, ",\"addr\":\"{addr:#x}\"");
+            if kind == "unknown-addr" && addr == 0 {
+                null_jump_fields(&mut fields);
+            }
             (kind, fields)
         }
         None => ("panic", fields),
@@ -573,6 +616,10 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
         }
     }
 }
+
+#[cfg(test)]
+#[path = "crash_null_tests.rs"]
+mod null_tests;
 
 #[cfg(test)]
 mod tests {

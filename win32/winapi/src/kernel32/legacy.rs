@@ -6,70 +6,52 @@
 
 use runtime::Context;
 
-use super::lock;
 use crate::Ptr;
 
-// ---- Local and global memory (fixed: handle = pointer, as GlobalAlloc/LocalAlloc hand out)
+// ---- Local and global memory (hlocal.rs: fixed blocks are pointers, moveable ones handles)
 
-const LMEM_ZEROINIT: u32 = 0x40;
-const LMEM_MODIFY: u32 = 0x80;
-const LMEM_DISCARDABLE: u32 = 0x0F00;
-
-/// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise as
-/// GlobalReAlloc, with LMEM_MOVEABLE, LMEM_ZEROINIT and LMEM_DISCARDABLE passed on (a fixed or
-/// locked block without LMEM_MOVEABLE stays in place) and hMem 0 ERROR_INVALID_HANDLE (Wine:
-/// dlls/kernelbase/memory.c LocalReAlloc, issue 1133).
+/// LocalReAlloc: LMEM_MODIFY changes only a moveable block's flags (LMEM_DISCARDABLE) and keeps
+/// the handle; LMEM_DISCARDABLE without it is ERROR_INVALID_PARAMETER; a fixed block or a locked
+/// moveable one stays in place unless LMEM_MOVEABLE is given; size 0 discards an unlocked
+/// moveable block with LMEM_MOVEABLE; hMem 0 is ERROR_INVALID_HANDLE (issue 1133).
 // Wine: dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport]
 pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, uBytes: u32, uFlags: u32) -> u32 {
-    const LMEM_MOVEABLE: u32 = 0x2;
-    // NULL isn't a block, LMEM_MODIFY or not.
-    if hMem == 0 {
-        super::set_last_error(6); // ERROR_INVALID_HANDLE
-        return 0;
-    }
-    if uFlags & LMEM_MODIFY != 0 {
-        return hMem;
-    }
-    let mut flags = super::GMEM::empty();
-    if uFlags & LMEM_ZEROINIT != 0 {
-        flags |= super::GMEM::ZEROINIT;
-    }
-    if uFlags & LMEM_MOVEABLE != 0 {
-        flags |= super::GMEM::MOVEABLE;
-    }
-    // Wine: dlls/kernelbase/memory.c LocalReAlloc: LMEM_DISCARDABLE (0x0F00) without
-    // LMEM_MODIFY is ERROR_INVALID_PARAMETER (issue 1250: it was dropped).
-    if uFlags & LMEM_DISCARDABLE != 0 {
-        flags |= super::GMEM::DISCARDABLE;
-    }
-    super::GlobalReAlloc(ctx, hMem, uBytes, flags)
+    super::hlocal::local_realloc(ctx, hMem, uBytes, uFlags)
 }
 
+/// GlobalSize: a block's size (a moveable handle's block; 0 when discarded); a freed block or
+/// anything else is 0 with ERROR_INVALID_HANDLE (issue 1409).
 // Wine: dlls/kernel32/heap.c GlobalSize -> LocalSize
 #[win32_derive::dllexport]
 pub fn GlobalSize(ctx: &mut Context, hMem: u32) -> u32 {
-    if hMem == 0 {
-        return 0;
-    }
-    let k = lock();
-    // Not a block of the heap, or one freed (GlobalFree, issue 1409): 0 with
-    // ERROR_INVALID_HANDLE (Wine: dlls/kernel32/heap.c LocalSize, HeapValidate first), before
-    // its header is read (GlobalSize(2) read addr-4).
-    if !k.process_heap.is_live(&ctx.memory, hMem) {
-        drop(k);
-        super::set_last_error(6);
-        return 0;
-    }
-    k.process_heap.size(&mut ctx.memory, hMem)
+    super::hlocal::local_size(ctx, hMem)
 }
 
-/// GlobalFlags: fixed, unlocked, not discarded: 0 (every block here is fixed; Wine returns 0
-/// for a fixed block's pointer).
+// Wine: dlls/kernel32/heap.c LocalSize
+#[win32_derive::dllexport]
+pub fn LocalSize(ctx: &mut Context, hMem: u32) -> u32 {
+    super::hlocal::local_size(ctx, hMem)
+}
+
+/// GlobalFlags: 0 for a fixed block; a moveable one's lock count with GMEM_DISCARDABLE,
+/// GMEM_DISCARDED and GMEM_DDESHARE; GMEM_INVALID_HANDLE otherwise.
 // Wine: dlls/kernel32/heap.c GlobalFlags
 #[win32_derive::dllexport]
-pub fn GlobalFlags(_ctx: &mut Context, _hMem: u32) -> u32 {
-    0
+pub fn GlobalFlags(ctx: &mut Context, hMem: u32) -> u32 {
+    super::hlocal::global_flags(ctx, hMem)
+}
+
+// Wine: dlls/kernel32/heap.c LocalFlags
+#[win32_derive::dllexport]
+pub fn LocalFlags(ctx: &mut Context, hMem: u32) -> u32 {
+    super::hlocal::local_flags(ctx, hMem)
+}
+
+// Wine: dlls/kernel32/heap.c LocalHandle
+#[win32_derive::dllexport]
+pub fn LocalHandle(ctx: &mut Context, pMem: u32) -> u32 {
+    super::hlocal::local_handle(ctx, pMem)
 }
 
 // ---- Private profiles: written to the .ini file (GetPrivateProfileString reads it back).

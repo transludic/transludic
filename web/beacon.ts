@@ -22,8 +22,9 @@ export type EventName = (typeof EVENT_NAMES)[number];
 
 /** How far the visitor got when the tab went away: the landing page; a game's start screen
  * (no tap); the download after the tap (no frame yet); the first frame drawn while the start
- * screen still shows; the game under way (the start screen gone). */
-export type Stage = "landing" | "start" | "loading" | "frame" | "playing";
+ * screen still shows; the game under way (the start screen gone); the game stopped by a failure
+ * while the start screen showed (issue 1795: never "ready"). */
+export type Stage = "landing" | "start" | "loading" | "frame" | "playing" | "crashed";
 
 /** One post's body. `g`: the game's program (empty on the landing page). */
 export interface BeaconEvent {
@@ -108,9 +109,16 @@ export class Beacon {
     this.send({ e: "first_frame", ms: ms(this.env.now() - this.tapAt), bytes: mib(got), exp: mib(exp) });
   }
 
+  /** The game stopped with a failure shown on the start screen: no ready follows, and the leave
+   * reports the stage "crashed" (issue 1795). */
+  failed(): void {
+    if (this.sentReady || this.tapAt === undefined) return;
+    this.stage = "crashed";
+  }
+
   /** The start screen went: the game is under way. */
   ready(): void {
-    if (this.sentReady || this.tapAt === undefined) return;
+    if (this.sentReady || this.tapAt === undefined || this.stage === "crashed") return;
     this.sentReady = true;
     this.readyAt = this.env.now();
     this.stage = "playing";
