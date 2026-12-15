@@ -249,3 +249,44 @@ fn an_open_waiting_for_a_download_is_share_checked_after_the_wait() {
         },
     );
 }
+
+/// Another thread's ReadFileEx (at its OVERLAPPED's offset) during the wait comes after the
+/// read, whose bytes are from where it started (red before round 2: ReadFileEx took the plain
+/// kernel32 lock, moved the position, and the read resumed from there).
+#[test]
+fn a_read_file_ex_during_the_wait_comes_after_the_read() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_read_file_ex_during_the_wait_comes_after_the_read"
+        ),
+        || {
+            let (mut ctx, path, data, h) = fixture("readex");
+            let t = other_thread(move || {
+                crate::gil::sleep(50);
+                let mut c = context();
+                c.memory.write::<[u32; 5]>(0x5000, [0, 0, 2000, 0, 0]);
+                assert!(super::super::ReadFileEx(
+                    &mut c, h, 0x6000, 100, 0x5000, 0x1234
+                ));
+            });
+            host::fs::simulate_slow_fetch(300);
+            let ok = ReadFile(
+                &mut ctx,
+                h,
+                Ptr::new(BUF),
+                4096,
+                Ptr::new(COUNT),
+                Ptr::new(0),
+            );
+            crate::gil::blocking(|| t.join().unwrap());
+            let _ = std::fs::remove_file(&path);
+            assert!(ok);
+            assert_eq!(ctx.memory.read::<u32>(COUNT), 4096);
+            let got = crate::guest::bytes(&ctx.memory, BUF, 4096)
+                .unwrap()
+                .to_vec();
+            assert_eq!(got, data, "the read's bytes are from where it started");
+        },
+    );
+}

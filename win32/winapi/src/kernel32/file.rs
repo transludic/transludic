@@ -1382,7 +1382,7 @@ impl Drop for IoWaiting {
 /// is serialized (Windows: a synchronous handle's reads, writes, seeks and close wait for the
 /// one under way). Meanwhile this thread sleeps with the turn handed over, so the reader gets
 /// it back to finish.
-pub(super) fn lock_io(h: u32) -> super::Lock {
+pub(crate) fn lock_io(h: u32) -> super::Lock {
     loop {
         let kernel32 = lock();
         if !IO_WAITING
