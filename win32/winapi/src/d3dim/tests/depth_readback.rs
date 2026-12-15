@@ -26,7 +26,7 @@ fn z_surface(ctx: &mut Context, dd: u32, bits: u32, zmask: u32, smask: u32) -> u
     w32(ctx, DESC + 96, smask);
     w32(ctx, DESC + 104, ZBUFFER | VIDEOMEMORY);
     let hr = IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0) as u32;
-    assert_eq!(hr, 0, "Z-buffer {bits} {zmask:#x}");
+    assert_eq!(hr, 0, "Z-buffer {bits} {zmask:#x} {smask:#x}");
     r32(ctx, OUT)
 }
 
@@ -96,20 +96,34 @@ fn drawn_depth_reads_back() {
         let mut ctx = setup();
         let ctx = &mut ctx;
         let dd = new_dd(ctx);
-        // D16, D24X8, D32, D24S8 (Z in the top 24 bits, stencil below).
-        for (bits, zmask, smask) in [
-            (16u32, 0xffffu32, 0u32),
-            (24, 0xff_ffff, 0),
-            (32, 0xffff_ffff, 0),
-            (32, 0xffff_ff00, 0xff),
+        // D16, D24X8, D32, D24S8 (Z in the top 24 bits, stencil below), D15S1; then formats
+        // given with dwZBitMask 0, whose Z bits come from the bit depths (Wine's
+        // wined3dformat_from_ddrawformat: 16/1 stencil D15S1, 32/8 D24S8, 16 D16) so the
+        // stencil bits stay out of the read-back. (bits, dwZBitMask given, Z bits, stencil.)
+        for (bits, given, zmask, smask) in [
+            (16u32, 0xffffu32, 0xffffu32, 0u32),
+            (24, 0xff_ffff, 0xff_ffff, 0),
+            (32, 0xffff_ffff, 0xffff_ffff, 0),
+            (32, 0xffff_ff00, 0xffff_ff00, 0xff),
+            (16, 0x7fff, 0x7fff, 0x8000),
+            (16, 0, 0x7fff, 0x8000),
+            (32, 0, 0xff_ffff, 0xff00_0000),
+            (16, 0, 0xffff, 0),
         ] {
             let bytes = if bits == 16 { 2 } else { 4 };
-            let z = z_surface(ctx, dd, bits, zmask, smask);
+            let z = z_surface(ctx, dd, bits, given, smask);
             let (dev, _vp) = device_on(ctx, dd, z);
             // The stencil bits the program wrote stay (a Z read-back writes only Z).
             if smask != 0 {
                 let v = z_px(ctx, z, 5, 5, bytes, None);
-                z_px(ctx, z, 5, 5, bytes, Some(v & !smask | 0x5a));
+                z_px(
+                    ctx,
+                    z,
+                    5,
+                    5,
+                    bytes,
+                    Some(v & !smask | (smask & 0xa5a5_a5a5)),
+                );
             }
             draw(ctx, dev);
             let (shift, full) = (zmask.trailing_zeros(), zmask >> zmask.trailing_zeros());
@@ -120,10 +134,14 @@ fn drawn_depth_reads_back() {
                 let expected = (want * f64::from(full)) as i64;
                 assert!(
                     (i64::from(got) - expected).abs() <= max_diff,
-                    "{bits}-bit Z {zmask:#x} at ({x}, {y}): {got:#x}, expected {expected:#x} +/- {max_diff}"
+                    "{bits}-bit Z {zmask:#x} (given {given:#x}) at ({x}, {y}): {got:#x}, expected {expected:#x} +/- {max_diff}"
                 );
                 if smask != 0 && (x, y) == (5, 5) {
-                    assert_eq!(px & smask, 0x5a, "stencil at (5, 5)");
+                    assert_eq!(
+                        px & smask,
+                        smask & 0xa5a5_a5a5,
+                        "{bits}-bit stencil at (5, 5)"
+                    );
                 }
             }
             IDirect3DDevice2::Release(ctx, dev);

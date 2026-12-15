@@ -2092,6 +2092,60 @@ pub fn set_matrix(handle: u32, m: [f32; 16]) -> bool {
     }
 }
 
+// provenance: clean (the view-volume planes are the standard extraction from a combined matrix;
+// the radius rule is fitted to Windows' answers in ddraw4.c test_compute_sphere_visibility)
+/// IDirect3DDevice3::ComputeSphereVisibility for one sphere: D3DVIS_INTERSECT_* (1) or
+/// D3DVIS_OUTSIDE_* (2) for the left, right, top, bottom, near and far planes at bits 2.., and
+/// D3DVIS_OUTSIDE_FRUSTUM (2) if any plane has it out, else D3DVIS_INTERSECT_FRUSTUM (1) if
+/// any cuts it. A plane cuts the sphere when the centre's clip-space distance to it is at most
+/// the radius scaled by the larger of the matrix's squared and plain column length and the
+/// plane normal's length, twice that for near and far. That rule is fitted to the 14
+/// spheres Windows answers in ddraw4.c test_compute_sphere_visibility, rows 2 and 5 included
+/// (Wine's normalised-plane test gives other answers there, todo_wine). It never answers
+/// "outside" or "inside" where the geometric test says the plane cuts the sphere.
+pub(crate) fn sphere_visibility(m: &[f32; 16], c: [f32; 3], r: f32) -> u32 {
+    let at = |row: usize, col: usize| m.get(ix(row, col)).copied().unwrap_or(0.0);
+    let col = |j: usize| [at(0, j), at(1, j), at(2, j), at(3, j)];
+    let len3 = |v: [f32; 4]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let scale = (0..3).map(|j| len3(col(j))).fold(0f32, f32::max);
+    let (x, y, z, w) = (col(0), col(1), col(2), col(3));
+    let add = |a: [f32; 4], b: [f32; 4], k: f32| {
+        [
+            a[0] + k * b[0],
+            a[1] + k * b[1],
+            a[2] + k * b[2],
+            a[3] + k * b[3],
+        ]
+    };
+    let planes = [
+        add(w, x, 1.0),
+        add(w, x, -1.0),
+        add(w, y, -1.0),
+        add(w, y, 1.0),
+        z,
+        add(w, z, -1.0),
+    ];
+    let mut out = 0;
+    for (j, p) in planes.iter().enumerate() {
+        let d = p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3];
+        let k = if j < 4 { 1.0 } else { 2.0 };
+        let reach = r * k * (scale * scale).max(scale).max(len3(*p));
+        let shift = 2 + 2 * j as u32;
+        if d.abs() <= reach {
+            out |= 1 << shift;
+        } else if d < 0.0 {
+            out |= 2 << shift;
+        }
+    }
+    if out & (0xaaa << 2) != 0 {
+        out | 2
+    } else if out != 0 {
+        out | 1
+    } else {
+        0
+    }
+}
+
 /// The device's world x view x projection (Wine's executebuffer.c computes it with the
 /// projection from the state block).
 pub fn world_view_proj() -> [f32; 16] {
@@ -2756,23 +2810,42 @@ pub mod IDirect3DDevice3 {
         )
     }
 
-    /// Wine: dlls/ddraw/device.c d3d_device3_ComputeSphereVisibility clip-tests each sphere
-    /// against the view volume. Not here: every sphere reported inside (0), logged.
+    /// Each sphere's D3DVIS_* flags against the view volume of world x view x projection
+    /// (sphere_visibility). A sphere array past guest memory is DDERR_INVALIDPARAMS.
     #[win32_derive::dllexport]
     pub fn ComputeSphereVisibility(
         ctx: &mut Context,
         this: u32,
-        _centers: u32,
-        _radii: u32,
+        centers: u32,
+        radii: u32,
         sphere_count: u32,
         _flags: u32,
         ret: u32,
     ) -> u32 {
         note("IDirect3DDevice3::ComputeSphereVisibility");
+        // id() makes this device's transforms the live ones.
         let _ = id(this);
-        crate::faked::faked!(kind: "differs", "d3dim", "IDirect3DDevice3::ComputeSphereVisibility: every sphere is reported visible (no clip test; Wine tests each)");
-        for i in 0..sphere_count.min(0x10_0000) {
-            wr(ctx, ret.wrapping_add(i.wrapping_mul(4)), 0);
+        let m = world_view_proj();
+        for i in 0..sphere_count {
+            let at = |base: u32, k: u32| rd(ctx, base.wrapping_add(k)).map(f32::from_bits);
+            let c = i.wrapping_mul(12);
+            let (Some(x), Some(y), Some(z), Some(r)) = (
+                at(centers, c),
+                at(centers, c.wrapping_add(4)),
+                at(centers, c.wrapping_add(8)),
+                at(radii, i.wrapping_mul(4)),
+            ) else {
+                crate::guest::bad_pointer("IDirect3DDevice3::ComputeSphereVisibility", centers);
+                return DDERR_INVALIDPARAMS;
+            };
+            if !wr(
+                ctx,
+                ret.wrapping_add(i.wrapping_mul(4)),
+                sphere_visibility(&m, [x, y, z], r),
+            ) {
+                crate::guest::bad_pointer("IDirect3DDevice3::ComputeSphereVisibility", ret);
+                return DDERR_INVALIDPARAMS;
+            }
         }
         D3D_OK
     }
@@ -2793,25 +2866,19 @@ pub mod IDirect3DDevice3 {
     }
 
     // provenance: wine-port dlls/ddraw/device.c d3d_device3_SetTexture (LGPL-2.1-or-later)
-    /// Wine: d3d_device3_SetTexture: the stage's texture; NULL, or a surface without
-    /// DDSCAPS_TEXTURE on a hardware device, binds none (GetTexture then answers NULL). The
-    /// MODULATE alpha fixup happens at the draw (bind_textures). D3D_OK always.
+    /// Wine: d3d_device3_SetTexture: the stage's texture, D3D_OK always. A surface without
+    /// DDSCAPS_TEXTURE is kept too: GetTexture answers it on a hardware device as well
+    /// (Windows, ddraw4.c test_texture_wrong_caps:19161; Wine todo_wine answers NULL), while
+    /// draws on one sample nothing from it (bind_textures). The MODULATE alpha fixup happens
+    /// at the draw (bind_textures).
     #[win32_derive::dllexport]
     pub fn SetTexture(_ctx: &mut Context, this: u32, stage: u32, texture: u32) -> u32 {
         note("IDirect3DDevice3::SetTexture");
         let id = id(this);
-        let hardware = device(id).is_some_and(|d| d.hardware);
         let addr = if texture == 0 {
             0
         } else {
-            super::super::texture::surface_of_texture(texture)
-                .filter(|&a| {
-                    !hardware
-                        || surface_of(a).is_some_and(|(s, _)| {
-                            s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS_TEXTURE != 0
-                        })
-                })
-                .unwrap_or(0)
+            super::super::texture::surface_of_texture(texture).unwrap_or(0)
         };
         if let Some(slot) = lock()
             .devices

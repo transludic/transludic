@@ -313,6 +313,24 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
     READBACK_BYTES.fetch_add(n, Relaxed);
 }
 
+/// dwZBitMask for a Z format given without one: the depth bits wined3d's format for its bit
+/// depths has (Wine: dlls/ddraw/utils.c wined3dformat_from_ddrawformat and its masks in
+/// ddrawformat_from_wined3dformat): with DDPF_STENCILBUFFER 16 bits are D15S1 (0x7fff) and
+/// 32 D24S8 or S4X4D24 (0xffffff), so stencil stays out of the mask; without, 16 bits D16
+/// (0xffff), 24 X8D24 (0xffffff), 32 D32 (all). (dwZBufferBitDepth is dwRGBBitCount.)
+fn z_mask_from_depth(pf: &crate::ddraw::types::DDPIXELFORMAT) -> u32 {
+    const DDPF_STENCILBUFFER: u32 = 0x4000;
+    let total = pf.dwRGBBitCount;
+    let bits = match (pf.dwFlags & DDPF_STENCILBUFFER != 0, total) {
+        (true, 0..=16) => 15,
+        (true, _) => 24,
+        (false, 0..=16) => 16,
+        (false, 17..=24) => 24,
+        (false, _) => 32,
+    };
+    u32::MAX.checked_shr(32 - bits).unwrap_or(0)
+}
+
 /// Write 24-bit depth values (`width` a row, as read_depth reads them) into a Z-buffer's guest
 /// pixels at its dwZBitMask: scaled to the mask's width (narrower: the top bits; wider: the
 /// 24 bits repeated) and shifted to its place; the bits outside the mask (stencil, padding)
@@ -326,8 +344,7 @@ fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
     let pf = &s.desc.ddpfPixelFormat;
     let bytes = if pf.dwRGBBitCount <= 16 { 2 } else { 4 };
     let mask = match pf.dwGBitMask {
-        0 if bytes == 2 => 0xffff,
-        0 => 0xffff_ffff,
+        0 => z_mask_from_depth(pf),
         m => m,
     };
     let (bits, shift) = (mask.count_ones(), mask.trailing_zeros());

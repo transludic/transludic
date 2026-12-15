@@ -540,6 +540,20 @@ pub fn format_supported(pf: &DDPIXELFORMAT) -> bool {
 }
 
 const DDPF_ZBUFFER: u32 = 0x400;
+
+/// The bytes of a 4x4 block of a DXTn FourCC format (DXT1 8, DXT2-5 16), else None.
+fn dxt_block_bytes(pf: &DDPIXELFORMAT) -> Option<u32> {
+    const DDPF_FOURCC: u32 = 0x4;
+    if pf.dwFlags & DDPF_FOURCC == 0 {
+        return None;
+    }
+    match &pf.dwFourCC.to_le_bytes() {
+        b"DXT1" => Some(8),
+        b"DXT2" | b"DXT3" | b"DXT4" | b"DXT5" => Some(16),
+        _ => None,
+    }
+}
+
 const DDPF_STENCILBUFFER: u32 = 0x4000;
 
 /// A Z buffer format's bytes per pixel, or None for one Wine has no format for. Wine:
@@ -732,6 +746,28 @@ pub fn create_surface_chain(
     {
         return Err(DD::ERR_INVALIDPIXELFORMAT);
     }
+    let dxt = dxt_block_bytes(&desc.ddpfPixelFormat);
+    if dxt.is_some() {
+        // No DXTn format is advertised for textures (EnumTextureFormats) or overlays, so one
+        // the driver would place, in video memory or managed is DDERR_INVALIDPARAMS; in system
+        // memory it is made when it is whole 4x4 blocks, else DDERR_INVALIDPARAMS (Windows,
+        // ddraw4.c test_block_formats_creation:6615).
+        let aligned = desc.dwWidth % 4 == 0 && desc.dwHeight % 4 == 0;
+        if !has(&desc, DDSCAPS::SYSTEMMEMORY) || !aligned {
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
+        if desc.dwFlags.contains(DDSD::LPSURFACE) {
+            crate::faked::faked!(
+                "ddraw",
+                "CreateSurface: a DXTn surface in the program's memory is refused (DDERR_INVALIDPARAMS)"
+            );
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
+        crate::faked::faked!(
+            "ddraw",
+            "CreateSurface: DXTn system-memory surfaces hold their blocks but are never decoded (draws sample nothing from them; Blt and GetDC see raw bytes)"
+        );
+    }
     if caps(&desc) & vs == 0 {
         if caps2(&desc) & managed == 0 {
             if supported && !emulated_z {
@@ -774,7 +810,7 @@ pub fn create_surface_chain(
     {
         return Err(DD::ERR_NOCOLORKEYHW);
     }
-    if !supported {
+    if !supported && dxt.is_none() {
         // A format this device can't hold or show (FourCC, depth, luminance ..): Wine makes it
         // in system memory through wined3d. Refused, and logged.
         crate::faked::faked!(
@@ -786,8 +822,16 @@ pub fn create_surface_chain(
     let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
         .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
         .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
+    // A DXTn surface: a byte a pixel at most (DXT1 half that), so a byte a pixel holds it.
+    let bytes_per_pixel = if dxt.is_some() { 1 } else { bytes_per_pixel };
     let pitch = surface_pitch(desc.dwWidth, bytes_per_pixel);
-    if !desc.dwFlags.contains(DDSD::LPSURFACE) {
+    if let Some(block) = dxt {
+        // Wine: dlls/ddraw/surface.c ddraw_texture_init: a compressed format's description
+        // has DDSD_LINEARSIZE, the blocks' bytes (ddraw4.c test_block_formats_creation 6669-6675).
+        desc.lPitch_dwLinearSize = (desc.dwWidth / 4)
+            .saturating_mul(desc.dwHeight / 4)
+            .saturating_mul(block);
+    } else if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
     } else {
         // Wine: dlls/ddraw/surface.c ddraw_texture_init, "Validate the pitch": a program's
@@ -802,8 +846,13 @@ pub fn create_surface_chain(
     // Wine: dlls/ddraw/surface.c ddraw_texture_init: every level's description has DDSD_PITCH
     // (and not DDSD_LINEARSIZE) for an uncompressed format. Without it a DDSURFACEDESC
     // (IDirectDrawSurface..3's Lock and GetSurfaceDesc, DDSD2_to_DDSD) carries no pitch.
-    desc.dwFlags.insert(DDSD::PITCH);
-    desc.dwFlags.remove(DDSD::LINEARSIZE);
+    if dxt.is_some() {
+        desc.dwFlags.insert(DDSD::LINEARSIZE);
+        desc.dwFlags.remove(DDSD::PITCH);
+    } else {
+        desc.dwFlags.insert(DDSD::PITCH);
+        desc.dwFlags.remove(DDSD::LINEARSIZE);
+    }
     let is_primary = has(&desc, DDSCAPS::PRIMARYSURFACE);
     let back_count = if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
         desc.dwBackBufferCount_dwDepth
