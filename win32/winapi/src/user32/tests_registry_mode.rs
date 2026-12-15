@@ -61,6 +61,16 @@ fn update_registry_noreset_then_restore() {
             // The registry's mode back (ChangeDisplaySettings(NULL, 0); ddraw's restore).
             assert_eq!(ChangeDisplaySettingsA(ctx, 0, 0), 0);
             assert_eq!(enum_size(ctx, ENUM_CURRENT_SETTINGS), other);
+            // The screen stays at the start mode: that change is reported as faked (review of
+            // ddwl-fixes: a registry change compared the mode with the new registry's).
+            assert!(
+                crate::faked::snapshot().iter().any(|s| s
+                    .2
+                    .starts_with("ChangeDisplaySettings: the mode is recorded")
+                    && s.3 > 0),
+                "{:?}",
+                crate::faked::snapshot()
+            );
             // CDS_NORESET alone changes nothing.
             devmode(ctx, start.0, start.1);
             assert_eq!(ChangeDisplaySettingsA(ctx, DEVMODE, CDS_NORESET), 0);

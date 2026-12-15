@@ -21,7 +21,14 @@ pub struct Heap {
     /// Blocks of at least BIG bytes (growable heaps only), each in a range of its own, by the
     /// block's address: freed, the range goes to POOL rather than to this heap's free list.
     big: RefCell<std::collections::BTreeMap<u32, std::ops::Range<u32>>>,
+    /// The live blocks allocated with HEAP_ADD_USER_INFO (`alloc_padded`): each is PADDING bytes
+    /// longer than its size, which `size` leaves out.
+    padded: RefCell<std::collections::BTreeSet<u32>>,
 }
+
+/// HEAP_ADD_USER_INFO's padding past a block's size: 2 * sizeof(void *), zero, where Windows keeps
+/// the block's user info (Wine kernel32 tests heap.c 3113-3129).
+pub const PADDING: u32 = 8;
 
 /// Blocks this large get a range of guest memory of their own, which goes back to POOL when
 /// they're freed, as Windows' heaps hand large blocks to VirtualAlloc and release them with
@@ -109,6 +116,7 @@ impl Heap {
             segments: RefCell::new(vec![addr..addr + size]),
             freelist: RefCell::new(FreeList::new(addr, size)),
             big: Default::default(),
+            padded: Default::default(),
         }
     }
 
@@ -137,6 +145,21 @@ impl Heap {
                 self.addr, self.desc
             )
         })
+    }
+
+    /// `try_alloc` for HEAP_ADD_USER_INFO: a block of `size` bytes followed by PADDING zero bytes
+    /// that stay inside it (a program writing its user info there doesn't reach the next block's
+    /// header); `size` still reports `size`.
+    pub fn alloc_padded(&self, mem: &mut Memory, size: u32) -> Option<u32> {
+        let addr = self.try_alloc(mem, size.checked_add(PADDING)?)?;
+        // The header's slack can't hold the padding: the header keeps the padded size, and
+        // `padded` takes PADDING off it.
+        if !crate::guest::fill(mem, addr.wrapping_add(size), PADDING as usize, 0) {
+            self.free(mem, addr);
+            return None;
+        }
+        self.padded.borrow_mut().insert(addr);
+        Some(addr)
     }
 
     /// `alloc`, or None when the heap is full and can't grow (malloc's NULL).
@@ -265,7 +288,19 @@ impl Heap {
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
         let header = mem.read::<u32>(addr - 4) & !BINNED;
-        (header & !SLACK) - 4 - (header & SLACK)
+        let size = (header & !SLACK) - 4 - (header & SLACK);
+        size.saturating_sub(self.padding(addr))
+    }
+
+    /// The bytes past its size the block at `addr` keeps: PADDING if it was allocated with
+    /// HEAP_ADD_USER_INFO (`alloc_padded`), else 0.
+    fn padding(&self, addr: u32) -> u32 {
+        let padded = self.padded.borrow();
+        if !padded.is_empty() && padded.contains(&addr) {
+            PADDING
+        } else {
+            0
+        }
     }
 
     /// Bytes reserved (all segments), free (the free list and the bins), and the end of the
@@ -316,6 +351,8 @@ impl Heap {
     /// current size. The header is rewritten so `size()` reports the new size, and the
     /// whole 8-byte units no longer needed go back to the free list.
     pub fn shrink(&self, mem: &mut Memory, addr: u32, size: u32) {
+        // A HEAP_ADD_USER_INFO block keeps its padding past the new size.
+        let size = size.saturating_add(self.padding(addr));
         let at = addr - 4;
         let old_block = mem.read::<u32>(at) & !BINNED & !SLACK;
         let new_block = (size + 4 + SLACK) & !SLACK;
@@ -352,6 +389,10 @@ impl Heap {
             return false; // (a freed block: callers check is_live first)
         }
         let old_block = header & !SLACK;
+        // A HEAP_ADD_USER_INFO block keeps its padding past the new size.
+        let Some(size) = size.checked_add(self.padding(addr)) else {
+            return false;
+        };
         let Some(new_block) = size.checked_add(4 + SLACK).map(|b| b & !SLACK) else {
             return false;
         };
@@ -369,6 +410,7 @@ impl Heap {
     }
 
     pub fn free(&self, mem: &mut Memory, addr: u32) {
+        self.padded.borrow_mut().remove(&addr);
         if let Some(range) = self.big.borrow_mut().remove(&addr) {
             pool_give(range);
             return;

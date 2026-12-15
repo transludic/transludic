@@ -91,3 +91,27 @@ fn rm_call_into_zeroed_memory_fails_early() {
         assert!(!cf(&c), "nops then 8 zero words then retf");
     });
 }
+
+/// Issue 1724: FS and GS as the real-mode code leaves them come back in the call structure
+/// (DPMI 0.9 0300h-0302h: "ES:(E)DI = selector:offset of modified real mode call structure";
+/// FS at 26h, GS at 28h). 1100:0040: mov ax,1234h; mov fs,ax; mov ax,5678h; mov gs,ax; retf.
+#[test]
+fn rm_call_returns_fs_gs() {
+    run(|| {
+        let mut c = setup();
+        let code = [
+            0xb8, 0x34, 0x12, 0x8e, 0xe0, 0xb8, 0x78, 0x56, 0x8e, 0xe8, 0xcb,
+        ];
+        let at = LIN as usize + 0x40;
+        c.memory.bytes[at..at + code.len()].copy_from_slice(&code);
+        call_0301(&mut c, 0x0002, 0x40);
+        assert!(!cf(&c));
+        assert_eq!(
+            (
+                c.memory.read::<u16>(AT + 0x26),
+                c.memory.read::<u16>(AT + 0x28)
+            ),
+            (0x1234, 0x5678)
+        );
+    });
+}

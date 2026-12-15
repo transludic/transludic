@@ -658,6 +658,9 @@ pub mod IDirect3D3 {
             st.render_targets = [s.obj, 0, 0, 0];
             st.depth_stencil = z;
             st.device = dev;
+            // Wine: dlls/ddraw/main.c DDRAW_Create: WINED3D_LEGACY_FFP_LIGHTING unless the
+            // object was made as IDirectDraw7; d3d6's DirectDraw has no DirectDrawCreateEx.
+            st.legacy_lighting = true;
         }
         // Wine: dlls/ddraw/device.c d3d_device_init: the device holds a reference on its target.
         set_device_target(ctx, target);

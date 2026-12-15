@@ -214,6 +214,24 @@ fn get_int(ctx: &Context, i: &Instruction, n: u32) -> i64 {
 
 // ---- Conditions.
 
+/// The flags pushf(d) pushes: with a flat DOS program's IF (runtime::dos) as bit 9 (Intel SDM
+/// vol. 2B PUSHF: IF is eflags bit 9; issue 1743).
+fn pushed_flags(ctx: &Context) -> u32 {
+    let bits = ctx.cpu.flags.bits();
+    if crate::dos::installed() {
+        (bits & !0x200) | crate::dos::if_bit()
+    } else {
+        bits
+    }
+}
+
+/// popf(d) of `v` in a flat DOS program: its bit 9 sets runtime::dos's IF.
+fn popped_if(v: u32, i: &Instruction) {
+    if crate::dos::installed() {
+        crate::dos::set_if_at(v & 0x200 != 0, i.ip32());
+    }
+}
+
 pub(super) fn cond(ctx: &Context, cc: ConditionCode) -> bool {
     let f = &ctx.cpu.flags;
     let c = |x: Flags| f.contains(x);
@@ -901,15 +919,22 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
             f.set(Flags::PF, ah & 0x04 != 0);
             f.set(Flags::CF, ah & 0x01 != 0);
         }
-        Pushf => ctx.push16_flat(ctx.cpu.flags.bits() as u16),
-        Pushfd => ctx.push32(ctx.cpu.flags.bits()),
+        // A flat DOS program's IF is runtime::dos's (as tc emits it, codegen/misc.rs, issue
+        // 497): pushf(d) pushes it as bit 9, popf(d) restores it from there (issue 1743).
+        Pushf => ctx.push16_flat(pushed_flags(ctx) as u16),
+        Pushfd => {
+            let v = pushed_flags(ctx);
+            ctx.push32(v)
+        }
         Popf => {
             let v = ctx.pop16_flat();
+            popped_if(v as u32, i);
             ctx.cpu.flags =
                 Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | v as u32);
         }
         Popfd => {
             let v = ctx.pop32();
+            popped_if(v, i);
             ctx.cpu.flags = Flags::from_bits_retain(v);
         }
         Cbw => {
@@ -940,6 +965,8 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
         }
         Std => ctx.cpu.flags.set(Flags::DF, true),
         Cld => ctx.cpu.flags.set(Flags::DF, false),
+        Cli if crate::dos::installed() => crate::dos::set_if_at(false, i.ip32()),
+        Sti if crate::dos::installed() => crate::dos::set_if(true),
         Cli => ctx.cli(),
         Sti => ctx.sti(),
         // A flat DOS program (runtime::dos hooks installed): the dos crate's ports and

@@ -42,10 +42,13 @@ pub fn registry_mode() -> (u32, u32, u32) {
     let stored = *REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    stored.unwrap_or_else(|| {
-        let (w, h) = crate::user32::screen();
-        (w, h, 32)
-    })
+    stored.unwrap_or_else(start_mode)
+}
+
+/// The mode the display started in: `screen()` at 32 bits per pixel.
+fn start_mode() -> (u32, u32, u32) {
+    let (w, h) = crate::user32::screen();
+    (w, h, 32)
 }
 
 /// CDS_UPDATEREGISTRY: `mode` becomes the registry's (what ChangeDisplaySettings(NULL) and
@@ -55,10 +58,7 @@ pub fn registry_mode() -> (u32, u32, u32) {
 /// put back the registry's mode as changed since.
 fn set_registry_mode(mode: (u32, u32, u32)) {
     let current = display_mode();
-    let start = {
-        let (w, h) = crate::user32::screen();
-        (w, h, 32)
-    };
+    let start = start_mode();
     *REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode).filter(|&m| m != start);
@@ -125,6 +125,21 @@ const DISP_CHANGE_BADMODE: i32 = -2;
 // Wine: dlls/win32u/sysparams.c NtUserChangeDisplaySettings: no devmode (or one naming no
 // field) is the registry mode; a field left out (or 0) keeps the current value; a mode the
 // adapter lacks is DISP_CHANGE_BADMODE; CDS_TEST and CDS_NORESET change nothing.
+/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsA/W: `devmode->dmDriverExtra = 0` (the
+/// caller's DEVMODE: the WORD after dmDeviceName, dmSpecVersion, dmDriverVersion and dmSize)
+/// before ChangeDisplaySettingsEx. Wine monitor.c test_ChangeDisplaySettingsEx.
+fn reset_driver_extra(ctx: &mut Context, devmode: u32, name_units: u32) {
+    if devmode != 0 {
+        let at = devmode.wrapping_add(name_units).wrapping_add(6);
+        if crate::Ptr::<u16>::new(at)
+            .write(&mut ctx.memory, 0)
+            .is_none()
+        {
+            crate::guest::bad_pointer("ChangeDisplaySettings", devmode);
+        }
+    }
+}
+
 fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, flags: u32) -> i32 {
     let target = if devmode == 0 {
         None
@@ -176,11 +191,12 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
     if flags & CDS_NORESET != 0 {
         return DISP_CHANGE_SUCCESSFUL;
     }
-    let set = target.filter(|m| *m != registry_mode());
     if set_mode(target) {
         broadcast_display_change(ctx);
     }
-    if set.is_some() {
+    // The screen stays at the start mode whatever the registry says, so any other mode is
+    // faked (one CDS_UPDATEREGISTRY stored and ChangeDisplaySettings(NULL) applied included).
+    if display_mode() != start_mode() {
         // Wine changes the screen; here the canvas doesn't follow yet (ddmode step 1).
         crate::faked::faked!(
             "user32",
@@ -246,12 +262,14 @@ pub fn EnumDisplaySettingsW(ctx: &mut Context, device: u32, mode: u32, devmode: 
 #[win32_derive::dllexport]
 // Wine: dlls/user32/sysparams.c ChangeDisplaySettingsA (ChangeDisplaySettingsExA)
 pub fn ChangeDisplaySettingsA(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
+    reset_driver_extra(ctx, devmode, 32);
     change_display_settings(ctx, devmode, 32, flags)
 }
 
 #[win32_derive::dllexport]
 // Wine: dlls/user32/sysparams.c ChangeDisplaySettingsW (ChangeDisplaySettingsExW)
 pub fn ChangeDisplaySettingsW(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
+    reset_driver_extra(ctx, devmode, 64);
     change_display_settings(ctx, devmode, 64, flags)
 }
 

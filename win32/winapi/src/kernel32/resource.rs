@@ -12,6 +12,14 @@ fn is_intresource(x: u32) -> bool {
     x >> 16 == 0
 }
 
+/// The bytes of a resource at `span` (RVAs) in the image at `base`; None when the span wraps or
+/// lies outside guest memory (a malformed .rsrc, issue 1813).
+fn resource_bytes(ctx: &Context, base: u32, span: std::ops::Range<u32>) -> Option<&[u8]> {
+    let start = base.checked_add(span.start)?;
+    let len = span.end.checked_sub(span.start)?;
+    crate::guest::bytes(&ctx.memory, start, len as usize)
+}
+
 impl State {
     pub fn find_resource<'ctx>(
         &self,
@@ -19,10 +27,11 @@ impl State {
         typ: exe::ResourceName,
         name: exe::ResourceName,
     ) -> Option<&'ctx [u8]> {
-        let section = &ctx.memory[self.resources.clone()];
+        let r = &self.resources;
+        let section =
+            crate::guest::bytes(&ctx.memory, r.start, r.end.checked_sub(r.start)? as usize)?;
         let span = exe::find_resource(section, typ, name)?;
-        let image_base = self.image_base;
-        Some(&ctx.memory[image_base + span.start..image_base + span.end])
+        resource_bytes(ctx, self.image_base, span)
     }
 
     /// find_resource in module `hmodule`: the exe's (0 or its base), or another module of the
@@ -54,9 +63,11 @@ impl State {
         if data.resources.is_empty() {
             return None; // (no resource directory: exe::find_resource would read past it)
         }
-        let section = &ctx.memory[data.resources.clone()];
+        let r = &data.resources;
+        let section =
+            crate::guest::bytes(&ctx.memory, r.start, r.end.checked_sub(r.start)? as usize)?;
         let span = exe::find_resource(section, typ, name)?;
-        Some(&ctx.memory[data.base + span.start..data.base + span.end])
+        resource_bytes(ctx, data.base, span)
     }
 
     /// The languages of a resource in module `hmodule` (as find_resource_in picks the module),

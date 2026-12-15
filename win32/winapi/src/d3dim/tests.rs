@@ -17,6 +17,7 @@ use crate::test_util::{context_with, in_own_process};
 mod color_key;
 mod device3;
 mod flat_shading;
+mod legacy_lighting;
 
 const WINE: &str = include_str!("wine_probe_d3dim.txt");
 

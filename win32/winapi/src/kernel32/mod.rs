@@ -29,6 +29,7 @@ mod ftime;
 mod heap;
 mod image_file;
 mod iocb;
+mod ldr;
 mod legacy;
 mod lfile;
 mod load_module;
@@ -116,6 +117,8 @@ mod tests_atom;
 #[cfg(test)]
 mod tests_child;
 #[cfg(test)]
+mod tests_cmdline_peb;
+#[cfg(test)]
 mod tests_cname;
 #[cfg(test)]
 mod tests_cow;
@@ -127,6 +130,8 @@ mod tests_cpvol;
 mod tests_critsec_debug;
 #[cfg(test)]
 mod tests_datafile;
+#[cfg(test)]
+mod tests_dont_resolve;
 #[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
@@ -170,7 +175,11 @@ mod tests_retro2;
 #[cfg(test)]
 mod tests_rmdir;
 #[cfg(test)]
+mod tests_rsrc_bounds;
+#[cfg(test)]
 mod tests_share;
+#[cfg(test)]
+mod tests_startupinfo;
 #[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]

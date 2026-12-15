@@ -402,16 +402,17 @@ fn int15_86_wait() {
     });
 }
 
-/// The interrupt dispatch (`int n` from translated code): int 11h equipment list (AX 0021h:
-/// colour 80x25 and an FPU, the BIOS data area's 0410h), int 12h conventional memory (AX =
+/// The interrupt dispatch (`int n` from translated code): int 11h equipment list (AX 0023h:
+/// a floppy, an FPU and colour 80x25, the BIOS data area's 0410h; issue 1730), int 12h conventional memory (AX =
 /// 640 KB), int 03h (a breakpoint, nothing), int 06h with no handler (the BIOS's iret), and
 /// the vectors with services reach them (int 21h here).
 #[test]
 fn dispatch_vectors() {
     run(|| {
         let mut c = ctx();
+        crate::flat::setup_bios(&mut c.memory);
         crate::flat::interrupt(&mut c, 0x11, 0);
-        assert_eq!(c.cpu.regs.get_ax(), 0x0021);
+        assert_eq!(c.cpu.regs.get_ax(), 0x0023);
         crate::flat::interrupt(&mut c, 0x12, 0);
         assert_eq!(c.cpu.regs.get_ax(), 640);
         c.cpu.regs.eax = 0x1234_5678;

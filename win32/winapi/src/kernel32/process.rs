@@ -36,6 +36,9 @@ pub struct PEB {
     // TODO: more fields
 }
 
+/// sizeof(PEB), 32-bit: 0x210 on XP, 0x250 from Vista on (the larger is kept clear).
+const PEB_SIZE: u32 = 0x250;
+
 #[repr(C)]
 #[derive(Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::KnownLayout)]
 pub struct UNICODE_STRING {
@@ -86,21 +89,50 @@ fn align_to_4(x: usize) -> usize {
 
 impl kernel32::State {
     pub fn init_process(&mut self, ctx: &mut Context) {
-        let process_data_addr = kernel32::mappings().alloc("process data".into(), 0x1000);
-
-        let origin = ctx.memory.as_ptr() as usize;
-        let buf = &mut ctx.memory[process_data_addr..][..0x1000];
-
         // THESEUS_CMDLINE (see host::env_var), else the quoted exe path, as Windows starts it.
-        let command_line = host::env_var("THESEUS_CMDLINE")
+        let mut command_line = host::env_var("THESEUS_CMDLINE")
             .or_else(|| {
                 crate::program::find_by_base(self.image_base).map(|m| format!("\"{}\"", m.path))
             })
             .unwrap_or_else(|| "TODO".into());
+        // Windows: a command line is at most 32767 characters with its NUL (CreateProcess's
+        // lpCommandLine limit, Microsoft docs); a longer one is cut (one byte per character here:
+        // the copies below widen bytes).
+        const MAX_CHARS: usize = 32766;
+        if command_line.len() > MAX_CHARS {
+            // (0 is always a boundary.)
+            let n = (0..=MAX_CHARS)
+                .rev()
+                .find(|&i| command_line.is_char_boundary(i))
+                .unwrap_or(0);
+            log::warn!("command line of {} bytes cut to {n}", command_line.len());
+            command_line.truncate(n);
+        }
         let command_line = format!("{command_line}\0");
         let command_line = command_line.as_str();
-
         let len = align_to_4(command_line.len());
+
+        // The command line (UTF-16 and ANSI), the environment, the process parameters and the
+        // PEB, sized to hold them.
+        let data_size = runtime::round_to_page(
+            len.saturating_mul(3)
+                .saturating_add(8)
+                .saturating_add(size_of::<RTL_USER_PROCESS_PARAMETERS>())
+                .saturating_add(size_of::<PEB>())
+                .saturating_add(PEB_SIZE.saturating_add(super::ldr::LDR_DATA_SIZE) as usize)
+                as u32,
+        );
+        let process_data_addr = kernel32::mappings().alloc("process data".into(), data_size);
+
+        let origin = ctx.memory.as_ptr() as usize;
+        // (Just mapped: always guest memory.)
+        let Some(buf) =
+            crate::guest::bytes_mut(&mut ctx.memory, process_data_addr, data_size as usize)
+        else {
+            log::error!("init_process: process data {process_data_addr:#x} isn't guest memory");
+            return;
+        };
+
         let (command_line_16, buf) = buf.split_at_mut(len * 2);
         let (command_line_8, buf) = buf.split_at_mut(len);
         let command_line_16: &mut [u16] = <[u16]>::mut_from_bytes(command_line_16).unwrap();
@@ -122,9 +154,28 @@ impl kernel32::State {
         let (params, buf) = RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(buf).unwrap();
         params.hStdOutput = 0xF11E_0002;
         params.hStdError = 0xF11E_0003;
+        // GetCommandLineW is the PEB's command line (kernelbase caches the pointer at start:
+        // dlls/kernel32/tests/process.c 1166-1175).
+        let chars = command_line.len().saturating_sub(1); // without the NUL
+        params.CommandLine = UNICODE_STRING {
+            Length: chars.saturating_mul(2) as u16,
+            MaximumLength: command_line.len().saturating_mul(2) as u16, // with the NUL
+            Buffer: self.command_line.command_line_16,
+        };
 
         let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
         peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
+        // PEB->LdrData past the whole of a Windows PEB (sized in above; ldr.rs): the fields
+        // after ours stay zero, as before.
+        let peb_at = (peb as *const PEB as usize).wrapping_sub(origin) as u32;
+        let ldr_data = peb_at.wrapping_add(PEB_SIZE);
+        let room = (PEB_SIZE as usize)
+            .saturating_sub(size_of::<PEB>())
+            .saturating_add(super::ldr::LDR_DATA_SIZE as usize);
+        if _buf.len() >= room {
+            peb.LdrData = ldr_data;
+        }
+        let has_ldr = peb.LdrData != 0;
 
         // Games of this era load whole asset archives into the process heap. It grows as they
         // do (heap.rs), in large segments to keep it mostly contiguous.
@@ -133,7 +184,28 @@ impl kernel32::State {
         self.process_heap = process_heap;
 
         let peb_addr = (peb as *const _ as usize - origin) as u32;
+        if has_ldr && super::ldr::init(&mut ctx.memory, ldr_data) {
+            self.ldr_data = ldr_data;
+            self.list_exe(ctx);
+        }
         self.init_thread(ctx, peb_addr);
+    }
+}
+
+impl kernel32::State {
+    /// The exe, first on PEB->LdrData's lists (as Windows lists it).
+    fn list_exe(&mut self, ctx: &mut Context) {
+        let Some(m) = crate::program::find_by_base(self.image_base) else {
+            return;
+        };
+        let module = super::ldr::Module {
+            base: m.base,
+            size: m.size,
+            entry_point: m.entry,
+            path: m.path,
+            dll: false,
+        };
+        super::ldr::add(&mut ctx.memory, &self.process_heap, self.ldr_data, &module);
     }
 }
 

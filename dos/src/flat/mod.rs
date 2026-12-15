@@ -301,7 +301,9 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
         }
     }
     // BIOS data area.
-    memory.write::<u16>(0x410, 0x0021); // equipment: 80x25 color, FPU
+    // Equipment (RBIL MEM 0040h:0010h): bit 0 a floppy, bit 1 a math coprocessor (DPMI 0E00h
+    // reports a 387 too; issue 1730), bits 5-4 10b an 80x25 color display.
+    memory.write::<u16>(0x410, 0x0023);
     memory.write::<u16>(0x413, 640); // KB of conventional memory
     memory.write::<u8>(0x449, 3); // video mode
     memory.write::<u16>(0x44a, 80); // columns
@@ -404,10 +406,9 @@ pub fn bios_tick(memory: &mut Memory) {
 
 /// The BIOS timer interrupt's call of the user timer tick, int 1Ch (RBIL INT 08, INT 1C),
 /// after the count (issue 885): a flat program's protected-mode handler, if it installed one
-/// (DOS/4GW passes int 1Ch up to protected mode); else a real-mode handler in the IVT when it
-/// is one of the program's DPMI 0303h callbacks (whose procedure is protected-mode code);
-/// else the BIOS's iret. Any other real-mode handler can't run here (no real-mode code runs
-/// in a flat program): logged.
+/// (DOS/4GW passes int 1Ch up to protected mode); else a real-mode handler in the IVT: the
+/// program's code, run in the interpreter (issue 1721), or one of its DPMI 0303h callbacks
+/// (whose procedure is protected-mode code); else the BIOS's iret.
 ///
 /// `chained`: reached inside an interrupt handler (the program's int 08h handler chaining to
 /// the default timer, or DPMI 0300h's int 08h), whose stack may be its own: the 1Ch handler
@@ -430,14 +431,14 @@ pub(super) fn user_tick(ctx: &mut Context, chained: bool) {
         }
         return;
     }
-    if !real {
+    if !real || dpmi::reflect_irq(ctx, 0x1c) {
         return;
     }
     if !tick_call(ctx, chained, |ctx, hw| dpmi::run_callback(ctx, user, hw))
         && !UNRUN.swap(true, Ordering::Relaxed)
     {
         todo_once(format!(
-            "int 1Ch: the real-mode handler {:04x}:{:04x} isn't run (no real-mode code here)",
+            "int 1Ch: the real-mode handler {:04x}:{:04x} didn't run",
             user.0, user.1
         ));
     }
@@ -687,7 +688,11 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
                 ));
             }
         }
-        0x11 => ctx.cpu.regs.set_ax(0x0021),
+        // Equipment list (RBIL INT 11): the BIOS data area's word.
+        0x11 => {
+            let w = ctx.memory.read::<u16>(0x410);
+            ctx.cpu.regs.set_ax(w);
+        }
         0x12 => ctx.cpu.regs.set_ax(640),
         0x03 => {}
         // The user interrupts (RBIL INT 60h-67h, "reserved for user interrupt"): TSR drivers'
@@ -909,10 +914,15 @@ pub fn deliver_pending(ctx: &mut Context) {
             crate::irq16(ctx, vector);
         } else if handler == DEFAULT_HANDLER {
             dpmi::reflect_irq(ctx, vector);
+        } else if handler == DEFAULT_TIMER && dpmi::reflect_irq(ctx, vector) {
+            // No protected-mode IRQ0 handler, a real-mode one in the IVT: it ran (DPMI 0.9
+            // "Interrupts"; issue 1720), chaining to the BIOS's for the tick count if it does.
         } else {
             // Protected mode for the handler: segment registers that are selectors (the real-
             // mode code's paragraphs come back after it).
             let rm = (ctx.cpu.regs, ctx.cpu.real_mode);
+            // Whatever service delivered this, the handler's registers aren't real-mode code's.
+            let regs_at = dpmi::pm_regs_begin();
             if in_rm_code {
                 let r = &mut ctx.cpu.regs;
                 (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
@@ -931,6 +941,7 @@ pub fn deliver_pending(ctx: &mut Context) {
             if in_rm_code {
                 (ctx.cpu.regs, ctx.cpu.real_mode) = rm;
             }
+            dpmi::pm_regs_end(regs_at);
         }
         let mut st = state();
         st.in_irq = false;
