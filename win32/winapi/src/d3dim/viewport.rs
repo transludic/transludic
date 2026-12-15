@@ -82,6 +82,8 @@ pub fn activate(st: &mut State, vp: u32, ignore_lights: bool) {
     let Some(v) = st.viewports.get(&vp).cloned() else {
         return;
     };
+    // The transform, viewport and lights set here are the active device's (devstate.rs).
+    super::devstate::use_state_in(st, v.active_device);
     if !ignore_lights {
         for l in &v.lights {
             super::light::activate(st, *l);
@@ -721,6 +723,8 @@ fn transform_vertices(
     if activate_it {
         activate(&mut lock(), this, true);
     }
+    // The transforms are the viewport's device's (devstate.rs).
+    super::devstate::use_state(dev);
     let mat = {
         let st = crate::d3d9::lock();
         let t = |s: u32| st.transforms.get(&s).copied().unwrap_or(IDENTITY);

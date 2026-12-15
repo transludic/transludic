@@ -53,6 +53,7 @@ pub mod bridge;
 mod caps;
 mod d3d;
 mod device;
+mod devstate;
 pub(crate) use caps::enum_z_formats;
 #[cfg(test)]
 pub(crate) use device::float_color_key;
@@ -414,6 +415,11 @@ pub struct State {
     /// The device whose state the d3d9 device holds now (one d3d9 device serves every legacy
     /// device in the process, as d3d6's front does; issue 537 tracks per-device d3d9 state).
     pub applied: u32,
+    /// The device whose render, stage and sampler states, transforms, material, lights and
+    /// viewport the d3d9 device holds now, and every other device's, parked (devstate.rs; Wine
+    /// keeps a state block per device).
+    pub state_owner: u32,
+    pub parked: HashMap<u32, devstate::DevState>,
 }
 
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);

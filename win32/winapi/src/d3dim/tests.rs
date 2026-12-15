@@ -19,6 +19,7 @@ mod device3;
 mod flat_shading;
 mod flip_texture;
 mod legacy_lighting;
+mod multiple_devices;
 
 const WINE: &str = include_str!("wine_probe_d3dim.txt");
 

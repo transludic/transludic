@@ -161,6 +161,7 @@ pub fn rebind_targets(ctx: &mut Context) {
 /// copies, current: Wine's d3d_device_sync_rendertarget), and remember it as applied.
 fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
     let d = device(id)?;
+    crate::d3dim::devstate::use_state(id);
     let rt = bridge::before_gpu_use(ctx, d.target, Kind::RenderTarget)?;
     let ds = if d.target_ds != 0 {
         bridge::before_gpu_use(ctx, d.target_ds, Kind::Depth).map_or(0, |m| m.key)
@@ -501,6 +502,8 @@ fn create(
         legacy_clipspace: IDENTITY,
         ..Default::default()
     };
+    // The live state's owner keeps its own (parked) from here: the new device's is set up next.
+    crate::d3dim::devstate::park_for_new(id);
     // Wine: dlls/ddraw/main.c DDRAW_Create: WINED3D_LEGACY_FFP_LIGHTING unless the DirectDraw
     // object was made as IDirectDraw7 (DirectDrawCreateEx).
     crate::d3d9::lock().legacy_lighting = !crate::ddraw::ddraw::current_created_as_v7();
@@ -678,6 +681,7 @@ fn destroy(ctx: &mut Context, id: u32) {
             st.applied = 0;
         }
     }
+    crate::d3dim::devstate::forget(id);
     if d.version != 1 && d.rt_iface != 0 {
         release_surface(ctx, d.rt_iface);
     }
@@ -1382,7 +1386,10 @@ pub mod IDirect3DDevice2 {
     pub static mut VTABLE: u32 = 0;
 
     fn id(this: u32) -> u32 {
-        dev_of(this).unwrap_or(0)
+        let id = dev_of(this).unwrap_or(0);
+        // Each method acts on its own device's state (Wine: a state block per device).
+        crate::d3dim::devstate::use_state(id);
+        id
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device2_QueryInterface.
@@ -1727,7 +1734,10 @@ pub mod IDirect3DDevice {
     pub static mut VTABLE: u32 = 0;
 
     fn id(this: u32) -> u32 {
-        dev_of(this).unwrap_or(0)
+        let id = dev_of(this).unwrap_or(0);
+        // Each method acts on its own device's state (Wine: a state block per device).
+        crate::d3dim::devstate::use_state(id);
+        id
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device1_QueryInterface.
@@ -2300,7 +2310,10 @@ pub mod IDirect3DDevice3 {
     const TSS_LAST: u32 = 24;
 
     fn id(this: u32) -> u32 {
-        dev_of(this).unwrap_or(0)
+        let id = dev_of(this).unwrap_or(0);
+        // Each method acts on its own device's state (Wine: a state block per device).
+        crate::d3dim::devstate::use_state(id);
+        id
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device3_QueryInterface.
