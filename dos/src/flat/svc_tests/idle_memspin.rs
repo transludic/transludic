@@ -96,3 +96,51 @@ fn loops_that_count_move_or_do_io_run_on() {
         assert_eq!(check(&mut c, port), 0, "a port poll");
     });
 }
+
+/// `l: fld1; faddp st(1),st; fnstsw ax; sahf; jb l`'s effect: st0 counts up, every other
+/// register (ax: the status word's condition codes, unchanged) stays the same.
+fn fpu_count(c: &mut Context) -> Cont {
+    c.cpu.fpu.st[7] += 1.0;
+    c.cpu.regs.set_ax(0x3800);
+    Cont(fpu_count, 0)
+}
+
+#[test]
+fn a_loop_counting_on_the_fpu_runs_on() {
+    run(|| {
+        let mut c = rm_ctx();
+        runtime::dos::set_if(true);
+        c.cpu.fpu.st_top = 7;
+        assert_eq!(check(&mut c, fpu_count), 0, "an x87 loop");
+    });
+}
+
+/// HLT where no interrupt can come (issue 1718 review): at once, not after the 55 ms timeout.
+#[test]
+fn halt_where_nothing_can_be_delivered_goes_on() {
+    run(|| {
+        let mut c = rm_ctx();
+        let timed = |c: &mut Context| {
+            let t = std::time::Instant::now();
+            idle::halt(c);
+            t.elapsed()
+        };
+        let short = std::time::Duration::from_millis(20);
+        // The protected-mode IF clear: deliver_pending delivers nothing.
+        runtime::dos::set_if(false);
+        let off = timed(&mut c);
+        runtime::dos::set_if(true);
+        // Inside a reflected interrupt: deliver_pending returns before delivering.
+        crate::flat::set_delivering(true);
+        let inside = timed(&mut c);
+        crate::flat::set_delivering(false);
+        assert!(
+            off < short && inside < short,
+            "IF clear {off:?}, in a handler {inside:?}"
+        );
+        // Otherwise HLT waits for the timer's interrupt, which the BIOS counts.
+        let tick = c.memory.read::<u32>(0x46c);
+        idle::halt(&mut c);
+        assert_ne!(c.memory.read::<u32>(0x46c), tick);
+    });
+}

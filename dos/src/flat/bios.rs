@@ -27,6 +27,7 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
         0x00 => {
             let mode = al & 0x7f;
             log::info!("int 10h: set mode {mode:02x}h");
+            super::idle::mode_set();
             state().vga.set_mode(mode, al & 0x80 == 0, &mut ctx.memory);
             // The BIOS data area: the mode and its text columns.
             ctx.memory.write::<u8>(0x449, mode);

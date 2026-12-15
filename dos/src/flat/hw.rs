@@ -896,7 +896,9 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
             // Programs spin on the retrace: let time pass for them.
             super::idle::poll(ctx, super::idle::Poll::Retrace);
             super::deliver_pending(ctx);
-            return vga_status() as u32;
+            let v = vga_status();
+            super::idle::retrace_read(v);
+            return v as u32;
         }
         0x3c0 => st.vga.attr_index,
         0x3c1 => st.vga.attr_in(),

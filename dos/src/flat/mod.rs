@@ -974,6 +974,12 @@ pub(crate) fn delivering() -> bool {
     DELIVERING.load(Ordering::Relaxed) != 0
 }
 
+/// Mark deliver_pending as running (svc_tests: code inside a reflected interrupt).
+#[cfg(test)]
+pub(crate) fn set_delivering(on: bool) {
+    DELIVERING.store(u32::from(on), Ordering::Relaxed);
+}
+
 /// THESEUS_WATCH=hex: a guest address whose u32 is checked at every interrupt (debugging).
 pub fn watch_addr() -> Option<u32> {
     static W: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();

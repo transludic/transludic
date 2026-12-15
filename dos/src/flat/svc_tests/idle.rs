@@ -86,3 +86,65 @@ fn int28_and_1680_yield_at_once() {
         assert_eq!(idle::take_waits(), 2);
     });
 }
+
+/// Clock polls (3DAh, the PIT's counters) don't wait after the first and after a mode set: a
+/// speed calibration counts them (review of 1867: Duke's 3DAh reads fell from ~325k/s to ~19k/s).
+#[test]
+fn clock_polls_dont_wait_while_calibrating() {
+    run(|| {
+        let mut c = ctx();
+        runtime::dos::set_if(true);
+        let poll_3da = |c: &mut Context| {
+            crate::flat::hw::port_in(c, 0x3da, 8);
+        };
+        let poll_pit = |c: &mut Context| {
+            crate::flat::hw::port_in(c, 0x40, 8);
+        };
+        idle::mode_set();
+        idle::take_waits();
+        spin(&mut c, 20, poll_3da);
+        spin(&mut c, 20, poll_pit);
+        assert_eq!(idle::take_waits(), 0, "calibrating");
+        idle::end_calibration();
+        let n = spin(&mut c, 30, poll_pit);
+        let waits = idle::take_waits();
+        assert!(waits > 5, "{n} PIT polls, {waits} waits");
+        spin(&mut c, 50, poll_3da);
+        assert!(idle::take_waits() > 5, "3DAh");
+        // A mode set opens the window again.
+        c.cpu.regs.set_ax(0x0013);
+        crate::flat::bios::int10(&mut c);
+        spin(&mut c, 20, poll_pit);
+        assert_eq!(idle::take_waits(), 0, "after a mode set");
+    });
+}
+
+/// 3DAh bit 0 (review of 1867): a program counting scan lines from the retrace's end, after a
+/// spin on 3DAh, isn't slept at each line: 100 lines take what they take without waiting.
+#[test]
+fn counting_scan_lines_after_the_retrace_doesnt_wait() {
+    run(|| {
+        let mut c = ctx();
+        runtime::dos::set_if(true);
+        idle::end_calibration();
+        let read = |c: &mut Context| crate::flat::hw::port_in(c, 0x3da, 8) as u8;
+        // A spin on the retrace (waits), then to the end of a retrace.
+        spin(&mut c, 30, |c| {
+            read(c);
+        });
+        while read(&mut c) & 8 == 0 {}
+        while read(&mut c) & 8 != 0 {}
+        let t = Instant::now();
+        let mut lines = 0;
+        let mut last = 0;
+        while lines < 100 {
+            let v = read(&mut c) & 1;
+            if v == 1 && last == 0 {
+                lines += 1;
+            }
+            last = v;
+        }
+        // Spinning, each line after the first few would wait up to 1 ms.
+        assert!(t.elapsed() < Duration::from_millis(20), "{:?}", t.elapsed());
+    });
+}

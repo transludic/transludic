@@ -24,6 +24,17 @@
 //! Mouth's start-up times a loop by int 21h 2Ch, and with those reads waiting it skipped its
 //! palette fades (a speed calibration that came out slow).
 //!
+//! Clock polls (3DAh, the PIT's counters) are what a speed calibration counts: reads of the
+//! retrace bit per frame, or of a counter per tick. A wait there shrinks the count, and the
+//! program takes the machine for a slow one. So for CALIBRATION after the program's first clock
+//! poll, and after each mode set (int 10h 00h: a game's setup or level start), they don't
+//! wait. A 3DAh poll can also wait on bit 0 (display disabled: every scan line's blanking),
+//! which changes far sooner than the retrace bit the wait knows: a program counting scan lines
+//! from the retrace's end (a raster effect's wait for line N) would sleep at each line. So 3DAh
+//! polls don't wait until the reads have reported a frame's scan lines (LINES blanking pulses)
+//! since the retrace ended: a count of lines is done by then, and a program still polling
+//! waits for the next retrace.
+//!
 //! A loop that reads only memory (issue 1867: Fate of Atlantis and Sam & Max wait on a variable
 //! their timer handler counts) is found another way, as a cycle (`memory_spin`): between two
 //! checks of the real-mode run loop the program did no I/O (port, BIOS or DOS call), and it
@@ -105,6 +116,14 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
     }
 });
 
+/// After the first clock poll and after a mode set: how long clock polls (3DAh, the PIT's
+/// counters) don't wait (host µs; see the top).
+const CALIBRATION: u64 = 2_000_000;
+
+/// The scan lines (bit 0 pulses, hw.rs Retrace::status) 3DAh reads report after the retrace
+/// ends before a 3DAh poll may wait: a 640x480 frame's visible lines (see the top).
+const LINES: u32 = 480;
+
 /// The program's run of polls (host µs).
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct Streak {
@@ -142,6 +161,36 @@ thread_local! {
     static EXCLUDED: Cell<u64> = const { Cell::new(0) };
     /// Waits so far (tests).
     static WAITS: Cell<u32> = const { Cell::new(0) };
+    /// Until when (host µs) clock polls don't wait; 0 before the first.
+    static CALIBRATING_UNTIL: Cell<u64> = const { Cell::new(0) };
+    /// The retrace bit (3DAh bit 3) the last read returned.
+    static RETRACE_BIT: Cell<u8> = const { Cell::new(0) };
+    /// Scan-line pulses 3DAh reads reported since the retrace last ended.
+    static LINES_SEEN: Cell<u32> = const { Cell::new(LINES) };
+}
+
+/// A mode set (int 10h 00h): clock polls don't wait for a while (a calibration may follow).
+pub fn mode_set() {
+    CALIBRATING_UNTIL.set(now_us().saturating_add(CALIBRATION));
+}
+
+/// The calibration window ends now (svc_tests).
+#[cfg(test)]
+pub fn end_calibration() {
+    CALIBRATING_UNTIL.set(1);
+}
+
+/// A 3DAh read returned `v`: count the scan lines reported since the retrace ended (see the
+/// top).
+// provenance: clean IBM VGA Technical Reference (Input Status Register One: bit 3 vertical
+// retrace, bit 0 display disabled)
+#[inline]
+pub fn retrace_read(v: u8) {
+    if RETRACE_BIT.replace(v & 8) != 0 && v & 8 == 0 {
+        LINES_SEEN.set(0);
+    } else if v == 0x01 {
+        LINES_SEEN.set(LINES_SEEN.get().saturating_add(1));
+    }
 }
 
 /// Waits since the last reset, and a fresh streak (svc_tests).
@@ -214,7 +263,17 @@ pub fn poll(ctx: &mut Context, what: Poll) {
     let now = now_us();
     let gap = match what {
         Poll::Key | Poll::Mouse | Poll::Yield => config.gap_us,
-        Poll::Retrace | Poll::Pit => config.clock_gap_us,
+        Poll::Retrace | Poll::Pit => {
+            let until = CALIBRATING_UNTIL.get();
+            if until == 0 {
+                CALIBRATING_UNTIL.set(now.saturating_add(CALIBRATION).max(1));
+                return;
+            }
+            if now < until || (what == Poll::Retrace && LINES_SEEN.get() < LINES) {
+                return;
+            }
+            config.clock_gap_us
+        }
     };
     let mut streak = STREAK.get();
     let spinning = streak.poll(now, EXCLUDED.get(), config.spin_us, gap);
@@ -293,36 +352,48 @@ thread_local! {
     static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// What a cycle comes back to: the block about to run, the registers, the flags and IF.
+/// What a cycle comes back to: the block about to run, the registers, the flags and IF, and
+/// the x87 state (a loop computing on the FPU alone, `fadd; fnstsw ax; sahf; jb`, moves on
+/// with every other register unchanged).
 #[derive(PartialEq, Eq, Clone, Copy)]
-struct Head([u32; 20]);
+struct Head([u32; 20], Fpu);
+
+/// The x87 registers (their bits: a NaN compares equal to itself), stack top, condition codes
+/// and control word.
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Fpu([u64; 8], usize, u16, u16);
 
 impl Head {
     fn of(ctx: &Context, f: runtime::Cont) -> Head {
         let r = &ctx.cpu.regs;
+        let x = &ctx.cpu.fpu;
         let cont = f.0 as usize as u64;
-        Head([
-            cont as u32,
-            (cont >> 32) as u32,
-            f.1,
-            r.eax,
-            r.ecx,
-            r.edx,
-            r.ebx,
-            r.esi,
-            r.edi,
-            r.esp,
-            r.ebp,
-            u32::from(r.cs),
-            u32::from(r.ds),
-            u32::from(r.es),
-            u32::from(r.fs),
-            u32::from(r.gs),
-            u32::from(r.ss),
-            r.fs_base,
-            ctx.cpu.flags.bits(),
-            u32::from(runtime::dos::interrupts_enabled()),
-        ])
+        let fpu = Fpu(x.st.map(f64::to_bits), x.st_top, x.cc, x.control);
+        Head(
+            [
+                cont as u32,
+                (cont >> 32) as u32,
+                f.1,
+                r.eax,
+                r.ecx,
+                r.edx,
+                r.ebx,
+                r.esi,
+                r.edi,
+                r.esp,
+                r.ebp,
+                u32::from(r.cs),
+                u32::from(r.ds),
+                u32::from(r.es),
+                u32::from(r.fs),
+                u32::from(r.gs),
+                u32::from(r.ss),
+                r.fs_base,
+                ctx.cpu.flags.bits(),
+                u32::from(runtime::dos::interrupts_enabled()),
+            ],
+            fpu,
+        )
     }
 }
 
@@ -406,8 +477,14 @@ pub fn memory_spin(ctx: &mut Context, f: &mut runtime::Cont) {
 
 /// HLT with interrupts on (runtime::dos::halt; issue 1718): wait until an interrupt has been
 /// delivered, at most a default BIOS tick (55 ms: with every IRQ masked nothing would come,
-/// and the program's `sti; hlt` loop looks again).
+/// and the program's `sti; hlt` loop looks again). Where no interrupt can be delivered (the
+/// protected-mode IF clear, inside a handler, a reflected IRQ's real-mode code) the wait could
+/// only time out: HLT goes on at once. Not even the host's poll (poll_host) runs here: it ends
+/// in the program's mouse handler, which mustn't run with IF clear or inside another handler.
 pub fn halt(ctx: &mut Context) {
+    if !can_wait(ctx) {
+        return;
+    }
     let before = super::irqs_delivered();
     let start = host::host().time_ns();
     loop {
@@ -472,5 +549,20 @@ mod tests {
         STREAK.set(Streak::default());
         port_written(0x3c9, 0x3f);
         assert!(STREAK.get().progress);
+    }
+
+    #[test]
+    fn scan_lines_count_from_the_retrace_end() {
+        retrace_read(0x09);
+        retrace_read(0x00);
+        assert_eq!(LINES_SEEN.get(), 0, "the retrace ended");
+        retrace_read(0x01);
+        retrace_read(0x00);
+        retrace_read(0x01);
+        assert_eq!(LINES_SEEN.get(), 2);
+        retrace_read(0x09);
+        assert_eq!(LINES_SEEN.get(), 2, "the retrace began: no line");
+        retrace_read(0x00);
+        assert_eq!(LINES_SEEN.get(), 0);
     }
 }
