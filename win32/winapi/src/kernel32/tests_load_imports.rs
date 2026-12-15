@@ -230,3 +230,30 @@ fn dll_file_with_imports_and_code_is_refused() {
         },
     );
 }
+
+/// loader.c 2462-2470 (test 2: no IMAGE_FILE_DLL): the image loads, but its imports stay
+/// unresolved (thunk 0xdeadbeef) and it gets no TLS slot (tls_index 9999; check_tls_index:
+/// TlsIndex 0).
+#[test]
+fn exe_image_loads_without_resolving() {
+    in_own_process(
+        concat!(module_path!(), "::exe_image_loads_without_resolving"),
+        || {
+            let mut image = import_image();
+            // SizeOfOptionalHeader 0xe0; Characteristics EXECUTABLE_IMAGE | 32BIT_MACHINE (no DLL)
+            set32(&mut image, 0x40 + 4 + 16, 0xe0 | 0x0102 << 16);
+            let (mut ctx, dir) = setup("winapi-k32loadexeimage", image);
+            let (teb, ldr) = (0x3000, 0x3800);
+            thread_and_loader(&mut ctx, teb, ldr);
+            register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            let m = LoadLibraryW(&mut ctx, Ptr::new(0x1100));
+            assert_ne!(m, 0, "failed to load err {}", last_error());
+            assert_eq!(ctx.memory.read::<u32>(m + DATA + THUNKS), 0xdead_beef);
+            assert_eq!(ctx.memory.read::<u16>(m + DATA + TLS_INDEX), 9999);
+            assert_eq!(ldr_tls_index(&ctx, ldr, m), Some(0));
+            assert!(FreeLibrary(&mut ctx, m));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}

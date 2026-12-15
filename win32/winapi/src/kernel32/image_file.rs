@@ -300,6 +300,8 @@ struct Headers {
     tls_dir: (u32, u32),
     /// A section holds code (IMAGE_SCN_CNT_CODE or IMAGE_SCN_MEM_EXECUTE).
     code: bool,
+    /// Its imports are resolved by a load: IMAGE_FILE_DLL or IMAGE_SUBSYSTEM_NATIVE.
+    resolvable: bool,
     /// The resource directory's RVA and size (0 without one).
     resources: (u32, u32),
     /// (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData)
@@ -363,6 +365,8 @@ fn parse(d: &[u8]) -> Option<Headers> {
         reloc_dir: rva_size(5)?,
         tls_dir: rva_size(9)?,
         code,
+        resolvable: u16_at(d, fh.checked_add(18)?)? & 0x2000 != 0
+            || u16_at(d, oh.checked_add(68)?)? == 1,
         resources: if ndirs > 2 {
             (oh_at(112)?, oh_at(116)?)
         } else {
@@ -423,6 +427,10 @@ fn map(
     let Some(h) = parse(data) else {
         return Err(ERROR_BAD_EXE_FORMAT);
     };
+    // Wine: dlls/ntdll/loader.c build_module (imports fixed up only for an IMAGE_FILE_DLL or
+    // native-subsystem image; kernel32 tests loader.c 2462-2470: an exe image loads unbound, and
+    // none of its code runs)
+    let dont_resolve = dont_resolve || !h.resolvable;
     // Only translated DLLs run code: an image with an entry point, or with imports and code,
     // is refused. Imports with no code (Wine's loader.c test_import_resolution writes one) are
     // bound below; nothing calls them.
