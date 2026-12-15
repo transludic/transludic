@@ -510,6 +510,7 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         ));
         if addr == 0 {
             super::set_last_error(ERROR_PROC_NOT_FOUND);
+            crate::crash::note_null_proc(ctx, m.path, &name);
             warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): no such export"
             ));
@@ -552,6 +553,7 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
                 "GetProcAddress on a data-only DLL file LoadLibrary mapped: its exports aren't resolved (ERROR_PROC_NOT_FOUND)"
             );
         }
+        crate::crash::note_null_proc(ctx, dll.as_deref().unwrap_or("?"), &name);
         let known = hModule == 0 || dll.is_some() || image;
         super::set_last_error(if known {
             ERROR_PROC_NOT_FOUND
