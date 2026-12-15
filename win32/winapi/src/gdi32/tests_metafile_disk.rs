@@ -268,9 +268,11 @@ fn get_metafile_huge_mt_size_is_null() {
         || {
             let (mut ctx, root) = setup("huge");
             let ctx = &mut ctx;
-            let mut head = [0u8; 18];
-            head.copy_from_slice(MF_BLANK_BITS.get(..18).expect("header"));
-            head[6..10].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+            // MF_BLANK_BITS' METAHEADER with mtSize 0x7ffffff0 words.
+            let head: [u8; 18] = [
+                0x01, 0x00, 0x09, 0x00, 0x00, 0x03, 0xf0, 0xff, 0xff, 0x7f, 0x00, 0x00, 0x03, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+            ];
             std::fs::write(root.join("huge.wmf"), head).expect("write");
             put_name(ctx, NAME, "huge.wmf");
             assert!(gdi32::GetMetaFileA(ctx, NAME).is_null());
