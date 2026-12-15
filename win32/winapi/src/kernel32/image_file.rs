@@ -488,13 +488,33 @@ fn map(
     let tls = if dont_resolve {
         None
     } else {
-        tls_template(&img, h.tls_dir, base).map_err(|e| resolving(release(e)))?
+        tls_template(&img, h.tls_dir, base).map_err(|e| {
+            if e == ERROR_BAD_EXE_FORMAT {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "LoadLibrary of a DLL file whose TLS directory points outside the image (data range, AddressOfIndex or callback list): refused (ERROR_BAD_EXE_FORMAT); Windows doesn't check these addresses against the image and uses them as they are"
+                );
+                log::warn!("LoadLibrary({full}): TLS directory outside the image; refused");
+            }
+            resolving(release(e))
+        })?
     };
     if !crate::guest::write_bytes(&mut ctx.memory, base, &img) {
         return Err((release(ERROR_NOT_ENOUGH_MEMORY), false));
     }
     if !dont_resolve {
-        bind_imports(ctx, &img, h.import_dir, base).map_err(|e| resolving(release(e)))?;
+        bind_imports(ctx, &img, h.import_dir, base).map_err(|e| {
+            if e == ERROR_BAD_EXE_FORMAT {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "LoadLibrary of a DLL file whose import tables point outside the image (IAT slot, DLL or import name) or are cut short: refused (ERROR_BAD_EXE_FORMAT); Windows uses the addresses as they are"
+                );
+                log::warn!("LoadLibrary({full}): import table outside the image; refused");
+            }
+            resolving(release(e))
+        })?;
     }
     // The DLL's TLS slot (Windows: LdrpHandleTlsData; Wine: alloc_tls_slot): its index in the
     // DWORD at AddressOfIndex, the module's LdrData TlsIndex -1.
@@ -568,7 +588,11 @@ pub(super) struct Optional {
     pub dll_characteristics: u16,
     pub stack_reserve: u32,
     pub stack_commit: u32,
-    pub loader_flags: u32,
+    pub size_of_code: u32,
+    pub section_alignment: u32,
+    /// A COM descriptor (CLR) directory, a base relocation directory.
+    pub clr: bool,
+    pub relocs: bool,
 }
 
 /// A 32-bit PE file laid out as the kernel maps it at its ImageBase, with nothing resolved or
@@ -585,10 +609,11 @@ pub(super) struct Layout {
     pub optional: Optional,
 }
 
-/// `data` as an image (None when it isn't a 32-bit PE file, or too big to hold).
+/// `data` as an image (None when it isn't a 32-bit PE file, or bigger than the 32-bit user
+/// address space, or too big to hold).
 pub(super) fn layout(data: &[u8]) -> Option<Layout> {
     let h = parse(data)?;
-    if h.size_of_image > 0xffff_f000 {
+    if h.size_of_image > 0x7fff_0000 {
         return None;
     }
     let image = lay_out(data, &h, runtime::round_to_page(h.size_of_image.max(1)))?;
@@ -630,7 +655,12 @@ pub(super) fn layout(data: &[u8]) -> Option<Layout> {
             dll_characteristics: o16(70)?,
             stack_reserve: o32(72)?,
             stack_commit: o32(76)?,
-            loader_flags: o32(88)?,
+            size_of_code: o32(4)?,
+            section_alignment: o32(32)?,
+            // Data directories 14 (IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR) and 5 (BASERELOC),
+            // present only with both an address and a size (Wine mapping.c GET_DATA_DIR).
+            clr: o32(92)? > 14 && o32(96 + 14 * 8)? != 0 && o32(100 + 14 * 8)? != 0,
+            relocs: h.reloc_dir.0 != 0 && h.reloc_dir.1 != 0,
         },
     })
 }
@@ -812,7 +842,8 @@ fn bind_imports(
 /// The image's TLS directory (in `dir`) as a template, with where its index goes
 /// (AddressOfIndex), when it has TLS data; None without. TLS callbacks would need to run:
 /// refused (ERROR_MOD_NOT_FOUND). An address outside the image (data, index, callback list):
-/// ERROR_BAD_EXE_FORMAT (review of k32sfp-fixes d01925d5: nothing is written or called there).
+/// ERROR_BAD_EXE_FORMAT, logged faked (review of k32sfp-fixes d01925d5: nothing is written or
+/// called there). Windows doesn't check them against the image: it uses them as they are.
 // Wine: dlls/ntdll/loader.c alloc_tls_slot (no data, zero fill or callbacks: no slot)
 fn tls_template(
     img: &[u8],

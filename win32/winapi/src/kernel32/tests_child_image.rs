@@ -11,6 +11,7 @@
 use super::*;
 use crate::test_util::{context, in_own_process};
 
+use super::CHILD_PEB;
 use super::tests_load_file::{dll_image, set32};
 
 const IMAGE_BASE: u32 = 0x1000_0000;
@@ -70,6 +71,24 @@ fn exe_image(flags: u32) -> Vec<u8> {
     f
 }
 
+/// The test's guest memory (context(): 64 KB) mapped as the runtime maps a program's: page 0 as
+/// the "null page" (pe-interp main.rs), the rest as memory the test hands out.
+fn map_test_memory() {
+    let mut m = mappings();
+    m.set_limit(0x1_0000);
+    assert!(m.reserve_at("null page".into(), 0, 0x1000));
+    assert!(m.reserve_at("test buffers".into(), 0x1000, 0xf000));
+}
+
+/// How many times the faked! line containing `what` was hit.
+fn faked_count(what: &str) -> u64 {
+    crate::faked::snapshot()
+        .iter()
+        .filter(|(_, _, w, _)| w.contains(what))
+        .map(|(_, _, _, n)| n)
+        .sum()
+}
+
 fn put_a(ctx: &mut runtime::Context, addr: u32, s: &str) {
     for (i, &b) in s.as_bytes().iter().chain(&[0]).enumerate() {
         ctx.memory.write::<u8>(addr + i as u32, b);
@@ -93,6 +112,7 @@ fn suspended_child_address_space() {
             let dir = super::test_tmpdir::fresh_dir("winapi-k32childimage");
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            map_test_memory();
             set_spawner(spawner());
             let h = |v: u32| crate::HANDLE::from_raw(v);
             for (i, &(flags, access)) in TD.iter().enumerate() {
@@ -116,8 +136,6 @@ fn suspended_child_address_space() {
                     ctx.memory.read::<u32>(0x3000),
                     ctx.memory.read::<u32>(0x3004),
                 );
-                // The test deletes the file only at the end; the child keeps its image anyway.
-                std::fs::remove_file(dir.join("ldr.tmp")).unwrap();
 
                 // ProcessBasicInformation (PROCESS_BASIC_INFORMATION, 24 bytes).
                 let pbi = 0x4000;
@@ -210,6 +228,7 @@ fn suspended_child_address_space() {
                 assert_eq!(WaitForSingleObject(&mut ctx, h(hp), 3000), 0, "{i}: wait");
                 assert!(CloseHandle(&mut ctx, h(ht)));
                 assert!(CloseHandle(&mut ctx, h(hp)));
+                std::fs::remove_file(dir.join("ldr.tmp")).unwrap();
             }
             assert!(!dir.join("started.mark").exists(), "a suspended child ran");
             let _ = std::fs::remove_dir_all(&dir);
@@ -230,6 +249,7 @@ fn suspended_child_regions() {
         let dir = super::test_tmpdir::fresh_dir("winapi-k32childregions");
         let mut ctx = context();
         init_state(0x40_0000, 0..0);
+        map_test_memory();
         set_spawner(spawner());
         std::fs::write(dir.join("ldr.exe"), exe_image(0x4000_0040)).unwrap();
         put_a(&mut ctx, 0x2000, "ldr");
@@ -274,14 +294,68 @@ fn suspended_child_regions() {
             crate::ntdll::NtUnmapViewOfSection(&mut ctx, h, IMAGE_BASE),
             0xc000_0019
         );
-        // ProcessBasicInformation needs its exact size.
+        // ProcessBasicInformation: a larger buffer is filled, then
+        // STATUS_INFO_LENGTH_MISMATCH (Wine process.c); a smaller one isn't.
+        ctx.memory.write::<u32>(0x4004, 0);
         assert_eq!(
             crate::ntdll::NtQueryInformationProcess(&mut ctx, h, 0, 0x4000, 28, 0),
             0xc000_0004
         );
-        // Not a process.
+        assert_eq!(ctx.memory.read::<u32>(0x4004), CHILD_PEB, "PebBaseAddress");
+        assert_eq!(
+            crate::ntdll::NtQueryInformationProcess(&mut ctx, h, 0, 0x4000, 20, 0),
+            0xc000_0004
+        );
+        // A NULL buffer faults; nothing is written at page 0.
+        ctx.memory.write::<u32>(4, 0x5555_5555);
+        assert_eq!(
+            crate::ntdll::NtQueryInformationProcess(&mut ctx, h, 0, 0, 24, 0),
+            0xc000_0005
+        );
+        assert_eq!(
+            crate::ntdll::NtQueryInformationProcess(&mut ctx, h, 37, 0, 48, 0),
+            0xc000_0005
+        );
+        // NULL and larger than 24 bytes: STATUS_INFO_LENGTH_MISMATCH, set after the fault
+        // (Wine process.c ProcessBasicInformation).
+        assert_eq!(
+            crate::ntdll::NtQueryInformationProcess(&mut ctx, h, 0, 0, 28, 0),
+            0xc000_0004
+        );
+        // A pointer into page 0 that isn't NULL: the runtime maps that page ("null page"),
+        // still no buffer (Wine virtual_check_buffer_for_write; Windows MmLowestUserAddress).
+        assert_eq!(
+            crate::ntdll::NtQueryInformationProcess(&mut ctx, h, 0, 4, 24, 0),
+            0xc000_0005
+        );
+        // ReadProcessMemory: STATUS_ACCESS_VIOLATION is ERROR_NOACCESS (998), checked before
+        // the source; nothing read, *lpNumberOfBytesRead 0.
+        for buf in [0, 4, 0xf000 + 0x1000] {
+            ctx.memory.write::<u32>(0x5000, 0xdead);
+            set_last_error(0);
+            assert!(!ReadProcessMemory(&mut ctx, hp, CHILD_PEB, buf, 16, 0x5000));
+            assert_eq!(last_error(), 998, "{buf:#x}");
+            assert_eq!(ctx.memory.read::<u32>(0x5000), 0, "{buf:#x}: bytes read");
+        }
+        // Of this process too.
+        set_last_error(0);
+        assert!(!ReadProcessMemory(
+            &mut ctx,
+            CURRENT_PROCESS_HANDLE,
+            0x2000,
+            4,
+            16,
+            0
+        ));
+        assert_eq!(last_error(), 998);
+        assert_eq!(ctx.memory.read::<u32>(4), 0x5555_5555, "page 0 written");
+        // 0 bytes need no buffer.
+        assert!(ReadProcessMemory(&mut ctx, hp, CHILD_PEB, 0, 0, 0));
+        // Not a process; a short buffer is ERROR_BAD_LENGTH first.
         assert_eq!(VirtualQueryEx(&mut ctx, 0x1234, IMAGE_BASE, info, 28), 0);
         assert_eq!(last_error(), 6);
+        assert_eq!(VirtualQueryEx(&mut ctx, 0x1234, IMAGE_BASE, info, 27), 0);
+        assert_eq!(last_error(), 24);
         assert_eq!(
             crate::ntdll::NtUnmapViewOfSection(
                 &mut ctx,
@@ -294,4 +368,181 @@ fn suspended_child_regions() {
         assert!(!dir.join("started.mark").exists(), "a suspended child ran");
         let _ = std::fs::remove_dir_all(&dir);
     });
+}
+
+/// Wine server/mapping.c get_image_params: ImageContainsCode for an entry point or an
+/// executable section (not IMAGE_SCN_CNT_CODE alone); TransferAddress = base + entry, the base
+/// without one; ImageFlags ImageDynamicallyRelocated (4) for a DYNAMIC_BASE image with code or
+/// relocations; LoaderFlags 0 without a CLR header. Resuming a child whose image was unmapped
+/// logs a faked line (it runs its exe all the same).
+#[test]
+fn suspended_child_image_information() {
+    in_own_process(
+        concat!(module_path!(), "::suspended_child_image_information"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32childimageinfo");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            map_test_memory();
+            set_spawner(spawner());
+            const OH: usize = 0x58;
+            // exe_image with an entry point and data directories `dirs` (index, rva, size).
+            let image = |flags: u32, entry: u32, dirs: &[(usize, u32, u32)]| {
+                let mut f = exe_image(flags);
+                set32(&mut f, OH + 16, entry); // AddressOfEntryPoint
+                set32(&mut f, OH + 92, 16); // NumberOfRvaAndSizes
+                for &(i, rva, size) in dirs {
+                    set32(&mut f, OH + 96 + 8 * i, rva);
+                    set32(&mut f, OH + 100 + 8 * i, size);
+                }
+                f
+            };
+            let query = |ctx: &mut runtime::Context, f: Vec<u8>| {
+                std::fs::write(dir.join("ldr.exe"), f).unwrap();
+                put_a(ctx, 0x2000, "ldr");
+                assert!(CreateProcessA(
+                    ctx, 0x2000, 0, 0, 0, false, 0x4, 0, 0, 0, 0x3000
+                ));
+                let hp = ctx.memory.read::<u32>(0x3000);
+                let h = crate::HANDLE::from_raw(hp);
+                assert_eq!(
+                    crate::ntdll::NtQueryInformationProcess(ctx, h, 37, 0x4100, 48, 0),
+                    0
+                );
+                let at = |o: u32| 0x4100 + o;
+                let out = (
+                    ctx.memory.read::<u32>(at(0)),
+                    ctx.memory.read::<u8>(at(34)),
+                    ctx.memory.read::<u8>(at(35)),
+                    ctx.memory.read::<u32>(at(36)),
+                );
+                (hp, out)
+            };
+            const RX: u32 = 0x6000_0020;
+            let mut check = |f: Vec<u8>, want: (u32, u8, u8, u32), what: &str| {
+                let (hp, out) = query(&mut ctx, f);
+                assert_eq!(out, want, "{what}");
+                assert!(TerminateProcess(&mut ctx, hp, 0));
+            };
+            // CNT_CODE alone (read-only), no entry point: no code, so not relocatable.
+            check(image(0x4000_0020, 0, &[]), (IMAGE_BASE, 0, 0, 0), "no code");
+            // An executable section without SizeOfCode or an entry point: code, but ImageFlags
+            // is decided before the section loop there, so not dynamically relocated.
+            check(
+                image(RX, 0, &[]),
+                (IMAGE_BASE, 1, 0, 0),
+                "exec section only",
+            );
+            // Relocations make it relocatable, only with both an address and a size
+            // (GET_DATA_DIR).
+            check(
+                image(0x4000_0020, 0, &[(5, 0x1000, 8)]),
+                (IMAGE_BASE, 0, 4, 0),
+                "relocs",
+            );
+            check(
+                image(0x4000_0020, 0, &[(5, 0x1000, 0)]),
+                (IMAGE_BASE, 0, 0, 0),
+                "reloc rva only",
+            );
+            // A CLR header: LoaderFlags 1 and not dynamically relocated; an address alone is none.
+            let at = IMAGE_BASE + 0x1004;
+            check(
+                image(RX, 0x1004, &[(14, 0x1000, 0x48)]),
+                (at, 1, 0, 1),
+                "clr",
+            );
+            check(
+                image(RX, 0x1004, &[(14, 0x1000, 0)]),
+                (at, 1, 4, 0),
+                "clr rva only",
+            );
+            // The exe is read at the first query, not at CreateProcess: rewritten in between,
+            // the query sees the new file. (Not Windows' outcome, which maps the file at
+            // CreateProcess: the faked line checked below says so.)
+            std::fs::write(dir.join("ldr.exe"), image(0x4000_0020, 0, &[])).unwrap();
+            put_a(&mut ctx, 0x2000, "ldr");
+            assert!(CreateProcessA(
+                &mut ctx, 0x2000, 0, 0, 0, false, 0x4, 0, 0, 0, 0x3000
+            ));
+            let hp = ctx.memory.read::<u32>(0x3000);
+            let h = crate::HANDLE::from_raw(hp);
+            std::fs::write(dir.join("ldr.exe"), image(RX, 0x1004, &[])).unwrap();
+            assert_eq!(
+                crate::ntdll::NtQueryInformationProcess(&mut ctx, h, 37, 0x4100, 48, 0),
+                0
+            );
+            assert_eq!(
+                ctx.memory.read::<u32>(0x4100),
+                IMAGE_BASE + 0x1004,
+                "built lazily"
+            );
+            assert!(TerminateProcess(&mut ctx, hp, 0));
+            // Only the image and a PEB page, read at the first query: logged.
+            assert!(faked_count("a PEB page holding only ImageBaseAddress") > 0);
+            // A SizeOfImage past the 32-bit user address space (0x7fff0000): no image of it
+            // (logged); the handle answers as a running child's.
+            let mut big = image(0x4000_0020, 0, &[]);
+            set32(&mut big, OH + 56, 0x7fff_1000); // SizeOfImage
+            std::fs::write(dir.join("ldr.exe"), big).unwrap();
+            assert!(CreateProcessA(
+                &mut ctx, 0x2000, 0, 0, 0, false, 0x4, 0, 0, 0, 0x3000
+            ));
+            let hp = ctx.memory.read::<u32>(0x3000);
+            assert_eq!(VirtualQueryEx(&mut ctx, hp, IMAGE_BASE, 0x4100, 28), 0);
+            assert!(faked_count("SizeOfImage passes the user address space") > 0);
+            assert!(TerminateProcess(&mut ctx, hp, 0));
+            // An executable section and an entry point: code, dynamically relocated.
+            let (hp, out) = query(&mut ctx, image(RX, 0x1004, &[]));
+            assert_eq!(out, (IMAGE_BASE + 0x1004, 1, 4, 0));
+            // Unmapped, then resumed: logged.
+            let h = crate::HANDLE::from_raw(hp);
+            assert_eq!(
+                crate::ntdll::NtUnmapViewOfSection(&mut ctx, h, IMAGE_BASE),
+                0
+            );
+            let ht = ctx.memory.read::<u32>(0x3004);
+            assert_eq!(ResumeThread(&mut ctx, crate::HANDLE::from_raw(ht)), 1);
+            assert!(faked_count("NtUnmapViewOfSection unmapped") > 0);
+            let _ = WaitForSingleObject(&mut ctx, h, 5000);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// A CREATE_SUSPENDED child the host can't start at its ResumeThread: ResumeThread still
+/// returns the previous count (1), the child ends at once with exit code 1, and that is logged
+/// faked (Windows: CreateProcess itself would have failed).
+#[test]
+fn suspended_child_that_cannot_start() {
+    in_own_process(
+        concat!(module_path!(), "::suspended_child_that_cannot_start"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32childnostart");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            map_test_memory();
+            set_spawner(|_exe| {
+                Some(std::process::Command::new(
+                    "/nonexistent/winapi-k32childnostart",
+                ))
+            });
+            std::fs::write(dir.join("ldr.exe"), exe_image(0x6000_0020)).unwrap();
+            put_a(&mut ctx, 0x2000, "ldr");
+            assert!(CreateProcessA(
+                &mut ctx, 0x2000, 0, 0, 0, false, 0x4, 0, 0, 0, 0x3000
+            ));
+            let (hp, ht) = (
+                ctx.memory.read::<u32>(0x3000),
+                ctx.memory.read::<u32>(0x3004),
+            );
+            assert_eq!(ResumeThread(&mut ctx, crate::HANDLE::from_raw(ht)), 1);
+            assert!(faked_count("the host can't start") > 0);
+            let h = crate::HANDLE::from_raw(hp);
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 3000), 0);
+            assert!(GetExitCodeProcess(&mut ctx, hp, 0x5000));
+            assert_eq!(ctx.memory.read::<u32>(0x5000), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
 }

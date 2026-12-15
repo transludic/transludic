@@ -295,8 +295,6 @@ fn write_u32s(ctx: &mut Context, ptr: u32, vals: impl IntoIterator<Item = u32>) 
     STATUS_SUCCESS
 }
 
-/// NtQueryInformationProcess. ProcessVmCounters (3) of this process: VM_COUNTERS (44 bytes)
-/// or VM_COUNTERS_EX (48, PrivateUsage = PagefileUsage); another size is
 /// NtUnmapViewOfSection: a view of this process is UnmapViewOfFile's (the last error kept); a
 /// CREATE_SUSPENDED child's image (kernel32 child_image.rs) is unmapped from it; another
 /// address: STATUS_NOT_MAPPED_VIEW. A running child's views aren't known here:
@@ -335,8 +333,9 @@ pub fn NtUnmapViewOfSection(ctx: &mut Context, process: HANDLE, addr: u32) -> u3
 /// ProcessBasicInformation (0) or ProcessImageInformation (37) of a CREATE_SUSPENDED child that
 /// hasn't run (kernel32 child_image.rs): (status, length), or None when `h` isn't one. The basic
 /// information: ExitStatus STATUS_PENDING, its PEB, affinity 1, base priority 8 (normal), its
-/// id and this process's; the image information is its exe's. Another size than the
-/// structure's (24, 48 bytes): STATUS_INFO_LENGTH_MISMATCH.
+/// id and this process's; the image information is its exe's. Sizes as Wine's: basic
+/// information at least 24 bytes (more is filled, then STATUS_INFO_LENGTH_MISMATCH), image
+/// information exactly 48; a NULL or unmapped buffer STATUS_ACCESS_VIOLATION.
 // Wine: dlls/ntdll/unix/process.c NtQueryInformationProcess (ProcessBasicInformation,
 // ProcessImageInformation: the length must match exactly)
 fn suspended_child_information(
@@ -361,15 +360,30 @@ fn suspended_child_information(
     })
     .ok()?;
     let len = bytes.len() as u32;
-    if size != len {
+    // ProcessBasicInformation: a larger buffer is filled too, then STATUS_INFO_LENGTH_MISMATCH;
+    // ProcessImageInformation: the exact size only.
+    if size < len || (class != 0 && size != len) {
         return Some((STATUS_INFO_LENGTH_MISMATCH, len));
     }
-    if !crate::guest::write_bytes(&mut ctx.memory, info, &bytes) {
-        return Some((STATUS_ACCESS_VIOLATION, 0));
-    }
-    Some((STATUS_SUCCESS, len))
+    // A NULL buffer is STATUS_ACCESS_VIOLATION (Wine: `if (!info)`); an unmapped one, or one
+    // in page 0, faults on Windows (the kernel's probe: STATUS_ACCESS_VIOLATION) where Wine's
+    // memcpy would raise: refused the same way, nothing written.
+    let written = crate::kernel32::guest_range_mapped(info, len)
+        && crate::guest::write_bytes(&mut ctx.memory, info, &bytes);
+    // A larger basic information buffer ends STATUS_INFO_LENGTH_MISMATCH even after a fault
+    // (Wine sets it last).
+    let status = if size > len {
+        STATUS_INFO_LENGTH_MISMATCH
+    } else if written {
+        STATUS_SUCCESS
+    } else {
+        STATUS_ACCESS_VIOLATION
+    };
+    Some((status, if written { len } else { 0 }))
 }
 
+/// NtQueryInformationProcess. ProcessVmCounters (3) of this process: VM_COUNTERS (44 bytes)
+/// or VM_COUNTERS_EX (48, PrivateUsage = PagefileUsage); another size is
 /// STATUS_INFO_LENGTH_MISMATCH (a larger one is still filled, as Wine's). The working set is
 /// what GlobalMemoryStatusEx takes off the virtual range (its AvailVirtual, Wine's
 /// "approximate" formula); virtual size and page-file use are that too (faked: no measured

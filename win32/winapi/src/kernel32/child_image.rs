@@ -23,7 +23,6 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_FREE: u32 = 0x1_0000;
 const MEM_PRIVATE: u32 = 0x2_0000;
 const MEM_IMAGE: u32 = 0x100_0000;
-const IMAGE_SCN_CNT_CODE: u32 = 0x20;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -104,7 +103,12 @@ impl ChildImage {
             }
         };
         set(0, l.size_of_headers.max(1), PAGE_READONLY);
-        let mut code = false;
+        // Wine: server/mapping.c get_image_params (contains_code: SizeOfCode, an entry point,
+        // a section alignment below a page, or an executable section). ImageFlags is decided
+        // from the header part alone: the section loop comes after it there.
+        let o = &l.optional;
+        let header_code = o.size_of_code != 0 || o.entry != 0 || o.section_alignment & 0xfff != 0;
+        let mut code = header_code;
         for s in &l.sections {
             let len = if s.virtual_size != 0 {
                 s.virtual_size
@@ -112,7 +116,7 @@ impl ChildImage {
                 s.raw_size
             };
             set(s.va, len, section_protect(s.flags));
-            code |= s.flags & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) != 0;
+            code |= s.flags & IMAGE_SCN_MEM_EXECUTE != 0;
         }
         let mut peb = vec![0u8; PAGE as usize];
         put(&mut peb, PEB_IMAGE_BASE, &l.image_base.to_le_bytes());
@@ -120,13 +124,32 @@ impl ChildImage {
         // CommittedStackSize, SubSystemType, Minor/MajorSubsystemVersion, Major/Minor
         // OperatingSystemVersion, ImageCharacteristics, DllCharacteristics, Machine,
         // ImageContainsCode, ImageFlags, LoaderFlags, ImageFileSize, CheckSum.
-        let o = &l.optional;
         let mut info = [0u8; 48];
-        let entry = if o.entry == 0 {
-            0
+        // TransferAddress: base + AddressOfEntryPoint, the base itself without an entry point
+        // (Wine: dlls/ntdll/unix/virtual.c virtual_fill_image_information).
+        let entry = l.image_base.wrapping_add(o.entry);
+        // ImageFlags (get_image_params): ImageMappedFlat (8) for a section alignment below a
+        // page, else ImageDynamicallyRelocated (4) for DYNAMIC_BASE without RELOCS_STRIPPED,
+        // with relocations or header-declared code, and no CLR header. (The ComPlus flags
+        // need the CLR header, which isn't read: logged.)
+        let flags: u8 = if o.section_alignment & 0xfff != 0 {
+            8
+        } else if o.dll_characteristics & 0x40 != 0
+            && l.characteristics & 0x1 == 0
+            && (o.relocs || header_code)
+            && !o.clr
+        {
+            4
         } else {
-            l.image_base.wrapping_add(o.entry)
+            0
         };
+        if o.clr {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "ProcessImageInformation of a suspended child with a CLR header: the ComPlus image flags aren't set"
+            );
+        }
         put(&mut info, 0, &entry.to_le_bytes());
         put(&mut info, 8, &o.stack_reserve.to_le_bytes());
         put(&mut info, 12, &o.stack_commit.to_le_bytes());
@@ -138,10 +161,16 @@ impl ChildImage {
         put(&mut info, 28, &l.characteristics.to_le_bytes());
         put(&mut info, 30, &o.dll_characteristics.to_le_bytes());
         put(&mut info, 32, &l.machine.to_le_bytes());
-        put(&mut info, 34, &[u8::from(code)]);
-        put(&mut info, 36, &o.loader_flags.to_le_bytes());
+        put(&mut info, 34, &[u8::from(code), flags]);
+        // LoaderFlags: whether there is a CLR header (get_image_params: !!clr_dir).
+        put(&mut info, 36, &u32::from(o.clr).to_le_bytes());
         put(&mut info, 40, &file_size.to_le_bytes());
         put(&mut info, 44, &o.checksum.to_le_bytes());
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "A CREATE_SUSPENDED child's address space before it runs: its exe image and a PEB page holding only ImageBaseAddress (no process parameters, Ldr...); ntdll, its TEB, stack and KUSER_SHARED_DATA read as free memory; the exe is read at the first query, not at CreateProcess"
+        );
         Some(ChildImage {
             base: l.image_base,
             image: l.image,
@@ -150,6 +179,11 @@ impl ChildImage {
             peb,
             info,
         })
+    }
+
+    /// NtUnmapViewOfSection took the image away.
+    pub(crate) fn is_unmapped(&self) -> bool {
+        self.unmapped
     }
 
     fn image_end(&self) -> u32 {

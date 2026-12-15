@@ -37,9 +37,12 @@ pub struct ChildState {
     child: Option<std::process::Child>,
     /// A CREATE_SUSPENDED child not yet resumed: the command that starts it.
     pending: Option<std::process::Command>,
-    /// Its exe's image and PEB until it starts (child_image.rs; None for a file that isn't a
-    /// PE image, or a child re-running this program).
+    /// Its exe's image and PEB until it starts (child_image.rs), built from `exe` at the first
+    /// query (None before, or for a file that isn't a PE image, or a child re-running this
+    /// program); `image_built` once that was tried.
     image: Option<super::child_image::ChildImage>,
+    exe: Option<std::path::PathBuf>,
+    image_built: bool,
     /// The id CreateProcess reported (dwProcessId).
     pub pid: u32,
     pub tid: u32,
@@ -92,6 +95,13 @@ impl ChildState {
         let Some(mut cmd) = self.pending.take() else {
             return;
         };
+        if self.image.as_ref().is_some_and(|i| i.is_unmapped()) {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "ResumeThread of a child whose image NtUnmapViewOfSection unmapped: it runs its exe as mapped from the file (Windows: the thread faults at its entry point)"
+            );
+        }
         self.image = None;
         match cmd.spawn() {
             Ok(child) => {
@@ -103,6 +113,12 @@ impl ChildState {
                 self.child = Some(child);
             }
             Err(e) => {
+                // ResumeThread itself succeeds (the previous count); the child has ended.
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "ResumeThread of a CREATE_SUSPENDED child the host can't start: ResumeThread succeeds and the child ends at once with exit code 1 (Windows: CreateProcess would have failed)"
+                );
                 log::error!(
                     "ResumeThread: child process {:#x} can't start: {e}",
                     self.pid
@@ -371,27 +387,18 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         );
         (Some(child), None)
     };
-    // The file as it is now (a program may rewrite or delete it before the child runs).
-    let image = if pending.is_some() {
-        let image = host_exe
-            .as_deref()
-            .and_then(|p| host::fs::read(p).ok())
-            .and_then(|d| super::child_image::ChildImage::new(&d));
-        if image.is_none() {
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "CreateProcess CREATE_SUSPENDED of this program itself or of a file that isn't a 32-bit PE image: VirtualQueryEx/ReadProcessMemory see no image of it"
-            );
-        }
-        image
+    // A suspended child's image is built from this file at its first query (child_image.rs).
+    let exe = if pending.is_some() {
+        host_exe.clone()
     } else {
         None
     };
     let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
         child,
         pending,
-        image,
+        image: None,
+        exe,
+        image_built: false,
         pid,
         tid: pid.wrapping_add(4),
         exit: None,
@@ -497,6 +504,22 @@ pub(crate) fn suspended_child<R>(
     let pid = s.pid;
     if s.pending.is_none() {
         return Err(Target::Started);
+    }
+    if !s.image_built {
+        // Built on the first query, not at every CreateProcess (the whole exe is read).
+        s.image_built = true;
+        s.image = s
+            .exe
+            .as_deref()
+            .and_then(|p| host::fs::read(p).ok())
+            .and_then(|d| super::child_image::ChildImage::new(&d));
+        if s.image.is_none() {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "A CREATE_SUSPENDED child of this program itself, or of a file that isn't a 32-bit PE image (or whose SizeOfImage passes the user address space): VirtualQueryEx/ReadProcessMemory see no image of it"
+            );
+        }
     }
     match s.image.as_mut() {
         Some(image) => Ok(f(image, pid)),

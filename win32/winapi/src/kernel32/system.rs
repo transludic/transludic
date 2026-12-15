@@ -38,6 +38,11 @@ pub fn VirtualQueryEx(
     const ERROR_INVALID_HANDLE: u32 = 6;
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_INVALID_PARAMETER: u32 = 87;
+    // A short buffer is ERROR_BAD_LENGTH whatever the handle.
+    if dwLength < if ctx.cpu.long_mode() { 48 } else { 28 } {
+        crate::kernel32::set_last_error(ERROR_BAD_LENGTH);
+        return 0;
+    }
     if hProcess == super::CURRENT_PROCESS_HANDLE {
         return VirtualQuery(ctx, lpAddress, lpBuffer, dwLength);
     }

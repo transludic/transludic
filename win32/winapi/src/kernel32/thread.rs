@@ -487,13 +487,11 @@ impl kernel32::State {
     pub(super) fn alloc_tls_slot(&mut self, ctx: &mut Context, t: TlsTemplate) -> Option<u32> {
         let len = t.end.checked_sub(t.start)?;
         let size = len.checked_add(t.zero_fill)?;
-        let free = self
-            .static_tls
-            .iter()
-            .position(|s| s.start == 0 && s.end == 0 && s.zero_fill == 0 && s.callbacks == 0);
+        // (A slot is free only when free_tls_slot listed it: an all-zero template is in use.)
         let old_n = self.static_tls.len() as u32;
+        let free = self.free_tls_slots.iter().copied().find(|&i| i < old_n);
         let (slot, n) = match free {
-            Some(i) => (i as u32, old_n),
+            Some(i) => (i, old_n),
             None => (old_n, old_n.checked_add(1)?),
         };
         for teb in self.tebs.clone() {
@@ -544,6 +542,7 @@ impl kernel32::State {
             Some(s) => *s = t,
             None => self.static_tls.push(t),
         }
+        self.free_tls_slots.retain(|&i| i != slot);
         Some(slot)
     }
 
@@ -560,6 +559,9 @@ impl kernel32::State {
                 base: 0,
                 wide: false,
             };
+            if !self.free_tls_slots.contains(&slot) {
+                self.free_tls_slots.push(slot);
+            }
         }
     }
 }
@@ -629,6 +631,7 @@ pub fn init_static_tls(ctx: &mut Context, bases: &[u32]) {
     }
     let mut lock = kernel32::lock();
     lock.static_tls = templates;
+    lock.free_tls_slots.clear();
     lock.alloc_static_tls(ctx);
 }
 

@@ -70,6 +70,15 @@ fn import_image() -> Vec<u8> {
 }
 
 /// Writes `bytes` at `at` in the image file.
+/// How many times the faked! line containing `what` was hit.
+fn faked_count(what: &str) -> u64 {
+    crate::faked::snapshot()
+        .iter()
+        .filter(|(_, _, w, _)| w.contains(what))
+        .map(|(_, _, _, n)| n)
+        .sum()
+}
+
 fn put(f: &mut [u8], at: usize, bytes: &[u8]) {
     for (d, s) in f.iter_mut().skip(at).zip(bytes) {
         *d = *s;
@@ -306,6 +315,8 @@ fn import_addresses_outside_the_image_are_refused() {
                 load_crafted("winapi-k32loadimportout", vec![iat, name]),
                 [(0, 193), (0, 193)]
             );
+            // Windows would use the addresses: each refusal is logged faked.
+            assert_eq!(faked_count("import tables point outside the image"), 2);
         },
     );
 }
@@ -328,10 +339,15 @@ fn tls_addresses_outside_the_image_are_refused() {
             // AddressOfCallBacks at the ImageBase the image doesn't get (no relocation for it).
             let va = IMAGE_BASE + DATA + TLS_DATA;
             set32(&mut callbacks, raw + (TLS + 12) as usize, va);
+            let mut data = import_image();
+            // StartAddressOfRawData..End past the image (relocated, still outside).
+            set32(&mut data, raw + TLS as usize, 0x3f_0000);
+            set32(&mut data, raw + (TLS + 4) as usize, 0x3f_0010);
             assert_eq!(
-                load_crafted("winapi-k32loadtlsout", vec![index, callbacks]),
-                [(0, 193), (0, 193)]
+                load_crafted("winapi-k32loadtlsout", vec![index, callbacks, data]),
+                [(0, 193), (0, 193), (0, 193)]
             );
+            assert_eq!(faked_count("TLS directory points outside the image"), 3);
         },
     );
 }
@@ -385,6 +401,50 @@ fn resolve_refusal_does_not_refuse_dont_resolve() {
             let nt = ctx.memory.read::<u32>(m + 0x3c);
             assert_eq!(ctx.memory.read::<u32>(m + nt + 52), m, "mapped ImageBase");
             assert!(FreeLibrary(&mut ctx, m));
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// A TLS directory with no data, no zero fill and an empty callback list still takes a slot
+/// (Wine alloc_tls_slot: a callback list counts); its all-zero template mustn't read as a free
+/// slot, or the next TLS DLL gets the same index (review round 2 of k32sfp-fixes a527410c).
+#[test]
+fn empty_tls_template_keeps_its_slot() {
+    in_own_process(
+        concat!(module_path!(), "::empty_tls_template_keeps_its_slot"),
+        || {
+            let raw = 0x1000usize;
+            let mut empty = import_image();
+            set32(&mut empty, raw + TLS as usize, 0); // StartAddressOfRawData
+            set32(&mut empty, raw + (TLS + 4) as usize, 0); // EndAddressOfRawData
+            // AddressOfCallBacks: a list holding only its terminator (relocated, in place of
+            // the padding entry).
+            set32(
+                &mut empty,
+                raw + (TLS + 12) as usize,
+                IMAGE_BASE + DATA + TLS_DATA + 12,
+            );
+            let e = (3u16 << 12 | (TLS + 12) as u16).to_le_bytes();
+            put(&mut empty, raw + (REL + 8) as usize + 6, &e);
+            // Start and End stay 0: their relocations become padding (ABSOLUTE).
+            put(&mut empty, raw + (REL + 8) as usize, &[0, 0, 0, 0]);
+            let (mut ctx, dir) = setup("winapi-k32loademptytls", empty);
+            std::fs::write(dir.join("1").join("second.dll"), import_image()).unwrap();
+            thread_and_loader(&mut ctx, 0x3000, 0x3800);
+            register_export("kernel32.dll", "CreateEventA", 0x7777_1000);
+            put_w(&mut ctx, 0x1100, "1\\winetestdll.dll");
+            put_w(&mut ctx, 0x1200, "1\\second.dll");
+            let a = LoadLibraryW(&mut ctx, Ptr::new(0x1100));
+            assert_ne!(a, 0, "failed to load err {}", last_error());
+            let b = LoadLibraryW(&mut ctx, Ptr::new(0x1200));
+            assert_ne!(b, 0, "failed to load err {}", last_error());
+            let (ia, ib) = (
+                ctx.memory.read::<u32>(a + DATA + TLS_INDEX),
+                ctx.memory.read::<u32>(b + DATA + TLS_INDEX),
+            );
+            assert!(ia < 32 && ib < 32, "{ia} {ib}");
+            assert_ne!(ia, ib, "two loaded DLLs share a TLS slot");
             let _ = std::fs::remove_dir_all(&dir);
         },
     );

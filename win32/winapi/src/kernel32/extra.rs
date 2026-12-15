@@ -1168,6 +1168,14 @@ pub fn GetProcessAffinityMask(
     true
 }
 
+/// Whether a program's `len`-byte buffer at `addr` can be written: none is needed for 0 bytes,
+/// else all of it is mapped guest memory past the null page (the runtime maps page 0 as "null
+/// page", which no program pointer points into). Wine: dlls/ntdll/unix/virtual.c
+/// virtual_check_buffer_for_write (NtReadVirtualMemory's check: STATUS_ACCESS_VIOLATION).
+pub(crate) fn guest_range_mapped(addr: u32, len: u32) -> bool {
+    len == 0 || (addr >= crate::guest::NULL_PAGE_END && mapped(super::mappings().vec(), addr, len))
+}
+
 /// Whether all of `addr..addr + len` is guest memory the program was given: inside the guest
 /// memory and covered by `mappings` (sorted by address, as Mappings keeps them). With
 /// `guest-fold` the mappings are recorded where addresses fold to (Mappings::reserve_at), so the
@@ -1208,9 +1216,11 @@ fn mapped_folded(mappings: &[runtime::Mapping], addr: u32, len: u32, mask: u32) 
 }
 
 const ERROR_PARTIAL_COPY: u32 = 299;
+const ERROR_NOACCESS: u32 = 998;
 
-/// Reading this process's own memory. Either range not wholly in mapped guest memory fails as
-/// on Windows, with ERROR_PARTIAL_COPY and nothing copied. A CREATE_SUSPENDED child that hasn't
+/// Reading this process's own memory. A buffer not wholly in mapped guest memory past the null
+/// page fails first, ERROR_NOACCESS (guest_range_mapped); a source range not wholly in mapped
+/// guest memory fails as on Windows, with ERROR_PARTIAL_COPY and nothing copied. A CREATE_SUSPENDED child that hasn't
 /// run is read from its image (child_image.rs); a running child's memory is another host
 /// process's, so its handle reads this process's (faked).
 #[win32_derive::dllexport]
@@ -1222,6 +1232,17 @@ pub fn ReadProcessMemory(
     nSize: u32,
     lpNumberOfBytesRead: u32,
 ) -> bool {
+    // Wine: dlls/ntdll/unix/virtual.c NtReadVirtualMemory checks the buffer first: a NULL (page
+    // 0 included) or unmapped one is STATUS_ACCESS_VIOLATION, ERROR_NOACCESS, nothing read.
+    if !guest_range_mapped(lpBuffer, nSize) {
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, 4) {
+            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        }
+        // (The real result, not a stand-in for a fault: no faked line.)
+        log::warn!("ReadProcessMemory: buffer {lpBuffer:#x} ({nSize:#x} bytes) isn't writable");
+        set_last_error(ERROR_NOACCESS);
+        return false;
+    }
     match super::suspended_child(hProcess, |image, _| image.read(lpBaseAddress, nSize)) {
         Ok(data) => {
             let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));
@@ -1243,7 +1264,7 @@ pub fn ReadProcessMemory(
     }
     let ok = {
         let m = super::mappings();
-        mapped(m.vec(), lpBaseAddress, nSize) && mapped(m.vec(), lpBuffer, nSize)
+        mapped(m.vec(), lpBaseAddress, nSize)
     };
     if !ok {
         log::warn!(
