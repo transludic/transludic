@@ -629,6 +629,9 @@ mod dib_tests {
                 let ctx = &mut ctx;
                 kernel32::mappings().set_limit(64 << 20);
                 let (bi, pbits) = (0x1_0000u32, 0x2_0000u32);
+                // test_dib_formats passes GetDC(0): a DC with the default palette, which
+                // DIB_PAL_COLORS needs (a NULL DC has none: no section).
+                let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
                 for bpp in [0u16, 1, 2, 4, 8, 15, 16, 24, 32, 33, 64] {
                     for planes in [0u16, 1, 2, 4, 16, 64] {
                         for compr in 0..8u32 {
@@ -648,7 +651,7 @@ mod dib_tests {
                                 ctx.memory.write::<u32>(pbits, 0xdead_beef);
                                 let h = CreateDIBSection(
                                     ctx,
-                                    HDC::null(),
+                                    hdc,
                                     Ptr::new(bi),
                                     format,
                                     Ptr::new(pbits),
