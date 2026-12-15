@@ -749,9 +749,11 @@ fn state_methods_act_on_their_own_device() {
     );
 }
 
-/// ddraw4.c test_compute_sphere_visibility's table with Windows' answers (rows 2 and 5 are
-/// todo_wine: Wine's normalised-plane test answers differently there): view, projection,
-/// centre, radius, D3DVIS_* flags.
+/// ddraw4.c test_compute_sphere_visibility's table (16220-16231): view, projection, centre,
+/// radius, D3DVIS_* flags. The twelve rows Wine passes carry Windows' answers. Rows 2 and 5 are
+/// todo_wine and carry Wine's answers (Windows: 0x1555 and 0x1505; a known divergence, see
+/// sphere_visibility). The last row is off the table, where Wine is the oracle (Wine's
+/// in_plane + device3 fold: 0x208a).
 #[test]
 fn compute_sphere_visibility_matches_windows() {
     in_own_process(
@@ -781,7 +783,7 @@ fn compute_sphere_visibility_matches_windows() {
                 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ];
             type Row = (&'static [f32; 16], &'static [f32; 16], [f32; 3], f32, u32);
-            let rows: [Row; 14] = [
+            let rows: [Row; 15] = [
                 (
                     &VIEW_1,
                     &PROJ_1,
@@ -810,16 +812,20 @@ fn compute_sphere_visibility_matches_windows() {
                     17.251318,
                     0x1555,
                 ),
-                (&ID, &PROJ_2, [0.0, 0.0, 0.05], 0.04, 0x1555),
+                // Windows 0x1555 (todo_wine): Wine's answer.
+                (&ID, &PROJ_2, [0.0, 0.0, 0.05], 0.04, 0x0),
                 (&ID, &ID, [0.0, 0.0, 0.5], 0.5, 0x1401),
                 (&ID, &ID, [0.0, 0.0, 0.0], 0.0, 0x401),
-                (&ID, &ID, [-1.0, -1.0, 0.5], 0.25, 0x1505),
+                // Windows 0x1505 (todo_wine): Wine's answer.
+                (&ID, &ID, [-1.0, -1.0, 0.5], 0.25, 0x105),
                 (&ID, &ID, [-20.0, 0.0, 0.5], 3.0, 0x154a),
                 (&ID, &ID, [20.0, 0.0, 0.5], 3.0, 0x1562),
                 (&ID, &ID, [0.0, -20.0, 0.5], 3.0, 0x1616),
                 (&ID, &ID, [0.0, 20.0, 0.5], 3.0, 0x1496),
                 (&ID, &ID, [0.0, 0.0, -20.0], 3.0, 0x956),
                 (&ID, &ID, [0.0, 0.0, 20.0], 3.0, 0x2156),
+                // Off the table: Wine's value.
+                (&VIEW_1, &PROJ_1, [0.0, 0.0, 0.0], 1.0, 0x208a),
             ];
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -850,6 +856,31 @@ fn compute_sphere_visibility_matches_windows() {
             }
             let want: Vec<u32> = rows.iter().map(|r| r.4).collect();
             assert_eq!(got, want);
+        },
+    );
+}
+
+/// ComputeSphereVisibility answers at most 0x10_0000 spheres of a guest count (the count is
+/// not trusted with a host loop): the slot past the cap keeps what was there.
+#[test]
+fn compute_sphere_visibility_caps_the_count() {
+    in_own_process(
+        concat!(module_path!(), "::compute_sphere_visibility_caps_the_count"),
+        || {
+            let mut ctx = setup_sized(0x300_0000);
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let d = device3(ctx, dd);
+            // Zeroed centres and radii (radii alias the centres; only read), results above them.
+            const CENTRES: u32 = 0x100_0000;
+            const RESULTS: u32 = 0x200_0000;
+            const PAST: u32 = RESULTS + 4 * 0x10_0000;
+            w32(ctx, PAST, 0xdead);
+            let hr = IDirect3DDevice3::ComputeSphereVisibility(
+                ctx, d.dev, CENTRES, CENTRES, 0x10_0001, 0, RESULTS,
+            );
+            assert_eq!(hr, 0);
+            assert_eq!(r32(ctx, PAST), 0xdead, "sphere 0x10_0000 was answered");
         },
     );
 }

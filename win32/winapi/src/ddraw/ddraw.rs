@@ -541,8 +541,22 @@ pub fn format_supported(pf: &DDPIXELFORMAT) -> bool {
 
 const DDPF_ZBUFFER: u32 = 0x400;
 
+/// A DXTn level's row pitch: the 4x4 blocks across (a partial block counts whole) times a
+/// block's bytes (Wine: dlls/wined3d/utils.c wined3d_format_calculate_pitch, row_pitch =
+/// blocks across x block_byte_count).
+fn dxt_pitch(width: u32, block: u32) -> u32 {
+    width.div_ceil(4).saturating_mul(block)
+}
+
+/// A DXTn level's bytes, its DDSD_LINEARSIZE: the row pitch times the 4x4 block rows (Wine:
+/// wined3d_format_calculate_pitch, slice_pitch = row_pitch x blocks down, which
+/// ddraw_texture_init reports as each level's dwLinearSize).
+fn dxt_linear_size(width: u32, height: u32, block: u32) -> u32 {
+    dxt_pitch(width, block).saturating_mul(height.div_ceil(4))
+}
+
 /// The bytes of a 4x4 block of a DXTn FourCC format (DXT1 8, DXT2-5 16), else None.
-fn dxt_block_bytes(pf: &DDPIXELFORMAT) -> Option<u32> {
+pub(crate) fn dxt_block_bytes(pf: &DDPIXELFORMAT) -> Option<u32> {
     const DDPF_FOURCC: u32 = 0x4;
     if pf.dwFlags & DDPF_FOURCC == 0 {
         return None;
@@ -752,7 +766,7 @@ pub fn create_surface_chain(
         // the driver would place, in video memory or managed is DDERR_INVALIDPARAMS; in system
         // memory it is made when it is whole 4x4 blocks, else DDERR_INVALIDPARAMS (Windows,
         // ddraw4.c test_block_formats_creation:6615).
-        let aligned = desc.dwWidth % 4 == 0 && desc.dwHeight % 4 == 0;
+        let aligned = desc.dwWidth & 3 == 0 && desc.dwHeight & 3 == 0;
         if !has(&desc, DDSCAPS::SYSTEMMEMORY) || !aligned {
             return Err(DD::ERR_INVALIDPARAMS);
         }
@@ -765,7 +779,7 @@ pub fn create_surface_chain(
         }
         crate::faked::faked!(
             "ddraw",
-            "CreateSurface: DXTn system-memory surfaces hold their blocks but are never decoded (draws sample nothing from them; Blt and GetDC see raw bytes)"
+            "CreateSurface: DXTn system-memory surfaces hold their blocks but are never decoded (draws sample nothing from them; Blt sees raw bytes)"
         );
     }
     if caps(&desc) & vs == 0 {
@@ -828,9 +842,7 @@ pub fn create_surface_chain(
     if let Some(block) = dxt {
         // Wine: dlls/ddraw/surface.c ddraw_texture_init: a compressed format's description
         // has DDSD_LINEARSIZE, the blocks' bytes (ddraw4.c test_block_formats_creation 6669-6675).
-        desc.lPitch_dwLinearSize = (desc.dwWidth >> 2)
-            .saturating_mul(desc.dwHeight >> 2)
-            .saturating_mul(block);
+        desc.lPitch_dwLinearSize = dxt_linear_size(desc.dwWidth, desc.dwHeight, block);
     } else if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
     } else {
@@ -1055,7 +1067,11 @@ impl LevelMaker {
             let mut d = r.desc.clone();
             d.dwWidth = w;
             d.dwHeight = h;
-            d.lPitch_dwLinearSize = surface_pitch(w, self.bytes_per_pixel);
+            d.lPitch_dwLinearSize = match dxt_block_bytes(&d.ddpfPixelFormat) {
+                // Each level's own blocks (Wine: ddraw_texture_init, the level's slice pitch).
+                Some(block) => dxt_linear_size(w, h, block),
+                None => surface_pitch(w, self.bytes_per_pixel),
+            };
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
             if d.ddsCaps.dwCaps.contains(DDSCAPS::MIPMAP) {
@@ -1366,10 +1382,29 @@ impl Surface {
     /// The bytes from one row to the next: the description's pitch (SetSurfaceDesc may give one
     /// wider than the row, kept as Wine keeps it: dlls/wined3d/texture.c
     /// wined3d_texture_update_desc), else the row's bytes.
+    /// A DXTn surface's description holds its linear size there, not a pitch: its rows are
+    /// rows of 4x4 blocks (dxt_pitch; see `rows`).
     pub fn stride(&self) -> u32 {
+        if let Some(block) = self.dxt_block() {
+            return dxt_pitch(self.width, block);
+        }
         match self.desc.lPitch_dwLinearSize {
             0 => self.width.saturating_mul(self.bytes_per_pixel),
             p => p,
+        }
+    }
+
+    /// A DXTn surface's 4x4 block bytes (DXT1 8, DXT2-5 16), else None.
+    pub fn dxt_block(&self) -> Option<u32> {
+        dxt_block_bytes(&self.desc.ddpfPixelFormat)
+    }
+
+    /// The rows of `stride()` bytes the pixels take: the height, for a DXTn surface its 4x4
+    /// block rows (Wine: slice_pitch = row_pitch x blocks down).
+    pub fn rows(&self) -> u32 {
+        match self.dxt_block() {
+            Some(_) => self.height.div_ceil(4),
+            None => self.height,
         }
     }
 
@@ -1377,8 +1412,8 @@ impl Surface {
         match self.pixels {
             Some(addr) => addr,
             None => {
-                // Rows a pitch apart (surface_pitch).
-                let size = self.stride().saturating_mul(self.height);
+                // Rows a pitch apart (surface_pitch), a DXTn surface's block rows.
+                let size = self.stride().saturating_mul(self.rows());
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
                 // A new surface reads as zeros, as on Windows and Wine (ddraw1.c
                 // test_cross_device_blt 11465-11480: an untouched surface's pixel is 0; Wine's
@@ -1528,7 +1563,7 @@ impl Surface {
         let addr = self.pixels?;
         let row = self.width.saturating_mul(self.bytes_per_pixel) as usize;
         let stride = self.stride() as usize;
-        let height = self.height as usize;
+        let height = self.rows() as usize;
         if stride == row {
             return crate::guest::bytes(mem, addr, row.saturating_mul(height)).map(Into::into);
         }
@@ -1868,6 +1903,12 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     let mut surface = surface.borrow_mut();
     if dcs.iter().any(|&(s, _)| s == surface.addr) {
         return DD::ERR_DCALREADYCREATED;
+    }
+    // A DXTn format has no GDI view (Wine: wined3d sets WINED3D_TEXTURE_GET_DC only for formats
+    // with WINED3D_FORMAT_CAP_GETDC, so wined3d_texture_get_dc fails with
+    // WINED3DERR_INVALIDCALL, which ddraw_surface7_GetDC answers DDERR_CANTCREATEDC).
+    if surface.dxt_block().is_some() {
+        return DD::ERR_CANTCREATEDC;
     }
     let pixels = surface.lock(&mut ctx.memory);
     let bmp = surface_bitmap(&surface, pixels, primary_palette);

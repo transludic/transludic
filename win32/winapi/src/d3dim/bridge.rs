@@ -208,7 +208,7 @@ fn copy_rows(ctx: &mut Context, s: &Surface, data: u32, to_mirror: bool) -> u64 
     let (pitch, _) = crate::d3d9::image_size(m.format, m.width, m.height);
     let stride = s.stride();
     let mut moved = 0u64;
-    for y in 0..m.height.min(s.height) {
+    for y in 0..m.height.min(s.rows()) {
         let (src, dst) = if to_mirror {
             (
                 px.wrapping_add(y.wrapping_mul(stride)),
