@@ -220,3 +220,119 @@ fn ext_create_region_short_of_n_count() {
         },
     );
 }
+
+/// The rectangles of non-rectangular polygons, as Wine 12 makes them (win32u region.c scan
+/// conversion): deusex-web tools/wineprobe/gdi32_polygon_rgn.c, output
+/// gdi32_polygon_rgn.wine.txt (GetRegionData of each region; size 32 + 16 per rectangle).
+#[test]
+fn polygon_rects_as_wine() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::polygon_rects_as_wine"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let star = [(5, 0), (8, 10), (0, 3), (10, 3), (2, 10)];
+        let far = [
+            (0, -1_000_000),
+            (10, -1_000_000),
+            (0, -999_990),
+            (0, 1_000_000),
+            (10, 1_000_000),
+            (0, 1_000_010),
+        ];
+        let two = [(0, 0), (6, 0), (3, 6), (4, 2), (12, 2), (12, 8)];
+        // (points, counts, mode: 1 ALTERNATE, 2 WINDING)
+        let cases: [(&[(i32, i32)], &[i32], i32); 5] = [
+            (&[(0, 0), (8, 0), (0, 6)], &[3], 1),
+            (&star, &[5], 1),
+            (&star, &[5], 2),
+            (&far, &[3, 3], 1),
+            (&two, &[3, 3], 2),
+        ];
+        let expected: [&[[i32; 4]]; 5] = [
+            // triangle alternate
+            &[
+                [0, 0, 8, 1],
+                [0, 1, 7, 2],
+                [0, 2, 6, 3],
+                [0, 3, 4, 4],
+                [0, 4, 3, 5],
+                [0, 5, 2, 6],
+            ],
+            // star alternate
+            &[
+                [5, 1, 6, 3],
+                [0, 3, 5, 4],
+                [6, 3, 10, 4],
+                [2, 4, 4, 5],
+                [7, 4, 9, 5],
+                [3, 5, 4, 6],
+                [7, 5, 8, 6],
+                [3, 7, 5, 9],
+                [6, 7, 8, 9],
+                [3, 9, 4, 10],
+                [7, 9, 8, 10],
+            ],
+            // star winding
+            &[
+                [5, 1, 6, 3],
+                [0, 3, 10, 4],
+                [2, 4, 9, 5],
+                [3, 5, 8, 6],
+                [4, 6, 7, 7],
+                [3, 7, 8, 8],
+                [3, 8, 5, 9],
+                [6, 8, 8, 9],
+                [3, 9, 4, 10],
+                [7, 9, 8, 10],
+            ],
+            // far triangles
+            &[
+                [0, -1000000, 10, -999999],
+                [0, -999999, 9, -999998],
+                [0, -999998, 8, -999997],
+                [0, -999997, 7, -999996],
+                [0, -999996, 6, -999995],
+                [0, -999995, 5, -999994],
+                [0, -999994, 4, -999993],
+                [0, -999993, 3, -999992],
+                [0, -999992, 2, -999991],
+                [0, -999991, 1, -999990],
+                [0, 1000000, 10, 1000001],
+                [0, 1000001, 9, 1000002],
+                [0, 1000002, 8, 1000003],
+                [0, 1000003, 7, 1000004],
+                [0, 1000004, 6, 1000005],
+                [0, 1000005, 5, 1000006],
+                [0, 1000006, 4, 1000007],
+                [0, 1000007, 3, 1000008],
+                [0, 1000008, 2, 1000009],
+                [0, 1000009, 1, 1000010],
+            ],
+            // two polygons winding
+            &[
+                [0, 0, 6, 1],
+                [1, 1, 6, 2],
+                [1, 2, 12, 3],
+                [2, 3, 5, 4],
+                [6, 3, 12, 4],
+                [2, 4, 4, 5],
+                [7, 4, 12, 5],
+                [3, 5, 4, 6],
+                [8, 5, 12, 6],
+                [10, 6, 12, 7],
+                [11, 7, 12, 8],
+            ],
+        ];
+        for ((pts, counts, mode), want) in cases.iter().zip(expected) {
+            put_polys(ctx, pts, counts);
+            let h = gdi32::CreatePolyPolygonRgn(ctx, PTS, COUNTS, counts.len() as i32, *mode);
+            assert!(!h.is_null());
+            let size = gdi32::GetRegionData(ctx, h, 0x1000, OUT);
+            assert_eq!(size, HEADER + 16 * want.len() as u32, "{pts:?} mode {mode}");
+            let got: Vec<[i32; 4]> = (0..want.len() as u32)
+                .map(|i| ctx.memory.read::<[i32; 4]>(OUT + HEADER + 16 * i))
+                .collect();
+            assert_eq!(got, want.to_vec(), "{pts:?} mode {mode}");
+            gdi32::DeleteObject(ctx, h);
+        }
+    });
+}
