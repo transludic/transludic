@@ -205,3 +205,81 @@ fn bitmap_bits_of_the_default_bitmap() {
         },
     );
 }
+
+/// Brush fills (PatBlt, FillRect, and BitBlt with a rop that doesn't read the source, which is
+/// a PatBlt) on a screen DC and on a pixel-less 32-bit bitmap: TRUE (Wine: NtGdiPatBlt,
+/// NtGdiBitBlt) and FillRect 1 (user32 FillRect), nothing written from address 0.
+#[test]
+fn fills_on_a_screen_dc() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::fills_on_a_screen_dc"), || {
+        const PATCOPY: u32 = 0x00f0_0021;
+        const BLACKNESS: u32 = 0x0000_0042;
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let brush = gdi32::CreateSolidBrush(ctx, gdi32::COLORREF::from_rgb(0x12, 0x34, 0x56));
+        ctx.memory.write::<[i32; 4]>(RECT, [0, 0, 8, 8]);
+        for dc in [screen(ctx), pixelless(ctx, 16, 16)] {
+            gdi32::SelectObject(ctx, dc, brush);
+            assert!(gdi32::PatBlt(ctx, dc, 0, 0, 8, 8, PATCOPY));
+            assert_eq!(
+                crate::user32::FillRect(ctx, dc, Ptr::new(RECT), brush.to_raw()),
+                1
+            );
+            assert!(gdi32::BitBlt(
+                ctx,
+                dc,
+                0,
+                0,
+                8,
+                8,
+                HDC::null(),
+                0,
+                0,
+                BLACKNESS
+            ));
+            assert!(gdi32::BitBlt(
+                ctx,
+                dc,
+                0,
+                0,
+                8,
+                8,
+                HDC::null(),
+                0,
+                0,
+                PATCOPY
+            ));
+            low_untouched(ctx);
+        }
+        assert!(faked_hit("brush fill into a bitmap without pixels"));
+    });
+}
+
+/// TransparentBlt and AlphaBlend from or into a pixel-less bitmap: FALSE, nothing read or
+/// written from address 0 (Windows reads the screen; here there is none).
+#[test]
+fn msimg32_on_a_pixelless_bitmap() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::msimg32_on_a_pixelless_bitmap"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mem_dc = dib_dc(ctx);
+            let bare = pixelless(ctx, 8, 8);
+            let blend = 0x00ff_0000; // AC_SRC_OVER, constant alpha 255
+            for (dst, src) in [(mem_dc, bare), (bare, mem_dc)] {
+                assert!(!crate::msimg32::TransparentBlt(
+                    ctx, dst, 0, 0, 8, 8, src, 0, 0, 8, 8, 0
+                ));
+                assert!(!crate::msimg32::AlphaBlend(
+                    ctx, dst, 0, 0, 8, 8, src, 0, 0, 8, 8, blend
+                ));
+                low_untouched(ctx);
+            }
+            assert!(faked_hit(
+                "TransparentBlt from or into a bitmap without pixels"
+            ));
+            assert!(faked_hit("AlphaBlend from or into a bitmap without pixels"));
+        },
+    );
+}
