@@ -461,6 +461,20 @@ impl State {
     }
 }
 
+/// The single host window (a RegisterClass class without THESEUS_CLASS_WINDOWS) is made without
+/// its creation messages: Windows sends WM_NCCREATE, WM_NCCALCSIZE and WM_CREATE, then WM_SIZE
+/// (SIZE_RESTORED, the client size) and WM_MOVE before CreateWindowEx returns. A program that
+/// takes its client size from that WM_SIZE sees 0 (RollerCoaster Tycoon 2: "Unable to start game
+/// in a minimised state", deusex-web issue 1907); THESEUS_CLASS_WINDOWS=1 (wnd.rs) sends them.
+/// Sending them here too would change what every title on this path sees, so it is logged instead.
+// Wine: dlls/win32u/window.c NtUserCreateWindowEx ("send the size messages": WM_SIZE, WM_MOVE)
+fn legacy_creation_messages_faked() {
+    crate::faked::faked!(
+        "user32",
+        "CreateWindowEx: a RegisterClass window (single host window) gets no WM_NCCREATE/WM_CREATE/WM_SIZE/WM_MOVE on creation (THESEUS_CLASS_WINDOWS=1 sends them)"
+    );
+}
+
 // Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx)
 #[win32_derive::dllexport]
 pub fn CreateWindowExA(
@@ -514,6 +528,7 @@ pub fn CreateWindowExA(
         height: nHeight.value(),
     });
     super::menu::set_host_menu(hwnd.to_raw(), menu);
+    legacy_creation_messages_faked();
     hwnd
 }
 
@@ -569,6 +584,7 @@ pub fn CreateWindowExW(
         height: nHeight.value(),
     });
     super::menu::set_host_menu(hwnd.to_raw(), menu);
+    legacy_creation_messages_faked();
     hwnd
 }
 
