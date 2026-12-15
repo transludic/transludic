@@ -644,21 +644,21 @@ mod tests {
                 // ddraw1.c's spot: D3DLIGHT2 colour (1, 1, 1, 0) at the origin pointing at +z,
                 // range 100, falloff 1, attenuation (0, 0, 1), theta pi/12, phi pi/3.
                 let one = 1.0f32.to_bits();
-                let mut l7 = [0u32; 26];
-                l7[0] = 2;
-                l7[5..9].copy_from_slice(&[one, one, one, 0]);
-                l7[18] = one;
-                l7[19] = 100.0f32.to_bits();
-                l7[20] = one;
-                l7[23] = one;
-                l7[24] = (std::f32::consts::PI / 12.0).to_bits();
-                l7[25] = (std::f32::consts::PI / 3.0).to_bits();
+                let pi = std::f32::consts::PI;
+                // dwLightType, dcvColor (5..9), dvDirection.z (18), dvRange, dvFalloff,
+                // dvAttenuation0..2 (21..24), dvTheta, dvPhi.
+                #[rustfmt::skip]
+                let l7: [u32; 26] = [
+                    2, 0, 0, 0, 0, one, one, one, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, one,
+                    100.0f32.to_bits(), one, 0, 0, one, (pi / 12.0).to_bits(), (pi / 3.0).to_bits(),
+                ];
                 crate::d3dim::device::set_light(0, &l7);
                 crate::d3dim::device::light_enable(0, true);
-                let mut id = [0.0f32; 16];
-                for i in 0..4 {
-                    id[i * 5] = 1.0;
-                }
+                #[rustfmt::skip]
+                let id = [
+                    1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ];
                 // D3DRENDERSTATE_LOCALVIEWER (142) on, as by default.
                 let rs = |s: u32| u32::from(s == 142);
                 let mut ls = init_lights(&rs, true, &id, &id);
