@@ -210,3 +210,71 @@ fn disk_metafile_dc_deleted_unwritten() {
         },
     );
 }
+
+/// CreateFileA of the guest name at NAME: the handle, or None (INVALID_HANDLE_VALUE).
+fn open_name(ctx: &mut Context, access: u32) -> Option<crate::HANDLE> {
+    const SHARE_ALL: u32 = 3; // FILE_SHARE_READ | FILE_SHARE_WRITE
+    let h = kernel32::CreateFileA(
+        ctx,
+        Ptr::new(NAME),
+        access,
+        SHARE_ALL,
+        Ptr::new(0),
+        Ok(CreationDisposition::OPEN_EXISTING),
+        0,
+        0,
+    );
+    (h != crate::HANDLE::invalid()).then_some(h)
+}
+
+/// test_metafile_file 3602-3607 and 3636-3644: while recording, the file can't be opened for
+/// reading (ERROR_SHARING_VIOLATION); after CloseMetaFile it can be read but, as on Windows
+/// (todo_wine in Wine), not opened for writing until DeleteMetaFile.
+#[test]
+fn disk_metafile_file_sharing() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::disk_metafile_file_sharing"),
+        || {
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const ERROR_SHARING_VIOLATION: u32 = 32;
+            let (mut ctx, root) = setup("share");
+            let ctx = &mut ctx;
+            put_name(ctx, NAME, "share.wmf");
+            let dc = gdi32::CreateMetaFileA(ctx, NAME);
+            assert!(!dc.is_null());
+            assert!(open_name(ctx, GENERIC_READ).is_none());
+            assert_eq!(kernel32::last_error(), ERROR_SHARING_VIOLATION);
+            let hmf = gdi32::CloseMetaFile(ctx, dc);
+            assert!(!hmf.is_null());
+            assert!(open_name(ctx, GENERIC_WRITE).is_none());
+            assert_eq!(kernel32::last_error(), ERROR_SHARING_VIOLATION);
+            let r = open_name(ctx, GENERIC_READ).expect("readers may open it");
+            kernel32::CloseHandle(ctx, r);
+            assert!(gdi32::DeleteMetaFile(ctx, hmf));
+            let w = open_name(ctx, GENERIC_WRITE).expect("free after DeleteMetaFile");
+            kernel32::CloseHandle(ctx, w);
+            let _ = std::fs::remove_dir_all(&root);
+        },
+    );
+}
+
+/// Wine MF_ReadMetaFile allocates mtSize words before reading the rest, NULL when it can't:
+/// an 18-byte file claiming a huge mtSize is NULL (and allocates nothing).
+#[test]
+fn get_metafile_huge_mt_size_is_null() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::get_metafile_huge_mt_size_is_null"),
+        || {
+            let (mut ctx, root) = setup("huge");
+            let ctx = &mut ctx;
+            let mut head = [0u8; 18];
+            head.copy_from_slice(MF_BLANK_BITS.get(..18).expect("header"));
+            head[6..10].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+            std::fs::write(root.join("huge.wmf"), head).expect("write");
+            put_name(ctx, NAME, "huge.wmf");
+            assert!(gdi32::GetMetaFileA(ctx, NAME).is_null());
+            let _ = std::fs::remove_dir_all(&root);
+        },
+    );
+}

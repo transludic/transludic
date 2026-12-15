@@ -440,7 +440,7 @@ fn create_metafile(ctx: &mut Context, file: u32, wide: bool) -> HDC {
         max_record: 0,
     });
     if let Some(h) = disk {
-        super::metafile_disk::attach(ctx, hdc, h);
+        super::metafile_disk::attach(ctx, hdc, h, file, wide);
     }
     hdc
 }
@@ -665,12 +665,16 @@ pub fn CloseMetaFile(ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
     let Some(m) = close(hdc, MetaKind::Wmf) else {
         return HGDIOBJ::null();
     };
-    if let Some(h) = super::metafile_disk::detach(hdc)
-        && !super::metafile_disk::write_and_close(ctx, h, &m.bits)
-    {
-        return HGDIOBJ::null();
-    }
-    add_metafile(m)
+    let held = match super::metafile_disk::detach(hdc) {
+        Some(disk) => match super::metafile_disk::write_and_close(ctx, disk, &m.bits) {
+            Some(h) => h,
+            None => return HGDIOBJ::null(),
+        },
+        None => 0,
+    };
+    let hmf = add_metafile(m);
+    super::metafile_disk::hold(hmf.to_raw(), held);
+    hmf
 }
 
 /// Wine: dlls/gdi32/emfdc.c CloseEnhMetaFile.
@@ -690,8 +694,12 @@ fn delete(h: HGDIOBJ, enhanced: bool) -> bool {
 
 /// Wine: dlls/gdi32/metafile.c DeleteMetaFile.
 #[win32_derive::dllexport]
-pub fn DeleteMetaFile(_ctx: &mut Context, hmf: HGDIOBJ) -> bool {
-    delete(hmf, false)
+pub fn DeleteMetaFile(ctx: &mut Context, hmf: HGDIOBJ) -> bool {
+    let ok = delete(hmf, false);
+    if ok {
+        super::metafile_disk::release(ctx, hmf.to_raw());
+    }
+    ok
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c DeleteEnhMetaFile.

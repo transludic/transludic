@@ -16,13 +16,48 @@ const FILE_SHARE_READ: u32 = 1;
 /// sizeof(METAHEADER).
 const METAHEADER_SIZE: u32 = 18;
 
-/// Disk metafile DCs: the DC and the kernel32 handle of its file (Wine: struct metadc hFile).
-static META_FILES: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+/// A disk metafile DC's file: the kernel32 handle (Wine: struct metadc hFile) and the name it
+/// was created with (terminator included; UTF-16 when `wide`).
+pub(crate) struct Disk {
+    h: u32,
+    name: Vec<u8>,
+    wide: bool,
+}
 
-fn meta_files() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
+/// Disk metafile DCs, by DC.
+static META_FILES: std::sync::Mutex<Vec<(u32, Disk)>> = std::sync::Mutex::new(Vec::new());
+
+fn meta_files() -> std::sync::MutexGuard<'static, Vec<(u32, Disk)>> {
     META_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Closed disk metafiles whose file stays open, by HMETAFILE: Windows keeps the file locked
+/// against writers until DeleteMetaFile (gdi32 tests metafile.c 3638-3640, todo_wine in Wine,
+/// which closes it at CloseMetaFile; readers may still open it, 3641-3644).
+static HELD: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn held() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The guest name at `name`, terminator included (at most MAX_PATH characters).
+fn name_bytes(ctx: &Context, name: u32, wide: bool) -> Vec<u8> {
+    let unit = if wide { 2 } else { 1 };
+    let mut out = Vec::new();
+    for i in 0..261u32 {
+        let at = name.wrapping_add(i.wrapping_mul(unit));
+        let Some(c) = crate::guest::bytes(&ctx.memory, at, unit as usize) else {
+            break;
+        };
+        out.extend_from_slice(c);
+        if c.iter().all(|&b| b == 0) {
+            break;
+        }
+    }
+    out
 }
 
 /// CreateFileA or CreateFileW of the guest name at `name`; None for INVALID_HANDLE_VALUE (the
@@ -65,14 +100,12 @@ fn close_handle(ctx: &mut Context, h: u32) {
     kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
 }
 
-/// A guest scratch block of `len` bytes (from the process heap), holding `data` if given.
+/// A guest scratch block of `len` bytes (from the process heap), holding `data` if given; None
+/// when the heap has no room.
 fn scratch(ctx: &mut Context, len: u32, data: Option<&[u8]>) -> Option<u32> {
     let p = kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, len.max(1).saturating_add(4));
-    if p == 0 {
-        return None;
-    }
+        .try_alloc(&mut ctx.memory, len.max(1).checked_add(4)?)?;
     if let Some(d) = data {
         crate::guest::write_bytes(&mut ctx.memory, p, d);
     }
@@ -131,40 +164,77 @@ pub(crate) fn create_file(ctx: &mut Context, name: u32, wide: bool) -> Option<u3
 }
 
 /// The new metafile DC `hdc` records into the file `h` (closed with the DC when there is none).
-pub(crate) fn attach(ctx: &mut Context, hdc: HDC, h: u32) {
+pub(crate) fn attach(ctx: &mut Context, hdc: HDC, h: u32, name: u32, wide: bool) {
     if hdc.is_null() {
         close_handle(ctx, h);
     } else {
-        meta_files().push((hdc.to_raw(), h));
+        let name = name_bytes(ctx, name, wide);
+        meta_files().push((hdc.to_raw(), Disk { h, name, wide }));
     }
 }
 
 /// The file `hdc` records into, no longer the DC's.
-pub(crate) fn detach(hdc: HDC) -> Option<u32> {
-    let mut found = None;
-    meta_files().retain(|&(d, h)| {
-        let hit = found.is_none() && d == hdc.to_raw();
-        if hit {
-            found = Some(h);
-        }
-        !hit
-    });
-    found
+pub(crate) fn detach(hdc: HDC) -> Option<Disk> {
+    let mut files = meta_files();
+    let (hit, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *files)
+        .into_iter()
+        .partition(|(d, _)| *d == hdc.to_raw());
+    *files = rest;
+    hit.into_iter().next().map(|(_, disk)| disk)
 }
 
 /// DeleteDC of a disk metafile DC: its file is closed, nothing written (Wine: metadc_free).
 pub(crate) fn forget(ctx: &mut Context, hdc: HDC) {
-    if let Some(h) = detach(hdc) {
-        close_handle(ctx, h);
+    if let Some(disk) = detach(hdc) {
+        close_handle(ctx, disk.h);
     }
 }
 
 /// CloseMetaFile's bits go to the DC's file, which is then closed (Wine: CloseMetaFile writes
 /// mtSize words, metadc_free closes it): whether the write worked.
-pub(crate) fn write_and_close(ctx: &mut Context, h: u32, bits: &[u8]) -> bool {
-    let ok = write_all(ctx, h, bits);
-    close_handle(ctx, h);
-    ok
+/// The file is then opened again for reading, sharing reads only, and stays open with the
+/// metafile (Windows: `held`): that handle, None when the write failed.
+pub(crate) fn write_and_close(ctx: &mut Context, disk: Disk, bits: &[u8]) -> Option<u32> {
+    let ok = write_all(ctx, disk.h, bits);
+    close_handle(ctx, disk.h);
+    if !ok {
+        return None;
+    }
+    let n = u32::try_from(disk.name.len()).ok()?;
+    let p = scratch(ctx, n, Some(&disk.name))?;
+    let h = open(
+        ctx,
+        p,
+        disk.wide,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        CreationDisposition::OPEN_EXISTING,
+    );
+    free(ctx, p);
+    // (A file that won't open again isn't held; the metafile is still good.)
+    Some(h.unwrap_or(0))
+}
+
+/// The closed metafile `hmf` holds its file open (`h` from write_and_close; 0: none).
+pub(crate) fn hold(hmf: u32, h: u32) {
+    if h != 0 {
+        held().push((hmf, h));
+    }
+}
+
+/// DeleteMetaFile: the file `hmf` held is closed.
+pub(crate) fn release(ctx: &mut Context, hmf: u32) {
+    let hs: Vec<u32> = {
+        let mut all = held();
+        let (hit, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|&(m, _)| m == hmf);
+        *all = rest;
+        hit.into_iter().map(|(_, h)| h).collect()
+    };
+    for h in hs {
+        close_handle(ctx, h);
+    }
 }
 
 /// Wine: dlls/gdi32/metafile.c GetMetaFileW / MF_ReadMetaFile: the file opened for reading
@@ -204,6 +274,12 @@ fn read_body(ctx: &mut Context, h: u32) -> Option<Vec<u8>> {
     // Wine reallocates to mtSize words and reads the rest; a size short of the header reads
     // past it and fails.
     let rest = mt_size.checked_mul(2)?.checked_sub(METAHEADER_SIZE)?;
+    // More than the file holds would come up short anyway: refused before any allocation (Wine
+    // allocates mtSize words first, NULL when that fails).
+    let size = kernel32::GetFileSize(ctx, crate::HANDLE::from_raw(h), Ptr::new(0));
+    if size == u32::MAX || rest > size.saturating_sub(METAHEADER_SIZE) {
+        return None;
+    }
     if rest > 0 {
         bits.extend(read_exact(ctx, h, rest)?);
     }
