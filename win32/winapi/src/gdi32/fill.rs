@@ -260,7 +260,7 @@ pub(crate) fn solid_rect(
         // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
         crate::faked::faked!(
             "gdi32",
-            "fill into a bitmap without pixels (a screen DC's): nothing drawn"
+            "fill into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
         return;
     }

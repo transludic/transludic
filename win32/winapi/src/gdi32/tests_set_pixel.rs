@@ -195,7 +195,8 @@ fn set_pixel_clip_and_mono() {
             gdi32::SetPixel(ctx, dc, 3, 3, c(0x00ab_cdef)).0,
             0x00ab_cdef
         );
-        assert_ne!(gdi32::SelectClipRgn(ctx, dc, gdi32::HGDIOBJ::null()), 0);
+        // Wine: dlls/win32u/clipping.c NtGdiExtSelectClipRgn: no region, RGN_COPY: SIMPLEREGION.
+        assert_eq!(gdi32::SelectClipRgn(ctx, dc, gdi32::HGDIOBJ::null()), 2);
         assert_eq!(
             gdi32::GetPixel(ctx, dc, 1, 1),
             0,
@@ -203,7 +204,12 @@ fn set_pixel_clip_and_mono() {
         );
         assert_eq!(gdi32::GetPixel(ctx, dc, 3, 3), 0x00ab_cdef);
 
+        // bitmap.c test_mono_bitmap: a 16x16 1-bpp DDB in a memory DC; the expected values
+        // are its get_nearest (bitmap.c:1625: black or white by the nearer).
         let mono = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+        let hbm = gdi32::CreateBitmap(ctx, 16, 16, 1, 1, 0);
+        assert!(!hbm.is_null());
+        gdi32::SelectObject(ctx, mono, hbm);
         assert_eq!(
             gdi32::SetPixel(ctx, mono, 0, 0, c(0x0080_8080)).0,
             0x00ff_ffff

@@ -653,7 +653,7 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         // bitmap has no pixels behind it: nothing to draw into (Wine draws on the screen).
         crate::faked::faked!(
             "gdi32",
-            "SetPixel on a screen DC (no pixels behind its bitmap): nothing drawn"
+            "SetPixel into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
         let [r, g, b] = color.to_rgb();
         return COLORREF::from_rgb(r, g, b);
