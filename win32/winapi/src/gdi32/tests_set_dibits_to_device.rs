@@ -173,6 +173,24 @@ fn set_dibits_to_device_scan_lines() {
                 (8..64).contains(&i).then(|| inv(i + 24))
             });
 
+            // Wine (5306-5310) goes on with a top-down destination.
+            header(ctx, 8, -8, 32, 0);
+            let td = gdi32::CreateDIBSection(
+                ctx,
+                HDC::null(),
+                Ptr::new(INFO),
+                0,
+                Ptr::new(BITS_OUT),
+                0,
+                0,
+            );
+            assert!(!td.is_null());
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            for i in 0..64u32 {
+                ctx.memory.write::<u32>(bits + i * 4, FILL);
+            }
+            gdi32::SelectObject(ctx, hdc, td);
+
             // A partial colour table: indices past biClrUsed are black.
             header(ctx, 8, -8, 8, 137);
             for i in 0..256u32 {

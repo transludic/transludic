@@ -487,6 +487,14 @@ pub fn SetDIBitsToDevice(
         );
         return lines;
     };
+    if bmp_dst.pixels == 0 {
+        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return lines;
+    }
     let parsed = usize::try_from(lpbmi.addr)
         .ok()
         .and_then(|at| ctx.memory.bytes.get(at..))
