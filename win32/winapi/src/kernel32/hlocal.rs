@@ -64,6 +64,11 @@ struct Table {
 
 /// Entries per chunk.
 const CHUNK: u32 = 512;
+/// A chunk's entries, and its heap block (8 bytes more: no entry starts the block).
+const CHUNK_BYTES: u32 = CHUNK * ENTRY;
+const CHUNK_BLOCK: u32 = CHUNK_BYTES + ENTRY;
+/// The most chunks: MAX_MEM_HANDLES entries.
+const MAX_CHUNKS: usize = (MAX_MEM_HANDLES / CHUNK) as usize;
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
 
@@ -128,11 +133,9 @@ fn mem_from_handle(ctx: &Context, h: u32) -> Option<u32> {
         return None;
     }
     let mem = h.wrapping_sub(4);
-    let inside = table().as_ref().is_some_and(|t| {
-        t.chunks
-            .iter()
-            .any(|&c| mem.wrapping_sub(c) < CHUNK * ENTRY)
-    });
+    let inside = table()
+        .as_ref()
+        .is_some_and(|t| t.chunks.iter().any(|&c| mem.wrapping_sub(c) < CHUNK_BYTES));
     (inside && flags_of(ctx, mem) & MEM_FLAG_USED != 0).then_some(mem)
 }
 
@@ -157,7 +160,7 @@ fn alloc_entry(ctx: &mut Context) -> Option<u32> {
             Some(mem)
         } else if t.bump < t.end {
             let mem = t.bump;
-            t.bump += ENTRY;
+            t.bump = t.bump.wrapping_add(ENTRY);
             Some(mem)
         } else {
             None
@@ -166,7 +169,7 @@ fn alloc_entry(ctx: &mut Context) -> Option<u32> {
     let mem = match mem {
         Some(mem) => mem,
         None => {
-            if table().as_ref().map_or(0, |t| t.chunks.len() as u32) * CHUNK >= MAX_MEM_HANDLES {
+            if table().as_ref().map_or(0, |t| t.chunks.len()) >= MAX_CHUNKS {
                 return None;
             }
             let state = lock();
@@ -174,25 +177,25 @@ fn alloc_entry(ctx: &mut Context) -> Option<u32> {
                 &state.process_heap,
                 &mut ctx.memory,
                 HEAP_FLAGS::ZERO_MEMORY,
-                CHUNK * ENTRY + ENTRY,
+                CHUNK_BLOCK,
             );
             drop(state);
             if block == 0 {
                 return None;
             }
-            let first = block + ENTRY;
+            let first = block.wrapping_add(ENTRY);
             let mut t = table();
             let t = t.get_or_insert_with(Table::default);
             t.chunks.push(first);
-            t.bump = first + ENTRY;
-            t.end = first + CHUNK * ENTRY;
+            t.bump = first.wrapping_add(ENTRY);
+            t.end = first.wrapping_add(CHUNK_BYTES);
             first
         }
     };
     wr32(ctx, mem, 0);
-    wr32(ctx, mem + 4, 0);
+    wr32(ctx, mem.wrapping_add(4), 0);
     if let Some(t) = table().as_mut() {
-        t.live.insert(mem + 4);
+        t.live.insert(mem.wrapping_add(4));
     }
     Some(mem)
 }
@@ -206,7 +209,7 @@ fn free_entry(ctx: &mut Context, mem: u32) {
     wr32(ctx, mem, next);
     set_ptr(ctx, mem, 0);
     if let Some(t) = table().as_mut() {
-        t.live.remove(&(mem + 4));
+        t.live.remove(&mem.wrapping_add(4));
         t.free.push(mem);
     }
 }
@@ -246,7 +249,7 @@ pub(crate) fn local_alloc(ctx: &mut Context, flags: u32, size: u32) -> u32 {
         super::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     };
-    let handle = mem + 4;
+    let handle = mem.wrapping_add(4);
     let mut f = MEM_FLAG_USED | MEM_FLAG_MOVEABLE;
     if flags & LMEM_DISCARDABLE != 0 {
         f |= MEM_FLAG_DISCARDABLE;
@@ -383,7 +386,7 @@ pub(crate) fn local_unlock(ctx: &mut Context, h: u32) -> bool {
         super::set_last_error(ERROR_NOT_LOCKED);
         return false;
     }
-    set_lock(ctx, mem, n - 1);
+    set_lock(ctx, mem, n.saturating_sub(1));
     if n == 1 {
         super::set_last_error(0);
     }
