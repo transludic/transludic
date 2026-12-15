@@ -1739,11 +1739,14 @@ fn d3dim_as_wine() {
 
 /// EnumDevices' descriptions (the probe's ".enum" lines): the order Ramp, RGB, HAL, their sizes,
 /// the flags, color models and texture caps bits each device gets (Wine: enum_devices_d3d3 and
-/// ddraw_d3dcaps1_from_7 on the HAL caps).
+/// ddraw_d3dcaps1_from_7 on the HAL caps), but for the HEL flags where Windows differs
+/// (todo_wine in ddraw1.c/ddraw2.c test_enum_devices_caps_callback): the RGB device's are every
+/// D3DDD_* bit but LINECAPS (0x7df), the HAL device's COLORMODEL | DEVCAPS | TRANSFORMCAPS |
+/// LIGHTINGCAPS | BCLIPPING (0x1f).
 #[test]
-fn enum_device_descs_as_wine() {
+fn enum_device_descs_as_windows() {
     in_own_process(
-        concat!(module_path!(), "::enum_device_descs_as_wine"),
+        concat!(module_path!(), "::enum_device_descs_as_windows"),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -1774,9 +1777,83 @@ fn enum_device_descs_as_wine() {
             let wine: Vec<String> = WINE
                 .lines()
                 .filter(|l| l.split_once(' ').is_some_and(|(k, _)| k.ends_with(".enum")))
-                .map(String::from)
+                .map(|l| {
+                    if l.contains(".enum rgb ") {
+                        l.replace("hel(size 172 flags 0x7ff", "hel(size 172 flags 0x7df")
+                            .replace("hel(size 204 flags 0x7ff", "hel(size 204 flags 0x7df")
+                    } else if l.contains(".enum hal ") {
+                        l.replace("hel(size 172 flags 0x7ff", "hel(size 172 flags 0x1f")
+                            .replace("hel(size 204 flags 0x7ff", "hel(size 204 flags 0x1f")
+                    } else {
+                        l.to_string()
+                    }
+                })
                 .collect();
             assert_eq!(got, wine);
+        },
+    );
+}
+
+/// Windows' descriptions where Wine's differ (todo_wine in ddraw1.c, ddraw2.c and ddraw4.c
+/// test_enum_devices_caps_callback): a software device's HAL description is zero but for
+/// dwSize and the four nested dwSize fields; the RGB HEL's device caps are FLOATTLVERTEX |
+/// EXECUTESYSTEMMEMORY | TLVERTEXSYSTEMMEMORY | TEXTURESYSTEMMEMORY | DRAWPRIMTLVERTEX, plus
+/// SORTINCREASINGZ | SORTEXACT before IDirect3D3, and its flags lack D3DDD_LINECAPS before
+/// IDirect3D3 (ddraw4.c: all eleven); the HAL HEL's device caps are FLOATTLVERTEX, with no light
+/// count, empty primitive caps, no bit depths and nothing past dwMaxVertexCount.
+#[test]
+fn enum_device_descs_software_hal_is_empty() {
+    in_own_process(
+        concat!(module_path!(), "::enum_device_descs_software_hal_is_empty"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            DirectDrawCreate(ctx, 0, OUT, 0);
+            for (version, size) in [
+                (1u32, caps::DESC_V1),
+                (2, caps::DESC_V2),
+                (3, caps::DESC_V3),
+            ] {
+                let words = size as usize / 4;
+                for (g, _, _, hal, hel) in caps::devices(ctx, version, size) {
+                    let at = |d: &caps::Desc, i: usize| d.get(i).copied().unwrap_or(0);
+                    if g != "hal" {
+                        for i in 1..words {
+                            let want = match i {
+                                4 => 8,
+                                7 => 16,
+                                11 | 25 => 56,
+                                _ => 0,
+                            };
+                            assert_eq!(at(&hal, i), want, "v{version} {g} hal word {i}");
+                        }
+                    }
+                    if g == "rgb" {
+                        let (flags, caps) = if version <= 2 {
+                            (0x7df, 0x55b)
+                        } else {
+                            (0x7ff, 0x551)
+                        };
+                        assert_eq!(at(&hel, 1), flags, "v{version} rgb hel flags");
+                        assert_eq!(at(&hel, 3), caps, "v{version} rgb hel devcaps");
+                    }
+                    if g == "hal" {
+                        assert_eq!(at(&hel, 3), 0x1, "v{version} hal hel devcaps");
+                        assert_eq!(at(&hel, 5), 0x1, "transform caps CLIP");
+                        assert_eq!(at(&hel, 6), 1, "bClipping");
+                        assert_eq!(at(&hel, 8), 0xf, "lighting caps");
+                        assert_eq!(at(&hel, 9), 1, "lighting model RGB");
+                        assert_eq!(at(&hel, 42), at(&hal, 42), "max vertex count");
+                        for i in (10..42).chain(43..words) {
+                            let want = match i {
+                                11 | 25 => 56,
+                                _ => 0,
+                            };
+                            assert_eq!(at(&hel, i), want, "v{version} hal hel word {i}");
+                        }
+                    }
+                }
+            }
         },
     );
 }
