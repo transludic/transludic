@@ -12,6 +12,13 @@ use super::*;
 use crate::gdi32::{self, HGDIOBJ};
 
 const BUF: u32 = 0x3f_0000;
+
+/// `bytes` written into `buf` from `at` on (what doesn't fit is left out).
+fn put_at(buf: &mut [u8], at: usize, bytes: &[u8]) {
+    for (d, s) in buf.iter_mut().skip(at).zip(bytes) {
+        *d = *s;
+    }
+}
 const OUT: u32 = 0x3e_0000;
 const ERROR_INVALID_DATA: u32 = 13;
 
@@ -208,7 +215,7 @@ fn set_metafile_bits() {
 
         // mtType, mtVersion and mtHeaderSize zeroed.
         let mut bad = MF_GRAPHICS_BITS;
-        bad[0..6].fill(0);
+        put_at(&mut bad, 0, &[0; 6]);
         put(ctx, &bad);
         crate::kernel32::set_last_error(0xdead_beef);
         assert!(SetMetaFileBitsEx(ctx, size, BUF).is_null());
@@ -217,7 +224,7 @@ fn set_metafile_bits() {
         // mtSize doubled, then zeroed: accepted, and the bits are the original ones.
         for mt_size in [0x44u32, 0] {
             let mut bits = MF_GRAPHICS_BITS;
-            bits[6..10].copy_from_slice(&mt_size.to_le_bytes());
+            put_at(&mut bits, 6, &mt_size.to_le_bytes());
             put(ctx, &bits);
             let hmf = SetMetaFileBitsEx(ctx, size, BUF);
             assert!(!hmf.is_null());
@@ -244,26 +251,26 @@ fn set_enh_metafile_bits() {
 
         // A bare ENHMETAHEADER: iType, nSize, dSignature, nBytes 108, nHandles 1.
         let mut emh = [0u8; 108];
-        emh[0..4].copy_from_slice(&1u32.to_le_bytes());
-        emh[4..8].copy_from_slice(&108u32.to_le_bytes());
-        emh[40..44].copy_from_slice(&0x464d_4520u32.to_le_bytes());
-        emh[48..52].copy_from_slice(&108u32.to_le_bytes());
-        emh[56..58].copy_from_slice(&1u16.to_le_bytes());
+        put_at(&mut emh, 0, &1u32.to_le_bytes());
+        put_at(&mut emh, 4, &108u32.to_le_bytes());
+        put_at(&mut emh, 40, &0x464d_4520u32.to_le_bytes());
+        put_at(&mut emh, 48, &108u32.to_le_bytes());
+        put_at(&mut emh, 56, &1u16.to_le_bytes());
         assert!(crate::guest::write_bytes(&mut ctx.memory, BUF, &emh));
         let hemf = SetEnhMetaFileBits(ctx, 108, BUF);
         assert!(!hemf.is_null());
         assert!(DeleteEnhMetaFile(ctx, hemf));
 
         // nBytes unaligned: NULL, the last error untouched.
-        emh[48..52].copy_from_slice(&109u32.to_le_bytes());
+        put_at(&mut emh, 48, &109u32.to_le_bytes());
         assert!(crate::guest::write_bytes(&mut ctx.memory, BUF, &emh));
         crate::kernel32::set_last_error(0xdead_beef);
         assert!(SetEnhMetaFileBits(ctx, 109, BUF).is_null());
         assert_eq!(crate::kernel32::GetLastError(ctx), 0xdead_beef);
 
         // No signature: likewise.
-        emh[40..44].fill(0);
-        emh[48..52].copy_from_slice(&108u32.to_le_bytes());
+        put_at(&mut emh, 40, &[0; 4]);
+        put_at(&mut emh, 48, &108u32.to_le_bytes());
         assert!(crate::guest::write_bytes(&mut ctx.memory, BUF, &emh));
         crate::kernel32::set_last_error(0xdead_beef);
         assert!(SetEnhMetaFileBits(ctx, 108, BUF).is_null());
@@ -336,11 +343,11 @@ fn dib_pattern_brush() {
         let ctx = &mut ctx;
         // A BITMAPINFOHEADER: 8x8, 1 plane, 1 bpp, BI_RGB (test_pattern_brush's info).
         let mut info = [0u8; 40 + 8 + 32];
-        info[0..4].copy_from_slice(&40u32.to_le_bytes());
-        info[4..8].copy_from_slice(&8i32.to_le_bytes());
-        info[8..12].copy_from_slice(&8i32.to_le_bytes());
-        info[12..14].copy_from_slice(&1u16.to_le_bytes());
-        info[14..16].copy_from_slice(&1u16.to_le_bytes());
+        put_at(&mut info, 0, &40u32.to_le_bytes());
+        put_at(&mut info, 4, &8i32.to_le_bytes());
+        put_at(&mut info, 8, &8i32.to_le_bytes());
+        put_at(&mut info, 12, &1u16.to_le_bytes());
+        put_at(&mut info, 14, &1u16.to_le_bytes());
         assert!(crate::guest::write_bytes(&mut ctx.memory, BUF, &info));
         let brush = gdi32::CreateDIBPatternBrushPt(ctx, BUF, 0);
         assert!(!brush.is_null());
@@ -355,8 +362,8 @@ fn dib_pattern_brush() {
             );
         }
         for (bpp, compression) in [(8u16, 1u32), (4, 2)] {
-            info[14..16].copy_from_slice(&bpp.to_le_bytes());
-            info[16..20].copy_from_slice(&compression.to_le_bytes());
+            put_at(&mut info, 14, &bpp.to_le_bytes());
+            put_at(&mut info, 16, &compression.to_le_bytes());
             assert!(crate::guest::write_bytes(&mut ctx.memory, BUF, &info));
             assert!(gdi32::CreateDIBPatternBrushPt(ctx, BUF, 0).is_null());
         }

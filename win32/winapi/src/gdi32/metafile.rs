@@ -658,8 +658,8 @@ pub fn SetMetaFileBitsEx(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
         return HGDIOBJ::null();
     }
     let mut bits = src.to_vec();
-    if let Some(mt_size) = bits.get_mut(6..10) {
-        mt_size.copy_from_slice(&(size / 2).to_le_bytes());
+    for (d, s) in bits.iter_mut().skip(6).zip((size >> 1).to_le_bytes()) {
+        *d = s; // mtSize = size / 2
     }
     add_metafile(MetafileBits {
         enhanced: false,
