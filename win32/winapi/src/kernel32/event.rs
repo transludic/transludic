@@ -1076,6 +1076,16 @@ pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     ok
 }
 
+/// Whether `h` is an auto-reset event that is set (None: not an auto-reset event): for winmm's
+/// WOM_DONE hand-over (issue 1648), which waits only on auto-reset events, since only there do
+/// two sets before the waiter runs merge into one wake-up.
+pub(crate) fn auto_event_is_set(h: HANDLE) -> Option<bool> {
+    match lock().objects.get_mut(h) {
+        Some(Object::Event(e)) if !e.manual_reset => Some(e.signaled),
+        _ => None,
+    }
+}
+
 // Wine: dlls/kernelbase/sync.c ResetEvent (NtResetEvent), server/event.c reset_event
 #[win32_derive::dllexport]
 pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {

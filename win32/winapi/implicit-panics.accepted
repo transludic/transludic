@@ -1362,7 +1362,6 @@ dsound.rs::Buffer::frame_at::arith::(mem[base]asi32-128) 1
 dsound.rs::Buffer::frame_at::arith::base+2 1
 dsound.rs::Buffer::frame_at::arith::self.addr+index*self.format.frame_bytes() 1
 dsound.rs::Buffer::frame_count::div::(self.size/self.format.frame_bytes()) 1
-dsound.rs::Buffer::gains::arith::-self.pan 1
 dsound.rs::Buffer::mix::arith::self.trace.mixed+=own.len()asu64 1
 dsound.rs::Buffer::mix::arith::self.trace.mixed_nonzero+=1 1
 dsound.rs::Buffer::mix_frames::arith::((out.len()-1)asf64*step+self.cursor.fract())asusize+filter.taps+1 1
@@ -1385,7 +1384,6 @@ dsound.rs::IDirectSoundBuffer::Unlock::div::(bytes/buffer.format.frame_bytes()) 
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[0] 1
 dsound.rs::IDirectSoundBuffer::Unlock::index::c[1] 1
 dsound.rs::State::mix_chunk::arith::(frames-n) 1
-dsound.rs::State::mix_chunk::arith::frames*HOST_FRAME_BYTESasusize 1
 dsound.rs::State::mix_chunk::slice::mixed[..frames] 1
 dsound.rs::State::mix_chunk::slice::mixed[..n] 1
 dsound.rs::WavWrite::new::unwrap::std::fs::File::create(path).unwrap() 1

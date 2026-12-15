@@ -700,10 +700,17 @@ fn cmos(index: u8) -> u8 {
         0x14 => 0x2f,
         0x15 => 0x80, // 640 KB base memory
         0x16 => 0x02,
-        0x17 | 0x30 => 0x00, // extended memory (KB), low
-        0x18 | 0x31 => 0xfc, // 63 MB
+        // Extended memory in KB, (machine MB - 1) x 1024, at most FFFFh: the machine the DPMI
+        // heap is sized for (super::pool_end; 16 MB unless THESEUS_DOS_RAM_MB: issue 1860).
+        0x17 | 0x30 => extended_kb(super::machine_ram_mb()) as u8,
+        0x18 | 0x31 => (extended_kb(super::machine_ram_mb()) >> 8) as u8,
         _ => 0,
     }
+}
+
+/// CMOS 17h/18h (and 30h/31h): the extended memory above the first MB, in KB (16 bits).
+pub(crate) fn extended_kb(mb: u32) -> u16 {
+    mb.saturating_sub(1).saturating_mul(1024).min(0xffff) as u16
 }
 
 /// The VGA's input status register (3DAh): vertical retrace (bit 3) and display disabled
@@ -1298,6 +1305,15 @@ fn trace_shot(vga: &super::vga::Vga, memory: &Memory, first: u32, frame: u64) {
 
 #[cfg(test)]
 mod tests {
+    /// CMOS's extended memory is (MB - 1) x 1024 KB, at most FFFFh (issue 1860).
+    #[test]
+    fn extended_kb_of_the_machine() {
+        assert_eq!(super::extended_kb(16), 0x3c00);
+        assert_eq!(super::extended_kb(64), 0xfc00);
+        assert_eq!(super::extended_kb(1000), 0xffff);
+        assert_eq!(super::extended_kb(0), 0);
+    }
+
     use super::*;
 
     #[test]

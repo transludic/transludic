@@ -132,8 +132,9 @@ fn play_during_ending_starts_over() {
             assert_eq!(IDirectSoundBuffer::Play(&mut ctx, THIS, 0, 0, 0), DS_OK);
             assert_eq!(status(&mut ctx), DSBSTATUS_PLAYING);
             assert_eq!(IDirectSoundBuffer::Play(&mut ctx, THIS, 0, 0, 0), DS_OK);
-            // The first play's end was signalled as the second began.
-            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0);
+            // The first play's DSBPN_OFFSETSTOP is dropped: signalled after the restart it
+            // would read as the new shot stopping (issue 1779, dsound_restart_tests).
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), WAIT_TIMEOUT);
             let b = &lock().buffers[&THIS];
             assert!(b.playing && b.ending.is_none() && b.mixed == 0.0);
         },
