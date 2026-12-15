@@ -2187,7 +2187,13 @@ fn draw_strided(
             if hr == DDERR_INVALIDPARAMS {
                 crate::guest::bad_pointer(name, strided);
             } else {
-                log::warn!("{name}: {count} vertices of FVF {fvf:#x}: too many to pack, refused");
+                // Our cap, not Wine's (it maps a streaming buffer of any size and fails only
+                // when wined3d can't): logged as a deliberate difference.
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3dim",
+                    "Draw(Indexed)PrimitiveStrided past 64 MB of packed vertices: DDERR_OUTOFMEMORY (Wine tries the allocation)"
+                );
             }
             return hr;
         }
@@ -2199,7 +2205,11 @@ fn draw_strided(
             // index streaming-buffer map fails), not a host allocation of up to 4 GB.
             let len = (n as usize).saturating_mul(2);
             if len > MAX_STRIDED_BYTES {
-                log::warn!("{name}: {n} indices: too many to copy, DDERR_OUTOFMEMORY");
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3dim",
+                    "DrawIndexedPrimitiveStrided past 64 MB of indices: DDERR_OUTOFMEMORY (Wine tries the allocation)"
+                );
                 return DDERR_OUTOFMEMORY;
             }
             let Some(b) = crate::guest::bytes(&ctx.memory, at, len) else {

@@ -594,6 +594,31 @@ fn strided_draw_past_the_heap_is_out_of_memory() {
                 ),
                 0x8007_000e
             );
+            assert_eq!(
+                IDirect3DDevice3::DrawPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    0x4000_0000,
+                    0
+                ),
+                0x8007_000e
+            );
+            // Both 64 MB caps are ours, not Wine's: logged as differences.
+            let faked = crate::faked::snapshot();
+            for what in [
+                "Draw(Indexed)PrimitiveStrided past 64 MB",
+                "DrawIndexedPrimitiveStrided past 64 MB",
+            ] {
+                assert!(
+                    faked.iter().any(|(kind, area, w, _)| *kind == "differs"
+                        && *area == "d3dim"
+                        && w.starts_with(what)),
+                    "{what}"
+                );
+            }
             // The device still draws afterwards (nothing was left allocated or locked).
             fill(ctx, IDX, 6, 0);
             assert_eq!(
