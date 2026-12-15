@@ -176,18 +176,26 @@ impl DC {
     }
 
     /// RestoreDC back to `level` (0: none left): the state level `level` + 1 saved comes back,
-    /// and the levels after it are gone.
-    pub(crate) fn restore_state(&mut self, level: usize) {
+    /// and the levels after it are gone. A saved bitmap, pen, brush or font that `live` says is
+    /// gone (deleted since SaveDC) isn't put back: the current one stays (Wine: dc.c
+    /// NtGdiRestoreDC selects the saved handles again, and selecting a deleted one fails).
+    pub(crate) fn restore_state(&mut self, level: usize, live: impl Fn(HGDIOBJ) -> bool) {
         if let Some(s) = self.saved.get(level).cloned() {
-            self.bitmap = s.bitmap;
-            self.pen = s.pen;
+            if live(s.bitmap.0) {
+                self.bitmap = s.bitmap;
+            }
+            if live(s.pen.0) {
+                self.pen = s.pen;
+            }
             self.rop2 = s.rop2;
             self.poly_fill_mode = s.poly_fill_mode;
             self.arc_direction = s.arc_direction;
             self.brush_org = s.brush_org;
             self.pos = s.pos;
-            self.font = s.font;
-            self.realized = s.realized;
+            if live(s.font) {
+                self.font = s.font;
+                self.realized = s.realized;
+            }
             self.text_color = s.text_color;
             self.bk_color = s.bk_color;
             self.bk_mode = s.bk_mode;
@@ -197,7 +205,9 @@ impl DC {
             self.break_rem = s.break_rem;
             self.mapping = s.mapping;
             self.stretch_mode = s.stretch_mode;
-            self.brush = s.brush;
+            if live(s.brush) {
+                self.brush = s.brush;
+            }
         }
         self.saved.truncate(level);
     }

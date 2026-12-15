@@ -92,3 +92,41 @@ fn wmf_select_palette_is_invalid_function() {
         },
     );
 }
+
+/// Wine dlls/win32u/dc.c: SaveDC keeps bare handles (578-582) and NtGdiRestoreDC selects them
+/// again through NtGdiSelectBitmap/Brush/Font/Pen (705-708), which fail on a handle deleted
+/// since: the current object stays selected (RestoreDC still TRUE).
+#[test]
+fn restore_dc_keeps_current_when_saved_object_was_deleted() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::restore_dc_keeps_current_when_saved_object_was_deleted"
+        ),
+        || {
+            const OBJ_BRUSH: u32 = 2;
+            const OBJ_BITMAP: u32 = 7;
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x38_0000, 0x4_0000);
+            ctx.memory.null_page = false;
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let b = gdi32::CreateCompatibleBitmap(ctx, hdc, 4, 4);
+            let other = gdi32::CreateCompatibleBitmap(ctx, hdc, 4, 4);
+            let br = gdi32::CreateSolidBrush(ctx, gdi32::COLORREF::from_rgb(1, 2, 3));
+            let br2 = gdi32::CreateSolidBrush(ctx, gdi32::COLORREF::from_rgb(4, 5, 6));
+            assert!(!b.is_null() && !other.is_null() && !br.is_null() && !br2.is_null());
+            gdi32::SelectObject(ctx, hdc, b);
+            gdi32::SelectObject(ctx, hdc, br);
+            assert_eq!(gdi32::SaveDC(ctx, hdc), 1);
+            assert_eq!(gdi32::SelectObject(ctx, hdc, other), b);
+            assert_eq!(gdi32::SelectObject(ctx, hdc, br2), br);
+            assert!(gdi32::DeleteObject(ctx, b));
+            assert!(gdi32::DeleteObject(ctx, br));
+            assert!(gdi32::RestoreDC(ctx, hdc, -1));
+            assert_eq!(gdi32::GetCurrentObject(ctx, hdc, OBJ_BITMAP), other);
+            assert_eq!(gdi32::GetCurrentObject(ctx, hdc, OBJ_BRUSH), br2);
+        },
+    );
+}

@@ -261,8 +261,14 @@ pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
         mf::record_setter(hdc, (0, &[]), (mf::EMR_RESTOREDC, &[rel as u32]));
     }
     let to = usize::try_from(to).unwrap_or(0);
-    if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-        dc.restore_state(to);
+    {
+        let mut guard = gdi32::lock();
+        let state = &mut *guard;
+        let objects = &state.objects;
+        if let Some(dc) = state.dcs.get_mut(hdc) {
+            // A null handle is the DC's default (stock) object; others must still exist.
+            dc.restore_state(to, |h| h.is_null() || objects.get(h).is_some());
+        }
     }
     gdi32::restore_clip(hdc, to);
     true
