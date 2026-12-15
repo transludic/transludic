@@ -2,10 +2,10 @@
 path = "win32/winapi/src/gdi32/bitmap.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["SetDIBitsToDevice", "SetDIBits"]
+functions = ["SetDIBitsToDevice", "SetDIBits", "pal_indices_table"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice, set_di_bits"]
-introduced_by = []
+upstream = ["wine-12.0-rc1 dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice, set_di_bits, bitmapinfo_from_user_bitmapinfo", "wine-12.0-rc1 dlls/gdi32/dc.c SetDIBitsToDevice"]
+introduced_by = ["0babfa37", "7dac831a", "c5e2393c"]
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
