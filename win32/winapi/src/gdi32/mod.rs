@@ -129,6 +129,8 @@ mod font_language_tests;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
+mod tests_current_object;
+#[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
 mod tests_gdifix;
