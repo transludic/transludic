@@ -1370,10 +1370,11 @@ impl IoWaiting {
 
 impl Drop for IoWaiting {
     fn drop(&mut self) {
-        let mut waiting = IO_WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = waiting.iter().position(|&h| h == self.0) {
-            waiting.swap_remove(i);
-        }
+        // (One entry per handle: a second read of it waits in lock_io.)
+        IO_WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&h| h != self.0);
     }
 }
 
@@ -1751,6 +1752,8 @@ pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     ok
 }
 
+// Wine: dlls/kernelbase/file.c FlushFileBuffers (NtFlushBuffersFile; I/O on a synchronous handle
+// is serialized: lock_io)
 #[win32_derive::dllexport]
 pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock_io(hFile.to_raw());

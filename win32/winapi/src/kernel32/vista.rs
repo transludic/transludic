@@ -661,6 +661,8 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
 }
 
 /// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
+// Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
+// I/O on a synchronous handle is serialized: lock_io)
 #[win32_derive::dllexport]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
