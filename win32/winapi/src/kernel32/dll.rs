@@ -485,11 +485,28 @@ pub fn FreeLibrary(ctx: &mut Context, hLibModule: HMODULE) -> bool {
         };
         if let Some(name) = name {
             super::builtin_refs::freed(&name, || {
-                super::builtin_refs::image_imports(&ctx.memory, base, &name)
+                super::builtin_refs::program_imports(&ctx.memory, base, &name)
             });
         }
     }
     true
+}
+
+/// GetModuleHandleEx's reference on module `h` (LdrAddRefDll): a builtin's or a file image's
+/// load count goes up, or with `pin` it stays loaded for good. The program's translated modules
+/// are never unloaded: nothing to count.
+// Wine: dlls/ntdll/loader.c LdrAddRefDll (LDR_ADDREF_DLL_PIN)
+pub(super) fn add_module_ref(h: HMODULE, pin: bool) {
+    if super::image_file::add_ref(h, pin) || !is_builtin_module_handle(h) {
+        return;
+    }
+    if let Some(name) = lock().dlls.module_name(h) {
+        if pin {
+            super::builtin_refs::pin(&name);
+        } else {
+            super::builtin_refs::add_ref(&name);
+        }
+    }
 }
 
 /// LoadLibrary found builtin `addr` (0: none): count the reference (builtin_refs).
