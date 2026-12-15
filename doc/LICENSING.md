@@ -150,6 +150,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/strftime.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/time.c |
 | win32/winapi/src/opengl32/pixelformat.rs (when present) | `choose` (port; comes with glcov2-fixes) | dlls/opengl32/wgl.c |
 | win32/winapi/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
+| win32/winapi/src/user32/dce.rs (when present) | (port; comes with u32wl2-fixes) | dlls/win32u/dce.c |
 | win32/winapi/src/kernel32/memstatus_wine.rs (when present) | (port; comes with k32cov2-fixes) | dlls/kernel32/heap.c GlobalMemoryStatus |
 | win32/winapi/src/kernel32/console_wine.rs (when present) | (port; comes with jksw3-fixes) | programs/conhost/conhost.c, dlls/kernelbase/console.c |
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |

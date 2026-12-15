@@ -14,6 +14,12 @@ mod cursor_clip;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
+pub(crate) mod dce;
+#[cfg(test)]
+mod tests_dce;
+#[cfg(test)]
+mod tests_dce_review;
+pub use dce::*;
 mod dde;
 mod dialog;
 mod dialog_canvas;
