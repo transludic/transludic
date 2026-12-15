@@ -2130,7 +2130,7 @@ pub(crate) fn sphere_visibility(m: &[f32; 16], c: [f32; 3], r: f32) -> u32 {
         let d = p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3];
         let k = if j < 4 { 1.0 } else { 2.0 };
         let reach = r * k * (scale * scale).max(scale).max(len3(*p));
-        let shift = 2 + 2 * j as u32;
+        let shift = (j as u32).wrapping_mul(2).wrapping_add(2);
         if d.abs() <= reach {
             out |= 1 << shift;
         } else if d < 0.0 {
@@ -2810,6 +2810,8 @@ pub mod IDirect3DDevice3 {
         )
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device3_ComputeSphereVisibility (the same six planes;
+    /// its radius test answers rows 2 and 5 of ddraw4.c 16287 otherwise, todo_wine).
     /// Each sphere's D3DVIS_* flags against the view volume of world x view x projection
     /// (sphere_visibility). A sphere array past guest memory is DDERR_INVALIDPARAMS.
     #[win32_derive::dllexport]

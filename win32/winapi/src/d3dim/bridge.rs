@@ -328,7 +328,9 @@ fn z_mask_from_depth(pf: &crate::ddraw::types::DDPIXELFORMAT) -> u32 {
         (false, 17..=24) => 24,
         (false, _) => 32,
     };
-    u32::MAX.checked_shr(32 - bits).unwrap_or(0)
+    u32::MAX
+        .checked_shr(32u32.saturating_sub(bits))
+        .unwrap_or(0)
 }
 
 /// Write 24-bit depth values (`width` a row, as read_depth reads them) into a Z-buffer's guest

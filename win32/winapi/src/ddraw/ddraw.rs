@@ -828,8 +828,8 @@ pub fn create_surface_chain(
     if let Some(block) = dxt {
         // Wine: dlls/ddraw/surface.c ddraw_texture_init: a compressed format's description
         // has DDSD_LINEARSIZE, the blocks' bytes (ddraw4.c test_block_formats_creation 6669-6675).
-        desc.lPitch_dwLinearSize = (desc.dwWidth / 4)
-            .saturating_mul(desc.dwHeight / 4)
+        desc.lPitch_dwLinearSize = (desc.dwWidth >> 2)
+            .saturating_mul(desc.dwHeight >> 2)
             .saturating_mul(block);
     } else if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
