@@ -149,11 +149,6 @@ pub fn SetWindowRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn ToUnicode(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) -> u32 {
-    crate::unimplemented_call!("user32!ToUnicode", 0x0u32, a0, a1, a2, a3, a4, a5)
-}
-
-#[win32_derive::dllexport]
 pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
     // (Issue 1031: unlogged.)
     crate::faked::faked!(
