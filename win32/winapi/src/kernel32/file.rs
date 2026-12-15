@@ -1428,17 +1428,18 @@ pub fn ReadFile(
     // thread starved while its program thread held the turn through ~20 network reads (issue
     // 1880). Guest memory is written only with the turn held again.
     let mut local = crate::gil::threaded();
-    while total < buf.len() {
+    while let Some(rest) = buf.get_mut(total..).filter(|r| !r.is_empty()) {
+        let want = rest.len();
         let read = if local {
-            host::fs::local_only(|| file.read(&mut buf[total..]))
+            host::fs::local_only(|| file.read(rest))
         } else {
-            file.read(&mut buf[total..])
+            file.read(rest)
         };
         match read {
             Ok(0) => break,
             Ok(n) => total += n,
             Err(err) if host::fs::would_wait(&err) => {
-                let fetch = file.fetch_for(buf.len() - total);
+                let fetch = file.fetch_for(want);
                 let at = file.stream_position().ok();
                 drop(kernel32);
                 crate::gil::blocking(|| host::fs::fetch(&fetch));
