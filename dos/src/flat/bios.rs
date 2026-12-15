@@ -267,6 +267,7 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         // Set mode bx (bit 14: linear framebuffer, bit 15: don't clear).
         0x02 => {
             let bx = ctx.cpu.regs.get_bx();
+            super::idle::mode_set();
             if bx & 0x1ff < 0x100 {
                 state()
                     .vga
