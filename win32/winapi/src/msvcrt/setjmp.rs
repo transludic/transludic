@@ -126,10 +126,7 @@ pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
             "msvcrt",
             "longjmp from block-mode code (tc without --functions): the jump can't be made; stopped"
         );
-        panic!(
-            "longjmp from block-mode code (tc without --functions) can't jump to its _setjmp; \
-             translate with --functions"
-        );
+        panic!("longjmp from block-mode code: translate with tc --functions");
     }
     let target = if ctx.cpu.long_mode() {
         longjmp64(ctx, buf)

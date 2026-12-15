@@ -2423,6 +2423,7 @@ msvcrt/setjmp.rs::longjmp::arith::buf+x86::EIP 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::ESI 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::ESP 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::REGISTRATION 1
+msvcrt/setjmp.rs::longjmp::explicit::panic!("longjmpfromblock-modecode:translatewithtc--functions") 1  # longjmp never returns: block-mode code (no redirect after builtin calls) can't make the jump; returning val would run past a noreturn call (k32wl4 review round 2)
 msvcrt/setjmp.rs::save64::explicit::unreachable!() 1
 msvcrt/setjmp.rs::save::arith::buf+x86::EBX 1
 msvcrt/setjmp.rs::save::arith::buf+x86::EDI 1
