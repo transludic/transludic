@@ -331,26 +331,12 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 
 // --- memory and strings ---------------------------------------------------------------------
 
-/// Local memory is global memory (fixed: handle = pointer).
+/// LocalAlloc: a fixed block's pointer (a 0-byte one allowed) or a moveable block's handle
+/// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
+// Wine: dlls/kernelbase/memory.c LocalAlloc
 #[win32_derive::dllexport]
 pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
-    // Wine: dlls/kernelbase/memory.c LocalAlloc -> RtlAllocateHeap: a heap that can't hold the
-    // size is NULL with ERROR_NOT_ENOUGH_MEMORY (issue 1086: the heap's alloc panicked).
-    let Some(ptr) = lock().process_heap.try_alloc(&mut ctx.memory, uBytes) else {
-        set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
-        return 0;
-    };
-    if uFlags & 0x40 != 0 {
-        // LMEM_ZEROINIT
-        crate::guest::fill(&mut ctx.memory, ptr, uBytes as usize, 0);
-    }
-    if uFlags & 0x2 != 0 {
-        // LMEM_MOVEABLE: GlobalReAlloc's in-place rule (heap.rs MOVEABLE).
-        super::heap::moveable_alloc(ptr);
-    } else {
-        super::heap::moveable_free(ptr); // (an address a freed moveable block had)
-    }
-    ptr
+    super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
 
 #[win32_derive::dllexport]
@@ -500,8 +486,11 @@ fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
 
 /// GetModuleHandleExW. GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address
 /// in it; an address in no module is ERROR_MOD_NOT_FOUND with *phModule NULL; a NULL phModule
-/// is ERROR_INVALID_PARAMETER (issue 1087; kernel32 tests module.c 1210-1265).
-// Wine: dlls/kernelbase/loader.c GetModuleHandleExW
+/// is ERROR_INVALID_PARAMETER (issue 1087; kernel32 tests module.c 1210-1265). Unless
+/// GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT is given the module gets a reference
+/// (FreeLibrary's to undo), and GET_MODULE_HANDLE_EX_FLAG_PIN keeps it loaded for good; unknown
+/// flags, or PIN with UNCHANGED_REFCOUNT, are ERROR_INVALID_PARAMETER with *phModule NULL.
+// Wine: dlls/kernelbase/loader.c GetModuleHandleExW (392-433)
 #[win32_derive::dllexport]
 pub fn GetModuleHandleExW(
     ctx: &mut Context,
@@ -509,11 +498,24 @@ pub fn GetModuleHandleExW(
     lpModuleName: Ptr<u16>,
     phModule: u32,
 ) -> bool {
+    const PIN: u32 = 1; // GET_MODULE_HANDLE_EX_FLAG_PIN
+    const UNCHANGED_REFCOUNT: u32 = 2; // GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+    const FROM_ADDRESS: u32 = 4; // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
     if phModule == 0 {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let h = if dwFlags & 4 != 0 {
+    // Unknown flags, or PIN with UNCHANGED_REFCOUNT: *phModule NULL, ERROR_INVALID_PARAMETER.
+    if dwFlags & !(PIN | UNCHANGED_REFCOUNT | FROM_ADDRESS) != 0
+        || dwFlags & (PIN | UNCHANGED_REFCOUNT) == PIN | UNCHANGED_REFCOUNT
+    {
+        if !crate::guest::write_bytes(&mut ctx.memory, phModule, &0u32.to_le_bytes()) {
+            crate::guest::bad_pointer("GetModuleHandleExW", phModule);
+        }
+        set_last_error(87);
+        return false;
+    }
+    let h = if dwFlags & FROM_ADDRESS != 0 {
         let found = module_holding(&ctx.memory, lpModuleName.addr);
         if found.is_none() {
             // A builtin DLL has no image here: only its exports' addresses name it.
@@ -533,6 +535,9 @@ pub fn GetModuleHandleExW(
     }
     if h == 0 {
         set_last_error(126); // ERROR_MOD_NOT_FOUND
+    } else if dwFlags & UNCHANGED_REFCOUNT == 0 {
+        // A reference the caller frees with FreeLibrary (LdrGetDllHandleEx / LdrAddRefDll).
+        kernel32::dll::add_module_ref(h, dwFlags & PIN != 0);
     }
     h != 0
 }

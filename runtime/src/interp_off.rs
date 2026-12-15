@@ -64,6 +64,10 @@ pub trait RealHost {
     }
     /// interp/real.rs's RealHost::poll, never called here.
     fn poll(&mut self, _ctx: &mut Context, _ip: u16) {}
+    /// interp/real.rs's RealHost::halt, never called here.
+    fn halt(&mut self, _ctx: &mut Context, _ip: u16) -> bool {
+        false
+    }
 }
 
 pub fn run_real(
