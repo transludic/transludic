@@ -1097,6 +1097,7 @@ fn peek_message_w(
         // Another thread's own message loop (e.g. StarCraft's network provider, standard.snp,
         // pumps one): it sees only what was posted to it. The windows, input and timers are
         // the main thread's, and the host's event queue may only be read there (SDL).
+        state().input.borrow_mut().thread_has_queue(ctx.thread_id);
         let msg = peek_thread_message(ctx.thread_id, wMsgFilterMin, wMsgFilterMax, remove);
         if msg.is_none() {
             crate::gil::yield_now();
@@ -1497,6 +1498,7 @@ pub fn GetMessageW(
         return -1;
     }
     if ctx.thread_id != MAIN_THREAD_ID {
+        state().input.borrow_mut().thread_has_queue(ctx.thread_id);
         let msg = read_thread_message(ctx.thread_id);
         note_consumed(&msg);
         let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
@@ -1595,8 +1597,20 @@ pub(crate) fn drop_window_messages(hwnd: u32) {
     thread_messages().retain(|(_, m)| m.hwnd.to_raw() != hwnd);
 }
 
-/// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go.
+/// Queue the input the program synthesized (SendInput, keybd_event) now, from any thread (the
+/// host's own events are read on the main thread only). Skipped while the queue is in use.
+pub(super) fn take_injected_input() {
+    if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
+        queue.take_injected();
+    }
+}
+
+/// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go, and
+/// its key state.
 pub fn thread_exited(thread_id: u32) {
+    if let Ok(mut input) = state().input.try_borrow_mut() {
+        input.thread_exited(thread_id);
+    }
     let mut queue = thread_messages();
     queue.retain(|(id, _)| *id != thread_id);
     THREAD_QUIT

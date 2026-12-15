@@ -54,16 +54,63 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
     }
 }
 
+/// The display counter of the calling thread's input (the host's cursor isn't touched).
+/// Programs that draw their own cursor hide the main thread's; see Mouse::drives_own.
+/// Wine: dlls/win32u/cursoricon.c NtUserShowCursor (set_cursor with SET_CURSOR_COUNT: the
+/// thread's queue's count and its input's move by one; the input's new count); per thread
+/// input in thread_input.rs.
 #[win32_derive::dllexport]
-pub fn ShowCursor(_ctx: &mut Context, bShow: bool) -> i32 {
-    // The display counter (the host's cursor isn't touched). Programs that draw their own
-    // cursor hide this one; see Mouse::drives_own.
-    let mouse = &mut state().input.borrow_mut().mouse;
-    mouse.show_count += if bShow { 1 } else { -1 };
-    if mouse.show_count >= 0 {
-        mouse.warped = false;
+pub fn ShowCursor(ctx: &mut Context, bShow: bool) -> i32 {
+    let is_main = ctx.thread_id == super::message::MAIN_THREAD_ID;
+    let mut input = state().input.borrow_mut();
+    let count = input.show_cursor(ctx.thread_id, is_main, if bShow { 1 } else { -1 });
+    if input.mouse.show_count >= 0 {
+        input.mouse.warped = false;
     }
-    mouse.show_count
+    count
+}
+
+/// Joins (or parts) two threads' inputs: their key state and cursor show count become one.
+/// Wine: dlls/win32u/input.c NtUserAttachThreadInput, server/queue.c
+/// DECL_HANDLER(attach_thread_input): a thread id that isn't a live thread, or one with no
+/// queue (the caller's is made), is FALSE with ERROR_INVALID_PARAMETER (STATUS_INVALID_CID,
+/// STATUS_INVALID_PARAMETER), a thread with itself ERROR_ACCESS_DENIED, parting threads that
+/// weren't joined ERROR_INVALID_PARAMETER. The windows' focus and activation aren't shared
+/// between joined threads here (faked).
+#[win32_derive::dllexport]
+pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAttach: bool) -> bool {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    let main = super::message::MAIN_THREAD_ID;
+    let alive = |t: u32| t == main || crate::kernel32::thread_alive(t);
+    if !alive(idAttach) || !alive(idAttachTo) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let result = state().input.borrow_mut().attach_thread_input(
+        (idAttach, idAttachTo),
+        fAttach,
+        ctx.thread_id,
+        main,
+    );
+    match result {
+        Ok(()) => {
+            if fAttach {
+                crate::faked::faked!(
+                    "user32",
+                    "AttachThreadInput: key state and cursor count joined; focus and active window not shared"
+                );
+            }
+            true
+        }
+        Err(e) => {
+            crate::kernel32::set_last_error(match e {
+                super::thread_input::AttachError::AccessDenied => ERROR_ACCESS_DENIED,
+                super::thread_input::AttachError::InvalidParameter => ERROR_INVALID_PARAMETER,
+            });
+            false
+        }
+    }
 }
 
 /// Wine: dlls/user32/cursoricon.c CreateCursor (a cursor from the planes). Cursors aren't drawn

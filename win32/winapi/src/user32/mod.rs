@@ -166,6 +166,8 @@ mod tests_strict_gate;
 #[cfg(test)]
 mod tests_sys_color_brush;
 #[cfg(test)]
+mod tests_thread_input;
+#[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
 mod tests_to_ascii;
@@ -194,6 +196,7 @@ mod tests_wsprintf_bounds;
 #[cfg(test)]
 mod tests_zorder;
 mod text;
+mod thread_input;
 #[cfg(test)]
 mod tlj_basics_tests;
 #[cfg(test)]
