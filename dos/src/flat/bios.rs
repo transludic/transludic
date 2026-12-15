@@ -760,6 +760,13 @@ impl Mouse {
         if (self.x, self.y) != (ox, oy) || dx != 0 || dy != 0 {
             self.events |= 1;
         }
+        if mouse_trace() {
+            log::info!(
+                "mouse: motion t={now} dt={dt} d=({dx},{dy}) speed={speed} x{double} -> ({},{})",
+                self.x,
+                self.y
+            );
+        }
     }
 
     pub fn motion(&mut self, dx: i32, dy: i32) {
@@ -983,6 +990,13 @@ impl Mouse {
     }
 }
 
+/// THESEUS_DOS_MOUSE_TRACE=1: log each motion the driver takes (its speed and whether it was
+/// doubled), each 0003h read and each handler call (issue 1868).
+pub fn mouse_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DOS_MOUSE_TRACE").is_some_and(|v| v != "0"))
+}
+
 /// Call the program's mouse event handler (000Ch) if events it asked for happened: a far
 /// call (it returns with retf) with AX = the events, BX the buttons, CX/DX the position, SI/DI
 /// the motion counters (RBIL INT 33/AX=000Ch). Not again while one runs.
@@ -990,6 +1004,12 @@ pub fn mouse_events(ctx: &mut Context) {
     static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
         // One runs: the events wait for the next call after it.
+        return;
+    }
+    // A flat program's real-mode code runs in the interpreter (DPMI 0300h-0302h, a reflected
+    // IRQ): its handler is protected-mode code, which can't be called from there as a real-mode
+    // far call (issue 1725). The events wait until the real-mode code is done.
+    if super::dpmi::in_real_code() {
         return;
     }
     let call = {
@@ -1016,6 +1036,12 @@ pub fn mouse_events(ctx: &mut Context) {
     let Some((events, buttons, x, y, mickeys, seg, ofs)) = call else {
         return;
     };
+    if mouse_trace() {
+        log::info!(
+            "mouse: handler t={} events={events:x} buttons={buttons} at ({x},{y}) mickeys {mickeys:?}",
+            host::host().time()
+        );
+    }
     if RUNNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1069,6 +1095,15 @@ pub fn int33(ctx: &mut Context) {
         // Hide it.
         0x0002 => m.cursor_flag -= 1,
         0x0003 => {
+            if mouse_trace() {
+                log::info!(
+                    "mouse: 0003h t={} -> ({},{}) buttons {}",
+                    host::host().time(),
+                    m.x,
+                    m.y,
+                    m.buttons
+                );
+            }
             ctx.cpu.regs.set_bx(m.buttons);
             ctx.cpu.regs.set_cx(m.x as u16);
             ctx.cpu.regs.set_dx(m.y as u16);
@@ -1078,6 +1113,9 @@ pub fn int33(ctx: &mut Context) {
         0x0004 => {
             m.x = ctx.cpu.regs.get_cx() as i16 as i32;
             m.y = ctx.cpu.regs.get_dx() as i16 as i32;
+            if mouse_trace() {
+                log::info!("mouse: 0004h to ({},{})", m.x, m.y);
+            }
         }
         0x0005 | 0x0006 => {
             let b = (ctx.cpu.regs.get_bx() as usize).min(2);
@@ -1138,11 +1176,21 @@ pub fn int33(ctx: &mut Context) {
                 (ctx.cpu.regs.get_cx() as i32).max(1),
                 (ctx.cpu.regs.get_dx() as i32).max(1),
             );
+            let ratio = m.ratio;
+            drop(st);
+            super::info_once(format!(
+                "int 33h 000fh: mickey ratio {ratio:?} per 8 pixels"
+            ));
         }
         // Double-speed threshold (0013h): DX mickeys a second, 0 the default (64).
         0x0013 => {
             let t = ctx.cpu.regs.get_dx() as u32;
             m.threshold = if t == 0 { 64 } else { t };
+            let t = m.threshold;
+            drop(st);
+            super::info_once(format!(
+                "int 33h 0013h: double-speed threshold {t} mickeys/s"
+            ));
         }
         // Set sensitivity (001Ah): BX horizontal, CX vertical (1-100), DX the double-speed
         // threshold's.
