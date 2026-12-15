@@ -1,5 +1,5 @@
 //! SetDIBitsToDevice: Wine's dlls/gdi32/tests/bitmap.c test_SetDIBitsToDevice (lines 5068-5487:
-//! scan line ranges of bottom-up and top-down images, the mapped destination point, a partial
+//! scan line ranges of bottom-up and top-down images, the mapped destination point (LAYOUT_RTL's too), a partial
 //! colour table, DIB_PAL_COLORS), test_dib_formats' refusals (lines 1010, 1134, 1182, 1236) and
 //! test_mono_dibsection's 1-bit DIB sections (lines 1340-1483).
 // provenance: wine-data dlls/gdi32/tests/bitmap.c (ported checks: attribution only)
@@ -156,6 +156,14 @@ fn set_dibits_to_device_scan_lines() {
                 [48, 49, 56, 57].contains(&i).then(|| i - 37)
             });
             gdi32::SetMapMode(ctx, hdc, 1); // MM_TEXT
+
+            // LAYOUT_RTL: the mirrored point is the right edge (bitmap.c 5201-5210).
+            gdi32::SetLayout(ctx, hdc, 1);
+            assert_eq!(sdtd(ctx, hdc, (1, 2, 3, 2), (1, 2), (1, 5), rgb), 3);
+            check(ctx, bits, "rtl", |i| {
+                [36, 37, 38, 44, 45, 46].contains(&i).then(|| i - 27)
+            });
+            gdi32::SetLayout(ctx, hdc, 0);
 
             // t-d -> b-u
             set_height(ctx, -8);

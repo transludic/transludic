@@ -454,6 +454,9 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Bitmap(bitmap) => {
             let prev = dc.bitmap.0;
             dc.bitmap = (h, bitmap.clone());
+            // Wine: NtGdiSelectBitmap sets vis_rect to the bitmap and DC_InitDC updates the
+            // transforms (an RTL layout mirrors in the new width).
+            dc.mapping.vis_width = i32::try_from(bitmap.width).unwrap_or(i32::MAX);
             prev
         }
         Object::Pen(pen) => {

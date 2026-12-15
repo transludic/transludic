@@ -110,6 +110,8 @@ mod tests_bounds;
 #[cfg(test)]
 mod tests_decode_rle;
 #[cfg(test)]
+mod tests_layout;
+#[cfg(test)]
 mod tests_set_dibits;
 #[cfg(test)]
 mod tests_set_dibits_to_device;

@@ -125,7 +125,7 @@ pub(crate) fn select_region(hdc: HDC, r: &Region) -> HGDIOBJ {
 /// RGN_COPY copies the region, other modes combine it with the clip region (the DC's surface
 /// when there is none); the result's type, or ERROR for a handle that isn't a region or an
 /// unknown mode, which leave the clip region as it was (the default one if there was none).
-/// (No LAYOUT_RTL mirroring: SetLayout.)
+/// Under LAYOUT_RTL the region is mirrored in the visible width first.
 #[win32_derive::dllexport]
 pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
@@ -145,9 +145,12 @@ pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) 
         set_clip(hdc, Some(d.clone()));
         d
     });
-    let Some(rgn) = region_of(hrgn) else {
+    let Some(mut rgn) = region_of(hrgn) else {
         return gdi32::RGN_ERROR;
     };
+    if let Some(w) = rtl_width(hdc) {
+        rgn = rgn.mirror(w);
+    }
     let clip = if mode == RGN_COPY {
         rgn
     } else {
@@ -167,8 +170,16 @@ pub fn SelectClipRgn(ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ) -> i32 {
     ExtSelectClipRgn(ctx, hdc, hrgn, RGN_COPY)
 }
 
+/// The visible width a LAYOUT_RTL DC mirrors in; None for a left-to-right or unknown DC.
+pub(crate) fn rtl_width(hdc: HDC) -> Option<i32> {
+    let state = gdi32::lock();
+    let m = &state.dcs.get(hdc)?.mapping;
+    (m.layout & gdi32::LAYOUT_RTL != 0).then_some(m.vis_width)
+}
+
 /// Wine: dlls/win32u/clipping.c get_clip_rect: the logical rectangle in device units, as a
-/// region (NtGdiCreateRectRgn puts it in order). None for an unknown DC.
+/// region (NtGdiCreateRectRgn puts it in order); under LAYOUT_RTL the mirrored edges move one
+/// right (left = right + 1, right = left + 1). None for an unknown DC.
 fn clip_rect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> Option<Region> {
     let state = gdi32::lock();
     let m = &state.dcs.get(hdc)?.mapping;
@@ -177,10 +188,15 @@ fn clip_rect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> Option<R
         x: right,
         y: bottom,
     });
+    let (l, r) = if m.layout & gdi32::LAYOUT_RTL != 0 {
+        (b.x.wrapping_add(1), a.x.wrapping_add(1))
+    } else {
+        (a.x, b.x)
+    };
     Some(Region::from_rect_ordered(RECT {
-        left: a.x,
+        left: l,
         top: a.y,
-        right: b.x,
+        right: r,
         bottom: b.y,
     }))
 }
@@ -237,21 +253,26 @@ pub fn ExcludeClipRect(
 
 /// Wine: dlls/win32u/clipping.c NtGdiOffsetClipRgn: ERROR for an unknown DC, NULLREGION when
 /// there is no clip region; else it moves by (x, y) logical units scaled to device ones
-/// (viewport / window extents); its type.
+/// (viewport / window extents), x negated under LAYOUT_RTL; its type.
 #[win32_derive::dllexport]
 pub fn OffsetClipRgn(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> i32 {
-    let (vx, vy, wx, wy) = {
+    let (vx, vy, wx, wy, rtl) = {
         let state = gdi32::lock();
         let Some(dc) = state.dcs.get(hdc) else {
             return gdi32::RGN_ERROR;
         };
         let m = &dc.mapping;
-        (m.vport_ext.0, m.vport_ext.1, m.wnd_ext.0, m.wnd_ext.1)
+        let rtl = m.layout & gdi32::LAYOUT_RTL != 0;
+        (m.vport_ext.0, m.vport_ext.1, m.wnd_ext.0, m.wnd_ext.1, rtl)
     };
     let Some(clip) = dc_clip(hdc) else {
         return gdi32::NULLREGION;
     };
-    let clip = clip.offset(gdi32::muldiv(x, vx, wx), gdi32::muldiv(y, vy, wy));
+    let mut dx = gdi32::muldiv(x, vx, wx);
+    if rtl {
+        dx = dx.wrapping_neg();
+    }
+    let clip = clip.offset(dx, gdi32::muldiv(y, vy, wy));
     let kind = gdi32::region_type(&clip);
     set_clip(hdc, Some(clip));
     kind
@@ -259,15 +280,19 @@ pub fn OffsetClipRgn(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> i32 {
 
 /// Wine: dlls/gdi32/dc.c GetClipRgn -> dlls/win32u/clipping.c NtGdiGetRandomRgn(1): -1 for an
 /// unknown DC or a handle that isn't a region, 0 when the DC has no clip region, else 1 with
-/// the clip region copied into `hrgn` (device units).
+/// the clip region copied into `hrgn` (device units; mirrored back under LAYOUT_RTL: gdi32
+/// passes NTGDI_RGN_MIRROR_RTL).
 #[win32_derive::dllexport]
 pub fn GetClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
         return -1;
     }
-    let Some(clip) = dc_clip(hdc) else {
+    let Some(mut clip) = dc_clip(hdc) else {
         return 0;
     };
+    if let Some(w) = rtl_width(hdc) {
+        clip = clip.mirror(w);
+    }
     match gdi32::lock().objects.get_mut(hrgn) {
         Some(Object::Region(r)) => {
             *r = clip;

@@ -409,10 +409,15 @@ pub fn SetDIBitsToDevice(
     };
     let bmp_dst = dc.bitmap.1.clone();
     let mode = dc.stretch_mode;
-    let dst_pt = dc.mapping.lp_to_dp(crate::POINT {
+    let mut dst_pt = dc.mapping.lp_to_dp(crate::POINT {
         x: xDest as i32,
         y: yDest as i32,
     });
+    // Wine: nulldrv_SetDIBitsToDevice: under LAYOUT_RTL the mirrored point is the right edge
+    // (dst.x -= cx - 1); the image itself isn't flipped.
+    if dc.mapping.layout & super::LAYOUT_RTL != 0 {
+        dst_pt.x = dst_pt.x.wrapping_sub((w as i32).wrapping_sub(1));
+    }
     drop(state);
     if lpvBits.addr == 0 {
         return 0;

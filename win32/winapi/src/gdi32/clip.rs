@@ -89,6 +89,11 @@ pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
     }
     let mapping = gdi32::lock().dcs.get(hdc).map(|dc| dc.mapping.clone());
     if let Some(m) = mapping {
+        // Wine: NtGdiGetAppClipBox: under LAYOUT_RTL the edges swap, one left (left = right - 1,
+        // right = left - 1), so the mirrored mapping puts them back in order.
+        if m.layout & gdi32::LAYOUT_RTL != 0 {
+            (r.left, r.right) = (r.right.wrapping_sub(1), r.left.wrapping_sub(1));
+        }
         let a = m.dp_to_lp(POINT {
             x: r.left,
             y: r.top,

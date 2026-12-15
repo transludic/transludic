@@ -164,9 +164,12 @@ fn save_and_reset(
     };
     let world = init_transform(&mapping, header, rect);
     if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+        // (Wine's playback leaves the DC's layout alone.)
         dc.mapping = gdi32::Mapping {
             graphics_mode: gdi32::GM_ADVANCED,
             world,
+            layout: dc.mapping.layout,
+            vis_width: dc.mapping.vis_width,
             ..gdi32::Mapping::default()
         };
     }

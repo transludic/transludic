@@ -23,10 +23,15 @@ pub fn Rectangle(
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
         };
-        // Wine: dibdrv/graphics.c get_device_rect (lp_to_dp, then put in order).
-        let a = dc.mapping.lp_to_dp(crate::POINT { x: left, y: top });
+        // Wine: dibdrv/graphics.c get_device_rect (lp_to_dp, then put in order; with
+        // rtl_correction, as Rectangle passes, LAYOUT_RTL first moves both x edges one left).
+        let shift = i32::from(dc.mapping.layout & gdi32::LAYOUT_RTL != 0);
+        let a = dc.mapping.lp_to_dp(crate::POINT {
+            x: left.wrapping_sub(shift),
+            y: top,
+        });
         let b = dc.mapping.lp_to_dp(crate::POINT {
-            x: right,
+            x: right.wrapping_sub(shift),
             y: bottom,
         });
         crate::RECT {
