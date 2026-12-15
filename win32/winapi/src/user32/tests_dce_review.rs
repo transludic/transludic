@@ -234,7 +234,10 @@ fn parent_dc_clip_and_region_carry_over() {
 
             let cache = class(ctx, b"cache_rgn\0", 0, 0x80);
             let w1 = create(ctx, cache);
-            let rgn = gdi32::CreateRectRgn(ctx, 0, 0, 5, 5);
+            // (The region is in screen coordinates: Wine's test maps the client rectangle
+            // with MapWindowPoints(hwnd, 0).)
+            let (ox, oy) = super::wnd::client_offset(w1.to_raw()).unwrap();
+            let rgn = gdi32::CreateRectRgn(ctx, ox, oy, ox + 5, oy + 5);
             let hdc = GetDCEx(ctx, w1, rgn.to_raw(), DCX_CACHE | DCX_INTERSECTRGN);
             assert_eq!(clip_box(ctx, hdc), [0, 0, 5, 5]);
             DestroyWindow(ctx, w1);
@@ -242,6 +245,56 @@ fn parent_dc_clip_and_region_carry_over() {
             let hdc = GetDC(ctx, w2);
             let c2 = super::client_rect_of(w2);
             assert_eq!(clip_box(ctx, hdc), [c2.left, c2.top, c2.right, c2.bottom]);
+        },
+    );
+}
+
+/// ScrollWindowEx moves the client area's pixels by (dx, dy) (MSDN ScrollWindowEx: "scrolls the
+/// contents of the specified window's client area"; Wine dlls/win32u/dce.c NtUserScrollWindowEx
+/// through NtUserScrollDC's BitBlt), and what the scroll uncovers keeps its old pixels when
+/// neither SW_INVALIDATE nor SW_ERASE is given. The host window has pixels (a popup made visible).
+#[test]
+fn scroll_window_ex_moves_pixels() {
+    in_own_process(
+        concat!(module_path!(), "::scroll_window_ex_moves_pixels"),
+        || {
+            const WS_POPUP_VISIBLE: u32 = 0x9000_0000;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let cls = class(ctx, b"scroll_px\0", 0, 0);
+            let hwnd = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(cls),
+                Ptr::new(0),
+                WS_POPUP_VISIBLE,
+                0,
+                0,
+                CW::from_abi(16),
+                CW::from_abi(16),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            assert!(!hwnd.is_null() && state().window.borrow().is_some());
+            let red = gdi32::COLORREF::from_rgb(0xff, 0, 0);
+            let blue = gdi32::COLORREF::from_rgb(0, 0, 0xff);
+            let hdc = GetDC(ctx, hwnd);
+            gdi32::SetPixel(ctx, hdc, 2, 2, red);
+            gdi32::SetPixel(ctx, hdc, 7, 9, blue);
+            let uncovered = gdi32::GetPixel(ctx, hdc, 1, 0);
+            ReleaseDC(ctx, hwnd, hdc);
+
+            ScrollWindowEx(ctx, hwnd, 3, 1, Ptr::new(0), Ptr::new(0), 0, Ptr::new(0), 0);
+
+            let hdc = GetDC(ctx, hwnd);
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 5, 3), red.as_win32());
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 10, 10), blue.as_win32());
+            // Uncovered (left column and top row): not repainted, the old pixels stay.
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 2, 2), red.as_win32());
+            assert_eq!(gdi32::GetPixel(ctx, hdc, 1, 0), uncovered);
+            ReleaseDC(ctx, hwnd, hdc);
         },
     );
 }
