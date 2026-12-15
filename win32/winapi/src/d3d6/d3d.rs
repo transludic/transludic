@@ -492,7 +492,11 @@ pub mod IDirect3D3 {
         // name, HAL desc, HEL desc, context).
         let guid = heap_alloc(ctx, 16);
         ctx.memory[guid..][..16].copy_from_slice(&IID_HAL_DEVICE);
-        let desc = guest_str(ctx, "Theseus Direct3D HAL");
+        // Windows' description (d3dim.dll; d3dim::caps::device_description).
+        let desc = guest_str(
+            ctx,
+            "Microsoft Direct3D Hardware acceleration through Direct3D HAL",
+        );
         let name = guest_str(ctx, "Direct3D HAL");
         let hal = heap_alloc(ctx, 252);
         let hel = heap_alloc(ctx, 252);
