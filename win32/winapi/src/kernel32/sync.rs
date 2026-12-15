@@ -230,7 +230,11 @@ fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
 
 fn srw_try(ctx: &mut Context, srw: u32, exclusive: bool) -> bool {
     let v = ctx.memory.read::<u32>(srw);
-    let ok = if exclusive { v == 0 } else { v & 1 == 0 };
+    let ok = if exclusive {
+        v == 0
+    } else {
+        v & 1 == 0 && !srw_exclusive_waiting(srw)
+    };
     if ok {
         ctx.memory
             .write::<u32>(srw, if exclusive { 1 } else { v + 2 });
@@ -258,7 +262,52 @@ fn srw_acquire(ctx: &mut Context, srw: u32, exclusive: bool) {
         crate::gil::yield_now();
     }
     if !srw_try(ctx, srw, exclusive) {
+        let _queued = exclusive.then(|| SrwExclusiveWaiter::new(srw));
         wait_for_lock(ctx, |ctx| srw_try(ctx, srw, exclusive));
+    }
+}
+
+/// Exclusive waiters per SRW lock (its address). A thread waiting for exclusive access is
+/// preferred: while one waits, shared acquires (and TryAcquireSRWLockShared) wait too, as Wine's
+/// srw_lock.exclusive_waiters makes them (dlls/ntdll/sync.c RtlAcquireSRWLockShared,
+/// RtlTryAcquireSRWLockShared; kernel32 tests sync.c 2610/2630 "thread waiting for exclusive
+/// access to the SHMLock was not preferred", which pass on Windows).
+// provenance: wine-informed dlls/ntdll/sync.c RtlAcquireSRWLockShared (exclusive waiters block shared owners)
+static SRW_EXCLUSIVE_WAITERS: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn srw_exclusive_waiters() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, u32>> {
+    SRW_EXCLUSIVE_WAITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn srw_exclusive_waiting(srw: u32) -> bool {
+    srw_exclusive_waiters().contains_key(&srw)
+}
+
+/// A thread queued for exclusive access, until it has the lock (or is terminated waiting).
+struct SrwExclusiveWaiter(u32);
+
+impl SrwExclusiveWaiter {
+    fn new(srw: u32) -> Self {
+        *srw_exclusive_waiters().entry(srw).or_insert(0) += 1;
+        SrwExclusiveWaiter(srw)
+    }
+}
+
+impl Drop for SrwExclusiveWaiter {
+    fn drop(&mut self) {
+        let mut w = srw_exclusive_waiters();
+        if let Some(n) = w.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                w.remove(&self.0);
+            }
+        }
+        drop(w);
+        // Shared waiters held back by it look again.
+        lock_freed();
     }
 }
 
@@ -464,4 +513,144 @@ mod interlocked_tests {
             assert_eq!(InterlockedDecrement(&mut ctx, a), u32::MAX);
         }
     }
+}
+
+// ---- synchronization barriers (Windows 8): SYNCHRONIZATION_BARRIER in the program's memory, laid
+// out as Wine's barrier_impl (dlls/ntdll/sync.c): spin count, thread count, threads reached,
+// structure lock count (threads in the barrier that DeleteSynchronizationBarrier waits for),
+// threads still in the wait, wait complete. Waiting hands the turn over (gil::wait_until), so
+// the spin count and the SPIN_ONLY/BLOCK_ONLY hints change nothing here (Wine: FIXME, the same).
+
+const BARRIER_TOTAL: u32 = 4;
+const BARRIER_REACHED: u32 = 8;
+const BARRIER_LOCKS: u32 = 12;
+const BARRIER_WAITING: u32 = 16;
+const BARRIER_COMPLETE: u32 = 20;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const SYNCHRONIZATION_BARRIER_FLAGS_SPIN_ONLY: u32 = 1;
+const SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY: u32 = 2;
+const SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE: u32 = 4;
+
+/// The barrier's thread count, as the signed LONG it is.
+fn barrier_total(ctx: &Context, barrier: u32) -> i32 {
+    ctx.memory.read::<i32>(barrier + BARRIER_TOTAL)
+}
+
+// Wine: dlls/kernelbase/sync.c InitializeSynchronizationBarrier (a thread count <= 0 or a spin
+// count below -1 is ERROR_INVALID_PARAMETER) and dlls/ntdll/sync.c RtlInitBarrier (NULL is
+// STATUS_INVALID_PARAMETER; every count zeroed). Expected values: kernel32 tests sync.c 3194-3245.
+// provenance: wine-port dlls/kernelbase/sync.c InitializeSynchronizationBarrier; dlls/ntdll/sync.c RtlInitBarrier (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn InitializeSynchronizationBarrier(
+    ctx: &mut Context,
+    lpBarrier: u32,
+    lTotalThreads: i32,
+    lSpinCount: i32,
+) -> bool {
+    if lTotalThreads <= 0 || lSpinCount < -1 || lpBarrier == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    for (offset, value) in [
+        (0, lSpinCount as u32),
+        (BARRIER_TOTAL, lTotalThreads as u32),
+        (BARRIER_REACHED, 0),
+        (BARRIER_LOCKS, 0),
+        (BARRIER_WAITING, 0),
+        (BARRIER_COMPLETE, 0),
+    ] {
+        ctx.memory.write::<u32>(lpBarrier + offset, value);
+    }
+    true
+}
+
+// Wine: dlls/kernelbase/sync.c EnterSynchronizationBarrier (a flag other than SPIN_ONLY,
+// BLOCK_ONLY and NO_DELETE raises STATUS_INVALID_PARAMETER; without NO_DELETE the thread counts
+// as in the barrier for DeleteSynchronizationBarrier) and dlls/ntdll/sync.c RtlBarrier: wait
+// for the previous round to finish, count in, the last thread of the round completes it and
+// returns TRUE (the others FALSE), and the last one out starts the next round.
+// provenance: wine-port dlls/kernelbase/sync.c EnterSynchronizationBarrier; dlls/ntdll/sync.c RtlBarrier (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn EnterSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32, dwFlags: u32) -> bool {
+    const VALID: u32 = SYNCHRONIZATION_BARRIER_FLAGS_SPIN_ONLY
+        | SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY
+        | SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE;
+    if dwFlags & !VALID != 0 {
+        // Windows raises STATUS_INVALID_PARAMETER here; a builtin can't raise yet (issue 1898).
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "EnterSynchronizationBarrier with an invalid flag: FALSE, not the STATUS_INVALID_PARAMETER exception (issue 1898)"
+        );
+        return false;
+    }
+    if lpBarrier == 0 {
+        return false;
+    }
+    let locked = dwFlags & SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE == 0;
+    if locked {
+        ctx.memory
+            .atomic_fetch_add::<u32>(lpBarrier + BARRIER_LOCKS, 1);
+    }
+    // The previous round's threads haven't all left yet.
+    let reached = |ctx: &Context| ctx.memory.read::<i32>(lpBarrier + BARRIER_REACHED);
+    if reached(ctx) >= barrier_total(ctx, lpBarrier) {
+        crate::gil::wait_until(
+            None,
+            || (reached(ctx) < barrier_total(ctx, lpBarrier)).then_some(()),
+            || None,
+        );
+    }
+    ctx.memory
+        .atomic_fetch_add::<u32>(lpBarrier + BARRIER_WAITING, 1);
+    let n = ctx
+        .memory
+        .atomic_fetch_add::<u32>(lpBarrier + BARRIER_REACHED, 1)
+        .wrapping_add(1) as i32;
+    let last = n >= barrier_total(ctx, lpBarrier);
+    if last {
+        ctx.memory.write::<u32>(lpBarrier + BARRIER_COMPLETE, 1);
+        crate::gil::signal();
+    } else {
+        crate::gil::wait_until(
+            None,
+            || (reached(ctx) >= barrier_total(ctx, lpBarrier)).then_some(()),
+            || None,
+        );
+    }
+    let waiting = ctx
+        .memory
+        .atomic_fetch_add::<u32>(lpBarrier + BARRIER_WAITING, u32::MAX)
+        .wrapping_sub(1);
+    if waiting == 0 {
+        ctx.memory.write::<u32>(lpBarrier + BARRIER_COMPLETE, 0);
+        ctx.memory.write::<u32>(lpBarrier + BARRIER_REACHED, 0);
+        crate::gil::signal();
+    }
+    if locked {
+        let left = ctx
+            .memory
+            .atomic_fetch_add::<u32>(lpBarrier + BARRIER_LOCKS, u32::MAX)
+            .wrapping_sub(1);
+        if left == 0 {
+            crate::gil::signal();
+        }
+    }
+    last
+}
+
+// Wine: dlls/kernelbase/sync.c DeleteSynchronizationBarrier (always TRUE) and dlls/ntdll/sync.c
+// RtlDeleteBarrier: it waits until no thread that entered without NO_DELETE is still in the
+// barrier (kernel32 tests sync.c 3324-3331, 3352-3362).
+// provenance: wine-port dlls/kernelbase/sync.c DeleteSynchronizationBarrier; dlls/ntdll/sync.c RtlDeleteBarrier (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn DeleteSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32) -> bool {
+    if lpBarrier == 0 {
+        return true;
+    }
+    let locks = |ctx: &Context| ctx.memory.read::<u32>(lpBarrier + BARRIER_LOCKS);
+    if locks(ctx) != 0 {
+        crate::gil::wait_until(None, || (locks(ctx) == 0).then_some(()), || None);
+    }
+    true
 }
