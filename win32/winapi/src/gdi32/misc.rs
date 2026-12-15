@@ -45,7 +45,10 @@ pub fn GetSystemPaletteEntries(
             246..=255 => statics.get(i.saturating_sub(236)),
             _ => None,
         };
-        entry.copy_from_slice(&colour.copied().unwrap_or(0).to_le_bytes());
+        let bytes = colour.copied().unwrap_or(0).to_le_bytes();
+        for (d, s) in entry.iter_mut().zip(bytes) {
+            *d = s;
+        }
     }
     0
 }
