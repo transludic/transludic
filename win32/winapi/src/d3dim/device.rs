@@ -297,12 +297,16 @@ fn draw(
     {
         *r = lighting as u32;
     }
-    if bind_targets(ctx, id).is_none() {
+    let Some((_, ds)) = bind_targets(ctx, id) else {
         return D3D_OK;
-    }
+    };
     bind_textures(ctx, &d);
     crate::d3d6::draw(ctx, prim, fvf, verts, count, indices);
     bridge::after_gpu_write(d.target);
+    // The Z-buffer too: a Lock of it reads GL's depth back (bridge::before_cpu_read).
+    if ds != 0 {
+        crate::d3d6::mark_gl(ds);
+    }
     D3D_OK
 }
 
@@ -369,14 +373,18 @@ pub fn clear(
     let Some(d) = device(id) else {
         return DDERR_INVALIDPARAMS;
     };
-    if bind_targets(ctx, id).is_none() {
+    let Some((_, ds)) = bind_targets(ctx, id) else {
         return D3D_OK;
-    }
+    };
     let mut st = crate::d3d9::lock();
     let rt = st.render_targets[0];
     crate::d3d9::backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
     drop(st);
     crate::d3d6::mark_gl(rt);
+    // D3DCLEAR_ZBUFFER: GL's depth is the Z-buffer's current copy.
+    if ds != 0 && flags & 2 != 0 {
+        crate::d3d6::mark_gl(ds);
+    }
     bridge::after_gpu_write(d.target);
     D3D_OK
 }

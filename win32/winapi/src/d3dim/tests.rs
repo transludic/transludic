@@ -15,6 +15,7 @@ use crate::ddraw::{DirectDrawCreate, IDirectDraw, IDirectDrawSurface};
 use crate::test_util::{context_with, in_own_process};
 
 mod color_key;
+mod depth_readback;
 mod flat_shading;
 mod legacy_lighting;
 

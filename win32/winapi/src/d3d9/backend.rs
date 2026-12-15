@@ -288,6 +288,8 @@ pub struct Backend {
     /// The thread the context is current on (native).
     thread: u32,
     skipped: u64,
+    /// read_depth's depth-to-colour program, made at its first use.
+    depth_read: Option<Program>,
     textures: HashMap<u32, Tex>,
     fbos: HashMap<([Option<(u32, u32)>; 4], Option<(u32, u32)>), Framebuffer>,
     /// WebGL: depth textures standing in for a depth surface larger than the render target it
@@ -439,6 +441,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
         Ok(Backend {
             thread,
             skipped: 0,
+            depth_read: None,
             textures: HashMap::default(),
             fbos: HashMap::default(),
             depth_fit: HashMap::default(),
@@ -3132,6 +3135,126 @@ pub fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>
         true
     })?;
     ok.then_some(px)
+}
+
+// provenance: clean (our own pass: GLES 3 and WebGL2 have no glReadPixels of depth)
+/// Read depth surface `surface` (a GL depth texture) as 24-bit values, 0 for Direct3D's depth
+/// 0.0 to 0xffffff for 1.0, row by row as `read_back` reads colour. GLES 3 and WebGL2 can't read
+/// depth with glReadPixels, so one full-target triangle samples the depth texture (texelFetch,
+/// through a NEAREST sampler of its own so the texture's parameters are untouched) into a
+/// temporary RGBA8 target, 8 bits of depth a channel, which is read instead. The device's GL
+/// state is applied afresh at its next draw (the cache is reset). None when the surface has no
+/// GL texture, or isn't a plain 2D one.
+pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {
+    const TRIANGLES: u32 = 0x0004;
+    const RGBA8: i32 = 0x8058;
+    const VS: &str = "#version 300 es\nvoid main() {\n    gl_Position = vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0);\n}\n";
+    const FS: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D d;\nuniform int level;\nout vec4 o;\nvoid main() {\n    float z = clamp(texelFetch(d, ivec2(gl_FragCoord.xy), level).r, 0.0, 1.0);\n    uint v = uint(min(z * 16777215.0 + 0.5, 16777215.0));\n    o = vec4(float(v >> 16u), float((v >> 8u) & 255u), float(v & 255u), 255.0) / 255.0;\n}\n";
+    // (z * 0xffffff + 0.5 rounds to 2^24 in a float at z = 1.0: hence the min.)
+    let (owner, target, level) = surface_place(st, surface)?;
+    if target != TEXTURE_2D {
+        return None;
+    }
+    let (w, h) = {
+        let o = st.objects.get(&surface)?;
+        (o.width, o.height)
+    };
+    let n = (w as usize).checked_mul(h as usize)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(n.checked_mul(4)?).ok()?;
+    px.resize(n.saturating_mul(4), 0u8);
+    let ok = with(ctx, |b| {
+        let tex = b.texture(ctx, st, owner)?.tex;
+        if b.depth_fit.keys().any(|k| k.0 == owner) {
+            crate::faked::faked!(
+                "d3d9",
+                "WebGL: depth drawn with a smaller render target (a stand-in depth texture, see framebuffer) isn't in the depth read-back"
+            );
+        }
+        if b.depth_read.is_none() {
+            b.depth_read = b.compile(VS, FS, &[]);
+        }
+        let prog = b.depth_read?;
+        let main_vao = b.vao;
+        let gl = b.gl();
+        unsafe {
+            let made = (
+                gl.create_texture().ok(),
+                gl.create_framebuffer().ok(),
+                gl.create_sampler().ok(),
+                gl.create_vertex_array().ok(),
+            );
+            let (Some(out), Some(fb), Some(sampler), Some(vao)) = made else {
+                // Nothing bound yet: free what was made.
+                if let Some(t) = made.0 {
+                    gl.delete_texture(t);
+                }
+                if let Some(f) = made.1 {
+                    gl.delete_framebuffer(f);
+                }
+                if let Some(s) = made.2 {
+                    gl.delete_sampler(s);
+                }
+                if let Some(v) = made.3 {
+                    gl.delete_vertex_array(v);
+                }
+                return None;
+            };
+            gl.bind_texture(TEXTURE_2D, Some(out));
+            gl.tex_storage_2d(TEXTURE_2D, 1, RGBA8 as u32, w as i32, h as i32);
+            gl.bind_framebuffer(FRAMEBUFFER, Some(fb));
+            gl.framebuffer_texture_2d(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, Some(out), 0);
+            gl.sampler_parameter_i32(sampler, TEXTURE_MIN_FILTER, NEAREST);
+            gl.sampler_parameter_i32(sampler, TEXTURE_MAG_FILTER, NEAREST);
+            gl.bind_vertex_array(Some(vao));
+            for cap in [DEPTH_TEST, STENCIL_TEST, BLEND, CULL_FACE, SCISSOR_TEST] {
+                gl.disable(cap);
+            }
+            gl.color_mask(true, true, true, true);
+            gl.viewport(0, 0, w as i32, h as i32);
+            gl.use_program(Some(prog));
+            gl.uniform_1_i32(gl.get_uniform_location(prog, "d").as_ref(), 0);
+            gl.uniform_1_i32(
+                gl.get_uniform_location(prog, "level").as_ref(),
+                level as i32,
+            );
+            gl.active_texture(TEXTURE0);
+            gl.bind_texture(TEXTURE_2D, Some(tex));
+            gl.bind_sampler(0, Some(sampler));
+            gl.draw_arrays(TRIANGLES, 0, 3);
+            gl.pixel_store_i32(PACK_ALIGNMENT, 1);
+            gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                RGBA,
+                UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut px)),
+            );
+            gl.bind_sampler(0, None);
+            gl.bind_vertex_array(Some(main_vao));
+            gl.bind_framebuffer(FRAMEBUFFER, None);
+            gl.delete_vertex_array(vao);
+            gl.delete_sampler(sampler);
+            gl.delete_framebuffer(fb);
+            gl.delete_texture(out);
+        }
+        // Program, framebuffer, VAO, texture and sampler bindings, enables, viewport: all
+        // applied again at the next draw.
+        b.cache = GlState::default();
+        Some(())
+    })
+    .flatten();
+    ok?;
+    Some(
+        px.chunks(4)
+            .map(|c| match c {
+                [r, g, b, _] => u32::from(*r) << 16 | u32::from(*g) << 8 | u32::from(*b),
+                _ => 0,
+            })
+            .collect(),
+    )
 }
 
 /// Read a GL-backed surface back into its guest memory (LockRect of a render target,

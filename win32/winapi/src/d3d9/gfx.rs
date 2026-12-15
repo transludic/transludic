@@ -177,3 +177,16 @@ dispatch! {
     dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str);
     dump_unlocked(ctx: &Context, st: &State, surface: u32);
 }
+
+/// A depth surface read back as 24-bit values (0 for depth 0.0, 0xffffff for 1.0), row by row
+/// as read_back reads colour: the GL backend only (gl::read_depth); WebGPU answers None.
+pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {
+    if webgpu() {
+        crate::faked::faked!(
+            "d3d9",
+            "WebGPU: a depth surface isn't read back (depth24plus can't be copied out; GL reads it through a shader)"
+        );
+        return None;
+    }
+    gl::read_depth(ctx, st, surface)
+}

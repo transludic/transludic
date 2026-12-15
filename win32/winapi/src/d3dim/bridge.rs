@@ -277,10 +277,26 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
         return;
     }
     if m.kind == Kind::Depth {
-        crate::faked::faked!(
-            "d3dim",
-            "a Z-buffer the GPU wrote reads as its last guest copy (no depth read-back; Wine reads it back)"
-        );
+        // Wine: wined3d_texture_load_location to SYSMEM: the depth GL drew is read back.
+        let depth = {
+            let mut st = crate::d3d9::lock();
+            crate::d3d9::backend::read_depth(ctx, &mut st, m.key)
+        };
+        let Some(depth) = depth else {
+            crate::faked::faked!(
+                "d3dim",
+                "a Z-buffer the GPU wrote reads as its last guest copy (depth read-back unavailable; Wine reads it back)"
+            );
+            return;
+        };
+        {
+            let mut sb = s.borrow_mut();
+            sb.lock(&mut ctx.memory);
+        }
+        let n = put_depth(ctx, &s.borrow(), m.width, &depth);
+        crate::d3d6::clear_gl_newer(m.key);
+        READBACKS.fetch_add(1, Relaxed);
+        READBACK_BYTES.fetch_add(n, Relaxed);
         return;
     }
     // d3d6's guest_pixels reads GL into the mirror's guest copy.
@@ -295,6 +311,48 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
     let n = copy_rows(ctx, &s.borrow(), data, false);
     READBACKS.fetch_add(1, Relaxed);
     READBACK_BYTES.fetch_add(n, Relaxed);
+}
+
+/// Write 24-bit depth values (`width` a row, as read_depth reads them) into a Z-buffer's guest
+/// pixels, scaled to its dwZBitMask (16 bits: the top 16; 32: the 24 bits widened) at its
+/// dwZBufferBitDepth's size a pixel (Wine: wined3d's depth download, d3dfmt D16/D24X8/D32).
+fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
+    let Some(px) = s.pixels else {
+        return 0;
+    };
+    let pf = &s.desc.ddpfPixelFormat;
+    let bits = pf.dwRGBBitCount;
+    let bytes = if bits <= 16 { 2 } else { 4 };
+    let mask = match pf.dwGBitMask {
+        0 if bytes == 2 => 0xffff,
+        0 => 0xffff_ffff,
+        m => m,
+    };
+    let stride = s.stride();
+    let mut moved = 0u64;
+    let w = width as usize;
+    for y in 0..s.height as usize {
+        let Some(row) = depth.get(y.saturating_mul(w)..y.saturating_add(1).saturating_mul(w))
+        else {
+            break;
+        };
+        let base = px.wrapping_add((y as u32).wrapping_mul(stride));
+        for (x, &v) in row.iter().enumerate().take(s.width as usize) {
+            let z = match mask.count_ones() {
+                0..=16 => v >> 8,
+                17..=24 => v,
+                _ => v << 8 | v >> 16,
+            } & mask;
+            let at = base.wrapping_add((x as u32).wrapping_mul(bytes));
+            if bytes == 2 {
+                ctx.memory.write::<u16>(at, z as u16);
+            } else {
+                ctx.memory.write::<u32>(at, z);
+            }
+            moved = moved.saturating_add(u64::from(bytes));
+        }
+    }
+    moved
 }
 
 /// After the CPU wrote surface `this` (Unlock, ReleaseDC, a Blt into it): GL's copy is stale.
