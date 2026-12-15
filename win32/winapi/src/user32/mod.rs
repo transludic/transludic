@@ -16,6 +16,7 @@ mod cursor_file;
 mod cursor_file_tests;
 mod dde;
 mod dialog;
+mod dialog_canvas;
 mod dialog_create;
 mod dialog_modal;
 mod dialog_wine;
@@ -104,6 +105,8 @@ mod tests_create_styles;
 mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;
+#[cfg(test)]
+mod tests_dialog_canvas;
 #[cfg(test)]
 mod tests_dialog_create;
 #[cfg(test)]
