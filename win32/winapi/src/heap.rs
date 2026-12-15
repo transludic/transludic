@@ -295,7 +295,9 @@ impl Heap {
                 "heap growth: a new segment isn't a VirtualAlloc allocation to VirtualQuery (untracked: committed read/write/execute)"
             );
         }
-        self.segments.borrow_mut().push(addr..addr + seg);
+        self.segments
+            .borrow_mut()
+            .push(addr..addr.wrapping_add(seg));
         let mut freelist = self.freelist.borrow_mut();
         freelist.add_segment(mem, addr, seg);
         freelist.alloc(mem, size)
@@ -606,7 +608,7 @@ impl Heap {
         let header = mem.read::<u32>(at);
         if header & BINNED == 0 {
             // (The size it was allocated with: Wine counts a bin's frees by its block size.)
-            let size = (header & !SLACK).saturating_sub(4 + (header & SLACK));
+            let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
             self.lfh_count(size, false);
         }
         self.backend_free(mem, addr);
@@ -636,7 +638,9 @@ impl Heap {
         if k == 0 {
             return;
         }
-        let r = segments[k].clone();
+        let Some(r) = segments.get(k).cloned() else {
+            return;
+        };
         let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
         let size = r.end.saturating_sub(first) & !SLACK;
         let mut f = self.freelist.borrow_mut();
@@ -658,7 +662,7 @@ impl Heap {
             self.addr,
             self.desc,
             r.start,
-            (r.end - r.start) >> 10
+            r.end.saturating_sub(r.start) >> 10
         );
         pool_give(r);
     }

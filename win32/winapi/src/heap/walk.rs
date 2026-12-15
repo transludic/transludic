@@ -147,7 +147,7 @@ impl Heap {
 
     fn walk_big(&self, mem: &Memory, a: u32) -> WalkEntry {
         let header = mem.read::<u32>(a.wrapping_sub(4));
-        let size = (header & !SLACK).saturating_sub(4 + (header & SLACK));
+        let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
         WalkEntry::new(a, size, 0, 64, BUSY)
     }
 
@@ -159,7 +159,7 @@ impl Heap {
             if s.commit < s.end {
                 return Ok(WalkEntry::new(
                     s.commit,
-                    s.end - s.commit,
+                    s.end.saturating_sub(s.commit),
                     0,
                     0,
                     UNCOMMITTED,
@@ -207,7 +207,7 @@ impl Heap {
 
     fn size_of_block(&self, mem: &Memory, addr: u32) -> u32 {
         let header = mem.read::<u32>(addr.wrapping_sub(4)) & !BINNED;
-        let size = (header & !SLACK).saturating_sub(4 + (header & SLACK));
+        let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
         size.saturating_sub(self.padding(addr))
     }
 

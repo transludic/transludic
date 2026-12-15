@@ -954,7 +954,7 @@ pub fn HeapWalk(ctx: &mut Context, hHeap: HANDLE, lpEntry: u32) -> bool {
         return false;
     };
     let word = |i: usize| {
-        head.get(i..i + 4)
+        head.get(i..i.saturating_add(4))
             .and_then(|b| b.try_into().ok())
             .map_or(0, u32::from_le_bytes)
     };

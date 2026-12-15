@@ -43,7 +43,7 @@ pub(super) fn bit(i: u32) -> u32 {
 impl Group {
     /// The group's bytes from its data address (`backend_alloc`'s block).
     pub fn bytes(&self) -> u32 {
-        4 + GROUP_SLOTS * self.slot
+        GROUP_SLOTS.saturating_mul(self.slot).saturating_add(4)
     }
 
     /// Block i's data address in the group at `g`.
@@ -72,18 +72,18 @@ pub(super) struct Lfh {
 /// (the size, at least 8, with the 8-byte header, 8-aligned).
 // Wine: dlls/ntdll/heap.c BIN_SIZE_MIN_*, BIN_SIZE_STEP_*, BLOCK_SIZE_BIN, heap_get_block_size
 fn wine_bin(size: u32) -> usize {
-    let block = (u64::from(size.max(8)) + 8 + 7) & !7;
+    let block = u64::from(size.max(8)).saturating_add(15) & !7;
     if block > 0x8000 {
         return 0x80;
     }
     let mut min = 0x4000u64;
     for n in (1..8usize).rev() {
         if block > min {
-            return n * 0x10
-                + (block
-                    .saturating_sub(1 + min)
-                    .checked_div(min >> 4)
-                    .unwrap_or(0)) as usize;
+            let i = block
+                .saturating_sub(min.saturating_add(1))
+                .checked_div(min >> 4)
+                .unwrap_or(0) as usize;
+            return (n << 4).saturating_add(i);
         }
         min >>= 1;
     }
@@ -99,10 +99,10 @@ fn wine_bin_size(bin: usize) -> u64 {
     let (min, step) = if n == 0 {
         (0, 16)
     } else {
-        let min = 0x100u64 << (n - 1);
+        let min = 0x100u64 << (n.saturating_sub(1) & 7);
         (min, min >> 4)
     };
-    min + (i + 1) * step
+    min.saturating_add(i.saturating_add(1).saturating_mul(step))
 }
 
 impl Heap {
@@ -191,9 +191,10 @@ impl Heap {
         let g = match open {
             Some(g) => g,
             None => {
-                let g = self.backend_alloc(mem, 4 + GROUP_SLOTS * slot)?;
+                let g =
+                    self.backend_alloc(mem, GROUP_SLOTS.saturating_mul(slot).saturating_add(4))?;
                 for i in 0..GROUP_SLOTS {
-                    mem.write::<u32>(g.wrapping_add(4).wrapping_add(i * slot), slot);
+                    mem.write::<u32>(g.wrapping_add(4).wrapping_add(i.wrapping_mul(slot)), slot);
                 }
                 let mut l = lfh.borrow_mut();
                 l.groups.insert(
