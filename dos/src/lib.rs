@@ -26,6 +26,75 @@ use host::SingleThreader;
 use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
 
+/// Set once the run's end was reported (the program's exit, or a panic): the wasm exit's own
+/// panic (flat::exit) and panics after the first aren't new failures.
+static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Report a Rust panic as a failure, once, before it aborts: `host::report("fail")` with kind
+/// "panic", its message and source location (`at`), the JSON winapi's crash.rs reports for a
+/// Windows program. Natively a `THESEUS_FAIL {json}` line on stderr; on the web a message to the
+/// page, which shows it and sends it to telemetry instead of the bare "RuntimeError: unreachable
+/// executed" the abort's trap would leave (issue 1860: a DOS program had no such hook). The hook
+/// before it (the host's: the message on the console) still runs. Installed once.
+pub(crate) fn install_panic_report() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !ENDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                host::report("fail", &panic_json(info));
+            }
+            prev(info);
+        }));
+    });
+}
+
+/// The run's end was reported by other means (the program exited): later panics aren't failures.
+pub(crate) fn note_ended() {
+    ENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A panic's failure JSON (`fail_json`) from its payload and location.
+fn panic_json(info: &std::panic::PanicHookInfo) -> String {
+    let payload = info.payload();
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(a panic without a message)");
+    let at = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_default();
+    fail_json(msg, &at)
+}
+
+/// {"kind":"panic","msg":<msg>,"at":<at>}.
+fn fail_json(msg: &str, at: &str) -> String {
+    format!(
+        "{{\"kind\":\"panic\",\"msg\":{},\"at\":{}}}",
+        json_str(msg, 1000),
+        json_str(at, 300)
+    )
+}
+
+/// `s` as a JSON string, at most `max` characters of it.
+fn json_str(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max).saturating_add(2));
+    out.push('"');
+    for c in s.chars().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// The segment a COM file was observed loaded at in a running DOS environment.
 pub const DOSBOX_SEG: u16 = 0x813;
 
@@ -84,6 +153,8 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
 /// from it, and programs such as LucasArts' SCUMM open their data files by it (issue 1529).
 pub fn load_path(exe: &EXEData, command_line: Option<&str>, exe_path: &str) -> Context {
     host::init();
+    #[cfg(not(test))]
+    install_panic_report();
     load_image_path(exe, command_line, exe_path)
 }
 
@@ -557,4 +628,20 @@ pub fn exit(_ctx: &mut Context) -> runtime::Cont {
         .exited
         .store(true, std::sync::atomic::Ordering::Relaxed);
     runtime::Cont(Context::return_from_x86, 0)
+}
+
+#[cfg(test)]
+mod panic_report_tests {
+    use super::*;
+
+    /// A panic's report names its message and where it was raised, as JSON the page parses
+    /// (issue 1860: the page only had "RuntimeError: unreachable executed").
+    #[test]
+    fn fail_json_escapes_message_and_location() {
+        assert_eq!(
+            fail_json("mouse \"x\"\n\\3\u{1}", "dos/src/flat/hw.rs:12:5"),
+            "{\"kind\":\"panic\",\"msg\":\"mouse \\\"x\\\"\\n\\\\3\\u0001\",\"at\":\"dos/src/flat/hw.rs:12:5\"}"
+        );
+        assert_eq!(json_str("abcdef", 3), "\"abc\"");
+    }
 }

@@ -1071,6 +1071,9 @@ pub fn int31(ctx: &mut Context) {
             let free_pages = st.heap.total_free() / 4096;
             let total_pages = st.heap.total() / 4096;
             drop(st);
+            log::debug!(
+                "dpmi: free memory info: largest {largest:#x}, {free_pages:#x} of {total_pages:#x} pages free"
+            );
             let m = &mut ctx.memory;
             for i in 0..12 {
                 m.write::<u32>(at + i * 4, 0xffff_ffff);
@@ -1106,7 +1109,10 @@ pub fn int31(ctx: &mut Context) {
         // Free a memory block (handle si:di).
         0x0502 => {
             let handle = si_di(ctx);
-            if !state().heap.free(handle) {
+            if state().heap.free(handle) {
+                log::debug!("dpmi: free {handle:#x}");
+            } else {
+                log::warn!("dpmi: free {handle:#x} refused: not a block");
                 fail(ctx, 0x8023);
             }
         }
@@ -1115,6 +1121,7 @@ pub fn int31(ctx: &mut Context) {
             let (handle, size) = (si_di(ctx), bx_cx(ctx));
             let old = state().heap.size_of(handle);
             let new = state().heap.resize(handle, size);
+            log::debug!("dpmi: resize {handle:#x} ({old:#x?}) to {size:#x}: {new:#x?}");
             match (old, new) {
                 (Some(old), Some(addr)) => {
                     if addr != handle {
