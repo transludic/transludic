@@ -575,3 +575,38 @@ fn int31_0500_sized_pool_keeps_its_reserve() {
         );
     });
 }
+
+/// 0500h and CMOS describe one machine (issue 1860): on the default 16 MB machine with
+/// Earthworm Jim's image (to 0x484000), CMOS 17h/18h and 30h/31h say 15 MB of extended memory
+/// and 0500h's total pages (18h, 0Ch) are that less the image above 1 MB, all of it free and
+/// the largest block (00h) all of it, as a fresh DOS/4G host reports it.
+#[test]
+fn int31_0500_agrees_with_cmos() {
+    run(|| {
+        let mut c = ctx();
+        let start = crate::flat::HEAP_START;
+        let image_top = 0x48_4000;
+        let end =
+            crate::flat::pool_end(start, image_top, crate::flat::machine_ram_mb(), 0x380_0000);
+        state().heap = crate::flat::dpmi::Arena::new(start, end, 0x1000, 0);
+        let cmos = |c: &mut Context, i: u8| {
+            crate::flat::hw::port_out(c, 0x70, 8, i as u32);
+            crate::flat::hw::port_in(c, 0x71, 8)
+        };
+        let ext_kb = cmos(&mut c, 0x17) | cmos(&mut c, 0x18) << 8;
+        assert_eq!(ext_kb, cmos(&mut c, 0x30) | cmos(&mut c, 0x31) << 8);
+        assert_eq!(ext_kb, 15 * 1024, "the default machine: 16 MB");
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x0500);
+        let field = |c: &Context, off: u32| c.memory.read::<u32>(0x2000 + off);
+        let image_kb = (image_top - 0x10_0000) / 1024;
+        assert_eq!(
+            field(&c, 0x18) * 4,
+            ext_kb - image_kb,
+            "total = CMOS less the image"
+        );
+        assert_eq!(field(&c, 0x0c), field(&c, 0x18));
+        assert_eq!(field(&c, 0x14), field(&c, 0x18), "all of it free");
+        assert_eq!(field(&c, 0x00), field(&c, 0x18) * 4096, "one block");
+    });
+}
