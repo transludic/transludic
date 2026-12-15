@@ -192,3 +192,26 @@ fn local_moveable_and_fixed() {
         },
     );
 }
+
+/// GlobalLock of a freed moveable handle is NULL with ERROR_INVALID_HANDLE (Wine
+/// kernelbase/memory.c LocalLock: unsafe_mem_from_HLOCAL fails on an unused entry), never a
+/// pointer into the handle table; a readable 4-mod-8 address outside the table that is no
+/// handle (resource data) is returned as it is (faked differs: Windows gives NULL).
+#[test]
+fn lock_of_freed_handle_and_non_handle() {
+    in_own_process(
+        concat!(module_path!(), "::lock_of_freed_handle_and_non_handle"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mem = GlobalAlloc(ctx, GMEM::MOVEABLE, 16);
+            assert_eq!(GlobalFree(ctx, Ptr::new(mem)), 0);
+            crate::kernel32::set_last_error(0);
+            assert_eq!(GlobalLock(ctx, mem), 0);
+            assert_eq!(crate::kernel32::last_error(), 6);
+            // An address 4 mod 8 in guest memory, outside the table and the heap.
+            let other = 0x1004;
+            assert_eq!(GlobalLock(ctx, other), other);
+        },
+    );
+}

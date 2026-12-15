@@ -5,7 +5,8 @@
 // Wine 12.0-rc1 dlls/kernelbase/memory.c:
 //   Copyright 1997 Alexandre Julliard
 // Wine 12.0-rc1 dlls/kernel32/heap.c:
-//   Copyright 1996 Alexandre Julliard
+//   Copyright 1995, 1996 Alexandre Julliard
+//   Copyright 1996 Huw Davies
 //   Copyright 1998 Ulrich Weigand
 //! Moveable memory: GlobalAlloc/LocalAlloc with GMEM_MOVEABLE (LMEM_MOVEABLE) hand back a handle,
 //! not the block. As on Windows (and Wine), the handle is the address of the `ptr` field of an
@@ -133,10 +134,14 @@ fn mem_from_handle(ctx: &Context, h: u32) -> Option<u32> {
         return None;
     }
     let mem = h.wrapping_sub(4);
-    let inside = table()
+    (in_table(mem) && flags_of(ctx, mem) & MEM_FLAG_USED != 0).then_some(mem)
+}
+
+/// `addr` lies in the handle table (a used entry or a freed one).
+fn in_table(addr: u32) -> bool {
+    table()
         .as_ref()
-        .is_some_and(|t| t.chunks.iter().any(|&c| mem.wrapping_sub(c) < CHUNK_BYTES));
-    (inside && flags_of(ctx, mem) & MEM_FLAG_USED != 0).then_some(mem)
+        .is_some_and(|t| t.chunks.iter().any(|&c| addr.wrapping_sub(c) < CHUNK_BYTES))
 }
 
 /// `h` as a fixed block's pointer (Wine's unsafe_ptr_from_HLOCAL): 8-aligned and not NULL.
@@ -343,7 +348,8 @@ pub(crate) fn local_lock(ctx: &mut Context, h: u32) -> u32 {
         };
     }
     let Some(mem) = mem_from_handle(ctx, h) else {
-        if crate::guest::bytes(&ctx.memory, h, 1).is_some() {
+        // (A freed handle is in the table: NULL with ERROR_INVALID_HANDLE, as Wine.)
+        if !in_table(h) && crate::guest::bytes(&ctx.memory, h, 1).is_some() {
             // A readable address 4 mod 8 that isn't a handle (a resource's data, say, which
             // programs GlobalLock as Win16 had them do): Wine and Windows' heap give NULL;
             // here it stays the pointer it was before moveable handles existed.
