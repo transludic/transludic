@@ -259,6 +259,9 @@ fn set_dibits_to_device_refusals() {
             header(ctx, 2, 2, 32, 0);
             assert_eq!(one(ctx, 3), 0);
             assert_eq!(one(ctx, 0), 1);
+            // DIB_PAL_COLORS of a 32-bit image: no table to map (dib.c bitmapinfo_from_user_bitmapinfo
+            // sets biClrUsed 0 above 8 bits), so it draws (test_dib_formats' SetDIBitsToDevice, 1010).
+            assert_eq!(one(ctx, 1), 1);
             // NULL bits.
             assert_eq!(
                 gdi32::SetDIBitsToDevice(
@@ -278,6 +281,33 @@ fn set_dibits_to_device_refusals() {
                 ),
                 0
             );
+            // An unknown DC: ERROR_INVALID_HANDLE before the bits and the header are looked at
+            // (dlls/gdi32/dc.c SetDIBitsToDevice's get_dc_attr).
+            let bad = HDC::from_raw(0xdead_beef);
+            crate::kernel32::SetLastError(ctx, 0xdead_beef);
+            assert_eq!(
+                gdi32::SetDIBitsToDevice(
+                    ctx,
+                    bad,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    Ptr::new(0),
+                    Ptr::new(INFO),
+                    0
+                ),
+                0
+            );
+            assert_eq!(crate::kernel32::GetLastError(ctx), 6);
+            header(ctx, 2, 2, 0, 0);
+            crate::kernel32::SetLastError(ctx, 0xdead_beef);
+            assert_eq!(sdtd(ctx, bad, (0, 0, 1, 1), (0, 0), (0, 1), 0), 0);
+            assert_eq!(crate::kernel32::GetLastError(ctx), 6);
         },
     );
 }
@@ -340,6 +370,15 @@ fn set_dibits_to_device_mono_dib_sections() {
                     "section {s0:x}/{s1:x}, image {i0:x}/{i1:x}"
                 );
             }
+            // DIB_PAL_INDICES: the image's table is black/white whatever bmiColors holds
+            // (dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo), so into a normal section the
+            // bits are copied even though bmiColors says white/black.
+            set_colors(ctx, 0x000000, 0xffffff);
+            let (h, ds_bits) = section(ctx);
+            gdi32::SelectObject(ctx, hdc, h);
+            set_colors(ctx, 0xffffff, 0x000000);
+            assert_eq!(sdtd(ctx, hdc, (0, 0, 10, 10), (0, 0), (0, 10), 2), 10);
+            assert_eq!(ctx.memory.read::<u8>(ds_bits), 0xaa, "DIB_PAL_INDICES");
         },
     );
 }

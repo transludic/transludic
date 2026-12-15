@@ -370,15 +370,16 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) ->
 }
 
 // provenance: wine-port dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
-/// Wine: dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal (NULL bits: 0; a BITMAPINFO
-/// bitmapinfo_from_user_bitmapinfo refuses, compression allowed: 0, ERROR_INVALID_PARAMETER; an
-/// unknown DC: 0) and nulldrv_SetDIBitsToDevice: `cLines` scan lines from `StartScan` (a
+/// Wine: dlls/gdi32/dc.c SetDIBitsToDevice (an unknown DC first: 0, ERROR_INVALID_HANDLE) ->
+/// dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal (NULL bits: 0; a BITMAPINFO
+/// bitmapinfo_from_user_bitmapinfo refuses, compression allowed: 0, ERROR_INVALID_PARAMETER) and nulldrv_SetDIBitsToDevice: `cLines` scan lines from `StartScan` (a
 /// bottom-up image's cut to its height) are an image `cLines` high; the source rectangle (x,
 /// y, w, h) in top-down terms is (xSrc, StartScan + cLines - (ySrc + h)), a bottom-up image's
 /// lines above it dropped; it is cut to the image (empty: 0 lines) and copied unstretched to the
 /// device point of (xDest, yDest), cut to the bitmap and clipped to the DC's region
 /// (dibdrv_PutImage). The answer is the lines (after the cuts). DIB_PAL_COLORS takes the DC
-/// palette's colours (none: 0). The unsigned arithmetic is C's (wrapping).
+/// palette's colours (none: 0) for an image of up to 8 bits (above: no table); DIB_PAL_INDICES's
+/// table is black/white whatever bmiColors holds. The unsigned arithmetic is C's (wrapping).
 #[win32_derive::dllexport]
 pub fn SetDIBitsToDevice(
     ctx: &mut Context,
@@ -398,6 +399,21 @@ pub fn SetDIBitsToDevice(
     const DIB_PAL_COLORS: u32 = 1;
     const BI_RLE8: u32 = 1;
     const BI_RLE4: u32 = 2;
+    // dlls/gdi32/dc.c SetDIBitsToDevice: get_dc_attr comes first (an unknown DC:
+    // ERROR_INVALID_HANDLE, 0), then NtGdiSetDIBitsToDeviceInternal's bits and header checks.
+    let state = gdi32::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
+        drop(state);
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    };
+    let bmp_dst = dc.bitmap.1.clone();
+    let mode = dc.stretch_mode;
+    let dst_pt = dc.mapping.lp_to_dp(crate::POINT {
+        x: xDest as i32,
+        y: yDest as i32,
+    });
+    drop(state);
     if lpvBits.addr == 0 {
         return 0;
     }
@@ -410,22 +426,12 @@ pub fn SetDIBitsToDevice(
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    let state = gdi32::lock();
-    let Some(dc) = state.dcs.get(hdc) else {
-        return 0;
-    };
-    let bmp_dst = dc.bitmap.1.clone();
-    let mode = dc.stretch_mode;
-    let dst_pt = dc.mapping.lp_to_dp(crate::POINT {
-        x: xDest as i32,
-        y: yDest as i32,
-    });
-    drop(state);
     let mut lines = cLines;
     if lines == 0 {
         return 0;
     }
-    let pal_table = if ColorUse == DIB_PAL_COLORS {
+    // Above 8 bits there's no table to map (bitmapinfo_from_user_bitmapinfo: biClrUsed 0).
+    let pal_table = if ColorUse == DIB_PAL_COLORS && header.bit_count <= 8 {
         let Some(t) = super::extra::pal_colors_table(ctx, hdc, lpbmi.addr, &header) else {
             return 0;
         };
@@ -511,6 +517,9 @@ pub fn SetDIBitsToDevice(
     if let Some(t) = pal_table {
         bmp_src.palette = t;
     }
+    if ColorUse == DIB_PAL_INDICES {
+        bmp_src.palette = pal_indices_table();
+    }
     // The device rectangle the cut source lands on (Wine offsets the visible rectangles by the
     // destination point minus the source one).
     let (ox, oy) = (dst_pt.x.wrapping_sub(sx), dst_pt.y.wrapping_sub(sy));
@@ -544,7 +553,8 @@ pub fn SetDIBitsToDevice(
 /// Wine: dlls/gdi32/dc.c SetDIBits -> dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal with the
 /// bitmap -> set_di_bits: a BITMAPINFO bitmapinfo_from_user_bitmapinfo refuses (compression
 /// allowed), or BI_BITFIELDS with a zero mask: 0, ERROR_INVALID_PARAMETER; DIB_PAL_COLORS takes
-/// `hdc`'s palette (none: 0); not a bitmap: 0; DIB_PAL_INDICES into other than a 1-bit bitmap: 0.
+/// `hdc`'s palette (none: 0) for an image of up to 8 bits (above: no table); DIB_PAL_INDICES's
+/// table is black/white; not a bitmap: 0; DIB_PAL_INDICES into other than a 1-bit bitmap: 0.
 /// `cLines` scan lines from `StartScan` (a bottom-up image's cut to the lines above StartScan;
 /// a top-down image's not) land `biHeight - cLines - StartScan` rows down the bitmap, cut to it,
 /// unclipped. The answer is the lines after that cut. The bits aren't checked (Wine doesn't).
@@ -583,7 +593,8 @@ pub fn SetDIBits(
             return 0;
         }
     }
-    let pal_table = if ColorUse == DIB_PAL_COLORS {
+    // Above 8 bits there's no table to map (bitmapinfo_from_user_bitmapinfo: biClrUsed 0).
+    let pal_table = if ColorUse == DIB_PAL_COLORS && header.bit_count <= 8 {
         let Some(t) = super::extra::pal_colors_table(ctx, hdc, lpbmi.addr, &header) else {
             return 0;
         };
@@ -670,6 +681,9 @@ pub fn SetDIBits(
     if let Some(t) = pal_table {
         bmp_src.palette = t;
     }
+    if ColorUse == DIB_PAL_INDICES {
+        bmp_src.palette = pal_indices_table();
+    }
     // Clamped to the bitmap's size above, so these fit an i32.
     let (top, bottom, right) = (top as i32, bottom as i32, right as i32);
     let src_top = i64::from(top).saturating_sub(off) as i32;
@@ -693,6 +707,15 @@ pub fn SetDIBits(
         into,
     );
     lines
+}
+
+// provenance: wine-port dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo (LGPL-2.1-or-later)
+/// DIB_PAL_INDICES: the image's table is black then white, whatever its bmiColors hold.
+fn pal_indices_table() -> Box<[gdi32::COLORREF]> {
+    Box::new([
+        gdi32::COLORREF::from_rgb(0, 0, 0),
+        gdi32::COLORREF::from_rgb(0xff, 0xff, 0xff),
+    ])
 }
 
 /// StretchDIBits' colour uses (wingdi.h) and the rop flag Wine strips.

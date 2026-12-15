@@ -90,6 +90,9 @@ fn set_dibits_scan_ranges() {
         // b-u -> b-u (4663-4690).
         assert_eq!(set_dibits(ctx, dib, 0, 8, 0), 8);
         check(ctx, bits, "bu 0/8", Some);
+        // DIB_PAL_COLORS of a 32-bit image: no table (biClrUsed 0 above 8 bits), the same pixels.
+        assert_eq!(set_dibits(ctx, dib, 0, 8, 1), 8);
+        check(ctx, bits, "bu 0/8 DIB_PAL_COLORS", Some);
         assert_eq!(set_dibits(ctx, dib, 1, 5, 0), 5);
         check(ctx, bits, "bu 1/5", |i| (8..48).contains(&i).then(|| i - 8));
         set_height(ctx, 16);
@@ -134,6 +137,9 @@ fn set_dibits_refusals() {
         header(ctx, 2, 2, 1, 0);
         ctx.memory.write::<u16>(INFO + 12, 7);
         assert_eq!(set_dibits(ctx, hbmp, 0, 1, 0), 1);
+        // A 32-bit image with DIB_PAL_COLORS is taken too (1001: "SetDIBits failed for 32/1/0/1").
+        header(ctx, 2, 2, 32, 0);
+        assert_eq!(set_dibits(ctx, hbmp, 0, 1, 1), 1);
         // BI_BITFIELDS with zero masks (1082).
         header(ctx, 2, 2, 16, 3);
         assert_eq!(set_dibits(ctx, hbmp, 0, 1, 0), 0);
@@ -149,4 +155,39 @@ fn set_dibits_refusals() {
             0
         );
     });
+}
+
+/// DIB_PAL_INDICES: the image's table is black/white whatever bmiColors holds (dlls/win32u/dib.c
+/// bitmapinfo_from_user_bitmapinfo), so into a black/white 1-bit DIB section the bits are copied
+/// even though bmiColors says white/black.
+#[test]
+fn set_dibits_pal_indices_black_white() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::set_dibits_pal_indices_black_white"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            header(ctx, 8, 2, 1, 0);
+            ctx.memory
+                .write::<[u32; 2]>(INFO + 40, [0x000000, 0xffffff]);
+            let dib = gdi32::CreateDIBSection(
+                ctx,
+                HDC::null(),
+                Ptr::new(INFO),
+                0,
+                Ptr::new(BITS_OUT),
+                0,
+                0,
+            );
+            assert!(!dib.is_null());
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            ctx.memory.write::<[u32; 2]>(bits, [0, 0]);
+            ctx.memory
+                .write::<[u32; 2]>(INFO + 40, [0xffffff, 0x000000]);
+            ctx.memory.write::<[u32; 2]>(DATA, [0x5a, 0xa5]);
+            assert_eq!(set_dibits(ctx, dib, 0, 2, 2), 2);
+            assert_eq!(ctx.memory.read::<u8>(bits), 0x5a);
+            assert_eq!(ctx.memory.read::<u8>(bits + 4), 0xa5);
+        },
+    );
 }
