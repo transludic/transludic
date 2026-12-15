@@ -1340,6 +1340,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     drop(ws);
     super::activate::forget(hwnd);
     super::paint::forget(hwnd);
+    super::dce::forget_window(hwnd);
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);
@@ -3318,9 +3319,13 @@ pub fn GetTopWindow(ctx: &mut Context, hWnd: u32) -> u32 {
 }
 
 /// Wine: dlls/user32/dialog.c GetDlgItem: the first child (in z-order) whose id is the one
-/// asked for; 0 if none.
+/// asked for; 0 if none, and 0 for a NULL dialog (GetWindow(NULL, GW_CHILD) fails: no
+/// top-level window is taken for a control; dialog.c test_GetDlgItemText).
 #[win32_derive::dllexport]
 pub fn GetDlgItem(_ctx: &mut Context, hDlg: HWND, nIDDlgItem: i32) -> HWND {
+    if hDlg.is_null() {
+        return HWND::null();
+    }
     let id = nIDDlgItem as u32;
     let found = children(hDlg.to_raw())
         .into_iter()

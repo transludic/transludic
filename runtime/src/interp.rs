@@ -752,4 +752,6 @@ mod tests_dos_vif;
 #[cfg(test)]
 mod tests_real;
 #[cfg(test)]
+mod tests_real_hlt;
+#[cfg(test)]
 mod tests_retro;

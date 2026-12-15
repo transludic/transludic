@@ -2100,26 +2100,9 @@ kernel32/seh.rs::describe::arith::s+=&format!("(C++{})",ctx.memory.read_str(td+8
 kernel32/seh.rs::describe::arith::s+=&format!(":{:?}",msg.chars().take(200).collect::<String>()) 1
 kernel32/seh.rs::describe::arith::throw_info+12 1
 kernel32/seh.rs::describe::arith::types+4 1
-kernel32/seh.rs::raise::arith::(below-0x40-RECORD_SIZE-CONTEXT_SIZE-STATE_SIZE) 1
-kernel32/seh.rs::raise::arith::base+12 1
-kernel32/seh.rs::raise::arith::base+16 1
-kernel32/seh.rs::raise::arith::base+20+4*iasu32 1
-kernel32/seh.rs::raise::arith::base+4 1
-kernel32/seh.rs::raise::arith::base+8 1
-kernel32/seh.rs::raise::arith::base+RECORD_SIZE 1
-kernel32/seh.rs::raise::arith::base+RECORD_SIZE+CONTEXT_SIZE+4 1
 kernel32/seh.rs::seh_after_handler::arith::base+4 1
 kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE 1
 kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE+CONTEXT_SIZE 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EAX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EBP 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EBX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_ECX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EDI 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EDX 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_EIP 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_ESI 1
-kernel32/seh.rs::seh_after_handler::arith::c+CTX_ESP 1
 kernel32/seh.rs::seh_after_handler::arith::state+STATE_DISPATCHER_FRAME 1
 kernel32/seh.rs::seh_after_handler::explicit::panic!("exceptionhandlerdisposition{d}for{}",describe(ctx,base)) 1
 kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1
@@ -2162,7 +2145,6 @@ kernel32/time.rs::DosDateTimeToFileTime::arith::(secs*10_000_000+UNIX_EPOCH_FILE
 kernel32/time.rs::DosDateTimeToFileTime::arith::1980+(date>>9) 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::days*86400+(time>>11)*3600+(time>>5&63)*60+(time&31)*2 1
 kernel32/time.rs::GetTickCount::arith::(crate::idle::clock_ns()/1_000_000) 1
-kernel32/time.rs::QueryPerformanceCounter::arith::crate::idle::clock_ns()/1_000_000 1
 kernel32/time.rs::civil_from_days::arith::(153*mp+2)/5 1
 kernel32/time.rs::civil_from_days::arith::(5*doy+2)/153 1
 kernel32/time.rs::civil_from_days::arith::(doe-doe/1460+doe/36524-doe/146_096)/365 1
@@ -2419,6 +2401,7 @@ msvcrt/setjmp.rs::longjmp::arith::buf+x86::EIP 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::ESI 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::ESP 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::REGISTRATION 1
+msvcrt/setjmp.rs::longjmp::explicit::panic!("longjmpfromblock-modecode:translatewithtc--functions") 1  # longjmp never returns: block-mode code (no redirect after builtin calls) can't make the jump; returning val would run past a noreturn call (k32wl4 review round 2)
 msvcrt/setjmp.rs::save64::explicit::unreachable!() 1
 msvcrt/setjmp.rs::save::arith::buf+x86::EBX 1
 msvcrt/setjmp.rs::save::arith::buf+x86::EDI 1
@@ -3165,9 +3148,6 @@ user32/message.rs::MessageQueue::cursor_to::div::dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::dy*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sx+dx*i/n 1
 user32/message.rs::MessageQueue::cursor_to::div::sy+dy*i/n 1
-user32/message.rs::MessageQueue::enqueue_message::arith::v.0+dx 1
-user32/message.rs::MessageQueue::enqueue_message::arith::v.1+dy 1
-user32/message.rs::MessageQueue::enqueue_message::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!() 1
 user32/message.rs::add_pump_hook::unwrap::PUMP_HOOKS.lock().unwrap() 1

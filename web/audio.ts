@@ -62,6 +62,8 @@ class RingPlayer extends AudioWorkletProcessor {
     this.stats = { frames: 0, audible: 0, underruns: 0, dropouts: 0, abrupt: 0, starvedMs: 0, longestMs: 0 };
     this.starving = false;
     this.starveStart = 0;
+    // Dropouts since the last report: [start (context seconds), length (ms)].
+    this.drops = [];
     this.lastReport = 0;
     // The program closed the stream (closeAudio): play no more, and let the node go.
     this.stopped = false;
@@ -111,6 +113,7 @@ class RingPlayer extends AudioWorkletProcessor {
     if (!this.starving) return;
     this.starving = false;
     const ms = (currentTime - this.starveStart) * 1000;
+    if (this.drops.length < 64) this.drops.push([this.starveStart, ms]);
     this.stats.starvedMs += ms;
     this.stats.longestMs = Math.max(this.stats.longestMs, Math.round(ms));
   }
@@ -199,7 +202,8 @@ class RingPlayer extends AudioWorkletProcessor {
   report() {
     if (currentTime - this.lastReport >= 1) {
       this.lastReport = currentTime;
-      this.port.postMessage(this.stats);
+      this.port.postMessage({ ...this.stats, drops: this.drops });
+      this.drops = [];
     }
   }
 }
@@ -222,6 +226,9 @@ let report: (text: string) => void = console.log;
  * streams, open and closed (longestMs: the longest of any). */
 export const audioStats = { frames: 0, audible: 0, underruns: 0, dropouts: 0, abrupt: 0, starvedMs: 0, longestMs: 0 };
 type AudioStats = typeof audioStats;
+/** Each dropout as it ended (all streams): when it began (page ms, performance.now()) and how
+ * long it lasted (ms), the first 256: a smoke tells a start-up dropout from one in play. */
+export const audioDrops: { t: number; ms: number }[] = [];
 /** Each open stream's latest totals, and the closed ones' added up. */
 const streamStats = new Map<unknown, AudioStats>();
 const closedStats: AudioStats = { ...audioStats };
@@ -343,7 +350,12 @@ export async function openAudio(
     if (e.data.tap) return tapped.push(e.data.tap);
     // (A report on its way when the stream closed: its totals are counted as closed already.)
     if (rings.get(countersAddr)?.node !== node) return;
-    noteStreamStats(node, e.data);
+    for (const [at, ms] of e.data.drops ?? []) {
+      if (audioDrops.length < 256) audioDrops.push({ t: Math.round(performance.now() - (c.currentTime - at) * 1000), ms: Math.round(ms) });
+    }
+    const stats = { ...e.data };
+    delete stats.drops;
+    noteStreamStats(node, stats);
   };
   node.onprocessorerror = () => report("audio: the player stopped with an error");
   node.connect(c.destination);
@@ -357,6 +369,7 @@ export async function openAudio(
   report(`audio: ring ${hex(countersAddr)}: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
     (c.state === "running" ? "" : " (tap to start)"));
   (globalThis as any).audioStats = audioStats;
+  (globalThis as any).audioDrops = audioDrops;
   (globalThis as any).audioContext = c; // for tests (tools/dx_web.mjs)
 }
 

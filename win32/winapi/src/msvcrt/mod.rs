@@ -79,6 +79,8 @@ mod retro_minor_tests;
 mod rtti;
 mod scanf;
 mod setjmp;
+#[cfg(test)]
+mod setjmp_interp_tests;
 mod startup;
 #[cfg(test)]
 mod startup_mutant_tests;

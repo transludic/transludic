@@ -27,6 +27,7 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
         0x00 => {
             let mode = al & 0x7f;
             log::info!("int 10h: set mode {mode:02x}h");
+            super::idle::mode_set();
             state().vga.set_mode(mode, al & 0x80 == 0, &mut ctx.memory);
             // The BIOS data area: the mode and its text columns.
             ctx.memory.write::<u8>(0x449, mode);
@@ -266,6 +267,7 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         // Set mode bx (bit 14: linear framebuffer, bit 15: don't clear).
         0x02 => {
             let bx = ctx.cpu.regs.get_bx();
+            super::idle::mode_set();
             if bx & 0x1ff < 0x100 {
                 state()
                     .vga
@@ -419,19 +421,25 @@ pub fn int16(ctx: &mut Context) {
     let ah = ctx.cpu.regs.get_ah();
     match ah {
         0x00 | 0x10 => {
+            super::idle::progress();
             let (scan, ascii) = wait_key(ctx);
             ctx.cpu.regs.set_ah(scan);
             ctx.cpu.regs.set_al(ascii);
         }
         0x01 | 0x11 => {
             super::hw::poll_host(ctx);
-            match state().bios_keys.front().copied() {
+            let key = state().bios_keys.front().copied();
+            match key {
                 Some((scan, ascii)) => {
+                    super::idle::progress();
                     ctx.cpu.regs.set_ah(scan);
                     ctx.cpu.regs.set_al(ascii);
                     ctx.cpu.flags.remove(runtime::Flags::ZF);
                 }
-                None => ctx.cpu.flags.insert(runtime::Flags::ZF),
+                None => {
+                    ctx.cpu.flags.insert(runtime::Flags::ZF);
+                    super::idle::poll(ctx, super::idle::Poll::Key);
+                }
             }
         }
         0x02 | 0x12 => {
@@ -466,6 +474,12 @@ pub fn int2f(ctx: &mut Context) {
         // MS Windows - enhanced mode installation check: AL = 00h, neither Windows 3+ enhanced
         // mode nor Windows/386 2.x running.
         0x1600 => ctx.cpu.regs.set_al(0),
+        // MS Windows, DPMI - release current virtual machine time slice (RBIL INT 2F/AX=1680h):
+        // AL = 00h, supported. The program is idle: wait for the next interrupt (idle.rs).
+        0x1680 => {
+            ctx.cpu.regs.set_al(0);
+            super::idle::poll(ctx, super::idle::Poll::Yield);
+        }
         // MS Windows - get device API entry point (BX = VxD ID): ES:DI = 0000h:0000h, none.
         0x1684 => {
             ctx.set_sreg(0, 0);
@@ -1121,6 +1135,8 @@ pub fn int33(ctx: &mut Context) {
             ctx.cpu.regs.set_dx(m.y as u16);
             m.seen();
             m.button_poll();
+            drop(st);
+            super::idle::poll(ctx, super::idle::Poll::Mouse);
         }
         0x0004 => {
             m.x = ctx.cpu.regs.get_cx() as i16 as i32;

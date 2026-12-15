@@ -111,7 +111,10 @@ fn imcc_with_size(ctx: &mut Context, size: u32) -> u32 {
     let gmem = crate::kernel32::GMEM::ZEROINIT | crate::kernel32::GMEM::MOVEABLE;
     let h = crate::kernel32::GlobalAlloc(ctx, gmem, size);
     if h != 0 && size >= 4 {
-        put_u32(ctx, h, size);
+        // A moveable block: its memory is GlobalLock's, not the handle.
+        let p = crate::kernel32::GlobalLock(ctx, h);
+        put_u32(ctx, p, size);
+        crate::kernel32::GlobalUnlock(ctx, h);
     }
     h
 }

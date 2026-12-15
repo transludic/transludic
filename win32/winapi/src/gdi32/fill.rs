@@ -238,6 +238,15 @@ pub(crate) fn solid_rect(
     if left >= right || top >= bottom {
         return;
     }
+    if bmp.pixels == 0 {
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) or a new memory DC's 1x1
+        // default has no pixels here: never written through guest address 0 (issue 1857).
+        crate::faked::faked!(
+            "gdi32",
+            "brush fill into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return;
+    }
     let bpp = u32::from(bmp.bit_count);
     if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
         crate::faked::faked!(
