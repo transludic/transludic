@@ -87,6 +87,20 @@ pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAtt
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
+    // A thread that made a window has a queue (Wine: server/window.c create_window,
+    // init_thread_queue).
+    for thread in [idAttach, idAttachTo] {
+        let made_window = thread != main
+            && state()
+                .windows
+                .borrow()
+                .threads
+                .values()
+                .any(|&t| t == thread);
+        if made_window {
+            state().input.borrow_mut().thread_has_queue(thread);
+        }
+    }
     let result = state().input.borrow_mut().attach_thread_input(
         (idAttach, idAttachTo),
         fAttach,
