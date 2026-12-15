@@ -648,6 +648,16 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         bottom: p.y.saturating_add(1),
     };
     super::bounds::add_clipped_bounds(hdc, rect);
+    if bitmap.pixels == 0 {
+        // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here whose 1x1
+        // bitmap has no pixels behind it: nothing to draw into (Wine draws on the screen).
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel on a screen DC (no pixels behind its bitmap): nothing drawn"
+        );
+        let [r, g, b] = color.to_rgb();
+        return COLORREF::from_rgb(r, g, b);
+    }
     let Some(pixel) = super::fill::pixel_color(hdc, &bitmap, color.0, bk, false) else {
         crate::faked::faked!(
             "gdi32",
@@ -658,9 +668,9 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
     };
     let set = super::fill::pixel_to_colorref(&bitmap, pixel);
     let (and, xor) = super::fill::rop2_masks(rop2 as u32, pixel);
-    for r in
-        super::draw_clip::DrawClip::of(hdc).rects((rect.left, rect.top, rect.right, rect.bottom))
-    {
+    // One pixel: inside the clip or not (Wine: get_clipped_rects of its 1x1 rectangle).
+    if super::draw_clip::DrawClip::of(hdc).contains(p.x, p.y) {
+        let r = (rect.left, rect.top, rect.right, rect.bottom);
         super::fill::solid_rect(&mut ctx.memory, &bitmap, r, and, xor);
     }
     set

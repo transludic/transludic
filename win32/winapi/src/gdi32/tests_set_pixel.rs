@@ -146,3 +146,68 @@ fn set_pixel_answers_what_get_pixel_reads() {
         },
     );
 }
+
+/// A screen DC (CreateDC("DISPLAY")) has a 1x1 bitmap without pixels behind it here: SetPixel
+/// answers the colour, as Wine's NtGdiSetPixel does on the screen (a 32-bit display surface:
+/// the RGB colour itself), and writes nothing, guest address 0 included. Review of 3246d39f:
+/// it answered black for every colour and wrote through address 0 at (0, 0).
+#[test]
+fn set_pixel_on_a_screen_dc() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::set_pixel_on_a_screen_dc"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            crate::guest::write_bytes(&mut ctx.memory, BUF, b"DISPLAY\0");
+            let screen = gdi32::CreateDCA(ctx, BUF, 0, 0, 0);
+            assert!(!screen.is_null());
+            crate::guest::write_bytes(&mut ctx.memory, 0, &[0x5a; 16]);
+            for c in [0x0012_3456, 0x00ff_ffff, 0] {
+                let got = gdi32::SetPixel(ctx, screen, 0, 0, gdi32::COLORREF(c));
+                assert_eq!(got.0, c);
+            }
+            assert_eq!(
+                crate::guest::bytes(&ctx.memory, 0, 16),
+                Some(&[0x5a; 16][..])
+            );
+        },
+    );
+}
+
+/// dibdrv_SetPixel draws only where the clip region allows (get_clipped_rects of the pixel's
+/// 1x1 rectangle) and answers the colour either way; a monochrome DDB maps colours through
+/// black and white (get_dib_color_table's default at 1 bpp; rgb_to_pixel_colortable: 0x808080
+/// is nearer white, 0x7f7f7f black).
+#[test]
+fn set_pixel_clip_and_mono() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::set_pixel_clip_and_mono"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let c = |v: u32| gdi32::COLORREF(v);
+        let dc = dib(ctx, -16, 32, 0, &[]);
+        let rgn = gdi32::CreateRectRgn(ctx, 2, 2, 4, 4);
+        assert_ne!(gdi32::SelectClipRgn(ctx, dc, rgn), 0);
+        assert_eq!(
+            gdi32::SetPixel(ctx, dc, 1, 1, c(0x00ab_cdef)).0,
+            0x00ab_cdef
+        );
+        assert_eq!(
+            gdi32::SetPixel(ctx, dc, 3, 3, c(0x00ab_cdef)).0,
+            0x00ab_cdef
+        );
+        assert_eq!(gdi32::SelectClipRgn(ctx, dc, gdi32::HGDIOBJ::null()), 1);
+        assert_eq!(
+            gdi32::GetPixel(ctx, dc, 1, 1),
+            0,
+            "outside the clip: untouched"
+        );
+        assert_eq!(gdi32::GetPixel(ctx, dc, 3, 3), 0x00ab_cdef);
+
+        let mono = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+        assert_eq!(
+            gdi32::SetPixel(ctx, mono, 0, 0, c(0x0080_8080)).0,
+            0x00ff_ffff
+        );
+        assert_eq!(gdi32::SetPixel(ctx, mono, 0, 0, c(0x007f_7f7f)).0, 0);
+    });
+}

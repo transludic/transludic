@@ -38,14 +38,13 @@ pub(crate) fn rop2_masks(rop2: u32, p: u32) -> (u32, u32) {
 
 /// The colour table a bitmap of 8 bits or fewer maps colours with: its own, or black and white
 /// for a monochrome device bitmap (Wine: get_dib_color_table's default for 1 bpp).
-fn color_table(bmp: &Bitmap) -> Vec<COLORREF> {
+/// Borrowed, not copied: it is looked up on every pixel colour.
+fn color_table(bmp: &Bitmap) -> &[COLORREF] {
+    static MONO: [COLORREF; 2] = [COLORREF(0), COLORREF(0x00ff_ffff)];
     if bmp.bit_count == 1 && !bmp.dib && bmp.palette.is_empty() {
-        vec![
-            COLORREF::from_rgb(0, 0, 0),
-            COLORREF::from_rgb(0xff, 0xff, 0xff),
-        ]
+        &MONO
     } else {
-        bmp.palette.to_vec()
+        &bmp.palette
     }
 }
 
@@ -104,7 +103,7 @@ fn colorref_to_pixel(bmp: &Bitmap, [r, g, b]: [u8; 3]) -> Option<u32> {
         }
         1 | 4 | 8 => {
             let table = color_table(bmp);
-            (!table.is_empty()).then(|| nearest_index(&table, [r, g, b]))
+            (!table.is_empty()).then(|| nearest_index(table, [r, g, b]))
         }
         _ => None,
     }
@@ -255,6 +254,14 @@ pub(crate) fn solid_rect(
     let (left, right) = (x0.min(x1).max(0).min(bw), x0.max(x1).max(0).min(bw));
     let (top, bottom) = (y0.min(y1).max(0).min(bh), y0.max(y1).max(0).min(bh));
     if left >= right || top >= bottom {
+        return;
+    }
+    if bmp.pixels == 0 {
+        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "fill into a bitmap without pixels (a screen DC's): nothing drawn"
+        );
         return;
     }
     let bpp = u32::from(bmp.bit_count);
