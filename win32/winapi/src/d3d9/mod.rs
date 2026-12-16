@@ -1166,7 +1166,7 @@ pub(crate) fn bind_ref(this: u32) {
         drop(state);
         return bind_ref(parent);
     }
-    o.binds += 1;
+    o.binds = o.binds.saturating_add(1);
 }
 
 /// The device lets go of a reference `bind_ref` took; the object goes once neither the
@@ -3159,13 +3159,17 @@ pub fn D3DPERF_BeginEvent(_ctx: &mut Context, _col: u32, _wszName: u32) -> i32 {
 }
 
 /// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_EndEvent
 #[win32_derive::dllexport]
 pub fn D3DPERF_EndEvent(_ctx: &mut Context) -> i32 {
     note("D3DPERF_EndEvent");
-    PERF_EVENT_LEVEL.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1
+    PERF_EVENT_LEVEL
+        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_sub(1)
 }
 
 /// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_GetStatus
 #[win32_derive::dllexport]
 pub fn D3DPERF_GetStatus(_ctx: &mut Context) -> u32 {
     note("D3DPERF_GetStatus");
@@ -3173,6 +3177,7 @@ pub fn D3DPERF_GetStatus(_ctx: &mut Context) -> u32 {
 }
 
 /// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_QueryRepeatFrame
 #[win32_derive::dllexport]
 pub fn D3DPERF_QueryRepeatFrame(_ctx: &mut Context) -> u32 {
     note("D3DPERF_QueryRepeatFrame");
@@ -3180,18 +3185,21 @@ pub fn D3DPERF_QueryRepeatFrame(_ctx: &mut Context) -> u32 {
 }
 
 /// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetMarker
 #[win32_derive::dllexport]
 pub fn D3DPERF_SetMarker(_ctx: &mut Context, _col: u32, _wszName: u32) {
     note("D3DPERF_SetMarker");
 }
 
 /// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetRegion
 #[win32_derive::dllexport]
 pub fn D3DPERF_SetRegion(_ctx: &mut Context, _col: u32, _wszName: u32) {
     note("D3DPERF_SetRegion");
 }
 
 /// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetOptions
 #[win32_derive::dllexport]
 pub fn D3DPERF_SetOptions(_ctx: &mut Context, _dwOptions: u32) {
     note("D3DPERF_SetOptions");
@@ -3904,6 +3912,7 @@ pub mod IDirect3DDevice9 {
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::GetAvailableTextureMem ");
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_GetAvailableTextureMem
         available_texture_mem(&lock())
     }
 
