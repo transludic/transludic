@@ -228,6 +228,59 @@ fn numpad_scan_codes_follow_numlock() {
             assert_eq!(down(ctx), [VK_NUMPAD4]);
             send(ctx, 0, 0x4b, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
             assert_eq!(pump(ctx), [(WM_KEYUP, VK_NUMPAD4 as u32, UP | 0x004b_0001)]);
+            // Shift held un-NumLocks the keypad (Wine: server/queue.c queue_keyboard_message,
+            // "send numpad vkeys if NumLock is active" and VK_SHIFT up): VK_LEFT, no character.
+            send(ctx, VK_SHIFT as u16, 0, 0);
+            pump(ctx);
+            send(ctx, 0, 0x4b, KEYEVENTF_SCANCODE);
+            assert_eq!(pump(ctx), [(WM_KEYDOWN, VK_LEFT as u32, 0x004b_0001)]);
+            send(ctx, 0, 0x4b, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
+            send(ctx, VK_SHIFT as u16, 0, KEYEVENTF_KEYUP);
+            pump(ctx);
+        },
+    );
+}
+
+/// One SendInput array: NumLock pressed and released, then the keypad's 4. Wine's server takes
+/// the INPUTs in order (server/queue.c queue_keyboard_message per input), so the 4 sees
+/// NumLock on: VK_NUMPAD4. And NumLock pressed again in the next array, then the 4: VK_LEFT.
+#[test]
+fn numlock_within_one_send_input() {
+    in_own_process(
+        concat!(module_path!(), "::numlock_within_one_send_input"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            pump(ctx);
+            let keys: [(u16, u32); 4] = [
+                (0x45, KEYEVENTF_SCANCODE),
+                (0x45, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP),
+                (0x4b, KEYEVENTF_SCANCODE),
+                (0x4b, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP),
+            ];
+            let send_all = |ctx: &mut Context| {
+                for (i, (scan, flags)) in (0u32..).zip(keys) {
+                    let at = INPUTS + i * 28;
+                    ctx.memory.write::<u32>(at, 1); // INPUT_KEYBOARD
+                    ctx.memory.write::<u32>(at + 4, u32::from(scan) << 16);
+                    ctx.memory.write::<u32>(at + 8, flags);
+                    ctx.memory.write::<u32>(at + 12, 0);
+                    ctx.memory.write::<u32>(at + 16, 0);
+                }
+                assert_eq!(SendInput(ctx, 4, INPUTS, 28), 4);
+            };
+            send_all(ctx);
+            let msgs = pump(ctx);
+            assert!(
+                msgs.contains(&(WM_KEYDOWN, VK_NUMPAD4 as u32, 0x004b_0001)),
+                "{msgs:x?}"
+            );
+            send_all(ctx);
+            let msgs = pump(ctx);
+            assert!(
+                msgs.contains(&(WM_KEYDOWN, VK_LEFT as u32, 0x004b_0001)),
+                "{msgs:x?}"
+            );
         },
     );
 }

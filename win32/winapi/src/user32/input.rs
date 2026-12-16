@@ -1391,7 +1391,9 @@ fn scan_vkey(scan: u8, extended: bool) -> u8 {
 // whole wScan, or its low byte with VK_PACKET: 1206-1213, 1275-1282); with another vkey an
 // ordinary key with the scan code's low byte (1257-1273). Neither makes WM_INPUT (1576).
 // With NumLock on, the keypad's scan codes without the extended flag are its digits (1293-1314;
-// Wine: the cursor keys). Not modelled: shift held inverts that (Windows' "fake shift").
+// Wine: the cursor keys), unless shift is held (Wine: server/queue.c queue_keyboard_message;
+// Windows' "fake shift" up/down around the key isn't modelled). NumLock and shift are read as
+// each INPUT comes: SendInput takes the keys before a scan code in (see there).
 fn key_input(vk: u16, scan: u16, flags: u32) -> Option<Injected> {
     let up = flags & KEYEVENTF_KEYUP != 0;
     let message = |vkey: u8, scancode: u8, extended: bool| {
@@ -1423,9 +1425,17 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> Option<Injected> {
         });
     }
     let vkey = if flags & KEYEVENTF_SCANCODE != 0 {
-        let numlock = state().input.borrow().key_state(0x90) & KEY_TOGGLED != 0;
+        // Wine: server/queue.c queue_keyboard_message: the keypad's digits with NumLock on
+        // and no shift held (shift un-NumLocks the keypad: its cursor keys).
+        let (numlock, shift) = {
+            let input = state().input.borrow();
+            (
+                input.key_state(0x90) & KEY_TOGGLED != 0,
+                input.key_state(0x10) & KEY_DOWN != 0,
+            )
+        };
         let v = match numpad_digit(scancode) {
-            Some(digit) if numlock && !extended => digit,
+            Some(digit) if numlock && !shift && !extended => digit,
             _ => scan_vkey(scancode, extended),
         };
         // (map_scan_to_kbd_vkey: the extended flag is the scan code's own.)
@@ -1620,7 +1630,15 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
                     out.extend(inputs.into_iter().map(|m| Injected::Host(m, false)));
                 }
             }
-            1 => out.extend(key_input(read(4) as u16, (read(4) >> 16) as u16, read(8))),
+            1 => {
+                let flags = read(8);
+                if flags & KEYEVENTF_SCANCODE != 0 {
+                    // A keypad scan code follows NumLock and shift as the INPUTs before it
+                    // left them (Wine: server/queue.c takes each INPUT in order).
+                    inject(std::mem::take(&mut out));
+                }
+                out.extend(key_input(read(4) as u16, (read(4) >> 16) as u16, flags))
+            }
             2 => {
                 inject(out);
                 crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
