@@ -744,8 +744,8 @@ pub(crate) fn hwnd_floor() -> u32 {
 /// Whether window number `hwnd` is in this process's range.
 fn owns(hwnd: u32) -> bool {
     let pid = super::extra::current_process_id();
-    let span = if pid <= 0x100 { 0x1f_0000 } else { 0x1_0000 };
-    hwnd.wrapping_sub(hwnd_floor_of(pid)).wrapping_sub(1) < span - 1
+    let span: u32 = if pid <= 0x100 { 0x1f_0000 } else { 0x1_0000 };
+    hwnd.wrapping_sub(hwnd_floor_of(pid)).wrapping_sub(1) < span.wrapping_sub(1)
 }
 
 /// A request's window (its first word) is this process's.

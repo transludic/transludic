@@ -939,7 +939,10 @@ pub fn create_window_ex(
     };
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(crate::kernel32::xproc::hwnd_floor()) + 4;
+        ws.next_hwnd = ws
+            .next_hwnd
+            .max(crate::kernel32::xproc::hwnd_floor())
+            .wrapping_add(4);
         let hwnd = ws.next_hwnd;
         ws.windows.insert(
             hwnd,
@@ -2627,7 +2630,10 @@ pub fn create_dialog(
     }
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(crate::kernel32::xproc::hwnd_floor()) + 4;
+        ws.next_hwnd = ws
+            .next_hwnd
+            .max(crate::kernel32::xproc::hwnd_floor())
+            .wrapping_add(4);
         let hwnd = ws.next_hwnd;
         ws.windows.insert(
             hwnd,
