@@ -100,6 +100,7 @@ impl Window {
     }
 
     /// Whether the window's GDI pixels stay off the screen.
+    /// (gdi_hidden_now: the host window's.)
     /// - A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels (a
     ///   background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
     ///   StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
@@ -460,6 +461,22 @@ impl State {
     }
 }
 
+/// The single host window (a RegisterClass class without THESEUS_CLASS_WINDOWS) is made without
+/// its creation messages: Windows sends WM_GETMINMAXINFO (a WS_THICKFRAME or overlapped window), WM_NCCREATE, WM_NCCALCSIZE and WM_CREATE,
+/// then WM_SIZE (the client size) and WM_MOVE before CreateWindowEx returns; for WS_MAXIMIZE the
+/// size is SIZE_MAXIMIZED, and WS_VISIBLE adds WM_SHOWWINDOW, WM_ACTIVATE and WM_SETFOCUS
+/// (RollerCoaster Tycoon 2's style has both). A program that
+/// takes its client size from that WM_SIZE sees 0 (RollerCoaster Tycoon 2: "Unable to start game
+/// in a minimised state", deusex-web issue 1907); THESEUS_CLASS_WINDOWS=1 (wnd.rs) sends them.
+/// Sending them here too would change what every title on this path sees, so it is logged instead.
+// Wine: dlls/win32u/window.c NtUserCreateWindowEx (WM_GETMINMAXINFO, WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE, "send the size messages": WM_SIZE, WM_MOVE; WS_MAXIMIZE, WS_VISIBLE show)
+fn legacy_creation_messages_faked() {
+    crate::faked::faked!(
+        "user32",
+        "CreateWindowEx: a RegisterClass window (single host window) gets no creation messages: WM_GETMINMAXINFO (WS_THICKFRAME or not popup/child), WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE, WM_SIZE, WM_MOVE, and for WS_VISIBLE/WS_MAXIMIZE styles SIZE_MAXIMIZED, WM_SHOWWINDOW, WM_ACTIVATE, WM_SETFOCUS (THESEUS_CLASS_WINDOWS=1 sends them)"
+    );
+}
+
 // Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx)
 #[win32_derive::dllexport]
 pub fn CreateWindowExA(
@@ -513,6 +530,7 @@ pub fn CreateWindowExA(
         height: nHeight.value(),
     });
     super::menu::set_host_menu(hwnd.to_raw(), menu);
+    legacy_creation_messages_faked();
     hwnd
 }
 
@@ -568,6 +586,7 @@ pub fn CreateWindowExW(
         height: nHeight.value(),
     });
     super::menu::set_host_menu(hwnd.to_raw(), menu);
+    legacy_creation_messages_faked();
     hwnd
 }
 
@@ -992,6 +1011,20 @@ pub fn DefWindowProcW(
             return r;
         }
     }
+    // A dialog's push button under THE SWITCH's real mode clicks (dialog_canvas::button_proc;
+    // switched off, None: the stand-in as before).
+    let raw = match &msg {
+        Ok(WM::LBUTTONDOWN) => 0x0201,
+        Ok(WM::LBUTTONUP) => 0x0202,
+        Ok(WM::KEYDOWN) => 0x0100,
+        Ok(WM::KEYUP) => 0x0101,
+        Ok(_) => 0,
+        Err(r) => *r,
+    };
+    if let Some(r) = super::dialog_canvas::button_proc(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam)
+    {
+        return r;
+    }
     let msg = match msg {
         Ok(msg) => msg,
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
@@ -1037,9 +1070,16 @@ pub fn DefWindowProcW(
             if super::hooks::call_hooks(_ctx, WH_CBT, HCBT_SYSCOMMAND, _wParam, _lParam) != 0 {
                 return 0;
             }
+            // SC_CLOSE: WM_CLOSE sent (Wine: handle_sys_command SC_CLOSE; a dialog's DefDlgProc
+            // makes it IDCANCEL).
+            const SC_CLOSE: u32 = 0xf060;
+            const WM_CLOSE: u32 = 0x0010;
+            if _wParam & 0xfff0 == SC_CLOSE {
+                return super::wnd::send_message(_ctx, _hWnd.to_raw(), WM_CLOSE, 0, 0);
+            }
             crate::faked::faked!(
                 "user32",
-                "DefWindowProc(WM_SYSCOMMAND): the system command isn't carried out"
+                "DefWindowProc(WM_SYSCOMMAND): the system command isn't carried out (SC_CLOSE is)"
             );
             return 0;
         }
@@ -1060,7 +1100,8 @@ pub fn DefWindowProcW(
     // BeginPaint/EndPaint).
     if let WM::PAINT = msg {
         if let Some((hdc, _, _)) = super::paint::begin_paint(_ctx, _hWnd.to_raw()) {
-            gdi32::lock().release_dc(HDC::from_raw(hdc));
+            // (EndPaint: the DCE goes back, so an own DC stays and a cache one is reused.)
+            super::dce::release_dc(_ctx, HDC::from_raw(hdc), true);
         }
     }
     0
@@ -1277,8 +1318,8 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
         crate::guest::bad_pointer("EndPaint", lpPaint.addr);
         return false;
     };
-    // (flush_window_surfaces: what was drawn shows.)
-    gdi32::lock().release_dc(paint.hdc);
+    // (flush_window_surfaces: what was drawn shows.) release_dc(hwnd, ps->hdc, TRUE).
+    super::dce::release_dc(ctx, paint.hdc, true);
     let window = state().window.borrow().clone();
     if let Some(window) = window {
         window.borrow_mut().flush(ctx);
@@ -1286,46 +1327,93 @@ pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bo
     true
 }
 
-// Wine: dlls/user32/painting.c GetDC (win32u dce.c NtUserGetDCEx): a DC drawing into the
-// window's surface, which ReleaseDC (or a message wait, flush_window_surfaces) shows.
+// Wine: dlls/user32/painting.c GetDC (win32u dce.c NtUserGetDC): NULL is the screen's
+// (DCX_CACHE | DCX_WINDOW), a window's is got with DCX_USESTYLE (dce.rs: its own, its class's
+// or a cache DC).
 #[win32_derive::dllexport]
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
-    if hWnd.is_null() || hWnd.to_raw() == DESKTOP_HWND {
+    if hWnd.is_null() {
+        return super::dce::get_dc_ex(ctx, 0, 0, super::dce::DCX_CACHE | super::dce::DCX_WINDOW);
+    }
+    super::dce::get_dc_ex(ctx, hWnd.to_raw(), 0, super::dce::DCX_USESTYLE)
+}
+
+/// A display DC (GetDC(NULL)'s): a memory DC that is OBJ_DC, whose visible area is the screen.
+fn display_dc(ctx: &mut Context) -> HDC {
+    let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+    if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+        dc.display = true;
+    }
+    hdc
+}
+
+/// A new DC for a DCE of `hwnd` (dce.rs): one drawing into the window's surface, which
+/// ReleaseDC (or a message wait, flush_window_surfaces) shows.
+pub(crate) fn new_window_dc(ctx: &mut Context, hwnd: u32) -> HDC {
+    if hwnd == 0 || hwnd == DESKTOP_HWND {
         // The screen: only used as a reference DC (device caps, CreateDIBSection), so a
         // memory DC will do; a display DC all the same (GetObjectType: OBJ_DC, as Wine's).
-        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
-        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-            dc.display = true;
-        }
-        return hdc;
+        return display_dc(ctx);
     }
-
     let state = state();
     let window = state.window.borrow();
     let Some(window) = window.as_ref() else {
         // No host window yet: a reference DC (nothing is shown).
         crate::faked::faked!(
             "user32",
-            "GetDC of a window before the host window: a display DC (the screen's area), not the window's"
+            "GetDC of a window before the host window: a DC with no pixels (its visible area is the window's client area)"
         );
-        // (A display DC as GetDC(NULL)'s, so its visible area (GetClipBox) is the screen, not
-        // the 1x1 placeholder bitmap.)
+        drop(window);
         let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
         if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-            dc.display = true;
+            dc.hwnd = hwnd;
         }
         return hdc;
     };
     let mut window = window.borrow_mut();
-
     let pixels = window.ensure_pixels(ctx);
     let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
-
     let mut lock = gdi32::lock();
     let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
     let mut dc = DC::new(hbitmap, bitmap);
-    dc.hwnd = hWnd.to_raw();
+    dc.hwnd = hwnd;
     lock.dcs.add(dc)
+}
+
+/// A kept DC (an own, class or reused cache DC) follows its window's pixels: a resized host
+/// window has new ones.
+pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
+    if hwnd == 0 || hwnd == DESKTOP_HWND {
+        return;
+    }
+    let state = state();
+    let window = state.window.borrow();
+    let Some(window) = window.as_ref() else {
+        return;
+    };
+    let mut window = window.borrow_mut();
+    let current = gdi32::lock().dcs.get(hdc).map(|dc| {
+        (
+            dc.display,
+            dc.bitmap.1.width,
+            dc.bitmap.1.height,
+            dc.bitmap.1.pixels,
+        )
+    });
+    let Some((display, w, h, px)) = current else {
+        return;
+    };
+    let pixels = window.ensure_pixels(ctx);
+    if !display && w == window.width && h == window.height && px == pixels {
+        return;
+    }
+    let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
+    let mut lock = gdi32::lock();
+    let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
+    if let Some(dc) = lock.dcs.get_mut(hdc) {
+        dc.bitmap = (hbitmap, bitmap);
+        dc.display = false;
+    }
 }
 
 /// GetWindowDC: a DC for the whole window, frame included. Our windows have no non-client
@@ -1349,7 +1437,12 @@ pub fn GetWindowDC(ctx: &mut Context, hWnd: HWND) -> HDC {
             return HDC::null();
         }
     }
-    GetDC(ctx, hWnd)
+    super::dce::get_dc_ex(
+        ctx,
+        hWnd.to_raw(),
+        0,
+        super::dce::DCX_USESTYLE | super::dce::DCX_WINDOW,
+    )
 }
 
 /// Whether `hwnd` is a live window: one CreateWindowEx registered, or the host window
@@ -1362,17 +1455,17 @@ pub fn window_exists(hwnd: u32) -> bool {
 
 #[win32_derive::dllexport]
 pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
-    // The screen's DC (GetDC of 0 or the desktop) is a memory DC with no window to show: Deus
-    // Ex's launcher releases one before it has a window (it panicked unwrapping the missing
-    // window). Wine: dlls/win32u/dce.c release_dc (1 for a DC in use; ours is always 1).
+    // Wine: dlls/win32u/dce.c NtUserReleaseDC -> release_dc: TRUE for a DCE in use (whatever
+    // window is named), FALSE for anything else (0, a released cache DC, a memory DC). What was
+    // drawn shows (the screen's DC has no window to show: Deus Ex's launcher releases one
+    // before it has a window).
     if !hWnd.is_null() && hWnd.to_raw() != DESKTOP_HWND {
         let window = user32::state().window.borrow();
         if let Some(window) = window.as_ref() {
             window.borrow_mut().flush(ctx);
         }
     }
-    gdi32::lock().release_dc(hDC);
-    1 // success
+    super::dce::release_dc(ctx, hDC, false) as i32
 }
 
 #[win32_derive::dllexport]
@@ -1489,10 +1582,20 @@ pub fn SetWindowPos(
         super::take_host_window(ctx, hWnd.to_raw());
     }
     // Wine: dlls/win32u/window.c set_window_pos: without SWP_NOACTIVATE (or SWP_HIDEWINDOW), a
-    // top-level window that isn't minimized is made the foreground one (a child's
-    // WM_CHILDACTIVATE isn't sent).
+    // child window is sent WM_CHILDACTIVATE (DefMDIChildProc activates on it; issue 1805), and a
+    // top-level window that isn't minimized is made the foreground one.
     if uFlags & (SWP_NOACTIVATE | SWP_HIDEWINDOW) == 0 {
-        super::activate::activate_shown(ctx, hWnd.to_raw(), false);
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_POPUP: u32 = 0x8000_0000;
+        const WM_CHILDACTIVATE: u32 = 0x0022;
+        let h = hWnd.to_raw();
+        let child = super::activate::style_vis(h)
+            .is_some_and(|(style, _)| style & (WS_CHILD | WS_POPUP) == WS_CHILD);
+        if child {
+            super::wnd::send_message(ctx, h, WM_CHILDACTIVATE, 0, 0);
+        } else {
+            super::activate::activate_shown(ctx, h, false);
+        }
     }
     true
 }
@@ -1855,6 +1958,28 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
         .is_some()
 }
 
+/// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the current
+/// cursor (GetCursor's), CURSOR_SHOWING while the ShowCursor count is >= 0, and the cursor's
+/// screen position (GetCursorPos). Like Wine, cbSize isn't checked.
+#[win32_derive::dllexport]
+pub fn GetCursorInfo(ctx: &mut Context, pci: u32) -> bool {
+    const CURSOR_SHOWING: u32 = 1;
+    if pci == 0 {
+        return false;
+    }
+    // As Wine: hCursor and flags first, then the position (GetCursorPos).
+    let showing = state().input.borrow().mouse.show_count >= 0;
+    let cursor = GetCursor(ctx);
+    let flags = if showing { CURSOR_SHOWING } else { 0 };
+    let fields = Ptr::<u32>::new(pci.wrapping_add(4))
+        .write(&mut ctx.memory, flags)
+        .is_some()
+        && Ptr::<u32>::new(pci.wrapping_add(8))
+            .write(&mut ctx.memory, cursor)
+            .is_some();
+    fields && GetCursorPos(ctx, Ptr::new(pci.wrapping_add(12)))
+}
+
 #[win32_derive::dllexport]
 pub fn MapWindowPoints(
     ctx: &mut Context,
@@ -2009,7 +2134,7 @@ const MWMO_WAITALL: u32 = 1;
 const MWMO_ALERTABLE: u32 = 2;
 const MWMO_INPUTAVAILABLE: u32 = 4;
 
-fn msg_wait(
+pub(super) fn msg_wait(
     ctx: &mut Context,
     nCount: u32,
     pHandles: Ptr<u32>,
@@ -2129,4 +2254,10 @@ fn msg_wait(
             crate::kernel32::Sleep(ctx, left);
         }
     }
+}
+
+/// Whether the host window's GDI pixels stay off the screen now (Window::gdi_hidden).
+pub(crate) fn gdi_hidden_now() -> bool {
+    let host = state().window.borrow().clone();
+    host.is_some_and(|h| h.borrow().gdi_hidden())
 }

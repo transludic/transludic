@@ -1,9 +1,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32, stub};
-
-const ERROR_FILE_NOT_FOUND: u32 = 2;
+use crate::{Ptr, kernel32};
 
 /// The thread's last error is its TEB's LastErrorValue, as on Windows: code may read and write
 /// it there directly (Wine's own headers inline GetLastError/SetLastError that way). Builtins
@@ -748,28 +746,4 @@ pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
             0
         }
     }
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetPrivateProfileIntW(
-    _ctx: &mut Context,
-    _lpAppName: Ptr<u16>,
-    _lpKeyName: Ptr<u16>,
-    nDefault: i32,
-    _lpFileName: Ptr<u16>,
-) -> i32 {
-    stub!(nDefault)
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetPrivateProfileStringW(
-    _ctx: &mut Context,
-    _lpAppName: Ptr<u16>,
-    _lpKeyName: Ptr<u16>,
-    _lpDefault: Ptr<u16>,
-    _lpReturnedString: Ptr<u16>,
-    _nSize: u32,
-    _lpFileName: Ptr<u16>,
-) -> u32 {
-    stub!(ERROR_FILE_NOT_FOUND)
 }

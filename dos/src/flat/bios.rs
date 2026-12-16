@@ -27,6 +27,7 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
         0x00 => {
             let mode = al & 0x7f;
             log::info!("int 10h: set mode {mode:02x}h");
+            super::idle::mode_set();
             state().vga.set_mode(mode, al & 0x80 == 0, &mut ctx.memory);
             // The BIOS data area: the mode and its text columns.
             ctx.memory.write::<u8>(0x449, mode);
@@ -267,11 +268,13 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         0x02 => {
             let bx = ctx.cpu.regs.get_bx();
             if bx & 0x1ff < 0x100 {
+                super::idle::mode_set();
                 state()
                     .vga
                     .set_mode(bx as u8 & 0x7f, bx & 0x8000 == 0, &mut ctx.memory);
                 true
             } else if let Some((mode, width, height)) = mode_of(bx) {
+                super::idle::mode_set();
                 // Without bit 14: banked, through window A (4F05h).
                 let v = Vesa {
                     mode,
@@ -419,19 +422,25 @@ pub fn int16(ctx: &mut Context) {
     let ah = ctx.cpu.regs.get_ah();
     match ah {
         0x00 | 0x10 => {
+            super::idle::progress();
             let (scan, ascii) = wait_key(ctx);
             ctx.cpu.regs.set_ah(scan);
             ctx.cpu.regs.set_al(ascii);
         }
         0x01 | 0x11 => {
             super::hw::poll_host(ctx);
-            match state().bios_keys.front().copied() {
+            let key = state().bios_keys.front().copied();
+            match key {
                 Some((scan, ascii)) => {
+                    super::idle::progress();
                     ctx.cpu.regs.set_ah(scan);
                     ctx.cpu.regs.set_al(ascii);
                     ctx.cpu.flags.remove(runtime::Flags::ZF);
                 }
-                None => ctx.cpu.flags.insert(runtime::Flags::ZF),
+                None => {
+                    ctx.cpu.flags.insert(runtime::Flags::ZF);
+                    super::idle::poll(ctx, super::idle::Poll::Key);
+                }
             }
         }
         0x02 | 0x12 => {
@@ -466,6 +475,12 @@ pub fn int2f(ctx: &mut Context) {
         // MS Windows - enhanced mode installation check: AL = 00h, neither Windows 3+ enhanced
         // mode nor Windows/386 2.x running.
         0x1600 => ctx.cpu.regs.set_al(0),
+        // MS Windows, DPMI - release current virtual machine time slice (RBIL INT 2F/AX=1680h):
+        // AL = 00h, supported. The program is idle: wait for the next interrupt (idle.rs).
+        0x1680 => {
+            ctx.cpu.regs.set_al(0);
+            super::idle::poll(ctx, super::idle::Poll::Yield);
+        }
         // MS Windows - get device API entry point (BX = VxD ID): ES:DI = 0000h:0000h, none.
         0x1684 => {
             ctx.set_sreg(0, 0);
@@ -672,6 +687,9 @@ pub struct Mouse {
     /// Fractions of a pixel carried between motions, and the host time (ms) of the last one.
     frac: (f32, f32),
     last_ms: Option<u32>,
+    /// Whether the last motion was doubled: a motion at the same host time as it (a batch split
+    /// by a button) takes the same decision rather than looking instantaneous (issue 1868).
+    last_double: bool,
     /// Buttons pressed that the program hasn't read yet (0003h, 0005h, the handler), and
     /// releases held back until it has: a tap's press and release can come in one host batch, or
     /// faster than a slow program polls 0003h (a frame at 5 fps), and a program that polls the
@@ -722,6 +740,7 @@ impl Default for Mouse {
             threshold: 64,
             frac: (0.0, 0.0),
             last_ms: None,
+            last_double: false,
             unseen: 0,
             held_up: 0,
             reads_counters: false,
@@ -741,13 +760,21 @@ impl Mouse {
     pub fn motion_at(&mut self, dx: i32, dy: i32, now: u32) {
         self.mickeys.0 += dx;
         self.mickeys.1 += dy;
-        let dt = self
-            .last_ms
-            .map_or(u32::MAX, |t| now.wrapping_sub(t))
-            .max(1);
+        let dt = self.last_ms.map_or(u32::MAX, |t| now.wrapping_sub(t));
         self.last_ms = Some(now);
-        let speed = ((dx.abs().max(dy.abs()) as u64) * 1000 / dt as u64) as u32;
-        let double = if speed > self.threshold { 2.0 } else { 1.0 };
+        let speed = u64::from(dx.unsigned_abs().max(dy.unsigned_abs()))
+            .saturating_mul(1000)
+            .checked_div(u64::from(dt.max(1)))
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
+        // Same host time as the last motion: part of its report, split off (by a button).
+        let doubled = if dt == 0 {
+            self.last_double
+        } else {
+            speed > self.threshold
+        };
+        self.last_double = doubled;
+        let double = if doubled { 2.0 } else { 1.0 };
         let sx = 8.0 / self.ratio.0 as f32 * self.sensitivity.0 as f32 / 50.0 * double;
         let sy = 16.0 / self.ratio.1 as f32 * self.sensitivity.1 as f32 / 50.0 * double;
         let fx = self.frac.0 + dx as f32 * sx;
@@ -759,6 +786,13 @@ impl Mouse {
         self.y = (self.y + py).clamp(self.range_y.0, self.range_y.1);
         if (self.x, self.y) != (ox, oy) || dx != 0 || dy != 0 {
             self.events |= 1;
+        }
+        if mouse_trace() {
+            log::info!(
+                "mouse: motion t={now} dt={dt} d=({dx},{dy}) speed={speed} x{double} -> ({},{})",
+                self.x,
+                self.y
+            );
         }
     }
 
@@ -983,6 +1017,13 @@ impl Mouse {
     }
 }
 
+/// THESEUS_DOS_MOUSE_TRACE=1: log each motion the driver takes (its speed and whether it was
+/// doubled), each 0003h read and each handler call (issue 1868).
+pub fn mouse_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DOS_MOUSE_TRACE").is_some_and(|v| v != "0"))
+}
+
 /// Call the program's mouse event handler (000Ch) if events it asked for happened: a far
 /// call (it returns with retf) with AX = the events, BX the buttons, CX/DX the position, SI/DI
 /// the motion counters (RBIL INT 33/AX=000Ch). Not again while one runs.
@@ -990,6 +1031,12 @@ pub fn mouse_events(ctx: &mut Context) {
     static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
         // One runs: the events wait for the next call after it.
+        return;
+    }
+    // A flat program's real-mode code runs in the interpreter (DPMI 0300h-0302h, a reflected
+    // IRQ): its handler is protected-mode code, which can't be called from there as a real-mode
+    // far call (issue 1725). The events wait until the real-mode code is done.
+    if super::dpmi::in_real_code() {
         return;
     }
     let call = {
@@ -1016,6 +1063,12 @@ pub fn mouse_events(ctx: &mut Context) {
     let Some((events, buttons, x, y, mickeys, seg, ofs)) = call else {
         return;
     };
+    if mouse_trace() {
+        log::info!(
+            "mouse: handler t={} events={events:x} buttons={buttons} at ({x},{y}) mickeys {mickeys:?}",
+            host::host().time()
+        );
+    }
     if RUNNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1069,15 +1122,29 @@ pub fn int33(ctx: &mut Context) {
         // Hide it.
         0x0002 => m.cursor_flag -= 1,
         0x0003 => {
+            if mouse_trace() {
+                log::info!(
+                    "mouse: 0003h t={} -> ({},{}) buttons {}",
+                    host::host().time(),
+                    m.x,
+                    m.y,
+                    m.buttons
+                );
+            }
             ctx.cpu.regs.set_bx(m.buttons);
             ctx.cpu.regs.set_cx(m.x as u16);
             ctx.cpu.regs.set_dx(m.y as u16);
             m.seen();
             m.button_poll();
+            drop(st);
+            super::idle::poll(ctx, super::idle::Poll::Mouse);
         }
         0x0004 => {
             m.x = ctx.cpu.regs.get_cx() as i16 as i32;
             m.y = ctx.cpu.regs.get_dx() as i16 as i32;
+            if mouse_trace() {
+                log::info!("mouse: 0004h to ({},{})", m.x, m.y);
+            }
         }
         0x0005 | 0x0006 => {
             let b = (ctx.cpu.regs.get_bx() as usize).min(2);
@@ -1138,11 +1205,21 @@ pub fn int33(ctx: &mut Context) {
                 (ctx.cpu.regs.get_cx() as i32).max(1),
                 (ctx.cpu.regs.get_dx() as i32).max(1),
             );
+            let ratio = m.ratio;
+            drop(st);
+            super::info_once(format!(
+                "int 33h 000fh: mickey ratio {ratio:?} per 8 pixels"
+            ));
         }
         // Double-speed threshold (0013h): DX mickeys a second, 0 the default (64).
         0x0013 => {
             let t = ctx.cpu.regs.get_dx() as u32;
             m.threshold = if t == 0 { 64 } else { t };
+            let t = m.threshold;
+            drop(st);
+            super::info_once(format!(
+                "int 33h 0013h: double-speed threshold {t} mickeys/s"
+            ));
         }
         // Set sensitivity (001Ah): BX horizontal, CX vertical (1-100), DX the double-speed
         // threshold's.

@@ -245,9 +245,11 @@ fn init_lights(
                 ..Default::default()
             };
             let pos = [fl(l, 13), fl(l, 14), fl(l, 15), 1.0];
-            // wined3d keeps the negated direction (towards the light: wined3d_light_set's
-            // constants.direction), which compute_light's dot products expect.
-            let dir = [-fl(l, 16), -fl(l, 17), -fl(l, 18), 0.0];
+            // wined3d_light_state_set_light's constants.direction: negated (towards the light)
+            // for a directional light only; a spot light keeps its own direction, which
+            // compute_light's cone test (t = -dot(towards the light, direction)) expects.
+            let along = [fl(l, 16), fl(l, 17), fl(l, 18), 0.0];
+            let dir = [-along[0], -along[1], -along[2], 0.0];
             match want {
                 3 => {
                     let d = vec4_transform(dir, view);
@@ -256,7 +258,7 @@ fn init_lights(
                 1 => t.position = vec4_transform(pos, view),
                 2 => {
                     t.position = vec4_transform(pos, view);
-                    let d = vec4_transform(dir, view);
+                    let d = vec4_transform(along, view);
                     t.direction = normalise([d[0], d[1], d[2]]);
                 }
                 _ => {
@@ -624,6 +626,62 @@ pub(super) fn process_vertices(
             ctx,
             dst.wrapping_add(dest.wrapping_add(i).wrapping_mul(VSIZE)),
             &out,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Expected values: Wine's dlls/ddraw/tests/ddraw1.c test_specular_lighting,
+    //! expected_spot_local (Windows' colours; compare_color tolerance 1).
+    use super::*;
+
+    #[test]
+    fn spot_light_lights_along_its_direction() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::spot_light_lights_along_its_direction"),
+            || {
+                // ddraw1.c's spot: D3DLIGHT2 colour (1, 1, 1, 0) at the origin pointing at +z,
+                // range 100, falloff 1, attenuation (0, 0, 1), theta pi/12, phi pi/3.
+                let one = 1.0f32.to_bits();
+                let pi = std::f32::consts::PI;
+                // dwLightType, dcvColor (5..9), dvDirection.z (18), dvRange, dvFalloff,
+                // dvAttenuation0..2 (21..24), dvTheta, dvPhi.
+                #[rustfmt::skip]
+                let l7: [u32; 26] = [
+                    2, 0, 0, 0, 0, one, one, one, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, one,
+                    100.0f32.to_bits(), one, 0, 0, one, (pi / 12.0).to_bits(), (pi / 3.0).to_bits(),
+                ];
+                crate::d3dim::device::set_light(0, &l7);
+                crate::d3dim::device::light_enable(0, true);
+                #[rustfmt::skip]
+                let id = [
+                    1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ];
+                // D3DRENDERSTATE_LOCALVIEWER (142) on, as by default.
+                let rs = |s: u32| u32::from(s == 142);
+                let mut ls = init_lights(&rs, true, &id, &id);
+                // The 5x5 grid's vertices at z = 1 (normal -z) under the pixels the test reads;
+                // material power 30, specular (1, 1, 1).
+                for (x, y, want) in [
+                    (0.0f32, 0.0f32, 0xfau32),
+                    (0.0, 0.5, 0x02),
+                    (0.5, 0.0, 0x02),
+                    (-0.5, 0.0, 0x02),
+                    (0.0, -0.5, 0x02),
+                    (0.5, 0.5, 0x00),
+                    (-0.5, -0.5, 0x00),
+                ] {
+                    ls.position = [x, y, 1.0, 1.0];
+                    let (_, _, specular) = compute_light(&ls, Some([0.0, 0.0, -1.0]), 30.0);
+                    let got = d3dcolor(specular) & 0xff;
+                    assert!(
+                        got.abs_diff(want) <= 1,
+                        "spot specular at ({x}, {y}): {got:#04x}, Windows {want:#04x}"
+                    );
+                }
+            },
         );
     }
 }

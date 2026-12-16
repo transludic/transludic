@@ -7,7 +7,7 @@
 use runtime::{ContFn, Context};
 
 /// The reserved entries: (address, builtin).
-fn entries() -> [(u32, ContFn); 11] {
+fn entries() -> [(u32, ContFn); 12] {
     [
         (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
         (
@@ -17,6 +17,10 @@ fn entries() -> [(u32, ContFn); 11] {
         (
             crate::kernel32::SEH_NESTED_HANDLER,
             crate::kernel32::seh_nested_handler,
+        ),
+        (
+            crate::kernel32::VEH_AFTER_HANDLER,
+            crate::kernel32::veh_after_handler,
         ),
         // msvcrt's C++ exception handling: a catch block's return, its nested-exception
         // frame's handler, and type_info's vector deleting destructor (msvcrt/cxx_eh.rs,

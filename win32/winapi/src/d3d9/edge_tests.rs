@@ -442,9 +442,11 @@ fn set_fvf_declarations() {
         // FVF 0: the bound declaration stays.
         assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0), S_OK);
         assert_eq!(get(&mut ctx), d1);
-        // A program's declaration: GetFVF 0, and the binding holds a reference.
+        // A program's declaration (a lone NORMAL FLOAT3: Wine's decl_to_fvf_tests has no FVF
+        // for it; a lone position would map, GetFVF's lone_position_fvf): GetFVF 0, and the
+        // binding holds a reference.
         let elems = 0x3000;
-        ctx.memory.write::<[u8; 8]>(elems, element(0, 2, 0, 0));
+        ctx.memory.write::<[u8; 8]>(elems, element(0, 2, 3, 0));
         ctx.memory
             .write::<[u8; 8]>(elems + 8, [0xff, 0, 0, 0, 17, 0, 0, 0]);
         assert_eq!(

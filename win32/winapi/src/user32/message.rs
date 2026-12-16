@@ -44,10 +44,10 @@ pub enum WM {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct MSG {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     pub(crate) message: u32,
     pub(crate) wParam: WPARAM,
-    lParam: LPARAM,
+    pub(crate) lParam: LPARAM,
     time: u32,
     pt: POINT,
 }
@@ -70,6 +70,8 @@ pub struct MessageQueue {
 struct Queued {
     msg: MSG,
     bits: u32,
+    /// A hardware key message's side and VK_PACKET character (Input::retrieved_key).
+    key: super::input::KeyExtra,
 }
 
 // The QS_* kinds (GetQueueStatus, MsgWaitForMultipleObjects, PM_QS_*).
@@ -296,6 +298,54 @@ pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
     LAST_MESSAGE.with(|m| m.get().1)
 }
 
+/// GetRawInputBuffer: the lParam (raw input handle) of the first WM_INPUT queued for the
+/// calling thread (only the main thread has input here).
+pub(super) fn first_raw_input(thread_id: u32) -> Option<u32> {
+    if thread_id != MAIN_THREAD_ID {
+        return None;
+    }
+    let queue = state().message_queue.borrow();
+    queue
+        .messages
+        .iter()
+        .find(|q| q.msg.message == super::rawinput::WM_INPUT)
+        .map(|q| q.msg.lParam)
+}
+
+/// GetRawInputBuffer: removes the calling thread's queued WM_INPUT messages, oldest first, while
+/// `take` (given each one's lParam, the raw input handle) accepts them; the first refused one
+/// stays. Returns how many went, and the last one's time; when none is left, QS_RAWINPUT is no
+/// longer a change (Wine: server/queue.c get_rawinput_buffer, clear_queue_bits).
+pub(super) fn take_raw_inputs(thread_id: u32, mut take: impl FnMut(u32) -> bool) -> (u32, u32) {
+    if thread_id != MAIN_THREAD_ID {
+        return (0, 0);
+    }
+    let mut queue = state().message_queue.borrow_mut();
+    let (mut count, mut time, mut refused) = (0u32, 0, false);
+    queue.messages.retain(|q| {
+        if refused || q.msg.message != super::rawinput::WM_INPUT {
+            return true;
+        }
+        if !take(q.msg.lParam) {
+            refused = true;
+            return true;
+        }
+        count = count.wrapping_add(1);
+        time = q.msg.time;
+        false
+    });
+    if !refused {
+        queue.changed &= !QS_RAWINPUT;
+    }
+    (count, time)
+}
+
+/// GetRawInputBuffer took raw input: it is the thread's last message's time (Wine:
+/// NtUserGetRawInputBuffer sets thread_info->message_time; GetMessagePos is unchanged).
+pub(super) fn set_message_time(time: u32) {
+    LAST_MESSAGE.with(|m| m.set((m.get().0, time)));
+}
+
 /// The next queued window message as (message, wParam, lParam), after reading pending host
 /// input (and running due timers, as PeekMessage does). For layers that consume input
 /// themselves (sdl2): paint messages are left out.
@@ -305,11 +355,11 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
     deliver_host_focus(ctx);
     let mut queue = state().message_queue.borrow_mut();
     queue.looked_at(0, true);
-    if let Some(Queued { msg, .. }) = queue.messages.pop_front() {
+    if let Some(Queued { msg, key, .. }) = queue.messages.pop_front() {
         state()
             .input
             .borrow_mut()
-            .retrieved(msg.message, msg.wParam, msg.lParam);
+            .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
         return Some((msg.message, msg.wParam, msg.lParam));
     }
     queue.quit.take().map(|m| (m.message, m.wParam, m.lParam))
@@ -345,13 +395,16 @@ pub(crate) fn deliver_host_focus(ctx: &mut Context) {
     }
 }
 
+/// Waits until new input of any kind comes to the calling thread's queue (a changed bit of
+/// QS_ALLINPUT: a message posted or input since the queue was last looked at, a SetTimer timer
+/// due, a window needing paint). It waits as MsgWaitForMultipleObjectsEx does, so winapi's
+/// periodic work goes on and other threads run meanwhile (issue 1798: it blocked in the host's
+/// event wait, holding the turn).
+// Wine: dlls/win32u/message.c NtUserWaitMessage: NtUserMsgWaitForMultipleObjectsEx(0, NULL,
+// INFINITE, QS_ALLINPUT, 0), TRUE.
 #[win32_derive::dllexport]
-pub fn WaitMessage(_ctx: &mut Context) -> bool {
-    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-    let mut queue = state().message_queue.borrow_mut();
-    if queue.peek().is_none() {
-        queue.wait_host();
-    }
+pub fn WaitMessage(ctx: &mut Context) -> bool {
+    super::window::msg_wait(ctx, 0, Ptr::new(0), u32::MAX, QS_ALLINPUT, 0);
     true
 }
 
@@ -414,13 +467,21 @@ impl MessageQueue {
     /// and changed bits for its kind).
     fn push_back(&mut self, msg: MSG, bits: u32) {
         self.changed |= bits;
-        self.messages.push_back(Queued { msg, bits });
+        self.messages.push_back(Queued {
+            msg,
+            bits,
+            key: Default::default(),
+        });
     }
 
     /// Queue `msg` first, of QS_* kind `bits`.
     fn push_front(&mut self, msg: MSG, bits: u32) {
         self.changed |= bits;
-        self.messages.push_front(Queued { msg, bits });
+        self.messages.push_front(Queued {
+            msg,
+            bits,
+            key: Default::default(),
+        });
     }
 
     /// The thread's pending WM_QUIT. Wine: server/queue.c post_quit_message sets
@@ -489,11 +550,11 @@ impl MessageQueue {
     }
 
     fn pop(&mut self) -> Option<MSG> {
-        if let Some(Queued { msg, .. }) = self.messages.pop_front() {
+        if let Some(Queued { msg, key, .. }) = self.messages.pop_front() {
             state()
                 .input
                 .borrow_mut()
-                .retrieved(msg.message, msg.wParam, msg.lParam);
+                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
             Some(msg)
         } else if self.quit.is_some() {
             self.quit.take()
@@ -518,9 +579,7 @@ impl MessageQueue {
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
-        for message in super::input::take_injected() {
-            self.enqueue_message(message);
-        }
+        self.take_injected();
         let Some(message) = host::host().poll() else {
             return;
         };
@@ -534,9 +593,7 @@ impl MessageQueue {
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
-        for message in super::input::take_injected() {
-            self.enqueue_message(message);
-        }
+        self.take_injected();
         while let Some(message) = host::host().poll() {
             self.enqueue_message(message);
         }
@@ -548,7 +605,35 @@ impl MessageQueue {
         self.enqueue_message(message);
     }
 
+    /// Queue the input the program synthesized (input.rs inject).
+    fn take_injected(&mut self) {
+        for injected in super::input::take_injected() {
+            match injected {
+                super::input::Injected::Host(message, raw) => self.enqueue(message, raw),
+                super::input::Injected::Packet(message, ch) => {
+                    self.enqueue_key(message, false, Some(ch))
+                }
+                super::input::Injected::Raw(event) => self.push_raw(event),
+            }
+        }
+    }
+
     pub(super) fn enqueue_message(&mut self, msg: host::Message) {
+        self.enqueue(msg, true)
+    }
+
+    /// Take host input `msg`; `raw`: queue the WM_INPUT of a registered raw input device for it
+    /// (rawinput.rs: one per event, before its legacy messages; synthesized mouse input came
+    /// with its own, input.rs Injected::Raw).
+    fn enqueue(&mut self, msg: host::Message, raw: bool) {
+        self.enqueue_key(msg, raw, None)
+    }
+
+    /// enqueue, for a key that is a VK_PACKET character (`packet`).
+    fn enqueue_key(&mut self, msg: host::Message, raw: bool, packet: Option<u16>) {
+        if raw && let Some(event) = super::rawinput::mouse_from_host(&msg) {
+            self.push_raw(event);
+        }
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),
@@ -572,8 +657,8 @@ impl MessageQueue {
                 return;
             }
             host::Message::ViewScroll(dx, dy) => {
-                let mut v = VIEW_SCROLL.lock().unwrap();
-                *v = (v.0 + dx, v.1 + dy);
+                let mut v = VIEW_SCROLL.lock().unwrap_or_else(|e| e.into_inner());
+                *v = (v.0.wrapping_add(dx), v.1.wrapping_add(dy));
                 return;
             }
             host::Message::MouseMotion(..) | host::Message::MouseMove(..) => {
@@ -661,6 +746,12 @@ impl MessageQueue {
         if self.window.is_none() && !quit {
             return;
         }
+        let key = match &msg {
+            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
+                super::input::KeyExtra::of_key(k, packet)
+            }
+            _ => Default::default(),
+        };
         let msg = self.msg_from_message(msg);
         if *LOG_MESSAGES {
             log::info!("{:#x?}", msg);
@@ -670,7 +761,14 @@ impl MessageQueue {
         if msg.message == WM::QUIT as u32 {
             self.set_quit(msg);
         } else {
-            self.push_back(msg, hardware_bits(msg.message));
+            if raw && (0x0100..=0x0109).contains(&msg.message) {
+                self.push_raw(super::rawinput::key_from_message(
+                    msg.message,
+                    msg.wParam,
+                    msg.lParam,
+                ));
+            }
+            self.push_input_key(msg, key);
         }
     }
 
@@ -795,22 +893,36 @@ impl MessageQueue {
         }
         input.mouse.own_cursor = Some((x, y));
         let wParam = mouse_msg(WM::MOUSEMOVE, hwnd, &input.mouse.at(0, 0)).wParam;
+        drop(input);
         for &(px, py) in &path {
-            input.move_to(px, py);
+            // Each step is the mouse's own motion too: a registered mouse's WM_INPUT first
+            // (rawinput.rs), and no WM_MOUSEMOVE under RIDEV_NOLEGACY (push_input).
+            let (x0, y0) = {
+                let mouse = &state().input.borrow().mouse;
+                (mouse.x, mouse.y)
+            };
+            if (px, py) != (x0, y0) {
+                self.push_raw(super::rawinput::RawEvent::Mouse {
+                    flags: 0,
+                    buttons: 0,
+                    data: 0,
+                    x: px.wrapping_sub(x0),
+                    y: py.wrapping_sub(y0),
+                    extra: 0,
+                });
+            }
+            state().input.borrow_mut().move_to(px, py);
             // pt and lParam as every mouse message's (mouse_msg; issue 1697: the touch path's
             // moves agree with GetCursorPos and the pointer's own messages).
             let (pt, lParam) = mouse_coords(hwnd, px, py);
-            self.push_back(
-                MSG {
-                    hwnd,
-                    message: WM::MOUSEMOVE as u32,
-                    wParam,
-                    lParam,
-                    time: 0,
-                    pt,
-                },
-                QS_MOUSEMOVE,
-            );
+            self.push_input(MSG {
+                hwnd,
+                message: WM::MOUSEMOVE as u32,
+                wParam,
+                lParam,
+                time: 0,
+                pt,
+            });
         }
     }
 
@@ -846,6 +958,8 @@ impl MessageQueue {
             ),
         );
         let mut input = state().input.borrow_mut();
+        // Where the host pointer was is stale for raw motion too (rawinput.rs).
+        super::rawinput::forget_position();
         if input.mouse.drives_own() {
             drop(input);
             return self.cursor_to(x, y, true);
@@ -868,7 +982,51 @@ impl MessageQueue {
         // MSDN WM_MOUSEWHEEL: lParam is the cursor's screen position.
         msg.lParam = (msg.pt.y as u16 as u32) << 16 | msg.pt.x as u16 as u32;
         drop(input);
-        self.push_back(msg, QS_MOUSEBUTTON);
+        self.push_input(msg);
+    }
+
+    /// Queue the WM_INPUT of raw input `event` if its device is registered (rawinput.rs; Wine:
+    /// server/queue.c queue_rawinput_message), at the time and cursor position of now.
+    fn push_raw(&mut self, event: super::rawinput::RawEvent) {
+        let msg_hwnd = self.window.as_ref().map_or(0, |w| w.borrow().hwnd.to_raw());
+        let Some((hwnd, wParam, lParam)) = super::rawinput::queue_event(msg_hwnd, event) else {
+            return;
+        };
+        let (time, pt) = message_stamp();
+        self.push_back(
+            MSG {
+                hwnd: HWND::from_raw(hwnd),
+                message: super::rawinput::WM_INPUT,
+                wParam,
+                lParam,
+                time,
+                pt,
+            },
+            QS_RAWINPUT,
+        );
+        let messages = &self.messages;
+        super::rawinput::prune(|| {
+            messages
+                .iter()
+                .filter(|q| q.msg.message == super::rawinput::WM_INPUT)
+                .map(|q| q.msg.lParam)
+                .collect()
+        });
+    }
+
+    /// Queue input message `msg`, unless its raw input device dropped legacy messages
+    /// (RIDEV_NOLEGACY; Wine: server/queue.c queue_mouse_message, queue_keyboard_message).
+    fn push_input(&mut self, msg: MSG) {
+        self.push_input_key(msg, Default::default())
+    }
+
+    /// push_input, for a key message that carries `key` into the key state.
+    fn push_input_key(&mut self, msg: MSG, key: super::input::KeyExtra) {
+        if !super::rawinput::no_legacy(msg.message) {
+            let bits = hardware_bits(msg.message);
+            self.changed |= bits;
+            self.messages.push_back(Queued { msg, bits, key });
+        }
     }
 
     fn msg_from_message(&self, message: host::Message) -> MSG {
@@ -1002,20 +1160,30 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
         m if m == WM::SYSKEYDOWN as u32 => WM_SYSCHAR,
         _ => return true,
     };
-    let Some(ch) = char_for_key(msg.wParam as u8) else {
+    // A VK_PACKET key's character is the KEYEVENTF_UNICODE input's (none for a keybd_event of
+    // VK_PACKET); the message carries only VK_PACKET (Windows: tests/input.c 1206-1213, 1566-1570).
+    let ch = if msg.wParam == super::input::VK_PACKET as u32 {
+        state().input.borrow().packet_char()
+    } else {
+        char_for_key(msg.wParam as u8).map(u16::from)
+    };
+    let Some(ch) = ch else {
         return true;
     };
     // The character is the next message the app gets: Windows retrieves posted messages
     // before pending input, so it arrives ahead of any keys pressed after this one.
     // (Posted: QS_POSTMESSAGE, as Wine's TranslateMessage posts it.)
+    let (time, pt) = message_stamp();
     state().message_queue.borrow_mut().push_front(
         MSG {
             hwnd: msg.hwnd,
             message,
             wParam: ch as u32,
             lParam: msg.lParam,
-            time: 0,
-            pt: POINT::default(),
+            // Posted now: its time and cursor position, as every posted message's (Wine:
+            // get_message_defaults; tests/input.c:624 requires a nonzero time).
+            time,
+            pt,
         },
         QS_POSTED,
     );
@@ -1075,6 +1243,15 @@ fn peek_message_w(
         return false;
     }
     if only_sent {
+        // The host's focus changes are this queue's only sent messages (activate::
+        // WM_HOST_FOCUS): delivered here as well, as Wine's peek_message processes sent
+        // messages whatever the mask (issue 1802).
+        if ctx.thread_id == MAIN_THREAD_ID {
+            if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
+                queue.poll_host();
+            }
+            deliver_host_focus(ctx);
+        }
         crate::gil::yield_now();
         return false;
     }
@@ -1172,7 +1349,13 @@ fn run_pump_hooks(ctx: &mut Context) {
 
 /// SetTimer's WM_TIMERs that are due, when nothing else is waiting (PeekMessage, GetMessage).
 fn queue_due_timers(queue: &mut MessageQueue) {
-    let timers = super::misc::due_timers(queue.messages.is_empty(), |hwnd, id| {
+    // (A host focus marker waiting is a sent message, not a posted one: it holds no timer
+    // back, issue 1802.)
+    let none_posted = queue
+        .messages
+        .iter()
+        .all(|q| q.msg.message == super::activate::WM_HOST_FOCUS);
+    let timers = super::misc::due_timers(none_posted, |hwnd, id| {
         queue
             .messages
             .iter()
@@ -1231,10 +1414,15 @@ fn filter_window_ok(hwnd: HWND) -> bool {
 
 /// GetMessage with a window or range filter: the first message peek_message's filter takes
 /// (posted, then WM_QUIT, then WM_PAINT: server/queue.c get_message's order), waiting for one.
-fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> MSG {
+/// None when the filter's window is gone (destroyed by a message sent meanwhile): Wine's server
+/// get_message checks it on each request (ERROR_INVALID_WINDOW_HANDLE; issue 1803).
+fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<MSG> {
     loop {
+        if !filter_window_ok(hWnd) {
+            return None;
+        }
         if let Some(msg) = peek_message(ctx, hWnd, min, max, true, 0) {
-            return msg;
+            return Some(msg);
         }
         // Input is looked for again at least every 10 ms meanwhile; other threads run.
         let ms = super::misc::next_timer_in().unwrap_or(10).clamp(1, 10);
@@ -1302,11 +1490,11 @@ fn peek_message(
         .position(|q| in_range(q.msg.message) && for_hwnd(q.msg.hwnd));
     match found {
         Some(i) if remove => {
-            let msg = queue.messages.remove(i).unwrap().msg;
+            let Queued { msg, key, .. } = queue.messages.remove(i).unwrap();
             state()
                 .input
                 .borrow_mut()
-                .retrieved(msg.message, msg.wParam, msg.lParam);
+                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
             Some(msg)
         }
         Some(i) => Some(queue.messages[i].msg),
@@ -1492,7 +1680,13 @@ pub fn GetMessageW(
         let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
             get_main_message()
         } else {
-            get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+            match get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax) {
+                Some(msg) => msg,
+                None => {
+                    crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+                    return -1;
+                }
+            }
         };
         // A host focus change that ended the wait: delivered, and the wait goes on.
         if msg.message != super::activate::WM_HOST_FOCUS {

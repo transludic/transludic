@@ -213,6 +213,13 @@ await test("the Oddworld: Abe's Oddysee demo: the arrows on the stick, Shift at 
   assert(hosted.touchLayoutFor("abe_prog") === undefined, "not in a hosted build");
 });
 
+await test("the Oddworld: Abe's Exoddus demo: Abe's layout (the same engine and default keys), dev page only", async () => {
+  const l = touchLayoutFor("exo_prog");
+  assert(l, "a layout on the dev page");
+  assert(JSON.stringify(l) === JSON.stringify(touchLayoutFor("abe_prog")), "the same layout as abe_prog");
+  assert(hosted.touchLayoutFor("exo_prog") === undefined, "not in a hosted build");
+});
+
 await test("the translated DOS demos: a layout each on the dev page, none hosted; their games' keys", async () => {
   const progs = ["sam_prog", "ihnm_prog", "foa_prog", "gk1_prog", "xcm_prog", "sw_prog", "ewj_prog", "ssk_prog"];
   for (const p of progs) {
@@ -325,6 +332,31 @@ await test("the look stick engages when setPointerCapture throws (issue 1690)", 
   delete globalThis.document;
   delete globalThis.requestAnimationFrame;
   delete globalThis.cancelAnimationFrame;
+});
+
+await test("two fingers on one key button: the key goes up at the last finger's lift (issue 1791)", async () => {
+  const { made, root } = fakeDom();
+  const keys = [];
+  const c = Object.create(TouchControls.prototype);
+  Object.assign(c, {
+    root, held: new Map(), layout: { press: 0 }, buttonEls: [], latched: new Map(),
+    pressedAt: new Map(), pressedFrame: new Map(), pendingAct: new Map(), actGen: 0,
+    sink: { key: (code, down) => keys.push([code, down]) },
+  });
+  c.addButton({ label: "Fire", at: ["bl", 0, 0], action: { key: "ControlLeft" } });
+  const btn = made.find((e) => e.textContent === "Fire");
+  for (const [type, id] of [["pointerdown", 1], ["pointerdown", 2], ["pointerup", 1], ["lostpointercapture", 1]]) {
+    btn.fire(type, { pointerId: id, clientX: 10, clientY: 10 });
+    await sleep(60);
+  }
+  assert(keys.map((k) => k[1]).join() === "true", `held by finger 2: ${JSON.stringify(keys)}`);
+  btn.fire("pointerup", { pointerId: 2, clientX: 10, clientY: 10 });
+  btn.fire("lostpointercapture", { pointerId: 2, clientX: 10, clientY: 10 });
+  await sleep(150);
+  assert(keys.map((k) => k[1]).join() === "true,false", `after both lifts: ${JSON.stringify(keys)}`);
+  assert(c.held.size === 0, `still held: ${[...c.held.keys()]}`);
+  assert(!btn.classList.contains("down"), "button still down");
+  delete globalThis.document;
 });
 
 if (failed) {

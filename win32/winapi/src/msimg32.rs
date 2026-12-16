@@ -66,6 +66,16 @@ pub fn TransparentBlt(
     if wDest == 0 || hDest == 0 || wSrc == 0 || hSrc == 0 {
         return true;
     }
+    if src.pixels == 0 || dst.pixels == 0 {
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) or a new memory DC's 1x1
+        // default has no pixels here: never read or write guest address 0 (issue 1857). TRUE, as BitBlt's
+        // (Windows draws on the screen).
+        crate::faked::faked!(
+            "msimg32",
+            "TransparentBlt from or into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return true;
+    }
     blit(
         ctx,
         &src,
@@ -260,6 +270,15 @@ pub fn AlphaBlend(
         return false;
     }
     if wDest == 0 || hDest == 0 || wSrc == 0 || hSrc == 0 {
+        return true;
+    }
+    if src.pixels == 0 || dst.pixels == 0 {
+        // A screen DC's bitmap or a new memory DC's 1x1 default has no pixels here: never read
+        // or write guest address 0 (issue 1857). TRUE, as BitBlt's (Windows draws on the screen).
+        crate::faked::faked!(
+            "msimg32",
+            "AlphaBlend from or into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
         return true;
     }
     let cols = axis(xDest, wDest, dst.width, xSrc, wSrc);
