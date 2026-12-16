@@ -138,6 +138,7 @@ pub use brush::*;
 pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
+mod pattern;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
@@ -158,6 +159,8 @@ mod tests_glyph_cp;
 mod tests_memory_dib;
 #[cfg(test)]
 mod tests_patblt;
+#[cfg(test)]
+mod tests_pattern_brush;
 #[cfg(test)]
 mod tests_screen_dc_draw;
 #[cfg(test)]
