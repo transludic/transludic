@@ -818,8 +818,8 @@ pub(crate) fn window_destroyed(hwnd: u32) {
 }
 
 /// A request's window (its first word) is one of this process's.
-// Wine: server/queue.c send_message: get_window_thread of a window that doesn't exist fails
-// (STATUS_INVALID_HANDLE: the sender's ERROR_INVALID_WINDOW_HANDLE)
+// Wine: dlls/win32u/window.c get_window_thread: a window that doesn't exist is 0 with
+// ERROR_INVALID_WINDOW_HANDLE, and the post or send fails
 fn accepts(words: &[u32]) -> bool {
     let hwnd = words.first().copied().unwrap_or(0);
     owns(hwnd)

@@ -407,9 +407,9 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
 /// Wine: dlls/win32u/input.c NtUserGetQueueStatus: flags outside QS_ALLINPUT,
 /// QS_ALLPOSTMESSAGE and QS_SMRESULT are ERROR_INVALID_FLAGS and 0; else MAKELONG(changed
 /// bits, wake bits) of `flags`, and the changed bits of `flags` are cleared (server/queue.c
-/// get_queue_status). The only cross-thread sent messages waiting here are the host's focus
-/// changes (activate::WM_HOST_FOCUS markers, issue 1626): they set QS_SENDMESSAGE. QS_SMRESULT
-/// is never set.
+/// get_queue_status). The cross-thread sent messages waiting here are the host's focus changes
+/// (activate::WM_HOST_FOCUS markers, issue 1626) and other processes' (kernel32 xproc.rs,
+/// issue 1463): they set QS_SENDMESSAGE. QS_SMRESULT is never set.
 #[win32_derive::dllexport]
 pub fn GetQueueStatus(ctx: &mut Context, flags: u32) -> u32 {
     const ERROR_INVALID_FLAGS: u32 = 1004;
@@ -2154,11 +2154,13 @@ fn send_notify_message(
         return true;
     }
     if hwnd == super::DESKTOP_HWND || super::wnd::is_window(hwnd) {
-        crate::faked::faked!(
-            kind: "differs",
-            "user32",
-            "SendNotifyMessage: a window of another thread of this process gets the call at once (Windows queues it for its thread)"
-        );
+        if super::wnd::with_window(hWnd, |wi| wi.tid != ctx.thread_id) == Some(true) {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "SendNotifyMessage: a window of another thread of this process gets the call at once (Windows queues it for its thread)"
+            );
+        }
         super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
         return true;
     }

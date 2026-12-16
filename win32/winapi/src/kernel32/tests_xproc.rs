@@ -807,3 +807,48 @@ fn other_window_functions_log_another_process_window() {
         },
     );
 }
+
+/// SendNotifyMessageA to this process's own window runs its procedure before returning TRUE
+/// (Wine process_message: the current thread's window, at once), with no "another thread"
+/// line; HWND_BROADCAST reaches every top-level window; a number no process has is FALSE with
+/// ERROR_INVALID_WINDOW_HANDLE.
+#[test]
+fn send_notify_to_own_window() {
+    use crate::user32::*;
+    in_own_process(
+        concat!(module_path!(), "::send_notify_to_own_window"),
+        || {
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = seen.clone();
+            gui::wndproc(move |_, [h, m, w, _]| {
+                (m >= 0x450).then(|| {
+                    log.borrow_mut().push([h, m, w]);
+                    0
+                })
+            });
+            let mut ctx = gui::context();
+            let ctx = &mut ctx;
+            let mine = gui::window(ctx);
+            assert!(SendNotifyMessageA(ctx, HWND::from_raw(mine), 0x450, 3, 0));
+            assert_eq!(*seen.borrow(), vec![[mine, 0x450, 3]]);
+            assert!(SendNotifyMessageA(ctx, HWND::from_raw(0xffff), 0x451, 4, 0));
+            assert_eq!(seen.borrow().last(), Some(&[mine, 0x451, 4]));
+            crate::kernel32::set_last_error(0);
+            assert!(!SendNotifyMessageA(
+                ctx,
+                HWND::from_raw(0x7000_0000),
+                0x452,
+                0,
+                0
+            ));
+            assert_eq!(crate::kernel32::last_error(), 1400);
+            assert!(
+                !crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, _, w, _)| w
+                        .starts_with("SendNotifyMessage: a window of another thread")),
+                "a same-thread call logged as another thread's"
+            );
+        },
+    );
+}
