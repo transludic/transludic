@@ -71,6 +71,7 @@ static WORKER: LazyLock<Mutex<mpsc::Sender<(Job, Done)>>> = LazyLock::new(|| {
                 runtime::dos::set_if(true);
                 // The host's clock unless the test sets its own (idle.rs clock_ns).
                 crate::flat::idle::set_test_clock(None);
+                crate::flat::idle::set_pit_on_test_clock(false);
                 let r = std::panic::catch_unwind(AssertUnwindSafe(job));
                 let _ = done.send(r);
             }

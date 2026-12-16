@@ -131,7 +131,7 @@ pub fn serve_owed(ctx: &mut Context) {
 /// Wait for the next refresh (at most MAX_WAIT_NS), delivering interrupts as they come due.
 fn wait_refresh(ctx: &mut Context) {
     WAITING.set(true);
-    let start = host::host().time_ns();
+    let start = super::idle::clock_ns();
     match host::refresh_count() {
         Some(count) => {
             if SEEN.get() != Some(count) {
@@ -158,7 +158,7 @@ fn wait_refresh(ctx: &mut Context) {
             }
         }
     }
-    let waited = host::host().time_ns().saturating_sub(start);
+    let waited = super::idle::clock_ns().saturating_sub(start);
     stats::count(Stat::Waits);
     stats::add(
         Stat::WaitUs,
@@ -167,12 +167,13 @@ fn wait_refresh(ctx: &mut Context) {
     WAITING.set(false);
 }
 
-/// Wait until `done` (given the host time in ns) says so, delivering what comes due meanwhile.
-/// Each wait lasts until the next timer tick, at most STEP_NS and not past `until`.
+/// Wait until `done` (given the time in ns: idle.rs clock_ns, the host's) says so, delivering
+/// what comes due meanwhile. Each wait lasts until the next timer tick, at most STEP_NS and not
+/// past `until`.
 fn wait<T>(ctx: &mut Context, until: u64, done: impl Fn(u64) -> Option<T>) -> Option<T> {
     loop {
         super::deliver_pending(ctx);
-        let now = host::host().time_ns();
+        let now = super::idle::clock_ns();
         if let Some(v) = done(now) {
             return Some(v);
         }
@@ -184,6 +185,17 @@ fn wait<T>(ctx: &mut Context, until: u64, done: impl Fn(u64) -> Option<T>) -> Op
         let end = until.min(tick).min(now + STEP_NS);
         let ns = end.saturating_sub(now).max(50_000);
         let seen = SEEN.get().unwrap_or(0);
-        host::wait_refresh(seen, Duration::from_nanos(ns));
+        wait_for(seen, ns);
     }
+}
+
+/// host::wait_refresh for `ns`, or on the svc tests' clock (idle.rs clock_ns, issue 1941) its
+/// moving on by `ns`.
+fn wait_for(seen: u32, ns: u64) {
+    #[cfg(test)]
+    if super::idle::test_clock_on() {
+        super::idle::advance_test_clock(ns);
+        return;
+    }
+    host::wait_refresh(seen, Duration::from_nanos(ns));
 }
