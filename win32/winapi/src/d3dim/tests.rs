@@ -2528,3 +2528,68 @@ fn flip_rotates_gpu_copies_with_the_pixels() {
         },
     );
 }
+
+/// IDirect3D/IDirect3D2::EnumDevices hands the callback Windows' device names and descriptions:
+/// Microsoft's d3dim.dll (sha256 03ad13e2...) keeps them as 256-byte arrays (file offsets
+/// 0x5f57c "Ramp Emulation", 0x5f67c "Microsoft Direct3D Mono(Ramp) Software Emulation",
+/// 0x5f884 "RGB Emulation", 0x5f984 "Microsoft Direct3D RGB Software Emulation", 0x5fb8c
+/// "Direct3D HAL", 0x5fc8c "Microsoft Direct3D Hardware acceleration through Direct3D HAL"),
+/// in the order Ramp (versions 1 and 2), RGB, HAL (ddraw1.c test_enum_devices_caps_callback's
+/// indices). A game's device picker shows these.
+#[test]
+fn enum_devices_names_and_descriptions_as_windows() {
+    use crate::test_util::{CALLBACK_6, ON_CALLBACK};
+    use std::{cell::RefCell, rc::Rc};
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::enum_devices_names_and_descriptions_as_windows"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0) as u32, 0);
+            let dd = r32(ctx, OUT);
+            let seen: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+            let s2 = seen.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                    let cstr = |at: u32| {
+                        let b = &ctx.memory[at..][..256];
+                        String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap()])
+                            .into_owned()
+                    };
+                    s2.borrow_mut().push((cstr(a[2]), cstr(a[1])));
+                    ctx.cpu.regs.eax = 1; // D3DENUMRET_OK
+                }))
+            });
+            let ramp = (
+                "Ramp Emulation",
+                "Microsoft Direct3D Mono(Ramp) Software Emulation",
+            );
+            let rgb = ("RGB Emulation", "Microsoft Direct3D RGB Software Emulation");
+            let hal = (
+                "Direct3D HAL",
+                "Microsoft Direct3D Hardware acceleration through Direct3D HAL",
+            );
+            for iid in ["IID_IDirect3D", "IID_IDirect3D2"] {
+                let at = set_iid(ctx, iid);
+                assert_eq!(IDirectDraw::QueryInterface(ctx, dd, at, OUT) as u32, 0);
+                let d3d = r32(ctx, OUT);
+                seen.borrow_mut().clear();
+                let hr = if iid == "IID_IDirect3D" {
+                    IDirect3D::EnumDevices(ctx, d3d, CALLBACK_6, 0)
+                } else {
+                    IDirect3D2::EnumDevices(ctx, d3d, CALLBACK_6, 0)
+                };
+                assert_eq!(hr as u32, 0, "{iid}");
+                let want: Vec<(String, String)> = [ramp, rgb, hal]
+                    .iter()
+                    .map(|(n, d)| (n.to_string(), d.to_string()))
+                    .collect();
+                assert_eq!(*seen.borrow(), want, "{iid}");
+            }
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+        },
+    );
+}

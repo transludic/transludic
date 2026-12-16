@@ -345,6 +345,18 @@ pub(crate) fn devices(
     out
 }
 
+/// Windows' description of a device as EnumDevices hands it to the callback: Microsoft's
+/// d3dim.dll (sha256 03ad13e2...) keeps each device's name and description in 256-byte
+/// arrays (file offsets 0x5f57c-0x5fc8c), not Wine's "RGB Direct3D emulation" / "Wine
+/// D3DDevice using WineD3D and OpenGL"; a game with a device picker shows them.
+pub(crate) fn device_description(short: &str) -> &'static [u8] {
+    match short {
+        "ramp" => b"Microsoft Direct3D Mono(Ramp) Software Emulation",
+        "rgb" => b"Microsoft Direct3D RGB Software Emulation",
+        _ => b"Microsoft Direct3D Hardware acceleration through Direct3D HAL",
+    }
+}
+
 // provenance: wine-port dlls/ddraw/ddraw.c enum_devices_d3d3 (LGPL-2.1-or-later)
 /// Wine: enum_devices_d3d3: `devices`, each through the callback until it stops the
 /// enumeration.
@@ -354,20 +366,12 @@ pub fn enum_devices(ctx: &mut Context, cb: u32, context: u32, version: u32, desc
     }
     let list = devices(ctx, version, desc_size);
     // Strings live in guest memory for the callback (Tomb Raider 3 writes into the
-    // description, Motoracer 2 into the name: room is left, as Wine's arrays).
-    let strings = heap_alloc(ctx, 64 + 64 + 50);
-    let (ref_desc, wine_desc, name) =
-        (strings, strings.wrapping_add(64), strings.wrapping_add(128));
-    crate::guest::write_cstr(&mut ctx.memory, ref_desc, b"RGB Direct3D emulation");
-    crate::guest::write_cstr(
-        &mut ctx.memory,
-        wine_desc,
-        b"Wine D3DDevice using WineD3D and OpenGL",
-    );
+    // description, Motoracer 2 into the name): 256 bytes each, as d3dim.dll's arrays.
+    let (desc, name) = (heap_alloc(ctx, 256), heap_alloc(ctx, 256));
     let descs = heap_alloc(ctx, 2 * DESC_V3);
     let guid_at = heap_alloc(ctx, 16);
     for (short, g, dev_name, h, l) in &list {
-        let desc = if *short == "hal" { wine_desc } else { ref_desc };
+        crate::guest::write_cstr(&mut ctx.memory, desc, device_description(short));
         crate::guest::write_cstr(&mut ctx.memory, name, dev_name);
         crate::guest::write_bytes(&mut ctx.memory, guid_at, &guid(g));
         wr_words(ctx, descs, h);
@@ -390,7 +394,8 @@ pub fn enum_devices(ctx: &mut Context, cb: u32, context: u32, version: u32, desc
     }
     heap_free(ctx, guid_at);
     heap_free(ctx, descs);
-    heap_free(ctx, strings);
+    heap_free(ctx, desc);
+    heap_free(ctx, name);
     D3D_OK
 }
 
