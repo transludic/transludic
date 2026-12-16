@@ -189,6 +189,8 @@ impl kernel32::State {
             self.list_exe(ctx);
         }
         self.init_thread(ctx, peb_addr);
+        // A child process answers its parent's requests from here on (xproc.rs).
+        super::xproc::serve_parent(ctx);
     }
 }
 

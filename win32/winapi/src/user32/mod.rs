@@ -202,6 +202,8 @@ mod tests_window_pos_changing;
 #[cfg(test)]
 mod tests_window_pos_client;
 #[cfg(test)]
+mod tests_wm_close;
+#[cfg(test)]
 mod tests_wm_move_client;
 #[cfg(test)]
 mod tests_wndproc_char_map;
