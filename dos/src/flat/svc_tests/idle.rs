@@ -197,20 +197,19 @@ fn counting_scan_lines_after_the_retrace_doesnt_wait() {
 /// The scan-line budget (idle.rs LINES) is 120 lines, not a frame's 480: a program still
 /// polling 3DAh past it is waiting for the retrace, and its polls wait (I Have No Mouth's CPU:
 /// 34-40% with 480, 24-26% with 120). Each read also moves the emulated beam a pulse (hw.rs
-/// Retrace::status), so 470 lines are ~3800 reads; paced at 1 us, the ~2800 past line 120 are
-/// a spin of a few ms (idle.rs: 500 us), all before the next retrace. take_waits resets the
-/// streak, so it is read once, after the loop.
+/// Retrace::status), so 470 lines are ~3800 reads; at POLL_NS a read on the test clock, the
+/// ~2800 past line 120 are a spin of a few ms (idle.rs: 500 us), all before the next retrace.
+/// take_waits resets the streak, so it is read once, after the loop.
 #[test]
 fn polling_past_the_scan_line_budget_waits() {
     run(|| {
         let mut c = ctx();
         runtime::dos::set_if(true);
+        test_clock();
         idle::end_calibration();
         let read = |c: &mut Context| {
-            let t = Instant::now();
-            let v = crate::flat::hw::port_in(c, 0x3da, 8) as u8;
-            while t.elapsed() < Duration::from_micros(1) {}
-            v
+            idle::advance_test_clock(POLL_NS);
+            crate::flat::hw::port_in(c, 0x3da, 8) as u8
         };
         spin(&mut c, 30, |c| {
             read(c);
