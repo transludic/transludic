@@ -304,8 +304,9 @@ fn keyboard_poll_acquire_cooperative_level() {
                 DI_OK
             );
             assert_eq!(IDirectInputDevice8::Acquire(ctx, dev), DI_OK);
-            // Acquired: the keyboard has no poll callback (DI_NOEFFECT); its state reads.
-            assert_eq!(IDirectInputDevice8::Poll(ctx, dev), DI_NOEFFECT);
+            // Acquired: device.c:1773 returns keyboard.c:232-236 keyboard_poll's DI_OK; its
+            // state reads.
+            assert_eq!(IDirectInputDevice8::Poll(ctx, dev), DI_OK);
             assert_eq!(
                 IDirectInputDevice8::GetDeviceState(ctx, dev, 256, BUF),
                 DI_OK
@@ -321,6 +322,54 @@ fn keyboard_poll_acquire_cooperative_level() {
                 IDirectInputDevice8::GetDeviceData(ctx, dev, 16, BUF, OUT, 0),
                 DIERR_NOTACQUIRED
             );
+        },
+    );
+}
+
+/// The desktop window is a window: SetCooperativeLevel(GetDesktopWindow()) succeeds on the
+/// keyboard and the mouse (device.c:570 IsWindow passes it; tests/device8.c test_sys_mouse and
+/// test_sys_keyboard accept any real window), and IDirectInput8::RunControlPanel takes it as
+/// owner (tests/dinput.c test_RunControlPanel: S_OK for GetDesktopWindow(), so with flags ~0
+/// the flags check answers, DIERR_INVALIDPARAM, not E_HANDLE). An acquired mouse polls DI_OK
+/// (mouse.c:336-342 mouse_poll through device.c:1773).
+#[test]
+fn desktop_window_cooperative_level_and_mouse_poll() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::desktop_window_cooperative_level_and_mouse_poll"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let desktop = crate::user32::GetDesktopWindow(ctx).to_raw();
+            let (di, kbd) = device(ctx, DeviceKind::Keyboard);
+            // DISCL_NONEXCLUSIVE|DISCL_FOREGROUND, DISCL_NONEXCLUSIVE|DISCL_BACKGROUND,
+            // DISCL_EXCLUSIVE|DISCL_FOREGROUND.
+            for flags in [2 | 4, 2 | 8, 1 | 4] {
+                assert_eq!(
+                    IDirectInputDevice8::SetCooperativeLevel(ctx, kbd, desktop, flags),
+                    DI_OK,
+                    "keyboard {flags:#x}"
+                );
+            }
+            // DISCL_EXCLUSIVE|DISCL_BACKGROUND on the system keyboard: device.c:574-576.
+            assert_eq!(
+                IDirectInputDevice8::SetCooperativeLevel(ctx, kbd, desktop, 1 | 8),
+                DIERR_UNSUPPORTED
+            );
+            assert_eq!(
+                IDirectInput8::RunControlPanel(ctx, di, desktop, !0),
+                DIERR_INVALIDPARAM
+            );
+            let (_, mouse) = device(ctx, DeviceKind::Mouse);
+            assert_eq!(
+                IDirectInputDevice8::SetCooperativeLevel(ctx, mouse, desktop, 2 | 4),
+                DI_OK
+            );
+            assert_eq!(IDirectInputDevice8::SetDataFormat(ctx, mouse, BUF), DI_OK);
+            assert_eq!(IDirectInputDevice8::Acquire(ctx, mouse), DI_OK);
+            assert_eq!(IDirectInputDevice8::Poll(ctx, mouse), DI_OK);
         },
     );
 }

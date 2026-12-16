@@ -1171,8 +1171,14 @@ pub mod IDirectInputDevice {
         {
             return DIERR_INVALIDPARAM;
         }
-        let desktop = hwnd == 0 && dwFlags == DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
-        if !desktop && (hwnd == 0 || !crate::user32::is_window(hwnd)) {
+        // device.c:568-570: no window with NONEXCLUSIVE|BACKGROUND takes GetDesktopWindow(),
+        // then IsWindow, which the desktop window passes (win32u is_window).
+        let hwnd = if hwnd == 0 && dwFlags == DISCL_NONEXCLUSIVE | DISCL_BACKGROUND {
+            crate::user32::DESKTOP_HWND
+        } else {
+            hwnd
+        };
+        if hwnd != crate::user32::DESKTOP_HWND && !crate::user32::is_window(hwnd) {
             return 0x8007_0006; // E_HANDLE
         }
         crate::faked::faked!(

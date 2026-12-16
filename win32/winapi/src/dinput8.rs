@@ -331,7 +331,11 @@ pub mod IDirectInput8 {
     #[win32_derive::dllexport]
     pub fn RunControlPanel(ctx: &mut Context, _this: u32, hwndOwner: u32, dwFlags: u32) -> u32 {
         note("IDirectInput8::RunControlPanel");
-        if hwndOwner != 0 && !crate::user32::is_window(hwndOwner) {
+        // dinput.c:250 IsWindow, which the desktop window passes (win32u is_window).
+        if hwndOwner != 0
+            && hwndOwner != crate::user32::DESKTOP_HWND
+            && !crate::user32::is_window(hwndOwner)
+        {
             return 0x8007_0006; // E_HANDLE
         }
         if dwFlags != 0 {
@@ -841,14 +845,15 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT ()
-    // Wine: dlls/dinput/device.c dinput_device_Poll: a device not acquired is
-    // DIERR_NOTACQUIRED; the keyboard and the mouse have no poll callback (keyboard.c,
-    // mouse.c), so an acquired one is DI_NOEFFECT.
+    // Wine: dlls/dinput/device.c:1762-1775 dinput_device_Poll: a device not acquired is
+    // DIERR_NOTACQUIRED; an acquired one returns its poll callback's result, and both
+    // keyboard.c:232-236 keyboard_poll and mouse.c:336-342 mouse_poll return DI_OK (the
+    // DI_NOEFFECT default is only for a device without a poll callback, none here).
     #[win32_derive::dllexport]
     pub fn Poll(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInputDevice8::Poll");
         if dinput::IDirectInputDevice::device(this).1 {
-            1 // DI_NOEFFECT
+            0 // DI_OK
         } else {
             0x8007_000c // DIERR_NOTACQUIRED
         }
