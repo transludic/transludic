@@ -1287,8 +1287,8 @@ fn overlapped_done(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: 
     ctx.memory.write::<u32>(ov.wrapping_add(4), bytes);
     let event = ctx.memory.read::<u32>(ov.wrapping_add(16));
     // On Windows a set low bit in hEvent means "don't queue a completion packet" and Wine masks
-    // it off; there are no completion ports here, and handles are numbered 1, 2, 3..., so the
-    // low bit is part of the handle and is kept.
+    // it off; handles here are numbered 1, 2, 3..., so the low bit is part of the handle and is
+    // kept (a completion port still gets the packet: iocp.rs `completed`, faked!).
     if event != 0 {
         super::event::signal_event(crate::HANDLE::from_raw(event));
     }
