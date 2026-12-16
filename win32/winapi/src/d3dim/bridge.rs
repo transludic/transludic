@@ -208,7 +208,7 @@ fn copy_rows(ctx: &mut Context, s: &Surface, data: u32, to_mirror: bool) -> u64 
     let (pitch, _) = crate::d3d9::image_size(m.format, m.width, m.height);
     let stride = s.stride();
     let mut moved = 0u64;
-    for y in 0..m.height.min(s.height) {
+    for y in 0..m.height.min(s.rows()) {
         let (src, dst) = if to_mirror {
             (
                 px.wrapping_add(y.wrapping_mul(stride)),
@@ -242,12 +242,30 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
     }
     let s = surface(this)?;
     if m.kind == Kind::Depth {
-        // The program wrote a Z-buffer's pixels (a Lock, a Blt): GL's depth isn't taken from
-        // guest memory here.
-        crate::faked::faked!(
-            "d3dim",
-            "a Z-buffer written by the CPU isn't uploaded to the GPU depth buffer (Wine uploads it)"
-        );
+        // Wine: wined3d_texture_load_location to the GPU: the Z-buffer the program wrote (a
+        // Lock, a Blt, DDBLT_DEPTHFILL) is uploaded (ddraw2.c test_depth_blit 1552).
+        // Depth only: the GPU's stencil (draws, Clear(D3DCLEAR_STENCIL)) is never read back into
+        // the guest copy, so the guest's stencil bits are stale and must not overwrite it.
+        let (depth, _) = get_depth(ctx, &s.borrow());
+        if s.borrow().desc.ddpfPixelFormat.dwBBitMask != 0 {
+            crate::faked::faked!(
+                "d3dim",
+                "a Z-buffer's stencil written by the CPU (Lock, Blt) isn't uploaded; the GPU keeps its own (and the guest copy never gets the GPU's)"
+            );
+        }
+        let ok = {
+            let mut st = crate::d3d9::lock();
+            crate::d3d9::backend::write_depth(ctx, &mut st, m.key, &depth, None)
+        };
+        if ok {
+            UPLOADS.fetch_add(1, Relaxed);
+            UPLOAD_BYTES.fetch_add((depth.len() as u64).saturating_mul(4), Relaxed);
+        } else {
+            crate::faked::faked!(
+                "d3dim",
+                "a Z-buffer written by the CPU isn't uploaded to the GPU depth buffer (no GL depth texture; Wine uploads it)"
+            );
+        }
     } else if let Some((data, _)) = crate::d3d9::object_data(ctx, m.key) {
         let n = copy_rows(ctx, &s.borrow(), data, true);
         crate::d3d6::mark_written(m.key);
@@ -277,10 +295,26 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
         return;
     }
     if m.kind == Kind::Depth {
-        crate::faked::faked!(
-            "d3dim",
-            "a Z-buffer the GPU wrote reads as its last guest copy (no depth read-back; Wine reads it back)"
-        );
+        // Wine: wined3d_texture_load_location to SYSMEM: the depth GL drew is read back.
+        let depth = {
+            let mut st = crate::d3d9::lock();
+            crate::d3d9::backend::read_depth(ctx, &mut st, m.key)
+        };
+        let Some(depth) = depth else {
+            crate::faked::faked!(
+                "d3dim",
+                "a Z-buffer the GPU wrote reads as its last guest copy (depth read-back unavailable; Wine reads it back)"
+            );
+            return;
+        };
+        {
+            let mut sb = s.borrow_mut();
+            sb.lock(&mut ctx.memory);
+        }
+        let n = put_depth(ctx, &s.borrow(), m.width, &depth);
+        crate::d3d6::clear_gl_newer(m.key);
+        READBACKS.fetch_add(1, Relaxed);
+        READBACK_BYTES.fetch_add(n, Relaxed);
         return;
     }
     // d3d6's guest_pixels reads GL into the mirror's guest copy.
@@ -295,6 +329,134 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
     let n = copy_rows(ctx, &s.borrow(), data, false);
     READBACKS.fetch_add(1, Relaxed);
     READBACK_BYTES.fetch_add(n, Relaxed);
+}
+
+/// dwZBitMask for a Z format given without one: the depth bits wined3d's format for its bit
+/// depths has (Wine: dlls/ddraw/utils.c wined3dformat_from_ddrawformat and its masks in
+/// ddrawformat_from_wined3dformat): with DDPF_STENCILBUFFER 16 bits are D15S1 (0x7fff) and
+/// 32 D24S8 or S4X4D24 (0xffffff), so stencil stays out of the mask; without, 16 bits D16
+/// (0xffff), 24 X8D24 (0xffffff), 32 D32 (all). (dwZBufferBitDepth is dwRGBBitCount.)
+fn z_mask_from_depth(pf: &crate::ddraw::types::DDPIXELFORMAT) -> u32 {
+    const DDPF_STENCILBUFFER: u32 = 0x4000;
+    let total = pf.dwRGBBitCount;
+    let bits = match (pf.dwFlags & DDPF_STENCILBUFFER != 0, total) {
+        (true, 0..=16) => 15,
+        (true, _) => 24,
+        (false, 0..=16) => 16,
+        (false, 17..=24) => 24,
+        (false, _) => 32,
+    };
+    u32::MAX
+        .checked_shr(32u32.saturating_sub(bits))
+        .unwrap_or(0)
+}
+
+/// Write 24-bit depth values (`width` a row, as read_depth reads them) into a Z-buffer's guest
+/// pixels at its dwZBitMask: scaled to the mask's width (narrower: the top bits; wider: the
+/// 24 bits repeated) and shifted to its place; the bits outside the mask (stencil, padding)
+/// keep their guest values. dwZBufferBitDepth's size a pixel (16 bits: 2 bytes, else 4).
+/// (Wine: wined3d's depth download into the D3DFMT the mask describes: D16, D15S1, D24X8,
+/// D24S8, X8D24, D32.)
+fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
+    let Some(px) = s.pixels else {
+        return 0;
+    };
+    let pf = &s.desc.ddpfPixelFormat;
+    let bytes = if pf.dwRGBBitCount <= 16 { 2 } else { 4 };
+    let mask = match pf.dwGBitMask {
+        0 => z_mask_from_depth(pf),
+        m => m,
+    };
+    let (bits, shift) = (mask.count_ones(), mask.trailing_zeros());
+    let scale = |v: u32| -> u32 {
+        let v = u64::from(v & 0xff_ffff);
+        let z = if bits <= 24 {
+            v.wrapping_shr(24u32.saturating_sub(bits))
+        } else {
+            // Widened: the top bits repeat below (0xffffff -> all ones).
+            v.wrapping_shl(bits.saturating_sub(24)) | v.wrapping_shr(48u32.saturating_sub(bits))
+        };
+        (z.wrapping_shl(shift) as u32) & mask
+    };
+    let stride = s.stride();
+    let mut moved = 0u64;
+    let w = width as usize;
+    for y in 0..s.height as usize {
+        let Some(row) = depth.get(y.saturating_mul(w)..y.saturating_add(1).saturating_mul(w))
+        else {
+            break;
+        };
+        let base = px.wrapping_add((y as u32).wrapping_mul(stride));
+        for (x, &v) in row.iter().enumerate().take(s.width as usize) {
+            let at = base.wrapping_add((x as u32).wrapping_mul(bytes));
+            let z = scale(v);
+            if bytes == 2 {
+                let old = u32::from(ctx.memory.read::<u16>(at));
+                ctx.memory.write::<u16>(at, (old & !mask | z) as u16);
+            } else {
+                let old = ctx.memory.read::<u32>(at);
+                ctx.memory.write::<u32>(at, old & !mask | z);
+            }
+            moved = moved.saturating_add(u64::from(bytes));
+        }
+    }
+    moved
+}
+
+/// A Z-buffer's guest pixels as 24-bit depth values (0 for 0.0, 0xffffff for 1.0) and 8-bit
+/// stencil values, row by row: put_depth's inverse. The depth is read at dwZBitMask (z_mask_from_depth
+/// when 0) and scaled to 24 bits (narrower: its top bits repeated below, so all ones is 1.0;
+/// wider: its top 24 bits); the stencil at dwStencilBitMask, its low 8 bits.
+fn get_depth(ctx: &Context, s: &Surface) -> (Vec<u32>, Vec<u8>) {
+    let n = (s.width as usize).saturating_mul(s.height as usize);
+    let (mut depth, mut stencil) = (Vec::new(), Vec::new());
+    let Some(px) = s.pixels else {
+        // No guest copy: nothing to upload (write_depth refuses the short list).
+        return (depth, stencil);
+    };
+    let pf = &s.desc.ddpfPixelFormat;
+    let bytes = if pf.dwRGBBitCount <= 16 { 2 } else { 4 };
+    let mask = match pf.dwGBitMask {
+        0 => z_mask_from_depth(pf),
+        m => m,
+    };
+    let (bits, shift) = (mask.count_ones(), mask.trailing_zeros());
+    let smask = pf.dwBBitMask;
+    let sshift = smask.trailing_zeros();
+    let widen = |z: u64| -> u32 {
+        let z = if bits >= 24 {
+            z.wrapping_shr(bits.saturating_sub(24))
+        } else if bits == 0 {
+            0
+        } else {
+            // Repeat the bits below until 24 are filled (0xffff -> 0xffffff).
+            let mut out = 0u64;
+            let mut have = 0u32;
+            while have < 24 {
+                out = out.wrapping_shl(bits) | z;
+                have = have.saturating_add(bits);
+            }
+            out.wrapping_shr(have.saturating_sub(24))
+        };
+        (z & 0xff_ffff) as u32
+    };
+    depth.reserve_exact(n);
+    stencil.reserve_exact(n);
+    let stride = s.stride();
+    for y in 0..s.height {
+        let base = px.wrapping_add(y.wrapping_mul(stride));
+        for x in 0..s.width {
+            let at = base.wrapping_add(x.wrapping_mul(bytes));
+            let v = if bytes == 2 {
+                u32::from(ctx.memory.read::<u16>(at))
+            } else {
+                ctx.memory.read::<u32>(at)
+            };
+            depth.push(widen(u64::from((v & mask).checked_shr(shift).unwrap_or(0))));
+            stencil.push(((v & smask).checked_shr(sshift).unwrap_or(0) & 0xff) as u8);
+        }
+    }
+    (depth, stencil)
 }
 
 /// After the CPU wrote surface `this` (Unlock, ReleaseDC, a Blt into it): GL's copy is stale.

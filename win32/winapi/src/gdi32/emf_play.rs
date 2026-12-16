@@ -72,6 +72,8 @@ struct Saved {
     font: HGDIOBJ,
     clip: HGDIOBJ,
     mapping: gdi32::Mapping,
+    /// The DC's palette, None for the default one.
+    palette: Option<HGDIOBJ>,
 }
 
 /// The rectangle at `addr` as (left, top, right, bottom).
@@ -161,6 +163,7 @@ fn save_and_reset(
         font,
         clip,
         mapping,
+        palette: gdi32::dc_selected_palette(hdc),
     };
     let world = init_transform(&mapping, header, rect);
     if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
@@ -178,6 +181,12 @@ fn save_and_reset(
 
 /// Wine: EnumEnhMetaFile's "restore DC": the attributes, objects, clip region and mapping back.
 fn restore(ctx: &mut Context, hdc: HDC, s: Saved) {
+    // The DC's palette back too (Wine leaves the played one selected, then deletes it with the
+    // handle table; ours would keep a selected palette alive, one leaked per play).
+    if gdi32::dc_selected_palette(hdc) != s.palette {
+        let pal = s.palette.unwrap_or_else(gdi32::default_palette);
+        gdi32::SelectPalette(ctx, hdc, pal, true);
+    }
     gdi32::SetStretchBltMode(ctx, hdc, s.stretch);
     gdi32::SetPolyFillMode(ctx, hdc, s.poly_fill);
     gdi32::SetArcDirection(ctx, hdc, s.arc_direction);
@@ -272,10 +281,18 @@ fn enum_enh_metafile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ, walker: Walker, 
             break;
         }
         ret = match walker {
-            Walker::Guest { proc_, data } => {
-                let f = ctx.indirect32(proc_);
-                ctx.call_guest(f, &[hdc.to_raw(), ht, at, n_handles, data]) as i32
-            }
+            Walker::Guest { proc_, data } => match ctx.try_indirect32(proc_) {
+                Some(f) => ctx.call_guest(f, &[hdc.to_raw(), ht, at, n_handles, data]) as i32,
+                None => {
+                    // Windows faults calling it.
+                    crate::faked::faked!(
+                        kind: "refused",
+                        "gdi32",
+                        "EnumEnhMetaFile with a callback that isn't code: FALSE (Windows faults)"
+                    );
+                    0
+                }
+            },
             Walker::Play => i32::from(play_record(ctx, hdc, ht, at, n_handles)),
         };
         offset = end.unwrap_or(n_bytes);

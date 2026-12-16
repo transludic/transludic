@@ -3189,7 +3189,14 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
     // dlls/win32u/dc.c set_initial_dc_state; dlls/gdi32/objects.c GetCurrentObject OBJ_PAL).
     // (Before the lock: default_palette takes it.)
     if type_ == OBJ_PAL {
-        if gdi32::lock().dcs.get(hdc).is_none() {
+        // A WMF DC has no palette to answer (Wine: dlls/gdi32/objects.c GetCurrentObject
+        // asks the DC's attributes, which a metafile DC's handle has none of: NULL).
+        if gdi32::lock().dcs.get(hdc).is_none()
+            || matches!(
+                super::metafile::meta_kind(hdc),
+                Some(super::metafile::MetaKind::Wmf)
+            )
+        {
             return HGDIOBJ::null();
         }
         return gdi32::dc_selected_palette(hdc).unwrap_or_else(gdi32::default_palette);
