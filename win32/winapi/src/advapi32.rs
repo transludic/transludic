@@ -1192,17 +1192,28 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 /// The process token (OpenProcessToken) and its duplicates: one pseudo handle.
 pub(crate) const TOKEN_HANDLE: u32 = 0x7ec0_0001;
 
+// provenance: wine-informed dlls/kernelbase/security.c OpenThreadToken
+// Wine: dlls/kernelbase/security.c OpenThreadToken (NtOpenThreadToken: STATUS_NO_TOKEN without impersonation); dlls/advapi32/tests/security.c test_AccessCheck
 #[win32_derive::dllexport]
 pub fn OpenThreadToken(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _ThreadHandle: u32,
     _DesiredAccess: u32,
     _OpenAsSelf: bool,
-    _TokenHandle: u32,
+    TokenHandle: u32,
 ) -> bool {
-    // No impersonation: the thread has no token of its own.
-    crate::kernel32::set_last_error(1008); // ERROR_NO_TOKEN
-    false
+    // A thread has a token of its own only while it impersonates (ImpersonateSelf, token.rs).
+    // The handle is taken to be the calling thread's (GetCurrentThread), as programs pass.
+    if !token::has_thread_token(ctx) {
+        crate::kernel32::set_last_error(1008); // ERROR_NO_TOKEN
+        return false;
+    }
+    if !crate::guest::write_user(&mut ctx.memory, TokenHandle, &TOKEN_HANDLE.to_le_bytes()) {
+        crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    }
+    true
 }
 
 #[win32_derive::dllexport]
@@ -1370,7 +1381,10 @@ pub fn IsValidSecurityDescriptor(ctx: &mut Context, pSecurityDescriptor: u32) ->
     ctx.memory.read::<u8>(pSecurityDescriptor) == 1 // SECURITY_DESCRIPTOR_REVISION
 }
 
-/// AccessCheck: everything asked for is granted (the user is an administrator).
+/// AccessCheck: everything asked for is granted (the user is an administrator). An access
+/// mask with generic rights still in it is ERROR_GENERIC_NOT_MAPPED, as on Windows.
+// provenance: wine-informed dlls/ntdll/sec.c NtAccessCheck
+// Wine: dlls/kernelbase/security.c AccessCheck; dlls/advapi32/tests/security.c test_AccessCheck (0xffffffff: ERROR_GENERIC_NOT_MAPPED)
 #[win32_derive::dllexport]
 pub fn AccessCheck(
     ctx: &mut Context,
@@ -1383,6 +1397,14 @@ pub fn AccessCheck(
     GrantedAccess: u32,
     AccessStatus: u32,
 ) -> bool {
+    if DesiredAccess & 0xf000_0000 != 0 {
+        crate::kernel32::set_last_error(1798); // ERROR_GENERIC_NOT_MAPPED
+        return false;
+    }
+    crate::faked::faked!(
+        "advapi32",
+        "AccessCheck: grants every access asked for without reading the DACL (the user is an administrator)"
+    );
     ctx.memory.write::<u32>(GrantedAccess, DesiredAccess);
     ctx.memory.write::<u32>(AccessStatus, 1);
     true
@@ -1393,16 +1415,21 @@ pub fn RegCreateKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: u3
     RegCreateKeyExA(ctx, hKey, lpSubKey, 0, 0, 0, 0, 0, phkResult, 0)
 }
 
+/// RegEnumKeyA: RegEnumKeyExA's enumeration (a key has no subkeys here: ERROR_NO_MORE_ITEMS).
+// provenance: wine-informed dlls/advapi32/registry.c RegEnumKeyA
+// Wine: dlls/advapi32/registry.c RegEnumKeyA (RegEnumKeyExA with the length given)
 #[win32_derive::dllexport]
-pub fn RegEnumKeyA(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _dwIndex: u32,
-    _lpName: u32,
-    _cchName: u32,
-) -> u32 {
-    ERROR_NO_MORE_ITEMS
+pub fn RegEnumKeyA(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cchName: u32) -> u32 {
+    let _ = cchName;
+    RegEnumKeyExA(ctx, hKey, dwIndex, lpName, 0, 0, 0, 0, 0)
 }
+
+// The service control manager: advapi32/service.rs. Impersonation, MapGenericMask and
+// GetNamedSecurityInfoA: advapi32/token.rs.
+mod service;
+pub use service::*;
+mod token;
+pub use token::*;
 
 /// Fill `buf` with random bytes from the host's cryptographic source (host::random_bytes:
 /// the OS's natively, crypto.getRandomValues on the web); false if there is none.
