@@ -379,3 +379,76 @@ fn set_win_metafile_bits_puts_the_wmf_in_a_comment_and_plays_it() {
         },
     );
 }
+
+#[test]
+fn play_metafile_selects_the_palette_back() {
+    in_own_process(
+        concat!(module_path!(), "::play_metafile_selects_the_palette_back"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            // META_CREATEPALETTE (LOGPALETTE: version 0x300, one red entry), META_SELECTPALETTE
+            // (bForceBackground 0, slot 0), META_REALIZEPALETTE: what a WMF DC records.
+            let records = [
+                record(0x00f7, &[0x300, 1, 0x00ff, 0]),
+                record(0x0234, &[0, 0]),
+                record(0x0035, &[]),
+            ];
+            let hmf = wmf(ctx, &wmf_bytes(1, &records));
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let def = gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::DEFAULT_PALETTE));
+            assert!(gdi32::PlayMetaFile(ctx, dc, hmf));
+            // Wine's PlayMetaFile selects the saved palette back before deleting the table's.
+            assert_eq!(gdi32::SelectPalette(ctx, dc, def, false), def);
+        },
+    );
+}
+
+#[test]
+fn play_meta_file_record_draws_and_creates() {
+    in_own_process(
+        concat!(module_path!(), "::play_meta_file_record_draws_and_creates"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let bm = gdi32::CreateBitmap(ctx, 32, 32, 1, 32, 0);
+            gdi32::SelectObject(ctx, dc, bm);
+            let ht = OUT_AT;
+            crate::guest::fill(&mut ctx.memory, ht, 8, 0);
+            let play = |ctx: &mut Context, r: Vec<u8>| {
+                crate::guest::write_bytes(&mut ctx.memory, WMF_AT, &r);
+                assert!(gdi32::PlayMetaFileRecord(ctx, dc, ht, WMF_AT, 2));
+            };
+            // META_PATBLT (rop, h, w, y, x): WHITENESS over the bitmap.
+            play(ctx, record(0x061d, &[0x0062, 0x00ff, 32, 32, 0, 0]));
+            assert_eq!(gdi32::GetPixel(ctx, dc, 3, 4), 0x00ff_ffff);
+            // META_SETPIXEL (color, y, x).
+            play(ctx, record(0x041f, &[0x00ff, 0x0000, 4, 3]));
+            assert_eq!(gdi32::GetPixel(ctx, dc, 3, 4), 0x0000_00ff);
+            // META_MOVETO (y, x), then META_LINETO: the current position follows.
+            play(ctx, record(0x0214, &[7, 5]));
+            play(ctx, record(0x0213, &[9, 8]));
+            assert!(gdi32::GetCurrentPositionEx(
+                ctx,
+                dc,
+                crate::Ptr::new(WMF_AT + 0x100)
+            ));
+            assert_eq!(
+                (rd32(ctx, WMF_AT + 0x100), rd32(ctx, WMF_AT + 0x104)),
+                (8, 9)
+            );
+            // META_CREATEBRUSHINDIRECT (BS_SOLID, red) and META_CREATEFONTINDIRECT (height
+            // -12, "Arial") fill slots 0 and 1: a brush (OBJ_BRUSH) and a font (OBJ_FONT).
+            play(ctx, record(0x02fc, &[0, 0x00ff, 0, 0]));
+            let mut font = vec![(-12i16) as u16, 0, 0, 0, 400, 0, 0, 0, 0];
+            let face = *b"Arial\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+            font.extend(face.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+            play(ctx, record(0x02fb, &font));
+            let types: Vec<u32> = (0..2)
+                .map(|i| gdi32::GetObjectType(ctx, HGDIOBJ::from_raw(rd32(ctx, ht + i * 4))))
+                .collect();
+            assert_eq!(types, [2, 6]);
+        },
+    );
+}

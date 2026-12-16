@@ -221,12 +221,15 @@ fn bitmap_info_size(ctx: &Context, info: u32, usage: u32) -> u32 {
 }
 
 /// What a walk changes on a DC and puts back: the pen and brush, the font (EnumMetaFile), the
-/// clip region (PlayMetaFile; None inside: there was none). The DC keeps no palette here
-/// (GetCurrentObject OBJ_PAL is NULL), so PlayMetaFile's palette isn't saved.
+/// palette and clip region (PlayMetaFile; the clip None inside: there was none). The objects go
+/// back directly, so on an EMF DC (SetWinMetaFileBits) nothing is recorded for the restore,
+/// where Wine records the SelectObject/SelectPalette/clip calls; neither is the palette saved
+/// there (finding it means a SelectPalette, which an EMF DC would record).
 struct Saved {
     pen: (gdi32::HPEN, gdi32::Pen),
     brush: HGDIOBJ,
     font: Option<HGDIOBJ>,
+    palette: Option<HGDIOBJ>,
     clip: Option<Option<HGDIOBJ>>,
 }
 
@@ -236,6 +239,14 @@ fn save(ctx: &mut Context, hdc: HDC, font: bool, clip: bool) -> Option<Saved> {
         let dc = gdi.dcs.get(hdc)?;
         (dc.pen.clone(), dc.brush, dc.font)
     };
+    // The selected palette (GetCurrentObject OBJ_PAL isn't answered here): selecting the
+    // default one gives it, then it goes back.
+    let palette = (clip && mf::meta_kind(hdc).is_none()).then(|| {
+        let def = gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::DEFAULT_PALETTE));
+        let pal = gdi32::SelectPalette(ctx, hdc, def, false);
+        gdi32::SelectPalette(ctx, hdc, pal, false);
+        pal
+    });
     let clip = clip.then(|| {
         let rgn = gdi32::CreateRectRgn(ctx, 0, 0, 0, 0);
         if gdi32::GetClipRgn(ctx, hdc, rgn) == 1 {
@@ -249,6 +260,7 @@ fn save(ctx: &mut Context, hdc: HDC, font: bool, clip: bool) -> Option<Saved> {
         pen,
         brush,
         font: font.then_some(f),
+        palette,
         clip,
     })
 }
@@ -275,6 +287,9 @@ fn restore(ctx: &mut Context, hdc: HDC, s: Saved) {
     };
     if let Some(f) = reselect {
         gdi32::SelectObject(ctx, hdc, f);
+    }
+    if let Some(pal) = s.palette.filter(|p| !p.is_null()) {
+        gdi32::SelectPalette(ctx, hdc, pal, false);
     }
     if let Some(clip) = s.clip {
         let rgn = clip.unwrap_or(HGDIOBJ::null());
