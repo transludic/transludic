@@ -4258,7 +4258,7 @@ pub mod IDirect3DDevice9 {
             bind_unref(ctx, o);
         }
         for o in recording.map(|b| b.held()).unwrap_or_default() {
-            release(ctx, o);
+            bind_unref(ctx, o);
         }
         S_OK
     }
