@@ -121,7 +121,8 @@ fn clock_polls_dont_wait_while_calibrating() {
         c.cpu.regs.set_ax(0x4f02);
         c.cpu.regs.set_bx(0x01ff);
         crate::flat::bios::int10(&mut c);
-        assert_ne!(c.cpu.regs.get_ax(), 0x004f, "no mode 1FFh");
+        // VBE 2.0: AL=4Fh (supported), AH=01h (the call failed).
+        assert_eq!(c.cpu.regs.get_ax(), 0x014f, "no mode 1FFh");
         let n = spin(&mut c, 30, poll_pit);
         let waits = idle::take_waits();
         assert!(
@@ -165,5 +166,55 @@ fn counting_scan_lines_after_the_retrace_doesnt_wait() {
         }
         // Spinning, each line after the first few would wait up to 1 ms.
         assert!(t.elapsed() < Duration::from_millis(20), "{:?}", t.elapsed());
+    });
+}
+
+/// The scan-line budget (idle.rs LINES) is 120 lines, not a frame's 480: a program still
+/// polling 3DAh past it is waiting for the retrace, and its polls wait (I Have No Mouth's CPU:
+/// 34-40% with 480, 24-26% with 120). Each read also moves the emulated beam a pulse (hw.rs
+/// Retrace::status), so 470 lines are ~3800 reads; paced at 1 us, the ~2800 past line 120 are
+/// a spin of a few ms (idle.rs: 500 us), all before the next retrace. take_waits resets the
+/// streak, so it is read once, after the loop.
+#[test]
+fn polling_past_the_scan_line_budget_waits() {
+    run(|| {
+        let mut c = ctx();
+        runtime::dos::set_if(true);
+        idle::end_calibration();
+        let read = |c: &mut Context| {
+            let t = Instant::now();
+            let v = crate::flat::hw::port_in(c, 0x3da, 8) as u8;
+            while t.elapsed() < Duration::from_micros(1) {}
+            v
+        };
+        spin(&mut c, 30, |c| {
+            read(c);
+        });
+        while read(&mut c) & 8 == 0 {}
+        while read(&mut c) & 8 != 0 {}
+        idle::take_waits();
+        let (mut lines, mut last) = (0, 0);
+        while lines < 120 {
+            let v = read(&mut c) & 1;
+            if v == 1 && last == 0 {
+                lines += 1;
+            }
+            last = v;
+        }
+        assert_eq!(idle::take_waits(), 0, "within the budget");
+        while lines < 470 {
+            let v = read(&mut c);
+            if v & 8 != 0 {
+                break;
+            }
+            if v & 1 == 1 && last == 0 {
+                lines += 1;
+            }
+            last = v & 1;
+        }
+        assert!(
+            idle::take_waits() > 0,
+            "polled to line {lines} without a wait"
+        );
     });
 }
