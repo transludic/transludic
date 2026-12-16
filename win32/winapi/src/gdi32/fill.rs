@@ -38,14 +38,13 @@ pub(crate) fn rop2_masks(rop2: u32, p: u32) -> (u32, u32) {
 
 /// The colour table a bitmap of 8 bits or fewer maps colours with: its own, or black and white
 /// for a monochrome device bitmap (Wine: get_dib_color_table's default for 1 bpp).
-fn color_table(bmp: &Bitmap) -> Vec<COLORREF> {
+/// Borrowed, not copied: it is looked up on every pixel colour.
+fn color_table(bmp: &Bitmap) -> &[COLORREF] {
+    static MONO: [COLORREF; 2] = [COLORREF(0), COLORREF(0x00ff_ffff)];
     if bmp.bit_count == 1 && !bmp.dib && bmp.palette.is_empty() {
-        vec![
-            COLORREF::from_rgb(0, 0, 0),
-            COLORREF::from_rgb(0xff, 0xff, 0xff),
-        ]
+        &MONO
     } else {
-        bmp.palette.to_vec()
+        &bmp.palette
     }
 }
 
@@ -104,7 +103,7 @@ fn colorref_to_pixel(bmp: &Bitmap, [r, g, b]: [u8; 3]) -> Option<u32> {
         }
         1 | 4 | 8 => {
             let table = color_table(bmp);
-            (!table.is_empty()).then(|| nearest_index(&table, [r, g, b]))
+            (!table.is_empty()).then(|| nearest_index(table, [r, g, b]))
         }
         _ => None,
     }
@@ -115,7 +114,13 @@ fn colorref_to_pixel(bmp: &Bitmap, [r, g, b]: [u8; 3]) -> Option<u32> {
 /// (mono_fixup) and make_rgb_colorref: PALETTEINDEX is the DC palette's entry; DIBINDEX is
 /// the index itself (0 past the colour table); at 1 bpp an exact colour table match is its
 /// entry, else the entry the background colour isn't.
-fn pixel_color(hdc: HDC, bmp: &Bitmap, color: u32, bk: u32, mono_fixup: bool) -> Option<u32> {
+pub(crate) fn pixel_color(
+    hdc: HDC,
+    bmp: &Bitmap,
+    color: u32,
+    bk: u32,
+    mono_fixup: bool,
+) -> Option<u32> {
     let table = color_table(bmp);
     let rgb = if color & (1 << 24) != 0 {
         COLORREF(gdi32::dc_palette_rgb(hdc, color as u16)).to_rgb()
@@ -147,6 +152,19 @@ fn pixel_color(hdc: HDC, bmp: &Bitmap, color: u32, bk: u32, mono_fixup: bool) ->
     } else {
         u32::from(bk_pixel == 0)
     })
+}
+
+/// The colour pixel value `pixel` of `bmp` stands for: a colour table entry (black past the
+/// table), a 16-bit or BI_BITFIELDS pixel's fields scaled up to 8 bits, B, G, R bytes; as
+/// GetPixel reads it (the pixel is put into a one-pixel row and read back). Wine: dlls/win32u/
+/// dibdrv/primitives.c pixel_to_colorref_*.
+pub(crate) fn pixel_to_colorref(bmp: &Bitmap, pixel: u32) -> COLORREF {
+    let mut row = [0u8; 4];
+    set_px(&mut row, 0, u32::from(bmp.bit_count), pixel);
+    let mut rgba = [0u8; 4];
+    bmp.read_pixels(&row, 0, 0, 1, &mut rgba);
+    let [r, g, b, _] = rgba;
+    COLORREF::from_rgb(r, g, b)
 }
 
 /// The selected brush's LOGBRUSH (a null handle: the stock WHITE_BRUSH a new DC has).

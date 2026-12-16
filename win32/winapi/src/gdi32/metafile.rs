@@ -9,7 +9,8 @@
 //! from DrawClip::of (every drawing path) and SelectObject. A WMF DC answers TRUE to the
 //! setters and to SelectPalette (no state is kept);
 //! an EMF DC is a real DC that also records, answering what a DC does.
-//! Playback (PlayMetaFile, EnumMetaFile, PlayEnhMetaFile) isn't here yet.
+//! EMF playback (EnumEnhMetaFile, PlayEnhMetaFile) is emf_play.rs; WMF playback (PlayMetaFile,
+//! EnumMetaFile) isn't here yet.
 // provenance-default: wine-informed dlls/gdi32/metadc.c, dlls/gdi32/emfdc.c, dlls/gdi32/enhmetafile.c, dlls/gdi32/metafile.c ([MS-WMF], [MS-EMF] record layouts)
 
 use std::sync::Arc;
@@ -27,6 +28,8 @@ pub(crate) const META_SETTEXTCOLOR: u16 = 0x0209;
 pub(crate) const META_SETTEXTALIGN: u16 = 0x012e;
 pub(crate) const META_SELECTPALETTE: u16 = 0x0234;
 pub(crate) const META_CREATEPALETTE: u16 = 0x00f7;
+pub(crate) const META_SAVEDC: u16 = 0x001e;
+pub(crate) const META_RESTOREDC: u16 = 0x0127;
 
 /// [MS-EMF] 2.1.1 RecordType values recorded here.
 pub(crate) const EMR_HEADER: u32 = 1;
@@ -39,6 +42,9 @@ pub(crate) const EMR_DELETEOBJECT: u32 = 40;
 pub(crate) const EMR_SELECTPALETTE: u32 = 48;
 pub(crate) const EMR_CREATEPALETTE: u32 = 49;
 pub(crate) const EMR_REALIZEPALETTE: u32 = 52;
+pub(crate) const EMR_SETARCDIRECTION: u32 = 57;
+pub(crate) const EMR_SAVEDC: u32 = 33;
+pub(crate) const EMR_RESTOREDC: u32 = 34;
 
 /// " EMF", ENHMETA_SIGNATURE.
 const ENHMETA_SIGNATURE: u32 = 0x464d_4520;
@@ -98,7 +104,7 @@ fn u16_at(v: &[u8], at: usize) -> Option<u16> {
 }
 
 impl Recorder {
-    fn wmf_record(&mut self, function: u16, params: &[u16]) {
+    pub(crate) fn wmf_record(&mut self, function: u16, params: &[u16]) {
         if let Recorder::Wmf {
             records,
             max_record,
@@ -118,7 +124,7 @@ impl Recorder {
         }
     }
 
-    fn emf_record(&mut self, kind: u32, params: &[u32]) {
+    pub(crate) fn emf_record(&mut self, kind: u32, params: &[u32]) {
         if let Recorder::Emf {
             records, nrecords, ..
         } = self
@@ -562,7 +568,7 @@ fn add_metafile(m: MetafileBits) -> HGDIOBJ {
 }
 
 /// The bits of metafile `h` of the kind asked.
-fn bits_of(h: HGDIOBJ, enhanced: bool) -> Option<Arc<MetafileBits>> {
+pub(crate) fn bits_of(h: HGDIOBJ, enhanced: bool) -> Option<Arc<MetafileBits>> {
     match gdi32::lock().objects.get(h) {
         Some(Object::Metafile(m)) if m.enhanced == enhanced => Some(m.clone()),
         _ => None,
