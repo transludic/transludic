@@ -565,7 +565,9 @@ impl Input {
     pub fn retrieved_key(&mut self, message: u32, w_param: u32, l_param: u32, extra: KeyExtra) {
         if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&message) {
             for (vkey, mk) in MOUSE_BUTTON_KEYS.into_iter().zip([0x1, 0x2, 0x10]) {
-                let state = &mut self.msg_keys[vkey as usize];
+                let Some(state) = self.msg_keys.get_mut(vkey as usize) else {
+                    continue;
+                };
                 *state = if w_param & mk != 0 {
                     *state | KEY_DOWN
                 } else {
@@ -585,7 +587,9 @@ impl Input {
         }
         let repeat = l_param & (1 << 30) != 0 && down;
         let set = |keys: &mut [u8; 256], vkey: u8| {
-            let state = &mut keys[vkey as usize];
+            let Some(state) = keys.get_mut(vkey as usize) else {
+                return;
+            };
             if down && !repeat && is_toggle_key(vkey) {
                 *state ^= KEY_TOGGLED;
             }
@@ -609,7 +613,11 @@ impl Input {
         match side.and_then(|s| Some((s, key_sides(s)?.1))) {
             Some((side, other)) => {
                 set(&mut self.msg_keys, side);
-                if down || self.msg_keys[other as usize] & KEY_DOWN == 0 {
+                let other_down = self
+                    .msg_keys
+                    .get(other as usize)
+                    .is_some_and(|k| k & KEY_DOWN != 0);
+                if down || !other_down {
                     set(&mut self.msg_keys, vkey);
                 }
             }
