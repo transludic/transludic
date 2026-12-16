@@ -74,6 +74,8 @@ mod tests_texture_load;
 mod tests_viewport_get;
 #[cfg(test)]
 mod tests_viewports;
+#[cfg(test)]
+mod tests_zbuffer_formats;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -478,6 +480,15 @@ fn rows<'a, 'b>(
     let start = (y as usize).checked_mul(pitch)?;
     let end = start.checked_add(pitch)?;
     Some((now.get(start..end)?, shadow.get_mut(start..end)?))
+}
+
+/// GL's copy of `this` was read into its guest copy elsewhere (d3dim's depth read-back):
+/// the guest copy is current again, as guest_pixels leaves it.
+pub(crate) fn clear_gl_newer(this: u32) {
+    if let Some(x) = lock().surfaces.get_mut(&this) {
+        x.gl_newer = false;
+    }
+    shadow_stale(this);
 }
 
 /// The guest copy of `this` changed outside a Lock: its shadow is out of date.
