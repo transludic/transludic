@@ -1,0 +1,272 @@
+//! dbghelp.dll: the symbol handler as Windows runs it for a process whose modules have no
+//! symbols loaded. Crysis's CrySystem imports it for its crash and call stack reports (Crysis
+//! doesn't ship dbghelp.dll; Windows' own answers). SymInitialize and SymCleanup keep the list
+//! of initialized processes and SymSetOptions the options, as Wine's do; no module is ever
+//! loaded into the handler, so every address lookup finds no module (ERROR_MOD_NOT_FOUND), the
+//! answer Wine gives for an address outside its module list. Walking the stack, searching a
+//! directory tree for a symbol file and writing a minidump are refused (faked).
+
+#![allow(non_snake_case)]
+
+use runtime::Context;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+/// HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): MiniDumpWriteDump's last error is an HRESULT.
+const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0032;
+
+/// Process handles SymInitialize was called for (and SymCleanup not yet).
+static PROCESSES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static OPTIONS: AtomicU32 = AtomicU32::new(0);
+
+fn processes() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    PROCESSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Wine's process_find_by_handle: an uninitialized process is ERROR_INVALID_HANDLE.
+fn initialized(hProcess: u32) -> bool {
+    let found = processes().contains(&hProcess);
+    if !found {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    }
+    found
+}
+
+/// A lookup in an initialized process: no module holds the address.
+fn no_module() {
+    crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
+}
+
+/// SymInitialize: TRUE; a process already initialized stays so (TRUE, as native does). No module
+/// is loaded, even with fInvadeProcess (faked: Wine loads the process's modules then).
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymInitializeW
+// Wine: dlls/dbghelp/dbghelp.c SymInitializeW (already initialized: TRUE); dlls/dbghelp/tests/dbghelp.c
+#[win32_derive::dllexport]
+pub fn SymInitialize(
+    _ctx: &mut Context,
+    hProcess: u32,
+    UserSearchPath: u32,
+    fInvadeProcess: bool,
+) -> bool {
+    let _ = UserSearchPath;
+    if fInvadeProcess {
+        crate::faked::faked!(
+            "dbghelp",
+            "SymInitialize(fInvadeProcess): loads no modules, so no symbols (Wine loads the process's modules)"
+        );
+    }
+    let mut p = processes();
+    if !p.contains(&hProcess) {
+        p.push(hProcess);
+    }
+    true
+}
+
+/// SymCleanup: TRUE for an initialized process, which no longer is; FALSE otherwise (Wine sets
+/// no last error).
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymCleanup
+// Wine: dlls/dbghelp/dbghelp.c SymCleanup
+#[win32_derive::dllexport]
+pub fn SymCleanup(_ctx: &mut Context, hProcess: u32) -> bool {
+    let mut p = processes();
+    match p.iter().position(|&h| h == hProcess) {
+        Some(i) => {
+            p.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+/// SymSetOptions: the options become `SymOptions`, which it returns.
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymSetOptions
+// Wine: dlls/dbghelp/dbghelp.c SymSetOptions (return dbghelp_options = opts)
+#[win32_derive::dllexport]
+pub fn SymSetOptions(_ctx: &mut Context, SymOptions: u32) -> u32 {
+    OPTIONS.store(SymOptions, Ordering::Relaxed);
+    SymOptions
+}
+
+/// SymGetOptions: the options SymSetOptions set.
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymGetOptions
+// Wine: dlls/dbghelp/dbghelp.c SymGetOptions
+#[win32_derive::dllexport]
+pub fn SymGetOptions(_ctx: &mut Context) -> u32 {
+    OPTIONS.load(Ordering::Relaxed)
+}
+
+/// SymEnumerateModules64: TRUE having called back for no module (none is loaded).
+// provenance: wine-informed dlls/dbghelp/module.c SymEnumerateModulesW64
+// Wine: dlls/dbghelp/module.c SymEnumerateModules64, SymEnumerateModulesW64
+#[win32_derive::dllexport]
+pub fn SymEnumerateModules64(
+    _ctx: &mut Context,
+    hProcess: u32,
+    EnumModulesCallback: u32,
+    UserContext: u32,
+) -> bool {
+    let _ = (EnumModulesCallback, UserContext);
+    initialized(hProcess)
+}
+
+/// SymGetModuleBase64: 0, no module holds the address.
+// provenance: wine-informed dlls/dbghelp/module.c SymGetModuleBase64
+// Wine: dlls/dbghelp/module.c SymGetModuleBase64 (module_find_by_addr: ERROR_MOD_NOT_FOUND)
+#[win32_derive::dllexport]
+pub fn SymGetModuleBase64(_ctx: &mut Context, hProcess: u32, qwAddr: u64) -> u64 {
+    let _ = qwAddr;
+    if initialized(hProcess) {
+        no_module();
+    }
+    0
+}
+
+/// SymGetModuleInfo64: FALSE, no module holds the address.
+// provenance: wine-informed dlls/dbghelp/module.c SymGetModuleInfoW64
+// Wine: dlls/dbghelp/module.c SymGetModuleInfo64, SymGetModuleInfoW64 (module_find_by_addr: ERROR_MOD_NOT_FOUND)
+#[win32_derive::dllexport]
+pub fn SymGetModuleInfo64(_ctx: &mut Context, hProcess: u32, qwAddr: u64, ModuleInfo: u32) -> bool {
+    let _ = (qwAddr, ModuleInfo);
+    if initialized(hProcess) {
+        no_module();
+    }
+    false
+}
+
+/// SymFromAddr: FALSE, no module (so no symbol) holds the address.
+// provenance: wine-informed dlls/dbghelp/symbol.c SymFromAddr
+// Wine: dlls/dbghelp/symbol.c SymFromAddr (module_init_pair fails: ERROR_MOD_NOT_FOUND)
+#[win32_derive::dllexport]
+pub fn SymFromAddr(
+    _ctx: &mut Context,
+    hProcess: u32,
+    Address: u64,
+    Displacement: u32,
+    Symbol: u32,
+) -> bool {
+    let _ = (Address, Displacement, Symbol);
+    if initialized(hProcess) {
+        no_module();
+    }
+    false
+}
+
+/// SymGetLineFromAddr64: FALSE. An IMAGEHLP_LINE64 smaller than its 32-bit size (24) is FALSE
+/// before anything else (no last error), as in Wine; otherwise no module holds the address.
+// provenance: wine-informed dlls/dbghelp/symbol.c SymGetLineFromAddr64
+// Wine: dlls/dbghelp/symbol.c SymGetLineFromAddr64 (SizeOfStruct check; get_line_from_addr: module_init_pair)
+#[win32_derive::dllexport]
+pub fn SymGetLineFromAddr64(
+    ctx: &mut Context,
+    hProcess: u32,
+    qwAddr: u64,
+    pdwDisplacement: u32,
+    Line64: u32,
+) -> bool {
+    let _ = (qwAddr, pdwDisplacement);
+    let size = crate::guest::user_bytes(&ctx.memory, Line64, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes);
+    if size < 24 {
+        return false;
+    }
+    if initialized(hProcess) {
+        no_module();
+    }
+    false
+}
+
+/// SymFunctionTableAccess64: NULL (x86 has no function tables, and no module is loaded).
+// provenance: wine-informed dlls/dbghelp/module.c SymFunctionTableAccess64
+// Wine: dlls/dbghelp/module.c SymFunctionTableAccess64 (no module or no find_runtime_function: NULL)
+#[win32_derive::dllexport]
+pub fn SymFunctionTableAccess64(_ctx: &mut Context, hProcess: u32, AddrBase: u64) -> u32 {
+    let _ = AddrBase;
+    if initialized(hProcess) {
+        no_module();
+    }
+    0
+}
+
+/// StackWalk64: FALSE, no frame. Microsoft documents that it generally doesn't set the last
+/// error, and a FALSE first call is how a caller sees an empty stack (faked: Wine walks the
+/// frames through the caller's callbacks).
+// provenance: wine-informed dlls/dbghelp/stack.c StackWalk64
+// Wine: dlls/dbghelp/stack.c StackWalk64
+#[win32_derive::dllexport]
+pub fn StackWalk64(
+    _ctx: &mut Context,
+    MachineType: u32,
+    hProcess: u32,
+    hThread: u32,
+    StackFrame: u32,
+    ContextRecord: u32,
+    ReadMemoryRoutine: u32,
+    FunctionTableAccessRoutine: u32,
+    GetModuleBaseRoutine: u32,
+    TranslateAddress: u32,
+) -> bool {
+    let _ = (MachineType, hProcess, hThread, StackFrame, ContextRecord);
+    let _ = (
+        ReadMemoryRoutine,
+        FunctionTableAccessRoutine,
+        GetModuleBaseRoutine,
+    );
+    let _ = TranslateAddress;
+    crate::faked::faked!(
+        "dbghelp",
+        "StackWalk64: FALSE, no frames walked (Wine walks the stack through the callbacks)"
+    );
+    false
+}
+
+/// SearchTreeForFile: FALSE, the file isn't found (faked: Wine searches the directory tree).
+// provenance: wine-informed dlls/dbghelp/path.c SearchTreeForFile
+// Wine: dlls/dbghelp/path.c SearchTreeForFile, SearchTreeForFileW (not found: FALSE)
+#[win32_derive::dllexport]
+pub fn SearchTreeForFile(
+    _ctx: &mut Context,
+    RootPath: u32,
+    InputPathName: u32,
+    OutputPathBuffer: u32,
+) -> bool {
+    let _ = (RootPath, InputPathName, OutputPathBuffer);
+    crate::faked::faked!(
+        "dbghelp",
+        "SearchTreeForFile: FALSE without searching (Wine searches the directory tree)"
+    );
+    false
+}
+
+/// MiniDumpWriteDump: FALSE, last error HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) (Microsoft
+/// documents the last error as an HRESULT). Faked: Wine writes the dump.
+// provenance: wine-informed dlls/dbghelp/minidump.c MiniDumpWriteDump
+// Wine: dlls/dbghelp/minidump.c MiniDumpWriteDump
+#[win32_derive::dllexport]
+pub fn MiniDumpWriteDump(
+    _ctx: &mut Context,
+    hProcess: u32,
+    ProcessId: u32,
+    hFile: u32,
+    DumpType: u32,
+    ExceptionParam: u32,
+    UserStreamParam: u32,
+    CallbackParam: u32,
+) -> bool {
+    let _ = (hProcess, ProcessId, hFile, DumpType);
+    let _ = (ExceptionParam, UserStreamParam, CallbackParam);
+    crate::faked::faked!(
+        "dbghelp",
+        "MiniDumpWriteDump: FALSE, HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), no dump written (Wine writes one)"
+    );
+    crate::kernel32::set_last_error(HRESULT_NOT_SUPPORTED);
+    false
+}
+
+#[cfg(test)]
+#[path = "dbghelp_tests.rs"]
+mod tests;
