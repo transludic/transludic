@@ -89,6 +89,10 @@ pub struct Vga {
     /// The host didn't take the last frame (the web page was busy: Surface::post_indexed): the
     /// next periodic present shows the frame, whatever frame_done's gate says.
     owed: bool,
+    /// The frame refused (pixels, palette, width), as it was then: the owed present sends this
+    /// copy, not video memory, which a program drawing straight into A000h (no page flip) has
+    /// half redrawn by then (a torn frame).
+    owed_frame: (Vec<u8>, Vec<u8>, u32),
     warned_unchained: bool,
 }
 
@@ -129,6 +133,7 @@ impl Vga {
             shown_palette: Vec::new(),
             palette_dirty: true,
             owed: false,
+            owed_frame: (Vec::new(), Vec::new(), 0),
             warned_unchained: false,
         }
     }
@@ -567,8 +572,17 @@ impl Vga {
             with_cursor = buf;
             pixels = &with_cursor;
         }
-        let palette = self.palette();
+        let mut palette = self.palette();
         self.palette_dirty = false;
+        // A refused frame, owed: the copy taken then (see owed_frame), if it still fits the
+        // window. A finished frame (`force`) replaces it.
+        let owed = std::mem::take(&mut self.owed_frame);
+        if sends_owed(self.owed, force, &owed, width, pixels.len()) {
+            pixels = &owed.0;
+            if let Ok(p) = <[u8; 1024]>::try_from(owed.1.as_slice()) {
+                palette = p;
+            }
+        }
         // The same frame again (a still screen the program keeps drawing): nothing to show.
         if super::pace::on() && self.unchanged(pixels, &palette) {
             super::stats::count(super::stats::Stat::Unchanged);
@@ -576,7 +590,7 @@ impl Vga {
         }
         if let Some((window, surface, _)) = &mut self.window {
             if !surface.post_indexed(pixels, width, &palette) {
-                self.refused();
+                self.refused(pixels, &palette, width);
                 self.planar_frame = frame;
                 return;
             }
@@ -621,10 +635,21 @@ impl Vga {
 
     /// The host didn't take the frame (post_indexed: the web page is busy, issue 1916): it
     /// isn't shown, so the next periodic present sends it again, even unchanged.
-    fn refused(&mut self) {
+    fn refused(&mut self, pixels: &[u8], palette: &[u8], width: u32) {
         self.shown.clear();
         self.shown_palette.clear();
         self.owed = true;
+        let (frame, pal, w) = &mut self.owed_frame;
+        frame.clear();
+        frame.extend_from_slice(pixels);
+        pal.clear();
+        pal.extend_from_slice(palette);
+        *w = width;
+        super::stats::count(super::stats::Stat::Refused);
+        log::debug!(
+            "vga: frame {} refused by the host (page busy): owed",
+            self.frames + 1
+        );
     }
 
     /// The program finished a frame (pace.rs): show it now.
@@ -637,6 +662,19 @@ impl Vga {
         self.frame_done_at = Some(now);
         self.present(memory, now, true, cursor);
     }
+}
+
+/// Whether a present re-sends the owed copy of a refused frame (`owed`: Vga::owed_frame), not
+/// video memory: a periodic present while a frame is owed (a finished frame, `force`, replaces
+/// it), when the copy fits the window (`width`, `len` bytes: no mode change since).
+fn sends_owed(
+    owed: bool,
+    force: bool,
+    copy: &(Vec<u8>, Vec<u8>, u32),
+    width: u32,
+    len: usize,
+) -> bool {
+    owed && !force && copy.2 == width && copy.0.len() == len
 }
 
 /// Draw the mouse cursor over a frame (`width` x `height`, a byte a pixel) with its top-left
@@ -812,9 +850,40 @@ mod present_tests {
         assert!(!vga.due(1020, false));
         assert!(vga.unchanged(&pixels, &palette));
         // Refused: due at the next 70 Hz tick (not before), and not unchanged.
-        vga.refused();
+        vga.refused(&pixels, &palette, 8);
         assert!(!vga.due(1010, false));
         assert!(vga.due(1020, false));
         assert!(!vga.unchanged(&pixels, &palette));
+    }
+
+    /// Review of 1916: the owed present re-sends the refused frame as it was, not video memory,
+    /// which a program drawing straight into A000h has half redrawn by then (a torn frame). A
+    /// finished frame, or a mode change (another size), replaces it.
+    #[test]
+    fn owed_present_sends_the_refused_copy() {
+        let mut vga = Vga::new();
+        let mut live = vec![7u8; 64];
+        let palette = vec![1u8; 1024];
+        vga.refused(&live, &palette, 8);
+        // The program draws on into video memory.
+        live[..32].fill(9);
+        let copy = &vga.owed_frame;
+        assert_eq!(
+            (copy.0.as_slice(), copy.1.as_slice(), copy.2),
+            (&[7u8; 64][..], &palette[..], 8)
+        );
+        assert!(super::sends_owed(vga.owed, false, copy, 8, live.len()));
+        assert!(
+            !super::sends_owed(vga.owed, true, copy, 8, live.len()),
+            "a finished frame"
+        );
+        assert!(
+            !super::sends_owed(vga.owed, false, copy, 16, 256),
+            "another mode"
+        );
+        assert!(
+            !super::sends_owed(false, false, copy, 8, live.len()),
+            "nothing owed"
+        );
     }
 }
