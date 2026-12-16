@@ -132,6 +132,8 @@ mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_dialog_show;
 #[cfg(test)]
+mod tests_enum_display_settings;
+#[cfg(test)]
 mod tests_foreground_lock;
 #[cfg(test)]
 mod tests_get_message_gone;
@@ -149,6 +151,8 @@ mod tests_load_keyboard_layout;
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
+#[cfg(test)]
+mod tests_monitor_from;
 #[cfg(test)]
 mod tests_mouse_ll;
 #[cfg(test)]
