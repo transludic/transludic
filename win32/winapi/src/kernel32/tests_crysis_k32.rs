@@ -5,9 +5,14 @@
 //! file.c 99 (GetSystemWindowsDirectory beside GetWindowsDirectory), and Wine's own code where no
 //! test runs on a 32-bit, non-WoW64 Windows (dlls/kernelbase/file.c GetSystemWow64DirectoryA/W:
 //! 0 with ERROR_CALL_NOT_IMPLEMENTED); virtual.c test_CreateFileMapping (a named mapping is
-//! found by OpenFileMapping, an unknown name is ERROR_FILE_NOT_FOUND). A topic module of its
-//! own.
-// provenance: wine-data dlls/kernel32/tests/file.c, virtual.c (test expectations)
+//! found by OpenFileMapping, an unknown name is ERROR_FILE_NOT_FOUND). MoveFileEx with a NULL
+//! target: Wine's dlls/kernelbase/file.c MoveFileWithProgressW (no kernel32 test covers it):
+//! MOVEFILE_DELAY_UNTIL_REBOOT first only records the operation (add_boot_rename_entry; it
+//! succeeds, advapi32/tests/eventlog.c 1192), otherwise DeleteFileW(source). GetConsoleOutputCP:
+//! dlls/kernelbase/console.c 969-977 (0 when the console ioctl fails: no console) and
+//! programs/conhost/conhost.c 3059 (a new console's output code page is GetOEMCP). A topic module
+//! of its own.
+// provenance: wine-data dlls/kernel32/tests/file.c, virtual.c, dlls/advapi32/tests/eventlog.c (test expectations)
 
 use super::*;
 use crate::Ptr;
@@ -51,6 +56,71 @@ fn move_file_ex_a_renames_and_replaces() {
             assert!(MoveFileExA(&mut ctx, Ptr::new(f3), Ptr::new(f2), 1));
             assert_eq!(std::fs::read(dir.join("winetest_file2")).unwrap(), b"three");
             assert!(!dir.join("winetest_file3").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, u) in s.encode_utf16().chain([0]).enumerate() {
+        ctx.memory.write::<u16>(addr + 2 * i as u32, u);
+    }
+}
+
+/// MoveFileEx(A/W) with a NULL target deletes the source (Wine: dlls/kernelbase/file.c
+/// MoveFileWithProgressW, `if (!dest) return DeleteFileW( source );`); a missing source is
+/// DeleteFileW's ERROR_FILE_NOT_FOUND.
+#[test]
+fn move_file_ex_null_target_deletes() {
+    in_own_process(
+        concat!(module_path!(), "::move_file_ex_null_target_deletes"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32-movefileex-null");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            std::fs::write(dir.join("winetest_file1"), b"one").unwrap();
+            std::fs::write(dir.join("winetest_file2"), b"two").unwrap();
+            let (f1, w2) = (0x2000u32, 0x2100u32);
+            put_a(&mut ctx, f1, b"winetest_file1\0");
+            put_w(&mut ctx, w2, "winetest_file2");
+            assert!(MoveFileExA(&mut ctx, Ptr::new(f1), Ptr::new(0), 0));
+            assert!(!dir.join("winetest_file1").exists());
+            set_last_error(0xdead_beef);
+            assert!(!MoveFileExA(&mut ctx, Ptr::new(f1), Ptr::new(0), 0));
+            assert_eq!(last_error(), 2, "ERROR_FILE_NOT_FOUND");
+            assert!(MoveFileExW(&mut ctx, Ptr::new(w2), Ptr::new(0), 0));
+            assert!(!dir.join("winetest_file2").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// MOVEFILE_DELAY_UNTIL_REBOOT only records the operation for the next boot, with or without a
+/// target, and succeeds (Wine: MoveFileWithProgressW checks it before the NULL target and returns
+/// add_boot_rename_entry's result; advapi32/tests/eventlog.c 1192 expects TRUE for a NULL
+/// target): nothing is deleted or moved now.
+#[test]
+fn move_file_ex_delay_until_reboot_leaves_the_file() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::move_file_ex_delay_until_reboot_leaves_the_file"
+        ),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-k32-movefileex-delay");
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            std::fs::write(dir.join("winetest_file1"), b"one").unwrap();
+            let (f1, f2) = (0x2000u32, 0x2100u32);
+            put_a(&mut ctx, f1, b"winetest_file1\0");
+            put_a(&mut ctx, f2, b"winetest_file2\0");
+            // MOVEFILE_DELAY_UNTIL_REBOOT (4), NULL target: a delete at the next boot.
+            assert!(MoveFileExA(&mut ctx, Ptr::new(f1), Ptr::new(0), 4));
+            assert_eq!(std::fs::read(dir.join("winetest_file1")).unwrap(), b"one");
+            // | MOVEFILE_REPLACE_EXISTING (1), a target: a rename at the next boot.
+            assert!(MoveFileExA(&mut ctx, Ptr::new(f1), Ptr::new(f2), 5));
+            assert!(dir.join("winetest_file1").exists());
+            assert!(!dir.join("winetest_file2").exists());
             let _ = std::fs::remove_dir_all(&dir);
         },
     );
@@ -118,13 +188,25 @@ fn encode_decode_pointer_round_trip() {
     }
 }
 
-/// GetConsoleOutputCP is the OEM code page until SetConsoleOutputCP: Microsoft's docs (Console
-/// Code Pages: a console starts with the system's OEM code page), and Wine's conhost the same
-/// (dlls/kernel32/tests/console.c 832 saves it as the code page to restore).
+/// GetConsoleOutputCP without a console is 0 with ERROR_INVALID_HANDLE (Wine:
+/// dlls/kernelbase/console.c 969-977, the condrv ioctl on no console handle fails); a console
+/// starts with the OEM code page (programs/conhost/conhost.c 3059: input_cp = output_cp =
+/// GetOEMCP()), and once freed the answer is 0 again.
 #[test]
-fn console_output_cp_is_the_oem_cp() {
-    let mut ctx = context();
-    assert_eq!(GetConsoleOutputCP(&mut ctx), GetOEMCP(&mut ctx));
+fn console_output_cp_follows_the_console() {
+    in_own_process(
+        concat!(module_path!(), "::console_output_cp_follows_the_console"),
+        || {
+            let mut ctx = context();
+            set_last_error(0xdead_beef);
+            assert_eq!(GetConsoleOutputCP(&mut ctx), 0, "no console");
+            assert_eq!(last_error(), 6, "ERROR_INVALID_HANDLE");
+            assert!(AllocConsole(&mut ctx));
+            assert_eq!(GetConsoleOutputCP(&mut ctx), GetOEMCP(&mut ctx));
+            assert!(FreeConsole(&mut ctx));
+            assert_eq!(GetConsoleOutputCP(&mut ctx), 0, "console freed");
+        },
+    );
 }
 
 /// GetFileSizeEx and SetFilePointerEx on a 10-byte file, as Microsoft documents them:

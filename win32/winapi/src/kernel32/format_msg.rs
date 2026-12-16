@@ -557,10 +557,12 @@ fn arg_source(ctx: &Context, flags: u32, args: u32, force_array: bool) -> ArgSou
 /// Store a va_list's advanced position back through `args` (the caller's va_list*): Wine's
 /// RtlFormatMessage reads its inserts with va_arg on the caller's own va_list, so the arguments
 /// it got through stay eaten (Wine: dlls/ntdll/rtlstr.c get_arg; kernel32/tests/format_msg.c
-/// test_message_arg_eaten). An argument array or a copied va_list (ALLOCATE_BUFFER) isn't moved.
+/// test_message_arg_eaten). An argument array or a copied va_list (ALLOCATE_BUFFER) isn't moved,
+/// nor is a va_list nothing was read from (every read advances it and is kept in `fetched`).
 fn write_back_list(ctx: &mut Context, args: u32, src: &ArgSource) {
     if let Some(pos) = src.list
         && args != 0
+        && !src.fetched.is_empty()
     {
         if src.long_mode {
             ctx.memory.write::<u64>(args, pos as u64);

@@ -846,12 +846,19 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
-    match delete_file(&name) {
+    delete_file_w(&name, "DeleteFileW")
+}
+
+/// DeleteFileW's work on a name: the file deleted and the change notified, or FALSE with the
+/// error set (`call` names the caller in the log).
+// Wine: dlls/kernelbase/file.c DeleteFileW
+fn delete_file_w(name: &str, call: &str) -> bool {
+    match delete_file(name) {
         Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
             true
         }
-        Err(e) => ok_or_error(Err::<(), _>(e), "DeleteFileW", &name),
+        Err(e) => ok_or_error(Err::<(), _>(e), call, name),
     }
 }
 
@@ -909,9 +916,10 @@ pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName:
 }
 
 /// MoveFileExA: MoveFileExW's work on the ANSI names (Wine: dlls/kernel32/file.c MoveFileExA ->
-/// kernelbase MoveFileWithProgressA/W). MOVEFILE_REPLACE_EXISTING replaces; COPY_ALLOWED and
-/// WRITE_THROUGH need nothing more here (one host file system, moves complete at once);
-/// DELAY_UNTIL_REBOOT records the move for a reboot that never comes, so nothing moves.
+/// kernelbase MoveFileWithProgressA/W). MOVEFILE_REPLACE_EXISTING replaces; WRITE_THROUGH needs
+/// nothing more here (moves complete at once); COPY_ALLOWED is ignored (logged: a rename the host
+/// refuses across file systems isn't retried as a copy); DELAY_UNTIL_REBOOT records the move for
+/// a reboot that never comes, so nothing moves; a NULL target deletes the file.
 // Wine: dlls/kernel32/file.c MoveFileExA
 #[win32_derive::dllexport]
 pub fn MoveFileExA(
@@ -928,6 +936,7 @@ pub fn MoveFileExA(
 /// MoveFileEx's flags (Wine: dlls/kernelbase/file.c MoveFileWithProgressW).
 fn move_file_ex(from: &str, to: Option<&str>, flags: u32) -> bool {
     const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const MOVEFILE_COPY_ALLOWED: u32 = 2;
     const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
     if flags & MOVEFILE_DELAY_UNTIL_REBOOT != 0 {
         // Wine: add_boot_rename_entry (PendingFileRenameOperations), done at the next boot.
@@ -937,15 +946,20 @@ fn move_file_ex(from: &str, to: Option<&str>, flags: u32) -> bool {
         );
         return true;
     }
-    match to {
-        Some(to) => move_file(from, to, flags & MOVEFILE_REPLACE_EXISTING != 0),
-        // A NULL target deletes (Wine: MoveFileWithProgressW, only with DELAY_UNTIL_REBOOT;
-        // otherwise NtSetInformationFile fails on the NULL name: ERROR_INVALID_PARAMETER).
-        None => {
-            super::set_last_error(87); // ERROR_INVALID_PARAMETER
-            false
-        }
-    }
+    // A NULL target deletes the source (Wine: MoveFileWithProgressW,
+    // `if (!dest) return DeleteFileW( source );`, after the DELAY_UNTIL_REBOOT check above).
+    let Some(to) = to else {
+        return delete_file_w(from, "MoveFileEx");
+    };
+    // Wine: MoveFileWithProgressW copies and deletes when the rename fails with
+    // STATUS_NOT_SAME_DEVICE and COPY_ALLOWED is set; here the host's rename error stands.
+    crate::faked::flags(
+        "kernel32",
+        "MoveFileEx",
+        flags,
+        &[(MOVEFILE_COPY_ALLOWED, "MOVEFILE_COPY_ALLOWED")],
+    );
+    move_file(from, to, flags & MOVEFILE_REPLACE_EXISTING != 0)
 }
 
 // Wine: dlls/kernelbase/file.c MoveFileExW -> MoveFileWithProgressW
