@@ -980,7 +980,7 @@ pub fn CryptVerifySignatureA(
 #[path = "advapi32_crypt_tests.rs"]
 mod crypt_tests;
 
-// Security descriptor strings (SDDL): a port of Wine's sechost parser, kept in its own file.
+// Security descriptor strings (SDDL): sddl.rs.
 mod sddl;
 pub use sddl::*;
 

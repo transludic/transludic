@@ -2,7 +2,7 @@
 path = "win32/winapi/src/advapi32/sddl.rs"
 class = "wine-port"
 scope = "file"
-functions = ["parse_token", "get_sid_size", "parse_sid", "parse_acl_flags", "parse_ace_type", "parse_ace_flag", "parse_ace_flags", "parse_ace_right", "parse_ace_rights", "parse_acl", "parse_sd", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "ConvertStringSecurityDescriptorToSecurityDescriptorA"]
+functions = ["parse_token", "get_sid_size", "parse_sid", "parse_acl_flags", "parse_ace_type", "parse_ace_flag", "parse_ace_flags", "parse_ace_right", "parse_ace_rights", "parse_acl", "parse_sd", "convert", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "ConvertStringSecurityDescriptorToSecurityDescriptorA"]
 licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 dlls/sechost/security.c", "wine-12.0-rc1 dlls/advapi32/security.c"]
 introduced_by = []

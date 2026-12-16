@@ -314,7 +314,7 @@ fn parse_sid(s: &[u16], i: usize, fill: bool) -> Result<(u32, usize, Vec<u8>), u
         return Ok((size, end, Vec::new()));
     }
     if (ch(s, i) | 0x20) == b's' as u16 && ch(s, i.wrapping_add(1)) == b'-' as u16 {
-        let count = (size.wrapping_sub(sid_length(0)) / 4) as usize;
+        let count = size.wrapping_sub(sid_length(0)).wrapping_shr(2) as usize;
         let j = i.wrapping_add(2);
         let (revision, j) = parse_token(s, j).unwrap_or((0, j));
         if revision != SDDL_REVISION_1 || count == 0 || count > SID_MAX_SUB_AUTHORITIES {
@@ -556,7 +556,9 @@ fn parse_acl(s: &[u16], fill: bool) -> Result<Acl, u32> {
 /// Write `v` at `at` of the descriptor's bytes (its header is there from the start).
 fn put_u32(sd: &mut [u8], at: usize, v: u32) {
     if let Some(dst) = sd.get_mut(at..at.wrapping_add(4)) {
-        dst.copy_from_slice(&v.to_le_bytes());
+        for (d, b) in dst.iter_mut().zip(v.to_le_bytes()) {
+            *d = b;
+        }
     }
 }
 
@@ -634,7 +636,9 @@ fn parse_sd(s: &[u16], fill: bool) -> Result<(u32, Vec<u8>), u32> {
         i = end;
     }
     if let Some(dst) = sd.get_mut(2..4) {
-        dst.copy_from_slice(&control.to_le_bytes());
+        for (d, b) in dst.iter_mut().zip(control.to_le_bytes()) {
+            *d = b;
+        }
     }
     Ok((size, sd))
 }
