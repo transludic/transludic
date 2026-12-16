@@ -49,6 +49,7 @@ mod nls;
 pub mod osversion;
 pub(crate) mod pipe;
 mod process;
+mod profile_wine;
 mod resource;
 mod seh;
 mod share;
@@ -94,6 +95,7 @@ pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
 pub use process::*;
+pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
 pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
@@ -172,6 +174,8 @@ mod tests_module_file_name;
 mod tests_mui;
 #[cfg(test)]
 mod tests_oem;
+#[cfg(test)]
+mod tests_profile_wine;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]

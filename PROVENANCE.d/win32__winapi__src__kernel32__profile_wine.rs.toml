@@ -1,0 +1,13 @@
+# win32/winapi/src/kernel32/profile_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/profile_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["PROFILE_Load", "PROFILE_Save", "PROFILE_Open", "PROFILE_FlushFile", "PROFILE_Find", "PROFILE_SetString", "PROFILE_DeleteKey", "PROFILE_DeleteAllKeys", "PROFILE_CopyEntry", "PROFILE_GetSection", "PROFILE_GetSectionNames", "PROFILE_DeleteSection", "GetPrivateProfileString[AW]", "GetProfileString[AW]", "GetPrivateProfileInt[AW]", "GetProfileInt[AW]", "GetPrivateProfileSection[AW]", "GetProfileSection[AW]", "GetPrivateProfileSectionNames[AW]", "WritePrivateProfileString[AW]", "WriteProfileString[AW]", "WritePrivateProfileSection[AW]", "WriteProfileSection[AW]", "GetPrivateProfileStruct[AW]", "WritePrivateProfileStruct[AW]"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernel32/profile.c"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; replaces the home-grown profile code of extra.rs/legacy.rs/misc.rs (no IniFileMapping registry redirection: faked!)"
+pending = "k32crys1-fixes"
