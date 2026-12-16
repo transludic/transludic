@@ -310,6 +310,16 @@ struct Import {
     slot: u32,
 }
 
+/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the size a section is mapped with,
+/// its VirtualSize (SizeOfRawData without one) rounded up to max(SectionAlignment - 1, page
+/// mask) + 1; at most that much of its raw data is loaded.
+/// Duplicated as tc's exe.rs section_map_size (issue 1912).
+fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
+    let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+    let size = u64::from(if vsize != 0 { vsize } else { raw_size });
+    (size + mask) & !mask
+}
+
 /// A PE file mapped as an image at its preferred base (not yet placed, relocated or bound).
 struct Pe {
     /// The file name, e.g. "Core.dll".
@@ -347,7 +357,13 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
     }
     let entry = rd32(f, opt + 16)?;
     let preferred = rd32(f, opt + 28)?;
-    let size = runtime::round_to_page(rd32(f, opt + 56)?);
+    let section_alignment = rd32(f, opt + 32)?;
+    // SizeOfImage rounded up to max(SectionAlignment - 1, page mask) + 1, as a section is
+    // (Wine: server/mapping.c get_image_params' map_size).
+    let size_mask = section_alignment.saturating_sub(1).max(0xfff);
+    let size = rd32(f, opt + 56)?
+        .checked_add(size_mask)
+        .map_or(0, |s| s & !size_mask);
     let header_size = rd32(f, opt + 60)?;
     let ndirs = rd32(f, opt + 92)?.min(16);
     let dirs = (0..ndirs)
@@ -370,14 +386,44 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         let va = rd32(f, s + 12)?;
         let raw_size = rd32(f, s + 16)?;
         let raw_off = rd32(f, s + 20)?;
-        let flags = rd32(f, s + 36)?;
-        // As tc's load_pe: a section's raw data is loaded for code and initialized data.
-        if flags & (0x20 | 0x40) != 0 && raw_size != 0 {
-            let lo = (raw_off as usize).min(f.len());
-            let hi = (lo + raw_size as usize).min(f.len());
-            let at = va as usize;
-            let n = (hi - lo).min(image.len().saturating_sub(at));
-            image[at..at + n].copy_from_slice(&f[lo..lo + n]);
+        // Wine: dlls/ntdll/unix/virtual.c map_image_into_view (and tc's section_file_range):
+        // the image fails to load when a section's mapped size reaches past SizeOfImage...
+        const SECTOR: u64 = 0x1ff;
+        let round = |addr: u64, size: u64, mask: u64| ((addr & mask) + size + mask) & !mask;
+        let align_mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+        let map_size = section_map_size(vsize, raw_size, section_alignment);
+        if u64::from(va) + round(u64::from(va), map_size, align_mask) > u64::from(size) {
+            // (load_program's callers log it)
+            return Err(format!(
+                "section {sname} at {va:#x} (mapped size {map_size:#x}) is past SizeOfImage {size:#x}: Wine refuses the image"
+            ));
+        }
+        // ...its raw data is mapped whatever its IMAGE_SCN_CNT_* flags say, read in 0x200-byte
+        // sectors whatever FileAlignment says (PointerToRawData rounded down; its offset in the
+        // sector plus SizeOfRawData rounded up), at most the mapped size; only a section without
+        // a file offset or raw size stays zero. An unpacked dump keeps its packer's
+        // UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903)...
+        let ptr = u64::from(raw_off);
+        let file_size = round(ptr, u64::from(raw_size), SECTOR).min(map_size);
+        if ptr != 0 && file_size != 0 {
+            let file_start = ptr & !SECTOR;
+            let len = f.len() as u64;
+            // ...and the image fails to load when that data is past the file's end (the part
+            // of its last sector past the end reads as zeros).
+            if ptr >= len || file_start + file_size > (len + SECTOR) & !SECTOR {
+                return Err(format!(
+                    "section {sname}: raw data {raw_off:#x}+{raw_size:#x} is past the file's end ({len:#x}): Wine refuses the image"
+                ));
+            }
+            let src = f.get(file_start as usize..(file_start + file_size).min(len) as usize);
+            // In bounds: va + map_size is inside the image (checked above).
+            let dst = image
+                .get_mut(va as usize..)
+                .and_then(|d| d.get_mut(..src?.len()));
+            match (dst, src) {
+                (Some(dst), Some(src)) => dst.copy_from_slice(src),
+                _ => return Err(format!("section {sname}: can't place its raw data")),
+            }
         }
         let mapped = runtime::round_to_page(raw_size.max(vsize)).min(size.saturating_sub(va));
         sections.push((va, mapped, sname));
@@ -1168,6 +1214,10 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_sections.rs"]
+mod tests_sections;
 
 #[cfg(test)]
 mod tests {
