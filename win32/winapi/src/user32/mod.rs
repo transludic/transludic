@@ -156,6 +156,8 @@ mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
 #[cfg(test)]
+mod tests_raw_input_buffer;
+#[cfg(test)]
 mod tests_rawinput;
 #[cfg(test)]
 mod tests_retro_fixes;
