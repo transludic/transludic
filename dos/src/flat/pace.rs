@@ -80,6 +80,15 @@ thread_local! {
     static OWED: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
 }
 
+/// A fresh pace (svc_tests: each test starts with none primed, whichever clock ran before).
+#[cfg(test)]
+pub fn reset() {
+    SEEN.set(None);
+    DUE_NS.set(0);
+    WAITING.set(false);
+    OWED.set(None);
+}
+
 /// The most returns a frame's wait is deferred for while the program stays in the function that
 /// finished the frame.
 const MAX_DEFER: u32 = 64;
