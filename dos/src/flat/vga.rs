@@ -597,7 +597,7 @@ impl Vga {
         if force {
             return true;
         }
-        if now.wrapping_sub(self.last_present) < 1000 / 70 {
+        if now.wrapping_sub(self.last_present) < PRESENT_MS {
             return false;
         }
         self.owed
@@ -766,6 +766,9 @@ pub fn flush_log() {
         buf.clear();
     }
 }
+
+/// The least time (ms) between two periodic presents: at most 70 a second.
+const PRESENT_MS: u32 = 14; // 1000 / 70
 
 /// The VGA's register counts (IBM VGA Technical Reference: sequencer 00h-04h, graphics
 /// controller 00h-08h, CRT controller 00h-18h).
