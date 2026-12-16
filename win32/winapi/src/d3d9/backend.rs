@@ -2380,10 +2380,11 @@ impl Backend {
                 if !self.caching {
                     self.vs_dcls.remove(&obj);
                 }
-                let dcls = self
-                    .vs_dcls
-                    .entry(obj)
-                    .or_insert_with(|| vs_input_dcls(&st.objects[&obj].blob));
+                let dcls = self.vs_dcls.entry(obj).or_insert_with(|| {
+                    st.objects
+                        .get(&obj)
+                        .map_or(Vec::new(), |o| vs_input_dcls(&o.blob))
+                });
                 let mut key = glsl::VsKey::default();
                 for &(reg, usage_, index) in dcls.iter() {
                     if elems
@@ -3555,22 +3556,24 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
             .checked_div(255)
             .unwrap_or(0) as u16
     }
-    let pack16: Option<fn(&[u8]) -> u16> = match dst.format {
-        fmt::R5G6B5 => Some(|s| q(s[0], 31) << 11 | q(s[1], 63) << 5 | q(s[2], 31)),
+    let pack16: Option<fn([u8; 4]) -> u16> = match dst.format {
+        fmt::R5G6B5 => Some(|[r, g, b, _]| q(r, 31) << 11 | q(g, 63) << 5 | q(b, 31)),
         fmt::X1R5G5B5 | fmt::A1R5G5B5 => {
-            Some(|s| q(s[3], 1) << 15 | q(s[0], 31) << 10 | q(s[1], 31) << 5 | q(s[2], 31))
+            Some(|[r, g, b, a]| q(a, 1) << 15 | q(r, 31) << 10 | q(g, 31) << 5 | q(b, 31))
         }
         fmt::A4R4G4B4 | fmt::X4R4G4B4 => {
-            Some(|s| q(s[3], 15) << 12 | q(s[0], 15) << 8 | q(s[1], 15) << 4 | q(s[2], 15))
+            Some(|[r, g, b, a]| q(a, 15) << 12 | q(r, 15) << 8 | q(g, 15) << 4 | q(b, 15))
         }
         _ => None,
     };
     if let Some(pack) = pack16 {
         for y in 0..o.height.min(dst.height) {
             for x in 0..o.width.min(dst.width) {
-                let s = &px[((y * o.width + x) * 4) as usize..][..4];
+                let Some(s) = texel4(&px, o.width, x, y) else {
+                    return;
+                };
                 ctx.memory
-                    .write::<u16>(dst.data + y * pitch + x * 2, pack(s));
+                    .write::<u16>(dst_at(dst.data, pitch, x, y, 2), pack(s));
             }
         }
         return;
@@ -3586,16 +3589,33 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
     let rgba_order = matches!(dst.format, fmt::A8B8G8R8 | fmt::X8B8G8R8);
     for y in 0..o.height.min(dst.height) {
         for x in 0..o.width.min(dst.width) {
-            let s = &px[((y * o.width + x) * 4) as usize..][..4];
-            let at = dst.data + y * pitch + x * 4;
-            let p = if rgba_order {
-                [s[0], s[1], s[2], s[3]]
-            } else {
-                [s[2], s[1], s[0], s[3]]
+            let Some([r, g, b, a]) = texel4(&px, o.width, x, y) else {
+                return;
             };
-            ctx.memory[at..][..4].copy_from_slice(&p);
+            let p = if rgba_order {
+                [r, g, b, a]
+            } else {
+                [b, g, r, a]
+            };
+            ctx.memory
+                .write::<[u8; 4]>(dst_at(dst.data, pitch, x, y, 4), p);
         }
     }
+}
+
+/// The 4 bytes at pixel (`x`, `y`) of a read-back `px` of rows `w` pixels wide (None past it).
+fn texel4(px: &[u8], w: u32, x: u32, y: u32) -> Option<[u8; 4]> {
+    let i = (y as usize)
+        .checked_mul(w as usize)?
+        .checked_add(x as usize)?
+        .checked_mul(4)?;
+    px.get(i..i.checked_add(4)?)?.try_into().ok()
+}
+
+/// The guest address of pixel (`x`, `y`) of a surface at `base` with `pitch`, `bytes` a pixel.
+fn dst_at(base: u32, pitch: u32, x: u32, y: u32, bytes: u32) -> u32 {
+    base.wrapping_add(y.wrapping_mul(pitch))
+        .wrapping_add(x.wrapping_mul(bytes))
 }
 
 /// Read `surface`'s framebuffer (`o`'s size) as RGBA/`ty`, `elem` bytes a channel.
@@ -3607,7 +3627,11 @@ fn read_pixels(
     ty: u32,
     elem: usize,
 ) -> Option<Vec<u8>> {
-    let mut px = vec![0u8; o.width as usize * o.height as usize * 4 * elem];
+    let len = (o.width as usize)
+        .checked_mul(o.height as usize)?
+        .checked_mul(4)?
+        .checked_mul(elem)?;
+    let mut px = vec![0u8; len];
     let ok = with(ctx, |b| {
         if b.framebuffer(ctx, st, [surface, 0, 0, 0], 0).is_none() {
             return false;
@@ -3645,7 +3669,7 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
         };
         return sign | 0x7c00 | nan;
     }
-    let e = exp - 127 + 15;
+    let e = exp.wrapping_sub(112);
     if e >= 0x1f {
         return sign | 0x7c00;
     }
@@ -3654,14 +3678,20 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
             return sign;
         }
         let m = man | 0x80_0000;
-        let shift = (14 - e) as u32;
-        (m >> shift, m & ((1 << shift) - 1), 1u32 << (shift - 1))
+        // e is -10..=0 here: shift is 14..=24.
+        let shift = 14i32.wrapping_sub(e) as u32;
+        let low = 1u32.wrapping_shl(shift).wrapping_sub(1);
+        (
+            m >> shift,
+            m & low,
+            1u32.wrapping_shl(shift.wrapping_sub(1)),
+        )
     } else {
         (((e as u32) << 10) | (man >> 13), man & 0x1fff, 0x1000)
     };
     // A carry out of the mantissa steps the exponent (to infinity at the top), as it should.
     let r = if rem > half || (rem == half && r & 1 != 0) {
-        r + 1
+        r.wrapping_add(1)
     } else {
         r
     };
@@ -3676,7 +3706,7 @@ fn read_back_float(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, 
         return;
     };
     let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
-    let (channels, half) = match dst.format {
+    let (channels, half): (u32, bool) = match dst.format {
         fmt::R16F => (1, true),
         fmt::G16R16F => (2, true),
         fmt::A16B16G16R16F => (4, true),
@@ -3691,14 +3721,22 @@ fn read_back_float(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, 
             return;
         }
     };
-    let size = if half { 2 } else { 4 };
+    let size: u32 = if half { 2 } else { 4 };
     for y in 0..o.height.min(dst.height) {
         for x in 0..o.width.min(dst.width) {
-            let at = ((y * o.width + x) * 16) as usize;
-            let row = dst.data + y * pitch + x * channels * size;
+            let row = dst_at(dst.data, pitch, x, y, channels.wrapping_mul(size));
             for c in 0..channels {
-                let v = f32::from_le_bytes(px[at + c as usize * 4..][..4].try_into().unwrap());
-                let to = row + c * size;
+                // Pixel (x, y) is 16 bytes (RGBA floats): channel c of it.
+                let Some(b) = texel4(
+                    &px,
+                    o.width.wrapping_mul(4),
+                    x.wrapping_mul(4).wrapping_add(c),
+                    y,
+                ) else {
+                    return;
+                };
+                let v = f32::from_le_bytes(b);
+                let to = row.wrapping_add(c.wrapping_mul(size));
                 if half {
                     ctx.memory.write::<u16>(to, f32_to_f16(v));
                 } else {
@@ -3737,12 +3775,14 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
     let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
     for y in 0..o.height.min(dst.height) {
         for x in 0..o.width.min(dst.width) {
-            let at = ((y * o.width + x) * 4) as usize;
-            let mut v = u32::from_le_bytes(px[at..][..4].try_into().unwrap());
+            let Some(b) = texel4(&px, o.width, x, y) else {
+                return;
+            };
+            let mut v = u32::from_le_bytes(b);
             if swap {
                 v = (v & 0xc00f_fc00) | (v & 0x3ff) << 20 | (v >> 20) & 0x3ff;
             }
-            ctx.memory.write::<u32>(dst.data + y * pitch + x * 4, v);
+            ctx.memory.write::<u32>(dst_at(dst.data, pitch, x, y, 4), v);
         }
     }
 }

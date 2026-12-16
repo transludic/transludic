@@ -1402,15 +1402,14 @@ fn create_texture(
 pub(crate) fn sampler_dcls(blob: &[u8]) -> (u16, u16) {
     let t: Vec<u32> = blob
         .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default()))
         .collect();
     let (mut vol, mut two_d) = (0u16, 0u16);
     if t.first().is_none_or(|v| v & 0xffff < 0x0200) {
         return (0, 0);
     }
-    let mut i = 1;
-    while i < t.len() {
-        let tok = t[i];
+    let mut i = 1usize;
+    while let Some(&tok) = t.get(i) {
         if tok == 0x0000_ffff {
             break;
         }
@@ -1421,7 +1420,7 @@ pub(crate) fn sampler_dcls(blob: &[u8]) -> (u16, u16) {
             (tok >> 24) & 0xf
         } as usize;
         if op == 0x1f
-            && let (Some(&d), Some(&r)) = (t.get(i + 1), t.get(i + 2))
+            && let (Some(&d), Some(&r)) = (t.get(i.saturating_add(1)), t.get(i.saturating_add(2)))
             && ((r >> 28) & 7) | ((r >> 8) & 0x18) == 10
         {
             let bit = 1u16 << (r & 15);
@@ -1431,7 +1430,7 @@ pub(crate) fn sampler_dcls(blob: &[u8]) -> (u16, u16) {
                 _ => two_d |= bit,
             }
         }
-        i += 1 + len;
+        i = i.saturating_add(1).saturating_add(len);
     }
     (vol, two_d)
 }
@@ -3881,6 +3880,7 @@ pub mod IDirect3DDevice9 {
 
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_show_cursor
     /// BOOL (BOOL bShow)
+    // Wine: dlls/d3d9/device.c d3d9_device_ShowCursor (wined3d/device.c wined3d_device_show_cursor)
     #[win32_derive::dllexport]
     pub fn ShowCursor(_ctx: &mut Context, _this: u32, bShow: u32) -> u32 {
         note("IDirect3DDevice9::ShowCursor");
@@ -4708,7 +4708,7 @@ pub mod IDirect3DDevice9 {
             ) else {
                 return D3DERR_INVALIDCALL;
             };
-            let faces = |o: &Object| {
+            let faces = |o: &Object| -> usize {
                 if o.kind == Some(Kind::CubeTexture) {
                     6
                 } else {
@@ -4721,25 +4721,28 @@ pub mod IDirect3DDevice9 {
             }
             let dims = |o: &Object| [o.width.max(1), o.height.max(1), o.depth.max(1)];
             let (mut size, dsize) = (
-                dims(so).into_iter().max().unwrap(),
-                dims(dobj).into_iter().max().unwrap(),
+                dims(so).into_iter().fold(1, u32::max),
+                dims(dobj).into_iter().fold(1, u32::max),
             );
-            let mut skip = 0;
+            let mut skip = 0usize;
             while size > dsize {
                 size >>= 1;
-                skip += 1;
+                skip = skip.saturating_add(1);
             }
             let (sl, dl) = (
-                so.children.len() / faces(so),
-                dobj.children.len() / faces(dobj),
+                so.children.len().checked_div(faces(so)).unwrap_or(0),
+                dobj.children.len().checked_div(faces(dobj)).unwrap_or(0),
             );
             let mut pairs = Vec::new();
             for face in 0..faces(so) {
-                for i in 0..sl.min(dl).min(sl.saturating_sub(skip as usize)) {
-                    if let (Some(s), Some(d)) = (
-                        so.children.get(face * sl + i + skip as usize),
-                        dobj.children.get(face * dl + i),
-                    ) {
+                for i in 0..sl.min(dl).min(sl.saturating_sub(skip)) {
+                    let src_at = face
+                        .saturating_mul(sl)
+                        .saturating_add(i)
+                        .saturating_add(skip);
+                    let dst_at = face.saturating_mul(dl).saturating_add(i);
+                    if let (Some(s), Some(d)) = (so.children.get(src_at), dobj.children.get(dst_at))
+                    {
                         pairs.push((*s, *d));
                     }
                 }
@@ -7253,6 +7256,7 @@ pub mod IDirect3DSurface9 {
     }
 
     /// HRESULT (REFIID riid; void** ppContainer)
+    // Wine: dlls/d3d9/surface.c d3d9_surface_GetContainer
     #[win32_derive::dllexport]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DSurface9::GetContainer");

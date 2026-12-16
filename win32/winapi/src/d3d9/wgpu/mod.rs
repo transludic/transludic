@@ -1763,7 +1763,11 @@ impl Gpu {
                 let dcls = self
                     .vs_dcls
                     .entry(obj)
-                    .or_insert_with(|| gl::vs_input_dcls(&st.objects[&obj].blob))
+                    .or_insert_with(|| {
+                        st.objects
+                            .get(&obj)
+                            .map_or(Vec::new(), |o| gl::vs_input_dcls(&o.blob))
+                    })
                     .clone();
                 let mut key = wgsl::VsKey::default();
                 let mut locs = Vec::new();
