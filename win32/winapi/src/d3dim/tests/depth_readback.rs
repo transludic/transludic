@@ -309,12 +309,27 @@ fn stencil_survives_a_depth_write_lock() {
             assert_eq!(hr, 0);
             // Depth 0 written at (5, 5) with stencil bits 0.
             z_px(ctx, z, 5, 5, 4, Some(0));
+            let stencil_note = || {
+                crate::faked::snapshot()
+                    .iter()
+                    .filter(|(_, area, what, _)| {
+                        *area == "d3dim" && what.contains("stencil written by the CPU")
+                    })
+                    .map(|e| e.3)
+                    .sum::<u64>()
+            };
+            let notes = stencil_note();
             IDirect3DDevice2::SetRenderState(ctx, dev, 7, 0); // ZENABLE off
             IDirect3DDevice2::SetRenderState(ctx, dev, 52, 1); // STENCILENABLE
             IDirect3DDevice2::SetRenderState(ctx, dev, 56, 3); // STENCILFUNC EQUAL
             IDirect3DDevice2::SetRenderState(ctx, dev, 57, 0x5a); // STENCILREF
             IDirect3DDevice2::SetRenderState(ctx, dev, 58, 0xff); // STENCILMASK
             draw(ctx, dev);
+            // The CPU's zero stencil over the GPU's 0x5a isn't uploaded: logged as faked.
+            assert!(
+                stencil_note() > notes,
+                "no faked line for the zero CPU stencil"
+            );
             fill(ctx, DESC, 108, 0);
             w32(ctx, DESC, 108);
             assert_eq!(

@@ -3371,13 +3371,15 @@ pub fn write_depth(
 /// up in an RGBA8 texture (read_depth's packing) and a full-screen triangle writes them as
 /// gl_FragDepth into level `level` of `tex`, stencil and colour untouched.
 ///
-/// The depth written for v is exact: GL stores round(f x 0xffffff) (or truncates), and
-/// v / 0xffffff in float32 lands within half a step of v, so near 1.0 it can come out
-/// v - 1 (0xffffff as 0xfffffe: a far-plane LESSEQUAL draw then fails). f is instead the
-/// float nearest the middle of v's interval, (v + 0.5) / 2^24, which maps to v + 0.5 -
-/// (v + 0.5) / 2^24, inside (v, v + 0.5) under either rule: exactly (2v + 1) x 2^-25 below
-/// 2^23, and (v + 1) x 2^-24 from there (float32's step; v + 1 - (v + 1) / 2^24 is then
-/// within [v, v + 0.5), v = 0xffffff giving 1.0).
+/// The depth written for v is exact. GLES 3.0 section 2.1.6.1 converts a float f to a 24-bit
+/// normalized depth as f x (2^24 - 1) rounded to the nearest integer (desktop GL may also
+/// truncate). The old v / 16777215.0 came out a ULP or so high (GLSL ES 3.00 section 4.5.1
+/// lets a division be off by up to 2.5 ULP), and rounding then stored v + 1 (0xfffffe came
+/// back 0xffffff, 0x7fffff 0x800000). f is instead the float nearest the middle of v's
+/// interval, (v + 0.5) / 2^24, needing no division: exactly (2v + 1) x 2^-25 below 2^23 and
+/// (v + 1) x 2^-24 from there (float32's step). f x (2^24 - 1) is then v + 0.5 - (v + 0.5) /
+/// 2^24, or v + 1 - (v + 1) / 2^24, both within [v, v + 0.5), so v under either rule (v =
+/// 0xffffff gives 1.0).
 fn draw_depth(
     ctx: &Context,
     b: &mut Backend,

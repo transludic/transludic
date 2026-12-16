@@ -246,9 +246,11 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
         // Lock, a Blt, DDBLT_DEPTHFILL) is uploaded (ddraw2.c test_depth_blit 1552).
         // Depth only: the GPU's stencil (draws, Clear(D3DCLEAR_STENCIL)) is never read back into
         // the guest copy, so the guest's stencil bits are stale and must not overwrite it.
-        let (depth, stencil) = get_depth(ctx, &s.borrow());
-        // Only when the guest copy holds stencil bits that would be lost.
-        if s.borrow().desc.ddpfPixelFormat.dwBBitMask != 0 && stencil.iter().any(|&v| v != 0) {
+        let (depth, _) = get_depth(ctx, &s.borrow());
+        // Every upload of a format with stencil bits: whether the guest's stencil is zero or
+        // not, it may differ from the GPU's (Clear(D3DCLEAR_STENCIL), stencil draws), which
+        // stays (review ddz2 round 1).
+        if s.borrow().desc.ddpfPixelFormat.dwBBitMask != 0 {
             crate::faked::faked!(
                 "d3dim",
                 "a Z-buffer's stencil written by the CPU (Lock, Blt) isn't uploaded; the GPU keeps its own (and the guest copy never gets the GPU's)"
