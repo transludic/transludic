@@ -1281,12 +1281,13 @@ pub fn GetWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -
 /// GetSystemWindowsDirectoryA/W: the Windows directory (Wine: dlls/kernelbase/file.c
 /// GetSystemWindowsDirectoryW returns GetWindowsDirectoryW's; kernel32 file.c checks it the same
 /// way).
-// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryW
+// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryA
 #[win32_derive::dllexport]
 pub fn GetSystemWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {
     GetWindowsDirectoryA(ctx, lpBuffer, uSize)
 }
 
+// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryW
 #[win32_derive::dllexport]
 pub fn GetSystemWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
     GetWindowsDirectoryW(ctx, lpBuffer, uSize)
@@ -1302,6 +1303,7 @@ pub fn GetSystemWow64DirectoryA(_ctx: &mut Context, _lpBuffer: Ptr<u8>, _uSize: 
     0
 }
 
+// Wine: dlls/kernelbase/file.c GetSystemWow64DirectoryW
 #[win32_derive::dllexport]
 pub fn GetSystemWow64DirectoryW(_ctx: &mut Context, _lpBuffer: Ptr<u16>, _uSize: u32) -> u32 {
     super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
