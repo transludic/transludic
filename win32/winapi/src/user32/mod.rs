@@ -30,6 +30,7 @@ mod dialog_wine;
 mod dialog_wine_tests;
 mod display;
 mod extra;
+mod frame_control;
 pub(crate) mod fullscreen;
 #[cfg(test)]
 mod host_focus_tests;
@@ -136,6 +137,8 @@ mod tests_enum_display_settings;
 #[cfg(test)]
 mod tests_foreground_lock;
 #[cfg(test)]
+mod tests_frame_control_rgn;
+#[cfg(test)]
 mod tests_get_message_gone;
 #[cfg(test)]
 mod tests_get_message_threads;
@@ -217,6 +220,7 @@ mod tlj_basics_tests;
 #[cfg(test)]
 mod tljgaps_tests;
 mod window;
+mod window_rgn;
 #[cfg(test)]
 mod wine_tests;
 mod winstation;
@@ -237,6 +241,7 @@ pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
+pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;
 pub use menu::*;
@@ -248,6 +253,7 @@ pub use rect::*;
 pub use resource::*;
 pub use text::*;
 pub use window::*;
+pub use window_rgn::*;
 pub use winstation::*;
 pub use wnd::*;
 
