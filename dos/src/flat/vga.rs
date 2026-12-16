@@ -648,7 +648,7 @@ impl Vga {
         super::stats::count(super::stats::Stat::Refused);
         log::debug!(
             "vga: frame {} refused by the host (page busy): owed",
-            self.frames + 1
+            self.frames.wrapping_add(1)
         );
     }
 
