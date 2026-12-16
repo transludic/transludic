@@ -416,7 +416,7 @@ pub mod IDirectInput8 {
         let inst = kernel32::lock().process_heap.alloc(&mut ctx.memory, 580);
         let mut remaining = kinds.len() as u32;
         for kind in kinds {
-            remaining -= 1;
+            remaining = remaining.saturating_sub(1);
             let device = IDirectInputDevice8::new(ctx);
             dinput::register_device(device, kind, legacy);
             ctx.memory.write::<u32>(inst, 580);
@@ -959,12 +959,12 @@ pub mod IDirectInputDevice8 {
             crate::guest::bad_pointer("IDirectInputDevice8::GetImageInfo", at);
             return semantics::E_POINTER;
         }
-        if ctx.memory.read::<u32>(at) != 36 || ctx.memory.read::<u32>(at + 4) != 352 {
+        if ctx.memory.read::<u32>(at) != 36 || ctx.memory.read::<u32>(at.wrapping_add(4)) != 352 {
             return semantics::DIERR_INVALIDPARAM;
         }
         // dwcViews, dwcButtons, dwcAxes, dwcPOVs; dwBufferUsed.
         for off in [8, 12, 16, 20, 28] {
-            ctx.memory.write::<u32>(at + off, 0);
+            ctx.memory.write::<u32>(at.wrapping_add(off), 0);
         }
         crate::faked::faked!(
             "dinput",
