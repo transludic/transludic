@@ -7,6 +7,7 @@ mod console_wine;
 mod cp1251;
 mod cp1252_bestfit;
 mod cp437;
+pub(crate) mod xproc;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
 mod builtin_refs;
@@ -163,6 +164,8 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_event_handoff;
+#[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
@@ -254,5 +257,7 @@ mod tests_vq;
 mod tests_whiteout;
 #[cfg(test)]
 mod tests_whiteout2;
+#[cfg(test)]
+mod tests_xproc;
 #[cfg(test)]
 mod wine_ported_tests;
