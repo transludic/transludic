@@ -63,9 +63,9 @@ pub fn MapGenericMask(ctx: &mut Context, AccessMask: u32, GenericMapping: u32) {
         return;
     };
     let word = |b: &[u8], i: usize| {
-        b.get(i..i + 4)
-            .and_then(|w| <[u8; 4]>::try_from(w).ok())
-            .map_or(0, u32::from_le_bytes)
+        b.get(i..)
+            .and_then(|w| w.first_chunk::<4>())
+            .map_or(0, |w| u32::from_le_bytes(*w))
     };
     let mapped = map_generic(word(mask, 0), [0, 4, 8, 12].map(|i| word(map, i)));
     if !crate::guest::write_user(&mut ctx.memory, AccessMask, &mapped.to_le_bytes()) {
@@ -138,18 +138,19 @@ pub fn GetNamedSecurityInfoA(
         return crate::kernel32::GetLastError(ctx);
     }
     let admins: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
-    let mut block = [0u8; 52];
-    block[0] = 1; // SECURITY_DESCRIPTOR_REVISION
+    let mut block = Vec::with_capacity(52);
+    block.extend([1u8, 0]); // SECURITY_DESCRIPTOR_REVISION, Sbz1
     // SE_SELF_RELATIVE | SE_DACL_PRESENT (the DACL offset 0: a NULL DACL).
-    block[2..4].copy_from_slice(&0x8004u16.to_le_bytes());
-    block[4..8].copy_from_slice(&20u32.to_le_bytes());
-    block[8..12].copy_from_slice(&36u32.to_le_bytes());
-    block[20..36].copy_from_slice(&admins);
-    block[36..52].copy_from_slice(&admins);
+    block.extend(0x8004u16.to_le_bytes());
+    for offset in [20u32, 36, 0, 0] {
+        block.extend(offset.to_le_bytes()); // owner, group, SACL, DACL
+    }
+    block.extend(admins);
+    block.extend(admins);
     let _ = crate::guest::write_user(&mut ctx.memory, sd, &block);
     let outs = [
-        (ppsidOwner, sd + 20),
-        (ppsidGroup, sd + 36),
+        (ppsidOwner, sd.wrapping_add(20)),
+        (ppsidGroup, sd.wrapping_add(36)),
         (ppDacl, 0),
         (ppSacl, 0),
         (ppSecurityDescriptor, sd),

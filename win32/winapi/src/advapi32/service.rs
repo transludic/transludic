@@ -95,17 +95,13 @@ pub fn OpenSCManagerA(
 #[win32_derive::dllexport]
 pub fn CloseServiceHandle(_ctx: &mut Context, hSCObject: u32) -> bool {
     let mut open = handles();
-    match open.iter().position(|&h| h == hSCObject && h != 0) {
-        Some(i) => {
-            open.swap_remove(i);
-            true
-        }
-        None => {
-            drop(open);
-            fail(ERROR_INVALID_HANDLE);
-            false
-        }
+    if hSCObject != 0 && open.contains(&hSCObject) {
+        open.retain(|&h| h != hSCObject);
+        return true;
     }
+    drop(open);
+    fail(ERROR_INVALID_HANDLE);
+    false
 }
 
 /// OpenServiceA: no service can be opened. A handle that isn't the manager's is
