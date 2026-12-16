@@ -145,11 +145,13 @@ pub fn activate(st: &mut State, light: u32) {
     let Some(l) = st.lights.get(&light) else {
         return;
     };
-    let vp = l.active_viewport;
-    if vp == 0 || device_of_current(st, vp).is_none() {
+    let (vp, flags) = (l.active_viewport, l.light.get(19).copied().unwrap_or(0));
+    let Some(dev) = device_of_current(st, vp).filter(|_| vp != 0) else {
         return;
-    }
-    if l.light.get(19).copied().unwrap_or(0) & D3DLIGHT_ACTIVE != 0 {
+    };
+    // The light is the viewport's device's (devstate.rs).
+    super::devstate::use_state_in(st, dev);
+    if flags & D3DLIGHT_ACTIVE != 0 {
         alloc_index(st, light);
         update(st, light);
         if let Some(l) = st.lights.get(&light) {
@@ -164,11 +166,12 @@ pub fn deactivate(st: &mut State, light: u32) {
     let Some(l) = st.lights.get(&light) else {
         return;
     };
-    let vp = l.active_viewport;
-    if vp == 0 || device_of_current(st, vp).is_none() {
+    let (vp, idx) = (l.active_viewport, l.active_light_index);
+    let Some(dev) = device_of_current(st, vp).filter(|_| vp != 0) else {
         return;
-    }
-    let idx = l.active_light_index;
+    };
+    // The light is the viewport's device's (devstate.rs).
+    super::devstate::use_state_in(st, dev);
     if idx != 0 {
         super::device::light_enable(idx, false);
         free_index(st, light);

@@ -17,10 +17,10 @@ pub fn CreateSolidBrush(_ctx: &mut Context, color: COLORREF) -> HGDIOBJ {
 }
 
 // Wine: dlls/win32u/brush.c NtGdiCreatePatternBrushInternal -> create_brush (BS_PATTERN): NULL
-// for a handle that isn't a bitmap; the pattern isn't drawn (faked in gdi32::pattern_brush).
+// for a handle that isn't a bitmap; else the bitmap's image is copied (gdi32::pattern_brush).
 #[win32_derive::dllexport]
-pub fn CreatePatternBrush(_ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
-    gdi32::pattern_brush(hbm)
+pub fn CreatePatternBrush(ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
+    gdi32::pattern_brush(&ctx.memory, hbm)
 }
 
 /// A w x h bitmap of 32-bit pixels on the process heap; NULL when its size overflows
@@ -185,7 +185,7 @@ pub fn CreateDIBitmap(
 #[win32_derive::dllexport]
 pub fn CreateDIBSection(
     ctx: &mut Context,
-    _hdc: HDC,
+    hdc: HDC,
     pbmi: Ptr<u8>,
     usage: u32,
     ppvBits: Ptr<u32>,
@@ -218,13 +218,6 @@ pub fn CreateDIBSection(
             return HBITMAP::null();
         }
     }
-    if usage != 0 {
-        // (Issue 1015: logged only as a warning.)
-        crate::faked::faked!(
-            "gdi32",
-            "CreateDIBSection(DIB_PAL_COLORS): the color table's WORD indices read as RGBQUADs"
-        );
-    }
     let Some((mut bitmap, _)) = ctx
         .memory
         .bytes
@@ -233,6 +226,12 @@ pub fn CreateDIBSection(
     else {
         return HBITMAP::null();
     };
+    if usage == DIB_PAL_COLORS && info.bit_count <= 8 {
+        let Some(table) = pal_colors_table(ctx, hdc, pbmi.addr, &info) else {
+            return HBITMAP::null();
+        };
+        bitmap.palette = table;
+    }
     // The bits: zeroed, or NULL when they can't be had (Wine: dib.c NtGdiCreateDIBSection's
     // "goto error" when the section or memory isn't there). Sizes are reckoned in 64 bits, so a
     // huge width or height is refused rather than wrapping.
@@ -274,6 +273,61 @@ pub fn CreateDIBSection(
         ctx.memory.write::<u32>(ppvBits.addr, pixels);
     }
     gdi32::lock().new_bitmap_handle(bitmap).0
+}
+
+/// A DIB_PAL_COLORS colour table: each of the header's WORD indices (biClrUsed of them, 0
+/// meaning all, at most 1 << biBitCount) is the colour of that entry of `hdc`'s selected
+/// palette (modulo the entries read), the rest of the 1 << biBitCount entries black. None (the
+/// DIB isn't made) for a DC without a palette or a palette without entries. Wine:
+/// dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo (the count), fill_color_table_from_pal_colors.
+fn pal_colors_table(
+    ctx: &mut Context,
+    hdc: HDC,
+    pbmi: u32,
+    info: &DibHeader,
+) -> Option<Box<[gdi32::COLORREF]>> {
+    const OBJ_PAL: u32 = 5;
+    let max = 1usize.checked_shl(u32::from(info.bit_count))?;
+    let clr_used = if info.header_size >= 40 {
+        ctx.memory.read::<u32>(pbmi.wrapping_add(32)) as usize
+    } else {
+        0
+    };
+    let colors = if clr_used == 0 {
+        max
+    } else {
+        clr_used.min(max)
+    };
+    let hpal = gdi32::GetCurrentObject(ctx, hdc, OBJ_PAL);
+    let entries = match gdi32::lock().objects.get(hpal) {
+        Some(gdi32::Object::Palette(e)) => e.iter().take(colors).copied().collect::<Vec<u32>>(),
+        _ => return None,
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let indices = crate::guest::bytes(
+        &ctx.memory,
+        pbmi.wrapping_add(info.header_size),
+        colors.checked_mul(2)?,
+    )?;
+    let mut table = vec![gdi32::COLORREF::default(); max];
+    for (k, t) in table.iter_mut().take(colors).enumerate() {
+        let at = |n: usize| {
+            k.checked_mul(2)
+                .and_then(|o| o.checked_add(n))
+                .and_then(|o| indices.get(o))
+                .copied()
+                .unwrap_or(0)
+        };
+        let i = usize::from(u16::from_le_bytes([at(0), at(1)]));
+        let e = entries
+            .get(i.checked_rem(entries.len()).unwrap_or(0))
+            .copied()
+            .unwrap_or(0);
+        *t = gdi32::COLORREF::from_rgb(e as u8, (e >> 8) as u8, (e >> 16) as u8);
+    }
+    Some(table.into_boxed_slice())
 }
 
 /// Whether a ternary raster operation reads the source. Wine: dlls/win32u/bitblt.c
@@ -575,6 +629,9 @@ mod dib_tests {
                 let ctx = &mut ctx;
                 kernel32::mappings().set_limit(64 << 20);
                 let (bi, pbits) = (0x1_0000u32, 0x2_0000u32);
+                // test_dib_formats passes GetDC(0): a DC with the default palette, which
+                // DIB_PAL_COLORS needs (a NULL DC has none: no section).
+                let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
                 for bpp in [0u16, 1, 2, 4, 8, 15, 16, 24, 32, 33, 64] {
                     for planes in [0u16, 1, 2, 4, 16, 64] {
                         for compr in 0..8u32 {
@@ -594,7 +651,7 @@ mod dib_tests {
                                 ctx.memory.write::<u32>(pbits, 0xdead_beef);
                                 let h = CreateDIBSection(
                                     ctx,
-                                    HDC::null(),
+                                    hdc,
                                     Ptr::new(bi),
                                     format,
                                     Ptr::new(pbits),

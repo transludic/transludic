@@ -53,6 +53,8 @@ pub mod bridge;
 mod caps;
 mod d3d;
 mod device;
+mod devstate;
+pub(crate) use caps::enum_z_formats;
 #[cfg(test)]
 pub(crate) use device::float_color_key;
 pub mod execbuf;
@@ -210,6 +212,18 @@ pub(crate) fn heap_alloc(ctx: &mut Context, size: u32) -> u32 {
         b.fill(0);
     }
     a
+}
+
+/// `heap_alloc`, or None when the process heap can't give `size` bytes (a guest-sized request
+/// that must not panic the host: draw_host's packed vertices and indices).
+pub(crate) fn try_heap_alloc(ctx: &mut Context, size: u32) -> Option<u32> {
+    let a = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, size.max(4))?;
+    if let Some(b) = crate::guest::bytes_mut(&mut ctx.memory, a, size.max(4) as usize) {
+        b.fill(0);
+    }
+    Some(a)
 }
 
 pub(crate) fn heap_free(ctx: &mut Context, addr: u32) {
@@ -401,6 +415,11 @@ pub struct State {
     /// The device whose state the d3d9 device holds now (one d3d9 device serves every legacy
     /// device in the process, as d3d6's front does; issue 537 tracks per-device d3d9 state).
     pub applied: u32,
+    /// The device whose render, stage and sampler states, transforms, material, lights and
+    /// viewport the d3d9 device holds now, and every other device's, parked (devstate.rs; Wine
+    /// keeps a state block per device).
+    pub state_owner: u32,
+    pub parked: HashMap<u32, devstate::DevState>,
 }
 
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);

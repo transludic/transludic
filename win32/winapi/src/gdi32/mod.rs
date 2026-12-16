@@ -94,6 +94,8 @@ mod unimpl;
 pub use unimpl::*;
 mod metafile;
 pub use metafile::*;
+mod emf_play;
+pub use emf_play::*;
 mod palette;
 pub use palette::*;
 mod stretch_wine;
@@ -120,6 +122,8 @@ mod tests_clip_draw;
 mod tests_clip_region;
 #[cfg(test)]
 mod tests_ddb_bits;
+#[cfg(test)]
+mod tests_mono_blit;
 pub use refusals::*;
 mod clip;
 pub use clip::*;
@@ -130,10 +134,15 @@ pub use wmf_play::*;
 pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
+mod pattern;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
+mod tests_current_object;
+#[cfg(test)]
 mod tests_ddraw_dc_pitch;
+#[cfg(test)]
+mod tests_dib_pal_colors;
 #[cfg(test)]
 mod tests_gdifix;
 #[cfg(test)]
@@ -147,7 +156,11 @@ mod tests_memory_dib;
 #[cfg(test)]
 mod tests_patblt;
 #[cfg(test)]
+mod tests_pattern_brush;
+#[cfg(test)]
 mod tests_screen_dc_draw;
+#[cfg(test)]
+mod tests_set_pixel;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
