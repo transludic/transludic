@@ -30,6 +30,27 @@ pub fn NtQueueApcThread(
     STATUS_SUCCESS
 }
 
+/// Whether `handle` names an open object for NtQueryObject's handle classes (and kernel32's
+/// GetHandleInformation, built on it as Wine's): the calling thread's own handle, one in the
+/// handle table, or one that is open without an object: the magic pseudo-handles (the current
+/// process -1 and 0x7fffffff, thread -2, process token -4, impersonation token -6; not -3, nor
+/// -5, the thread token, which exists only while impersonating), the standard handles and the
+/// process token (kernel32::std_or_token). (CloseHandle accepts all of -1 to -6: NtClose's rule.)
+// Wine: server/handle.c 431-445 get_magic_handle, 537-541 (set_handle_flags: magic handles report
+// flags 0), dlls/kernelbase/console.c (std handles)
+pub(crate) fn handle_is_open(ctx: &Context, handle: HANDLE) -> bool {
+    let raw = handle.to_raw();
+    if matches!(
+        raw,
+        0xffff_ffff | 0xffff_fffe | 0xffff_fffc | 0xffff_fffa | 0x7fff_ffff
+    ) || crate::kernel32::std_or_token(raw)
+    {
+        log::info!("handle {raw:#x}: a pseudo, standard or token handle, open without an object");
+        return true;
+    }
+    raw == ctx.thread_handle || crate::kernel32::lock().objects.get(handle).is_some()
+}
+
 /// NtQueryObject. ObjectHandleFlagInformation (4) as Wine's: handles here are never inheritable
 /// or protected from closing (SetHandleInformation keeps no flags), so both are FALSE. The
 /// classes that need the object's granted access, name or type (Basic 0, Name 1, Type 2,
@@ -53,9 +74,7 @@ pub fn NtQueryObject(
             if len < 2 {
                 return STATUS_INVALID_BUFFER_SIZE;
             }
-            let valid = handle.to_raw() == ctx.thread_handle
-                || crate::kernel32::lock().objects.get(handle).is_some();
-            if !valid {
+            if !handle_is_open(ctx, handle) {
                 return STATUS_INVALID_HANDLE;
             }
             ctx.memory.write::<[u8; 2]>(ptr, [0, 0]); // Inherit, ProtectFromClose
