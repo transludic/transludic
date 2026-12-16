@@ -140,6 +140,8 @@ mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_host_focus_sent;
 #[cfg(test)]
+mod tests_legacy_create_faked;
+#[cfg(test)]
 mod tests_load_keyboard_layout;
 #[cfg(test)]
 mod tests_menu_bar;
