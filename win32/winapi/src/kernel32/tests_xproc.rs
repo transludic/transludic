@@ -831,8 +831,21 @@ fn send_notify_to_own_window() {
             let mine = gui::window(ctx);
             assert!(SendNotifyMessageA(ctx, HWND::from_raw(mine), 0x450, 3, 0));
             assert_eq!(*seen.borrow(), vec![[mine, 0x450, 3]]);
-            assert!(SendNotifyMessageA(ctx, HWND::from_raw(0xffff), 0x451, 4, 0));
-            assert_eq!(seen.borrow().last(), Some(&[mine, 0x451, 4]));
+            // Broadcasts (HWND_BROADCAST, HWND_TOPMOST): TRUE, and only a message below WM_USER or
+            // a registered one arrives (Wine user32/tests/msg.c 18992 test_broadcast:
+            // msg_expected = msg < WM_USER || msg >= 0xc000).
+            for (to, m) in [
+                (0xffff, 0x451),
+                (0xffff_ffff, 0x452),
+                (0xffff, 0xc123),
+                (0xffff_ffff, 0xc124),
+            ] {
+                assert!(SendNotifyMessageA(ctx, HWND::from_raw(to), m, 4, 0));
+            }
+            assert_eq!(
+                seen.borrow().get(1..).map(|s| s.to_vec()),
+                Some(vec![[mine, 0xc123, 4], [mine, 0xc124, 4]])
+            );
             crate::kernel32::set_last_error(0);
             assert!(!SendNotifyMessageA(
                 ctx,

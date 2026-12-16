@@ -2139,17 +2139,23 @@ fn send_notify_message(
         );
     }
     let hwnd = hWnd.to_raw();
-    if hwnd == 0xffff {
-        let tops: Vec<u32> = state()
-            .windows
-            .borrow()
-            .windows
-            .iter()
-            .filter(|(_, wi)| wi.style & 0x4000_0000 == 0) // not WS_CHILD
-            .map(|(&h, _)| h)
-            .collect();
-        for h in tops {
-            super::wnd::send_kind(wide, || super::send_message(ctx, h, msg, w, l));
+    // Wine: dlls/win32u/ntuser_private.h is_broadcast (HWND_BROADCAST or HWND_TOPMOST);
+    // dlls/win32u/message.c 4104-4163 is_message_broadcastable / broadcast_message: only a
+    // message below WM_USER or a registered one (>= 0xC000) goes, to each top-level window
+    // (not a WS_CHILD without WS_POPUP); TRUE either way.
+    if hwnd == 0xffff || hwnd == 0xffff_ffff {
+        if msg < 0x400 || msg >= 0xc000 {
+            let tops: Vec<u32> = state()
+                .windows
+                .borrow()
+                .windows
+                .iter()
+                .filter(|(_, wi)| wi.style & 0xc000_0000 != 0x4000_0000)
+                .map(|(&h, _)| h)
+                .collect();
+            for h in tops {
+                super::wnd::send_kind(wide, || super::send_message(ctx, h, msg, w, l));
+            }
         }
         return true;
     }
