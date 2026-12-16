@@ -158,24 +158,28 @@ fn no_heap_list(what: &'static str) -> bool {
     false
 }
 
+// Wine: dlls/kernel32/toolhelp.c Heap32ListFirst (FIXME stub or kernel32.spec stub: FALSE)
 #[win32_derive::dllexport]
 pub fn Heap32ListFirst(_ctx: &mut Context, hSnapshot: u32, lphl: u32) -> bool {
     let _ = (hSnapshot, lphl);
     no_heap_list("Heap32ListFirst")
 }
 
+// Wine: dlls/kernel32/toolhelp.c Heap32ListNext (FIXME stub or kernel32.spec stub: FALSE)
 #[win32_derive::dllexport]
 pub fn Heap32ListNext(_ctx: &mut Context, hSnapshot: u32, lphl: u32) -> bool {
     let _ = (hSnapshot, lphl);
     no_heap_list("Heap32ListNext")
 }
 
+// Wine: dlls/kernel32/toolhelp.c Heap32First (FIXME stub or kernel32.spec stub: FALSE)
 #[win32_derive::dllexport]
 pub fn Heap32First(_ctx: &mut Context, lphe: u32, th32ProcessID: u32, th32HeapID: u32) -> bool {
     let _ = (lphe, th32ProcessID, th32HeapID);
     no_heap_list("Heap32First")
 }
 
+// Wine: dlls/kernel32/toolhelp.c Heap32Next (FIXME stub or kernel32.spec stub: FALSE)
 #[win32_derive::dllexport]
 pub fn Heap32Next(_ctx: &mut Context, lphe: u32) -> bool {
     let _ = lphe;

@@ -16,7 +16,9 @@ const ERROR_NOACCESS: u32 = 998;
 
 fn read_rect(ctx: &Context, at: u32) -> Option<[i16; 4]> {
     let b = crate::guest::bytes(&ctx.memory, at, 8)?;
-    let v = |i: usize| -> Option<i16> { Some(i16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?])) };
+    let v = |i: usize| -> Option<i16> {
+        Some(i16::from_le_bytes([*b.get(i)?, *b.get(i.checked_add(1)?)?]))
+    };
     Some([v(0)?, v(2)?, v(4)?, v(6)?])
 }
 
@@ -55,8 +57,12 @@ pub fn SetConsoleActiveScreenBuffer(ctx: &mut Context, hConsoleOutput: u32) -> b
 pub fn SetConsoleScreenBufferSize(ctx: &mut Context, hConsoleOutput: u32, dwSize: u32) -> bool {
     let (x, y) = coord(dwSize);
     with_console(ctx, hConsoleOutput, Kind::Output, |c| {
-        let w = i32::from(c.win[2]) - i32::from(c.win[0]) + 1;
-        let h = i32::from(c.win[3]) - i32::from(c.win[1]) + 1;
+        let w = i32::from(c.win[2])
+            .wrapping_sub(i32::from(c.win[0]))
+            .wrapping_add(1);
+        let h = i32::from(c.win[3])
+            .wrapping_sub(i32::from(c.win[1]))
+            .wrapping_add(1);
         if i32::from(x) < w || i32::from(y) < h {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -98,7 +104,7 @@ pub fn SetConsoleWindowInfo(
             } else {
                 i32::from(c.win.get(i).copied().unwrap_or(0))
             };
-            *v = i32::from(r.get(i).copied().unwrap_or(0)) + base;
+            *v = i32::from(r.get(i).copied().unwrap_or(0)).wrapping_add(base);
         }
         let [l, t, rt, b] = n;
         if l < 0 || l > rt || rt >= WIDTH as i32 || t < 0 || t > b || b >= HEIGHT as i32 {
@@ -137,13 +143,18 @@ pub fn WriteConsoleOutputA(
     let (cx, cy) = coord(dwBufferCoord);
     let (l, t, r, b) = (i32::from(l), i32::from(t), i32::from(r), i32::from(b));
     let (sx, sy, cx, cy) = (i32::from(sx), i32::from(sy), i32::from(cx), i32::from(cy));
-    let w = (r - l + 1).min(sx - cx);
-    let h = (b - t + 1).min(sy - cy);
+    let w = r.wrapping_sub(l).wrapping_add(1).min(sx.wrapping_sub(cx));
+    let h = b.wrapping_sub(t).wrapping_add(1).min(sy.wrapping_sub(cy));
     if w <= 0 || h <= 0 {
         write_rect(
             ctx,
             lpWriteRegion,
-            [l as i16, t as i16, (l + w - 1) as i16, (t + h - 1) as i16],
+            [
+                l as i16,
+                t as i16,
+                l.wrapping_add(w).wrapping_sub(1) as i16,
+                t.wrapping_add(h).wrapping_sub(1) as i16,
+            ],
         );
         return true;
     }
@@ -156,7 +167,11 @@ pub fn WriteConsoleOutputA(
     let mut cells = Vec::new();
     for row in 0..h {
         for col in 0..w {
-            let i = (row + cy) * sx + col + cx;
+            let i = row
+                .wrapping_add(cy)
+                .wrapping_mul(sx)
+                .wrapping_add(col)
+                .wrapping_add(cx);
             let at = lpBuffer.wrapping_add((i as u32).wrapping_mul(4));
             let Some(ci) = crate::guest::bytes(&ctx.memory, at, 4) else {
                 crate::guest::bad_pointer("WriteConsoleOutputA", at);
@@ -184,7 +199,7 @@ pub fn WriteConsoleOutputA(
             if x >= WIDTH || y >= HEIGHT {
                 continue;
             }
-            let cell = (y * WIDTH + x) as usize;
+            let cell = y.wrapping_mul(WIDTH).wrapping_add(x) as usize;
             if let Some(d) = c.chars.get_mut(cell) {
                 *d = *ch;
             }
@@ -192,8 +207,11 @@ pub fn WriteConsoleOutputA(
                 *d = *attr;
             }
         }
-        let right = (l + w).min(WIDTH as i32) - 1;
-        let bottom = (i64::from(uy) + i64::from(h)).min(i64::from(HEIGHT)) - 1;
+        let right = l.wrapping_add(w).min(WIDTH as i32).wrapping_sub(1);
+        let bottom = i64::from(uy)
+            .wrapping_add(i64::from(h))
+            .min(i64::from(HEIGHT))
+            .wrapping_sub(1);
         Ok(Some([l as i16, t as i16, right as i16, bottom as i16]))
     });
     match out {
@@ -241,29 +259,39 @@ pub fn ReadConsoleOutputA(
         write_rect(
             ctx,
             lpReadRegion,
-            [l as i16, t as i16, (l - 1) as i16, (t - 1) as i16],
+            [
+                l as i16,
+                t as i16,
+                l.wrapping_sub(1) as i16,
+                t.wrapping_sub(1) as i16,
+            ],
         );
         set_last_error(ERROR_INVALID_FUNCTION);
         return false;
     }
-    let w = (r - l + 1).min(sx - cx);
-    let h = (b - t + 1).min(sy - cy);
+    let w = r.wrapping_sub(l).wrapping_add(1).min(sx.wrapping_sub(cx));
+    let h = b.wrapping_sub(t).wrapping_add(1).min(sy.wrapping_sub(cy));
     write_rect(
         ctx,
         lpReadRegion,
-        [l as i16, t as i16, (l + w - 1) as i16, (t + h - 1) as i16],
+        [
+            l as i16,
+            t as i16,
+            l.wrapping_add(w).wrapping_sub(1) as i16,
+            t.wrapping_add(h).wrapping_sub(1) as i16,
+        ],
     );
     let got = with_console(ctx, hConsoleOutput, Kind::Output, |c| {
         let (ux, uy) = (l as u32, t as u32);
         if ux >= WIDTH || uy >= HEIGHT {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let rows = (h as u32).min(HEIGHT - uy);
-        let cols = (w as u32).min(WIDTH - ux);
-        let mut cells = Vec::with_capacity((rows * cols) as usize);
-        for y in uy..uy + rows {
-            for x in ux..ux + cols {
-                let cell = (y * WIDTH + x) as usize;
+        let rows = (h as u32).min(HEIGHT.saturating_sub(uy));
+        let cols = (w as u32).min(WIDTH.saturating_sub(ux));
+        let mut cells = Vec::new();
+        for y in uy..uy.saturating_add(rows) {
+            for x in ux..ux.saturating_add(cols) {
+                let cell = y.wrapping_mul(WIDTH).wrapping_add(x) as usize;
                 let ch = c.chars.get(cell).copied().unwrap_or(b' ');
                 let attr = c.attrs.get(cell).copied().unwrap_or(0);
                 cells.push((ch, attr));
@@ -280,8 +308,8 @@ pub fn ReadConsoleOutputA(
         [
             l as i16,
             t as i16,
-            (l + cols as i32 - 1) as i16,
-            (t + rows as i32 - 1) as i16,
+            l.wrapping_add(cols as i32).wrapping_sub(1) as i16,
+            t.wrapping_add(rows as i32).wrapping_sub(1) as i16,
         ],
     );
     for (i, (ch, attr)) in cells.iter().enumerate() {
@@ -290,7 +318,11 @@ pub fn ReadConsoleOutputA(
             i.checked_div(cols).unwrap_or(0),
             i.checked_rem(cols).unwrap_or(0),
         );
-        let idx = (cy + row as i32) * sx + cx + col as i32;
+        let idx = cy
+            .wrapping_add(row as i32)
+            .wrapping_mul(sx)
+            .wrapping_add(cx)
+            .wrapping_add(col as i32);
         let at = lpBuffer.wrapping_add((idx as u32).wrapping_mul(4));
         let mut ci = u16::from(*ch).to_le_bytes().to_vec();
         ci.extend_from_slice(&attr.to_le_bytes());
