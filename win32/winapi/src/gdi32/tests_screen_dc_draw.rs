@@ -255,8 +255,8 @@ fn fills_on_a_screen_dc() {
     });
 }
 
-/// TransparentBlt and AlphaBlend from or into a pixel-less bitmap: FALSE, nothing read or
-/// written from address 0 (Windows reads the screen; here there is none).
+/// TransparentBlt and AlphaBlend from or into a pixel-less bitmap: TRUE (Windows draws from or
+/// on the screen, as BitBlt), nothing read or written from address 0.
 #[test]
 fn msimg32_on_a_pixelless_bitmap() {
     crate::test_util::in_own_process(
@@ -268,10 +268,10 @@ fn msimg32_on_a_pixelless_bitmap() {
             let bare = pixelless(ctx, 8, 8);
             let blend = 0x00ff_0000; // AC_SRC_OVER, constant alpha 255
             for (dst, src) in [(mem_dc, bare), (bare, mem_dc)] {
-                assert!(!crate::msimg32::TransparentBlt(
+                assert!(crate::msimg32::TransparentBlt(
                     ctx, dst, 0, 0, 8, 8, src, 0, 0, 8, 8, 0
                 ));
-                assert!(!crate::msimg32::AlphaBlend(
+                assert!(crate::msimg32::AlphaBlend(
                     ctx, dst, 0, 0, 8, 8, src, 0, 0, 8, 8, blend
                 ));
                 low_untouched(ctx);
