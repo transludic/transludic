@@ -1932,6 +1932,18 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     if Rc::ptr_eq(&s, &a) {
         return DD::ERR_CANNOTATTACHSURFACE;
     }
+    // Windows (ddraw1.c 6548/6556, ddraw2.c 7188/7196, ddraw4.c 8871/8879, ddraw7.c 8977/8985,
+    // todo_wine: Wine takes a Z-buffer of any size): a Z-buffer smaller or larger than the
+    // surface is DDERR_CANNOTATTACHSURFACE.
+    {
+        let (sb, ab) = (s.borrow(), a.borrow());
+        if ab.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
+            && !sb.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
+            && (ab.desc.dwWidth, ab.desc.dwHeight) != (sb.desc.dwWidth, sb.desc.dwHeight)
+        {
+            return DD::ERR_CANNOTATTACHSURFACE;
+        }
+    }
     if attachable_for_flip(&a.borrow()) {
         let r = attach_for_flip(&s, &a);
         if r == DD::OK {
@@ -1966,6 +1978,21 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     // Wine: "already attached somewhere": `next_attached` (something is attached to it: ddraw2.c
     // test_surface_attachment 7129, the reverse of a live attachment; issue 1581) or
     // `first_attached != Surf` (it is attached to another surface).
+    // Windows (ddraw4.c 8925, ddraw7.c 9031, todo_wine: Wine answers
+    // DDERR_SURFACEALREADYATTACHED): attaching it to the same surface again through another
+    // interface than the one that attached it is DDERR_CANNOTATTACHSURFACE (through the same
+    // one, DDERR_SURFACEALREADYATTACHED below: ddraw1.c 6597, ddraw4.c 8923).
+    let attached_through = if ab.primary.as_ref().is_some_and(|p| Rc::ptr_eq(p, &s)) {
+        ab.attached_by
+    } else {
+        ab.extra_parents
+            .iter()
+            .find(|(p, _, _)| p.upgrade().is_some_and(|p| Rc::ptr_eq(&p, &s)))
+            .map(|&(_, _, by)| by)
+    };
+    if attached_through.is_some_and(|by| by != attach) {
+        return DD::ERR_CANNOTATTACHSURFACE;
+    }
     if ab.primary.is_some()
         || !ab.explicit.is_empty()
         || sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
