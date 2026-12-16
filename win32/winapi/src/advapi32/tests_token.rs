@@ -94,7 +94,16 @@ fn get_named_security_info_parameter_checks() {
 /// descriptor is a valid self-relative one.
 #[test]
 fn get_named_security_info_descriptor() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::get_named_security_info_descriptor"),
+        named_security_info_descriptor,
+    );
+}
+
+fn named_security_info_descriptor() {
     let mut ctx = crate::test_util::context();
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
     ctx.memory.write::<[u8; 8]>(0x2000, *b"MACHINE\0");
     ctx.memory.write::<[u32; 4]>(0x3000, [0xdead_beef; 4]);
     let (owner, dacl, sd) = (0x3000, 0x3004, 0x3008);
