@@ -1148,6 +1148,66 @@ pub fn VkKeyScanExW(ctx: &mut Context, ch: u16, _dwhkl: u32) -> i16 {
     VkKeyScanW(ctx, ch)
 }
 
+/// The character a key makes given a keyboard state (non-NULL): none for a key-up scan code
+/// (bit 15) or a key the US layout gives none.
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (scan & 0x8000: key up)
+fn key_char(ctx: &Context, virt: u32, scan: u32, state: u32) -> Option<u8> {
+    if scan & 0x8000 != 0 {
+        return None;
+    }
+    let m = mods_of(|vk| ctx.memory.read::<u8>(state.wrapping_add(vk as u32)));
+    vkey_to_char_mods(virt as u8, m)
+}
+
+/// ToUnicodeEx: the key's character into `pwszBuff` (NUL-terminated when there's room), 1,
+/// or 0 with an empty string; 0 for a NULL state or a zero size (nothing written). Every
+/// layout is the US one, which has no dead keys (no -1 or 2+).
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (the kbdus_tables path)
+#[win32_derive::dllexport]
+pub fn ToUnicodeEx(
+    ctx: &mut Context,
+    wVirtKey: u32,
+    wScanCode: u32,
+    lpKeyState: u32,
+    pwszBuff: u32,
+    cchBuff: i32,
+    _wFlags: u32,
+    _dwhkl: u32,
+) -> i32 {
+    if lpKeyState == 0 || cchBuff == 0 {
+        return 0;
+    }
+    let c = key_char(ctx, wVirtKey, wScanCode, lpKeyState);
+    ctx.memory.write::<u16>(pwszBuff, c.map_or(0, u16::from));
+    if cchBuff > 1 {
+        ctx.memory.write::<u16>(pwszBuff.wrapping_add(2), 0);
+    }
+    i32::from(c.is_some())
+}
+
+/// Wine: dlls/user32/input.c ToUnicode (ToUnicodeEx with the thread's layout).
+#[win32_derive::dllexport]
+pub fn ToUnicode(
+    ctx: &mut Context,
+    wVirtKey: u32,
+    wScanCode: u32,
+    lpKeyState: u32,
+    pwszBuff: u32,
+    cchBuff: i32,
+    wFlags: u32,
+) -> i32 {
+    ToUnicodeEx(
+        ctx,
+        wVirtKey,
+        wScanCode,
+        lpKeyState,
+        pwszBuff,
+        cchBuff,
+        wFlags,
+        0x0409_0409,
+    )
+}
+
 /// ToAsciiEx: ToAscii, for the one (US) layout there is.
 #[win32_derive::dllexport]
 pub fn ToAsciiEx(
@@ -1164,14 +1224,14 @@ pub fn ToAsciiEx(
 
 /// The character a key makes given a keyboard state (256 bytes, high bit = down, low bit of
 /// caps lock = toggled): 1 and the character, or 0 for keys that make none and for a NULL
-/// state. (The scan code isn't looked at.)
+/// state or a key-up scan code (bit 15; Wine's ToAsciiEx goes through NtUserToUnicodeEx).
 // Wine: dlls/win32u/input.c NtUserToUnicodeEx (0 for a NULL state) and
 // kbd_tables_vkey_to_wchar with the US tables; dlls/user32/tests/input.c test_ToAscii.
 #[win32_derive::dllexport]
 pub fn ToAscii(
     ctx: &mut Context,
     uVirtKey: u32,
-    _uScanCode: u32,
+    uScanCode: u32,
     lpKeyState: u32,
     lpChar: u32,
     _uFlags: u32,
@@ -1179,8 +1239,7 @@ pub fn ToAscii(
     if lpKeyState == 0 {
         return 0;
     }
-    let m = mods_of(|vk| ctx.memory.read::<u8>(lpKeyState.wrapping_add(vk as u32)));
-    match vkey_to_char_mods(uVirtKey as u8, m) {
+    match key_char(ctx, uVirtKey, uScanCode, lpKeyState) {
         Some(c) => {
             ctx.memory.write::<u16>(lpChar, c as u16);
             1
