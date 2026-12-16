@@ -250,11 +250,33 @@ const COLOR_MODEL: usize = 2;
 const DEVCAPS: usize = 3;
 const LINE_TEXCAPS: usize = 11 + 8;
 pub(crate) const TRI_TEXCAPS: usize = 25 + 8;
+const TRANSFORM_CAPS: usize = 5;
+const CLIPPING: usize = 6;
+const LIGHT_CAPS: usize = 8;
+const LIGHT_MODEL: usize = 9;
+const MAX_VERTEX_COUNT: usize = 42;
+
+/// A D3DDEVICEDESC with only its sizes set: dwSize, and the dwSize of dtcTransformCaps (8),
+/// dlcLightingCaps (16), dpcLineCaps and dpcTriCaps (56 each).
+fn empty_desc(desc_size: u32) -> Desc {
+    let mut d: Desc = [0; 63];
+    d[0] = desc_size;
+    d[4] = 8;
+    d[7] = 16;
+    d[11] = 56;
+    d[25] = 56;
+    d
+}
 
 // provenance: wine-port dlls/ddraw/ddraw.c enum_devices_d3d3 (LGPL-2.1-or-later)
 /// Wine: enum_devices_d3d3 (dlls/ddraw/ddraw.c) for IDirect3D (version 1) and IDirect3D2 (2):
 /// the Ramp device (versions 1 and 2), the RGB emulation device and the HAL device, each as
 /// (short name, GUID name, device name, HAL description, HEL description).
+///
+/// MS-behaviour delta (todo_wine in ddraw1.c, ddraw2.c and ddraw4.c
+/// test_enum_devices_caps_callback, where the tests carry Windows' values): the software
+/// devices' HAL descriptions are empty but for the sizes, the RGB HEL's flags and device caps
+/// and the HAL device's HEL are Windows' (see below), not Wine's copies of the HAL caps.
 pub(crate) fn devices(
     ctx: &mut Context,
     version: u32,
@@ -262,18 +284,13 @@ pub(crate) fn devices(
 ) -> Vec<(&'static str, &'static str, &'static [u8], Desc, Desc)> {
     let mut base = device_desc(ctx);
     base[0] = desc_size;
-    // POW2 | NONPOW2CONDITIONAL | PERSPECTIVE.
-    let pow2 = 0x2 | 0x100 | 0x1;
     // HWTRANSFORMANDLIGHT | DRAWPRIMITIVES2EX | HWRASTERIZATION.
     let hw = 0x1_0000 | 0x8000 | 0x8_0000;
-    let mut hal = base;
     let mut hel = base;
-    hal[LINE_TEXCAPS] &= !pow2;
-    hal[TRI_TEXCAPS] &= !pow2;
-    hal[COLOR_MODEL] = 0;
-    hal[FLAGS] = 0;
-    hal[DEVCAPS] &= !hw;
     hel[DEVCAPS] &= !hw;
+    // Windows (ddraw1.c/ddraw2.c/ddraw4.c test_enum_devices_caps_callback, todo_wine in Wine):
+    // a software device's HAL description is empty but for the structure sizes.
+    let empty = empty_desc(desc_size);
     let mut out = vec![];
     if version <= 2 {
         let mut hel_r = hel;
@@ -282,24 +299,42 @@ pub(crate) fn devices(
             "ramp",
             "IID_IDirect3DRampDevice",
             &b"Ramp Emulation"[..],
-            hal,
+            empty,
             hel_r,
         ));
     }
     hel[COLOR_MODEL] = D3DCOLOR_RGB;
+    // Windows' RGB HEL: FLOATTLVERTEX | EXECUTESYSTEMMEMORY | TLVERTEXSYSTEMMEMORY |
+    // TEXTURESYSTEMMEMORY | DRAWPRIMTLVERTEX as its device caps, with SORTINCREASINGZ |
+    // SORTEXACT before IDirect3D3 (ddraw1.c, ddraw2.c); every D3DDD_* flag, LINECAPS only
+    // from IDirect3D3 on (ddraw4.c).
+    let (flags, sort) = if version <= 2 {
+        (0x7ff & !0x20, 0x2 | 0x8)
+    } else {
+        (0x7ff, 0)
+    };
+    hel[FLAGS] = flags;
+    hel[DEVCAPS] = 0x1 | 0x10 | 0x40 | 0x100 | 0x400 | sort;
     out.push((
         "rgb",
         "IID_IDirect3DRGBDevice",
         &b"RGB Emulation"[..],
-        hal,
+        empty,
         hel,
     ));
     let hal = base;
-    let mut hel = base;
-    hel[LINE_TEXCAPS] &= !pow2;
-    hel[TRI_TEXCAPS] &= !pow2;
-    hel[COLOR_MODEL] = 0;
-    hel[DEVCAPS] &= !(0x1_0000 | 0x8000);
+    // Windows' HAL device HEL: COLORMODEL | DEVCAPS | TRANSFORMCAPS | LIGHTINGCAPS | BCLIPPING,
+    // device caps FLOATTLVERTEX, transform caps CLIP, clipping, the lighting caps without a
+    // light count, empty primitive caps, no bit depths, and nothing past dwMaxVertexCount
+    // (the same maximum vertex count as the HAL).
+    let mut hel = empty;
+    hel[FLAGS] = 0x1f;
+    hel[DEVCAPS] = 0x1;
+    hel[TRANSFORM_CAPS] = base[TRANSFORM_CAPS];
+    hel[CLIPPING] = base[CLIPPING];
+    hel[LIGHT_CAPS] = base[LIGHT_CAPS];
+    hel[LIGHT_MODEL] = base[LIGHT_MODEL];
+    hel[MAX_VERTEX_COUNT] = base[MAX_VERTEX_COUNT];
     out.push((
         "hal",
         "IID_IDirect3DHALDevice",
