@@ -1,4 +1,5 @@
-//! wsock32's lookups and AcceptEx extensions without a network (THESEUS_NET unset).
+//! wsock32's lookups and AcceptEx extensions without a network (THESEUS_NET unset) and on the
+//! null network (THESEUS_NET=null: its branches directly, and the exports in their own process).
 
 use super::*;
 
@@ -185,4 +186,47 @@ fn null_network_hostent_is_localhost() {
             assert_eq!(localhost_hostent(&mut ctx), h);
         },
     );
+}
+
+/// The exports on the null network (THESEUS_NET=null, set in their own process before the first
+/// null() reads it): gethostbyaddr and ordinal 51 give the localhost hostent; getservbyname,
+/// getservbyport and their ordinals are NULL with WSANO_DATA; AcceptEx with a NULL buffer is
+/// WSAEFAULT with the OVERLAPPED STATUS_PENDING (Windows' side of sock.c "AcceptEx on NULL buffer").
+#[test]
+fn null_network_exports() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::null_network_exports"), || {
+        // SAFETY: this child process runs this one test on one thread, before anything reads
+        // the environment.
+        unsafe { std::env::set_var("THESEUS_NET", "null") };
+        let mut ctx = crate::test_util::context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        ctx.memory.write::<[u8; 8]>(0x2000, *b"telnet\0\0");
+        ctx.memory.write::<[u8; 4]>(0x2010, *b"tcp\0");
+        ctx.memory
+            .write::<u32>(0x2020, u32::from_le_bytes([127, 0, 0, 1]));
+        let h = gethostbyaddr(&mut ctx, 0x2020, 4, 2);
+        assert_ne!(h, 0);
+        let name = ctx.memory.read::<u32>(h);
+        assert_eq!(ctx.memory.read::<[u8; 10]>(name), *b"localhost\0");
+        assert_eq!(ordinal51(&mut ctx, 0x2020, 4, 2), h);
+        for f in [
+            |c: &mut Context| getservbyname(c, 0x2000, 0x2010),
+            |c: &mut Context| ordinal55(c, 0x2000, 0),
+            |c: &mut Context| getservbyport(c, 23u16.to_be() as i32, 0x2010),
+            |c: &mut Context| ordinal56(c, 23u16.to_be() as i32, 0),
+        ] {
+            crate::kernel32::set_last_error(0);
+            assert_eq!(f(&mut ctx), 0);
+            assert_eq!(crate::kernel32::GetLastError(&mut ctx), 11004);
+        }
+        ctx.memory.write::<[u32; 5]>(0x3000, [0xdead_beef; 5]);
+        crate::kernel32::set_last_error(0);
+        assert_eq!(
+            AcceptEx(&mut ctx, 0x100, 0x104, 0, 0, 32, 32, 0x3100, 0x3000),
+            0
+        );
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 10014);
+        assert_eq!(ctx.memory.read::<u32>(0x3000), 0x103);
+    });
 }
