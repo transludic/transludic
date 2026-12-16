@@ -8,6 +8,7 @@
 //! STATUS_NO_MEMORY or STATUS_INVALID_PARAMETER).
 
 use super::*;
+use crate::Ptr;
 use crate::ntdll::{NtAllocateVirtualMemory, NtFreeVirtualMemory};
 use crate::test_util::{context, in_own_process};
 
@@ -148,27 +149,17 @@ fn own_process_allocate_and_free() {
     );
 }
 
-/// The child side of `child_allocates_and_frees_for_its_parent` and
-/// `messages_to_another_process_window` (a no-op run on its own): serve the parent's requests
-/// until it ends this process. Its "message loop": a message sent to its window returns
-/// msg + wParam + lParam; one posted is posted back to the parent's first window as msg + 1.
+/// The child side of `child_allocates_and_frees_for_its_parent` (a no-op run on its own): serve
+/// the parent's requests until it ends this process.
 #[test]
 fn serving_child() {
-    if std::env::var_os("THESEUS_XPROC_TEST_CHILD").is_none() {
+    if std::env::var_os("THESEUS_XPROC_TEST_CHILD").as_deref() != Some("1".as_ref()) {
         return;
     }
     let mut ctx = process_context();
     super::xproc::serve_parent(&mut ctx);
     // The parent's TerminateProcess ends it; bounded in case the parent is gone.
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while std::time::Instant::now() < end {
-        super::xproc::run_sends(&mut |[_, m, w, l]| m.wrapping_add(w).wrapping_add(l));
-        for [_, m, w, l] in super::xproc::take_posts() {
-            let parents = super::xproc::hwnd_floor_of(0x100) + 4;
-            assert!(super::xproc::post_foreign(parents, m + 1, w, l));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    std::thread::sleep(std::time::Duration::from_secs(60));
     std::process::exit(3);
 }
 
@@ -449,52 +440,370 @@ fn link_survives_a_panicking_handler_and_closes() {
     assert_eq!(ld.call(1, &[]), None);
 }
 
-/// Messages to another process's windows (issue 1463; Windows' HWNDs are system-wide: Wine
-/// server/queue.c send_message, win32u/message.c send_inter_thread_message): a window number
-/// names its process; a post to the child's window is queued there (the child posts one back
-/// to ours), a send waits for the child's message loop and returns its result; a number no
-/// process owns is refused.
+// ---- messages to another process's windows (issue 1463), through user32's entry points.
+// Windows' HWNDs are system-wide (Wine server/queue.c send_message, win32u/message.c
+// send_inter_thread_message, send_notify_message): the parent's PostMessageA/SendMessageA/
+// SendNotifyMessageA to the child's window reach the child's message loop (gui_child), and the
+// child's to the parent's window reach this one's GetMessageA/PeekMessageA/MsgWait.
+
+mod gui {
+    use crate::{
+        FromABIParam, Ptr,
+        test_util::{CALLBACK_4, ON_CALLBACK, context_of},
+        user32::*,
+    };
+    use runtime::Context;
+
+    pub const MSGP: u32 = 0x1_0800;
+    const STR: u32 = 0x1_0000;
+    const WCX: u32 = 0x1_0900;
+    const CMDLINE: u32 = 0x1_a000;
+    const PI: u32 = 0x1_b000;
+    /// The parent's first window (process 0x100's floor + 4), where the child sends and posts.
+    pub const PARENTS: u32 = 0x1_0014;
+
+    /// A process's context as user32's tests make it.
+    pub fn context() -> Context {
+        let ctx = context_of(0x20_0000);
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+        ctx
+    }
+
+    /// The window procedure (CALLBACK_4): `f(hwnd, msg, w, l)`'s answer, else DefWindowProcA's.
+    pub fn wndproc(f: impl Fn(&mut Context, [u32; 4]) -> Option<u32> + 'static) {
+        ON_CALLBACK.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                let m = [a[0], a[1], a[2], a[3]];
+                ctx.cpu.regs.eax = match f(ctx, m) {
+                    Some(r) => r,
+                    None => {
+                        let msg = <Result<WM, u32> as FromABIParam>::from_abi(a[1]);
+                        DefWindowProcA(ctx, HWND::from_raw(a[0]), msg, a[2], a[3])
+                    }
+                };
+            }))
+        });
+    }
+
+    /// A top-level window of a class whose procedure is CALLBACK_4.
+    pub fn window(ctx: &mut Context) -> u32 {
+        for (i, &b) in b"XprocTest\0".iter().enumerate() {
+            ctx.memory.write::<u8>(STR + i as u32, b);
+        }
+        let wcx: [u32; 12] = [48, 0x3, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 6, 0, STR, 0];
+        ctx.memory.write(WCX, wcx);
+        RegisterClassExA(ctx, WCX);
+        CreateWindowExA(
+            ctx,
+            0,
+            Ptr::new(STR),
+            Ptr::new(0),
+            0x00cf_0000, // WS_OVERLAPPEDWINDOW
+            0,
+            0,
+            CW::from_abi(100),
+            CW::from_abi(100),
+            HWND::null(),
+            0,
+            0x40_0000,
+            Ptr::new(0),
+        )
+        .to_raw()
+    }
+
+    /// CreateProcessA of the test's child (the spawner set): (process handle, process id).
+    pub fn create_child(ctx: &mut Context) -> (u32, u32) {
+        let dir = crate::kernel32::test_tmpdir::fresh_dir("winapi-xproc-gui");
+        std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+        for (i, &b) in b"prog.exe child\0".iter().enumerate() {
+            ctx.memory.write::<u8>(CMDLINE + i as u32, b);
+        }
+        assert!(crate::kernel32::CreateProcessA(
+            ctx, 0, CMDLINE, 0, 0, false, 0, 0, 0, 0, PI
+        ));
+        (ctx.memory.read::<u32>(PI), ctx.memory.read::<u32>(PI + 8))
+    }
+
+    /// The next message GetMessageA takes in [min, max]: (hwnd, message, wParam, lParam).
+    pub fn get(ctx: &mut Context, min: u32, max: u32) -> [u32; 4] {
+        assert_eq!(GetMessageA(ctx, Ptr::new(MSGP), HWND::null(), min, max), 1);
+        let m: [u32; 4] = ctx.memory.read(MSGP);
+        m
+    }
+}
+
+/// The child side of the user32 tests (a no-op run on its own): one window, whose procedure
+/// answers 0x401 with msg + wParam + lParam; on 0x402 sends 0x600 to the parent's window and
+/// answers its result + 1; posts 0x501 back for a posted 0x500, sends 0x601 for a posted 0x502,
+/// posts 0x504 back for 0x503 (SendNotifyMessage); and a GetMessageA/DispatchMessageA loop.
+#[test]
+fn gui_child() {
+    if std::env::var_os("THESEUS_XPROC_TEST_CHILD").as_deref() != Some("gui".as_ref()) {
+        return;
+    }
+    use crate::user32::*;
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::process::exit(3);
+    });
+    let mut ctx = gui::context();
+    super::xproc::serve_parent(&mut ctx);
+    let parents = HWND::from_raw(gui::PARENTS);
+    gui::wndproc(move |ctx, [_, m, w, l]| match m {
+        0x401 => Some(m + w + l),
+        0x402 => Some(SendMessageA(ctx, parents, 0x600, w, l).wrapping_add(1)),
+        0x500 | 0x503 => {
+            assert!(PostMessageA(ctx, parents, m + 1, w, l));
+            Some(0)
+        }
+        0x502 => {
+            SendMessageA(ctx, parents, 0x601, w, l);
+            Some(0)
+        }
+        _ => None,
+    });
+    let me = gui::window(&mut ctx);
+    assert_eq!(me, super::xproc::hwnd_floor() + 4);
+    while GetMessageA(&mut ctx, Ptr::new(gui::MSGP), HWND::null(), 0, 0) > 0 {
+        DispatchMessageA(&mut ctx, Ptr::new(gui::MSGP));
+    }
+    std::process::exit(3);
+}
+
+fn gui_child_spawner(_exe: Option<&std::path::Path>) -> Option<std::process::Command> {
+    let mut cmd = std::process::Command::new(std::env::current_exe().ok()?);
+    cmd.args([
+        "--exact",
+        "kernel32::tests_xproc::gui_child",
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env("THESEUS_XPROC_TEST_CHILD", "gui");
+    Some(cmd)
+}
+
+/// Runs `f(ctx, child's window)` in a process of its own with a window of its own (the
+/// parent's, gui::PARENTS) whose procedure is `proc`, and a gui_child, once the child's window
+/// answers; bounded (a deadlock fails the test instead of hanging).
+#[cfg(unix)]
+fn with_gui_child(
+    test: &str,
+    proc: impl Fn(&mut runtime::Context, [u32; 4]) -> Option<u32> + 'static,
+    f: impl FnOnce(&mut runtime::Context, u32),
+) {
+    use crate::user32::*;
+    in_own_process(test, || {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            eprintln!("deadlocked");
+            std::process::exit(3);
+        });
+        let mut ctx = gui::context();
+        let ctx = &mut ctx;
+        gui::wndproc(proc);
+        assert_eq!(gui::window(ctx), gui::PARENTS);
+        set_spawner(gui_child_spawner);
+        let (hp, pid) = gui::create_child(ctx);
+        let theirs = super::xproc::hwnd_floor_of(pid) + 4;
+        let child = HWND::from_raw(theirs);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while SendMessageA(ctx, child, 0x401, 2, 3) != 0x406 {
+            assert!(
+                std::time::Instant::now() < end,
+                "the child's window never came"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        f(ctx, theirs);
+        assert!(TerminateProcess(ctx, hp, 0));
+        assert_eq!(
+            WaitForSingleObject(ctx, crate::HANDLE::from_raw(hp), 10_000),
+            0
+        );
+    });
+}
+
+/// The first child's id is above this process's (0x100) even when nothing asked for this
+/// process's id first (child.rs: current_process_id() before NEXT_ID): else it is 0 and its
+/// windows' numbers are this process's.
 #[cfg(unix)]
 #[test]
-fn messages_to_another_process_window() {
+fn first_child_id_without_own_id_asked() {
     in_own_process(
-        concat!(module_path!(), "::messages_to_another_process_window"),
+        concat!(module_path!(), "::first_child_id_without_own_id_asked"),
         || {
-            let dir = super::test_tmpdir::fresh_dir("winapi-xproc-msg");
-            let mut ctx = process_context();
-            assert_eq!(GetCurrentProcessId(&mut ctx), 0x100);
-            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            let mut ctx = gui::context();
             set_spawner(serving_child_spawner);
-            let cmdline = 0x2000;
-            for (i, &b) in b"prog.exe cursoricon\0".iter().enumerate() {
-                ctx.memory.write::<u8>(cmdline + i as u32, b);
-            }
-            assert!(CreateProcessA(
-                &mut ctx, 0, cmdline, 0, 0, false, 0, 0, 0, 0, 0x3000
-            ));
-            let hp = ctx.memory.read::<u32>(0x3000);
-            let pid = ctx.memory.read::<u32>(0x3008);
-            let mine = super::xproc::hwnd_floor() + 4;
-            let theirs = super::xproc::hwnd_floor_of(pid) + 4;
-            assert_ne!(mine, theirs);
-            assert_eq!(super::xproc::send_foreign(theirs, 0x401, 2, 3), Some(0x406));
-            assert!(super::xproc::post_foreign(theirs, 0x500, 7, 8));
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            let mut got = Vec::new();
-            while got.is_empty() && std::time::Instant::now() < end {
-                got = super::xproc::take_posts();
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert_eq!(got, vec![[mine, 0x501, 7, 8]]);
-            // A number no process owns.
-            assert!(!super::xproc::post_foreign(0x7000_0000, 0x500, 0, 0));
-            assert_eq!(super::xproc::send_foreign(0x7000_0000, 0x401, 0, 0), None);
+            let (hp, pid) = gui::create_child(&mut ctx);
+            assert_eq!(pid, 0x200);
+            assert_ne!(pid, GetCurrentProcessId(&mut ctx));
             assert!(TerminateProcess(&mut ctx, hp, 0));
+        },
+    );
+}
+
+/// PostMessageA / SendMessageA to the child's window: the send returns its window procedure's
+/// result (with_gui_child's 0x401), the post reaches its loop, whose post back reaches this
+/// process's GetMessageA for our window.
+#[cfg(unix)]
+#[test]
+fn post_and_send_to_another_process_window() {
+    use crate::user32::*;
+    with_gui_child(
+        concat!(module_path!(), "::post_and_send_to_another_process_window"),
+        |_, _| None,
+        |ctx, theirs| {
+            let child = HWND::from_raw(theirs);
+            assert_eq!(SendMessageA(ctx, child, 0x401, 0x10, 0x20), 0x431);
+            assert!(PostMessageA(ctx, child, 0x500, 7, 8));
+            assert_eq!(gui::get(ctx, 0x501, 0x501), [gui::PARENTS, 0x501, 7, 8]);
+        },
+    );
+}
+
+/// SendMessage between two processes both ways at once: the child's window procedure sends to
+/// ours while our SendMessageA waits for it; ours runs meanwhile (Windows: a thread waiting in
+/// SendMessage processes the messages sent to it; Wine wait_message_reply), so neither waits
+/// for good.
+#[cfg(unix)]
+#[test]
+fn send_to_a_process_that_sends_back() {
+    use crate::user32::*;
+    with_gui_child(
+        concat!(module_path!(), "::send_to_a_process_that_sends_back"),
+        |_, [_, m, w, _]| (m == 0x600).then(|| 0x70 + w),
+        |ctx, theirs| {
+            assert_eq!(SendMessageA(ctx, HWND::from_raw(theirs), 0x402, 5, 0), 0x76);
+        },
+    );
+}
+
+/// A post to a number in the child's range with no window there (never made, or destroyed:
+/// DefWindowProc's WM_CLOSE) is FALSE with ERROR_INVALID_WINDOW_HANDLE, as Windows' to any
+/// window that doesn't exist; so is one no process owns.
+#[cfg(unix)]
+#[test]
+fn post_to_another_process_missing_window() {
+    use crate::user32::*;
+    with_gui_child(
+        concat!(module_path!(), "::post_to_another_process_missing_window"),
+        |_, _| None,
+        |ctx, theirs| {
+            for hwnd in [theirs + 4, 0x7000_0000] {
+                crate::kernel32::set_last_error(0);
+                assert!(!PostMessageA(ctx, HWND::from_raw(hwnd), 0x500, 0, 0));
+                assert_eq!(crate::kernel32::last_error(), 1400);
+            }
+            let child = HWND::from_raw(theirs);
+            assert_eq!(SendMessageA(ctx, child, 0x10, 0, 0), 0); // WM_CLOSE
+            crate::kernel32::set_last_error(0);
+            assert!(!PostMessageA(ctx, child, 0x500, 0, 0));
+            assert_eq!(crate::kernel32::last_error(), 1400);
+        },
+    );
+}
+
+/// The waits end for another process's messages: MsgWaitForMultipleObjects returns
+/// WAIT_OBJECT_0 + 0 (the queue) for its post (QS_POSTMESSAGE) and for its SendMessage waiting
+/// on us (QS_SENDMESSAGE, also in GetQueueStatus), which PeekMessageA then runs.
+#[cfg(unix)]
+#[test]
+fn waits_end_for_another_process_messages() {
+    use crate::user32::*;
+    const QS_POSTMESSAGE: u32 = 0x8;
+    const QS_SENDMESSAGE: u32 = 0x40;
+    let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = sent.clone();
+    with_gui_child(
+        concat!(module_path!(), "::waits_end_for_another_process_messages"),
+        move |_, [_, m, w, _]| {
+            (m == 0x601).then(|| {
+                seen.set(w);
+                0
+            })
+        },
+        |ctx, theirs| {
+            let child = HWND::from_raw(theirs);
+            assert!(PostMessageA(ctx, child, 0x500, 1, 0));
             assert_eq!(
-                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                MsgWaitForMultipleObjects(ctx, 0, Ptr::new(0), false, 10_000, QS_POSTMESSAGE),
                 0
             );
-            let _ = std::fs::remove_dir_all(&dir);
+            assert_ne!(GetQueueStatus(ctx, QS_POSTMESSAGE) >> 16, 0);
+            assert_eq!(gui::get(ctx, 0x501, 0x501)[1], 0x501);
+
+            assert!(PostMessageA(ctx, child, 0x502, 9, 0));
+            assert_eq!(
+                MsgWaitForMultipleObjects(ctx, 0, Ptr::new(0), false, 10_000, QS_SENDMESSAGE),
+                0
+            );
+            assert_eq!(
+                GetQueueStatus(ctx, QS_SENDMESSAGE),
+                QS_SENDMESSAGE << 16 | QS_SENDMESSAGE
+            );
+            assert!(!PeekMessageA(
+                ctx,
+                Ptr::new(gui::MSGP),
+                HWND::null(),
+                0x601,
+                0x601,
+                1
+            ));
+            assert_eq!(sent.get(), 9);
+        },
+    );
+}
+
+/// SendNotifyMessageA to the child's window: TRUE at once, and the child runs it (its
+/// procedure posts 0x504 back); to a number with no window: FALSE, ERROR_INVALID_WINDOW_HANDLE.
+#[cfg(unix)]
+#[test]
+fn send_notify_to_another_process_window() {
+    use crate::user32::*;
+    with_gui_child(
+        concat!(module_path!(), "::send_notify_to_another_process_window"),
+        |_, _| None,
+        |ctx, theirs| {
+            assert!(SendNotifyMessageA(ctx, HWND::from_raw(theirs), 0x503, 4, 0));
+            assert_eq!(gui::get(ctx, 0x504, 0x504), [gui::PARENTS, 0x504, 4, 0]);
+            crate::kernel32::set_last_error(0);
+            assert!(!SendNotifyMessageA(
+                ctx,
+                HWND::from_raw(theirs + 4),
+                0x503,
+                4,
+                0
+            ));
+            assert_eq!(crate::kernel32::last_error(), 1400);
+        },
+    );
+}
+
+/// IsWindow and GetWindowThreadProcessId don't see another process's windows (FALSE / 0, where
+/// Windows sees every window): logged as faked (differs), so a program that asks is noticed.
+#[cfg(unix)]
+#[test]
+fn other_window_functions_log_another_process_window() {
+    use crate::user32::*;
+    with_gui_child(
+        concat!(
+            module_path!(),
+            "::other_window_functions_log_another_process_window"
+        ),
+        |_, _| None,
+        |ctx, theirs| {
+            let child = HWND::from_raw(theirs);
+            assert!(!IsWindow(ctx, child));
+            assert_eq!(GetWindowThreadProcessId(ctx, child, 0), 0);
+            let log = crate::faked::snapshot();
+            for what in ["IsWindow: another", "GetWindowThreadProcessId: another"] {
+                assert!(
+                    log.iter()
+                        .any(|(_, area, w, n)| *area == "user32" && w.starts_with(what) && *n > 0),
+                    "no faked line {what}"
+                );
+            }
         },
     );
 }

@@ -385,10 +385,22 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
         let bits = if waiting { QS_POSTED } else { 0 };
         return (bits, bits);
     }
+    // Other processes' posts join the queue (QS_POSTMESSAGE), and their sent messages waiting
+    // set QS_SENDMESSAGE (its changed bit once per arrival), so a wait ends for them. Wine:
+    // server/queue.c send_message -> set_queue_bits(QS_SENDMESSAGE / QS_POSTMESSAGE |
+    // QS_ALLPOSTMESSAGE).
+    queue_foreign_posts();
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host_all();
     queue_due_timers(&mut queue);
-    queue.bits()
+    if crate::kernel32::xproc::sent_arrived() {
+        queue.changed |= QS_SENDMESSAGE;
+    }
+    let (mut wake, changed) = queue.bits();
+    if crate::kernel32::xproc::sends_waiting() {
+        wake |= QS_SENDMESSAGE;
+    }
+    (wake, changed)
 }
 
 // provenance: wine-informed dlls/win32u/input.c NtUserGetQueueStatus (LGPL-2.1-or-later)
@@ -2091,12 +2103,101 @@ fn queue_foreign_posts() {
 }
 
 /// Messages other processes sent to this one's windows: their window procedures run now, and
-/// each sender gets the result (a window gone since: 0).
+/// each sender gets the result (a window gone since: 0). Only on the main thread, whose
+/// windows they are; another thread leaves them for it.
 // Wine: dlls/win32u/message.c process_sent_messages (on GetMessage/PeekMessage, before posts)
-fn run_foreign_sends(ctx: &mut Context) {
+pub(crate) fn run_foreign_sends(ctx: &mut Context) {
+    if ctx.thread_id != MAIN_THREAD_ID {
+        return;
+    }
     crate::kernel32::xproc::run_sends(&mut |[hwnd, msg, w, l]| {
         super::send_message(ctx, hwnd, msg, w, l)
     });
+}
+
+/// SendNotifyMessage: a window of this process gets the message at once (its procedure runs,
+/// the result is dropped); another process's is queued there and nothing waits for it;
+/// HWND_BROADCAST goes to every top-level window; no window: FALSE, ERROR_INVALID_WINDOW_HANDLE.
+// Wine: dlls/win32u/message.c send_notify_message (NtUserSendNotifyMessage): is_pointer_message
+// fails ERROR_MESSAGE_SYNC_ONLY; then process_message (MSG_NOTIFY): HWND_BROADCAST
+// broadcast_message, this thread's window the window procedure at once, another thread's
+// send_inter_thread_message with no reply wait.
+fn send_notify_message(
+    ctx: &mut Context,
+    hWnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    wide: bool,
+) -> bool {
+    if msg < 0x400 && l != 0 {
+        // (Below WM_USER: a system message, some of which carry pointers.)
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "SendNotifyMessage: a message whose lParam may be a pointer isn't refused (Windows: ERROR_MESSAGE_SYNC_ONLY for pointer messages)"
+        );
+    }
+    let hwnd = hWnd.to_raw();
+    if hwnd == 0xffff {
+        let tops: Vec<u32> = state()
+            .windows
+            .borrow()
+            .windows
+            .iter()
+            .filter(|(_, wi)| wi.style & 0x4000_0000 == 0) // not WS_CHILD
+            .map(|(&h, _)| h)
+            .collect();
+        for h in tops {
+            super::wnd::send_kind(wide, || super::send_message(ctx, h, msg, w, l));
+        }
+        return true;
+    }
+    if hwnd == super::DESKTOP_HWND || super::wnd::is_window(hwnd) {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "SendNotifyMessage: a window of another thread of this process gets the call at once (Windows queues it for its thread)"
+        );
+        super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
+        return true;
+    }
+    // Another process's window (issue 1463): queued there.
+    if crate::kernel32::xproc::notify_foreign(hwnd, msg, w, l) {
+        return true;
+    }
+    crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+    false
+}
+
+// Wine: dlls/user32/message.c SendNotifyMessageW -> NtUserMessageCall(NtUserSendNotifyMessage)
+#[win32_derive::dllexport]
+pub fn SendNotifyMessageW(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    send_notify_message(ctx, hWnd, Msg, wParam, lParam, true)
+}
+
+// Wine: dlls/user32/message.c SendNotifyMessageA (map_wparam_AtoW for a window of another
+// thread, then NtUserSendNotifyMessage)
+#[win32_derive::dllexport]
+pub fn SendNotifyMessageA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    let wParam = if super::wnd::is_window(hWnd.to_raw()) {
+        wParam
+    } else {
+        char_wparam_a_to_w(Msg, wParam)
+    };
+    send_notify_message(ctx, hWnd, Msg, wParam, lParam, false)
 }
 
 // Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)

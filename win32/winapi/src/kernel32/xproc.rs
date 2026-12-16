@@ -33,6 +33,9 @@ pub(crate) const POST: u32 = 3;
 /// A message sent to a window of the receiving process: as POST; the reply is [1, result] once
 /// the receiver's message loop has run the window procedure, or [0] at once if not its window.
 pub(crate) const SEND: u32 = 4;
+/// A message sent to a window of the receiving process without waiting for its result
+/// (SendNotifyMessage): as POST; the reply is [1] once queued for the receiver's message loop.
+pub(crate) const NOTIFY: u32 = 5;
 /// The REPLY bit of a frame's kind.
 const REPLY: u32 = 0x8000_0000;
 /// Payloads are small: a longer frame is a broken stream.
@@ -137,7 +140,7 @@ mod link {
                     let mut r = self.replies.lock().unwrap_or_else(|e| e.into_inner());
                     r.got.insert(id, words);
                     self.arrived.notify_all();
-                } else if kind == super::SEND && super::mine(&words) {
+                } else if kind == super::SEND && super::accepts(&words) {
                     // Answered by the message loop that runs it (reply).
                     super::queue_send(self.clone(), id, &words);
                 } else {
@@ -197,22 +200,63 @@ mod link {
 
         /// Send request `kind` and wait for its reply: None if the other end is gone.
         pub(crate) fn call(&self, kind: u32, words: &[u32]) -> Option<Vec<u32>> {
+            let id = self.request(kind, words)?;
+            loop {
+                match self.wait_reply(id, None) {
+                    Reply::Got(v) => return Some(v),
+                    Reply::Closed => return None,
+                    Reply::Pending => {}
+                }
+            }
+        }
+
+        /// Send request `kind`: its id, for wait_reply; None if not sent.
+        pub(crate) fn request(&self, kind: u32, words: &[u32]) -> Option<u32> {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = self.send(kind, id, words) {
                 log::info!("xproc: request {kind} not sent: {e}");
                 return None;
             }
+            Some(id)
+        }
+
+        /// Wait for request `id`'s reply, at most `limit` (None: until it comes or the other
+        /// end is gone).
+        pub(crate) fn wait_reply(&self, id: u32, limit: Option<std::time::Duration>) -> Reply {
+            // (A limit past the clock's range: no limit.)
+            let end = limit.and_then(|d| std::time::Instant::now().checked_add(d));
             let mut r = self.replies.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(v) = r.got.remove(&id) {
-                    return Some(v);
+                    return Reply::Got(v);
                 }
                 if r.closed {
-                    return None;
+                    return Reply::Closed;
                 }
-                r = self.arrived.wait(r).unwrap_or_else(|e| e.into_inner());
+                match end {
+                    None => r = self.arrived.wait(r).unwrap_or_else(|e| e.into_inner()),
+                    Some(end) => {
+                        let left = end.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            return Reply::Pending;
+                        }
+                        r = self
+                            .arrived
+                            .wait_timeout(r, left)
+                            .map_or_else(|e| e.into_inner().0, |(g, _)| g);
+                    }
+                }
             }
         }
+    }
+
+    /// What wait_reply found.
+    pub(crate) enum Reply {
+        Got(Vec<u32>),
+        /// The other end is gone.
+        Closed,
+        /// Not yet (the wait's limit passed).
+        Pending,
     }
 
     /// The next frame, or None at the end of the stream (or a broken one).
@@ -256,8 +300,9 @@ mod link {
     }
 
     /// Messages other processes sent to this one's windows, with the link and request id to
-    /// answer them on.
-    pub(crate) static SENDS: Mutex<Vec<([u32; 4], Arc<Link>, u32)>> = Mutex::new(Vec::new());
+    /// answer them on (None: SendNotifyMessage's, answered when queued).
+    pub(crate) type Sent = ([u32; 4], Option<(Arc<Link>, u32)>);
+    pub(crate) static SENDS: Mutex<Vec<Sent>> = Mutex::new(Vec::new());
 
     /// The link to child process `pid`, if it has one.
     pub(crate) fn child_link(pid: u32) -> Option<Arc<Link>> {
@@ -307,6 +352,7 @@ mod link {
             drop(self.theirs);
             let handler: Handler = Box::new(|kind, words| match kind {
                 super::POST => super::receive_post(words),
+                super::NOTIFY => super::receive_notify(words),
                 // Not this process's window (see read_loop).
                 super::SEND => vec![0],
                 _ => {
@@ -387,6 +433,7 @@ fn serve(ctx: &mut Context, kind: u32, words: &[u32]) -> Vec<u32> {
         VM_ALLOC => alloc_local(ctx, w(0), w(1), w(2), w(3), w(4)).to_vec(),
         VM_FREE => free_local(ctx, w(0), w(1), w(2)).to_vec(),
         POST => receive_post(words),
+        NOTIFY => receive_notify(words),
         // Not this process's window (see read_loop).
         SEND => vec![0],
         _ => {
@@ -717,13 +764,15 @@ pub(crate) fn nt_free(
 // HWNDs are system-wide on Windows: a child posts to its parent's window by the number it was
 // given. Here each process numbers its windows from a floor of its own (by process id), so a
 // number names its process; a message to another process's window goes over the links, and
-// the process that owns the number queues it for its message loop.
+// the process that owns the number (and has that window: user32 tells window_created and
+// window_destroyed) queues it for its message loop. PostMessage, SendMessage and
+// SendNotifyMessage reach them; a SendMessage waiting for another process runs the messages
+// sent to this one meanwhile, as Windows' does.
 //
-// NOT handled (faked! where met): pointers in lParam aren't marshalled (the receiver reads its
-// own memory); while a SendMessage to another process waits, messages sent to this one's
-// windows wait too (Windows runs them meanwhile); window functions other than PostMessage,
-// SendMessage and SendNotifyMessage (IsWindow, GetWindowThreadProcessId...) see only this
-// process's windows; ids of a child's children can repeat its siblings' (child.rs init_ids).
+// NOT handled (each a faked! line where met): pointers in lParam aren't marshalled (the
+// receiver reads its own memory); other window functions (IsWindow, GetWindowThreadProcessId)
+// see only this process's windows. Not logged: ids of a child's children can repeat its
+// siblings' (child.rs init_ids), and a child's 16 Ki-th window leaves its range.
 
 /// The first window number of process `pid` (user32 hands out numbers above it): the first
 /// process's is 0x10010 (the desktop's, user32 DESKTOP_HWND) as before; a child's 64 Ki
@@ -742,15 +791,42 @@ pub(crate) fn hwnd_floor() -> u32 {
 }
 
 /// Whether window number `hwnd` is in this process's range.
-fn owns(hwnd: u32) -> bool {
+pub(crate) fn owns(hwnd: u32) -> bool {
     let pid = super::extra::current_process_id();
     let span: u32 = if pid <= 0x100 { 0x1f_0000 } else { 0x1_0000 };
     hwnd.wrapping_sub(hwnd_floor_of(pid)).wrapping_sub(1) < span.wrapping_sub(1)
 }
 
-/// A request's window (its first word) is this process's.
-fn mine(words: &[u32]) -> bool {
-    owns(words.first().copied().unwrap_or(0))
+/// This process's windows, for the link threads (user32's state is its message loop's).
+static WINDOWS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// user32 made window `hwnd`: messages from other processes may reach it.
+pub(crate) fn window_created(hwnd: u32) {
+    WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hwnd);
+}
+
+/// user32 destroyed window `hwnd`: messages from other processes are refused.
+pub(crate) fn window_destroyed(hwnd: u32) {
+    WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&hwnd);
+}
+
+/// A request's window (its first word) is one of this process's.
+// Wine: server/queue.c send_message: get_window_thread of a window that doesn't exist fails
+// (STATUS_INVALID_HANDLE: the sender's ERROR_INVALID_WINDOW_HANDLE)
+fn accepts(words: &[u32]) -> bool {
+    let hwnd = words.first().copied().unwrap_or(0);
+    owns(hwnd)
+        && WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&hwnd)
 }
 
 fn message(words: &[u32]) -> [u32; 4] {
@@ -761,9 +837,12 @@ fn message(words: &[u32]) -> [u32; 4] {
 /// Posts from other processes to this one's windows, until user32's message loop takes them.
 static POSTS: std::sync::Mutex<Vec<[u32; 4]>> = std::sync::Mutex::new(Vec::new());
 
-/// A POST request: queued if the window is this process's; [1] or [0].
+/// A message was sent to this process since the last sent_arrived (QS_SENDMESSAGE's changed bit).
+static SENT_ARRIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A POST request: queued if the window is one of this process's; [1] or [0].
 fn receive_post(words: &[u32]) -> Vec<u32> {
-    if !mine(words) {
+    if !accepts(words) {
         return vec![0];
     }
     POSTS
@@ -784,7 +863,23 @@ fn queue_send(link: std::sync::Arc<link::Link>, id: u32, words: &[u32]) {
     link::SENDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((message(words), link, id));
+        .push((message(words), Some((link, id))));
+    SENT_ARRIVED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A NOTIFY request: queued for the message loop as a sent message whose result nobody waits
+/// for, if the window is one of this process's; [1] or [0] at once.
+fn receive_notify(words: &[u32]) -> Vec<u32> {
+    #[cfg(unix)]
+    if accepts(words) {
+        link::SENDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((message(words), None));
+        SENT_ARRIVED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return vec![1];
+    }
+    vec![0]
 }
 
 /// Messages other processes sent to this one's windows are waiting (for run_sends).
@@ -800,20 +895,29 @@ pub(crate) fn sends_waiting() -> bool {
     false
 }
 
+/// Whether a message was sent to this process since the last call.
+pub(crate) fn sent_arrived() -> bool {
+    SENT_ARRIVED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Run the messages other processes sent to this one's windows through `call` (the window
 /// procedure: user32's send_message), answering each sender with its result.
 pub(crate) fn run_sends(call: &mut dyn FnMut([u32; 4]) -> u32) {
+    // (Arrivals from now on are looked at again: QS_SENDMESSAGE's changed bit.)
+    SENT_ARRIVED.store(false, std::sync::atomic::Ordering::Relaxed);
     #[cfg(unix)]
     loop {
         let next = {
             let mut q = link::SENDS.lock().unwrap_or_else(|e| e.into_inner());
             (!q.is_empty()).then(|| q.remove(0))
         };
-        let Some((m, link, id)) = next else {
+        let Some((m, reply)) = next else {
             break;
         };
         let result = call(m);
-        link.reply(SEND, id, &[1, result]);
+        if let Some((link, id)) = reply {
+            link.reply(SEND, id, &[1, result]);
+        }
     }
     #[cfg(not(unix))]
     let _ = call;
@@ -830,9 +934,16 @@ pub(crate) fn linked() -> bool {
     false
 }
 
-/// Ask each linked process to take message `kind` (POST or SEND) for window `hwnd`: the
-/// owner's reply, or None if no linked process owns the number.
-fn to_owner(kind: u32, [hwnd, msg, w, l]: [u32; 4]) -> Option<Vec<u32>> {
+/// Window `hwnd` isn't this process's but another linked process's may be: functions other
+/// than the messages' see only this process's windows (see above).
+pub(crate) fn maybe_foreign(hwnd: u32) -> bool {
+    hwnd != 0 && !owns(hwnd) && linked()
+}
+
+/// Ask each linked process to take message `kind` for window `hwnd`: the owner's reply, or None
+/// if no linked process has that window. A SEND's wait runs `run` (the messages sent to this
+/// process meanwhile) every few milliseconds.
+fn to_owner(kind: u32, [hwnd, msg, w, l]: [u32; 4], run: &mut dyn FnMut()) -> Option<Vec<u32>> {
     #[cfg(unix)]
     {
         if owns(hwnd) {
@@ -849,33 +960,61 @@ fn to_owner(kind: u32, [hwnd, msg, w, l]: [u32; 4]) -> Option<Vec<u32>> {
                 "a message to another process's window: its lParam isn't marshalled (a pointer reads the receiver's memory)"
             );
         }
-        crate::gil::blocking(|| {
-            links.iter().find_map(|link| {
-                link.call(kind, &[hwnd, msg, w, l])
-                    .filter(|r| r.first() == Some(&1))
-            })
-        })
+        for link in &links {
+            let Some(id) = link.request(kind, &[hwnd, msg, w, l]) else {
+                continue;
+            };
+            let slice = (kind == SEND).then(|| std::time::Duration::from_millis(5));
+            let reply = loop {
+                match crate::gil::blocking(|| link.wait_reply(id, slice)) {
+                    link::Reply::Got(v) => break Some(v),
+                    link::Reply::Closed => break None,
+                    link::Reply::Pending => run(),
+                }
+            };
+            if let Some(v) = reply.filter(|r| r.first() == Some(&1)) {
+                return Some(v);
+            }
+        }
+        None
     }
     #[cfg(not(unix))]
     {
-        let _ = (kind, hwnd, msg, w, l);
+        let _ = (kind, hwnd, msg, w, l, run);
         None
     }
 }
 
-/// PostMessage to window `hwnd` of another process: true once the process owning that number
-/// has queued it; false if no linked process owns it (an invalid window).
+/// PostMessage to window `hwnd` of another process: true once the process that has that
+/// window has queued it; false if no linked process has it (an invalid window).
 // Wine: dlls/win32u/message.c post_window_message -> server/queue.c send_message (a window of
 // another process: its thread's queue, wherever it is)
 pub(crate) fn post_foreign(hwnd: u32, msg: u32, w: u32, l: u32) -> bool {
-    to_owner(POST, [hwnd, msg, w, l]).is_some()
+    to_owner(POST, [hwnd, msg, w, l], &mut || {}).is_some()
+}
+
+/// SendNotifyMessage to window `hwnd` of another process: true once that process has queued
+/// it (its message loop runs it; nothing waits for the result); false if no linked process
+/// has that window.
+// Wine: dlls/win32u/message.c send_notify_message (another thread's window:
+// send_inter_thread_message with MSG_NOTIFY, no reply wait)
+pub(crate) fn notify_foreign(hwnd: u32, msg: u32, w: u32, l: u32) -> bool {
+    to_owner(NOTIFY, [hwnd, msg, w, l], &mut || {}).is_some()
 }
 
 /// SendMessage to window `hwnd` of another process: its window procedure's result, once that
-/// process's message loop has run it; None if no linked process owns the number.
-// Wine: dlls/win32u/message.c send_inter_thread_message (another thread's window: the message
-// is queued there and the sender waits for its reply)
-pub(crate) fn send_foreign(hwnd: u32, msg: u32, w: u32, l: u32) -> Option<u32> {
-    let r = to_owner(SEND, [hwnd, msg, w, l])?;
+/// process's message loop has run it; None if no linked process has that window. While it
+/// waits, `run` runs the messages other processes sent to this one (user32: on its message
+/// loop's thread), so two processes sending to each other don't wait on each other for good.
+// Wine: dlls/win32u/message.c send_inter_thread_message -> wait_message_reply (the sender's
+// own sent messages are processed while it waits for the reply: process_sent_messages)
+pub(crate) fn send_foreign(
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+    run: &mut dyn FnMut(),
+) -> Option<u32> {
+    let r = to_owner(SEND, [hwnd, msg, w, l], run)?;
     Some(r.get(1).copied().unwrap_or(0))
 }
