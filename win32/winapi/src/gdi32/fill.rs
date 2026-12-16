@@ -2,7 +2,7 @@
 //! (PatBlt), at every DIB depth: Wine's dibdrv solid fill. A rop2 becomes AND and XOR masks of
 //! the brush's pixel (dlls/win32u/dibdrv/dibdrv.h calc_and_xor_masks), and each destination
 //! pixel becomes (pixel & and) ^ xor (dlls/win32u/dibdrv/primitives.c solid_rects_*).
-//! Hatched and pattern brushes aren't drawn (faked!).
+//! Pattern brushes tile their pattern (pattern.rs); hatched brushes aren't drawn (faked!).
 // provenance-default: wine-informed dlls/win32u/dibdrv/graphics.c dibdrv_PatBlt, dlls/win32u/dibdrv/objects.c get_pixel_color, make_rgb_colorref, solid_brush, dlls/win32u/dibdrv/primitives.c colorref_to_pixel_*, solid_rects_*
 
 use crate::{
@@ -16,6 +16,8 @@ pub(crate) const R2_NOP: u32 = 11;
 pub(crate) const R2_WHITE: u32 = 16;
 const BS_SOLID: u32 = 0;
 const BS_NULL: u32 = 1;
+const BS_PATTERN: u32 = 3;
+const BS_DIBPATTERN: u32 = 5;
 
 /// The binary rop a ternary one is when the source is ignored. Wine: dlls/win32u/dibdrv/
 /// graphics.c get_rop2_from_rop.
@@ -39,7 +41,7 @@ pub(crate) fn rop2_masks(rop2: u32, p: u32) -> (u32, u32) {
 /// The colour table a bitmap of 8 bits or fewer maps colours with: its own, or black and white
 /// for a monochrome device bitmap (Wine: get_dib_color_table's default for 1 bpp).
 /// Borrowed, not copied: it is looked up on every pixel colour.
-fn color_table(bmp: &Bitmap) -> &[COLORREF] {
+pub(super) fn color_table(bmp: &Bitmap) -> &[COLORREF] {
     static MONO: [COLORREF; 2] = [COLORREF(0), COLORREF(0x00ff_ffff)];
     if bmp.bit_count == 1 && !bmp.dib && bmp.palette.is_empty() {
         &MONO
@@ -71,7 +73,7 @@ pub(crate) fn put_field(v: u8, mask: u32) -> u32 {
 
 /// The index of the first colour table entry nearest `rgb` by squared distance. Wine:
 /// dlls/win32u/dibdrv/primitives.c rgb_to_pixel_colortable.
-fn nearest_index(table: &[COLORREF], [r, g, b]: [u8; 3]) -> u32 {
+pub(super) fn nearest_index(table: &[COLORREF], [r, g, b]: [u8; 3]) -> u32 {
     let mut best = (u32::MAX, 0u32);
     for (i, e) in (0u32..).zip(table) {
         let [er, eg, eb] = e.to_rgb();
@@ -92,7 +94,7 @@ fn nearest_index(table: &[COLORREF], [r, g, b]: [u8; 3]) -> u32 {
 /// 16 and BI_BITFIELDS: each colour's top bits in its mask; 8 and fewer: the nearest colour
 /// table entry. Wine: dlls/win32u/dibdrv/primitives.c colorref_to_pixel_888, _masks, _555,
 /// _colortable.
-fn colorref_to_pixel(bmp: &Bitmap, [r, g, b]: [u8; 3]) -> Option<u32> {
+pub(super) fn colorref_to_pixel(bmp: &Bitmap, [r, g, b]: [u8; 3]) -> Option<u32> {
     let (r32, g32, b32) = (u32::from(r), u32::from(g), u32::from(b));
     match bmp.bit_count {
         32 if !bmp.bitfields && !bmp.bgrx => Some(r32 | g32 << 8 | b32 << 16),
@@ -189,11 +191,15 @@ pub(crate) fn fill_rect(
     (x0, y0, x1, y1): (i32, i32, i32, i32),
     rop2: u32,
 ) {
-    let Some((bmp, brush, bk)) = gdi32::lock()
-        .dcs
-        .get(hdc)
-        .map(|dc| (dc.bitmap.1.clone(), dc.brush, dc.bk_color))
-    else {
+    let Some((bmp, brush, bk, text, org)) = gdi32::lock().dcs.get(hdc).map(|dc| {
+        (
+            dc.bitmap.1.clone(),
+            dc.brush,
+            dc.bk_color,
+            dc.text_color,
+            dc.brush_org,
+        )
+    }) else {
         return;
     };
     if rop2 == R2_NOP {
@@ -214,11 +220,31 @@ pub(crate) fn fill_rect(
                 };
                 p
             }
-            Some(_) => {
-                crate::faked::faked!(
-                    "gdi32",
-                    "brush fill with a hatched or pattern brush: nothing drawn"
+            Some(lb) if matches!(lb.style, BS_PATTERN | BS_DIBPATTERN) => {
+                let Some(pat) = gdi32::brush_pattern(brush) else {
+                    crate::faked::faked!(
+                        "gdi32",
+                        "brush fill with a pattern brush whose pattern couldn't be read: nothing drawn"
+                    );
+                    return;
+                };
+                // Wine: dibdrv_PatBlt fills get_clipped_rects with the pattern (pattern_brush).
+                let ordered = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                let rects = super::draw_clip::DrawClip::of(hdc).rects(ordered);
+                super::pattern::pattern_fill(
+                    memory,
+                    hdc,
+                    &bmp,
+                    &pat,
+                    &rects,
+                    rop2,
+                    org,
+                    (text, bk),
                 );
+                return;
+            }
+            Some(_) => {
+                crate::faked::faked!("gdi32", "brush fill with a hatched brush: nothing drawn");
                 return;
             }
             None => {
@@ -298,7 +324,7 @@ pub(crate) fn solid_rect(
 }
 
 /// Pixel `x` of a row of `bpp` bits (1 and 4 bits: the high bits are the leftmost pixel).
-fn get_px(line: &[u8], x: usize, bpp: u32) -> u32 {
+pub(super) fn get_px(line: &[u8], x: usize, bpp: u32) -> u32 {
     let byte = |i: usize| u32::from(line.get(i).copied().unwrap_or(0));
     match bpp {
         1 => byte(x >> 3).wrapping_shr(7u32.wrapping_sub((x & 7) as u32)) & 1,
@@ -320,7 +346,7 @@ fn get_px(line: &[u8], x: usize, bpp: u32) -> u32 {
 }
 
 /// Sets pixel `x` of a row of `bpp` bits to `v`'s low `bpp` bits.
-fn set_px(line: &mut [u8], x: usize, bpp: u32, v: u32) {
+pub(super) fn set_px(line: &mut [u8], x: usize, bpp: u32, v: u32) {
     let mut put = |i: usize, keep: u8, b: u8| {
         if let Some(o) = line.get_mut(i) {
             *o = (*o & keep) | (b & !keep);
