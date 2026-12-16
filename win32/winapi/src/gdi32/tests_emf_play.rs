@@ -314,3 +314,38 @@ fn emf_frame() {
         assert_eq!(&header(ctx, hmf)[6..10], &[0, 0, 100, 100]);
     });
 }
+
+/// PlayEnhMetaFileRecord of EMR_SETPIXELV: SetPixelV at the record's point with its colour
+/// (Wine: dlls/gdi32/enhmetafile.c PlayEnhMetaFileRecord), into an 8x8 32-bit DIB section, whose
+/// pixel for COLORREF 0x030201 (R 1, G 2, B 3) is 0x010203.
+#[test]
+fn play_set_pixel_v_record() {
+    in_own_process(concat!(module_path!(), "::play_set_pixel_v_record"), || {
+        const INFO: u32 = 0x3e_1000;
+        const BITS_OUT: u32 = 0x3e_2000;
+        const REC: u32 = 0x3e_3000;
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        ctx.memory
+            .write::<[u32; 3]>(INFO, [40, 8, 8u32.wrapping_neg()]);
+        ctx.memory.write::<[u16; 2]>(INFO + 12, [1, 32]);
+        ctx.memory.write::<[u32; 6]>(INFO + 16, [0; 6]);
+        let dib = gdi32::CreateDIBSection(
+            ctx,
+            HDC::null(),
+            crate::Ptr::new(INFO),
+            0,
+            crate::Ptr::new(BITS_OUT),
+            0,
+            0,
+        );
+        assert!(!dib.is_null());
+        let bits = ctx.memory.read::<u32>(BITS_OUT);
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        gdi32::SelectObject(ctx, hdc, dib);
+        ctx.memory
+            .write::<[u32; 5]>(REC, [15, 20, 2, 3, 0x0003_0201]);
+        assert!(gdi32::PlayEnhMetaFileRecord(ctx, hdc, 0, REC, 0));
+        assert_eq!(ctx.memory.read::<u32>(bits + (3 * 8 + 2) * 4), 0x0001_0203);
+    });
+}
