@@ -76,3 +76,34 @@ fn refusals() {
     assert!(!MiniDumpWriteDump(&mut ctx, !0, 1, 0x40, 0, 0, 0, 0));
     assert_eq!(last(&mut ctx), 0x8007_0032);
 }
+
+/// Wine's dbghelp starts with SYMOPT_UNDNAME (dlls/dbghelp/dbghelp.c: dbghelp_options =
+/// SYMOPT_UNDNAME): SymGetOptions before any SymSetOptions is 2. Own process: OPTIONS is global.
+#[test]
+fn options_start_at_undname() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::options_start_at_undname"),
+        || {
+            let mut ctx = crate::test_util::context();
+            assert_eq!(SymGetOptions(&mut ctx), 2);
+        },
+    );
+}
+
+/// SymGetModuleInfo64 checks SizeOfStruct before it looks up the process: one larger than
+/// IMAGEHLP_MODULE64 (1680 bytes on x86) is FALSE with ERROR_MOD_NOT_FOUND ("native returns this
+/// error"), even for a process never initialized (Wine: dlls/dbghelp/module.c SymGetModuleInfo64).
+#[test]
+fn module_info_size_checked_first() {
+    let mut ctx = crate::test_util::context();
+    let h = 0x1234_5678;
+    ctx.memory.write::<u32>(0x2000, 1680 + 8);
+    crate::kernel32::set_last_error(0xdead_beef);
+    assert!(!SymGetModuleInfo64(&mut ctx, h, 0x40_1000, 0x2000));
+    assert_eq!(last(&mut ctx), 126);
+    // The size itself is accepted: an uninitialized process is then ERROR_INVALID_HANDLE.
+    ctx.memory.write::<u32>(0x2000, 1680);
+    crate::kernel32::set_last_error(0xdead_beef);
+    assert!(!SymGetModuleInfo64(&mut ctx, h, 0x40_1000, 0x2000));
+    assert_eq!(last(&mut ctx), 6);
+}

@@ -19,7 +19,9 @@ const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0032;
 
 /// Process handles SymInitialize was called for (and SymCleanup not yet).
 static PROCESSES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-static OPTIONS: AtomicU32 = AtomicU32::new(0);
+/// SymSetOptions' options; SYMOPT_UNDNAME before any SymSetOptions.
+// Wine: dlls/dbghelp/dbghelp.c dbghelp_options = SYMOPT_UNDNAME
+static OPTIONS: AtomicU32 = AtomicU32::new(2);
 
 fn processes() -> std::sync::MutexGuard<'static, Vec<u32>> {
     PROCESSES
@@ -125,12 +127,26 @@ pub fn SymGetModuleBase64(_ctx: &mut Context, hProcess: u32, qwAddr: u64) -> u64
     0
 }
 
-/// SymGetModuleInfo64: FALSE, no module holds the address.
+/// SymGetModuleInfo64: FALSE. A SizeOfStruct larger than IMAGEHLP_MODULE64 (1680 bytes on x86)
+/// is ERROR_MOD_NOT_FOUND before the process is looked up ("native returns this error", Wine);
+/// otherwise no module holds the address.
 // provenance: wine-informed dlls/dbghelp/module.c SymGetModuleInfoW64
-// Wine: dlls/dbghelp/module.c SymGetModuleInfo64, SymGetModuleInfoW64 (module_find_by_addr: ERROR_MOD_NOT_FOUND)
+// Wine: dlls/dbghelp/module.c SymGetModuleInfo64 (sizeof(mi64) < SizeOfStruct), SymGetModuleInfoW64 (module_find_by_addr: ERROR_MOD_NOT_FOUND); include/dbghelp.h IMAGEHLP_MODULE64
 #[win32_derive::dllexport]
-pub fn SymGetModuleInfo64(_ctx: &mut Context, hProcess: u32, qwAddr: u64, ModuleInfo: u32) -> bool {
-    let _ = (qwAddr, ModuleInfo);
+pub fn SymGetModuleInfo64(ctx: &mut Context, hProcess: u32, qwAddr: u64, ModuleInfo: u32) -> bool {
+    const IMAGEHLP_MODULE64_SIZE: u32 = 1680;
+    let _ = qwAddr;
+    match crate::guest::user_bytes(&ctx.memory, ModuleInfo, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    {
+        Some(size) if size > IMAGEHLP_MODULE64_SIZE => {
+            crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
+            return false;
+        }
+        Some(_) => {}
+        None => crate::guest::bad_pointer("SymGetModuleInfo64", ModuleInfo),
+    }
     if initialized(hProcess) {
         no_module();
     }
