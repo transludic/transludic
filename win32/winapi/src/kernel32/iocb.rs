@@ -1,8 +1,8 @@
 //! BindIoCompletionCallback: a file opened FILE_FLAG_OVERLAPPED gets a callback that the
 //! system thread pool runs for each I/O on it that completes (issue 1571).
 //!
-//! There are no I/O completion ports here and file I/O is synchronous, so an overlapped
-//! ReadFile/WriteFile has finished when it returns. Windows still queues a completion packet
+//! File I/O here is synchronous, so an overlapped ReadFile/WriteFile has finished when it
+//! returns (a completion port associated with the file gets its packet too: iocp.rs). Windows still queues a completion packet
 //! for an overlapped operation that succeeds at once, and a pool thread runs the callback;
 //! here the completion is queued when the call finishes and pool threads (at most POOL_THREADS,
 //! started as needed, each ending when the queue is empty) run the callbacks, never the thread

@@ -10,11 +10,13 @@
 //!
 //! The port's handle is a kernel32 object (an event that is never set) so that handles stay
 //! unique and CloseHandle/DuplicateHandle count it; its queue lives here, keyed by the handle,
-//! and goes when the last handle is closed (iocb.rs `forget`).
+//! and goes when the last handle is closed (iocb.rs `forget`), or, when a wait's reference was
+//! the last, at the next use (`with_queue`).
 // provenance: wine-informed dlls/kernelbase/sync.c CreateIoCompletionPort,
 // GetQueuedCompletionStatus, PostQueuedCompletionStatus; server/fd.c set_completion_info;
 // expected values dlls/kernel32/tests/file.c test_post_completion, test_overlapped,
-// test_read_write (5201-5250), CreateFile2 (1816-1818)
+// test_read_write (5201-5250), CreateFile2 (1816-1818); dlls/ntdll/tests/sync.c
+// test_completion_port_scheduling (950-955, 987-999)
 
 use crate::kernel32::{Object, lock, set_last_error};
 use crate::{HANDLE, Ptr};
@@ -44,23 +46,36 @@ static PORTS: Mutex<Option<HashMap<u32, VecDeque<Packet>>>> = Mutex::new(None);
 /// Each associated file's port and key, by the file's handle.
 static ASSOCIATED: Mutex<Option<HashMap<u32, (u32, u32)>>> = Mutex::new(None);
 
+/// `f` on `port`'s queue if the port is open: in PORTS and still an object in the handle table.
+/// An object can go without CloseHandle's `forget` (its last reference a wait's: event.rs
+/// WaitRefs); its stale queue is dropped here, and waiters look again. Handle values are never
+/// reused (handle.rs `reserve`), so a live object under the handle is the port's own.
+fn with_queue<R>(port: u32, f: impl FnOnce(&mut VecDeque<Packet>) -> R) -> Option<R> {
+    // The kernel32 lock is taken and dropped before PORTS: never both at once.
+    let live = matches!(
+        lock().objects.get(HANDLE::from_raw(port)),
+        Some(Object::Event(_))
+    );
+    let mut ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let p = ports.as_mut()?;
+    if !live {
+        let stale = p.remove(&port).is_some();
+        drop(ports);
+        if stale {
+            crate::gil::signal();
+        }
+        return None;
+    }
+    p.get_mut(&port).map(f)
+}
+
 fn is_port(port: u32) -> bool {
-    PORTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|p| p.contains_key(&port))
+    with_queue(port, |_| ()).is_some()
 }
 
 /// Queue `packet` on `port`, if it is still open; waiters look again.
 fn queue(port: u32, packet: Packet) -> bool {
-    let queued = PORTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|p| p.get_mut(&port))
-        .map(|q| q.push_back(packet))
-        .is_some();
+    let queued = with_queue(port, |q| q.push_back(packet)).is_some();
     if queued {
         crate::gil::signal();
     }
@@ -139,19 +154,29 @@ pub(super) fn forget(handle: u32) {
 /// (STATUS_INVALID_PARAMETER), then the port handle (STATUS_INVALID_HANDLE or
 /// STATUS_OBJECT_TYPE_MISMATCH: ERROR_INVALID_HANDLE); not a file at all:
 /// STATUS_OBJECT_TYPE_MISMATCH.
+/// A handle that isn't a kernel32 object at all (a socket's: Crysis's CryNetwork associates
+/// its sockets for AcceptEx/WSARecv) is refused too, and logged.
 fn associate(file: u32, port: u32, key: u32) -> u32 {
-    if !matches!(
-        lock().objects.get(HANDLE::from_raw(file)),
-        Some(Object::File(_))
-    ) {
-        return ERROR_INVALID_HANDLE;
+    match lock().objects.get(HANDLE::from_raw(file)) {
+        Some(Object::File(_)) => {}
+        Some(_) => return ERROR_INVALID_HANDLE,
+        None => {
+            crate::faked::faked!(
+                "kernel32",
+                "CreateIoCompletionPort: a handle that isn't a kernel32 object (a socket's, for AcceptEx/WSARecv) is refused with ERROR_INVALID_HANDLE: no socket completions"
+            );
+            return ERROR_INVALID_HANDLE;
+        }
     }
+    let overlapped = super::iocb::is_overlapped(file);
+    // is_port takes the kernel32 lock: before ASSOCIATED, never under it.
+    let port_ok = is_port(port);
     let mut assoc = ASSOCIATED.lock().unwrap_or_else(|e| e.into_inner());
     let assoc = assoc.get_or_insert_with(Default::default);
-    if !super::iocb::is_overlapped(file) || assoc.contains_key(&file) {
+    if !overlapped || assoc.contains_key(&file) {
         return ERROR_INVALID_PARAMETER;
     }
-    if !is_port(port) {
+    if !port_ok {
         return ERROR_INVALID_HANDLE;
     }
     assoc.insert(file, (port, key));
@@ -162,7 +187,8 @@ fn associate(file: u32, port: u32, key: u32) -> u32 {
 /// CreateIoCompletionPort: with no ExistingCompletionPort a new port, otherwise that one
 /// (then INVALID_HANDLE_VALUE as the file is ERROR_INVALID_PARAMETER); with a file, the file
 /// associated with it under CompletionKey (a new port is closed again if that fails).
-/// NumberOfConcurrentThreads isn't enforced (faked!).
+/// NumberOfConcurrentThreads (0: the number of processors) isn't enforced, whatever its value:
+/// every new port logs it (faked!); with an existing port it is ignored (MS docs).
 #[win32_derive::dllexport]
 pub fn CreateIoCompletionPort(
     ctx: &mut Context,
@@ -177,13 +203,12 @@ pub fn CreateIoCompletionPort(
         set_last_error(ERROR_INVALID_PARAMETER);
         return HANDLE::null();
     }
-    if NumberOfConcurrentThreads > 1 {
+    let port = if existing == 0 {
+        let _ = NumberOfConcurrentThreads;
         crate::faked::faked!(
             "kernel32",
-            "CreateIoCompletionPort: NumberOfConcurrentThreads isn't enforced (any waiting thread takes a packet)"
+            "CreateIoCompletionPort: NumberOfConcurrentThreads isn't enforced, 0 and 1 included (any waiting thread takes a packet)"
         );
-    }
-    let port = if existing == 0 {
         new_port(ctx)
     } else {
         existing
@@ -230,12 +255,9 @@ pub fn GetQueuedCompletionStatus(
         (dwMilliseconds != INFINITE).then(|| host::host().time().wrapping_add(dwMilliseconds));
     let got = crate::gil::wait_until(
         deadline,
-        || {
-            let mut ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
-            match ports.as_mut().and_then(|p| p.get_mut(&port)) {
-                None => Some(Err(ERROR_ABANDONED_WAIT_0)),
-                Some(q) => q.pop_front().map(Ok),
-            }
+        || match with_queue(port, |q| q.pop_front()) {
+            None => Some(Err(ERROR_ABANDONED_WAIT_0)),
+            Some(p) => p.map(Ok),
         },
         || None,
     );
@@ -308,7 +330,10 @@ pub fn CancelIo(_ctx: &mut Context, hFile: HANDLE) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel32::{CloseHandle, CreationDisposition, GetLastError, WriteFile, init_state};
+    use crate::kernel32::{
+        CloseHandle, CreationDisposition, GetLastError, Sleep, WaitForSingleObject, WriteFile,
+        init_state,
+    };
     use crate::test_util::{context, in_own_process};
 
     fn create(name: &str, flags: u32) -> HANDLE {
@@ -323,18 +348,22 @@ mod tests {
 
     /// GetQueuedCompletionStatus into fixed slots: (ok, last error, bytes, key, OVERLAPPED).
     fn get(ctx: &mut Context, port: HANDLE, ms: u32) -> (bool, u32, u32, u32, u32) {
-        const OUT: u32 = 0x5000;
-        ctx.memory.write::<[u32; 3]>(OUT, [0xdead_beef; 3]);
+        get_at(ctx, port, ms, 0x5000)
+    }
+
+    /// `get` with its slots at `out` (a second thread's own).
+    fn get_at(ctx: &mut Context, port: HANDLE, ms: u32, out: u32) -> (bool, u32, u32, u32, u32) {
+        ctx.memory.write::<[u32; 3]>(out, [0xdead_beef; 3]);
         set_last_error(0xdead_beef);
         let ok = GetQueuedCompletionStatus(
             ctx,
             port,
-            Ptr::new(OUT),
-            Ptr::new(OUT + 4),
-            Ptr::new(OUT + 8),
+            Ptr::new(out),
+            Ptr::new(out + 4),
+            Ptr::new(out + 8),
             ms,
         );
-        let [b, k, o] = ctx.memory.read::<[u32; 3]>(OUT);
+        let [b, k, o] = ctx.memory.read::<[u32; 3]>(out);
         (ok, GetLastError(ctx), b, k, o)
     }
 
@@ -445,5 +474,156 @@ mod tests {
             std::env::set_current_dir(std::env::temp_dir()).unwrap();
             let _ = std::fs::remove_dir_all(&root);
         });
+    }
+
+    type Got = Option<(bool, u32, u32, u32, u32)>;
+    /// The waiter thread's GetQueuedCompletionStatus result, once it returns.
+    static WAITER: Mutex<Got> = Mutex::new(None);
+
+    /// A thread in GetQueuedCompletionStatus(INFINITE) on `port`, its result into WAITER;
+    /// after 200 ms it is still waiting.
+    fn start_waiter(ctx: &mut Context, port: HANDLE) -> HANDLE {
+        let (thread, _) = lock().create_thread(ctx, "waiter".into(), false, move |ctx| {
+            let got = get_at(ctx, port, INFINITE, 0x5100);
+            *WAITER.lock().unwrap() = Some(got);
+        });
+        assert!(!thread.is_null());
+        Sleep(ctx, 200);
+        assert_eq!(*WAITER.lock().unwrap(), None, "the waiter is still waiting");
+        thread
+    }
+
+    /// Wine's ntdll/tests/sync.c test_completion_port_scheduling (950-955): a thread blocked in
+    /// GetQueuedCompletionStatus(INFINITE) gets the packet another thread posts: TRUE, with the
+    /// posted key, bytes and OVERLAPPED (MS docs, GetQueuedCompletionStatus), the last error
+    /// untouched (kernelbase/sync.c sets none on success).
+    #[test]
+    fn post_wakes_a_waiter() {
+        in_own_process(concat!(module_path!(), "::post_wakes_a_waiter"), || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
+            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+            assert!(!port.is_null());
+            let thread = start_waiter(&mut ctx, port);
+            assert!(PostQueuedCompletionStatus(&mut ctx, port, 42, 7, 0x6000));
+            assert_eq!(WaitForSingleObject(&mut ctx, thread, 5000), 0);
+            assert_eq!(
+                *WAITER.lock().unwrap(),
+                Some((true, 0xdead_beef, 42, 7, 0x6000))
+            );
+        });
+    }
+
+    /// Wine's ntdll/tests/sync.c test_completion_port_scheduling (987-999): the port closed
+    /// while a thread waits in GetQueuedCompletionStatus: FALSE, ERROR_ABANDONED_WAIT_0; MS docs
+    /// and kernelbase/sync.c (1260): *lpOverlapped NULL.
+    #[test]
+    fn close_abandons_a_waiter() {
+        in_own_process(concat!(module_path!(), "::close_abandons_a_waiter"), || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
+            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+            assert!(!port.is_null());
+            let thread = start_waiter(&mut ctx, port);
+            assert!(CloseHandle(&mut ctx, port));
+            assert_eq!(WaitForSingleObject(&mut ctx, thread, 5000), 0);
+            let (ok, err, _, _, ov) = WAITER.lock().unwrap().expect("the waiter returned");
+            assert!(!ok);
+            assert_eq!(err, ERROR_ABANDONED_WAIT_0);
+            assert_eq!(ov, 0);
+        });
+    }
+
+    /// A port whose last reference was a wait's (CloseHandle during a WaitForSingleObject on
+    /// it: event.rs WaitRefs) is gone when the wait ends, so GetQueuedCompletionStatus,
+    /// PostQueuedCompletionStatus and an association with it give ERROR_INVALID_HANDLE (Wine:
+    /// kernelbase/sync.c on STATUS_INVALID_HANDLE from NtRemoveIoCompletion/NtSetIoCompletion;
+    /// server/fd.c set_completion_info).
+    #[test]
+    fn port_closed_through_a_wait_is_invalid() {
+        in_own_process(
+            concat!(module_path!(), "::port_closed_through_a_wait_is_invalid"),
+            || {
+                let mut ctx = context();
+                init_state(0x40_0000, 0..0);
+                let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
+                let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+                assert!(!port.is_null());
+                let (closer, _) =
+                    lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
+                        assert!(CloseHandle(ctx, port));
+                    });
+                // The wait's reference outlives the CloseHandle; the port goes when it ends.
+                WaitForSingleObject(&mut ctx, port, 300);
+                assert_eq!(WaitForSingleObject(&mut ctx, closer, 5000), 0);
+                assert!(lock().objects.get(port).is_none());
+
+                let (ok, err, _, _, ov) = get(&mut ctx, port, 0);
+                assert!(!ok);
+                assert_eq!(err, ERROR_INVALID_HANDLE);
+                assert_eq!(ov, 0);
+                set_last_error(0xdead_beef);
+                assert!(!PostQueuedCompletionStatus(&mut ctx, port, 1, 2, 3));
+                assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_HANDLE);
+
+                let root =
+                    std::env::temp_dir().join(format!("winapi-iocp3-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                std::env::set_current_dir(&root).unwrap();
+                let h = create("ov.dat", 0x4000_0080); // FILE_FLAG_OVERLAPPED
+                set_last_error(0xdead_beef);
+                assert!(CreateIoCompletionPort(&mut ctx, h, port, 1, 0).is_null());
+                assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_HANDLE);
+                assert!(CloseHandle(&mut ctx, h));
+                std::env::set_current_dir(std::env::temp_dir()).unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+            },
+        );
+    }
+
+    /// The faked! log's count for the site whose text starts with `what`.
+    fn faked_count(what: &str) -> u64 {
+        crate::faked::snapshot()
+            .iter()
+            .filter(|s| s.2.starts_with(what))
+            .map(|s| s.3)
+            .sum()
+    }
+
+    /// NumberOfConcurrentThreads isn't enforced whatever its value, 0 (the number of
+    /// processors, MS docs) and 1 included: each new port logs it. A handle that isn't a kernel32
+    /// object (a socket's) is refused with ERROR_INVALID_HANDLE (Wine: server/fd.c
+    /// set_completion_info, get_handle_obj STATUS_INVALID_HANDLE) and logged.
+    #[test]
+    fn unenforced_and_refused_are_logged() {
+        in_own_process(
+            concat!(module_path!(), "::unenforced_and_refused_are_logged"),
+            || {
+                let mut ctx = context();
+                init_state(0x40_0000, 0..0);
+                const THREADS: &str = "CreateIoCompletionPort: NumberOfConcurrentThreads";
+                const SOCKET: &str = "CreateIoCompletionPort: a handle that isn't";
+                let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
+                assert_eq!(faked_count(THREADS), 0);
+                let p0 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+                assert!(!p0.is_null());
+                assert_eq!(faked_count(THREADS), 1);
+                let p1 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 1);
+                assert!(!p1.is_null());
+                assert_eq!(faked_count(THREADS), 2);
+
+                assert_eq!(faked_count(SOCKET), 0);
+                set_last_error(0xdead_beef);
+                let sock = HANDLE::from_raw(0x100); // wsock32's first socket handle
+                assert!(CreateIoCompletionPort(&mut ctx, sock, p0, 1, 0).is_null());
+                assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_HANDLE);
+                assert_eq!(faked_count(SOCKET), 1);
+                assert!(CloseHandle(&mut ctx, p0));
+                assert!(CloseHandle(&mut ctx, p1));
+            },
+        );
     }
 }
