@@ -157,8 +157,10 @@ export class Presenter {
     this.redraw();
   }
 
-  createSurface(w: number, h: number): number {
-    const id = this.nextId++;
+  /** A surface `w` x `h`, numbered `id` if given (host.ts Surfaces: one count for the presenter's
+   * surfaces and the 2D ones), else the next of the presenter's own. */
+  createSurface(w: number, h: number, id = this.nextId): number {
+    this.nextId = Math.max(this.nextId, id + 1);
     this.surfaces.set(id, { w, h, rgba: this.target(`surface${id}`, w, h) });
     return id;
   }

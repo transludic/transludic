@@ -38,11 +38,15 @@ mod tests_display_change;
 #[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
+mod tests_dxt_create;
+#[cfg(test)]
 mod tests_enum_surfaces;
 #[cfg(test)]
 mod tests_exclusive_mode;
 #[cfg(test)]
 mod tests_flip_detach_ref;
+#[cfg(test)]
+mod tests_flip_texture;
 #[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]

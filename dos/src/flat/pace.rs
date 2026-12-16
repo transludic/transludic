@@ -45,6 +45,11 @@ pub fn on() -> bool {
     *ON.get_or_init(|| host::env_var("THESEUS_DOS_IDLE").is_none_or(|v| v != "0"))
 }
 
+/// A frame's wait is running (idle.rs doesn't wait inside it).
+pub fn waiting() -> bool {
+    WAITING.get()
+}
+
 /// The pace without a refresh count (natively): ns per frame.
 fn interval_ns() -> u64 {
     static NS: OnceLock<u64> = OnceLock::new();
@@ -75,6 +80,15 @@ thread_local! {
     static OWED: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
 }
 
+/// A fresh pace (svc_tests: each test starts with none primed, whichever clock ran before).
+#[cfg(test)]
+pub fn reset() {
+    SEEN.set(None);
+    DUE_NS.set(0);
+    WAITING.set(false);
+    OWED.set(None);
+}
+
 /// The most returns a frame's wait is deferred for while the program stays in the function that
 /// finished the frame.
 const MAX_DEFER: u32 = 64;
@@ -84,6 +98,7 @@ const MAX_DEFER: u32 = 64;
 /// before is waited now.
 pub fn frames_done(ctx: &mut Context, n: u32) {
     stats::add(Stat::Drawn, n);
+    super::idle::progress();
     if !on() {
         return;
     }
@@ -125,7 +140,7 @@ pub fn serve_owed(ctx: &mut Context) {
 /// Wait for the next refresh (at most MAX_WAIT_NS), delivering interrupts as they come due.
 fn wait_refresh(ctx: &mut Context) {
     WAITING.set(true);
-    let start = host::host().time_ns();
+    let start = super::idle::clock_ns();
     match host::refresh_count() {
         Some(count) => {
             if SEEN.get() != Some(count) {
@@ -152,7 +167,7 @@ fn wait_refresh(ctx: &mut Context) {
             }
         }
     }
-    let waited = host::host().time_ns().saturating_sub(start);
+    let waited = super::idle::clock_ns().saturating_sub(start);
     stats::count(Stat::Waits);
     stats::add(
         Stat::WaitUs,
@@ -161,12 +176,13 @@ fn wait_refresh(ctx: &mut Context) {
     WAITING.set(false);
 }
 
-/// Wait until `done` (given the host time in ns) says so, delivering what comes due meanwhile.
-/// Each wait lasts until the next timer tick, at most STEP_NS and not past `until`.
+/// Wait until `done` (given the time in ns: idle.rs clock_ns, the host's) says so, delivering
+/// what comes due meanwhile. Each wait lasts until the next timer tick, at most STEP_NS and not
+/// past `until`.
 fn wait<T>(ctx: &mut Context, until: u64, done: impl Fn(u64) -> Option<T>) -> Option<T> {
     loop {
         super::deliver_pending(ctx);
-        let now = host::host().time_ns();
+        let now = super::idle::clock_ns();
         if let Some(v) = done(now) {
             return Some(v);
         }
@@ -178,6 +194,17 @@ fn wait<T>(ctx: &mut Context, until: u64, done: impl Fn(u64) -> Option<T>) -> Op
         let end = until.min(tick).min(now + STEP_NS);
         let ns = end.saturating_sub(now).max(50_000);
         let seen = SEEN.get().unwrap_or(0);
-        host::wait_refresh(seen, Duration::from_nanos(ns));
+        wait_for(seen, ns);
     }
+}
+
+/// host::wait_refresh for `ns`, or on the svc tests' clock (idle.rs clock_ns, issue 1941) its
+/// moving on by `ns`.
+fn wait_for(seen: u32, ns: u64) {
+    #[cfg(test)]
+    if super::idle::test_clock_on() {
+        super::idle::advance_test_clock(ns);
+        return;
+    }
+    host::wait_refresh(seen, Duration::from_nanos(ns));
 }

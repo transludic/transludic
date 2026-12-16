@@ -26,6 +26,8 @@ pub enum Object {
     Process(crate::kernel32::child::Process),
     /// A mailslot or a client of one (mailslot.rs).
     Mailslot(crate::kernel32::mailslot::MailslotEnd),
+    /// A CreateToolhelp32Snapshot snapshot (toolhelp.rs).
+    Snapshot(crate::kernel32::toolhelp::Snapshot),
 }
 
 impl Object {
@@ -903,6 +905,16 @@ pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     let ok = set_event(hEvent, |e| e.signaled = true);
     crate::gil::signal();
     ok
+}
+
+/// Whether `h` is an auto-reset event that is set (None: not an auto-reset event): for winmm's
+/// WOM_DONE hand-over (issue 1648), which waits only on auto-reset events, since only there do
+/// two sets before the waiter runs merge into one wake-up.
+pub(crate) fn auto_event_is_set(h: HANDLE) -> Option<bool> {
+    match lock().objects.get_mut(h) {
+        Some(Object::Event(e)) if !e.manual_reset => Some(e.signaled),
+        _ => None,
+    }
 }
 
 #[win32_derive::dllexport]

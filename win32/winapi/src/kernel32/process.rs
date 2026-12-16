@@ -316,6 +316,31 @@ pub fn ThunkConnect32(
     )
 }
 
+/// GetHandleInformation: TRUE for an open handle, its HANDLE_FLAG_* in *lpdwFlags when that
+/// isn't NULL; a handle that names nothing is ERROR_INVALID_HANDLE. Handle flags aren't kept
+/// here (no handle is inheritable or protected from closing, as NtQueryObject reports), so the
+/// flags are 0, logged.
+// provenance: wine-informed dlls/kernelbase/process.c GetHandleInformation
+// Wine: dlls/kernelbase/process.c GetHandleInformation (NtQueryObject ObjectHandleFlagInformation)
+#[win32_derive::dllexport]
+pub fn GetHandleInformation(ctx: &mut Context, hObject: HANDLE, lpdwFlags: u32) -> bool {
+    if !crate::ntdll::handle_is_open(ctx, crate::HANDLE::from_raw(hObject)) {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "GetHandleInformation: handle flags aren't kept (HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE always 0)"
+    );
+    if lpdwFlags != 0 && !crate::guest::write_bytes(&mut ctx.memory, lpdwFlags, &0u32.to_le_bytes())
+    {
+        crate::guest::bad_pointer("GetHandleInformation", lpdwFlags);
+        return false;
+    }
+    true
+}
+
 /// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores
 /// live until it is closed as often as it was opened (other objects go at the first close).
 /// Programs duplicate their thread handle to keep one past the call.

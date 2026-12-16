@@ -1,15 +1,16 @@
 //! Logical brushes as Wine keeps them (a LOGBRUSH per brush: CreateBrushIndirect,
 //! CreateHatchBrush, GetObject's description), UnrealizeObject, and GetNearestColor (the colour
-//! a DC's bitmap can hold). Drawing still uses a brush's colour only: hatches and patterns
-//! paint solid (faked where such a brush is made). The Longest Journey's MFC reaches these.
+//! a DC's bitmap can hold). A pattern brush keeps a copy of its pattern (pattern.rs), which
+//! fills (PatBlt, FillRect) tile; hatches paint solid (faked where such a brush is made). The
+//! Longest Journey's MFC reaches these.
 // provenance-default: wine-informed dlls/gdi32/objects.c, dlls/win32u/brush.c, dlls/win32u/gdiobj.c, dlls/win32u/palette.c, dlls/win32u/dibdrv/primitives.c
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runtime::Context;
 
-use crate::gdi32::{self, Brush, COLORREF, HDC, HGDIOBJ, Object};
+use crate::gdi32::{self, Brush, COLORREF, HDC, HGDIOBJ, Object, pattern::Pattern};
 
 /// LOGBRUSH's lbStyle values (wingdi.h).
 const BS_SOLID: u32 = 0;
@@ -34,19 +35,26 @@ pub struct LogBrush {
     pub hatch: u32,
 }
 
-/// The LOGBRUSH of each brush made with a style other than BS_SOLID, by handle; a brush
-/// without one is solid in its colour (CreateSolidBrush's, GetSysColorBrush's).
-static LOGBRUSHES: Mutex<BTreeMap<u32, LogBrush>> = Mutex::new(BTreeMap::new());
+/// The LOGBRUSH of each brush made with a style other than BS_SOLID, by handle, with a pattern
+/// brush's pattern; a brush without one is solid in its colour (CreateSolidBrush's,
+/// GetSysColorBrush's).
+static LOGBRUSHES: Mutex<BTreeMap<u32, (LogBrush, Option<Arc<Pattern>>)>> =
+    Mutex::new(BTreeMap::new());
 
-fn logbrushes() -> MutexGuard<'static, BTreeMap<u32, LogBrush>> {
+fn logbrushes() -> MutexGuard<'static, BTreeMap<u32, (LogBrush, Option<Arc<Pattern>>)>> {
     LOGBRUSHES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Records `h`'s LOGBRUSH (GetStockObject's NULL_BRUSH, CreatePatternBrush's).
 pub(crate) fn note_logbrush(h: HGDIOBJ, lb: LogBrush) {
     if !h.is_null() {
-        logbrushes().insert(h.to_raw(), lb);
+        logbrushes().insert(h.to_raw(), (lb, None));
     }
+}
+
+/// Brush `h`'s pattern, if it is a pattern brush whose pattern could be read.
+pub(crate) fn brush_pattern(h: HGDIOBJ) -> Option<Arc<Pattern>> {
+    logbrushes().get(&h.to_raw()).and_then(|(_, p)| p.clone())
 }
 
 /// Forgets a deleted object's LOGBRUSH (DeleteObject).
@@ -60,11 +68,16 @@ pub(crate) fn logbrush_of(h: HGDIOBJ) -> Option<LogBrush> {
         Some(Object::Brush(Brush(color))) => *color,
         _ => return None,
     };
-    Some(logbrushes().get(&h.to_raw()).copied().unwrap_or(LogBrush {
-        style: BS_SOLID,
-        color: color.0,
-        hatch: 0,
-    }))
+    Some(
+        logbrushes()
+            .get(&h.to_raw())
+            .map(|e| e.0)
+            .unwrap_or(LogBrush {
+                style: BS_SOLID,
+                color: color.0,
+                hatch: 0,
+            }),
+    )
 }
 
 /// Wine: dlls/win32u/brush.c BRUSH_GetObject: the LOGBRUSH, `count` bytes of it at most (all
@@ -89,23 +102,43 @@ fn add_brush(color: COLORREF, lb: LogBrush) -> HGDIOBJ {
     h
 }
 
-/// Wine: dlls/win32u/brush.c store_brush_pattern for BS_PATTERN (copy_bitmap: NULL for a
-/// handle that isn't a bitmap; lbColor 0). The pattern isn't drawn: the brush paints mid-grey.
-pub(crate) fn pattern_brush(hbm: HGDIOBJ) -> HGDIOBJ {
-    if !matches!(gdi32::lock().objects.get(hbm), Some(Object::Bitmap(_))) {
-        return HGDIOBJ::null();
-    }
+/// A new pattern brush described by `lb`, with its pattern. Its colour (what fills other than
+/// PatBlt and FillRect paint with it) is mid-grey.
+fn add_pattern_brush(lb: LogBrush, pattern: Option<Pattern>) -> HGDIOBJ {
     crate::faked::faked!(
         "gdi32",
-        "pattern brush (CreatePatternBrush, BS_PATTERN): its bitmap isn't drawn, it paints mid-grey"
+        "pattern brush: PatBlt and FillRect tile its pattern; other fills (Rectangle, Polygon, ExtFloodFill...) paint it mid-grey"
     );
-    add_brush(
-        COLORREF::from_rgb(0x80, 0x80, 0x80),
+    if pattern.is_none() {
+        crate::faked::faked!(
+            "gdi32",
+            "pattern brush whose bitmap or DIB bits couldn't be read: its fills draw nothing"
+        );
+    }
+    let h = gdi32::lock()
+        .objects
+        .add(Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))));
+    if !h.is_null() {
+        logbrushes().insert(h.to_raw(), (lb, pattern.map(Arc::new)));
+    }
+    h
+}
+
+/// Wine: dlls/win32u/brush.c store_brush_pattern for BS_PATTERN (copy_bitmap: NULL for a
+/// handle that isn't a bitmap; else the bitmap's image copied, so the brush outlives it;
+/// lbColor 0).
+pub(crate) fn pattern_brush(mem: &runtime::Memory, hbm: HGDIOBJ) -> HGDIOBJ {
+    let bmp = match gdi32::lock().objects.get(hbm) {
+        Some(Object::Bitmap(b)) => b.clone(),
+        _ => return HGDIOBJ::null(),
+    };
+    add_pattern_brush(
         LogBrush {
             style: BS_PATTERN,
             color: 0,
             hatch: hbm.to_raw(),
         },
+        Pattern::of_bitmap(mem, &bmp),
     )
 }
 
@@ -113,8 +146,8 @@ pub(crate) fn pattern_brush(hbm: HGDIOBJ) -> HGDIOBJ {
 /// NtGdiCreateDIBBrush and store_brush_pattern: NULL for a NULL DIB or one copy_packed_dib
 /// refuses (dib.c bitmapinfo_from_user_bitmapinfo: a usage past DIB_PAL_INDICES, an invalid
 /// uncompressed format, DIB_PAL_INDICES other than 1-bit BI_RGB); else a BS_DIBPATTERN brush,
-/// lbColor 0, lbHatch the caller's DIB (brush.c test_pattern_brush). The pattern isn't drawn:
-/// the brush paints mid-grey (faked, as CreatePatternBrush's).
+/// lbColor 0, lbHatch the caller's DIB (brush.c test_pattern_brush). The DIB is copied
+/// (copy_packed_dib); DIB_PAL_COLORS indices are resolved through the DC's palette at fill time.
 #[win32_derive::dllexport]
 pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32) -> HGDIOBJ {
     const DIB_PAL_INDICES: u32 = 2;
@@ -129,17 +162,14 @@ pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32)
     {
         return HGDIOBJ::null();
     }
-    crate::faked::faked!(
-        "gdi32",
-        "DIB pattern brush (CreateDIBPatternBrushPt): its pattern isn't drawn, it paints mid-grey"
-    );
-    add_brush(
-        COLORREF::from_rgb(0x80, 0x80, 0x80),
+    let pattern = Pattern::of_packed_dib(&ctx.memory, lpPackedDIB, iUsage);
+    add_pattern_brush(
         LogBrush {
             style: BS_DIBPATTERN,
             color: 0,
             hatch: lpPackedDIB,
         },
+        pattern,
     )
 }
 
@@ -178,7 +208,8 @@ pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGD
 
 /// Wine: dlls/gdi32/objects.c CreateBrushIndirect: by lbStyle, BS_NULL (BS_HOLLOW) the stock
 /// NULL_BRUSH, BS_SOLID CreateSolidBrush, BS_HATCHED CreateHatchBrush, BS_PATTERN and
-/// BS_PATTERN8X8 CreatePatternBrush, BS_DIBPATTERN(PT) the DIB pattern brushes; any other
+/// BS_PATTERN8X8 CreatePatternBrush, BS_DIBPATTERNPT CreateDIBPatternBrushPt (lbColor the
+/// usage), BS_DIBPATTERN the same with lbHatch's global memory locked; any other
 /// style NULL. A LOGBRUSH it can't read: NULL (Windows faults).
 #[win32_derive::dllexport]
 pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
@@ -196,14 +227,15 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
         BS_NULL => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::NULL_BRUSH)),
         BS_SOLID => gdi32::CreateSolidBrush(ctx, color),
         BS_HATCHED => CreateHatchBrush(ctx, hatch, color),
-        BS_PATTERN | BS_PATTERN8X8 => pattern_brush(HGDIOBJ::from_raw(hatch)),
-        BS_DIBPATTERN | BS_DIBPATTERNPT => {
-            crate::faked::faked!(
-                kind: "refused",
-                "gdi32",
-                "CreateBrushIndirect of a DIB pattern brush (BS_DIBPATTERN, BS_DIBPATTERNPT): NULL"
-            );
-            HGDIOBJ::null()
+        BS_PATTERN | BS_PATTERN8X8 => pattern_brush(&ctx.memory, HGDIOBJ::from_raw(hatch)),
+        // Wine: dlls/gdi32/objects.c CreateBrushIndirect: lbColor is the DIB's colour usage.
+        BS_DIBPATTERNPT => CreateDIBPatternBrushPt(ctx, hatch, color.0),
+        // ... and BS_DIBPATTERN's lbHatch a global memory handle, locked around the call.
+        BS_DIBPATTERN => {
+            let dib = crate::kernel32::GlobalLock(ctx, hatch);
+            let brush = CreateDIBPatternBrushPt(ctx, dib, color.0);
+            crate::kernel32::GlobalUnlock(ctx, hatch);
+            brush
         }
         _ => HGDIOBJ::null(),
     }
@@ -267,8 +299,8 @@ fn nearest_entry(table: &[COLORREF], [r, g, b]: [u8; 3]) -> COLORREF {
 /// dlls/win32u/dibdrv/graphics.c dibdrv_GetNearestColor: the colour turned into a pixel of the
 /// DC's bitmap (get_pixel_color) and back (pixel_to_colorref).
 /// - The colour (make_rgb_colorref): PALETTEINDEX (bit 24) is that entry of the DC's palette
-///   (entry 0 past its end); DIBINDEX (0x10ffnnnn) is colour table entry n (black past the
-///   table, or without one); otherwise its low 24 bits.
+///   (entry 0 past its end); DIBINDEX (0x10ffnnnn) is colour table entry n (past 1 << bpp:
+///   pixel 0, entry 0; black past the entries, or above 8 bits); otherwise its low 24 bits.
 /// - The pixel and back: 24 and 32 bits keep the colour; 16 bits and BI_BITFIELDS keep each
 ///   field's top bits, widened again (5-5-5: 0x08 stays, 0x07 is 0); 8 bits and fewer give
 ///   the nearest colour table entry (a device bitmap of 1 bit: black or white).
@@ -293,9 +325,12 @@ pub fn GetNearestColor(_ctx: &mut Context, hdc: HDC, color: COLORREF) -> u32 {
     if color.0 >> 16 == 0x10ff {
         let index = usize::from(color.0 as u16);
         let size = 1usize.checked_shl(bitmap.bit_count.into()).unwrap_or(0);
-        if bitmap.bit_count > 8 || index >= size {
+        if bitmap.bit_count > 8 {
             return 0;
         }
+        // Past the table's size: pixel 0 (make_rgb_colorref's got_pixel, pixel 0), whose colour
+        // is entry 0 (gdi32 tests bitmap.c 600, 721: DIBINDEX(2) of a 1-bit DIB is colour 0).
+        let index = if index >= size { 0 } else { index };
         return table.get(index).map_or(0, |c| {
             let [r, g, b] = c.to_rgb();
             COLORREF::from_rgb(r, g, b).0

@@ -32,6 +32,15 @@ fn is_rgba(bmp: &Bitmap) -> bool {
 
 /// The guest address of top-down row `y`'s first byte.
 fn row_addr(bmp: &Bitmap, y: u32) -> Option<u32> {
+    if bmp.pixels == 0 {
+        // A new memory DC's 1x1 default bitmap and screen bitmaps have no pixels: never read or
+        // write through guest address 0.
+        crate::faked::faked!(
+            "gdi32",
+            "GetBitmapBits/SetBitmapBits of a bitmap without pixels (a new memory DC's 1x1 default): no bits moved"
+        );
+        return None;
+    }
     let stored = if bmp.is_bottom_up {
         bmp.height.checked_sub(y)?.checked_sub(1)?
     } else {
@@ -142,20 +151,26 @@ pub(crate) fn set_bitmap_bits(ctx: &mut Context, hbm: HBITMAP, cb: i32, bits: u3
     count as i32
 }
 
+/// A 1-bit device bitmap without a colour table of its own (Wine's DDBs have none): as Wine's
+/// LoadBitmap makes one (user32 cursoricon.c is_dib_monochrome: a black-then-white table;
+/// another 1-bit resource becomes a colour bitmap): CreateBitmap's default table, a resource's
+/// black and white one, or none.
+pub(crate) fn is_mono_ddb(bmp: &Bitmap) -> bool {
+    bmp.bit_count == 1
+        && !bmp.dib
+        && match &*bmp.palette {
+            [] => true,
+            [black, white] => black.to_rgb() == [0; 3] && white.to_rgb() == [0xff; 3],
+            _ => false,
+        }
+}
+
 /// The bitmap a blit reads from `src`: a 1-bit device bitmap (not a DIB section) takes the
 /// destination DC's text (0 bits) and background (1 bits) colours. Wine: dlls/win32u/bitblt.c
 /// nulldrv_StretchBlt with get_mono_dc_colors (PALETTEINDEX and DIBINDEX colours are taken as
 /// RGB here).
 pub(crate) fn blit_source(src: Arc<Bitmap>, text: u32, bk: u32) -> Arc<Bitmap> {
-    // Monochrome as Wine's LoadBitmap makes one (user32 cursoricon.c is_dib_monochrome: a
-    // black-then-white table; another 1-bit resource becomes a colour bitmap): CreateBitmap's
-    // default table, a resource's black and white one, or none.
-    let mono = match &*src.palette {
-        [] => true,
-        [black, white] => black.to_rgb() == [0; 3] && white.to_rgb() == [0xff; 3],
-        _ => false,
-    };
-    if src.bit_count != 1 || src.dib || !mono {
+    if !is_mono_ddb(&src) {
         return src;
     }
     let rgb = |c: u32| {

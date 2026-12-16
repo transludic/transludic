@@ -2500,7 +2500,17 @@ struct Canvas<'a, 'm> {
 
 impl<'a, 'm> Canvas<'a, 'm> {
     fn new(bmp: &'a Bitmap, mem: &'a mut Memory<'m>) -> Self {
-        let clip = (0, 0, bmp.width as i32, bmp.height as i32);
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) and a new memory DC's 1x1
+        // default have no pixels: an empty clip, so nothing writes through guest address 0.
+        let clip = if bmp.pixels == 0 {
+            crate::faked::faked!(
+                "gdi32",
+                "text or fill drawn into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            );
+            (0, 0, 0, 0)
+        } else {
+            (0, 0, bmp.width as i32, bmp.height as i32)
+        };
         let region = super::draw_clip::DrawClip::none();
         Canvas {
             bmp,
@@ -3164,16 +3174,35 @@ const OBJ_PAL: u32 = 5;
 const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
 const OBJ_MEMDC: u32 = 10;
+const OBJ_EXTPEN: u32 = 11;
 
 // Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
 #[win32_derive::dllexport]
 pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+    // A WMF DC isn't a DC to win32u: NtGdiGetDCObject finds none behind its handle, so every
+    // type is NULL (Wine: dlls/gdi32/objects.c GetCurrentObject; metafile.c 4531-4532).
+    if matches!(
+        super::metafile::meta_kind(hdc),
+        Some(super::metafile::MetaKind::Wmf)
+    ) {
+        return HGDIOBJ::null();
+    }
     // A new DC's brush (before the lock: GetStockObject takes it).
-    let white = if type_ == OBJ_BRUSH {
-        gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH))
-    } else {
-        HGDIOBJ::null()
+    let default_obj = match type_ {
+        OBJ_BRUSH => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH)),
+        // A new DC's pen: the stock BLACK_PEN.
+        OBJ_PEN | OBJ_EXTPEN => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::BLACK_PEN)),
+        _ => HGDIOBJ::null(),
     };
+    // The selected palette, the stock DEFAULT_PALETTE for a DC that selected none (Wine:
+    // dlls/win32u/dc.c set_initial_dc_state; dlls/gdi32/objects.c GetCurrentObject OBJ_PAL).
+    // (Before the lock: default_palette takes it.)
+    if type_ == OBJ_PAL {
+        if gdi32::lock().dcs.get(hdc).is_none() {
+            return HGDIOBJ::null();
+        }
+        return gdi32::dc_selected_palette(hdc).unwrap_or_else(gdi32::default_palette);
+    }
     let state = &mut *gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return HGDIOBJ::null();
@@ -3188,13 +3217,13 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
             }
         }
         OBJ_BITMAP => dc.bitmap.0,
-        OBJ_PEN => dc.pen.0,
-        OBJ_BRUSH if dc.brush.is_null() => white,
+        // Wine: dlls/win32u/gdiobj.c NtGdiGetDCObject: OBJ_EXTPEN is the pen too.
+        OBJ_PEN | OBJ_EXTPEN if dc.pen.0.is_null() => default_obj,
+        OBJ_PEN | OBJ_EXTPEN => dc.pen.0,
+        OBJ_BRUSH if dc.brush.is_null() => default_obj,
         OBJ_BRUSH => dc.brush,
-        _ => {
-            crate::faked::faked!("gdi32", "GetCurrentObject of a palette: NULL");
-            HGDIOBJ::null()
-        }
+        // (OBJ_PAL: above.) Wine: NtGdiGetDCObject's unknown types are NULL.
+        _ => HGDIOBJ::null(),
     }
 }
 
