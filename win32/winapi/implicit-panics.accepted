@@ -3109,9 +3109,6 @@ user32/input.rs::Input::move_to::arith::x-self.mouse.x 1
 user32/input.rs::Input::move_to::arith::y-self.mouse.y 1
 user32/input.rs::Input::msg_key_state::index::self.msg_keys[vkeyasusize] 1
 user32/input.rs::Input::on_key::index::self.dik[dikasusize] 1
-user32/input.rs::Input::retrieved::index::keys[vkeyasusize] 1
-user32/input.rs::Input::retrieved::index::self.msg_keys[otherasusize] 1
-user32/input.rs::Input::retrieved::index::self.msg_keys[vkeyasusize] 1
 user32/input.rs::Input::set_buttons::arith::MOUSE_BUTTON_0+indexasu32 1
 user32/input.rs::Input::set_buttons::index::MOUSE_BUTTON_KEYS[index] 1
 user32/input.rs::Input::set_buttons::index::self.mouse.buttons[index] 2
