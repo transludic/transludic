@@ -298,6 +298,54 @@ pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
     LAST_MESSAGE.with(|m| m.get().1)
 }
 
+/// GetRawInputBuffer: the lParam (raw input handle) of the first WM_INPUT queued for the
+/// calling thread (only the main thread has input here).
+pub(super) fn first_raw_input(thread_id: u32) -> Option<u32> {
+    if thread_id != MAIN_THREAD_ID {
+        return None;
+    }
+    let queue = state().message_queue.borrow();
+    queue
+        .messages
+        .iter()
+        .find(|q| q.msg.message == super::rawinput::WM_INPUT)
+        .map(|q| q.msg.lParam)
+}
+
+/// GetRawInputBuffer: removes the calling thread's queued WM_INPUT messages, oldest first, while
+/// `take` (given each one's lParam, the raw input handle) accepts them; the first refused one
+/// stays. Returns how many went, and the last one's time; when none is left, QS_RAWINPUT is no
+/// longer a change (Wine: server/queue.c get_rawinput_buffer, clear_queue_bits).
+pub(super) fn take_raw_inputs(thread_id: u32, mut take: impl FnMut(u32) -> bool) -> (u32, u32) {
+    if thread_id != MAIN_THREAD_ID {
+        return (0, 0);
+    }
+    let mut queue = state().message_queue.borrow_mut();
+    let (mut count, mut time, mut refused) = (0u32, 0, false);
+    queue.messages.retain(|q| {
+        if refused || q.msg.message != super::rawinput::WM_INPUT {
+            return true;
+        }
+        if !take(q.msg.lParam) {
+            refused = true;
+            return true;
+        }
+        count = count.wrapping_add(1);
+        time = q.msg.time;
+        false
+    });
+    if !refused {
+        queue.changed &= !QS_RAWINPUT;
+    }
+    (count, time)
+}
+
+/// GetRawInputBuffer took raw input: it is the thread's last message's time (Wine:
+/// NtUserGetRawInputBuffer sets thread_info->message_time; GetMessagePos is unchanged).
+pub(super) fn set_message_time(time: u32) {
+    LAST_MESSAGE.with(|m| m.set((m.get().0, time)));
+}
+
 /// The next queued window message as (message, wParam, lParam), after reading pending host
 /// input (and running due timers, as PeekMessage does). For layers that consume input
 /// themselves (sdl2): paint messages are left out.
