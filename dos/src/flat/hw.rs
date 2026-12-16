@@ -283,7 +283,7 @@ fn mode3_count(n: u32, t: u64) -> u16 {
 }
 
 fn pit_now() -> u64 {
-    ns_to_pit(host::host().time_ns())
+    ns_to_pit(super::idle::pit_clock_ns())
 }
 
 /// Nanoseconds to PIT ticks, without overflow: `ns * PIT_HZ` itself overflows a u64 after
