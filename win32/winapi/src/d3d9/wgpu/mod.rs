@@ -1836,6 +1836,14 @@ impl Gpu {
                         if ver < 0x0200 {
                             key.tex_types[i] = ty;
                         }
+                        // Only where the dcl and the bound texture disagree (2D vs volume),
+                        // so matching draws share one program.
+                        let (vol, two_d) = st.objects[&obj].sampler_dcls;
+                        match ty {
+                            0 if vol & (1 << i) != 0 => key.bound_2d |= 1 << i,
+                            2 if two_d & (1 << i) != 0 => key.bound_3d |= 1 << i,
+                            _ => {}
+                        }
                         key.fixups[i] = self.stage_fixup(st, i);
                         if self.arrayed_stage(ctx, st, i) {
                             key.fixups[i] |= wgsl::ARRAYED;
@@ -3092,7 +3100,14 @@ impl Backend for WebGpu {
         let (Some(o), Some(dst)) = (st.objects.get(&surface), st.objects.get(&into)) else {
             return;
         };
-        if dst.data == 0 || super::format_block(dst.format).1 != 4 {
+        if dst.data == 0 {
+            return;
+        }
+        if super::format_block(dst.format).1 != 4 {
+            crate::faked::faked!(
+                "d3d9",
+                "GetRenderTargetData/LockRect of a render target (WebGPU backend): a format other than 32 bits a pixel leaves the destination unwritten"
+            );
             return;
         }
         let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);

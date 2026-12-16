@@ -143,3 +143,86 @@ fn lock_dirty_rect() {
     assert_eq!(union_rect(None, Some([8, 4, 24, 6])), None);
     assert_eq!(union_rect(nothing, None), None);
 }
+
+/// UpdateTexture (Wine's visual.c test_updatetexture case 10, device.c test_update_texture_pool):
+/// a source larger than the destination starts at the level of the destination's size (an 8x4
+/// source's level 1 into a 4x2 destination's level 0); only a system-memory source into a
+/// default-pool destination is accepted.
+#[test]
+fn update_texture_skips_larger_source_levels() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::update_texture_skips_larger_source_levels"
+        ),
+        || {
+            let mut ctx = context();
+            let mut next = 0x9100_0000u32;
+            let mut data = 0x8000u32;
+            let mut make = |w: u32, h: u32, levels: u32, pool: u32| {
+                next += 0x100;
+                let tex = next;
+                let mut children = Vec::new();
+                for l in 0..levels {
+                    let mut o = surface(
+                        (w >> l).max(1),
+                        (h >> l).max(1),
+                        D3DFMT_A8R8G8B8,
+                        0,
+                        pool,
+                        tex,
+                    );
+                    o.data = data;
+                    data += 0x1000;
+                    let id = tex + 1 + l;
+                    children.push((id, o.data));
+                    lock().objects.insert(id, o);
+                }
+                let parent = Object {
+                    kind: Some(Kind::Texture),
+                    width: w,
+                    height: h,
+                    depth: 1,
+                    format: D3DFMT_A8R8G8B8,
+                    pool,
+                    children: children.iter().map(|c| c.0).collect(),
+                    ..Default::default()
+                };
+                lock().objects.insert(tex, parent);
+                (tex, children)
+            };
+            let (src, sl) = make(8, 4, 4, 2);
+            let (dst, dl) = make(4, 2, 2, 0);
+            let (managed, _) = make(8, 4, 4, 1);
+            for (l, (_, at)) in sl.iter().enumerate() {
+                for i in 0..32u32 {
+                    ctx.memory.write::<u32>(at + 4 * i, 0x1000 * l as u32 + i);
+                }
+            }
+            assert_eq!(IDirect3DDevice9::UpdateTexture(&mut ctx, 0, src, dst), S_OK);
+            // Destination level 0 (4x2) is source level 1, level 1 (2x1) source level 2.
+            for i in 0..8u32 {
+                assert_eq!(ctx.memory.read::<u32>(dl[0].1 + 4 * i), 0x1000 + i);
+            }
+            for i in 0..2u32 {
+                assert_eq!(ctx.memory.read::<u32>(dl[1].1 + 4 * i), 0x2000 + i);
+            }
+            assert_eq!(
+                IDirect3DDevice9::UpdateTexture(&mut ctx, 0, managed, dst),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(
+                IDirect3DDevice9::UpdateTexture(&mut ctx, 0, src, managed),
+                D3DERR_INVALIDCALL
+            );
+        },
+    );
+}
+
+/// Wine's d3d9_texture_init (device.c test_lockrect_invalid): no texture takes D3DUSAGE_WRITEONLY.
+#[test]
+fn texture_usage_writeonly_refused() {
+    assert!(!autogen_check(false, 1, 8, 0));
+    assert!(!autogen_check(true, 1, 8, 1));
+    assert!(autogen_check(false, 1, 0, 0));
+}
