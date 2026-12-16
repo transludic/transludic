@@ -62,8 +62,9 @@ fn a_batch_is_one_report() {
         c.cpu.regs.set_bx(0);
         int33(&mut c);
         assert_eq!((c.cpu.regs.get_bx(), c.cpu.regs.get_cx()), (1, x + 2));
-        // The motion after the button, at the same host time: the batch's own speed (7
-        // mickeys in 20 ms, under the threshold), not instantaneous and doubled (x + 12).
+        // The motion after the button, at the same host time, takes the decision of the part
+        // before it (2 mickeys in 20 ms, under the threshold: not doubled), rather than
+        // looking instantaneous and doubled (x + 12).
         assert_eq!(pos(&mut c), (x + 7, y));
     });
 }

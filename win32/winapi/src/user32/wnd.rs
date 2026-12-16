@@ -3319,9 +3319,13 @@ pub fn GetTopWindow(ctx: &mut Context, hWnd: u32) -> u32 {
 }
 
 /// Wine: dlls/user32/dialog.c GetDlgItem: the first child (in z-order) whose id is the one
-/// asked for; 0 if none.
+/// asked for; 0 if none, and 0 for a NULL dialog (GetWindow(NULL, GW_CHILD) fails: no
+/// top-level window is taken for a control; dialog.c test_GetDlgItemText).
 #[win32_derive::dllexport]
 pub fn GetDlgItem(_ctx: &mut Context, hDlg: HWND, nIDDlgItem: i32) -> HWND {
+    if hDlg.is_null() {
+        return HWND::null();
+    }
     let id = nIDDlgItem as u32;
     let found = children(hDlg.to_raw())
         .into_iter()
