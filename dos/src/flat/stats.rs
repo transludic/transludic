@@ -30,6 +30,9 @@ pub enum Stat {
     Presented,
     /// Presents skipped because the page showed nothing new since the last.
     Unchanged,
+    /// Frames the host didn't take (the web page busy: Surface::post_indexed, issue 1916), each
+    /// owed to the next periodic present.
+    Refused,
     /// Idle waits (idle.rs) and their total time in microseconds.
     Waits,
     WaitUs,
@@ -62,6 +65,7 @@ const NAMES: [&str; Stat::Count as usize] = [
     "drawn",
     "presented",
     "unchanged",
+    "refused",
     "waits",
     "wait_us",
     "rmcall",

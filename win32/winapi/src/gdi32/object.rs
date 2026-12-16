@@ -434,6 +434,9 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // A new DC's brush, handed back by its first brush selection (before the lock: GetStockObject
     // takes it).
     let white = GetStockObject(ctx, Ok(GetStockObjectArg::WHITE_BRUSH));
+    // Likewise its pen, the stock BLACK_PEN (Wine: dlls/win32u/dc.c set_initial_dc_state;
+    // gdi32 tests gdiobj.c 60-63: the first pen selection answers it).
+    let black = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
     super::metafile::note_unrecorded(hdc, true);
     let state = &mut *gdi32::lock();
     if state.dcs.get(hdc).is_none() {
@@ -459,7 +462,7 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Pen(pen) => {
             let prev = dc.pen.0;
             dc.pen = (h, pen.clone());
-            prev
+            if prev.is_null() { black } else { prev }
         }
         // Wine: dlls/win32u/brush.c NtGdiSelectBrush: the previous brush (PatBlt fills with it).
         Object::Brush(_) => {
@@ -488,10 +491,11 @@ pub(crate) fn default_palette() -> HGDIOBJ {
             0xc0dcc0, 0xf0caa6, 0xf0fbff, 0xa4a0a0, 0x808080, 0x0000ff, 0x00ff00, 0x00ffff,
             0xff0000, 0xff00ff, 0xffff00, 0xffffff,
         ];
-        gdi32::lock()
-            .objects
-            .add(Object::Palette(STATIC.to_vec()))
-            .to_raw()
+        let h = gdi32::lock().objects.add(Object::Palette(STATIC.to_vec()));
+        // A stock object from the start, whoever makes it first (GetStockObject, or a DC's
+        // palette asked for): DeleteObject keeps it (issue 1861).
+        make_stock(h);
+        h.to_raw()
     });
     HGDIOBJ::from_raw(raw)
 }

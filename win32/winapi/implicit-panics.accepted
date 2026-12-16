@@ -418,16 +418,7 @@ d3d9/backend.rs::normal_matrix::index::m[r*4+c] 1
 d3d9/backend.rs::normal_matrix::index::out[k] 1
 d3d9/backend.rs::present::arith::b.r.height*b.r.scale() 1
 d3d9/backend.rs::present::arith::b.r.width*b.r.scale() 1
-d3d9/backend.rs::read_back::arith::((y*o.width+x)*4) 2
 d3d9/backend.rs::read_back::arith::(o.width*o.height*4) 1
-d3d9/backend.rs::read_back::arith::dst.data+y*pitch+x*2 1
-d3d9/backend.rs::read_back::arith::dst.data+y*pitch+x*4 1
-d3d9/backend.rs::read_back::guest-mem::ctx.memory[at..][..4] 1
-d3d9/backend.rs::read_back::index::s[0] 4
-d3d9/backend.rs::read_back::index::s[1] 4
-d3d9/backend.rs::read_back::index::s[2] 4
-d3d9/backend.rs::read_back::index::s[3] 3
-d3d9/backend.rs::read_back::slice::px[((y*o.width+x)*4)asusize..][..4] 2
 d3d9/backend.rs::read_rgba::arith::(o.width*o.height*4) 1
 d3d9/backend.rs::set_palette::unwrap::BACKEND.lock().unwrap() 1
 d3d9/backend.rs::show::unwrap::BACKEND.lock().unwrap() 1
@@ -918,12 +909,6 @@ d3d9/wgpu/mod.rs::WebGpu::forget::arith::g.core.array_bytes.1-=level_bytes(t.wid
 d3d9/wgpu/mod.rs::WebGpu::forget::index::c.chunks[i] 1
 d3d9/wgpu/mod.rs::WebGpu::init::unwrap::GPU.lock().unwrap() 1
 d3d9/wgpu/mod.rs::WebGpu::present::index::g.textures[&owner] 1
-d3d9/wgpu/mod.rs::WebGpu::read_back::arith::((y*o.width+x)*4) 1
-d3d9/wgpu/mod.rs::WebGpu::read_back::arith::dst.data+y*pitch+x*4 1
-d3d9/wgpu/mod.rs::WebGpu::read_back::guest-mem::ctx.memory[at..][..4] 1
-d3d9/wgpu/mod.rs::WebGpu::read_back::slice::px[((y*o.width+x)*4)asusize..][..4] 1
-d3d9/wgpu/mod.rs::WebGpu::read_rgba::arith::(o.width*o.height*4) 1
-d3d9/wgpu/mod.rs::WebGpu::read_rgba::arith::iftarget>=0x8515{target-0x8515}else{0}+t.base 1
 d3d9/wgpu/mod.rs::WebGpu::stretch_rect::arith::(s[2]-s[0]) 1
 d3d9/wgpu/mod.rs::WebGpu::stretch_rect::arith::(s[3]-s[1]) 1
 d3d9/wgpu/mod.rs::WebGpu::stretch_rect::arith::d[2]-d[0] 1
@@ -1415,8 +1400,6 @@ dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
 faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
-gdi32/misc.rs::GetSystemPaletteEntries::arith::addr+=1 1
-gdi32/misc.rs::GetSystemPaletteEntries::arith::iStart+cEntries 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
@@ -3111,9 +3094,6 @@ user32/input.rs::Input::move_to::arith::x-self.mouse.x 1
 user32/input.rs::Input::move_to::arith::y-self.mouse.y 1
 user32/input.rs::Input::msg_key_state::index::self.msg_keys[vkeyasusize] 1
 user32/input.rs::Input::on_key::index::self.dik[dikasusize] 1
-user32/input.rs::Input::retrieved::index::keys[vkeyasusize] 1
-user32/input.rs::Input::retrieved::index::self.msg_keys[otherasusize] 1
-user32/input.rs::Input::retrieved::index::self.msg_keys[vkeyasusize] 1
 user32/input.rs::Input::set_buttons::arith::MOUSE_BUTTON_0+indexasu32 1
 user32/input.rs::Input::set_buttons::index::MOUSE_BUTTON_KEYS[index] 1
 user32/input.rs::Input::set_buttons::index::self.mouse.buttons[index] 2

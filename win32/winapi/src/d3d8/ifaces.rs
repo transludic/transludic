@@ -2034,7 +2034,7 @@ pub mod IDirect3DSurface8 {
     #[win32_derive::dllexport]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DSurface8::GetContainer");
-        d3d9::IDirect3DSurface9::GetContainer(ctx, this, riid, ppContainer)
+        super::get_container(ctx, this, riid, ppContainer)
     }
 
     /// HRESULT (D3DSURFACE_DESC * pDesc)
@@ -2168,7 +2168,7 @@ pub mod IDirect3DVolume8 {
     #[win32_derive::dllexport]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DVolume8::GetContainer");
-        d3d9::IDirect3DVolume9::GetContainer(ctx, this, riid, ppContainer)
+        super::get_container(ctx, this, riid, ppContainer)
     }
 
     /// HRESULT (D3DVOLUME_DESC * pDesc)
