@@ -128,9 +128,9 @@ fn bound_texture_goes_with_device() {
     );
 }
 
-/// A new device made while the old one lives replaces its state: a vertex buffer the program
-/// released while bound goes, a texture the program still holds (bound too) stays until the
-/// program's last Release.
+/// A new device made while the old one lives, then the old one released: a vertex buffer the
+/// program released while bound to the old one is gone, a texture the program still holds
+/// (bound too) stays until the program's last Release.
 #[test]
 fn bound_buffer_goes_when_next_device_made() {
     in_own_process(
@@ -161,7 +161,11 @@ fn bound_buffer_goes_when_next_device_made() {
             // 256x256 X8R8G8B8: 256 KB.
             let held_size = 256 * 256 * 4;
 
+            // Wine keeps them while device A lives; once A is gone too, they are as below. Here
+            // the state is one for both devices, so B's CreateDevice lets go of A's bindings and
+            // A's Release (no longer the current device) has none.
             let b = device(&mut ctx, d3d, window);
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, a), 0);
             assert!(
                 !lock().objects.contains_key(&vb),
                 "released while bound: gone"
@@ -177,7 +181,6 @@ fn bound_buffer_goes_when_next_device_made() {
                 IDirect3DDevice9::GetAvailableTextureMem(&mut ctx, b),
                 VIDMEM_BYTES
             );
-            assert_eq!(IDirect3DDevice9::Release(&mut ctx, a), 0);
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, b), 0);
         },
     );
