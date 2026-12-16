@@ -33,8 +33,16 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 // --- pointers, lists, CPU -------------------------------------------------------------------
 
 /// No pointer obfuscation: Encode/DecodePointer are the identity (they only have to round-trip).
+// Wine: dlls/ntdll/rtl.c RtlEncodePointer
 #[win32_derive::dllexport]
 pub fn EncodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
+    // Wine: dlls/ntdll/rtl.c RtlEncodePointer rotates the pointer XORed with the process
+    // cookie; only the round trip is observable to a well-behaved program.
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "EncodePointer/DecodePointer: the identity, not Windows' process-cookie encoding"
+    );
     Ptr
 }
 #[win32_derive::dllexport]

@@ -908,6 +908,47 @@ pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName:
     move_file(&from, &to, false)
 }
 
+/// MoveFileExA: MoveFileExW's work on the ANSI names (Wine: dlls/kernel32/file.c MoveFileExA ->
+/// kernelbase MoveFileWithProgressA/W). MOVEFILE_REPLACE_EXISTING replaces; COPY_ALLOWED and
+/// WRITE_THROUGH need nothing more here (one host file system, moves complete at once);
+/// DELAY_UNTIL_REBOOT records the move for a reboot that never comes, so nothing moves.
+// Wine: dlls/kernel32/file.c MoveFileExA
+#[win32_derive::dllexport]
+pub fn MoveFileExA(
+    ctx: &mut Context,
+    lpExistingFileName: Ptr<u8>,
+    lpNewFileName: Ptr<u8>,
+    dwFlags: u32,
+) -> bool {
+    let from = ctx.memory.read_str(lpExistingFileName.addr);
+    let to = (lpNewFileName.addr != 0).then(|| ctx.memory.read_str(lpNewFileName.addr));
+    move_file_ex(&from, to.as_deref(), dwFlags)
+}
+
+/// MoveFileEx's flags (Wine: dlls/kernelbase/file.c MoveFileWithProgressW).
+fn move_file_ex(from: &str, to: Option<&str>, flags: u32) -> bool {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
+    if flags & MOVEFILE_DELAY_UNTIL_REBOOT != 0 {
+        // Wine: add_boot_rename_entry (PendingFileRenameOperations), done at the next boot.
+        crate::faked::faked!(
+            "kernel32",
+            "MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT): succeeds without moving or recording (no reboot happens)"
+        );
+        return true;
+    }
+    match to {
+        Some(to) => move_file(from, to, flags & MOVEFILE_REPLACE_EXISTING != 0),
+        // A NULL target deletes (Wine: MoveFileWithProgressW, only with DELAY_UNTIL_REBOOT;
+        // otherwise NtSetInformationFile fails on the NULL name: ERROR_INVALID_PARAMETER).
+        None => {
+            super::set_last_error(87); // ERROR_INVALID_PARAMETER
+            false
+        }
+    }
+}
+
+// Wine: dlls/kernelbase/file.c MoveFileExW -> MoveFileWithProgressW
 #[win32_derive::dllexport]
 pub fn MoveFileExW(
     ctx: &mut Context,
@@ -915,8 +956,9 @@ pub fn MoveFileExW(
     lpNewFileName: Ptr<u16>,
     dwFlags: u32,
 ) -> bool {
-    let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    move_file(&from, &to, dwFlags & 1 != 0) // MOVEFILE_REPLACE_EXISTING
+    let from = wstr(ctx, lpExistingFileName);
+    let to = (lpNewFileName.addr != 0).then(|| wstr(ctx, lpNewFileName));
+    move_file_ex(&from, to.as_deref(), dwFlags)
 }
 
 /// ReplaceFile: `replacement` takes `replaced`'s name, `replaced` going to `backup` first when
@@ -1234,6 +1276,36 @@ pub fn GetWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) ->
 #[win32_derive::dllexport]
 pub fn GetWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
     put_wstr(ctx, lpBuffer, uSize, WINDOWS_DIR)
+}
+
+/// GetSystemWindowsDirectoryA/W: the Windows directory (Wine: dlls/kernelbase/file.c
+/// GetSystemWindowsDirectoryW returns GetWindowsDirectoryW's; kernel32 file.c checks it the same
+/// way).
+// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryW
+#[win32_derive::dllexport]
+pub fn GetSystemWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {
+    GetWindowsDirectoryA(ctx, lpBuffer, uSize)
+}
+
+#[win32_derive::dllexport]
+pub fn GetSystemWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
+    GetWindowsDirectoryW(ctx, lpBuffer, uSize)
+}
+
+/// GetSystemWow64DirectoryA/W: this is a 32-bit Windows, not WoW64 (IsWow64Process says FALSE),
+/// so there's none: 0 with ERROR_CALL_NOT_IMPLEMENTED (Wine: dlls/kernelbase/file.c
+/// GetSystemWow64DirectoryA/W, !is_win64 && !is_wow64).
+// Wine: dlls/kernelbase/file.c GetSystemWow64DirectoryA
+#[win32_derive::dllexport]
+pub fn GetSystemWow64DirectoryA(_ctx: &mut Context, _lpBuffer: Ptr<u8>, _uSize: u32) -> u32 {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
+}
+
+#[win32_derive::dllexport]
+pub fn GetSystemWow64DirectoryW(_ctx: &mut Context, _lpBuffer: Ptr<u16>, _uSize: u32) -> u32 {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
 }
 
 #[win32_derive::dllexport]
