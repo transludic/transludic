@@ -98,6 +98,7 @@ mod emf_play;
 pub use emf_play::*;
 mod palette;
 pub use palette::*;
+mod polygon_rgn_wine;
 mod stretch_wine;
 pub use stretch_wine::*;
 mod regions;
@@ -109,6 +110,8 @@ mod clip_region;
 mod tests_bounds;
 #[cfg(test)]
 mod tests_decode_rle;
+#[cfg(test)]
+mod tests_region_create;
 #[cfg(test)]
 mod tests_set_dibits;
 #[cfg(test)]
