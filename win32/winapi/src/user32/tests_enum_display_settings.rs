@@ -109,3 +109,19 @@ fn current_settings_match_monitor() {
     assert_eq!(ctx.memory.read::<u32>(DM + 108) as i32, rc[2] - rc[0]);
     assert_eq!(ctx.memory.read::<u32>(DM + 112) as i32, rc[3] - rc[1]);
 }
+
+/// An empty device name ("" / L"") is the primary, as NULL. No Wine test covers it; expected from
+/// Wine's implementation: dlls/win32u/sysparams.c find_source (`name && name->Length`, else
+/// find_primary_source), reached from NtUserEnumDisplaySettings via EnumDisplaySettingsExA/W.
+#[test]
+fn empty_device_name_is_the_primary() {
+    let mut ctx = crate::test_util::context();
+    let ctx = &mut ctx;
+    ctx.memory.write::<[u8; 32]>(NAME, [0; 32]);
+    fill(ctx, 0);
+    assert!(EnumDisplaySettingsA(ctx, NAME, CURRENT, DM), "\"\"");
+    assert_ne!(header(ctx, 32).1, 0, "A: dmFields filled");
+    fill(ctx, 0);
+    assert!(EnumDisplaySettingsW(ctx, NAME, CURRENT, DM), "L\"\"");
+    assert_ne!(header(ctx, 64).1, 0, "W: dmFields filled");
+}

@@ -208,8 +208,9 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
 
 /// The adapter EnumDisplaySettings(Ex) names: NULL (the primary) or \\.\DISPLAY1, the only
 /// one (EnumDisplayDevices); a monitor's name (\\.\DISPLAY1\Monitor0) or anything else is no
-/// adapter. Wine: dlls/win32u/sysparams.c NtUserEnumDisplaySettings (find_source: FALSE with
-/// the last error unchanged).
+/// adapter. An empty name is the primary too. Wine: dlls/win32u/sysparams.c
+/// NtUserEnumDisplaySettings (find_source: the primary for NULL or an empty name, else FALSE
+/// with the last error unchanged).
 fn settings_device_ok(ctx: &Context, device: u32, wide: bool) -> bool {
     if device == 0 {
         return true;
@@ -219,7 +220,8 @@ fn settings_device_ok(ctx: &Context, device: u32, wide: bool) -> bool {
     } else {
         super::guestmem::str_a(&ctx.memory, device)
     };
-    name.is_some_and(|n| n.eq_ignore_ascii_case("\\\\.\\DISPLAY1"))
+    // An empty name is the primary, as NULL (find_source: name->Length == 0).
+    name.is_some_and(|n| n.is_empty() || n.eq_ignore_ascii_case("\\\\.\\DISPLAY1"))
 }
 
 const DM_POSITION: u32 = 0x20;
@@ -392,7 +394,8 @@ fn monitor_from_rect(r: (i32, i32, i32, i32), flags: u32) -> u32 {
 }
 
 /// A window's rect on the screen: the desktop's, a top-level window's, or a child's moved by
-/// its parent's client origin (as GetWindowRect). None for no such window.
+/// its parent's client origin (as GetWindowRect); the legacy host window's is the screen. None
+/// for no such window.
 fn window_screen_rect(hwnd: u32) -> Option<(i32, i32, i32, i32)> {
     const WS_CHILD: u32 = 0x4000_0000;
     if hwnd == 0 {
@@ -402,8 +405,22 @@ fn window_screen_rect(hwnd: u32) -> Option<(i32, i32, i32, i32)> {
         let r = super::desktop_rect();
         return Some((r.left, r.top, r.right, r.bottom));
     }
-    let (r, style, parent) =
-        super::wnd::with_window(super::HWND::from_raw(hwnd), |w| (w.rect, w.style, w.parent))?;
+    let Some((r, style, parent)) =
+        super::wnd::with_window(super::HWND::from_raw(hwnd), |w| (w.rect, w.style, w.parent))
+    else {
+        // The legacy host window (no table window, IsWindow TRUE) covers the screen, so it is
+        // on the monitor (Wine: monitor_from_window gives any valid window's monitor).
+        if super::wnd::is_window(hwnd) {
+            let (w, h) = monitor_rect();
+            return Some((
+                0,
+                0,
+                w.min(i32::MAX as u32) as i32,
+                h.min(i32::MAX as u32) as i32,
+            ));
+        }
+        return None;
+    };
     let (dx, dy) = (style & WS_CHILD != 0)
         .then(|| super::wnd::client_offset(parent))
         .flatten()

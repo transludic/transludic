@@ -58,3 +58,23 @@ fn body() {
     // The desktop window is on the primary.
     assert_eq!(MonitorFromWindow(ctx, DESKTOP_HWND, TONULL), primary);
 }
+
+/// The legacy host window (handle 1, no table window; IsWindow TRUE) is on the monitor under
+/// every flag. No Wine test covers a host window; expected from Wine's implementation:
+/// dlls/win32u/sysparams.c monitor_from_window gives the monitor of any valid window's rect.
+#[test]
+fn legacy_host_window_is_on_the_monitor() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::legacy_host_window_is_on_the_monitor"),
+        || {
+            let mut ctx = crate::test_util::context();
+            let ctx = &mut ctx;
+            let primary = MonitorFromPoint(ctx, 0, 0, TOPRIMARY);
+            let w = create_host_window("t", 100, 100).to_raw();
+            assert!(IsWindow(ctx, HWND::from_raw(w)));
+            for flags in [TONULL, TOPRIMARY, TONEAREST] {
+                assert_eq!(MonitorFromWindow(ctx, w, flags), primary, "flags {flags}");
+            }
+        },
+    );
+}
