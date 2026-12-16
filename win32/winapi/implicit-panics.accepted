@@ -3143,7 +3143,6 @@ user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::SetTimer::unwrap::(1..).find(|i|!timers.iter().any(|t|t.hwnd==0&&t.id==*i)).unwrap() 1
 user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
-user32/misc.rs::ShowCursor::arith::mouse.show_count+=ifbShow{1}else{-1} 1
 user32/misc.rs::due_timers::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::now_ms::arith::(crate::idle::clock_ns()/1_000_000) 1
 user32/rect.rs::OffsetRect::arith::rect.bottom+=dy 1
@@ -3194,10 +3193,8 @@ user32/window.rs::present_rgba_bottom_up::slice-api::.copy_from_slice(src) 1
 user32/window.rs::present_rgba_bottom_up::slice::rgba[(height-1-y)asusize*4*widthasusize..][..stride] 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*i 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*iasu32 1
-user32/wnd.rs::create_dialog::arith::ws.next_hwnd.max(0x1_0010)+4 1
 user32/wnd.rs::create_window_ex::arith::(saved_esp-0x40) 1
 user32/wnd.rs::create_window_ex::arith::cs+4*iasu32 1
-user32/wnd.rs::create_window_ex::arith::ws.next_hwnd.max(0x1_0010)+4 1
 user32/wnd.rs::get_window_long::arith::(iasusize+4) 1
 user32/wnd.rs::get_window_long::arith::iasusize+4 1
 user32/wnd.rs::get_window_long::slice::w.extra[iasusize..iasusize+4] 1
