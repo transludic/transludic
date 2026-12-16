@@ -1296,13 +1296,20 @@ fn queue_due_timers(queue: &mut MessageQueue) {
 /// (a GetMessage loop gets its timers as a PeekMessage one does); without, it waits for input.
 fn get_main_message() -> MSG {
     loop {
+        queue_foreign_posts();
+        if crate::kernel32::xproc::sends_waiting() {
+            let mut m = <MSG as zerocopy::FromZeros>::new_zeroed();
+            m.message = WM_FOREIGN_SENT;
+            return m;
+        }
         let next = super::misc::next_timer_in();
         let mut queue = state().message_queue.borrow_mut();
         queue.looked_at(0, true);
         // Only with no other thread may the wait block in the host's event wait: it holds the
         // turn, so another thread's post (or its first instruction) would never come (issue
         // 1422: Wine's clipboard.c test_messages). Otherwise the loop below looks every 10 ms.
-        if next.is_none() && crate::gil::thread_count() <= 1 {
+        // Nor while another process may post to this one (kernel32 xproc.rs).
+        if next.is_none() && crate::gil::thread_count() <= 1 && !crate::kernel32::xproc::linked() {
             return queue.read();
         }
         queue.poll_host();
@@ -1375,6 +1382,8 @@ fn peek_message(
     qs: u32,
 ) -> Option<MSG> {
     pump_work(ctx);
+    run_foreign_sends(ctx);
+    queue_foreign_posts();
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
@@ -1602,6 +1611,11 @@ pub fn GetMessageW(
                 }
             }
         };
+        // Messages other processes sent: run, and the wait goes on.
+        if msg.message == WM_FOREIGN_SENT {
+            run_foreign_sends(ctx);
+            continue;
+        }
         // A host focus change that ended the wait: delivered, and the wait goes on.
         if msg.message != super::activate::WM_HOST_FOCUS {
             break msg;
@@ -2050,11 +2064,39 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
         return true;
     }
     if !super::wnd::is_window(hwnd) {
+        // Another process's window (issue 1463): queued there.
+        if crate::kernel32::xproc::post_foreign(hwnd, msg, w, l) {
+            return true;
+        }
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
     post_message(hWnd, msg, w, l);
     true
+}
+
+/// get_main_message's answer when other processes sent messages to this one's windows (not a
+/// message: GetMessage runs them and waits on, as sent messages are on Windows).
+const WM_FOREIGN_SENT: u32 = 0x8000_1463;
+
+/// Messages other processes posted to this one's windows (kernel32 xproc.rs) join the queue;
+/// one for a window gone since is dropped, as a destroyed window's posts are.
+// Wine: server/queue.c send_message (a post from another process is queued as any post)
+fn queue_foreign_posts() {
+    for [hwnd, msg, w, l] in crate::kernel32::xproc::take_posts() {
+        if super::wnd::is_window(hwnd) {
+            post_message(HWND::from_raw(hwnd), msg, w, l);
+        }
+    }
+}
+
+/// Messages other processes sent to this one's windows: their window procedures run now, and
+/// each sender gets the result (a window gone since: 0).
+// Wine: dlls/win32u/message.c process_sent_messages (on GetMessage/PeekMessage, before posts)
+fn run_foreign_sends(ctx: &mut Context) {
+    crate::kernel32::xproc::run_sends(&mut |[hwnd, msg, w, l]| {
+        super::send_message(ctx, hwnd, msg, w, l)
+    });
 }
 
 // Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)

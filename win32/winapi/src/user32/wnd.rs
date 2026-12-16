@@ -422,6 +422,10 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
     match wndproc {
         Some(p) => call_wndproc(ctx, p, hwnd, msg, w, l),
         _ => {
+            // Another process's window (issue 1463): run there, its result.
+            if let Some(r) = crate::kernel32::xproc::send_foreign(hwnd, msg, w, l) {
+                return r;
+            }
             log::warn!("SendMessage({hwnd:#x}, {msg:#x}): no such window");
             0
         }
@@ -935,7 +939,7 @@ pub fn create_window_ex(
     };
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
+        ws.next_hwnd = ws.next_hwnd.max(crate::kernel32::xproc::hwnd_floor()) + 4;
         let hwnd = ws.next_hwnd;
         ws.windows.insert(
             hwnd,
@@ -2623,7 +2627,7 @@ pub fn create_dialog(
     }
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
+        ws.next_hwnd = ws.next_hwnd.max(crate::kernel32::xproc::hwnd_floor()) + 4;
         let hwnd = ws.next_hwnd;
         ws.windows.insert(
             hwnd,

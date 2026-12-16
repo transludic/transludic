@@ -316,6 +316,8 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         "kernel32",
         "CreateProcess: a child shares no named objects, windows or handles with its parent (only the C: drive, environment and console)"
     );
+    // Our own id first: it sets NEXT_ID's base (init_ids); else the first child is 0.
+    let _ = super::extra::current_process_id();
     let pid = NEXT_ID.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
     cmd.env(PROCESS_ID_VAR, pid.to_string());
     // The channel for requests into the child (xproc.rs: NtAllocateVirtualMemory of its handle).

@@ -148,8 +148,10 @@ fn own_process_allocate_and_free() {
     );
 }
 
-/// The child side of `child_allocates_and_frees_for_its_parent` (a no-op run on its own): serve
-/// the parent's requests until it ends this process.
+/// The child side of `child_allocates_and_frees_for_its_parent` and
+/// `messages_to_another_process_window` (a no-op run on its own): serve the parent's requests
+/// until it ends this process. Its "message loop": a message sent to its window returns
+/// msg + wParam + lParam; one posted is posted back to the parent's first window as msg + 1.
 #[test]
 fn serving_child() {
     if std::env::var_os("THESEUS_XPROC_TEST_CHILD").is_none() {
@@ -158,7 +160,15 @@ fn serving_child() {
     let mut ctx = process_context();
     super::xproc::serve_parent(&mut ctx);
     // The parent's TerminateProcess ends it; bounded in case the parent is gone.
-    std::thread::sleep(std::time::Duration::from_secs(60));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < end {
+        super::xproc::run_sends(&mut |[_, m, w, l]| m.wrapping_add(w).wrapping_add(l));
+        for [_, m, w, l] in super::xproc::take_posts() {
+            let parents = super::xproc::hwnd_floor_of(0x100) + 4;
+            assert!(super::xproc::post_foreign(parents, m + 1, w, l));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     std::process::exit(3);
 }
 
@@ -437,4 +447,54 @@ fn link_survives_a_panicking_handler_and_closes() {
     assert_eq!(c.read(&mut buf).unwrap(), 0, "end of stream");
     assert!(ld.is_closed());
     assert_eq!(ld.call(1, &[]), None);
+}
+
+/// Messages to another process's windows (issue 1463; Windows' HWNDs are system-wide: Wine
+/// server/queue.c send_message, win32u/message.c send_inter_thread_message): a window number
+/// names its process; a post to the child's window is queued there (the child posts one back
+/// to ours), a send waits for the child's message loop and returns its result; a number no
+/// process owns is refused.
+#[cfg(unix)]
+#[test]
+fn messages_to_another_process_window() {
+    in_own_process(
+        concat!(module_path!(), "::messages_to_another_process_window"),
+        || {
+            let dir = super::test_tmpdir::fresh_dir("winapi-xproc-msg");
+            let mut ctx = process_context();
+            assert_eq!(GetCurrentProcessId(&mut ctx), 0x100);
+            std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+            set_spawner(serving_child_spawner);
+            let cmdline = 0x2000;
+            for (i, &b) in b"prog.exe cursoricon\0".iter().enumerate() {
+                ctx.memory.write::<u8>(cmdline + i as u32, b);
+            }
+            assert!(CreateProcessA(
+                &mut ctx, 0, cmdline, 0, 0, false, 0, 0, 0, 0, 0x3000
+            ));
+            let hp = ctx.memory.read::<u32>(0x3000);
+            let pid = ctx.memory.read::<u32>(0x3008);
+            let mine = super::xproc::hwnd_floor() + 4;
+            let theirs = super::xproc::hwnd_floor_of(pid) + 4;
+            assert_ne!(mine, theirs);
+            assert_eq!(super::xproc::send_foreign(theirs, 0x401, 2, 3), Some(0x406));
+            assert!(super::xproc::post_foreign(theirs, 0x500, 7, 8));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut got = Vec::new();
+            while got.is_empty() && std::time::Instant::now() < end {
+                got = super::xproc::take_posts();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(got, vec![[mine, 0x501, 7, 8]]);
+            // A number no process owns.
+            assert!(!super::xproc::post_foreign(0x7000_0000, 0x500, 0, 0));
+            assert_eq!(super::xproc::send_foreign(0x7000_0000, 0x401, 0, 0), None);
+            assert!(TerminateProcess(&mut ctx, hp, 0));
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                0
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
 }
