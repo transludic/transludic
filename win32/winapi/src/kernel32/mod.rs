@@ -222,6 +222,8 @@ mod tests_terminate;
 #[cfg(test)]
 mod tests_threadcp;
 #[cfg(test)]
+mod tests_thunkconnect;
+#[cfg(test)]
 mod tests_tlj3;
 #[cfg(test)]
 mod tests_tlj4;
