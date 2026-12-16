@@ -1892,6 +1892,22 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CLASS_WINDOWS", "1"],
     ],
   }] as [string, Program]]),
+  // Oddworld: Abe's Exoddus demo (deusex-web exoddusdemo), the same engine: C:\exoddus is
+  // public/exoddusdemo's exoddus\ (the cab's files plus the CD-resident movies vision.ddv,
+  // v1a4s01.ddv and prophecy.ddv, as exoddusdemo/exo_iter.sh lays out its native runs), listed in
+  // exoddusdemo-index.json. The install key's Movie Path (the only value the exe reads) comes from
+  // registry.txt there. Never in a hosted build yet (its licence decision is pending).
+  ...(HOSTED ? [] : [["exo_prog", {
+    title: "Oddworld: Abe's Exoddus (demo)",
+    files: tree("exoddusdemo"),
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\exoddus\\Exoddus.exe"],
+      ["THESEUS_CWD", "C:\\exoddus"],
+      ["THESEUS_REGISTRY", "C:\\exoddus\\registry.txt"],
+      ["THESEUS_CLASS_WINDOWS", "1"],
+    ],
+  }] as [string, Program]]),
   // The translated DOS demos (deusex-web demosweb/: demos.sh, stage.sh): each one's C:\ is
   // public/<game> (the demo's files as its native run tree has them), listed in <game>-index.json.
   // A 64 MB guest each (build-wasm.sh), as Duke. Dev server only: their licences aren't checked
