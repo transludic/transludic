@@ -86,6 +86,9 @@ pub struct Vga {
     shown: Vec<u8>,
     shown_palette: Vec<u8>,
     palette_dirty: bool,
+    /// The host didn't take the last frame (the web page was busy: Surface::post_indexed): the
+    /// next periodic present shows the frame, whatever frame_done's gate says.
+    owed: bool,
     warned_unchained: bool,
 }
 
@@ -125,6 +128,7 @@ impl Vga {
             shown: Vec::new(),
             shown_palette: Vec::new(),
             palette_dirty: true,
+            owed: false,
             warned_unchained: false,
         }
     }
@@ -519,19 +523,8 @@ impl Vga {
         if self.mode != 0x13 && self.vesa.is_none() {
             return;
         }
-        if !force {
-            if now.wrapping_sub(self.last_present) < 1000 / 70 {
-                return;
-            }
-            // Frames come as the program finishes them (frame_done): in between, only a palette
-            // change (a fade) is shown, at most every 25 ms.
-            if self
-                .frame_done_at
-                .is_some_and(|t| now.wrapping_sub(t) < 250)
-                && (!self.palette_dirty || now.wrapping_sub(self.last_present) < 25)
-            {
-                return;
-            }
+        if !self.due(now, force) {
+            return;
         }
         let planar = self.vesa.is_none() && runtime::vga_planar::active();
         let (width, height, base) = match self.vesa {
@@ -576,26 +569,62 @@ impl Vga {
         }
         let palette = self.palette();
         self.palette_dirty = false;
-        if super::pace::on() {
-            // The same frame again (a still screen the program keeps drawing): nothing to show.
-            if self.shown == pixels && self.shown_palette == palette {
-                super::stats::count(super::stats::Stat::Unchanged);
-                return;
-            }
-            self.shown.clear();
-            self.shown.extend_from_slice(pixels);
-            self.shown_palette.clear();
-            self.shown_palette.extend_from_slice(&palette);
+        // The same frame again (a still screen the program keeps drawing): nothing to show.
+        if super::pace::on() && self.unchanged(pixels, &palette) {
+            super::stats::count(super::stats::Stat::Unchanged);
+            return;
         }
         if let Some((window, surface, _)) = &mut self.window {
-            surface.set_indexed(pixels, width, &palette);
+            if !surface.post_indexed(pixels, width, &palette) {
+                self.refused();
+                self.planar_frame = frame;
+                return;
+            }
             window.render(surface);
         }
+        self.owed = false;
         self.frames += 1;
         super::stats::count(super::stats::Stat::Presented);
         dump_frame(self.frames, width, height, pixels, &palette);
         dump_memory(self.frames, &memory.bytes);
         self.planar_frame = frame;
+    }
+
+    /// Whether present shows a frame now: `force` (frame_done) always; else at most 70 times a
+    /// second, and while the program finishes frames (frame_done), only a palette change (a fade)
+    /// in between, at most every 25 ms, or a frame the host didn't take (owed).
+    fn due(&self, now: u32, force: bool) -> bool {
+        if force {
+            return true;
+        }
+        if now.wrapping_sub(self.last_present) < 1000 / 70 {
+            return false;
+        }
+        self.owed
+            || !self
+                .frame_done_at
+                .is_some_and(|t| now.wrapping_sub(t) < 250)
+            || (self.palette_dirty && now.wrapping_sub(self.last_present) >= 25)
+    }
+
+    /// Whether this frame (pixels and palette) is the one shown last; if not, it is now.
+    fn unchanged(&mut self, pixels: &[u8], palette: &[u8]) -> bool {
+        if self.shown == pixels && self.shown_palette == palette {
+            return true;
+        }
+        self.shown.clear();
+        self.shown.extend_from_slice(pixels);
+        self.shown_palette.clear();
+        self.shown_palette.extend_from_slice(palette);
+        false
+    }
+
+    /// The host didn't take the frame (post_indexed: the web page is busy, issue 1916): it
+    /// isn't shown, so the next periodic present sends it again, even unchanged.
+    fn refused(&mut self) {
+        self.shown.clear();
+        self.shown_palette.clear();
+        self.owed = true;
     }
 
     /// The program finished a frame (pace.rs): show it now.
@@ -755,5 +784,34 @@ fn vga_reg(unit: &str, index: u8, count: u8) -> Option<usize> {
             "vga: {unit} register {index:02x}h: none on a plain VGA (writes ignored, reads FFh)"
         ));
         None
+    }
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::Vga;
+
+    /// A frame the host didn't take (the web page busy with WebGL's setup, issue 1916) is sent
+    /// again by the next periodic present: a still screen isn't skipped as unchanged, and the
+    /// gate that holds periodic presents back between finished frames lets it through.
+    #[test]
+    fn refused_frame_is_sent_again() {
+        let mut vga = Vga::new();
+        let (pixels, palette) = (vec![7u8; 64], vec![1u8; 1024]);
+        // A finished frame shown at 1000 (frame_done: forced).
+        assert!(vga.due(1000, true));
+        vga.last_present = 1000;
+        vga.frame_done_at = Some(1000);
+        vga.palette_dirty = false;
+        assert!(!vga.unchanged(&pixels, &palette));
+        // Taken: the periodic presents after it wait for the next finished frame, and the same
+        // frame again is unchanged.
+        assert!(!vga.due(1020, false));
+        assert!(vga.unchanged(&pixels, &palette));
+        // Refused: due at the next 70 Hz tick (not before), and not unchanged.
+        vga.refused();
+        assert!(!vga.due(1010, false));
+        assert!(vga.due(1020, false));
+        assert!(!vga.unchanged(&pixels, &palette));
     }
 }

@@ -920,6 +920,14 @@ function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
 }
 
+/** A 2D surface (no WebGL 2, or ?2d): a canvas off the page, drawn into the window (render). */
+function canvasSurface(width: number, height: number): HTMLCanvasElement {
+  const surface = document.createElement("canvas");
+  surface.width = width;
+  surface.height = height;
+  return surface;
+}
+
 class Host implements exe.WasmHost {
   consoleDom = document.createElement("pre");
   consoleOutputDecoder = new TextDecoder();
@@ -953,7 +961,10 @@ class Host implements exe.WasmHost {
 
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
-    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
+    // A frame posted with a fifth argument 1 (host/src/wasm.rs post_indexed) has an answer slot,
+    // but the program goes on without waiting for it, so holding it doesn't stop the program.
+    const posted = e.data.func === "set_indexed" && e.data.args[4] === 1;
+    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr && !posted)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
     if (typeof (this as any)[msg.func] !== "function") {
@@ -1152,20 +1163,41 @@ class Host implements exe.WasmHost {
     // which has none, doesn't hold a second WebGL context. (On the GL game's own canvas,
     // getContext would hand it the game's context.)
     const gl = this.window_ === this.glCanvas;
-    if (!this.presenter && this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d")) {
-      this.presenter = Presenter.create(this.window_, (text) => this.console_write(text + "\n"));
-      // For test harnesses: switching scalers (presenter.scaler) while a game runs.
-      (globalThis as any).presenter = this.presenter;
+    if (!this.presenter && !this.presenterDue && this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d")) {
+      // The worker waits for this answer (a synchronous call), and WebGL's setup (verifyWebGL's
+      // test context, the window's context, the scaler) takes up to 150 ms in WebKit: a DOS
+      // program's sound, made on the worker, ran dry meanwhile (Duke's dropout at its first
+      // frame). So the answer goes first and the presenter is made after it (a microtask: before
+      // the worker's next call is handled), with the surfaces asked for meanwhile.
+      this.presenterDue = [];
+      queueMicrotask(() => this.startPresenter());
+    }
+    if (this.presenterDue) {
+      const id = this.nextSurface++;
+      this.presenterDue.push([id, width, height]);
+      return id;
     }
     if (this.presenter) return this.presenter.createSurface(width, height);
-    const surface = document.createElement("canvas");
-    surface.width = width;
-    surface.height = height;
-    // Off the page: surfaces are drawn into the window (render), never shown themselves.
-
     const id = this.nextSurface++;
-    this.surfaces.set(id, surface);
+    this.surfaces.set(id, canvasSurface(width, height));
     return id;
+  }
+
+  /** Surfaces asked for before the presenter was made (create_surface): id, width, height. */
+  private presenterDue: [number, number, number][] | undefined;
+
+  /** Make the presenter (create_surface), and the surfaces asked for meanwhile with the ids
+   * they were given: a fresh presenter numbers its surfaces from 1, as nextSurface did. */
+  private startPresenter() {
+    const due = this.presenterDue ?? [];
+    this.presenterDue = undefined;
+    if (this.window_) this.presenter = Presenter.create(this.window_, (text) => this.console_write(text + "\n"));
+    // For test harnesses: switching scalers (presenter.scaler) while a game runs.
+    (globalThis as any).presenter = this.presenter;
+    for (const [id, width, height] of due) {
+      if (!this.presenter) this.surfaces.set(id, canvasSurface(width, height));
+      else if (this.presenter.createSurface(width, height) !== id) console.error(`present: surface ${id} got another id`);
+    }
   }
 
   /** The program released surface `id` (wasm.rs Surface's drop; deusex-web issue 1792). */
@@ -1307,9 +1339,10 @@ class Host implements exe.WasmHost {
   }
 
   /** 8-bit pixels (len bytes at ptr) and their palette (256 entries of R, G, B and flags at
-   * `palette`), read before the worker goes on. The presenter looks the colors up as it draws;
-   * a 2D canvas needs RGBA. */
-  set_indexed(id: number, ptr: number, len: number, palette: number): number {
+   * `palette`), read before the answer: the worker waits for it, or (`_posted`, 1: wasm.rs
+   * post_indexed) went on with its own copy, which it keeps until then. The presenter looks the
+   * colors up as it draws; a 2D canvas needs RGBA. */
+  set_indexed(id: number, ptr: number, len: number, palette: number, _posted?: number): number {
     const pixels = new Uint8Array(this.wasmMemory.buffer, ptr, len);
     if (this.presenter) {
       this.presenter.setIndexed(id, pixels, new Uint8Array(this.wasmMemory.buffer, palette, 1024));
