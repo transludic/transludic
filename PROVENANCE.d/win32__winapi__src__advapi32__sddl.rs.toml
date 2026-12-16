@@ -9,5 +9,5 @@ introduced_by = []
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
-note = "contained; wcstoul written from C99 7.20.1.4 (not Wine's); object/conditional ACEs, unknown SID constants and domain-relative RIDs faked!"
+note = "contained; wcstoul written from C99 7.20.1.4 (not Wine's); is_null_acl and parse_sd's NO_ACCESS_CONTROL arm (NULL ACL) from Microsoft's SDDL docs, not Wine (Wine lacks it); object/conditional/TL/FL ACEs, TP/CR flags, unknown SID constants and domain-relative RIDs faked!"
 pending = "advsddl-fixes"

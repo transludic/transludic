@@ -18,11 +18,18 @@
 //! - A SID string of more than SID_MAX_SUB_AUTHORITIES (15) subauthorities is ERROR_INVALID_SID
 //!   (Wine writes past its SID; a SID's count is a byte).
 //! - No 9x refusal (Wine's GetVersion() & 0x80000000 check): this is NT.
+//! - "D:NO_ACCESS_CONTROL" (SDDL_NULL_ACL) is a NULL DACL, present: SE_DACL_PRESENT with a Dacl
+//!   offset of 0 (allow all), and "S:NO_ACCESS_CONTROL" likewise a NULL SACL, as Microsoft's
+//!   "Security Descriptor String Format" documents and as Windows (Vista on) writes a present
+//!   NULL DACL (Wine's advapi32 tests/security.c test_ConvertSecurityDescriptorToString);
+//!   Wine's parse_acl_flags skips the letters and builds an empty ACL (deny all).
 //!
 //! What isn't supported, as in Wine, is reported with faked!: object ACEs and their GUID fields,
 //! the ACE types Wine's table lacks (conditional, resource attribute, scoped policy), SID string
 //! constants Wine's table lacks, and the domain-relative constants (LA, DA, ...), which are built
-//! on a machine SID of S-1-5-21-0-0-0 (Wine's get_computer_sid).
+//! on a machine SID of S-1-5-21-0-0-0 (Wine's get_computer_sid); likewise the process trust
+//! label (TL) and access filter (FL) ACE types and the trust-protected filter (TP) and critical
+//! (CR) ACE flags, which Wine's tables lack and refuse.
 // provenance-file: wine-port dlls/sechost/security.c (LGPL-2.1-or-later)
 
 use runtime::Context;
@@ -405,6 +412,14 @@ fn parse_ace_type(s: &[u16], i: usize) -> (u8, usize) {
             "ConvertStringSecurityDescriptorToSecurityDescriptor: object, conditional, resource attribute and scoped policy ACEs are refused as Wine refuses them (Windows reads them)"
         );
     }
+    // SDDL_PROCESS_TRUST_LABEL (SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE, 0x14) and
+    // SDDL_ACCESS_FILTER (SYSTEM_ACCESS_FILTER_ACE_TYPE, 0x15): not in Wine's table either.
+    if starts(s, j, b"TL") || starts(s, j, b"FL") {
+        crate::faked::faked!(
+            "advapi32",
+            "ConvertStringSecurityDescriptorToSecurityDescriptor: process trust label (TL) and access filter (FL) ACEs are refused as Wine refuses them (Windows reads them)"
+        );
+    }
     (0, i)
 }
 
@@ -434,6 +449,14 @@ fn parse_ace_flags(s: &[u16], i: usize) -> (u8, usize) {
     while ch(s, j) != b';' as u16 {
         let flag = parse_ace_flag(s, j);
         if flag == 0 {
+            // SDDL_TRUST_PROTECTED_FILTER (TRUST_PROTECTED_FILTER_ACE_FLAG, 0x40) and
+            // SDDL_CRITICAL (CRITICAL_ACE_FLAG, 0x20): not in Wine's table either.
+            if starts(s, j, b"TP") || starts(s, j, b"CR") {
+                crate::faked::faked!(
+                    "advapi32",
+                    "ConvertStringSecurityDescriptorToSecurityDescriptor: the trust-protected filter (TP) and critical (CR) ACE flags are ERROR_INVALID_ACL as in Wine (Windows reads them)"
+                );
+            }
             return (0, i);
         }
         flags |= flag;
@@ -553,6 +576,15 @@ fn parse_acl(s: &[u16], fill: bool) -> Result<Acl, u32> {
     })
 }
 
+/// "NO_ACCESS_CONTROL" (SDDL_NULL_ACL) as an ACL's whole text: a NULL ACL (Microsoft's
+/// "Security Descriptor String Format"; Wine lacks it). With flags or ACEs beside it, it is
+/// read as Wine reads it (no oracle for those forms).
+fn is_null_acl(tok: &[u16]) -> bool {
+    tok.iter()
+        .copied()
+        .eq(b"NO_ACCESS_CONTROL".iter().map(|&b| b as u16))
+}
+
 /// Write `v` at `at` of the descriptor's bytes (its header is there from the start).
 fn put_u32(sd: &mut [u8], at: usize, v: u32) {
     if let Some(dst) = sd.get_mut(at..at.wrapping_add(4)) {
@@ -608,6 +640,14 @@ fn parse_sd(s: &[u16], fill: bool) -> Result<(u32, Vec<u8>), u32> {
                     sd.extend_from_slice(&sid);
                 }
                 size = size.wrapping_add(bytes);
+            }
+            0x44 | 0x53 if is_null_acl(tok) => {
+                // 'D', 'S' NO_ACCESS_CONTROL: present, at offset 0, no bytes.
+                control |= if kind == 0x44 {
+                    SE_DACL_PRESENT
+                } else {
+                    SE_SACL_PRESENT
+                };
             }
             0x44 | 0x53 => {
                 // 'D', 'S'

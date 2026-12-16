@@ -326,3 +326,185 @@ fn unsupported_is_faked() {
         assert!(faked_hit(&format!("{base}an ACE's object GUID")));
     });
 }
+
+fn faked_count(what: &str) -> u64 {
+    crate::faked::snapshot()
+        .iter()
+        .filter(|(_, area, w, _)| *area == "advapi32" && w.starts_with(what))
+        .map(|(_, _, _, n)| *n)
+        .sum()
+}
+
+/// `n` bytes of the descriptor at `at`.
+fn bytes_at(ctx: &Context, at: u32, n: u32) -> Vec<u8> {
+    (0..n).map(|k| ctx.memory.read::<u8>(at + k)).collect()
+}
+
+/// An ACE's header and mask: (AceType, AceFlags, AceSize, Mask).
+fn ace_at(ctx: &Context, at: u32) -> (u8, u8, u16, u32) {
+    (
+        ctx.memory.read::<u8>(at),
+        ctx.memory.read::<u8>(at + 1),
+        ctx.memory.read::<u16>(at + 2),
+        ctx.memory.read::<u32>(at + 4),
+    )
+}
+
+/// "NO_ACCESS_CONTROL" (SDDL_NULL_ACL) is a NULL ACL that is present (allow all), not an empty
+/// one (deny all). Expected values: Microsoft's "Security Descriptor String Format" (the null
+/// ACL flag) and Wine's dlls/advapi32/tests/security.c test_ConvertSecurityDescriptorToString,
+/// where Windows (Vista on) writes SetSecurityDescriptorDacl(TRUE, NULL) plus a SACL as
+/// "O:SYG:S-1-5-21-93476-23408-4576D:NO_ACCESS_CONTROLS:(AU;OICINPIOIDSAFA;CCDCLCSWRPRC;;;SU)"
+/// (the SACL ACE: VALID_INHERIT_FLAGS | SUCCESSFUL_ACCESS | FAILED_ACCESS, KEY_READ|KEY_WRITE).
+#[test]
+fn null_acl_no_access_control() {
+    in_own_process(
+        concat!(module_path!(), "::null_acl_no_access_control"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (ret, gle, sd) = convert_a(ctx, "D:NO_ACCESS_CONTROL", 1);
+            assert!(ret, "{gle}");
+            assert_eq!(ctx.memory.read::<u32>(SIZE), 20);
+            // SE_SELF_RELATIVE | SE_DACL_PRESENT, Dacl NULL.
+            assert_eq!(ctx.memory.read::<u16>(sd + 2), 0x8004);
+            assert_eq!(ctx.memory.read::<u32>(sd + 16), 0, "Dacl");
+            assert_eq!(LocalFree(ctx, sd), 0);
+            let (ret, gle, sd) = convert_a(ctx, "S:NO_ACCESS_CONTROL", 1);
+            assert!(ret, "{gle}");
+            assert_eq!(ctx.memory.read::<u32>(SIZE), 20);
+            assert_eq!(ctx.memory.read::<u16>(sd + 2), 0x8010);
+            assert_eq!(ctx.memory.read::<u32>(sd + 12), 0, "Sacl");
+            assert_eq!(LocalFree(ctx, sd), 0);
+
+            let (ret, gle, sd) = convert_a(
+                ctx,
+                "O:SYG:S-1-5-21-93476-23408-4576D:NO_ACCESS_CONTROLS:(AU;OICINPIOIDSAFA;CCDCLCSWRPRC;;;SU)",
+                1,
+            );
+            assert!(ret, "{gle}");
+            // 20 + SY (12) + the group (24) + the SACL (8 + 20).
+            assert_eq!(ctx.memory.read::<u32>(SIZE), 84);
+            assert_eq!(ctx.memory.read::<u16>(sd + 2), 0x8000 | 0x04 | 0x10);
+            assert_eq!(ctx.memory.read::<u32>(sd + 4), 20, "Owner");
+            assert_eq!(ctx.memory.read::<u32>(sd + 8), 32, "Group");
+            assert_eq!(ctx.memory.read::<u32>(sd + 12), 56, "Sacl");
+            assert_eq!(ctx.memory.read::<u32>(sd + 16), 0, "Dacl");
+            assert_eq!(bytes_at(ctx, sd + 56, 8), [2, 0, 28, 0, 1, 0, 0, 0]);
+            assert_eq!(ace_at(ctx, sd + 64), (2, 0xdf, 20, 0x2_001f));
+            assert_eq!(
+                bytes_at(ctx, sd + 72, 12),
+                [1, 1, 0, 0, 0, 0, 0, 5, 6, 0, 0, 0]
+            );
+            assert_eq!(LocalFree(ctx, sd), 0);
+        },
+    );
+}
+
+/// Each ACE flag's bit and the D, AU, AL and ML types' bytes. Expected values: the
+/// string/descriptor pairs of Wine's dlls/advapi32/tests/security.c
+/// test_ConvertSecurityDescriptorToString (AddAccessAllowedAceEx(NO_PROPAGATE_INHERIT_ACE,
+/// 0xf0000000) is "(A;NP;GAGXGWGR;;;SU)", (INHERIT_ONLY_ACE|INHERITED_ACE, 3) "(A;IOID;CCDC;;;SU)",
+/// AddAccessDeniedAceEx(OBJECT_INHERIT_ACE|CONTAINER_INHERIT_ACE, 0xffffffff)
+/// "(D;OICI;0xffffffff;;;S-1-5-21-93476-23408-4576)", AddAuditAccessAceEx(NO_PROPAGATE_INHERIT_ACE,
+/// FILE_GENERIC_READ|FILE_GENERIC_WRITE, success) "(AU;NPSA;0x12019f;;;SU)"), its
+/// test_ConvertStringSecurityDescriptor ML string, and winnt.h's SYSTEM_ALARM_ACE_TYPE (3, SDDL
+/// "AL" in Microsoft's "ACE Strings") and SYSTEM_MANDATORY_LABEL_ACE_TYPE (0x11).
+#[test]
+fn ace_flag_and_type_bytes() {
+    in_own_process(concat!(module_path!(), "::ace_flag_and_type_bytes"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let (ret, gle, sd) = convert_a(
+            ctx,
+            "D:(A;NP;GAGXGWGR;;;SU)(A;IOID;CCDC;;;SU)(D;OICI;0xffffffff;;;S-1-5-21-93476-23408-4576)",
+            1,
+        );
+        assert!(ret, "{gle}");
+        // The ACL at 20: 8 + 20 + 20 + 32 bytes, 3 ACEs.
+        assert_eq!(bytes_at(ctx, sd + 20, 8), [2, 0, 80, 0, 3, 0, 0, 0]);
+        assert_eq!(ace_at(ctx, sd + 28), (0, 0x04, 20, 0xf000_0000));
+        assert_eq!(ace_at(ctx, sd + 48), (0, 0x08 | 0x10, 20, 3));
+        assert_eq!(ace_at(ctx, sd + 68), (1, 0x01 | 0x02, 32, 0xffff_ffff));
+        assert_eq!(
+            bytes_at(ctx, sd + 76, 24),
+            [
+                1, 4, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0x24, 0x6d, 1, 0, 0x70, 0x5b, 0, 0, 0xe0,
+                0x11, 0, 0
+            ]
+        );
+        assert_eq!(LocalFree(ctx, sd), 0);
+
+        let (ret, gle, sd) = convert_a(
+            ctx,
+            "S:(AU;OICINPIOIDSAFA;CCDCLCSWRPRC;;;SU)(AU;NPSA;0x12019f;;;SU)",
+            1,
+        );
+        assert!(ret, "{gle}");
+        assert_eq!(ace_at(ctx, sd + 28), (2, 0xdf, 20, 0x2_001f));
+        assert_eq!(ace_at(ctx, sd + 48), (2, 0x04 | 0x40, 20, 0x12_019f));
+        assert_eq!(LocalFree(ctx, sd), 0);
+
+        // One flag at a time: OI, CI, NP, IO, ID, SA, FA.
+        for (flag, bit) in [
+            ("OI", 0x01),
+            ("CI", 0x02),
+            ("NP", 0x04),
+            ("IO", 0x08),
+            ("ID", 0x10),
+            ("SA", 0x40),
+            ("FA", 0x80),
+        ] {
+            let (ret, gle, sd) = convert_a(ctx, &format!("S:(AU;{flag};GA;;;WD)"), 1);
+            assert!(ret, "{flag}: {gle}");
+            assert_eq!(ace_at(ctx, sd + 28), (2, bit, 20, GENERIC_ALL), "{flag}");
+            assert_eq!(LocalFree(ctx, sd), 0);
+        }
+
+        let (ret, gle, sd) = convert_a(ctx, "S:(AL;OICI;GA;;;WD)", 1);
+        assert!(ret, "{gle}");
+        assert_eq!(ace_at(ctx, sd + 28), (3, 0x03, 20, GENERIC_ALL));
+        assert_eq!(LocalFree(ctx, sd), 0);
+
+        let (ret, gle, sd) = convert_a(ctx, "S:(ML;;NWNR;;;S-1-16-12288)", 1);
+        assert!(ret, "{gle}");
+        assert_eq!(ace_at(ctx, sd + 28), (0x11, 0, 20, 3));
+        assert_eq!(
+            bytes_at(ctx, sd + 36, 12),
+            [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x30, 0, 0]
+        );
+        assert_eq!(LocalFree(ctx, sd), 0);
+    });
+}
+
+/// Windows' TL and FL ACE types and TP and CR ACE flags, which Wine's tables lack: refused as
+/// Wine refuses them (an unknown type is RPC_S_INVALID_STRING_UUID, an unknown flag
+/// ERROR_INVALID_ACL), each logged with faked!.
+#[test]
+fn trust_label_filter_and_critical_are_faked() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::trust_label_filter_and_critical_are_faked"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let base = "ConvertStringSecurityDescriptorToSecurityDescriptor: ";
+            let types = format!("{base}process trust label (TL) and access filter (FL) ACEs");
+            let flags =
+                format!("{base}the trust-protected filter (TP) and critical (CR) ACE flags");
+            assert_eq!(
+                convert_a(ctx, "S:(TL;;0x200;;;S-1-19-512-8192)", 1),
+                (false, 1705, 0)
+            );
+            assert_eq!(faked_count(&types), 1);
+            assert_eq!(convert_a(ctx, "S:(FL;;FA;;;WD)", 1), (false, 1705, 0));
+            assert_eq!(faked_count(&types), 2);
+            assert_eq!(convert_a(ctx, "D:(A;TP;GA;;;WD)", 1), (false, 1336, 0));
+            assert_eq!(faked_count(&flags), 1);
+            assert_eq!(convert_a(ctx, "D:(A;OICR;GA;;;WD)", 1), (false, 1336, 0));
+            assert_eq!(faked_count(&flags), 2);
+        },
+    );
+}
