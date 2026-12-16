@@ -24,6 +24,7 @@ import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./sc
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
 import { Presenter, unknownSurface } from "./present.js";
+import { isPostedFrame, Surfaces } from "./surfaces.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
@@ -934,8 +935,21 @@ class Host implements exe.WasmHost {
   consoleOutput = "";
   window_: HTMLCanvasElement | undefined;
 
-  surfaces: Map<number, HTMLCanvasElement> = new Map();
-  nextSurface = 1;
+  /** The window's surfaces: the presenter's, or 2D canvases (surfaces.ts). */
+  private surf = new Surfaces<Presenter, HTMLCanvasElement>(
+    () => (this.window_ ? Presenter.create(this.window_, (text) => this.console_write(text + "\n")) : undefined),
+    canvasSurface,
+    // For test harnesses: switching scalers (presenter.scaler) while a game runs.
+    (presenter) => ((globalThis as any).presenter = presenter),
+  );
+  get surfaces(): Map<number, HTMLCanvasElement> {
+    return this.surf.canvases;
+  }
+  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
+   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
+  private get presenter(): Presenter | undefined {
+    return this.surf.presenter;
+  }
   messageQueue = new MessageQueue();
   constructor(public wasmMemory: WebAssembly.Memory) {
     this.consoleDom.id = "console";
@@ -963,7 +977,7 @@ class Host implements exe.WasmHost {
     // Paused: the call waits, and the program with it if it waits for the answer.
     // A frame posted with a fifth argument 1 (host/src/wasm.rs post_indexed) has an answer slot,
     // but the program goes on without waiting for it, so holding it doesn't stop the program.
-    const posted = e.data.func === "set_indexed" && e.data.args[4] === 1;
+    const posted = isPostedFrame(e.data);
     if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr && !posted)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
@@ -1163,52 +1177,14 @@ class Host implements exe.WasmHost {
     // which has none, doesn't hold a second WebGL context. (On the GL game's own canvas,
     // getContext would hand it the game's context.)
     const gl = this.window_ === this.glCanvas;
-    if (!this.presenter && !this.presenterDue && this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d")) {
-      // The worker waits for this answer (a synchronous call), and WebGL's setup (verifyWebGL's
-      // test context, the window's context, the scaler) takes up to 150 ms in WebKit: a DOS
-      // program's sound, made on the worker, ran dry meanwhile (Duke's dropout at its first
-      // frame). So the answer goes first and the presenter is made after it (a microtask: before
-      // the worker's next call is handled), with the surfaces asked for meanwhile.
-      this.presenterDue = [];
-      queueMicrotask(() => this.startPresenter());
-    }
-    if (this.presenterDue) {
-      const id = this.nextSurface++;
-      this.presenterDue.push([id, width, height]);
-      return id;
-    }
-    if (this.presenter) return this.presenter.createSurface(width, height);
-    const id = this.nextSurface++;
-    this.surfaces.set(id, canvasSurface(width, height));
-    return id;
-  }
-
-  /** Surfaces asked for before the presenter was made (create_surface): id, width, height. */
-  private presenterDue: [number, number, number][] | undefined;
-
-  /** Make the presenter (create_surface), and the surfaces asked for meanwhile with the ids
-   * they were given: a fresh presenter numbers its surfaces from 1, as nextSurface did. */
-  private startPresenter() {
-    const due = this.presenterDue ?? [];
-    this.presenterDue = undefined;
-    if (this.window_) this.presenter = Presenter.create(this.window_, (text) => this.console_write(text + "\n"));
-    // For test harnesses: switching scalers (presenter.scaler) while a game runs.
-    (globalThis as any).presenter = this.presenter;
-    for (const [id, width, height] of due) {
-      if (!this.presenter) this.surfaces.set(id, canvasSurface(width, height));
-      else if (this.presenter.createSurface(width, height) !== id) console.error(`present: surface ${id} got another id`);
-    }
+    // Answered before the presenter is made (surfaces.ts: Duke's start-up sound dropout).
+    return this.surf.create(width, height, !!this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d"));
   }
 
   /** The program released surface `id` (wasm.rs Surface's drop; deusex-web issue 1792). */
   free_surface(id: number): void {
-    if (this.presenter) this.presenter.freeSurface(id);
-    else this.surfaces.delete(id);
+    this.surf.free(id);
   }
-
-  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
-   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
-  private presenter: Presenter | undefined;
 
   /** Full screen and letterboxed, like a GL game's canvas (index.html canvas.game), but its
    * pixels are the screen's (screen.ts): frames are drawn scaled into it, not stretched by the
