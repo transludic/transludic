@@ -1039,6 +1039,12 @@ pub fn DefWindowProcW(
             return 0;
         }
         Err(0x46 | 0x7e) => return 0,
+        // WM_CLOSE: the window is destroyed (Wine: dlls/win32u/defwnd.c default_window_proc;
+        // Wine user32 cursoricon.c 467-468: the child quits on its WM_DESTROY).
+        Err(0x10) => {
+            super::wnd::DestroyWindow(_ctx, _hWnd);
+            return 0;
+        }
         // WM_SYSCOMMAND: Wine: dlls/win32u/defwnd.c handle_sys_command: the WH_CBT hooks'
         // HCBT_SYSCOMMAND first (a nonzero result: 0, nothing done).
         Err(0x112) => {
