@@ -462,16 +462,18 @@ impl State {
 }
 
 /// The single host window (a RegisterClass class without THESEUS_CLASS_WINDOWS) is made without
-/// its creation messages: Windows sends WM_NCCREATE, WM_NCCALCSIZE and WM_CREATE, then WM_SIZE
-/// (SIZE_RESTORED, the client size) and WM_MOVE before CreateWindowEx returns. A program that
+/// its creation messages: Windows sends WM_GETMINMAXINFO (a WS_THICKFRAME or overlapped window), WM_NCCREATE, WM_NCCALCSIZE and WM_CREATE,
+/// then WM_SIZE (the client size) and WM_MOVE before CreateWindowEx returns; for WS_MAXIMIZE the
+/// size is SIZE_MAXIMIZED, and WS_VISIBLE adds WM_SHOWWINDOW, WM_ACTIVATE and WM_SETFOCUS
+/// (RollerCoaster Tycoon 2's style has both). A program that
 /// takes its client size from that WM_SIZE sees 0 (RollerCoaster Tycoon 2: "Unable to start game
 /// in a minimised state", deusex-web issue 1907); THESEUS_CLASS_WINDOWS=1 (wnd.rs) sends them.
 /// Sending them here too would change what every title on this path sees, so it is logged instead.
-// Wine: dlls/win32u/window.c NtUserCreateWindowEx ("send the size messages": WM_SIZE, WM_MOVE)
+// Wine: dlls/win32u/window.c NtUserCreateWindowEx (WM_GETMINMAXINFO, WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE, "send the size messages": WM_SIZE, WM_MOVE; WS_MAXIMIZE, WS_VISIBLE show)
 fn legacy_creation_messages_faked() {
     crate::faked::faked!(
         "user32",
-        "CreateWindowEx: a RegisterClass window (single host window) gets no WM_NCCREATE/WM_CREATE/WM_SIZE/WM_MOVE on creation (THESEUS_CLASS_WINDOWS=1 sends them)"
+        "CreateWindowEx: a RegisterClass window (single host window) gets no creation messages: WM_GETMINMAXINFO (WS_THICKFRAME or not popup/child), WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE, WM_SIZE, WM_MOVE, and for WS_VISIBLE/WS_MAXIMIZE styles SIZE_MAXIMIZED, WM_SHOWWINDOW, WM_ACTIVATE, WM_SETFOCUS (THESEUS_CLASS_WINDOWS=1 sends them)"
     );
 }
 
