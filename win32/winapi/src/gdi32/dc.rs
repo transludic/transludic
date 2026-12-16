@@ -561,6 +561,48 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
     }
 }
 
+/// LineTo's drawing into a bitmap other than a 32-bit top-down one: each point of the line
+/// (the end point not drawn) inside the bitmap and the DC's clip region set to the pen's pixel
+/// under the ROP2. Nothing for a bitmap without pixels (issue 1857) or a pen colour the bitmap
+/// can't hold (8 bits or fewer without a colour table).
+// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, get_pixel_color
+fn line_any_depth(
+    ctx: &mut Context,
+    hdc: HDC,
+    bitmap: &super::Bitmap,
+    (from, to): (POINT, POINT),
+    color: u32,
+    bk: u32,
+    rop2: u32,
+) {
+    if bitmap.pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return;
+    }
+    let Some(pixel) = super::fill::pixel_color(hdc, bitmap, color, bk, true) else {
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
+        );
+        return;
+    };
+    let (and, xor) = super::fill::rop2_masks(rop2, pixel);
+    let clip = super::draw_clip::DrawClip::of(hdc);
+    let (w, h) = (i64::from(bitmap.width), i64::from(bitmap.height));
+    for_each_line_point(from, to, w, h, |px, py| {
+        let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
+            return;
+        };
+        if clip.contains(px, py) {
+            let r = (px, py, px.saturating_add(1), py.saturating_add(1));
+            super::fill::solid_rect(&mut ctx.memory, bitmap, r, and, xor);
+        }
+    });
+}
+
 // provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
@@ -605,12 +647,22 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         return true;
     }
     if !bitmap.is_simple() {
-        // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
-        crate::faked::faked!(
-            "gdi32",
-            "LineTo into a bitmap that isn't 32-bit top-down: nothing drawn"
-        );
+        // Other depths (and bottom-up 32 bits): the pen's pixel as Wine's dibdrv pens take it
+        // (dlls/win32u/dibdrv/objects.c get_pixel_color(..., TRUE): at 1 bpp, a colour that
+        // isn't exactly black or white is the entry the background colour isn't), mixed by the
+        // ROP2's masks (solid_pen_line, calc_and_xor_masks) one pixel at a time.
+        let (from, color, bk, rop2) = (dc.pos, dc.pen.1.0.0, dc.bk_color, dc.rop2);
         dc.pos = POINT { x, y };
+        drop(state);
+        line_any_depth(
+            ctx,
+            hdc,
+            &bitmap,
+            (from, POINT { x, y }),
+            color,
+            bk,
+            rop2 as u32,
+        );
         return true;
     }
 
