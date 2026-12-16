@@ -320,6 +320,27 @@ pub(super) fn heap_realloc(
         heap.shrink(mem, addr, bytes);
         return addr;
     }
+    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap: heap_resize_block first (a growth into the
+    // free block right after this one), and only on STATUS_NO_MEMORY a new block and a copy. A
+    // moveable LocalReAlloc of a fixed block with room after it keeps its address
+    // (dlls/kernel32/tests/heap.c 2483-2491, nolfh_size + 512 with LMEM_MOVEABLE). A block of
+    // up to BIN_SIZE_MAX (0x8000) can be an LFH one, which heap_resize_block_lfh never grows
+    // (heap.c 2438-2443 expect a small fixed block to move): those keep moving, as before, as
+    // if their bin's LFH were on (Windows' default process heap).
+    const BIN_SIZE_MAX: u32 = 0x8000;
+    if old_size > BIN_SIZE_MAX && heap.grow_in_place(mem, addr, bytes) {
+        if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
+            && !crate::guest::fill(
+                mem,
+                addr.wrapping_add(old_size),
+                bytes.saturating_sub(old_size) as usize,
+                0,
+            )
+        {
+            log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
+        }
+        return addr;
+    }
     let Some(new_addr) = heap.try_alloc(mem, bytes) else {
         alloc_failed("HeapReAlloc", heap, flags, bytes);
         return 0;

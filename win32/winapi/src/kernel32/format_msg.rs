@@ -554,6 +554,22 @@ fn arg_source(ctx: &Context, flags: u32, args: u32, force_array: bool) -> ArgSou
     }
 }
 
+/// Store a va_list's advanced position back through `args` (the caller's va_list*): Wine's
+/// RtlFormatMessage reads its inserts with va_arg on the caller's own va_list, so the arguments
+/// it got through stay eaten (Wine: dlls/ntdll/rtlstr.c get_arg; kernel32/tests/format_msg.c
+/// test_message_arg_eaten). An argument array or a copied va_list (ALLOCATE_BUFFER) isn't moved.
+fn write_back_list(ctx: &mut Context, args: u32, src: &ArgSource) {
+    if let Some(pos) = src.list
+        && args != 0
+    {
+        if src.long_mode {
+            ctx.memory.write::<u64>(args, pos as u64);
+        } else {
+            ctx.memory.write::<u32>(args, pos);
+        }
+    }
+}
+
 fn width_of(flags: u32) -> u32 {
     match flags & FORMAT_MESSAGE_MAX_WIDTH_MASK {
         0xff => u32::MAX,
@@ -616,6 +632,7 @@ pub fn FormatMessageA(
         &mut args,
         32768, // 65536 bytes
     );
+    write_back_list(ctx, Arguments, &args);
     match r {
         Err(Fail::Overflow) => {
             set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -693,18 +710,20 @@ pub fn FormatMessageW(
         }
     } else {
         let mut args = arg_source(ctx, dwFlags, Arguments, false);
-        format_message(ctx, &src, width, ignore, false, &mut args, nSize as usize)
+        let out = format_message(ctx, &src, width, ignore, false, &mut args, nSize as usize);
+        write_back_list(ctx, Arguments, &args);
+        out
     };
     match r {
         Err(Fail::Overflow) => {
             if !allocate {
-                // What fit is in the buffer, cut by a nul in its last unit.
+                // What fit is in the buffer, and buffer[size - 1] = 0 even when nothing did
+                // (Wine: FormatMessageW; format_msg.c test_message_arg_eaten).
                 let n = result.len().min(nSize as usize);
-                let mut part = result.get(..n).unwrap_or_default().to_vec();
-                if let Some(last) = part.last_mut() {
-                    *last = 0;
+                write_units(ctx, lpBuffer, result.get(..n).unwrap_or_default());
+                if let Some(last) = nSize.checked_sub(1) {
+                    write_units(ctx, lpBuffer.wrapping_add(last.wrapping_mul(2)), &[0]);
                 }
-                write_units(ctx, lpBuffer, &part);
             }
             set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return 0;
