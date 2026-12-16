@@ -3,13 +3,16 @@
 //!
 //! A metafile DC is an ordinary DC of ours (a 1x1 memory DC) with a recorder (`DC::meta`).
 //! Records follow [MS-WMF] and [MS-EMF]. What is recorded: the DC state setters (SetBkMode,
-//! SetTextAlign, SetBkColor, SetTextColor), palettes (SelectPalette, RealizePalette, with the
-//! palette's creation record), and EMF DELETEOBJECT of a recorded palette. Anything else
+//! SetTextAlign, SetBkColor, SetTextColor), SetPixel (META_SETPIXEL, EMR_SETPIXELV: an EMF
+//! DC's point joins its rclBounds, emf_update_bounds), palettes (SelectPalette,
+//! RealizePalette, with the palette's creation record), and EMF DELETEOBJECT of a recorded
+//! palette. GetPixel on a metafile DC is CLR_INVALID; a WMF DC answers GetCurrentObject NULL. Anything else
 //! drawn on or selected into a metafile DC isn't recorded: `note_unrecorded` logs it (faked!)
 //! from DrawClip::of (every drawing path) and SelectObject. A WMF DC answers TRUE to the
 //! setters and to SelectPalette (no state is kept);
 //! an EMF DC is a real DC that also records, answering what a DC does.
-//! Playback (PlayMetaFile, EnumMetaFile, PlayEnhMetaFile) isn't here yet.
+//! EMF playback (EnumEnhMetaFile, PlayEnhMetaFile) is emf_play.rs; WMF playback (PlayMetaFile,
+//! EnumMetaFile) isn't here yet.
 // provenance-default: wine-informed dlls/gdi32/metadc.c, dlls/gdi32/emfdc.c, dlls/gdi32/enhmetafile.c, dlls/gdi32/metafile.c ([MS-WMF], [MS-EMF] record layouts)
 
 use std::sync::Arc;
@@ -27,10 +30,14 @@ pub(crate) const META_SETTEXTCOLOR: u16 = 0x0209;
 pub(crate) const META_SETTEXTALIGN: u16 = 0x012e;
 pub(crate) const META_SELECTPALETTE: u16 = 0x0234;
 pub(crate) const META_CREATEPALETTE: u16 = 0x00f7;
+pub(crate) const META_SAVEDC: u16 = 0x001e;
+pub(crate) const META_RESTOREDC: u16 = 0x0127;
+pub(crate) const META_SETPIXEL: u16 = 0x041f;
 
 /// [MS-EMF] 2.1.1 RecordType values recorded here.
 pub(crate) const EMR_HEADER: u32 = 1;
 pub(crate) const EMR_EOF: u32 = 14;
+pub(crate) const EMR_SETPIXELV: u32 = 15;
 pub(crate) const EMR_SETBKMODE: u32 = 18;
 pub(crate) const EMR_SETTEXTALIGN: u32 = 22;
 pub(crate) const EMR_SETTEXTCOLOR: u32 = 24;
@@ -39,6 +46,9 @@ pub(crate) const EMR_DELETEOBJECT: u32 = 40;
 pub(crate) const EMR_SELECTPALETTE: u32 = 48;
 pub(crate) const EMR_CREATEPALETTE: u32 = 49;
 pub(crate) const EMR_REALIZEPALETTE: u32 = 52;
+pub(crate) const EMR_SETARCDIRECTION: u32 = 57;
+pub(crate) const EMR_SAVEDC: u32 = 33;
+pub(crate) const EMR_RESTOREDC: u32 = 34;
 
 /// " EMF", ENHMETA_SIGNATURE.
 const ENHMETA_SIGNATURE: u32 = 0x464d_4520;
@@ -69,6 +79,12 @@ pub(crate) enum Recorder {
         nrecords: u32,
         slots: Vec<Option<u32>>,
         pal_entries: Vec<u32>,
+        /// rclFrame as CreateEnhMetaFile was given it (left, top, right, bottom), or Wine's
+        /// (0, 0, -1, -1) for none: worked out from the bounds at close when left > right.
+        frame: [i32; 4],
+        /// rclBounds so far, in device units (Wine: dc_attr->emf_bounds), (0, 0, -1, -1)
+        /// while nothing that bounds has been drawn.
+        bounds: [i32; 4],
     },
 }
 
@@ -98,7 +114,7 @@ fn u16_at(v: &[u8], at: usize) -> Option<u16> {
 }
 
 impl Recorder {
-    fn wmf_record(&mut self, function: u16, params: &[u16]) {
+    pub(crate) fn wmf_record(&mut self, function: u16, params: &[u16]) {
         if let Recorder::Wmf {
             records,
             max_record,
@@ -118,7 +134,7 @@ impl Recorder {
         }
     }
 
-    fn emf_record(&mut self, kind: u32, params: &[u32]) {
+    pub(crate) fn emf_record(&mut self, kind: u32, params: &[u32]) {
         if let Recorder::Emf {
             records, nrecords, ..
         } = self
@@ -239,6 +255,28 @@ pub(crate) fn record_setter(hdc: HDC, wmf: (u16, &[u16]), emf: (u32, &[u32])) ->
             None
         }
     }
+}
+
+/// A drawing call's rectangle (left, top, right, bottom, logical units) joins an EMF DC's
+/// bounds: through the DC's mapping, put in order, then the first rectangle or the union with
+/// the bounds so far (Wine: dlls/win32u/emfdrv.c emfdrv_update_bounds). Other DCs: nothing.
+pub(crate) fn emf_update_bounds(hdc: HDC, [l, t, r, b]: [i32; 4]) {
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        return;
+    };
+    let p = dc.mapping.lp_to_dp(crate::POINT { x: l, y: t });
+    let q = dc.mapping.lp_to_dp(crate::POINT { x: r, y: b });
+    let Some(Recorder::Emf { bounds, .. }) = dc.meta.as_deref_mut() else {
+        return;
+    };
+    let [nl, nt, nr, nb] = [p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)];
+    let [bl, bt, br, bb] = *bounds;
+    *bounds = if bl > br {
+        [nl, nt, nr, nb]
+    } else {
+        [bl.min(nl), bt.min(nt), br.max(nr), bb.max(nb)]
+    };
 }
 
 /// A COLORREF as the two words a WMF record holds.
@@ -373,49 +411,55 @@ fn new_meta_dc(rec: Recorder) -> HDC {
     hdc
 }
 
-/// Wine: dlls/gdi32/metadc.c CreateMetaFileW. A memory metafile only: one written to a file
-/// (`file` not NULL) is refused (NULL), logged.
+/// Wine: dlls/gdi32/metadc.c CreateMetaFileA -> CreateMetaFileW. With a file name the file is
+/// created now and the bits go to it at CloseMetaFile (metafile_disk.rs); NULL when it can't be
+/// created.
 #[win32_derive::dllexport]
-pub fn CreateMetaFileA(_ctx: &mut Context, file: u32) -> HDC {
-    create_metafile(file)
+pub fn CreateMetaFileA(ctx: &mut Context, file: u32) -> HDC {
+    create_metafile(ctx, file, false)
 }
 
 // Wine: dlls/gdi32/metadc.c CreateMetaFileW
 #[win32_derive::dllexport]
-pub fn CreateMetaFileW(_ctx: &mut Context, file: u32) -> HDC {
-    create_metafile(file)
+pub fn CreateMetaFileW(ctx: &mut Context, file: u32) -> HDC {
+    create_metafile(ctx, file, true)
 }
 
-fn create_metafile(file: u32) -> HDC {
-    if file != 0 {
-        crate::faked::faked!(
-            "gdi32",
-            "CreateMetaFile to a disk file: refused (NULL), memory metafiles only"
-        );
-        return HDC::null();
-    }
-    new_meta_dc(Recorder::Wmf {
+fn create_metafile(ctx: &mut Context, file: u32, wide: bool) -> HDC {
+    let disk = if file != 0 {
+        let Some(h) = super::metafile_disk::create_file(ctx, file, wide) else {
+            return HDC::null();
+        };
+        Some(h)
+    } else {
+        None
+    };
+    let hdc = new_meta_dc(Recorder::Wmf {
         records: Vec::new(),
         slots: Vec::new(),
         max_record: 0,
-    })
+    });
+    if let Some(h) = disk {
+        super::metafile_disk::attach(ctx, hdc, h, file, wide);
+    }
+    hdc
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c CreateEnhMetaFileW. A memory metafile only (a file name is
 /// refused, NULL, logged); the reference DC, frame and description aren't kept (the header's
 /// frame is the empty one, no description).
 #[win32_derive::dllexport]
-pub fn CreateEnhMetaFileA(_ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
-    create_enh_metafile(hdc, file, rect, desc)
+pub fn CreateEnhMetaFileA(ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
+    create_enh_metafile(ctx, hdc, file, rect, desc)
 }
 
 // Wine: dlls/gdi32/emfdc.c CreateEnhMetaFileW
 #[win32_derive::dllexport]
-pub fn CreateEnhMetaFileW(_ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
-    create_enh_metafile(hdc, file, rect, desc)
+pub fn CreateEnhMetaFileW(ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
+    create_enh_metafile(ctx, hdc, file, rect, desc)
 }
 
-fn create_enh_metafile(_hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
+fn create_enh_metafile(ctx: &Context, _hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
     if file != 0 {
         crate::faked::faked!(
             "gdi32",
@@ -423,17 +467,40 @@ fn create_enh_metafile(_hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
         );
         return HDC::null();
     }
-    if rect != 0 || desc != 0 {
+    if desc != 0 {
         crate::faked::faked!(
             "gdi32",
-            "CreateEnhMetaFile: the frame rectangle and description aren't kept in the header"
+            "CreateEnhMetaFile: the description isn't kept in the header"
         );
     }
+    // Wine: dlls/gdi32/emfdc.c CreateEnhMetaFileW: the frame given, else (0, 0, -1, -1). (One
+    // that can't be read: the latter; Windows would fault.)
+    let readable = (rect != 0)
+        .then(|| crate::guest::bytes(&ctx.memory, rect, 16))
+        .flatten();
+    if rect != 0 && readable.is_none() {
+        crate::faked::faked!(
+            "gdi32",
+            "CreateEnhMetaFile with an unreadable frame: frame (0, 0, -1, -1) (Windows faults)"
+        );
+    }
+    let frame = readable
+        .map(|b| {
+            let at = |i: usize| {
+                b.get(i..i.saturating_add(4))
+                    .and_then(|v| <[u8; 4]>::try_from(v).ok())
+                    .map_or(0, i32::from_le_bytes)
+            };
+            [at(0), at(4), at(8), at(12)]
+        })
+        .unwrap_or([0, 0, -1, -1]);
     let hdc = new_meta_dc(Recorder::Emf {
         records: Vec::new(),
         nrecords: 0,
         slots: Vec::new(),
         pal_entries: Vec::new(),
+        frame,
+        bounds: [0, 0, -1, -1],
     });
     // An EMF DC draws like the display (GetDeviceCaps TECHNOLOGY DT_RASDISPLAY).
     if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
@@ -485,6 +552,8 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
                 nrecords,
                 slots,
                 pal_entries,
+                frame,
+                bounds,
             } = rec
             else {
                 return None;
@@ -507,11 +576,40 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             let mut bits = Vec::with_capacity(total);
             push_u32(&mut bits, EMR_HEADER);
             push_u32(&mut bits, EMR_HEADER_SIZE as u32);
-            for x in [0u32, 0, u32::MAX, u32::MAX] {
-                push_u32(&mut bits, x); // rclBounds: nothing drawn
+            for x in bounds {
+                push_u32(&mut bits, x as u32); // rclBounds
             }
-            for x in [0u32, 0, u32::MAX, u32::MAX] {
-                push_u32(&mut bits, x); // rclFrame
+            let caps = |i| u32::try_from(gdi32::device_caps(i)).unwrap_or(0);
+            let (w, h) = (
+                caps(gdi32::GetDeviceCapsArg::HORZRES),
+                caps(gdi32::GetDeviceCapsArg::VERTRES),
+            );
+            let (mm_w, mm_h) = (
+                w.saturating_mul(254).checked_div(960).unwrap_or(0),
+                h.saturating_mul(254).checked_div(960).unwrap_or(0),
+            );
+            // Wine: emfdc.c CloseEnhMetaFile: a frame never set (left > right) is the bounds
+            // in .01 mm (bound * szlMillimeters * 100 / szlDevice, C's truncating division).
+            let frame = if frame[0] > frame[2] {
+                let to = |v: i32, mm: u32, dev: u32| {
+                    i64::from(v)
+                        .saturating_mul(i64::from(mm))
+                        .saturating_mul(100)
+                        .checked_div(i64::from(dev))
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(0)
+                };
+                [
+                    to(bounds[0], mm_w, w),
+                    to(bounds[1], mm_h, h),
+                    to(bounds[2], mm_w, w),
+                    to(bounds[3], mm_h, h),
+                ]
+            } else {
+                frame
+            };
+            for x in frame {
+                push_u32(&mut bits, x as u32); // rclFrame
             }
             push_u32(&mut bits, ENHMETA_SIGNATURE);
             push_u32(&mut bits, 0x10000); // nVersion
@@ -525,17 +623,7 @@ fn close(hdc: HDC, want: MetaKind) -> Option<MetafileBits> {
             push_u32(&mut bits, 0); // nDescription
             push_u32(&mut bits, 0); // offDescription
             push_u32(&mut bits, npal);
-            let caps = |i| u32::try_from(gdi32::device_caps(i)).unwrap_or(0);
-            let (w, h) = (
-                caps(gdi32::GetDeviceCapsArg::HORZRES),
-                caps(gdi32::GetDeviceCapsArg::VERTRES),
-            );
-            for x in [
-                w,
-                h,
-                w.saturating_mul(254).checked_div(960).unwrap_or(0),
-                h.saturating_mul(254).checked_div(960).unwrap_or(0),
-            ] {
+            for x in [w, h, mm_w, mm_h] {
                 push_u32(&mut bits, x); // szlDevice, szlMillimeters (96 dpi)
             }
             push_u32(&mut bits, 0); // cbPixelFormat
@@ -562,7 +650,7 @@ fn add_metafile(m: MetafileBits) -> HGDIOBJ {
 }
 
 /// The bits of metafile `h` of the kind asked.
-fn bits_of(h: HGDIOBJ, enhanced: bool) -> Option<Arc<MetafileBits>> {
+pub(crate) fn bits_of(h: HGDIOBJ, enhanced: bool) -> Option<Arc<MetafileBits>> {
     match gdi32::lock().objects.get(h) {
         Some(Object::Metafile(m)) if m.enhanced == enhanced => Some(m.clone()),
         _ => None,
@@ -570,10 +658,23 @@ fn bits_of(h: HGDIOBJ, enhanced: bool) -> Option<Arc<MetafileBits>> {
 }
 
 /// Wine: dlls/gdi32/metadc.c CloseMetaFile: the metafile, the DC gone; NULL for a DC that
-/// isn't a WMF one.
+/// isn't a WMF one. A disk metafile DC's bits are written to its file, which is closed; a
+/// failed write is NULL.
 #[win32_derive::dllexport]
-pub fn CloseMetaFile(_ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
-    close(hdc, MetaKind::Wmf).map_or(HGDIOBJ::null(), add_metafile)
+pub fn CloseMetaFile(ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
+    let Some(m) = close(hdc, MetaKind::Wmf) else {
+        return HGDIOBJ::null();
+    };
+    let held = match super::metafile_disk::detach(hdc) {
+        Some(disk) => match super::metafile_disk::write_and_close(ctx, disk, &m.bits) {
+            Some(h) => h,
+            None => return HGDIOBJ::null(),
+        },
+        None => 0,
+    };
+    let hmf = add_metafile(m);
+    super::metafile_disk::hold(hmf.to_raw(), held);
+    hmf
 }
 
 /// Wine: dlls/gdi32/emfdc.c CloseEnhMetaFile.
@@ -593,8 +694,12 @@ fn delete(h: HGDIOBJ, enhanced: bool) -> bool {
 
 /// Wine: dlls/gdi32/metafile.c DeleteMetaFile.
 #[win32_derive::dllexport]
-pub fn DeleteMetaFile(_ctx: &mut Context, hmf: HGDIOBJ) -> bool {
-    delete(hmf, false)
+pub fn DeleteMetaFile(ctx: &mut Context, hmf: HGDIOBJ) -> bool {
+    let ok = delete(hmf, false);
+    if ok {
+        super::metafile_disk::release(ctx, hmf.to_raw());
+    }
+    ok
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c DeleteEnhMetaFile.
@@ -692,23 +797,54 @@ pub fn SetEnhMetaFileBits(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
     })
 }
 
-/// Wine: dlls/gdi32/metafile.c CopyMetaFileW: a copy in memory; to a disk file (`file` not
-/// NULL) is refused (NULL), logged.
+/// Wine: dlls/gdi32/metafile.c CopyMetaFileA -> CopyMetaFileW: a copy in memory, its bits
+/// also written to the file `file` names when it isn't NULL (NULL when that file can't be
+/// created); an unknown metafile is NULL with ERROR_INVALID_HANDLE.
 #[win32_derive::dllexport]
-pub fn CopyMetaFileA(_ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
-    if file != 0 {
-        crate::faked::faked!("gdi32", "CopyMetaFile to a disk file: refused (NULL)");
+pub fn CopyMetaFileA(ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
+    copy_metafile(ctx, hmf, file, false)
+}
+
+// Wine: dlls/gdi32/metafile.c CopyMetaFileW
+#[win32_derive::dllexport]
+pub fn CopyMetaFileW(ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
+    copy_metafile(ctx, hmf, file, true)
+}
+
+fn copy_metafile(ctx: &mut Context, hmf: HGDIOBJ, file: u32, wide: bool) -> HGDIOBJ {
+    let Some(m) = bits_of(hmf, false) else {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return HGDIOBJ::null();
+    };
+    if file != 0 && !super::metafile_disk::copy_to_file(ctx, file, wide, &m.bits) {
         return HGDIOBJ::null();
     }
-    match bits_of(hmf, false) {
-        Some(m) => add_metafile(MetafileBits {
+    add_metafile(MetafileBits {
+        enhanced: false,
+        bits: m.bits.clone(),
+    })
+}
+
+/// Wine: dlls/gdi32/metafile.c GetMetaFileA: the metafile in the file `file` names (NULL for
+/// a NULL name, a file that won't open or isn't a metafile: metafile_disk::read_metafile).
+#[win32_derive::dllexport]
+pub fn GetMetaFileA(ctx: &mut Context, file: u32) -> HGDIOBJ {
+    get_metafile(ctx, file, false)
+}
+
+// Wine: dlls/gdi32/metafile.c GetMetaFileW
+#[win32_derive::dllexport]
+pub fn GetMetaFileW(ctx: &mut Context, file: u32) -> HGDIOBJ {
+    get_metafile(ctx, file, true)
+}
+
+fn get_metafile(ctx: &mut Context, file: u32, wide: bool) -> HGDIOBJ {
+    match super::metafile_disk::read_metafile(ctx, file, wide) {
+        Some(bits) => add_metafile(MetafileBits {
             enhanced: false,
-            bits: m.bits.clone(),
+            bits,
         }),
-        None => {
-            crate::kernel32::set_last_error(6);
-            HGDIOBJ::null()
-        }
+        None => HGDIOBJ::null(),
     }
 }
 

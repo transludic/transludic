@@ -196,6 +196,12 @@ pub fn retrace_read(v: u8) {
     }
 }
 
+/// Waits since the last reset, the streak left as it is (svc_tests).
+#[cfg(test)]
+pub fn waits() -> u32 {
+    WAITS.get()
+}
+
 /// Waits since the last reset, and a fresh streak (svc_tests).
 #[cfg(test)]
 pub fn take_waits() -> u32 {
@@ -204,7 +210,57 @@ pub fn take_waits() -> u32 {
 }
 
 fn now_us() -> u64 {
-    host::host().time_ns().checked_div(1000).unwrap_or(0)
+    clock_ns().checked_div(1000).unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The svc tests' clock (host ns), when one is set: see `clock_ns`.
+    static TEST_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The clock idle detection, its waits and the retrace (hw.rs vga_status) read: the host's.
+/// svc_tests set their own (`set_test_clock`) so that what they assert doesn't depend on how
+/// fast the machine runs them (issue 1939: under coverage instrumentation and load, host
+/// preemptions between polls broke every spin into short runs, and a 30 ms spin never waited).
+/// The PIT keeps the host's clock: deadlines from it are taken against the host's time.
+#[inline]
+pub fn clock_ns() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = TEST_CLOCK.get() {
+        return t;
+    }
+    host::host().time_ns()
+}
+
+/// Sleep `ns` on `clock_ns`'s clock: the host's, or the test clock moves on by `ns`.
+fn sleep_ns(ns: u64) {
+    #[cfg(test)]
+    if let Some(t) = TEST_CLOCK.get() {
+        TEST_CLOCK.set(Some(t.saturating_add(ns)));
+        return;
+    }
+    host::sleep_or_input(Duration::from_nanos(ns));
+}
+
+/// Host ns until the PIT's next tick, if IRQ 0 is unmasked (the PIT runs on the host's clock).
+fn ns_to_tick() -> Option<u64> {
+    let tick = state().hw.next_tick_ns()?;
+    Some(tick.saturating_sub(host::host().time_ns()))
+}
+
+/// Run `clock_ns` from `ns` (host ns), or the host's clock again (None) (svc_tests).
+#[cfg(test)]
+pub fn set_test_clock(ns: Option<u64>) {
+    TEST_CLOCK.set(ns);
+}
+
+/// Move the test clock on by `ns` (svc_tests: a poll's own time).
+#[cfg(test)]
+pub fn advance_test_clock(ns: u64) {
+    if let Some(t) = TEST_CLOCK.get() {
+        TEST_CLOCK.set(Some(t.saturating_add(ns)));
+    }
 }
 
 /// The program did something besides polling: a frame, a file read, a key, a port write.
@@ -289,21 +345,20 @@ pub fn poll(ctx: &mut Context, what: Poll) {
 fn wait(ctx: &mut Context, what: Poll) {
     // What is already due first: the wait is for the interrupt after it.
     super::deliver_pending(ctx);
-    let now = host::host().time_ns();
-    let mut until = now.saturating_add(CONFIG.wait_us.saturating_mul(1000));
-    if let Some(tick) = state().hw.next_tick_ns() {
-        until = until.min(tick);
+    let now = clock_ns();
+    let mut ns = CONFIG.wait_us.saturating_mul(1000);
+    if let Some(tick) = ns_to_tick() {
+        ns = ns.min(tick);
     }
     if what == Poll::Retrace {
-        until = until.min(now.saturating_add(super::hw::retrace_change_in(now)));
+        ns = ns.min(super::hw::retrace_change_in(now));
     }
-    let ns = until.saturating_sub(now);
     if ns == 0 {
         return;
     }
-    host::sleep_or_input(Duration::from_nanos(ns));
+    sleep_ns(ns);
     runtime::tsc_resync();
-    let waited = host::host().time_ns().saturating_sub(now);
+    let waited = clock_ns().saturating_sub(now);
     // Input that ended the wait early is read now, not at poll_host's next 4 ms.
     if waited < ns {
         super::hw::poll_soon();
@@ -489,18 +544,18 @@ pub fn halt(ctx: &mut Context) {
         return;
     }
     let before = super::irqs_delivered();
-    let start = host::host().time_ns();
+    let start = clock_ns();
     loop {
         super::deliver_pending(ctx);
-        let now = host::host().time_ns();
+        let now = clock_ns();
         if super::irqs_delivered() != before || now.saturating_sub(start) >= 55_000_000 {
             return;
         }
-        let mut until = now.saturating_add(1_000_000);
-        if let Some(tick) = state().hw.next_tick_ns() {
-            until = until.min(tick);
+        let mut ns = 1_000_000;
+        if let Some(tick) = ns_to_tick() {
+            ns = ns.min(tick);
         }
-        host::sleep_or_input(Duration::from_nanos(until.saturating_sub(now).max(50_000)));
+        sleep_ns(ns.max(50_000));
         super::hw::poll_soon();
     }
 }
