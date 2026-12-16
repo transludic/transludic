@@ -70,6 +70,8 @@ pub struct MessageQueue {
 struct Queued {
     msg: MSG,
     bits: u32,
+    /// A hardware key message's side and VK_PACKET character (Input::retrieved_key).
+    key: super::input::KeyExtra,
 }
 
 // The QS_* kinds (GetQueueStatus, MsgWaitForMultipleObjects, PM_QS_*).
@@ -305,11 +307,11 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
     deliver_host_focus(ctx);
     let mut queue = state().message_queue.borrow_mut();
     queue.looked_at(0, true);
-    if let Some(Queued { msg, .. }) = queue.messages.pop_front() {
+    if let Some(Queued { msg, key, .. }) = queue.messages.pop_front() {
         state()
             .input
             .borrow_mut()
-            .retrieved(msg.message, msg.wParam, msg.lParam);
+            .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
         return Some((msg.message, msg.wParam, msg.lParam));
     }
     queue.quit.take().map(|m| (m.message, m.wParam, m.lParam))
@@ -417,13 +419,21 @@ impl MessageQueue {
     /// and changed bits for its kind).
     fn push_back(&mut self, msg: MSG, bits: u32) {
         self.changed |= bits;
-        self.messages.push_back(Queued { msg, bits });
+        self.messages.push_back(Queued {
+            msg,
+            bits,
+            key: Default::default(),
+        });
     }
 
     /// Queue `msg` first, of QS_* kind `bits`.
     fn push_front(&mut self, msg: MSG, bits: u32) {
         self.changed |= bits;
-        self.messages.push_front(Queued { msg, bits });
+        self.messages.push_front(Queued {
+            msg,
+            bits,
+            key: Default::default(),
+        });
     }
 
     /// The thread's pending WM_QUIT. Wine: server/queue.c post_quit_message sets
@@ -492,11 +502,11 @@ impl MessageQueue {
     }
 
     fn pop(&mut self) -> Option<MSG> {
-        if let Some(Queued { msg, .. }) = self.messages.pop_front() {
+        if let Some(Queued { msg, key, .. }) = self.messages.pop_front() {
             state()
                 .input
                 .borrow_mut()
-                .retrieved(msg.message, msg.wParam, msg.lParam);
+                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
             Some(msg)
         } else if self.quit.is_some() {
             self.quit.take()
@@ -552,6 +562,9 @@ impl MessageQueue {
         for injected in super::input::take_injected() {
             match injected {
                 super::input::Injected::Host(message, raw) => self.enqueue(message, raw),
+                super::input::Injected::Packet(message, ch) => {
+                    self.enqueue_key(message, false, Some(ch))
+                }
                 super::input::Injected::Raw(event) => self.push_raw(event),
             }
         }
@@ -565,6 +578,11 @@ impl MessageQueue {
     /// (rawinput.rs: one per event, before its legacy messages; synthesized mouse input came
     /// with its own, input.rs Injected::Raw).
     fn enqueue(&mut self, msg: host::Message, raw: bool) {
+        self.enqueue_key(msg, raw, None)
+    }
+
+    /// enqueue, for a key that is a VK_PACKET character (`packet`).
+    fn enqueue_key(&mut self, msg: host::Message, raw: bool, packet: Option<u16>) {
         if raw && let Some(event) = super::rawinput::mouse_from_host(&msg) {
             self.push_raw(event);
         }
@@ -680,6 +698,12 @@ impl MessageQueue {
         if self.window.is_none() && !quit {
             return;
         }
+        let key = match &msg {
+            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
+                super::input::KeyExtra::of_key(k, packet)
+            }
+            _ => Default::default(),
+        };
         let msg = self.msg_from_message(msg);
         if *LOG_MESSAGES {
             log::info!("{:#x?}", msg);
@@ -696,7 +720,7 @@ impl MessageQueue {
                     msg.lParam,
                 ));
             }
-            self.push_input(msg);
+            self.push_input_key(msg, key);
         }
     }
 
@@ -945,8 +969,15 @@ impl MessageQueue {
     /// Queue input message `msg`, unless its raw input device dropped legacy messages
     /// (RIDEV_NOLEGACY; Wine: server/queue.c queue_mouse_message, queue_keyboard_message).
     fn push_input(&mut self, msg: MSG) {
+        self.push_input_key(msg, Default::default())
+    }
+
+    /// push_input, for a key message that carries `key` into the key state.
+    fn push_input_key(&mut self, msg: MSG, key: super::input::KeyExtra) {
         if !super::rawinput::no_legacy(msg.message) {
-            self.push_back(msg, hardware_bits(msg.message));
+            let bits = hardware_bits(msg.message);
+            self.changed |= bits;
+            self.messages.push_back(Queued { msg, bits, key });
         }
     }
 
@@ -1081,7 +1112,14 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
         m if m == WM::SYSKEYDOWN as u32 => WM_SYSCHAR,
         _ => return true,
     };
-    let Some(ch) = char_for_key(msg.wParam as u8) else {
+    // A VK_PACKET key's character is the KEYEVENTF_UNICODE input's (none for a keybd_event of
+    // VK_PACKET); the message carries only VK_PACKET (Windows: tests/input.c 1206-1213, 1566-1570).
+    let ch = if msg.wParam == super::input::VK_PACKET as u32 {
+        state().input.borrow().packet_char()
+    } else {
+        char_for_key(msg.wParam as u8).map(u16::from)
+    };
+    let Some(ch) = ch else {
         return true;
     };
     // The character is the next message the app gets: Windows retrieves posted messages
@@ -1404,11 +1442,11 @@ fn peek_message(
         .position(|q| in_range(q.msg.message) && for_hwnd(q.msg.hwnd));
     match found {
         Some(i) if remove => {
-            let msg = queue.messages.remove(i).unwrap().msg;
+            let Queued { msg, key, .. } = queue.messages.remove(i).unwrap();
             state()
                 .input
                 .borrow_mut()
-                .retrieved(msg.message, msg.wParam, msg.lParam);
+                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
             Some(msg)
         }
         Some(i) => Some(queue.messages[i].msg),
