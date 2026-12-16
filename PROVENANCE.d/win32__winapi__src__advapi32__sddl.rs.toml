@@ -1,0 +1,13 @@
+# win32/winapi/src/advapi32/sddl.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/advapi32/sddl.rs"
+class = "wine-port"
+scope = "file"
+functions = ["parse_token", "get_sid_size", "parse_sid", "parse_acl_flags", "parse_ace_type", "parse_ace_flag", "parse_ace_flags", "parse_ace_right", "parse_ace_rights", "parse_acl", "parse_sd", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "ConvertStringSecurityDescriptorToSecurityDescriptorA"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/sechost/security.c", "wine-12.0-rc1 dlls/advapi32/security.c"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; wcstoul written from C99 7.20.1.4 (not Wine's); object/conditional ACEs, unknown SID constants and domain-relative RIDs faked!"
+pending = "advsddl-fixes"
