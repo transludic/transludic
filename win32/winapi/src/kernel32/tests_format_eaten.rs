@@ -5,7 +5,7 @@
 // provenance: wine-data dlls/kernel32/tests/format_msg.c (test expectations)
 
 use super::*;
-use crate::test_util::context;
+use crate::test_util::{context, in_own_process};
 
 const FROM_STRING: u32 = 0x400;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -24,7 +24,17 @@ fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
 
 #[test]
 fn va_list_args_stay_eaten_on_overflow() {
+    in_own_process(
+        concat!(module_path!(), "::va_list_args_stay_eaten_on_overflow"),
+        body,
+    );
+}
+
+fn body() {
     let mut ctx = context();
+    init_state(0x40_0000, 0..0);
+    // A process heap in the 64 KB test memory, above the strings.
+    lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
     put_w(&mut ctx, SRC, "%1!s! %2!s!");
     put_w(&mut ctx, EATEN, "eaten");
     put_w(&mut ctx, UNUSED, "unused");

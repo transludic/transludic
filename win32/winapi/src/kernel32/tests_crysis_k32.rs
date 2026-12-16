@@ -187,7 +187,7 @@ fn get_date_format_w_as_wine() {
         ctx.memory.write::<u16>(fmt + 2 * i as u32, u);
     }
     let lcid = 0x0409;
-    let mut run = |ctx: &mut runtime::Context, f: [u16; 8]| {
+    let run = |ctx: &mut runtime::Context, f: [u16; 8]| {
         for (i, v) in f.iter().enumerate() {
             ctx.memory.write::<u16>(st + 2 * i as u32, *v);
         }
