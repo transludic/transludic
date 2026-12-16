@@ -7,7 +7,6 @@ use runtime::Context;
 
 const WSAENOTSOCK: u32 = 10038;
 const WSAEFAULT: u32 = 10014;
-const WSAEINVAL: u32 = 10022;
 const WSANO_DATA: u32 = 11004;
 /// ERROR_INVALID_PARAMETER as Winsock names it (WSA_INVALID_PARAMETER).
 const WSA_INVALID_PARAMETER: u32 = 87;
@@ -80,7 +79,7 @@ pub fn ordinal56(ctx: &mut Context, port: i32, proto: u32) -> u32 {
 /// AcceptEx. Without a network no socket exists: mswsock asks the acceptor for ws2_32's
 /// AcceptEx through WSAIoctl, which fails with WSAENOTSOCK, and AcceptEx returns FALSE with
 /// that error, the OVERLAPPED untouched. On the null network the sockets exist: the arguments
-/// are checked as ws2_32's AcceptEx checks them and the accept stays pending, since nobody else
+/// are checked as ws2_32's AcceptEx checks them (a NULL buffer: WSAEFAULT, as on Windows) and the accept stays pending, since nobody else
 /// is on that network to connect (faked: Wine accepts a real connection).
 // provenance: wine-informed dlls/mswsock/mswsock.c AcceptEx
 // Wine: dlls/mswsock/mswsock.c AcceptEx (get_fn_pointers(acceptor); no acceptex_fn: FALSE); dlls/ws2_32/socket.c WS2_AcceptEx
@@ -96,12 +95,33 @@ pub fn AcceptEx(
     lpdwBytesReceived: u32,
     lpOverlapped: u32,
 ) -> i32 {
-    let _ = (sListenSocket, sAcceptSocket, dwReceiveDataLength);
-    let _ = (dwLocalAddressLength, lpdwBytesReceived);
+    let _ = (
+        sListenSocket,
+        sAcceptSocket,
+        dwReceiveDataLength,
+        dwLocalAddressLength,
+    );
     if !null() {
         crate::kernel32::set_last_error(WSAENOTSOCK);
         return 0;
     }
+    accept_ex_null(
+        ctx,
+        lpOutputBuffer,
+        dwRemoteAddressLength,
+        lpdwBytesReceived,
+        lpOverlapped,
+    )
+}
+
+/// AcceptEx on the null network: the argument checks, then pending.
+fn accept_ex_null(
+    ctx: &mut Context,
+    lpOutputBuffer: u32,
+    dwRemoteAddressLength: u32,
+    lpdwBytesReceived: u32,
+    lpOverlapped: u32,
+) -> i32 {
     // Wine: dlls/ws2_32/socket.c WS2_AcceptEx (the checks, in its order)
     if lpOverlapped == 0 {
         crate::kernel32::set_last_error(WSA_INVALID_PARAMETER);
@@ -115,8 +135,11 @@ pub fn AcceptEx(
         crate::kernel32::set_last_error(WSAEFAULT);
         return 0;
     }
+    // A NULL buffer is WSAEFAULT on Windows (Wine's sock.c test_AcceptEx "AcceptEx on NULL
+    // buffer", todo_wine: Wine's WS2_AcceptEx gives WSAEINVAL); Microsoft's answer, as for
+    // GetAcceptExSockaddrs below.
     if lpOutputBuffer == 0 {
-        crate::kernel32::set_last_error(WSAEINVAL);
+        crate::kernel32::set_last_error(WSAEFAULT);
         return 0;
     }
     if dwRemoteAddressLength == 0 {
@@ -127,6 +150,12 @@ pub fn AcceptEx(
         "wsock32",
         "AcceptEx on the null network: stays pending (ERROR_IO_PENDING), nobody can connect (Wine accepts a real connection)"
     );
+    // *lpdwBytesReceived = InternalHigh, 0 while pending (WS2_AcceptEx: `if (ret_len)`).
+    if lpdwBytesReceived != 0
+        && !crate::guest::write_user(&mut ctx.memory, lpdwBytesReceived, &0u32.to_le_bytes())
+    {
+        crate::guest::bad_pointer("AcceptEx", lpdwBytesReceived);
+    }
     crate::kernel32::set_last_error(ERROR_IO_PENDING);
     0
 }

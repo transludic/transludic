@@ -103,3 +103,86 @@ fn get_accept_ex_sockaddrs_overflow_writes_nothing() {
     );
     assert_eq!(ctx.memory.read::<[u32; 4]>(0x3000), [0xdead_beef; 4]);
 }
+
+/// The null network's AcceptEx (THESEUS_NET=null; its branch, called directly). Wine's sock.c
+/// test_AcceptEx: a NULL OVERLAPPED is WSA_INVALID_PARAMETER (WS2_AcceptEx); "AcceptEx on NULL
+/// buffer" is FALSE with WSAEFAULT on Windows (todo_wine: Wine gives WSAEINVAL), the OVERLAPPED
+/// STATUS_PENDING either way; "too small local address size" is FALSE with ERROR_IO_PENDING and
+/// STATUS_PENDING; a remote size of 0 is WSAEFAULT (WS2_AcceptEx). Pending, *lpdwBytesReceived is
+/// InternalHigh, 0 (WS2_AcceptEx: `if (ret_len) *ret_len = overlapped->InternalHigh`).
+#[test]
+fn accept_ex_null_network() {
+    let mut ctx = crate::test_util::context();
+    let (ovl, bytes, buf) = (0x3000, 0x3100, 0x2000);
+    let sz = 16 + 16; // sizeof(struct sockaddr_in) + 16
+    let reset = |ctx: &mut Context| {
+        ctx.memory.write::<[u32; 5]>(ovl, [0xdead_beef; 5]);
+        ctx.memory.write::<u32>(bytes, 0xdead_beef);
+        crate::kernel32::set_last_error(0);
+    };
+
+    reset(&mut ctx);
+    assert_eq!(accept_ex_null(&mut ctx, buf, sz, bytes, 0), 0);
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 87);
+
+    reset(&mut ctx);
+    assert_eq!(accept_ex_null(&mut ctx, 0, sz, bytes, ovl), 0);
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 10014); // WSAEFAULT
+    assert_eq!(ctx.memory.read::<u32>(ovl), 0x103); // STATUS_PENDING
+
+    reset(&mut ctx);
+    assert_eq!(accept_ex_null(&mut ctx, buf, 0, bytes, ovl), 0);
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 10014);
+    assert_eq!(ctx.memory.read::<u32>(ovl), 0x103);
+
+    reset(&mut ctx);
+    assert_eq!(accept_ex_null(&mut ctx, buf, sz, bytes, ovl), 0);
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 997); // ERROR_IO_PENDING
+    assert_eq!(ctx.memory.read::<[u32; 2]>(ovl), [0x103, 0]);
+    assert_eq!(ctx.memory.read::<u32>(bytes), 0);
+
+    // A NULL lpdwBytesReceived is allowed.
+    reset(&mut ctx);
+    assert_eq!(accept_ex_null(&mut ctx, buf, sz, 0, ovl), 0);
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 997);
+}
+
+/// getservbyname/getservbyport on the null network: NULL with WSANO_DATA (11004), Wine's
+/// getservbyname when it can't read the services file (dlls/ws2_32/protocol.c). Coverage of the
+/// null-network branch; no Wine test checks it.
+#[test]
+fn no_services_is_wsano_data() {
+    crate::kernel32::set_last_error(0);
+    assert_eq!(no_services(), 0);
+    let mut ctx = crate::test_util::context();
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 11004);
+}
+
+/// gethostbyaddr on the null network: the hostent for "localhost", AF_INET, 4-byte addresses,
+/// no aliases, one address 127.0.0.1 (Microsoft's hostent layout). Coverage of the null-network
+/// branch; Wine's ws2_32 tests have no gethostbyaddr check.
+#[test]
+fn null_network_hostent_is_localhost() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::null_network_hostent_is_localhost"),
+        || {
+            let mut ctx = crate::test_util::context();
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+            let h = localhost_hostent(&mut ctx);
+            assert_ne!(h, 0);
+            let name = ctx.memory.read::<u32>(h);
+            assert_eq!(ctx.memory.read::<[u8; 10]>(name), *b"localhost\0");
+            let aliases = ctx.memory.read::<u32>(h + 4);
+            assert_eq!(ctx.memory.read::<u32>(aliases), 0);
+            assert_eq!(ctx.memory.read::<u16>(h + 8), 2); // AF_INET
+            assert_eq!(ctx.memory.read::<u16>(h + 10), 4);
+            let list = ctx.memory.read::<u32>(h + 12);
+            let addr = ctx.memory.read::<u32>(list);
+            assert_eq!(ctx.memory.read::<[u8; 4]>(addr), [127, 0, 0, 1]);
+            assert_eq!(ctx.memory.read::<u32>(list + 4), 0);
+            // Allocated once: a second lookup is the same hostent.
+            assert_eq!(localhost_hostent(&mut ctx), h);
+        },
+    );
+}
