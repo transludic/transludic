@@ -286,7 +286,7 @@ pub fn get_surface_desc(ctx: &mut Context, this: u32, out: u32) -> DD {
 /// its size) is DDERR_INVALIDPARAMS; a surface already locked, or with its GetDC DC out, is
 /// DDERR_SURFACEBUSY (wined3d's map); then the surface's description, by size, with lpSurface at the rectangle's first
 /// pixel. IDirectDrawSurface .. 3 get it as a DDSURFACEDESC (ddraw_surface_lock_ddsd).
-pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> DD {
+pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
@@ -324,13 +324,14 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     if !put_u32(ctx, "IDirectDrawSurface::Lock", out.wrapping_add(36), 0) {
         return DD::ERR_INVALIDPARAMS;
     }
-    let (width, height, bpp, pitch) = {
+    let (width, height, bpp, pitch, dxt) = {
         let s = s.borrow();
         (
             s.width,
             s.height,
             s.bytes_per_pixel,
-            s.desc.lPitch_dwLinearSize,
+            s.stride(),
+            s.dxt_block(),
         )
     };
     let r = if rect != 0 {
@@ -366,11 +367,19 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     crate::d3dim::bridge::before_cpu_read(ctx, this);
     let mut sb = s.borrow_mut();
     sb.locked = true;
+    // DDLOCK_READONLY.
+    sb.lock_readonly = flags & 0x10 != 0;
     let base = sb.lock(&mut ctx.memory);
-    let offset = r.map_or(0, |r| {
-        (r.top as u32)
+    // A DXTn surface's rect starts at the block holding its top-left pixel (Wine: wined3d's
+    // map of a box in a block format, (top / block height) x row pitch + (left / block width)
+    // x block bytes).
+    let offset = r.map_or(0, |r| match dxt {
+        Some(block) => (r.top as u32 >> 2)
             .wrapping_mul(pitch)
-            .wrapping_add((r.left as u32).wrapping_mul(bpp))
+            .wrapping_add((r.left as u32 >> 2).wrapping_mul(block)),
+        None => (r.top as u32)
+            .wrapping_mul(pitch)
+            .wrapping_add((r.left as u32).wrapping_mul(bpp)),
     });
     // The surface's own description (`desc`): a primary whose depth a mode change made differ
     // is lost and refused above (issue 1622), so its mode_format never reaches Lock.
@@ -413,9 +422,13 @@ pub fn unlock(ctx: &mut Context, this: u32) -> DD {
         return DD::ERR_NOTLOCKED;
     }
     s.locked = false;
+    let readonly = std::mem::take(&mut s.lock_readonly);
     drop(s);
-    // The guest copy is the newer one now (d3dim bridge).
-    crate::d3dim::bridge::after_cpu_write(this);
+    // The guest copy is the newer one now (d3dim bridge), unless the lock was read-only
+    // (Wine: wined3d_texture_unmap invalidates nothing for a read-only map).
+    if !readonly {
+        crate::d3dim::bridge::after_cpu_write(this);
+    }
     let (s, _) = surf!("Unlock", this);
     // unlock presents window-backed surfaces itself.
     s.borrow_mut().unlock(&mut ctx.memory);
@@ -1626,7 +1639,8 @@ fn depth_fill_value(dst: &SurfRc, fill: u32) -> u32 {
 fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
     let mut d = dst.borrow_mut();
     let bpp = d.bytes_per_pixel as usize;
-    let r = rect.clip_to_size(d.width, d.height);
+    // Within the pixels' rows (a DXTn surface's are its block rows: raw bytes, never decoded).
+    let r = rect.clip_to_size(d.width, d.rows());
     if r.left >= r.right || r.top >= r.bottom {
         return;
     }
@@ -1696,8 +1710,14 @@ fn stretch(
         let bpp = s.bytes_per_pixel as usize;
         let base = s.lock(&mut ctx.memory);
         let stride = s.stride() as usize;
+        // Within the pixels' rows (a DXTn surface's are its block rows: raw bytes, never
+        // decoded).
+        let src_rows = s.rows() as usize;
         let mut rows = Vec::with_capacity(sw.saturating_mul(sh).saturating_mul(bpp));
         for y in sr.top..sr.bottom {
+            if y as usize >= src_rows {
+                break;
+            }
             let at = (base as usize)
                 .wrapping_add((y as usize).wrapping_mul(stride))
                 .wrapping_add((sr.left as usize).wrapping_mul(bpp));
@@ -1729,8 +1749,12 @@ fn stretch(
     }
     let base = d.lock(&mut ctx.memory) as usize;
     let stride = d.stride() as usize;
+    let dst_rows = d.rows() as usize;
     let src_row_bytes = sw.saturating_mul(bpp);
     for y in 0..dh {
+        if (dr.top as usize).saturating_add(y) >= dst_rows {
+            break;
+        }
         let mut sy = y.saturating_mul(sh).checked_div(dh).unwrap_or(0);
         if ddfx & DDBLTFX_MIRRORUPDOWN != 0 {
             sy = sh.saturating_sub(1).saturating_sub(sy);
@@ -1771,6 +1795,10 @@ fn stretch(
     }
     Ok(())
 }
+
+/// Flips that fed the audio mixer (dsound::pump), for the tests.
+#[cfg(test)]
+pub(crate) static FLIP_PUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// IDirectDrawSurface*::Flip. Wine: dlls/ddraw/surface.c ddraw_surface1_Flip: the surface itself
 /// as the target, or one that isn't a flippable front buffer (DDSCAPS_FLIP with FRONTBUFFER or
@@ -1856,14 +1884,30 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
         let addrs: Vec<u32> = ring.iter().map(|c| c.borrow().addr).collect();
         crate::d3dim::bridge::flip_rotated(ctx, &addrs);
     }
-    // A front buffer Direct3D drew is shown from GL, without reading it back (d3dim bridge).
-    let front = s.borrow().addr;
-    if !crate::d3dim::bridge::present_from_gpu(ctx, front) {
-        s.borrow_mut().present(&mut ctx.memory);
+    // Only a primary chain's flip reaches the screen (Wine: ddraw_surface1_Flip updates the front
+    // buffer only for DDSCAPS_PRIMARYSURFACE); a texture or offscreen chain just rotates.
+    let (primary, texture) = {
+        let sb = s.borrow();
+        (
+            caps_has(&sb, DDSCAPS::PRIMARYSURFACE),
+            caps_has(&sb, DDSCAPS::TEXTURE),
+        )
+    };
+    if primary {
+        // A front buffer Direct3D drew is shown from GL, without reading it back (d3dim bridge).
+        let front = s.borrow().addr;
+        if !crate::d3dim::bridge::present_from_gpu(ctx, front) {
+            s.borrow_mut().present(&mut ctx.memory);
+        }
     }
     // A frame flip is the one thing a game does every frame no matter what it's doing, so it's
-    // where the audio mixer is fed.
-    crate::dsound::pump(ctx);
+    // where the audio mixer is fed. Not on a texture chain's flip: a program may flip those
+    // several times a frame, in the middle of its own work, and the pump runs timer callbacks.
+    if !texture {
+        #[cfg(test)]
+        FLIP_PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::dsound::pump(ctx);
+    }
     DD::OK
 }
 
@@ -1899,6 +1943,26 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
         return r;
     }
     let (sb, ab) = (s.borrow(), a.borrow());
+    // Windows: a Z-buffer attached to one surface attaches to another as well, which then
+    // draws with it too (ddraw2.c test_edge_antialiasing 12379 and ddraw4.c 14504, todo_wine:
+    // Wine's first_attached check answers DDERR_SURFACEALREADYATTACHED).
+    let here = sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
+        || sb.attached.as_ref().is_some_and(|e| Rc::ptr_eq(e, &a));
+    if ab.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
+        && ab.explicit.is_empty()
+        && ab.primary.as_ref().is_some_and(|p| !Rc::ptr_eq(p, &s))
+        && !here
+    {
+        let key = sb.addr;
+        drop((sb, ab));
+        surface_addref(attach);
+        a.borrow_mut()
+            .extra_parents
+            .push((Rc::downgrade(&s), key, attach));
+        s.borrow_mut().explicit.push(a.clone());
+        crate::d3dim::bridge::attached(ctx, this, attach);
+        return DD::OK;
+    }
     // Wine: "already attached somewhere": `next_attached` (something is attached to it: ddraw2.c
     // test_surface_attachment 7129, the reverse of a live attachment; issue 1581) or
     // `first_attached != Surf` (it is attached to another surface).
@@ -1917,6 +1981,19 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     // A Z-buffer on a Direct3D device's render target becomes its depth buffer (d3dim).
     crate::d3dim::bridge::attached(ctx, this, attach);
     DD::OK
+}
+
+/// A Z-buffer detached from (or outliving) its first surface: the next surface it is attached
+/// to (extra_parents) becomes its first, so `primary` and `attached_by` stay its attachment.
+pub(crate) fn promote_extra_parent(z: &mut crate::ddraw::Surface) {
+    while !z.extra_parents.is_empty() {
+        let (p, _, by) = z.extra_parents.remove(0);
+        if let Some(p) = p.upgrade() {
+            z.primary = Some(p);
+            z.attached_by = Some(by);
+            return;
+        }
+    }
 }
 
 // provenance: wine-informed dlls/ddraw/surface.c complex_array[0] (LGPL-2.1-or-later)
@@ -2006,12 +2083,29 @@ fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> D
     let Some(pos) = pos else {
         return DD::ERR_CANNOTDETACHSURFACE;
     };
+    // A further render target of a Z-buffer (extra_parents): its own attachment goes.
+    let key = s.borrow().addr;
+    let extra = a.borrow().extra_parents.iter().position(|x| x.1 == key);
+    if let Some(i) = extra {
+        if a.borrow().extra_parents.get(i).map(|x| x.2) != Some(attach) {
+            return DD::ERR_SURFACENOTATTACHED;
+        }
+        s.borrow_mut().explicit.remove(pos);
+        a.borrow_mut().extra_parents.remove(i);
+        crate::ddraw::ddraw::release_surface(ctx, attach);
+        crate::d3dim::bridge::detached(ctx, this, attach);
+        return DD::OK;
+    }
     if a.borrow().attached_by != Some(attach) {
         return DD::ERR_SURFACENOTATTACHED;
     }
     s.borrow_mut().explicit.remove(pos);
-    a.borrow_mut().primary = None;
-    a.borrow_mut().attached_by = None;
+    {
+        let mut ab = a.borrow_mut();
+        ab.primary = None;
+        ab.attached_by = None;
+        promote_extra_parent(&mut ab);
+    }
     crate::ddraw::ddraw::release_surface(ctx, attach);
     crate::d3dim::bridge::detached(ctx, this, attach);
     DD::OK

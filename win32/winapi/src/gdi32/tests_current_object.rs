@@ -33,3 +33,35 @@ fn current_palette_and_extpen() {
         },
     );
 }
+
+/// The default palette is a stock object however it is first made: here a new DC's OBJ_PAL
+/// before any GetStockObject, then DeleteObject (TRUE, kept: Wine's system objects,
+/// gdiobj.c test_GetCurrentObject deletes nothing stock). A WMF DC's OBJ_PAL is NULL (issue
+/// 1861; Wine's metafile DCs have no DC attributes for NtGdiGetDCObject).
+#[test]
+fn default_palette_stock_and_wmf_palette() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::default_palette_stock_and_wmf_palette"),
+        || {
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x38_0000, 0x4_0000);
+            crate::kernel32::mappings().set_limit(4 << 20);
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let pal = gdi32::GetCurrentObject(ctx, hdc, OBJ_PAL);
+            assert!(!pal.is_null());
+            assert!(gdi32::DeleteObject(ctx, pal));
+            assert_eq!(
+                gdi32::GetStockObject(ctx, Ok(GetStockObjectArg::DEFAULT_PALETTE)),
+                pal
+            );
+            assert_eq!(gdi32::GetCurrentObject(ctx, hdc, OBJ_PAL), pal);
+            assert_eq!(gdi32::GetPaletteEntries(ctx, pal, 0, 1, 0x3f_0000), 1);
+
+            let wmf = gdi32::CreateMetaFileA(ctx, 0);
+            assert!(!wmf.is_null());
+            assert!(gdi32::GetCurrentObject(ctx, wmf, OBJ_PAL).is_null());
+        },
+    );
+}

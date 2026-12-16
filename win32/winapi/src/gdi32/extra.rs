@@ -17,10 +17,10 @@ pub fn CreateSolidBrush(_ctx: &mut Context, color: COLORREF) -> HGDIOBJ {
 }
 
 // Wine: dlls/win32u/brush.c NtGdiCreatePatternBrushInternal -> create_brush (BS_PATTERN): NULL
-// for a handle that isn't a bitmap; the pattern isn't drawn (faked in gdi32::pattern_brush).
+// for a handle that isn't a bitmap; else the bitmap's image is copied (gdi32::pattern_brush).
 #[win32_derive::dllexport]
-pub fn CreatePatternBrush(_ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
-    gdi32::pattern_brush(hbm)
+pub fn CreatePatternBrush(ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
+    gdi32::pattern_brush(&ctx.memory, hbm)
 }
 
 /// A w x h bitmap of 32-bit pixels on the process heap; NULL when its size overflows
