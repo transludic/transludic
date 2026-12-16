@@ -1421,42 +1421,6 @@ pub(crate) fn profile_file(file: &str) -> Option<String> {
     })
 }
 
-/// Wine: dlls/kernel32/profile.c PROFILE_CopyEntry: the value copied into a buffer of `len`
-/// units (at most len - 1 and a terminator), without a pair of matching surrounding quotes
-/// (' or "): the opening one is skipped, the closing one dropped when the copy kept it.
-pub(crate) fn profile_copy_entry(value: &str, len: usize) -> String {
-    let units: Vec<char> = value.chars().collect();
-    let mut v: &[char] = &units;
-    let mut quoted = false;
-    if let [q @ ('\'' | '"'), _, ..] = v
-        && v.last() == Some(q)
-    {
-        quoted = true;
-        v = v.get(1..).unwrap_or(&[]);
-    }
-    let n = v.len().min(len.saturating_sub(1));
-    let mut out: Vec<char> = v.get(..n).unwrap_or(v).to_vec();
-    if quoted && len >= v.len() {
-        out.pop();
-    }
-    out.into_iter().collect()
-}
-
-/// GetPrivateProfileIntW's number. Wine: dlls/kernel32/profile.c GetPrivateProfileIntW: no
-/// value or an empty one is the default; otherwise RtlUnicodeStringToInteger base 0
-/// (dlls/ntdll/rtlstr.c): leading characters up to ' ' skipped, one sign, a 0b/0o/0x prefix,
-/// then digits of the base until the first that isn't one (no digits: 0), wrapping in 32 bits.
-pub(crate) fn profile_int(value: Option<&str>, default: i32) -> i32 {
-    // Wine reads the value into a WCHAR buffer[30] (PROFILE_CopyEntry).
-    let Some(v) = value
-        .map(|v| profile_copy_entry(v, 30))
-        .filter(|v| !v.is_empty())
-    else {
-        return default;
-    };
-    rtl_unicode_string_to_integer(&v)
-}
-
 /// RtlUnicodeStringToInteger base 0 (dlls/ntdll/rtlstr.c), as GetPrivateProfileIntW reads a
 /// value: leading characters up to ' ' skipped, one sign, a 0b/0o/0x prefix, then digits of the
 /// base until the first that isn't one (no digits: 0), wrapping in 32 bits.

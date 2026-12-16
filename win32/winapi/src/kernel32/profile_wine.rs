@@ -74,6 +74,7 @@ struct Profile {
     bare: bool,
 }
 
+// provenance: wine-port dlls/kernel32/profile.c PROFILE_isspaceW (LGPL-2.1-or-later)
 /// PROFILE_isspaceW: ^Z (DOS EOF) is a space too.
 fn is_space(c: u16) -> bool {
     (0x09..=0x0d).contains(&c) || c == 0x1a || c == 0x20
@@ -94,6 +95,7 @@ fn until_nul(s: &[u16]) -> &[u16] {
     s.get(..n).unwrap_or(s)
 }
 
+// provenance: wine-port dlls/kernel32/profile.c profile_trim_spaces (LGPL-2.1-or-later)
 /// `s` without leading and trailing PROFILE_isspaceW (profile_trim_spaces).
 fn trim(s: &[u16]) -> &[u16] {
     let start = s.iter().position(|&c| !is_space(c)).unwrap_or(s.len());
@@ -602,11 +604,13 @@ fn get_section(
     }
     buf.set(at, 0);
     if len <= 1 {
-        // The last string cut short and followed by two NULs: cchReturnBuffer - 2.
+        // The last string cut short and followed by two NULs: cchReturnBuffer - 2. (A len
+        // under 2: 0, where Wine wraps to 0xFFFFFFFF/0xFFFFFFFE after writing buffer[-1]; the
+        // stores keep to nSize.)
         buf.set(at.saturating_sub(1), 0);
-        return oldlen.wrapping_sub(2);
+        return oldlen.saturating_sub(2);
     }
-    oldlen.wrapping_sub(len)
+    oldlen.saturating_sub(len)
 }
 
 // provenance: wine-port dlls/kernel32/profile.c PROFILE_GetSectionNames (LGPL-2.1-or-later)
@@ -778,6 +782,7 @@ fn write_section_w(
     ret && flush(&mut p)
 }
 
+// provenance: wine-port dlls/kernel32/profile.c get_hex_byte (LGPL-2.1-or-later)
 /// get_hex_byte: two hex digits (either case), or None.
 fn hex_byte(p: &[u16]) -> Option<u8> {
     let digit = |c: u16| -> Option<u8> {
@@ -892,18 +897,32 @@ fn w_arg(ctx: &Context, addr: u32) -> Option<WStr> {
     Some(out)
 }
 
-/// The units `buf` wrote, stored at guest `addr` (a bad pointer faults: guest::bad_pointer).
-fn store_w(ctx: &mut Context, call: &str, addr: u32, buf: &Buf) {
-    let bytes: Vec<u8> = buf.v.iter().flat_map(|u| u.to_le_bytes()).collect();
-    if !crate::guest::write_bytes(&mut ctx.memory, addr, &bytes) {
-        crate::guest::bad_pointer(call, addr);
-    }
+/// The units `buf` wrote, stored at guest `addr`, at most `cap` (the caller's nSize) of them:
+/// Wine's PROFILE_GetSection writes buffer[0] and buffer[1] for any len, and buffer[-1] for a len
+/// under 2; Windows writes nothing past nSize, nor here. False for a bad pointer (Wine and
+/// Windows fault: guest::bad_pointer, ERROR_NOACCESS).
+fn store_w(ctx: &mut Context, call: &str, addr: u32, buf: &Buf, cap: u32) -> bool {
+    let bytes: Vec<u8> = buf
+        .v
+        .iter()
+        .take(cap as usize)
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    store_a(ctx, call, addr, &bytes, bytes.len() as u32)
 }
 
-fn store_a(ctx: &mut Context, call: &str, addr: u32, bytes: &[u8]) {
+/// `bytes` stored at guest `addr`, at most `cap` (the caller's nSize) of them; false for a bad
+/// pointer (guest::bad_pointer).
+fn store_a(ctx: &mut Context, call: &str, addr: u32, bytes: &[u8], cap: u32) -> bool {
+    let bytes = bytes.get(..cap as usize).unwrap_or(bytes);
+    if bytes.is_empty() {
+        return true;
+    }
     if !crate::guest::write_bytes(&mut ctx.memory, addr, bytes) {
         crate::guest::bad_pointer(call, addr);
+        return false;
     }
+    true
 }
 
 /// WideCharToMultiByte(CP_ACP) of `units` into `cap` bytes: the bytes that fit, and whether
@@ -992,7 +1011,15 @@ pub fn GetPrivateProfileStringA(
             out = all;
         }
     }
-    store_a(ctx, "GetPrivateProfileStringA", lpReturnedString, &out);
+    if !store_a(
+        ctx,
+        "GetPrivateProfileStringA",
+        lpReturnedString,
+        &out,
+        nSize,
+    ) {
+        return 0;
+    }
     ret
 }
 
@@ -1022,7 +1049,15 @@ pub fn GetPrivateProfileStringW(
         nSize,
         file.as_deref(),
     );
-    store_w(ctx, "GetPrivateProfileStringW", lpReturnedString, &buf);
+    if !store_w(
+        ctx,
+        "GetPrivateProfileStringW",
+        lpReturnedString,
+        &buf,
+        nSize,
+    ) {
+        return 0;
+    }
     ret
 }
 
@@ -1075,7 +1110,9 @@ pub fn GetProfileStringW(
         nSize,
         Some(&win_ini()),
     );
-    store_w(ctx, "GetProfileStringW", lpReturnedString, &buf);
+    if !store_w(ctx, "GetProfileStringW", lpReturnedString, &buf, nSize) {
+        return 0;
+    }
     ret
 }
 
@@ -1185,7 +1222,7 @@ pub fn GetPrivateProfileSectionA(
         return 0;
     }
     let (section, file) = (a_arg(ctx, lpAppName), a_arg(ctx, lpFileName));
-    let len2 = nSize.wrapping_mul(2);
+    let len2 = nSize.saturating_mul(2);
     let mut buf = Buf::new();
     let mut retw = section_w(section.as_deref(), &mut buf, len2, file.as_deref());
     let mut out: Vec<u8>;
@@ -1201,8 +1238,8 @@ pub fn GetPrivateProfileSectionA(
         let (bytes, fits) = to_ansi(units, nSize as usize);
         out = bytes;
         if !fits || out.len() == nSize as usize {
-            // Overflow: cut, two NULs at the end.
-            ret = nSize.wrapping_sub(2);
+            // Overflow: cut, two NULs at the end (nSize under 2: 0, where Wine's wraps).
+            ret = nSize.saturating_sub(2);
             if let Some(b) = out.get_mut(nSize.wrapping_sub(2) as usize) {
                 *b = 0;
             }
@@ -1216,7 +1253,15 @@ pub fn GetPrivateProfileSectionA(
         out = vec![0, 0];
         ret = 0;
     }
-    store_a(ctx, "GetPrivateProfileSectionA", lpReturnedString, &out);
+    if !store_a(
+        ctx,
+        "GetPrivateProfileSectionA",
+        lpReturnedString,
+        &out,
+        nSize,
+    ) {
+        return 0;
+    }
     ret
 }
 
@@ -1236,7 +1281,15 @@ pub fn GetPrivateProfileSectionW(
     let (section, file) = (w_arg(ctx, lpAppName), w_arg(ctx, lpFileName));
     let mut buf = Buf::new();
     let ret = section_w(section.as_deref(), &mut buf, nSize, file.as_deref());
-    store_w(ctx, "GetPrivateProfileSectionW", lpReturnedString, &buf);
+    if !store_w(
+        ctx,
+        "GetPrivateProfileSectionW",
+        lpReturnedString,
+        &buf,
+        nSize,
+    ) {
+        return 0;
+    }
     ret
 }
 
@@ -1287,6 +1340,7 @@ pub fn GetPrivateProfileSectionNamesA(
             "GetPrivateProfileSectionNamesA",
             lpszReturnBuffer,
             &[0],
+            nSize,
         );
         return 0;
     }
@@ -1307,22 +1361,28 @@ pub fn GetPrivateProfileSectionNamesA(
         } else {
             bytes
         };
-        store_a(
+        if !store_a(
             ctx,
             "GetPrivateProfileSectionNamesA",
             lpszReturnBuffer,
             &out,
-        );
+            nSize,
+        ) {
+            return 0;
+        }
         ret
     } else {
         let mut out = bytes;
         out.push(0); // buffer[size - 1]
-        store_a(
+        if !store_a(
             ctx,
             "GetPrivateProfileSectionNamesA",
             lpszReturnBuffer,
             &out,
-        );
+            nSize,
+        ) {
+            return 0;
+        }
         nSize.saturating_sub(2)
     }
 }
@@ -1341,12 +1401,15 @@ pub fn GetPrivateProfileSectionNamesW(
     let file = w_arg(ctx, lpFileName);
     let mut buf = Buf::new();
     let ret = section_names_w(&mut buf, nSize, file.as_deref());
-    store_w(
+    if !store_w(
         ctx,
         "GetPrivateProfileSectionNamesW",
         lpszReturnBuffer,
         &buf,
-    );
+        nSize,
+    ) {
+        return 0;
+    }
     ret
 }
 
@@ -1458,22 +1521,33 @@ pub fn WriteProfileSectionW(ctx: &mut Context, lpAppName: u32, lpString: u32) ->
     WritePrivateProfileSectionW(ctx, lpAppName, lpString, 0)
 }
 
-/// Get/WritePrivateProfileStruct's data argument: `len` bytes at `addr`.
-fn struct_bytes(ctx: &Context, addr: u32, len: u32) -> Option<Vec<u8>> {
-    (addr != 0).then(|| {
-        crate::guest::bytes(&ctx.memory, addr, len as usize)
-            .unwrap_or(&[])
-            .to_vec()
-    })
+/// WritePrivateProfileStruct's data argument: `len` bytes at `addr`; Ok(None) for NULL (the key
+/// is deleted), Err for bytes that aren't all guest memory (Wine and Windows fault reading them:
+/// guest::bad_pointer, and the call fails without writing).
+fn struct_bytes(ctx: &Context, call: &str, addr: u32, len: u32) -> Result<Option<Vec<u8>>, ()> {
+    if addr == 0 {
+        return Ok(None);
+    }
+    match crate::guest::bytes(&ctx.memory, addr, len as usize) {
+        Some(b) => Ok(Some(b.to_vec())),
+        None => {
+            crate::guest::bad_pointer(call, addr);
+            Err(())
+        }
+    }
 }
 
 /// GetPrivateProfileStruct's result stored: the bytes Wine wrote before it failed or compared
 /// the checksum.
-fn store_struct(ctx: &mut Context, call: &str, addr: u32, data: &[u8], ok: bool) -> bool {
-    if !data.is_empty() {
-        store_a(ctx, call, addr, data);
-    }
-    ok
+fn store_struct(
+    ctx: &mut Context,
+    call: &str,
+    addr: u32,
+    data: &[u8],
+    size: u32,
+    ok: bool,
+) -> bool {
+    store_a(ctx, call, addr, data, size) && ok
 }
 
 // Wine: dlls/kernel32/profile.c GetPrivateProfileStructA
@@ -1497,7 +1571,14 @@ pub fn GetPrivateProfileStructA(
         uSizeStruct,
         file.as_deref(),
     );
-    store_struct(ctx, "GetPrivateProfileStructA", lpStruct, &data, ok)
+    store_struct(
+        ctx,
+        "GetPrivateProfileStructA",
+        lpStruct,
+        &data,
+        uSizeStruct,
+        ok,
+    )
 }
 
 // Wine: dlls/kernel32/profile.c GetPrivateProfileStructW
@@ -1521,7 +1602,14 @@ pub fn GetPrivateProfileStructW(
         uSizeStruct,
         file.as_deref(),
     );
-    store_struct(ctx, "GetPrivateProfileStructW", lpStruct, &data, ok)
+    store_struct(
+        ctx,
+        "GetPrivateProfileStructW",
+        lpStruct,
+        &data,
+        uSizeStruct,
+        ok,
+    )
 }
 
 // Wine: dlls/kernel32/profile.c WritePrivateProfileStructA
@@ -1539,7 +1627,9 @@ pub fn WritePrivateProfileStructA(
         a_arg(ctx, lpszKey),
         a_arg(ctx, szFile),
     );
-    let data = struct_bytes(ctx, lpStruct, uSizeStruct);
+    let Ok(data) = struct_bytes(ctx, "WritePrivateProfileStructA", lpStruct, uSizeStruct) else {
+        return false;
+    };
     write_struct_w(
         section.as_deref(),
         key.as_deref(),
@@ -1563,7 +1653,9 @@ pub fn WritePrivateProfileStructW(
         w_arg(ctx, lpszKey),
         w_arg(ctx, szFile),
     );
-    let data = struct_bytes(ctx, lpStruct, uSizeStruct);
+    let Ok(data) = struct_bytes(ctx, "WritePrivateProfileStructW", lpStruct, uSizeStruct) else {
+        return false;
+    };
     write_struct_w(
         section.as_deref(),
         key.as_deref(),
