@@ -9,6 +9,7 @@ use crate::gdi32::{self, COLORREF, HDC, HGDIOBJ};
 
 const OBJ_PEN: u32 = 1;
 const OBJ_BRUSH: u32 = 2;
+const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
 const PATCOPY: u32 = 0x00f0_0021;
 
@@ -83,6 +84,10 @@ fn delete_selected_objects_is_deferred() {
             deferred(ctx, hdc, pen, black, OBJ_PEN, "pen");
             let b2 = obj(gdi32::CreateBitmap(ctx, 2, 2, 1, 32, 0).to_raw());
             deferred(ctx, hdc, b2, bmp, OBJ_BITMAP, "bitmap");
+            // A font goes through select_font, not the pen/brush/bitmap path.
+            let font = gdi32::CreateFontA(ctx, 12, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let system = gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::SYSTEM_FONT));
+            deferred(ctx, hdc, font, system, OBJ_FONT, "font");
 
             // Selected into two DCs: it goes with the last deselection.
             let hdc2 = gdi32::CreateCompatibleDC(ctx, HDC::null());
@@ -110,6 +115,45 @@ fn delete_selected_objects_is_deferred() {
             gdi32::SelectObject(ctx, hdc, old_bmp);
             gdi32::DeleteObject(ctx, bmp);
             gdi32::DeleteDC(ctx, hdc);
+        },
+    );
+}
+
+/// The probe's wmf_and_cache_dc(), WMF half: a pen or font selected into a WMF DC is deleted at
+/// once (Wine: METADC_SelectObject is client side and takes no selcount; "wmf pen type after
+/// delete 0", "wmf font type after delete 0").
+#[test]
+fn wmf_dc_selection_does_not_defer_delete() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::wmf_dc_selection_does_not_defer_delete"),
+        || {
+            let ctx = &mut setup();
+            let mdc = gdi32::CreateMetaFileA(ctx, 0);
+            assert!(!mdc.is_null());
+            let pen = obj(gdi32::CreatePen(ctx, 0, 1, COLORREF::from_rgb(1, 2, 3)).to_raw());
+            let font = gdi32::CreateFontA(ctx, 12, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            gdi32::SelectObject(ctx, mdc, pen);
+            gdi32::SelectObject(ctx, mdc, font);
+            assert!(
+                gdi32::DeleteObject(ctx, pen),
+                "wmf pen delete while selected"
+            );
+            assert_eq!(
+                gdi32::GetObjectType(ctx, pen),
+                0,
+                "wmf pen type after delete"
+            );
+            assert!(
+                gdi32::DeleteObject(ctx, font),
+                "wmf font delete while selected"
+            );
+            assert_eq!(
+                gdi32::GetObjectType(ctx, font),
+                0,
+                "wmf font type after delete"
+            );
+            let hmf = gdi32::CloseMetaFile(ctx, mdc);
+            assert!(gdi32::DeleteMetaFile(ctx, hmf));
         },
     );
 }

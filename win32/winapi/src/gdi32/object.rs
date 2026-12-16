@@ -305,9 +305,12 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
 }
 
 /// Wine: dlls/win32u/gdiobj.c NtGdiDeleteObjectApp: an unknown handle is FALSE (no last error);
-/// a stock object is kept (TRUE); one selected into a DC is deleted when deselected (TRUE: here
-/// it is kept, faked); a DIB section's bits are released (dib.c dib_DeleteObject's
-/// NtFreeVirtualMemory). A DC handle is deleted as DeleteDC deletes it.
+/// a stock object is kept (TRUE); one selected into a DC (a released cache DC included) answers
+/// TRUE and is deleted when the last DC deselects it or goes (a palette too, though Wine deletes
+/// a selected palette at once: faked!); one selected only into a WMF DC is deleted at once, as
+/// Wine's client-side metafile DC takes no selcount; HMETAFILE/HENHMETAFILE answer TRUE and stay;
+/// a DIB section's bits are released (dib.c dib_DeleteObject's NtFreeVirtualMemory). A DC handle
+/// is deleted as DeleteDC deletes it.
 #[win32_derive::dllexport]
 pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     if ho.is_null() {
@@ -439,12 +442,50 @@ fn stock_object(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOB
 /// Objects DeleteObject deferred because a DC had them selected.
 static PENDING_DELETE: std::sync::Mutex<Vec<HGDIOBJ>> = std::sync::Mutex::new(Vec::new());
 
-/// Whether a DC has `h` selected (its bitmap, pen, brush, font or palette).
+/// What the released (disabled) cache DCs still have selected. user32 takes such a DC out of
+/// gdi32's table (DCHF_DISABLEDC), but Wine keeps the DC and its selcount, so an object it holds
+/// stays alive (DCX_NORESETATTRS keeps the selections) until the DC is got again and deselects it.
+static PARKED: std::sync::Mutex<Vec<(HDC, [HGDIOBJ; 4])>> = std::sync::Mutex::new(Vec::new());
+
+/// user32 disabled `hdc` (a released cache DC): remember what it holds. Lock order: gdi32, then
+/// PARKED (as is_selected).
+pub(crate) fn park_selections(hdc: HDC, dc: &gdi32::DC) {
+    let held = [
+        HGDIOBJ::from_raw(dc.bitmap.0.to_raw()),
+        dc.pen.0,
+        dc.font,
+        dc.brush,
+    ];
+    let mut parked = PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    parked.retain(|&(h, _)| h != hdc);
+    parked.push((hdc, held));
+}
+
+/// user32 enabled `hdc` again: it is back in gdi32's table, which is_selected looks at.
+pub(crate) fn unpark_selections(hdc: HDC) {
+    PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(h, _)| h != hdc);
+}
+
+/// Whether a DC has `h` selected (its bitmap, pen, brush, font or palette), a released cache
+/// DC included. A WMF DC doesn't count: Wine's METADC_SelectObject is client side and takes no
+/// selcount, so DeleteObject frees the object at once (metadc.c METADC_DeleteObject keeps only
+/// its record slot).
 fn is_selected(state: &gdi32::State, h: HGDIOBJ) -> bool {
-    state
-        .dcs
+    state.dcs.iter().any(|(_, dc)| {
+        !matches!(
+            dc.meta.as_deref(),
+            Some(super::metafile::Recorder::Wmf { .. })
+        ) && (dc.bitmap.0 == h || dc.pen.0 == h || dc.font == h || dc.brush == h)
+    }) || PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|(_, dc)| dc.bitmap.0 == h || dc.pen.0 == h || dc.font == h || dc.brush == h)
+        .any(|(_, held)| held.contains(&h))
         || SELECTED_PALETTES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
