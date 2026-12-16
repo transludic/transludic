@@ -140,6 +140,10 @@ mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_host_focus_sent;
 #[cfg(test)]
+mod tests_key_state;
+#[cfg(test)]
+mod tests_legacy_create_faked;
+#[cfg(test)]
 mod tests_load_keyboard_layout;
 #[cfg(test)]
 mod tests_menu_bar;
@@ -155,6 +159,8 @@ mod tests_msgbox_modal;
 mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
+#[cfg(test)]
+mod tests_raw_input_buffer;
 #[cfg(test)]
 mod tests_rawinput;
 #[cfg(test)]

@@ -31,9 +31,12 @@
 //! wait. A 3DAh poll can also wait on bit 0 (display disabled: every scan line's blanking),
 //! which changes far sooner than the retrace bit the wait knows: a program counting scan lines
 //! from the retrace's end (a raster effect's wait for line N) would sleep at each line. So 3DAh
-//! polls don't wait until the reads have reported a frame's scan lines (LINES blanking pulses)
-//! since the retrace ended: a count of lines is done by then, and a program still polling
-//! waits for the next retrace.
+//! polls don't wait until the reads have reported LINES scan lines (blanking pulses) since the
+//! retrace ended: a count of lines that short is done by then, and a program still polling
+//! waits for the next retrace. Every program that polls 3DAh for the retrace pays for those
+//! reads each frame (I Have No Mouth: CPU 32% with a whole 480-line frame's worth, 24% with
+//! 120 lines, 22% with none), so LINES covers a split near the top of the screen (a status bar
+//! or a copper bar's start), not a whole frame; a longer count sleeps through to the retrace.
 //!
 //! A loop that reads only memory (issue 1867: Fate of Atlantis and Sam & Max wait on a variable
 //! their timer handler counts) is found another way, as a cycle (`memory_spin`): between two
@@ -121,8 +124,8 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
 const CALIBRATION: u64 = 2_000_000;
 
 /// The scan lines (bit 0 pulses, hw.rs Retrace::status) 3DAh reads report after the retrace
-/// ends before a 3DAh poll may wait: a 640x480 frame's visible lines (see the top).
-const LINES: u32 = 480;
+/// ends before a 3DAh poll may wait (see the top).
+const LINES: u32 = 120;
 
 /// The program's run of polls (host µs).
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -193,6 +196,12 @@ pub fn retrace_read(v: u8) {
     }
 }
 
+/// Waits since the last reset, the streak left as it is (svc_tests).
+#[cfg(test)]
+pub fn waits() -> u32 {
+    WAITS.get()
+}
+
 /// Waits since the last reset, and a fresh streak (svc_tests).
 #[cfg(test)]
 pub fn take_waits() -> u32 {
@@ -201,7 +210,85 @@ pub fn take_waits() -> u32 {
 }
 
 fn now_us() -> u64 {
-    host::host().time_ns().checked_div(1000).unwrap_or(0)
+    clock_ns().checked_div(1000).unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The svc tests' clock (host ns), when one is set: see `clock_ns`.
+    static TEST_CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The PIT runs on the test clock too (pace tests): see `pit_clock_ns`.
+    static PIT_ON_TEST_CLOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The clock idle detection, its waits and the retrace (hw.rs vga_status) read: the host's.
+/// svc_tests set their own (`set_test_clock`) so that what they assert doesn't depend on how
+/// fast the machine runs them (issue 1939: under coverage instrumentation and load, host
+/// preemptions between polls broke every spin into short runs, and a 30 ms spin never waited).
+/// The PIT keeps the host's clock (`pit_clock_ns`) unless a test moves it onto this one.
+#[inline]
+pub fn clock_ns() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = TEST_CLOCK.get() {
+        return t;
+    }
+    host::host().time_ns()
+}
+
+/// Sleep `ns` on `clock_ns`'s clock: the host's, or the test clock moves on by `ns`.
+fn sleep_ns(ns: u64) {
+    #[cfg(test)]
+    if let Some(t) = TEST_CLOCK.get() {
+        TEST_CLOCK.set(Some(t.saturating_add(ns)));
+        return;
+    }
+    host::sleep_or_input(Duration::from_nanos(ns));
+}
+
+/// The clock the PIT runs on (hw.rs pit_now): the host's. The pace tests (issue 1941) put it
+/// on the test clock with `clock_ns`'s other readers, so that the ticks a frame's wait delivers
+/// come on the clock the wait runs on; the idle tests keep it on the host's.
+#[inline]
+pub fn pit_clock_ns() -> u64 {
+    #[cfg(test)]
+    if PIT_ON_TEST_CLOCK.get()
+        && let Some(t) = TEST_CLOCK.get()
+    {
+        return t;
+    }
+    host::host().time_ns()
+}
+
+/// Ns until the PIT's next tick on the PIT's clock (`pit_clock_ns`), if IRQ 0 is unmasked.
+fn ns_to_tick() -> Option<u64> {
+    let tick = state().hw.next_tick_ns()?;
+    Some(tick.saturating_sub(pit_clock_ns()))
+}
+
+/// Run `clock_ns` from `ns` (host ns), or the host's clock again (None) (svc_tests).
+#[cfg(test)]
+pub fn set_test_clock(ns: Option<u64>) {
+    TEST_CLOCK.set(ns);
+}
+
+/// Run the PIT on the test clock too (true), or on the host's (svc_tests: pace tests).
+#[cfg(test)]
+pub fn set_pit_on_test_clock(on: bool) {
+    PIT_ON_TEST_CLOCK.set(on);
+}
+
+/// Whether a test clock is set (`set_test_clock`).
+#[cfg(test)]
+pub fn test_clock_on() -> bool {
+    TEST_CLOCK.get().is_some()
+}
+
+/// Move the test clock on by `ns` (svc_tests: a poll's own time).
+#[cfg(test)]
+pub fn advance_test_clock(ns: u64) {
+    if let Some(t) = TEST_CLOCK.get() {
+        TEST_CLOCK.set(Some(t.saturating_add(ns)));
+    }
 }
 
 /// The program did something besides polling: a frame, a file read, a key, a port write.
@@ -286,21 +373,20 @@ pub fn poll(ctx: &mut Context, what: Poll) {
 fn wait(ctx: &mut Context, what: Poll) {
     // What is already due first: the wait is for the interrupt after it.
     super::deliver_pending(ctx);
-    let now = host::host().time_ns();
-    let mut until = now.saturating_add(CONFIG.wait_us.saturating_mul(1000));
-    if let Some(tick) = state().hw.next_tick_ns() {
-        until = until.min(tick);
+    let now = clock_ns();
+    let mut ns = CONFIG.wait_us.saturating_mul(1000);
+    if let Some(tick) = ns_to_tick() {
+        ns = ns.min(tick);
     }
     if what == Poll::Retrace {
-        until = until.min(now.saturating_add(super::hw::retrace_change_in(now)));
+        ns = ns.min(super::hw::retrace_change_in(now));
     }
-    let ns = until.saturating_sub(now);
     if ns == 0 {
         return;
     }
-    host::sleep_or_input(Duration::from_nanos(ns));
+    sleep_ns(ns);
     runtime::tsc_resync();
-    let waited = host::host().time_ns().saturating_sub(now);
+    let waited = clock_ns().saturating_sub(now);
     // Input that ended the wait early is read now, not at poll_host's next 4 ms.
     if waited < ns {
         super::hw::poll_soon();
@@ -486,18 +572,18 @@ pub fn halt(ctx: &mut Context) {
         return;
     }
     let before = super::irqs_delivered();
-    let start = host::host().time_ns();
+    let start = clock_ns();
     loop {
         super::deliver_pending(ctx);
-        let now = host::host().time_ns();
+        let now = clock_ns();
         if super::irqs_delivered() != before || now.saturating_sub(start) >= 55_000_000 {
             return;
         }
-        let mut until = now.saturating_add(1_000_000);
-        if let Some(tick) = state().hw.next_tick_ns() {
-            until = until.min(tick);
+        let mut ns = 1_000_000;
+        if let Some(tick) = ns_to_tick() {
+            ns = ns.min(tick);
         }
-        host::sleep_or_input(Duration::from_nanos(until.saturating_sub(now).max(50_000)));
+        sleep_ns(ns.max(50_000));
         super::hw::poll_soon();
     }
 }

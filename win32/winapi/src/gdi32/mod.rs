@@ -95,6 +95,9 @@ pub use unimpl::*;
 mod metafile;
 pub use metafile::*;
 mod emf_play;
+mod metafile_disk;
+#[cfg(test)]
+mod tests_metafile_disk;
 pub use emf_play::*;
 mod palette;
 pub use palette::*;
