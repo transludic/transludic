@@ -517,19 +517,37 @@ pub fn RegQueryInfoKeyA(
     0 // ERROR_SUCCESS
 }
 
-/// There is no registry: a key has no subkeys.
+/// RegEnumKeyExA: no key has subkeys here, THESEUS_REGISTRY's included: ERROR_NO_MORE_ITEMS
+/// (faked: Wine enumerates the key's subkeys; issue 1963).
+// provenance: wine-informed dlls/kernelbase/registry.c RegEnumKeyExA
+// Wine: dlls/kernelbase/registry.c RegEnumKeyExA (STATUS_NO_MORE_ENTRIES past the last subkey: ERROR_NO_MORE_ITEMS)
 #[win32_derive::dllexport]
 pub fn RegEnumKeyExA(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _dwIndex: u32,
-    _lpName: u32,
-    _lpcchName: u32,
+    ctx: &mut Context,
+    hKey: HKEY,
+    dwIndex: u32,
+    lpName: u32,
+    lpcchName: u32,
     _lpReserved: u32,
     _lpClass: u32,
     _lpcchClass: u32,
     _lpftLastWriteTime: u32,
 ) -> u32 /* WIN32_ERROR */ {
+    // *lpcchName, the name buffer's size in characters.
+    let name_len = crate::guest::user_bytes(&ctx.memory, lpcchName, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes);
+    enum_key(hKey, dwIndex, lpName, name_len)
+}
+
+/// RegEnumKeyExA's enumeration, given the name buffer and its size in characters (RegEnumKeyA
+/// passes its cchName, RegEnumKeyExA *lpcchName): there is no subkey to write into it.
+fn enum_key(hKey: HKEY, dwIndex: u32, lpName: u32, name_len: Option<u32>) -> u32 {
+    let _ = (hKey, dwIndex, lpName, name_len);
+    crate::faked::faked!(
+        "advapi32",
+        "RegEnumKeyExA/RegEnumKeyA: every key has no subkeys, THESEUS_REGISTRY's included: ERROR_NO_MORE_ITEMS (Wine enumerates them; issue 1963)"
+    );
     ERROR_NO_MORE_ITEMS
 }
 
@@ -1193,20 +1211,33 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 pub(crate) const TOKEN_HANDLE: u32 = 0x7ec0_0001;
 
 // provenance: wine-informed dlls/kernelbase/security.c OpenThreadToken
-// Wine: dlls/kernelbase/security.c OpenThreadToken (NtOpenThreadToken: STATUS_NO_TOKEN without impersonation); dlls/advapi32/tests/security.c test_AccessCheck
+// Wine: dlls/kernelbase/security.c OpenThreadToken (NtOpenThreadToken: STATUS_NO_TOKEN without impersonation); server/token.c open_token (an anonymous impersonation token: STATUS_CANT_OPEN_ANONYMOUS); dlls/advapi32/tests/security.c test_AccessCheck, test_impersonation_level
 #[win32_derive::dllexport]
 pub fn OpenThreadToken(
     ctx: &mut Context,
-    _ThreadHandle: u32,
+    ThreadHandle: u32,
     _DesiredAccess: u32,
     _OpenAsSelf: bool,
     TokenHandle: u32,
 ) -> bool {
+    const CURRENT_THREAD: u32 = 0xffff_fffe; // GetCurrentThread()
+    if ThreadHandle != CURRENT_THREAD {
+        crate::faked::faked!(
+            "advapi32",
+            "OpenThreadToken: a thread handle other than GetCurrentThread() is taken to be the calling thread (Wine opens that thread's token)"
+        );
+    }
     // A thread has a token of its own only while it impersonates (ImpersonateSelf, token.rs).
-    // The handle is taken to be the calling thread's (GetCurrentThread), as programs pass.
-    if !token::has_thread_token(ctx) {
-        crate::kernel32::set_last_error(1008); // ERROR_NO_TOKEN
-        return false;
+    match token::thread_token_level(ctx) {
+        None => {
+            crate::kernel32::set_last_error(1008); // ERROR_NO_TOKEN
+            return false;
+        }
+        Some(token::SECURITY_ANONYMOUS) => {
+            crate::kernel32::set_last_error(1347); // ERROR_CANT_OPEN_ANONYMOUS
+            return false;
+        }
+        Some(_) => {}
     }
     if !crate::guest::write_user(&mut ctx.memory, TokenHandle, &TOKEN_HANDLE.to_le_bytes()) {
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
@@ -1415,13 +1446,14 @@ pub fn RegCreateKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: u3
     RegCreateKeyExA(ctx, hKey, lpSubKey, 0, 0, 0, 0, 0, phkResult, 0)
 }
 
-/// RegEnumKeyA: RegEnumKeyExA's enumeration (a key has no subkeys here: ERROR_NO_MORE_ITEMS).
+/// RegEnumKeyA: RegEnumKeyExA's enumeration with cchName as the name buffer's size (a key has
+/// no subkeys here: ERROR_NO_MORE_ITEMS, faked; issue 1963).
 // provenance: wine-informed dlls/advapi32/registry.c RegEnumKeyA
-// Wine: dlls/advapi32/registry.c RegEnumKeyA (RegEnumKeyExA with the length given)
+// Wine: dlls/advapi32/registry.c RegEnumKeyA (RegEnumKeyExA(hkey, index, name, &name_len, NULL, ...))
 #[win32_derive::dllexport]
 pub fn RegEnumKeyA(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cchName: u32) -> u32 {
-    let _ = cchName;
-    RegEnumKeyExA(ctx, hKey, dwIndex, lpName, 0, 0, 0, 0, 0)
+    let _ = ctx;
+    enum_key(hKey, dwIndex, lpName, Some(cchName))
 }
 
 // The service control manager: advapi32/service.rs. Impersonation, MapGenericMask and

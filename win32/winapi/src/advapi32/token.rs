@@ -1,5 +1,5 @@
 //! Impersonation (ImpersonateSelf, RevertToSelf: whether a thread has a token for
-//! OpenThreadToken), MapGenericMask and GetNamedSecurityInfoA, in the security model of
+//! OpenThreadToken, at the level asked for), MapGenericMask and GetNamedSecurityInfoA, in the security model of
 //! advapi32.rs: one user, an administrator, granted whatever it asks for.
 
 use runtime::Context;
@@ -13,30 +13,36 @@ const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
 
-/// Threads (by id) impersonating themselves.
-static IMPERSONATING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Threads (by id) impersonating themselves, with the impersonation level asked for.
+static IMPERSONATING: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
-fn impersonating() -> std::sync::MutexGuard<'static, Vec<u32>> {
+/// SECURITY_IMPERSONATION_LEVEL's SecurityAnonymous.
+pub(super) const SECURITY_ANONYMOUS: u32 = 0;
+
+fn impersonating() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
     IMPERSONATING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether the calling thread has an impersonation token (ImpersonateSelf without RevertToSelf).
-pub(super) fn has_thread_token(ctx: &Context) -> bool {
-    impersonating().contains(&ctx.thread_id)
+/// The impersonation level of the calling thread's token (ImpersonateSelf without
+/// RevertToSelf), or None when it has none.
+pub(super) fn thread_token_level(ctx: &Context) -> Option<u32> {
+    impersonating()
+        .iter()
+        .find(|&&(t, _)| t == ctx.thread_id)
+        .map(|&(_, level)| level)
 }
 
-/// ImpersonateSelf: the calling thread gets a copy of the process token. TRUE.
+/// ImpersonateSelf: the calling thread gets a copy of the process token at ImpersonationLevel
+/// (a later call replaces it). TRUE.
 // provenance: wine-informed dlls/kernelbase/security.c ImpersonateSelf
-// Wine: dlls/kernelbase/security.c ImpersonateSelf (RtlImpersonateSelf); dlls/advapi32/tests/security.c test_AccessCheck
+// Wine: dlls/kernelbase/security.c ImpersonateSelf (RtlImpersonateSelf: the level is the token's); dlls/advapi32/tests/security.c test_AccessCheck, test_impersonation_level
 #[win32_derive::dllexport]
 pub fn ImpersonateSelf(ctx: &mut Context, ImpersonationLevel: u32) -> bool {
-    let _ = ImpersonationLevel;
     let mut threads = impersonating();
-    if !threads.contains(&ctx.thread_id) {
-        threads.push(ctx.thread_id);
-    }
+    threads.retain(|&(t, _)| t != ctx.thread_id);
+    threads.push((ctx.thread_id, ImpersonationLevel));
     true
 }
 
@@ -45,7 +51,7 @@ pub fn ImpersonateSelf(ctx: &mut Context, ImpersonationLevel: u32) -> bool {
 // Wine: dlls/kernelbase/security.c RevertToSelf (SetThreadToken(NULL, 0)); dlls/advapi32/tests/security.c test_AccessCheck
 #[win32_derive::dllexport]
 pub fn RevertToSelf(ctx: &mut Context) -> bool {
-    impersonating().retain(|&t| t != ctx.thread_id);
+    impersonating().retain(|&(t, _)| t != ctx.thread_id);
     true
 }
 
@@ -88,11 +94,13 @@ pub(super) fn map_generic(mut mask: u32, map: [u32; 4]) -> u32 {
 
 /// GetNamedSecurityInfoA. Arguments are checked as Wine checks them (ERROR_INVALID_PARAMETER);
 /// a file that doesn't exist is GetFileAttributes' error. Then every object has the same
-/// descriptor: the Administrators group as owner and group and a NULL DACL (full access for
-/// everyone), the model AccessCheck grants by, in one LocalAlloc block the caller frees with
-/// LocalFree (faked: Wine reads the object's real descriptor).
+/// descriptor, holding only the parts SecurityInfo asks for: the Administrators group as owner
+/// and group, and a DACL of one ACCESS_ALLOWED ACE granting Everyone FILE_ALL_ACCESS (0x1f01ff,
+/// the access AccessCheck grants), in one LocalAlloc block the caller frees with LocalFree
+/// (faked: Wine reads the object's real descriptor). Each output pointer given gets its part, or
+/// NULL for a part not asked for (no SACL is ever returned), as Wine's GetSecurityInfo writes them.
 // provenance: wine-informed dlls/advapi32/security.c GetNamedSecurityInfoW
-// Wine: dlls/advapi32/security.c GetNamedSecurityInfoA, GetNamedSecurityInfoW (parameter checks)
+// Wine: dlls/advapi32/security.c GetNamedSecurityInfoA, GetNamedSecurityInfoW (parameter checks), GetSecurityInfo (outputs: NULL, then the descriptor's part); dlls/advapi32/tests/security.c test_GetNamedSecurityInfoA (pDacl != NULL)
 #[win32_derive::dllexport]
 pub fn GetNamedSecurityInfoA(
     ctx: &mut Context,
@@ -130,28 +138,25 @@ pub fn GetNamedSecurityInfoA(
     }
     crate::faked::faked!(
         "advapi32",
-        "GetNamedSecurityInfoA: Administrators owner/group and a NULL DACL for every object (Wine reads its real descriptor)"
+        "GetNamedSecurityInfoA: Administrators owner/group and a DACL granting Everyone full access for every object, no SACL (Wine reads its real descriptor)"
     );
-    // Self-relative SECURITY_DESCRIPTOR (20 bytes), then two SIDs S-1-5-32-544 (16 bytes each).
-    let sd = crate::kernel32::LocalAlloc(ctx, 0x40 /* LPTR */, 52);
+    let (block, [owner, group, dacl]) = security_descriptor(SecurityInfo);
+    let sd = crate::kernel32::LocalAlloc(ctx, 0x40 /* LPTR */, block.len() as u32);
     if sd == 0 {
         return crate::kernel32::GetLastError(ctx);
     }
-    let admins: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
-    let mut block = Vec::with_capacity(52);
-    block.extend([1u8, 0]); // SECURITY_DESCRIPTOR_REVISION, Sbz1
-    // SE_SELF_RELATIVE | SE_DACL_PRESENT (the DACL offset 0: a NULL DACL).
-    block.extend(0x8004u16.to_le_bytes());
-    for offset in [20u32, 36, 0, 0] {
-        block.extend(offset.to_le_bytes()); // owner, group, SACL, DACL
-    }
-    block.extend(admins);
-    block.extend(admins);
     let _ = crate::guest::write_user(&mut ctx.memory, sd, &block);
+    let at = |offset: u32| {
+        if offset == 0 {
+            0
+        } else {
+            sd.wrapping_add(offset)
+        }
+    };
     let outs = [
-        (ppsidOwner, sd.wrapping_add(20)),
-        (ppsidGroup, sd.wrapping_add(36)),
-        (ppDacl, 0),
+        (ppsidOwner, at(owner)),
+        (ppsidGroup, at(group)),
+        (ppDacl, at(dacl)),
         (ppSacl, 0),
         (ppSecurityDescriptor, sd),
     ];
@@ -162,6 +167,48 @@ pub fn GetNamedSecurityInfoA(
         }
     }
     0
+}
+
+/// The self-relative SECURITY_DESCRIPTOR GetNamedSecurityInfoA returns for `info`, and the
+/// offsets of its owner, group and DACL (0: not present).
+fn security_descriptor(info: u32) -> (Vec<u8>, [u32; 3]) {
+    // S-1-5-32-544 (Administrators), S-1-1-0 (Everyone).
+    const ADMINS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+    const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    const FILE_ALL_ACCESS: u32 = 0x1f_01ff;
+    // ACL: AclRevision 2, Sbz1, AclSize, AceCount 1, Sbz2; then ACCESS_ALLOWED_ACE: AceType 0,
+    // AceFlags 0, AceSize, Mask, the SID.
+    let ace_size = 8 + EVERYONE.len() as u16;
+    let mut acl = vec![2u8, 0];
+    acl.extend((8 + ace_size).to_le_bytes());
+    acl.extend(1u16.to_le_bytes());
+    acl.extend(0u16.to_le_bytes());
+    acl.extend([0u8, 0]);
+    acl.extend(ace_size.to_le_bytes());
+    acl.extend(FILE_ALL_ACCESS.to_le_bytes());
+    acl.extend(EVERYONE);
+
+    let mut body = Vec::new();
+    let mut place = |part: &[u8], wanted: bool| -> u32 {
+        if !wanted {
+            return 0;
+        }
+        let offset = 20 + body.len() as u32;
+        body.extend_from_slice(part);
+        offset
+    };
+    let owner = place(&ADMINS, info & 1 != 0);
+    let group = place(&ADMINS, info & 2 != 0);
+    let dacl = place(&acl, info & 4 != 0);
+    // SE_SELF_RELATIVE, and SE_DACL_PRESENT with a DACL.
+    let control: u16 = 0x8000 | if dacl != 0 { 0x0004 } else { 0 };
+    let mut block = vec![1u8, 0]; // SECURITY_DESCRIPTOR_REVISION, Sbz1
+    block.extend(control.to_le_bytes());
+    for offset in [owner, group, 0, dacl] {
+        block.extend(offset.to_le_bytes()); // owner, group, SACL, DACL
+    }
+    block.extend(body);
+    (block, [owner, group, dacl])
 }
 
 #[cfg(test)]
