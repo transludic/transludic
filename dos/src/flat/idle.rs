@@ -31,9 +31,12 @@
 //! wait. A 3DAh poll can also wait on bit 0 (display disabled: every scan line's blanking),
 //! which changes far sooner than the retrace bit the wait knows: a program counting scan lines
 //! from the retrace's end (a raster effect's wait for line N) would sleep at each line. So 3DAh
-//! polls don't wait until the reads have reported a frame's scan lines (LINES blanking pulses)
-//! since the retrace ended: a count of lines is done by then, and a program still polling
-//! waits for the next retrace.
+//! polls don't wait until the reads have reported LINES scan lines (blanking pulses) since the
+//! retrace ended: a count of lines that short is done by then, and a program still polling
+//! waits for the next retrace. Every program that polls 3DAh for the retrace pays for those
+//! reads each frame (I Have No Mouth: CPU 32% with a whole 480-line frame's worth, 24% with
+//! 120 lines, 22% with none), so LINES covers a split near the top of the screen (a status bar
+//! or a copper bar's start), not a whole frame; a longer count sleeps through to the retrace.
 //!
 //! A loop that reads only memory (issue 1867: Fate of Atlantis and Sam & Max wait on a variable
 //! their timer handler counts) is found another way, as a cycle (`memory_spin`): between two
@@ -121,8 +124,8 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
 const CALIBRATION: u64 = 2_000_000;
 
 /// The scan lines (bit 0 pulses, hw.rs Retrace::status) 3DAh reads report after the retrace
-/// ends before a 3DAh poll may wait: a 640x480 frame's visible lines (see the top).
-const LINES: u32 = 480;
+/// ends before a 3DAh poll may wait (see the top).
+const LINES: u32 = 120;
 
 /// The program's run of polls (host µs).
 #[derive(Clone, Copy, Default, PartialEq, Debug)]

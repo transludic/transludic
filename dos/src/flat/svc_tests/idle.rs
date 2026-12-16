@@ -138,7 +138,8 @@ fn clock_polls_dont_wait_while_calibrating() {
 }
 
 /// 3DAh bit 0 (review of 1867): a program counting scan lines from the retrace's end, after a
-/// spin on 3DAh, isn't slept at each line: 100 lines take what they take without waiting.
+/// spin on 3DAh, isn't slept at each line: the lines the budget covers (idle.rs LINES, 120)
+/// take what they take without waiting.
 #[test]
 fn counting_scan_lines_after_the_retrace_doesnt_wait() {
     run(|| {
@@ -155,7 +156,7 @@ fn counting_scan_lines_after_the_retrace_doesnt_wait() {
         let t = Instant::now();
         let mut lines = 0;
         let mut last = 0;
-        while lines < 100 {
+        while lines < 120 {
             let v = read(&mut c) & 1;
             if v == 1 && last == 0 {
                 lines += 1;
