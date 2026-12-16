@@ -411,32 +411,38 @@ fn new_meta_dc(rec: Recorder) -> HDC {
     hdc
 }
 
-/// Wine: dlls/gdi32/metadc.c CreateMetaFileW. A memory metafile only: one written to a file
-/// (`file` not NULL) is refused (NULL), logged.
+/// Wine: dlls/gdi32/metadc.c CreateMetaFileA -> CreateMetaFileW. With a file name the file is
+/// created now and the bits go to it at CloseMetaFile (metafile_disk.rs); NULL when it can't be
+/// created.
 #[win32_derive::dllexport]
-pub fn CreateMetaFileA(_ctx: &mut Context, file: u32) -> HDC {
-    create_metafile(file)
+pub fn CreateMetaFileA(ctx: &mut Context, file: u32) -> HDC {
+    create_metafile(ctx, file, false)
 }
 
 // Wine: dlls/gdi32/metadc.c CreateMetaFileW
 #[win32_derive::dllexport]
-pub fn CreateMetaFileW(_ctx: &mut Context, file: u32) -> HDC {
-    create_metafile(file)
+pub fn CreateMetaFileW(ctx: &mut Context, file: u32) -> HDC {
+    create_metafile(ctx, file, true)
 }
 
-fn create_metafile(file: u32) -> HDC {
-    if file != 0 {
-        crate::faked::faked!(
-            "gdi32",
-            "CreateMetaFile to a disk file: refused (NULL), memory metafiles only"
-        );
-        return HDC::null();
-    }
-    new_meta_dc(Recorder::Wmf {
+fn create_metafile(ctx: &mut Context, file: u32, wide: bool) -> HDC {
+    let disk = if file != 0 {
+        let Some(h) = super::metafile_disk::create_file(ctx, file, wide) else {
+            return HDC::null();
+        };
+        Some(h)
+    } else {
+        None
+    };
+    let hdc = new_meta_dc(Recorder::Wmf {
         records: Vec::new(),
         slots: Vec::new(),
         max_record: 0,
-    })
+    });
+    if let Some(h) = disk {
+        super::metafile_disk::attach(ctx, hdc, h, file, wide);
+    }
+    hdc
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c CreateEnhMetaFileW. A memory metafile only (a file name is
@@ -652,10 +658,23 @@ pub(crate) fn bits_of(h: HGDIOBJ, enhanced: bool) -> Option<Arc<MetafileBits>> {
 }
 
 /// Wine: dlls/gdi32/metadc.c CloseMetaFile: the metafile, the DC gone; NULL for a DC that
-/// isn't a WMF one.
+/// isn't a WMF one. A disk metafile DC's bits are written to its file, which is closed; a
+/// failed write is NULL.
 #[win32_derive::dllexport]
-pub fn CloseMetaFile(_ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
-    close(hdc, MetaKind::Wmf).map_or(HGDIOBJ::null(), add_metafile)
+pub fn CloseMetaFile(ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
+    let Some(m) = close(hdc, MetaKind::Wmf) else {
+        return HGDIOBJ::null();
+    };
+    let held = match super::metafile_disk::detach(hdc) {
+        Some(disk) => match super::metafile_disk::write_and_close(ctx, disk, &m.bits) {
+            Some(h) => h,
+            None => return HGDIOBJ::null(),
+        },
+        None => 0,
+    };
+    let hmf = add_metafile(m);
+    super::metafile_disk::hold(hmf.to_raw(), held);
+    hmf
 }
 
 /// Wine: dlls/gdi32/emfdc.c CloseEnhMetaFile.
@@ -675,8 +694,12 @@ fn delete(h: HGDIOBJ, enhanced: bool) -> bool {
 
 /// Wine: dlls/gdi32/metafile.c DeleteMetaFile.
 #[win32_derive::dllexport]
-pub fn DeleteMetaFile(_ctx: &mut Context, hmf: HGDIOBJ) -> bool {
-    delete(hmf, false)
+pub fn DeleteMetaFile(ctx: &mut Context, hmf: HGDIOBJ) -> bool {
+    let ok = delete(hmf, false);
+    if ok {
+        super::metafile_disk::release(ctx, hmf.to_raw());
+    }
+    ok
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c DeleteEnhMetaFile.
@@ -774,23 +797,54 @@ pub fn SetEnhMetaFileBits(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
     })
 }
 
-/// Wine: dlls/gdi32/metafile.c CopyMetaFileW: a copy in memory; to a disk file (`file` not
-/// NULL) is refused (NULL), logged.
+/// Wine: dlls/gdi32/metafile.c CopyMetaFileA -> CopyMetaFileW: a copy in memory, its bits
+/// also written to the file `file` names when it isn't NULL (NULL when that file can't be
+/// created); an unknown metafile is NULL with ERROR_INVALID_HANDLE.
 #[win32_derive::dllexport]
-pub fn CopyMetaFileA(_ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
-    if file != 0 {
-        crate::faked::faked!("gdi32", "CopyMetaFile to a disk file: refused (NULL)");
+pub fn CopyMetaFileA(ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
+    copy_metafile(ctx, hmf, file, false)
+}
+
+// Wine: dlls/gdi32/metafile.c CopyMetaFileW
+#[win32_derive::dllexport]
+pub fn CopyMetaFileW(ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
+    copy_metafile(ctx, hmf, file, true)
+}
+
+fn copy_metafile(ctx: &mut Context, hmf: HGDIOBJ, file: u32, wide: bool) -> HGDIOBJ {
+    let Some(m) = bits_of(hmf, false) else {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return HGDIOBJ::null();
+    };
+    if file != 0 && !super::metafile_disk::copy_to_file(ctx, file, wide, &m.bits) {
         return HGDIOBJ::null();
     }
-    match bits_of(hmf, false) {
-        Some(m) => add_metafile(MetafileBits {
+    add_metafile(MetafileBits {
+        enhanced: false,
+        bits: m.bits.clone(),
+    })
+}
+
+/// Wine: dlls/gdi32/metafile.c GetMetaFileA: the metafile in the file `file` names (NULL for
+/// a NULL name, a file that won't open or isn't a metafile: metafile_disk::read_metafile).
+#[win32_derive::dllexport]
+pub fn GetMetaFileA(ctx: &mut Context, file: u32) -> HGDIOBJ {
+    get_metafile(ctx, file, false)
+}
+
+// Wine: dlls/gdi32/metafile.c GetMetaFileW
+#[win32_derive::dllexport]
+pub fn GetMetaFileW(ctx: &mut Context, file: u32) -> HGDIOBJ {
+    get_metafile(ctx, file, true)
+}
+
+fn get_metafile(ctx: &mut Context, file: u32, wide: bool) -> HGDIOBJ {
+    match super::metafile_disk::read_metafile(ctx, file, wide) {
+        Some(bits) => add_metafile(MetafileBits {
             enhanced: false,
-            bits: m.bits.clone(),
+            bits,
         }),
-        None => {
-            crate::kernel32::set_last_error(6);
-            HGDIOBJ::null()
-        }
+        None => HGDIOBJ::null(),
     }
 }
 

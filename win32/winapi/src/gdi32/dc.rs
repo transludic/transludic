@@ -190,12 +190,14 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 /// win32u/dce.c delete_dce frees a cached DCE; a CS_OWNDC/CS_CLASSDC one stays and DeleteDC is
 /// TRUE, a released cache DC is FALSE (DC_DeleteObject).
 #[win32_derive::dllexport]
-pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+pub fn DeleteDC(ctx: &mut Context, hdc: HDC) -> bool {
     // A window's own or class DC isn't deleted (TRUE), a released cache DC is no DC (FALSE),
     // a cache one in use leaves user32's list (Wine: dlls/win32u/dc.c DC_DeleteObject).
     if let Some(ret) = crate::user32::dce::delete_dce(hdc) {
         return ret;
     }
+    // A disk metafile DC's file is closed (Wine: METADC_DeleteDC -> metadc_free).
+    super::metafile_disk::forget(ctx, hdc);
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.remove(hdc) else {
         drop(gdi);
