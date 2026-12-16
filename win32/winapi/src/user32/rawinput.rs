@@ -265,6 +265,86 @@ pub fn GetRawInputData(
     HEADER_SIZE.wrapping_add(size)
 }
 
+/// sizeof(RAWINPUT) on i386: the header, then the largest of RAWMOUSE (24 bytes), RAWKEYBOARD
+/// and RAWHID.
+const RAWINPUT_SIZE: u32 = HEADER_SIZE + 24;
+
+// Wine: dlls/win32u/rawinput.c NtUserGetRawInputBuffer and server/queue.c get_rawinput_buffer: a
+// header size other than sizeof(RAWINPUTHEADER) or a NULL size is ERROR_INVALID_PARAMETER (-1).
+// No buffer: *pcbSize is the first queued WM_INPUT's RAWINPUT size (0 for none), result 0.
+// Otherwise the queued WM_INPUTs, oldest first, are removed into the buffer (each RAWINPUT
+// DWORD-aligned on i386) while they fit in *pcbSize rounded down to 4; the result is how many.
+// One that doesn't fit stays; if it alone is as big as *pcbSize, the result is -1
+// (ERROR_INSUFFICIENT_BUFFER) with *pcbSize its size. With none left, a buffer no bigger than
+// sizeof(RAWINPUT) is ERROR_INSUFFICIENT_BUFFER too, and an empty queue sets *pcbSize to 0.
+// Taking any sets GetMessageTime to the last one's time.
+#[win32_derive::dllexport]
+pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHeader: u32) -> u32 {
+    if cbSizeHeader != HEADER_SIZE || pcbSize == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    }
+    let size_of = |handle: u32| {
+        raw()
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.handle == handle)
+            .map(|e| e.clone())
+    };
+    if pData == 0 {
+        let next = super::message::first_raw_input(ctx.thread_id)
+            .and_then(size_of)
+            .map_or(0, |e| HEADER_SIZE.wrapping_add(e.data.len() as u32));
+        ctx.memory.write::<u32>(pcbSize, next);
+        return 0;
+    }
+    let max = ctx.memory.read::<u32>(pcbSize);
+    let buffer_size = max & !3;
+    let (mut total, mut next) = (0u32, 0u32);
+    let memory = &mut ctx.memory;
+    let (count, time) = super::message::take_raw_inputs(ctx.thread_id, |handle| {
+        // (A WM_INPUT whose event was forgotten has no data: an empty RAWINPUT.)
+        let event = size_of(handle).unwrap_or(Event {
+            handle,
+            kind: 0,
+            device: 0,
+            wparam: 0,
+            data: Vec::new(),
+        });
+        let size = HEADER_SIZE.saturating_add(event.data.len() as u32);
+        if total.saturating_add(size) > buffer_size {
+            next = size;
+            return false;
+        }
+        let at = pData.wrapping_add(total);
+        memory.write::<[u32; 4]>(at, [event.kind, size, event.device, event.wparam]);
+        for (i, b) in event.data.iter().enumerate() {
+            memory.write::<u8>(at.wrapping_add(HEADER_SIZE).wrapping_add(i as u32), *b);
+        }
+        total = total.saturating_add(size.saturating_add(3) & !3);
+        true
+    });
+    if count != 0 {
+        super::message::set_message_time(time);
+    }
+    let mut reply_size = max;
+    if next == 0 {
+        if count != 0 {
+            next = RAWINPUT_SIZE;
+        } else {
+            reply_size = 0;
+        }
+    }
+    if next != 0 && max <= next {
+        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        ctx.memory.write::<u32>(pcbSize, next);
+        return u32::MAX;
+    }
+    ctx.memory.write::<u32>(pcbSize, reply_size);
+    count
+}
+
 /// The registration of the host's mouse or keyboard, if any.
 fn registration(usage: u16) -> Option<Registered> {
     raw()

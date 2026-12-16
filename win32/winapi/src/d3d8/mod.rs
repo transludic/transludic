@@ -281,6 +281,25 @@ fn qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32, iface: &str, has: &[&st
     S_OK
 }
 
+/// GetContainer of a d3d8 surface or volume: the texture of a level, else the device, through
+/// d3d8's QueryInterface (d3d9's knows only Direct3D 9 IIDs).
+// Wine: dlls/d3d8/surface.c d3d8_surface_GetContainer, volume.c d3d8_volume_GetContainer
+pub(crate) fn get_container(ctx: &mut Context, this: u32, riid: u32, pp: u32) -> u32 {
+    let (parent, device) = {
+        let st = d3d9::lock();
+        (st.objects.get(&this).map_or(0, |o| o.parent), st.device)
+    };
+    let container = if parent != 0 { parent } else { device };
+    const TEX: &[&str] = &["IDirect3DBaseTexture8", "IDirect3DResource8"];
+    let (iface, has) = match d3d9::lock().objects.get(&container).and_then(|o| o.kind) {
+        Some(Kind::Texture) => ("IDirect3DTexture8", TEX),
+        Some(Kind::CubeTexture) => ("IDirect3DCubeTexture8", TEX),
+        Some(Kind::VolumeTexture) => ("IDirect3DVolumeTexture8", TEX),
+        _ => ("IDirect3DDevice8", &[][..]),
+    };
+    qi(ctx, container, riid, pp, iface, has)
+}
+
 // ---- factories ----
 
 /// Direct3DCreate8: the IDirect3D8 object. Wine: dlls/d3d8/d3d8_main.c Direct3DCreate8 (no

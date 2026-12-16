@@ -980,6 +980,10 @@ pub fn CryptVerifySignatureA(
 #[path = "advapi32_crypt_tests.rs"]
 mod crypt_tests;
 
+// Security descriptor strings (SDDL): sddl.rs.
+mod sddl;
+pub use sddl::*;
+
 /// RegOpenKeyExW: RegOpenKeyExA's lookup (see open_key) with the name in UTF-16.
 // Wine: dlls/kernelbase/registry.c RegOpenKeyExW
 #[win32_derive::dllexport]
