@@ -219,6 +219,72 @@ fn update_texture_skips_larger_source_levels() {
     );
 }
 
+/// UpdateTexture between formats or sizes that differ (Wine's visual.c test_updatetexture):
+/// Windows takes all of these (wined3d's refusal is todo_wine). A8R8G8B8 into X8R8G8B8 (case
+/// 12) is the same bytes; A8R8G8B8 into R5G6B5 (case 14: converted on AMD, nothing on Nvidia)
+/// and a 4x4 source into an 8x8 destination (case 9) are copied as memory here, which the
+/// faked log says.
+#[test]
+fn update_texture_mismatch_logged() {
+    in_own_process(
+        concat!(module_path!(), "::update_texture_mismatch_logged"),
+        || {
+            let mut ctx = context();
+            let mut next = 0x9200_0000u32;
+            let mut data = 0x8000u32;
+            let mut make = |w: u32, levels: u32, format: u32, pool: u32| {
+                next += 0x100;
+                let tex = next;
+                let mut children = Vec::new();
+                for l in 0..levels {
+                    let mut o = surface((w >> l).max(1), (w >> l).max(1), format, 0, pool, tex);
+                    o.data = data;
+                    data += 0x400; // (A level is at most 8x8x4 bytes; the test memory is small.)
+                    let id = tex + 1 + l;
+                    children.push((id, o.data));
+                    lock().objects.insert(id, o);
+                }
+                let parent = Object {
+                    kind: Some(Kind::Texture),
+                    width: w,
+                    height: w,
+                    depth: 1,
+                    format,
+                    pool,
+                    children: children.iter().map(|c| c.0).collect(),
+                    ..Default::default()
+                };
+                lock().objects.insert(tex, parent);
+                (tex, children)
+            };
+            let logged = |what: &str| {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, w, _)| *area == "d3d9" && w.starts_with(what))
+            };
+            const FORMATS: &str = "UpdateTexture between different formats";
+            const SIZES: &str = "UpdateTexture between different level sizes";
+            // Case 12: the same bytes, nothing faked.
+            let (src, sl) = make(8, 4, D3DFMT_A8R8G8B8, 2);
+            let (dst, dl) = make(8, 4, D3DFMT_X8R8G8B8, 0);
+            ctx.memory.write::<u32>(sl[0].1, 0x80ff_7f00);
+            assert_eq!(IDirect3DDevice9::UpdateTexture(&mut ctx, 0, src, dst), S_OK);
+            assert_eq!(ctx.memory.read::<u32>(dl[0].1), 0x80ff_7f00);
+            assert!(!logged(FORMATS) && !logged(SIZES));
+            // Case 9: a 4x4 source into an 8x8 destination, one level each.
+            let (src, _) = make(4, 1, D3DFMT_A8R8G8B8, 2);
+            let (dst, _) = make(8, 1, D3DFMT_A8R8G8B8, 0);
+            assert_eq!(IDirect3DDevice9::UpdateTexture(&mut ctx, 0, src, dst), S_OK);
+            assert!(logged(SIZES) && !logged(FORMATS));
+            // Case 14: A8R8G8B8 into R5G6B5.
+            let (src, _) = make(8, 4, D3DFMT_A8R8G8B8, 2);
+            let (dst, _) = make(8, 4, D3DFMT_R5G6B5, 0);
+            assert_eq!(IDirect3DDevice9::UpdateTexture(&mut ctx, 0, src, dst), S_OK);
+            assert!(logged(FORMATS));
+        },
+    );
+}
+
 /// Wine's d3d9_texture_init (device.c test_lockrect_invalid): no texture takes D3DUSAGE_WRITEONLY.
 #[test]
 fn texture_usage_writeonly_refused() {

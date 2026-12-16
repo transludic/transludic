@@ -3062,44 +3062,35 @@ impl Backend for WebGpu {
     }
 
     fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
-        let o = st.objects.get(&surface)?.clone();
-        let mut px = vec![0u8; (o.width * o.height * 4) as usize];
-        let fmt_ = with(|g| {
-            let (owner, target, level) = gl::surface_place(st, surface)?;
-            let t = g.texture(ctx, st, owner)?;
-            if t.bpt != 4 || t.block {
-                return None;
+        let Texels::Read(mut px, fmt_) = read_texels(ctx, st, surface) else {
+            return None;
+        };
+        match fmt_ {
+            "bgra8unorm" => {
+                for p in px.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
             }
-            let (h, f) = (t.h, t.format);
-            let layer = if target >= 0x8515 { target - 0x8515 } else { 0 } + t.base;
-            g.core.submit();
-            g.core.emit(
-                Op::ReadTexture,
-                &[
-                    h,
-                    level,
-                    layer,
-                    o.width,
-                    o.height,
-                    4,
-                    g.core.rec.read_ptr(px.as_mut_ptr()),
-                ],
-            );
-            g.core.flush_run();
-            g.core.rec.sync();
-            Some(f)
-        })??;
-        if fmt_ == "bgra8unorm" {
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2);
-            }
+            "rgba8unorm" => {}
+            // (Raw float/10-bit texels aren't RGBA8: read_back takes those.)
+            _ => return None,
         }
         Some(px)
     }
 
+    // Wine: dlls/wined3d/texture.c wined3d_texture_download_data (the target read in its own
+    // format, then in the destination's: dlls/d3d9/device.c d3d9_device_GetRenderTargetData)
     fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
-        let Some(mut px) = Self::read_rgba(ctx, st, surface) else {
-            return;
+        let (px, src) = match read_texels(ctx, st, surface) {
+            Texels::Read(px, src) => (px, src),
+            Texels::Unread => return,
+            Texels::NotFourBytes => {
+                crate::faked::faked!(
+                    "d3d9",
+                    "GetRenderTargetData/LockRect of a render target (WebGPU backend): a target other than 32 bits a texel leaves the destination unwritten"
+                );
+                return;
+            }
         };
         let (Some(o), Some(dst)) = (st.objects.get(&surface), st.objects.get(&into)) else {
             return;
@@ -3107,22 +3098,38 @@ impl Backend for WebGpu {
         if dst.data == 0 {
             return;
         }
-        if super::format_block(dst.format).1 != 4 {
+        let Some(how) = read_back_layout(src, dst.format) else {
             crate::faked::faked!(
                 "d3d9",
-                "GetRenderTargetData/LockRect of a render target (WebGPU backend): a format other than 32 bits a pixel leaves the destination unwritten"
+                "GetRenderTargetData/LockRect of a render target (WebGPU backend): a destination format other than the target's (or its R/B-swapped twin) leaves the destination unwritten"
             );
             return;
-        }
+        };
         let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
-        for p in px.chunks_exact_mut(4) {
-            p.swap(0, 2);
-        }
+        let dst_format = dst.format;
         for y in 0..o.height.min(dst.height) {
             for x in 0..o.width.min(dst.width) {
-                let s = &px[((y * o.width + x) * 4) as usize..][..4];
-                let at = dst.data + y * pitch + x * 4;
-                ctx.memory[at..][..4].copy_from_slice(s);
+                let Some(i) = y
+                    .checked_mul(o.width)
+                    .and_then(|i| i.checked_add(x))
+                    .and_then(|i| i.checked_mul(4))
+                else {
+                    return;
+                };
+                let Some(&[b0, b1, b2, b3]) = px
+                    .get(i as usize..(i as usize).saturating_add(4))
+                    .and_then(|s| <&[u8; 4]>::try_from(s).ok())
+                else {
+                    return;
+                };
+                let Some(v) = raw_texel(how, dst_format, [b0, b1, b2, b3]) else {
+                    return;
+                };
+                let at = dst
+                    .data
+                    .wrapping_add(y.wrapping_mul(pitch))
+                    .wrapping_add(x.wrapping_mul(4));
+                ctx.memory.write::<[u8; 4]>(at, v);
             }
         }
     }
@@ -3166,6 +3173,99 @@ impl Backend for WebGpu {
     fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
         gl::dump_unlocked(ctx, st, surface)
     }
+}
+
+/// A render target's texels read back: raw, `bpt` 4 (its WebGPU format named), or why not.
+enum Texels {
+    Read(Vec<u8>, &'static str),
+    /// No such surface, or the read failed.
+    Unread,
+    /// A target not 32 bits a texel (or block-compressed): not read.
+    NotFourBytes,
+}
+
+/// `surface`'s level as stored (WebGPU's ReadTexture copies the texels' raw bytes).
+fn read_texels(ctx: &Context, st: &mut State, surface: u32) -> Texels {
+    let Some(o) = st.objects.get(&surface).cloned() else {
+        return Texels::Unread;
+    };
+    let Some(len) = (o.width as usize)
+        .checked_mul(o.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Texels::Unread;
+    };
+    let mut px = vec![0u8; len];
+    let read = with(|g| {
+        let (owner, target, level) = gl::surface_place(st, surface)?;
+        let t = g.texture(ctx, st, owner)?;
+        if t.bpt != 4 || t.block {
+            return Some(None);
+        }
+        let (h, f) = (t.h, t.format);
+        let layer = target.checked_sub(0x8515).unwrap_or(0).wrapping_add(t.base);
+        g.core.submit();
+        g.core.emit(
+            Op::ReadTexture,
+            &[
+                h,
+                level,
+                layer,
+                o.width,
+                o.height,
+                4,
+                g.core.rec.read_ptr(px.as_mut_ptr()),
+            ],
+        );
+        g.core.flush_run();
+        g.core.rec.sync();
+        Some(Some(f))
+    })
+    .flatten();
+    match read {
+        Some(Some(f)) => Texels::Read(px, f),
+        Some(None) => Texels::NotFourBytes,
+        None => Texels::Unread,
+    }
+}
+
+/// How a raw texel of a WebGPU target becomes a destination's 4 bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layout {
+    /// The same layout: copied.
+    Same,
+    /// 8-bit RGBA one way, BGRA the other: bytes 0 and 2 swapped.
+    SwapRB8,
+    /// rgb10a2unorm (A2B10G10R10's layout) into 10-bit D3D formats (gl::rgb10a2_texel).
+    Ten,
+}
+
+/// The way texels of WebGPU format `src` read back into D3D format `dst` (by the formats'
+/// layouts, MS docs D3DFORMAT and the WebGPU spec's texture formats: bgra8unorm is
+/// A8R8G8B8/X8R8G8B8's bytes, rgba8unorm A8B8G8R8/X8B8G8R8's, r32float R32F's, rg16float
+/// G16R16F's, rgb10a2unorm A2B10G10R10's), None where they differ in more than R/B order.
+// provenance: clean (MS docs D3DFORMAT; WebGPU spec texture formats)
+fn read_back_layout(src: &str, dst: u32) -> Option<Layout> {
+    let rgba8 = matches!(dst, fmt::A8B8G8R8 | fmt::X8B8G8R8);
+    let bgra8 = matches!(dst, fmt::A8R8G8B8 | fmt::X8R8G8B8);
+    Some(match src {
+        "bgra8unorm" if bgra8 => Layout::Same,
+        "rgba8unorm" if rgba8 => Layout::Same,
+        "bgra8unorm" | "rgba8unorm" if rgba8 || bgra8 => Layout::SwapRB8,
+        "r32float" if dst == fmt::R32F => Layout::Same,
+        "rg16float" if dst == fmt::G16R16F => Layout::Same,
+        "rgb10a2unorm" if matches!(dst, fmt::A2B10G10R10 | fmt::A2R10G10B10) => Layout::Ten,
+        _ => return None,
+    })
+}
+
+/// One raw texel `b` read back in `dst`'s bytes, by `how` (read_back_layout).
+fn raw_texel(how: Layout, dst: u32, b: [u8; 4]) -> Option<[u8; 4]> {
+    Some(match how {
+        Layout::Same => b,
+        Layout::SwapRB8 => [b[2], b[1], b[0], b[3]],
+        Layout::Ten => gl::rgb10a2_texel(dst, u32::from_le_bytes(b))?.to_le_bytes(),
+    })
 }
 
 #[cfg(test)]
@@ -3415,5 +3515,53 @@ mod tests {
         for b in [1, 2, 3, 4, 5, 6, 9, 10, 12, 13, 14, 15] {
             assert_eq!(opaque_dst_factor(b), b);
         }
+    }
+
+    /// WebGPU read-backs into D3D formats by layout (MS docs D3DFORMAT; WebGPU spec formats):
+    /// bgra8unorm is A8R8G8B8's bytes, rgba8unorm A8B8G8R8's; r32float, rg16float and
+    /// rgb10a2unorm are R32F's, G16R16F's and A2B10G10R10's; A2R10G10B10 swaps R and B (B in
+    /// bits 0-9); anything else isn't written.
+    #[test]
+    fn read_back_layouts() {
+        use Layout::*;
+        assert_eq!(read_back_layout("bgra8unorm", fmt::A8R8G8B8), Some(Same));
+        assert_eq!(read_back_layout("bgra8unorm", fmt::X8R8G8B8), Some(Same));
+        assert_eq!(read_back_layout("rgba8unorm", fmt::A8B8G8R8), Some(Same));
+        assert_eq!(read_back_layout("rgba8unorm", fmt::A8R8G8B8), Some(SwapRB8));
+        assert_eq!(read_back_layout("bgra8unorm", fmt::X8B8G8R8), Some(SwapRB8));
+        assert_eq!(read_back_layout("r32float", fmt::R32F), Some(Same));
+        assert_eq!(read_back_layout("rg16float", fmt::G16R16F), Some(Same));
+        assert_eq!(
+            read_back_layout("rgb10a2unorm", fmt::A2B10G10R10),
+            Some(Ten)
+        );
+        assert_eq!(
+            read_back_layout("rgb10a2unorm", fmt::A2R10G10B10),
+            Some(Ten)
+        );
+        assert_eq!(read_back_layout("r32float", fmt::A8R8G8B8), None);
+        assert_eq!(read_back_layout("bgra8unorm", fmt::R32F), None);
+        assert_eq!(read_back_layout("rg16float", fmt::R32F), None);
+        // 1.0 as an R32F texel stays 0x3f800000; G16R16F (R 1.0, G -2.0) stays as stored.
+        let one = 1.0f32.to_bits().to_le_bytes();
+        assert_eq!(raw_texel(Same, fmt::R32F, one), Some(one));
+        assert_eq!(
+            raw_texel(Same, fmt::G16R16F, [0x00, 0x3c, 0x00, 0xc0]),
+            Some([0x00, 0x3c, 0x00, 0xc0])
+        );
+        assert_eq!(
+            raw_texel(SwapRB8, fmt::A8R8G8B8, [1, 2, 3, 4]),
+            Some([3, 2, 1, 4])
+        );
+        // R 0x3ff, G 0x155, B 1, A 3.
+        let v: u32 = 3 << 30 | 1 << 20 | 0x155 << 10 | 0x3ff;
+        assert_eq!(
+            raw_texel(Ten, fmt::A2R10G10B10, v.to_le_bytes()),
+            Some((3u32 << 30 | 0x3ff << 20 | 0x155 << 10 | 1).to_le_bytes())
+        );
+        assert_eq!(
+            raw_texel(Ten, fmt::A2B10G10R10, v.to_le_bytes()),
+            Some(v.to_le_bytes())
+        );
     }
 }

@@ -3698,35 +3698,75 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
     sign | r as u16
 }
 
-/// read_back of a float target: RGBA/FLOAT, written in `dst`'s layout (D3D's float formats are
-/// R first: R16F/R32F hold R, G16R16F/G32R32F R then G, A16B16G16R16F/A32B32G32R32F R, G, B, A).
-fn read_back_float(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, dst: &Object) {
+/// One pixel of an RGBA float read-back in a D3D float format's layout, little-endian, and its
+/// size in bytes; None for a format that isn't one of them. D3D's float formats are R first
+/// (D3DFORMAT, MS docs: R16F/R32F hold R, G16R16F/G32R32F R then G, A16B16G16R16F/A32B32G32R32F
+/// R, G, B, A, each a 16-bit or 32-bit IEEE float); the channels a format lacks are dropped.
+// provenance: clean (MS docs D3DFORMAT, IEEE 754)
+pub(crate) fn float_texel(dst_format: u32, rgba: [f32; 4]) -> Option<([u8; 16], usize)> {
     use format::fmt;
-    let Some(px) = read_pixels(ctx, st, surface, o, format::GL_FLOAT, 4) else {
-        return;
-    };
-    let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
-    let (channels, half): (u32, bool) = match dst.format {
+    let (channels, half): (usize, bool) = match dst_format {
         fmt::R16F => (1, true),
         fmt::G16R16F => (2, true),
         fmt::A16B16G16R16F => (4, true),
         fmt::R32F => (1, false),
         fmt::G32R32F => (2, false),
         fmt::A32B32G32R32F => (4, false),
-        _ => {
-            crate::faked::faked!(
-                "d3d9",
-                "GetRenderTargetData/LockRect of a float render target into a non-float format: destination unwritten"
-            );
-            return;
-        }
+        _ => return None,
     };
-    let size: u32 = if half { 2 } else { 4 };
+    let mut out = [0u8; 16];
+    let mut n = 0usize;
+    for v in rgba.into_iter().take(channels) {
+        if half {
+            let b = f32_to_f16(v).to_le_bytes();
+            if let Some(to) = out.get_mut(n..n.wrapping_add(2)) {
+                to.copy_from_slice(&b);
+            }
+            n = n.wrapping_add(2);
+        } else {
+            let b = v.to_bits().to_le_bytes();
+            if let Some(to) = out.get_mut(n..n.wrapping_add(4)) {
+                to.copy_from_slice(&b);
+            }
+            n = n.wrapping_add(4);
+        }
+    }
+    Some((out, n))
+}
+
+/// A 10-bit read-back texel (GL's RGBA/UNSIGNED_INT_2_10_10_10_REV and WebGPU's rgb10a2unorm
+/// both put R in bits 0-9, G 10-19, B 20-29, A 30-31: D3DFMT_A2B10G10R10's layout) as `dst_format`'s
+/// 32 bits: itself for A2B10G10R10, R and B swapped for A2R10G10B10 (B in bits 0-9, MS docs
+/// D3DFORMAT); None for any other format.
+// provenance: clean (MS docs D3DFORMAT; GL ES 3.0 and WebGPU packed-format layouts)
+pub(crate) fn rgb10a2_texel(dst_format: u32, v: u32) -> Option<u32> {
+    use format::fmt;
+    match dst_format {
+        fmt::A2B10G10R10 => Some(v),
+        fmt::A2R10G10B10 => Some((v & 0xc00f_fc00) | (v & 0x3ff) << 20 | (v >> 20) & 0x3ff),
+        _ => None,
+    }
+}
+
+/// read_back of a float target: RGBA/FLOAT, written in `dst`'s layout (float_texel).
+// Wine: dlls/wined3d/texture.c wined3d_texture_download_data (a float target read in its own format)
+fn read_back_float(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, dst: &Object) {
+    if float_texel(dst.format, [0.0; 4]).is_none() {
+        crate::faked::faked!(
+            "d3d9",
+            "GetRenderTargetData/LockRect of a float render target into a non-float format: destination unwritten"
+        );
+        return;
+    }
+    let Some(px) = read_pixels(ctx, st, surface, o, format::GL_FLOAT, 4) else {
+        return;
+    };
+    let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
     for y in 0..o.height.min(dst.height) {
         for x in 0..o.width.min(dst.width) {
-            let row = dst_at(dst.data, pitch, x, y, channels.wrapping_mul(size));
-            for c in 0..channels {
-                // Pixel (x, y) is 16 bytes (RGBA floats): channel c of it.
+            // Pixel (x, y) is 16 bytes (RGBA floats): 4 texel4s of a row 4 times as wide.
+            let mut rgba = [0f32; 4];
+            for (c, v) in (0u32..).zip(rgba.iter_mut()) {
                 let Some(b) = texel4(
                     &px,
                     o.width.wrapping_mul(4),
@@ -3735,33 +3775,29 @@ fn read_back_float(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, 
                 ) else {
                     return;
                 };
-                let v = f32::from_le_bytes(b);
-                let to = row.wrapping_add(c.wrapping_mul(size));
-                if half {
-                    ctx.memory.write::<u16>(to, f32_to_f16(v));
-                } else {
-                    ctx.memory.write::<u32>(to, v.to_bits());
-                }
+                *v = f32::from_le_bytes(b);
+            }
+            let Some((bytes, n)) = float_texel(dst.format, rgba) else {
+                return;
+            };
+            let to = dst_at(dst.data, pitch, x, y, n as u32);
+            for (i, b) in (0u32..).zip(bytes.iter().take(n)) {
+                ctx.memory.write::<u8>(to.wrapping_add(i), *b);
             }
         }
     }
 }
 
-/// read_back of an RGB10_A2 target: GL's packing is A2B10G10R10's (R in the low bits);
-/// A2R10G10B10 has R and B swapped.
+/// read_back of an RGB10_A2 target, in `dst`'s layout (rgb10a2_texel).
+// Wine: dlls/wined3d/texture.c wined3d_texture_download_data
 fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, dst: &Object) {
-    use format::fmt;
-    let swap = match dst.format {
-        fmt::A2B10G10R10 => false,
-        fmt::A2R10G10B10 => true,
-        _ => {
-            crate::faked::faked!(
-                "d3d9",
-                "GetRenderTargetData/LockRect of a 10-bit render target into another format: destination unwritten"
-            );
-            return;
-        }
-    };
+    if rgb10a2_texel(dst.format, 0).is_none() {
+        crate::faked::faked!(
+            "d3d9",
+            "GetRenderTargetData/LockRect of a 10-bit render target into another format: destination unwritten"
+        );
+        return;
+    }
     let Some(px) = read_pixels(
         ctx,
         st,
@@ -3778,10 +3814,9 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
             let Some(b) = texel4(&px, o.width, x, y) else {
                 return;
             };
-            let mut v = u32::from_le_bytes(b);
-            if swap {
-                v = (v & 0xc00f_fc00) | (v & 0x3ff) << 20 | (v >> 20) & 0x3ff;
-            }
+            let Some(v) = rgb10a2_texel(dst.format, u32::from_le_bytes(b)) else {
+                return;
+            };
             ctx.memory.write::<u32>(dst_at(dst.data, pitch, x, y, 4), v);
         }
     }
@@ -3905,6 +3940,51 @@ mod tests {
             assert_eq!(f32_to_f16(v), h, "{v}");
         }
         assert_eq!(f32_to_f16(f32::NAN) & 0x7e00, 0x7e00);
+    }
+
+    /// Float targets read back in D3D's float layouts (MS docs D3DFORMAT: the channel named last
+    /// is the low one; R16F/R32F hold R, G16R16F R then G, A16B16G16R16F/A32B32G32R32F R, G,
+    /// B, A), each channel an IEEE half (1.0 is 0x3c00, -2.0 0xc000, 0.5 0x3800, 0.25 0x3400)
+    /// or float (1.0 is 0x3f800000), little-endian.
+    #[test]
+    fn float_read_back_layouts() {
+        use format::fmt;
+        let t = |f, rgba| float_texel(f, rgba).map(|(b, n)| b[..n].to_vec());
+        let px = [1.0, -2.0, 0.5, 0.25];
+        assert_eq!(t(fmt::R16F, px), Some(vec![0x00, 0x3c]));
+        assert_eq!(t(fmt::G16R16F, px), Some(vec![0x00, 0x3c, 0x00, 0xc0]));
+        assert_eq!(
+            t(fmt::A16B16G16R16F, px),
+            Some(vec![0x00, 0x3c, 0x00, 0xc0, 0x00, 0x38, 0x00, 0x34])
+        );
+        assert_eq!(t(fmt::R32F, px), Some(vec![0x00, 0x00, 0x80, 0x3f]));
+        assert_eq!(
+            t(fmt::G32R32F, px),
+            Some(vec![0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0xc0])
+        );
+        assert_eq!(
+            t(fmt::A32B32G32R32F, px),
+            Some(vec![
+                0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00,
+                0x80, 0x3e
+            ])
+        );
+        assert_eq!(t(fmt::A8R8G8B8, px), None);
+    }
+
+    /// 10-bit read-backs (R in bits 0-9 as read): A2B10G10R10 keeps R low; A2R10G10B10 (MS docs
+    /// D3DFORMAT: B in bits 0-9, G 10-19, R 20-29, A 30-31) has R and B swapped. R 0x3ff, G
+    /// 0x155, B 1, A 3.
+    #[test]
+    fn rgb10a2_read_back_layouts() {
+        use format::fmt;
+        let v = 3 << 30 | 1 << 20 | 0x155 << 10 | 0x3ff;
+        assert_eq!(rgb10a2_texel(fmt::A2B10G10R10, v), Some(v));
+        assert_eq!(
+            rgb10a2_texel(fmt::A2R10G10B10, v),
+            Some(3 << 30 | 0x3ff << 20 | 0x155 << 10 | 1)
+        );
+        assert_eq!(rgb10a2_texel(fmt::A8R8G8B8, v), None);
     }
 
     #[test]

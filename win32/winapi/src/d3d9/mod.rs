@@ -3836,6 +3836,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT XHotSpot; UINT YHotSpot; IDirect3DSurface9* pCursorBitmap)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetCursorProperties (wined3d/device.c
+    // wined3d_device_set_cursor_properties)
     #[win32_derive::dllexport]
     pub fn SetCursorProperties(
         _ctx: &mut Context,
@@ -3859,6 +3861,10 @@ pub mod IDirect3DDevice9 {
         if _pCursorBitmap == 0 {
             return D3DERR_INVALIDCALL;
         }
+        crate::faked::faked!(
+            "d3d9",
+            "SetCursorProperties: the cursor bitmap isn't drawn; the host's cursor stays"
+        );
         lock().cursor_set = true;
         S_OK
     }
@@ -3894,6 +3900,10 @@ pub mod IDirect3DDevice9 {
         let was = st.cursor_visible;
         if st.cursor_set {
             st.cursor_visible = bShow != 0;
+            crate::faked::faked!(
+                "d3d9",
+                "ShowCursor: the device cursor is neither drawn nor hidden; the host's cursor stays"
+            );
         }
         u32::from(was)
     }
@@ -4697,9 +4707,11 @@ pub mod IDirect3DDevice9 {
         // starts at is wined3d's src_skip_levels (halve the source's largest dimension down to
         // the destination's): destination level i of each face takes source level i + skip
         // (visual.c test_updatetexture cases 5 and 10: an 8x4 source into a 4x2 destination).
-        // Formats and sizes that don't match are copied as memory, as Windows does (device.c
-        // test_update_volumetexture's note; visual.c cases 9 and 12-15 succeed there; wined3d
-        // refuses them, todo_wine).
+        // Formats and sizes that don't match succeed, as on Windows (device.c
+        // test_update_volumetexture's note; visual.c test_updatetexture cases 9 and 12-15;
+        // wined3d's refusal is todo_wine). A8R8G8B8 and X8R8G8B8 share their bytes; other
+        // format pairs (case 14: converted on AMD, left alone on Nvidia) and levels of different
+        // sizes (case 9) are copied as memory here, which is faked.
         let plan = {
             let st = lock();
             let (Some(so), Some(dobj)) = (
@@ -4754,6 +4766,25 @@ pub mod IDirect3DDevice9 {
             else {
                 continue;
             };
+            let alpha_x = |f: u32| match f {
+                fmt::X8R8G8B8 => fmt::A8R8G8B8,
+                fmt::X1R5G5B5 => fmt::A1R5G5B5,
+                fmt::X4R4G4B4 => fmt::A4R4G4B4,
+                fmt::X8B8G8R8 => fmt::A8B8G8R8,
+                f => f,
+            };
+            if alpha_x(so.format) != alpha_x(dobj.format) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "UpdateTexture between different formats: copied as memory (Windows drivers convert or skip)"
+                );
+            }
+            if (so.width, so.height, so.depth) != (dobj.width, dobj.height, dobj.depth) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "UpdateTexture between different level sizes: copied as memory, rows unaligned"
+                );
+            }
             let n = so.size.min(dobj.size) as usize;
             // (The levels' own heap blocks: a range outside the guest memory is a bug of ours.)
             if !crate::guest::copy(&mut ctx.memory, da, sa, n) {

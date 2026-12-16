@@ -1122,8 +1122,18 @@ fn show_cursor_returns_previous_state() {
                 D3DERR_INVALIDCALL
             );
             assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);
+            // The device cursor isn't drawn (the host's stays): each call says so (faked!).
+            let logged = |what: &str| {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, w, _)| *area == "d3d9" && w.starts_with(what))
+            };
+            assert!(!logged("SetCursorProperties"));
+            assert!(!logged("ShowCursor"));
             assert_eq!(D::SetCursorProperties(&mut ctx, DEV, 0, 0, 0x4000), S_OK);
+            assert!(logged("SetCursorProperties"));
             assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);
+            assert!(logged("ShowCursor"));
             assert_ne!(D::ShowCursor(&mut ctx, DEV, 1), 0);
             assert_ne!(D::ShowCursor(&mut ctx, DEV, 0), 0);
             assert_eq!(D::ShowCursor(&mut ctx, DEV, 0), 0);

@@ -202,3 +202,51 @@ fn sampler_dcls_of_a_pixel_shader() {
     assert_eq!(sampler_dcls(&blob), (1, 4));
     assert_eq!(sampler_dcls(&0xffff0101u32.to_le_bytes()), (0, 0));
 }
+
+/// Wine's device.c test_refcount CHECK_SURFACE_CONTAINER: the back buffer's container is its
+/// swap chain (IID_IDirect3DSwapChain9 answers with the chain), a depth stencil's the device.
+#[test]
+fn back_buffer_container_is_swap_chain() {
+    in_own_process(
+        concat!(module_path!(), "::back_buffer_container_is_swap_chain"),
+        || {
+            let mut ctx = context();
+            let (device, chain, back, depth) = (0xa100_0000, 0xa100_0010, 0xa100_0020, 0xa100_0030);
+            {
+                let mut st = lock();
+                for (id, kind) in [
+                    (device, Kind::Device),
+                    (chain, Kind::SwapChain),
+                    (back, Kind::Surface),
+                    (depth, Kind::Surface),
+                ] {
+                    st.objects.insert(
+                        id,
+                        Object {
+                            refs: 1,
+                            kind: Some(kind),
+                            ..Default::default()
+                        },
+                    );
+                }
+                st.device = device;
+                st.swapchain = chain;
+                st.backbuffer = back;
+            }
+            iid(&mut ctx, "IID_IDirect3DSwapChain9");
+            ctx.memory.write::<u32>(OUT, 0x1337_c0d3);
+            assert_eq!(
+                IDirect3DSurface9::GetContainer(&mut ctx, back, IID, OUT),
+                S_OK
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), chain);
+            iid(&mut ctx, "IID_IDirect3DDevice9");
+            ctx.memory.write::<u32>(OUT, 0x1337_c0d3);
+            assert_eq!(
+                IDirect3DSurface9::GetContainer(&mut ctx, depth, IID, OUT),
+                S_OK
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), device);
+        },
+    );
+}
