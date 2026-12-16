@@ -550,8 +550,97 @@ fn strided_garbage_count_is_refused_and_vertices_padded() {
     );
 }
 
+/// Issue 1852: a garbage strided count under the 64 MB pack cap but past what the heap holds
+/// (10 MB of vertices against a 4 MB heap) is DDERR_OUTOFMEMORY, not a host panic in the
+/// guest-heap allocation; a garbage index count is refused before any index is copied.
+#[test]
+fn strided_draw_past_the_heap_is_out_of_memory() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::strided_draw_past_the_heap_is_out_of_memory"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            fill(ctx, STRIDED, 96, 0);
+            w32(ctx, STRIDED, POS); // position, stride 0
+            w32(ctx, STRIDED + 16, COL); // diffuse, stride 0
+            let dd = new_dd(ctx);
+            let d = device3(ctx, dd);
+            assert_eq!(
+                IDirect3DDevice3::DrawPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    0x8_0000,
+                    0
+                ),
+                0x8007_000e
+            );
+            assert_eq!(
+                IDirect3DDevice3::DrawIndexedPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    3,
+                    IDX,
+                    0x4000_0000,
+                    0
+                ),
+                0x8007_000e
+            );
+            assert_eq!(
+                IDirect3DDevice3::DrawPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    0x4000_0000,
+                    0
+                ),
+                0x8007_000e
+            );
+            // Both 64 MB caps are ours, not Wine's: logged as differences.
+            let faked = crate::faked::snapshot();
+            for what in [
+                "Draw(Indexed)PrimitiveStrided past 64 MB",
+                "DrawIndexedPrimitiveStrided past 64 MB",
+            ] {
+                assert!(
+                    faked.iter().any(|(kind, area, w, _)| *kind == "differs"
+                        && *area == "d3dim"
+                        && w.starts_with(what)),
+                    "{what}"
+                );
+            }
+            // The device still draws afterwards (nothing was left allocated or locked).
+            fill(ctx, IDX, 6, 0);
+            assert_eq!(
+                IDirect3DDevice3::DrawIndexedPrimitiveStrided(
+                    ctx,
+                    d.dev,
+                    4,
+                    FVF_RHW_DIFFUSE,
+                    STRIDED,
+                    3,
+                    IDX,
+                    3,
+                    0
+                ),
+                0
+            );
+        },
+    );
+}
+
 /// A buffer past the 64 MB cap or wrapping, of 65535+ vertices: D3DERR_TOOMANYVERTICES, the
-/// out pointer NULL (the Windows drivers' 16-bit-index limit that Wine's ddraw4.c
+/// out pointer left alone as Wine's d3d3_CreateVertexBuffer on failure (issue 1852; the Windows drivers' 16-bit-index limit that Wine's ddraw4.c
 /// test_draw_timing accepts before retrying with 65534).
 #[test]
 fn vertex_buffer_past_the_cap_is_too_many_vertices() {
@@ -572,7 +661,7 @@ fn vertex_buffer_past_the_cap_is_too_many_vertices() {
                 IDirect3D3::CreateVertexBuffer(ctx, d.d3d3, BUF, OUT, 0, 0),
                 0x8876_0825
             );
-            assert_eq!(r32(ctx, OUT), 0);
+            assert_eq!(r32(ctx, OUT), 0xdead);
             // A size that wraps (Wine: wined3d refuses it) is too many vertices as well: what
             // test_draw_timing asks for when its 1 ms timer gives a negative difference.
             w32(ctx, OUT, 0xdead);
@@ -582,7 +671,78 @@ fn vertex_buffer_past_the_cap_is_too_many_vertices() {
                 IDirect3D3::CreateVertexBuffer(ctx, d.d3d3, BUF, OUT, 0, 0),
                 0x8876_0825
             );
-            assert_eq!(r32(ctx, OUT), 0);
+            assert_eq!(r32(ctx, OUT), 0xdead);
+        },
+    );
+}
+
+/// Each method reads and writes its own device's state, also while another device's is the
+/// live one (Wine: device->stateblock_state, a state block per d3d_device): a texture stage
+/// state set to the other device's value (d3d_device3_SetTextureStageState), the viewport
+/// extents GetClipStatus reports (d3d_device7_GetClipStatus: the device's viewport),
+/// transforms and light states.
+#[test]
+fn state_methods_act_on_their_own_device() {
+    in_own_process(
+        concat!(module_path!(), "::state_methods_act_on_their_own_device"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let a = device3(ctx, dd);
+            let b = device3(ctx, dd);
+            // b's viewport is 32x32 (a's 64x64).
+            fill(ctx, V, 44, 0);
+            w32(ctx, V, 44);
+            w32(ctx, V + 12, 32);
+            w32(ctx, V + 16, 32);
+            for (i, x) in [16.0f32, 16.0, 1.0, 1.0, 0.0, 1.0].iter().enumerate() {
+                wf(ctx, V + 20 + 4 * i as u32, *x);
+            }
+            assert_eq!(IDirect3DViewport3::SetViewport(ctx, b.vp, V), 0);
+            assert_eq!(IDirect3DDevice3::SetCurrentViewport(ctx, b.dev, b.vp), 0);
+            // D3DTSS_COLOROP: b's is D3DTOP_SELECTARG1 (2), a's the default MODULATE (4).
+            assert_eq!(
+                IDirect3DDevice3::SetTextureStageState(ctx, b.dev, 0, 1, 2),
+                0
+            );
+            // a sets the value b has: a's own state changes.
+            assert_eq!(
+                IDirect3DDevice3::SetTextureStageState(ctx, a.dev, 0, 1, 2),
+                0
+            );
+            assert_eq!(
+                IDirect3DDevice3::SetTextureStageState(ctx, b.dev, 0, 1, 2),
+                0
+            );
+            assert_eq!(
+                IDirect3DDevice3::GetTextureStageState(ctx, a.dev, 0, 1, OUT),
+                0
+            );
+            assert_eq!(r32(ctx, OUT), 2, "a's COLOROP");
+            // b is live: a's clip status has a's viewport (maxx, maxy 64).
+            assert_eq!(IDirect3DDevice3::SetRenderState(ctx, b.dev, 7, 0), 0);
+            fill(ctx, MISC, 32, 0);
+            assert_eq!(IDirect3DDevice3::GetClipStatus(ctx, a.dev, MISC), 0);
+            assert_eq!((rf(ctx, MISC + 12), rf(ctx, MISC + 20)), (64.0, 64.0), "a");
+            assert_eq!(IDirect3DDevice3::GetClipStatus(ctx, b.dev, MISC), 0);
+            assert_eq!((rf(ctx, MISC + 12), rf(ctx, MISC + 20)), (32.0, 32.0), "b");
+            // D3DTRANSFORMSTATE_WORLD (1) and D3DLIGHTSTATE_AMBIENT (2), each device its own.
+            for (dev, x, ambient) in [(a.dev, 2.0f32, 0x0011_2233u32), (b.dev, 3.0, 0x0044_5566)] {
+                fill(ctx, MAT, 64, 0);
+                for i in 0..4 {
+                    wf(ctx, MAT + 20 * i, x);
+                }
+                assert_eq!(IDirect3DDevice3::SetTransform(ctx, dev, 1, MAT), 0);
+                assert_eq!(IDirect3DDevice3::SetLightState(ctx, dev, 2, ambient), 0);
+            }
+            for (dev, x, ambient) in [(a.dev, 2.0f32, 0x0011_2233u32), (b.dev, 3.0, 0x0044_5566)] {
+                fill(ctx, MAT, 64, 0);
+                assert_eq!(IDirect3DDevice3::GetTransform(ctx, dev, 1, MAT), 0);
+                assert_eq!(rf(ctx, MAT), x, "world _11");
+                assert_eq!(IDirect3DDevice3::GetLightState(ctx, dev, 2, OUT), 0);
+                assert_eq!(r32(ctx, OUT), ambient, "ambient");
+            }
         },
     );
 }

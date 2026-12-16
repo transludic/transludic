@@ -160,7 +160,21 @@ pub fn rebind_targets(ctx: &mut Context) {
 /// Point the Direct3D 9 device at device `id`'s render target and depth buffer (their GPU
 /// copies, current: Wine's d3d_device_sync_rendertarget), and remember it as applied.
 fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
-    let d = device(id)?;
+    // One lock: the device's state made live and the device read.
+    let d = {
+        let mut st = lock();
+        crate::d3dim::devstate::use_state_in(&mut st, id);
+        st.devices.get(&id).cloned()?
+    };
+    if surface_of(d.target)
+        .is_some_and(|(s, _)| s.borrow().desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8 != 0)
+    {
+        crate::faked::faked!(
+            "d3dim",
+            "a software device's palettized (P8) render target: draws and clears are skipped (Windows' RGB device renders to palette indices; GL has no P8 target)"
+        );
+        return None;
+    }
     let rt = bridge::before_gpu_use(ctx, d.target, Kind::RenderTarget)?;
     let ds = if d.target_ds != 0 {
         bridge::before_gpu_use(ctx, d.target_ds, Kind::Depth).map_or(0, |m| m.key)
@@ -290,15 +304,16 @@ fn draw(
     let Some(d) = device(id) else {
         return DDERR_INVALIDPARAMS;
     };
+    // bind_targets makes this device's state live: D3DRS_LIGHTING is written into it after.
+    if bind_targets(ctx, id).is_none() {
+        return D3D_OK;
+    }
     let lighting = d.material != 0 && fvf & 0x10 != 0 && flags & DP_DONOTLIGHT == 0;
     if let Some(r) = crate::d3d9::lock()
         .render_states
         .get_mut(RS_LIGHTING as usize)
     {
         *r = lighting as u32;
-    }
-    if bind_targets(ctx, id).is_none() {
-        return D3D_OK;
     }
     bind_textures(ctx, &d);
     crate::d3d6::draw(ctx, prim, fvf, verts, count, indices);
@@ -333,9 +348,23 @@ pub fn draw_host(
     indices: Option<&[u16]>,
     flags: u32,
 ) -> u32 {
-    let vlen = verts.len() as u32;
-    let ilen = indices.map_or(0, |i| (i.len() as u32).wrapping_mul(2));
-    let at = heap_alloc(ctx, vlen.saturating_add(ilen).max(4));
+    // Guest-sized (a garbage strided count can reach MAX_STRIDED_BYTES): a request the heap
+    // can't give is DDERR_OUTOFMEMORY, as Wine's wined3d_streaming_buffer_map failing.
+    let Some(vlen) = u32::try_from(verts.len()).ok() else {
+        return DDERR_OUTOFMEMORY;
+    };
+    let Some(total) = indices
+        .map_or(Some(0u32), |i| u32::try_from(i.len()).ok()?.checked_mul(2))
+        .and_then(|ilen| vlen.checked_add(ilen))
+    else {
+        return DDERR_OUTOFMEMORY;
+    };
+    let Some(at) = try_heap_alloc(ctx, total.max(4)) else {
+        log::warn!(
+            "d3dim draw: {total} bytes of vertices and indices: heap full, DDERR_OUTOFMEMORY"
+        );
+        return DDERR_OUTOFMEMORY;
+    };
     crate::guest::write_bytes(&mut ctx.memory, at, verts);
     let idx = indices.map(|i| {
         let bytes: Vec<u8> = i.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -417,9 +446,10 @@ fn create(
     if hardware && caps & DDSCAPS_VIDEOMEMORY == 0 {
         return Err(D3DERR_SURFACENOTINVIDMEM);
     }
-    // A palettized target (with its palette) can't be drawn to: wined3d makes no render
-    // target view of P8, and d3d_device_init passes the failure on (ddraw2.c test_rt_caps).
-    if palettized {
+    // A palettized target (with its palette): a hardware device refuses it; Windows' software
+    // (RGB, ramp, MMX) devices take it (ddraw1.c 5034, ddraw2.c 5537 test_rt_caps; Wine
+    // refuses both, todo_wine). Its draws and clears are skipped (bind_targets).
+    if palettized && hardware {
         return Err(DDERR_INVALIDPIXELFORMAT);
     }
     // The interfaces: the id is IDirect3DDevice's.
@@ -487,6 +517,8 @@ fn create(
         legacy_clipspace: IDENTITY,
         ..Default::default()
     };
+    // The live state's owner keeps its own (parked) from here: the new device's is set up next.
+    crate::d3dim::devstate::park_for_new(id);
     // Wine: dlls/ddraw/main.c DDRAW_Create: WINED3D_LEGACY_FFP_LIGHTING unless the DirectDraw
     // object was made as IDirectDraw7 (DirectDrawCreateEx).
     crate::d3d9::lock().legacy_lighting = !crate::ddraw::ddraw::current_created_as_v7();
@@ -664,6 +696,7 @@ fn destroy(ctx: &mut Context, id: u32) {
             st.applied = 0;
         }
     }
+    crate::d3dim::devstate::forget(id);
     if d.version != 1 && d.rt_iface != 0 {
         release_surface(ctx, d.rt_iface);
     }
@@ -1368,7 +1401,8 @@ pub mod IDirect3DDevice2 {
     pub static mut VTABLE: u32 = 0;
 
     fn id(this: u32) -> u32 {
-        dev_of(this).unwrap_or(0)
+        // Each method acts on its own device's state (Wine: a state block per device).
+        crate::d3dim::devstate::use_state_of(this)
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device2_QueryInterface.
@@ -1672,8 +1706,10 @@ pub mod IDirect3DDevice2 {
 
     /// Wine: dlls/ddraw/device.c d3d_device2_GetClipStatus.
     #[win32_derive::dllexport]
-    pub fn GetClipStatus(ctx: &mut Context, _this: u32, status: u32) -> u32 {
+    pub fn GetClipStatus(ctx: &mut Context, this: u32, status: u32) -> u32 {
         note("IDirect3DDevice2::GetClipStatus");
+        // The viewport read is this device's.
+        let _ = id(this);
         get_clip_status(ctx, status)
     }
 }
@@ -1713,7 +1749,8 @@ pub mod IDirect3DDevice {
     pub static mut VTABLE: u32 = 0;
 
     fn id(this: u32) -> u32 {
-        dev_of(this).unwrap_or(0)
+        // Each method acts on its own device's state (Wine: a state block per device).
+        crate::d3dim::devstate::use_state_of(this)
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device1_QueryInterface.
@@ -2120,13 +2157,25 @@ pub(super) fn pack_strided(
         // Nothing per vertex (no FVF parts): nothing to read, however many vertices.
         return Ok(Vec::new());
     }
-    let total = (count as usize)
+    let Some(total) = (count as usize)
         .checked_mul(vsize as usize)
         .filter(|&n| n <= MAX_STRIDED_BYTES)
-        .ok_or(DDERR_OUTOFMEMORY)?;
+    else {
+        // Our cap, not Wine's (it maps a streaming buffer of any size and fails only when
+        // wined3d can't): logged as a deliberate difference.
+        crate::faked::faked!(
+            kind: "differs",
+            "d3dim",
+            "Draw(Indexed)PrimitiveStrided past 64 MB of packed vertices: DDERR_OUTOFMEMORY (Wine tries the allocation)"
+        );
+        return Err(DDERR_OUTOFMEMORY);
+    };
     let mut out = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| DDERR_OUTOFMEMORY)?;
+    if out.try_reserve_exact(total).is_err() {
+        // Within the cap, but the host had no memory: Wine's map fails the same way.
+        log::warn!("d3dim: strided draw: no host memory for {total} packed vertex bytes");
+        return Err(DDERR_OUTOFMEMORY);
+    }
     out.resize(total, 0u8);
     for i in 0..count {
         let mut at = (i as usize).saturating_mul(vsize as usize);
@@ -2170,10 +2219,9 @@ fn draw_strided(
     let verts = match pack_strided(ctx, strided, fvf, count) {
         Ok(v) => v,
         Err(hr) => {
+            // DDERR_OUTOFMEMORY was logged by pack_strided (the cap or the host).
             if hr == DDERR_INVALIDPARAMS {
                 crate::guest::bad_pointer(name, strided);
-            } else {
-                log::warn!("{name}: {count} vertices of FVF {fvf:#x}: too many to pack, refused");
             }
             return hr;
         }
@@ -2181,21 +2229,32 @@ fn draw_strided(
     let idx: Option<Vec<u16>> = match indices {
         None => None,
         Some((at, n)) => {
+            // Bounded like the vertices: a garbage index count is DDERR_OUTOFMEMORY (Wine's
+            // index streaming-buffer map fails), not a host allocation of up to 4 GB.
             let len = (n as usize).saturating_mul(2);
+            if len > MAX_STRIDED_BYTES {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3dim",
+                    "DrawIndexedPrimitiveStrided past 64 MB of indices: DDERR_OUTOFMEMORY (Wine tries the allocation)"
+                );
+                return DDERR_OUTOFMEMORY;
+            }
             let Some(b) = crate::guest::bytes(&ctx.memory, at, len) else {
                 crate::guest::bad_pointer(name, at);
                 return DDERR_INVALIDPARAMS;
             };
-            Some(
-                b.chunks_exact(2)
-                    .map(|c| {
-                        u16::from_le_bytes([
-                            c.first().copied().unwrap_or(0),
-                            c.get(1).copied().unwrap_or(0),
-                        ])
-                    })
-                    .collect(),
-            )
+            let mut v: Vec<u16> = Vec::new();
+            if v.try_reserve_exact(n as usize).is_err() {
+                return DDERR_OUTOFMEMORY;
+            }
+            v.extend(b.chunks_exact(2).map(|c| {
+                u16::from_le_bytes([
+                    c.first().copied().unwrap_or(0),
+                    c.get(1).copied().unwrap_or(0),
+                ])
+            }));
+            Some(v)
         }
     };
     draw_host(ctx, id, prim, fvf, &verts, count, idx.as_deref(), flags)
@@ -2264,7 +2323,8 @@ pub mod IDirect3DDevice3 {
     const TSS_LAST: u32 = 24;
 
     fn id(this: u32) -> u32 {
-        dev_of(this).unwrap_or(0)
+        // Each method acts on its own device's state (Wine: a state block per device).
+        crate::d3dim::devstate::use_state_of(this)
     }
 
     /// Wine: dlls/ddraw/device.c d3d_device3_QueryInterface.
@@ -2554,8 +2614,10 @@ pub mod IDirect3DDevice3 {
 
     /// Wine: dlls/ddraw/device.c d3d_device3_GetClipStatus.
     #[win32_derive::dllexport]
-    pub fn GetClipStatus(ctx: &mut Context, _this: u32, status: u32) -> u32 {
+    pub fn GetClipStatus(ctx: &mut Context, this: u32, status: u32) -> u32 {
         note("IDirect3DDevice3::GetClipStatus");
+        // The viewport read is this device's.
+        let _ = id(this);
         get_clip_status(ctx, status)
     }
 
@@ -2790,11 +2852,12 @@ pub mod IDirect3DDevice3 {
         value: u32,
     ) -> u32 {
         note("IDirect3DDevice3::SetTextureStageState");
+        // The comparison is with this device's state, so it is made live first.
+        let id = id(this);
         let in_range = state <= TSS_LAST && stage < MAX_TEXTURES;
         if in_range && crate::d3d6::stage_state(stage, state) == value {
             return D3D_OK;
         }
-        let id = id(this);
         if let Some(d) = lock().devices.get_mut(&id) {
             d.legacy_blending = false;
         }
