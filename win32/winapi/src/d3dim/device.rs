@@ -305,9 +305,9 @@ fn draw(
         return DDERR_INVALIDPARAMS;
     };
     // bind_targets makes this device's state live: D3DRS_LIGHTING is written into it after.
-    if bind_targets(ctx, id).is_none() {
+    let Some((_, ds)) = bind_targets(ctx, id) else {
         return D3D_OK;
-    }
+    };
     let lighting = d.material != 0 && fvf & 0x10 != 0 && flags & DP_DONOTLIGHT == 0;
     if let Some(r) = crate::d3d9::lock()
         .render_states
@@ -318,6 +318,17 @@ fn draw(
     bind_textures(ctx, &d);
     crate::d3d6::draw(ctx, prim, fvf, verts, count, indices);
     bridge::after_gpu_write(d.target);
+    // The Z-buffer too when the draw wrote depth (D3DRS_ZENABLE and D3DRS_ZWRITEENABLE): a
+    // Lock of it then reads GL's depth back (bridge::before_cpu_read). A CPU write to it isn't
+    // uploaded (faked! in bridge::before_gpu_use), so a depth-writing draw after one replaces it.
+    let writes_z = {
+        let st = crate::d3d9::lock();
+        let rs = |i: usize| st.render_states.get(i).copied().unwrap_or(0);
+        rs(7) != 0 && rs(14) != 0
+    };
+    if ds != 0 && writes_z {
+        crate::d3d6::mark_gl(ds);
+    }
     D3D_OK
 }
 
@@ -398,14 +409,18 @@ pub fn clear(
     let Some(d) = device(id) else {
         return DDERR_INVALIDPARAMS;
     };
-    if bind_targets(ctx, id).is_none() {
+    let Some((_, ds)) = bind_targets(ctx, id) else {
         return D3D_OK;
-    }
+    };
     let mut st = crate::d3d9::lock();
     let rt = st.render_targets[0];
     crate::d3d9::backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
     drop(st);
     crate::d3d6::mark_gl(rt);
+    // D3DCLEAR_ZBUFFER: GL's depth is the Z-buffer's current copy.
+    if ds != 0 && flags & 2 != 0 {
+        crate::d3d6::mark_gl(ds);
+    }
     bridge::after_gpu_write(d.target);
     D3D_OK
 }
@@ -2077,6 +2092,56 @@ pub fn set_matrix(handle: u32, m: [f32; 16]) -> bool {
     }
 }
 
+// provenance: wine-port dlls/ddraw/device.c prepare_clip_space_planes in_plane compute_sphere_visibility d3d_device3_ComputeSphereVisibility (LGPL-2.1-or-later)
+/// IDirect3DDevice3::ComputeSphereVisibility for one sphere, as Wine computes it: the six
+/// view-volume planes of world x view x projection (left, right, top, bottom, front, back),
+/// the centre's distance to each plane normalised by the plane normal's length, and
+/// in_plane's device3 "equality" test (|d| <= r cuts the plane, d <= -r is outside it), then
+/// the device3 fold into D3DVIS_INTERSECT_* (1) / D3DVIS_OUTSIDE_* (2) at bits 2 + 2 * plane,
+/// with D3DVIS_OUTSIDE_FRUSTUM (2) if any plane has it out, else D3DVIS_INTERSECT_FRUSTUM (1)
+/// if any cuts it.
+///
+/// Known divergence from Windows (todo_wine in ddraw4.c test_compute_sphere_visibility, rows
+/// 2 and 5, checked at line 16287): Windows reports every plane cut for a 0.04 sphere at
+/// z = 0.05 under a x10 projection, and the front and back planes cut for a 0.25 sphere at
+/// z = 0.5 under identity (d / r = 2 there, while row 3 shows the side planes not cut at
+/// d / r = 2). No single rule we could state as what Windows computes gives those two rows
+/// and the other twelve, so this keeps Wine's answers (no MS oracle for this method yet).
+pub(crate) fn sphere_visibility(m: &[f32; 16], c: [f32; 3], r: f32) -> u32 {
+    let at = |row: usize, col: usize| m.get(ix(row, col)).copied().unwrap_or(0.0);
+    // prepare_clip_space_planes: plane.x/y/z/w = m._1k/_2k/_3k/_4k combinations.
+    let pl = |f: &dyn Fn(usize) -> f32| [f(0), f(1), f(2), f(3)];
+    let planes = [
+        pl(&|i| at(i, 3) + at(i, 0)),
+        pl(&|i| at(i, 3) - at(i, 0)),
+        pl(&|i| at(i, 3) - at(i, 1)),
+        pl(&|i| at(i, 3) + at(i, 1)),
+        pl(&|i| at(i, 2)),
+        pl(&|i| at(i, 3) - at(i, 2)),
+    ];
+    let (mut out, mut intersect, mut outside) = (0u32, false, false);
+    for (j, p) in planes.iter().enumerate() {
+        // in_plane(equality = TRUE).
+        let norm = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let distance = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3]) / norm;
+        let shift = (j as u32).wrapping_mul(2).wrapping_add(2);
+        if distance.abs() <= r {
+            out |= 1u32.wrapping_shl(shift);
+            intersect = true;
+        } else if distance <= -r {
+            out |= 2u32.wrapping_shl(shift);
+            outside = true;
+        }
+    }
+    if outside {
+        out | 2
+    } else if intersect {
+        out | 1
+    } else {
+        out
+    }
+}
+
 /// The device's world x view x projection (Wine's executebuffer.c computes it with the
 /// projection from the state block).
 pub fn world_view_proj() -> [f32; 16] {
@@ -2741,23 +2806,45 @@ pub mod IDirect3DDevice3 {
         )
     }
 
-    /// Wine: dlls/ddraw/device.c d3d_device3_ComputeSphereVisibility clip-tests each sphere
-    /// against the view volume. Not here: every sphere reported inside (0), logged.
+    /// Wine: dlls/ddraw/device.c d3d_device3_ComputeSphereVisibility (sphere_visibility; rows 2
+    /// and 5 of ddraw4.c 16287 stay todo_wine, as in Wine).
+    /// Each sphere's D3DVIS_* flags against the view volume of world x view x projection
+    /// (sphere_visibility). A sphere array past guest memory is DDERR_INVALIDPARAMS.
     #[win32_derive::dllexport]
     pub fn ComputeSphereVisibility(
         ctx: &mut Context,
         this: u32,
-        _centers: u32,
-        _radii: u32,
+        centers: u32,
+        radii: u32,
         sphere_count: u32,
         _flags: u32,
         ret: u32,
     ) -> u32 {
         note("IDirect3DDevice3::ComputeSphereVisibility");
+        // id() makes this device's transforms the live ones.
         let _ = id(this);
-        crate::faked::faked!(kind: "differs", "d3dim", "IDirect3DDevice3::ComputeSphereVisibility: every sphere is reported visible (no clip test; Wine tests each)");
+        let m = world_view_proj();
+        // A guest count is not trusted with a loop: at most 1M spheres (16 MiB of arrays).
         for i in 0..sphere_count.min(0x10_0000) {
-            wr(ctx, ret.wrapping_add(i.wrapping_mul(4)), 0);
+            let at = |base: u32, k: u32| rd(ctx, base.wrapping_add(k)).map(f32::from_bits);
+            let c = i.wrapping_mul(12);
+            let (Some(x), Some(y), Some(z), Some(r)) = (
+                at(centers, c),
+                at(centers, c.wrapping_add(4)),
+                at(centers, c.wrapping_add(8)),
+                at(radii, i.wrapping_mul(4)),
+            ) else {
+                crate::guest::bad_pointer("IDirect3DDevice3::ComputeSphereVisibility", centers);
+                return DDERR_INVALIDPARAMS;
+            };
+            if !wr(
+                ctx,
+                ret.wrapping_add(i.wrapping_mul(4)),
+                sphere_visibility(&m, [x, y, z], r),
+            ) {
+                crate::guest::bad_pointer("IDirect3DDevice3::ComputeSphereVisibility", ret);
+                return DDERR_INVALIDPARAMS;
+            }
         }
         D3D_OK
     }
@@ -2778,25 +2865,19 @@ pub mod IDirect3DDevice3 {
     }
 
     // provenance: wine-port dlls/ddraw/device.c d3d_device3_SetTexture (LGPL-2.1-or-later)
-    /// Wine: d3d_device3_SetTexture: the stage's texture; NULL, or a surface without
-    /// DDSCAPS_TEXTURE on a hardware device, binds none (GetTexture then answers NULL). The
-    /// MODULATE alpha fixup happens at the draw (bind_textures). D3D_OK always.
+    /// Wine: d3d_device3_SetTexture: the stage's texture, D3D_OK always. A surface without
+    /// DDSCAPS_TEXTURE is kept too: GetTexture answers it on a hardware device as well
+    /// (Windows, ddraw4.c test_texture_wrong_caps:19161; Wine todo_wine answers NULL), while
+    /// draws on one sample nothing from it (bind_textures). The MODULATE alpha fixup happens
+    /// at the draw (bind_textures).
     #[win32_derive::dllexport]
     pub fn SetTexture(_ctx: &mut Context, this: u32, stage: u32, texture: u32) -> u32 {
         note("IDirect3DDevice3::SetTexture");
         let id = id(this);
-        let hardware = device(id).is_some_and(|d| d.hardware);
         let addr = if texture == 0 {
             0
         } else {
-            super::super::texture::surface_of_texture(texture)
-                .filter(|&a| {
-                    !hardware
-                        || surface_of(a).is_some_and(|(s, _)| {
-                            s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS_TEXTURE != 0
-                        })
-                })
-                .unwrap_or(0)
+            super::super::texture::surface_of_texture(texture).unwrap_or(0)
         };
         if let Some(slot) = lock()
             .devices

@@ -38,6 +38,8 @@ mod tests_display_change;
 #[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
+mod tests_dxt_create;
+#[cfg(test)]
 mod tests_enum_surfaces;
 #[cfg(test)]
 mod tests_exclusive_mode;

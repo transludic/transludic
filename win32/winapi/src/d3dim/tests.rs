@@ -15,6 +15,7 @@ use crate::ddraw::{DirectDrawCreate, IDirectDraw, IDirectDrawSurface};
 use crate::test_util::{context_with, in_own_process};
 
 mod color_key;
+mod depth_readback;
 mod device3;
 mod flat_shading;
 mod flip_texture;
@@ -25,7 +26,11 @@ mod p8_software_device;
 const WINE: &str = include_str!("wine_probe_d3dim.txt");
 
 /// Lines whose answer differs from Wine's on purpose: the label and the reason.
-const DIVERGENT: &[(&str, &str)] = &[];
+const DIVERGENT: &[(&str, &str)] = &[(
+    "vp.GetViewport.size8",
+    "Windows refuses a dwSize other than 44 (DDERR_INVALIDPARAMS; ddraw1.c:1564-1570, \
+     ddraw4.c:1901-1907, Wine todo_wine); Wine copies dwSize bytes",
+)];
 
 // Guest memory: scratch below the stack (0x8000), the heap from 0x10000.
 const IID: u32 = 0x2000;

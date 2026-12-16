@@ -324,13 +324,14 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     if !put_u32(ctx, "IDirectDrawSurface::Lock", out.wrapping_add(36), 0) {
         return DD::ERR_INVALIDPARAMS;
     }
-    let (width, height, bpp, pitch) = {
+    let (width, height, bpp, pitch, dxt) = {
         let s = s.borrow();
         (
             s.width,
             s.height,
             s.bytes_per_pixel,
-            s.desc.lPitch_dwLinearSize,
+            s.stride(),
+            s.dxt_block(),
         )
     };
     let r = if rect != 0 {
@@ -367,10 +368,16 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     let mut sb = s.borrow_mut();
     sb.locked = true;
     let base = sb.lock(&mut ctx.memory);
-    let offset = r.map_or(0, |r| {
-        (r.top as u32)
+    // A DXTn surface's rect starts at the block holding its top-left pixel (Wine: wined3d's
+    // map of a box in a block format, (top / block height) x row pitch + (left / block width)
+    // x block bytes).
+    let offset = r.map_or(0, |r| match dxt {
+        Some(block) => (r.top as u32 >> 2)
             .wrapping_mul(pitch)
-            .wrapping_add((r.left as u32).wrapping_mul(bpp))
+            .wrapping_add((r.left as u32 >> 2).wrapping_mul(block)),
+        None => (r.top as u32)
+            .wrapping_mul(pitch)
+            .wrapping_add((r.left as u32).wrapping_mul(bpp)),
     });
     // The surface's own description (`desc`): a primary whose depth a mode change made differ
     // is lost and refused above (issue 1622), so its mode_format never reaches Lock.
@@ -1626,7 +1633,8 @@ fn depth_fill_value(dst: &SurfRc, fill: u32) -> u32 {
 fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
     let mut d = dst.borrow_mut();
     let bpp = d.bytes_per_pixel as usize;
-    let r = rect.clip_to_size(d.width, d.height);
+    // Within the pixels' rows (a DXTn surface's are its block rows: raw bytes, never decoded).
+    let r = rect.clip_to_size(d.width, d.rows());
     if r.left >= r.right || r.top >= r.bottom {
         return;
     }
@@ -1696,8 +1704,14 @@ fn stretch(
         let bpp = s.bytes_per_pixel as usize;
         let base = s.lock(&mut ctx.memory);
         let stride = s.stride() as usize;
+        // Within the pixels' rows (a DXTn surface's are its block rows: raw bytes, never
+        // decoded).
+        let src_rows = s.rows() as usize;
         let mut rows = Vec::with_capacity(sw.saturating_mul(sh).saturating_mul(bpp));
         for y in sr.top..sr.bottom {
+            if y as usize >= src_rows {
+                break;
+            }
             let at = (base as usize)
                 .wrapping_add((y as usize).wrapping_mul(stride))
                 .wrapping_add((sr.left as usize).wrapping_mul(bpp));
@@ -1729,8 +1743,12 @@ fn stretch(
     }
     let base = d.lock(&mut ctx.memory) as usize;
     let stride = d.stride() as usize;
+    let dst_rows = d.rows() as usize;
     let src_row_bytes = sw.saturating_mul(bpp);
     for y in 0..dh {
+        if (dr.top as usize).saturating_add(y) >= dst_rows {
+            break;
+        }
         let mut sy = y.saturating_mul(sh).checked_div(dh).unwrap_or(0);
         if ddfx & DDBLTFX_MIRRORUPDOWN != 0 {
             sy = sh.saturating_sub(1).saturating_sub(sy);

@@ -302,7 +302,9 @@ fn set_and_get_texture() {
         assert_eq!(IDirect3DDevice3::SetTexture(ctx, d.dev, 1, p2), 0);
         w32(ctx, OUT, 0xdead);
         assert_eq!(IDirect3DDevice3::GetTexture(ctx, d.dev, 1, OUT), 0);
-        assert_eq!(r32(ctx, OUT), 0);
+        // Windows answers the surface made without DDSCAPS_TEXTURE on a HAL device too
+        // (ddraw4.c test_texture_wrong_caps:19161; Wine todo_wine answers NULL).
+        assert_eq!(r32(ctx, OUT), p2);
         assert_eq!(IDirect3DDevice3::SetTexture(ctx, d.dev, 0, 0), 0);
         w32(ctx, OUT, 0xdead);
         assert_eq!(IDirect3DDevice3::GetTexture(ctx, d.dev, 0, OUT), 0);
@@ -743,6 +745,170 @@ fn state_methods_act_on_their_own_device() {
                 assert_eq!(IDirect3DDevice3::GetLightState(ctx, dev, 2, OUT), 0);
                 assert_eq!(r32(ctx, OUT), ambient, "ambient");
             }
+        },
+    );
+}
+
+/// ddraw4.c test_compute_sphere_visibility's table (16220-16231): view, projection, centre,
+/// radius, D3DVIS_* flags. The twelve rows Wine passes carry Windows' answers. Rows 2 and 5 are
+/// todo_wine and carry Wine's answers (Windows: 0x1555 and 0x1505; a known divergence, see
+/// sphere_visibility). The last row is off the table, where Wine is the oracle (Wine's
+/// in_plane + device3 fold: 0x208a).
+#[test]
+fn compute_sphere_visibility_matches_windows() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::compute_sphere_visibility_matches_windows"
+        ),
+        || {
+            #[rustfmt::skip]
+            const PROJ_1: [f32; 16] = [
+                1.810660, 0.0, 0.0, 0.0, 0.0, 2.414213, 0.0, 0.0,
+                0.0, 0.0, 1.020408, 1.0, 0.0, 0.0, -0.102041, 0.0,
+            ];
+            #[rustfmt::skip]
+            const PROJ_2: [f32; 16] = [
+                10.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0,
+                0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ];
+            #[rustfmt::skip]
+            const VIEW_1: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.768221, -0.640185, 0.0,
+                -0.0, 0.640185, 0.768221, 0.0, -14.852037, 9.857489, 11.600972, 1.0,
+            ];
+            #[rustfmt::skip]
+            const ID: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ];
+            type Row = (&'static [f32; 16], &'static [f32; 16], [f32; 3], f32, u32);
+            let rows: [Row; 15] = [
+                (
+                    &VIEW_1,
+                    &PROJ_1,
+                    [11.461533, -4.761727, -1.171646],
+                    38.252632,
+                    0x1555,
+                ),
+                (
+                    &VIEW_1,
+                    &PROJ_1,
+                    [-3.515620, -1.560661, -12.464638],
+                    4.354097,
+                    0x154a,
+                ),
+                (
+                    &VIEW_1,
+                    &PROJ_1,
+                    [14.290396, -2.981143, -24.311312],
+                    12.500704,
+                    0x1555,
+                ),
+                (
+                    &VIEW_1,
+                    &PROJ_1,
+                    [1.461626, -6.093709, -13.901010],
+                    17.251318,
+                    0x1555,
+                ),
+                // Windows 0x1555 (todo_wine): Wine's answer.
+                (&ID, &PROJ_2, [0.0, 0.0, 0.05], 0.04, 0x0),
+                (&ID, &ID, [0.0, 0.0, 0.5], 0.5, 0x1401),
+                (&ID, &ID, [0.0, 0.0, 0.0], 0.0, 0x401),
+                // Windows 0x1505 (todo_wine): Wine's answer.
+                (&ID, &ID, [-1.0, -1.0, 0.5], 0.25, 0x105),
+                (&ID, &ID, [-20.0, 0.0, 0.5], 3.0, 0x154a),
+                (&ID, &ID, [20.0, 0.0, 0.5], 3.0, 0x1562),
+                (&ID, &ID, [0.0, -20.0, 0.5], 3.0, 0x1616),
+                (&ID, &ID, [0.0, 20.0, 0.5], 3.0, 0x1496),
+                (&ID, &ID, [0.0, 0.0, -20.0], 3.0, 0x956),
+                (&ID, &ID, [0.0, 0.0, 20.0], 3.0, 0x2156),
+                // Off the table: Wine's value.
+                (&VIEW_1, &PROJ_1, [0.0, 0.0, 0.0], 1.0, 0x208a),
+            ];
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let d = device3(ctx, dd);
+            let put = |ctx: &mut Context, m: &[f32; 16]| {
+                for (i, v) in m.iter().enumerate() {
+                    wf(ctx, MAT + 4 * i as u32, *v);
+                }
+            };
+            put(ctx, &ID);
+            assert_eq!(IDirect3DDevice3::SetTransform(ctx, d.dev, 1, MAT), 0);
+            let mut got = Vec::new();
+            for (view, proj, c, r, _) in rows.iter() {
+                put(ctx, view);
+                assert_eq!(IDirect3DDevice3::SetTransform(ctx, d.dev, 2, MAT), 0);
+                put(ctx, proj);
+                assert_eq!(IDirect3DDevice3::SetTransform(ctx, d.dev, 3, MAT), 0);
+                for (i, v) in c.iter().enumerate() {
+                    wf(ctx, VERTS + 4 * i as u32, *v);
+                }
+                wf(ctx, POS, *r);
+                w32(ctx, COL, 0xdead);
+                let hr =
+                    IDirect3DDevice3::ComputeSphereVisibility(ctx, d.dev, VERTS, POS, 1, 0, COL);
+                assert_eq!(hr, 0);
+                got.push(r32(ctx, COL));
+            }
+            let want: Vec<u32> = rows.iter().map(|r| r.4).collect();
+            assert_eq!(got, want);
+        },
+    );
+}
+
+/// ComputeSphereVisibility answers at most 0x10_0000 spheres of a guest count (the count is
+/// not trusted with a host loop): the slot past the cap keeps what was there.
+#[test]
+fn compute_sphere_visibility_caps_the_count() {
+    in_own_process(
+        concat!(module_path!(), "::compute_sphere_visibility_caps_the_count"),
+        || {
+            let mut ctx = setup_sized(0x300_0000);
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let d = device3(ctx, dd);
+            // Zeroed centres and radii (radii alias the centres; only read), results above them.
+            const CENTRES: u32 = 0x100_0000;
+            const RESULTS: u32 = 0x200_0000;
+            const PAST: u32 = RESULTS + 4 * 0x10_0000;
+            w32(ctx, PAST, 0xdead);
+            let hr = IDirect3DDevice3::ComputeSphereVisibility(
+                ctx, d.dev, CENTRES, CENTRES, 0x10_0001, 0, RESULTS,
+            );
+            assert_eq!(hr, 0);
+            assert_eq!(r32(ctx, PAST), 0xdead, "sphere 0x10_0000 was answered");
+        },
+    );
+}
+
+/// GetViewport and GetViewport2 want dwSize 44 (both structures' size) before anything else
+/// (Windows, ddraw4.c test_viewport_object 1901-1917; Wine todo_wine copies dwSize bytes).
+#[test]
+fn get_viewport_checks_dw_size_first() {
+    in_own_process(
+        concat!(module_path!(), "::get_viewport_checks_dw_size_first"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let d = device3(ctx, dd);
+            IDirect3D3::CreateViewport(ctx, d.d3d3, OUT, 0);
+            let vp = r32(ctx, OUT);
+            let notset = crate::d3dim::D3DERR_VIEWPORTDATANOTSET;
+            let mut got = Vec::new();
+            for size in [0, 45, 43, 44] {
+                fill(ctx, V, 48, 0);
+                w32(ctx, V, size);
+                got.push(IDirect3DViewport3::GetViewport(ctx, vp, V));
+                w32(ctx, V, size);
+                got.push(IDirect3DViewport3::GetViewport2(ctx, vp, V));
+            }
+            let bad = DDERR_INVALIDPARAMS;
+            assert_eq!(got, [bad, bad, bad, bad, bad, bad, notset, notset]);
         },
     );
 }

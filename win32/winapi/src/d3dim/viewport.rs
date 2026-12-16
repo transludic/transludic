@@ -233,13 +233,20 @@ fn get(ctx: &mut Context, this: u32, data: u32, version: u32) -> u32 {
     let Some(v) = lock().viewports.get(&this).cloned() else {
         return DDERR_INVALIDPARAMS;
     };
-    if v.version == 0 {
-        return D3DERR_VIEWPORTDATANOTSET;
-    }
     let Some(size) = rd(ctx, data) else {
         crate::guest::bad_pointer("IDirect3DViewport::GetViewport", data);
         return DDERR_INVALIDPARAMS;
     };
+    // Windows wants dwSize to be the structure's (44 bytes for D3DVIEWPORT and D3DVIEWPORT2),
+    // checked before whether data was set: ddraw1.c:1564-1570, ddraw2.c:1738-1754, ddraw4.c
+    // test_viewport_object 1901-1917 (DDERR_INVALIDPARAMS for 0, 45 and 43; Wine todo_wine,
+    // it copies dwSize bytes).
+    if size != 44 {
+        return DDERR_INVALIDPARAMS;
+    }
+    if v.version == 0 {
+        return D3DERR_VIEWPORTDATANOTSET;
+    }
     let f = |w: u32| f32::from_bits(w);
     let b = |x: f32| x.to_bits();
     let out = if v.version == version {

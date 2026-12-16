@@ -9,5 +9,5 @@ introduced_by = ["4b57e08d"]
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
-note = ""
+note = "sphere_visibility: Wine prepare_clip_space_planes + in_plane(equality) + d3d_device3_ComputeSphereVisibility fold, ported (ddwl6 review round 2; replaced a rule fitted to ddraw4.c answers)"
 pending = "d3dlegacy-fixes"
