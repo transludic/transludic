@@ -105,9 +105,10 @@ fn window_info(ctx: &mut runtime::Context, h: HWND) {
         ctx.memory.write::<[u32; 15]>(INFO2, [0xcccc_cccc; 15]);
         ctx.memory.write::<u32>(INFO2, cb);
         assert!(GetWindowInfo(ctx, h, INFO2), "cbSize {cb}");
-        let mut second = words(ctx, INFO2);
-        second[0] = 60;
-        assert_eq!(second, first, "cbSize {cb}");
+        let second = words(ctx, INFO2);
+        // (Wine's get_window_info leaves cbSize as it was.)
+        assert_eq!(second[0], cb, "cbSize {cb} kept");
+        assert_eq!(second[1..], first[1..], "cbSize {cb}");
     }
 }
 

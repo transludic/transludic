@@ -77,8 +77,8 @@ pub fn GetWindowInfo(ctx: &mut Context, hwnd: HWND, pwi: u32) -> bool {
     }
     tail.extend_from_slice(&atom.to_le_bytes());
     tail.extend_from_slice(&0x0400u16.to_le_bytes());
-    crate::guest::write_user(&mut ctx.memory, pwi, &WINDOWINFO_SIZE.to_le_bytes())
-        && crate::guest::write_user(&mut ctx.memory, pwi.wrapping_add(36), &tail)
+    // (cbSize is left as the caller set it: Wine's get_window_info doesn't write it.)
+    crate::guest::write_user(&mut ctx.memory, pwi.wrapping_add(36), &tail)
 }
 
 fn read_i32(ctx: &Context, at: u32) -> Option<i32> {

@@ -143,11 +143,9 @@ pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u
         name_s = s.encode_utf16().collect::<Vec<u16>>();
         exe::ResourceName::Name(crate::kernel32::memory_wstr(&name_s))
     };
-    let at = kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9));
-    if at == 0 {
-        kernel32::set_last_error(1814);
-    }
-    at
+    // (A table not found: NULL with FindResourceW's error, the lookup's own: Wine's
+    // LoadAcceleratorsW returns at once, setting none of its own.)
+    kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9))
 }
 
 #[win32_derive::dllexport(stub)]
