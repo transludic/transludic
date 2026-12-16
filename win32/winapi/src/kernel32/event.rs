@@ -26,6 +26,8 @@ pub enum Object {
     Process(crate::kernel32::child::Process),
     /// A mailslot or a client of one (mailslot.rs).
     Mailslot(crate::kernel32::mailslot::MailslotEnd),
+    /// A CreateToolhelp32Snapshot snapshot (toolhelp.rs).
+    Snapshot(crate::kernel32::toolhelp::Snapshot),
 }
 
 impl Object {

@@ -282,7 +282,7 @@ pub fn load_surfaces(ctx: &mut Context, mut dst: u32, mut src: u32) -> u32 {
             let (mut s, mut d) = (ss.borrow_mut(), ds.borrow_mut());
             let sp = s.lock(&mut ctx.memory);
             let dp = d.lock(&mut ctx.memory);
-            (sp, dp, s.stride(), d.stride(), s.height.min(d.height))
+            (sp, dp, s.stride(), d.stride(), s.rows().min(d.rows()))
         };
         let copied = if s_pitch == d_pitch {
             crate::guest::bytes(&ctx.memory, sp, s_pitch.saturating_mul(rows) as usize)

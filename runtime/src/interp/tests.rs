@@ -181,6 +181,35 @@ fn integer() {
     );
 }
 
+/// LOOP counts in the address size's register (Intel SDM vol. 2A, LOOP/LOOPcc: CX with a 16-bit
+/// address size): `addr16 loop` in 32-bit code decrements CX and leaves ECX's high word alone,
+/// so `mov ecx, 0x50003` runs the body 3 times, not 0x50003 (RollerCoaster Tycoon 2's
+/// `mov cx, 7; addr16 loop` with a stack address's high word left in ECX ran ~0xd0000 times and
+/// overwrote a return address on the stack: deusex-web issue 1915). Plain `loop` uses ECX.
+#[test]
+fn addr16_loop_counts_in_cx() {
+    // mov ecx, 0x50003; xor eax, eax; l: inc eax; addr16 loop l; ret
+    const L16: &[u8] = &[
+        0xb9, 0x03, 0x00, 0x05, 0x00, 0x31, 0xc0, 0x40, 0x67, 0xe2, 0xfc, 0xc3,
+    ];
+    // mov ecx, 0x10002; xor eax, eax; l: inc eax; loop l; ret
+    const L32: &[u8] = &[
+        0xb9, 0x02, 0x00, 0x01, 0x00, 0x31, 0xc0, 0x40, 0xe2, 0xfd, 0xc3,
+    ];
+    // mov ecx, 0x70001; xor eax, eax; l: inc eax; cmp eax, 9; addr16 loopne l; ret
+    // (CX 1 -> 0 ends it after one pass, before ZF could)
+    const LNE16: &[u8] = &[
+        0xb9, 0x01, 0x00, 0x07, 0x00, 0x31, 0xc0, 0x40, 0x83, 0xf8, 0x09, 0x67, 0xe0, 0xf9, 0xc3,
+    ];
+    let _serial = serial();
+    for (code, eax, ecx) in [(L16, 3, 0x5_0000), (L32, 0x1_0002, 0), (LNE16, 1, 0x7_0000)] {
+        let mut ctx = context(code);
+        run_code(&mut ctx);
+        let r = &ctx.cpu.regs;
+        assert_eq!((r.eax, r.ecx), (eax, ecx), "{code:02x?}");
+    }
+}
+
 #[test]
 fn strings() {
     let _serial = serial();
