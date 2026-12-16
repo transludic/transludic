@@ -284,3 +284,11 @@ mod legacy_stubs;
 pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
+mod wininfo;
+pub use wininfo::*;
+#[cfg(test)]
+mod tests_char_buff;
+#[cfg(test)]
+mod tests_load_accel_a;
+#[cfg(test)]
+mod tests_wininfo;
