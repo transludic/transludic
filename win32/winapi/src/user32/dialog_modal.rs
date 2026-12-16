@@ -240,6 +240,13 @@ fn modal_loop(
     // GetMessage; here the wait is a poll.)
     let mut idle_sent = false;
     let canvas = super::dialog_canvas::wanted();
+    // A dialog already visible (a WS_VISIBLE template, or shown by its procedure or a hook
+    // before the loop: MessageBox's) is drawn and answered at once; DIALOG_DoDialogBox's
+    // ShowWindow would change nothing for it.
+    if super::IsWindowVisible(ctx, h) {
+        shown = true;
+        (clicked, unanswered) = show(ctx, rules, strict, name, dlg, canvas);
+    }
     let result = loop {
         if !super::wnd::is_window(dlg) {
             break 0;
