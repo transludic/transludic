@@ -178,13 +178,15 @@ fn security_descriptor(info: u32) -> (Vec<u8>, [u32; 3]) {
     const FILE_ALL_ACCESS: u32 = 0x1f_01ff;
     // ACL: AclRevision 2, Sbz1, AclSize, AceCount 1, Sbz2; then ACCESS_ALLOWED_ACE: AceType 0,
     // AceFlags 0, AceSize, Mask, the SID.
-    let ace_size = 8 + EVERYONE.len() as u16;
+    // ACE_HEADER and Mask (8 bytes), then the SID; the ACL header (8 bytes), then the ACE.
+    const ACE_SIZE: u16 = 8 + EVERYONE.len() as u16;
+    const ACL_SIZE: u16 = 8 + ACE_SIZE;
     let mut acl = vec![2u8, 0];
-    acl.extend((8 + ace_size).to_le_bytes());
+    acl.extend(ACL_SIZE.to_le_bytes());
     acl.extend(1u16.to_le_bytes());
     acl.extend(0u16.to_le_bytes());
     acl.extend([0u8, 0]);
-    acl.extend(ace_size.to_le_bytes());
+    acl.extend(ACE_SIZE.to_le_bytes());
     acl.extend(FILE_ALL_ACCESS.to_le_bytes());
     acl.extend(EVERYONE);
 
@@ -193,7 +195,8 @@ fn security_descriptor(info: u32) -> (Vec<u8>, [u32; 3]) {
         if !wanted {
             return 0;
         }
-        let offset = 20 + body.len() as u32;
+        // After the 20-byte header; the parts total at most 60 bytes.
+        let offset = (body.len() as u32).saturating_add(20);
         body.extend_from_slice(part);
         offset
     };
