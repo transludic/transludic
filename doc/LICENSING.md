@@ -142,6 +142,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/gdi32/dc.rs (when present) | `rop2_pixel`, `line_tests::rop2_modes` (data; comes with todo2-fixes) | dlls/win32u/dibdrv/objects.c |
 | win32/winapi/src/gdi32/palette.rs (when present) | `TABLE_8`, `CreateHalftonePalette`, `AnimatePalette`, `GetNearestPaletteIndex` (port; comes with wing-fixes) | dlls/win32u/dib.c |
 | win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c, dlls/win32u/dib.c (nulldrv_StretchDIBits) |
+| win32/winapi/src/gdi32/emf_play.rs | (port; comes with gdimf3-fixes) | dlls/gdi32/enhmetafile.c (EnumEnhMetaFile, PlayEnhMetaFile, PlayEnhMetaFileRecord) |
 | win32/winapi/src/gdi32/polygon_rgn_wine.rs (when present) | (port; comes with gdirgn-fixes) | dlls/win32u/region.c (create_polypolygon_region and its edge table, scan_convert, REGION_Coalesce, translate) |
 | win32/winapi/src/kernel32/file.rs (when present) | `fixup_mask`, `is_wildcard`, `match_filename_part`, `dos_match` (port; comes with reviewfix-fixes) | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
 | win32/winapi/src/msvcrt/cxx_eh.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/except.c, dlls/msvcrt/except_i386.c |

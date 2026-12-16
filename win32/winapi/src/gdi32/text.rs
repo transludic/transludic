@@ -3174,6 +3174,7 @@ const OBJ_PAL: u32 = 5;
 const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
 const OBJ_MEMDC: u32 = 10;
+const OBJ_EXTPEN: u32 = 11;
 
 // Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
 #[win32_derive::dllexport]
@@ -3184,6 +3185,22 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
     } else {
         HGDIOBJ::null()
     };
+    // The selected palette, the stock DEFAULT_PALETTE for a DC that selected none (Wine:
+    // dlls/win32u/dc.c set_initial_dc_state; dlls/gdi32/objects.c GetCurrentObject OBJ_PAL).
+    // (Before the lock: default_palette takes it.)
+    if type_ == OBJ_PAL {
+        // A WMF DC has no palette to answer (Wine: dlls/gdi32/objects.c GetCurrentObject
+        // asks the DC's attributes, which a metafile DC's handle has none of: NULL).
+        if gdi32::lock().dcs.get(hdc).is_none()
+            || matches!(
+                super::metafile::meta_kind(hdc),
+                Some(super::metafile::MetaKind::Wmf)
+            )
+        {
+            return HGDIOBJ::null();
+        }
+        return gdi32::dc_selected_palette(hdc).unwrap_or_else(gdi32::default_palette);
+    }
     let state = &mut *gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return HGDIOBJ::null();
@@ -3198,13 +3215,12 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
             }
         }
         OBJ_BITMAP => dc.bitmap.0,
-        OBJ_PEN => dc.pen.0,
+        // Wine: dlls/win32u/gdiobj.c NtGdiGetDCObject: OBJ_EXTPEN is the pen too.
+        OBJ_PEN | OBJ_EXTPEN => dc.pen.0,
         OBJ_BRUSH if dc.brush.is_null() => white,
         OBJ_BRUSH => dc.brush,
-        _ => {
-            crate::faked::faked!("gdi32", "GetCurrentObject of a palette: NULL");
-            HGDIOBJ::null()
-        }
+        // (OBJ_PAL: above.) Wine: NtGdiGetDCObject's unknown types are NULL.
+        _ => HGDIOBJ::null(),
     }
 }
 

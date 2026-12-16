@@ -74,6 +74,10 @@ pub struct DC {
     /// fills polygons or tiles hatched/pattern brushes yet, so they are only kept and answered.
     /// Wine: dlls/win32u/dc.c set_initial_dc_state (ALTERNATE, 0,0).
     pub(crate) poly_fill_mode: i32,
+    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE). Nothing draws arcs
+    /// yet, so it is only kept and answered. Wine: dlls/win32u/dc.c set_initial_dc_state
+    /// (AD_COUNTERCLOCKWISE).
+    pub(crate) arc_direction: i32,
     pub(crate) brush_org: POINT,
     pub(crate) pos: POINT,
     /// The selected font (null: the stock SYSTEM_FONT, a DC's default), and it realised
@@ -123,6 +127,7 @@ impl DC {
             pen: (HPEN::null(), Pen(COLORREF::default())),
             rop2: R2::COPYPEN,
             poly_fill_mode: ALTERNATE,
+            arc_direction: AD_COUNTERCLOCKWISE,
             brush_org: POINT::default(),
             pos: POINT::default(),
             font: HGDIOBJ::null(),
@@ -325,6 +330,51 @@ pub fn SetPolyFillMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
         return 0;
     }
     with_dc(hdc, 0, |dc| std::mem::replace(&mut dc.poly_fill_mode, mode))
+}
+
+pub const AD_COUNTERCLOCKWISE: i32 = 1;
+pub const AD_CLOCKWISE: i32 = 2;
+
+// provenance: wine-informed dlls/gdi32/dc.c GetArcDirection
+/// Wine: dlls/gdi32/dc.c GetArcDirection: the DC's direction; 0 for an unknown DC or a WMF one
+/// (get_dc_attr: ERROR_INVALID_HANDLE, it has no DC attributes).
+#[win32_derive::dllexport]
+pub fn GetArcDirection(_ctx: &mut Context, hdc: HDC) -> i32 {
+    arc_direction(hdc, None)
+}
+
+// provenance: wine-informed dlls/gdi32/dc.c SetArcDirection, dlls/gdi32/emfdc.c EMFDC_SetArcDirection
+/// Wine: dlls/gdi32/dc.c SetArcDirection: a direction other than AD_COUNTERCLOCKWISE or
+/// AD_CLOCKWISE is 0 with ERROR_INVALID_PARAMETER; an unknown or WMF DC 0 (as GetArcDirection);
+/// an EMF DC records EMR_SETARCDIRECTION first; the previous direction.
+#[win32_derive::dllexport]
+pub fn SetArcDirection(_ctx: &mut Context, hdc: HDC, dir: i32) -> i32 {
+    if dir != AD_COUNTERCLOCKWISE && dir != AD_CLOCKWISE {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    arc_direction(hdc, Some(dir))
+}
+
+fn arc_direction(hdc: HDC, set: Option<i32>) -> i32 {
+    use super::metafile as mf;
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if matches!(dc.meta.as_deref(), Some(mf::Recorder::Wmf { .. })) {
+        drop(gdi);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if let (Some(rec), Some(dir)) = (dc.meta.as_deref_mut(), set) {
+        rec.emf_record(mf::EMR_SETARCDIRECTION, &[dir as u32]);
+    }
+    match set {
+        Some(dir) => std::mem::replace(&mut dc.arc_direction, dir),
+        None => dc.arc_direction,
+    }
 }
 
 /// Wine: dlls/gdi32/dc.c GetBrushOrgEx (an unknown DC is FALSE). A null or unwritable
@@ -639,76 +689,70 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 
 // provenance: wine-informed dlls/win32u/painting.c NtGdiSetPixel, dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel
 /// Wine: dlls/win32u/painting.c NtGdiSetPixel (an unknown DC is CLR_INVALID) and
-/// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel: the pixel set with the DC's ROP2 when it is
-/// inside the bitmap and the clip region, and the color set returned either way. Drawn into a 32-bit top-down
-/// bitmap in device units (as LineTo); other bitmaps draw nothing (faked). Issue 1015: it drew
-/// nothing, logged only as a warning.
+/// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel, at every DIB depth: the point goes through the
+/// DC's mapping (lp_to_dp); its 1x1 rectangle joins the bounds (add_clipped_bounds); the colour
+/// becomes the bitmap's pixel without the 1-bpp background massaging (get_pixel_color(...,
+/// FALSE): PALETTEINDEX through the DC's palette, DIBINDEX the index itself); that pixel is
+/// filled with the DC's ROP2 where the clip region allows (fill_with_pixel); and the colour the
+/// pixel stands for (pixel_to_colorref) is returned whether or not anything was drawn. Issue
+/// 1015: it drew nothing, logged only as a warning; it drew only into 32-bit top-down bitmaps.
 #[win32_derive::dllexport]
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
-    // Wine: dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel answers the colour the pixel gets
-    // (get_pixel_color, then pixel_to_colorref): GetNearestColor's (gdi32 tests bitmap.c 600,
-    // 721: DIBINDEX past a 1-bit DIB's table is entry 0's colour).
-    let near = super::GetNearestColor(ctx, hdc, color);
     let state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
-    let (bitmap, rop2, display) = (dc.bitmap().clone(), dc.rop2, dc.display);
+    let (bitmap, rop2, bk, display) = (dc.bitmap().clone(), dc.rop2, dc.bk_color, dc.display);
+    let p = dc.mapping.lp_to_dp(POINT { x, y });
     drop(state);
-    // A display DC (GetDC(NULL), GetDC before the host window) sits on a 1x1 mono placeholder
-    // here, but stands for the 32-bit screen: its answer is the colour as a 32-bit DIB gives it
-    // (PALETTEINDEX through the DC's palette, DIBINDEX pixel 0, black), not the placeholder's
-    // nearest.
-    let near = if display {
-        if color.0 >> 16 == 0x10ff {
+    let rect = crate::RECT {
+        left: p.x,
+        top: p.y,
+        right: p.x.saturating_add(1),
+        bottom: p.y.saturating_add(1),
+    };
+    super::bounds::add_clipped_bounds(hdc, rect);
+    // A display DC (GetDC(NULL), GetDC before the host window) stands for the 32-bit screen:
+    // nothing is drawn into its placeholder bitmap, and its answer is the colour as a 32-bit
+    // DIB gives it (PALETTEINDEX through the DC's palette, DIBINDEX pixel 0, black).
+    if display {
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel on a display DC: nothing drawn (no screen surface), the colour answered"
+        );
+        return COLORREF(if color.0 >> 16 == 0x10ff {
             0
         } else if color.0 & (1 << 24) != 0 {
             gdi32::dc_palette_rgb(hdc, color.0 as u16)
         } else {
             color.0 & 0x00ff_ffff
-        }
-    } else {
-        near
-    };
-    let set = COLORREF(near);
-    let [r, g, b] = set.to_rgb();
-    if !bitmap.is_simple() {
+        });
+    }
+    if bitmap.pixels == 0 {
+        // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here whose 1x1
+        // bitmap has no pixels behind it: nothing to draw into (Wine draws on the screen).
         crate::faked::faked!(
             "gdi32",
-            "SetPixel into a bitmap that isn't 32-bit top-down: nothing drawn"
+            "SetPixel into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
-        return set;
+        let [r, g, b] = color.to_rgb();
+        return COLORREF::from_rgb(r, g, b);
     }
-    let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
-        return set;
+    let Some(pixel) = super::fill::pixel_color(hdc, &bitmap, color.0, bk, false) else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
+        );
+        let [r, g, b] = color.to_rgb();
+        return COLORREF::from_rgb(r, g, b);
     };
-    if px >= bitmap.width || py >= bitmap.height {
-        return set;
+    let set = super::fill::pixel_to_colorref(&bitmap, pixel);
+    let (and, xor) = super::fill::rop2_masks(rop2 as u32, pixel);
+    // One pixel: inside the clip or not (Wine: get_clipped_rects of its 1x1 rectangle).
+    if super::draw_clip::DrawClip::of(hdc).contains(p.x, p.y) {
+        let r = (rect.left, rect.top, rect.right, rect.bottom);
+        super::fill::solid_rect(&mut ctx.memory, &bitmap, r, and, xor);
     }
-    // Wine: dibdrv_SetPixel sets nothing outside the DC's region (get_clipped_rects of the
-    // pixel's rectangle is empty) and still returns the colour.
-    if !super::draw_clip::DrawClip::of(hdc).contains(x, y) {
-        return set;
-    }
-    let at = u64::from(py)
-        .saturating_mul(u64::from(bitmap.stride()))
-        .saturating_add(u64::from(px).saturating_mul(4));
-    let Some(addr) = u32::try_from(at)
-        .ok()
-        .and_then(|at| bitmap.pixels.checked_add(at))
-    else {
-        return set;
-    };
-    let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, addr, 4)
-        .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
-    else {
-        return set;
-    };
-    *dst = if bitmap.bgrx {
-        rop2_pixel_32(rop2, [b, g, r, 0], *dst)
-    } else {
-        rop2_pixel(rop2, [r, g, b, 0xff], *dst)
-    };
     set
 }
 

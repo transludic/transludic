@@ -488,10 +488,11 @@ pub(crate) fn default_palette() -> HGDIOBJ {
             0xc0dcc0, 0xf0caa6, 0xf0fbff, 0xa4a0a0, 0x808080, 0x0000ff, 0x00ff00, 0x00ffff,
             0xff0000, 0xff00ff, 0xffff00, 0xffffff,
         ];
-        gdi32::lock()
-            .objects
-            .add(Object::Palette(STATIC.to_vec()))
-            .to_raw()
+        let h = gdi32::lock().objects.add(Object::Palette(STATIC.to_vec()));
+        // A stock object from the start, whoever makes it first (GetStockObject, or a DC's
+        // palette asked for): DeleteObject keeps it (issue 1861).
+        make_stock(h);
+        h.to_raw()
     });
     HGDIOBJ::from_raw(raw)
 }
