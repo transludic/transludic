@@ -13,11 +13,6 @@ pub fn ActivateActCtx(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn CancelIo(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!CancelIo", 0x0u32, a0)
-}
-
-#[win32_derive::dllexport]
 pub fn CreateActCtxW(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("kernel32!CreateActCtxW", 0xffffffffu32, a0)
 }
