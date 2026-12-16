@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/polygon_rgn_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/polygon_rgn_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["polypolygon_region", "transformed_rects", "create_edge_table", "insert_edge", "load_aet", "compute_waet", "next_scanline", "scan_convert", "coalesce", "bres_init", "bres_incr", "translate"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/region.c create_polypolygon_region, REGION_CreateEdgeTable, REGION_InsertEdgeInET, REGION_loadAET, REGION_computeWAET, next_scanline, scan_convert, REGION_Coalesce, bres_init_polygon, bres_incr_polygon, translate, NtGdiExtCreateRegion"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; regions.rs (wine-informed) calls polypolygon_region and transformed_rects for CreatePolyPolygonRgn, CreatePolygonRgn and ExtCreateRegion's XFORM path"
