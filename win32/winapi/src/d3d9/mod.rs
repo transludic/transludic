@@ -1277,13 +1277,21 @@ fn available_texture_mem(st: &State) -> u32 {
         .objects
         .values()
         .filter(|o| {
-            o.pool == D3DPOOL_DEFAULT
+            // A device's own surfaces are counted for the current device only (below): an
+            // earlier device's never go (implicit), but went with that device in Direct3D.
+            !o.implicit
+                && o.pool == D3DPOOL_DEFAULT
                 && matches!(
                     o.kind,
                     Some(Kind::Surface | Kind::Volume | Kind::VertexBuffer | Kind::IndexBuffer)
                 )
         })
         .fold(0u64, |n, o| n.saturating_add(u64::from(o.size)));
+    let own = [st.backbuffer, st.auto_depth]
+        .iter()
+        .filter_map(|s| st.objects.get(s))
+        .fold(0u64, |n, o| n.saturating_add(u64::from(o.size)));
+    let used = used.saturating_add(own);
     if used > u64::from(VIDMEM_BYTES) {
         crate::faked::faked!(
             "d3d9",
