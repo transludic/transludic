@@ -3715,21 +3715,19 @@ pub(crate) fn float_texel(dst_format: u32, rgba: [f32; 4]) -> Option<([u8; 16], 
         _ => return None,
     };
     let mut out = [0u8; 16];
-    let mut n = 0usize;
-    for v in rgba.into_iter().take(channels) {
-        if half {
-            let b = f32_to_f16(v).to_le_bytes();
-            if let Some(to) = out.get_mut(n..n.wrapping_add(2)) {
-                to.copy_from_slice(&b);
-            }
-            n = n.wrapping_add(2);
+    let mut bytes = rgba.into_iter().take(channels).flat_map(|v| {
+        let b = if half {
+            let [h0, h1] = f32_to_f16(v).to_le_bytes();
+            [h0, h1, 0, 0]
         } else {
-            let b = v.to_bits().to_le_bytes();
-            if let Some(to) = out.get_mut(n..n.wrapping_add(4)) {
-                to.copy_from_slice(&b);
-            }
-            n = n.wrapping_add(4);
-        }
+            v.to_bits().to_le_bytes()
+        };
+        b.into_iter().take(if half { 2 } else { 4 })
+    });
+    let mut n = 0usize;
+    for (o, b) in out.iter_mut().zip(&mut bytes) {
+        *o = b;
+        n = n.wrapping_add(1);
     }
     Some((out, n))
 }
