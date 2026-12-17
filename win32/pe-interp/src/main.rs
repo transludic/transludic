@@ -588,12 +588,43 @@ fn is_builtin_dll(dll: &str) -> bool {
             .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem))
 }
 
+/// The winapi module serving a DLL stem: THESEUS_PE_ALIAS's or THESEUS_PE_LAYER's when they name
+/// one, else winapi::DLL_ALIASES's (d3dx9_34 -> d3dx9_27...), as tc's layout binds imports (issue
+/// 2119). A DLL a layout lists as the program's own keeps its name all the same (FROM_LAYOUT, as
+/// tc's winapi_dll keeps a program module's): is_builtin_dll answers false for it first.
 fn alias(stem: &str) -> Option<&'static str> {
-    ALIASES
-        .get()?
-        .iter()
+    alias_in(env_aliases(), stem)
+}
+
+/// THESEUS_PE_ALIAS's and THESEUS_PE_LAYER's aliases (none before main reads them, as in tests).
+fn env_aliases() -> &'static [(String, String)] {
+    ALIASES.get().map_or(&[], Vec::as_slice)
+}
+
+/// `alias` given the environment's aliases, which come first.
+fn alias_in<'a>(env: &'a [(String, String)], stem: &str) -> Option<&'a str> {
+    env.iter()
         .find(|(d, _)| d == stem)
         .map(|(_, m)| m.as_str())
+        .or_else(|| {
+            winapi::DLL_ALIASES
+                .iter()
+                .find(|(d, _)| *d == stem)
+                .map(|(_, m)| *m)
+        })
+}
+
+/// The aliases `register` exports under the aliased name: the environment's, then the
+/// winapi::DLL_ALIASES ones for DLLs the program imports from winapi (`imported`). Only those, so
+/// GetModuleHandle of an aliased DLL nobody imports stays NULL, as before.
+fn registered_aliases(env: &[(String, String)], imported: &[String]) -> Vec<(String, String)> {
+    let mut out = env.to_vec();
+    for (d, m) in winapi::DLL_ALIASES {
+        if imported.iter().any(|i| i == d) && !out.iter().any(|(e, _)| e == d) {
+            out.push((d.to_string(), m.to_string()));
+        }
+    }
+    out
 }
 
 /// THESEUS_PE_ALIAS (`dll=module,...`) and THESEUS_PE_LAYER's `module <dll> winapi::<module>`.
@@ -701,7 +732,10 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
                 continue;
             }
             let name = file_name(&host);
-            if alias(&dll_name(&name)).is_some() || have(&pes, &name) {
+            // The environment's aliases only: a DLL the layout lists that winapi::DLL_ALIASES
+            // names is the program's own module, as in tc (winapi_dll_in).
+            let stem = dll_name(&name);
+            if env_aliases().iter().any(|(d, _)| *d == stem) || have(&pes, &name) {
                 continue;
             }
             FROM_LAYOUT
@@ -1068,7 +1102,8 @@ fn register() {
     if SOFT.get().is_some_and(|s| !s.is_empty()) {
         winapi::kernel32::lock().dlls = Box::new(SoftExports(Default::default()));
     }
-    for (dll, module) in ALIASES.get().into_iter().flatten() {
+    let imported = IMPORTED_DLLS.get().map_or(&[][..], Vec::as_slice);
+    for (dll, module) in &registered_aliases(env_aliases(), imported) {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
@@ -1249,6 +1284,35 @@ mod tests {
             ("ntdll!NtCreateFile".into(), Some((44, 0xc000_0002)))
         );
         assert_eq!(super::stub_entry(0).1, None);
+    }
+
+    /// Issue 2119: with no THESEUS_PE_ALIAS or THESEUS_PE_LAYER (ALIASES unset, as in a test), an
+    /// import from d3dx9_34 (Crysis's CryRenderD3D9.dll) binds to d3dx9_27's builtins through
+    /// winapi::DLL_ALIASES, as tc's layout binds it (issue 951).
+    #[test]
+    fn static_dll_aliases() {
+        assert_eq!(super::alias("d3dx9_34"), Some("d3dx9_27"));
+        assert!(super::is_builtin_dll("D3DX9_34.dll"));
+        assert!(
+            winapi::BUILTIN_TABLE
+                .iter()
+                .any(|(n, _)| *n == "d3dx9_27::D3DXCreateEffect")
+        );
+        assert_eq!(super::alias("sdl264"), Some("sdl2"));
+        assert_eq!(super::alias("d3dx9_27"), None);
+        assert_eq!(super::alias("kernel32"), None);
+        // THESEUS_PE_ALIAS and THESEUS_PE_LAYER keep priority over the static table.
+        let env = [("d3dx9_34".to_string(), "d3dx9_36".to_string())];
+        assert_eq!(super::alias_in(&env, "d3dx9_34"), Some("d3dx9_36"));
+        assert_eq!(super::alias_in(&env, "d3dx9_35"), Some("d3dx9_27"));
+        // GetProcAddress finds d3dx9_34's functions when the program imports it, and only then.
+        let regs = super::registered_aliases(&[], &["d3dx9_34".to_string()]);
+        assert_eq!(regs, [("d3dx9_34".to_string(), "d3dx9_27".to_string())]);
+        assert!(super::registered_aliases(&[], &[]).is_empty());
+        assert_eq!(
+            super::registered_aliases(&env, &["d3dx9_34".to_string()]),
+            env
+        );
     }
 
     #[test]

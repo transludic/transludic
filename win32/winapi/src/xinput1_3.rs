@@ -1,6 +1,7 @@
 //! xinput1_3.dll: XInput controllers. None is connected: winapi doesn't route the browser's
 //! Gamepad API to XInput, so every pad index answers as Wine's does with no controller plugged
-//! in. Programs import XInputGetState and XInputSetState by ordinal (2 and 3, xinput1_3.spec).
+//! in. Programs import XInputGetState, XInputSetState and XInputGetCapabilities by ordinal (2, 3
+//! and 4, xinput1_3.spec).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
@@ -78,6 +79,19 @@ pub fn XInputGetCapabilities(
     no_controller();
     ERROR_DEVICE_NOT_CONNECTED
 }
+
+/// Ordinal 4 (xinput1_3.spec): XInputGetCapabilities. Crysis's CryInput.dll imports it so and
+/// polls it every frame (issue 2120).
+// Wine: dlls/xinput1_3/xinput1_3.spec "4 stdcall XInputGetCapabilities(long long ptr)" -> main.c
+// XInputGetCapabilities (imported by ordinal: the same function).
+#[win32_derive::dllexport]
+pub fn ordinal4(ctx: &mut Context, dwUserIndex: u32, dwFlags: u32, pCapabilities: u32) -> u32 {
+    XInputGetCapabilities(ctx, dwUserIndex, dwFlags, pCapabilities)
+}
+
+#[cfg(test)]
+#[path = "xinput1_3_tests.rs"]
+mod xinput1_3_tests;
 
 #[cfg(test)]
 mod tests {
