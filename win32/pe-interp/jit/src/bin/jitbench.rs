@@ -15,15 +15,17 @@ fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Core cycles per TSC tick: a chain of dependent adds runs at one per cycle.
+/// Core cycles per TSC tick: JITBENCH_CORE_GHZ / JITBENCH_TSC_GHZ (default 5.1 / 2.995, the
+/// i9-13900H's P-core turbo under quiet.sh and its TSC). Not a dependent-add loop: Golden Cove
+/// and later fold add-immediate chains at rename, so such a loop runs faster than 1 add/cycle.
 fn cycles_per_tick() -> f64 {
-    let n: u64 = 200_000_000;
-    let t0 = rdtsc();
-    unsafe {
-        core::arch::asm!("2:", "add {x}, 1", "add {x}, 1", "add {x}, 1", "add {x}, 1", "dec {n}", "jnz 2b",
-            x = inout(reg) 0u64 => _, n = inout(reg) n => _);
-    }
-    (4 * n) as f64 / (rdtsc() - t0) as f64
+    let g = |k: &str, d: f64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    g("JITBENCH_CORE_GHZ", 5.1) / g("JITBENCH_TSC_GHZ", 2.995)
 }
 
 fn sh(cmd: &str) -> f64 {
