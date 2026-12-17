@@ -37,6 +37,18 @@ pub fn has_pe_signature(buf: &[u8]) -> bool {
     buf[..4] == *b"PE\0\0"
 }
 
+/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view (and server/mapping.c
+/// get_section_sizes): the size a section is mapped and protected with, its VirtualSize
+/// (SizeOfRawData without one, as Watcom-linked images have) rounded up to
+/// max(SectionAlignment - 1, page mask) + 1; at most that much of its raw data is loaded.
+/// The one copy tc's and pe-interp's loaders and winapi's interpreter code ranges use (issues
+/// 1912, 2104).
+pub fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
+    let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+    let size = u64::from(if vsize != 0 { vsize } else { raw_size });
+    (size + mask) & !mask
+}
+
 /// The PE signature, file header and optional header (PE32 or PE32+, the latter converted to
 /// the PE32 layout plus its 64-bit image base), and the rest of the buffer.
 fn pe_header(
