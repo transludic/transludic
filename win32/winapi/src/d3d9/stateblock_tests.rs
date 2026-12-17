@@ -92,6 +92,11 @@ fn refs(o: u32) -> u32 {
     lock().objects.get(&o).map_or(0, |o| o.refs)
 }
 
+/// The device's own references (bindings, state blocks): not the program's count.
+fn binds(o: u32) -> u32 {
+    lock().objects.get(&o).map_or(0, |o| o.binds)
+}
+
 /// Every stand-in is back to the test's one reference.
 fn assert_no_refs_left(what: &str) {
     let mut all = vec![DEV, DECL, VS, PS, IB];
@@ -441,6 +446,14 @@ impl StateTest for Resources {
         assert_eq!(D::SetPixelShader(ctx, DEV, r.ps), S_OK);
         assert_eq!(D::SetIndices(ctx, DEV, r.ib), S_OK);
         for i in 0..STREAMS {
+            // Wine's stateblock.c: "Use a non NULL vertex buffer to really set offset and
+            // stride and avoid leftover values" (SetStreamSource(NULL) keeps the old ones).
+            if nth(r.vb, i) == 0 {
+                assert_eq!(
+                    D::SetStreamSource(ctx, DEV, i, VB0, r.offset, r.stride),
+                    S_OK
+                );
+            }
             assert_eq!(
                 D::SetStreamSource(ctx, DEV, i, nth(r.vb, i), r.offset, r.stride),
                 S_OK
@@ -997,7 +1010,9 @@ fn stateblocks_across_reset_and_lost_device() {
             assert_eq!(D::SetTexture(&mut ctx, DEV, 0, TEX0), S_OK);
             assert_eq!(D::EndStateBlock(&mut ctx, DEV, OUT), S_OK);
             let sb = ctx.memory.read::<u32>(OUT);
-            assert_eq!(refs(TEX0), 2, "the block holds its texture");
+            // The block holds it, without the program's count changing (device.c test_refcount).
+            assert_eq!(refs(TEX0), 1);
+            assert!(binds(TEX0) >= 1, "the block holds its texture");
             assert_eq!(D::Reset(&mut ctx, DEV, pp_at), S_OK);
             assert_eq!(zfunc(&mut ctx), 4, "Reset restores the default");
             assert_eq!(IDirect3DStateBlock9::Apply(&mut ctx, sb), S_OK);
@@ -1015,15 +1030,16 @@ fn stateblocks_across_reset_and_lost_device() {
             assert_eq!(D::SetIndices(&mut ctx, DEV, IB), S_OK);
             assert_eq!(D::Reset(&mut ctx, DEV, pp_at), D3DERR_DEVICELOST);
             assert_eq!(D::BeginStateBlock(&mut ctx, DEV), D3DERR_INVALIDCALL);
-            assert_eq!(refs(IB), 2, "the recording holds its index buffer");
+            assert_eq!(binds(IB), 1, "the recording holds its index buffer");
 
             // The page has a new device: Reset rebuilds the backend, drops the recording.
             DEVICE_STATE.store(DEVICE_NOT_RESET, Ordering::Release);
             assert_eq!(D::Reset(&mut ctx, DEV, pp_at), S_OK);
             assert_eq!(DEVICE_STATE.load(Ordering::Acquire), DEVICE_OK);
+            assert_eq!(refs(IB), 1);
             assert_eq!(
-                refs(IB),
-                1,
+                binds(IB),
+                0,
                 "the dropped recording let go of its index buffer"
             );
             assert_eq!(D::EndStateBlock(&mut ctx, DEV, OUT), D3DERR_INVALIDCALL);
