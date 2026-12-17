@@ -185,3 +185,82 @@ fn set_window_placement() {
         assert!(!SetWindowPlacement(ctx, HWND::from_raw(0xdead), WP));
     });
 }
+
+/// Review r1 (1): the legacy host window (handle 1, no table window) is a window (IsWindow), so
+/// GetWindowInfo succeeds on it, as Wine's get_window_info does for any window get_window_rects
+/// knows. The host has no frame and its client area is at the screen origin, so rcWindow and
+/// rcClient are both the 64x64 rect it was made with and the borders are 0.
+#[test]
+fn get_window_info_legacy_host() {
+    in_own_process(
+        concat!(module_path!(), "::get_window_info_legacy_host"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let host = create_host_window("t", 64, 64);
+            assert!(IsWindow(ctx, host));
+            ctx.memory.write::<[u32; 15]>(INFO, [0xcccc_cccc; 15]);
+            ctx.memory.write::<u32>(INFO, 60);
+            set_last_error(0xdeadbeef);
+            assert!(GetWindowInfo(ctx, host, INFO), "error {}", last_error());
+            let info = words(ctx, INFO);
+            assert_eq!(info[1..5], [0, 0, 64, 64], "rcWindow");
+            assert_eq!(info[5..9], [0, 0, 64, 64], "rcClient");
+            assert_eq!(info[9], GetWindowLongA(ctx, host, -16), "dwStyle");
+            assert_eq!(info[12..14], [0, 0], "cxWindowBorders, cyWindowBorders");
+        },
+    );
+}
+
+/// Review r1 (non-blocking): Wine's get_window_info checks the WINDOWINFO pointer first: NULL
+/// is FALSE with no error of its own, whatever the window (window.c 2066 `!info ||`).
+#[test]
+fn get_window_info_null_info() {
+    in_own_process(
+        concat!(module_path!(), "::get_window_info_null_info"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let popup = create(ctx, 0, WS_POPUP, [0, 0, 50, 50], HWND::null());
+            for h in [HWND::null(), popup] {
+                set_last_error(0xdeadbeef);
+                assert!(!GetWindowInfo(ctx, h, 0));
+                assert_eq!(last_error(), 0xdeadbeef, "{h:?}");
+            }
+        },
+    );
+}
+
+/// Review r1 (2): Wine's set_window_placement stores rcNormalPosition as the window's normal
+/// rect (win32u window.c 3295) before show_window, and SW_SHOWNORMAL of a maximized window
+/// restores to that rect (window_min_maximize, window.c 4893-4915 "Restore to normal
+/// position"): a maximized window given SW_SHOWNORMAL ends up at rcNormalPosition, unmaximized.
+#[test]
+fn set_window_placement_restores_maximized() {
+    in_own_process(
+        concat!(module_path!(), "::set_window_placement_restores_maximized"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let h = create(
+                ctx,
+                0,
+                WS_POPUP | WS_CAPTION | WS_VISIBLE,
+                [0, 0, 100, 100],
+                HWND::null(),
+            );
+            ShowWindow(ctx, h, 3); // SW_SHOWMAXIMIZED
+            assert!(IsZoomed(ctx, h));
+            let wp: [i32; 11] = [44, 0, 1, -1, -1, 0, 0, 20, 30, 220, 180];
+            ctx.memory.write::<[i32; 11]>(WP, wp);
+            assert!(SetWindowPlacement(ctx, h, WP));
+            assert!(!IsZoomed(ctx, h), "SW_SHOWNORMAL restores");
+            assert!(GetWindowRect(ctx, h, Ptr::new(RC)));
+            assert_eq!(
+                ctx.memory.read::<[i32; 4]>(RC),
+                [20, 30, 220, 180],
+                "rcNormalPosition"
+            );
+        },
+    );
+}

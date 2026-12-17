@@ -34,26 +34,44 @@ fn read_rect(ctx: &Context, at: u32) -> Option<RECT> {
 /// ignores it): rcWindow and rcClient in screen coordinates, the style and extended style,
 /// WS_ACTIVECAPTION when the window is the active one, the border widths (client left less window
 /// left; window bottom less client bottom), the class atom and creator version 0x0400. An invalid
-/// window (NULL included): FALSE with ERROR_INVALID_WINDOW_HANDLE.
+/// window (NULL included): FALSE with ERROR_INVALID_WINDOW_HANDLE. A NULL WINDOWINFO is checked
+/// first: FALSE with no error of its own. The legacy host window (no frame, its client area at
+/// the screen origin) has rcWindow and rcClient both its client rect.
 // Wine: dlls/win32u/window.c get_window_info (NtUserGetWindowInfo)
 #[win32_derive::dllexport]
 pub fn GetWindowInfo(ctx: &mut Context, hwnd: HWND, pwi: u32) -> bool {
+    // Wine's get_window_info: `if (!info || !get_window_rects(...)) return FALSE`.
+    if pwi == 0 {
+        return false;
+    }
     if !super::IsWindow(ctx, hwnd) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
-    // (Windows faults on a NULL or unwritable WINDOWINFO; Wine's get_window_info is FALSE.)
+    // (Windows faults on an unwritable WINDOWINFO; FALSE here.)
     if crate::guest::user_bytes(&ctx.memory, pwi, WINDOWINFO_SIZE as usize).is_none() {
         crate::guest::bad_pointer("GetWindowInfo", pwi);
         return false;
     }
     let window_at = pwi.wrapping_add(4);
     let client_at = pwi.wrapping_add(20);
-    if !super::GetWindowRect(ctx, hwnd, Ptr::new(window_at))
-        || !super::GetClientRect(ctx, hwnd, Ptr::new(client_at))
-    {
+    if !super::GetClientRect(ctx, hwnd, Ptr::new(client_at)) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
+    }
+    if !super::GetWindowRect(ctx, hwnd, Ptr::new(window_at)) {
+        // A window IsWindow knows but the window table doesn't: the legacy host window, which
+        // has no frame and whose client area is at the screen origin (wnd::client_offset), so
+        // its window rect is its client rect (GetClientRect's, client_rect_of).
+        let Some(client) = read_rect(ctx, client_at) else {
+            return false;
+        };
+        if Ptr::<RECT>::new(window_at)
+            .write(&mut ctx.memory, client)
+            .is_none()
+        {
+            return false;
+        }
     }
     // The client rect to screen coordinates, as the program would (MapWindowPoints(hwnd, 0)).
     super::MapWindowPoints(ctx, hwnd, HWND::null(), Ptr::<POINT>::new(client_at), 2);
@@ -92,7 +110,8 @@ fn read_i32(ctx: &Context, at: u32) -> Option<i32> {
 /// ERROR_INVALID_PARAMETER; an invalid window FALSE. Then a minimized window moves to
 /// ptMinPosition (with WPF_SETMINPOSITION), a maximized one to ptMaxPosition, any other one to
 /// rcNormalPosition (SetWindowPos, no z-order change, no activation), and ShowWindow(showCmd)
-/// follows. The positions aren't remembered for a later restore or GetWindowPlacement (faked).
+/// follows; a minimized or maximized window it restores moves to rcNormalPosition. The positions
+/// aren't remembered for a later restore or GetWindowPlacement (faked).
 // Wine: dlls/win32u/window.c NtUserSetWindowPlacement -> set_window_placement
 #[win32_derive::dllexport]
 pub fn SetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
@@ -135,9 +154,15 @@ pub fn SetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
     }
     crate::faked::faked!(
         "user32",
-        "SetWindowPlacement: the min/max positions and normal rect aren't kept for a later restore or GetWindowPlacement, and no rect is moved onto a monitor (make_rect_onscreen) or from work-area coordinates"
+        "SetWindowPlacement: the min/max positions and normal rect aren't kept for a later ShowWindow restore or GetWindowPlacement (only this call's own restore uses rcNormalPosition), and no rect is moved onto a monitor (make_rect_onscreen) or from work-area coordinates"
     );
     let style = super::GetWindowLongA(ctx, hWnd, GWL_STYLE);
+    let normal = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
     let keep = SWP_NOZORDER | SWP_NOACTIVATE;
     if style & WS_MINIMIZE != 0 {
         if flags & WPF_SETMINPOSITION != 0 {
@@ -158,6 +183,23 @@ pub fn SetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
         );
     }
     super::ShowWindow(ctx, hWnd, show_cmd);
+    // Wine stores rcNormalPosition as the normal rect before show_window (window.c 3295), so a
+    // minimized or maximized window that showCmd restores goes to it (window_min_maximize,
+    // "Restore to normal position"). ShowWindow here keeps the rect on a restore, so move it.
+    if style & (WS_MINIMIZE | WS_MAXIMIZE) != 0
+        && super::GetWindowLongA(ctx, hWnd, GWL_STYLE) & (WS_MINIMIZE | WS_MAXIMIZE) == 0
+    {
+        super::SetWindowPos(
+            ctx,
+            hWnd,
+            0,
+            normal.left,
+            normal.top,
+            normal.right.wrapping_sub(normal.left),
+            normal.bottom.wrapping_sub(normal.top),
+            keep,
+        );
+    }
     if flags & WPF_RESTORETOMAXIMIZED != 0
         && super::GetWindowLongA(ctx, hWnd, GWL_STYLE) & WS_MINIMIZE != 0
     {

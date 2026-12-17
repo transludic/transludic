@@ -127,7 +127,8 @@ pub type HICON = u32;
 pub type HMENU = u32;
 
 /// The module's RT_ACCELERATOR resource (its address is the handle; TranslateAccelerator doesn't
-/// translate yet), or null with ERROR_RESOURCE_NAME_NOT_FOUND.
+/// translate yet), or null with the lookup's error (ERROR_RESOURCE_DATA_NOT_FOUND,
+/// ERROR_RESOURCE_TYPE_NOT_FOUND or ERROR_RESOURCE_NAME_NOT_FOUND).
 // Wine: dlls/user32/resource.c LoadAcceleratorsA (LoadAcceleratorsW of the resource).
 #[win32_derive::dllexport]
 pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u32) -> HACCEL {
