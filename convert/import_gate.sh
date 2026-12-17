@@ -31,7 +31,7 @@ HAVE=$OUT/$stem.winapi_have.txt
 python3 -I "$C/winapi_have.py" "$T/win32/winapi/src" > "$HAVE" || exit 2
 # No functions at all: a wrong <repo> (or a winapi_have.py that matches nothing) would leave the
 # stale-builtins check below comparing against nothing.
-grep -q . "$HAVE" || { echo "import gate: no winapi functions found under $T/win32/winapi/src"; exit 2; }
+grep -q . "$HAVE" || { echo "import gate: no winapi functions found under $T/win32/winapi*/src"; exit 2; }
 # A builtins table older than winapi: an import winapi now implements would still panic as a
 # stub. Fail until the table is regenerated (translate again).
 for B in "$T/out/$stem/prog/src/builtins.rs" "$T/out/$stem/p/prog/src/builtins.rs"; do
