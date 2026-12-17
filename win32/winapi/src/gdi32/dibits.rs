@@ -135,21 +135,13 @@ fn stored_row<'m>(mem: &'m runtime::Memory, bmp: &Bitmap, y: u32) -> Option<&'m 
     crate::guest::bytes(mem, at, stride as usize)
 }
 
-/// One stored row of `bmp` (`row`), its first `cols` pixels converted; `raw32`: copied as they
-/// are (a 32-bit source into the same 32-bit layout).
-fn convert_row(
-    row: &[u8],
-    bmp: &Bitmap,
-    cols: u32,
-    bpp: u32,
-    masks: [u32; 3],
-    raw32: bool,
-) -> Vec<u8> {
+/// The first `cols` pixels of one stored row of a 16/24/32-bit `bmp` as RGBA, a 32-bit
+/// BI_BITFIELDS source in another layout than B, G, R, X decoded through its masks
+/// (read_pixels takes every 32-bit source as B, G, R, X).
+// Wine: dlls/win32u/dibdrv/primitives.c pixel_to_colorref_masks / get_field
+fn source_rgba(row: &[u8], bmp: &Bitmap, cols: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (cols as usize).saturating_mul(4)];
     bmp.read_pixels(row, 0, 0, cols, &mut rgba);
-    // A 32-bit BI_BITFIELDS source in another layout than B, G, R, X: each channel decoded
-    // through its mask (read_pixels takes every 32-bit source as B, G, R, X).
-    // Wine: dlls/win32u/dibdrv/primitives.c pixel_to_colorref_masks / get_field
     if bmp.bit_count == 32 && bmp.bitfields && bmp.masks != MASKS_888 {
         for (px, s) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
             let v = <[u8; 4]>::try_from(s).map_or(0, u32::from_le_bytes);
@@ -160,6 +152,20 @@ fn convert_row(
             }
         }
     }
+    rgba
+}
+
+/// One stored row of `bmp` (`row`), its first `cols` pixels converted; `raw32`: copied as they
+/// are (a 32-bit source into the same 32-bit layout).
+fn convert_row(
+    row: &[u8],
+    bmp: &Bitmap,
+    cols: u32,
+    bpp: u32,
+    masks: [u32; 3],
+    raw32: bool,
+) -> Vec<u8> {
+    let rgba = source_rgba(row, bmp, cols);
     let mut out = Vec::new();
     for (x, px) in rgba.chunks_exact(4).enumerate() {
         let raw = raw32
@@ -178,21 +184,32 @@ fn convert_row(
 struct PaletteOut {
     /// The destination's colour table (red, green, blue).
     table: Vec<[u8; 3]>,
-    /// A 1/4/8-bit source's own colour table (its default one for a device bitmap).
-    src_table: Vec<[u8; 3]>,
-    /// The source's indices copied as they are: same depth, same table.
+    /// A 1/4/8-bit source's index i: its colour's nearest entry of `table` (Wine: convert_to_*
+    /// dst_colors); an index past the source's table maps as black.
+    map: Vec<u32>,
+    /// `table`'s entry nearest black.
+    black: u32,
+    /// The source's indices copied as they are (Wine: color_tables_match).
     copy: bool,
+    /// 8 bits from a deeper source: each 5-5-5 key's index, u16::MAX until looked up (Wine:
+    /// rgb_lookup_colortable's 32K map). Empty until first used.
+    cache: Vec<u16>,
 }
 
 /// The colour table GetDIBits gives a `bpp`-bit (1, 4 or 8) DIB of `bmp`, and how it maps the
 /// pixels. Wine: dlls/win32u/dib.c NtGdiGetDIBitsInternal:
 /// - a 1/4/8-bit source without a colour table (a device bitmap) has the default one of its
 ///   depth (fill_default_color_table);
-/// - the same depth with DIB_RGB_COLORS: the source's table (copy_color_info), its indices
-///   copied (convert_to_*: color_tables_match);
+/// - the same depth with DIB_RGB_COLORS: the source's table (copy_color_info);
 /// - otherwise DIB_RGB_COLORS: the default table of `bpp` bits; DIB_PAL_COLORS: the first
-///   2^bpp entries of the DC's palette, black past its end (fill_color_table_from_palette).
-fn palette_out(hdc: HDC, bmp: &Bitmap, bpp: u32, usage: u32) -> PaletteOut {
+///   2^bpp entries of the DC's palette, black past its end (fill_color_table_from_palette);
+///   None (GetDIBits answers 0) when that palette is gone or has no entries
+///   (get_palette_entries gives 0).
+///
+/// The indices are copied when the depths match, the depth isn't 1 and the first 2^bpp
+/// entries of both tables are the same (dibdrv/primitives.c convert_to_4/8:
+/// color_tables_match; convert_to_1 always maps each pixel's colour through the table).
+fn palette_out(hdc: HDC, bmp: &Bitmap, bpp: u32, usage: u32) -> Option<PaletteOut> {
     let rgb = |c: &COLORREF| c.to_rgb();
     let src_table: Vec<[u8; 3]> = if bmp.bit_count > 8 {
         Vec::new()
@@ -204,16 +221,17 @@ fn palette_out(hdc: HDC, bmp: &Bitmap, bpp: u32, usage: u32) -> PaletteOut {
     } else {
         bmp.palette.iter().map(rgb).collect()
     };
-    let same = u32::from(bmp.bit_count) == bpp && usage != DIB_PAL_COLORS;
-    let table: Vec<[u8; 3]> = if same {
+    let same_depth = u32::from(bmp.bit_count) == bpp;
+    let size = 1usize.checked_shl(bpp).unwrap_or(0);
+    let table: Vec<[u8; 3]> = if same_depth && usage != DIB_PAL_COLORS {
         src_table.clone()
     } else if usage == DIB_PAL_COLORS {
         let hpal = super::dc_selected_palette(hdc).unwrap_or_else(super::default_palette);
         let entries: Vec<u32> = match super::lock().objects.get(hpal) {
-            Some(Object::Palette(e)) => e.to_vec(),
-            _ => Vec::new(),
+            Some(Object::Palette(e)) if !e.is_empty() => e.to_vec(),
+            _ => return None,
         };
-        (0..1usize.checked_shl(bpp).unwrap_or(0))
+        (0..size)
             .map(|i| {
                 let [r, g, b, _] = entries.get(i).copied().unwrap_or(0).to_le_bytes();
                 [r, g, b]
@@ -226,11 +244,21 @@ fn palette_out(hdc: HDC, bmp: &Bitmap, bpp: u32, usage: u32) -> PaletteOut {
             .map(rgb)
             .collect()
     };
-    PaletteOut {
+    let padded = |t: &[[u8; 3]]| -> Vec<[u8; 3]> {
+        (0..size)
+            .map(|i| t.get(i).copied().unwrap_or_default())
+            .collect()
+    };
+    let copy = same_depth && bpp != 1 && padded(&table) == padded(&src_table);
+    let map = src_table.iter().map(|&c| nearest(&table, c)).collect();
+    let black = nearest(&table, [0; 3]);
+    Some(PaletteOut {
         table,
-        src_table,
-        copy: same,
-    }
+        map,
+        black,
+        copy,
+        cache: Vec::new(),
+    })
 }
 
 /// The index of the colour of `table` nearest `[r, g, b]` (the sum of the squared channel
@@ -274,38 +302,38 @@ fn index_at(row: &[u8], bit_count: u8, x: u32) -> usize {
 
 impl PaletteOut {
     /// One stored row of `bmp`, its first `cols` pixels as `bpp`-bit indices into `table`,
-    /// packed high bits first. A 1/4/8-bit source maps each index's colour to its nearest
-    /// entry (or copies it: `copy`); a deeper source maps each pixel's colour, at 8 bits
+    /// packed high bits first. A 1/4/8-bit source copies its bytes (`copy`: whole bytes, so
+    /// an odd 4-bit width keeps its last low nibble, as Wine's memcpy of (cols + 1) / 2) or
+    /// maps each index through `map`; a deeper source maps each pixel's colour, at 8 bits
     /// through its top 5 bits of each channel with 4 added (Windows' lookup; Wine:
-    /// primitives.c rgb_lookup_colortable).
-    fn convert_row(&self, row: &[u8], bmp: &Bitmap, cols: u32, bpp: u32) -> Vec<u8> {
+    /// primitives.c rgb_lookup_colortable, cached the same way).
+    fn convert_row(&mut self, row: &[u8], bmp: &Bitmap, cols: u32, bpp: u32) -> Vec<u8> {
+        let len = (cols as usize).saturating_mul(bpp as usize).div_ceil(8);
+        if self.copy && bmp.bit_count <= 8 {
+            let mut out = row.get(..len).unwrap_or(row).to_vec();
+            out.resize(len, 0);
+            return out;
+        }
         let indices: Vec<u32> = if bmp.bit_count <= 8 {
             (0..cols)
                 .map(|x| {
                     let i = index_at(row, bmp.bit_count, x);
-                    if self.copy {
-                        u32::try_from(i).unwrap_or(0)
-                    } else {
-                        nearest(
-                            &self.table,
-                            self.src_table.get(i).copied().unwrap_or_default(),
-                        )
-                    }
+                    self.map.get(i).copied().unwrap_or(self.black)
                 })
                 .collect()
         } else {
-            let mut rgba = vec![0u8; (cols as usize).saturating_mul(4)];
-            bmp.read_pixels(row, 0, 0, cols, &mut rgba);
+            let rgba = source_rgba(row, bmp, cols);
             rgba.chunks_exact(4)
                 .map(|p| {
-                    let mut c = match p {
+                    let c = match p {
                         &[r, g, b, _] => [r, g, b],
                         _ => [0; 3],
                     };
                     if bpp == 8 {
-                        c = c.map(|v| (v & 0xf8) | 4);
+                        self.lookup8(c)
+                    } else {
+                        nearest(&self.table, c)
                     }
-                    nearest(&self.table, c)
                 })
                 .collect()
         };
@@ -321,6 +349,26 @@ impl PaletteOut {
         }
         out
     }
+
+    /// The 8-bit index of colour `c`: its 5-5-5 key's entry nearest (key | 4), computed once
+    /// per key. Wine: primitives.c rgb_lookup_colortable.
+    fn lookup8(&mut self, c: [u8; 3]) -> u32 {
+        let [r, g, b] = c.map(|v| usize::from(v >> 3));
+        let key = r | (g << 5) | (b << 10);
+        if self.cache.is_empty() {
+            self.cache = vec![u16::MAX; 1 << 15];
+        }
+        if let Some(&hit) = self.cache.get(key)
+            && hit != u16::MAX
+        {
+            return u32::from(hit);
+        }
+        let i = nearest(&self.table, c.map(|v| (v & 0xf8) | 4));
+        if let Some(slot) = self.cache.get_mut(key) {
+            *slot = u16::try_from(i).unwrap_or(0);
+        }
+        i
+    }
 }
 
 /// GetDIBits.
@@ -332,16 +380,17 @@ impl PaletteOut {
 /// - Otherwise the header must describe a DIB Windows has (width > 0, height != 0, the
 ///   compression and depth pairs it allows, planes with lines), else 0.
 /// - Converted here: 16, 24 and 32 bits (BI_RGB: 5-5-5 and 8-8-8; BI_BITFIELDS at the
-///   bitmap's own depth: its masks). Palette depths (1, 4, 8: their colour tables) and
-///   BI_BITFIELDS at another depth are refused (0, faked).
+///   bitmap's own depth: its masks) and 1, 4 and 8 bits (palette_out: the colour table and
+///   each pixel's index; with DIB_PAL_COLORS and no palette entries, 0). BI_BITFIELDS at
+///   another depth is refused (0, faked).
 /// - With bits: scanlines start..start+lines of the header's image (bottom-up for a positive
 ///   height, so scanline 0 is its last row; top-down for a negative one, the scanlines then
 ///   being the last rows asked for), clipped to that image, each the bitmap's row at the same
 ///   distance from the top, columns up to the narrower width. Rows of the image past the
 ///   bitmap are zeroed; the number of rows copied is returned. Without bits, 1.
 /// - Then the header's colour info: for a BI_BITFIELDS header, the bitmap's masks at
-///   bmiColors; biClrUsed 0 and biSizeImage the header's image
-///   size.
+///   bmiColors; for 1, 4 and 8 bits the colour table (DIB_PAL_COLORS: the WORDs 0, 1, ...);
+///   biClrUsed 0 and biSizeImage the header's image size.
 // provenance: wine-informed dlls/win32u/dib.c NtGdiGetDIBitsInternal
 // Wine: dlls/gdi32/dib.c GetDIBits -> dlls/win32u/dib.c NtGdiGetDIBitsInternal, fill_query_info,
 // copy_color_info; the row window as dlls/gdi32/tests/bitmap.c test_GetDIBits_scanlines observes
@@ -412,7 +461,14 @@ pub fn GetDIBits(
         return 0;
     }
     // A 1/4/8-bit DIB: its colour table, and how each source pixel finds its index in it.
-    let pal = (bpp <= 8).then(|| palette_out(hdc, &bmp, bpp, usage));
+    let mut pal = None;
+    if bpp <= 8 {
+        // Wine: fill_color_table_from_palette failing ends NtGdiGetDIBitsInternal with 0.
+        let Some(p) = palette_out(hdc, &bmp, bpp, usage) else {
+            return 0;
+        };
+        pal = Some(p);
+    }
     // BI_BITFIELDS output takes the source's own masks (Wine copies them over the header's
     // working copy when the depths match, and that copy holds only the header otherwise: the
     // caller's masks are never read). A different depth is refused here (faked).
@@ -501,7 +557,7 @@ pub fn GetDIBits(
             {
                 Some(src) => {
                     copied = copied.saturating_add(1);
-                    match &pal {
+                    match &mut pal {
                         Some(pal) => pal.convert_row(src, &bmp, cols, bpp),
                         None => convert_row(src, &bmp, cols, bpp, masks, raw32),
                     }
@@ -561,3 +617,7 @@ pub fn GetDIBits(
 #[cfg(test)]
 #[path = "dibits_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_dibits_palette_out.rs"]
+mod tests_palette_out;
