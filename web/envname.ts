@@ -29,3 +29,13 @@ export function hasEnvParam(params: URLSearchParams, name: string): boolean {
   const key = envKey(name);
   return envParams(params).some(([k]) => k === key);
 }
+
+/**
+ * The variables the page sets for how it is being run: THESEUS_UNATTENDED=1 under browser
+ * automation (`navigator.webdriver`: Playwright, WebDriver), where nobody taps a dialog, so user32
+ * runs a program's dialogs as the strict bounded loop (dialog_modal.rs `unattended`) instead of
+ * waiting for a click. A player's browser never sets navigator.webdriver: nothing then.
+ */
+export function runEnv(nav: { webdriver?: boolean } | undefined): [string, string][] {
+  return nav?.webdriver ? [["THESEUS_UNATTENDED", "1"]] : [];
+}

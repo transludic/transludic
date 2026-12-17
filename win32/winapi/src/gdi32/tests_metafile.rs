@@ -388,3 +388,92 @@ fn unrecorded_drawing_logged() {
         },
     );
 }
+
+/// metafile.c test_mf_SetPixel (3690-3713): on a WMF DC SetPixel answers 1 and SetPixelV TRUE,
+/// GetPixel CLR_INVALID; each is a META_SETPIXEL record, parameters colour low, colour high, y, x
+/// (metadc.c METADC_SetPixel, metadc_param4). An EMF DC records EMR_SETPIXELV (x, y, colour:
+/// emfdc.c EMFDC_SetPixel).
+#[test]
+fn set_pixel_records() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::set_pixel_records"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let hdc = CreateMetaFileW(ctx, 0);
+        assert!(!hdc.is_null());
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 5, 5), 0xffff_ffff);
+        let rgb = gdi32::COLORREF(0x030201);
+        assert_eq!(gdi32::SetPixel(ctx, hdc, 5, 5, rgb).0, 1);
+        assert_eq!(gdi32::SetPixel(ctx, hdc, 5, 5, rgb).0, 1);
+        assert!(gdi32::SetPixelV(ctx, hdc, 5, 5, rgb));
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 5, 5), 0xffff_ffff);
+        // Inside the DC's 1x1 default bitmap too (issue 1886: it read guest address 0).
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0xffff_ffff);
+        // A WMF DC has no pen to answer (metafile.c 4531-4532).
+        assert!(gdi32::GetCurrentObject(ctx, hdc, 1).is_null()); // OBJ_PEN
+        let hmf = CloseMetaFile(ctx, hdc);
+        let bits = wmf_bits(ctx, hmf);
+        // META_SETPIXEL: rdSize 7, rdFunction 0x041f, 0x0201, 0x0003, 5, 5.
+        let rec = [7u8, 0, 0, 0, 0x1f, 0x04, 0x01, 0x02, 0x03, 0, 5, 0, 5, 0];
+        let n = (0..bits.len())
+            .filter(|&i| bits.get(i..i.saturating_add(rec.len())) == Some(&rec[..]))
+            .count();
+        assert_eq!(n, 3, "META_SETPIXEL records");
+
+        // An EMF DC records EMR_SETPIXELV and answers CLR_INVALID, so SetPixelV is FALSE, and
+        // GetPixel is CLR_INVALID (metafile.c 3852-3862); the point joins the EMF's bounds
+        // (dlls/win32u/emfdrv.c EMFDRV_SetPixel, emfdrv_update_bounds).
+        let hdc = CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
+        assert!(!hdc.is_null());
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0xffff_ffff);
+        assert_eq!(gdi32::SetPixel(ctx, hdc, 4, 6, rgb).0, 0xffff_ffff);
+        assert!(!gdi32::SetPixelV(ctx, hdc, 2, 9, rgb));
+        assert_eq!(gdi32::GetPixel(ctx, hdc, 0, 0), 0xffff_ffff);
+        let hemf = CloseEnhMetaFile(ctx, hdc);
+        let bits = emf_bits(ctx, hemf);
+        let bound = |k: usize| {
+            bits.get(8 + 4 * k..12 + 4 * k)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes)
+        };
+        assert_eq!(
+            [bound(0), bound(1), bound(2), bound(3)],
+            [Some(2), Some(6), Some(4), Some(9)],
+            "rclBounds"
+        );
+        // EMR_SETPIXELV: iType 15, nSize 20, (4, 6), 0x030201.
+        let mut rec = Vec::new();
+        for v in [15u32, 20, 4, 6, 0x030201] {
+            rec.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            (0..bits.len())
+                .filter(|&i| bits.get(i..i.saturating_add(rec.len())) == Some(rec.as_slice()))
+                .count(),
+            1
+        );
+    });
+}
+
+/// GetDeviceCaps on metafile DCs: a WMF DC is DT_METAFILE and 0 otherwise (metafile.c 3563-3565,
+/// dc.c 708-710; metadc.c METADC_GetDeviceCaps); an EMF DC answers for the display, whose
+/// curve, line and polygon caps are 511, 254 and 255 (metafile.c 9701-9708).
+#[test]
+fn device_caps_of_metafile_dcs() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::device_caps_of_metafile_dcs"),
+        || {
+            use gdi32::GetDeviceCapsArg::*;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let wmf = CreateMetaFileA(ctx, 0);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, wmf, Ok(TECHNOLOGY)), 5);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, wmf, Ok(HORZRES)), 0);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, wmf, Ok(CURVECAPS)), 0);
+            let emf = CreateEnhMetaFileA(ctx, gdi32::HDC::null(), 0, 0, 0);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(CURVECAPS)), 511);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(LINECAPS)), 254);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(POLYGONALCAPS)), 255);
+            assert_eq!(gdi32::GetDeviceCaps(ctx, emf, Ok(TECHNOLOGY)), 1);
+        },
+    );
+}

@@ -190,12 +190,14 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 /// win32u/dce.c delete_dce frees a cached DCE; a CS_OWNDC/CS_CLASSDC one stays and DeleteDC is
 /// TRUE, a released cache DC is FALSE (DC_DeleteObject).
 #[win32_derive::dllexport]
-pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+pub fn DeleteDC(ctx: &mut Context, hdc: HDC) -> bool {
     // A window's own or class DC isn't deleted (TRUE), a released cache DC is no DC (FALSE),
     // a cache one in use leaves user32's list (Wine: dlls/win32u/dc.c DC_DeleteObject).
     if let Some(ret) = crate::user32::dce::delete_dce(hdc) {
         return ret;
     }
+    // A disk metafile DC's file is closed (Wine: METADC_DeleteDC -> metadc_free).
+    super::metafile_disk::forget(ctx, hdc);
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.remove(hdc) else {
         drop(gdi);
@@ -758,6 +760,31 @@ pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -
 /// 1015: it drew nothing, logged only as a warning; it drew only into 32-bit top-down bitmaps.
 #[win32_derive::dllexport]
 pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
+    // Wine: dlls/gdi32/dc.c SetPixel: a WMF DC records META_SETPIXEL (metadc.c METADC_SetPixel:
+    // parameters color low, color high, y, x) and answers TRUE (1); an EMF DC records
+    // EMR_SETPIXELV (emfdc.c EMFDC_SetPixel), then its driver (dlls/win32u/emfdrv.c
+    // EMFDRV_SetPixel) adds the point to the bounds, draws nothing and answers CLR_INVALID.
+    let [lo, hi] = super::metafile::color_words(color.0);
+    if let Some(r) = super::metafile::record_setter(
+        hdc,
+        (
+            super::metafile::META_SETPIXEL,
+            &[lo, hi, y as u16, x as u16],
+        ),
+        (
+            super::metafile::EMR_SETPIXELV,
+            &[x as u32, y as u32, color.0],
+        ),
+    ) {
+        return COLORREF(r);
+    }
+    if matches!(
+        super::metafile::meta_kind(hdc),
+        Some(super::metafile::MetaKind::Emf)
+    ) {
+        super::metafile::emf_update_bounds(hdc, [x, y, x, y]);
+        return COLORREF(0xffff_ffff); // CLR_INVALID
+    }
     let state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID

@@ -105,3 +105,153 @@ fn translate_ctrl_a_is_1() {
         assert_eq!(chars, [1]);
     });
 }
+
+const WSTR: u32 = 0x1_0400;
+
+// provenance: wine-data dlls/user32/tests/input.c test_ToUnicode (utests) and test_ToAscii
+/// ToUnicode: the US layout's characters with Shift/Ctrl/Alt, the NUL after them, an empty
+/// string for keys without one, 0 for a NULL state.
+#[test]
+fn to_unicode_utests() {
+    const SHIFT: u32 = 1;
+    const CTRL: u32 = 2;
+    const MENU: u32 = 4;
+    const VK_TAB: u32 = 0x09;
+    const VK_SPACE: u32 = 0x20;
+    const VK_LMENU: u32 = 0xa4;
+    // (vk or 0, modifiers, char looked up when vk is 0, expected return, expected string)
+    let utests: &[(u32, u32, u8, i32, &[u16])] = &[
+        (0, 0, b'a', 1, &[b'a' as u16]),
+        (0, SHIFT, b'a', 1, &[b'A' as u16]),
+        (0, MENU, b'a', 1, &[b'a' as u16]),
+        (0, SHIFT | MENU, b'a', 1, &[b'A' as u16]),
+        (0, SHIFT | CTRL | MENU, b'a', 0, &[]),
+        (0, CTRL, b'a', 1, &[1]),
+        (0, SHIFT | CTRL, b'a', 1, &[1]),
+        (VK_TAB, CTRL, 0, 0, &[]),
+        (VK_TAB, SHIFT | CTRL, 0, 0, &[]),
+        (VK_RETURN, CTRL, 0, 1, &[b'\n' as u16]),
+        (VK_RETURN, SHIFT | CTRL, 0, 0, &[]),
+        (0, CTRL, b'4', 0, &[]),
+        (0, SHIFT | CTRL, b'4', 0, &[]),
+        (0, CTRL, b'!', 0, &[]),
+        (0, CTRL, b'"', 0, &[]),
+        (0, CTRL, b'#', 0, &[]),
+        (0, CTRL, b'$', 0, &[]),
+        (0, CTRL, b'%', 0, &[]),
+        (0, CTRL, b'\'', 0, &[]),
+        (0, CTRL, b'(', 0, &[]),
+        (0, CTRL, b')', 0, &[]),
+        (0, CTRL, b'*', 0, &[]),
+        (0, CTRL, b'+', 0, &[]),
+        (0, CTRL, b',', 0, &[]),
+        (0, CTRL, b'-', 0, &[]),
+        (0, CTRL, b'.', 0, &[]),
+        (0, CTRL, b'/', 0, &[]),
+        (0, CTRL, b':', 0, &[]),
+        (0, CTRL, b';', 0, &[]),
+        (0, CTRL, b'<', 0, &[]),
+        (0, CTRL, b'=', 0, &[]),
+        (0, CTRL, b'>', 0, &[]),
+        (0, CTRL, b'?', 0, &[]),
+        (0, CTRL, b'@', 1, &[]),
+        (0, CTRL, b'[', 1, &[0x1b]),
+        (0, CTRL, b'\\', 1, &[0x1c]),
+        (0, CTRL, b']', 1, &[0x1d]),
+        (0, CTRL, b'^', 1, &[0x1e]),
+        (0, CTRL, b'_', 1, &[0x1f]),
+        (0, CTRL, b'`', 0, &[]),
+        (VK_SPACE, 0, 0, 1, &[b' ' as u16]),
+        (VK_SPACE, SHIFT, 0, 1, &[b' ' as u16]),
+        (VK_SPACE, CTRL, 0, 1, &[b' ' as u16]),
+    ];
+    let mut ctx = context_of(0x2_0000);
+    let ctx = &mut ctx;
+    ctx.memory.write::<[u8; 256]>(STATE, [0; 256]);
+
+    ctx.memory.write::<u16>(WSTR + 2, 0xaa);
+    assert_eq!(ToUnicode(ctx, VK_RETURN, SC_RETURN, STATE, WSTR, 4, 0), 1);
+    assert_eq!(ctx.memory.read::<u16>(WSTR), b'\r' as u16);
+    assert_eq!(
+        ctx.memory.read::<u16>(WSTR + 2),
+        0,
+        "NUL-terminated when there's room"
+    );
+
+    for (i, &(vk, mods, chr, ret, buf)) in utests.iter().enumerate() {
+        let (mut vk, mut mods) = (vk, mods);
+        if vk == 0 {
+            let r = VkKeyScanW(ctx, u16::from(chr));
+            if r == -1 {
+                continue;
+            }
+            vk = (r & 0xff) as u32;
+            if r & 0x100 != 0 {
+                mods |= SHIFT;
+            }
+            if r & 0x200 != 0 {
+                mods |= CTRL;
+            }
+        }
+        let scan = MapVirtualKeyW(ctx, vk, 0);
+        let set = |ctx: &mut Context, vks: [u32; 2], on: bool| {
+            for v in vks {
+                ctx.memory.write::<u8>(STATE + v, if on { 0x80 } else { 0 });
+            }
+        };
+        set(ctx, [VK_SHIFT, VK_LSHIFT], mods & SHIFT != 0);
+        set(ctx, [VK_CONTROL, VK_LCONTROL], mods & CTRL != 0);
+        set(ctx, [VK_MENU, VK_LMENU], mods & MENU != 0);
+        ctx.memory.write::<u16>(WSTR, 0xcd);
+        ctx.memory.write::<u16>(WSTR + 2, 0);
+        assert_eq!(
+            ToUnicode(ctx, vk, scan, STATE, WSTR, 4, 0),
+            ret,
+            "{i}: return"
+        );
+        // (lstrcmpW against the expected string: the units up to the NUL.)
+        let got: Vec<u16> = (0..4)
+            .map(|k| ctx.memory.read::<u16>(WSTR + 2 * k))
+            .take_while(|&c| c != 0)
+            .collect();
+        assert_eq!(got, buf, "{i}: string");
+    }
+
+    for (vk, scan) in [(VK_TAB, 0x0f), (VK_RETURN, SC_RETURN), (b'A' as u32, SC_A)] {
+        assert_eq!(ToUnicode(ctx, vk, scan, 0, WSTR, 4, 0), 0);
+        assert_eq!(ToUnicodeEx(ctx, vk, scan, 0, WSTR, 4, 0, 0x0409_0409), 0);
+    }
+
+    // test_ToAscii: ToUnicode('A') with no keys down is "a" (input.c:3567, US layout).
+    ctx.memory.write::<[u8; 256]>(STATE, [0; 256]);
+    ctx.memory.write::<u16>(WSTR, 0);
+    assert_eq!(ToUnicode(ctx, b'A' as u32, SC_A, STATE, WSTR, 16, 0), 1);
+    assert_eq!(
+        [
+            ctx.memory.read::<u16>(WSTR),
+            ctx.memory.read::<u16>(WSTR + 2)
+        ],
+        [b'a' as u16, 0]
+    );
+}
+
+// provenance: wine-informed dlls/win32u/input.c NtUserToUnicodeEx
+/// A zero size writes nothing; size 1 writes the character without a NUL; a key-up scan code
+/// (bit 15) makes no character, for ToAscii too.
+#[test]
+fn to_unicode_size_and_key_up() {
+    let mut ctx = context_of(0x2_0000);
+    let ctx = &mut ctx;
+    ctx.memory.write::<[u8; 256]>(STATE, [0; 256]);
+    ctx.memory.write::<[u16; 2]>(WSTR, [0xcd, 0xcd]);
+    assert_eq!(ToUnicode(ctx, b'A' as u32, SC_A, STATE, WSTR, 0, 0), 0);
+    assert_eq!(ctx.memory.read::<[u16; 2]>(WSTR), [0xcd, 0xcd]);
+    assert_eq!(ToUnicode(ctx, b'A' as u32, SC_A, STATE, WSTR, 1, 0), 1);
+    assert_eq!(ctx.memory.read::<[u16; 2]>(WSTR), [b'a' as u16, 0xcd]);
+    assert_eq!(
+        ToUnicode(ctx, b'A' as u32, SC_A | 0x8000, STATE, WSTR, 4, 0),
+        0
+    );
+    assert_eq!(ctx.memory.read::<u16>(WSTR), 0);
+    assert_eq!(to_ascii(ctx, b'A' as u32, SC_A | 0x8000, STATE).0, 0);
+}

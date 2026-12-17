@@ -53,6 +53,8 @@ mod tests_device_target;
 #[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
+mod tests_enum_devices;
+#[cfg(test)]
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;

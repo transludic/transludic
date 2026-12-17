@@ -50,6 +50,7 @@ pub mod d3d9_validator;
 pub mod d3dim;
 pub mod d3dx9_27;
 mod data_imports;
+pub mod dbghelp;
 pub mod ddraw;
 pub mod dinput;
 pub mod dinput7;

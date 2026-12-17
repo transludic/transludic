@@ -266,6 +266,74 @@ fn coverage_mark_inside_a_self_loop() {
     );
 }
 
+/// LOOP counts in the address size's register (Intel SDM vol. 2A, LOOP/LOOPcc): `addr16 loop`
+/// in 32-bit code decrements CX alone, keeping ECX's high word, in both forms tc generates
+/// (function mode's condition, block mode's Context::loop16); plain `loop` decrements ECX.
+/// RollerCoaster Tycoon 2's `mov cx, 7; addr16 loop` (deusex-web issue 1915).
+#[test]
+fn addr16_loop_counts_in_cx() {
+    use crate::{Block, BlockType};
+    use std::collections::HashMap;
+    // 0x1000: inc eax; [67] loop 0x1000 / ret
+    let func = |code: &[u8]| -> String {
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let n = code.len() - 1;
+        for (at, len) in [(0, n), (n, 1)] {
+            let instrs = iced_x86::Decoder::with_ip(
+                32,
+                &code[at..at + len],
+                0x1000 + at as u64,
+                iced_x86::DecoderOptions::NONE,
+            )
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+            state.blocks.insert(
+                0x1000 + at as u32,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(instrs),
+                },
+            );
+        }
+        let part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
+        let mut cg = CodeGen::new(&state, false, true, false);
+        let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+        cg.gen_function(f, &part, &state.blocks, &HashMap::new());
+        cg.buf
+    };
+    let t = func(&[0x40, 0x67, 0xe2, 0xfc, 0xc3]);
+    assert!(
+        t.contains("let n = (regs.ecx as u16).wrapping_sub(1);")
+            && t.contains("regs.ecx = (regs.ecx & 0xffff_0000) | n as u32; n != 0"),
+        "{t}"
+    );
+    assert!(!t.contains("regs.ecx = regs.ecx.wrapping_sub(1)"), "{t}");
+    let t = func(&[0x40, 0xe2, 0xfd, 0xc3]);
+    assert!(
+        t.contains("regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0"),
+        "{t}"
+    );
+    // Block mode: the loop's own instruction.
+    assert!(
+        gen32(&[0x67, 0xe2, 0xfc]).contains("ctx.loop16("),
+        "{}",
+        gen32(&[0x67, 0xe2, 0xfc])
+    );
+    assert!(gen32(&[0x67, 0xe0, 0xfc]).contains("ctx.loopne16("));
+    assert!(gen32(&[0xe2, 0xfd]).contains("ctx.loop32("));
+}
+
 #[test]
 fn funcs_map() {
     // One function of two blocks: `xor eax, eax; call $+5` and `ret 8`. The map gives its

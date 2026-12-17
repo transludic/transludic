@@ -18,7 +18,7 @@ pub struct DevState {
     transforms: HashMap<u32, [f32; 16]>,
     material: [f32; 17],
     lights: HashMap<u32, ([u32; 26], bool)>,
-    clip_planes: [[u32; 4]; crate::d3d9::stateblock::CLIP_PLANES],
+    clip_planes: crate::d3d9::stateblock::ClipPlanes,
     viewport: [u32; 6],
     scissor: [i32; 4],
     legacy_lighting: bool,

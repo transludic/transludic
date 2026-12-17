@@ -341,10 +341,75 @@ pub(crate) fn send_kind<R>(wide: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The last window-procedure calls (window, message, wParam, lParam), for the exit report
+/// (crash::report_exit, deusex-web issue 1858): what the program was handling when it quit.
+/// At most RECENT_MESSAGES, oldest first. The calling thread's (no lock on every message): the
+/// exiting thread's ring is the report's, and PostQuitMessage snapshots its caller's.
+const RECENT_MESSAGES: usize = 8;
+thread_local! {
+    static RECENT: std::cell::RefCell<std::collections::VecDeque<[u32; 4]>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn note_message(hwnd: u32, msg: u32, w: u32, l: u32) {
+    RECENT.with(|r| {
+        let Ok(mut r) = r.try_borrow_mut() else {
+            return;
+        };
+        if r.len() >= RECENT_MESSAGES {
+            r.pop_front();
+        }
+        r.push_back([hwnd, msg, w, l]);
+    });
+}
+
+/// This thread's last window-procedure calls, oldest first, as a JSON array of
+/// "hwnd msg wParam lParam" strings (hex).
+pub(crate) fn recent_messages_json() -> String {
+    let items: Vec<String> = RECENT.with(|r| {
+        r.try_borrow()
+            .map(|r| {
+                r.iter()
+                    .map(|[h, m, w, l]| format!("\"{h:#x} {m:#x} {w:#x} {l:#x}\""))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    format!("[{}]", items.join(","))
+}
+
+/// A subclassing builtin (ddraw's focus-window procedure) passes the message on to the
+/// program's procedure: the same message, recorded once already by the call that reached the
+/// builtin (call_wndproc), so not again.
+pub(crate) fn call_subclassed_wndproc(
+    ctx: &mut Context,
+    wndproc: u32,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+) -> u32 {
+    call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w, l)
+}
+
 /// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
 /// result. 0 is DefWindowProc: a system class registered for a program that imports neither
 /// DefWindowProcA nor W has no guest address for it.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    if wndproc != 0 {
+        note_message(hwnd, msg, w, l);
+    }
+    call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w, l)
+}
+
+fn call_wndproc_unrecorded(
+    ctx: &mut Context,
+    wndproc: u32,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+) -> u32 {
     // (The kind of the message that brought us here, if SendMessageA/W or DispatchMessageA/W
     // said: taken, so a send this procedure makes doesn't inherit it.)
     let kind = MSG_KIND.with(|k| k.take());
@@ -422,6 +487,12 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
     match wndproc {
         Some(p) => call_wndproc(ctx, p, hwnd, msg, w, l),
         _ => {
+            // Another process's window (issue 1463): run there, its result (the messages
+            // other processes send to this one run meanwhile).
+            let mut run = || super::message::run_foreign_sends(ctx);
+            if let Some(r) = crate::kernel32::xproc::send_foreign(hwnd, msg, w, l, &mut run) {
+                return r;
+            }
             log::warn!("SendMessage({hwnd:#x}, {msg:#x}): no such window");
             0
         }
@@ -935,8 +1006,13 @@ pub fn create_window_ex(
     };
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
+        ws.next_hwnd = ws
+            .next_hwnd
+            .max(crate::kernel32::xproc::hwnd_floor())
+            .wrapping_add(4);
         let hwnd = ws.next_hwnd;
+        // (Other processes' messages may reach it: kernel32 xproc.rs.)
+        crate::kernel32::xproc::window_created(hwnd);
         ws.windows.insert(
             hwnd,
             WndInfo {
@@ -978,6 +1054,7 @@ pub fn create_window_ex(
         // (Wine: free_window_handle only; the caller's hMenu is untouched.)
         log::warn!("CreateWindowEx: creation refused by a WH_CBT hook");
         state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::xproc::window_destroyed(hwnd);
         return Some(HWND::null());
     };
     // A hook that destroyed the window: Wine's get_win_ptr after the hook fails, NULL.
@@ -1006,6 +1083,7 @@ pub fn create_window_ex(
     let [h, w, y, x] = [h as i32, w as i32, y as i32, x as i32];
     if cs_menu != menu && has_menu && cs_menu != 0 && !super::menu::is_menu(cs_menu) {
         state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::xproc::window_destroyed(hwnd);
         crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
         return Some(HWND::null());
     }
@@ -1115,6 +1193,7 @@ pub fn create_window_ex(
         {
             let mut ws = state().windows.borrow_mut();
             ws.windows.remove(&hwnd);
+            crate::kernel32::xproc::window_destroyed(hwnd);
             ws.client.remove(&hwnd);
         }
         super::activate::forget(hwnd);
@@ -1323,6 +1402,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::menu::window_destroyed(ctx, hwnd);
     let mut ws = state().windows.borrow_mut();
     ws.windows.remove(&hwnd);
+    crate::kernel32::xproc::window_destroyed(hwnd);
     ws.client.remove(&hwnd);
     ws.canvas_differs.remove(&hwnd);
     ws.props.retain(|(h, _), _| *h != hwnd);
@@ -1620,7 +1700,15 @@ pub fn CallWindowProcA(
 pub fn IsWindow(_ctx: &mut Context, hWnd: HWND) -> bool {
     // Wine: dlls/win32u/window.c is_window: any window of the session, the desktop included
     // (and the legacy host window, a window of the program).
-    hWnd.to_raw() == super::DESKTOP_HWND || is_window(hWnd.to_raw())
+    let found = hWnd.to_raw() == super::DESKTOP_HWND || is_window(hWnd.to_raw());
+    if !found && crate::kernel32::xproc::maybe_foreign(hWnd.to_raw()) {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "IsWindow: another process's window is FALSE (only PostMessage/SendMessage/SendNotifyMessage reach other processes' windows)"
+        );
+    }
+    found
 }
 
 /// IsWindowUnicode: whether the window's procedure takes Unicode messages; FALSE for a handle
@@ -2623,8 +2711,13 @@ pub fn create_dialog(
     }
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
+        ws.next_hwnd = ws
+            .next_hwnd
+            .max(crate::kernel32::xproc::hwnd_floor())
+            .wrapping_add(4);
         let hwnd = ws.next_hwnd;
+        // (Other processes' messages may reach it: kernel32 xproc.rs.)
+        crate::kernel32::xproc::window_created(hwnd);
         ws.windows.insert(
             hwnd,
             WndInfo {
@@ -2653,6 +2746,7 @@ pub fn create_dialog(
     let Some(hooked) = cbt_create(ctx, hwnd, false, cs) else {
         log::warn!("CreateDialogParam: creation refused by a WH_CBT hook");
         state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::xproc::window_destroyed(hwnd);
         return HWND::null();
     };
     // A hook that destroyed the dialog: NULL (Wine: create_window's get_win_ptr fails).
@@ -3109,6 +3203,13 @@ pub fn GetAncestor(ctx: &mut Context, hwnd: HWND, gaFlags: u32) -> HWND {
 #[win32_derive::dllexport]
 pub fn GetWindowThreadProcessId(ctx: &mut Context, hWnd: HWND, lpdwProcessId: u32) -> u32 {
     if !is_window(hWnd.to_raw()) {
+        if crate::kernel32::xproc::maybe_foreign(hWnd.to_raw()) {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "GetWindowThreadProcessId: another process's window is ERROR_INVALID_WINDOW_HANDLE (only PostMessage/SendMessage/SendNotifyMessage reach other processes' windows)"
+            );
+        }
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
