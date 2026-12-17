@@ -32,7 +32,8 @@ pub(super) struct SystemInputs {
 pub(super) fn system_info(i: &SystemInputs) -> Vec<(&'static str, Value)> {
     let (total_phys, total_page, avail_page) = i.mem;
     let used_page = total_page.saturating_sub(avail_page);
-    let (used_mb, avail_mb) = (used_page / (1024 * 1024), avail_page / (1024 * 1024));
+    // Bytes to MB, truncated (Wine divides by 1024 * 1024).
+    let (used_mb, avail_mb) = (used_page >> 20, avail_page >> 20);
     let lang = format!("{0} (Regional Setting: {0})", i.language);
     let [year, month, dow, day, hour, minute, second] = i.time;
     let clock = format!("{hour:02}:{minute:02}:{second:02}");
@@ -90,7 +91,7 @@ pub(super) fn system_info(i: &SystemInputs) -> Vec<(&'static str, Value)> {
         // Wine's FIXME: truncated, not rounded.
         (
             "szPhysicalMemoryEnglish",
-            Bstr(format!("{}MB RAM", total_phys / (1024 * 1024))),
+            Bstr(format!("{}MB RAM", total_phys >> 20)),
         ),
         // IDS_PAGE_FILE_FORMAT (dxdiagn.rc, English): "%1!u!MB used, %2!u!MB available".
         (

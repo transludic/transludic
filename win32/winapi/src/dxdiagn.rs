@@ -216,15 +216,15 @@ fn display_inputs(ctx: &mut Context) -> Option<tree_wine::DisplayInputs> {
         b.iter().take(n).map(|&c| c as char).collect()
     };
     let word = |at: usize| -> u32 {
-        id.get(at..at + 4)
+        id.get(at..at.saturating_add(4))
             .and_then(|b| b.try_into().ok())
             .map(u32::from_le_bytes)
             .unwrap_or(0)
     };
-    let mut guid = [0u8; 16];
-    if let Some(g) = id.get(1080..1096) {
-        guid.copy_from_slice(g);
-    }
+    let guid: [u8; 16] = id
+        .get(1080..1096)
+        .and_then(|g| g.try_into().ok())
+        .unwrap_or([0; 16]);
     // depth_for_pixelformat (Wine, reversed from wined3d): D3DFMT_P8 8, X1R5G5B5 15,
     // R5G6B5 16, else 32.
     let bpp = match mode[3] {

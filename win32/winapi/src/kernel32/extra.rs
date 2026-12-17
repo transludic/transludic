@@ -914,6 +914,7 @@ pub(crate) const NUMBER_OF_PROCESSORS: u32 = 1;
 /// stepping 3 (runtime ops/misc.rs cpuid; dxdiagn's szProcessorEnglish reads them).
 pub(crate) const PROCESSOR_LEVEL_REVISION: (u16, u16) = (6, 0x0303);
 
+// Wine: dlls/kernelbase/memory.c GetSystemInfo (fields per SYSTEM_INFO)
 #[win32_derive::dllexport]
 pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     let p = lpSystemInfo;
@@ -1008,6 +1009,7 @@ pub fn GetVersionExW(ctx: &mut Context, lpVersionInformation: u32) -> bool {
 /// The computer name GetComputerName(A/W) reports (dxdiagn's szMachineName reads it).
 pub(crate) const COMPUTER_NAME: &str = "THESEUS";
 
+// Wine: dlls/kernel32/computername.c GetComputerNameW
 #[win32_derive::dllexport]
 pub fn GetComputerNameW(ctx: &mut Context, lpBuffer: u32, nSize: Ptr<u32>) -> bool {
     let size = ctx.memory.read::<u32>(nSize.addr);
