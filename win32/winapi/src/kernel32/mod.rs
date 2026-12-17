@@ -182,6 +182,8 @@ mod tests_k32e;
 #[cfg(test)]
 mod tests_k32e_cov;
 #[cfg(test)]
+mod tests_k32e_r1;
+#[cfg(test)]
 mod tests_k32e_refused;
 #[cfg(test)]
 mod tests_load_file;

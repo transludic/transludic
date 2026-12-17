@@ -1026,13 +1026,15 @@ pub fn ReplaceFileW(
         s(lpReplacementFileName),
         s(lpBackupFileName),
     );
-    replace_file(
+    let ok = replace_file(
         "ReplaceFileW",
         dwReplaceFlags,
         a.as_deref(),
         b.as_deref(),
         c.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 /// ReplaceFile: kernel32's export of ReplaceFileW under the plain name.
@@ -1075,13 +1077,15 @@ pub fn ReplaceFileA(
         s(lpReplacementFileName),
         s(lpBackupFileName),
     );
-    replace_file(
+    let ok = replace_file(
         "ReplaceFileA",
         dwReplaceFlags,
         a.as_deref(),
         b.as_deref(),
         c.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernelbase/file.c CopyFileW (copy_file)

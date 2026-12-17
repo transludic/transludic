@@ -102,12 +102,14 @@ pub fn BindIoCompletionCallback(
     true
 }
 
-/// An overlapped operation on `handle` succeeded with `bytes` (file.rs overlapped_done): its
-/// callback, if the handle is bound and hEvent's low bit (no completion packet) is clear, is
-/// queued for a pool thread.
-pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
+/// An overlapped operation on `handle` completed with NTSTATUS `status` and `bytes` (file.rs
+/// overlapped_done, dirchanges.rs finish): its callback, if the handle is bound and hEvent's low
+/// bit (no completion packet) is clear, is queued for a pool thread. Wine: ntdll/threadpool.c
+/// ioqueue_thread_proc: the callback gets RtlNtStatusToDosError(status) and, unless the status is
+/// STATUS_SUCCESS, 0 bytes.
+pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: u32) {
     // A completion port associated with the handle gets a packet too (iocp.rs).
-    super::iocp::completed(ctx, handle, ov, bytes);
+    super::iocp::completed(ctx, handle, ov, status, bytes);
     let Some(func) = BOUND
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -120,7 +122,12 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
         return;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.queue.push_back((func, 0, bytes, ov));
+    let (error, bytes) = if status == 0 {
+        (0, bytes)
+    } else {
+        (super::file::status_to_error(status), 0)
+    };
+    pool.queue.push_back((func, error, bytes, ov));
     if pool.threads >= POOL_THREADS {
         drop(pool);
         crate::faked::faked!(

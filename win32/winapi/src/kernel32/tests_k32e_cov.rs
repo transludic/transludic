@@ -1,5 +1,5 @@
 //! Tests for kernel32 functions Crysis needs that no test ran: EncodePointer/DecodePointer,
-//! GetConsoleOutputCP, GetDateFormatW, GetFileSizeEx and DebugBreak. Expected values are from
+//! GetConsoleOutputCP, GetDateFormatW and GetFileSizeEx. Expected values are from
 //! Wine's kernel32 tests (locale.c test_GetDateFormatW, file.c test_eof) and Microsoft's docs.
 // provenance: wine-data dlls/kernel32/tests/locale.c, file.c (LGPL-2.1-or-later; test expectations)
 
@@ -137,14 +137,4 @@ fn get_file_size_ex_follows_wine() {
             assert_eq!(GetLastError(&mut ctx), 6);
         },
     );
-}
-
-/// DebugBreak returns here (no EXCEPTION_BREAKPOINT: faked, see extra.rs) and leaves the last
-/// error alone.
-#[test]
-fn debug_break_returns() {
-    let mut ctx = context();
-    set_last_error(0x1234);
-    DebugBreak(&mut ctx);
-    assert_eq!(GetLastError(&mut ctx), 0x1234);
 }

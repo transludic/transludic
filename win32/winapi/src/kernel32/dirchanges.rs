@@ -38,8 +38,9 @@ pub const FILE_ACTION_MODIFIED: u32 = 3;
 pub const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
 pub const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
 const STATUS_PENDING: u32 = 0x103;
+const STATUS_NOTIFY_CLEANUP: u32 = 0x10b;
 const STATUS_NOTIFY_ENUM_DIR: u32 = 0x10c;
-const ERROR_NOTIFY_ENUM_DIR: u32 = 1022;
+const STATUS_CANCELLED: u32 = 0xc000_0120;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 /// Changes kept for a watch with no request outstanding; past it the next request reports
@@ -159,24 +160,70 @@ pub(crate) fn record_move(src: &Path, dst: &Path, kind: u32) {
     }
 }
 
-/// The directory handle `handle` closed: its watch goes. Requests still outstanding are dropped
-/// (Windows completes them with STATUS_NOTIFY_CLEANUP).
-pub(crate) fn forget(handle: u32) {
+/// The directory handle `handle` closed: its watch goes, and requests still outstanding complete
+/// with STATUS_NOTIFY_CLEANUP and no data (Windows; Wine: server/change.c dir_close_handle ->
+/// fd close cancels the asyncs). A call without an OVERLAPPED waiting on another thread wakes.
+pub(crate) fn forget(ctx: &mut Context, handle: u32) {
     if !ANY.load(Ordering::Relaxed) {
         return;
     }
-    let mut dropped = false;
-    watches().retain(|w| {
-        let keep = w.handle != handle;
-        dropped |= !keep && !w.requests.is_empty();
-        keep
-    });
-    if dropped {
-        crate::faked::faked!(
-            "kernel32",
-            "ReadDirectoryChangesW: a request outstanding when its handle closes is dropped (Windows: STATUS_NOTIFY_CLEANUP)"
-        );
+    let mut ended = Vec::new();
+    {
+        let mut ws = watches();
+        ws.retain_mut(|w| {
+            if w.handle != handle {
+                return true;
+            }
+            ended.extend(w.requests.drain(..));
+            false
+        });
+        if ws.is_empty() {
+            ANY.store(false, Ordering::Relaxed);
+        }
     }
+    for req in ended {
+        finish(ctx, handle, req, STATUS_NOTIFY_CLEANUP, 0);
+    }
+}
+
+/// Cancel `handle`'s outstanding requests: those of thread `thread` (CancelIo), or of any
+/// thread (CancelIoEx), and only the one with OVERLAPPED `ov` when given. Each completes with
+/// STATUS_CANCELLED and no data. The number cancelled.
+// Wine: server/async.c cancel_async (async_terminate STATUS_CANCELLED); ntdll/tests/change.c
+// 283-310 (both requests STATUS_CANCELLED, Information 0).
+pub(crate) fn cancel(
+    ctx: &mut Context,
+    handle: u32,
+    thread: Option<u32>,
+    ov: Option<u32>,
+) -> usize {
+    if !ANY.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let mut ended = Vec::new();
+    for w in watches().iter_mut().filter(|w| w.handle == handle) {
+        let (gone, kept) = std::mem::take(&mut w.requests)
+            .into_iter()
+            .partition(|r: &Request| {
+                thread.is_none_or(|t| r.thread_id == t) && ov.is_none_or(|o| o != 0 && r.ov == o)
+            });
+        w.requests = kept;
+        ended.extend(gone);
+    }
+    let n = ended.len();
+    for req in ended {
+        finish(ctx, handle, req, STATUS_CANCELLED, 0);
+    }
+    n
+}
+
+/// Whether a request with OVERLAPPED `ov` is outstanding (GetOverlappedResult waits for it).
+pub(crate) fn is_pending(ov: u32) -> bool {
+    ANY.load(Ordering::Relaxed)
+        && ov != 0
+        && watches()
+            .iter()
+            .any(|w| w.requests.iter().any(|r| r.ov == ov))
 }
 
 /// FILE_NOTIFY_INFORMATION records of `changes` for a `len`-byte buffer: (status, bytes, data).
@@ -251,34 +298,36 @@ pub(crate) fn deliver(ctx: &mut Context) {
                 }
             }
         }
-        if req.ov == 0 {
-            SYNC_RESULTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((req.event, status, bytes));
-            super::event::signal_event(HANDLE::from_raw(req.event));
-            continue;
-        }
-        // The IO_STATUS_BLOCK at the start of the OVERLAPPED: Internal, InternalHigh.
-        ctx.memory.write::<u32>(req.ov, status);
-        ctx.memory.write::<u32>(req.ov.wrapping_add(4), bytes);
-        if req.routine != 0 {
-            // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
-            let error = if status == 0 {
-                0
-            } else {
-                ERROR_NOTIFY_ENUM_DIR
-            };
-            super::apc::queue(req.thread_id, req.routine, vec![error, bytes, req.ov]);
-            continue;
-        }
-        if req.event != 0 {
-            super::event::signal_event(HANDLE::from_raw(req.event));
-        }
-        if status == 0 {
-            super::iocb::completed(ctx, handle, req.ov, bytes);
-        }
+        finish(ctx, handle, req, status, bytes);
     }
+}
+
+/// Complete `req` with `status` and `bytes` (its buffer already written): a waiting call without
+/// an OVERLAPPED gets the result; otherwise the OVERLAPPED's IO_STATUS_BLOCK is written and the
+/// completion routine queued, or the event set and a completion packet queued. The request was
+/// pending, so this happens whatever the status (Wine: server/async.c async_set_result).
+fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32) {
+    if req.ov == 0 {
+        SYNC_RESULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((req.event, status, bytes));
+        super::event::signal_event(HANDLE::from_raw(req.event));
+        return;
+    }
+    // The IO_STATUS_BLOCK at the start of the OVERLAPPED: Internal, InternalHigh.
+    ctx.memory.write::<u32>(req.ov, status);
+    ctx.memory.write::<u32>(req.ov.wrapping_add(4), bytes);
+    if req.routine != 0 {
+        // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
+        let error = super::file::status_to_error(status);
+        super::apc::queue(req.thread_id, req.routine, vec![error, bytes, req.ov]);
+        return;
+    }
+    if req.event != 0 {
+        super::event::signal_event(HANDLE::from_raw(req.event));
+    }
+    super::iocb::completed(ctx, handle, req.ov, status, bytes);
 }
 
 /// Queue a request on `handle`'s watch, making the watch (with this call's filter and subtree
@@ -390,8 +439,11 @@ pub fn ReadDirectoryChangesW(
     if lpBytesReturned != 0 {
         ctx.memory.write::<u32>(lpBytesReturned, bytes);
     }
+    // Wine: set_ntstatus(status) sets the last error only for a nonzero status, but the call's
+    // CreateEventW (kernelbase/sync.c CreateEventExW: SetLastError(RtlNtStatusToDosError(0)))
+    // has already made it 0, so a success leaves 0.
     if status != 0 {
-        super::set_last_error(ERROR_NOTIFY_ENUM_DIR);
+        super::set_last_error(super::file::status_to_error(status));
         return false;
     }
     super::set_last_error(0);
