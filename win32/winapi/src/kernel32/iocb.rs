@@ -1,8 +1,8 @@
 //! BindIoCompletionCallback: a file opened FILE_FLAG_OVERLAPPED gets a callback that the
 //! system thread pool runs for each I/O on it that completes (issue 1571).
 //!
-//! There are no I/O completion ports here and file I/O is synchronous, so an overlapped
-//! ReadFile/WriteFile has finished when it returns. Windows still queues a completion packet
+//! File I/O here is synchronous, so an overlapped ReadFile/WriteFile has finished when it
+//! returns (a completion port associated with the file gets its packet too: iocp.rs). Windows still queues a completion packet
 //! for an overlapped operation that succeeds at once, and a pool thread runs the callback;
 //! here the completion is queued when the call finishes and pool threads (at most POOL_THREADS,
 //! started as needed, each ending when the queue is empty) run the callbacks, never the thread
@@ -46,8 +46,18 @@ pub(super) fn note_overlapped(handle: u32) {
         .insert(handle);
 }
 
-/// `handle` closed: its flag and binding go with it.
+/// CreateFile opened `handle` with FILE_FLAG_OVERLAPPED (iocp.rs: only such a file gets a port).
+pub(super) fn is_overlapped(handle: u32) -> bool {
+    OVERLAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&handle))
+}
+
+/// `handle` closed: its flag and binding go with it (and its completion port, iocp.rs).
 pub(super) fn forget(handle: u32) {
+    super::iocp::forget(handle);
     if let Some(s) = OVERLAPPED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -96,6 +106,8 @@ pub fn BindIoCompletionCallback(
 /// callback, if the handle is bound and hEvent's low bit (no completion packet) is clear, is
 /// queued for a pool thread.
 pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
+    // A completion port associated with the handle gets a packet too (iocp.rs).
+    super::iocp::completed(ctx, handle, ov, bytes);
     let Some(func) = BOUND
         .lock()
         .unwrap_or_else(|e| e.into_inner())

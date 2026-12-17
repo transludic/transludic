@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 use web_sys::wasm_bindgen::prelude::*;
@@ -68,6 +68,18 @@ impl Surface {
             .lock()
             .unwrap()
             .set_indexed(self.id, pixels, palette);
+    }
+
+    /// As set_indexed, but the program doesn't wait for the page to take the frame (a copy goes):
+    /// false, and nothing sent, while the page hasn't taken the last one (it's busy: WebGL's
+    /// setup takes up to 160 ms in WebKit, and a DOS program's sound, made on this worker, ran
+    /// dry while it waited, issue 1916). The caller sends the frame again later.
+    pub fn post_indexed(&mut self, pixels: &[u8], _width: u32, palette: &[u8; 1024]) -> bool {
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .post_indexed(self.id, pixels, palette)
     }
 }
 
@@ -369,8 +381,17 @@ impl Host {
     /// Fill `buf` with a file's bytes from the page (see fs::mount_remote): all of it, or with an
     /// offset the part there (fs::File's reads on demand). The page writes straight into `buf`,
     /// which may be the guest's own buffer (ReadFile). False if the page couldn't.
-    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
-        self.chan.lock().unwrap().read_file(path, offset, buf)
+    /// 1 read, 2 failed; `local`: 3 instead of waiting for a download (fs::local_only). Not under
+    /// `chan` (as `wait`, issue 973): a read can wait for the network, and meanwhile the threads
+    /// whose turn it handed over (fs::fetch, issue 1880) open audio streams and log.
+    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8], local: bool) -> i32 {
+        WebHostSendChannel::new().read_file(path, offset, buf, local)
+    }
+
+    /// Wait until the page has `len` bytes of the file from `offset` (None: all of it), copying
+    /// nothing (fs::fetch). Not under `chan` (see read_file).
+    pub fn fetch_file(&self, path: &str, offset: u64, len: Option<u64>) -> bool {
+        WebHostSendChannel::new().fetch_file(path, offset, len)
     }
 
     /// Whether the page has the whole file without downloading anything (code_module_ready).
@@ -842,7 +863,25 @@ pub fn set_current_dir(path: &str) {
     }
 }
 
-struct WebHostSendChannel {}
+struct WebHostSendChannel {
+    posted: PostedFrame,
+}
+
+/// The frame post_indexed handed the page last: its copy (pixels, then the palette), which the
+/// page reads after the program has gone on, and the word the page sets (finishSync) once it has.
+struct PostedFrame {
+    buf: Vec<u8>,
+    /// 0 while the page hasn't taken `buf`; its address is the call's answer slot, so it is boxed
+    /// (fixed for good) and `buf` is only rewritten once it is nonzero.
+    taken: Box<AtomicI32>,
+    /// When it was sent (now_ms).
+    at: f64,
+}
+
+/// How long post_indexed lets a frame wait for the page before the program waits too, as
+/// set_indexed does: a page that holds its answers stops the program that way (web/lifecycle.ts:
+/// paused, hidden), and one this slow is better shown every frame than not at all.
+const POSTED_WAIT_MS: f64 = 250.0;
 
 /// The page's answer to a call the worker waits for that failed on the page (it threw): see
 /// web/host.ts SYNC_FAILED. Each call takes it for its own failure.
@@ -897,7 +936,13 @@ fn time_now() -> u32 {
 
 impl WebHostSendChannel {
     pub fn new() -> Self {
-        Self {}
+        Self {
+            posted: PostedFrame {
+                buf: Vec::new(),
+                taken: Box::new(AtomicI32::new(1)),
+                at: 0.0,
+            },
+        }
     }
 
     pub fn console_write(&mut self, text: &[u8]) {
@@ -977,16 +1022,31 @@ impl WebHostSendChannel {
     }
 
     /// `buf.len()` bytes of the file, from the start or from `offset`, into `buf`.
-    pub fn read_file(&mut self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+    pub fn read_file(
+        &mut self,
+        path: &str,
+        offset: Option<u64>,
+        buf: &mut [u8],
+        local: bool,
+    ) -> i32 {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
         args.push(&JsValue::from(buf.as_mut_ptr() as u32));
         args.push(&JsValue::from(buf.len()));
-        if let Some(offset) = offset {
-            args.push(&JsValue::from(offset as f64));
-        }
-        // 1: filled in; 2 (or FAILED): the page couldn't get it.
-        self.send_sync("read_file", args) == 1
+        args.push(&offset.map_or(JsValue::UNDEFINED, |o| JsValue::from(o as f64)));
+        args.push(&JsValue::from(local));
+        // 1: filled in; 2 (or FAILED): the page couldn't get it; 3 (`local`): it would wait for
+        // a download (io.ts read_file).
+        self.send_sync("read_file", args)
+    }
+
+    /// 1: the page has the bytes (io.ts fetch_file).
+    pub fn fetch_file(&mut self, path: &str, offset: u64, len: Option<u64>) -> bool {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        args.push(&JsValue::from(offset as f64));
+        args.push(&len.map_or(JsValue::UNDEFINED, |l| JsValue::from(l as f64)));
+        self.send_sync("fetch_file", args) == 1
     }
 
     /// Whether the page has the whole file in its store (or memory): reading it needs no
@@ -1029,6 +1089,35 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(pixels.len()));
         args.push(&JsValue::from(palette.as_ptr() as u32));
         self.send_sync("set_indexed", args);
+    }
+
+    /// set_indexed without waiting (Surface::post_indexed): false while the page hasn't taken the
+    /// last frame posted, for up to POSTED_WAIT_MS; then this one goes as set_indexed (waited for).
+    pub fn post_indexed(&mut self, id: i32, pixels: &[u8], palette: &[u8; 1024]) -> bool {
+        let posted = &mut self.posted;
+        if posted.taken.load(Ordering::Acquire) == 0 {
+            if now_ms() - posted.at < POSTED_WAIT_MS {
+                return false;
+            }
+            self.set_indexed(id, pixels, palette);
+            return true;
+        }
+        posted.buf.clear();
+        posted.buf.extend_from_slice(pixels);
+        posted.buf.extend_from_slice(palette);
+        posted.taken.store(0, Ordering::Release);
+        posted.at = now_ms();
+        let base = posted.buf.as_ptr() as u32;
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(id));
+        args.push(&JsValue::from(base));
+        args.push(&JsValue::from(pixels.len()));
+        args.push(&JsValue::from(base + pixels.len() as u32));
+        // The page reads this as "not waited for" (web/host.ts onMessage: a pause doesn't count
+        // the program as stopped here); a page without it reads the frame as before.
+        args.push(&JsValue::from(1));
+        send_to_host("set_indexed", args, posted.taken.as_ptr() as u32);
+        true
     }
 
     /// A message from the page: [kind, a, b, c, age], where age is how many ms ago the browser's

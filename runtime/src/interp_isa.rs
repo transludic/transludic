@@ -334,6 +334,20 @@ pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
     unimplemented(ctx, i, "")
 }
 
+/// LOOP/LOOPE/LOOPNE with a 16-bit address size, which count in CX.
+fn loop_counts_cx(i: &Instruction) -> bool {
+    use iced_x86::Code::*;
+    matches!(
+        i.code(),
+        Loop_rel8_16_CX
+            | Loop_rel8_32_CX
+            | Loope_rel8_16_CX
+            | Loope_rel8_32_CX
+            | Loopne_rel8_16_CX
+            | Loopne_rel8_32_CX
+    )
+}
+
 /// jmp/call/ret, conditional jumps and loops (tc control_flow.rs and func.rs).
 fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
     use Mnemonic::*;
@@ -380,10 +394,21 @@ fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
             }
         }
         Loop | Loope | Loopne => {
+            // The count register is the address size's (Intel SDM vol. 2A, LOOP/LOOPcc: "count
+            // register is CX, ECX, or RCX ... the address-size attribute"): with a 0x67 prefix
+            // in 32-bit code, CX alone, ECX's high word untouched (RollerCoaster Tycoon 2's
+            // `mov cx, 7; addr16 loop`, deusex-web issue 1915).
             let r = &mut ctx.cpu.regs;
-            r.ecx = r.ecx.wrapping_sub(1);
+            let count = if loop_counts_cx(i) {
+                let cx = r.get_cx().wrapping_sub(1);
+                r.set_cx(cx);
+                cx as u32
+            } else {
+                r.ecx = r.ecx.wrapping_sub(1);
+                r.ecx
+            };
             let zf = ctx.cpu.flags.contains(Flags::ZF);
-            let go = ctx.cpu.regs.ecx != 0
+            let go = count != 0
                 && match i.mnemonic() {
                     Loope => zf,
                     Loopne => !zf,

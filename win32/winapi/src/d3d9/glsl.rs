@@ -212,6 +212,25 @@ pub struct PsKey {
     /// User clip planes (WebGPU, wgsl.rs): the clip distance interpolators the vertex stage
     /// passes (`clip_vec4s`), whose negative components the pixel stage discards.
     pub clip: u8,
+    /// Shader model 2+: samplers whose bound texture is 2D / a volume. A sampler declared as
+    /// the other of the two samples the bound texture's type (wined3d find_ps_compile_args:
+    /// Star Wars: The Old Republic samples a 2D texture through a volume sampler).
+    pub bound_2d: u16,
+    pub bound_3d: u16,
+}
+
+/// A shader model 2+ sampler's type (0 2D, 1 cube, 2 volume) from its dcl's D3DSAMPLER_TEXTURE_TYPE,
+/// or the bound texture's where a 2D and volume texture and sampler are mismatched.
+// provenance: wine-informed dlls/wined3d/shader.c find_ps_compile_args (the mismatched-sampler rule)
+pub fn dcl_sampler_type(texture_type: u32, n: u32, key: &PsKey) -> u8 {
+    let bit = 1u16 << (n & 15);
+    match texture_type {
+        3 => 1,
+        4 if key.bound_2d & bit != 0 => 0,
+        4 => 2,
+        _ if key.bound_3d & bit != 0 => 2,
+        _ => 0,
+    }
 }
 
 pub struct Translated {
@@ -563,7 +582,9 @@ impl Gen<'_> {
                 s(0)
             ),
             op::DSX => format!("dFdx({})", s(0)),
-            op::DSY => format!("(-dFdy({}))", s(0)),
+            // d3d_fixup flips y, so GL's window y runs down the target as Direct3D's does: dFdy
+            // is dsy as it is (visual.c test_dsy: red increasing downwards reads back as red).
+            op::DSY => format!("dFdy({})", s(0)),
             op::SETP => {
                 let c = cmp_op(i.control);
                 let d = i.dst.unwrap();
@@ -964,11 +985,8 @@ fn new_gen(sh: &Shader, vs_key: VsKey, ps_key: PsKey) -> Gen<'_> {
             if let (op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
                 && d.reg.ty == reg::SAMPLER
             {
-                g.ps_key.tex_types[d.reg.num as usize & 15] = match dc.texture_type {
-                    3 => 1,
-                    4 => 2,
-                    _ => 0,
-                };
+                g.ps_key.tex_types[d.reg.num as usize & 15] =
+                    dcl_sampler_type(dc.texture_type as u32, d.reg.num as u32, &ps_key);
             }
         }
     }
@@ -1256,6 +1274,78 @@ pub(super) mod tests {
     }
     use super::super::shader::{asm::*, parse, usage};
     use super::*;
+
+    /// Wine's visual.c test_dsy (ps_3_0 `dsy r0, v0`): d3d_fixup flips y, so dsy is dFdy as it
+    /// is (a colour rising down the target reads back rising, 0x00ff007f there).
+    #[test]
+    fn dsy_is_not_negated() {
+        let ps = [
+            0xffff0300u32,
+            0x0200001f,
+            0x8000000a,
+            0x900f0000,
+            0x05000051,
+            0xa00f0000,
+            0x43700000,
+            0x3f000000,
+            0x00000000,
+            0x00000000,
+            0x0200005c,
+            0x800f0000,
+            0x90e40000,
+            0x03000005,
+            0x800f0000,
+            0x80e40000,
+            0xa0000000,
+            0x03000002,
+            0x800f0800,
+            0x80e40000,
+            0xa0550000,
+            0x0000ffff,
+        ];
+        let g = pixel(&parse(&ps).unwrap(), PsKey::default()).unwrap().glsl;
+        assert!(g.contains("dFdy("), "{g}");
+        assert!(!g.contains("-dFdy("), "{g}");
+    }
+
+    /// Wine's visual.c test_mismatched_sample_types (wined3d find_ps_compile_args): a volume
+    /// sampler with a 2D texture bound samples it as 2D, a 2D sampler with a volume texture as
+    /// a volume; cube samplers and matching ones keep their dcl.
+    #[test]
+    fn mismatched_sampler_takes_the_bound_type() {
+        let key = |b2: u16, b3: u16| PsKey {
+            bound_2d: b2,
+            bound_3d: b3,
+            ..Default::default()
+        };
+        // D3DSTT_2D 2, CUBE 3, VOLUME 4.
+        assert_eq!(dcl_sampler_type(4, 0, &key(1, 0)), 0);
+        assert_eq!(dcl_sampler_type(4, 0, &key(0, 0)), 2);
+        assert_eq!(dcl_sampler_type(4, 1, &key(1, 0)), 2);
+        assert_eq!(dcl_sampler_type(2, 3, &key(0, 8)), 2);
+        assert_eq!(dcl_sampler_type(2, 3, &key(8, 0)), 0);
+        assert_eq!(dcl_sampler_type(3, 0, &key(1, 1)), 1);
+        // ps_3_0: dcl_volume s0; texld r0, v0, s0 with a 2D texture bound: a sampler2D.
+        let ps = [
+            0xffff0300u32,
+            0x0200001f,
+            0x80000005,
+            0x900f0000,
+            0x0200001f,
+            0xa0000000,
+            0xa00f0800,
+            0x03000042,
+            0x800f0800,
+            0x90e40000,
+            0xa0e40800,
+            0x0000ffff,
+        ];
+        let sh = parse(&ps).unwrap();
+        let g = pixel(&sh, key(1, 0)).unwrap().glsl;
+        assert!(g.contains("uniform highp sampler2D s0;"), "{g}");
+        let g = pixel(&sh, PsKey::default()).unwrap().glsl;
+        assert!(g.contains("uniform highp sampler3D s0;"), "{g}");
+    }
 
     pub(crate) fn vs11() -> Vec<u32> {
         vec![
