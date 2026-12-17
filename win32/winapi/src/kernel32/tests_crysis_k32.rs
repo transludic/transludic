@@ -198,6 +198,8 @@ fn console_output_cp_follows_the_console() {
         concat!(module_path!(), "::console_output_cp_follows_the_console"),
         || {
             let mut ctx = context();
+            // AllocConsole puts its screen buffers in kernel32's object table (k32con).
+            init_state(0, 0..0);
             set_last_error(0xdead_beef);
             assert_eq!(GetConsoleOutputCP(&mut ctx), 0, "no console");
             assert_eq!(last_error(), 6, "ERROR_INVALID_HANDLE");
