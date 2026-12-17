@@ -125,22 +125,8 @@ pub fn SetConsoleCtrlHandler(_ctx: &mut Context, _HandlerRoutine: u32, _Add: boo
     true
 }
 
-/// GetConsoleMode/SetConsoleMode: there is no console, so no handle is one (Wine 12, no console:
-/// ERROR_INVALID_HANDLE, *mode untouched; tools/wineprobe/kernel32_push_missing.c).
-// provenance: wine-informed dlls/kernelbase/console.c GetConsoleMode
-// Wine: dlls/kernelbase/console.c GetConsoleMode
-#[win32_derive::dllexport]
-pub fn GetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _lpMode: u32) -> bool {
-    super::set_last_error(6); // ERROR_INVALID_HANDLE
-    false
-}
-
-// Wine: dlls/kernelbase/console.c SetConsoleMode
-#[win32_derive::dllexport]
-pub fn SetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _dwMode: u32) -> bool {
-    super::set_last_error(6); // ERROR_INVALID_HANDLE
-    false
-}
+// GetConsoleMode/SetConsoleMode: console.rs (without a console, every handle is still
+// ERROR_INVALID_HANDLE with *mode untouched: Wine 12, tools/wineprobe/kernel32_push_missing.c).
 
 // ---- locale: US English (the default locale, locale.rs), code page 1252
 

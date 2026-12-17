@@ -182,6 +182,8 @@ mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
+mod tests_k32con;
+#[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]
 mod tests_mailslot;
@@ -200,9 +202,9 @@ mod tests_oem;
 #[cfg(test)]
 mod tests_profile_wine;
 #[cfg(test)]
-mod tests_push25;
-#[cfg(test)]
 mod tests_pseudo;
+#[cfg(test)]
+mod tests_push25;
 #[cfg(test)]
 mod tests_qpc;
 #[cfg(test)]

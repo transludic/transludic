@@ -20,6 +20,8 @@ fn at(x: i16, y: i16) -> u32 {
 fn console_more_as_wine() {
     crate::test_util::in_own_process(concat!(module_path!(), "::console_more_as_wine"), || {
         let mut ctx = crate::test_util::context();
+        // The console's input event lives in kernel32's handle table, as in a running program.
+        crate::kernel32::init_state(0, 0..0);
         let ctx = &mut ctx;
         let out = super::super::GetStdHandle(ctx, -11i32 as u32);
         let stdin = super::super::GetStdHandle(ctx, -10i32 as u32);
