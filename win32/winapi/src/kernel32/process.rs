@@ -36,6 +36,9 @@ pub struct PEB {
     // TODO: more fields
 }
 
+/// sizeof(PEB), 32-bit: 0x210 on XP, 0x250 from Vista on (the larger is kept clear).
+const PEB_SIZE: u32 = 0x250;
+
 #[repr(C)]
 #[derive(Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::KnownLayout)]
 pub struct UNICODE_STRING {
@@ -115,7 +118,9 @@ impl kernel32::State {
             len.saturating_mul(3)
                 .saturating_add(8)
                 .saturating_add(size_of::<RTL_USER_PROCESS_PARAMETERS>())
-                .saturating_add(size_of::<PEB>()) as u32,
+                .saturating_add(size_of::<PEB>())
+                .saturating_add(PEB_SIZE.saturating_add(super::ldr::LDR_DATA_SIZE) as usize)
+                as u32,
         );
         let process_data_addr = kernel32::mappings().alloc("process data".into(), data_size);
 
@@ -160,6 +165,17 @@ impl kernel32::State {
 
         let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
         peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
+        // PEB->LdrData past the whole of a Windows PEB (sized in above; ldr.rs): the fields
+        // after ours stay zero, as before.
+        let peb_at = (peb as *const PEB as usize).wrapping_sub(origin) as u32;
+        let ldr_data = peb_at.wrapping_add(PEB_SIZE);
+        let room = (PEB_SIZE as usize)
+            .saturating_sub(size_of::<PEB>())
+            .saturating_add(super::ldr::LDR_DATA_SIZE as usize);
+        if _buf.len() >= room {
+            peb.LdrData = ldr_data;
+        }
+        let has_ldr = peb.LdrData != 0;
 
         // Games of this era load whole asset archives into the process heap. It grows as they
         // do (heap.rs), in large segments to keep it mostly contiguous.
@@ -168,7 +184,30 @@ impl kernel32::State {
         self.process_heap = process_heap;
 
         let peb_addr = (peb as *const _ as usize - origin) as u32;
+        if has_ldr && super::ldr::init(&mut ctx.memory, ldr_data) {
+            self.ldr_data = ldr_data;
+            self.list_exe(ctx);
+        }
         self.init_thread(ctx, peb_addr);
+        // A child process answers its parent's requests from here on (xproc.rs).
+        super::xproc::serve_parent(ctx);
+    }
+}
+
+impl kernel32::State {
+    /// The exe, first on PEB->LdrData's lists (as Windows lists it).
+    fn list_exe(&mut self, ctx: &mut Context) {
+        let Some(m) = crate::program::find_by_base(self.image_base) else {
+            return;
+        };
+        let module = super::ldr::Module {
+            base: m.base,
+            size: m.size,
+            entry_point: m.entry,
+            path: m.path,
+            dll: false,
+        };
+        super::ldr::add(&mut ctx.memory, &self.process_heap, self.ldr_data, &module);
     }
 }
 
@@ -255,11 +294,22 @@ pub fn UTRegister(
 #[win32_derive::dllexport]
 pub fn UTUnRegister(_ctx: &mut Context, _hModule: u32) {}
 
+/// ThunkConnect32: the 32-bit half of a Win95 flat thunk (a thunk-compiler DLL such as Red
+/// Alert's THIPX32.DLL, whose DllMain calls it) connecting to its 16-bit DLL. There is no 16-bit
+/// code here, so the 16-bit side never loads; Windows 9x and Wine then return 0 and the DLL's
+/// DllMain fails, which takes the program down with it (issue 1902: RA95.EXE imports
+/// THIPX32.DLL). Here the connection succeeds without a 16-bit side instead (faked!): for a
+/// 32-to-16 thunk ("LS01") the QT_Thunk and FT_Prolog relay stubs in its thunk data, which
+/// Win9x/Wine point at the 16-bit targets, are written as `xor eax, eax; ret`, so every call
+/// through the thunk returns 0 (the 16-bit function's AX: Red Alert's _IPX_Initialise then
+/// reports no IPX). A 16-to-32 thunk ("SL01") has nothing to write. Bad magic: 0, as Wine.
 // provenance: wine-informed dlls/krnl386.exe16/thunk.c ThunkConnect32
-// Wine: dlls/krnl386.exe16/thunk.c ThunkConnect32
+// Wine: dlls/krnl386.exe16/thunk.c ThunkConnect32 (magic "SL01"/"LS01", ERR + 0 otherwise;
+// struct ThunkDataLS32 offsetQTThunk at 0x1C, offsetFTProlog at 0x20; _write_qtthunk,
+// _write_ftprolog)
 #[win32_derive::dllexport]
 pub fn ThunkConnect32(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     TD: u32,
     thunkfun16: u32,
     module16: u32,
@@ -267,16 +317,85 @@ pub fn ThunkConnect32(
     hmod32: u32,
     dwReason: u32,
 ) -> u32 {
-    crate::unimplemented_call!(
-        "kernel32!ThunkConnect32",
-        0u32,
-        TD,
-        thunkfun16,
-        module16,
-        module32,
-        hmod32,
-        dwReason
-    )
+    let _ = (thunkfun16, hmod32);
+    let name = |ctx: &Context, p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_str(p).to_string()
+        }
+    };
+    let (m16, m32) = (name(ctx, module16), name(ctx, module32));
+    let Some(magic) = crate::guest::bytes(&ctx.memory, TD, 4).map(|b| b.to_vec()) else {
+        crate::guest::bad_pointer("ThunkConnect32", TD);
+        return 0;
+    };
+    let ls = match magic.as_slice() {
+        b"LS01" => true,
+        b"SL01" => false,
+        _ => {
+            log::error!("ThunkConnect32({m32:?} -> {m16:?}): invalid magic {magic:02x?}");
+            return 0;
+        }
+    };
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    if dwReason != DLL_PROCESS_ATTACH {
+        return 1;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "ThunkConnect32: no 16-bit side (16-bit DLLs don't load): connects anyway, calls through a 32-to-16 thunk return 0 (Win9x/Wine fail the connection)"
+    );
+    log::warn!("ThunkConnect32: {m32:?} -> {m16:?} connected without its 16-bit side");
+    if ls {
+        // xor eax, eax; ret
+        const RETURN_0: [u8; 3] = [0x31, 0xc0, 0xc3];
+        for field in [0x1c_u32, 0x20] {
+            let offset = crate::guest::bytes(&ctx.memory, TD.wrapping_add(field), 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes);
+            // (A relay inside the thunk data's page: the thunk compiler places it right after
+            // the structure.)
+            match offset {
+                Some(o) if (0x24..0x1000).contains(&o) => {
+                    if !crate::guest::write_bytes(&mut ctx.memory, TD.wrapping_add(o), &RETURN_0) {
+                        crate::guest::bad_pointer("ThunkConnect32", TD.wrapping_add(o));
+                        return 0;
+                    }
+                }
+                _ => {
+                    log::error!("ThunkConnect32({m32:?}): relay offset {offset:x?} at +{field:#x}");
+                    return 0;
+                }
+            }
+        }
+    }
+    1
+}
+
+/// GetHandleInformation: TRUE for an open handle, its HANDLE_FLAG_* in *lpdwFlags when that
+/// isn't NULL; a handle that names nothing is ERROR_INVALID_HANDLE. Handle flags aren't kept
+/// here (no handle is inheritable or protected from closing, as NtQueryObject reports), so the
+/// flags are 0, logged.
+// provenance: wine-informed dlls/kernelbase/process.c GetHandleInformation
+// Wine: dlls/kernelbase/process.c GetHandleInformation (NtQueryObject ObjectHandleFlagInformation)
+#[win32_derive::dllexport]
+pub fn GetHandleInformation(ctx: &mut Context, hObject: HANDLE, lpdwFlags: u32) -> bool {
+    if !crate::ntdll::handle_is_open(ctx, crate::HANDLE::from_raw(hObject)) {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "GetHandleInformation: handle flags aren't kept (HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE always 0)"
+    );
+    if lpdwFlags != 0 && !crate::guest::write_bytes(&mut ctx.memory, lpdwFlags, &0u32.to_le_bytes())
+    {
+        crate::guest::bad_pointer("GetHandleInformation", lpdwFlags);
+        return false;
+    }
+    true
 }
 
 /// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores

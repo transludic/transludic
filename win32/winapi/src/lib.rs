@@ -50,6 +50,7 @@ pub mod d3d9_validator;
 pub mod d3dim;
 pub mod d3dx9_27;
 mod data_imports;
+pub mod dbghelp;
 pub mod ddraw;
 pub mod dinput;
 pub mod dinput7;
@@ -321,6 +322,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3dim", d3dim::IDirect3DLight::EXPORTS),
     ("d3dim", d3dim::IDirect3DTexture::EXPORTS),
     ("d3dim", d3dim::IDirect3DTexture2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice3::EXPORTS),
     // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
     // last, so no program's builtins renumber.
     ("dsound8", dsound8::IClassFactory::EXPORTS),

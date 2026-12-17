@@ -13,8 +13,11 @@
 //! template's name or "#<id>" (an in-memory template's caption, or "#indirect" without one;
 //! "*" for any), <button> a control id (decimal or 0x hex) or its text; the button is
 //! clicked (WM_COMMAND BN_CLICKED posted to the dialog), so the game's own procedure ends the
-//! dialog: no result is made up. A dialog no rule answers, or one that doesn't end after its
-//! click, fails fast: a logged fatal and -1 (DialogBox's failure), never a silent wait.
+//! dialog: no result is made up. A dialog no rule answers that doesn't end by itself (its
+//! procedure, a hook, a click the program posts: Wine's conformance tests drive their own
+//! dialogs this way, tools/conformance.py DIALOG_TESTS), or one that doesn't end after its
+//! click, fails fast (within AUTO_END_WITHIN_NS): a logged fatal and -1 (DialogBox's failure),
+//! never a silent wait.
 
 use runtime::Context;
 
@@ -29,7 +32,8 @@ const SW_SHOWNORMAL: u32 = 1;
 const WM_ENTERIDLE: u32 = 0x0121;
 const MSGF_DIALOGBOX: u32 = 0;
 const DS_NOIDLEMSG: u32 = 0x100;
-/// How long an auto-answered dialog may take to end after its click, in ns of the program's
+/// How long an auto-answered dialog may take to end after its click, and an unanswered one in
+/// strict mode to end by itself after it is shown, in ns of the program's
 /// clock (idle::clock_ns: the host's time, as GetTickCount's; std's Instant isn't on the web).
 const AUTO_END_WITHIN_NS: u64 = 5_000_000_000;
 
@@ -67,6 +71,13 @@ pub(crate) fn mode() -> Mode {
             strict: !real,
         },
     }
+}
+
+/// Whether THE SWITCH runs the real loop (mode() isn't Fake), without parsing the rules: cheap
+/// enough for every button click (dialog_canvas::button_proc).
+pub(crate) fn real_loop() -> bool {
+    std::env::var("THESEUS_DIALOG").is_ok_and(|v| v.eq_ignore_ascii_case("real"))
+        || std::env::var_os("THESEUS_DIALOG_AUTO").is_some()
 }
 
 /// "<template>:<button>" rules, comma separated; malformed ones logged and skipped.
@@ -162,6 +173,9 @@ pub(crate) fn run(
     wide: bool,
 ) -> i32 {
     let owner = modal_owner(owner);
+    if super::dialog_canvas::wanted() {
+        super::dialog_canvas::ensure_canvas();
+    }
     let disabled = owner != 0 && super::wnd::is_window(owner) && {
         let o = HWND::from_raw(owner);
         super::IsWindowEnabled(ctx, o) && {
@@ -220,9 +234,11 @@ fn modal_loop(
     let h = HWND::from_raw(dlg);
     let mut shown = false;
     let mut clicked: Option<u64> = None;
+    let mut unanswered: Option<u64> = None;
     // (WM_ENTERIDLE once each time the queue goes empty: Wine sends it, then waits in
     // GetMessage; here the wait is a poll.)
     let mut idle_sent = false;
+    let canvas = super::dialog_canvas::wanted();
     let result = loop {
         if !super::wnd::is_window(dlg) {
             break 0;
@@ -241,6 +257,10 @@ fn modal_loop(
             if !super::IsWindowVisible(ctx, h) {
                 super::ShowWindow(ctx, h, SW_SHOWNORMAL);
             }
+            // (Under THE SWITCH's real mode the dialog is drawn in the canvas: dialog_canvas.)
+            if canvas {
+                super::dialog_canvas::begin(ctx, dlg);
+            }
             let target = rules.iter().find_map(|r| rule_target(ctx, r, name, dlg));
             match target {
                 Some((id, button)) => {
@@ -252,8 +272,7 @@ fn modal_loop(
                     clicked = Some(crate::idle::clock_ns());
                 }
                 None if strict => {
-                    fail(name, "no THESEUS_DIALOG_AUTO rule answers it");
-                    break -1;
+                    unanswered = Some(crate::idle::clock_ns());
                 }
                 None => {
                     log::warn!("dialog|{name}: shown, waiting for the user");
@@ -261,8 +280,16 @@ fn modal_loop(
             }
             continue;
         }
-        if clicked.is_some_and(|t| crate::idle::clock_ns().saturating_sub(t) > AUTO_END_WITHIN_NS) {
+        let late = |t: &u64| crate::idle::clock_ns().saturating_sub(*t) > AUTO_END_WITHIN_NS;
+        if clicked.as_ref().is_some_and(late) {
             fail(name, "it didn't end after its auto-answer click");
+            break -1;
+        }
+        if unanswered.as_ref().is_some_and(late) {
+            fail(
+                name,
+                "no THESEUS_DIALOG_AUTO rule answers it, and it didn't end by itself",
+            );
             break -1;
         }
         let got = if wide {
@@ -271,6 +298,9 @@ fn modal_loop(
             super::PeekMessageA(ctx, msg(), HWND::null(), 0, 0, PM_REMOVE)
         };
         if !got {
+            if canvas {
+                super::dialog_canvas::paint_if_dirty(ctx);
+            }
             if !idle_sent {
                 idle_sent = true;
                 let style = super::wnd::with_window(h, |w| w.style).unwrap_or(0);
@@ -283,9 +313,23 @@ fn modal_loop(
             continue;
         }
         idle_sent = false;
-        let Some(m) = msg().read(&ctx.memory) else {
+        let Some(mut m) = msg().read(&ctx.memory) else {
             break -1;
         };
+        if canvas {
+            // (The host's input re-addressed to the dialog drawn in the canvas.)
+            match super::dialog_canvas::route(ctx, dlg, &m) {
+                super::dialog_canvas::Route::Keep => {}
+                super::dialog_canvas::Route::Drop => continue,
+                super::dialog_canvas::Route::Retarget(to) => {
+                    let _ = msg().write(&mut ctx.memory, to);
+                    m = to;
+                }
+            }
+            // (Whatever the message does may change what the dialog shows, or the program
+            // may present its own pixels over it.)
+            super::dialog_canvas::dirty();
+        }
         if m.message == WM_QUIT {
             // (Wine: the quit message is posted again for the program's own loop; the result
             // is the dialog's as it stands, its default id when EndDialog wasn't called.)
@@ -307,5 +351,8 @@ fn modal_loop(
     crate::kernel32::lock()
         .process_heap
         .free(&mut ctx.memory, msg_at);
+    if canvas {
+        super::dialog_canvas::end(ctx, dlg);
+    }
     result
 }

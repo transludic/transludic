@@ -175,6 +175,23 @@ export interface TouchLayout {
   playTapsStay?: boolean;
 }
 
+// The Oddworld A.L.I.V.E. games' default keys (abe_prog, exo_prog: their layouts below).
+const ODDWORLD_KEYS: TouchLayout = {
+  stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], runKey: "ShiftLeft" },
+  press: 100,
+  buttons: [
+    { label: "Jump", action: { key: "Space" }, at: ["br", 1.1, 1.3], big: true },
+    { label: "Action", action: { key: "ControlLeft" }, at: ["br", 2.5, 0.75] },
+    { label: "Throw", action: { key: "KeyZ" }, at: ["br", 0.75, 2.75] },
+    { label: "Sneak", action: { key: "AltLeft" }, at: ["br", 2.35, 2.2] },
+    { label: "Run", action: { key: "ShiftLeft" }, at: ["br", 3.6, 1.6] },
+    { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+    { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+  ],
+  // GameSpeak: 1-8, and 0 (chant).
+  strip: [..."123456780"].map((d) => ({ label: d, key: `Digit${d}` })),
+};
+
 export const LAYOUTS: Record<string, TouchLayout> = {
   // Deus Ex, its default bindings (User.ini). The stick walks and strafes (W/S/A/D), pulsed for a
   // partial lean (DodgeClickTime is 0, so pulses don't dodge; the pulses replace the Shift walk
@@ -351,21 +368,11 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   // arrow (Abe walks) and the rim adds Shift (he runs). A tap holds its key for 100 ms, three of
   // the game's frames: the game reads the keyboard once a frame (GetKeyboardState), so a shorter
   // press can fall between two reads.
-  ...(HOSTED ? {} : { abe_prog: {
-    stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], runKey: "ShiftLeft" },
-    press: 100,
-    buttons: [
-      { label: "Jump", action: { key: "Space" }, at: ["br", 1.1, 1.3], big: true },
-      { label: "Action", action: { key: "ControlLeft" }, at: ["br", 2.5, 0.75] },
-      { label: "Throw", action: { key: "KeyZ" }, at: ["br", 0.75, 2.75] },
-      { label: "Sneak", action: { key: "AltLeft" }, at: ["br", 2.35, 2.2] },
-      { label: "Run", action: { key: "ShiftLeft" }, at: ["br", 3.6, 1.6] },
-      { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
-      { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
-    ],
-    // GameSpeak: 1-8, and 0 (chant).
-    strip: [..."123456780"].map((d) => ({ label: d, key: `Digit${d}` })),
-  } }),
+  ...(HOSTED ? {} : { abe_prog: ODDWORLD_KEYS }),
+  // The Oddworld: Abe's Exoddus demo (deusex-web exoddusdemo), the same engine and the same default
+  // keys (the exe's key table at 0x550ea0: the arrows, Shift 0x10, Ctrl 0x20, Alt 0x40, Z 0x80, Space
+  // 0x100, X and Enter select, Escape, Tab, 1-8 and 0 its GameSpeak words; names at 0x5513f0).
+  ...(HOSTED ? {} : { exo_prog: ODDWORLD_KEYS }),
   // The translated DOS demos (deusex-web demosweb/; dev page only, as their PROGRAMS entries). A tap
   // puts the int 33h pointer under the finger and clicks there (dos Mouse::place, deusex-web issue
   // 1657), so the point-and-click ones are played by tapping; their buttons add the right button
@@ -1188,10 +1195,19 @@ export class TouchControls {
     let finger: number | undefined;
     let at: [number, number] = [0, 0];
     let downAt = 0;
+    // The fingers holding the button down (issue 1791): a second finger landing on a button already
+    // down presses nothing more, and only the last one's lift lets go.
+    const fingers = new Set<number>();
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       capture(el, e.pointerId);
+      if (el.classList.contains("down") && (b.mode || (b.action && !b.toggle && !b.opens && !(b.oneShot && this.latched.has(el))))) {
+        fingers.add(e.pointerId);
+        return;
+      }
+      fingers.clear();
       if (b.mode) {
+        fingers.add(e.pointerId);
         el.classList.add("down");
         this.sink.touchMode = b.mode;
       } else if (!b.action) {
@@ -1210,6 +1226,7 @@ export class TouchControls {
         this.unlatch(el);
       } else {
         el.classList.add("down");
+        fingers.add(e.pointerId);
         this.act(b.action, true);
         [finger, at, downAt] = [e.pointerId, [e.clientX, e.clientY], performance.now()];
       }
@@ -1222,9 +1239,10 @@ export class TouchControls {
         at = [e.clientX, e.clientY];
       });
     }
-    const up = () => {
-      finger = undefined;
-      if (!el.classList.contains("down")) return;
+    const up = (e: PointerEvent) => {
+      fingers.delete(e.pointerId);
+      if (e.pointerId === finger) finger = undefined;
+      if (fingers.size || !el.classList.contains("down")) return;
       el.classList.remove("down");
       if (b.mode) this.sink.touchMode = "select";
       else if (b.oneShot && b.action && performance.now() - downAt < ONE_SHOT_MS) {

@@ -14,8 +14,15 @@ mod cursor_clip;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
+pub(crate) mod dce;
+#[cfg(test)]
+mod tests_dce;
+#[cfg(test)]
+mod tests_dce_review;
+pub use dce::*;
 mod dde;
 mod dialog;
+mod dialog_canvas;
 mod dialog_create;
 mod dialog_modal;
 mod dialog_wine;
@@ -30,8 +37,11 @@ mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
 #[cfg(test)]
+mod tests_registry_mode;
+#[cfg(test)]
 mod window_tree_tests;
 pub use mfc::*;
+pub use rawinput::*;
 #[cfg(test)]
 mod fillrect_tests;
 pub(crate) mod guestmem;
@@ -71,17 +81,22 @@ mod oem;
 pub(crate) mod paint;
 #[cfg(test)]
 mod queue_status_tests;
+pub(crate) mod rawinput;
 mod rect;
 mod resource;
 pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
 #[cfg(test)]
+mod tests_activate_owned;
+#[cfg(test)]
 mod tests_broadcast;
 #[cfg(test)]
 mod tests_cbt_activate;
 #[cfg(test)]
 mod tests_cbt_review;
+#[cfg(test)]
+mod tests_child_activate;
 #[cfg(test)]
 mod tests_class_instance;
 #[cfg(test)]
@@ -101,9 +116,13 @@ mod tests_create_size;
 #[cfg(test)]
 mod tests_create_styles;
 #[cfg(test)]
+mod tests_cursor_info;
+#[cfg(test)]
 mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;
+#[cfg(test)]
+mod tests_dialog_canvas;
 #[cfg(test)]
 mod tests_dialog_create;
 #[cfg(test)]
@@ -113,13 +132,27 @@ mod tests_dialog_modal;
 #[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
+mod tests_foreground_lock;
+#[cfg(test)]
+mod tests_get_message_gone;
+#[cfg(test)]
 mod tests_get_message_threads;
 #[cfg(test)]
 mod tests_guest_ptrs;
 #[cfg(test)]
+mod tests_host_focus_sent;
+#[cfg(test)]
+mod tests_key_state;
+#[cfg(test)]
+mod tests_legacy_create_faked;
+#[cfg(test)]
+mod tests_load_keyboard_layout;
+#[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
+#[cfg(test)]
+mod tests_mouse_ll;
 #[cfg(test)]
 mod tests_msg_char_ansi;
 #[cfg(test)]
@@ -129,6 +162,10 @@ mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
 #[cfg(test)]
+mod tests_raw_input_buffer;
+#[cfg(test)]
+mod tests_rawinput;
+#[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
@@ -136,6 +173,8 @@ mod tests_retro_minor;
 mod tests_screen_coords;
 #[cfg(test)]
 mod tests_set_cursor;
+#[cfg(test)]
+mod tests_set_parent;
 #[cfg(test)]
 mod tests_show_noactivate;
 #[cfg(test)]
@@ -145,15 +184,25 @@ mod tests_strict_gate;
 #[cfg(test)]
 mod tests_sys_color_brush;
 #[cfg(test)]
+mod tests_thread_input;
+#[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
+mod tests_to_ascii;
+#[cfg(test)]
+mod tests_translate_time;
+#[cfg(test)]
 mod tests_vkkeyscan;
+#[cfg(test)]
+mod tests_wait_message;
 #[cfg(test)]
 mod tests_window_long_index;
 #[cfg(test)]
 mod tests_window_pos_changing;
 #[cfg(test)]
 mod tests_window_pos_client;
+#[cfg(test)]
+mod tests_wm_close;
 #[cfg(test)]
 mod tests_wm_move_client;
 #[cfg(test)]
@@ -167,6 +216,7 @@ mod tests_wsprintf_bounds;
 #[cfg(test)]
 mod tests_zorder;
 mod text;
+mod thread_input;
 #[cfg(test)]
 mod tlj_basics_tests;
 #[cfg(test)]

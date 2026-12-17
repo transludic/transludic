@@ -84,6 +84,9 @@ impl PerIface<6> {
 
 #[derive(Default)]
 pub struct DirectDraw {
+    /// Made by DirectDrawCreateEx as IDirectDraw7 (Wine: DDRAW_Create without
+    /// WINED3D_LEGACY_FFP_LIGHTING): its Direct3D devices light as d3d9's.
+    pub created_as_v7: bool,
     /// Each interface's COM pointer, 0 until it is first handed out (QueryInterface makes it).
     pub ifaces: PerIface<4>,
     /// Each interface's reference count. Wine: ddraw1_AddRef .. ddraw7_AddRef count per
@@ -481,8 +484,16 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
         for e in explicit {
             let by = {
                 let mut e = e.borrow_mut();
-                e.primary = None;
-                e.attached_by.take()
+                match e.extra_parents.iter().position(|x| x.1 == gone_addr) {
+                    // A further render target of a Z-buffer: its own attachment goes.
+                    Some(i) => Some(e.extra_parents.remove(i).2),
+                    None => {
+                        e.primary = None;
+                        let by = e.attached_by.take();
+                        crate::ddraw::surface::promote_extra_parent(&mut e);
+                        by
+                    }
+                }
             };
             if let Some(by) = by {
                 release_surface(ctx, by);
@@ -537,6 +548,34 @@ pub fn format_supported(pf: &DDPIXELFORMAT) -> bool {
 }
 
 const DDPF_ZBUFFER: u32 = 0x400;
+
+/// A DXTn level's row pitch: the 4x4 blocks across (a partial block counts whole) times a
+/// block's bytes (Wine: dlls/wined3d/utils.c wined3d_format_calculate_pitch, row_pitch =
+/// blocks across x block_byte_count).
+fn dxt_pitch(width: u32, block: u32) -> u32 {
+    width.div_ceil(4).saturating_mul(block)
+}
+
+/// A DXTn level's bytes, its DDSD_LINEARSIZE: the row pitch times the 4x4 block rows (Wine:
+/// wined3d_format_calculate_pitch, slice_pitch = row_pitch x blocks down, which
+/// ddraw_texture_init reports as each level's dwLinearSize).
+fn dxt_linear_size(width: u32, height: u32, block: u32) -> u32 {
+    dxt_pitch(width, block).saturating_mul(height.div_ceil(4))
+}
+
+/// The bytes of a 4x4 block of a DXTn FourCC format (DXT1 8, DXT2-5 16), else None.
+pub(crate) fn dxt_block_bytes(pf: &DDPIXELFORMAT) -> Option<u32> {
+    const DDPF_FOURCC: u32 = 0x4;
+    if pf.dwFlags & DDPF_FOURCC == 0 {
+        return None;
+    }
+    match &pf.dwFourCC.to_le_bytes() {
+        b"DXT1" => Some(8),
+        b"DXT2" | b"DXT3" | b"DXT4" | b"DXT5" => Some(16),
+        _ => None,
+    }
+}
+
 const DDPF_STENCILBUFFER: u32 = 0x4000;
 
 /// A Z buffer format's bytes per pixel, or None for one Wine has no format for. Wine:
@@ -614,7 +653,16 @@ pub fn create_surface_chain(
         if caps2(&desc) & DDSCAPS2_CUBEMAP != 0 {
             return Err(DD::ERR_INVALIDPARAMS);
         }
-        if has(&desc, DDSCAPS::TEXTURE) {
+        // Windows makes a flippable texture chain (ddraw1.c test_flip 5500, ddraw2.c 6059,
+        // ddraw4.c 7719, ddraw7.c 7794, all todo_wine: Wine's ddraw_surface_create refuses it
+        // with DDERR_INVALIDCAPS, "Flippable textures not implemented"). It is an ordinary
+        // chain here: Flip rotates the pixels and the d3dim bridge's GPU copies with them.
+        // A mipmapped one stays refused, as Wine.
+        if has(&desc, DDSCAPS::TEXTURE) && has(&desc, DDSCAPS::MIPMAP) {
+            crate::faked::faked!(
+                "ddraw",
+                "CreateSurface: a flippable mipmapped texture is refused (DDERR_INVALIDCAPS, as Wine; Windows may make it)"
+            );
             return Err(DD::ERR_INVALIDCAPS);
         }
     } else if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
@@ -720,6 +768,28 @@ pub fn create_surface_chain(
     {
         return Err(DD::ERR_INVALIDPIXELFORMAT);
     }
+    let dxt = dxt_block_bytes(&desc.ddpfPixelFormat);
+    if dxt.is_some() {
+        // No DXTn format is advertised for textures (EnumTextureFormats) or overlays, so one
+        // the driver would place, in video memory or managed is DDERR_INVALIDPARAMS; in system
+        // memory it is made when it is whole 4x4 blocks, else DDERR_INVALIDPARAMS (Windows,
+        // ddraw4.c test_block_formats_creation:6615).
+        let aligned = desc.dwWidth & 3 == 0 && desc.dwHeight & 3 == 0;
+        if !has(&desc, DDSCAPS::SYSTEMMEMORY) || !aligned {
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
+        if desc.dwFlags.contains(DDSD::LPSURFACE) {
+            crate::faked::faked!(
+                "ddraw",
+                "CreateSurface: a DXTn surface in the program's memory is refused (DDERR_INVALIDPARAMS)"
+            );
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
+        crate::faked::faked!(
+            "ddraw",
+            "CreateSurface: DXTn system-memory surfaces hold their blocks but are never decoded (draws sample nothing from them; Blt sees raw bytes)"
+        );
+    }
     if caps(&desc) & vs == 0 {
         if caps2(&desc) & managed == 0 {
             if supported && !emulated_z {
@@ -762,7 +832,7 @@ pub fn create_surface_chain(
     {
         return Err(DD::ERR_NOCOLORKEYHW);
     }
-    if !supported {
+    if !supported && dxt.is_none() {
         // A format this device can't hold or show (FourCC, depth, luminance ..): Wine makes it
         // in system memory through wined3d. Refused, and logged.
         crate::faked::faked!(
@@ -774,8 +844,14 @@ pub fn create_surface_chain(
     let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
         .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
         .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
+    // A DXTn surface: a byte a pixel at most (DXT1 half that), so a byte a pixel holds it.
+    let bytes_per_pixel = if dxt.is_some() { 1 } else { bytes_per_pixel };
     let pitch = surface_pitch(desc.dwWidth, bytes_per_pixel);
-    if !desc.dwFlags.contains(DDSD::LPSURFACE) {
+    if let Some(block) = dxt {
+        // Wine: dlls/ddraw/surface.c ddraw_texture_init: a compressed format's description
+        // has DDSD_LINEARSIZE, the blocks' bytes (ddraw4.c test_block_formats_creation 6669-6675).
+        desc.lPitch_dwLinearSize = dxt_linear_size(desc.dwWidth, desc.dwHeight, block);
+    } else if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
     } else {
         // Wine: dlls/ddraw/surface.c ddraw_texture_init, "Validate the pitch": a program's
@@ -790,8 +866,13 @@ pub fn create_surface_chain(
     // Wine: dlls/ddraw/surface.c ddraw_texture_init: every level's description has DDSD_PITCH
     // (and not DDSD_LINEARSIZE) for an uncompressed format. Without it a DDSURFACEDESC
     // (IDirectDrawSurface..3's Lock and GetSurfaceDesc, DDSD2_to_DDSD) carries no pitch.
-    desc.dwFlags.insert(DDSD::PITCH);
-    desc.dwFlags.remove(DDSD::LINEARSIZE);
+    if dxt.is_some() {
+        desc.dwFlags.insert(DDSD::LINEARSIZE);
+        desc.dwFlags.remove(DDSD::PITCH);
+    } else {
+        desc.dwFlags.insert(DDSD::PITCH);
+        desc.dwFlags.remove(DDSD::LINEARSIZE);
+    }
     let is_primary = has(&desc, DDSCAPS::PRIMARYSURFACE);
     let back_count = if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
         desc.dwBackBufferCount_dwDepth
@@ -994,7 +1075,11 @@ impl LevelMaker {
             let mut d = r.desc.clone();
             d.dwWidth = w;
             d.dwHeight = h;
-            d.lPitch_dwLinearSize = surface_pitch(w, self.bytes_per_pixel);
+            d.lPitch_dwLinearSize = match dxt_block_bytes(&d.ddpfPixelFormat) {
+                // Each level's own blocks (Wine: ddraw_texture_init, the level's slice pitch).
+                Some(block) => dxt_linear_size(w, h, block),
+                None => surface_pitch(w, self.bytes_per_pixel),
+            };
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
             if d.ddsCaps.dwCaps.contains(DDSCAPS::MIPMAP) {
@@ -1105,6 +1190,7 @@ impl DirectDraw {
             holder: None,
             user_memory: false,
             locked: false,
+            lock_readonly: false,
             is_lost: false,
             mode_format: None,
             lod: 0,
@@ -1112,6 +1198,7 @@ impl DirectDraw {
             private: Default::default(),
             overlay: None,
             explicit: Vec::new(),
+            extra_parents: Vec::new(),
             attached_by: None,
             detach_extra: PerIface::default(),
             ring_root: None,
@@ -1216,6 +1303,9 @@ pub struct Surface {
     pub user_memory: bool,
     /// Between Lock and Unlock.
     pub locked: bool,
+    /// That Lock was DDLOCK_READONLY: its Unlock leaves the GPU copy current (Wine: a
+    /// read-only map invalidates no location).
+    pub lock_readonly: bool,
     /// Lost to a display mode change until Restore (Wine: surface->is_lost; see
     /// DirectDraw::mode_changed and surface::is_lost).
     pub is_lost: bool,
@@ -1236,6 +1326,12 @@ pub struct Surface {
     /// on the interface it was attached through (`attached_by`).
     pub explicit: Vec<Rc<RefCell<Surface>>>,
     pub attached_by: Option<u32>,
+    /// A Z-buffer's attachments after the first (`primary`, `attached_by`): Windows lets one
+    /// Z-buffer serve several render targets (ddraw2.c test_edge_antialiasing 12379, ddraw4.c
+    /// 14504; todo_wine, Wine's first_attached check refuses it). Each is the surface it is
+    /// attached to (and that surface's `addr`) and the interface that attached it, which holds
+    /// a reference.
+    pub extra_parents: Vec<(std::rc::Weak<RefCell<Surface>>, u32, u32)>,
     /// References DeleteAttachedSurface added on this surface as the ring's next (Windows'
     /// extra reference, surface::delete_attached_surface_inner), by interface. The program
     /// never took them, so its flip chain's root still frees an implicit back buffer holding
@@ -1305,10 +1401,29 @@ impl Surface {
     /// The bytes from one row to the next: the description's pitch (SetSurfaceDesc may give one
     /// wider than the row, kept as Wine keeps it: dlls/wined3d/texture.c
     /// wined3d_texture_update_desc), else the row's bytes.
+    /// A DXTn surface's description holds its linear size there, not a pitch: its rows are
+    /// rows of 4x4 blocks (dxt_pitch; see `rows`).
     pub fn stride(&self) -> u32 {
+        if let Some(block) = self.dxt_block() {
+            return dxt_pitch(self.width, block);
+        }
         match self.desc.lPitch_dwLinearSize {
             0 => self.width.saturating_mul(self.bytes_per_pixel),
             p => p,
+        }
+    }
+
+    /// A DXTn surface's 4x4 block bytes (DXT1 8, DXT2-5 16), else None.
+    pub fn dxt_block(&self) -> Option<u32> {
+        dxt_block_bytes(&self.desc.ddpfPixelFormat)
+    }
+
+    /// The rows of `stride()` bytes the pixels take: the height, for a DXTn surface its 4x4
+    /// block rows (Wine: slice_pitch = row_pitch x blocks down).
+    pub fn rows(&self) -> u32 {
+        match self.dxt_block() {
+            Some(_) => self.height.div_ceil(4),
+            None => self.height,
         }
     }
 
@@ -1316,8 +1431,8 @@ impl Surface {
         match self.pixels {
             Some(addr) => addr,
             None => {
-                // Rows a pitch apart (surface_pitch).
-                let size = self.stride().saturating_mul(self.height);
+                // Rows a pitch apart (surface_pitch), a DXTn surface's block rows.
+                let size = self.stride().saturating_mul(self.rows());
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
                 // A new surface reads as zeros, as on Windows and Wine (ddraw1.c
                 // test_cross_device_blt 11465-11480: an untouched surface's pixel is 0; Wine's
@@ -1467,7 +1582,7 @@ impl Surface {
         let addr = self.pixels?;
         let row = self.width.saturating_mul(self.bytes_per_pixel) as usize;
         let stride = self.stride() as usize;
-        let height = self.height as usize;
+        let height = self.rows() as usize;
         if stride == row {
             return crate::guest::bytes(mem, addr, row.saturating_mul(height)).map(Into::into);
         }
@@ -1808,6 +1923,12 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     if dcs.iter().any(|&(s, _)| s == surface.addr) {
         return DD::ERR_DCALREADYCREATED;
     }
+    // A DXTn format has no GDI view (Wine: DXTn has no DDI format, so wined3d_texture_create_dc
+    // makes no DC ("Cannot create a DC for format"), wined3d_texture_get_dc fails with
+    // WINED3DERR_INVALIDCALL, which ddraw_surface7_GetDC answers DDERR_CANTCREATEDC).
+    if surface.dxt_block().is_some() {
+        return DD::ERR_CANTCREATEDC;
+    }
     let pixels = surface.lock(&mut ctx.memory);
     let bmp = surface_bitmap(&surface, pixels, primary_palette);
     let hdc = gdi32::lock().new_memory_dc(bmp);
@@ -2057,6 +2178,7 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
             2 => CreateMode::EmulationOnly,
             _ => CreateMode::Default,
         },
+        created_as_v7: iface == DdIface::V7,
         ..Default::default()
     };
     dd.ifaces.set(iface, addr);
@@ -2065,6 +2187,15 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
 
     ctx.memory.write(lplpDD, addr);
     DD::OK
+}
+
+/// Whether the current DirectDraw object was made as IDirectDraw7 (DirectDrawCreateEx).
+pub fn current_created_as_v7() -> bool {
+    state()
+        .ddraw
+        .borrow()
+        .as_ref()
+        .is_some_and(|d| d.created_as_v7)
 }
 
 /// A new COM object for one interface of the DirectDraw object, or None (logged as faked)
@@ -2102,6 +2233,18 @@ pub fn ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
     }
     let addr = new_ddraw_iface(ctx, iface)?;
     state().ddraw.borrow_mut().as_mut()?.ifaces.set(iface, addr);
+    Some(addr)
+}
+
+/// Interface `iface` of the DirectDraw object `this` is an interface of (the live one or one a
+/// newer DirectDraw replaced), made on first use. None: `this` is no DirectDraw object.
+pub fn ddraw_iface_on(ctx: &mut Context, this: u32, iface: DdIface) -> Option<u32> {
+    let have = state().get_ddraw(this)?.ifaces.at(iface);
+    if have != 0 {
+        return Some(have);
+    }
+    let addr = new_ddraw_iface(ctx, iface)?;
+    state().get_ddraw(this)?.ifaces.set(iface, addr);
     Some(addr)
 }
 
@@ -2290,8 +2433,12 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
         return hr as u32;
     }
     let v7 = ctx.memory.read::<u32>(ppv);
+    // Wine: dlls/ddraw/main.c CF_CreateDirectDraw passes riid to DDRAW_Create, so only an
+    // IDirectDraw7 request makes an object without legacy lighting.
+    let as_v7 = crate::Ptr::<GUID>::new(riid).read(&ctx.memory) == Some(IID_IDIRECTDRAW7);
     if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
         dd.initialized = false;
+        dd.created_as_v7 = as_v7;
     }
     let hr = ddraw_query_interface(ctx, v7, riid, ppv);
     ddraw_release(v7);

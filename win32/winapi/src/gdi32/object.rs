@@ -62,6 +62,8 @@ pub enum Object {
     Palette(Vec<u32>),
     /// A region (regions.rs).
     Region(crate::region::Region),
+    /// A closed metafile, WMF or EMF (metafile.rs).
+    Metafile(std::sync::Arc<super::metafile::MetafileBits>),
 }
 
 impl Object {
@@ -322,6 +324,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         }
         return false;
     }
+    super::metafile::forget_object(&mut state, ho);
     let selected = state
         .dcs
         .iter()
@@ -431,6 +434,10 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // A new DC's brush, handed back by its first brush selection (before the lock: GetStockObject
     // takes it).
     let white = GetStockObject(ctx, Ok(GetStockObjectArg::WHITE_BRUSH));
+    // Likewise its pen, the stock BLACK_PEN (Wine: dlls/win32u/dc.c set_initial_dc_state;
+    // gdi32 tests gdiobj.c 60-63: the first pen selection answers it).
+    let black = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
+    super::metafile::note_unrecorded(hdc, true);
     let state = &mut *gdi32::lock();
     if state.dcs.get(hdc).is_none() {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -455,7 +462,7 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Pen(pen) => {
             let prev = dc.pen.0;
             dc.pen = (h, pen.clone());
-            prev
+            if prev.is_null() { black } else { prev }
         }
         // Wine: dlls/win32u/brush.c NtGdiSelectBrush: the previous brush (PatBlt fills with it).
         Object::Brush(_) => {
@@ -466,6 +473,8 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),
         Object::Region(r) => super::select_region(hdc, r),
+        // A metafile isn't selected (Wine: no select function for OBJ_METAFILE).
+        Object::Metafile(_) => HGDIOBJ::null(),
     }
 }
 
@@ -482,10 +491,11 @@ pub(crate) fn default_palette() -> HGDIOBJ {
             0xc0dcc0, 0xf0caa6, 0xf0fbff, 0xa4a0a0, 0x808080, 0x0000ff, 0x00ff00, 0x00ffff,
             0xff0000, 0xff00ff, 0xffff00, 0xffffff,
         ];
-        gdi32::lock()
-            .objects
-            .add(Object::Palette(STATIC.to_vec()))
-            .to_raw()
+        let h = gdi32::lock().objects.add(Object::Palette(STATIC.to_vec()));
+        // A stock object from the start, whoever makes it first (GetStockObject, or a DC's
+        // palette asked for): DeleteObject keeps it (issue 1861).
+        make_stock(h);
+        h.to_raw()
     });
     HGDIOBJ::from_raw(raw)
 }
@@ -599,6 +609,10 @@ pub fn SetPaletteEntries(
 /// DC took an entry; the entries outlived their DCs).
 #[win32_derive::dllexport]
 pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
+    // A metafile DC records it; a WMF DC answers TRUE (metafile.rs).
+    if let Some(r) = super::metafile::record_select_palette(hdc, hpal) {
+        return HGDIOBJ::from_raw(r);
+    }
     {
         let gdi = gdi32::lock();
         if !matches!(gdi.objects.get(hpal), Some(Object::Palette(_))) || gdi.dcs.get(hdc).is_none()
@@ -644,6 +658,16 @@ pub(crate) fn dc_palette_rgb(hdc: HDC, index: u16) -> u32 {
     }
 }
 
+/// The palette `hdc` has selected, None for the default palette (or no DC).
+pub(crate) fn dc_selected_palette(hdc: HDC) -> Option<HGDIOBJ> {
+    SELECTED_PALETTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(dc, _)| *dc == hdc)
+        .map(|&(_, p)| p)
+}
+
 /// DC `hdc` is gone (DeleteDC, ReleaseDC): its palette is no longer selected.
 pub(crate) fn forget_dc_palette(hdc: HDC) {
     SELECTED_PALETTES
@@ -654,9 +678,11 @@ pub(crate) fn forget_dc_palette(hdc: HDC) {
 
 /// How many entries of the selected palette changed the system palette: none (the screen's
 /// colors are DirectDraw's palette, or true color).
+// Wine: dlls/gdi32/objects.c RealizePalette (METADC_RealizePalette, EMFDC_RealizePalette)
 #[win32_derive::dllexport]
-pub fn RealizePalette(_ctx: &mut Context, _hdc: HDC) -> u32 {
-    0
+pub fn RealizePalette(_ctx: &mut Context, hdc: HDC) -> u32 {
+    // A metafile DC records it: WMF answers TRUE, EMF 0 (metafile.rs).
+    super::metafile::record_realize_palette(hdc).unwrap_or(0)
 }
 
 #[cfg(test)]

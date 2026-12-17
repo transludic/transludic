@@ -18,6 +18,8 @@ struct Image {
     host: std::path::PathBuf,
     base: u32,
     refs: u32,
+    /// GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_PIN): never unmapped.
+    pinned: bool,
 }
 
 static IMAGES: Mutex<Vec<Image>> = Mutex::new(Vec::new());
@@ -32,6 +34,15 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Image>> {
 /// host::fs::generation() then. A file created, deleted or renamed since is read again (Wine's
 /// loader test deletes and rewrites the same name; review of k32-fixes7 071dd0f0).
 static REFUSED: Mutex<Vec<(String, u32, u64)>> = Mutex::new(Vec::new());
+
+/// How many refusals are remembered for `full` (tests: a retry adds none).
+#[cfg(test)]
+pub(super) fn refusals_of(full_suffix: &str) -> usize {
+    refused()
+        .iter()
+        .filter(|(p, _, _)| p.to_ascii_lowercase().ends_with(full_suffix))
+        .count()
+}
 
 fn refused() -> std::sync::MutexGuard<'static, Vec<(String, u32, u64)>> {
     REFUSED
@@ -176,6 +187,11 @@ pub(super) fn module_handle(name: &str) -> Option<u32> {
         .map(|i| i.base)
 }
 
+/// The bases of the images loaded from files, in load order (toolhelp's module list).
+pub(super) fn bases() -> Vec<u32> {
+    images().iter().map(|i| i.base).collect()
+}
+
 /// The Windows path of the image loaded at `base`.
 pub(super) fn path_of(base: u32) -> Option<String> {
     images()
@@ -184,24 +200,47 @@ pub(super) fn path_of(base: u32) -> Option<String> {
         .map(|i| i.path.clone())
 }
 
+/// GetModuleHandleEx of an image loaded from a file: one reference more (LdrAddRefDll), or
+/// with `pin` loaded for good (LDR_ADDREF_DLL_PIN). False when `base` isn't one.
+// Wine: dlls/ntdll/loader.c LdrAddRefDll
+pub(super) fn add_ref(base: u32, pin: bool) -> bool {
+    let mut images = images();
+    let Some(img) = images.iter_mut().find(|i| i.base == base) else {
+        return false;
+    };
+    if pin {
+        img.pinned = true;
+    } else {
+        img.refs = img.refs.saturating_add(1);
+    }
+    true
+}
+
 /// FreeLibrary of an image loaded from a file: Some(true) when `base` is one (unmapped at its
 /// last reference), None when it isn't.
-pub(super) fn free(base: u32) -> Option<bool> {
+pub(super) fn free(mem: &mut runtime::Memory, base: u32) -> Option<bool> {
     let mut images = images();
     let i = images.iter().position(|i| i.base == base)?;
     let img = images.get_mut(i)?;
     img.refs = img.refs.saturating_sub(1);
-    if img.refs == 0 {
+    if img.refs == 0 && !img.pinned {
         let img = images.remove(i);
         drop(images);
+        {
+            // Off PEB->LdrData's lists (Windows: LdrUnloadDll).
+            let state = super::lock();
+            super::ldr::remove(mem, &state.process_heap, state.ldr_data, img.base);
+        }
         super::state::mappings().remove(img.base, &desc(&img.path));
     }
     Some(true)
 }
 
 /// LoadLibrary of a DLL file on disk: Some(handle) when the file was found (0 and the last
-/// error when it can't be loaded), None when no candidate file exists.
-pub(super) fn load(ctx: &mut runtime::Context, name: &str) -> Option<u32> {
+/// error when it can't be loaded), None when no candidate file exists. `dont_resolve`:
+/// LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES, which maps an image with code too, running
+/// none of it and resolving no imports (kernel32 tests loader.c 2437-2456).
+pub(super) fn load(ctx: &mut runtime::Context, name: &str, dont_resolve: bool) -> Option<u32> {
     for full in candidates(name) {
         {
             let mut images = images();
@@ -216,8 +255,11 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str) -> Option<u32> {
         {
             let mut refused = refused();
             refused.retain(|&(_, _, g)| g == generation);
+            // (A file refused for its code, ERROR_MOD_NOT_FOUND, may still load without
+            // resolving; any other refusal stands.)
             if let Some(&(_, err, _)) = refused
                 .iter()
+                .filter(|&&(_, err, _)| !(dont_resolve && err == ERROR_MOD_NOT_FOUND))
                 .find(|(p, _, _)| p.eq_ignore_ascii_case(&full))
             {
                 super::set_last_error(err);
@@ -227,11 +269,15 @@ pub(super) fn load(ctx: &mut runtime::Context, name: &str) -> Option<u32> {
         let Ok(data) = host::fs::read(super::resolve_path(&full)) else {
             continue;
         };
-        return Some(match map(ctx, &full, &data) {
+        return Some(match map(ctx, &full, &data, dont_resolve) {
             Ok(base) => base,
             Err(err) => {
-                if err != ERROR_NOT_ENOUGH_MEMORY {
-                    refused().push((full.clone(), err, generation));
+                let mut refused = refused();
+                let known = refused
+                    .iter()
+                    .any(|(p, e, _)| *e == err && p.eq_ignore_ascii_case(&full));
+                if err != ERROR_NOT_ENOUGH_MEMORY && !known {
+                    refused.push((full.clone(), err, generation));
                 }
                 super::set_last_error(err);
                 0
@@ -265,6 +311,11 @@ struct Headers {
     resources: (u32, u32),
     /// (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData)
     sections: Vec<(u32, u32, u32, u32)>,
+}
+
+/// A 32-bit PE image's preferred base (OptionalHeader.ImageBase), if `d` is one.
+pub(super) fn image_base_of(d: &[u8]) -> Option<u32> {
+    parse(d).map(|h| h.image_base)
 }
 
 fn parse(d: &[u8]) -> Option<Headers> {
@@ -357,11 +408,16 @@ pub(super) fn file_has_resource(
 }
 
 /// Map the image file `data` (at Windows path `full`): its base, or the error to set.
-fn map(ctx: &mut runtime::Context, full: &str, data: &[u8]) -> Result<u32, u32> {
+fn map(
+    ctx: &mut runtime::Context,
+    full: &str,
+    data: &[u8],
+    dont_resolve: bool,
+) -> Result<u32, u32> {
     let Some(h) = parse(data) else {
         return Err(ERROR_BAD_EXE_FORMAT);
     };
-    if h.entry != 0 || h.imports != 0 {
+    if !dont_resolve && (h.entry != 0 || h.imports != 0) {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
@@ -431,7 +487,29 @@ fn map(ctx: &mut runtime::Context, full: &str, data: &[u8]) -> Result<u32, u32> 
         host: super::resolve_path(full),
         base,
         refs: 1,
+        pinned: false,
     });
+    {
+        // On PEB->LdrData's lists (ldr.rs), TlsIndex 0: no TLS is set up.
+        let state = super::lock();
+        let module = super::ldr::Module {
+            base,
+            size,
+            entry_point: if h.entry == 0 {
+                0
+            } else {
+                base.wrapping_add(h.entry)
+            },
+            path: full,
+            dll: true,
+        };
+        super::ldr::add(
+            &mut ctx.memory,
+            &state.process_heap,
+            state.ldr_data,
+            &module,
+        );
+    }
     log::info!("LoadLibrary({full}): data-only image at {base:#x} ({size:#x} bytes)");
     Ok(base)
 }

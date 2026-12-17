@@ -31,6 +31,8 @@ mod tests_farcall;
 #[cfg(test)]
 mod tests_farptr;
 #[cfg(test)]
+mod tests_lss;
+#[cfg(test)]
 mod tests_outs;
 #[cfg(test)]
 mod tests_outs16;
@@ -38,6 +40,8 @@ mod tests_outs16;
 mod tests_realmode;
 #[cfg(test)]
 mod tests_smc;
+#[cfg(test)]
+mod tests_smcflow;
 #[cfg(test)]
 mod tests_tcdos;
 #[cfg(test)]
@@ -163,6 +167,21 @@ fn set_reg64(r: iced_x86::Register, expr: String) -> String {
 
 fn reg_name(r: iced_x86::Register) -> String {
     format!("{r:?}").to_ascii_lowercase()
+}
+
+/// LOOP/LOOPE/LOOPNE with a 16-bit address size, which count in CX (Intel SDM vol. 2A,
+/// LOOP/LOOPcc; runtime interp_isa.rs has the same test).
+fn loop_counts_cx(instr: &iced_x86::Instruction) -> bool {
+    use iced_x86::Code::*;
+    matches!(
+        instr.code(),
+        Loop_rel8_16_CX
+            | Loop_rel8_32_CX
+            | Loope_rel8_16_CX
+            | Loope_rel8_32_CX
+            | Loopne_rel8_16_CX
+            | Loopne_rel8_32_CX
+    )
 }
 
 fn instr_name(instr: &iced_x86::Instruction) -> String {
@@ -591,6 +610,17 @@ impl<'a> CodeGen<'a> {
         let mut d = iced_x86::Decoder::with_ip(16, bytes, 0, iced_x86::DecoderOptions::NONE);
         let i = d.decode();
         Some(d.get_constant_offsets(&i))
+    }
+
+    /// The first immediate of a patched instruction (smc_offsets/smc_offsets16), read from
+    /// guest memory as `typ`; None when it isn't patched (the immediate is baked). For the
+    /// generators that don't go through get_op (int, in/out imm8, real-mode ret; issue 1766).
+    fn patched_imm(&self, instr: &iced_x86::Instruction, typ: &str) -> Option<String> {
+        let co = self
+            .smc_offsets(instr)
+            .or_else(|| self.smc_offsets16(instr))?;
+        co.has_immediate()
+            .then(|| Self::smc_read(instr, co.immediate_offset(), typ))
     }
 
     /// A patchable constant: the bytes at `offset` within the instruction, as `typ`.

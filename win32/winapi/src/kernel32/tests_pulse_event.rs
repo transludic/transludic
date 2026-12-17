@@ -79,15 +79,30 @@ fn pulse_with_no_waiter_leaves_it_reset() {
     );
 }
 
-/// Whether the wait `w` on [ev] takes a pulse now.
-fn takes(w: &PulseWait, ev: HANDLE) -> bool {
-    let mut k = lock();
-    k.objects.get_mut(ev).is_some_and(|o| w.take(0, o))
+/// Thread `tid`'s registration as a waiter on `hs` (as a blocked wait makes).
+fn waiter(tid: u32, hs: &[HANDLE]) -> EventWaiter<'_> {
+    let w = EventWaiter { tid, handles: hs };
+    w.register(&mut lock());
+    w
+}
+
+/// Whether event `ev` released thread `tid` (handed it a grant); takes the grant.
+fn takes(tid: u32, ev: HANDLE) -> bool {
+    match lock().objects.get_mut(ev) {
+        Some(Object::Event(e)) => e.take_grant(tid).is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `ev` is signalled (a zero wait by a thread that isn't waiting on it).
+fn signalled(ctx: &mut Context, ev: HANDLE) -> bool {
+    WaitForSingleObject(ctx, ev, 0) == WAIT_OBJECT_0
 }
 
 /// Two pulses of an auto-reset event with two threads waiting release both: each pulse wakes
-/// one (Wine: server/event.c pulse_event -> wake_up(obj, 1) per pulse), however late the
-/// waiters get their turn. The second pulse used to overwrite the first's release.
+/// one (Wine: server/event.c PULSE_EVENT -> set_event wakes the first waiter, whose wait resets
+/// it), however late the waiters get their turn. The second pulse used to overwrite the first's
+/// release.
 #[test]
 fn two_auto_pulses_release_two_waiters() {
     in_own_process(
@@ -97,19 +112,21 @@ fn two_auto_pulses_release_two_waiters() {
             init_state(0, 0..0);
             let ctx = &mut ctx;
             let ev = CreateEventA(ctx, Ptr::new(0), false, false, Ptr::new(0));
-            let w1 = PulseWait::begin(&[ev], false, INFINITE);
-            let w2 = PulseWait::begin(&[ev], false, INFINITE);
+            let hs = [ev];
+            let (w1, w2) = (waiter(21, &hs), waiter(22, &hs));
             assert!(PulseEvent(ctx, ev));
             assert!(PulseEvent(ctx, ev));
-            assert!(takes(&w1, ev));
-            assert!(takes(&w2, ev));
+            assert!(takes(21, ev));
+            assert!(takes(22, ev));
             drop((w1, w2));
+            assert!(!signalled(ctx, ev));
         },
     );
 }
 
-/// A pulse owed to a waiter that left without it (another handle ended its wait) isn't kept
-/// for later waiters: one later auto-reset pulse releases one of two new waiters.
+/// A pulse released a waiter that left without claiming it (MsgWaitForMultipleObjects returned
+/// for its queue): the release isn't handed back or kept for later waiters, and the event stays
+/// reset. One later auto-reset pulse releases one of two new waiters.
 #[test]
 fn an_untaken_pulse_isnt_kept() {
     in_own_process(
@@ -119,21 +136,44 @@ fn an_untaken_pulse_isnt_kept() {
             init_state(0, 0..0);
             let ctx = &mut ctx;
             let ev = CreateEventA(ctx, Ptr::new(0), false, false, Ptr::new(0));
-            let w1 = PulseWait::begin(&[ev], false, INFINITE);
-            let w2 = PulseWait::begin(&[ev], false, INFINITE);
+            let hs = [ev];
+            let (w1, w2) = (waiter(21, &hs), waiter(22, &hs));
             assert!(PulseEvent(ctx, ev));
             drop((w1, w2));
-            let w3 = PulseWait::begin(&[ev], false, INFINITE);
-            let w4 = PulseWait::begin(&[ev], false, INFINITE);
+            assert!(!signalled(ctx, ev), "a pulse leaves nothing signalled");
+            let (w3, w4) = (waiter(23, &hs), waiter(24, &hs));
             assert!(PulseEvent(ctx, ev));
-            assert!(takes(&w3, ev));
-            assert!(!takes(&w4, ev));
+            assert!(takes(23, ev));
+            assert!(!takes(24, ev));
             drop((w3, w4));
+            assert!(!signalled(ctx, ev));
         },
     );
 }
 
-/// A manual-reset pulse releases every waiter, twice over too.
+/// Unlike a pulse's, a SetEvent signal handed to a waiter that left without claiming it goes
+/// back to the event: to the next waiter (main's hand-back, EventWaiter's drop).
+#[test]
+fn an_untaken_set_is_handed_on() {
+    in_own_process(
+        concat!(module_path!(), "::an_untaken_set_is_handed_on"),
+        || {
+            let mut ctx = context_of(0x20_0000);
+            init_state(0, 0..0);
+            let ctx = &mut ctx;
+            let ev = CreateEventA(ctx, Ptr::new(0), false, false, Ptr::new(0));
+            let hs = [ev];
+            let (w1, w2) = (waiter(21, &hs), waiter(22, &hs));
+            assert!(SetEvent(ctx, ev));
+            drop(w1);
+            assert!(takes(22, ev));
+            drop(w2);
+            assert!(!signalled(ctx, ev));
+        },
+    );
+}
+
+/// A manual-reset pulse releases every waiter, once, and leaves the event reset.
 #[test]
 fn manual_pulses_release_every_waiter() {
     in_own_process(
@@ -143,12 +183,42 @@ fn manual_pulses_release_every_waiter() {
             init_state(0, 0..0);
             let ctx = &mut ctx;
             let ev = CreateEventA(ctx, Ptr::new(0), true, false, Ptr::new(0));
-            let w1 = PulseWait::begin(&[ev], false, INFINITE);
-            let w2 = PulseWait::begin(&[ev], false, INFINITE);
+            let hs = [ev];
+            let (w1, w2) = (waiter(21, &hs), waiter(22, &hs));
             assert!(PulseEvent(ctx, ev));
             assert!(PulseEvent(ctx, ev));
-            assert!(takes(&w1, ev));
-            assert!(takes(&w2, ev));
+            assert!(!signalled(ctx, ev));
+            assert!(takes(21, ev));
+            assert!(takes(22, ev));
+            assert!(!takes(21, ev), "one release per wait");
+            drop((w1, w2));
+            assert!(!signalled(ctx, ev));
+        },
+    );
+}
+
+/// A suspended waiter misses a pulse (Wine: server/thread.c check_wait fails for a suspended
+/// thread, and the event is reset before it is resumed); it stays registered for the next one.
+#[test]
+fn a_suspended_waiter_misses_the_pulse() {
+    in_own_process(
+        concat!(module_path!(), "::a_suspended_waiter_misses_the_pulse"),
+        || {
+            let mut ctx = context_of(0x20_0000);
+            init_state(0, 0..0);
+            let ctx = &mut ctx;
+            ctx.thread_id = MAIN;
+            let ev = CreateEventA(ctx, Ptr::new(0), true, false, Ptr::new(0));
+            let t = lock().objects.add(Object::thread(22, false));
+            let hs = [ev];
+            let (w1, w2) = (waiter(21, &hs), waiter(22, &hs));
+            assert_eq!(crate::kernel32::SuspendThread(ctx, t), 0);
+            assert!(PulseEvent(ctx, ev));
+            assert!(takes(21, ev));
+            assert!(!takes(22, ev), "the suspended waiter isn't released");
+            assert_eq!(crate::kernel32::ResumeThread(ctx, t), 1);
+            assert!(PulseEvent(ctx, ev));
+            assert!(takes(22, ev), "still waiting: the next pulse releases it");
             drop((w1, w2));
         },
     );
@@ -177,11 +247,12 @@ fn an_alertable_wait_takes_its_pulse_before_an_apc() {
                 *c.borrow_mut() = Some(Box::new(move |_, _, _| seen.set(seen.get() + 1)))
             });
             let ev = CreateEventA(ctx, Ptr::new(0), false, false, Ptr::new(0));
-            let w = PulseWait::begin(&[ev], false, 1000);
+            let hs = [ev];
+            let w = waiter(MAIN, &hs);
             assert!(PulseEvent(ctx, ev));
             crate::kernel32::queue(MAIN, CALLBACK_A, vec![0; 5]);
-            let held = WaitRefs::take(&[ev]);
-            let r = wait_handles_held(ctx, &[ev], false, 1000, true, held, Some(&w));
+            let held = WaitRefs::take(&hs);
+            let r = wait_handles_held(ctx, &hs, false, 1000, true, held, Some(&w));
             drop(w);
             assert_eq!(r, WAIT_OBJECT_0);
             assert_eq!(ran.get(), 0);

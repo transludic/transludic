@@ -1,4 +1,5 @@
-//! Window hooks: the chains SetWindowsHookEx builds and calling them (WH_CBT so far).
+//! Window hooks: the chains SetWindowsHookEx builds and calling them (WH_CBT, and WH_MOUSE_LL for
+//! injected mouse input).
 // provenance-default: wine-informed
 
 use runtime::{Cont, Context};
@@ -143,6 +144,37 @@ pub(crate) fn call_hooks(ctx: &mut Context, id: i32, code: i32, w: u32, l: u32) 
         return 0;
     }
     call_from(ctx, chain, 0, code, w, l)
+}
+
+/// Wine: server/queue.c send_hook_ll_message and dlls/win32u/hook.c call_hooks: a low-level hook
+/// (WH_KEYBOARD_LL, WH_MOUSE_LL) is global and runs on the thread that installed it. The ones
+/// this thread installed, newest first (empty with none, so a caller can skip building its
+/// arguments).
+pub(crate) fn ll_chain(ctx: &Context, id: i32) -> Vec<u32> {
+    let me = ctx.thread_id;
+    let (mine, others) = with_table(|t| {
+        let global = || t.hooks.iter().filter(|h| h.id == id && h.tid == 0);
+        let mine = global()
+            .filter(|h| h.owner == me)
+            .map(|h| h.handle)
+            .collect::<Vec<_>>();
+        (mine, global().any(|h| h.owner != me))
+    });
+    if others {
+        // (Wine sends the hook message to the installing thread and waits for its reply.)
+        crate::faked::faked!(
+            "user32",
+            "low-level hook installed by another thread: not called for this thread's input"
+        );
+    }
+    mine
+}
+
+/// Call a chain from `ll_chain` with HC_ACTION (Wine: the hook thread's call_hooks for a
+/// MSG_HOOK_LL message); 0 with an empty chain.
+pub(crate) fn call_ll_hooks(ctx: &mut Context, chain: Vec<u32>, w: u32, l: u32) -> u32 {
+    const HC_ACTION: i32 = 0;
+    call_from(ctx, chain, 0, HC_ACTION, w, l)
 }
 
 /// Whether the first hook of `id` for this thread is a Unicode one (SetWindowsHookExW), for

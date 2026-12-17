@@ -173,6 +173,50 @@ pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, 
     Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
 
+/// The process's modules as (base, size, path), for toolhelp's module list: the program, its
+/// loaded translated DLLs, the DLLs loaded from files, then the builtin DLLs, each once. A
+/// builtin has no image in guest memory: its base is its handle, its size 0 (faked, as
+/// K32GetModuleInformation's).
+pub(super) fn module_list(ctx: &Context) -> Vec<(u32, u32, String)> {
+    let image_base = lock().image_base;
+    let mut bases = vec![image_base];
+    bases.extend(
+        crate::program::bases()
+            .into_iter()
+            .filter(|&b| crate::program::find_by_base(b).is_some_and(crate::program::is_loaded)),
+    );
+    bases.extend(super::image_file::bases());
+    let builtins: Vec<u32> = {
+        let k = lock();
+        (0..0x1_0000u32)
+            .map(|i| MODULE_HANDLE_BASE.wrapping_add(i))
+            .take_while(|&h| k.dlls.module_name(h).is_some())
+            .collect()
+    };
+    if !builtins.is_empty() {
+        crate::faked::faked!(
+            "kernel32",
+            "toolhelp module list: a builtin DLL's base is its handle and its size 0 (no image)"
+        );
+    }
+    bases.extend(builtins);
+    let mut out: Vec<(u32, u32, String)> = Vec::new();
+    for base in bases {
+        if base == 0 || out.iter().any(|(b, _, _)| *b == base) {
+            continue;
+        }
+        let Some(path) = module_path(base) else {
+            continue;
+        };
+        let size = crate::program::find_by_base(base)
+            .map(|d| d.size)
+            .or_else(|| image_info(ctx, base).map(|(size, _)| size))
+            .unwrap_or(0);
+        out.push((base, size, path.into_owned()));
+    }
+    out
+}
+
 /// Whether `hModule` (not NULL) is a loaded module: the program, one of its DLLs or a builtin.
 pub(crate) fn module_known(hModule: HMODULE) -> bool {
     hModule != 0 && module_path(hModule).is_some()
@@ -267,7 +311,7 @@ fn module_handle(name: Option<String>) -> HMODULE {
         };
     }
     match kernel32.dlls.module_handle(&name) {
-        Some(handle) => handle,
+        Some(handle) => builtin_if_loaded(handle, &normalize_module_name(&name)),
         None => {
             warn_once(format!("GetModuleHandle({name}): not loaded"));
             0
@@ -310,7 +354,7 @@ pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
         return kernel32.image_base;
     };
     match kernel32.dlls.module_handle(&name) {
-        Some(handle) => handle,
+        Some(handle) => builtin_if_loaded(handle, &normalize_module_name(&name)),
         None => {
             warn_once(format!("GetModuleHandleA({name}): not loaded"));
             0
@@ -380,9 +424,24 @@ fn log_lookup(line: String) {
 }
 
 fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
+    load_library_ex(ctx, filename, false)
+}
+
+/// LoadLibrary, or with `dont_resolve` LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES): a DLL file
+/// on disk is mapped although it has code, and none of it runs (image_file::load).
+pub(super) fn load_library_ex(ctx: &mut Context, filename: &str, dont_resolve: bool) -> HMODULE {
     // A translated module of the program: run its DllMain (with no lock held).
     match crate::program::load(ctx, filename) {
         Some(Ok(base)) => {
+            if dont_resolve {
+                // A translated DLL's imports are bound when it's translated, and it's set up
+                // whole: Windows would run none of it (DONT_RESOLVE_DLL_REFERENCES).
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "LoadLibraryEx DONT_RESOLVE_DLL_REFERENCES of a translated DLL: its DllMain runs and its imports are bound (loaded as LoadLibrary)"
+                );
+            }
             log_lookup(lookup_line("LoadLibrary", None, filename, base));
             return base;
         }
@@ -396,8 +455,9 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
         None => {}
     }
     let addr = lock().dlls.load_library(filename);
+    count_builtin_load(addr);
     if addr == 0
-        && let Some(h) = super::image_file::load(ctx, filename)
+        && let Some(h) = super::image_file::load(ctx, filename, dont_resolve)
     {
         // A data-only DLL file on disk (issue 1570); 0 has its own last error.
         log_lookup(lookup_line("LoadLibrary", None, filename, h));
@@ -451,8 +511,9 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
         return load_library(ctx, &filename);
     }
     let addr = lock().dlls.load_library(&filename);
+    count_builtin_load(addr);
     if addr == 0
-        && let Some(h) = super::image_file::load(ctx, &filename)
+        && let Some(h) = super::image_file::load(ctx, &filename, false)
     {
         // A data-only DLL file on disk (issue 1570); 0 has its own last error.
         log_lookup(lookup_line("LoadLibrary", None, &filename, h));
@@ -469,10 +530,62 @@ pub fn LoadLibraryA(ctx: &mut Context, lpLibFileName: Ptr<u8>) -> HMODULE {
 }
 
 #[win32_derive::dllexport]
-pub fn FreeLibrary(_ctx: &mut Context, hLibModule: HMODULE) -> bool {
+pub fn FreeLibrary(ctx: &mut Context, hLibModule: HMODULE) -> bool {
     // A DLL file loaded from disk counts its references and is unmapped at the last one
-    // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident.
-    super::image_file::free(hLibModule).unwrap_or(true)
+    // (issue 1570; Wine: dlls/ntdll/loader.c LdrUnloadDll). Our other modules are always resident;
+    // a builtin LoadLibrary counted is unloaded as far as GetModuleHandle sees (builtin_refs).
+    if let Some(ok) = super::image_file::free(&mut ctx.memory, hLibModule) {
+        return ok;
+    }
+    if is_builtin_module_handle(hLibModule) {
+        let (name, base) = {
+            let k = lock();
+            (k.dlls.module_name(hLibModule), k.image_base)
+        };
+        if let Some(name) = name {
+            super::builtin_refs::freed(&name, || {
+                super::builtin_refs::program_imports(&ctx.memory, base, &name)
+            });
+        }
+    }
+    true
+}
+
+/// GetModuleHandleEx's reference on module `h` (LdrAddRefDll): a builtin's or a file image's
+/// load count goes up, or with `pin` it stays loaded for good. The program's translated modules
+/// are never unloaded: nothing to count.
+// Wine: dlls/ntdll/loader.c LdrAddRefDll (LDR_ADDREF_DLL_PIN)
+pub(super) fn add_module_ref(h: HMODULE, pin: bool) {
+    if super::image_file::add_ref(h, pin) || !is_builtin_module_handle(h) {
+        return;
+    }
+    if let Some(name) = lock().dlls.module_name(h) {
+        if pin {
+            super::builtin_refs::pin(&name);
+        } else {
+            super::builtin_refs::add_ref(&name);
+        }
+    }
+}
+
+/// LoadLibrary found builtin `addr` (0: none): count the reference (builtin_refs).
+fn count_builtin_load(addr: HMODULE) {
+    if addr == 0 || !is_builtin_module_handle(addr) {
+        return;
+    }
+    if let Some(name) = lock().dlls.module_name(addr) {
+        super::builtin_refs::loaded(&name);
+    }
+}
+
+/// GetModuleHandle's answer for builtin `handle` named `name` (normalized): NULL with
+/// ERROR_MOD_NOT_FOUND once FreeLibrary has unloaded it (builtin_refs).
+fn builtin_if_loaded(handle: HMODULE, name: &str) -> HMODULE {
+    if super::builtin_refs::is_unloaded(name) {
+        super::set_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    handle
 }
 
 // Wine: dlls/kernelbase/loader.c GetProcAddress (a name pointer below 0x10000 is an ordinal,
@@ -495,6 +608,7 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         ));
         if addr == 0 {
             super::set_last_error(ERROR_PROC_NOT_FOUND);
+            crate::crash::note_null_proc(ctx, m.path, &name);
             warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): no such export"
             ));
@@ -537,6 +651,7 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
                 "GetProcAddress on a data-only DLL file LoadLibrary mapped: its exports aren't resolved (ERROR_PROC_NOT_FOUND)"
             );
         }
+        crate::crash::note_null_proc(ctx, dll.as_deref().unwrap_or("?"), &name);
         let known = hModule == 0 || dll.is_some() || image;
         super::set_last_error(if known {
             ERROR_PROC_NOT_FOUND

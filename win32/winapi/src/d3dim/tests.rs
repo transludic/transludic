@@ -15,14 +15,21 @@ use crate::ddraw::{DirectDrawCreate, IDirectDraw, IDirectDrawSurface};
 use crate::test_util::{context_with, in_own_process};
 
 mod color_key;
+mod depth_readback;
+mod device3;
+mod flat_shading;
+mod flip_texture;
+mod legacy_lighting;
+mod multiple_devices;
+mod p8_software_device;
 
 const WINE: &str = include_str!("wine_probe_d3dim.txt");
 
 /// Lines whose answer differs from Wine's on purpose: the label and the reason.
 const DIVERGENT: &[(&str, &str)] = &[(
-    "eb.copy.flat",
-    "D3DRS_SHADEMODE FLAT isn't applied by the d3d9 backends (d3d9 ignored_render_state: a \
-     faked flag, logged); Wine shades the triangle with its first vertex's color",
+    "vp.GetViewport.size8",
+    "Windows refuses a dwSize other than 44 (DDERR_INVALIDPARAMS; ddraw1.c:1564-1570, \
+     ddraw4.c:1901-1907, Wine todo_wine); Wine copies dwSize bytes",
 )];
 
 // Guest memory: scratch below the stack (0x8000), the heap from 0x10000.
@@ -193,6 +200,7 @@ fn setup_sized(size: u32) -> Context {
         IDirect3DLight::VTABLE = 0x8224;
         IDirect3DTexture::VTABLE = 0x8228;
         IDirect3DTexture2::VTABLE = 0x822c;
+        IDirect3DDevice3::VTABLE = 0x8234;
     }
     ctx
 }
@@ -1739,11 +1747,14 @@ fn d3dim_as_wine() {
 
 /// EnumDevices' descriptions (the probe's ".enum" lines): the order Ramp, RGB, HAL, their sizes,
 /// the flags, color models and texture caps bits each device gets (Wine: enum_devices_d3d3 and
-/// ddraw_d3dcaps1_from_7 on the HAL caps).
+/// ddraw_d3dcaps1_from_7 on the HAL caps), but for the HEL flags where Windows differs
+/// (todo_wine in ddraw1.c/ddraw2.c test_enum_devices_caps_callback): the RGB device's are every
+/// D3DDD_* bit but LINECAPS (0x7df), the HAL device's COLORMODEL | DEVCAPS | TRANSFORMCAPS |
+/// LIGHTINGCAPS | BCLIPPING (0x1f).
 #[test]
-fn enum_device_descs_as_wine() {
+fn enum_device_descs_as_windows() {
     in_own_process(
-        concat!(module_path!(), "::enum_device_descs_as_wine"),
+        concat!(module_path!(), "::enum_device_descs_as_windows"),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -1774,9 +1785,83 @@ fn enum_device_descs_as_wine() {
             let wine: Vec<String> = WINE
                 .lines()
                 .filter(|l| l.split_once(' ').is_some_and(|(k, _)| k.ends_with(".enum")))
-                .map(String::from)
+                .map(|l| {
+                    if l.contains(".enum rgb ") {
+                        l.replace("hel(size 172 flags 0x7ff", "hel(size 172 flags 0x7df")
+                            .replace("hel(size 204 flags 0x7ff", "hel(size 204 flags 0x7df")
+                    } else if l.contains(".enum hal ") {
+                        l.replace("hel(size 172 flags 0x7ff", "hel(size 172 flags 0x1f")
+                            .replace("hel(size 204 flags 0x7ff", "hel(size 204 flags 0x1f")
+                    } else {
+                        l.to_string()
+                    }
+                })
                 .collect();
             assert_eq!(got, wine);
+        },
+    );
+}
+
+/// Windows' descriptions where Wine's differ (todo_wine in ddraw1.c, ddraw2.c and ddraw4.c
+/// test_enum_devices_caps_callback): a software device's HAL description is zero but for
+/// dwSize and the four nested dwSize fields; the RGB HEL's device caps are FLOATTLVERTEX |
+/// EXECUTESYSTEMMEMORY | TLVERTEXSYSTEMMEMORY | TEXTURESYSTEMMEMORY | DRAWPRIMTLVERTEX, plus
+/// SORTINCREASINGZ | SORTEXACT before IDirect3D3, and its flags lack D3DDD_LINECAPS before
+/// IDirect3D3 (ddraw4.c: all eleven); the HAL HEL's device caps are FLOATTLVERTEX, with no light
+/// count, empty primitive caps, no bit depths and nothing past dwMaxVertexCount.
+#[test]
+fn enum_device_descs_software_hal_is_empty() {
+    in_own_process(
+        concat!(module_path!(), "::enum_device_descs_software_hal_is_empty"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            DirectDrawCreate(ctx, 0, OUT, 0);
+            for (version, size) in [
+                (1u32, caps::DESC_V1),
+                (2, caps::DESC_V2),
+                (3, caps::DESC_V3),
+            ] {
+                let words = size as usize / 4;
+                for (g, _, _, hal, hel) in caps::devices(ctx, version, size) {
+                    let at = |d: &caps::Desc, i: usize| d.get(i).copied().unwrap_or(0);
+                    if g != "hal" {
+                        for i in 1..words {
+                            let want = match i {
+                                4 => 8,
+                                7 => 16,
+                                11 | 25 => 56,
+                                _ => 0,
+                            };
+                            assert_eq!(at(&hal, i), want, "v{version} {g} hal word {i}");
+                        }
+                    }
+                    if g == "rgb" {
+                        let (flags, caps) = if version <= 2 {
+                            (0x7df, 0x55b)
+                        } else {
+                            (0x7ff, 0x551)
+                        };
+                        assert_eq!(at(&hel, 1), flags, "v{version} rgb hel flags");
+                        assert_eq!(at(&hel, 3), caps, "v{version} rgb hel devcaps");
+                    }
+                    if g == "hal" {
+                        assert_eq!(at(&hel, 3), 0x1, "v{version} hal hel devcaps");
+                        assert_eq!(at(&hel, 5), 0x1, "transform caps CLIP");
+                        assert_eq!(at(&hel, 6), 1, "bClipping");
+                        assert_eq!(at(&hel, 8), 0xf, "lighting caps");
+                        assert_eq!(at(&hel, 9), 1, "lighting model RGB");
+                        assert_eq!(at(&hel, 42), at(&hal, 42), "max vertex count");
+                        for i in (10..42).chain(43..words) {
+                            let want = match i {
+                                11 | 25 => 56,
+                                _ => 0,
+                            };
+                            assert_eq!(at(&hel, i), want, "v{version} hal hel word {i}");
+                        }
+                    }
+                }
+            }
         },
     );
 }
@@ -2440,6 +2525,71 @@ fn flip_rotates_gpu_copies_with_the_pixels() {
                     "surface {i}: GPU copy didn't follow its pixels"
                 );
             }
+        },
+    );
+}
+
+/// IDirect3D/IDirect3D2::EnumDevices hands the callback Windows' device names and descriptions:
+/// Microsoft's d3dim.dll (sha256 03ad13e2...) keeps them as 256-byte arrays (file offsets
+/// 0x5f57c "Ramp Emulation", 0x5f67c "Microsoft Direct3D Mono(Ramp) Software Emulation",
+/// 0x5f884 "RGB Emulation", 0x5f984 "Microsoft Direct3D RGB Software Emulation", 0x5fb8c
+/// "Direct3D HAL", 0x5fc8c "Microsoft Direct3D Hardware acceleration through Direct3D HAL"),
+/// in the order Ramp (versions 1 and 2), RGB, HAL (ddraw1.c test_enum_devices_caps_callback's
+/// indices). A game's device picker shows these.
+#[test]
+fn enum_devices_names_and_descriptions_as_windows() {
+    use crate::test_util::{CALLBACK_6, ON_CALLBACK};
+    use std::{cell::RefCell, rc::Rc};
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::enum_devices_names_and_descriptions_as_windows"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0) as u32, 0);
+            let dd = r32(ctx, OUT);
+            let seen: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+            let s2 = seen.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                    let cstr = |at: u32| {
+                        let b = &ctx.memory[at..][..256];
+                        String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap()])
+                            .into_owned()
+                    };
+                    s2.borrow_mut().push((cstr(a[2]), cstr(a[1])));
+                    ctx.cpu.regs.eax = 1; // D3DENUMRET_OK
+                }))
+            });
+            let ramp = (
+                "Ramp Emulation",
+                "Microsoft Direct3D Mono(Ramp) Software Emulation",
+            );
+            let rgb = ("RGB Emulation", "Microsoft Direct3D RGB Software Emulation");
+            let hal = (
+                "Direct3D HAL",
+                "Microsoft Direct3D Hardware acceleration through Direct3D HAL",
+            );
+            for iid in ["IID_IDirect3D", "IID_IDirect3D2"] {
+                let at = set_iid(ctx, iid);
+                assert_eq!(IDirectDraw::QueryInterface(ctx, dd, at, OUT) as u32, 0);
+                let d3d = r32(ctx, OUT);
+                seen.borrow_mut().clear();
+                let hr = if iid == "IID_IDirect3D" {
+                    IDirect3D::EnumDevices(ctx, d3d, CALLBACK_6, 0)
+                } else {
+                    IDirect3D2::EnumDevices(ctx, d3d, CALLBACK_6, 0)
+                };
+                assert_eq!(hr as u32, 0, "{iid}");
+                let want: Vec<(String, String)> = [ramp, rgb, hal]
+                    .iter()
+                    .map(|(n, d)| (n.to_string(), d.to_string()))
+                    .collect();
+                assert_eq!(*seen.borrow(), want, "{iid}");
+            }
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
         },
     );
 }

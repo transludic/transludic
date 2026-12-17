@@ -589,6 +589,15 @@ fn set_dc_value(hdc: HDC, invalid: u32, f: impl FnOnce(&mut gdi32::DC) -> u32) -
 // Wine: dlls/gdi32/dc.c SetTextColor (CLR_INVALID for an invalid DC)
 #[win32_derive::dllexport]
 pub fn SetTextColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
+    use super::metafile as mf;
+    let w = mf::color_words(color);
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETTEXTCOLOR, &w),
+        (mf::EMR_SETTEXTCOLOR, &[color]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, CLR_INVALID, |dc| {
         std::mem::replace(&mut dc.text_color, color)
     })
@@ -603,6 +612,15 @@ pub fn GetTextColor(_ctx: &mut Context, hdc: HDC) -> u32 {
 // Wine: dlls/gdi32/dc.c SetBkColor
 #[win32_derive::dllexport]
 pub fn SetBkColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
+    use super::metafile as mf;
+    let w = mf::color_words(color);
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETBKCOLOR, &w),
+        (mf::EMR_SETBKCOLOR, &[color]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, CLR_INVALID, |dc| {
         std::mem::replace(&mut dc.bk_color, color)
     })
@@ -621,6 +639,15 @@ pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    use super::metafile as mf;
+    let m = mode as u32;
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETBKMODE, &[m as u16]),
+        (mf::EMR_SETBKMODE, &[m]),
+    ) {
+        return r as i32;
+    }
     set_dc_value(hdc, 0, |dc| std::mem::replace(&mut dc.bk_mode, mode) as u32) as i32
 }
 
@@ -633,6 +660,17 @@ pub fn GetBkMode(_ctx: &mut Context, hdc: HDC) -> i32 {
 // Wine: dlls/gdi32/dc.c SetTextAlign (GDI_ERROR for an invalid DC)
 #[win32_derive::dllexport]
 pub fn SetTextAlign(_ctx: &mut Context, hdc: HDC, align: u32) -> u32 {
+    use super::metafile as mf;
+    // Wine: dlls/gdi32/metadc.c METADC_SetTextAlign: metadc_param2(HIWORD, LOWORD), a 5-word
+    // record whose rdParm[0] is the low word.
+    let w = [align as u16, (align >> 16) as u16];
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETTEXTALIGN, &w),
+        (mf::EMR_SETTEXTALIGN, &[align]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, GDI_ERROR, |dc| {
         std::mem::replace(&mut dc.text_align, align)
     })
@@ -2462,7 +2500,17 @@ struct Canvas<'a, 'm> {
 
 impl<'a, 'm> Canvas<'a, 'm> {
     fn new(bmp: &'a Bitmap, mem: &'a mut Memory<'m>) -> Self {
-        let clip = (0, 0, bmp.width as i32, bmp.height as i32);
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) and a new memory DC's 1x1
+        // default have no pixels: an empty clip, so nothing writes through guest address 0.
+        let clip = if bmp.pixels == 0 {
+            crate::faked::faked!(
+                "gdi32",
+                "text or fill drawn into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            );
+            (0, 0, 0, 0)
+        } else {
+            (0, 0, bmp.width as i32, bmp.height as i32)
+        };
         let region = super::draw_clip::DrawClip::none();
         Canvas {
             bmp,
@@ -3126,16 +3174,35 @@ const OBJ_PAL: u32 = 5;
 const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
 const OBJ_MEMDC: u32 = 10;
+const OBJ_EXTPEN: u32 = 11;
 
 // Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
 #[win32_derive::dllexport]
 pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+    // A WMF DC isn't a DC to win32u: NtGdiGetDCObject finds none behind its handle, so every
+    // type is NULL (Wine: dlls/gdi32/objects.c GetCurrentObject; metafile.c 4531-4532).
+    if matches!(
+        super::metafile::meta_kind(hdc),
+        Some(super::metafile::MetaKind::Wmf)
+    ) {
+        return HGDIOBJ::null();
+    }
     // A new DC's brush (before the lock: GetStockObject takes it).
-    let white = if type_ == OBJ_BRUSH {
-        gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH))
-    } else {
-        HGDIOBJ::null()
+    let default_obj = match type_ {
+        OBJ_BRUSH => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH)),
+        // A new DC's pen: the stock BLACK_PEN.
+        OBJ_PEN | OBJ_EXTPEN => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::BLACK_PEN)),
+        _ => HGDIOBJ::null(),
     };
+    // The selected palette, the stock DEFAULT_PALETTE for a DC that selected none (Wine:
+    // dlls/win32u/dc.c set_initial_dc_state; dlls/gdi32/objects.c GetCurrentObject OBJ_PAL).
+    // (Before the lock: default_palette takes it.)
+    if type_ == OBJ_PAL {
+        if gdi32::lock().dcs.get(hdc).is_none() {
+            return HGDIOBJ::null();
+        }
+        return gdi32::dc_selected_palette(hdc).unwrap_or_else(gdi32::default_palette);
+    }
     let state = &mut *gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return HGDIOBJ::null();
@@ -3150,13 +3217,13 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
             }
         }
         OBJ_BITMAP => dc.bitmap.0,
-        OBJ_PEN => dc.pen.0,
-        OBJ_BRUSH if dc.brush.is_null() => white,
+        // Wine: dlls/win32u/gdiobj.c NtGdiGetDCObject: OBJ_EXTPEN is the pen too.
+        OBJ_PEN | OBJ_EXTPEN if dc.pen.0.is_null() => default_obj,
+        OBJ_PEN | OBJ_EXTPEN => dc.pen.0,
+        OBJ_BRUSH if dc.brush.is_null() => default_obj,
         OBJ_BRUSH => dc.brush,
-        _ => {
-            crate::faked::faked!("gdi32", "GetCurrentObject of a palette: NULL");
-            HGDIOBJ::null()
-        }
+        // (OBJ_PAL: above.) Wine: NtGdiGetDCObject's unknown types are NULL.
+        _ => HGDIOBJ::null(),
     }
 }
 
@@ -3165,6 +3232,12 @@ pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
 pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
     let state = gdi32::lock();
     if let Some(dc) = state.dcs.get(h) {
+        // A metafile DC: OBJ_METADC (4) or OBJ_ENHMETADC (12) (Wine: dlls/gdi32/objects.c GetObjectType).
+        match dc.meta.as_deref() {
+            Some(super::metafile::Recorder::Wmf { .. }) => return 4,
+            Some(super::metafile::Recorder::Emf { .. }) => return 12,
+            None => {}
+        }
         // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.)
         return if dc.hwnd == 0 && !dc.display {
             OBJ_MEMDC
@@ -3179,6 +3252,13 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
         Some(Object::Font(_)) => OBJ_FONT,
         Some(Object::Bitmap(_)) => OBJ_BITMAP,
         Some(Object::Region(_)) => 8, // OBJ_REGION
+        Some(Object::Metafile(m)) => {
+            if m.enhanced {
+                13 // OBJ_ENHMETAFILE
+            } else {
+                9 // OBJ_METAFILE
+            }
+        }
         None => {
             crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
             0

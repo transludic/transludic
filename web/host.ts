@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
+import { discreteWheel, WheelNotches } from "./wheel.js";
 import { eventAge } from "./eventage.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
@@ -22,7 +23,8 @@ import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
-import { Presenter } from "./present.js";
+import { Presenter, unknownSurface } from "./present.js";
+import { isPostedFrame, Surfaces } from "./surfaces.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
@@ -393,17 +395,16 @@ class MessageQueue implements PadSink {
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
-    // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
+    // lists scroll. One browser click is one notch (wheel.ts, issue 1796).
     dom.onwheel = (e) => {
       e.preventDefault();
-      this.wheelPx -= e.deltaMode === 0 ? e.deltaY : e.deltaY * WHEEL_PX;
-      const notches = Math.trunc(this.wheelPx / WHEEL_PX);
-      if (!notches) return;
-      this.wheelPx -= notches * WHEEL_PX;
-      this.wheel(notches);
+      // (deltaMode first: Firefox reports lines only to a page that reads it before deltaY.)
+      const mode = e.deltaMode;
+      const notches = -this.wheelNotches.take(e.deltaY, mode, discreteWheel(e, mode));
+      if (notches) this.wheel(notches);
     };
   }
-  private wheelPx = 0;
+  private wheelNotches = new WheelNotches();
   /** Motion under pointer lock, taken as it arrives (not as the lock is when the program polls).
    * Moves the program hasn't taken yet add up into one message: each message is a round trip
    * from the program's worker to the page, and a fast mouse sends more moves than the program has
@@ -808,9 +809,17 @@ class MessageQueue implements PadSink {
     // Escape (its menu) is what the player meant, so send one. But only for a loss Escape explains:
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
     // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
+    // (Nor when the locked canvas left the page: gl_run's swap to the GL canvas, issue 1793.)
+    let locked: Element | null = null;
     document.addEventListener("pointerlockchange", () => {
       this.fresh = true;
-      if (document.pointerLockElement) return;
+      const was = locked;
+      locked = document.pointerLockElement;
+      if (locked) return;
+      if (was && !was.isConnected) {
+        console.log("pointer lock lost with its canvas replaced: no Escape sent to the game");
+        return;
+      }
       const now = performance.now();
       if (now - this.lastEscape < 200) return;
       if (now - this.lastOtherKey < 300 || document.hidden || !document.hasFocus()) {
@@ -866,8 +875,6 @@ const centroid = (at: Map<number, [number, number]>): [number, number] => {
 const TOUCH_HOLD_MS = Number(new URLSearchParams(window.location.search).get("touchhold") ?? 350);
 /** How far (canvas pixels) a finger may wander and still tap. */
 const TOUCH_SLOP = 10;
-/** Wheel pixels (trackpad scrolling) to a notch. */
-const WHEEL_PX = 40;
 
 /** An iPad or iPhone. iPadOS Safari presents itself as a Mac; its touch points give it away. */
 const APPLE_MOBILE =
@@ -914,14 +921,35 @@ function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
 }
 
+/** A 2D surface (no WebGL 2, or ?2d): a canvas off the page, drawn into the window (render). */
+function canvasSurface(width: number, height: number): HTMLCanvasElement {
+  const surface = document.createElement("canvas");
+  surface.width = width;
+  surface.height = height;
+  return surface;
+}
+
 class Host implements exe.WasmHost {
   consoleDom = document.createElement("pre");
   consoleOutputDecoder = new TextDecoder();
   consoleOutput = "";
   window_: HTMLCanvasElement | undefined;
 
-  surfaces: Map<number, HTMLCanvasElement> = new Map();
-  nextSurface = 1;
+  /** The window's surfaces: the presenter's, or 2D canvases (surfaces.ts). */
+  private surf = new Surfaces<Presenter, HTMLCanvasElement>(
+    () => (this.window_ ? Presenter.create(this.window_, (text) => this.console_write(text + "\n")) : undefined),
+    canvasSurface,
+    // For test harnesses: switching scalers (presenter.scaler) while a game runs.
+    (presenter) => ((globalThis as any).presenter = presenter),
+  );
+  get surfaces(): Map<number, HTMLCanvasElement> {
+    return this.surf.canvases;
+  }
+  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
+   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
+  private get presenter(): Presenter | undefined {
+    return this.surf.presenter;
+  }
   messageQueue = new MessageQueue();
   constructor(public wasmMemory: WebAssembly.Memory) {
     this.consoleDom.id = "console";
@@ -947,7 +975,10 @@ class Host implements exe.WasmHost {
 
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
-    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
+    // A frame posted with a fifth argument 1 (host/src/wasm.rs post_indexed) has an answer slot,
+    // but the program goes on without waiting for it, so holding it doesn't stop the program.
+    const posted = isPostedFrame(e.data);
+    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr && !posted)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
     if (typeof (this as any)[msg.func] !== "function") {
@@ -1146,25 +1177,14 @@ class Host implements exe.WasmHost {
     // which has none, doesn't hold a second WebGL context. (On the GL game's own canvas,
     // getContext would hand it the game's context.)
     const gl = this.window_ === this.glCanvas;
-    if (!this.presenter && this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d")) {
-      this.presenter = Presenter.create(this.window_, (text) => this.console_write(text + "\n"));
-      // For test harnesses: switching scalers (presenter.scaler) while a game runs.
-      (globalThis as any).presenter = this.presenter;
-    }
-    if (this.presenter) return this.presenter.createSurface(width, height);
-    const surface = document.createElement("canvas");
-    surface.width = width;
-    surface.height = height;
-    // Off the page: surfaces are drawn into the window (render), never shown themselves.
-
-    const id = this.nextSurface++;
-    this.surfaces.set(id, surface);
-    return id;
+    // Answered before the presenter is made (surfaces.ts: Duke's start-up sound dropout).
+    return this.surf.create(width, height, !!this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d"));
   }
 
-  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
-   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
-  private presenter: Presenter | undefined;
+  /** The program released surface `id` (wasm.rs Surface's drop; deusex-web issue 1792). */
+  free_surface(id: number): void {
+    this.surf.free(id);
+  }
 
   /** Full screen and letterboxed, like a GL game's canvas (index.html canvas.game), but its
    * pixels are the screen's (screen.ts): frames are drawn scaled into it, not stretched by the
@@ -1250,7 +1270,8 @@ class Host implements exe.WasmHost {
     if (this.presenter) {
       this.presenter.show(surface_id);
     } else {
-      const surface = this.surfaces.get(surface_id)!;
+      const surface = this.surfaces.get(surface_id);
+      if (!surface) return unknownSurface("show", surface_id);
       // Input maps to the frame's pixels (a DirectDraw display mode may differ from the
       // window's size).
       setGameSize(this.window_!, surface.width, surface.height);
@@ -1294,9 +1315,10 @@ class Host implements exe.WasmHost {
   }
 
   /** 8-bit pixels (len bytes at ptr) and their palette (256 entries of R, G, B and flags at
-   * `palette`), read before the worker goes on. The presenter looks the colors up as it draws;
-   * a 2D canvas needs RGBA. */
-  set_indexed(id: number, ptr: number, len: number, palette: number): number {
+   * `palette`), read before the answer: the worker waits for it, or (`_posted`, 1: wasm.rs
+   * post_indexed) went on with its own copy, which it keeps until then. The presenter looks the
+   * colors up as it draws; a 2D canvas needs RGBA. */
+  set_indexed(id: number, ptr: number, len: number, palette: number, _posted?: number): number {
     const pixels = new Uint8Array(this.wasmMemory.buffer, ptr, len);
     if (this.presenter) {
       this.presenter.setIndexed(id, pixels, new Uint8Array(this.wasmMemory.buffer, palette, 1024));
@@ -1310,7 +1332,8 @@ class Host implements exe.WasmHost {
   }
 
   private putPixels(id: number, rgba: Uint8ClampedArray<ArrayBuffer>) {
-    const surface = this.surfaces.get(id)!;
+    const surface = this.surfaces.get(id);
+    if (!surface) return unknownSurface("pixels", id);
     surface.getContext("2d")!.putImageData(new ImageData(rgba, surface.width), 0, 0);
   }
 
@@ -1878,6 +1901,22 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_CLASS_WINDOWS", "1"],
     ],
   }] as [string, Program]]),
+  // Oddworld: Abe's Exoddus demo (deusex-web exoddusdemo), the same engine: C:\exoddus is
+  // public/exoddusdemo's exoddus\ (the cab's files plus the CD-resident movies vision.ddv,
+  // v1a4s01.ddv and prophecy.ddv, as exoddusdemo/exo_iter.sh lays out its native runs), listed in
+  // exoddusdemo-index.json. The install key's Movie Path (the only value the exe reads) comes from
+  // registry.txt there. Never in a hosted build yet (its licence decision is pending).
+  ...(HOSTED ? [] : [["exo_prog", {
+    title: "Oddworld: Abe's Exoddus (demo)",
+    files: tree("exoddusdemo"),
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\exoddus\\Exoddus.exe"],
+      ["THESEUS_CWD", "C:\\exoddus"],
+      ["THESEUS_REGISTRY", "C:\\exoddus\\registry.txt"],
+      ["THESEUS_CLASS_WINDOWS", "1"],
+    ],
+  }] as [string, Program]]),
   // The translated DOS demos (deusex-web demosweb/: demos.sh, stage.sh): each one's C:\ is
   // public/<game> (the demo's files as its native run tree has them), listed in <game>-index.json.
   // A 64 MB guest each (build-wasm.sh), as Duke. Dev server only: their licences aren't checked
@@ -2179,10 +2218,11 @@ async function main() {
   if (beacon && start) {
     beacon.bytes = () => start.received;
     start.onDone = () => beacon.ready();
+    start.onFailed = () => beacon.failed();
     beacon.play(await returning!);
   }
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
-  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed())) setVariant("cov");
+  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed(params))) setVariant("cov");
   telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
   load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
@@ -2217,7 +2257,7 @@ async function main() {
       start.frame();
       beacon?.firstFrame();
     };
-    host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
+    host.onWorkerError = (json) => start.workerFailed(json);
   }
   host.pause = new Pause((text) => host.console_write(text + "\n"));
   host.pause.onChange = (paused) => host.messageQueue.nudge(paused);

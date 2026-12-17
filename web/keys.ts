@@ -103,4 +103,11 @@ export const KEYS: Record<string, [number, number, boolean]> = {
   MetaLeft: [0x5b, 0x5b, true],
   MetaRight: [0x5c, 0x5c, true],
   ContextMenu: [0x5d, 0x5d, true],
+  // Not in the SDL host's map (deusex-web issue 1797): the ISO <> key beside left Shift, the
+  // numpad's =, Pause and PrintScreen, as Windows reports them (extended: DirectInput's
+  // DIK_PAUSE 0xc5 and DIK_SYSRQ 0xb7; NumLock is the non-extended 0x45).
+  IntlBackslash: [0x56, 0xe2, false],
+  NumpadEqual: [0x59, 0x92, false],
+  Pause: [0x45, 0x13, true],
+  PrintScreen: [0x37, 0x2c, true],
 };

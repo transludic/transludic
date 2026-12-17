@@ -422,6 +422,12 @@ pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u
     match wndproc {
         Some(p) => call_wndproc(ctx, p, hwnd, msg, w, l),
         _ => {
+            // Another process's window (issue 1463): run there, its result (the messages
+            // other processes send to this one run meanwhile).
+            let mut run = || super::message::run_foreign_sends(ctx);
+            if let Some(r) = crate::kernel32::xproc::send_foreign(hwnd, msg, w, l, &mut run) {
+                return r;
+            }
             log::warn!("SendMessage({hwnd:#x}, {msg:#x}): no such window");
             0
         }
@@ -935,8 +941,13 @@ pub fn create_window_ex(
     };
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
+        ws.next_hwnd = ws
+            .next_hwnd
+            .max(crate::kernel32::xproc::hwnd_floor())
+            .wrapping_add(4);
         let hwnd = ws.next_hwnd;
+        // (Other processes' messages may reach it: kernel32 xproc.rs.)
+        crate::kernel32::xproc::window_created(hwnd);
         ws.windows.insert(
             hwnd,
             WndInfo {
@@ -978,6 +989,7 @@ pub fn create_window_ex(
         // (Wine: free_window_handle only; the caller's hMenu is untouched.)
         log::warn!("CreateWindowEx: creation refused by a WH_CBT hook");
         state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::xproc::window_destroyed(hwnd);
         return Some(HWND::null());
     };
     // A hook that destroyed the window: Wine's get_win_ptr after the hook fails, NULL.
@@ -1006,6 +1018,7 @@ pub fn create_window_ex(
     let [h, w, y, x] = [h as i32, w as i32, y as i32, x as i32];
     if cs_menu != menu && has_menu && cs_menu != 0 && !super::menu::is_menu(cs_menu) {
         state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::xproc::window_destroyed(hwnd);
         crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
         return Some(HWND::null());
     }
@@ -1103,11 +1116,19 @@ pub fn create_window_ex(
     ctx.cpu.regs.esp = saved_esp;
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
-        // (WM_CREATE may have activated it: Wine destroys it, so another is activated.)
+        // Wine destroys it (NtUserDestroyWindow): the windows it owns first (one WM_CREATE made,
+        // say), so none of them is activated with its owner gone (issue 1801); then, as
+        // WM_CREATE may have activated it, another is activated.
+        for owned in windows_with(hwnd, |w| if w.parent == 0 { w.owner } else { 0 }) {
+            if owned != hwnd && cbt_destroy_allowed(ctx, owned) {
+                destroy_window_tree(ctx, owned, 1);
+            }
+        }
         super::activate::leaving(ctx, hwnd);
         {
             let mut ws = state().windows.borrow_mut();
             ws.windows.remove(&hwnd);
+            crate::kernel32::xproc::window_destroyed(hwnd);
             ws.client.remove(&hwnd);
         }
         super::activate::forget(hwnd);
@@ -1316,6 +1337,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::menu::window_destroyed(ctx, hwnd);
     let mut ws = state().windows.borrow_mut();
     ws.windows.remove(&hwnd);
+    crate::kernel32::xproc::window_destroyed(hwnd);
     ws.client.remove(&hwnd);
     ws.canvas_differs.remove(&hwnd);
     ws.props.retain(|(h, _), _| *h != hwnd);
@@ -1333,6 +1355,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     drop(ws);
     super::activate::forget(hwnd);
     super::paint::forget(hwnd);
+    super::dce::forget_window(hwnd);
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);
@@ -1612,7 +1635,15 @@ pub fn CallWindowProcA(
 pub fn IsWindow(_ctx: &mut Context, hWnd: HWND) -> bool {
     // Wine: dlls/win32u/window.c is_window: any window of the session, the desktop included
     // (and the legacy host window, a window of the program).
-    hWnd.to_raw() == super::DESKTOP_HWND || is_window(hWnd.to_raw())
+    let found = hWnd.to_raw() == super::DESKTOP_HWND || is_window(hWnd.to_raw());
+    if !found && crate::kernel32::xproc::maybe_foreign(hWnd.to_raw()) {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "IsWindow: another process's window is FALSE (only PostMessage/SendMessage/SendNotifyMessage reach other processes' windows)"
+        );
+    }
+    found
 }
 
 /// IsWindowUnicode: whether the window's procedure takes Unicode messages; FALSE for a handle
@@ -2615,8 +2646,13 @@ pub fn create_dialog(
     }
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
-        ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
+        ws.next_hwnd = ws
+            .next_hwnd
+            .max(crate::kernel32::xproc::hwnd_floor())
+            .wrapping_add(4);
         let hwnd = ws.next_hwnd;
+        // (Other processes' messages may reach it: kernel32 xproc.rs.)
+        crate::kernel32::xproc::window_created(hwnd);
         ws.windows.insert(
             hwnd,
             WndInfo {
@@ -2645,6 +2681,7 @@ pub fn create_dialog(
     let Some(hooked) = cbt_create(ctx, hwnd, false, cs) else {
         log::warn!("CreateDialogParam: creation refused by a WH_CBT hook");
         state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::xproc::window_destroyed(hwnd);
         return HWND::null();
     };
     // A hook that destroyed the dialog: NULL (Wine: create_window's get_win_ptr fails).
@@ -3101,6 +3138,13 @@ pub fn GetAncestor(ctx: &mut Context, hwnd: HWND, gaFlags: u32) -> HWND {
 #[win32_derive::dllexport]
 pub fn GetWindowThreadProcessId(ctx: &mut Context, hWnd: HWND, lpdwProcessId: u32) -> u32 {
     if !is_window(hWnd.to_raw()) {
+        if crate::kernel32::xproc::maybe_foreign(hWnd.to_raw()) {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "GetWindowThreadProcessId: another process's window is ERROR_INVALID_WINDOW_HANDLE (only PostMessage/SendMessage/SendNotifyMessage reach other processes' windows)"
+            );
+        }
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
@@ -3311,9 +3355,13 @@ pub fn GetTopWindow(ctx: &mut Context, hWnd: u32) -> u32 {
 }
 
 /// Wine: dlls/user32/dialog.c GetDlgItem: the first child (in z-order) whose id is the one
-/// asked for; 0 if none.
+/// asked for; 0 if none, and 0 for a NULL dialog (GetWindow(NULL, GW_CHILD) fails: no
+/// top-level window is taken for a control; dialog.c test_GetDlgItemText).
 #[win32_derive::dllexport]
 pub fn GetDlgItem(_ctx: &mut Context, hDlg: HWND, nIDDlgItem: i32) -> HWND {
+    if hDlg.is_null() {
+        return HWND::null();
+    }
     let id = nIDDlgItem as u32;
     let found = children(hDlg.to_raw())
         .into_iter()
