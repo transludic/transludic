@@ -473,14 +473,15 @@ mod lock_stats {
             return;
         }
         let t = std::mem::take(&mut *TABLE.lock().unwrap_or_else(PoisonError::into_inner));
+        let us = |ns: u64| ns.checked_div(1000).unwrap_or(0);
         let line = |(name, s): &(&str, S)| {
             format!(
                 "{name} x{} hold {}us (max {}) wait {}us (max {})",
                 s.n,
-                s.hold / 1000,
-                s.hold_max / 1000,
-                s.wait / 1000,
-                s.wait_max / 1000
+                us(s.hold),
+                us(s.hold_max),
+                us(s.wait),
+                us(s.wait_max)
             )
         };
         let mut by_hold = t.clone();
