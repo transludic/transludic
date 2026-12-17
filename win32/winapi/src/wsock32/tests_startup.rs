@@ -65,3 +65,26 @@ fn null_network_startup_versions() {
         },
     );
 }
+
+/// A WSADATA pointer that can't be written (the null page, or past the end of memory) fails with
+/// WSAEFAULT, not success with WSADATA unwritten; major 0 still reports WSAVERNOTSUPPORTED first.
+#[test]
+fn null_network_startup_unwritable_data() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::null_network_startup_unwritable_data"),
+        || {
+            // SAFETY: this child process runs this one test on one thread, before anything
+            // reads the environment.
+            unsafe { std::env::set_var("THESEUS_NET", "null") };
+            let mut ctx = crate::test_util::context();
+            for data in [0x10u32, 0xffff_ff00] {
+                assert_eq!(WSAStartup(&mut ctx, 0x0202, data), WSAEFAULT, "{data:#x}");
+                assert_eq!(
+                    WSAStartup(&mut ctx, 0x0000, data),
+                    WSAVERNOTSUPPORTED,
+                    "{data:#x}"
+                );
+            }
+        },
+    );
+}

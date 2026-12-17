@@ -3,7 +3,8 @@
 //! and later calls meet Winsock as it is before WSAStartup (ws2_32.rs).
 //!
 //! `THESEUS_NET=null`: a network nobody else is on, for a game server that has to listen (UT's
-//! `ucc server`, the headless benchmark). WSAStartup succeeds, sockets are created, bound and
+//! `ucc server`, the headless benchmark). WSAStartup succeeds (as Wine's: WSAVERNOTSUPPORTED for
+//! major 0, WSAEFAULT for a NULL or unwritable WSADATA), sockets are created, bound and
 //! configured, sends go nowhere, and receives find nothing (WSAEWOULDBLOCK, select: none
 //! ready). The host is "localhost" at 127.0.0.1. Nothing touches the host's network. This mode
 //! does less than Wine (no traffic at all) and is registered as faked when it starts.
@@ -80,8 +81,14 @@ fn null_startup(ctx: &mut Context, version: u32, data: u32) -> u32 {
                 .checked_add(offset)
                 .is_some_and(|at| crate::guest::write_user(&mut ctx.memory, at, bytes));
             if !written {
+                // Wine writes through the pointer and faults; the call fails here instead, with
+                // WSADATA's error (after major 0's, which Wine checks first).
                 crate::guest::bad_pointer("WSAStartup", data);
-                break;
+                return if major == 0 {
+                    WSAVERNOTSUPPORTED
+                } else {
+                    WSAEFAULT
+                };
             }
         }
     }

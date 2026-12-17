@@ -14,7 +14,9 @@ fn walk(ctx: &mut Context, machine: u32) -> bool {
 #[test]
 fn unknown_machine_is_invalid_parameter() {
     let mut ctx = crate::test_util::context();
-    for machine in [0u32, 0x200, 0x1c0, 0xffff] {
+    // Not IA64 (0x200): Microsoft documents it as a StackWalk64 machine and Wine has no IA64
+    // walker, so the two may disagree there and this test takes no side.
+    for machine in [0u32, 0x1c0, 0xffff] {
         crate::kernel32::set_last_error(0xdead_beef);
         assert!(!walk(&mut ctx, machine), "machine {machine:#x}");
         assert_eq!(
