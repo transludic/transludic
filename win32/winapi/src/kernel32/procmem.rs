@@ -82,6 +82,7 @@ mod tests {
             concat!(module_path!(), "::get_process_memory_info_follows_wine"),
             || {
                 let mut ctx = context();
+                super::super::init_state(0x40_0000, 0..0);
                 let me = super::super::process::CURRENT_PROCESS_HANDLE;
                 super::super::set_last_error(0xdead_beef);
                 assert!(!K32GetProcessMemoryInfo(&mut ctx, 0, 0x9000, 40));
