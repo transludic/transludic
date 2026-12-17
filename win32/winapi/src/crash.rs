@@ -109,20 +109,27 @@ fn guest_state(out: &mut impl Write) -> std::fmt::Result {
     let r = &ctx.cpu.regs;
     write!(
         out,
-        ",\"esp\":\"{:#x}\",\"ret\":\"{:#x}\",\"depth\":{},\"thread\":{},\"chain\":[",
+        ",\"esp\":\"{:#x}\",\"ret\":\"{:#x}\",\"depth\":{},\"thread\":{},\"chain\":",
         r.esp, r.eip_context, ctx.depth, ctx.thread_id
     )?;
+    write_chain(ctx, out)
+}
+
+/// Up to 16 return addresses on the guest stack, innermost first, as a JSON array.
+fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
+    let r = &ctx.cpu.regs;
+    out.write_str("[")?;
     let limit = ctx.memory.bytes.len() as u32;
-    let (mut at, mut n) = (r.esp & !3, 0);
+    let (mut at, mut n) = (r.esp & !3, 0u32);
     let end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
     while at < end && n < 16 {
         let v = ctx.memory.read::<u32>(at);
         // Translated code first: that rules out small values before reading below them.
         if v >= 8 && v < limit && ctx.find_func(v).is_some() && after_call(&ctx.memory, v) {
             write!(out, "{}\"{v:#x}\"", if n > 0 { "," } else { "" })?;
-            n += 1;
+            n = n.saturating_add(1);
         }
-        at += 4;
+        at = at.wrapping_add(4); // (at < end <= u32::MAX - 4)
     }
     out.write_str("]")
 }
@@ -203,12 +210,56 @@ pub fn report_failure(kind: &str, fields: &str) {
 /// the web's std::process::exit, aren't new failures.
 static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The program's last PostQuitMessage (whether it quit the main thread's loop, then its code,
+/// thread, caller's chain and the window messages before it), for the exit report. A worker's
+/// quit of its own loop (issue 1024) doesn't replace one of the main thread's.
+static QUIT_POSTED: std::sync::Mutex<Option<(bool, String)>> = std::sync::Mutex::new(None);
+
+/// The program posted its quit (PostQuitMessage): logged with its caller's return addresses and
+/// the last window messages, and kept for the exit report (deusex-web issue 1858: every
+/// program-initiated end says who asked for it and after which message). `main_loop`: the quit
+/// is the main thread's loop's (PostQuitMessage on it, or in a window procedure).
+pub fn note_quit_posted(ctx: &Context, code: i32, main_loop: bool) {
+    let mut chain = String::new();
+    let _ = write_chain(ctx, &mut chain);
+    // (The poster's messages now: the exit may come on another thread, or after more messages.)
+    let msgs = crate::user32::recent_messages_json();
+    let tid = ctx.thread_id;
+    log::warn!(
+        "PostQuitMessage({code}) by thread {tid}, return addresses {chain}, last messages {msgs}"
+    );
+    let fields =
+        format!("{{\"code\":{code},\"thread\":{tid},\"chain\":{chain},\"last_msgs\":{msgs}}}");
+    let mut q = QUIT_POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if quit_replaces(q.as_ref().map(|(m, _)| *m), main_loop) {
+        *q = Some((main_loop, fields));
+    }
+}
+
+/// Whether a quit posted now (`main_loop`: the main thread's loop's) replaces the one held
+/// (`held`: whether that one was the main loop's): anything replaces a worker's, only the
+/// main loop's replaces the main loop's.
+fn quit_replaces(held: Option<bool>, main_loop: bool) -> bool {
+    main_loop || held != Some(true)
+}
+
 /// The program exits (ExitProcess): not a crash, but the end of the run.
 pub fn report_exit(code: u32) {
     ENDED.store(true, Ordering::Relaxed);
+    // What led to the exit: the window messages handled last and the quit posted, if any.
+    let quit = QUIT_POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map_or_else(|| "null".into(), |(_, f)| f.clone());
     report_failure(
         "exit",
-        &format!(",\"code\":{code},\"msg\":\"ExitProcess({code})\""),
+        &format!(
+            ",\"code\":{code},\"msg\":\"ExitProcess({code})\",\"last_msgs\":{},\"quit_posted\":{quit}",
+            crate::user32::recent_messages_json()
+        ),
     );
     #[cfg(not(target_family = "wasm"))]
     dump_coverage();
@@ -631,5 +682,20 @@ mod tests {
         for ret in 0..8 {
             assert!(!super::after_call(&ctx.memory, ret));
         }
+    }
+
+    /// A worker's PostQuitMessage (its own loop's, issue 1024) doesn't hide the main thread's
+    /// quit from the exit report; a later main-loop quit, or any quit over a worker's, does.
+    #[test]
+    fn worker_quit_keeps_the_main_loops() {
+        assert!(super::quit_replaces(None, false));
+        assert!(super::quit_replaces(None, true));
+        assert!(
+            !super::quit_replaces(Some(true), false),
+            "a worker's over the main loop's"
+        );
+        assert!(super::quit_replaces(Some(true), true));
+        assert!(super::quit_replaces(Some(false), false));
+        assert!(super::quit_replaces(Some(false), true));
     }
 }

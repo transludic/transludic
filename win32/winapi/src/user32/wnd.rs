@@ -341,10 +341,75 @@ pub(crate) fn send_kind<R>(wide: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The last window-procedure calls (window, message, wParam, lParam), for the exit report
+/// (crash::report_exit, deusex-web issue 1858): what the program was handling when it quit.
+/// At most RECENT_MESSAGES, oldest first. The calling thread's (no lock on every message): the
+/// exiting thread's ring is the report's, and PostQuitMessage snapshots its caller's.
+const RECENT_MESSAGES: usize = 8;
+thread_local! {
+    static RECENT: std::cell::RefCell<std::collections::VecDeque<[u32; 4]>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn note_message(hwnd: u32, msg: u32, w: u32, l: u32) {
+    RECENT.with(|r| {
+        let Ok(mut r) = r.try_borrow_mut() else {
+            return;
+        };
+        if r.len() >= RECENT_MESSAGES {
+            r.pop_front();
+        }
+        r.push_back([hwnd, msg, w, l]);
+    });
+}
+
+/// This thread's last window-procedure calls, oldest first, as a JSON array of
+/// "hwnd msg wParam lParam" strings (hex).
+pub(crate) fn recent_messages_json() -> String {
+    let items: Vec<String> = RECENT.with(|r| {
+        r.try_borrow()
+            .map(|r| {
+                r.iter()
+                    .map(|[h, m, w, l]| format!("\"{h:#x} {m:#x} {w:#x} {l:#x}\""))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    format!("[{}]", items.join(","))
+}
+
+/// A subclassing builtin (ddraw's focus-window procedure) passes the message on to the
+/// program's procedure: the same message, recorded once already by the call that reached the
+/// builtin (call_wndproc), so not again.
+pub(crate) fn call_subclassed_wndproc(
+    ctx: &mut Context,
+    wndproc: u32,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+) -> u32 {
+    call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w, l)
+}
+
 /// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
 /// result. 0 is DefWindowProc: a system class registered for a program that imports neither
 /// DefWindowProcA nor W has no guest address for it.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    if wndproc != 0 {
+        note_message(hwnd, msg, w, l);
+    }
+    call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w, l)
+}
+
+fn call_wndproc_unrecorded(
+    ctx: &mut Context,
+    wndproc: u32,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+) -> u32 {
     // (The kind of the message that brought us here, if SendMessageA/W or DispatchMessageA/W
     // said: taken, so a send this procedure makes doesn't inherit it.)
     let kind = MSG_KIND.with(|k| k.take());
