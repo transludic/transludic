@@ -337,7 +337,13 @@ fn draw_plan(
                 );
                 continue;
             }
-            let px = if bmp_dst.bgrx {
+            // A BI_BITFIELDS destination packs each colour through its masks (Wine:
+            // dlls/win32u/dibdrv/primitives.c convert_to_32's put_field path), the X bits 0.
+            let px = if bmp_dst.bitfields {
+                super::fill::colorref_to_pixel(bmp_dst, [r, g, b])
+                    .unwrap_or(0)
+                    .to_le_bytes()
+            } else if bmp_dst.bgrx {
                 [b, g, r, if raw32 { a } else { 0 }]
             } else {
                 [r, g, b, 0xff]
