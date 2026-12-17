@@ -143,6 +143,8 @@ mod clip;
 pub use clip::*;
 mod brush;
 pub use brush::*;
+mod wmf_play;
+pub use wmf_play::*;
 pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
