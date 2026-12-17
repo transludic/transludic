@@ -485,7 +485,17 @@ fn suspended_child_without_image() {
                 VirtualAllocEx(&mut ctx, hp, a + 0x1000, 0x1000, MEM_COMMIT, PAGE_NOACCESS),
                 a + 0x1000
             );
-            let (buf, got) = (0x5000, 0x4f00);
+            // The destination: memory of this process's own.
+            let buf = VirtualAllocEx(
+                &mut ctx,
+                0xffff_ffff,
+                0,
+                0x3000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            assert_ne!(buf, 0);
+            let got = buf + 0x2800;
             let fill = |ctx: &mut runtime::Context| {
                 for i in 0..0x2000 {
                     ctx.memory.write::<u8>(buf + i, 0xaa);
@@ -513,7 +523,7 @@ fn suspended_child_without_image() {
                 0
             );
             assert_eq!(last_error(), ERROR_INVALID_ADDRESS);
-            let mbi = 0x6000;
+            let mbi = buf + 0x2900;
             assert_eq!(VirtualQueryEx(&mut ctx, hp, PEB.0, mbi, 28), 28);
             assert_eq!(
                 std::array::from_fn::<u32, 7, _>(|i| ctx.memory.read::<u32>(mbi + 4 * i as u32)),
