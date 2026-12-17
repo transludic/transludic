@@ -776,13 +776,50 @@ fn back_edge() {
     });
 }
 
-fn body(ctx: &mut Context, mut pc: u32) -> u32 {
-    let mut first = true;
+/// Continue a guest function at a new interpreter level, from a JIT exit that happened inside a
+/// call the JIT ran inline (its region holds the callee): `x` is handled as `body` handles a
+/// block's exit, then interpreting carries on until the function returns. Returns what `run`
+/// returns: the return address, or an address to resume at (see `note_resume`).
+pub fn resume(ctx: &mut Context, x: BlockExit) -> u32 {
+    ctx.depth += 1;
+    let r = body_from(ctx, x.next, Some(x));
+    ctx.depth -= 1;
+    r
+}
+
+/// `n` backward jumps a JIT region took without coming back to `body` (it polls every so
+/// often): counted as `back_edge` counts them, with a spin wait for each SPIN_EVERY crossed.
+pub fn back_edges(n: u32) {
+    BACK_EDGES.with(|c| {
+        let old = c.get();
+        let new = old.wrapping_add(n);
+        c.set(new);
+        let crossed = (new / SPIN_EVERY).wrapping_sub(old / SPIN_EVERY);
+        for _ in 0..crossed.min(4) {
+            crate::interrupt::spin_wait();
+        }
+    });
+}
+
+/// A call returned somewhere else (`note_resume`), for a call the JIT ran inline.
+pub fn resumed(pc: u32) {
+    note_resume(pc);
+}
+
+fn body(ctx: &mut Context, pc: u32) -> u32 {
+    body_from(ctx, pc, None)
+}
+
+fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 {
+    let mut first = pending.is_none();
     let hook = BLOCK_HOOK.load(Ordering::Relaxed);
     // At a block head: the hook (if any) is asked first.
     let mut head = true;
+    let mut pending = pending;
     loop {
-        let jit = if head && !hook.is_null() {
+        let jit = if let Some(x) = pending.take() {
+            Some(x)
+        } else if head && !hook.is_null() {
             let f: BlockHookFn = unsafe { std::mem::transmute(hook) };
             f(ctx, pc)
         } else {

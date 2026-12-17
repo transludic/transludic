@@ -1,22 +1,30 @@
-//! The block IR and the x86 front end (JIT spike).
+//! The region IR (deusex-web traces/jit-NOTES.md, "IR shape for tc").
 //!
-//! One guest basic block becomes one straight-line list of `Op`s in SSA form: every op defines
-//! at most one value (its own index), once, and there are no phis because a block has no joins.
-//! Guest registers and flags are read from the CPU state struct (`LoadState`) on first use and
-//! written back (`StoreState`) at every exit and before every fallback, so the state is fully
-//! materialised at each edge (faults, the interpreter, translated code and other threads see an
-//! ordinary `Context`). Inside the block the front end forwards stores to later loads of the same
-//! address and computes flags lazily: an op records how its flags would be computed, a later
-//! flag writer simply replaces the record (the dead flags are never computed), and a reader or
-//! an exit materialises it. A `jcc` after `cmp`/`sub`/`test` uses the operands directly.
+//! A `Region` is a small control-flow graph of `Block`s compiled as one unit (one wasm function,
+//! one LLVM function). Inside a block, values are SSA: every op defines at most one value, its
+//! own index in the block's `ops`, once. Values never cross blocks: a block receives the guest
+//! state as **block parameters** (`Param(k)`: the eight GPRs in state-struct order, then the
+//! flags word), and every edge into a block passes all `NP` of them as arguments. There are no
+//! phis; a back end that wants them (LLVM) derives them from the edges.
 //!
-//! Instructions the front end doesn't lower become `Fallback(k)`: a call to the interpreter's
-//! own single-instruction step for the block's instruction `k`, so every block is coverable.
+//! The CPU state struct (`LoadState`/`StoreState`, offsets below) is the region's interface with
+//! the interpreter: it is read at region entry (the entry block's parameters) and after a
+//! fallback, and written at every exit and before every fallback, so faults, the interpreter
+//! and other threads always see an ordinary Context at a region edge.
+//!
+//! Local slots (`LoadSlot`/`StoreSlot`) are for guest stack slots a frame analysis has promoted
+//! (tc's frame.rs); the JIT front end doesn't create any yet. `Call` carries its calling
+//! convention and stack adjustment, as tc knows them; the JIT passes `Conv::Unknown`.
 
-use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
-
-/// An SSA value: the index of the op that defines it.
+/// An SSA value: the index of the op that defines it, within its block.
 pub type V = u32;
+/// A block of the region.
+pub type B = u32;
+
+/// Block parameters: eax ecx edx ebx esi edi esp ebp (the state struct's first eight words, as
+/// runtime::Regs lays them out), then the flags word.
+pub const NP: usize = 9;
+pub const P_FLAGS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bin {
@@ -40,23 +48,77 @@ pub enum Bin {
     GeS,
 }
 
-/// How a block exit leaves: `kind` (EXIT_NEXT: interpret on at `pc`; EXIT_JUMP: the jump at
-/// `at` goes to `pc`), the instructions run (`count`), and the next guest pc as a value.
-#[derive(Clone, Copy, Debug)]
+/// A calling convention, where the producer knows it (tc's call analysis); `Unknown` for the JIT,
+/// which runs the callee by guest semantics (pushes and `ret n`) whatever it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conv {
+    Unknown,
+    Cdecl,
+    Stdcall,
+    Thiscall,
+    Fastcall,
+}
+
+/// Leaving the region: the state values to write back, how it leaves (`kind`), the last guest
+/// instruction run (`at`), the instructions run in this block (`count`; the back end adds the
+/// region's running total), the next guest pc (a value), the inline-call frame it leaves from
+/// (`Region::frames`), and for a call, its return address (`next`).
+#[derive(Clone, Debug)]
 pub struct Exit {
     pub kind: u32,
     pub at: u32,
     pub count: u32,
     pub pc: V,
+    pub frame: u32,
+    pub next: u32,
+    pub state: [V; NP],
 }
 
+/// Interpret on at `pc` (`at` was an ordinary instruction).
 pub const EXIT_NEXT: u32 = 0;
+/// The jump at `at` goes to `pc`.
 pub const EXIT_JUMP: u32 = 1;
 /// A fallback instruction changed control flow (the host keeps its Flow).
 pub const EXIT_FLOW: u32 = 2;
+/// The call at `at` calls `pc`, returning to `next` (the host pushes `next`).
+pub const EXIT_CALL: u32 = 3;
+/// The `ret` at `at` returned to `pc` (already popped).
+pub const EXIT_RET: u32 = 4;
+
+/// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
+/// this block up to and including the branch. A back edge has `poll`: the exit taken instead
+/// every so often (the host's interrupt, preemption and thread-yield checks), with the flags in
+/// its `state` materialised even where `args` leave them dead.
+#[derive(Clone, Debug)]
+pub struct Edge {
+    pub to: B,
+    pub args: [V; NP],
+    pub count: u32,
+    pub poll: Option<Box<Exit>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Target {
+    Block(Edge),
+    Out(Exit),
+}
+
+/// A guest call the region doesn't run inline. The state (`exit.state`) is written back first;
+/// `exit.pc` is the callee. With `cont`, the call returns into block `cont`, whose parameters are
+/// read back from the state struct (tc); without, the region exits with `EXIT_CALL` (the JIT).
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub conv: Conv,
+    /// Bytes the callee pops past its return address (`ret n`), when known.
+    pub stack_adj: Option<u32>,
+    pub exit: Exit,
+    pub cont: Option<B>,
+}
 
 #[derive(Clone, Debug)]
 pub enum Op {
+    /// Block parameter k (0..NP).
+    Param(u32),
     Const(u32),
     /// The 32-bit word of the state struct at this offset.
     LoadState(u32),
@@ -77,783 +139,109 @@ pub enum Op {
         addr: V,
         val: V,
     },
-    /// The interpreter steps instruction k (state is in the struct before and after); if it
-    /// changed control flow, the host has written the exit and the block returns.
-    Fallback(u32),
-    ExitIf(V, Exit),
-    Exit(Exit),
+    /// A promoted local slot (tc: a guest stack slot).
+    LoadSlot(u32),
+    StoreSlot(u32, V),
+    /// `state` is written back, then the interpreter steps the region's instruction `k`; the
+    /// state struct then holds the state. If the step changed control flow, the region exits
+    /// (`EXIT_FLOW`) having run `count` instructions of this block, from inline frame `frame`.
+    Fallback {
+        k: u32,
+        count: u32,
+        frame: u32,
+        state: [V; NP],
+    },
+    /// If the value is non-zero, take the target; else carry on with the next op.
+    BrIf(V, Target),
+    /// Terminators.
+    Br(Target),
+    Call(Box<Call>),
 }
 
-// ---- The state struct: Regs' first eight words (eax ecx edx ebx esi edi esp ebp, as
-// runtime::Regs lays them out, so on the web it can be the Context's own), then flags and the
-// exit's fields.
+impl Op {
+    pub fn is_terminator(&self) -> bool {
+        matches!(self, Op::Br(_) | Op::Call(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// The guest address it starts at (several blocks may share one: inline frames).
+    pub pc: u32,
+    pub ops: Vec<Op>,
+}
+
+/// Block 0 is the entry: its parameters come from the state struct.
+#[derive(Clone, Debug, Default)]
+pub struct Region {
+    pub pc: u32,
+    pub blocks: Vec<Block>,
+    /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).
+    pub slots: u32,
+    /// Inline-call frames: frame id -> the return addresses of the calls run inline, outermost
+    /// first (frame 0 is the region's own level, with none).
+    pub frames: Vec<Vec<u32>>,
+}
+
+// ---- The state struct: Regs' first eight words, then flags and the exit's fields.
 pub const S_FLAGS: u32 = 52;
 pub const S_KIND: u32 = 56;
 pub const S_AT: u32 = 60;
 pub const S_COUNT: u32 = 64;
+pub const S_FRAME: u32 = 68;
+pub const S_NEXT: u32 = 72;
 pub const STATE_SIZE: u32 = 128;
 
-/// iced's 32-bit register (EAX..EDI, encoding order) -> its word in the state struct.
-fn state_off(r32: Register) -> Option<u32> {
-    Some(match r32 {
-        Register::EAX => 0,
-        Register::ECX => 4,
-        Register::EDX => 8,
-        Register::EBX => 12,
-        Register::ESI => 16,
-        Register::EDI => 20,
-        Register::ESP => 24,
-        Register::EBP => 28,
-        _ => return None,
-    })
+/// The state struct offset of block parameter k.
+pub fn param_off(k: u32) -> u32 {
+    if k == P_FLAGS { S_FLAGS } else { k * 4 }
 }
 
-fn gpr_index(r32: Register) -> usize {
-    (state_off(r32).unwrap() / 4) as usize
-}
-
-const CF: u32 = 1;
-const PF: u32 = 1 << 2;
-const ZF: u32 = 1 << 6;
-const SF: u32 = 1 << 7;
-const OF: u32 = 1 << 11;
-
-/// A basic block as decoded for the JIT: its instructions (the last may be a jcc/jmp, which
-/// the IR lowers as its exits), and its code bytes' length.
-pub struct Decoded {
-    pub pc: u32,
-    pub instrs: Vec<Instruction>,
-    pub len: u32,
-}
-
-pub const MAX_INSTRS: usize = 64;
-
-/// Straight-line code from `pc`: instructions that fall through, plus a final direct jcc or
-/// jmp. Stops before anything else (call, ret, indirect jumps, loop/jecxz: the interpreter runs
-/// those), before an invalid instruction, and before a translated block's start.
-pub fn decode_block(
-    pc: u32,
-    read: impl Fn(u32) -> [u8; 15],
-    stop: impl Fn(u32) -> bool,
-) -> Decoded {
-    let mut instrs = Vec::new();
-    let mut at = pc;
-    while instrs.len() < MAX_INSTRS {
-        if at != pc && stop(at) {
-            break;
+/// Checks the region's invariants (debug builds and tests): every block ends in exactly one
+/// terminator, values are defined before use, edges name existing blocks.
+pub fn verify(r: &Region) -> Result<(), String> {
+    let nb = r.blocks.len() as u32;
+    for (bi, b) in r.blocks.iter().enumerate() {
+        let n = b.ops.len();
+        if n == 0 || !b.ops[n - 1].is_terminator() {
+            return Err(format!("block {bi} doesn't end in a terminator"));
         }
-        let bytes = read(at);
-        let mut d =
-            iced_x86::Decoder::with_ip(32, &bytes, at as u64, iced_x86::DecoderOptions::NONE);
-        let i = d.decode();
-        if i.is_invalid() {
-            break;
-        }
-        match i.flow_control() {
-            FlowControl::Next => {
-                at = i.next_ip32();
-                instrs.push(i);
+        let ok_v = |v: V, at: usize| (v as usize) < at;
+        let ok_t = |t: &Target, at: usize| match t {
+            Target::Block(e) => {
+                e.to < nb
+                    && e.args.iter().all(|&a| ok_v(a, at))
+                    && e.poll
+                        .as_ref()
+                        .is_none_or(|x| x.state.iter().all(|&a| ok_v(a, at)))
             }
-            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
-                if i.op0_kind() == OpKind::NearBranch32 && is_jcc_or_jmp(i.mnemonic()) =>
-            {
-                at = i.next_ip32();
-                instrs.push(i);
-                break;
-            }
-            _ => break,
-        }
-    }
-    Decoded {
-        pc,
-        len: at.wrapping_sub(pc),
-        instrs,
-    }
-}
-
-fn is_jcc_or_jmp(m: Mnemonic) -> bool {
-    use Mnemonic::*;
-    matches!(
-        m,
-        Jmp | Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Fk {
-    Add,
-    Sub,
-    Logic,
-}
-
-/// A flag computation not yet done: the op, its operand size, operands and (masked) result.
-#[derive(Clone, Copy)]
-struct Pending {
-    kind: Fk,
-    size: u8,
-    a: V,
-    b: V,
-    r: V,
-    /// inc/dec: CF keeps its old value.
-    keep_cf: bool,
-}
-
-/// An address as an affine form: a root value plus a constant (alias analysis for forwarding).
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Aff {
-    root: V,
-    off: u32,
-}
-
-pub struct Lowered {
-    pub ops: Vec<Op>,
-    pub lowered: u32,
-    pub fallbacks: u32,
-}
-
-struct Fe {
-    ops: Vec<Op>,
-    regs: [Option<V>; 8],
-    dirty: [bool; 8],
-    flags: Option<V>,
-    flags_dirty: bool,
-    pending: Option<Pending>,
-    /// Affine form of values that are root + constant.
-    aff: std::collections::HashMap<V, Aff>,
-    /// Stores still valid for forwarding: address, size, value stored.
-    mem: Vec<(Aff, u8, V)>,
-}
-
-impl Fe {
-    fn emit(&mut self, op: Op) -> V {
-        self.ops.push(op);
-        (self.ops.len() - 1) as V
-    }
-    fn c(&mut self, v: u32) -> V {
-        self.emit(Op::Const(v))
-    }
-    fn const_of(&self, v: V) -> Option<u32> {
-        match self.ops[v as usize] {
-            Op::Const(c) => Some(c),
-            _ => None,
-        }
-    }
-    fn aff(&self, v: V) -> Aff {
-        self.aff.get(&v).copied().unwrap_or(Aff { root: v, off: 0 })
-    }
-    fn bin(&mut self, op: Bin, a: V, b: V) -> V {
-        // Fold constants and keep affine forms (addresses, esp).
-        match (op, self.const_of(a), self.const_of(b)) {
-            (Bin::Add, Some(x), Some(y)) => return self.c(x.wrapping_add(y)),
-            (Bin::Add, _, Some(0)) | (Bin::Sub, _, Some(0)) => return a,
-            _ => {}
-        }
-        let r = self.emit(Op::Bin(op, a, b));
-        let k = match (op, self.const_of(b)) {
-            (Bin::Add, Some(y)) => Some(y),
-            (Bin::Sub, Some(y)) => Some(y.wrapping_neg()),
-            _ => None,
+            Target::Out(x) => ok_v(x.pc, at) && x.state.iter().all(|&a| ok_v(a, at)),
         };
-        if let Some(k) = k {
-            let f = self.aff(a);
-            self.aff.insert(
-                r,
-                Aff {
-                    root: f.root,
-                    off: f.off.wrapping_add(k),
-                },
-            );
-        }
-        r
-    }
-    fn binc(&mut self, op: Bin, a: V, k: u32) -> V {
-        let k = self.c(k);
-        self.bin(op, a, k)
-    }
-
-    fn reg32(&mut self, r32: Register) -> V {
-        let i = gpr_index(r32);
-        if let Some(v) = self.regs[i] {
-            return v;
-        }
-        let v = self.emit(Op::LoadState(state_off(r32).unwrap()));
-        self.regs[i] = Some(v);
-        v
-    }
-    fn set_reg32(&mut self, r32: Register, v: V) {
-        let i = gpr_index(r32);
-        self.regs[i] = Some(v);
-        self.dirty[i] = true;
-    }
-    fn get_reg(&mut self, r: Register) -> V {
-        let full = self.reg32(r.full_register32());
-        match r.size() {
-            4 => full,
-            2 => self.binc(Bin::And, full, 0xffff),
-            _ if is_high_byte(r) => {
-                let s = self.binc(Bin::ShrU, full, 8);
-                self.binc(Bin::And, s, 0xff)
-            }
-            _ => self.binc(Bin::And, full, 0xff),
-        }
-    }
-    fn set_reg(&mut self, r: Register, v: V) {
-        let r32 = r.full_register32();
-        let v = match r.size() {
-            4 => v,
-            2 => {
-                let full = self.reg32(r32);
-                let hi = self.binc(Bin::And, full, 0xffff_0000);
-                let lo = self.binc(Bin::And, v, 0xffff);
-                self.bin(Bin::Or, hi, lo)
-            }
-            _ if is_high_byte(r) => {
-                let full = self.reg32(r32);
-                let keep = self.binc(Bin::And, full, !0xff00);
-                let lo = self.binc(Bin::And, v, 0xff);
-                let sh = self.binc(Bin::Shl, lo, 8);
-                self.bin(Bin::Or, keep, sh)
-            }
-            _ => {
-                let full = self.reg32(r32);
-                let keep = self.binc(Bin::And, full, !0xff);
-                let lo = self.binc(Bin::And, v, 0xff);
-                self.bin(Bin::Or, keep, lo)
-            }
-        };
-        self.set_reg32(r32, v);
-    }
-
-    fn flags(&mut self) -> V {
-        if let Some(f) = self.flags {
-            return f;
-        }
-        let f = self.emit(Op::LoadState(S_FLAGS));
-        self.flags = Some(f);
-        f
-    }
-
-    /// The pending flag computation, done (CF PF ZF SF OF; the model has no AF).
-    fn materialise(&mut self) {
-        let Some(p) = self.pending.take() else {
-            return;
-        };
-        let sb = 1u32 << (p.size * 8 - 1);
-        let zero = self.c(0);
-        let zf = self.bin(Bin::Eq, p.r, zero);
-        let sbv = self.c(sb);
-        let s = self.bin(Bin::And, p.r, sbv);
-        let sf = self.bin(Bin::Ne, s, zero);
-        let lo = self.binc(Bin::And, p.r, 0xff);
-        let pc = self.emit(Op::Popcnt(lo));
-        let podd = self.binc(Bin::And, pc, 1);
-        let pf = self.emit(Op::Eqz(podd));
-        let (cf, of) = match p.kind {
-            Fk::Logic => (None, None),
-            Fk::Add => {
-                let cf = self.bin(Bin::LtU, p.r, p.a);
-                let nb = self.binc(Bin::Xor, p.b, u32::MAX);
-                let x1 = self.bin(Bin::Xor, p.a, nb);
-                let x2 = self.bin(Bin::Xor, p.a, p.r);
-                let x = self.bin(Bin::And, x1, x2);
-                let o = self.bin(Bin::And, x, sbv);
-                (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
-            }
-            Fk::Sub => {
-                let cf = self.bin(Bin::LtU, p.a, p.b);
-                let x1 = self.bin(Bin::Xor, p.a, p.b);
-                let x2 = self.bin(Bin::Xor, p.a, p.r);
-                let x = self.bin(Bin::And, x1, x2);
-                let o = self.bin(Bin::And, x, sbv);
-                (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
-            }
-        };
-        let mut bits = zf;
-        bits = self.binc(Bin::Shl, bits, 6);
-        let s7 = self.binc(Bin::Shl, sf, 7);
-        bits = self.bin(Bin::Or, bits, s7);
-        let p2 = self.binc(Bin::Shl, pf, 2);
-        bits = self.bin(Bin::Or, bits, p2);
-        if let Some(of) = of {
-            let o = self.binc(Bin::Shl, of, 11);
-            bits = self.bin(Bin::Or, bits, o);
-        }
-        let mut mask = PF | ZF | SF | OF;
-        if !p.keep_cf {
-            mask |= CF;
-            if let Some(cf) = cf {
-                bits = self.bin(Bin::Or, bits, cf);
-            }
-        }
-        let old = self.flags();
-        let kept = self.binc(Bin::And, old, !mask);
-        let f = self.bin(Bin::Or, kept, bits);
-        self.flags = Some(f);
-        self.flags_dirty = true;
-    }
-
-    /// Write everything back to the state struct (an exit, or before a fallback).
-    fn flush(&mut self) {
-        self.materialise();
-        for i in 0..8 {
-            if self.dirty[i] {
-                let v = self.regs[i].unwrap();
-                self.emit(Op::StoreState(i as u32 * 4, v));
-                self.dirty[i] = false;
-            }
-        }
-        if self.flags_dirty {
-            let f = self.flags.unwrap();
-            self.emit(Op::StoreState(S_FLAGS, f));
-            self.flags_dirty = false;
-        }
-    }
-
-    // ---- Memory operands.
-
-    fn ea(&mut self, i: &Instruction) -> V {
-        let mut a = self.c(i.memory_displacement32());
-        if i.memory_base() != Register::None {
-            let b = self.reg32(i.memory_base());
-            a = if self.const_of(a) == Some(0) {
-                b
-            } else {
-                let d = a;
-                self.bin(Bin::Add, b, d)
-            };
-        }
-        if i.memory_index() != Register::None {
-            let x = self.reg32(i.memory_index());
-            let s = match i.memory_index_scale() {
-                1 => x,
-                n => self.binc(Bin::Shl, x, n.trailing_zeros()),
-            };
-            a = self.bin(Bin::Add, a, s);
-        }
-        a
-    }
-
-    fn load(&mut self, size: u8, signed: bool, addr: V) -> V {
-        let f = self.aff(addr);
-        if !signed && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
-        {
-            return if size == 4 {
-                v
-            } else {
-                self.binc(Bin::And, v, if size == 1 { 0xff } else { 0xffff })
-            };
-        }
-        self.emit(Op::Load { size, signed, addr })
-    }
-
-    fn store(&mut self, size: u8, addr: V, val: V) {
-        let f = self.aff(addr);
-        // Drop what this store may overlap: other roots (unknown), overlapping ranges.
-        self.mem.retain(|(a, s, _)| {
-            a.root == f.root && {
-                let (x0, x1) = (a.off as i32 as i64, a.off as i32 as i64 + *s as i64);
-                let (y0, y1) = (f.off as i32 as i64, f.off as i32 as i64 + size as i64);
-                x1 <= y0 || y1 <= x0
-            }
-        });
-        self.mem.push((f, size, val));
-        self.emit(Op::Store { size, addr, val });
-    }
-
-    // ---- Operands.
-
-    fn read(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>) -> V {
-        match i.op_kind(n) {
-            OpKind::Register => self.get_reg(i.op_register(n)),
-            OpKind::Memory => self.load(size, false, addr.unwrap()),
-            OpKind::Immediate8 => self.c(i.immediate8() as u32),
-            OpKind::Immediate16 => self.c(i.immediate16() as u32),
-            OpKind::Immediate32 => self.c(i.immediate32()),
-            OpKind::Immediate8to16 => self.c(i.immediate8to16() as u16 as u32),
-            OpKind::Immediate8to32 => {
-                let v = i.immediate8to32() as u32;
-                self.c(v & mask_of(size))
-            }
-            k => unreachable!("operand kind {k:?} (supported() admits it)"),
-        }
-    }
-
-    fn write(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>, v: V) {
-        match i.op_kind(n) {
-            OpKind::Register => self.set_reg(i.op_register(n), v),
-            OpKind::Memory => self.store(size, addr.unwrap(), v),
-            k => unreachable!("destination kind {k:?}"),
-        }
-    }
-
-    // ---- Conditions.
-
-    fn cond(&mut self, cc: ConditionCode) -> V {
-        use ConditionCode as C;
-        if let Some(p) = self.pending {
-            let sh = 32 - p.size as u32 * 8;
-            let sext = |fe: &mut Fe, v: V| {
-                if sh == 0 {
-                    v
-                } else {
-                    let l = fe.binc(Bin::Shl, v, sh);
-                    fe.binc(Bin::ShrS, l, sh)
+        for (i, op) in b.ops.iter().enumerate() {
+            let good = match op {
+                Op::Param(k) => (*k as usize) < NP,
+                Op::Const(_) | Op::LoadState(_) => true,
+                Op::LoadSlot(s) => *s < r.slots,
+                Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
+                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) => ok_v(*x, i),
+                Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
+                Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
+                Op::Load { addr, .. } => ok_v(*addr, i),
+                Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
+                Op::Fallback { state, .. } => state.iter().all(|&a| ok_v(a, i)),
+                Op::BrIf(c, t) => ok_v(*c, i) && ok_t(t, i),
+                Op::Br(t) => i + 1 == n && ok_t(t, i),
+                Op::Call(c) => {
+                    i + 1 == n
+                        && ok_v(c.exit.pc, i)
+                        && c.exit.state.iter().all(|&a| ok_v(a, i))
+                        && c.cont.is_none_or(|b| b < nb)
                 }
             };
-            let zero = self.c(0);
-            match (p.kind, cc) {
-                (Fk::Sub, C::e) if !p.keep_cf => return self.bin(Bin::Eq, p.a, p.b),
-                (Fk::Sub, C::ne) if !p.keep_cf => return self.bin(Bin::Ne, p.a, p.b),
-                (Fk::Sub, C::b) if !p.keep_cf => return self.bin(Bin::LtU, p.a, p.b),
-                (Fk::Sub, C::ae) if !p.keep_cf => return self.bin(Bin::GeU, p.a, p.b),
-                (Fk::Sub, C::be) if !p.keep_cf => return self.bin(Bin::LeU, p.a, p.b),
-                (Fk::Sub, C::a) if !p.keep_cf => return self.bin(Bin::GtU, p.a, p.b),
-                (Fk::Sub, C::l | C::ge | C::le | C::g) if !p.keep_cf => {
-                    let (a, b) = (sext(self, p.a), sext(self, p.b));
-                    let op = match cc {
-                        C::l => Bin::LtS,
-                        C::ge => Bin::GeS,
-                        C::le => Bin::LeS,
-                        _ => Bin::GtS,
-                    };
-                    return self.bin(op, a, b);
-                }
-                (_, C::e) => return self.bin(Bin::Eq, p.r, zero),
-                (_, C::ne) => return self.bin(Bin::Ne, p.r, zero),
-                (_, C::s | C::ns) => {
-                    let r = sext(self, p.r);
-                    return self.bin(if cc == C::s { Bin::LtS } else { Bin::GeS }, r, zero);
-                }
-                (Fk::Logic, C::l | C::ge | C::le | C::g) => {
-                    // OF = 0: l is SF, le is ZF or SF.
-                    let r = sext(self, p.r);
-                    let op = match cc {
-                        C::l => Bin::LtS,
-                        C::ge => Bin::GeS,
-                        C::le => Bin::LeS,
-                        _ => Bin::GtS,
-                    };
-                    return self.bin(op, r, zero);
-                }
-                _ => {}
-            }
-        }
-        self.materialise();
-        let f = self.flags();
-        let bit = |fe: &mut Fe, sh: u32| {
-            let s = fe.binc(Bin::ShrU, f, sh);
-            fe.binc(Bin::And, s, 1)
-        };
-        let (base, neg) = match cc {
-            C::o | C::no => (bit(self, 11), cc == C::no),
-            C::b | C::ae => (bit(self, 0), cc == C::ae),
-            C::e | C::ne => (bit(self, 6), cc == C::ne),
-            C::be | C::a => {
-                let c = bit(self, 0);
-                let z = bit(self, 6);
-                (self.bin(Bin::Or, c, z), cc == C::a)
-            }
-            C::s | C::ns => (bit(self, 7), cc == C::ns),
-            C::p | C::np => (bit(self, 2), cc == C::np),
-            C::l | C::ge => {
-                let s = bit(self, 7);
-                let o = bit(self, 11);
-                (self.bin(Bin::Ne, s, o), cc == C::ge)
-            }
-            C::le | C::g => {
-                let s = bit(self, 7);
-                let o = bit(self, 11);
-                let lt = self.bin(Bin::Ne, s, o);
-                let z = bit(self, 6);
-                (self.bin(Bin::Or, lt, z), cc == C::g)
-            }
-            C::None => unreachable!(),
-        };
-        if neg { self.emit(Op::Eqz(base)) } else { base }
-    }
-
-    fn exit(&mut self, e: Exit) {
-        self.emit(Op::Exit(e));
-    }
-
-    // ---- Instructions.
-
-    /// Lower instruction `k` (supported() said yes).
-    fn lower(&mut self, i: &Instruction, k: u32) {
-        use Mnemonic::*;
-        let m = i.mnemonic();
-        let size = if i.op_count() > 0 { op_size(i, 0) } else { 4 };
-        let addr = (0..i.op_count())
-            .any(|n| i.op_kind(n) == OpKind::Memory)
-            .then(|| if m == Lea { 0 } else { 1 })
-            .map(|_| self.ea(i));
-        match m {
-            Mov => {
-                let v = self.read(i, 1, size, addr);
-                self.write(i, 0, size, addr, v);
-            }
-            Movzx | Movsx => {
-                let ss = op_size(i, 1);
-                let v = self.read(i, 1, ss, addr);
-                let v = if m == Movsx {
-                    let sh = 32 - ss as u32 * 8;
-                    let l = self.binc(Bin::Shl, v, sh);
-                    let s = self.binc(Bin::ShrS, l, sh);
-                    if size == 4 {
-                        s
-                    } else {
-                        self.binc(Bin::And, s, mask_of(size))
-                    }
-                } else {
-                    v
-                };
-                self.write(i, 0, size, addr, v);
-            }
-            Add | Sub | And | Or | Xor | Cmp | Test => {
-                let a = self.read(i, 0, size, addr);
-                let b = self.read(i, 1, size, addr);
-                let (op, kind) = match m {
-                    Add => (Bin::Add, Fk::Add),
-                    Sub | Cmp => (Bin::Sub, Fk::Sub),
-                    And | Test => (Bin::And, Fk::Logic),
-                    Or => (Bin::Or, Fk::Logic),
-                    _ => (Bin::Xor, Fk::Logic),
-                };
-                let r = self.bin(op, a, b);
-                let r = if size == 4 {
-                    r
-                } else {
-                    self.binc(Bin::And, r, mask_of(size))
-                };
-                if !matches!(m, Cmp | Test) {
-                    self.write(i, 0, size, addr, r);
-                }
-                self.pending = Some(Pending {
-                    kind,
-                    size,
-                    a,
-                    b,
-                    r,
-                    keep_cf: false,
-                });
-            }
-            Inc | Dec => {
-                // CF is kept: whatever computes it now must be done first.
-                self.materialise();
-                let a = self.read(i, 0, size, addr);
-                let b = self.c(1);
-                let r = self.bin(if m == Inc { Bin::Add } else { Bin::Sub }, a, b);
-                let r = if size == 4 {
-                    r
-                } else {
-                    self.binc(Bin::And, r, mask_of(size))
-                };
-                self.write(i, 0, size, addr, r);
-                let kind = if m == Inc { Fk::Add } else { Fk::Sub };
-                self.pending = Some(Pending {
-                    kind,
-                    size,
-                    a,
-                    b,
-                    r,
-                    keep_cf: true,
-                });
-            }
-            Lea => {
-                let a = addr.unwrap();
-                self.set_reg(i.op0_register(), a);
-            }
-            Push => {
-                let v = self.read(i, 0, 4, addr);
-                let esp = self.reg32(Register::ESP);
-                let sp = self.binc(Bin::Sub, esp, 4);
-                self.store(4, sp, v);
-                self.set_reg32(Register::ESP, sp);
-            }
-            Pop => {
-                let esp = self.reg32(Register::ESP);
-                let v = self.load(4, false, esp);
-                let sp = self.binc(Bin::Add, esp, 4);
-                self.set_reg32(Register::ESP, sp);
-                self.set_reg(i.op0_register(), v);
-            }
-            Jmp => {
-                self.flush();
-                let t = self.c(i.near_branch32());
-                self.exit(Exit {
-                    kind: EXIT_JUMP,
-                    at: i.ip32(),
-                    count: k + 1,
-                    pc: t,
-                });
-            }
-            _ => {
-                // jcc: the condition first (it may materialise flags), then both exits.
-                let c = self.cond(i.condition_code());
-                self.flush();
-                let t = self.c(i.near_branch32());
-                self.emit(Op::ExitIf(
-                    c,
-                    Exit {
-                        kind: EXIT_JUMP,
-                        at: i.ip32(),
-                        count: k + 1,
-                        pc: t,
-                    },
-                ));
-                let n = self.c(i.next_ip32());
-                self.exit(Exit {
-                    kind: EXIT_NEXT,
-                    at: i.ip32(),
-                    count: k + 1,
-                    pc: n,
-                });
+            if !good {
+                return Err(format!("block {bi} op {i}: {op:?}"));
             }
         }
     }
-
-    fn fallback(&mut self, k: u32) {
-        self.flush();
-        self.emit(Op::Fallback(k));
-        self.regs = [None; 8];
-        self.flags = None;
-        self.mem.clear();
-    }
-}
-
-fn is_high_byte(r: Register) -> bool {
-    matches!(r, Register::AH | Register::CH | Register::DH | Register::BH)
-}
-
-fn mask_of(size: u8) -> u32 {
-    match size {
-        1 => 0xff,
-        2 => 0xffff,
-        _ => u32::MAX,
-    }
-}
-
-fn op_size(i: &Instruction, n: u32) -> u8 {
-    match i.op_kind(n) {
-        OpKind::Register => i.op_register(n).size() as u8,
-        OpKind::Memory => i.memory_size().size() as u8,
-        OpKind::Immediate8 => 1,
-        OpKind::Immediate16 | OpKind::Immediate8to16 => 2,
-        _ => 4,
-    }
-}
-
-/// Whether the front end lowers `i` (else it is a fallback).
-pub fn supported(i: &Instruction) -> bool {
-    use Mnemonic::*;
-    if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
-        return false;
-    }
-    let m = i.mnemonic();
-    if !matches!(
-        m,
-        Mov | Movzx
-            | Movsx
-            | Add
-            | Sub
-            | And
-            | Or
-            | Xor
-            | Cmp
-            | Test
-            | Inc
-            | Dec
-            | Lea
-            | Push
-            | Pop
-    ) && !is_jcc_or_jmp(m)
-    {
-        return false;
-    }
-    for n in 0..i.op_count() {
-        match i.op_kind(n) {
-            OpKind::Register => {
-                let r = i.op_register(n);
-                if !(r.is_gpr32() || r.is_gpr16() || r.is_gpr8()) {
-                    return false;
-                }
-            }
-            OpKind::Memory => {
-                // Flat: only ds/ss (bases 0 in Win32 code), 32-bit addressing.
-                if !matches!(i.memory_segment(), Register::DS | Register::SS)
-                    || i.segment_prefix() != Register::None
-                        && !matches!(i.segment_prefix(), Register::DS | Register::SS)
-                {
-                    return false;
-                }
-                let ok = |r: Register| r == Register::None || r.is_gpr32();
-                if !ok(i.memory_base()) || !ok(i.memory_index()) {
-                    return false;
-                }
-                if !matches!(i.memory_size().size(), 1 | 2 | 4) && m != Lea {
-                    return false;
-                }
-            }
-            OpKind::Immediate8
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::NearBranch32 => {}
-            _ => return false,
-        }
-    }
-    match m {
-        // 32-bit pushes/pops of registers, immediates and memory (pop to memory: fallback).
-        Push => {
-            i.stack_pointer_increment() == -4
-                && !(i.op0_kind() == OpKind::Register && !i.op0_register().is_gpr32())
-        }
-        Pop => i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32(),
-        Lea => i.op0_register().is_gpr32(),
-        _ => true,
-    }
-}
-
-/// Lower a decoded block to IR.
-pub fn lower(b: &Decoded) -> Lowered {
-    let mut fe = Fe {
-        ops: Vec::new(),
-        regs: [None; 8],
-        dirty: [false; 8],
-        flags: None,
-        flags_dirty: false,
-        pending: None,
-        aff: Default::default(),
-        mem: Vec::new(),
-    };
-    let (mut lowered, mut fallbacks) = (0, 0);
-    let mut ended = false;
-    for (k, i) in b.instrs.iter().enumerate() {
-        if supported(i) {
-            lowered += 1;
-            fe.lower(i, k as u32);
-            ended = is_jcc_or_jmp(i.mnemonic());
-        } else {
-            fallbacks += 1;
-            fe.fallback(k as u32);
-        }
-    }
-    if !ended {
-        // Fell off the end (before a call, ret, ...): the interpreter carries on there.
-        fe.flush();
-        let last = b.instrs.last().unwrap();
-        let n = fe.c(last.next_ip32());
-        fe.exit(Exit {
-            kind: EXIT_NEXT,
-            at: last.ip32(),
-            count: b.instrs.len() as u32,
-            pc: n,
-        });
-    }
-    Lowered {
-        ops: fe.ops,
-        lowered,
-        fallbacks,
-    }
+    Ok(())
 }

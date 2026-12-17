@@ -1,0 +1,1221 @@
+//! The x86 front end: region formation (which guest blocks a region holds) and lowering to the
+//! region IR (ir.rs).
+//!
+//! **Formation.** From a hot head, guest basic blocks reachable by direct branches are added
+//! breadth-first, within a budget. A direct call to code the interpreter would run is followed
+//! inline (a new inline frame, up to MAX_DEPTH deep): the region pushes the return address and
+//! goes on in the callee; the callee's `ret` compares the popped address with the one pushed
+//! and, when they agree, goes on in the caller's continuation block. Everything else leaves the
+//! region: indirect jumps and calls, calls past the budget, `ret` at the region's own level,
+//! and instructions no block may hold (see `decode`). A block's key is its pc and inline frame.
+//!
+//! **Lowering.** Inside a block the front end forwards stores to later loads of the same
+//! address and computes flags lazily: an op records how its flags would be computed, a later
+//! flag writer replaces the record, and a reader, an exit or a live edge materialises it. A
+//! `jcc` after `cmp`/`sub`/`test` uses the operands directly. Flag liveness across the region
+//! (per flag, from iced's flag info) lets an edge into a block that writes the flags before
+//! reading them pass the flags unmaterialised. Instructions the front end doesn't lower become
+//! `Fallback(k)`: the interpreter's own step for the region's instruction `k`.
+
+use std::collections::HashMap;
+
+use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits};
+
+use crate::ir::*;
+
+pub const MAX_INSTRS_PER_BLOCK: usize = 64;
+pub const MAX_BLOCKS: usize = 48;
+pub const MAX_INSTRS: usize = 768;
+pub const MAX_DEPTH: usize = 3;
+/// Exit kind of a back edge's poll (the host reports it as the jump, counting the back edges).
+pub const EXIT_POLL: u32 = 5;
+
+/// The flags the IR models (iced's bit numbering), for liveness.
+const TRACKED: u32 =
+    RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::CF | RflagsBits::PF;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// Stopped before `pc` (an instruction no block holds, a translated block, the size limit).
+    Stop(u32),
+    Jcc,
+    Jmp,
+    Call,
+    CallInd,
+    Ret,
+    JmpInd,
+}
+
+struct SBlock {
+    pc: u32,
+    frame: u32,
+    /// The region's instructions [from, to).
+    from: usize,
+    to: usize,
+    end: End,
+}
+
+/// A region before lowering: its guest blocks, instructions and inline frames.
+pub struct Formed {
+    pub pc: u32,
+    pub instrs: Vec<Instruction>,
+    blocks: Vec<SBlock>,
+    index: HashMap<(u32, u32), usize>,
+    pub frames: Vec<Vec<u32>>,
+    /// The code bytes the region was formed from, as (address, length) ranges.
+    pub ranges: Vec<(u32, u32)>,
+}
+
+impl Formed {
+    pub fn blocks(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
+fn is_jcc_or_jmp(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Jmp | Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg
+    )
+}
+
+/// An indirect branch's operand the front end reads: a 32-bit register or flat dword memory.
+fn ind_operand_ok(i: &Instruction) -> bool {
+    match i.op0_kind() {
+        OpKind::Register => i.op0_register().is_gpr32(),
+        OpKind::Memory => mem_ok(i) && i.memory_size().size() == 4,
+        _ => false,
+    }
+}
+
+fn mem_ok(i: &Instruction) -> bool {
+    // Flat: only ds/ss (bases 0 in Win32 code), 32-bit addressing.
+    if !matches!(i.memory_segment(), Register::DS | Register::SS)
+        || i.segment_prefix() != Register::None
+            && !matches!(i.segment_prefix(), Register::DS | Register::SS)
+    {
+        return false;
+    }
+    let ok = |r: Register| r == Register::None || r.is_gpr32();
+    ok(i.memory_base()) && ok(i.memory_index())
+}
+
+/// One guest block from `pc`: straight-line code up to and including its control-flow
+/// instruction, or stopping before an instruction no block may hold.
+fn decode(
+    pc: u32,
+    read: &dyn Fn(u32) -> [u8; 15],
+    plain: &dyn Fn(u32) -> bool,
+    out: &mut Vec<Instruction>,
+) -> End {
+    let mut at = pc;
+    for _ in 0..MAX_INSTRS_PER_BLOCK {
+        if at != pc && !plain(at) {
+            return End::Stop(at);
+        }
+        let bytes = read(at);
+        let mut d =
+            iced_x86::Decoder::with_ip(32, &bytes, at as u64, iced_x86::DecoderOptions::NONE);
+        let i = d.decode();
+        if i.is_invalid() {
+            return End::Stop(at);
+        }
+        let end = match i.flow_control() {
+            FlowControl::Next => None,
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+                if i.op0_kind() == OpKind::NearBranch32 && is_jcc_or_jmp(i.mnemonic()) =>
+            {
+                Some(if i.mnemonic() == Mnemonic::Jmp {
+                    End::Jmp
+                } else {
+                    End::Jcc
+                })
+            }
+            FlowControl::Call if i.op0_kind() == OpKind::NearBranch32 => Some(End::Call),
+            FlowControl::IndirectCall if ind_operand_ok(&i) => Some(End::CallInd),
+            FlowControl::IndirectBranch if ind_operand_ok(&i) && i.mnemonic() == Mnemonic::Jmp => {
+                Some(End::JmpInd)
+            }
+            FlowControl::Return
+                if i.mnemonic() == Mnemonic::Ret
+                    && matches!(i.op_count(), 0 | 1)
+                    && (i.op_count() == 0 || i.op0_kind() == OpKind::Immediate16) =>
+            {
+                Some(End::Ret)
+            }
+            _ => return End::Stop(at),
+        };
+        at = i.next_ip32();
+        out.push(i);
+        if let Some(e) = end {
+            return e;
+        }
+    }
+    End::Stop(at)
+}
+
+/// Form the region headed at `pc`. `plain(a)`: the interpreter would run guest code at `a`
+/// itself (no translation starts there). None if no block can start at `pc`.
+pub fn form(
+    pc: u32,
+    read: &dyn Fn(u32) -> [u8; 15],
+    plain: &dyn Fn(u32) -> bool,
+) -> Option<Formed> {
+    let mut f = Formed {
+        pc,
+        instrs: Vec::new(),
+        blocks: Vec::new(),
+        index: HashMap::new(),
+        frames: vec![Vec::new()],
+        ranges: Vec::new(),
+    };
+    let mut child: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut work = std::collections::VecDeque::new();
+    work.push_back((pc, 0u32));
+    f.index.insert((pc, 0), 0);
+    while let Some((at, frame)) = work.pop_front() {
+        let from = f.instrs.len();
+        let end = decode(at, read, plain, &mut f.instrs);
+        let to = f.instrs.len();
+        if to == from {
+            // Nothing at all (only possible at the head: other blocks start where `plain`).
+            if at == pc && frame == 0 {
+                return None;
+            }
+        }
+        f.blocks.push(SBlock {
+            pc: at,
+            frame,
+            from,
+            to,
+            end,
+        });
+        let Some(last) = f
+            .instrs
+            .get(to.wrapping_sub(1))
+            .filter(|_| to > from)
+            .copied()
+        else {
+            continue;
+        };
+        let mut succ: Vec<(u32, u32)> = Vec::new();
+        match end {
+            End::Jcc => {
+                succ.push((last.near_branch32(), frame));
+                succ.push((last.next_ip32(), frame));
+            }
+            End::Jmp => succ.push((last.near_branch32(), frame)),
+            End::Call => {
+                let depth = f.frames.get(frame as usize).map_or(usize::MAX, |v| v.len());
+                if depth < MAX_DEPTH {
+                    let next = last.next_ip32();
+                    let id = *child.entry((frame, next)).or_insert_with(|| {
+                        let mut v = f.frames.get(frame as usize).cloned().unwrap_or_default();
+                        v.push(next);
+                        f.frames.push(v);
+                        (f.frames.len() - 1) as u32
+                    });
+                    succ.push((last.near_branch32(), id));
+                }
+            }
+            End::Ret if frame != 0 => {
+                // The continuation, in the caller's frame.
+                if let Some(v) = f.frames.get(frame as usize)
+                    && let Some((&n, outer)) = v.split_last()
+                    && let Some(p) = f.frames.iter().position(|x| x == outer)
+                {
+                    succ.push((n, p as u32));
+                }
+            }
+            _ => {}
+        }
+        for k in succ {
+            if f.index.contains_key(&k)
+                || f.index.len() >= MAX_BLOCKS
+                || f.instrs.len() >= MAX_INSTRS
+                || !plain(k.0)
+            {
+                continue;
+            }
+            f.index.insert(k, f.index.len());
+            work.push_back(k);
+        }
+    }
+    // Blocks were numbered as they were queued, and are formed in the same order.
+    debug_assert!(
+        f.blocks
+            .iter()
+            .enumerate()
+            .all(|(i, b)| f.index.get(&(b.pc, b.frame)) == Some(&i))
+    );
+    // The code ranges (merged where blocks touch).
+    let mut r: Vec<(u32, u32)> = f
+        .blocks
+        .iter()
+        .filter_map(|b| {
+            let first = f.instrs.get(b.from)?;
+            let last = f.instrs.get(b.to.checked_sub(1)?)?;
+            Some((first.ip32(), last.next_ip32()))
+        })
+        .collect();
+    r.sort_unstable();
+    for (a, e) in r {
+        match f.ranges.last_mut() {
+            Some((s, len)) if a <= s.wrapping_add(*len) && a >= *s => {
+                let end = (s.wrapping_add(*len)).max(e);
+                *len = end.wrapping_sub(*s);
+            }
+            _ => f.ranges.push((a, e.wrapping_sub(a))),
+        }
+    }
+    Some(f)
+}
+
+// ---- Flag liveness.
+
+/// Per block: the tracked flags live on entry.
+fn liveness(f: &Formed) -> Vec<u32> {
+    let n = f.blocks.len();
+    // use: read before written in the block; def: written in it.
+    let mut used = vec![0u32; n];
+    let mut def = vec![0u32; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let (mut u, mut d) = (0u32, 0u32);
+        for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
+            u |= i.rflags_read() & TRACKED & !d;
+            d |= i.rflags_modified() & TRACKED;
+        }
+        if let (Some(x), Some(y)) = (used.get_mut(bi), def.get_mut(bi)) {
+            (*x, *y) = (u, d);
+        }
+    }
+    let succs: Vec<(Vec<usize>, bool)> = (0..n).map(|bi| f.succ(bi)).collect();
+    let mut live = vec![0u32; n];
+    loop {
+        let mut changed = false;
+        for bi in (0..n).rev() {
+            let (ss, exits) = &succs[bi];
+            let mut out = if *exits { TRACKED } else { 0 };
+            for &s in ss {
+                // A back edge may poll: its exit needs the flags.
+                out |= if s <= bi { TRACKED } else { live[s] };
+            }
+            let v = used[bi] | (out & !def[bi]);
+            if v != live[bi] {
+                live[bi] = v;
+                changed = true;
+            }
+        }
+        if !changed {
+            return live;
+        }
+    }
+}
+
+impl Formed {
+    fn block_of(&self, pc: u32, frame: u32) -> Option<usize> {
+        self.index.get(&(pc, frame)).copied()
+    }
+
+    /// Block `bi`'s successors in the region, and whether it may also leave the region.
+    fn succ(&self, bi: usize) -> (Vec<usize>, bool) {
+        let Some(b) = self.blocks.get(bi) else {
+            return (Vec::new(), true);
+        };
+        let last = self
+            .instrs
+            .get(b.to.wrapping_sub(1))
+            .filter(|_| b.to > b.from);
+        let mut v = Vec::new();
+        let mut exits = false;
+        let mut add = |s: Option<usize>| match s {
+            Some(s) => v.push(s),
+            None => exits = true,
+        };
+        match (b.end, last) {
+            (End::Jcc, Some(l)) => {
+                add(self.block_of(l.near_branch32(), b.frame));
+                add(self.block_of(l.next_ip32(), b.frame));
+            }
+            (End::Jmp, Some(l)) => add(self.block_of(l.near_branch32(), b.frame)),
+            (End::Call, Some(l)) => add(self.callee(b.frame, l)),
+            (End::Ret, Some(_)) => {
+                // A mismatched return address leaves.
+                add(None);
+                if let Some(s) = self.continuation(b.frame) {
+                    add(Some(s));
+                }
+            }
+            _ => add(None),
+        }
+        (v, exits)
+    }
+
+    /// The callee's block of a direct call at frame `frame`, if the region runs it inline.
+    fn callee(&self, frame: u32, call: &Instruction) -> Option<usize> {
+        let next = call.next_ip32();
+        let id = self.frames.iter().position(|v| {
+            v.split_last().is_some_and(|(&n, outer)| {
+                n == next
+                    && self
+                        .frames
+                        .get(frame as usize)
+                        .is_some_and(|f| f[..] == outer[..])
+            })
+        })?;
+        self.block_of(call.near_branch32(), id as u32)
+    }
+
+    /// The caller's continuation block for a `ret` in frame `frame` (> 0).
+    fn continuation(&self, frame: u32) -> Option<usize> {
+        let v = self.frames.get(frame as usize)?;
+        let (&n, outer) = v.split_last()?;
+        let p = self.frames.iter().position(|x| x == outer)?;
+        self.block_of(n, p as u32)
+    }
+}
+
+// ---- Lowering.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fk {
+    Add,
+    Sub,
+    Logic,
+}
+
+/// A flag computation not yet done: the op, its operand size, operands and (masked) result.
+#[derive(Clone, Copy)]
+struct Pending {
+    kind: Fk,
+    size: u8,
+    a: V,
+    b: V,
+    r: V,
+    /// inc/dec: CF keeps its old value.
+    keep_cf: bool,
+}
+
+/// An address as an affine form: a root value plus a constant (alias analysis for forwarding).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Aff {
+    root: V,
+    off: u32,
+}
+
+const CF: u32 = 1;
+const PF: u32 = 1 << 2;
+const ZF: u32 = 1 << 6;
+const SF: u32 = 1 << 7;
+const OF: u32 = 1 << 11;
+
+/// iced's 32-bit register (EAX..EDI) -> its block parameter.
+fn gpr_param(r32: Register) -> u32 {
+    match r32 {
+        Register::EAX => 0,
+        Register::ECX => 1,
+        Register::EDX => 2,
+        Register::EBX => 3,
+        Register::ESI => 4,
+        Register::EDI => 5,
+        Register::ESP => 6,
+        _ => 7,
+    }
+}
+
+struct Fe<'a> {
+    ops: Vec<Op>,
+    regs: [Option<V>; 8],
+    flags: Option<V>,
+    pending: Option<Pending>,
+    /// The pending computation already folded into `flags` (by its result value).
+    applied: Option<V>,
+    /// After a fallback the state struct holds the state (else the block parameters do).
+    from_state: bool,
+    aff: HashMap<V, Aff>,
+    /// Stores still valid for forwarding: address, size, value stored.
+    mem: Vec<(Aff, u8, V)>,
+    f: &'a Formed,
+    live: &'a [u32],
+    bi: usize,
+    frame: u32,
+}
+
+impl Fe<'_> {
+    fn emit(&mut self, op: Op) -> V {
+        self.ops.push(op);
+        (self.ops.len() - 1) as V
+    }
+    fn c(&mut self, v: u32) -> V {
+        self.emit(Op::Const(v))
+    }
+    fn const_of(&self, v: V) -> Option<u32> {
+        match self.ops.get(v as usize) {
+            Some(Op::Const(c)) => Some(*c),
+            _ => None,
+        }
+    }
+    fn aff(&self, v: V) -> Aff {
+        self.aff.get(&v).copied().unwrap_or(Aff { root: v, off: 0 })
+    }
+    fn bin(&mut self, op: Bin, a: V, b: V) -> V {
+        // Fold constants and keep affine forms (addresses, esp).
+        match (op, self.const_of(a), self.const_of(b)) {
+            (Bin::Add, Some(x), Some(y)) => return self.c(x.wrapping_add(y)),
+            (Bin::Add, _, Some(0)) | (Bin::Sub, _, Some(0)) => return a,
+            _ => {}
+        }
+        let r = self.emit(Op::Bin(op, a, b));
+        let k = match (op, self.const_of(b)) {
+            (Bin::Add, Some(y)) => Some(y),
+            (Bin::Sub, Some(y)) => Some(y.wrapping_neg()),
+            _ => None,
+        };
+        if let Some(k) = k {
+            let f = self.aff(a);
+            self.aff.insert(
+                r,
+                Aff {
+                    root: f.root,
+                    off: f.off.wrapping_add(k),
+                },
+            );
+        }
+        r
+    }
+    fn binc(&mut self, op: Bin, a: V, k: u32) -> V {
+        let k = self.c(k);
+        self.bin(op, a, k)
+    }
+
+    fn param(&mut self, k: u32) -> V {
+        if self.from_state {
+            self.emit(Op::LoadState(param_off(k)))
+        } else {
+            self.emit(Op::Param(k))
+        }
+    }
+    fn reg32(&mut self, r32: Register) -> V {
+        let k = gpr_param(r32);
+        if let Some(Some(v)) = self.regs.get(k as usize) {
+            return *v;
+        }
+        let v = self.param(k);
+        self.set_reg32(r32, v);
+        v
+    }
+    fn set_reg32(&mut self, r32: Register, v: V) {
+        if let Some(s) = self.regs.get_mut(gpr_param(r32) as usize) {
+            *s = Some(v);
+        }
+    }
+
+    /// The flags word without the pending computation.
+    fn old_flags(&mut self) -> V {
+        if let Some(f) = self.flags {
+            return f;
+        }
+        let f = self.param(P_FLAGS);
+        self.flags = Some(f);
+        f
+    }
+
+    /// The flags word with the pending computation done (CF PF ZF SF OF; the model has no
+    /// AF). The pending record stays, for fused conditions.
+    fn cur_flags(&mut self) -> V {
+        let Some(p) = self.pending else {
+            return self.old_flags();
+        };
+        if self.applied == Some(p.r) {
+            return self.old_flags();
+        }
+        let sb = 1u32 << (p.size * 8 - 1);
+        let zero = self.c(0);
+        let zf = self.bin(Bin::Eq, p.r, zero);
+        let sbv = self.c(sb);
+        let s = self.bin(Bin::And, p.r, sbv);
+        let sf = self.bin(Bin::Ne, s, zero);
+        let lo = self.binc(Bin::And, p.r, 0xff);
+        let pc = self.emit(Op::Popcnt(lo));
+        let podd = self.binc(Bin::And, pc, 1);
+        let pf = self.emit(Op::Eqz(podd));
+        let (cf, of) = match p.kind {
+            Fk::Logic => (None, None),
+            Fk::Add => {
+                let cf = self.bin(Bin::LtU, p.r, p.a);
+                let nb = self.binc(Bin::Xor, p.b, u32::MAX);
+                let x1 = self.bin(Bin::Xor, p.a, nb);
+                let x2 = self.bin(Bin::Xor, p.a, p.r);
+                let x = self.bin(Bin::And, x1, x2);
+                let o = self.bin(Bin::And, x, sbv);
+                (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
+            }
+            Fk::Sub => {
+                let cf = self.bin(Bin::LtU, p.a, p.b);
+                let x1 = self.bin(Bin::Xor, p.a, p.b);
+                let x2 = self.bin(Bin::Xor, p.a, p.r);
+                let x = self.bin(Bin::And, x1, x2);
+                let o = self.bin(Bin::And, x, sbv);
+                (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
+            }
+        };
+        let mut bits = zf;
+        bits = self.binc(Bin::Shl, bits, 6);
+        let s7 = self.binc(Bin::Shl, sf, 7);
+        bits = self.bin(Bin::Or, bits, s7);
+        let p2 = self.binc(Bin::Shl, pf, 2);
+        bits = self.bin(Bin::Or, bits, p2);
+        if let Some(of) = of {
+            let o = self.binc(Bin::Shl, of, 11);
+            bits = self.bin(Bin::Or, bits, o);
+        }
+        let mut mask = PF | ZF | SF | OF;
+        if !p.keep_cf {
+            mask |= CF;
+            if let Some(cf) = cf {
+                bits = self.bin(Bin::Or, bits, cf);
+            }
+        }
+        let old = self.old_flags();
+        let kept = self.binc(Bin::And, old, !mask);
+        let f = self.bin(Bin::Or, kept, bits);
+        self.flags = Some(f);
+        self.applied = Some(p.r);
+        f
+    }
+
+    /// The state as block arguments (flags materialised when `flags_live`).
+    fn state(&mut self, flags_live: bool) -> [V; NP] {
+        let mut s = [0; NP];
+        for (k, r) in [
+            Register::EAX,
+            Register::ECX,
+            Register::EDX,
+            Register::EBX,
+            Register::ESI,
+            Register::EDI,
+            Register::ESP,
+            Register::EBP,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(x) = s.get_mut(k) {
+                *x = self.reg32(r);
+            }
+        }
+        s[P_FLAGS as usize] = if flags_live {
+            self.cur_flags()
+        } else {
+            self.old_flags()
+        };
+        s
+    }
+
+    fn exit(&mut self, kind: u32, at: u32, count: u32, pc: V, frame: u32, next: u32) -> Exit {
+        let state = self.state(true);
+        Exit {
+            kind,
+            at,
+            count,
+            pc,
+            frame,
+            next,
+            state,
+        }
+    }
+
+    /// The edge to guest `pc` in `frame` (a block of the region, or out with `kind`).
+    fn target(&mut self, pc: u32, frame: u32, kind: u32, at: u32, count: u32) -> Target {
+        match self.f.block_of(pc, frame) {
+            Some(to) => {
+                let poll = (to <= self.bi).then(|| {
+                    let t = self.c(pc);
+                    Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
+                });
+                let live = self.live.get(to).copied().unwrap_or(TRACKED) != 0;
+                Target::Block(Edge {
+                    to: to as B,
+                    args: self.state(live),
+                    count,
+                    poll,
+                })
+            }
+            None => {
+                let t = self.c(pc);
+                Target::Out(self.exit(kind, at, count, t, frame, 0))
+            }
+        }
+    }
+
+    fn fallback(&mut self, k: u32, count: u32) {
+        let state = self.state(true);
+        self.emit(Op::Fallback {
+            k,
+            count,
+            frame: self.frame,
+            state,
+        });
+        self.regs = [None; 8];
+        self.flags = None;
+        self.pending = None;
+        self.applied = None;
+        self.from_state = true;
+        self.mem.clear();
+    }
+
+    /// An indirect branch's target: its register or dword memory operand.
+    fn ind_target(&mut self, i: &Instruction) -> V {
+        match i.op0_kind() {
+            OpKind::Register => self.reg32(i.op0_register()),
+            _ => {
+                let a = self.ea(i);
+                self.load(4, false, a)
+            }
+        }
+    }
+
+    /// The block's control-flow instruction (its last), `n` instructions into the block.
+    fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
+        let frame = self.frame;
+        let Some(i) = last.filter(|_| !matches!(end, End::Stop(_))) else {
+            // Stopped before `pc`: the interpreter carries on there (an empty block can't be
+            // formed, and a block stopped before its first instruction isn't one).
+            let (pc, at) = match (end, last) {
+                (End::Stop(pc), Some(l)) => (pc, l.ip32()),
+                (End::Stop(pc), None) => (pc, pc),
+                _ => (0, 0),
+            };
+            // No block of the region can start at `pc` either: always out.
+            let t = self.c(pc);
+            let x = self.exit(EXIT_NEXT, at, n, t, frame, 0);
+            self.emit(Op::Br(Target::Out(x)));
+            return;
+        };
+        let at = i.ip32();
+        match end {
+            End::Jcc => {
+                let c = self.cond(i.condition_code());
+                let t = self.target(i.near_branch32(), frame, EXIT_JUMP, at, n);
+                self.emit(Op::BrIf(c, t));
+                let t = self.target(i.next_ip32(), frame, EXIT_NEXT, at, n);
+                self.emit(Op::Br(t));
+            }
+            End::Jmp => {
+                let t = self.target(i.near_branch32(), frame, EXIT_JUMP, at, n);
+                self.emit(Op::Br(t));
+            }
+            End::Call | End::CallInd => {
+                let next = i.next_ip32();
+                let inline = if end == End::Call {
+                    self.f.callee(frame, i)
+                } else {
+                    None
+                };
+                if let Some(to) = inline {
+                    // Run the callee inline: push the return address and go on there.
+                    let esp = self.reg32(Register::ESP);
+                    let sp = self.binc(Bin::Sub, esp, 4);
+                    let r = self.c(next);
+                    self.store(4, sp, r);
+                    self.set_reg32(Register::ESP, sp);
+                    let callee_frame = self.f.blocks.get(to).map_or(0, |b| b.frame);
+                    let t = self.target(i.near_branch32(), callee_frame, EXIT_CALL, at, n);
+                    self.emit(Op::Br(t));
+                    return;
+                }
+                let target = if end == End::Call {
+                    self.c(i.near_branch32())
+                } else {
+                    self.ind_target(i)
+                };
+                let exit = self.exit(EXIT_CALL, at, n, target, frame, next);
+                self.emit(Op::Call(Box::new(Call {
+                    conv: Conv::Unknown,
+                    stack_adj: None,
+                    exit,
+                    cont: None,
+                })));
+            }
+            End::Ret => {
+                let esp = self.reg32(Register::ESP);
+                let t = self.load(4, false, esp);
+                let imm = if i.op_count() == 1 {
+                    i.immediate16() as u32
+                } else {
+                    0
+                };
+                let sp = self.binc(Bin::Add, esp, 4u32.wrapping_add(imm));
+                self.set_reg32(Register::ESP, sp);
+                // Back into the inline caller when the address is the one its call pushed.
+                if let Some(to) = self.f.continuation(frame)
+                    && let Some(b) = self.f.blocks.get(to)
+                {
+                    let (pc, cf) = (b.pc, b.frame);
+                    let want = self.c(pc);
+                    let same = self.bin(Bin::Eq, t, want);
+                    let tg = self.target(pc, cf, EXIT_RET, at, n);
+                    self.emit(Op::BrIf(same, tg));
+                }
+                let x = self.exit(EXIT_RET, at, n, t, frame, 0);
+                self.emit(Op::Br(Target::Out(x)));
+            }
+            End::JmpInd => {
+                let t = self.ind_target(i);
+                let x = self.exit(EXIT_JUMP, at, n, t, frame, 0);
+                self.emit(Op::Br(Target::Out(x)));
+            }
+            End::Stop(_) => {}
+        }
+    }
+    fn get_reg(&mut self, r: Register) -> V {
+        let full = self.reg32(r.full_register32());
+        match r.size() {
+            4 => full,
+            2 => self.binc(Bin::And, full, 0xffff),
+            _ if is_high_byte(r) => {
+                let s = self.binc(Bin::ShrU, full, 8);
+                self.binc(Bin::And, s, 0xff)
+            }
+            _ => self.binc(Bin::And, full, 0xff),
+        }
+    }
+    fn set_reg(&mut self, r: Register, v: V) {
+        let r32 = r.full_register32();
+        let v = match r.size() {
+            4 => v,
+            2 => {
+                let full = self.reg32(r32);
+                let hi = self.binc(Bin::And, full, 0xffff_0000);
+                let lo = self.binc(Bin::And, v, 0xffff);
+                self.bin(Bin::Or, hi, lo)
+            }
+            _ if is_high_byte(r) => {
+                let full = self.reg32(r32);
+                let keep = self.binc(Bin::And, full, !0xff00);
+                let lo = self.binc(Bin::And, v, 0xff);
+                let sh = self.binc(Bin::Shl, lo, 8);
+                self.bin(Bin::Or, keep, sh)
+            }
+            _ => {
+                let full = self.reg32(r32);
+                let keep = self.binc(Bin::And, full, !0xff);
+                let lo = self.binc(Bin::And, v, 0xff);
+                self.bin(Bin::Or, keep, lo)
+            }
+        };
+        self.set_reg32(r32, v);
+    }
+
+    // ---- Memory operands.
+
+    fn ea(&mut self, i: &Instruction) -> V {
+        let mut a = self.c(i.memory_displacement32());
+        if i.memory_base() != Register::None {
+            let b = self.reg32(i.memory_base());
+            a = if self.const_of(a) == Some(0) {
+                b
+            } else {
+                let d = a;
+                self.bin(Bin::Add, b, d)
+            };
+        }
+        if i.memory_index() != Register::None {
+            let x = self.reg32(i.memory_index());
+            let s = match i.memory_index_scale() {
+                1 => x,
+                n => self.binc(Bin::Shl, x, n.trailing_zeros()),
+            };
+            a = self.bin(Bin::Add, a, s);
+        }
+        a
+    }
+
+    fn load(&mut self, size: u8, signed: bool, addr: V) -> V {
+        let f = self.aff(addr);
+        if !signed && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
+        {
+            return if size == 4 {
+                v
+            } else {
+                self.binc(Bin::And, v, if size == 1 { 0xff } else { 0xffff })
+            };
+        }
+        self.emit(Op::Load { size, signed, addr })
+    }
+
+    fn store(&mut self, size: u8, addr: V, val: V) {
+        let f = self.aff(addr);
+        // Drop what this store may overlap: other roots (unknown), overlapping ranges.
+        self.mem.retain(|(a, s, _)| {
+            a.root == f.root && {
+                let (x0, x1) = (a.off as i32 as i64, a.off as i32 as i64 + *s as i64);
+                let (y0, y1) = (f.off as i32 as i64, f.off as i32 as i64 + size as i64);
+                x1 <= y0 || y1 <= x0
+            }
+        });
+        self.mem.push((f, size, val));
+        self.emit(Op::Store { size, addr, val });
+    }
+
+    // ---- Operands.
+
+    fn read(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>) -> V {
+        match i.op_kind(n) {
+            OpKind::Register => self.get_reg(i.op_register(n)),
+            OpKind::Memory => self.load(size, false, addr.unwrap()),
+            OpKind::Immediate8 => self.c(i.immediate8() as u32),
+            OpKind::Immediate16 => self.c(i.immediate16() as u32),
+            OpKind::Immediate32 => self.c(i.immediate32()),
+            OpKind::Immediate8to16 => self.c(i.immediate8to16() as u16 as u32),
+            OpKind::Immediate8to32 => {
+                let v = i.immediate8to32() as u32;
+                self.c(v & mask_of(size))
+            }
+            k => unreachable!("operand kind {k:?} (supported() admits it)"),
+        }
+    }
+
+    fn write(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>, v: V) {
+        match i.op_kind(n) {
+            OpKind::Register => self.set_reg(i.op_register(n), v),
+            OpKind::Memory => self.store(size, addr.unwrap(), v),
+            k => unreachable!("destination kind {k:?}"),
+        }
+    }
+
+    fn cond(&mut self, cc: ConditionCode) -> V {
+        use ConditionCode as C;
+        if let Some(p) = self.pending {
+            let sh = 32 - p.size as u32 * 8;
+            let sext = |fe: &mut Fe, v: V| {
+                if sh == 0 {
+                    v
+                } else {
+                    let l = fe.binc(Bin::Shl, v, sh);
+                    fe.binc(Bin::ShrS, l, sh)
+                }
+            };
+            let zero = self.c(0);
+            match (p.kind, cc) {
+                (Fk::Sub, C::e) if !p.keep_cf => return self.bin(Bin::Eq, p.a, p.b),
+                (Fk::Sub, C::ne) if !p.keep_cf => return self.bin(Bin::Ne, p.a, p.b),
+                (Fk::Sub, C::b) if !p.keep_cf => return self.bin(Bin::LtU, p.a, p.b),
+                (Fk::Sub, C::ae) if !p.keep_cf => return self.bin(Bin::GeU, p.a, p.b),
+                (Fk::Sub, C::be) if !p.keep_cf => return self.bin(Bin::LeU, p.a, p.b),
+                (Fk::Sub, C::a) if !p.keep_cf => return self.bin(Bin::GtU, p.a, p.b),
+                (Fk::Sub, C::l | C::ge | C::le | C::g) if !p.keep_cf => {
+                    let (a, b) = (sext(self, p.a), sext(self, p.b));
+                    let op = match cc {
+                        C::l => Bin::LtS,
+                        C::ge => Bin::GeS,
+                        C::le => Bin::LeS,
+                        _ => Bin::GtS,
+                    };
+                    return self.bin(op, a, b);
+                }
+                (_, C::e) => return self.bin(Bin::Eq, p.r, zero),
+                (_, C::ne) => return self.bin(Bin::Ne, p.r, zero),
+                (_, C::s | C::ns) => {
+                    let r = sext(self, p.r);
+                    return self.bin(if cc == C::s { Bin::LtS } else { Bin::GeS }, r, zero);
+                }
+                (Fk::Logic, C::l | C::ge | C::le | C::g) => {
+                    // OF = 0: l is SF, le is ZF or SF.
+                    let r = sext(self, p.r);
+                    let op = match cc {
+                        C::l => Bin::LtS,
+                        C::ge => Bin::GeS,
+                        C::le => Bin::LeS,
+                        _ => Bin::GtS,
+                    };
+                    return self.bin(op, r, zero);
+                }
+                _ => {}
+            }
+        }
+        let f = self.cur_flags();
+        let bit = |fe: &mut Fe, sh: u32| {
+            let s = fe.binc(Bin::ShrU, f, sh);
+            fe.binc(Bin::And, s, 1)
+        };
+        let (base, neg) = match cc {
+            C::o | C::no => (bit(self, 11), cc == C::no),
+            C::b | C::ae => (bit(self, 0), cc == C::ae),
+            C::e | C::ne => (bit(self, 6), cc == C::ne),
+            C::be | C::a => {
+                let c = bit(self, 0);
+                let z = bit(self, 6);
+                (self.bin(Bin::Or, c, z), cc == C::a)
+            }
+            C::s | C::ns => (bit(self, 7), cc == C::ns),
+            C::p | C::np => (bit(self, 2), cc == C::np),
+            C::l | C::ge => {
+                let s = bit(self, 7);
+                let o = bit(self, 11);
+                (self.bin(Bin::Ne, s, o), cc == C::ge)
+            }
+            C::le | C::g => {
+                let s = bit(self, 7);
+                let o = bit(self, 11);
+                let lt = self.bin(Bin::Ne, s, o);
+                let z = bit(self, 6);
+                (self.bin(Bin::Or, lt, z), cc == C::g)
+            }
+            C::None => unreachable!(),
+        };
+        if neg { self.emit(Op::Eqz(base)) } else { base }
+    }
+
+    fn lower(&mut self, i: &Instruction) {
+        use Mnemonic::*;
+        let m = i.mnemonic();
+        let size = if i.op_count() > 0 { op_size(i, 0) } else { 4 };
+        let addr = (0..i.op_count())
+            .any(|n| i.op_kind(n) == OpKind::Memory)
+            .then(|| if m == Lea { 0 } else { 1 })
+            .map(|_| self.ea(i));
+        match m {
+            Mov => {
+                let v = self.read(i, 1, size, addr);
+                self.write(i, 0, size, addr, v);
+            }
+            Movzx | Movsx => {
+                let ss = op_size(i, 1);
+                let v = self.read(i, 1, ss, addr);
+                let v = if m == Movsx {
+                    let sh = 32 - ss as u32 * 8;
+                    let l = self.binc(Bin::Shl, v, sh);
+                    let s = self.binc(Bin::ShrS, l, sh);
+                    if size == 4 {
+                        s
+                    } else {
+                        self.binc(Bin::And, s, mask_of(size))
+                    }
+                } else {
+                    v
+                };
+                self.write(i, 0, size, addr, v);
+            }
+            Add | Sub | And | Or | Xor | Cmp | Test => {
+                let a = self.read(i, 0, size, addr);
+                let b = self.read(i, 1, size, addr);
+                let (op, kind) = match m {
+                    Add => (Bin::Add, Fk::Add),
+                    Sub | Cmp => (Bin::Sub, Fk::Sub),
+                    And | Test => (Bin::And, Fk::Logic),
+                    Or => (Bin::Or, Fk::Logic),
+                    _ => (Bin::Xor, Fk::Logic),
+                };
+                let r = self.bin(op, a, b);
+                let r = if size == 4 {
+                    r
+                } else {
+                    self.binc(Bin::And, r, mask_of(size))
+                };
+                if !matches!(m, Cmp | Test) {
+                    self.write(i, 0, size, addr, r);
+                }
+                self.pending = Some(Pending {
+                    kind,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                });
+            }
+            Inc | Dec => {
+                // CF is kept: whatever computes it now must be done first.
+                self.cur_flags();
+                self.pending = None;
+                let a = self.read(i, 0, size, addr);
+                let b = self.c(1);
+                let r = self.bin(if m == Inc { Bin::Add } else { Bin::Sub }, a, b);
+                let r = if size == 4 {
+                    r
+                } else {
+                    self.binc(Bin::And, r, mask_of(size))
+                };
+                self.write(i, 0, size, addr, r);
+                let kind = if m == Inc { Fk::Add } else { Fk::Sub };
+                self.pending = Some(Pending {
+                    kind,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: true,
+                });
+            }
+            Lea => {
+                let a = addr.unwrap();
+                self.set_reg(i.op0_register(), a);
+            }
+            Push => {
+                let v = self.read(i, 0, 4, addr);
+                let esp = self.reg32(Register::ESP);
+                let sp = self.binc(Bin::Sub, esp, 4);
+                self.store(4, sp, v);
+                self.set_reg32(Register::ESP, sp);
+            }
+            Pop => {
+                let esp = self.reg32(Register::ESP);
+                let v = self.load(4, false, esp);
+                let sp = self.binc(Bin::Add, esp, 4);
+                self.set_reg32(Register::ESP, sp);
+                self.set_reg(i.op0_register(), v);
+            }
+            _ => unreachable!("supported() admits only these"),
+        }
+    }
+}
+
+/// Lower a formed region to the IR.
+pub fn lower(f: &Formed) -> (Region, Stats) {
+    let live = liveness(f);
+    let mut r = Region {
+        pc: f.pc,
+        blocks: Vec::with_capacity(f.blocks.len()),
+        slots: 0,
+        frames: f.frames.clone(),
+    };
+    let mut st = Stats::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut fe = Fe {
+            ops: Vec::new(),
+            regs: [None; 8],
+            flags: None,
+            pending: None,
+            applied: None,
+            from_state: false,
+            aff: HashMap::new(),
+            mem: Vec::new(),
+            f,
+            live: &live,
+            bi,
+            frame: b.frame,
+        };
+        let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
+        let body = match b.end {
+            End::Stop(_) => instrs,
+            _ => instrs.split_last().map_or(&[][..], |(_, rest)| rest),
+        };
+        for (k, i) in body.iter().enumerate() {
+            st.instrs += 1;
+            if supported(i) {
+                st.lowered += 1;
+                fe.lower(i);
+            } else {
+                st.fallbacks += 1;
+                fe.fallback((b.from + k) as u32, k as u32 + 1);
+            }
+        }
+        if !matches!(b.end, End::Stop(_)) {
+            st.instrs += 1;
+            st.lowered += 1;
+        }
+        fe.terminate(b.end, instrs.last(), instrs.len() as u32);
+        r.blocks.push(Block {
+            pc: b.pc,
+            ops: fe.ops,
+        });
+    }
+    st.ops = r.blocks.iter().map(|b| b.ops.len() as u32).sum();
+    (r, st)
+}
+
+/// Lowering statistics: guest instructions, lowered and fallbacks; IR ops.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub instrs: u32,
+    pub lowered: u32,
+    pub fallbacks: u32,
+    pub ops: u32,
+}
+
+fn is_high_byte(r: Register) -> bool {
+    matches!(r, Register::AH | Register::CH | Register::DH | Register::BH)
+}
+
+fn mask_of(size: u8) -> u32 {
+    match size {
+        1 => 0xff,
+        2 => 0xffff,
+        _ => u32::MAX,
+    }
+}
+
+fn op_size(i: &Instruction, n: u32) -> u8 {
+    match i.op_kind(n) {
+        OpKind::Register => i.op_register(n).size() as u8,
+        OpKind::Memory => i.memory_size().size() as u8,
+        OpKind::Immediate8 => 1,
+        OpKind::Immediate16 | OpKind::Immediate8to16 => 2,
+        _ => 4,
+    }
+}
+
+/// Whether the front end lowers `i` (else it is a fallback).
+pub fn supported(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
+        return false;
+    }
+    let m = i.mnemonic();
+    if !matches!(
+        m,
+        Mov | Movzx
+            | Movsx
+            | Add
+            | Sub
+            | And
+            | Or
+            | Xor
+            | Cmp
+            | Test
+            | Inc
+            | Dec
+            | Lea
+            | Push
+            | Pop
+    ) {
+        return false;
+    }
+    for n in 0..i.op_count() {
+        match i.op_kind(n) {
+            OpKind::Register => {
+                let r = i.op_register(n);
+                if !(r.is_gpr32() || r.is_gpr16() || r.is_gpr8()) {
+                    return false;
+                }
+            }
+            OpKind::Memory => {
+                if !mem_ok(i) {
+                    return false;
+                }
+                if !matches!(i.memory_size().size(), 1 | 2 | 4) && m != Lea {
+                    return false;
+                }
+            }
+            OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::NearBranch32 => {}
+            _ => return false,
+        }
+    }
+    match m {
+        // 32-bit pushes/pops of registers, immediates and memory (pop to memory: fallback).
+        Push => {
+            i.stack_pointer_increment() == -4
+                && !(i.op0_kind() == OpKind::Register && !i.op0_register().is_gpr32())
+        }
+        Pop => i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32(),
+        Lea => i.op0_register().is_gpr32(),
+        _ => true,
+    }
+}
