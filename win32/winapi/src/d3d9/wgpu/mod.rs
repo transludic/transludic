@@ -3268,8 +3268,8 @@ fn raw_texel(how: Layout, dst: u32, b: [u8; 4]) -> Option<[u8; 4]> {
 fn ps_version(st: &State, obj: u32) -> u32 {
     st.objects
         .get(&obj)
-        .and_then(|o| o.blob.get(..4))
-        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0xffff)
+        .and_then(|o| o.blob.first_chunk::<4>())
+        .map_or(0, |b| u32::from_le_bytes(*b) & 0xffff)
 }
 
 /// The fog a draw's pixel stage applies (glsl::FragCommon::fog: 1..=3 table fog LINEAR, EXP,
