@@ -596,7 +596,7 @@ pub fn SetDIBitsToDevice(
         return lines;
     };
     let clip = super::draw_clip::DrawClip::of(hdc);
-    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into);
+    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into, Rop3::SRCCOPY);
     lines
 }
 
@@ -734,7 +734,7 @@ fn put_rle(
     ) {
         let runs = crate::region::Region::from_rects(&runs).offset(ox, oy);
         let clip = super::draw_clip::DrawClip::of(hdc).and(runs);
-        draw_plan(ctx, &plan, &bmp_src, bmp_dst, &clip, into);
+        draw_plan(ctx, &plan, &bmp_src, bmp_dst, &clip, into, Rop3::SRCCOPY);
     }
     kernel32::lock().process_heap.free(&mut ctx.memory, p);
     lines
@@ -1007,6 +1007,7 @@ pub fn SetDIBits(
         &bmp_dst,
         &super::draw_clip::DrawClip::none(),
         into,
+        Rop3::SRCCOPY,
     );
     lines
 }
