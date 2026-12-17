@@ -665,7 +665,9 @@ pub fn signal() {
     }
     // A host thread (the dsound mixer, signal_event) gets here too: a poisoned count is
     // still a count.
-    *SIGNALS.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let mut signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    *signals = signals.wrapping_add(1);
+    drop(signals);
     SIGNALED.notify_all();
 }
 
