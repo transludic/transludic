@@ -1451,9 +1451,15 @@ pub fn WinExec(ctx: &mut Context, lpCmdLine: u32, _uCmdShow: u32) -> u32 {
 }
 
 /// A breakpoint with no debugger attached: logged, and execution goes on.
+// Wine: dlls/kernelbase/debug.c DebugBreak (DbgBreakPoint: an int3, EXCEPTION_BREAKPOINT, which
+// a program without a debugger or handler dies of). Not raised here: counted as faked.
 #[win32_derive::dllexport]
 pub fn DebugBreak(_ctx: &mut Context) -> u32 {
     log::warn!("DebugBreak");
+    crate::faked::faked!(
+        "kernel32",
+        "DebugBreak: no EXCEPTION_BREAKPOINT is raised; execution goes on"
+    );
     0
 }
 

@@ -97,9 +97,11 @@ fn new_port(ctx: &mut Context) -> u32 {
     h
 }
 
-/// An overlapped operation on `handle` succeeded with `bytes` (iocb.rs `completed`): a packet
-/// for its port, if it has one.
-pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
+/// An overlapped operation on `handle` completed with NTSTATUS `status` and `bytes` (iocb.rs
+/// `completed`): a packet for its port, if it has one. Wine: kernelbase/sync.c
+/// GetQueuedCompletionStatus is TRUE for any status >= 0 (STATUS_NOTIFY_ENUM_DIR among them),
+/// else FALSE with RtlNtStatusToDosError(status).
+pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: u32) {
     let Some((port, key)) = ASSOCIATED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -123,7 +125,11 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
             key,
             overlapped: ov,
             bytes,
-            error: 0,
+            error: if (status as i32) >= 0 {
+                0
+            } else {
+                super::file::status_to_error(status)
+            },
         },
     );
 }
@@ -314,14 +320,35 @@ pub fn PostQueuedCompletionStatus(
     true
 }
 
-// Wine: dlls/kernelbase/file.c CancelIo (NtCancelIoFile: STATUS_INVALID_HANDLE for a handle
-// that isn't open)
-/// CancelIo: I/O here finishes inside the call that starts it, so nothing is ever pending:
-/// TRUE for an open handle, FALSE with ERROR_INVALID_HANDLE otherwise.
+// Wine: dlls/kernelbase/file.c CancelIo -> NtCancelIoFile (server/async.c cancel_async: this
+// thread's asyncs on the handle; none is still success; STATUS_INVALID_HANDLE for a handle that
+// isn't open)
+/// CancelIo: reads and writes here finish inside the call that starts them; this thread's
+/// ReadDirectoryChangesW requests on the handle complete with STATUS_CANCELLED (dirchanges.rs).
 #[win32_derive::dllexport]
-pub fn CancelIo(_ctx: &mut Context, hFile: HANDLE) -> bool {
+pub fn CancelIo(ctx: &mut Context, hFile: HANDLE) -> bool {
     if lock().objects.get(hFile).is_none() {
         set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    super::dirchanges::cancel(ctx, hFile.to_raw(), Some(ctx.thread_id), None);
+    true
+}
+
+// Wine: dlls/kernelbase/file.c CancelIoEx -> NtCancelIoFileEx (server/async.c cancel_async: any
+// thread's asyncs on the handle, only lpOverlapped's when given; none is STATUS_NOT_FOUND,
+// kernel32/tests/pipe.c 3093-3098)
+/// CancelIoEx: as CancelIo for every thread's requests, or the one with lpOverlapped; none
+/// pending is FALSE with ERROR_NOT_FOUND.
+#[win32_derive::dllexport]
+pub fn CancelIoEx(ctx: &mut Context, hFile: HANDLE, lpOverlapped: u32) -> bool {
+    if lock().objects.get(hFile).is_none() {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    let ov = (lpOverlapped != 0).then_some(lpOverlapped);
+    if super::dirchanges::cancel(ctx, hFile.to_raw(), None, ov) == 0 {
+        set_last_error(1168); // ERROR_NOT_FOUND
         return false;
     }
     true
