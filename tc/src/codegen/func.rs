@@ -1944,18 +1944,19 @@ impl<'a> CodeGen<'a> {
         }
         self.line(format!("// {} {}", last.ip, last.iced));
         let c = if long_mode() { "rcx" } else { "ecx" };
+        // The count register is the address size's (Intel SDM vol. 2A, LOOP/LOOPcc): with a 0x67
+        // prefix in 32-bit code, CX alone, ECX's high word untouched (deusex-web issue 1915).
+        let dec = if super::loop_counts_cx(&last.iced) {
+            "let n = (regs.ecx as u16).wrapping_sub(1); \
+             regs.ecx = (regs.ecx & 0xffff_0000) | n as u32; n != 0"
+                .to_string()
+        } else {
+            format!("regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0")
+        };
         let cond = match m {
-            Mnemonic::Loop => Some(format!(
-                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 }}"
-            )),
-            Mnemonic::Loopne => Some(format!(
-                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 && !{} }}",
-                flag("ZF")
-            )),
-            Mnemonic::Loope => Some(format!(
-                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 && {} }}",
-                flag("ZF")
-            )),
+            Mnemonic::Loop => Some(format!("{{ {dec} }}")),
+            Mnemonic::Loopne => Some(format!("{{ {dec} && !{} }}", flag("ZF"))),
+            Mnemonic::Loope => Some(format!("{{ {dec} && {} }}", flag("ZF"))),
             _ => self.cmp_cond(body, last).or_else(|| jcc_cond(m)),
         };
         // A retargeted branch: its condition decides between the variant's target and the
