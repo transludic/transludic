@@ -148,6 +148,8 @@ mod tests_brush;
 #[cfg(test)]
 mod tests_current_object;
 #[cfg(test)]
+mod tests_ddb32;
+#[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
 mod tests_dib_pal_colors;
