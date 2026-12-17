@@ -1,6 +1,8 @@
 mod apc;
 mod change;
 mod child;
+mod child_image;
+mod child_vm;
 mod codepage_wine;
 mod comm;
 mod console;
@@ -78,6 +80,8 @@ pub use apc::*;
 pub use atom::*;
 pub use change::*;
 pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
+pub(crate) use child::{Target as ChildTarget, suspended_child};
+pub(crate) use child_image::PEB as CHILD_PEB;
 pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
@@ -129,6 +133,8 @@ mod waitreg;
 pub use waitreg::*;
 #[cfg(test)]
 mod tests_k32c;
+#[cfg(test)]
+mod tests_k32d;
 
 #[cfg(test)]
 mod locale_tests;
@@ -139,9 +145,17 @@ mod test_tmpdir;
 #[cfg(test)]
 mod tests_atom;
 #[cfg(test)]
+mod tests_barrier;
+#[cfg(test)]
 mod tests_builtin_unload;
 #[cfg(test)]
 mod tests_child;
+#[cfg(test)]
+mod tests_child_image;
+#[cfg(test)]
+mod tests_child_vm;
+#[cfg(test)]
+mod tests_child_vm_model;
 #[cfg(test)]
 mod tests_cmdline_peb;
 #[cfg(test)]
@@ -207,7 +221,11 @@ mod tests_k32e_refused;
 #[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]
+mod tests_load_imports;
+#[cfg(test)]
 mod tests_mailslot;
+#[cfg(test)]
+mod tests_mapping_protect;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
