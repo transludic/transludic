@@ -1282,11 +1282,10 @@ pub fn release(ctx: &mut Context, this: u32) -> u32 {
     }
     // Wine: d3d9/surface.c d3d9_surface_Release, swapchain.c d3d9_swapchain_Release: an object
     // with no references stays at 0 (a device's own surfaces and swap chain).
-    if o.refs == 0 {
+    let Some(refs) = o.refs.checked_sub(1) else {
         return 0;
-    }
-    o.refs -= 1;
-    let refs = o.refs;
+    };
+    o.refs = refs;
     // The last reference gives back the device's (taken in `create` or `addref`), after the
     // object goes, "as it may cause the device to be destroyed" (Wine: d3d9_surface_Release).
     let owner = if refs == 0 && o.kind != Some(Kind::Device) {
@@ -1650,6 +1649,44 @@ pub(crate) fn sampler_dcls(blob: &[u8]) -> (u16, u16) {
         i = i.saturating_add(1).saturating_add(len);
     }
     (vol, two_d)
+}
+
+/// A ps_3_0 that declares an input register with usage POSITION, index 0: Wine refuses it
+/// (D3DERR_INVALIDCALL; tests/visual.c test_position_index's ps_code_bad).
+// provenance: wine-informed dlls/wined3d/shader.c shader_get_registers_used
+pub(crate) fn ps3_position0_input(blob: &[u8]) -> bool {
+    let t: Vec<u32> = blob
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default()))
+        .collect();
+    if t.first()
+        .is_none_or(|&v| v >> 16 != 0xffff || (v >> 8) & 0xff != 3)
+    {
+        return false;
+    }
+    let mut i = 1usize;
+    while let Some(&tok) = t.get(i) {
+        if tok == 0x0000_ffff {
+            break;
+        }
+        let op = tok & 0xffff;
+        let len = if op == 0xfffe {
+            (tok >> 16) & 0x7fff
+        } else {
+            (tok >> 24) & 0xf
+        } as usize;
+        // dcl: its usage token (usage bits 0-3, index bits 16-19), then an input (v#) register.
+        if op == 0x1f
+            && let (Some(&d), Some(&r)) = (t.get(i.saturating_add(1)), t.get(i.saturating_add(2)))
+            && ((r >> 28) & 7) | ((r >> 8) & 0x18) == 1
+            && d & 0xf == 0
+            && (d >> 16) & 0xf == 0
+        {
+            return true;
+        }
+        i = i.saturating_add(1).saturating_add(len);
+    }
+    false
 }
 
 /// The guest memory behind a surface, volume or buffer (allocated on first use).
@@ -2141,6 +2178,31 @@ fn autogen_check(volume: bool, levels: u32, usage: u32, pool: u32) -> bool {
     const D3DUSAGE_WRITEONLY: u32 = 8;
     usage & D3DUSAGE_WRITEONLY == 0
         && (usage & D3DUSAGE_AUTOGENMIPMAP == 0 || (!volume && pool != 2 && levels <= 1))
+}
+
+// provenance: wine-informed dlls/wined3d/resource.c wined3d_resource_init
+/// The checks every resource creation shares, as wined3d makes them for d3d8 and d3d9 alike:
+/// a render target or depth stencil only in D3DPOOL_DEFAULT (its other pools have CPU access,
+/// d3d9_private.h wined3daccess_from_d3dpool) and never DYNAMIC (wined3d/resource.c
+/// wined3d_resource_init); and no multisample type the adapter doesn't offer
+/// (wined3d/texture.c wined3d_texture_init: WINED3DERR_NOTAVAILABLE, which d3d9's
+/// d3d9_device_create_surface makes D3DERR_INVALIDCALL). All are D3DERR_INVALIDCALL.
+pub(crate) fn resource_refused(usage: u32, pool: u32, multisample: u32) -> bool {
+    const BIND: u32 = D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL;
+    const D3DUSAGE_DYNAMIC: u32 = 0x200;
+    if usage & BIND != 0 && (pool != 0 || usage & D3DUSAGE_DYNAMIC != 0) {
+        return true;
+    }
+    if multisample != 0 {
+        // CheckDeviceMultiSampleType offers none (its faked! line): the quality isn't
+        // looked at, as Wine doesn't for a type it refuses.
+        crate::faked::faked!(
+            "d3d9",
+            "Create* with a multisample type: D3DERR_INVALIDCALL (no multisample type is available)"
+        );
+        return true;
+    }
+    false
 }
 
 // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_flag_auto_gen_mipmap
@@ -4244,6 +4306,12 @@ pub mod IDirect3DDevice9 {
         // back buffer, sized by the parameters or the device's.
         let mut pp: [u32; 14] = ctx.memory.read(pPresentationParameters);
         let dev = lock().present_params;
+        // Wine: d3d9/device.c d3d9_device_CreateAdditionalSwapChain: a fullscreen chain, or any
+        // while a chain of the device is fullscreen (its own is the only one that can be), is
+        // D3DERR_INVALIDCALL.
+        if pp[8] == 0 || dev[8] == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         if pp[0] == 0 || pp[1] == 0 {
             pp[0] = dev[0];
             pp[1] = dev[1];
@@ -4598,7 +4666,7 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateTexture");
-        if !autogen_check(false, Levels, Usage, Pool) {
+        if !autogen_check(false, Levels, Usage, Pool) || resource_refused(Usage, Pool, 0) {
             return D3DERR_INVALIDCALL;
         }
         if !image_fits(Format, Width, Height, 1) {
@@ -4655,7 +4723,11 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateVolumeTexture");
-        if !autogen_check(true, Levels, Usage, Pool) {
+        // Wine: d3d9/texture.c d3d9_texture_3d_init: no render target or depth stencil volumes.
+        if !autogen_check(true, Levels, Usage, Pool)
+            || Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0
+            || resource_refused(Usage, Pool, 0)
+        {
             return D3DERR_INVALIDCALL;
         }
         if !image_fits(Format, Width, Height, Depth) {
@@ -4708,7 +4780,7 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateCubeTexture");
-        if !autogen_check(false, Levels, Usage, Pool) {
+        if !autogen_check(false, Levels, Usage, Pool) || resource_refused(Usage, Pool, 0) {
             return D3DERR_INVALIDCALL;
         }
         if !image_fits(Format, EdgeLength, EdgeLength, 1) {
@@ -4838,13 +4910,20 @@ pub mod IDirect3DDevice9 {
         Width: u32,
         Height: u32,
         Format: u32,
-        _MultiSample: u32,
+        MultiSample: u32,
         _MultisampleQuality: u32,
         _Lockable: u32,
         ppSurface: u32,
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateRenderTarget");
+        // Wine: d3d9/device.c d3d9_device_CreateRenderTarget: *surface = NULL first.
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
+        }
+        if resource_refused(D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, MultiSample) {
+            return D3DERR_INVALIDCALL;
+        }
         // Wine: dlls/wined3d/texture.c wined3d_texture_init: no surface of D3DFMT_UNKNOWN
         // (D3DERR_INVALIDCALL from d3d9_device_create_surface).
         if Format == 0 {
@@ -4884,7 +4963,7 @@ pub mod IDirect3DDevice9 {
                 Width,
                 Height,
                 Format,
-                _MultiSample,
+                MultiSample,
                 _MultisampleQuality,
                 _Lockable,
                 ppSurface,
@@ -4915,13 +4994,20 @@ pub mod IDirect3DDevice9 {
         Width: u32,
         Height: u32,
         Format: u32,
-        _MultiSample: u32,
+        MultiSample: u32,
         _MultisampleQuality: u32,
         _Discard: u32,
         ppSurface: u32,
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateDepthStencilSurface");
+        // Wine: d3d9/device.c d3d9_device_CreateDepthStencilSurface: *surface = NULL first.
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
+        }
+        if resource_refused(D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, MultiSample) {
+            return D3DERR_INVALIDCALL;
+        }
         // Wine: dlls/wined3d/texture.c wined3d_texture_init: no surface of D3DFMT_UNKNOWN
         // (D3DERR_INVALIDCALL from d3d9_device_create_surface).
         if Format == 0 {
@@ -4937,7 +5023,7 @@ pub mod IDirect3DDevice9 {
                 Width,
                 Height,
                 Format,
-                _MultiSample,
+                MultiSample,
                 _MultisampleQuality,
                 _Discard,
                 ppSurface,
@@ -6447,10 +6533,12 @@ pub mod IDirect3DDevice9 {
         // test_vertex_declaration_alignment's UNUSED rows).
         let refused = blob
             .chunks_exact(8)
-            .take_while(|e| !(e[0] == 0xff && e[1] == 0))
-            .any(|e| {
-                let stream = u16::from_le_bytes([e[0], e[1]]);
-                e[4] > 17 || (e[4] == 17 && stream < 16)
+            .take_while(|e| !matches!(e, [0xff, 0, ..]))
+            .any(|e| match *e {
+                [s0, s1, _, _, ty, ..] => {
+                    ty > 17 || (ty == 17 && u16::from_le_bytes([s0, s1]) < 16)
+                }
+                _ => false,
             });
         if refused {
             const E_FAIL: u32 = 0x8000_4005;
@@ -6988,6 +7076,9 @@ pub mod IDirect3DDevice9 {
             blob.len(),
             u32::from_le_bytes(blob[..4].try_into().unwrap())
         );
+        if ps3_position0_input(&blob) {
+            return D3DERR_INVALIDCALL;
+        }
         let dumped = blob.clone();
         let sampler_dcls = sampler_dcls(&blob);
         let s = create(

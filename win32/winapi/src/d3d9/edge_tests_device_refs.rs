@@ -1,5 +1,5 @@
 //! A d3d9 device's reference count: the device holds its IDirect3D9, and what it makes holds
-//! the device while the program holds it. Expected values ported from Wine's
+//! the device while the program holds it. Expected values from Wine's
 //! dlls/d3d9/tests/device.c test_refcount (the CHECK_CALL/CHECK_REFCOUNT device counts).
 
 use super::*;
@@ -299,16 +299,12 @@ fn unused_declaration_type_is_refused() {
             let dev = device(&mut ctx, d3d);
             // {stream, offset, type, method, usage, usage index}, then D3DDECL_END.
             let row = |stream: u16, usage: u8, index: u8| -> [u8; 24] {
-                let mut e = [0u8; 24];
-                e[4] = 2; // POSITION FLOAT3 at stream 0, offset 0
-                e[8..10].copy_from_slice(&stream.to_le_bytes());
-                e[10] = 16;
-                e[12] = 17; // D3DDECLTYPE_UNUSED
-                e[14] = usage;
-                e[15] = index;
-                e[16] = 0xff;
-                e[20] = 17;
-                e
+                let [s0, s1] = stream.to_le_bytes();
+                [
+                    0, 0, 0, 0, 2, 0, 0, 0, // POSITION FLOAT3 at stream 0, offset 0
+                    s0, s1, 16, 0, 17, 0, usage, index, // D3DDECLTYPE_UNUSED
+                    0xff, 0, 0, 0, 17, 0, 0, 0, // D3DDECL_END
+                ]
             };
             const E_FAIL: u32 = 0x8000_4005;
             for (stream, usage, index) in [(0, 5, 12), (1, 5, 12), (0, 3, 0), (1, 3, 0)] {
@@ -319,6 +315,256 @@ fn unused_declaration_type_is_refused() {
                     E_FAIL
                 );
             }
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
+
+/// CreateRenderTarget and CreateDepthStencilSurface refuse a multisample type the adapter
+/// doesn't offer (Wine tests/device.c test_invalid_multisample, its "not available" branches;
+/// wined3d/texture.c wined3d_texture_init's multisample check, NOTAVAILABLE made INVALIDCALL by
+/// d3d9_device_create_surface). This adapter offers none (CheckDeviceMultiSampleType), so
+/// nothing is created and the device ends with no references left.
+#[test]
+fn unavailable_multisample_surfaces_are_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::unavailable_multisample_surfaces_are_refused"
+        ),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            // D3DMULTISAMPLE_NONMASKABLE (1), 2_SAMPLES, 15_SAMPLES.
+            for ms in [1, 2, 15] {
+                assert_eq!(
+                    IDirect3D9::CheckDeviceMultiSampleType(
+                        &mut ctx,
+                        d3d,
+                        0,
+                        1,
+                        D3DFMT_X8R8G8B8,
+                        1,
+                        ms,
+                        0
+                    ),
+                    D3DERR_NOTAVAILABLE
+                );
+                assert_eq!(
+                    IDirect3DDevice9::CreateRenderTarget(
+                        &mut ctx,
+                        dev,
+                        128,
+                        128,
+                        D3DFMT_X8R8G8B8,
+                        ms,
+                        0,
+                        0,
+                        OUT2,
+                        0
+                    ),
+                    D3DERR_INVALIDCALL
+                );
+                assert_eq!(
+                    IDirect3DDevice9::CreateDepthStencilSurface(
+                        &mut ctx,
+                        dev,
+                        128,
+                        128,
+                        D3DFMT_D24S8,
+                        ms,
+                        0,
+                        0,
+                        OUT2,
+                        0
+                    ),
+                    D3DERR_INVALIDCALL
+                );
+            }
+            // D3DMULTISAMPLE_NONE still makes one.
+            assert_eq!(
+                IDirect3DDevice9::CreateRenderTarget(
+                    &mut ctx,
+                    dev,
+                    128,
+                    128,
+                    D3DFMT_X8R8G8B8,
+                    0,
+                    0,
+                    0,
+                    OUT2,
+                    0
+                ),
+                S_OK
+            );
+            let rt = ctx.memory.read::<u32>(OUT2);
+            assert_eq!(IDirect3DSurface9::Release(&mut ctx, rt), 0);
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
+
+/// CreateAdditionalSwapChain makes windowed chains only, and none while the device is
+/// fullscreen (Wine d3d9/device.c d3d9_device_CreateAdditionalSwapChain; tests/device.c
+/// test_swapchain's D3DERR_INVALIDCALL checks after the chains are released).
+#[test]
+fn additional_swap_chains_are_windowed_only() {
+    in_own_process(
+        concat!(module_path!(), "::additional_swap_chains_are_windowed_only"),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            let mut pp = [0u32; 14];
+            (pp[3], pp[6]) = (1, 1); // one back buffer, D3DSWAPEFFECT_DISCARD
+            ctx.memory.write(A, pp);
+            assert_eq!(
+                IDirect3DDevice9::CreateAdditionalSwapChain(&mut ctx, dev, A, OUT2),
+                D3DERR_INVALIDCALL
+            );
+            pp[8] = 1; // Windowed
+            ctx.memory.write(A, pp);
+            assert_eq!(
+                IDirect3DDevice9::CreateAdditionalSwapChain(&mut ctx, dev, A, OUT2),
+                S_OK
+            );
+            let sc = ctx.memory.read::<u32>(OUT2);
+            assert_eq!(IDirect3DSwapChain9::Release(&mut ctx, sc), 0);
+            // A fullscreen device: a windowed chain is refused too.
+            lock().present_params[8] = 0;
+            ctx.memory.write(A, pp);
+            assert_eq!(
+                IDirect3DDevice9::CreateAdditionalSwapChain(&mut ctx, dev, A, OUT2),
+                D3DERR_INVALIDCALL
+            );
+            lock().present_params[8] = 1;
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
+
+/// A ps_3_0 that declares an input as POSITION0 is refused; POSITION1 or TEXCOORD0 is not
+/// (Wine wined3d/shader.c shader_get_registers_used; tests/visual.c test_position_index's
+/// ps_code_bad, ps_code and ps_code_2).
+#[test]
+fn ps_3_0_position0_input_is_refused() {
+    in_own_process(
+        concat!(module_path!(), "::ps_3_0_position0_input_is_refused"),
+        || {
+            let mut ctx = setup();
+            unsafe { IDirect3DPixelShader9::VTABLE = crate::test_util::RET };
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            let code = |usage: u32| -> [u32; 8] {
+                [
+                    0xffff_0300,
+                    0x0200_001f,
+                    usage,
+                    0x900f_0000,
+                    0x0200_0001,
+                    0x800f_0800,
+                    0x90e4_0000,
+                    0x0000_ffff,
+                ]
+            };
+            ctx.memory.write(A, code(0x8000_0000));
+            assert_eq!(
+                IDirect3DDevice9::CreatePixelShader(&mut ctx, dev, A, OUT2),
+                D3DERR_INVALIDCALL
+            );
+            for usage in [0x8001_0000, 0x8000_0005] {
+                ctx.memory.write(A, code(usage));
+                assert_eq!(
+                    IDirect3DDevice9::CreatePixelShader(&mut ctx, dev, A, OUT2),
+                    S_OK
+                );
+                let ps = ctx.memory.read::<u32>(OUT2);
+                assert_eq!(IDirect3DPixelShader9::Release(&mut ctx, ps), 0);
+            }
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
+
+/// A render target or depth stencil texture lives in D3DPOOL_DEFAULT only and isn't DYNAMIC,
+/// and no volume texture is either (Wine wined3d/resource.c wined3d_resource_init with
+/// d3d9_private.h wined3daccess_from_d3dpool; d3d9/texture.c d3d9_texture_3d_init;
+/// tests/device.c test_resource_access's volume texture rows).
+#[test]
+fn render_target_textures_need_the_default_pool() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::render_target_textures_need_the_default_pool"
+        ),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            const DYNAMIC: u32 = 0x200;
+            for (usage, pool) in [
+                (D3DUSAGE_RENDERTARGET, 1),
+                (D3DUSAGE_RENDERTARGET, D3DPOOL_SYSTEMMEM),
+                (D3DUSAGE_RENDERTARGET, D3DPOOL_SCRATCH),
+                (D3DUSAGE_RENDERTARGET | DYNAMIC, D3DPOOL_DEFAULT),
+            ] {
+                assert_eq!(
+                    IDirect3DDevice9::CreateTexture(
+                        &mut ctx,
+                        dev,
+                        16,
+                        16,
+                        1,
+                        usage,
+                        D3DFMT_X8R8G8B8,
+                        pool,
+                        OUT2,
+                        0
+                    ),
+                    D3DERR_INVALIDCALL,
+                    "usage {usage:#x} pool {pool}"
+                );
+            }
+            for usage in [D3DUSAGE_RENDERTARGET, D3DUSAGE_DEPTHSTENCIL] {
+                assert_eq!(
+                    IDirect3DDevice9::CreateVolumeTexture(
+                        &mut ctx,
+                        dev,
+                        16,
+                        16,
+                        16,
+                        1,
+                        usage,
+                        D3DFMT_X8R8G8B8,
+                        D3DPOOL_DEFAULT,
+                        OUT2,
+                        0
+                    ),
+                    D3DERR_INVALIDCALL
+                );
+            }
+            assert_eq!(
+                IDirect3DDevice9::CreateTexture(
+                    &mut ctx,
+                    dev,
+                    16,
+                    16,
+                    1,
+                    D3DUSAGE_RENDERTARGET,
+                    D3DFMT_X8R8G8B8,
+                    D3DPOOL_DEFAULT,
+                    OUT2,
+                    0
+                ),
+                S_OK
+            );
+            let t = ctx.memory.read::<u32>(OUT2);
+            assert_eq!(IDirect3DTexture9::Release(&mut ctx, t), 0);
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
             assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
         },
