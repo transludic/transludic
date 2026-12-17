@@ -18,7 +18,7 @@ fn watchdog(secs: u64) {
     });
 }
 
-/// The main thread waits (5 s); a second thread pulses the event once the main thread is
+/// The main thread waits (20 s); a second thread pulses the event once the main thread is
 /// blocked. The wait must end with the event, and the event is reset after.
 fn pulse_wakes_a_blocked_waiter(manual: bool) {
     watchdog(30);
@@ -35,12 +35,21 @@ fn pulse_wakes_a_blocked_waiter(manual: bool) {
         crate::gil::thread_body(ticket, || {
             let mut worker = context_of(0x20_0000);
             worker.thread_id = 2;
-            // Let the main thread block in its wait first.
-            crate::gil::blocking(|| std::thread::sleep(std::time::Duration::from_millis(300)));
+            // Once the main thread is blocked in its wait (registered on the event; issue 2133:
+            // a fixed sleep assumed it, and a pulse before it blocks is lost).
+            let mut blocked = false;
+            for _ in 0..2000 {
+                if super::test_event_waiters(ev).contains(&MAIN) {
+                    blocked = true;
+                    break;
+                }
+                crate::gil::blocking(|| std::thread::sleep(std::time::Duration::from_millis(10)));
+            }
+            assert!(blocked, "the main thread never blocked on the event");
             assert!(PulseEvent(&mut worker, ev));
         })
     });
-    assert_eq!(WaitForSingleObject(ctx, ev, 5000), WAIT_OBJECT_0);
+    assert_eq!(WaitForSingleObject(ctx, ev, 20000), WAIT_OBJECT_0);
     crate::gil::blocking(|| t.join().unwrap());
     assert_eq!(WaitForSingleObject(ctx, ev, 0), WAIT_TIMEOUT);
 }
