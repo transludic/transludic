@@ -90,7 +90,15 @@ fn stub_entry(n: usize) -> (String, Option<(u32, u32)>) {
 }
 
 fn missing<const N: usize>(ctx: &mut Context) -> Cont {
-    let (name, soft) = stub_entry(N);
+    missing_call(N, ctx)
+}
+
+/// missing::<N>'s body, once (one call count per stub index, as before). Inlined into each of the
+/// 4096 instances it was most of pe-interp's own release compile: 4097 of its 4275 functions,
+/// ~75 s of LLVM in one codegen unit, now ~10 s.
+#[inline(never)]
+fn missing_call(index: usize, ctx: &mut Context) -> Cont {
+    let (name, soft) = stub_entry(index);
     let Some((pop, fail)) = soft else {
         panic!("import {name} is not implemented")
     };
@@ -100,13 +108,13 @@ fn missing<const N: usize>(ctx: &mut Context) -> Cont {
     static CALLS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
     let n = {
         let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-        match calls.iter_mut().find(|(k, _)| *k == N) {
+        match calls.iter_mut().find(|(k, _)| *k == index) {
             Some((_, n)) => {
                 *n += 1;
                 *n
             }
             None => {
-                calls.push((N, 1));
+                calls.push((index, 1));
                 1
             }
         }
