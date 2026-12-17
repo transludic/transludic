@@ -410,3 +410,70 @@ fn temp_file_name_completes_request() {
         },
     );
 }
+
+/// Closing a directory handle associated with a completion port posts its outstanding request's
+/// STATUS_NOTIFY_CLEANUP completion: GetQueuedCompletionStatus is TRUE (the status is not an
+/// error: kernelbase/sync.c 1266, iosb.Status >= 0) with 0 bytes, the key and the OVERLAPPED.
+/// The handle's port association has to outlive that completion (CloseHandle's order).
+#[test]
+fn close_posts_cleanup_packet() {
+    in_own_process(
+        concat!(module_path!(), "::close_posts_cleanup_packet"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let (_dir, hdir) = setup(&mut ctx, "winapi-k32r1-closeport");
+            let port = CreateIoCompletionPort(&mut ctx, hdir, HANDLE::null(), 5, 0);
+            assert!(!port.is_null());
+            overlapped(&mut ctx, OV, 0);
+            assert!(rdc(&mut ctx, hdir, BUF_LEN, DIR_NAME, OV));
+            assert_eq!(ctx.memory.read::<u32>(OV), STATUS_PENDING);
+            assert!(CloseHandle(&mut ctx, hdir));
+            assert_eq!(ctx.memory.read::<u32>(OV), STATUS_NOTIFY_CLEANUP);
+            for a in [0x9a00u32, 0x9a04, 0x9a08] {
+                ctx.memory.write::<u32>(a, 0xdead_beef);
+            }
+            set_last_error(0);
+            let got = GetQueuedCompletionStatus(
+                &mut ctx,
+                port,
+                Ptr::new(0x9a00),
+                Ptr::new(0x9a04),
+                Ptr::new(0x9a08),
+                0,
+            );
+            let error = GetLastError(&mut ctx);
+            assert!(got, "a packet, TRUE (last error {error})");
+            assert_eq!(ctx.memory.read::<u32>(0x9a00), 0);
+            assert_eq!(ctx.memory.read::<u32>(0x9a04), 5);
+            assert_eq!(ctx.memory.read::<u32>(0x9a08), OV);
+        },
+    );
+}
+
+/// The flag that lets `record` and `deliver` skip the watch list stays set while any watch is
+/// left and is cleared when the last one goes with its handle.
+#[test]
+fn last_close_clears_watch_flag() {
+    in_own_process(
+        concat!(module_path!(), "::last_close_clears_watch_flag"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let (_dir, hdir) = setup(&mut ctx, "winapi-k32r1-anyflag");
+            let v = name(&mut ctx, 1, "v");
+            assert!(CreateDirectoryW(&mut ctx, Ptr::new(v), 0));
+            let hv = open_dir(&mut ctx, v);
+            assert!(!super::dirchanges::any_watch());
+            overlapped(&mut ctx, OV, 0);
+            overlapped(&mut ctx, OV2, 0);
+            assert!(rdc(&mut ctx, hdir, BUF_LEN, DIR_NAME, OV));
+            assert!(rdc(&mut ctx, hv, BUF_LEN, DIR_NAME, OV2));
+            assert!(super::dirchanges::any_watch());
+            assert!(CloseHandle(&mut ctx, hdir));
+            assert!(super::dirchanges::any_watch(), "v's watch is left");
+            assert!(CloseHandle(&mut ctx, hv));
+            assert!(!super::dirchanges::any_watch());
+        },
+    );
+}

@@ -1878,8 +1878,10 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     }
     if lock().objects.get(hObject).is_none() {
         super::share::forget(hObject.to_raw());
-        super::iocb::forget(hObject.to_raw());
+        // Outstanding directory change requests complete first: their completion packet or
+        // BindIoCompletionCallback call needs the port/callback binding iocb::forget drops.
         super::dirchanges::forget(ctx, hObject.to_raw());
+        super::iocb::forget(hObject.to_raw());
     }
     true
 }

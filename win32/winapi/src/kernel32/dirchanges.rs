@@ -78,6 +78,12 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// Results of completed calls without an OVERLAPPED, by their event: (status, bytes).
 static SYNC_RESULTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
+/// Whether any watch exists (tests: the flag goes with the last watch).
+#[cfg(test)]
+pub(super) fn any_watch() -> bool {
+    ANY.load(Ordering::Relaxed)
+}
+
 fn watches() -> std::sync::MutexGuard<'static, Vec<Watch>> {
     WATCHES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -161,8 +167,10 @@ pub(crate) fn record_move(src: &Path, dst: &Path, kind: u32) {
 }
 
 /// The directory handle `handle` closed: its watch goes, and requests still outstanding complete
-/// with STATUS_NOTIFY_CLEANUP and no data (Windows; Wine: server/change.c dir_close_handle ->
-/// fd close cancels the asyncs). A call without an OVERLAPPED waiting on another thread wakes.
+/// with STATUS_NOTIFY_CLEANUP and no data, as Windows completes them. Wine differs: closing the
+/// handle ends the requests' asyncs with STATUS_HANDLES_CLOSED (server/async.c 280). A call
+/// without an OVERLAPPED waiting on another thread wakes. CloseHandle calls this before
+/// iocb::forget, so an associated completion port or bound callback still gets the completion.
 pub(crate) fn forget(ctx: &mut Context, handle: u32) {
     if !ANY.load(Ordering::Relaxed) {
         return;
