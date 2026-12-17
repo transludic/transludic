@@ -1141,6 +1141,17 @@ fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
                 &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
             )
         })
+    } else if msg.message == WM::PAINT as u32 {
+        // The host canvas with no procedure (a dialog's blank canvas before the program's
+        // window): its paint is validated, as DefWindowProc's WM_PAINT would (BeginPaint,
+        // EndPaint), or PeekMessage hands it out again forever (issue 1913).
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "DispatchMessage: WM_PAINT for the host canvas with no window procedure validates it (no procedure runs)"
+        );
+        super::paint::forget(hwnd);
+        0
     } else {
         log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
