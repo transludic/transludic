@@ -826,12 +826,6 @@ pub fn ordinal15(_ctx: &mut Context, netshort: u32) -> u32 {
     (netshort as u16).swap_bytes() as u32
 }
 
-/// gethostbyaddr (ordinal 51): no host.
-#[win32_derive::dllexport]
-pub fn ordinal51(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("ws2_32!gethostbyaddr", 0u32, a0, a1, a2)
-}
-
 /// WSASetLastError (ordinal 112).
 #[win32_derive::dllexport]
 pub fn ordinal112(ctx: &mut Context, iError: i32) {
@@ -851,6 +845,10 @@ pub fn ordinal113(_ctx: &mut Context) -> i32 {
 pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
     __WSAFDIsSet(ctx, s, set)
 }
+
+// gethostbyaddr, getservbyname, getservbyport: ws2_32/resolve.rs.
+mod resolve;
+pub use resolve::*;
 
 #[cfg(test)]
 #[path = "ws2_32_retro_tests.rs"]

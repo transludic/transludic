@@ -1318,7 +1318,7 @@ fn add_string(ctx: &mut Context, hwnd: u32, lb_msg: u32, w: u32, l: u32, wide: b
 }
 
 /// The ComboBox window procedure. Wine: ComboWndProc_common.
-pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u32 {
+pub(super) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u32 {
     const WM_NCCREATE: u32 = 0x81;
     const WM_NCDESTROY: u32 = 0x82;
     const WM_CREATE: u32 = 0x1;
