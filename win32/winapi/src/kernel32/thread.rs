@@ -713,6 +713,7 @@ pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
 /// The pseudo-handle (HANDLE)~1, as Windows and Wine give it (dlls/kernelbase/thread.c
 /// kernelbase_GetCurrentThread): CloseHandle of it is a no-op, and every thread call resolves it
 /// to the caller (real_thread_handle, thread_id_of); DuplicateHandle turns it into a real one.
+// Wine: dlls/kernelbase/thread.c GetCurrentThread
 // provenance: wine-informed dlls/kernelbase/thread.c GetCurrentThread
 #[win32_derive::dllexport]
 pub fn GetCurrentThread(_ctx: &mut Context) -> HANDLE {

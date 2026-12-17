@@ -1056,11 +1056,8 @@ pub fn WriteConsoleInputW(
         return false;
     };
     let Some(event) = with_console(ctx, hConsoleInput, Kind::Input, |c| {
-        for r in raw.chunks_exact(INPUT_RECORD_SIZE as usize) {
-            if let Ok(rec) = <[u8; 20]>::try_from(r) {
-                c.input.push_back(rec);
-            }
-        }
+        let (records, _) = raw.as_chunks::<{ INPUT_RECORD_SIZE as usize }>();
+        c.input.extend(records.iter().copied());
         Ok((!c.input.is_empty()).then_some(c.input_event))
     }) else {
         return false;
