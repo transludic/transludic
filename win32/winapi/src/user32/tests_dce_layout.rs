@@ -101,3 +101,64 @@ fn begin_paint_rtl_mirrors_across_the_client() {
         },
     );
 }
+
+/// A 200-wide CS_OWNDC child under LAYOUT_RTL mirrors across its own client (logical 0 is
+/// device 199), and after MoveWindow of the child alone to 100 wide, its DC (GetDC again)
+/// mirrors across 100. Wine: dlls/win32u/dce.c update_visible_region sets the DC's vis_rect to
+/// that window's client rectangle each time its DCE is dirty (a move or resize of the window
+/// invalidates it: invalidate_dce), and dc.c construct_window_to_viewport mirrors across it.
+#[test]
+fn own_dc_child_rtl_follows_its_client() {
+    in_own_process(
+        concat!(module_path!(), "::own_dc_child_rtl_follows_its_client"),
+        || {
+            const WS_CHILD_VISIBLE: u32 = 0x5000_0000;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let own = class(ctx, b"rtl_owndc_child\0", CS_OWNDC);
+            let top = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(own),
+                Ptr::new(0),
+                WS_OVERLAPPED_VISIBLE,
+                0,
+                0,
+                CW::from_abi(300),
+                CW::from_abi(100),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            let child = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(own),
+                Ptr::new(0),
+                WS_CHILD_VISIBLE,
+                10,
+                10,
+                CW::from_abi(200),
+                CW::from_abi(50),
+                top,
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            assert_eq!(client_width(ctx, child), 200);
+            let hdc = GetDC(ctx, child);
+            assert!(!hdc.is_null());
+            assert_eq!(gdi32::SetLayout(ctx, hdc, LAYOUT_RTL), 0);
+            assert_eq!(lp_to_dp(ctx, hdc, 0), 199);
+            ReleaseDC(ctx, child, hdc);
+
+            assert!(MoveWindow(ctx, child, 10, 10, 100, 50, false));
+            assert_eq!(client_width(ctx, child), 100);
+            let again = GetDC(ctx, child);
+            assert_eq!(again, hdc);
+            assert_eq!(lp_to_dp(ctx, again, 0), 99);
+            ReleaseDC(ctx, child, again);
+        },
+    );
+}
