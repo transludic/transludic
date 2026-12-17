@@ -145,10 +145,12 @@ fn null_startup(ctx: &mut Context, version: u32, data: u32) -> u32 {
 
 const SOCKET_ERROR: i32 = -1;
 
-/// send and sendto on the null network: every byte is sent, nowhere (WSAENOTSOCK for no socket).
-// Wine: dlls/ws2_32/socket.c send, sendto (WS2_sendto: the bytes sent)
+/// send and sendto on the null network: every byte is sent, nowhere (WSAENOTSOCK for no socket;
+/// WSAENOTCONN on a stream socket, which never connects).
+// Wine: dlls/ws2_32/socket.c send, sendto (WS2_sendto: the bytes sent; the host sendmsg's ENOTCONN:
+// WSAENOTCONN)
 fn null_send(s: u32, len: u32) -> i32 {
-    if !null_net::is_socket(s) {
+    if !null_net::sendable(s) {
         return SOCKET_ERROR;
     }
     null_net::implicit_bind(s);
@@ -310,14 +312,15 @@ pub fn ordinal4(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     connect(ctx, s, name, namelen)
 }
 
-/// getpeername: in the null network no socket is ever connected, so WSAENOTCONN, as for an
-/// unconnected socket.
+/// getpeername: on the null network no stream socket is ever connected (WSAENOTCONN); a
+/// connected datagram socket gives its peer (null_net::getpeername).
 // provenance: wine-informed dlls/ws2_32/tests/sock.c test_getpeername
-// Wine: dlls/ws2_32/tests/sock.c test_getpeername (unconnected: WSAENOTCONN)
+// Wine: dlls/ws2_32/tests/sock.c test_getpeername (unconnected: WSAENOTCONN; a connected
+// datagram socket: its peer)
 #[win32_derive::dllexport]
 pub fn getpeername(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
-        return null_net::getpeername(s);
+        return null_net::getpeername(ctx, s, name, namelen);
     }
     ws2_32::getpeername(ctx, s, name, namelen)
 }
@@ -401,10 +404,7 @@ pub fn ordinal12(ctx: &mut Context, s: u32, cmd: u32, argp: u32) -> i32 {
 #[win32_derive::dllexport]
 pub fn listen(ctx: &mut Context, s: u32, backlog: u32) -> i32 {
     if null() {
-        if !null_net::is_socket(s) {
-            return SOCKET_ERROR;
-        }
-        return ok("listen");
+        return null_net::listen(s);
     }
     ws2_32::listen(ctx, s, backlog as i32)
 }
@@ -584,10 +584,7 @@ pub fn ordinal21(
 #[win32_derive::dllexport]
 pub fn shutdown(ctx: &mut Context, s: u32, how: u32) -> i32 {
     if null() {
-        if !null_net::is_socket(s) {
-            return SOCKET_ERROR;
-        }
-        return ok("shutdown");
+        return null_net::shutdown(s, how);
     }
     ws2_32::shutdown(ctx, s, how as i32)
 }
@@ -836,3 +833,6 @@ mod tests_default_net;
 
 #[cfg(test)]
 mod tests_null_quiet;
+
+#[cfg(test)]
+mod tests_null_round2;

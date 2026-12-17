@@ -6,8 +6,9 @@
 //! It behaves as a quiet real network that nobody else is on: sends go nowhere and report every
 //! byte sent; nothing ever arrives, so a receive on a non-blocking socket is WSAEWOULDBLOCK, an
 //! overlapped one stays pending until the socket closes (then STATUS_CANCELLED), and a blocking
-//! one waits for its SO_RCVTIMEO or the close. Stream connects are refused (no listener answers).
-//! select waits out its timeout. Each socket is tracked (Wine's socket_list), so a closed or
+//! one waits for its SO_RCVTIMEO or the close. Stream connects are refused (no listener answers),
+//! so no stream socket is ever connected: its receives, sends and shutdown are WSAENOTCONN, and
+//! accept on a listening one waits for nothing. select waits out its timeout. Each socket is tracked (Wine's socket_list), so a closed or
 //! unknown socket is WSAENOTSOCK.
 
 use super::fail_with;
@@ -25,6 +26,7 @@ const WSAEFAULT: u32 = 10014;
 const WSAEINVAL: u32 = 10022;
 const WSAEWOULDBLOCK: u32 = 10035;
 const WSAENOTSOCK: u32 = 10038;
+const WSAENOPROTOOPT: u32 = 10042;
 const WSAEOPNOTSUPP: u32 = 10045;
 const WSAENOTCONN: u32 = 10057;
 const WSAETIMEDOUT: u32 = 10060;
@@ -49,10 +51,55 @@ const WSAID_GETACCEPTEXSOCKADDRS: [u8; 16] = [
     0xf2, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92,
 ];
 
-/// SOL_SOCKET options the null network keeps.
+/// The socket options the null network answers (winsock.h, ws2def.h).
 const SOL_SOCKET: u32 = 0xffff;
+const SO_REUSEADDR: u32 = 0x4;
+const SO_KEEPALIVE: u32 = 0x8;
+const SO_BROADCAST: u32 = 0x20;
+const SO_LINGER: u32 = 0x80;
+const SO_SNDBUF: u32 = 0x1001;
+const SO_RCVBUF: u32 = 0x1002;
 const SO_RCVTIMEO: u32 = 0x1006;
 const SO_ERROR: u32 = 0x1007;
+const SO_TYPE: u32 = 0x1008;
+const SO_MAX_MSG_SIZE: u32 = 0x2003;
+const IPPROTO_TCP: u32 = 6;
+const TCP_NODELAY: u32 = 1;
+/// SO_RCVBUF and SO_SNDBUF before a setsockopt: Windows XP's 8192-byte socket buffers (Wine
+/// reports the host socket's).
+const DEFAULT_SOCKBUF: u32 = 8192;
+/// SO_MAX_MSG_SIZE. Wine: dlls/ws2_32/socket.c getsockopt (a global 65507)
+const MAX_MSG_SIZE: u32 = 65507;
+
+/// The options setsockopt stores and getsockopt reads back.
+#[derive(Clone, Copy)]
+struct Opts {
+    /// SO_RCVTIMEO in milliseconds (0: none).
+    rcvtimeo: u32,
+    rcvbuf: u32,
+    sndbuf: u32,
+    broadcast: bool,
+    reuseaddr: bool,
+    keepalive: bool,
+    nodelay: bool,
+    /// LINGER {l_onoff, l_linger}, two u_shorts.
+    linger: [u8; 4],
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            rcvtimeo: 0,
+            rcvbuf: DEFAULT_SOCKBUF,
+            sndbuf: DEFAULT_SOCKBUF,
+            broadcast: false,
+            reuseaddr: false,
+            keepalive: false,
+            nodelay: false,
+            linger: [0; 4],
+        }
+    }
+}
 
 /// An overlapped receive waiting for data that never comes.
 struct Pending {
@@ -67,10 +114,13 @@ struct Sock {
     nonblocking: bool,
     /// The sockaddr_in it is bound to (the port filled in for port 0).
     bound: Option<[u8; 16]>,
+    /// listen succeeded (accept waits instead of WSAEINVAL).
+    listening: bool,
+    /// A datagram socket's connected peer (getpeername).
+    peer: Option<[u8; 16]>,
     /// SO_ERROR: WSAECONNREFUSED after a non-blocking connect.
     error: u32,
-    /// SO_RCVTIMEO in milliseconds (0: none).
-    rcvtimeo: u32,
+    opts: Opts,
     /// A manual-reset event set when the socket closes (0 until a blocking wait needs one).
     closed: u32,
     recvs: Vec<Pending>,
@@ -206,16 +256,24 @@ fn wait_closed(ctx: &mut Context, s: u32, ms: u32) -> bool {
         != crate::kernel32::WAIT_TIMEOUT
 }
 
-/// A receive with no OVERLAPPED (recv, recvfrom, WSARecv): nothing arrives. Non-blocking:
-/// WSAEWOULDBLOCK. Blocking: it waits for SO_RCVTIMEO (WSAETIMEDOUT) or for the socket to close
-/// (WSA_OPERATION_ABORTED, as the cancelled receive).
+/// A receive with no OVERLAPPED (recv, recvfrom, WSARecv): nothing arrives. A stream socket is
+/// never connected: WSAENOTCONN. Non-blocking: WSAEWOULDBLOCK. Blocking: it waits for SO_RCVTIMEO
+/// (WSAETIMEDOUT) or for the socket to close (WSA_OPERATION_ABORTED, as the cancelled receive).
 // provenance: wine-informed dlls/ws2_32/socket.c WS2_recv_base
 // Wine: dlls/ws2_32/socket.c WS2_recv_base (no OVERLAPPED: waits on the sync event);
+// dlls/ntdll/unix/socket.c sock_errno_to_status (the host recvmsg's ENOTCONN:
+// STATUS_INVALID_CONNECTION), dlls/ws2_32/socket.c status table (WSAENOTCONN);
+// dlls/ws2_32/tests/sock.c 13639-13645 (recv/send after a failed connect: WSAENOTCONN);
 // dlls/ws2_32/tests/sock.c test_timeout (SO_RCVTIMEO 100: recv and WSARecv WSAETIMEDOUT)
 pub(crate) fn recv_now(ctx: &mut Context, s: u32) -> i32 {
-    let Some((nonblocking, timeout)) = with(s, |k| (k.nonblocking, k.rcvtimeo)) else {
+    let Some((stream, nonblocking, timeout)) =
+        with(s, |k| (k.stream, k.nonblocking, k.opts.rcvtimeo))
+    else {
         return -1;
     };
+    if stream {
+        return fail_with(WSAENOTCONN);
+    }
     crate::faked::faked!(
         "ws2_32",
         "recv on the null network: nothing ever arrives (Wine receives from the host's network)"
@@ -232,7 +290,8 @@ pub(crate) fn recv_now(ctx: &mut Context, s: u32) -> i32 {
 }
 
 /// WSARecv and WSARecvFrom: with an OVERLAPPED the receive is pending (Internal STATUS_PENDING,
-/// InternalHigh 0, hEvent reset unless a completion routine is given) until the socket closes.
+/// InternalHigh 0, hEvent reset unless a completion routine is given) until the socket closes;
+/// on a stream socket (never connected) it is WSAENOTCONN at once.
 // provenance: wine-informed dlls/ws2_32/socket.c WS2_recv_base
 // Wine: dlls/ws2_32/socket.c WS2_recv_base (piosb->Status = STATUS_PENDING; the event is reset
 // by NtDeviceIoControlFile; STATUS_PENDING: WSA_IO_PENDING)
@@ -243,8 +302,11 @@ pub(super) fn recv(ctx: &mut Context, s: u32, count: u32, overlapped: u32, routi
     if overlapped == 0 {
         return recv_now(ctx, s);
     }
-    if with(s, |_| ()).is_none() {
-        return -1;
+    match with(s, |k| k.stream) {
+        None => return -1,
+        // Never connected: the host recvmsg fails at once, nothing pends.
+        Some(true) => return fail_with(WSAENOTCONN),
+        Some(false) => {}
     }
     crate::faked::faked!(
         "ws2_32",
@@ -278,7 +340,8 @@ pub(super) fn recv(ctx: &mut Context, s: u32, count: u32, overlapped: u32, routi
 /// bounded by; more is WSAEINVAL here rather than a host error).
 const MAX_BUFFERS: u32 = 1024;
 
-/// WSASend and WSASendTo: every byte of the buffers is sent (nowhere), at once. The count goes to
+/// WSASend and WSASendTo: every byte of the buffers is sent (nowhere), at once; on a stream
+/// socket (never connected) WSAENOTCONN. The count goes to
 /// `*sent`; a NULL `sent` without an OVERLAPPED is WSAEFAULT. With an OVERLAPPED the immediate
 /// completion is recorded there (Internal 0, InternalHigh the count) and hEvent set, or the
 /// completion routine queued.
@@ -302,6 +365,9 @@ pub(super) fn send(
     }
     if count > MAX_BUFFERS {
         return fail_with(WSAEINVAL);
+    }
+    if !sendable(s) {
+        return -1;
     }
     let mut total: u32 = 0;
     for i in 0..count {
@@ -332,6 +398,21 @@ pub(super) fn send(
     }
     crate::kernel32::set_last_error(0);
     0
+}
+
+/// Whether `s` can send: a datagram socket can; a stream socket is never connected
+/// (WSAENOTCONN), and no socket is WSAENOTSOCK.
+// Wine: dlls/ntdll/unix/socket.c sock_errno_to_status (ENOTCONN: STATUS_INVALID_CONNECTION);
+// dlls/ws2_32/tests/sock.c 13643-13645 (send after a failed connect: WSAENOTCONN on Windows)
+pub(crate) fn sendable(s: u32) -> bool {
+    match with(s, |k| k.stream) {
+        None => false,
+        Some(true) => {
+            crate::kernel32::set_last_error(WSAENOTCONN);
+            false
+        }
+        Some(false) => true,
+    }
 }
 
 /// WSAGetOverlappedResult on a null socket: WSA_IO_INCOMPLETE while the operation is pending
@@ -485,10 +566,11 @@ fn sockaddr_in(ctx: &Context, name: u32, namelen: u32) -> Option<[u8; 16]> {
 }
 
 /// bind: checks the address (WSAEFAULT for a short or unreadable one), WSAEINVAL if already
-/// bound; port 0 gets a port from the dynamic range.
+/// bound (the first address kept); port 0 gets a port from the dynamic range.
 // provenance: wine-informed dlls/ws2_32/socket.c bind
 // Wine: dlls/ws2_32/socket.c bind (namelen too short or no name: WSAEFAULT; bound: WSAEINVAL from
-// the server); dlls/ws2_32/tests/sock.c test_bind
+// the server, server/sock.c IOCTL_AFD_BIND, before the address changes); dlls/ws2_32/tests/sock.c
+// test_bind
 pub(crate) fn bind(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     let Some(mut addr) = sockaddr_in(ctx, name, namelen) else {
         if with(s, |_| ()).is_none() {
@@ -496,16 +578,23 @@ pub(crate) fn bind(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
         }
         return fail_with(WSAEFAULT);
     };
-    if let [_, _, hi, lo, ..] = &mut addr
-        && [*hi, *lo] == [0, 0]
-    {
-        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        [*hi, *lo] = u16::try_from(port).unwrap_or(49152).to_be_bytes();
-    }
-    match with(s, |k| k.bound.replace(addr).is_some()) {
+    // A bound socket is refused before anything changes (its address, the next port).
+    let bound = with(s, |k| {
+        if k.bound.is_some() {
+            return false;
+        }
+        let [_, _, hi, lo, ..] = &mut addr;
+        if [*hi, *lo] == [0, 0] {
+            let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            [*hi, *lo] = u16::try_from(port).unwrap_or(49152).to_be_bytes();
+        }
+        k.bound = Some(addr);
+        true
+    });
+    match bound {
         None => -1,
-        Some(true) => fail_with(WSAEINVAL),
-        Some(false) => 0,
+        Some(false) => fail_with(WSAEINVAL),
+        Some(true) => 0,
     }
 }
 
@@ -533,7 +622,7 @@ pub(crate) fn getsockname(ctx: &mut Context, s: u32, name: u32, namelen: u32) ->
 
 /// connect: nobody listens on the null network. A stream connect is refused (WSAECONNREFUSED;
 /// non-blocking: WSAEWOULDBLOCK, then select reports it in the except set and SO_ERROR is
-/// WSAECONNREFUSED). A datagram connect only sets the peer and succeeds.
+/// WSAECONNREFUSED). A datagram connect sets the peer (getpeername answers it) and succeeds.
 // provenance: wine-informed dlls/ws2_32/socket.c connect
 // Wine: dlls/ws2_32/socket.c connect; dlls/ws2_32/tests/sock.c test_errors (connect to 127.0.0.1
 // with no listener: WSAECONNREFUSED), test_select (non-blocking: except set, SO_ERROR)
@@ -541,11 +630,13 @@ pub(crate) fn connect(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32
     let Some((stream, nonblocking)) = with(s, |k| (k.stream, k.nonblocking)) else {
         return -1;
     };
-    if sockaddr_in(ctx, name, namelen).is_none() {
+    let Some(peer) = sockaddr_in(ctx, name, namelen) else {
         return fail_with(WSAEFAULT);
-    }
+    };
     if !stream {
         implicit_bind(s);
+        with(s, |k| k.peer = Some(peer));
+        crate::kernel32::set_last_error(0);
         return 0;
     }
     crate::faked::faked!(
@@ -578,33 +669,109 @@ pub(crate) fn implicit_bind(s: u32) {
     }
 }
 
-/// getpeername: no socket is ever connected (WSAENOTCONN).
-// Wine: dlls/ws2_32/tests/sock.c test_getpeername (unconnected: WSAENOTCONN)
-pub(crate) fn getpeername(s: u32) -> i32 {
-    if with(s, |_| ()).is_none() {
-        return -1;
-    }
-    fail_with(WSAENOTCONN)
-}
-
-/// accept: nobody connects. Non-blocking: WSAEWOULDBLOCK; blocking: waits until the socket
-/// closes (WSA_OPERATION_ABORTED).
-// provenance: wine-informed dlls/ws2_32/socket.c accept
-// Wine: dlls/ws2_32/socket.c accept (IOCTL_AFD_WINE_ACCEPT; pending: waits on the sync event)
-pub(crate) fn accept(ctx: &mut Context, s: u32) -> i32 {
-    let Some(nonblocking) = with(s, |k| k.nonblocking) else {
+/// getpeername: a datagram socket's connected peer; a stream socket (never connected) or a
+/// datagram one without a peer is WSAENOTCONN. A NULL or short buffer is WSAEFAULT, *namelen
+/// untouched.
+// provenance: wine-informed dlls/ws2_32/socket.c getpeername
+// Wine: dlls/ws2_32/socket.c getpeername (len NULL: 0); server/sock.c IOCTL_AFD_WINE_GETPEERNAME
+// (not connected, or datagram without a peer: STATUS_INVALID_CONNECTION; reply buffer short:
+// STATUS_BUFFER_TOO_SMALL, WSAEFAULT); dlls/ws2_32/tests/sock.c test_getpeername (10878-10935)
+pub(crate) fn getpeername(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    let Some(peer) = with(s, |k| k.peer) else {
         return -1;
     };
+    let Some(peer) = peer else {
+        return fail_with(WSAENOTCONN);
+    };
+    let len = if namelen == 0 {
+        Some(0)
+    } else {
+        read_u32(ctx, namelen)
+    };
+    let Some(len) = len else {
+        return fail_with(WSAEFAULT);
+    };
+    if (len as i32) < 16 || !crate::guest::write_user(&mut ctx.memory, name, &peer) {
+        return fail_with(WSAEFAULT);
+    }
+    write_u32(ctx, namelen, 16);
+    crate::kernel32::set_last_error(0);
+    0
+}
+
+/// listen: a datagram socket is WSAEOPNOTSUPP, an unbound one WSAEINVAL; otherwise accept then
+/// waits on it. Nobody ever connects (faked).
+// provenance: wine-informed dlls/ws2_32/socket.c listen
+// Wine: dlls/ws2_32/socket.c listen; server/sock.c IOCTL_AFD_LISTEN (WS_SOCK_DGRAM:
+// STATUS_NOT_SUPPORTED; !bound: STATUS_INVALID_PARAMETER); dlls/ws2_32/tests/sock.c test_listen
+pub(crate) fn listen(s: u32) -> i32 {
+    let Some((stream, bound)) = with(s, |k| (k.stream, k.bound.is_some())) else {
+        return -1;
+    };
+    if !stream {
+        return fail_with(WSAEOPNOTSUPP);
+    }
+    if !bound {
+        return fail_with(WSAEINVAL);
+    }
+    crate::faked::faked!(
+        "wsock32",
+        "listen on the null network: nobody ever connects, accept waits for nothing (Wine listens on the host's network)"
+    );
+    with(s, |k| k.listening = true);
+    crate::kernel32::set_last_error(0);
+    0
+}
+
+/// shutdown: `how` past SD_BOTH is WSAEINVAL; a stream socket (never connected, or listening) is
+/// WSAENOTCONN; a datagram socket succeeds with nothing to stop (faked: later sends aren't
+/// refused).
+// provenance: wine-informed dlls/ws2_32/socket.c shutdown
+// Wine: server/sock.c IOCTL_AFD_WINE_SHUTDOWN (how > SD_BOTH: STATUS_INVALID_PARAMETER; neither
+// connected nor connectionless: STATUS_INVALID_CONNECTION); dlls/ws2_32/tests/sock.c
+// test_shutdown (10194-10201, 10437-10444)
+pub(crate) fn shutdown(s: u32, how: u32) -> i32 {
+    let Some(stream) = with(s, |k| k.stream) else {
+        return -1;
+    };
+    if how > 2 {
+        return fail_with(WSAEINVAL);
+    }
+    if stream {
+        return fail_with(WSAENOTCONN);
+    }
+    crate::faked::faked!(
+        "wsock32",
+        "shutdown of a datagram socket on the null network: later sends and receives aren't refused (Wine shuts the host socket down)"
+    );
+    crate::kernel32::set_last_error(0);
+    0
+}
+
+/// accept: a datagram socket is WSAEOPNOTSUPP, one that never called listen WSAEINVAL. Nobody
+/// connects: non-blocking, WSAEWOULDBLOCK; blocking, it waits until the socket closes
+/// (WSA_OPERATION_ABORTED).
+// provenance: wine-informed dlls/ws2_32/socket.c accept
+// Wine: dlls/ws2_32/socket.c accept (IOCTL_AFD_WINE_ACCEPT; pending: waits on the sync event);
+// server/sock.c accept_socket (the host accept's error: EINVAL before listen, EOPNOTSUPP on a
+// datagram socket; Microsoft's accept documents both)
+pub(crate) fn accept(ctx: &mut Context, s: u32) -> i32 {
+    let Some((stream, listening, nonblocking)) =
+        with(s, |k| (k.stream, k.listening, k.nonblocking))
+    else {
+        return -1;
+    };
+    if !stream {
+        return fail_with(WSAEOPNOTSUPP);
+    }
+    if !listening {
+        return fail_with(WSAEINVAL);
+    }
     if nonblocking {
         return fail_with(WSAEWOULDBLOCK);
     }
     wait_closed(ctx, s, INFINITE);
     fail_with(WSA_OPERATION_ABORTED)
-}
-
-/// Whether `s` is a socket (WSAENOTSOCK set when not).
-pub(crate) fn is_socket(s: u32) -> bool {
-    with(s, |_| ()).is_some()
 }
 
 /// WSAAsyncSelect makes the socket non-blocking (Microsoft documents it; Wine does the same).
@@ -613,9 +780,25 @@ pub(crate) fn set_nonblocking(s: u32) -> bool {
     with(s, |k| k.nonblocking = true).is_some()
 }
 
-/// setsockopt: SO_RCVTIMEO is kept (blocking receives time out with it); the rest change
-/// nothing here (faked).
-// Wine: dlls/ws2_32/socket.c setsockopt (SO_RCVTIMEO: a DWORD of milliseconds)
+/// The first `min(len, 4)` bytes at `val` as a little-endian value (Wine copies that many into a
+/// zeroed DWORD); None for len <= 0 or unreadable memory.
+fn read_short(ctx: &Context, val: u32, len: u32) -> Option<u32> {
+    let n = usize::try_from((len as i32).clamp(0, 4)).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let bytes = crate::guest::user_bytes(&ctx.memory, val, n)?;
+    let mut v = [0u8; 4];
+    v.get_mut(..n)?.copy_from_slice(bytes.get(..n)?);
+    Some(u32::from_le_bytes(v))
+}
+
+/// setsockopt: SO_RCVTIMEO is kept (blocking receives time out with it); SO_RCVBUF, SO_SNDBUF,
+/// SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE, SO_LINGER and TCP_NODELAY are stored for getsockopt
+/// with no effect (faked); the rest change nothing (faked).
+// Wine: dlls/ws2_32/socket.c setsockopt (SO_RCVTIMEO: a DWORD of milliseconds; SO_BROADCAST,
+// SO_REUSEADDR, SO_KEEPALIVE, TCP_NODELAY: min(optlen, 4) bytes, optlen <= 0 WSAEFAULT;
+// SO_LINGER: optlen < sizeof(LINGER) WSAEFAULT)
 pub(crate) fn setsockopt(
     ctx: &mut Context,
     s: u32,
@@ -627,24 +810,61 @@ pub(crate) fn setsockopt(
     if with(s, |_| ()).is_none() {
         return -1;
     }
-    if level == SOL_SOCKET && name == SO_RCVTIMEO {
-        let Some(ms) = (len >= 4).then(|| read_u32(ctx, val)).flatten() else {
-            return fail_with(WSAEFAULT);
-        };
-        with(s, |k| k.rcvtimeo = ms);
+    let dword = |ctx: &Context| (len >= 4).then(|| read_u32(ctx, val)).flatten();
+    // The store for a kept option (None: not kept); WSAEFAULT returned for a bad value.
+    let store: Option<fn(&mut Opts, u32)> = match (level, name) {
+        (SOL_SOCKET, SO_RCVTIMEO) => Some(|o, v| o.rcvtimeo = v),
+        (SOL_SOCKET, SO_RCVBUF) => Some(|o, v| o.rcvbuf = v),
+        (SOL_SOCKET, SO_SNDBUF) => Some(|o, v| o.sndbuf = v),
+        (SOL_SOCKET, SO_LINGER) => Some(|o, v| o.linger = v.to_le_bytes()),
+        (SOL_SOCKET, SO_BROADCAST) => Some(|o, v| o.broadcast = v != 0),
+        (SOL_SOCKET, SO_REUSEADDR) => Some(|o, v| o.reuseaddr = v != 0),
+        (SOL_SOCKET, SO_KEEPALIVE) => Some(|o, v| o.keepalive = v != 0),
+        (IPPROTO_TCP, TCP_NODELAY) => Some(|o, v| o.nodelay = v != 0),
+        _ => None,
+    };
+    let Some(store) = store else {
+        crate::faked::faked!(
+            "wsock32",
+            "setsockopt on the null network: other options are accepted without effect (Wine sets the option on the host socket)"
+        );
+        crate::kernel32::set_last_error(0);
         return 0;
-    }
-    crate::faked::faked!(
-        "wsock32",
-        "setsockopt on the null network: accepted without effect except SO_RCVTIMEO (Wine sets the option on the host socket)"
+    };
+    let flag = matches!(
+        (level, name),
+        (SOL_SOCKET, SO_BROADCAST | SO_REUSEADDR | SO_KEEPALIVE) | (IPPROTO_TCP, TCP_NODELAY)
     );
+    let v = if flag {
+        read_short(ctx, val, len)
+    } else {
+        dword(ctx)
+    };
+    let Some(v) = v else {
+        return fail_with(WSAEFAULT);
+    };
+    if (level, name) != (SOL_SOCKET, SO_RCVTIMEO) {
+        crate::faked::faked!(
+            "wsock32",
+            "setsockopt on the null network: SO_RCVBUF, SO_SNDBUF, SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE, SO_LINGER and TCP_NODELAY are stored for getsockopt and change nothing (Wine sets them on the host socket)"
+        );
+    }
+    with(s, |k| store(&mut k.opts, v));
+    crate::kernel32::set_last_error(0);
     0
 }
 
-/// getsockopt: SO_ERROR (the refused connect's WSAECONNREFUSED, else 0) and SO_RCVTIMEO; other
-/// options are refused with WSAENOPROTOOPT (faked).
-// Wine: dlls/ws2_32/socket.c getsockopt (SO_ERROR, SO_RCVTIMEO: a DWORD; *optlen < 4: WSAEFAULT);
-// dlls/ws2_32/tests/sock.c test_select (SO_ERROR WSAECONNREFUSED, read twice)
+/// getsockopt: SO_ERROR (the refused connect's WSAECONNREFUSED, else 0), SO_RCVTIMEO, SO_TYPE,
+/// SO_MAX_MSG_SIZE (65507), SO_RCVBUF and SO_SNDBUF (stored, else Windows XP's 8192: faked),
+/// SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE, SO_LINGER (stream only) and TCP_NODELAY (stored,
+/// else off), with Wine's lengths; *optlen <= 0 is WSAEFAULT. Other options are refused with
+/// WSAENOPROTOOPT (faked).
+// provenance: wine-informed dlls/ws2_32/socket.c getsockopt
+// Wine: dlls/ws2_32/socket.c getsockopt (!optlen || *optlen <= 0: WSAEFAULT; SO_KEEPALIVE and
+// TCP_NODELAY: *optlen 1 and one byte; SO_BROADCAST/SO_REUSEADDR: *optlen 1 below 4; SO_LINGER,
+// SO_RCVBUF, SO_SNDBUF, SO_TYPE, SO_MAX_MSG_SIZE: *optlen < 4 WSAEFAULT; SO_LINGER on a datagram
+// socket: WSAENOPROTOOPT; SO_TYPE leaves *optlen); dlls/ws2_32/tests/sock.c test_set_getsockopt,
+// test_select (SO_ERROR WSAECONNREFUSED, read twice)
 pub(crate) fn getsockopt(
     ctx: &mut Context,
     s: u32,
@@ -653,24 +873,66 @@ pub(crate) fn getsockopt(
     val: u32,
     len: u32,
 ) -> i32 {
-    let Some((error, rcvtimeo)) = with(s, |k| (k.error, k.rcvtimeo)) else {
+    let Some((stream, error, o)) = with(s, |k| (k.stream, k.error, k.opts)) else {
         return -1;
     };
-    let v = match (level, name) {
-        (SOL_SOCKET, SO_ERROR) => error,
-        (SOL_SOCKET, SO_RCVTIMEO) => rcvtimeo,
+    let Some(n) = read_u32(ctx, len).filter(|&n| (n as i32) > 0) else {
+        return fail_with(WSAEFAULT);
+    };
+    // (value, the least *optlen, bytes written, the *optlen written back: None leaves it).
+    let short = if n >= 4 { 4 } else { 1 };
+    let (v, need, write, out): (u32, u32, u32, Option<u32>) = match (level, name) {
+        (SOL_SOCKET, SO_ERROR) => (error, 4, 4, Some(4)),
+        (SOL_SOCKET, SO_RCVTIMEO) => (o.rcvtimeo, 4, 4, Some(4)),
+        (SOL_SOCKET, SO_TYPE) => (if stream { 1 } else { 2 }, 4, 4, None),
+        (SOL_SOCKET, SO_MAX_MSG_SIZE) => (MAX_MSG_SIZE, 4, 4, Some(4)),
+        (SOL_SOCKET, SO_RCVBUF | SO_SNDBUF) => {
+            crate::faked::faked!(
+                "wsock32",
+                "getsockopt(SO_RCVBUF/SO_SNDBUF) on the null network: the stored value, else Windows XP's 8192 (Wine reads the host socket's)"
+            );
+            let v = if name == SO_RCVBUF {
+                o.rcvbuf
+            } else {
+                o.sndbuf
+            };
+            (v, 4, 4, Some(4))
+        }
+        (SOL_SOCKET, SO_BROADCAST) => (u32::from(o.broadcast), 1, n.min(4), Some(short)),
+        (SOL_SOCKET, SO_REUSEADDR) => (u32::from(o.reuseaddr), 1, n.min(4), Some(short)),
+        (SOL_SOCKET, SO_KEEPALIVE) => (u32::from(o.keepalive), 1, 1, Some(1)),
+        (IPPROTO_TCP, TCP_NODELAY) => (u32::from(o.nodelay), 1, 1, Some(1)),
+        (SOL_SOCKET, SO_LINGER) => {
+            if n < 4 {
+                return fail_with(WSAEFAULT);
+            }
+            if !stream {
+                return fail_with(WSAENOPROTOOPT);
+            }
+            (u32::from_le_bytes(o.linger), 4, 4, Some(4))
+        }
         _ => {
             crate::faked::faked!(
                 "wsock32",
-                "getsockopt on the null network: only SO_ERROR and SO_RCVTIMEO, others WSAENOPROTOOPT (Wine reads the host socket)"
+                "getsockopt on the null network: options other than SO_ERROR, SO_RCVTIMEO, SO_TYPE, SO_MAX_MSG_SIZE, SO_RCVBUF, SO_SNDBUF, SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE, SO_LINGER and TCP_NODELAY are WSAENOPROTOOPT (Wine reads the host socket)"
             );
-            return fail_with(10042); // WSAENOPROTOOPT
+            log::debug!(
+                "wsock32: getsockopt({level:#x}, {name:#x}) (null network): WSAENOPROTOOPT"
+            );
+            return fail_with(WSAENOPROTOOPT);
         }
     };
-    if !read_u32(ctx, len).is_some_and(|n| n >= 4) || !write_u32(ctx, val, v) {
+    let bytes = v.to_le_bytes();
+    let Some(bytes) = usize::try_from(write).ok().and_then(|w| bytes.get(..w)) else {
+        return fail_with(WSAEFAULT);
+    };
+    if n < need || !crate::guest::write_user(&mut ctx.memory, val, bytes) {
         return fail_with(WSAEFAULT);
     }
-    write_u32(ctx, len, 4);
+    if let Some(out) = out {
+        write_u32(ctx, len, out);
+    }
+    crate::kernel32::set_last_error(0);
     0
 }
 
