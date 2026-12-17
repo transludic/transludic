@@ -83,7 +83,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 ### Wine: LGPL-2.1-or-later (LICENSES/LGPL-2.1-or-later.txt)
 | File | What is derived | Wine source |
 |---|---|---|
-| win32/winapi/src/d3dx9_27/fx.rs | the effect parser and runtime (port) | dlls/d3dx9_36/effect.c |
+| win32/winapi_d3dx9/src/d3dx9_27/fx.rs | the effect parser and runtime (port) | dlls/d3dx9_36/effect.c |
 | d3dx9_27/values.rs | the effect Set*/Get* value methods (port) | effect.c |
 | d3dx9_27/preshader.rs | the preshader and the constant table parser (port) | preshader.c, shader.c |
 | d3dx9_27/shader.rs | the shader bytecode helpers, profiles and semantics (port) | shader.c |
@@ -94,6 +94,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | d3dx9_27/surface.rs | format matching, the DDS and TGA writers (in part; judgement) | surface.c, d3dx_helpers.c, util.c |
 | d3dx9_27/texture.rs | D3DXCheckTextureRequirements' scoring and others (in part; judgement) | texture.c, surface.c, volume.c, core.c |
 | d3dx9_27/effect.rs | the effect's COM side (whole file, as a precaution: its structure is its own) | effect.c |
+| d3dx9_27/mesh.rs | ID3DXMesh and the mesh functions (whole file, as a precaution: its header says ported) | mesh.c |
 | win32/winapi/src/d3d9/stateblock.rs | state blocks (port) | dlls/wined3d/stateblock.c, dlls/d3d9/stateblock.c |
 | d3d9/ffp.rs | the vertex lighting and texgen GLSL (in part; judgement) | dlls/wined3d/glsl_shader.c |
 | d3d9/ffp_wgsl.rs | the same lighting, from ffp.rs, in WGSL (in part) | glsl_shader.c |
@@ -179,7 +180,7 @@ names, scoring constants or copied comments, so the file is listed.
 ### Others
 | File | Upstream | Licence |
 |---|---|---|
-| win32/winapi/src/d3dx9_27/dxt.rs | bcdec v0.96 (Sergii Kudlai), stb_dxt v1.12 (Sean Barrett), as Wine carries them, with Wine's alpha-block tweak | MIT AND LGPL-2.1-or-later |
+| win32/winapi_d3dx9/src/d3dx9_27/dxt.rs | bcdec v0.96 (Sergii Kudlai), stb_dxt v1.12 (Sean Barrett), as Wine carries them, with Wine's alpha-block tweak | MIT AND LGPL-2.1-or-later |
 | dos/src/flat/opl3.rs | ymfm (Aaron Giles), commit 81aec25c | BSD-3-Clause |
 | win32/winapi/src/msvcrt/printf.rs, scanf.rs, qsort.rs; string.rs (`parse_int`) | FreeBSD libc vfprintf.c, vfscanf.c, qsort.c, strtoll.c | BSD-3-Clause (in part) |
 | win32/winapi/src/msvcrt/musl.rs, musl_data.rs | Arm optimized-routines as musl ships them (read from Wine's libs/musl) | MIT |
@@ -188,7 +189,7 @@ names, scoring constants or copied comments, so the file is listed.
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
 | win32/winapi/src/msvcrt/undname.rs | LLVM's MicrosoftDemangle (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp); replaced the Wine undname.c port in 629e60b4, a clean-room rewrite whose evidence (the specification, the transcripts and their audit) is kept by the project | Apache-2.0 WITH LLVM-exception (LICENSES/LLVM-exception.txt) |
 | win32/winapi/src/fxhash.rs | rustc-hash's FxHash | MIT OR Apache-2.0 (used as Apache-2.0) |
-| win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`) | SGI GLU's __gluInvertMatrixd (libutil/project.c; Wine carries it in dlls/glu32/project.c). Issue 628 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
+| win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`) | SGI GLU's __gluInvertMatrixd (libutil/project.c; Wine carries it in dlls/glu32/project.c). Issue 628 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
 | win32/winapi/src/opengl32/lighting.rs, texenv.rs (when present; glcov2-fixes) | Mesa | MIT (in part) |
 | dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs, kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs | Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), "chrono-Compatible Low-Level Date Algorithms" | public domain ("Consider these donated to the public domain."; in part) |
 | third_party/libm | the Rust port of musl's libm | MIT |

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance-file: wine-port dlls/d3dx9_36/mesh.c (LGPL-2.1-or-later)
+// The whole file, as a precaution: its header says ported from Wine's mesh.c. See NOTICE and
+// doc/LICENSING.md.
 //! ID3DXMesh and the mesh functions bf2142 imports, ported from Wine's dlls/d3dx9_36/mesh.c
 //! (wine-12.0-rc1): D3DXCreateMesh/D3DXCreateMeshFVF, the mesh's methods, the shapes
 //! (D3DXCreateBox, Polygon, Sphere, Cylinder, Torus), D3DXComputeNormals (Wine's
