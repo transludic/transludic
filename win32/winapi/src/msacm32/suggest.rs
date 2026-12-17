@@ -128,9 +128,12 @@ pub fn acmFormatSuggest(
     {
         return MMSYSERR_INVALFLAG;
     }
-    let (Some(src), Some(given)) = (super::read_wfx(ctx, pwfxSrc), super::read_wfx(ctx, pwfxDst))
-    else {
+    let Some(src) = super::read_wfx(ctx, pwfxSrc) else {
         crate::guest::bad_pointer("acmFormatSuggest", pwfxSrc);
+        return MMSYSERR_INVALPARAM;
+    };
+    let Some(given) = super::read_wfx(ctx, pwfxDst) else {
+        crate::guest::bad_pointer("acmFormatSuggest", pwfxDst);
         return MMSYSERR_INVALPARAM;
     };
     if had != 0 {
@@ -169,9 +172,13 @@ pub fn acmFormatSuggest(
     }
     // msadp32: MS ADPCM to PCM (16 bits unless fixed). Its PCM-to-ADPCM direction needs an
     // encoder, which winapi doesn't have (acmStreamOpen refuses it too).
+    // Wine: dlls/msadp32.acm/msadp32.c ADPCM_FormatSuggest checks only that the source and the
+    // suggestion are formats the driver takes (ADPCM_GetFormatIndex), not that it could open a
+    // stream between them: a pinned rate or channel count that differs from the source is
+    // still suggested (acmStreamOpen refuses that pair later, as Wine's does).
     if src.tag == WAVE_FORMAT_ADPCM {
         let d = suggest_pcm(&src, &given, fdwSuggest, 16);
-        if d.tag == WAVE_FORMAT_PCM && adpcm::open(&src, &d).is_ok() {
+        if d.tag == WAVE_FORMAT_PCM && adpcm::known(&src) && adpcm::known(&d) {
             return write(ctx, &d);
         }
     }
@@ -186,7 +193,13 @@ pub fn acmFormatSuggest(
             "msacm32",
             &format!(
                 "acmFormatSuggest: format {} -> {} refused (no driver here; Windows and Wine have G.711, IMA ADPCM, GSM and MP3)",
-                src.tag, given.tag
+                src.tag,
+                // Without ACM_FORMATSUGGESTF_WFORMATTAG, pwfxDst is output only.
+                if tag_given {
+                    given.tag.to_string()
+                } else {
+                    "any".to_string()
+                }
             ),
         );
     }

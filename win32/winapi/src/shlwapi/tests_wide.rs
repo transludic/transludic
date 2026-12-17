@@ -117,3 +117,32 @@ fn str_str_i_w_wine_cases() {
         assert_eq!(StrStrIW(&mut ctx, hay, 0), 0);
     });
 }
+
+/// StrStrIW compares in the thread's locale (Wine: dlls/kernelbase/string.c StrStrIW ->
+/// StrCmpNIW -> CompareStringW(GetThreadLocale(), NORM_IGNORECASE)), not the user default:
+/// after SetThreadLocale to a locale whose sort has no section of its own, CompareStringW is
+/// handed that locale, which it notes in the faked registry (kernel32/strings.rs sort_for_lcid).
+#[test]
+fn str_str_i_w_uses_thread_locale() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::str_str_i_w_uses_thread_locale"),
+        || {
+            crate::kernel32::init_state(0, 0..0);
+            let mut ctx = crate::test_util::context();
+            let hay = put_w(&mut ctx, 0x3000, "DeAdBeEf");
+            let s = put_w(&mut ctx, 0x3200, "beef");
+            let noted = || {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, a, w, _)| *a == "kernel32" && w.contains("no section of its own"))
+            };
+            assert_eq!(StrStrIW(&mut ctx, hay, s), hay + 8);
+            assert!(!noted(), "the user default (en-US) has the default sort");
+            // de-DE (0x407): a carried locale with no sort section of its own.
+            assert!(crate::kernel32::SetThreadLocale(&mut ctx, 0x407));
+            assert_eq!(crate::kernel32::GetThreadLocale(&mut ctx), 0x407);
+            assert_eq!(StrStrIW(&mut ctx, hay, s), hay + 8);
+            assert!(noted(), "CompareStringW was given the thread locale");
+        },
+    );
+}

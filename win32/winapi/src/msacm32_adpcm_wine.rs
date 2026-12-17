@@ -67,7 +67,7 @@ const COEF: [(i32, i32); 7] = [
 ];
 
 /// ADPCM_GetFormatIndex != 0xFFFFFFFF: a format the driver takes.
-fn known(w: &Wfx) -> bool {
+pub fn known(w: &Wfx) -> bool {
     let table: &[(u16, u16, u32)] = match w.tag {
         WAVE_FORMAT_PCM => &PCM_FORMATS,
         WAVE_FORMAT_ADPCM => &ADPCM_FORMATS,

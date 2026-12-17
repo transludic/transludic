@@ -84,6 +84,20 @@ fn get_window_info_matches_queries() {
                 "wCreatorVersion (XP)"
             );
             assert_eq!(ctx.memory.read::<u32>(info), 60, "cbSize left alone");
+            // A pointer into the null page: FALSE, nothing written (Windows faults there), and
+            // not blamed on the window (refused as a bad pointer before the window is looked at).
+            crate::kernel32::set_last_error(0xdead_beef);
+            assert!(!GetWindowInfo(ctx, w, 0x10), "null-page pwi");
+            assert_ne!(
+                crate::kernel32::last_error(),
+                1400,
+                "not ERROR_INVALID_WINDOW_HANDLE"
+            );
+            assert_eq!(
+                ctx.memory.read::<[u8; 60]>(0x10),
+                [0u8; 60],
+                "null page untouched"
+            );
         },
     );
 }

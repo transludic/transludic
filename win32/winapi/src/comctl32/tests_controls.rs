@@ -22,14 +22,15 @@ fn init_common_controls_ex_checks_size() {
     assert!(faked_hit("InitCommonControlsEx"));
 }
 
-/// Wine: _TrackMouseEvent is TrackMouseEvent's answer (user32's, TRUE here).
+/// Wine: dlls/comctl32/commctrl.c _TrackMouseEvent returns TrackMouseEvent's answer, and
+/// dlls/win32u/input.c NtUserTrackMouseEvent answers a TME_QUERY with a 16-byte cbSize TRUE
+/// (whatever the window).
 #[test]
 fn track_mouse_event_is_user32s() {
     let mut ctx = crate::test_util::context();
     ctx.memory
-        .write::<[u32; 4]>(0x2000, [16, 2 /* TME_LEAVE */, 0, 0]);
-    let want = crate::user32::TrackMouseEvent(&mut ctx, 0x2000);
-    assert_eq!(_TrackMouseEvent(&mut ctx, 0x2000), want);
+        .write::<[u32; 4]>(0x2000, [16, 0x4000_0000 /* TME_QUERY */, 0, 0]);
+    assert_eq!(_TrackMouseEvent(&mut ctx, 0x2000), 1, "TRUE");
 }
 
 /// DrawStatusText draws nothing here and says so; ImageList_LoadImageA is refused with NULL,

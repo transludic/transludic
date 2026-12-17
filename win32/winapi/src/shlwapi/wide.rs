@@ -159,13 +159,14 @@ pub fn PathRemoveFileSpecW(ctx: &mut Context, pszPath: u32) -> bool {
 
 /// StrCmpNIW's equality for `n` units: CompareStringW(NORM_IGNORECASE) on the thread's locale.
 fn equal_ignore_case(ctx: &mut Context, a: u32, b: u32, n: usize) -> bool {
-    const LOCALE_USER_DEFAULT: u32 = 0x400;
     const NORM_IGNORECASE: u32 = 1;
     const CSTR_EQUAL: i32 = 2;
     let n = i32::try_from(n).unwrap_or(i32::MAX);
+    // Wine: dlls/kernelbase/string.c StrCmpNIW (CompareStringW(GetThreadLocale(), ...)).
+    let lcid = crate::kernel32::GetThreadLocale(ctx);
     crate::kernel32::CompareStringW(
         ctx,
-        LOCALE_USER_DEFAULT,
+        lcid,
         NORM_IGNORECASE,
         crate::Ptr::new(a),
         n,
@@ -184,8 +185,12 @@ pub fn StrStrIW(ctx: &mut Context, lpFirst: u32, lpSrch: u32) -> u32 {
     if lpFirst == 0 || lpSrch == 0 {
         return 0;
     }
-    let (Some(s), Some(search)) = (read_w(ctx, lpFirst), read_w(ctx, lpSrch)) else {
+    let Some(s) = read_w(ctx, lpFirst) else {
         crate::guest::bad_pointer("StrStrIW", lpFirst);
+        return 0;
+    };
+    let Some(search) = read_w(ctx, lpSrch) else {
+        crate::guest::bad_pointer("StrStrIW", lpSrch);
         return 0;
     };
     let len = search.len();

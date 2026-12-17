@@ -122,3 +122,60 @@ fn acm_format_suggest_adpcm_and_refusals() {
             .any(|(_, a, w, _)| *a == "msacm32" && w.contains("format 85 -> "))
     );
 }
+
+/// MS ADPCM with the destination's rate or channel count pinned to another value. Wine:
+/// dlls/msadp32.acm/msadp32.c ADPCM_FormatSuggest checks only that the source and the
+/// suggestion are formats the driver takes (ADPCM_GetFormatIndex: PCM_Formats, or 16-bit PCM of
+/// 1 or 2 channels), then returns MMSYSERR_NOERROR; it doesn't need a stream between them.
+#[test]
+fn acm_format_suggest_adpcm_pinned_fields() {
+    const NCHANNELS: u32 = 0x2_0000;
+    const NSAMPLESPERSEC: u32 = 0x4_0000;
+    let mut ctx = crate::test_util::context();
+    let ctx = &mut ctx;
+    // ADPCM 22050 Hz stereo, 512-byte blocks (as above).
+    let mut adpcm = Vec::new();
+    for v in [2u16, 2] {
+        adpcm.extend(v.to_le_bytes());
+    }
+    adpcm.extend(22050u32.to_le_bytes());
+    adpcm.extend(22311u32.to_le_bytes());
+    for v in [512u16, 4, 32, 500, 7] {
+        adpcm.extend(v.to_le_bytes());
+    }
+    for (a, b) in [
+        (256i16, 0i16),
+        (512, -256),
+        (0, 0),
+        (192, 64),
+        (240, 0),
+        (460, -208),
+        (392, -232),
+    ] {
+        adpcm.extend(a.to_le_bytes());
+        adpcm.extend(b.to_le_bytes());
+    }
+    assert!(crate::guest::write_bytes(&mut ctx.memory, SRC, &adpcm));
+    let pcm = |tag: u16, ch: u16, rate: u32, avg: u32, align: u16, bits: u16| {
+        let mut w = Vec::new();
+        for v in [tag, ch] {
+            w.extend(v.to_le_bytes());
+        }
+        w.extend(rate.to_le_bytes());
+        w.extend(avg.to_le_bytes());
+        w.extend(align.to_le_bytes());
+        w.extend(bits.to_le_bytes());
+        w
+    };
+    // The rate pinned to 44100: 16-bit PCM, stereo, 44100 Hz.
+    put(ctx, DST, 0, 0, 44100, 0, 0, 0);
+    assert_eq!(acmFormatSuggest(ctx, 0, SRC, DST, 64, NSAMPLESPERSEC), 0);
+    assert_eq!(get(ctx, DST).to_vec(), pcm(1, 2, 44100, 176_400, 4, 16));
+    // The channels pinned to 1: 16-bit PCM, mono, 22050 Hz.
+    put(ctx, DST, 0, 1, 0, 0, 0, 0);
+    assert_eq!(acmFormatSuggest(ctx, 0, SRC, DST, 64, NCHANNELS), 0);
+    assert_eq!(get(ctx, DST).to_vec(), pcm(1, 1, 22050, 44100, 2, 16));
+    // 3 channels: no format the driver takes (ADPCM_GetFormatIndex), so no driver suggests one.
+    put(ctx, DST, 0, 3, 0, 0, 0, 0);
+    assert_eq!(acmFormatSuggest(ctx, 0, SRC, DST, 64, NCHANNELS), 6);
+}

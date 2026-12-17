@@ -25,7 +25,8 @@ pub fn GetWindowInfo(ctx: &mut Context, hwnd: HWND, pwi: u32) -> bool {
     if pwi == 0 {
         return false;
     }
-    if crate::guest::bytes(&ctx.memory, pwi, SIZEOF_WINDOWINFO).is_none() {
+    // The null page (a small integer passed as a pointer) is refused too: Windows faults there.
+    if crate::guest::user_bytes(&ctx.memory, pwi, SIZEOF_WINDOWINFO).is_none() {
         crate::guest::bad_pointer("GetWindowInfo", pwi);
         return false;
     }
