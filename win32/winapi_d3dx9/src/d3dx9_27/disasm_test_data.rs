@@ -79,6 +79,16 @@ pub(super) const CASES: &[(&str, &[u32], &str)] = &[
         "    vs_3_0\n    dcl_position o0\n    dcl_texcoord o1.xy\n    dcl_texcoord1 o1.zw\n    dcl_color o2\n    dcl_fog o3.x\n    dcl_psize o3.y\n    dcl_position v0\n    dcl_texcoord v1\n    dcl_normal1 v2\n    dcl_2d s0\n    def c200, 0.25, -1.5, 100000, 3.14159012\n    defi i1, 3, 1, 2, 0\n    mov r0, v0\n    texldl r1, v1, s0\n    setp_gt p0, r0, r1\n    (p0) mov r0.x, r1.x\n    (!p0.y) add r0.y, r0.y, c200.x\n    if_lt r0.x, r1.x\n      mov r2, r0\n    endif\n    loop aL, i1\n      break_ge r0.x, c200.y\n      break p0.\n      add r0, r0, v0[aL]\n    endloop\n    if p0.z\n      mov r3, c200\n    endif\n    mova a0, r1\n    mov r4, c4[a0.w]\n    sincos r5.xy, r0.x\n    mov_sat o2, r4\n    mov o0, r0\n    mov o1, r1\n    mov o3.x, r2.x\n    mov o3.y, r2.y\n\n// approximately 45 instruction slots used (2 texture, 43 arithmetic)\n",
     ),
     (
+        "end_word_operand",
+        &[
+            0xfffe0200, 0x05000030, 0xf00f0000, 0x0000ffff, 0x00000000, 0x00000001, 0x00000000,
+            0x05000051, 0xa00f0001, 0x0000ffff, 0x00000000, 0x00000000, 0x00000000, 0x01000026,
+            0xf0e40000, 0x03000002, 0x800f0000, 0xa0e40000, 0xa0e40001, 0x00000027, 0x02000001,
+            0xc00f0000, 0x80e40000, 0x0000ffff,
+        ],
+        "    vs_2_0\n    defi i0, 65535, 0, 1, 0\n    def c1, 9.18340949e-041, 0, 0, 0\n    rep i0\n      add r0, c0, c1\n    endrep\n    mov oPos, r0\n\n// approximately 7 instruction slots used\n",
+    ),
+    (
         "ps20_basic",
         &[
             0xffff0200, 0x0200001f, 0x80000000, 0xb0030000, 0x0200001f, 0x80000000, 0xb00f0001,

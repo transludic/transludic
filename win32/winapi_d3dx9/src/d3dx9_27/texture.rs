@@ -2411,7 +2411,7 @@ pub fn D3DXCreateCubeTexture(
     }
 }
 
-// provenance: wine-informed dlls/d3dx9_36/texture.c D3DXFillVolumeTexture
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXFillVolumeTexture (lines 1740-1807) (LGPL-2.1-or-later) (borderline: fill_texture's twin, see plans/PROVENANCE_INVENTORY.md)
 /// Every level of volume texture `texture` filled from `function(coord, texel_size)` giving
 /// (r, g, b, a) for each texel's centre (Wine: dlls/d3dx9_36/texture.c D3DXFillVolumeTexture's
 /// behaviour: D3DERR_INVALIDCALL for an index, compressed or unknown format, or a level that

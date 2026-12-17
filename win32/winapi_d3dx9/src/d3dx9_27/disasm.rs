@@ -25,17 +25,44 @@ use std::fmt::Write as _;
 const MAX_TOKENS: u32 = 1 << 20;
 
 /// The tokens of the shader at `addr`, its version token first, up to and including the END
-/// token; None if guest memory ends first.
+/// token; None if guest memory ends first. The walk goes instruction by instruction (comment
+/// bodies and operands skipped by their length), so a data word equal to END (a def or defi
+/// operand, a comment's bytes) doesn't end it.
 fn tokens(ctx: &Context, addr: u32) -> Option<Vec<u32>> {
-    let mut out = Vec::new();
-    for i in 0..MAX_TOKENS {
-        let t = word(ctx, addr.wrapping_add(i.wrapping_mul(4)))?;
+    let read = |i: u32| word(ctx, addr.wrapping_add(i.wrapping_mul(4)));
+    let version = read(0)?;
+    let major = (version >> 8) & 0xff;
+    let mut out = vec![version];
+    let mut i = 1u32;
+    while i < MAX_TOKENS {
+        let t = read(i)?;
         out.push(t);
-        if i > 0 && t == D3DSIO_END {
+        if t == D3DSIO_END {
             return Some(out);
         }
+        let op = t & 0xffff;
+        let len = if op == D3DSIO_COMMENT {
+            (t >> 16) & 0x7fff
+        } else if major >= 2 {
+            (t >> 24) & 0xf
+        } else {
+            v1_operands(op)
+        };
+        for k in 1..=len {
+            out.push(read(i.wrapping_add(k))?);
+        }
+        i = i.saturating_add(1).saturating_add(len);
     }
     None
+}
+
+/// A vs_1_x instruction's operand count (its token has no length field).
+fn v1_operands(op: u32) -> u32 {
+    match op {
+        OP_DCL => 2,
+        OP_DEF => 5,
+        _ => opcode(op).map_or(0, |(_, dst, n)| u32::from(dst).saturating_add(n as u32)),
+    }
 }
 
 // ---- operands ----
@@ -602,7 +629,7 @@ fn disassemble(t: &[u32]) -> Result<String, u32> {
             i = start.saturating_add(len);
             continue;
         }
-        let Some((name, has_dst, nsrc)) = opcode(op) else {
+        let Some((name, has_dst, _)) = opcode(op) else {
             faked!(
                 "d3dx9",
                 "D3DXDisassembleShader: an opcode outside vs/ps 2.0-3.0 (E_NOTIMPL)"
@@ -613,11 +640,7 @@ fn disassemble(t: &[u32]) -> Result<String, u32> {
         let len = if s.major >= 2 {
             ((tok >> 24) & 0xf) as usize
         } else {
-            match op {
-                OP_DCL => 2,
-                OP_DEF => 5,
-                _ => usize::from(has_dst).saturating_add(nsrc),
-            }
+            v1_operands(op) as usize
         };
         let start = i.saturating_add(1);
         let ops = t
