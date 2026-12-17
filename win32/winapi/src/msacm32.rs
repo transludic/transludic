@@ -6,6 +6,9 @@
 
 use runtime::Context;
 
+mod suggest;
+pub use suggest::*;
+
 const MMSYSERR_NOERROR: u32 = 0;
 const MMSYSERR_NOTSUPPORTED: u32 = 8;
 

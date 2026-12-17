@@ -1,5 +1,8 @@
 use runtime::Context;
 
+mod controls;
+pub use controls::*;
+
 /// InitCommonControls, imported by ordinal: nothing to register.
 #[win32_derive::dllexport]
 pub fn ordinal17(_ctx: &mut Context) {}
