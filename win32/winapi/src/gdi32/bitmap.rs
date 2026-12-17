@@ -88,15 +88,27 @@ pub fn StretchBlt(
     // Wine: dibdrv_StretchBlt -> dibdrv_PutImage writes only get_clipped_rects of the DC's
     // region; the stretch plan stays the unclipped one, so the pixels left are sampled the same.
     let clip = super::draw_clip::DrawClip::of(hdcDest);
-    // What is drawn: SRCCOPY into a 32-bit or a 1-bit bitmap, from any source depth
-    // read_pixels converts. Anything else draws nothing (faked): Wine does it all.
-    if rop != SRCCOPY {
-        crate::faked::faked!(
-            "gdi32",
-            "StretchBlt/BitBlt with a ROP other than SRCCOPY: nothing drawn"
-        );
-        return true;
-    }
+    // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt clears NOMIRRORBITMAP (615-619; it only keeps
+    // a mirrored DC's bitmap the right way round: no RTL layouts here), and the dib driver
+    // reads the ROP3 index, (rop >> 16) & 0xff, so CAPTUREBLT and the low word don't change what
+    // is drawn. What is drawn: any ROP3 (fill.rs rop3) into a 32-bit or a 1-bit bitmap, from
+    // any source depth read_pixels converts; the pattern is the DC's solid brush.
+    let code = (rop.wrapping_shr(16) & 0xff) as u8;
+    let pat = if rop_uses_pat(rop) {
+        match super::fill::solid_brush_pixel(hdcDest, &bmp_dst) {
+            Ok(p) => p,
+            Err(_) => {
+                crate::faked::faked!(
+                    "gdi32",
+                    "StretchBlt/BitBlt with a ROP that reads the brush, which isn't a solid one: nothing drawn"
+                );
+                return true;
+            }
+        }
+    } else {
+        0
+    };
+    let rop3 = Rop3 { code, pat };
     let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
         DstFormat::Rgb32
     } else if bmp_dst.bit_count == 1 && mono_ddb_dst && bmp_dst.pixels == 0 {
@@ -125,7 +137,7 @@ pub fn StretchBlt(
     } else {
         crate::faked::faked!(
             "gdi32",
-            "StretchBlt/BitBlt other than SRCCOPY into a 32-bit or 1-bit bitmap: nothing drawn"
+            "StretchBlt/BitBlt into a bitmap other than a 32-bit or 1-bit one: nothing drawn"
         );
         return true;
     };
@@ -157,8 +169,29 @@ pub fn StretchBlt(
             "StretchBlt shrinking into a 1-bit bitmap in BLACKONWHITE/WHITEONBLACK: colours combined before the 1-bit conversion"
         );
     }
-    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into);
+    draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into, rop3);
     true
+}
+
+/// Whether a ternary raster operation reads the pattern (the brush). Wine: dlls/win32u/
+/// ntgdi_private.h rop_uses_pat.
+fn rop_uses_pat(rop: u32) -> bool {
+    rop.wrapping_shr(4) & 0x0f_0000 != rop & 0x0f_0000
+}
+
+/// A blit's ternary raster operation: its ROP3 index, and the brush's pixel in the destination
+/// when it reads the pattern.
+#[derive(Clone, Copy)]
+pub(super) struct Rop3 {
+    pub code: u8,
+    pub pat: u32,
+}
+
+impl Rop3 {
+    pub(super) const SRCCOPY: Rop3 = Rop3 {
+        code: (SRCCOPY >> 16) as u8,
+        pat: 0,
+    };
 }
 
 /// The destination formats draw_plan writes.
@@ -173,7 +206,8 @@ enum DstFormat {
 }
 
 /// Draws `plan` from `bmp_src` (its pixels at its guest address) into `bmp_dst` as `into`
-/// says, as SRCCOPY: StretchBlt's and StretchDIBits' pixel step.
+/// says, combining source, destination and pattern pixels under `rop` (whole pixels: a 32-bit
+/// one's fourth byte too, as Wine's dibdrv does): StretchBlt's and StretchDIBits' pixel step.
 fn draw_plan(
     ctx: &mut Context,
     plan: &super::stretch_wine::Plan,
@@ -181,7 +215,9 @@ fn draw_plan(
     bmp_dst: &Bitmap,
     clip: &super::draw_clip::DrawClip,
     into: DstFormat,
+    rop: Rop3,
 ) {
+    let copy = rop.code == Rop3::SRCCOPY.code;
     let (cols, rows) = (&plan.cols, &plan.rows);
     if cols.is_empty() || rows.is_empty() {
         return;
@@ -328,20 +364,28 @@ fn draw_plan(
                     Some(super::fill::colorref_to_pixel(bmp_dst, [r, g, b]).unwrap_or(0))
                 }
             };
+            let x = usize::try_from(c.dst).unwrap_or(usize::MAX);
             if let Some(bit) = bit {
-                super::fill::set_px(
-                    dst_row,
-                    usize::try_from(c.dst).unwrap_or(usize::MAX),
-                    1,
-                    bit,
-                );
+                let bit = if copy {
+                    bit
+                } else {
+                    let d = super::fill::get_px(dst_row, x, 1);
+                    super::fill::rop3(rop.code, rop.pat, bit, d) & 1
+                };
+                super::fill::set_px(dst_row, x, 1, bit);
                 continue;
             }
-            let px = if bmp_dst.bgrx {
+            let mut px = if bmp_dst.bgrx {
                 [b, g, r, if raw32 { a } else { 0 }]
             } else {
                 [r, g, b, 0xff]
             };
+            if !copy {
+                let d = super::fill::get_px(dst_row, x, 32);
+                let v = super::fill::rop3(rop.code, rop.pat, u32::from_le_bytes(px), d);
+                // Our own surfaces (R, G, B, A) stay opaque.
+                px = if bmp_dst.bgrx { v } else { v | 0xff00_0000 }.to_le_bytes();
+            }
             if let Some(d) = dst_row.get_mut(i..i.saturating_add(4)) {
                 for (d, s) in d.iter_mut().zip(px) {
                     *d = s;
@@ -1115,6 +1159,7 @@ pub fn StretchDIBits(
         &bmp_dst,
         &super::draw_clip::DrawClip::none(),
         DstFormat::Rgb32,
+        Rop3::SRCCOPY,
     );
     lines
 }

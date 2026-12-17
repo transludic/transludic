@@ -844,6 +844,20 @@ pub mod IDirect3DDevice8 {
         if Format == 0 {
             return D3DERR_INVALIDCALL;
         }
+        // No multisample type is available (CheckDeviceMultiSampleType), and d3d8 returns
+        // wined3d's refusal unmapped: D3DERR_NOTAVAILABLE after *ppSurface = NULL (Wine:
+        // d3d8/device.c d3d8_device_create_surface; tests/device.c test_invalid_multisample),
+        // where d3d9 maps it to D3DERR_INVALIDCALL.
+        if MultiSample != 0 {
+            crate::faked::faked!(
+                "d3d8",
+                "IDirect3DDevice8::CreateRenderTarget: multisampled surfaces refused with D3DERR_NOTAVAILABLE (no multisample type is available; Wine on GL would make one)"
+            );
+            if ppSurface != 0 {
+                ctx.memory.write::<u32>(ppSurface, 0);
+            }
+            return d3d9::D3DERR_NOTAVAILABLE;
+        }
         d3d9::IDirect3DDevice9::CreateRenderTarget(
             ctx,
             this,
@@ -873,6 +887,20 @@ pub mod IDirect3DDevice8 {
         // Wine: d3d8_device_CreateDepthStencilSurface (no discard flag in d3d8).
         if Format == 0 {
             return D3DERR_INVALIDCALL;
+        }
+        // No multisample type is available (CheckDeviceMultiSampleType), and d3d8 returns
+        // wined3d's refusal unmapped: D3DERR_NOTAVAILABLE after *ppSurface = NULL (Wine:
+        // d3d8/device.c d3d8_device_create_surface; tests/device.c test_invalid_multisample),
+        // where d3d9 maps it to D3DERR_INVALIDCALL.
+        if MultiSample != 0 {
+            crate::faked::faked!(
+                "d3d8",
+                "IDirect3DDevice8::CreateDepthStencilSurface: multisampled surfaces refused with D3DERR_NOTAVAILABLE (no multisample type is available; Wine on GL would make one)"
+            );
+            if ppSurface != 0 {
+                ctx.memory.write::<u32>(ppSurface, 0);
+            }
+            return d3d9::D3DERR_NOTAVAILABLE;
         }
         d3d9::IDirect3DDevice9::CreateDepthStencilSurface(
             ctx,

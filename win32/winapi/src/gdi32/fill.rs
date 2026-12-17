@@ -181,6 +181,38 @@ fn selected_logbrush(brush: HGDIOBJ) -> Option<LogBrush> {
     gdi32::logbrush_of(brush)
 }
 
+/// The pixel `hdc`'s selected brush draws in `bmp` when it is a solid brush; Err(what) for one
+/// a blit's ternary raster operation can't use here (hatched, pattern or null brush, a deleted
+/// one, a palette-less low-depth bitmap). Wine: dlls/win32u/dibdrv/objects.c solid_brush.
+pub(crate) fn solid_brush_pixel(hdc: HDC, bmp: &Bitmap) -> Result<u32, &'static str> {
+    let Some((brush, bk)) = gdi32::lock().dcs.get(hdc).map(|dc| (dc.brush, dc.bk_color)) else {
+        return Err("no DC");
+    };
+    match selected_logbrush(brush) {
+        Some(lb) if lb.style == BS_SOLID => {
+            pixel_color(hdc, bmp, lb.color, bk, true).ok_or("a bitmap without a colour table")
+        }
+        Some(lb) if lb.style == BS_NULL => Err("a null brush"),
+        Some(_) => Err("a hatched or pattern brush"),
+        None => Err("a deleted brush"),
+    }
+}
+
+/// A ternary raster operation's result for pattern, source and destination bits `p`, `s`, `d`:
+/// bit (p, s, d) = 4p + 2s + d of the ROP3 index `code` is the result there ("Ternary Raster
+/// Operations", Microsoft docs: PATCOPY 0xF0 is P, SRCCOPY 0xCC S, DSTINVERT 0x55 ~D), for each
+/// bit of the words at once.
+pub(crate) fn rop3(code: u8, p: u32, s: u32, d: u32) -> u32 {
+    let mut out = 0;
+    for i in 0..8u8 {
+        if code & (1 << i) != 0 {
+            let pick = |v: u32, bit: u8| if i & bit != 0 { v } else { !v };
+            out |= pick(p, 4) & pick(s, 2) & pick(d, 1);
+        }
+    }
+    out
+}
+
 /// Fills the device rectangle from (x0, y0) to (x1, y1) (either corner first) of `hdc`'s bitmap
 /// with its brush under `rop2`, clipped to the bitmap and clip region (draw_clip.rs). R2_BLACK, R2_WHITE, R2_NOT and R2_NOP
 /// don't use the brush (Wine dibdrv_PatBlt's shortcuts); a BS_NULL brush draws nothing (Wine's

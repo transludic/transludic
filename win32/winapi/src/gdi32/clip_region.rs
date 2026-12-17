@@ -131,6 +131,23 @@ pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) 
     if gdi32::lock().dcs.get(hdc).is_none() {
         return gdi32::RGN_ERROR;
     }
+    // Wine: dlls/gdi32/dc.c ExtSelectClipRgn: a WMF DC records it (METADC_ExtSelectClipRgn);
+    // a region handle that isn't one is ERROR there too.
+    let rgn = (!hrgn.is_null()).then(|| region_of(hrgn));
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf)
+        && matches!(rgn, Some(None))
+        && mode == RGN_COPY
+    {
+        return gdi32::RGN_ERROR;
+    }
+    if let Some(r) = super::metafile::record_select_clip(
+        hdc,
+        rgn.as_ref().and_then(Option::as_ref),
+        mode,
+        RGN_COPY,
+    ) {
+        return r;
+    }
     if hrgn.is_null() {
         if mode != RGN_COPY {
             return gdi32::RGN_ERROR;
@@ -197,6 +214,17 @@ pub fn IntersectClipRect(
     right: i32,
     bottom: i32,
 ) -> i32 {
+    // Wine: dlls/gdi32/dc.c IntersectClipRect: a WMF DC records it (METADC_IntersectClipRect).
+    if let Some(r) = super::metafile::record_clip(
+        hdc,
+        "IntersectClipRect",
+        (
+            super::metafile::META_INTERSECTCLIPRECT,
+            &[bottom as u16, right as u16, top as u16, left as u16],
+        ),
+    ) {
+        return r;
+    }
     let Some(rect) = clip_rect(hdc, left, top, right, bottom) else {
         return gdi32::RGN_ERROR;
     };
@@ -224,6 +252,17 @@ pub fn ExcludeClipRect(
     right: i32,
     bottom: i32,
 ) -> i32 {
+    // Wine: dlls/gdi32/dc.c ExcludeClipRect: a WMF DC records it (METADC_ExcludeClipRect).
+    if let Some(r) = super::metafile::record_clip(
+        hdc,
+        "ExcludeClipRect",
+        (
+            super::metafile::META_EXCLUDECLIPRECT,
+            &[bottom as u16, right as u16, top as u16, left as u16],
+        ),
+    ) {
+        return r;
+    }
     let Some(rect) = clip_rect(hdc, left, top, right, bottom) else {
         return gdi32::RGN_ERROR;
     };
@@ -240,6 +279,14 @@ pub fn ExcludeClipRect(
 /// (viewport / window extents); its type.
 #[win32_derive::dllexport]
 pub fn OffsetClipRgn(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> i32 {
+    // Wine: dlls/gdi32/dc.c OffsetClipRgn: a WMF DC records it (METADC_OffsetClipRgn).
+    if let Some(r) = super::metafile::record_clip(
+        hdc,
+        "OffsetClipRgn",
+        (super::metafile::META_OFFSETCLIPRGN, &[y as u16, x as u16]),
+    ) {
+        return r;
+    }
     let (vx, vy, wx, wy) = {
         let state = gdi32::lock();
         let Some(dc) = state.dcs.get(hdc) else {

@@ -133,11 +133,15 @@ pub use ddb_bits::*;
 pub(crate) mod draw_clip;
 mod refusals;
 #[cfg(test)]
+mod tests_blt_rop;
+#[cfg(test)]
 mod tests_clip_draw;
 #[cfg(test)]
 mod tests_clip_region;
 #[cfg(test)]
 mod tests_ddb_bits;
+#[cfg(test)]
+mod tests_metafile_clip;
 #[cfg(test)]
 mod tests_mono_blit;
 pub use refusals::*;
@@ -153,6 +157,8 @@ mod pattern;
 mod tests_brush;
 #[cfg(test)]
 mod tests_current_object;
+#[cfg(test)]
+mod tests_ddb32;
 #[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
@@ -183,3 +189,5 @@ mod tests_symbol_cmap;
 mod tests_text_cp;
 #[cfg(test)]
 mod tests_text_cp_bench;
+#[cfg(test)]
+mod tests_wmf_caps;
