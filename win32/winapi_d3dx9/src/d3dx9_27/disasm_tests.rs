@@ -226,9 +226,9 @@ fn disassemble_self_referential_ctab() {
 }
 
 /// A vs_2_0 shader of one 0x7fff-word CTAB comment with no NUL byte in it: every header word
-/// is NUL-free (creator out of range, count 0xffffffff, so capped at 4096), and `info` points
-/// past the table, so each constant's name offset reads as 0 and its name is the whole ~131 KB
-/// body (~393 KB after from_utf8_lossy turns each 0x81/0xff byte into U+FFFD).
+/// is NUL-free (creator out of range, count 0xffffffff), and `info` points past the table, so
+/// each constant's name offset reads as 0 and its name is the whole ~131 KB body (~262 KB of
+/// UTF-8 once each 0x81/0xff byte is its Latin-1 char).
 fn nul_free_ctab() -> Vec<u32> {
     let len = 0x7fffu32;
     let mut shader = vec![0xfffe0200, 0xfffe | len << 16];
@@ -253,7 +253,7 @@ fn peak_rss_kb() -> Option<u64> {
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Issue 2121: a NUL-free constant table of 4096 constants whose names are each the whole body
+/// Issue 2121: a NUL-free constant table of 0xffffffff constants whose names are each the whole body
 /// (~1.6 GB of names, an OOM on wasm) is refused with D3DXERR_INVALIDDATA and faked! once the
 /// names pass the header budget, quickly and without the gigabytes (not probed against Microsoft).
 #[test]
