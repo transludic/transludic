@@ -85,8 +85,9 @@ pub struct VsKey {
     /// outside [0, 1] isn't clipped. Wine flattens z to 0 there and takes table fog from the
     /// vertex's z (ffp_varying_fogcoord = ec_pos.z); z is clamped into the depth range instead
     /// (WebGPU's table fog still reads the window depth), and the GL table fog reads the
-    /// vertex's own z (fog_coord), so the fog of a z inside it is unchanged (d3d9 visual.c test_table_fog_zw, test_fog's transformed
-    /// table fog).
+    /// vertex's own z under an orthogonal projection, or w = 1 / rhw under a perspective one
+    /// (fog_coord), so the fog of a z inside it is unchanged (d3d9 visual.c
+    /// test_table_fog_zw, test_fog's transformed table fog).
     // provenance: wine-informed dlls/wined3d/glsl_shader.c get_projection_matrix
     // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix (z_scale 0 when !zenable),
     // shader_glsl_generate_ffp_vertex_shader (WINED3D_FFP_VS_FOG_DEPTH, transformed)
@@ -422,6 +423,8 @@ void main() {
         }
         4 => s.push_str("    d3d_fog = specular_in.w;\n"),
         // Table fog's coordinate (glsl::fog_coord): an XYZRHW vertex's own z, or w = 1 / rhw.
+        // Wine differs (follows Windows, visual.c:28755 todo_wine): it fogs by abs(ec_pos.z)
+        // under a perspective projection (glsl_shader.c shader_glsl_generate_ffp_vertex_shader).
         5 => s.push_str(match (k.rhw, k.fog_coord) {
             (true, 1) => "    d3d_fog = a_pos.z;\n",
             (true, _) => "    d3d_fog = clip.w;\n",
