@@ -116,7 +116,13 @@ mod clip_region;
 #[cfg(test)]
 mod tests_bounds;
 #[cfg(test)]
+mod tests_decode_rle;
+#[cfg(test)]
 mod tests_region_create;
+#[cfg(test)]
+mod tests_set_dibits;
+#[cfg(test)]
+mod tests_set_dibits_to_device;
 #[cfg(test)]
 mod tests_system_palette;
 #[cfg(test)]
@@ -153,6 +159,8 @@ pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
 mod pattern;
+mod pen;
+pub use pen::*;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
@@ -177,6 +185,8 @@ mod tests_memory_dib;
 mod tests_patblt;
 #[cfg(test)]
 mod tests_pattern_brush;
+#[cfg(test)]
+mod tests_pen;
 #[cfg(test)]
 mod tests_screen_dc_draw;
 #[cfg(test)]

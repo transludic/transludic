@@ -127,6 +127,7 @@ pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<
 // provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread)
 #[win32_derive::dllexport]
 pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u32) -> bool {
+    let hThread = super::thread::real_thread_handle(ctx, hThread);
     if hThread.to_raw() == ctx.thread_handle {
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }

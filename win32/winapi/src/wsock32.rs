@@ -3,7 +3,8 @@
 //! and later calls meet Winsock as it is before WSAStartup (ws2_32.rs).
 //!
 //! `THESEUS_NET=null`: a network nobody else is on, for a game server that has to listen (UT's
-//! `ucc server`, the headless benchmark). WSAStartup succeeds, sockets are created, bound and
+//! `ucc server`, the headless benchmark). WSAStartup succeeds (as Wine's: WSAVERNOTSUPPORTED for
+//! major 0, WSAEFAULT for a NULL or unwritable WSADATA), sockets are created, bound and
 //! configured, sends go nowhere, and receives find nothing (WSAEWOULDBLOCK, select: none
 //! ready). The host is "localhost" at 127.0.0.1. Nothing touches the host's network. This mode
 //! does less than Wine (no traffic at all) and is registered as faked when it starts.
@@ -43,6 +44,63 @@ fn would_block() -> i32 {
     SOCKET_ERROR
 }
 
+const WSAEFAULT: u32 = 10014;
+const WSAVERNOTSUPPORTED: u32 = 10092;
+
+/// WSAStartup on the null network, answering as Wine's ws2_32 WSAStartup (wsock32 forwards to
+/// it): WSADATA is filled first (wVersion the requested version, clamped to 1.1 within major 1
+/// and to 2.2 otherwise; wHighVersion 2.2; "WinSock 2.0", "Running"; iMaxSockets and iMaxUdpDg
+/// only for a 1.x request; lpVendorInfo untouched), then major 0 is WSAVERNOTSUPPORTED and a
+/// NULL WSADATA WSAEFAULT. No startup count is kept (WSACleanup on the null network succeeds).
+// provenance: wine-informed dlls/ws2_32/socket.c WSAStartup
+// Wine: dlls/ws2_32/socket.c WSAStartup; dlls/ws2_32/tests/protocol.c test_startup
+fn null_startup(ctx: &mut Context, version: u32, data: u32) -> u32 {
+    let (major, minor) = (version & 0xff, (version >> 8) & 0xff);
+    if data != 0 {
+        let w_version: u16 = if major == 0 || major > 2 || (major == 2 && minor > 2) {
+            0x0202
+        } else if major == 1 && minor > 1 {
+            0x0101
+        } else {
+            (version & 0xffff) as u16
+        };
+        let (max_sockets, max_udp): (u16, u16) = if major == 1 { (32767, 65467) } else { (0, 0) };
+        // WSADATA (x86) offsets: wVersion 0, wHighVersion 2, szDescription[257] 4,
+        // szSystemStatus[129] 261, iMaxSockets 390, iMaxUdpDg 392, lpVendorInfo 396. Wine
+        // strcpy()s the strings, so the bytes after each NUL stay as they were.
+        let fields: [(u32, &[u8]); 6] = [
+            (0, &w_version.to_le_bytes()),
+            (2, &0x0202u16.to_le_bytes()),
+            (4, b"WinSock 2.0\0"),
+            (261, b"Running\0"),
+            (390, &max_sockets.to_le_bytes()),
+            (392, &max_udp.to_le_bytes()),
+        ];
+        for (offset, bytes) in fields {
+            let written = data
+                .checked_add(offset)
+                .is_some_and(|at| crate::guest::write_user(&mut ctx.memory, at, bytes));
+            if !written {
+                // Wine writes through the pointer and faults; the call fails here instead, with
+                // WSADATA's error (after major 0's, which Wine checks first).
+                crate::guest::bad_pointer("WSAStartup", data);
+                return if major == 0 {
+                    WSAVERNOTSUPPORTED
+                } else {
+                    WSAEFAULT
+                };
+            }
+        }
+    }
+    if major == 0 {
+        return WSAVERNOTSUPPORTED;
+    }
+    if data == 0 {
+        return WSAEFAULT;
+    }
+    0
+}
+
 const INVALID_SOCKET: u32 = !0;
 const SOCKET_ERROR: i32 = -1;
 
@@ -53,20 +111,11 @@ pub fn WSAStartup(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> 
             "wsock32",
             "THESEUS_NET=null: sockets that send nowhere and receive nothing"
         );
-        // WSADATA: wVersion, wHighVersion, szDescription[257], szSystemStatus[129],
-        // iMaxSockets, iMaxUdpDg, lpVendorInfo (400 bytes).
-        if lpWSAData != 0 {
-            ctx.memory[lpWSAData..][..400].fill(0);
-            ctx.memory.write::<u16>(lpWSAData, 0x101);
-            ctx.memory.write::<u16>(lpWSAData + 2, 0x101);
-            for (i, &b) in b"Theseus null network".iter().enumerate() {
-                ctx.memory.write::<u8>(lpWSAData + 4 + i as u32, b);
-            }
-            ctx.memory.write::<u16>(lpWSAData + 390, 256);
-            ctx.memory.write::<u16>(lpWSAData + 392, 65467);
-        }
-        log::info!("wsock32: WSAStartup({wVersionRequested:#x}): null network (THESEUS_NET=null)");
-        return 0;
+        let ret = null_startup(ctx, wVersionRequested, lpWSAData);
+        log::info!(
+            "wsock32: WSAStartup({wVersionRequested:#x}) = {ret}: null network (THESEUS_NET=null)"
+        );
+        return ret;
     }
     ws2_32::WSAStartup(ctx, wVersionRequested, lpWSAData) as u32
 }
@@ -717,3 +766,6 @@ pub use ext::*;
 #[cfg(test)]
 #[path = "wsock32_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tests_startup;

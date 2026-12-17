@@ -2208,6 +2208,22 @@ pub(super) fn msg_wait(
         // (WAIT_OBJECT_0 is 0: r is the index.)
         objects.get(r as usize).map_or(r, |&(n, _)| n)
     };
+    // The thread waits on the events for the whole call, also while it pumps (Wine: one server
+    // select over the handles and the queue), so a SetEvent or PulseEvent meanwhile releases it
+    // (issue 1738). The registration holds the objects until it ends (Wine: wait_on grabs each
+    // one): an event set and closed meanwhile is still the one the wait returns.
+    let mut registered = if wait_all {
+        None
+    } else {
+        crate::kernel32::wait_registration(ctx.thread_id, &waitable, dwMilliseconds)
+    };
+    let wait_any =
+        |ctx: &mut Context, ms: u32, registered: Option<&crate::kernel32::WaitRegistration>| {
+            match registered {
+                Some(r) => crate::kernel32::wait_handles_registered(ctx, &waitable, ms, r),
+                None => crate::kernel32::wait_handles(ctx, &waitable, false, ms),
+            }
+        };
     let start = host::host().time();
     loop {
         let (wake, changed) = super::message::queue_bits(ctx);
@@ -2225,7 +2241,7 @@ pub(super) fn msg_wait(
         } else {
             // A signalled handle comes before the queue (Wine: the queue is the last handle).
             if !waitable.is_empty() {
-                match crate::kernel32::wait_handles(ctx, &waitable, false, 0) {
+                match wait_any(ctx, 0, registered.as_ref()) {
                     WAIT_TIMEOUT => {}
                     r => return index(r),
                 }
@@ -2237,11 +2253,25 @@ pub(super) fn msg_wait(
         // Queued APCs only when nothing is ready (Wine's wait: the objects first; msg.c
         // test_MsgWaitForMultipleObjects: "even with MWMO_ALERTABLE window events are
         // preferred").
-        if alertable && crate::kernel32::run_apcs(ctx) {
-            return crate::kernel32::WAIT_IO_COMPLETION;
+        // The wait ends before its APCs run and before the timeout's Sleep(0): a grant made up
+        // to here satisfied it (Wine: server/thread.c check_wait looks at the objects before the
+        // user APCs and the timeout), and from here a set or pulse goes to another waiter (Wine:
+        // end_wait takes the thread off every queue), as kernel32's waits drop theirs. (A grant
+        // claimed by `end` here was made after the look at the handles above, which only a host
+        // thread can do, signal_event: guest threads set events with the turn, held from there.)
+        if alertable && crate::kernel32::apc_pending(ctx.thread_id) {
+            if let Some(i) = registered.take().and_then(|r| r.end()) {
+                return index(i);
+            }
+            if crate::kernel32::run_apcs(ctx) {
+                return crate::kernel32::WAIT_IO_COMPLETION;
+            }
         }
         let waited = host::host().time().wrapping_sub(start);
         if dwMilliseconds != INFINITE && waited >= dwMilliseconds {
+            if let Some(i) = registered.take().and_then(|r| r.end()) {
+                return index(i);
+            }
             // A poll that finds nothing lets other threads and timer callbacks run, as the
             // Sleep(0) of a message loop's would.
             crate::kernel32::Sleep(ctx, 0);
@@ -2260,7 +2290,7 @@ pub(super) fn msg_wait(
         };
         if !wait_all && !waitable.is_empty() {
             // Blocked on the handles meanwhile, so a signalled one ends the wait at once.
-            match crate::kernel32::wait_handles(ctx, &waitable, false, left) {
+            match wait_any(ctx, left, registered.as_ref()) {
                 WAIT_TIMEOUT => {}
                 r => return index(r),
             }

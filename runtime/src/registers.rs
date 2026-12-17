@@ -270,9 +270,11 @@ impl Regs {
         self.eax = val as u32;
     }
 
+    /// DX:AX, the 16-bit div/idiv dividend: EAX's and EDX's upper halves take no part (Intel
+    /// SDM vol. 2A DIV/IDIV; issue 1737).
     #[inline]
     pub fn get_dx_ax(&self) -> u32 {
-        ((self.edx as u32) << 16) | self.eax as u32
+        ((self.edx & 0xffff) << 16) | (self.eax & 0xffff)
     }
 
     #[inline]

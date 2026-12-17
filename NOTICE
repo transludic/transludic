@@ -85,9 +85,11 @@ in their comments.
   win32/winapi/src/dxdiagn/:
     tree_wine.rs
   win32/winapi/src/gdi32/:
+    bitmap.rs
     emf_play.rs
     font.rs
     palette.rs
+    pen.rs
     polygon_rgn_wine.rs
     stretch_wine.rs
     text.rs

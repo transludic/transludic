@@ -1093,16 +1093,39 @@ static SIGNALS: Mutex<u64> = Mutex::new(0);
 static SIGNALED: Condvar = Condvar::new();
 
 /// Something a waiter may be waiting for changed: wake them all to look again (under their turn).
+///
+/// Also with one guest thread: a host thread (the web build's dsound mixer, dsound.rs top_up ->
+/// signal_events) sets events outside the turns, and that thread's wait must see it (issue 1740).
 pub fn signal() {
-    if !threaded() {
-        return;
-    }
-    if parked::on() {
+    if parked::on() && threaded() {
         // Waiters look again at each turn.
         return;
     }
-    *SIGNALS.lock().unwrap() += 1;
+    // A host thread (the dsound mixer, signal_event) gets here too: a poisoned count is
+    // still a count.
+    let mut signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    *signals = signals.wrapping_add(1);
+    drop(signals);
     SIGNALED.notify_all();
+}
+
+/// A test's stand-in for a host thread (signal_event) acting between a wait's `ready` and its
+/// deadline check: run once, after the next `ready` that says no.
+#[cfg(test)]
+pub(crate) mod after_ready {
+    thread_local! {
+        static HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn set(hook: fn()) {
+        HOOK.with(|h| h.set(Some(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|h| h.take()) {
+            hook();
+        }
+    }
 }
 
 /// Wait until `ready` gives a value, or until host time `deadline` (ms, `host().time()`), with
@@ -1126,12 +1149,19 @@ pub fn wait_until<T>(
         }
     }
     let mut waiting = Waiting(false);
+    // The one-thread wait forever has said so (once a wait: each host signal looks again).
+    let mut warned = false;
     loop {
         // A thread another one terminated stops here, before it claims anything it waited for.
         crate::kernel32::stop_if_terminated();
+        // Read before `ready`: a signal between `ready` and the sleep below ends the sleep
+        // (issue 1740).
+        let seen = *SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = ready() {
             return Some(v);
         }
+        #[cfg(test)]
+        after_ready::run();
         let now = host::host().time();
         let left = match deadline {
             Some(d) => {
@@ -1148,16 +1178,39 @@ pub fn wait_until<T>(
             (a, b) => a.or(b.map(|b| b.max(1))),
         };
         if !threaded() {
-            // Nobody else can signal: only time (a deadline, a timer callback) changes anything.
-            match cap {
-                Some(ms) => host::sleep(std::time::Duration::from_millis(ms as u64)),
-                None => {
-                    log::warn!("wait with no other thread and no timeout: waiting forever");
-                    loop {
-                        host::sleep(std::time::Duration::from_secs(3600));
+            // No other guest thread: time (a deadline, a timer callback) or a host thread's
+            // `signal` (the web dsound mixer, issue 1740) changes something. The virtual clock
+            // moves only through host::sleep, and no host thread signals under it (the mixer
+            // isn't started, dsound.rs).
+            if host::vclock::on() {
+                match cap {
+                    Some(ms) => host::sleep(std::time::Duration::from_millis(ms as u64)),
+                    None => {
+                        log::warn!("wait with no other thread and no timeout: waiting forever");
+                        loop {
+                            host::sleep(std::time::Duration::from_secs(3600));
+                        }
                     }
                 }
+                continue;
             }
+            if cap.is_none() && !std::mem::replace(&mut warned, true) {
+                log::warn!(
+                    "wait with no other thread and no timeout: waiting forever unless a host thread signals"
+                );
+            }
+            // Counted as waiting (the web's frame_busy_ms, host wasm.rs note_wait).
+            host::waiting(|| {
+                let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+                match cap {
+                    None => drop(
+                        SIGNALED
+                            .wait_while(signals, |s| *s == seen)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    ),
+                    Some(ms) => drop(timed_wait(signals, seen, ms)),
+                }
+            });
             continue;
         }
         if parked::on() {
@@ -1170,11 +1223,14 @@ pub fn wait_until<T>(
             pass_turn();
             continue;
         }
-        let seen = *SIGNALS.lock().unwrap();
         blocking(|| {
-            let signals = SIGNALS.lock().unwrap();
+            let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
             match cap {
-                None => drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap()),
+                None => drop(
+                    SIGNALED
+                        .wait_while(signals, |s| *s == seen)
+                        .unwrap_or_else(|e| e.into_inner()),
+                ),
                 Some(ms) => drop(timed_wait(signals, seen, ms)),
             }
         });
@@ -1196,7 +1252,7 @@ fn timed_wait(
         }
         signals = SIGNALED
             .wait_timeout(signals, std::time::Duration::from_millis(left as u64))
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .0;
     }
     signals
@@ -1457,3 +1513,7 @@ mod tests {
         assert_eq!(turn.serving, b);
     }
 }
+
+#[cfg(test)]
+#[path = "gil_wait_tests.rs"]
+mod gil_wait_tests;

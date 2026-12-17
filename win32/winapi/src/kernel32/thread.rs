@@ -365,6 +365,9 @@ impl kernel32::State {
         *teb = zerocopy::FromZeros::new_zeroed();
         teb.Peb = peb_addr;
         teb.Tib._Self = teb_addr;
+        // Wine's tests inline GetCurrentProcessId() as this field's read (fs:[0x20]), as do
+        // some CRTs (Wine: include/processthreadsapi.h under __WINESRC__; process.c:451).
+        teb.ClientId_UniqueProcess = super::extra::current_process_id();
         teb.ClientId_UniqueThread = ctx.thread_id;
         // Windows' kernel fills a new TEB's CurrentLocale with the default thread locale when it
         // creates the thread (k32cp review: nonzero before any call), so CP_THREAD_ACP is right
@@ -401,7 +404,7 @@ impl kernel32::State {
         m.write::<u64>(teb + 0x08, stack_hi as u64); // StackBase
         m.write::<u64>(teb + 0x10, stack_lo as u64); // StackLimit
         m.write::<u64>(teb + 0x30, teb as u64); // Self
-        m.write::<u64>(teb + 0x40, 1); // ClientId.UniqueProcess
+        m.write::<u64>(teb + 0x40, super::extra::current_process_id() as u64); // ClientId.UniqueProcess
         m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
         // TODO: a PEB64 (this is the 32-bit layout's address).
         m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
@@ -799,9 +802,27 @@ pub fn CreateThread(
     handle
 }
 
+/// GetCurrentThread()'s pseudo-handle, NtCurrentThread() (HANDLE)~1.
+pub(crate) const CURRENT_THREAD: u32 = 0xffff_fffe;
+
+/// The handle-table handle `h` names: the calling thread's own handle for the pseudo-handle
+/// (Wine: server/thread.c get_thread_from_handle takes ~1 as the current thread), `h` otherwise.
+pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
+    if h.to_raw() == CURRENT_THREAD && ctx.thread_handle != 0 {
+        HANDLE::from_raw(ctx.thread_handle)
+    } else {
+        h
+    }
+}
+
+/// The pseudo-handle (HANDLE)~1, as Windows and Wine give it (dlls/kernelbase/thread.c
+/// kernelbase_GetCurrentThread): CloseHandle of it is a no-op, and every thread call resolves it
+/// to the caller (real_thread_handle, thread_id_of); DuplicateHandle turns it into a real one.
+// Wine: dlls/kernelbase/thread.c GetCurrentThread
+// provenance: wine-informed dlls/kernelbase/thread.c GetCurrentThread
 #[win32_derive::dllexport]
-pub fn GetCurrentThread(ctx: &mut Context) -> HANDLE {
-    HANDLE::from_raw(ctx.thread_handle)
+pub fn GetCurrentThread(_ctx: &mut Context) -> HANDLE {
+    HANDLE::from_raw(CURRENT_THREAD)
 }
 
 #[win32_derive::dllexport]
@@ -811,6 +832,7 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
+    let hThread = real_thread_handle(ctx, hThread);
     let code = match kernel32::lock().objects.get(hThread) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
         // A child process's thread: it ends with the process (child.rs).
@@ -957,7 +979,8 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 /// count. A child process's thread handle keeps its own count (child.rs).
 // Wine: dlls/kernelbase/thread.c ResumeThread (server/thread.c resume_thread)
 #[win32_derive::dllexport]
-pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
+pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let hThread = real_thread_handle(ctx, hThread);
     let prev = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             return p
@@ -1011,6 +1034,7 @@ pub fn self_suspended() -> bool {
 // Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let hThread = real_thread_handle(ctx, hThread);
     let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             let r = p

@@ -2,9 +2,9 @@
 path = "win32/winapi/src/kernel32/console_wine.rs"
 class = "wine-port"
 scope = "file"
-functions = ["scroll_to_cursor", "set_output_info checks", "fill_output", "SetConsoleCursorInfo size"]
+functions = ["scroll_to_cursor", "set_output_info checks", "fill_output", "SetConsoleCursorInfo size", "new_line", "write_char", "write_console"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 programs/conhost/conhost.c scroll_to_cursor, set_output_info, fill_output", "wine-12.0-rc1 dlls/kernelbase/console.c SetConsoleCursorInfo"]
+upstream = ["wine-12.0-rc1 programs/conhost/conhost.c scroll_to_cursor, set_output_info, fill_output, new_line, write_char, write_console", "wine-12.0-rc1 dlls/kernelbase/console.c SetConsoleCursorInfo"]
 introduced_by = ["70be7544"]
 found_by = "lane"
 status = "tainted"

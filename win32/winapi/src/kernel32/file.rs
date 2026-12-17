@@ -1626,6 +1626,19 @@ pub fn WriteFile(
             crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
         {
             host::host().console_write(buf);
+            // With a console, its screen buffer gets the bytes too (Wine: WriteFile on a
+            // console handle is WriteConsoleA, kernelbase/file.c WriteFile -> console.c).
+            let buf = buf.to_vec();
+            super::console::write_file(hFile, &buf);
+        }
+        return written(ctx);
+    }
+    if super::console::is_created_buffer(hFile) {
+        if let Some(buf) =
+            crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
+        {
+            let buf = buf.to_vec();
+            super::console::write_file(hFile, &buf);
         }
         return written(ctx);
     }
@@ -1846,6 +1859,9 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     let raw = hObject.to_raw();
     if always_open(raw) {
         return true;
+    }
+    if super::console::close_buffer(raw) {
+        return true; // a CreateConsoleScreenBuffer handle
     }
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
     // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).

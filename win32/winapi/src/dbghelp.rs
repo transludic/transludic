@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 /// HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): MiniDumpWriteDump's last error is an HRESULT.
 const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0032;
@@ -208,11 +209,12 @@ pub fn SymFunctionTableAccess64(_ctx: &mut Context, hProcess: u32, AddrBase: u64
     0
 }
 
-/// StackWalk64: FALSE, no frame. Microsoft documents that it generally doesn't set the last
+/// StackWalk64: a machine dbghelp has no CPU for is FALSE with ERROR_INVALID_PARAMETER, as in
+/// Wine. Otherwise FALSE, no frame. Microsoft documents that it generally doesn't set the last
 /// error, and a FALSE first call is how a caller sees an empty stack (faked: Wine walks the
 /// frames through the caller's callbacks).
 // provenance: wine-informed dlls/dbghelp/stack.c StackWalk64
-// Wine: dlls/dbghelp/stack.c StackWalk64
+// Wine: dlls/dbghelp/stack.c StackWalk64 (cpu_find fails: SetLastError(ERROR_INVALID_PARAMETER)); dlls/dbghelp/dbghelp.c dbghelp_cpus
 #[win32_derive::dllexport]
 pub fn StackWalk64(
     _ctx: &mut Context,
@@ -226,13 +228,18 @@ pub fn StackWalk64(
     GetModuleBaseRoutine: u32,
     TranslateAddress: u32,
 ) -> bool {
-    let _ = (MachineType, hProcess, hThread, StackFrame, ContextRecord);
+    let _ = (hProcess, hThread, StackFrame, ContextRecord);
     let _ = (
         ReadMemoryRoutine,
         FunctionTableAccessRoutine,
         GetModuleBaseRoutine,
     );
     let _ = TranslateAddress;
+    // Wine's dbghelp_cpus: IMAGE_FILE_MACHINE_I386, AMD64, ARMNT, ARM64 (include/winnt.h).
+    if !matches!(MachineType, 0x14c | 0x8664 | 0x1c4 | 0xaa64) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
     crate::faked::faked!(
         "dbghelp",
         "StackWalk64: FALSE, no frames walked (Wine walks the stack through the callbacks)"
@@ -286,3 +293,7 @@ pub fn MiniDumpWriteDump(
 #[cfg(test)]
 #[path = "dbghelp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dbghelp_stackwalk_tests.rs"]
+mod stackwalk_tests;
