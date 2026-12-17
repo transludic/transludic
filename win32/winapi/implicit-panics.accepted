@@ -1045,8 +1045,6 @@ fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
-gil.rs::acquire::unwrap::SIGNALED.wait_while(signals,|s|*s==seen).unwrap() 1
-gil.rs::acquire::unwrap::SIGNALS.lock().unwrap() 2
 gil.rs::acquire_turn::unwrap::TURN.lock().unwrap() 1
 gil.rs::idle_turn::arith::IDLE_TURNS.fetch_add(1,Ordering::Relaxed)+1 1
 gil.rs::idle_turn::arith::OTHERS.load(Ordering::Relaxed)+1 1
