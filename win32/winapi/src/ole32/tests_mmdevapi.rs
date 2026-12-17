@@ -8,11 +8,17 @@
 use super::*;
 
 fn guid(g: u128) -> [u8; 16] {
+    let (d1, d2, d3) = (
+        ((g >> 96) as u32).to_le_bytes(),
+        ((g >> 80) as u16).to_le_bytes(),
+        ((g >> 64) as u16).to_le_bytes(),
+    );
+    let d4 = (g as u64).to_be_bytes();
     let mut b = [0u8; 16];
-    b[..4].copy_from_slice(&((g >> 96) as u32).to_le_bytes());
-    b[4..6].copy_from_slice(&((g >> 80) as u16).to_le_bytes());
-    b[6..8].copy_from_slice(&((g >> 64) as u16).to_le_bytes());
-    b[8..].copy_from_slice(&(g as u64).to_be_bytes());
+    let bytes = d1.iter().chain(&d2).chain(&d3).chain(&d4);
+    for (dst, src) in b.iter_mut().zip(bytes) {
+        *dst = *src;
+    }
     b
 }
 

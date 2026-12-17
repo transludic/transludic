@@ -87,7 +87,7 @@ fn remove_file_spec(s: &[u16]) -> Option<usize> {
     let root_end = match root_end {
         Some(r) => {
             if at(r) == BACKSLASH {
-                r + 1
+                r.saturating_add(1)
             } else {
                 r
             }
@@ -95,17 +95,20 @@ fn remove_file_spec(s: &[u16]) -> Option<usize> {
         None => {
             let mut r = 0;
             if at(r) == BACKSLASH {
-                r += 1;
+                r = r.saturating_add(1);
             }
-            if at(r + 1) != u16::from(b'?') {
+            if at(r.saturating_add(1)) != u16::from(b'?') {
                 if at(r) == BACKSLASH {
-                    r += 1;
+                    r = r.saturating_add(1);
                 }
                 if r > 1 && s.get(r..).is_some_and(is_drive_spec) {
-                    r += 2;
+                    r = r.saturating_add(2);
                 }
-                if at(r) == BACKSLASH && at(r + 1) != 0 && at(r + 1) != BACKSLASH {
-                    r += 1;
+                if at(r) == BACKSLASH
+                    && at(r.saturating_add(1)) != 0
+                    && at(r.saturating_add(1)) != BACKSLASH
+                {
+                    r = r.saturating_add(1);
                 }
             }
             r
@@ -114,10 +117,11 @@ fn remove_file_spec(s: &[u16]) -> Option<usize> {
     let last = s
         .get(root_end..)
         .and_then(|t| t.iter().rposition(|&c| c == BACKSLASH))
-        .map(|i| i + root_end);
+        .map(|i| i.saturating_add(root_end));
     if let Some(p) = last {
         if p != root_end {
-            return Some(if at(p - 1) == BACKSLASH { p - 1 } else { p });
+            let q = p.saturating_sub(1);
+            return Some(if at(q) == BACKSLASH { q } else { p });
         }
     }
     if at(root_end) == 0 {
@@ -189,7 +193,7 @@ pub fn StrStrIW(ctx: &mut Context, lpFirst: u32, lpSrch: u32) -> u32 {
         return 0;
     }
     let mut i = 0usize;
-    while i + len <= s.len() {
+    while i.saturating_add(len) <= s.len() {
         let Some(at) = u32::try_from(i)
             .ok()
             .and_then(|i| i.checked_mul(2))
@@ -200,7 +204,7 @@ pub fn StrStrIW(ctx: &mut Context, lpFirst: u32, lpSrch: u32) -> u32 {
         if equal_ignore_case(ctx, at, lpSrch, len) {
             return at;
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     0
 }

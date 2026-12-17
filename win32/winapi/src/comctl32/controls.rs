@@ -22,7 +22,7 @@ pub fn InitCommonControlsEx(ctx: &mut Context, lpInitCtrls: u32) -> bool {
         crate::guest::bad_pointer("InitCommonControlsEx", lpInitCtrls);
         return false;
     };
-    let word = |i: usize| match b.get(i..i + 4) {
+    let word = |i: usize| match b.get(i..i.saturating_add(4)) {
         Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
         _ => 0,
     };
