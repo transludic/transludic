@@ -260,7 +260,10 @@ pub fn RegisterWaitForSingleObjectEx(
                 f(ctx);
             }
             let fired = match r {
-                WAIT_OBJECT_0 => break, // unregistered (cancelled is set first, so not reached)
+                // Unregistered: also reached with cancelled false when the guest signals or
+                // closes the returned wait handle, which is the cancel event itself (a stale
+                // WAITS entry is left).
+                WAIT_OBJECT_0 => break,
                 WAIT_OBJECT_1 => 0u32,
                 WAIT_TIMEOUT => 1,
                 _ => {

@@ -86,8 +86,10 @@ fn session_handle_options_and_flags() {
     assert_eq!(last(ctx), 122);
     assert_eq!(ctx.memory.read::<u32>(len), 3);
     ctx.memory.write::<u32>(len, 0x100);
-    assert!(!InternetQueryOptionA(ctx, s, 41, buf, len)); // INTERNET_OPTION_USER_AGENT
-    assert_eq!(last(ctx), 12009);
+    // INTERNET_OPTION_USER_AGENT: Wine's APPINFO_QueryOption answers it; ours refuses it
+    // through the faked registry (checked below), so only the failure is asserted, not an
+    // error code of our own choosing.
+    assert!(!InternetQueryOptionA(ctx, s, 41, buf, len));
     let faked = crate::faked::snapshot();
     for want in [
         "InternetQueryOptionA session option 41",

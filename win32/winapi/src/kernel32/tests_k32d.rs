@@ -178,7 +178,8 @@ fn granted_callback_survives_unregister() {
             assert!(!w.is_null());
             assert!(super::SetEvent(ctx, handle));
             assert_eq!(super::WaitForSingleObject(ctx, started, 5000), 0);
-            // The wait has claimed the event; its thread hasn't acted on it yet.
+            // The wait has claimed the event and been granted it (AFTER_WAIT runs after the
+            // grant decision), so UnregisterWait reports ERROR_IO_PENDING.
             set_last_error(0);
             let r = super::UnregisterWait(ctx, w.to_raw());
             assert_eq!((r, last_error()), (false, 997));
@@ -274,8 +275,9 @@ fn registration_holds_its_object() {
             let dup = HANDLE::from_raw(ctx.memory.read::<u32>(dup_at));
             assert!(!dup.is_null());
             // (Windows hands out a new handle value; here a duplicate is the same handle with
-            // one more reference to the object, process.rs DuplicateHandle. Either way it stays
-            // open once the first is closed.)
+            // one more reference to the object: a faked! "differs" in process.rs DuplicateHandle
+            // ("DuplicateHandle of an event, semaphore or thread"). Either way it stays open
+            // once the first is closed.)
             assert!(super::CloseHandle(ctx, handle));
             for round in 0..2 {
                 assert!(super::SetEvent(ctx, dup), "round {round}");
