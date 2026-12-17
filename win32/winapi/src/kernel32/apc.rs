@@ -95,7 +95,8 @@ pub fn ReadFileEx(
         return false;
     }
     let offset = overlapped_offset(ctx, lpOverlapped);
-    let mut kernel32 = super::lock();
+    // (After a ReadFile of the handle waiting for a download: lock_io.)
+    let mut kernel32 = super::lock_io(hFile.to_raw());
     let Some(super::Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

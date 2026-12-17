@@ -157,7 +157,14 @@ impl<'a> CodeGen<'a> {
                     panic!()
                 };
                 let func = instr_name(&instr.iced);
-                let bitness = self.module.bitness();
+                // The count register is the address size's (Intel SDM LOOP/LOOPcc), not the
+                // module's bitness: a 0x67 prefix makes it CX in 32-bit code (issue 1915), ECX
+                // in 16-bit code.
+                let bitness = match (super::loop_counts_cx(&instr.iced), self.module.bitness()) {
+                    (true, _) => 16,
+                    (false, 16) => 32,
+                    (false, b) => b,
+                };
                 self.line(format!("ctx.{func}{bitness}({next}, {cont})"));
             }
 

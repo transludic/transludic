@@ -2093,20 +2093,25 @@ pub fn set_matrix(handle: u32, m: [f32; 16]) -> bool {
 }
 
 // provenance: wine-port dlls/ddraw/device.c prepare_clip_space_planes in_plane compute_sphere_visibility d3d_device3_ComputeSphereVisibility (LGPL-2.1-or-later)
-/// IDirect3DDevice3::ComputeSphereVisibility for one sphere, as Wine computes it: the six
-/// view-volume planes of world x view x projection (left, right, top, bottom, front, back),
-/// the centre's distance to each plane normalised by the plane normal's length, and
-/// in_plane's device3 "equality" test (|d| <= r cuts the plane, d <= -r is outside it), then
-/// the device3 fold into D3DVIS_INTERSECT_* (1) / D3DVIS_OUTSIDE_* (2) at bits 2 + 2 * plane,
-/// with D3DVIS_OUTSIDE_FRUSTUM (2) if any plane has it out, else D3DVIS_INTERSECT_FRUSTUM (1)
-/// if any cuts it.
+/// IDirect3DDevice3::ComputeSphereVisibility for one sphere: the six view-volume planes of
+/// world x view x projection (left, right, top, bottom, front, back) as Wine builds them, the
+/// centre's signed distance d to each plane normalised by the plane normal's length, then
+/// Windows' per-plane test and the device3 fold into D3DVIS_INTERSECT_* (1) / D3DVIS_OUTSIDE_*
+/// (2) at bits 2 + 2 * plane, with D3DVIS_OUTSIDE_FRUSTUM (2) if any plane has it out, else
+/// D3DVIS_INTERSECT_FRUSTUM (1) if any cuts it.
 ///
-/// Known divergence from Windows (todo_wine in ddraw4.c test_compute_sphere_visibility, rows
-/// 2 and 5, checked at line 16287): Windows reports every plane cut for a 0.04 sphere at
-/// z = 0.05 under a x10 projection, and the front and back planes cut for a 0.25 sphere at
-/// z = 0.5 under identity (d / r = 2 there, while row 3 shows the side planes not cut at
-/// d / r = 2). No single rule we could state as what Windows computes gives those two rows
-/// and the other twelve, so this keeps Wine's answers (no MS oracle for this method yet).
+/// MS-behaviour delta (d3dim.dll 72d9f10c): the per-plane test is read from Microsoft's
+/// d3dim.dll (446224 bytes, sha256 03ad13e2..., DirectX 9 dxnt.cab; Device3 vtable 0x72d911e0
+/// slot 36 -> default pipeline vtable 0x72d92570 slot 7 = 72d9f212 -> 72d9f10c per sphere and
+/// plane): `d + r < 0` is OUTSIDE, else `d - r < 0.5f` (the float constant at 72d91f0c, an
+/// absolute distance) is INTERSECT. Wine's in_plane(equality) cuts at |d| <= r and is outside
+/// at d <= -r, which gives the todo_wine rows 2 and 5 of ddraw4.c test_compute_sphere_visibility
+/// (16287); Windows' 0x1555 and 0x1505 follow from the 0.5 threshold. Windows' plane
+/// construction (inverse of world x view x proj x clip, planes through the homogenised unit
+/// cube's corners; 72dbb947, 72d9f590, 72dbb85f) gave the same answers as Wine's planes with
+/// these comparisons on all twelve rows and on 20000 random spheres in an emulation of those
+/// routines, so only the comparisons differ. Not modelled: d3dim's
+/// D3DERR_INVALIDMATRIX for a singular matrix (Wine never fails either).
 pub(crate) fn sphere_visibility(m: &[f32; 16], c: [f32; 3], r: f32) -> u32 {
     let at = |row: usize, col: usize| m.get(ix(row, col)).copied().unwrap_or(0.0);
     // prepare_clip_space_planes: plane.x/y/z/w = m._1k/_2k/_3k/_4k combinations.
@@ -2121,16 +2126,18 @@ pub(crate) fn sphere_visibility(m: &[f32; 16], c: [f32; 3], r: f32) -> u32 {
     ];
     let (mut out, mut intersect, mut outside) = (0u32, false, false);
     for (j, p) in planes.iter().enumerate() {
-        // in_plane(equality = TRUE).
+        // in_plane's normalised distance (wine-port).
         let norm = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
         let distance = (p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3]) / norm;
         let shift = (j as u32).wrapping_mul(2).wrapping_add(2);
-        if distance.abs() <= r {
-            out |= 1u32.wrapping_shl(shift);
-            intersect = true;
-        } else if distance <= -r {
+        // MS-behaviour delta (d3dim.dll 72d9f10c): outside when d + r < 0, else cut when
+        // d - r < 0.5 (constant 0.5f at 72d91f0c).
+        if distance + r < 0.0 {
             out |= 2u32.wrapping_shl(shift);
             outside = true;
+        } else if distance - r < 0.5 {
+            out |= 1u32.wrapping_shl(shift);
+            intersect = true;
         }
     }
     if outside {
@@ -2806,8 +2813,8 @@ pub mod IDirect3DDevice3 {
         )
     }
 
-    /// Wine: dlls/ddraw/device.c d3d_device3_ComputeSphereVisibility (sphere_visibility; rows 2
-    /// and 5 of ddraw4.c 16287 stay todo_wine, as in Wine).
+    /// Wine: dlls/ddraw/device.c d3d_device3_ComputeSphereVisibility, with d3dim.dll's
+    /// per-plane comparisons (sphere_visibility), so rows 2 and 5 of ddraw4.c 16287 pass.
     /// Each sphere's D3DVIS_* flags against the view volume of world x view x projection
     /// (sphere_visibility). A sphere array past guest memory is DDERR_INVALIDPARAMS.
     #[win32_derive::dllexport]

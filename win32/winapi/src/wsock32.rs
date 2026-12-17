@@ -710,6 +710,10 @@ pub fn ordinal151(ctx: &mut Context, fd: u32, set: u32) -> i32 {
     __WSAFDIsSet(ctx, fd, set)
 }
 
+// gethostbyaddr, getservbyname, getservbyport, AcceptEx, GetAcceptExSockaddrs: wsock32/ext.rs.
+mod ext;
+pub use ext::*;
+
 #[cfg(test)]
 #[path = "wsock32_tests.rs"]
 mod tests;
