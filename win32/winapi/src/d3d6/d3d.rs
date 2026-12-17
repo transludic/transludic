@@ -46,15 +46,16 @@ fn device_desc(ctx: &mut Context, at: u32) {
     d[6] = 1; // bClipping
     d[7..11].copy_from_slice(&[16, 0xf, 1, 8]); // dlcLightingCaps: all lights, RGB model, 8
     // D3DPRIMCAPS (lines at 11, triangles at 25): dwSize, MiscCaps (MASKZ, CULL*), RasterCaps
-    // (DITHER, ZTEST, SUBPIXEL, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, ZBIAS, FOGRANGE, WFOG,
-    // ZFOG), ZCmpCaps, Src/DestBlendCaps, AlphaCmpCaps, ShadeCaps (RGB flat/gouraud, specular,
+    // (DITHER, ZTEST, SUBPIXEL, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, ZBIAS, FOGRANGE, ZFOG, and
+    // WFOG where d3d9's raster_caps has it: not on WebGPU, whose table fog goes by window z),
+    // ZCmpCaps, Src/DestBlendCaps, AlphaCmpCaps, ShadeCaps (RGB flat/gouraud, specular,
     // alpha flat/gouraud blend, fog), TextureCaps (PERSPECTIVE, POW2, ALPHA, TRANSPARENCY,
     // TEXREPEATNOTSCALEDBYSIZE), TextureFilterCaps (the DirectX 5 and 6 filters), TextureBlendCaps
     // (all), TextureAddressCaps (all), stipple 0x0.
     let prim = [
         56,
         0x72,
-        0x31_63b1,
+        prim_raster_caps(d3d9::backend::webgpu()),
         0xff,
         0x1fff,
         0x1fff,
@@ -100,6 +101,12 @@ const TEXTURE_FORMATS: [u32; 5] = [
 ];
 
 /// Enumerate DDPIXELFORMATs to LPD3DENUMPIXELFORMATSCALLBACK (pf, context).
+/// D3DPRIMCAPS RasterCaps for `webgpu` (device_desc): WFOG only where d3d9's raster_caps has
+/// it, on GL.
+pub(crate) fn prim_raster_caps(webgpu: bool) -> u32 {
+    0x21_63b1 | (d3d9::raster_caps(webgpu) & d3d9::RASTERCAPS_WFOG)
+}
+
 fn enum_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) {
     let pf = heap_alloc(ctx, 32);
     for &f in formats {

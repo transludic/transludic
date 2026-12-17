@@ -3228,10 +3228,14 @@ pub(crate) const RASTERCAPS_WFOG: u32 = 0x0010_0000;
 // provenance: wine-informed dlls/wined3d/directx.c wined3d_get_device_caps
 /// D3DCAPS9 RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, FOGRANGE, ANISOTROPY,
 /// ZFOG, COLORPERSPECTIVE, SCISSORTEST, (SLOPESCALE)DEPTHBIAS, MULTISAMPLE_TOGGLE, and on GL
-/// WFOG, as Wine reports (directx.c: WINED3DPRASTERCAPS_WFOG | WINED3DPRASTERCAPS_ZFOG). GL's
-/// table fog goes by w under a perspective projection (glsl::fog_coord); WebGPU's still goes by
-/// the fragment's window z (wgsl.rs frag_epilogue, a "differs" faked! per draw), where a game
-/// told WFOG would set FOGSTART/FOGEND in eye units and get almost no fog.
+/// WFOG, as Wine 12.0-rc1 reports (directx.c:2459-2460: WINED3DPRASTERCAPS_WFOG |
+/// WINED3DPRASTERCAPS_ZFOG). GL's table fog goes by w (1 / rhw for XYZRHW) under a perspective
+/// projection (glsl::fog_coord), as d3d9 visual.c test_fog expects from Windows. Wine fogs a
+/// pre-3.0 vertex shader by w too (shader.c:2716 VS_FOG_W, glsl_shader.c:8146-8148) but
+/// fixed-function vertices by abs(ec_pos.z) and XYZRHW ones by ec_pos.z, the vertex's own z
+/// (glsl_shader.c:9432, 9436): the todo_wine_if at visual.c:28755. WebGPU's goes by the
+/// fragment's window z (wgsl.rs frag_epilogue; a "faked" report per draw, wgpu note_table_fog),
+/// where a game told WFOG would set FOGSTART/FOGEND in eye units and get almost no fog.
 pub(crate) fn raster_caps(webgpu: bool) -> u32 {
     0x0f63_2191 | if webgpu { 0 } else { RASTERCAPS_WFOG }
 }
@@ -9681,6 +9685,8 @@ mod ffp_legacy_lighting_tests;
 mod fog_source_tests;
 #[cfg(test)]
 mod stateblock_tests;
+#[cfg(test)]
+mod tests_fog_caps;
 
 #[cfg(test)]
 mod edge_tests_autogen;
