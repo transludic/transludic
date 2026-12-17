@@ -1,5 +1,6 @@
 //! Tests for kernel32 functions Crysis needs that no test ran: EncodePointer/DecodePointer,
-//! GetConsoleOutputCP, GetDateFormatW and GetFileSizeEx. Expected values are from
+//! GetDateFormatW and GetFileSizeEx (GetConsoleOutputCP is covered on main by
+//! tests_crysis_k32: 0 with ERROR_INVALID_HANDLE without a console, as Wine). Expected values are from
 //! Wine's kernel32 tests (locale.c test_GetDateFormatW, file.c test_eof) and Microsoft's docs.
 // provenance: wine-data dlls/kernel32/tests/locale.c, file.c (LGPL-2.1-or-later; test expectations)
 
@@ -16,15 +17,6 @@ fn encode_decode_pointer_round_trip() {
         let e = EncodePointer(&mut ctx, p);
         assert_eq!(DecodePointer(&mut ctx, e), p);
     }
-}
-
-/// Microsoft's docs: a process without a console has the OEM code page as its console output
-/// code page (437 on en-US Windows, Wine's default too).
-#[test]
-fn console_output_code_page_is_oem() {
-    let mut ctx = context();
-    assert_eq!(GetConsoleOutputCP(&mut ctx), GetOEMCP(&mut ctx));
-    assert_eq!(GetConsoleOutputCP(&mut ctx), 437);
 }
 
 fn put_w(ctx: &mut runtime::Context, at: u32, s: &str) -> u32 {
