@@ -525,7 +525,9 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
         if i.is_invalid() || i.rflags_read() & FLAGS & !written != 0 {
             return false;
         }
-        written |= i.rflags_modified();
+        if !count_may_be_zero(&i) {
+            written |= i.rflags_modified();
+        }
         if written & FLAGS == FLAGS {
             return true;
         }
@@ -536,6 +538,53 @@ fn exit_ok(ctx: &Context, mut pc: u32) -> bool {
         }
     }
     false
+}
+
+/// A shift or rotate whose count may be 0: by CL, or by an immediate that masks to 0. A zero
+/// count leaves every flag as it was (Intel SDM vol. 2B SAL/SAR/SHL/SHR, RCL/RCR/ROL/ROR,
+/// SHLD/SHRD: "If the count is 0, the flags are not affected"), so it writes none for exit_ok
+/// (issue 1744). (rcl/rcr by a nonzero count under 9 or 17 bits rotate through CF; their
+/// iced rflags_modified stands.)
+fn count_may_be_zero(i: &Instruction) -> bool {
+    use iced_x86::{Mnemonic, OpKind, Register};
+    // A rep cmps/scas with ECX = 0 compares nothing and leaves the flags (Intel SDM vol. 2B
+    // REP/REPE/REPNE; issue 1790).
+    if (i.has_repe_prefix() || i.has_repne_prefix())
+        && matches!(
+            i.mnemonic(),
+            Mnemonic::Cmpsb
+                | Mnemonic::Cmpsw
+                | Mnemonic::Cmpsd
+                | Mnemonic::Scasb
+                | Mnemonic::Scasw
+                | Mnemonic::Scasd
+        )
+    {
+        return true;
+    }
+    if !matches!(
+        i.mnemonic(),
+        Mnemonic::Shl
+            | Mnemonic::Sal
+            | Mnemonic::Shr
+            | Mnemonic::Sar
+            | Mnemonic::Rol
+            | Mnemonic::Ror
+            | Mnemonic::Rcl
+            | Mnemonic::Rcr
+            | Mnemonic::Shld
+            | Mnemonic::Shrd
+    ) {
+        return false;
+    }
+    let Some(last) = i.op_count().checked_sub(1) else {
+        return false;
+    };
+    match i.op_kind(last) {
+        OpKind::Register => i.op_register(last) == Register::CL,
+        OpKind::Immediate8 => i.immediate8() & 0x1f == 0,
+        _ => false,
+    }
 }
 
 fn decode(ctx: &mut Context, pc: u32) -> (Instruction, u8) {
@@ -748,7 +797,11 @@ mod tests;
 #[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
+mod tests_divide_sizes;
+#[cfg(test)]
 mod tests_dos_vif;
+#[cfg(test)]
+mod tests_exit_flags;
 #[cfg(test)]
 mod tests_locked;
 #[cfg(test)]

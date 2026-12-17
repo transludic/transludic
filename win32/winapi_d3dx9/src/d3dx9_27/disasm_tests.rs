@@ -224,3 +224,61 @@ fn disassemble_self_referential_ctab() {
         },
     );
 }
+
+/// A vs_2_0 shader of one 0x7fff-word CTAB comment with no NUL byte in it: every header word
+/// is NUL-free (creator out of range, count 0xffffffff, so capped at 4096), and `info` points
+/// past the table, so each constant's name offset reads as 0 and its name is the whole ~131 KB
+/// body (~393 KB after from_utf8_lossy turns each 0x81/0xff byte into U+FFFD).
+fn nul_free_ctab() -> Vec<u32> {
+    let len = 0x7fffu32;
+    let mut shader = vec![0xfffe0200, 0xfffe | len << 16];
+    shader.push(u32::from_le_bytes(*b"CTAB"));
+    // size, creator, version, constants, info: no zero byte anywhere.
+    shader.extend([
+        0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+        0x8181_8181,
+    ]);
+    shader.resize((len as usize) + 2, 0xffff_ffff);
+    shader.push(0x0000ffff);
+    shader
+}
+
+/// The process's peak resident set (VmHWM), in KB.
+fn peak_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Issue 2121: a NUL-free constant table of 4096 constants whose names are each the whole body
+/// (~1.6 GB of names, an OOM on wasm) is refused with D3DXERR_INVALIDDATA and faked! once the
+/// names pass the header budget, quickly and without the gigabytes (not probed against Microsoft).
+#[test]
+fn disassemble_nul_free_ctab_names() {
+    in_own_process(
+        concat!(module_path!(), "::disassemble_nul_free_ctab_names"),
+        || {
+            let mut ctx = big_context();
+            let c = &mut ctx;
+            let shader = nul_free_ctab();
+            let what = "constant table header over";
+            let before = faked_hits(what);
+            let rss = peak_rss_kb();
+            let start = std::time::Instant::now();
+            assert_eq!(disasm(c, &shader, 0, 0).0, D3DXERR_INVALIDDATA);
+            let took = start.elapsed();
+            assert!(faked_hits(what) > before, "over-budget names are faked!");
+            assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+            if let (Some(a), Some(b)) = (rss, peak_rss_kb()) {
+                assert!(
+                    b.saturating_sub(a) < 64 * 1024,
+                    "peak RSS grew {} KB",
+                    b.saturating_sub(a)
+                );
+            }
+        },
+    );
+}
