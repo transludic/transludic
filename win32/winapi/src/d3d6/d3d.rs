@@ -55,7 +55,7 @@ fn device_desc(ctx: &mut Context, at: u32) {
     let prim = [
         56,
         0x72,
-        0x21_63b1 | (d3d9::raster_caps(d3d9::backend::webgpu()) & d3d9::RASTERCAPS_WFOG),
+        prim_raster_caps(d3d9::backend::webgpu()),
         0xff,
         0x1fff,
         0x1fff,
@@ -101,6 +101,12 @@ const TEXTURE_FORMATS: [u32; 5] = [
 ];
 
 /// Enumerate DDPIXELFORMATs to LPD3DENUMPIXELFORMATSCALLBACK (pf, context).
+/// D3DPRIMCAPS RasterCaps for `webgpu` (device_desc): WFOG only where d3d9's raster_caps has
+/// it, on GL.
+pub(crate) fn prim_raster_caps(webgpu: bool) -> u32 {
+    0x21_63b1 | (d3d9::raster_caps(webgpu) & d3d9::RASTERCAPS_WFOG)
+}
+
 fn enum_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) {
     let pf = heap_alloc(ctx, 32);
     for &f in formats {
