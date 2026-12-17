@@ -107,6 +107,7 @@ fn compile_shader(
     function: u32,
     profile: u32,
     flags: u32,
+    include: u32,
     shader: u32,
     errors: u32,
     constant_table: u32,
@@ -121,6 +122,7 @@ fn compile_shader(
     let defs = read_defines(ctx, defines);
     let (fun, prof) = (arg_str(ctx, function), arg_str(ctx, profile));
     let key = store::shader_key(source, &defs, flags, &fun, &prof);
+    store::capture_shader(ctx, &key, source, &defs, flags, &fun, &prof, include);
     let Some(blob) = store::lookup_ext(&key, "cso") else {
         store::report_miss(api, &key, "cso");
         return compile_failed(ctx, api, &key, "cso", errors);
@@ -162,7 +164,7 @@ pub fn D3DXCompileShader(
     data: u32,
     length: u32,
     defines: u32,
-    _include: u32,
+    include: u32,
     function: u32,
     profile: u32,
     flags: u32,
@@ -180,6 +182,7 @@ pub fn D3DXCompileShader(
         function,
         profile,
         flags,
+        include,
         shader,
         error_msgs,
         constant_table,
@@ -219,6 +222,7 @@ pub fn D3DXCompileShaderFromFileA(
         entrypoint,
         profile,
         flags,
+        include,
         shader,
         error_messages,
         constant_table,

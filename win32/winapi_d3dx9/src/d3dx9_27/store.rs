@@ -210,12 +210,43 @@ pub fn capture(
     flags: u32,
     include: u32,
 ) {
+    capture_meta(ctx, key, source, defines, flags, include, "");
+}
+
+/// THESEUS_FX_CAPTURE for a shader compile (`.cso`): also its function and profile, so
+/// tools/shadercap/replay.py can recompile it with the game's own d3dx9 under Wine.
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+pub fn capture_shader(
+    ctx: &mut Context,
+    key: &str,
+    source: &[u8],
+    defines: &[(String, String)],
+    flags: u32,
+    function: &str,
+    profile: &str,
+    include: u32,
+) {
+    let extra = format!("function {function}\nprofile {profile}\n");
+    capture_meta(ctx, key, source, defines, flags, include, &extra);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn capture_meta(
+    ctx: &mut Context,
+    key: &str,
+    source: &[u8],
+    defines: &[(String, String)],
+    flags: u32,
+    include: u32,
+    extra: &str,
+) {
     let Ok(dir) = envvar::var("THESEUS_FX_CAPTURE") else {
         return;
     };
     let _ = std::fs::create_dir_all(format!("{dir}/inc"));
     let _ = std::fs::write(format!("{dir}/{key}.fx"), source);
-    let mut meta = format!("flags {flags:#x}\n");
+    let mut meta = format!("flags {flags:#x}\n{extra}");
     for (n, v) in defines {
         meta.push_str(&format!("define {n}={v}\n"));
     }
@@ -239,11 +270,25 @@ pub fn capture(
         }
     }
     let _ = std::fs::write(format!("{dir}/{key}.txt"), meta);
-    log::info!("d3dx: captured effect {key}");
+    log::info!("d3dx: captured compile {key}");
 }
 
 #[cfg(target_family = "wasm")]
 pub fn capture(_: &mut Context, _: &str, _: &[u8], _: &[(String, String)], _: u32, _: u32) {}
+
+#[cfg(target_family = "wasm")]
+#[allow(clippy::too_many_arguments)]
+pub fn capture_shader(
+    _: &mut Context,
+    _: &str,
+    _: &[u8],
+    _: &[(String, String)],
+    _: u32,
+    _: &str,
+    _: &str,
+    _: u32,
+) {
+}
 
 #[cfg(test)]
 mod tests {
