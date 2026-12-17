@@ -23,6 +23,8 @@ mod tests;
 #[cfg(test)]
 mod tests_addr16;
 #[cfg(test)]
+mod tests_atomics;
+#[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
 mod tests_dsbase;
@@ -188,18 +190,28 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
     format!("{:?}", instr.mnemonic()).to_ascii_lowercase()
 }
 
-/// Translating a flat DOS module (Module::is_flat_dos): segment registers are selectors whose
-/// bases matter (DOS/4GW's PSP and environment selectors), kept only in ctx (never in function
-/// locals), and accessed through Context methods so function mode syncs around them.
 /// TC_ATOMICS=1: lock-prefixed instructions and xchg with memory become atomic operations on
 /// guest memory (runtime Memory::atomic_*), for guest threads running in parallel (winapi
 /// gil.rs, THESEUS_THREADS=parallel). Off: they translate as the plain instruction, which only
 /// threads that take turns can rely on.
 fn atomics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ATOMICS_TEST.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("TC_ATOMICS").as_deref() == Ok("1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: TC_ATOMICS for this thread's code generation (Some), whatever the environment.
+    pub(super) static ATOMICS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Translating a flat DOS module (Module::is_flat_dos): segment registers are selectors whose
+/// bases matter (DOS/4GW's PSP and environment selectors), kept only in ctx (never in function
+/// locals), and accessed through Context methods so function mode syncs around them.
 thread_local! {
     /// gen_locked is generating the body of an atomic loop: the memory operand reads as
     /// `__old` and writes `__new`.

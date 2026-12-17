@@ -318,7 +318,10 @@ fn binop(ctx: &mut Context, i: &Instruction, m: Mnemonic) -> u32 {
 }
 
 pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
-    if (i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg) && locked_step(ctx, i) {
+    if (i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg)
+        && crate::interrupt::atomic_locked()
+        && locked_step(ctx, i)
+    {
         return Flow::Next;
     }
     if let Some(flow) = control_flow(ctx, i) {
@@ -708,8 +711,10 @@ fn bit_offset(ctx: &Context, i: &Instruction) -> i32 {
 /// other's updates: the operand loaded atomically, the instruction run on that value
 /// (`LOCKED`), the result stored with a CAS, again from the new value if another thread got
 /// there first. cmpxchg8b is a 64-bit CAS, and a bit string's register offset (bts/btr/btc)
-/// addresses another word than the operand's. False: not one of these (run as usual).
-fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
+/// addresses another word than the operand's. False: not one of these (run as usual), or an
+/// operand in the VGA window while its planes are on (vga_planar: the ordinary path reaches the
+/// planes). The null-page check is Memory::atomic_*'s. Only in parallel mode (step).
+pub(crate) fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
     use Mnemonic::*;
     let Some(m) = (0..i.op_count()).find(|&n| i.op_kind(n) == OpKind::Memory) else {
         return false;
@@ -717,6 +722,9 @@ fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
     match i.mnemonic() {
         Cmpxchg8b => {
             let a = ea(ctx, i);
+            if crate::vga_planar::overlaps(a, 8) {
+                return false;
+            }
             let r = &ctx.cpu.regs;
             let (e, n) = (r.get_edx_eax(), (r.ecx as u64) << 32 | r.ebx as u64);
             let v = ctx.memory.atomic_cmpxchg::<u64>(a, e, n);
@@ -730,6 +738,9 @@ fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
             let off = bit_offset(ctx, i);
             let at = ea(ctx, i).wrapping_add(((off >> 5) * 4) as u32);
             let bit = (off & 31) as u32;
+            if crate::vga_planar::overlaps(at, 4) {
+                return false;
+            }
             let mut old = ctx.memory.atomic_load::<u32>(at);
             loop {
                 let new = match i.mnemonic() {
@@ -755,7 +766,7 @@ fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
                     _ => ctx.memory.atomic_load::<u32>(a),
                 }
             };
-            if !matches!(size, 1 | 2 | 4) {
+            if !matches!(size, 1 | 2 | 4) || crate::vga_planar::overlaps(a, size as u64) {
                 return false;
             }
             // A failed CAS reruns the instruction, which must see the registers it started with:

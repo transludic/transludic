@@ -208,8 +208,9 @@ impl<'a> CodeGen<'a> {
             | Prefetcht2 | Prefetchw | Endbr64 => {}
 
             // cmpxchg8b m64: EDX:EAX against m64; equal: ZF, m64 = ECX:EBX; else EDX:EAX = m64.
-            // (With a lock prefix and TC_ATOMICS, gen_locked's 64-bit CAS instead.)
-            Cmpxchg8b if !long_mode() => {
+            // (With a lock prefix, gen_locked's 64-bit CAS instead.) Only with TC_ATOMICS:
+            // without it the interpreter runs cmpxchg8b, as before parallel threads.
+            Cmpxchg8b if !long_mode() && super::atomics() => {
                 use iced_x86::Register::*;
                 let addr = self.gen_addr(instr);
                 self.line(format!(

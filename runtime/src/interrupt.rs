@@ -149,6 +149,21 @@ impl Drop for GuestRun {
     }
 }
 
+/// Guest threads run in parallel (winapi gil.rs install, THESEUS_THREADS=parallel): the
+/// interpreter runs lock-prefixed instructions and xchg with memory as atomic operations
+/// (interp_isa locked_step). Off, the default (threads take turns), they take the ordinary memory
+/// path, as before parallel threads.
+static ATOMIC_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_atomic_locked(on: bool) {
+    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn atomic_locked() -> bool {
+    ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Requests for threads running guest code to stop at their next safepoint (a loop head of
 /// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
 /// threads here. 0, the common case, costs each loop head one load.

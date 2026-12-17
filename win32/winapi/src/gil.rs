@@ -107,7 +107,8 @@ pub fn mode() -> Mode {
             Some("parallel") => Mode::Parallel,
             _ => Mode::Turn,
         };
-        if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some() {
+        // An empty THESEUS_BOT is no bot, as bot.rs reads it.
+        if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
             log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
             return Mode::Turn;
         }
@@ -170,9 +171,10 @@ impl Drop for Enter {
     #[inline(always)]
     fn drop(&mut self) {
         if let Some((name, _)) = self.0 {
-            let d = DEPTH.get().saturating_sub(1);
-            DEPTH.set(d);
-            if d == 0 {
+            // Let go only on the outermost return (1 -> 0), never at a DEPTH already 0.
+            let d = DEPTH.get();
+            DEPTH.set(d.saturating_sub(1));
+            if d == 1 {
                 release();
                 lock_stats::held(name, lock_stats::HELD_NS.get());
                 stats_tick();
@@ -576,6 +578,8 @@ pub fn install() {
         DEPTH.set(1);
     }
     if parallel() {
+        // The interpreter's locked instructions become atomic only now (interp_isa locked_step).
+        runtime::interrupt::set_atomic_locked(true);
         runtime::interrupt::set_guest_hooks(guest_enter, guest_leave);
         runtime::interrupt::set_safepoint_hook(safepoint);
     }
@@ -759,10 +763,14 @@ fn acquire() {
             OWN.set(true);
             return;
         }
-        let seen = *SIGNALS.lock().unwrap();
+        let seen = *SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
         release();
-        let signals = SIGNALS.lock().unwrap();
-        drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap());
+        let signals = SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            SIGNALED
+                .wait_while(signals, |s| *s == seen)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }
 

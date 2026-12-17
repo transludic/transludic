@@ -237,6 +237,14 @@ impl Memory<'_> {
 pub trait MemRead: zerocopy::FromBytes {}
 impl<T: zerocopy::FromBytes> MemRead for T {}
 
+/// Null-page accesses seen so far (null_ptr; with the null_page_check feature).
+static NULL_PAGE_ACCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many null-page accesses null_ptr has reported.
+pub fn null_page_accesses() -> u64 {
+    NULL_PAGE_ACCESSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A trait for types that can be written to memory with .write().
 pub trait MemWrite: zerocopy::IntoBytes + zerocopy::Immutable {}
 impl<T: zerocopy::IntoBytes + zerocopy::Immutable> MemWrite for T {}
@@ -257,9 +265,7 @@ impl<'a> Memory<'a> {
     #[cold]
     #[inline(never)]
     pub fn null_ptr(&self, addr: u32) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let n = NULL_PAGE_ACCESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 3 {
             let bt = std::backtrace::Backtrace::force_capture().to_string();
             let frames: Vec<&str> = bt
@@ -274,7 +280,7 @@ impl<'a> Memory<'a> {
     }
 
     #[inline(always)]
-    fn check_access(&self, addr: u32) {
+    pub(crate) fn check_access(&self, addr: u32) {
         if cfg!(feature = "null_page_check") && addr < 0x1000 && self.null_page {
             self.null_ptr(addr);
         }
@@ -556,6 +562,9 @@ impl Memory<'_> {
     /// The host pointer to an aligned guest word, or None for a misaligned one.
     #[inline(always)]
     fn atomic_ptr<T: AtomicWord>(&self, addr: u32) -> (u32, Option<*mut u8>) {
+        // The null-page check, as Memory::read/write do (the VGA window is the caller's:
+        // interp_isa locked_step leaves it to the ordinary path).
+        self.check_access(addr);
         let addr = fold(addr);
         let p = unsafe { self.base().add(addr as usize) };
         // The host pointer's alignment: wasm's atomic instructions trap on a misaligned one.
