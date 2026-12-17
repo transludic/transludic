@@ -30,6 +30,9 @@ struct Entry {
     /// another procedure after ddraw's stays, inactive, when the device lets the window go: the
     /// hook (if the program still calls it) then only passes messages on.
     active: bool,
+    /// The host page's focus loss was heard and kept the device (window_proc): the next
+    /// activation is its return, and leaves the device alone too.
+    host_kept: bool,
 }
 
 /// The process's subclassed windows (Wine: wndproc_table, under wined3d_wndproc_cs).
@@ -105,6 +108,7 @@ fn subclass(window: u32, dll: &'static str) {
         hook,
         dll,
         active: true,
+        host_kept: false,
     });
 }
 
@@ -125,6 +129,29 @@ pub fn release(window: u32) {
     }
 }
 
+/// Whether this WM_ACTIVATEAPP is the host page's focus loss or its return, which leave the
+/// exclusive device alone (deusex-web issue 1858). The loss is user32's host_focus: another
+/// application's thread (OTHER_APP_THREAD) in lParam, which no deactivation inside the program
+/// names. Windows hands that application the screen: ddraw restores the desktop's mode,
+/// minimizes the window and loses the device, and Restore is DDERR_WRONGMODE until the return.
+/// In a browser the page's game stays on the screen and nothing else draws there (a blur: the
+/// player clicked another window; a hidden page: the program is paused anyway), and games that
+/// Lock every frame and treat a failed Restore as fatal (the Curse of Monkey Island demo) quit.
+/// The program still hears the activation messages (games that pause or mute on them do). The
+/// return is the next activation after a kept loss.
+fn host_focus_change(hwnd: u32, wparam: u32, lparam: u32) -> bool {
+    let mut t = table();
+    let Some(e) = t.iter_mut().find(|e| e.window == hwnd) else {
+        return false;
+    };
+    if wparam == 0 {
+        e.host_kept = lparam == crate::user32::OTHER_APP_THREAD;
+        e.host_kept
+    } else {
+        std::mem::take(&mut e.host_kept)
+    }
+}
+
 /// DDrawWindowProc's body (Wine: wined3d_wndproc and device_process_message): a window not in the
 /// table gets DefWindowProc; an active entry's WM_DESTROY lets the window go; every message then
 /// goes to the program's procedure. No RefMut of user32 or ddraw state is held across the call.
@@ -140,6 +167,13 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
             // wined3d_swapchain_activate (and dlls/ddraw/ddraw.c device_parent_activate): on activation the
             // window is refitted and ddraw's mode reapplied; on deactivation the registry's mode
             // comes back, the device is lost and the window minimized (issue 1239).
+            WM_ACTIVATEAPP if host_focus_change(hwnd, wparam, lparam) => {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "ddraw",
+                    "the host page's focus loss and return keep an exclusive window's device: no display mode restore, minimize or lost surfaces (Windows: the application taking the foreground takes the screen; the page's game stays on it, deusex-web issue 1858)"
+                );
+            }
             WM_ACTIVATEAPP => match e.dll {
                 "d3d6" => crate::d3d6::activate_app(ctx, hwnd, wparam != 0),
                 _ => super::methods::activate_app(ctx, hwnd, wparam != 0),
@@ -151,5 +185,6 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
             _ => {}
         }
     }
-    crate::user32::call_wndproc(ctx, e.proc_, hwnd, msg, wparam, lparam)
+    // (Recorded for the exit report once, by the call that reached this procedure.)
+    crate::user32::call_subclassed_wndproc(ctx, e.proc_, hwnd, msg, wparam, lparam)
 }

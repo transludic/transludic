@@ -169,3 +169,20 @@ fn a_fast_timer_loses_no_tick_in_a_frame_wait() {
         assert_consecutive(&c, n, 2);
     });
 }
+
+/// A frame a test finished and never took (a VBE 4F07 flip, a watched copy) is not the next
+/// test's: each starts with no frame pending and no copy watched. A stale one was found at the
+/// pace tests' first call and owed a wait their own frame then waited inside the function
+/// (issue 1990).
+#[test]
+fn a_frame_left_by_one_test_is_not_found_in_the_next() {
+    run(|| {
+        runtime::dos::watch_frame_copies(0xa0000, 16000);
+        runtime::dos::note_frame();
+    });
+    run(|| {
+        assert_eq!(runtime::dos::take_frames(), 0, "a frame left from before");
+        runtime::dos::copied(0xa0000, 64000);
+        assert_eq!(runtime::dos::take_frames(), 0, "a copy watched from before");
+    });
+}

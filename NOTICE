@@ -47,7 +47,7 @@ in their comments.
   win32/winapi/src/msvcrt/: cxx_eh.rs, locale_wine.rs, msvcr71.rs, rtti.rs, startup.rs, stdio.rs,
     strftime.rs, string.rs, time.rs
   win32/winapi/src/opengl32/: pixelformat.rs (when present)
-  win32/winapi/src/user32/: dce.rs, dialog_wine.rs, text.rs, wnd.rs
+  win32/winapi/src/user32/: dce.rs, dialog.rs, dialog_wine.rs, text.rs, wnd.rs
   win32/winapi/src/winmm/: errtext_wine.rs (when present), mmio_wine.rs (when present)
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:

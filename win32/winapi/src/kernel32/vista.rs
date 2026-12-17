@@ -666,6 +666,8 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
 }
 
 /// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
+// Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
+// I/O on a synchronous handle is serialized: lock_io)
 #[win32_derive::dllexport]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
@@ -685,7 +687,7 @@ pub fn SetFilePointerEx(
             return false;
         }
     };
-    let mut k = lock();
+    let mut k = super::file::lock_io(hFile.to_raw());
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);

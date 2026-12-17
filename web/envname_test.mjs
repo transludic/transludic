@@ -50,3 +50,10 @@ assert.doesNotMatch(host + webgl, /\.has\("env\.THESEUS_/, "?env. flags read thr
 assert.match(host, /hasEnvParam\(new URLSearchParams\((window\.)?location\.search\), "THESEUS_GL_STATS"\)/, "host.ts: GL_STATS in either spelling");
 assert.match(webgl, /hasEnvParam\(new URLSearchParams\((window\.)?location\.search\), "THESEUS_GL_STATS"\)/, "webgl.ts: GL_STATS in either spelling");
 console.log("envname_test: ok");
+
+// Browser automation (navigator.webdriver) marks the run unattended; a player's browser doesn't.
+const { runEnv } = await import("./envname.ts");
+assert.deepEqual(runEnv({ webdriver: true }), [["THESEUS_UNATTENDED", "1"]]);
+assert.deepEqual(runEnv({ webdriver: false }), []);
+assert.deepEqual(runEnv({}), []);
+assert.deepEqual(runEnv(undefined), []);

@@ -6,6 +6,9 @@ use std::cell::RefCell;
 
 use runtime::Memory;
 
+mod lfh;
+mod walk;
+
 /// A heap: blocks carved from segments of guest memory. It starts with one segment and, when
 /// a block doesn't fit, maps another (at least `grow` bytes) wherever the guest memory has
 /// room, so its reservation follows what the program uses rather than a guess made up front
@@ -24,7 +27,33 @@ pub struct Heap {
     /// The live blocks allocated with HEAP_ADD_USER_INFO (`alloc_padded`): each is PADDING bytes
     /// longer than its size, which `size` leaves out.
     padded: RefCell<std::collections::BTreeSet<u32>>,
+    /// HeapCreate's growable heaps (`Heap::created`): the size of the next segment, which
+    /// doubles with each one up to WINE_MAX_GROW (Wine's subheap schedule); None for the others,
+    /// whose segments are at least `grow`.
+    next_grow: Option<std::cell::Cell<u32>>,
+    /// HeapCreate's heaps: each grown segment is a reservation of its own that VirtualQuery
+    /// reports with this protection (kernel32::vprot), as Wine's subheaps are.
+    segment_prot: Option<u32>,
+    /// HeapCreate with a maximum size: the heap isn't HEAP_GROWABLE (Windows refuses what
+    /// doesn't fit, and large blocks).
+    fixed: bool,
+    /// HeapCreate's HEAP_NO_SERIALIZE: HeapSetInformation can't turn the LFH on.
+    no_serialize: bool,
+    /// Windows 2000/XP (NT 5.x): the LFH serves nothing until HeapSetInformation sets
+    /// HeapCompatibilityInformation 2 (Vista and later: on by allocation pattern).
+    lfh_opt_in: bool,
+    /// HeapCompatibilityInformation (HeapQueryInformation): 0, or 2 once the LFH is on.
+    compat: std::cell::Cell<u32>,
+    /// The low-fragmentation front end of a growable HeapCreate heap (heap/lfh.rs); None for
+    /// the others.
+    lfh: Option<RefCell<lfh::Lfh>>,
 }
+
+/// A HeapCreate heap's first subheap size when it grows, and the most it grows by at once.
+// Wine: dlls/ntdll/heap.c HEAP_INITIAL_GROW_SIZE, HEAP_MAX_GROW_SIZE, find_free_block
+// (grow_size doubles after each subheap; on failure it halves while above 4 MB)
+const WINE_INITIAL_GROW: u32 = 0x10_0000;
+const WINE_MAX_GROW: u32 = 0xfd_0000;
 
 /// HEAP_ADD_USER_INFO's padding past a block's size: 2 * sizeof(void *), zero, where Windows keeps
 /// the block's user info (Wine kernel32 tests heap.c 3113-3129).
@@ -117,6 +146,13 @@ impl Heap {
             freelist: RefCell::new(FreeList::new(addr, size)),
             big: Default::default(),
             padded: Default::default(),
+            next_grow: None,
+            segment_prot: None,
+            fixed: false,
+            no_serialize: false,
+            lfh_opt_in: false,
+            compat: Default::default(),
+            lfh: None,
         }
     }
 
@@ -136,6 +172,39 @@ impl Heap {
             desc: desc.into(),
             ..Heap::new(addr, size)
         }
+    }
+
+    /// HeapCreate's heap over the `size` bytes mapped at `addr`: its blocks start `header`
+    /// bytes in (where Windows keeps the heap's own structure), and a `growable` one grows by
+    /// Wine's schedule of segments, each a reservation VirtualQuery reports with `prot`. One
+    /// that isn't growable never grows (HeapCreate with a maximum size).
+    pub fn created(
+        desc: &str,
+        addr: u32,
+        size: u32,
+        header: u32,
+        growable: bool,
+        prot: u32,
+    ) -> Self {
+        let header = header.min(size);
+        Heap {
+            desc: desc.into(),
+            grow: if growable { WINE_INITIAL_GROW } else { 0 },
+            next_grow: growable.then(|| std::cell::Cell::new(WINE_INITIAL_GROW)),
+            segment_prot: Some(prot),
+            fixed: !growable,
+            freelist: RefCell::new(FreeList::new(
+                addr.wrapping_add(header),
+                size.saturating_sub(header),
+            )),
+            ..Heap::new(addr, size)
+        }
+    }
+
+    /// Whether the heap is HEAP_GROWABLE as Windows has it: all but HeapCreate's heaps with a
+    /// maximum size (`created`).
+    pub fn growable(&self) -> bool {
+        !self.fixed
     }
 
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32 {
@@ -162,8 +231,19 @@ impl Heap {
         Some(addr)
     }
 
-    /// `alloc`, or None when the heap is full and can't grow (malloc's NULL).
+    /// `alloc`, or None when the heap is full and can't grow (malloc's NULL): from an LFH group
+    /// when the LFH serves the size (heap/lfh.rs), otherwise from the free list.
     pub fn try_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
+        if let Some(addr) = self.lfh_alloc(mem, size) {
+            return Some(addr);
+        }
+        let addr = self.backend_alloc(mem, size)?;
+        self.lfh_count(size, true);
+        Some(addr)
+    }
+
+    /// A block from the free list (growing the heap if need be), or a big block.
+    fn backend_alloc(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         if self.grow != 0 && size >= BIG {
             return self.alloc_big(mem, size);
         }
@@ -176,33 +256,52 @@ impl Heap {
         // A segment holding the block with its header and alignment, whatever the free list's
         // leftovers: blocks don't span segments unless they happen to be adjacent.
         let need = size.checked_add(4 + 2 * ALIGN)?;
-        let seg = runtime::round_to_page(need.max(self.grow));
+        let grow = self.next_grow.as_ref().map_or(self.grow, |g| g.get());
+        let mut seg = runtime::round_to_page(need.max(grow));
         let addr = if let Some(addr) = pool_take(seg, mem) {
             addr
         } else {
             let mut mappings = crate::kernel32::mappings();
-            if !mappings.has_room(seg) {
-                log::warn!(
-                    "heap {:#x} ({}): no guest memory left for a {} KB segment",
-                    self.addr,
-                    self.desc,
-                    seg >> 10
-                );
-                return None;
+            // Wine's schedule halves the next size while it is over 4 MB and past the block's.
+            while !mappings.has_room(seg) {
+                match &self.next_grow {
+                    Some(g) if g.get() > need && g.get() > 4 << 20 => {
+                        g.set(g.get() >> 1);
+                        seg = runtime::round_to_page(need.max(g.get()));
+                    }
+                    _ => {
+                        log::warn!(
+                            "heap {:#x} ({}): no guest memory left for a {} KB segment",
+                            self.addr,
+                            self.desc,
+                            seg >> 10
+                        );
+                        return None;
+                    }
+                }
             }
             mappings.alloc_heap(self.desc.clone(), seg)
         };
+        if let Some(g) = &self.next_grow {
+            g.set(g.get().saturating_mul(2).min(WINE_MAX_GROW));
+        }
         log::info!(
             "heap {:#x} ({}): grew by {} KB at {addr:#x}",
             self.addr,
             self.desc,
             seg >> 10
         );
-        crate::faked::faked!(
-            "kernel32",
-            "heap growth: a new segment isn't a VirtualAlloc allocation to VirtualQuery (untracked: committed read/write/execute)"
-        );
-        self.segments.borrow_mut().push(addr..addr + seg);
+        if let Some(prot) = self.segment_prot {
+            crate::kernel32::vprot::reserved_heap(addr, seg, prot);
+        } else {
+            crate::faked::faked!(
+                "kernel32",
+                "heap growth: a new segment isn't a VirtualAlloc allocation to VirtualQuery (untracked: committed read/write/execute)"
+            );
+        }
+        self.segments
+            .borrow_mut()
+            .push(addr..addr.wrapping_add(seg));
         let mut freelist = self.freelist.borrow_mut();
         freelist.add_segment(mem, addr, seg);
         freelist.alloc(mem, size)
@@ -270,6 +369,9 @@ impl Heap {
         if self.big.borrow().contains_key(&addr) {
             return true;
         }
+        if let Some(live) = self.lfh_is_live(addr) {
+            return live;
+        }
         if !self.owns(addr) {
             return false;
         }
@@ -284,9 +386,19 @@ impl Heap {
             .is_some_and(|n| n.range().contains(&at))
     }
 
+    /// Whether the block at `addr` is a large block (Wine's: a region of its own): a big block,
+    /// or one the free list placed as a large block (LARGE_BLOCK).
+    pub fn is_large(&self, addr: u32) -> bool {
+        self.big.borrow().contains_key(&addr)
+            || self.freelist.borrow().large.contains(&addr.wrapping_sub(4))
+    }
+
     /// The size the block at `addr` was allocated with.
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
+        if let Some(size) = self.lfh_size(addr) {
+            return size;
+        }
         let header = mem.read::<u32>(addr - 4) & !BINNED;
         let size = (header & !SLACK) - 4 - (header & SLACK);
         size.saturating_sub(self.padding(addr))
@@ -341,6 +453,72 @@ impl Heap {
             .collect()
     }
 
+    /// The bytes of the live blocks, each its size as HeapSize reports it (HeapSummary's
+    /// cbAllocated), and the bytes of the heap's memory (its segments and big blocks' ranges).
+    /// Walks the blocks: each segment holds free list nodes, binned blocks and live blocks back
+    /// to back from its first header at 4 mod 8, each starting with its size header (adjacent
+    /// segments don't share blocks: each starts with its alignment gap).
+    pub fn summary(&self, mem: &mut Memory) -> (u64, u64) {
+        let merged = self.segments.borrow().clone();
+        let mut total: u64 = merged
+            .iter()
+            .map(|r| u64::from(r.end.saturating_sub(r.start)))
+            .fold(0, u64::saturating_add);
+        let free: std::collections::HashMap<u32, u32> = self
+            .freelist
+            .borrow()
+            .nodes
+            .iter()
+            .map(|n| (n.addr, n.size))
+            .collect();
+        let mut live = Vec::new();
+        for r in &merged {
+            // The first header: at 4 mod 8 (FreeList::new / add_segment), past HeapCreate's
+            // header in the first segment.
+            let mut at = if r.contains(&self.freelist.borrow().first) {
+                self.freelist.borrow().first
+            } else {
+                r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK)
+            };
+            while u64::from(at) + 8 <= u64::from(r.end) {
+                let step = if let Some(&size) = free.get(&at) {
+                    size
+                } else {
+                    let header = mem.read::<u32>(at);
+                    let size = header & !BINNED & !SLACK;
+                    if size < ALIGN {
+                        log::error!("heap {:#x}: no block header at {at:#x}", self.addr);
+                        break;
+                    }
+                    if header & BINNED == 0 {
+                        live.push(at.wrapping_add(4));
+                    }
+                    size
+                };
+                if step == 0 {
+                    log::error!("heap {:#x}: a 0-byte free block at {at:#x}", self.addr);
+                    break;
+                }
+                at = at.saturating_add(step);
+            }
+        }
+        live.extend(self.big.borrow().keys().copied());
+        total = total.saturating_add(
+            self.big
+                .borrow()
+                .values()
+                .map(|r| u64::from(r.end.saturating_sub(r.start)))
+                .fold(0, u64::saturating_add),
+        );
+        // An LFH group is one block of the free list's: its live blocks are what it holds.
+        let live = self.lfh_expand_live(live);
+        let allocated = live
+            .into_iter()
+            .map(|addr| u64::from(self.size(mem, addr)))
+            .fold(0, u64::saturating_add);
+        (allocated, total)
+    }
+
     /// What the heap was created as (for diagnostics).
     pub fn desc(&self) -> &str {
         &self.desc
@@ -353,6 +531,10 @@ impl Heap {
     pub fn shrink(&self, mem: &mut Memory, addr: u32, size: u32) {
         // A HEAP_ADD_USER_INFO block keeps its padding past the new size.
         let size = size.saturating_add(self.padding(addr));
+        // An LFH block keeps its slot (Wine: heap_resize_block, a block of the same bin).
+        if self.lfh_resize(addr, size).is_some() {
+            return;
+        }
         let at = addr - 4;
         let old_block = mem.read::<u32>(at) & !BINNED & !SLACK;
         let new_block = (size + 4 + SLACK) & !SLACK;
@@ -393,6 +575,10 @@ impl Heap {
         let Some(size) = size.checked_add(self.padding(addr)) else {
             return false;
         };
+        // An LFH block grows only within its slot (Wine: heap_resize_in_place, the same bin).
+        if let Some(grown) = self.lfh_resize(addr, size) {
+            return grown;
+        }
         let Some(new_block) = size.checked_add(4 + SLACK).map(|b| b & !SLACK) else {
             return false;
         };
@@ -411,6 +597,9 @@ impl Heap {
 
     pub fn free(&self, mem: &mut Memory, addr: u32) {
         self.padded.borrow_mut().remove(&addr);
+        if self.lfh_free(mem, addr) {
+            return;
+        }
         if let Some(range) = self.big.borrow_mut().remove(&addr) {
             pool_give(range);
             return;
@@ -420,7 +609,99 @@ impl Heap {
             log::error!("free of addr not on heap");
             return;
         }
+        let header = mem.read::<u32>(at);
+        if header & BINNED == 0 {
+            // (The size it was allocated with: Wine counts a bin's frees by its block size.)
+            let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
+            self.lfh_count(size, false);
+        }
+        self.backend_free(mem, addr);
+    }
+
+    /// Free a block of the free list's, and give back the grown segment it was the last block
+    /// of.
+    fn backend_free(&self, mem: &mut Memory, addr: u32) {
+        let at = addr.wrapping_sub(4);
+        let large = self.freelist.borrow().large.contains(&at);
         self.freelist.borrow_mut().free(mem, addr);
+        self.release_empty_segment(at, large);
+    }
+
+    /// The index of the free list node that is all of grown segment `r` (it is empty).
+    fn empty_segment_node(f: &FreeList, r: &std::ops::Range<u32>) -> Option<usize> {
+        let first = r.start.wrapping_add(4u32.wrapping_sub(r.start) & SLACK);
+        let size = r.end.saturating_sub(first) & !SLACK;
+        let i = f.nodes.partition_point(|n| n.addr < first);
+        f.nodes
+            .get(i)
+            .is_some_and(|n| n.addr == first && n.size == size)
+            .then_some(i)
+    }
+
+    /// A grown segment of a HeapCreate heap with nothing left in it but one free block is given
+    /// back (to POOL, and VirtualQuery no longer reports it), as Wine frees a subheap other than
+    /// the first once it is empty. The first segment stays (it holds the heap).
+    // Wine: dlls/ntdll/heap.c free_used_block ("free the subheap if it's empty and not the main
+    // one": NtFreeVirtualMemory MEM_RELEASE)
+    //
+    // Two departures keep a block freed and allocated again from releasing and regrowing a
+    // segment each time (zero-filling it, at double the size each time): a segment emptied by
+    // freeing a small block stays while it is the heap's only empty grown segment (a large
+    // block's is released at once: Windows' large blocks are regions of their own, heap.c 737),
+    // and a release takes back the doubling of the next segment's size.
+    fn release_empty_segment(&self, at: u32, large: bool) {
+        if self.segment_prot.is_none() {
+            return;
+        }
+        let mut segments = self.segments.borrow_mut();
+        let Some(k) = segments.iter().position(|r| r.contains(&at)) else {
+            return;
+        };
+        if k == 0 {
+            return;
+        }
+        let Some(r) = segments.get(k).cloned() else {
+            return;
+        };
+        let mut f = self.freelist.borrow_mut();
+        let Some(i) = Self::empty_segment_node(&f, &r) else {
+            return;
+        };
+        if !large
+            && !segments
+                .iter()
+                .enumerate()
+                .skip(1)
+                .any(|(j, o)| j != k && Self::empty_segment_node(&f, o).is_some())
+        {
+            log::debug!(
+                "heap {:#x} ({}): segment at {:#x} empty, kept (the only empty one)",
+                self.addr,
+                self.desc,
+                r.start
+            );
+            return;
+        }
+        let size = f.nodes.get(i).map_or(0, |n| n.size);
+        f.nodes.remove(i);
+        f.size = f.size.saturating_sub(size);
+        segments.remove(k);
+        drop(f);
+        drop(segments);
+        if let Some(g) = &self.next_grow {
+            // (Undo one doubling: never below the released segment's size, nor above now.)
+            let seg = r.end.saturating_sub(r.start).max(WINE_INITIAL_GROW);
+            g.set(g.get().min(seg.max(g.get() >> 1)));
+        }
+        crate::kernel32::vprot::released(r.start);
+        log::info!(
+            "heap {:#x} ({}): segment at {:#x} empty, released ({} KB)",
+            self.addr,
+            self.desc,
+            r.start,
+            r.end.saturating_sub(r.start) >> 10
+        );
+        pool_give(r);
     }
 }
 
@@ -441,6 +722,8 @@ struct FreeList {
     base: u32,
     size: u32,
     top: u32,
+    /// The first block's header (`summary`'s walk of the first segment starts there).
+    first: u32,
 }
 
 /// Largest block (with its header) kept in a bin.
@@ -474,6 +757,7 @@ impl FreeList {
             base: addr,
             size,
             top: addr,
+            first: start,
         }
     }
 
