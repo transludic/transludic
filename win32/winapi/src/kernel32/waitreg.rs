@@ -152,6 +152,42 @@ pub fn RegisterWaitForSingleObjectEx(
         }
         _ => hObject,
     };
+    register_wait(ctx, hObject, Callback, Context_, dwMilliseconds, dwFlags)
+}
+
+/// RegisterWaitForSingleObject: RegisterWaitForSingleObjectEx's wait, its handle stored at
+/// `phNewWaitObject`; TRUE, or FALSE when it can't start. Unlike the Ex function it takes the
+/// handle as it is: the STD_*_HANDLE values aren't the standard handles here. (Missing, console.c
+/// testWaitForConsoleInput failed it and then waited forever for the callback.)
+// Wine: dlls/kernel32/sync.c RegisterWaitForSingleObject (RtlRegisterWait directly, with no
+// normalize_std_handle)
+#[win32_derive::dllexport]
+pub fn RegisterWaitForSingleObject(
+    ctx: &mut Context,
+    phNewWaitObject: Ptr<u32>,
+    hObject: HANDLE,
+    Callback: u32,
+    Context_: u32,
+    dwMilliseconds: u32,
+    dwFlags: u32,
+) -> bool {
+    let wait = register_wait(ctx, hObject, Callback, Context_, dwMilliseconds, dwFlags);
+    if wait.is_null() {
+        return false;
+    }
+    ctx.memory.write::<u32>(phNewWaitObject.addr, wait.to_raw());
+    true
+}
+
+/// The wait both RegisterWaitForSingleObject functions start (hObject already resolved).
+fn register_wait(
+    ctx: &mut Context,
+    hObject: HANDLE,
+    Callback: u32,
+    Context_: u32,
+    dwMilliseconds: u32,
+    dwFlags: u32,
+) -> HANDLE {
     if dwFlags & !WT_EXECUTEONLYONCE != 0 {
         crate::faked::faked!(
             kind: "flag",

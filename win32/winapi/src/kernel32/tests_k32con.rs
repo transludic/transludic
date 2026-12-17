@@ -221,3 +221,87 @@ fn console_input_is_waitable() {
         },
     );
 }
+
+/// waitreg's TEST_HOOK for the console wait: each wait thread's CALLBACK_2 is
+/// testWaitForConsoleInput's signaled_function (SetEvent of its context; the TimerOrWaitFired
+/// it got is kept).
+static CONSOLE_WAIT_FIRED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn install_signaled_function() {
+    crate::test_util::ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, _addr, a| {
+            CONSOLE_WAIT_FIRED.lock().unwrap().push(a[1]);
+            SetEvent(ctx, crate::HANDLE::from_raw(a[0]));
+        }))
+    });
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/tests/console.c
+// testWaitForConsoleInput 1176-1203: RegisterWaitForSingleObject on the console input is TRUE,
+// WriteConsoleInputW fires the callback with timeout FALSE, UnregisterWait succeeds; after
+// FlushConsoleInputBuffer the completion wait times out and UnregisterWait is TRUE)
+/// RegisterWaitForSingleObject (the BOOL export, not the Ex one) waits on the console input.
+/// It was missing: console.c failed 1178 and then waited forever at 1190 (the timeout).
+#[test]
+fn register_wait_on_console_input() {
+    in_own_process(
+        concat!(module_path!(), "::register_wait_on_console_input"),
+        || {
+            let mut ctx = crate::test_util::context_with(0x800_0000);
+            init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x800_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+                assert!(m.reserve_at("heap".into(), 0x20_0000, 0x4_0000));
+            }
+            lock().process_heap = crate::heap::Heap::new(0x20_0000, 0x4_0000);
+            *waitreg::TEST_HOOK.lock().unwrap() = Some(install_signaled_function);
+            assert!(AllocConsole(&mut ctx));
+            let (input, _) = handles();
+            let hin = crate::HANDLE::from_raw(input);
+            let (null, no_name) = (crate::Ptr::new(0), crate::Ptr::new(0));
+            let complete = CreateEventW(&mut ctx, null, false, false, no_name);
+            let cb = crate::test_util::CALLBACK_2;
+            let wait = OUT + 0x100;
+            // Success case.
+            assert!(RegisterWaitForSingleObject(
+                &mut ctx,
+                crate::Ptr::new(wait),
+                hin,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                8
+            ));
+            let w = ctx.memory.read::<u32>(wait);
+            assert_ne!(w, 0);
+            let mut rec = [0u8; 20];
+            rec[0] = 1;
+            rec[4] = 1;
+            rec[8] = 1;
+            rec[10] = 0x0d;
+            rec[12] = 0x0d;
+            rec[14] = b'\r';
+            crate::guest::write_bytes(&mut ctx.memory, BUF, &rec);
+            assert!(WriteConsoleInputW(&mut ctx, input, BUF, 1, OUT));
+            assert_eq!(WaitForSingleObject(&mut ctx, complete, 5000), 0);
+            assert_eq!(*CONSOLE_WAIT_FIRED.lock().unwrap(), [0]);
+            assert!(UnregisterWait(&mut ctx, w) || GetLastError(&mut ctx) == 997);
+            // Timeout case.
+            assert!(FlushConsoleInputBuffer(&mut ctx, input));
+            assert!(RegisterWaitForSingleObject(
+                &mut ctx,
+                crate::Ptr::new(wait),
+                hin,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                8
+            ));
+            assert_eq!(WaitForSingleObject(&mut ctx, complete, 100), WAIT_TIMEOUT);
+            let w = ctx.memory.read::<u32>(wait);
+            assert!(UnregisterWait(&mut ctx, w));
+        },
+    );
+}

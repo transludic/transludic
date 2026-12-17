@@ -113,3 +113,42 @@ fn pseudo_handle_is_not_another_thread() {
         },
     );
 }
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/tests/sync.c:3061-3066 and
+// 3084-3087, test_QueueUserAPC)
+/// NtQueueApcThread: a thread that has ended is STATUS_UNSUCCESSFUL with a routine and with
+/// NULL, a handle that is no thread STATUS_INVALID_HANDLE; NULL on the calling thread's
+/// pseudo-handle succeeds and queues nothing, so SleepEx(…, TRUE) is WAIT_OBJECT_0 (0), not
+/// WAIT_IO_COMPLETION (queued, the wait jumped to 0: sync.c crashed).
+#[test]
+fn null_apc_routine_queues_nothing() {
+    in_own_process(
+        concat!(module_path!(), "::null_apc_routine_queues_nothing"),
+        || {
+            use crate::ntdll::NtQueueApcThread;
+            const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
+            const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+            let mut ctx = thread_context();
+            let ended = lock().objects.add(Object::thread(77, false));
+            thread_ended(ended, 77, 0xdeadbeef);
+            let routine = crate::test_util::CALLBACK_1;
+            assert_eq!(
+                NtQueueApcThread(&mut ctx, ended, routine, 1, 0, 0),
+                STATUS_UNSUCCESSFUL
+            );
+            assert_eq!(
+                NtQueueApcThread(&mut ctx, ended, 0, 0, 0, 0),
+                STATUS_UNSUCCESSFUL
+            );
+            let bogus = crate::HANDLE::from_raw(0xdeadbeef);
+            assert_eq!(
+                NtQueueApcThread(&mut ctx, bogus, routine, 1, 0, 0),
+                STATUS_INVALID_HANDLE
+            );
+            let me = GetCurrentThread(&mut ctx);
+            assert_eq!(NtQueueApcThread(&mut ctx, me, 0, 0, 0, 0), 0);
+            assert!(!apc_pending(ctx.thread_id));
+            assert_eq!(SleepEx(&mut ctx, 0, true), 0);
+        },
+    );
+}

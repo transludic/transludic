@@ -6,14 +6,20 @@ use runtime::Context;
 use crate::HANDLE;
 
 const STATUS_SUCCESS: u32 = 0;
+const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
 const STATUS_INVALID_BUFFER_SIZE: u32 = 0xc000_0206;
 const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
 
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
-/// wait as QueueUserAPC's (whose single argument is the one-argument case of this).
-// Wine: dlls/ntdll/unix/thread.c NtQueueApcThread (NtQueueApcThreadEx2)
+/// wait as QueueUserAPC's (whose single argument is the one-argument case of this). A handle
+/// that is no thread is STATUS_INVALID_HANDLE, a thread that has ended STATUS_UNSUCCESSFUL (with
+/// a NULL `func` too), and a NULL `func` queues nothing: success, and no alertable wait ends for
+/// it (sync.c test_QueueUserAPC; queued, the wait jumped to 0).
+// Wine: dlls/ntdll/unix/thread.c NtQueueApcThreadEx2 (a NULL func sends no call: APC_NONE);
+// server/thread.c queue_apc (TERMINATED: 0 -> STATUS_UNSUCCESSFUL; get_apc_queue(APC_NONE) is
+// NULL: success, nothing queued)
 #[win32_derive::dllexport]
 pub fn NtQueueApcThread(
     ctx: &mut Context,
@@ -26,6 +32,12 @@ pub fn NtQueueApcThread(
     let Some(tid) = crate::kernel32::thread_of(ctx, handle) else {
         return STATUS_INVALID_HANDLE;
     };
+    if crate::kernel32::thread_has_ended(ctx, handle) {
+        return STATUS_UNSUCCESSFUL;
+    }
+    if func == 0 {
+        return STATUS_SUCCESS;
+    }
     crate::kernel32::queue(tid, func, vec![arg1, arg2, arg3]);
     STATUS_SUCCESS
 }
