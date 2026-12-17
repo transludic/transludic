@@ -1,0 +1,15 @@
+# JIT spike (deusex-web traces/jit-spike-2026-12-17.md): x86 basic blocks -> a small SSA block IR
+# -> wasm (wasm-encoder) -> wasmtime (Cranelift) natively; on the web the same bytes would go to
+# the browser's own wasm compiler. A spike, not production code: pe-interp's `jit` feature only.
+# wasmtime, wasm-encoder: Apache-2.0 WITH LLVM-exception.
+[package]
+name = "theseus-jit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+envvar = { path = "../../../envvar" }
+runtime = { path = "../../../runtime", features = ["interp"] }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }
+wasm-encoder = "0.245.1"
+wasmtime = { version = "47.0.4", default-features = false, features = ["cranelift", "runtime", "std", "profiling"] }

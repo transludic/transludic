@@ -36,6 +36,11 @@ pub use hooks::{
 /// The interpreter fallback (feature `interp`; without it these do nothing): configuration and
 /// reports, set by the platform layer.
 pub mod interp_api {
+    /// The block hook (JIT spike): only with the interpreter.
+    #[cfg(feature = "interp")]
+    pub use crate::interp::{
+        BlockExit, BlockHookFn, Flow, set_block_hook, step_instr, translated_at,
+    };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
         set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,

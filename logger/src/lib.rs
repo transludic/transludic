@@ -3,7 +3,10 @@ impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         // naga (the native WebGPU player's shader translator) logs every expression it
         // resolves at debug level: only its warnings and errors.
-        !(metadata.target().starts_with("naga") && metadata.level() > log::Level::Warn)
+        // The same for the JIT spike's wasmtime and Cranelift (each compile logs its passes).
+        let t = metadata.target();
+        !((t.starts_with("naga") || t.starts_with("cranelift") || t.starts_with("wasmtime"))
+            && metadata.level() > log::Level::Warn)
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -41,7 +41,7 @@ use crate::{Context, FuncFn};
 #[path = "interp_isa.rs"]
 mod isa;
 mod real;
-use isa::Flow;
+pub use isa::Flow;
 pub use real::{RealHost, run_real};
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
@@ -139,6 +139,10 @@ mod stats {
         INSTRS.set(INSTRS.get() + 1);
     }
 
+    pub fn instrs(n: u32) {
+        INSTRS.set(INSTRS.get() + n as u64);
+    }
+
     /// Entering the interpreter: the start of an outermost call, if it is one.
     /// `at`: the entry, [esp] (a call's return address) and [ebp+4] (the frame's caller's).
     pub fn enter(at: (u32, u32, u32)) -> bool {
@@ -206,6 +210,7 @@ mod stats {
         false
     }
     pub fn instr() {}
+    pub fn instrs(_n: u32) {}
     pub fn enter(_at: (u32, u32, u32)) -> bool {
         false
     }
@@ -623,6 +628,37 @@ fn decode(ctx: &mut Context, pc: u32) -> (Instruction, u8) {
     (instr, exit)
 }
 
+// ---- Block hook (JIT spike, deusex-web traces/jit-spike-2026-12-17.md).
+
+/// What a block hook ran: instructions from the block head up to `at`, the last one run, whose
+/// result is `flow` (as `isa::step` returns it) and whose successor is `next`; `instrs` counted.
+/// `Flow::Next` with `next` = `at`'s successor continues interpreting there.
+pub struct BlockExit {
+    pub at: u32,
+    pub next: u32,
+    pub flow: Flow,
+    pub instrs: u32,
+}
+
+/// Called at each block head the interpreter reaches (an entry, a jump target, a call's return
+/// address): `Some` if it ran the code there itself (a JIT), `None` to interpret.
+pub type BlockHookFn = fn(&mut Context, u32) -> Option<BlockExit>;
+static BLOCK_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_block_hook(f: BlockHookFn) {
+    BLOCK_HOOK.store(f as *mut (), Ordering::Relaxed);
+}
+
+/// One instruction's semantics, as the interpreter runs it (the JIT's fallback).
+pub fn step_instr(ctx: &mut Context, i: &Instruction) -> Flow {
+    isa::step(ctx, i)
+}
+
+/// Whether a translated block or function starts at `pc` (the interpreter hands over there).
+pub fn translated_at(ctx: &Context, pc: u32) -> bool {
+    ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some()
+}
+
 // ---- Running.
 
 /// Run the guest from `pc` (see the module comment). Checked against the depth bound like a
@@ -742,21 +778,42 @@ fn back_edge() {
 
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
+    let hook = BLOCK_HOOK.load(Ordering::Relaxed);
+    // At a block head: the hook (if any) is asked first.
+    let mut head = true;
     loop {
-        let (instr, exit) = decode(ctx, pc);
-        if exit == EXIT_OK && !first && !df_set(ctx) {
-            // Back on translated code: a tail call into it.
-            if log_on() {
-                eprintln!("interp: exit to translated {pc:#x}");
+        let jit = if head && !hook.is_null() {
+            let f: BlockHookFn = unsafe { std::mem::transmute(hook) };
+            f(ctx, pc)
+        } else {
+            None
+        };
+        head = false;
+        let (at, next, flow) = if let Some(x) = jit {
+            first = false;
+            // A JIT block stops before what it doesn't run (a call, a ret, a translated block):
+            // ask again where it stopped.
+            head = true;
+            if stats::on() {
+                stats::instrs(x.instrs);
             }
-            return ctx.dispatch(pc);
-        }
-        first = false;
-        if stats::on() {
-            stats::instr();
-        }
-        let next = instr.next_ip32();
-        match isa::step(ctx, &instr) {
+            (x.at, x.next, x.flow)
+        } else {
+            let (instr, exit) = decode(ctx, pc);
+            if exit == EXIT_OK && !first && !df_set(ctx) {
+                // Back on translated code: a tail call into it.
+                if log_on() {
+                    eprintln!("interp: exit to translated {pc:#x}");
+                }
+                return ctx.dispatch(pc);
+            }
+            first = false;
+            if stats::on() {
+                stats::instr();
+            }
+            (pc, instr.next_ip32(), isa::step(ctx, &instr))
+        };
+        match flow {
             Flow::Next => pc = next,
             Flow::Jump(t) => {
                 // A tail jump to a builtin (a COM method through its vtable, an import through a
@@ -769,14 +826,15 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                 // it and dispatches `t` again). Only where that dispatch may enter translated
                 // code (or the interpreter again): not onto a translation that reads flags set
                 // before it, or with DF set (see df_set). The interrupt waits for a later jump.
-                if t <= pc {
+                if t <= at {
                     back_edge();
                 }
-                if t <= pc && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                     note_resume(t);
                     return t;
                 }
                 pc = t;
+                head = true;
             }
             Flow::Call(t) => {
                 ctx.push32(next);
@@ -786,6 +844,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                     return r;
                 }
                 pc = next;
+                head = true;
             }
             Flow::Ret(t) => return t,
         }
