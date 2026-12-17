@@ -187,6 +187,11 @@ pub(super) fn module_handle(name: &str) -> Option<u32> {
         .map(|i| i.base)
 }
 
+/// The bases of the images loaded from files, in load order (toolhelp's module list).
+pub(super) fn bases() -> Vec<u32> {
+    images().iter().map(|i| i.base).collect()
+}
+
 /// The Windows path of the image loaded at `base`.
 pub(super) fn path_of(base: u32) -> Option<String> {
     images()
@@ -306,6 +311,11 @@ struct Headers {
     resources: (u32, u32),
     /// (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData)
     sections: Vec<(u32, u32, u32, u32)>,
+}
+
+/// A 32-bit PE image's preferred base (OptionalHeader.ImageBase), if `d` is one.
+pub(super) fn image_base_of(d: &[u8]) -> Option<u32> {
+    parse(d).map(|h| h.image_base)
 }
 
 fn parse(d: &[u8]) -> Option<Headers> {

@@ -9,5 +9,5 @@ introduced_by = ["4b57e08d"]
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
-note = ""
+note = "devices(): MS-behaviour delta (ddcaps-fixes): software devices' HAL descriptions empty but sizes, RGB HEL flags/devcaps and the HAL device's HEL are Windows' values (todo_wine in ddraw1/2/4.c test_enum_devices_caps_callback), not Wine's copies of the HAL caps"
 pending = "d3dlegacy-fixes"

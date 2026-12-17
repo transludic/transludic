@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/emf_play.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/emf_play.rs"
+class = "wine-port"
+scope = "file"
+functions = ["EnumEnhMetaFile", "PlayEnhMetaFile", "PlayEnhMetaFileRecord", "enum_enh_metafile", "play_record", "object_handle", "init_transform", "save_and_reset", "restore"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/gdi32/enhmetafile.c EnumEnhMetaFile, EMF_PlayEnhMetaFileCallback, PlayEnhMetaFile, PlayEnhMetaFileRecord, get_object_handle"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; metafile.rs (wine-informed) holds the recorded bits it walks"

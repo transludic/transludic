@@ -283,7 +283,7 @@ fn mode3_count(n: u32, t: u64) -> u16 {
 }
 
 fn pit_now() -> u64 {
-    ns_to_pit(host::host().time_ns())
+    ns_to_pit(super::idle::pit_clock_ns())
 }
 
 /// Nanoseconds to PIT ticks, without overflow: `ns * PIT_HZ` itself overflows a u64 after
@@ -735,7 +735,7 @@ pub(crate) fn extended_kb(mb: u32) -> u16 {
 static RETRACE: Retrace = Retrace::new();
 
 fn vga_status() -> u8 {
-    RETRACE.status(host::host().time_ns() as u64)
+    RETRACE.status(super::idle::clock_ns())
 }
 
 /// Host ns from `host_ns` until the retrace bit (3DAh bit 3) next changes (idle.rs).

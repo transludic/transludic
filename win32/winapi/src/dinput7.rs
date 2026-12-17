@@ -314,7 +314,11 @@ pub mod IDirectInput7 {
     #[win32_derive::dllexport]
     pub fn RunControlPanel(ctx: &mut Context, this: u32, hwndOwner: u32, dwFlags: u32) -> u32 {
         note("IDirectInput7::RunControlPanel");
-        if hwndOwner != 0 && !crate::user32::is_window(hwndOwner) {
+        // dinput.c:250 IsWindow, which the desktop window passes (win32u is_window).
+        if hwndOwner != 0
+            && hwndOwner != crate::user32::DESKTOP_HWND
+            && !crate::user32::is_window(hwndOwner)
+        {
             return E_HANDLE;
         }
         if dwFlags != 0 {

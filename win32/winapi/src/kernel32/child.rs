@@ -294,7 +294,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
-            "CreateProcess DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: the child runs with no debugger attached (WaitForDebugEvent gets no events)"
+            "CreateProcess DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: the child doesn't know it is debugged (IsDebuggerPresent FALSE, no breakpoint); WaitForDebugEvent reports its start and exit only"
         );
     }
     if req.flags & CREATE_SUSPENDED != 0 {
@@ -318,6 +318,8 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
     );
     let pid = NEXT_ID.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
     cmd.env(PROCESS_ID_VAR, pid.to_string());
+    // The channel for requests into the child (xproc.rs: NtAllocateVirtualMemory of its handle).
+    let channel = super::xproc::prepare(&mut cmd);
     let child = cmd.spawn().map_err(|e| {
         log::warn!("CreateProcess({command_line:?}): {e}");
         ERROR_FILE_NOT_FOUND
@@ -326,6 +328,9 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         "CreateProcess({command_line:?}): host pid {}, process id {pid:#x}",
         child.id()
     );
+    if let Some(c) = channel {
+        c.spawned(pid);
+    }
     let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
         child: Some(child),
         pid,
@@ -336,6 +341,16 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         // and resumed only without CREATE_SUSPENDED)
         suspend: u32::from(req.flags & CREATE_SUSPENDED != 0),
     }));
+    if req.flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {
+        // Its exe's preferred base (lpBaseOfImage); a re-run of this program: this one's.
+        let base = match &host_exe {
+            Some(p) => host::fs::read(p)
+                .ok()
+                .and_then(|d| super::image_file::image_base_of(&d)),
+            None => Some(lock().image_base),
+        };
+        super::debug::attach(state.clone(), pid, pid.wrapping_add(4), base.unwrap_or(0));
+    }
     let mut k = lock();
     let process = k.objects.add(Object::Process(Process {
         state: state.clone(),

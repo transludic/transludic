@@ -190,6 +190,12 @@ pub(crate) fn forget_dc_levels(hdc: HDC) {
 /// back).
 #[win32_derive::dllexport]
 pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
+    // Wine: dlls/gdi32/dc.c SaveDC: a WMF DC records META_SAVEDC and answers TRUE (metadc.c
+    // METADC_SaveDC); an EMF DC records EMR_SAVEDC, then saves (emfdc.c EMFDC_SaveDC).
+    use super::metafile as mf;
+    if let Some(r) = mf::record_setter(hdc, (mf::META_SAVEDC, &[]), (mf::EMR_SAVEDC, &[])) {
+        return r as i32;
+    }
     if gdi32::lock().dcs.get(hdc).is_none() {
         return 0;
     }
@@ -217,6 +223,13 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
 /// isn't restored: SaveDC.)
 #[win32_derive::dllexport]
 pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
+    use super::metafile as mf;
+    // Wine: dlls/gdi32/dc.c RestoreDC: a WMF DC records META_RESTOREDC and answers TRUE (metadc.c
+    // METADC_RestoreDC).
+    let kind = mf::meta_kind(hdc);
+    if matches!(kind, Some(mf::MetaKind::Wmf)) {
+        return mf::record_setter(hdc, (mf::META_RESTOREDC, &[level as u16]), (0, &[])).is_some();
+    }
     if gdi32::lock().dcs.get(hdc).is_none() {
         return false;
     }
@@ -235,6 +248,17 @@ pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
         l.push((hdc, to));
     }
     drop(l);
+    // Wine: dlls/gdi32/emfdc.c EMFDC_RestoreDC: an EMF DC records EMR_RESTOREDC, the level
+    // relative to the current one (a negative level as it is).
+    if matches!(kind, Some(mf::MetaKind::Emf)) {
+        let rel = if level < 0 {
+            level
+        } else {
+            level.saturating_sub(saved).saturating_sub(1)
+        };
+        // (Recorded after the levels' lock is let go: record_setter takes gdi32's.)
+        mf::record_setter(hdc, (0, &[]), (mf::EMR_RESTOREDC, &[rel as u32]));
+    }
     gdi32::restore_clip(hdc, usize::try_from(to).unwrap_or(0));
     true
 }

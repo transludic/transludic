@@ -357,6 +357,13 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// As set_indexed (the web host's doesn't wait for the page: false when it's busy); here it is
+    /// always taken.
+    pub fn post_indexed(&mut self, pixels: &[u8], width: u32, palette: &[u8; 1024]) -> bool {
+        self.set_indexed(pixels, width, palette);
+        true
+    }
+
     /// 8-bit pixels, `width` to a row, and their palette (256 entries of R, G, B and a flags
     /// byte), shown as RGBA (headless: not at all).
     pub fn set_indexed(&mut self, pixels: &[u8], width: u32, palette: &[u8; 1024]) {
