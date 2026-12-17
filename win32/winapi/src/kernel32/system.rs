@@ -683,8 +683,35 @@ pub fn OpenFileMappingW(
         return 0;
     }
     let name = ctx.memory.read_wstr(lpName).to_string_lossy();
+    open_file_mapping(&name)
+}
+
+/// OpenFileMappingA: the name in the ANSI code page, longer than MAX_PATH (260 with its nul)
+/// ERROR_FILENAME_EXCED_RANGE, then OpenFileMappingW's lookup.
+// Wine: dlls/kernel32/sync.c OpenFileMappingA
+#[win32_derive::dllexport]
+pub fn OpenFileMappingA(
+    ctx: &mut Context,
+    _dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpName: u32,
+) -> u32 {
+    if lpName == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER (OpenFileMappingW(NULL))
+        return 0;
+    }
+    // (Read as CreateFileMappingA reads its name, so the two agree.)
+    let name = ctx.memory.read_str(lpName);
+    if name.encode_utf16().count() >= 260 {
+        super::set_last_error(206); // ERROR_FILENAME_EXCED_RANGE
+        return 0;
+    }
+    open_file_mapping(&name)
+}
+
+fn open_file_mapping(name: &str) -> u32 {
     let mut k = super::lock();
-    let Some(&h) = k.names.get(&name) else {
+    let Some(&h) = k.names.get(name) else {
         drop(k);
         super::set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;

@@ -34,14 +34,14 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 pub(super) const WIDTH: u32 = 80;
 pub(super) const HEIGHT: u32 = 150;
 const WINDOW: [i16; 4] = [0, 0, 79, 24]; // left, top, right, bottom
-const MAX_WINDOW: [i16; 2] = [80, 46];
+pub(super) const MAX_WINDOW: [i16; 2] = [80, 46];
 const DEFAULT_ATTR: u16 = 0x0f;
 const DEFAULT_CURSOR_SIZE: u32 = 25;
 
 pub(super) struct Console {
     pub(super) chars: Vec<u8>,
     /// Each cell's attributes (FillConsoleOutputAttribute), DEFAULT_ATTR at first.
-    attrs: Vec<u16>,
+    pub(super) attrs: Vec<u16>,
     pub(super) cursor: (u32, u32),
     attr: u16,
     cursor_size: u32,
@@ -69,7 +69,7 @@ fn console() -> std::sync::MutexGuard<'static, Option<Console>> {
 /// console's own handles count: a file installed with SetStdHandle isn't a console (the MS CRT
 /// tells a console from a file by GetConsoleMode on the standard handle).
 #[derive(PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Output,
     Input,
     None,
@@ -91,7 +91,7 @@ fn kind(h: u32) -> Kind {
 /// The console, if `h` is its handle of the kind wanted; else ERROR_INVALID_HANDLE (Wine:
 /// console_ioctl on a handle that isn't a console's, or of the other kind: conhost refuses the
 /// ioctl, STATUS_INVALID_HANDLE).
-fn with_console<T>(
+pub(super) fn with_console<T>(
     _ctx: &mut Context,
     h: u32,
     want: Kind,
@@ -131,7 +131,7 @@ fn cstr(ctx: &Context, addr: u32) -> Option<Vec<u8>> {
 }
 
 /// A COORD passed by value: X in the low word, Y in the high, both signed.
-fn coord(c: u32) -> (i16, i16) {
+pub(super) fn coord(c: u32) -> (i16, i16) {
     let [x0, x1, y0, y1] = c.to_le_bytes();
     (i16::from_le_bytes([x0, x1]), i16::from_le_bytes([y0, y1]))
 }

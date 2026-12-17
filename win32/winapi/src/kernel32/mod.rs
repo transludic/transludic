@@ -3,6 +3,7 @@ mod change;
 mod child;
 mod child_image;
 mod child_vm;
+mod codepage_wine;
 mod comm;
 mod console;
 mod console_wine;
@@ -120,6 +121,14 @@ pub use wide::*;
 
 mod unimpl;
 pub use unimpl::*;
+mod console_rect;
+pub use console_rect::*;
+mod sysinfo2;
+pub use sysinfo2::*;
+mod waitreg;
+pub use waitreg::*;
+#[cfg(test)]
+mod tests_k32c;
 
 #[cfg(test)]
 mod locale_tests;
@@ -146,11 +155,15 @@ mod tests_cname;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
+mod tests_cpconv;
+#[cfg(test)]
 mod tests_cpsymbol;
 #[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;
+#[cfg(test)]
+mod tests_crysis_k32;
 #[cfg(test)]
 mod tests_datafile;
 #[cfg(test)]
@@ -166,7 +179,11 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_env_defaults;
+#[cfg(test)]
 mod tests_event_handoff;
+#[cfg(test)]
+mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
@@ -174,9 +191,13 @@ mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_info;
 #[cfg(test)]
+mod tests_heap_grow;
+#[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
+#[cfg(test)]
+mod tests_heapwalk;
 #[cfg(test)]
 mod tests_hlocal;
 #[cfg(test)]
