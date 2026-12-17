@@ -750,8 +750,9 @@ pub(crate) fn select(ctx: &mut Context, read: u32, write: u32, except: u32, time
         };
         let ms = u64::from(sec)
             .saturating_mul(1000)
-            .saturating_add(u64::from(usec) / 1000);
-        u32::try_from(ms).unwrap_or(INFINITE - 1)
+            .saturating_add(u64::from(usec).checked_div(1000).unwrap_or(0));
+        // A finite wait past u32 milliseconds is the longest finite one, not INFINITE.
+        u32::try_from(ms).unwrap_or(0xffff_fffe)
     };
     let ready = writable.len().saturating_add(refused.len());
     if ready > 0 || ms == 0 {
