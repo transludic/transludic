@@ -17,11 +17,6 @@ pub fn CreateActCtxW(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("kernel32!CreateActCtxW", 0xffffffffu32, a0)
 }
 
-#[win32_derive::dllexport]
-pub fn CreateToolhelp32Snapshot(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!CreateToolhelp32Snapshot", 0xffffffffu32, a0, a1)
-}
-
 /// DeactivateActCtx: there are no activation contexts to deactivate; TRUE, reported (issue
 /// 1134).
 // Wine: dlls/kernelbase/loader.c DeactivateActCtx (RtlDeactivateActivationContext)
@@ -72,38 +67,8 @@ pub fn K32GetProcessMemoryInfo(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) ->
 }
 
 #[win32_derive::dllexport]
-pub fn Module32FirstW(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!Module32FirstW", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
-pub fn Module32NextW(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!Module32NextW", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
 pub fn OpenThread(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("kernel32!OpenThread", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
-pub fn Process32First(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!Process32First", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
-pub fn Process32Next(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!Process32Next", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
-pub fn Thread32First(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!Thread32First", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
-pub fn Thread32Next(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!Thread32Next", 0x0u32, a0, a1)
 }
 
 // provenance-end

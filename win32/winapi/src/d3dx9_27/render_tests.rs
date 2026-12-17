@@ -108,9 +108,9 @@ fn check(c: &mut Context, d: [u32; 5], rt: bool) {
     let s = surface(c, rt, w, h, f);
     let vp = viewport(c, 0, 0, w, h);
     assert_eq!(ID3DXRenderToSurface::BeginScene(c, r, s, vp), S_OK);
-    // Wine: 2 (the test's and the RenderToSurface's). winapi's d3d9 also counts the device's
-    // binding of a render target in the public count (d3d9 rebind; issue 375): one more.
-    assert_eq!(refs(c, s), if rt { 3 } else { 2 });
+    // Wine: 2 (the test's and the RenderToSurface's); the device's binding of a render target
+    // isn't counted (d3d9 bind_ref; issues 375, 1946).
+    assert_eq!(refs(c, s), 2);
     assert_eq!(ID3DXRenderToSurface::EndScene(c, r, FILTER_NONE), S_OK);
     // Viewports outside the description.
     for (x, vw) in [(0, w.wrapping_mul(2)), (w >> 1, w), (w, w)] {
