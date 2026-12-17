@@ -145,6 +145,8 @@ mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;
 #[cfg(test)]
+mod tests_crysis_k32;
+#[cfg(test)]
 mod tests_datafile;
 #[cfg(test)]
 mod tests_debug_events;
@@ -159,13 +161,19 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_env_defaults;
+#[cfg(test)]
 mod tests_event_handoff;
+#[cfg(test)]
+mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_info;
+#[cfg(test)]
+mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
