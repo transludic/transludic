@@ -251,3 +251,33 @@ fn set_pixel_on_a_new_memory_dc() {
         },
     );
 }
+
+/// A window DC got before the host window exists (user32 new_window_dc: a memory DC with the
+/// window's hwnd and the 1x1 placeholder bitmap, no pixels) draws to the screen in Wine, a
+/// 32-bit display surface: SetPixel answers the colour itself (dlls/win32u/dibdrv/graphics.c
+/// dibdrv_SetPixel -> pixel_to_colorref of an 8-8-8 pixel), not the black/white of a new memory
+/// DC's 1x1 mono bitmap. Review of gdisetpx fa3d1767: it answered 0 for RGB(0x12, 0x34, 0x56).
+#[test]
+fn set_pixel_on_a_window_dc_before_the_host_window() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::set_pixel_on_a_window_dc_before_the_host_window"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = crate::user32::new_window_dc(ctx, 0x2_0040);
+            assert!(!hdc.is_null());
+            crate::guest::write_bytes(&mut ctx.memory, 0, &[0x5a; 16]);
+            for c in [0x0056_3412, 0x0012_3456, 0x00ff_ffff, 0] {
+                let got = gdi32::SetPixel(ctx, hdc, 0, 0, gdi32::COLORREF(c));
+                assert_eq!(got.0, c, "{c:#x}");
+            }
+            assert_eq!(
+                crate::guest::bytes(&ctx.memory, 0, 16),
+                Some(&[0x5a; 16][..])
+            );
+        },
+    );
+}
