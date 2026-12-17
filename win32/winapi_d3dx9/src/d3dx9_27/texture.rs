@@ -2415,7 +2415,10 @@ pub fn D3DXCreateCubeTexture(
 /// Every level of volume texture `texture` filled from `function(coord, texel_size)` giving
 /// (r, g, b, a) for each texel's centre (Wine: dlls/d3dx9_36/texture.c D3DXFillVolumeTexture's
 /// behaviour: D3DERR_INVALIDCALL for an index, compressed or unknown format, or a level that
-/// won't lock).
+/// won't lock). A D3DPOOL_DEFAULT level without D3DUSAGE_DYNAMIC is one that won't lock: Wine's
+/// LockBox fails there and tests/texture.c test_D3DXFillVolumeTexture (lines 1869-1873) expects
+/// D3DERR_INVALIDCALL; the pool is checked here, from the level's GetDesc as Wine's
+/// D3DXFillVolumeTexture reads GetLevelDesc, since d3d9's LockBox doesn't refuse it.
 pub(super) fn fill_volume_texture(
     ctx: &mut Context,
     texture: u32,
@@ -2432,9 +2435,12 @@ pub(super) fn fill_volume_texture(
         let Some(volume) = sub(&o, 0, m) else {
             return D3DERR_INVALIDCALL;
         };
-        let Some([format, _, _, _, w, h, depth]) = volume_desc(ctx, volume) else {
+        let Some([format, _, usage, pool, w, h, depth]) = volume_desc(ctx, volume) else {
             return D3DERR_INVALIDCALL;
         };
+        if pool == D3DPOOL_DEFAULT && usage & D3DUSAGE_DYNAMIC == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         let Some(d) = pixel::from_d3dformat(format).map(pixel::desc) else {
             return D3DERR_INVALIDCALL;
         };

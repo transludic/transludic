@@ -79,6 +79,27 @@ fn create_cube_texture() {
             S_OK
         );
         assert_eq!(cube_shape(out(c)), (256, 1));
+        // test_D3DXCheckCubeTextureRequirements' 284 (20 levels asked) and 63 (9 asked) rows,
+        // D3DPOOL_DEFAULT: levels by the device's CUBEMAP_POW2 and MIPCUBEMAP caps.
+        let caps = 0x5000;
+        assert_eq!(IDirect3DDevice9::GetDeviceCaps(c, DEV, caps), S_OK);
+        let tc: u32 = c.memory.read(caps + 15 * 4);
+        let (pow2, mip) = (tc & 0x2_0000 != 0, tc & 0x1_0000 != 0);
+        for (size, asked, if_pow2, otherwise) in [(284, 20, 10, 9), (63, 9, 7, 6)] {
+            let want = if !mip {
+                1
+            } else if pow2 {
+                if_pow2
+            } else {
+                otherwise
+            };
+            assert_eq!(
+                D3DXCreateCubeTexture(c, DEV, size, asked, 0, D3DFMT_A8R8G8B8, 0, OUT),
+                S_OK,
+                "{size}"
+            );
+            assert_eq!(cube_shape(out(c)).1, want, "{size}: levels");
+        }
     });
 }
 
@@ -204,6 +225,29 @@ fn fill_volume_texture() {
                 }
             }
         }
+
+        // tests/texture.c:1869-1873: a D3DPOOL_DEFAULT volume texture won't lock:
+        // D3DERR_INVALIDCALL.
+        assert_eq!(
+            IDirect3DDevice9::CreateVolumeTexture(
+                c,
+                DEV,
+                4,
+                4,
+                4,
+                0,
+                0,
+                D3DFMT_A8R8G8B8,
+                0,
+                OUT,
+                0
+            ),
+            S_OK
+        );
+        assert_eq!(
+            D3DXFillVolumeTexture(c, out(c), CALLBACK_4, 0x5678),
+            D3DERR_INVALIDCALL
+        );
 
         // A compressed format: D3DERR_INVALIDCALL (Wine's "Unsupported texture format").
         assert_eq!(

@@ -7,6 +7,7 @@
 //! one-instruction shader of the probe's table (Crysis parses that count).
 
 use super::disasm_test_data::{CASES, SLOTS};
+use super::image::D3DXERR_INVALIDDATA;
 use super::image_tests::big_context;
 use super::*;
 use crate::test_util::in_own_process;
@@ -104,9 +105,20 @@ fn slot_counts_match_microsoft() {
     );
 }
 
+/// How often a faked! site whose text contains `what` has been hit in this process.
+fn faked_hits(what: &str) -> u64 {
+    crate::faked::snapshot()
+        .iter()
+        .filter(|s| s.2.contains(what))
+        .map(|s| s.3)
+        .sum()
+}
+
 /// colorcode (Microsoft writes HTML) is refused to plain text with faked!: the same text as
-/// colorcode FALSE. ps_1_x, whose modifiers and texture ops this disassembler doesn't decode, is
-/// refused with E_NOTIMPL and faked!. Neither is what Crysis asks for (colorcode FALSE, vs/ps 2.0+).
+/// colorcode FALSE. ps_1_x, whose modifiers and texture ops this disassembler doesn't decode, and a
+/// word that isn't a shader version are refused with E_NOTIMPL and faked! before the shader is
+/// walked; so is an operand of a register type D3DSHADER_PARAM_REGISTER_TYPE doesn't have. None
+/// is what Crysis asks for (colorcode FALSE, vs/ps 2.0+).
 #[test]
 fn disassemble_refusals() {
     in_own_process(concat!(module_path!(), "::disassemble_refusals"), || {
@@ -119,10 +131,96 @@ fn disassemble_refusals() {
         let (hr, color) = disasm(c, &vs, 1, 0);
         assert_eq!(hr, S_OK);
         assert_eq!(color, plain);
+        let versions = "only vs_1_0-3_0 and ps_2_0-3_0";
         // ps_1_4: mov r0, c0.
         let ps14 = [0xffff0104, 0x00000001, 0x800f0000, 0xa0e40000, 0x0000ffff];
         assert_eq!(disasm(c, &ps14, 0, 0).0, E_NOTIMPL);
-        // Not a shader version token: a failure, never text (not probed against Microsoft).
-        assert_ne!(disasm(c, &[0x1234_5678, 0x0000ffff], 0, 0).0, S_OK);
+        // ps_1_1 ending in "tex t0": one operand, where vs_1_x's count for tex is three; walked
+        // first, it read past END to MAX_TOKENS (D3DXERR_INVALIDDATA, no faked!).
+        let before = faked_hits(versions);
+        let ps11 = [0xffff0101, 0x00000042, 0xb00f0000, 0x0000ffff];
+        assert_eq!(disasm(c, &ps11, 0, 0).0, E_NOTIMPL);
+        assert!(faked_hits(versions) > before, "ps_1_1 refusal is faked!");
+        // Not a shader version token (not probed against Microsoft).
+        let before = faked_hits(versions);
+        assert_eq!(disasm(c, &[0x1234_5678, 0x0000ffff], 0, 0).0, E_NOTIMPL);
+        assert!(
+            faked_hits(versions) > before,
+            "bad version refusal is faked!"
+        );
+        // vs_2_0 mov to a register of type 20 (none such): refused, not "?20:0" text.
+        let regs = "register type outside";
+        let before = faked_hits(regs);
+        let bad_reg = [0xfffe0200, 0x02000001, 0xc00f1000, 0xa0e40000, 0x0000ffff];
+        assert_eq!(disasm(c, &bad_reg, 0, 0).0, E_NOTIMPL);
+        assert!(faked_hits(regs) > before, "unknown register type is faked!");
     });
+}
+
+/// A vs_2_0 shader of just a CTAB comment declaring one struct constant whose `members` members
+/// all point back at the struct's own type info.
+fn self_referential_ctab(members: u32) -> Vec<u32> {
+    // D3DXSHADER_CONSTANTTABLE at 0, its one D3DXSHADER_CONSTANTINFO at 28, the
+    // D3DXSHADER_TYPEINFO at 48, the member infos at 64, then the name "s".
+    let name = 64 + 8 * members;
+    let mut w = vec![
+        28,
+        name,
+        0xfffe0200,
+        1,
+        28,
+        0,
+        0, // header: size, creator, version, constants, info
+        name,
+        2,
+        1,
+        48,
+        0, // constant: name, set c / index 0, count 1 / reserved, type info, default
+        5 | 3 << 16,
+        1 | 1 << 16,
+        1 | members << 16,
+        64, // struct, float, 1x1, 1 element, members
+    ];
+    for _ in 0..members {
+        w.extend([name, 48]);
+    }
+    w.push(u32::from_le_bytes(*b"s\0\0\0"));
+    let mut shader = vec![0xfffe0200, 0xfffe | (w.len() as u32 + 1) << 16];
+    shader.push(u32::from_le_bytes(*b"CTAB"));
+    shader.extend(w);
+    shader.push(0x0000ffff);
+    shader
+}
+
+/// A constant table whose struct type is its own member: the declarations nest to depth 9 of
+/// `members` each (256 members: ~256^9 lines). Refused with D3DXERR_INVALIDDATA and faked! once
+/// the header passes its budget, and quickly (not probed against Microsoft).
+#[test]
+fn disassemble_self_referential_ctab() {
+    in_own_process(
+        concat!(module_path!(), "::disassemble_self_referential_ctab"),
+        || {
+            let mut ctx = big_context();
+            let c = &mut ctx;
+            // One member: a nest 9 deep, a few dozen lines: still text.
+            let (hr, b) = disasm(c, &self_referential_ctab(1), 0, 0);
+            assert_eq!(hr, S_OK);
+            assert!(text(&b).contains("struct"));
+            let what = "constant table header over";
+            let before = faked_hits(what);
+            let start = std::time::Instant::now();
+            // Four members: 4^9 declarations (finite, but megabytes of text): over budget.
+            assert_eq!(
+                disasm(c, &self_referential_ctab(4), 0, 0).0,
+                D3DXERR_INVALIDDATA
+            );
+            // 256: ~256^9 without the budget.
+            assert_eq!(
+                disasm(c, &self_referential_ctab(256), 0, 0).0,
+                D3DXERR_INVALIDDATA
+            );
+            assert!(faked_hits(what) > before);
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        },
+    );
 }

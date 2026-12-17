@@ -12,8 +12,11 @@
 //!
 //! Wine forwards it to d3dcompiler's D3DDisassemble (vkd3d-shader's d3d_asm.c), whose text
 //! differs from Microsoft's (no slot count, other spacing); Microsoft's is followed here, as the
-//! project's oracle rule says. Not done (faked!): colorcode's HTML (plain text instead) and ps_1_x
-//! (refused, E_NOTIMPL).
+//! project's oracle rule says. Not done (faked!): colorcode's HTML (plain text instead); ps_1_x,
+//! other versions and non-shader version tokens (refused, E_NOTIMPL, before the shader is walked);
+//! register types outside D3DSHADER_PARAM_REGISTER_TYPE (E_NOTIMPL); a constant table whose
+//! declarations outgrow HEADER_BUDGET (D3DXERR_INVALIDDATA). Unprobed against Microsoft: a NaN
+//! constant's sign and #IND form, and a "!" modifier on break_pred's predicate.
 
 use super::image::D3DXERR_INVALIDDATA;
 use super::shader::{CTAB, D3DSIO_COMMENT, D3DSIO_END, word};
@@ -23,6 +26,10 @@ use std::fmt::Write as _;
 
 /// The most tokens read from a shader (a runaway walk stops here).
 const MAX_TOKENS: u32 = 1 << 20;
+
+/// The most bytes of constant table header text written: a struct whose members point back at
+/// its own type info (or a wide acyclic nest) would otherwise declare ~256^9 lines.
+const HEADER_BUDGET: usize = 1 << 20;
 
 /// The tokens of the shader at `addr`, its version token first, up to and including the END
 /// token; None if guest memory ends first. The walk goes instruction by instruction (comment
@@ -103,10 +110,11 @@ struct Shader {
     minor: u32,
 }
 
-/// The register's name: "r0", "c20", "oPos", "vFace"...
-fn reg_name(s: Shader, t: u32) -> String {
+/// The register's name: "r0", "c20", "oPos", "vFace"...; None for a type
+/// D3DSHADER_PARAM_REGISTER_TYPE doesn't have.
+fn reg_name(s: Shader, t: u32) -> Option<String> {
     let n = reg_num(t);
-    match reg_type(t) {
+    Some(match reg_type(t) {
         RT_TEMP => format!("r{n}"),
         1 => format!("v{n}"),
         2 => format!("c{n}"),
@@ -134,8 +142,8 @@ fn reg_name(s: Shader, t: u32) -> String {
         RT_MISC => "vFace".into(),
         RT_LABEL => format!("l{n}"),
         RT_PREDICATE => format!("p{n}"),
-        other => format!("?{other}:{n}"),
-    }
+        _ => return None,
+    })
 }
 
 /// ".x" for a replicated component, ".wzyx" for any other order, nothing for .xyzw.
@@ -184,9 +192,18 @@ struct Operands<'a> {
     t: &'a [u32],
     pos: usize,
     s: Shader,
+    /// A register of a type reg_name doesn't know was read.
+    bad: bool,
 }
 
 impl Operands<'_> {
+    fn reg(&mut self, t: u32) -> String {
+        reg_name(self.s, t).unwrap_or_else(|| {
+            self.bad = true;
+            String::new()
+        })
+    }
+
     fn next(&mut self) -> u32 {
         let t = self.t.get(self.pos).copied().unwrap_or(0);
         self.pos = self.pos.saturating_add(1);
@@ -206,19 +223,19 @@ impl Operands<'_> {
         if reg_type(a) == RT_LOOP {
             return "[aL]".into();
         }
-        format!("[{}.{}]", reg_name(self.s, a), comp(a >> 16))
+        format!("[{}.{}]", self.reg(a), comp(a >> 16))
     }
 
     fn dst(&mut self) -> (String, u32) {
         let t = self.next();
         let rel = self.relative(t);
-        (format!("{}{rel}{}", reg_name(self.s, t), write_mask(t)), t)
+        (format!("{}{rel}{}", self.reg(t), write_mask(t)), t)
     }
 
     fn src(&mut self) -> String {
         let t = self.next();
         let rel = self.relative(t);
-        let r = format!("{}{rel}", reg_name(self.s, t));
+        let r = format!("{}{rel}", self.reg(t));
         let sw = swizzle(t);
         let (pre, post) = match (t >> 24) & 0xf {
             1 => ("-", ""),
@@ -483,8 +500,19 @@ fn type_name(b: &[u8], ti: u32) -> String {
     }
 }
 
-/// One parameter's declaration lines, at `indent` (struct members nest).
-fn declare(out: &mut String, b: &[u8], name: &str, ti: u32, indent: usize, depth: u32) {
+/// One parameter's declaration lines, at `indent` (struct members nest); Err once the header
+/// passes HEADER_BUDGET bytes.
+fn declare(
+    out: &mut String,
+    b: &[u8],
+    name: &str,
+    ti: u32,
+    indent: usize,
+    depth: u32,
+) -> Result<(), ()> {
+    if out.len() > HEADER_BUDGET {
+        return Err(());
+    }
     let elements = rd16(b, ti.wrapping_add(8));
     let array = if elements > 1 {
         format!("[{elements}]")
@@ -494,7 +522,7 @@ fn declare(out: &mut String, b: &[u8], name: &str, ti: u32, indent: usize, depth
     let pad = " ".repeat(indent);
     if rd16(b, ti) != 5 || depth > 8 {
         let _ = writeln!(out, "//{pad}{} {name}{array};", type_name(b, ti));
-        return;
+        return Ok(());
     }
     let members = rd16(b, ti.wrapping_add(10));
     let info = rd32(b, ti.wrapping_add(12));
@@ -511,22 +539,34 @@ fn declare(out: &mut String, b: &[u8], name: &str, ti: u32, indent: usize, depth
             rd32(b, mi.wrapping_add(4)),
             indent.saturating_add(4),
             depth.saturating_add(1),
-        );
+        )?;
     }
     let _ = writeln!(out, "//");
     let _ = writeln!(out, "//{pad}}} {name}{array};");
     let _ = writeln!(out, "//{pad}");
+    Ok(())
 }
 
-/// The "// Generated by ..." block Microsoft writes from a CTAB comment's bytes.
-fn ctab_header(b: &[u8]) -> String {
+/// A constant table too big to declare (HEADER_BUDGET): D3DXERR_INVALIDDATA, with faked! (the
+/// budget is this disassembler's, not Microsoft's).
+fn header_too_big() -> u32 {
+    faked!(
+        "d3dx9",
+        "D3DXDisassembleShader: a constant table header over HEADER_BUDGET (self-referential or huge struct types) refused (D3DXERR_INVALIDDATA)"
+    );
+    D3DXERR_INVALIDDATA
+}
+
+/// The "// Generated by ..." block Microsoft writes from a CTAB comment's bytes;
+/// D3DXERR_INVALIDDATA (faked!) if it would pass HEADER_BUDGET.
+fn ctab_header(b: &[u8]) -> Result<String, u32> {
     let mut out = String::new();
     let _ = writeln!(out, "//");
     let _ = writeln!(out, "// Generated by {}", cstr_at(b, rd32(b, 4)));
     let count = rd32(b, 12).min(4096);
     let info = rd32(b, 16);
     if count == 0 {
-        return out;
+        return Ok(out);
     }
     // (name, type info, register set, index, count) in the table's order.
     let consts: Vec<(String, u32, u32, u32, u32)> = (0..count)
@@ -543,10 +583,15 @@ fn ctab_header(b: &[u8]) -> String {
         .collect();
     let _ = writeln!(out, "//\n// Parameters:\n//");
     for (name, ti, ..) in &consts {
-        declare(&mut out, b, name, *ti, 3, 0);
+        declare(&mut out, b, name, *ti, 3, 0).map_err(|()| header_too_big())?;
     }
     let _ = writeln!(out, "//\n//\n// Registers:\n//");
     let width = consts.iter().map(|c| c.0.len()).max().unwrap_or(0).max(12);
+    // The registers table: a row of at least `width` + 16 bytes a constant.
+    let rows = consts.len().saturating_mul(width.saturating_add(16));
+    if out.len().saturating_add(rows) > HEADER_BUDGET {
+        return Err(header_too_big());
+    }
     let _ = writeln!(out, "//   {:<width$} Reg   Size", "Name");
     let _ = writeln!(out, "//   {} ----- ----", "-".repeat(width));
     let mut regs: Vec<&(String, u32, u32, u32, u32)> = consts.iter().collect();
@@ -562,40 +607,42 @@ fn ctab_header(b: &[u8]) -> String {
         let _ = writeln!(out, "//   {name:<width$} {reg:<5} {n:>4}");
     }
     let _ = writeln!(out, "//\n");
-    out
+    Ok(out)
 }
 
 // ---- the text ----
+
+/// The shader version token `version` names, if it is one this disassembler writes (vs_1_0 to
+/// vs_3_0, ps_2_0 to ps_3_0); otherwise E_NOTIMPL with faked!. Checked before the shader is
+/// walked: tokens() sizes a v1 instruction by vs_1_x's operand counts, which aren't ps_1_x's
+/// (ps_1_1 "tex t0" has one operand, not three), so a walk would read past its END.
+fn shader_version(version: u32) -> Result<Shader, u32> {
+    let (major, minor) = ((version >> 8) & 0xff, version & 0xff);
+    let supported = match version >> 16 {
+        0xfffe => matches!((major, minor), (1, 0) | (1, 1) | (2, 0) | (2, 1) | (3, 0)),
+        0xffff => matches!((major, minor), (2, 0) | (2, 1) | (3, 0)),
+        _ => false,
+    };
+    if !supported {
+        faked!(
+            "d3dx9",
+            "D3DXDisassembleShader: only vs_1_0-3_0 and ps_2_0-3_0 are disassembled (ps_1_x, other versions and non-shader version tokens: E_NOTIMPL)"
+        );
+        return Err(E_NOTIMPL);
+    }
+    Ok(Shader {
+        pixel: version >> 16 == 0xffff,
+        major,
+        minor,
+    })
+}
 
 /// The shader's text as Microsoft's D3DXDisassembleShader writes it (colorcode off), or an
 /// HRESULT.
 fn disassemble(t: &[u32]) -> Result<String, u32> {
     let version = t.first().copied().ok_or(D3DXERR_INVALIDDATA)?;
-    let pixel = match version >> 16 {
-        0xfffe => false,
-        0xffff => true,
-        _ => return Err(D3DXERR_INVALIDDATA),
-    };
-    let s = Shader {
-        pixel,
-        major: (version >> 8) & 0xff,
-        minor: version & 0xff,
-    };
-    let supported = if pixel {
-        matches!((s.major, s.minor), (2, 0) | (2, 1) | (3, 0))
-    } else {
-        matches!(
-            (s.major, s.minor),
-            (1, 0) | (1, 1) | (2, 0) | (2, 1) | (3, 0)
-        )
-    };
-    if !supported {
-        faked!(
-            "d3dx9",
-            "D3DXDisassembleShader: only vs_1_1-3_0 and ps_2_0-3_0 are disassembled (ps_1_x and others: E_NOTIMPL)"
-        );
-        return Err(E_NOTIMPL);
-    }
+    let s = shader_version(version)?;
+    let pixel = s.pixel;
     let mut header = String::new();
     let mut body = String::new();
     let minor = if s.minor == 1 && s.major == 2 {
@@ -624,7 +671,7 @@ fn disassemble(t: &[u32]) -> Result<String, u32> {
                 .ok_or(D3DXERR_INVALIDDATA)?;
             if words.first() == Some(&CTAB) && header.is_empty() {
                 let bytes: Vec<u8> = words.iter().skip(1).flat_map(|w| w.to_le_bytes()).collect();
-                header = ctab_header(&bytes);
+                header = ctab_header(&bytes)?;
             }
             i = start.saturating_add(len);
             continue;
@@ -654,7 +701,7 @@ fn disassemble(t: &[u32]) -> Result<String, u32> {
         if matches!(op, OP_ENDIF | OP_ENDREP | OP_ENDLOOP | OP_ELSE) {
             depth = depth.saturating_sub(1);
         }
-        let line = instruction(s, op, tok, name, has_dst, ops);
+        let line = instruction(s, op, tok, name, has_dst, ops)?;
         let _ = writeln!(body, "    {}{line}", "  ".repeat(depth));
         if matches!(op, OP_IF | OP_IFC | OP_REP | OP_LOOP | OP_ELSE) {
             depth = depth.saturating_add(1);
@@ -672,10 +719,23 @@ fn disassemble(t: &[u32]) -> Result<String, u32> {
     ))
 }
 
-/// One instruction's line, without its indentation.
-fn instruction(s: Shader, op: u32, tok: u32, name: &str, has_dst: bool, ops: &[u32]) -> String {
-    let mut o = Operands { t: ops, pos: 0, s };
-    match op {
+/// One instruction's line, without its indentation; E_NOTIMPL (faked!) for an operand of a
+/// register type D3DSHADER_PARAM_REGISTER_TYPE doesn't have.
+fn instruction(
+    s: Shader,
+    op: u32,
+    tok: u32,
+    name: &str,
+    has_dst: bool,
+    ops: &[u32],
+) -> Result<String, u32> {
+    let mut o = Operands {
+        t: ops,
+        pos: 0,
+        s,
+        bad: false,
+    };
+    let line = match op {
         OP_DCL => {
             let u = o.next();
             let (dst, dt) = o.dst();
@@ -724,7 +784,7 @@ fn instruction(s: Shader, op: u32, tok: u32, name: &str, has_dst: bool, ops: &[u
         OP_BREAKP => {
             // Microsoft writes the predicate's component as a bare "." ("break p0.").
             let t = o.next();
-            format!("break {}.", reg_name(s, t))
+            format!("break {}.", o.reg(t))
         }
         _ => {
             let mut opname = name.to_string();
@@ -757,7 +817,15 @@ fn instruction(s: Shader, op: u32, tok: u32, name: &str, has_dst: bool, ops: &[u
                 format!("{pred}{opname} {}", args.join(", "))
             }
         }
+    };
+    if o.bad {
+        faked!(
+            "d3dx9",
+            "D3DXDisassembleShader: a register type outside D3DSHADER_PARAM_REGISTER_TYPE (E_NOTIMPL)"
+        );
+        return Err(E_NOTIMPL);
     }
+    Ok(line)
 }
 
 /// HRESULT D3DXDisassembleShader(shader, colorcode, comments, disassembly). Microsoft's d3dx9_34
@@ -782,6 +850,13 @@ pub fn D3DXDisassembleShader(
             "d3dx9",
             "D3DXDisassembleShader: colorcode's HTML not written (plain text instead)"
         );
+    }
+    // The version first: tokens() can only walk the versions disassemble() writes.
+    let Some(version) = word(ctx, pShader) else {
+        return D3DXERR_INVALIDDATA;
+    };
+    if let Err(hr) = shader_version(version) {
+        return hr;
     }
     let Some(t) = tokens(ctx, pShader) else {
         return D3DXERR_INVALIDDATA;
