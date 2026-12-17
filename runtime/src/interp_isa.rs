@@ -158,11 +158,20 @@ pub fn size_of(i: &Instruction, n: u32) -> u32 {
     }
 }
 
+thread_local! {
+    /// A locked instruction being run (locked_step): its memory operand reads as the value loaded
+    /// atomically (.0), and what it writes there is kept (.1) for the CAS.
+    static LOCKED: std::cell::Cell<Option<(u32, Option<u32>)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Operand `n` as an integer of up to 32 bits (zero-extended).
 pub fn get(ctx: &Context, i: &Instruction, n: u32) -> u32 {
     match i.op_kind(n) {
         OpKind::Register => reg_get(ctx, i.op_register(n)),
         OpKind::Memory => {
+            if let Some((old, _)) = LOCKED.get() {
+                return old;
+            }
             let a = ea(ctx, i);
             match size_of(i, n) {
                 1 => ctx.memory.read::<u8>(a) as u32,
@@ -184,6 +193,10 @@ pub fn set(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
     match i.op_kind(n) {
         OpKind::Register => reg_set(ctx, i.op_register(n), v),
         OpKind::Memory => {
+            if let Some((old, _)) = LOCKED.get() {
+                LOCKED.set(Some((old, Some(v))));
+                return;
+            }
             let a = ea(ctx, i);
             match size_of(i, n) {
                 1 => ctx.memory.write::<u8>(a, v as u8),
@@ -305,6 +318,9 @@ fn binop(ctx: &mut Context, i: &Instruction, m: Mnemonic) -> u32 {
 }
 
 pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
+    if (i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg) && locked_step(ctx, i) {
+        return Flow::Next;
+    }
     if let Some(flow) = control_flow(ctx, i) {
         return flow;
     }
@@ -683,6 +699,98 @@ fn bit_offset(ctx: &Context, i: &Instruction) -> i32 {
         v as u16 as i16 as i32
     } else {
         v as i32
+    }
+}
+
+/// A locked instruction (or xchg with memory, locked by definition) on its memory operand, done
+/// atomically as tc's TC_ATOMICS code does it (codegen gen_locked), so guest threads running in
+/// parallel (winapi gil.rs) that meet in the interpreter and in translated code don't lose each
+/// other's updates: the operand loaded atomically, the instruction run on that value
+/// (`LOCKED`), the result stored with a CAS, again from the new value if another thread got
+/// there first. cmpxchg8b is a 64-bit CAS, and a bit string's register offset (bts/btr/btc)
+/// addresses another word than the operand's. False: not one of these (run as usual).
+fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
+    use Mnemonic::*;
+    let Some(m) = (0..i.op_count()).find(|&n| i.op_kind(n) == OpKind::Memory) else {
+        return false;
+    };
+    match i.mnemonic() {
+        Cmpxchg8b => {
+            let a = ea(ctx, i);
+            let r = &ctx.cpu.regs;
+            let (e, n) = (r.get_edx_eax(), (r.ecx as u64) << 32 | r.ebx as u64);
+            let v = ctx.memory.atomic_cmpxchg::<u64>(a, e, n);
+            if v != e {
+                ctx.cpu.regs.set_edx_eax(v);
+            }
+            ctx.cpu.flags.set(Flags::ZF, v == e);
+            true
+        }
+        Bts | Btr | Btc if m == 0 && i.op1_kind() == OpKind::Register => {
+            let off = bit_offset(ctx, i);
+            let at = ea(ctx, i).wrapping_add(((off >> 5) * 4) as u32);
+            let bit = (off & 31) as u32;
+            let mut old = ctx.memory.atomic_load::<u32>(at);
+            loop {
+                let new = match i.mnemonic() {
+                    Bts => old | 1 << bit,
+                    Btr => old & !(1 << bit),
+                    _ => old ^ 1 << bit,
+                };
+                match ctx.memory.atomic_cas::<u32>(at, old, new) {
+                    Ok(_) => break,
+                    Err(c) => old = c,
+                }
+            }
+            ctx.cpu.flags.set(Flags::CF, (old >> bit) & 1 != 0);
+            true
+        }
+        _ => {
+            let a = ea(ctx, i);
+            let size = size_of(i, m);
+            let load = |ctx: &Context| -> u32 {
+                match size {
+                    1 => ctx.memory.atomic_load::<u8>(a) as u32,
+                    2 => ctx.memory.atomic_load::<u16>(a) as u32,
+                    _ => ctx.memory.atomic_load::<u32>(a),
+                }
+            };
+            if !matches!(size, 1 | 2 | 4) {
+                return false;
+            }
+            // A failed CAS reruns the instruction, which must see the registers it started with:
+            // xchg and xadd have already written their register operand.
+            let (flags, regs) = (ctx.cpu.flags, ctx.cpu.regs);
+            let mut old = load(ctx);
+            loop {
+                ctx.cpu.flags = flags;
+                ctx.cpu.regs = regs;
+                LOCKED.set(Some((old, None)));
+                let ran = math(ctx, i) || misc(ctx, i);
+                let (_, new) = LOCKED.take().unwrap_or((old, None));
+                if !ran {
+                    return false;
+                }
+                let new = new.unwrap_or(old);
+                let r = match size {
+                    1 => ctx
+                        .memory
+                        .atomic_cas::<u8>(a, old as u8, new as u8)
+                        .map(|v| v as u32)
+                        .map_err(|v| v as u32),
+                    2 => ctx
+                        .memory
+                        .atomic_cas::<u16>(a, old as u16, new as u16)
+                        .map(|v| v as u32)
+                        .map_err(|v| v as u32),
+                    _ => ctx.memory.atomic_cas::<u32>(a, old, new),
+                };
+                match r {
+                    Ok(_) => return true,
+                    Err(c) => old = c,
+                }
+            }
+        }
     }
 }
 

@@ -42,6 +42,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static MAPPINGS: Mutex<Mappings> = Mutex::new(Mappings::new());
 
 pub fn mappings() -> std::sync::MutexGuard<'static, Mappings> {
+    crate::gil::check_held("kernel32 mappings");
     MAPPINGS.lock().unwrap()
 }
 
@@ -82,5 +83,6 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
 
 pub type Lock = LockedState<State>;
 pub fn lock() -> Lock {
+    crate::gil::check_held("kernel32 state");
     LockedState::from(&STATE)
 }

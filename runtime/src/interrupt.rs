@@ -123,3 +123,62 @@ pub fn spin_wait() {
         f();
     }
 }
+
+/// Hooks around guest code run from the host (Context::cpu_loop, call_x64): winapi's parallel
+/// threads (gil.rs, THESEUS_THREADS=parallel) let go of the winapi lock while the guest runs a
+/// callback and take it back after. `enter` returns what `leave` needs to restore.
+static GUEST_HOOKS: OnceLock<(fn() -> u32, fn(u32))> = OnceLock::new();
+
+pub fn set_guest_hooks(enter: fn() -> u32, leave: fn(u32)) {
+    let _ = GUEST_HOOKS.set((enter, leave));
+}
+
+/// Running guest code from the host until the guard drops (also on an unwind).
+pub struct GuestRun(u32);
+
+#[inline]
+pub fn guest_run() -> Option<GuestRun> {
+    GUEST_HOOKS.get().map(|h| GuestRun((h.0)()))
+}
+
+impl Drop for GuestRun {
+    fn drop(&mut self) {
+        if let Some(h) = GUEST_HOOKS.get() {
+            (h.1)(self.0);
+        }
+    }
+}
+
+/// Requests for threads running guest code to stop at their next safepoint (a loop head of
+/// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
+/// threads here. 0, the common case, costs each loop head one load.
+pub static SAFEPOINT_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+static SAFEPOINT_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// What a thread does at a safepoint while requests are pending (winapi: a suspended thread
+/// waits there until it is resumed).
+pub fn set_safepoint_hook(f: fn()) {
+    let _ = SAFEPOINT_HOOK.set(f);
+}
+
+/// At every loop head of code translated for parallel guest threads (tc TC_ATOMICS /
+/// TC_LOOP_BARRIER):
+/// - a compiler barrier, so a loop's guest memory accesses happen in memory each time round
+///   rather than in registers across iterations (`for (;;) n++;` never stored at all);
+/// - a safepoint, so a loop with no call still stops for SuspendThread.
+#[inline(always)]
+pub fn loop_barrier() {
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    if SAFEPOINT_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        safepoint();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn safepoint() {
+    if let Some(f) = SAFEPOINT_HOOK.get() {
+        f();
+    }
+}

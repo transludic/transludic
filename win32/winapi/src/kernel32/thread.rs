@@ -878,8 +878,10 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
     prev
 }
 
-/// Threads with a suspend count above 0: none, the common case, costs one load per hand-over.
-pub(super) static SUSPENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// Threads with a suspend count above 0: none, the common case, costs one load per hand-over
+// (and per loop head of code translated for parallel threads, which stops at its next one:
+// gil::safepoint).
+pub(super) use runtime::interrupt::SAFEPOINT_REQUESTS as SUSPENDED;
 
 /// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
 pub fn self_suspended() -> bool {

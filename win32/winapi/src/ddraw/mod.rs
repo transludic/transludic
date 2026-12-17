@@ -190,5 +190,6 @@ unsafe impl Sync for StaticState {}
 static STATE: StaticState = StaticState(OnceCell::new());
 
 pub fn state() -> &'static State {
+    crate::gil::check_held("ddraw state");
     STATE.0.get_or_init(|| Default::default())
 }

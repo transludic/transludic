@@ -780,8 +780,9 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
-        gil::yield_now();
+        crate::gil::spin();
     });
+    crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
     ctx.call_guest(exe.entry_point, &[]);

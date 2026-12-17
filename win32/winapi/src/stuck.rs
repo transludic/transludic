@@ -24,6 +24,7 @@ pub fn start() {
 }
 
 fn report(ctx: &mut Context) {
+    let _lock = crate::gil::enter("THESEUS_STUCK report");
     let esp = ctx.cpu.regs.esp;
     let mut chain = Vec::new();
     // Words on the stack that point into a module's image (a crude call chain: return

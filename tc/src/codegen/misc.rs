@@ -197,9 +197,36 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
-            // Hints and fences: nothing to do for one thread.
+            // mfence orders stores before later loads, which x86's TSO doesn't by itself (Dekker:
+            // each thread stores its flag, fences, reads the other's): a seq_cst fence when guest
+            // threads run in parallel (TC_ATOMICS); nothing for one thread at a time.
+            Mfence if super::atomics() => {
+                self.line("std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);")
+            }
+            // Hints and the other fences: nothing to do (x86 orders loads and stores already).
             Pause | Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1
             | Prefetcht2 | Prefetchw | Endbr64 => {}
+
+            // cmpxchg8b m64: EDX:EAX against m64; equal: ZF, m64 = ECX:EBX; else EDX:EAX = m64.
+            // (With a lock prefix and TC_ATOMICS, gen_locked's 64-bit CAS instead.)
+            Cmpxchg8b if !long_mode() => {
+                use iced_x86::Register::*;
+                let addr = self.gen_addr(instr);
+                self.line(format!(
+                    "let __a: u32 = {addr}; let __m = ctx.memory.read::<u64>(__a); \
+                     let __e = (({} as u64) << 32) | {} as u64;",
+                    get_reg(EDX),
+                    get_reg(EAX)
+                ));
+                self.line(format!(
+                    "if __m == __e {{ ctx.memory.write::<u64>(__a, (({} as u64) << 32) | {} as u64); }} \
+                     else {{ {} {} }} ctx.cpu.flags.set(Flags::ZF, __m == __e);",
+                    get_reg(ECX),
+                    get_reg(EBX),
+                    set_reg(EAX, "__m as u32".into()),
+                    set_reg(EDX, "(__m >> 32) as u32".into())
+                ));
+            }
 
             Cmp => {
                 let op0 = self.get_op(instr, 0);
@@ -704,7 +731,7 @@ impl<'a> CodeGen<'a> {
 
 /// The signed bit offset of bt/bts/btr/btc with a memory operand and a register index: the
 /// register sign-extended (a 16-bit index ranges over -32768..32767 bits).
-fn bit_offset(reg: iced_x86::Register) -> String {
+pub(super) fn bit_offset(reg: iced_x86::Register) -> String {
     let r = get_reg(reg);
     if reg.size() == 2 {
         format!("{r} as i16 as i32")
