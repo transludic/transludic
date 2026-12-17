@@ -28,13 +28,12 @@ mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
 mod cxx;
-mod difftime;
-pub use difftime::*;
 mod cxx_eh;
 #[cfg(test)]
 mod cxx_eh_tests;
 #[cfg(test)]
 mod d3dx_imports_tests;
+mod difftime;
 #[cfg(test)]
 mod dir_exports_tests;
 mod environ;
@@ -112,6 +111,7 @@ mod wide;
 
 pub use cxx::*;
 pub use cxx_eh::*;
+pub use difftime::*;
 pub use environ::*;
 pub use heap::*;
 pub use locale::*;
