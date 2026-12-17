@@ -78,12 +78,13 @@ pub mod IKsPropertySet {
         )
     }
 
-    /// The buffer's QueryInterface.
-    // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_QueryInterface
+    /// The buffer's QueryInterface, as the buffer's own vtable answers it: a DirectSoundCreate8
+    /// buffer's grants IDirectSoundBuffer8 (issue 1984: the DS1 one refused it).
+    // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_QueryInterface (IDirectSoundBuffer8_QueryInterface)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         let buffer = objects(|o| o.get(&this).map(|v| v.0)).unwrap_or(0);
-        crate::dsound::IDirectSoundBuffer::QueryInterface(ctx, buffer, riid, ppv)
+        crate::dsound8::query_as_buffer(ctx, buffer, riid, ppv)
     }
 
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_AddRef

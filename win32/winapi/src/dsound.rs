@@ -2640,13 +2640,17 @@ pub mod IDirectSoundBuffer {
                     .buffers
                     .get(&this)
                     .is_some_and(|b| !b.primary && b.caps_flags.contains(DSBCAPS_FLAGS::CTRL3D));
-                (is_3d
-                    && dsound8_has(
-                        unsafe {
-                            *std::ptr::addr_of!(crate::dsound8::IDirectSound3DBuffer::VTABLE)
-                        },
-                        crate::dsound8::IDirectSound3DBuffer::EXPORTS,
-                    ))
+                // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
+                // Wine: buffer.c:920-928 (no DSBCAPS_CTRL3D: E_NOINTERFACE) and primary.c (the
+                // primary buffer has none): Wine's answers, not fakes (issue 1985).
+                if !is_3d {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return 0x8000_4002; // E_NOINTERFACE
+                }
+                dsound8_has(
+                    unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound3DBuffer::VTABLE) },
+                    crate::dsound8::IDirectSound3DBuffer::EXPORTS,
+                )
                 .then(|| crate::dsound8::IDirectSound3DBuffer::of_buffer(ctx, this))
             }
             // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
@@ -2668,13 +2672,16 @@ pub mod IDirectSoundBuffer {
             }
             Some("IID_IDirectSound3DListener") => {
                 let primary = lock().buffers.get(&this).is_some_and(|b| b.primary);
-                (primary
-                    && dsound8_has(
-                        unsafe {
-                            *std::ptr::addr_of!(crate::dsound8::IDirectSound3DListener::VTABLE)
-                        },
-                        crate::dsound8::IDirectSound3DListener::EXPORTS,
-                    ))
+                // Wine: buffer.c:930-933: a secondary buffer has no listener (E_NOINTERFACE),
+                // Wine's answer, not a fake (issue 1985).
+                if !primary {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return 0x8000_4002; // E_NOINTERFACE
+                }
+                dsound8_has(
+                    unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound3DListener::VTABLE) },
+                    crate::dsound8::IDirectSound3DListener::EXPORTS,
+                )
                 .then(|| crate::dsound8::IDirectSound3DListener::new(ctx, this))
             }
             _ => None,
