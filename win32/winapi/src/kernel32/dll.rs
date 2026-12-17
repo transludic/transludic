@@ -691,6 +691,10 @@ pub const REFUSED_PROCS: &[&str] = &[
     "DirectDrawCreate",
     "DirectDrawEnumerateA",
     "DirectInputCreateA",
+    // CrySystem's probes for Direct3D 10 (Vista's d3d10.dll, dxgi.dll): on Windows XP neither DLL
+    // exists, LoadLibrary fails with ERROR_MOD_NOT_FOUND and the game stays on Direct3D 9.
+    "D3D10CreateDevice",
+    "CreateDXGIFactory",
 ];
 
 /// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
@@ -720,6 +724,18 @@ pub fn note_refused(module: &str, name: &str) -> bool {
             kind: "missing-export",
             "kernel32",
             "GetProcAddress(dinput, DirectInputCreateA) where the layout has no dynamic dinput exports: NULL (the program does without it)"
+        ),
+        // Wine has d3d10.dll and dxgi.dll; Crysis's XP-era path (no Direct3D 10) is the one
+        // modelled: these factories are refused, so the game keeps to Direct3D 9.
+        ("d3d10", "D3D10CreateDevice") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(d3d10, D3D10CreateDevice) where the layout has no dynamic d3d10 exports: NULL (no Direct3D 10, as on Windows XP)"
+        ),
+        ("dxgi", "CreateDXGIFactory") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(dxgi, CreateDXGIFactory) where the layout has no dynamic dxgi exports: NULL (no DXGI, as on Windows XP)"
         ),
         _ => return false,
     }
