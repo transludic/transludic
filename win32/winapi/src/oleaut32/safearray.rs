@@ -330,7 +330,7 @@ fn element_at(ctx: &Context, psa: u32, d: Desc, indices: u32) -> Result<u32, u32
         };
         let stored = dims.wrapping_sub(1).wrapping_sub(k);
         let (count, lbound) = bound(ctx, psa, stored).ok_or(E_INVALIDARG)?;
-        let off = i64::from(idx as i32) - i64::from(lbound);
+        let off = i64::from(idx as i32).wrapping_sub(i64::from(lbound));
         if off < 0 || off >= i64::from(count) {
             return Err(DISP_E_BADINDEX);
         }
@@ -366,18 +366,20 @@ pub fn SafeArrayCreate(ctx: &mut Context, vt: u16, cDims: u32, rgsabound: u32) -
     set_features(ctx, psa, vt);
     wr32(ctx, psa.wrapping_add(4), cb);
     // The caller's bounds are first dimension first; the descriptor's the other way round.
-    let n = (cDims as usize).saturating_mul(BOUND as usize);
-    let src = crate::guest::user_bytes(&ctx.memory, rgsabound, n).map(|b| b.to_vec());
-    let Some(src) = src else {
-        crate::guest::bad_pointer("SafeArrayCreate", rgsabound);
-        free(ctx, psa.wrapping_sub(HIDDEN));
-        return 0;
-    };
-    let mut rev = Vec::with_capacity(n);
-    for b in src.chunks(BOUND as usize).rev() {
-        rev.extend_from_slice(b);
+    for i in 0..cDims {
+        let from = i.checked_mul(BOUND).and_then(|o| rgsabound.checked_add(o));
+        let pair = from.and_then(|a| Some((rd32(ctx, a)?, rd32(ctx, a.checked_add(4)?)?)));
+        let Some((count, lbound)) = pair else {
+            crate::guest::bad_pointer("SafeArrayCreate", rgsabound);
+            free(ctx, psa.wrapping_sub(HIDDEN));
+            return 0;
+        };
+        let to = psa
+            .wrapping_add(OFF_BOUNDS)
+            .wrapping_add(cDims.wrapping_sub(1).wrapping_sub(i).wrapping_mul(BOUND));
+        wr32(ctx, to, count);
+        wr32(ctx, to.wrapping_add(4), lbound);
     }
-    crate::guest::write_user(&mut ctx.memory, psa.wrapping_add(OFF_BOUNDS), &rev);
     let data = cell_count(ctx, psa, cDims as u16)
         .and_then(|c| c.checked_mul(cb))
         .filter(|_| cb != 0)
