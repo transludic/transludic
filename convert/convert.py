@@ -632,7 +632,8 @@ def layout_for(r, work):
 # gate
 
 def winapi_functions():
-    """winapi's function list (what the gate and the builtins table are made against)."""
+    """winapi's function list (what the gate and the builtins table are made against), from every
+    winapi crate's sources (winapi_have.py expands the core's src: convert/winapi_roots.py)."""
     r = subprocess.run([sys.executable, "-I", os.path.join(CONVERT, "winapi_have.py"), os.path.join(REPO, "win32", "winapi", "src")],
                        capture_output=True, text=True, check=True)
     return r.stdout

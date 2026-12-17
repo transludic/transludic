@@ -403,6 +403,32 @@ pub(super) fn heap_realloc(
         heap.shrink(mem, addr, bytes);
         return addr;
     }
+    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap: heap_resize_block first (a growth into the
+    // free block right after this one), and only on STATUS_NO_MEMORY a new block and a copy. A
+    // moveable LocalReAlloc of a fixed block with room after it keeps its address
+    // (dlls/kernel32/tests/heap.c 2483-2491, nolfh_size + 512 with LMEM_MOVEABLE). A block of
+    // up to BIN_SIZE_MAX (0x8000) can be an LFH one, which heap_resize_block_lfh never grows
+    // (heap.c 2438-2443 expect a small fixed block to move): those keep moving, as before, as
+    // if their bin's LFH were on (Windows' default process heap). A small block doesn't grow
+    // into a large one in place (heap_resize_in_place: "growing small block to large block");
+    // it moves, as below.
+    const BIN_SIZE_MAX: u32 = 0x8000;
+    if old_size > BIN_SIZE_MAX
+        && !(is_large_block(bytes) && !heap.is_large(addr))
+        && heap.grow_in_place(mem, addr, bytes)
+    {
+        if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
+            && !crate::guest::fill(
+                mem,
+                addr.wrapping_add(old_size),
+                bytes.saturating_sub(old_size) as usize,
+                0,
+            )
+        {
+            log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
+        }
+        return addr;
+    }
     // A moving growth allocates anew, so a large block on a fixed heap is refused as HeapAlloc's
     // (Wine: RtlReAllocateHeap falls back to heap_allocate_large, whose allocate_region refuses a
     // heap that isn't growable; ntdll/heap.c 2206, 2251).

@@ -123,6 +123,10 @@ fn lp_to_dp(dc: &DC, r: RECT) -> RECT {
 /// DCB_RESET.)
 #[win32_derive::dllexport]
 pub fn GetBoundsRect(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>, flags: u32) -> u32 {
+    // A WMF DC isn't a device context to win32u (NtGdiGetBoundsRect: get_dc_ptr fails): 0.
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
+        return 0;
+    }
     // The visible rectangle (the bitmap, or a window DC's window), read before the gdi lock
     // (vis_rect takes it).
     let Some(vis) = super::clip::vis_rect(hdc) else {
@@ -165,6 +169,10 @@ pub fn GetBoundsRect(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>, flags: u32)
 /// adds `lprc` (logical units), DCB_ENABLE/DCB_DISABLE turn accumulation on or off.
 #[win32_derive::dllexport]
 pub fn SetBoundsRect(ctx: &mut Context, hdc: HDC, lprc: Ptr<RECT>, flags: u32) -> u32 {
+    // A WMF DC isn't a device context to win32u (NtGdiSetBoundsRect: get_dc_ptr fails): 0.
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
+        return 0;
+    }
     if flags & DCB_ENABLE != 0 && flags & DCB_DISABLE != 0 {
         return 0;
     }

@@ -77,3 +77,10 @@ pub fn GetModuleInformation(
 ) -> bool {
     crate::kernel32::K32GetModuleInformation(ctx, hProcess, hModule, lpmodinfo, cb)
 }
+
+/// GetProcessMemoryInfo: kernel32's K32GetProcessMemoryInfo (Wine: psapi.spec forwards it;
+/// dlls/kernelbase/debug.c K32GetProcessMemoryInfo).
+#[win32_derive::dllexport]
+pub fn GetProcessMemoryInfo(ctx: &mut Context, Process: u32, ppsmemCounters: u32, cb: u32) -> bool {
+    crate::kernel32::K32GetProcessMemoryInfo(ctx, Process, ppsmemCounters, cb)
+}
