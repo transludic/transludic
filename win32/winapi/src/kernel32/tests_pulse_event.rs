@@ -1,6 +1,6 @@
 //! PulseEvent releases the threads blocked on the event at that moment (all of them for a
 //! manual-reset event, one for an auto-reset event) and leaves it reset (MS docs: PulseEvent;
-//! Wine: server/event.c pulse_event -> wake_up(obj, !manual_reset), then reset). Issue 1738:
+//! Wine: server/event.c event_op PULSE_EVENT -> set_event -> wake_up(obj, !manual), then reset). Issue 1738:
 //! a waiter woken by the set hadn't queued for its turn yet, so the reset came first and it
 //! slept on.
 
@@ -81,7 +81,7 @@ fn pulse_with_no_waiter_leaves_it_reset() {
 
 /// Thread `tid`'s registration as a waiter on `hs` (as a blocked wait makes).
 fn waiter(tid: u32, hs: &[HANDLE]) -> EventWaiter<'_> {
-    let w = EventWaiter { tid, handles: hs };
+    let w = EventWaiter::new(tid, hs);
     w.register(&mut lock());
     w
 }
@@ -225,7 +225,7 @@ fn a_suspended_waiter_misses_the_pulse() {
 }
 
 /// A pulse, then an APC queued to the waiting thread: the pulse released the wait first
-/// (Wine: pulse_event's wake_up ends the wait with STATUS_WAIT_0; the APC stays queued for the
+/// (Wine: event_op PULSE_EVENT's wake_up ends the wait with STATUS_WAIT_0; the APC stays queued for the
 /// next alertable wait, server/thread.c check_wait looks at the objects before other_checks).
 /// It used to see the APC first and lose the pulse.
 #[test]

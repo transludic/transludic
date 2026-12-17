@@ -197,7 +197,7 @@ fn pulse_once(ctx: &mut runtime::Context) {
 // provenance: wine-informed dlls/win32u/message.c NtUserMsgWaitForMultipleObjectsEx
 /// The thread waits on the event for the whole call (Wine: one server select over the handles
 /// and the queue), so a PulseEvent while it pumps (runs timer callbacks) releases it (Wine:
-/// server/event.c pulse_event). It used to count as a waiter only within each slice of the
+/// server/event.c event_op PULSE_EVENT). It used to count as a waiter only within each slice of the
 /// wait and missed the pulse.
 #[test]
 fn a_pulse_while_pumping_ends_the_wait() {

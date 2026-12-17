@@ -158,6 +158,8 @@ mod tests_msg_char_ansi;
 #[cfg(test)]
 mod tests_msgbox_modal;
 #[cfg(test)]
+mod tests_msgwait_grants;
+#[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;

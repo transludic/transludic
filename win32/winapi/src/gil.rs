@@ -436,10 +436,14 @@ fn acquire() {
         if !crate::kernel32::self_suspended() {
             return;
         }
-        let seen = *SIGNALS.lock().unwrap();
+        let seen = *SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         release();
-        let signals = SIGNALS.lock().unwrap();
-        drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap());
+        let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            SIGNALED
+                .wait_while(signals, |s| *s == seen)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 }
 
@@ -659,8 +663,29 @@ pub fn signal() {
         // Waiters look again at each turn.
         return;
     }
-    *SIGNALS.lock().unwrap() += 1;
+    // A host thread (the dsound mixer, signal_event) gets here too: a poisoned count is
+    // still a count.
+    *SIGNALS.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     SIGNALED.notify_all();
+}
+
+/// A test's stand-in for a host thread (signal_event) acting between a wait's `ready` and its
+/// deadline check: run once, after the next `ready` that says no.
+#[cfg(test)]
+pub(crate) mod after_ready {
+    thread_local! {
+        static HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn set(hook: fn()) {
+        HOOK.with(|h| h.set(Some(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|h| h.take()) {
+            hook();
+        }
+    }
 }
 
 /// Wait until `ready` gives a value, or until host time `deadline` (ms, `host().time()`), with
@@ -695,6 +720,8 @@ pub fn wait_until<T>(
         if let Some(v) = ready() {
             return Some(v);
         }
+        #[cfg(test)]
+        after_ready::run();
         let now = host::host().time();
         let left = match deadline {
             Some(d) => {
@@ -757,9 +784,13 @@ pub fn wait_until<T>(
             continue;
         }
         blocking(|| {
-            let signals = SIGNALS.lock().unwrap();
+            let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
             match cap {
-                None => drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap()),
+                None => drop(
+                    SIGNALED
+                        .wait_while(signals, |s| *s == seen)
+                        .unwrap_or_else(|e| e.into_inner()),
+                ),
                 Some(ms) => drop(timed_wait(signals, seen, ms)),
             }
         });
