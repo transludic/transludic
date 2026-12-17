@@ -165,15 +165,17 @@ pub(crate) fn forget(handle: u32) {
     if !ANY.load(Ordering::Relaxed) {
         return;
     }
-    let mut ws = watches();
-    if let Some(i) = ws.iter().position(|w| w.handle == handle) {
-        if !ws[i].requests.is_empty() {
-            crate::faked::faked!(
-                "kernel32",
-                "ReadDirectoryChangesW: a request outstanding when its handle closes is dropped (Windows: STATUS_NOTIFY_CLEANUP)"
-            );
-        }
-        ws.remove(i);
+    let mut dropped = false;
+    watches().retain(|w| {
+        let keep = w.handle != handle;
+        dropped |= !keep && !w.requests.is_empty();
+        keep
+    });
+    if dropped {
+        crate::faked::faked!(
+            "kernel32",
+            "ReadDirectoryChangesW: a request outstanding when its handle closes is dropped (Windows: STATUS_NOTIFY_CLEANUP)"
+        );
     }
 }
 
@@ -189,18 +191,23 @@ fn records(changes: &[(u32, String)], len: u32, overflowed: bool) -> (u32, u32, 
     for (action, name) in changes {
         let name: Vec<u16> = name.encode_utf16().collect();
         let start = out.len().next_multiple_of(4);
-        let end = start + 12 + 2 * name.len();
+        let name_bytes = name.len().saturating_mul(2);
+        let end = start.saturating_add(12).saturating_add(name_bytes);
         if overflowed || end > len as usize {
             return (STATUS_NOTIFY_ENUM_DIR, 0, Vec::new());
         }
         if let Some(prev) = last {
-            let next = (start - prev) as u32;
-            out[prev..prev + 4].copy_from_slice(&next.to_le_bytes());
+            let next = start.saturating_sub(prev) as u32;
+            if let Some(slot) = out.get_mut(prev..prev.saturating_add(4)) {
+                slot.iter_mut()
+                    .zip(next.to_le_bytes())
+                    .for_each(|(d, s)| *d = s);
+            }
         }
         out.resize(start, 0);
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&action.to_le_bytes());
-        out.extend_from_slice(&((2 * name.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes as u32).to_le_bytes());
         for c in name {
             out.extend_from_slice(&c.to_le_bytes());
         }
@@ -237,7 +244,7 @@ pub(crate) fn deliver(ctx: &mut Context) {
             (status, bytes) = (STATUS_NOTIFY_ENUM_DIR, 0);
         } else if !data.is_empty() {
             match crate::guest::user_bytes_mut(&mut ctx.memory, req.buffer, data.len()) {
-                Some(buf) => buf.copy_from_slice(&data),
+                Some(buf) => buf.iter_mut().zip(&data).for_each(|(d, s)| *d = *s),
                 None => {
                     crate::guest::bad_pointer("ReadDirectoryChangesW", req.buffer);
                     (status, bytes) = (STATUS_NOTIFY_ENUM_DIR, 0);

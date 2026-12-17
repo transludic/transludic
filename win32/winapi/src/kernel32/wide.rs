@@ -905,6 +905,7 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
     }
 }
 
+// Wine: dlls/kernel32/path.c MoveFileA -> MoveFileWithProgressW (dlls/kernelbase/file.c)
 #[win32_derive::dllexport]
 pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: Ptr<u8>) -> bool {
     let (from, to) = (
@@ -916,6 +917,7 @@ pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: 
     r
 }
 
+// Wine: dlls/kernel32/path.c MoveFileW -> MoveFileWithProgressW (dlls/kernelbase/file.c)
 #[win32_derive::dllexport]
 pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName: Ptr<u16>) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
@@ -924,6 +926,7 @@ pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName:
     r
 }
 
+// Wine: dlls/kernelbase/file.c MoveFileExW -> MoveFileWithProgressW
 #[win32_derive::dllexport]
 pub fn MoveFileExW(
     ctx: &mut Context,

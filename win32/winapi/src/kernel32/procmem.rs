@@ -60,7 +60,7 @@ pub fn K32GetProcessMemoryInfo(
     ];
     let out: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     match crate::guest::user_bytes_mut(&mut ctx.memory, ppsmemCounters, out.len()) {
-        Some(buf) => buf.copy_from_slice(&out),
+        Some(buf) => buf.iter_mut().zip(out).for_each(|(d, s)| *d = s),
         None => {
             // Wine: the copy into the caller's structure faults (STATUS_ACCESS_VIOLATION).
             crate::guest::bad_pointer("GetProcessMemoryInfo", ppsmemCounters);
