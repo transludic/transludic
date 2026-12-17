@@ -30,15 +30,29 @@ const WS_CHILD: u32 = 0x4000_0000;
 const WS_POPUP: u32 = 0x8000_0000;
 const WM_QUIT: u32 = 0x0012;
 const WM_COMMAND: u32 = 0x0111;
+const WM_TIMER: u32 = 0x0113;
 const PM_REMOVE: u32 = 1;
 const SW_SHOWNORMAL: u32 = 1;
 const WM_ENTERIDLE: u32 = 0x0121;
 const MSGF_DIALOGBOX: u32 = 0;
 const DS_NOIDLEMSG: u32 = 0x100;
-/// How long an auto-answered dialog may take to end after its click, and an unanswered one in
-/// strict mode to end by itself after it is shown, in ns of the program's
+/// How long an auto-answered dialog may take to end after its click, an unanswered one in
+/// strict mode to end by itself after it is shown, and one in either mode to be shown (its queue
+/// to go empty) after its loop begins, in ns of the program's
 /// clock (idle::clock_ns: the host's time, as GetTickCount's; std's Instant isn't on the web).
 const AUTO_END_WITHIN_NS: u64 = 5_000_000_000;
+
+/// AUTO_END_WITHIN_NS; tests may shorten it (each runs in its own process).
+#[cfg(test)]
+pub(crate) static TEST_DEADLINE_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(AUTO_END_WITHIN_NS);
+
+fn deadline_ns() -> u64 {
+    #[cfg(test)]
+    return TEST_DEADLINE_NS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    AUTO_END_WITHIN_NS
+}
 
 /// How DialogBox runs (see THE SWITCH above).
 #[derive(Debug, PartialEq)]
@@ -274,6 +288,19 @@ fn modal_loop(
     // GetMessage; here the wait is a poll.)
     let mut idle_sent = false;
     let canvas = super::dialog_canvas::wanted();
+    // When the loop began: in strict mode, or with THESEUS_DIALOG_AUTO's rules, a dialog whose
+    // queue never goes empty and that gets no WM_TIMER (an owner whose WM_PAINT never validates
+    // keeps one coming) is shown anyway after the deadline, so the deadlines below apply to it:
+    // never a silent wait.
+    let begun = crate::idle::clock_ns();
+    let force_show = strict || !rules.is_empty();
+    // A dialog already visible (a WS_VISIBLE template, or shown by its procedure or a hook
+    // before the loop: MessageBox's) is drawn and answered at once; DIALOG_DoDialogBox's
+    // ShowWindow would change nothing for it.
+    if super::IsWindowVisible(ctx, h) {
+        shown = true;
+        (clicked, unanswered) = show(ctx, rules, strict, name, dlg, canvas);
+    }
     let result = loop {
         if !super::wnd::is_window(dlg) {
             break 0;
@@ -281,41 +308,17 @@ fn modal_loop(
         if let Some(r) = super::dialog::ended(dlg) {
             break r as i32;
         }
-        if !shown {
-            // (Wine shows it when the queue first goes empty; here before the first wait.)
+        let late = |t: &u64| crate::idle::clock_ns().saturating_sub(*t) > deadline_ns();
+        if !shown && force_show && late(&begun) {
+            log::warn!("dialog|{name}: its queue never went empty; shown anyway (faked)");
             crate::faked::faked!(
-                kind: "differs",
                 "user32",
-                "DialogBox: the dialog is shown before the loop's first message, not when its queue first goes empty"
+                "modal dialog (strict or THESEUS_DIALOG_AUTO): its queue never went empty and no WM_TIMER came, so it is shown after AUTO_END_WITHIN_NS (Windows would leave it hidden)"
             );
             shown = true;
-            if !super::IsWindowVisible(ctx, h) {
-                super::ShowWindow(ctx, h, SW_SHOWNORMAL);
-            }
-            // (Under THE SWITCH's real mode the dialog is drawn in the canvas: dialog_canvas.)
-            if canvas {
-                super::dialog_canvas::begin(ctx, dlg);
-            }
-            let target = rules.iter().find_map(|r| rule_target(ctx, r, name, dlg));
-            match target {
-                Some((id, button)) => {
-                    log::warn!(
-                        "dialog|{name}: auto-answered (THESEUS_DIALOG_AUTO): control {id:#x} clicked"
-                    );
-                    crate::faked::hit_dyn("dialog-auto", "user32", name);
-                    super::PostMessageW(ctx, h, WM_COMMAND, id & 0xffff, button); // BN_CLICKED = 0
-                    clicked = Some(crate::idle::clock_ns());
-                }
-                None if strict => {
-                    unanswered = Some(crate::idle::clock_ns());
-                }
-                None => {
-                    log::warn!("dialog|{name}: shown, waiting for the user");
-                }
-            }
+            (clicked, unanswered) = show(ctx, rules, strict, name, dlg, canvas);
             continue;
         }
-        let late = |t: &u64| crate::idle::clock_ns().saturating_sub(*t) > AUTO_END_WITHIN_NS;
         if clicked.as_ref().is_some_and(late) {
             fail(name, "it didn't end after its auto-answer click");
             break -1;
@@ -333,6 +336,12 @@ fn modal_loop(
             super::PeekMessageA(ctx, msg(), HWND::null(), 0, 0, PM_REMOVE)
         };
         if !got {
+            // Wine: "ShowWindow the first time the queue goes empty".
+            if !shown {
+                shown = true;
+                (clicked, unanswered) = show(ctx, rules, strict, name, dlg, canvas);
+                continue;
+            }
             if canvas {
                 super::dialog_canvas::paint_if_dirty(ctx);
             }
@@ -351,7 +360,7 @@ fn modal_loop(
         let Some(mut m) = msg().read(&ctx.memory) else {
             break -1;
         };
-        if canvas {
+        if canvas && shown {
             // (The host's input re-addressed to the dialog drawn in the canvas.)
             match super::dialog_canvas::route(ctx, dlg, &m) {
                 super::dialog_canvas::Route::Keep => {}
@@ -382,12 +391,61 @@ fn modal_loop(
                 super::DispatchMessageA(ctx, msg());
             }
         }
+        // Wine: a WM_TIMER dispatched before the queue first went empty shows the dialog too
+        // (dialog.c's test_timer_message: the first timer sees it hidden, what it posts sees
+        // it shown).
+        if !shown
+            && m.message == WM_TIMER
+            && super::wnd::is_window(dlg)
+            && super::dialog::ended(dlg).is_none()
+        {
+            shown = true;
+            (clicked, unanswered) = show(ctx, rules, strict, name, dlg, canvas);
+        }
     };
     crate::kernel32::lock()
         .process_heap
         .free(&mut ctx.memory, msg_at);
-    if canvas {
+    if canvas && shown {
         super::dialog_canvas::end(ctx, dlg);
     }
     result
+}
+
+/// Shows the dialog (Wine: DIALOG_DoDialogBox's ShowWindow, the first time its queue goes empty
+/// or after its first WM_TIMER), draws it in the canvas when that's wanted, and applies
+/// THESEUS_DIALOG_AUTO's rules: (when a rule's click was posted, when strict mode's wait for an
+/// unanswered dialog to end began).
+fn show(
+    ctx: &mut Context,
+    rules: &[Rule],
+    strict: bool,
+    name: &str,
+    dlg: u32,
+    canvas: bool,
+) -> (Option<u64>, Option<u64>) {
+    let h = HWND::from_raw(dlg);
+    if !super::IsWindowVisible(ctx, h) {
+        super::ShowWindow(ctx, h, SW_SHOWNORMAL);
+    }
+    // (Under THE SWITCH's real mode the dialog is drawn in the canvas: dialog_canvas.)
+    if canvas {
+        super::dialog_canvas::begin(ctx, dlg);
+    }
+    let target = rules.iter().find_map(|r| rule_target(ctx, r, name, dlg));
+    match target {
+        Some((id, button)) => {
+            log::warn!(
+                "dialog|{name}: auto-answered (THESEUS_DIALOG_AUTO): control {id:#x} clicked"
+            );
+            crate::faked::hit_dyn("dialog-auto", "user32", name);
+            super::PostMessageW(ctx, h, WM_COMMAND, id & 0xffff, button); // BN_CLICKED = 0
+            (Some(crate::idle::clock_ns()), None)
+        }
+        None if strict => (None, Some(crate::idle::clock_ns())),
+        None => {
+            log::warn!("dialog|{name}: shown, waiting for the user");
+            (None, None)
+        }
+    }
 }

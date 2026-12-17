@@ -126,6 +126,7 @@ mod ddb_bits;
 pub use ddb_bits::*;
 pub(crate) mod draw_clip;
 mod refusals;
+mod shape_refusals;
 #[cfg(test)]
 mod tests_blt_rop;
 #[cfg(test)]
@@ -138,7 +139,10 @@ mod tests_ddb_bits;
 mod tests_metafile_clip;
 #[cfg(test)]
 mod tests_mono_blit;
+#[cfg(test)]
+mod tests_shape_refusals;
 pub use refusals::*;
+pub use shape_refusals::*;
 mod clip;
 pub use clip::*;
 mod brush;
