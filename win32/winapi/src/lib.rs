@@ -48,6 +48,8 @@ pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
 pub mod d3dim;
+// Moved to win32/winapi_d3dx9 (its own crate in the next commit); this keeps the move commit building.
+#[path = "../../winapi_d3dx9/src/d3dx9_27/mod.rs"]
 pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
