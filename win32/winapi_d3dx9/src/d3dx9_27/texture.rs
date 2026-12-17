@@ -2382,3 +2382,120 @@ pub fn D3DXCreateBuffer(ctx: &mut Context, NumBytes: u32, ppBuffer: u32) -> u32 
     }
     S_OK
 }
+
+/// HRESULT D3DXCreateCubeTexture(device, size, miplevels, usage, format, pool, texture). Wine:
+/// dlls/d3dx9_36/texture.c D3DXCreateCubeTexture: D3DERR_INVALIDCALL for a NULL device or out
+/// pointer; the size, levels and format fixed up by D3DXCheckCubeTextureRequirements
+/// (check_cube_requirements); then the device's CreateCubeTexture.
+#[win32_derive::dllexport]
+pub fn D3DXCreateCubeTexture(
+    ctx: &mut Context,
+    pDevice: u32,
+    Size: u32,
+    MipLevels: u32,
+    Usage: u32,
+    Format: u32,
+    Pool: u32,
+    ppCubeTexture: u32,
+) -> u32 {
+    note("D3DXCreateCubeTexture");
+    if pDevice == 0 || ppCubeTexture == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    match create_cube_texture(ctx, pDevice, Size, MipLevels, Usage, Format, Pool) {
+        Ok(t) => {
+            ctx.memory.write::<u32>(ppCubeTexture, t);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+// provenance: wine-informed dlls/d3dx9_36/texture.c D3DXFillVolumeTexture
+/// Every level of volume texture `texture` filled from `function(coord, texel_size)` giving
+/// (r, g, b, a) for each texel's centre (Wine: dlls/d3dx9_36/texture.c D3DXFillVolumeTexture's
+/// behaviour: D3DERR_INVALIDCALL for an index, compressed or unknown format, or a level that
+/// won't lock).
+pub(super) fn fill_volume_texture(
+    ctx: &mut Context,
+    texture: u32,
+    mut function: impl FnMut(&mut Context, [f32; 3], [f32; 3]) -> [f32; 4],
+) -> u32 {
+    let Some(o) = object(texture) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if o.kind != Some(Kind::VolumeTexture) {
+        return D3DERR_INVALIDCALL;
+    }
+    let (count, _) = levels(&o);
+    for m in 0..count {
+        let Some(volume) = sub(&o, 0, m) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let Some([format, _, _, _, w, h, depth]) = volume_desc(ctx, volume) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let Some(d) = pixel::from_d3dformat(format).map(pixel::desc) else {
+            return D3DERR_INVALIDCALL;
+        };
+        if d.index() || d.compressed() {
+            return D3DERR_INVALIDCALL;
+        }
+        let Ok([row, slice, bits]) = lock_box(ctx, volume, None) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let size = [1.0f32 / w as f32, 1.0f32 / h as f32, 1.0f32 / depth as f32];
+        for z in 0..depth {
+            let cz = (z as f32 + 0.5f32) / depth as f32;
+            for y in 0..h {
+                let cy = (y as f32 + 0.5f32) / h as f32;
+                for x in 0..w {
+                    let cx = (x as f32 + 0.5f32) / w as f32;
+                    let v = function(ctx, [cx, cy, cz], size);
+                    let px = pixel::encode_full(&d, v);
+                    let at = bits
+                        .wrapping_add(z.wrapping_mul(slice))
+                        .wrapping_add(y.wrapping_mul(row))
+                        .wrapping_add(x.wrapping_mul(d.bpp));
+                    guest::write_bytes(
+                        &mut ctx.memory,
+                        at,
+                        px.get(..d.bpp as usize).unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        d3d9::IDirect3DVolume9::UnlockBox(ctx, volume);
+    }
+    S_OK
+}
+
+/// HRESULT D3DXFillVolumeTexture(texture, function, data). Wine: dlls/d3dx9_36/texture.c
+/// D3DXFillVolumeTexture: D3DERR_INVALIDCALL for a NULL texture or function, or a level of an
+/// index, compressed or unknown format; `function(out, texcoord, texelsize, data)`
+/// (LPD3DXFILL3D, stdcall) for every texel of every level, its D3DXVECTOR4 written in the
+/// level's format.
+#[win32_derive::dllexport]
+pub fn D3DXFillVolumeTexture(ctx: &mut Context, pTexture: u32, pFunction: u32, pData: u32) -> u32 {
+    note("D3DXFillVolumeTexture");
+    if pTexture == 0 || pFunction == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    // out (16 bytes), texcoord (12), texelsize (12).
+    let s = Scratch::new(ctx);
+    let (out, coord, size) = (
+        s.addr(),
+        s.addr().wrapping_add(16),
+        s.addr().wrapping_add(28),
+    );
+    let f = ctx.indirect32(pFunction);
+    let hr = fill_volume_texture(ctx, pTexture, |ctx, c, sz| {
+        ctx.memory.write(coord, c.map(f32::to_bits));
+        ctx.memory.write(size, sz.map(f32::to_bits));
+        ctx.memory.write(out, [0u32; 4]);
+        ctx.call_guest(f, &[out, coord, size, pData]);
+        ctx.memory.read::<[u32; 4]>(out).map(f32::from_bits)
+    });
+    s.done(ctx);
+    hr
+}
