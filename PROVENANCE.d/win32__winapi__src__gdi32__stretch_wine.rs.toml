@@ -9,4 +9,4 @@ introduced_by = ["c705c0db"]
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
-note = "contained; bitmap.rs (Apache, pixel I/O only) calls plan, plan_put, run_rows, fold_pixel and stretch_dibits_coords"
+note = "contained; bitmap.rs (wine-informed, with SetDIBitsToDevice, SetDIBits and pal_indices_table a partial wine-port: see its own entry) calls plan, plan_put, run_rows, fold_pixel and stretch_dibits_coords"

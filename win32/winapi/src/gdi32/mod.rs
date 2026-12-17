@@ -116,7 +116,13 @@ mod clip_region;
 #[cfg(test)]
 mod tests_bounds;
 #[cfg(test)]
+mod tests_decode_rle;
+#[cfg(test)]
 mod tests_region_create;
+#[cfg(test)]
+mod tests_set_dibits;
+#[cfg(test)]
+mod tests_set_dibits_to_device;
 #[cfg(test)]
 mod tests_system_palette;
 #[cfg(test)]
