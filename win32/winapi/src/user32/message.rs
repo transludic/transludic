@@ -2126,7 +2126,10 @@ pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
     // on the window's thread, and every window here is the main thread's
     // (GetWindowThreadProcessId): a WM_DESTROY handler a worker's SendMessage or DestroyWindow
     // ran quits the main thread's loop, as there.
-    if ctx.thread_id != MAIN_THREAD_ID && !in_window_procedure() {
+    let own_loop = ctx.thread_id != MAIN_THREAD_ID && !in_window_procedure();
+    // Who asked the program to end, after which messages (deusex-web issue 1858).
+    crate::crash::note_quit_posted(ctx, nExitCode, !own_loop);
+    if own_loop {
         let posted = thread_messages(); // (lock order: see THREAD_QUIT)
         let mut quit = THREAD_QUIT
             .lock()
