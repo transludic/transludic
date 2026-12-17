@@ -315,6 +315,7 @@ unsafe impl Sync for StaticState {}
 static STATE: StaticState = StaticState(OnceCell::new());
 
 pub fn state() -> &'static State {
+    crate::gil::check_held("user32 state");
     STATE.0.get_or_init(|| State {
         window: Default::default(),
         wndclass: Default::default(),

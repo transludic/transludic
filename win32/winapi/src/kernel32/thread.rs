@@ -136,9 +136,11 @@ pub fn thread_alive(id: u32) -> bool {
 }
 
 /// Threads that TerminateThread ended from another thread and that haven't stopped yet (their
-/// ids). Threads take turns (gil.rs), so the target isn't running when it's terminated: the
-/// caller does what others can see at once (`terminate_other`), and the target stops for good
-/// at its next resume point (`stop_if_terminated`), running no more of its code.
+/// ids). When threads take turns (gil.rs, the default), the target isn't running when it's
+/// terminated: the caller does what others can see at once (`terminate_other`), and the target
+/// stops for good at its next resume point (`stop_if_terminated`), running no more of its code.
+/// In parallel mode the target may be running its own code: it stops only at its next winapi
+/// call (faked!, `terminate_other`).
 static TERMINATED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 /// TERMINATED's length: none, the common case, costs one load per resume point.
 static TERMINATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -151,6 +153,12 @@ static TERMINATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// TerminateThread doesn't notify DLLs or free the initial stack).
 // provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread), kill_thread
 pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
+    if crate::gil::parallel() {
+        crate::faked::faked!(
+            "kernel32",
+            "TerminateThread (THESEUS_THREADS=parallel): the target's handle is signalled while it may still run its own code; it stops at its next winapi call, so a call-free loop never stops (the interpreter has no safepoint)"
+        );
+    }
     let was_suspended = match kernel32::lock().objects.get_mut(handle) {
         Some(Object::Thread(t)) => std::mem::replace(&mut t.suspend, 0) > 0,
         _ => false,
@@ -975,8 +983,10 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
     prev
 }
 
-/// Threads with a suspend count above 0: none, the common case, costs one load per hand-over.
-pub(super) static SUSPENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// Threads with a suspend count above 0: none, the common case, costs one load per hand-over
+// (and per loop head of code translated for parallel threads, which stops at its next one:
+// gil::safepoint).
+pub(super) use runtime::interrupt::SAFEPOINT_REQUESTS as SUSPENDED;
 
 /// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
 pub fn self_suspended() -> bool {
@@ -992,9 +1002,10 @@ pub fn self_suspended() -> bool {
         .any(|(_, o)| matches!(o, Object::Thread(t) if t.id == id && t.suspend > 0))
 }
 
-/// The count goes up. Threads take turns (gil.rs), so another thread isn't running now: it
-/// stays where it is (in a wait, or waiting for its turn) until ResumeThread brings the count
-/// back to 0. A thread suspending itself hands the turn over now. Returns the previous count.
+/// The count goes up. When threads take turns (gil.rs, the default), another thread isn't
+/// running now: it stays where it is (in a wait, or waiting for its turn) until ResumeThread
+/// brings the count back to 0. In parallel mode it may be running: it stops at its next winapi
+/// call or translated loop head (gil::safepoint), not at once (faked!). A thread suspending itself hands the turn over now. Returns the previous count.
 /// (The Dark Engine's worker threads suspend themselves when told to stop.) A child process's
 /// thread handle keeps its own count (child.rs).
 // Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
@@ -1028,6 +1039,12 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             return u32::MAX;
         }
     };
+    if !own && crate::gil::parallel() {
+        crate::faked::faked!(
+            "kernel32",
+            "SuspendThread of another thread (THESEUS_THREADS=parallel): it returns while the target still runs; the target stops at its next winapi call or translated loop head, never inside the interpreter (no safepoint there)"
+        );
+    }
     if prev == 0 {
         SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
