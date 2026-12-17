@@ -302,7 +302,18 @@ pub fn ExtCreatePen(
             } else {
                 client_hatch
             };
-            let readable = ptr != 0 && crate::guest::bytes(&ctx.memory, ptr, 40).is_some();
+            // Wine: dlls/win32u/dib.c copy_packed_dib -> bitmapinfo_from_user_bitmapinfo:
+            // usage past DIB_PAL_INDICES, a header that isn't core/>=40 bytes, or one
+            // is_valid_dib_format(allow_compression FALSE) refuses fails the pen (NtGdiExtCreatePen
+            // `invalid`: ERROR_INVALID_PARAMETER).
+            let readable = ptr != 0
+                && crate::guest::bytes(&ctx.memory, ptr, 40).is_some()
+                && color <= 2
+                && super::extra::dib_header(&ctx.memory, ptr).is_some_and(|h| {
+                    h.valid_format(false)
+                        && (color != 2 || (h.bit_count == 1 && h.compression == 0))
+                })
+                && super::pattern::Pattern::of_packed_dib(&ctx.memory, ptr, color).is_some();
             if brush_style == BS_DIBPATTERN {
                 crate::kernel32::GlobalUnlock(ctx, client_hatch);
             }
