@@ -297,3 +297,5 @@ mod legacy_stubs;
 pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
+mod window_info;
+pub use window_info::*;
