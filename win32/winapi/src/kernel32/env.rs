@@ -48,7 +48,7 @@ pub fn GetEnvironmentStrings(ctx: &mut Context) -> u32 {
     crate::faked::faked!(
         kind: "differs",
         "kernel32",
-        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables (GetEnvironmentVariable finds them) aren't listed"
+        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables and the SystemRoot/SystemDrive/windir defaults (GetEnvironmentVariable finds them) aren't listed"
     );
     environment_copy(ctx, false)
 }
@@ -60,7 +60,7 @@ pub fn GetEnvironmentStringsW(ctx: &mut Context) -> u32 {
     crate::faked::faked!(
         kind: "differs",
         "kernel32",
-        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables (GetEnvironmentVariable finds them) aren't listed"
+        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables and the SystemRoot/SystemDrive/windir defaults (GetEnvironmentVariable finds them) aren't listed"
     );
     environment_copy(ctx, true)
 }
@@ -99,7 +99,21 @@ pub fn env_get(name: &str) -> Option<String> {
     {
         return v.clone();
     }
-    host::env_var(&format!("THESEUS_ENV_{name}"))
+    host::env_var(&format!("THESEUS_ENV_{name}")).or_else(|| system_default(&key))
+}
+
+/// The variables every Windows process starts with, by uppercase name: SystemDrive and
+/// SystemRoot (Wine: dlls/ntdll/unix/env.c add_dynamic_environment, "C:" and the Windows
+/// directory) and windir (Wine: loader/wine.inf.in, Session Manager\Environment
+/// "windir"="%SystemRoot%"). The Windows directory is this tree's (GetWindowsDirectory), so
+/// %SystemRoot% expands to what it returns (kernel32/tests/environ.c:599). A program's own
+/// SetEnvironmentVariable (even a delete) and THESEUS_ENV_ win over these.
+fn system_default(key: &str) -> Option<String> {
+    match key {
+        "SYSTEMDRIVE" => Some("C:".to_string()),
+        "SYSTEMROOT" | "WINDIR" => Some(super::wide::WINDOWS_DIR.to_string()),
+        _ => None,
+    }
 }
 
 /// What the program set (Some) or deleted (None), by the name as it spelled it: a child process

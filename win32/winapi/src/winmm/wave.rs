@@ -893,8 +893,8 @@ fn block_done(
     notify.send(ctx, HWO, MM_WOM::DONE as u32, addr);
 }
 
-/// One pass's finished blocks reported (wave_handover::report): all marked done, then a
-/// WOM_DONE each. Before an auto-reset CALLBACK_EVENT's event is set again, the turn is handed
+/// One pass's finished blocks reported (wave_handover::report): each marked done just before
+/// its own WOM_DONE. Before an auto-reset CALLBACK_EVENT's event is set again, the turn is handed
 /// over until the program took the last set, until PASS_CAP_MS elapsed from the pass's start;
 /// under THESEUS_VCLOCK (virtual time) no wait, a yield.
 // Wine: dlls/winmm/waveform.c WOD_PushData (WHDR_DONE per finished header, then

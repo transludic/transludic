@@ -858,13 +858,21 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
-    match delete_file(&name) {
+    let r = delete_file_w(&name, "DeleteFileW");
+    super::dirchanges::deliver(ctx);
+    r
+}
+
+/// DeleteFileW's work on a name: the file deleted and the change notified, or FALSE with the
+/// error set (`call` names the caller in the log).
+// Wine: dlls/kernelbase/file.c DeleteFileW
+fn delete_file_w(name: &str, call: &str) -> bool {
+    match delete_file(name) {
         Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
-            super::dirchanges::deliver(ctx);
             true
         }
-        Err(e) => ok_or_error(Err::<(), _>(e), "DeleteFileW", &name),
+        Err(e) => ok_or_error(Err::<(), _>(e), call, name),
     }
 }
 
@@ -926,6 +934,55 @@ pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName:
     r
 }
 
+/// MoveFileExA: MoveFileExW's work on the ANSI names (Wine: dlls/kernel32/file.c MoveFileExA ->
+/// kernelbase MoveFileWithProgressA/W). MOVEFILE_REPLACE_EXISTING replaces; WRITE_THROUGH needs
+/// nothing more here (moves complete at once); COPY_ALLOWED is ignored (logged: a rename the host
+/// refuses across file systems isn't retried as a copy); DELAY_UNTIL_REBOOT records the move for
+/// a reboot that never comes, so nothing moves; a NULL target deletes the file.
+// Wine: dlls/kernel32/file.c MoveFileExA
+#[win32_derive::dllexport]
+pub fn MoveFileExA(
+    ctx: &mut Context,
+    lpExistingFileName: Ptr<u8>,
+    lpNewFileName: Ptr<u8>,
+    dwFlags: u32,
+) -> bool {
+    let from = ctx.memory.read_str(lpExistingFileName.addr);
+    let to = (lpNewFileName.addr != 0).then(|| ctx.memory.read_str(lpNewFileName.addr));
+    let r = move_file_ex(&from, to.as_deref(), dwFlags);
+    super::dirchanges::deliver(ctx);
+    r
+}
+
+/// MoveFileEx's flags (Wine: dlls/kernelbase/file.c MoveFileWithProgressW).
+fn move_file_ex(from: &str, to: Option<&str>, flags: u32) -> bool {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const MOVEFILE_COPY_ALLOWED: u32 = 2;
+    const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
+    if flags & MOVEFILE_DELAY_UNTIL_REBOOT != 0 {
+        // Wine: add_boot_rename_entry (PendingFileRenameOperations), done at the next boot.
+        crate::faked::faked!(
+            "kernel32",
+            "MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT): succeeds without moving or recording (no reboot happens)"
+        );
+        return true;
+    }
+    // A NULL target deletes the source (Wine: MoveFileWithProgressW,
+    // `if (!dest) return DeleteFileW( source );`, after the DELAY_UNTIL_REBOOT check above).
+    let Some(to) = to else {
+        return delete_file_w(from, "MoveFileEx");
+    };
+    // Wine: MoveFileWithProgressW copies and deletes when the rename fails with
+    // STATUS_NOT_SAME_DEVICE and COPY_ALLOWED is set; here the host's rename error stands.
+    crate::faked::flags(
+        "kernel32",
+        "MoveFileEx",
+        flags,
+        &[(MOVEFILE_COPY_ALLOWED, "MOVEFILE_COPY_ALLOWED")],
+    );
+    move_file(from, to, flags & MOVEFILE_REPLACE_EXISTING != 0)
+}
+
 // Wine: dlls/kernelbase/file.c MoveFileExW -> MoveFileWithProgressW
 #[win32_derive::dllexport]
 pub fn MoveFileExW(
@@ -934,8 +991,9 @@ pub fn MoveFileExW(
     lpNewFileName: Ptr<u16>,
     dwFlags: u32,
 ) -> bool {
-    let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    let r = move_file(&from, &to, dwFlags & 1 != 0); // MOVEFILE_REPLACE_EXISTING
+    let from = wstr(ctx, lpExistingFileName);
+    let to = (lpNewFileName.addr != 0).then(|| wstr(ctx, lpNewFileName));
+    let r = move_file_ex(&from, to.as_deref(), dwFlags);
     super::dirchanges::deliver(ctx);
     r
 }
@@ -1263,6 +1321,38 @@ pub fn GetWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) ->
 #[win32_derive::dllexport]
 pub fn GetWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
     put_wstr(ctx, lpBuffer, uSize, WINDOWS_DIR)
+}
+
+/// GetSystemWindowsDirectoryA/W: the Windows directory (Wine: dlls/kernelbase/file.c
+/// GetSystemWindowsDirectoryW returns GetWindowsDirectoryW's; kernel32 file.c checks it the same
+/// way).
+// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryA
+#[win32_derive::dllexport]
+pub fn GetSystemWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {
+    GetWindowsDirectoryA(ctx, lpBuffer, uSize)
+}
+
+// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryW
+#[win32_derive::dllexport]
+pub fn GetSystemWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
+    GetWindowsDirectoryW(ctx, lpBuffer, uSize)
+}
+
+/// GetSystemWow64DirectoryA/W: this is a 32-bit Windows, not WoW64 (IsWow64Process says FALSE),
+/// so there's none: 0 with ERROR_CALL_NOT_IMPLEMENTED (Wine: dlls/kernelbase/file.c
+/// GetSystemWow64DirectoryA/W, !is_win64 && !is_wow64).
+// Wine: dlls/kernelbase/file.c GetSystemWow64DirectoryA
+#[win32_derive::dllexport]
+pub fn GetSystemWow64DirectoryA(_ctx: &mut Context, _lpBuffer: Ptr<u8>, _uSize: u32) -> u32 {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
+}
+
+// Wine: dlls/kernelbase/file.c GetSystemWow64DirectoryW
+#[win32_derive::dllexport]
+pub fn GetSystemWow64DirectoryW(_ctx: &mut Context, _lpBuffer: Ptr<u16>, _uSize: u32) -> u32 {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
 }
 
 #[win32_derive::dllexport]
