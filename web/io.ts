@@ -39,9 +39,14 @@ let memory: WebAssembly.Memory;
 let wrote = false;
 const log = (text: string) => postMessage({ log: text });
 
-const calls: Record<string, (...args: any[]) => Promise<boolean>> = {
-  read_file: (path: string, ptr: number, len: number, offset?: number) =>
-    files.read(path.replace(/^\//, ""), new Uint8Array(memory.buffer, ptr, len), offset),
+/** A call's answer: true (1) done, false (2) failed, or a code of its own (read_file's 3). */
+const calls: Record<string, (...args: any[]) => Promise<boolean | number>> = {
+  // `local`: 3 instead of waiting for a download (host fs::local_only): the program's thread then
+  // waits for it (fetch_file) with its turn handed to the others, and reads again (issue 1880).
+  read_file: (path: string, ptr: number, len: number, offset?: number, local?: boolean) =>
+    files.read(path.replace(/^\//, ""), new Uint8Array(memory.buffer, ptr, len), offset ?? 0, local === true),
+  // Wait until `len` bytes from `offset` (all of the file: len undefined) are here; nothing copied.
+  fetch_file: (path: string, offset: number, len?: number) => files.fetch(path.replace(/^\//, ""), offset, len),
   write_file: async (path: string, ptr: number, len: number) => {
     if (!wrote) {
       wrote = true;
@@ -59,12 +64,17 @@ const calls: Record<string, (...args: any[]) => Promise<boolean>> = {
   file_here: async (path: string) => files.isHere(path.replace(/^\//, "")),
 };
 
+/** The word a call's answer stores (host/src/wasm.rs send_sync). */
+function answerCode(ok: boolean | number): number {
+  return typeof ok === "number" ? ok : ok ? 1 : 2;
+}
+
 async function answer(call: Call) {
-  let ok = false;
+  let ok: boolean | number = false;
   try {
     ok = await calls[call.func]!(...call.args);
     // The program takes a failed read for a missing file (opfs.ts says why).
-    if (!ok && call.func === "read_file") {
+    if (ok === false && call.func === "read_file") {
       const [path, , len, offset] = call.args;
       console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed`);
     }
@@ -73,7 +83,7 @@ async function answer(call: Call) {
     log(`${call.func}(${call.args[0]}): ${e}\n`);
   }
   const word = new Int32Array(memory.buffer, call.retAddr, 1);
-  Atomics.store(word, 0, ok ? 1 : 2);
+  Atomics.store(word, 0, answerCode(ok));
   Atomics.notify(word, 0, 1);
 }
 

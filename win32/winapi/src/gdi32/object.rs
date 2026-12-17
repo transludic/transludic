@@ -434,6 +434,9 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // A new DC's brush, handed back by its first brush selection (before the lock: GetStockObject
     // takes it).
     let white = GetStockObject(ctx, Ok(GetStockObjectArg::WHITE_BRUSH));
+    // Likewise its pen, the stock BLACK_PEN (Wine: dlls/win32u/dc.c set_initial_dc_state;
+    // gdi32 tests gdiobj.c 60-63: the first pen selection answers it).
+    let black = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
     super::metafile::note_unrecorded(hdc, true);
     let state = &mut *gdi32::lock();
     if state.dcs.get(hdc).is_none() {
@@ -462,7 +465,7 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Pen(pen) => {
             let prev = dc.pen.0;
             dc.pen = (h, pen.clone());
-            prev
+            if prev.is_null() { black } else { prev }
         }
         // Wine: dlls/win32u/brush.c NtGdiSelectBrush: the previous brush (PatBlt fills with it).
         Object::Brush(_) => {

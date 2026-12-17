@@ -267,13 +267,14 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         // Set mode bx (bit 14: linear framebuffer, bit 15: don't clear).
         0x02 => {
             let bx = ctx.cpu.regs.get_bx();
-            super::idle::mode_set();
             if bx & 0x1ff < 0x100 {
+                super::idle::mode_set();
                 state()
                     .vga
                     .set_mode(bx as u8 & 0x7f, bx & 0x8000 == 0, &mut ctx.memory);
                 true
             } else if let Some((mode, width, height)) = mode_of(bx) {
+                super::idle::mode_set();
                 // Without bit 14: banked, through window A (4F05h).
                 let v = Vesa {
                     mode,

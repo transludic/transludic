@@ -1233,11 +1233,11 @@ fn new_gen(sh: &Shader, ps_key: PsKey, gl: bool) -> Gen<'_> {
             if let (op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
                 && d.reg.ty == reg::SAMPLER
             {
-                g.ps_key.tex_types[d.reg.num as usize & 15] = match dc.texture_type {
-                    3 => 1,
-                    4 => 2,
-                    _ => 0,
-                };
+                g.ps_key.tex_types[d.reg.num as usize & 15] = super::glsl::dcl_sampler_type(
+                    dc.texture_type as u32,
+                    d.reg.num as u32,
+                    &ps_key,
+                );
             }
         }
     }
