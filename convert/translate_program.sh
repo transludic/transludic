@@ -19,7 +19,7 @@ LAYOUT=$(realpath "$1"); D=$2; P=$3; shift 3
 # TC_LOGS=<dir>: where tc's logs go (default out/<dir>.logs).
 LOGS=${TC_LOGS:-$T/out/$D.logs}; mkdir -p "$LOGS"
 LDIR=$(dirname "$LAYOUT")
-# HAVE=<file>: where to list winapi's functions.
+# HAVE=<file>: where to list winapi's functions (every winapi crate's: convert/winapi_roots.py).
 HAVE=${HAVE:-$LOGS/winapi_have.txt}
 python3 -I "$C/winapi_have.py" "$T/win32/winapi/src" > "$HAVE"
 # OWN_WORKSPACE=1: the program's crates form a workspace of their own, out/<dir>/Cargo.toml (its

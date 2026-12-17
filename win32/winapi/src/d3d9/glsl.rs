@@ -1405,41 +1405,6 @@ pub(super) mod tests {
         assert_eq!(t.consts, 256); // relative addressing
     }
 
-    /// Shader model 3 I/O links by semantic, on real compiled bytecode (an fx_2_0 effect from
-    /// vkd3d-shader): COLOR1 in o1/v0, TEXCOORD3 in o2/v1, FOG in o3; texkill on one channel.
-    #[test]
-    fn sm3_io_by_semantic() {
-        use crate::d3dx9_27::fx::{Effect, PT_VERTEXSHADER};
-        let fx = Effect::parse(crate::d3dx9_27::tests::TINY3).unwrap();
-        let mut seen = 0;
-        for o in &fx.objects {
-            let Some(p) = o.param else { continue };
-            if o.data.len() < 4
-                || !matches!(
-                    fx.params[p].ty,
-                    PT_VERTEXSHADER | crate::d3dx9_27::fx::PT_PIXELSHADER
-                )
-            {
-                continue;
-            }
-            let sh = parse(&super::super::shader::tokens(&o.data)).unwrap();
-            if fx.params[p].ty == PT_VERTEXSHADER {
-                let g = vertex(&sh, VsKey::default()).unwrap().glsl;
-                assert!(g.contains("oPos = oT0;"), "{g}");
-                assert!(g.contains("d3d_c1 = oT1;"), "{g}");
-                assert!(g.contains("d3d_t3 = oT2;"), "{g}");
-                assert!(g.contains("d3d_fog = oT3.x;"), "{g}");
-            } else {
-                let g = pixel(&sh, PsKey::default()).unwrap().glsl;
-                assert!(g.contains("v0 = d3d_c1;"), "{g}");
-                assert!(g.contains("v1 = d3d_t3;"), "{g}");
-                assert!(g.contains(".x < 0.0) discard;"), "{g}");
-            }
-            seen += 1;
-        }
-        assert_eq!(seen, 2);
-    }
-
     pub(crate) fn ps11() -> Vec<u32> {
         vec![
             ps(1, 1),

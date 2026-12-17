@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reachability tiers of a crate's accepted implicit panics (audit-implicit-panics.py's list).
 
-Usage: audit-panic-tiers.py [--crate win32/winapi] [--entry <regex>] [--needs <api-needed.json>]
+Usage: audit-panic-tiers.py [--crate win32/winapi|win32/winapi_d3dx9] [--entry <regex>] [--needs <api-needed.json>]
                             [--tsv <file>] [--md <file>]
 
 For each key of <crate>/implicit-panics.accepted (file::function::category::code count  # why): the
@@ -42,6 +42,8 @@ import re
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "convert"))
+import winapi_roots  # noqa: E402
 spec = importlib.util.spec_from_file_location("aip", HERE / "audit-implicit-panics.py")
 aip = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(aip)
@@ -155,11 +157,18 @@ def main():
     crate = a.crate.strip("/")
     src_root = HERE / crate / "src"
     entry = re.compile(a.entry) if a.entry else None
+    # A winapi crate (win32/winapi, win32/winapi_d3dx9...): the reach graph is over every winapi
+    # crate's sources (convert/winapi_roots.py), the crate's own first, since a d3dx9_27 export
+    # reaches core functions and the other way round; the root-relative paths name the same
+    # modules in any of them. A path already seen (each crate's lib.rs) is the first root's.
+    roots = [src_root]
+    if crate == "win32/winapi" or crate.startswith("win32/winapi_"):
+        roots += [r for r in map(pathlib.Path, winapi_roots.checkout_roots(HERE)) if r != src_root]
 
     funcs_by_file, by_name, by_qual = {}, collections.defaultdict(list), {}
-    for path in sorted(src_root.rglob("*.rs")):
-        rel = str(path.relative_to(src_root))
-        if aip.is_test_file(rel):
+    for root, path in ((r, p) for r in roots for p in sorted(r.rglob("*.rs"))):
+        rel = str(path.relative_to(root))
+        if aip.is_test_file(rel) or rel in funcs_by_file:
             continue
         funcs, s, line_at = aip.scan_file(rel, path.read_text(errors="replace"))
         for f in funcs:

@@ -1,5 +1,5 @@
-# win32/winapi/src/d3dx9_27/surface.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/d3dx9_27/surface.rs"
+# win32/winapi_d3dx9/src/d3dx9_27/surface.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_d3dx9/src/d3dx9_27/surface.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["aligned_rect", "rect_invalid", "load_surface_from_memory", "D3DXIFF_BMP", "dds_pixel_format", "dds_header_ex", "dds_header", "TGA_FORMATS", "closest", "types_match_pub", "save_pixels", "save_surface", "save_surface_locked"]

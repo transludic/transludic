@@ -1021,6 +1021,7 @@ pub fn GetTempFileNameA(
         z.push(0);
         crate::guest::write_bytes(&mut ctx.memory, lpTempFileName, &z);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 
@@ -1048,6 +1049,7 @@ pub fn GetTempFileNameW(
         // MAX_PATH units, as Wine's swprintf bound.
         put_wstr(ctx, lpTempFileName, 260, &name);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 

@@ -117,7 +117,11 @@ pub fn strict() -> bool {
         Some(_) => true,
         // Off until the games' baselines (deusex-web <game>/strict.accepted) are wired into
         // their launchers; then natively on (DEFAULT_STRICT).
-        None => DEFAULT_STRICT && !cfg!(target_family = "wasm") && !cfg!(test),
+        None => {
+            DEFAULT_STRICT
+                && !cfg!(target_family = "wasm")
+                && !cfg!(any(test, feature = "test-util"))
+        }
     })
 }
 
@@ -249,8 +253,11 @@ impl<const N: usize> Default for Sites<N> {
 }
 
 /// A faked feature at a fixed site: `faked!(area, what)` (kind "faked"), or
-/// `faked!(kind: "flag", area, what)`. One atomic add per hit after the first.
-macro_rules! faked {
+/// `faked!(kind: "flag", area, what)`. One atomic add per hit after the first. Exported (as
+/// `faked::faked`) for the split-out DLL crates (win32/winapi_d3dx9).
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __faked {
     (kind: $kind:expr, $area:expr, $what:expr) => {{
         static SITE: $crate::faked::Site = $crate::faked::Site::new($kind, $area, $what);
         $crate::faked::hit(&SITE);
@@ -260,7 +267,7 @@ macro_rules! faked {
         $crate::faked::hit(&SITE);
     }};
 }
-pub(crate) use faked;
+pub use crate::__faked as faked;
 
 /// From `#[dllexport]`'s wrapper of a builtin whose body is a stub (win32-derive's stub kind
 /// EXPLICIT or IGNORES): `site` is the wrapper's own.

@@ -51,7 +51,7 @@ const POINT: u32 = 2;
 fn setup() -> Context {
     let ctx = context();
     crate::kernel32::init_state(0, 0..0);
-    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+    crate::kernel32::lock().process_heap = crate::Heap::new(0x9000, 0x6000);
     ctx
 }
 

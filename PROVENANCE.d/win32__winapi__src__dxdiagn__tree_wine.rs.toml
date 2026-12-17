@@ -1,0 +1,12 @@
+# win32/winapi/src/dxdiagn/tree_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/dxdiagn/tree_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["system_info", "display_device"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/dxdiagn/provider.c build_systeminfo_tree, fill_language_information, fill_datetime_information, fill_os_string_information, fill_processor_information, fill_display_information_d3d, vendor_id_to_manufacturer_string"]
+introduced_by = ["crysdx-fixes"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "DxDiag_SystemInfo's and a display device's property lists and formatting, contained; dxdiagn.rs gathers the inputs from kernel32 and d3d9 and only calls these (Crysis dxdiagn lane, 2026-12-16)"
