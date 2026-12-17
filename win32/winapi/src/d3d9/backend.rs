@@ -2400,7 +2400,9 @@ impl Backend {
                 });
                 let mut key = glsl::VsKey::default();
                 let r = &st.render_states;
-                if r[rs::FOGENABLE] != 0 && r[rs::FOGTABLEMODE] != 0 {
+                if r.get(rs::FOGENABLE).is_some_and(|&v| v != 0)
+                    && r.get(rs::FOGTABLEMODE).is_some_and(|&v| v != 0)
+                {
                     key.fog_src =
                         glsl::fog_coord(&st.transforms.get(&3).copied().unwrap_or(super::IDENTITY));
                 }
