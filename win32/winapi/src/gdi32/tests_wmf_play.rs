@@ -452,3 +452,25 @@ fn play_meta_file_record_draws_and_creates() {
         },
     );
 }
+
+/// EnumMetaFile with an lpEnumFunc that isn't code (NULL, or an address nothing was loaded at):
+/// Windows faults calling it; here it is refused, FALSE, as EnumEnhMetaFile's walker does,
+/// instead of panicking the runtime. Review of gdiwmf f0b2ece8: indirect32 panicked.
+#[test]
+fn enum_metafile_with_a_callback_that_isnt_code() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::enum_metafile_with_a_callback_that_isnt_code"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hmf = wmf(ctx, &wmf_bytes(1, &state_records()));
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            for proc_ in [0, 0x0123_4560] {
+                assert!(!gdi32::EnumMetaFile(ctx, dc, hmf, proc_, 0), "{proc_:#x}");
+            }
+        },
+    );
+}

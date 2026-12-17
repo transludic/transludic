@@ -3,9 +3,12 @@
 //! unit). PlayMetaFile and EnumMetaFile walk a metafile's records with a handle table in guest
 //! memory, and PlayMetaFileRecord plays one record. It plays the records whose GDI call exists
 //! here: the DC-state setters, the mapping, SaveDC/RestoreDC, clipping, objects, palettes and
-//! regions, MoveTo/LineTo, Rectangle, PatBlt, SetPixel, text, and the DIB blits. A record whose
-//! call doesn't exist here (Arc, Ellipse, Polygon, the region fills, ...) is logged (faked!) and
-//! answers TRUE, as Wine's unimplemented ones do. SetWinMetaFileBits turns a WMF into an EMF by
+//! regions, MoveTo/LineTo, Rectangle, PatBlt, SetPixel, text, and the DIB blits
+//! (META_DIBBITBLT, META_DIBSTRETCHBLT, META_STRETCHDIB, META_SETDIBTODEV). A record whose call
+//! doesn't exist here (Arc, Ellipse, Polygon, the region fills, ...) is logged (faked!) and
+//! answers TRUE, as Wine's unimplemented ones do. META_BITBLT and META_STRETCHBLT (the old
+//! device-dependent-bitmap blits, which Wine plays through CreateBitmap and a memory DC) are
+//! skipped the same way: logged (faked!) each time they are met, TRUE. SetWinMetaFileBits turns a WMF into an EMF by
 //! playing it on an EMF DC.
 //! dlls/gdi32/metafile.c PlayMetaFile, EnumMetaFile, PlayMetaFileRecord, MF_AddHandle,
 //! bitmap_info_size, MF_Play_MetaCreateRegion, MF_Play_MetaExtTextOut; dlls/gdi32/enhmetafile.c
@@ -416,7 +419,16 @@ pub fn EnumMetaFile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ, proc_: u32, data:
         if rd16(ctx, mr.wrapping_add(4)) == rt::EOF {
             break;
         }
-        let f = ctx.indirect32(proc_);
+        let Some(f) = ctx.try_indirect32(proc_) else {
+            // Windows faults calling it (as EnumEnhMetaFile's walker, emf_play.rs).
+            crate::faked::faked!(
+                kind: "refused",
+                "gdi32",
+                "EnumMetaFile with a callback that isn't code: FALSE (Windows faults)"
+            );
+            result = false;
+            break;
+        };
         if ctx.call_guest(f, &[hdc.to_raw(), l.ht, mr, l.handles, data]) == 0 {
             result = false;
             break;
