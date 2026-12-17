@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // provenance: clean
-// Issue 1945: written against Microsoft d3dx9_34's own output (deusex-web
+// Issue 1945: written from Microsoft d3dx9_34's observed output (deusex-web
 // tools/wineprobe/d3dx9_disasm.ms-d3dx9_34.txt) and the D3D9 bytecode format (opcode, register
-// type and usage numbers are ABI facts); not translated from Wine or vkd3d.
+// type and usage numbers are ABI facts).
 
 //! D3DXDisassembleShader: the text Microsoft's d3dx9 writes for a vs_1_1, vs_2_0, vs_2_x,
 //! vs_3_0, ps_2_0, ps_2_x or ps_3_0 shader, byte for byte as d3dx9_34 (Crysis's) writes it:
@@ -144,7 +144,7 @@ fn swizzle(t: u32) -> String {
     if sw == 0xe4 {
         return String::new();
     }
-    let all: Vec<char> = (0..4).map(|i| comp(sw >> (i * 2))).collect();
+    let all: Vec<char> = (0..4u32).map(|i| comp(sw >> i.wrapping_mul(2))).collect();
     if all.windows(2).all(|p| p.first() == p.last()) {
         format!(".{}", comp(sw))
     } else {
@@ -376,7 +376,7 @@ fn usage(u: u32) -> &'static str {
 /// Instruction slots: (texture, arithmetic) of one instruction, as Microsoft's count has them
 /// (measured per instruction and version against d3dx9_34: the probe's slot table).
 fn slots(s: Shader, op: u32, predicated: bool) -> (u32, u32) {
-    let arith = match op {
+    let arith: u32 = match op {
         OP_DCL | OP_DEF | OP_DEFI | OP_DEFB | OP_LABEL => return (0, 0),
         OP_TEX => return (1, 0),
         OP_TEXLDL => return (2, 0),
@@ -391,7 +391,7 @@ fn slots(s: Shader, op: u32, predicated: bool) -> (u32, u32) {
         OP_ENDREP | OP_ENDLOOP => 2,
         _ => 1,
     };
-    (0, arith + u32::from(predicated))
+    (0, arith.saturating_add(u32::from(predicated)))
 }
 
 // ---- floats ----
@@ -421,7 +421,7 @@ fn fmt_float(v: f32) -> String {
         let sign = if exp < 0 { '-' } else { '+' };
         format!("{}e{sign}{:03}", strip(mantissa), exp.unsigned_abs())
     } else {
-        let decimals = usize::try_from(8 - exp).unwrap_or(0);
+        let decimals = usize::try_from(8i32.saturating_sub(exp)).unwrap_or(0);
         strip(&format!("{:.*}", decimals, f64::from(v)))
     }
 }
