@@ -294,11 +294,22 @@ pub fn UTRegister(
 #[win32_derive::dllexport]
 pub fn UTUnRegister(_ctx: &mut Context, _hModule: u32) {}
 
+/// ThunkConnect32: the 32-bit half of a Win95 flat thunk (a thunk-compiler DLL such as Red
+/// Alert's THIPX32.DLL, whose DllMain calls it) connecting to its 16-bit DLL. There is no 16-bit
+/// code here, so the 16-bit side never loads; Windows 9x and Wine then return 0 and the DLL's
+/// DllMain fails, which takes the program down with it (issue 1902: RA95.EXE imports
+/// THIPX32.DLL). Here the connection succeeds without a 16-bit side instead (faked!): for a
+/// 32-to-16 thunk ("LS01") the QT_Thunk and FT_Prolog relay stubs in its thunk data, which
+/// Win9x/Wine point at the 16-bit targets, are written as `xor eax, eax; ret`, so every call
+/// through the thunk returns 0 (the 16-bit function's AX: Red Alert's _IPX_Initialise then
+/// reports no IPX). A 16-to-32 thunk ("SL01") has nothing to write. Bad magic: 0, as Wine.
 // provenance: wine-informed dlls/krnl386.exe16/thunk.c ThunkConnect32
-// Wine: dlls/krnl386.exe16/thunk.c ThunkConnect32
+// Wine: dlls/krnl386.exe16/thunk.c ThunkConnect32 (magic "SL01"/"LS01", ERR + 0 otherwise;
+// struct ThunkDataLS32 offsetQTThunk at 0x1C, offsetFTProlog at 0x20; _write_qtthunk,
+// _write_ftprolog)
 #[win32_derive::dllexport]
 pub fn ThunkConnect32(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     TD: u32,
     thunkfun16: u32,
     module16: u32,
@@ -306,16 +317,60 @@ pub fn ThunkConnect32(
     hmod32: u32,
     dwReason: u32,
 ) -> u32 {
-    crate::unimplemented_call!(
-        "kernel32!ThunkConnect32",
-        0u32,
-        TD,
-        thunkfun16,
-        module16,
-        module32,
-        hmod32,
-        dwReason
-    )
+    let _ = (thunkfun16, hmod32);
+    let name = |ctx: &Context, p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_str(p).to_string()
+        }
+    };
+    let (m16, m32) = (name(ctx, module16), name(ctx, module32));
+    let Some(magic) = crate::guest::bytes(&ctx.memory, TD, 4).map(|b| b.to_vec()) else {
+        crate::guest::bad_pointer("ThunkConnect32", TD);
+        return 0;
+    };
+    let ls = match magic.as_slice() {
+        b"LS01" => true,
+        b"SL01" => false,
+        _ => {
+            log::error!("ThunkConnect32({m32:?} -> {m16:?}): invalid magic {magic:02x?}");
+            return 0;
+        }
+    };
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    if dwReason != DLL_PROCESS_ATTACH {
+        return 1;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "ThunkConnect32: no 16-bit side (16-bit DLLs don't load): connects anyway, calls through a 32-to-16 thunk return 0 (Win9x/Wine fail the connection)"
+    );
+    log::warn!("ThunkConnect32: {m32:?} -> {m16:?} connected without its 16-bit side");
+    if ls {
+        // xor eax, eax; ret
+        const RETURN_0: [u8; 3] = [0x31, 0xc0, 0xc3];
+        for field in [0x1c_u32, 0x20] {
+            let offset = crate::guest::bytes(&ctx.memory, TD.wrapping_add(field), 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes);
+            // (A relay inside the thunk data's page: the thunk compiler places it right after
+            // the structure.)
+            match offset {
+                Some(o) if (0x24..0x1000).contains(&o) => {
+                    if !crate::guest::write_bytes(&mut ctx.memory, TD.wrapping_add(o), &RETURN_0) {
+                        crate::guest::bad_pointer("ThunkConnect32", TD.wrapping_add(o));
+                        return 0;
+                    }
+                }
+                _ => {
+                    log::error!("ThunkConnect32({m32:?}): relay offset {offset:x?} at +{field:#x}");
+                    return 0;
+                }
+            }
+        }
+    }
+    1
 }
 
 /// GetHandleInformation: TRUE for an open handle, its HANDLE_FLAG_* in *lpdwFlags when that

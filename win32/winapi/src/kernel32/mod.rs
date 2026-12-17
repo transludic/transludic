@@ -176,6 +176,8 @@ mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
+mod tests_heapwalk;
+#[cfg(test)]
 mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
@@ -229,6 +231,8 @@ mod tests_teblocale;
 mod tests_terminate;
 #[cfg(test)]
 mod tests_threadcp;
+#[cfg(test)]
+mod tests_thunkconnect;
 #[cfg(test)]
 mod tests_tlj3;
 #[cfg(test)]

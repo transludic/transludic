@@ -35,6 +35,8 @@ class SyncFileH {
   async getFile() { return new File([this.data], this.name); }
   async createSyncAccessHandle() {
     const f = this;
+    fs.syncOpens++;
+    fs.syncOpen++;
     const resize = (n) => { const d = new Uint8Array(n); d.set(f.data.subarray(0, n)); f.data = d; };
     // (Safari before 16.4: getSize, truncate, flush and close return promises.)
     const later = (f) => (fs.syncPromises ? (...a) => new Promise((ok) => ok(f(...a))) : f);
@@ -44,6 +46,11 @@ class SyncFileH {
         if (n > fs.quota) throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
         resize(n);
       }),
+      read(into, { at = 0 } = {}) {
+        const part = f.data.subarray(at, at + into.length);
+        into.set(part);
+        return part.length;
+      },
       write(bytes, { at = 0 } = {}) {
         const n = fs.shortWrite ? 0 : Math.max(0, Math.min(bytes.length, fs.quota - at));
         if (at + n > f.data.length) resize(at + n);
@@ -51,7 +58,7 @@ class SyncFileH {
         return n;
       },
       flush: later(() => {}),
-      close: later(() => {}),
+      close: later(() => { fs.syncOpen--; }),
     };
   }
 }
@@ -174,7 +181,7 @@ function reset() {
   fs.getFileDelay = 0;
   fs.writeDelay = 0;
   fs.writes = 0;
-  Object.assign(fs, { noOpfs: false, syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0 });
+  Object.assign(fs, { noOpfs: false, syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0, syncOpens: 0, syncOpen: 0 });
   Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
@@ -527,6 +534,66 @@ await test("no OPFS (private browsing): the files open in memory, reads and save
   await files.downloadAll(() => {}).catch(() => (threw = true));
   assert(threw, "Download for offline refused");
   assert(!(await fs.root.getDirectoryHandle("game").then(() => true, () => false)), "nothing in the (failing) OPFS");
+});
+
+// Issue 1880: a read that waits for a download held the program thread's turn, so its waveOut
+// thread starved. A local read (host fs::local_only) answers WOULD_WAIT at once instead; the
+// thread waits in fetch with its turn handed over, then reads what came without the network.
+await test("a local read of bytes not here would wait; fetch brings them and it then reads locally", async () => {
+  reset();
+  game({ "big.u": 3 << 20, "small.bin": 5000 });
+  const files = await open();
+  for (const [path, at, len] of [["big.u", CHUNK + 5, 1000], ["big.u", 0, 2 << 20], ["small.bin", 10, 100]]) {
+    const into = new Uint8Array(len);
+    assert((await files.read(path, into, at, true)) === 3, `${path}@${at}: would wait`);
+    assert(await files.fetch(path, at, len), `${path}@${at}: fetched`);
+    const asked = server.log.length;
+    const r = await files.read(path, into, at, true);
+    const want = server.files.get(path).subarray(at, at + len);
+    assert(r === true && into.every((v, i) => v === want[i]), `${path}@${at}: read locally after the fetch (${r})`);
+    assert(server.log.length === asked, `${path}@${at}: without asking the server again`);
+  }
+  // The whole file (an open of a small one).
+  assert(await files.fetch("small.bin", 0), "whole fetched");
+  assert(files.stats.netWaits >= 3, `the fetches' waits are counted (${files.stats.netWaits})`);
+});
+
+// Issue 1880 review: a fetch waits for the pieces not here and copies nothing; it allocated and
+// filled a buffer the size of the whole read (a 40 MB read: 40 MB more at once on an iPad).
+await test("a fetch of pieces already here reads none of them", async () => {
+  reset();
+  game({ "big.u": 3 << 20 });
+  let files = await open();
+  assert(await read(files, "big.u", 0, 2 << 20), "first read");
+  await settle(files);
+  files = await open();
+  const reads = () => files.stats.fileReads + files.stats.handleReads + files.stats.memReads;
+  const before = reads(), asked = server.log.length;
+  assert(await files.fetch("big.u", 0, 2 << 20), "fetched");
+  assert(reads() === before, `nothing read from the store (${reads() - before} reads)`);
+  assert(server.log.length === asked, "nothing asked of the server");
+  // A fetch of a range partly here asks only for the rest.
+  assert(await files.fetch("big.u", CHUNK, (3 << 20) - CHUNK), "the rest fetched");
+  assert(reads() === before, `still nothing read (${reads() - before})`);
+  assert(server.log.length - asked === 4, `the 4 chunks not here asked for (${server.log.length - asked})`);
+  assert(await read(files, "big.u", CHUNK + 7, 2 << 20), "then read");
+});
+
+// Issue 1880 review: reads of one download at the same time (the program's threads now read
+// while another waits) opened it once each; the second handle replaced the first unclosed
+// (Safari's sync access handles are exclusive: the file was then refused for good).
+await test("reads of a stored file at the same time open one handle on it", async () => {
+  reset();
+  fs.syncOnly = true;
+  game({ "a.bin": 5000 });
+  let files = await open();
+  assert(await read(files, "a.bin", 0, 5000), "first read");
+  await settle(files);
+  files = await open();
+  fs.syncOpens = fs.syncOpen = 0;
+  const got = await Promise.all([read(files, "a.bin", 0, 100), read(files, "a.bin", 10, 100), read(files, "a.bin", 20, 100)]);
+  assert(got.every((v) => v), "the reads");
+  assert(fs.syncOpens === 1 && fs.syncOpen === 1, `one handle opened and open (${fs.syncOpens} opened, ${fs.syncOpen} open)`);
 });
 
 if (failed) {
