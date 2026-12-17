@@ -552,7 +552,7 @@ fn declare(
 fn header_too_big() -> u32 {
     faked!(
         "d3dx9",
-        "D3DXDisassembleShader: a constant table header over HEADER_BUDGET (self-referential or huge struct types) refused (D3DXERR_INVALIDDATA)"
+        "D3DXDisassembleShader: a constant table header over HEADER_BUDGET (self-referential or huge struct types, or names) refused (D3DXERR_INVALIDDATA)"
     );
     D3DXERR_INVALIDDATA
 }
@@ -568,19 +568,27 @@ fn ctab_header(b: &[u8]) -> Result<String, u32> {
     if count == 0 {
         return Ok(out);
     }
-    // (name, type info, register set, index, count) in the table's order.
-    let consts: Vec<(String, u32, u32, u32, u32)> = (0..count)
-        .map(|i| {
-            let ci = info.wrapping_add(i.wrapping_mul(20));
-            (
-                cstr_at(b, rd32(b, ci)),
-                rd32(b, ci.wrapping_add(12)),
-                rd16(b, ci.wrapping_add(4)),
-                rd16(b, ci.wrapping_add(6)),
-                rd16(b, ci.wrapping_add(8)),
-            )
-        })
-        .collect();
+    // (name, type info, register set, index, count) in the table's order. Every name is
+    // written at least twice (Parameters and Registers), so names totalling past HEADER_BUDGET
+    // are refused here, before collecting them all: with no NUL in the table, each of 4096
+    // names could be the whole ~131 KB body (issue 2121: ~1.6 GB after from_utf8_lossy).
+    let mut consts: Vec<(String, u32, u32, u32, u32)> = Vec::new();
+    let mut total = out.len();
+    for i in 0..count {
+        let ci = info.wrapping_add(i.wrapping_mul(20));
+        let name = cstr_at(b, rd32(b, ci));
+        total = total.saturating_add(name.len());
+        if total > HEADER_BUDGET {
+            return Err(header_too_big());
+        }
+        consts.push((
+            name,
+            rd32(b, ci.wrapping_add(12)),
+            rd16(b, ci.wrapping_add(4)),
+            rd16(b, ci.wrapping_add(6)),
+            rd16(b, ci.wrapping_add(8)),
+        ));
+    }
     let _ = writeln!(out, "//\n// Parameters:\n//");
     for (name, ti, ..) in &consts {
         declare(&mut out, b, name, *ti, 3, 0).map_err(|()| header_too_big())?;
