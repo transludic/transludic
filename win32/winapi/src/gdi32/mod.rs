@@ -159,6 +159,8 @@ pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
 mod pattern;
+mod pen;
+pub use pen::*;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
@@ -183,6 +185,8 @@ mod tests_memory_dib;
 mod tests_patblt;
 #[cfg(test)]
 mod tests_pattern_brush;
+#[cfg(test)]
+mod tests_pen;
 #[cfg(test)]
 mod tests_screen_dc_draw;
 #[cfg(test)]

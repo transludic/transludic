@@ -40,15 +40,15 @@ pub fn CreatePen(
     if style == PS_NULL {
         return GetStockObject(_ctx, Ok(GetStockObjectArg::NULL_PEN));
     }
-    if style != 0 || cWidth > 1 {
+    if style != 0 || cWidth.unsigned_abs() > 1 {
         crate::faked::faked!(
             kind: "flag",
             "gdi32",
             "CreatePen style other than PS_SOLID, or wider than 1: drawn solid, 1 pixel wide"
         );
     }
-    let pen = Pen(color);
-    gdi32::lock().objects.add(Object::Pen(pen))
+    // Its LOGPEN as Wine's create_pen keeps it (pen.rs).
+    gdi32::create_pen(style, cWidth, color)
 }
 
 pub enum Object {
@@ -179,14 +179,24 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bo
         }
         return n;
     }
+    // Wine: dlls/win32u/pen.c PEN_GetObject (pen.rs). A buffer the program can't have (the
+    // null page) is 0, ERROR_NOACCESS (gdi32 tests gdiobj.c 87-91).
+    if let Some((n, bytes)) = gdi32::pen_object(handle, count, out != 0) {
+        if out != 0 && !bytes.is_empty() && !crate::guest::write_user(&mut ctx.memory, out, &bytes)
+        {
+            crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+            return 0;
+        }
+        return n;
+    }
     let state = gdi32::lock();
-    // Bitmaps, fonts and brushes are described; other objects aren't yet (0, as for an invalid
-    // handle).
+    // Bitmaps, fonts, brushes and pens are described; other objects aren't yet (0, as for an
+    // invalid handle).
     let (ret, bytes) = match state.objects.get(handle) {
         Some(Object::Bitmap(bitmap)) => bitmap_object(bitmap, count, out),
         Some(Object::Font(raw)) => gdi32::font_object(raw, count, out, ansi),
         _ => {
-            crate::faked::faked!("gdi32", "GetObject of a pen or palette: 0");
+            crate::faked::faked!("gdi32", "GetObject of a palette or region: 0");
             return 0;
         }
     };
@@ -357,6 +367,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     // NtGdiDdDDICreateDCFromMemory bitmap, whose memory_dib_DeleteObject frees only the handle)
     // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
     gdi32::forget_logbrush(ho);
+    gdi32::forget_logpen(ho);
     let dib_bits = match state.objects.remove(ho) {
         Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
@@ -393,6 +404,18 @@ pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> H
     let h = stock_object(ctx, i);
     if !h.is_null() {
         stock().insert(h.to_raw());
+        // The stock pens' LOGPENs (Wine: dlls/win32u/gdiobj.c init_gdi_objects create_pen).
+        let white = COLORREF::from_rgb(0xff, 0xff, 0xff);
+        match i {
+            Ok(GetStockObjectArg::WHITE_PEN) => gdi32::note_stock_pen(h, gdi32::PS_SOLID, white),
+            Ok(GetStockObjectArg::BLACK_PEN | GetStockObjectArg::DC_PEN) => {
+                gdi32::note_stock_pen(h, gdi32::PS_SOLID, COLORREF::default())
+            }
+            Ok(GetStockObjectArg::NULL_PEN) => {
+                gdi32::note_stock_pen(h, gdi32::PS_NULL, COLORREF::default())
+            }
+            _ => {}
+        }
         if null_brush {
             // Wine: dlls/win32u/gdiobj.c init_gdi_objects (NULL_BRUSH: BS_NULL, colour 0).
             gdi32::note_logbrush(
