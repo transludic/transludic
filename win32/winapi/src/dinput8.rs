@@ -17,6 +17,7 @@ use crate::{
 const DLL: &str = "dinput8";
 
 const S_OK: u32 = 0;
+const E_POINTER: u32 = 0x8000_4003;
 /// DIERR_UNSUPPORTED is E_NOTIMPL (include/dinput.h).
 const DIERR_UNSUPPORTED: u32 = 0x8000_4001;
 
@@ -115,17 +116,109 @@ fn device_instance(ctx: &mut Context, at: u32, kind: DeviceKind, legacy: bool) {
     }
 }
 
+/// E_NOINTERFACE (DIERR_NOINTERFACE).
+const E_NOINTERFACE: u32 = 0x8000_4002;
+
+/// A QueryInterface answer: S_OK with `this` (one more reference) for the `ok` interfaces,
+/// those in `a_for_w` also logged as a fake (the W interface gets this ANSI object: the methods
+/// that take strings or W structures would misread them); E_NOINTERFACE with `*ppv` cleared
+/// otherwise, logged as a refused interface unless Windows refuses it too (`windows_refuses`).
+/// A NULL riid or ppv is E_POINTER (an unreadable riid also, reported as a bad pointer).
+// Wine: dlls/dinput/dinput.c dinput7_QueryInterface (NULL iid or out: E_POINTER; *out = NULL
+// first) and dlls/dinput/device.c dinput_device_QueryInterface (E_NOINTERFACE otherwise).
+fn query(
+    ctx: &mut Context,
+    this: u32,
+    (riid, ppv): (u32, u32),
+    iface: &str,
+    ok: &[&str],
+    a_for_w: &[&str],
+    windows_refuses: &[&str],
+) -> u32 {
+    if riid == 0 || ppv == 0 {
+        return E_POINTER;
+    }
+    let Some(g) = crate::Ptr::<[u8; 16]>::new(riid).read(&ctx.memory) else {
+        crate::guest::bad_pointer("dinput8 QueryInterface", riid);
+        return E_POINTER;
+    };
+    if !crate::guest::write_user(&mut ctx.memory, ppv, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("dinput8 QueryInterface", ppv);
+        return E_POINTER;
+    }
+    let name = crate::faked::guid_name(&g).map(|n| n.strip_prefix("IID_").unwrap_or(n));
+    match name {
+        Some(n) if n == "IUnknown" || ok.contains(&n) || a_for_w.contains(&n) => {
+            if a_for_w.contains(&n) {
+                crate::faked::hit_dyn(
+                    "qi",
+                    "dinput",
+                    &format!("{iface}::QueryInterface(IID_{n}) answered with the ANSI interface"),
+                );
+            }
+            add_ref(this);
+            ctx.memory.write::<u32>(ppv, this);
+            S_OK
+        }
+        Some(n) if windows_refuses.contains(&n) => {
+            log::info!("dinput8: {iface}::QueryInterface(IID_{n}): E_NOINTERFACE, as Windows");
+            E_NOINTERFACE
+        }
+        _ => {
+            crate::faked::qi_refused(&ctx.memory, "dinput", iface, riid);
+            E_NOINTERFACE
+        }
+    }
+}
+
+/// HRESULT (HINSTANCE hinst; DWORD dwVersion; REFIID riidltf; LPVOID *ppvOut; LPUNKNOWN
+/// punkOuter).
+// Wine: dlls/dinput/dinput.c DirectInput8Create: a NULL out is E_POINTER; an iid other than
+// IDirectInput8A/W or IUnknown is DIERR_NOINTERFACE with *out NULL; then Initialize(hinst,
+// version), whose failure is returned with *out NULL; an outer unknown gives DI_OK with *out
+// NULL (tests/dinput.c test_DirectInput8Create).
 #[win32_derive::dllexport]
 pub fn DirectInput8Create(
     ctx: &mut Context,
-    _hinst: u32,
+    hinst: u32,
     dwVersion: u32,
-    _riidltf: u32,
+    riidltf: u32,
     ppvOut: u32,
-    _punkOuter: u32,
+    punkOuter: u32,
 ) -> u32 {
     note("DirectInput8Create");
     log::info!("dinput8: DirectInput8Create(version {dwVersion:#x})");
+    if ppvOut == 0 {
+        return E_POINTER;
+    }
+    let Some(g) = crate::Ptr::<[u8; 16]>::new(riidltf).read(&ctx.memory) else {
+        if riidltf != 0 {
+            crate::guest::bad_pointer("DirectInput8Create", riidltf);
+        }
+        return E_POINTER;
+    };
+    if !crate::guest::write_user(&mut ctx.memory, ppvOut, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("DirectInput8Create", ppvOut);
+        return E_POINTER;
+    }
+    let name = crate::faked::guid_name(&g).map(|n| n.strip_prefix("IID_").unwrap_or(n));
+    if !matches!(name, Some("IDirectInput8A" | "IDirectInput8W" | "IUnknown")) {
+        return E_NOINTERFACE;
+    }
+    if name == Some("IDirectInput8W") {
+        crate::faked::faked!(
+            kind: "qi",
+            "dinput",
+            "DirectInput8Create(IID_IDirectInput8W) answered with the ANSI interface"
+        );
+    }
+    if punkOuter != 0 {
+        return S_OK;
+    }
+    let hr = IDirectInput8::Initialize(ctx, 0, hinst, dwVersion);
+    if hr != S_OK {
+        return hr;
+    }
     let di = IDirectInput8::new(ctx);
     ctx.memory.write::<u32>(ppvOut, di);
     S_OK
@@ -167,18 +260,43 @@ pub mod IDirectInput8 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
+    // Wine: dlls/dinput/dinput.c dinput7_QueryInterface. DirectInput 8's object (dinput8.dll,
+    // DIRECTINPUT_VERSION 0x800) answers IDirectInput8A/W and IUnknown; DirectInputCreateA's
+    // (here an IDirectInput8 marked legacy: dinput.rs) answers IDirectInputA/W, 2A/W and 7A/W
+    // and refuses IDirectInput8A/W (tests/dinput.c test_QueryInterface). IDirectInputJoyConfig8
+    // isn't here (refused and logged; Windows and Wine have it).
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
-        crate::faked::qi_any(
-            &ctx.memory,
-            "dinput",
-            "IDirectInput8",
-            riid,
-            &["IDirectInput8A", "IDirectInput8W"],
-        );
         note("IDirectInput8::QueryInterface");
-        add_ref(this);
-        ctx.memory.write::<u32>(ppvObject, this);
-        S_OK
+        let legacy = dinput::lock().legacy.contains(&this);
+        let (ok, a_for_w, refuses): (&[&str], &[&str], &[&str]) = if legacy {
+            (
+                &["IDirectInputA", "IDirectInput2A", "IDirectInput7A"],
+                &["IDirectInputW", "IDirectInput2W", "IDirectInput7W"],
+                &["IDirectInput8A", "IDirectInput8W"],
+            )
+        } else {
+            (
+                &["IDirectInput8A"],
+                &["IDirectInput8W"],
+                &[
+                    "IDirectInputA",
+                    "IDirectInputW",
+                    "IDirectInput2A",
+                    "IDirectInput2W",
+                    "IDirectInput7A",
+                    "IDirectInput7W",
+                ],
+            )
+        };
+        query(
+            ctx,
+            this,
+            (riid, ppvObject),
+            "IDirectInput8",
+            ok,
+            a_for_w,
+            refuses,
+        )
     }
 
     /// ULONG ()
@@ -317,9 +435,21 @@ pub mod IDirectInput8 {
 
     /// HRESULT (REFGUID rguidInstance)
     #[win32_derive::dllexport]
-    pub fn GetDeviceStatus(_ctx: &mut Context, _this: u32, _rguidInstance: u32) -> u32 {
+    // Wine: dlls/dinput/dinput.c dinput8_GetDeviceStatus -> dinput7_GetDeviceStatus: no guid is
+    // E_POINTER, a device CreateDevice can't make DI_NOTATTACHED. Microsoft first (CLAUDE.md):
+    // tests/dinput.c test_GetDeviceStatus expects DIERR_DEVICENOTREG for GUID_Unknown
+    // (todo_wine), as dinput7.rs answers. An IDirectInput8 here is always initialized
+    // (DirectInput8Create initializes it), so DIERR_NOTINITIALIZED never applies.
+    pub fn GetDeviceStatus(ctx: &mut Context, _this: u32, rguidInstance: u32) -> u32 {
         note("IDirectInput8::GetDeviceStatus");
-        S_OK // DI_OK: attached
+        if rguidInstance == 0 {
+            return E_POINTER;
+        }
+        match device_kind(ctx, rguidInstance, "IDirectInput8::GetDeviceStatus") {
+            Ok(_) => S_OK,
+            Err(dinput::DIERR_DEVICENOTREG) => dinput::DIERR_DEVICENOTREG,
+            Err(_) => crate::dinput7::DI_NOTATTACHED,
+        }
     }
 
     /// HRESULT (HWND hwndOwner; DWORD dwFlags)
@@ -516,28 +646,40 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
-    // Wine: dlls/dinput/device.c dinput_device_QueryInterface answers IDirectInputDeviceA,
-    // 2A, 7A and 8A with the one IDirectInputDevice8A interface (the older ones are its first
-    // methods: 2A's 27), so those aren't fakes here.
+    // Wine: dlls/dinput/device.c dinput_device_QueryInterface answers the A and W device
+    // interfaces and IUnknown, else E_NOINTERFACE. Microsoft first (CLAUDE.md): Wine's
+    // tests/device8.c test_device_input (213-228, todo_wine) expects a DirectInput 8 device to
+    // answer only IDirectInputDevice8A/W, and a DirectInput 3-7 device (legacy) only
+    // IDirectInputDevice(2/7)A/W. The W interfaces get this ANSI object (logged).
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
-        crate::faked::qi_any(
-            &ctx.memory,
-            "dinput",
-            "IDirectInputDevice8",
-            riid,
-            &[
-                "IDirectInputDevice8A",
-                "IDirectInputDevice8W",
-                "IDirectInputDeviceA",
-                "IDirectInputDevice2A",
-                "IDirectInputDevice7A",
-            ],
-        );
         note("IDirectInputDevice8::QueryInterface");
-        add_ref(this);
-        ctx.memory.write::<u32>(ppvObject, this);
-        S_OK
+        const OLD_A: [&str; 3] = [
+            "IDirectInputDeviceA",
+            "IDirectInputDevice2A",
+            "IDirectInputDevice7A",
+        ];
+        const OLD_W: [&str; 3] = [
+            "IDirectInputDeviceW",
+            "IDirectInputDevice2W",
+            "IDirectInputDevice7W",
+        ];
+        const NEW: [&str; 2] = ["IDirectInputDevice8A", "IDirectInputDevice8W"];
+        let both = [OLD_A, OLD_W].concat();
+        let (ok, a_for_w, refuses): (&[&str], &[&str], &[&str]) = if dinput::is_legacy(this) {
+            (&OLD_A, &OLD_W, &NEW)
+        } else {
+            (&NEW[..1], &NEW[1..], &both)
+        };
+        query(
+            ctx,
+            this,
+            (riid, ppvObject),
+            "IDirectInputDevice8",
+            ok,
+            a_for_w,
+            refuses,
+        )
     }
 
     /// ULONG ()
@@ -571,12 +713,33 @@ pub mod IDirectInputDevice8 {
             DeviceKind::Keyboard => [1, ty, 0, 128, 0],
             DeviceKind::Mouse => [1, ty, 3, 8, 0],
         };
-        let size = ctx.memory.read::<u32>(lpDIDevCaps).min(44);
-        let mut buf = [0u32; 11];
-        buf[0] = size;
-        buf[1..6].copy_from_slice(&caps);
-        for (i, v) in buf.iter().enumerate().take(size as usize / 4) {
-            ctx.memory.write::<u32>(lpDIDevCaps + 4 * i as u32, *v);
+        // Wine: NULL is E_POINTER; a dwSize that is neither DIDEVCAPS_DX3's (24) nor
+        // DIDEVCAPS' (44) is DIERR_INVALIDPARAM (tests/joystick8.c); a bad pointer faults
+        // (guest::bad_pointer, E_POINTER).
+        if lpDIDevCaps == 0 {
+            return E_POINTER;
+        }
+        let Some(size) = crate::Ptr::<u32>::new(lpDIDevCaps).read(&ctx.memory) else {
+            crate::guest::bad_pointer("IDirectInputDevice8::GetCapabilities", lpDIDevCaps);
+            return E_POINTER;
+        };
+        if size != 24 && size != 44 {
+            return semantics::DIERR_INVALIDPARAM;
+        }
+        let mut buf = [0u8; 44];
+        for (field, v) in buf
+            .chunks_exact_mut(4)
+            .zip([size].into_iter().chain(caps).chain(std::iter::repeat(0)))
+        {
+            field.copy_from_slice(&v.to_le_bytes());
+        }
+        if !crate::guest::write_user(
+            &mut ctx.memory,
+            lpDIDevCaps,
+            buf.get(..size as usize).unwrap_or(&[]),
+        ) {
+            crate::guest::bad_pointer("IDirectInputDevice8::GetCapabilities", lpDIDevCaps);
+            return E_POINTER;
         }
         S_OK
     }
@@ -989,6 +1152,9 @@ mod device_tests;
 #[cfg(test)]
 #[path = "dinput8_enum_tests.rs"]
 mod enum_tests;
+#[cfg(test)]
+#[path = "dinput8_qi_tests.rs"]
+mod qi_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1044,6 +1210,8 @@ mod tests {
                 let mut ctx = crate::test_util::context();
                 let (dev, riid, out) = (0x5000, 0x2000, 0x2100);
                 made(dev);
+                // A DirectInput 3-7 device (DirectInputCreateA's, as the Dark Engine makes).
+                dinput::register_device(dev, DeviceKind::Keyboard, true);
                 let g = crate::iids::KNOWN
                     .iter()
                     .find(|(n, _, _)| *n == "IID_IDirectInputDevice2A")
