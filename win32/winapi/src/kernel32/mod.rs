@@ -145,6 +145,8 @@ mod test_tmpdir;
 #[cfg(test)]
 mod tests_atom;
 #[cfg(test)]
+mod tests_barrier;
+#[cfg(test)]
 mod tests_builtin_unload;
 #[cfg(test)]
 mod tests_child;
@@ -222,6 +224,8 @@ mod tests_load_file;
 mod tests_load_imports;
 #[cfg(test)]
 mod tests_mailslot;
+#[cfg(test)]
+mod tests_mapping_protect;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
