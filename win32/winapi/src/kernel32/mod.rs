@@ -124,6 +124,8 @@ mod waitreg;
 pub use waitreg::*;
 #[cfg(test)]
 mod tests_k32c;
+#[cfg(test)]
+mod tests_k32d;
 
 #[cfg(test)]
 mod locale_tests;

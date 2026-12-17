@@ -195,6 +195,10 @@ pub fn RegisterWaitForSingleObjectEx(
         let handles: Vec<HANDLE> = std::iter::once(w.cancel).chain(object).collect();
         loop {
             let r = super::event::wait_handles(ctx, &handles, false, ms);
+            #[cfg(test)]
+            if let Some(f) = *AFTER_WAIT.lock().unwrap() {
+                f(ctx);
+            }
             let fired = match r {
                 WAIT_OBJECT_0 => break, // unregistered
                 WAIT_OBJECT_1 => 0u32,
@@ -247,6 +251,10 @@ pub fn RegisterWaitForSingleObjectEx(
 /// Tests: run at the top of each wait thread (to install its ON_CALLBACK).
 #[cfg(test)]
 pub(super) static TEST_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) static AFTER_WAIT: std::sync::Mutex<Option<fn(&mut Context)>> =
+    std::sync::Mutex::new(None);
 
 /// Tests: whether registered wait `h`'s callback isn't running.
 #[cfg(test)]
