@@ -114,10 +114,16 @@ fn rgn_op(mode: i32) -> Option<RgnOp> {
 
 /// SelectObject of a region (Wine: dlls/gdi32/objects.c SelectObject ->
 /// NtGdiExtSelectClipRgn(RGN_COPY)): it becomes the clip region; its type. (Called with the
-/// GDI state locked, so it only touches the clip table.)
-pub(crate) fn select_region(hdc: HDC, r: &Region) -> HGDIOBJ {
-    set_clip(hdc, Some(r.clone()));
-    HGDIOBJ::from_raw(gdi32::region_type(r) as u32)
+/// GDI state locked, so it only touches the clip table.) Under LAYOUT_RTL (`rtl_width`, the
+/// DC's visible width) the region is mirrored first, as ExtSelectClipRgn does.
+pub(crate) fn select_region(hdc: HDC, r: &Region, rtl_width: Option<i32>) -> HGDIOBJ {
+    let clip = match rtl_width {
+        Some(w) => r.mirror(w),
+        None => r.clone(),
+    };
+    let kind = gdi32::region_type(&clip);
+    set_clip(hdc, Some(clip));
+    HGDIOBJ::from_raw(kind as u32)
 }
 
 /// Wine: dlls/win32u/clipping.c NtGdiExtSelectClipRgn: ERROR for an unknown DC. A NULL

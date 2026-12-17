@@ -167,14 +167,19 @@ fn save_and_reset(
     };
     let world = init_transform(&mapping, header, rect);
     if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-        // (Wine's playback leaves the DC's layout alone.)
-        dc.mapping = gdi32::Mapping {
+        // (Wine's playback leaves the DC's layout alone; its SetMapMode(hdc, MM_TEXT) leaves
+        // an RTL DC MM_ANISOTROPIC: win32u mapping.c set_map_mode.)
+        let mut m = gdi32::Mapping {
             graphics_mode: gdi32::GM_ADVANCED,
             world,
             layout: dc.mapping.layout,
             vis_width: dc.mapping.vis_width,
             ..gdi32::Mapping::default()
         };
+        if m.layout & gdi32::LAYOUT_RTL != 0 {
+            m.mode = gdi32::MM_ANISOTROPIC;
+        }
+        dc.mapping = m;
     }
     Some(saved)
 }

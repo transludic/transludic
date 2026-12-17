@@ -766,7 +766,7 @@ pub fn SetLayout(_ctx: &mut Context, hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
     ) {
         return r;
     }
-    let width = gdi32::vis_rect(hdc).map_or(0, |r| r.right.wrapping_sub(r.left));
+    let width = super::clip::mirror_width(hdc);
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.get_mut(hdc) else {
         drop(gdi);

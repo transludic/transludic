@@ -597,3 +597,34 @@ fn set_dibits_to_device_rle8() {
         },
     );
 }
+
+/// An RLE image whose decoded size (x_src + cx by y_src + cy) passes 0x400_0000 pixels: Wine
+/// callocs it (dlls/win32u/dib.c build_rle_bitmap; a failed calloc is 0); we refuse past the
+/// cap with 0 and log the refusal through faked! instead of failing silently.
+#[test]
+fn set_dibits_to_device_rle_too_big_is_faked() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::set_dibits_to_device_rle_too_big_is_faked"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let _bits = select_dib(ctx, hdc, 8);
+            assert!(crate::guest::write_bytes(&mut ctx.memory, DATA, &RLE8));
+            rle8_header(ctx, 8, 8);
+            let r = sdtd(ctx, hdc, (0, 0, 0x2001, 0x2001), (0, 0), (0, 8), 0);
+            assert_eq!(r, 0);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, n)| *area == "gdi32"
+                        && what.contains("RLE image larger than")
+                        && *n > 0),
+                "no faked! line for the refused RLE image"
+            );
+        },
+    );
+}

@@ -592,8 +592,12 @@ fn put_rle(
         return 0;
     }
     let (iw, ih) = (iw.unsigned_abs(), ih.unsigned_abs());
-    // Wine callocs the decoded image (NULL: 0); one byte per pixel here.
+    // Wine callocs the decoded image (NULL: 0); one byte per pixel here, capped.
     let Some(len) = iw.checked_mul(ih).filter(|&n| n <= 0x400_0000) else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image larger than 0x4000000 decoded pixels: refused (0), where Wine tries the allocation"
+        );
         return 0;
     };
     // src.visrect: (x_src, 0, cx, cy) cut to the decoded image.
@@ -662,6 +666,10 @@ fn put_rle(
         .process_heap
         .try_alloc(&mut ctx.memory, scratch_len.max(1))
     else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetDIBitsToDevice of an RLE image: no guest-heap room for the decoded scratch image: refused (0)"
+        );
         return 0;
     };
     for y in 0..ih {
@@ -1031,6 +1039,7 @@ pub fn StretchDIBits(
         return 0;
     };
     let bmp_dst = dc.bitmap.1.clone();
+    let layout = dc.mapping.layout;
     let mode = dc.stretch_mode;
     let p0 = dc.mapping.lp_to_dp(crate::POINT { x: xDest, y: yDest });
     let p1 = dc.mapping.lp_to_dp(crate::POINT {
@@ -1050,14 +1059,19 @@ pub fn StretchDIBits(
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    // (No DC here has a right-to-left layout, so NOMIRRORBITMAP has nothing to undo.)
-    let rop = rop & !NOMIRRORBITMAP;
-    let dst = (
+    // Wine: dlls/win32u/dib.c nulldrv_StretchDIBits: under LAYOUT_RTL with NOMIRRORBITMAP the
+    // mirrored destination (a negative width) is un-flipped (x += width, width = -width).
+    let mut dst = (
         p0.x,
         p0.y,
         p1.x.saturating_sub(p0.x),
         p1.y.saturating_sub(p0.y),
     );
+    if layout & super::LAYOUT_RTL != 0 && rop & NOMIRRORBITMAP != 0 {
+        dst.0 = dst.0.saturating_add(dst.2);
+        dst.2 = dst.2.saturating_neg();
+    }
+    let rop = rop & !NOMIRRORBITMAP;
     let Some((dst, src)) = super::stretch_wine::stretch_dibits_coords(
         dst,
         (xSrc, ySrc, wSrc, hSrc),

@@ -19,6 +19,8 @@ pub(crate) mod dce;
 #[cfg(test)]
 mod tests_dce;
 #[cfg(test)]
+mod tests_dce_layout;
+#[cfg(test)]
 mod tests_dce_review;
 pub use dce::*;
 mod dde;
