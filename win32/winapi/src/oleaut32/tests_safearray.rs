@@ -525,3 +525,254 @@ fn variant_init_clear_by_name() {
     assert_eq!(VariantClear(&mut ctx, 0x9000), 0);
     assert_eq!(ctx.memory.read::<u16>(0x9000), 0);
 }
+
+/// Whether the process heap block at `addr` is allocated now.
+fn live(ctx: &Context, addr: u32) -> bool {
+    crate::kernel32::lock()
+        .process_heap
+        .is_live(&ctx.memory, addr)
+}
+
+/// A BSTR of "Test" (SysAllocString), for the element tests.
+fn test_bstr(ctx: &mut Context) -> u32 {
+    ctx.memory
+        .write::<[u8; 10]>(0x9400, [b'T', 0, b'e', 0, b's', 0, b't', 0, 0, 0]);
+    let b = super::ordinal2(ctx, 0x9400);
+    assert_ne!(b, 0);
+    b
+}
+
+/// A VARIANT element holding an interface: Put (VariantCopy) AddRefs it, Destroy (VariantClear)
+/// Releases it. Wine's test_SafeArrayGetPutElement_VARIANT and variant.c VariantClear.
+#[test]
+fn variant_element_interface_released_on_destroy() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::variant_element_interface_released_on_destroy"
+        ),
+        || {
+            let mut ctx = setup();
+            let (obj, calls) = unknown_object(&mut ctx);
+            set_bounds(&mut ctx, &[(1, 0)]);
+            let sa = SafeArrayCreate(&mut ctx, VT_VARIANT, 1, SAB);
+            assert_ne!(sa, 0);
+            ctx.memory.write::<i32>(IDX, 0);
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_UNKNOWN), 0, obj, 0]);
+            assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, VAL), S_OK);
+            assert_eq!(*calls.borrow(), [obj], "AddRef'd by Put");
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            assert_eq!(*calls.borrow(), [obj, obj], "Released by Destroy");
+        },
+    );
+}
+
+/// VariantClear of a VT_ARRAY variant destroys the array (its elements cleared, its blocks
+/// freed), returns a locked array's DISP_E_ARRAYISLOCKED (VT_EMPTY all the same); an interface
+/// is Released; by reference nothing is. Wine: variant.c VariantClear.
+#[test]
+fn variant_clear_destroys_array_releases_interface() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::variant_clear_destroys_array_releases_interface"
+        ),
+        || {
+            let mut ctx = setup();
+            let (obj, calls) = unknown_object(&mut ctx);
+            set_bounds(&mut ctx, &[(1, 0)]);
+            let sa = SafeArrayCreate(&mut ctx, VT_UNKNOWN, 1, SAB);
+            assert_ne!(sa, 0);
+            let data = ctx.memory.read::<u32>(sa + 12);
+            ctx.memory.write::<i32>(IDX, 0);
+            assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, obj), S_OK);
+            assert_eq!(calls.borrow().len(), 1);
+            assert!(live(&ctx, sa - 16) && live(&ctx, data));
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [0x2000 | u32::from(VT_UNKNOWN), 0, sa, 0]);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            assert_eq!(ctx.memory.read::<u16>(VAL), 0, "VT_EMPTY");
+            assert!(!live(&ctx, sa - 16), "descriptor freed");
+            assert!(!live(&ctx, data), "data freed");
+            assert_eq!(calls.borrow().len(), 2, "the element Released");
+
+            // A locked array: SafeArrayDestroy's DISP_E_ARRAYISLOCKED, still VT_EMPTY.
+            let sa = SafeArrayCreate(&mut ctx, VT_I4, 1, SAB);
+            assert_eq!(SafeArrayLock(&mut ctx, sa), S_OK);
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [0x2000 | u32::from(VT_I4), 0, sa, 0]);
+            assert_eq!(VariantClear(&mut ctx, VAL), DISP_E_ARRAYISLOCKED);
+            assert_eq!(ctx.memory.read::<u16>(VAL), 0);
+            assert!(live(&ctx, sa - 16));
+
+            // VT_UNKNOWN: Released; VT_BYREF | VT_UNKNOWN: nothing.
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_UNKNOWN), 0, obj, 0]);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            assert_eq!(calls.borrow().len(), 3);
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [0x4000 | u32::from(VT_UNKNOWN), 0, OUT, 0]);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            assert_eq!(calls.borrow().len(), 3);
+            // An invalid VARTYPE: DISP_E_BADVARTYPE, untouched.
+            ctx.memory.write::<[u32; 4]>(VAL, [15, 0, 0, 0]);
+            assert_eq!(VariantClear(&mut ctx, VAL), 0x8002_0008);
+            assert_eq!(ctx.memory.read::<u16>(VAL), 15);
+        },
+    );
+}
+
+/// SafeArrayDestroy frees a BSTR array's strings (SAFEARRAY_DestroyData's FADF_BSTR case).
+#[test]
+fn destroy_frees_bstr_elements() {
+    in_own_process(
+        concat!(module_path!(), "::destroy_frees_bstr_elements"),
+        || {
+            let mut ctx = setup();
+            let value = test_bstr(&mut ctx);
+            set_bounds(&mut ctx, &[(2, 0)]);
+            let sa = SafeArrayCreate(&mut ctx, VT_BSTR, 1, SAB);
+            let data = ctx.memory.read::<u32>(sa + 12);
+            let mut stored = Vec::new();
+            for i in 0..2 {
+                ctx.memory.write::<i32>(IDX, i);
+                assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, value), S_OK);
+                stored.push(ctx.memory.read::<u32>(data + 4 * i as u32));
+            }
+            for &b in &stored {
+                assert!(b != 0 && live(&ctx, b - 4));
+            }
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            for &b in &stored {
+                assert!(!live(&ctx, b - 4), "BSTR element {b:#x} freed");
+            }
+            assert!(live(&ctx, value - 4), "the caller's BSTR is its own");
+        },
+    );
+}
+
+/// SafeArrayDestroy VariantClears a VARIANT array's elements (FADF_VARIANT): a BSTR in one is
+/// freed.
+#[test]
+fn destroy_clears_variant_elements() {
+    in_own_process(
+        concat!(module_path!(), "::destroy_clears_variant_elements"),
+        || {
+            let mut ctx = setup();
+            let value = test_bstr(&mut ctx);
+            set_bounds(&mut ctx, &[(1, 0)]);
+            let sa = SafeArrayCreate(&mut ctx, VT_VARIANT, 1, SAB);
+            let data = ctx.memory.read::<u32>(sa + 12);
+            ctx.memory.write::<i32>(IDX, 0);
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, value, 0]);
+            assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, VAL), S_OK);
+            let copy = ctx.memory.read::<u32>(data + 8);
+            assert!(copy != 0 && copy != value && live(&ctx, copy - 4));
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            assert!(!live(&ctx, copy - 4), "the VARIANT's BSTR freed");
+        },
+    );
+}
+
+/// A vector's elements are cleared on SafeArrayDestroy (through SafeArrayDestroyData, which
+/// then marks the data deleted), and SafeArrayDestroyDescriptor clears a vector's elements
+/// itself when the data wasn't destroyed first. Wine: safearray.c SafeArrayDestroyDescriptor
+/// (FADF_CREATEVECTOR && !FADF_DATADELETED: SAFEARRAY_DestroyData).
+#[test]
+fn destroy_clears_vector_elements() {
+    in_own_process(
+        concat!(module_path!(), "::destroy_clears_vector_elements"),
+        || {
+            let mut ctx = setup();
+            let value = test_bstr(&mut ctx);
+            ctx.memory.write::<i32>(IDX, 0);
+            // Through SafeArrayDestroy.
+            let sa = SafeArrayCreateVector(&mut ctx, VT_BSTR, 0, 1);
+            assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, value), S_OK);
+            let stored = ctx.memory.read::<u32>(sa + 24);
+            assert!(stored != 0 && live(&ctx, stored - 4));
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            assert!(!live(&ctx, stored - 4), "vector element freed by Destroy");
+            // SafeArrayDestroyDescriptor alone.
+            let sa = SafeArrayCreateVector(&mut ctx, VT_BSTR, 0, 1);
+            assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, value), S_OK);
+            let stored = ctx.memory.read::<u32>(sa + 24);
+            assert!(stored != 0 && live(&ctx, stored - 4));
+            let d = super::safearray::desc(&ctx, "test", sa).unwrap();
+            assert_eq!(super::safearray::destroy_descriptor(&mut ctx, sa, d), S_OK);
+            assert!(
+                !live(&ctx, stored - 4),
+                "vector element freed by DestroyDescriptor"
+            );
+            assert!(!live(&ctx, sa - 16), "descriptor freed");
+        },
+    );
+}
+
+/// An array whose element count overflows 32 bits isn't cleared silently: logged through
+/// faked! (CLAUDE.md: never stub silently).
+#[test]
+fn uncountable_elements_logged_on_destroy() {
+    in_own_process(
+        concat!(module_path!(), "::uncountable_elements_logged_on_destroy"),
+        || {
+            let mut ctx = setup();
+            set_bounds(&mut ctx, &[(1, 0), (1, 0)]);
+            let sa = SafeArrayCreate(&mut ctx, VT_BSTR, 2, SAB);
+            assert_ne!(sa, 0);
+            ctx.memory.write::<u32>(sa + 16, 0x1_0000);
+            ctx.memory.write::<u32>(sa + 24, 0x1_0000);
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "oleaut32"
+                        && what.starts_with("SafeArray: an array whose element count"))
+            );
+        },
+    );
+}
+
+/// The nits of review round 1: a NULL pvData is refused, not written at low memory;
+/// AccessData with an unwritable *ppvData leaves the array unlocked; GetElement with an
+/// unwritable destination doesn't AddRef; putting an element's own BSTR back keeps its text.
+#[test]
+fn review_edges() {
+    in_own_process(concat!(module_path!(), "::review_edges"), || {
+        let mut ctx = setup();
+        set_bounds(&mut ctx, &[(1, 0)]);
+        ctx.memory.write::<i32>(IDX, 0);
+        let sa = SafeArrayCreate(&mut ctx, VT_I4, 1, SAB);
+        let data = ctx.memory.read::<u32>(sa + 12);
+        ctx.memory.write::<u32>(sa + 12, 0);
+        ctx.memory.write::<i32>(VAL, 5);
+        assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, VAL), E_INVALIDARG);
+        assert_eq!(ctx.memory.read::<u32>(sa + 8), 0, "unlocked again");
+        ctx.memory.write::<u32>(sa + 12, data);
+        // AccessData into the null page: E_INVALIDARG, no lock left held.
+        assert_eq!(SafeArrayAccessData(&mut ctx, sa, 0x10), E_INVALIDARG);
+        assert_eq!(ctx.memory.read::<u32>(sa + 8), 0);
+        assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+
+        let (obj, calls) = unknown_object(&mut ctx);
+        let sa = SafeArrayCreate(&mut ctx, VT_UNKNOWN, 1, SAB);
+        assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, obj), S_OK);
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(SafeArrayGetElement(&mut ctx, sa, IDX, 0x10), E_INVALIDARG);
+        assert_eq!(calls.borrow().len(), 1, "no AddRef without the write");
+        assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+
+        let value = test_bstr(&mut ctx);
+        let sa = SafeArrayCreate(&mut ctx, VT_BSTR, 1, SAB);
+        assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, value), S_OK);
+        let data = ctx.memory.read::<u32>(sa + 12);
+        let own = ctx.memory.read::<u32>(data);
+        assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, own), S_OK);
+        let again = ctx.memory.read::<u32>(data);
+        assert_eq!(super::ordinal149(&mut ctx, again), 8);
+        assert_eq!(ctx.memory.read::<[u8; 8]>(again), *b"T\0e\0s\0t\0");
+        assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+    });
+}

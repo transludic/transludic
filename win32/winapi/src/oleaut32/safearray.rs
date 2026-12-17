@@ -10,7 +10,10 @@
 //! at psa-16 (FADF_HAVEIID). A vector's data follows its descriptor in the same block.
 //!
 //! Element types: every type Wine sizes, with BSTR, VARIANT and interface elements copied,
-//! cleared and reference-counted as Wine does. VT_RECORD arrays can't be created here (Wine's
+//! cleared and reference-counted as Wine does (VARIANT elements through VariantCopy and
+//! VariantClear: an interface in one AddRef'd on Put and Released on destroy, an array in one
+//! destroyed; a VARIANT holding an array or record isn't copied on Put, refused through
+//! VariantCopy's faked!, and a record in one isn't cleared, VariantClear's faked!). VT_RECORD arrays can't be created here (Wine's
 //! SafeArrayCreate refuses them too; SafeArrayCreateEx isn't exported); a record array a
 //! program built itself is refused through faked! at Put/GetElement and its records aren't
 //! cleared on destroy.
@@ -101,7 +104,7 @@ fn wr32(ctx: &mut Context, at: u32, v: u32) -> bool {
 
 /// A descriptor's fixed fields, read from the guest.
 #[derive(Clone, Copy)]
-struct Desc {
+pub(super) struct Desc {
     dims: u16,
     features: u16,
     cb: u32,
@@ -110,7 +113,7 @@ struct Desc {
 }
 
 /// The descriptor at `psa`; None (logged as a bad pointer) when it isn't readable.
-fn desc(ctx: &Context, call: &str, psa: u32) -> Option<Desc> {
+pub(super) fn desc(ctx: &Context, call: &str, psa: u32) -> Option<Desc> {
     let b = crate::guest::user_bytes(&ctx.memory, psa, OFF_BOUNDS as usize);
     let Some(b) = b.and_then(|b| <[u8; 16]>::try_from(b).ok()) else {
         crate::guest::bad_pointer(call, psa);
@@ -248,6 +251,15 @@ fn clear_elements(ctx: &mut Context, psa: u32, d: Desc) {
         return;
     }
     let Some(cells) = cell_count(ctx, psa, d.dims) else {
+        // Wine's SAFEARRAY_GetCellCount reads the bounds (faulting on bad ones) and its ULONG
+        // product wraps; here the elements aren't cleared, logged with the array.
+        log::warn!(
+            "SafeArrayDestroy: array {psa:#x}'s bounds aren't readable or their product overflows 32 bits: its elements aren't cleared"
+        );
+        crate::faked::faked!(
+            "oleaut32",
+            "SafeArray: an array whose element count is unreadable or overflows 32 bits: its elements aren't cleared"
+        );
         return;
     };
     for i in 0..cells {
@@ -297,7 +309,7 @@ fn destroy_data(ctx: &mut Context, psa: u32, d: Desc) -> u32 {
 /// SafeArrayDestroyDescriptor's work: locked is DISP_E_ARRAYISLOCKED; a vector's elements
 /// cleared unless already deleted; the block (from the hidden bytes) freed.
 // Wine: dlls/oleaut32/safearray.c SafeArrayDestroyDescriptor
-fn destroy_descriptor(ctx: &mut Context, psa: u32, d: Desc) -> u32 {
+pub(super) fn destroy_descriptor(ctx: &mut Context, psa: u32, d: Desc) -> u32 {
     if d.locks != 0 {
         return DISP_E_ARRAYISLOCKED;
     }
@@ -325,7 +337,7 @@ fn element_at(ctx: &Context, psa: u32, d: Desc, indices: u32) -> Result<u32, u32
     for k in 0..dims {
         let at = indices.checked_add(k.wrapping_mul(4)).ok_or(E_INVALIDARG)?;
         let Some(idx) = rd32(ctx, at) else {
-            crate::guest::bad_pointer("SafeArrayPtrOfIndex", indices);
+            crate::guest::bad_pointer("SafeArrayPtrOfIndex", at);
             return Err(E_INVALIDARG);
         };
         let stored = dims.wrapping_sub(1).wrapping_sub(k);
@@ -336,6 +348,12 @@ fn element_at(ctx: &Context, psa: u32, d: Desc, indices: u32) -> Result<u32, u32
         }
         cell = cell.saturating_add((off as u64).saturating_mul(stride));
         stride = stride.saturating_mul(u64::from(count));
+    }
+    // Wine adds the offset to pvData unchecked, so a NULL pvData (data destroyed, or a program's
+    // own descriptor) faults on the access; we refuse it, logged, instead of writing low memory.
+    if d.data == 0 {
+        crate::guest::bad_pointer("SafeArrayPtrOfIndex", d.data);
+        return Err(E_INVALIDARG);
     }
     let byte = cell.saturating_mul(u64::from(d.cb));
     u32::try_from(u64::from(d.data).saturating_add(byte)).map_err(|_| DISP_E_BADINDEX)
@@ -567,7 +585,13 @@ pub fn SafeArrayAccessData(ctx: &mut Context, psa: u32, ppvData: u32) -> u32 {
         0
     };
     if !wr32(ctx, ppvData, data) {
+        // Wine faults writing *ppvData with the lock taken; we undo the lock and fail instead,
+        // so the array isn't left locked with no pointer handed out.
         crate::guest::bad_pointer("SafeArrayAccessData", ppvData);
+        if hr == S_OK {
+            SafeArrayUnlock(ctx, psa);
+        }
+        return E_INVALIDARG;
     }
     hr
 }
@@ -608,11 +632,13 @@ fn put(ctx: &mut Context, d: Desc, dest: u32, pvData: u32) -> u32 {
     if d.features & FADF_VARIANT != 0 {
         super::ordinal10(ctx, dest, pvData)
     } else if d.features & FADF_BSTR != 0 {
+        // Wine frees the old BSTR, then copies pvData; we copy first because putting the
+        // element's own BSTR back would read a freed block. The end state is Wine's either way.
+        let n = super::ordinal149(ctx, pvData);
+        let copy = super::ordinal150(ctx, pvData, n);
         if let Some(old) = rd32(ctx, dest) {
             super::ordinal6(ctx, old);
         }
-        let n = super::ordinal149(ctx, pvData);
-        let copy = super::ordinal150(ctx, pvData, n);
         wr32(ctx, dest, copy);
         if copy == 0 { E_OUTOFMEMORY } else { S_OK }
     } else if d.features & (FADF_UNKNOWN | FADF_DISPATCH) != 0 {
@@ -626,10 +652,9 @@ fn put(ctx: &mut Context, d: Desc, dest: u32, pvData: u32) -> u32 {
         S_OK
     } else if d.features & FADF_RECORD != 0 {
         refuse_records()
-    } else if crate::guest::copy(&mut ctx.memory, dest, pvData, d.cb as usize) {
+    } else if copy_named(ctx, "SafeArrayPutElement", dest, pvData, d.cb) {
         S_OK
     } else {
-        crate::guest::bad_pointer("SafeArrayPutElement", pvData);
         E_INVALIDARG
     }
 }
@@ -671,23 +696,47 @@ fn get(ctx: &mut Context, d: Desc, src: u32, pvData: u32) -> u32 {
         }
         let n = super::ordinal149(ctx, b);
         let copy = super::ordinal150(ctx, b, n);
-        wr32(ctx, pvData, copy);
+        if !wr32(ctx, pvData, copy) {
+            // Wine faults on the write; we free the copy and fail.
+            super::ordinal6(ctx, copy);
+            crate::guest::bad_pointer("SafeArrayGetElement", pvData);
+            return E_INVALIDARG;
+        }
         if copy == 0 { E_OUTOFMEMORY } else { S_OK }
     } else if d.features & (FADF_UNKNOWN | FADF_DISPATCH) != 0 {
+        // Wine AddRefs, then writes (faulting on a bad pvData with the reference taken); we
+        // write first and AddRef only what was handed out.
         let obj = rd32(ctx, src).unwrap_or(0);
+        if !wr32(ctx, pvData, obj) {
+            crate::guest::bad_pointer("SafeArrayGetElement", pvData);
+            return E_INVALIDARG;
+        }
         if obj != 0 {
             crate::ole32::guest_method(ctx, obj, 1, &[]);
         }
-        wr32(ctx, pvData, obj);
         S_OK
     } else if d.features & FADF_RECORD != 0 {
         refuse_records()
-    } else if crate::guest::copy(&mut ctx.memory, pvData, src, d.cb as usize) {
+    } else if copy_named(ctx, "SafeArrayGetElement", pvData, src, d.cb) {
         S_OK
     } else {
-        crate::guest::bad_pointer("SafeArrayGetElement", pvData);
         E_INVALIDARG
     }
+}
+
+/// `len` bytes from `src` to `dst`; false when either range isn't guest memory, logged as a bad
+/// pointer naming the one that failed (the source when it isn't readable, else the destination).
+fn copy_named(ctx: &mut Context, call: &str, dst: u32, src: u32, len: u32) -> bool {
+    if crate::guest::copy(&mut ctx.memory, dst, src, len as usize) {
+        return true;
+    }
+    let bad = if crate::guest::user_bytes(&ctx.memory, src, len as usize).is_none() {
+        src
+    } else {
+        dst
+    };
+    crate::guest::bad_pointer(call, bad);
+    false
 }
 
 // The same functions by ordinal (Wine: dlls/oleaut32/oleaut32.spec), as programs linked

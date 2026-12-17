@@ -139,30 +139,56 @@ pub fn ordinal8(ctx: &mut Context, pvarg: u32) -> u32 {
     0
 }
 
-/// VariantClear (ordinal 9): a BSTR is freed (SysFreeString: the process heap, where
-/// SysAllocStringLen and DxDiag's properties put them), then VT_EMPTY. Interfaces, arrays and
-/// records aren't released (none is handed out in a VARIANT here), logged.
-// Wine: dlls/oleaut32/variant.c VariantClear
+/// VariantClear (ordinal 9): an invalid VARTYPE is DISP_E_BADVARTYPE (the VARIANT untouched).
+/// Otherwise, unless by reference, the value is freed: an array (VT_ARRAY) SafeArrayDestroy'd
+/// (its HRESULT returned, e.g. DISP_E_ARRAYISLOCKED), a BSTR SysFreeString'd (the process heap,
+/// where SysAllocStringLen and DxDiag's properties put them), an interface (VT_UNKNOWN,
+/// VT_DISPATCH) Released; then VT_EMPTY. A record isn't cleared (no IRecordInfo calls here),
+/// logged through faked!.
+// Wine: dlls/oleaut32/variant.c VariantClear (VARIANT_ValidateType; V_ISARRAY: SafeArrayDestroy;
+// VT_BSTR: SysFreeString; VT_RECORD: IRecordInfo RecordClear + Release; VT_DISPATCH/VT_UNKNOWN:
+// IUnknown_Release; then VT_EMPTY)
 #[win32_derive::dllexport]
 pub fn ordinal9(ctx: &mut Context, pvarg: u32) -> u32 {
+    const DISP_E_BADVARTYPE: u32 = 0x8002_0008;
+    const E_INVALIDARG: u32 = 0x8007_0057;
     const VT_BSTR: u16 = 8;
+    const VT_DISPATCH: u16 = 9;
+    const VT_UNKNOWN: u16 = 13;
+    const VT_RECORD: u16 = 36;
+    const VT_ARRAY: u16 = 0x2000;
     const VT_BYREF: u16 = 0x4000;
-    let vt = ctx.memory.read::<u16>(pvarg);
-    if vt == VT_BSTR {
-        let bstr = ctx.memory.read::<u32>(pvarg.wrapping_add(8));
-        if bstr != 0 {
-            crate::kernel32::lock()
-                .process_heap
-                .free(&mut ctx.memory, bstr.wrapping_sub(4));
-        }
-    } else if vt & VT_BYREF == 0 && vt > VT_BSTR {
-        crate::faked::faked!(
-            "oleaut32",
-            "VariantClear: an interface, array or record isn't released"
-        );
+    // Wine dereferences pvarg (and faults on a bad one); here a bad pointer fails, logged.
+    let word = |ctx: &Context, at: u32| {
+        crate::guest::user_bytes(&ctx.memory, at, 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    };
+    let (Some(head), Some(value)) = (word(ctx, pvarg), word(ctx, pvarg.wrapping_add(8))) else {
+        crate::guest::bad_pointer("VariantClear", pvarg);
+        return E_INVALIDARG;
+    };
+    let vt = head as u16;
+    if !valid_vartype(vt) {
+        return DISP_E_BADVARTYPE;
     }
-    ctx.memory.write::<u16>(pvarg, 0);
-    0 // S_OK
+    let mut hr = 0; // S_OK
+    if vt & VT_BYREF == 0 {
+        if vt & VT_ARRAY != 0 {
+            hr = SafeArrayDestroy(ctx, value);
+        } else if vt == VT_BSTR {
+            ordinal6(ctx, value);
+        } else if vt == VT_RECORD {
+            crate::faked::faked!(
+                "oleaut32",
+                "VariantClear: a VT_RECORD's record isn't cleared nor its IRecordInfo released"
+            );
+        } else if (vt == VT_DISPATCH || vt == VT_UNKNOWN) && value != 0 {
+            crate::ole32::guest_method(ctx, value, 2, &[]); // IUnknown::Release
+        }
+    }
+    crate::guest::write_user(&mut ctx.memory, pvarg, &0u16.to_le_bytes());
+    hr
 }
 
 /// SysAllocStringLen (ordinal 4): a BSTR (its byte length before the characters) on the process
@@ -284,8 +310,8 @@ fn valid_vartype(vt: u16) -> bool {
 }
 
 /// VariantCopy (ordinal 10): DISP_E_BADVARTYPE for an invalid source type (or VT_CLSID); the
-/// same VARIANT is S_OK; otherwise the destination is cleared (an invalid destination type
-/// fails there) and gets a shallow copy, then a BSTR is copied into a new string and an
+/// same VARIANT is S_OK; otherwise the destination is cleared (an invalid destination type,
+/// or a clear that fails such as a locked array's, is returned) and gets a shallow copy, then a BSTR is copied into a new string and an
 /// interface AddRef'd. By reference, nothing more. Arrays and records aren't copied (no
 /// SafeArrayCopy or IRecordInfo here): refused, logged, the destination left VT_EMPTY.
 // provenance: wine-informed dlls/oleaut32/variant.c VariantCopy
@@ -331,7 +357,11 @@ pub fn ordinal10(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
     if !valid_vartype(dest_vt) {
         return DISP_E_BADVARTYPE;
     }
-    ordinal9(ctx, pvargDest);
+    // Wine: a failed VariantClear (e.g. a locked array's DISP_E_ARRAYISLOCKED) is returned, no copy.
+    let hr = ordinal9(ctx, pvargDest);
+    if hr != 0 {
+        return hr;
+    }
     crate::guest::write_user(&mut ctx.memory, pvargDest, &src);
     if vt & VT_BYREF != 0 {
         return 0;
