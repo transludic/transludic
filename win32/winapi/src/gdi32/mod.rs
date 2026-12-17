@@ -11,6 +11,8 @@ mod text;
 pub use dc::*;
 #[cfg(test)]
 mod tests_dc_state;
+#[cfg(test)]
+mod tests_save_dc;
 pub use text::*;
 mod extra;
 pub use extra::*;
@@ -97,6 +99,8 @@ pub use metafile::*;
 mod emf_play;
 mod metafile_disk;
 #[cfg(test)]
+mod tests_deferred_delete;
+#[cfg(test)]
 mod tests_metafile_disk;
 pub use emf_play::*;
 mod palette;
@@ -112,7 +116,13 @@ mod clip_region;
 #[cfg(test)]
 mod tests_bounds;
 #[cfg(test)]
+mod tests_decode_rle;
+#[cfg(test)]
 mod tests_region_create;
+#[cfg(test)]
+mod tests_set_dibits;
+#[cfg(test)]
+mod tests_set_dibits_to_device;
 #[cfg(test)]
 mod tests_system_palette;
 #[cfg(test)]
@@ -122,6 +132,9 @@ mod ddb_bits;
 pub use ddb_bits::*;
 pub(crate) mod draw_clip;
 mod refusals;
+mod shape_refusals;
+#[cfg(test)]
+mod tests_blt_rop;
 #[cfg(test)]
 mod tests_clip_draw;
 #[cfg(test)]
@@ -129,12 +142,19 @@ mod tests_clip_region;
 #[cfg(test)]
 mod tests_ddb_bits;
 #[cfg(test)]
+mod tests_metafile_clip;
+#[cfg(test)]
 mod tests_mono_blit;
+#[cfg(test)]
+mod tests_shape_refusals;
 pub use refusals::*;
+pub use shape_refusals::*;
 mod clip;
 pub use clip::*;
 mod brush;
 pub use brush::*;
+mod wmf_play;
+pub use wmf_play::*;
 pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
@@ -143,6 +163,8 @@ mod pattern;
 mod tests_brush;
 #[cfg(test)]
 mod tests_current_object;
+#[cfg(test)]
+mod tests_ddb32;
 #[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
@@ -173,3 +195,5 @@ mod tests_symbol_cmap;
 mod tests_text_cp;
 #[cfg(test)]
 mod tests_text_cp_bench;
+#[cfg(test)]
+mod tests_wmf_caps;

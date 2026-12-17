@@ -1,12 +1,17 @@
 mod apc;
 mod change;
 mod child;
+mod child_image;
+mod child_vm;
+mod codepage_wine;
 mod comm;
 mod console;
 mod console_wine;
 mod cp1251;
 mod cp1252_bestfit;
 mod cp437;
+mod dirchanges;
+mod procmem;
 pub(crate) mod xproc;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
@@ -75,11 +80,14 @@ pub use apc::*;
 pub use atom::*;
 pub use change::*;
 pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
+pub(crate) use child::{Target as ChildTarget, suspended_child};
+pub(crate) use child_image::PEB as CHILD_PEB;
 pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
 pub use debug::*;
+pub use dirchanges::*;
 pub use dll::*;
 pub use dosdev::*;
 pub use env::*;
@@ -101,6 +109,7 @@ pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
 pub use process::*;
+pub use procmem::*;
 pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
@@ -116,6 +125,16 @@ pub use wide::*;
 
 mod unimpl;
 pub use unimpl::*;
+mod console_rect;
+pub use console_rect::*;
+mod sysinfo2;
+pub use sysinfo2::*;
+mod waitreg;
+pub use waitreg::*;
+#[cfg(test)]
+mod tests_k32c;
+#[cfg(test)]
+mod tests_k32d;
 
 #[cfg(test)]
 mod locale_tests;
@@ -126,9 +145,17 @@ mod test_tmpdir;
 #[cfg(test)]
 mod tests_atom;
 #[cfg(test)]
+mod tests_barrier;
+#[cfg(test)]
 mod tests_builtin_unload;
 #[cfg(test)]
 mod tests_child;
+#[cfg(test)]
+mod tests_child_image;
+#[cfg(test)]
+mod tests_child_vm;
+#[cfg(test)]
+mod tests_child_vm_model;
 #[cfg(test)]
 mod tests_cmdline_peb;
 #[cfg(test)]
@@ -136,11 +163,15 @@ mod tests_cname;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
+mod tests_cpconv;
+#[cfg(test)]
 mod tests_cpsymbol;
 #[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;
+#[cfg(test)]
+mod tests_crysis_k32;
 #[cfg(test)]
 mod tests_datafile;
 #[cfg(test)]
@@ -156,7 +187,11 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_env_defaults;
+#[cfg(test)]
 mod tests_event_handoff;
+#[cfg(test)]
+mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
@@ -164,17 +199,35 @@ mod tests_gsize;
 #[cfg(test)]
 mod tests_handle_info;
 #[cfg(test)]
+mod tests_heap_grow;
+#[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
+#[cfg(test)]
+mod tests_heapwalk;
 #[cfg(test)]
 mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
+mod tests_k32con;
+#[cfg(test)]
+mod tests_k32e;
+#[cfg(test)]
+mod tests_k32e_cov;
+#[cfg(test)]
+mod tests_k32e_r1;
+#[cfg(test)]
+mod tests_k32e_refused;
+#[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]
+mod tests_load_imports;
+#[cfg(test)]
 mod tests_mailslot;
+#[cfg(test)]
+mod tests_mapping_protect;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
@@ -189,6 +242,8 @@ mod tests_mui;
 mod tests_oem;
 #[cfg(test)]
 mod tests_profile_wine;
+#[cfg(test)]
+mod tests_pseudo;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]

@@ -756,6 +756,7 @@ pub fn MoveWindow(
             super::paint::invalidate_all(hwnd.to_raw());
         }
     };
+    let old_client = super::wnd::client_size(_hWnd.to_raw());
     let state = state();
     let window = state.window.borrow();
     super::set_rect(
@@ -772,6 +773,7 @@ pub fn MoveWindow(
     super::wnd::recalc_client(_hWnd.to_raw());
     let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == _hWnd) else {
         drop(window);
+        super::controls::sized(ctx, _hWnd.to_raw(), old_client);
         repaint(_hWnd);
         return true;
     };
@@ -1057,6 +1059,9 @@ pub fn DefWindowProcW(
             return 0;
         }
         Err(0x46 | 0x7e) => return 0,
+        // WM_VKEYTOITEM, WM_CHARTOITEM: -1, the list box's default action (Wine:
+        // dlls/win32u/defwnd.c default_window_proc).
+        Err(0x2e | 0x2f) => return u32::MAX,
         // WM_CLOSE: the window is destroyed (Wine: dlls/win32u/defwnd.c default_window_proc;
         // Wine user32 cursoricon.c 467-468: the child quits on its WM_DESTROY).
         Err(0x10) => {
@@ -1684,6 +1689,7 @@ fn set_window_pos(
     }
     // Every known window keeps its rect (GetWindowRect), the host window's or not.
     let known = super::get_rect(hWnd);
+    let old_client = super::wnd::client_size(hWnd.to_raw());
     if let Some(old) = known {
         let (x, y) = if uFlags & SWP_NOMOVE != 0 {
             (old.left, old.top)
@@ -1711,6 +1717,7 @@ fn set_window_pos(
         if recalc {
             super::wnd::recalc_client(hWnd.to_raw());
         }
+        super::controls::sized(ctx, hWnd.to_raw(), old_client);
     }
     let state = state();
     let window = state.window.borrow();

@@ -33,13 +33,27 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 // --- pointers, lists, CPU -------------------------------------------------------------------
 
 /// No pointer obfuscation: Encode/DecodePointer are the identity (they only have to round-trip).
+// Wine: dlls/ntdll/rtl.c RtlEncodePointer
 #[win32_derive::dllexport]
 pub fn EncodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
-    Ptr
+    pointer_identity(Ptr)
 }
+// Wine: dlls/ntdll/rtl.c RtlDecodePointer
 #[win32_derive::dllexport]
 pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
-    Ptr
+    pointer_identity(Ptr)
+}
+
+/// Encode/DecodePointer's shared identity, logged once for both.
+fn pointer_identity(ptr: u32) -> u32 {
+    // Wine: dlls/ntdll/rtl.c RtlEncodePointer/RtlDecodePointer rotate the pointer XORed with
+    // the process cookie; only the round trip is observable to a well-behaved program.
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "EncodePointer/DecodePointer: the identity, not Windows' process-cookie encoding"
+    );
+    ptr
 }
 
 /// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
@@ -154,9 +168,21 @@ pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
     }
 }
 
+/// GetConsoleOutputCP: the console's output code page, the OEM code page from AllocConsole on
+/// (SetConsoleOutputCP isn't modelled); without a console, 0 with ERROR_INVALID_HANDLE.
+// Wine: dlls/kernelbase/console.c GetConsoleOutputCP (0 when the condrv ioctl fails: no
+// console); programs/conhost/conhost.c 3059 (a console starts with output_cp = GetOEMCP())
 #[win32_derive::dllexport]
-pub fn GetConsoleOutputCP(_ctx: &mut Context) -> u32 {
-    437
+pub fn GetConsoleOutputCP(ctx: &mut Context) -> u32 {
+    if !super::console::exists() {
+        crate::faked::faked!(
+            "kernel32",
+            "GetConsoleOutputCP before AllocConsole: 0, ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
+        );
+        super::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    super::GetOEMCP(ctx)
 }
 
 #[win32_derive::dllexport]
@@ -666,6 +692,8 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
 }
 
 /// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
+// Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
+// I/O on a synchronous handle is serialized: lock_io)
 #[win32_derive::dllexport]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
@@ -685,7 +713,7 @@ pub fn SetFilePointerEx(
             return false;
         }
     };
-    let mut k = lock();
+    let mut k = super::file::lock_io(hFile.to_raw());
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
@@ -993,6 +1021,7 @@ pub fn GetTempFileNameA(
         z.push(0);
         crate::guest::write_bytes(&mut ctx.memory, lpTempFileName, &z);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 
@@ -1020,6 +1049,7 @@ pub fn GetTempFileNameW(
         // MAX_PATH units, as Wine's swprintf bound.
         put_wstr(ctx, lpTempFileName, 260, &name);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 
@@ -1307,6 +1337,30 @@ fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
     }
 }
 
+/// Whether CreateFileMapping takes this protection: with the SEC_* flags taken off, read-only,
+/// write-copy, read-write or their execute forms; anything else (PAGE_NOACCESS, PAGE_EXECUTE,
+/// combinations) is ERROR_INVALID_PARAMETER. 0 is read-only on a Windows 9x version.
+// Wine: dlls/kernelbase/sync.c CreateFileMappingW (sec_flags; "Win9x compatibility"; the protect
+// switch); kernel32 tests virtual.c 4216-4220 (PAGE_EXECUTE must fail, ERROR_INVALID_PARAMETER).
+// provenance: wine-port dlls/kernelbase/sync.c CreateFileMappingW (protection check) (LGPL-2.1-or-later)
+fn mapping_protect_valid(flProtect: u32) -> bool {
+    const SEC_FLAGS: u32 = 0x0080_0000 // SEC_FILE
+        | 0x0100_0000 // SEC_IMAGE
+        | 0x0400_0000 // SEC_RESERVE
+        | 0x0800_0000 // SEC_COMMIT
+        | 0x1000_0000 // SEC_NOCACHE
+        | 0x4000_0000 // SEC_WRITECOMBINE
+        | 0x8000_0000; // SEC_LARGE_PAGES
+    const VER_PLATFORM_WIN32_WINDOWS: u32 = 1;
+    let protect = flProtect & !SEC_FLAGS;
+    if protect == 0 {
+        return super::osversion::rtl_version().platform == VER_PLATFORM_WIN32_WINDOWS;
+    }
+    // PAGE_READONLY, PAGE_WRITECOPY, PAGE_READWRITE, PAGE_EXECUTE_READ, PAGE_EXECUTE_WRITECOPY,
+    // PAGE_EXECUTE_READWRITE
+    matches!(protect, 0x02 | 0x08 | 0x04 | 0x20 | 0x80 | 0x40)
+}
+
 fn create_file_mapping(
     ctx: &mut Context,
     hFile: HANDLE,
@@ -1315,6 +1369,10 @@ fn create_file_mapping(
     dwMaximumSizeLow: u32,
     name: Option<String>,
 ) -> HANDLE {
+    if !mapping_protect_valid(flProtect) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HANDLE::null();
+    }
     if super::share::recorded(hFile.to_raw()) {
         // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
         // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and

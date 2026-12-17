@@ -61,28 +61,36 @@ pub fn GetConsoleCP(_ctx: &mut Context) -> u32 {
     437
 }
 
-// Wine: dlls/kernelbase/console.c WriteConsoleA (here the text goes to the log)
+/// WriteConsoleA: the text (code page 437, the console's output code page) written into the
+/// screen buffer at its cursor (console_wine::write_console) and logged; the count written is
+/// all of it. A handle that isn't a screen buffer (or no console) is FALSE with
+/// ERROR_INVALID_HANDLE and *written 0 (C runtimes then use WriteFile).
+// provenance: wine-informed dlls/kernelbase/console.c WriteConsoleA
+// Wine: dlls/kernelbase/console.c WriteConsoleA (MultiByteToWideChar(GetConsoleOutputCP()),
+// WriteConsoleW: *written = ret ? length : 0)
 #[win32_derive::dllexport]
 pub fn WriteConsoleA(
     ctx: &mut Context,
-    _hConsoleOutput: u32,
+    hConsoleOutput: u32,
     lpBuffer: u32,
     nNumberOfCharsToWrite: u32,
     lpNumberOfCharsWritten: u32,
     _lpReserved: u32,
 ) -> bool {
-    let n = nNumberOfCharsToWrite.min(1 << 16) as usize;
-    let Some(bytes) = crate::guest::bytes(&ctx.memory, lpBuffer, n) else {
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, lpBuffer, nNumberOfCharsToWrite as usize)
+        .map(<[u8]>::to_vec)
+    else {
         super::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    log::info!("console: {}", text.trim_end());
+    let shown: String = bytes.iter().take(1 << 16).map(|&b| b as char).collect();
+    log::info!("console: {}", shown.trim_end());
+    let ok = super::console::write_console_a(ctx, hConsoleOutput, &bytes);
     if lpNumberOfCharsWritten != 0 {
-        ctx.memory
-            .write::<u32>(lpNumberOfCharsWritten, nNumberOfCharsToWrite);
+        let n = if ok { nNumberOfCharsToWrite } else { 0 };
+        ctx.memory.write::<u32>(lpNumberOfCharsWritten, n);
     }
-    true
+    ok
 }
 
 // ---- Process quotas: accepted, without effect.
@@ -385,7 +393,9 @@ mod edge_tests {
         let mut ctx = context();
         let end = ctx.memory.bytes.len() as u32;
         assert!(!WriteConsoleA(&mut ctx, 0, end - 4, 100, 0, 0));
-        assert!(WriteConsoleA(&mut ctx, 0, 0x2000, 4, 0, 0));
+        // In range, but 0 isn't a console handle: FALSE (Wine: kernelbase console.c console_ioctl,
+        // any failed ioctl is STATUS_INVALID_HANDLE).
+        assert!(!WriteConsoleA(&mut ctx, 0, 0x2000, 4, 0, 0));
         ctx.memory.write::<u16>(0x2000, 0);
         let _ = crate::kernel32::lstrcmpW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2000));
     }

@@ -111,16 +111,6 @@ fn load_dos(
 /// (see x64/PLAN.md), so the image is rebased with its relocations.
 pub const X64_EXE_BASE: u32 = 0x40_0000;
 
-/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the size a section is mapped with,
-/// its VirtualSize (SizeOfRawData without one) rounded up to max(SectionAlignment - 1, page
-/// mask) + 1; at most that much of its raw data is loaded.
-/// Duplicated as pe-interp's main.rs section_map_size (issue 1912).
-fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
-    let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
-    let size = u64::from(if vsize != 0 { vsize } else { raw_size });
-    (size + mask) & !mask
-}
-
 /// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the file range a section's raw data is
 /// read from, in 0x200-byte sectors whatever FileAlignment says: PointerToRawData rounded down,
 /// its offset in that sector plus SizeOfRawData rounded up, at most the mapped size. None
@@ -135,7 +125,7 @@ fn section_file_range(
     const SECTOR: u64 = 0x1ff;
     let round = |addr: u64, size: u64, mask: u64| ((addr & mask) + size + mask) & !mask;
     let align_mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
-    let map_size = section_map_size(sec.VirtualSize, sec.SizeOfRawData, section_alignment);
+    let map_size = exe::pe::section_map_size(sec.VirtualSize, sec.SizeOfRawData, section_alignment);
     // The image's size: SizeOfImage rounded up as a section is (Wine: server/mapping.c
     // get_image_params' map_size).
     let total = round(0, u64::from(image_size), align_mask);

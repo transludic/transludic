@@ -924,12 +924,13 @@ pub fn exported_in(func: &str, ver: u32) -> bool {
         // tools/wineprobe/msvcrt_environ, msvcrt_time). Microsoft's msvcr71 has none of the
         // *32 names either (Wine's msvcr71.spec lists _gmtime32 and others).
         "_get_environ" | "_get_wenviron" | "_mkgmtime" => ver == 0,
-        "mktime" => ver <= 71,
+        // Wine: msvcr70/71.spec difftime; msvcr80+ export only _difftime32/64 (msvcrt.spec has all three).
+        "mktime" | "difftime" => ver <= 71,
         "_putenv_s" | "_wputenv_s" | "getenv_s" | "_wgetenv_s" | "_ctime32_s" | "_ctime64_s"
         | "_gmtime32_s" | "_gmtime64_s" | "_localtime32_s" | "_localtime64_s" | "_strtime_s"
         | "_strdate_s" | "_wstrtime_s" | "_wstrdate_s" | "_mkgmtime32" | "_mkgmtime64"
         | "__daylight" | "__dstbias" | "_get_tzname" | "_gmtime32" | "_localtime32"
-        | "_mktime32" | "_ctime32" => ver == 0 || ver >= 80,
+        | "_mktime32" | "_ctime32" | "_difftime32" | "_difftime64" => ver == 0 || ver >= 80,
         // Wine: msvcrt.spec and msvcr80+ have the _l forms; msvcr71.spec mblen and _mbstrlen only.
         "_mblen_l" | "_mbstrlen_l" => ver == 0 || ver >= 80,
         _ => ver >= export_min_version(func),

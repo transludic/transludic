@@ -399,6 +399,16 @@ pub fn wait_handles_ex(
     ms: u32,
     alertable: bool,
 ) -> u32 {
+    let console_input: Vec<HANDLE>;
+    let handles = if handles.iter().any(|h| console_input_event(*h).is_some()) {
+        console_input = handles
+            .iter()
+            .map(|&h| console_input_event(h).unwrap_or(h))
+            .collect();
+        &console_input[..]
+    } else {
+        handles
+    };
     // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
     // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
     // object under the waiter (issue 0670); end_wait releases them before user APCs run.
@@ -806,6 +816,10 @@ fn wait_handles_held(
 pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
+    // GetCurrentThread()'s pseudo-handle waits on the calling thread, which is never signalled
+    // while it waits (Wine: kernel32 tests sync.c:1404-1409, WAIT_TIMEOUT; WaitForMultipleObjects
+    // refuses pseudo-handles, sync.c test_WaitForMultipleObjects).
+    let hHandle = super::thread::real_thread_handle(ctx, hHandle);
     wait_handles(ctx, &[hHandle], false, dwMilliseconds)
 }
 
@@ -818,12 +832,20 @@ pub fn WaitForSingleObjectEx(
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
+    let hHandle = super::thread::real_thread_handle(ctx, hHandle); // (as WaitForSingleObject)
     wait_handles_ex(ctx, &[hHandle], false, dwMilliseconds, bAlertable)
+}
+
+/// The console's input handle waits on the event console.rs sets while input is queued (Wine:
+/// conhost signals the input object then; kernel32 tests console.c testWaitForConsoleInput).
+fn console_input_event(h: HANDLE) -> Option<HANDLE> {
+    super::console::input_wait_handle(h.to_raw()).map(HANDLE::from_raw)
 }
 
 /// Whether `h` is an object wait_handles can wait on (an event, mutex, semaphore, waitable
 /// timer or thread); anything else makes the wait fail with WAIT_FAILED.
 pub(crate) fn waitable(h: HANDLE) -> bool {
+    let h = console_input_event(h).unwrap_or(h);
     lock()
         .objects
         .get_mut(h)

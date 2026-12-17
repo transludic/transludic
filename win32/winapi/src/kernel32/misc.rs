@@ -87,7 +87,7 @@ pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
 pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -> bool {
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
-    let name = b"THESEUS";
+    let name = super::COMPUTER_NAME.as_bytes();
     // The size the name needs with its NUL (a constant: no arithmetic on guest values).
     let needed = b"THESEUS\0".len() as u32;
     let Some(size) = nSize.read(&ctx.memory) else {
@@ -127,6 +127,7 @@ pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<
 // provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread)
 #[win32_derive::dllexport]
 pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u32) -> bool {
+    let hThread = super::thread::real_thread_handle(ctx, hThread);
     if hThread.to_raw() == ctx.thread_handle {
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }

@@ -803,6 +803,8 @@ mod tests_dos_vif;
 #[cfg(test)]
 mod tests_exit_flags;
 #[cfg(test)]
+mod tests_locked;
+#[cfg(test)]
 mod tests_real;
 #[cfg(test)]
 mod tests_real_hlt;

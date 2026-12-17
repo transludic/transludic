@@ -71,10 +71,14 @@ pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITM
         kernel32::set_last_error(8);
         return HBITMAP::null();
     }
+    // Device bitmaps keep Windows' layout at every depth, 32 bits included: B, G, R and an X
+    // byte that blits between 32-bit bitmaps carry (gdi32 tests bitmap.c test_32bit_ddb,
+    // 4080/4109: StretchBlt to a 32-bit DIB keeps CreateBitmap's 0x40, where an R, G, B, A
+    // bitmap lost it). Only window surfaces are R, G, B, A (Bitmap::new_simple), their A kept opaque.
     let mut bitmap = Bitmap::new_simple(w, h, pixels);
+    bitmap.bgrx = true;
     if bpp != 32 {
         bitmap.bit_count = bpp;
-        bitmap.bgrx = true;
         bitmap.palette = super::palette::default_color_table(bpp);
     }
     let h = gdi32::lock().new_bitmap_handle(bitmap).0;
@@ -82,7 +86,7 @@ pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITM
     h
 }
 
-/// Device bitmaps of the depth asked for (1, 4, 8, 16, 24 or 32 bits; 32 in our RGBA layout).
+/// Device bitmaps of the depth asked for (1, 4, 8, 16, 24 or 32 bits; 32 as B, G, R, X).
 /// Initial bits are set as SetBitmapBits sets them (ddb_bits.rs). Wine: dlls/gdi32/objects.c
 /// CreateBitmap and dlls/win32u/bitmap.c NtGdiCreateBitmap (issue 1483: every depth was made
 /// 32-bit, so GetObject described 1-bit bitmaps as 32-bit and bitmap.c aborted).
@@ -280,7 +284,7 @@ pub fn CreateDIBSection(
 /// palette (modulo the entries read), the rest of the 1 << biBitCount entries black. None (the
 /// DIB isn't made) for a DC without a palette or a palette without entries. Wine:
 /// dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo (the count), fill_color_table_from_pal_colors.
-fn pal_colors_table(
+pub(super) fn pal_colors_table(
     ctx: &mut Context,
     hdc: HDC,
     pbmi: u32,
@@ -339,8 +343,11 @@ pub(crate) fn rop_uses_src(rop: u32) -> bool {
 /// PatBlt. Wine: dlls/win32u/bitblt.c NtGdiPatBlt (a rop that reads the source is FALSE, an
 /// unknown DC FALSE; the corners go through the mapping mode, lp_to_dp) and dlls/win32u/dibdrv/
 /// graphics.c dibdrv_PatBlt: the ternary rop is the binary one it is without the source
-/// (get_rop2_from_rop), and the rectangle (either corner first) is filled with the DC's brush
-/// under it, clipped to the bitmap (fill.rs; hatched and pattern brushes faked there).
+/// (get_rop2_from_rop), and the rectangle is filled with the DC's brush under it, clipped to
+/// the bitmap (fill.rs; hatched and pattern brushes faked there). The rectangle is Wine's
+/// get_bounding_rect of the device corners (dlls/win32u/ntgdi_private.h; get_vis_rectangles
+/// in bitblt.c): a negative device extent (a negative width or height, a mirrored mapping)
+/// covers x + w + 1 ..= x, so the corner the extent starts from is in it (issue 2076).
 #[win32_derive::dllexport]
 pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
     if rop_uses_src(rop) {
@@ -358,8 +365,21 @@ pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: 
         return false;
     };
     let rop2 = gdi32::fill::rop2_from_rop3(rop);
-    gdi32::fill::fill_rect(&mut ctx.memory, hdc, (p0.x, p0.y, p1.x, p1.y), rop2);
+    let (x0, x1) = bounding(p0.x, p1.x);
+    let (y0, y1) = bounding(p0.y, p1.y);
+    gdi32::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
     true
+}
+
+/// One axis of Wine's get_bounding_rect (dlls/win32u/ntgdi_private.h) from the device corners
+/// `a` (where the extent starts) and `b` (start + extent): `a..b`, or for a negative extent
+/// `b + 1..a + 1`.
+fn bounding(a: i32, b: i32) -> (i32, i32) {
+    if a > b {
+        (b.saturating_add(1), a.saturating_add(1))
+    } else {
+        (a, b)
+    }
 }
 
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
@@ -571,9 +591,11 @@ mod dib_tests {
                 gdi32::DeleteObject(ctx, dib),
                 "selected: deletion deferred, TRUE"
             );
+            // Deselected, it goes; deleting it again fails (Wine 12, probe
+            // tools/wineprobe/gdi32_delete_selected.c: "bitmap type after deselect 0").
             SelectObject(ctx, mem, old);
-            assert!(gdi32::DeleteObject(ctx, dib));
             assert_eq!(GetObjectType(ctx, dib), 0);
+            assert!(!gdi32::DeleteObject(ctx, dib));
             assert!(gdi32::DeleteObject(ctx, mem), "a DC: deleted");
             assert_eq!(GetObjectType(ctx, mem), 0);
         });

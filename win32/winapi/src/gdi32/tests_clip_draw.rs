@@ -97,8 +97,10 @@ fn patblt_clipped() {
         let (dc, bits) = dib(ctx, 0);
         gdi32::SelectObject(ctx, dc, red);
         hole(ctx, dc);
+        // Negative extents cover x + w + 1 ..= x: columns and rows 1..=W, the last clipped
+        // (Wine: dlls/win32u/ntgdi_private.h get_bounding_rect; issue 2076).
         assert!(gdi32::PatBlt(ctx, dc, W, W, -W, -W, PATCOPY));
-        check(ctx, bits, |x, y| !in_hole(x, y), RED, 0);
+        check(ctx, bits, |x, y| x >= 1 && y >= 1 && !in_hole(x, y), RED, 0);
         // An empty clip region: nothing.
         let (dc, bits) = dib(ctx, 0);
         gdi32::SelectObject(ctx, dc, red);

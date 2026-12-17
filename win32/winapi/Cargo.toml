@@ -17,11 +17,8 @@ ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] 
 ab_glyph_rasterizer = "0.1.10"
 host = { workspace = true }
 log = { workspace = true }
-# d3dx9_27/image.rs: PNG and JPEG decoding where Wine's d3dx9 uses windowscodecs (libpng,
-# libjpeg). png gives the palette indices and 16-bit samples WIC hands D3DX; zune-jpeg is the
-# image crate's JPEG decoder, without its SIMD paths so native and wasm decode alike.
+# user32/cursor_file.rs: PNG-compressed cursor and icon images (win32/winapi_d3dx9 uses it too).
 png = { version = "0.17.16", default-features = false }
-zune-jpeg = { version = "0.4.21", default-features = false, features = ["std"] }
 runtime = { workspace = true }
 widestring = { workspace = true }
 win32-derive = { path = "../derive" }
@@ -50,3 +47,8 @@ x64 = ["runtime/x64"]
 host-heap-stats = []
 # BUILTIN_TABLE: every builtin with its entry, for win32/pe-interp.
 builtin-table = []
+# The test helpers (test_util, program::set_modules_for_tests, the wtrace replay) and the unit
+# tests' behaviour (faked's strict mode off, FAIL_SPAWN, the fixed raster clock) for the tests of
+# the split-out crates (win32/winapi_d3dx9, win32/winapi_facade), which turn it on as a
+# dev-dependency only (deusex-web traces/winsplit/DESIGN.md).
+test-util = ["builtin-table"]

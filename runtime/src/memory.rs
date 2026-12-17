@@ -237,6 +237,14 @@ impl Memory<'_> {
 pub trait MemRead: zerocopy::FromBytes {}
 impl<T: zerocopy::FromBytes> MemRead for T {}
 
+/// Null-page accesses seen so far (null_ptr; with the null_page_check feature).
+static NULL_PAGE_ACCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many null-page accesses null_ptr has reported.
+pub fn null_page_accesses() -> u64 {
+    NULL_PAGE_ACCESSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A trait for types that can be written to memory with .write().
 pub trait MemWrite: zerocopy::IntoBytes + zerocopy::Immutable {}
 impl<T: zerocopy::IntoBytes + zerocopy::Immutable> MemWrite for T {}
@@ -257,9 +265,7 @@ impl<'a> Memory<'a> {
     #[cold]
     #[inline(never)]
     pub fn null_ptr(&self, addr: u32) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let n = NULL_PAGE_ACCESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 3 {
             let bt = std::backtrace::Backtrace::force_capture().to_string();
             let frames: Vec<&str> = bt
@@ -274,7 +280,7 @@ impl<'a> Memory<'a> {
     }
 
     #[inline(always)]
-    fn check_access(&self, addr: u32) {
+    pub(crate) fn check_access(&self, addr: u32) {
         if cfg!(feature = "null_page_check") && addr < 0x1000 && self.null_page {
             self.null_ptr(addr);
         }
@@ -294,7 +300,13 @@ impl<'a> Memory<'a> {
             return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
         }
         // Safety: natively base..base + 4 GiB + SLACK is allocated; on wasm see the struct.
-        unsafe { std::ptr::read_unaligned(self.base().add(addr as usize) as *const T) }
+        let p = unsafe { self.base().add(addr as usize) };
+        if cfg!(feature = "tso-atomic") {
+            if let Some(v) = ordered_read::<T>(p) {
+                return v;
+            }
+        }
+        unsafe { std::ptr::read_unaligned(p as *const T) }
     }
 
     #[inline(always)]
@@ -314,7 +326,11 @@ impl<'a> Memory<'a> {
             return;
         }
         // Safety: as in read.
-        unsafe { std::ptr::write_unaligned(self.base().add(addr as usize) as *mut T, val) }
+        let p = unsafe { self.base().add(addr as usize) };
+        if cfg!(feature = "tso-atomic") && ordered_write(p, &val) {
+            return;
+        }
+        unsafe { std::ptr::write_unaligned(p as *mut T, val) }
     }
 
     /// `read` of the VGA window while its planes are on: the bytes the planes give.
@@ -343,7 +359,13 @@ impl<'a> Memory<'a> {
             return T::read_from_bytes(&self.bytes[addr..addr + std::mem::size_of::<T>()]).unwrap();
         }
         // Safety: as in read.
-        unsafe { std::ptr::read_unaligned(self.base().add(addr as usize) as *const T) }
+        let p = unsafe { self.base().add(addr as usize) };
+        if cfg!(feature = "tso-atomic") {
+            if let Some(v) = ordered_read::<T>(p) {
+                return v;
+            }
+        }
+        unsafe { std::ptr::read_unaligned(p as *const T) }
     }
 
     /// `write` of an address known to be in the low guest memory (see read_low).
@@ -357,7 +379,11 @@ impl<'a> Memory<'a> {
             return;
         }
         // Safety: as in read.
-        unsafe { std::ptr::write_unaligned(self.base().add(addr as usize) as *mut T, val) }
+        let p = unsafe { self.base().add(addr as usize) };
+        if cfg!(feature = "tso-atomic") && ordered_write(p, &val) {
+            return;
+        }
+        unsafe { std::ptr::write_unaligned(p as *mut T, val) }
     }
 
     /// Read the bytes of a NUL-terminated string, without the terminator. A string that runs
@@ -536,6 +562,9 @@ impl Memory<'_> {
     /// The host pointer to an aligned guest word, or None for a misaligned one.
     #[inline(always)]
     fn atomic_ptr<T: AtomicWord>(&self, addr: u32) -> (u32, Option<*mut u8>) {
+        // The null-page check, as Memory::read/write do (the VGA window is the caller's:
+        // interp_isa locked_step leaves it to the ordinary path).
+        self.check_access(addr);
         let addr = fold(addr);
         let p = unsafe { self.base().add(addr as usize) };
         // The host pointer's alignment: wasm's atomic instructions trap on a misaligned one.
@@ -673,4 +702,46 @@ mod atomic_tests {
         assert_eq!(mem.atomic_swap::<u16>(0x203, 0xabcd), 0x0011); // misaligned
         assert_eq!(mem.read::<u8>(0x204), 0xab);
     }
+}
+
+/// tso-atomic: an aligned 1/2/4/8-byte guest read as an acquire load (None: misaligned or
+/// another size, read plainly).
+#[inline(always)]
+fn ordered_read<T: MemRead>(p: *mut u8) -> Option<T> {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Acquire};
+    let n = std::mem::size_of::<T>();
+    if n > 8 || p as usize % n != 0 {
+        return None;
+    }
+    // Safety: aligned, in guest memory; T is plain bytes (FromBytes) of the same size.
+    unsafe {
+        Some(match n {
+            1 => std::mem::transmute_copy(&(*(p as *const AtomicU8)).load(Acquire)),
+            2 => std::mem::transmute_copy(&(*(p as *const AtomicU16)).load(Acquire)),
+            4 => std::mem::transmute_copy(&(*(p as *const AtomicU32)).load(Acquire)),
+            8 => std::mem::transmute_copy(&(*(p as *const AtomicU64)).load(Acquire)),
+            _ => return None,
+        })
+    }
+}
+
+/// tso-atomic: an aligned 1/2/4/8-byte guest write as a release store; false if not done.
+#[inline(always)]
+fn ordered_write<T: MemWrite>(p: *mut u8, val: &T) -> bool {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Release};
+    let n = std::mem::size_of::<T>();
+    if n > 8 || p as usize % n != 0 {
+        return false;
+    }
+    // Safety: as in ordered_read.
+    unsafe {
+        match n {
+            1 => (*(p as *const AtomicU8)).store(std::mem::transmute_copy(val), Release),
+            2 => (*(p as *const AtomicU16)).store(std::mem::transmute_copy(val), Release),
+            4 => (*(p as *const AtomicU32)).store(std::mem::transmute_copy(val), Release),
+            8 => (*(p as *const AtomicU64)).store(std::mem::transmute_copy(val), Release),
+            _ => return false,
+        }
+    }
+    true
 }

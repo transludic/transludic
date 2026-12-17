@@ -1729,6 +1729,7 @@ impl Gpu {
             return;
         };
         self.apply_view(st, size);
+        note_table_fog(&st.render_states);
         let state = pipeline::pipeline_key(st);
         // Vertex layout.
         let decl_obj = st.vertex_declaration;
@@ -1747,11 +1748,7 @@ impl Gpu {
         } else {
             0
         };
-        let vs_obj = st
-            .objects
-            .get(&st.vertex_shader)
-            .filter(|o| o.kind == Some(Kind::VertexShader) && !o.blob.is_empty())
-            .map(|_| st.vertex_shader);
+        let vs_obj = gl::vertex_shader_in_use(st, &elems);
         let ps_obj = st
             .objects
             .get(&st.pixel_shader)
@@ -3268,9 +3265,53 @@ fn raw_texel(how: Layout, dst: u32, b: [u8; 4]) -> Option<[u8; 4]> {
     })
 }
 
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader
+/// Table fog (FOGENABLE with FOGTABLEMODE != NONE) here goes by the fragment's window z, which
+/// includes DEPTHBIAS (wgsl.rs frag_epilogue, ffp_wgsl.rs fog 5), not by the eye depth (w under
+/// a perspective projection) as on GL (glsl::fog_coord) and in Wine, so the caps leave WFOG out
+/// on WebGPU (raster_caps). Issue 2053.
+fn note_table_fog(r: &[u32]) {
+    let on = |i: usize| r.get(i).is_some_and(|&v| v != 0);
+    if on(rs::FOGENABLE) && on(rs::FOGTABLEMODE) {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "WebGPU table fog goes by the fragment's window z (DEPTHBIAS included), not the eye depth w as on GL and in Wine; WFOG not reported"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Table fog on WebGPU is reported (a "differs" faked!), naming the window z it uses and the
+    /// WFOG it leaves out; fog off or vertex fog only isn't.
+    #[test]
+    fn table_fog_differs_is_reported() {
+        let site = |s: &[(&str, &str, &str, u64)]| {
+            s.iter()
+                .find(|(kind, area, what, _)| {
+                    *kind == "differs"
+                        && *area == "d3d9"
+                        && what.contains("table fog")
+                        && what.contains("window z")
+                        && what.contains("WFOG")
+                })
+                .map(|e| e.3)
+        };
+        let mut r = vec![0u32; 256];
+        r[rs::FOGENABLE] = 1;
+        r[rs::FOGVERTEXMODE] = 3; // LINEAR vertex fog: not table fog
+        note_table_fog(&r);
+        r[rs::FOGENABLE] = 0;
+        r[rs::FOGTABLEMODE] = 3;
+        note_table_fog(&r);
+        assert_eq!(site(&crate::faked::snapshot()), None);
+        r[rs::FOGENABLE] = 1;
+        note_table_fog(&r);
+        assert_eq!(site(&crate::faked::snapshot()), Some(1));
+    }
 
     fn key(color_mask: u16, blend: bool) -> PipelineKey {
         PipelineKey {

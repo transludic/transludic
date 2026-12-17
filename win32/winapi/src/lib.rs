@@ -9,6 +9,7 @@ extern crate self as winapi;
 
 pub mod advapi32;
 pub mod avifil32;
+pub mod avrt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod bot;
 /// The test bots run natively on x86-64 Linux only (bot.rs).
@@ -48,7 +49,6 @@ pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
 pub mod d3dim;
-pub mod d3dx9_27;
 mod data_imports;
 pub mod dbghelp;
 pub mod ddraw;
@@ -82,11 +82,14 @@ pub mod imm32;
 mod interp;
 pub mod iphlpapi;
 pub mod kernel32;
-mod locked_state;
+// pub for the split-out DLL crates (win32/winapi_d3dx9).
+pub mod locked_state;
+pub mod mapi32;
 pub mod memstat;
 pub mod mpr;
 pub mod msacm32;
 pub mod msacm32_adpcm_wine;
+pub mod mscoree;
 pub mod msimg32;
 pub mod msvcrt;
 pub mod msvfw32;
@@ -106,6 +109,7 @@ pub mod opengl32;
 pub mod opengl32_core;
 pub mod opengl32_ext;
 pub mod pace;
+pub mod pdh;
 mod point;
 pub mod powrprof;
 pub mod program;
@@ -141,6 +145,8 @@ pub mod wininet;
 pub mod winmm;
 pub mod winspool;
 pub mod wintrust;
+pub mod wmvcore;
+pub mod wnaspi32;
 pub mod ws2_32;
 pub mod wsock32;
 pub mod x3daudio1_1;
@@ -201,232 +207,9 @@ pub fn winapi_dll(stem: &str) -> &str {
         .map_or(stem, |(_, to)| *to)
 }
 
-/// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
-/// instead of importing statically. The translator reserves a callable address
-/// for each of these, so a call through the returned pointer lands somewhere.
-///
-/// Statically imported functions need no entry here; only add a name when a
-/// program is seen looking it up by hand.
-pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
-    // The Microsoft C runtime loads user32 on demand to report fatal errors.
-    (
-        "user32",
-        &["MessageBoxA", "GetActiveWindow", "GetLastActivePopup"],
-    ),
-    // OpenGL drivers load OpenGL and its GDI helpers by name (program layouts opt in with
-    // "dynamic opengl32").
-    ("opengl32", opengl32::EXPORTS),
-    // OpenGL 4.6 core profile, found through wglGetProcAddress (layouts opt in with
-    // "dynamic opengl32_core"; a separate list, so other programs' builtins keep their numbers).
-    ("opengl32_core", opengl32_core::EXPORTS),
-    // OpenGL extensions for the compatibility front end on WebGPU (gl/), found through
-    // wglGetProcAddress (layouts opt in with "dynamic opengl32_ext").
-    ("opengl32_ext", opengl32_ext::EXPORTS),
-    (
-        "gdi32",
-        &[
-            "ChoosePixelFormat",
-            "DescribePixelFormat",
-            "GetPixelFormat",
-            "SetPixelFormat",
-            "SwapBuffers",
-            // Smacker (smackw32.dll) looks these up by name (strict import gate, StarCraft).
-            "CreateDIBSection",
-            "SetDIBColorTable",
-        ],
-    ),
-    // DirectSound's COM methods, for programs that create its objects through
-    // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).
-    ("dsound", dsound::IDirectSound::EXPORTS),
-    ("dsound", dsound::IDirectSoundBuffer::EXPORTS),
-    // Found with GetProcAddress (Bink's binkw32 asks for DirectSoundCreate), last so the
-    // methods' numbering stays.
-    ("dsound", &["DirectSoundCreate"]),
-    // DirectDraw's COM methods (see com::new_object), for programs that import ddraw.
-    ("ddraw", ddraw::IDirectDraw::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawPalette::EXPORTS),
-    ("ddraw", ddraw::IDirectDraw7::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
-    // Direct3D 9, D3DX 9's effects, DirectInput 8 and DirectSound 8 (see com::new_object):
-    // programs that import d3d9, d3dx9_27 or dinput8 get them; DirectSound 8's interfaces are
-    // under "dsound8" (a layout opts in with "dynamic dsound8"), so dsound's numbering stays.
-    ("d3d9", d3d9::IDirect3D9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DDevice9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DSwapChain9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DSurface9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVolume9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVertexBuffer9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DIndexBuffer9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DTexture9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DCubeTexture9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVolumeTexture9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVertexDeclaration9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVertexShader9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DPixelShader9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DStateBlock9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DQuery9::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXEffect::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXEffectCompiler::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXBuffer::EXPORTS),
-    ("dinput8", dinput8::IDirectInput8::EXPORTS),
-    ("dinput8", dinput8::IDirectInputDevice8::EXPORTS),
-    ("dsound8", dsound8::IDirectSound8::EXPORTS),
-    ("dsound8", dsound8::IDirectSoundBuffer8::EXPORTS),
-    ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
-    ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
-    ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
-    // DirectSound's standard effects (dsdmo.rs), the DMOs SetFX makes: under "dsdmo" (a layout
-    // opts in with "dynamic dsdmo"), a DLL name of its own so no program's builtins renumber.
-    ("dsdmo", dsdmo::IMediaObject::EXPORTS),
-    ("dsdmo", dsdmo::IMediaObjectInPlace::EXPORTS),
-    ("dsdmo", dsdmo::IDirectSoundFX::EXPORTS),
-    ("dsdmo", dsdmo::IDirectSoundFXI3DL2Reverb::EXPORTS),
-    // The factories, for programs that load d3d9.dll or dinput8.dll by name and look them up
-    // (Halo; layouts opt in with "dynamic d3d9", "dynamic dinput8"). A program that imports
-    // these DLLs imports the factory too, so its builtins keep their numbering. DirectSoundCreate8
-    // is not here: dsound's importers (most of the other games) would gain a name and renumber;
-    // a program that needs it lists it in a layer file (halo/halo.layer).
-    ("d3d9", &["Direct3DCreate9"]),
-    ("dinput8", &["DirectInput8Create"]),
-    // DirectDraw 4 and Direct3D 3 (DirectX 6) on the Direct3D 9 device (d3d6.rs): their COM
-    // methods under the pseudo-DLL "d3d6", which a layout opts into with "dynamic d3d6", so
-    // ddraw's importers keep their builtin numbering. The factories (d3d6::DirectDrawCreate,
-    // DirectDrawEnumerateA) are named in a program's layer file as ddraw's.
-    ("d3d6", d3d6::IDirectDraw::EXPORTS),
-    ("d3d6", d3d6::IDirectDraw4::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawSurface4::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawPalette::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawClipper::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawGammaControl::EXPORTS),
-    ("d3d6", d3d6::IDirect3D3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DDevice3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DViewport3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DTexture2::EXPORTS),
-    ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
-    ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DLight::EXPORTS),
-    // Direct3D 3 and 5 on crate::ddraw's surfaces (d3dim.rs): their COM methods under the
-    // pseudo-DLL "d3dim", which a layout opts into with "dynamic d3dim" (a DLL name of its own,
-    // so no other program's builtins renumber).
-    ("d3dim", d3dim::IDirect3D::EXPORTS),
-    ("d3dim", d3dim::IDirect3D2::EXPORTS),
-    ("d3dim", d3dim::IDirect3D3::EXPORTS),
-    ("d3dim", d3dim::IDirect3DDevice::EXPORTS),
-    ("d3dim", d3dim::IDirect3DDevice2::EXPORTS),
-    ("d3dim", d3dim::IDirect3DExecuteBuffer::EXPORTS),
-    ("d3dim", d3dim::IDirect3DViewport3::EXPORTS),
-    ("d3dim", d3dim::IDirect3DMaterial::EXPORTS),
-    ("d3dim", d3dim::IDirect3DMaterial2::EXPORTS),
-    ("d3dim", d3dim::IDirect3DMaterial3::EXPORTS),
-    ("d3dim", d3dim::IDirect3DLight::EXPORTS),
-    ("d3dim", d3dim::IDirect3DTexture::EXPORTS),
-    ("d3dim", d3dim::IDirect3DTexture2::EXPORTS),
-    ("d3dim", d3dim::IDirect3DDevice3::EXPORTS),
-    // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
-    // last, so no program's builtins renumber.
-    ("dsound8", dsound8::IClassFactory::EXPORTS),
-    // The DxDiag provider's interfaces (CoCreateInstance(CLSID_DxDiagProvider); Halo), for a
-    // layout that opts in with "dynamic dxdiagn".
-    ("dxdiagn", dxdiagn::IDxDiagProvider::EXPORTS),
-    ("dxdiagn", dxdiagn::IDxDiagContainer::EXPORTS),
-    // The stub shader validator (d3d9's Direct3DShaderValidatorCreate9), opt-in.
-    (
-        "d3d9_validator",
-        d3d9_validator::IDirect3DShaderValidator9::EXPORTS,
-    ),
-    // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
-    ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
-    // IStream and ILockBytes on an HGLOBAL (ole32's CreateStreamOnHGlobal,
-    // CreateILockBytesOnHGlobal; ole32_stg.rs), opt-in with "dynamic ole32_stg".
-    ("ole32_stg", ole32_stg::IStream::EXPORTS),
-    ("ole32_stg", ole32_stg::ILockBytes::EXPORTS),
-    // IStorage, its IStream and IEnumSTATSTG (StgCreateDocfile, StgOpenStorage...;
-    // ole32_stg/storage.rs), the same opt-in.
-    ("ole32_stg", ole32_stg::IStorage::EXPORTS),
-    ("ole32_stg", ole32_stg::StgStream::EXPORTS),
-    ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
-    // OleGetClipboard's IDataObject (ole32_clip.rs), opt-in with "dynamic ole32_clip".
-    ("ole32_clip", ole32_clip::IDataObject::EXPORTS),
-    ("ole32_clip", ole32_clip::IEnumFORMATETC::EXPORTS),
-    // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
-    // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
-    ("wing32", wing32::EXPORTS),
-    // d3dx9_27's ID3DXConstantTable (D3DXGetShaderConstantTable). Its place in this list doesn't
-    // matter for numbering: tc numbers a program's builtins in sorted name order (layout.rs), so
-    // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
-    // name (as opengl32_core or d3d9_validator below) leaves other programs' numbers alone.
-    ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
-    // d3dx9_27's ID3DXMesh, ID3DXFont, ID3DXLine, ID3DXRenderToSurface and ID3DXEffectPool (the
-    // objects of D3DXCreateMesh/Box/..., D3DXCreateFont*, D3DXCreateLine,
-    // D3DXCreateRenderToSurface, D3DXCreateEffectPool). As above, every d3dx9_27 importer gains
-    // these builtins.
-    ("d3dx9_27", d3dx9_27::ID3DXMesh::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXFont::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXLine::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXRenderToSurface::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXEffectPool::EXPORTS),
-    // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
-    // program's builtins renumber.
-    ("dplayx", dplayx::IDirectPlay::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay2A::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay2::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay3A::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay3::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay4A::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay4::EXPORTS),
-    ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
-    ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
-    ("dplayx", dplayx::IClassFactory::EXPORTS),
-    // The shell link object's interfaces (CoCreateInstance(CLSID_ShellLink); shelllink.rs), for a
-    // layout that opts in with "dynamic shelllink": a DLL name of its own, so no shell32
-    // importer's builtins renumber.
-    ("shelllink", shelllink::IShellLinkA::EXPORTS),
-    ("shelllink", shelllink::IShellLinkW::EXPORTS),
-    ("shelllink", shelllink::IPersistFile::EXPORTS),
-    // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
-    // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
-    // so no other program's builtins renumber.
-    ("d3d8", d3d8::IDirect3D8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DDevice8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DSwapChain8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DSurface8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DVolume8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DVertexBuffer8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DIndexBuffer8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DTexture8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DCubeTexture8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DVolumeTexture8::EXPORTS),
-    (
-        "d3d8",
-        &[
-            "Direct3DCreate8",
-            "DebugSetMute",
-            "ValidateVertexShader",
-            "ValidatePixelShader",
-            "D3D8GetSWInfo",
-        ],
-    ),
-    // DirectDraw's other interfaces (IDirectDraw2, 4; IDirectDrawSurface2, 3, 4; the clipper,
-    // the gamma control) and DirectDrawCreateClipper, last, so no program's builtins renumber.
-    ("ddraw", ddraw::IDirectDraw2::EXPORTS),
-    ("ddraw", ddraw::IDirectDraw4::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface2::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface3::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface4::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawClipper::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
-    ("ddraw", &["DirectDrawCreateClipper"]),
-    ("ddraw", &["GetSurfaceFromDC"]),
-    // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
-    // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
-    ("dinput7", dinput7::IDirectInput7::EXPORTS),
-    // The exclusive-mode window procedure SetCooperativeLevel(DDSCL_EXCLUSIVE) subclasses the
-    // window with (ddraw/focus_window.rs; not a Windows export: it gives the procedure an
-    // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
-    ("ddraw", &["DDrawWindowProc"]),
-    ("d3d6", &["DDrawWindowProc"]),
-];
+// DYNAMIC_EXPORTS and dynamic_exports(), the functions a program may resolve at run time, are
+// win32/winapi_facade's: the list names the split-out crates' interfaces (d3dx9_27's) between the
+// core's, and tc numbers builtins in its order (deusex-web traces/winsplit/DESIGN.md).
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
 // the glue build.rs generates for this checkout's setting (empty without one).
@@ -446,12 +229,6 @@ pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (ctx, return_addr);
-}
-
-/// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
-/// repeat names of DYNAMIC_EXPORTS: an extern module standing in for a winapi DLL).
-pub fn dynamic_exports() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    DYNAMIC_EXPORTS.iter().chain(EXTERN_EXPORTS).copied()
 }
 
 /// Whether an extern module provides `dll`'s `func`; then it is the builtin, ahead of winapi's
@@ -521,8 +298,9 @@ pub mod stub_kind {
 
 #[cfg(test)]
 mod bad_input_tests;
-#[cfg(test)]
-mod wtrace_replay;
+// Also for win32/winapi_facade's replay of d3dx9_33 (feature test-util).
+#[cfg(any(test, feature = "test-util"))]
+pub mod wtrace_replay;
 #[cfg(test)]
 mod export_kinds_tests {
     /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE
@@ -780,8 +558,9 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
-        gil::yield_now();
+        crate::gil::spin();
     });
+    crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
     ctx.call_guest(exe.entry_point, &[]);
@@ -802,8 +581,9 @@ pub fn run(exe: &EXEData) {
 
 /// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
 /// only code is a return address (`RET`) for the wrappers to jump to.
-#[cfg(test)]
-pub(crate) mod test_util {
+// Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util {
     use runtime::{CPU, Cont, ContFn, Context, Memory};
 
     pub const RET: u32 = 0x1000;
