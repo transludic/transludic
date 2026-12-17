@@ -173,6 +173,50 @@ pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, 
     Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
 
+/// The process's modules as (base, size, path), for toolhelp's module list: the program, its
+/// loaded translated DLLs, the DLLs loaded from files, then the builtin DLLs, each once. A
+/// builtin has no image in guest memory: its base is its handle, its size 0 (faked, as
+/// K32GetModuleInformation's).
+pub(super) fn module_list(ctx: &Context) -> Vec<(u32, u32, String)> {
+    let image_base = lock().image_base;
+    let mut bases = vec![image_base];
+    bases.extend(
+        crate::program::bases()
+            .into_iter()
+            .filter(|&b| crate::program::find_by_base(b).is_some_and(crate::program::is_loaded)),
+    );
+    bases.extend(super::image_file::bases());
+    let builtins: Vec<u32> = {
+        let k = lock();
+        (0..0x1_0000u32)
+            .map(|i| MODULE_HANDLE_BASE.wrapping_add(i))
+            .take_while(|&h| k.dlls.module_name(h).is_some())
+            .collect()
+    };
+    if !builtins.is_empty() {
+        crate::faked::faked!(
+            "kernel32",
+            "toolhelp module list: a builtin DLL's base is its handle and its size 0 (no image)"
+        );
+    }
+    bases.extend(builtins);
+    let mut out: Vec<(u32, u32, String)> = Vec::new();
+    for base in bases {
+        if base == 0 || out.iter().any(|(b, _, _)| *b == base) {
+            continue;
+        }
+        let Some(path) = module_path(base) else {
+            continue;
+        };
+        let size = crate::program::find_by_base(base)
+            .map(|d| d.size)
+            .or_else(|| image_info(ctx, base).map(|(size, _)| size))
+            .unwrap_or(0);
+        out.push((base, size, path.into_owned()));
+    }
+    out
+}
+
 /// Whether `hModule` (not NULL) is a loaded module: the program, one of its DLLs or a builtin.
 pub(crate) fn module_known(hModule: HMODULE) -> bool {
     hModule != 0 && module_path(hModule).is_some()

@@ -4,8 +4,13 @@
 //! refresh there, every tick it delivered found the lock and no click landed. The wait is owed
 //! until the program has left that function (or MAX_DEFER calls), and delivers as before there:
 //! every tick, in order, none lost.
+//!
+//! Issue 1941: these run on the test clock (idle.rs clock_ns), the PIT with them, so that how
+//! fast the machine runs them (load, coverage instrumentation) doesn't decide what they see: the
+//! code between two waits takes no time, and a wait moves the clock on by what it waits.
 
 use super::*;
+use crate::flat::idle;
 use runtime::{Cont, ContFn};
 
 /// The program's timer handler (int 08h): counts ticks at 3900h, those that found the "lock"
@@ -35,8 +40,11 @@ static BLOCKS: [(u32, ContFn); 2] = [
 ];
 
 /// A context whose timer runs at `divisor` (PIT_HZ / divisor a second) into pm_tick, IRQ0
-/// unmasked, interrupts on, the pace primed (the next frame waits a whole interval).
+/// unmasked, interrupts on, the pace primed (the next frame waits a whole interval); the pace
+/// and the PIT on the test clock, from the host's now.
 fn timer_ctx(divisor: u16) -> Context {
+    idle::set_test_clock(Some(host::host().time_ns()));
+    idle::set_pit_on_test_clock(true);
     let mut c = ctx_with(&BLOCKS);
     crate::flat::setup_bios(&mut c.memory);
     c.cpu.regs.ss = SEL_DATA;
@@ -88,12 +96,12 @@ fn a_frame_wait_comes_after_the_function_that_drew_the_frame() {
     run(|| {
         let mut c = timer_ctx(7954);
         c.memory.write::<u32>(0x3904, 1);
-        let start = host::host().time_ns();
+        let start = idle::clock_ns();
         super::super::pace::frames_done(&mut c, 1);
         // Its next call, still in that function (a call returned: ESP 4 higher).
         c.cpu.regs.esp = 0x2_0004;
         returned(&mut c);
-        let early = host::host().time_ns() - start;
+        let early = idle::clock_ns() - start;
         assert!(early < 8_000_000, "no wait inside the function: {early} ns");
         // (A tick that happens to come due in these microseconds is delivered, as anywhere.)
         let locked = c.memory.read::<u32>(0x3908);
@@ -102,7 +110,7 @@ fn a_frame_wait_comes_after_the_function_that_drew_the_frame() {
         c.memory.write::<u32>(0x3904, 0);
         c.cpu.regs.esp = 0x2_0020;
         returned(&mut c);
-        let waited = host::host().time_ns() - start;
+        let waited = idle::clock_ns() - start;
         assert!(waited >= 10_000_000, "a frame's wait: {waited} ns");
         let n = c.memory.read::<u32>(0x3900);
         assert!(n >= 1, "the ticks that came due: {n}");
@@ -123,15 +131,15 @@ fn a_frame_wait_is_deferred_for_a_bounded_number_of_calls() {
     run(|| {
         let mut c = timer_ctx(7954);
         super::super::pace::frames_done(&mut c, 1);
-        let start = host::host().time_ns();
+        let start = idle::clock_ns();
         let mut calls = 0;
-        while host::host().time_ns() - start < 10_000_000 {
+        while idle::clock_ns() - start < 10_000_000 {
             returned(&mut c);
             calls += 1;
             assert!(calls <= 65, "never waited");
         }
         assert!(calls > 1, "{calls}");
-        let waited = host::host().time_ns() - start;
+        let waited = idle::clock_ns() - start;
         assert!(waited >= 10_000_000, "a frame's wait: {waited} ns");
     });
 }
@@ -143,11 +151,11 @@ fn a_fast_timer_loses_no_tick_in_a_frame_wait() {
     run(|| {
         let mut c = timer_ctx(2386);
         let before = state().hw.pit.delivered;
-        let start = host::host().time_ns();
+        let start = idle::clock_ns();
         super::super::pace::frames_done(&mut c, 1);
         c.cpu.regs.esp = 0x2_0020;
         returned(&mut c);
-        let elapsed = host::host().time_ns() - start;
+        let elapsed = idle::clock_ns() - start;
         let n = c.memory.read::<u32>(0x3900);
         assert!(n >= 1, "ticks delivered in the wait");
         assert_eq!(
@@ -159,5 +167,22 @@ fn a_fast_timer_loses_no_tick_in_a_frame_wait() {
         let due = (elapsed / 2_000_000) as u32;
         assert!(n + 1 >= due, "{n} ticks for {due} due");
         assert_consecutive(&c, n, 2);
+    });
+}
+
+/// A frame a test finished and never took (a VBE 4F07 flip, a watched copy) is not the next
+/// test's: each starts with no frame pending and no copy watched. A stale one was found at the
+/// pace tests' first call and owed a wait their own frame then waited inside the function
+/// (issue 1990).
+#[test]
+fn a_frame_left_by_one_test_is_not_found_in_the_next() {
+    run(|| {
+        runtime::dos::watch_frame_copies(0xa0000, 16000);
+        runtime::dos::note_frame();
+    });
+    run(|| {
+        assert_eq!(runtime::dos::take_frames(), 0, "a frame left from before");
+        runtime::dos::copied(0xa0000, 64000);
+        assert_eq!(runtime::dos::take_frames(), 0, "a copy watched from before");
     });
 }

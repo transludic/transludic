@@ -193,7 +193,7 @@ fn merges_are_logged_faked() {
 }
 
 #[test]
-fn report_marks_all_then_hands_over_between_sends() {
+fn report_marks_each_just_before_its_send_and_hands_over_between() {
     let log = RefCell::new(Vec::new());
     report(
         &[0xa, 0xb, 0xc],
@@ -205,9 +205,36 @@ fn report_marks_all_then_hands_over_between_sends() {
     assert_eq!(
         *log.borrow(),
         [
-            "mark a", "mark b", "mark c", "send a", "wait", "send b", "wait", "send c"
+            "mark a", "send a", "wait", "mark b", "send b", "wait", "mark c", "send c"
         ]
     );
+}
+
+/// Wine's WOD_PushData order (waveform.c: per header, WHDR_DONE then WOM_DONE): at each WOM_DONE
+/// the blocks done are exactly this one and those already notified, so a program that polls
+/// WHDR_DONE during a hand-over can't rewrite a block whose WOM_DONE is still to come.
+#[test]
+fn at_each_wom_done_only_the_notified_blocks_are_done() {
+    let done = RefCell::new(Vec::new());
+    let seen = RefCell::new(Vec::new());
+    let polled = RefCell::new(Vec::new());
+    report(
+        &[0xa, 0xb, 0xc],
+        || false,
+        |a| done.borrow_mut().push(a),
+        |a| {
+            seen.borrow_mut().push(a);
+            assert_eq!(
+                *done.borrow(),
+                *seen.borrow(),
+                "done at the WOM_DONE of {a:x}"
+            );
+        },
+        // The hand-over: the program runs and polls its headers' WHDR_DONE.
+        || polled.borrow_mut().push(done.borrow().clone()),
+    );
+    assert_eq!(*polled.borrow(), [vec![0xa], vec![0xa, 0xb]]);
+    assert_eq!(*seen.borrow(), [0xa, 0xb, 0xc]);
 }
 
 #[test]
@@ -222,7 +249,7 @@ fn report_stops_once_closed() {
         // waveOutClose during the hand-over: no WOM_DONE after its WOM_CLOSE.
         || closed.set(true),
     );
-    assert_eq!(*log.borrow(), ["mark a", "mark b", "send a"]);
+    assert_eq!(*log.borrow(), ["mark a", "send a"]);
 }
 
 #[test]

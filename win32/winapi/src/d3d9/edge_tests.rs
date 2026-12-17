@@ -444,7 +444,7 @@ fn set_fvf_declarations() {
         assert_eq!(get(&mut ctx), d1);
         // A program's declaration (a lone NORMAL FLOAT3: Wine's decl_to_fvf_tests has no FVF
         // for it; a lone position would map, GetFVF's lone_position_fvf): GetFVF 0, and the
-        // binding holds a reference.
+        // binding holds it without changing the program's count (device.c test_refcount).
         let elems = 0x3000;
         ctx.memory.write::<[u8; 8]>(elems, element(0, 2, 3, 0));
         ctx.memory
@@ -458,7 +458,7 @@ fn set_fvf_declarations() {
             IDirect3DDevice9::SetVertexDeclaration(&mut ctx, dev, own),
             S_OK
         );
-        assert_eq!(refs(own), Some(2));
+        assert_eq!(refs(own), Some(1));
         assert_eq!(IDirect3DDevice9::GetFVF(&mut ctx, dev, fvf_out), S_OK);
         assert_eq!(ctx.memory.read::<u32>(fvf_out), 0);
         // SetFVF unbinds it (its reference goes) and leaves d1's count alone.

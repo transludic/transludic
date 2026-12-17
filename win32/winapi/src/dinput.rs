@@ -396,9 +396,9 @@ pub(crate) struct Object {
     guid: GUID,
     /// Its offset in the device's standard data format (c_dfDIKeyboard: the DIK code;
     /// c_dfDIMouse: X 0, Y 4, Z 8, buttons from 12).
-    ofs: u32,
+    pub(crate) ofs: u32,
     /// DIDFT_* | DIDFT_MAKEINSTANCE(n).
-    ty: u32,
+    pub(crate) ty: u32,
     flags: u32,
     name: String,
 }
@@ -1153,8 +1153,44 @@ pub mod IDirectInputDevice {
         DI_OK
     }
 
+    // Wine: dlls/dinput/device.c dinput_device_SetCooperativeLevel: flags without exactly one
+    // of DISCL_EXCLUSIVE/NONEXCLUSIVE and one of DISCL_FOREGROUND/BACKGROUND are
+    // DIERR_INVALIDPARAM; no window (but NONEXCLUSIVE|BACKGROUND, which takes the desktop) or
+    // a handle that is no window E_HANDLE; EXCLUSIVE|BACKGROUND on the system keyboard or
+    // mouse DIERR_UNSUPPORTED; an acquired device DIERR_ACQUIRED (tests/device8.c
+    // test_sys_keyboard and test_sys_mouse). Wine's E_HANDLE for a WS_CHILD window isn't
+    // checked here (faked).
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, _hwnd: u32, _dwFlags: u32) -> u32 {
+    pub fn SetCooperativeLevel(_ctx: &mut Context, this: u32, hwnd: u32, dwFlags: u32) -> u32 {
+        const DISCL_EXCLUSIVE: u32 = 1;
+        const DISCL_NONEXCLUSIVE: u32 = 2;
+        const DISCL_FOREGROUND: u32 = 4;
+        const DISCL_BACKGROUND: u32 = 8;
+        if !matches!(dwFlags & 3, DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE)
+            || !matches!(dwFlags & 0xc, DISCL_FOREGROUND | DISCL_BACKGROUND)
+        {
+            return DIERR_INVALIDPARAM;
+        }
+        // device.c:568-570: no window with NONEXCLUSIVE|BACKGROUND takes GetDesktopWindow(),
+        // then IsWindow, which the desktop window passes (win32u is_window).
+        let hwnd = if hwnd == 0 && dwFlags == DISCL_NONEXCLUSIVE | DISCL_BACKGROUND {
+            crate::user32::DESKTOP_HWND
+        } else {
+            hwnd
+        };
+        if hwnd != crate::user32::DESKTOP_HWND && !crate::user32::is_window(hwnd) {
+            return 0x8007_0006; // E_HANDLE
+        }
+        crate::faked::faked!(
+            "dinput",
+            "IDirectInputDevice::SetCooperativeLevel: a WS_CHILD window isn't refused (Wine: E_HANDLE)"
+        );
+        if dwFlags & DISCL_EXCLUSIVE != 0 && dwFlags & DISCL_BACKGROUND != 0 {
+            return DIERR_UNSUPPORTED;
+        }
+        if device(this).1 {
+            return 0x8007_00aa; // DIERR_ACQUIRED
+        }
         DI_OK
     }
 
