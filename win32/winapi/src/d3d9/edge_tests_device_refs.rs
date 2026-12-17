@@ -219,6 +219,49 @@ fn additional_swap_chain_back_buffer() {
     );
 }
 
+/// An additional swap chain released before the back buffer the program holds: the back buffer
+/// stays alive, and its own last Release gives back its device reference, so the device goes
+/// on its last Release. Wine 12.0-rc1: d3d9/swapchain.c d3d9_swapchain_Release returns 0 and
+/// releases the device; d3d9/surface.c d3d9_surface_AddRef/Release incref/decref
+/// surface->swapchain (the wined3d chain outlives the d3d9 one while its back buffer is held),
+/// and the surface's last Release releases its parent device.
+#[test]
+fn chain_released_before_its_back_buffer() {
+    in_own_process(
+        concat!(module_path!(), "::chain_released_before_its_back_buffer"),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            let mut pp = [0u32; 14];
+            (pp[2], pp[6], pp[8], pp[9], pp[10]) = (D3DFMT_A8R8G8B8, 1, 1, 1, D3DFMT_D24S8);
+            ctx.memory.write(A, pp);
+            assert_eq!(
+                IDirect3DDevice9::CreateAdditionalSwapChain(&mut ctx, dev, A, OUT),
+                S_OK
+            );
+            let sc = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirect3DSwapChain9::GetBackBuffer(&mut ctx, sc, 0, 0, OUT),
+                S_OK
+            );
+            let bb = ctx.memory.read::<u32>(OUT);
+            assert_eq!(refs(&mut ctx, dev), 3);
+            assert_eq!(IDirect3DSwapChain9::Release(&mut ctx, sc), 0);
+            assert_eq!(refs(&mut ctx, dev), 2);
+            assert!(lock().objects.contains_key(&bb));
+            assert_eq!(IDirect3DSurface9::AddRef(&mut ctx, bb), 2);
+            assert_eq!(IDirect3DSurface9::Release(&mut ctx, bb), 1);
+            assert_eq!(IDirect3DSurface9::Release(&mut ctx, bb), 0);
+            assert!(!lock().objects.contains_key(&bb));
+            assert_eq!(refs(&mut ctx, dev), 1);
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert!(!lock().objects.contains_key(&dev));
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
+
 /// A mipmapped texture holds the device once, not once per level, and its levels count on the
 /// texture (test_refcount: CreateTexture(32, 32, 3 levels) and CreateVolumeTexture(32, 32, 2,
 /// 0 levels) are each CHECK_CALL(..., device, ++refcount); GetSurfaceLevel

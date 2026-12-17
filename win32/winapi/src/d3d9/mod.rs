@@ -213,6 +213,10 @@ pub struct Object {
     pub sampler_dcls: (u16, u16),
     /// Owned by the device (see `addref`).
     pub implicit: bool,
+    /// A swap chain's back buffer that outlived its chain (`detach_held`): not counted as a
+    /// standalone surface by GetAvailableTextureMem (Wine's swap chain textures carry no
+    /// WINED3DUSAGE_VIDMEM_ACCOUNTING).
+    pub detached: bool,
     /// Wine's parent_device: the d3d9 device this object holds a reference on while the program
     /// holds it (`refs` above 0: taken at creation or when `refs` goes from 0 to 1, given back
     /// when it reaches 0; Wine: d3d9/surface.c, swapchain.c, texture.c, buffer.c, shader.c,
@@ -1369,10 +1373,35 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     if o.data != 0 {
         heap_free(ctx, o.data);
     }
+    let chain = o.kind == Some(Kind::SwapChain);
     for child in o.children {
+        // A swap chain's back buffer that the program or a binding still holds outlives the
+        // chain, as in Wine (d3d9/surface.c d3d9_surface_AddRef/Release incref/decref
+        // surface->swapchain, so the wined3d chain and its back buffers stay until the
+        // surface's last Release): it is no longer the device's own (`implicit`), so its last
+        // Release or unbind frees it and gives back its device reference. A texture's levels
+        // count on the texture and go with it.
+        if chain && detach_held(child) {
+            continue;
+        }
         free(ctx, child);
     }
     heap_free(ctx, this);
+}
+
+/// A freed swap chain's back buffer `this`: if it is still held (program references or
+/// bindings), it stops being device-owned and stays; true then.
+fn detach_held(this: u32) -> bool {
+    let mut st = lock();
+    let Some(o) = st.objects.get_mut(&this) else {
+        return false;
+    };
+    if o.refs == 0 && o.binds == 0 {
+        return false;
+    }
+    o.implicit = false;
+    o.detached = true;
+    true
 }
 
 /// The video memory the adapter reports (D3D9's GetAvailableTextureMem before anything is made).
@@ -1396,6 +1425,7 @@ fn available_texture_mem(st: &State) -> u32 {
         .values()
         .filter(|o| {
             standalone_target |= !o.implicit
+                && !o.detached
                 && o.pool == D3DPOOL_DEFAULT
                 && o.kind == Some(Kind::Surface)
                 && o.parent == 0
@@ -1404,6 +1434,7 @@ fn available_texture_mem(st: &State) -> u32 {
             // counted, as in Wine (dlls/wined3d/swapchain.c swapchain_create_texture makes them
             // with usage 0, no WINED3DUSAGE_VIDMEM_ACCOUNTING).
             !o.implicit
+                && !o.detached
                 && o.pool == D3DPOOL_DEFAULT
                 && matches!(
                     o.kind,
