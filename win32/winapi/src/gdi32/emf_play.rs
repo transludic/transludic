@@ -366,6 +366,11 @@ fn play_record(ctx: &mut Context, hdc: HDC, ht: u32, mr: u32, handles: u32) -> b
         mf::EMR_SETBKCOLOR => {
             gdi32::SetBkColor(ctx, hdc, p0);
         }
+        mf::EMR_SETPIXELV => {
+            // ptlPixel (x, y), crColor: SetPixelV.
+            let (y, color) = (p(ctx, 1), p(ctx, 2));
+            gdi32::SetPixelV(ctx, hdc, p0 as i32, y as i32, gdi32::COLORREF(color));
+        }
         EMR_SETPOLYFILLMODE => {
             gdi32::SetPolyFillMode(ctx, hdc, p0 as i32);
         }

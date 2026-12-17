@@ -120,10 +120,13 @@ fn a_loop_counting_on_the_fpu_runs_on() {
 fn halt_where_nothing_can_be_delivered_goes_on() {
     run(|| {
         let mut c = rm_ctx();
+        // On the test clock (idle.rs clock_ns): a halt's wait moves it on, the machine's speed
+        // doesn't (issue 1939).
+        idle::set_test_clock(Some(host::host().time_ns()));
         let timed = |c: &mut Context| {
-            let t = std::time::Instant::now();
+            let t = idle::clock_ns();
             idle::halt(c);
-            t.elapsed()
+            std::time::Duration::from_nanos(idle::clock_ns() - t)
         };
         let short = std::time::Duration::from_millis(20);
         // The protected-mode IF clear: deliver_pending delivers nothing.
@@ -138,7 +141,9 @@ fn halt_where_nothing_can_be_delivered_goes_on() {
             off < short && inside < short,
             "IF clear {off:?}, in a handler {inside:?}"
         );
-        // Otherwise HLT waits for the timer's interrupt, which the BIOS counts.
+        // Otherwise HLT waits for the timer's interrupt, which the BIOS counts: the PIT runs
+        // on the host's clock.
+        idle::set_test_clock(None);
         let tick = c.memory.read::<u32>(0x46c);
         idle::halt(&mut c);
         assert_ne!(c.memory.read::<u32>(0x46c), tick);

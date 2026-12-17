@@ -104,6 +104,10 @@ const D3DUSAGE_RENDERTARGET: u32 = 1;
 const D3DUSAGE_DEPTHSTENCIL: u32 = 2;
 /// D3DPOOL_DEFAULT.
 const D3DPOOL_DEFAULT: u32 = 0;
+/// D3DPOOL_SYSTEMMEM.
+const D3DPOOL_SYSTEMMEM: u32 = 2;
+/// D3DPOOL_SCRATCH.
+const D3DPOOL_SCRATCH: u32 = 3;
 
 /// The display modes reported for the one adapter (all D3DFMT_X8R8G8B8, 60 Hz).
 pub(crate) const MODES: [(u32, u32); 6] = [
@@ -176,7 +180,15 @@ impl Kind {
 /// One COM object of this DLL, keyed by its interface pointer.
 #[derive(Debug, Default, Clone)]
 pub struct Object {
+    /// The program's references: what AddRef and Release return.
     pub refs: u32,
+    /// The device's own references: bindings (SetTexture, SetIndices, ...) and state blocks'
+    /// captures. They keep the object alive but aren't counted in `refs`, as Direct3D 9's
+    /// bindings hold the wined3d object, not the d3d9 one (Wine: d3d9/device.c
+    /// d3d9_device_SetIndices -> wined3d_device_set_index_buffer, which increfs the wined3d
+    /// buffer; tests/device.c test_refcount "SetTexture should not increase refcounts",
+    /// tests/visual.c release_buffer_test: releasing a bound index buffer returns 0).
+    pub binds: u32,
     pub kind: Option<Kind>,
     /// Surfaces and volumes: their size and format. Buffers: `size` bytes, and the FVF (vertex)
     /// or index format in `format`. Queries: the query type in `format`.
@@ -197,6 +209,8 @@ pub struct Object {
     pub parent: u32,
     /// Shader bytecode, vertex declaration elements.
     pub blob: Vec<u8>,
+    /// Pixel shaders (shader model 2+): samplers dcl'd as volumes, and as 2D (or untyped).
+    pub sampler_dcls: (u16, u16),
     /// Owned by the device (see `addref`).
     pub implicit: bool,
     /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
@@ -315,7 +329,11 @@ pub struct State {
     /// User clip planes (Wine stores WINED3D_MAX_CLIP_DISTANCES; caps report 6), the floats'
     /// bits: world space for fixed function, clip space for vertex shaders. The WebGPU backend
     /// clips by the first MAX_CLIP_PLANES of them; the GL backend doesn't (a faked site).
-    pub clip_planes: [[u32; 4]; stateblock::CLIP_PLANES],
+    pub clip_planes: stateblock::ClipPlanes,
+    /// ShowCursor's state: whether the device's cursor is shown (hidden on a new device), and
+    /// whether SetCursorProperties gave it an image (until then ShowCursor changes nothing).
+    pub cursor_visible: bool,
+    pub cursor_set: bool,
     /// State blocks by their interface pointer (stateblock.rs).
     pub stateblocks: HashMap<u32, StateBlock>,
     /// The block BeginStateBlock is recording: the Set* methods record into it instead of
@@ -341,6 +359,11 @@ pub struct State {
     /// (`stream_freq`); 1 by default.
     pub stream_freq: [u32; 16],
     pub indices: u32,
+    /// SetSoftwareVertexProcessing's flag, which GetSoftwareVertexProcessing returns (Wine:
+    /// dlls/wined3d/device.c wined3d_device_set_software_vertex_processing stores it, a FIXME
+    /// stub; a new device starts FALSE, and Reset keeps it). Vertex processing itself is the
+    /// same either way: TRUE is a faked feature (SetSoftwareVertexProcessing).
+    pub software_vp: bool,
     /// The base vertex index of d3d8's SetIndices, which d3d8's DrawIndexedPrimitive draws with
     /// (d3d9 passes it to DrawIndexedPrimitive instead; d3d9 never sets it).
     pub base_vertex_index: u32,
@@ -632,6 +655,20 @@ fn bindings(st: &State) -> Vec<u32> {
     ]);
     v.retain(|&o| o != 0 && fvf_of_decl(st, o).is_none());
     v
+}
+
+/// Whether the device's bindings (or a block being recorded) hold anything besides its own
+/// back buffer and automatic depth buffer: a device going (free) or replaced (create_device)
+/// leaves them bound, alive and counted by GetAvailableTextureMem.
+// Wine: a d3d9 texture or buffer holds a reference on its device (dlls/d3d9/texture.c:35/66,
+// buffer.c:58/78/342: AddRef/Release take and drop it with the first/last reference), so the device
+// lives until they're released and then lets go of its bindings (device.c d3d9_device_Release,
+// wined3d_stateblock_state_cleanup). Resources here hold no device reference (issue 1968).
+fn holds_resources(st: &State) -> bool {
+    bindings(st)
+        .into_iter()
+        .any(|o| o != st.backbuffer && o != st.auto_depth)
+        || st.recording.as_ref().is_some_and(|b| !b.held().is_empty())
 }
 
 /// The FVF a declaration was made from by SetFVF, or None (one the program created).
@@ -1010,8 +1047,26 @@ fn wait_page() {
     crate::opengl32::remote::wait_idle();
 }
 
-/// MaxUserClipPlanes in the caps (device_caps).
+/// MaxUserClipPlanes in the caps (device_caps) on the WebGPU backend.
 const MAX_USER_CLIP_PLANES: u32 = 6;
+
+/// MaxUserClipPlanes as the caps report it: the WebGPU backend's (wgpu, wgsl.rs CLIP); the GL
+/// backend has none.
+fn max_user_clip_planes() -> u32 {
+    if backend::webgpu() {
+        MAX_USER_CLIP_PLANES
+    } else {
+        0
+    }
+}
+
+/// The slot Set/GetClipPlane use for `index`: Wine's d3d9 min(index, max_user_clip_planes - 1),
+/// unsigned, so with no planes in the caps every index has its own (device.c test_clip_planes_limits:
+/// 2 * D3DMAXUSERCLIPPLANES of them read back as set); kept within the state's slots.
+// provenance: wine-informed dlls/d3d9/device.c d3d9_device_SetClipPlane
+fn clip_plane_slot(index: u32) -> usize {
+    (index.min(max_user_clip_planes().wrapping_sub(1)) as usize).min(stateblock::CLIP_PLANES - 1)
+}
 
 /// A state block object for `b` (CreateStateBlock with its type, EndStateBlock with 0): it holds
 /// a reference on the device (Wine: d3d9/stateblock.c stateblock_init).
@@ -1107,11 +1162,46 @@ fn rebind(ctx: &mut Context, old: u32, new: u32) {
         return;
     }
     if new != 0 {
-        addref(new);
+        bind_ref(new);
     }
     if old != 0 {
-        release(ctx, old);
+        bind_unref(ctx, old);
     }
+}
+
+/// The device takes a reference of its own on `this` (a binding): it stays alive, but the
+/// program's count (AddRef/Release) doesn't change.
+pub(crate) fn bind_ref(this: u32) {
+    let mut state = lock();
+    let Some(o) = state.objects.get_mut(&this) else {
+        return;
+    };
+    if o.parent != 0 {
+        let parent = o.parent;
+        drop(state);
+        return bind_ref(parent);
+    }
+    o.binds = o.binds.saturating_add(1);
+}
+
+/// The device lets go of a reference `bind_ref` took; the object goes once neither the
+/// program nor the device holds it.
+pub(crate) fn bind_unref(ctx: &mut Context, this: u32) {
+    let mut state = lock();
+    let Some(o) = state.objects.get_mut(&this) else {
+        return;
+    };
+    if o.parent != 0 {
+        let parent = o.parent;
+        drop(state);
+        return bind_unref(ctx, parent);
+    }
+    o.binds = o.binds.saturating_sub(1);
+    if o.refs > 0 || o.binds > 0 || o.implicit {
+        return;
+    }
+    drop(state);
+    free(ctx, this);
 }
 
 pub fn release(ctx: &mut Context, this: u32) -> u32 {
@@ -1125,7 +1215,7 @@ pub fn release(ctx: &mut Context, this: u32) -> u32 {
         return release(ctx, parent);
     }
     o.refs = o.refs.saturating_sub(1);
-    if o.refs > 0 || o.implicit {
+    if o.refs > 0 || o.binds > 0 || o.implicit {
         return o.refs;
     }
     drop(state);
@@ -1167,7 +1257,7 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     // d3d9_stateblock_Release: wined3d_stateblock_decref, IDirect3DDevice9Ex_Release).
     if let Some(b) = block {
         for held in b.held() {
-            release(ctx, held);
+            bind_unref(ctx, held);
         }
         if b.device != 0 {
             release(ctx, b.device);
@@ -1178,6 +1268,16 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     // device) unless another live device presents there.
     if o.kind == Some(Kind::Device) {
         crate::user32::set_device_window(this, None);
+        let mut st = lock();
+        if st.device == this {
+            if holds_resources(&st) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "IDirect3DDevice9::Release: resources bound to a released device stay alive (no device reference held by resources; issue 1968)"
+                );
+            }
+            st.device = 0;
+        }
     }
     if o.data != 0 {
         heap_free(ctx, o.data);
@@ -1186,6 +1286,64 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
         free(ctx, child);
     }
     heap_free(ctx, this);
+}
+
+/// The video memory the adapter reports (D3D9's GetAvailableTextureMem before anything is made).
+const VIDMEM_BYTES: u32 = 256 << 20;
+
+/// GetAvailableTextureMem: the adapter's memory less what D3DPOOL_DEFAULT surfaces, volumes and
+/// buffers take (Wine: dlls/wined3d/device.c wined3d_device_get_available_texture_mem;
+/// resource.c wined3d_resource_init/resource_cleanup count resources with no CPU access, which
+/// d3d9 gives its default pool: d3d9_private.h wined3daccess_from_d3dpool; tests/device.c
+/// test_vidmem_accounting). Wine marks textures, buffers and, of the standalone surfaces, only
+/// CreateOffscreenPlainSurface's for accounting (WINED3DUSAGE_VIDMEM_ACCOUNTING: d3d9/texture.c,
+/// buffer.c, device.c d3d9_device_CreateOffscreenPlainSurface); CreateRenderTarget and
+/// CreateDepthStencilSurface surfaces are counted here too, which differs from Wine and is
+/// unverified against Windows (logged with faked!). Unlike Wine, a creation past the total isn't
+/// refused with D3DERR_OUTOFVIDEOMEMORY (the browser's GPU memory isn't this number); it
+/// reports 0.
+fn available_texture_mem(st: &State) -> u32 {
+    let mut standalone_target = false;
+    let used = st
+        .objects
+        .values()
+        .filter(|o| {
+            standalone_target |= !o.implicit
+                && o.pool == D3DPOOL_DEFAULT
+                && o.kind == Some(Kind::Surface)
+                && o.parent == 0
+                && o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0;
+            // A device's own surfaces (back buffers, the automatic depth buffer: implicit) aren't
+            // counted, as in Wine (dlls/wined3d/swapchain.c swapchain_create_texture makes them
+            // with usage 0, no WINED3DUSAGE_VIDMEM_ACCOUNTING).
+            !o.implicit
+                && o.pool == D3DPOOL_DEFAULT
+                && matches!(
+                    o.kind,
+                    Some(Kind::Surface | Kind::Volume | Kind::VertexBuffer | Kind::IndexBuffer)
+                )
+        })
+        .fold(0u64, |n, o| n.saturating_add(u64::from(o.size)));
+    if standalone_target {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "GetAvailableTextureMem: CreateRenderTarget/CreateDepthStencilSurface surfaces are counted (Wine doesn't count them; Windows unverified)"
+        );
+    }
+    if used > u64::from(VIDMEM_BYTES) {
+        crate::faked::faked!(
+            "d3d9",
+            "GetAvailableTextureMem: default-pool resources past the reported video memory aren't refused (Wine: D3DERR_OUTOFVIDEOMEMORY); 0 reported"
+        );
+    }
+    u32::try_from(u64::from(VIDMEM_BYTES).saturating_sub(used)).unwrap_or(0)
+}
+
+/// Whether a vertex or index buffer may be made with this usage and pool.
+// Wine: dlls/d3d9/buffer.c vertexbuffer_init, indexbuffer_init.
+fn buffer_args_valid(usage: u32, pool: u32) -> bool {
+    pool != D3DPOOL_SCRATCH && usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) == 0
 }
 
 /// A device-owned object: no references until the game takes one.
@@ -1200,11 +1358,18 @@ fn create_implicit(ctx: &mut Context, kind: Kind, obj: Object) -> u32 {
 
 /// QueryInterface for any interface of this object: the object itself (the game asks for
 /// interfaces the object has, IUnknown or a base interface), with the IID logged.
+// provenance: wine-informed dlls/d3d9/*.c d3d9_*_QueryInterface
 fn query_interface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
-    let iid: [u32; 4] = ctx.memory.read(riid);
-    log::debug!("d3d9: QueryInterface({this:#x}, {iid:08x?})");
-    // Itself for any IID: a fake when the IID is an interface this object doesn't have
-    // (IDirect3DDevice9Ex of a plain device, a texture asked for a surface...).
+    const E_POINTER: u32 = 0x8000_4003;
+    if riid == 0 || ppv == 0 {
+        return E_POINTER;
+    }
+    let iid: [u8; 16] = ctx.memory.read(riid);
+    log::debug!("d3d9: QueryInterface({this:#x}, {iid:02x?})");
+    // The object's own interface, those it derives from and IUnknown; anything else is
+    // E_NOINTERFACE with a null pointer (d3d9ex.c: no IDirect3D9Ex/IDirect3DDevice9Ex/
+    // IDirect3DSwapChain9Ex from the plain objects; device.c: a volume isn't a resource, a
+    // volume's GetContainer(IID_IDirect3DVolume9) fails).
     let kind = lock().objects.get(&this).and_then(|o| o.kind);
     let (iface, has): (&str, &[&str]) = match kind {
         Some(Kind::D3D) => ("IDirect3D9", &[]),
@@ -1233,7 +1398,11 @@ fn query_interface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         Some(Kind::Query) => ("IDirect3DQuery9", &[]),
         None => ("IDirect3D9 object", &[]),
     };
-    crate::faked::qi_any(&ctx.memory, "d3d9", iface, riid, has);
+    let name = crate::faked::guid_name(&iid).map(|n| n.strip_prefix("IID_").unwrap_or(n));
+    if !name.is_some_and(|n| n == "IUnknown" || n == iface || has.contains(&n)) {
+        ctx.memory.write::<u32>(ppv, 0);
+        return E_NOINTERFACE;
+    }
     addref(this);
     ctx.memory.write::<u32>(ppv, this);
     S_OK
@@ -1357,6 +1526,45 @@ fn create_texture(
     }
     lock().objects.get_mut(&tex).unwrap().children = children;
     tex
+}
+
+/// A shader model 2+ pixel shader's sampler dcls: (samplers dcl'd as volumes, samplers dcl'd as
+/// 2D or untyped), for the draw key's mismatched-sampler bits (glsl::dcl_sampler_type).
+// provenance: clean (Direct3D 9 shader token format: dcl, its D3DSAMPLER_TEXTURE_TYPE, a sampler dst)
+pub(crate) fn sampler_dcls(blob: &[u8]) -> (u16, u16) {
+    let t: Vec<u32> = blob
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default()))
+        .collect();
+    let (mut vol, mut two_d) = (0u16, 0u16);
+    if t.first().is_none_or(|v| v & 0xffff < 0x0200) {
+        return (0, 0);
+    }
+    let mut i = 1usize;
+    while let Some(&tok) = t.get(i) {
+        if tok == 0x0000_ffff {
+            break;
+        }
+        let op = tok & 0xffff;
+        let len = if op == 0xfffe {
+            (tok >> 16) & 0x7fff
+        } else {
+            (tok >> 24) & 0xf
+        } as usize;
+        if op == 0x1f
+            && let (Some(&d), Some(&r)) = (t.get(i.saturating_add(1)), t.get(i.saturating_add(2)))
+            && ((r >> 28) & 7) | ((r >> 8) & 0x18) == 10
+        {
+            let bit = 1u16 << (r & 15);
+            match (d >> 27) & 0xf {
+                4 => vol |= bit,
+                3 => {}
+                _ => two_d |= bit,
+            }
+        }
+        i = i.saturating_add(1).saturating_add(len);
+    }
+    (vol, two_d)
 }
 
 /// The guest memory behind a surface, volume or buffer (allocated on first use).
@@ -1840,11 +2048,14 @@ fn texture_levels(
 }
 
 // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
-/// CreateTexture's checks of D3DUSAGE_AUTOGENMIPMAP: not for volumes or system memory, and
-/// with 0 or 1 levels.
+/// CreateTexture's usage checks: never D3DUSAGE_WRITEONLY (device.c test_lockrect_invalid:
+/// a cube texture with it is D3DERR_INVALIDCALL); D3DUSAGE_AUTOGENMIPMAP not for volumes or
+/// system memory, and with 0 or 1 levels.
 // Wine: dlls/d3d9/texture.c d3d9_texture_init
 fn autogen_check(volume: bool, levels: u32, usage: u32, pool: u32) -> bool {
-    usage & D3DUSAGE_AUTOGENMIPMAP == 0 || (!volume && pool != 2 && levels <= 1)
+    const D3DUSAGE_WRITEONLY: u32 = 8;
+    usage & D3DUSAGE_WRITEONLY == 0
+        && (usage & D3DUSAGE_AUTOGENMIPMAP == 0 || (!volume && pool != 2 && levels <= 1))
 }
 
 // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_flag_auto_gen_mipmap
@@ -2864,11 +3075,7 @@ pub(crate) fn device_caps(ctx: &mut Context, caps: u32) {
     c[39] = 0x17b; // VertexProcessingCaps: TEXGEN, MATERIALSOURCE7, DIRECTIONAL/POSITIONALLIGHTS, LOCALVIEWER, TWEENING, TEXGEN_SPHEREMAP
     c[40] = 8; // MaxActiveLights
     // User clip planes: the WebGPU backend's (wgpu, wgsl.rs CLIP); the GL backend has none.
-    c[41] = if backend::webgpu() {
-        MAX_USER_CLIP_PLANES
-    } else {
-        0
-    }; // MaxUserClipPlanes
+    c[41] = max_user_clip_planes(); // MaxUserClipPlanes
     c[42] = 4; // MaxVertexBlendMatrices
     c[43] = 0; // MaxVertexBlendMatrixIndex
     c[44] = f(64.0); // MaxPointSize
@@ -2983,6 +3190,66 @@ pub fn Direct3DCreate9Ex(ctx: &mut Context, SDKVersion: u32, ppD3D: u32) -> u32 
         ctx.memory.write::<u32>(ppD3D, 0);
     }
     D3DERR_NOTAVAILABLE
+}
+
+/// D3DPERF_BeginEvent/EndEvent nesting depth (Wine: dlls/d3d9/d3d9_main.c D3DPERF_event_level).
+static PERF_EVENT_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// D3DPERF_*: the profiler (PIX) markers. With no profiler attached, as here, Windows records
+/// nothing: BeginEvent returns the nesting level before the call, EndEvent the level after,
+/// GetStatus 0 and QueryRepeatFrame FALSE; SetMarker, SetRegion and SetOptions do nothing.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_BeginEvent .. D3DPERF_SetRegion
+#[win32_derive::dllexport]
+pub fn D3DPERF_BeginEvent(_ctx: &mut Context, _col: u32, _wszName: u32) -> i32 {
+    note("D3DPERF_BeginEvent");
+    PERF_EVENT_LEVEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_EndEvent
+#[win32_derive::dllexport]
+pub fn D3DPERF_EndEvent(_ctx: &mut Context) -> i32 {
+    note("D3DPERF_EndEvent");
+    PERF_EVENT_LEVEL
+        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_sub(1)
+}
+
+/// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_GetStatus
+#[win32_derive::dllexport]
+pub fn D3DPERF_GetStatus(_ctx: &mut Context) -> u32 {
+    note("D3DPERF_GetStatus");
+    0
+}
+
+/// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_QueryRepeatFrame
+#[win32_derive::dllexport]
+pub fn D3DPERF_QueryRepeatFrame(_ctx: &mut Context) -> u32 {
+    note("D3DPERF_QueryRepeatFrame");
+    0
+}
+
+/// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetMarker
+#[win32_derive::dllexport]
+pub fn D3DPERF_SetMarker(_ctx: &mut Context, _col: u32, _wszName: u32) {
+    note("D3DPERF_SetMarker");
+}
+
+/// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetRegion
+#[win32_derive::dllexport]
+pub fn D3DPERF_SetRegion(_ctx: &mut Context, _col: u32, _wszName: u32) {
+    note("D3DPERF_SetRegion");
+}
+
+/// See D3DPERF_BeginEvent.
+// Wine: dlls/d3d9/d3d9_main.c D3DPERF_SetOptions
+#[win32_derive::dllexport]
+pub fn D3DPERF_SetOptions(_ctx: &mut Context, _dwOptions: u32) {
+    note("D3DPERF_SetOptions");
 }
 
 /// Direct3DShaderValidatorCreate9: Wine's stub validator, one static object whose Begin,
@@ -3463,6 +3730,23 @@ pub mod IDirect3D9 {
             },
         );
         let mut state = lock();
+        // A live previous d3d9/d3d8 device's bindings stay in place (d3d6 and d3dim fill these
+        // slots without bind_ref, their objects' references are their own).
+        let previous = state.device;
+        if state
+            .objects
+            .get(&previous)
+            .is_some_and(|o| o.kind == Some(Kind::Device))
+            && holds_resources(&state)
+        {
+            crate::faked::faked!(
+                "d3d9",
+                "IDirect3D9::CreateDevice: resources bound to a previous live device stay alive (no device reference held by resources; issue 1968)"
+            );
+        }
+        // Wine: a new device starts with software vertex processing FALSE (its wined3d_device is
+        // calloc'd: dlls/wined3d/adapter_gl.c adapter_gl_create_device; softwareVertexProcessing).
+        state.software_vp = false;
         state.device = device;
         state.legacy_lighting = false; // a d3d8/d3d9 device (d3d6 and d3dim set their own)
         state.present_params = pp;
@@ -3472,6 +3756,8 @@ pub mod IDirect3D9 {
         state.auto_depth = depth;
         state.render_targets = [backbuffer, 0, 0, 0];
         state.swapchain = swapchain;
+        state.cursor_visible = false;
+        state.cursor_set = false;
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         drop(state);
         backend::init(ctx.thread_id, pp[0], pp[1]);
@@ -3690,7 +3976,8 @@ pub mod IDirect3DDevice9 {
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::GetAvailableTextureMem ");
         }
-        256 << 20
+        // Wine: dlls/d3d9/device.c d3d9_device_GetAvailableTextureMem
+        available_texture_mem(&lock())
     }
 
     /// HRESULT ()
@@ -3759,6 +4046,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT XHotSpot; UINT YHotSpot; IDirect3DSurface9* pCursorBitmap)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetCursorProperties (wined3d/device.c
+    // wined3d_device_set_cursor_properties)
     #[win32_derive::dllexport]
     pub fn SetCursorProperties(
         _ctx: &mut Context,
@@ -3776,6 +4065,17 @@ pub mod IDirect3DDevice9 {
                 _pCursorBitmap
             );
         }
+        // Wine: d3d9_device_SetCursorProperties: no bitmap is D3DERR_INVALIDCALL; a set cursor
+        // lets ShowCursor change the cursor's state (wined3d_device_show_cursor). The image
+        // isn't drawn: the host's cursor stays.
+        if _pCursorBitmap == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        crate::faked::faked!(
+            "d3d9",
+            "SetCursorProperties: the cursor bitmap isn't drawn; the host's cursor stays"
+        );
+        lock().cursor_set = true;
         S_OK
     }
 
@@ -3794,14 +4094,28 @@ pub mod IDirect3DDevice9 {
         0
     }
 
+    // provenance: wine-informed dlls/wined3d/device.c wined3d_device_show_cursor
     /// BOOL (BOOL bShow)
+    // Wine: dlls/d3d9/device.c d3d9_device_ShowCursor (wined3d/device.c wined3d_device_show_cursor)
     #[win32_derive::dllexport]
-    pub fn ShowCursor(_ctx: &mut Context, _this: u32, _bShow: u32) -> u32 {
+    pub fn ShowCursor(_ctx: &mut Context, _this: u32, bShow: u32) -> u32 {
         note("IDirect3DDevice9::ShowCursor");
         if super::tracing() {
-            log::info!("trace IDirect3DDevice9::ShowCursor bShow={:#x}", _bShow);
+            log::info!("trace IDirect3DDevice9::ShowCursor bShow={bShow:#x}");
         }
-        0
+        // The previous state, hidden on a new device; it changes only once SetCursorProperties
+        // has set a cursor (device.c test_cursor: TRUE twice before it returns FALSE, after it
+        // FALSE then TRUE). The cursor drawn is still the host's.
+        let mut st = lock();
+        let was = st.cursor_visible;
+        if st.cursor_set {
+            st.cursor_visible = bShow != 0;
+            crate::faked::faked!(
+                "d3d9",
+                "ShowCursor: the device cursor is neither drawn nor hidden; the host's cursor stays"
+            );
+        }
+        u32::from(was)
     }
 
     /// HRESULT (D3DPRESENT_PARAMETERS* pPresentationParameters; IDirect3DSwapChain9** pSwapChain)
@@ -4002,13 +4316,13 @@ pub mod IDirect3DDevice9 {
             heap_free(ctx, data);
         }
         for o in bound {
-            addref(o);
+            bind_ref(o);
         }
         for o in unbound {
-            release(ctx, o);
+            bind_unref(ctx, o);
         }
         for o in recording.map(|b| b.held()).unwrap_or_default() {
-            release(ctx, o);
+            bind_unref(ctx, o);
         }
         S_OK
     }
@@ -4347,6 +4661,11 @@ pub mod IDirect3DDevice9 {
                 _pSharedHandle
             );
         }
+        // Wine: dlls/d3d9/buffer.c vertexbuffer_init: no scratch buffers, and a buffer is never
+        // a render target or depth stencil (tests/device.c test_resource_access).
+        if !buffer_args_valid(Usage, Pool) {
+            return D3DERR_INVALIDCALL;
+        }
         let b = create(
             ctx,
             Kind::VertexBuffer,
@@ -4385,6 +4704,10 @@ pub mod IDirect3DDevice9 {
                 ppIndexBuffer,
                 _pSharedHandle
             );
+        }
+        // Wine: dlls/d3d9/buffer.c indexbuffer_init (as vertexbuffer_init).
+        if !buffer_args_valid(Usage, Pool) {
+            return D3DERR_INVALIDCALL;
         }
         let b = create(
             ctx,
@@ -4586,7 +4909,7 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
-    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_UpdateTexture
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_UpdateTexture, dlls/wined3d/device.c wined3d_device_update_texture
     /// HRESULT (IDirect3DBaseTexture9* pSourceTexture; IDirect3DBaseTexture9* pDestinationTexture)
     // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (wined3d/device.c
     // wined3d_device_update_texture: source levels larger than the destination are skipped)
@@ -4598,30 +4921,96 @@ pub mod IDirect3DDevice9 {
         pDestinationTexture: u32,
     ) -> u32 {
         note("IDirect3DDevice9::UpdateTexture");
-        let (src, dst) = {
+        // A system-memory source and a default-pool destination of the same type (wined3d and
+        // Windows: device.c test_update_texture_pool). The source level the destination's size
+        // starts at is wined3d's src_skip_levels (halve the source's largest dimension down to
+        // the destination's): destination level i of each face takes source level i + skip
+        // (visual.c test_updatetexture cases 5 and 10: an 8x4 source into a 4x2 destination).
+        // Formats and sizes that don't match succeed, as on Windows (device.c
+        // test_update_volumetexture's note; visual.c test_updatetexture cases 9 and 12-15;
+        // wined3d's refusal is todo_wine). A8R8G8B8 and X8R8G8B8 share their bytes; other
+        // format pairs (case 14: converted on AMD, left alone on Nvidia) and levels of different
+        // sizes (case 9) are copied as memory here, which is faked.
+        let plan = {
             let st = lock();
-            let c = |t: u32| {
-                st.objects
-                    .get(&t)
-                    .map(|o| o.children.clone())
-                    .unwrap_or_default()
+            let (Some(so), Some(dobj)) = (
+                st.objects.get(&pSourceTexture),
+                st.objects.get(&pDestinationTexture),
+            ) else {
+                return D3DERR_INVALIDCALL;
             };
-            (c(pSourceTexture), c(pDestinationTexture))
+            let faces = |o: &Object| -> usize {
+                if o.kind == Some(Kind::CubeTexture) {
+                    6
+                } else {
+                    1
+                }
+            };
+            if so.pool != D3DPOOL_SYSTEMMEM || dobj.pool != D3DPOOL_DEFAULT || so.kind != dobj.kind
+            {
+                return D3DERR_INVALIDCALL;
+            }
+            let dims = |o: &Object| [o.width.max(1), o.height.max(1), o.depth.max(1)];
+            let (mut size, dsize) = (
+                dims(so).into_iter().fold(1, u32::max),
+                dims(dobj).into_iter().fold(1, u32::max),
+            );
+            let mut skip = 0usize;
+            while size > dsize {
+                size >>= 1;
+                skip = skip.saturating_add(1);
+            }
+            let (sl, dl) = (
+                so.children.len().checked_div(faces(so)).unwrap_or(0),
+                dobj.children.len().checked_div(faces(dobj)).unwrap_or(0),
+            );
+            let mut pairs = Vec::new();
+            for face in 0..faces(so) {
+                for i in 0..sl.min(dl).min(sl.saturating_sub(skip)) {
+                    let src_at = face
+                        .saturating_mul(sl)
+                        .saturating_add(i)
+                        .saturating_add(skip);
+                    let dst_at = face.saturating_mul(dl).saturating_add(i);
+                    if let (Some(s), Some(d)) = (so.children.get(src_at), dobj.children.get(dst_at))
+                    {
+                        pairs.push((*s, *d));
+                    }
+                }
+            }
+            pairs
         };
-        // Levels match from the smallest up when the source has more.
-        let skip = src.len().saturating_sub(dst.len());
-        for (s, d) in src.iter().skip(skip).zip(dst.iter()) {
-            let (Some((sa, so)), Some((da, dobj))) = (object_data(ctx, *s), object_data(ctx, *d))
+        for (s, d) in plan {
+            let (Some((sa, so)), Some((da, dobj))) = (object_data(ctx, s), object_data(ctx, d))
             else {
                 continue;
             };
+            let alpha_x = |f: u32| match f {
+                fmt::X8R8G8B8 => fmt::A8R8G8B8,
+                fmt::X1R5G5B5 => fmt::A1R5G5B5,
+                fmt::X4R4G4B4 => fmt::A4R4G4B4,
+                fmt::X8B8G8R8 => fmt::A8B8G8R8,
+                f => f,
+            };
+            if alpha_x(so.format) != alpha_x(dobj.format) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "UpdateTexture between different formats: copied as memory (Windows drivers convert or skip)"
+                );
+            }
+            if (so.width, so.height, so.depth) != (dobj.width, dobj.height, dobj.depth) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "UpdateTexture between different level sizes: copied as memory, rows unaligned"
+                );
+            }
             let n = so.size.min(dobj.size) as usize;
             // (The levels' own heap blocks: a range outside the guest memory is a bug of ours.)
             if !crate::guest::copy(&mut ctx.memory, da, sa, n) {
                 log::error!("d3d9: UpdateTexture: {sa:#x} or {da:#x} (+{n:#x}) isn't guest memory");
                 return D3DERR_INVALIDCALL;
             }
-            if let Some(o) = lock().objects.get_mut(d) {
+            if let Some(o) = lock().objects.get_mut(&d) {
                 mark_dirty(o);
             }
         }
@@ -5164,7 +5553,7 @@ pub mod IDirect3DDevice9 {
         // Wine: dlls/d3d9/device.c d3d9_device_SetClipPlane: the index is clamped to the caps'
         // MaxUserClipPlanes; recorded into a state block being recorded.
         let p: [u32; 4] = ctx.memory.read(plane);
-        let i = index.min(MAX_USER_CLIP_PLANES - 1) as usize;
+        let i = clip_plane_slot(index);
         let mut st = lock();
         match st.recording.as_mut() {
             Some(b) => b.record_clip_plane(i, p),
@@ -5195,7 +5584,7 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         // Wine: dlls/d3d9/device.c d3d9_device_GetClipPlane (the index clamped as SetClipPlane's).
-        let i = Index.min(MAX_USER_CLIP_PLANES - 1) as usize;
+        let i = clip_plane_slot(Index);
         let p = lock().clip_planes.get(i).copied().unwrap_or_default();
         ctx.memory.write(pPlane, p);
         S_OK
@@ -5680,14 +6069,25 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (BOOL bSoftware)
     #[win32_derive::dllexport]
-    pub fn SetSoftwareVertexProcessing(_ctx: &mut Context, _this: u32, _bSoftware: u32) -> u32 {
+    pub fn SetSoftwareVertexProcessing(_ctx: &mut Context, _this: u32, bSoftware: u32) -> u32 {
         note("IDirect3DDevice9::SetSoftwareVertexProcessing");
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::SetSoftwareVertexProcessing bSoftware={:#x}",
-                _bSoftware
+                bSoftware
             );
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_SetSoftwareVertexProcessing: stored, D3D_OK;
+        // wined3d_device_set_software_vertex_processing FIXMEs it as a stub. Here too vertices
+        // are processed as before (no software-only constant range: SetVertexShaderConstantF
+        // still refuses registers past 255).
+        if bSoftware != 0 {
+            crate::faked::faked!(
+                "d3d9",
+                "SetSoftwareVertexProcessing(TRUE): stored, vertex processing unchanged (as Wine's stub)"
+            );
+        }
+        lock().software_vp = bSoftware != 0;
         S_OK
     }
 
@@ -5698,17 +6098,25 @@ pub mod IDirect3DDevice9 {
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::GetSoftwareVertexProcessing ");
         }
-        0
+        // Wine: dlls/d3d9/device.c d3d9_device_GetSoftwareVertexProcessing.
+        u32::from(lock().software_vp)
     }
 
     /// HRESULT (float nSegments)
     #[win32_derive::dllexport]
-    pub fn SetNPatchMode(_ctx: &mut Context, _this: u32, _nSegments: f32) -> u32 {
+    pub fn SetNPatchMode(_ctx: &mut Context, _this: u32, nSegments: f32) -> u32 {
         note("IDirect3DDevice9::SetNPatchMode");
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::SetNPatchMode nSegments={:?}",
-                _nSegments
+                nSegments
+            );
+        }
+        // Wine: dlls/wined3d/device.c wined3d_device_set_npatch_mode: accepted, not tessellated.
+        if nSegments != 0.0 {
+            crate::faked::faked!(
+                "d3d9",
+                "SetNPatchMode: N-patches aren't tessellated (as Wine's stub)"
             );
         }
         S_OK
@@ -5716,12 +6124,14 @@ pub mod IDirect3DDevice9 {
 
     /// float ()
     #[win32_derive::dllexport]
-    pub fn GetNPatchMode(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetNPatchMode(_ctx: &mut Context, _this: u32) -> f32 {
         note("IDirect3DDevice9::GetNPatchMode");
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::GetNPatchMode ");
         }
-        0
+        // A float, returned in ST0 (it was 0 in EAX, leaving the FPU stack short).
+        // Wine: dlls/wined3d/device.c wined3d_device_get_npatch_mode: always 0.0.
+        0.0
     }
 
     /// HRESULT (D3DPRIMITIVETYPE PrimitiveType; UINT StartVertex; UINT PrimitiveCount)
@@ -6282,8 +6692,17 @@ pub mod IDirect3DDevice9 {
         if StreamNumber as usize >= super::stateblock::STREAMS {
             return D3DERR_INVALIDCALL;
         }
-        let s = (pStreamData, OffsetInBytes, Stride);
         let mut st = lock();
+        // Wine: dlls/d3d9/device.c d3d9_device_SetStreamSource: unbinding (a NULL buffer) keeps
+        // the stream's offset and stride, the caller's are ignored (tests/device.c
+        // test_refcount and test_set_stream_source: GetStreamSource after SetStreamSource(NULL,
+        // 0, 0) gives the old offset and stride); a stream never set keeps the default 0 and 0.
+        let s = if pStreamData == 0 {
+            let (_, offset, stride) = st.streams.get(&StreamNumber).copied().unwrap_or_default();
+            (0, offset, stride)
+        } else {
+            (pStreamData, OffsetInBytes, Stride)
+        };
         let old = match st.recording.as_mut() {
             Some(b) => match b.record_stream(StreamNumber, s) {
                 Some(old) => old,
@@ -6448,11 +6867,13 @@ pub mod IDirect3DDevice9 {
             u32::from_le_bytes(blob[..4].try_into().unwrap())
         );
         let dumped = blob.clone();
+        let sampler_dcls = sampler_dcls(&blob);
         let s = create(
             ctx,
             Kind::PixelShader,
             Object {
                 blob,
+                sampler_dcls,
                 ..Default::default()
             },
         );
@@ -7115,16 +7536,27 @@ pub mod IDirect3DSurface9 {
     }
 
     /// HRESULT (REFIID riid; void** ppContainer)
+    // Wine: dlls/d3d9/surface.c d3d9_surface_GetContainer
     #[win32_derive::dllexport]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DSurface9::GetContainer");
-        // The texture of a level, else the device (a plain surface's container).
-        let parent = lock().objects.get(&this).map_or(0, |o| o.parent);
-        if parent != 0 {
-            return query_interface(ctx, parent, riid, ppContainer);
-        }
-        let device = lock().device;
-        query_interface(ctx, device, riid, ppContainer)
+        // The texture of a level, the swap chain of its back buffer (device.c
+        // CHECK_SURFACE_CONTAINER with IID_IDirect3DSwapChain9), else the device (a plain
+        // surface's container).
+        let container = {
+            let st = lock();
+            let parent = st.objects.get(&this).map_or(0, |o| o.parent);
+            let chain = if st.backbuffer == this {
+                st.swapchain
+            } else {
+                0
+            };
+            [parent, chain, st.device]
+                .into_iter()
+                .find(|&c| c != 0)
+                .unwrap_or(0)
+        };
+        query_interface(ctx, container, riid, ppContainer)
     }
 
     /// HRESULT (D3DSURFACE_DESC* pDesc)
@@ -8965,17 +9397,27 @@ mod stateblock_tests;
 #[cfg(test)]
 mod edge_tests_autogen;
 #[cfg(test)]
+mod edge_tests_bind_refs;
+#[cfg(test)]
+mod edge_tests_com;
+#[cfg(test)]
+mod edge_tests_device_teardown;
+#[cfg(test)]
 mod edge_tests_gdi_window;
 #[cfg(test)]
 mod edge_tests_instancing;
 #[cfg(test)]
 mod edge_tests_locks;
 #[cfg(test)]
+mod edge_tests_perf_swvp;
+#[cfg(test)]
 mod edge_tests_query_lock;
 #[cfg(test)]
 mod edge_tests_surface_copy;
 #[cfg(test)]
 mod edge_tests_unlock_autogen;
+#[cfg(test)]
+mod edge_tests_vidmem;
 #[cfg(test)]
 mod ffp_color_key_tests;
 #[cfg(test)]

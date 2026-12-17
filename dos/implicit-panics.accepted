@@ -473,7 +473,6 @@ flat/vga.rs::Vga::present::arith::(((self.crtc[0x0c]asu32)<<8)|self.crtc[0x0d]as
 flat/vga.rs::Vga::present::arith::(LFB_BASE+start) 1  # baseline
 flat/vga.rs::Vga::present::arith::(width*height) 1  # baseline
 flat/vga.rs::Vga::present::arith::0xa0000+startasusize 1  # baseline
-flat/vga.rs::Vga::present::arith::1000/70 1  # baseline
 flat/vga.rs::Vga::present::arith::VRAM-size 1  # baseline
 flat/vga.rs::Vga::present::arith::self.frames+=1 1  # baseline
 flat/vga.rs::Vga::present::arith::v.width*v.height 1  # baseline

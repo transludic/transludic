@@ -33,13 +33,27 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 // --- pointers, lists, CPU -------------------------------------------------------------------
 
 /// No pointer obfuscation: Encode/DecodePointer are the identity (they only have to round-trip).
+// Wine: dlls/ntdll/rtl.c RtlEncodePointer
 #[win32_derive::dllexport]
 pub fn EncodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
-    Ptr
+    pointer_identity(Ptr)
 }
+// Wine: dlls/ntdll/rtl.c RtlDecodePointer
 #[win32_derive::dllexport]
 pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
-    Ptr
+    pointer_identity(Ptr)
+}
+
+/// Encode/DecodePointer's shared identity, logged once for both.
+fn pointer_identity(ptr: u32) -> u32 {
+    // Wine: dlls/ntdll/rtl.c RtlEncodePointer/RtlDecodePointer rotate the pointer XORed with
+    // the process cookie; only the round trip is observable to a well-behaved program.
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "EncodePointer/DecodePointer: the identity, not Windows' process-cookie encoding"
+    );
+    ptr
 }
 
 /// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
@@ -154,9 +168,21 @@ pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
     }
 }
 
+/// GetConsoleOutputCP: the console's output code page, the OEM code page from AllocConsole on
+/// (SetConsoleOutputCP isn't modelled); without a console, 0 with ERROR_INVALID_HANDLE.
+// Wine: dlls/kernelbase/console.c GetConsoleOutputCP (0 when the condrv ioctl fails: no
+// console); programs/conhost/conhost.c 3059 (a console starts with output_cp = GetOEMCP())
 #[win32_derive::dllexport]
-pub fn GetConsoleOutputCP(_ctx: &mut Context) -> u32 {
-    437
+pub fn GetConsoleOutputCP(ctx: &mut Context) -> u32 {
+    if !super::console::exists() {
+        crate::faked::faked!(
+            "kernel32",
+            "GetConsoleOutputCP before AllocConsole: 0, ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
+        );
+        super::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    super::GetOEMCP(ctx)
 }
 
 #[win32_derive::dllexport]
@@ -666,6 +692,8 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
 }
 
 /// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
+// Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
+// I/O on a synchronous handle is serialized: lock_io)
 #[win32_derive::dllexport]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
@@ -685,7 +713,7 @@ pub fn SetFilePointerEx(
             return false;
         }
     };
-    let mut k = lock();
+    let mut k = super::file::lock_io(hFile.to_raw());
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
