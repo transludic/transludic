@@ -1,11 +1,18 @@
 //! OLE automation: BSTRs on the process heap (SysAllocString, SysAllocStringLen,
 //! SysAllocStringByteLen, SysStringByteLen, SysFreeString), VariantInit, VariantClear,
-//! VariantChangeType without conversions, and GetErrorInfo.
+//! VariantChangeType without conversions, and GetErrorInfo; SAFEARRAYs in oleaut32/safearray.rs.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 
 use runtime::Context;
+
+mod safearray;
+pub use safearray::*;
+
+#[cfg(test)]
+#[path = "oleaut32/tests_safearray.rs"]
+mod tests_safearray;
 
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
