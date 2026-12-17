@@ -253,13 +253,16 @@ fn select_and_connect_as_windows() {
             let (rd, wr, ex, tv) = (0x5000u32, 0x5200u32, 0x5400u32, 0x5600u32);
             let a = socket(&mut ctx, 2, 1, 6);
             let b = socket(&mut ctx, 2, 1, 6);
+            let d = socket(&mut ctx, 2, 2, 17);
             ctx.memory.write::<[u32; 2]>(tv, [0, 50_000]);
             set(&mut ctx, rd, &[a, b]);
-            set(&mut ctx, wr, &[b]);
+            // An unconnected stream socket is not writable (server/sock.c: SOCK_UNCONNECTED
+            // polls for nothing); a datagram socket is.
+            set(&mut ctx, wr, &[b, d]);
             set(&mut ctx, ex, &[a]);
             assert_eq!(select(&mut ctx, 0, rd, wr, ex, tv), 1);
             assert_eq!(ctx.memory.read::<u32>(rd), 0);
-            assert_eq!(ctx.memory.read::<[u32; 2]>(wr), [1, b]);
+            assert_eq!(ctx.memory.read::<[u32; 2]>(wr), [1, d]);
             assert_eq!(ctx.memory.read::<u32>(ex), 0);
             // Nothing ready: the timeout passes, 0, the sets emptied.
             set(&mut ctx, rd, &[a]);
@@ -281,15 +284,26 @@ fn select_and_connect_as_windows() {
             assert_eq!(ioctlsocket(&mut ctx, b, FIONBIO, 0x5800), 0);
             assert_eq!(connect(&mut ctx, b, ADDR, 16), -1);
             assert_eq!(err(&mut ctx), WSAEWOULDBLOCK);
-            set(&mut ctx, wr, &[]);
+            // test_select: the refused socket in all three sets is in the except set only.
+            set(&mut ctx, rd, &[b]);
+            set(&mut ctx, wr, &[b]);
             set(&mut ctx, ex, &[b]);
-            assert_eq!(select(&mut ctx, 0, 0, wr, ex, tv), 1);
+            assert_eq!(select(&mut ctx, 0, rd, wr, ex, tv), 1);
+            assert_eq!(ctx.memory.read::<u32>(rd), 0);
+            assert_eq!(ctx.memory.read::<u32>(wr), 0);
             assert_eq!(ctx.memory.read::<[u32; 2]>(ex), [1, b]);
             ctx.memory.write::<u32>(LEN, 4);
             assert_eq!(getsockopt(&mut ctx, b, 0xffff, 0x1007, 0x5900, LEN), 0);
             assert_eq!(ctx.memory.read::<u32>(0x5900), WSAECONNREFUSED);
             let u = socket(&mut ctx, 2, 2, 17);
             assert_eq!(connect(&mut ctx, u, ADDR, 16), 0);
+            // Implicitly bound (Microsoft's connect/sendto docs): getsockname answers.
+            ctx.memory.write::<u32>(LEN, 16);
+            assert_eq!(getsockname(&mut ctx, u, 0x5a00, LEN), 0);
+            assert_eq!(ctx.memory.read::<u16>(0x5a00), 2);
+            let v = socket(&mut ctx, 2, 2, 17);
+            assert_eq!(sendto(&mut ctx, v, 0x3100, 4, 0, ADDR, 16), 4);
+            assert_eq!(getsockname(&mut ctx, v, 0x5a00, LEN), 0);
             assert_eq!(connect(&mut ctx, u, ADDR, 8), -1);
             assert_eq!(err(&mut ctx), WSAEFAULT);
 

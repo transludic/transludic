@@ -151,6 +151,7 @@ fn null_send(s: u32, len: u32) -> i32 {
     if !null_net::is_socket(s) {
         return SOCKET_ERROR;
     }
+    null_net::implicit_bind(s);
     crate::faked::faked!(
         "wsock32",
         "send on the null network: the bytes go nowhere (Wine sends them on the host's network)"
@@ -717,6 +718,10 @@ pub fn WSAAsyncSelect(ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i
         if !null_net::set_nonblocking(s) {
             return SOCKET_ERROR;
         }
+        crate::faked::faked!(
+            "wsock32",
+            "WSAAsyncSelect on the null network: no message is ever posted, FD_CONNECT included (Wine posts the socket's events)"
+        );
         return ok("WSAAsyncSelect");
     }
     ws2_32::WSAAsyncSelect(ctx, s, hWnd, wMsg, lEvent)

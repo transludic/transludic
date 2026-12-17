@@ -442,6 +442,10 @@ pub(crate) fn ioctl(
                 }
             };
             let Some(addr) = crate::kernel32::lookup_export("wsock32", name) else {
+                crate::faked::faked!(
+                    "ws2_32",
+                    "WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER): wsock32's AcceptEx/GetAcceptExSockaddrs not registered, WSAEINVAL (Wine always has them)"
+                );
                 return fail_with(WSAEINVAL);
             };
             if out_size < 4 || !write_u32(ctx, out_buf, addr) {
@@ -541,6 +545,7 @@ pub(crate) fn connect(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32
         return fail_with(WSAEFAULT);
     }
     if !stream {
+        implicit_bind(s);
         return 0;
     }
     crate::faked::faked!(
@@ -552,6 +557,25 @@ pub(crate) fn connect(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32
         return fail_with(WSAEWOULDBLOCK);
     }
     fail_with(WSAECONNREFUSED)
+}
+
+/// sendto and a datagram connect bind an unbound socket implicitly (Microsoft's sendto and connect
+/// documentation): INADDR_ANY and a port from the dynamic range.
+// Wine: server/sock.c (the host binds on first send/connect; getsockname then answers)
+pub(crate) fn implicit_bind(s: u32) {
+    let port = u16::try_from(NEXT_PORT.load(Ordering::Relaxed)).unwrap_or(49152);
+    let fresh = with(s, |k| {
+        if k.bound.is_none() {
+            let [hi, lo] = port.to_be_bytes();
+            k.bound = Some([2, 0, hi, lo, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            true
+        } else {
+            false
+        }
+    });
+    if fresh == Some(true) {
+        NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// getpeername: no socket is ever connected (WSAENOTCONN).
@@ -678,14 +702,16 @@ fn write_fd_set(ctx: &mut Context, set: u32, socks: &[u32]) {
     crate::guest::write_user(&mut ctx.memory, set, &bytes);
 }
 
-/// select: nothing is ever readable, every socket asked about is writable, and a refused
-/// non-blocking connect is in the except set. With nothing ready it waits for the timeout (NULL:
+/// select: nothing is ever readable; datagram sockets are writable, stream sockets never (none
+/// ever connects: Wine's server polls an unconnected one for nothing), and a refused
+/// non-blocking connect is in the except set only. With nothing ready it waits for the timeout (NULL:
 /// forever) through the scheduler; a socket in the read set closing meanwhile ends it with that
 /// socket readable (one only in the except set: WSAENOTSOCK). No sockets at all: WSAEINVAL; a
 /// socket that isn't one: WSAENOTSOCK, the sets unchanged.
 // provenance: wine-informed dlls/ws2_32/socket.c select
 // Wine: dlls/ws2_32/socket.c select (!poll_count: WSAEINVAL; timeout NULL: TIMEOUT_INFINITE;
-// STATUS_TIMEOUT: 0 with the sets cleared); dlls/ws2_32/tests/sock.c test_select (closed
+// STATUS_TIMEOUT: 0 with the sets cleared); server/sock.c sock_get_poll_events (SOCK_UNCONNECTED:
+// no events); dlls/ws2_32/tests/sock.c test_select (refused connect: 1, the except set only; closed
 // socket: WSAENOTSOCK, sets unchanged; closing during select: readable, or WSAENOTSOCK for the
 // except set alone)
 pub(crate) fn select(ctx: &mut Context, read: u32, write: u32, except: u32, timeout: u32) -> i32 {
@@ -696,16 +722,22 @@ pub(crate) fn select(ctx: &mut Context, read: u32, write: u32, except: u32, time
     if r.is_empty() && w.is_empty() && e.is_empty() {
         return fail_with(WSAEINVAL);
     }
-    let refused: Vec<u32> = {
+    let (writable, refused): (Vec<u32>, Vec<u32>) = {
         let t = table();
         if r.iter().chain(&w).chain(&e).any(|s| !t.contains_key(s)) {
             drop(t);
             return fail_with(WSAENOTSOCK);
         }
-        e.iter()
-            .copied()
-            .filter(|s| t.get(s).is_some_and(|k| k.error != 0))
-            .collect()
+        (
+            w.iter()
+                .copied()
+                .filter(|s| t.get(s).is_some_and(|k| !k.stream))
+                .collect(),
+            e.iter()
+                .copied()
+                .filter(|s| t.get(s).is_some_and(|k| k.error != 0))
+                .collect(),
+        )
     };
     let ms = if timeout == 0 {
         INFINITE
@@ -721,10 +753,10 @@ pub(crate) fn select(ctx: &mut Context, read: u32, write: u32, except: u32, time
             .saturating_add(u64::from(usec) / 1000);
         u32::try_from(ms).unwrap_or(INFINITE - 1)
     };
-    let ready = w.len().saturating_add(refused.len());
+    let ready = writable.len().saturating_add(refused.len());
     if ready > 0 || ms == 0 {
         write_fd_set(ctx, read, &[]);
-        write_fd_set(ctx, write, &w);
+        write_fd_set(ctx, write, &writable);
         write_fd_set(ctx, except, &refused);
         crate::kernel32::set_last_error(0);
         return i32::try_from(ready).unwrap_or(i32::MAX);
