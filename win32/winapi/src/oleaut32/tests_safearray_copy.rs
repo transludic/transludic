@@ -216,9 +216,13 @@ fn copy_data_as_wine() {
         let sacopy = SafeArrayCreateVector(&mut ctx, VT_UI1, 0, 2);
         assert_eq!(SafeArrayCopyData(&mut ctx, sa, sacopy), S_OK);
         assert_eq!(feats(&ctx, sacopy), FADF_HAVEVARTYPE | FADF_CREATEVECTOR);
-        // Deleted source data, or none in the target: E_INVALIDARG.
-        assert_eq!(SafeArrayDestroyData(&mut ctx, sa), S_OK);
+        // Source data marked FADF_DATADELETED: E_INVALIDARG. After SafeArrayDestroyData the
+        // vector has no data (pvData NULL, as Windows): nothing to copy, S_OK.
+        ctx.memory.write::<u16>(sa + 2, feats(&ctx, sa) | 0x1000);
         assert_eq!(SafeArrayCopyData(&mut ctx, sa, sacopy), E_INVALIDARG);
+        ctx.memory.write::<u16>(sa + 2, feats(&ctx, sa) & !0x1000);
+        assert_eq!(SafeArrayDestroyData(&mut ctx, sa), S_OK);
+        assert_eq!(SafeArrayCopyData(&mut ctx, sa, sacopy), S_OK);
         assert_eq!(SafeArrayDestroy(&mut ctx, sacopy), S_OK);
         assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
 
@@ -289,11 +293,14 @@ fn destroy_data_as_wine() {
         assert_eq!(ctx.memory.read::<u32>(data), 0);
         ctx.memory.write::<u16>(sa + 2, feats(&ctx, sa) & !0x2);
         assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
-        // A vector's data is marked deleted, not freed.
+        // A vector's data isn't freed: as Windows (Wine's tests/safearray.c:1970-1973,
+        // todo_wine), fFeatures is FADF_HAVEVARTYPE alone and pvData NULL.
         let sa = SafeArrayCreateVector(&mut ctx, VT_INT, 0, 10);
+        assert_eq!(feats(&ctx, sa), FADF_CREATEVECTOR | FADF_HAVEVARTYPE);
         assert_eq!(SafeArrayDestroyData(&mut ctx, sa), S_OK);
-        assert_ne!(feats(&ctx, sa) & 0x1000, 0, "FADF_DATADELETED");
-        assert_eq!(ctx.memory.read::<u32>(sa + 12), sa + 24);
+        assert_eq!(feats(&ctx, sa), FADF_HAVEVARTYPE);
+        assert_eq!(ctx.memory.read::<u32>(sa + 12), 0, "pvData NULL");
+        assert!(live(&ctx, sa - 16), "the descriptor's block isn't freed");
         assert_eq!(SafeArrayDestroyDescriptor(&mut ctx, sa), S_OK);
         assert!(!live(&ctx, sa - 16));
     });
@@ -486,25 +493,76 @@ fn record_info_and_refused_record_create() {
     });
 }
 
-/// An array that contains itself (a VARIANT element holding the array): Wine's SafeArrayCopy
-/// recurses until the stack overflows; here the copy past 64 nested arrays is refused through
-/// faked! and the element left without an array.
+/// A VARIANT array of `n` elements, each holding the array itself.
+fn self_containing(ctx: &mut Context, n: u32) -> u32 {
+    set_bounds(ctx, &[(n, 0)]);
+    let sa = SafeArrayCreate(ctx, VT_VARIANT, 1, SAB);
+    let data = ctx.memory.read::<u32>(sa + 12);
+    let vt = u32::from(VT_ARRAY | VT_VARIANT);
+    for i in 0..n {
+        ctx.memory.write::<[u32; 4]>(data + 16 * i, [vt, 0, sa, 0]);
+    }
+    sa
+}
+
+/// An array that contains itself (VARIANT elements holding the array), with 1, 2 and 3 such
+/// elements: Wine's SafeArrayCopy recurses until the stack overflows (and fans out, N^depth
+/// copies); here the copy of an array inside its own copy is refused through faked!, so the
+/// copy is one level deep and each element holds a NULL array.
 #[test]
 fn self_containing_copy_refused() {
     in_own_process("self_containing_copy_refused", || {
         let mut ctx = setup();
+        for n in 1..=3 {
+            let sa = self_containing(&mut ctx, n);
+            assert_eq!(SafeArrayCopy(&mut ctx, sa, OUT), S_OK);
+            assert!(faked(
+                "SafeArrayCopy/CopyData: an array already being copied or destroyed"
+            ));
+            let copy = ctx.memory.read::<u32>(OUT);
+            assert!(copy != 0 && copy != sa);
+            let data = ctx.memory.read::<u32>(copy + 12);
+            for i in 0..n {
+                let elem = ctx.memory.read::<[u32; 4]>(data + 16 * i);
+                assert_eq!(elem[0], u32::from(VT_ARRAY | VT_VARIANT));
+                assert_eq!(elem[2], 0, "element {i} of {n} holds no array");
+            }
+            assert_eq!(SafeArrayDestroy(&mut ctx, copy), S_OK);
+            // SafeArrayCopyData from it into another array: each element's copy of the source
+            // is refused the same way.
+            let sb = SafeArrayCreate(&mut ctx, VT_VARIANT, 1, SAB);
+            assert_eq!(SafeArrayCopyData(&mut ctx, sa, sb), S_OK);
+            let data = ctx.memory.read::<u32>(sb + 12);
+            for i in 0..n {
+                assert_eq!(ctx.memory.read::<u32>(data + 16 * i + 8), 0);
+            }
+            assert_eq!(SafeArrayDestroy(&mut ctx, sb), S_OK);
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+        }
+    });
+}
+
+/// SafeArrayCopy nested past 64 distinct arrays (each holding the next): refused through
+/// faked! below the 64th copy, which holds a NULL array.
+#[test]
+fn copy_nested_past_64_refused() {
+    in_own_process("copy_nested_past_64_refused", || {
+        let mut ctx = setup();
         set_bounds(&mut ctx, &[(1, 0)]);
-        let sa = SafeArrayCreate(&mut ctx, VT_VARIANT, 1, SAB);
-        let data = ctx.memory.read::<u32>(sa + 12);
+        let arrays: Vec<u32> = (0..66)
+            .map(|_| SafeArrayCreate(&mut ctx, VT_VARIANT, 1, SAB))
+            .collect();
         let vt = u32::from(VT_ARRAY | VT_VARIANT);
-        ctx.memory.write::<[u32; 4]>(data, [vt, 0, sa, 0]);
-        assert_eq!(SafeArrayCopy(&mut ctx, sa, OUT), S_OK);
+        for pair in arrays.windows(2) {
+            let data = ctx.memory.read::<u32>(pair[0] + 12);
+            ctx.memory.write::<[u32; 4]>(data, [vt, 0, pair[1], 0]);
+        }
+        assert_eq!(SafeArrayCopy(&mut ctx, arrays[0], OUT), S_OK);
         assert!(faked("SafeArrayCopy: arrays nested past 64 deep"));
-        let mut copy = ctx.memory.read::<u32>(OUT);
-        let top = copy;
-        let mut depth = 0;
+        let top = ctx.memory.read::<u32>(OUT);
+        let (mut copy, mut depth) = (top, 0);
         while copy != 0 {
-            assert_ne!(copy, sa);
+            assert!(!arrays.contains(&copy));
             depth += 1;
             copy = ctx
                 .memory
@@ -512,8 +570,134 @@ fn self_containing_copy_refused() {
         }
         assert_eq!(depth, 64);
         assert_eq!(SafeArrayDestroy(&mut ctx, top), S_OK);
-        ctx.memory.write::<[u32; 4]>(data, [0; 4]);
+        assert_eq!(SafeArrayDestroy(&mut ctx, arrays[0]), S_OK);
+        assert!(arrays.iter().all(|&a| !live(&ctx, a - 16)), "all freed");
+    });
+}
+
+/// Destroying an array that contains itself (through SafeArrayDestroy, SafeArrayDestroyData
+/// and VariantClear): Wine recurses until the stack overflows; here the inner destroy is
+/// refused through faked! and the outer one frees the array once.
+#[test]
+fn self_containing_destroy_refused() {
+    in_own_process("self_containing_destroy_refused", || {
+        let mut ctx = setup();
+        for n in 1..=3 {
+            let sa = self_containing(&mut ctx, n);
+            let data = ctx.memory.read::<u32>(sa + 12);
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            assert!(faked(
+                "SafeArrayDestroy/DestroyData/DestroyDescriptor: an array already being copied or destroyed"
+            ));
+            assert!(!live(&ctx, data) && !live(&ctx, sa - 16), "freed once");
+
+            let sa = self_containing(&mut ctx, n);
+            let data = ctx.memory.read::<u32>(sa + 12);
+            assert_eq!(SafeArrayDestroyData(&mut ctx, sa), S_OK);
+            assert!(!live(&ctx, data));
+            assert_eq!(ctx.memory.read::<u32>(sa + 12), 0);
+            assert_eq!(SafeArrayDestroyDescriptor(&mut ctx, sa), S_OK);
+            assert!(!live(&ctx, sa - 16));
+
+            let sa = self_containing(&mut ctx, n);
+            let data = ctx.memory.read::<u32>(sa + 12);
+            let vt = u32::from(VT_ARRAY | VT_VARIANT);
+            ctx.memory.write::<[u32; 4]>(VAL, [vt, 0, sa, 0]);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            assert_eq!(ctx.memory.read::<u16>(VAL), 0, "VT_EMPTY");
+            assert!(!live(&ctx, data) && !live(&ctx, sa - 16));
+        }
+    });
+}
+
+/// SafeArrayRedim doesn't grow an array whose data isn't its own process heap block: an
+/// FADF_STATIC, FADF_EMBEDDED or FADF_AUTO one, or a pvData the program set. Wine frees the
+/// old pvData anyway (safearray.c SafeArrayRedim); refused through faked!, nothing changed.
+#[test]
+fn redim_foreign_data_refused() {
+    in_own_process("redim_foreign_data_refused", || {
+        let mut ctx = setup();
+        ctx.memory.write::<[u32; 2]>(SAB + 0x40, [4, 0]);
+        for flag in [0x2u16, 0x4, 0x1, 0] {
+            set_bounds(&mut ctx, &[(2, 0)]);
+            let sa = SafeArrayCreate(&mut ctx, VT_UI1, 1, SAB);
+            let own = ctx.memory.read::<u32>(sa + 12);
+            let data = if flag == 0 {
+                ctx.memory.write::<u32>(sa + 12, 0x9800);
+                0x9800
+            } else {
+                ctx.memory.write::<u16>(sa + 2, feats(&ctx, sa) | flag);
+                own
+            };
+            assert_eq!(
+                SafeArrayRedim(&mut ctx, sa, SAB + 0x40),
+                E_NOTIMPL,
+                "flag {flag:#x}"
+            );
+            assert!(faked(
+                "SafeArrayRedim: an array whose data isn't its own heap block"
+            ));
+            assert_eq!(ctx.memory.read::<u32>(sa + 12), data, "pvData kept");
+            assert_eq!(ctx.memory.read::<u32>(sa + 16), 2, "bound kept");
+            assert_eq!(ctx.memory.read::<u32>(sa + 8), 0, "unlocked");
+            assert!(live(&ctx, own), "the data isn't freed");
+            ctx.memory.write::<u32>(sa + 12, own);
+            ctx.memory.write::<u16>(sa + 2, feats(&ctx, sa) & !flag);
+            assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+        }
+    });
+}
+
+/// SafeArrayCopy of a BSTR array whose second string can't be copied (a length past 2 GB:
+/// SysAllocStringByteLen is NULL): E_OUTOFMEMORY, and the first string's copy is freed with
+/// the half-made array (Wine leaks it), so the heap's use is as before.
+#[test]
+fn copy_bstr_out_of_memory_frees_copies() {
+    in_own_process("copy_bstr_out_of_memory_frees_copies", || {
+        let mut ctx = setup();
+        // Two BSTRs outside the heap: "ab" at 0x9804, and one claiming 0x8000_0000 bytes.
+        ctx.memory.write::<u32>(0x9800, 4);
+        ctx.memory
+            .write::<[u8; 6]>(0x9804, [b'a', 0, b'b', 0, 0, 0]);
+        ctx.memory.write::<u32>(0x9840, 0x8000_0000);
+        set_bounds(&mut ctx, &[(2, 0)]);
+        let sa = SafeArrayCreate(&mut ctx, VT_BSTR, 1, SAB);
+        let data = ctx.memory.read::<u32>(sa + 12);
+        ctx.memory.write::<[u32; 2]>(data, [0x9804, 0x9844]);
+        let used = || {
+            let (size, free, _) = crate::kernel32::lock().process_heap.stats();
+            size - free
+        };
+        let before = used();
+        assert_eq!(SafeArrayCopy(&mut ctx, sa, OUT), 0x8007_000e);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+        assert_eq!(used(), before, "nothing left allocated");
+        ctx.memory.write::<[u32; 2]>(data, [0, 0]);
         assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+    });
+}
+
+/// SafeArrayCopy and SafeArrayCopyData of a record array (FADF_RECORD, no real IRecordInfo):
+/// refused through faked!, E_NOTIMPL, *ppsaOut NULL, nothing called on the hidden DWORD.
+#[test]
+fn record_copy_refused_as_faked() {
+    in_own_process("record_copy_refused_as_faked", || {
+        let mut ctx = setup();
+        set_bounds(&mut ctx, &[(2, 0)]);
+        let sa = SafeArrayCreate(&mut ctx, VT_UI1, 1, SAB);
+        let sb = SafeArrayCreate(&mut ctx, VT_UI1, 1, SAB);
+        for a in [sa, sb] {
+            ctx.memory.write::<u16>(a + 2, 0x20); // FADF_RECORD
+        }
+        assert_eq!(SafeArrayCopy(&mut ctx, sa, OUT), E_NOTIMPL);
+        assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+        assert!(faked(
+            "SafeArray: a VT_RECORD array's elements aren't copied"
+        ));
+        assert_eq!(SafeArrayCopyData(&mut ctx, sa, sb), E_NOTIMPL);
+        assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+        assert_eq!(SafeArrayDestroy(&mut ctx, sb), S_OK);
+        assert!(!faked("a COM object whose vtable"), "psa-4 not called");
     });
 }
 
@@ -542,8 +726,8 @@ fn review_round2() {
     });
 }
 
-/// VariantChangeTypeEx converts nothing here (DISP_E_TYPEMISMATCH, VariantChangeType's
-/// faked!); by name and as ordinal 147.
+/// VariantChangeTypeEx converts nothing here (DISP_E_TYPEMISMATCH, its own faked!); by name
+/// and as ordinal 147.
 #[test]
 fn change_type_ex_refused_as_faked() {
     in_own_process("change_type_ex_refused_as_faked", || {
@@ -559,7 +743,7 @@ fn change_type_ex_refused_as_faked() {
             ordinal147(&mut ctx, OUT, VAL, 0, 0, VT_BSTR),
             DISP_E_TYPEMISMATCH
         );
-        assert!(faked("VariantChangeType: no conversions"));
+        assert!(faked("VariantChangeTypeEx: no conversions"));
     });
 }
 

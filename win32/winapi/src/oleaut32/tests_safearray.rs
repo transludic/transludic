@@ -527,8 +527,7 @@ fn record_array_refused_as_faked() {
             set_bounds(&mut ctx, &[(1, 0)]);
             let sa = SafeArrayCreate(&mut ctx, VT_UI1, 1, SAB);
             assert_ne!(sa, 0);
-            ctx.memory.write::<u16>(sa + 2, 0x20); // FADF_RECORD
-            ctx.memory.write::<u32>(sa - 4, 0); // no IRecordInfo (the VARTYPE was there)
+            ctx.memory.write::<u16>(sa + 2, 0x20); // FADF_RECORD (its VARTYPE still at sa-4)
             ctx.memory.write::<i32>(IDX, 0);
             assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, VAL), 0x8000_4001);
             assert_eq!(SafeArrayGetElement(&mut ctx, sa, IDX, OUT), 0x8000_4001);
@@ -538,7 +537,19 @@ fn record_array_refused_as_faked() {
                     .any(|(_, area, what, _)| *area == "oleaut32"
                         && what.starts_with("SafeArray: a VT_RECORD array"))
             );
+            // The VARTYPE at sa-4 isn't Released as an IRecordInfo.
             assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "oleaut32"
+                        && what.starts_with("SafeArray: a record array's psa-4 DWORD"))
+            );
+            assert!(
+                !crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, _, what, _)| what.starts_with("a COM object whose vtable"))
+            );
         },
     );
 }
@@ -712,7 +723,7 @@ fn destroy_clears_variant_elements() {
 }
 
 /// A vector's elements are cleared on SafeArrayDestroy (through SafeArrayDestroyData, which
-/// then marks the data deleted), and SafeArrayDestroyDescriptor clears a vector's elements
+/// then sets pvData NULL and clears FADF_CREATEVECTOR, as Windows), and SafeArrayDestroyDescriptor clears a vector's elements
 /// itself when the data wasn't destroyed first. Wine: safearray.c SafeArrayDestroyDescriptor
 /// (FADF_CREATEVECTOR && !FADF_DATADELETED: SAFEARRAY_DestroyData).
 #[test]

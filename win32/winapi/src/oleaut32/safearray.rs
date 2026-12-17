@@ -287,7 +287,8 @@ fn clear_elements(ctx: &mut Context, call: &str, psa: u32, d: Desc, start: u32) 
 }
 
 /// SafeArrayDestroyData's work: locked is DISP_E_ARRAYISLOCKED; the elements cleared; a static
-/// array's data zeroed, a vector's marked deleted, any other's block freed.
+/// array's data zeroed, a vector's pvData NULL (its FADF_CREATEVECTOR cleared, as Windows does),
+/// any other's block freed.
 // Wine: dlls/oleaut32/safearray.c SafeArrayDestroyData
 fn destroy_data(ctx: &mut Context, call: &str, psa: u32, d: Desc) -> u32 {
     if d.locks != 0 {
@@ -307,11 +308,15 @@ fn destroy_data(ctx: &mut Context, call: &str, psa: u32, d: Desc) -> u32 {
         free(ctx, d.data);
         wr32(ctx, psa.wrapping_add(OFF_DATA), 0);
     } else {
+        // Windows (Wine's tests/safearray.c test_SafeArrayDestroyData, todo_wine there): the
+        // vector's data, inside the descriptor's block, isn't freed; FADF_CREATEVECTOR goes
+        // and pvData is NULL. Wine sets FADF_DATADELETED instead.
         wr16(
             ctx,
             psa.wrapping_add(OFF_FEATURES),
-            d.features | FADF_DATADELETED,
+            d.features & !FADF_CREATEVECTOR,
         );
+        wr32(ctx, psa.wrapping_add(OFF_DATA), 0);
     }
     S_OK
 }
@@ -324,7 +329,8 @@ pub(super) fn destroy_descriptor(ctx: &mut Context, call: &str, psa: u32, d: Des
         return DISP_E_ARRAYISLOCKED;
     }
     if d.features & FADF_RECORD != 0 {
-        // Wine: SafeArraySetRecordInfo(psa, NULL), releasing the IRecordInfo at psa-4.
+        // Wine: SafeArraySetRecordInfo(psa, NULL), releasing the IRecordInfo at psa-4 (only
+        // one SafeArraySetRecordInfo stored there, record_info).
         SafeArraySetRecordInfo(ctx, psa, 0);
     }
     if d.features & FADF_CREATEVECTOR != 0 {
@@ -475,6 +481,9 @@ pub fn SafeArrayDestroy(ctx: &mut Context, psa: u32) -> u32 {
     if psa == 0 {
         return S_OK;
     }
+    let Some(_busy) = Busy::enter(psa) else {
+        return refuse_busy_destroy();
+    };
     let Some(d) = desc(ctx, "SafeArrayDestroy", psa) else {
         return E_INVALIDARG;
     };
@@ -783,6 +792,78 @@ const MAX_COPY_DEPTH: u32 = 64;
 
 thread_local! {
     static COPY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The arrays being copied (from or into) or destroyed now. An array that contains itself
+    /// (directly or through other arrays) reaches itself again inside that work: Wine recurses
+    /// until the stack overflows (a copy also fans out, N^depth copies for N such elements);
+    /// here the inner call is refused through faked!.
+    static BUSY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The IRecordInfo each record array holds, as SafeArraySetRecordInfo stored it at psa-4.
+    /// A DWORD there that it didn't store (a forged FADF_RECORD on an array whose psa-4 holds
+    /// its VARTYPE) isn't called as an interface.
+    static RECORD_INFOS: std::cell::RefCell<std::collections::BTreeMap<u32, u32>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// `psa` marked busy (being copied or destroyed) until dropped.
+struct Busy(u32);
+
+impl Busy {
+    /// None when `psa` is busy already (the call is inside that array's own copy or destroy).
+    fn enter(psa: u32) -> Option<Busy> {
+        BUSY.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.contains(&psa) {
+                return None;
+            }
+            b.push(psa);
+            Some(Busy(psa))
+        })
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.with(|b| b.borrow_mut().retain(|&p| p != self.0));
+    }
+}
+
+/// A copy from or into an array already being copied or destroyed: refused, E_UNEXPECTED.
+fn refuse_busy_copy() -> u32 {
+    crate::faked::faked!(
+        kind: "refused",
+        "oleaut32",
+        "SafeArrayCopy/CopyData: an array already being copied or destroyed (it contains itself) isn't copied again: E_UNEXPECTED"
+    );
+    E_UNEXPECTED
+}
+
+/// A destroy of an array already being copied or destroyed: refused, DISP_E_ARRAYISLOCKED
+/// (the outer call frees it).
+fn refuse_busy_destroy() -> u32 {
+    crate::faked::faked!(
+        kind: "refused",
+        "oleaut32",
+        "SafeArrayDestroy/DestroyData/DestroyDescriptor: an array already being copied or destroyed (it contains itself) isn't destroyed again: DISP_E_ARRAYISLOCKED"
+    );
+    DISP_E_ARRAYISLOCKED
+}
+
+/// The IRecordInfo at psa-4 when SafeArraySetRecordInfo stored it there, else 0 (a nonzero
+/// DWORD it didn't store is refused through faked!, not called).
+fn record_info(ctx: &Context, psa: u32) -> u32 {
+    let held = rd32(ctx, psa.wrapping_sub(4)).unwrap_or(0);
+    if held == 0 {
+        return 0;
+    }
+    if RECORD_INFOS.with(|m| m.borrow().get(&psa) == Some(&held)) {
+        return held;
+    }
+    crate::faked::faked!(
+        kind: "refused",
+        "oleaut32",
+        "SafeArray: a record array's psa-4 DWORD wasn't stored by SafeArraySetRecordInfo (a VARTYPE, say): it isn't called as an IRecordInfo"
+    );
+    0
 }
 
 /// A zeroed descriptor for `dims` dimensions (cDims set, nothing else): E_INVALIDARG for 0 or
@@ -892,6 +973,9 @@ pub fn SafeArrayDestroyDescriptor(ctx: &mut Context, psa: u32) -> u32 {
     if psa == 0 {
         return S_OK;
     }
+    let Some(_busy) = Busy::enter(psa) else {
+        return refuse_busy_destroy();
+    };
     match desc(ctx, "SafeArrayDestroyDescriptor", psa) {
         Some(d) => destroy_descriptor(ctx, "SafeArrayDestroyDescriptor", psa, d),
         None => E_INVALIDARG,
@@ -899,14 +983,18 @@ pub fn SafeArrayDestroyDescriptor(ctx: &mut Context, psa: u32) -> u32 {
 }
 
 /// SafeArrayDestroyData (ordinal 39): NULL is E_INVALIDARG; locked DISP_E_ARRAYISLOCKED;
-/// otherwise the elements cleared, then a static array's data zeroed, a vector's marked
-/// FADF_DATADELETED, any other's freed (pvData NULL).
+/// otherwise the elements cleared, then a static array's data zeroed, a vector's pvData NULL
+/// and FADF_CREATEVECTOR cleared (Windows; Wine marks it FADF_DATADELETED), any other's freed
+/// (pvData NULL). An array already being copied or destroyed is refused (refuse_busy_destroy).
 // Wine: dlls/oleaut32/safearray.c SafeArrayDestroyData
 #[win32_derive::dllexport]
 pub fn SafeArrayDestroyData(ctx: &mut Context, psa: u32) -> u32 {
     if psa == 0 {
         return E_INVALIDARG;
     }
+    let Some(_busy) = Busy::enter(psa) else {
+        return refuse_busy_destroy();
+    };
     match desc(ctx, "SafeArrayDestroyData", psa) {
         Some(d) => destroy_data(ctx, "SafeArrayDestroyData", psa, d),
         None => E_INVALIDARG,
@@ -1053,6 +1141,18 @@ pub fn SafeArrayCopyData(ctx: &mut Context, psaSource: u32, psaTarget: u32) -> u
             _ => return E_INVALIDARG,
         }
     }
+    // A copy onto itself marks the array once.
+    let Some(_src) = Busy::enter(psaSource) else {
+        return refuse_busy_copy();
+    };
+    let _dst = if psaTarget == psaSource {
+        None
+    } else {
+        match Busy::enter(psaTarget) {
+            Some(b) => Some(b),
+            None => return refuse_busy_copy(),
+        }
+    };
     copy_data(ctx, "SafeArrayCopyData", psaSource, sd, psaTarget, dd)
 }
 
@@ -1079,6 +1179,9 @@ pub fn SafeArrayCopy(ctx: &mut Context, psa: u32, ppsaOut: u32) -> u32 {
     if sd.cb == 0 {
         return E_INVALIDARG;
     }
+    let Some(_busy) = Busy::enter(psa) else {
+        return refuse_busy_copy();
+    };
     let depth = COPY_DEPTH.with(|d| d.get());
     if depth >= MAX_COPY_DEPTH {
         crate::faked::faked!(
@@ -1143,6 +1246,13 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
     };
     let hr = copy_data(ctx, "SafeArrayCopy", psa, sd, new, dd);
     if hr != S_OK {
+        // A BSTR copy out of memory: the strings copied before it are freed with the copy
+        // (Wine frees only pvData, leaking them).
+        if hr == E_OUTOFMEMORY
+            && let Some(nd) = desc(ctx, "SafeArrayCopy", new)
+        {
+            clear_elements(ctx, "SafeArrayCopy", new, nd, 0);
+        }
         free(ctx, data);
         return fail(ctx, hr);
     }
@@ -1153,8 +1263,9 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
 /// SafeArrayRedim (ordinal 40): E_INVALIDARG for a NULL argument; DISP_E_ARRAYISLOCKED for a
 /// locked or FADF_FIXEDSIZE array; otherwise the stored-first bound (the last dimension) gets
 /// the new lLbound and cElements: shrinking clears the elements past the new end, growing
-/// moves the data to a new zero-filled block. A vector (data inside the descriptor's block)
-/// isn't grown: Wine frees that interior pointer; refused through faked!.
+/// moves the data to a new zero-filled block. A vector (data inside the descriptor's block), an
+/// FADF_STATIC, FADF_EMBEDDED or FADF_AUTO array, or one whose pvData isn't a live process heap
+/// block isn't grown: Wine frees that pointer anyway; refused through faked!.
 // Wine: dlls/oleaut32/safearray.c SafeArrayRedim
 #[win32_derive::dllexport]
 pub fn SafeArrayRedim(ctx: &mut Context, psa: u32, psabound: u32) -> u32 {
@@ -1183,6 +1294,18 @@ pub fn SafeArrayRedim(ctx: &mut Context, psa: u32, psabound: u32) -> u32 {
         );
         return E_NOTIMPL;
     }
+    let foreign = d.features & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO) != 0
+        || !crate::kernel32::lock()
+            .process_heap
+            .is_live(&ctx.memory, d.data);
+    if count > old && d.data != 0 && foreign {
+        crate::faked::faked!(
+            kind: "refused",
+            "oleaut32",
+            "SafeArrayRedim: an array whose data isn't its own heap block (FADF_STATIC, FADF_EMBEDDED, FADF_AUTO or a pvData the program set) isn't grown: E_NOTIMPL"
+        );
+        return E_NOTIMPL;
+    }
     let hr = SafeArrayLock(ctx, psa);
     if hr != S_OK {
         return hr;
@@ -1198,30 +1321,23 @@ fn redim(ctx: &mut Context, psa: u32, d: Desc, old: u32, count: u32, lbound: u32
     if count == old {
         return S_OK;
     }
-    let Some(cells) = cell_count(ctx, psa, d.dims) else {
+    // The elements in one step of the changed (stored-first) bound: the product of the
+    // other dimensions' counts.
+    let mut rest = Some(1u32);
+    for i in 1..u32::from(d.dims) {
+        rest = rest.and_then(|r| bound(ctx, psa, i).and_then(|(c, _)| r.checked_mul(c)));
+    }
+    let Some((rest, cells)) = rest.and_then(|r| Some((r, r.checked_mul(old)?))) else {
         crate::guest::bad_pointer("SafeArrayRedim", psa);
         return E_INVALIDARG;
     };
     if count < old {
-        // Shorten the last dimension: the cells from count * (the other dimensions' product).
-        let start = cells
-            .checked_div(old)
-            .and_then(|rest| rest.checked_mul(count))
-            .unwrap_or(0);
+        // Shorten the last dimension: the cells from count * rest (below cells, so no overflow).
+        let start = rest.checked_mul(count).unwrap_or(cells);
         clear_elements(ctx, "SafeArrayRedim", psa, d, start);
     } else {
         let old_size = cells.checked_mul(d.cb);
-        let new_size = if old_size == Some(0) {
-            // An empty array: the size with the new count in place.
-            wr32(ctx, at, count);
-            let n = cell_count(ctx, psa, d.dims).and_then(|c| c.checked_mul(d.cb));
-            wr32(ctx, at, old);
-            n
-        } else {
-            old_size
-                .and_then(|s| s.checked_div(old))
-                .and_then(|s| s.checked_mul(count))
-        };
+        let new_size = rest.checked_mul(count).and_then(|c| c.checked_mul(d.cb));
         let (Some(old_size), Some(new_size)) = (old_size, new_size) else {
             return E_OUTOFMEMORY;
         };
@@ -1299,11 +1415,15 @@ pub fn SafeArraySetRecordInfo(ctx: &mut Context, psa: u32, pRinfo: u32) -> u32 {
     if pRinfo != 0 {
         crate::ole32::guest_method(ctx, pRinfo, 1, &[]);
     }
-    let slot = psa.wrapping_sub(4);
-    if let Some(old) = rd32(ctx, slot).filter(|&o| o != 0) {
+    let old = record_info(ctx, psa);
+    if old != 0 {
         crate::ole32::guest_method(ctx, old, 2, &[]);
     }
-    wr32(ctx, slot, pRinfo);
+    if wr32(ctx, psa.wrapping_sub(4), pRinfo) && pRinfo != 0 {
+        RECORD_INFOS.with(|m| m.borrow_mut().insert(psa, pRinfo));
+    } else {
+        RECORD_INFOS.with(|m| m.borrow_mut().remove(&psa));
+    }
     S_OK
 }
 
@@ -1315,7 +1435,7 @@ pub fn SafeArrayGetRecordInfo(ctx: &mut Context, psa: u32, pRinfo: u32) -> u32 {
     if pRinfo == 0 || with_feature(ctx, "SafeArrayGetRecordInfo", psa, FADF_RECORD).is_none() {
         return E_INVALIDARG;
     }
-    let rec = rd32(ctx, psa.wrapping_sub(4)).unwrap_or(0);
+    let rec = record_info(ctx, psa);
     if !wr32(ctx, pRinfo, rec) {
         crate::guest::bad_pointer("SafeArrayGetRecordInfo", pRinfo);
         return E_INVALIDARG;
@@ -1638,20 +1758,25 @@ pub fn SysAllocStringLen(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     super::ordinal4(ctx, strIn, ui)
 }
 
-/// VariantChangeTypeEx (ordinal 147): VariantChangeType's (no conversions, refused through
-/// its faked!, DISP_E_TYPEMISMATCH); the locale isn't used. Wine converts between the VARIANT
-/// types, arrays included (VARIANT_CoerceArray).
+/// VariantChangeTypeEx (ordinal 147): no conversions, as VariantChangeType here (refused
+/// through its own faked!, DISP_E_TYPEMISMATCH); the locale isn't used. Wine converts between
+/// the VARIANT types, arrays included (VARIANT_CoerceArray).
 // Wine: dlls/oleaut32/variant.c VariantChangeTypeEx
 #[win32_derive::dllexport]
 pub fn VariantChangeTypeEx(
-    ctx: &mut Context,
-    pvargDest: u32,
-    pvargSrc: u32,
+    _ctx: &mut Context,
+    _pvargDest: u32,
+    _pvargSrc: u32,
     _lcid: u32,
-    wFlags: u16,
-    vt: u16,
+    _wFlags: u16,
+    _vt: u16,
 ) -> u32 {
-    super::ordinal12(ctx, pvargDest, pvargSrc, wFlags, vt)
+    crate::faked::faked!(
+        kind: "refused",
+        "oleaut32",
+        "VariantChangeTypeEx: no conversions (DISP_E_TYPEMISMATCH)"
+    );
+    0x8002_0005
 }
 
 /// VariantChangeTypeEx.
