@@ -127,11 +127,15 @@ pub use ddb_bits::*;
 pub(crate) mod draw_clip;
 mod refusals;
 #[cfg(test)]
+mod tests_blt_rop;
+#[cfg(test)]
 mod tests_clip_draw;
 #[cfg(test)]
 mod tests_clip_region;
 #[cfg(test)]
 mod tests_ddb_bits;
+#[cfg(test)]
+mod tests_metafile_clip;
 #[cfg(test)]
 mod tests_mono_blit;
 pub use refusals::*;
