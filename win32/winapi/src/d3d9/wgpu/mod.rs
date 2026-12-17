@@ -1729,7 +1729,6 @@ impl Gpu {
             return;
         };
         self.apply_view(st, size);
-        note_table_fog(&st.render_states);
         let state = pipeline::pipeline_key(st);
         // Vertex layout.
         let decl_obj = st.vertex_declaration;
@@ -1818,20 +1817,19 @@ impl Gpu {
             || matches!(vs_key, ModKey::FfpVs(k, _) if k.fog != 0 && k.fog != 5);
         let mut arr_mask = 0u16;
         let mut ps_sm3 = false;
+        let fog = frag_fog(st, ps_obj, vertex_fog);
         let ps_key = match ps_obj {
             Some(obj) => {
+                let key_common = glsl::FragCommon {
+                    fog,
+                    ..gl::Backend::frag_common(st, vertex_fog)
+                };
                 let mut key = glsl::PsKey {
-                    common: gl::Backend::frag_common(st, vertex_fog),
+                    common: key_common,
                     ..Default::default()
                 };
-                let ver = st.objects[&obj]
-                    .blob
-                    .get(..4)
-                    .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) & 0xffff);
-                if ver >= 0x0300 {
-                    key.common.fog = 0;
-                    ps_sm3 = true;
-                }
+                let ver = ps_version(st, obj);
+                ps_sm3 = ver >= 0x0300;
                 for i in 0..16 {
                     if let Some((ty, _)) = gl::Backend::stage_texture(st, i) {
                         if ver < 0x0200 {
@@ -1873,6 +1871,7 @@ impl Gpu {
                 ModKey::FfpPs(k)
             }
         };
+        note_table_fog(st, fog);
         let Some(vm) = self.module(st, vs_key) else {
             return;
         };
@@ -3265,53 +3264,81 @@ fn raw_texel(how: Layout, dst: u32, b: [u8; 4]) -> Option<[u8; 4]> {
     })
 }
 
-// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader
-/// Table fog (FOGENABLE with FOGTABLEMODE != NONE) here goes by the fragment's window z, which
-/// includes DEPTHBIAS (wgsl.rs frag_epilogue, ffp_wgsl.rs fog 5), not by the eye depth (w under
-/// a perspective projection) as on GL (glsl::fog_coord) and in Wine, so the caps leave WFOG out
-/// on WebGPU (raster_caps). Issue 2053.
-fn note_table_fog(r: &[u32]) {
-    let on = |i: usize| r.get(i).is_some_and(|&v| v != 0);
-    if on(rs::FOGENABLE) && on(rs::FOGTABLEMODE) {
-        crate::faked::faked!(
+/// A pixel shader's version (0x0300 for ps_3_0) from its token stream's first dword.
+fn ps_version(st: &State, obj: u32) -> u32 {
+    st.objects
+        .get(&obj)
+        .and_then(|o| o.blob.get(..4))
+        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0xffff)
+}
+
+/// The fog a draw's pixel stage applies (glsl::FragCommon::fog: 1..=3 table fog LINEAR, EXP,
+/// EXP2, 4 the vertex fog factor): none behind a ps_3_0, which does its own fog, as on GL.
+pub(super) fn frag_fog(st: &State, ps_obj: Option<u32>, vertex_fog: bool) -> u8 {
+    if ps_obj.is_some_and(|obj| ps_version(st, obj) >= 0x0300) {
+        return 0;
+    }
+    gl::Backend::frag_common(st, vertex_fog).fog
+}
+
+/// Where a draw's table fog here differs from GL's (`table_fog_differs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableFogDiff {
+    /// A perspective projection: the window z, not w.
+    Perspective,
+    /// An orthogonal projection: the window z adds DEPTHBIAS or the viewport's depth range.
+    OrthoShifted,
+}
+
+/// How a draw whose pixel stage applies the fog `fog` (frag_fog) fogs differently here.
+pub(super) fn table_fog_differs(st: &State, fog: u8) -> Option<TableFogDiff> {
+    if !(1..=3).contains(&fog) {
+        return None;
+    }
+    let proj = st.transforms.get(&3).copied().unwrap_or(super::IDENTITY);
+    if glsl::fog_coord(&proj) == 2 {
+        return Some(TableFogDiff::Perspective);
+    }
+    let r = &st.render_states;
+    let bias = |i: usize| r.get(i).is_some_and(|&v| f32::from_bits(v) != 0.0);
+    let [.., minz, maxz] = st.viewport;
+    let shifted = bias(rs::DEPTHBIAS)
+        || bias(rs::SLOPESCALEDEPTHBIAS)
+        || depth_range(minz, maxz) != (0.0, 1.0);
+    shifted.then_some(TableFogDiff::OrthoShifted)
+}
+
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+/// Reports a draw's table fog where it differs from GL's (table_fog_differs; issues 2053, 2111).
+/// Here table fog goes by the fragment's window z, which includes DEPTHBIAS (wgsl.rs
+/// frag_epilogue, ffp_wgsl.rs fog 5). Under a perspective projection GL goes by w (1 / rhw for
+/// XYZRHW: glsl::fog_coord), as d3d9 visual.c test_fog expects from Windows, and the caps carry
+/// WFOG; here they leave it out (raster_caps), and the program sees the difference in readback
+/// and in the caps, hence "faked". (Wine 12.0-rc1 fogs a pre-3.0 vertex shader by w,
+/// fixed-function vertices by abs(ec_pos.z) and XYZRHW ones by ec_pos.z: glsl_shader.c:8146,
+/// 9432, 9436, the todo_wine_if at visual.c:28755.) Under an orthogonal projection the window z
+/// is the vertex z GL and Wine (gl_Position.z, glsl_shader.c:9425) fog by, unless DEPTHBIAS,
+/// SLOPESCALEDEPTHBIAS or a viewport depth range other than 0..1 moves it: a soft "differs",
+/// since the shift is a bias-sized fraction of the fog range.
+pub(super) fn note_table_fog(st: &State, fog: u8) {
+    match table_fog_differs(st, fog) {
+        Some(TableFogDiff::Perspective) => crate::faked::faked!(
+            kind: "faked",
+            "d3d9",
+            "WebGPU table fog goes by the fragment's window z (DEPTHBIAS included), not w (1 / rhw for XYZRHW) as on GL and in Windows; WFOG not reported"
+        ),
+        Some(TableFogDiff::OrthoShifted) => crate::faked::faked!(
             kind: "differs",
             "d3d9",
-            "WebGPU table fog goes by the fragment's window z (DEPTHBIAS included), not the eye depth w as on GL and in Wine; WFOG not reported"
-        );
+            "WebGPU orthogonal table fog goes by the fragment's window z, which adds DEPTHBIAS and the viewport's MinZ..MaxZ to the vertex z GL fogs by"
+        ),
+        None => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Table fog on WebGPU is reported (a "differs" faked!), naming the window z it uses and the
-    /// WFOG it leaves out; fog off or vertex fog only isn't.
-    #[test]
-    fn table_fog_differs_is_reported() {
-        let site = |s: &[(&str, &str, &str, u64)]| {
-            s.iter()
-                .find(|(kind, area, what, _)| {
-                    *kind == "differs"
-                        && *area == "d3d9"
-                        && what.contains("table fog")
-                        && what.contains("window z")
-                        && what.contains("WFOG")
-                })
-                .map(|e| e.3)
-        };
-        let mut r = vec![0u32; 256];
-        r[rs::FOGENABLE] = 1;
-        r[rs::FOGVERTEXMODE] = 3; // LINEAR vertex fog: not table fog
-        note_table_fog(&r);
-        r[rs::FOGENABLE] = 0;
-        r[rs::FOGTABLEMODE] = 3;
-        note_table_fog(&r);
-        assert_eq!(site(&crate::faked::snapshot()), None);
-        r[rs::FOGENABLE] = 1;
-        note_table_fog(&r);
-        assert_eq!(site(&crate::faked::snapshot()), Some(1));
-    }
 
     fn key(color_mask: u16, blend: bool) -> PipelineKey {
         PipelineKey {

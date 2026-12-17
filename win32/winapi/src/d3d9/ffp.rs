@@ -423,8 +423,9 @@ void main() {
         }
         4 => s.push_str("    d3d_fog = specular_in.w;\n"),
         // Table fog's coordinate (glsl::fog_coord): an XYZRHW vertex's own z, or w = 1 / rhw.
-        // Wine differs (follows Windows, visual.c:28755 todo_wine): it fogs by abs(ec_pos.z)
-        // under a perspective projection (glsl_shader.c shader_glsl_generate_ffp_vertex_shader).
+        // That is Windows' (d3d9 visual.c test_fog). Under a perspective projection Wine 12.0-rc1
+        // fogs fixed-function vertices by abs(ec_pos.z) and XYZRHW ones by ec_pos.z, their own z
+        // (glsl_shader.c:9432, 9436), the todo_wine_if at visual.c:28755.
         5 => s.push_str(match (k.rhw, k.fog_coord) {
             (true, 1) => "    d3d_fog = a_pos.z;\n",
             (true, _) => "    d3d_fog = clip.w;\n",
