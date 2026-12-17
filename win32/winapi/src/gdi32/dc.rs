@@ -213,6 +213,10 @@ pub fn DeleteDC(ctx: &mut Context, hdc: HDC) -> bool {
     if !own.is_null() && !gdi.dcs.iter().any(|(_, d)| d.bitmap.0 == own) {
         gdi.objects.remove(own);
     }
+    drop(gdi);
+    // Wine: dc.c free_dc_ptr's GDI_dec_ref_count of its objects: deletions DeleteObject
+    // deferred while this DC had them selected happen now.
+    super::reap_deferred_deletes(ctx);
     true
 }
 
