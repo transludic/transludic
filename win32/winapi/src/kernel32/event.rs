@@ -170,20 +170,19 @@ impl Event {
         self.pulses = self.pulses.wrapping_add(1);
         self.waiters.retain(|&t| !super::thread::has_ended(t));
         let mut granted = granted_threads();
-        let mut i = 0;
-        while let Some(&tid) = self.waiters.get(i) {
-            if granted.contains(&tid) || suspended.contains(&tid) {
-                i += 1;
-                continue;
+        let mut released = false;
+        let manual = self.manual_reset;
+        let (grants, pulsed) = (&mut self.granted, &mut self.pulsed);
+        self.waiters.retain(|&tid| {
+            if (released && !manual) || granted.contains(&tid) || suspended.contains(&tid) {
+                return true;
             }
-            self.waiters.remove(i);
+            released = true;
             granted.insert(tid);
-            self.granted.push(tid);
-            self.pulsed.push(tid);
-            if !self.manual_reset {
-                break;
-            }
-        }
+            grants.push(tid);
+            pulsed.push(tid);
+            false
+        });
         self.signaled = false;
     }
 
