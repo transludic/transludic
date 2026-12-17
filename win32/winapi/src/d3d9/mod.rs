@@ -1689,6 +1689,24 @@ pub(crate) fn ps3_position0_input(blob: &[u8]) -> bool {
     false
 }
 
+/// Back buffer `index` of swap chain `chain`: an additional chain's own, else the device's;
+/// None past the chain's BackBufferCount (at least 1). Every index below it is the one
+/// surface this device keeps per chain.
+// provenance: wine-informed dlls/wined3d/swapchain.c wined3d_swapchain_get_back_buffer
+fn chain_back_buffer(chain: u32, index: u32) -> Option<u32> {
+    let state = lock();
+    let o = state.objects.get(&chain);
+    let (bb, count) = match o.and_then(|o| o.children.first().map(|&c| (c, &o.blob))) {
+        Some((c, blob)) => (c, blob.get(12..16)),
+        None => (state.backbuffer, None),
+    };
+    let count = match count {
+        Some(b) => u32::from_le_bytes(b.try_into().unwrap_or_default()),
+        None => state.present_params[3],
+    };
+    (index < count.max(1)).then_some(bb)
+}
+
 /// The guest memory behind a surface, volume or buffer (allocated on first use).
 pub(crate) fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     let o = lock().objects.get(&this)?.clone();
@@ -4555,22 +4573,32 @@ pub mod IDirect3DDevice9 {
     pub fn GetBackBuffer(
         ctx: &mut Context,
         _this: u32,
-        _iSwapChain: u32,
-        _iBackBuffer: u32,
+        iSwapChain: u32,
+        iBackBuffer: u32,
         _Type: u32,
         ppBackBuffer: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetBackBuffer");
+        // Wine: d3d9/device.c d3d9_device_GetBackBuffer: *backbuffer = NULL first (a NULL
+        // pointer crashes there); only the implicit chain (0); the type is ignored; then
+        // the chain's GetBackBuffer (an index past its back buffers is D3DERR_INVALIDCALL).
+        ctx.memory.write::<u32>(ppBackBuffer, 0);
+        if iSwapChain != 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        let sc = lock().swapchain;
+        let Some(bb) = chain_back_buffer(sc, iBackBuffer) else {
+            return D3DERR_INVALIDCALL;
+        };
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::GetBackBuffer iSwapChain={:#x} iBackBuffer={:#x} Type={:#x} ppBackBuffer={:#x}",
-                _iSwapChain,
-                _iBackBuffer,
+                iSwapChain,
+                iBackBuffer,
                 _Type,
                 ppBackBuffer
             );
         }
-        let bb = lock().backbuffer;
         out_ref(ctx, ppBackBuffer, bb)
     }
 
@@ -7523,27 +7551,27 @@ pub mod IDirect3DSwapChain9 {
     pub fn GetBackBuffer(
         ctx: &mut Context,
         this: u32,
-        _iBackBuffer: u32,
+        iBackBuffer: u32,
         _Type: u32,
         ppBackBuffer: u32,
     ) -> u32 {
         note("IDirect3DSwapChain9::GetBackBuffer");
+        // Wine: d3d9/swapchain.c d3d9_swapchain_GetBackBuffer: a NULL pointer, or an index past
+        // the chain's back buffers, is D3DERR_INVALIDCALL, the pointer left as it was.
+        if ppBackBuffer == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        let Some(bb) = chain_back_buffer(this, iBackBuffer) else {
+            return D3DERR_INVALIDCALL;
+        };
         if super::tracing() {
             log::info!(
                 "trace IDirect3DSwapChain9::GetBackBuffer iBackBuffer={:#x} Type={:#x} ppBackBuffer={:#x}",
-                _iBackBuffer,
+                iBackBuffer,
                 _Type,
                 ppBackBuffer
             );
         }
-        // An additional swap chain's own back buffer, else the device's.
-        let state = lock();
-        let own = state
-            .objects
-            .get(&this)
-            .and_then(|o| o.children.first().copied());
-        let bb = own.unwrap_or(state.backbuffer);
-        drop(state);
         out_ref(ctx, ppBackBuffer, bb)
     }
 

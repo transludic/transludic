@@ -570,3 +570,49 @@ fn render_target_textures_need_the_default_pool() {
         },
     );
 }
+
+/// GetBackBuffer past the chains or the back buffers is D3DERR_INVALIDCALL: the device's
+/// writes NULL, the swap chain's leaves the pointer (Wine tests/device.c test_swapchain
+/// 1313-1318 and 1404-1405); nothing is taken, so the device ends with no references.
+#[test]
+fn back_buffers_past_the_count_are_refused() {
+    in_own_process(
+        concat!(module_path!(), "::back_buffers_past_the_count_are_refused"),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            for (chain, index) in [(1, 0), (0, 1)] {
+                ctx.memory.write::<u32>(OUT2, 0xdead_beef);
+                assert_eq!(
+                    IDirect3DDevice9::GetBackBuffer(&mut ctx, dev, chain, index, 0, OUT2),
+                    D3DERR_INVALIDCALL
+                );
+                assert_eq!(ctx.memory.read::<u32>(OUT2), 0);
+            }
+            let mut pp = [0u32; 14];
+            (pp[3], pp[6], pp[8]) = (1, 1, 1);
+            ctx.memory.write(A, pp);
+            assert_eq!(
+                IDirect3DDevice9::CreateAdditionalSwapChain(&mut ctx, dev, A, OUT),
+                S_OK
+            );
+            let sc = ctx.memory.read::<u32>(OUT);
+            ctx.memory.write::<u32>(OUT2, 0xdead_beef);
+            assert_eq!(
+                IDirect3DSwapChain9::GetBackBuffer(&mut ctx, sc, 1, 0, OUT2),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT2), 0xdead_beef);
+            assert_eq!(
+                IDirect3DSwapChain9::GetBackBuffer(&mut ctx, sc, 0, 0, OUT2),
+                S_OK
+            );
+            let bb = ctx.memory.read::<u32>(OUT2);
+            IDirect3DSurface9::Release(&mut ctx, bb);
+            assert_eq!(IDirect3DSwapChain9::Release(&mut ctx, sc), 0);
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
