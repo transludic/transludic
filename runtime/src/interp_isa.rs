@@ -55,21 +55,63 @@ pub fn unimplemented(ctx: &Context, i: &Instruction, why: &str) -> ! {
 
 // ---- Registers.
 
+/// The 32-bit register with x86 number `n` (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI).
+#[inline(always)]
+fn gpr(g: &crate::Regs, n: u32) -> u32 {
+    match n & 7 {
+        0 => g.eax,
+        1 => g.ecx,
+        2 => g.edx,
+        3 => g.ebx,
+        4 => g.esp,
+        5 => g.ebp,
+        6 => g.esi,
+        _ => g.edi,
+    }
+}
+
+#[inline(always)]
+fn gpr_mut(g: &mut crate::Regs, n: u32) -> &mut u32 {
+    match n & 7 {
+        0 => &mut g.eax,
+        1 => &mut g.ecx,
+        2 => &mut g.edx,
+        3 => &mut g.ebx,
+        4 => &mut g.esp,
+        5 => &mut g.ebp,
+        6 => &mut g.esi,
+        _ => &mut g.edi,
+    }
+}
+
+/// Where general register `r` lives: (x86 number of its 32-bit register, shift, mask), for the
+/// 32-, 16- and 8-bit registers (iced numbers each group in x86 order: AL CL DL BL AH CH DH
+/// BH, AX..DI, EAX..EDI).
+#[inline(always)]
+fn gpr_part(r: Register) -> Option<(u32, u32, u32)> {
+    let n = r as u32;
+    let at = |lo: Register| n.wrapping_sub(lo as u32);
+    if at(Register::EAX) < 8 {
+        Some((at(Register::EAX), 0, u32::MAX))
+    } else if at(Register::AX) < 8 {
+        Some((at(Register::AX), 0, 0xffff))
+    } else if at(Register::AL) < 4 {
+        Some((at(Register::AL), 0, 0xff))
+    } else if at(Register::AH) < 4 {
+        Some((at(Register::AH), 8, 0xff))
+    } else {
+        None
+    }
+}
+
+#[inline]
 pub fn reg_get(ctx: &Context, r: Register) -> u32 {
     use Register::*;
     let g = &ctx.cpu.regs;
+    if let Some((n, shift, mask)) = gpr_part(r) {
+        return (gpr(g, n) >> shift) & mask;
+    }
     match r {
-        EAX => g.eax,
-        ECX => g.ecx,
-        EDX => g.edx,
-        EBX => g.ebx,
-        ESP => g.esp,
-        EBP => g.ebp,
-        ESI => g.esi,
-        EDI => g.edi,
-        AX | CX | DX | BX | SP | BP | SI | DI => reg_get(ctx, r.full_register32()) & 0xffff,
-        AL | CL | DL | BL => reg_get(ctx, r.full_register32()) & 0xff,
-        AH | CH | DH | BH => (reg_get(ctx, r.full_register32()) >> 8) & 0xff,
         ES => g.es as u32,
         CS => g.cs as u32,
         SS => g.ss as u32,
@@ -80,38 +122,23 @@ pub fn reg_get(ctx: &Context, r: Register) -> u32 {
     }
 }
 
+#[inline]
 pub fn reg_set(ctx: &mut Context, r: Register, v: u32) {
     use Register::*;
     let g = &mut ctx.cpu.regs;
-    match r {
-        ES => return g.es = v as u16,
-        CS => return g.cs = v as u16,
-        SS => return g.ss = v as u16,
-        DS => return g.ds = v as u16,
-        FS => return g.fs = v as u16,
-        GS => return g.gs = v as u16,
-        _ => {}
+    if let Some((n, shift, mask)) = gpr_part(r) {
+        let reg = gpr_mut(g, n);
+        *reg = *reg & !(mask << shift) | (v & mask) << shift;
+        return;
     }
-    let full = r.full_register32();
-    let old = reg_get(ctx, full);
-    let v = match r {
-        EAX | ECX | EDX | EBX | ESP | EBP | ESI | EDI => v,
-        AX | CX | DX | BX | SP | BP | SI | DI => old & !0xffff | v & 0xffff,
-        AL | CL | DL | BL => old & !0xff | v & 0xff,
-        AH | CH | DH | BH => old & !0xff00 | (v & 0xff) << 8,
+    match r {
+        ES => g.es = v as u16,
+        CS => g.cs = v as u16,
+        SS => g.ss = v as u16,
+        DS => g.ds = v as u16,
+        FS => g.fs = v as u16,
+        GS => g.gs = v as u16,
         _ => panic!("interp: register {r:?} not supported"),
-    };
-    let g = &mut ctx.cpu.regs;
-    match full {
-        EAX => g.eax = v,
-        ECX => g.ecx = v,
-        EDX => g.edx = v,
-        EBX => g.ebx = v,
-        ESP => g.esp = v,
-        EBP => g.ebp = v,
-        ESI => g.esi = v,
-        EDI => g.edi = v,
-        _ => unreachable!(),
     }
 }
 

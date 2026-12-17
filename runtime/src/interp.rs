@@ -373,7 +373,12 @@ pub fn set_entry_hook(f: EntryHookFn) {
 /// Every address entered so far (process-wide), and how many.
 static ENTERED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
+const SEEN_FAST_SIZE: usize = 1024;
+
 thread_local! {
+    /// Recently entered addresses already in SEEN, direct-mapped (u32::MAX: none).
+    static SEEN_FAST: [std::cell::Cell<u32>; SEEN_FAST_SIZE] =
+        const { [const { std::cell::Cell::new(u32::MAX) }; SEEN_FAST_SIZE] };
     /// Addresses entered on this thread (a filter in front of ENTERED's lock).
     static SEEN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// Return addresses of interpreted calls that came back somewhere else (refused at the
@@ -492,6 +497,9 @@ const EXIT_FLAGS: u8 = 2;
 struct Ins {
     instr: Instruction,
     writes: bool,
+    /// A jump target this instruction went to that the interpreter keeps (no translated block
+    /// there, and `accepts`; neither changes once true), so it isn't looked up again.
+    stay: std::cell::Cell<Option<u32>>,
     /// The handler that ran it (isa::step_hinted).
     class: std::cell::Cell<u8>,
 }
@@ -526,8 +534,32 @@ impl Block {
         let Some(end) = at.checked_add(want.len()) else {
             return false;
         };
-        ctx.memory.bytes.get(at..end) == Some(want)
+        ctx.memory
+            .bytes
+            .get(at..end)
+            .is_some_and(|have| same_bytes(have, want))
     }
+}
+
+/// `a == b`, inline in 8-byte words (blocks are a few dozen bytes: a call to memcmp cost more).
+#[inline(always)]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let word = |s: &[u8], k: usize| {
+        s.get(k..k + 8)
+            .and_then(|w| <[u8; 8]>::try_from(w).ok())
+            .map(u64::from_ne_bytes)
+    };
+    let mut k = 0;
+    while k + 8 <= a.len() {
+        if word(a, k) != word(b, k) {
+            return false;
+        }
+        k += 8;
+    }
+    a.get(k..) == b.get(k..)
 }
 
 /// Entries in the direct-mapped block cache (per thread).
@@ -681,6 +713,7 @@ fn decode_block(ctx: &Context, pc: u32) -> Block {
         ins.push(Ins {
             instr,
             writes,
+            stay: std::cell::Cell::new(None),
             class: std::cell::Cell::new(isa::class::UNKNOWN),
         });
         if flow != FlowControl::Next || ins.len() >= MAX_BLOCK {
@@ -740,8 +773,15 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     {
         return r;
     }
-    if !SEEN.with(|s| s.borrow().contains(&pc)) {
-        note_entry(ctx, pc);
+    // SEEN_FAST filters SEEN's hash lookups (once an address is in SEEN, it stays).
+    let k = (pc.wrapping_mul(0x9E37_79B1) >> (32 - SEEN_FAST_SIZE.trailing_zeros())) as usize;
+    if !SEEN_FAST.with(|f| f.get(k).is_some_and(|c| c.get() == pc)) {
+        if !SEEN.with(|s| s.borrow().contains(&pc)) {
+            note_entry(ctx, pc);
+        }
+        if SEEN.with(|s| s.borrow().contains(&pc)) {
+            SEEN_FAST.with(|f| f.get(k).map(|c| c.set(pc)));
+        }
     }
     let hook = ENTRY_HOOK.load(Ordering::Relaxed);
     if !hook.is_null() {
@@ -847,8 +887,13 @@ fn back_edge() {
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
     let count = stats::on();
+    // The block just run: a loop back to its own start needs no cache lookup.
+    let mut last: Option<Rc<Block>> = None;
     loop {
-        let blk = block(ctx, pc);
+        let blk = match last.take() {
+            Some(b) if b.pc == pc && b.same_from(ctx, 0) => b,
+            _ => block(ctx, pc),
+        };
         if blk.exit == EXIT_OK && !first && !df_set(ctx) {
             // Back on translated code: a tail call into it.
             if log_on() {
@@ -876,8 +921,11 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
                     // here.
-                    if ctx.find_block(t).is_some() || !accepts(ctx, t) {
-                        return ctx.dispatch(t);
+                    if d.stay.get() != Some(t) {
+                        if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+                            return ctx.dispatch(t);
+                        }
+                        d.stay.set(Some(t));
                     }
                     // A backward jump is a loop: let a pending interrupt in (the trampoline
                     // serves it and dispatches `t` again). Only where that dispatch may enter
@@ -907,6 +955,7 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                 Flow::Ret(t) => return t,
             }
         }
+        last = Some(blk);
     }
 }
 
@@ -926,6 +975,8 @@ mod tests_locked;
 mod tests_real;
 #[cfg(test)]
 mod tests_real_hlt;
+#[cfg(test)]
+mod tests_regs;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]
