@@ -187,7 +187,8 @@ pub fn WriteConsoleOutputA(
         }
     }
     let out = with_console(ctx, hConsoleOutput, Kind::Output, |c| {
-        // conhost takes x and y unsigned: a negative one is past the buffer.
+        // conhost takes x and y unsigned: a negative one is past the buffer. A cell past the
+        // right edge is skipped; one past the bottom ends the write (a negative y at once).
         let (ux, uy) = (l as u32, t as u32);
         if ux >= WIDTH {
             return Ok(None);
@@ -196,8 +197,11 @@ pub fn WriteConsoleOutputA(
             let i = i as u32;
             let x = ux.saturating_add(i.checked_rem(w as u32).unwrap_or(0));
             let y = uy.wrapping_add(i.checked_div(w as u32).unwrap_or(0));
-            if x >= WIDTH || y >= HEIGHT {
+            if x >= WIDTH {
                 continue;
+            }
+            if y >= HEIGHT {
+                break;
             }
             let cell = y.wrapping_mul(WIDTH).wrapping_add(x) as usize;
             if let Some(d) = c.chars.get_mut(cell) {
@@ -208,10 +212,8 @@ pub fn WriteConsoleOutputA(
             }
         }
         let right = l.wrapping_add(w).min(WIDTH as i32).wrapping_sub(1);
-        let bottom = i64::from(uy)
-            .wrapping_add(i64::from(h))
-            .min(i64::from(HEIGHT))
-            .wrapping_sub(1);
+        // (Unsigned, as conhost: a negative Top's y + height may wrap below the buffer's height.)
+        let bottom = uy.wrapping_add(h as u32).min(HEIGHT).wrapping_sub(1);
         Ok(Some([l as i16, t as i16, right as i16, bottom as i16]))
     });
     match out {
@@ -219,7 +221,20 @@ pub fn WriteConsoleOutputA(
             write_rect(ctx, lpWriteRegion, region);
             true
         }
-        Some(None) => true,
+        // Nothing written: the region kernelbase clipped to the source before the call.
+        Some(None) => {
+            write_rect(
+                ctx,
+                lpWriteRegion,
+                [
+                    l as i16,
+                    t as i16,
+                    l.wrapping_add(w).wrapping_sub(1) as i16,
+                    t.wrapping_add(h).wrapping_sub(1) as i16,
+                ],
+            );
+            true
+        }
         None => false,
     }
 }

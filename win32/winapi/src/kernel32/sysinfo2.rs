@@ -9,9 +9,9 @@ use runtime::Context;
 
 use crate::kernel32::{HANDLE, Object, lock, set_last_error};
 
-const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NOACCESS: u32 = 998;
@@ -115,7 +115,10 @@ pub fn HeapQueryInformation(
 ) -> bool {
     const HEAP_COMPATIBILITY_INFORMATION: u32 = 0;
     if HeapInformationClass != HEAP_COMPATIBILITY_INFORMATION {
-        log::warn!("HeapQueryInformation class {HeapInformationClass}: ERROR_INVALID_PARAMETER");
+        crate::faked::faked!(
+            "kernel32",
+            "HeapQueryInformation: classes other than HeapCompatibilityInformation refused (ERROR_INVALID_PARAMETER, as Wine's STATUS_INVALID_INFO_CLASS)"
+        );
         set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
@@ -241,12 +244,14 @@ pub fn FindActCtxSectionStringW(
 }
 
 /// DeviceIoControl: there are no devices or file-system controls here, so a request on an open
-/// handle is FALSE with ERROR_INVALID_FUNCTION (STATUS_INVALID_DEVICE_REQUEST, what a driver
-/// answers a code it doesn't handle), and on anything else ERROR_INVALID_HANDLE. An OVERLAPPED
+/// file, pipe or mailslot is FALSE with ERROR_NOT_SUPPORTED (STATUS_NOT_SUPPORTED, the server's
+/// answer to a code no handler takes), and on anything else ERROR_INVALID_HANDLE. An OVERLAPPED
 /// gets Internal STATUS_PENDING and InternalHigh 0 first, as Wine sets them; *lpBytesReturned
 /// is left alone on failure.
 // Wine: dlls/kernelbase/file.c DeviceIoControl (overlapped->Internal = STATUS_PENDING,
-// InternalHigh = 0; *returned only when !NT_ERROR(status))
+// InternalHigh = 0; *returned only when !NT_ERROR(status)) -> dlls/ntdll/unix/file.c
+// NtDeviceIoControlFile (server_ioctl_file) -> server/fd.c default_fd_ioctl (STATUS_NOT_SUPPORTED),
+// the ioctl of server/file.c, mailslot.c and named_pipe.c's fallback
 #[win32_derive::dllexport]
 pub fn DeviceIoControl(
     ctx: &mut Context,
@@ -290,9 +295,9 @@ pub fn DeviceIoControl(
     crate::faked::faked!(
         kind: "differs",
         "kernel32",
-        "DeviceIoControl: no device or file-system controls; ERROR_INVALID_FUNCTION"
+        "DeviceIoControl: no device or file-system controls; ERROR_NOT_SUPPORTED"
     );
-    log::warn!("DeviceIoControl({hDevice:#x}, {dwIoControlCode:#x}): ERROR_INVALID_FUNCTION");
-    set_last_error(ERROR_INVALID_FUNCTION);
+    log::warn!("DeviceIoControl({hDevice:#x}, {dwIoControlCode:#x}): ERROR_NOT_SUPPORTED");
+    set_last_error(ERROR_NOT_SUPPORTED);
     false
 }

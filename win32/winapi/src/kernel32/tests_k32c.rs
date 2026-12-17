@@ -146,9 +146,8 @@ fn find_actctx_section_string() {
     assert_eq!(find(&mut ctx, 35, 2, name, data), (false, 87));
 }
 
-// Wine: dlls/kernelbase/file.c DeviceIoControl (no device: the driver's
-// STATUS_INVALID_DEVICE_REQUEST; a bad handle STATUS_INVALID_HANDLE; the OVERLAPPED's Internal set
-// to STATUS_PENDING first; *returned untouched on an error).
+// Wine: dlls/kernelbase/file.c DeviceIoControl (a bad handle STATUS_INVALID_HANDLE; the
+// OVERLAPPED's Internal set to STATUS_PENDING first; *returned untouched on an error).
 #[test]
 fn device_io_control_without_devices() {
     crate::test_util::in_own_process(
@@ -164,6 +163,126 @@ fn device_io_control_without_devices() {
             );
             assert_eq!(ctx.memory.read::<[u32; 2]>(0x2010), [0x103, 0]);
             assert_eq!(ctx.memory.read::<u32>(0x2000), 0x1234);
+        },
+    );
+}
+
+// Wine: server/fd.c default_fd_ioctl (a code no handler takes: STATUS_NOT_SUPPORTED,
+// ERROR_NOT_SUPPORTED), which regular files (server/file.c), pipes and mailslots fall back to.
+#[test]
+fn device_io_control_on_a_file() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::device_io_control_on_a_file"),
+        || {
+            let mut ctx = k32_context();
+            assert!(super::mappings().reserve_at("heap".into(), 0x20_0000, 0x4_0000));
+            super::lock().process_heap = crate::heap::Heap::new(0x20_0000, 0x4_0000);
+            let root = std::env::temp_dir().join(format!("winapi-k32c-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::env::set_current_dir(&root).unwrap();
+            let h = super::file::create_file(
+                "ioctl.dat",
+                0xc000_0000, // GENERIC_READ | GENERIC_WRITE
+                super::CreationDisposition::CREATE_ALWAYS,
+                0x80, // FILE_ATTRIBUTE_NORMAL
+                None,
+            );
+            assert!(!h.is_null() && h.to_raw() != u32::MAX);
+            ctx.memory.write::<u32>(0x2000, 0x1234);
+            set_last_error(0);
+            assert_eq!(
+                err_of(super::DeviceIoControl(
+                    &mut ctx,
+                    h.to_raw(),
+                    0x2d1400, // IOCTL_STORAGE_QUERY_PROPERTY: ntdll passes it to the server
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x2000,
+                    0
+                )),
+                (false, 50)
+            );
+            assert_eq!(ctx.memory.read::<u32>(0x2000), 0x1234);
+            assert!(super::CloseHandle(&mut ctx, h));
+            std::env::set_current_dir(std::env::temp_dir()).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+        },
+    );
+}
+
+// Wine: dlls/kernelbase/console.c WriteConsoleOutputA/W (the region clipped to the source:
+// Right = Left + width - 1, Bottom = Top + height - 1) and programs/conhost/conhost.c
+// write_output, whose x and y are unsigned: a Left past the buffer writes nothing and leaves
+// kernelbase's region (kernel32/tests/console.c test_WriteConsoleOutput's (200, 7, 211, 8) row,
+// and one the source clips); a negative Top is a y past the buffer, so the first cell ends the
+// write (break: nothing written) and Bottom is min(y + height, buffer height) - 1 in unsigned
+// arithmetic (no Wine test covers it).
+#[test]
+fn console_output_outside_the_buffer() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::console_output_outside_the_buffer"),
+        || {
+            let mut ctx = crate::test_util::context();
+            let ctx = &mut ctx;
+            let h = console(ctx);
+            let src = 0x4000;
+            for i in 0..(23 * 17) {
+                ctx.memory
+                    .write::<[u16; 2]>(src + 4 * i, [0x41 + (i % 26) as u16, 0x10]);
+            }
+            // Negative Tops. Rows 0 and 1 before and after: unchanged.
+            let rows = |ctx: &mut Context| {
+                rect(ctx, 0x3000, [0, 0, 2, 1]);
+                assert!(super::ReadConsoleOutputA(
+                    ctx,
+                    h,
+                    0x5000,
+                    coord(3, 2),
+                    coord(0, 0),
+                    0x3000
+                ));
+                ctx.memory.read::<[[u16; 2]; 6]>(0x5000)
+            };
+            let before = rows(ctx);
+            for (region, want) in [
+                ([0, -1, 2, 0], [0, -1, 2, 0]),         // y + 2 wraps to 1: Bottom 0
+                ([0, -1, 2, -1], [0, -1, 2, -1]),       // y + 1 wraps to 0: Bottom -1
+                ([0, -100, 2, -99], [0, -100, 2, 149]), // no wrap: the buffer's last row
+            ] {
+                rect(ctx, 0x3000, region);
+                assert!(super::WriteConsoleOutputA(
+                    ctx,
+                    h,
+                    src,
+                    coord(3, 2),
+                    coord(0, 0),
+                    0x3000
+                ));
+                let got = ctx.memory.read::<[i16; 4]>(0x3000);
+                assert_eq!(rows(ctx), before, "{region:?} wrote cells");
+                assert_eq!(got, want, "{region:?}");
+            }
+            for (region, size, at, want) in [
+                (
+                    [200, 7, 211, 8],
+                    coord(23, 17),
+                    coord(2, 3),
+                    [200, 7, 211, 8],
+                ),
+                (
+                    [200, 7, 230, 8],
+                    coord(23, 17),
+                    coord(2, 3),
+                    [200, 7, 220, 8],
+                ),
+            ] {
+                rect(ctx, 0x3000, region);
+                assert!(super::WriteConsoleOutputA(ctx, h, src, size, at, 0x3000));
+                assert_eq!(ctx.memory.read::<[i16; 4]>(0x3000), want, "{region:?}");
+            }
         },
     );
 }
@@ -216,22 +335,289 @@ fn signal_object_and_wait() {
     });
 }
 
-// Wine: kernel32/tests/thread.c test_RegisterWaitForSingleObject (UnregisterWait(NULL):
-// ERROR_INVALID_HANDLE) and dlls/ntdll/threadpool.c (a handle that can't be waited on is
-// STATUS_INVALID_HANDLE once the wait starts; refused up front here). The callback path needs a
-// spawned guest thread, which the unit-test context doesn't set up.
+/// What the registered-wait tests' callback does (WAIT_MODE): SetEvent its context (Wine's
+/// signaled_function and timeout_function), signal WAIT_STARTED then wait for its context
+/// (wait_complete_function, with a handshake for Wine's Sleep(50)), or only yield (a callback
+/// that is called again and again).
+const SIGNAL: u32 = 0;
+const BLOCK: u32 = 1;
+const YIELD: u32 = 2;
+static WAIT_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SIGNAL);
+static WAIT_STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// (thread id, Context, TimerOrWaitFired) of each callback, recorded as it starts.
+static WAIT_SEEN: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn wait_seen() -> Vec<(u32, u32, u32)> {
+    WAIT_SEEN.lock().unwrap().clone()
+}
+
+/// waitreg's TEST_HOOK: each wait thread's CALLBACK_2 is a WAITORTIMERCALLBACK doing WAIT_MODE.
+fn install_wait_callback() {
+    use std::sync::atomic::Ordering::SeqCst;
+    crate::test_util::ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
+            WAIT_SEEN.lock().unwrap().push((ctx.thread_id, a[0], a[1]));
+            let event = HANDLE::from_raw(a[0]);
+            match WAIT_MODE.load(SeqCst) {
+                SIGNAL => {
+                    super::SetEvent(ctx, event);
+                }
+                BLOCK => {
+                    super::SetEvent(ctx, HANDLE::from_raw(WAIT_STARTED.load(SeqCst)));
+                    assert_eq!(super::WaitForSingleObject(ctx, event, 10_000), 0);
+                }
+                _ => super::Sleep(ctx, 1),
+            }
+        }))
+    });
+}
+
+/// k32_context with a process heap, as thread creation needs (iocb.rs's test).
+fn thread_context() -> Context {
+    let ctx = k32_context();
+    assert!(super::mappings().reserve_at("heap".into(), 0x20_0000, 0x4_0000));
+    super::lock().process_heap = crate::heap::Heap::new(0x20_0000, 0x4_0000);
+    *super::waitreg::TEST_HOOK.lock().unwrap() = Some(install_wait_callback);
+    ctx
+}
+
+/// Poll (bounded) until `done`.
+fn wait_until(ctx: &mut Context, what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        super::Sleep(ctx, 10);
+    }
+    panic!("timed out waiting for {what}");
+}
+
+// Wine: kernel32/tests/thread.c test_RegisterWaitForSingleObject: the signalled case (the
+// callback gets FALSE; UnregisterWait once it has finished: TRUE), the cancel case (UnregisterWait
+// before the object is signalled: TRUE), UnregisterWait while the callback runs (FALSE,
+// ERROR_IO_PENDING), the timeout case (a 0 ms timeout: TRUE), UnregisterWait(NULL)
+// (ERROR_INVALID_HANDLE). Wine's Sleep()s are handshakes and bounded polls here.
 #[test]
-fn registered_waits() {
-    crate::test_util::in_own_process(concat!(module_path!(), "::registered_waits"), || {
-        let mut ctx = k32_context();
+fn registered_wait_callbacks() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::registered_wait_callbacks"),
+        || {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut ctx = thread_context();
+            let ctx = &mut ctx;
+            let cb = crate::test_util::CALLBACK_2;
+            let handle = super::CreateEventW(ctx, Ptr::new(0), true, true, Ptr::new(0));
+            let complete = super::CreateEventW(ctx, Ptr::new(0), false, false, Ptr::new(0));
+
+            // Signalled.
+            let w = super::RegisterWaitForSingleObjectEx(
+                ctx,
+                handle,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                8,
+            );
+            assert!(!w.is_null());
+            assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+            let seen = wait_seen();
+            assert_eq!(seen.len(), 1, "{seen:x?}");
+            assert_ne!(seen[0].0, ctx.thread_id, "callback on the caller's thread");
+            assert_eq!((seen[0].1, seen[0].2), (complete.to_raw(), 0));
+            wait_until(ctx, "the callback to finish", || {
+                super::waitreg::idle(w.to_raw())
+            });
+            assert!(super::UnregisterWait(ctx, w.to_raw()));
+
+            // Cancelled before the object is signalled: no callback.
+            assert!(super::ResetEvent(ctx, handle));
+            let w = super::RegisterWaitForSingleObjectEx(
+                ctx,
+                handle,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                8,
+            );
+            assert!(!w.is_null());
+            assert!(super::UnregisterWait(ctx, w.to_raw()));
+            assert!(super::SetEvent(ctx, handle));
+            super::Sleep(ctx, 100);
+            assert_eq!(wait_seen().len(), 1);
+
+            // UnregisterWait while the callback runs.
+            WAIT_MODE.store(BLOCK, SeqCst);
+            let started = super::CreateEventW(ctx, Ptr::new(0), false, false, Ptr::new(0));
+            WAIT_STARTED.store(started.to_raw(), SeqCst);
+            let w = super::RegisterWaitForSingleObjectEx(
+                ctx,
+                handle,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                8,
+            );
+            assert!(!w.is_null());
+            assert_eq!(super::WaitForSingleObject(ctx, started, 5000), 0);
+            set_last_error(0);
+            assert_eq!(err_of(super::UnregisterWait(ctx, w.to_raw())), (false, 997));
+            assert!(super::SetEvent(ctx, complete));
+            WAIT_MODE.store(SIGNAL, SeqCst);
+            let n = wait_seen().len();
+            assert_eq!(n, 2);
+
+            // A 0 ms timeout: TimerOrWaitFired TRUE.
+            assert!(super::ResetEvent(ctx, handle));
+            let w = super::RegisterWaitForSingleObjectEx(ctx, handle, cb, complete.to_raw(), 0, 8);
+            assert!(!w.is_null());
+            assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+            let seen = wait_seen();
+            assert_eq!(seen.len(), n + 1, "{seen:x?}");
+            assert_eq!((seen[n].1, seen[n].2), (complete.to_raw(), 1));
+            wait_until(ctx, "the callback to finish", || {
+                super::waitreg::idle(w.to_raw())
+            });
+            assert!(super::UnregisterWait(ctx, w.to_raw()));
+
+            set_last_error(0xdead_beef);
+            assert_eq!(err_of(super::UnregisterWait(ctx, 0)), (false, 6));
+        },
+    );
+}
+
+// Review of crysk32c-fixes (round 1), from Wine dlls/ntdll/threadpool.c RtlDeregisterWaitEx
+// (TpSetWait(NULL): no callback starts after deregistration; STATUS_PENDING while one is pending
+// or running): an object that stays signalled (a manual-reset event, a wait without
+// WT_EXECUTEONLYONCE) fires no callback once UnregisterWait has returned, and neither does a
+// signalled one unregistered at once.
+#[test]
+fn unregistered_wait_stops_firing() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::unregistered_wait_stops_firing"),
+        || {
+            use std::sync::atomic::Ordering::SeqCst;
+            let mut ctx = thread_context();
+            let ctx = &mut ctx;
+            let cb = crate::test_util::CALLBACK_2;
+            let handle = super::CreateEventW(ctx, Ptr::new(0), true, true, Ptr::new(0));
+            let complete = super::CreateEventW(ctx, Ptr::new(0), false, false, Ptr::new(0));
+
+            // Repeating, on a manual-reset event left signalled.
+            WAIT_MODE.store(YIELD, SeqCst);
+            let w = super::RegisterWaitForSingleObjectEx(
+                ctx,
+                handle,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                0,
+            );
+            assert!(!w.is_null());
+            wait_until(ctx, "three callbacks", || wait_seen().len() >= 3);
+            set_last_error(0);
+            let r = err_of(super::UnregisterWait(ctx, w.to_raw()));
+            let n = wait_seen().len();
+            assert!(r == (true, 0) || r == (false, 997), "{r:?}");
+            super::Sleep(ctx, 200);
+            assert_eq!(wait_seen().len(), n, "callbacks after UnregisterWait");
+
+            // Signalled, unregistered at once: TRUE and no callback, or ERROR_IO_PENDING.
+            WAIT_MODE.store(SIGNAL, SeqCst);
+            for _ in 0..20 {
+                let n = wait_seen().len();
+                let w = super::RegisterWaitForSingleObjectEx(
+                    ctx,
+                    handle,
+                    cb,
+                    complete.to_raw(),
+                    u32::MAX,
+                    8,
+                );
+                assert!(!w.is_null());
+                set_last_error(0);
+                let r = err_of(super::UnregisterWait(ctx, w.to_raw()));
+                super::Sleep(ctx, 20);
+                match r {
+                    (true, _) => assert_eq!(wait_seen().len(), n, "callback after TRUE"),
+                    other => assert_eq!(other, (false, 997)),
+                }
+            }
+        },
+    );
+}
+
+// Wine: dlls/kernelbase/sync.c RegisterWaitForSingleObjectEx (normalize_std_handle, then
+// RtlRegisterWait, which validates nothing) and dlls/ntdll/threadpool.c (TpSetWait(NULL) queues
+// no wait; waitqueue_thread_proc times a wait out before waiting, so an object that can't be
+// waited on still gets its timeout callbacks); a failed thread start is NULL with
+// ERROR_NOT_ENOUGH_MEMORY (thread.rs's create_thread, as CreateThread) and leaves nothing
+// registered.
+#[test]
+fn registered_wait_handles() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::registered_wait_handles"), || {
+        let mut ctx = thread_context();
         let ctx = &mut ctx;
-        set_last_error(0);
-        assert_eq!(err_of(super::UnregisterWait(ctx, 0)), (false, 6));
         let cb = crate::test_util::CALLBACK_2;
-        let null = HANDLE::null();
+        let complete = super::CreateEventW(ctx, Ptr::new(0), false, false, Ptr::new(0));
+
+        // NULL: registered, never fires.
+        let w =
+            super::RegisterWaitForSingleObjectEx(ctx, HANDLE::null(), cb, complete.to_raw(), 0, 8);
+        assert!(!w.is_null());
+        assert_eq!(super::WaitForSingleObject(ctx, complete, 200), 0x102);
+        assert!(super::UnregisterWait(ctx, w.to_raw()));
+        // Not an object: registered, and its timeout fires.
+        let w = super::RegisterWaitForSingleObjectEx(
+            ctx,
+            HANDLE::from_raw(0x4321),
+            cb,
+            complete.to_raw(),
+            0,
+            8,
+        );
+        assert!(!w.is_null());
+        assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+        assert_eq!(
+            wait_seen().last().map(|s| (s.1, s.2)),
+            Some((complete.to_raw(), 1))
+        );
+        wait_until(ctx, "the callback to finish", || {
+            super::waitreg::idle(w.to_raw())
+        });
+        assert!(super::UnregisterWait(ctx, w.to_raw()));
+
+        // STD_INPUT_HANDLE stands for the standard input's handle.
+        let handle = super::CreateEventW(ctx, Ptr::new(0), true, true, Ptr::new(0));
+        assert!(super::SetStdHandle(ctx, -10i32 as u32, handle.to_raw()));
+        let w = super::RegisterWaitForSingleObjectEx(
+            ctx,
+            HANDLE::from_raw(-10i32 as u32),
+            cb,
+            complete.to_raw(),
+            u32::MAX,
+            8,
+        );
+        assert!(!w.is_null());
+        assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+        assert_eq!(
+            wait_seen().last().map(|s| (s.1, s.2)),
+            Some((complete.to_raw(), 0))
+        );
+        wait_until(ctx, "the callback to finish", || {
+            super::waitreg::idle(w.to_raw())
+        });
+        assert!(super::UnregisterWait(ctx, w.to_raw()));
+
+        // The thread can't start.
+        let before = super::waitreg::registered();
+        super::thread::FAIL_SPAWN.store(true, std::sync::atomic::Ordering::Relaxed);
         set_last_error(0);
-        assert!(super::RegisterWaitForSingleObjectEx(ctx, null, cb, 0, u32::MAX, 8).is_null());
-        assert_eq!(last_error(), 6);
+        let w =
+            super::RegisterWaitForSingleObjectEx(ctx, handle, cb, complete.to_raw(), u32::MAX, 8);
+        super::thread::FAIL_SPAWN.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(w.is_null());
+        assert_eq!(last_error(), 8);
+        assert_eq!(super::waitreg::registered(), before);
     });
 }
 
