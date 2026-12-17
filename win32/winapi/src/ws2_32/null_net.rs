@@ -789,7 +789,9 @@ fn read_short(ctx: &Context, val: u32, len: u32) -> Option<u32> {
     }
     let bytes = crate::guest::user_bytes(&ctx.memory, val, n)?;
     let mut v = [0u8; 4];
-    v.get_mut(..n)?.copy_from_slice(bytes.get(..n)?);
+    for (d, b) in v.iter_mut().zip(bytes) {
+        *d = *b;
+    }
     Some(u32::from_le_bytes(v))
 }
 
