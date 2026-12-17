@@ -136,6 +136,80 @@ pub fn CharLowerA(ctx: &mut Context, lpsz: u32) -> u32 {
     char_case_a(ctx, lpsz, true, "CharLowerA")
 }
 
+// provenance: wine-informed dlls/kernelbase/string.c CharLowerBuffA, CharUpperBuffA (LGPL-2.1-or-later)
+/// CharLowerBuffA/CharUpperBuffA: `len` bytes mapped in place, NULs included (Wine: through
+/// MultiByteToWideChar(CP_ACP), the Unicode case map and back; one byte per character in
+/// Windows-1252). Returns the count mapped: `len`; 0 for a NULL buffer, and 0 with
+/// ERROR_INVALID_PARAMETER for a zero length (MultiByteToWideChar refuses an empty source).
+fn char_case_buff_a(ctx: &mut Context, lpsz: u32, len: u32, lower: bool, call: &str) -> u32 {
+    if lpsz == 0 {
+        return 0;
+    }
+    if len == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // (Windows faults reading a bad buffer; nothing is mapped here.)
+    let Some(bytes) = crate::guest::user_bytes_mut(&mut ctx.memory, lpsz, len as usize) else {
+        crate::guest::bad_pointer(call, lpsz);
+        return 0;
+    };
+    for b in bytes.iter_mut() {
+        *b = ansi_case(*b, lower);
+    }
+    len
+}
+
+// provenance: wine-informed dlls/kernelbase/string.c CharLowerBuffW, CharUpperBuffW (LGPL-2.1-or-later)
+/// CharLowerBuffW/CharUpperBuffW: `len` UTF-16 units mapped in place (Wine: LCMapStringW with
+/// LCMAP_LOWERCASE/LCMAP_UPPERCASE); the same returns as the A functions.
+fn char_case_buff_w(ctx: &mut Context, lpsz: u32, len: u32, lower: bool, call: &str) -> u32 {
+    if lpsz == 0 {
+        return 0;
+    }
+    if len == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let bytes = (len as usize).checked_mul(2);
+    let Some(bytes) = bytes.and_then(|n| crate::guest::user_bytes_mut(&mut ctx.memory, lpsz, n))
+    else {
+        crate::guest::bad_pointer(call, lpsz);
+        return 0;
+    };
+    let mut rest = bytes;
+    while let Some((unit, tail)) = rest.split_first_chunk_mut::<2>() {
+        let w = crate::kernel32::case_map(u16::from_le_bytes(*unit), lower);
+        *unit = w.to_le_bytes();
+        rest = tail;
+    }
+    len
+}
+
+// Wine: dlls/kernelbase/string.c CharLowerBuffA
+#[win32_derive::dllexport]
+pub fn CharLowerBuffA(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
+    char_case_buff_a(ctx, lpsz, cchLength, true, "CharLowerBuffA")
+}
+
+// Wine: dlls/kernelbase/string.c CharUpperBuffA
+#[win32_derive::dllexport]
+pub fn CharUpperBuffA(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
+    char_case_buff_a(ctx, lpsz, cchLength, false, "CharUpperBuffA")
+}
+
+// Wine: dlls/kernelbase/string.c CharLowerBuffW
+#[win32_derive::dllexport]
+pub fn CharLowerBuffW(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
+    char_case_buff_w(ctx, lpsz, cchLength, true, "CharLowerBuffW")
+}
+
+// Wine: dlls/kernelbase/string.c CharUpperBuffW
+#[win32_derive::dllexport]
+pub fn CharUpperBuffW(ctx: &mut Context, lpsz: u32, cchLength: u32) -> u32 {
+    char_case_buff_w(ctx, lpsz, cchLength, false, "CharUpperBuffW")
+}
+
 // provenance: wine-informed dlls/kernelbase/string.c CharPrevExA (own structure: Wine walks
 // forward from lpStart with CharNextExA; this looks back from lpCurrentChar)
 /// CharPrevExA: the character before `lpCurrentChar`, searching back from it (it is taken not
