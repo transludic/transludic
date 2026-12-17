@@ -83,9 +83,9 @@ pub struct VsKey {
     pub rhw: bool,
     /// XYZRHW positions drawn without a depth test (no depth buffer, or ZENABLE off): a z
     /// outside [0, 1] isn't clipped. Wine flattens z to 0 there and takes table fog from the
-    /// vertex's z (ffp_varying_fogcoord = ec_pos.z); our table fog reads the window depth
-    /// (gl_FragCoord.z), so z is clamped into the depth range instead: unclipped, and the fog
-    /// of a z inside it unchanged (d3d9 visual.c test_table_fog_zw, test_fog's transformed
+    /// vertex's z (ffp_varying_fogcoord = ec_pos.z); z is clamped into the depth range instead
+    /// (WebGPU's table fog still reads the window depth), and the GL table fog reads the
+    /// vertex's own z (fog_coord), so the fog of a z inside it is unchanged (d3d9 visual.c test_table_fog_zw, test_fog's transformed
     /// table fog).
     // provenance: wine-informed dlls/wined3d/glsl_shader.c get_projection_matrix
     // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix (z_scale 0 when !zenable),
@@ -123,6 +123,8 @@ pub struct VsKey {
     /// factor of pretransformed vertices, or FOGVERTEXMODE none), 5 the eye depth itself (for
     /// table fog, which the pixel side computes).
     pub fog: u8,
+    /// Table fog (fog 5) coordinate: glsl::fog_coord (1 clip z, 2 clip w).
+    pub fog_coord: u8,
     pub range_fog: bool,
     pub point_size: bool,
     /// User clip planes enabled (bit per plane; WebGPU only, ffp_wgsl.rs).
@@ -214,6 +216,7 @@ void main() {
         // interpolation.
         s.push_str(
             "    vec4 ec_pos = vec4(a_pos.xyz, 1.0);
+    float d3d_ez = a_pos.z;
     float w = (a_pos.w == 0.0) ? 1.0 : 1.0 / a_pos.w;
     vec4 clip = vec4((a_pos.x - u_screen.x) * u_screen.z - 1.0, (a_pos.y - u_screen.y) * u_screen.w + 1.0, a_pos.z, 1.0) * w;
 ",
@@ -225,7 +228,9 @@ void main() {
     } else {
         s.push_str(
             "    vec4 ec_pos = u_wv * vec4(a_pos.xyz, 1.0);
-    gl_Position = d3d_fixup(u_proj * ec_pos);
+    vec4 d3d_clip = u_proj * ec_pos;
+    gl_Position = d3d_fixup(d3d_clip);
+    float d3d_ez = ec_pos.z;
     ec_pos /= ec_pos.w;
 ",
         );
@@ -397,7 +402,10 @@ void main() {
     let depth = if k.range_fog {
         "length(ec_pos.xyz)"
     } else {
-        "abs(ec_pos.z)"
+        // The eye z before the divide by w: d3d9 visual.c test_fog (FFP, vertex fog, a view
+        // matrix with _44 = 2) expects 1 - exp(-0.6) at z 0.2 * 3, not z / w (Wine divides
+        // first and marks it todo_wine).
+        "abs(d3d_ez)"
     };
     match k.fog {
         1 => {
@@ -413,9 +421,13 @@ void main() {
             );
         }
         4 => s.push_str("    d3d_fog = specular_in.w;\n"),
-        5 => {
-            let _ = writeln!(s, "    d3d_fog = {depth};");
-        }
+        // Table fog's coordinate (glsl::fog_coord): an XYZRHW vertex's own z, or w = 1 / rhw.
+        5 => s.push_str(match (k.rhw, k.fog_coord) {
+            (true, 1) => "    d3d_fog = a_pos.z;\n",
+            (true, _) => "    d3d_fog = clip.w;\n",
+            (false, 1) => "    d3d_fog = d3d_clip.z;\n",
+            (false, _) => "    d3d_fog = d3d_clip.w;\n",
+        }),
         _ => s.push_str("    d3d_fog = 1.0;\n"),
     }
     // provenance-end

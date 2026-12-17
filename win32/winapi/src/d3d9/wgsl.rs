@@ -1523,7 +1523,17 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         for n in 0..8 {
             let _ = writeln!(s, "    o.t{n} = oT{n};");
         }
-        s.push_str("    o.fog = oFog.x;\n");
+        // provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (8149-8156)
+        // No oFog write: the specular alpha is the fog factor (glsl.rs vertex, same rule).
+        let writes_fog = sh.ins.iter().any(|i| {
+            i.dst
+                .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 1)
+        });
+        if writes_fog {
+            s.push_str("    o.fog = oFog.x;\n");
+        } else {
+            s.push_str("    o.fog = o.c1.w;\n");
+        }
     }
     s.push_str(&clip_distances(key.clip, "oPos", |n| {
         format!("D[vb + {}u]", clip_row + n)

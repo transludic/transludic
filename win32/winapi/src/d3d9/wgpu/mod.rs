@@ -1747,11 +1747,7 @@ impl Gpu {
         } else {
             0
         };
-        let vs_obj = st
-            .objects
-            .get(&st.vertex_shader)
-            .filter(|o| o.kind == Some(Kind::VertexShader) && !o.blob.is_empty())
-            .map(|_| st.vertex_shader);
+        let vs_obj = gl::vertex_shader_in_use(st, &elems);
         let ps_obj = st
             .objects
             .get(&st.pixel_shader)

@@ -3206,8 +3206,9 @@ pub(crate) fn device_caps(ctx: &mut Context, caps: u32) {
     c[5] = 0x8000_000f; // PresentationIntervals: IMMEDIATE | ONE..FOUR
     c[7] = 0x0019_aff0; // DevCaps: EXECUTE*, TLVERTEX*, TEXTURE*, DRAWPRIMITIVES2(EX), HWTNL, HWRASTERIZATION, PUREDEVICE
     c[8] = 0x000f_cef2; // PrimitiveMiscCaps: MASKZ, CULL*, COLORWRITEENABLE, CLIPTLVERTS, TSSARGTEMP, BLENDOP, INDEPENDENTWRITEMASKS, PERSTAGECONSTANT, FOGANDSPECULARALPHA, SEPARATEALPHABLEND, MRT*
-    // Not WFOG (0x100000, which Wine reports): table fog goes by the fragment's z here, not its
-    // eye-space w (wgsl.rs frag_epilogue), so a game told WFOG would get almost no fog.
+    // Not WFOG (0x100000, which Wine reports): the GL backend's table fog goes by w under a
+    // perspective projection (glsl::fog_coord), but WebGPU's still by the fragment's z
+    // (wgsl.rs frag_epilogue), where a game told WFOG would get almost no fog.
     c[9] = 0x0f63_2191; // RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, FOGRANGE, ANISOTROPY, ZFOG, COLORPERSPECTIVE, SCISSORTEST, (SLOPESCALE)DEPTHBIAS, MULTISAMPLE_TOGGLE
     c[10] = 0xff; // ZCmpCaps: all
     c[11] = 0x3fff; // SrcBlendCaps
@@ -9637,6 +9638,8 @@ mod edge_tests_validate_filter;
 mod ffp_fog_z_tests;
 #[cfg(test)]
 mod ffp_legacy_lighting_tests;
+#[cfg(test)]
+mod fog_source_tests;
 #[cfg(test)]
 mod stateblock_tests;
 
