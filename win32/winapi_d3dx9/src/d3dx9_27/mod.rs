@@ -25,6 +25,8 @@ pub mod compile;
 pub mod ctab;
 mod disasm;
 #[cfg(test)]
+mod disasm_ctab_tests;
+#[cfg(test)]
 mod disasm_test_data;
 #[cfg(test)]
 mod disasm_tests;

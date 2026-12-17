@@ -15,8 +15,10 @@
 //! project's oracle rule says. Not done (faked!): colorcode's HTML (plain text instead); ps_1_x,
 //! other versions and non-shader version tokens (refused, E_NOTIMPL, before the shader is walked);
 //! register types outside D3DSHADER_PARAM_REGISTER_TYPE (E_NOTIMPL); a constant table whose
-//! declarations outgrow HEADER_BUDGET (D3DXERR_INVALIDDATA). Unprobed against Microsoft: a NaN
-//! constant's sign and #IND form, and a "!" modifier on break_pred's predicate.
+//! declarations outgrow HEADER_BUDGET (D3DXERR_INVALIDDATA). Constant and member names are
+//! written as their bytes (Latin-1 passes through, issue 2124); a NaN constant as Microsoft's
+//! msvcrt prints it, and breakp's operand as d3dx9_34 decodes it (issue 1945's unprobed forms,
+//! probed in issues 2129/2130).
 
 use super::image::D3DXERR_INVALIDDATA;
 use super::shader::{CTAB, D3DSIO_COMMENT, D3DSIO_END, word};
@@ -28,8 +30,25 @@ use std::fmt::Write as _;
 const MAX_TOKENS: u32 = 1 << 20;
 
 /// The most bytes of constant table header text written: a struct whose members point back at
-/// its own type info (or a wide acyclic nest) would otherwise declare ~256^9 lines.
+/// its own type info (or a wide acyclic nest) would otherwise declare members^9 lines, and a
+/// member count is any u16. Counted in output bytes (Text).
 const HEADER_BUDGET: usize = 1 << 20;
+
+/// Header text and its length in output bytes: its chars, each written back as one Latin-1 byte
+/// (cstr_at, latin1_bytes), where String::len counts a byte past 0x7f twice (issue 2124).
+#[derive(Default)]
+struct Text {
+    s: String,
+    bytes: usize,
+}
+
+impl std::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.s.push_str(s);
+        self.bytes = self.bytes.saturating_add(s.chars().count());
+        Ok(())
+    }
+}
 
 /// The tokens of the shader at `addr`, its version token first, up to and including the END
 /// token; None if guest memory ends first. The walk goes instruction by instruction (comment
@@ -173,6 +192,20 @@ fn write_mask(t: u32) -> String {
         }
     }
     s
+}
+
+/// The suffix a destination's shift scale (bits 24-27) adds to the opcode, as d3dx9_34 writes
+/// breakp's (issue 2130): 1-3 "_x2"/"_x4"/"_x8", 13-15 "_d8"/"_d4"/"_d2", nothing for 4-12.
+fn shift(t: u32) -> &'static str {
+    match (t >> 24) & 0xf {
+        1 => "_x2",
+        2 => "_x4",
+        3 => "_x8",
+        13 => "_d8",
+        14 => "_d4",
+        15 => "_d2",
+        _ => "",
+    }
 }
 
 /// The suffix the destination's result modifiers add to the opcode ("_sat", "_pp"...).
@@ -414,9 +447,21 @@ fn slots(s: Shader, op: u32, predicated: bool) -> (u32, u32) {
 // ---- floats ----
 
 /// `v` as MSVC's printf "%.9g" writes a float (three-digit exponents: "-2.52398507e-007").
+/// A NaN as Microsoft's msvcrt writes the double it widens to (issue 2129, probed with d3dx9_34
+/// and msvcrt 6.10 both native): "1.#QNAN" with the sign clear, "-1.#IND" for the default NaN
+/// 0xffc00000 alone, "-1.#QNAN" for any other negative one (Wine's msvcrt writes every negative
+/// NaN "-1.#IND"; Microsoft's is followed).
 fn fmt_float(v: f32) -> String {
     if v.is_nan() {
-        return "1.#QNAN".into();
+        let bits = v.to_bits();
+        return if bits & 0x8000_0000 == 0 {
+            "1.#QNAN"
+        } else if bits & 0x003f_ffff == 0 {
+            "-1.#IND"
+        } else {
+            "-1.#QNAN"
+        }
+        .into();
     }
     if v.is_infinite() {
         return if v < 0.0 { "-1.#INF" } else { "1.#INF" }.into();
@@ -459,11 +504,31 @@ fn rd16(b: &[u8], off: u32) -> u32 {
         .map_or(0, |w| u32::from(u16::from_le_bytes(w)))
 }
 
-/// The NUL-terminated string at `off` of the table (empty if it runs off the end).
+/// The NUL-terminated string at `off` of the table, one char per byte (Latin-1: each char is
+/// U+0000-U+00FF, and D3DXDisassembleShader writes it back as that byte, so names pass through
+/// as d3dx9_34 writes them and widths in chars are widths in bytes, issue 2124). If no NUL ends
+/// it, the rest of the table; empty if `off` is past the end.
 fn cstr_at(b: &[u8], off: u32) -> String {
     let rest = b.get(off as usize..).unwrap_or_default();
     let end = rest.iter().position(|c| *c == 0).unwrap_or(rest.len());
-    String::from_utf8_lossy(rest.get(..end).unwrap_or_default()).into_owned()
+    rest.get(..end)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| char::from(*c))
+        .collect()
+}
+
+/// The text as the bytes D3DXDisassembleShader returns: each char (all U+0000-U+00FF, see
+/// cstr_at) as its byte.
+fn latin1_bytes(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| u8::try_from(c).unwrap_or(b'?'))
+        .collect()
+}
+
+/// Whether declare() writes the type at `ti`, `depth` levels down, as a struct.
+fn is_struct(b: &[u8], ti: u32, depth: u32) -> bool {
+    rd16(b, ti) == 5 && depth <= 8
 }
 
 /// A D3DXSHADER_TYPEINFO's type name ("float4x4", "row_major float4x3", "sampler2D"...).
@@ -501,16 +566,17 @@ fn type_name(b: &[u8], ti: u32) -> String {
 }
 
 /// One parameter's declaration lines, at `indent` (struct members nest); Err once the header
-/// passes HEADER_BUDGET bytes.
+/// passes HEADER_BUDGET output bytes. The "//" + indent line that sets a struct off from its
+/// neighbours is the caller's (separate()).
 fn declare(
-    out: &mut String,
+    out: &mut Text,
     b: &[u8],
     name: &str,
     ti: u32,
     indent: usize,
     depth: u32,
 ) -> Result<(), ()> {
-    if out.len() > HEADER_BUDGET {
+    if out.bytes > HEADER_BUDGET {
         return Err(());
     }
     let elements = rd16(b, ti.wrapping_add(8));
@@ -520,31 +586,38 @@ fn declare(
         String::new()
     };
     let pad = " ".repeat(indent);
-    if rd16(b, ti) != 5 || depth > 8 {
+    if !is_struct(b, ti, depth) {
         let _ = writeln!(out, "//{pad}{} {name}{array};", type_name(b, ti));
         return Ok(());
     }
     let members = rd16(b, ti.wrapping_add(10));
     let info = rd32(b, ti.wrapping_add(12));
-    let _ = writeln!(out, "//{pad}");
     let _ = writeln!(out, "//{pad}struct");
     let _ = writeln!(out, "//{pad}{{");
-    for m in 0..members.min(256) {
+    // Every member (d3dx9_34 writes all 300 of a 300-member struct, issue 2124): HEADER_BUDGET
+    // bounds the text.
+    let inner = indent.saturating_add(4);
+    let mut prev = None;
+    for m in 0..members {
         let mi = info.wrapping_add(m.wrapping_mul(8));
         let mname = cstr_at(b, rd32(b, mi));
-        declare(
-            out,
-            b,
-            &mname,
-            rd32(b, mi.wrapping_add(4)),
-            indent.saturating_add(4),
-            depth.saturating_add(1),
-        )?;
+        let mti = rd32(b, mi.wrapping_add(4));
+        let this = is_struct(b, mti, depth.saturating_add(1));
+        separate(out, &mut prev, this, inner);
+        declare(out, b, &mname, mti, inner, depth.saturating_add(1))?;
     }
     let _ = writeln!(out, "//");
     let _ = writeln!(out, "//{pad}}} {name}{array};");
-    let _ = writeln!(out, "//{pad}");
     Ok(())
+}
+
+/// The "//" + `indent` line d3dx9_34 writes between two neighbouring declarations of a list when
+/// either is a struct; none before the first (`prev` None) or after the last (issue 2128).
+fn separate(out: &mut Text, prev: &mut Option<bool>, this: bool, indent: usize) {
+    if prev.is_some_and(|p| p || this) {
+        let _ = writeln!(out, "//{}", " ".repeat(indent));
+    }
+    *prev = Some(this);
 }
 
 /// A constant table too big to declare (HEADER_BUDGET): D3DXERR_INVALIDDATA, with faked! (the
@@ -560,24 +633,31 @@ fn header_too_big() -> u32 {
 /// The "// Generated by ..." block Microsoft writes from a CTAB comment's bytes;
 /// D3DXERR_INVALIDDATA (faked!) if it would pass HEADER_BUDGET.
 fn ctab_header(b: &[u8]) -> Result<String, u32> {
-    let mut out = String::new();
+    let mut out = Text::default();
     let _ = writeln!(out, "//");
     let _ = writeln!(out, "// Generated by {}", cstr_at(b, rd32(b, 4)));
-    let count = rd32(b, 12).min(4096);
+    // Every constant (d3dx9_34 writes all 4100 of a 4100-constant table, issue 2124):
+    // HEADER_BUDGET bounds the text.
+    let count = rd32(b, 12);
     let info = rd32(b, 16);
     if count == 0 {
-        return Ok(out);
+        return Ok(out.s);
     }
     // (name, type info, register set, index, count) in the table's order. Every name is
-    // written at least twice (Parameters and Registers), so names totalling past HEADER_BUDGET
-    // are refused here, before collecting them all: with no NUL in the table, each of 4096
-    // names could be the whole ~131 KB body (issue 2121: ~1.6 GB after from_utf8_lossy).
+    // written at least twice (Parameters and Registers), with a declaration and a register row
+    // of at least DECL_ROW_MIN output bytes more (a name's output bytes are its chars), so a
+    // table past HEADER_BUDGET is refused here,
+    // before collecting it all: with no NUL in the table, every name could be the whole
+    // ~131 KB body (issue 2121), and a count of 0xffffffff costs at most the budget's worth.
+    const DECL_ROW_MIN: usize = 32;
     let mut consts: Vec<(String, u32, u32, u32, u32)> = Vec::new();
-    let mut total = out.len();
+    let mut total = out.bytes;
     for i in 0..count {
         let ci = info.wrapping_add(i.wrapping_mul(20));
         let name = cstr_at(b, rd32(b, ci));
-        total = total.saturating_add(name.len());
+        total = total
+            .saturating_add(name.chars().count())
+            .saturating_add(DECL_ROW_MIN);
         if total > HEADER_BUDGET {
             return Err(header_too_big());
         }
@@ -590,14 +670,39 @@ fn ctab_header(b: &[u8]) -> Result<String, u32> {
         ));
     }
     let _ = writeln!(out, "//\n// Parameters:\n//");
+    let mut prev = None;
     for (name, ti, ..) in &consts {
+        separate(&mut out, &mut prev, is_struct(b, *ti, 0), 3);
         declare(&mut out, b, name, *ti, 3, 0).map_err(|()| header_too_big())?;
     }
     let _ = writeln!(out, "//\n//\n// Registers:\n//");
-    let width = consts.iter().map(|c| c.0.len()).max().unwrap_or(0).max(12);
-    // The registers table: a row of at least `width` + 16 bytes a constant.
-    let rows = consts.len().saturating_mul(width.saturating_add(16));
-    if out.len().saturating_add(rows) > HEADER_BUDGET {
+    // The Name column's width in chars, which are bytes (cstr_at): "{:<width$}" pads in the
+    // same unit (issue 2124).
+    let width = consts
+        .iter()
+        .map(|c| c.0.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(12);
+    // The registers table's exact output bytes, checked before any of it is written: the two
+    // heading lines ("//   " + width + " Reg   Size\n", width + 17 each), a row per constant
+    // ("//   " name " " reg " " count "\n": width + 17 while reg fits 5 and count 4, wider
+    // for c65535 or a count of 65535), and the "//\n\n" after.
+    let digits = |v: u32| {
+        usize::try_from(v.checked_ilog10().unwrap_or(0)).map_or(1, |d| d.saturating_add(1))
+    };
+    let row = |c: &(String, u32, u32, u32, u32)| {
+        width
+            .saturating_add(digits(c.3).saturating_add(1).max(5))
+            .saturating_add(digits(c.4).max(4))
+            .saturating_add(8)
+    };
+    let table = consts
+        .iter()
+        .fold(0usize, |sum, c| sum.saturating_add(row(c)))
+        .saturating_add(width.saturating_add(17).saturating_mul(2))
+        .saturating_add(4);
+    if out.bytes.saturating_add(table) > HEADER_BUDGET {
         return Err(header_too_big());
     }
     let _ = writeln!(out, "//   {:<width$} Reg   Size", "Name");
@@ -615,7 +720,7 @@ fn ctab_header(b: &[u8]) -> Result<String, u32> {
         let _ = writeln!(out, "//   {name:<width$} {reg:<5} {n:>4}");
     }
     let _ = writeln!(out, "//\n");
-    Ok(out)
+    Ok(out.s)
 }
 
 // ---- the text ----
@@ -790,9 +895,22 @@ fn instruction(
             format!("defb {dst}, {b}")
         }
         OP_BREAKP => {
-            // Microsoft writes the predicate's component as a bare "." ("break p0.").
-            let t = o.next();
-            format!("break {}.", o.reg(t))
+            // d3dx9_34 decodes breakp's predicate operand as a destination (issue 2130): the
+            // shift (bits 24-27, where a source token has its modifier: "!" is 13, "_d8"), then
+            // the result modifiers (bits 20-23) on "break", and the write mask (bits 16-19, a
+            // swizzle's low half: x as "p0.", w as "p0"). Probed under all 16 modifiers and
+            // swizzles xxxx, xzww, zzzz, wwww.
+            // Bit 13 (relative addressing) wasn't probed: dst() would read an address token
+            // past this one-operand instruction.
+            if ops.first().is_some_and(|t| t & 0x2000 != 0) {
+                faked!(
+                    "d3dx9",
+                    "D3DXDisassembleShader: a breakp operand with relative addressing (unprobed) refused (E_NOTIMPL)"
+                );
+                return Err(E_NOTIMPL);
+            }
+            let (dst, dt) = o.dst();
+            format!("break{}{} {dst}", shift(dt), result_mods(dt))
         }
         _ => {
             let mut opname = name.to_string();
@@ -873,7 +991,7 @@ pub fn D3DXDisassembleShader(
         Ok(text) => text,
         Err(hr) => return hr,
     };
-    let mut bytes = text.into_bytes();
+    let mut bytes = latin1_bytes(&text);
     bytes.push(0);
     match new_buffer(ctx, &bytes) {
         Ok(buf) => {
