@@ -152,7 +152,15 @@ pub fn RegisterWaitForSingleObjectEx(
         }
         _ => hObject,
     };
-    register_wait(ctx, hObject, Callback, Context_, dwMilliseconds, dwFlags)
+    register_wait(
+        ctx,
+        hObject,
+        Callback,
+        Context_,
+        dwMilliseconds,
+        dwFlags,
+        None,
+    )
 }
 
 /// RegisterWaitForSingleObject: RegisterWaitForSingleObjectEx's wait, its handle stored at
@@ -160,7 +168,9 @@ pub fn RegisterWaitForSingleObjectEx(
 /// handle as it is: the STD_*_HANDLE values aren't the standard handles here. (Missing, console.c
 /// testWaitForConsoleInput failed it and then waited forever for the callback.)
 // Wine: dlls/kernel32/sync.c RegisterWaitForSingleObject (RtlRegisterWait directly, with no
-// normalize_std_handle)
+// normalize_std_handle; ntdll/threadpool.c RtlRegisterWait 3441-3445 stores *out while it holds
+// waitqueue.cs, so no callback runs before the handle is there: here it's stored before the wait
+// thread starts)
 #[win32_derive::dllexport]
 pub fn RegisterWaitForSingleObject(
     ctx: &mut Context,
@@ -171,15 +181,22 @@ pub fn RegisterWaitForSingleObject(
     dwMilliseconds: u32,
     dwFlags: u32,
 ) -> bool {
-    let wait = register_wait(ctx, hObject, Callback, Context_, dwMilliseconds, dwFlags);
-    if wait.is_null() {
-        return false;
-    }
-    ctx.memory.write::<u32>(phNewWaitObject.addr, wait.to_raw());
-    true
+    let out = Some(phNewWaitObject.addr);
+    !register_wait(
+        ctx,
+        hObject,
+        Callback,
+        Context_,
+        dwMilliseconds,
+        dwFlags,
+        out,
+    )
+    .is_null()
 }
 
-/// The wait both RegisterWaitForSingleObject functions start (hObject already resolved).
+/// The wait both RegisterWaitForSingleObject functions start (hObject already resolved); with
+/// `out`, its handle is stored there before the wait thread starts (an unwritable `out` is
+/// ERROR_NOACCESS, with no wait).
 fn register_wait(
     ctx: &mut Context,
     hObject: HANDLE,
@@ -187,6 +204,7 @@ fn register_wait(
     Context_: u32,
     dwMilliseconds: u32,
     dwFlags: u32,
+    out: Option<u32>,
 ) -> HANDLE {
     if dwFlags & !WT_EXECUTEONLYONCE != 0 {
         crate::faked::faked!(
@@ -209,6 +227,14 @@ fn register_wait(
     };
     let cancel = super::CreateEventW(ctx, Ptr::new(0), true, false, Ptr::new(0));
     if cancel.is_null() {
+        return HANDLE::null();
+    }
+    if let Some(out) = out
+        && !crate::guest::write_bytes(&mut ctx.memory, out, &cancel.to_raw().to_le_bytes())
+    {
+        crate::guest::bad_pointer("RegisterWaitForSingleObject", out);
+        super::event::close(cancel);
+        set_last_error(998); // ERROR_NOACCESS
         return HANDLE::null();
     }
     let wait = Arc::new(Wait {

@@ -16,7 +16,7 @@
 //!   standard input its input;
 //! - a process starts without a console, as a GUI program does under Wine; a console program's
 //!   inherited console isn't modelled (it gets ERROR_INVALID_HANDLE from these calls until it
-//!   calls AllocConsole), reported once.
+//!   calls AllocConsole), reported once (CreateConsoleScreenBuffer's own line for it).
 
 use runtime::Context;
 
@@ -989,15 +989,21 @@ pub fn WriteConsoleOutputAttribute(
 }
 
 const CONSOLE_TEXTMODE_BUFFER: u32 = 1;
+/// The attributes of a new screen buffer's cells: white on black (Wine: conhost.c
+/// empty_char_info).
+const EMPTY_CELL_ATTR: u16 = 0x0007;
 
 // provenance: wine-informed dlls/kernelbase/console.c CreateConsoleScreenBuffer; programs/conhost/conhost.c create_screen_buffer
-/// CreateConsoleScreenBuffer: a new text-mode screen buffer of the console's size, blank, with
-/// the first buffer's attributes and window size; flags other than CONSOLE_TEXTMODE_BUFFER, or
-/// data, are ERROR_INVALID_PARAMETER; without a console ERROR_INVALID_HANDLE. The handle closes
-/// with CloseHandle.
+/// CreateConsoleScreenBuffer: a new text-mode screen buffer of the console's size, every cell a
+/// space with attributes 0x0007, its current attributes and window size the first buffer's, its
+/// cursor 25 high and visible; flags other than CONSOLE_TEXTMODE_BUFFER, or data, are
+/// ERROR_INVALID_PARAMETER; without a console ERROR_INVALID_HANDLE (faked!: a console program's
+/// inherited console isn't modelled). The handle closes with CloseHandle.
 // Wine: dlls/kernelbase/console.c CreateConsoleScreenBuffer (NtCreateFile of
-// \Device\ConDrv\ScreenBuffer); conhost.c create_screen_buffer (the active buffer's size,
-// attributes, window and font)
+// \Device\ConDrv\ScreenBuffer; server/console.c console_device_lookup_name 1407-1412: no
+// console is STATUS_INVALID_HANDLE); conhost.c create_screen_buffer (cursor_size 25 and visible,
+// 90-91; the active buffer's attr and window, 96-101; every cell empty_char_info {' ', 0x0007},
+// 32 and 146-148)
 #[win32_derive::dllexport]
 pub fn CreateConsoleScreenBuffer(
     _ctx: &mut Context,
@@ -1014,13 +1020,16 @@ pub fn CreateConsoleScreenBuffer(
     let guard = console();
     let Some(main) = guard.as_ref() else {
         drop(guard);
+        crate::faked::faked!(
+            "kernel32",
+            "CreateConsoleScreenBuffer before AllocConsole: ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
+        );
         super::set_last_error(ERROR_INVALID_HANDLE);
         return u32::MAX;
     };
-    let mut new = Console::new(main.attr, main.win);
     let [l, t, r, b] = main.win;
-    new.win = [0, 0, r.wrapping_sub(l), b.wrapping_sub(t)];
-    new.cursor_size = main.cursor_size;
+    let mut new = Console::new(main.attr, [0, 0, r.wrapping_sub(l), b.wrapping_sub(t)]);
+    new.attrs.fill(EMPTY_CELL_ATTR);
     drop(guard);
     let h = super::lock().objects.reserve().to_raw();
     buffers().push((h, new));

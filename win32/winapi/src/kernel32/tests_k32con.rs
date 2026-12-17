@@ -183,6 +183,83 @@ fn second_screen_buffer() {
     });
 }
 
+// provenance: clean (expected values: Wine 12.0-rc1 server/console.c
+// console_device_lookup_name 1407-1412: opening \\Device\\ConDrv\\ScreenBuffer with no console is
+// STATUS_INVALID_HANDLE, ERROR_INVALID_HANDLE through kernelbase/console.c
+// CreateConsoleScreenBuffer's set_ntstatus; the inherited console that isn't modelled is faked!)
+#[test]
+fn screen_buffer_without_console() {
+    in_own_process(
+        concat!(module_path!(), "::screen_buffer_without_console"),
+        || {
+            let mut ctx = context();
+            init_state(0, 0..0);
+            assert_eq!(
+                CreateConsoleScreenBuffer(&mut ctx, 0xc000_0000, 0, 0, 1, 0),
+                u32::MAX
+            );
+            assert_eq!(GetLastError(&mut ctx), 6);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|s| s.2.contains("CreateConsoleScreenBuffer") && s.3 == 1),
+                "{:?}",
+                crate::faked::snapshot()
+            );
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12.0-rc1 programs/conhost/conhost.c
+// create_screen_buffer: every cell is empty_char_info, ' ' with attributes 0x0007 (32, 146-148);
+// the buffer's current attributes are the active buffer's (101))
+#[test]
+fn new_screen_buffer_is_blank() {
+    in_own_process(
+        concat!(module_path!(), "::new_screen_buffer_is_blank"),
+        || {
+            let mut ctx = context();
+            init_state(0, 0..0);
+            assert!(AllocConsole(&mut ctx));
+            let (_, out) = handles();
+            assert!(SetConsoleTextAttribute(
+                &mut ctx,
+                out,
+                u32::from(TEST_ATTRIB)
+            ));
+            let h = CreateConsoleScreenBuffer(&mut ctx, 0xc000_0000, 0, 0, 1, 0);
+            assert_ne!(h, u32::MAX);
+            assert!(GetConsoleScreenBufferInfo(&mut ctx, h, OUT));
+            assert_eq!(ctx.memory.read::<u16>(OUT + 8), TEST_ATTRIB);
+            let (w, hgt) = (ctx.memory.read::<i16>(OUT), ctx.memory.read::<i16>(OUT + 2));
+            assert_eq!(cell(&mut ctx, h, 0, 0), (b' ', 0x0007));
+            assert_eq!(cell(&mut ctx, h, w - 1, hgt - 1), (b' ', 0x0007));
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12.0-rc1 programs/conhost/conhost.c
+// create_screen_buffer: the new buffer's cursor is 25 high and visible (90-91), not the active
+// buffer's)
+#[test]
+fn new_screen_buffer_cursor() {
+    in_own_process(
+        concat!(module_path!(), "::new_screen_buffer_cursor"),
+        || {
+            let mut ctx = context();
+            init_state(0, 0..0);
+            assert!(AllocConsole(&mut ctx));
+            let (_, out) = handles();
+            ctx.memory.write::<[u32; 2]>(OUT + 0x100, [100, 0]);
+            assert!(SetConsoleCursorInfo(&mut ctx, out, OUT + 0x100));
+            let h = CreateConsoleScreenBuffer(&mut ctx, 0xc000_0000, 0, 0, 1, 0);
+            assert_ne!(h, u32::MAX);
+            assert!(GetConsoleCursorInfo(&mut ctx, h, OUT));
+            assert_eq!(ctx.memory.read::<[u32; 2]>(OUT), [25, 1]);
+        },
+    );
+}
+
 // provenance: clean (expected values: Wine 12 dlls/kernel32/tests/console.c
 // testWaitForConsoleInput 1165-1215: WriteConsoleInputW is TRUE and signals the input handle;
 // after FlushConsoleInputBuffer a wait on it times out; kernelbase/console.c console_ioctl:
@@ -226,11 +303,17 @@ fn console_input_is_waitable() {
 /// testWaitForConsoleInput's signaled_function (SetEvent of its context; the TimerOrWaitFired
 /// it got is kept).
 static CONSOLE_WAIT_FIRED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// What each signaled_function call found at RegisterWaitForSingleObject's phNewWaitObject.
+static CONSOLE_WAIT_SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 fn install_signaled_function() {
     crate::test_util::ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, _addr, a| {
             CONSOLE_WAIT_FIRED.lock().unwrap().push(a[1]);
+            CONSOLE_WAIT_SEEN
+                .lock()
+                .unwrap()
+                .push(ctx.memory.read::<u32>(OUT + 0x100));
             SetEvent(ctx, crate::HANDLE::from_raw(a[0]));
         }))
     });
@@ -287,6 +370,8 @@ fn register_wait_on_console_input() {
             assert!(WriteConsoleInputW(&mut ctx, input, BUF, 1, OUT));
             assert_eq!(WaitForSingleObject(&mut ctx, complete, 5000), 0);
             assert_eq!(*CONSOLE_WAIT_FIRED.lock().unwrap(), [0]);
+            // RtlRegisterWait stores *out before any callback can run (threadpool.c 3441-3445).
+            assert_eq!(*CONSOLE_WAIT_SEEN.lock().unwrap(), [w]);
             assert!(UnregisterWait(&mut ctx, w) || GetLastError(&mut ctx) == 997);
             // Timeout case.
             assert!(FlushConsoleInputBuffer(&mut ctx, input));
