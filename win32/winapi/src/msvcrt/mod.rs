@@ -28,6 +28,8 @@ mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
 mod cxx;
+mod difftime;
+pub use difftime::*;
 mod cxx_eh;
 #[cfg(test)]
 mod cxx_eh_tests;
