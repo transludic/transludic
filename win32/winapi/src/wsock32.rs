@@ -1,13 +1,22 @@
 //! Winsock 1.1 (wsock32.dll). Wine's wsock32 forwards nearly everything to ws2_32, and so does
-//! this one: without a network (the default) each call is ws2_32's, where WSAStartup is refused
-//! and later calls meet Winsock as it is before WSAStartup (ws2_32.rs).
+//! this one before WSAStartup: each call is ws2_32's, as Winsock is before startup (ws2_32.rs).
 //!
-//! `THESEUS_NET=null`: a network nobody else is on, for a game server that has to listen (UT's
-//! `ucc server`, the headless benchmark). WSAStartup succeeds (as Wine's: WSAVERNOTSUPPORTED for
-//! major 0, WSAEFAULT for a NULL or unwritable WSADATA), sockets are created, bound and
-//! configured, sends go nowhere, and receives find nothing (WSAEWOULDBLOCK, select: none
-//! ready). The host is "localhost" at 127.0.0.1. Nothing touches the host's network. This mode
-//! does less than Wine (no traffic at all) and is registered as faked when it starts.
+//! The network is a null network: a network nobody else is on. WSAStartup succeeds (as Wine's:
+//! WSAVERNOTSUPPORTED for major 0, WSAEFAULT for a NULL or unwritable WSADATA), sockets are
+//! created, bound and configured, sends go nowhere, and receives find nothing (WSAEWOULDBLOCK,
+//! select: none ready). The host is "localhost" at 127.0.0.1. Nothing touches the host's network.
+//! It does less than Wine (no traffic at all) and is registered as faked when it starts.
+//! `THESEUS_NET` picks how it starts:
+//! - unset (the default, issue 2116: Crysis's CryNetwork exits when WSAStartup is refused, and an
+//!   offline game must start without a hidden variable): the null network runs from a successful
+//!   WSAStartup to the WSACleanup that matches the last one (Wine's num_startup count). Outside
+//!   that, calls answer as before startup.
+//! - `null`: the null network always, with no startup count (UT's `ucc server`, the headless
+//!   benchmark).
+//! - `off`: no network: WSAStartup is ws2_32's refusal (WSASYSNOTREADY, as Windows without TCP/IP).
+//!
+//! ws2_32's own WSAStartup still refuses (Hitman: Blood Money's and Halo's imports; issue 2127), but
+//! its calls on sockets answer on the null network while it runs.
 //!
 //! The functions are imported by ordinal (wsock32's export ordinals), so each is exported under
 //! both names.
@@ -21,11 +30,44 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const WSAEWOULDBLOCK: u32 = 10035;
 
-/// THESEUS_NET=null (see above).
-static NULL: LazyLock<bool> =
-    LazyLock::new(|| host::env_var("THESEUS_NET").as_deref() == Some("null"));
-fn null() -> bool {
-    *NULL
+/// The network THESEUS_NET picks (see above).
+#[derive(Clone, Copy, PartialEq)]
+enum Net {
+    /// Unset: the null network between WSAStartup and the last WSACleanup.
+    Counted,
+    /// `null`: the null network always.
+    Null,
+    /// `off`: WSAStartup refused.
+    Off,
+}
+
+static NET: LazyLock<Net> = LazyLock::new(|| match host::env_var("THESEUS_NET").as_deref() {
+    Some("null") => Net::Null,
+    Some("off") => Net::Off,
+    _ => Net::Counted,
+});
+
+/// Successful WSAStartups not yet matched by a WSACleanup (Net::Counted; Wine's num_startup).
+static STARTUPS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the null network is running: calls on sockets answer on it (here and in ws2_32).
+pub(crate) fn null() -> bool {
+    match *NET {
+        Net::Null => true,
+        Net::Counted => STARTUPS.load(Ordering::Relaxed) > 0,
+        Net::Off => false,
+    }
+}
+
+/// WSACleanup on the counted null network: one startup fewer; false when none is left to end
+/// (the caller then answers as before startup).
+// provenance: wine-informed dlls/ws2_32/socket.c WSACleanup
+// Wine: dlls/ws2_32/socket.c WSACleanup (num_startup)
+pub(crate) fn end_startup() -> bool {
+    *NET == Net::Counted
+        && STARTUPS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
 }
 
 /// The null network: the next socket handle, the last bound port (network order).
@@ -106,18 +148,21 @@ const SOCKET_ERROR: i32 = -1;
 
 #[win32_derive::dllexport]
 pub fn WSAStartup(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> u32 {
-    if null() {
-        crate::faked::faked!(
-            "wsock32",
-            "THESEUS_NET=null: sockets that send nowhere and receive nothing"
-        );
-        let ret = null_startup(ctx, wVersionRequested, lpWSAData);
-        log::info!(
-            "wsock32: WSAStartup({wVersionRequested:#x}) = {ret}: null network (THESEUS_NET=null)"
-        );
-        return ret;
+    let net = *NET;
+    if net == Net::Off {
+        return ws2_32::WSAStartup(ctx, wVersionRequested, lpWSAData) as u32;
     }
-    ws2_32::WSAStartup(ctx, wVersionRequested, lpWSAData) as u32
+    crate::faked::faked!(
+        "wsock32",
+        "WSAStartup: a null network, sockets that send nowhere and receive nothing (Wine reaches the host's network)"
+    );
+    let ret = null_startup(ctx, wVersionRequested, lpWSAData);
+    if ret == 0 && net == Net::Counted {
+        // A count past u32::MAX startups stays at the maximum.
+        let _ = STARTUPS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+    }
+    log::info!("wsock32: WSAStartup({wVersionRequested:#x}) = {ret}: null network");
+    ret
 }
 
 #[win32_derive::dllexport]
@@ -129,9 +174,10 @@ pub fn ordinal115(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> 
 // Wine: dlls/wsock32/wsock32.spec WSACleanup (forwarded to ws2_32.WSACleanup; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn WSACleanup(ctx: &mut Context) -> i32 {
-    if null() {
+    if *NET == Net::Null {
         return ok("WSACleanup");
     }
+    // The startup count is ended in ws2_32's WSACleanup (either DLL's ends either's startup).
     ws2_32::WSACleanup(ctx)
 }
 
@@ -769,3 +815,6 @@ mod tests;
 
 #[cfg(test)]
 mod tests_startup;
+
+#[cfg(test)]
+mod tests_default_net;

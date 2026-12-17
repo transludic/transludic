@@ -1,6 +1,8 @@
-//! ws2_32.dll (Winsock 2): no network. WSAStartup is refused (there are no sockets in the
-//! browser), so everything after it meets Winsock as Wine leaves it when WSAStartup never
-//! succeeded: no socket can be created (WSANOTINITIALISED), every socket a program passes is
+//! ws2_32.dll (Winsock 2). Its own WSAStartup is refused (issue 2127: Hitman: Blood Money's online
+//! code relies on it). wsock32's WSAStartup starts a null network (wsock32.rs; issue 2116), and
+//! while it runs the calls Crysis's CryNetwork makes here on its sockets (WSAIoctl, WSASend,
+//! WSARecv, WSASendTo, WSARecvFrom) answer on it. Otherwise everything meets Winsock as Wine leaves
+//! it when WSAStartup never succeeded: no socket can be created (WSANOTINITIALISED), every socket a program passes is
 //! not one (WSAENOTSOCK), name lookups aren't started (WSANOTINITIALISED). Each of those results
 //! was recorded under Wine 12 by deusex-web tools/wineprobe/ws2_32_nostartup.c (its .wine.txt);
 //! the edge tests below check them. Address and byte-order helpers need no network and work.
@@ -36,8 +38,8 @@ fn not_a_socket() -> i32 {
     fail_with(WSAENOTSOCK)
 }
 
-/// WSAStartup: WSASYSNOTREADY ("the network subsystem is unavailable"), always: there are no
-/// sockets in the browser. Wine fills the WSADATA and succeeds for any version with a nonzero
+/// WSAStartup: WSASYSNOTREADY ("the network subsystem is unavailable"), always (issue 2127; wsock32's
+/// starts the null network). Wine fills the WSADATA and succeeds for any version with a nonzero
 /// major (WSAVERNOTSUPPORTED for major 0, WSAEFAULT for a NULL WSADATA); here every call is
 /// refused, registered as faked.
 // provenance: wine-informed dlls/ws2_32/socket.c WSAStartup
@@ -51,11 +53,15 @@ pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) ->
     WSASYSNOTREADY
 }
 
-/// WSACleanup with no successful WSAStartup: SOCKET_ERROR, WSANOTINITIALISED.
+/// WSACleanup: ends one of wsock32's null-network startups (0); with none left, SOCKET_ERROR,
+/// WSANOTINITIALISED.
 // provenance: wine-informed dlls/ws2_32/socket.c WSACleanup
-// Wine: dlls/ws2_32/socket.c WSACleanup (num_startup 0)
+// Wine: dlls/ws2_32/socket.c WSACleanup (num_startup: decremented, or 0: WSANOTINITIALISED)
 #[win32_derive::dllexport]
 pub fn WSACleanup(_ctx: &mut Context) -> i32 {
+    if crate::wsock32::end_startup() {
+        return 0;
+    }
     fail_with(WSANOTINITIALISED)
 }
 
@@ -91,6 +97,9 @@ pub fn WSAIoctl(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    if crate::wsock32::null() {
+        return null_net::ioctl(_ctx, dwIoControlCode, lpcbBytesReturned);
+    }
     not_a_socket()
 }
 /// socket: INVALID_SOCKET, WSANOTINITIALISED, whatever the family, type and protocol.
@@ -551,6 +560,9 @@ pub fn WSASend(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    if crate::wsock32::null() {
+        return null_net::send(_ctx, lpBuffers, dwBufferCount, lpNumberOfBytesSent);
+    }
     not_a_socket()
 }
 
@@ -572,6 +584,9 @@ pub fn WSARecv(
 ) -> i32 {
     if dwBufferCount == 0 {
         return fail_with(WSAEINVAL);
+    }
+    if crate::wsock32::null() {
+        return null_net::recv(lpOverlapped);
     }
     not_a_socket()
 }
@@ -667,6 +682,12 @@ pub fn WSARecvFrom(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    if crate::wsock32::null() {
+        if dwBufferCount == 0 {
+            return fail_with(WSAEINVAL);
+        }
+        return null_net::recv(lpOverlapped);
+    }
     not_a_socket()
 }
 /// WSASendTo: no socket exists here, so `s` isn't one: SOCKET_ERROR, WSAENOTSOCK (Wine's answer for
@@ -686,6 +707,9 @@ pub fn WSASendTo(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    if crate::wsock32::null() {
+        return null_net::send(_ctx, lpBuffers, dwBufferCount, lpNumberOfBytesSent);
+    }
     not_a_socket()
 }
 
@@ -848,6 +872,9 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
 
 // gethostbyaddr, getservbyname, getservbyport: ws2_32/resolve.rs.
 mod resolve;
+
+// WSAIoctl, WSASend, WSARecv, WSASendTo and WSARecvFrom on the null network.
+mod null_net;
 pub use resolve::*;
 
 #[cfg(test)]
