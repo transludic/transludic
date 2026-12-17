@@ -213,6 +213,13 @@ pub struct Object {
     pub sampler_dcls: (u16, u16),
     /// Owned by the device (see `addref`).
     pub implicit: bool,
+    /// Wine's parent_device: the d3d9 device this object holds a reference on while the program
+    /// holds it (`refs` above 0: taken at creation or when `refs` goes from 0 to 1, given back
+    /// when it reaches 0; Wine: d3d9/surface.c, swapchain.c, texture.c, buffer.c, shader.c,
+    /// vertexdeclaration.c, query.c AddRef/Release). For a device, its IDirect3D9, held for the
+    /// device's life (Wine: d3d9/device.c device_init, d3d9_device_Release). 0: none (a d3d8
+    /// device's objects, which d3d8/mod.rs counts its own way; d3d6's; the IDirect3D9).
+    pub owner: u32,
     /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
     pub dirty: bool,
     /// With `dirty`: only these rows (first, last) were written (d3d6's Unlock compares a render
@@ -859,11 +866,10 @@ fn fvf_declaration(ctx: &mut Context, fvf: u32) -> u32 {
         },
     );
     let mut st = lock();
-    if let Some(o) = st.objects.get_mut(&d) {
-        // Wine's d3d9 object drops to no references once wined3d holds its declaration.
-        o.refs = 0;
-        o.implicit = true;
-    }
+    // Wine's d3d9 object drops to no references once wined3d holds its declaration, and with
+    // them its device reference (Wine: d3d9/device.c d3d9_device_get_fvf_declaration releases
+    // the d3d9 declaration it made).
+    disown(&mut st, d);
     st.fvf_decls.insert(fvf, d);
     d
 }
@@ -1081,8 +1087,17 @@ fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32) -> u32 {
             ..Default::default()
         },
     );
-    lock().stateblocks.insert(sb, b);
-    if device != 0 {
+    // A d3d9 device's block holds its device through `owner` (create), given back on its last
+    // Release; d3d8's keeps it in `device` (d3d8/mod.rs takes it: d3d8's state blocks are
+    // handles that hold none).
+    let mut st = lock();
+    let owned = st.objects.get(&sb).is_some_and(|o| o.owner != 0);
+    if owned {
+        b.device = 0;
+    }
+    st.stateblocks.insert(sb, b);
+    drop(st);
+    if device != 0 && !owned {
         addref(device);
     }
     sb
@@ -1111,8 +1126,41 @@ pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
     };
     obj.refs = 1;
     obj.kind = Some(kind);
-    lock().objects.insert(this, obj);
+    let mut st = lock();
+    // A d3d9 device's objects hold a reference on it (Wine: d3d9/texture.c d3d9_texture_init,
+    // buffer.c vertexbuffer_init, surface.c, shader.c, vertexdeclaration.c, query.c,
+    // stateblock.c stateblock_init, swapchain.c swapchain_init: IDirect3DDevice9Ex_AddRef).
+    // d3d8's objects don't here: d3d8/mod.rs keeps its device's count (release_device).
+    let device = st.device;
+    if !matches!(kind, Kind::D3D | Kind::Device)
+        && !st.d3d8
+        && st
+            .objects
+            .get(&device)
+            .is_some_and(|d| d.kind == Some(Kind::Device))
+    {
+        obj.owner = device;
+        if let Some(d) = st.objects.get_mut(&device) {
+            d.refs = d.refs.saturating_add(1);
+        }
+    }
+    st.objects.insert(this, obj);
     this
+}
+
+/// `this` becomes device-owned with no program references (create_implicit, SetFVF's
+/// declarations): the device reference `create` took for it is given back. Call with the state
+/// locked; nothing is freed.
+fn disown(st: &mut State, this: u32) {
+    let Some(o) = st.objects.get_mut(&this) else {
+        return;
+    };
+    o.refs = 0;
+    o.implicit = true;
+    let owner = o.owner;
+    if let Some(d) = st.objects.get_mut(&owner) {
+        d.refs = d.refs.saturating_sub(1);
+    }
 }
 
 fn create_d3d9(ctx: &mut Context, kind: Kind) -> u32 {
@@ -1150,8 +1198,22 @@ pub fn addref(this: u32) -> u32 {
         drop(state);
         return addref(parent);
     }
-    o.refs += 1;
-    o.refs
+    o.refs = o.refs.saturating_add(1);
+    let refs = o.refs;
+    // The first reference takes one on the device (Wine: d3d9/surface.c d3d9_surface_AddRef,
+    // swapchain.c d3d9_swapchain_AddRef, texture.c d3d9_texture_2d_AddRef: `if (refcount == 1)
+    // IDirect3DDevice9Ex_AddRef(parent_device)`): a device's own back buffer, depth stencil and
+    // swap chain start with none, so GetBackBuffer counts on the device.
+    let owner = if refs == 1 && o.kind != Some(Kind::Device) {
+        o.owner
+    } else {
+        0
+    };
+    drop(state);
+    if owner != 0 {
+        addref(owner);
+    }
+    refs
 }
 
 /// A binding changed from `old` to `new`: the device holds a reference to what's bound, as
@@ -1214,13 +1276,29 @@ pub fn release(ctx: &mut Context, this: u32) -> u32 {
         drop(state);
         return release(ctx, parent);
     }
-    o.refs = o.refs.saturating_sub(1);
-    if o.refs > 0 || o.binds > 0 || o.implicit {
-        return o.refs;
+    // Wine: d3d9/surface.c d3d9_surface_Release, swapchain.c d3d9_swapchain_Release: an object
+    // with no references stays at 0 (a device's own surfaces and swap chain).
+    if o.refs == 0 {
+        return 0;
     }
+    o.refs -= 1;
+    let refs = o.refs;
+    // The last reference gives back the device's (taken in `create` or `addref`), after the
+    // object goes, "as it may cause the device to be destroyed" (Wine: d3d9_surface_Release).
+    let owner = if refs == 0 && o.kind != Some(Kind::Device) {
+        o.owner
+    } else {
+        0
+    };
+    let keep = refs > 0 || o.binds > 0 || o.implicit;
     drop(state);
-    free(ctx, this);
-    0
+    if !keep {
+        free(ctx, this);
+    }
+    if owner != 0 {
+        release(ctx, owner);
+    }
+    refs
 }
 
 /// Free an object, its memory and its children (a texture's levels).
@@ -1267,13 +1345,19 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     // The device gone, its window's GDI pixels show again (a program back to GDI after its
     // device) unless another live device presents there.
     if o.kind == Some(Kind::Device) {
+        // The device lets go of its IDirect3D9 (Wine: d3d9/device.c d3d9_device_Release:
+        // IDirect3D9Ex_Release(&device->d3d_parent->IDirect3D9Ex_iface)); d3d8's does in
+        // d3d8/mod.rs release_device.
+        if o.owner != 0 {
+            release(ctx, o.owner);
+        }
         crate::user32::set_device_window(this, None);
         let mut st = lock();
         if st.device == this {
             if holds_resources(&st) {
                 crate::faked::faked!(
                     "d3d9",
-                    "IDirect3DDevice9::Release: resources bound to a released device stay alive (no device reference held by resources; issue 1968)"
+                    "IDirect3DDevice9::Release: what the program released while bound outlives the device (its bindings aren't let go of; issue 1968)"
                 );
             }
             st.device = 0;
@@ -1349,10 +1433,7 @@ fn buffer_args_valid(usage: u32, pool: u32) -> bool {
 /// A device-owned object: no references until the game takes one.
 fn create_implicit(ctx: &mut Context, kind: Kind, obj: Object) -> u32 {
     let this = create(ctx, kind, obj);
-    let mut state = lock();
-    let o = state.objects.get_mut(&this).unwrap();
-    o.refs = 0;
-    o.implicit = true;
+    disown(&mut lock(), this);
     this
 }
 
@@ -3644,7 +3725,7 @@ pub mod IDirect3D9 {
         note("IDirect3D9::CreateDevice");
         // A d3d9 device: its objects get d3d9's interfaces (a d3d8 device made before is gone).
         lock().d3d8 = false;
-        create_device(
+        let hr = create_device(
             ctx,
             Adapter,
             DeviceType,
@@ -3652,7 +3733,17 @@ pub mod IDirect3D9 {
             BehaviorFlags,
             pPresentationParameters,
             ppReturnedDeviceInterface,
-        )
+        );
+        if hr == S_OK {
+            // The device holds its IDirect3D9 until it goes (Wine: d3d9/device.c device_init
+            // IDirect3D9Ex_AddRef(&parent->IDirect3D9Ex_iface); tests/device.c test_refcount).
+            let device = ctx.memory.read::<u32>(ppReturnedDeviceInterface);
+            if let Some(o) = lock().objects.get_mut(&device) {
+                o.owner = _this;
+            }
+            addref(_this);
+        }
+        hr
     }
 
     /// CreateDevice's work, shared with d3d8's (d3d8::create_device), which sets `State::d3d8`
@@ -3756,6 +3847,17 @@ pub mod IDirect3D9 {
         state.auto_depth = depth;
         state.render_targets = [backbuffer, 0, 0, 0];
         state.swapchain = swapchain;
+        // Its own back buffer, depth stencil and swap chain count on it once the program holds
+        // them (`addref`; Wine: d3d9/device.c d3d9_device_create_surface's parent_device,
+        // swapchain.c d3d9_swapchain_create). Made before `device` was set, `create` gave them
+        // the previous device, whose reference `create_implicit` gave back.
+        if !state.d3d8 {
+            for o in [backbuffer, depth, swapchain] {
+                if let Some(o) = state.objects.get_mut(&o) {
+                    o.owner = device;
+                }
+            }
+        }
         state.cursor_visible = false;
         state.cursor_set = false;
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
@@ -7546,10 +7648,15 @@ pub mod IDirect3DSurface9 {
         let container = {
             let st = lock();
             let parent = st.objects.get(&this).map_or(0, |o| o.parent);
+            // An additional swap chain's back buffer is that chain's (tests/device.c
+            // test_refcount: CHECK_SURFACE_CONTAINER of IDirect3DSwapChain9_GetBackBuffer).
             let chain = if st.backbuffer == this {
                 st.swapchain
             } else {
-                0
+                st.objects
+                    .iter()
+                    .find(|(_, o)| o.kind == Some(Kind::SwapChain) && o.children.contains(&this))
+                    .map_or(0, |(&sc, _)| sc)
             };
             [parent, chain, st.device]
                 .into_iter()
@@ -9400,6 +9507,8 @@ mod edge_tests_autogen;
 mod edge_tests_bind_refs;
 #[cfg(test)]
 mod edge_tests_com;
+#[cfg(test)]
+mod edge_tests_device_refs;
 #[cfg(test)]
 mod edge_tests_device_teardown;
 #[cfg(test)]
