@@ -25,10 +25,14 @@ const WM_TIMER: u32 = 0x0113;
 const WM_USER: u32 = 0x0400;
 const IDCANCEL: u32 = 2;
 
+/// THESEUS_DIALOG=real draws the dialog in the canvas: with no program window, on a blank
+/// 640x480 host canvas whose pixels (0x12c000 bytes) come from the process heap when the
+/// dialog's WM_PAINT reaches BeginPaint. The process heap is sized as tests_dialog_canvas's to
+/// hold them (a program's process heap grows: kernel32 process.rs's 32 MB growable heap).
 fn context() -> Context {
-    let ctx = context_of(0x20_0000);
+    let ctx = context_of(0x40_0000);
     crate::kernel32::init_state(0, 0..0);
-    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x30_0000);
     ctx
 }
 
