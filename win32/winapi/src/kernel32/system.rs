@@ -46,7 +46,7 @@ pub fn VirtualQueryEx(
     if hProcess == super::CURRENT_PROCESS_HANDLE {
         return VirtualQuery(ctx, lpAddress, lpBuffer, dwLength);
     }
-    match super::suspended_child(hProcess, |image, _| image.query(lpAddress)) {
+    match super::child::suspended_query(hProcess, lpAddress) {
         Ok(Some(mbi)) => write_mbi(ctx, &mbi, lpBuffer, dwLength),
         Ok(None) => {
             crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -66,6 +66,61 @@ pub fn VirtualQueryEx(
             0
         }
     }
+}
+
+/// VirtualAllocEx: NtAllocateVirtualMemory in the process `hProcess` names (this one, or a
+/// child: a running one's request goes to it, a CREATE_SUSPENDED one's is made in the parent's
+/// model of it until it runs; xproc.rs, child_vm.rs). NULL with the status's error on failure.
+// Wine: dlls/kernelbase/memory.c VirtualAllocEx (NtAllocateVirtualMemory with zero_bits 0,
+// set_ntstatus); expected values kernel32 tests virtual.c 96-103, 287-322
+#[win32_derive::dllexport]
+pub fn VirtualAllocEx(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpAddress: u32,
+    dwSize: u32,
+    flAllocationType: u32,
+    flProtect: u32,
+) -> u32 {
+    let [status, base, _] = super::xproc::allocate(
+        ctx,
+        hProcess,
+        lpAddress,
+        dwSize,
+        0,
+        flAllocationType,
+        flProtect,
+    );
+    if status != super::xproc::STATUS_SUCCESS {
+        crate::kernel32::set_last_error(super::xproc::status_error(status));
+        return 0;
+    }
+    base
+}
+
+/// VirtualFreeEx: NtFreeVirtualMemory in the process `hProcess` names (see VirtualAllocEx).
+// Wine: dlls/kernelbase/memory.c VirtualFreeEx (MEM_RELEASE of a nonzero size:
+// ERROR_INVALID_PARAMETER first; then set_ntstatus); expected values kernel32 tests virtual.c
+// 98-104, 343-357
+#[win32_derive::dllexport]
+pub fn VirtualFreeEx(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpAddress: u32,
+    dwSize: u32,
+    dwFreeType: u32,
+) -> bool {
+    const MEM_RELEASE: u32 = 0x8000;
+    if dwFreeType == MEM_RELEASE && dwSize != 0 {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let [status, _, _] = super::xproc::free(ctx, hProcess, lpAddress, dwSize, dwFreeType);
+    if status != super::xproc::STATUS_SUCCESS {
+        crate::kernel32::set_last_error(super::xproc::status_error(status));
+        return false;
+    }
+    true
 }
 
 /// VirtualQuery's answer for `lpAddress` in this process.

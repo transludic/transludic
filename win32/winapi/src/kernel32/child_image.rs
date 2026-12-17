@@ -181,6 +181,11 @@ impl ChildImage {
         })
     }
 
+    /// The image's view [base, end), None once unmapped.
+    pub(crate) fn range(&self) -> Option<(u32, u32)> {
+        (!self.unmapped).then(|| (self.base, self.image_end()))
+    }
+
     /// NtUnmapViewOfSection took the image away.
     pub(crate) fn is_unmapped(&self) -> bool {
         self.unmapped

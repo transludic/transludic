@@ -2,6 +2,7 @@ mod apc;
 mod change;
 mod child;
 mod child_image;
+mod child_vm;
 mod comm;
 mod console;
 mod console_wine;
@@ -134,6 +135,8 @@ mod tests_builtin_unload;
 mod tests_child;
 #[cfg(test)]
 mod tests_child_image;
+#[cfg(test)]
+mod tests_child_vm;
 #[cfg(test)]
 mod tests_cmdline_peb;
 #[cfg(test)]

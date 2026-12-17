@@ -14,7 +14,7 @@ use crate::test_util::{context, in_own_process};
 use super::CHILD_PEB;
 use super::tests_load_file::{dll_image, set32};
 
-const IMAGE_BASE: u32 = 0x1000_0000;
+pub(super) const IMAGE_BASE: u32 = 0x1000_0000;
 const SECTION: u32 = 0x1000;
 const DATA: &[u8; 16] = b"0123456789abcdef";
 
@@ -55,7 +55,7 @@ const TD: [(u32, u32); 24] = {
 
 /// The exe test_section_access writes: headers, one page-sized section at 0x1000 with
 /// `flags`, its 16 bytes of data from the file's offset 0x1000; IMAGE_FILE_DLL cleared.
-fn exe_image(flags: u32) -> Vec<u8> {
+pub(super) fn exe_image(flags: u32) -> Vec<u8> {
     let mut f = dll_image();
     let (fh, oh) = (0x44, 0x58);
     let sh = oh + 0xe0;

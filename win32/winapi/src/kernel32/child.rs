@@ -43,6 +43,8 @@ pub struct ChildState {
     image: Option<super::child_image::ChildImage>,
     exe: Option<std::path::PathBuf>,
     image_built: bool,
+    /// Its private allocations until it starts (child_vm.rs): handed to it then.
+    vm: super::child_vm::Ledger,
     /// The id CreateProcess reported (dwProcessId).
     pub pid: u32,
     pub tid: u32,
@@ -89,6 +91,63 @@ impl ChildState {
         prev
     }
 
+    /// A suspended child's image, built from its exe at the first query, not at every
+    /// CreateProcess (the whole exe is read).
+    fn ensure_image(&mut self) {
+        if self.image_built {
+            return;
+        }
+        self.image_built = true;
+        self.image = self
+            .exe
+            .as_deref()
+            .and_then(|p| host::fs::read(p).ok())
+            .and_then(|d| super::child_image::ChildImage::new(&d));
+        if self.image.is_none() {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "A CREATE_SUSPENDED child of this program itself, or of a file that isn't a 32-bit PE image (or whose SizeOfImage passes the user address space): VirtualQueryEx/ReadProcessMemory see no image of it"
+            );
+        }
+    }
+
+    /// What a suspended child's address space holds besides its allocations: its image (unless
+    /// unmapped) and its PEB.
+    fn busy(&mut self) -> Vec<(u32, u32)> {
+        self.ensure_image();
+        let mut v = vec![(
+            super::child_image::PEB,
+            super::child_image::PEB.saturating_add(0x1000),
+        )];
+        v.extend(self.image.as_ref().and_then(|i| i.range()));
+        v
+    }
+
+    /// NtAllocateVirtualMemory in this child while it is suspended and not yet started (in
+    /// the parent's model of it, child_vm.rs); None once it has started.
+    pub(crate) fn suspended_alloc(
+        &mut self,
+        base: u32,
+        size: u32,
+        ty: u32,
+        prot: u32,
+        zero_bits: u32,
+    ) -> Option<[u32; 3]> {
+        self.pending.as_ref()?;
+        let busy = self.busy();
+        Some(self.vm.alloc(&busy, base, size, ty, prot, zero_bits))
+    }
+
+    /// NtFreeVirtualMemory in this child while it is suspended and not yet started; None once
+    /// it has started.
+    pub(crate) fn suspended_free(&mut self, addr: u32, size: u32, ty: u32) -> Option<[u32; 3]> {
+        self.pending.as_ref()?;
+        let at = addr & !0xfff;
+        let in_busy = self.busy().iter().any(|&(b, e)| at >= b && at < e);
+        Some(self.vm.free(in_busy, addr, size, ty))
+    }
+
     /// Start a CREATE_SUSPENDED child (its count reached 0). A host that can't start it ends it
     /// with exit code 1 (on Windows CreateProcess would have failed instead).
     fn start(&mut self) {
@@ -103,7 +162,8 @@ impl ChildState {
             );
         }
         self.image = None;
-        match spawn_linked(&mut cmd, self.pid) {
+        let handover = std::mem::take(&mut self.vm).handover();
+        match spawn_linked(&mut cmd, self.pid, handover) {
             Ok(child) => {
                 log::info!(
                     "ResumeThread: child process {:#x} started, host pid {}",
@@ -158,6 +218,7 @@ impl ChildState {
         // Never started (CREATE_SUSPENDED): it ends without running.
         self.pending = None;
         self.image = None;
+        self.vm = Default::default();
         if let Some(mut child) = self.child.take() {
             // Our own child, through its handle.
             if let Err(e) = child.kill() {
@@ -377,7 +438,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         log::info!("CreateProcess({command_line:?}): process id {pid:#x}, suspended");
         (None, Some(cmd))
     } else {
-        let child = spawn_linked(&mut cmd, pid).map_err(|e| {
+        let child = spawn_linked(&mut cmd, pid, None).map_err(|e| {
             log::warn!("CreateProcess({command_line:?}): {e}");
             ERROR_FILE_NOT_FOUND
         })?;
@@ -399,6 +460,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         image: None,
         exe,
         image_built: false,
+        vm: Default::default(),
         pid,
         tid: pid.wrapping_add(4),
         exit: None,
@@ -515,22 +577,7 @@ pub(crate) fn suspended_child<R>(
     if s.pending.is_none() {
         return Err(Target::Started);
     }
-    if !s.image_built {
-        // Built on the first query, not at every CreateProcess (the whole exe is read).
-        s.image_built = true;
-        s.image = s
-            .exe
-            .as_deref()
-            .and_then(|p| host::fs::read(p).ok())
-            .and_then(|d| super::child_image::ChildImage::new(&d));
-        if s.image.is_none() {
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "A CREATE_SUSPENDED child of this program itself, or of a file that isn't a 32-bit PE image (or whose SizeOfImage passes the user address space): VirtualQueryEx/ReadProcessMemory see no image of it"
-            );
-        }
-    }
+    s.ensure_image();
     match s.image.as_mut() {
         Some(image) => Ok(f(image, pid)),
         None => Err(Target::Started),
@@ -540,14 +587,74 @@ pub(crate) fn suspended_child<R>(
 /// Start `cmd` as child process `pid`, with the channel for requests into it (xproc.rs:
 /// NtAllocateVirtualMemory of its handle) made just before and served once it is spawned. A
 /// CREATE_SUSPENDED child gets it at its first ResumeThread (ChildState::start), so one that
-/// is ended without running never holds a socket pair.
-fn spawn_linked(cmd: &mut std::process::Command, pid: u32) -> std::io::Result<std::process::Child> {
+/// is ended without running never holds a socket pair. `handover`: the allocations made in it
+/// while it was suspended (child_vm.rs), made there before it runs.
+fn spawn_linked(
+    cmd: &mut std::process::Command,
+    pid: u32,
+    handover: Option<String>,
+) -> std::io::Result<std::process::Child> {
+    // (Never this process's own, from its parent.)
+    cmd.env_remove(super::child_vm::VAR);
+    if let Some(v) = handover {
+        cmd.env(super::child_vm::VAR, v);
+    }
     let channel = super::xproc::prepare(cmd);
     let child = cmd.spawn()?;
     if let Some(c) = channel {
         c.spawned(pid);
     }
     Ok(child)
+}
+
+/// VirtualQueryEx of the suspended child behind process handle `h` at `addr`: its allocations
+/// (child_vm.rs), else its image, PEB and free memory (child_image.rs), the free memory ending
+/// at the next allocation; Ok(None) past the user address space. Err as `suspended_child`.
+pub(crate) fn suspended_query(
+    h: u32,
+    addr: u32,
+) -> Result<Option<super::child_image::Mbi>, Target> {
+    const USER_END: u32 = 0x7fff_0000;
+    const MEM_FREE: u32 = 0x1_0000;
+    let Some(state) = child_of(h, false) else {
+        return Err(Target::Own);
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.pending.is_none() {
+        return Err(Target::Started);
+    }
+    s.ensure_image();
+    if addr >= USER_END {
+        return Ok(None);
+    }
+    if let Some(mbi) = s.vm.query(addr) {
+        return Ok(Some(mbi));
+    }
+    let page = addr & !0xfff;
+    let mbi = match s.image.as_ref() {
+        Some(image) => image.query(addr),
+        // No image (not a PE file, or this program itself: logged at ensure_image) and no
+        // allocations: answered as a running child's, as before. With allocations, only they
+        // are known and the rest reads as free.
+        None if s.vm.is_empty() => return Err(Target::Started),
+        None => Some(super::child_image::Mbi {
+            base: page,
+            alloc_base: 0,
+            alloc_prot: 0,
+            size: USER_END.saturating_sub(page),
+            state: MEM_FREE,
+            protect: 0x01, // PAGE_NOACCESS
+            kind: 0,
+        }),
+    };
+    Ok(mbi.map(|mut m| {
+        if m.state == MEM_FREE
+            && let Some(next) = s.vm.next_above(page)
+        {
+            m.size = m.size.min(next.saturating_sub(page));
+        }
+        m
+    }))
 }
 
 /// GetExitCodeProcess / GetExitCodeThread of a child's handle: its code, or STILL_ACTIVE.
