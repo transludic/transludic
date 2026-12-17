@@ -910,6 +910,24 @@ pub(super) fn access_grants(access: u32, write: bool) -> bool {
     access & (rights | GENERIC_ALL) != 0
 }
 
+/// With other threads to run, wait for the download an open of `path` would wait for (the web
+/// reads a small file whole when it's opened) with the turn handed over, as ReadFile does (issue
+/// 1880). Before CreateFile's share check, so the check and the open stay one step with the turn
+/// held: no other thread's open comes between them. The probe opens to read only (no create, no
+/// truncate) and keeps nothing. No lock is held here.
+fn prefetch_open(path: &std::path::Path) {
+    if !crate::gil::threaded() {
+        return;
+    }
+    let probe = host::fs::local_only(|| host::fs::OpenOptions::new().read(true).open(path));
+    if let Err(e) = probe
+        && host::fs::would_wait(&e)
+    {
+        let fetch = host::fs::Fetch::whole(path);
+        crate::gil::blocking(|| host::fs::fetch(&fetch));
+    }
+}
+
 ///
 /// `share`: CreateFileA/W's share mode, checked against the file's open handles and recorded
 /// with the new one (share.rs, issue 1387); None for kernel32's own opens (GetTempFileName's).
@@ -986,6 +1004,7 @@ pub(super) fn create_file(
     } else {
         dwDesiredAccess
     };
+    prefetch_open(&resolve_path(name));
     let share_key = share.map(|_| super::share::key_of(&real));
     if let (Some(share), Some(key)) = (share, &share_key)
         && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
@@ -1335,6 +1354,49 @@ pub fn GetOverlappedResult(
     status == 0 || status == STATUS_PENDING
 }
 
+/// Handles a ReadFile is waiting on (a download, with the kernel32 lock dropped and the turn
+/// handed over: issue 1880).
+static IO_WAITING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// A ReadFile waiting on handle `.0`, until dropped (taken under the kernel32 lock).
+struct IoWaiting(u32);
+
+impl IoWaiting {
+    fn start(h: u32) -> Self {
+        IO_WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        IoWaiting(h)
+    }
+}
+
+impl Drop for IoWaiting {
+    fn drop(&mut self) {
+        // (One entry per handle: a second read of it waits in lock_io.)
+        IO_WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&h| h != self.0);
+    }
+}
+
+/// The kernel32 lock, once no ReadFile of handle `h` is waiting on a download: I/O on a handle
+/// is serialized (Windows: a synchronous handle's reads, writes, seeks and close wait for the
+/// one under way). Meanwhile this thread sleeps with the turn handed over, so the reader gets
+/// it back to finish.
+pub(crate) fn lock_io(h: u32) -> super::Lock {
+    loop {
+        let kernel32 = lock();
+        if !IO_WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&h)
+        {
+            return kernel32;
+        }
+        drop(kernel32);
+        crate::gil::sleep(1);
+    }
+}
+
 // provenance: wine-informed dlls/kernelbase/file.c ReadFile
 #[win32_derive::dllexport]
 pub fn ReadFile(
@@ -1375,7 +1437,7 @@ pub fn ReadFile(
         return r.is_some();
     }
     let offset = overlapped_pos(ctx, lpOverlapped.addr, false);
-    let mut kernel32 = lock();
+    let mut kernel32 = lock_io(hFile.to_raw());
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
         drop(kernel32);
@@ -1401,10 +1463,49 @@ pub fn ReadFile(
         return false;
     };
     let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
+    let mut file = file;
+    // With other threads to run, a read that would wait for a download (the web: bytes the page
+    // hasn't fetched yet) waits for it outside the kernel32 lock with the turn handed over, then
+    // reads what came: a blocking read on Windows blocks only its own thread, and COMI's waveOut
+    // thread starved while its program thread held the turn through ~20 network reads (issue
+    // 1880). Guest memory is written only with the turn held again.
+    let mut local = crate::gil::threaded();
+    while let Some(rest) = buf.get_mut(total..).filter(|r| !r.is_empty()) {
+        let want = rest.len();
+        let read = if local {
+            host::fs::local_only(|| file.read(rest))
+        } else {
+            file.read(rest)
+        };
+        match read {
             Ok(0) => break,
             Ok(n) => total += n,
+            Err(err) if local && host::fs::would_wait(&err) => {
+                // The refused read read nothing: the handle's position is where this one is.
+                let fetch = file.fetch_for(want);
+                let raw = hFile.to_raw();
+                // Windows serializes a synchronous handle's I/O: other threads' reads, writes,
+                // seeks and closes of this handle wait for this read (lock_io); everything
+                // else runs on.
+                let waiting = IoWaiting::start(raw);
+                drop(kernel32);
+                crate::gil::blocking(|| host::fs::fetch(&fetch));
+                kernel32 = lock();
+                drop(waiting);
+                let Some(Object::File(again)) = kernel32.objects.get_mut(hFile) else {
+                    // (Closed meanwhile some way that doesn't wait for the read: what was read
+                    // is the result.)
+                    crate::faked::faked!(
+                        "kernel32",
+                        "ReadFile: the handle went while the read waited for a download; returns what was read"
+                    );
+                    break;
+                };
+                file = again;
+                // What came is read with the turn held (if it went again meanwhile, the read
+                // waits for it there).
+                local = false;
+            }
             Err(err) => {
                 log::warn!("ReadFile({hFile:?}): {err}");
                 return false;
@@ -1504,7 +1605,7 @@ pub fn WriteFile(
         }
         return r.is_some() as u32;
     }
-    let mut kernel32 = lock();
+    let mut kernel32 = lock_io(hFile);
     let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
         drop(kernel32);
@@ -1571,7 +1672,7 @@ pub fn SetFilePointer(
     } else {
         lDistanceToMove as i64
     };
-    let mut kernel32 = lock();
+    let mut kernel32 = lock_io(hFile.to_raw());
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetFilePointer({hFile:?}): unknown handle");
         drop(kernel32);
@@ -1632,7 +1733,7 @@ pub fn SetFilePointer(
 // provenance: wine-informed dlls/kernelbase/file.c SetEndOfFile
 #[win32_derive::dllexport]
 pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
-    let mut kernel32 = lock();
+    let mut kernel32 = lock_io(hFile.to_raw());
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetEndOfFile({hFile:?}): unknown handle");
         drop(kernel32);
@@ -1651,13 +1752,30 @@ pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     ok
 }
 
+// Wine: dlls/kernelbase/file.c FlushFileBuffers (NtFlushBuffersFile; I/O on a synchronous handle
+// is serialized: lock_io)
 #[win32_derive::dllexport]
 pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
-    let mut kernel32 = lock();
+    let mut kernel32 = lock_io(hFile.to_raw());
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         return false;
     };
     file.flush().is_ok()
+}
+
+/// Handles that are open without an object in the handle table: the pseudo-handles -1 to -6
+/// (the current process and thread among them; NtClose succeeds for them), the standard handles
+/// (STDIN/STDOUT/STDERR_HFILE) and advapi32's process token (OpenProcessToken; Halo closes it).
+/// CloseHandle closes them without effect; GetHandleInformation and NtQueryObject find them open.
+// Wine: server/handle.c get_handle_obj / close_handle (pseudo-handles), dlls/kernelbase/console.c
+pub(crate) fn always_open(raw: u32) -> bool {
+    raw >= !5 || std_or_token(raw)
+}
+
+/// The standard handles (STDIN/STDOUT/STDERR_HFILE) and advapi32's process token: open, with no
+/// object in the handle table.
+pub(crate) fn std_or_token(raw: u32) -> bool {
+    matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE) || raw == crate::advapi32::TOKEN_HANDLE
 }
 
 // provenance: wine-informed dlls/kernelbase/process.c CloseHandle
@@ -1677,11 +1795,7 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         }
     }
     let raw = hObject.to_raw();
-    // advapi32's process token (OpenProcessToken) lives outside the objects too (Halo closes it).
-    if raw >= !5
-        || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
-        || raw == crate::advapi32::TOKEN_HANDLE
-    {
+    if always_open(raw) {
         return true;
     }
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
@@ -1689,6 +1803,8 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if take_duplicate(raw) {
         return true;
     }
+    // (Not while a ReadFile of it waits for a download: Windows closes it after the read.)
+    drop(lock_io(raw));
     if !super::close(hObject) {
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
@@ -2533,6 +2649,10 @@ pub fn UnlockFile(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "file_fetch_tests.rs"]
+mod file_fetch_tests;
 
 #[cfg(test)]
 #[path = "file_edge_tests.rs"]
