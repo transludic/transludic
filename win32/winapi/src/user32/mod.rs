@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod accel_tests;
 mod activate;
+pub(crate) use activate::OTHER_APP_THREAD;
 pub(crate) use activate::foreground_window;
 #[cfg(test)]
 mod activate_tests;
@@ -125,6 +126,8 @@ mod tests_default_screen;
 mod tests_dialog_canvas;
 #[cfg(test)]
 mod tests_dialog_create;
+#[cfg(test)]
+mod tests_dialog_items;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]

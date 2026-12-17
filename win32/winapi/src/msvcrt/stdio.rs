@@ -208,7 +208,8 @@ fn new_file(ctx: &mut Context) -> u32 {
 
 /// The host side of a descriptor's I/O.
 fn with_file<R>(handle: u32, f: impl FnOnce(&mut host::fs::File) -> R) -> Option<R> {
-    let mut k = kernel32::lock();
+    // (After a ReadFile of the handle waiting for a download: kernel32::lock_io.)
+    let mut k = kernel32::lock_io(handle);
     match k.objects.get_mut(crate::HANDLE::from_raw(handle)) {
         Some(Object::File(file)) => Some(f(file)),
         _ => None,
@@ -463,7 +464,9 @@ fn fd_close(ctx: &mut Context, fd: i32) -> bool {
         // to it (the same value: kernel32's count, review of 4cb25af6).
         Target::File(h) => {
             if !kernel32::take_duplicate(h) {
-                kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
+                kernel32::lock_io(h)
+                    .objects
+                    .remove(crate::HANDLE::from_raw(h));
             }
         }
         // Wine: dlls/msvcrt/file.c _close (CloseHandle: a duplicated pipe end stays open).

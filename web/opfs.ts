@@ -25,6 +25,22 @@
 //   for another. When the program starts reading a set's pieces (a level load), the rest of that
 //   set comes at once, in parallel. Once it's all here, the program runs offline.
 
+
+/** A read's waits for the network; `local`: none allowed (read's WOULD_WAIT). */
+interface Wait { net: boolean; outside: boolean; local?: boolean }
+/** A local read (`read`) that would have waited for a download: the host's answer 3. */
+export const WOULD_WAIT = 3;
+
+/** Where `fetch` reads to: the length of a read, nothing copied (a fetch waits for the pieces
+ * that aren't here; a view of the whole read would be a buffer that size). */
+class Sink {
+  constructor(readonly length: number) {}
+  set(_data: Uint8Array, _at?: number): void {}
+  subarray(begin: number, end = this.length): Sink {
+    return new Sink(Math.max(0, Math.min(end, this.length) - begin));
+  }
+}
+type Into = Uint8Array | Sink;
 import { diag } from "./diag.js";
 
 type Dir = FileSystemDirectoryHandle;
@@ -141,6 +157,8 @@ interface Flight {
   aborted: boolean;
   /** A whole file (not a chunk). */
   whole: boolean;
+  /** `data` has settled: reading it waits for nothing (a local read takes it). */
+  done?: boolean;
 }
 /** A piece to fetch: chunk `n` of `path` (-1: whole), for working set `set` (-1: the fill's rest). */
 interface Job {
@@ -323,13 +341,18 @@ export class ProgramFiles {
   }
 
   /** Fill `into` (a view of the program's memory) with the file at `path` from `offset`; false
-   * if there's no such file or it's shorter. */
-  async read(path: string, into: Uint8Array, offset = 0): Promise<boolean> {
+   * if there's no such file or it's shorter. `local`: WOULD_WAIT instead of waiting for a
+   * download (the program's thread waits for it with its turn handed over, `fetch`, and reads
+   * again: issue 1880); what it needs is asked for meanwhile, `into` may be part filled. */
+  async read(path: string, into: Into, offset = 0, local = false): Promise<boolean | typeof WOULD_WAIT> {
     const begin = performance.now();
-    const wait = { net: false, outside: false };
+    const wait: Wait = { net: false, outside: false, local };
     let ok = false;
     try {
       ok = await this.readInto(path, into, offset, wait);
+    } catch (e) {
+      if (e !== WOULD_WAIT) throw e;
+      return WOULD_WAIT;
     } finally {
       const now = performance.now();
       const ms = now - begin;
@@ -358,6 +381,17 @@ export class ProgramFiles {
     return ok;
   }
 
+  /** Wait until `len` bytes of `path` from `offset` (all of it: undefined) are here, as a read
+   * would (the host's fetch_file, before its local read: see `read`). */
+  async fetch(path: string, offset: number, len?: number): Promise<boolean> {
+    // (The program's own files, and those read from the server each time, wait for nothing here:
+    // the read that follows reads them.)
+    const entry = this.index.get(path);
+    if (this.written.has(path) || (entry && !entry.hash)) return true;
+    const size = len ?? (entry?.size ?? 0) - offset;
+    return (await this.read(path, new Sink(Math.max(0, size)), offset)) === true;
+  }
+
   /** How long the program has been waiting on the network (ms; 0: it isn't). */
   waitingMs(): number {
     return this.waitingSince === undefined ? 0 : performance.now() - this.waitingSince;
@@ -365,7 +399,9 @@ export class ProgramFiles {
 
   /** The read `wait` waits on the network (stats, the loading indicator, the fill's pause). Fill
    * downloads with much still to come make way. */
-  private netWait(wait: { net: boolean; outside: boolean }, outside = false) {
+  private netWait(wait: Wait, outside = false) {
+    // (Before the wait's stats: a local read waits for nothing.)
+    if (wait.local) throw WOULD_WAIT;
     if (outside && !wait.outside) {
       wait.outside = true;
       this.outsideNow++;
@@ -848,7 +884,7 @@ export class ProgramFiles {
     this.pump();
   }
 
-  private async readInto(path: string, into: Uint8Array, offset: number, wait: { net: boolean; outside: boolean }): Promise<boolean> {
+  private async readInto(path: string, into: Into, offset: number, wait: Wait): Promise<boolean> {
     this.stats.reads++;
     const end = offset + into.length;
     if (this.written.has(path)) {
@@ -866,7 +902,9 @@ export class ProgramFiles {
     const entry = this.index.get(path);
     if (!entry || end > entry.size) return false;
     if (!entry.hash) {
-      // Not in the index's cacheable form: from the server each time.
+      // Not in the index's cacheable form: from the server each time (also a local read: a
+      // fetch first would download it twice).
+      wait.local = false;
       this.netWait(wait);
       const got = await this.rawRange(path, entry, offset, into.length);
       if (!got) return false;
@@ -915,11 +953,11 @@ export class ProgramFiles {
   /** Fill `into` from the download `name` (`size` bytes) at `at`, from memory or cache/, waiting
    * for it if it's being downloaded; false if it isn't here. A whole file the fill is downloading,
    * with much still to come, isn't waited for (the program reads its chunks instead). */
-  private async readLocal(name: string, size: number, into: Uint8Array, at: number, wait: { net: boolean; outside: boolean }): Promise<boolean> {
+  private async readLocal(name: string, size: number, into: Into, at: number, wait: Wait): Promise<boolean> {
     const pending = this.inflight.get(name);
     if (pending && !pending.aborted && !(pending.cls === "fill" && pending.total - pending.got > WAIT_FILL_MAX && size >= CHUNKED)) {
       pending.cls = "fg";
-      this.netWait(wait);
+      if (!pending.done) this.netWait(wait);
       const data = await pending.data.catch(() => undefined);
       if (data) {
         into.set(data.subarray(at, at + into.length));
@@ -935,6 +973,8 @@ export class ProgramFiles {
       return true;
     }
     if (!this.have.has(name)) return false;
+    // (A fetch: it's here.)
+    if (into instanceof Sink) return true;
     return this.readCached(name, size, into, at);
   }
 
@@ -970,6 +1010,7 @@ export class ProgramFiles {
       })
       .finally(() => {
         if (counted) this.stats.fgInflight--;
+        flight.done = true;
       });
     this.inflight.set(name, flight);
     const stored: Promise<boolean> = flight.data
@@ -990,7 +1031,7 @@ export class ProgramFiles {
   private keepWhole(path: string, entry: Entry, d: Uint8Array) {
     const name = entry.hash!;
     if (this.have.has(name) || this.storing.has(name)) return;
-    const flight: Flight = { data: Promise.resolve(d), cls: "fg", abort: new AbortController(), got: d.length, total: d.length, aborted: false, whole: true };
+    const flight: Flight = { data: Promise.resolve(d), cls: "fg", abort: new AbortController(), got: d.length, total: d.length, aborted: false, whole: true, done: true };
     if (!this.inflight.has(name)) this.inflight.set(name, flight);
     const stored: Promise<boolean> = this.keepDownload(path, entry, -1, d, true)
       .catch(() => false)
@@ -1308,7 +1349,7 @@ export class ProgramFiles {
     // A file read without a handle because another tab held it: ask again now and then.
     const refused = this.refused.get(name);
     if (source instanceof File && refused !== undefined && performance.now() - refused > 2000) source = undefined;
-    source ??= await this.openCached(name, size);
+    source ??= await this.openOnce(name, size);
     if (!source) return false;
     this.open.delete(name); // most recently used: last
     this.open.set(name, source);
@@ -1347,6 +1388,19 @@ export class ProgramFiles {
     }
     return true;
   }
+
+  /** openCached, one at a time per download: reads of it meanwhile (the program's threads read
+   * with the turn handed over while they wait, issue 1880) share the open, so none opens a
+   * second handle (Safari's sync access handles are exclusive) or replaces one left unclosed. */
+  private openOnce(name: string, size: number): Promise<SyncHandle | File | undefined> {
+    let opening = this.opening.get(name);
+    if (!opening) {
+      opening = this.openCached(name, size).finally(() => this.opening.delete(name));
+      this.opening.set(name, opening);
+    }
+    return opening;
+  }
+  private opening = new Map<string, Promise<SyncHandle | File | undefined>>();
 
   /** A sync access handle on the download `name`, else the file; undefined if it's missing or
    * incomplete. */
