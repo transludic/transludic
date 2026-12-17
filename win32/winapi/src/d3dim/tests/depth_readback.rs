@@ -309,12 +309,27 @@ fn stencil_survives_a_depth_write_lock() {
             assert_eq!(hr, 0);
             // Depth 0 written at (5, 5) with stencil bits 0.
             z_px(ctx, z, 5, 5, 4, Some(0));
+            let stencil_note = || {
+                crate::faked::snapshot()
+                    .iter()
+                    .filter(|(_, area, what, _)| {
+                        *area == "d3dim" && what.contains("stencil written by the CPU")
+                    })
+                    .map(|e| e.3)
+                    .sum::<u64>()
+            };
+            let notes = stencil_note();
             IDirect3DDevice2::SetRenderState(ctx, dev, 7, 0); // ZENABLE off
             IDirect3DDevice2::SetRenderState(ctx, dev, 52, 1); // STENCILENABLE
             IDirect3DDevice2::SetRenderState(ctx, dev, 56, 3); // STENCILFUNC EQUAL
             IDirect3DDevice2::SetRenderState(ctx, dev, 57, 0x5a); // STENCILREF
             IDirect3DDevice2::SetRenderState(ctx, dev, 58, 0xff); // STENCILMASK
             draw(ctx, dev);
+            // The CPU's zero stencil over the GPU's 0x5a isn't uploaded: logged as faked.
+            assert!(
+                stencil_note() > notes,
+                "no faked line for the zero CPU stencil"
+            );
             fill(ctx, DESC, 108, 0);
             w32(ctx, DESC, 108);
             assert_eq!(
@@ -339,6 +354,37 @@ fn stencil_survives_a_depth_write_lock() {
             );
             // And the depth went up: the CPU's 0 reads back.
             assert_eq!(z_px(ctx, z, 5, 5, 4, None) & 0xffff_ff00, 0);
+            IDirect3DDevice2::Release(ctx, dev);
+        },
+    );
+}
+
+/// A CPU-written 24-bit depth goes up exactly through the stencil-keeping upload (draw_depth),
+/// 0xffffff (the far plane, what a clear to 1.0 leaves) and the values just under it included:
+/// after a draw elsewhere each reads back as written. Expected values: the values written (a
+/// D3DFMT_D24S8 Z-buffer holds the 24 bits it is given).
+#[test]
+fn cpu_written_depth_goes_up_exactly() {
+    in_own_process(
+        concat!(module_path!(), "::cpu_written_depth_goes_up_exactly"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_dd(ctx);
+            let z = z_surface(ctx, dd, 32, 0xffff_ff00, 0xff);
+            let (dev, _vp) = device_on(ctx, dd, z);
+            const VALUES: [u32; 10] = [
+                0xff_ffff, 0xff_fffe, 0xff_fffd, 0xff_fff0, 0xc0_0001, 0x80_0001, 0x80_0000,
+                0x7f_ffff, 0x12_3456, 0x00_0001,
+            ];
+            for (i, v) in VALUES.iter().enumerate() {
+                z_px(ctx, z, 50 + i as u32, 50, 4, Some(v << 8 | 0x5a));
+            }
+            draw(ctx, dev);
+            let got: Vec<u32> = (0..VALUES.len())
+                .map(|i| z_px(ctx, z, 50 + i as u32, 50, 4, None) >> 8)
+                .collect();
+            assert_eq!(got, VALUES.to_vec());
             IDirect3DDevice2::Release(ctx, dev);
         },
     );

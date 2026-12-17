@@ -367,6 +367,10 @@ pub struct Input {
     /// and TranslateMessage report on Windows. `keys` is the physical state, ahead of it
     /// when messages are queued (GetAsyncKeyState, DirectInput).
     msg_keys: [u8; 256],
+    /// The character of the last VK_PACKET key-down retrieved, when KEYEVENTF_UNICODE input
+    /// made it: TranslateMessage's WM_CHAR. The message itself carries only VK_PACKET (Windows:
+    /// tests/input.c 1206-1213, KEY_MSG(WM_KEYDOWN, 0, VK_PACKET) then WM_CHAR(0x3c0)).
+    packet_char: Option<u16>,
     keys: [u8; 256],
     /// Indexed by DirectInput scan code, holding KEY_DOWN.
     dik: [u8; 256],
@@ -385,12 +389,15 @@ pub struct Input {
     mouse_buffer: EventBuffer,
     next_sequence: u32,
     pub mouse: Mouse,
+    /// The inputs of the threads other than the main one (thread_input.rs).
+    threads: super::thread_input::ThreadInputs,
 }
 
 impl Default for Input {
     fn default() -> Self {
         Input {
             msg_keys: [0; 256],
+            packet_char: None,
             keys: [0; 256],
             dik: [0; 256],
             async_pressed: [false; 256],
@@ -401,6 +408,7 @@ impl Default for Input {
             mouse_buffer: Default::default(),
             next_sequence: 0,
             mouse: Default::default(),
+            threads: Default::default(),
         }
     }
 }
@@ -484,6 +492,35 @@ fn key_sides(vkey: u8) -> Option<(u8, u8)> {
     })
 }
 
+/// VK_PACKET: a character typed with no key (SendInput KEYEVENTF_UNICODE).
+pub const VK_PACKET: u8 = 0xe7;
+
+/// What a queued key message brings into the key state when the program retrieves it, besides
+/// its wParam and lParam (Input::retrieved_key).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct KeyExtra {
+    /// The side-specific key (VK_LSHIFT..VK_RMENU) it presses or releases; the message names
+    /// only VK_SHIFT, VK_CONTROL or VK_MENU, and its scan code doesn't decide the side for
+    /// injected input. 0: none known (a posted key message), taken from lParam.
+    pub side: u8,
+    /// A VK_PACKET key-down's character (KEYEVENTF_UNICODE input).
+    pub packet: Option<u16>,
+}
+
+impl KeyExtra {
+    /// A host key's: its vkey is the side-specific one.
+    pub fn of_key(key: &host::KeyMessage, packet: Option<u16>) -> KeyExtra {
+        KeyExtra {
+            side: if key_sides(key.vkey).is_some() {
+                key.vkey
+            } else {
+                0
+            },
+            packet,
+        }
+    }
+}
+
 /// The virtual key a window message reports for this key: the generic code
 /// where there is one.
 pub fn message_vkey(vkey: u8) -> u8 {
@@ -515,12 +552,110 @@ impl Input {
         self.msg_keys = keys;
     }
 
+    /// The desktop's (physical) state of every key as Wine's desktop keystate holds it: down and
+    /// toggled bits, and 0x40 for a press GetAsyncKeyState hasn't yet reported.
+    fn desktop_keys(&self) -> [u8; 256] {
+        let mut keys = self.keys;
+        for (key, pressed) in keys.iter_mut().zip(self.async_pressed.iter()) {
+            if *pressed {
+                *key |= 0x40;
+            }
+        }
+        keys
+    }
+
+    /// Thread `thread_id` (not the main one) looked at its message queue, which makes it.
+    pub fn thread_has_queue(&mut self, thread_id: u32) {
+        let desktop = self.desktop_keys();
+        self.threads.make_queue(thread_id, &desktop);
+    }
+
+    /// GetKeyState on thread `thread_id` (not the main one): its input's state after syncing
+    /// it with the desktop's (thread_input.rs).
+    pub fn thread_key_state(&mut self, thread_id: u32, vkey: u8) -> u8 {
+        let desktop = self.desktop_keys();
+        self.threads
+            .key_state(thread_id, vkey, &desktop, &self.msg_keys)
+    }
+
+    /// GetKeyboardState on thread `thread_id` (not the main one): its input's state unsynced,
+    /// all up for a thread with no queue.
+    pub fn thread_keys(&self, thread_id: u32) -> [u8; 256] {
+        self.threads.keys(thread_id, &self.msg_keys)
+    }
+
+    /// SetKeyboardState on thread `thread_id` (not the main one).
+    pub fn set_thread_keys(&mut self, thread_id: u32, keys: [u8; 256]) {
+        let desktop = self.desktop_keys();
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads.set_keys(thread_id, keys, &desktop, main);
+    }
+
+    /// ShowCursor on thread `thread_id`: the count of its input after the change.
+    pub fn show_cursor(&mut self, thread_id: u32, is_main: bool, delta: i32) -> i32 {
+        let desktop = self.desktop_keys();
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads
+            .show_cursor(thread_id, is_main, delta, &desktop, main)
+    }
+
+    /// AttachThreadInput between two live threads, called on thread `current`.
+    pub fn attach_thread_input(
+        &mut self,
+        threads: (u32, u32),
+        attach: bool,
+        current: u32,
+        main_thread: u32,
+    ) -> Result<(), super::thread_input::AttachError> {
+        let desktop = self.desktop_keys();
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads
+            .attach(threads, attach, current, main_thread, &desktop, main)
+    }
+
+    /// Tests: the main thread's input's key state, and how many other inputs there are.
+    #[cfg(test)]
+    pub fn main_keys_and_inputs(&self) -> ([u8; 256], usize) {
+        (self.msg_keys, self.threads.input_count())
+    }
+
+    /// Thread `thread_id` (not the main one) ended: its queue goes from its input.
+    pub fn thread_exited(&mut self, thread_id: u32) {
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads.thread_exited(thread_id, main);
+    }
+
     /// The app took a message from the queue: a key message brings msg_keys up to it, and a
     /// mouse message (its MK_ flags) the mouse buttons'.
     pub fn retrieved(&mut self, message: u32, w_param: u32, l_param: u32) {
+        self.retrieved_key(message, w_param, l_param, KeyExtra::default())
+    }
+
+    /// The character TranslateMessage gives the last VK_PACKET key-down retrieved: None when no
+    /// KEYEVENTF_UNICODE input made it (a keybd_event(VK_PACKET) has none; tests/input.c 1566-1570).
+    pub fn packet_char(&self) -> Option<u16> {
+        self.packet_char
+    }
+
+    /// retrieved, for a queued key message that carries `extra`.
+    pub fn retrieved_key(&mut self, message: u32, w_param: u32, l_param: u32, extra: KeyExtra) {
         if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&message) {
             for (vkey, mk) in MOUSE_BUTTON_KEYS.into_iter().zip([0x1, 0x2, 0x10]) {
-                let state = &mut self.msg_keys[vkey as usize];
+                let Some(state) = self.msg_keys.get_mut(vkey as usize) else {
+                    continue;
+                };
                 *state = if w_param & mk != 0 {
                     *state | KEY_DOWN
                 } else {
@@ -535,9 +670,14 @@ impl Input {
             _ => return,
         };
         let vkey = w_param as u8;
+        if down && vkey == VK_PACKET {
+            self.packet_char = extra.packet;
+        }
         let repeat = l_param & (1 << 30) != 0 && down;
         let set = |keys: &mut [u8; 256], vkey: u8| {
-            let state = &mut keys[vkey as usize];
+            let Some(state) = keys.get_mut(vkey as usize) else {
+                return;
+            };
             if down && !repeat && is_toggle_key(vkey) {
                 *state ^= KEY_TOGGLED;
             }
@@ -547,9 +687,12 @@ impl Input {
                 *state &= !KEY_DOWN
             }
         };
-        // The side of shift/ctrl/alt, from the scan code and extended bit in lParam.
+        // The side of shift/ctrl/alt: the queued key's own, else from the scan code and extended
+        // bit in lParam.
         let (scancode, extended) = ((l_param >> 16) as u8, l_param & (1 << 24) != 0);
+        let own = key_sides(extra.side).filter(|&(generic, _)| generic == vkey);
         let side = match vkey {
+            _ if own.is_some() => Some(extra.side),
             0x10 => Some(if scancode == 0x36 { 0xa1 } else { 0xa0 }),
             0x11 => Some(if extended { 0xa3 } else { 0xa2 }),
             0x12 => Some(if extended { 0xa5 } else { 0xa4 }),
@@ -558,7 +701,11 @@ impl Input {
         match side.and_then(|s| Some((s, key_sides(s)?.1))) {
             Some((side, other)) => {
                 set(&mut self.msg_keys, side);
-                if down || self.msg_keys[other as usize] & KEY_DOWN == 0 {
+                let other_down = self
+                    .msg_keys
+                    .get(other as usize)
+                    .is_some_and(|k| k & KEY_DOWN != 0);
+                if down || !other_down {
                     set(&mut self.msg_keys, vkey);
                 }
             }
@@ -650,8 +797,9 @@ impl Input {
         }
 
         let dik = key.scancode | if key.extended { 0x80 } else { 0 };
-        // DirectInput reports edges, not auto-repeat.
-        if key.repeat {
+        // DirectInput reports edges, not auto-repeat, and has no key for a VK_PACKET character
+        // (scan code 0: KEYEVENTF_UNICODE input).
+        if key.repeat || (key.vkey == VK_PACKET && key.scancode == 0) {
             return;
         }
         self.dik[dik as usize] = if down { KEY_DOWN } else { 0 };
@@ -1148,6 +1296,66 @@ pub fn VkKeyScanExW(ctx: &mut Context, ch: u16, _dwhkl: u32) -> i16 {
     VkKeyScanW(ctx, ch)
 }
 
+/// The character a key makes given a keyboard state (non-NULL): none for a key-up scan code
+/// (bit 15) or a key the US layout gives none.
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (scan & 0x8000: key up)
+fn key_char(ctx: &Context, virt: u32, scan: u32, state: u32) -> Option<u8> {
+    if scan & 0x8000 != 0 {
+        return None;
+    }
+    let m = mods_of(|vk| ctx.memory.read::<u8>(state.wrapping_add(vk as u32)));
+    vkey_to_char_mods(virt as u8, m)
+}
+
+/// ToUnicodeEx: the key's character into `pwszBuff` (NUL-terminated when there's room), 1,
+/// or 0 with an empty string; 0 for a NULL state or a zero size (nothing written). Every
+/// layout is the US one, which has no dead keys (no -1 or 2+).
+// Wine: dlls/win32u/input.c NtUserToUnicodeEx (the kbdus_tables path)
+#[win32_derive::dllexport]
+pub fn ToUnicodeEx(
+    ctx: &mut Context,
+    wVirtKey: u32,
+    wScanCode: u32,
+    lpKeyState: u32,
+    pwszBuff: u32,
+    cchBuff: i32,
+    _wFlags: u32,
+    _dwhkl: u32,
+) -> i32 {
+    if lpKeyState == 0 || cchBuff == 0 {
+        return 0;
+    }
+    let c = key_char(ctx, wVirtKey, wScanCode, lpKeyState);
+    ctx.memory.write::<u16>(pwszBuff, c.map_or(0, u16::from));
+    if cchBuff > 1 {
+        ctx.memory.write::<u16>(pwszBuff.wrapping_add(2), 0);
+    }
+    i32::from(c.is_some())
+}
+
+/// Wine: dlls/user32/input.c ToUnicode (ToUnicodeEx with the thread's layout).
+#[win32_derive::dllexport]
+pub fn ToUnicode(
+    ctx: &mut Context,
+    wVirtKey: u32,
+    wScanCode: u32,
+    lpKeyState: u32,
+    pwszBuff: u32,
+    cchBuff: i32,
+    wFlags: u32,
+) -> i32 {
+    ToUnicodeEx(
+        ctx,
+        wVirtKey,
+        wScanCode,
+        lpKeyState,
+        pwszBuff,
+        cchBuff,
+        wFlags,
+        0x0409_0409,
+    )
+}
+
 /// ToAsciiEx: ToAscii, for the one (US) layout there is.
 #[win32_derive::dllexport]
 pub fn ToAsciiEx(
@@ -1164,14 +1372,14 @@ pub fn ToAsciiEx(
 
 /// The character a key makes given a keyboard state (256 bytes, high bit = down, low bit of
 /// caps lock = toggled): 1 and the character, or 0 for keys that make none and for a NULL
-/// state. (The scan code isn't looked at.)
+/// state or a key-up scan code (bit 15; Wine's ToAsciiEx goes through NtUserToUnicodeEx).
 // Wine: dlls/win32u/input.c NtUserToUnicodeEx (0 for a NULL state) and
 // kbd_tables_vkey_to_wchar with the US tables; dlls/user32/tests/input.c test_ToAscii.
 #[win32_derive::dllexport]
 pub fn ToAscii(
     ctx: &mut Context,
     uVirtKey: u32,
-    _uScanCode: u32,
+    uScanCode: u32,
     lpKeyState: u32,
     lpChar: u32,
     _uFlags: u32,
@@ -1179,8 +1387,7 @@ pub fn ToAscii(
     if lpKeyState == 0 {
         return 0;
     }
-    let m = mods_of(|vk| ctx.memory.read::<u8>(lpKeyState.wrapping_add(vk as u32)));
-    match vkey_to_char_mods(uVirtKey as u8, m) {
+    match key_char(ctx, uVirtKey, uScanCode, lpKeyState) {
         Some(c) => {
             ctx.memory.write::<u16>(lpChar, c as u16);
             1
@@ -1190,10 +1397,21 @@ pub fn ToAscii(
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetKeyState: the key's state byte masked to 0x81 and sign
-/// extended, so a key that is down is 0xff80 (| 1 when toggled).
+/// extended, so a key that is down is 0xff80 (| 1 when toggled). On a thread other than the
+/// main one, the state of the thread's input, synced with the desktop's first (thread_input.rs), after the
+/// input the program synthesized is taken in (Wine's server updates the desktop's state as
+/// SendInput/keybd_event returns).
 #[win32_derive::dllexport]
-pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
-    let state = state().input.borrow().msg_key_state(nVirtKey as u8);
+pub fn GetKeyState(ctx: &mut Context, nVirtKey: u32) -> i16 {
+    let state = if ctx.thread_id == super::message::MAIN_THREAD_ID {
+        state().input.borrow().msg_key_state(nVirtKey as u8)
+    } else {
+        super::message::take_injected_input();
+        state()
+            .input
+            .borrow_mut()
+            .thread_key_state(ctx.thread_id, nVirtKey as u8)
+    };
     (state & (KEY_DOWN | KEY_TOGGLED)) as i8 as i16
 }
 
@@ -1215,17 +1433,25 @@ pub fn GetAsyncKeyState(_ctx: &mut Context, vKey: u32) -> i16 {
 /// them (not the physical states, which GetAsyncKeyState reports).
 // Wine: dlls/win32u/input.c NtUserGetKeyboardState (each byte masked to 0x81).
 #[win32_derive::dllexport]
+// On a thread other than the main one: its input's state, unsynced (thread_input.rs).
 pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let input = state().input.borrow();
+    let thread =
+        (ctx.thread_id != super::message::MAIN_THREAD_ID).then(|| input.thread_keys(ctx.thread_id));
     for vkey in 0..256u32 {
-        ctx.memory[lpKeyState + vkey] = input.msg_key_state(vkey as u8) & (KEY_DOWN | KEY_TOGGLED);
+        let key = match &thread {
+            Some(keys) => keys.get(vkey as usize).copied().unwrap_or(0),
+            None => input.msg_key_state(vkey as u8),
+        };
+        ctx.memory[lpKeyState + vkey] = key & (KEY_DOWN | KEY_TOGGLED);
     }
     true
 }
 
 /// Replaces the key states GetKeyState and GetKeyboardState report (not the physical ones).
 /// Wine: dlls/win32u/input.c NtUserSetKeyboardState (server/queue.c set_key_state copies the 256
-/// bytes into the thread's input state; there is one input state here).
+/// bytes into the thread's input state: the main thread's msg_keys, another thread's input's
+/// (thread_input.rs)).
 #[win32_derive::dllexport]
 pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpKeyState, 256) else {
@@ -1235,7 +1461,14 @@ pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let Ok(keys) = <[u8; 256]>::try_from(bytes) else {
         return false;
     };
-    state().input.borrow_mut().set_msg_keys(keys);
+    if ctx.thread_id == super::message::MAIN_THREAD_ID {
+        state().input.borrow_mut().set_msg_keys(keys);
+    } else {
+        state()
+            .input
+            .borrow_mut()
+            .set_thread_keys(ctx.thread_id, keys);
+    }
     true
 }
 
@@ -1256,6 +1489,9 @@ pub(super) enum Injected {
     Host(host::Message, bool),
     /// A mouse event's raw input (rawinput.rs), queued as its WM_INPUT.
     Raw(super::rawinput::RawEvent),
+    /// KEYEVENTF_UNICODE input's VK_PACKET key, with its character (TranslateMessage's
+    /// WM_CHAR); no WM_INPUT (tests/input.c 1576: "no WM_INPUT message for unicode").
+    Packet(host::Message, u16),
 }
 
 /// The synthesized input not yet taken (message.rs's poll).
@@ -1313,65 +1549,109 @@ fn scan_vkey(scan: u8, extended: bool) -> u8 {
 }
 
 // provenance: wine-informed server/queue.c queue_keyboard_message (lines 2341-2364); dlls/win32u/input.c map_scan_to_kbd_vkey (borderline: see plans/PROVENANCE_INVENTORY.md)
-/// One KEYBDINPUT as the queue's key message.
+/// One KEYBDINPUT as queued input.
 // Wine: dlls/win32u/message.c send_hardware_message (KEYEVENTF_SCANCODE: the vkey from the
 // scan code, which keeps its low byte; the scan code's 0xe0 prefix is KEYEVENTF_EXTENDEDKEY) and
 // server/queue.c queue_keyboard_message (VK_SHIFT, VK_CONTROL, VK_MENU become the left or right
-// key, by KEYEVENTF_EXTENDEDKEY). Otherwise the vkey and scan code are the caller's, unchecked: a
-// keybd_event(VK_SPACE, 0, ...) carries scan code 0, which DirectInput reports as such.
-fn key_input(vk: u16, scan: u16, flags: u32) -> Option<host::Message> {
-    if flags & KEYEVENTF_UNICODE != 0 {
-        // VK_PACKET, a character with no key: there's no WM_CHAR path for it here.
-        crate::faked::faked!(
-            "user32",
-            "SendInput KEYEVENTF_UNICODE (VK_PACKET) input dropped"
-        );
-        return None;
-    }
-    let mut extended = flags & KEYEVENTF_EXTENDEDKEY != 0;
-    let scancode = (scan & 0xff) as u8;
-    let vkey = if flags & KEYEVENTF_SCANCODE != 0 {
-        let v = scan_vkey(scancode, extended);
-        // (map_scan_to_kbd_vkey: the extended flag is the scan code's own.)
-        extended = extended && v != 0;
-        v
-    } else {
-        match vk as u8 {
-            0x10 | 0xa0 | 0xa1 => {
-                if extended {
-                    0xa1
-                } else {
-                    0xa0
-                }
-            }
-            0x11 | 0xa2 | 0xa3 => {
-                if extended {
-                    0xa3
-                } else {
-                    0xa2
-                }
-            }
-            0x12 | 0xa4 | 0xa5 => {
-                if extended {
-                    0xa5
-                } else {
-                    0xa4
-                }
-            }
-            v => v,
+// key). Otherwise the vkey and scan code are the caller's, unchecked: a keybd_event(VK_SPACE, 0,
+// ...) carries scan code 0, which DirectInput reports as such.
+// The side is the one Windows' key state gets (tests/input.c 924-963, 1167-1192, whose
+// todo_state rows are where Wine differs): the right one with KEYEVENTF_EXTENDEDKEY, and for
+// shift also when the caller named VK_RSHIFT (Wine: extended only); a scan code 0x36 without
+// the flag is the left shift's state, though it is the right shift's key (Windows' hook reports
+// VK_RSHIFT; no WH_KEYBOARD_LL here). VK_RCONTROL and VK_RMENU without it are the left keys.
+// KEYEVENTF_UNICODE: with no vkey (or VK_PACKET) a VK_PACKET key carrying the character (the
+// whole wScan, or its low byte with VK_PACKET: 1206-1213, 1275-1282); with another vkey an
+// ordinary key with the scan code's low byte (1257-1273). Neither makes WM_INPUT (1576).
+// With NumLock on, the keypad's scan codes without the extended flag are its digits (1293-1314;
+// Wine: the cursor keys), unless shift is held (Wine: server/queue.c queue_keyboard_message;
+// Windows' "fake shift" up/down around the key isn't modelled). NumLock and shift are read as
+// each INPUT comes: SendInput takes the keys before a scan code in (see there).
+fn key_input(vk: u16, scan: u16, flags: u32) -> Option<Injected> {
+    let up = flags & KEYEVENTF_KEYUP != 0;
+    let message = |vkey: u8, scancode: u8, extended: bool| {
+        let key = host::KeyMessage {
+            scancode,
+            vkey,
+            extended,
+            repeat: false,
+            time: None,
+        };
+        if up {
+            host::Message::KeyUp(key)
+        } else {
+            host::Message::KeyDown(key)
         }
     };
-    let key = host::KeyMessage {
-        scancode,
-        vkey,
-        extended,
-        repeat: false,
-        time: None,
-    };
-    Some(if flags & KEYEVENTF_KEYUP != 0 {
-        host::Message::KeyUp(key)
+    let mut extended = flags & KEYEVENTF_EXTENDEDKEY != 0;
+    let scancode = (scan & 0xff) as u8;
+    if flags & KEYEVENTF_UNICODE != 0 {
+        return Some(match vk {
+            0 => Injected::Packet(message(VK_PACKET, 0, false), scan),
+            v if v == VK_PACKET as u16 => {
+                Injected::Packet(message(VK_PACKET, 0, false), scancode as u16)
+            }
+            v => Injected::Host(
+                message(key_side(v as u8, extended), scancode, extended),
+                false,
+            ),
+        });
+    }
+    let vkey = if flags & KEYEVENTF_SCANCODE != 0 {
+        // Wine: server/queue.c queue_keyboard_message: the keypad's digits with NumLock on
+        // and no shift held (shift un-NumLocks the keypad: its cursor keys).
+        let (numlock, shift) = {
+            let input = state().input.borrow();
+            (
+                input.key_state(0x90) & KEY_TOGGLED != 0,
+                input.key_state(0x10) & KEY_DOWN != 0,
+            )
+        };
+        let v = match numpad_digit(scancode) {
+            Some(digit) if numlock && !shift && !extended => digit,
+            _ => scan_vkey(scancode, extended),
+        };
+        // (map_scan_to_kbd_vkey: the extended flag is the scan code's own.)
+        extended = extended && v != 0;
+        // The right shift's scan code: the left shift's state, unless extended.
+        if v == 0xa1 {
+            key_side(0x10, extended)
+        } else {
+            v
+        }
     } else {
-        host::Message::KeyDown(key)
+        key_side(vk as u8, extended)
+    };
+    Some(Injected::Host(message(vkey, scancode, extended), true))
+}
+
+/// The side a shift, control or alt key `vk` presses in the key state (see key_input).
+fn key_side(vk: u8, extended: bool) -> u8 {
+    match vk {
+        0x10 | 0xa0 => 0xa0 | extended as u8,
+        0xa1 => 0xa1,
+        0x11 | 0xa2 | 0xa3 => 0xa2 | extended as u8,
+        0x12 | 0xa4 | 0xa5 => 0xa4 | extended as u8,
+        v => v,
+    }
+}
+
+/// The keypad digit (or VK_DECIMAL) a non-extended keypad scan code is with NumLock on (the US
+/// layout's keypad; Windows: tests/input.c 1293-1314, scan 0x4b is VK_NUMPAD4).
+fn numpad_digit(scan: u8) -> Option<u8> {
+    Some(match scan {
+        0x47 => 0x67, // VK_NUMPAD7
+        0x48 => 0x68,
+        0x49 => 0x69,
+        0x4b => 0x64,
+        0x4c => 0x65,
+        0x4d => 0x66,
+        0x4f => 0x61,
+        0x50 => 0x62,
+        0x51 => 0x63,
+        0x52 => 0x60, // VK_NUMPAD0
+        0x53 => 0x6e, // VK_DECIMAL
+        _ => return None,
     })
 }
 
@@ -1455,7 +1735,7 @@ fn mouse_input(
 
 /// Tests: `msg` arrives from the host, as the queue's next poll takes it.
 #[cfg(test)]
-pub(super) fn inject_host(msg: host::Message) {
+pub(crate) fn inject_host(msg: host::Message) {
     INJECTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1523,10 +1803,15 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
                     out.extend(inputs.into_iter().map(|m| Injected::Host(m, false)));
                 }
             }
-            1 => out.extend(
-                key_input(read(4) as u16, (read(4) >> 16) as u16, read(8))
-                    .map(|m| Injected::Host(m, true)),
-            ),
+            1 => {
+                let flags = read(8);
+                if flags & KEYEVENTF_SCANCODE != 0 {
+                    // A keypad scan code follows NumLock and shift as the INPUTs before it
+                    // left them (Wine: server/queue.c takes each INPUT in order).
+                    inject(std::mem::take(&mut out));
+                }
+                out.extend(key_input(read(4) as u16, (read(4) >> 16) as u16, flags))
+            }
             2 => {
                 inject(out);
                 crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
@@ -1547,7 +1832,6 @@ pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwEx
     inject(
         key_input(bVk as u8 as u16, bScan as u8 as u16, dwFlags)
             .into_iter()
-            .map(|m| Injected::Host(m, true))
             .collect(),
     );
 }
@@ -1744,8 +2028,11 @@ fn raw_mouse(
 mod tests {
     use super::*;
 
-    fn sent_key(m: Option<host::Message>) -> (bool, u8, u8, bool) {
-        match m.expect("a key message") {
+    fn sent_key(m: Option<Injected>) -> (bool, u8, u8, bool) {
+        let (Some(Injected::Host(m, _)) | Some(Injected::Packet(m, _))) = m else {
+            panic!("not a key");
+        };
+        match m {
             host::Message::KeyDown(k) => (true, k.vkey, k.scancode, k.extended),
             host::Message::KeyUp(k) => (false, k.vkey, k.scancode, k.extended),
             _ => panic!("not a key message"),
@@ -1788,7 +2075,40 @@ mod tests {
             sent_key(key_input(0x20, 0x39, KEYEVENTF_KEYUP)),
             (false, 0x20, 0x39, false)
         );
-        assert!(key_input(0, 'a' as u16, KEYEVENTF_UNICODE).is_none());
+        // KEYEVENTF_UNICODE: a VK_PACKET key with the character, no WM_INPUT; with a vkey, that
+        // key and the scan code's low byte (Windows: tests/input.c 1206-1282, 1576).
+        assert!(matches!(
+            key_input(0, 0x3c0, KEYEVENTF_UNICODE),
+            Some(Injected::Packet(_, 0x3c0))
+        ));
+        assert!(matches!(
+            key_input(VK_PACKET as u16, 0x3c0, KEYEVENTF_UNICODE),
+            Some(Injected::Packet(_, 0xc0))
+        ));
+        assert_eq!(
+            sent_key(key_input(0x11, 0x3c0, KEYEVENTF_UNICODE)),
+            (true, 0xa2, 0xc0, false)
+        );
+        assert!(matches!(
+            key_input(0x11, 0x3c0, KEYEVENTF_UNICODE),
+            Some(Injected::Host(_, false))
+        ));
+    }
+
+    /// The side of shift, control and alt that injected keys press, as Windows' key state has
+    /// it (tests/input.c rshift, lshift_ext, rshift_ext, shift_ext, rcontrol, rmenu, rshift_scan).
+    #[test]
+    fn injected_key_sides_as_windows() {
+        let side = |vk: u16, scan: u16, flags: u32| sent_key(key_input(vk, scan, flags)).1;
+        assert_eq!(side(0xa1, 1, 0), 0xa1); // VK_RSHIFT: the right shift (Wine: the left)
+        assert_eq!(side(0xa0, 1, KEYEVENTF_EXTENDEDKEY), 0xa1); // lshift_ext
+        assert_eq!(side(0x10, 1, KEYEVENTF_EXTENDEDKEY), 0xa1); // shift_ext
+        assert_eq!(side(0x10, 1, 0), 0xa0);
+        assert_eq!(side(0xa3, 1, 0), 0xa2); // rcontrol: the left control
+        assert_eq!(side(0xa5, 1, 0), 0xa4); // rmenu: the left alt
+        assert_eq!(side(0xa2, 1, KEYEVENTF_EXTENDEDKEY), 0xa3);
+        // The right shift's scan code is the left shift's state (rshift_scan).
+        assert_eq!(side(0, 0x36, KEYEVENTF_SCANCODE), 0xa0);
     }
 
     /// SendInput's mouse input: motion, then each button's press or release, then the wheel.

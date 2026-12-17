@@ -750,10 +750,17 @@ fn state_methods_act_on_their_own_device() {
 }
 
 /// ddraw4.c test_compute_sphere_visibility's table (16220-16231): view, projection, centre,
-/// radius, D3DVIS_* flags. The twelve rows Wine passes carry Windows' answers. Rows 2 and 5 are
-/// todo_wine and carry Wine's answers (Windows: 0x1555 and 0x1505; a known divergence, see
-/// sphere_visibility). The last row is off the table, where Wine is the oracle (Wine's
-/// in_plane + device3 fold: 0x208a).
+/// radius, D3DVIS_* flags, all Windows' answers (rows 2 and 5 are todo_wine in Wine: 0x0 and
+/// 0x105 there). The rows after the table are off it, with Microsoft's d3dim.dll as the oracle:
+/// its per-plane test (72d9f10c) is outside when d + r < 0, else cut when d - r < 0.5f (the
+/// constant at 72d91f0c), plane k at bit 2 + 2k, fold |2 if any plane is out, else |1 if any
+/// is cut. Identity matrices give unit-normal planes with d = 1 + x, 1 - x, 1 - y, 1 + y, z,
+/// 1 - z, so the probes follow by hand:
+/// - z = 0.5, r = 0.2: near and far d = 0.5, 0.5 - 0.2 < 0.5, cut (bits 10, 12); sides
+///   d = 1, 1 - 0.2 >= 0.5, clear -> 0x1401 (Wine's |d| <= r gives 0x0: tells the rules apart).
+/// - z = 1.6 or 1.4, r = 0: far d = -0.6 / -0.4 < 0, out (bit 13); near d >= 1.4, clear;
+///   sides d = 1, clear -> 0x2002.
+/// - view_1 x proj_1, origin, r = 1: 0x208a under both rules.
 #[test]
 fn compute_sphere_visibility_matches_windows() {
     in_own_process(
@@ -783,7 +790,7 @@ fn compute_sphere_visibility_matches_windows() {
                 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ];
             type Row = (&'static [f32; 16], &'static [f32; 16], [f32; 3], f32, u32);
-            let rows: [Row; 15] = [
+            let rows: [Row; 18] = [
                 (
                     &VIEW_1,
                     &PROJ_1,
@@ -812,20 +819,23 @@ fn compute_sphere_visibility_matches_windows() {
                     17.251318,
                     0x1555,
                 ),
-                // Windows 0x1555 (todo_wine): Wine's answer.
-                (&ID, &PROJ_2, [0.0, 0.0, 0.05], 0.04, 0x0),
+                // todo_wine (Wine 0x0).
+                (&ID, &PROJ_2, [0.0, 0.0, 0.05], 0.04, 0x1555),
                 (&ID, &ID, [0.0, 0.0, 0.5], 0.5, 0x1401),
                 (&ID, &ID, [0.0, 0.0, 0.0], 0.0, 0x401),
-                // Windows 0x1505 (todo_wine): Wine's answer.
-                (&ID, &ID, [-1.0, -1.0, 0.5], 0.25, 0x105),
+                // todo_wine (Wine 0x105).
+                (&ID, &ID, [-1.0, -1.0, 0.5], 0.25, 0x1505),
                 (&ID, &ID, [-20.0, 0.0, 0.5], 3.0, 0x154a),
                 (&ID, &ID, [20.0, 0.0, 0.5], 3.0, 0x1562),
                 (&ID, &ID, [0.0, -20.0, 0.5], 3.0, 0x1616),
                 (&ID, &ID, [0.0, 20.0, 0.5], 3.0, 0x1496),
                 (&ID, &ID, [0.0, 0.0, -20.0], 3.0, 0x956),
                 (&ID, &ID, [0.0, 0.0, 20.0], 3.0, 0x2156),
-                // Off the table: Wine's value.
+                // Off the table: d3dim.dll's values (the first is also Wine's).
                 (&VIEW_1, &PROJ_1, [0.0, 0.0, 0.0], 1.0, 0x208a),
+                (&ID, &ID, [0.0, 0.0, 0.5], 0.2, 0x1401),
+                (&ID, &ID, [0.0, 0.0, 1.6], 0.0, 0x2002),
+                (&ID, &ID, [0.0, 0.0, 1.4], 0.0, 0x2002),
             ];
             let mut ctx = setup();
             let ctx = &mut ctx;

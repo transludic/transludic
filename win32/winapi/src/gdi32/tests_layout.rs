@@ -293,3 +293,126 @@ fn rectangle_bounds_rtl_by_graphics_mode() {
         },
     );
 }
+
+const INFO: u32 = 0x3d_0000;
+const BITS_OUT: u32 = 0x3d_1000;
+const DATA: u32 = 0x3d_2000;
+const SRCCOPY: u32 = 0x00cc_0020;
+
+/// A 4x1 32-bit DIB section selected into a new memory DC under LAYOUT_RTL: its HDC and bits.
+fn rtl_dib_dc(ctx: &mut Context) -> (HDC, u32) {
+    ctx.memory.write::<[u32; 3]>(INFO, [40, 4, 1]);
+    ctx.memory.write::<[u16; 2]>(INFO + 12, [1, 32]);
+    ctx.memory.write::<[u32; 6]>(INFO + 16, [0; 6]);
+    let dib = gdi32::CreateDIBSection(
+        ctx,
+        HDC::null(),
+        Ptr::new(INFO),
+        0,
+        Ptr::new(BITS_OUT),
+        0,
+        0,
+    );
+    assert!(!dib.is_null());
+    let bits = ctx.memory.read::<u32>(BITS_OUT);
+    let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+    gdi32::SelectObject(ctx, hdc, dib);
+    assert_eq!(gdi32::SetLayout(ctx, hdc, LAYOUT_RTL), LAYOUT_LTR);
+    (hdc, bits)
+}
+
+/// StretchDIBits under LAYOUT_RTL. Expected values from Wine's implementation:
+/// dlls/win32u/dib.c nulldrv_StretchDIBits maps the destination through lp_to_dp (x 0..2 of a
+/// 4-wide DC is device 3..1: x 3, width -2, a mirrored image over 2..3 by bitblt.c
+/// get_bounding_rect); with rop & NOMIRRORBITMAP it un-flips (x += width, width = -width: the
+/// image as is over 1..2). The layout's LAYOUT_BITMAPORIENTATIONPRESERVED isn't consulted there
+/// (only BitBlt/StretchBlt's get_vis_rectangles reads it).
+#[test]
+fn stretch_dibits_rtl_nomirrorbitmap() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::stretch_dibits_rtl_nomirrorbitmap"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (hdc, bits) = rtl_dib_dc(ctx);
+            // The image: 2x1, A then B (INFO is rewritten for it after the DIB section).
+            ctx.memory.write::<[u32; 3]>(INFO, [40, 2, 1]);
+            ctx.memory
+                .write::<[u32; 2]>(DATA, [0x0011_1111, 0x0022_2222]);
+            let blit = |ctx: &mut Context, rop: u32| {
+                ctx.memory.write::<[u32; 4]>(bits, [0; 4]);
+                gdi32::StretchDIBits(ctx, hdc, 0, 0, 2, 1, 0, 0, 2, 1, DATA, INFO, 0, rop);
+                ctx.memory.read::<[u32; 4]>(bits)
+            };
+            assert_eq!(blit(ctx, SRCCOPY), [0, 0, 0x0022_2222, 0x0011_1111]);
+            assert_eq!(
+                blit(ctx, SRCCOPY | NOMIRRORBITMAP),
+                [0, 0x0011_1111, 0x0022_2222, 0]
+            );
+            gdi32::DeleteDC(ctx, hdc);
+        },
+    );
+}
+
+/// SelectObject(hdc, hrgn) on an RTL DC mirrors the region like ExtSelectClipRgn(RGN_COPY):
+/// Wine dlls/gdi32/objects.c SelectObject routes a region to NtGdiExtSelectClipRgn(RGN_COPY),
+/// which mirrors it across the DC's width (dlls/win32u/clipping.c, mirror_region). A 4-wide
+/// RTL DC with the region 0..1 clips device column 3; GetClipBox reads it back as 0..1.
+#[test]
+fn select_region_mirrors_under_rtl() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::select_region_mirrors_under_rtl"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (hdc, _bits) = rtl_dib_dc(ctx);
+            let hrgn = gdi32::CreateRectRgn(ctx, 0, 0, 1, 1);
+            gdi32::SelectObject(ctx, hdc, hrgn);
+            assert_eq!(clip_box(ctx, hdc), (0, 0, 1, 1));
+            // Through ExtSelectClipRgn the same region gives the same answer.
+            let via_ext = gdi32::CreateRectRgn(ctx, 0, 0, 0, 0);
+            assert_eq!(clip_rgn_box(ctx, hdc, via_ext), (0, 0, 1, 1));
+            // Logical x 0 is device column 3, inside the clip; logical 3 is device 0, outside.
+            assert!(gdi32::PtVisible(ctx, hdc, 0, 0));
+            assert!(!gdi32::PtVisible(ctx, hdc, 3, 0));
+            gdi32::DeleteDC(ctx, hdc);
+        },
+    );
+}
+
+/// EnumEnhMetaFile on an RTL DC: playback's SetMapMode(hdc, MM_TEXT) (Wine:
+/// dlls/gdi32/enhmetafile.c EnumEnhMetaFile) leaves an RTL DC MM_ANISOTROPIC (win32u
+/// mapping.c set_map_mode; mapping.c test_setlayout's SetMapMode(MM_TEXT) check above), so
+/// GetMapMode in the callback at EMR_HEADER answers MM_ANISOTROPIC.
+#[test]
+fn emf_playback_keeps_rtl_anisotropic() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::emf_playback_keeps_rtl_anisotropic"),
+        || {
+            use crate::test_util::{CALLBACK_5, ON_CALLBACK};
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mdc = gdi32::CreateEnhMetaFileA(ctx, HDC::null(), 0, 0, 0);
+            gdi32::SetBkMode(ctx, mdc, 1);
+            let hmf = gdi32::CloseEnhMetaFile(ctx, mdc);
+            assert!(!hmf.is_null());
+            let (hdc, _bits) = rtl_dib_dc(ctx);
+            ctx.memory.write::<[i32; 4]>(R, [0, 0, 4, 1]);
+            let modes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let m = modes.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, args| {
+                    let [hdc, _ht, emr, _n, _data] = args;
+                    if ctx.memory.read::<u32>(emr) == 1 {
+                        m.borrow_mut()
+                            .push(gdi32::GetMapMode(ctx, HDC::from_raw(hdc)));
+                    }
+                    ctx.cpu.regs.eax = 1;
+                }))
+            });
+            assert_ne!(gdi32::EnumEnhMetaFile(ctx, hdc, hmf, CALLBACK_5, 0, R), 0);
+            assert_eq!(*modes.borrow(), [MM_ANISOTROPIC]);
+            gdi32::DeleteDC(ctx, hdc);
+        },
+    );
+}

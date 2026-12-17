@@ -6,7 +6,8 @@
 //   player renders isn't undone by the player's own read (issue 969).
 // - A stream's wait for its first samples (opened before the program feeds it: IHNM's Miles
 //   driver probes the Sound Blaster with a 1-sample transfer, then starts its stream seconds later)
-//   is no dropout; starving once it has played is (issue 1735).
+//   is no dropout; starving once it has played sound is (issue 1735); nor is a starve while
+//   all a stream has played is silence (issue 1880).
 // - Totals of two streams add up, rather than one stream's report overwriting the other's, and a
 //   closed stream's stay counted (issue 970).
 // Run: third_party/node22/bin/node web/audio_test.mjs (needs web/node_modules: vite's oxc
@@ -56,6 +57,11 @@ function player(fade = false) {
   const p = new RingPlayer({ processorOptions: { memory, counters: 0, data: 16, size: SIZE, rate: 44100, channels: 2, fade } });
   const out = () => [[new Float32Array(128), new Float32Array(128)]];
   return { p, counters, out };
+}
+
+/** A tone in the ring's frames [from, from + n) (16-bit stereo). */
+function tone(p, from, n) {
+  for (let i = from; i < from + n; i++) p.samples[(2 * i) % p.samples.length] = p.samples[(2 * i + 1) % p.samples.length] = Math.round(8000 * Math.sin(i / 7));
 }
 
 let failed = 0;
@@ -110,10 +116,30 @@ for (const fade of [false, true]) test(`the wait for a stream's first samples is
   globalThis.currentTime = 0;
   for (let i = 0; i < 100; i++, globalThis.currentTime += 128 / 44100) p.process([], out());
   assert(p.stats.underruns === 0 && p.stats.dropouts === 0 && p.stats.frames === 0, `before any samples: ${JSON.stringify(p.stats)}`);
+  tone(p, 0, 4096);
   counters[WRITE] = 16384; // 4096 frames, 16-bit stereo
   for (let i = 0; i < 200; i++, globalThis.currentTime += 128 / 44100) p.process([], out());
   assert(p.stats.frames > 0, `played: ${JSON.stringify(p.stats)}`);
   assert(p.stats.dropouts === 1, `the starve after playing counts: ${JSON.stringify(p.stats)}`);
+  globalThis.currentTime = 0;
+});
+
+// Issue 1880: a stream that has played only silence (COMI's waveOut, fed zeros between the
+// blocking network reads of its start) starving is no sound cut off; once it has played sound,
+// a starve counts.
+for (const fade of [false, true]) test(`a starve while a stream has played only silence is no dropout; after sound it is (fade ${fade})`, () => {
+  const { p, counters, out } = player(fade);
+  counters[RUNNING] = 1;
+  globalThis.currentTime = 0;
+  const run = (n) => { for (let i = 0; i < n; i++, globalThis.currentTime += 128 / 44100) p.process([], out()); };
+  for (let k = 1; k <= 3; k++) { counters[WRITE] = 16384 * k; run(200); } // zeros, starving between
+  assert(p.stats.frames > 0 && p.stats.audible === 0, `played silence: ${JSON.stringify(p.stats)}`);
+  assert(p.stats.underruns === 0 && p.stats.dropouts === 0, `silence starving: ${JSON.stringify(p.stats)}`);
+  tone(p, 3 * 4096, 4096);
+  counters[WRITE] = 16384 * 4;
+  run(200);
+  assert(p.stats.audible > 0, `played sound: ${JSON.stringify(p.stats)}`);
+  assert(p.stats.underruns > 0 && p.stats.dropouts === 1, `the starve after sound counts: ${JSON.stringify(p.stats)}`);
   globalThis.currentTime = 0;
 });
 

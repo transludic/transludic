@@ -10,6 +10,7 @@ import { setGameSize } from "./screen.js";
 import { GlJournal } from "./gljournal.js";
 import { gpuLoss, showGpuBlocked, verifyWebGL, watchRestore } from "./gpuloss.js";
 import { hasEnvParam } from "./envname.js";
+import { readPixelsInto } from "./readpixels.js";
 
 /** Time texture uploads (?env.THESEUS_GL_STATS, or UTSUSHI_GL_STATS): performance.now() around each. */
 const TEX_STATS = hasEnvParam(new URLSearchParams(location.search), "THESEUS_GL_STATS");
@@ -632,8 +633,10 @@ export class WebGL {
           p += 1;
           break;
         case 47: { // ReadPixels(x, y, width, height, format, type, at, len): into wasm memory.
+          // (A float or 10-bit target reads as FLOAT or UNSIGNED_INT_2_10_10_10_REV: readpixels.ts.)
           const at = u[p + 6]!;
-          gl.readPixels(i[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, u[p + 4]!, u[p + 5]!, u8.subarray(at, at + u[p + 7]!));
+          const err = readPixelsInto(gl, i[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, u[p + 4]!, u[p + 5]!, u8.subarray(at, at + u[p + 7]!));
+          if (err) this.log(`WebGL: readPixels(format 0x${u[p + 4]!.toString(16)}, type 0x${u[p + 5]!.toString(16)}): GL error 0x${err.toString(16)}`);
           p += 8;
           break;
         }

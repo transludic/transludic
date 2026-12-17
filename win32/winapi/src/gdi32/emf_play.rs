@@ -167,14 +167,19 @@ fn save_and_reset(
     };
     let world = init_transform(&mapping, header, rect);
     if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-        // (Wine's playback leaves the DC's layout alone.)
-        dc.mapping = gdi32::Mapping {
+        // (Wine's playback leaves the DC's layout alone; its SetMapMode(hdc, MM_TEXT) leaves
+        // an RTL DC MM_ANISOTROPIC: win32u mapping.c set_map_mode.)
+        let mut m = gdi32::Mapping {
             graphics_mode: gdi32::GM_ADVANCED,
             world,
             layout: dc.mapping.layout,
             vis_width: dc.mapping.vis_width,
             ..gdi32::Mapping::default()
         };
+        if m.layout & gdi32::LAYOUT_RTL != 0 {
+            m.mode = gdi32::MM_ANISOTROPIC;
+        }
+        dc.mapping = m;
     }
     Some(saved)
 }
@@ -368,6 +373,11 @@ fn play_record(ctx: &mut Context, hdc: HDC, ht: u32, mr: u32, handles: u32) -> b
         }
         mf::EMR_SETBKCOLOR => {
             gdi32::SetBkColor(ctx, hdc, p0);
+        }
+        mf::EMR_SETPIXELV => {
+            // ptlPixel (x, y), crColor: SetPixelV.
+            let (y, color) = (p(ctx, 1), p(ctx, 2));
+            gdi32::SetPixelV(ctx, hdc, p0 as i32, y as i32, gdi32::COLORREF(color));
         }
         EMR_SETPOLYFILLMODE => {
             gdi32::SetPolyFillMode(ctx, hdc, p0 as i32);

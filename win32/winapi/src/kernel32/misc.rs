@@ -1,9 +1,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32, stub};
-
-const ERROR_FILE_NOT_FOUND: u32 = 2;
+use crate::{Ptr, kernel32};
 
 /// The thread's last error is its TEB's LastErrorValue, as on Windows: code may read and write
 /// it there directly (Wine's own headers inline GetLastError/SetLastError that way). Builtins
@@ -54,6 +52,13 @@ pub fn flush_last_error(ctx: &mut Context) {
 /// This thread's last error (GetLastError).
 pub fn last_error() -> u32 {
     LAST_ERROR.with(|e| e.get())
+}
+
+/// Put back the last error `code` saved before a builtin that must not change it (ntdll's Nt*
+/// functions, which never set it, over kernel32 calls that do): nothing reaches the TEB.
+pub(crate) fn restore_last_error(code: u32) {
+    LAST_ERROR.with(|e| e.set(code));
+    LAST_ERROR_DIRTY.with(|d| d.set(false));
 }
 
 /// The Windows error code for a host I/O error.
@@ -343,6 +348,22 @@ pub fn VirtualAlloc(
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
     flProtect: u32,         /* PAGE_PROTECTION_FLAGS */
 ) -> u32 {
+    virtual_alloc_ex(ctx, lpAddress, dwSize, _flAllocationType, flProtect, false)
+}
+
+/// VirtualAlloc; with `new_only`, an address inside a mapping is ERROR_INVALID_ADDRESS instead
+/// of a commit there, decided under the same lock as the reservation (ntdll's
+/// NtAllocateVirtualMemory with MEM_RESERVE at an address, STATUS_CONFLICTING_ADDRESSES:
+/// xproc.rs, whose requests from a parent run on a host thread beside the guest's).
+// Wine: dlls/ntdll/unix/virtual.c allocate_virtual_memory (map_view at a taken address)
+pub(crate) fn virtual_alloc_ex(
+    ctx: &mut Context,
+    lpAddress: Ptr<()>,
+    dwSize: u32,
+    _flAllocationType: u32,
+    flProtect: u32,
+    new_only: bool,
+) -> u32 {
     // trace, not debug: allocators call this per allocation (StarCraft's Storm), and a debug line
     // is a console call on the web (a third of the demo's busy main thread in a mission).
     log::trace!(
@@ -385,21 +406,26 @@ pub fn VirtualAlloc(
         return 0;
     }
     let addr = if lpAddress.addr != 0 {
-        let inside = kernel32::mappings().find(lpAddress.addr).is_some();
+        // One lock from the check to the reservation: another thread's allocation can't land
+        // between them.
+        let mut k = kernel32::mappings();
+        let inside = k.find(lpAddress.addr).is_some();
+        if inside && new_only {
+            drop(k);
+            kernel32::set_last_error(487); // ERROR_INVALID_ADDRESS
+            return 0;
+        }
         // A commit inside a reservation must stay inside it (vprot::commit), checked before
         // anything is allocated.
         if inside && _flAllocationType & super::vprot::MEM_COMMIT != 0 {
             if let Err(e) = super::vprot::commit(lpAddress.addr, dwSize, flProtect) {
+                drop(k);
                 kernel32::set_last_error(e);
                 return 0;
             }
         }
-        let addr = virtual_alloc_at(
-            &mut ctx.memory,
-            &mut kernel32::mappings(),
-            lpAddress.addr,
-            dwSize,
-        );
+        let addr = virtual_alloc_at(&mut ctx.memory, &mut k, lpAddress.addr, dwSize);
+        drop(k);
         if !inside && addr != 0 {
             // A new reservation from the 64 KiB boundary through the last page asked for.
             let end = u64::from(lpAddress.addr)
@@ -748,28 +774,4 @@ pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
             0
         }
     }
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetPrivateProfileIntW(
-    _ctx: &mut Context,
-    _lpAppName: Ptr<u16>,
-    _lpKeyName: Ptr<u16>,
-    nDefault: i32,
-    _lpFileName: Ptr<u16>,
-) -> i32 {
-    stub!(nDefault)
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetPrivateProfileStringW(
-    _ctx: &mut Context,
-    _lpAppName: Ptr<u16>,
-    _lpKeyName: Ptr<u16>,
-    _lpDefault: Ptr<u16>,
-    _lpReturnedString: Ptr<u16>,
-    _nSize: u32,
-    _lpFileName: Ptr<u16>,
-) -> u32 {
-    stub!(ERROR_FILE_NOT_FOUND)
 }

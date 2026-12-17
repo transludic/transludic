@@ -15,6 +15,19 @@ use crate::{
 /// window DC's client area (GetClientRect's); a display DC's (GetDC(NULL), CreateDC("DISPLAY"))
 /// screen. (Wine: the DC's vis_rect, set by the window or the device.)
 pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
+    vis_rect_of(hdc, true)
+}
+
+/// The DC's whole visible rectangle, before user32's DCE cuts it (BeginPaint's update box, a
+/// GetDCEx region): what a right-to-left layout mirrors across. Wine: dlls/win32u/dce.c
+/// update_visible_region sets the DC's vis_rect to the whole client (window) rectangle
+/// (set_visible_region's win_rect); the update area only cuts the visible region, and
+/// dlls/win32u/dc.c construct_window_to_viewport mirrors across vis_rect.
+pub(crate) fn mirror_width(hdc: HDC) -> i32 {
+    vis_rect_of(hdc, false).map_or(0, |r| r.right.wrapping_sub(r.left))
+}
+
+fn vis_rect_of(hdc: HDC, dce_cut: bool) -> Option<RECT> {
     let (hwnd, display, w, h) = {
         let gdi = gdi32::lock();
         let dc = gdi.dcs.get(hdc)?;
@@ -36,6 +49,9 @@ pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
         // display-mode change), not the window table's.
         let client = crate::user32::client_rect_of(crate::user32::HWND::from_raw(hwnd));
         // Cut by user32's DCE (BeginPaint's update box, a GetDCEx region, CS_PARENTDC).
+        if !dce_cut {
+            return Some(client);
+        }
         return Some(crate::user32::dce::vis_rect(hdc, client).unwrap_or(client));
     }
     Some(full(w, h))

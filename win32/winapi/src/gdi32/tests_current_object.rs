@@ -65,3 +65,22 @@ fn default_palette_stock_and_wmf_palette() {
         },
     );
 }
+
+/// gdiobj.c test_gdi_selectobject 55-63: SelectObject(hdc, NULL) is NULL and leaves the DC; the
+/// first pen selection answers the DC's pen, the stock BLACK_PEN (dlls/win32u/dc.c
+/// set_initial_dc_state), as GetCurrentObject(OBJ_PEN) does.
+#[test]
+fn new_dc_pen_is_black_pen() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::new_dc_pen_is_black_pen"), || {
+        let mut ctx = crate::test_util::context_of(4 << 20);
+        let ctx = &mut ctx;
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        let black = gdi32::GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
+        assert_eq!(gdi32::GetCurrentObject(ctx, hdc, OBJ_PEN), black);
+        assert_eq!(gdi32::GetCurrentObject(ctx, hdc, OBJ_EXTPEN), black);
+        assert!(gdi32::SelectObject(ctx, hdc, gdi32::HGDIOBJ::null()).is_null());
+        let white = gdi32::GetStockObject(ctx, Ok(GetStockObjectArg::WHITE_PEN));
+        assert_eq!(gdi32::SelectObject(ctx, hdc, white), black);
+        assert_eq!(gdi32::SelectObject(ctx, hdc, black), white);
+    });
+}

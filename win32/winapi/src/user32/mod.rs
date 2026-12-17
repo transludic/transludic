@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod accel_tests;
 mod activate;
+pub(crate) use activate::OTHER_APP_THREAD;
 pub(crate) use activate::foreground_window;
 #[cfg(test)]
 mod activate_tests;
@@ -17,6 +18,8 @@ mod cursor_file_tests;
 pub(crate) mod dce;
 #[cfg(test)]
 mod tests_dce;
+#[cfg(test)]
+mod tests_dce_layout;
 #[cfg(test)]
 mod tests_dce_review;
 pub use dce::*;
@@ -116,6 +119,8 @@ mod tests_create_size;
 #[cfg(test)]
 mod tests_create_styles;
 #[cfg(test)]
+mod tests_cursor_info;
+#[cfg(test)]
 mod tests_cursor_thread;
 #[cfg(test)]
 mod tests_default_screen;
@@ -123,6 +128,8 @@ mod tests_default_screen;
 mod tests_dialog_canvas;
 #[cfg(test)]
 mod tests_dialog_create;
+#[cfg(test)]
+mod tests_dialog_items;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
@@ -140,6 +147,10 @@ mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_host_focus_sent;
 #[cfg(test)]
+mod tests_key_state;
+#[cfg(test)]
+mod tests_legacy_create_faked;
+#[cfg(test)]
 mod tests_load_keyboard_layout;
 #[cfg(test)]
 mod tests_menu_bar;
@@ -155,6 +166,8 @@ mod tests_msgbox_modal;
 mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_oem_wide;
+#[cfg(test)]
+mod tests_raw_input_buffer;
 #[cfg(test)]
 mod tests_rawinput;
 #[cfg(test)]
@@ -176,6 +189,8 @@ mod tests_strict_gate;
 #[cfg(test)]
 mod tests_sys_color_brush;
 #[cfg(test)]
+mod tests_thread_input;
+#[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
 mod tests_to_ascii;
@@ -192,6 +207,8 @@ mod tests_window_pos_changing;
 #[cfg(test)]
 mod tests_window_pos_client;
 #[cfg(test)]
+mod tests_wm_close;
+#[cfg(test)]
 mod tests_wm_move_client;
 #[cfg(test)]
 mod tests_wndproc_char_map;
@@ -204,6 +221,7 @@ mod tests_wsprintf_bounds;
 #[cfg(test)]
 mod tests_zorder;
 mod text;
+mod thread_input;
 #[cfg(test)]
 mod tlj_basics_tests;
 #[cfg(test)]

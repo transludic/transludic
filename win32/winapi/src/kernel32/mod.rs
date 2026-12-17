@@ -1,12 +1,14 @@
 mod apc;
 mod change;
 mod child;
+mod codepage_wine;
 mod comm;
 mod console;
 mod console_wine;
 mod cp1251;
 mod cp1252_bestfit;
 mod cp437;
+pub(crate) mod xproc;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
 mod builtin_refs;
@@ -17,6 +19,7 @@ mod datetime_format_tests;
 mod dbcs;
 #[cfg(test)]
 mod dbcs_tests;
+mod debug;
 mod dll;
 mod dosdev;
 mod env;
@@ -31,6 +34,7 @@ mod heap;
 mod hlocal;
 mod image_file;
 mod iocb;
+mod iocp;
 mod ldr;
 mod legacy;
 mod lfile;
@@ -49,6 +53,7 @@ mod nls;
 pub mod osversion;
 pub(crate) mod pipe;
 mod process;
+mod profile_wine;
 mod resource;
 mod seh;
 mod share;
@@ -60,6 +65,7 @@ mod sysmsg_data;
 mod system;
 mod thread;
 mod time;
+mod toolhelp;
 mod verify_version_wine;
 mod vista;
 pub(crate) mod vprot;
@@ -74,6 +80,7 @@ pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
+pub use debug::*;
 pub use dll::*;
 pub use dosdev::*;
 pub use env::*;
@@ -84,6 +91,7 @@ pub use fls::*;
 pub use format_msg::*;
 pub use heap::*;
 pub use iocb::*;
+pub use iocp::*;
 pub use legacy::*;
 pub use lfile::*;
 pub use load_module::*;
@@ -94,6 +102,7 @@ pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
 pub use process::*;
+pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
 pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
@@ -102,6 +111,7 @@ pub use sync::*;
 pub use system::*;
 pub use thread::*;
 pub use time::*;
+pub use toolhelp::*;
 pub use vista::*;
 pub use wide::*;
 
@@ -127,13 +137,19 @@ mod tests_cname;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
+mod tests_cpconv;
+#[cfg(test)]
 mod tests_cpsymbol;
 #[cfg(test)]
 mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;
 #[cfg(test)]
+mod tests_crysis_k32;
+#[cfg(test)]
 mod tests_datafile;
+#[cfg(test)]
+mod tests_debug_events;
 #[cfg(test)]
 mod tests_dont_resolve;
 #[cfg(test)]
@@ -145,13 +161,25 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_env_defaults;
+#[cfg(test)]
+mod tests_event_handoff;
+#[cfg(test)]
+mod tests_format_eaten;
+#[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
+mod tests_handle_info;
+#[cfg(test)]
+mod tests_heap_grow;
+#[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
+#[cfg(test)]
+mod tests_heapwalk;
 #[cfg(test)]
 mod tests_hlocal;
 #[cfg(test)]
@@ -172,6 +200,8 @@ mod tests_module_file_name;
 mod tests_mui;
 #[cfg(test)]
 mod tests_oem;
+#[cfg(test)]
+mod tests_profile_wine;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
@@ -205,6 +235,8 @@ mod tests_terminate;
 #[cfg(test)]
 mod tests_threadcp;
 #[cfg(test)]
+mod tests_thunkconnect;
+#[cfg(test)]
 mod tests_tlj3;
 #[cfg(test)]
 mod tests_tlj4;
@@ -214,6 +246,8 @@ mod tests_tlj5;
 mod tests_tlj6;
 #[cfg(test)]
 mod tests_tlj_review;
+#[cfg(test)]
+mod tests_toolhelp;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]
@@ -230,5 +264,7 @@ mod tests_vq;
 mod tests_whiteout;
 #[cfg(test)]
 mod tests_whiteout2;
+#[cfg(test)]
+mod tests_xproc;
 #[cfg(test)]
 mod wine_ported_tests;
