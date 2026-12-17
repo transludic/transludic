@@ -597,6 +597,10 @@ pub fn WaitForSingleObjectEx(
     hHandle: HANDLE,
     dwMilliseconds: u32,
     bAlertable: bool,
+    // GetCurrentThread()'s pseudo-handle waits on the calling thread, which is never signalled
+    // while it waits (Wine: kernel32 tests sync.c:1404-1409, WAIT_TIMEOUT; WaitForMultipleObjects
+    // refuses pseudo-handles, sync.c test_WaitForMultipleObjects).
+    let hHandle = super::thread::real_thread_handle(ctx, hHandle);
 ) -> u32 /* WAIT_EVENT */ {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     wait_handles_ex(ctx, &[hHandle], false, dwMilliseconds, bAlertable)
@@ -609,6 +613,7 @@ pub(crate) fn waitable(h: HANDLE) -> bool {
         .objects
         .get_mut(h)
         .is_some_and(|o| try_claim(o, 0, false).is_some())
+    let hHandle = super::thread::real_thread_handle(ctx, hHandle); // (as WaitForSingleObject)
 }
 
 pub(crate) fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {

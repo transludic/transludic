@@ -27,6 +27,16 @@ pub fn set_spawner(spawner: Spawner) {
 pub const PARENT_PID_VAR: &str = "THESEUS_PARENT_PID";
 /// This process's id as its parent reported it (PROCESS_INFORMATION.dwProcessId).
 pub const PROCESS_ID_VAR: &str = "THESEUS_PROCESS_ID";
+/// The parent's own process id (its GetCurrentProcessId), for the child's toolhelp
+/// th32ParentProcessID (Wine: kernel32 tests process.c:1258).
+pub const PARENT_PROCESS_ID_VAR: &str = "THESEUS_PARENT_PROCESS_ID";
+
+/// The id of the process that started this one (PARENT_PROCESS_ID_VAR), 0 for the first.
+pub(crate) fn parent_process_id() -> u32 {
+    host::env_var(PARENT_PROCESS_ID_VAR)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
 
 /// A child's state, shared by its process and thread handles.
 pub struct ChildState {
@@ -288,6 +298,10 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         .env("THESEUS_CMDLINE", &command_line)
         .env("THESEUS_CWD", &cwd)
         .env(PARENT_PID_VAR, std::process::id().to_string())
+        .env(
+            PARENT_PROCESS_ID_VAR,
+            super::extra::current_process_id().to_string(),
+        )
         .stdin(std::process::Stdio::null());
     pass_environment(&mut cmd, req.environment.as_deref());
     if req.flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {

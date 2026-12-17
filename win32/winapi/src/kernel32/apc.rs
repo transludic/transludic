@@ -160,7 +160,7 @@ pub fn ReadFileEx(
 
 /// The id of the thread `h` names (the calling thread's own handle included).
 pub(crate) fn thread_of(ctx: &Context, h: HANDLE) -> Option<u32> {
-    if h.to_raw() == ctx.thread_handle {
+    if h.to_raw() == ctx.thread_handle || h.to_raw() == super::thread::CURRENT_THREAD {
         return Some(ctx.thread_id);
     }
     match super::lock().objects.get(h) {
@@ -182,7 +182,7 @@ pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32
     // returns 0 for a TERMINATED thread and the queue_apc handler sets STATUS_UNSUCCESSFUL,
     // ERROR_GEN_FAILURE (31) (issue 1081).
     let ended = matches!(
-        super::lock().objects.get(hThread),
+        super::lock().objects.get(super::thread::real_thread_handle(ctx, hThread)),
         Some(super::Object::Thread(t)) if t.exit_code.is_some()
     );
     if ended {

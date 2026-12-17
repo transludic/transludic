@@ -202,6 +202,8 @@ mod tests_profile_wine;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
+mod tests_pseudo;
+#[cfg(test)]
 mod tests_qpc;
 #[cfg(test)]
 mod tests_retro;
