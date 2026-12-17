@@ -8,6 +8,8 @@ mod wave;
 pub use wave::*;
 mod misc;
 pub use misc::*;
+mod play_sound;
+pub use play_sound::*;
 mod joy;
 mod mmio;
 pub use joy::*;

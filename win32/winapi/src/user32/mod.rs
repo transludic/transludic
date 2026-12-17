@@ -302,3 +302,5 @@ mod unimpl;
 pub use unimpl::*;
 mod window_info;
 pub use window_info::*;
+mod char_buff;
+pub use char_buff::*;
