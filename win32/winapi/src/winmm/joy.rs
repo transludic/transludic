@@ -36,7 +36,7 @@ pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
     }
     if uJoyID == u32::MAX {
         // Wine answers JOYERR_NOERROR with its W caps zeroed but for szRegKey "DINPUT.DLL",
-        // converted: JOYCAPSA's szRegKey is at 112 (wMid, wPid, szPname[32], 15 UINTs).
+        // converted: JOYCAPSA's szRegKey is at 112 (wMid, wPid, szPname[32], 19 UINTs).
         const REGKEY_AT: usize = 112;
         let mut caps = vec![0u8; cbjc as usize];
         for (d, s) in caps.iter_mut().skip(REGKEY_AT).zip(b"DINPUT.DLL") {
@@ -49,6 +49,41 @@ pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
         return 0;
     }
     JOYERR_PARMS
+}
+
+/// joyGetDevCapsW: no caps pointer MMSYSERR_INVALPARAM, a size other than JOYCAPSW's or
+/// JOYCAPS2W's JOYERR_PARMS; then the caps are zeroed but for szRegKey "DINPUT.DLL" (for any id),
+/// and id ~0 is JOYERR_NOERROR, any other (no joystick in any slot) JOYERR_PARMS.
+// Wine: dlls/winmm/joystick.c joyGetDevCapsW (memset(caps, 0, size); wcscpy(szRegKey,
+// L"DINPUT.DLL") before the id is checked; id ~0 JOYERR_NOERROR; past the slots or no device
+// there JOYERR_PARMS)
+// provenance: wine-informed dlls/winmm/joystick.c joyGetDevCapsW
+#[win32_derive::dllexport]
+pub fn joyGetDevCapsW(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u32 {
+    /// sizeof(JOYCAPSW), sizeof(JOYCAPS2W); szRegKey's offset (wMid, wPid, szPname[32] WCHARs,
+    /// 19 UINTs).
+    const SIZEOF_JOYCAPSW: u32 = 728;
+    const SIZEOF_JOYCAPS2W: u32 = 776;
+    const REGKEY_AT: usize = 144;
+    if pjc == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    if cbjc != SIZEOF_JOYCAPSW && cbjc != SIZEOF_JOYCAPS2W {
+        return JOYERR_PARMS;
+    }
+    let mut caps = vec![0u8; cbjc as usize];
+    let key: Vec<u8> = "DINPUT.DLL"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (d, s) in caps.iter_mut().skip(REGKEY_AT).zip(key) {
+        *d = s;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, pjc, &caps) {
+        crate::guest::bad_pointer("joyGetDevCapsW", pjc);
+        return MMSYSERR_INVALPARAM;
+    }
+    if uJoyID == u32::MAX { 0 } else { JOYERR_PARMS }
 }
 
 /// joyGetPosEx: no info MMSYSERR_INVALPARAM; else JOYERR_PARMS (a slot past the 16, a short
@@ -149,5 +184,40 @@ mod tests {
             "joydevcaps_minus1 ret={r} regkey={regkey} pname0={pname0} xmax={xmax} oem0={oem0}"
         );
         assert!(probe.lines().any(|l| l == got), "{got}");
+
+        // joyGetDevCapsW: zeroed and szRegKey set before the id is checked.
+        assert!(probe.contains("joycaps_sizeof w=728 w2=776"));
+        let w = |ctx: &mut Context, name: &str, id: u32| {
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                caps,
+                &[0xcc; 728]
+            ));
+            let r = joyGetDevCapsW(ctx, id, caps, 728);
+            let regkey: String = char::decode_utf16(
+                (0..32)
+                    .map(|i| ctx.memory.read::<u16>(caps + 144 + i * 2))
+                    .take_while(|&c| c != 0),
+            )
+            .map(|c| c.unwrap_or('?'))
+            .collect();
+            let pname0 = ctx.memory.read::<u16>(caps + 4);
+            let xmax = ctx.memory.read::<u32>(caps + 72);
+            let oem0 = ctx.memory.read::<u16>(caps + 208);
+            let got =
+                format!("{name} ret={r} regkey={regkey} pname0={pname0} xmax={xmax} oem0={oem0}");
+            assert!(probe.lines().any(|l| l == got), "{got}");
+        };
+        w(ctx, "joydevcapsw0", 0);
+        w(ctx, "joydevcapsw_minus1", u32::MAX);
+        assert!(crate::guest::write_bytes(&mut ctx.memory, caps, &[0xcc; 8]));
+        let r = joyGetDevCapsW(ctx, 0, caps, 100);
+        let got = format!(
+            "joydevcapsw_size ret={r} pname0={}",
+            ctx.memory.read::<u16>(caps + 4)
+        );
+        assert!(probe.lines().any(|l| l == got), "{got}");
+        assert_eq!(joyGetDevCapsW(ctx, 16, caps, 728), want("joydevcapsw16"));
+        assert_eq!(joyGetDevCapsW(ctx, 0, 0, 728), want("joydevcapsw_null"));
     }
 }

@@ -63,6 +63,16 @@ fn out_obj(ctx: &mut Context, f: impl FnOnce(&mut Context, u32) -> u32) -> Optio
     .flatten()
 }
 
+/// An out-parameter call's object, or the call's own HRESULT when it failed (E_OUTOFMEMORY
+/// when there was no room for the out parameter).
+fn out_obj_hr(ctx: &mut Context, f: impl FnOnce(&mut Context, u32) -> u32) -> Result<u32, u32> {
+    with_scratch(ctx, 4, |ctx, p| match f(ctx, p) {
+        S_OK => Ok(ctx.memory.read::<u32>(p)),
+        hr => Err(hr),
+    })
+    .unwrap_or(Err(0x8007_000e))
+}
+
 fn release(ctx: &mut Context, obj: u32) {
     if obj != 0 {
         d3d9::release(ctx, obj);
@@ -189,7 +199,15 @@ pub mod ID3DXRenderToSurface {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
         note("ID3DXRenderToSurface::QueryInterface");
-        query(ctx, this, riid, out, &[IID_ID3DXRENDERTOSURFACE], AddRef)
+        query(
+            ctx,
+            this,
+            riid,
+            out,
+            &[IID_ID3DXRENDERTOSURFACE],
+            AddRef,
+            true,
+        )
     }
 
     /// ULONG ()
@@ -305,18 +323,19 @@ pub mod ID3DXRenderToSurface {
             hr = D::SetRenderTarget(ctx, dev, 0, surface);
         } else {
             (ms_type, ms_quality) = (0, 0);
-            match out_obj(ctx, |ctx, p| {
+            // The device's own failure, as Wine passes it on (issue 558).
+            match out_obj_hr(ctx, |ctx, p| {
                 D::CreateRenderTarget(ctx, dev, dw, dh, dformat, 0, 0, 0, p, 0)
             }) {
-                Some(rt) => {
+                Ok(rt) => {
                     r.render_target = rt;
                     hr = D::SetRenderTarget(ctx, dev, 0, rt);
                 }
-                None => hr = D3DERR_INVALIDCALL,
+                Err(e) => hr = e,
             }
         }
         if hr == S_OK && depth != 0 {
-            match out_obj(ctx, |ctx, p| {
+            match out_obj_hr(ctx, |ctx, p| {
                 D::CreateDepthStencilSurface(
                     ctx,
                     dev,
@@ -330,8 +349,8 @@ pub mod ID3DXRenderToSurface {
                     0,
                 )
             }) {
-                Some(ds) => r.depth_stencil = ds,
-                None => hr = D3DERR_INVALIDCALL,
+                Ok(ds) => r.depth_stencil = ds,
+                Err(e) => hr = e,
             }
         }
         if hr == S_OK {

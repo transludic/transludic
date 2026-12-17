@@ -1,4 +1,5 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+use std::sync::atomic::Ordering::Relaxed;
 use std::{cell::RefCell, rc::Rc};
 
 use runtime::*;
@@ -83,6 +84,9 @@ impl PerIface<6> {
 
 #[derive(Default)]
 pub struct DirectDraw {
+    /// Made by DirectDrawCreateEx as IDirectDraw7 (Wine: DDRAW_Create without
+    /// WINED3D_LEGACY_FFP_LIGHTING): its Direct3D devices light as d3d9's.
+    pub created_as_v7: bool,
     /// Each interface's COM pointer, 0 until it is first handed out (QueryInterface makes it).
     pub ifaces: PerIface<4>,
     /// Each interface's reference count. Wine: ddraw1_AddRef .. ddraw7_AddRef count per
@@ -95,41 +99,75 @@ pub struct DirectDraw {
     pub dest_window: u32,
     /// SetDisplayMode changed the mode (Wine: DDRAW_RESTORE_MODE).
     pub restore_mode: bool,
+    /// The display mode changed since the surfaces were last marked lost (Wine:
+    /// DDRAW_DEVICE_STATE_NOT_RESTORED): the next CreateSurface or Restore marks every surface
+    /// that can be lost as lost (surface::update_lost_surfaces).
+    pub mode_changed: bool,
     /// IDirectDraw::SetCooperativeLevel was used (Wine: DDRAW_SCL_DDRAW1).
     pub scl_ddraw1: bool,
+    /// The mode the exclusive window's activation applies again (Wine: the swapchain's
+    /// state.d3d_mode): the display mode when SetCooperativeLevel last ran (ddraw_create_swapchain)
+    /// or an exclusive primary surface was last made (ddraw_surface_create's wined3d_device_reset),
+    /// as (width, height, bits per pixel). None before either.
+    pub swapchain_mode: Option<(u32, u32, u32)>,
+    /// A SetCooperativeLevel is running (Wine: DDRAW_SCL_RECURSIVE).
+    pub scl_recursive: bool,
+    /// The exclusive window lost activation (Wine: DDRAW_DEVICE_STATE_LOST, set by
+    /// device_parent_activate(FALSE)): TestCooperativeLevel is DDERR_NOEXCLUSIVEMODE, and only
+    /// then does WM_ACTIVATEAPP(TRUE) set the mode again (methods::activate_app). An exclusive
+    /// SetCooperativeLevel or the activation clears it.
+    pub device_lost: bool,
+    /// The exclusive window was deactivated and not activated since (Wine: the swapchain's
+    /// deactivation, wined3d_swapchain_activate): WM_ACTIVATEAPP(TRUE) then sets the mode
+    /// again. Unlike device_lost, a Restore in the foreground doesn't clear it
+    /// (surface::update_lost_surfaces).
+    pub deactivated: bool,
     pub bytes_per_pixel: u32,
     pub window: Option<Rc<RefCell<user32::Window>>>,
     /// Initialize has run, or the object came from DirectDrawCreate(Ex) (Wine: DDRAW_INITIALIZED;
     /// an object CoCreateInstance made starts without it).
     pub initialized: bool,
+    /// Which object this is (each DirectDrawCreate makes a new one): its surfaces carry it, and
+    /// EnumSurfaces lists only this object's (Wine: ddraw->surface_list).
+    pub generation: u64,
+    /// The driver DirectDrawCreate(Ex) was asked for (its GUID pointer).
+    pub create_mode: CreateMode,
+}
+
+/// DirectDrawCreate's driver: the default, DDCREATE_HARDWAREONLY ((GUID *)1) or
+/// DDCREATE_EMULATIONONLY ((GUID *)2; include/ddraw.h, issue 1574). Wine: dlls/ddraw/main.c
+/// DDRAW_Create (EMULATIONONLY is WINED3D_DEVICE_TYPE_REF). What GetCaps reports for each
+/// follows Windows (ddraw/tests test_caps): a hardware-only object has no HEL surface caps, an emulation-only one no HAL
+/// caps, and puts its Z buffers in system memory, without 24-bit ones.
+#[derive(Default, Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CreateMode {
+    #[default]
+    Default,
+    HardwareOnly,
+    EmulationOnly,
 }
 
 impl DirectDraw {
     pub fn set_cooperative_level(&mut self, _hwnd: HWND, flags: u32) {
         self.cooperative_level = flags;
+        // Wine: ddraw_set_cooperative_level: exclusive_ddraw is the object that last asked for
+        // DDSCL_EXCLUSIVE, cleared when that object leaves it.
+        if flags & 0x10 != 0 {
+            EXCLUSIVE_DDRAW.store(self.generation, Relaxed);
+        } else {
+            let _ = EXCLUSIVE_DDRAW.compare_exchange(self.generation, 0, Relaxed, Relaxed);
+        }
         // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
         // read the video memory), there is none to keep: the display stays the desktop's.
         self.window = user32::state().window.borrow().clone();
     }
 
-    /// The display mode as (width, height, bytes per pixel): the window's size (the window is
-    /// the display), which before SetCooperativeLevel is the host window's, or the desktop's
-    /// (640x480, as user32's GetSystemMetrics) before there is one. `bytes_per_pixel` starts as
-    /// 4 (32 bpp) until SetDisplayMode changes it.
+    /// The display mode as (width, height, bytes per pixel): user32's (ChangeDisplaySettings'
+    /// or SetDisplayMode's, else the registry's, THESEUS_SCREEN), not the window's size. Wine:
+    /// dlls/ddraw/ddraw.c ddraw7_GetDisplayMode (wined3d_output_get_display_mode).
     pub fn display_mode(&self) -> (u32, u32, u32) {
-        let size = |w: &Rc<RefCell<user32::Window>>| {
-            let w = w.borrow();
-            (w.width, w.height)
-        };
-        let (width, height) = match &self.window {
-            Some(window) => size(window),
-            None => user32::state()
-                .window
-                .borrow()
-                .as_ref()
-                .map_or((640, 480), size),
-        };
-        (width, height, self.bytes_per_pixel)
+        let (width, height, bpp) = user32::display_mode();
+        (width, height, bpp >> 3)
     }
 }
 
@@ -280,6 +318,10 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
         _ => None,
     };
     let Some(want) = want else {
+        // IDirect3DTexture(2) and version 1 devices: d3dim's, through the bridge.
+        if let Some(hr) = crate::d3dim::bridge::surface_qi(ctx, this, riid, out) {
+            return crate::d3dim::bridge::to_dd(hr);
+        }
         if name != Some("IID_IDirectDrawColorControl") {
             crate::faked::qi_refused(&ctx.memory, "ddraw", iface.name(), riid);
         }
@@ -305,19 +347,57 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
 /// When no interface has one left the surface is freed (ddraw_surface_release_iface), and a
 /// flipping chain dies with its root: the chain's reference on the attached (back buffer)
 /// surface is dropped too, freeing it unless the program still holds one (from
-/// GetAttachedSurface, which adds one, as real DirectDraw does).
+/// GetAttachedSurface, which adds one, as real DirectDraw does). A mipmap's sublevels and a
+/// cube map's other faces go with their root whatever the program still holds on them (Wine:
+/// ddraw_surface_cleanup destroys the implicit complex children; dsurface.c CubeMapTest:635
+/// finds none left after the root's release although CubeTestLvl2Enum kept references).
 pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
+    release_surface_as(ctx, addr, false)
+}
+
+/// release_surface; `force`: `addr`'s surface is freed whatever references it has left (a
+/// sublevel or face going with its root).
+fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
     let mut result = None;
     let mut next = Some(addr);
+    let mut force = force;
+    // Past the first surface: a chain member going with its root (`next`).
+    let mut chained = false;
     while let Some(addr) = next.take() {
         let (remaining, iface_left) = {
             let Some((surface, iface)) = surface_of(addr) else {
                 break;
             };
             let mut surface = surface.borrow_mut();
+            if std::mem::take(&mut force) {
+                surface.refs = 1;
+                surface.iface_refs.0.fill(0);
+                surface.iface_refs.set(iface, 1);
+            }
+            if std::mem::take(&mut chained) {
+                // DeleteAttachedSurface's extra references are not the program's: only those
+                // it took keep a back buffer alive past its root (b70f9d61).
+                let extra = std::mem::take(&mut surface.detach_extra);
+                let mut dropped = 0u32;
+                for (r, n) in surface.iface_refs.0.iter_mut().zip(extra.0) {
+                    let n = n.min(*r);
+                    *r = r.saturating_sub(n);
+                    dropped = dropped.saturating_add(n);
+                }
+                surface.refs = surface.refs.saturating_sub(dropped);
+            }
             surface.refs = surface.refs.saturating_sub(1);
             let r = surface.iface_refs.at(iface).saturating_sub(1);
             surface.iface_refs.set(iface, r);
+            // A Release by the program uses up the extra references first: they cannot exceed
+            // what is left on the interface, less the chain's own reference on the one the
+            // surface was created as.
+            let chain_ref = u32::from(surface.version == iface && surface.primary.is_some());
+            let extra = surface
+                .detach_extra
+                .at(iface)
+                .min(r.saturating_sub(chain_ref));
+            surface.detach_extra.set(iface, extra);
             (surface.refs, r)
         };
         result.get_or_insert(iface_left);
@@ -346,9 +426,16 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         if let Some(dc) = dc {
             gdi32::lock().release_dc(dc);
         }
-        // The primary is gone: the window's GDI frames are shown again (Window::flush).
+        // The primary is gone: the window's GDI frames are shown again (Window::flush), unless
+        // another live surface still shows on that window (a second primary).
         if let Target::Window(window) = &surface.target {
-            window.borrow_mut().ddraw_primary = false;
+            let other = state().surf.borrow().values().any(|s| {
+                s.try_borrow()
+                    .is_ok_and(|s| matches!(&s.target, Target::Window(w) if Rc::ptr_eq(w, window)))
+            });
+            if !other {
+                window.borrow_mut().ddraw_primary = false;
+            }
         }
         // Games recreate surfaces when changing screens, so returning the
         // pixels keeps the heap from growing without bound.
@@ -376,8 +463,13 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             let mut attached = attached.borrow_mut();
             attached.primary = None;
             next = Some(attached.addr);
+            force = attached.desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL != 0;
+            chained = true;
         }
+        let gone_addr = surface.addr;
         drop(surface);
+        // Its Direct3D side (GPU copy, texture interfaces, a version 1 device) goes too.
+        crate::d3dim::bridge::released(ctx, gone_addr);
         crate::ddraw::surface::drop_private_data(ctx, private);
         // A cube map's other faces (each with its mip chain) go with the root.
         for f in faces {
@@ -386,14 +478,22 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
                 f.primary = None;
                 f.addr
             };
-            release_surface(ctx, addr);
+            release_surface_as(ctx, addr, true);
         }
         // Explicitly attached surfaces lose the reference the attachment held.
         for e in explicit {
             let by = {
                 let mut e = e.borrow_mut();
-                e.primary = None;
-                e.attached_by.take()
+                match e.extra_parents.iter().position(|x| x.1 == gone_addr) {
+                    // A further render target of a Z-buffer: its own attachment goes.
+                    Some(i) => Some(e.extra_parents.remove(i).2),
+                    None => {
+                        e.primary = None;
+                        let by = e.attached_by.take();
+                        crate::ddraw::surface::promote_extra_parent(&mut e);
+                        by
+                    }
+                }
             };
             if let Some(by) = by {
                 release_surface(ctx, by);
@@ -401,6 +501,17 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         }
     }
     result.unwrap_or(0)
+}
+
+/// A new surface's row pitch: rows are aligned to 8 bytes, in video and in system memory.
+/// Wine: dlls/ddraw/ddraw_private.h DDRAW_STRIDE_ALIGNMENT (8, the wined3d device's surface
+/// alignment; wined3d/utils.c wined3d_format_calculate_pitch); ddraw/tests ddraw1-7.c
+/// test_create_surface_pitch: a 63-pixel X8R8G8B8 surface has pitch 0x100 in video memory and
+/// in system memory from 32-bit ddraw (pitch_out32; the 0xfc of system memory is 64-bit
+/// ddraw's pitch_out64, issues 1457 and 1578). Blits, locks, fills, GetDC, presenting and the
+/// d3dim copies all step rows by the pitch (Surface::stride).
+pub fn surface_pitch(width: u32, bytes_per_pixel: u32) -> u32 {
+    width.saturating_mul(bytes_per_pixel).saturating_add(7) & !7
 }
 
 #[derive(Clone, Copy)]
@@ -417,7 +528,7 @@ const DDSCAPS2_CUBEMAP: u32 = 0x200;
 const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0xfc00;
 const DDSCAPS2_TEXTUREMANAGE: u32 = 0x10;
 const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x20000;
-const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x10000;
+pub(crate) const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x10000;
 
 /// Whether surfaces of this pixel format can be made here: 8-bit palette-indexed, and RGB at
 /// 16, 24 and 32 bits (what Surface::to_rgba converts), as Wine's
@@ -437,6 +548,34 @@ pub fn format_supported(pf: &DDPIXELFORMAT) -> bool {
 }
 
 const DDPF_ZBUFFER: u32 = 0x400;
+
+/// A DXTn level's row pitch: the 4x4 blocks across (a partial block counts whole) times a
+/// block's bytes (Wine: dlls/wined3d/utils.c wined3d_format_calculate_pitch, row_pitch =
+/// blocks across x block_byte_count).
+fn dxt_pitch(width: u32, block: u32) -> u32 {
+    width.div_ceil(4).saturating_mul(block)
+}
+
+/// A DXTn level's bytes, its DDSD_LINEARSIZE: the row pitch times the 4x4 block rows (Wine:
+/// wined3d_format_calculate_pitch, slice_pitch = row_pitch x blocks down, which
+/// ddraw_texture_init reports as each level's dwLinearSize).
+fn dxt_linear_size(width: u32, height: u32, block: u32) -> u32 {
+    dxt_pitch(width, block).saturating_mul(height.div_ceil(4))
+}
+
+/// The bytes of a 4x4 block of a DXTn FourCC format (DXT1 8, DXT2-5 16), else None.
+pub(crate) fn dxt_block_bytes(pf: &DDPIXELFORMAT) -> Option<u32> {
+    const DDPF_FOURCC: u32 = 0x4;
+    if pf.dwFlags & DDPF_FOURCC == 0 {
+        return None;
+    }
+    match &pf.dwFourCC.to_le_bytes() {
+        b"DXT1" => Some(8),
+        b"DXT2" | b"DXT3" | b"DXT4" | b"DXT5" => Some(16),
+        _ => None,
+    }
+}
+
 const DDPF_STENCILBUFFER: u32 = 0x4000;
 
 /// A Z buffer format's bytes per pixel, or None for one Wine has no format for. Wine:
@@ -480,9 +619,14 @@ pub fn create_surface_chain(
     if outer != 0 {
         return Err(DD::CLASS_E_NOAGGREGATION);
     }
-    let Some((coop, mode)) = state()
+    // Wine: dlls/ddraw/surface.c ddraw_surface_create: ddraw_update_lost_surfaces before the
+    // new surface joins the list (this object's surfaces made before its mode change are lost).
+    if let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) {
+        crate::ddraw::surface::update_lost_surfaces(generation);
+    }
+    let Some((coop, mode, create_mode)) = state()
         .get_ddraw(this)
-        .map(|dd| (dd.cooperative_level, dd.display_mode()))
+        .map(|dd| (dd.cooperative_level, dd.display_mode(), dd.create_mode))
     else {
         return Err(DD::ERR_INVALIDOBJECT);
     };
@@ -509,7 +653,16 @@ pub fn create_surface_chain(
         if caps2(&desc) & DDSCAPS2_CUBEMAP != 0 {
             return Err(DD::ERR_INVALIDPARAMS);
         }
-        if has(&desc, DDSCAPS::TEXTURE) {
+        // Windows makes a flippable texture chain (ddraw1.c test_flip 5500, ddraw2.c 6059,
+        // ddraw4.c 7719, ddraw7.c 7794, all todo_wine: Wine's ddraw_surface_create refuses it
+        // with DDERR_INVALIDCAPS, "Flippable textures not implemented"). It is an ordinary
+        // chain here: Flip rotates the pixels and the d3dim bridge's GPU copies with them.
+        // A mipmapped one stays refused, as Wine.
+        if has(&desc, DDSCAPS::TEXTURE) && has(&desc, DDSCAPS::MIPMAP) {
+            crate::faked::faked!(
+                "ddraw",
+                "CreateSurface: a flippable mipmapped texture is refused (DDERR_INVALIDCAPS, as Wine; Windows may make it)"
+            );
             return Err(DD::ERR_INVALIDCAPS);
         }
     } else if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
@@ -603,9 +756,43 @@ pub fn create_surface_chain(
         desc.dwFlags.insert(DDSD::MIPMAPCOUNT);
     }
     let supported = format_supported(&desc.ddpfPixelFormat);
+    // An emulation-only object's Z buffers live in system memory, and it has no 24-bit one
+    // (Windows, ddraw/tests ddraw1.c test_caps: 16 and 32 bits S_OK with SYSTEMMEMORY|ZBUFFER,
+    // 24 DDERR_INVALIDPIXELFORMAT; Wine's REF device todo's both). Other surfaces are placed
+    // as on a default object.
+    let emulated_z = create_mode == CreateMode::EmulationOnly
+        && desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0;
+    if emulated_z
+        && desc.ddpfPixelFormat.dwFlags & DDPF_STENCILBUFFER == 0
+        && desc.ddpfPixelFormat.dwRGBBitCount == 24
+    {
+        return Err(DD::ERR_INVALIDPIXELFORMAT);
+    }
+    let dxt = dxt_block_bytes(&desc.ddpfPixelFormat);
+    if dxt.is_some() {
+        // No DXTn format is advertised for textures (EnumTextureFormats) or overlays, so one
+        // the driver would place, in video memory or managed is DDERR_INVALIDPARAMS; in system
+        // memory it is made when it is whole 4x4 blocks, else DDERR_INVALIDPARAMS (Windows,
+        // ddraw4.c test_block_formats_creation:6615).
+        let aligned = desc.dwWidth & 3 == 0 && desc.dwHeight & 3 == 0;
+        if !has(&desc, DDSCAPS::SYSTEMMEMORY) || !aligned {
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
+        if desc.dwFlags.contains(DDSD::LPSURFACE) {
+            crate::faked::faked!(
+                "ddraw",
+                "CreateSurface: a DXTn surface in the program's memory is refused (DDERR_INVALIDPARAMS)"
+            );
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
+        crate::faked::faked!(
+            "ddraw",
+            "CreateSurface: DXTn system-memory surfaces hold their blocks but are never decoded (draws sample nothing from them; Blt sees raw bytes)"
+        );
+    }
     if caps(&desc) & vs == 0 {
         if caps2(&desc) & managed == 0 {
-            if supported {
+            if supported && !emulated_z {
                 desc.ddsCaps.dwCaps.insert(DDSCAPS::VIDEOMEMORY);
             } else {
                 desc.ddsCaps.dwCaps.insert(DDSCAPS::SYSTEMMEMORY);
@@ -645,7 +832,7 @@ pub fn create_surface_chain(
     {
         return Err(DD::ERR_NOCOLORKEYHW);
     }
-    if !supported {
+    if !supported && dxt.is_none() {
         // A format this device can't hold or show (FourCC, depth, luminance ..): Wine makes it
         // in system memory through wined3d. Refused, and logged.
         crate::faked::faked!(
@@ -657,18 +844,35 @@ pub fn create_surface_chain(
     let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
         .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
         .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
-    // The pitch is the row's bytes: every blit and lock here assumes rows that touch. (Wine's
-    // wined3d aligns rows to DDRAW_PITCH_ALIGNMENT, 8 bytes; the same for the widths games use,
-    // multiples of 8 pixels.)
-    let pitch = desc.dwWidth.saturating_mul(bytes_per_pixel);
-    if !desc.dwFlags.contains(DDSD::LPSURFACE) {
+    // A DXTn surface: a byte a pixel at most (DXT1 half that), so a byte a pixel holds it.
+    let bytes_per_pixel = if dxt.is_some() { 1 } else { bytes_per_pixel };
+    let pitch = surface_pitch(desc.dwWidth, bytes_per_pixel);
+    if let Some(block) = dxt {
+        // Wine: dlls/ddraw/surface.c ddraw_texture_init: a compressed format's description
+        // has DDSD_LINEARSIZE, the blocks' bytes (ddraw4.c test_block_formats_creation 6669-6675).
+        desc.lPitch_dwLinearSize = dxt_linear_size(desc.dwWidth, desc.dwHeight, block);
+    } else if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
+    } else {
+        // Wine: dlls/ddraw/surface.c ddraw_texture_init, "Validate the pitch": a program's
+        // memory needs a pitch of at least the row's bytes, a multiple of 4 (ddraw7.c
+        // test_create_surface_pitch tests 10-12: 0xfe and 0xf8 are DDERR_INVALIDPARAMS for a
+        // 63-pixel 32-bit row, 0xfc is accepted; issue 1578).
+        let p = desc.lPitch_dwLinearSize;
+        if p < desc.dwWidth.saturating_mul(bytes_per_pixel) || p & 3 != 0 {
+            return Err(DD::ERR_INVALIDPARAMS);
+        }
     }
     // Wine: dlls/ddraw/surface.c ddraw_texture_init: every level's description has DDSD_PITCH
     // (and not DDSD_LINEARSIZE) for an uncompressed format. Without it a DDSURFACEDESC
     // (IDirectDrawSurface..3's Lock and GetSurfaceDesc, DDSD2_to_DDSD) carries no pitch.
-    desc.dwFlags.insert(DDSD::PITCH);
-    desc.dwFlags.remove(DDSD::LINEARSIZE);
+    if dxt.is_some() {
+        desc.dwFlags.insert(DDSD::LINEARSIZE);
+        desc.dwFlags.remove(DDSD::PITCH);
+    } else {
+        desc.dwFlags.insert(DDSD::PITCH);
+        desc.dwFlags.remove(DDSD::LINEARSIZE);
+    }
     let is_primary = has(&desc, DDSCAPS::PRIMARYSURFACE);
     let back_count = if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
         desc.dwBackBufferCount_dwDepth
@@ -676,6 +880,10 @@ pub fn create_surface_chain(
         0
     };
     let mut dd = state().get_ddraw(this).ok_or(DD::ERR_INVALIDOBJECT)?;
+    if is_primary && dd.cooperative_level & crate::ddraw::methods::DDSCL_EXCLUSIVE != 0 {
+        // Wine: ddraw_surface_create resets the device to the current mode (d3d_mode).
+        dd.swapchain_mode = Some(crate::user32::display_mode());
+    }
     let window = dd.window.clone();
     let params = SurfaceParams {
         iface,
@@ -698,6 +906,12 @@ pub fn create_surface_chain(
         if desc.dwFlags.contains(DDSD::LPSURFACE) {
             r.pixels = Some(desc.lpSurface);
             r.user_memory = true;
+            // The surface's description has neither (Wine: ddraw_texture_init clears
+            // DDSD_LPSURFACE and lpSurface on every level; ddraw7.c test_create_surface_pitch:
+            // GetSurfaceDesc flags DDSD_PITCH only, lpSurface NULL; issue 1578). Lock hands out
+            // the memory.
+            r.desc.dwFlags.remove(DDSD::LPSURFACE);
+            r.desc.lpSurface = 0;
         }
         if desc.dwFlags.contains(DDSD::CKSRCBLT) {
             r.src_color_key = Some(ColorKey {
@@ -861,7 +1075,11 @@ impl LevelMaker {
             let mut d = r.desc.clone();
             d.dwWidth = w;
             d.dwHeight = h;
-            d.lPitch_dwLinearSize = w.saturating_mul(self.bytes_per_pixel);
+            d.lPitch_dwLinearSize = match dxt_block_bytes(&d.ddpfPixelFormat) {
+                // Each level's own blocks (Wine: ddraw_texture_init, the level's slice pitch).
+                Some(block) => dxt_linear_size(w, h, block),
+                None => surface_pitch(w, self.bytes_per_pixel),
+            };
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
             if d.ddsCaps.dwCaps.contains(DDSCAPS::MIPMAP) {
@@ -957,6 +1175,7 @@ impl DirectDraw {
             version: params.iface,
             dd_version: 1,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ddraw_generation: self.generation,
             desc: DDSURFACEDESC2 {
                 dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
                 dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PIXELFORMAT | DDSD::CAPS | DDSD::PITCH,
@@ -971,12 +1190,17 @@ impl DirectDraw {
             holder: None,
             user_memory: false,
             locked: false,
+            lock_readonly: false,
+            is_lost: false,
+            mode_format: None,
             lod: 0,
             priority: 0,
             private: Default::default(),
             overlay: None,
             explicit: Vec::new(),
+            extra_parents: Vec::new(),
             attached_by: None,
+            detach_extra: PerIface::default(),
             ring_root: None,
             faces: Vec::new(),
             flip_next: None,
@@ -995,6 +1219,7 @@ impl DirectDraw {
             dst_color_key: None,
             screen: None,
             shown: None,
+            held: false,
         }));
         state().surf.borrow_mut().insert(addr, surf.clone());
         surf
@@ -1027,6 +1252,23 @@ impl ColorKey {
     pub fn matches(&self, pixel: u32) -> bool {
         (self.low..=self.high).contains(&pixel)
     }
+
+    /// The source-key test: the pixel masked to its colour channels, so an X (or A) byte
+    /// never stops a match. Wine: dlls/wined3d/surface.c surface_cpu_blt keymask
+    /// (0xff at 8 bpp, else the format's R|G|B masks; the key itself is not masked).
+    pub fn matches_masked(&self, pixel: u32, mask: u32) -> bool {
+        (self.low..=self.high).contains(&(pixel & mask))
+    }
+}
+
+/// The mask surface_cpu_blt applies to source pixels before the source colour-key test.
+/// Wine: dlls/wined3d/surface.c surface_cpu_blt (bpp == 1: 0xff; else get_color_masks R|G|B).
+pub fn color_key_mask(bytes_per_pixel: u32, pf: &DDPIXELFORMAT) -> u32 {
+    if bytes_per_pixel == 1 {
+        0xff
+    } else {
+        pf.dwRBitMask | pf.dwGBitMask | pf.dwBBitMask
+    }
 }
 
 pub struct Surface {
@@ -1049,6 +1291,8 @@ pub struct Surface {
     pub dd_version: u32,
     /// Creation order (EnumSurfaces walks surfaces in it).
     pub serial: u64,
+    /// The DirectDraw object that made it (DirectDraw::generation).
+    pub ddraw_generation: u64,
     /// The surface's description as completed at creation (Wine: surface_desc): caps, pixel
     /// format, pitch ..
     pub desc: DDSURFACEDESC2,
@@ -1059,6 +1303,18 @@ pub struct Surface {
     pub user_memory: bool,
     /// Between Lock and Unlock.
     pub locked: bool,
+    /// That Lock was DDLOCK_READONLY: its Unlock leaves the GPU copy current (Wine: a
+    /// read-only map invalidates no location).
+    pub lock_readonly: bool,
+    /// Lost to a display mode change until Restore (Wine: surface->is_lost; see
+    /// DirectDraw::mode_changed and surface::is_lost).
+    pub is_lost: bool,
+    /// The display format a SetDisplayMode gave this primary while it was alive (Wine:
+    /// ddraw7_SetDisplayMode rewrites ddraw->primary's ddpfPixelFormat after resizing the
+    /// swapchain to the new format). The pixels here keep the
+    /// format they were made in (`desc`). GetSurfaceDesc reports it; Lock doesn't, as such a
+    /// primary is lost (DDERR_SURFACELOST) and Restore refuses it (DDERR_WRONGMODE).
+    pub mode_format: Option<DDPIXELFORMAT>,
     /// SetLOD's and SetPriority's values (managed textures).
     pub lod: u32,
     pub priority: u32,
@@ -1070,6 +1326,18 @@ pub struct Surface {
     /// on the interface it was attached through (`attached_by`).
     pub explicit: Vec<Rc<RefCell<Surface>>>,
     pub attached_by: Option<u32>,
+    /// A Z-buffer's attachments after the first (`primary`, `attached_by`): Windows lets one
+    /// Z-buffer serve several render targets (ddraw2.c test_edge_antialiasing 12379, ddraw4.c
+    /// 14504; todo_wine, Wine's first_attached check refuses it). Each is the surface it is
+    /// attached to (and that surface's `addr`) and the interface that attached it, which holds
+    /// a reference.
+    pub extra_parents: Vec<(std::rc::Weak<RefCell<Surface>>, u32, u32)>,
+    /// References DeleteAttachedSurface added on this surface as the ring's next (Windows'
+    /// extra reference, surface::delete_attached_surface_inner), by interface. The program
+    /// never took them, so its flip chain's root still frees an implicit back buffer holding
+    /// them (ddraw1.c test_surface_attachment 6508; Wine ddraw_surface_cleanup):
+    /// release_surface_as discounts them there. A Release by the program uses them up first.
+    pub detach_extra: PerIface<6>,
     /// A flip chain's last back buffer: the front buffer, the chain's next after it (Wine:
     /// ddraw_surface_create sets the last surface's complex_array[0] to the root, closing the
     /// ring). Weak: the front buffer owns the chain.
@@ -1103,8 +1371,11 @@ pub struct Surface {
     /// Pixel values that read as transparent when this surface is the source
     /// of a blit — how sprites get their transparent background.
     pub src_color_key: Option<ColorKey>,
-    /// Pixel values that may be overwritten when this surface is the
-    /// destination of a blit.
+    /// The last DESTBLT key set on this surface. Clearing the key (SetColorKey NULL) only
+    /// drops DDSD_CKDESTBLT from `desc` and keeps this value: a DDBLT_KEYDEST blit takes its
+    /// key from the *source* surface, still using it after it was cleared (Wine:
+    /// dlls/wined3d/cs.c wined3d_cs_exec_set_color_key keeps async.dst_blt_color_key;
+    /// ddraw/tests/ddraw1.c test_ck_operation "It uses the old key from the src surface").
     pub dst_color_key: Option<ColorKey>,
 
     /// The host texture a primary surface's own pixels are shown through (see `present`).
@@ -1112,16 +1383,47 @@ pub struct Surface {
     /// The palettized pixels and palette last shown through `screen`, kept under
     /// THESEUS_PACE_2D to skip showing the same frame again (pace::unchanged).
     pub shown: Option<Vec<u8>>,
+    /// A write to this primary not yet sent to the host (see `present`).
+    pub held: bool,
 }
 
 impl Surface {
+    /// The description GetSurfaceDesc hands out: `desc`, with the display format a mode change
+    /// gave a primary (see `mode_format`). Lock hands out `desc`, the format of its pixels.
+    pub fn reported_desc(&self) -> DDSURFACEDESC2 {
+        let mut d = self.desc.clone();
+        if let Some(pf) = &self.mode_format {
+            d.ddpfPixelFormat = pf.clone();
+        }
+        d
+    }
+
     /// The bytes from one row to the next: the description's pitch (SetSurfaceDesc may give one
     /// wider than the row, kept as Wine keeps it: dlls/wined3d/texture.c
     /// wined3d_texture_update_desc), else the row's bytes.
+    /// A DXTn surface's description holds its linear size there, not a pitch: its rows are
+    /// rows of 4x4 blocks (dxt_pitch; see `rows`).
     pub fn stride(&self) -> u32 {
+        if let Some(block) = self.dxt_block() {
+            return dxt_pitch(self.width, block);
+        }
         match self.desc.lPitch_dwLinearSize {
             0 => self.width.saturating_mul(self.bytes_per_pixel),
             p => p,
+        }
+    }
+
+    /// A DXTn surface's 4x4 block bytes (DXT1 8, DXT2-5 16), else None.
+    pub fn dxt_block(&self) -> Option<u32> {
+        dxt_block_bytes(&self.desc.ddpfPixelFormat)
+    }
+
+    /// The rows of `stride()` bytes the pixels take: the height, for a DXTn surface its 4x4
+    /// block rows (Wine: slice_pitch = row_pitch x blocks down).
+    pub fn rows(&self) -> u32 {
+        match self.dxt_block() {
+            Some(_) => self.height.div_ceil(4),
+            None => self.height,
         }
     }
 
@@ -1129,14 +1431,15 @@ impl Surface {
         match self.pixels {
             Some(addr) => addr,
             None => {
-                let size = self
-                    .width
-                    .saturating_mul(self.height)
-                    .saturating_mul(self.bytes_per_pixel);
+                // Rows a pitch apart (surface_pitch), a DXTn surface's block rows.
+                let size = self.stride().saturating_mul(self.rows());
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
-                // scribble on pixels so we can see it
+                // A new surface reads as zeros, as on Windows and Wine (ddraw1.c
+                // test_cross_device_blt 11465-11480: an untouched surface's pixel is 0; Wine's
+                // wined3d allocates its system memory zeroed). It used to be scribbled with 0x8f
+                // (issue 1582).
                 if let Some(px) = crate::guest::bytes_mut(mem, addr, size as usize) {
-                    px.fill(0x8F);
+                    px.fill(0);
                 }
                 self.pixels = Some(addr);
                 addr
@@ -1148,7 +1451,10 @@ impl Surface {
         match self.target {
             // Writes to the primary surface go straight to the screen.
             Target::Window(_) => self.present(mem),
-            Target::Texture(_) => self.update_texture(mem, &None),
+            // An offscreen surface's host texture is shown by nothing: a Flip rotates the guest
+            // pixels and the primary presents its own (Surface::present reads them), so
+            // converting and uploading it on every Unlock only cost time (issue 0926).
+            Target::Texture(_) => {}
             Target::None => {}
         }
     }
@@ -1162,12 +1468,8 @@ impl Surface {
         mem: &'a Memory,
         palette: &Option<Rc<RefCell<Palette>>>,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
-        let addr = self.pixels?;
-        let size = self
-            .width
-            .saturating_mul(self.height)
-            .saturating_mul(self.bytes_per_pixel);
-        let pixels = crate::guest::bytes(mem, addr, size as usize)?;
+        let pixels = self.packed_pixels(mem)?;
+        let pixels: &[u8] = &pixels;
         Some(match self.bytes_per_pixel {
             1 => {
                 let palette = palette.as_ref()?;
@@ -1260,7 +1562,6 @@ impl Surface {
         if self.bytes_per_pixel != 1 {
             return self.to_rgba(mem, palette).map(Frame::Rgba);
         }
-        let addr = self.pixels?;
         let mut colors = [0u8; 1024];
         let palette = palette.as_ref()?.borrow();
         for (i, c) in colors.chunks_exact_mut(4).enumerate() {
@@ -1270,14 +1571,34 @@ impl Surface {
             }
         }
         drop(palette);
-        let pixels =
-            crate::guest::bytes(mem, addr, self.width.saturating_mul(self.height) as usize)?;
+        let pixels = self.packed_pixels(mem)?;
         Some(Frame::Indexed(pixels, colors))
+    }
+
+    /// The pixels with rows that touch (width * bytes per pixel each): borrowed when the pitch
+    /// is the row's bytes, else copied row by row (an aligned video-memory pitch, or a program's
+    /// own SetSurfaceDesc pitch).
+    fn packed_pixels<'a>(&self, mem: &'a Memory) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let addr = self.pixels?;
+        let row = self.width.saturating_mul(self.bytes_per_pixel) as usize;
+        let stride = self.stride() as usize;
+        let height = self.rows() as usize;
+        if stride == row {
+            return crate::guest::bytes(mem, addr, row.saturating_mul(height)).map(Into::into);
+        }
+        let mut packed = Vec::with_capacity(row.saturating_mul(height));
+        for y in 0..height {
+            let at = (addr as usize).wrapping_add(y.wrapping_mul(stride));
+            packed.extend_from_slice(crate::guest::bytes(mem, at as u32, row)?);
+        }
+        Some(packed.into())
     }
 
     // App can write pixels to back buffer but attach palette to front buffer,
     // so take palette as an argument.
     fn update_texture(&mut self, mem: &mut Memory, palette: &Option<Rc<RefCell<Palette>>>) {
+        #[cfg(test)]
+        TEXTURE_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, palette) else {
             return;
         };
@@ -1291,31 +1612,86 @@ impl Surface {
     /// Present this surface's own pixel buffer to the window it targets, used
     /// when an app draws directly to the primary surface (via Lock or Blt)
     /// instead of flipping, or changes its palette. No-op for non-primary surfaces.
+    ///
+    /// Windows has no present for such a primary: the display scans the surface out at its
+    /// refresh, so every write between two refreshes shows at once, and a write costs the
+    /// program no more than the write itself. Here the host is sent the frame at most once
+    /// per PRIMARY_PRESENT_MS; a write sooner than that is held (`held`) and sent at the
+    /// program's next look for messages or wait, at a clock read once the interval has passed
+    /// (flush_held_presents), or by its next write after the interval. Abe's Oddysee doubles
+    /// its movie's lines with 240 BltFasts on the primary per frame (issue 1607): sent one by
+    /// one they showed half-doubled frames and slowed the movie below its sound. The frame
+    /// count (scripts, THESEUS_EXIT_AFTER_FRAMES, shots) still counts every write.
     pub fn present(&mut self, mem: &mut Memory) {
+        let Target::Window(_) = &self.target else {
+            return;
+        };
+        #[cfg(test)]
+        PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // THESEUS_PACE_2D: the palettized frame shown last again is no frame (pace::unchanged).
+        if self.bytes_per_pixel == 1 && crate::pace::on() {
+            if let Some(Frame::Indexed(pixels, colors)) = self.frame(mem, &self.palette) {
+                if crate::pace::unchanged(&mut self.shown, &pixels, &colors) {
+                    host::heartbeat();
+                    crate::idle::progress(crate::idle::Progress::Frame);
+                    crate::pace::presented();
+                    return;
+                }
+            }
+        }
+        if present_due() {
+            self.show(mem);
+        } else {
+            self.held = true;
+            HELD.store(true, Relaxed);
+        }
+        crate::idle::progress(crate::idle::Progress::Frame);
+        crate::pace::presented();
+        let (width, height) = (self.width, self.height);
+        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
+    }
+
+    /// Send this primary's pixels to the host now (see `present`).
+    fn show(&mut self, mem: &mut Memory) {
+        self.held = false;
         let Target::Window(window) = &self.target else {
             return;
         };
+        LAST_PRESENT.store(present_clock() as u64, Relaxed);
+        #[cfg(test)]
+        HOST_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
-        if let Frame::Indexed(pixels, colors) = &frame {
-            if crate::pace::unchanged(&mut self.shown, pixels, colors) {
-                host::heartbeat();
-                crate::idle::progress(crate::idle::Progress::Frame);
-                crate::pace::presented();
-                return;
-            }
-        }
         let (width, height) = (self.width, self.height);
+        // A windowed (DDSCL_NORMAL) primary: the canvas shows the host client area's part of
+        // the screen, from its screen origin (user32 canvas_origin).
+        let origin = {
+            let w = window.borrow();
+            crate::user32::canvas_origin_of(w.hwnd.to_raw(), w.mode_canvas)
+        };
+        let frame = match super::present_origin::shift(origin) {
+            Some((ox, oy)) => {
+                let (w, h) = (width as usize, height as usize);
+                match frame {
+                    Frame::Indexed(p, c) => Frame::Indexed(
+                        super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
+                        c,
+                    ),
+                    Frame::Rgba(p) => Frame::Rgba(
+                        super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
+                            .into(),
+                    ),
+                }
+            }
+            None => frame,
+        };
         let mut window = window.borrow_mut();
         let screen = self
             .screen
             .get_or_insert_with(|| window.host.create_surface(width, height));
         frame.send(screen, width);
         window.host.render(screen);
-        crate::idle::progress(crate::idle::Progress::Frame);
-        crate::pace::presented();
-        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
     }
 
     /// Show the back buffer (Flip). Only a primary flip chain's root shows anything: another
@@ -1327,6 +1703,7 @@ impl Surface {
         let Some(back) = self.attached.as_ref() else {
             return;
         };
+        self.held = false; // the flip shows the back buffer instead
         let mut back = back.borrow_mut();
         if self.palette.is_some() {
             back.update_texture(mem, &self.palette);
@@ -1342,10 +1719,104 @@ impl Surface {
     }
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+/// The least time (ms) between two frames of a primary sent to the host: half a 60 Hz
+/// display's refresh, so a program showing one frame per refresh sends every one.
+pub(crate) const PRIMARY_PRESENT_MS: u32 = 8;
+
+// (Process-wide, as the surfaces are (state()): a thread other than the one that draws may be
+// the one that looks for messages.)
+/// When (host::time, ms) a primary's pixels were last sent to the host; NEVER before the first.
+static LAST_PRESENT: AtomicU64 = AtomicU64::new(NEVER);
+const NEVER: u64 = u64::MAX;
+/// Some primary holds a write not yet sent (Surface::held).
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether PRIMARY_PRESENT_MS have passed since a primary was last sent to the host.
+fn present_due() -> bool {
+    match LAST_PRESENT.load(Relaxed) {
+        NEVER => true,
+        t => present_clock().wrapping_sub(t as u32) >= PRIMARY_PRESENT_MS,
+    }
+}
+
+/// The clock (ms) primary presents are timed by: host().time(), or in tests a process-wide
+/// present_test_clock the in-own-process tests hold at a fixed time and step. Against the host's
+/// clock a loaded machine (several gate jobs) could take PRIMARY_PRESENT_MS between two writes
+/// a test meant to be "at once" and see the second one sent, not held.
+fn present_clock() -> u32 {
+    #[cfg(test)]
+    if let Some(ms) = present_test_clock::get() {
+        return ms;
+    }
+    host::host().time()
+}
+
+/// A process-wide stand-in for `present_clock`, for tests run in their own process
+/// (test_util::in_own_process): unset, it reads the host's clock.
+#[cfg(test)]
+pub(crate) mod present_test_clock {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const UNSET: u64 = u64::MAX;
+    static NOW: AtomicU64 = AtomicU64::new(UNSET);
+
+    pub fn get() -> Option<u32> {
+        let now = NOW.load(Ordering::Relaxed);
+        (now != UNSET).then_some(now as u32)
+    }
+
+    /// Hold the clock at `ms` until set again.
+    pub fn set(ms: u32) {
+        NOW.store(u64::from(ms), Ordering::Relaxed);
+    }
+}
+
+/// Send the primaries' held writes (Surface::present) to the host: always when the program
+/// looks for messages or waits (`due_only` false: its frame is done), and at a clock read only
+/// once PRIMARY_PRESENT_MS have passed (a program spinning on the clock between frames).
+pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
+    if !HELD.load(Relaxed) || (due_only && !present_due()) {
+        return;
+    }
+    HELD.store(false, Relaxed);
+    let held: Vec<_> = state()
+        .surf
+        .borrow()
+        .values()
+        // A surface in use can't be checked: kept, and HELD again below unless it's sent.
+        .filter(|s| s.try_borrow().map_or(true, |s| s.held))
+        .cloned()
+        .collect();
+    for s in held {
+        match s.try_borrow_mut() {
+            Ok(mut s) if s.held => s.show(mem),
+            Ok(_) => {}
+            // In use (a Lock or Blt on the stack): still held, sent at the next flush.
+            Err(_) => HELD.store(true, Relaxed),
+        }
+    }
+}
+
+/// Primary surface presents (Surface::present), for the tests.
+#[cfg(test)]
+pub(crate) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Primary frames sent to the host (Surface::show), for the tests.
+#[cfg(test)]
+pub(crate) static HOST_PRESENTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Offscreen surfaces' host texture uploads (Surface::update_texture), for the tests.
+#[cfg(test)]
+pub(crate) static TEXTURE_UPLOADS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// A surface's pixels for the host (Surface::frame).
 enum Frame<'a> {
     /// Palette indices, and the palette as R, G, B, 0xff.
-    Indexed(&'a [u8], [u8; 1024]),
+    Indexed(std::borrow::Cow<'a, [u8]>, [u8; 1024]),
     Rgba(std::borrow::Cow<'a, [u8]>),
 }
 
@@ -1362,24 +1833,52 @@ impl Frame<'_> {
 /// interface (any of its interfaces' ReleaseDC releases it, as Wine's one surface->dc), and the DC.
 static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether surface `addr` (the address it was created as) has its GetDC DC out.
+pub fn dc_out(addr: u32) -> bool {
+    SURFACE_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(s, _)| s == addr)
+}
+
 /// A surface's pixels as a GDI bitmap in its own format (wined3d texture_get_dc makes a DIB
 /// section of the texture's format): 8-bit with its palette, 16-bit RGB565, else 32-bit RGBA.
-fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
+fn surface_bitmap(
+    surface: &Surface,
+    pixels: u32,
+    primary_palette: Option<Rc<RefCell<Palette>>>,
+) -> gdi32::Bitmap {
     let mut bmp = gdi32::Bitmap::new_simple(surface.width, surface.height, pixels);
+    // A DIB section, so GetDIBColorTable/SetDIBColorTable see an 8-bit surface's table (Wine's
+    // test_palette_gdi). Its bits are the surface's: DeleteObject of it must leave them.
+    bmp.dib = true;
+    bmp.foreign_bits = true;
+    // Its rows a pitch apart, a SetSurfaceDesc pitch wider than the row included (Wine:
+    // dlls/wined3d/texture.c wined3d_texture_create_dc, desc.Pitch = row_pitch, which
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory makes the DIB's bmWidthBytes; issue 1330).
+    bmp.pitch = Some(surface.stride());
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;
-            bmp.palette = surface
-                .palette
-                .as_ref()
-                .map(|p| {
-                    p.borrow()
-                        .entries
-                        .iter()
-                        .map(|e| gdi32::COLORREF::from_rgb(e.peRed, e.peGreen, e.peBlue))
-                        .collect()
-                })
-                .unwrap_or_default();
+            // Wine: dlls/ddraw/surface.c ddraw_surface7_GetDC: the surface's palette, else the
+            // primary's, applied to the DC.
+            bmp.palette = match surface.palette.clone().or(primary_palette) {
+                Some(p) => p
+                    .borrow()
+                    .entries
+                    .iter()
+                    .map(|e| gdi32::COLORREF::from_rgb(e.peRed, e.peGreen, e.peBlue))
+                    .collect(),
+                None => {
+                    // Without either Windows leaves the table uninitialized.
+                    crate::faked::faked!(
+                        "ddraw",
+                        "GetDC of an 8-bit surface without a palette (its own or the primary's): its color table is black"
+                    );
+                    vec![gdi32::COLORREF::from_rgb(0, 0, 0); 256].into()
+                }
+            };
         }
         2 => {
             bmp.bit_count = 16;
@@ -1394,8 +1893,11 @@ fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
 
 /// IDirectDrawSurface*::GetDC: a DC over the surface's memory, until ReleaseDC. Wine:
 /// dlls/ddraw/surface.c ddraw_surface7_GetDC (NULL: DDERR_INVALIDPARAMS; a second one:
-/// DDERR_DCALREADYCREATED; the 8-bit palette applied to the DC).
+/// DDERR_DCALREADYCREATED; the 8-bit palette applied to the DC: the surface's, else the
+/// primary's).
 pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
+    // GDI reads and writes the pixels: GL's copy first if it is newer (d3dim bridge).
+    crate::d3dim::bridge::before_cpu_read(ctx, this);
     if lphdc == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
@@ -1406,18 +1908,29 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     let Some(surface) = surfaces.get(&this) else {
         return DD::ERR_INVALIDPARAMS;
     };
+    // The primary's palette (this DirectDraw object's primary: Wine's ddraw->primary), read
+    // before this surface is borrowed mutably (it may be the primary).
+    let generation = surface.borrow().ddraw_generation;
+    let primary_palette = surfaces
+        .values()
+        .filter_map(|s| s.try_borrow().ok())
+        .find(|s| {
+            s.ddraw_generation == generation
+                && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0
+        })
+        .and_then(|s| s.palette.clone());
     let mut surface = surface.borrow_mut();
     if dcs.iter().any(|&(s, _)| s == surface.addr) {
         return DD::ERR_DCALREADYCREATED;
     }
-    let pixels = surface.lock(&mut ctx.memory);
-    let bmp = surface_bitmap(&surface, pixels);
-    if bmp.bit_count == 8 && bmp.palette.is_empty() {
-        crate::faked::faked!(
-            "ddraw",
-            "GetDC of an 8-bit surface without a palette: drawn with black"
-        );
+    // A DXTn format has no GDI view (Wine: DXTn has no DDI format, so wined3d_texture_create_dc
+    // makes no DC ("Cannot create a DC for format"), wined3d_texture_get_dc fails with
+    // WINED3DERR_INVALIDCALL, which ddraw_surface7_GetDC answers DDERR_CANTCREATEDC).
+    if surface.dxt_block().is_some() {
+        return DD::ERR_CANTCREATEDC;
     }
+    let pixels = surface.lock(&mut ctx.memory);
+    let bmp = surface_bitmap(&surface, pixels, primary_palette);
     let hdc = gdi32::lock().new_memory_dc(bmp);
     ctx.memory.write(lphdc, hdc.to_raw());
     dcs.push((surface.addr, hdc));
@@ -1443,7 +1956,10 @@ pub fn release_dc(ctx: &mut Context, this: u32, hdc: gdi32::HDC) -> DD {
         return DD::D3DERR_INVALIDCALL;
     }
     dcs.remove(at);
+    drop(dcs);
     gdi32::lock().release_dc(hdc);
+    // GDI wrote the pixels: GL's copy is stale (d3dim bridge).
+    crate::d3dim::bridge::after_cpu_write(this);
     let surfaces = state().surf.borrow_mut();
     if let Some(surface) = surfaces.get(&this) {
         surface.borrow_mut().unlock(&mut ctx.memory);
@@ -1615,10 +2131,15 @@ pub const IID_IDIRECTDRAW7: GUID = GUID((
 /// is the default HAL), *out is cleared first, and aggregation is refused. The object is
 /// handed out as IDirectDraw (DirectDrawCreate) or IDirectDraw7 (DirectDrawCreateEx) with a
 /// reference of 1 on that interface.
-fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
-    if lplpDD != 0 {
-        ctx.memory.write(lplpDD, 0u32);
+fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
+    // Wine: dlls/ddraw/main.c DDRAW_Create writes *out = NULL first, so a NULL out pointer
+    // faults there; here it is logged and refused (DDERR_INVALIDPARAMS) instead of writing the
+    // new interface to address 0 (issue 0928).
+    if lplpDD == 0 {
+        crate::guest::bad_pointer("DirectDrawCreate", lplpDD);
+        return DD::ERR_INVALIDPARAMS;
     }
+    ctx.memory.write(lplpDD, 0u32);
     if outer != 0 {
         return DD::CLASS_E_NOAGGREGATION;
     }
@@ -1629,19 +2150,35 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
     let Some(addr) = new_ddraw_iface(ctx, iface) else {
         return DD::ERR_GENERIC;
     };
+    clear_pending_display_change();
 
     let mut ddraw = state().ddraw.borrow_mut();
-    if ddraw.is_some() {
-        // One DirectDraw object at a time: a program that made one before, released or not,
-        // gets a new one in its place. Wine keeps each.
+    if let Some(old) = ddraw.take() {
+        // One current DirectDraw object: a program that makes another while one is alive gets
+        // the new one as the current object, and the old one's interfaces keep working for
+        // their own calls (Wine's ddraw2 test_multiple_devices creates surfaces on the first
+        // object after making a second). What goes through `ddraw_iface` (d3dim's IDirect3D*,
+        // GetDDInterface, GetSurfaceFromDC) is the current object's. Wine keeps each object
+        // whole.
         crate::faked::faked!(
             "ddraw",
-            "a second DirectDraw object replaces the first (one object at a time)"
+            "a second live DirectDraw object becomes current: the first keeps its own interfaces, reference counts and settings, but Direct3D (IDirect3D*, its references and QueryInterface), surfaces' GetDDInterface and GetSurfaceFromDC answer for the current object"
         );
+        if old.refs.iter().any(|&r| r != 0) {
+            state().replaced.borrow_mut().push(old);
+        }
     }
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut dd = DirectDraw {
         bytes_per_pixel: 4,
         initialized: true,
+        generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        create_mode: match guid {
+            1 => CreateMode::HardwareOnly,
+            2 => CreateMode::EmulationOnly,
+            _ => CreateMode::Default,
+        },
+        created_as_v7: iface == DdIface::V7,
         ..Default::default()
     };
     dd.ifaces.set(iface, addr);
@@ -1650,6 +2187,15 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
 
     ctx.memory.write(lplpDD, addr);
     DD::OK
+}
+
+/// Whether the current DirectDraw object was made as IDirectDraw7 (DirectDrawCreateEx).
+pub fn current_created_as_v7() -> bool {
+    state()
+        .ddraw
+        .borrow()
+        .as_ref()
+        .is_some_and(|d| d.created_as_v7)
 }
 
 /// A new COM object for one interface of the DirectDraw object, or None (logged as faked)
@@ -1690,14 +2236,22 @@ pub fn ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
     Some(addr)
 }
 
+/// Interface `iface` of the DirectDraw object `this` is an interface of (the live one or one a
+/// newer DirectDraw replaced), made on first use. None: `this` is no DirectDraw object.
+pub fn ddraw_iface_on(ctx: &mut Context, this: u32, iface: DdIface) -> Option<u32> {
+    let have = state().get_ddraw(this)?.ifaces.at(iface);
+    if have != 0 {
+        return Some(have);
+    }
+    let addr = new_ddraw_iface(ctx, iface)?;
+    state().get_ddraw(this)?.ifaces.set(iface, addr);
+    Some(addr)
+}
+
 /// Which interface of the live DirectDraw object `this` is.
 pub fn ddraw_iface_of(this: u32) -> Option<DdIface> {
-    let dd = state().ddraw.borrow();
-    let i = dd
-        .as_ref()?
-        .ifaces
-        .iter()
-        .position(|&a| a != 0 && a == this)?;
+    let dd = state().get_ddraw(this)?;
+    let i = dd.ifaces.iter().position(|&a| a != 0 && a == this)?;
     [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7]
         .get(i)
         .copied()
@@ -1710,30 +2264,147 @@ pub fn ddraw_addref(this: u32) -> u32 {
         log::warn!("IDirectDraw::AddRef({this:#x}): not a live DirectDraw object");
         return 0;
     };
-    let mut dd = state().ddraw.borrow_mut();
-    let Some(dd) = dd.as_mut() else { return 0 };
+    let Some(mut dd) = state().get_ddraw(this) else {
+        return 0;
+    };
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_add(1);
     *r
 }
 
+/// The last DirectDraw release restored the display mode; its WM_DISPLAYCHANGE waits for the
+/// export that destroyed the object (send_pending_display_change), since it runs window
+/// procedures and a release through a surface or palette holder runs inside their bookkeeping.
+/// No window is resized (Wine: ddraw_destroy's SetCooperativeLevel(NULL, DDSCL_NORMAL) leaves no
+/// swapchain window, so device_parent_mode_changed has "Nothing to resize").
+static DISPLAY_CHANGE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// IDirectDraw*::Release. Wine: dlls/ddraw/ddraw.c ddraw1_Release .. ddraw7_Release: the
 /// interface's count drops; when every interface's count is 0 the object is destroyed
-/// (ddraw_destroy, which also leaves exclusive mode and restores the display mode: there is
-/// no mode to restore here, the window is the display).
+/// (ddraw_destroy: SetCooperativeLevel(NULL, DDSCL_NORMAL), which drops the exclusive window's
+/// WS_EX_TOPMOST, then RestoreDisplayMode: the registry's mode is current again).
 pub fn ddraw_release(this: u32) -> u32 {
     let Some(iface) = ddraw_iface_of(this) else {
         log::warn!("IDirectDraw::Release({this:#x}): not a live DirectDraw object");
         return 0;
     };
     let mut slot = state().ddraw.borrow_mut();
-    let Some(dd) = slot.as_mut() else { return 0 };
+    if let Some(dd) = slot.as_mut().filter(|dd| dd.ifaces.contains(&this)) {
+        let r = dd.refs.at_mut(iface);
+        *r = r.saturating_sub(1);
+        let left = *r;
+        if dd.refs.iter().all(|&r| r == 0) {
+            let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
+            let restore = dd.restore_mode;
+            drop_exclusive(dd.generation);
+            *slot = None;
+            drop(slot);
+            destroy_teardown(exclusive, restore);
+        }
+        return left;
+    }
+    drop(slot);
+    // A replaced object (see `create`).
+    let mut replaced = state().replaced.borrow_mut();
+    let Some(k) = replaced.iter().position(|dd| dd.ifaces.contains(&this)) else {
+        return 0;
+    };
+    let Some(dd) = replaced.get_mut(k) else {
+        return 0;
+    };
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_sub(1);
     let left = *r;
-    if dd.refs.iter().all(|&r| r == 0) {
-        *slot = None;
+    let gone = dd.refs.iter().all(|&r| r == 0);
+    let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
+    let restore = dd.restore_mode;
+    if gone {
+        drop_exclusive(dd.generation);
     }
+    replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
+    drop(replaced);
+    if gone {
+        // A replaced object is torn down like the current one (issue 1332): Wine's ddraw_destroy
+        // runs for every object.
+        destroy_teardown(exclusive, restore);
+    }
+    left
+}
+
+/// A destroyed DirectDraw object's teardown (Wine: dlls/ddraw/ddraw.c ddraw_destroy:
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) drops the exclusive window's topmost and releases its
+/// focus window, and RestoreDisplayMode puts the registry mode back when the object changed it).
+fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
+    if let Some(window) = exclusive {
+        user32::update_ex_style(window, 0, 0x8); // WS_EX_TOPMOST
+        // Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL) ->
+        // wined3d_device_release_focus_window: the program's window procedure goes back.
+        super::focus_window::release(window);
+    }
+    // Wine: ddraw_destroy's RestoreDisplayMode is DDERR_NOEXCLUSIVEMODE while another object is
+    // exclusive (exclusive_ddraw): that object's mode stays (ddraw1.c
+    // test_coop_level_mode_set_multi; issue 1567). This object is already out of the state.
+    if restore && !another_exclusive(0) && user32::set_mode(None) {
+        DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The `generation` of the DirectDraw object that holds exclusive mode, 0 for none (Wine:
+/// dlls/ddraw/ddraw.c exclusive_ddraw: the last object to ask for DDSCL_EXCLUSIVE; an earlier
+/// exclusive object keeps the flag in its cooperative level but is no longer the owner).
+static EXCLUSIVE_DDRAW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether exclusive mode is held by an object other than the one `this` is an interface of
+/// (`this` 0: by any object). Wine: `exclusive_ddraw && exclusive_ddraw != ddraw`.
+pub fn another_exclusive(this: u32) -> bool {
+    let owner = EXCLUSIVE_DDRAW.load(Relaxed);
+    if owner == 0 {
+        return false;
+    }
+    if this == 0 {
+        return true;
+    }
+    state()
+        .get_ddraw(this)
+        .is_none_or(|dd| dd.generation != owner)
+}
+
+/// A destroyed object gives up exclusive mode (Wine: ddraw_destroy's
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) clears exclusive_ddraw if it was this object).
+fn drop_exclusive(generation: u64) {
+    let _ = EXCLUSIVE_DDRAW.compare_exchange(generation, 0, Relaxed, Relaxed);
+}
+
+/// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode
+/// the destroyed object restored (Wine: ddraw_destroy's RestoreDisplayMode).
+pub fn release_notify(ctx: &mut Context, this: u32) -> u32 {
+    let left = ddraw_release(this);
+    send_pending_display_change(ctx);
+    left
+}
+
+/// The WM_DISPLAYCHANGE of a display mode the last DirectDraw release restored, sent from the
+/// Release export that destroyed the object (Wine: ddraw_destroy's RestoreDisplayMode, within the
+/// Release), once that export's bookkeeping is done: IDirectDraw*::Release, and the surface and
+/// palette Releases whose holder reference was the object's last.
+pub fn send_pending_display_change(ctx: &mut Context) {
+    if DISPLAY_CHANGE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        user32::broadcast_display_change(ctx);
+    }
+}
+
+/// A new DirectDraw object: a display change a destroyed one left unsent (a release inside
+/// another call's bookkeeping) is dropped, so it never fires on the new object's calls.
+pub fn clear_pending_display_change() {
+    DISPLAY_CHANGE_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// IDirectDrawSurface*::Release's and IDirectDrawGammaControl::Release's export: release_surface,
+/// then the WM_DISPLAYCHANGE if the surface's holder reference destroyed the DirectDraw object.
+pub fn release_surface_notify(ctx: &mut Context, this: u32) -> u32 {
+    let left = release_surface(ctx, this);
+    send_pending_display_change(ctx);
     left
 }
 
@@ -1762,8 +2433,12 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
         return hr as u32;
     }
     let v7 = ctx.memory.read::<u32>(ppv);
+    // Wine: dlls/ddraw/main.c CF_CreateDirectDraw passes riid to DDRAW_Create, so only an
+    // IDirectDraw7 request makes an object without legacy lighting.
+    let as_v7 = crate::Ptr::<GUID>::new(riid).read(&ctx.memory) == Some(IID_IDIRECTDRAW7);
     if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
         dd.initialized = false;
+        dd.created_as_v7 = as_v7;
     }
     let hr = ddraw_query_interface(ctx, v7, riid, ppv);
     ddraw_release(v7);
@@ -1789,6 +2464,14 @@ pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) 
     let hr = crate::ddraw::IDirectDrawClipper::QueryInterface(ctx, c, riid, ppv);
     crate::ddraw::IDirectDrawClipper::Release(ctx, c);
     hr as u32
+}
+
+/// ddraw's exclusive-mode window procedure (focus_window.rs; Wine: dlls/wined3d/wined3d_main.c
+/// wined3d_wndproc). Not a ddraw.dll export on Windows: the builtin gives the procedure an
+/// address the program can see and call.
+#[win32_derive::dllexport]
+pub fn DDrawWindowProc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: u32) -> u32 {
+    super::focus_window::window_proc(ctx, hwnd, msg, wparam, lparam)
 }
 
 /// ddraw.dll's GetSurfaceFromDC. Wine: dlls/ddraw/main.c GetSurfaceFromDC: a NULL `surface`
@@ -1857,6 +2540,10 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
         _ => None,
     };
     let Some(want) = want else {
+        // Direct3D 3/5 (IID_IDirect3D, IID_IDirect3D2): d3dim's, through the bridge.
+        if let Some(hr) = crate::d3dim::bridge::ddraw_qi(ctx, this, riid, out) {
+            return crate::d3dim::bridge::to_dd(hr);
+        }
         crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDraw", riid);
         clear(ctx);
         return DD::E_NOINTERFACE;
@@ -1866,11 +2553,9 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
         clear(ctx);
         return DD::ERR_INVALIDOBJECT;
     }
-    let have = state()
-        .ddraw
-        .borrow()
-        .as_ref()
-        .map_or(0, |dd| dd.ifaces.at(want));
+    // The interface of the object `this` belongs to (a replaced one's own, not the current
+    // object's: see `create`).
+    let have = state().get_ddraw(this).map_or(0, |dd| dd.ifaces.at(want));
     let addr = if have != 0 {
         have
     } else {
@@ -1878,9 +2563,11 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
             clear(ctx);
             return DD::E_NOINTERFACE;
         };
-        if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
-            dd.ifaces.set(want, addr);
-        }
+        let Some(mut dd) = state().get_ddraw(this) else {
+            clear(ctx);
+            return DD::ERR_INVALIDOBJECT;
+        };
+        dd.ifaces.set(want, addr);
         addr
     };
     ddraw_addref(addr);

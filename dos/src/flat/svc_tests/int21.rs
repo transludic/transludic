@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::flat::int21::int21;
-use crate::flat::{SEL_PSP, vga};
+use crate::flat::{SEL_CODE, SEL_PSP, vga};
 
 /// Call int 21h with eax, and the other registers as set.
 fn call(c: &mut Context, eax: u32) {
@@ -272,6 +272,96 @@ fn int21_48_49_4a_memory() {
     });
 }
 
+/// 4Ah of the program's flat block (es = its data or code selector; Watcom's DOS/4G sbrk: EBX =
+/// the block's new size in 4 KB pages from linear 0, so the first call is the image's end) grows
+/// and shrinks the program's break. The break and DPMI 0501h's blocks share one budget, the
+/// extended memory below the VBE framebuffer (RBIL INT 21/AH=4Ah: on failure CF, AX = 08h and
+/// EBX = the most the block can have; DPMI 0.9 0500h/0501h): the break never reaches a 0501h
+/// block, the framebuffer or past the guest; 0501h never hands out memory below the break; and a
+/// refused request leaves the break where it was (issue 1510: System Shock's grab-until-refused
+/// probe ran the break through the heap and the framebuffer).
+#[test]
+fn int21_4a_flat_break_budget() {
+    run(|| {
+        let mut c = ctx();
+        let (start, end) = {
+            let st = state();
+            (st.heap.base(), st.heap.end())
+        };
+        assert!(end <= vga::LFB_BASE && end as usize <= runtime::guest_size());
+        let image = start - 0x20_0000; // an image ending 2 MB below the heap
+        state().prog_top = image;
+        let pages = |b: u32| b / 0x1000;
+        let resize = |c: &mut Context, sel: u16, to: u32| {
+            c.set_sreg(0, sel);
+            c.cpu.regs.ebx = to;
+            call(c, 0x4a00);
+        };
+        // The image's own size, then a page more, then up to the arena: fine.
+        resize(&mut c, SEL_DATA, pages(image));
+        assert!(!cf(&c));
+        resize(&mut c, SEL_DATA, pages(image) + 1);
+        assert!(!cf(&c));
+        resize(&mut c, SEL_CODE, pages(start));
+        assert!(!cf(&c));
+        // Into the arena: 0500h's largest block shrinks by as much.
+        let largest = |c: &mut Context| {
+            c.set_sreg(0, SEL_DATA);
+            c.cpu.regs.edi = 0x3000;
+            c.cpu.regs.eax = 0x0500;
+            crate::flat::dpmi::int31(c);
+            c.memory.read::<u32>(0x3000)
+        };
+        assert_eq!(largest(&mut c), end - start);
+        resize(&mut c, SEL_DATA, pages(start) + 0x100);
+        assert!(!cf(&c));
+        assert_eq!(largest(&mut c), end - start - 0x10_0000);
+        // Past the budget: refused with 08h, EBX = the most there is (absolute pages), and the
+        // break stays: the arena still starts after the last granted size.
+        resize(&mut c, SEL_DATA, pages(end) + 1);
+        assert!(cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 8);
+        assert_eq!(c.cpu.regs.ebx, pages(end));
+        assert_eq!(largest(&mut c), end - start - 0x10_0000);
+        // A huge request (the probe's) doesn't wrap.
+        resize(&mut c, SEL_DATA, 0xffff_ffff);
+        assert!(cf(&c));
+        assert_eq!(c.cpu.regs.ebx, pages(end));
+        // 0501h allocates above the break, never below it.
+        c.cpu.regs.set_bx(0);
+        c.cpu.regs.set_cx(0x1000);
+        c.cpu.regs.eax = 0x0501;
+        crate::flat::dpmi::int31(&mut c);
+        assert!(!cf(&c));
+        let block = (u32::from(c.cpu.regs.get_bx()) << 16) | u32::from(c.cpu.regs.get_cx());
+        assert!(
+            block >= start + 0x10_0000,
+            "0501h block {block:#x} below the break"
+        );
+        // The break can't grow into it: EBX = up to the block.
+        resize(&mut c, SEL_DATA, pages(block) + 1);
+        assert!(cf(&c));
+        assert_eq!(c.cpu.regs.get_ax(), 8);
+        assert_eq!(c.cpu.regs.ebx, pages(block));
+        resize(&mut c, SEL_DATA, pages(block));
+        assert!(!cf(&c));
+        // Shrinking gives the arena back to 0501h (it fits below the block again).
+        resize(&mut c, SEL_DATA, pages(image));
+        assert!(!cf(&c));
+        assert!(largest(&mut c) >= block - start);
+        // Free the block: the whole budget is the break's again.
+        c.cpu.regs.esi = block >> 16;
+        c.cpu.regs.edi = block & 0xffff;
+        c.cpu.regs.eax = 0x0502;
+        crate::flat::dpmi::int31(&mut c);
+        assert!(!cf(&c));
+        resize(&mut c, SEL_DATA, pages(end));
+        assert!(!cf(&c));
+        assert_eq!(largest(&mut c), 0);
+        c.set_sreg(0, SEL_DATA);
+    });
+}
+
 /// 4Ch terminate with return code (RBIL INT 21/AH=4Ch): the program ends with code AL.
 #[test]
 fn int21_4c_exit() {
@@ -374,8 +464,10 @@ fn int21_2a_date() {
     });
 }
 
-/// 30h get DOS version (RBIL INT 21/AH=30h): 6.20 in AL.AH, BX = CX = 0; with EBX = 'PHAR'
-/// (Watcom's startup asking for Phar Lap) DOS/4GW answers 'DX' in EAX's high word.
+/// 30h get DOS version (RBIL INT 21/AH=30h): 6.20 in AL.AH, BX = CX = 0. EBX = 'PHAR' is
+/// Watcom's startup asking for Phar Lap 386|DOS-Extender (RBIL: Phar Lap answers 'DX' in EAX's
+/// high word); DOS/4GW passes the call to DOS, so the high word stays 0 and the startup goes on
+/// to its DOS/4G check (FF00h). A 'DX' answer set Watcom's _Extender to Phar Lap (issue 1734).
 #[test]
 fn int21_30_version() {
     run(|| {
@@ -386,7 +478,9 @@ fn int21_30_version() {
         assert_eq!(c.cpu.regs.get_bx(), 0);
         c.cpu.regs.ebx = 0x5048_4152;
         call(&mut c, 0x3000);
-        assert_eq!(c.cpu.regs.eax, 0x4458_1406);
+        assert_eq!(c.cpu.regs.eax, 0x1406);
+        assert_eq!(c.cpu.regs.get_bx(), 0);
+        assert_eq!(c.cpu.regs.ebx >> 16, 0x5048);
     });
 }
 

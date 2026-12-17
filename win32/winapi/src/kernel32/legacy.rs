@@ -6,247 +6,52 @@
 
 use runtime::Context;
 
-use super::lock;
 use crate::Ptr;
 
-// ---- Local and global memory (fixed: handle = pointer, as GlobalAlloc/LocalAlloc hand out)
+// ---- Local and global memory (hlocal.rs: fixed blocks are pointers, moveable ones handles)
 
-const LMEM_ZEROINIT: u32 = 0x40;
-const LMEM_MODIFY: u32 = 0x80;
-
-/// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise the block
-/// moves as HeapReAlloc's would.
+/// LocalReAlloc: LMEM_MODIFY changes only a moveable block's flags (LMEM_DISCARDABLE) and keeps
+/// the handle; LMEM_DISCARDABLE without it is ERROR_INVALID_PARAMETER; a fixed block or a locked
+/// moveable one stays in place unless LMEM_MOVEABLE is given; size 0 discards an unlocked
+/// moveable block with LMEM_MOVEABLE; hMem 0 is ERROR_INVALID_HANDLE (issue 1133).
+// Wine: dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport]
 pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, uBytes: u32, uFlags: u32) -> u32 {
-    if uFlags & LMEM_MODIFY != 0 {
-        return hMem;
-    }
-    if hMem == 0 {
-        return 0;
-    }
-    let flags = if uFlags & LMEM_ZEROINIT != 0 {
-        super::GMEM::ZEROINIT
-    } else {
-        super::GMEM::empty()
-    };
-    super::GlobalReAlloc(ctx, hMem, uBytes, flags)
+    super::hlocal::local_realloc(ctx, hMem, uBytes, uFlags)
 }
 
+/// GlobalSize: a block's size (a moveable handle's block; 0 when discarded); a freed block or
+/// anything else is 0 with ERROR_INVALID_HANDLE (issue 1409).
+// Wine: dlls/kernel32/heap.c GlobalSize -> LocalSize
 #[win32_derive::dllexport]
 pub fn GlobalSize(ctx: &mut Context, hMem: u32) -> u32 {
-    if hMem == 0 {
-        return 0;
-    }
-    lock().process_heap.size(&mut ctx.memory, hMem)
+    super::hlocal::local_size(ctx, hMem)
 }
 
-/// GlobalFlags: fixed, unlocked, not discarded.
+// Wine: dlls/kernel32/heap.c LocalSize
 #[win32_derive::dllexport]
-pub fn GlobalFlags(_ctx: &mut Context, _hMem: u32) -> u32 {
-    0
+pub fn LocalSize(ctx: &mut Context, hMem: u32) -> u32 {
+    super::hlocal::local_size(ctx, hMem)
 }
 
-// ---- Global atoms: strings by 16-bit numbers from 0xC000, case-insensitive.
-
-struct Atoms {
-    names: Vec<(String, u32)>,
-}
-
-static ATOMS: std::sync::Mutex<Atoms> = std::sync::Mutex::new(Atoms { names: Vec::new() });
-
-fn atoms() -> std::sync::MutexGuard<'static, Atoms> {
-    ATOMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// String atoms are 0xC000 up to 0xFFFF: index `i` of the table, if it has a number.
-fn atom_of(i: usize) -> Option<u16> {
-    u16::try_from(i).ok()?.checked_add(0xc000)
-}
-
-/// The table index of string atom `atom`, if it is one.
-fn index_of(atom: u16) -> Option<usize> {
-    atom.checked_sub(0xc000).map(usize::from)
-}
-
-/// An integral atom. Wine: dlls/kernel32/atom.c check_integral_atom: a pointer with a zero
-/// high word (MAKEINTATOM) is one, 0 with ERROR_INVALID_PARAMETER from 0xC000 on. Then
-/// dlls/ntdll/unix/sync.c is_integral_atom (NtAddAtom/NtFindAtom): a name that is '#' and
-/// nothing but one or more decimal digits is one, the number taken mod 0x10000 (RTL_ATOM
-/// arithmetic: "#70000" is 4464); 0 or 0xC000 and up is ERROR_INVALID_PARAMETER ("#0",
-/// "#49152"). Anything else ("#", "#+5", "#12a") is a string atom's name: None.
-fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
-    if p >> 16 == 0 {
-        if p >= 0xc000 {
-            super::set_last_error(87); // ERROR_INVALID_PARAMETER
-            return Some(0);
-        }
-        return Some(p as u16);
-    }
-    let s = ctx.memory.read_str(p);
-    let digits = s.strip_prefix('#')?;
-    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let atom = digits.bytes().fold(0u16, |a, c| {
-        a.wrapping_mul(10)
-            .wrapping_add(u16::from(c.wrapping_sub(b'0')))
-    });
-    if atom == 0 || atom >= 0xc000 {
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
-        return Some(0);
-    }
-    Some(atom)
-}
-
-/// The longest atom name (MAX_ATOM_LEN).
-const MAX_ATOM_LEN: usize = 255;
-
-/// Atom names match case-insensitively; an atom keeps the case it was first added with.
-// Wine: dlls/kernel32/atom.c GlobalAddAtomA (an empty name or one longer than MAX_ATOM_LEN is
-// ERROR_INVALID_PARAMETER; a full table, 0x4000 string atoms, fails as NtAddAtom's
-// STATUS_NO_MEMORY).
+/// GlobalFlags: 0 for a fixed block; a moveable one's lock count with GMEM_DISCARDABLE,
+/// GMEM_DISCARDED and GMEM_DDESHARE; GMEM_INVALID_HANDLE otherwise.
+// Wine: dlls/kernel32/heap.c GlobalFlags
 #[win32_derive::dllexport]
-pub fn GlobalAddAtomA(ctx: &mut Context, lpString: u32) -> u16 {
-    if let Some(a) = int_atom(ctx, lpString) {
-        return a;
-    }
-    let s = ctx.memory.read_str(lpString);
-    add_global_atom(&s).unwrap_or(0)
+pub fn GlobalFlags(ctx: &mut Context, hMem: u32) -> u32 {
+    super::hlocal::global_flags(ctx, hMem)
 }
 
-/// GlobalAddAtom of a string atom's name (a reference more on an atom already there), for
-/// callers holding the name as a string (user32's window properties). None (the error set) for
-/// an empty or too long name or a full table.
-pub(crate) fn add_global_atom(s: &str) -> Option<u16> {
-    if s.is_empty() || s.len() > MAX_ATOM_LEN {
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
-        return None;
-    }
-    let mut t = atoms();
-    if let Some(i) = t
-        .names
-        .iter()
-        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(s))
-    {
-        if let Some(n) = t.names.get_mut(i) {
-            n.1 = n.1.saturating_add(1);
-        }
-        return atom_of(i);
-    }
-    let i = match t.names.iter().position(|n| n.1 == 0) {
-        Some(i) => i,
-        None => t.names.len(),
-    };
-    let Some(atom) = atom_of(i) else {
-        drop(t);
-        super::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
-        return None;
-    };
-    match t.names.get_mut(i) {
-        Some(n) => *n = (s.to_string(), 1),
-        None => t.names.push((s.to_string(), 1)),
-    }
-    Some(atom)
-}
-
-/// GlobalFindAtom of a string atom's name, without setting an error: None if it isn't there.
-pub(crate) fn find_global_atom(s: &str) -> Option<u16> {
-    atoms()
-        .names
-        .iter()
-        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(s))
-        .and_then(atom_of)
-}
-
-// Wine: dlls/kernel32/atom.c GlobalFindAtomA (0, ERROR_FILE_NOT_FOUND, for a name not there).
+// Wine: dlls/kernel32/heap.c LocalFlags
 #[win32_derive::dllexport]
-pub fn GlobalFindAtomA(ctx: &mut Context, lpString: u32) -> u16 {
-    if let Some(a) = int_atom(ctx, lpString) {
-        return a;
-    }
-    let s = ctx.memory.read_str(lpString);
-    // Wine: an empty name converts to no characters: ERROR_INVALID_PARAMETER.
-    if s.is_empty() {
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
-        return 0;
-    }
-    let found = atoms()
-        .names
-        .iter()
-        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(&s))
-        .and_then(atom_of);
-    found.unwrap_or_else(|| {
-        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
-        0
-    })
+pub fn LocalFlags(ctx: &mut Context, hMem: u32) -> u32 {
+    super::hlocal::local_flags(ctx, hMem)
 }
 
-// Wine: dlls/kernel32/atom.c GlobalDeleteAtom (0; the atom back for one that isn't there,
-// ERROR_INVALID_HANDLE).
+// Wine: dlls/kernel32/heap.c LocalHandle
 #[win32_derive::dllexport]
-pub fn GlobalDeleteAtom(_ctx: &mut Context, nAtom: u16) -> u16 {
-    if let Some(i) = index_of(nAtom) {
-        match atoms().names.get_mut(i) {
-            Some(n) if n.1 > 0 => n.1 = n.1.saturating_sub(1),
-            _ => {
-                super::set_last_error(6); // ERROR_INVALID_HANDLE
-                return nAtom;
-            }
-        }
-    }
-    0
-}
-
-/// The atom's name into lpBuffer (nSize bytes with its NUL): its length, or 0 for an unknown
-/// atom; a size of 0 or less, or a name that doesn't fit (it is copied cut short), is 0 with
-/// ERROR_MORE_DATA. A buffer outside guest memory is 0 with ERROR_INVALID_PARAMETER (Wine would
-/// fault in its memcpy).
-// Wine: dlls/kernel32/atom.c GlobalGetAtomNameA
-#[win32_derive::dllexport]
-pub fn GlobalGetAtomNameA(ctx: &mut Context, nAtom: u16, lpBuffer: u32, nSize: i32) -> u32 {
-    const ERROR_MORE_DATA: u32 = 234;
-    let Some(room) = usize::try_from(nSize).ok().and_then(|n| n.checked_sub(1)) else {
-        super::set_last_error(ERROR_MORE_DATA);
-        return 0;
-    };
-    let name = match index_of(nAtom) {
-        None => format!("#{nAtom}"),
-        Some(i) => match atoms().names.get(i) {
-            Some(n) if n.1 > 0 => n.0.clone(),
-            _ => {
-                super::set_last_error(6); // ERROR_INVALID_HANDLE
-                return 0;
-            }
-        },
-    };
-    let name = name.as_bytes();
-    let n = name.len().min(room);
-    let mut out = name.get(..n).unwrap_or_default().to_vec();
-    out.push(0);
-    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &out) {
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
-        return 0;
-    }
-    if n < name.len() {
-        super::set_last_error(ERROR_MORE_DATA);
-        return 0;
-    }
-    n as u32
-}
-
-// ---- Private profiles: no .ini files exist; reads return the defaults, writes succeed.
-
-#[win32_derive::dllexport]
-pub fn WritePrivateProfileStringA(
-    _ctx: &mut Context,
-    _lpAppName: u32,
-    _lpKeyName: u32,
-    _lpString: u32,
-    _lpFileName: u32,
-) -> bool {
-    true
+pub fn LocalHandle(ctx: &mut Context, pMem: u32) -> u32 {
+    super::hlocal::local_handle(ctx, pMem)
 }
 
 // ---- The console window id Tech 4 opens for its log: output goes to the log.
@@ -289,15 +94,30 @@ pub fn SetProcessWorkingSetSize(
     _dwMinimumWorkingSetSize: u32,
     _dwMaximumWorkingSetSize: u32,
 ) -> bool {
+    // There is no working set to size; succeeding without the work is a difference, reported
+    // (issue 1134).
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "SetProcessWorkingSetSize: accepted without effect (no working set here)"
+    );
     true
 }
 
+// provenance: wine-informed dlls/ntdll/unix/process.c NtSetInformationProcess
 #[win32_derive::dllexport]
 pub fn SetProcessAffinityMask(
     _ctx: &mut Context,
     _hProcess: u32,
-    _dwProcessAffinityMask: u32,
+    dwProcessAffinityMask: u32,
 ) -> bool {
+    // Wine: dlls/ntdll/unix/process.c NtSetInformationProcess(ProcessAffinityMask): 0, or a
+    // processor outside the system's mask (here one processor, mask 1), is
+    // ERROR_INVALID_PARAMETER; mask 1 is the only one to set, and is already set.
+    if dwProcessAffinityMask == 0 || dwProcessAffinityMask & !1 != 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     true
 }
 
@@ -335,7 +155,7 @@ pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
                 None => {
                     crate::faked::faked!(
                         "kernel32",
-                        "ConvertDefaultLocale: a neutral language other than English and German isn't mapped to its default sublanguage"
+                        "ConvertDefaultLocale: a neutral language other than the carried locales' (German, English, Hindi, Japanese, Georgian, Russian, Chinese) isn't mapped to its default sublanguage"
                     );
                     l
                 }
@@ -345,34 +165,119 @@ pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
     }
 }
 
+/// EnumResourceLanguagesA: calls `lpEnumFunc(module, lpType, lpName, language, lParam)` for
+/// each language of the resource, in directory order, until one returns FALSE; the result is
+/// the last call's. No such type is ERROR_RESOURCE_TYPE_NOT_FOUND, no such name
+/// ERROR_RESOURCE_NAME_NOT_FOUND (FALSE, no call). A NULL module is the exe; "#123" names id 123.
+// Wine: dlls/kernelbase/loader.c EnumResourceLanguagesExA/ExW (get_res_nameW, the ret of the
+// last callback, SetLastError of LdrFindResourceDirectory_U's status)
 #[win32_derive::dllexport]
 pub fn EnumResourceLanguagesA(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
+    ctx: &mut Context,
+    hModule: u32,
+    lpType: u32,
+    lpName: u32,
+    lpEnumFunc: u32,
+    lParam: u32,
 ) -> u32 {
-    crate::unimplemented_call!(
-        "kernel32!EnumResourceLanguagesA",
-        0x0u32,
-        a0,
-        a1,
-        a2,
-        a3,
-        a4
-    )
+    let module = if hModule == 0 {
+        super::lock().image_base
+    } else {
+        hModule
+    };
+    let type_units = res_name_units(ctx, lpType);
+    let name_units = res_name_units(ctx, lpName);
+    let langs = {
+        let state = super::lock();
+        state.resource_languages_in(
+            ctx,
+            module,
+            res_name(lpType, &type_units),
+            res_name(lpName, &name_units),
+        )
+    };
+    let langs = match langs {
+        Ok(l) => l,
+        Err(code) => {
+            super::set_last_error(code);
+            return 0;
+        }
+    };
+    let mut ret = 0;
+    for lang in langs {
+        let f = ctx.indirect32(lpEnumFunc);
+        ret = ctx.call_guest(f, &[module, lpType, lpName, lang, lParam]);
+        if ret == 0 {
+            break;
+        }
+    }
+    ret
 }
 
-#[win32_derive::dllexport]
-pub fn OpenFile(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!OpenFile", 0xffffffffu32, a0, a1, a2)
+/// A resource type or name argument's text (UTF-16, from the ANSI code page), empty for an id
+/// (MAKEINTRESOURCE).
+fn res_name_units(ctx: &Context, arg: u32) -> Vec<u16> {
+    let mut units = Vec::new();
+    if arg >> 16 == 0 {
+        return units;
+    }
+    let mut at = arg;
+    while let Some(&b) = crate::guest::bytes(&ctx.memory, at, 1).and_then(|s| s.first()) {
+        if b == 0 {
+            break;
+        }
+        units.push(super::nls::cp1252_to_unicode(b));
+        at = at.wrapping_add(1);
+    }
+    units
+}
+
+/// A resource type or name argument: an id, "#<number>" as that id, else the name.
+// Wine: dlls/kernelbase/loader.c get_res_nameW: "#" then RtlUnicodeStringToInteger base 10
+// (leading characters up to ' ' skipped, one sign, digits up to the first non-digit: "#abc" is
+// id 0); a failure or a value above 0xFFFF is STATUS_INVALID_PARAMETER, ERROR_INVALID_PARAMETER.
+fn res_name(arg: u32, units: &[u16]) -> Result<exe::ResourceName<'_>, u32> {
+    if arg >> 16 == 0 {
+        return Ok(exe::ResourceName::Id(arg));
+    }
+    let Some(rest) = units.strip_prefix(&[u16::from(b'#')]) else {
+        return Ok(exe::ResourceName::Name(widestring::U16Str::from_slice(
+            units,
+        )));
+    };
+    let mut s = rest;
+    while let Some((&c, tail)) = s.split_first()
+        && c <= u16::from(b' ')
+    {
+        s = tail;
+    }
+    let mut minus = false;
+    if let Some((&c, tail)) = s.split_first()
+        && (c == u16::from(b'+') || c == u16::from(b'-'))
+    {
+        minus = c == u16::from(b'-');
+        s = tail;
+    }
+    let mut value: u32 = 0;
+    for &c in s {
+        let Some(d) = char::from_u32(u32::from(c)).and_then(|c| c.to_digit(10)) else {
+            break;
+        };
+        value = value.wrapping_mul(10).wrapping_add(d);
+    }
+    if minus {
+        value = value.wrapping_neg();
+    }
+    if value >> 16 != 0 {
+        return Err(87); // ERROR_INVALID_PARAMETER
+    }
+    Ok(exe::ResourceName::Id(value))
 }
 
 #[cfg(test)]
 mod edge_tests {
     use super::*;
+    use crate::kernel32::{GlobalAddAtomA, GlobalDeleteAtom, GlobalFindAtomA, GlobalGetAtomNameA};
     use crate::test_util::{context, in_own_process};
 
     /// Atoms at their edges, as Wine's: a MAKEINTATOM pointer of 0xC000 or more, an empty name

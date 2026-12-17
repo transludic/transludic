@@ -25,7 +25,7 @@ pub(super) fn alloc(ctx: &mut Context, size: u32) -> u32 {
 }
 
 pub(super) fn size_of(ctx: &Context, p: u32) -> u32 {
-    ctx.memory.read::<u32>(p - 4)
+    ctx.memory.read::<u32>(p.wrapping_sub(4))
 }
 
 pub(super) fn release(ctx: &mut Context, p: u32) {
@@ -87,8 +87,19 @@ pub fn realloc(ctx: &mut Context, p: u32, size: u32) -> u32 {
     q
 }
 
+// Wine: dlls/msvcrt/heap.c _msize (HeapSize of the block; -1 when HeapSize fails). _msize(NULL)
+// faults in Microsoft's msvcrt 6.00 and msvcr71 7.10 and in Wine (tools/wineprobe/
+// msvcrt_retro_minor2 stops there); here it's -1 without reading below address 0 (issue 0920).
 #[win32_derive::dllexport(cdecl)]
 pub fn _msize(ctx: &mut Context, p: u32) -> u32 {
+    if p == 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "_msize(NULL): -1 (Microsoft's runtimes and Wine fault)"
+        );
+        return u32::MAX;
+    }
     size_of(ctx, p)
 }
 

@@ -14,6 +14,9 @@ use super::todo_once;
 /// IRQ and DMA channels, as in the BLASTER variable and the program's setup.
 pub const IRQ: u8 = 5;
 const LEAD_MS: u32 = 60;
+/// Below this much queued the host is about to run dry (music alone while a block's interrupt
+/// waits).
+const DRY_MS: u32 = 10;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DmaChannel {
@@ -177,6 +180,11 @@ pub struct SoundBlaster {
     out: std::collections::VecDeque<u8>,
     reset_latch: bool,
     rate: u32,
+    /// `rate` came from a time constant (40h): on SB Pro stereo that counts both channels'
+    /// samples, so frames go at half of it (issue 1788).
+    rate_tc: bool,
+    /// A DSP 80h silence block (frames) waiting to play; its end raises the 8-bit interrupt.
+    silence: Option<u32>,
     block_len: u32,
     /// The running transfer: format, block length in units of its DMA channel, auto-init;
     /// and how far into the block playback is.
@@ -202,6 +210,11 @@ pub struct SoundBlaster {
     /// THESEUS_WAV=<path>: everything sent to the host, also to a WAV file (native only).
     #[cfg(not(target_family = "wasm"))]
     wav: Option<WavDump>,
+    /// Why the last pump sent no digital block (logged when it changes), and the last DSP
+    /// command: to see where playback stands.
+    gate: &'static str,
+    last_cmd: u8,
+    irq_wait: u32,
 }
 
 impl SoundBlaster {
@@ -216,6 +229,8 @@ impl SoundBlaster {
             out: Default::default(),
             reset_latch: false,
             rate: 11025,
+            rate_tc: false,
+            silence: None,
             block_len: 0x800,
             transfer: None,
             paused: false,
@@ -232,6 +247,27 @@ impl SoundBlaster {
             speaker_phase: 0.0,
             #[cfg(not(target_family = "wasm"))]
             wav: None,
+            gate: "",
+            last_cmd: 0,
+            irq_wait: 0,
+        }
+    }
+
+    /// The frames last sent to the host (tests).
+    #[cfg(test)]
+    pub fn last_sent(&self) -> &[(i16, i16)] {
+        &self.frames
+    }
+
+    /// Note why pump stands where it does, logged when that changes.
+    fn set_gate(&mut self, gate: &'static str) {
+        if self.gate != gate {
+            log::info!(
+                "sb: pump {gate} (last DSP command {:02x}h, transfer {:?})",
+                self.last_cmd,
+                self.transfer
+            );
+            self.gate = gate;
         }
     }
 
@@ -296,6 +332,7 @@ impl SoundBlaster {
                     self.out.clear();
                     self.out.push_back(0xaa);
                     self.transfer = None;
+                    self.silence = None;
                     self.irq_status = 0;
                     self.irq_raised = false;
                 }
@@ -312,8 +349,9 @@ impl SoundBlaster {
     fn command(&mut self) {
         let c = self.cmd[0];
         let args = match c {
-            0x10 | 0x40 | 0xe0 | 0xe4 | 0x38 => 1,
-            0x14 | 0x16 | 0x17 | 0x24 | 0x41 | 0x42 | 0x48 | 0x74..=0x77 => 2,
+            // 04h/0Fh, 05h/0Eh: SB16 ASP mode, codec parameter, register set/get (issue 1787).
+            0x04 | 0x0f | 0x10 | 0x40 | 0xe0 | 0xe4 | 0x38 => 1,
+            0x05 | 0x0e | 0x14 | 0x16 | 0x17 | 0x24 | 0x41 | 0x42 | 0x48 | 0x74..=0x77 | 0x80 => 2,
             0xb0..=0xcf => 3,
             _ => 0,
         };
@@ -321,11 +359,26 @@ impl SoundBlaster {
             return;
         }
         let a = std::mem::take(&mut self.cmd);
+        self.last_cmd = c;
         let len16 = |lo: u8, hi: u8| (lo as u32 | (hi as u32) << 8) + 1;
         match c {
             0x10 => {} // direct DAC
-            0x40 => self.rate = 1_000_000 / (256 - a[1] as u32),
-            0x41 | 0x42 => self.rate = ((a[1] as u32) << 8) | a[2] as u32,
+            0x40 => {
+                let tc = a.get(1).copied().unwrap_or(0) as u32;
+                self.rate = 1_000_000u32
+                    .checked_div(256u32.saturating_sub(tc))
+                    .unwrap_or(1_000_000);
+                self.rate_tc = true;
+            }
+            0x41 | 0x42 => {
+                let b = |i: usize| a.get(i).copied().unwrap_or(0) as u32;
+                self.rate = (b(1) << 8) | b(2);
+                self.rate_tc = false;
+            }
+            // Silence for length samples (no DMA), then the 8-bit interrupt.
+            0x80 => self.silence = Some(len16(a[1], a[2])),
+            // No ASP on this card: the arguments are taken, nothing is answered.
+            0x04 | 0x05 | 0x0e | 0x0f => todo_once(format!("SB16 ASP command {c:02x}h")),
             0x48 => self.block_len = len16(a[1], a[2]),
             // 8-bit single cycle / auto-init (DSP 1-3 style, mono unless the SB Pro mixer says).
             0x14 | 0x1c | 0x90 | 0x91 => {
@@ -459,28 +512,106 @@ impl SoundBlaster {
         }
     }
 
+    /// The music (and the speaker) alone, in 10 ms blocks, up to LEAD_MS queued; with
+    /// `dry_only`, only while the host has less than DRY_MS left.
+    fn music_alone(&mut self, ticks: u64, dry_only: bool) {
+        if !self.fm.active && self.speaker.is_none() {
+            return;
+        }
+        let rate = self.stream.as_ref().map_or(22050, |s| s.1);
+        // Bytes (16-bit stereo) and frames per 10 ms block at `rate`.
+        let dry = rate
+            .saturating_mul(4 * DRY_MS)
+            .checked_div(1000)
+            .unwrap_or(0);
+        let block = (rate as usize).checked_div(100).unwrap_or(0);
+        while self.stream_wants(rate)
+            && (!dry_only
+                || self
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| s.0.queued_bytes() < dry))
+        {
+            self.frames.clear();
+            self.frames.resize(block, (0, 0));
+            self.send(rate, ticks);
+        }
+    }
+
+    /// Frames per second for a transfer in `stereo`: the 40h time constant's rate counts the
+    /// samples of both channels (Creative: tc = 256 - 1000000 / (channels * rate)).
+    fn frame_rate(&self, stereo: bool) -> u32 {
+        if self.rate_tc && stereo {
+            self.rate >> 1
+        } else {
+            self.rate
+        }
+    }
+
+    /// The running transfer's frame rate (tests).
+    #[cfg(test)]
+    pub fn play_rate(&self) -> Option<u32> {
+        self.transfer.map(|(fmt, _, _)| self.frame_rate(fmt.stereo))
+    }
+
+    /// Whether the DSP has bytes for the program to read (tests).
+    #[cfg(test)]
+    pub fn dsp_output_pending(&self) -> bool {
+        !self.out.is_empty()
+    }
+
     /// Feed the host. `ticks`: the program's time (PIT ticks delivered), for the FM music.
     pub fn pump(&mut self, memory: &Memory, ticks: u64) {
-        let Some((fmt, block_len, auto)) = self.transfer else {
-            // No digital audio running: the music (and the speaker) alone, in 10 ms blocks.
-            if self.fm.active || self.speaker.is_some() {
-                let rate = self.stream.as_ref().map_or(22050, |s| s.1);
-                while self.stream_wants(rate) {
-                    self.frames.clear();
-                    self.frames.resize(rate as usize / 100, (0, 0));
-                    self.send(rate, ticks);
-                }
+        if let Some(n) = self.silence
+            && !self.irq_pending()
+        {
+            self.set_gate("silence");
+            let rate = self.frame_rate(false).clamp(4000, 48000);
+            if !self.stream_wants(rate) {
+                return;
             }
+            self.frames.clear();
+            self.frames.resize(n as usize, (0, 0));
+            self.send(rate, ticks);
+            self.silence = None;
+            self.irq_status |= 1;
+            self.irq_raised = true;
+            return;
+        }
+        let Some((fmt, block_len, auto)) = self.transfer else {
+            self.set_gate("idle");
+            self.music_alone(ticks, false);
             return;
         };
-        if self.paused || self.irq_pending() {
+        // While no digital block can go out, the music (and the speaker) still play: on the
+        // card the FM chip reaches the mixer on its own path, whatever the DSP does (issue
+        // 1662: a driver that pauses the DSP after a sample, or stops its DMA, and leaves the
+        // transfer there).
+        if self.paused {
+            self.set_gate("paused");
+            self.music_alone(ticks, false);
             return;
         }
+        if self.irq_pending() {
+            self.irq_wait = self.irq_wait.saturating_add(1);
+            if self.irq_wait > 5000 {
+                self.set_gate("waits for an interrupt acknowledge");
+            }
+            // Between blocks this is the normal state (the handler refills the buffer, then
+            // the next block goes out): music alone only once the host has run dry, so a
+            // late acknowledge doesn't put gaps into the digital stream.
+            self.music_alone(ticks, true);
+            return;
+        }
+        self.irq_wait = 0;
         let c = if fmt.bits16 { 5 } else { 1 };
         if self.dma.ch[c].masked {
+            self.set_gate("dma masked");
+            self.music_alone(ticks, false);
             return;
         }
-        let rate = self.rate.clamp(4000, 48000);
+        self.set_gate("playing");
+        let rate = self.frame_rate(fmt.stereo).clamp(4000, 48000);
         if !self.stream_wants(rate) {
             return;
         }
@@ -493,13 +624,36 @@ impl SoundBlaster {
         let mut raw = Vec::with_capacity(bytes as usize);
         let ch = &mut self.dma.ch[c];
         let mut pos = ch.pos * unit;
+        // The page register reaches 16 MB; guest memory may be smaller (a real-mode program's
+        // is 1.1 MB). A buffer byte past its end reads as nothing: its frame is silence
+        // (logged once), never a panic (issue 888).
+        let mut outside = false;
         for _ in 0..bytes {
-            raw.push(memory.bytes[(addr + pos % len.max(1)) as usize]);
+            let b = memory
+                .bytes
+                .get((addr + pos % len.max(1)) as usize)
+                .copied();
+            outside |= b.is_none();
+            raw.push(b);
             pos += 1;
+        }
+        if outside {
+            super::info_once(format!(
+                "sb: DMA channel {c} buffer {addr:#x}+{len:#x} is past the end of memory: silence"
+            ));
         }
         let end = pos >= len;
         ch.pos = (pos % len.max(1)) / unit;
         for f in raw.chunks_exact(frame) {
+            if f.iter().any(Option::is_none) {
+                self.frames.push((0, 0));
+                continue;
+            }
+            let mut fb = [0u8; 4]; // a frame is at most 16-bit stereo
+            for (d, b) in fb.iter_mut().zip(f) {
+                *d = b.unwrap_or(0);
+            }
+            let f = &fb;
             let sample = |i: usize| -> i16 {
                 if fmt.bits16 {
                     let v = i16::from_le_bytes([f[i * 2], f[i * 2 + 1]]);

@@ -2,12 +2,14 @@
 import type * as exe from "./exe/basicdd/basicdd.js";
 import { exeBase, setVariant, wasmBase } from "./config.js";
 import { diag, installDiag } from "./diag.js";
+import { loadModule } from "./modload.js";
+import { trapFields } from "./trapreport.js";
 
 installDiag("program worker");
 
 /** The program's file worker (io.ts), which answers its file calls; the page answers the rest. */
 let io: MessagePort | undefined;
-const FILE_CALLS = new Set(["read_file", "write_file", "delete_file", "file_here"]);
+const FILE_CALLS = new Set(["read_file", "fetch_file", "write_file", "delete_file", "file_here"]);
 
 (self as any).send_to_host = (func: string, args: any[], retAddr: number) => {
   // A failure the program reported itself (winapi crash.rs) ends the run, unless it is only its
@@ -38,20 +40,17 @@ let clockOrigin = performance.timeOrigin;
 function stopped(err: unknown): void {
   if (ended) return;
   ended = true;
-  const msg = String(err);
-  const kind = err instanceof RangeError || /call stack|stack size|stack overflow|too much recursion/i.test(msg)
-    ? "stack"
-    : /out of memory|allocation failed|could not allocate/i.test(msg) ? "oom" : "trap";
-  const fields: Record<string, unknown> = { kind, msg };
+  let guest: Record<string, unknown> | undefined;
   try {
     const ptr = program?.crash_context?.();
     if (ptr && programMemory) {
       const bytes = new Uint8Array(programMemory.buffer, ptr, program.crash_context_len()).slice();
-      Object.assign(fields, JSON.parse(new TextDecoder().decode(bytes)), { kind, msg });
+      guest = JSON.parse(new TextDecoder().decode(bytes));
     }
   } catch {
     // The state is a bonus: the failure is reported without it.
   }
+  const fields = trapFields(err, guest);
   self.postMessage({ func: "report", args: ["fail", JSON.stringify(fields)], retAddr: 0 });
 }
 
@@ -95,10 +94,15 @@ async function run(start: StartMessage) {
   // ~90 MB more of the renderer for the whole run once a module is under ~80 MB (Blood Money's
   // 66 MB; 89 MB didn't), and nothing of it compiling from bytes (it loses Chrome's code cache for
   // return visits; JavaScriptCore compiles from bytes as fast).
-  const source = await (start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name));
+  // (Fetched again if the download breaks partway: loadModule.)
+  let source: Response | ArrayBuffer | undefined;
   let exports: any;
   try {
-    exports = await exe.default({ module_or_path: source, memory });
+    exports = await loadModule(
+      async () => (source = await (start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name))),
+      (s) => exe.default({ module_or_path: s, memory }),
+      (text) => (console.warn(text), diag("wasm fetched again", { text })),
+    );
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }

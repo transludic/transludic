@@ -1,0 +1,19 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B560000: builtin
+iob[3] file=0 flag=0
+iob[11] file=0 flag=0
+iob[19] file=0 flag=0
+fgetc(w stream)=-1 ferror=0 flag=a
+fgetc(w stream) again=-1 ferror=0 flag=a
+_open(RDONLY|TRUNC)>2=1 errno=0
+ms_t.txt after _open(RDONLY|TRUNC) size=0
+_open(RDONLY|TRUNC|CREAT)>2=1 errno=0
+_findfirst ok=1
+_findclose=0 errno=0
+_findclose(closed)=0 errno=0
+_findclose(-1)=-1 errno=9
+fsetpos(-5)=-1 errno=22
+fsetpos(3)=0 errno=0 tell=3
+_chsize(99) errno 0=0 errno=0
+_chsize(99) errno preset=-1 errno=22
+done

@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
+import { discreteWheel, WheelNotches } from "./wheel.js";
 import { eventAge } from "./eventage.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
@@ -12,6 +13,7 @@ import { WebGL } from "./webgl.js";
 import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
+import { watchFocus } from "./focus.js";
 import { d3d9Backend, type D3d9Backend } from "./d3d9backend.js";
 import { linkAllowed, Telemetry, telemetryAllowed, telemetryNotice, telemetrySampled } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
@@ -21,7 +23,9 @@ import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
-import { Presenter } from "./present.js";
+import { Presenter, unknownSurface } from "./present.js";
+import { isPostedFrame, Surfaces } from "./surfaces.js";
+import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
@@ -30,9 +34,10 @@ import { diag, installDiag } from "./diag.js";
 import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
+import { showNoStorageNote } from "./storagenote.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { envKey, envParams, hasEnvParam } from "./envname.js";
+import { envKey, envParams, hasEnvParam, runEnv } from "./envname.js";
 import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
@@ -83,10 +88,23 @@ class MessageQueue implements PadSink {
     return promise;
   }
 
+  /** Input behind a mouse release that waits (a short click's, see `other`), until it goes. */
+  private holdBack: Event[] | undefined;
   private enqueue = (e: Event) => {
+    // Keys (held for walking, repeating) don't move the cursor, nor do the mouse's own buttons;
+    // other input may. As it comes, not as it goes to the program (a release held back, below).
+    // (A mouse button's release counted: the next move rebased and the next click homed,
+    // turning a 3D view, whenever the release reached the queue before them, issue 331.)
+    if (e.type !== "pointerto" && !(e instanceof KeyboardEvent) && !isMouseButton(e)) this.following = false;
+    if (this.holdBack) {
+      e.preventDefault();
+      this.holdBack.push(e);
+      return;
+    }
+    this.deliver(e);
+  };
+  private deliver = (e: Event) => {
     e.preventDefault();
-    // Keys (held for walking, repeating) don't move the cursor; other input may.
-    if (e.type !== "pointerto" && !(e instanceof KeyboardEvent)) this.following = false;
     if (this.waiter) {
       this.waiter(e);
       this.waiter = undefined;
@@ -118,6 +136,17 @@ class MessageQueue implements PadSink {
       debug(e);
       if (e.pointerType === "mouse") {
         this.mouseDownAt = performance.now();
+        this.mouseButtons = e.buttons;
+        // A mouse has no implicit capture: without it the release lands on whatever is under
+        // the pointer by then (the menu button, a touch chip) and the game's button stays down
+        // (issue 956). Under pointer lock every event comes here anyway.
+        if (document.pointerLockElement !== dom) {
+          try {
+            dom.setPointerCapture(e.pointerId);
+          } catch {
+            // (No such pointer any more: nothing to capture.)
+          }
+        }
         if (!NO_LOCK && document.pointerLockElement !== dom) {
           try {
             (dom.requestPointerLock() as any)?.catch?.(() => {});
@@ -328,11 +357,8 @@ class MessageQueue implements PadSink {
         return;
       }
       if (!touch && e.type === "pointerup") {
-        // A click whose press and release land in the same frame can be lost under ?fps (the
-        // game samples its buttons once a frame): the release waits until the press is
-        // TOUCH_STEP_MS old, as a tap's does.
-        const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
-        if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
+        this.mouseButtons = e.buttons;
+        return this.mouseRelease(e);
       }
       if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) {
         // Scaled by the player's mouse speed (mousespeed.ts; the fractions carry over).
@@ -347,21 +373,38 @@ class MessageQueue implements PadSink {
     dom.onpointerenter = () => {
       this.fresh = true;
     };
-    dom.onpointermove = other;
+    dom.onpointermove = (e) => {
+      other(e);
+      // A second mouse button pressed or released while another is held comes as a pointermove
+      // whose `button` names it (pointer events send pointerdown/up only for the first down and
+      // the last up): the game gets that button's change, after the motion (issue 955).
+      // Only when that button's bit flipped (a browser reporting 0 for plain moves would
+      // otherwise press or release the left button at every move).
+      if (e.pointerType !== "mouse") return;
+      const bit = e.button >= 0 ? (BUTTON_BITS[e.button] ?? 0) : 0;
+      const flipped = (e.buttons ^ this.mouseButtons) & bit;
+      this.mouseButtons = e.buttons;
+      if (!flipped) return;
+      if (e.buttons & bit) {
+        this.mouseDownAt = performance.now();
+        this.enqueue(new PointerEvent("pointerdown", e));
+      } else {
+        this.mouseRelease(new PointerEvent("pointerup", e));
+      }
+    };
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
-    // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
+    // lists scroll. One browser click is one notch (wheel.ts, issue 1796).
     dom.onwheel = (e) => {
       e.preventDefault();
-      this.wheelPx -= e.deltaMode === 0 ? e.deltaY : e.deltaY * WHEEL_PX;
-      const notches = Math.trunc(this.wheelPx / WHEEL_PX);
-      if (!notches) return;
-      this.wheelPx -= notches * WHEEL_PX;
-      this.wheel(notches);
+      // (deltaMode first: Firefox reports lines only to a page that reads it before deltaY.)
+      const mode = e.deltaMode;
+      const notches = -this.wheelNotches.take(e.deltaY, mode, discreteWheel(e, mode));
+      if (notches) this.wheel(notches);
     };
   }
-  private wheelPx = 0;
+  private wheelNotches = new WheelNotches();
   /** Motion under pointer lock, taken as it arrives (not as the lock is when the program polls).
    * Moves the program hasn't taken yet add up into one message: each message is a round trip
    * from the program's worker to the page, and a fast mouse sends more moves than the program has
@@ -369,7 +412,9 @@ class MessageQueue implements PadSink {
    * serializeEvent carries what isn't a whole pixel over to the next move. */
   private lockedMotion(dx: number, dy: number) {
     if (!dx && !dy) return;
-    const last = this.messages[this.messages.length - 1];
+    // (Behind a release that waits, the last held: never a move from before it, see holdBack.)
+    const queue = this.holdBack ?? this.messages;
+    const last = queue[queue.length - 1];
     if (last?.type === "pointerrel" && LOCKED_MOTION.has(last)) {
       const d = (last as CustomEvent).detail as number[];
       d[0] = d[0]! + dx;
@@ -382,6 +427,34 @@ class MessageQueue implements PadSink {
   }
   /** When a mouse button last went down (performance.now()). */
   private mouseDownAt = 0;
+  /** The mouse's buttons as last seen (PointerEvent.buttons): which one a chorded move changed. */
+  private mouseButtons = 0;
+  /** A mouse button's release. A click whose press and release land in the same frame can be
+   * lost under ?fps (the game samples its buttons once a frame): the release waits until the
+   * press is TOUCH_STEP_MS old, as a tap's does. */
+  private mouseRelease(e: PointerEvent) {
+    // (Behind a release already waiting: in order, after it.)
+    if (this.holdBack) {
+      e.preventDefault();
+      return void this.holdBack.push(e);
+    }
+    const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
+    if (wait <= 0) return this.enqueue(e);
+    // Input after it waits too, so it comes after the release, in order (issue 965: a move
+    // overtook it, and the click became a drag).
+    e.preventDefault();
+    const held: Event[] = (this.holdBack = []);
+    setTimeout(() => {
+      this.holdBack = undefined;
+      this.deliver(e);
+      for (const h of held) {
+        // A release among them waits its own step, and what follows it waits behind it.
+        if (h.type === "pointerup" && (h as PointerEvent).pointerType === "mouse") this.mouseRelease(h as PointerEvent);
+        else if (this.holdBack) (this.holdBack as Event[]).push(h);
+        else this.deliver(h);
+      }
+    }, wait);
+  }
 
   /** The game's cursor to the bottom-right corner (tapSelect), after the tap's click. Not on a
    * timer: user32 (MessageQueue::cursor_to) holds the move back until the program has read the
@@ -691,12 +764,16 @@ class MessageQueue implements PadSink {
   private touchSteps: Promise<void> = Promise.resolve();
   private touchFrame = 0;
   private touch(step: () => void, ms = TOUCH_STEP_MS, release = false) {
-    this.touchSteps = this.touchSteps.then(async () => {
-      if (release) await pressHeld(this.touchFrame, performance.now(), ms);
-      else if (ms > 0) await new Promise((ok) => setTimeout(ok, ms));
-      step();
-      this.touchFrame = framesShown();
-    });
+    this.touchSteps = this.touchSteps
+      .then(async () => {
+        if (release) await pressHeld(this.touchFrame, performance.now(), ms);
+        else if (ms > 0) await new Promise((ok) => setTimeout(ok, ms));
+        step();
+        this.touchFrame = framesShown();
+      })
+      // One step that throws is logged; the chain goes on (a rejected one dropped every later
+      // tap until a reload, issue 966).
+      .catch((e) => console.error(`touch input: ${e}`));
   }
 
   /** Keys held, by KeyboardEvent.code, released if the page loses focus. */
@@ -717,36 +794,32 @@ class MessageQueue implements PadSink {
     };
     window.addEventListener("keydown", key);
     window.addEventListener("keyup", key);
-    // The page shown or focused again after it was hidden or lost focus: the program hears it
-    // is the active application again (user32: WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS), once.
-    // A program that went inactive on some other message stops drawing until then (Halo, back
-    // at its menu on a MacBook, 2026-12-06). Coming back is both a focus and a
-    // visibilitychange: only the first posts it.
-    let deactivated = false;
-    window.addEventListener("blur", () => {
+    // The page losing focus or hidden, and focused and shown again: the program hears it lost and
+    // got back the activation (user32: WM_ACTIVATEAPP and the rest, issue 1626), once per change
+    // (focus.ts). A program that went inactive stops drawing until it hears it is back (Halo, back
+    // at its menu on a MacBook, 2026-12-06). Keys held are released at every blur.
+    watchFocus(window, document, (active) => {
+      this.enqueue(new CustomEvent(active ? "activate" : "deactivate"));
+      if (active) this.fresh = true;
+    }, () => {
       for (const code of this.held) this.enqueue(new KeyboardEvent("keyup", { code }));
       this.held.clear();
-      deactivated = true;
     });
-    const activate = () => {
-      if (document.visibilityState !== "visible") {
-        deactivated = true;
-        return;
-      }
-      if (!deactivated) return;
-      deactivated = false;
-      this.enqueue(new CustomEvent("activate"));
-      this.fresh = true;
-    };
-    window.addEventListener("focus", activate);
-    document.addEventListener("visibilitychange", activate);
     // The browser takes Escape to release the pointer and doesn't pass it on; the game's
     // Escape (its menu) is what the player meant, so send one. But only for a loss Escape explains:
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
     // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
+    // (Nor when the locked canvas left the page: gl_run's swap to the GL canvas, issue 1793.)
+    let locked: Element | null = null;
     document.addEventListener("pointerlockchange", () => {
       this.fresh = true;
-      if (document.pointerLockElement) return;
+      const was = locked;
+      locked = document.pointerLockElement;
+      if (locked) return;
+      if (was && !was.isConnected) {
+        console.log("pointer lock lost with its canvas replaced: no Escape sent to the game");
+        return;
+      }
       const now = performance.now();
       if (now - this.lastEscape < 200) return;
       if (now - this.lastOtherKey < 300 || document.hidden || !document.hasFocus()) {
@@ -802,8 +875,6 @@ const centroid = (at: Map<number, [number, number]>): [number, number] => {
 const TOUCH_HOLD_MS = Number(new URLSearchParams(window.location.search).get("touchhold") ?? 350);
 /** How far (canvas pixels) a finger may wander and still tap. */
 const TOUCH_SLOP = 10;
-/** Wheel pixels (trackpad scrolling) to a notch. */
-const WHEEL_PX = 40;
 
 /** An iPad or iPhone. iPadOS Safari presents itself as a Mac; its touch points give it away. */
 const APPLE_MOBILE =
@@ -837,9 +908,25 @@ function debug(e: PointerEvent) {
  * or window, a file call that failed). */
 const SYNC_FAILED = -1;
 
+/** A mouse's button press or release (not its motion, nor a touch). */
+function isMouseButton(e: Event): boolean {
+  return (e.type === "pointerdown" || e.type === "pointerup") && (e as PointerEvent).pointerType === "mouse";
+}
+
+/** PointerEvent.buttons' bit for each PointerEvent.button (left, middle, right, back, forward). */
+const BUTTON_BITS = [1, 4, 2, 8, 16];
+
 /** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
 function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
+}
+
+/** A 2D surface (no WebGL 2, or ?2d): a canvas off the page, drawn into the window (render). */
+function canvasSurface(width: number, height: number): HTMLCanvasElement {
+  const surface = document.createElement("canvas");
+  surface.width = width;
+  surface.height = height;
+  return surface;
 }
 
 class Host implements exe.WasmHost {
@@ -848,8 +935,21 @@ class Host implements exe.WasmHost {
   consoleOutput = "";
   window_: HTMLCanvasElement | undefined;
 
-  surfaces: Map<number, HTMLCanvasElement> = new Map();
-  nextSurface = 1;
+  /** The window's surfaces: the presenter's, or 2D canvases (surfaces.ts). */
+  private surf = new Surfaces<Presenter, HTMLCanvasElement>(
+    () => (this.window_ ? Presenter.create(this.window_, (text) => this.console_write(text + "\n")) : undefined),
+    canvasSurface,
+    // For test harnesses: switching scalers (presenter.scaler) while a game runs.
+    (presenter) => ((globalThis as any).presenter = presenter),
+  );
+  get surfaces(): Map<number, HTMLCanvasElement> {
+    return this.surf.canvases;
+  }
+  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
+   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
+  private get presenter(): Presenter | undefined {
+    return this.surf.presenter;
+  }
   messageQueue = new MessageQueue();
   constructor(public wasmMemory: WebAssembly.Memory) {
     this.consoleDom.id = "console";
@@ -875,7 +975,10 @@ class Host implements exe.WasmHost {
 
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
-    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
+    // A frame posted with a fifth argument 1 (host/src/wasm.rs post_indexed) has an answer slot,
+    // but the program goes on without waiting for it, so holding it doesn't stop the program.
+    const posted = isPostedFrame(e.data);
+    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr && !posted)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
     if (typeof (this as any)[msg.func] !== "function") {
@@ -972,7 +1075,7 @@ class Host implements exe.WasmHost {
     // fatal error box is on screen already; its exit follows when it's closed.)
     if (kind === "exit" || /"kind":"exit"/.test(json)) {
       this.wakeLock?.release();
-      showEnded(true);
+      showEnded(true, json);
     } else if (kind === "fail" && !/"kind":"fatal"/.test(json)) {
       // (A DOS program built before the dos crate reported its exit ends in a panic that says so.)
       showEnded(this.exitPanic, json);
@@ -1074,25 +1177,14 @@ class Host implements exe.WasmHost {
     // which has none, doesn't hold a second WebGL context. (On the GL game's own canvas,
     // getContext would hand it the game's context.)
     const gl = this.window_ === this.glCanvas;
-    if (!this.presenter && this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d")) {
-      this.presenter = Presenter.create(this.window_, (text) => this.console_write(text + "\n"));
-      // For test harnesses: switching scalers (presenter.scaler) while a game runs.
-      (globalThis as any).presenter = this.presenter;
-    }
-    if (this.presenter) return this.presenter.createSurface(width, height);
-    const surface = document.createElement("canvas");
-    surface.width = width;
-    surface.height = height;
-    // Off the page: surfaces are drawn into the window (render), never shown themselves.
-
-    const id = this.nextSurface++;
-    this.surfaces.set(id, surface);
-    return id;
+    // Answered before the presenter is made (surfaces.ts: Duke's start-up sound dropout).
+    return this.surf.create(width, height, !!this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d"));
   }
 
-  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
-   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
-  private presenter: Presenter | undefined;
+  /** The program released surface `id` (wasm.rs Surface's drop; deusex-web issue 1792). */
+  free_surface(id: number): void {
+    this.surf.free(id);
+  }
 
   /** Full screen and letterboxed, like a GL game's canvas (index.html canvas.game), but its
    * pixels are the screen's (screen.ts): frames are drawn scaled into it, not stretched by the
@@ -1167,11 +1259,19 @@ class Host implements exe.WasmHost {
 
   /** `workerMs`: the program's own work on this frame (host/src/wasm.rs frame_busy_ms). */
   render(_window_id: number, surface_id: number, workerMs?: number) {
+    // The window's canvas holds the GL context now (gl_run swapped it): no 2D frames on it
+    // (gdicanvas.ts, issue 1143).
+    if (!draws2d(this.window_, this.glCanvas)) {
+      if (!this.dropped2d) this.console_write(DROPPED_2D + "\n");
+      this.dropped2d = true;
+      return;
+    }
     const start = performance.now();
     if (this.presenter) {
       this.presenter.show(surface_id);
     } else {
-      const surface = this.surfaces.get(surface_id)!;
+      const surface = this.surfaces.get(surface_id);
+      if (!surface) return unknownSurface("show", surface_id);
       // Input maps to the frame's pixels (a DirectDraw display mode may differ from the
       // window's size).
       setGameSize(this.window_!, surface.width, surface.height);
@@ -1194,6 +1294,9 @@ class Host implements exe.WasmHost {
     }
   }
 
+  /** A 2D frame was dropped on the GL canvas (render): logged once. */
+  private dropped2d = false;
+
   /** Called at the program's first frame (2D or GL). */
   firstFrame: (() => void) | undefined;
 
@@ -1212,9 +1315,10 @@ class Host implements exe.WasmHost {
   }
 
   /** 8-bit pixels (len bytes at ptr) and their palette (256 entries of R, G, B and flags at
-   * `palette`), read before the worker goes on. The presenter looks the colors up as it draws;
-   * a 2D canvas needs RGBA. */
-  set_indexed(id: number, ptr: number, len: number, palette: number): number {
+   * `palette`), read before the answer: the worker waits for it, or (`_posted`, 1: wasm.rs
+   * post_indexed) went on with its own copy, which it keeps until then. The presenter looks the
+   * colors up as it draws; a 2D canvas needs RGBA. */
+  set_indexed(id: number, ptr: number, len: number, palette: number, _posted?: number): number {
     const pixels = new Uint8Array(this.wasmMemory.buffer, ptr, len);
     if (this.presenter) {
       this.presenter.setIndexed(id, pixels, new Uint8Array(this.wasmMemory.buffer, palette, 1024));
@@ -1228,7 +1332,8 @@ class Host implements exe.WasmHost {
   }
 
   private putPixels(id: number, rgba: Uint8ClampedArray<ArrayBuffer>) {
-    const surface = this.surfaces.get(id)!;
+    const surface = this.surfaces.get(id);
+    if (!surface) return unknownSurface("pixels", id);
     surface.getContext("2d")!.putImageData(new ImageData(rgba, surface.width), 0, 0);
   }
 
@@ -1263,6 +1368,7 @@ class Host implements exe.WasmHost {
       mousewheel: 9,
       viewscroll: 10,
       activate: 11,
+      deactivate: 12,
       mousebutton: 2,
       keydown: 5,
       keyup: 6,
@@ -1292,6 +1398,8 @@ class Host implements exe.WasmHost {
       }
       case "activate":
         return [11, 0, 0, 0];
+      case "deactivate":
+        return [12, 0, 0, 0];
       case "mousebutton": {
         // A gamepad's button, where the guest's cursor is.
         const [down, button, buttons] = (event as CustomEvent).detail;
@@ -1468,6 +1576,10 @@ class Host implements exe.WasmHost {
    * are no files to read (2), and what the program writes isn't kept (2: it keeps it itself). */
   read_file(path: string, _ptr: number, len: number, offset?: number): number {
     console.warn(`read_file ${path}: ${len} bytes${offset === undefined ? "" : ` at ${offset}`}: failed (no files)`);
+    return 2;
+  }
+
+  fetch_file(): number {
     return 2;
   }
 
@@ -1718,7 +1830,10 @@ const PROGRAMS = new Map<string, Program>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
   // and read when the game opens them (see Host.read_file). Never in a hosted build.
   ...(HOSTED ? [] : [["dxp_prog", {
-    files: tree("dx"),
+    // The game creates Running.ini at start and deletes it when it exits. Closing the tab
+    // leaves it, and the next start would open the safe-mode wizard #104 (a real modal dialog
+    // since dlgreal; deusex-web issue 1692), as the hosted demo's dxd_prog and UT's discard it.
+    files: tree("dx", ["System/Running.ini"]),
     memory: [320, 1024],
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
@@ -1766,6 +1881,71 @@ const PROGRAMS = new Map<string, Program>([
     memory: [96, 256],
     env: [["THESEUS_CWD", "DUKE3D"]],
   }] as [string, Program]] : []),
+  // The Curse of Monkey Island demo (deusex-web comidemo): C:\Curse_demo is public/comidemo (the
+  // demo's files less DIRECTX), listed in comidemo-index.json. Never in a hosted build yet.
+  ...(HOSTED ? [] : [["comi_prog", {
+    title: "The Curse of Monkey Island (demo)",
+    files: tree("comidemo"),
+    // A 128 MB guest (build-wasm.sh; its guest top is 65 MB): the module's minimum is about 133 MB.
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\Curse_demo\\COMI.EXE"],
+      ["THESEUS_CWD", "C:\\Curse_demo"],
+    ],
+  }] as [string, Program]]),
+  // Oddworld: Abe's Oddysee demo (deusex-web abedemo): C:\abeodd is public/abedemo's abeodd\ (the
+  // demo's files as unpacked), listed in abedemo-index.json. Never in a hosted build yet (its licence
+  // decision is pending). THESEUS_CLASS_WINDOWS: the engine subclasses its window (the catalog's run
+  // env for the alive engine, deusex-web issue 1605); without it the game exits at VGA_DisplaySet.
+  ...(HOSTED ? [] : [["abe_prog", {
+    title: "Oddworld: Abe's Oddysee (demo)",
+    files: tree("abedemo"),
+    // A 128 MB guest (build-wasm.sh; its guest top is 50 MB into the first level).
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\abeodd\\AbeDemo.exe"],
+      ["THESEUS_CWD", "C:\\abeodd"],
+      ["THESEUS_CLASS_WINDOWS", "1"],
+    ],
+  }] as [string, Program]]),
+  // Oddworld: Abe's Exoddus demo (deusex-web exoddusdemo), the same engine: C:\exoddus is
+  // public/exoddusdemo's exoddus\ (the cab's files plus the CD-resident movies vision.ddv,
+  // v1a4s01.ddv and prophecy.ddv, as exoddusdemo/exo_iter.sh lays out its native runs), listed in
+  // exoddusdemo-index.json. The install key's Movie Path (the only value the exe reads) comes from
+  // registry.txt there. Never in a hosted build yet (its licence decision is pending).
+  ...(HOSTED ? [] : [["exo_prog", {
+    title: "Oddworld: Abe's Exoddus (demo)",
+    files: tree("exoddusdemo"),
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\exoddus\\Exoddus.exe"],
+      ["THESEUS_CWD", "C:\\exoddus"],
+      ["THESEUS_REGISTRY", "C:\\exoddus\\registry.txt"],
+      ["THESEUS_CLASS_WINDOWS", "1"],
+    ],
+  }] as [string, Program]]),
+  // The translated DOS demos (deusex-web demosweb/: demos.sh, stage.sh): each one's C:\ is
+  // public/<game> (the demo's files as its native run tree has them), listed in <game>-index.json.
+  // A 64 MB guest each (build-wasm.sh), as Duke. Dev server only: their licences aren't checked
+  // for hosting.
+  ...(HOSTED ? [] : ([
+    // Sam draws its cursor from the motion counters (int 33h 000Bh): a finger landing stages
+    // them (dos/src/flat/hw.rs counter_cursor). Off for every other program: Duke and Shadow
+    // Warrior turn by 000Bh, so a click must not move them.
+    ["sam_prog", "samdemo", "Sam & Max Hit the Road (demo)", [["THESEUS_DOS_COUNTER_CURSOR", "1"]]],
+    ["ihnm_prog", "ihnmdemo", "I Have No Mouth, and I Must Scream (demo)", [["THESEUS_CWD", "SCREAM"]]],
+    ["sw_prog", "swdemo", "Shadow Warrior (shareware)", []],
+    // The command tail its native runs use (deusex-web foademo).
+    ["foa_prog", "foademo", "Indiana Jones and the Fate of Atlantis (demo)", [["THESEUS_CMDLINE", " s"], ["THESEUS_DOS_COUNTER_CURSOR", "1"]]],
+    // -f skips the refresh-rate test (deusex-web issue 1542).
+    ["ewj_prog", "ewjdemo", "Earthworm Jim (demo)", [["THESEUS_CWD", "EWJ"], ["THESEUS_CMDLINE", "-f"]]],
+    ["xcm_prog", "xcomdemo", "X-COM: UFO Defense (demo)", [["THESEUS_CWD", "XCOMDEMO"], ["THESEUS_CMDLINE", '"1"']]],
+    ["gk1_prog", "gk1demo", "Gabriel Knight: Sins of the Fathers (demo)", []],
+    ["ssk_prog", "sshockdemo", "System Shock (demo)", [["THESEUS_CWD", "SHOKTEMP"]]],
+  ] as [string, string, string, [string, string][]][]).map(([prog, dir, title, env]) =>
+    // X-COM's right button turns a soldier: on touch, a finger held still right-clicks where it
+    // lifts; two fingers scroll the battlescape (the cursor on its edge).
+    [prog, { title, files: tree(dir), memory: [96, 256], env, ...(prog === "xcm_prog" ? { holdRight: "lift", twoFingerScroll: true } : {}) }] as [string, Program])),
   // Hitman: Blood Money (deusex-web/hitmanbm): the C:\ tree (game in C:\HitmanBloodMoney, with
   // the effect store theseus-fx\ and registry.txt beside it) served from public/hbm, listed in
   // hbm-index.json. Private: the user's own copy, never in a hosted build.
@@ -2045,10 +2225,11 @@ async function main() {
   if (beacon && start) {
     beacon.bytes = () => start.received;
     start.onDone = () => beacon.ready();
+    start.onFailed = () => beacon.failed();
     beacon.play(await returning!);
   }
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
-  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed())) setVariant("cov");
+  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed(params))) setVariant("cov");
   telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
   load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
@@ -2083,7 +2264,7 @@ async function main() {
       start.frame();
       beacon?.firstFrame();
     };
-    host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
+    host.onWorkerError = (json) => start.workerFailed(json);
   }
   host.pause = new Pause((text) => host.console_write(text + "\n"));
   host.pause.onChange = (paused) => host.messageQueue.nudge(paused);
@@ -2263,6 +2444,9 @@ async function main() {
   // a game's strict.accepted, comma-separated). Off otherwise until the pages carry the games'
   // baselines; every page reports what was faked (the "faked" reports, testrun.ts).
   if (!HOSTED && params.has("strict")) env.push(["THESEUS_STRICT", "1"]);
+  // Browser automation has nobody to tap a dialog: THESEUS_UNATTENDED (envname.ts runEnv), before
+  // ?env. so a run can still override it.
+  env.push(...runEnv(typeof navigator === "undefined" ? undefined : navigator));
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults; NAME may use
   // the new prefix, ?env.UTSUSHI_X (envname.ts).
   for (const [key, value] of envParams(params)) env.push([key, value]);
@@ -2324,6 +2508,7 @@ async function main() {
         if (m.ready) ready(m.ready);
         else if (m.error) fail(new Error(m.error));
         else if (m.log) host.console_write(m.log);
+        else if (m.ephemeral !== undefined) showNoStorageNote(document);
         else if (m.stats) {
           (globalThis as any).fileStats = m.stats;
           load.fileStats(m.stats);

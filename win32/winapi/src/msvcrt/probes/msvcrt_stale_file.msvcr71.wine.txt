@@ -1,0 +1,16 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7B2C0000: builtin
+fclose(f)=0 file=3 flag=0
+stale fputc=-1 errno=9 flag=28
+fopen(b) same slot=0 fd same=1 flag=80
+stale fputc after fopen=-1 errno=9 flag=28
+stale fread after fopen=0 errno=0
+stale fclose=-1 errno=0 flag=0
+fputc(g) after stale fclose=99 errno=0
+stale_b.txt="bc"
+fopen(d) same slot=1
+fputc(d)=100 errno=0
+stale_d.txt="d"
+fopen(f) same slot=1
+stale_f.txt=""
+done

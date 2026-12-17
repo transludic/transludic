@@ -19,8 +19,46 @@ class FileH {
   async createWritable() {
     let buf = new Uint8Array(0);
     return {
-      write: async (d) => { buf = new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength)); },
+      write: async (d) => {
+        if (fs.failWrite) throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+        buf = new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength)); },
       close: async () => { await sleep(fs.writeDelay); fs.writes++; this.data = buf; },
+      abort: async () => { fs.aborts++; },
+    };
+  }
+}
+/** A file as Safari before 26 has it: no createWritable, only a sync access handle; a full disk
+ * (fs.quota bytes) fails a truncate that grows the file and shortens a write past it. */
+class SyncFileH {
+  kind = "file";
+  constructor(name) { this.name = name; this.data = new Uint8Array(0); }
+  async getFile() { return new File([this.data], this.name); }
+  async createSyncAccessHandle() {
+    const f = this;
+    fs.syncOpens++;
+    fs.syncOpen++;
+    const resize = (n) => { const d = new Uint8Array(n); d.set(f.data.subarray(0, n)); f.data = d; };
+    // (Safari before 16.4: getSize, truncate, flush and close return promises.)
+    const later = (f) => (fs.syncPromises ? (...a) => new Promise((ok) => ok(f(...a))) : f);
+    return {
+      getSize: later(() => f.data.length),
+      truncate: later((n) => {
+        if (n > fs.quota) throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+        resize(n);
+      }),
+      read(into, { at = 0 } = {}) {
+        const part = f.data.subarray(at, at + into.length);
+        into.set(part);
+        return part.length;
+      },
+      write(bytes, { at = 0 } = {}) {
+        const n = fs.shortWrite ? 0 : Math.max(0, Math.min(bytes.length, fs.quota - at));
+        if (at + n > f.data.length) resize(at + n);
+        f.data.set(bytes.subarray(0, n), at);
+        return n;
+      },
+      flush: later(() => {}),
+      close: later(() => { fs.syncOpen--; }),
     };
   }
 }
@@ -39,7 +77,7 @@ class DirH {
     let f = this.items.get(name);
     if (!f) {
       if (!o.create) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
-      this.items.set(name, (f = new FileH(name)));
+      this.items.set(name, (f = fs.syncOnly ? new SyncFileH(name) : new FileH(name)));
     }
     return f;
   }
@@ -48,10 +86,14 @@ class DirH {
   }
   async *entries() { for (const e of [...this.items]) yield e; }
 }
-const fs = { root: new DirH(""), getFileDelay: 0, writeDelay: 0, writes: 0 };
+const fs = { root: new DirH(""), getFileDelay: 0, writeDelay: 0, writes: 0, syncOnly: false, quota: Infinity, failWrite: false, aborts: 0 };
 globalThis.FileSystemFileHandle = FileH;
 Object.defineProperty(globalThis, "navigator", {
-  value: { storage: { getDirectory: async () => fs.root, estimate: async () => ({ quota: 1e12, usage: 0 }) } },
+  value: { storage: { getDirectory: async () => {
+    // (WebKit's private browsing, issue 1598.)
+    if (fs.noOpfs) throw new DOMException("The operation failed for an unknown transient reason (e.g. out of memory).", "UnknownError");
+    return fs.root;
+  }, estimate: async () => ({ quota: 1e12, usage: 0 }) } },
   configurable: true,
 });
 globalThis.location = { search: "?fetchtimeout=300", href: "http://x/" };
@@ -93,6 +135,8 @@ globalThis.fetch = async (url, init = {}) => {
     status = 206;
     headers["Content-Range"] = `bytes ${a}-${b}/${data.length}`;
   }
+  // ("short": the body cut off before its end, as by a proxy that dropped the connection.)
+  if (fault === "short") body = body.subarray(0, body.length - 100);
   const slow = server.slow.get(path);
   if (slow) {
     const [pieces, ms] = slow;
@@ -137,6 +181,7 @@ function reset() {
   fs.getFileDelay = 0;
   fs.writeDelay = 0;
   fs.writes = 0;
+  Object.assign(fs, { noOpfs: false, syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0, syncOpens: 0, syncOpen: 0 });
   Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
@@ -209,6 +254,63 @@ await test("transient failures and server errors on Range requests don't give Ra
   assert(!files.noRange && !files.stats.noRange, "Range still on");
   assert(await read(files, "big.u", 20 << 20, 1000), "later read");
   assert(server.log.every(([, r]) => r), "no whole download of the 40 MB file");
+});
+
+// Issue 961: a set's whole-file job dropped again and again restarted whole from byte 0.
+await test("a working set's whole file dropped for chunks-only becomes the set's chunks", async () => {
+  reset();
+  game({ "big.u": 3 << 20 });
+  const files = await open();
+  files.pump = () => {};
+  const i = files.addSet("level", [["big.u", -1]], CHUNK, false);
+  const set = files.sets[i];
+  const job = set.jobs.shift();
+  assert(job.n === -1, "the set lists it whole");
+  files.chunksOnly.add("big.u"); // (dropped WHOLE_RETRIES times)
+  // The program's read drops it.
+  files.fetchPiece = (path, entry, n) => {
+    files.inflight.set(files.pieceName(entry, n), { aborted: true });
+    return Promise.resolve(undefined);
+  };
+  files.run(job, "fill");
+  await sleep(10);
+  const chunks = (3 << 20) / CHUNK;
+  assert(set.jobs.length === chunks && set.jobs.every((j) => j.n >= 0 && j.set === i), `the set's jobs: ${JSON.stringify(set.jobs.map((j) => j.n))}`);
+  assert(set.left === chunks, `left ${set.left}`);
+  assert(set.jobs.every((j) => files.setOf.get(files.pieceName(j.entry, j.n)) === i), "each chunk the set's");
+});
+
+// Issue 960: one short 206 body turned Range off for every file.
+await test("a Range answer cut short is fetched again; Range stays on", async () => {
+  reset();
+  game({ "big.u": 40 << 20, "other.u": 40 << 20 });
+  server.faults.set("big.u", ["short"]);
+  const files = await open();
+  assert(await read(files, "big.u", 100, 1000), "read");
+  assert(!files.noRange && !files.stats.noRange, "Range still on");
+  assert(await read(files, "other.u", 20 << 20, 1000), "another file");
+  assert(server.log.every(([, r]) => r), "nothing fetched whole");
+});
+
+await test("a file too big to fetch whole whose Range answers keep coming short: Range given up, the read works", async () => {
+  reset();
+  game({ "big.u": 40 << 20 });
+  server.faults.set("big.u", ["short", "short", "short", "short"]);
+  const files = await open();
+  assert(await read(files, "big.u", 100, 1000), "read");
+  assert(files.noRange, "Range given up");
+});
+
+await test("a small file whose Range answers keep coming short is fetched whole; others keep Range", async () => {
+  reset();
+  game({ "small.u": 3 << 20, "big.u": 40 << 20 });
+  server.faults.set("small.u", ["short", "short"]);
+  const files = await open();
+  assert(await read(files, "small.u", 100, 1000), "read");
+  assert(!files.noRange, "Range still on");
+  assert(server.log.some(([p, r]) => p === "small.u" && !r), "small.u fetched whole");
+  assert(await read(files, "big.u", 20 << 20, 1000), "big.u");
+  assert(server.log.filter(([p]) => p === "big.u").every(([, r]) => r), "big.u by Range");
 });
 
 await test("a server ignoring Range: the whole file is fetched and stored once, chunks copied", async () => {
@@ -355,6 +457,43 @@ await test("a server ignoring Range: a chunk read while its whole answer comes w
   assert(files.stats.fetched === 8 << 20, `${files.stats.fetched >> 20} MB read`);
 });
 
+// Issue 957: Safari's sync-handle path truncated the old save before writing the new one.
+for (const promises of [false, true]) await test(`a save that fails for space (Safari's sync handle${promises ? ", methods returning promises" : ""}) leaves the previous save as it was`, async () => {
+  reset();
+  game({ "game.dat": 1000 });
+  fs.syncOnly = true;
+  fs.syncPromises = promises;
+  const files = await open();
+  const save = (n, v) => new Uint8Array(n).fill(v);
+  const saved = async () => (await (await (await fs.root.getDirectoryHandle("game")).getDirectoryHandle("files")).getFileHandle("save.sav")).data;
+  assert(await files.write("save.sav", save(3000, 1)), "first save");
+  fs.quota = 4000;
+  assert(!(await files.write("save.sav", save(5000, 2))), "a save that doesn't fit fails");
+  let d = await saved();
+  assert(d.length === 3000 && d.every((v) => v === 1), `the previous save is kept (${d.length} bytes, [0]=${d[0]})`);
+  assert(await files.write("save.sav", save(1000, 3)), "a shorter save");
+  d = await saved();
+  assert(d.length === 1000 && d.every((v) => v === 3), `a shorter save replaces it whole (${d.length} bytes)`);
+  fs.shortWrite = true;
+  assert(!(await files.write("save.sav", save(1500, 5))), "a write that comes short fails");
+  fs.shortWrite = false;
+  d = await saved();
+  assert(d.length === 1000 && d.every((v) => v === 3), `after a short write, the old length (${d.length} bytes)`);
+  assert(await files.write("save.sav", save(3500, 4)), "a longer save that fits");
+  d = await saved();
+  assert(d.length === 3500 && d.every((v) => v === 4), `a longer save (${d.length} bytes)`);
+});
+
+await test("a save whose writable fails is aborted (the file stays as it was)", async () => {
+  reset();
+  game({ "game.dat": 1000 });
+  const files = await open();
+  assert(await files.write("save.sav", new Uint8Array(100).fill(1)), "first save");
+  fs.failWrite = true;
+  assert(!(await files.write("save.sav", new Uint8Array(200).fill(2))), "a failing save");
+  assert(fs.aborts === 1, `writable aborted ${fs.aborts} times`);
+});
+
 await test("an index row with a URL of its own (a shared file) is fetched from there", async () => {
   reset();
   game({ "game.dat": 1000 });
@@ -368,6 +507,93 @@ await test("an index row with a URL of its own (a shared file) is fetched from t
   assert(server.log.some(([p]) => p === "/shared/fonts/abc/tahoma.ttf"), "fetched from the shared URL");
   assert(!server.log.some(([p]) => p.includes("windows/Fonts")), "not from the program's files");
   assert(await read(files, "game.dat", 0, 100), "the program's own file");
+});
+
+// Issue 1598: WebKit's private browsing has no OPFS (getDirectory: UnknownError); the page died.
+await test("no OPFS (private browsing): the files open in memory, reads and saves work, downloads stay bounded", async () => {
+  reset();
+  game({ "game.dat": 1000, "big.u": 8 << 20 });
+  fs.noOpfs = true;
+  logs.length = 0;
+  const files = await open();
+  assert(files.ephemeral?.includes("UnknownError"), `flagged: ${files.ephemeral}`);
+  assert(logs.some((l) => l.includes("saves last only until the page closes")), "logged");
+  assert(await read(files, "game.dat", 0, 100), "a read");
+  assert(await read(files, "big.u", 3 * CHUNK + 5, 100), "a chunked read");
+  assert(await files.write("dir/save.sav", new Uint8Array(300).fill(7)), "a save");
+  assert(await files.write("dir/save.sav", new Uint8Array(200).fill(8)), "a save over it");
+  assert(files.list().some(([p, n]) => p === "dir/save.sav" && n === 200), "listed with its size");
+  const into = new Uint8Array(200);
+  assert((await files.read("dir/save.sav", into, 0)) && into.every((v) => v === 8), "the save reads back");
+  const out = await files.readWritten();
+  assert(out.length === 1 && out[0][0] === "dir/save.sav" && out[0][1].length === 200, `exported: ${JSON.stringify(out.map(([p, d]) => [p, d.length]))}`);
+  assert(files.memBytes > 0 && files.memBytes <= 256 << 20, `downloads in the bounded memory cache (${files.memBytes} bytes)`);
+  files.startFill(true);
+  assert(files.fill.rest.length === 0, "no fill into memory");
+  let threw = false;
+  await files.downloadAll(() => {}).catch(() => (threw = true));
+  assert(threw, "Download for offline refused");
+  assert(!(await fs.root.getDirectoryHandle("game").then(() => true, () => false)), "nothing in the (failing) OPFS");
+});
+
+// Issue 1880: a read that waits for a download held the program thread's turn, so its waveOut
+// thread starved. A local read (host fs::local_only) answers WOULD_WAIT at once instead; the
+// thread waits in fetch with its turn handed over, then reads what came without the network.
+await test("a local read of bytes not here would wait; fetch brings them and it then reads locally", async () => {
+  reset();
+  game({ "big.u": 3 << 20, "small.bin": 5000 });
+  const files = await open();
+  for (const [path, at, len] of [["big.u", CHUNK + 5, 1000], ["big.u", 0, 2 << 20], ["small.bin", 10, 100]]) {
+    const into = new Uint8Array(len);
+    assert((await files.read(path, into, at, true)) === 3, `${path}@${at}: would wait`);
+    assert(await files.fetch(path, at, len), `${path}@${at}: fetched`);
+    const asked = server.log.length;
+    const r = await files.read(path, into, at, true);
+    const want = server.files.get(path).subarray(at, at + len);
+    assert(r === true && into.every((v, i) => v === want[i]), `${path}@${at}: read locally after the fetch (${r})`);
+    assert(server.log.length === asked, `${path}@${at}: without asking the server again`);
+  }
+  // The whole file (an open of a small one).
+  assert(await files.fetch("small.bin", 0), "whole fetched");
+  assert(files.stats.netWaits >= 3, `the fetches' waits are counted (${files.stats.netWaits})`);
+});
+
+// Issue 1880 review: a fetch waits for the pieces not here and copies nothing; it allocated and
+// filled a buffer the size of the whole read (a 40 MB read: 40 MB more at once on an iPad).
+await test("a fetch of pieces already here reads none of them", async () => {
+  reset();
+  game({ "big.u": 3 << 20 });
+  let files = await open();
+  assert(await read(files, "big.u", 0, 2 << 20), "first read");
+  await settle(files);
+  files = await open();
+  const reads = () => files.stats.fileReads + files.stats.handleReads + files.stats.memReads;
+  const before = reads(), asked = server.log.length;
+  assert(await files.fetch("big.u", 0, 2 << 20), "fetched");
+  assert(reads() === before, `nothing read from the store (${reads() - before} reads)`);
+  assert(server.log.length === asked, "nothing asked of the server");
+  // A fetch of a range partly here asks only for the rest.
+  assert(await files.fetch("big.u", CHUNK, (3 << 20) - CHUNK), "the rest fetched");
+  assert(reads() === before, `still nothing read (${reads() - before})`);
+  assert(server.log.length - asked === 4, `the 4 chunks not here asked for (${server.log.length - asked})`);
+  assert(await read(files, "big.u", CHUNK + 7, 2 << 20), "then read");
+});
+
+// Issue 1880 review: reads of one download at the same time (the program's threads now read
+// while another waits) opened it once each; the second handle replaced the first unclosed
+// (Safari's sync access handles are exclusive: the file was then refused for good).
+await test("reads of a stored file at the same time open one handle on it", async () => {
+  reset();
+  fs.syncOnly = true;
+  game({ "a.bin": 5000 });
+  let files = await open();
+  assert(await read(files, "a.bin", 0, 5000), "first read");
+  await settle(files);
+  files = await open();
+  fs.syncOpens = fs.syncOpen = 0;
+  const got = await Promise.all([read(files, "a.bin", 0, 100), read(files, "a.bin", 10, 100), read(files, "a.bin", 20, 100)]);
+  assert(got.every((v) => v), "the reads");
+  assert(fs.syncOpens === 1 && fs.syncOpen === 1, `one handle opened and open (${fs.syncOpens} opened, ${fs.syncOpen} open)`);
 });
 
 if (failed) {

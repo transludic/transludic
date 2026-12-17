@@ -277,6 +277,24 @@ fn sm1_operands(op: u16, v: Version) -> Option<(usize, usize)> {
     })
 }
 
+/// The sources a shader model 2+ instruction reads (the translators index them): Wine's
+/// dlls/wined3d/shader_sm1.c vs_opcode_table/ps_opcode_table, param_count - dst_count.
+/// None: an opcode with no fixed count here (the translators don't index its sources).
+// Wine: dlls/wined3d/shader_sm1.c vs_opcode_table, ps_opcode_table
+// provenance: wine-data/fact dlls/wined3d/shader_sm1.c vs_opcode_table ps_opcode_table
+fn sm2_sources(op: u16, v: Version) -> Option<usize> {
+    use op::*;
+    Some(match op {
+        TEX | TEXLDL | SETP | CALLNZ | LOOP | IFC | BREAKC => 2,
+        TEXLDD => 4,
+        SINCOS if v.major < 3 => 3,
+        SGN if v.major >= 3 => 1,
+        SINCOS | CALL | LABEL | REP | IF | BREAKP | DSX | DSY => 1,
+        TEXKILL | TEXDEPTH => 0,
+        _ => sm1_operands(op, v)?.1,
+    })
+}
+
 fn reg_type(t: u32) -> u8 {
     (((t >> 28) & 7) | ((t >> 8) & 0x18)) as u8
 }
@@ -454,6 +472,21 @@ pub fn parse(tokens: &[u32]) -> Result<Shader, String> {
                     }
                 }
             }
+        }
+        // A shader model 2+ length that leaves out sources the opcode reads (issue 1064): the
+        // shader is refused here, when a backend translates it, rather than translated with
+        // missing operands (its draws are skipped). Windows' runtime refuses it earlier, at
+        // Create*Shader, which accepts it here: logged as faked.
+        if version.major >= 2 && sm2_sources(opcode, version).is_some_and(|n| i.src.len() < n) {
+            crate::faked::faked!(
+                "d3d9",
+                "a shader model 2+ instruction missing sources: refused at translation (draws skipped), not by Create*Shader as Windows does"
+            );
+            return Err(format!(
+                "opcode {opcode}: {} sources, it reads {}",
+                i.src.len(),
+                sm2_sources(opcode, version).unwrap_or(0)
+            ));
         }
         if version.major >= 2 && r.at != start + len {
             return Err(format!(

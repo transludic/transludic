@@ -41,6 +41,8 @@ pub trait Backend {
         dst_rect: Option<[i32; 4]>,
         filter: u32,
     );
+    /// Generate an AUTOGENMIPMAP texture's levels 1.. from level 0 (Object::gen_levels).
+    fn gen_mips(ctx: &Context, st: &mut State, tex: u32);
     fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
     fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
     fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
@@ -104,6 +106,9 @@ impl Backend for Gl {
     ) {
         gl::stretch_rect(ctx, st, src, src_rect, dst, dst_rect, filter)
     }
+    fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
+        gl::gen_mips(ctx, st, tex)
+    }
     fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
         gl::read_rgba(ctx, st, surface)
     }
@@ -162,6 +167,7 @@ dispatch! {
     clear(ctx: &Context, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32);
     color_fill(ctx: &Context, st: &mut State, surface: u32, rect: Option<[i32; 4]>, c: u32) -> bool;
     stretch_rect(ctx: &Context, st: &mut State, src: u32, src_rect: Option<[i32; 4]>, dst: u32, dst_rect: Option<[i32; 4]>, filter: u32);
+    gen_mips(ctx: &Context, st: &mut State, tex: u32);
     read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
     read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
     present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
@@ -170,4 +176,36 @@ dispatch! {
     set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]);
     dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str);
     dump_unlocked(ctx: &Context, st: &State, surface: u32);
+}
+
+/// A depth surface written from 24-bit values and 8-bit stencil (read_depth's layout; None: the
+/// GPU's stencil kept): the GL backend only (gl::write_depth); WebGPU answers false.
+pub fn write_depth(
+    ctx: &Context,
+    st: &mut State,
+    surface: u32,
+    depth: &[u32],
+    stencil: Option<&[u8]>,
+) -> bool {
+    if webgpu() {
+        crate::faked::faked!(
+            "d3d9",
+            "WebGPU: a depth surface isn't written from the CPU (depth24plus takes no copies in)"
+        );
+        return false;
+    }
+    gl::write_depth(ctx, st, surface, depth, stencil)
+}
+
+/// A depth surface read back as 24-bit values (0 for depth 0.0, 0xffffff for 1.0), row by row
+/// as read_back reads colour: the GL backend only (gl::read_depth); WebGPU answers None.
+pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {
+    if webgpu() {
+        crate::faked::faked!(
+            "d3d9",
+            "WebGPU: a depth surface isn't read back (depth24plus can't be copied out; GL reads it through a shader)"
+        );
+        return None;
+    }
+    gl::read_depth(ctx, st, surface)
 }

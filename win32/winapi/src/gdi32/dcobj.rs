@@ -45,14 +45,20 @@ fn create_dc(ctx: &mut Context, driver: Option<String>, device: Option<String>) 
     hdc
 }
 
-fn opt_str(ctx: &Context, p: u32, wide: bool) -> Option<String> {
-    (p != 0).then(|| {
-        if wide {
-            ctx.memory.read_wstr(p).to_string_lossy()
-        } else {
-            ctx.memory.read_str(p).to_string()
-        }
-    })
+/// A string argument that may be NULL (Ok(None)); Err when it isn't readable guest memory
+/// (issue 1008: Memory::read_str panicked; Windows faults reading it).
+fn opt_str(ctx: &Context, p: u32, wide: bool) -> Result<Option<String>, ()> {
+    use crate::user32::guestmem::{str_a, str_w};
+    if p == 0 {
+        return Ok(None);
+    }
+    let s = if wide {
+        str_w(&ctx.memory, p)
+    } else {
+        str_a(&ctx.memory, p)
+    };
+    s.map(Some)
+        .ok_or_else(|| crate::guest::bad_pointer("CreateDC", p))
 }
 
 // Wine: dlls/gdi32/dc.c CreateDCA (to CreateDCW)
@@ -65,11 +71,25 @@ pub fn CreateDCA(
     pdm: u32,
 ) -> HDC {
     let _ = (pszPort, pdm);
-    let (driver, device) = (
+    let (Ok(driver), Ok(device)) = (
         opt_str(ctx, pwszDriver, false),
         opt_str(ctx, pwszDevice, false),
-    );
+    ) else {
+        return HDC::null();
+    };
     create_dc(ctx, driver, device)
+}
+
+// Wine: dlls/gdi32/dc.c CreateICA ("Nothing special yet for ICs": CreateDCA)
+#[win32_derive::dllexport]
+pub fn CreateICA(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
+    CreateDCA(ctx, pszDriver, pszDevice, pszPort, pdm)
+}
+
+// Wine: dlls/gdi32/dc.c CreateICW ("Nothing special yet for ICs": CreateDCW)
+#[win32_derive::dllexport]
+pub fn CreateICW(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
+    CreateDCW(ctx, pszDriver, pszDevice, pszPort, pdm)
 }
 
 // Wine: dlls/gdi32/dc.c CreateDCW
@@ -82,10 +102,12 @@ pub fn CreateDCW(
     pdm: u32,
 ) -> HDC {
     let _ = (pszPort, pdm);
-    let (driver, device) = (
+    let (Ok(driver), Ok(device)) = (
         opt_str(ctx, pwszDriver, true),
         opt_str(ctx, pwszDevice, true),
-    );
+    ) else {
+        return HDC::null();
+    };
     create_dc(ctx, driver, device)
 }
 

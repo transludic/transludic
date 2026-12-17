@@ -15,7 +15,10 @@
 //! seconds until it does (a button that only takes clicks once the game is ready for them).
 //! The frame steps need presented frames to go through user32's frame hook (dump_frame).
 //! `view:DX,DY` scrolls a program's view (host::Message::ViewScroll); `snap` asks for a snapshot
-//! of guest memory (THESEUS_SNAP_DIR, a debugging aid).
+//! of guest memory (THESEUS_SNAP_DIR, a debugging aid). `deactivate` and `activate` are the host
+//! window losing and getting back the focus (another application taking the foreground, the
+//! user switching back: host::Message::Deactivate and Activate); e.g. `deactivate wait:3
+//! activate` (a paused game may present no frames meanwhile: wait on the clock, not frames).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -50,6 +53,9 @@ enum Step {
     Snap,
     /// Scroll the view (host::Message::ViewScroll).
     View(i32, i32),
+    /// The host window loses (false) or gets back (true) the focus: host::Message::Deactivate
+    /// or Activate (issue 1626).
+    Focus(bool),
 }
 
 /// Snapshots asked for (`snap` steps) and not yet taken: THESEUS_SNAP_DIR/snap-<n>.bin, the
@@ -78,6 +84,56 @@ const TAP_EVERY_MS: u32 = 2000;
 
 /// Presented frames so far (dump_frame counts them).
 pub(crate) static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// THESEUS_EXIT_AFTER_FRAMES=<n> (native runs): exit normally once n frames have been presented
+/// (0: off). Set by program::run; checked by dump_frame.
+pub(crate) static EXIT_AFTER_FRAMES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// THESEUS_EXIT_AFTER_FRAMES's value: a frame count above 0, else None (unset, 0 or not a number).
+pub(crate) fn parse_exit_after_frames(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Whether the run should exit now that `presented` frames have been presented, with the limit
+/// `limit` (0: no limit).
+pub(crate) fn exit_after_frames_due(limit: u64, presented: u64) -> bool {
+    limit != 0 && presented >= limit
+}
+
+#[cfg(test)]
+mod focus_step_tests {
+    use super::*;
+
+    /// `deactivate` and `activate` (issue 1626) parse to the host's focus loss and return.
+    #[test]
+    fn focus_steps_parse() {
+        let steps = parse("deactivate wait:3 activate");
+        assert!(matches!(steps[0], Step::Focus(false)));
+        assert!(matches!(steps[1], Step::Wait(3000)));
+        assert!(matches!(steps[2], Step::Focus(true)));
+    }
+}
+
+#[cfg(test)]
+mod exit_after_frames_tests {
+    use super::*;
+
+    /// THESEUS_EXIT_AFTER_FRAMES (issue 1200): the value parses to a frame count, and the run is
+    /// due to exit on the frame that reaches it, not before; 0 or no value never exits.
+    #[test]
+    fn exit_after_frames() {
+        assert_eq!(parse_exit_after_frames(Some("3000")), Some(3000));
+        assert_eq!(parse_exit_after_frames(Some(" 12 ")), Some(12));
+        assert_eq!(parse_exit_after_frames(Some("0")), None);
+        assert_eq!(parse_exit_after_frames(Some("abc")), None);
+        assert_eq!(parse_exit_after_frames(None), None);
+        assert!(!exit_after_frames_due(3000, 2999));
+        assert!(exit_after_frames_due(3000, 3000));
+        assert!(exit_after_frames_due(3000, 3001));
+        assert!(!exit_after_frames_due(0, 1_000_000));
+    }
+}
 /// The pixel a waiting `until` step looks at, and the color last seen there (0xff000000 set
 /// when seen).
 static PIXEL_WANT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
@@ -196,6 +252,8 @@ fn parse(spec: &str) -> VecDeque<Step> {
             "wheel" => arg.parse().ok().map(Step::Wheel),
             "frames" => arg.parse().ok().map(|n| Step::Frames(n, None)),
             "snap" => Some(Step::Snap),
+            "deactivate" => Some(Step::Focus(false)),
+            "activate" => Some(Step::Focus(true)),
             "view" => arg
                 .split_once(',')
                 .and_then(|(x, y)| Some(Step::View(x.parse().ok()?, y.parse().ok()?))),
@@ -421,6 +479,8 @@ pub fn due_events() -> Vec<Message> {
             }
             Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),
             Step::View(dx, dy) => out.push(Message::ViewScroll(dx, dy)),
+            Step::Focus(true) => out.push(Message::Activate),
+            Step::Focus(false) => out.push(Message::Deactivate),
             Step::Snap => {
                 SNAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

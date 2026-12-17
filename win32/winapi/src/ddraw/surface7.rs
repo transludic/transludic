@@ -77,7 +77,7 @@ pub mod IDirectDrawSurface4 {
     // Wine: dlls/ddraw/surface.c ddraw_surface4_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        crate::ddraw::ddraw::release_surface(ctx, this)
+        crate::ddraw::ddraw::release_surface_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface
@@ -508,7 +508,7 @@ pub mod IDirectDrawSurface7 {
     // Wine: dlls/ddraw/surface.c ddraw_surface7_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        crate::ddraw::ddraw::release_surface(ctx, this)
+        crate::ddraw::ddraw::release_surface_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/surface.c ddraw_surface7_AddAttachedSurface
@@ -919,7 +919,7 @@ pub mod IDirectDrawGammaControl {
     // Wine: dlls/ddraw/surface.c ddraw_gamma_control_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        crate::ddraw::ddraw::release_surface(ctx, this)
+        crate::ddraw::ddraw::release_surface_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/surface.c ddraw_gamma_control_GetGammaRamp

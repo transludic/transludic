@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/ctab.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/ctab.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/shader.c ID3DXConstantTable, D3DXGetShaderConstantTable(Ex)"]
+introduced_by = ["de6a74ae"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "Wine shader.c LGPL; the ctab block moved out of shader.rs unchanged (d3dx9prov-fixes) so it can be replaced as a unit"

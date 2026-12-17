@@ -78,6 +78,11 @@ fn width(hdc: HDC, s: &[u32]) -> i32 {
     fit(hdc, s, -1).1
 }
 
+/// A line's width in `hdc`'s font (no prefix or tab handling), for the menu bar's layout.
+pub(crate) fn text_width(hdc: HDC, s: &[u32]) -> i32 {
+    width(hdc, s)
+}
+
 /// Wine: TEXT_WordBreak (ScriptBreak's soft breaks: the start of a word after white space).
 /// Returns the line's length, the characters it used and its width.
 fn word_break(hdc: HDC, s: &[u32], format: u32, chars_fit: usize) -> (usize, usize, i32) {
@@ -428,16 +433,24 @@ fn draw_text(
             "DrawText DT_MODIFYSTRING: the string left as it was"
         );
     }
+    // Wine: DrawTextExW's invert_y: with the y axis pointing up (MM_HIENGLISH and the other
+    // metric modes), lines go down by subtracting, and the last line is the one below bottom.
+    let invert_y = gdi32::dc_y_inverted(hdc);
     let mut count = s.len();
     let mut start = 0usize;
     let mut max_width = 0;
     loop {
-        let next_y = y.saturating_add(if flags & DT_EDITCONTROL != 0 {
+        let step = if flags & DT_EDITCONTROL != 0 {
             lh.saturating_mul(2).saturating_sub(1)
         } else {
             lh
-        });
-        let last_line = flags & DT_NOCLIP == 0 && next_y > rect.3;
+        };
+        let last_line = flags & DT_NOCLIP == 0
+            && if invert_y {
+                y.saturating_sub(step) < rect.3
+            } else {
+                y.saturating_add(step) > rect.3
+            };
         let old_count = count;
         let rest = s.get(start..).unwrap_or_default();
         let line = next_line(hdc, rest, &mut count, width, flags, last_line, tabwidth, lh);
@@ -522,7 +535,11 @@ fn draw_text(
         } else if line.cx > max_width {
             max_width = line.cx;
         }
-        y = y.saturating_add(lh);
+        y = if invert_y {
+            y.saturating_sub(lh)
+        } else {
+            y.saturating_add(lh)
+        };
         if count == 0 || last_line {
             break;
         }
@@ -655,7 +672,7 @@ fn draw_text_ex_a(
     if count == 0 {
         return empty_text(ctx, hdc, lprc, format);
     }
-    let text = gdi32::read_text_a(&ctx.memory, lpchText, count);
+    let text = gdi32::read_text_a(&ctx.memory, hdc, lpchText, count);
     draw_text(ctx, hdc, &text, lprc, format, dtp)
 }
 
@@ -676,7 +693,7 @@ pub fn DrawTextExW(
 }
 
 // Wine: dlls/user32/text.c DrawTextExA (no DC: ERROR_INVALID_HANDLE; the text through the
-// ANSI code page)
+// DC font's code page, GdiGetCodePage)
 #[win32_derive::dllexport]
 pub fn DrawTextExA(
     ctx: &mut Context,
@@ -878,7 +895,7 @@ pub fn TabbedTextOutA(
     if lpString == 0 {
         return 0;
     }
-    let s = gdi32::read_text_a(&ctx.memory, lpString, chCount.max(0) as usize);
+    let s = gdi32::read_text_acp(&ctx.memory, lpString, chCount.max(0) as usize);
     let stops = read_tab_stops(ctx, nTabPositions, lpnTabStopPositions);
     tabbed_text_out(ctx, hdc, x, y, &s, &stops, nTabOrigin, true)
 }
@@ -914,7 +931,7 @@ pub fn GetTabbedTextExtentA(
     if lpString == 0 {
         return 0;
     }
-    let s = gdi32::read_text_a(&ctx.memory, lpString, chCount.max(0) as usize);
+    let s = gdi32::read_text_acp(&ctx.memory, lpString, chCount.max(0) as usize);
     let stops = read_tab_stops(ctx, nTabPositions, lpnTabStopPositions);
     tabbed_text_out(ctx, hdc, 0, 0, &s, &stops, 0, false)
 }
@@ -940,7 +957,10 @@ mod tests {
             pixels: PIXELS,
             bgrx: true,
             masks: crate::bitmap_format::MASKS_555,
+            bitfields: false,
             dib: true,
+            foreign_bits: false,
+            pitch: None,
         };
         guest::bytes_mut(&mut ctx.memory, PIXELS, (w * h * 4) as usize)
             .unwrap()
@@ -1101,5 +1121,36 @@ mod tests {
         ctx.memory.write::<i32>(RECT, 100);
         let r = GetTabbedTextExtentW(&mut ctx, hdc, STR, 3, 1, RECT);
         assert_eq!(r & 0xffff, (100 + w(hdc, "b")) as u32);
+    }
+
+    /// Wine's text.c:103: in MM_HIENGLISH (y up) DT_CALCRECT lays lines downward, so the
+    /// rectangle's bottom comes back negative and the height negative too.
+    #[test]
+    fn calcrect_y_up_mapping_goes_negative() {
+        let mut ctx = context();
+        let hdc = dc(&mut ctx, 60, 40);
+        assert_ne!(gdi32::SetMapMode(&mut ctx, hdc, gdi32::MM_HIENGLISH), 0);
+        put_w(&mut ctx, "ab");
+        set_rect(&mut ctx, [0, 0, 1000, 0]);
+        let lh = gdi32::dc_text_metrics(hdc).unwrap().height;
+        let h = DrawTextW(&mut ctx, hdc, STR, 2, RECT, DT_CALCRECT | DT_NOCLIP);
+        assert_eq!(h, -lh);
+        assert_eq!(ctx.memory.read::<i32>(RECT + 12), -lh);
+    }
+
+    /// Wine text.c DrawTextExW sets invert_y only in GM_COMPATIBLE (issue 1479): in GM_ADVANCED a
+    /// y-up mapping still lays lines out with a positive height.
+    #[test]
+    fn calcrect_y_up_mapping_advanced_mode_stays_positive() {
+        let mut ctx = context();
+        let hdc = dc(&mut ctx, 60, 40);
+        assert_ne!(gdi32::SetGraphicsMode(&mut ctx, hdc, gdi32::GM_ADVANCED), 0);
+        assert_ne!(gdi32::SetMapMode(&mut ctx, hdc, gdi32::MM_HIENGLISH), 0);
+        put_w(&mut ctx, "ab");
+        set_rect(&mut ctx, [0, 0, 1000, 0]);
+        let lh = gdi32::dc_text_metrics(hdc).unwrap().height;
+        let h = DrawTextW(&mut ctx, hdc, STR, 2, RECT, DT_CALCRECT | DT_NOCLIP);
+        assert_eq!(h, lh);
+        assert_eq!(ctx.memory.read::<i32>(RECT + 12), lh);
     }
 }

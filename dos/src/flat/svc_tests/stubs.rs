@@ -497,7 +497,8 @@ fn bios_data_area() {
         );
         assert_eq!(m.read::<u16>(0x485), 16);
         assert_eq!(m.read::<u8>(0x487), 0x60);
-        assert_eq!(m.read::<u16>(0x410), 0x0021);
+        // Floppy, math coprocessor (bit 1, issue 1730), 80x25 color.
+        assert_eq!(m.read::<u16>(0x410), 0x0023);
         c.cpu.regs.set_ax(0x0013);
         int10(&mut c);
         assert_eq!(

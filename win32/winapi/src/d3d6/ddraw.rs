@@ -142,13 +142,282 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     DD_OK
 }
 
-fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
+fn set_display_mode(ctx: &mut Context, this: u32, w: u32, h: u32, bpp: u32) -> u32 {
     log::info!("d3d6: SetDisplayMode({w}x{h}x{bpp})");
-    lock().mode = Some((w, h, bpp));
+    // Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: DDERR_NOEXCLUSIVEMODE while another object
+    // is exclusive (exclusive_ddraw), before any other check (ddraw1.c
+    // test_coop_level_mode_set_multi 4105-4120; issue 1567).
+    {
+        let st = lock();
+        let obj = object_of(&st, this);
+        if st.exclusive_owner != 0 && st.exclusive_owner != obj {
+            return DDERR_NOEXCLUSIVEMODE;
+        }
+    }
+    // Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width or height is DD_OK doing
+    // nothing; a depth with no format (ddraw's: 8, 16 and 32 are shown) is DDERR_UNSUPPORTED
+    // (wined3d_output_set_display_mode fails for it), as winapi ddraw's set_display_mode.
+    if w == 0 || h == 0 {
+        return DD_OK;
+    }
+    if !matches!(bpp, 8 | 16 | 32) {
+        return DDERR_UNSUPPORTED;
+    }
+    {
+        let mut st = lock();
+        st.mode = Some((w, h, bpp));
+        // Wine: ddraw7_SetDisplayMode sets DDRAW_RESTORE_MODE on the object.
+        let obj = object_of(&st, this);
+        if !st.restore_mode.contains(&obj) {
+            st.restore_mode.push(obj);
+        }
+    }
     // The mode is the screen: the host window takes its size (before the GL backend starts,
     // which renders at the window's size).
     crate::user32::resize_host_window(ctx, w, h);
+    // user32's display mode follows (ddmode step 5): EnumDisplaySettings(CURRENT) and
+    // GetSystemMetrics(SM_CXSCREEN) report it, and the top-level windows hear of a change
+    // (Wine: ddraw7_SetDisplayMode -> wined3d_output_set_display_mode -> ChangeDisplaySettingsEx,
+    // whose display_mode_changed broadcasts WM_DISPLAYCHANGE).
+    if crate::user32::set_mode(Some((w, h, bpp))) {
+        crate::user32::broadcast_display_change(ctx);
+    }
     DD_OK
+}
+
+/// The DirectDraw object an IDirectDraw or IDirectDraw4 pointer belongs to: `ddraw1` for the
+/// first object's two interfaces, else the pointer (one of `more_ddraws`).
+fn object_of(st: &State, this: u32) -> u32 {
+    if this != 0 && this == st.ddraw4 {
+        st.ddraw1
+    } else {
+        this
+    }
+}
+
+/// RestoreDisplayMode: DD_OK doing nothing unless the object set a mode since its last restore;
+/// DDERR_NOEXCLUSIVEMODE while another object is exclusive; else user32's display mode goes back
+/// to the registry's (Wine: dlls/ddraw/ddraw.c ddraw7_RestoreDisplayMode: DDRAW_RESTORE_MODE,
+/// exclusive_ddraw, then wined3d_restore_display_modes).
+fn restore_display_mode(ctx: &mut Context, this: u32) -> u32 {
+    {
+        let mut st = lock();
+        let obj = object_of(&st, this);
+        if !st.restore_mode.contains(&obj) {
+            return DD_OK;
+        }
+        if st.exclusive_owner != 0 && st.exclusive_owner != obj {
+            return DDERR_NOEXCLUSIVEMODE;
+        }
+        st.restore_mode.retain(|&o| o != obj);
+    }
+    put_back_registry_mode(ctx);
+    DD_OK
+}
+
+/// User32's display mode goes back to the registry's (WM_DISPLAYCHANGE on a change; Wine:
+/// wined3d_restore_display_modes). The d3d6 mode the primary and the host window are sized from
+/// stays the program's last SetDisplayMode (faked: Wine's GetDisplayMode reports the registry's
+/// mode again).
+fn put_back_registry_mode(ctx: &mut Context) {
+    if crate::user32::set_mode(None) {
+        crate::user32::broadcast_display_change(ctx);
+    }
+    if lock().mode.is_some() {
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "d3d6: RestoreDisplayMode keeps the program's mode for its surfaces and window (Wine: the registry's mode)"
+        );
+    }
+}
+
+/// IDirectDraw::Release and IDirectDraw4::Release. The release that destroys an object (the
+/// first object: both its interfaces at 0; a further one from DirectDrawCreate: its own count)
+/// lets its exclusive window go (Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL)
+/// -> wined3d_device_release_focus_window: its procedure goes back, ddraw1.c test_wndproc), then
+/// puts back the registry's mode if the object set one (ddraw_destroy -> RestoreDisplayMode,
+/// which does nothing while another object is exclusive: ddraw1.c
+/// test_coop_level_mode_set_multi). The first object's pointers stay (reused by the next
+/// DirectDrawCreate).
+fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
+    let left = obj_release(this);
+    let (exclusive, restore) = {
+        let mut st = lock();
+        let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
+        let obj = object_of(&st, this);
+        let gone =
+            left == 0 && (obj != st.ddraw1 || (refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0));
+        if !gone {
+            return left;
+        }
+        st.more_ddraws.retain(|&o| o != obj);
+        let exclusive = if st.exclusive_owner == obj || st.exclusive_owner == 0 {
+            st.exclusive_owner = 0;
+            st.exclusive_window.take()
+        } else {
+            None
+        };
+        let set = st.restore_mode.contains(&obj);
+        st.restore_mode.retain(|&o| o != obj);
+        (exclusive, set && st.exclusive_owner == 0)
+    };
+    if let Some(window) = exclusive {
+        crate::ddraw::focus_window::release(window);
+    }
+    if restore {
+        put_back_registry_mode(ctx);
+    }
+    left
+}
+
+const DDSCL_FULLSCREEN: u32 = 0x0001;
+const DDSCL_EXCLUSIVE: u32 = 0x0010;
+const DDSCL_SETFOCUSWINDOW: u32 = 0x0080;
+const DDSCL_CREATEDEVICEWINDOW: u32 = 0x0200;
+
+/// IDirectDraw::SetCooperativeLevel and IDirectDraw4::SetCooperativeLevel: DD_OK, with the
+/// exclusive window's procedure ddraw's while it is exclusive (Wine: ddraw_set_cooperative_level
+/// releases the focus window when leaving exclusive mode or changing its window, and acquires it
+/// when entering exclusive mode or changing its window; DDSCL_SETFOCUSWINDOW alone only sets the
+/// focus window). The flags are otherwise not checked (faked: Wine refuses EXCLUSIVE without
+/// FULLSCREEN and a window, DDERR_INVALIDPARAMS) and no device window is made.
+fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32) -> u32 {
+    // Wine: ddraw_set_cooperative_level's DDRAW_SCL_RECURSIVE: a call from inside one (the
+    // program's WM_ACTIVATEAPP handler, ddraw*.c test_coop_level_activateapp) is DD_OK doing
+    // nothing, and clears the flag as it leaves (Wine's `done:`).
+    {
+        let mut st = lock();
+        if st.scl_recursive {
+            st.scl_recursive = false;
+            return DD_OK;
+        }
+        st.scl_recursive = true;
+    }
+    let r = set_cooperative_level_inner(ctx, this, hwnd, flags);
+    lock().scl_recursive = false;
+    r
+}
+
+fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u32) -> u32 {
+    if flags & DDSCL_SETFOCUSWINDOW != 0 && flags & DDSCL_CREATEDEVICEWINDOW == 0 {
+        return DD_OK;
+    }
+    let exclusive = flags & DDSCL_EXCLUSIVE != 0;
+    if exclusive && (flags & DDSCL_FULLSCREEN == 0 || hwnd == 0) {
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "d3d6: SetCooperativeLevel(DDSCL_EXCLUSIVE) without FULLSCREEN or a window succeeds, changing nothing (Wine: DDERR_INVALIDPARAMS)"
+        );
+        return DD_OK;
+    }
+    let new = exclusive.then_some(hwnd);
+    let old = {
+        let mut st = lock();
+        let obj = object_of(&st, this);
+        if new.is_none() && st.exclusive_owner != 0 && st.exclusive_owner != obj {
+            // Another object's exclusive mode isn't this one's to leave (Wine: the
+            // cooperative level is per object).
+            return DD_OK;
+        }
+        if new.is_some() {
+            st.device_lost = false; // Wine: ddraw_set_cooperative_level, NOT_RESTORED
+        }
+        st.exclusive_owner = if new.is_some() { obj } else { 0 };
+        std::mem::replace(&mut st.exclusive_window, new)
+    };
+    if old.is_some() && new.is_none() && flags & DDSCL_FULLSCREEN == 0 {
+        // Windows loses the surfaces here through IDirectDraw2 and later (ddraw4.c
+        // test_lost_device 10779-10786, todo_wine; the ddraw module does, issue 1638); Thief
+        // and Thief II go EXCLUSIVE -> NORMAL -> EXCLUSIVE this way. Issue 1675.
+        crate::faked::faked!(
+            "ddraw",
+            "d3d6: leaving exclusive mode for DDSCL_NORMAL keeps the surfaces (Windows loses them)"
+        );
+    }
+    if let Some(old) = old.filter(|_| old != new) {
+        crate::ddraw::focus_window::release(old);
+    }
+    if let Some(new) = new.filter(|_| old != new) {
+        crate::ddraw::focus_window::acquire(ctx, new, DLL);
+    }
+    DD_OK
+}
+
+/// The exclusive window's WM_ACTIVATEAPP (Wine: dlls/wined3d/swapchain.c
+/// wined3d_swapchain_activate, through device_process_message; issue 1239). Deactivated, the
+/// registry's mode comes back (wined3d_restore_display_modes: WM_DISPLAYCHANGE on a change; the
+/// program's SetDisplayMode stays to be restored by RestoreDisplayMode or the last Release) and
+/// a shown window is minimized (ShowWindow(SW_MINIMIZE)); activated after that (only then: the
+/// web host's Activate sends WM_ACTIVATEAPP(TRUE) on every focus return), a minimized window is
+/// restored and the program's last SetDisplayMode mode is applied again
+/// (WINED3D_RESTORE_MODE_ON_ACTIVATE; Wine applies the swapchain's mode, ddraw's
+/// DirectDraw::swapchain_mode). Not for another window than d3d6's exclusive one.
+pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
+    let (proceed, mode) = {
+        let mut st = lock();
+        let exclusive = st.exclusive_window == Some(window);
+        let proceed = exclusive
+            && if activate {
+                std::mem::take(&mut st.device_lost)
+            } else {
+                st.device_lost = true;
+                true
+            };
+        (proceed, st.mode)
+    };
+    if !proceed {
+        return;
+    }
+    crate::faked::faked!(
+        "ddraw",
+        "d3d6: exclusive-mode WM_ACTIVATEAPP: no window refit to the mode, no device loss (TestCooperativeLevel stays DD_OK), no screensaver switch; activation sets the last SetDisplayMode's mode, not the swapchain's"
+    );
+    if activate {
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsIconic(ctx, hwnd) {
+            crate::faked::faked!(
+                kind: "differs",
+                "ddraw",
+                "d3d6: exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
+            );
+            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+        }
+        if let Some(mode) = mode {
+            if crate::user32::set_mode(Some(mode)) {
+                crate::user32::broadcast_display_change(ctx);
+            }
+        }
+    } else {
+        if crate::user32::set_mode(None) {
+            crate::user32::broadcast_display_change(ctx);
+        }
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsWindowVisible(ctx, hwnd) {
+            crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+        }
+    }
+}
+
+/// ddraw's window procedure's WM_DISPLAYCHANGE on d3d6's exclusive window. Wine
+/// (dlls/ddraw/ddraw.c device_parent_mode_changed) refits the window to the new mode and loses
+/// the surfaces; here nothing is done (d3d6's own SetDisplayMode does its part inline).
+pub fn display_changed(window: u32) {
+    if lock().exclusive_window == Some(window) {
+        crate::faked::faked!(
+            "d3d6",
+            "the exclusive window's WM_DISPLAYCHANGE neither refits the window nor loses the surfaces (Wine: device_parent_mode_changed does both)"
+        );
+    }
+}
+
+/// d3d6's exclusive-mode window procedure (crate::ddraw::focus_window; Wine:
+/// dlls/wined3d/wined3d_main.c wined3d_wndproc), a d3d6 builtin so it has an address in programs
+/// that use d3d6 for ddraw.
+#[win32_derive::dllexport]
+pub fn DDrawWindowProc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: u32) -> u32 {
+    crate::ddraw::focus_window::window_proc(ctx, hwnd, msg, wparam, lparam)
 }
 
 /// The video memory the surfaces take: free memory goes down as textures are made (the Dark
@@ -238,11 +507,12 @@ pub mod IDirectDraw {
         obj_addref(this)
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw1_Release
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw::Release");
-        obj_release(this)
+        ddraw_release(ctx, this)
     }
 
     /// HRESULT ()
@@ -297,6 +567,13 @@ pub mod IDirectDraw {
         // GetCaps a DDSCAPS, told apart by note_iface).
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
+                // Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface (ddraw_surface_create version 1).
+                // The chain's buffers and mip levels made with it are version 1 too.
+                for (k, x) in lock().surfaces.iter_mut() {
+                    if *k == s || x.root == s {
+                        x.v1 = true;
+                    }
+                }
                 note_iface(s, IFACE_V1);
                 out_ptr(ctx, surface, s);
                 DD_OK
@@ -423,43 +700,43 @@ pub mod IDirectDraw {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw1_RestoreDisplayMode
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn RestoreDisplayMode(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw::RestoreDisplayMode");
-        DD_OK
+        restore_display_mode(ctx, this)
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)
+    // Wine: dlls/ddraw/ddraw.c ddraw1_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
+    pub fn SetCooperativeLevel(ctx: &mut Context, this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        DD_OK
+        set_cooperative_level(ctx, this, hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP)
+    // Wine: dlls/ddraw/ddraw.c ddraw1_SetDisplayMode
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         dwWidth: u32,
         dwHeight: u32,
         dwBPP: u32,
     ) -> u32 {
         note("IDirectDraw::SetDisplayMode");
-        set_display_mode(ctx, dwWidth, dwHeight, dwBPP)
+        set_display_mode(ctx, this, dwWidth, dwHeight, dwBPP)
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)
+    // Wine: dlls/ddraw/ddraw.c ddraw1_WaitForVerticalBlank (-> ddraw7_WaitForVerticalBlank: DD_OK at once)
     #[win32_derive::dllexport]
-    pub fn WaitForVerticalBlank(
-        _ctx: &mut Context,
-        _this: u32,
-        _dwFlags: u32,
-        _hEvent: u32,
-    ) -> u32 {
+    pub fn WaitForVerticalBlank(ctx: &mut Context, _this: u32, _dwFlags: u32, _hEvent: u32) -> u32 {
         note("IDirectDraw::WaitForVerticalBlank");
+        crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
         DD_OK
     }
 }
@@ -543,11 +820,12 @@ pub mod IDirectDraw4 {
         obj_addref(this)
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw4_Release
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw4::Release");
-        obj_release(this)
+        ddraw_release(ctx, this)
     }
 
     /// HRESULT ()
@@ -725,26 +1003,29 @@ pub mod IDirectDraw4 {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw4_RestoreDisplayMode
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn RestoreDisplayMode(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw4::RestoreDisplayMode");
-        DD_OK
+        restore_display_mode(ctx, this)
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
+    pub fn SetCooperativeLevel(ctx: &mut Context, this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw4::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        DD_OK
+        set_cooperative_level(ctx, this, hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP; DWORD dwRefreshRate; DWORD dwFlags)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_SetDisplayMode
     #[win32_derive::dllexport]
     pub fn SetDisplayMode(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         dwWidth: u32,
         dwHeight: u32,
         dwBPP: u32,
@@ -752,18 +1033,15 @@ pub mod IDirectDraw4 {
         _dwFlags: u32,
     ) -> u32 {
         note("IDirectDraw4::SetDisplayMode");
-        set_display_mode(ctx, dwWidth, dwHeight, dwBPP)
+        set_display_mode(ctx, this, dwWidth, dwHeight, dwBPP)
     }
 
     /// HRESULT (DWORD dwFlags; HANDLE hEvent)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_WaitForVerticalBlank (-> ddraw7_WaitForVerticalBlank: DD_OK at once)
     #[win32_derive::dllexport]
-    pub fn WaitForVerticalBlank(
-        _ctx: &mut Context,
-        _this: u32,
-        _dwFlags: u32,
-        _hEvent: u32,
-    ) -> u32 {
+    pub fn WaitForVerticalBlank(ctx: &mut Context, _this: u32, _dwFlags: u32, _hEvent: u32) -> u32 {
         note("IDirectDraw4::WaitForVerticalBlank");
+        crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
         DD_OK
     }
 
@@ -991,28 +1269,85 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, attachment: u32) -> u32 {
         note("IDirectDrawSurface4::AddAttachedSurface");
-        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface
-        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (a Z buffer on a device's target
-        // becomes its depth buffer: d3d_device_update_depth_stencil)
+        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface and
+        // ddraw_surface_attach_surface (a Z buffer on a device's target becomes its depth
+        // buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
-        let added = {
-            let mut st = lock();
-            if !st.surfaces.contains_key(&a) {
-                return DDERR_INVALIDPARAMS;
-            }
-            let Some(s) = st.surfaces.get_mut(&this) else {
-                return DDERR_INVALIDOBJECT;
+        let (Some(t), Some(x)) = (surf(this), surf(a)) else {
+            return if surf(this).is_none() {
+                DDERR_INVALIDOBJECT
+            } else {
+                DDERR_INVALIDPARAMS
             };
-            let added = !s.attached.contains(&a);
-            if added {
-                s.attached.push(a);
-            }
-            added
         };
-        if added {
-            surface_addref(a);
-            refresh_screen_objects();
+        if a == this {
+            return DDERR_CANNOTATTACHSURFACE;
         }
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface: primaries and
+        // offscreen plain surfaces attach to each other only at the same size; otherwise only a
+        // Z buffer to a primary or 3D device surface (or, for IDirectDraw's surfaces, a flip
+        // attachment, below).
+        const PLAIN: u32 = DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN;
+        const NOT_FLIP: u32 = DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY;
+        // Wine's surface_attachable_for_flip: an IDirectDraw (version 1) surface, not made with
+        // another, neither Z buffer, texture nor overlay.
+        let for_flip = x.v1 && x.root == 0 && x.caps & NOT_FLIP == 0;
+        if t.caps & PLAIN != 0 && x.caps & PLAIN != 0 {
+            if x.width != t.width || x.height != t.height {
+                return DDERR_CANNOTATTACHSURFACE;
+            }
+        } else if (t.caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_3DDEVICE) == 0
+            || x.caps & DDSCAPS_ZBUFFER == 0)
+            && !(t.v1 && t.caps & NOT_FLIP == 0 && for_flip)
+        {
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        // A Z buffer of another size than the surface can't be attached: Windows' answer
+        // (Wine's tests/ddraw4.c test_surface_attachment, 32x32 and 128x128 depth buffers on a
+        // 64x64 target: DDERR_CANNOTATTACHSURFACE, todo_wine; Wine attaches them).
+        if x.caps & DDSCAPS_ZBUFFER != 0 && (x.width, x.height) != (t.width, t.height) {
+            crate::faked::faked!(
+                kind: "differs",
+                "d3d6",
+                "AddAttachedSurface: a Z buffer of another size than the surface refused (Windows' answer; Wine attaches it)"
+            );
+            log::warn!(
+                "d3d6: AddAttachedSurface: {}x{} Z buffer on a {}x{} surface refused (DDERR_CANNOTATTACHSURFACE)",
+                x.width,
+                x.height,
+                t.width,
+                t.height
+            );
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        // Already attached somewhere (Wine: ddraw_surface_attach_surface's next_attached /
+        // first_attached check): attached to a surface, holding attachments of its own, or
+        // made with another surface (a chain's buffers, mip levels).
+        let attached_somewhere = x.root != 0
+            || x.back_count > 0
+            || !x.attached.is_empty()
+            || chain_of(a).is_some()
+            || lock().surfaces.values().any(|y| y.attached.contains(&a));
+        if attached_somewhere {
+            return DDERR_SURFACEALREADYATTACHED;
+        }
+        // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
+        // surface_attachable_for_flip branch, which makes both flippable and links them in a
+        // ring): not built here. Less than Wine, said loudly; v4 surfaces attach plainly, as in
+        // Wine.
+        if for_flip {
+            crate::faked::faked!(
+                "d3d6",
+                "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand): refused (DDERR_CANNOTATTACHSURFACE)"
+            );
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        if let Some(s) = lock().surfaces.get_mut(&this) {
+            s.attached.push(a);
+        }
+        surface_addref(a);
+        refresh_screen_objects();
         // A Z-buffer attached to the device's render target becomes its depth buffer.
         let (zcaps, aobj) = surf(a).map_or((0, 0), |x| (x.caps, x.obj));
         let tobj = surf(this).map_or(0, |x| x.obj);
@@ -1113,21 +1448,26 @@ pub mod IDirectDrawSurface4 {
     ) -> u32 {
         note("IDirectDrawSurface4::DeleteAttachedSurface");
         // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_delete_attached_surface
-        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached from
-        // the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
+        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached
+        // from the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
-        let removed = {
-            let mut st = lock();
-            match st.surfaces.get_mut(&this) {
-                Some(s) if s.attached.contains(&a) => {
-                    s.attached.retain(|x| *x != a);
-                    true
-                }
-                _ => false,
-            }
+        let Some(x) = surf(a) else {
+            return DDERR_CANNOTDETACHSURFACE;
         };
-        if !removed {
-            return DDERR_NOTFOUND;
+        if !surf(this).is_some_and(|t| t.attached.contains(&a)) {
+            return DDERR_CANNOTDETACHSURFACE;
+        }
+        // What CreateSurface made with another surface (a chain's back buffers, mip levels)
+        // and a chain's front (back_count) stay: DDERR_CANNOTDETACHSURFACE. A plain primary
+        // (FRONTBUFFER here without FLIP) detaches, as in Wine.
+        if x.root != 0 || x.back_count > 0 {
+            return DDERR_CANNOTDETACHSURFACE;
+        }
+        {
+            let mut st = lock();
+            if let Some(t) = st.surfaces.get_mut(&this) {
+                t.attached.retain(|y| *y != a);
+            }
         }
         let aobj = surf(a).map_or(0, |x| x.obj);
         {
@@ -1174,16 +1514,57 @@ pub mod IDirectDrawSurface4 {
 
     /// HRESULT (IDirectDrawSurface4 *dst_surface; DWORD flags)
     #[win32_derive::dllexport]
+    // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface1_Flip
     pub fn Flip(ctx: &mut Context, this: u32, dst_surface: u32, _flags: u32) -> u32 {
         note("IDirectDrawSurface4::Flip");
-        let back = if dst_surface != 0 {
-            surface_of(dst_surface)
-        } else {
-            surf(this)
-                .and_then(|s| s.attached.first().copied())
-                .unwrap_or(this)
+        let Some(s) = surf(this) else {
+            return DDERR_INVALIDOBJECT;
         };
-        present(ctx, back);
+        // Wine: dlls/ddraw/surface.c ddraw_surface1_Flip: DDERR_NOTFLIPPABLE for a flip to
+        // itself, of a surface that isn't flippable or isn't a front buffer (or overlay), and
+        // to a surface not in its chain (an unknown one included).
+        let dst = (dst_surface != 0).then(|| surface_of(dst_surface));
+        if dst == Some(this)
+            || s.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_OVERLAY) == 0
+            || s.caps & DDSCAPS_FLIP == 0
+        {
+            return DDERR_NOTFLIPPABLE;
+        }
+        let chain = flip_chain(this);
+        if chain.is_empty() {
+            return DDERR_NOTFLIPPABLE;
+        }
+        // The pixels move along the chain: without a target each buffer takes the next one's
+        // (the front the first back buffer's, the last back buffer the front's); with one,
+        // the front and it swap.
+        let order: Vec<u32> = match dst {
+            Some(d) if chain.contains(&d) => vec![this, d],
+            Some(_) => return DDERR_NOTFLIPPABLE,
+            None => std::iter::once(this).chain(chain).collect(),
+        };
+        // A buffer locked or with a DC out: refused, DDERR_SURFACEBUSY, one of Flip's documented
+        // codes (Microsoft's IDirectDrawSurface4::Flip reference). Wine differs: its Flip
+        // renames the wined3d textures with their maps (dlls/ddraw/surface.c
+        // ddraw_surface1_Flip), so the program's Unlock or ReleaseDC then meets another
+        // buffer's. Here Lock and the DC are kept per surface, over an object Flip moves, so
+        // moving them is refused rather than done halfway.
+        if order
+            .iter()
+            .any(|k| surf(*k).is_some_and(|x| x.lock.is_some()) || has_dc(*k))
+        {
+            crate::faked::faked!(
+                "d3d6",
+                "Flip with a chain buffer locked or its DC out: refused (DDERR_SURFACEBUSY; Wine moves the map)"
+            );
+            return DDERR_SURFACEBUSY;
+        }
+        // Not checked (Wine: DDERR_NOEXCLUSIVEMODE for a primary outside exclusive mode): this
+        // DirectDraw keeps no cooperative level per object, and programs' probe objects set
+        // DDSCL_NORMAL beside the one in exclusive mode.
+        rotate_buffers(&order);
+        if s.caps & DDSCAPS_PRIMARYSURFACE != 0 {
+            present(ctx, this);
+        }
         DD_OK
     }
 
@@ -1246,12 +1627,11 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (HDC *lphDC)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_GetDC (ddraw_surface7_GetDC)
     #[win32_derive::dllexport]
-    pub fn GetDC(_ctx: &mut Context, this: u32, _lphDC: u32) -> u32 {
+    pub fn GetDC(ctx: &mut Context, this: u32, lphDC: u32) -> u32 {
         note("IDirectDrawSurface4::GetDC");
-        log::warn!("d3d6: GetDC({this:#x}): not supported");
-        crate::faked::faked!("ddraw", "GetDC: not supported");
-        DDERR_CANTCREATEDC
+        super::get_dc(ctx, this, lphDC)
     }
 
     /// HRESULT (DWORD dwFlags)
@@ -1329,10 +1709,11 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (HDC hDC)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_ReleaseDC (ddraw_surface7_ReleaseDC)
     #[win32_derive::dllexport]
-    pub fn ReleaseDC(_ctx: &mut Context, _this: u32, _hDC: u32) -> u32 {
+    pub fn ReleaseDC(ctx: &mut Context, this: u32, hDC: u32) -> u32 {
         note("IDirectDrawSurface4::ReleaseDC");
-        DD_OK
+        super::release_dc(ctx, this, hDC)
     }
 
     /// HRESULT ()
@@ -1355,6 +1736,13 @@ pub mod IDirectDrawSurface4 {
         note("IDirectDrawSurface4::SetColorKey");
         const DDCKEY_SRCBLT: u32 = 8;
         if flags & DDCKEY_SRCBLT == 0 {
+            // An ignored flag: a soft kind (strict Thief runs set destination keys; review
+            // ddcov5-fixes ae6dd819).
+            crate::faked::faked!(
+                kind: "ignores-fails",
+                "d3d6",
+                "IDirectDrawSurface4::SetColorKey: destination and overlay keys are accepted and ignored"
+            );
             return DD_OK;
         }
         let key = (color_key != 0).then(|| ctx.memory.read::<[u32; 2]>(color_key));
@@ -1629,6 +2017,7 @@ pub mod IDirectDrawPalette {
     }
 
     /// HRESULT (DWORD dwFlags; DWORD dwStartingEntry; DWORD dwCount; LPPALETTEENTRY lpEntries)
+    // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries
     #[win32_derive::dllexport]
     pub fn SetEntries(
         ctx: &mut Context,
@@ -1649,8 +2038,17 @@ pub mod IDirectDrawPalette {
             }
             *p
         };
-        // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the
-        // front buffer is shown again in the new colors).
+        palette_changed(ctx, this, &p);
+        DD_OK
+    }
+}
+
+/// Palette `this` has new entries `p`: what SetEntries shows of them. Texture2::Load copies
+/// entries straight into a palette and calls this once per palette it changed.
+// Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the front buffer
+// is shown again in the new colors).
+pub(super) fn palette_changed(ctx: &mut Context, this: u32, p: &[[u8; 4]; 256]) {
+    {
         // The screen's palette converts the primary chain; a texture showing this palette (the
         // screen's too, possibly) takes the new colors as its texture palette (issue 503).
         let (screen, textured) = {
@@ -1663,15 +2061,14 @@ pub mod IDirectDrawPalette {
             (screen, textured)
         };
         if screen {
-            screen_palette_changed(ctx, &p);
+            screen_palette_changed(ctx, p);
         }
         if textured || !screen {
             let mut st = d3d9::lock();
-            st.palettes.insert(0, p);
+            st.palettes.insert(0, *p);
             drop(st);
-            backend::set_palette(&p);
+            backend::set_palette(p);
         }
-        DD_OK
     }
 }
 
@@ -1680,6 +2077,31 @@ fn screen_chain(st: &State, s: u32) -> bool {
     st.surfaces
         .get(&st.primary)
         .is_some_and(|p| p.attached.contains(&s))
+        || primary_chain_has(st, s)
+}
+
+/// Whether `s` is one of the primary's flipping chain's back buffers (every one, not just the
+/// first attached). Walks the state already locked.
+fn primary_chain_has(st: &State, s: u32) -> bool {
+    let front = st.primary;
+    let mut cur = front;
+    for _ in 0..=MAX_BACK_BUFFERS {
+        let Some(next) = st.surfaces.get(&cur).and_then(|c| {
+            c.attached.iter().copied().find(|a| {
+                *a != front
+                    && st.surfaces.get(a).is_some_and(|x| {
+                        x.caps & DDSCAPS_FLIP != 0 && x.caps2 & DDSCAPS2_MIPMAPSUBLEVEL == 0
+                    })
+            })
+        }) else {
+            return false;
+        };
+        if next == s {
+            return true;
+        }
+        cur = next;
+    }
+    false
 }
 
 /// IDirectDrawClipper: 9 methods (windowed programs clip to their window; accepted and

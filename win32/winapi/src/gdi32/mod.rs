@@ -9,6 +9,8 @@ mod fon;
 pub mod font;
 mod text;
 pub use dc::*;
+#[cfg(test)]
+mod tests_dc_state;
 pub use text::*;
 mod extra;
 pub use extra::*;
@@ -18,6 +20,10 @@ mod object;
 pub use object::*;
 mod pixelformat;
 pub use pixelformat::*;
+mod print;
+pub use print::*;
+mod dibits;
+pub use dibits::*;
 
 pub type HGDIOBJ = HANDLE;
 pub type HBRUSH = HGDIOBJ;
@@ -26,6 +32,11 @@ pub type HPEN = HGDIOBJ;
 pub struct State {
     pub dcs: Handles<DC>,
     pub objects: Handles<Object>,
+    /// Window DCs ReleaseDC/EndPaint gave back, newest last, as (HDC, HWND): Wine's DCEs keep
+    /// their window when released (win32u/dce.c release_dc), so the handle still names it
+    /// (WindowFromDC, SwapBuffers, wglMakeCurrent) until the window goes. Bounded, as Wine's
+    /// DCE cache is.
+    pub released: std::collections::VecDeque<(u32, u32)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -36,6 +47,7 @@ pub fn lock() -> Lock {
         // avoid low-numbered object handles to avoid conflicting with COLOR_* constants for HBRUSH
         objects: Handles::new(0x1000),
         dcs: Default::default(),
+        released: Default::default(),
     })
 }
 
@@ -78,11 +90,86 @@ mod mapping;
 pub use mapping::*;
 mod dcobj;
 pub use dcobj::*;
-mod legacy_stubs;
-pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
+mod metafile;
+pub use metafile::*;
+mod emf_play;
+mod metafile_disk;
+#[cfg(test)]
+mod tests_metafile_disk;
+pub use emf_play::*;
 mod palette;
 pub use palette::*;
+mod polygon_rgn_wine;
 mod stretch_wine;
 pub use stretch_wine::*;
+mod regions;
+pub use regions::*;
+mod bounds;
+pub use bounds::*;
+mod clip_region;
+#[cfg(test)]
+mod tests_bounds;
+#[cfg(test)]
+mod tests_region_create;
+#[cfg(test)]
+mod tests_system_palette;
+#[cfg(test)]
+mod tests_system_palette_8bpp;
+pub use clip_region::*;
+mod ddb_bits;
+pub use ddb_bits::*;
+pub(crate) mod draw_clip;
+mod refusals;
+#[cfg(test)]
+mod tests_clip_draw;
+#[cfg(test)]
+mod tests_clip_region;
+#[cfg(test)]
+mod tests_ddb_bits;
+#[cfg(test)]
+mod tests_mono_blit;
+pub use refusals::*;
+mod clip;
+pub use clip::*;
+mod brush;
+pub use brush::*;
+pub(crate) mod fill;
+#[cfg(test)]
+mod font_language_tests;
+mod pattern;
+#[cfg(test)]
+mod tests_brush;
+#[cfg(test)]
+mod tests_current_object;
+#[cfg(test)]
+mod tests_ddraw_dc_pitch;
+#[cfg(test)]
+mod tests_dib_pal_colors;
+#[cfg(test)]
+mod tests_gdifix;
+#[cfg(test)]
+mod tests_get_pixel;
+#[cfg(test)]
+mod tests_glyph_a_cp;
+#[cfg(test)]
+mod tests_glyph_cp;
+#[cfg(test)]
+mod tests_memory_dib;
+#[cfg(test)]
+mod tests_patblt;
+#[cfg(test)]
+mod tests_pattern_brush;
+#[cfg(test)]
+mod tests_screen_dc_draw;
+#[cfg(test)]
+mod tests_set_pixel;
+#[cfg(test)]
+mod tests_strict_gate;
+#[cfg(test)]
+mod tests_symbol_cmap;
+#[cfg(test)]
+mod tests_text_cp;
+#[cfg(test)]
+mod tests_text_cp_bench;

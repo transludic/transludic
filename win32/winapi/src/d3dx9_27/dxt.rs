@@ -157,7 +157,9 @@ fn color_block(block: &[u8], only_opaque: bool, out: &mut Block) {
         refs[2] = rgba(third(r0, r1), third(g0, g1), third(b0, b1));
         refs[3] = rgba(third(r1, r0), third(g1, g0), third(b1, b0));
     } else {
-        let half = |a: u32, b: u32| a.wrapping_add(b).wrapping_add(1) >> 1;
+        // Rounded down, as Microsoft's d3dx9_27 (0x84 and 0xff give 0xc1, DXT1 and DXT2-5
+        // alike; bcdec and Wine add 1 first: 0xc2; tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt).
+        let half = |a: u32, b: u32| a.wrapping_add(b) >> 1;
         refs[2] = rgba(half(r0, r1), half(g0, g1), half(b0, b1));
     }
     let mut indices = word(4) | (word(5) << 8) | (word(6) << 16) | (word(7) << 24);
@@ -176,7 +178,10 @@ fn sharp_alpha_block(block: &[u8], out: &mut Block) {
     }
 }
 
-/// bcdec__smooth_alpha_block: two endpoints, 6 interpolated values (or 4, 0 and 255).
+/// bcdec__smooth_alpha_block: two endpoints, 6 interpolated values (or 4, 0 and 255), rounded
+/// to nearest as Microsoft's d3dx9_27 does (bcdec and Wine add 1 before dividing: an interpolant
+/// of 16 and 50 at 2/5 is 29 there, 30 in Microsoft's; tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt;
+/// issue 1162).
 fn smooth_alpha_block(block: &[u8], out: &mut Block) {
     let mut bits: u64 = 0;
     for (i, b) in block.iter().take(8).enumerate() {
@@ -187,7 +192,7 @@ fn smooth_alpha_block(block: &[u8], out: &mut Block) {
     let lerp = |w0: u32, w1: u32, d: u32| {
         (w0.wrapping_mul(a0)
             .wrapping_add(w1.wrapping_mul(a1))
-            .wrapping_add(1))
+            .wrapping_add(d >> 1))
         .checked_div(d)
         .unwrap_or(0) as u8
     };
@@ -223,18 +228,103 @@ fn smooth_alpha_block(block: &[u8], out: &mut Block) {
 // provenance-end
 
 // provenance: other-MIT bcdec.h bcdec_bc1/bc2/bc3; dispatch as in Wine dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_decompress (lines 2795-2816) (MIT)
-/// bcdec_bc1 / bc2 / bc3 by D3DX format (1, 3 or 5; DXT2 and DXT4 decode as 3 and 5).
+/// bcdec_bc1 / bc2 / bc3 by D3DX format (1, 3 or 5; DXT2 and DXT4 decode as 3 and 5; their
+/// colours stay premultiplied here: decode_unpremultiplied divides them).
 pub(super) fn decode(kind: u32, block: &[u8]) -> Block {
     let mut out = [[0u8; 4]; 16];
     match kind {
         1 => color_block(block, false, &mut out),
-        3 => {
-            color_block(block.get(8..).unwrap_or(&[]), true, &mut out);
+        // DXT2 is DXT3's layout with premultiplied colour: the explicit 4-bit alpha too (it
+        // went to the DXT5 decoder; issue 980). Wine: d3dx_pixels_decompress, bcdec_bc2.
+        // The colour half as DXT1's, three colours and black when c0 <= c1: Microsoft's
+        // d3dx9_27 decodes DXT2-5 so (tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt: index 2 of
+        // c0 = 0x8410 < c1 = 0xf800 is their average, index 3 black; issue 1158). bcdec (and
+        // Wine) always use four colours there, as BC2/BC3 define; Microsoft's behaviour wins.
+        2 | 3 => {
+            color_block(block.get(8..).unwrap_or(&[]), false, &mut out);
             sharp_alpha_block(block, &mut out);
         }
         _ => {
-            color_block(block.get(8..).unwrap_or(&[]), true, &mut out);
+            color_block(block.get(8..).unwrap_or(&[]), false, &mut out);
             smooth_alpha_block(block, &mut out);
+        }
+    }
+    out
+}
+
+/// A DXT2 (`kind` 2) or DXT4 (4) block decoded with its colours divided by alpha, as
+/// Microsoft's d3dx9_27 does when it loads one into a format without premultiplied alpha
+/// (tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt, DXT2/DXT4/DXT4b; issue 980). Its division
+/// works on the unquantized values: the 565 colours as c * 255 / 31 (or 63), the three-colour
+/// midpoint their exact average, DXT4's interpolated alphas before rounding, and the quotient
+/// c * 255 / a rounded to nearest, at most 255 (black where a is 0). The alpha bytes are
+/// `decode`'s. It gives every probed DXT2, DXT4 and DXT4b pixel. An alpha under 0.5 (its byte
+/// 0) gives black, as a 0 does (unprobed).
+pub(super) fn decode_unpremultiplied(kind: u32, block: &[u8]) -> Block {
+    let mut out = decode(kind, block);
+    let byte = |i: usize| u32::from(block.get(i).copied().unwrap_or(0));
+    let word = |i: usize| byte(i) | (byte(i.wrapping_add(1)) << 8);
+    let expand = |c: u32| -> [f32; 3] {
+        [
+            ((c >> 11) & 0x1f) as f32 * 255.0 / 31.0,
+            ((c >> 5) & 0x3f) as f32 * 255.0 / 63.0,
+            (c & 0x1f) as f32 * 255.0 / 31.0,
+        ]
+    };
+    let (c0, c1) = (word(8), word(10));
+    let (e0, e1) = (expand(c0), expand(c1));
+    let mix = |w0: f32, w1: f32, d: f32| -> [f32; 3] {
+        [
+            (e0[0] * w0 + e1[0] * w1) / d,
+            (e0[1] * w0 + e1[1] * w1) / d,
+            (e0[2] * w0 + e1[2] * w1) / d,
+        ]
+    };
+    let colours = if c0 > c1 {
+        [e0, e1, mix(2.0, 1.0, 3.0), mix(1.0, 2.0, 3.0)]
+    } else {
+        [e0, e1, mix(1.0, 1.0, 2.0), [0.0; 3]]
+    };
+    let alphas: [f32; 16] = if kind == 2 {
+        std::array::from_fn(|i| {
+            let b = byte(i >> 1);
+            (if i & 1 == 0 { b & 0xf } else { b >> 4 }) as f32 * 17.0
+        })
+    } else {
+        let (a0, a1) = (byte(0) as f32, byte(1) as f32);
+        let mut bits: u64 = 0;
+        for i in 0..6usize {
+            bits |= u64::from(byte(i.wrapping_add(2))) << (i.wrapping_mul(8) & 63);
+        }
+        std::array::from_fn(|i| {
+            let k = ((bits >> (i.wrapping_mul(3) & 63)) & 7) as u32;
+            match (k, a0 > a1) {
+                (0, _) => a0,
+                (1, _) => a1,
+                (k, true) => {
+                    (8u32.wrapping_sub(k) as f32 * a0 + k.wrapping_sub(1) as f32 * a1) / 7.0
+                }
+                (6, false) => 0.0,
+                (7, false) => 255.0,
+                (k, false) => {
+                    (6u32.wrapping_sub(k) as f32 * a0 + k.wrapping_sub(1) as f32 * a1) / 5.0
+                }
+            }
+        })
+    };
+    let indices = word(12) | (word(14) << 16);
+    for (i, px) in out.iter_mut().enumerate() {
+        let c = at(
+            &colours,
+            ((indices >> (i.wrapping_mul(2) & 31)) & 3) as usize,
+        );
+        let a = at(&alphas, i);
+        for (k, v) in px.iter_mut().take(3).enumerate() {
+            *v = if a < 0.5 {
+                0
+            } else {
+                (at(&c, k) * 255.0 / a + 0.5).floor().min(255.0) as u8
+            };
         }
     }
     out
@@ -616,7 +706,7 @@ pub(super) fn encode(kind: u32, block: &Block) -> Vec<u8> {
             out.extend_from_slice(&compress_color_block(&b));
             out
         }
-    // provenance-end
+        // provenance-end
         _ => {
             let mut out = compress_alpha_block(block.map(|p| p[3])).to_vec();
             let opaque = block.map(|p| [p[0], p[1], p[2], 255]);

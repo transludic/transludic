@@ -1,0 +1,13 @@
+# win32/winapi/src/user32/dialog_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/dialog_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["shown_buttons", "template (MSGBOX template + MSGBOX_OnInit layout)", "message_box", "msgbox_dlg_proc"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/msgbox.c MSGBOX_OnInit, MSGBOX_DlgProc, MessageBoxIndirectW", "wine-12.0-rc1 dlls/user32/user32.rc MSGBOX"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; misc.rs MessageBoxA/W (Apache) call message_box only under THE SWITCH (dialog_modal.rs)"
+pending = "dlgmodal2-fixes"

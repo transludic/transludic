@@ -34,6 +34,15 @@ pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
     crate::gil::signal();
 }
 
+/// A thread ended: its queued APCs never run (Wine frees a dead thread's APCs with it, issue
+/// 1081: they stayed queued forever).
+pub(crate) fn drop_thread_apcs(thread_id: u32) {
+    QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|a| a.thread_id != thread_id);
+}
+
 /// Whether thread `thread_id` has APCs queued (an alertable wait then ends).
 pub fn apc_pending(thread_id: u32) -> bool {
     QUEUE
@@ -86,7 +95,8 @@ pub fn ReadFileEx(
         return false;
     }
     let offset = overlapped_offset(ctx, lpOverlapped);
-    let mut kernel32 = super::lock();
+    // (After a ReadFile of the handle waiting for a download: lock_io.)
+    let mut kernel32 = super::lock_io(hFile.to_raw());
     let Some(super::Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -102,6 +112,7 @@ pub fn ReadFileEx(
     }
     if let Err(err) = file.seek(SeekFrom::Start(offset)) {
         log::warn!("ReadFileEx({hFile:?}): seek to {offset:#x}: {err}");
+        set_last_error(87); // ERROR_INVALID_PARAMETER (an offset the file can't seek to, 1081)
         return false;
     }
     // Wine: ReadFileEx -> NtReadFile, whose check of the user buffer fails the call with
@@ -163,8 +174,21 @@ pub(crate) fn thread_of(ctx: &Context, h: HANDLE) -> Option<u32> {
 pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32) -> u32 {
     let Some(tid) = thread_of(ctx, hThread) else {
         log::warn!("QueueUserAPC({hThread:?}): not a thread");
+        // Wine: NtQueueApcThread on a handle that isn't a thread: ERROR_INVALID_HANDLE (1081).
+        set_last_error(6);
         return 0;
     };
+    // A thread that has ended takes no APC (it would never run): Wine's server queue_apc
+    // returns 0 for a TERMINATED thread and the queue_apc handler sets STATUS_UNSUCCESSFUL,
+    // ERROR_GEN_FAILURE (31) (issue 1081).
+    let ended = matches!(
+        super::lock().objects.get(hThread),
+        Some(super::Object::Thread(t)) if t.exit_code.is_some()
+    );
+    if ended {
+        set_last_error(31);
+        return 0;
+    }
     queue(tid, pfnAPC, vec![dwData]);
     1
 }

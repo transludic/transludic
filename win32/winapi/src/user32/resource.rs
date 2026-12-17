@@ -20,6 +20,9 @@ const IMAGE_BITMAP: u32 = 0;
 const IMAGE_ICON: u32 = 1;
 const IMAGE_CURSOR: u32 = 2;
 const LR_LOADFROMFILE: u32 = 0x10;
+const LR_LOADTRANSPARENT: u32 = 0x20;
+const LR_LOADMAP3DCOLORS: u32 = 0x1000;
+const LR_CREATEDIBSECTION: u32 = 0x2000;
 const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 
 fn is_intresource(x: u32) -> bool {
@@ -42,7 +45,36 @@ pub fn LoadImageA(
     fuLoad: u32,
 ) -> HANDLE {
     if fuLoad & LR_LOADFROMFILE != 0 {
-        crate::faked::faked!("user32", "LoadImageA(LR_LOADFROMFILE) refused: 0");
+        if typ == IMAGE_BITMAP {
+            // (An integer "name" has no file; Wine's map_fileW fails on it.)
+            let Some(file) = (!is_intresource(name.addr))
+                .then(|| super::guest_text(ctx, name.addr, true))
+                .flatten()
+            else {
+                return HANDLE::null();
+            };
+            if cx != 0 || cy != 0 {
+                crate::faked::faked!(
+                    "user32",
+                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): cx/cy ignored (the bitmap isn't stretched)"
+                );
+            }
+            if fuLoad & (LR_LOADTRANSPARENT | LR_LOADMAP3DCOLORS) != 0 {
+                crate::faked::faked!(
+                    "user32",
+                    "LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE): LR_LOADTRANSPARENT/LR_LOADMAP3DCOLORS ignored (the color table isn't remapped)"
+                );
+            }
+            return bitmap_from_file(
+                ctx,
+                &String::from_utf16_lossy(&file),
+                fuLoad & LR_CREATEDIBSECTION != 0,
+            );
+        }
+        crate::faked::faked!(
+            "user32",
+            "LoadImageA(IMAGE_ICON/CURSOR, LR_LOADFROMFILE) refused: 0"
+        );
         return HANDLE::null();
     }
     match typ {
@@ -59,7 +91,12 @@ pub fn LoadImageA(
     let res_name = if is_intresource(name.addr) {
         exe::ResourceName::Id(name.addr)
     } else {
-        wide = widestring::U16String::from_str(&ctx.memory.read_str(name.addr).to_string());
+        // (An unreadable name: Windows faults reading it; NULL here, issue 1022.)
+        let Some(s) = super::guestmem::str_a(&ctx.memory, name.addr) else {
+            crate::guest::bad_pointer("LoadImageA", name.addr);
+            return HANDLE::null();
+        };
+        wide = widestring::U16String::from_str(&s);
         exe::ResourceName::Name(&wide)
     };
     let found = kernel32::lock().find_resource_in(
@@ -88,6 +125,116 @@ pub fn LoadImageA(
     }
     bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
     gdi32::lock().new_bitmap_handle(bitmap).0
+}
+
+/// LoadImage(IMAGE_BITMAP, LR_LOADFROMFILE): a .bmp file (BITMAPFILEHEADER "BM", then a packed
+/// DIB whose bits are at bfOffBits, or after the color table when it is 0) as a GDI bitmap; 0 for
+/// a missing file, one that isn't "BM", a header DIB_GetBitmapInfo refuses (biSize other than
+/// a core, info, V4 or V5 header's) or a width or height over 65535. The bits are copied into
+/// the process heap (Wine maps the file and copies them into a new bitmap).
+// Wine: dlls/user32/cursoricon.c BITMAP_Load (the LR_LOADFROMFILE branch), DIB_GetBitmapInfo
+fn bitmap_from_file(ctx: &mut Context, name: &str, dib_section: bool) -> HANDLE {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let path = kernel32::resolve_path(name);
+    let Ok(bytes) = host::fs::read(&path) else {
+        kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+        return HANDLE::null();
+    };
+    // (CreateFile's success, Wine's map_fileW: the last error is 0 from here.)
+    kernel32::set_last_error(0);
+    let u32_at = |o: usize| {
+        bytes
+            .get(o..o.checked_add(4)?)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    };
+    if bytes.get(..2) != Some(b"BM".as_slice()) {
+        return HANDLE::null();
+    }
+    let Some(info) = bytes.get(14..) else {
+        return HANDLE::null();
+    };
+    let Some(bi_size) = u32_at(14) else {
+        return HANDLE::null();
+    };
+    if !matches!(bi_size, 12 | 40 | 108 | 124) {
+        return HANDLE::null();
+    }
+    if bi_size != 12 {
+        let (w, h) = (
+            u32_at(18).unwrap_or(0) as i32,
+            u32_at(22).unwrap_or(0) as i32,
+        );
+        if w > 65535 || h > 65535 {
+            return HANDLE::null();
+        }
+    }
+    let Some((_, after_table)) = gdi32::Bitmap::parse(info) else {
+        return HANDLE::null();
+    };
+    // The packed DIB as parse reads it: the header and color table, then the bits from
+    // bfOffBits (counted from the file's start) when it is set.
+    // (parse's bits start right after the color table: their offset in `info`.)
+    let table_end = (after_table.as_ptr() as usize).saturating_sub(info.as_ptr() as usize);
+    let off = u32_at(10).unwrap_or(0) as usize;
+    let Some(head) = info.get(..table_end) else {
+        return HANDLE::null();
+    };
+    let mut dib = head.to_vec();
+    if off != 0 {
+        dib.extend_from_slice(bytes.get(off..).unwrap_or_default());
+    } else {
+        dib.extend_from_slice(after_table);
+    }
+    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(&dib) else {
+        return HANDLE::null();
+    };
+    // (Bits cut short by the file's end, a bfOffBits past it, or a size the header doesn't
+    // describe (a negative biWidth): NULL. Wine's SetDIBits would read past its mapping there;
+    // a handle whose bitmap is bigger than its bits is never made.)
+    if pixels.len() != bitmap.pixels_len() || bitmap.pixels_len() == 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "LoadImage(LR_LOADFROMFILE): a .bmp whose bits are shorter than its header says is refused (NULL)"
+        );
+        return HANDLE::null();
+    }
+    let Ok(len) = u32::try_from(pixels.len()) else {
+        return HANDLE::null();
+    };
+    if dib_section {
+        // LR_CREATEDIBSECTION: a DIB section in the file's format (Wine: BITMAP_Load's
+        // CreateDIBSection), its bits page-aligned memory of their own as CreateDIBSection's,
+        // released by DeleteObject; GetObject gives the DIBSECTION and its bmBits.
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const PAGE_READWRITE: u32 = 4;
+        let at = kernel32::VirtualAlloc(
+            ctx,
+            crate::Ptr::new(0),
+            len.max(4),
+            MEM_COMMIT_RESERVE,
+            PAGE_READWRITE,
+        );
+        if at == 0 {
+            return HANDLE::null();
+        }
+        crate::guest::write_bytes(&mut ctx.memory, at, pixels);
+        bitmap.pixels = at;
+        bitmap.dib = true;
+        return gdi32::lock().new_bitmap_handle(bitmap).0;
+    }
+    let Some(at) = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, len)
+    else {
+        return HANDLE::null();
+    };
+    crate::guest::write_bytes(&mut ctx.memory, at, pixels);
+    bitmap.pixels = at;
+    let h = gdi32::lock().new_bitmap_handle(bitmap).0;
+    gdi32::note_heap_pixels(h, at); // (freed by DeleteObject)
+    h
 }
 
 /// LoadBitmapA: a bitmap resource of `hInstance` (the exe's or a DLL's of the program: Halo's
@@ -123,17 +270,19 @@ pub type HMENU = u32;
 
 /// The module's RT_ACCELERATOR resource (its address is the handle; TranslateAccelerator doesn't
 /// translate yet), or null with ERROR_RESOURCE_NAME_NOT_FOUND.
+// Wine: dlls/user32/resource.c LoadAcceleratorsA (LoadAcceleratorsW of the resource).
 #[win32_derive::dllexport]
 pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u32) -> HACCEL {
     let name_s;
     let name = if lpTableName >> 16 == 0 {
         exe::ResourceName::Id(lpTableName)
     } else {
-        name_s = ctx
-            .memory
-            .read_str(lpTableName)
-            .encode_utf16()
-            .collect::<Vec<u16>>();
+        // (An unreadable name: Windows faults reading it; NULL here, issue 1022.)
+        let Some(s) = super::guestmem::str_a(&ctx.memory, lpTableName) else {
+            crate::guest::bad_pointer("LoadAcceleratorsA", lpTableName);
+            return 0;
+        };
+        name_s = s.encode_utf16().collect::<Vec<u16>>();
         exe::ResourceName::Name(crate::kernel32::memory_wstr(&name_s))
     };
     let at = kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9));
@@ -164,15 +313,6 @@ pub fn LoadIconW(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u16>
     0xc_0000 | (lpIconName.addr & 0xffff)
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn LoadMenuW(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpMenuName: Ptr<u16>, /* WSTR */
-) -> HMENU {
-    stub!(0)
-}
-
 /// String `uID` (UTF-16, not terminated) of the module at `hInstance` (0: the exe).
 fn find_string(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<&[u8]> {
     // Strings are stored as blocks of 16 consecutive strings.
@@ -200,6 +340,45 @@ fn find_string(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<&[u8]> {
     None
 }
 
+/// user32.dll's own string table (its resources aren't in guest memory here): the strings
+/// dlls/user32/tests/resource.c test_LoadStringW reads from GetModuleHandle("user32.dll") on an
+/// English Windows (string_table_tests: Microsoft's values, which Wine's user32.rc matches).
+fn user32_builtin_string(hInstance: HINSTANCE, id: u32) -> Option<&'static str> {
+    if hInstance == 0 || kernel32::lock().dlls.module_handle("user32.dll") != Some(hInstance) {
+        return None;
+    }
+    Some(match id {
+        2 => "Error",
+        13 => "&More Windows...",
+        800 => "OK",
+        801 => "Cancel",
+        802 => "&Abort",
+        803 => "&Retry",
+        804 => "&Ignore",
+        805 => "&Yes",
+        806 => "&No",
+        807 => "&Close",
+        808 => "Help",
+        809 => "&Try Again",
+        810 => "&Continue",
+        _ => return None,
+    })
+}
+
+/// The string `uID` as UTF-16 little-endian bytes: the module's string table, else user32's
+/// builtin one. None (ERROR_RESOURCE_NAME_NOT_FOUND set: Wine: dlls/user32/resource.c
+/// LoadStringW's FindResourceW; test_LoadStringW's missing-resource rows) when neither has it.
+fn string_bytes(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<Vec<u8>> {
+    if let Some(b) = find_string(ctx, hInstance, uID) {
+        return Some(b.to_vec());
+    }
+    if let Some(s) = user32_builtin_string(hInstance, uID) {
+        return Some(s.encode_utf16().flat_map(u16::to_le_bytes).collect());
+    }
+    kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    None
+}
+
 #[win32_derive::dllexport]
 pub fn LoadStringW(
     ctx: &mut Context,
@@ -213,26 +392,45 @@ pub fn LoadStringW(
     if lpBuffer.addr == 0 {
         return 0;
     }
-    let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
-        // No such string: 0, and an empty string in the buffer (as LoadStringA).
-        if cchBufferMax > 0 {
-            ctx.memory.write::<u16>(lpBuffer.addr, 0);
-        }
-        return 0;
-    };
-    let chars = bytes.len() / 2;
     if cchBufferMax <= 0 {
+        let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
+            // (No resource to point into: user32's builtin strings aren't in guest memory.)
+            if user32_builtin_string(hInstance, uID & 0xffff).is_none() {
+                kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+            } else {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "user32",
+                    "LoadStringW(cch 0) of a user32.dll string: 0 where Windows returns its length and a pointer"
+                );
+            }
+            return 0;
+        };
+        let chars = bytes.len() / 2;
         // 0: lpBuffer receives a read-only pointer to the string in the resource (not
         // terminated), and the result is its length.
         let at = bytes.as_ptr() as usize - ctx.memory.as_ptr() as usize;
-        ctx.memory.write::<u32>(lpBuffer.addr, at as u32);
+        if !crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &(at as u32).to_le_bytes()) {
+            crate::guest::bad_pointer("LoadStringW", lpBuffer.addr);
+            return 0;
+        }
         return chars as i32;
     }
+    let Some(bytes) = string_bytes(ctx, hInstance, uID & 0xffff) else {
+        // No such string: 0, and an empty string in the buffer (as LoadStringA).
+        let _ = crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &[0, 0]);
+        return 0;
+    };
+    let chars = bytes.len() / 2;
     // Truncated to the buffer, which always gets a terminator.
     let n = chars.min(cchBufferMax as usize - 1);
-    let buf = bytes[..n * 2].to_vec();
-    ctx.memory[lpBuffer.addr..][..n * 2].copy_from_slice(&buf);
-    ctx.memory.write::<u16>(lpBuffer.addr + n as u32 * 2, 0);
+    // (The units and the terminator, stored only if the buffer is guest memory: issue 1022.)
+    let mut buf = bytes.get(..n * 2).unwrap_or_default().to_vec();
+    buf.extend_from_slice(&[0, 0]);
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &buf) {
+        crate::guest::bad_pointer("LoadStringW", lpBuffer.addr);
+        return 0;
+    }
     n as i32
 }
 
@@ -252,7 +450,7 @@ pub fn LoadStringA(
     if cchBufferMax == 0 {
         return -1;
     }
-    let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
+    let Some(bytes) = string_bytes(ctx, hInstance, uID & 0xffff) else {
         // (An empty string in the buffer too: StarCraft prints it as it is.)
         if cchBufferMax > 0 {
             ctx.memory.write::<u8>(lpBuffer, 0);
@@ -261,8 +459,12 @@ pub fn LoadStringA(
     };
     let text: Vec<u8> = bytes
         .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .map(|u| if u < 0x100 { u as u8 } else { b'?' })
+        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
+        .map(u16::from_le_bytes)
+        // To the ANSI code page, 1252, '?' for what it lacks (Wine: LoadStringA's
+        // RtlUnicodeToMultiByteN; issue 1029: Latin-1 was assumed, so U+2019 and U+2026
+        // became '?' and U+0080..U+009F went out as they were).
+        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
         .collect();
     if cchBufferMax <= 0 {
         return 0; // (a read-only pointer to the resource would be returned for W only)

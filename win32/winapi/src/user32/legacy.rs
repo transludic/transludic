@@ -1,5 +1,5 @@
 //! user32 functions statically linked MFC and Win32 start-up code reach (Prey's engine, whose
-//! id Tech 4 tools link MFC): rectangle helpers, hooks (accepted, never called), redraws and
+//! id Tech 4 tools link MFC): rectangle helpers, hooks (installed: hooks.rs), redraws and
 //! window queries answered for the one window there is.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
@@ -82,25 +82,95 @@ pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool 
     }
 }
 
-/// CharUpperA: one character (high word zero) or a string in place.
-// Wine: dlls/kernelbase/string.c CharUpperA
-#[win32_derive::dllexport]
-pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
+/// One ANSI (Windows-1252) byte through the default case map, as Wine's CharLowerBuffA and
+/// CharUpperBuffA convert it: MultiByteToWideChar(CP_ACP), LCMapStringW's case map, then
+/// WideCharToMultiByte(CP_ACP, 0). A mapping with no exact cp1252 byte keeps the original byte:
+/// that flag-less conversion best-fits it back (0x83 'ƒ' -> U+0191 -> 0x83; Windows leaves 0x83
+/// too), where '?' would stand only for a character with no best fit, and no cp1252 letter's
+/// single-character case map is one.
+fn ansi_case(b: u8, lower: bool) -> u8 {
+    let w = crate::kernel32::case_map(crate::kernel32::cp1252_to_unicode(b), lower);
+    crate::kernel32::unicode_to_cp1252(w).unwrap_or(b)
+}
+
+/// CharLowerA/CharUpperA: one character (high word zero: IS_INTRESOURCE) mapped and returned,
+/// or a string mapped in place. The string's length is measured first (Wine: strlen inside
+/// __TRY), so a string running into unmapped memory changes nothing: ERROR_INVALID_PARAMETER,
+/// NULL.
+#[track_caller]
+fn char_case_a(ctx: &mut Context, lpsz: u32, lower: bool, call: &str) -> u32 {
     if lpsz >> 16 == 0 {
-        return (lpsz as u8).to_ascii_uppercase() as u32;
+        return ansi_case(lpsz as u8, lower) as u32;
     }
-    let mut p = lpsz;
+    let mut len: u32 = 0;
     loop {
-        let c = ctx.memory.read::<u8>(p);
-        if c == 0 {
-            break;
+        match crate::guest::user_bytes(&ctx.memory, lpsz.wrapping_add(len), 1) {
+            Some([0]) => break,
+            Some(_) => len = len.wrapping_add(1),
+            None => {
+                crate::guest::bad_pointer(call, lpsz.wrapping_add(len));
+                crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
         }
-        ctx.memory.write::<u8>(p, c.to_ascii_uppercase());
-        // A string running to the top of the address space ends there.
-        let Some(next) = p.checked_add(1) else { break };
-        p = next;
+    }
+    for i in 0..len {
+        if let Some([b]) = crate::guest::user_bytes_mut(&mut ctx.memory, lpsz.wrapping_add(i), 1) {
+            *b = ansi_case(*b, lower);
+        }
     }
     lpsz
+}
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+// Wine: dlls/kernelbase/string.c CharUpperA, CharUpperBuffA
+#[win32_derive::dllexport]
+pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
+    char_case_a(ctx, lpsz, false, "CharUpperA")
+}
+
+// Wine: dlls/kernelbase/string.c CharLowerA, CharLowerBuffA
+#[win32_derive::dllexport]
+pub fn CharLowerA(ctx: &mut Context, lpsz: u32) -> u32 {
+    char_case_a(ctx, lpsz, true, "CharLowerA")
+}
+
+// provenance: wine-informed dlls/kernelbase/string.c CharPrevExA (own structure: Wine walks
+// forward from lpStart with CharNextExA; this looks back from lpCurrentChar)
+/// CharPrevExA: the character before `lpCurrentChar`, searching back from it (it is taken not
+/// to be a double-byte character's trail byte): itself at or before `lpStart`; two bytes back
+/// when the byte two back leads a double-byte character in `CodePage`; else one byte back.
+// Wine: dlls/kernelbase/string.c CharPrevExA
+#[win32_derive::dllexport]
+pub fn CharPrevExA(
+    ctx: &mut Context,
+    CodePage: u32,
+    lpStart: u32,
+    lpCurrentChar: u32,
+    _dwFlags: u32,
+) -> u32 {
+    if lpCurrentChar <= lpStart {
+        return lpCurrentChar;
+    }
+    if lpCurrentChar.wrapping_sub(lpStart) >= 2 {
+        let at = lpCurrentChar.wrapping_sub(2);
+        let Some(&[b]) = crate::guest::user_bytes(&ctx.memory, at, 1) else {
+            crate::guest::bad_pointer("CharPrevExA", at);
+            return 0;
+        };
+        // (CodePage is a WORD in a 4-byte stack slot.)
+        if crate::kernel32::IsDBCSLeadByteEx(ctx, CodePage & 0xffff, b as u32) {
+            return at;
+        }
+    }
+    lpCurrentChar.wrapping_sub(1)
+}
+
+// Wine: dlls/kernelbase/string.c CharPrevA (CharPrevExA in CP_ACP)
+#[win32_derive::dllexport]
+pub fn CharPrevA(ctx: &mut Context, lpStart: u32, lpCurrentChar: u32) -> u32 {
+    CharPrevExA(ctx, 0, lpStart, lpCurrentChar, 0)
 }
 
 /// CharNextA: the next character; the ANSI code page (GetACP: 1252) has no lead bytes, so one
@@ -115,20 +185,46 @@ pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
     }
 }
 
-/// The installed hooks' handles (SetWindowsHookEx; UnhookWindowsHookEx removes them).
-static HOOKS: std::sync::Mutex<(u32, std::collections::BTreeSet<u32>)> =
-    std::sync::Mutex::new((0, std::collections::BTreeSet::new()));
-
-fn hooks() -> std::sync::MutexGuard<'static, (u32, std::collections::BTreeSet<u32>)> {
-    HOOKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// InternalGetWindowIcon (a Windows 10 export; Wine: dlls/win32u/window.c
+/// NtUserInternalGetWindowIcon): a copy of the window's icon, its class's, or IDI_APPLICATION.
+/// An invalid window is 0 with ERROR_INVALID_WINDOW_HANDLE, a type other than ICON_BIG,
+/// ICON_SMALL and ICON_SMALL2 0 with ERROR_INVALID_PARAMETER. The copy isn't made here (icons
+/// can't be copied): refused, 0.
+#[win32_derive::dllexport]
+pub fn InternalGetWindowIcon(_ctx: &mut Context, hwnd: HWND, iconType: u32) -> u32 {
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    const ICON_SMALL: u32 = 0;
+    const ICON_BIG: u32 = 1;
+    const ICON_SMALL2: u32 = 2;
+    if !super::wnd::is_window(hwnd.to_raw()) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    if !matches!(iconType, ICON_SMALL | ICON_BIG | ICON_SMALL2) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    crate::faked::faked!(
+        kind: "refused",
+        "user32",
+        "InternalGetWindowIcon: no copy of the window's icon (0)"
+    );
+    0
 }
 
 /// Wine: dlls/win32u/hook.c NtUserSetWindowsHookEx and server/hook.c set_hook: the checks a
-/// hook must pass. Hooks are then accepted and never called (id Tech 4's win_notaskkeys
-/// low-level keyboard hook): faked.
-fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, cur: u32, func: &str) -> u32 {
+/// hook must pass. Then the hook joins its chain (hooks.rs). Only WH_CBT hooks, and WH_MOUSE_LL
+/// hooks for injected mouse input, are called so far; others are accepted and never called (id
+/// Tech 4's win_notaskkeys low-level keyboard hook): faked.
+fn set_windows_hook(
+    id: i32,
+    proc_: u32,
+    hmod: u32,
+    tid: u32,
+    cur: u32,
+    unicode: bool,
+    func: &str,
+) -> u32 {
     const WH_MINHOOK: i32 = -1;
     const WH_JOURNALRECORD: i32 = 0;
     const WH_JOURNALPLAYBACK: i32 = 1;
@@ -170,29 +266,38 @@ fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, cur: u32, func: &s
         // here, faked.)
         crate::faked::faked!("user32", "SetWindowsHookEx: the thread id isn't checked");
     }
-    log::info!("{func}({id}): accepted, not called");
-    crate::faked::faked!(
-        "user32",
-        "SetWindowsHookEx: the hook is accepted and never called"
-    );
-    let mut h = hooks();
-    // A handle no installed hook has (64K of them at most at once).
-    let mut handle = 0;
-    for _ in 0..=0x1_0000u32 {
-        h.0 = h.0.wrapping_add(1);
-        let candidate = 0x4800_0000 | (h.0 & 0xffff);
-        if !h.1.contains(&candidate) {
-            handle = candidate;
-            break;
+    const WH_CBT: i32 = 5;
+    if id == WH_CBT {
+        log::info!("{func}({id}): accepted");
+        // (Wine's win32u calls WH_CBT hooks for HCBT_ACTIVATE, HCBT_SETFOCUS, HCBT_MINMAX,
+        // HCBT_MOVESIZE, HCBT_CLICKSKIPPED, HCBT_KEYSKIPPED, HCBT_QS and HCBT_CREATEWND /
+        // DESTROYWND / SYSCOMMAND; the last three and HCBT_ACTIVATE are called here.)
+        crate::faked::faked!(
+            "user32",
+            "SetWindowsHookEx(WH_CBT): only HCBT_CREATEWND, HCBT_DESTROYWND, HCBT_SYSCOMMAND and HCBT_ACTIVATE are delivered (no HCBT_SETFOCUS, MINMAX, MOVESIZE, CLICKSKIPPED, KEYSKIPPED, QS)"
+        );
+    } else if id == WH_MOUSE_LL {
+        log::info!("{func}({id}): accepted");
+        // (input.rs inject_mouse calls it for mouse_event and SendInput mouse input.)
+        crate::faked::faked!(
+            "user32",
+            "SetWindowsHookEx(WH_MOUSE_LL): called for injected mouse input only, not for the host's mouse"
+        );
+    } else {
+        log::info!("{func}({id}): accepted, not called");
+        crate::faked::faked!(
+            "user32",
+            "SetWindowsHookEx: a hook other than WH_CBT or WH_MOUSE_LL is accepted and never called"
+        );
+    }
+    match super::hooks::install(id, proc_, tid, cur, unicode) {
+        Some(handle) => handle,
+        // (64K hooks installed at once.)
+        None => {
+            crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+            0
         }
     }
-    if handle == 0 {
-        drop(h);
-        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
-        return 0;
-    }
-    h.1.insert(handle);
-    handle
 }
 
 // Wine: dlls/user32/hook.c SetWindowsHookExA
@@ -210,6 +315,7 @@ pub fn SetWindowsHookExA(
         hmod,
         dwThreadId,
         ctx.thread_id,
+        false,
         "SetWindowsHookExA",
     )
 }
@@ -229,6 +335,7 @@ pub fn SetWindowsHookExW(
         hmod,
         dwThreadId,
         ctx.thread_id,
+        true,
         "SetWindowsHookExW",
     )
 }
@@ -237,25 +344,18 @@ pub fn SetWindowsHookExW(
 /// ERROR_INVALID_HOOK_HANDLE.
 #[win32_derive::dllexport]
 pub fn UnhookWindowsHookEx(_ctx: &mut Context, hhk: u32) -> bool {
-    if hooks().1.remove(&hhk) {
+    if super::hooks::remove(hhk) {
         return true;
     }
     crate::kernel32::set_last_error(1404); // ERROR_INVALID_HOOK_HANDLE
     false
 }
 
-/// Wine: dlls/user32/hook.c CallNextHookEx (win32u call_next_hook): the next hook's result, 0
-/// when there is none. Hooks are never called here (faked at SetWindowsHookEx), so there is
-/// never a next one.
+/// Wine: dlls/user32/hook.c CallNextHookEx (win32u NtUserCallNextHookEx): the next hook's
+/// result, 0 when there is none (hooks.rs call_next; the handle passed is ignored, as Wine's).
 #[win32_derive::dllexport]
-pub fn CallNextHookEx(
-    _ctx: &mut Context,
-    _hhk: u32,
-    _nCode: i32,
-    _wParam: u32,
-    _lParam: u32,
-) -> u32 {
-    0
+pub fn CallNextHookEx(ctx: &mut Context, _hhk: u32, nCode: i32, wParam: u32, lParam: u32) -> u32 {
+    super::hooks::call_next(ctx, nCode, wParam, lParam)
 }
 
 /// Wine: dlls/win32u/dce.c NtUserRedrawWindow (paint.rs redraw).
@@ -285,22 +385,70 @@ pub fn BringWindowToTop(ctx: &mut Context, hWnd: HWND) -> bool {
     super::SetWindowPos(ctx, hWnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
 }
 
+/// Wine: dlls/win32u/dce.c NtUserLockWindowUpdate: NULL unlocks (TRUE); locking succeeds only
+/// while no window is locked. (Wine's is a partial stub too: a locked window still paints.)
+/// A handle that isn't a window takes the lock as Wine's does (no Microsoft record says
+/// otherwise).
 #[win32_derive::dllexport]
-pub fn LockWindowUpdate(_ctx: &mut Context, _hWndLock: HWND) -> bool {
-    true
+pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LOCKED: AtomicU32 = AtomicU32::new(0);
+    let hwnd = hWndLock.to_raw();
+    if hwnd == 0 {
+        LOCKED.store(0, Ordering::Relaxed);
+        return true;
+    }
+    crate::faked::faked!("user32", "LockWindowUpdate: the locked window still paints");
+    LOCKED
+        .compare_exchange(0, hwnd, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
 }
 
 #[win32_derive::dllexport]
 pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!("user32", "WindowFromPoint: no window found (NULL)");
     0
 }
 
-/// A brush of the system color.
+/// A brush of the system color. Wine: dlls/win32u/sysparams.c get_sys_color_brush: an index
+/// past the system colors is NULL; each color's brush is made once, a system object
+/// (make_gdi_object_system: DeleteObject keeps it), and the same handle is returned after
+/// (issue 1019: a new brush per call, and one for any index). A color SetSysColors changed gets
+/// a brush of its own the first time it is asked for (Wine's set_rgb_entry deletes the old
+/// one; here it is kept, a handle per change). COLOR_55AA_BRUSH (0x100), Wine's pattern brush,
+/// is NULL here, faked.
 #[win32_derive::dllexport]
 pub fn GetSysColorBrush(ctx: &mut Context, nIndex: i32) -> u32 {
+    const COLORS: usize = 31; // COLOR_MENUBAR + 1
+    const COLOR_55AA_BRUSH: i32 = 0x100;
+    static BRUSHES: std::sync::Mutex<[(u32, u32); COLORS]> =
+        std::sync::Mutex::new([(0, 0); COLORS]);
+    if nIndex == COLOR_55AA_BRUSH {
+        crate::faked::faked!(
+            "user32",
+            "GetSysColorBrush(COLOR_55AA_BRUSH): NULL, no pattern brush"
+        );
+        return 0;
+    }
+    let Some(i) = usize::try_from(nIndex).ok().filter(|&i| i < COLORS) else {
+        return 0;
+    };
     let c = super::GetSysColor(ctx, nIndex);
+    let mut brushes = BRUSHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(slot) = brushes.get_mut(i) else {
+        return 0;
+    };
+    if slot.1 != 0 && slot.0 == c {
+        return slot.1;
+    }
     let rgb = crate::gdi32::COLORREF::from_rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8);
-    crate::gdi32::CreateSolidBrush(ctx, rgb).to_raw()
+    let brush = crate::gdi32::CreateSolidBrush(ctx, rgb);
+    crate::gdi32::make_stock(brush);
+    *slot = (c, brush.to_raw());
+    brush.to_raw()
 }
 
 /// RegisterClipboardFormatA: a format number per name (MFC registers its own at start-up), an
@@ -313,7 +461,12 @@ pub fn RegisterClipboardFormatA(ctx: &mut Context, lpszFormat: u32) -> u32 {
     let name = if lpszFormat == 0 {
         String::new()
     } else {
-        ctx.memory.read_str(lpszFormat).to_string()
+        // (An unreadable name: Windows faults converting it; issue 1022.)
+        let Some(name) = super::guestmem::str_a(&ctx.memory, lpszFormat) else {
+            crate::guest::bad_pointer("RegisterClipboardFormatA", lpszFormat);
+            return 0;
+        };
+        name
     };
     super::user_atom(&name).map_or(0, u32::from)
 }
@@ -342,11 +495,14 @@ mod edge_tests {
         let r = r.read(&ctx.memory).unwrap();
         assert_eq!(r.left, i32::MIN.wrapping_sub(i32::MAX));
         assert_eq!(r.bottom, i32::MAX.wrapping_add(i32::MIN));
-        // A character (high word zero), and a string whose last byte is at 4 GB - 1.
+        // A character (high word zero), and a string running to 4 GB - 1 with no terminator:
+        // no overflow; Wine's strlen faults inside __TRY: NULL, ERROR_INVALID_PARAMETER, the
+        // string unchanged.
         assert_eq!(CharUpperA(&mut ctx, b'q' as u32), b'Q' as u32);
         ctx.memory.write::<u8>(u32::MAX, b'z');
-        assert_eq!(CharUpperA(&mut ctx, u32::MAX), u32::MAX);
-        assert_eq!(ctx.memory.read::<u8>(u32::MAX), b'Z');
+        assert_eq!(CharUpperA(&mut ctx, u32::MAX), 0);
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 87);
+        assert_eq!(ctx.memory.read::<u8>(u32::MAX), b'z');
         // Wine's validation (dlls/user32/tests/msg.c test_set_hook): a hook type outside
         // WH_MINHOOK..WH_WINEVENT is refused, never a crash.
         for id in [i32::MIN, -0x4802, 16, i32::MAX] {

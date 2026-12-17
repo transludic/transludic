@@ -7,8 +7,7 @@
 use runtime::Context;
 
 use super::{
-    EINVAL, block, call_cdecl, environ_array, galloc, gstr, ptr_size, read_ptr, set_errno, state,
-    write_ptr,
+    EINVAL, block, call_cdecl, galloc, gstr, ptr_size, read_ptr, set_errno, state, write_ptr,
 };
 use crate::kernel32;
 
@@ -80,6 +79,7 @@ pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
 }
 
 /// MinGW's and MSVC's startup code: argc, argv and the environment for main().
+// provenance: wine-informed dlls/msvcrt/data.c __getmainargs
 #[win32_derive::dllexport(cdecl)]
 pub fn __getmainargs(
     ctx: &mut Context,
@@ -92,9 +92,59 @@ pub fn __getmainargs(
     let (n, arr) = args(ctx);
     ctx.memory.write::<u32>(argc, n);
     write_ptr(ctx, argv, arr);
-    let env = super::data_export(ctx, "__initenv").unwrap();
-    let env = read_ptr(ctx, env);
+    // Wine: dlls/msvcrt/data.c __getmainargs: *envp = _environ (as it is now, not __initenv).
+    let env = super::environ::environ_now(ctx);
     write_ptr(ctx, envp, env);
+    0
+}
+
+/// __wgetmainargs: __getmainargs's wide form. The arguments are the narrow ones widened
+/// through the ANSI code page (the command line is kept narrow here); the environment is
+/// _wenviron, made now if need be.
+// provenance: wine-informed dlls/msvcrt/data.c __wgetmainargs
+// Wine: dlls/msvcrt/data.c __wgetmainargs (*wargv = __wargv from the wide command line;
+// env_init(TRUE, FALSE); *wenvp = _wenviron).
+#[win32_derive::dllexport(cdecl)]
+pub fn __wgetmainargs(
+    ctx: &mut Context,
+    argc: u32,
+    wargv: u32,
+    wenvp: u32,
+    _expand_wildcards: i32,
+    _startupinfo: u32,
+) -> i32 {
+    let (n, arr) = args(ctx);
+    ctx.memory.write::<u32>(argc, n);
+    let ps = ptr_size(ctx);
+    let wide = block(
+        ctx,
+        "__wargv",
+        ps.wrapping_mul(n.saturating_add(1)),
+        |ctx, list| {
+            for i in 0..n {
+                let a = read_ptr(ctx, arr.wrapping_add(ps.wrapping_mul(i)));
+                let units: Vec<u16> = ctx
+                    .memory
+                    .read_cstr(a)
+                    .iter()
+                    .map(|&b| kernel32::cp1252_to_unicode(b))
+                    .chain(std::iter::once(0))
+                    .collect();
+                let w = galloc(
+                    ctx,
+                    u32::try_from(units.len()).unwrap_or(0).saturating_mul(2),
+                );
+                for (k, &u) in units.iter().enumerate() {
+                    ctx.memory
+                        .write::<u16>(w.wrapping_add((k as u32).wrapping_mul(2)), u);
+                }
+                write_ptr(ctx, list.wrapping_add(ps.wrapping_mul(i)), w);
+            }
+        },
+    );
+    write_ptr(ctx, wargv, wide);
+    let env = super::environ::wenviron_now(ctx);
+    write_ptr(ctx, wenvp, env);
     0
 }
 
@@ -108,18 +158,61 @@ pub fn __setusermatherr(_ctx: &mut Context, handler: u32) {
 
 /// The initial control word, as msvcrt reports it: every exception masked (_EM_DENORMAL too),
 /// round to nearest, and for 32-bit code the x87's 53-bit precision (_PC_53).
+// Wine: dlls/msvcrt/math.c _controlfp (_control87(new, mask & ~_EM_DENORMAL): _controlfp never
+// changes _EM_DENORMAL). A word of 0 is a value like any other (issue 0919): Microsoft's msvcrt
+// 6.00 and msvcr71 7.10 give _controlfp(0, ~0) = 0x80000 and 0x80000 after it
+// (tools/wineprobe/msvcrt_retro_minor).
+//
+// Only the bits the FPU has are kept (issue 1317). In 32-bit code Microsoft's msvcrt 6.00 and
+// msvcr71 7.10 return the word asked for, undefined bits included, but keep only the x87's:
+// _MCW_EM, _MCW_IC, _MCW_RC and _MCW_PC, with _PC_24 for the invalid 0x30000, and no _MCW_DN
+// (_controlfp(~0, ~0) = 0xffffffff, then 0xe031f: tools/wineprobe/msvcrt_iob_controlfp). Wine
+// returns the kept word and its msvcrt.dll keeps _MCW_DN too; Microsoft's behaviour is followed.
+// In 64-bit code (no Microsoft runtime to probe), Wine's _setfp_sse: only _MCW_EM, _MCW_RC and
+// _MCW_DN change, and the kept word is returned (_controlfp(_PC_24, _MCW_PC) = 0x8001f).
 #[win32_derive::dllexport(cdecl)]
 pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
+    const EM_DENORMAL: u32 = 0x80000;
+    const MCW_EM: u32 = 0x8001f;
+    const MCW_IC: u32 = 0x40000;
+    const MCW_RC: u32 = 0x300;
+    const MCW_PC: u32 = 0x30000;
+    const PC_24: u32 = 0x20000;
+    const MCW_DN: u32 = 0x300_0000;
+    let long_mode = ctx.cpu.long_mode();
     let mut st = state();
-    if st.control_word == 0 {
-        st.control_word = if ctx.cpu.long_mode() {
-            0x8001f
-        } else {
-            0x9001f
-        };
+    let word = st
+        .control_word
+        .unwrap_or(if long_mode { 0x8001f } else { 0x9001f });
+    let mut mask = mask & !EM_DENORMAL;
+    if long_mode {
+        mask &= MCW_EM | MCW_RC | MCW_DN;
     }
-    st.control_word = (st.control_word & !mask) | (new & mask);
-    st.control_word
+    let asked = (word & !mask) | (new & mask);
+    let kept = if long_mode {
+        asked
+    } else {
+        let pc = match asked & MCW_PC {
+            MCW_PC => PC_24,
+            pc => pc,
+        };
+        (asked & (MCW_EM | MCW_IC | MCW_RC)) | pc
+    };
+    st.control_word = Some(kept);
+    asked
+}
+
+// Wine: dlls/msvcrt/math.c _clearfp (the x87 status word's exception flags, plus SSE's, before
+// clearing them). The runtime keeps no FP exception flags (fnstsw and stmxcsr read them as 0,
+// runtime/src/fpu.rs), so there are none to report or clear. Microsoft's d3dx9_27 imports it.
+#[win32_derive::dllexport(cdecl)]
+pub fn _clearfp(_ctx: &mut Context) -> u32 {
+    crate::faked::faked!(
+        kind: "ignores",
+        "msvcrt",
+        "_clearfp: 0 (the emulated FPU keeps no exception flags)"
+    );
+    0
 }
 
 /// The CRT's internal locks (stdio streams, the heap, the environment, exit...): mtdll.h's
@@ -161,7 +254,7 @@ fn crt_lock(ctx: &mut Context, locknum: i32) -> Option<u32> {
 #[win32_derive::dllexport(cdecl)]
 pub fn _lock(ctx: &mut Context, locknum: i32) {
     if let Some(cs) = crt_lock(ctx, locknum) {
-        kernel32::EnterCriticalSection(ctx, cs);
+        kernel32::enter_critical_section(ctx, cs);
     }
 }
 
@@ -481,85 +574,12 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
         f => {
             state().signals.insert(sig, SIG_DFL);
             if sig == SIGFPE {
-                call_cdecl(ctx, f, &[sig as u32, 0x8d]); // _FPE_EXPLICITGEN
+                call_cdecl(ctx, f, &[sig as u32, 0x8c]); // _FPE_EXPLICITGEN (issue 0916)
             } else {
                 call_cdecl(ctx, f, &[sig as u32]);
             }
         }
     }
-    0
-}
-
-#[win32_derive::dllexport(cdecl)]
-pub fn getenv(ctx: &mut Context, name: u32) -> u32 {
-    let name = ctx.memory.read_cstr(name).to_vec();
-    let env = environ_array(ctx);
-    let ps = ptr_size(ctx);
-    let mut i = 0;
-    loop {
-        let var = read_ptr(ctx, env + ps * i);
-        if var == 0 {
-            return kernel32_getenv(ctx, &name);
-        }
-        let s = ctx.memory.read_cstr(var);
-        if s.len() > name.len()
-            && s[name.len()] == b'='
-            && s[..name.len()].eq_ignore_ascii_case(&name)
-        {
-            return var + name.len() as u32 + 1;
-        }
-        i += 1;
-    }
-}
-
-/// A variable of kernel32's environment that _putenv didn't set (THESEUS_ENV_<name>, or one
-/// the program set with SetEnvironmentVariable): the C runtime starts from the process
-/// environment, which kernel32 can't list, so getenv looks there by name. Its guest copy is
-/// kept while the value stays the same.
-fn kernel32_getenv(ctx: &mut Context, name: &[u8]) -> u32 {
-    let Some(value) = crate::kernel32::env_get(&String::from_utf8_lossy(name)) else {
-        return 0;
-    };
-    let key = name.to_ascii_uppercase();
-    // Wine: dlls/msvcrt/data.c builds _environ from the wide process environment with
-    // WideCharToMultiByte(CP_ACP): characters the code page (1252) lacks become '?'.
-    let value: Vec<u8> = value
-        .encode_utf16()
-        .map(|u| kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
-        .collect();
-    if let Some((v, addr)) = state().kernel32_env.get(&key) {
-        if *v == value {
-            return *addr;
-        }
-    }
-    let addr = gstr(ctx, &value);
-    state().kernel32_env.insert(key, (value, addr));
-    addr
-}
-
-/// "NAME=value" sets a variable, "NAME=" removes it, in the C runtime's environment and in
-/// the process's (kernel32's, as msvcrt's _putenv calls SetEnvironmentVariable).
-#[win32_derive::dllexport(cdecl)]
-pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
-    let s = ctx.memory.read_cstr(string).to_vec();
-    let Some(eq) = s.iter().position(|&c| c == b'=') else {
-        return -1;
-    };
-    if eq == 0 {
-        return -1;
-    }
-    let mut st = state();
-    st.env
-        .retain(|v| !(v.len() > eq && v[eq] == b'=' && v[..eq].eq_ignore_ascii_case(&s[..eq])));
-    let name = String::from_utf8_lossy(&s[..eq]).into_owned();
-    let value = (eq + 1 < s.len()).then(|| String::from_utf8_lossy(&s[eq + 1..]).into_owned());
-    if value.is_some() {
-        st.env.push(s);
-    }
-    st.blocks.remove("environ");
-    drop(st);
-    crate::kernel32::env_set(&name, value);
-    environ_array(ctx);
     0
 }
 
@@ -622,6 +642,11 @@ pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -
         ctx.cpu.regs.eax = 0;
     });
     drop(lock);
+    // Wine: a failed CreateThread is -1 with msvcrt_set_errno (issue 1078).
+    if handle.is_null() {
+        super::set_oserr(ctx, kernel32::last_error());
+        return u32::MAX;
+    }
     handle.to_raw()
 }
 
@@ -676,7 +701,7 @@ pub fn __security_error_handler(ctx: &mut Context, code: i32, data: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{_putenv, getenv};
+    use crate::msvcrt::{_putenv, getenv};
     use crate::test_util::context;
 
     fn cstr(ctx: &runtime::Context, addr: u32) -> Option<String> {
@@ -757,62 +782,6 @@ mod lock_tests {
     }
 }
 
-/// _wgetenv: getenv's value as UTF-16, in a guest copy kept while the value stays the same.
-// Wine: dlls/msvcrt/environ.c _wgetenv (NULL name: EINVAL and NULL; otherwise the value in
-// _wenviron, or NULL).
-#[win32_derive::dllexport(cdecl)]
-pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
-    if name == 0 {
-        super::set_errno(ctx, EINVAL);
-        return 0;
-    }
-    // Wine reads _wenviron: the process's wide environment, with _putenv's variables converted
-    // by MultiByteToWideChar(CP_ACP). So a variable _putenv set widens through code page 1252,
-    // and a process variable is its own UTF-16 text. A name character 1252 lacks becomes '?'.
-    let wname: Vec<u8> = ctx
-        .memory
-        .read_wstr(name)
-        .into_vec()
-        .into_iter()
-        .map(|c| kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
-        .collect();
-    let set_by_putenv = state()
-        .env
-        .iter()
-        .find(|v| {
-            v.len() > wname.len()
-                && v.get(wname.len()) == Some(&b'=')
-                && v.get(..wname.len())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&wname))
-        })
-        .and_then(|v| v.get(wname.len().wrapping_add(1)..).map(<[u8]>::to_vec));
-    let text: Vec<u16> = if let Some(v) = set_by_putenv {
-        v.iter().map(|&b| kernel32::cp1252_to_unicode(b)).collect()
-    } else {
-        match kernel32::env_get(&String::from_utf8_lossy(&wname)) {
-            Some(v) => v.encode_utf16().collect(),
-            None => return 0,
-        }
-    };
-    let key = wname.to_ascii_uppercase();
-    if let Some((v, addr)) = state().wide_env.get(&key) {
-        if *v == text {
-            return *addr;
-        }
-    }
-    let bytes = u32::try_from(text.len())
-        .unwrap_or(u32::MAX)
-        .saturating_add(1)
-        .saturating_mul(2);
-    let addr = galloc(ctx, bytes);
-    for (i, &c) in text.iter().enumerate() {
-        ctx.memory
-            .write::<u16>(addr.wrapping_add((i as u32).wrapping_mul(2)), c);
-    }
-    state().wide_env.insert(key, (text, addr));
-    addr
-}
-
 /// system: system(NULL) is 1 (a command interpreter is named), as Wine's; running a command
 /// fails (-1, ENOENT) since no process can be started here.
 // Wine: dlls/msvcrt/process.c system/_wsystem: NULL gives 1 whenever msvcrt_get_comspec()
@@ -827,6 +796,30 @@ pub fn system(ctx: &mut Context, cmd: u32) -> i32 {
         kind: "differs",
         "msvcrt",
         "system: commands aren't run (no process creation): -1 with ENOENT"
+    );
+    super::set_errno(ctx, super::ENOENT);
+    -1
+}
+
+/// _spawnvp: run a program found on PATH with an argument vector. No process can be started
+/// here (kernel32's CreateProcess runs none), so every call fails as a missing program does:
+/// -1 with ENOENT (Microsoft's msvcrt 6.00 and msvcr71 7.10, natively: "_spawnvp(missing)=-1
+/// errno=2", also for mode 99; tools/wineprobe/msvcrt_file_misc. Wine checks the mode first:
+/// EINVAL for 99).
+// Wine: dlls/msvcrt/process.c _spawnvp (_spawnvpe with no environment: msvcrt_search_executable,
+// then msvcrt_spawn's CreateProcess).
+#[win32_derive::dllexport(cdecl)]
+pub fn _spawnvp(ctx: &mut Context, _mode: i32, name: u32, _argv: u32) -> i32 {
+    let name = if name == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(name)
+    };
+    log::warn!("_spawnvp({name:?}): no other programs");
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "_spawnvp: no process creation: -1 with ENOENT, as for a missing program"
     );
     super::set_errno(ctx, super::ENOENT);
     -1
@@ -851,7 +844,7 @@ pub fn _beginthreadex(
         super::set_errno(ctx, EINVAL);
         return 0;
     }
-    kernel32::CreateThread(
+    let h = kernel32::CreateThread(
         ctx,
         crate::Ptr::new(security),
         stack_size,
@@ -859,8 +852,11 @@ pub fn _beginthreadex(
         crate::Ptr::new(arg),
         flags,
         crate::Ptr::new(id),
-    )
-    .to_raw()
+    );
+    if h.is_null() {
+        super::set_oserr(ctx, kernel32::last_error());
+    }
+    h.to_raw()
 }
 
 /// _endthreadex: end the calling thread with `code`.

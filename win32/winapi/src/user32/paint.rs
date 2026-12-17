@@ -142,17 +142,19 @@ fn host_hwnd() -> Option<u32> {
 
 /// A window of the program that keeps no record in the window table: the legacy host window.
 fn is_legacy_host(hwnd: u32) -> bool {
-    host_hwnd() == Some(hwnd) && !state().windows.borrow().windows.contains_key(&hwnd)
+    // (Handle 1 only: a destroyed table window the host still names isn't one; issue 1023.)
+    hwnd == super::wnd::LEGACY_HOST_HWND
+        && host_hwnd() == Some(hwnd)
+        && !state().windows.borrow().windows.contains_key(&hwnd)
 }
 
-/// The client area's size: a table window's rect (no non-client area here), or the host
-/// window's.
-fn client_size(hwnd: u32) -> Option<(i32, i32)> {
-    if let Some(r) = state().windows.borrow().windows.get(&hwnd).map(|w| w.rect) {
-        return Some((
-            r.right.wrapping_sub(r.left).max(0),
-            r.bottom.wrapping_sub(r.top).max(0),
-        ));
+/// The client area's size: a table window's client rect (its window rect less its frame,
+/// wnd::recalc_client), or the host window's. Update regions are in client coordinates and
+/// clipped to it (Wine: server/window.c redraw_window crops to the client for the client's
+/// update region; the frame is non-client).
+pub(crate) fn client_size(hwnd: u32) -> Option<(i32, i32)> {
+    if state().windows.borrow().windows.contains_key(&hwnd) {
+        return super::wnd::client_size(hwnd);
     }
     if is_legacy_host(hwnd) {
         let window = state().window.borrow();
@@ -181,6 +183,11 @@ fn is_visible(hwnd: u32) -> bool {
     let ws = state().windows.borrow();
     let mut h = hwnd;
     for _ in 0..64 {
+        // A child of the legacy host (shown) or of the desktop: visible as far as its parents
+        // go (issue 1026: the walk failed there, so such a child was never painted).
+        if h != hwnd && (h == super::DESKTOP_HWND || is_legacy_host(h)) {
+            return true;
+        }
         let Some(w) = ws.windows.get(&h) else {
             return false;
         };
@@ -245,11 +252,18 @@ fn update_of(hwnd: u32) -> Update {
 }
 
 fn set_update(hwnd: u32, u: Update) {
-    let mut ws = state().windows.borrow_mut();
-    if u == Update::default() {
-        ws.updates.remove(&hwnd);
-    } else {
-        ws.updates.insert(hwnd, u);
+    let was = {
+        let mut ws = state().windows.borrow_mut();
+        let was = ws.updates.get(&hwnd).is_some_and(Update::needs_repaint);
+        if u == Update::default() {
+            ws.updates.remove(&hwnd);
+        } else {
+            ws.updates.insert(hwnd, u);
+        }
+        was
+    };
+    if !was && u.needs_repaint() {
+        super::message::paint_needed();
     }
 }
 
@@ -515,25 +529,38 @@ pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
     false
 }
 
+/// Whether a visible window needs painting, as window_to_repaint finds it, without taking
+/// its internal paint (GetQueueStatus and MsgWaitForMultipleObjects only look: Wine's wake bit
+/// is the queue's paint count, the internal paint is cleared when WM_PAINT is fetched).
+pub fn has_window_to_repaint() -> bool {
+    !state().windows.borrow().updates.is_empty()
+        && top_levels().into_iter().any(|h| find_repaint(h).is_some())
+}
+
+/// The first visible window needing paint at or under `h`, parents before their children
+/// (server/window.c find_child_to_repaint).
+fn find_repaint(h: u32) -> Option<u32> {
+    if !is_visible(h) {
+        return None;
+    }
+    if update_of(h).needs_repaint() {
+        return Some(h);
+    }
+    if style_of(h) & WS_MINIMIZE != 0 {
+        return None;
+    }
+    children_of(h)
+        .into_iter()
+        .find_map(|(c, _)| find_repaint(c))
+}
+
 /// window_to_repaint, and with a parent only a window that is it or one of its descendants
 /// (find_window_to_repaint: otherwise none, a child isn't repainted before its parent).
 pub fn window_to_repaint_in(parent: Option<u32>) -> Option<u32> {
-    fn find(h: u32) -> Option<u32> {
-        if !is_visible(h) {
-            return None;
-        }
-        if update_of(h).needs_repaint() {
-            return Some(h);
-        }
-        if style_of(h) & WS_MINIMIZE != 0 {
-            return None;
-        }
-        children_of(h).into_iter().find_map(|(c, _)| find(c))
-    }
     if state().windows.borrow().updates.is_empty() {
         return None;
     }
-    let h = top_levels().into_iter().find_map(find)?;
+    let h = top_levels().into_iter().find_map(find_repaint)?;
     if parent.is_some_and(|parent| !is_self_or_descendant(parent, h)) {
         return None;
     }
@@ -550,9 +577,10 @@ pub fn begin_paint(ctx: &mut Context, hwnd: u32) -> Option<(u32, RECT, bool)> {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return None;
     };
-    let hdc = super::GetDC(ctx, HWND::from_raw(hwnd)).to_raw();
     let u = update_of(hwnd);
     let rect = intersect(&u.rect, &client);
+    // The DC's visible area is the update region (dce.rs; send_erase's DCX_INTERSECTRGN).
+    let hdc = super::dce::begin_paint_dc(ctx, hwnd, rect).to_raw();
     let erase = if is_empty(&rect) {
         u.delayed_erase
     } else {

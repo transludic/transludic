@@ -265,7 +265,14 @@ pub(super) fn load_surface_from_memory(
                 px.palette.clone(),
                 [l as u32, t as u32, r as u32, b as u32, 0, 1],
             );
-            src.buf = px.buf.clone();
+            // A copy the host may not have room for (a 32-bit process's image): refused as
+            // Microsoft's d3dx9_27 refuses an image too large to load, not an abort.
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(px.buf.len()).is_err() {
+                return super::image::D3DXERR_INVALIDDATA;
+            }
+            buf.extend_from_slice(&px.buf);
+            src.buf = buf;
             src.off = off as usize;
             src
         }

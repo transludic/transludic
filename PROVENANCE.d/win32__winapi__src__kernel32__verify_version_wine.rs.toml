@@ -1,0 +1,13 @@
+# win32/winapi/src/kernel32/verify_version_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/verify_version_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["verify", "update_condition", "compare"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernel32/version.c VerifyVersionInfoW, version_update_condition, version_compare_values"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "VerifyVersionInfo's field comparison, contained; system.rs VerifyVersionInfoA/W read the structure and call it (was an always-true stub; version.c:673)"
+pending = "k32push-fixes"

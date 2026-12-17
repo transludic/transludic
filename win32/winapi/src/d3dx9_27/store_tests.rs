@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // The store round-trip tests use Wine's CTAB_BASIC test data (shader_test_data.rs, from Wine's
 // dlls/d3dx9_36/tests/shader.c; found by the provenance review); the rest is this project's.
-// See NOTICE and doc/LICENSING.md.
-// provenance-begin: wine-data dlls/d3dx9_36/tests/shader.c ctab_basic / ctab_basic_expected (via shader_test_data.rs) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+//
+// provenance-begin: wine-data dlls/d3dx9_36/tests/shader.c ctab_basic / ctab_basic_expected (via shader_test_data.rs) (borderline: see plans/PROVENANCE_INVENTORY.md)
 //! The shader store: deusex-web tools/shadercap/golden.json's key vectors through the exports
 //! (each served from a store file named by its golden key), store round trips (a .cso with a
 //! constant table, an .fxo, a .pp), the miss path (E_FAIL and an error buffer, as Wine's failed

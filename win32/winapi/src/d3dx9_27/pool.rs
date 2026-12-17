@@ -62,7 +62,9 @@ pub mod ID3DXEffectPool {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
         note("ID3DXEffectPool::QueryInterface");
-        query(ctx, this, riid, out, &[IID_ID3DXEFFECTPOOL], AddRef)
+        // Wine: dlls/d3dx9_36/effect.c d3dx_effect_pool_QueryInterface leaves *out on a miss.
+        // provenance: wine-informed dlls/d3dx9_36/effect.c d3dx_effect_pool_QueryInterface
+        query(ctx, this, riid, out, &[IID_ID3DXEFFECTPOOL], AddRef, false)
     }
 
     /// ULONG ()

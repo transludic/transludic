@@ -60,6 +60,18 @@ fn stem(name: &str) -> String {
     }
 }
 
+/// Tests: make `mods` the program's modules, none loaded yet.
+#[cfg(test)]
+pub(crate) fn set_modules_for_tests(mods: &[&'static ModuleData]) {
+    *MODULES.lock().unwrap() = mods
+        .iter()
+        .map(|&data| Module {
+            data,
+            state: InitState::NotLoaded,
+        })
+        .collect();
+}
+
 /// The translated module with this file name, if the program has one; else a DLL with this stem
 /// (a name with a dot of its own, as tc's stems may have).
 pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
@@ -578,6 +590,13 @@ pub fn run(
                 std::process::exit(0);
             });
         }
+        // THESEUS_EXIT_AFTER_FRAMES=<n>: exit normally once n frames have been presented (dump_frame
+        // checks it), e.g. pe_smoke's Halo gate instead of running to its time cap.
+        if let Some(n) = crate::user32::script::parse_exit_after_frames(
+            envvar::var("THESEUS_EXIT_AFTER_FRAMES").ok().as_deref(),
+        ) {
+            crate::user32::script::EXIT_AFTER_FRAMES.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE), or with
@@ -607,25 +626,9 @@ pub fn run(
     let mut blocks: Vec<(u32, ContFn)> =
         all.iter().flat_map(|m| m.blocks.iter().copied()).collect();
     blocks.extend_from_slice(builtins);
-    blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
-    blocks.push((kernel32::SEH_AFTER_HANDLER, kernel32::seh_after_handler));
-    blocks.push((kernel32::SEH_NESTED_HANDLER, kernel32::seh_nested_handler));
-    // msvcrt's C++ exception handling: a catch block's return, its nested-exception frame's
-    // handler, and type_info's vector deleting destructor (msvcrt/cxx_eh.rs, rtti.rs).
-    blocks.push((
-        crate::msvcrt::CXX_AFTER_CATCH,
-        crate::msvcrt::cxx_after_catch,
-    ));
-    blocks.push((
-        crate::msvcrt::CXX_CATCH_NESTED_HANDLER,
-        crate::msvcrt::cxx_catch_nested_handler,
-    ));
-    blocks.push((
-        crate::msvcrt::TYPE_INFO_VECTOR_DTOR,
-        crate::msvcrt::type_info_vector_dtor,
-    ));
-    blocks.sort_by_key(|(a, _)| *a);
-    blocks.dedup_by_key(|(a, _)| *a);
+    // The builtins at reserved addresses (return_from_x86, SEH and C++ EH handlers...):
+    // reserved.rs, shared with lib.rs load_bits.
+    let blocks = crate::reserved::with_reserved(blocks);
     let mut funcs: Vec<(u32, FuncFn)> = all.iter().flat_map(|m| m.funcs.iter().copied()).collect();
     funcs.sort_by_key(|(a, _)| *a);
     funcs.dedup_by_key(|(a, _)| *a);

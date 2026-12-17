@@ -1,7 +1,7 @@
 # wine: wine-12.0-rc1
-# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B9E0000: builtin
-# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B5B0000: builtin
-# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7AB80000: builtin
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B510000: builtin
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B0E0000: builtin
+# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7A6B0000: builtin
 loadmodule_null ret=2
 loadmodule_missing ret=2 err=2
 animate ret=1
@@ -36,6 +36,12 @@ joydevcaps16 ret=165
 joydevcaps_null ret=11
 joydevcaps_minus1 ret=0 regkey=DINPUT.DLL pname0=0 xmax=0 oem0=0
 joycaps_sizeof a=404
+joydevcapsw0 ret=165 regkey=DINPUT.DLL pname0=0 xmax=0 oem0=0
+joydevcapsw_minus1 ret=0 regkey=DINPUT.DLL pname0=0 xmax=0 oem0=0
+joydevcapsw_size ret=165 pname0=52428
+joydevcapsw16 ret=165
+joydevcapsw_null ret=11
+joycaps_sizeof w=728 w2=776
 waveoutgetid_nullptr ret=11
 waveoutgetid_bad ret=5 id=dead
 waveoutgetid_zero ret=5
@@ -44,7 +50,7 @@ waveoutclose_zero ret=5
 waveoutreset_bad ret=5
 waveoutsetvolume_bad ret=5
 waveoutsetvolume_zero ret=5
-waveoutnumdevs ret=0
+waveoutnumdevs ret=10
 mci_open_cdaudio ret=266
 mci_open_cdaudio_id ret=266
 mci_play_baddev ret=257
@@ -62,8 +68,21 @@ mci_open_nulltype ret=297
 mci_open_badtypeid ret=270
 mci_open_nullelement ret=297
 mci_open_elementid ret=259
+mci_open_notype ret=263
+mci_open_nullalias ret=297
+mci_open_badext ret=281
+mci_sysinfo_name1 ret=0 name=MPEGVideo
+mci_sysinfo_name99 ret=282
+mci_sysinfo_name_open ret=282
+mci_sysinfo_installname_all ret=279
+mci_sysinfo_installname_dev ret=263
+mci_sysinfo_name_type_cd ret=0 name=cdaudio
+mci_sysinfo_name_type_cd2 ret=282
+mci_sysinfo_noflag ret=259
 auxnumdevs ret=0
 auxgetvolume0 ret=5 v=deadbeef
+auxsetvolume0 ret=5
+auxsetvolume_ff ret=5
 auxgetvolume_null ret=5
 auxgetvolume_ff ret=5
 done

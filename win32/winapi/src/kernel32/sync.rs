@@ -72,12 +72,27 @@ fn cs_try(ctx: &mut Context, cs: u32) -> bool {
     true
 }
 
+/// DebugInfo with no debug info: (void*)-1, as Windows 8 and later leave it.
+const NO_DEBUG_INFO_MARKER: u32 = u32::MAX;
+/// RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO (winnt.h).
+const FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+/// sizeof(RTL_CRITICAL_SECTION_DEBUG), 32-bit.
+const DEBUG_INFO_SIZE: u32 = 32;
+
+/// The RTL_CRITICAL_SECTION_DEBUG blocks InitializeCriticalSectionEx made (DeleteCriticalSection
+/// frees only these).
+static DEBUG_INFOS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+// Wine: dlls/ntdll/sync.c RtlInitializeCriticalSectionEx (DebugInfo = no_debug_info_marker, (void*)-1)
 #[win32_derive::dllexport]
 pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
-    for i in 0..6 {
-        ctx.memory.write::<u32>(lpCriticalSection + 4 * i, 0);
+    let cs = lpCriticalSection;
+    for off in [0u32, 4, 8, 12, 16, 20] {
+        ctx.memory.write::<u32>(cs.wrapping_add(off), 0);
     }
-    ctx.memory.write::<u32>(lpCriticalSection + 4, u32::MAX); // LockCount -1: free
+    ctx.memory.write::<u32>(cs, NO_DEBUG_INFO_MARKER);
+    ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount -1: free
 }
 
 #[win32_derive::dllexport]
@@ -92,14 +107,32 @@ pub fn InitializeCriticalSectionAndSpinCount(
     true
 }
 
+/// RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO gets a real RTL_CRITICAL_SECTION_DEBUG (Type 0,
+/// CriticalSection pointing back, an empty ProcessLocksList); without it DebugInfo is (void*)-1.
+// Wine: dlls/ntdll/sync.c RtlInitializeCriticalSectionEx
 #[win32_derive::dllexport]
 pub fn InitializeCriticalSectionEx(
     ctx: &mut Context,
     lpCriticalSection: u32,
     _dwSpinCount: u32,
-    _Flags: u32,
+    Flags: u32,
 ) -> bool {
-    InitializeCriticalSection(ctx, lpCriticalSection);
+    let cs = lpCriticalSection;
+    InitializeCriticalSection(ctx, cs);
+    if Flags & FORCE_DEBUG_INFO != 0 {
+        let d = crate::d3dim::heap_alloc(ctx, DEBUG_INFO_SIZE);
+        if d != 0 {
+            ctx.memory.write::<u32>(d.wrapping_add(4), cs); // CriticalSection
+            let list = d.wrapping_add(8); // ProcessLocksList: empty, pointing at itself
+            ctx.memory.write::<u32>(list, list);
+            ctx.memory.write::<u32>(list.wrapping_add(4), list);
+            ctx.memory.write::<u32>(cs, d);
+            DEBUG_INFOS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(d);
+        }
+    }
     true
 }
 
@@ -113,14 +146,22 @@ pub fn SetCriticalSectionSpinCount(
 }
 
 /// DeleteCriticalSection. Wine: dlls/ntdll/sync.c RtlDeleteCriticalSection: LockCount -1,
-/// RecursionCount 0, OwningThread 0, DebugInfo NULL, LockSemaphore 0 (the SpinCount stays).
-/// A section this thread still held stops counting as held.
+/// RecursionCount 0, OwningThread 0, DebugInfo NULL (one it made is freed), LockSemaphore 0
+/// (the SpinCount stays). A section this thread still held stops counting as held.
 #[win32_derive::dllexport]
 pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     let cs = lpCriticalSection;
     if ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
         let n = ctx.memory.read::<u32>(cs.wrapping_add(CS_RECURSION));
         HELD.set(HELD.get().saturating_sub(n));
+    }
+    let d = ctx.memory.read::<u32>(cs);
+    let ours = DEBUG_INFOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&d);
+    if ours {
+        crate::d3dim::heap_free(ctx, d);
     }
     ctx.memory.write::<u32>(cs, 0); // DebugInfo
     ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount
@@ -129,8 +170,82 @@ pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     ctx.memory.write::<u32>(cs.wrapping_add(16), 0); // LockSemaphore
 }
 
+/// CRITICAL_SECTION.LockCount and LockSemaphore offsets.
+const CS_LOCK_COUNT: u32 = 4;
+const CS_SEMAPHORE: u32 = 16;
+/// STATUS_INVALID_HANDLE (ntstatus.h).
+const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+/// EXCEPTION_NONCONTINUABLE (winnt.h): RtlRaiseStatus's records.
+const EXCEPTION_NONCONTINUABLE: u32 = 1;
+
+/// The status Wine's RtlEnterCriticalSection raises for `cs`, if any. Wine counts entries in
+/// LockCount (-1: free) and waits on LockSemaphore when the incremented count is nonzero and the
+/// section isn't the caller's; a LockSemaphore that isn't a handle fails that wait
+/// (STATUS_INVALID_HANDLE, raised by RtlRaiseStatus). Ours keeps LockCount at -1 (OwningThread
+/// decides who waits), so only a program that wrote LockCount gets here; it is then incremented,
+/// as Wine's is before the wait. A NULL (or 1) LockSemaphore, Wine's wait on the address, and a
+/// real handle are left to our wait on OwningThread (faked!).
+// provenance: wine-informed dlls/ntdll/sync.c RtlEnterCriticalSection, RtlpWaitForCriticalSection,
+// get_semaphore
+// Wine: InterlockedIncrement(&crit->LockCount) nonzero, OwningThread not the caller ->
+// RtlpWaitForCriticalSection -> NtWaitForSingleObject(LockSemaphore) -> RtlRaiseStatus(status).
+fn cs_semaphore_failure(ctx: &mut Context, cs: u32) -> Option<u32> {
+    let count = ctx.memory.read::<u32>(cs.wrapping_add(CS_LOCK_COUNT));
+    if count == u32::MAX || ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
+        return None;
+    }
+    let sem = ctx.memory.read::<u32>(cs.wrapping_add(CS_SEMAPHORE));
+    // (Pseudo-handles, -1 to -6, name the process or thread: a wait on them, not a failure.)
+    let handle = sem > 1
+        && sem < 0xffff_fffa
+        && crate::kernel32::lock()
+            .objects
+            .get(crate::HANDLE::from_raw(sem))
+            .is_some();
+    if sem <= 1 || sem >= 0xffff_fffa || handle || ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "kernel32",
+            "EnterCriticalSection: LockCount says held: our OwningThread wait, not Wine's LockSemaphore wait"
+        );
+        return None;
+    }
+    ctx.memory
+        .write::<u32>(cs.wrapping_add(CS_LOCK_COUNT), count.wrapping_add(1));
+    log::warn!(
+        "EnterCriticalSection({cs:#x}): LockSemaphore {sem:#x} isn't a handle: raising STATUS_INVALID_HANDLE"
+    );
+    Some(STATUS_INVALID_HANDLE)
+}
+
+/// EnterCriticalSection, which can raise (cs_semaphore_failure): the exception's dispatch starts
+/// through ctx.redirect, as longjmp's jump does.
+// Wine: dlls/ntdll/sync.c RtlEnterCriticalSection
 #[win32_derive::dllexport]
 pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    if let Some(status) = cs_semaphore_failure(ctx, lpCriticalSection) {
+        // esp is the wrapper's marker return address, the argument above it; the caller's own
+        // return address is eip_context. RtlRaiseStatus: no parameters, noncontinuable.
+        let esp = ctx.cpu.regs.esp;
+        let ret = ctx.cpu.regs.eip_context;
+        // RtlRaiseStatus never returns: a vectored handler continuing it gets it again.
+        let handler = super::seh::raise_status(
+            ctx,
+            status,
+            EXCEPTION_NONCONTINUABLE,
+            &[],
+            ret,
+            esp.wrapping_add(8),
+        );
+        // The wrapper pops 8 bytes (its return address and the argument) when this returns.
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(8);
+        ctx.redirect = handler;
+        return;
+    }
+    enter_critical_section(ctx, lpCriticalSection);
+}
+
+/// Enter `cs`, waiting while another thread owns it (winapi's own callers: no exception).
+pub fn enter_critical_section(ctx: &mut Context, lpCriticalSection: u32) {
     if LOCK_YIELD.1 {
         crate::gil::yield_now();
     }
@@ -179,7 +294,7 @@ fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
     if n == 0 {
         return;
     }
-    EnterCriticalSection(ctx, cs);
+    enter_critical_section(ctx, cs);
     ctx.memory.write::<u32>(cs + CS_RECURSION, n);
     HELD.set(HELD.get() + n - 1);
 }

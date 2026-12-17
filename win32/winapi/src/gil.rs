@@ -685,6 +685,8 @@ pub fn wait_until<T>(
     }
     let mut waiting = Waiting(false);
     loop {
+        // A thread another one terminated stops here, before it claims anything it waited for.
+        crate::kernel32::stop_if_terminated();
         if let Some(v) = ready() {
             return Some(v);
         }

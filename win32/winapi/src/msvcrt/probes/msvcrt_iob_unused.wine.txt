@@ -1,0 +1,11 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AA50000: builtin
+unused fgetc=-1 errno=0 flag=8
+unused fread=0 errno=0 flag=8
+unused fseek=0 errno=0
+unused ftell=0 errno=0
+unused fputc=-1 errno=9 flag=28
+fopen file>2=1
+after fclose file=3 flag=0
+_chsize(99, -1)=-1 errno=22
+done

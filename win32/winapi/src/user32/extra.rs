@@ -7,29 +7,179 @@ use runtime::Context;
 
 use crate::{
     Ptr, RECT,
+    gdi32::{self, HDC},
     user32::{HWND, state},
 };
 
+// Wine: dlls/win32u/window.c NtUserSetParent: the old parent (the desktop for a top-level
+// window), 0 for a handle that isn't a window. Refused (0) before anything changes:
+// HWND_BROADCAST either side or `hWndChild` its own parent (ERROR_INVALID_PARAMETER); a new
+// parent that isn't a window (ERROR_INVALID_WINDOW_HANDLE); a new parent that is a WS_CHILD
+// descendant of `hWndChild` ("Some applications try to set a child as a parent": is_child,
+// ERROR_INVALID_PARAMETER; Wine win.c test_SetParent), or `hWndChild` itself or any
+// descendant of it whatever the styles (server set_parent_window walks the new parent's
+// ancestors). A NULL parent is the desktop.
 #[win32_derive::dllexport]
-pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
+pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
+    const HWND_BROADCAST: u32 = 0xffff;
+    const HWND_TOPMOST: u32 = 0xffff_ffff;
+    const HWND_MESSAGE: u32 = 0xffff_fffd;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    // Wine: dlls/win32u/win32u_private.h is_broadcast (HWND_BROADCAST or HWND_TOPMOST).
+    let is_broadcast = |h: u32| h == HWND_BROADCAST || h == HWND_TOPMOST;
+    let (child, parent) = (hWndChild.to_raw(), hWndNewParent.to_raw());
+    if is_broadcast(child) || is_broadcast(parent) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HWND::null();
+    }
+    let parent = match parent {
+        0 => super::DESKTOP_HWND,
+        // Wine: dlls/win32u/window.c NtUserSetParent maps HWND_MESSAGE to the message-only
+        // parent; there's none here, so the window becomes top-level (as CreateWindowEx's).
+        HWND_MESSAGE => {
+            crate::faked::faked!(
+                "user32",
+                "SetParent(HWND_MESSAGE): a message-only window is a top-level window here"
+            );
+            super::DESKTOP_HWND
+        }
+        p => p,
+    };
+    if parent != super::DESKTOP_HWND && !super::wnd::is_window(parent) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return HWND::null();
+    }
+    if super::IsChild(ctx, hWndChild, HWND::from_raw(parent)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return HWND::null();
+    }
+    if !super::wnd::is_window(child) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return HWND::null();
+    }
+    // (Wine: server/window.c set_parent_window: "make sure parent is not a child of window",
+    // every parent up to the desktop, whatever their styles; the window itself among them.)
+    let mut up = parent;
+    for _ in 0..0x1_0000 {
+        if up == child {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return HWND::null();
+        }
+        match super::wnd::with_window(HWND::from_raw(up), |w| w.parent) {
+            Some(p) if p != 0 => up = p,
+            _ => break,
+        }
+    }
     let old = state()
         .windows
         .borrow_mut()
         .windows
-        .get_mut(&hWndChild.to_raw())
-        .map(|w| std::mem::replace(&mut w.parent, hWndNewParent.to_raw()))
+        .get_mut(&child)
+        .map(|w| {
+            // (0 stands for the desktop: a top-level window.)
+            let new = match parent {
+                super::DESKTOP_HWND => 0,
+                p => p,
+            };
+            match std::mem::replace(&mut w.parent, new) {
+                0 => super::DESKTOP_HWND,
+                p => p,
+            }
+        })
         .unwrap_or(0);
     HWND::from_raw(old)
 }
 
+/// Wine: dlls/user32/win.c enum_windows over NtUserBuildHwndList: `proc(hwnd, lParam)` for
+/// each window of the list until it returns FALSE; the result is the last call's, starting
+/// TRUE for EnumWindows and FALSE for EnumChildWindows (an empty list). The list is made first:
+/// the callback may create or destroy windows; one destroyed meanwhile is passed over.
+fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, children: bool) -> bool {
+    let mut ret = !children;
+    for h in list {
+        if !super::wnd::is_window(h) {
+            continue;
+        }
+        // (A NULL or untranslated callback: Windows faults calling it; FALSE here, logged.)
+        let Some(f) = ctx.try_indirect32(func) else {
+            crate::guest::bad_pointer("EnumWindows/EnumChildWindows callback", func);
+            return false;
+        };
+        ret = ctx.call_guest(f, &[h, lparam]) != 0;
+        if !ret {
+            break;
+        }
+    }
+    ret
+}
+
+/// Wine: dlls/user32/win.c EnumChildWindows (every descendant, depth first, each level in
+/// z-order: wnd.rs children). Issue 1031: TRUE
+/// without a callback.
 #[win32_derive::dllexport]
-pub fn EnumChildWindows(
-    _ctx: &mut Context,
-    _hWndParent: HWND,
-    _lpEnumFunc: u32,
-    _lParam: u32,
-) -> bool {
-    true
+pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lParam: u32) -> bool {
+    let parent = hWndParent.to_raw();
+    let parent = if parent == super::DESKTOP_HWND {
+        0
+    } else {
+        parent
+    };
+    let mut list = Vec::new();
+    let mut stack: Vec<u32> = super::wnd::children(parent).into_iter().rev().collect();
+    while let Some(h) = stack.pop() {
+        if list.len() >= 0x1_0000 || list.contains(&h) {
+            break;
+        }
+        list.push(h);
+        stack.extend(super::wnd::children(h).into_iter().rev());
+    }
+    enum_windows(ctx, list, lpEnumFunc, lParam, true)
+}
+
+/// Wine: dlls/user32/win.c EnumWindows: the top-level windows (the desktop's children, top
+/// first), the
+/// legacy host window among them. Strict import gate (StarCraft): it was unimplemented.
+#[win32_derive::dllexport]
+pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
+    enum_windows(ctx, top_level_windows(), lpEnumFunc, lParam, false)
+}
+
+/// The top-level windows, top first, the legacy host window among them (EnumWindows's, and
+/// BroadcastSystemMessage's recipients).
+pub(crate) fn top_level_windows() -> Vec<u32> {
+    let mut list = Vec::new();
+    let host = super::wnd::LEGACY_HOST_HWND;
+    if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
+        list.push(host);
+    }
+    list.extend(super::wnd::children(0));
+    list
+}
+
+/// Wine: dlls/win32u/dce.c NtUserGetUpdateRgn: the window's update region into `hRgn` (here its
+/// bounding rectangle: the update area is kept as one, paint.rs) and its type; ERROR for a
+/// window or region that isn't one.
+#[win32_derive::dllexport]
+pub fn GetUpdateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> i32 {
+    let hrgn = crate::gdi32::HRGN::from_raw(hRgn);
+    if crate::gdi32::GetObjectType(ctx, hrgn) != 8 {
+        return crate::gdi32::RGN_ERROR; // (not a region)
+    }
+    let Some((rect, pending)) = super::paint::get_update_rect(ctx, hWnd.to_raw(), bErase) else {
+        return crate::gdi32::RGN_ERROR;
+    };
+    let (l, t, r, b) = if pending {
+        (rect.left, rect.top, rect.right, rect.bottom)
+    } else {
+        (0, 0, 0, 0)
+    };
+    crate::gdi32::SetRectRgn(ctx, hrgn, l, t, r, b);
+    if pending && rect.left < rect.right && rect.top < rect.bottom {
+        crate::gdi32::SIMPLEREGION
+    } else {
+        crate::gdi32::NULLREGION
+    }
 }
 
 #[win32_derive::dllexport]
@@ -46,8 +196,41 @@ pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: b
     pending
 }
 
+/// FillRect. Wine: dlls/user32/uitools.c FillRect: a brush handle up to COLOR_MAX + 1 is the
+/// brush of system color (handle - 1) (GetSysColorBrush; 0 gives NULL, so the DC's own brush
+/// fills, as uitools.c test_FillRect checks); the brush is selected, the rectangle PatBlt'd with
+/// PATCOPY (device units of the rectangle as given: right and bottom excluded), and the DC's
+/// brush selected back when the select worked. 1 in every case. An unreadable rectangle, which
+/// faults on Windows and in Wine, is 0 here (faked).
 #[win32_derive::dllexport]
-pub fn FillRect(_ctx: &mut Context, _hDC: u32, _lprc: u32, _hbr: u32) -> i32 {
+pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
+    const COLOR_MAX: u32 = 30; // COLOR_MENUBAR
+    const PATCOPY: u32 = 0x00f0_0021;
+    let Some(r) = lprc.read(&ctx.memory) else {
+        crate::faked::faked!(
+            "user32",
+            "FillRect with an unreadable rectangle: 0, not an access violation"
+        );
+        return 0;
+    };
+    let hbr = if hbr <= COLOR_MAX + 1 {
+        super::GetSysColorBrush(ctx, (hbr as i32).wrapping_sub(1))
+    } else {
+        hbr
+    };
+    let prev = gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hbr));
+    gdi32::PatBlt(
+        ctx,
+        hDC,
+        r.left,
+        r.top,
+        r.right.wrapping_sub(r.left),
+        r.bottom.wrapping_sub(r.top),
+        PATCOPY,
+    );
+    if !prev.is_null() {
+        gdi32::SelectObject(ctx, hDC, prev);
+    }
     1
 }
 
@@ -64,104 +247,6 @@ pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) ->
 #[win32_derive::dllexport]
 pub fn GetIconInfo(_ctx: &mut Context, _hIcon: u32, _piconinfo: u32) -> bool {
     false
-}
-
-// ---- menus: none exist, so they're always empty.
-
-#[win32_derive::dllexport]
-pub fn AppendMenuW(
-    _ctx: &mut Context,
-    _hMenu: u32,
-    _uFlags: u32,
-    _uIDNewItem: u32,
-    _lpNewItem: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn AppendMenuA(
-    _ctx: &mut Context,
-    _hMenu: u32,
-    _uFlags: u32,
-    _uIDNewItem: u32,
-    _lpNewItem: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn DeleteMenu(_ctx: &mut Context, _hMenu: u32, _uPosition: u32, _uFlags: u32) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn DrawMenuBar(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn GetMenuItemCount(_ctx: &mut Context, _hMenu: u32) -> i32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetMenuState(_ctx: &mut Context, _hMenu: u32, _uId: u32, _uFlags: u32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetSubMenu(_ctx: &mut Context, _hMenu: u32, _nPos: i32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetMenuItemInfoW(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPosition: bool,
-    _lpmii: u32,
-) -> bool {
-    false
-}
-
-#[win32_derive::dllexport]
-pub fn GetMenuItemInfoA(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPosition: bool,
-    _lpmii: u32,
-) -> bool {
-    false
-}
-
-#[win32_derive::dllexport]
-pub fn SetMenuItemInfoW(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPositon: bool,
-    _lpmii: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn SetMenuItemInfoA(
-    _ctx: &mut Context,
-    _hmenu: u32,
-    _item: u32,
-    _fByPositon: bool,
-    _lpmii: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn LoadMenuA(_ctx: &mut Context, _hInstance: u32, _lpMenuName: u32) -> u32 {
-    0
 }
 
 // ---- clipboard and hotkeys
@@ -319,6 +404,32 @@ pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
     format != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == format))
 }
 
+/// Wine: dlls/win32u/clipboard.c NtUserEnumClipboardFormats, server/clipboard.c
+/// enum_clipboard_formats: not open by this thread is 0 with ERROR_CLIPBOARD_NOT_OPEN; else the
+/// format after `format` in the order they were set (the first for 0), 0 past the last or for a
+/// format the clipboard hasn't, with ERROR_SUCCESS. (Wine also lists the formats it would
+/// synthesize; none are synthesized here, see GetClipboardData.)
+// provenance: wine-informed dlls/win32u/clipboard.c NtUserEnumClipboardFormats
+#[win32_derive::dllexport]
+pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
+    with_clipboard(|c| {
+        if c.open_here(ctx.thread_id).is_none() {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return 0;
+        }
+        let next = if format == 0 {
+            c.formats.first()
+        } else {
+            c.formats
+                .iter()
+                .position(|(f, _)| *f == format)
+                .and_then(|i| c.formats.get(i.saturating_add(1)))
+        };
+        crate::kernel32::set_last_error(0);
+        next.map_or(0, |(f, _)| *f)
+    })
+}
+
 /// Wine: dlls/win32u/clipboard.c NtUserGetClipboardOwner (server get_clipboard_info).
 #[win32_derive::dllexport]
 pub fn GetClipboardOwner(_ctx: &mut Context) -> HWND {
@@ -394,12 +505,6 @@ pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
         2 => 12,
         _ => 0,
     }
-}
-
-/// Menus aren't shown: destroying one succeeds.
-#[win32_derive::dllexport]
-pub fn DestroyMenu(_ctx: &mut Context, _hMenu: u32) -> bool {
-    true
 }
 
 #[win32_derive::dllexport]

@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/dialog.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/dialog.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["restore_focus"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/defdlg.c DEFDLG_RestoreFocus, DEFDLG_SetFocus"]
+introduced_by = ["dff08bf3"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "DEFDLG_RestoreFocus's control flow (minimized/ended checks, the saved control or the first tab stop, EM_SETSEL on DLGC_HASSETSEL, the saved focus forgotten) step by step (dlgconf-fixes review); the rest of the file is wine-informed"

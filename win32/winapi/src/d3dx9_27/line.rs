@@ -161,7 +161,7 @@ pub mod ID3DXLine {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
         note("ID3DXLine::QueryInterface");
-        query(ctx, this, riid, out, &[IID_ID3DXLINE], AddRef)
+        query(ctx, this, riid, out, &[IID_ID3DXLINE], AddRef, true)
     }
 
     /// ULONG ()

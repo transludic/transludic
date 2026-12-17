@@ -1,17 +1,128 @@
-//! OLE automation: SysFreeString (ordinal 6) on strings nothing allocates.
+//! OLE automation: BSTRs on the process heap (SysAllocString, SysAllocStringLen,
+//! SysAllocStringByteLen, SysStringByteLen, SysFreeString), VariantInit, VariantClear,
+//! VariantChangeType without conversions, and GetErrorInfo.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 
 use runtime::Context;
 
-// --- unimplemented (generated: Warcraft II Remastered's imports) ---
-// Each reports the call and returns its failure value, or succeeds silently where doing
-// nothing is right.
-
+/// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
+/// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
+/// 1121: it was a no-op, so every BSTR leaked.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysFreeString
+// Wine: dlls/oleaut32/oleaut.c SysFreeString (NULL: return; else the string's block is freed)
 #[win32_derive::dllexport]
-pub fn ordinal6(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
+pub fn ordinal6(ctx: &mut Context, bstrString: u32) {
+    if bstrString == 0 {
+        return;
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, bstrString.wrapping_sub(4));
+}
+
+/// A BSTR of `len` bytes on the process heap: the length prefix, then the `len` bytes at guest
+/// address `src` (zeros for 0), then zeros up to and including the character after the last
+/// whole or half one. The block is allocated first, the bytes copied guest to guest; NULL
+/// when it can't be allocated or the source isn't all readable (the block freed again).
+fn alloc_bstr(ctx: &mut Context, len: u32, src: u32) -> u32 {
+    // The prefix, the bytes, a terminating character after the last whole or half one.
+    let Some(total) = len.checked_add(7) else {
+        return 0;
+    };
+    let Some(p) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, total)
+    else {
+        return 0;
+    };
+    let body = p.saturating_add(4);
+    let ok = crate::guest::write_bytes(&mut ctx.memory, p, &len.to_le_bytes())
+        && if src != 0 {
+            crate::guest::copy(&mut ctx.memory, body, src, len as usize)
+        } else {
+            crate::guest::fill(&mut ctx.memory, body, len as usize, 0)
+        }
+        && crate::guest::fill(&mut ctx.memory, body.saturating_add(len), 3, 0);
+    if !ok {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, p);
+        return 0;
+    }
+    body
+}
+
+/// SysAllocString (ordinal 2): NULL for NULL; otherwise a BSTR of the string up to its
+/// terminator (an empty string is a valid empty BSTR, not NULL). A string running past the
+/// guest memory is NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysAllocString
+// Wine: dlls/oleaut32/oleaut.c SysAllocString (SysAllocStringLen of lstrlenW)
+#[win32_derive::dllexport]
+pub fn ordinal2(ctx: &mut Context, psz: u32) -> u32 {
+    if psz == 0 {
+        return 0;
+    }
+    let mut chars: u32 = 0;
+    loop {
+        let Some(at) = chars.checked_mul(2).and_then(|off| psz.checked_add(off)) else {
+            return 0;
+        };
+        match crate::guest::bytes(&ctx.memory, at, 2) {
+            Some([0, 0]) => break,
+            Some(_) => chars = chars.saturating_add(1),
+            None => return 0,
+        }
+    }
+    alloc_bstr(ctx, chars.saturating_mul(2), psz)
+}
+
+/// SysStringByteLen (ordinal 149): the length prefix (bytes), 0 for NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysStringByteLen
+// Wine: dlls/oleaut32/oleaut.c SysStringByteLen
+#[win32_derive::dllexport]
+pub fn ordinal149(ctx: &mut Context, bstr: u32) -> u32 {
+    if bstr == 0 {
+        return 0;
+    }
+    crate::guest::bytes(&ctx.memory, bstr.wrapping_sub(4), 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// SysAllocStringByteLen (ordinal 150): a BSTR of `len` bytes copied from `psz` (no
+/// terminator looked for), or zeros for NULL, terminated by a zero byte and a zero character
+/// after the last whole one. A length too close to 4 GB (no room for the prefix and
+/// terminator, or past 2 GB as on 32-bit Windows) is NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysAllocStringByteLen
+// Wine: dlls/oleaut32/oleaut.c SysAllocStringByteLen (len >= UINT_MAX - sizeof(WCHAR) -
+// sizeof(DWORD): NULL)
+#[win32_derive::dllexport]
+pub fn ordinal150(ctx: &mut Context, psz: u32, len: u32) -> u32 {
+    // Wine refuses only the overflowing lengths; 32-bit Windows also refuses 0x80000000
+    // (oleaut32/tests/vartype.c test_SysAllocStringByteLen), as SysAllocStringLen's bound here.
+    if len >= u32::MAX.wrapping_sub(6) || len > 0x7fff_fff0 {
+        return 0;
+    }
+    alloc_bstr(ctx, len, psz)
+}
+
+/// GetErrorInfo (ordinal 200, ole32's): a reserved value other than 0 or a NULL out pointer is
+/// E_INVALIDARG; otherwise the thread's error object, which nothing sets here (SetErrorInfo
+/// isn't exported), so *ppErrInfo = NULL and S_FALSE.
+// provenance: wine-informed dlls/combase/errorinfo.c GetErrorInfo
+// Wine: dlls/combase/errorinfo.c GetErrorInfo (no error info: NULL, S_FALSE)
+#[win32_derive::dllexport]
+pub fn ordinal200(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    if dwReserved != 0 || pperrinfo == 0 {
+        return E_INVALIDARG;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes()) {
+        return E_INVALIDARG;
+    }
+    1 // S_FALSE
 }
 
 /// VariantInit (ordinal 8): VT_EMPTY.
@@ -55,32 +166,13 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     let Some(bytes) = ui.checked_mul(2).filter(|&b| b <= 0x7fff_fff0) else {
         return 0;
     };
-    // The source must be readable before anything is allocated.
-    let src = if strIn != 0 {
-        match crate::guest::bytes(&ctx.memory, strIn, bytes as usize) {
-            Some(b) => Some(b.to_vec()),
-            None => return 0,
-        }
-    } else {
-        None
-    };
-    let p = crate::kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, bytes.saturating_add(6));
-    if p == 0 {
-        return 0;
-    }
-    ctx.memory.write::<u32>(p, bytes);
-    let mut body = src.unwrap_or_else(|| vec![0; bytes as usize]);
-    body.extend_from_slice(&[0, 0]);
-    if !crate::guest::write_bytes(&mut ctx.memory, p.saturating_add(4), &body) {
-        return 0;
-    }
-    p.saturating_add(4)
+    alloc_bstr(ctx, bytes, strIn)
 }
 
-/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH). id Tech 4's WMI query
-/// for the video memory fails before needing one.
+/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH), refused through
+/// faked! (Wine's dlls/oleaut32/variant.c VariantChangeTypeEx converts between the VARIANT
+/// types). id Tech 4's WMI query for the video memory fails before needing one.
+// Wine: dlls/oleaut32/variant.c VariantChangeType
 #[win32_derive::dllexport]
 pub fn ordinal12(
     _ctx: &mut Context,
@@ -89,7 +181,214 @@ pub fn ordinal12(
     _wFlags: u16,
     _vt: u16,
 ) -> u32 {
+    crate::faked::faked!(
+        kind: "refused",
+        "oleaut32",
+        "VariantChangeType: no conversions (DISP_E_TYPEMISMATCH)"
+    );
     0x8002_0005
+}
+
+/// SysReAllocStringLen (ordinal 5): *pbstr becomes a BSTR of `len` characters from `psz`, or
+/// keeps its own characters when `psz` is NULL or the string itself. NULL *pbstr is
+/// SysAllocStringLen. TRUE, or FALSE for an overflowing length or no memory (*pbstr unchanged).
+/// A shorter string stays in place (as Windows' heap reuses the block); a longer one is a new
+/// block, the old one freed.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysReAllocStringLen
+// Wine: dlls/oleaut32/oleaut.c SysReAllocStringLen (len >= (UINT_MAX - 6) / 2: FALSE; NULL str
+// keeps the old data; memmove unless str is the string itself; terminated)
+#[win32_derive::dllexport]
+pub fn ordinal5(ctx: &mut Context, pbstr: u32, psz: u32, len: u32) -> u32 {
+    // (UINT_MAX - sizeof(WCHAR) - sizeof(DWORD)) / sizeof(WCHAR)
+    if len >= 0x7fff_fffc {
+        return 0;
+    }
+    let Some(old) = crate::guest::user_bytes(&ctx.memory, pbstr, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("SysReAllocStringLen", pbstr);
+        return 0;
+    };
+    let new = if old == 0 {
+        ordinal4(ctx, psz, len)
+    } else {
+        let bytes = len.wrapping_mul(2);
+        let old_bytes = ordinal149(ctx, old);
+        let own = psz == 0 || psz == old;
+        if bytes <= old_bytes {
+            // In place: the characters (memmove), the length, the terminator.
+            let ok = (own || crate::guest::copy(&mut ctx.memory, old, psz, bytes as usize))
+                && crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    old.wrapping_sub(4),
+                    &bytes.to_le_bytes(),
+                )
+                && crate::guest::fill(&mut ctx.memory, old.saturating_add(bytes), 2, 0);
+            if !ok {
+                return 0;
+            }
+            old
+        } else {
+            let (src, n) = if own { (old, old_bytes) } else { (psz, bytes) };
+            let b = alloc_bstr(ctx, bytes, 0);
+            if b == 0 || !crate::guest::copy(&mut ctx.memory, b, src, n as usize) {
+                if b != 0 {
+                    ordinal6(ctx, b);
+                }
+                return 0;
+            }
+            ordinal6(ctx, old);
+            b
+        }
+    };
+    if new == 0 {
+        return 0;
+    }
+    crate::guest::write_bytes(&mut ctx.memory, pbstr, &new.to_le_bytes());
+    1
+}
+
+/// SysStringLen (ordinal 7): the length prefix in whole characters, 0 for NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysStringLen
+// Wine: dlls/oleaut32/oleaut.c SysStringLen (size / sizeof(WCHAR))
+#[win32_derive::dllexport]
+pub fn ordinal7(ctx: &mut Context, bstr: u32) -> u32 {
+    ordinal149(ctx, bstr) >> 1
+}
+
+/// Whether VariantClear and VariantCopy take a VARTYPE: no VT_VECTOR or VT_RESERVED, no
+/// VT_ARRAY or VT_BYREF of VT_EMPTY or VT_NULL, and a base type below VT_VOID other than 15, or
+/// VT_RECORD or VT_CLSID.
+// Wine: dlls/oleaut32/variant.c VARIANT_ValidateType
+fn valid_vartype(vt: u16) -> bool {
+    const VT_NULL: u16 = 1;
+    const VT_VOID: u16 = 24;
+    const VT_RECORD: u16 = 36;
+    const VT_CLSID: u16 = 72;
+    let (extra, base) = (vt & 0xf000, vt & 0x0fff);
+    if extra & (0x1000 | 0x8000) != 0 {
+        return false;
+    }
+    if extra & (0x2000 | 0x4000) != 0 && base <= VT_NULL {
+        return false;
+    }
+    (base < VT_VOID || base == VT_RECORD || base == VT_CLSID) && base != 15
+}
+
+/// VariantCopy (ordinal 10): DISP_E_BADVARTYPE for an invalid source type (or VT_CLSID); the
+/// same VARIANT is S_OK; otherwise the destination is cleared (an invalid destination type
+/// fails there) and gets a shallow copy, then a BSTR is copied into a new string and an
+/// interface AddRef'd. By reference, nothing more. Arrays and records aren't copied (no
+/// SafeArrayCopy or IRecordInfo here): refused, logged, the destination left VT_EMPTY.
+// provenance: wine-informed dlls/oleaut32/variant.c VariantCopy
+// Wine: dlls/oleaut32/variant.c VariantCopy, VariantClear (VARIANT_ValidateType first)
+#[win32_derive::dllexport]
+pub fn ordinal10(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
+    const DISP_E_BADVARTYPE: u32 = 0x8002_0008;
+    const E_OUTOFMEMORY: u32 = 0x8007_000e;
+    const E_NOTIMPL: u32 = 0x8000_4001;
+    const VT_BSTR: u16 = 8;
+    const VT_DISPATCH: u16 = 9;
+    const VT_UNKNOWN: u16 = 13;
+    const VT_RECORD: u16 = 36;
+    const VT_CLSID: u16 = 72;
+    const VT_ARRAY: u16 = 0x2000;
+    const VT_BYREF: u16 = 0x4000;
+    let Some(src) = crate::guest::user_bytes(&ctx.memory, pvargSrc, 16)
+        .and_then(|b| <[u8; 16]>::try_from(b).ok())
+    else {
+        crate::guest::bad_pointer("VariantCopy", pvargSrc);
+        return DISP_E_BADVARTYPE;
+    };
+    let word = |at: std::ops::Range<usize>| {
+        src.get(at)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let vt = word(0..4) as u16;
+    if vt & 0x0fff == VT_CLSID || !valid_vartype(vt) {
+        return DISP_E_BADVARTYPE;
+    }
+    if pvargSrc == pvargDest {
+        return 0;
+    }
+    let Some(dest_vt) = crate::guest::user_bytes(&ctx.memory, pvargDest, 16)
+        .and_then(|b| b.get(..2))
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("VariantCopy", pvargDest);
+        return DISP_E_BADVARTYPE;
+    };
+    if !valid_vartype(dest_vt) {
+        return DISP_E_BADVARTYPE;
+    }
+    ordinal9(ctx, pvargDest);
+    crate::guest::write_user(&mut ctx.memory, pvargDest, &src);
+    if vt & VT_BYREF != 0 {
+        return 0;
+    }
+    let value = word(8..12);
+    match vt {
+        VT_BSTR => {
+            // A NULL BSTR copies as an empty one (SysAllocStringByteLen(NULL, 0)).
+            let n = ordinal149(ctx, value);
+            let copy = ordinal150(ctx, value, n);
+            crate::guest::write_user(
+                &mut ctx.memory,
+                pvargDest.wrapping_add(8),
+                &copy.to_le_bytes(),
+            );
+            if copy == 0 {
+                return E_OUTOFMEMORY;
+            }
+            0
+        }
+        VT_DISPATCH | VT_UNKNOWN => {
+            if value != 0 {
+                crate::ole32::guest_method(ctx, value, 1, &[]);
+            }
+            0
+        }
+        _ if vt == VT_RECORD || vt & VT_ARRAY != 0 => {
+            crate::faked::faked!(
+                kind: "refused",
+                "oleaut32",
+                "VariantCopy: an array or record isn't copied (no SafeArrayCopy/IRecordInfo): E_NOTIMPL, the destination VT_EMPTY"
+            );
+            crate::guest::write_user(&mut ctx.memory, pvargDest, &0u16.to_le_bytes());
+            E_NOTIMPL
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+#[path = "oleaut32_bstr_tests.rs"]
+mod bstr_tests;
+
+#[cfg(test)]
+#[path = "oleaut32_retro_tests.rs"]
+mod retro_tests;
+
+#[cfg(test)]
+mod change_type_tests {
+    /// VariantChangeType is refused (DISP_E_TYPEMISMATCH) and the refusal is a faked site.
+    #[test]
+    fn variant_change_type_refused_as_faked() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(
+            super::ordinal12(&mut ctx, 0x2000, 0x2010, 0, 8),
+            0x8002_0005
+        );
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_, area, what, _)| *area == "oleaut32"
+                    && what.starts_with("VariantChangeType: no conversions"))
+        );
+    }
 }
 
 #[cfg(test)]

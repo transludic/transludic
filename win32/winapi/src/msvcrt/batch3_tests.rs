@@ -102,7 +102,9 @@ fn lowio_descriptors() {
         wine(&format!("_chsize(-1)={r} errno={}", errno(&mut ctx)));
         set_errno0(&mut ctx);
         let r = _chsize(&mut ctx, 99, 1);
-        wine(&format!("_chsize(99)={r} errno={}", errno(&mut ctx)));
+        // Microsoft's answer (issue 1191), not Wine's 0/errno 0: msvcrt.dll 6.00 and msvcr71 7.10
+        // run natively (probes/msvcrt_stdio_ms.native.txt "_chsize(99) errno 0=-1 errno=9").
+        assert_eq!((r, errno(&mut ctx)), (-1, 9), "_chsize(99)");
         set_errno0(&mut ctx);
         let r = _tell(&mut ctx, 99);
         wine(&format!("_tell(99)={r} errno={}", errno(&mut ctx)));
@@ -417,7 +419,14 @@ fn environment_time_version_threads() {
             ctx.memory.write::<i32>(C, -1);
             set_errno0(&mut ctx);
             let wc = _wctime(&mut ctx, C);
-            wine(&format!("_wctime(-1)={wc:08X} errno={}", errno(&mut ctx)));
+            // msvcrt.dll sets no errno here: _wctime is ctime widened, and Microsoft's 6.00's
+            // ctime(-1) leaves errno alone (probes/msvcrt_time.native.txt; issue 0794). Wine's
+            // errno 22 (msvcrt_batch3.wine.txt) is not followed.
+            assert_eq!(wc, 0);
+            super::tests::wine_in(
+                include_str!("probes/msvcrt_time.native.txt"),
+                &format!("ctime(-1)=NULL errno={}", errno(&mut ctx)),
+            );
 
             let info = D;
             ctx.memory.write::<u32>(info, 148);
@@ -575,19 +584,8 @@ fn handles_flags_stat_paths() {
                 errno(&mut ctx)
             ));
             _close(&mut ctx, fd);
-            std::fs::write("probe3r.txt", b"abc").unwrap();
-            let fd = _open(&mut ctx, name, 3, 0);
-            set_errno0(&mut ctx);
-            let r = _read(&mut ctx, fd, BUF, 3);
-            wine(&format!(
-                "_open(mode 3)>2={} _read={r} errno={}",
-                (fd > 2) as i32,
-                errno(&mut ctx)
-            ));
-            set_errno0(&mut ctx);
-            let r = _write(&mut ctx, fd, x, 1);
-            wine(&format!("_write(mode 3)={r} errno={}", errno(&mut ctx)));
-            _close(&mut ctx, fd);
+            // Access mode 3: Wine opens it with no access ("_open(mode 3)>2=1"); Microsoft's
+            // runtimes refuse it with EINVAL, which winapi follows (file_misc_tests, issue 1324).
 
             std::fs::create_dir_all("probe3_dir").unwrap();
             let st = 0x5800;

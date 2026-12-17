@@ -14,7 +14,7 @@
 //! ffp.rs (same keys, same math), with the conventions of wgsl.rs (constants from the frame's
 //! storage buffer at the draw's bases, textures in group 1, no y flip).
 
-use super::ffp::{PsKey, Stage, VsKey, attr, ta, top};
+use super::ffp::{PsKey, VsKey, attr, ta, top};
 use super::wgsl;
 use std::fmt::Write;
 
@@ -47,6 +47,9 @@ pub mod vs {
     pub const L_ATT: u32 = 93;
     pub const L_SPOT: u32 = 101;
     pub const LIT_SIZE: u32 = 109;
+    /// User clip planes (eye space), after the lights: a block with clip planes is this long.
+    pub const CLIP: u32 = 109;
+    pub const CLIP_SIZE: u32 = 115;
 }
 
 /// The pixel block: wgsl.rs's header (alpha reference, fog color, fog parameters), the texture
@@ -59,6 +62,19 @@ pub mod ps {
     /// The samplers' array layers (wgsl::layer).
     pub const LAYERS: u32 = 28;
     pub const SIZE: u32 = 32;
+    /// The colour key's low and high bounds (PsKey::color_key; State::color_key), after the
+    /// block: only a keyed shader's block is longer (SIZE_KEYED), the others keep SIZE.
+    pub const COLORKEY: u32 = 32;
+    pub const SIZE_KEYED: u32 = 34;
+}
+
+/// The size of a key's pixel constant block (vec4s).
+pub fn ps_size(k: &PsKey) -> u32 {
+    if k.color_key {
+        ps::SIZE_KEYED
+    } else {
+        ps::SIZE
+    }
 }
 
 /// The vertex attributes a draw provides, by fixed-function location (ffp::attr): which are
@@ -98,7 +114,9 @@ fn mat4(n: u32) -> String {
 pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let mut s = String::new();
     s.push_str(wgsl::BINDINGS);
-    s.push_str(wgsl::VOUT);
+    // No user clipping of pretransformed (XYZRHW) vertices.
+    let clip = if k.rhw { 0 } else { k.clip };
+    s.push_str(&wgsl::vout(0, wgsl::clip_vec4s(clip), false));
     s.push_str(wgsl::FIXUP);
     // provenance: wine-port dlls/wined3d/glsl_shader.c (lines 9268-9271) (LGPL-2.1-or-later)
     s.push_str("fn ffp_normalize(n: vec3f) -> vec3f { let l = dot(n, n); return select(n * inverseSqrt(l), n, l == 0.0); }\n");
@@ -174,18 +192,27 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             "    var ec_pos = vec4f(a_pos.xyz, 1.0);
     let w = select(1.0 / a_pos.w, 1.0, a_pos.w == 0.0);
     let scr = {sc};
-    let clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;
-    o.pos = d3d_fixup(clip, {pf});"
+    var clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;"
         );
+        // Without a depth test, z is clamped into the depth range (ffp.rs VsKey::rhw_flat_z).
+        if k.rhw_flat_z {
+            s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
+        }
+        let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {
         let _ = writeln!(
             s,
             "    var ec_pos = {} * vec4f(a_pos.xyz, 1.0);
-    o.pos = d3d_fixup({} * ec_pos, {pf});
-    ec_pos = ec_pos / ec_pos.w;",
+    o.pos = d3d_fixup({} * ec_pos, {pf});",
             mat4(vs::WV),
             mat4(vs::PROJ)
         );
+        // User clip planes: world-space planes carried to eye space on the CPU (the inverse
+        // transpose of the view), against the eye position, as wined3d's fixed function does.
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+        // (gl_ClipDistance[i] = dot(ec_pos, clip_planes[i]))
+        s.push_str(&wgsl::clip_distances(clip, "ec_pos", |n| c(vs::CLIP + n)));
+        s.push_str("    ec_pos = ec_pos / ec_pos.w;\n");
     }
     s.push_str("    var normal = vec3f(0.0);\n");
     if k.normal && !k.rhw {
@@ -243,9 +270,14 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                     );
                 }
                 if k.specular_enable {
+                    let power0 = if k.legacy_lighting {
+                        format!(" && {power} > 0.0")
+                    } else {
+                        String::new()
+                    };
                     let _ = writeln!(
                         s,
-                        "        if (dot(dir, normal) > 0.0 && t > 0.0) {{ specular += pow(t, {power}) * {ls} * att; }}"
+                        "        if (dot(dir, normal) > 0.0 && t > 0.0{power0}) {{ specular += pow(t, {power}) * {ls} * att; }}"
                     );
                 }
             };
@@ -260,15 +292,40 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                     }
                     s.push_str("    }\n");
                 }
+                4 => {
+                    // D3DLIGHT_PARALLELPOINT, as ffp.rs.
+                    let _ = writeln!(
+                        s,
+                        "    {{ ambient += {la}.xyz; att = 1.0; dir = ffp_normalize({lp}.xyz);"
+                    );
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
                 _ => {
                     let _ = writeln!(
                         s,
                         "    dir = {lp}.xyz - ec_pos.xyz;
-    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;
-    if (dst.y <= {lt}.x) {{
+    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;"
+                    );
+                    if k.legacy_lighting {
+                        // As ffp.rs: Wine's legacy (ddraw before 7) attenuation.
+                        let _ = writeln!(
+                            s,
+                            "    dst.y = ({lt}.x - dst.y) / {lt}.x; dst.z = dst.y * dst.y;
+    if (dst.y > 0.0) {{
+        dir = ffp_normalize(dir);
+        att = dot(dst, {lt}.yzw);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "    if (dst.y <= {lt}.x) {{
         dir = ffp_normalize(dir);
         att = 1.0 / dot(dst, {lt}.yzw);"
-                    );
+                        );
+                    }
                     if ty == 2 {
                         let _ = writeln!(
                             s,
@@ -301,7 +358,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     // provenance: wine-port dlls/wined3d/glsl_shader.c texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
-    // provenance-end
+        // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4f(normal, 1.0)".to_string(),
@@ -366,7 +423,9 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     }
     // provenance-end
     s.push_str("    return o;\n}\n");
-    let size = if k.lighting && !k.rhw {
+    let size = if clip != 0 {
+        vs::CLIP_SIZE
+    } else if k.lighting && !k.rhw {
         vs::LIT_SIZE
     } else {
         vs::UNLIT_SIZE
@@ -460,26 +519,12 @@ fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 
     }
 }
 
-fn uses_texture(st: &Stage) -> bool {
-    let any = |args: [u8; 3]| args.iter().any(|&a| a & ta::SELECTMASK == ta::TEXTURE);
-    any(st.carg)
-        || any(st.aarg)
-        || matches!(
-            st.cop,
-            top::BLENDTEXTUREALPHA
-                | top::BLENDTEXTUREALPHAPM
-                | top::BUMPENVMAP
-                | top::BUMPENVMAPLUMINANCE
-        )
-        || matches!(st.aop, top::BLENDTEXTUREALPHA | top::BLENDTEXTUREALPHAPM)
-}
-
 /// The stages whose texture the fragment shader samples (bit per stage).
 pub fn samplers(k: &PsKey) -> u16 {
     let n = (k.count as usize).min(8);
     let mut m = 0;
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if uses_texture(st) {
+        if super::ffp::samples(k, i, st) {
             m |= 1 << i;
         }
     }
@@ -491,7 +536,7 @@ pub fn samplers(k: &PsKey) -> u16 {
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
     s.push_str(wgsl::BINDINGS);
-    s.push_str(wgsl::VOUT);
+    s.push_str(&wgsl::vout(0, k.clip as usize, false));
     let n = (k.count as usize).min(8);
     let mut types = [0u8; 16];
     let mut fixups = [0u8; 16];
@@ -503,10 +548,11 @@ pub fn fragment(k: &PsKey) -> String {
     s.push_str(
         "@fragment\nfn main(vin: VOut) -> @location(0) vec4f {\n    let pb = HD[vin.did].y;\n",
     );
+    s.push_str(&wgsl::clip_discard(k.clip));
     s.push_str(wgsl::PS_INPUTS);
     s.push_str("    var ret = d3d_c0;\n    var temp_reg = vec4f(0.0);\n    var arg0 = vec4f(0.0);\n    var arg1 = vec4f(0.0);\n    var arg2 = vec4f(0.0);\n");
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if !uses_texture(st) {
+        if !super::ffp::samples(k, i, st) {
             let _ = writeln!(s, "    var tex{i} = vec4f(1.0);");
             continue;
         }
@@ -547,6 +593,14 @@ pub fn fragment(k: &PsKey) -> String {
             );
         }
     }
+    if k.color_key && n > 0 {
+        // Wine: shader_glsl_generate_colour_key_test (low and high carry the half-step slop).
+        let (lo, hi) = (p(ps::COLORKEY), p(ps::COLORKEY + 1));
+        let _ = writeln!(
+            s,
+            "    if (all(tex0 >= {lo}) && all(tex0 < {hi})) {{ discard; }}"
+        );
+    }
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {
             break;
@@ -574,11 +628,46 @@ pub fn fragment(k: &PsKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::d3d9::ffp::Stage;
 
     fn save(name: &str, s: &str) {
         if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
+    }
+
+    /// Fixed-function user clip planes: distances from the eye position against the block's
+    /// eye-space planes, a longer block; the fragment stage discards. Pretransformed vertices
+    /// aren't clipped.
+    #[test]
+    fn ffp_clip_planes() {
+        let k = VsKey {
+            clip: 0b11,
+            ..Default::default()
+        };
+        let (v, size) = vertex(&k, &Inputs::default());
+        crate::d3d9::wgsl::tests::validate(&v);
+        assert_eq!(size, vs::CLIP_SIZE);
+        assert!(
+            v.contains(
+                "o.cd0 = vec4f(dot(D[vb + 109u], ec_pos), dot(D[vb + 110u], ec_pos), 1.0, 1.0);"
+            ),
+            "{v}"
+        );
+        let rhw = VsKey { rhw: true, ..k };
+        let (v, size) = vertex(&rhw, &Inputs::default());
+        crate::d3d9::wgsl::tests::validate(&v);
+        assert!(!v.contains("cd0"));
+        assert_ne!(size, vs::CLIP_SIZE);
+        let f = fragment(&PsKey {
+            clip: 1,
+            ..Default::default()
+        });
+        crate::d3d9::wgsl::tests::validate(&f);
+        assert!(
+            f.contains("if (any(vin.cd0 < vec4f(0.0))) { discard; }"),
+            "{f}"
+        );
     }
 
     #[test]

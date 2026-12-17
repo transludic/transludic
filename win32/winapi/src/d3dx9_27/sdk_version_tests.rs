@@ -108,7 +108,7 @@ fn differs(a: u32, b: u32) -> Vec<(&'static str, bool)> {
 
 #[test]
 fn aliases_behave_as_27() {
-    for v in [29, 30, 31] {
+    for v in [29, 30, 31, 34, 35] {
         assert_eq!(differs(v, 27), [], "d3dx9_{v}");
     }
     // 41: only the HLSL compile rows (no D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY, and the
@@ -132,10 +132,12 @@ fn aliases_behave_as_27() {
 
 #[test]
 fn alias_list() {
-    for v in ["d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
+    for v in [
+        "d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_34", "d3dx9_35", "d3dx9_41",
+    ] {
         assert_eq!(crate::winapi_dll(v), "d3dx9_27", "{v}");
     }
-    for own in ["d3dx9_27", "d3dx9_35", "d3dx9_36"] {
+    for own in ["d3dx9_27", "d3dx9_33", "d3dx9_36"] {
         assert_eq!(crate::winapi_dll(own), own);
     }
 }

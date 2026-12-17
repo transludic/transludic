@@ -1,0 +1,13 @@
+# win32/winapi/src/kernel32/expand_env_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/expand_env_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["expand"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ntdll/env.c RtlExpandEnvironmentStrings"]
+introduced_by = ["22626735"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "%VAR% expansion with Wine's exact short-buffer rules (environ.c's 49-row table), contained; system.rs ExpandEnvironmentStringsA/W only call it (issue 0759)"
+pending = "k32push-fixes"

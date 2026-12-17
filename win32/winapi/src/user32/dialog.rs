@@ -215,9 +215,10 @@ fn template_name(ctx: &Context, p: u32, wide: bool) -> String {
     if p < 0x1_0000 {
         format!("#{p}")
     } else if wide {
-        ctx.memory.read_wstr(p).to_string_lossy()
+        // (Unreadable: no name, so no template is found; issue 1022.)
+        super::guestmem::str_w(&ctx.memory, p).unwrap_or_default()
     } else {
-        ctx.memory.read_str(p)
+        super::guestmem::str_a(&ctx.memory, p).unwrap_or_default()
     }
 }
 
@@ -237,40 +238,72 @@ fn memory_template(ctx: &Context, at: u32) -> Option<Vec<u8>> {
     Some(bytes.get(..0x1_0000).unwrap_or(bytes).to_vec())
 }
 
-/// Answered without being shown (see `dialog_box`).
+/// Answered without being shown (see `dialog_box`), or run modally (dialog_modal's switch).
 // Wine: dlls/user32/dialog.c DialogBoxParamA
 #[win32_derive::dllexport]
 pub fn DialogBoxParamA(
     ctx: &mut Context,
     hInstance: HINSTANCE,
     lpTemplateName: Ptr<u8>,
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
-    _dwInitParam: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
 ) -> i32 {
+    let name = template_name(ctx, lpTemplateName.addr, false);
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let Some(at) = named_template_at(ctx, hInstance, lpTemplateName.addr, false) else {
+            log::warn!("DialogBoxParam: no dialog template {name}");
+            return -1;
+        };
+        return super::dialog_modal::run(
+            ctx,
+            &rules,
+            strict,
+            &name,
+            hInstance,
+            at,
+            hWndParent.to_raw(),
+            lpDialogFunc.addr,
+            dwInitParam,
+            false,
+        );
+    }
     let template = named_template(ctx, hInstance, lpTemplateName.addr, false);
-    dialog_box(
-        template_name(ctx, lpTemplateName.addr, false),
-        template.as_deref(),
-    )
+    dialog_box(name, template.as_deref())
 }
 
-/// Answered without being shown (see `dialog_box`).
+/// Answered without being shown (see `dialog_box`), or run modally (dialog_modal's switch).
 // Wine: dlls/user32/dialog.c DialogBoxParamW
 #[win32_derive::dllexport]
 pub fn DialogBoxParamW(
     ctx: &mut Context,
     hInstance: HINSTANCE,
     lpTemplateName: Ptr<u16>, /* WSTR */
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
-    _dwInitParam: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
 ) -> i32 {
+    let name = template_name(ctx, lpTemplateName.addr, true);
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let Some(at) = named_template_at(ctx, hInstance, lpTemplateName.addr, true) else {
+            log::warn!("DialogBoxParam: no dialog template {name}");
+            return -1;
+        };
+        return super::dialog_modal::run(
+            ctx,
+            &rules,
+            strict,
+            &name,
+            hInstance,
+            at,
+            hWndParent.to_raw(),
+            lpDialogFunc.addr,
+            dwInitParam,
+            true,
+        );
+    }
     let template = named_template(ctx, hInstance, lpTemplateName.addr, true);
-    dialog_box(
-        template_name(ctx, lpTemplateName.addr, true),
-        template.as_deref(),
-    )
+    dialog_box(name, template.as_deref())
 }
 
 /// A dialog from a template in memory (Halo's warning, error and EULA dialogs): not shown, as
@@ -279,12 +312,27 @@ pub fn DialogBoxParamW(
 #[win32_derive::dllexport]
 pub fn DialogBoxIndirectParamA(
     ctx: &mut Context,
-    _hInstance: HINSTANCE,
+    hInstance: HINSTANCE,
     hDialogTemplate: u32,
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
     dwInitParam: u32,
 ) -> i32 {
+    if let super::dialog_modal::Mode::Real { rules, strict } = super::dialog_modal::mode() {
+        let name = super::dialog_create::indirect_name(&ctx.memory.bytes, hDialogTemplate);
+        return super::dialog_modal::run(
+            ctx,
+            &rules,
+            strict,
+            &name,
+            hInstance,
+            hDialogTemplate,
+            hWndParent.to_raw(),
+            lpDialogFunc.addr,
+            dwInitParam,
+            false,
+        );
+    }
     let template = memory_template(ctx, hDialogTemplate);
     dialog_box(
         format!("template at {hDialogTemplate:#x}, init param {dwInitParam:#x}"),
@@ -292,126 +340,975 @@ pub fn DialogBoxIndirectParamA(
     )
 }
 
-/// A modeless dialog from a template in memory: none is created.
+/// A modeless dialog from a template in memory: the dialog and its controls (dialog_create)
+/// under THE SWITCH (dialog_modal); without it none is created (NULL), as before.
+// Wine: dlls/user32/dialog.c CreateDialogIndirectParamA (DIALOG_CreateIndirect)
 #[win32_derive::dllexport]
 pub fn CreateDialogIndirectParamA(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
     lpTemplate: u32,
-    _hWndParent: HWND,
-    _lpDialogFunc: Ptr<()>, /* DLGPROC */
-    _dwInitParam: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
 ) -> HWND {
-    log::warn!("CreateDialogIndirectParamA(template at {lpTemplate:#x}): not created");
-    HWND::null()
+    if super::dialog_modal::mode() == super::dialog_modal::Mode::Fake {
+        log::warn!("CreateDialogIndirectParamA(template at {lpTemplate:#x}): not created");
+        // (Issue 1032: logged only as a warning.)
+        crate::faked::faked!(
+            "user32",
+            "CreateDialogIndirectParam: no dialog is created (NULL)"
+        );
+        return HWND::null();
+    }
+    super::dialog_create::create_indirect(
+        ctx,
+        hInstance,
+        lpTemplate,
+        hWndParent.to_raw(),
+        lpDialogFunc.addr,
+        dwInitParam,
+        false,
+    )
 }
 
+/// The guest address of dialog resource `p` (a name or MAKEINTRESOURCE) in `module`.
+fn named_template_at(ctx: &Context, module: u32, p: u32, wide: bool) -> Option<u32> {
+    let name: Vec<u16>;
+    let rname = if p < 0x1_0000 {
+        exe::ResourceName::Id(p)
+    } else {
+        name = template_name(ctx, p, wide).encode_utf16().collect();
+        exe::ResourceName::Name(widestring::U16Str::from_slice(&name))
+    };
+    let state = crate::kernel32::lock();
+    let b = state.find_resource_in(ctx, module, exe::ResourceName::Id(RT_DIALOG), rname)?;
+    // (The resource is a slice of guest memory: its offset there is its address.)
+    let off = (b.as_ptr() as usize).checked_sub(ctx.memory.bytes.as_ptr() as usize)?;
+    u32::try_from(off).ok()
+}
+
+/// CreateDialogParamA/W: under THE SWITCH (dialog_modal) the template's dialog (dialog_create);
+/// without the switch or a template, the old stand-in dialog without controls (faked,
+/// create_dialog), which is never the host canvas.
+fn create_dialog_param(
+    ctx: &mut Context,
+    hinstance: u32,
+    template: u32,
+    parent: HWND,
+    dlgproc: u32,
+    param: u32,
+    wide: bool,
+) -> HWND {
+    if super::dialog_modal::mode() == super::dialog_modal::Mode::Fake {
+        no_dialog_controls(); // (no controls are made from the template: issue 1032)
+        // (Its default push button's id: the dialog's idResult, as DIALOG_CreateControls.)
+        let default_id = named_template(ctx, hinstance, template, wide)
+            .as_deref()
+            .and_then(parse_template)
+            .and_then(|t| t.default_id);
+        return super::create_dialog(ctx, parent.to_raw(), dlgproc, param, wide, default_id);
+    }
+    if let Some(at) = named_template_at(ctx, hinstance, template, wide) {
+        return super::dialog_create::create_indirect(
+            ctx,
+            hinstance,
+            at,
+            parent.to_raw(),
+            dlgproc,
+            param,
+            wide,
+        );
+    }
+    no_dialog_controls(); // (no template: no controls; issue 1032)
+    super::create_dialog(ctx, parent.to_raw(), dlgproc, param, wide, None)
+}
+
+/// CheckDlgButton: BM_SETCHECK to the control (SendDlgItemMessageW); TRUE, with or without one.
+// Wine: dlls/user32/dialog.c CheckDlgButton
 #[win32_derive::dllexport]
 pub fn CheckDlgButton(
-    _ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDButton: i32,
-    _uCheck: u32, /* DLG_BUTTON_CHECK_STATE */
+    ctx: &mut Context,
+    hDlg: HWND,
+    nIDButton: i32,
+    uCheck: u32, /* DLG_BUTTON_CHECK_STATE */
 ) -> bool {
-    false // no such control (see GetDlgItem)
-}
-
-#[win32_derive::dllexport]
-pub fn EndDialog(_ctx: &mut Context, _hDlg: HWND, _nResult: i32) -> bool {
-    // Modal dialogs aren't run (DialogBoxParamA), so there is no dialog loop to end.
+    const BM_SETCHECK: u32 = 0x00f1;
+    SendDlgItemMessageW(ctx, hDlg, nIDButton, BM_SETCHECK, uCheck, 0);
     true
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn SendDlgItemMessageA(
-    _ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDDlgItem: i32,
-    _Msg: u32,
-    _wParam: u32,
-    _lParam: u32,
-) -> u32 {
-    crate::stub!(0)
+/// Dialogs here have no controls (their templates' items aren't made): the item functions find
+/// none, reported (issue 1032: they failed silently).
+fn no_dialog_controls() {
+    crate::faked::faked!(
+        "user32",
+        "dialog item functions: dialogs have no controls (the template's items aren't made)"
+    );
 }
 
+// provenance: wine-informed dlls/user32/dialog.c EndDialog (LGPL-2.1-or-later)
+/// Wine: dlls/user32/dialog.c EndDialog: FALSE for a window that isn't a dialog
+/// (DIALOG_get_info(hwnd, FALSE)); a dialog is hidden (SetWindowPos SWP_HIDEWINDOW), its owner
+/// enabled, and a WM_NULL posted to wake its loop. TRUE. The result is kept for the modal loop
+/// (dialog_modal), which runs only under THE SWITCH there.
 #[win32_derive::dllexport]
-pub fn IsDlgButtonChecked(_ctx: &mut Context, _hDlg: HWND, _nIDButton: i32) -> u32 {
-    0 // BST_UNCHECKED: no such control
+pub fn EndDialog(ctx: &mut Context, hDlg: HWND, nResult: i32) -> bool {
+    if !super::wnd::is_dialog(ctx, hDlg.to_raw()) {
+        return false;
+    }
+    // (Wine: dlgInfo->idResult = retval, DF_END: the modal loop, dialog_modal, ends with it.)
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hDlg.to_raw()) {
+            i.id_result = nResult as u32;
+            i.ended = true;
+        }
+    });
+    let owner = super::GetWindowLongA(ctx, hDlg, -8); // GWLP_HWNDPARENT
+    if owner != 0 {
+        super::EnableWindow(ctx, HWND::from_raw(owner), true);
+    }
+    // Hidden as SetWindowPos(SWP_HIDEWINDOW | SWP_NOACTIVATE) hides it: no WM_SHOWWINDOW and no
+    // activation messages (ShowWindow would send them).
+    super::wnd::set_visible(hDlg, 0);
+    super::PostMessageA(ctx, hDlg, 0, 0, 0); // WM_NULL
+    true
 }
 
+/// SendDlgItemMessageA: the message to GetDlgItem's control (SendMessageA), 0 when the dialog
+/// has no such control.
+// Wine: dlls/user32/dialog.c SendDlgItemMessageA
+#[win32_derive::dllexport]
+pub fn SendDlgItemMessageA(
+    ctx: &mut Context,
+    hDlg: HWND,
+    nIDDlgItem: i32,
+    Msg: u32,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
+    let ctrl = super::GetDlgItem(ctx, hDlg, nIDDlgItem);
+    if ctrl.is_null() {
+        return 0;
+    }
+    super::SendMessageA(ctx, ctrl, Msg, wParam, lParam)
+}
+
+/// SendDlgItemMessageW: the message to GetDlgItem's control (SendMessageW), 0 when the dialog
+/// has no such control.
+// Wine: dlls/user32/dialog.c SendDlgItemMessageW
+#[win32_derive::dllexport]
+pub fn SendDlgItemMessageW(
+    ctx: &mut Context,
+    hDlg: HWND,
+    nIDDlgItem: i32,
+    Msg: u32,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
+    let ctrl = super::GetDlgItem(ctx, hDlg, nIDDlgItem);
+    if ctrl.is_null() {
+        return 0;
+    }
+    super::SendMessageW(ctx, ctrl, Msg, wParam, lParam)
+}
+
+/// SetDlgItemTextA: WM_SETTEXT to the control (SendDlgItemMessageA); FALSE with no such control.
+// Wine: dlls/user32/dialog.c SetDlgItemTextA
+#[win32_derive::dllexport]
+pub fn SetDlgItemTextA(ctx: &mut Context, hDlg: HWND, nIDDlgItem: i32, lpString: u32) -> bool {
+    const WM_SETTEXT: u32 = 0x000c;
+    SendDlgItemMessageA(ctx, hDlg, nIDDlgItem, WM_SETTEXT, 0, lpString) != 0
+}
+
+/// GetDlgItemTextA: the buffer emptied, then WM_GETTEXT to the control (SendDlgItemMessageA):
+/// the text's length, 0 with no such control.
+// Wine: dlls/user32/dialog.c GetDlgItemTextA
+#[win32_derive::dllexport]
+pub fn GetDlgItemTextA(
+    ctx: &mut Context,
+    hDlg: HWND,
+    nIDDlgItem: i32,
+    lpString: u32,
+    cchMax: i32,
+) -> u32 {
+    const WM_GETTEXT: u32 = 0x000d;
+    if cchMax > 0 && lpString != 0 && !crate::guest::write_user(&mut ctx.memory, lpString, &[0]) {
+        crate::guest::bad_pointer("GetDlgItemTextA", lpString);
+    }
+    SendDlgItemMessageA(ctx, hDlg, nIDDlgItem, WM_GETTEXT, cchMax as u32, lpString)
+}
+
+/// The guest addresses of the builtin DefDlgProcA and DefDlgProcW for a program that doesn't
+/// import them (reserved.rs registers them on every path): the "#32770" class's and
+/// create_dialog's window procedure, so GetWindowLong(GWL_WNDPROC), CallWindowProc and a
+/// direct guest call reach them. Beside kernel32's and msvcrt's reserved addresses.
+pub const DEF_DLG_PROC_A: u32 = 0xfafa_0006;
+pub const DEF_DLG_PROC_W: u32 = 0xfafa_0007;
+
+const DWLP_MSGRESULT: usize = 0;
+const DWLP_DLGPROC: usize = 4;
+
+/// A dialog's DIALOGINFO (Wine: dlls/user32/defdlg.c DIALOG_get_info): only what's used here,
+/// the default button's id (idResult). A window has one once create_dialog made it or
+/// DefDlgProc ran for it (IsDialogMessage's "is a dialog" test, Wine's NtUserGetDialogInfo).
+#[derive(Clone, Copy)]
+struct DlgInfo {
+    id_result: u32,
+    /// EndDialog was called (Wine: DF_END): id_result is its result.
+    ended: bool,
+    /// Made from its template by dialog_create (mark_made): never the host canvas
+    /// (wnd::take_host_window). (create_dialog's stand-in keeps its old behaviour.)
+    made: bool,
+    /// The control the focus goes back to (Wine: hwndFocus; DEFDLG_SaveFocus/RestoreFocus).
+    focus: u32,
+}
+
+static DLG_INFO: std::sync::Mutex<Option<std::collections::HashMap<u32, DlgInfo>>> =
+    std::sync::Mutex::new(None);
+
+fn with_info<R>(f: impl FnOnce(&mut std::collections::HashMap<u32, DlgInfo>) -> R) -> R {
+    let mut m = DLG_INFO.lock().unwrap_or_else(|e| e.into_inner());
+    f(m.get_or_insert_with(Default::default))
+}
+
+/// Make `hwnd`'s dialog info: idResult the template's default push button, else IDOK (Wine:
+/// DIALOG_get_info's IDOK, DIALOG_CreateControls' BS_DEFPUSHBUTTON id; both before
+/// WM_INITDIALOG, so a DM_SETDEFID there wins).
+pub(crate) fn init_info(hwnd: u32, default_id: Option<u32>) {
+    with_info(|m| {
+        m.insert(
+            hwnd,
+            DlgInfo {
+                id_result: default_id.unwrap_or(IDOK),
+                ended: false,
+                made: false,
+                focus: 0,
+            },
+        )
+    });
+}
+
+/// EndDialog's result once it was called for `hwnd` (Wine: DF_END and idResult).
+pub(crate) fn ended(hwnd: u32) -> Option<u32> {
+    with_info(|m| m.get(&hwnd).filter(|i| i.ended).map(|i| i.id_result))
+}
+
+/// The dialog's result as it stands (Wine: dlgInfo->idResult): EndDialog's, else its default id.
+pub(crate) fn id_result(hwnd: u32) -> Option<u32> {
+    with_info(|m| m.get(&hwnd).map(|i| i.id_result))
+}
+
+/// Marks `hwnd` as made from its template (dialog_create).
+pub(crate) fn mark_made(hwnd: u32) {
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hwnd) {
+            i.made = true;
+        }
+    });
+}
+
+/// Whether `hwnd` was made from its template (mark_made).
+pub(crate) fn made(hwnd: u32) -> bool {
+    with_info(|m| m.get(&hwnd).is_some_and(|i| i.made))
+}
+
+/// DEFDLG_SaveFocus: the focus, when it is in dialog `hwnd`, is where WM_ACTIVATE/WM_SETFOCUS
+/// put it back.
+// provenance: wine-informed dlls/user32/defdlg.c DEFDLG_SaveFocus (LGPL-2.1-or-later)
+fn save_focus(ctx: &mut Context, hwnd: u32) {
+    let focus = super::GetFocus(ctx).to_raw();
+    if focus == 0 || !super::IsChild(ctx, HWND::from_raw(hwnd), HWND::from_raw(focus)) {
+        return;
+    }
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hwnd) {
+            i.focus = focus;
+        }
+    });
+}
+
+/// DEFDLG_RestoreFocus: the focus back on the saved control; with none (or the dialog itself),
+/// unless `just_activate`, on the first visible enabled WS_TABSTOP control, else the first
+/// visible enabled one. Nothing for a minimized dialog or after EndDialog. The saved control is
+/// forgotten.
+// provenance: wine-port dlls/user32/defdlg.c DEFDLG_RestoreFocus, DEFDLG_SetFocus (LGPL-2.1-or-later)
+// (Wine's control flow step by step: a port, in part, as wnd.rs min_max_info.)
+fn restore_focus(ctx: &mut Context, hwnd: u32, just_activate: bool) {
+    const DLGC_HASSETSEL: u32 = 0x8;
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const EM_SETSEL: u32 = 0x00b1;
+    if super::IsIconic(ctx, HWND::from_raw(hwnd)) {
+        return;
+    }
+    let Some(info) = with_info(|m| m.get(&hwnd).copied()) else {
+        return;
+    };
+    if info.ended {
+        return;
+    }
+    let mut focus = info.focus;
+    if !super::wnd::is_window(focus) || focus == hwnd {
+        if just_activate {
+            return;
+        }
+        const WS_EX_CONTROLPARENT: u32 = 0x1_0000;
+        if super::wnd::children(hwnd).into_iter().any(|c| {
+            super::wnd::with_window(HWND::from_raw(c), |w| w.ex_style & WS_EX_CONTROLPARENT != 0)
+                .unwrap_or(false)
+        }) {
+            crate::faked::faked!(
+                "user32",
+                "dialog focus: the first tab stop is looked for among the dialog's direct children only, not inside WS_EX_CONTROLPARENT ones (Wine: DIALOG_GetNextTabItem descends)"
+            );
+        }
+        focus = super::wnd::next_tab_stop(hwnd, None, false)
+            .or_else(|| super::wnd::first_visible_enabled_child(hwnd))
+            .unwrap_or(0);
+        if !super::wnd::is_window(focus) {
+            return;
+        }
+    }
+    if !just_activate
+        && super::wnd::send_message(ctx, focus, WM_GETDLGCODE, 0, 0) & DLGC_HASSETSEL != 0
+    {
+        super::wnd::send_message(ctx, focus, EM_SETSEL, 0, u32::MAX);
+    }
+    super::SetFocus(ctx, HWND::from_raw(focus));
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hwnd) {
+            i.focus = 0;
+        }
+    });
+}
+
+/// Whether `hwnd` has dialog info (Wine: NtUserGetDialogInfo(hwnd) != NULL).
+pub(crate) fn has_info(hwnd: u32) -> bool {
+    with_info(|m| m.contains_key(&hwnd))
+}
+
+/// DestroyWindow: the window's dialog info goes (Wine: DEFDLG_Proc WM_NCDESTROY).
+pub(crate) fn forget(hwnd: u32) {
+    with_info(|m| m.remove(&hwnd));
+}
+
+/// Some(wide) when `addr` is one of the reserved builtin dialog procedures.
+pub(crate) fn reserved_dlg_proc(addr: u32) -> Option<bool> {
+    match addr {
+        DEF_DLG_PROC_A => Some(false),
+        DEF_DLG_PROC_W => Some(true),
+        _ => None,
+    }
+}
+
+/// Some(wide) when `addr` is the builtin DefDlgProcA/W at any address: a reserved one, or the
+/// program's own import, told by the block's function (not by try_proc_addr, which finds only
+/// the lowest address of a builtin).
+pub(crate) fn builtin_dlg_proc(ctx: &Context, addr: u32) -> Option<bool> {
+    reserved_dlg_proc(addr).or_else(|| {
+        let f = ctx.find_block(addr)?;
+        if std::ptr::fn_addr_eq(f, DefDlgProcA_stdcall as runtime::ContFn) {
+            Some(false)
+        } else if std::ptr::fn_addr_eq(f, DefDlgProcW_stdcall as runtime::ContFn) {
+            Some(true)
+        } else {
+            None
+        }
+    })
+}
+
+/// The address the program has DefDlgProcA (or W) at: its own import (GetWindowLong gives a
+/// program that imports DefDlgProc its own address back), else the reserved one.
+pub(crate) fn def_dlg_proc_addr(ctx: &Context, wide: bool) -> u32 {
+    let (f, reserved): (runtime::ContFn, u32) = if wide {
+        (DefDlgProcW_stdcall, DEF_DLG_PROC_W)
+    } else {
+        (DefDlgProcA_stdcall, DEF_DLG_PROC_A)
+    };
+    // (One scan of the block table per kind and table: ucdiff swaps ctx.blocks.)
+    static CACHE: std::sync::Mutex<[(usize, u32); 2]> = std::sync::Mutex::new([(0, 0); 2]);
+    let table = ctx.blocks.as_ptr() as usize;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let [a, w] = &mut *cache;
+    let slot = if wide { w } else { a };
+    if slot.0 != table {
+        let addr = ctx
+            .blocks
+            .iter()
+            .find(|&&(a, g)| !crate::reserved::is_reserved(a) && std::ptr::fn_addr_eq(g, f))
+            .map_or(reserved, |&(a, _)| a);
+        *slot = (table, addr);
+    }
+    slot.1
+}
+
+/// Wine: dlls/user32/defdlg.c USER_DefDlgProcA/W and DEFDLG_Proc. DWLP_MSGRESULT cleared, the
+/// dialog procedure (DWLP_DLGPROC) called; when it returns 0 (and the window lives), WM_CLOSE
+/// posts WM_COMMAND(IDCANCEL), DM_SETDEFID/DM_GETDEFID keep the default id, WM_GETFONT is 0 (no
+/// dialog font here), WM_ACTIVATE saves or restores the focus and WM_SETFOCUS restores it
+/// (save_focus/restore_focus), WM_NEXTDLGCTL moves no focus (faked: 0),
+/// WM_ERASEBKGND is TRUE (faked: WM_CTLCOLORDLG's brush not painted), WM_SHOWWINDOW,
+/// WM_NCDESTROY and the menu/mouse ones go to DefWindowProcA, WM_INITDIALOG, WM_VKEYTOITEM,
+/// WM_COMPAREITEM and WM_CHARTOITEM to nothing, anything else to DefWindowProcA/W. The result
+/// is the procedure's for WM_CTLCOLOR*, WM_COMPAREITEM, WM_VKEYTOITEM, WM_CHARTOITEM,
+/// WM_QUERYDRAGICON and WM_INITDIALOG, else DWLP_MSGRESULT. (The dialog procedure gets the
+/// message as it came, without Wine's A/W conversion, as everywhere here.)
+pub(crate) fn def_dlg_proc(
+    ctx: &mut Context,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+    wide: bool,
+) -> u32 {
+    const WM_ACTIVATE: u32 = 0x0006;
+    const WM_SETFOCUS: u32 = 0x0007;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_SHOWWINDOW: u32 = 0x0018;
+    const WM_CTLCOLOR: u32 = 0x0019;
+    const WM_NEXTDLGCTL: u32 = 0x0028;
+    const WM_VKEYTOITEM: u32 = 0x002e;
+    const WM_CHARTOITEM: u32 = 0x002f;
+    const WM_GETFONT: u32 = 0x0031;
+    const WM_QUERYDRAGICON: u32 = 0x0037;
+    const WM_COMPAREITEM: u32 = 0x0039;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_NCLBUTTONDOWN: u32 = 0x00a1;
+    const WM_INITDIALOG: u32 = 0x0110;
+    const WM_COMMAND: u32 = 0x0111;
+    const WM_CTLCOLORMSGBOX: u32 = 0x0132;
+    const WM_CTLCOLORSTATIC: u32 = 0x0138;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_ENTERMENULOOP: u32 = 0x0211;
+    const DM_GETDEFID: u32 = 0x0400;
+    const DM_SETDEFID: u32 = 0x0401;
+    const DC_HASDEFID: u32 = 0x534b;
+    const IDCANCEL: u32 = 2;
+    // (Wine: DIALOG_get_info(hwnd, TRUE): any window DefDlgProc runs for becomes a dialog.)
+    if super::wnd::is_window(hwnd) {
+        with_info(|m| {
+            m.entry(hwnd).or_insert(DlgInfo {
+                id_result: IDOK,
+                ended: false,
+                made: false,
+                focus: 0,
+            });
+        });
+    }
+    super::wnd::set_extra_dword(hwnd, DWLP_MSGRESULT, 0);
+    let proc = super::wnd::extra_dword(hwnd, DWLP_DLGPROC).unwrap_or(0);
+    // (DWLP_DLGPROC naming DefDlgProc itself, at any address, would call it again without end:
+    // not called, as no procedure. A non-zero address that isn't code: logged, not called.)
+    let result = if proc == 0 {
+        0
+    } else if proc == super::dialog_wine::MSGBOX_DLG_PROC {
+        super::dialog_wine::msgbox_dlg_proc(ctx, hwnd, msg, w, l)
+    } else if builtin_dlg_proc(ctx, proc).is_some() {
+        crate::faked::faked!(
+            "user32",
+            "DefDlgProc: DWLP_DLGPROC is DefDlgProc itself: not called (Windows recurses until the stack overflows)"
+        );
+        0
+    } else if let Some(f) = ctx.try_indirect32(proc) {
+        super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
+    } else {
+        crate::guest::bad_pointer("DefDlgProc DWLP_DLGPROC", proc);
+        0
+    };
+    let def_window_proc = |ctx: &mut Context, wide: bool| {
+        let m = <Result<super::WM, u32> as crate::FromABIParam>::from_abi(msg);
+        if wide {
+            super::DefWindowProcW(ctx, HWND::from_raw(hwnd), m, w, l)
+        } else {
+            super::DefWindowProcA(ctx, HWND::from_raw(hwnd), m, w, l)
+        }
+    };
+    if result == 0 && super::wnd::is_window(hwnd) {
+        match msg {
+            WM_CLOSE => {
+                // MAKEWPARAM(IDCANCEL, BN_CLICKED), GetDlgItem(IDCANCEL): no controls, NULL.
+                super::PostMessageA(ctx, HWND::from_raw(hwnd), WM_COMMAND, IDCANCEL, 0);
+                return 0;
+            }
+            DM_SETDEFID => {
+                // (DEFDLG_SetDefId: idResult = wParam; no buttons to restyle here.)
+                with_info(|m| {
+                    m.entry(hwnd)
+                        .or_insert(DlgInfo {
+                            id_result: w,
+                            ended: false,
+                            made: false,
+                            focus: 0,
+                        })
+                        .id_result = w;
+                });
+                return 1;
+            }
+            DM_GETDEFID => {
+                // (idResult 0: DEFDLG_FindDefButton, which finds no control here.)
+                let id = with_info(|m| m.get(&hwnd).map_or(0, |i| i.id_result));
+                return if id != 0 {
+                    (id & 0xffff) | (DC_HASDEFID << 16)
+                } else {
+                    0
+                };
+            }
+            WM_GETFONT => {
+                crate::faked::faked!(
+                    "user32",
+                    "DefDlgProc: WM_GETFONT is 0 (a DS_SETFONT template's font isn't made)"
+                );
+                return 0;
+            }
+            // (Wine: DEFDLG_Proc WM_ACTIVATE: wParam nonzero restores, zero saves.)
+            WM_ACTIVATE if w != 0 => {
+                restore_focus(ctx, hwnd, true);
+                return 0;
+            }
+            WM_ACTIVATE => {
+                save_focus(ctx, hwnd);
+                return 0;
+            }
+            WM_SETFOCUS => {
+                restore_focus(ctx, hwnd, false);
+                return 0;
+            }
+            WM_NEXTDLGCTL => {
+                crate::faked::faked!(
+                    "user32",
+                    "DefDlgProc: WM_NEXTDLGCTL moves no focus (GetNextDlgTabItem not done)"
+                );
+                return 0;
+            }
+            WM_ERASEBKGND => {
+                crate::faked::faked!(
+                    "user32",
+                    "DefDlgProc: WM_ERASEBKGND paints no WM_CTLCOLORDLG background"
+                );
+                return 1;
+            }
+            // (DEFDLG_Proc calls DefWindowProcA for these, from DefDlgProcW too.)
+            WM_SHOWWINDOW | WM_NCDESTROY | WM_ENTERMENULOOP | WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => {
+                return def_window_proc(ctx, false);
+            }
+            WM_INITDIALOG | WM_VKEYTOITEM | WM_COMPAREITEM | WM_CHARTOITEM => {}
+            _ => return def_window_proc(ctx, wide),
+        }
+    }
+    if (WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC).contains(&msg)
+        || matches!(
+            msg,
+            WM_CTLCOLOR
+                | WM_COMPAREITEM
+                | WM_VKEYTOITEM
+                | WM_CHARTOITEM
+                | WM_QUERYDRAGICON
+                | WM_INITDIALOG
+        )
+    {
+        return result;
+    }
+    super::wnd::extra_dword(hwnd, DWLP_MSGRESULT).unwrap_or(0)
+}
+
+// Wine: dlls/user32/defdlg.c DefDlgProcA (USER_DefDlgProcA). Strict import gate (StarCraft).
+#[win32_derive::dllexport]
+pub fn DefDlgProcA(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: u32, lParam: u32) -> u32 {
+    def_dlg_proc(ctx, hDlg.to_raw(), Msg, wParam, lParam, false)
+}
+
+// Wine: dlls/user32/defdlg.c DefDlgProcW (USER_DefDlgProcW).
+#[win32_derive::dllexport]
+pub fn DefDlgProcW(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: u32, lParam: u32) -> u32 {
+    def_dlg_proc(ctx, hDlg.to_raw(), Msg, wParam, lParam, true)
+}
+
+/// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
+/// of its descendants. A WM_KEYDOWN asks the window WM_GETDLGCODE first: a navigation key it
+/// doesn't want (Tab without DLGC_WANTTAB, an arrow without DLGC_WANTARROWS, Enter, Escape,
+/// Cancel, Execute; none with DLGC_WANTMESSAGE) is the dialog's (dialog_key, which can say
+/// FALSE for Tab).
+/// Everything else is translated (TranslateMessage: a loop that hands every message to
+/// IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched, TRUE. A key the
+/// dialog's is handled by dialog_key and neither translated nor dispatched (issue 1173).
+/// Mnemonics and the MSGF_DIALOGBOX hook aren't done (faked). Strict import gate (StarCraft):
+/// it was unimplemented.
+#[win32_derive::dllexport]
+pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const DLGC_WANTARROWS: u32 = 0x1;
+    const DLGC_WANTTAB: u32 = 0x2;
+    const DLGC_WANTMESSAGE: u32 = 0x4;
+    const VK_CANCEL: u32 = 0x03;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0d;
+    const VK_ESCAPE: u32 = 0x1b;
+    const VK_EXECUTE: u32 = 0x2b;
+    // (MSG: hwnd, message, wParam first; the whole 28 bytes must be readable, as
+    // DispatchMessage reads them.)
+    let dword = |b: &[u8], at: usize| {
+        b.get(at..at.saturating_add(4))
+            .and_then(|d| <[u8; 4]>::try_from(d).ok())
+            .map(u32::from_le_bytes)
+    };
+    let Some((hwnd, message, wparam)) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
+        .and_then(|b| Some((dword(b, 0)?, dword(b, 4)?, dword(b, 8)?)))
+    else {
+        crate::guest::bad_pointer("IsDialogMessageA", lpMsg.addr);
+        return false;
+    };
+    let dlg = hDlg.to_raw();
+    if dlg == 0 || dlg == super::DESKTOP_HWND || !super::wnd::is_window(dlg) {
+        return false;
+    }
+    if hwnd != dlg && !super::IsChild(ctx, hDlg, HWND::from_raw(hwnd)) {
+        return false;
+    }
+    crate::faked::faked!(
+        "user32",
+        "IsDialogMessage: no mnemonics (DIALOG_IsAccelerator, WM_GETDLGCODE on WM_CHAR), no MSGF_DIALOGBOX hook; DS_CONTROL children not walked up to their dialog"
+    );
+    if message == WM_KEYDOWN {
+        // Wine: IsDialogMessageW sends WM_GETDLGCODE to msg->hwnd on every WM_KEYDOWN
+        // (send_to_window: the legacy host window's procedure too).
+        let code = super::wnd::send_to_window(ctx, hwnd, WM_GETDLGCODE, wparam, lpMsg.addr);
+        // (Wine reads msg->wParam again after the send: the procedure may have changed it.)
+        let wparam = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 12)
+            .and_then(|b| dword(b, 8))
+            .unwrap_or(wparam);
+        let dialogs = code & DLGC_WANTMESSAGE == 0
+            && match wparam {
+                VK_TAB => code & DLGC_WANTTAB == 0,
+                0x25..=0x28 => code & DLGC_WANTARROWS == 0, // VK_LEFT..=VK_DOWN
+                VK_CANCEL | VK_ESCAPE | VK_RETURN | VK_EXECUTE => true,
+                _ => false,
+            };
+        if dialogs {
+            return dialog_key(ctx, dlg, hwnd, wparam);
+        }
+    }
+    super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
+    super::DispatchMessageA(ctx, lpMsg);
+    true
+}
+
+/// IsDialogMessage's navigation key `vk` the window didn't want, for dialog `dlg`
+/// (Wine: dlls/user32/dialog.c IsDialogMessageW's VK_ cases): neither translated nor
+/// dispatched; the result is IsDialogMessage's.
+/// - Tab: a dialog gets WM_NEXTDLGCTL(Shift, 0); another window moves the focus to
+///   GetNextDlgTabItem's (wnd::next_tab_stop: the tab stop after the focus' control, wrapping;
+///   from outside, the first; Shift+Tab from none is NULL), FALSE when there's none.
+/// - An arrow: WM_NEXTDLGCTL(GetNextDlgGroupItem's, TRUE): the control the key was for (no
+///   group walk, faked); for the dialog itself, NULL for Left/Up and its first visible,
+///   enabled child for Right/Down.
+/// - Escape, Cancel: WM_COMMAND(IDCANCEL, GetDlgItem(IDCANCEL)).
+/// - Enter, Execute: the focus child's BN_CLICKED when it's the default push button, else
+///   DM_GETDEFID's id (when that control is missing or enabled), else IDOK.
+fn dialog_key(ctx: &mut Context, dlg: u32, hwnd: u32, vk: u32) -> bool {
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const WM_NEXTDLGCTL: u32 = 0x0028;
+    const WM_COMMAND: u32 = 0x0111;
+    const DM_GETDEFID: u32 = 0x0400;
+    const DC_HASDEFID: u32 = 0x534b;
+    const DLGC_DEFPUSHBUTTON: u32 = 0x0010;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0d;
+    const VK_EXECUTE: u32 = 0x2b;
+    const IDCANCEL: u32 = 2;
+    let send = super::wnd::send_to_window;
+    match vk {
+        VK_TAB => {
+            let shift = super::GetKeyState(ctx, 0x10) as u16 & 0x8000; // VK_SHIFT
+            if has_info(dlg) {
+                send(ctx, dlg, WM_NEXTDLGCTL, u32::from(shift), 0);
+                return true;
+            }
+            // Wine: GetNextDlgTabItem(hDlg, the focus unless it's hDlg, Shift)
+            // (DIALOG_GetNextTabItem): from a child, the next tab stop after it (before it
+            // with Shift), wrapping; from a focus outside hDlg, the first (last) tab stop; from
+            // none, Shift+Tab is NULL and Tab the first tab stop; with no tab stop, the focus
+            // window itself (`retWnd ? retWnd : hwndCtrl`). NULL: FALSE.
+            let focus = super::GetFocus(ctx).to_raw();
+            let next = if focus != 0 && focus != dlg {
+                super::wnd::next_tab_stop(dlg, Some(focus), shift != 0).or(Some(focus))
+            } else if shift != 0 {
+                None
+            } else {
+                super::wnd::next_tab_stop(dlg, None, false)
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            crate::faked::faked!(
+                "user32",
+                "IsDialogMessage: Tab on a window that isn't a dialog walks only its direct children (not WS_EX_CONTROLPARENT ones); no WM_GETDLGCODE/EM_SETSEL on the next control, no DIALOG_FixChildrenOnChangeFocus"
+            );
+            super::SetFocus(ctx, HWND::from_raw(next));
+            true
+        }
+        0x25..=0x28 => {
+            // VK_LEFT..=VK_DOWN.
+            // Wine: WM_NEXTDLGCTL(GetNextDlgGroupItem(hDlg, msg->hwnd, ...), TRUE). The group
+            // walk isn't done: the control itself (GetNextDlgGroupItem returns at least it),
+            // NULL for hDlg itself; no radio-button check (BM_CLICK).
+            crate::faked::faked!(
+                "user32",
+                "IsDialogMessage: an arrow sends WM_NEXTDLGCTL(the control itself, TRUE): no GetNextDlgGroupItem walk, no radio-button BM_CLICK"
+            );
+            let ctl = if super::IsChild(ctx, HWND::from_raw(dlg), HWND::from_raw(hwnd)) {
+                hwnd
+            } else if vk == 0x27 || vk == 0x28 {
+                // (VK_RIGHT, VK_DOWN from the dialog: GetNextDlgGroupItem(hDlg, hDlg, FALSE),
+                // the first visible, enabled child; Left/Up: NULL.)
+                super::wnd::first_visible_enabled_child(dlg).unwrap_or(0)
+            } else {
+                0
+            };
+            send(ctx, dlg, WM_NEXTDLGCTL, ctl, 1);
+            true
+        }
+        VK_RETURN | VK_EXECUTE => {
+            let focus = super::GetFocus(ctx);
+            let id = if super::IsChild(ctx, HWND::from_raw(dlg), focus)
+                && send(ctx, focus.to_raw(), WM_GETDLGCODE, 0, 0) & DLGC_DEFPUSHBUTTON != 0
+            {
+                Some((super::GetDlgCtrlID(ctx, focus) as u32 & 0xffff, focus))
+            } else {
+                let dw = send(ctx, dlg, DM_GETDEFID, 0, 0);
+                if dw >> 16 == DC_HASDEFID {
+                    // (DIALOG_IdToHwnd: the control with that id, any depth; here a direct
+                    // child.)
+                    crate::faked::faked!(
+                        "user32",
+                        "IsDialogMessage: Enter finds the default id's control among direct children only (DIALOG_IdToHwnd searches every level)"
+                    );
+                    let def = super::GetDlgItem(ctx, HWND::from_raw(dlg), (dw & 0xffff) as i32);
+                    (def.is_null() || super::IsWindowEnabled(ctx, def))
+                        .then_some((dw & 0xffff, def))
+                } else {
+                    let ok = super::GetDlgItem(ctx, HWND::from_raw(dlg), IDOK as i32);
+                    Some((IDOK, ok))
+                }
+            };
+            // MAKEWPARAM(id, BN_CLICKED (0)).
+            if let Some((id, from)) = id {
+                send(ctx, dlg, WM_COMMAND, id, from.to_raw());
+            }
+            true
+        }
+        _ => {
+            // VK_ESCAPE, VK_CANCEL.
+            let cancel = super::GetDlgItem(ctx, HWND::from_raw(dlg), IDCANCEL as i32);
+            send(ctx, dlg, WM_COMMAND, IDCANCEL, cancel.to_raw());
+            true
+        }
+    }
+}
+
+/// IsDlgButtonChecked: the control's BM_GETCHECK (SendDlgItemMessageW); 0 (BST_UNCHECKED) without
+/// one.
+// Wine: dlls/user32/dialog.c IsDlgButtonChecked
+#[win32_derive::dllexport]
+pub fn IsDlgButtonChecked(ctx: &mut Context, hDlg: HWND, nIDButton: i32) -> u32 {
+    const BM_GETCHECK: u32 = 0x00f0;
+    SendDlgItemMessageW(ctx, hDlg, nIDButton, BM_GETCHECK, 0, 0)
+}
+
+/// GetDlgItemInt: the control's text (WM_GETTEXT through SendDlgItemMessageA, 30 bytes) as a
+/// decimal number: *lpTranslated FALSE first, TRUE once a number is read; 0 for no control, no
+/// digits, or a value out of range (strtol/strtoul's ERANGE).
+// Wine: dlls/user32/dialog.c GetDlgItemInt (strtol/strtoul of the text; FreeBSD:
+// lib/libc/stdlib/strtol.c, strtoul.c for the conversion's rules, written here from them)
 #[win32_derive::dllexport]
 pub fn GetDlgItemInt(
     ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDDlgItem: i32,
+    hDlg: HWND,
+    nIDDlgItem: i32,
     lpTranslated: Ptr<u32>,
-    _bSigned: bool,
+    bSigned: bool,
 ) -> u32 {
-    // No such control: nothing translated.
-    if lpTranslated.addr != 0 {
-        lpTranslated.write(&mut ctx.memory, 0);
+    const WM_GETTEXT: u32 = 0x000d;
+    const LEN: u32 = 30;
+    if lpTranslated.addr != 0 && lpTranslated.write(&mut ctx.memory, 0).is_none() {
+        crate::guest::bad_pointer("GetDlgItemInt", lpTranslated.addr);
     }
-    0
+    let buf = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, LEN);
+    if buf == 0 {
+        return 0;
+    }
+    let got = SendDlgItemMessageA(ctx, hDlg, nIDDlgItem, WM_GETTEXT, LEN, buf);
+    let text = super::guestmem::str_a(&ctx.memory, buf).unwrap_or_default();
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, buf);
+    if got == 0 {
+        return 0;
+    }
+    let Some(value) = dlg_item_int(text.as_bytes(), bSigned) else {
+        return 0;
+    };
+    if lpTranslated.addr != 0 {
+        lpTranslated.write(&mut ctx.memory, 1);
+    }
+    value
 }
 
+/// strtol (signed) or strtoul's value of `s` as GetDlgItemInt takes it: leading white space, an
+/// optional sign, decimal digits; None for no digits or a value out of the 32-bit range (ERANGE).
+/// strtoul accepts a '-' and negates the value modulo 2^32.
+// FreeBSD: lib/libc/stdlib/strtol.c, strtoul.c (the rules; written from them)
+fn dlg_item_int(s: &[u8], signed: bool) -> Option<u32> {
+    let mut rest = s
+        .iter()
+        .copied()
+        .skip_while(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        .peekable();
+    let neg = match rest.peek() {
+        Some(b'-') => {
+            rest.next();
+            true
+        }
+        Some(b'+') => {
+            rest.next();
+            false
+        }
+        _ => false,
+    };
+    let mut digits = 0usize;
+    let mut acc: u64 = 0;
+    for c in rest.take_while(u8::is_ascii_digit) {
+        digits = digits.saturating_add(1);
+        acc = acc
+            .saturating_mul(10)
+            .saturating_add(u64::from(c.saturating_sub(b'0')));
+    }
+    if digits == 0 {
+        return None;
+    }
+    if signed {
+        let limit: u64 = if neg { 0x8000_0000 } else { 0x7fff_ffff };
+        if acc > limit {
+            return None;
+        }
+        let v = acc as u32;
+        Some(if neg { v.wrapping_neg() } else { v })
+    } else {
+        let v = u32::try_from(acc).ok()?;
+        Some(if neg { v.wrapping_neg() } else { v })
+    }
+}
+
+/// GetDlgItemTextW: the buffer emptied, then WM_GETTEXT to the control (SendDlgItemMessageW):
+/// the text's length, 0 with no such control.
+// Wine: dlls/user32/dialog.c GetDlgItemTextW
 #[win32_derive::dllexport]
 pub fn GetDlgItemTextW(
     ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDDlgItem: i32,
+    hDlg: HWND,
+    nIDDlgItem: i32,
     lpString: Ptr<u16>, /* WSTR */
     cchMax: i32,
 ) -> u32 {
-    // No such control: an empty string.
-    if cchMax > 0 && lpString.addr != 0 {
-        lpString.write(&mut ctx.memory, 0);
+    const WM_GETTEXT: u32 = 0x000d;
+    if cchMax > 0
+        && lpString.addr != 0
+        && !crate::guest::write_user(&mut ctx.memory, lpString.addr, &[0, 0])
+    {
+        crate::guest::bad_pointer("GetDlgItemTextW", lpString.addr);
     }
-    0
+    SendDlgItemMessageW(
+        ctx,
+        hDlg,
+        nIDDlgItem,
+        WM_GETTEXT,
+        cchMax as u32,
+        lpString.addr,
+    )
 }
 
+/// SetDlgItemInt: the value as decimal text ("%d" signed, "%u" not), WM_SETTEXT to the control
+/// (SendDlgItemMessageA); TRUE, with or without one.
+// Wine: dlls/user32/dialog.c SetDlgItemInt
 #[win32_derive::dllexport]
 pub fn SetDlgItemInt(
-    _ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDDlgItem: i32,
-    _uValue: u32,
-    _bSigned: bool,
+    ctx: &mut Context,
+    hDlg: HWND,
+    nIDDlgItem: i32,
+    uValue: u32,
+    bSigned: bool,
 ) -> bool {
-    false // no such control
+    const WM_SETTEXT: u32 = 0x000c;
+    let text = if bSigned {
+        format!("{}\0", uValue as i32)
+    } else {
+        format!("{uValue}\0")
+    };
+    let buf = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, text.len() as u32);
+    if buf == 0 {
+        return true;
+    }
+    crate::guest::write_bytes(&mut ctx.memory, buf, text.as_bytes());
+    SendDlgItemMessageA(ctx, hDlg, nIDDlgItem, WM_SETTEXT, 0, buf);
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, buf);
+    true
 }
 
+/// SetDlgItemTextW: WM_SETTEXT to the control (SendDlgItemMessageW); FALSE with no such control.
+// Wine: dlls/user32/dialog.c SetDlgItemTextW
 #[win32_derive::dllexport]
-pub fn SetDlgItemTextW(
-    _ctx: &mut Context,
-    _hDlg: HWND,
-    _nIDDlgItem: i32,
-    _lpString: Ptr<u16>, /* WSTR */
-) -> bool {
-    false // no such control
+pub fn SetDlgItemTextW(ctx: &mut Context, hDlg: HWND, nIDDlgItem: i32, lpString: Ptr<u16>) -> bool {
+    const WM_SETTEXT: u32 = 0x000c;
+    SendDlgItemMessageW(ctx, hDlg, nIDDlgItem, WM_SETTEXT, 0, lpString.addr) != 0
 }
 
+// Wine: dlls/user32/dialog.c CreateDialogParamA (DIALOG_CreateIndirect of the template)
 #[win32_derive::dllexport]
 pub fn CreateDialogParamA(
     ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpTemplateName: u32,
+    hInstance: HINSTANCE,
+    lpTemplateName: u32,
     hWndParent: HWND,
     lpDialogFunc: u32, /* DLGPROC */
     dwInitParam: u32,
 ) -> HWND {
-    super::create_dialog(ctx, hWndParent.to_raw(), lpDialogFunc, dwInitParam)
+    create_dialog_param(
+        ctx,
+        hInstance,
+        lpTemplateName,
+        hWndParent,
+        lpDialogFunc,
+        dwInitParam,
+        false,
+    )
 }
 
+// Wine: dlls/user32/dialog.c CreateDialogParamW (DIALOG_CreateIndirect of the template)
 #[win32_derive::dllexport]
 pub fn CreateDialogParamW(
     ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpTemplateName: u32,
+    hInstance: HINSTANCE,
+    lpTemplateName: u32,
     hWndParent: HWND,
     lpDialogFunc: u32, /* DLGPROC */
     dwInitParam: u32,
 ) -> HWND {
-    super::create_dialog(ctx, hWndParent.to_raw(), lpDialogFunc, dwInitParam)
+    create_dialog_param(
+        ctx,
+        hInstance,
+        lpTemplateName,
+        hWndParent,
+        lpDialogFunc,
+        dwInitParam,
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -543,18 +1440,26 @@ mod tests {
         assert_eq!(dialog_box("test".into(), None), IDOK as i32);
     }
 
-    /// DialogBoxIndirectParamA reads the template in guest memory.
+    /// DialogBoxIndirectParamA reads the template in guest memory (THESEUS_DIALOG=fake: the
+    /// template's default button is the answer).
     #[test]
     fn indirect_reads_guest_memory() {
-        let mut ctx = context();
-        let t = template_ex("Warn", &[(0x42, 0x5001_0001, "Go")]);
-        let at = 0x3000;
-        for (i, b) in t.iter().enumerate() {
-            ctx.memory.write::<u8>(at + i as u32, *b);
-        }
-        assert_eq!(
-            DialogBoxIndirectParamA(&mut ctx, 0, at, HWND::null(), Ptr::new(0), 0),
-            0x42
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::indirect_reads_guest_memory"),
+            || {
+                // SAFETY: in its own process (in_own_process), single-threaded here.
+                unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
+                let mut ctx = context();
+                let t = template_ex("Warn", &[(0x42, 0x5001_0001, "Go")]);
+                let at = 0x3000;
+                for (i, b) in t.iter().enumerate() {
+                    ctx.memory.write::<u8>(at + i as u32, *b);
+                }
+                assert_eq!(
+                    DialogBoxIndirectParamA(&mut ctx, 0, at, HWND::null(), Ptr::new(0), 0),
+                    0x42
+                );
+            },
         );
     }
 }

@@ -174,6 +174,28 @@ fn console_as_wine() {
         call(ctx, "cursorinfo_101", |c| SetConsoleCursorInfo(c, out, ci));
         let ci = cursor_info(ctx, 100, 1);
         call(ctx, "cursorinfo_100", |c| SetConsoleCursorInfo(c, out, ci));
+        // The size goes to conhost as a short: 0x10019 is 25, 0x10000 is 0 (refused).
+        let ci = cursor_info(ctx, 0x10019, 1);
+        call(ctx, "cursorinfo_wrap25", |c| {
+            SetConsoleCursorInfo(c, out, ci)
+        });
+        {
+            let con = console();
+            let con = con.as_ref().unwrap();
+            assert_eq!(
+                format!(
+                    "size={} visible={}",
+                    con.cursor_size, con.cursor_visible as i32
+                ),
+                probe("getcursorinfo_wrap")
+            );
+        }
+        let ci = cursor_info(ctx, 0x10000, 1);
+        call(ctx, "cursorinfo_wrap0", |c| {
+            SetConsoleCursorInfo(c, out, ci)
+        });
+        let ci = cursor_info(ctx, 100, 1);
+        assert!(SetConsoleCursorInfo(ctx, out, ci));
         {
             let con = console();
             let con = con.as_ref().unwrap();

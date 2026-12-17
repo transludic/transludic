@@ -16,33 +16,123 @@ pub fn CreateSolidBrush(_ctx: &mut Context, color: COLORREF) -> HGDIOBJ {
     gdi32::lock().objects.add(Object::Brush(Brush(color)))
 }
 
+// Wine: dlls/win32u/brush.c NtGdiCreatePatternBrushInternal -> create_brush (BS_PATTERN): NULL
+// for a handle that isn't a bitmap; else the bitmap's image is copied (gdi32::pattern_brush).
 #[win32_derive::dllexport]
-pub fn CreatePatternBrush(_ctx: &mut Context, _hbm: HBITMAP) -> HGDIOBJ {
-    gdi32::lock()
-        .objects
-        .add(Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))))
+pub fn CreatePatternBrush(ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
+    gdi32::pattern_brush(&ctx.memory, hbm)
 }
 
-fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
-    let pixels = kernel32::lock()
+/// A w x h bitmap of 32-bit pixels on the process heap; NULL when its size overflows
+/// (ERROR_INVALID_PARAMETER) or the heap can't hold it (ERROR_NOT_ENOUGH_MEMORY). Wine:
+/// dlls/win32u/bitmap.c NtGdiCreateBitmap's stride * height overflow check and calloc failure
+/// (issue 1005: w * h * 4 wrapped in 32 bits, a 4-byte block for a huge bitmap).
+pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
+    new_bitmap_of(ctx, w, h, 32)
+}
+
+/// A w x h device bitmap of `bpp` (1, 4, 8, 16, 24 or 32) bits a pixel, black. 32 bits: our
+/// RGBA surface layout (as new_bitmap). Other depths keep Windows' layout, rows top-down
+/// (Wine: NtGdiCreateBitmap keeps the requested depth, its bits get_dib_stride rows, which
+/// GetBitmapBits hands out get_bitmap_stride wide; issue 1483). One of 1, 4 or 8 bits has
+/// Wine's default colour table (palette.rs default_color_table); blits from a 1-bit one take
+/// the destination DC's colours (ddb_bits.rs blit_source).
+pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITMAP {
+    // Wine: get_dib_stride, rows padded to 4 bytes.
+    let stride = u64::from(w)
+        .saturating_mul(u64::from(bpp))
+        .saturating_add(31)
+        >> 5;
+    let size = stride
+        .checked_mul(4)
+        .and_then(|n| n.checked_mul(u64::from(h)))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n < 0x8000_0000);
+    let Some(size) = size else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    };
+    let Some(pixels) = kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, (w * h * 4).max(4));
-    gdi32::lock()
-        .new_bitmap_handle(Bitmap::new_simple(w, h, pixels))
-        .0
+        .try_alloc(&mut ctx.memory, size.max(4))
+    else {
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return HBITMAP::null();
+    };
+    // A new bitmap is black (Wine: dlls/win32u/bitmap.c NtGdiCreateBitmap callocs its bits):
+    // the block may be a deleted bitmap's, picture and all.
+    if !crate::guest::fill(
+        &mut ctx.memory,
+        pixels,
+        usize::try_from(size.max(4)).unwrap_or(usize::MAX),
+        0,
+    ) {
+        kernel32::lock().process_heap.free(&mut ctx.memory, pixels);
+        kernel32::set_last_error(8);
+        return HBITMAP::null();
+    }
+    let mut bitmap = Bitmap::new_simple(w, h, pixels);
+    if bpp != 32 {
+        bitmap.bit_count = bpp;
+        bitmap.bgrx = true;
+        bitmap.palette = super::palette::default_color_table(bpp);
+    }
+    let h = gdi32::lock().new_bitmap_handle(bitmap).0;
+    gdi32::note_heap_pixels(h, pixels); // (freed by DeleteObject: issue 1007)
+    h
 }
 
-/// Monochrome and device bitmaps (patterns, icons): their contents aren't needed.
+/// Device bitmaps of the depth asked for (1, 4, 8, 16, 24 or 32 bits; 32 in our RGBA layout).
+/// Initial bits are set as SetBitmapBits sets them (ddb_bits.rs). Wine: dlls/gdi32/objects.c
+/// CreateBitmap and dlls/win32u/bitmap.c NtGdiCreateBitmap (issue 1483: every depth was made
+/// 32-bit, so GetObject described 1-bit bitmaps as 32-bit and bitmap.c aborted).
 #[win32_derive::dllexport]
 pub fn CreateBitmap(
     ctx: &mut Context,
     nWidth: i32,
     nHeight: i32,
-    _nPlanes: u32,
-    _nBitCount: u32,
-    _lpBits: u32,
+    nPlanes: u32,
+    nBitCount: u32,
+    lpBits: u32,
 ) -> HBITMAP {
-    new_bitmap(ctx, nWidth.max(1) as u32, nHeight.max(1) as u32)
+    // Wine: dlls/gdi32/objects.c CreateBitmap: a 0 width or height is the default 1x1 bitmap;
+    // dlls/win32u/bitmap.c NtGdiCreateBitmap: past 0x7ffffff is ERROR_INVALID_PARAMETER, a
+    // negative size is taken as its magnitude. (gdi32 tests bitmap.c test_bitmap.)
+    if nWidth == 0 || nHeight == 0 {
+        return gdi32::default_bitmap();
+    }
+    if nWidth > 0x7ff_ffff || nHeight > 0x7ff_ffff {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    // NtGdiCreateBitmap: one plane only; a depth Windows doesn't have rounds up to the next
+    // of 1, 4, 8, 16, 24, 32, past 32 is ERROR_INVALID_PARAMETER.
+    let bpp: u8 = match nBitCount {
+        1 => 1,
+        0..=4 => 4,
+        5..=8 => 8,
+        9..=16 => 16,
+        17..=24 => 24,
+        25..=32 => 32,
+        _ => 0,
+    };
+    if nPlanes != 1 || bpp == 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    let (w, h) = (nWidth.unsigned_abs(), nHeight.unsigned_abs());
+    let hbm = new_bitmap_of(ctx, w, h, bpp);
+    if lpBits != 0 && !hbm.is_null() {
+        // NtGdiCreateBitmap: NtGdiSetBitmapBits(height * bmWidthBytes).
+        let count = super::ddb_bits::bitmap_stride(w, bpp).saturating_mul(h);
+        super::ddb_bits::set_bitmap_bits(
+            ctx,
+            hbm,
+            i32::try_from(count).unwrap_or(i32::MAX),
+            lpBits,
+        );
+    }
+    hbm
 }
 
 #[win32_derive::dllexport]
@@ -95,7 +185,7 @@ pub fn CreateDIBitmap(
 #[win32_derive::dllexport]
 pub fn CreateDIBSection(
     ctx: &mut Context,
-    _hdc: HDC,
+    hdc: HDC,
     pbmi: Ptr<u8>,
     usage: u32,
     ppvBits: Ptr<u32>,
@@ -128,9 +218,6 @@ pub fn CreateDIBSection(
             return HBITMAP::null();
         }
     }
-    if usage != 0 {
-        log::warn!("CreateDIBSection: palette usage {usage}");
-    }
     let Some((mut bitmap, _)) = ctx
         .memory
         .bytes
@@ -139,6 +226,12 @@ pub fn CreateDIBSection(
     else {
         return HBITMAP::null();
     };
+    if usage == DIB_PAL_COLORS && info.bit_count <= 8 {
+        let Some(table) = pal_colors_table(ctx, hdc, pbmi.addr, &info) else {
+            return HBITMAP::null();
+        };
+        bitmap.palette = table;
+    }
     // The bits: zeroed, or NULL when they can't be had (Wine: dib.c NtGdiCreateDIBSection's
     // "goto error" when the section or memory isn't there). Sizes are reckoned in 64 bits, so a
     // huge width or height is refused rather than wrapping.
@@ -182,16 +275,90 @@ pub fn CreateDIBSection(
     gdi32::lock().new_bitmap_handle(bitmap).0
 }
 
+/// A DIB_PAL_COLORS colour table: each of the header's WORD indices (biClrUsed of them, 0
+/// meaning all, at most 1 << biBitCount) is the colour of that entry of `hdc`'s selected
+/// palette (modulo the entries read), the rest of the 1 << biBitCount entries black. None (the
+/// DIB isn't made) for a DC without a palette or a palette without entries. Wine:
+/// dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo (the count), fill_color_table_from_pal_colors.
+fn pal_colors_table(
+    ctx: &mut Context,
+    hdc: HDC,
+    pbmi: u32,
+    info: &DibHeader,
+) -> Option<Box<[gdi32::COLORREF]>> {
+    const OBJ_PAL: u32 = 5;
+    let max = 1usize.checked_shl(u32::from(info.bit_count))?;
+    let clr_used = if info.header_size >= 40 {
+        ctx.memory.read::<u32>(pbmi.wrapping_add(32)) as usize
+    } else {
+        0
+    };
+    let colors = if clr_used == 0 {
+        max
+    } else {
+        clr_used.min(max)
+    };
+    let hpal = gdi32::GetCurrentObject(ctx, hdc, OBJ_PAL);
+    let entries = match gdi32::lock().objects.get(hpal) {
+        Some(gdi32::Object::Palette(e)) => e.iter().take(colors).copied().collect::<Vec<u32>>(),
+        _ => return None,
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let indices = crate::guest::bytes(
+        &ctx.memory,
+        pbmi.wrapping_add(info.header_size),
+        colors.checked_mul(2)?,
+    )?;
+    let mut table = vec![gdi32::COLORREF::default(); max];
+    for (k, t) in table.iter_mut().take(colors).enumerate() {
+        let at = |n: usize| {
+            k.checked_mul(2)
+                .and_then(|o| o.checked_add(n))
+                .and_then(|o| indices.get(o))
+                .copied()
+                .unwrap_or(0)
+        };
+        let i = usize::from(u16::from_le_bytes([at(0), at(1)]));
+        let e = entries
+            .get(i.checked_rem(entries.len()).unwrap_or(0))
+            .copied()
+            .unwrap_or(0);
+        *t = gdi32::COLORREF::from_rgb(e as u8, (e >> 8) as u8, (e >> 16) as u8);
+    }
+    Some(table.into_boxed_slice())
+}
+
+/// Whether a ternary raster operation reads the source. Wine: dlls/win32u/bitblt.c
+/// rop_uses_src.
+pub(crate) fn rop_uses_src(rop: u32) -> bool {
+    rop.wrapping_shr(2) & 0x33_0000 != rop & 0x33_0000
+}
+
+/// PatBlt. Wine: dlls/win32u/bitblt.c NtGdiPatBlt (a rop that reads the source is FALSE, an
+/// unknown DC FALSE; the corners go through the mapping mode, lp_to_dp) and dlls/win32u/dibdrv/
+/// graphics.c dibdrv_PatBlt: the ternary rop is the binary one it is without the source
+/// (get_rop2_from_rop), and the rectangle (either corner first) is filled with the DC's brush
+/// under it, clipped to the bitmap (fill.rs; hatched and pattern brushes faked there).
 #[win32_derive::dllexport]
-pub fn PatBlt(
-    _ctx: &mut Context,
-    _hdc: HDC,
-    _x: i32,
-    _y: i32,
-    _w: i32,
-    _h: i32,
-    _rop: u32,
-) -> bool {
+pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
+    if rop_uses_src(rop) {
+        return false;
+    }
+    let Some((p0, p1)) = gdi32::lock().dcs.get(hdc).map(|dc| {
+        (
+            dc.mapping.lp_to_dp(crate::POINT { x, y }),
+            dc.mapping.lp_to_dp(crate::POINT {
+                x: x.saturating_add(w),
+                y: y.saturating_add(h),
+            }),
+        )
+    }) else {
+        return false;
+    };
+    let rop2 = gdi32::fill::rop2_from_rop3(rop);
+    gdi32::fill::fill_rect(&mut ctx.memory, hdc, (p0.x, p0.y, p1.x, p1.y), rop2);
     true
 }
 
@@ -462,6 +629,9 @@ mod dib_tests {
                 let ctx = &mut ctx;
                 kernel32::mappings().set_limit(64 << 20);
                 let (bi, pbits) = (0x1_0000u32, 0x2_0000u32);
+                // test_dib_formats passes GetDC(0): a DC with the default palette, which
+                // DIB_PAL_COLORS needs (a NULL DC has none: no section).
+                let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
                 for bpp in [0u16, 1, 2, 4, 8, 15, 16, 24, 32, 33, 64] {
                     for planes in [0u16, 1, 2, 4, 16, 64] {
                         for compr in 0..8u32 {
@@ -481,7 +651,7 @@ mod dib_tests {
                                 ctx.memory.write::<u32>(pbits, 0xdead_beef);
                                 let h = CreateDIBSection(
                                     ctx,
-                                    HDC::null(),
+                                    hdc,
                                     Ptr::new(bi),
                                     format,
                                     Ptr::new(pbits),
@@ -527,3 +697,7 @@ mod dib_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "create_bitmap_tests.rs"]
+mod create_bitmap_tests;

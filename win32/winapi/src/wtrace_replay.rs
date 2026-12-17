@@ -918,13 +918,26 @@ fn guest_str(ctx: &mut Context, at: u32, s: &str) -> u32 {
     at
 }
 
+/// A setup name the oracle recorded as its bytes decoded as Latin-1 (tools/wtrace/seqs.py), back
+/// to those bytes, with a NUL, at `at` (an ANSI name for the A functions: "Uvwxy\u{d9}" is the
+/// byte 0xD9, not its UTF-8).
+fn guest_latin1(ctx: &mut Context, at: u32, s: &str) -> u32 {
+    for (k, c) in s.chars().chain(['\0']).enumerate() {
+        ctx.memory
+            .write::<u8>(at + k as u32, u8::try_from(u32::from(c)).unwrap_or(b'?'));
+    }
+    at
+}
+
 /// A sequence's setup, as the oracle driver makes it: files in a fresh current directory and keys
 /// and values under a fresh HKCU\Software\wtrace\s<n> (made through our own advapi32, as the
 /// driver makes Wine's through Wine's). None: something couldn't be made (the sequence is pending).
 fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> Option<u32> {
     let dir = base.join(format!("s{n}"));
     std::fs::create_dir_all(&dir).ok()?;
-    host::fs::set_current_dir(&dir).ok()?;
+    // Through kernel32, so a sequence's relative paths use it even after an earlier one's
+    // SetCurrentDirectory set kernel32's current directory.
+    crate::kernel32::change_dir(&dir).ok()?;
     for f in setup.get("files").arr() {
         let path = dir.join(f.get("name").str());
         if matches!(f.get("dir"), J::Bool(true)) {
@@ -947,7 +960,7 @@ fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> 
     }
     let root = ctx.memory.read::<u32>(out);
     let make_key = |ctx: &mut Context, path: &str| -> Option<u32> {
-        let p = guest_str(ctx, 0x6000, path);
+        let p = guest_latin1(ctx, 0x6000, path);
         let r = call_builtin(
             ctx,
             "advapi32!RegCreateKeyExA",
@@ -960,7 +973,7 @@ fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> 
     }
     for v in setup.get("values").arr() {
         let key = make_key(ctx, v.get("key").str())?;
-        let name = guest_str(ctx, 0x6000, v.get("name").str());
+        let name = guest_latin1(ctx, 0x6000, v.get("name").str());
         let ty = v.get("type").num()? as u32;
         let data = value_data(ty, v.get("size").num()? as usize);
         for (k, &b) in data.iter().enumerate() {
@@ -1479,5 +1492,23 @@ fn winmm() {
         concat!(module_path!(), "::winmm"),
         "winmm",
         include_str!("../tests/wtrace/winmm.json"),
+    );
+}
+
+#[test]
+fn d3dx9_33() {
+    replay_test(
+        concat!(module_path!(), "::d3dx9_33"),
+        "d3dx9_33",
+        include_str!("../tests/wtrace/d3dx9_33.json"),
+    );
+}
+
+#[test]
+fn msvcr71() {
+    replay_test(
+        concat!(module_path!(), "::msvcr71"),
+        "msvcr71",
+        include_str!("../tests/wtrace/msvcr71.json"),
     );
 }

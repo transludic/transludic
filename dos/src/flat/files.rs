@@ -140,6 +140,12 @@ impl Files {
     /// Open (mode: 0 read, 1 write, 2 both) or create (truncating) a file: the handle, or a
     /// DOS error code.
     pub fn open(&mut self, path: &str, mode: u8, create: bool) -> Result<u16, u16> {
+        // Access modes 3-7 (bits 0-2) are reserved: invalid access code, 0Ch (RBIL INT
+        // 21/AH=3Dh; issue 902).
+        if !create && mode & 7 >= 3 {
+            log::warn!("dos: open {path:?}: access mode {} is invalid", mode & 7);
+            return Err(0x0c);
+        }
         if let Some(p) = self.provider.as_mut() {
             let Some(data) = p(path) else {
                 log::info!("dos: open {path:?}: not among the supplied files");

@@ -28,6 +28,10 @@ pub struct State {
     pub static_tls: Vec<kernel32::TlsTemplate>,
     pub dlls: Box<dyn kernel32::DLLs>,
     pub objects: Handles<Object>,
+    /// host::time_ns at init_state: the process's start (msvcrt's clock counts from it).
+    pub start_ns: u64,
+    /// PEB->LdrData (ldr.rs), 0 before init_process.
+    pub ldr_data: u32,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -46,7 +50,13 @@ pub fn image_base() -> Option<u32> {
     STATE.lock().ok()?.as_ref().map(|s| s.image_base)
 }
 
+/// host::time_ns when the process started (init_state), or `None` before init_state.
+pub fn start_ns() -> Option<u64> {
+    STATE.lock().ok()?.as_ref().map(|s| s.start_ns)
+}
+
 pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
+    super::hlocal::reset(); // (a new process heap: no moveable blocks)
     let mut state = STATE.lock().unwrap();
     *state = Some(State {
         image_base,
@@ -56,12 +66,17 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         command_line: Default::default(),
         environ: Default::default(),
         next_thread_id: 2,
-        tls_used: 0,
+        // Slot 0 is reserved: ntdll marks it used at startup (Wine: dlls/ntdll/loader.c
+        // LdrInitializeThunk, RtlSetBits(peb->TlsBitmap, 0, 1)), so TlsAlloc never returns 0 and
+        // TlsGetValue(0) stays NULL (kernel32 tests thread.c test_reserved_tls).
+        tls_used: 1,
         tebs: Vec::new(),
         names: HashMap::default(),
         static_tls: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
         objects: Handles::new(0x1000),
+        start_ns: host::host().time_ns(),
+        ldr_data: 0,
     });
 }
 

@@ -30,9 +30,23 @@ pub enum Stat {
     Presented,
     /// Presents skipped because the page showed nothing new since the last.
     Unchanged,
+    /// Frames the host didn't take (the web page busy: Surface::post_indexed, issue 1916), each
+    /// owed to the next periodic present.
+    Refused,
     /// Idle waits (idle.rs) and their total time in microseconds.
     Waits,
     WaitUs,
+    /// Runs of the program's real-mode code: DPMI 0300h-0302h, reflected IRQs.
+    RmCall,
+    RmIrq,
+    /// Writes to the Sound Blaster's DSP (2x Ch) and to the OPL (388h-38Bh, 2x0h-2x3h, 2x8h-2x9h).
+    Dsp,
+    Opl,
+    /// Poll idle waits (idle.rs) and their total time in microseconds.
+    IdleWaits,
+    IdleUs,
+    /// Memory spins found (idle.rs memory_spin), each followed by a wait for an interrupt.
+    Spins,
     Count,
 }
 
@@ -51,8 +65,16 @@ const NAMES: [&str; Stat::Count as usize] = [
     "drawn",
     "presented",
     "unchanged",
+    "refused",
     "waits",
     "wait_us",
+    "rmcall",
+    "rmirq",
+    "dsp",
+    "opl",
+    "iwaits",
+    "iwait_us",
+    "spins",
 ];
 
 static COUNTS: [AtomicU32; Stat::Count as usize] =
@@ -93,6 +115,11 @@ pub fn log(now_ms: u32) {
     for (c, name) in COUNTS.iter().zip(NAMES) {
         let v = c.swap(0, Ordering::Relaxed);
         line.push_str(&format!(" {name}={v}"));
+    }
+    // Guest byte accesses the VGA planes took (mode X; runtime vga_planar), with the feature.
+    if runtime::vga_planar::HOOKED {
+        let (r, w) = runtime::vga_planar::take_counts();
+        line.push_str(&format!(" planar_rd={r} planar_wr={w}"));
     }
     log::info!("{line}");
 }

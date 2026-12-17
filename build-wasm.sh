@@ -52,13 +52,27 @@ guest_feature() {
         dxp_prog) echo "-F runtime/guest-256m" ;;
         # Duke Nukem 3D: its heap ends near 14 MB (duke3d/NOTES.md).
         duk_prog) echo "-F runtime/guest-64m" ;;
+        # The DOS demos (deusex-web demosweb/demos.sh): dos::flat's heap ends at the VBE framebuffer
+        # (LFB_BASE, 56 MB), which a 64 MB guest still holds; the real-mode ones (foa, gk1) use 1 MB.
+        sam_prog|ihnm_prog|sw_prog|foa_prog|ewj_prog|xcm_prog|gk1_prog|ssk_prog) echo "-F runtime/guest-64m" ;;
         # Hitman: Blood Money: its guest top reaches 643 MB (deusex-web hitmanbm/NOTES.md).
         hbm_prog) echo "-F runtime/guest-768m" ;;
+        # The Blood Money demo hybrid (deusex-web hbmdemo/NOTES.md): the same exe, M00 only.
+        hbmd_prog) echo "-F runtime/guest-768m" ;;
         # The Prey demo: its guest top is 240 MB in game/roadhouse (natively), gamex86.dll at its
         # preferred 0x10000000 (deusex-web prey/NOTES.md); host.ts gives it 832 MB.
         prey_prog) echo "-F runtime/guest-512m" ;;
         # The StarCraft demo: its guest top is 82 MB in the first mission (deusex-web starcraft/NOTES.md).
         sc_prog) echo "-F runtime/guest-128m" ;;
+        # The Curse of Monkey Island demo: its guest top is 65 MB through the intro and the hold scene
+        # (deusex-web comidemo); the default 1 GB guest made a 1 GB wasm memory minimum.
+        comi_prog) echo "-F runtime/guest-128m" ;;
+        # The Oddworld: Abe's Oddysee demo: its guest top is 50 MB into the first level (deusex-web
+        # abedemo, native run r1); the default 1 GB guest made a 1 GB wasm memory minimum.
+        abe_prog) echo "-F runtime/guest-128m" ;;
+        # The Oddworld: Abe's Exoddus demo, the same engine: its guest top is 48-64 MB through the
+        # menus, the prophecy movie and the first level (deusex-web exoddusdemo, native runs a1..inp3).
+        exo_prog) echo "-F runtime/guest-128m" ;;
         # The Halo Trial: its game state is at a fixed 0x4BAD0000-0x4D610000, reached through a
         # 512 MB guest with the address fold (runtime guest-fold; deusex-web halo/translate.sh
         # translates with TC_FOLD_LOW=1, the stack unmasked): CPU within ~2.5% of a 1280 MB

@@ -2,9 +2,9 @@
 path = "win32/winapi/src/d3dx9_27/shader.rs"
 class = "wine-port"
 scope = "file"
-functions = ["ctab block"]
+functions = []
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/d3dx9_36/shader.c", "wine-12.0-rc1 dlls/d3dx9_36/shader.c ID3DXConstantTable (ctab block; moves to d3dx9_27/ctab.rs on sysdll's follow-up)"]
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/shader.c (the bytecode helpers, profiles, semantics; its ID3DXConstantTable is ctab.rs)"]
 introduced_by = ["de6a74ae"]
 found_by = "header"
 status = "tainted"

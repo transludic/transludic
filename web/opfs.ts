@@ -25,6 +25,22 @@
 //   for another. When the program starts reading a set's pieces (a level load), the rest of that
 //   set comes at once, in parallel. Once it's all here, the program runs offline.
 
+
+/** A read's waits for the network; `local`: none allowed (read's WOULD_WAIT). */
+interface Wait { net: boolean; outside: boolean; local?: boolean }
+/** A local read (`read`) that would have waited for a download: the host's answer 3. */
+export const WOULD_WAIT = 3;
+
+/** Where `fetch` reads to: the length of a read, nothing copied (a fetch waits for the pieces
+ * that aren't here; a view of the whole read would be a buffer that size). */
+class Sink {
+  constructor(readonly length: number) {}
+  set(_data: Uint8Array, _at?: number): void {}
+  subarray(begin: number, end = this.length): Sink {
+    return new Sink(Math.max(0, Math.min(end, this.length) - begin));
+  }
+}
+type Into = Uint8Array | Sink;
 import { diag } from "./diag.js";
 
 type Dir = FileSystemDirectoryHandle;
@@ -141,6 +157,8 @@ interface Flight {
   aborted: boolean;
   /** A whole file (not a chunk). */
   whole: boolean;
+  /** `data` has settled: reading it waits for nothing (a local read takes it). */
+  done?: boolean;
 }
 /** A piece to fetch: chunk `n` of `path` (-1: whole), for working set `set` (-1: the fill's rest). */
 interface Job {
@@ -174,7 +192,10 @@ export class ProgramFiles {
   private have = new Set<string>();
   /** The browser can write OPFS files here (WebKitGTK's workers can't: no createWritable or
    * createSyncAccessHandle), so downloads are stored, not kept in memory. */
-  private canStore = "createWritable" in FileSystemFileHandle.prototype || "createSyncAccessHandle" in FileSystemFileHandle.prototype;
+  private canStore = typeof FileSystemFileHandle !== "undefined" &&
+    ("createWritable" in FileSystemFileHandle.prototype || "createSyncAccessHandle" in FileSystemFileHandle.prototype);
+  /** Why the browser gave no storage, where it gave none (open): the files are in memory. */
+  ephemeral: string | undefined;
   /** Per file read in parts: where its recent reads ended, the most recently read last. */
   private readers = new Map<string, Reader[]>();
   /** Chunks to fetch ahead, in order, and how many fetches of them are under way. */
@@ -257,14 +278,25 @@ export class ProgramFiles {
    * files ([path, size, hash, URL]) from elsewhere. `reset` deletes what it wrote and the
    * downloads. Problems are reported through `log`. */
   static async open(name: string, index: string, base: string, reset: boolean, log: (text: string) => void, extra: [string, number, string, string][] = []) {
-    const root = await navigator.storage.getDirectory();
-    if (reset) {
-      // Fails while another tab of the program has its files open.
-      await root.removeEntry(name, { recursive: true }).catch((e) => {
-        if (e?.name !== "NotFoundError") log(`Couldn't delete the saved files and downloads (${e}): close other tabs running the game.\n`);
-      });
+    // Without OPFS (Safari's and WebKit's private browsing: getDirectory fails with UnknownError,
+    // issue 1598) the program's files live in memory for this session: what it writes is kept
+    // until the page closes, downloads in the bounded memory cache, and there's no fill.
+    let dir: Dir;
+    let ephemeral: string | undefined;
+    try {
+      const root = await navigator.storage.getDirectory();
+      if (reset) {
+        // Fails while another tab of the program has its files open.
+        await root.removeEntry(name, { recursive: true }).catch((e) => {
+          if (e?.name !== "NotFoundError") log(`Couldn't delete the saved files and downloads (${e}): close other tabs running the game.\n`);
+        });
+      }
+      dir = await root.getDirectoryHandle(name, { create: true });
+    } catch (e) {
+      ephemeral = String(e);
+      log(`This browser gives the page no storage (${ephemeral}; private browsing?): saves last only until the page closes.\n`);
+      dir = new MemDir() as unknown as Dir;
     }
-    const dir = await root.getDirectoryHandle(name, { create: true });
     // The index is what says a file changed: never an old copy of it.
     // A row's optional fourth element: where the file is, relative to the program's files (a file
     // the site keeps once for every program, e.g. ../shared/fonts/<hash>/tahoma.ttf, which the
@@ -290,8 +322,10 @@ export class ProgramFiles {
       await dir.getDirectoryHandle("cache", { create: true }),
       log,
     );
-    const proto = FileSystemFileHandle.prototype;
-    if (!("createWritable" in proto) && !("createSyncAccessHandle" in proto)) log("This browser can't save files: saves won't be kept.\n");
+    if (ephemeral !== undefined) {
+      files.canStore = false;
+      files.ephemeral = ephemeral;
+    } else if (!files.canStore) log("This browser can't save files: saves won't be kept.\n");
     await files.migrate(dir);
     await files.prune();
     for (const [path, size] of await listFiles(files.files)) files.written.set(path, size);
@@ -307,13 +341,18 @@ export class ProgramFiles {
   }
 
   /** Fill `into` (a view of the program's memory) with the file at `path` from `offset`; false
-   * if there's no such file or it's shorter. */
-  async read(path: string, into: Uint8Array, offset = 0): Promise<boolean> {
+   * if there's no such file or it's shorter. `local`: WOULD_WAIT instead of waiting for a
+   * download (the program's thread waits for it with its turn handed over, `fetch`, and reads
+   * again: issue 1880); what it needs is asked for meanwhile, `into` may be part filled. */
+  async read(path: string, into: Into, offset = 0, local = false): Promise<boolean | typeof WOULD_WAIT> {
     const begin = performance.now();
-    const wait = { net: false, outside: false };
+    const wait: Wait = { net: false, outside: false, local };
     let ok = false;
     try {
       ok = await this.readInto(path, into, offset, wait);
+    } catch (e) {
+      if (e !== WOULD_WAIT) throw e;
+      return WOULD_WAIT;
     } finally {
       const now = performance.now();
       const ms = now - begin;
@@ -342,6 +381,17 @@ export class ProgramFiles {
     return ok;
   }
 
+  /** Wait until `len` bytes of `path` from `offset` (all of it: undefined) are here, as a read
+   * would (the host's fetch_file, before its local read: see `read`). */
+  async fetch(path: string, offset: number, len?: number): Promise<boolean> {
+    // (The program's own files, and those read from the server each time, wait for nothing here:
+    // the read that follows reads them.)
+    const entry = this.index.get(path);
+    if (this.written.has(path) || (entry && !entry.hash)) return true;
+    const size = len ?? (entry?.size ?? 0) - offset;
+    return (await this.read(path, new Sink(Math.max(0, size)), offset)) === true;
+  }
+
   /** How long the program has been waiting on the network (ms; 0: it isn't). */
   waitingMs(): number {
     return this.waitingSince === undefined ? 0 : performance.now() - this.waitingSince;
@@ -349,7 +399,9 @@ export class ProgramFiles {
 
   /** The read `wait` waits on the network (stats, the loading indicator, the fill's pause). Fill
    * downloads with much still to come make way. */
-  private netWait(wait: { net: boolean; outside: boolean }, outside = false) {
+  private netWait(wait: Wait, outside = false) {
+    // (Before the wait's stats: a local read waits for nothing.)
+    if (wait.local) throw WOULD_WAIT;
     if (outside && !wait.outside) {
       wait.outside = true;
       this.outsideNow++;
@@ -523,6 +575,7 @@ export class ProgramFiles {
    * now and then. */
   async downloadAll(progress: (have: number, total: number) => void): Promise<{ have: number; total: number; failed: string[] }> {
     // (WebKitGTK: neither, so nothing downloaded could be kept.)
+    if (this.ephemeral !== undefined) throw new Error("this browser gives the page no storage (private browsing?): open it in a normal window to play offline");
     if (!this.canStore) throw new Error("this browser can't store files (no createWritable or createSyncAccessHandle)");
     this.fill.started = true;
     this.stats.fill.started = true;
@@ -770,8 +823,19 @@ export class ProgramFiles {
           const drops = (this.wholeDrops.get(path) ?? 0) + 1;
           this.wholeDrops.set(path, drops);
           if (drops >= WHOLE_RETRIES || (this.wire.get(path) ?? entry.size) > entry.size * 0.75) this.chunksOnly.add(path);
-          if (job.set < 0 && this.chunksOnly.has(path)) {
-            for (let k = this.chunks(entry) - 1; k >= 0; k--) if (!this.here(entry, k)) queue.unshift({ path, entry, n: k, set: -1 });
+          // (A set's job for the whole file (the set listed it whole) too: its chunks become the
+          // set's pieces, or the set would fetch it whole from byte 0 at every drop, issue 961.
+          // A set's chunk job fetched whole here (wholeFirst) is queued again as it is, a chunk.)
+          if (job.n < 0 && this.chunksOnly.has(path)) {
+            const set = job.set >= 0 ? this.sets[job.set]! : undefined;
+            for (let k = this.chunks(entry) - 1; k >= 0; k--) {
+              if (this.here(entry, k)) continue;
+              queue.unshift({ path, entry, n: k, set: job.set });
+              if (set) {
+                set.left++;
+                this.setOf.set(this.pieceName(entry, k), job.set);
+              }
+            }
             return;
           }
         }
@@ -820,7 +884,7 @@ export class ProgramFiles {
     this.pump();
   }
 
-  private async readInto(path: string, into: Uint8Array, offset: number, wait: { net: boolean; outside: boolean }): Promise<boolean> {
+  private async readInto(path: string, into: Into, offset: number, wait: Wait): Promise<boolean> {
     this.stats.reads++;
     const end = offset + into.length;
     if (this.written.has(path)) {
@@ -838,7 +902,9 @@ export class ProgramFiles {
     const entry = this.index.get(path);
     if (!entry || end > entry.size) return false;
     if (!entry.hash) {
-      // Not in the index's cacheable form: from the server each time.
+      // Not in the index's cacheable form: from the server each time (also a local read: a
+      // fetch first would download it twice).
+      wait.local = false;
       this.netWait(wait);
       const got = await this.rawRange(path, entry, offset, into.length);
       if (!got) return false;
@@ -887,11 +953,11 @@ export class ProgramFiles {
   /** Fill `into` from the download `name` (`size` bytes) at `at`, from memory or cache/, waiting
    * for it if it's being downloaded; false if it isn't here. A whole file the fill is downloading,
    * with much still to come, isn't waited for (the program reads its chunks instead). */
-  private async readLocal(name: string, size: number, into: Uint8Array, at: number, wait: { net: boolean; outside: boolean }): Promise<boolean> {
+  private async readLocal(name: string, size: number, into: Into, at: number, wait: Wait): Promise<boolean> {
     const pending = this.inflight.get(name);
     if (pending && !pending.aborted && !(pending.cls === "fill" && pending.total - pending.got > WAIT_FILL_MAX && size >= CHUNKED)) {
       pending.cls = "fg";
-      this.netWait(wait);
+      if (!pending.done) this.netWait(wait);
       const data = await pending.data.catch(() => undefined);
       if (data) {
         into.set(data.subarray(at, at + into.length));
@@ -907,6 +973,8 @@ export class ProgramFiles {
       return true;
     }
     if (!this.have.has(name)) return false;
+    // (A fetch: it's here.)
+    if (into instanceof Sink) return true;
     return this.readCached(name, size, into, at);
   }
 
@@ -942,6 +1010,7 @@ export class ProgramFiles {
       })
       .finally(() => {
         if (counted) this.stats.fgInflight--;
+        flight.done = true;
       });
     this.inflight.set(name, flight);
     const stored: Promise<boolean> = flight.data
@@ -962,7 +1031,7 @@ export class ProgramFiles {
   private keepWhole(path: string, entry: Entry, d: Uint8Array) {
     const name = entry.hash!;
     if (this.have.has(name) || this.storing.has(name)) return;
-    const flight: Flight = { data: Promise.resolve(d), cls: "fg", abort: new AbortController(), got: d.length, total: d.length, aborted: false, whole: true };
+    const flight: Flight = { data: Promise.resolve(d), cls: "fg", abort: new AbortController(), got: d.length, total: d.length, aborted: false, whole: true, done: true };
     if (!this.inflight.has(name)) this.inflight.set(name, flight);
     const stored: Promise<boolean> = this.keepDownload(path, entry, -1, d, true)
       .catch(() => false)
@@ -1082,7 +1151,7 @@ export class ProgramFiles {
         const d = await carrier;
         if (d) return d;
       }
-      for (let attempt = 1, failed = 0; ; attempt++) {
+      for (let attempt = 1, failed = 0, shortBodies = 0; ; attempt++) {
         if (flight?.aborted) return undefined;
         let status = 0;
         const dog = watchdog(flight?.abort.signal);
@@ -1134,6 +1203,21 @@ export class ProgramFiles {
           }
           const data = await read;
           if (!data) return undefined;
+          if (range && status !== 200 && data.length !== len) {
+            // A body cut short (a proxy or CDN dropping the connection) says nothing about Range
+            // for other files: tried again, then this file whole if that fits, as a body that
+            // fails (below). Giving Range up for good fetched every big file whole (issue 960).
+            // (Not counted: what's kept is the retry's.)
+            console.warn(`read ${path} (${range}): ${data.length} bytes (HTTP ${status}), not ${len}`);
+            shortBodies++;
+            // A file too big to fetch whole that keeps coming short: Range given up as before,
+            // rather than a read that fails and ends the program.
+            if (shortBodies >= 4 && entry.size > WHOLE_MAX) {
+              this.giveUpRange(`${path}: ${data.length} bytes for ${range}, ${shortBodies} times`);
+              return this.download(path, entry, -1, flight, cls);
+            }
+            throw new Error(`${data.length} bytes for ${range}`);
+          }
           this.stats.fetched += data.length;
           this.stats.requests++;
           if (cls === "fill") {
@@ -1149,10 +1233,8 @@ export class ProgramFiles {
             return data;
           }
           if (data.length !== len) {
-            console.warn(`read ${path}${range ? ` (${range})` : ""}: ${data.length} bytes (HTTP ${status}), not ${len}`);
-            if (!range) return undefined;
-            this.giveUpRange(`${path}: ${data.length} bytes for ${range}`);
-            return this.download(path, entry, -1, flight, cls);
+            console.warn(`read ${path}: ${data.length} bytes (HTTP ${status}), not ${len}`);
+            return undefined;
           }
           return data;
         } catch (e) {
@@ -1267,7 +1349,7 @@ export class ProgramFiles {
     // A file read without a handle because another tab held it: ask again now and then.
     const refused = this.refused.get(name);
     if (source instanceof File && refused !== undefined && performance.now() - refused > 2000) source = undefined;
-    source ??= await this.openCached(name, size);
+    source ??= await this.openOnce(name, size);
     if (!source) return false;
     this.open.delete(name); // most recently used: last
     this.open.set(name, source);
@@ -1306,6 +1388,19 @@ export class ProgramFiles {
     }
     return true;
   }
+
+  /** openCached, one at a time per download: reads of it meanwhile (the program's threads read
+   * with the turn handed over while they wait, issue 1880) share the open, so none opens a
+   * second handle (Safari's sync access handles are exclusive) or replaces one left unclosed. */
+  private openOnce(name: string, size: number): Promise<SyncHandle | File | undefined> {
+    let opening = this.opening.get(name);
+    if (!opening) {
+      opening = this.openCached(name, size).finally(() => this.opening.delete(name));
+      this.opening.set(name, opening);
+    }
+    return opening;
+  }
+  private opening = new Map<string, Promise<SyncHandle | File | undefined>>();
 
   /** A sync access handle on the download `name`, else the file; undefined if it's missing or
    * incomplete. */
@@ -1382,19 +1477,37 @@ export class ProgramFiles {
       const handle = await at.getFileHandle(name, { create: true });
       if (!("createWritable" in handle)) {
         const sync = await (handle as any).createSyncAccessHandle();
+        // Never truncate first (issue 957): a full disk would leave the previous save empty. Grow
+        // to the new length first (only that needs space, and the old bytes stay as they were),
+        // then overwrite, then cut a longer old file down; on any failure, back to the old
+        // length. (Awaited: Safari before 16.4 has getSize, truncate, flush and close return
+        // promises.)
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        let old: number | undefined;
         try {
-          sync.truncate(0);
-          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          old = (await sync.getSize()) as number;
+          if (bytes.length > old) await sync.truncate(bytes.length);
           if (sync.write(bytes, { at: 0 }) !== bytes.length) throw new Error("short write");
-          sync.flush();
+          if (bytes.length < old) await sync.truncate(bytes.length);
+          await sync.flush();
+        } catch (e) {
+          if (old !== undefined) await Promise.resolve().then(() => sync.truncate(old)).catch(() => {});
+          throw e;
         } finally {
-          sync.close();
+          // (A close that fails after a good write doesn't make it a failed save.)
+          await Promise.resolve().then(() => sync.close()).catch(() => {});
         }
         return true;
       }
       const writable = await handle.createWritable();
-      await writable.write(data as BufferSource);
-      await writable.close();
+      try {
+        await writable.write(data as BufferSource);
+        await writable.close();
+      } catch (e) {
+        // (An aborted writable leaves the file as it was.)
+        await writable.abort().catch(() => {});
+        throw e;
+      }
       return true;
     } catch (e) {
       console.error(`couldn't store ${path}: ${e}`);
@@ -1480,6 +1593,65 @@ async function parent(dir: Dir, path: string, create: boolean): Promise<[Dir, st
   const parts = path.split("/").filter(Boolean);
   for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create });
   return [dir, parts[parts.length - 1]!];
+}
+
+/** A file of MemDir: its bytes; written whole through createWritable (store). */
+class MemFile {
+  readonly kind = "file";
+  data = new Uint8Array(0);
+  constructor(readonly name: string) {}
+  async getFile(): Promise<File> {
+    return new File([this.data as BlobPart], this.name);
+  }
+  async createWritable() {
+    const parts: Uint8Array[] = [];
+    return {
+      write: async (d: BufferSource | string) => {
+        parts.push(typeof d === "string" ? new TextEncoder().encode(d) : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer, d.byteOffset, d.byteLength).slice() : new Uint8Array(d).slice());
+      },
+      close: async () => {
+        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+        let at = 0;
+        for (const p of parts) out.set(p, (at += p.length) - p.length);
+        this.data = out;
+      },
+      abort: async () => {},
+    };
+  }
+}
+
+/** A directory in memory, with the part of FileSystemDirectoryHandle this file uses: where the
+ * browser gives no OPFS (open). */
+class MemDir {
+  readonly kind = "directory";
+  private items = new Map<string, MemDir | MemFile>();
+  constructor(readonly name = "") {}
+  private get(name: string, kind: "file" | "directory", create: boolean | undefined) {
+    let h = this.items.get(name);
+    if (!h) {
+      if (!create) throw new DOMException(`${name} not found`, "NotFoundError");
+      this.items.set(name, (h = kind === "file" ? new MemFile(name) : new MemDir(name)));
+    } else if (h.kind !== kind) throw new DOMException(`${name} is not a ${kind}`, "TypeMismatchError");
+    return h;
+  }
+  async getDirectoryHandle(name: string, o: { create?: boolean } = {}) {
+    return this.get(name, "directory", o.create);
+  }
+  async getFileHandle(name: string, o: { create?: boolean } = {}) {
+    return this.get(name, "file", o.create);
+  }
+  async removeEntry(name: string, o: { recursive?: boolean } = {}) {
+    const h = this.items.get(name);
+    if (!h) throw new DOMException(`${name} not found`, "NotFoundError");
+    if (h instanceof MemDir && h.items.size && !o.recursive) throw new DOMException(`${name} is not empty`, "InvalidModificationError");
+    this.items.delete(name);
+  }
+  async *entries(): AsyncIterable<[string, MemDir | MemFile]> {
+    for (const e of [...this.items]) yield e;
+  }
+  async *keys(): AsyncIterable<string> {
+    for (const k of [...this.items.keys()]) yield k;
+  }
 }
 
 function entries(dir: Dir): AsyncIterable<[string, FileSystemHandle]> {

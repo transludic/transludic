@@ -71,9 +71,15 @@ mod tests {
             ));
             ctx.memory.write::<[u8; 2]>(0x2100, [0, 0]);
             ctx.memory.write::<[u32; 4]>(0x2200, [0, 0x2100, 0, 0]);
+            super::super::set_last_error(0xdead_beef);
+            let r = LoadModule(&mut ctx, 0x2000, 0x2200);
+            let err = super::super::GetLastError(&mut ctx);
             assert_eq!(
-                LoadModule(&mut ctx, 0x2000, 0x2200),
-                want("loadmodule_missing")
+                format!("ret={r} err={err}"),
+                probe
+                    .lines()
+                    .find_map(|l| l.strip_prefix("loadmodule_missing "))
+                    .unwrap()
             );
         });
     }

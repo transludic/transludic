@@ -16,7 +16,7 @@
 
 use crate::Context;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 /// A lifted replacement of the guest function at some address.
 pub type Lifted = fn(&mut Context) -> u32;
@@ -93,13 +93,17 @@ pub fn set_lift_enabled(on: bool) {
     LIFT_OFF.store(!on, Ordering::Relaxed);
 }
 
-/// The hooked function whose next entry runs its translation (see `run_translated`).
-static BYPASS: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    /// The hooked function whose next entry runs its translation (see `run_translated`): the
+    /// calling thread's own, so another guest thread entering the same function isn't the one
+    /// that skips its hook (issue 909).
+    static BYPASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 #[inline(always)]
 pub fn entry_hook(ctx: &mut Context, addr: u32) -> Option<u32> {
-    if BYPASS.load(Ordering::Relaxed) == addr {
-        BYPASS.store(0, Ordering::Relaxed);
+    if addr != 0 && BYPASS.with(|b| b.get()) == addr {
+        BYPASS.with(|b| b.set(0));
         return None;
     }
     let p = HOOK.load(Ordering::Relaxed);
@@ -160,6 +164,28 @@ mod tests {
         assert_eq!(at(0x1000), Some(one as usize));
         assert_eq!(at(0x4000), Some(one as usize));
         assert_eq!(lifted().len(), 4);
+        bypass_is_per_thread();
+    }
+
+    /// Issue 909 (part of the one test above, which owns the process-wide table): a bypass
+    /// set on one thread isn't consumed by another thread entering the same function; that
+    /// thread runs the lifted function.
+    fn bypass_is_per_thread() {
+        BYPASS.with(|b| b.set(0x2000));
+        let other = std::thread::spawn(|| {
+            let mut ctx = crate::test_context();
+            entry_hook(&mut ctx, 0x2000)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other, Some(2), "the other thread runs the lifted function");
+        let mut ctx = crate::test_context();
+        assert_eq!(
+            entry_hook(&mut ctx, 0x2000),
+            None,
+            "this thread's bypass is still set"
+        );
+        assert_eq!(entry_hook(&mut ctx, 0x2000), Some(2), "and used once");
     }
 }
 
@@ -169,7 +195,7 @@ mod tests {
 pub fn run_translated(ctx: &mut Context, addr: u32) -> u32 {
     let esp = ctx.cpu.regs.esp;
     let ret = ctx.memory.read::<u32>(esp);
-    BYPASS.store(addr, Ordering::Relaxed);
+    BYPASS.with(|b| b.set(addr));
     let mut pc = ctx.dispatch(addr);
     // The next chunk of a function split into chunks, or a call deferred by the depth bound.
     while pc != ret && ctx.cpu.regs.esp <= esp {

@@ -148,7 +148,7 @@ THESEUS_EXTERN_BUILTINS=$PWD/win32/tests/exthello/hello:$PWD/win32/tests/exthell
 ```
 
 (exported for every step below), translate it with its layout (`dynamic hello`) as program
-`exthello` (crate `exthello_prog`), e.g. with deusex-web's tools/translate_program.sh, and run it
+`exthello` (crate `exthello_prog`) with tc, and run it
 natively or as `bash build-wasm.sh --release exthello_prog` and `?exe=exthello_prog`. It prints:
 
 ```

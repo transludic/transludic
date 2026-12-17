@@ -45,6 +45,20 @@ pub fn request() {
     MAX_DEPTH.store(0, Ordering::Relaxed);
 }
 
+/// Request an interrupt once the function the trampoline is entering now returns (from a
+/// handler run by `serve`: a plain `request` there would refuse that very function's entry, and
+/// the trampoline would serve again at the same place). Context::enter_func takes it.
+pub fn request_after_return() {
+    AFTER_RETURN.store(true, Ordering::Relaxed);
+}
+
+/// Taken by Context::enter_func when the function it entered has returned.
+pub(crate) fn take_after_return() -> bool {
+    AFTER_RETURN.swap(false, Ordering::Relaxed)
+}
+
+static AFTER_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// At the trampoline: serve a pending interrupt.
 #[inline]
 pub fn serve(ctx: &mut Context) {
