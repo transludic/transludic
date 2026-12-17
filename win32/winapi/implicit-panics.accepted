@@ -643,8 +643,6 @@ d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::index::st.vs_const_i[(r
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i+4 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::slice::o.blob[4*i..4*i+4] 1
-d3d9/mod.rs::addref::arith::o.refs+=1 1
-d3d9/mod.rs::create_implicit::unwrap::state.objects.get_mut(&this).unwrap() 1
 d3d9/mod.rs::create_texture::arith::o.size*=d 1
 d3d9/mod.rs::create_texture::unwrap::lock().objects.get_mut(&tex).unwrap() 1
 d3d9/mod.rs::device_caps::slice-api::.copy_from_slice(&[0x1f,24,32,4,512]) 1
@@ -980,9 +978,6 @@ dinput.rs::IDirectInputDevice::key_property::arith::pdiph+DIPROPDWORD_DWDATA 1
 dinput.rs::IDirectInputDevice::key_property::arith::pdiph+DIPROPHEADER_DWHOW 1
 dinput.rs::IDirectInputDevice::key_property::arith::pdiph+DIPROPHEADER_DWOBJ 1
 dinput.rs::key_name::index::PLAIN[dikasusize] 1
-dinput8.rs::IDirectInputDevice8::GetCapabilities::arith::lpDIDevCaps+4*iasu32 1
-dinput8.rs::IDirectInputDevice8::GetCapabilities::arith::sizeasusize/4 1
-dinput8.rs::IDirectInputDevice8::GetCapabilities::slice-api::.copy_from_slice(&caps) 1
 dinput8.rs::add_ref::arith::*n+=1 1
 dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&b.to_le_bytes()) 1
 dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&c.to_le_bytes()) 1
