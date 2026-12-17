@@ -25,6 +25,8 @@ fn setup() -> Context {
         IDirect3DSwapChain9::VTABLE = 0x720c;
         let ret = crate::test_util::RET;
         IDirect3DTexture9::VTABLE = ret;
+        IDirect3DVolumeTexture9::VTABLE = ret;
+        IDirect3DVolume9::VTABLE = ret;
         IDirect3DVertexBuffer9::VTABLE = ret;
         IDirect3DVertexDeclaration9::VTABLE = ret;
         IDirect3DStateBlock9::VTABLE = ret;
@@ -213,6 +215,112 @@ fn additional_swap_chain_back_buffer() {
             assert_eq!(refs(&mut ctx, dev), 2);
             assert_eq!(IDirect3DSwapChain9::Release(&mut ctx, sc), 0);
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+        },
+    );
+}
+
+/// A mipmapped texture holds the device once, not once per level, and its levels count on the
+/// texture (test_refcount: CreateTexture(32, 32, 3 levels) and CreateVolumeTexture(32, 32, 2,
+/// 0 levels) are each CHECK_CALL(..., device, ++refcount); GetSurfaceLevel
+/// CHECK_REFCOUNT(device, refcount) and CHECK_ADDREF_REFCOUNT on the texture; Wine
+/// d3d9/surface.c d3d9_surface_AddRef forwards to the container). test_mipmap_levels ends
+/// with Release(device) == 0 after releasing its textures.
+#[test]
+fn mipmapped_textures_hold_the_device_once() {
+    in_own_process(
+        concat!(module_path!(), "::mipmapped_textures_hold_the_device_once"),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            assert_eq!(
+                IDirect3DDevice9::CreateTexture(
+                    &mut ctx,
+                    dev,
+                    32,
+                    32,
+                    3,
+                    0,
+                    D3DFMT_X8R8G8B8,
+                    D3DPOOL_DEFAULT,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let tex = ctx.memory.read::<u32>(OUT);
+            assert_eq!(refs(&mut ctx, dev), 2);
+            assert_eq!(
+                IDirect3DTexture9::GetSurfaceLevel(&mut ctx, tex, 1, OUT2),
+                S_OK
+            );
+            let level = ctx.memory.read::<u32>(OUT2);
+            assert_eq!(refs(&mut ctx, dev), 2);
+            assert_eq!(IDirect3DTexture9::AddRef(&mut ctx, tex), 3);
+            assert_eq!(IDirect3DTexture9::Release(&mut ctx, tex), 2);
+            assert_eq!(IDirect3DSurface9::Release(&mut ctx, level), 1);
+            assert_eq!(
+                IDirect3DDevice9::CreateVolumeTexture(
+                    &mut ctx,
+                    dev,
+                    32,
+                    32,
+                    2,
+                    0,
+                    0,
+                    D3DFMT_X8R8G8B8,
+                    D3DPOOL_DEFAULT,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let vol = ctx.memory.read::<u32>(OUT);
+            assert_eq!(refs(&mut ctx, dev), 3);
+            assert_eq!(IDirect3DVolumeTexture9::Release(&mut ctx, vol), 0);
+            assert_eq!(IDirect3DTexture9::Release(&mut ctx, tex), 0);
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
+
+/// A declaration with D3DDECLTYPE_UNUSED on a real stream is E_FAIL with nothing made, so
+/// nothing holds the device (tests/device.c test_unused_declaration_type: four rows, each
+/// E_FAIL, then Release(device) == 0; Wine d3d9/vertexdeclaration.c,
+/// wined3d/vertexdeclaration.c's unsupported-format E_INVALIDARG).
+#[test]
+fn unused_declaration_type_is_refused() {
+    in_own_process(
+        concat!(module_path!(), "::unused_declaration_type_is_refused"),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            // {stream, offset, type, method, usage, usage index}, then D3DDECL_END.
+            let row = |stream: u16, usage: u8, index: u8| -> [u8; 24] {
+                let mut e = [0u8; 24];
+                e[4] = 2; // POSITION FLOAT3 at stream 0, offset 0
+                e[8..10].copy_from_slice(&stream.to_le_bytes());
+                e[10] = 16;
+                e[12] = 17; // D3DDECLTYPE_UNUSED
+                e[14] = usage;
+                e[15] = index;
+                e[16] = 0xff;
+                e[20] = 17;
+                e
+            };
+            const E_FAIL: u32 = 0x8000_4005;
+            for (stream, usage, index) in [(0, 5, 12), (1, 5, 12), (0, 3, 0), (1, 3, 0)] {
+                ctx.memory.write(A, row(stream, usage, index));
+                ctx.memory.write::<u32>(OUT, 0);
+                assert_eq!(
+                    IDirect3DDevice9::CreateVertexDeclaration(&mut ctx, dev, A, OUT),
+                    E_FAIL
+                );
+            }
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
         },
     );
 }

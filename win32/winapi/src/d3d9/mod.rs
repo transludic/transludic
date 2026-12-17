@@ -1130,9 +1130,13 @@ pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
     // A d3d9 device's objects hold a reference on it (Wine: d3d9/texture.c d3d9_texture_init,
     // buffer.c vertexbuffer_init, surface.c, shader.c, vertexdeclaration.c, query.c,
     // stateblock.c stateblock_init, swapchain.c swapchain_init: IDirect3DDevice9Ex_AddRef).
-    // d3d8's objects don't here: d3d8/mod.rs keeps its device's count (release_device).
+    // d3d8's objects don't here: d3d8/mod.rs keeps its device's count (release_device). A
+    // texture's levels hold none: their AddRef/Release are the texture's (Wine: d3d9/surface.c
+    // d3d9_surface_AddRef forwards to its container; texture.c takes one device reference per
+    // texture), so tests/device.c test_refcount counts a mipmapped texture once.
     let device = st.device;
     if !matches!(kind, Kind::D3D | Kind::Device)
+        && obj.parent == 0
         && !st.d3d8
         && st
             .objects
@@ -6436,6 +6440,22 @@ pub mod IDirect3DDevice9 {
             );
         }
         let blob = read_decl(ctx, elements);
+        // A type past D3DDECLTYPE_UNUSED (17), or UNUSED on a real stream (below 16; the
+        // tessellation pseudo streams are skipped), is E_FAIL (Wine: d3d9/vertexdeclaration.c
+        // convert_to_wined3d_declaration, wined3d/vertexdeclaration.c
+        // vertexdeclaration_init's unsupported-format E_INVALIDARG; tests/device.c
+        // test_vertex_declaration_alignment's UNUSED rows).
+        let refused = blob
+            .chunks_exact(8)
+            .take_while(|e| !(e[0] == 0xff && e[1] == 0))
+            .any(|e| {
+                let stream = u16::from_le_bytes([e[0], e[1]]);
+                e[4] > 17 || (e[4] == 17 && stream < 16)
+            });
+        if refused {
+            const E_FAIL: u32 = 0x8000_4005;
+            return E_FAIL;
+        }
         let d = create(
             ctx,
             Kind::VertexDeclaration,
