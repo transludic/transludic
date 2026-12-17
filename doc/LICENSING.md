@@ -161,6 +161,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/kernel32/codepage_wine.rs (when present) | (port; comes with k32cpconv-fixes) | dlls/kernelbase/locale.c (UTF-7, double-byte table conversions), dlls/ntdll/locale_private.h |
 | win32/winapi/src/kernel32/console_wine.rs (when present) | (port; comes with jksw3-fixes) | programs/conhost/conhost.c, dlls/kernelbase/console.c |
 | win32/winapi/src/kernel32/profile_wine.rs | (port; k32crys1-fixes) | dlls/kernel32/profile.c |
+| win32/winapi/src/dxdiagn/tree_wine.rs | `system_info`, `display_device` (port; crysdx-fixes) | dlls/dxdiagn/provider.c |
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |
 | win32/winapi/src/msacm32_adpcm_wine.rs (when present) | (port; comes with misccov-fixes) | dlls/msadp32.acm/msadp32.c |
 | win32/winapi/src/winmm/mmio_wine.rs (when present) | (port; comes with jksw4-fixes) | dlls/winmm/mmio.c |

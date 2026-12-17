@@ -902,6 +902,13 @@ pub fn SetEnvironmentVariableW(ctx: &mut Context, lpName: u32, lpValue: u32) -> 
 
 // ---- system information
 
+/// GetSystemInfo's dwNumberOfProcessors (dxdiagn's szProcessorEnglish reads it).
+pub(crate) const NUMBER_OF_PROCESSORS: u32 = 1;
+/// GetSystemInfo's wProcessorLevel and wProcessorRevision: cpuid's family 6, model 3,
+/// stepping 3 (runtime ops/misc.rs cpuid; dxdiagn's szProcessorEnglish reads them).
+pub(crate) const PROCESSOR_LEVEL_REVISION: (u16, u16) = (6, 0x0303);
+
+// Wine: dlls/kernelbase/memory.c GetSystemInfo (fields per SYSTEM_INFO)
 #[win32_derive::dllexport]
 pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     let p = lpSystemInfo;
@@ -910,11 +917,11 @@ pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     ctx.memory.write::<u32>(p + 8, 0x1_0000); // lpMinimumApplicationAddress
     ctx.memory.write::<u32>(p + 12, 0x7ffe_ffff); // lpMaximumApplicationAddress
     ctx.memory.write::<u32>(p + 16, 1); // dwActiveProcessorMask
-    ctx.memory.write::<u32>(p + 20, 1); // dwNumberOfProcessors
+    ctx.memory.write::<u32>(p + 20, NUMBER_OF_PROCESSORS);
     ctx.memory.write::<u32>(p + 24, 586); // dwProcessorType: PROCESSOR_INTEL_PENTIUM
     ctx.memory.write::<u32>(p + 28, 0x1_0000); // dwAllocationGranularity
-    ctx.memory.write::<u16>(p + 32, 6); // wProcessorLevel
-    ctx.memory.write::<u16>(p + 34, 0x0303); // wProcessorRevision
+    ctx.memory.write::<u16>(p + 32, PROCESSOR_LEVEL_REVISION.0);
+    ctx.memory.write::<u16>(p + 34, PROCESSOR_LEVEL_REVISION.1);
 }
 
 /// GlobalMemoryStatus. Wine: dlls/kernel32/heap.c GlobalMemoryStatus: GlobalMemoryStatusEx's
@@ -993,10 +1000,14 @@ pub fn GetVersionExW(ctx: &mut Context, lpVersionInformation: u32) -> bool {
     true
 }
 
+/// The computer name GetComputerName(A/W) reports (dxdiagn's szMachineName reads it).
+pub(crate) const COMPUTER_NAME: &str = "THESEUS";
+
+// Wine: dlls/kernel32/computername.c GetComputerNameW
 #[win32_derive::dllexport]
 pub fn GetComputerNameW(ctx: &mut Context, lpBuffer: u32, nSize: Ptr<u32>) -> bool {
     let size = ctx.memory.read::<u32>(nSize.addr);
-    let name = "THESEUS";
+    let name = COMPUTER_NAME;
     if size < name.len() as u32 + 1 {
         ctx.memory.write::<u32>(nSize.addr, name.len() as u32 + 1);
         set_last_error(111); // ERROR_BUFFER_OVERFLOW
