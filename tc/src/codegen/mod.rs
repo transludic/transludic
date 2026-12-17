@@ -169,6 +169,21 @@ fn reg_name(r: iced_x86::Register) -> String {
     format!("{r:?}").to_ascii_lowercase()
 }
 
+/// LOOP/LOOPE/LOOPNE with a 16-bit address size, which count in CX (Intel SDM vol. 2A,
+/// LOOP/LOOPcc; runtime interp_isa.rs has the same test).
+fn loop_counts_cx(instr: &iced_x86::Instruction) -> bool {
+    use iced_x86::Code::*;
+    matches!(
+        instr.code(),
+        Loop_rel8_16_CX
+            | Loop_rel8_32_CX
+            | Loope_rel8_16_CX
+            | Loope_rel8_32_CX
+            | Loopne_rel8_16_CX
+            | Loopne_rel8_32_CX
+    )
+}
+
 fn instr_name(instr: &iced_x86::Instruction) -> String {
     format!("{:?}", instr.mnemonic()).to_ascii_lowercase()
 }

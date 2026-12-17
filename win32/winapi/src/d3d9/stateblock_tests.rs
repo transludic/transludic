@@ -922,9 +922,9 @@ fn clip_planes_in_blocks() {
         );
         let sb = ctx.memory.read::<u32>(OUT);
         assert_eq!(D::SetClipPlane(&mut ctx, DEV, 1, BUF), S_OK);
-        // Past the last plane: the last one.
+        // Past the last plane: the last one (the same slot for Get).
         assert_eq!(D::SetClipPlane(&mut ctx, DEV, 100, BUF), S_OK);
-        assert_eq!(D::GetClipPlane(&mut ctx, DEV, 5, OUT), S_OK);
+        assert_eq!(D::GetClipPlane(&mut ctx, DEV, 100, OUT), S_OK);
         assert_eq!(ctx.memory.read::<[f32; 4]>(OUT), p);
         assert_eq!(IDirect3DStateBlock9::Apply(&mut ctx, sb), S_OK);
         assert_eq!(D::GetClipPlane(&mut ctx, DEV, 1, OUT), S_OK);
@@ -1068,5 +1068,75 @@ fn set_stream_source_past_16_streams() {
     assert_eq!(
         IDirect3DDevice9::SetStreamSource(&mut ctx, DEV, STREAMS, VB0, 0, 32),
         D3DERR_INVALIDCALL
+    );
+}
+
+/// Wine's device.c test_clip_planes_limits: 2 * D3DMAXUSERCLIPPLANES planes start zero and read
+/// back as set; an index at or past MaxUserClipPlanes - 1 shares the last slot (unsigned, so
+/// with no planes in the caps, as on the GL backend, every index keeps its own).
+#[test]
+fn clip_planes_limits() {
+    in_own_process(concat!(module_path!(), "::clip_planes_limits"), || {
+        use IDirect3DDevice9 as D;
+        let mut ctx = setup();
+        let max = max_user_clip_planes();
+        for j in 0..64u32 {
+            ctx.memory.write(OUT, [0xffff_ffffu32; 4]);
+            assert_eq!(D::GetClipPlane(&mut ctx, DEV, j, OUT), S_OK);
+            assert_eq!(ctx.memory.read::<[f32; 4]>(OUT), [0.0; 4], "plane {j}");
+        }
+        for j in 0..64u32 {
+            ctx.memory.write(BUF, [2.0f32, 8.0, 5.0, j as f32]);
+            assert_eq!(D::SetClipPlane(&mut ctx, DEV, j, BUF), S_OK);
+        }
+        for j in 0..64u32 {
+            let d = if j >= max.wrapping_sub(1) {
+                63.0
+            } else {
+                j as f32
+            };
+            assert_eq!(D::GetClipPlane(&mut ctx, DEV, j, OUT), S_OK);
+            assert_eq!(
+                ctx.memory.read::<[f32; 4]>(OUT),
+                [2.0, 8.0, 5.0, d],
+                "plane {j}"
+            );
+        }
+    });
+}
+
+/// Wine's device.c test_cursor: ShowCursor returns the previous state, hidden on a new device,
+/// and changes it only once SetCursorProperties has set a cursor.
+#[test]
+fn show_cursor_returns_previous_state() {
+    in_own_process(
+        concat!(module_path!(), "::show_cursor_returns_previous_state"),
+        || {
+            use IDirect3DDevice9 as D;
+            let mut ctx = setup();
+            // No cursor set yet: still hidden.
+            assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);
+            assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);
+            assert_eq!(
+                D::SetCursorProperties(&mut ctx, DEV, 0, 0, 0),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);
+            // The device cursor isn't drawn (the host's stays): each call says so (faked!).
+            let logged = |what: &str| {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, w, _)| *area == "d3d9" && w.starts_with(what))
+            };
+            assert!(!logged("SetCursorProperties"));
+            assert!(!logged("ShowCursor"));
+            assert_eq!(D::SetCursorProperties(&mut ctx, DEV, 0, 0, 0x4000), S_OK);
+            assert!(logged("SetCursorProperties"));
+            assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);
+            assert!(logged("ShowCursor"));
+            assert_ne!(D::ShowCursor(&mut ctx, DEV, 1), 0);
+            assert_ne!(D::ShowCursor(&mut ctx, DEV, 0), 0);
+            assert_eq!(D::ShowCursor(&mut ctx, DEV, 0), 0);
+        },
     );
 }

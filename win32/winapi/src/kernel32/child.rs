@@ -103,7 +103,7 @@ impl ChildState {
             );
         }
         self.image = None;
-        match cmd.spawn() {
+        match spawn_linked(&mut cmd, self.pid) {
             Ok(child) => {
                 log::info!(
                     "ResumeThread: child process {:#x} started, host pid {}",
@@ -353,7 +353,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
-            "CreateProcess DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: the child runs with no debugger attached (WaitForDebugEvent gets no events)"
+            "CreateProcess DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: the child doesn't know it is debugged (IsDebuggerPresent FALSE, no breakpoint); WaitForDebugEvent reports its start and exit only"
         );
     }
     if req.startf_usestdhandles {
@@ -377,7 +377,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         log::info!("CreateProcess({command_line:?}): process id {pid:#x}, suspended");
         (None, Some(cmd))
     } else {
-        let child = cmd.spawn().map_err(|e| {
+        let child = spawn_linked(&mut cmd, pid).map_err(|e| {
             log::warn!("CreateProcess({command_line:?}): {e}");
             ERROR_FILE_NOT_FOUND
         })?;
@@ -407,6 +407,16 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         // and resumed only without CREATE_SUSPENDED)
         suspend: u32::from(req.flags & CREATE_SUSPENDED != 0),
     }));
+    if req.flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {
+        // Its exe's preferred base (lpBaseOfImage); a re-run of this program: this one's.
+        let base = match &host_exe {
+            Some(p) => host::fs::read(p)
+                .ok()
+                .and_then(|d| super::image_file::image_base_of(&d)),
+            None => Some(lock().image_base),
+        };
+        super::debug::attach(state.clone(), pid, pid.wrapping_add(4), base.unwrap_or(0));
+    }
     let mut k = lock();
     let process = k.objects.add(Object::Process(Process {
         state: state.clone(),
@@ -525,6 +535,19 @@ pub(crate) fn suspended_child<R>(
         Some(image) => Ok(f(image, pid)),
         None => Err(Target::Started),
     }
+}
+
+/// Start `cmd` as child process `pid`, with the channel for requests into it (xproc.rs:
+/// NtAllocateVirtualMemory of its handle) made just before and served once it is spawned. A
+/// CREATE_SUSPENDED child gets it at its first ResumeThread (ChildState::start), so one that
+/// is ended without running never holds a socket pair.
+fn spawn_linked(cmd: &mut std::process::Command, pid: u32) -> std::io::Result<std::process::Child> {
+    let channel = super::xproc::prepare(cmd);
+    let child = cmd.spawn()?;
+    if let Some(c) = channel {
+        c.spawned(pid);
+    }
+    Ok(child)
 }
 
 /// GetExitCodeProcess / GetExitCodeThread of a child's handle: its code, or STILL_ACTIVE.

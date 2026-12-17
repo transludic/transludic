@@ -414,7 +414,7 @@ fn debug_flags_are_logged() {
         let snap = crate::faked::snapshot();
         assert!(
             snap.iter()
-                .any(|s| s.2.contains("DEBUG_PROCESS") && s.2.contains("no debugger")),
+                .any(|s| s.2.contains("DEBUG_PROCESS") && s.2.contains("start and exit")),
             "{snap:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);

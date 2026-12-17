@@ -94,8 +94,14 @@ mod unimpl;
 pub use unimpl::*;
 mod metafile;
 pub use metafile::*;
+mod emf_play;
+mod metafile_disk;
+#[cfg(test)]
+mod tests_metafile_disk;
+pub use emf_play::*;
 mod palette;
 pub use palette::*;
+mod polygon_rgn_wine;
 mod stretch_wine;
 pub use stretch_wine::*;
 mod regions;
@@ -105,6 +111,8 @@ pub use bounds::*;
 mod clip_region;
 #[cfg(test)]
 mod tests_bounds;
+#[cfg(test)]
+mod tests_region_create;
 #[cfg(test)]
 mod tests_system_palette;
 #[cfg(test)]
@@ -120,6 +128,8 @@ mod tests_clip_draw;
 mod tests_clip_region;
 #[cfg(test)]
 mod tests_ddb_bits;
+#[cfg(test)]
+mod tests_mono_blit;
 pub use refusals::*;
 mod clip;
 pub use clip::*;
@@ -128,10 +138,15 @@ pub use brush::*;
 pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
+mod pattern;
 #[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
+mod tests_current_object;
+#[cfg(test)]
 mod tests_ddraw_dc_pitch;
+#[cfg(test)]
+mod tests_dib_pal_colors;
 #[cfg(test)]
 mod tests_gdifix;
 #[cfg(test)]
@@ -145,7 +160,11 @@ mod tests_memory_dib;
 #[cfg(test)]
 mod tests_patblt;
 #[cfg(test)]
+mod tests_pattern_brush;
+#[cfg(test)]
 mod tests_screen_dc_draw;
+#[cfg(test)]
+mod tests_set_pixel;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]

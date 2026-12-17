@@ -70,6 +70,8 @@ pub struct MessageQueue {
 struct Queued {
     msg: MSG,
     bits: u32,
+    /// A hardware key message's side and VK_PACKET character (Input::retrieved_key).
+    key: super::input::KeyExtra,
 }
 
 // The QS_* kinds (GetQueueStatus, MsgWaitForMultipleObjects, PM_QS_*).
@@ -296,6 +298,54 @@ pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
     LAST_MESSAGE.with(|m| m.get().1)
 }
 
+/// GetRawInputBuffer: the lParam (raw input handle) of the first WM_INPUT queued for the
+/// calling thread (only the main thread has input here).
+pub(super) fn first_raw_input(thread_id: u32) -> Option<u32> {
+    if thread_id != MAIN_THREAD_ID {
+        return None;
+    }
+    let queue = state().message_queue.borrow();
+    queue
+        .messages
+        .iter()
+        .find(|q| q.msg.message == super::rawinput::WM_INPUT)
+        .map(|q| q.msg.lParam)
+}
+
+/// GetRawInputBuffer: removes the calling thread's queued WM_INPUT messages, oldest first, while
+/// `take` (given each one's lParam, the raw input handle) accepts them; the first refused one
+/// stays. Returns how many went, and the last one's time; when none is left, QS_RAWINPUT is no
+/// longer a change (Wine: server/queue.c get_rawinput_buffer, clear_queue_bits).
+pub(super) fn take_raw_inputs(thread_id: u32, mut take: impl FnMut(u32) -> bool) -> (u32, u32) {
+    if thread_id != MAIN_THREAD_ID {
+        return (0, 0);
+    }
+    let mut queue = state().message_queue.borrow_mut();
+    let (mut count, mut time, mut refused) = (0u32, 0, false);
+    queue.messages.retain(|q| {
+        if refused || q.msg.message != super::rawinput::WM_INPUT {
+            return true;
+        }
+        if !take(q.msg.lParam) {
+            refused = true;
+            return true;
+        }
+        count = count.wrapping_add(1);
+        time = q.msg.time;
+        false
+    });
+    if !refused {
+        queue.changed &= !QS_RAWINPUT;
+    }
+    (count, time)
+}
+
+/// GetRawInputBuffer took raw input: it is the thread's last message's time (Wine:
+/// NtUserGetRawInputBuffer sets thread_info->message_time; GetMessagePos is unchanged).
+pub(super) fn set_message_time(time: u32) {
+    LAST_MESSAGE.with(|m| m.set((m.get().0, time)));
+}
+
 /// The next queued window message as (message, wParam, lParam), after reading pending host
 /// input (and running due timers, as PeekMessage does). For layers that consume input
 /// themselves (sdl2): paint messages are left out.
@@ -305,11 +355,11 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
     deliver_host_focus(ctx);
     let mut queue = state().message_queue.borrow_mut();
     queue.looked_at(0, true);
-    if let Some(Queued { msg, .. }) = queue.messages.pop_front() {
+    if let Some(Queued { msg, key, .. }) = queue.messages.pop_front() {
         state()
             .input
             .borrow_mut()
-            .retrieved(msg.message, msg.wParam, msg.lParam);
+            .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
         return Some((msg.message, msg.wParam, msg.lParam));
     }
     queue.quit.take().map(|m| (m.message, m.wParam, m.lParam))
@@ -385,19 +435,31 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
         let bits = if waiting { QS_POSTED } else { 0 };
         return (bits, bits);
     }
+    // Other processes' posts join the queue (QS_POSTMESSAGE), and their sent messages waiting
+    // set QS_SENDMESSAGE (its changed bit once per arrival), so a wait ends for them. Wine:
+    // server/queue.c send_message -> set_queue_bits(QS_SENDMESSAGE / QS_POSTMESSAGE |
+    // QS_ALLPOSTMESSAGE).
+    queue_foreign_posts();
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host_all();
     queue_due_timers(&mut queue);
-    queue.bits()
+    if crate::kernel32::xproc::sent_arrived() {
+        queue.changed |= QS_SENDMESSAGE;
+    }
+    let (mut wake, changed) = queue.bits();
+    if crate::kernel32::xproc::sends_waiting() {
+        wake |= QS_SENDMESSAGE;
+    }
+    (wake, changed)
 }
 
 // provenance: wine-informed dlls/win32u/input.c NtUserGetQueueStatus (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/input.c NtUserGetQueueStatus: flags outside QS_ALLINPUT,
 /// QS_ALLPOSTMESSAGE and QS_SMRESULT are ERROR_INVALID_FLAGS and 0; else MAKELONG(changed
 /// bits, wake bits) of `flags`, and the changed bits of `flags` are cleared (server/queue.c
-/// get_queue_status). The only cross-thread sent messages waiting here are the host's focus
-/// changes (activate::WM_HOST_FOCUS markers, issue 1626): they set QS_SENDMESSAGE. QS_SMRESULT
-/// is never set.
+/// get_queue_status). The cross-thread sent messages waiting here are the host's focus changes
+/// (activate::WM_HOST_FOCUS markers, issue 1626) and other processes' (kernel32 xproc.rs,
+/// issue 1463): they set QS_SENDMESSAGE. QS_SMRESULT is never set.
 #[win32_derive::dllexport]
 pub fn GetQueueStatus(ctx: &mut Context, flags: u32) -> u32 {
     const ERROR_INVALID_FLAGS: u32 = 1004;
@@ -417,13 +479,21 @@ impl MessageQueue {
     /// and changed bits for its kind).
     fn push_back(&mut self, msg: MSG, bits: u32) {
         self.changed |= bits;
-        self.messages.push_back(Queued { msg, bits });
+        self.messages.push_back(Queued {
+            msg,
+            bits,
+            key: Default::default(),
+        });
     }
 
     /// Queue `msg` first, of QS_* kind `bits`.
     fn push_front(&mut self, msg: MSG, bits: u32) {
         self.changed |= bits;
-        self.messages.push_front(Queued { msg, bits });
+        self.messages.push_front(Queued {
+            msg,
+            bits,
+            key: Default::default(),
+        });
     }
 
     /// The thread's pending WM_QUIT. Wine: server/queue.c post_quit_message sets
@@ -492,11 +562,11 @@ impl MessageQueue {
     }
 
     fn pop(&mut self) -> Option<MSG> {
-        if let Some(Queued { msg, .. }) = self.messages.pop_front() {
+        if let Some(Queued { msg, key, .. }) = self.messages.pop_front() {
             state()
                 .input
                 .borrow_mut()
-                .retrieved(msg.message, msg.wParam, msg.lParam);
+                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
             Some(msg)
         } else if self.quit.is_some() {
             self.quit.take()
@@ -552,6 +622,9 @@ impl MessageQueue {
         for injected in super::input::take_injected() {
             match injected {
                 super::input::Injected::Host(message, raw) => self.enqueue(message, raw),
+                super::input::Injected::Packet(message, ch) => {
+                    self.enqueue_key(message, false, Some(ch))
+                }
                 super::input::Injected::Raw(event) => self.push_raw(event),
             }
         }
@@ -565,6 +638,11 @@ impl MessageQueue {
     /// (rawinput.rs: one per event, before its legacy messages; synthesized mouse input came
     /// with its own, input.rs Injected::Raw).
     fn enqueue(&mut self, msg: host::Message, raw: bool) {
+        self.enqueue_key(msg, raw, None)
+    }
+
+    /// enqueue, for a key that is a VK_PACKET character (`packet`).
+    fn enqueue_key(&mut self, msg: host::Message, raw: bool, packet: Option<u16>) {
         if raw && let Some(event) = super::rawinput::mouse_from_host(&msg) {
             self.push_raw(event);
         }
@@ -680,6 +758,12 @@ impl MessageQueue {
         if self.window.is_none() && !quit {
             return;
         }
+        let key = match &msg {
+            host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
+                super::input::KeyExtra::of_key(k, packet)
+            }
+            _ => Default::default(),
+        };
         let msg = self.msg_from_message(msg);
         if *LOG_MESSAGES {
             log::info!("{:#x?}", msg);
@@ -696,7 +780,7 @@ impl MessageQueue {
                     msg.lParam,
                 ));
             }
-            self.push_input(msg);
+            self.push_input_key(msg, key);
         }
     }
 
@@ -945,8 +1029,15 @@ impl MessageQueue {
     /// Queue input message `msg`, unless its raw input device dropped legacy messages
     /// (RIDEV_NOLEGACY; Wine: server/queue.c queue_mouse_message, queue_keyboard_message).
     fn push_input(&mut self, msg: MSG) {
+        self.push_input_key(msg, Default::default())
+    }
+
+    /// push_input, for a key message that carries `key` into the key state.
+    fn push_input_key(&mut self, msg: MSG, key: super::input::KeyExtra) {
         if !super::rawinput::no_legacy(msg.message) {
-            self.push_back(msg, hardware_bits(msg.message));
+            let bits = hardware_bits(msg.message);
+            self.changed |= bits;
+            self.messages.push_back(Queued { msg, bits, key });
         }
     }
 
@@ -1081,7 +1172,14 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
         m if m == WM::SYSKEYDOWN as u32 => WM_SYSCHAR,
         _ => return true,
     };
-    let Some(ch) = char_for_key(msg.wParam as u8) else {
+    // A VK_PACKET key's character is the KEYEVENTF_UNICODE input's (none for a keybd_event of
+    // VK_PACKET); the message carries only VK_PACKET (Windows: tests/input.c 1206-1213, 1566-1570).
+    let ch = if msg.wParam == super::input::VK_PACKET as u32 {
+        state().input.borrow().packet_char()
+    } else {
+        char_for_key(msg.wParam as u8).map(u16::from)
+    };
+    let Some(ch) = ch else {
         return true;
     };
     // The character is the next message the app gets: Windows retrieves posted messages
@@ -1173,6 +1271,7 @@ fn peek_message_w(
         // Another thread's own message loop (e.g. StarCraft's network provider, standard.snp,
         // pumps one): it sees only what was posted to it. The windows, input and timers are
         // the main thread's, and the host's event queue may only be read there (SDL).
+        state().input.borrow_mut().thread_has_queue(ctx.thread_id);
         let msg = peek_thread_message(ctx.thread_id, wMsgFilterMin, wMsgFilterMax, remove);
         if msg.is_none() {
             crate::gil::yield_now();
@@ -1296,13 +1395,20 @@ fn queue_due_timers(queue: &mut MessageQueue) {
 /// (a GetMessage loop gets its timers as a PeekMessage one does); without, it waits for input.
 fn get_main_message() -> MSG {
     loop {
+        queue_foreign_posts();
+        if crate::kernel32::xproc::sends_waiting() {
+            let mut m = <MSG as zerocopy::FromZeros>::new_zeroed();
+            m.message = WM_FOREIGN_SENT;
+            return m;
+        }
         let next = super::misc::next_timer_in();
         let mut queue = state().message_queue.borrow_mut();
         queue.looked_at(0, true);
         // Only with no other thread may the wait block in the host's event wait: it holds the
         // turn, so another thread's post (or its first instruction) would never come (issue
         // 1422: Wine's clipboard.c test_messages). Otherwise the loop below looks every 10 ms.
-        if next.is_none() && crate::gil::thread_count() <= 1 {
+        // Nor while another process may post to this one (kernel32 xproc.rs).
+        if next.is_none() && crate::gil::thread_count() <= 1 && !crate::kernel32::xproc::linked() {
             return queue.read();
         }
         queue.poll_host();
@@ -1375,6 +1481,8 @@ fn peek_message(
     qs: u32,
 ) -> Option<MSG> {
     pump_work(ctx);
+    run_foreign_sends(ctx);
+    queue_foreign_posts();
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
@@ -1404,11 +1512,11 @@ fn peek_message(
         .position(|q| in_range(q.msg.message) && for_hwnd(q.msg.hwnd));
     match found {
         Some(i) if remove => {
-            let msg = queue.messages.remove(i).unwrap().msg;
+            let Queued { msg, key, .. } = queue.messages.remove(i).unwrap();
             state()
                 .input
                 .borrow_mut()
-                .retrieved(msg.message, msg.wParam, msg.lParam);
+                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
             Some(msg)
         }
         Some(i) => Some(queue.messages[i].msg),
@@ -1573,6 +1681,7 @@ pub fn GetMessageW(
         return -1;
     }
     if ctx.thread_id != MAIN_THREAD_ID {
+        state().input.borrow_mut().thread_has_queue(ctx.thread_id);
         let msg = read_thread_message(ctx.thread_id);
         note_consumed(&msg);
         let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
@@ -1602,6 +1711,11 @@ pub fn GetMessageW(
                 }
             }
         };
+        // Messages other processes sent: run, and the wait goes on.
+        if msg.message == WM_FOREIGN_SENT {
+            run_foreign_sends(ctx);
+            continue;
+        }
         // A host focus change that ended the wait: delivered, and the wait goes on.
         if msg.message != super::activate::WM_HOST_FOCUS {
             break msg;
@@ -1671,8 +1785,23 @@ pub(crate) fn drop_window_messages(hwnd: u32) {
     thread_messages().retain(|(_, m)| m.hwnd.to_raw() != hwnd);
 }
 
-/// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go.
+/// Queue the input the program synthesized (SendInput, keybd_event) now, from any thread (the
+/// host's own events are read on the main thread only). Skipped while the queue is in use.
+pub(super) fn take_injected_input() {
+    if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
+        queue.take_injected();
+    }
+}
+
+/// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go, and
+/// its key state.
 pub fn thread_exited(thread_id: u32) {
+    match state().input.try_borrow_mut() {
+        Ok(mut input) => input.thread_exited(thread_id),
+        Err(_) => log::warn!(
+            "user32: thread {thread_id:#x} ended while input was borrowed: its key state and cursor count stay"
+        ),
+    }
     let mut queue = thread_messages();
     queue.retain(|(id, _)| *id != thread_id);
     THREAD_QUIT
@@ -2050,11 +2179,136 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
         return true;
     }
     if !super::wnd::is_window(hwnd) {
+        // Another process's window (issue 1463): queued there.
+        if crate::kernel32::xproc::post_foreign(hwnd, msg, w, l) {
+            return true;
+        }
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
     post_message(hWnd, msg, w, l);
     true
+}
+
+/// get_main_message's answer when other processes sent messages to this one's windows (not a
+/// message: GetMessage runs them and waits on, as sent messages are on Windows).
+const WM_FOREIGN_SENT: u32 = 0x8000_1463;
+
+/// Messages other processes posted to this one's windows (kernel32 xproc.rs) join the queue;
+/// one for a window gone since is dropped, as a destroyed window's posts are.
+// Wine: server/queue.c send_message (a post from another process is queued as any post)
+fn queue_foreign_posts() {
+    for [hwnd, msg, w, l] in crate::kernel32::xproc::take_posts() {
+        if super::wnd::is_window(hwnd) {
+            post_message(HWND::from_raw(hwnd), msg, w, l);
+        }
+    }
+}
+
+/// Messages other processes sent to this one's windows: their window procedures run now, and
+/// each sender gets the result (a window gone since: 0). Only on the main thread, whose
+/// windows they are; another thread leaves them for it.
+// Wine: dlls/win32u/message.c process_sent_messages (on GetMessage/PeekMessage, before posts)
+pub(crate) fn run_foreign_sends(ctx: &mut Context) {
+    if ctx.thread_id != MAIN_THREAD_ID {
+        return;
+    }
+    crate::kernel32::xproc::run_sends(&mut |[hwnd, msg, w, l]| {
+        super::send_message(ctx, hwnd, msg, w, l)
+    });
+}
+
+/// SendNotifyMessage: a window of this process gets the message at once (its procedure runs,
+/// the result is dropped); another process's is queued there and nothing waits for it;
+/// HWND_BROADCAST goes to every top-level window; no window: FALSE, ERROR_INVALID_WINDOW_HANDLE.
+// Wine: dlls/win32u/message.c send_notify_message (NtUserSendNotifyMessage): is_pointer_message
+// fails ERROR_MESSAGE_SYNC_ONLY; then process_message (MSG_NOTIFY): HWND_BROADCAST
+// broadcast_message, this thread's window the window procedure at once, another thread's
+// send_inter_thread_message with no reply wait.
+fn send_notify_message(
+    ctx: &mut Context,
+    hWnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    wide: bool,
+) -> bool {
+    if msg < 0x400 && l != 0 {
+        // (Below WM_USER: a system message, some of which carry pointers.)
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "SendNotifyMessage: a message whose lParam may be a pointer isn't refused (Windows: ERROR_MESSAGE_SYNC_ONLY for pointer messages)"
+        );
+    }
+    let hwnd = hWnd.to_raw();
+    // Wine: dlls/win32u/ntuser_private.h is_broadcast (HWND_BROADCAST or HWND_TOPMOST);
+    // dlls/win32u/message.c 4104-4163 is_message_broadcastable / broadcast_message: only a
+    // message below WM_USER or a registered one (>= 0xC000) goes, to each top-level window
+    // (not a WS_CHILD without WS_POPUP); TRUE either way.
+    if hwnd == 0xffff || hwnd == 0xffff_ffff {
+        if msg < 0x400 || msg >= 0xc000 {
+            let tops: Vec<u32> = state()
+                .windows
+                .borrow()
+                .windows
+                .iter()
+                .filter(|(_, wi)| wi.style & 0xc000_0000 != 0x4000_0000)
+                .map(|(&h, _)| h)
+                .collect();
+            for h in tops {
+                super::wnd::send_kind(wide, || super::send_message(ctx, h, msg, w, l));
+            }
+        }
+        return true;
+    }
+    if hwnd == super::DESKTOP_HWND || super::wnd::is_window(hwnd) {
+        if super::wnd::with_window(hWnd, |wi| wi.tid != ctx.thread_id) == Some(true) {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "SendNotifyMessage: a window of another thread of this process gets the call at once (Windows queues it for its thread)"
+            );
+        }
+        super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
+        return true;
+    }
+    // Another process's window (issue 1463): queued there.
+    if crate::kernel32::xproc::notify_foreign(hwnd, msg, w, l) {
+        return true;
+    }
+    crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+    false
+}
+
+// Wine: dlls/user32/message.c SendNotifyMessageW -> NtUserMessageCall(NtUserSendNotifyMessage)
+#[win32_derive::dllexport]
+pub fn SendNotifyMessageW(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    send_notify_message(ctx, hWnd, Msg, wParam, lParam, true)
+}
+
+// Wine: dlls/user32/message.c SendNotifyMessageA (map_wparam_AtoW for a window of another
+// thread, then NtUserSendNotifyMessage)
+#[win32_derive::dllexport]
+pub fn SendNotifyMessageA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    let wParam = if super::wnd::is_window(hWnd.to_raw()) {
+        wParam
+    } else {
+        char_wparam_a_to_w(Msg, wParam)
+    };
+    send_notify_message(ctx, hWnd, Msg, wParam, lParam, false)
 }
 
 // Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)

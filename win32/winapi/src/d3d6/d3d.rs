@@ -488,11 +488,22 @@ pub mod IDirect3D3 {
     #[win32_derive::dllexport]
     pub fn EnumDevices(ctx: &mut Context, _this: u32, cb: u32, context: u32) -> u32 {
         note("IDirect3D3::EnumDevices");
+        // Wine: dlls/ddraw/ddraw.c d3d3_EnumDevices (enum_devices_d3d3): the RGB emulation device,
+        // then the HAL one. Here the HAL device only (this d3d6 path serves the thief layouts;
+        // d3dim::caps has the full list).
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3D3::EnumDevices lists the HAL device only (Windows and Wine also list RGB emulation)"
+        );
         // One device, the hardware (HAL) one: LPD3DENUMDEVICESCALLBACK (GUID*, description,
         // name, HAL desc, HEL desc, context).
         let guid = heap_alloc(ctx, 16);
         ctx.memory[guid..][..16].copy_from_slice(&IID_HAL_DEVICE);
-        let desc = guest_str(ctx, "Theseus Direct3D HAL");
+        // Windows' description (d3dim.dll; d3dim::caps::device_description).
+        let desc = guest_str(
+            ctx,
+            "Microsoft Direct3D Hardware acceleration through Direct3D HAL",
+        );
         let name = guest_str(ctx, "Direct3D HAL");
         let hal = heap_alloc(ctx, 252);
         let hel = heap_alloc(ctx, 252);
@@ -741,6 +752,9 @@ pub mod IDirect3D3 {
     }
 
     /// HRESULT (REFCLSID device_iid; LPD3DENUMPIXELFORMATSCALLBACK cb; void *ctx)
+    /// Wine: d3d3_EnumZBufferFormats -> d3d7_EnumZBufferFormats, as crate::d3dim's: a NULL
+    /// callback is DDERR_INVALIDPARAMS; D16, D24X8, D24S8, then X8D24 again with
+    /// dwZBufferBitDepth 24 (the Vista+ tail, issue 1852), stopping when the callback does.
     #[win32_derive::dllexport]
     pub fn EnumZBufferFormats(
         ctx: &mut Context,
@@ -750,8 +764,7 @@ pub mod IDirect3D3 {
         context: u32,
     ) -> u32 {
         note("IDirect3D3::EnumZBufferFormats");
-        enum_formats(ctx, &[fmt::D16, fmt::D24X8, fmt::D24S8], cb, context);
-        DD_OK
+        crate::d3dim::enum_z_formats(ctx, cb, context)
     }
 
     /// HRESULT ()

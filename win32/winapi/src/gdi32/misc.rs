@@ -174,6 +174,15 @@ pub fn GetDeviceCaps(_ctx: &mut Context, hdc: HDC, index: Result<GetDeviceCapsAr
             return 0;
         }
     };
+    // Wine: dlls/gdi32/metadc.c METADC_GetDeviceCaps: a WMF DC answers TECHNOLOGY DT_METAFILE
+    // and 0 for everything else. (An EMF DC answers for its reference device: the display.)
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
+        const DT_METAFILE: i32 = 5;
+        return match index {
+            GetDeviceCapsArg::TECHNOLOGY => DT_METAFILE,
+            _ => 0,
+        };
+    }
     device_caps(index)
 }
 
@@ -218,6 +227,15 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
         VREFRESH => 60,
         RASTERCAPS if palettized() => 0x7e99 | 0x100, // RC_PALETTE
         RASTERCAPS => 0x7e99,                         // bitblt, DIBs, stretchblt...
+        // CC_CIRCLES | CC_PIE | CC_CHORD | CC_ELLIPSES | CC_WIDE | CC_STYLED | CC_WIDESTYLED |
+        // CC_INTERIORS | CC_ROUNDRECT
+        CURVECAPS => 511,
+        // LC_POLYLINE | LC_MARKER | LC_POLYMARKER | LC_WIDE | LC_STYLED | LC_WIDESTYLED |
+        // LC_INTERIORS
+        LINECAPS => 254,
+        // PC_POLYGON | PC_RECTANGLE | PC_WINDPOLYGON | PC_SCANLINE | PC_WIDE | PC_STYLED |
+        // PC_WIDESTYLED | PC_INTERIORS
+        POLYGONALCAPS => 255,
         _ => {
             log::warn!("GetDeviceCaps({index:?}): 0");
             0
@@ -239,6 +257,12 @@ pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     let Some(dc) = state.dcs.get(hdc) else {
         return CLR_INVALID;
     };
+    if dc.meta.is_some() {
+        // A metafile DC has no surface to read (Wine: a WMF DC isn't a win32u DC; an EMF DC's
+        // driver has no GetPixel, nulldrv's is CLR_INVALID; metafile.c 3852-3866). Its 1x1
+        // default bitmap has no pixels behind it (issue 1886: guest address 0 was read).
+        return CLR_INVALID;
+    }
     if dc.display {
         // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here, with no screen
         // behind it to read; Wine reads the screen.

@@ -19,6 +19,20 @@ pub fn ShellAboutW(
     0
 }
 
+/// ShellAboutA: ShellAboutW with the strings in the ANSI code page. ShellAboutW reads neither
+/// string here (it shows no dialog), so they aren't converted: the result is ShellAboutW's.
+// Wine: dlls/shell32/shell32_main.c ShellAboutA (MultiByteToWideChar CP_ACP, then ShellAboutW)
+#[win32_derive::dllexport]
+pub fn ShellAboutA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    szApp: u32,        /* STR */
+    szOtherStuff: u32, /* STR */
+    hIcon: HICON,
+) -> i32 {
+    ShellAboutW(ctx, hWnd, szApp, szOtherStuff, hIcon)
+}
+
 /// CommandLineToArgvW: split a command line the way the Microsoft C runtime does (quotes
 /// group, backslashes escape quotes) into one LocalFree-able block: the argument pointers
 /// (pointer-sized), then the strings.
