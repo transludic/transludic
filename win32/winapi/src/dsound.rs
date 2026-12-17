@@ -1616,7 +1616,16 @@ fn pump_with(ctx: &mut Context, run_timers: bool) {
 
     let target = target_queue_bytes();
     for _ in 0..MAX_CHUNKS_PER_PUMP {
-        let queued = lock().stream().queued_bytes();
+        // Idle again under each lock before stream(), which would open a stream nothing feeds:
+        // a timer callback between chunks may have released the last device (and its
+        // buffers), whose stream went with it.
+        let open = device::any_open();
+        let mut state = lock();
+        if idle(&state, open) {
+            break;
+        }
+        let queued = state.stream().queued_bytes();
+        drop(state);
         if queued >= target {
             break;
         }
@@ -1629,7 +1638,11 @@ fn pump_with(ctx: &mut Context, run_timers: bool) {
         // Measured again under the lock that mixes: the mixer thread may have topped it up.
         // Less than a frame short (the queue's estimate while the host's output is stopped
         // needn't be whole frames): full enough.
+        let open = device::any_open();
         let mut state = lock();
+        if idle(&state, open) {
+            break;
+        }
         let queued = state.stream().queued_bytes();
         let frames = (target.saturating_sub(queued) / HOST_FRAME_BYTES) as usize;
         if frames == 0 {

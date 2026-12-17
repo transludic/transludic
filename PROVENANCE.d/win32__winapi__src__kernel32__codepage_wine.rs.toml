@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/codepage_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/codepage_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["mbstowcs_utf7", "wcstombs_utf7", "parse", "check_invalid_chars", "mbstowcs_dbcs", "is_valid_dbcs_mapping", "wcstombs_dbcs"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/locale.c mbstowcs_utf7, wcstombs_utf7, check_invalid_chars, mbstowcs_dbcs, mbstowcs_codepage, wcstombs_dbcs, is_valid_dbcs_mapping, wcstombs_dbcs_slow", "wine-12.0-rc1 dlls/ntdll/locale_private.h init_codepage_table", "wine-12.0-rc1 nls/c_936.nls (data, nls_c936.bin)"]
+introduced_by = ["f8ab3298"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "UTF-7 and the code page 936 table conversions, contained; nls.rs MultiByteToWideChar/WideCharToMultiByte call them"
