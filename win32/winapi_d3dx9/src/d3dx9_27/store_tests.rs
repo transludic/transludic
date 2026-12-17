@@ -440,3 +440,238 @@ fn length_zero() {
     });
 }
 // provenance-end
+
+// provenance: clean (this project's THESEUS_FX_CAPTURE format, read by deusex-web
+// tools/shadercap/replay.py and hitmanbm/fx_ingest.py)
+/// THESEUS_FX_CAPTURE: the log records of this (own-process) test.
+static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct Collect;
+
+impl log::Log for Collect {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record) {
+        if let Ok(mut l) = LOGGED.lock() {
+            l.push(format!("{} {}", r.level(), r.args()));
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn logged(what: &str) -> bool {
+    LOGGED
+        .lock()
+        .map(|l| l.iter().any(|m| m.contains(what)))
+        .unwrap_or(false)
+}
+
+/// setup(), a log that LOGGED collects, and THESEUS_FX_CAPTURE at a new
+/// `<temp>/theseus-cap-<tag>-<pid>` (None: unset).
+fn capture_setup(tag: Option<&str>) -> (Context, std::path::PathBuf, Option<std::path::PathBuf>) {
+    let (ctx, store) = setup();
+    assert!(log::set_logger(&Collect).is_ok());
+    log::set_max_level(log::LevelFilter::Info);
+    let cap = tag.map(|t| {
+        let d = std::env::temp_dir().join(format!("theseus-cap-{t}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        unsafe { envvar::set_var("THESEUS_FX_CAPTURE", &d) };
+        d
+    });
+    if cap.is_none() {
+        unsafe { envvar::remove_var("THESEUS_FX_CAPTURE") };
+    }
+    (ctx, store, cap)
+}
+
+/// The golden "shader, flags + defines" vector (function, profile, flags and defines).
+fn shader_vector() -> &'static super::store_golden::Vector {
+    let v = VECTORS.iter().find(|v| v.name == "shader, flags + defines");
+    v.expect("golden vector")
+}
+
+/// The golden vector compiled by D3DXCompileShader, its `<key>.cso` in the store: S_OK.
+fn compile_vector(c: &mut Context, store: &std::path::Path) -> u32 {
+    let v = shader_vector();
+    assert!(std::fs::write(store.join(format!("{}.cso", v.key)), TINY).is_ok());
+    put(c, SRC, v.source);
+    let defs = defines(c, v.defines);
+    let fun = opt(c, FUNC, v.function);
+    let prof = opt(c, PROF, v.profile);
+    let len = v.source.len() as u32;
+    D3DXCompileShader(c, SRC, len, defs, 0, fun, prof, v.flags, OUT, ERR, 0)
+}
+
+/// With capture on, a shader compile's `<key>.txt` (under the key its store lookup used: the
+/// golden key, whose .cso served it) holds the flags, function, profile and define lines, and
+/// `<key>.fx` the source. NULL and "" functions are told apart; a function with a line break
+/// isn't captured (logged).
+#[test]
+fn capture_shader_meta() {
+    in_own_process(concat!(module_path!(), "::capture_shader_meta"), || {
+        let (mut ctx, store, cap) = capture_setup(Some("meta"));
+        let cap = cap.unwrap();
+        let c = &mut ctx;
+        let v = shader_vector();
+        assert_eq!(compile_vector(c, &store), S_OK);
+        assert_eq!(buffer(c, read(c, OUT)), TINY);
+        let s = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        let mut want = format!("flags {:#x}\n", v.flags);
+        want += &format!("function {}\n", s(v.function.unwrap()));
+        want += &format!("profile {}\n", s(v.profile.unwrap()));
+        for (n, val) in v.defines.unwrap() {
+            want += &format!("define {}={}\n", s(n), val.map_or(String::new(), s));
+        }
+        let txt = std::fs::read_to_string(cap.join(format!("{}.txt", v.key)));
+        assert_eq!(txt.ok().as_deref(), Some(want.as_str()));
+        let fx = std::fs::read(cap.join(format!("{}.fx", v.key)));
+        assert_eq!(fx.ok().as_deref(), Some(v.source));
+        assert!(logged(&format!("captured compile {}", v.key)));
+
+        // NULL function: a bare line; "": one space (the same key, so the same files).
+        let src = b"float4 f() : COLOR { return 0; }";
+        put(c, SRC, src);
+        let prof = cstr(c, PROF, b"ps_2_0");
+        let n = src.len() as u32;
+        let key = store::shader_key(src, &[], 0, "", "ps_2_0");
+        let meta = || std::fs::read_to_string(cap.join(format!("{key}.txt"))).ok();
+        assert_eq!(
+            D3DXCompileShader(c, SRC, n, 0, 0, 0, prof, 0, OUT, ERR, 0),
+            E_FAIL
+        );
+        assert_eq!(
+            meta().as_deref(),
+            Some("flags 0x0\nfunction\nprofile ps_2_0\n")
+        );
+        let empty = cstr(c, FUNC, b"");
+        assert_eq!(
+            D3DXCompileShader(c, SRC, n, 0, 0, empty, prof, 0, OUT, ERR, 0),
+            E_FAIL
+        );
+        assert_eq!(
+            meta().as_deref(),
+            Some("flags 0x0\nfunction \nprofile ps_2_0\n")
+        );
+
+        // A line break (\n or \r) can't be read back: nothing written, logged.
+        for f in [&b"ma\nin"[..], b"ma\rin"] {
+            let fun = cstr(c, FUNC, f);
+            let key = store::shader_key(src, &[], 0, &c.memory.read_str(fun), "ps_2_0");
+            assert_eq!(
+                D3DXCompileShader(c, SRC, n, 0, 0, fun, prof, 0, OUT, ERR, 0),
+                E_FAIL
+            );
+            assert!(!cap.join(format!("{key}.txt")).exists());
+            assert!(!cap.join(format!("{key}.fx")).exists());
+        }
+        assert!(logged("not captured, line break in the function"));
+    });
+}
+
+/// THESEUS_FX_CAPTURE unset: nothing is written, and the compile is the same.
+#[test]
+fn capture_unset_writes_nothing() {
+    in_own_process(
+        concat!(module_path!(), "::capture_unset_writes_nothing"),
+        || {
+            let (mut ctx, store, _) = capture_setup(None);
+            assert_eq!(compile_vector(&mut ctx, &store), S_OK);
+            // Nowhere a capture could have gone: the store, the current (temporary) directory.
+            let key = shader_vector().key;
+            for d in [store.clone(), std::env::temp_dir()] {
+                for ext in ["txt", "fx"] {
+                    assert!(!d.join(format!("{key}.{ext}")).exists());
+                }
+            }
+            assert!(!logged("captured compile"));
+            assert!(!logged("d3dx: capture "));
+        },
+    );
+}
+
+/// A capture dir that can't be written (under a regular file): each failure is logged, no
+/// "captured", and the compile's HRESULT and shader are what they'd be without capture.
+#[test]
+fn capture_failure_logged() {
+    in_own_process(concat!(module_path!(), "::capture_failure_logged"), || {
+        let (mut ctx, store, _) = capture_setup(None);
+        let file = std::env::temp_dir().join(format!("theseus-cap-file-{}", std::process::id()));
+        assert!(std::fs::write(&file, b"not a directory").is_ok());
+        unsafe { envvar::set_var("THESEUS_FX_CAPTURE", file.join("sub")) };
+        let c = &mut ctx;
+        assert_eq!(compile_vector(c, &store), S_OK);
+        assert_eq!(buffer(c, read(c, OUT)), TINY);
+        let key = shader_vector().key;
+        assert!(logged(&format!("capture {key}: can't create")));
+        assert!(logged(&format!("capture {key}: can't write")));
+        assert!(!logged("captured compile"));
+        let _ = std::fs::remove_file(&file);
+    });
+}
+
+/// D3DXCompileShaderFromFileA with a NULL include: its #includes are recorded as D3DX's
+/// file-system include opens them, from the including file's directory ('/' as '\\'), nested
+/// ones from theirs; one that isn't there is recorded by name (replay.py then skips the
+/// request, with its reason) and logged.
+#[test]
+fn capture_from_file_includes() {
+    in_own_process(
+        concat!(module_path!(), "::capture_from_file_includes"),
+        || {
+            let (mut ctx, _, cap) = capture_setup(Some("fromfile"));
+            let cap = cap.unwrap();
+            let c = &mut ctx;
+            let src_dir = format!("theseus-cap-src-{}", std::process::id());
+            let root = std::env::temp_dir().join(&src_dir);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(std::fs::create_dir_all(root.join("sub")).is_ok());
+            let main =
+                b"#include \"sub/a.h\"\n#include \"gone.h\"\nfloat4 main() : COLOR { return A; }\n";
+            assert!(std::fs::write(root.join("main.hlsl"), main).is_ok());
+            assert!(
+                std::fs::write(root.join("sub/a.h"), b"#include \"b.h\"\n#define A B\n").is_ok()
+            );
+            assert!(std::fs::write(root.join("sub/b.h"), b"#define B 0\n").is_ok());
+            // b.h in the main file's directory too: the nested include must come from sub/.
+            assert!(std::fs::write(root.join("b.h"), b"wrong").is_ok());
+            let name = cstr(c, NAME, format!("{src_dir}\\main.hlsl").as_bytes());
+            let fun = cstr(c, FUNC, b"main");
+            let prof = cstr(c, PROF, b"ps_2_0");
+            let key = store::shader_key(main, &[], 0, "main", "ps_2_0");
+            assert_eq!(
+                D3DXCompileShaderFromFileA(c, name, 0, 0, fun, prof, 0, OUT, ERR, 0),
+                E_FAIL
+            );
+            let txt = std::fs::read_to_string(cap.join(format!("{key}.txt"))).unwrap_or_default();
+            let incs: Vec<&str> = txt.lines().filter(|l| l.starts_with("include ")).collect();
+            assert_eq!(
+                incs,
+                ["include gone.h", "include sub/a.h", "include b.h"],
+                "{txt}"
+            );
+            let read = |n: &str| std::fs::read(cap.join("inc").join(n)).ok();
+            assert_eq!(
+                read("a.h").as_deref(),
+                Some(&b"#include \"b.h\"\n#define A B\n"[..])
+            );
+            assert_eq!(read("b.h").as_deref(), Some(&b"#define B 0\n"[..]));
+            assert_eq!(read("gone.h"), None);
+            assert!(logged(&format!("capture {key}: include gone.h not read")));
+            assert!(logged(&format!("captured compile {key}")));
+
+            // Another file named b.h, from elsewhere: a collision, logged; the first is kept.
+            let other = b"#include \"b.h\"\nfloat4 main() : COLOR { return 1; }\n";
+            assert!(std::fs::write(root.join("other.hlsl"), other).is_ok());
+            let name = cstr(c, NAME, format!("{src_dir}\\other.hlsl").as_bytes());
+            assert_eq!(
+                D3DXCompileShaderFromFileA(c, name, 0, 0, fun, prof, 0, OUT, ERR, 0),
+                E_FAIL
+            );
+            assert!(logged("already holds a different file (name collision)"));
+            assert_eq!(read("b.h").as_deref(), Some(&b"#define B 0\n"[..]));
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&cap);
+        },
+    );
+}

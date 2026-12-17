@@ -107,7 +107,7 @@ fn compile_shader(
     function: u32,
     profile: u32,
     flags: u32,
-    include: u32,
+    inc: store::IncludeFrom,
     shader: u32,
     errors: u32,
     constant_table: u32,
@@ -122,7 +122,16 @@ fn compile_shader(
     let defs = read_defines(ctx, defines);
     let (fun, prof) = (arg_str(ctx, function), arg_str(ctx, profile));
     let key = store::shader_key(source, &defs, flags, &fun, &prof);
-    store::capture_shader(ctx, &key, source, &defs, flags, &fun, &prof, include);
+    store::capture_shader(
+        ctx,
+        &key,
+        source,
+        &defs,
+        flags,
+        (function != 0).then_some(fun.as_str()),
+        (profile != 0).then_some(prof.as_str()),
+        inc,
+    );
     let Some(blob) = store::lookup_ext(&key, "cso") else {
         store::report_miss(api, &key, "cso");
         return compile_failed(ctx, api, &key, "cso", errors);
@@ -182,7 +191,7 @@ pub fn D3DXCompileShader(
         function,
         profile,
         flags,
-        include,
+        store::IncludeFrom::Guest(include),
         shader,
         error_msgs,
         constant_table,
@@ -214,6 +223,13 @@ pub fn D3DXCompileShaderFromFileA(
     let Some(source) = read_main_file(ctx, filename, include) else {
         return D3DXERR_INVALIDDATA;
     };
+    // With no include, D3DX opens the file's #includes from its directory
+    // (d3dx_include_from_file): the capture records them the same way.
+    let main = arg_str(ctx, filename);
+    let inc = match include {
+        0 => store::IncludeFrom::File(&main),
+        p => store::IncludeFrom::Guest(p),
+    };
     compile_shader(
         ctx,
         "D3DXCompileShaderFromFileA",
@@ -222,7 +238,7 @@ pub fn D3DXCompileShaderFromFileA(
         entrypoint,
         profile,
         flags,
-        include,
+        inc,
         shader,
         error_messages,
         constant_table,
