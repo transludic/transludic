@@ -30,7 +30,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Tickets: the turn belongs to the holder of ticket `serving`; the next to ask gets `next`.
 /// `retired`: tickets taken for threads that never started (`thread_failed`), which nobody
@@ -113,7 +113,7 @@ pub fn mode() -> Mode {
         }
         if m != Mode::Turn {
             // Nobody holds the lock at the start: the first thread takes it at its first call.
-            TURN.lock().unwrap().next = 0;
+            TURN.lock().unwrap_or_else(PoisonError::into_inner).next = 0;
             log::warn!("threads: {m:?} (guest code in parallel, winapi under one lock)");
         }
         m
@@ -159,7 +159,7 @@ pub fn enter(name: &'static str) -> Enter {
         acquire();
         lock_stats::waited(name, lock_stats::now().saturating_sub(t0));
     }
-    DEPTH.set(d + 1);
+    DEPTH.set(d.saturating_add(1));
     Enter(Some((name, 0)))
 }
 
@@ -170,7 +170,7 @@ impl Drop for Enter {
     #[inline(always)]
     fn drop(&mut self) {
         if let Some((name, _)) = self.0 {
-            let d = DEPTH.get() - 1;
+            let d = DEPTH.get().saturating_sub(1);
             DEPTH.set(d);
             if d == 0 {
                 release();
@@ -382,7 +382,7 @@ fn time_slice() {
 /// total and longest, in µs; the top lines with each stats line. Natively the clock is
 /// Instant, on the web performance.now() (a call out of wasm: only with the stats on).
 mod lock_stats {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, PoisonError};
 
     thread_local! {
         /// When this thread last took the lock (ns), and how long it has held it since the
@@ -401,7 +401,11 @@ mod lock_stats {
     /// The lock was let go (parallel mode's release).
     pub fn let_go() {
         if on() {
-            HELD_NS.set(HELD_NS.get() + now().saturating_sub(HELD_SINCE.get()));
+            HELD_NS.set(
+                HELD_NS
+                    .get()
+                    .saturating_add(now().saturating_sub(HELD_SINCE.get())),
+            );
         }
     }
     #[derive(Default, Clone, Copy)]
@@ -437,7 +441,7 @@ mod lock_stats {
         if !on() {
             return;
         }
-        let mut t = TABLE.lock().unwrap();
+        let mut t = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
         match t.iter_mut().find(|e| std::ptr::eq(e.0, name)) {
             Some(e) => f(&mut e.1),
             None => {
@@ -450,15 +454,15 @@ mod lock_stats {
 
     pub fn waited(name: &'static str, ns: u64) {
         with(name, |s| {
-            s.n += 1;
-            s.wait += ns;
+            s.n = s.n.saturating_add(1);
+            s.wait = s.wait.saturating_add(ns);
             s.wait_max = s.wait_max.max(ns);
         });
     }
 
     pub fn held(name: &'static str, ns: u64) {
         with(name, |s| {
-            s.hold += ns;
+            s.hold = s.hold.saturating_add(ns);
             s.hold_max = s.hold_max.max(ns);
         });
     }
@@ -468,7 +472,7 @@ mod lock_stats {
         if !on() {
             return;
         }
-        let t = std::mem::take(&mut *TABLE.lock().unwrap());
+        let t = std::mem::take(&mut *TABLE.lock().unwrap_or_else(PoisonError::into_inner));
         let line = |(name, s): &(&str, S)| {
             format!(
                 "{name} x{} hold {}us (max {}) wait {}us (max {})",
@@ -534,10 +538,10 @@ pub fn check_held(what: &'static str) {
     }
     static SEEN: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
     let n = {
-        let mut seen = SEEN.lock().unwrap();
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
         match seen.iter_mut().find(|e| e.0 == what) {
             Some(e) => {
-                e.1 += 1;
+                e.1 = e.1.saturating_add(1);
                 e.1
             }
             None => {
