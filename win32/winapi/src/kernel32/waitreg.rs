@@ -195,8 +195,9 @@ pub fn RegisterWaitForSingleObject(
 }
 
 /// The wait both RegisterWaitForSingleObject functions start (hObject already resolved); with
-/// `out`, its handle is stored there before the wait thread starts (an unwritable `out` is
-/// ERROR_NOACCESS, with no wait).
+/// `out`, its handle is stored there, and the wait registered, before the wait thread starts (an
+/// unwritable or NULL `out` is ERROR_NOACCESS, with no wait; if the thread can't start, `out` is
+/// put back as it was).
 fn register_wait(
     ctx: &mut Context,
     hObject: HANDLE,
@@ -229,13 +230,30 @@ fn register_wait(
     if cancel.is_null() {
         return HANDLE::null();
     }
-    if let Some(out) = out
-        && !crate::guest::write_bytes(&mut ctx.memory, out, &cancel.to_raw().to_le_bytes())
-    {
-        crate::guest::bad_pointer("RegisterWaitForSingleObject", out);
-        super::event::close(cancel);
-        set_last_error(998); // ERROR_NOACCESS
-        return HANDLE::null();
+    // Wine stores *out and registers the wait together, before any callback can run, and leaves
+    // *out alone when it fails (threadpool.c RtlRegisterWait 3441-3445): *out's old value, to
+    // put back if the thread doesn't start. A NULL out, where Wine faults, is ERROR_NOACCESS.
+    let mut saved = None;
+    if let Some(out) = out {
+        let old =
+            crate::guest::user_bytes(&ctx.memory, out, 4).and_then(|b| <[u8; 4]>::try_from(b).ok());
+        match old {
+            Some(old)
+                if crate::guest::write_user(
+                    &mut ctx.memory,
+                    out,
+                    &cancel.to_raw().to_le_bytes(),
+                ) =>
+            {
+                saved = Some((out, old));
+            }
+            _ => {
+                crate::guest::bad_pointer("RegisterWaitForSingleObject", out);
+                super::event::close(cancel);
+                set_last_error(998); // ERROR_NOACCESS
+                return HANDLE::null();
+            }
+        }
     }
     let wait = Arc::new(Wait {
         cancel,
@@ -246,6 +264,8 @@ fn register_wait(
     super::add_ref(cancel);
     let once = dwFlags & WT_EXECUTEONLYONCE != 0;
     let w = Arc::clone(&wait);
+    // Found by its handle (UnregisterWait from the callback) before the thread starts.
+    waits().push((cancel.to_raw(), wait));
     let name = format!("registered wait {:x}", hObject.to_raw());
     let (thread, _) = lock().create_thread(ctx, name, false, move |ctx| {
         w.thread_id.store(ctx.thread_id, Ordering::Release);
@@ -294,13 +314,16 @@ fn register_wait(
     });
     if thread.is_null() {
         // Nothing will wait: no handle (create_thread set ERROR_NOT_ENOUGH_MEMORY), and both
-        // references to the cancel event go.
+        // references to the cancel event go, with its registration, and `out` is as it was.
+        waits().retain(|(k, _)| *k != cancel.to_raw());
+        if let Some((out, old)) = saved {
+            crate::guest::write_user(&mut ctx.memory, out, &old);
+        }
         super::event::close(cancel);
         super::event::close(cancel);
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return HANDLE::null();
     }
-    waits().push((cancel.to_raw(), wait));
     // The wait is found by its own handle; the thread's handle isn't the guest's.
     super::CloseHandle(ctx, thread);
     cancel

@@ -165,7 +165,7 @@ pub(super) enum Kind {
     None,
 }
 
-fn kind(h: u32) -> Kind {
+pub(super) fn kind(h: u32) -> Kind {
     let [input, output, error] = super::file::CONSOLE_HANDLES;
     if h == 0 {
         Kind::None

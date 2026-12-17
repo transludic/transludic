@@ -171,6 +171,14 @@ fn second_screen_buffer() {
         assert!(GetConsoleScreenBufferInfo(&mut ctx, h, OUT));
         assert_eq!(ctx.memory.read::<i16>(OUT), 80);
         assert!(SetConsoleActiveScreenBuffer(&mut ctx, h));
+        // The buffer isn't made active (conhost screen_buffer_activate): logged as faked!.
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|s| s.0 == "differs" && s.2.contains("SetConsoleActiveScreenBuffer")),
+            "{:?}",
+            crate::faked::snapshot()
+        );
         let n = text(&mut ctx, b"xy");
         assert!(WriteConsoleA(&mut ctx, h, TEXT, n, OUT, 0));
         assert_eq!(cell(&mut ctx, h, 1, 0).0, b'y');
@@ -306,6 +314,22 @@ static CONSOLE_WAIT_FIRED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Ve
 /// What each signaled_function call found at RegisterWaitForSingleObject's phNewWaitObject.
 static CONSOLE_WAIT_SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
+/// What each unregistering callback found at phNewWaitObject, and its UnregisterWait of that.
+static UNREGISTER_SEEN: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// waitreg's TEST_HOOK for a wait on an object already signalled: the callback, run at once,
+/// unregisters the handle it finds at phNewWaitObject, then sets its context.
+fn install_unregistering_function() {
+    crate::test_util::ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, _addr, a| {
+            let w = ctx.memory.read::<u32>(OUT + 0x100);
+            let ok = UnregisterWait(ctx, w);
+            UNREGISTER_SEEN.lock().unwrap().push((w, ok));
+            SetEvent(ctx, crate::HANDLE::from_raw(a[0]));
+        }))
+    });
+}
+
 fn install_signaled_function() {
     crate::test_util::ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, _addr, a| {
@@ -322,7 +346,11 @@ fn install_signaled_function() {
 // provenance: clean (expected values: Wine 12 dlls/kernel32/tests/console.c
 // testWaitForConsoleInput 1176-1203: RegisterWaitForSingleObject on the console input is TRUE,
 // WriteConsoleInputW fires the callback with timeout FALSE, UnregisterWait succeeds; after
-// FlushConsoleInputBuffer the completion wait times out and UnregisterWait is TRUE)
+// FlushConsoleInputBuffer the completion wait times out and UnregisterWait is TRUE;
+// Wine 12.0-rc1 dlls/ntdll/threadpool.c RtlRegisterWait 3441-3445: *out is stored with the wait
+// registered, and left alone on failure; a NULL out faults in Wine, here the logged bad-pointer
+// divergence; kernel32/tests/thread.c test_RegisterWaitForSingleObject: UnregisterWait from
+// the callback is TRUE)
 /// RegisterWaitForSingleObject (the BOOL export, not the Ex one) waits on the console input.
 /// It was missing: console.c failed 1178 and then waited forever at 1190 (the timeout).
 #[test]
@@ -387,6 +415,67 @@ fn register_wait_on_console_input() {
             assert_eq!(WaitForSingleObject(&mut ctx, complete, 100), WAIT_TIMEOUT);
             let w = ctx.memory.read::<u32>(wait);
             assert!(UnregisterWait(&mut ctx, w));
+            // An object already signalled: the callback runs at once, finds the handle at
+            // phNewWaitObject and unregisters it (Wine stores *out and registers the wait under
+            // waitqueue.cs, threadpool.c RtlRegisterWait 3441-3445; from the callback: TRUE).
+            *waitreg::TEST_HOOK.lock().unwrap() = Some(install_unregistering_function);
+            let signalled = CreateEventW(
+                &mut ctx,
+                crate::Ptr::new(0),
+                false,
+                true,
+                crate::Ptr::new(0),
+            );
+            assert!(RegisterWaitForSingleObject(
+                &mut ctx,
+                crate::Ptr::new(wait),
+                signalled,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                0
+            ));
+            let w = ctx.memory.read::<u32>(wait);
+            assert_eq!(WaitForSingleObject(&mut ctx, complete, 5000), 0);
+            assert_eq!(*UNREGISTER_SEEN.lock().unwrap(), [(w, true)]);
+            assert_eq!(waitreg::registered(), 0);
+            // phNewWaitObject NULL: Wine's RtlRegisterWait writes *out unchecked and faults; here
+            // that is the logged bad-pointer divergence: FALSE, ERROR_NOACCESS, no wait.
+            assert!(!RegisterWaitForSingleObject(
+                &mut ctx,
+                crate::Ptr::new(0),
+                signalled,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                0
+            ));
+            assert_eq!(GetLastError(&mut ctx), 998);
+            assert_eq!(waitreg::registered(), 0);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|s| s.1 == "guest" && s.2.contains("ERROR_NOACCESS")),
+                "{:?}",
+                crate::faked::snapshot()
+            );
+            // No wait thread: FALSE, and *phNewWaitObject untouched, as Wine leaves *out when
+            // RtlRegisterWait fails.
+            crate::guest::write_bytes(&mut ctx.memory, wait, &0xdead_beefu32.to_le_bytes());
+            thread::FAIL_SPAWN.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(!RegisterWaitForSingleObject(
+                &mut ctx,
+                crate::Ptr::new(wait),
+                signalled,
+                cb,
+                complete.to_raw(),
+                u32::MAX,
+                0
+            ));
+            thread::FAIL_SPAWN.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(GetLastError(&mut ctx), 8);
+            assert_eq!(ctx.memory.read::<u32>(wait), 0xdead_beef);
+            assert_eq!(waitreg::registered(), 0);
         },
     );
 }
