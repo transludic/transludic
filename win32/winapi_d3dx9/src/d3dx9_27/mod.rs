@@ -23,6 +23,11 @@
 mod buffer_oom_tests;
 pub mod compile;
 pub mod ctab;
+mod disasm;
+#[cfg(test)]
+mod disasm_test_data;
+#[cfg(test)]
+mod disasm_tests;
 mod dxt;
 #[cfg(test)]
 mod dxt2_tests;
@@ -101,11 +106,14 @@ mod surface_tests;
 pub(crate) mod tests;
 mod texture;
 #[cfg(test)]
+mod texture_cube_volume_tests;
+#[cfg(test)]
 mod texture_tests;
 mod values;
 
 pub use compile::*;
 pub use ctab::*;
+pub use disasm::*;
 pub use effect::ID3DXEffect;
 pub use font::*;
 pub use line::*;

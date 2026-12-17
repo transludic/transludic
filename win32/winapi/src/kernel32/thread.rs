@@ -136,9 +136,11 @@ pub fn thread_alive(id: u32) -> bool {
 }
 
 /// Threads that TerminateThread ended from another thread and that haven't stopped yet (their
-/// ids). Threads take turns (gil.rs), so the target isn't running when it's terminated: the
-/// caller does what others can see at once (`terminate_other`), and the target stops for good
-/// at its next resume point (`stop_if_terminated`), running no more of its code.
+/// ids). When threads take turns (gil.rs, the default), the target isn't running when it's
+/// terminated: the caller does what others can see at once (`terminate_other`), and the target
+/// stops for good at its next resume point (`stop_if_terminated`), running no more of its code.
+/// In parallel mode the target may be running its own code: it stops only at its next winapi
+/// call (faked!, `terminate_other`).
 static TERMINATED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 /// TERMINATED's length: none, the common case, costs one load per resume point.
 static TERMINATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -151,6 +153,12 @@ static TERMINATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// TerminateThread doesn't notify DLLs or free the initial stack).
 // provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread), kill_thread
 pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
+    if crate::gil::parallel() {
+        crate::faked::faked!(
+            "kernel32",
+            "TerminateThread (THESEUS_THREADS=parallel): the target's handle is signalled while it may still run its own code; it stops at its next winapi call, so a call-free loop never stops (the interpreter has no safepoint)"
+        );
+    }
     let was_suspended = match kernel32::lock().objects.get_mut(handle) {
         Some(Object::Thread(t)) => std::mem::replace(&mut t.suspend, 0) > 0,
         _ => false,
@@ -357,6 +365,9 @@ impl kernel32::State {
         *teb = zerocopy::FromZeros::new_zeroed();
         teb.Peb = peb_addr;
         teb.Tib._Self = teb_addr;
+        // Wine's tests inline GetCurrentProcessId() as this field's read (fs:[0x20]), as do
+        // some CRTs (Wine: include/processthreadsapi.h under __WINESRC__; process.c:451).
+        teb.ClientId_UniqueProcess = super::extra::current_process_id();
         teb.ClientId_UniqueThread = ctx.thread_id;
         // Windows' kernel fills a new TEB's CurrentLocale with the default thread locale when it
         // creates the thread (k32cp review: nonzero before any call), so CP_THREAD_ACP is right
@@ -393,7 +404,7 @@ impl kernel32::State {
         m.write::<u64>(teb + 0x08, stack_hi as u64); // StackBase
         m.write::<u64>(teb + 0x10, stack_lo as u64); // StackLimit
         m.write::<u64>(teb + 0x30, teb as u64); // Self
-        m.write::<u64>(teb + 0x40, 1); // ClientId.UniqueProcess
+        m.write::<u64>(teb + 0x40, super::extra::current_process_id() as u64); // ClientId.UniqueProcess
         m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
         // TODO: a PEB64 (this is the 32-bit layout's address).
         m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
@@ -791,9 +802,27 @@ pub fn CreateThread(
     handle
 }
 
+/// GetCurrentThread()'s pseudo-handle, NtCurrentThread() (HANDLE)~1.
+pub(crate) const CURRENT_THREAD: u32 = 0xffff_fffe;
+
+/// The handle-table handle `h` names: the calling thread's own handle for the pseudo-handle
+/// (Wine: server/thread.c get_thread_from_handle takes ~1 as the current thread), `h` otherwise.
+pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
+    if h.to_raw() == CURRENT_THREAD && ctx.thread_handle != 0 {
+        HANDLE::from_raw(ctx.thread_handle)
+    } else {
+        h
+    }
+}
+
+/// The pseudo-handle (HANDLE)~1, as Windows and Wine give it (dlls/kernelbase/thread.c
+/// kernelbase_GetCurrentThread): CloseHandle of it is a no-op, and every thread call resolves it
+/// to the caller (real_thread_handle, thread_id_of); DuplicateHandle turns it into a real one.
+// Wine: dlls/kernelbase/thread.c GetCurrentThread
+// provenance: wine-informed dlls/kernelbase/thread.c GetCurrentThread
 #[win32_derive::dllexport]
-pub fn GetCurrentThread(ctx: &mut Context) -> HANDLE {
-    HANDLE::from_raw(ctx.thread_handle)
+pub fn GetCurrentThread(_ctx: &mut Context) -> HANDLE {
+    HANDLE::from_raw(CURRENT_THREAD)
 }
 
 #[win32_derive::dllexport]
@@ -803,6 +832,7 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
+    let hThread = real_thread_handle(ctx, hThread);
     let code = match kernel32::lock().objects.get(hThread) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
         // A child process's thread: it ends with the process (child.rs).
@@ -949,7 +979,8 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 /// count. A child process's thread handle keeps its own count (child.rs).
 // Wine: dlls/kernelbase/thread.c ResumeThread (server/thread.c resume_thread)
 #[win32_derive::dllexport]
-pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
+pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let hThread = real_thread_handle(ctx, hThread);
     let prev = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             return p
@@ -975,8 +1006,10 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
     prev
 }
 
-/// Threads with a suspend count above 0: none, the common case, costs one load per hand-over.
-pub(super) static SUSPENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// Threads with a suspend count above 0: none, the common case, costs one load per hand-over
+// (and per loop head of code translated for parallel threads, which stops at its next one:
+// gil::safepoint).
+pub(super) use runtime::interrupt::SAFEPOINT_REQUESTS as SUSPENDED;
 
 /// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
 pub fn self_suspended() -> bool {
@@ -992,14 +1025,16 @@ pub fn self_suspended() -> bool {
         .any(|(_, o)| matches!(o, Object::Thread(t) if t.id == id && t.suspend > 0))
 }
 
-/// The count goes up. Threads take turns (gil.rs), so another thread isn't running now: it
-/// stays where it is (in a wait, or waiting for its turn) until ResumeThread brings the count
-/// back to 0. A thread suspending itself hands the turn over now. Returns the previous count.
+/// The count goes up. When threads take turns (gil.rs, the default), another thread isn't
+/// running now: it stays where it is (in a wait, or waiting for its turn) until ResumeThread
+/// brings the count back to 0. In parallel mode it may be running: it stops at its next winapi
+/// call or translated loop head (gil::safepoint), not at once (faked!). A thread suspending itself hands the turn over now. Returns the previous count.
 /// (The Dark Engine's worker threads suspend themselves when told to stop.) A child process's
 /// thread handle keeps its own count (child.rs).
 // Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let hThread = real_thread_handle(ctx, hThread);
     let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             let r = p
@@ -1028,6 +1063,12 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             return u32::MAX;
         }
     };
+    if !own && crate::gil::parallel() {
+        crate::faked::faked!(
+            "kernel32",
+            "SuspendThread of another thread (THESEUS_THREADS=parallel): it returns while the target still runs; the target stops at its next winapi call or translated loop head, never inside the interpreter (no safepoint there)"
+        );
+    }
     if prev == 0 {
         SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

@@ -21,6 +21,14 @@ impl DrawClip {
         DrawClip(super::clip_region::dc_clip(hdc))
     }
 
+    /// This clip cut to `region` as well (device units).
+    pub(crate) fn and(self, region: Region) -> DrawClip {
+        DrawClip(Some(match self.0 {
+            Some(r) => r.combine(&region, crate::region::RgnOp::And),
+            None => region,
+        }))
+    }
+
     /// No clip region: everything the bitmap holds may be drawn.
     pub(crate) fn none() -> DrawClip {
         DrawClip(None)

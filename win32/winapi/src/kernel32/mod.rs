@@ -211,6 +211,8 @@ mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
+mod tests_k32con;
+#[cfg(test)]
 mod tests_k32e;
 #[cfg(test)]
 mod tests_k32e_cov;
@@ -240,6 +242,8 @@ mod tests_mui;
 mod tests_oem;
 #[cfg(test)]
 mod tests_profile_wine;
+#[cfg(test)]
+mod tests_pseudo;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]

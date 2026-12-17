@@ -463,3 +463,86 @@ fn enteridle_goes_to_owner() {
         assert_ne!(idle[0].1, 0); // the dialog
     });
 }
+
+/// How many WM_PAINTs the never-validating owner got.
+type Paints = Rc<RefCell<u32>>;
+
+const WM_PAINT: u32 = 0x000f;
+
+/// An owner whose procedure returns 0 on WM_PAINT without BeginPaint/ValidateRect: its update
+/// region stays, so WM_PAINT keeps coming and the modal loop's queue never goes empty. The dialog
+/// procedure ends the dialog on WM_COMMAND (the command's id + 0x1000). A watchdog aborts the
+/// child if the loop spins on (the old behaviour) so the red run fails instead of hanging.
+fn never_drained_dialog(ctx: &mut Context) -> (i32, Paints) {
+    super::dialog_modal::TEST_DEADLINE_NS.store(200_000_000, std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        eprintln!("never_drained_dialog: the modal loop spun for 30 s, aborting");
+        std::process::abort();
+    });
+    let owner = owner_window(ctx);
+    SetWindowLongA(ctx, owner, -4, CALLBACK_4); // GWL_WNDPROC
+    let paints: Paints = Rc::new(RefCell::new(0));
+    let p2 = paints.clone();
+    let owner_raw = owner.to_raw();
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+            if a[0] == owner_raw {
+                if a[1] == WM_PAINT {
+                    *p2.borrow_mut() += 1;
+                }
+                ctx.cpu.regs.eax = 0;
+                return;
+            }
+            let dlg = HWND::from_raw(a[0]);
+            ctx.cpu.regs.eax = match a[1] {
+                WM_INITDIALOG => 1,
+                WM_COMMAND => {
+                    EndDialog(ctx, dlg, ((a[2] & 0xffff) + 0x1000) as i32);
+                    1
+                }
+                _ => 0,
+            };
+        }))
+    });
+    assert!(InvalidateRect(ctx, owner, Ptr::new(0), false));
+    let r = dialog_box(ctx, owner);
+    (r, paints)
+}
+
+/// Strict mode with no rule and a queue that never goes empty (a never-validating owner): the
+/// dialog is shown anyway after the deadline (logged faked), then fails like any unanswered one
+/// (-1, a logged fatal), never a silent spin.
+#[test]
+fn strict_never_drained_queue_fails() {
+    in_own_process(
+        concat!(module_path!(), "::strict_never_drained_queue_fails"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "") };
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (r, paints) = never_drained_dialog(ctx);
+            assert_eq!(r, -1);
+            assert!(*paints.borrow() > 1, "the owner's WM_PAINT kept coming");
+        },
+    );
+}
+
+/// THESEUS_DIALOG_AUTO's rule still answers a dialog whose queue never goes empty: shown after
+/// the deadline, its button clicked, the procedure's own EndDialog result returned.
+#[test]
+fn auto_answer_never_drained_queue() {
+    in_own_process(
+        concat!(module_path!(), "::auto_answer_never_drained_queue"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "*:100") };
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (r, paints) = never_drained_dialog(ctx);
+            assert_eq!(r, 0x1064);
+            assert!(*paints.borrow() > 1, "the owner's WM_PAINT kept coming");
+        },
+    );
+}

@@ -889,7 +889,10 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
-    let (bitmap, rop2, bk, display) = (dc.bitmap().clone(), dc.rop2, dc.bk_color, dc.display);
+    // A window DC got before the host window (user32 new_window_dc) has the placeholder bitmap
+    // without pixels but stands for the window's part of the 32-bit screen, as a display DC.
+    let display = dc.display || (dc.hwnd != 0 && dc.bitmap().pixels == 0);
+    let (bitmap, rop2, bk) = (dc.bitmap().clone(), dc.rop2, dc.bk_color);
     let p = dc.mapping.lp_to_dp(POINT { x, y });
     drop(state);
     let rect = crate::RECT {
@@ -916,14 +919,20 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         });
     }
     if bitmap.pixels == 0 {
-        // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here whose 1x1
-        // bitmap has no pixels behind it: nothing to draw into (Wine draws on the screen).
+        // A memory DC (no window)'s 1x1 default bitmap has no pixels behind it here: nothing to draw
+        // into, but the answer is still the colour its pixel gets (Wine: dibdrv_SetPixel
+        // answers get_pixel_color then pixel_to_colorref first): black or white, the nearer.
         crate::faked::faked!(
             "gdi32",
-            "SetPixel into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            "SetPixel into a bitmap without pixels (a new memory DC's 1x1 default): nothing drawn"
         );
-        let [r, g, b] = color.to_rgb();
-        return COLORREF::from_rgb(r, g, b);
+        return super::fill::pixel_color(hdc, &bitmap, color.0, bk, false).map_or_else(
+            || {
+                let [r, g, b] = color.to_rgb();
+                COLORREF::from_rgb(r, g, b)
+            },
+            |pixel| super::fill::pixel_to_colorref(&bitmap, pixel),
+        );
     }
     let Some(pixel) = super::fill::pixel_color(hdc, &bitmap, color.0, bk, false) else {
         crate::faked::faked!(

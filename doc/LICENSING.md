@@ -149,6 +149,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/gdi32/palette.rs (when present) | `TABLE_8`, `CreateHalftonePalette`, `AnimatePalette`, `GetNearestPaletteIndex` (port; comes with wing-fixes) | dlls/win32u/dib.c |
 | win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c, dlls/win32u/dib.c (nulldrv_StretchDIBits) |
 | win32/winapi/src/gdi32/emf_play.rs | (port; comes with gdimf3-fixes) | dlls/gdi32/enhmetafile.c (EnumEnhMetaFile, PlayEnhMetaFile, PlayEnhMetaFileRecord) |
+| win32/winapi/src/gdi32/bitmap.rs | `SetDIBitsToDevice`, `SetDIBits`, `pal_indices_table` (port; comes with gdisdtd-fixes), `put_rle`, `decode_rle` (port; comes with gdirle-fixes); the rest of the file is wine-informed | dlls/win32u/dib.c (NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice, set_di_bits, bitmapinfo_from_user_bitmapinfo, build_rle_bitmap), dlls/gdi32/dc.c (SetDIBitsToDevice) |
 | win32/winapi/src/gdi32/pen.rs | (port; comes with gdipen-fixes) | dlls/win32u/pen.c (create_pen, NtGdiExtCreatePen, PEN_GetObject), dlls/gdi32/objects.c (CreatePenIndirect, ExtCreatePen), dlls/win32u/brush.c (store_brush_pattern) |
 | win32/winapi/src/gdi32/wmf_play.rs (when present) | (port; comes with gdiwmf-fixes) | dlls/gdi32/metafile.c (PlayMetaFile, EnumMetaFile, PlayMetaFileRecord), dlls/gdi32/enhmetafile.c (SetWinMetaFileBits), dlls/gdi32/emfdc.c (GdiComment) |
 | win32/winapi/src/gdi32/polygon_rgn_wine.rs (when present) | (port; comes with gdirgn-fixes) | dlls/win32u/region.c (create_polypolygon_region and its edge table, scan_convert, REGION_Coalesce, translate) |
@@ -165,7 +166,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/advapi32/sddl.rs (when present) | (port; comes with advsddl-fixes) | dlls/sechost/security.c, dlls/advapi32/security.c |
 | win32/winapi/src/kernel32/memstatus_wine.rs (when present) | (port; comes with k32cov2-fixes) | dlls/kernel32/heap.c GlobalMemoryStatus |
 | win32/winapi/src/kernel32/codepage_wine.rs (when present) | (port; comes with k32cpconv-fixes) | dlls/kernelbase/locale.c (UTF-7, double-byte table conversions), dlls/ntdll/locale_private.h |
-| win32/winapi/src/kernel32/console_wine.rs (when present) | (port; comes with jksw3-fixes) | programs/conhost/conhost.c, dlls/kernelbase/console.c |
+| win32/winapi/src/kernel32/console_wine.rs (when present) | (port; comes with jksw3-fixes; `new_line`, `write_char`, `write_console` with k32con-fixes) | programs/conhost/conhost.c, dlls/kernelbase/console.c |
 | win32/winapi/src/kernel32/profile_wine.rs | (port; k32crys1-fixes) | dlls/kernel32/profile.c |
 | win32/winapi/src/dxdiagn/tree_wine.rs | `system_info`, `display_device` (port; crysdx-fixes) | dlls/dxdiagn/provider.c |
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |

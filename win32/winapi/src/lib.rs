@@ -84,10 +84,12 @@ pub mod iphlpapi;
 pub mod kernel32;
 // pub for the split-out DLL crates (win32/winapi_d3dx9).
 pub mod locked_state;
+pub mod mapi32;
 pub mod memstat;
 pub mod mpr;
 pub mod msacm32;
 pub mod msacm32_adpcm_wine;
+pub mod mscoree;
 pub mod msimg32;
 pub mod msvcrt;
 pub mod msvfw32;
@@ -143,6 +145,7 @@ pub mod wininet;
 pub mod winmm;
 pub mod winspool;
 pub mod wintrust;
+pub mod wmvcore;
 pub mod wnaspi32;
 pub mod ws2_32;
 pub mod wsock32;
@@ -555,8 +558,9 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
-        gil::yield_now();
+        crate::gil::spin();
     });
+    crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
     ctx.call_guest(exe.entry_point, &[]);

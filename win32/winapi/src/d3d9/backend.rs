@@ -533,6 +533,21 @@ fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> 
     Some(out)
 }
 
+/// The vertex shader a draw runs, if any: none when the vertex layout has pretransformed
+/// (POSITIONT, D3DFVF_XYZRHW) positions, which take the fixed-function path whatever shader is
+/// bound (d3d9 visual.c test_fog draws XYZRHW with a shader still set and expects
+/// pretransformed results).
+// provenance: wine-informed dlls/wined3d/wined3d_private.h use_vs (position_transformed)
+pub(super) fn vertex_shader_in_use(st: &State, elems: &[Element]) -> Option<u32> {
+    if elems.iter().any(|e| e.usage == usage::POSITIONT) {
+        return None;
+    }
+    st.objects
+        .get(&st.vertex_shader)
+        .filter(|o| o.kind == Some(Kind::VertexShader) && !o.blob.is_empty())
+        .map(|_| st.vertex_shader)
+}
+
 /// A D3DFOGMODE (D3DRS_FOGTABLEMODE, D3DRS_FOGVERTEXMODE: NONE 0, EXP 1, EXP2 2, LINEAR 3) as the
 /// shaders' fog formula (glsl::FragCommon::fog, ffp::VsKey::fog: 1 linear, 2 exp, 3 exp2; 0 none,
 /// also for a value outside the enum). The two numberings differ: taking the D3D value as the
@@ -1993,6 +2008,8 @@ impl Backend {
             k.tex_transform[i] = (t[tss::TEXTURETRANSFORMFLAGS] & 0xff) as u8;
         }
         if r[rs::FOGENABLE] != 0 {
+            k.fog_coord =
+                glsl::fog_coord(&st.transforms.get(&3).copied().unwrap_or(super::IDENTITY));
             k.fog = if r[rs::FOGTABLEMODE] != 0 {
                 5
             } else if k.rhw || r[rs::FOGVERTEXMODE] == 0 {
@@ -2362,11 +2379,7 @@ impl Backend {
             }
             _ => fvf_elements(st.fvf).0,
         };
-        let vs_obj = st
-            .objects
-            .get(&st.vertex_shader)
-            .filter(|o| o.kind == Some(Kind::VertexShader) && !o.blob.is_empty())
-            .map(|_| st.vertex_shader);
+        let vs_obj = vertex_shader_in_use(st, &elems);
         let ps_obj = st
             .objects
             .get(&st.pixel_shader)
@@ -2386,6 +2399,13 @@ impl Backend {
                         .map_or(Vec::new(), |o| vs_input_dcls(&o.blob))
                 });
                 let mut key = glsl::VsKey::default();
+                let r = &st.render_states;
+                if r.get(rs::FOGENABLE).is_some_and(|&v| v != 0)
+                    && r.get(rs::FOGTABLEMODE).is_some_and(|&v| v != 0)
+                {
+                    key.fog_src =
+                        glsl::fog_coord(&st.transforms.get(&3).copied().unwrap_or(super::IDENTITY));
+                }
                 for &(reg, usage_, index) in dcls.iter() {
                     if elems
                         .iter()
@@ -4025,9 +4045,9 @@ mod tests {
         super::super::reset_states(&mut st, false, 640, 480);
         st.render_states[rs::FOGENABLE] = 1;
         for (mode, formula, text) in [
-            (3, 1, "(u_fogparam.y - gl_FragCoord.z) * u_fogparam.w"),
-            (1, 2, "exp(-u_fogparam.z * gl_FragCoord.z)"),
-            (2, 3, "exp(-(u_fogparam.z * gl_FragCoord.z)"),
+            (3, 1, "(u_fogparam.y - d3d_fog) * u_fogparam.w"),
+            (1, 2, "exp(-u_fogparam.z * d3d_fog)"),
+            (2, 3, "exp(-(u_fogparam.z * d3d_fog)"),
         ] {
             st.render_states[rs::FOGTABLEMODE] = mode;
             let f = Backend::frag_common(&st, false);

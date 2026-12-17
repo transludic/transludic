@@ -10,6 +10,7 @@ edition = "2024"
 
 [dependencies]
 envvar = { path = "../../envvar" }
+exe = { path = "../../exe" }
 log = "0.4"
 runtime = { path = "../../runtime" }
 # The facade over winapi's crates (win32/winapi_facade), named `winapi` as before.

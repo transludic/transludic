@@ -123,7 +123,7 @@ pub fn CreateToolhelp32Snapshot(ctx: &mut Context, dwFlags: u32, th32ProcessID: 
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
-            "CreateToolhelp32Snapshot: only this process and its threads are listed (no parent, children or other processes; th32ParentProcessID 0)"
+            "CreateToolhelp32Snapshot: only this process and its threads are listed (no parent, children or other processes; th32ParentProcessID is the parent's id)"
         );
     }
     if dwFlags & TH32CS_SNAPPROCESS != 0 {
@@ -133,7 +133,7 @@ pub fn CreateToolhelp32Snapshot(ctx: &mut Context, dwFlags: u32, th32ProcessID: 
         snap.processes.push(ProcessEntry {
             id: me,
             threads: u32::try_from(threads.len()).unwrap_or(u32::MAX),
-            parent: 0,
+            parent: super::child::parent_process_id(),
             exe,
         });
     }
