@@ -27,6 +27,18 @@ fn objects<R>(f: impl FnOnce(&mut HashMap<u32, (u32, u32)>) -> R) -> R {
     f(g.get_or_insert_with(Default::default))
 }
 
+/// Whether `buffer`'s property set still has references: the buffer lives on while it does
+/// (Wine: buffer.c IKsPropertySetImpl_AddRef counts refiks in numIfaces).
+pub fn holds(buffer: u32) -> bool {
+    objects(|o| o.values().any(|&(b, refs)| b == buffer && refs > 0))
+}
+
+/// `buffer` was destroyed: its property set goes with it (Wine: buffer.c secondarybuffer_destroy
+/// frees the buffer with its embedded IKsPropertySet).
+pub fn forget(buffer: u32) {
+    objects(|o| o.retain(|_, (b, _)| *b != buffer));
+}
+
 /// The buffer's IKsPropertySet, with one more reference; None when its methods aren't
 /// registered (a compiled program that didn't opt in).
 pub fn for_buffer(ctx: &mut Context, buffer: u32) -> Option<u32> {
@@ -79,11 +91,18 @@ pub mod IKsPropertySet {
     }
 
     /// The buffer's QueryInterface, as the buffer's own vtable answers it: a DirectSoundCreate8
-    /// buffer's grants IDirectSoundBuffer8 (issue 1984: the DS1 one refused it).
+    /// buffer's grants IDirectSoundBuffer8 (issue 1984: the DS1 one refused it). A `this` that
+    /// isn't a property set we handed out is refused (logged): Wine would read through it.
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_QueryInterface (IDirectSoundBuffer8_QueryInterface)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
-        let buffer = objects(|o| o.get(&this).map(|v| v.0)).unwrap_or(0);
+        let Some(buffer) = objects(|o| o.get(&this).map(|v| v.0)) else {
+            crate::faked::qi_refused(&ctx.memory, "dsound", "IKsPropertySet", riid);
+            if ppv != 0 {
+                ctx.memory.write::<u32>(ppv, 0);
+            }
+            return 0x8000_4002; // E_NOINTERFACE
+        };
         crate::dsound8::query_as_buffer(ctx, buffer, riid, ppv)
     }
 
@@ -98,17 +117,24 @@ pub mod IKsPropertySet {
         })
     }
 
-    /// The count drops; the object stays with its buffer (Wine's frees a secondary buffer when
-    /// all its interfaces are released; the buffer's own Release does that here).
-    // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_Release
+    /// The count drops; at 0 the buffer goes too if its own and its other interfaces' counts are
+    /// 0 (Wine's numIfaces), the property set with it.
+    // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_Release (refiks 0 and numIfaces 0:
+    // secondarybuffer_destroy; the primary buffer's stays)
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        objects(|o| {
-            o.get_mut(&this).map_or(0, |v| {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let Some((buffer, refs)) = objects(|o| {
+            o.get_mut(&this).map(|v| {
                 v.1 = v.1.saturating_sub(1);
-                v.1
+                (v.0, v.1)
             })
-        })
+        }) else {
+            return 0;
+        };
+        if refs == 0 {
+            crate::dsound::IDirectSoundBuffer::destroy_if_released(ctx, buffer);
+        }
+        refs
     }
 
     // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_Get

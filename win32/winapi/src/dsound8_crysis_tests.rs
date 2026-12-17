@@ -62,7 +62,7 @@ fn iid(ctx: &mut Context, name: &str) -> u32 {
 }
 
 /// Wine's tests/ds3d8.c test_buffer8 (lines 186-245) on a secondary buffer, and the rows of
-/// tests/dsound.c 949-966 / ds3d8.c 715-725 for the controls; Initialize, Restore and a
+/// tests/dsound.c 960-966 for the cursors and ds3d8.c 715-725 for the controls; Initialize, Restore and a
 /// secondary buffer's SetFormat as Wine's buffer.c answers them (no test row: buffer.c:850-857
 /// DSERR_ALREADYINITIALIZED, IDirectSoundBufferImpl_Restore DS_OK, buffer.c:174-178
 /// DSERR_INVALIDCALL), all through the IDirectSoundBuffer8 exports.
@@ -122,7 +122,7 @@ fn buffer8_methods_as_wine() {
         assert_eq!(B::GetCurrentPosition(ctx, plain, OUT, 0), DS_OK);
         assert_eq!(ctx.memory.read::<u32>(OUT), 32);
 
-        // Volume, pan, frequency need their DSBCAPS_CTRL* flag (dsound.c:949-959).
+        // Volume, pan, frequency need their DSBCAPS_CTRL* flag (ds3d8.c:715-725).
         assert_eq!(B::GetVolume(ctx, plain, OUT), DSERR_CONTROLUNAVAIL);
         assert_eq!(B::SetVolume(ctx, plain, 0), DSERR_CONTROLUNAVAIL);
         assert_eq!(B::GetPan(ctx, plain, OUT), DSERR_CONTROLUNAVAIL);
@@ -187,13 +187,19 @@ fn ks_property_set_as_wine() {
         // A NULL out pointer: E_INVALIDARG (buffer.c:894-897).
         assert_eq!(Ks::QueryInterface(ctx, ks, riid, 0), 0x8007_0057);
 
-        // Set: no property set is supported (EAX 2.0 listener properties here).
+        // Each buffer QueryInterface took a buffer reference: 1 + 3.
+        for refs in [3, 2, 1] {
+            assert_eq!(IDirectSoundBuffer8::Release(ctx, buf), refs);
+        }
+
+        // Set: no property set is supported (DSPROPSETID_EAX20_ListenerProperties,
+        // {0306a6a8-b224-11d2-99e5-0000e8d8c722}: tests/propset.c:41-42).
         let eax20 = 0x3060;
         ctx.memory.write::<[u8; 16]>(
             eax20,
             [
-                0x40, 0x67, 0x60, 0x03, 0xb9, 0x4e, 0x1d, 0x11, 0xab, 0xa8, 0x00, 0x00, 0xf8, 0x05,
-                0x26, 0x91,
+                0xa8, 0xa6, 0x06, 0x03, 0x24, 0xb2, 0xd2, 0x11, 0x99, 0xe5, 0x00, 0x00, 0xe8, 0xd8,
+                0xc7, 0x22,
             ],
         );
         ctx.memory.write::<u32>(OUT, 0);
@@ -205,9 +211,67 @@ fn ks_property_set_as_wine() {
     });
 }
 
+/// The buffer lives on while its IKsPropertySet is referenced (Wine: buffer.c
+/// IKsPropertySetImpl_AddRef counts refiks in numIfaces, IKsPropertySetImpl_Release destroys the
+/// buffer when the last interface goes; the tests/ds3d.c and propset.c pattern of releasing the
+/// buffer before its property set): released to 0, the property set's
+/// QueryInterface(IID_IDirectSoundBuffer8) still gives the working buffer, and the buffer is freed
+/// once both are released, whichever goes last.
+#[test]
+fn ks_property_set_keeps_buffer() {
+    in_own_process(
+        concat!(module_path!(), "::ks_property_set_keeps_buffer"),
+        || {
+            use IDirectSoundBuffer8 as B;
+            use dsound::DSBCAPS_FLAGS as F;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let live = |b: u32| dsound::has_caps(b, F::empty());
+
+            // The property set released last.
+            let buf = 0x3100;
+            ds8_buffer(ctx, buf, F::empty());
+            let riid = iid(ctx, "IID_IKsPropertySet");
+            assert_eq!(B::QueryInterface(ctx, buf, riid, OUT), DS_OK);
+            let ks = ctx.memory.read::<u32>(OUT);
+            assert_eq!(B::Release(ctx, buf), 0);
+            let riid = iid(ctx, "IID_IDirectSoundBuffer8");
+            ctx.memory.write::<u32>(OUT, 0);
+            assert_eq!(Ks::QueryInterface(ctx, ks, riid, OUT), DS_OK);
+            assert_eq!(ctx.memory.read::<u32>(OUT), buf);
+            assert!(live(buf), "the property set keeps the buffer");
+            assert_eq!(B::SetCurrentPosition(ctx, buf, 32), DS_OK);
+            assert_eq!(B::GetCurrentPosition(ctx, buf, OUT, 0), DS_OK);
+            assert_eq!(ctx.memory.read::<u32>(OUT), 32);
+            assert_eq!(Ks::Release(ctx, ks), 0);
+            assert!(live(buf), "the QueryInterface reference keeps it");
+            assert_eq!(B::Release(ctx, buf), 0);
+            assert!(!live(buf), "freed with its last interface");
+            assert_eq!(Ks::AddRef(ctx, ks), 0, "the property set went with it");
+            // Not a property set (any more): refused, never the dead buffer.
+            for this in [ks, 0xbad0] {
+                ctx.memory.write::<u32>(OUT, 0xdead);
+                assert_eq!(Ks::QueryInterface(ctx, this, riid, OUT), E_NOINTERFACE);
+                assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+            }
+
+            // The buffer released first: the property set's Release frees it.
+            let buf = 0x3200;
+            ds8_buffer(ctx, buf, F::empty());
+            let riid = iid(ctx, "IID_IKsPropertySet");
+            assert_eq!(B::QueryInterface(ctx, buf, riid, OUT), DS_OK);
+            let ks = ctx.memory.read::<u32>(OUT);
+            assert_eq!(B::Release(ctx, buf), 0);
+            assert!(live(buf));
+            assert_eq!(Ks::Release(ctx, ks), 0);
+            assert!(!live(buf), "freed with its property set");
+        },
+    );
+}
+
 /// The 3D buffer's QueryInterface is its buffer's (Wine: sound3d.c
 /// IDirectSound3DBufferImpl_QueryInterface; tests/ds3d.c:537-541 gets the buffer back), and the
-/// listener counts its own references (sound3d.c:807-832; ds3d.c:777-778 releases it to 0).
+/// listener counts its own references (sound3d.c:807-832; ds3d.c:1227-1228 releases it to 0).
 #[test]
 fn ds3d_buffer_query_and_listener_refs() {
     in_own_process(
