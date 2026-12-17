@@ -1,7 +1,7 @@
 //! Modal dialogs (dlgmodal slice 2): DialogBoxIndirectParam runs the dialog's own procedure in a
 //! modal loop until EndDialog, and returns EndDialog's result; the owner is disabled meanwhile.
-//! Only with THESEUS_DIALOG=real or THESEUS_DIALOG_AUTO set until dialogs are drawn on the canvas
-//! (dlgmodal-NOTES "RULE"); without them the old answer stays (dialog.rs dialog_box). Expected
+//! The default since 2026-12-14 (headless, as these tests run, it is the strict auto-answer
+//! mode); THESEUS_DIALOG=fake keeps the old answer (dialog.rs dialog_box). Expected
 //! values from Wine 12 dlls/user32/dialog.c DIALOG_DoDialogBox, EndDialog and its tests
 //! (dlls/user32/tests/dialog.c test_DialogBoxParam: EndDialog from WM_INITDIALOG returns at once,
 //! the dialog never shown).
@@ -143,7 +143,7 @@ fn end_dialog_in_initdialog() {
         concat!(module_path!(), "::end_dialog_in_initdialog"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let seen = install(HWND::null(), |ctx, dlg| {
@@ -168,7 +168,7 @@ fn posted_command_ends_loop() {
         concat!(module_path!(), "::posted_command_ends_loop"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let owner = owner_window(ctx);
@@ -194,7 +194,7 @@ fn auto_answer_clicks_button() {
         concat!(module_path!(), "::auto_answer_clicks_button"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "*:100") };
+            unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "*:100") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let seen = install(HWND::null(), |_, _| {});
@@ -217,7 +217,7 @@ fn strict_unanswered_dialog_may_end_itself() {
         concat!(module_path!(), "::strict_unanswered_dialog_may_end_itself"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "") };
+            unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let seen = install(HWND::null(), |ctx, dlg| {
@@ -238,7 +238,7 @@ fn strict_unanswered_dialog_fails() {
         concat!(module_path!(), "::strict_unanswered_dialog_fails"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "Other:100") };
+            unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "Other:100") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let seen = install(HWND::null(), |_, _| {});
@@ -251,20 +251,82 @@ fn strict_unanswered_dialog_fails() {
     );
 }
 
-/// Without THESEUS_DIALOG/THESEUS_DIALOG_AUTO, the old answer: the default button's id, the
+/// THESEUS_DIALOG=fake, the explicit opt-out: the old answer, the default button's id, the
 /// procedure never run (faked, logged).
 #[test]
-fn default_is_still_answered() {
-    in_own_process(
-        concat!(module_path!(), "::default_is_still_answered"),
-        || {
-            let mut ctx = context();
-            let ctx = &mut ctx;
-            let seen = install(HWND::null(), |_, _| {});
-            assert_eq!(dialog_box(ctx, HWND::null()), IDOK as i32);
-            assert!(seen.borrow().is_empty());
-        },
-    );
+fn fake_is_still_answered() {
+    in_own_process(concat!(module_path!(), "::fake_is_still_answered"), || {
+        // SAFETY: in its own process (in_own_process), single-threaded here.
+        unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let seen = install(HWND::null(), |_, _| {});
+        assert_eq!(dialog_box(ctx, HWND::null()), IDOK as i32);
+        assert!(seen.borrow().is_empty());
+    });
+}
+
+/// THE SWITCH's default (no THESEUS_DIALOG): the real loop. Headless (THESEUS_HEADLESS, as unit
+/// tests run) it is the strict auto-answer mode: the procedure runs, and a dialog no rule answers
+/// and that doesn't end itself fails (-1), never the made-up default id.
+#[test]
+fn default_is_real() {
+    in_own_process(concat!(module_path!(), "::default_is_real"), || {
+        // SAFETY: in its own process (in_own_process), single-threaded here.
+        unsafe { envvar::remove_var("THESEUS_DIALOG") };
+        unsafe { envvar::remove_var("THESEUS_DIALOG_AUTO") };
+        assert!(matches!(
+            super::dialog_modal::mode(),
+            super::dialog_modal::Mode::Real { strict: true, .. }
+        ));
+        assert!(super::dialog_modal::real_loop());
+        assert!(!super::dialog_canvas::wanted(), "headless: not drawn");
+        unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
+        assert!(super::dialog_canvas::wanted(), "THESEUS_DIALOG=real: drawn");
+        unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
+        assert_eq!(super::dialog_modal::mode(), super::dialog_modal::Mode::Fake);
+        assert!(!super::dialog_modal::real_loop());
+    });
+}
+
+/// An unattended run without THESEUS_HEADLESS (SDL's dummy video driver: every *_iter.sh and
+/// smoke harness; THESEUS_UNATTENDED: the page under browser automation) gets the strict bounded
+/// loop, never a wait for a click nobody makes; a player's run (none of them) gets the drawn one.
+#[test]
+fn unattended_is_strict() {
+    in_own_process(concat!(module_path!(), "::unattended_is_strict"), || {
+        let strict = || match super::dialog_modal::mode() {
+            super::dialog_modal::Mode::Real { strict, .. } => strict,
+            super::dialog_modal::Mode::Fake => panic!("fake"),
+        };
+        // SAFETY: in its own process (in_own_process), single-threaded here.
+        unsafe {
+            for k in [
+                "THESEUS_DIALOG",
+                "THESEUS_DIALOG_AUTO",
+                "THESEUS_HEADLESS",
+                "THESEUS_UNATTENDED",
+            ] {
+                envvar::remove_var(k);
+            }
+            std::env::remove_var("SDL_VIDEODRIVER");
+        }
+        assert!(!strict(), "a player's run: the drawn loop");
+        assert!(super::dialog_canvas::wanted());
+        unsafe { std::env::set_var("SDL_VIDEODRIVER", "dummy") };
+        assert!(strict(), "SDL's dummy video driver: strict");
+        assert!(!super::dialog_canvas::wanted());
+        unsafe { std::env::set_var("SDL_VIDEODRIVER", "x11") };
+        assert!(!strict());
+        unsafe { envvar::set_var("THESEUS_UNATTENDED", "1") };
+        assert!(strict(), "browser automation: strict");
+        assert!(!super::dialog_canvas::wanted());
+        unsafe { envvar::set_var("THESEUS_UNATTENDED", "0") };
+        assert!(!strict());
+        unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
+        unsafe { envvar::set_var("THESEUS_UNATTENDED", "1") };
+        assert!(!strict(), "THESEUS_DIALOG=real: the drawn loop, asked for");
+    });
 }
 
 const WM_QUIT: u32 = 0x0012;
@@ -298,7 +360,7 @@ fn destroyed_dialog_returns_zero() {
         concat!(module_path!(), "::destroyed_dialog_returns_zero"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
             let mut ctx = context();
             let ctx = &mut ctx;
             install_raw(
@@ -331,7 +393,7 @@ fn quit_ends_loop_with_result() {
         concat!(module_path!(), "::quit_ends_loop_with_result"),
         || {
             // SAFETY: in its own process (in_own_process), single-threaded here.
-            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
             let mut ctx = context();
             let ctx = &mut ctx;
             install_raw(
@@ -366,7 +428,7 @@ fn quit_ends_loop_with_result() {
 fn enteridle_goes_to_owner() {
     in_own_process(concat!(module_path!(), "::enteridle_goes_to_owner"), || {
         // SAFETY: in its own process (in_own_process), single-threaded here.
-        unsafe { std::env::set_var("THESEUS_DIALOG_AUTO", "*:100") };
+        unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "*:100") };
         let mut ctx = context();
         let ctx = &mut ctx;
         let idle: Rc<RefCell<Vec<(u32, u32)>>> = Rc::new(RefCell::new(Vec::new()));

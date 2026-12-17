@@ -178,6 +178,8 @@ mod tests_heap_inplace;
 #[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
+mod tests_heapwalk;
+#[cfg(test)]
 mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;

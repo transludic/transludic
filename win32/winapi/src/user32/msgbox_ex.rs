@@ -45,6 +45,8 @@ mod tests {
         crate::test_util::in_own_process(
             concat!(module_path!(), "::message_box_ex_as_wine"),
             || {
+                // SAFETY: in its own process (in_own_process), single-threaded here.
+                unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
                 let mut ctx = crate::test_util::context();
                 assert!(crate::guest::write_cstr(&mut ctx.memory, 0x2000, b"text"));
                 assert!(crate::guest::write_cstr(

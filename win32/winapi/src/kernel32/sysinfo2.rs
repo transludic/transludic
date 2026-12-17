@@ -1,7 +1,7 @@
 // provenance-default: wine-informed (each function's Wine source cited beside it; the structures are winnt.h/winbase.h/tlhelp32.h ABI)
 //! kernel32 system queries Crysis imports (the Crysis worklist, coverage/api-needed): power
-//! status, the logical processor layout, heap information and the Toolhelp32 heap walk,
-//! activation-context section lookups and DeviceIoControl. Each answers as Windows (or, where
+//! status, the logical processor layout, the Toolhelp32 heap walk (HeapQueryInformation is
+//! heap.rs's), activation-context section lookups and DeviceIoControl. Each answers as Windows (or, where
 //! there is no Windows evidence here, Wine) does on a machine with what this one has: one CPU,
 //! mains power and no battery, no activation contexts, no devices.
 
@@ -91,54 +91,6 @@ pub fn GetLogicalProcessorInformation(ctx: &mut Context, Buffer: u32, ReturnLeng
     }
     if !crate::guest::write_bytes(&mut ctx.memory, Buffer, &entries) {
         crate::guest::bad_pointer("GetLogicalProcessorInformation", Buffer);
-        set_last_error(ERROR_NOACCESS);
-        return false;
-    }
-    true
-}
-
-/// HeapQueryInformation(HeapCompatibilityInformation): the heap's compatibility mode, 0 (the
-/// standard heap: there is no HeapSetInformation here to change it). The size needed (4) is
-/// stored first; a short buffer is ERROR_INSUFFICIENT_BUFFER, a handle that isn't a heap
-/// ERROR_NOACCESS, any other class ERROR_INVALID_PARAMETER.
-// Wine: dlls/ntdll/heap.c RtlQueryHeapInformation (STATUS_ACCESS_VIOLATION for no heap,
-// *size_out = sizeof(ULONG) before the size check, STATUS_BUFFER_TOO_SMALL,
-// STATUS_INVALID_INFO_CLASS otherwise); kernel32/tests/heap.c test_HeapCreate rows
-#[win32_derive::dllexport]
-pub fn HeapQueryInformation(
-    ctx: &mut Context,
-    HeapHandle: HANDLE,
-    HeapInformationClass: u32,
-    HeapInformation: u32,
-    HeapInformationLength: u32,
-    ReturnLength: u32,
-) -> bool {
-    const HEAP_COMPATIBILITY_INFORMATION: u32 = 0;
-    if HeapInformationClass != HEAP_COMPATIBILITY_INFORMATION {
-        crate::faked::faked!(
-            "kernel32",
-            "HeapQueryInformation: classes other than HeapCompatibilityInformation refused (ERROR_INVALID_PARAMETER, as Wine's STATUS_INVALID_INFO_CLASS)"
-        );
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return false;
-    }
-    if lock().heap(HeapHandle).is_none() {
-        set_last_error(ERROR_NOACCESS);
-        return false;
-    }
-    if ReturnLength != 0
-        && !crate::guest::write_bytes(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes())
-    {
-        crate::guest::bad_pointer("HeapQueryInformation", ReturnLength);
-        set_last_error(ERROR_NOACCESS);
-        return false;
-    }
-    if HeapInformationLength < 4 {
-        set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return false;
-    }
-    if !crate::guest::write_bytes(&mut ctx.memory, HeapInformation, &0u32.to_le_bytes()) {
-        crate::guest::bad_pointer("HeapQueryInformation", HeapInformation);
         set_last_error(ERROR_NOACCESS);
         return false;
     }
