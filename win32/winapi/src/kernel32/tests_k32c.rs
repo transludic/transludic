@@ -624,6 +624,8 @@ fn registered_wait_handles() {
 const OUT: u32 = 0x2000;
 
 fn console(ctx: &mut Context) -> u32 {
+    // The console's input event is a kernel32 object (k32con-fixes), as in a running program.
+    super::init_state(0, 0..0);
     assert!(super::AllocConsole(ctx));
     super::GetStdHandle(ctx, -11i32 as u32)
 }

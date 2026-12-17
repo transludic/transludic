@@ -393,7 +393,9 @@ mod edge_tests {
         let mut ctx = context();
         let end = ctx.memory.bytes.len() as u32;
         assert!(!WriteConsoleA(&mut ctx, 0, end - 4, 100, 0, 0));
-        assert!(WriteConsoleA(&mut ctx, 0, 0x2000, 4, 0, 0));
+        // In range, but 0 isn't a console handle: FALSE (Wine: kernelbase console.c console_ioctl,
+        // any failed ioctl is STATUS_INVALID_HANDLE).
+        assert!(!WriteConsoleA(&mut ctx, 0, 0x2000, 4, 0, 0));
         ctx.memory.write::<u16>(0x2000, 0);
         let _ = crate::kernel32::lstrcmpW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2000));
     }
