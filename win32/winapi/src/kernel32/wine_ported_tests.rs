@@ -1751,7 +1751,7 @@ fn file_attributes_and_information() {
 /// - SetThreadExecutionState starts at 7 and returns the previous state; a state with
 ///   ES_CONTINUOUS is kept against a call without it (Wine: ntdll/unix/system.c);
 /// - GetProfileIntA of a missing key is the default with the last error cleared; a missing
-///   private file leaves ERROR_FILE_NOT_FOUND; values parse as RtlUnicodeStringToInteger base 0.
+///   private file leaves ERROR_FILE_NOT_FOUND (its values: tests_profile_wine.rs).
 #[test]
 fn wtrace_0506_0508() {
     in_own_process(concat!(module_path!(), "::wtrace_0506_0508"), || {
@@ -1806,31 +1806,6 @@ fn wtrace_0506_0508() {
             assert_eq!(last_error(), err);
         }
     });
-    for (v, want) in [
-        ("-1", u32::MAX),
-        ("1", 1),
-        ("+1", 1),
-        ("4294967296", 0),
-        ("4294967297", 1),
-        ("-4294967297", u32::MAX),
-        ("42A94967297", 42),
-        ("B4294967297", 0),
-        ("0x1F", 31),
-        ("0b101", 5),
-        ("0o17", 15),
-        ("  12", 12),
-        ("\t7", 7),
-        ("", 9),
-        ("abc", 0),
-        ("0x", 0),
-        // PROFILE_CopyEntry: matching surrounding quotes go; a buffer of 30 keeps 29 units.
-        ("\"5\"", 5),
-        ("'0x10'", 16),
-        ("\"7", 0),
-        ("123456789012345678901234567891", 1849262357),
-    ] {
-        assert_eq!(profile_int(Some(v), 9) as u32, want, "{v:?}");
-    }
 }
 
 // provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output

@@ -1,8 +1,8 @@
 // provenance-default: wine-informed (own structure, 2026-12-13 dlgmodal slice 4; push button mouse behaviour from Wine's dlls/user32/button.c ButtonWndProc_common WM_LBUTTONDOWN/WM_LBUTTONUP/WM_CAPTURECHANGED; the 9x look from the system colours)
 //! Modal dialogs drawn in the canvas (dlgmodal slice 4, user decision 2026-12-13: a real
 //! MessageBox/DialogBox is an in-canvas Windows 9x-style modal dialog whose buttons work by click
-//! and by tap). Only under THE SWITCH's real mode (THESEUS_DIALOG=real, dialog_modal::mode):
-//! switched off nothing here runs.
+//! and by tap). Only under THE SWITCH's real mode for a player (the default; not headless, not
+//! THESEUS_DIALOG=fake: dialog_modal::drawn): switched off nothing here runs.
 //!
 //! While dialog_modal's loop runs a dialog, the canvas shows an overlay: the host window's
 //! pixels with the dialog drawn over them (its 3D frame, caption bar, push buttons and static
@@ -84,6 +84,59 @@ const FRAME: i32 = 3;
 static SHOWN: Mutex<(Vec<u32>, bool)> = Mutex::new((Vec::new(), false));
 /// Push buttons held down by the mouse (Wine: button.c's BUTTON_BTNPRESSED state bit).
 static PRESSED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+/// Check boxes' and radio buttons' check states (BM_SETCHECK; Wine: button.c's state bits 0-1),
+/// by window; absent: BST_UNCHECKED. Forgotten at WM_NCDESTROY.
+static CHECKED: Mutex<std::collections::BTreeMap<u32, u32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+const BM_GETCHECK: u32 = 0x00f0;
+const BM_SETCHECK: u32 = 0x00f1;
+const WM_NCDESTROY: u32 = 0x0082;
+
+/// A "button" control's BM_GETCHECK and BM_SETCHECK, in every mode (a program's own check box
+/// too): None for every other window and message.
+// Wine: dlls/user32/button.c ButtonWndProc_common BM_GETCHECK (the state's low two bits),
+// BM_SETCHECK (wParam capped at maxCheckState[type]: BST_UNCHECKED for push buttons, group
+// boxes, user, push-box and owner-draw buttons; BST_CHECKED for check boxes and radio buttons;
+// BST_INDETERMINATE for 3-state ones; 0 returned).
+fn check_proc(hwnd: u32, msg: u32, w: u32) -> Option<u32> {
+    if msg == WM_NCDESTROY {
+        CHECKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hwnd);
+        return None;
+    }
+    if !matches!(msg, BM_GETCHECK | BM_SETCHECK)
+        || !super::wnd::class_name_of(hwnd).is_some_and(|c| c.eq_ignore_ascii_case("button"))
+    {
+        return None;
+    }
+    let style = super::wnd::with_window(HWND::from_raw(hwnd), |w| w.style)?;
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    if msg == BM_GETCHECK {
+        return Some(checked.get(&hwnd).copied().unwrap_or(0) & 3);
+    }
+    // BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON, BS_AUTORADIOBUTTON; BS_3STATE, BS_AUTO3STATE.
+    let max = match style & BS_TYPEMASK {
+        0x2 | 0x3 | 0x4 | 0x9 => 1,
+        0x5 | 0x6 => 2,
+        _ => 0,
+    };
+    let state = w.min(max);
+    if state == 0 {
+        checked.remove(&hwnd);
+    } else {
+        checked.insert(hwnd, state);
+    }
+    if max != 0 {
+        crate::faked::faked!(
+            "user32",
+            "button: a check box's or radio button's check state is kept but not drawn, a click doesn't toggle it, and BM_SETCHECK doesn't change a radio button's WS_TABSTOP"
+        );
+    }
+    Some(0)
+}
 
 /// The last overlay presented (width, height, RGBA top-down), for the tests.
 #[cfg(test)]
@@ -110,11 +163,11 @@ pub(crate) fn dirty() {
     }
 }
 
-/// Whether the dialogs are drawn in the canvas: THE SWITCH's real mode (THESEUS_DIALOG=real),
-/// not its headless auto-answer-only mode (dialog_modal::mode's strict). Cheap: one variable,
-/// no rule parsing (DefWindowProc asks on every button click).
+/// Whether the dialogs are drawn in the canvas: THE SWITCH's real mode for a player, not its
+/// headless auto-answer-only mode (dialog_modal::drawn). Cheap: no rule parsing (DefWindowProc
+/// asks on every button click).
 pub(crate) fn wanted() -> bool {
-    std::env::var_os("THESEUS_DIALOG").is_some_and(|v| v.eq_ignore_ascii_case("real"))
+    super::dialog_modal::drawn()
 }
 
 /// A modal dialog is about to be made: with no host window yet (a message box before the
@@ -423,6 +476,9 @@ pub(crate) fn route(ctx: &mut Context, dlg: u32, m: &MSG) -> Route {
 // (capture, pressed, focus), WM_LBUTTONUP and WM_KEYUP VK_SPACE (released inside the client
 // area, or the key: BN_CLICKED to the parent), WM_CAPTURECHANGED.
 pub(crate) fn button_proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> Option<u32> {
+    if let Some(r) = check_proc(hwnd, msg, w) {
+        return Some(r);
+    }
     let key = matches!(msg, WM_KEYDOWN | WM_KEYUP);
     if !(matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED) || key && w == VK_SPACE)
         || !super::dialog_modal::real_loop()

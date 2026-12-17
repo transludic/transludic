@@ -24,6 +24,7 @@ import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./sc
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
 import { Presenter, unknownSurface } from "./present.js";
+import { isPostedFrame, Surfaces } from "./surfaces.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
@@ -36,7 +37,7 @@ import { IoClient, setupMenu } from "./menu.js";
 import { showNoStorageNote } from "./storagenote.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
-import { envKey, envParams, hasEnvParam } from "./envname.js";
+import { envKey, envParams, hasEnvParam, runEnv } from "./envname.js";
 import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
@@ -920,14 +921,35 @@ function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
 }
 
+/** A 2D surface (no WebGL 2, or ?2d): a canvas off the page, drawn into the window (render). */
+function canvasSurface(width: number, height: number): HTMLCanvasElement {
+  const surface = document.createElement("canvas");
+  surface.width = width;
+  surface.height = height;
+  return surface;
+}
+
 class Host implements exe.WasmHost {
   consoleDom = document.createElement("pre");
   consoleOutputDecoder = new TextDecoder();
   consoleOutput = "";
   window_: HTMLCanvasElement | undefined;
 
-  surfaces: Map<number, HTMLCanvasElement> = new Map();
-  nextSurface = 1;
+  /** The window's surfaces: the presenter's, or 2D canvases (surfaces.ts). */
+  private surf = new Surfaces<Presenter, HTMLCanvasElement>(
+    () => (this.window_ ? Presenter.create(this.window_, (text) => this.console_write(text + "\n")) : undefined),
+    canvasSurface,
+    // For test harnesses: switching scalers (presenter.scaler) while a game runs.
+    (presenter) => ((globalThis as any).presenter = presenter),
+  );
+  get surfaces(): Map<number, HTMLCanvasElement> {
+    return this.surf.canvases;
+  }
+  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
+   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
+  private get presenter(): Presenter | undefined {
+    return this.surf.presenter;
+  }
   messageQueue = new MessageQueue();
   constructor(public wasmMemory: WebAssembly.Memory) {
     this.consoleDom.id = "console";
@@ -953,7 +975,10 @@ class Host implements exe.WasmHost {
 
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
-    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
+    // A frame posted with a fifth argument 1 (host/src/wasm.rs post_indexed) has an answer slot,
+    // but the program goes on without waiting for it, so holding it doesn't stop the program.
+    const posted = isPostedFrame(e.data);
+    if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr && !posted)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
     if (typeof (this as any)[msg.func] !== "function") {
@@ -1050,7 +1075,7 @@ class Host implements exe.WasmHost {
     // fatal error box is on screen already; its exit follows when it's closed.)
     if (kind === "exit" || /"kind":"exit"/.test(json)) {
       this.wakeLock?.release();
-      showEnded(true);
+      showEnded(true, json);
     } else if (kind === "fail" && !/"kind":"fatal"/.test(json)) {
       // (A DOS program built before the dos crate reported its exit ends in a panic that says so.)
       showEnded(this.exitPanic, json);
@@ -1152,31 +1177,14 @@ class Host implements exe.WasmHost {
     // which has none, doesn't hold a second WebGL context. (On the GL game's own canvas,
     // getContext would hand it the game's context.)
     const gl = this.window_ === this.glCanvas;
-    if (!this.presenter && this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d")) {
-      this.presenter = Presenter.create(this.window_, (text) => this.console_write(text + "\n"));
-      // For test harnesses: switching scalers (presenter.scaler) while a game runs.
-      (globalThis as any).presenter = this.presenter;
-    }
-    if (this.presenter) return this.presenter.createSurface(width, height);
-    const surface = document.createElement("canvas");
-    surface.width = width;
-    surface.height = height;
-    // Off the page: surfaces are drawn into the window (render), never shown themselves.
-
-    const id = this.nextSurface++;
-    this.surfaces.set(id, surface);
-    return id;
+    // Answered before the presenter is made (surfaces.ts: Duke's start-up sound dropout).
+    return this.surf.create(width, height, !!this.window_ && !gl && !new URLSearchParams(window.location.search).has("2d"));
   }
 
   /** The program released surface `id` (wasm.rs Surface's drop; deusex-web issue 1792). */
   free_surface(id: number): void {
-    if (this.presenter) this.presenter.freeSurface(id);
-    else this.surfaces.delete(id);
+    this.surf.free(id);
   }
-
-  /** Draws the window's frames with WebGL through a scaler (present.ts, ?scale=), unless
-   * there's no WebGL2 (or ?2d): then `surfaces` are canvases, drawn with draw2d. */
-  private presenter: Presenter | undefined;
 
   /** Full screen and letterboxed, like a GL game's canvas (index.html canvas.game), but its
    * pixels are the screen's (screen.ts): frames are drawn scaled into it, not stretched by the
@@ -1307,9 +1315,10 @@ class Host implements exe.WasmHost {
   }
 
   /** 8-bit pixels (len bytes at ptr) and their palette (256 entries of R, G, B and flags at
-   * `palette`), read before the worker goes on. The presenter looks the colors up as it draws;
-   * a 2D canvas needs RGBA. */
-  set_indexed(id: number, ptr: number, len: number, palette: number): number {
+   * `palette`), read before the answer: the worker waits for it, or (`_posted`, 1: wasm.rs
+   * post_indexed) went on with its own copy, which it keeps until then. The presenter looks the
+   * colors up as it draws; a 2D canvas needs RGBA. */
+  set_indexed(id: number, ptr: number, len: number, palette: number, _posted?: number): number {
     const pixels = new Uint8Array(this.wasmMemory.buffer, ptr, len);
     if (this.presenter) {
       this.presenter.setIndexed(id, pixels, new Uint8Array(this.wasmMemory.buffer, palette, 1024));
@@ -1570,6 +1579,10 @@ class Host implements exe.WasmHost {
     return 2;
   }
 
+  fetch_file(): number {
+    return 2;
+  }
+
   write_file(): number {
     return 2;
   }
@@ -1817,7 +1830,10 @@ const PROGRAMS = new Map<string, Program>([
   // Deus Ex (deusex-web): the game files are served from public/dx, listed in dx-index.json,
   // and read when the game opens them (see Host.read_file). Never in a hosted build.
   ...(HOSTED ? [] : [["dxp_prog", {
-    files: tree("dx"),
+    // The game creates Running.ini at start and deletes it when it exits. Closing the tab
+    // leaves it, and the next start would open the safe-mode wizard #104 (a real modal dialog
+    // since dlgreal; deusex-web issue 1692), as the hosted demo's dxd_prog and UT's discard it.
+    files: tree("dx", ["System/Running.ini"]),
     memory: [320, 1024],
     env: [
       ["THESEUS_CMDLINE", '"C:\\System\\DXLaunch.exe" INI=DeusExGL.ini'],
@@ -1889,6 +1905,22 @@ const PROGRAMS = new Map<string, Program>([
     env: [
       ["THESEUS_CMDLINE", "C:\\abeodd\\AbeDemo.exe"],
       ["THESEUS_CWD", "C:\\abeodd"],
+      ["THESEUS_CLASS_WINDOWS", "1"],
+    ],
+  }] as [string, Program]]),
+  // Oddworld: Abe's Exoddus demo (deusex-web exoddusdemo), the same engine: C:\exoddus is
+  // public/exoddusdemo's exoddus\ (the cab's files plus the CD-resident movies vision.ddv,
+  // v1a4s01.ddv and prophecy.ddv, as exoddusdemo/exo_iter.sh lays out its native runs), listed in
+  // exoddusdemo-index.json. The install key's Movie Path (the only value the exe reads) comes from
+  // registry.txt there. Never in a hosted build yet (its licence decision is pending).
+  ...(HOSTED ? [] : [["exo_prog", {
+    title: "Oddworld: Abe's Exoddus (demo)",
+    files: tree("exoddusdemo"),
+    memory: [160, 512],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\exoddus\\Exoddus.exe"],
+      ["THESEUS_CWD", "C:\\exoddus"],
+      ["THESEUS_REGISTRY", "C:\\exoddus\\registry.txt"],
       ["THESEUS_CLASS_WINDOWS", "1"],
     ],
   }] as [string, Program]]),
@@ -2412,6 +2444,9 @@ async function main() {
   // a game's strict.accepted, comma-separated). Off otherwise until the pages carry the games'
   // baselines; every page reports what was faked (the "faked" reports, testrun.ts).
   if (!HOSTED && params.has("strict")) env.push(["THESEUS_STRICT", "1"]);
+  // Browser automation has nobody to tap a dialog: THESEUS_UNATTENDED (envname.ts runEnv), before
+  // ?env. so a run can still override it.
+  env.push(...runEnv(typeof navigator === "undefined" ? undefined : navigator));
   // ?env.NAME=value sets a variable (host::env_var), after the program's defaults; NAME may use
   // the new prefix, ?env.UTSUSHI_X (envname.ts).
   for (const [key, value] of envParams(params)) env.push([key, value]);

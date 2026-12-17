@@ -9,6 +9,7 @@ extern crate self as winapi;
 
 pub mod advapi32;
 pub mod avifil32;
+pub mod avrt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod bot;
 /// The test bots run natively on x86-64 Linux only (bot.rs).
@@ -50,6 +51,7 @@ pub mod d3d9_validator;
 pub mod d3dim;
 pub mod d3dx9_27;
 mod data_imports;
+pub mod dbghelp;
 pub mod ddraw;
 pub mod dinput;
 pub mod dinput7;
