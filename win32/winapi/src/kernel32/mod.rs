@@ -138,6 +138,8 @@ mod tests_child_image;
 #[cfg(test)]
 mod tests_child_vm;
 #[cfg(test)]
+mod tests_child_vm_model;
+#[cfg(test)]
 mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;

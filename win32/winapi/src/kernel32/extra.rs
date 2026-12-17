@@ -1220,8 +1220,9 @@ const ERROR_NOACCESS: u32 = 998;
 
 /// Reading this process's own memory. A buffer not wholly in mapped guest memory past the null
 /// page fails first, ERROR_NOACCESS (guest_range_mapped); a source range not wholly in mapped
-/// guest memory fails as on Windows, with ERROR_PARTIAL_COPY and nothing copied. A CREATE_SUSPENDED child that hasn't
-/// run is read from its image (child_image.rs); a running child's memory is another host
+/// guest memory fails as on Windows, with ERROR_PARTIAL_COPY and nothing copied. A
+/// CREATE_SUSPENDED child that hasn't run is read from the parent's model of it (child.rs
+/// suspended_read: its image, PEB and allocations); a running child's memory is another host
 /// process's, so its handle reads this process's (faked).
 #[win32_derive::dllexport]
 pub fn ReadProcessMemory(
@@ -1243,7 +1244,7 @@ pub fn ReadProcessMemory(
         set_last_error(ERROR_NOACCESS);
         return false;
     }
-    match super::suspended_child(hProcess, |image, _| image.read(lpBaseAddress, nSize)) {
+    match super::child::suspended_read(hProcess, lpBaseAddress, nSize) {
         Ok(data) => {
             let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));
             if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, 4) {

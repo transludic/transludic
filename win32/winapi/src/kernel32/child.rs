@@ -114,18 +114,20 @@ impl ChildState {
 
     /// What a suspended child's address space holds besides its allocations: its image (unless
     /// unmapped) and its PEB.
-    fn busy(&mut self) -> Vec<(u32, u32)> {
+    fn busy(&mut self) -> super::child_vm::Busy {
         self.ensure_image();
-        let mut v = vec![(
-            super::child_image::PEB,
-            super::child_image::PEB.saturating_add(0x1000),
-        )];
-        v.extend(self.image.as_ref().and_then(|i| i.range()));
-        v
+        super::child_vm::Busy {
+            peb: Some((
+                super::child_image::PEB,
+                super::child_image::PEB.saturating_add(0x1000),
+            )),
+            image: self.image.as_ref().and_then(|i| i.range()),
+        }
     }
 
     /// NtAllocateVirtualMemory in this child while it is suspended and not yet started (in
-    /// the parent's model of it, child_vm.rs); None once it has started.
+    /// the parent's model of it, child_vm.rs); STATUS_PROCESS_IS_TERMINATING once it has
+    /// ended; None once it has started.
     pub(crate) fn suspended_alloc(
         &mut self,
         base: u32,
@@ -134,18 +136,31 @@ impl ChildState {
         prot: u32,
         zero_bits: u32,
     ) -> Option<[u32; 3]> {
-        self.pending.as_ref()?;
+        if self.pending.is_none() {
+            return self.ended(base, size);
+        }
         let busy = self.busy();
         Some(self.vm.alloc(&busy, base, size, ty, prot, zero_bits))
     }
 
-    /// NtFreeVirtualMemory in this child while it is suspended and not yet started; None once
-    /// it has started.
+    /// NtFreeVirtualMemory in this child while it is suspended and not yet started;
+    /// STATUS_PROCESS_IS_TERMINATING once it has ended; None once it has started.
     pub(crate) fn suspended_free(&mut self, addr: u32, size: u32, ty: u32) -> Option<[u32; 3]> {
-        self.pending.as_ref()?;
-        let at = addr & !0xfff;
-        let in_busy = self.busy().iter().any(|&(b, e)| at >= b && at < e);
+        if self.pending.is_none() {
+            return self.ended(addr, size);
+        }
+        let at = u64::from(addr & !0xfff);
+        let in_busy = self.busy().holds(at, at.saturating_add(1));
         Some(self.vm.free(in_busy, addr, size, ty))
+    }
+
+    /// For a request into a child that isn't suspended: STATUS_PROCESS_IS_TERMINATING if it
+    /// has ended (a TerminateProcess since the handle was checked, Wine server queue_apc), None
+    /// if it runs (asked over its channel).
+    fn ended(&mut self, a: u32, b: u32) -> Option<[u32; 3]> {
+        const STATUS_PROCESS_IS_TERMINATING: u32 = 0xc000_010a;
+        self.exit_code()
+            .map(|_| [STATUS_PROCESS_IS_TERMINATING, a, b])
     }
 
     /// Start a CREATE_SUSPENDED child (its count reached 0). A host that can't start it ends it
@@ -637,11 +652,26 @@ pub(crate) fn suspended_query(
         // allocations: answered as a running child's, as before. With allocations, only they
         // are known and the rest reads as free.
         None if s.vm.is_empty() => return Err(Target::Started),
+        // Its PEB page is there (an allocation can't take it either).
+        None if page == super::child_image::PEB => Some(super::child_image::Mbi {
+            base: page,
+            alloc_base: page,
+            alloc_prot: 0x04, // PAGE_READWRITE
+            size: 0x1000,
+            state: 0x1000, // MEM_COMMIT
+            protect: 0x04,
+            kind: 0x2_0000, // MEM_PRIVATE
+        }),
         None => Some(super::child_image::Mbi {
             base: page,
             alloc_base: 0,
             alloc_prot: 0,
-            size: USER_END.saturating_sub(page),
+            size: if page < super::child_image::PEB {
+                super::child_image::PEB
+            } else {
+                USER_END
+            }
+            .saturating_sub(page),
             state: MEM_FREE,
             protect: 0x01, // PAGE_NOACCESS
             kind: 0,
@@ -655,6 +685,66 @@ pub(crate) fn suspended_query(
         }
         m
     }))
+}
+
+/// ReadProcessMemory of the suspended child behind process handle `h`: `len` bytes from
+/// `addr`, or None (ERROR_PARTIAL_COPY) unless all of them are readable. Its allocations'
+/// committed pages read as zeros (child_vm.rs), its image and PEB as laid out
+/// (child_image.rs); anything else is free memory. Err as `suspended_query` (an image-less
+/// child with no allocations is answered as a running one).
+pub(crate) fn suspended_read(h: u32, addr: u32, len: u32) -> Result<Option<Vec<u8>>, Target> {
+    let Some(state) = child_of(h, false) else {
+        return Err(Target::Own);
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.pending.is_none() {
+        return Err(Target::Started);
+    }
+    s.ensure_image();
+    if s.image.is_none() && s.vm.is_empty() {
+        return Err(Target::Started);
+    }
+    let end = u64::from(addr).saturating_add(u64::from(len));
+    let mut out = Vec::new();
+    let mut at = u64::from(addr);
+    while at < end {
+        let stop = match s.vm.readable(at) {
+            Some(Ok(stop)) => {
+                let stop = stop.min(end);
+                out.resize(
+                    out.len().saturating_add(stop.saturating_sub(at) as usize),
+                    0,
+                );
+                stop
+            }
+            Some(Err(())) => return Ok(None),
+            None => {
+                // Up to the next allocation: the image, the PEB or free memory.
+                let next = u32::try_from(at)
+                    .ok()
+                    .and_then(|a| s.vm.next_above(a))
+                    .map_or(end, |b| end.min(u64::from(b)));
+                let (Ok(from), Ok(n)) = (u32::try_from(at), u32::try_from(next.saturating_sub(at)))
+                else {
+                    return Ok(None);
+                };
+                let Some(bytes) = s.image.as_ref().and_then(|i| i.read(from, n)) else {
+                    if s.image.is_none() && from & !0xfff == super::child_image::PEB {
+                        crate::faked::faked!(
+                            kind: "differs",
+                            "kernel32",
+                            "ReadProcessMemory of the PEB of a CREATE_SUSPENDED child with no image (this program itself, or not a PE file) before it runs: ERROR_PARTIAL_COPY"
+                        );
+                    }
+                    return Ok(None);
+                };
+                out.extend_from_slice(&bytes);
+                next
+            }
+        };
+        at = stop;
+    }
+    Ok(Some(out))
 }
 
 /// GetExitCodeProcess / GetExitCodeThread of a child's handle: its code, or STILL_ACTIVE.
