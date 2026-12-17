@@ -726,13 +726,14 @@ pub mod IDirectInputDevice8 {
         if size != 24 && size != 44 {
             return semantics::DIERR_INVALIDPARAM;
         }
-        let mut buf = [0u8; 44];
-        for (field, v) in buf
-            .chunks_exact_mut(4)
-            .zip([size].into_iter().chain(caps).chain(std::iter::repeat(0)))
-        {
-            field.copy_from_slice(&v.to_le_bytes());
-        }
+        // 11 DWORDs (DIDEVCAPS); a DIDEVCAPS_DX3 caller gets the first 6.
+        let buf: Vec<u8> = [size]
+            .into_iter()
+            .chain(caps)
+            .chain(std::iter::repeat(0))
+            .take(11)
+            .flat_map(u32::to_le_bytes)
+            .collect();
         if !crate::guest::write_user(
             &mut ctx.memory,
             lpDIDevCaps,

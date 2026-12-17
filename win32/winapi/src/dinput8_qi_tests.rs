@@ -127,7 +127,14 @@ fn direct_input8_create_rows() {
     in_own_process(
         concat!(module_path!(), "::direct_input8_create_rows"),
         || {
-            let mut ctx = context();
+            // The DI_OK rows make an object: a process heap past the test's addresses, as
+            // dinput8_device_tests' setup.
+            let mut ctx = crate::test_util::context_with(0x10_0000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x1_0000, 0xf_0000);
+            for (i, m) in IDirectInput8::EXPORTS.iter().enumerate() {
+                crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+            }
             let inst = 0x40_0000;
             let v = 0x800;
             let (a, a8, j8) = (0x2200, 0x2210, 0x2220);
