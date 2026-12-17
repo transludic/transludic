@@ -16,11 +16,12 @@ const ROUNDS: u32 = 3;
 
 static WAKES: AtomicU32 = AtomicU32::new(0);
 
-/// Test-only knob (issue 2133): a waiter thread sleeps this many ms (THESEUS_TEST_WAITER_DELAY_MS)
-/// before it waits, as a loaded machine may make it. The tests order their threads by
-/// `blocked_on`, never by a Sleep, so they pass with any delay.
+/// Test-only knob (issue 2133): a waiter thread of this module sleeps this many ms
+/// (THESEUS_TEST_WAITER_DELAY_MS) before it waits, as a loaded machine may make it. The tests
+/// order their threads by `blocked_on`, never by a Sleep, so any delay well under its ~5 s cap
+/// passes (tests_pulse_event doesn't use the knob).
 fn waiter_delay() {
-    let ms = std::env::var("THESEUS_TEST_WAITER_DELAY_MS")
+    let ms = envvar::var("THESEUS_TEST_WAITER_DELAY_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
@@ -30,10 +31,10 @@ fn waiter_delay() {
 }
 
 /// Hand the turn over until thread `tid` is registered as a blocked waiter on every one of
-/// `hs` (Event::waiters), up to ~20 s; panics past that. Replaces the Sleeps that assumed a
+/// `hs` (Event::waiters), up to ~5 s; panics past that. Replaces the Sleeps that assumed a
 /// spawned waiter had blocked by then (issue 2133: under load it hadn't).
 fn blocked_on(ctx: &mut runtime::Context, tid: u32, hs: &[crate::HANDLE]) {
-    for _ in 0..2000 {
+    for _ in 0..500 {
         if hs
             .iter()
             .all(|&h| super::event::test_event_waiters(h).contains(&tid))
@@ -45,9 +46,9 @@ fn blocked_on(ctx: &mut runtime::Context, tid: u32, hs: &[crate::HANDLE]) {
     panic!("thread {tid} never blocked on its events");
 }
 
-/// Sleep (handing the turn over) until WAKES reaches `n`, up to ~20 s.
+/// Sleep (handing the turn over) until WAKES reaches `n`, up to ~5 s.
 fn wait_for_wakes(ctx: &mut runtime::Context, n: u32) -> u32 {
-    for _ in 0..2000 {
+    for _ in 0..500 {
         if WAKES.load(Ordering::SeqCst) >= n {
             break;
         }
@@ -162,10 +163,10 @@ fn spawn_waiter(tid: u32, handles: Vec<u32>, ms: u32, out: &'static AtomicU32) -
     h
 }
 
-/// Hand the turn over until `done` holds, up to ~20 s (only a ceiling: it returns as soon as
+/// Hand the turn over until `done` holds, up to ~5 s (only a ceiling: it returns as soon as
 /// `done` holds).
 fn settle(ctx: &mut runtime::Context, done: impl Fn() -> bool) {
-    for _ in 0..2000 {
+    for _ in 0..500 {
         if done() {
             return;
         }
@@ -195,6 +196,14 @@ fn one_set_releases_one_of_two_waiters() {
             blocked_on(&mut ctx, 9, &[a]);
             blocked_on(&mut ctx, 10, &[a]);
             assert!(SetEvent(&mut ctx, a));
+            // The signal went to one of the two at SetEvent time: it's off the queue, the other
+            // still on it, and the event stays unsignaled.
+            assert_eq!(
+                super::event::test_event_waiters(a).len(),
+                1,
+                "one waiter released"
+            );
+            assert_eq!(WaitForSingleObject(&mut ctx, a, 0), WAIT_TIMEOUT);
             let woke = || {
                 [&W, &X]
                     .iter()
@@ -202,11 +211,6 @@ fn one_set_releases_one_of_two_waiters() {
                     .count()
             };
             settle(&mut ctx, || woke() >= 1);
-            // Both were blocked, so the one signal went to one of them at SetEvent time: a short
-            // grace lets a wrongly released second waiter show.
-            for _ in 0..10 {
-                Sleep(&mut ctx, 10);
-            }
             assert_eq!(woke(), 1, "one SetEvent, one waiter released");
             assert!(SetEvent(&mut ctx, a));
             settle(&mut ctx, || woke() == 2);
@@ -278,7 +282,7 @@ fn a_suspended_waiter_is_passed_over() {
 /// A waiter released by SetEvent that is terminated before it runs took the signal with it: the
 /// grant was a satisfied wait (Windows KeSetEvent; Wine: server/event.c set_event -> wake_up ->
 /// wake_thread -> event_satisfied resets the event at SetEvent time), so the other waiter stays
-/// blocked (its finite wait times out) and the event stays unsignaled.
+/// blocked (still the event's waiter, not released) and the event stays unsignaled.
 #[test]
 fn a_terminated_waiters_signal_is_not_handed_back() {
     in_own_process(
@@ -293,17 +297,19 @@ fn a_terminated_waiters_signal_is_not_handed_back() {
             let a = auto_event(&mut ctx);
             let w = spawn_waiter(9, vec![a.to_raw()], u32::MAX, &W);
             blocked_on(&mut ctx, 9, &[a]);
-            spawn_waiter(10, vec![a.to_raw()], 2000, &X);
+            spawn_waiter(10, vec![a.to_raw()], u32::MAX, &X);
             blocked_on(&mut ctx, 10, &[a]);
             // The signal goes to W (first blocked), which is terminated before it runs.
             assert!(SetEvent(&mut ctx, a));
             assert!(TerminateThread(&mut ctx, w, 1));
-            settle(&mut ctx, || X.load(Ordering::SeqCst) != PENDING);
+            // X stays blocked: W's satisfied wait consumed the signal. X is still the event's
+            // waiter (not handed W's grant), and the event is unsignaled.
             assert_eq!(
-                X.load(Ordering::SeqCst),
-                WAIT_TIMEOUT,
+                super::event::test_event_waiters(a),
+                [10],
                 "X stays blocked: W's satisfied wait consumed the signal"
             );
+            assert_eq!(X.load(Ordering::SeqCst), PENDING);
             assert_eq!(W.load(Ordering::SeqCst), PENDING);
             assert_eq!(WaitForSingleObject(&mut ctx, a, 0), WAIT_TIMEOUT);
         },
