@@ -266,7 +266,10 @@ pub fn capture_shader(
 // provenance: wine-informed dlls/d3dx9_36/shader.c d3dx_include_from_file_open
 #[cfg(not(target_family = "wasm"))]
 fn from_file_path(parent: &str, name: &str) -> String {
-    let dir = parent.rfind('\\').map_or("", |i| &parent[..=i]);
+    let dir = parent
+        .rfind('\\')
+        .and_then(|i| parent.get(..=i))
+        .unwrap_or("");
     format!("{dir}{}", name.replace('/', "\\"))
 }
 
