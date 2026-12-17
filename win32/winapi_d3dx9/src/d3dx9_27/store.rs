@@ -9,9 +9,11 @@
 //!   layer as the game's own files, so it works in the browser from the per-user game files.
 //! - THESEUS_FX_CAPTURE=<host dir> (native only) saves what an ingest needs for each compile:
 //!   `<key>.fx` (the source), `<key>.txt` (defines and flags) and the files it includes, under
-//!   `inc/` by lower-cased name, read through the game's ID3DXInclude (or, for a FromFile call
-//!   with none, from the including file's directory, as D3DX's file-system include). Failures
-//!   are logged; "captured" is logged only once both files are written.
+//!   `inc/` by lower-cased name (an `include-collision <name>` line when inc/ already holds
+//!   another file by that name), read through the game's ID3DXInclude, or, for
+//!   D3DXCompileShaderFromFileA with none, from the including file's directory as D3DX's
+//!   file-system include does. (D3DXCreateEffectFromFileA with none records no includes.)
+//!   Failures are logged; "captured" is logged only once both files are written.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
@@ -336,6 +338,7 @@ fn capture_meta(
         }
     };
     let mut seen = std::collections::HashSet::new();
+    let mut walked = 0usize;
     while let Some((name, parent)) = todo.pop() {
         if !one_line(&name) {
             log::warn!("d3dx: capture {key}: not captured, line break in the include {name:?}");
@@ -350,20 +353,33 @@ fn capture_meta(
             }
             IncludeFrom::File(_) => {
                 let path = from_file_path(&parent, &name);
-                if !seen.insert(path.to_ascii_lowercase()) {
+                // Seen by the file it resolves to (".." applied), not by its text: a cycle
+                // through ".." (a.h -> sub/x.h -> ../a.h) spells each visit differently.
+                let host = kernel32::resolve_path(&path);
+                if !seen.insert(host.to_string_lossy().to_ascii_lowercase()) {
                     continue;
                 }
-                let data = host::fs::read(&kernel32::resolve_path(&path)).ok();
-                (data, path)
+                (host::fs::read(&host).ok(), path)
             }
         };
+        walked += 1;
+        if walked > MAX_INCLUDES {
+            log::warn!(
+                "d3dx: capture {key}: more than {MAX_INCLUDES} includes; {name} and the rest not recorded"
+            );
+            meta.push_str(&format!("include {name}\n"));
+            break;
+        }
         meta.push_str(&format!("include {name}\n"));
         let Some(data) = data else {
             log::warn!("d3dx: capture {key}: include {name} not read; recorded by name only");
             continue;
         };
         todo.extend(includes(&data).into_iter().map(|n| (n, path.clone())));
-        save_include(key, &inc_dir, &name, &data);
+        if !save_include(key, &inc_dir, &name, &data) {
+            // inc/ holds another file under this name: the ingest would build against it.
+            meta.push_str(&format!("include-collision {name}\n"));
+        }
     }
     let fx = format!("{dir}/{key}.fx");
     if let Err(e) = std::fs::write(&fx, source) {
@@ -379,27 +395,35 @@ fn capture_meta(
     true
 }
 
-/// An include's bytes as `inc/<its lower-cased file name>` (the name an ingest's include path
-/// finds). A different file already there under that name is a collision: logged, and the
-/// first one kept.
+/// A capture's bound on the includes it walks (a backstop: a walk ends anyway, each file once).
 #[cfg(not(target_family = "wasm"))]
-fn save_include(key: &str, inc_dir: &str, name: &str, data: &[u8]) {
+const MAX_INCLUDES: usize = 256;
+
+/// An include's bytes as `inc/<its lower-cased file name>` (the name an ingest's include path
+/// finds). False: a different file is already there under that name (a collision: logged,
+/// the first one kept, and the caller marks it in the .txt).
+#[cfg(not(target_family = "wasm"))]
+fn save_include(key: &str, inc_dir: &str, name: &str, data: &[u8]) -> bool {
     let lower = name.to_ascii_lowercase();
     let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     if matches!(base, "" | "." | "..") {
         log::warn!("d3dx: capture {key}: include {name} has no file name; not saved");
-        return;
+        return true;
     }
     let path = format!("{inc_dir}/{base}");
     match std::fs::read(&path) {
-        Ok(old) if old == data => {}
-        Ok(_) => log::warn!(
-            "d3dx: capture {key}: include {name}: {path} already holds a different file (name collision); kept the first"
-        ),
+        Ok(old) if old == data => true,
+        Ok(_) => {
+            log::warn!(
+                "d3dx: capture {key}: include {name}: {path} already holds a different file (name collision); kept the first"
+            );
+            false
+        }
         Err(_) => {
             if let Err(e) = std::fs::write(&path, data) {
                 log::warn!("d3dx: capture {key}: can't write {path}: {e}");
             }
+            true
         }
     }
 }

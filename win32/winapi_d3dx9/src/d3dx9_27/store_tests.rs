@@ -669,7 +669,52 @@ fn capture_from_file_includes() {
                 E_FAIL
             );
             assert!(logged("already holds a different file (name collision)"));
+            let okey = store::shader_key(other, &[], 0, "main", "ps_2_0");
+            let otxt = std::fs::read_to_string(cap.join(format!("{okey}.txt"))).unwrap_or_default();
+            assert!(
+                otxt.contains("include b.h\ninclude-collision b.h\n"),
+                "{otxt}"
+            );
+            assert!(!txt.contains("include-collision"), "{txt}");
             assert_eq!(read("b.h").as_deref(), Some(&b"#define B 0\n"[..]));
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&cap);
+        },
+    );
+}
+
+/// An include cycle through ".." (a.h -> "sub/x.h" -> "../a.h", each guarded): the walk sees
+/// each file once by what it resolves to, so FromFileA ends, both files recorded once.
+#[test]
+fn capture_from_file_include_cycle() {
+    in_own_process(
+        concat!(module_path!(), "::capture_from_file_include_cycle"),
+        || {
+            let (mut ctx, _, cap) = capture_setup(Some("cycle"));
+            let cap = cap.unwrap();
+            let c = &mut ctx;
+            let src_dir = format!("theseus-cap-cyc-{}", std::process::id());
+            let root = std::env::temp_dir().join(&src_dir);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(std::fs::create_dir_all(root.join("sub")).is_ok());
+            let main = b"#include \"a.h\"\nfloat4 main() : COLOR { return 0; }\n";
+            assert!(std::fs::write(root.join("main.hlsl"), main).is_ok());
+            let a = b"#ifndef A_H\n#define A_H\n#include \"sub/x.h\"\n#endif\n";
+            let x = b"#ifndef X_H\n#define X_H\n#include \"../a.h\"\n#endif\n";
+            assert!(std::fs::write(root.join("a.h"), a).is_ok());
+            assert!(std::fs::write(root.join("sub/x.h"), x).is_ok());
+            let name = cstr(c, NAME, format!("{src_dir}\\main.hlsl").as_bytes());
+            let fun = cstr(c, FUNC, b"main");
+            let prof = cstr(c, PROF, b"ps_2_0");
+            let key = store::shader_key(main, &[], 0, "main", "ps_2_0");
+            assert_eq!(
+                D3DXCompileShaderFromFileA(c, name, 0, 0, fun, prof, 0, OUT, ERR, 0),
+                E_FAIL
+            );
+            let txt = std::fs::read_to_string(cap.join(format!("{key}.txt"))).unwrap_or_default();
+            let incs: Vec<&str> = txt.lines().filter(|l| l.starts_with("include ")).collect();
+            assert_eq!(incs, ["include a.h", "include sub/x.h"], "{txt}");
+            assert!(!logged("more than"));
             let _ = std::fs::remove_dir_all(&root);
             let _ = std::fs::remove_dir_all(&cap);
         },
