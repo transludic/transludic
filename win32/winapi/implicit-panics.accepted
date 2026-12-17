@@ -1050,13 +1050,8 @@ gil.rs::idle_turn::arith::OTHERS.load(Ordering::Relaxed)+1 1
 gil.rs::others_queued::unwrap::TURN.lock().unwrap() 1
 gil.rs::pass_turn::unwrap::TURN.lock().unwrap() 1
 gil.rs::release::unwrap::TURN.lock().unwrap() 1
-gil.rs::signal::arith::*SIGNALS.lock().unwrap()+=1 1
-gil.rs::signal::unwrap::SIGNALS.lock().unwrap() 1
 gil.rs::thread_created::unwrap::TURN.lock().unwrap() 1
-gil.rs::timed_wait::unwrap::SIGNALED.wait_timeout(signals,std::time::Duration::from_millis(leftasu64)).unwrap() 1
 gil.rs::wait_ticket::unwrap::TURN.lock().unwrap() 2
-gil.rs::wait_until::unwrap::SIGNALED.wait_while(signals,|s|*s==seen).unwrap() 1
-gil.rs::wait_until::unwrap::SIGNALS.lock().unwrap() 2
 gl/arb.rs::Parser::binding::arith::8+i.unwrap_or(0) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/arb.rs::Parser::binding::str-slice::s[8..] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/arb.rs::Parser::def::arith::DEF_BASE+self.defs.len()asu16 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
