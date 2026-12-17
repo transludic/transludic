@@ -389,6 +389,8 @@ pub struct Input {
     mouse_buffer: EventBuffer,
     next_sequence: u32,
     pub mouse: Mouse,
+    /// The inputs of the threads other than the main one (thread_input.rs).
+    threads: super::thread_input::ThreadInputs,
 }
 
 impl Default for Input {
@@ -406,6 +408,7 @@ impl Default for Input {
             mouse_buffer: Default::default(),
             next_sequence: 0,
             mouse: Default::default(),
+            threads: Default::default(),
         }
     }
 }
@@ -547,6 +550,91 @@ impl Input {
     /// SetKeyboardState: the states as the program gives them.
     pub fn set_msg_keys(&mut self, keys: [u8; 256]) {
         self.msg_keys = keys;
+    }
+
+    /// The desktop's (physical) state of every key as Wine's desktop keystate holds it: down and
+    /// toggled bits, and 0x40 for a press GetAsyncKeyState hasn't yet reported.
+    fn desktop_keys(&self) -> [u8; 256] {
+        let mut keys = self.keys;
+        for (key, pressed) in keys.iter_mut().zip(self.async_pressed.iter()) {
+            if *pressed {
+                *key |= 0x40;
+            }
+        }
+        keys
+    }
+
+    /// Thread `thread_id` (not the main one) looked at its message queue, which makes it.
+    pub fn thread_has_queue(&mut self, thread_id: u32) {
+        let desktop = self.desktop_keys();
+        self.threads.make_queue(thread_id, &desktop);
+    }
+
+    /// GetKeyState on thread `thread_id` (not the main one): its input's state after syncing
+    /// it with the desktop's (thread_input.rs).
+    pub fn thread_key_state(&mut self, thread_id: u32, vkey: u8) -> u8 {
+        let desktop = self.desktop_keys();
+        self.threads
+            .key_state(thread_id, vkey, &desktop, &self.msg_keys)
+    }
+
+    /// GetKeyboardState on thread `thread_id` (not the main one): its input's state unsynced,
+    /// all up for a thread with no queue.
+    pub fn thread_keys(&self, thread_id: u32) -> [u8; 256] {
+        self.threads.keys(thread_id, &self.msg_keys)
+    }
+
+    /// SetKeyboardState on thread `thread_id` (not the main one).
+    pub fn set_thread_keys(&mut self, thread_id: u32, keys: [u8; 256]) {
+        let desktop = self.desktop_keys();
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads.set_keys(thread_id, keys, &desktop, main);
+    }
+
+    /// ShowCursor on thread `thread_id`: the count of its input after the change.
+    pub fn show_cursor(&mut self, thread_id: u32, is_main: bool, delta: i32) -> i32 {
+        let desktop = self.desktop_keys();
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads
+            .show_cursor(thread_id, is_main, delta, &desktop, main)
+    }
+
+    /// AttachThreadInput between two live threads, called on thread `current`.
+    pub fn attach_thread_input(
+        &mut self,
+        threads: (u32, u32),
+        attach: bool,
+        current: u32,
+        main_thread: u32,
+    ) -> Result<(), super::thread_input::AttachError> {
+        let desktop = self.desktop_keys();
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads
+            .attach(threads, attach, current, main_thread, &desktop, main)
+    }
+
+    /// Tests: the main thread's input's key state, and how many other inputs there are.
+    #[cfg(test)]
+    pub fn main_keys_and_inputs(&self) -> ([u8; 256], usize) {
+        (self.msg_keys, self.threads.input_count())
+    }
+
+    /// Thread `thread_id` (not the main one) ended: its queue goes from its input.
+    pub fn thread_exited(&mut self, thread_id: u32) {
+        let main = super::thread_input::MainInput {
+            keys: &mut self.msg_keys,
+            cursor_count: &mut self.mouse.show_count,
+        };
+        self.threads.thread_exited(thread_id, main);
     }
 
     /// The app took a message from the queue: a key message brings msg_keys up to it, and a
@@ -1309,10 +1397,21 @@ pub fn ToAscii(
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetKeyState: the key's state byte masked to 0x81 and sign
-/// extended, so a key that is down is 0xff80 (| 1 when toggled).
+/// extended, so a key that is down is 0xff80 (| 1 when toggled). On a thread other than the
+/// main one, the state of the thread's input, synced with the desktop's first (thread_input.rs), after the
+/// input the program synthesized is taken in (Wine's server updates the desktop's state as
+/// SendInput/keybd_event returns).
 #[win32_derive::dllexport]
-pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
-    let state = state().input.borrow().msg_key_state(nVirtKey as u8);
+pub fn GetKeyState(ctx: &mut Context, nVirtKey: u32) -> i16 {
+    let state = if ctx.thread_id == super::message::MAIN_THREAD_ID {
+        state().input.borrow().msg_key_state(nVirtKey as u8)
+    } else {
+        super::message::take_injected_input();
+        state()
+            .input
+            .borrow_mut()
+            .thread_key_state(ctx.thread_id, nVirtKey as u8)
+    };
     (state & (KEY_DOWN | KEY_TOGGLED)) as i8 as i16
 }
 
@@ -1334,17 +1433,25 @@ pub fn GetAsyncKeyState(_ctx: &mut Context, vKey: u32) -> i16 {
 /// them (not the physical states, which GetAsyncKeyState reports).
 // Wine: dlls/win32u/input.c NtUserGetKeyboardState (each byte masked to 0x81).
 #[win32_derive::dllexport]
+// On a thread other than the main one: its input's state, unsynced (thread_input.rs).
 pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let input = state().input.borrow();
+    let thread =
+        (ctx.thread_id != super::message::MAIN_THREAD_ID).then(|| input.thread_keys(ctx.thread_id));
     for vkey in 0..256u32 {
-        ctx.memory[lpKeyState + vkey] = input.msg_key_state(vkey as u8) & (KEY_DOWN | KEY_TOGGLED);
+        let key = match &thread {
+            Some(keys) => keys.get(vkey as usize).copied().unwrap_or(0),
+            None => input.msg_key_state(vkey as u8),
+        };
+        ctx.memory[lpKeyState + vkey] = key & (KEY_DOWN | KEY_TOGGLED);
     }
     true
 }
 
 /// Replaces the key states GetKeyState and GetKeyboardState report (not the physical ones).
 /// Wine: dlls/win32u/input.c NtUserSetKeyboardState (server/queue.c set_key_state copies the 256
-/// bytes into the thread's input state; there is one input state here).
+/// bytes into the thread's input state: the main thread's msg_keys, another thread's input's
+/// (thread_input.rs)).
 #[win32_derive::dllexport]
 pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpKeyState, 256) else {
@@ -1354,7 +1461,14 @@ pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let Ok(keys) = <[u8; 256]>::try_from(bytes) else {
         return false;
     };
-    state().input.borrow_mut().set_msg_keys(keys);
+    if ctx.thread_id == super::message::MAIN_THREAD_ID {
+        state().input.borrow_mut().set_msg_keys(keys);
+    } else {
+        state()
+            .input
+            .borrow_mut()
+            .set_thread_keys(ctx.thread_id, keys);
+    }
     true
 }
 
@@ -1621,7 +1735,7 @@ fn mouse_input(
 
 /// Tests: `msg` arrives from the host, as the queue's next poll takes it.
 #[cfg(test)]
-pub(super) fn inject_host(msg: host::Message) {
+pub(crate) fn inject_host(msg: host::Message) {
     INJECTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

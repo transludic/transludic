@@ -824,6 +824,40 @@ pub fn MultiByteToWideChar(
         super::set_last_error(ERROR_INVALID_FLAGS);
         return 0;
     }
+    // Wine: dlls/kernelbase/locale.c MultiByteToWideChar: CP_UTF7 (mbstowcs_utf7); any other
+    // code page without a table is ERROR_INVALID_PARAMETER, then flags other than
+    // MB_PRECOMPOSED/MB_COMPOSITE/MB_USEGLYPHCHARS/MB_ERR_INVALID_CHARS are ERROR_INVALID_FLAGS.
+    if CodePage == CP_UTF7 {
+        let c = super::codepage_wine::mbstowcs_utf7(dwFlags, &src, cchWideChar as usize);
+        return store_converted_units(ctx, lpWideCharStr.addr, c);
+    }
+    if CodePage != CP_SYMBOL {
+        if !has_code_page_table(CodePage) {
+            super::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if dwFlags & !(MB_PRECOMPOSED | MB_COMPOSITE | MB_USEGLYPHCHARS | MB_ERR_INVALID_CHARS) != 0
+        {
+            super::set_last_error(ERROR_INVALID_FLAGS);
+            return 0;
+        }
+        if dwFlags & MB_COMPOSITE != 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "MultiByteToWideChar MB_COMPOSITE: precomposed characters aren't decomposed (mbstowcs_decompose)"
+            );
+        }
+        if CodePage == 936 {
+            let c = super::codepage_wine::mbstowcs_dbcs(
+                super::codepage_wine::cp936(),
+                dwFlags,
+                &src,
+                cchWideChar as usize,
+            );
+            return store_converted_units(ctx, lpWideCharStr.addr, c);
+        }
+    }
     let out = mb_to_unicode(CodePage, dwFlags, &src);
     if cchWideChar == 0 {
         return out.len() as i32;
@@ -915,17 +949,84 @@ pub fn WideCharToMultiByte(
         }
         return room as i32;
     }
-    let out: Vec<u8> = if CodePage == CP_UTF8 {
-        String::from_utf16_lossy(&src).into_bytes()
+    // Wine: dlls/kernelbase/locale.c WideCharToMultiByte: CP_UTF7 (wcstombs_utf7); any other
+    // code page without a table is ERROR_INVALID_PARAMETER, then flags other than
+    // WC_DISCARDNS/WC_SEPCHARS/WC_DEFAULTCHAR/WC_ERR_INVALID_CHARS/WC_COMPOSITECHECK/
+    // WC_NO_BEST_FIT_CHARS are ERROR_INVALID_FLAGS.
+    if CodePage == CP_UTF7 {
+        let c = super::codepage_wine::wcstombs_utf7(
+            dwFlags,
+            &src,
+            cbMultiByte as usize,
+            lpDefaultChar.addr != 0,
+            lpUsedDefaultChar.addr != 0,
+        );
+        return store_converted_bytes(ctx, lpMultiByteStr.addr, c);
+    }
+    if !has_code_page_table(CodePage) {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if dwFlags
+        & !(WC_DISCARDNS
+            | WC_SEPCHARS
+            | WC_DEFAULTCHAR
+            | WC_ERR_INVALID_CHARS
+            | WC_COMPOSITECHECK
+            | WC_NO_BEST_FIT_CHARS)
+        != 0
+    {
+        super::set_last_error(ERROR_INVALID_FLAGS);
+        return 0;
+    }
+    if CodePage == 936 {
+        // Wine: dlls/kernelbase/locale.c wcstombs_codepage: the slow path when there are flags,
+        // a default character or a used-default flag. A default character is read as two bytes
+        // (a second nonzero one makes it a double-byte character).
+        if dwFlags & WC_COMPOSITECHECK != 0 {
+            composite_check_faked();
+        }
+        let defchar = (lpDefaultChar.addr != 0).then(|| {
+            [
+                ctx.memory.read::<u8>(lpDefaultChar.addr),
+                ctx.memory.read::<u8>(lpDefaultChar.addr.wrapping_add(1)),
+            ]
+        });
+        let slow = dwFlags != 0 || lpDefaultChar.addr != 0 || lpUsedDefaultChar.addr != 0;
+        let c = super::codepage_wine::wcstombs_dbcs(
+            super::codepage_wine::cp936(),
+            dwFlags,
+            &src,
+            cbMultiByte as usize,
+            defchar,
+            slow,
+            &mut used_default,
+        );
+        if lpUsedDefaultChar.addr != 0 {
+            ctx.memory
+                .write::<u32>(lpUsedDefaultChar.addr, used_default as u32);
+        }
+        return store_converted_bytes(ctx, lpMultiByteStr.addr, c);
+    }
+    // The converted bytes, each with whether its character took the default character: when
+    // the buffer runs out, the used-default flag covers only the characters converted (Wine:
+    // wcstombs_sbcs_slow's loop stops at the end of the buffer). These code pages write one
+    // byte per character (UTF-8 never takes the default character here).
+    let (out, used_at): (Vec<u8>, Vec<bool>) = if CodePage == CP_UTF8 {
+        let out = String::from_utf16_lossy(&src).into_bytes();
+        let used_at = vec![false; out.len()];
+        (out, used_at)
     } else if dbcs_default(CodePage).is_some() {
-        unicode_to_dbcs(&src, default, &mut used_default)
+        src.iter()
+            .map(|&u| {
+                let mut used = false;
+                let b = unicode_to_dbcs(&[u], default, &mut used);
+                (b.first().copied().unwrap_or(default), used)
+            })
+            .unzip()
     } else {
         if dwFlags & WC_COMPOSITECHECK != 0 {
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "WideCharToMultiByte WC_COMPOSITECHECK: a base character and a combining mark aren't composed first"
-            );
+            composite_check_faked();
         }
         // Wine: dlls/kernelbase/locale.c wcstombs_sbcs (the WideCharTable: the character's
         // own byte, else its best fit, else '?'), and wcstombs_sbcs_slow when there are flags,
@@ -938,18 +1039,23 @@ pub fn WideCharToMultiByte(
             .map(|&u| {
                 let b = cp.table(u);
                 if !slow {
-                    return b;
+                    return (b, false);
                 }
                 let checked = dwFlags & WC_NO_BEST_FIT_CHARS != 0 || b == b'?';
                 if checked && cp.to_unicode(b, false) != u {
-                    used_default = true;
-                    default
+                    (default, true)
                 } else {
-                    b
+                    (b, false)
                 }
             })
-            .collect()
+            .unzip()
     };
+    let n = if cbMultiByte == 0 {
+        out.len()
+    } else {
+        out.len().min(cbMultiByte as usize)
+    };
+    used_default = used_at.get(..n).unwrap_or_default().contains(&true);
     if lpUsedDefaultChar.addr != 0 {
         ctx.memory
             .write::<u32>(lpUsedDefaultChar.addr, used_default as u32);
@@ -960,7 +1066,6 @@ pub fn WideCharToMultiByte(
     // A buffer that is too small is filled before the call fails, as on Windows. MSVCRT's
     // _wtol relies on it: it converts into a 20-byte buffer and parses what is there, so
     // _wtoi("11]=...") (a longer string) must still give 11.
-    let n = out.len().min(cbMultiByte as usize);
     // Wine stores into dst (a bad pointer faults: guest::bad_pointer).
     let Some(prefix) = out.get(..n) else { return 0 }; // (n <= out.len())
     if !crate::guest::write_bytes(&mut ctx.memory, lpMultiByteStr.addr, prefix) {
@@ -988,6 +1093,8 @@ fn dbcs_default(code_page: u32) -> Option<u16> {
 /// mbstowcs_dbcs: a lead byte and the byte after it are one character. ASCII is exact and the
 /// character count is Wine's; every other character becomes the code page's default character
 /// (Wine maps it through the table: 932's 0x82 0xa0 is U+3042), marked faked.
+/// MultiByteToWideChar and WideCharToMultiByte themselves convert 936 through its table
+/// (codepage_wine::cp936); this is the path for 932 and for other DLLs' callers (mb_to_unicode).
 fn dbcs_to_unicode(code_page: u32, default: u16, src: &[u8]) -> Vec<u16> {
     let ranges = super::dbcs::lead_byte_ranges(code_page).unwrap_or(&[]);
     let is_lead = |b: u8| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&b));
@@ -1032,6 +1139,84 @@ fn dbcs_faked() {
     );
 }
 
+fn composite_check_faked() {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "WideCharToMultiByte WC_COMPOSITECHECK: a base character and a combining mark aren't composed first"
+    );
+}
+
+/// Whether Windows has a table for `code_page` (resolved by thread_code_page): CP_ACP, CP_OEMCP,
+/// CP_MACCP, UTF-7, UTF-8 and the code pages Wine 12.0-rc1 ships an nls/c_<cp>.nls for (the
+/// ones get_codepage_table loads; the rest are ERROR_INVALID_PARAMETER). Most of them convert
+/// here as Windows-1252 (Sbcs::of, logged).
+fn has_code_page_table(code_page: u32) -> bool {
+    const WINE_NLS: [u32; 70] = [
+        37, 437, 500, 708, 720, 737, 775, 850, 852, 855, 857, 860, 861, 862, 863, 864, 865, 866,
+        869, 874, 875, 932, 936, 949, 950, 1026, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257,
+        1258, 1361, 10000, 10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10010, 10017,
+        10021, 10029, 10079, 10081, 10082, 20127, 20866, 20932, 20949, 21866, 28591, 28592, 28593,
+        28594, 28595, 28596, 28597, 28598, 28599, 28603, 28605, CP_UTF7, CP_UTF8,
+    ];
+    let known = matches!(code_page, CP_ACP | CP_OEMCP | CP_MACCP) || WINE_NLS.contains(&code_page);
+    if !known && code_page <= 0xffff {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "MultiByteToWideChar/WideCharToMultiByte: a code page Wine ships no table for is ERROR_INVALID_PARAMETER (Windows has more: EBCDIC 1047/1140-1149/20xxx, ISO-2022 5022x, GB18030 54936, ISCII 5700x)"
+        );
+    }
+    known
+}
+
+/// Stores a codepage_wine conversion's units into the guest's `dst`; its count, or 0 with its
+/// error set.
+fn store_converted_units(
+    ctx: &mut Context,
+    dst: u32,
+    c: super::codepage_wine::Converted<u16>,
+) -> i32 {
+    if !c.written.is_empty() && !write_units(ctx, dst, &c.written) {
+        crate::guest::bad_pointer("MultiByteToWideChar", dst);
+        return 0;
+    }
+    match c.result {
+        Ok(n) => n,
+        Err(e) => {
+            super::set_last_error(e);
+            0
+        }
+    }
+}
+
+/// Stores a codepage_wine conversion's bytes into the guest's `dst`; its count, or 0 with its
+/// error set.
+fn store_converted_bytes(
+    ctx: &mut Context,
+    dst: u32,
+    c: super::codepage_wine::Converted<u8>,
+) -> i32 {
+    if !c.written.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, dst, &c.written) {
+        crate::guest::bad_pointer("WideCharToMultiByte", dst);
+        return 0;
+    }
+    match c.result {
+        Ok(n) => n,
+        Err(e) => {
+            super::set_last_error(e);
+            0
+        }
+    }
+}
+
+const MB_PRECOMPOSED: u32 = 0x1;
+const MB_COMPOSITE: u32 = 0x2;
+const MB_ERR_INVALID_CHARS: u32 = 0x8;
+const WC_DISCARDNS: u32 = 0x10;
+const WC_SEPCHARS: u32 = 0x20;
+const WC_DEFAULTCHAR: u32 = 0x40;
+const WC_ERR_INVALID_CHARS: u32 = 0x80;
 const MB_USEGLYPHCHARS: u32 = 0x4;
 const WC_COMPOSITECHECK: u32 = 0x200;
 const WC_NO_BEST_FIT_CHARS: u32 = 0x400;

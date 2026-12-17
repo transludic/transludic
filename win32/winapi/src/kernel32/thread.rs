@@ -112,6 +112,14 @@ pub fn unstarted(id: u32) -> bool {
 static ENDED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Whether thread `id` has ended (without kernel32's lock: callers may hold it).
+pub(super) fn has_ended(id: u32) -> bool {
+    ENDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&id)
+}
+
 /// Whether `id` names a thread of the process that hasn't ended: the first thread, or one
 /// create_thread made (an unstarted one included) that hasn't exited. (user32's
 /// PostThreadMessage: issue 1028.)
@@ -162,6 +170,7 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
         .insert(tid);
     crate::user32::thread_exited(tid);
     super::apc::drop_thread_apcs(tid);
+    super::event::thread_terminated(tid);
     kernel32::thread_ended(handle, tid, code);
 }
 
@@ -582,11 +591,12 @@ fn end_thread(ctx: &mut Context, code: u32) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(ctx.thread_id);
-    crate::user32::thread_exited(ctx.thread_id);
     super::apc::drop_thread_apcs(ctx.thread_id);
-    // Its windows and hooks (Wine: user32's thread detach, win32u destroy_thread_windows).
+    // Its windows and hooks (Wine: user32's thread detach, win32u destroy_thread_windows),
+    // then its queue: nothing run on the way can make the queue again.
     let tid = ctx.thread_id;
     crate::user32::thread_ended(ctx, tid);
+    crate::user32::thread_exited(tid);
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);

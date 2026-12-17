@@ -27,6 +27,21 @@ pub struct Timer {
     event: u32,
 }
 
+/// A due periodic timer servicing DirectSound, calling `callback` (tests).
+#[cfg(test)]
+pub(crate) fn add_test_audio_timer(id: u32, callback: u32) {
+    state().timers.push(Timer {
+        id,
+        period: 1,
+        next: 0,
+        periodic: true,
+        callback,
+        user_data: 0,
+        audio: true,
+        event: 0,
+    });
+}
+
 // Wine: dlls/kernel32/sync.c timeGetTime (winmm.spec imports it)
 #[win32_derive::dllexport]
 pub fn timeGetTime(ctx: &mut Context) -> u32 {

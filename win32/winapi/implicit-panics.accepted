@@ -124,8 +124,6 @@ crash.rs::guard_guest::arith::from-base 1
 crash.rs::guard_guest::arith::to-base 1
 crash.rs::guard_guest::arith::to-from 1
 crash.rs::guard_guest::unwrap::GUARD.lock().unwrap() 1
-crash.rs::guest_state::arith::at+=4 1
-crash.rs::guest_state::arith::n+=1 1
 crash.rs::install::arith::now_ms()+(secs*1000.0)asu64 1
 crash.rs::install::unwrap::FAIL_TEST.lock().unwrap() 1
 crash.rs::json_str::arith::s.len().min(max)+2 1
@@ -1801,7 +1799,6 @@ heap.rs::Heap::size::arith::(header&!SLACK)-4-(header&SLACK) 1
 heap.rs::Heap::size::arith::addr-4 1
 heap.rs::Heap::stats::arith::f.nodes.iter().map(|n|n.size).sum::<u32>()+f.bins.iter().map(|(s,v)|s*v.len()asu32).sum::<u32>() 1
 heap.rs::Heap::stats::arith::f.size+self.big_blocks().1 1
-heap.rs::Heap::try_alloc::arith::addr+seg 1
 heap.rs::pool_give::arith::i+1 4
 heap.rs::pool_give::arith::i-1 2
 heap.rs::pool_give::index::pool[i+1] 2
@@ -2007,7 +2004,6 @@ kernel32/file.rs::FindNextFileA::arith::find.index+=1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()+1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()asu32+1 1
 kernel32/file.rs::ReadFile::arith::total+=n 1
-kernel32/file.rs::ReadFile::slice::buf[total..] 1
 kernel32/file.rs::WriteFile::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::add_path_redirect::unwrap::PATH_REDIRECTS.lock().unwrap() 1
 kernel32/file.rs::create_file::unwrap::ECHO.lock().unwrap() 1
@@ -3143,7 +3139,6 @@ user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::SetTimer::unwrap::(1..).find(|i|!timers.iter().any(|t|t.hwnd==0&&t.id==*i)).unwrap() 1
 user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
-user32/misc.rs::ShowCursor::arith::mouse.show_count+=ifbShow{1}else{-1} 1
 user32/misc.rs::due_timers::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::now_ms::arith::(crate::idle::clock_ns()/1_000_000) 1
 user32/rect.rs::OffsetRect::arith::rect.bottom+=dy 1
@@ -3194,10 +3189,8 @@ user32/window.rs::present_rgba_bottom_up::slice-api::.copy_from_slice(src) 1
 user32/window.rs::present_rgba_bottom_up::slice::rgba[(height-1-y)asusize*4*widthasusize..][..stride] 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*i 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*iasu32 1
-user32/wnd.rs::create_dialog::arith::ws.next_hwnd.max(0x1_0010)+4 1
 user32/wnd.rs::create_window_ex::arith::(saved_esp-0x40) 1
 user32/wnd.rs::create_window_ex::arith::cs+4*iasu32 1
-user32/wnd.rs::create_window_ex::arith::ws.next_hwnd.max(0x1_0010)+4 1
 user32/wnd.rs::get_window_long::arith::(iasusize+4) 1
 user32/wnd.rs::get_window_long::arith::iasusize+4 1
 user32/wnd.rs::get_window_long::slice::w.extra[iasusize..iasusize+4] 1
