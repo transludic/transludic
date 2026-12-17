@@ -196,21 +196,33 @@ fn hex(b: &[u8]) -> String {
 
 // ---------------------------------------------------------------- replay
 
+/// The builtins the replay calls by name: winapi_facade's table (every crate's builtins) once its
+/// test sets it (set_builtin_table: the d3dx9_33 fixture), else the core's.
+static TABLE: std::sync::OnceLock<&'static [(&'static str, runtime::ContFn)]> =
+    std::sync::OnceLock::new();
+
+/// Replay with `table` (winapi_facade's BUILTIN_TABLE) instead of the core's.
+pub fn set_builtin_table(table: &'static [(&'static str, runtime::ContFn)]) {
+    let _ = TABLE.set(table);
+}
+
+fn table() -> &'static [(&'static str, runtime::ContFn)] {
+    TABLE.get().copied().unwrap_or(crate::BUILTIN_TABLE)
+}
+
 /// The builtin for "dll!Name" (or "dll!Interface::Method"). A COM method winapi keeps under
 /// another module (IDirectDraw4 lives in d3d6) is found by its "::Interface::Method" suffix.
 fn builtin(fn_key: &str) -> Option<runtime::ContFn> {
     let key = fn_key.replace('!', "::");
-    if let Ok(i) = crate::BUILTIN_TABLE.binary_search_by(|(k, _)| (*k).cmp(key.as_str())) {
-        return Some(crate::BUILTIN_TABLE[i].1);
+    if let Ok(i) = table().binary_search_by(|(k, _)| (*k).cmp(key.as_str())) {
+        return Some(table()[i].1);
     }
     let method = fn_key.split_once('!')?.1;
     if !method.contains("::") {
         return None;
     }
     let suffix = format!("::{method}");
-    let mut hits = crate::BUILTIN_TABLE
-        .iter()
-        .filter(|(k, _)| k.ends_with(&suffix));
+    let mut hits = table().iter().filter(|(k, _)| k.ends_with(&suffix));
     match (hits.next(), hits.next()) {
         (Some((_, f)), None) => Some(*f),
         _ => None,
@@ -825,7 +837,7 @@ fn run_fixture(dll: &str, text: &str) {
         // COM objects' vtables are built from the DLL's exports (com::new_object): give every
         // builtin an address, as a program's layout does. The harness calls methods by name, so
         // these addresses are never jumped to.
-        for (i, (key, _)) in crate::BUILTIN_TABLE.iter().enumerate() {
+        for (i, (key, _)) in table().iter().enumerate() {
             if let Some((module, name)) = key.split_once("::") {
                 crate::kernel32::register_export(module, name, 0xF000_0000 + 4 * i as u32);
             }
@@ -1223,7 +1235,7 @@ fn report_stale(stale: &[String]) {
 
 /// Run a fixture's replay in its own process (the builtins' global state stays per fixture) and
 /// pass its stale-KNOWN report on (the child's output is otherwise dropped when it passes).
-fn replay_test(test: &str, dll: &str, text: &str) {
+pub fn replay_test(test: &str, dll: &str, text: &str) {
     replay_test_with(test, || run_fixture(dll, text));
 }
 
@@ -1495,14 +1507,7 @@ fn winmm() {
     );
 }
 
-#[test]
-fn d3dx9_33() {
-    replay_test(
-        concat!(module_path!(), "::d3dx9_33"),
-        "d3dx9_33",
-        include_str!("../tests/wtrace/d3dx9_33.json"),
-    );
-}
+// d3dx9_33: winapi_facade (src/wtrace_replay.rs), whose table has d3dx9_27's builtins.
 
 #[test]
 fn msvcr71() {

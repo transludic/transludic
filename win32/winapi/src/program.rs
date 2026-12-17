@@ -61,8 +61,8 @@ fn stem(name: &str) -> String {
 }
 
 /// Tests: make `mods` the program's modules, none loaded yet.
-#[cfg(test)]
-pub(crate) fn set_modules_for_tests(mods: &[&'static ModuleData]) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_modules_for_tests(mods: &[&'static ModuleData]) {
     *MODULES.lock().unwrap() = mods
         .iter()
         .map(|&data| Module {

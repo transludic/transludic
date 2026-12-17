@@ -131,18 +131,18 @@ pub fn initialize(this: u32) -> DD {
 /// wtrace replay, whose Wine answers were recorded outside the blank, doesn't land in it on ~4%
 /// of runs (issue 1156).
 fn raster_clock_ns() -> u64 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     {
         TEST_RASTER_NS.load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-util")))]
     {
         crate::idle::clock_ns()
     }
 }
 
 /// The raster clock of unit tests (raster_clock_ns).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) static TEST_RASTER_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 

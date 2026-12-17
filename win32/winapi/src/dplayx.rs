@@ -5980,7 +5980,20 @@ mod tests {
         crate::kernel32::init_state(0, 0..0);
         crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
         let mut addr = 0x100;
-        for (_, names) in crate::DYNAMIC_EXPORTS.iter().filter(|(d, _)| *d == DLL) {
+        // dplayx's entries of DYNAMIC_EXPORTS (win32/winapi_facade), in its order.
+        let dynamic: [&[&str]; 10] = [
+            crate::dplayx::IDirectPlay::EXPORTS,
+            crate::dplayx::IDirectPlay2A::EXPORTS,
+            crate::dplayx::IDirectPlay2::EXPORTS,
+            crate::dplayx::IDirectPlay3A::EXPORTS,
+            crate::dplayx::IDirectPlay3::EXPORTS,
+            crate::dplayx::IDirectPlay4A::EXPORTS,
+            crate::dplayx::IDirectPlay4::EXPORTS,
+            crate::dplayx::IDirectPlayLobby3::EXPORTS,
+            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
+            crate::dplayx::IClassFactory::EXPORTS,
+        ];
+        for names in dynamic {
             for name in names.iter() {
                 crate::kernel32::register_export(DLL, name, addr);
                 addr += 1;

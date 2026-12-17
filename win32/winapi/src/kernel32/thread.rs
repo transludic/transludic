@@ -214,7 +214,7 @@ pub fn stop_if_terminated() {
 
 /// Tests: the host fails to start the next threads (as the web does with its worker pool used
 /// up).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(super) static FAIL_SPAWN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -295,13 +295,13 @@ impl kernel32::State {
                 end_thread(ctx, code);
             })
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let spawned = if FAIL_SPAWN.load(std::sync::atomic::Ordering::Relaxed) {
             Err("FAIL_SPAWN (test)".to_string())
         } else {
             host::spawn_thread(name.clone(), body)
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-util")))]
         let spawned = host::spawn_thread(name.clone(), body);
         if let Err(err) = spawned {
             // No thread: no handle (a waiter on it would wait forever) and no suspend count;

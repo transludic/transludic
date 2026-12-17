@@ -40,6 +40,8 @@
 mod edge_tests;
 #[cfg(test)]
 mod edge_tests_gdi_window;
+#[cfg(test)]
+mod edge_tests_multisample;
 mod ifaces;
 #[cfg(test)]
 mod tests_legacy_lighting_cleared;

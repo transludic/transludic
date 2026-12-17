@@ -59,6 +59,23 @@ fn watches() -> std::sync::MutexGuard<'static, Vec<Watch>> {
 pub(crate) fn notify(path: &Path, kind: u32) {
     // The file times winapi keeps follow the same changes.
     super::ftime::changed(path, kind);
+    // ReadDirectoryChangesW's watches queue it as a record (dirchanges.rs).
+    super::dirchanges::record(path, kind);
+    signal_watches(path, kind);
+}
+
+/// A rename of `src` to `dst` (a change of `kind`): as notify of each, but ReadDirectoryChangesW
+/// gets a rename (dirchanges::record_move) rather than a removal and an addition.
+pub(crate) fn notify_moved(src: &Path, dst: &Path, kind: u32) {
+    super::ftime::changed(src, kind);
+    super::ftime::changed(dst, kind);
+    super::dirchanges::record_move(src, dst, kind);
+    signal_watches(src, kind);
+    signal_watches(dst, kind);
+}
+
+/// notify's part for FindFirstChangeNotification's watches.
+fn signal_watches(path: &Path, kind: u32) {
     if !ANY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }

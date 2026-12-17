@@ -33,6 +33,12 @@ pub(crate) const META_CREATEPALETTE: u16 = 0x00f7;
 pub(crate) const META_SAVEDC: u16 = 0x001e;
 pub(crate) const META_RESTOREDC: u16 = 0x0127;
 pub(crate) const META_SETPIXEL: u16 = 0x041f;
+pub(crate) const META_OFFSETCLIPRGN: u16 = 0x0220;
+pub(crate) const META_EXCLUDECLIPRECT: u16 = 0x0415;
+pub(crate) const META_INTERSECTCLIPRECT: u16 = 0x0416;
+pub(crate) const META_SELECTOBJECT: u16 = 0x012d;
+pub(crate) const META_DELETEOBJECT: u16 = 0x01f0;
+pub(crate) const META_CREATEREGION: u16 = 0x06ff;
 
 /// [MS-EMF] 2.1.1 RecordType values recorded here.
 pub(crate) const EMR_HEADER: u32 = 1;
@@ -362,6 +368,111 @@ pub(crate) fn forget_object(gdi: &mut gdi32::State, h: HGDIOBJ) {
             *s = None;
         }
     }
+}
+
+/// A clip call on a metafile DC (`wmf`: the WMF record it makes, None for ExtSelectClipRgn,
+/// which `record_select_clip` records). A WMF DC records it and answers TRUE (1), touching no
+/// clip region of its own (Wine: dlls/gdi32/dc.c IntersectClipRect and co. go to
+/// METADC_IntersectClipRect, METADC_ExcludeClipRect, METADC_OffsetClipRgn: metadc_param4/2).
+/// An EMF DC isn't recorded (logged) and goes on to clip as a DC (None); so does any other DC.
+pub(crate) fn record_clip(hdc: HDC, call: &str, wmf: (u16, &[u16])) -> Option<i32> {
+    let mut gdi = gdi32::lock();
+    let rec = gdi.dcs.get_mut(hdc)?.meta.as_deref_mut()?;
+    match rec {
+        Recorder::Wmf { .. } => {
+            rec.wmf_record(wmf.0, wmf.1);
+            Some(1)
+        }
+        Recorder::Emf { .. } => {
+            drop(gdi);
+            emf_clip_unrecorded(call);
+            None
+        }
+    }
+}
+
+fn emf_clip_unrecorded(call: &str) {
+    crate::faked::hit_dyn(
+        "faked",
+        "gdi32",
+        &format!("{call} on an EMF DC: clips the DC, no EMR_* clip record"),
+    );
+}
+
+/// ExtSelectClipRgn on a metafile DC. A WMF DC: a mode other than RGN_COPY is ERROR (0), no
+/// region NULLREGION (1) with nothing recorded; else the region is recorded
+/// (META_CREATEREGION in a new object-table slot, [MS-WMF] 2.2.1.5 Region Object), selected
+/// (META_SELECTOBJECT: Windows doesn't write META_SELECTCLIPREGION) and deleted again
+/// (META_DELETEOBJECT, the slot freed), and the answer is NULLREGION (1). Wine: dlls/gdi32/
+/// metadc.c METADC_ExtSelectClipRgn; the bytes are tests/metafile.c MF_CLIP_BITS (Windows').
+/// An EMF DC isn't recorded (logged) and clips as a DC (None); so does any other DC.
+pub(crate) fn record_select_clip(
+    hdc: HDC,
+    rgn: Option<&crate::region::Region>,
+    mode: i32,
+    copy: i32,
+) -> Option<i32> {
+    let mut gdi = gdi32::lock();
+    let rec = gdi.dcs.get_mut(hdc)?.meta.as_deref_mut()?;
+    if matches!(rec, Recorder::Emf { .. }) {
+        drop(gdi);
+        emf_clip_unrecorded("ExtSelectClipRgn");
+        return None;
+    }
+    if mode != copy {
+        return Some(gdi32::RGN_ERROR);
+    }
+    let Some(rgn) = rgn else {
+        return Some(gdi32::NULLREGION);
+    };
+    let i = rec.add_slot(0);
+    let idx = u16::try_from(i).unwrap_or(u16::MAX);
+    rec.wmf_record(META_CREATEREGION, &wmf_region(rgn));
+    rec.wmf_record(META_SELECTOBJECT, &[idx]);
+    rec.wmf_record(META_DELETEOBJECT, &[idx]);
+    if let Recorder::Wmf { slots, .. } = rec
+        && let Some(s) = slots.get_mut(i)
+    {
+        *s = None;
+    }
+    Some(gdi32::NULLREGION)
+}
+
+/// [MS-WMF] 2.2.1.5 Region Object's fields for META_CREATEREGION: nextInChain 0, ObjectType 6,
+/// ObjectCount (0x2f6 as Windows writes it, MF_CLIP_BITS), RegionSize (bytes from rdFunction
+/// on), ScanCount, maxScan, the bounding rectangle, then a Scan Object per band of equal top
+/// and bottom: Count (2 per left/right pair), Top, Bottom, the pairs, Count again.
+fn wmf_region(rgn: &crate::region::Region) -> Vec<u16> {
+    let mut scans: Vec<u16> = Vec::new();
+    let (mut bands, mut max_scan) = (0u16, 0u16);
+    let mut i = 0;
+    while let Some(first) = rgn.rects.get(i) {
+        let band: Vec<_> = rgn
+            .rects
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|r| r.top == first.top && r.bottom == first.bottom)
+            .collect();
+        let count = u16::try_from(band.len().saturating_mul(2)).unwrap_or(u16::MAX);
+        scans.extend([count, first.top as u16, first.bottom as u16]);
+        for r in &band {
+            scans.extend([r.left as u16, r.right as u16]);
+        }
+        scans.push(count);
+        bands = bands.saturating_add(1);
+        max_scan = max_scan.max(count);
+        i = i.saturating_add(band.len().max(1));
+    }
+    let b = rgn.bounds();
+    let mut p = vec![0, 6, 0x2f6, 0];
+    // RegionSize: rdFunction (2 bytes) and the parameters (this word included).
+    let words = scans.len().saturating_add(11);
+    p.push(u16::try_from(words.saturating_mul(2).saturating_add(2)).unwrap_or(u16::MAX));
+    p.extend([bands, max_scan]);
+    p.extend([b.left as u16, b.top as u16, b.right as u16, b.bottom as u16]);
+    p.extend(scans);
+    p
 }
 
 /// The metafile DCs alive, for `note_unrecorded` (its own lock: drawing code calls it with or

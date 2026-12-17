@@ -7,7 +7,8 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
                        [--ignore <file>]
   <generated dir>  tc's output, the directory of generated *.rs (e.g. out/foo/src/generated)
   --builtins       the program's builtins table (tc --emit-builtins): adds sections 2 and 3
-  --winapi         winapi's sources (default: this checkout's win32/winapi/src)
+  --winapi         winapi's sources (default: this checkout's win32/winapi/src, which stands for
+                   every winapi crate's: win32/winapi_*/src too, convert/winapi_roots.py)
   --ignore         addresses (hex, one per line, # comments) already checked and found not to
                    be reachable code: listed apart and not counted as ungated
 
@@ -33,6 +34,9 @@ import collections
 import pathlib
 import re
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "convert"))
+import winapi_roots  # noqa: E402
 
 # Beyond SSE2: SSE3, SSSE3, SSE4.1/4.2, BMI/ABM/POPCNT and 3DNow!/AMD prefetch.
 BEYOND_SSE2 = {
@@ -140,8 +144,9 @@ def main():
         pairs = set(re.findall(
             r"winapi::([a-z0-9_]+)(?:::[a-z0-9_]+)*::([A-Za-z0-9_]+)_(?:stdcall|cdecl) as", b))
         hits = []
-        for f in sorted(args.winapi.rglob("*.rs")):
-            mod = f.relative_to(args.winapi).parts[0].removesuffix(".rs")
+        roots = [pathlib.Path(r) for r in winapi_roots.roots(args.winapi)]
+        for root, f in ((r, f) for r in roots for f in sorted(r.rglob("*.rs"))):
+            mod = f.relative_to(root).parts[0].removesuffix(".rs")
             src = f.read_text(errors="replace")
             for m in re.finditer(r'#\[win32_derive::dllexport[^\]]*\]\s*\n\s*pub (?:unsafe )?'
                                  r'(?:extern "C" )?fn ([A-Za-z0-9_]+)\b', src):
@@ -153,7 +158,7 @@ def main():
                 kind = [t for t in ("todo!(", "unimplemented!(", "panic!(") if t in body]
                 if kind:
                     line = src[:m.start()].count("\n") + 2
-                    hits.append(f"     {f.relative_to(args.winapi)}:{line} {m[1]} ({kind[0][:-2]})")
+                    hits.append(f"     {f.relative_to(root.parent.parent.parent)}:{line} {m[1]} ({kind[0][:-2]})")
         print(f"3. imported winapi functions that can panic: {len(hits)} of {len(pairs)}")
         print("\n".join(hits) or "     none")
 

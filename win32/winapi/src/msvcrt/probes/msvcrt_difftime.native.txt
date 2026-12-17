@@ -1,0 +1,17 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_difftime\\msvcrt.dll" at 78000000: native (Microsoft 6.00.8797.0, sha256 887eb5ce93edb7192ca3e9220f07f9ca0f94db02af5862ebcbdfcb852db99fd1)
+export difftime: yes
+export _difftime32: no
+export _difftime64: no
+difftime(100,40)=60.0 errno=0
+difftime(40,100)=-60.0 errno=0
+difftime(0,0)=0.0 errno=0
+difftime(100,0)=100.0 errno=0
+difftime(0,100)=-100.0 errno=0
+difftime(-1,100)=-101.0 errno=0
+difftime(100,-1)=101.0 errno=0
+difftime(-5,-7)=2.0 errno=0
+difftime(1700000000,0)=1700000000.0 errno=0
+difftime(2147483647,-2147483648)=-1.0 errno=0
+difftime(-2147483648,2147483647)=1.0 errno=0
+done
