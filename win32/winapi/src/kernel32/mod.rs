@@ -117,6 +117,14 @@ pub use wide::*;
 
 mod unimpl;
 pub use unimpl::*;
+mod console_rect;
+pub use console_rect::*;
+mod sysinfo2;
+pub use sysinfo2::*;
+mod waitreg;
+pub use waitreg::*;
+#[cfg(test)]
+mod tests_k32c;
 
 #[cfg(test)]
 mod locale_tests;
