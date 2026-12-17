@@ -124,8 +124,6 @@ crash.rs::guard_guest::arith::from-base 1
 crash.rs::guard_guest::arith::to-base 1
 crash.rs::guard_guest::arith::to-from 1
 crash.rs::guard_guest::unwrap::GUARD.lock().unwrap() 1
-crash.rs::guest_state::arith::at+=4 1
-crash.rs::guest_state::arith::n+=1 1
 crash.rs::install::arith::now_ms()+(secs*1000.0)asu64 1
 crash.rs::install::unwrap::FAIL_TEST.lock().unwrap() 1
 crash.rs::json_str::arith::s.len().min(max)+2 1
@@ -1801,7 +1799,6 @@ heap.rs::Heap::size::arith::(header&!SLACK)-4-(header&SLACK) 1
 heap.rs::Heap::size::arith::addr-4 1
 heap.rs::Heap::stats::arith::f.nodes.iter().map(|n|n.size).sum::<u32>()+f.bins.iter().map(|(s,v)|s*v.len()asu32).sum::<u32>() 1
 heap.rs::Heap::stats::arith::f.size+self.big_blocks().1 1
-heap.rs::Heap::try_alloc::arith::addr+seg 1
 heap.rs::pool_give::arith::i+1 4
 heap.rs::pool_give::arith::i-1 2
 heap.rs::pool_give::index::pool[i+1] 2
@@ -2007,7 +2004,6 @@ kernel32/file.rs::FindNextFileA::arith::find.index+=1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()+1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()asu32+1 1
 kernel32/file.rs::ReadFile::arith::total+=n 1
-kernel32/file.rs::ReadFile::slice::buf[total..] 1
 kernel32/file.rs::WriteFile::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::add_path_redirect::unwrap::PATH_REDIRECTS.lock().unwrap() 1
 kernel32/file.rs::create_file::unwrap::ECHO.lock().unwrap() 1
