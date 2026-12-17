@@ -2,6 +2,16 @@
 // provenance-file: wine-port dlls/d3dx9_36/mesh.c (LGPL-2.1-or-later)
 // The whole file, as a precaution: its header says ported from Wine's mesh.c. See NOTICE and
 // doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/mesh.c:
+//   Copyright (C) 2005 Henri Verbeet
+//   Copyright (C) 2006 Ivan Gyurdiev
+//   Copyright (C) 2009 David Adam
+//   Copyright (C) 2010 Tony Wasserka
+//   Copyright (C) 2011 Dylan Smith
+//   Copyright (C) 2011 Michael Mc Donnell
+//   Copyright (C) 2013 Christian Costa
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
 //! ID3DXMesh and the mesh functions bf2142 imports, ported from Wine's dlls/d3dx9_36/mesh.c
 //! (wine-12.0-rc1): D3DXCreateMesh/D3DXCreateMeshFVF, the mesh's methods, the shapes
 //! (D3DXCreateBox, Polygon, Sphere, Cylinder, Torus), D3DXComputeNormals (Wine's
