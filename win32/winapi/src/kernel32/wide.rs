@@ -448,14 +448,18 @@ pub fn GetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>) -> u32 {
 #[win32_derive::dllexport]
 pub fn SetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>, dwFileAttributes: u32) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    set_file_attributes(&name, dwFileAttributes)
+    let r = set_file_attributes(&name, dwFileAttributes);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 // Wine: dlls/kernelbase/file.c SetFileAttributesW (set_file_attributes)
 #[win32_derive::dllexport]
 pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttributes: u32) -> bool {
     let name = wstr(ctx, lpFileName);
-    set_file_attributes(&name, dwFileAttributes)
+    let r = set_file_attributes(&name, dwFileAttributes);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 // Wine: dlls/kernelbase/file.c CreateFileW (the attributes on a created file; a read-only file
@@ -476,13 +480,15 @@ pub fn CreateFileW(
         return crate::HANDLE::invalid();
     };
     let name = wstr(ctx, lpFileName);
-    super::file::create_file_with_attributes(
+    let h = super::file::create_file_with_attributes(
         &name,
         dwDesiredAccess,
         dwShareMode,
         dwCreationDisposition,
         dwFlagsAndAttributes,
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    h
 }
 
 #[win32_derive::dllexport]
@@ -739,7 +745,9 @@ pub fn CreateDirectoryA(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = (lpPathName.addr != 0).then(|| ctx.memory.read_str(lpPathName.addr).to_string());
-    create_directory(name.as_deref(), "CreateDirectoryA")
+    let r = create_directory(name.as_deref(), "CreateDirectoryA");
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 // Wine: dlls/kernelbase/file.c CreateDirectoryW
@@ -750,7 +758,9 @@ pub fn CreateDirectoryW(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = (lpPathName.addr != 0).then(|| wstr(ctx, lpPathName));
-    create_directory(name.as_deref(), "CreateDirectoryW")
+    let r = create_directory(name.as_deref(), "CreateDirectoryW");
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 /// CreateDirectory of `name` (None: NULL), with Wine's errors (dlls/kernelbase/file.c
@@ -819,6 +829,7 @@ pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
+            super::dirchanges::deliver(ctx);
             true
         }
         Err(e) => ok_or_error(Err::<(), _>(e), "RemoveDirectoryA", &name),
@@ -836,6 +847,7 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
+            super::dirchanges::deliver(ctx);
             true
         }
         Err(e) => ok_or_error(Err::<(), _>(e), "RemoveDirectoryW", &name),
@@ -849,6 +861,7 @@ pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     match delete_file(&name) {
         Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+            super::dirchanges::deliver(ctx);
             true
         }
         Err(e) => ok_or_error(Err::<(), _>(e), "DeleteFileW", &name),
@@ -873,8 +886,7 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
     };
     match move_guest(from, to, replace) {
         Ok((src, dst)) => {
-            super::change::notify(&src, kind);
-            super::change::notify(&dst, kind);
+            super::change::notify_moved(&src, &dst, kind);
             true
         }
         Err(MoveError::Exists) => {
@@ -899,13 +911,17 @@ pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: 
         ctx.memory.read_str(lpExistingFileName.addr),
         ctx.memory.read_str(lpNewFileName.addr),
     );
-    move_file(&from, &to, false)
+    let r = move_file(&from, &to, false);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 #[win32_derive::dllexport]
 pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName: Ptr<u16>) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    move_file(&from, &to, false)
+    let r = move_file(&from, &to, false);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 #[win32_derive::dllexport]
@@ -916,7 +932,9 @@ pub fn MoveFileExW(
     dwFlags: u32,
 ) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    move_file(&from, &to, dwFlags & 1 != 0) // MOVEFILE_REPLACE_EXISTING
+    let r = move_file(&from, &to, dwFlags & 1 != 0); // MOVEFILE_REPLACE_EXISTING
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 /// ReplaceFile: `replacement` takes `replaced`'s name, `replaced` going to `backup` first when
@@ -1072,7 +1090,9 @@ pub fn CopyFileW(
     bFailIfExists: bool,
 ) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    copy_file("CopyFileW", &from, &to, bFailIfExists)
+    let r = copy_file("CopyFileW", &from, &to, bFailIfExists);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 #[win32_derive::dllexport]
@@ -1207,7 +1227,9 @@ pub fn CopyFileA(
 ) -> bool {
     let from = ctx.memory.read_str(lpExistingFileName.addr);
     let to = ctx.memory.read_str(lpNewFileName.addr);
-    copy_file("CopyFileA", &from, &to, bFailIfExists)
+    let r = copy_file("CopyFileA", &from, &to, bFailIfExists);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 /// Write `s` plus a terminator into a buffer of `size` bytes (see put_wstr).

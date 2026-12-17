@@ -665,13 +665,15 @@ pub fn CreateFileA(
         return crate::HANDLE::invalid();
     };
     let name = ctx.memory.read_str(lpFileName.addr);
-    create_file_with_attributes(
+    let h = create_file_with_attributes(
         &name,
         dwDesiredAccess,
         dwShareMode,
         dwCreationDisposition,
         dwFlagsAndAttributes,
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    h
 }
 
 /// create_file, keeping FILE_ATTRIBUTE_READONLY (see wide.rs READ_ONLY):
@@ -1534,6 +1536,7 @@ pub fn WriteFile(
                     hFile,
                     FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
                 );
+                super::dirchanges::deliver(ctx);
             }
             if lpOverlapped.addr != 0 {
                 overlapped_done(ctx, hFile, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
@@ -1631,7 +1634,7 @@ pub fn SetFilePointer(
 
 // provenance: wine-informed dlls/kernelbase/file.c SetEndOfFile
 #[win32_derive::dllexport]
-pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
+pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetEndOfFile({hFile:?}): unknown handle");
@@ -1647,6 +1650,7 @@ pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     drop(kernel32);
     if ok {
         notify_handle(hFile.to_raw(), super::change::FILE_NOTIFY_CHANGE_SIZE);
+        super::dirchanges::deliver(ctx);
     }
     ok
 }
@@ -1725,6 +1729,7 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if lock().objects.get(hObject).is_none() {
         super::share::forget(hObject.to_raw());
         super::iocb::forget(hObject.to_raw());
+        super::dirchanges::forget(hObject.to_raw());
     }
     true
 }
@@ -1768,6 +1773,7 @@ pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     match super::wide::delete_file(&name) {
         Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+            super::dirchanges::deliver(ctx);
             true
         }
         Err(err) => {

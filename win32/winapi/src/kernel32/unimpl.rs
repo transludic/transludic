@@ -62,11 +62,6 @@ pub fn K32GetModuleBaseNameA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: 
 }
 
 #[win32_derive::dllexport]
-pub fn K32GetProcessMemoryInfo(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!K32GetProcessMemoryInfo", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
 pub fn OpenThread(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("kernel32!OpenThread", 0x0u32, a0, a1, a2)
 }
