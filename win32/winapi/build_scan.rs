@@ -14,16 +14,20 @@ fn export_kinds(srcs: &[PathBuf]) {
     let mut entries: Vec<(String, String)> = Vec::new();
     // Each source root's top-level files and directories (the core's src, then the split-out
     // crates': their modules are winapi's, under the facade).
-    let mut tops: Vec<PathBuf> = Vec::new();
-    for src in srcs {
+    let mut tops: Vec<(usize, PathBuf)> = Vec::new();
+    for (root, src) in srcs.iter().enumerate() {
         let mut t: Vec<_> = std::fs::read_dir(src)
             .unwrap()
-            .map(|e| e.unwrap().path())
+            .map(|e| (root, e.unwrap().path()))
             .collect();
         t.sort();
         tops.extend(t);
     }
-    for top in tops {
+    // The root each key came from: a key twice in one root is one builtin (cfg-paired
+    // definitions); in two roots it is two crates defining the same builtin, and the table would
+    // keep one of them silently.
+    let mut root_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (root, top) in tops {
         let name = top.file_stem().unwrap().to_str().unwrap().to_string();
         let mut files = Vec::new();
         if top.is_dir() {
@@ -46,6 +50,16 @@ fn export_kinds(srcs: &[PathBuf]) {
                 } else {
                     "0".to_string()
                 };
+                if let Some(&r) = root_of.get(&key) {
+                    if r != root {
+                        panic!(
+                            "builtin {key} is defined under both {} and {}: one crate per builtin",
+                            srcs[r].display(),
+                            srcs[root].display()
+                        );
+                    }
+                }
+                root_of.insert(key.clone(), root);
                 entries.push((key, value));
             }
         }

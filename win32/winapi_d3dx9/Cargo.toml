@@ -11,6 +11,9 @@ edition = "2024"
 # "winapi::d3dx9_27::...". It names the core `winapi` (`::winapi::...`, which win32-derive's
 # expansions use) and glob-imports it at its root, so the module's `crate::kernel32`... resolve.
 name = "winapi"
+# No doctests (it has none): rustdoc would get two crates named `winapi`, this one and the core,
+# and fail every `cargo test -p winapi_d3dx9` with E0464.
+doctest = false
 
 [dependencies]
 winapi = { path = "../winapi", default-features = false }

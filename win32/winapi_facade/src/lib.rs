@@ -267,6 +267,147 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
         .filter(|(_, k)| stub_kind::is_whole_stub(*k))
 }
 
+// Issue 171's guard over every crate (the core's every_dllexport_is_listed sees only its own src).
+#[cfg(test)]
+mod export_kinds_tests {
+    use std::path::{Path, PathBuf};
+
+    /// Every winapi crate's src: win32/winapi/src and each win32/winapi_*/src, found on disk
+    /// (convert/winapi_roots.py's list), not taken from build.rs: a crate that build.rs doesn't
+    /// scan goes red below too.
+    fn roots() -> Vec<PathBuf> {
+        let win32 = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut out: Vec<PathBuf> = std::fs::read_dir(win32)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "winapi" || n.starts_with("winapi_"))
+            })
+            .map(|p| p.join("src"))
+            .filter(|p| p.is_dir())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The dllexport functions under `roots` that `keys` lacks ("<file>:<line> <name>"), and how
+    /// many each root has. The core's scan: line by line, the first line after the attribute that
+    /// isn't another attribute, a comment or blank names the function (not build_scan.rs's).
+    fn unlisted(roots: &[PathBuf], keys: &[&str]) -> (Vec<String>, Vec<(PathBuf, usize)>) {
+        let attr = concat!("#[win32_derive::", "dllexport");
+        let mut missing = vec![];
+        let mut seen = vec![];
+        for src in roots {
+            let mut n = 0;
+            let mut dirs = vec![src.clone()];
+            while let Some(d) = dirs.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                        continue;
+                    }
+                    if p.extension().is_none_or(|x| x != "rs") {
+                        continue;
+                    }
+                    let rel = p.strip_prefix(src).unwrap();
+                    let top = rel
+                        .iter()
+                        .next()
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace(".rs", "");
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let lines: Vec<&str> = text.lines().collect();
+                    for (i, l) in lines.iter().enumerate() {
+                        if !l.trim_start().starts_with(attr) {
+                            continue;
+                        }
+                        let Some(def) = lines[i + 1..].iter().map(|l| l.trim()).find(|l| {
+                            !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//")
+                        }) else {
+                            continue;
+                        };
+                        let Some(name) = def
+                            .split("fn ")
+                            .nth(1)
+                            .and_then(|r| r.split(|c: char| c == '(' || c == '<').next())
+                        else {
+                            continue;
+                        };
+                        n += 1;
+                        let listed = keys.iter().any(|k| {
+                            k.starts_with(&format!("{top}::")) && k.ends_with(&format!("::{name}"))
+                        });
+                        if !listed {
+                            missing.push(format!("{}:{} {name}", p.display(), i + 1));
+                        }
+                    }
+                }
+            }
+            seen.push((src.clone(), n));
+        }
+        (missing, seen)
+    }
+
+    /// Every `#[win32_derive::dllexport]` function of every winapi crate is in the facade's
+    /// EXPORT_KINDS and BUILTIN_TABLE (issue 171: a function build.rs's scan misses has no
+    /// builtin, and tc stubs it with a panic).
+    #[test]
+    fn every_dllexport_is_listed() {
+        let roots = roots();
+        assert!(
+            roots.iter().any(|r| r.ends_with("winapi/src"))
+                && roots.iter().any(|r| r.ends_with("winapi_d3dx9/src")),
+            "{roots:?}"
+        );
+        let kinds: Vec<&str> = super::EXPORT_KINDS.iter().map(|(k, _)| *k).collect();
+        let table: Vec<&str> = super::BUILTIN_TABLE.iter().map(|(k, _)| *k).collect();
+        for keys in [&kinds, &table] {
+            let (missing, seen) = unlisted(&roots, keys);
+            for (r, n) in &seen {
+                let floor = if r.ends_with("winapi/src") {
+                    500
+                } else if r.ends_with("winapi_d3dx9/src") {
+                    300
+                } else {
+                    0
+                };
+                assert!(
+                    *n >= floor,
+                    "scanned only {n} builtins under {}",
+                    r.display()
+                );
+            }
+            assert!(
+                missing.is_empty(),
+                "builtins missing from EXPORT_KINDS/BUILTIN_TABLE: {missing:#?}"
+            );
+        }
+    }
+
+    /// The guard goes red on a d3dx9_27 builtin the tables lack.
+    #[test]
+    fn a_missing_d3dx9_builtin_is_reported() {
+        let gone = "d3dx9_27::D3DXCreateEffect";
+        let keys: Vec<&str> = super::EXPORT_KINDS
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| *k != gone)
+            .collect();
+        assert_eq!(keys.len() + 1, super::EXPORT_KINDS.len());
+        let (missing, _) = unlisted(&roots(), &keys);
+        assert_eq!(missing.len(), 1, "{missing:#?}");
+        assert!(
+            missing[0].contains("winapi_d3dx9/src/d3dx9_27/")
+                && missing[0].ends_with(" D3DXCreateEffect"),
+            "{missing:#?}"
+        );
+    }
+}
+
 // Tests of the registries over every crate, under their old names (test-only modules standing in
 // for the core's, which they re-export).
 #[cfg(test)]
