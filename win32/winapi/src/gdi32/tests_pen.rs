@@ -423,3 +423,52 @@ fn ext_create_pen_dib_pattern_locks_first() {
         },
     );
 }
+
+/// ExtCreatePen with BS_DIBPATTERNPT validates the packed DIB (Wine: dlls/win32u/dib.c
+/// copy_packed_dib -> bitmapinfo_from_user_bitmapinfo, failure is NtGdiExtCreatePen's
+/// `invalid`, ERROR_INVALID_PARAMETER). The good case is Wine's dlls/gdi32/tests/pen.c
+/// test_logpen BS_DIBPATTERNPT arm (16x16 32-bit BI_RGB, DIB_PAL_COLORS, PS_DOT|PS_GEOMETRIC 3).
+#[test]
+fn ext_create_pen_dib_pattern_validates_header() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::ext_create_pen_dib_pattern_validates_header"
+        ),
+        || {
+            const BS_DIBPATTERNPT: u32 = 6;
+            const DIB_PAL_COLORS: u32 = 1;
+            const PS_DOT: u32 = 2;
+            const DIB: u32 = 0x20_2000;
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            let ctx = &mut ctx;
+            // 40 zero bytes: biSize 0 is neither a core nor an info header.
+            put(ctx, DIB, &[0; 10]);
+            put(ctx, LB, &[BS_DIBPATTERNPT, DIB_PAL_COLORS, DIB]);
+            crate::kernel32::set_last_error(0);
+            let h = gdi32::ExtCreatePen(ctx, PS_DOT | PS_GEOMETRIC, 3, LB, 0, 0);
+            assert!(h.is_null());
+            assert_eq!(crate::kernel32::GetLastError(ctx), ERROR_INVALID_PARAMETER);
+            // biPlanes 0 (is_valid_dib_format).
+            put(ctx, DIB, &[40, 16, 16, 32 << 16, 0, 0, 0, 0, 0, 0]);
+            crate::kernel32::set_last_error(0);
+            assert!(gdi32::ExtCreatePen(ctx, PS_DOT | PS_GEOMETRIC, 3, LB, 0, 0).is_null());
+            assert_eq!(crate::kernel32::GetLastError(ctx), ERROR_INVALID_PARAMETER);
+            // A valid header with usage past DIB_PAL_INDICES.
+            put(ctx, DIB, &[40, 16, 16, 1 | (32 << 16), 0, 0, 0, 0, 0, 0]);
+            put(ctx, LB, &[BS_DIBPATTERNPT, 3, DIB]);
+            crate::kernel32::set_last_error(0);
+            assert!(gdi32::ExtCreatePen(ctx, PS_DOT | PS_GEOMETRIC, 3, LB, 0, 0).is_null());
+            assert_eq!(crate::kernel32::GetLastError(ctx), ERROR_INVALID_PARAMETER);
+            // Wine's test: accepted, EXTLOGPEN {style, 3, BS_DIBPATTERNPT, 0, hatch, 0}.
+            put(ctx, LB, &[BS_DIBPATTERNPT, DIB_PAL_COLORS, DIB]);
+            let h = gdi32::ExtCreatePen(ctx, PS_DOT | PS_GEOMETRIC, 3, LB, 0, 0);
+            assert_eq!(gdi32::GetObjectType(ctx, h), OBJ_EXTPEN);
+            assert_eq!(get_object(ctx, h, 128, BUF), ELP_HEAD);
+            assert_eq!(
+                words(ctx, BUF, 6),
+                [PS_DOT | PS_GEOMETRIC, 3, BS_DIBPATTERNPT, 0, DIB, 0]
+            );
+        },
+    );
+}

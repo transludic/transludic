@@ -339,7 +339,19 @@ fn nt_ext_create_pen(
         // ExtCreatePen passes BS_DIBPATTERN on as BS_DIBPATTERNPT with its memory locked (see
         // there); NtGdiExtCreatePen stores BS_DIBPATTERNPT.
         BS_DIBPATTERN | BS_DIBPATTERNPT => {
-            if hatch == 0 || crate::guest::bytes(&ctx.memory, hatch, 40).is_none() {
+            // Wine: dlls/win32u/dib.c copy_packed_dib -> bitmapinfo_from_user_bitmapinfo:
+            // usage past DIB_PAL_INDICES, a header that isn't core/>=40 bytes, or one
+            // is_valid_dib_format(allow_compression FALSE) refuses fails the pen (NtGdiExtCreatePen
+            // `invalid`: ERROR_INVALID_PARAMETER).
+            let valid = hatch != 0
+                && crate::guest::bytes(&ctx.memory, hatch, 40).is_some()
+                && color <= 2
+                && super::extra::dib_header(&ctx.memory, hatch).is_some_and(|h| {
+                    h.valid_format(false)
+                        && (color != 2 || (h.bit_count == 1 && h.compression == 0))
+                })
+                && super::pattern::Pattern::of_packed_dib(&ctx.memory, hatch, color).is_some();
+            if !valid {
                 return invalid();
             }
             (BS_DIBPATTERNPT, 0)

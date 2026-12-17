@@ -31,6 +31,7 @@ mod heap;
 mod hlocal;
 mod image_file;
 mod iocb;
+mod iocp;
 mod ldr;
 mod legacy;
 mod lfile;
@@ -49,6 +50,7 @@ mod nls;
 pub mod osversion;
 pub(crate) mod pipe;
 mod process;
+mod profile_wine;
 mod resource;
 mod seh;
 mod share;
@@ -84,6 +86,7 @@ pub use fls::*;
 pub use format_msg::*;
 pub use heap::*;
 pub use iocb::*;
+pub use iocp::*;
 pub use legacy::*;
 pub use lfile::*;
 pub use load_module::*;
@@ -94,6 +97,7 @@ pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
 pub use process::*;
+pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
 pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
@@ -172,6 +176,8 @@ mod tests_module_file_name;
 mod tests_mui;
 #[cfg(test)]
 mod tests_oem;
+#[cfg(test)]
+mod tests_profile_wine;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
