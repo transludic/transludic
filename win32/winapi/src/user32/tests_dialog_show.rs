@@ -174,3 +174,47 @@ fn posted_message_sees_dialog_hidden() {
         },
     );
 }
+
+/// A canvas dialog (THESEUS_DIALOG=real, no program window) with nothing posted is shown the
+/// first time its queue goes empty, before its first WM_TIMER (here 200 ms off): the blank host
+/// canvas's WM_PAINT must drain for that (issue 1913), or the timer would come first and see it
+/// hidden, or never come (WM_PAINT outranks it). A watchdog aborts the child if the loop never
+/// goes idle, so a regression fails, not hangs.
+#[test]
+fn canvas_dialog_shown_when_queue_empties() {
+    in_own_process(
+        concat!(module_path!(), "::canvas_dialog_shown_when_queue_empties"),
+        || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { std::env::set_var("THESEUS_DIALOG", "real") };
+            assert!(super::dialog_canvas::wanted());
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                eprintln!("canvas_dialog_shown_when_queue_empties: spun for 30 s, aborting");
+                std::process::abort();
+            });
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (r, seen) = dialog_box(ctx, |ctx, dlg, msg, _| match msg {
+                WM_INITDIALOG => {
+                    assert_ne!(SetTimer(ctx, dlg, 1, 200, Ptr::new(0)), 0);
+                    0
+                }
+                WM_TIMER => {
+                    EndDialog(ctx, dlg, 9);
+                    1
+                }
+                _ => 0,
+            });
+            assert_eq!(r, 9);
+            let seen = seen.borrow();
+            assert!(!seen[0].2, "hidden at WM_INITDIALOG");
+            let timer = seen.iter().find(|s| s.0 == WM_TIMER).copied();
+            assert_eq!(
+                timer.map(|s| s.2),
+                Some(true),
+                "shown when the queue emptied, before the first timer"
+            );
+        },
+    );
+}
