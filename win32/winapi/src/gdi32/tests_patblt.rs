@@ -104,13 +104,17 @@ fn pat_blt_32() {
             ctx.memory.read::<[u32; 4]>(bits),
             [0x00ff_0000, 0x00ff_0000, 0, 0]
         );
-        // R2_XORPEN (and ~0, xor the pixel) over both rows; a negative width extends left:
-        // columns 0 and 1.
+        // R2_XORPEN (and ~0, xor the pixel) over both rows. A negative width covers
+        // x + w + 1 ..= x: columns 1 and 2 (Wine: dlls/win32u/ntgdi_private.h
+        // get_bounding_rect, left = 2 - 2 + 1, right = 2 + 1; issue 2076).
         assert!(gdi32::PatBlt(ctx, dc, 2, 0, -2, 2, PATINVERT));
-        assert_eq!(ctx.memory.read::<[u32; 4]>(bits), [0, 0, 0, 0]);
+        assert_eq!(
+            ctx.memory.read::<[u32; 4]>(bits),
+            [0x00ff_0000, 0, 0x00ff_0000, 0]
+        );
         assert_eq!(
             ctx.memory.read::<[u32; 4]>(bits + 16),
-            [0x00ff_0000, 0x00ff_0000, 0, 0]
+            [0, 0x00ff_0000, 0x00ff_0000, 0]
         );
         // DSTINVERT ignores the brush; the whole dword is inverted.
         assert!(gdi32::PatBlt(ctx, dc, 3, 1, 1, 1, DSTINVERT));
@@ -131,6 +135,35 @@ fn pat_blt_32() {
             PATCOPY
         ));
     });
+}
+
+/// Issue 2076: a mirrored mapping (as under LAYOUT_RTL) makes the device extent negative.
+/// MM_ANISOTROPIC, window extent 1, viewport extent -1 from 3: x maps to 3 - x, so
+/// PatBlt(0, 0, 4, 1) has device x 3 and width -4, whose bounding rectangle is columns 0..=3
+/// (Wine: dlls/win32u/bitblt.c get_vis_rectangles, ntgdi_private.h get_bounding_rect: left
+/// -1 + 1, right 3 + 1). The y axis mirrored too: rows 0..=1 from device y 1, height -2.
+#[test]
+fn negative_device_extent_covers_its_first_column() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::negative_device_extent_covers_its_first_column"
+        ),
+        || {
+            const MM_ANISOTROPIC: i32 = 8;
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (dc, bits) = dib(ctx, 4, 3, 32, &[]);
+            gdi32::SetMapMode(ctx, dc, MM_ANISOTROPIC);
+            assert!(gdi32::SetWindowExtEx(ctx, dc, 1, 1, 0));
+            assert!(gdi32::SetViewportExtEx(ctx, dc, -1, -1, 0));
+            assert!(gdi32::SetViewportOrgEx(ctx, dc, 3, 1, 0));
+            assert!(gdi32::PatBlt(ctx, dc, 0, 0, 4, 2, WHITENESS));
+            assert_eq!(ctx.memory.read::<[u32; 4]>(bits), [0xffff_ffff; 4]);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(bits + 16), [0xffff_ffff; 4]);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(bits + 32), [0; 4]);
+        },
+    );
 }
 
 #[test]

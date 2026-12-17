@@ -343,8 +343,11 @@ pub(crate) fn rop_uses_src(rop: u32) -> bool {
 /// PatBlt. Wine: dlls/win32u/bitblt.c NtGdiPatBlt (a rop that reads the source is FALSE, an
 /// unknown DC FALSE; the corners go through the mapping mode, lp_to_dp) and dlls/win32u/dibdrv/
 /// graphics.c dibdrv_PatBlt: the ternary rop is the binary one it is without the source
-/// (get_rop2_from_rop), and the rectangle (either corner first) is filled with the DC's brush
-/// under it, clipped to the bitmap (fill.rs; hatched and pattern brushes faked there).
+/// (get_rop2_from_rop), and the rectangle is filled with the DC's brush under it, clipped to
+/// the bitmap (fill.rs; hatched and pattern brushes faked there). The rectangle is Wine's
+/// get_bounding_rect of the device corners (dlls/win32u/ntgdi_private.h; get_vis_rectangles
+/// in bitblt.c): a negative device extent (a negative width or height, a mirrored mapping)
+/// covers x + w + 1 ..= x, so the corner the extent starts from is in it (issue 2076).
 #[win32_derive::dllexport]
 pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
     if rop_uses_src(rop) {
@@ -362,8 +365,21 @@ pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: 
         return false;
     };
     let rop2 = gdi32::fill::rop2_from_rop3(rop);
-    gdi32::fill::fill_rect(&mut ctx.memory, hdc, (p0.x, p0.y, p1.x, p1.y), rop2);
+    let (x0, x1) = bounding(p0.x, p1.x);
+    let (y0, y1) = bounding(p0.y, p1.y);
+    gdi32::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
     true
+}
+
+/// One axis of Wine's get_bounding_rect (dlls/win32u/ntgdi_private.h) from the device corners
+/// `a` (where the extent starts) and `b` (start + extent): `a..b`, or for a negative extent
+/// `b + 1..a + 1`.
+fn bounding(a: i32, b: i32) -> (i32, i32) {
+    if a > b {
+        (b.saturating_add(1), a.saturating_add(1))
+    } else {
+        (a, b)
+    }
 }
 
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
