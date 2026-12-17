@@ -1566,7 +1566,6 @@ idle.rs::record::arith::st.peeks+=1 1
 idle.rs::record::index::st.gaps[bucket] 1
 interp.rs::exec_sections::arith::base+0x3c 1
 interp.rs::exec_sections::arith::base+rva 1
-interp.rs::exec_sections::arith::lo+vsize.max(1).min(size-rva) 1
 interp.rs::exec_sections::arith::pe+24+memory.read::<u16>(pe+20)asu32 1
 interp.rs::exec_sections::arith::pe+6 1
 interp.rs::exec_sections::arith::s+12 1
@@ -2716,13 +2715,6 @@ trace.rs::note_message::index::LAST_MESSAGES[1+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[2+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[3+3*n] 1
 user32/display.rs::EnumDisplayMonitors::arith::rect+4*iasu32 1
-user32/display.rs::enum_display_settings::arith::devmode+name_units 1
-user32/display.rs::enum_display_settings::arith::fields+38+name_units 1
-user32/display.rs::enum_display_settings::arith::fields+8 1
-user32/display.rs::enum_display_settings::arith::tail+10 1
-user32/display.rs::enum_display_settings::arith::tail+18 1
-user32/display.rs::enum_display_settings::arith::tail+2 1
-user32/display.rs::enum_display_settings::arith::tail+6 1
 user32/input.rs::EventBuffer::take::slice-api::.drain(..count) 1
 user32/input.rs::GetKeyboardState::arith::lpKeyState+vkey 1
 user32/input.rs::Input::key_down::index::self.keys[vkeyasusize] 1
