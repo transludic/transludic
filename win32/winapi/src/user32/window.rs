@@ -2249,7 +2249,9 @@ pub(super) fn msg_wait(
         // The wait ends before its APCs run and before the timeout's Sleep(0): a grant made up
         // to here satisfied it (Wine: server/thread.c check_wait looks at the objects before the
         // user APCs and the timeout), and from here a set or pulse goes to another waiter (Wine:
-        // end_wait takes the thread off every queue), as kernel32's waits drop theirs.
+        // end_wait takes the thread off every queue), as kernel32's waits drop theirs. (A grant
+        // claimed by `end` here was made after the look at the handles above, which only a host
+        // thread can do, signal_event: guest threads set events with the turn, held from there.)
         if alertable && crate::kernel32::apc_pending(ctx.thread_id) {
             if let Some(i) = registered.take().and_then(|r| r.end()) {
                 return index(i);
