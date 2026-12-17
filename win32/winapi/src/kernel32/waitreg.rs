@@ -29,6 +29,9 @@ const INFINITE: u32 = u32::MAX;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+/// GetStdHandle's console handles (console.rs), which name no object.
+const STD_PSEUDO_FIRST: u32 = 0xF11E_0001;
+const STD_PSEUDO_LAST: u32 = 0xF11E_0003;
 
 /// SignalObjectAndWait: signal `hObjectToSignal` (SetEvent an event, ReleaseMutex a mutex,
 /// ReleaseSemaphore(1) a semaphore) and wait on `hObjectToWaitOn`, as one call. The wait
@@ -96,7 +99,14 @@ struct Wait {
 #[derive(Default)]
 struct WaitState {
     cancelled: bool,
+    /// The thread is in (or about to enter) its wait: UnregisterWait lets it come out before
+    /// deciding, since a wait that is satisfied meanwhile has its callback granted.
+    waiting: bool,
+    /// A callback was granted (the wait was satisfied or timed out) and hasn't returned.
     running: bool,
+    /// A callback was granted after the wait was cancelled (its wait was satisfied first):
+    /// UnregisterWait reports it even if it has already returned by then.
+    granted_late: bool,
 }
 
 impl Wait {
@@ -163,7 +173,24 @@ pub fn RegisterWaitForSingleObjectEx(
     let (object, ms) = if hObject.is_null() {
         (None, INFINITE)
     } else if super::event::waitable(hObject) {
-        (Some(hObject), dwMilliseconds)
+        // The registration's own reference to the object, on its own handle (not an alias the
+        // guest may close), held until the thread ends: closing the guest's handle meanwhile
+        // doesn't end the object under the wait. Wine: dlls/ntdll/threadpool.c
+        // TpSetWait -> NtDuplicateObject(DUPLICATE_SAME_ACCESS) of the wait's handle (issue 1989).
+        let own = lock().objects.resolve(hObject);
+        super::add_ref(own);
+        (Some(own), dwMilliseconds)
+    } else if lock().objects.get(hObject).is_some()
+        || (STD_PSEUDO_FIRST..=STD_PSEUDO_LAST).contains(&hObject.to_raw())
+    {
+        // A file, pipe, mailslot or console handle: Windows signals these (an I/O completing,
+        // console input pending); here nothing can wait on them (issue 1988).
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "RegisterWaitForSingleObjectEx: a file, pipe or console handle is never signalled; only the timeout fires"
+        );
+        (None, dwMilliseconds)
     } else {
         log::warn!(
             "RegisterWaitForSingleObjectEx({:#x}): not a waitable object; only the timeout fires (as Wine)",
@@ -194,10 +221,28 @@ pub fn RegisterWaitForSingleObjectEx(
         // The cancel event first: an object that stays signalled can't hide it.
         let handles: Vec<HANDLE> = std::iter::once(w.cancel).chain(object).collect();
         loop {
+            {
+                let mut s = w.state();
+                if s.cancelled {
+                    break;
+                }
+                s.waiting = true;
+            }
             let r = super::event::wait_handles(ctx, &handles, false, ms);
             #[cfg(test)]
             if let Some(f) = *AFTER_WAIT.lock().unwrap() {
                 f(ctx);
+            }
+            // A satisfied wait (the object claimed: an auto-reset event reset, a mutex owned) or
+            // a timeout grants its callback, even if UnregisterWait comes meanwhile: it then
+            // reports ERROR_IO_PENDING and the callback runs (Wine: RtlDeregisterWaitEx counts
+            // pending callbacks; TpSetWait(NULL) doesn't cancel them) (issue 1987).
+            let granted = matches!(r, WAIT_OBJECT_1 | WAIT_TIMEOUT);
+            {
+                let mut s = w.state();
+                s.waiting = false;
+                s.running = granted;
+                s.granted_late |= granted && s.cancelled;
             }
             let fired = match r {
                 WAIT_OBJECT_0 => break, // unregistered
@@ -218,27 +263,30 @@ pub fn RegisterWaitForSingleObjectEx(
                     break;
                 }
             };
-            {
-                let mut s = w.state();
-                if s.cancelled {
-                    break;
-                }
-                s.running = true;
-            }
             let f = ctx.indirect32(Callback);
             ctx.call_guest(f, &[Context_, fired]);
             w.state().running = false;
             if once {
                 break;
             }
+            // An object that stays signalled satisfies the next wait at once, without handing
+            // over the turn: let a waiting thread run between callbacks, as the time slice
+            // would (issue 1986). (No state lock is held here.)
+            crate::gil::yield_now();
+        }
+        if let Some(o) = object {
+            super::event::close(o);
         }
         super::event::close(w.cancel);
     });
     if thread.is_null() {
         // Nothing will wait: no handle (create_thread set ERROR_NOT_ENOUGH_MEMORY), and both
-        // references to the cancel event go.
+        // references to the cancel event go, as does the one taken on the object.
         super::event::close(cancel);
         super::event::close(cancel);
+        if let Some(o) = object {
+            super::event::close(o);
+        }
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return HANDLE::null();
     }
@@ -252,6 +300,7 @@ pub fn RegisterWaitForSingleObjectEx(
 #[cfg(test)]
 pub(super) static TEST_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 
+/// Tests: run on the wait thread as each wait returns, before its result is acted on.
 #[cfg(test)]
 pub(super) static AFTER_WAIT: std::sync::Mutex<Option<fn(&mut Context)>> =
     std::sync::Mutex::new(None);
@@ -284,13 +333,21 @@ pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
         return false;
     };
     waits().retain(|(k, _)| *k != WaitHandle);
-    let busy = {
+    let own_thread = wait.thread_id.load(Ordering::Acquire) == ctx.thread_id;
+    // A callback running as the wait is cancelled (decided under the same lock).
+    let was_running = {
         let mut s = wait.state();
         s.cancelled = true;
-        s.running && wait.thread_id.load(Ordering::Acquire) != ctx.thread_id
+        s.running
     };
     // (The thread's own reference keeps the event while it runs.)
     super::SetEvent(ctx, wait.cancel);
+    // A thread in its wait comes out of it (the cancel event, or the object if that was
+    // satisfied first, granting its callback) before the answer is decided.
+    while !own_thread && wait.state().waiting {
+        super::Sleep(ctx, 1);
+    }
+    let busy = !own_thread && (was_running || wait.state().granted_late);
     super::event::close(wait.cancel);
     if busy {
         set_last_error(ERROR_IO_PENDING);
