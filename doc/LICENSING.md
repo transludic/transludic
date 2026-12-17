@@ -164,7 +164,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/advapi32/sddl.rs (when present) | (port; comes with advsddl-fixes) | dlls/sechost/security.c, dlls/advapi32/security.c |
 | win32/winapi/src/kernel32/memstatus_wine.rs (when present) | (port; comes with k32cov2-fixes) | dlls/kernel32/heap.c GlobalMemoryStatus |
 | win32/winapi/src/kernel32/codepage_wine.rs (when present) | (port; comes with k32cpconv-fixes) | dlls/kernelbase/locale.c (UTF-7, double-byte table conversions), dlls/ntdll/locale_private.h |
-| win32/winapi/src/kernel32/console_wine.rs (when present) | (port; comes with jksw3-fixes) | programs/conhost/conhost.c, dlls/kernelbase/console.c |
+| win32/winapi/src/kernel32/console_wine.rs (when present) | (port; comes with jksw3-fixes; `new_line`, `write_char`, `write_console` with k32con-fixes) | programs/conhost/conhost.c, dlls/kernelbase/console.c |
 | win32/winapi/src/kernel32/profile_wine.rs | (port; k32crys1-fixes) | dlls/kernel32/profile.c |
 | win32/winapi/src/dxdiagn/tree_wine.rs | `system_info`, `display_device` (port; crysdx-fixes) | dlls/dxdiagn/provider.c |
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |

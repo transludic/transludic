@@ -2,11 +2,12 @@
 //! The console screen-buffer calls Crysis imports beyond console.rs's: rectangles of CHAR_INFO
 //! in and out (WriteConsoleOutputA, ReadConsoleOutputA), the window (SetConsoleWindowInfo,
 //! GetLargestConsoleWindowSize), the buffer size and the active buffer. The console is
-//! console.rs's in-memory one; its one screen buffer is always the active one.
+//! console.rs's in-memory one; its first screen buffer is always the active one (a
+//! CreateConsoleScreenBuffer buffer is never made active: faked!).
 
 use runtime::Context;
 
-use super::console::{HEIGHT, Kind, MAX_WINDOW, WIDTH, coord, with_console};
+use super::console::{HEIGHT, Kind, MAX_WINDOW, WIDTH, coord, kind, with_console};
 use super::set_last_error;
 
 const ERROR_INVALID_FUNCTION: u32 = 1;
@@ -39,13 +40,22 @@ pub fn GetLargestConsoleWindowSize(ctx: &mut Context, hConsoleOutput: u32) -> u3
     .unwrap_or(0)
 }
 
-/// SetConsoleActiveScreenBuffer: the console has one screen buffer, which is already active:
-/// TRUE for it, ERROR_INVALID_HANDLE for anything else.
+/// SetConsoleActiveScreenBuffer: TRUE for the console's first screen buffer, which is always
+/// the active one, and for a CreateConsoleScreenBuffer buffer, which isn't made active
+/// (faked!: output still goes to the first buffer); ERROR_INVALID_HANDLE for anything else.
 // Wine: dlls/kernelbase/console.c SetConsoleActiveScreenBuffer (IOCTL_CONDRV_ACTIVATE on the
-// buffer; conhost screen_buffer_activate)
+// buffer; conhost screen_buffer_activate makes it console->active)
 #[win32_derive::dllexport]
 pub fn SetConsoleActiveScreenBuffer(ctx: &mut Context, hConsoleOutput: u32) -> bool {
-    with_console(ctx, hConsoleOutput, Kind::Output, |_| Ok(())).is_some()
+    let ok = with_console(ctx, hConsoleOutput, Kind::Output, |_| Ok(())).is_some();
+    if ok && kind(hConsoleOutput) != Kind::Output {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "SetConsoleActiveScreenBuffer: a CreateConsoleScreenBuffer buffer isn't made active; output still goes to the first buffer"
+        );
+    }
+    ok
 }
 
 /// SetConsoleScreenBufferSize: a size smaller than the window is ERROR_INVALID_PARAMETER, as

@@ -114,11 +114,20 @@ pub fn SetupComm(_ctx: &mut Context, hFile: u32, _dwInQueue: u32, _dwOutQueue: u
 // Wine: dlls/kernelbase/console.c GetNumberOfConsoleInputEvents
 #[win32_derive::dllexport]
 pub fn GetNumberOfConsoleInputEvents(
-    _ctx: &mut Context,
-    _hConsoleInput: u32,
-    _lpcNumberOfEvents: u32,
+    ctx: &mut Context,
+    hConsoleInput: u32,
+    lpcNumberOfEvents: u32,
 ) -> bool {
-    fail(ERROR_INVALID_HANDLE) // *count untouched
+    // The records WriteConsoleInputW queued; without a console (or on another handle)
+    // ERROR_INVALID_HANDLE, *count untouched (console.rs with_console sets it).
+    let Some(n) = super::console::input_count(ctx, hConsoleInput) else {
+        return false;
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, lpcNumberOfEvents, &n.to_le_bytes()) {
+        crate::guest::bad_pointer("GetNumberOfConsoleInputEvents", lpcNumberOfEvents);
+        return false;
+    }
+    true
 }
 
 /// PeekConsoleInputA: *count is 0 (Wine stores the ioctl's size, 0, on failure too).
