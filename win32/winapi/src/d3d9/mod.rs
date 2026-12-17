@@ -657,25 +657,18 @@ fn bindings(st: &State) -> Vec<u32> {
     v
 }
 
-/// The device's bindings (and a block being recorded, with what it holds) taken off it, its
-/// slots emptied, for the caller to let go of with bind_unref once the lock is dropped: the
-/// device is gone (free) or a new one replaces its state (create_device).
-// Wine: dlls/d3d9/device.c d3d9_device_Release (wined3d_stateblock_decref of device->recording
-// and device->state); dlls/wined3d/stateblock.c wined3d_stateblock_state_cleanup lets go of the
-// bound buffers, textures, shaders and declaration, and dlls/wined3d/resource.c
-// resource_cleanup gives a freed resource's video memory back.
-fn take_bindings(st: &mut State) -> Vec<u32> {
-    let mut held = bindings(st);
-    held.extend(st.recording.take().map(|b| b.held()).unwrap_or_default());
-    st.textures.clear();
-    st.streams.clear();
-    st.render_targets = [0; 4];
-    st.depth_stencil = 0;
-    st.indices = 0;
-    st.vertex_declaration = 0;
-    st.vertex_shader = 0;
-    st.pixel_shader = 0;
-    held
+/// Whether the device's bindings (or a block being recorded) hold anything besides its own
+/// back buffer and automatic depth buffer: a device going (free) or replaced (create_device)
+/// leaves them bound, alive and counted by GetAvailableTextureMem.
+// Wine: a d3d9 texture or buffer holds a reference on its device (dlls/d3d9/texture.c:35/66,
+// buffer.c:58/78/342: AddRef/Release take and drop it with the first/last reference), so the device
+// lives until they're released and then lets go of its bindings (device.c d3d9_device_Release,
+// wined3d_stateblock_state_cleanup). Resources here hold no device reference (issue 1968).
+fn holds_resources(st: &State) -> bool {
+    bindings(st)
+        .into_iter()
+        .any(|o| o != st.backbuffer && o != st.auto_depth)
+        || st.recording.as_ref().is_some_and(|b| !b.held().is_empty())
 }
 
 /// The FVF a declaration was made from by SetFVF, or None (one the program created).
@@ -1275,21 +1268,15 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     // device) unless another live device presents there.
     if o.kind == Some(Kind::Device) {
         crate::user32::set_device_window(this, None);
-        // The current device's bindings go with it: what the program released while bound is
-        // freed now. Only the device's own references are dropped (bind_unref), so an object the
-        // program or a state block still holds stays. An earlier device's bindings went when the
-        // next one was made (create_device); after a d3d6 device took the state (d3d6 sets
-        // `device` to its own), nothing here is this device's.
-        let unbound = {
-            let mut st = lock();
-            if st.device == this {
-                take_bindings(&mut st)
-            } else {
-                Vec::new()
+        let mut st = lock();
+        if st.device == this {
+            if holds_resources(&st) {
+                crate::faked::faked!(
+                    "d3d9",
+                    "IDirect3DDevice9::Release: resources bound to a released device stay alive (no device reference held by resources; issue 1968)"
+                );
             }
-        };
-        for held in unbound {
-            bind_unref(ctx, held);
+            st.device = 0;
         }
     }
     if o.data != 0 {
@@ -1311,15 +1298,21 @@ const VIDMEM_BYTES: u32 = 256 << 20;
 /// test_vidmem_accounting). Wine marks textures, buffers and, of the standalone surfaces, only
 /// CreateOffscreenPlainSurface's for accounting (WINED3DUSAGE_VIDMEM_ACCOUNTING: d3d9/texture.c,
 /// buffer.c, device.c d3d9_device_CreateOffscreenPlainSurface); CreateRenderTarget and
-/// CreateDepthStencilSurface surfaces are counted here too, a deliberate Windows-like choice
-/// (they take video memory on a real adapter). Unlike Wine, a creation past the total isn't
+/// CreateDepthStencilSurface surfaces are counted here too, which differs from Wine and is
+/// unverified against Windows (logged with faked!). Unlike Wine, a creation past the total isn't
 /// refused with D3DERR_OUTOFVIDEOMEMORY (the browser's GPU memory isn't this number); it
 /// reports 0.
 fn available_texture_mem(st: &State) -> u32 {
+    let mut standalone_target = false;
     let used = st
         .objects
         .values()
         .filter(|o| {
+            standalone_target |= !o.implicit
+                && o.pool == D3DPOOL_DEFAULT
+                && o.kind == Some(Kind::Surface)
+                && o.parent == 0
+                && o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0;
             // A device's own surfaces (back buffers, the automatic depth buffer: implicit) aren't
             // counted, as in Wine (dlls/wined3d/swapchain.c swapchain_create_texture makes them
             // with usage 0, no WINED3DUSAGE_VIDMEM_ACCOUNTING).
@@ -1331,6 +1324,13 @@ fn available_texture_mem(st: &State) -> u32 {
                 )
         })
         .fold(0u64, |n, o| n.saturating_add(u64::from(o.size)));
+    if standalone_target {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "GetAvailableTextureMem: CreateRenderTarget/CreateDepthStencilSurface surfaces are counted (Wine doesn't count them; Windows unverified)"
+        );
+    }
     if used > u64::from(VIDMEM_BYTES) {
         crate::faked::faked!(
             "d3d9",
@@ -3730,20 +3730,20 @@ pub mod IDirect3D9 {
             },
         );
         let mut state = lock();
-        // The previous device's state is replaced: its bindings go (take_bindings), so what the
-        // program released while bound isn't kept (and counted by GetAvailableTextureMem) for
-        // good. Only a live d3d9/d3d8 device's: d3d6 and d3dim fill these slots without
-        // bind_ref (their objects' references are their own), so theirs are left alone.
+        // A live previous d3d9/d3d8 device's bindings stay in place (d3d6 and d3dim fill these
+        // slots without bind_ref, their objects' references are their own).
         let previous = state.device;
-        let unbound = if state
+        if state
             .objects
             .get(&previous)
             .is_some_and(|o| o.kind == Some(Kind::Device))
+            && holds_resources(&state)
         {
-            take_bindings(&mut state)
-        } else {
-            Vec::new()
-        };
+            crate::faked::faked!(
+                "d3d9",
+                "IDirect3D9::CreateDevice: resources bound to a previous live device stay alive (no device reference held by resources; issue 1968)"
+            );
+        }
         // Wine: a new device starts with software vertex processing FALSE (its wined3d_device is
         // calloc'd: dlls/wined3d/adapter_gl.c adapter_gl_create_device; softwareVertexProcessing).
         state.software_vp = false;
@@ -3760,9 +3760,6 @@ pub mod IDirect3D9 {
         state.cursor_set = false;
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         drop(state);
-        for held in unbound {
-            bind_unref(ctx, held);
-        }
         backend::init(ctx.thread_id, pp[0], pp[1]);
         // Its frames are its window's client area: GDI's pixels aren't shown over them. The
         // device window is hDeviceWindow, else the focus window (Wine: dlls/wined3d/swapchain.c
