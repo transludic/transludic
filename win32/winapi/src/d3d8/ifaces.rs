@@ -849,6 +849,10 @@ pub mod IDirect3DDevice8 {
         // d3d8/device.c d3d8_device_create_surface; tests/device.c test_invalid_multisample),
         // where d3d9 maps it to D3DERR_INVALIDCALL.
         if MultiSample != 0 {
+            crate::faked::faked!(
+                "d3d8",
+                "IDirect3DDevice8::CreateRenderTarget: multisampled surfaces refused with D3DERR_NOTAVAILABLE (no multisample type is available; Wine on GL would make one)"
+            );
             if ppSurface != 0 {
                 ctx.memory.write::<u32>(ppSurface, 0);
             }
@@ -889,6 +893,10 @@ pub mod IDirect3DDevice8 {
         // d3d8/device.c d3d8_device_create_surface; tests/device.c test_invalid_multisample),
         // where d3d9 maps it to D3DERR_INVALIDCALL.
         if MultiSample != 0 {
+            crate::faked::faked!(
+                "d3d8",
+                "IDirect3DDevice8::CreateDepthStencilSurface: multisampled surfaces refused with D3DERR_NOTAVAILABLE (no multisample type is available; Wine on GL would make one)"
+            );
             if ppSurface != 0 {
                 ctx.memory.write::<u32>(ppSurface, 0);
             }

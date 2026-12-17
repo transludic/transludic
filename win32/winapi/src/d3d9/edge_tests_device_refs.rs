@@ -262,6 +262,63 @@ fn chain_released_before_its_back_buffer() {
     );
 }
 
+/// A back buffer held past its swap chain's Release isn't counted by GetAvailableTextureMem,
+/// before or after the chain goes, nor when it goes itself. Wine 12.0-rc1: wined3d/swapchain.c
+/// swapchain_create_texture makes a chain's back buffers with usage 0, no
+/// WINED3DUSAGE_VIDMEM_ACCOUNTING, so wined3d/resource.c resource_init/resource_cleanup never add
+/// them to the device's adapter vidmem (d3d9/device.c d3d9_device_GetAvailableTextureMem); the
+/// chain's Release doesn't change the back buffer's wined3d resource, which is kept by its
+/// surface's reference (d3d9/surface.c d3d9_surface_AddRef/Release incref/decref
+/// surface->swapchain). So the reading stays what it was before the chain was made.
+#[test]
+fn detached_back_buffer_not_counted() {
+    in_own_process(
+        concat!(module_path!(), "::detached_back_buffer_not_counted"),
+        || {
+            let mut ctx = setup();
+            let d3d = Direct3DCreate9(&mut ctx, 32);
+            let dev = device(&mut ctx, d3d);
+            let mem = |ctx: &mut Context| IDirect3DDevice9::GetAvailableTextureMem(ctx, dev);
+            let start = mem(&mut ctx);
+            let mut pp = [0u32; 14];
+            (pp[0], pp[1], pp[2], pp[6], pp[8], pp[9], pp[10]) =
+                (32, 32, D3DFMT_A8R8G8B8, 1, 1, 1, D3DFMT_D24S8);
+            ctx.memory.write(A, pp);
+            assert_eq!(
+                IDirect3DDevice9::CreateAdditionalSwapChain(&mut ctx, dev, A, OUT),
+                S_OK
+            );
+            let sc = ctx.memory.read::<u32>(OUT);
+            assert_eq!(mem(&mut ctx), start);
+            assert_eq!(
+                IDirect3DSwapChain9::GetBackBuffer(&mut ctx, sc, 0, 0, OUT),
+                S_OK
+            );
+            let bb = ctx.memory.read::<u32>(OUT);
+            assert_eq!(mem(&mut ctx), start);
+            assert_eq!(IDirect3DSwapChain9::Release(&mut ctx, sc), 0);
+            {
+                let st = lock();
+                let o = &st.objects[&bb];
+                assert!(o.detached && !o.implicit && o.size > 0);
+                assert_eq!(o.pool, D3DPOOL_DEFAULT);
+            }
+            assert_eq!(mem(&mut ctx), start);
+            assert!(!crate::faked::snapshot().iter().any(|f| {
+                f.1 == "d3d9"
+                    && f.2
+                        .starts_with("GetAvailableTextureMem: CreateRenderTarget")
+                    && f.3 > 0
+            }));
+            assert_eq!(IDirect3DSurface9::Release(&mut ctx, bb), 0);
+            assert!(!lock().objects.contains_key(&bb));
+            assert_eq!(mem(&mut ctx), start);
+            assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
+            assert_eq!(IDirect3D9::Release(&mut ctx, d3d), 0);
+        },
+    );
+}
+
 /// A mipmapped texture holds the device once, not once per level, and its levels count on the
 /// texture (test_refcount: CreateTexture(32, 32, 3 levels) and CreateVolumeTexture(32, 32, 2,
 /// 0 levels) are each CHECK_CALL(..., device, ++refcount); GetSurfaceLevel
