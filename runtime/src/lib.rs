@@ -1,5 +1,5 @@
 mod callprof;
-pub use interrupt::spin_wait;
+pub use interrupt::{loop_barrier, spin_wait};
 mod code_copy;
 mod codemap;
 mod cold;
@@ -175,14 +175,17 @@ impl Context {
         // The callee's `ret` pops the marker: rsp is then sp + 8.
         let target = sp + 8;
         let mut f = f;
+        let guest = interrupt::guest_run();
         while self.cpu64.regs.rsp != target {
             self.cont_pc = f.1;
             f = f.0(self);
         }
+        drop(guest);
         self.cpu64.regs.rsp = rsp;
     }
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
+        let _guest = interrupt::guest_run();
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;

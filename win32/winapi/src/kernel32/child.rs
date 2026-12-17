@@ -7,6 +7,10 @@
 //! (events, mutexes, file mappings), windows and handles, which live in each process's own
 //! kernel32 state (counted as faked when a child starts). With no spawner registered (the web
 //! build, translated games), CreateProcess fails with ERROR_FILE_NOT_FOUND as before.
+//!
+//! CREATE_SUSPENDED: the host process isn't started until the first thread's suspend count
+//! reaches 0 (ResumeThread); until then nothing of the program has run, as on Windows, and
+//! TerminateProcess ends it without it ever running.
 
 use crate::kernel32::{self, Object, lock};
 
@@ -31,6 +35,16 @@ pub const PROCESS_ID_VAR: &str = "THESEUS_PROCESS_ID";
 /// A child's state, shared by its process and thread handles.
 pub struct ChildState {
     child: Option<std::process::Child>,
+    /// A CREATE_SUSPENDED child not yet resumed: the command that starts it.
+    pending: Option<std::process::Command>,
+    /// Its exe's image and PEB until it starts (child_image.rs), built from `exe` at the first
+    /// query (None before, or for a file that isn't a PE image, or a child re-running this
+    /// program); `image_built` once that was tried.
+    image: Option<super::child_image::ChildImage>,
+    exe: Option<std::path::PathBuf>,
+    image_built: bool,
+    /// Its private allocations until it starts (child_vm.rs): handed to it then.
+    vm: super::child_vm::Ledger,
     /// The id CreateProcess reported (dwProcessId).
     pub pid: u32,
     pub tid: u32,
@@ -56,11 +70,13 @@ impl ChildState {
             return Err(156); // ERROR_SIGNAL_REFUSED
         }
         self.suspend = prev.saturating_add(1);
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "SuspendThread on a child process's thread: the count is kept, the child keeps running"
-        );
+        if self.pending.is_none() {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "SuspendThread on a child process's thread: the count is kept, the child keeps running"
+            );
+        }
         Ok(prev)
     }
 
@@ -69,7 +85,122 @@ impl ChildState {
     pub(crate) fn resume_thread(&mut self) -> u32 {
         let prev = self.suspend;
         self.suspend = prev.saturating_sub(1);
+        if prev == 1 {
+            self.start();
+        }
         prev
+    }
+
+    /// A suspended child's image, built from its exe at the first query, not at every
+    /// CreateProcess (the whole exe is read).
+    fn ensure_image(&mut self) {
+        if self.image_built {
+            return;
+        }
+        self.image_built = true;
+        self.image = self
+            .exe
+            .as_deref()
+            .and_then(|p| host::fs::read(p).ok())
+            .and_then(|d| super::child_image::ChildImage::new(&d));
+        if self.image.is_none() {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "A CREATE_SUSPENDED child of this program itself, or of a file that isn't a 32-bit PE image (or whose SizeOfImage passes the user address space): VirtualQueryEx/ReadProcessMemory see no image of it"
+            );
+        }
+    }
+
+    /// What a suspended child's address space holds besides its allocations: its image (unless
+    /// unmapped) and its PEB.
+    fn busy(&mut self) -> super::child_vm::Busy {
+        self.ensure_image();
+        super::child_vm::Busy {
+            peb: Some((
+                super::child_image::PEB,
+                super::child_image::PEB.saturating_add(0x1000),
+            )),
+            image: self.image.as_ref().and_then(|i| i.range()),
+        }
+    }
+
+    /// NtAllocateVirtualMemory in this child while it is suspended and not yet started (in
+    /// the parent's model of it, child_vm.rs); STATUS_PROCESS_IS_TERMINATING once it has
+    /// ended; None once it has started.
+    pub(crate) fn suspended_alloc(
+        &mut self,
+        base: u32,
+        size: u32,
+        ty: u32,
+        prot: u32,
+        zero_bits: u32,
+    ) -> Option<[u32; 3]> {
+        if self.pending.is_none() {
+            return self.ended(base, size);
+        }
+        let busy = self.busy();
+        Some(self.vm.alloc(&busy, base, size, ty, prot, zero_bits))
+    }
+
+    /// NtFreeVirtualMemory in this child while it is suspended and not yet started;
+    /// STATUS_PROCESS_IS_TERMINATING once it has ended; None once it has started.
+    pub(crate) fn suspended_free(&mut self, addr: u32, size: u32, ty: u32) -> Option<[u32; 3]> {
+        if self.pending.is_none() {
+            return self.ended(addr, size);
+        }
+        let at = u64::from(addr & !0xfff);
+        let in_busy = self.busy().holds(at, at.saturating_add(1));
+        Some(self.vm.free(in_busy, addr, size, ty))
+    }
+
+    /// For a request into a child that isn't suspended: STATUS_PROCESS_IS_TERMINATING if it
+    /// has ended (a TerminateProcess since the handle was checked, Wine server queue_apc), None
+    /// if it runs (asked over its channel).
+    fn ended(&mut self, a: u32, b: u32) -> Option<[u32; 3]> {
+        const STATUS_PROCESS_IS_TERMINATING: u32 = 0xc000_010a;
+        self.exit_code()
+            .map(|_| [STATUS_PROCESS_IS_TERMINATING, a, b])
+    }
+
+    /// Start a CREATE_SUSPENDED child (its count reached 0). A host that can't start it ends it
+    /// with exit code 1 (on Windows CreateProcess would have failed instead).
+    fn start(&mut self) {
+        let Some(mut cmd) = self.pending.take() else {
+            return;
+        };
+        if self.image.as_ref().is_some_and(|i| i.is_unmapped()) {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "ResumeThread of a child whose image NtUnmapViewOfSection unmapped: it runs its exe as mapped from the file (Windows: the thread faults at its entry point)"
+            );
+        }
+        self.image = None;
+        let handover = std::mem::take(&mut self.vm).handover();
+        match spawn_linked(&mut cmd, self.pid, handover) {
+            Ok(child) => {
+                log::info!(
+                    "ResumeThread: child process {:#x} started, host pid {}",
+                    self.pid,
+                    child.id()
+                );
+                self.child = Some(child);
+            }
+            Err(e) => {
+                // ResumeThread itself succeeds (the previous count); the child has ended.
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "ResumeThread of a CREATE_SUSPENDED child the host can't start: ResumeThread succeeds and the child ends at once with exit code 1 (Windows: CreateProcess would have failed)"
+                );
+                log::error!(
+                    "ResumeThread: child process {:#x} can't start: {e}",
+                    self.pid
+                );
+                self.exit = Some(1);
+            }
+        }
     }
 
     /// Its exit code once it has exited, else None (STILL_ACTIVE).
@@ -99,6 +230,10 @@ impl ChildState {
         if self.exit_code().is_some() {
             return;
         }
+        // Never started (CREATE_SUSPENDED): it ends without running.
+        self.pending = None;
+        self.image = None;
+        self.vm = Default::default();
         if let Some(mut child) = self.child.take() {
             // Our own child, through its handle.
             if let Err(e) = child.kill() {
@@ -297,13 +432,6 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
             "CreateProcess DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: the child doesn't know it is debugged (IsDebuggerPresent FALSE, no breakpoint); WaitForDebugEvent reports its start and exit only"
         );
     }
-    if req.flags & CREATE_SUSPENDED != 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "CreateProcess CREATE_SUSPENDED: the child starts running at once"
-        );
-    }
     if req.startf_usestdhandles {
         crate::faked::faked!(
             kind: "differs",
@@ -318,21 +446,36 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
     );
     let pid = NEXT_ID.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
     cmd.env(PROCESS_ID_VAR, pid.to_string());
-    // The channel for requests into the child (xproc.rs: NtAllocateVirtualMemory of its handle).
-    let channel = super::xproc::prepare(&mut cmd);
-    let child = cmd.spawn().map_err(|e| {
-        log::warn!("CreateProcess({command_line:?}): {e}");
-        ERROR_FILE_NOT_FOUND
-    })?;
-    log::info!(
-        "CreateProcess({command_line:?}): host pid {}, process id {pid:#x}",
-        child.id()
-    );
-    if let Some(c) = channel {
-        c.spawned(pid);
-    }
+    // CREATE_SUSPENDED: started by the ResumeThread that brings its count to 0.
+    // Wine: dlls/kernelbase/process.c CreateProcessInternalW (NtResumeThread only without
+    // CREATE_SUSPENDED)
+    let (child, pending) = if req.flags & CREATE_SUSPENDED != 0 {
+        log::info!("CreateProcess({command_line:?}): process id {pid:#x}, suspended");
+        (None, Some(cmd))
+    } else {
+        let child = spawn_linked(&mut cmd, pid, None).map_err(|e| {
+            log::warn!("CreateProcess({command_line:?}): {e}");
+            ERROR_FILE_NOT_FOUND
+        })?;
+        log::info!(
+            "CreateProcess({command_line:?}): host pid {}, process id {pid:#x}",
+            child.id()
+        );
+        (Some(child), None)
+    };
+    // A suspended child's image is built from this file at its first query (child_image.rs).
+    let exe = if pending.is_some() {
+        host_exe.clone()
+    } else {
+        None
+    };
     let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
-        child: Some(child),
+        child,
+        pending,
+        image: None,
+        exe,
+        image_built: false,
+        vm: Default::default(),
         pid,
         tid: pid.wrapping_add(4),
         exit: None,
@@ -425,6 +568,183 @@ pub(crate) fn parse_environment(units: &[u16]) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+/// What a process handle names, for the calls that read another process's memory.
+pub(crate) enum Target {
+    /// This process (GetCurrentProcess, or a handle that isn't a child's).
+    Own,
+    /// A child process that is running or has ended: its memory is another host process's.
+    Started,
+}
+
+/// Run `f` on the image of the suspended child behind process handle `h` (child_image.rs),
+/// with its process id; Err(Target::Own or Target::Started) when it isn't one.
+pub(crate) fn suspended_child<R>(
+    h: u32,
+    f: impl FnOnce(&mut super::child_image::ChildImage, u32) -> R,
+) -> Result<R, Target> {
+    let Some(state) = child_of(h, false) else {
+        return Err(Target::Own);
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = s.pid;
+    if s.pending.is_none() {
+        return Err(Target::Started);
+    }
+    s.ensure_image();
+    match s.image.as_mut() {
+        Some(image) => Ok(f(image, pid)),
+        None => Err(Target::Started),
+    }
+}
+
+/// Start `cmd` as child process `pid`, with the channel for requests into it (xproc.rs:
+/// NtAllocateVirtualMemory of its handle) made just before and served once it is spawned. A
+/// CREATE_SUSPENDED child gets it at its first ResumeThread (ChildState::start), so one that
+/// is ended without running never holds a socket pair. `handover`: the allocations made in it
+/// while it was suspended (child_vm.rs), made there before it runs.
+fn spawn_linked(
+    cmd: &mut std::process::Command,
+    pid: u32,
+    handover: Option<String>,
+) -> std::io::Result<std::process::Child> {
+    // (Never this process's own, from its parent.)
+    cmd.env_remove(super::child_vm::VAR);
+    if let Some(v) = handover {
+        cmd.env(super::child_vm::VAR, v);
+    }
+    let channel = super::xproc::prepare(cmd);
+    let child = cmd.spawn()?;
+    if let Some(c) = channel {
+        c.spawned(pid);
+    }
+    Ok(child)
+}
+
+/// VirtualQueryEx of the suspended child behind process handle `h` at `addr`: its allocations
+/// (child_vm.rs), else its image, PEB and free memory (child_image.rs), the free memory ending
+/// at the next allocation; Ok(None) past the user address space. Err as `suspended_child`.
+pub(crate) fn suspended_query(
+    h: u32,
+    addr: u32,
+) -> Result<Option<super::child_image::Mbi>, Target> {
+    const USER_END: u32 = 0x7fff_0000;
+    const MEM_FREE: u32 = 0x1_0000;
+    let Some(state) = child_of(h, false) else {
+        return Err(Target::Own);
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.pending.is_none() {
+        return Err(Target::Started);
+    }
+    s.ensure_image();
+    if addr >= USER_END {
+        return Ok(None);
+    }
+    if let Some(mbi) = s.vm.query(addr) {
+        return Ok(Some(mbi));
+    }
+    let page = addr & !0xfff;
+    let mbi = match s.image.as_ref() {
+        Some(image) => image.query(addr),
+        // No image (not a PE file, or this program itself: logged at ensure_image) and no
+        // allocations: answered as a running child's, as before. With allocations, only they
+        // are known and the rest reads as free.
+        None if s.vm.is_empty() => return Err(Target::Started),
+        // Its PEB page is there (an allocation can't take it either).
+        None if page == super::child_image::PEB => Some(super::child_image::Mbi {
+            base: page,
+            alloc_base: page,
+            alloc_prot: 0x04, // PAGE_READWRITE
+            size: 0x1000,
+            state: 0x1000, // MEM_COMMIT
+            protect: 0x04,
+            kind: 0x2_0000, // MEM_PRIVATE
+        }),
+        None => Some(super::child_image::Mbi {
+            base: page,
+            alloc_base: 0,
+            alloc_prot: 0,
+            size: if page < super::child_image::PEB {
+                super::child_image::PEB
+            } else {
+                USER_END
+            }
+            .saturating_sub(page),
+            state: MEM_FREE,
+            protect: 0x01, // PAGE_NOACCESS
+            kind: 0,
+        }),
+    };
+    Ok(mbi.map(|mut m| {
+        if m.state == MEM_FREE
+            && let Some(next) = s.vm.next_above(page)
+        {
+            m.size = m.size.min(next.saturating_sub(page));
+        }
+        m
+    }))
+}
+
+/// ReadProcessMemory of the suspended child behind process handle `h`: `len` bytes from
+/// `addr`, or None (ERROR_PARTIAL_COPY) unless all of them are readable. Its allocations'
+/// committed pages read as zeros (child_vm.rs), its image and PEB as laid out
+/// (child_image.rs); anything else is free memory. Err as `suspended_query` (an image-less
+/// child with no allocations is answered as a running one).
+pub(crate) fn suspended_read(h: u32, addr: u32, len: u32) -> Result<Option<Vec<u8>>, Target> {
+    let Some(state) = child_of(h, false) else {
+        return Err(Target::Own);
+    };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    if s.pending.is_none() {
+        return Err(Target::Started);
+    }
+    s.ensure_image();
+    if s.image.is_none() && s.vm.is_empty() {
+        return Err(Target::Started);
+    }
+    let end = u64::from(addr).saturating_add(u64::from(len));
+    let mut out = Vec::new();
+    let mut at = u64::from(addr);
+    while at < end {
+        let stop = match s.vm.readable(at) {
+            Some(Ok(stop)) => {
+                let stop = stop.min(end);
+                out.resize(
+                    out.len().saturating_add(stop.saturating_sub(at) as usize),
+                    0,
+                );
+                stop
+            }
+            Some(Err(())) => return Ok(None),
+            None => {
+                // Up to the next allocation: the image, the PEB or free memory.
+                let next = u32::try_from(at)
+                    .ok()
+                    .and_then(|a| s.vm.next_above(a))
+                    .map_or(end, |b| end.min(u64::from(b)));
+                let (Ok(from), Ok(n)) = (u32::try_from(at), u32::try_from(next.saturating_sub(at)))
+                else {
+                    return Ok(None);
+                };
+                let Some(bytes) = s.image.as_ref().and_then(|i| i.read(from, n)) else {
+                    if s.image.is_none() && from & !0xfff == super::child_image::PEB {
+                        crate::faked::faked!(
+                            kind: "differs",
+                            "kernel32",
+                            "ReadProcessMemory of the PEB of a CREATE_SUSPENDED child with no image (this program itself, or not a PE file) before it runs: ERROR_PARTIAL_COPY"
+                        );
+                    }
+                    return Ok(None);
+                };
+                out.extend_from_slice(&bytes);
+                next
+            }
+        };
+        at = stop;
+    }
+    Ok(Some(out))
 }
 
 /// GetExitCodeProcess / GetExitCodeThread of a child's handle: its code, or STILL_ACTIVE.

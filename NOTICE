@@ -42,9 +42,9 @@ in their comments.
     pixel.rs, preshader.rs, shader.rs, surface.rs, texture.rs, values.rs
   win32/winapi/src/ddraw/: flip_chain.rs
   win32/winapi/src/dxdiagn/: tree_wine.rs
-  win32/winapi/src/gdi32/: bitmap.rs, emf_play.rs, font.rs, palette.rs, polygon_rgn_wine.rs, stretch_wine.rs, text.rs
+  win32/winapi/src/gdi32/: bitmap.rs, emf_play.rs, font.rs, palette.rs, polygon_rgn_wine.rs, stretch_wine.rs, text.rs, wmf_play.rs
   win32/winapi/src/kernel32/: codepage_wine.rs (when present), console_wine.rs (when present),
-    file.rs, format_msg.rs, hlocal.rs, memstatus_wine.rs, profile_wine.rs, vista.rs
+    file.rs, format_msg.rs, hlocal.rs, memstatus_wine.rs, profile_wine.rs, sync.rs, vista.rs
   win32/winapi/src/msvcrt/: cxx_eh.rs, locale_wine.rs, msvcr71.rs, rtti.rs, startup.rs, stdio.rs,
     strftime.rs, string.rs, time.rs
   win32/winapi/src/opengl32/: pixelformat.rs (when present)

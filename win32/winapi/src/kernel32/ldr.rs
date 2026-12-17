@@ -26,6 +26,8 @@ const MEMORY_LINKS: u32 = 0x08;
 const INIT_LINKS: u32 = 0x10;
 const DLL_BASE: u32 = 0x18;
 const HASH_LINKS: u32 = 0x3c;
+/// LDR_DATA_TABLE_ENTRY.TlsIndex (a SHORT): -1 for a module with a TLS slot.
+pub const TLS_INDEX: u32 = 0x3a;
 /// LDR_IMAGE_IS_DLL (Wine winternl.h).
 const IMAGE_IS_DLL: u32 = 0x4;
 /// A walk of a list in guest memory (which the program can change) stops after this many.

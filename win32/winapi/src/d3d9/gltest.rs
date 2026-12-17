@@ -136,7 +136,10 @@ fn generated_shaders_compile() {
         // Translated halves, alone and mixed with fixed-function ones.
         let tvs = glsl::vertex(
             &shader::parse(&glsl::tests::vs11()).unwrap(),
-            glsl::VsKey { color_inputs: 2 },
+            glsl::VsKey {
+                color_inputs: 2,
+                ..Default::default()
+            },
         )
         .unwrap();
         let attribs: Vec<(String, u32)> = tvs

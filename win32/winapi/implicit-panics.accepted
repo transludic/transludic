@@ -1045,8 +1045,6 @@ fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
-gil.rs::acquire::unwrap::SIGNALED.wait_while(signals,|s|*s==seen).unwrap() 1
-gil.rs::acquire::unwrap::SIGNALS.lock().unwrap() 2
 gil.rs::acquire_turn::unwrap::TURN.lock().unwrap() 1
 gil.rs::idle_turn::arith::IDLE_TURNS.fetch_add(1,Ordering::Relaxed)+1 1
 gil.rs::idle_turn::arith::OTHERS.load(Ordering::Relaxed)+1 1
@@ -1566,7 +1564,6 @@ idle.rs::record::arith::st.peeks+=1 1
 idle.rs::record::index::st.gaps[bucket] 1
 interp.rs::exec_sections::arith::base+0x3c 1
 interp.rs::exec_sections::arith::base+rva 1
-interp.rs::exec_sections::arith::lo+vsize.max(1).min(size-rva) 1
 interp.rs::exec_sections::arith::pe+24+memory.read::<u16>(pe+20)asu32 1
 interp.rs::exec_sections::arith::pe+6 1
 interp.rs::exec_sections::arith::s+12 1
@@ -1744,7 +1741,6 @@ kernel32/sync.rs::cs_try::arith::n+1 1
 kernel32/sync.rs::lock_taken::arith::HELD.get()+1 1
 kernel32/sync.rs::srw_try::arith::v+2 1
 kernel32/system.rs::VerSetConditionMask::arith::(3*bit) 1
-kernel32/system.rs::VirtualQuery::arith::lpBuffer+off 1
 kernel32/thread.rs::SuspendThread::arith::t.suspend+=1 1
 kernel32/thread.rs::TlsFree::index::Ptr::<TEB>::new(teb_addr).aligned_mut(&mutctx.memory).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::TlsGetValue::index::teb(ctx).TlsSlots[dwTlsIndexasusize] 1
@@ -2717,13 +2713,6 @@ trace.rs::note_message::index::LAST_MESSAGES[1+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[2+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[3+3*n] 1
 user32/display.rs::EnumDisplayMonitors::arith::rect+4*iasu32 1
-user32/display.rs::enum_display_settings::arith::devmode+name_units 1
-user32/display.rs::enum_display_settings::arith::fields+38+name_units 1
-user32/display.rs::enum_display_settings::arith::fields+8 1
-user32/display.rs::enum_display_settings::arith::tail+10 1
-user32/display.rs::enum_display_settings::arith::tail+18 1
-user32/display.rs::enum_display_settings::arith::tail+2 1
-user32/display.rs::enum_display_settings::arith::tail+6 1
 user32/input.rs::EventBuffer::take::slice-api::.drain(..count) 1
 user32/input.rs::GetKeyboardState::arith::lpKeyState+vkey 1
 user32/input.rs::Input::key_down::index::self.keys[vkeyasusize] 1

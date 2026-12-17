@@ -1337,6 +1337,30 @@ fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
     }
 }
 
+/// Whether CreateFileMapping takes this protection: with the SEC_* flags taken off, read-only,
+/// write-copy, read-write or their execute forms; anything else (PAGE_NOACCESS, PAGE_EXECUTE,
+/// combinations) is ERROR_INVALID_PARAMETER. 0 is read-only on a Windows 9x version.
+// Wine: dlls/kernelbase/sync.c CreateFileMappingW (sec_flags; "Win9x compatibility"; the protect
+// switch); kernel32 tests virtual.c 4216-4220 (PAGE_EXECUTE must fail, ERROR_INVALID_PARAMETER).
+// provenance: wine-port dlls/kernelbase/sync.c CreateFileMappingW (protection check) (LGPL-2.1-or-later)
+fn mapping_protect_valid(flProtect: u32) -> bool {
+    const SEC_FLAGS: u32 = 0x0080_0000 // SEC_FILE
+        | 0x0100_0000 // SEC_IMAGE
+        | 0x0400_0000 // SEC_RESERVE
+        | 0x0800_0000 // SEC_COMMIT
+        | 0x1000_0000 // SEC_NOCACHE
+        | 0x4000_0000 // SEC_WRITECOMBINE
+        | 0x8000_0000; // SEC_LARGE_PAGES
+    const VER_PLATFORM_WIN32_WINDOWS: u32 = 1;
+    let protect = flProtect & !SEC_FLAGS;
+    if protect == 0 {
+        return super::osversion::rtl_version().platform == VER_PLATFORM_WIN32_WINDOWS;
+    }
+    // PAGE_READONLY, PAGE_WRITECOPY, PAGE_READWRITE, PAGE_EXECUTE_READ, PAGE_EXECUTE_WRITECOPY,
+    // PAGE_EXECUTE_READWRITE
+    matches!(protect, 0x02 | 0x08 | 0x04 | 0x20 | 0x80 | 0x40)
+}
+
 fn create_file_mapping(
     ctx: &mut Context,
     hFile: HANDLE,
@@ -1345,6 +1369,10 @@ fn create_file_mapping(
     dwMaximumSizeLow: u32,
     name: Option<String>,
 ) -> HANDLE {
+    if !mapping_protect_valid(flProtect) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HANDLE::null();
+    }
     if super::share::recorded(hFile.to_raw()) {
         // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
         // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and

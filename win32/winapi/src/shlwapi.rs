@@ -13,6 +13,9 @@
 
 use runtime::Context;
 
+mod wide;
+pub use wide::*;
+
 /// `pszPath` advanced by `n` bytes (a position inside its string, which read_cstr found in
 /// guest memory, so this doesn't wrap; saturating if it would).
 fn at(pszPath: u32, n: usize) -> u32 {

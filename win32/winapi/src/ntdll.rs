@@ -353,6 +353,93 @@ fn write_u32s(ctx: &mut Context, ptr: u32, vals: impl IntoIterator<Item = u32>) 
     STATUS_SUCCESS
 }
 
+/// NtUnmapViewOfSection: a view of this process is UnmapViewOfFile's (the last error kept); a
+/// CREATE_SUSPENDED child's image (kernel32 child_image.rs) is unmapped from it; another
+/// address: STATUS_NOT_MAPPED_VIEW. A running child's views aren't known here:
+/// STATUS_NOT_MAPPED_VIEW (faked); a handle that isn't a process: STATUS_INVALID_HANDLE.
+// Wine: dlls/ntdll/unix/virtual.c NtUnmapViewOfSection, unmap_view_of_section (find_view: any
+// address inside the view)
+#[win32_derive::dllexport]
+pub fn NtUnmapViewOfSection(ctx: &mut Context, process: HANDLE, addr: u32) -> u32 {
+    const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
+    let h = process.to_raw();
+    if h == crate::kernel32::CURRENT_PROCESS_HANDLE {
+        let err = crate::kernel32::last_error();
+        let ok = crate::kernel32::UnmapViewOfFile(ctx, addr);
+        crate::kernel32::set_last_error(err);
+        return if ok {
+            STATUS_SUCCESS
+        } else {
+            STATUS_NOT_MAPPED_VIEW
+        };
+    }
+    match crate::kernel32::suspended_child(h, |image, _| image.unmap(addr)) {
+        Ok(true) => STATUS_SUCCESS,
+        Ok(false) => STATUS_NOT_MAPPED_VIEW,
+        Err(crate::kernel32::ChildTarget::Started) => {
+            crate::faked::faked!(
+                kind: "differs",
+                "ntdll",
+                "NtUnmapViewOfSection in a running child process: its views are another host process's (STATUS_NOT_MAPPED_VIEW)"
+            );
+            STATUS_NOT_MAPPED_VIEW
+        }
+        Err(crate::kernel32::ChildTarget::Own) => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// ProcessBasicInformation (0) or ProcessImageInformation (37) of a CREATE_SUSPENDED child that
+/// hasn't run (kernel32 child_image.rs): (status, length), or None when `h` isn't one. The basic
+/// information: ExitStatus STATUS_PENDING, its PEB, affinity 1, base priority 8 (normal), its
+/// id and this process's; the image information is its exe's. Sizes as Wine's: basic
+/// information at least 24 bytes (more is filled, then STATUS_INFO_LENGTH_MISMATCH), image
+/// information exactly 48; a NULL or unmapped buffer STATUS_ACCESS_VIOLATION.
+// Wine: dlls/ntdll/unix/process.c NtQueryInformationProcess (ProcessBasicInformation,
+// ProcessImageInformation: the length must match exactly)
+fn suspended_child_information(
+    ctx: &mut Context,
+    h: u32,
+    class: u32,
+    info: u32,
+    size: u32,
+) -> Option<(u32, u32)> {
+    const STATUS_PENDING: u32 = 0x103;
+    let bytes: Vec<u8> = crate::kernel32::suspended_child(h, |image, pid| {
+        if class == 0 {
+            let peb = crate::kernel32::CHILD_PEB;
+            let parent = crate::kernel32::current_process_id();
+            [STATUS_PENDING, peb, 1, 8, pid, parent]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect()
+        } else {
+            image.image_information().to_vec()
+        }
+    })
+    .ok()?;
+    let len = bytes.len() as u32;
+    // ProcessBasicInformation: a larger buffer is filled too, then STATUS_INFO_LENGTH_MISMATCH;
+    // ProcessImageInformation: the exact size only.
+    if size < len || (class != 0 && size != len) {
+        return Some((STATUS_INFO_LENGTH_MISMATCH, len));
+    }
+    // A NULL buffer is STATUS_ACCESS_VIOLATION (Wine: `if (!info)`); an unmapped one, or one
+    // in page 0, faults on Windows (the kernel's probe: STATUS_ACCESS_VIOLATION) where Wine's
+    // memcpy would raise: refused the same way, nothing written.
+    let written = crate::kernel32::guest_range_mapped(info, len)
+        && crate::guest::write_bytes(&mut ctx.memory, info, &bytes);
+    // A larger basic information buffer ends STATUS_INFO_LENGTH_MISMATCH even after a fault
+    // (Wine sets it last).
+    let status = if size > len {
+        STATUS_INFO_LENGTH_MISMATCH
+    } else if written {
+        STATUS_SUCCESS
+    } else {
+        STATUS_ACCESS_VIOLATION
+    };
+    Some((status, if written { len } else { 0 }))
+}
+
 /// NtQueryInformationProcess. ProcessVmCounters (3) of this process: VM_COUNTERS (44 bytes)
 /// or VM_COUNTERS_EX (48, PrivateUsage = PagefileUsage); another size is
 /// STATUS_INFO_LENGTH_MISMATCH (a larger one is still filled, as Wine's). The working set is
@@ -413,10 +500,15 @@ pub fn NtQueryInformationProcess(
             }
             (status, if size == 44 { 44 } else { 48 })
         }
+    } else if let Some(r) = (!ctx.cpu.long_mode() && (class == 0 || class == 37))
+        .then(|| suspended_child_information(ctx, handle.to_raw(), class, info, size))
+        .flatten()
+    {
+        r
     } else {
         crate::faked::faked!(
             "ntdll",
-            "NtQueryInformationProcess: only ProcessVmCounters of the current process: STATUS_INVALID_INFO_CLASS"
+            "NtQueryInformationProcess: only ProcessVmCounters of the current process, and ProcessBasicInformation / ProcessImageInformation of a suspended child: STATUS_INVALID_INFO_CLASS"
         );
         (STATUS_INVALID_INFO_CLASS, 0)
     };

@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/sync.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/sync.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["InitializeSynchronizationBarrier", "EnterSynchronizationBarrier", "DeleteSynchronizationBarrier"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/kernelbase/sync.c InitializeSynchronizationBarrier, EnterSynchronizationBarrier, DeleteSynchronizationBarrier", "dlls/ntdll/sync.c RtlInitBarrier, RtlBarrier, RtlDeleteBarrier"]
+introduced_by = ["4790f1dc"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "k32bar-fixes: synchronization barriers ported from Wine (issue 1898 for the invalid-flag exception); the rest of the file is not Wine-derived"

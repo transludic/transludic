@@ -318,16 +318,6 @@ struct Import {
     slot: u32,
 }
 
-/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the size a section is mapped with,
-/// its VirtualSize (SizeOfRawData without one) rounded up to max(SectionAlignment - 1, page
-/// mask) + 1; at most that much of its raw data is loaded.
-/// Duplicated as tc's exe.rs section_map_size (issue 1912).
-fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
-    let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
-    let size = u64::from(if vsize != 0 { vsize } else { raw_size });
-    (size + mask) & !mask
-}
-
 /// A PE file mapped as an image at its preferred base (not yet placed, relocated or bound).
 struct Pe {
     /// The file name, e.g. "Core.dll".
@@ -399,7 +389,7 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         const SECTOR: u64 = 0x1ff;
         let round = |addr: u64, size: u64, mask: u64| ((addr & mask) + size + mask) & !mask;
         let align_mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
-        let map_size = section_map_size(vsize, raw_size, section_alignment);
+        let map_size = exe::pe::section_map_size(vsize, raw_size, section_alignment);
         if u64::from(va) + round(u64::from(va), map_size, align_mask) > u64::from(size) {
             // (load_program's callers log it)
             return Err(format!(
