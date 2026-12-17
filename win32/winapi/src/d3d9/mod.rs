@@ -39,18 +39,22 @@ pub(crate) mod format;
 pub(crate) use format::fmt;
 #[path = "backend.rs"]
 mod glbackend;
-pub(crate) mod glsl;
-#[cfg(all(test, not(target_family = "wasm")))]
-mod gltest;
+// glsl, shader, wgsl and gltest are pub for win32/winapi_d3dx9's tests of d3dx9 effects' shaders
+// (its d3d9_effect_tests.rs; deusex-web traces/winsplit/DESIGN.md).
+pub mod glsl;
+#[cfg(all(any(test, feature = "test-util"), not(target_family = "wasm")))]
+// (Its helpers for the core's own tests are unused in the test-util build.)
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod gltest;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gltest_color_key;
 mod pipeline;
 #[allow(dead_code)]
-pub(crate) mod shader;
+pub mod shader;
 pub mod stateblock;
 use stateblock::StateBlock;
 mod wgpu;
-pub(crate) mod wgsl;
+pub mod wgsl;
 
 use crate::fxhash::FxHashMap as HashMap;
 use std::sync::Mutex;
@@ -385,7 +389,7 @@ pub const MAX_CLIP_PLANES: usize = 6;
 /// the next.
 static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn tracing() -> bool {
+pub fn tracing() -> bool {
     TRACE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -884,7 +888,7 @@ fn flag_render_state(state: u32, value: u32) {
 }
 
 // provenance: wine-data/fact dlls/wined3d/stateblock.c init_default_render_states (2178-2316), init_default_texture_state (2318-2337), init_default_sampler_states (2339-2365) (borderline: see plans/PROVENANCE_INVENTORY.md)
-pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
+pub fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     // Wine: dlls/wined3d/device.c wined3d_device_reset ends a scene in progress.
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_reset
     st.in_scene = false;
@@ -1322,14 +1326,7 @@ fn full_chain(width: u32, height: u32, depth: u32) -> u32 {
     32 - width.max(height).max(depth).max(1).leading_zeros()
 }
 
-pub(crate) fn surface(
-    width: u32,
-    height: u32,
-    format: u32,
-    usage: u32,
-    pool: u32,
-    parent: u32,
-) -> Object {
+pub fn surface(width: u32, height: u32, format: u32, usage: u32, pool: u32, parent: u32) -> Object {
     let (_, size) = image_size(format, width, height);
     Object {
         width,
@@ -1436,7 +1433,7 @@ pub(crate) fn sampler_dcls(blob: &[u8]) -> (u16, u16) {
 }
 
 /// The guest memory behind a surface, volume or buffer (allocated on first use).
-pub(crate) fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
+pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     let o = lock().objects.get(&this)?.clone();
     if o.data != 0 {
         return Some((o.data, o));

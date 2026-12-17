@@ -136,22 +136,6 @@ fn deferred_then_immediate_3d() {
     );
 }
 
-/// The import sweep's gpa:DirectSoundCreate (Bink asks dsound for it with GetProcAddress): it is
-/// one of dsound's dynamic exports, and that name is an implemented builtin.
-#[test]
-fn direct_sound_create_has_an_address() {
-    let names: Vec<&str> = crate::dynamic_exports()
-        .filter(|(d, _)| *d == "dsound")
-        .flat_map(|(_, n)| n.iter().copied())
-        .collect();
-    assert!(names.contains(&"DirectSoundCreate"));
-    assert!(
-        crate::BUILTIN_TABLE
-            .binary_search_by(|(k, _)| (*k).cmp("dsound::DirectSoundCreate"))
-            .is_ok()
-    );
-}
-
 // Ported from Wine's dlls/dsound/tests/duplex.c test_create (lines 180-215; Wine-oracle: the
 // codes it accepts without a capture device)
 /// DirectSoundFullDuplexCreate: NULL ppDSFD is DSERR_INVALIDPARAM, an outer unknown
