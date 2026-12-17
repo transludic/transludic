@@ -362,7 +362,7 @@ fn capture_meta(
                 (host::fs::read(&host).ok(), path)
             }
         };
-        walked += 1;
+        walked = walked.saturating_add(1);
         if walked > MAX_INCLUDES {
             log::warn!(
                 "d3dx: capture {key}: more than {MAX_INCLUDES} includes; {name} and the rest not recorded"
