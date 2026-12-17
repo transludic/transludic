@@ -79,8 +79,10 @@ fn overlaps(start: u64, end: u64, b: u64, e: u64) -> bool {
     start < e && b < end
 }
 
+/// `v` rounded up to a multiple of `to` (a power of two).
 fn round_up(v: u64, to: u64) -> u64 {
-    v.saturating_add(to - 1) & !(to - 1)
+    let mask = to.saturating_sub(1);
+    v.saturating_add(mask) & !mask
 }
 
 impl Ledger {
