@@ -59,6 +59,26 @@ pub fn ordinal3(ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> u32 {
     XInputSetState(ctx, dwUserIndex, pVibration)
 }
 
+/// XInputGetCapabilities: ERROR_DEVICE_NOT_CONNECTED for pads 0-3 (no controller here; the
+/// structure untouched), ERROR_BAD_ARGUMENTS past pad 3.
+// Wine: dlls/xinput1_3/main.c XInputGetCapabilities -> XInputGetCapabilitiesEx (index >=
+// XUSER_MAX_COUNT: ERROR_BAD_ARGUMENTS; no device: ERROR_DEVICE_NOT_CONNECTED; *capabilities
+// written only on success)
+#[win32_derive::dllexport]
+pub fn XInputGetCapabilities(
+    _ctx: &mut Context,
+    dwUserIndex: u32,
+    dwFlags: u32,
+    pCapabilities: u32,
+) -> u32 {
+    let _ = (dwFlags, pCapabilities);
+    if dwUserIndex >= XUSER_MAX_COUNT {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    no_controller();
+    ERROR_DEVICE_NOT_CONNECTED
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +86,25 @@ mod tests {
     /// Wine's tests/xinput.c test_get_state/test_set_state on a machine with no controller:
     /// ERROR_DEVICE_NOT_CONNECTED for 0-3 (state untouched), ERROR_BAD_ARGUMENTS for
     /// XUSER_MAX_COUNT+ and a NULL state; through the ordinals too.
+    /// Wine: dlls/xinput1_3/main.c XInputGetCapabilitiesEx with no controller (the capabilities
+    /// untouched).
+    #[test]
+    fn no_controller_capabilities() {
+        let mut ctx = crate::test_util::context();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2000, &[0xaa; 20]);
+        for i in 0..XUSER_MAX_COUNT {
+            assert_eq!(
+                XInputGetCapabilities(&mut ctx, i, 1, 0x2000),
+                ERROR_DEVICE_NOT_CONNECTED
+            );
+        }
+        assert_eq!(
+            XInputGetCapabilities(&mut ctx, XUSER_MAX_COUNT, 0, 0x2000),
+            ERROR_BAD_ARGUMENTS
+        );
+        assert_eq!(ctx.memory.read::<[u8; 20]>(0x2000), [0xaa; 20]);
+    }
+
     #[test]
     fn no_controller_answers() {
         let mut ctx = crate::test_util::context();

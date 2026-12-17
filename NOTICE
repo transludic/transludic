@@ -38,21 +38,22 @@ in their comments.
   win32/winapi/src/d3dim/: caps.rs (when present), d3d.rs (when present), device.rs (when present),
     execbuf.rs (when present), light.rs (when present), material.rs (when present), mod.rs (when
     present), texture.rs (when present), vertex.rs (when present), viewport.rs (when present)
-  win32/winapi/src/d3dx9_27/: ctab.rs, dxt.rs, effect.rs, fx.rs, image.rs, math.rs, pixel.rs,
-    preshader.rs, shader.rs, surface.rs, texture.rs, values.rs
+  win32/winapi_d3dx9/src/d3dx9_27/: ctab.rs, dxt.rs, effect.rs, fx.rs, image.rs, math.rs, mesh.rs,
+    pixel.rs, preshader.rs, shader.rs, surface.rs, texture.rs, values.rs
   win32/winapi/src/ddraw/: flip_chain.rs
+  win32/winapi/src/dxdiagn/: tree_wine.rs
   win32/winapi/src/gdi32/: emf_play.rs, font.rs, palette.rs, polygon_rgn_wine.rs, stretch_wine.rs, text.rs, wmf_play.rs
   win32/winapi/src/kernel32/: codepage_wine.rs (when present), console_wine.rs (when present),
     file.rs, format_msg.rs, hlocal.rs, memstatus_wine.rs, profile_wine.rs, vista.rs
   win32/winapi/src/msvcrt/: cxx_eh.rs, locale_wine.rs, msvcr71.rs, rtti.rs, startup.rs, stdio.rs,
     strftime.rs, string.rs, time.rs
   win32/winapi/src/opengl32/: pixelformat.rs (when present)
-  win32/winapi/src/user32/: dce.rs, dialog.rs, dialog_wine.rs, text.rs, wnd.rs
+  win32/winapi/src/user32/: combo.rs, dce.rs, dialog.rs, dialog_wine.rs, edit.rs, listbox.rs, text.rs, wnd.rs
   win32/winapi/src/winmm/: errtext_wine.rs (when present), mmio_wine.rs (when present)
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
 MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.
-  win32/winapi/src/d3dx9_27/dxt.rs
+  win32/winapi_d3dx9/src/d3dx9_27/dxt.rs
     Copyright (c) 2022 Sergii Kudlai
     Copyright (c) 2017 Sean Barrett
 
@@ -93,7 +94,7 @@ coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
 SGI GLU's matrix inverse (__gluInvertMatrixd), as Wine carries it in
 dlls/glu32/project.c: SGI Free Software License B, version 2.0
 (LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
-  win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse)
+  win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse)
     Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 
 OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and

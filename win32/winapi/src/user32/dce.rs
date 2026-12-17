@@ -386,6 +386,7 @@ pub fn get_dc_ex(ctx: &mut Context, hwnd: u32, clip_rgn: u32, mut flags: u32) ->
                     // Enabled again (DCHF_ENABLEDC): back into gdi32's table.
                     if let Some(dc) = d.disabled.take() {
                         gdi32::lock().dcs.set(d.hdc, dc);
+                        gdi32::unpark_selections(d.hdc);
                     }
                     i
                 }
@@ -525,6 +526,8 @@ pub fn release_dc(ctx: &mut Context, hdc: HDC, end_paint: bool) -> bool {
 /// (dc_hwnd: SwapBuffers and wglMakeCurrent on a released DC, as gdi32 release_dc does).
 fn disable(gdi: &mut gdi32::Lock, hdc: HDC, hwnd: u32) -> Option<DC> {
     let dc = gdi.dcs.remove(hdc)?;
+    // Wine keeps the disabled DC and its selcount: what it holds stays alive.
+    gdi32::park_selections(hdc, &dc);
     let raw = hdc.to_raw();
     gdi.released.retain(|&(h, _)| h != raw);
     if gdi.released.len() >= 64 {

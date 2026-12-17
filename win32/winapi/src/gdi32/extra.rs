@@ -571,9 +571,11 @@ mod dib_tests {
                 gdi32::DeleteObject(ctx, dib),
                 "selected: deletion deferred, TRUE"
             );
+            // Deselected, it goes; deleting it again fails (Wine 12, probe
+            // tools/wineprobe/gdi32_delete_selected.c: "bitmap type after deselect 0").
             SelectObject(ctx, mem, old);
-            assert!(gdi32::DeleteObject(ctx, dib));
             assert_eq!(GetObjectType(ctx, dib), 0);
+            assert!(!gdi32::DeleteObject(ctx, dib));
             assert!(gdi32::DeleteObject(ctx, mem), "a DC: deleted");
             assert_eq!(GetObjectType(ctx, mem), 0);
         });

@@ -186,6 +186,10 @@ pub fn FileTimeToSystemTime(
 /// then 10 MHz, as Wine's TICKSPERSEC). Release-era Windows' lowest rate: a program's 32-bit
 /// tick maths has the most room, and 1 ms is more than 1000 ticks (issue 1856: it was 1 kHz,
 /// so frame timers measuring a few ms read 0 or 1 tick).
+/// The value: the PIT's input clock is the PC's 14.31818 MHz crystal (4 x the NTSC colour
+/// subcarrier, 315/88 MHz, so exactly 315/22 MHz) divided by 12, 1193181.8 Hz, rounded to
+/// 1193182. 1193180 (Wine's dlls/krnl386.exe16/ioports.c Beep divisor, much DOS-era code) is
+/// the same clock truncated to 1.19318 MHz; the two differ by 2 ppm.
 pub(crate) const QPC_FREQUENCY: u64 = 1_193_182;
 
 /// Performance counter ticks (QPC_FREQUENCY per second) in `ns` nanoseconds of host time.

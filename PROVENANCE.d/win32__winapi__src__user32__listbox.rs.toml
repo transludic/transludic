@@ -1,0 +1,13 @@
+# win32/winapi/src/user32/listbox.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/listbox.rs"
+class = "wine-port"
+scope = "file"
+functions = ["Lb::set_selection", "Lb::select_range", "Lb::move_caret", "button_down", "key_down", "create (style fix-ups)", "proc (LB_* handlers, LB_ITEMFROMPOINT)"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/listbox.c LISTBOX_Create, LISTBOX_SetSelection, LISTBOX_SelectItemRange, LISTBOX_MoveCaret, LISTBOX_HandleLButtonDown, LISTBOX_HandleKeyDown, LISTBOX_WindowProc"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; controls.rs (Apache) dispatches the ListBox class's procedure to it"
+pending = "u32ctl-fixes"

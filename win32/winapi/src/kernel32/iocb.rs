@@ -102,12 +102,14 @@ pub fn BindIoCompletionCallback(
     true
 }
 
-/// An overlapped operation on `handle` succeeded with `bytes` (file.rs overlapped_done): its
-/// callback, if the handle is bound and hEvent's low bit (no completion packet) is clear, is
-/// queued for a pool thread.
-pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
+/// An overlapped operation on `handle` completed with NTSTATUS `status` and `bytes` (file.rs
+/// overlapped_done, dirchanges.rs finish): its callback, if the handle is bound and hEvent's low
+/// bit (no completion packet) is clear, is queued for a pool thread. Wine: ntdll/threadpool.c
+/// ioqueue_thread_proc: the callback gets RtlNtStatusToDosError(status) and, unless the status is
+/// STATUS_SUCCESS, 0 bytes.
+pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: u32) {
     // A completion port associated with the handle gets a packet too (iocp.rs).
-    super::iocp::completed(ctx, handle, ov, bytes);
+    super::iocp::completed(ctx, handle, ov, status, bytes);
     let Some(func) = BOUND
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -120,7 +122,12 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, bytes: u32) {
         return;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.queue.push_back((func, 0, bytes, ov));
+    let (error, bytes) = if status == 0 {
+        (0, bytes)
+    } else {
+        (super::file::status_to_error(status), 0)
+    };
+    pool.queue.push_back((func, error, bytes, ov));
     if pool.threads >= POOL_THREADS {
         drop(pool);
         crate::faked::faked!(
@@ -162,8 +169,9 @@ fn pool_thread(ctx: &mut Context) {
 mod tests {
     use super::*;
     use crate::kernel32::{
-        CloseHandle, CreateSemaphoreA, CreationDisposition, GetLastError, ReleaseSemaphore,
-        WaitForSingleObject, WriteFile, init_state, mappings,
+        CloseHandle, CreateDirectoryW, CreateFileW, CreateSemaphoreA, CreationDisposition,
+        GetLastError, ReadDirectoryChangesW, ReleaseSemaphore, WaitForSingleObject, WriteFile,
+        init_state, mappings,
     };
     use crate::test_util::{CALLBACK_3, ON_CALLBACK, context, in_own_process};
 
@@ -297,6 +305,76 @@ mod tests {
                 assert!(matches!(GetLastError(&mut ctx), 6 | 87));
                 std::env::set_current_dir(std::env::temp_dir()).unwrap();
                 let _ = std::fs::remove_dir_all(&root);
+            },
+        );
+    }
+
+    /// A directory change request completing with a status other than STATUS_SUCCESS runs the
+    /// callback with RtlNtStatusToDosError's error and 0 bytes (Wine: ntdll/threadpool.c
+    /// 494-499): a buffer too small, STATUS_NOTIFY_ENUM_DIR, is (ERROR_NOTIFY_ENUM_DIR, 0, ov),
+    /// and a request outstanding when the handle closes, STATUS_NOTIFY_CLEANUP, is
+    /// (ERROR_NOTIFY_CLEANUP, 0, ov): the binding outlives that completion.
+    #[test]
+    fn callback_gets_mapped_error_and_no_bytes() {
+        in_own_process(
+            concat!(module_path!(), "::callback_gets_mapped_error_and_no_bytes"),
+            || {
+                let mut ctx = context();
+                ctx.memory = runtime::Memory::leak_new(0x300_0000);
+                init_state(0x40_0000, 0..0);
+                {
+                    let mut m = mappings();
+                    m.set_limit(0x300_0000);
+                    assert!(m.reserve_at("null".into(), 0, 0x10000));
+                }
+                assert!(mappings().reserve_at("heap".into(), 0x20_0000, 0x4_0000));
+                lock().process_heap = crate::heap::Heap::new(0x20_0000, 0x4_0000);
+                let sem = CreateSemaphoreA(&mut ctx, crate::Ptr::new(0), 0, 32, crate::Ptr::new(0));
+                *SEM.lock().unwrap() = sem.to_raw();
+                let _dir = super::super::test_tmpdir::fresh_dir("winapi-iocb-dirchanges");
+                const OV: u32 = 0x3000;
+                const BUF: u32 = 0x3100;
+                const W: u32 = 0x3400;
+                const SUB: u32 = 0x3500;
+                let wide = |ctx: &mut Context, at: u32, s: &str| {
+                    for (i, c) in s.encode_utf16().chain([0]).enumerate() {
+                        ctx.memory.write::<u16>(at + 2 * i as u32, c);
+                    }
+                };
+                wide(&mut ctx, W, "w");
+                wide(&mut ctx, SUB, "w\\a_long_name");
+                assert!(CreateDirectoryW(&mut ctx, crate::Ptr::new(W), 0));
+                let h = CreateFileW(
+                    &mut ctx,
+                    crate::Ptr::new(W),
+                    0x8000_0000 | 0x10_0000 | 1, // GENERIC_READ | SYNCHRONIZE | FILE_LIST_DIRECTORY
+                    1 | 2 | 4,
+                    crate::Ptr::new(0),
+                    Ok(CreationDisposition::OPEN_EXISTING),
+                    0x0200_0000 | 0x4000_0000, // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED
+                    0,
+                );
+                assert!(!h.is_invalid());
+                assert!(BindIoCompletionCallback(&mut ctx, h, CALLBACK_3, 0));
+
+                // 0x10 bytes can't hold the record for "a_long_name".
+                ctx.memory.write::<[u32; 5]>(OV, [0; 5]);
+                assert!(ReadDirectoryChangesW(
+                    &mut ctx, h, BUF, 0x10, false, 2, 0, OV, 0
+                ));
+                assert!(CreateDirectoryW(&mut ctx, crate::Ptr::new(SUB), 0));
+                assert_eq!(WaitForSingleObject(&mut ctx, sem, 5000), 0);
+                assert_eq!(SEEN.lock().unwrap()[0].1, [1022, 0, OV]); // ERROR_NOTIFY_ENUM_DIR
+
+                ctx.memory.write::<[u32; 5]>(OV, [0; 5]);
+                assert!(ReadDirectoryChangesW(
+                    &mut ctx, h, BUF, 0x1000, false, 2, 0, OV, 0
+                ));
+                assert!(CloseHandle(&mut ctx, h));
+                assert_eq!(WaitForSingleObject(&mut ctx, sem, 5000), 0);
+                let seen = SEEN.lock().unwrap().clone();
+                assert_eq!(seen.len(), 2, "{seen:x?}");
+                assert_eq!(seen[1].1, [745, 0, OV]); // ERROR_NOTIFY_CLEANUP
             },
         );
     }

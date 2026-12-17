@@ -1424,12 +1424,14 @@ pub fn WritePrivateProfileStringA(
 ) -> bool {
     let (section, entry) = (a_arg(ctx, lpAppName), a_arg(ctx, lpKeyName));
     let (string, file) = (a_arg(ctx, lpString), a_arg(ctx, lpFileName));
-    write_string_w(
+    let ok = write_string_w(
         section.as_deref(),
         entry.as_deref(),
         string.as_deref(),
         file.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernel32/profile.c WritePrivateProfileStringW
@@ -1443,12 +1445,14 @@ pub fn WritePrivateProfileStringW(
 ) -> bool {
     let (section, entry) = (w_arg(ctx, lpAppName), w_arg(ctx, lpKeyName));
     let (string, file) = (w_arg(ctx, lpString), w_arg(ctx, lpFileName));
-    write_string_w(
+    let ok = write_string_w(
         section.as_deref(),
         entry.as_deref(),
         string.as_deref(),
         file.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernel32/profile.c WriteProfileStringA
@@ -1475,12 +1479,14 @@ pub fn WriteProfileStringW(
         w_arg(ctx, lpKeyName),
         w_arg(ctx, lpString),
     );
-    write_string_w(
+    let ok = write_string_w(
         section.as_deref(),
         entry.as_deref(),
         string.as_deref(),
         Some(&win_ini()),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernel32/profile.c WritePrivateProfileSectionA
@@ -1493,7 +1499,9 @@ pub fn WritePrivateProfileSectionA(
 ) -> bool {
     let (section, file) = (a_arg(ctx, lpAppName), a_arg(ctx, lpFileName));
     let list = list_arg(ctx, lpString, false);
-    write_section_w(section.as_deref(), list.as_deref(), file.as_deref())
+    let ok = write_section_w(section.as_deref(), list.as_deref(), file.as_deref());
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernel32/profile.c WritePrivateProfileSectionW
@@ -1506,7 +1514,9 @@ pub fn WritePrivateProfileSectionW(
 ) -> bool {
     let (section, file) = (w_arg(ctx, lpAppName), w_arg(ctx, lpFileName));
     let list = list_arg(ctx, lpString, true);
-    write_section_w(section.as_deref(), list.as_deref(), file.as_deref())
+    let ok = write_section_w(section.as_deref(), list.as_deref(), file.as_deref());
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernel32/profile.c WriteProfileSectionA
@@ -1630,12 +1640,14 @@ pub fn WritePrivateProfileStructA(
     let Ok(data) = struct_bytes(ctx, "WritePrivateProfileStructA", lpStruct, uSizeStruct) else {
         return false;
     };
-    write_struct_w(
+    let ok = write_struct_w(
         section.as_deref(),
         key.as_deref(),
         data.as_deref(),
         file.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernel32/profile.c WritePrivateProfileStructW
@@ -1656,10 +1668,12 @@ pub fn WritePrivateProfileStructW(
     let Ok(data) = struct_bytes(ctx, "WritePrivateProfileStructW", lpStruct, uSizeStruct) else {
         return false;
     };
-    write_struct_w(
+    let ok = write_struct_w(
         section.as_deref(),
         key.as_deref(),
         data.as_deref(),
         file.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }

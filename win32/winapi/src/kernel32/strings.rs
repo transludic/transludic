@@ -150,6 +150,14 @@ fn cstr_result(ord: std::cmp::Ordering) -> i32 {
     }
 }
 
+/// CompareStringW(locale, NORM_IGNORECASE) on host strings, for user32's sorted controls
+/// (Wine: dlls/user32/listbox.c LISTBOX_lstrcmpiW): <0, 0 or >0 (CSTR_* less 2).
+pub(crate) fn compare_nocase(locale: u32, a: &[u16], b: &[u16]) -> i32 {
+    sort_for_lcid(locale);
+    super::ms_sort::set_locale(locale);
+    compare_string_ex(1, Some(a), Some(b)).wrapping_sub(2)
+}
+
 // provenance: wine-informed dlls/kernelbase/locale.c CompareStringEx
 /// CompareStringEx's work, from its flag check on. Wine: dlls/kernelbase/locale.c
 /// CompareStringEx: unsupported flags are ERROR_INVALID_FLAGS, then NULL strings

@@ -87,7 +87,7 @@ pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
 pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -> bool {
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
-    let name = b"THESEUS";
+    let name = super::COMPUTER_NAME.as_bytes();
     // The size the name needs with its NUL (a constant: no arithmetic on guest values).
     let needed = b"THESEUS\0".len() as u32;
     let Some(size) = nSize.read(&ctx.memory) else {

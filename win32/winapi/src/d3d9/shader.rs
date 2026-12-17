@@ -506,7 +506,7 @@ pub fn tokens(blob: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub mod asm {
     //! A tiny assembler for test shaders: tokens built from parts.
     use super::*;

@@ -8,6 +8,8 @@ mod console_wine;
 mod cp1251;
 mod cp1252_bestfit;
 mod cp437;
+mod dirchanges;
+mod procmem;
 pub(crate) mod xproc;
 pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod atom;
@@ -81,6 +83,7 @@ pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
 pub use debug::*;
+pub use dirchanges::*;
 pub use dll::*;
 pub use dosdev::*;
 pub use env::*;
@@ -102,6 +105,7 @@ pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
 pub use process::*;
+pub use procmem::*;
 pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
@@ -117,6 +121,14 @@ pub use wide::*;
 
 mod unimpl;
 pub use unimpl::*;
+mod console_rect;
+pub use console_rect::*;
+mod sysinfo2;
+pub use sysinfo2::*;
+mod waitreg;
+pub use waitreg::*;
+#[cfg(test)]
+mod tests_k32c;
 
 #[cfg(test)]
 mod locale_tests;
@@ -184,6 +196,14 @@ mod tests_heapwalk;
 mod tests_hlocal;
 #[cfg(test)]
 mod tests_ini_mapping;
+#[cfg(test)]
+mod tests_k32e;
+#[cfg(test)]
+mod tests_k32e_cov;
+#[cfg(test)]
+mod tests_k32e_r1;
+#[cfg(test)]
+mod tests_k32e_refused;
 #[cfg(test)]
 mod tests_load_file;
 #[cfg(test)]

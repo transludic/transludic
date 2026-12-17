@@ -11,6 +11,8 @@ mod text;
 pub use dc::*;
 #[cfg(test)]
 mod tests_dc_state;
+#[cfg(test)]
+mod tests_save_dc;
 pub use text::*;
 mod extra;
 pub use extra::*;
@@ -96,6 +98,8 @@ mod metafile;
 pub use metafile::*;
 mod emf_play;
 mod metafile_disk;
+#[cfg(test)]
+mod tests_deferred_delete;
 #[cfg(test)]
 mod tests_metafile_disk;
 pub use emf_play::*;
