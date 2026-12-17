@@ -1,8 +1,9 @@
 //! WinINet: no internet. Options a program reads to find its way online answer as Wine's do
 //! for a machine without a proxy; other global options fail with ERROR_INTERNET_INVALID_OPTION,
-//! logged through faked.rs (Wine answers several of them: no silent stubs). No
-//! internet handle is ever handed out, so any handle is ERROR_INVALID_HANDLE, as Wine's answer
-//! for a handle it doesn't know.
+//! logged through faked.rs (Wine answers several of them: no silent stubs). InternetOpenA hands
+//! out session handles, which answer INTERNET_OPTION_HANDLE_TYPE (other session options are
+//! refused, logged); requests on them fail as an offline machine's do. Any other handle is
+//! ERROR_INVALID_HANDLE, as Wine's answer for a handle it doesn't know.
 
 use runtime::Context;
 
@@ -18,10 +19,13 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 /// InternetQueryOptionA. With no handle (the process's settings), INTERNET_OPTION_PROXY is
 /// INTERNET_PROXY_INFO { INTERNET_OPEN_TYPE_DIRECT, no proxy, no bypass list }: what Wine
 /// reports with no proxy configured. Halo asks this when it lists internet games (0x571d37) and
-/// uses a proxy only if one is named. Other options and handles: FALSE.
+/// uses a proxy only if one is named. A session from InternetOpenA answers
+/// INTERNET_OPTION_HANDLE_TYPE (INTERNET_HANDLE_TYPE_INTERNET, 4 bytes; a smaller buffer is
+/// ERROR_INSUFFICIENT_BUFFER, the length left alone). Other options and handles: FALSE.
 // provenance: wine-informed dlls/wininet/internet.c InternetQueryOptionA (LGPL-2.1-or-later)
 // Wine: dlls/wininet/internet.c:3276-3295 InternetQueryOptionA (a handle it doesn't know:
-// ERROR_INVALID_HANDLE, checked first), query_global_option:2920 (PROXY: no proxy).
+// ERROR_INVALID_HANDLE, checked first; a known one: its vtbl QueryOption),
+// APPINFO_QueryOption:1043-1051 (HANDLE_TYPE), query_global_option:2920 (PROXY: no proxy).
 #[win32_derive::dllexport]
 pub fn InternetQueryOptionA(
     ctx: &mut Context,
@@ -31,8 +35,10 @@ pub fn InternetQueryOptionA(
     lpdwBufferLength: u32,
 ) -> bool {
     if hInternet != 0 {
-        // No handle of ours exists (InternetOpen isn't implemented): Wine's get_handle_object
-        // finds none.
+        if sessions().iter().any(|(h, _)| *h == hInternet) {
+            return session_query_option(ctx, dwOption, lpBuffer, lpdwBufferLength);
+        }
+        // Not a handle of ours: Wine's get_handle_object finds none.
         log::warn!("InternetQueryOptionA({hInternet:#x}, option {dwOption}): no such handle");
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
@@ -62,6 +68,47 @@ pub fn InternetQueryOptionA(
     true
 }
 
+/// INTERNET_OPTION_HANDLE_TYPE.
+const INTERNET_OPTION_HANDLE_TYPE: u32 = 9;
+/// INTERNET_HANDLE_TYPE_INTERNET (an InternetOpen session).
+const INTERNET_HANDLE_TYPE_INTERNET: u32 = 1;
+
+/// InternetQueryOptionA on a session: INTERNET_OPTION_HANDLE_TYPE; other options are refused
+/// with ERROR_INTERNET_INVALID_OPTION and logged (Wine's APPINFO_QueryOption answers the user
+/// agent, the session's proxy and the connection options too, then falls back to the global
+/// options).
+// Wine: dlls/wininet/internet.c APPINFO_QueryOption:1043-1051 (*size < sizeof(ULONG):
+// ERROR_INSUFFICIENT_BUFFER; else *size = 4, INTERNET_HANDLE_TYPE_INTERNET), INET_QueryOption
+// -> query_global_option.
+fn session_query_option(ctx: &mut Context, option: u32, buffer: u32, size: u32) -> bool {
+    if size == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if option != INTERNET_OPTION_HANDLE_TYPE {
+        log::warn!("InternetQueryOptionA(session, option {option}): not supported");
+        crate::faked::hit_dyn(
+            "faked",
+            "wininet",
+            &format!("InternetQueryOptionA session option {option} (Wine answers some)"),
+        );
+        crate::kernel32::set_last_error(ERROR_INTERNET_INVALID_OPTION);
+        return false;
+    }
+    if ctx.memory.read::<u32>(size) < 4 || buffer == 0 {
+        // (Wine writes through a NULL buffer here; refused instead.)
+        crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    ctx.memory.write::<u32>(size, 4);
+    ctx.memory
+        .write::<u32>(buffer, INTERNET_HANDLE_TYPE_INTERNET);
+    true
+}
+
+/// INTERNET_FLAG_ASYNC.
+const INTERNET_FLAG_ASYNC: u32 = 0x1000_0000;
+
 const ERROR_INTERNET_NAME_NOT_RESOLVED: u32 = 12007;
 const ERROR_INTERNET_INCORRECT_HANDLE_TYPE: u32 = 12018;
 const INTERNET_OPEN_TYPE_PROXY: u32 = 3;
@@ -81,9 +128,13 @@ fn sessions() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
 
 /// InternetOpenA: a session handle (nothing is contacted, on Windows either).
 /// INTERNET_OPEN_TYPE_PROXY without a proxy name: NULL, ERROR_INVALID_PARAMETER. Last error 0
-/// on success.
+/// on success. dwFlags are ignored, logged: with INTERNET_FLAG_ASYNC, Wine's requests return
+/// ERROR_IO_PENDING and complete through the status callback; here they fail at once
+/// (offline) and no callback is made. INTERNET_FLAG_OFFLINE changes nothing (nothing is
+/// online).
 // Wine: dlls/wininet/internet.c InternetOpenA -> InternetOpenW (INTERNET_SetLastError(0);
-// INTERNET_OPEN_TYPE_PROXY && !lpszProxy: ERROR_INVALID_PARAMETER; then a WH_HINIT object)
+// INTERNET_OPEN_TYPE_PROXY && !lpszProxy: ERROR_INVALID_PARAMETER; then a WH_HINIT object
+// keeping dwFlags; INTERNET_FLAG_ASYNC: res_to_le / INTERNET_AsyncCall)
 #[win32_derive::dllexport]
 pub fn InternetOpenA(
     _ctx: &mut Context,
@@ -93,7 +144,22 @@ pub fn InternetOpenA(
     lpszProxyBypass: u32,
     dwFlags: u32,
 ) -> u32 {
-    let _ = (lpszAgent, lpszProxyBypass, dwFlags);
+    let _ = (lpszAgent, lpszProxyBypass);
+    if dwFlags & INTERNET_FLAG_ASYNC != 0 {
+        crate::faked::faked!(
+            kind: "flag",
+            "wininet",
+            "InternetOpenA: INTERNET_FLAG_ASYNC ignored (requests fail at once, offline; no status callback)"
+        );
+    }
+    if dwFlags & !INTERNET_FLAG_ASYNC != 0 {
+        log::warn!("InternetOpenA: dwFlags {dwFlags:#x} ignored");
+        crate::faked::faked!(
+            kind: "flag",
+            "wininet",
+            "InternetOpenA: dwFlags other than INTERNET_FLAG_ASYNC ignored"
+        );
+    }
     crate::kernel32::set_last_error(0);
     if dwAccessType == INTERNET_OPEN_TYPE_PROXY && lpszProxy == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);

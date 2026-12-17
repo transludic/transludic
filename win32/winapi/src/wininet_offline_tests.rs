@@ -62,3 +62,47 @@ fn offline_session() {
             .any(|(_, area, what, _)| *area == "wininet" && what.contains("InternetOpenUrlA"))
     );
 }
+
+// Review round 1 of crysk32d, finding 3. Wine: dlls/wininet/internet.c InternetQueryOptionA ->
+// APPINFO_QueryOption:1043-1051: a session answers INTERNET_OPTION_HANDLE_TYPE with
+// INTERNET_HANDLE_TYPE_INTERNET in 4 bytes; under 4 bytes, ERROR_INSUFFICIENT_BUFFER. Options
+// it doesn't answer here are refused through the faked registry, and InternetOpenA's ignored
+// dwFlags (INTERNET_FLAG_ASYNC, INTERNET_FLAG_OFFLINE) are logged there too.
+#[test]
+fn session_handle_options_and_flags() {
+    let mut ctx = crate::test_util::context();
+    let ctx = &mut ctx;
+    let (buf, len) = (0x2300, 0x2400);
+    let s = InternetOpenA(ctx, 0, 1, 0, 0, 0x1000_0000 | 0x0100_0000);
+    assert_ne!(s, 0);
+    ctx.memory.write::<u32>(buf, 0xdead_beef);
+    ctx.memory.write::<u32>(len, 8);
+    set_last_error(0xdead_beef);
+    assert!(InternetQueryOptionA(ctx, s, 9, buf, len));
+    assert_eq!(ctx.memory.read::<u32>(buf), 1);
+    assert_eq!(ctx.memory.read::<u32>(len), 4);
+    ctx.memory.write::<u32>(len, 3);
+    assert!(!InternetQueryOptionA(ctx, s, 9, buf, len));
+    assert_eq!(last(ctx), 122);
+    assert_eq!(ctx.memory.read::<u32>(len), 3);
+    ctx.memory.write::<u32>(len, 0x100);
+    assert!(!InternetQueryOptionA(ctx, s, 41, buf, len)); // INTERNET_OPTION_USER_AGENT
+    assert_eq!(last(ctx), 12009);
+    let faked = crate::faked::snapshot();
+    for want in [
+        "InternetQueryOptionA session option 41",
+        "INTERNET_FLAG_ASYNC ignored",
+        "dwFlags other than INTERNET_FLAG_ASYNC ignored",
+    ] {
+        assert!(
+            faked
+                .iter()
+                .any(|(_, area, what, _)| *area == "wininet" && what.contains(want)),
+            "{want}: {faked:?}"
+        );
+    }
+    assert!(InternetCloseHandle(ctx, s));
+    // Closed: no longer a handle of ours.
+    assert!(!InternetQueryOptionA(ctx, s, 9, buf, len));
+    assert_eq!(last(ctx), 6);
+}
