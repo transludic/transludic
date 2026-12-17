@@ -174,6 +174,7 @@ fn name_text(ctx: &Context, p: u32, wide: bool) -> String {
 const SYSTEM_CLASSES: &[&str] = &[
     "button",
     "combobox",
+    "combolbox",
     "edit",
     "listbox",
     "mdiclient",
@@ -195,7 +196,6 @@ const SYSTEM_CLASSES: &[&str] = &[
 /// user32's own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls. Their
 /// controls' messages do nothing, so registering one is logged (faked!).
 const STAND_IN_CLASSES: &[&str] = &[
-    "combolbox",
     "message",
     "ime",
     "msctls_statusbar32",
@@ -228,7 +228,7 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     if stand_in {
         crate::faked::faked!(
             "user32",
-            "a builtin class user32 doesn't model (ComboLBox, Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
+            "a builtin class user32 doesn't model (Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
         );
         log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
     }
@@ -247,7 +247,7 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     let (wndproc, wnd_extra) = if dialog {
         (super::dialog::def_dlg_proc_addr(ctx, false), DLGWINDOWEXTRA)
     } else {
-        (wndproc, 0)
+        (super::controls::class_proc(name).unwrap_or(wndproc), 0)
     };
     let Some(atom) = user_atom(name) else { return };
     // (A system class's module is user32's: Wine's builtin classes are registered for it.)
@@ -413,6 +413,9 @@ fn call_wndproc_unrecorded(
     // (The kind of the message that brought us here, if SendMessageA/W or DispatchMessageA/W
     // said: taken, so a send this procedure makes doesn't inherit it.)
     let kind = MSG_KIND.with(|k| k.take());
+    if let Some(r) = super::controls::dispatch(ctx, wndproc, hwnd, msg, w, l, kind) {
+        return r;
+    }
     if wndproc == 0 {
         // (DefWindowProc of the message's kind; W from inside winapi, as before.)
         return if kind == Some(false) {
@@ -963,6 +966,8 @@ pub fn create_window_ex(
     let (wndproc, unicode) = match super::dialog::builtin_dlg_proc(ctx, wndproc) {
         Some(kind) if kind == wide => (wndproc, wide),
         Some(_) => (super::dialog::def_dlg_proc_addr(ctx, wide), wide),
+        // (A modelled builtin control likewise: Wine's builtin winprocs have both kinds.)
+        None if super::controls::is_control_proc(wndproc) => (wndproc, wide),
         None => (wndproc, unicode),
     };
     // The window's menu: a window that isn't a child (WS_POPUP | WS_CHILD counts as not one)

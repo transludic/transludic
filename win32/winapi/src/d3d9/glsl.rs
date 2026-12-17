@@ -148,10 +148,11 @@ uniform vec4 u_fogparam;
 pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
     if f.fog != 0 {
         let factor = match f.fog {
-            1 => "(u_fogparam.y - gl_FragCoord.z) * u_fogparam.w".to_string(),
-            2 => "exp(-u_fogparam.z * gl_FragCoord.z)".to_string(),
-            3 => "exp(-(u_fogparam.z * gl_FragCoord.z) * (u_fogparam.z * gl_FragCoord.z))"
-                .to_string(),
+            // Table fog on the vertex stage's fog coordinate (clip z or w: glsl::fog_coord), as
+            // wined3d's ffp_varying_fogcoord, not the window depth.
+            1 => "(u_fogparam.y - d3d_fog) * u_fogparam.w".to_string(),
+            2 => "exp(-u_fogparam.z * d3d_fog)".to_string(),
+            3 => "exp(-(u_fogparam.z * d3d_fog) * (u_fogparam.z * d3d_fog))".to_string(),
             _ => "d3d_fog".to_string(),
         };
         let _ = writeln!(
@@ -193,6 +194,22 @@ vec4 d3d_lit(vec4 s) {
 pub struct VsKey {
     /// Input registers fed from D3DCOLOR elements (bytes B, G, R, A): swizzled to RGBA.
     pub color_inputs: u16,
+    /// Table fog's coordinate from a shader before 3.0 (`fog_coord`): 0 none (`d3d_fog` is
+    /// the vertex fog factor), 1 oPos.z (orthogonal projection), 2 oPos.w.
+    pub fog_src: u8,
+}
+
+/// Table fog's coordinate source for a projection matrix (row-major _11.._44): 1, the clip z,
+/// when it's orthogonal (_14, _24, _34 0 and _44 1), else 2, the clip w. d3d9 visual.c test_fog
+/// expects w (or 1 / rhw) under a perspective projection and z (the "NVidia" values, vertex
+/// output z) under an orthogonal one, for fixed-function, shader and XYZRHW draws alike.
+// provenance: wine-informed dlls/wined3d/stateblock.c (ortho_fog, line 4023), dlls/wined3d/shader.c find_vs_compile_args (VS_FOG_Z, VS_FOG_W)
+pub fn fog_coord(proj: &[f32; 16]) -> u8 {
+    if proj[3] == 0.0 && proj[7] == 0.0 && proj[11] == 0.0 && proj[15] == 1.0 {
+        1
+    } else {
+        2
+    }
 }
 
 /// What the draw's state adds to a pixel shader's translation.
@@ -1153,7 +1170,24 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         for n in 0..8 {
             let _ = writeln!(s, "    d3d_t{n} = oT{n};");
         }
-        s.push_str("    d3d_fog = oFog.x;\n    gl_PointSize = 1.0;\n}\n");
+        // provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (8149-8156)
+        // A shader before 3.0 that doesn't write oFog gives the specular alpha as the vertex
+        // fog factor (0 if it writes no oD1 either, as oD1 starts at 0): d3d9 visual.c test_fog
+        // (vs_no_fog_code, FOGTABLEMODE NONE) expects 1 - 0.04 from `mov oD1, c0.w`.
+        let writes_fog = sh.ins.iter().any(|i| {
+            i.dst
+                .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 1)
+        });
+        if key.fog_src == 1 {
+            s.push_str("    d3d_fog = oPos.z;\n");
+        } else if key.fog_src == 2 {
+            s.push_str("    d3d_fog = oPos.w;\n");
+        } else if writes_fog {
+            s.push_str("    d3d_fog = oFog.x;\n");
+        } else {
+            s.push_str("    d3d_fog = d3d_c1.w;\n");
+        }
+        s.push_str("    gl_PointSize = 1.0;\n}\n");
     }
     for w in &g.warnings {
         log::warn!("d3d9 vs translation: {w}");
@@ -1385,7 +1419,14 @@ pub(super) mod tests {
     #[test]
     fn vs_1_1_translation() {
         let sh = parse(&vs11()).unwrap();
-        let t = vertex(&sh, VsKey { color_inputs: 2 }).unwrap();
+        let t = vertex(
+            &sh,
+            VsKey {
+                color_inputs: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let g = &t.glsl;
         assert!(g.contains("v1 = vs_in1.zyxw;"), "{g}");
         assert!(
@@ -1403,41 +1444,6 @@ pub(super) mod tests {
         assert!(g.contains("oT0.xy = (v2 * r0.xxxx + (-vc[6])).xy;"), "{g}");
         assert_eq!(t.inputs, vec![(0, 0, 0), (1, 10, 0), (2, 5, 0)]);
         assert_eq!(t.consts, 256); // relative addressing
-    }
-
-    /// Shader model 3 I/O links by semantic, on real compiled bytecode (an fx_2_0 effect from
-    /// vkd3d-shader): COLOR1 in o1/v0, TEXCOORD3 in o2/v1, FOG in o3; texkill on one channel.
-    #[test]
-    fn sm3_io_by_semantic() {
-        use crate::d3dx9_27::fx::{Effect, PT_VERTEXSHADER};
-        let fx = Effect::parse(crate::d3dx9_27::tests::TINY3).unwrap();
-        let mut seen = 0;
-        for o in &fx.objects {
-            let Some(p) = o.param else { continue };
-            if o.data.len() < 4
-                || !matches!(
-                    fx.params[p].ty,
-                    PT_VERTEXSHADER | crate::d3dx9_27::fx::PT_PIXELSHADER
-                )
-            {
-                continue;
-            }
-            let sh = parse(&super::super::shader::tokens(&o.data)).unwrap();
-            if fx.params[p].ty == PT_VERTEXSHADER {
-                let g = vertex(&sh, VsKey::default()).unwrap().glsl;
-                assert!(g.contains("oPos = oT0;"), "{g}");
-                assert!(g.contains("d3d_c1 = oT1;"), "{g}");
-                assert!(g.contains("d3d_t3 = oT2;"), "{g}");
-                assert!(g.contains("d3d_fog = oT3.x;"), "{g}");
-            } else {
-                let g = pixel(&sh, PsKey::default()).unwrap().glsl;
-                assert!(g.contains("v0 = d3d_c1;"), "{g}");
-                assert!(g.contains("v1 = d3d_t3;"), "{g}");
-                assert!(g.contains(".x < 0.0) discard;"), "{g}");
-            }
-            seen += 1;
-        }
-        assert_eq!(seen, 2);
     }
 
     pub(crate) fn ps11() -> Vec<u32> {

@@ -398,3 +398,157 @@ fn get_dibits_bitfields_wide_and_narrow_fields_as_wine() {
         },
     );
 }
+
+/// Windows' 20 static colours (DEFAULT_PALETTE), red, green, blue: what Wine's
+/// test_GetDIBits reads with GetPaletteEntries(GetStockObject(DEFAULT_PALETTE)).
+const DEFAULT_PAL: [[u8; 3]; 20] = [
+    [0, 0, 0],
+    [0x80, 0, 0],
+    [0, 0x80, 0],
+    [0x80, 0x80, 0],
+    [0, 0, 0x80],
+    [0x80, 0, 0x80],
+    [0, 0x80, 0x80],
+    [0xc0, 0xc0, 0xc0],
+    [0xc0, 0xdc, 0xc0],
+    [0xa6, 0xca, 0xf0],
+    [0xff, 0xfb, 0xf0],
+    [0xa0, 0xa0, 0xa4],
+    [0x80, 0x80, 0x80],
+    [0xff, 0, 0],
+    [0, 0xff, 0],
+    [0xff, 0xff, 0],
+    [0, 0, 0xff],
+    [0xff, 0, 0xff],
+    [0, 0xff, 0xff],
+    [0xff, 0xff, 0xff],
+];
+
+/// The RGBQUAD (blue, green, red, 0) of `c`.
+fn quad([r, g, b]: [u8; 3]) -> [u8; 4] {
+    [b, g, r, 0]
+}
+
+/// Wine's test_GetDIBits (dlls/gdi32/tests/bitmap.c 2100-2390): a 16x16 image whose rows are
+/// white and black in turn (row 0 white), as a 1-bit device bitmap and as a device-depth one,
+/// read into bottom-up 1-, 4- and 8-bit DIBs with biClrUsed 37:
+/// - every read returns 16 lines and leaves biClrUsed 0;
+/// - 1 bit: black and white in the colour table, the rest of bmiColors untouched, the bits
+///   dib_bits_1 (bottom-up: the first row black); with DIB_PAL_COLORS and no bits the table is
+///   the WORDs 0 and 1 (2194/2300);
+/// - 4 bits: the default palette's entries 0-7 then 12-19, 7 and 12 swapped (2338);
+/// - 8 bits: its entries 0-9, then (i & 7) << 5, (i & 0x38) << 2, i & 0xc0, then 10-19 (2383).
+/// The 4- and 8-bit pixels (black 0, white 15 / 255) are the nearest table entries (Wine:
+/// dibdrv/primitives.c convert_to_4/8, rgb_to_pixel_colortable).
+#[test]
+fn get_dibits_palette_formats_as_wine() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::get_dibits_palette_formats_as_wine"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            // bmp_bits_1 (2-byte rows), then a device-depth copy.
+            let rows1: Vec<u8> = (0..16)
+                .flat_map(|y| [if y % 2 == 0 { 0xff } else { 0 }; 2])
+                .collect();
+            assert!(crate::guest::write_bytes(&mut ctx.memory, DATA, &rows1));
+            let mono = gdi32::CreateBitmap(ctx, 16, 16, 1, 1, DATA);
+            let deep = gdi32::CreateCompatibleBitmap(ctx, dc, 16, 16);
+            let rows32: Vec<u8> = (0..16)
+                .flat_map(|y| [if y % 2 == 0 { 0xff } else { 0 }; 64])
+                .collect();
+            assert!(crate::guest::write_bytes(&mut ctx.memory, DATA, &rows32));
+            assert_eq!(gdi32::SetBitmapBits(ctx, deep, 1024, DATA), 1024);
+            let colors = INFO + 40;
+            let mut dib_bits_1 = Vec::new();
+            for y in 0..16 {
+                dib_bits_1.extend_from_slice(&if y % 2 == 0 {
+                    [0; 4]
+                } else {
+                    [0xff, 0xff, 0, 0]
+                });
+            }
+            let table4: Vec<[u8; 3]> = (0..16)
+                .map(|i| {
+                    let e = match if i < 8 { i } else { i + 4 } {
+                        7 => 12,
+                        12 => 7,
+                        e => e,
+                    };
+                    DEFAULT_PAL[e]
+                })
+                .collect();
+            let table8: Vec<[u8; 3]> = (0..256usize)
+                .map(|i| match i {
+                    0..10 => DEFAULT_PAL[i],
+                    246.. => DEFAULT_PAL[i - 236],
+                    _ => {
+                        let i = i as u8;
+                        [(i & 7) << 5, (i & 0x38) << 2, i & 0xc0]
+                    }
+                })
+                .collect();
+            let set_used = |ctx: &mut Context| {
+                assert!(crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    INFO + 32,
+                    &37u32.to_le_bytes()
+                ));
+            };
+            for hbm in [mono, deep] {
+                // 1 bit.
+                header(ctx, INFO, 16, 16, 1, 0);
+                set_used(ctx);
+                assert!(crate::guest::fill(&mut ctx.memory, colors, 1024, 0xaa));
+                assert!(crate::guest::fill(&mut ctx.memory, BITS_OUT, 1024, 0xaa));
+                assert_eq!(GetDIBits(ctx, dc, hbm, 0, 16, BITS_OUT, INFO, 0), 16);
+                assert_eq!(ctx.memory.read::<u32>(INFO + 32), 0);
+                assert_eq!(ctx.memory.read::<u32>(INFO + 20), 64);
+                assert_eq!(
+                    ctx.memory.read::<[u8; 8]>(colors),
+                    [0, 0, 0, 0, 0xff, 0xff, 0xff, 0]
+                );
+                assert_eq!(ctx.memory.read::<[u8; 8]>(colors + 8), [0xaa; 8]);
+                assert_eq!(
+                    crate::guest::bytes(&ctx.memory, BITS_OUT, 64).unwrap(),
+                    &dib_bits_1[..]
+                );
+                // Its palette indices: no bits.
+                assert!(crate::guest::fill(&mut ctx.memory, colors, 1024, 0xaa));
+                GetDIBits(ctx, dc, hbm, 0, 0, 0, INFO, DIB_PAL_COLORS);
+                assert_eq!(ctx.memory.read::<[u16; 3]>(colors), [0, 1, 0xaaaa]);
+                // 4 bits.
+                header(ctx, INFO, 16, 16, 4, 0);
+                set_used(ctx);
+                assert!(crate::guest::fill(&mut ctx.memory, colors, 1024, 0xaa));
+                assert_eq!(GetDIBits(ctx, dc, hbm, 0, 16, BITS_OUT, INFO, 0), 16);
+                assert_eq!(ctx.memory.read::<u32>(INFO + 32), 0);
+                let got: Vec<u8> = crate::guest::bytes(&ctx.memory, colors, 64)
+                    .unwrap()
+                    .to_vec();
+                let want: Vec<u8> = table4.iter().flat_map(|&c| quad(c)).collect();
+                assert_eq!(got, want);
+                assert_eq!(
+                    crate::guest::bytes(&ctx.memory, BITS_OUT, 16).unwrap(),
+                    &[[0u8; 8], [0xff; 8]].concat()[..]
+                );
+                // 8 bits.
+                header(ctx, INFO, 16, 16, 8, 0);
+                set_used(ctx);
+                assert!(crate::guest::fill(&mut ctx.memory, colors, 1024, 0xaa));
+                assert_eq!(GetDIBits(ctx, dc, hbm, 0, 16, BITS_OUT, INFO, 0), 16);
+                assert_eq!(ctx.memory.read::<u32>(INFO + 32), 0);
+                let got: Vec<u8> = crate::guest::bytes(&ctx.memory, colors, 1024)
+                    .unwrap()
+                    .to_vec();
+                let want: Vec<u8> = table8.iter().flat_map(|&c| quad(c)).collect();
+                assert_eq!(got, want);
+                assert_eq!(
+                    crate::guest::bytes(&ctx.memory, BITS_OUT, 32).unwrap(),
+                    &[[0u8; 16], [0xff; 16]].concat()[..]
+                );
+            }
+        },
+    );
+}

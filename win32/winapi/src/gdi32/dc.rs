@@ -118,6 +118,99 @@ pub struct DC {
     pub(crate) bounds_enabled: bool,
     /// A metafile DC's recorder (CreateMetaFile, CreateEnhMetaFile: metafile.rs); None for others.
     pub(crate) meta: Option<Box<super::metafile::Recorder>>,
+    /// The states SaveDC kept, oldest first (`saved[n]` is the one level n + 1 saved).
+    pub(crate) saved: Vec<SavedState>,
+}
+
+/// What SaveDC keeps and RestoreDC brings back. Wine: dlls/win32u/dc.c NtGdiRestoreDC (the
+/// attributes, then the bitmap, brush, font and pen selected again). (The palette and the path
+/// aren't kept: SaveDC's faked! says so.)
+#[derive(Clone)]
+pub(crate) struct SavedState {
+    bitmap: (HBITMAP, Arc<Bitmap>),
+    pen: (HPEN, Pen),
+    rop2: R2,
+    poly_fill_mode: i32,
+    arc_direction: i32,
+    brush_org: POINT,
+    pos: POINT,
+    font: HGDIOBJ,
+    realized: Option<super::text::DcFont>,
+    text_color: u32,
+    bk_color: u32,
+    bk_mode: i32,
+    text_align: u32,
+    char_extra: i32,
+    break_extra: i32,
+    break_rem: i32,
+    mapping: super::Mapping,
+    stretch_mode: i32,
+    brush: HGDIOBJ,
+}
+
+impl DC {
+    /// SaveDC: the state the new level keeps.
+    pub(crate) fn save_state(&mut self) {
+        let s = SavedState {
+            bitmap: self.bitmap.clone(),
+            pen: self.pen.clone(),
+            rop2: self.rop2,
+            poly_fill_mode: self.poly_fill_mode,
+            arc_direction: self.arc_direction,
+            brush_org: self.brush_org,
+            pos: self.pos,
+            font: self.font,
+            realized: self.realized.clone(),
+            text_color: self.text_color,
+            bk_color: self.bk_color,
+            bk_mode: self.bk_mode,
+            text_align: self.text_align,
+            char_extra: self.char_extra,
+            break_extra: self.break_extra,
+            break_rem: self.break_rem,
+            mapping: self.mapping,
+            stretch_mode: self.stretch_mode,
+            brush: self.brush,
+        };
+        self.saved.push(s);
+    }
+
+    /// RestoreDC back to `level` (0: none left): the state level `level` + 1 saved comes back,
+    /// and the levels after it are gone. A saved bitmap, pen, brush or font that `live` says is
+    /// gone (deleted since SaveDC) isn't put back: the current one stays (Wine: dc.c
+    /// NtGdiRestoreDC selects the saved handles again, and selecting a deleted one fails).
+    pub(crate) fn restore_state(&mut self, level: usize, live: impl Fn(HGDIOBJ) -> bool) {
+        if let Some(s) = self.saved.get(level).cloned() {
+            if live(s.bitmap.0) {
+                self.bitmap = s.bitmap;
+            }
+            if live(s.pen.0) {
+                self.pen = s.pen;
+            }
+            self.rop2 = s.rop2;
+            self.poly_fill_mode = s.poly_fill_mode;
+            self.arc_direction = s.arc_direction;
+            self.brush_org = s.brush_org;
+            self.pos = s.pos;
+            if live(s.font) {
+                self.font = s.font;
+                self.realized = s.realized;
+            }
+            self.text_color = s.text_color;
+            self.bk_color = s.bk_color;
+            self.bk_mode = s.bk_mode;
+            self.text_align = s.text_align;
+            self.char_extra = s.char_extra;
+            self.break_extra = s.break_extra;
+            self.break_rem = s.break_rem;
+            self.mapping = s.mapping;
+            self.stretch_mode = s.stretch_mode;
+            if live(s.brush) {
+                self.brush = s.brush;
+            }
+        }
+        self.saved.truncate(level);
+    }
 }
 
 impl DC {
@@ -149,6 +242,7 @@ impl DC {
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
             meta: None,
+            saved: Vec::new(),
         }
     }
 
@@ -213,6 +307,10 @@ pub fn DeleteDC(ctx: &mut Context, hdc: HDC) -> bool {
     if !own.is_null() && !gdi.dcs.iter().any(|(_, d)| d.bitmap.0 == own) {
         gdi.objects.remove(own);
     }
+    drop(gdi);
+    // Wine: dc.c free_dc_ptr's GDI_dec_ref_count of its objects: deletions DeleteObject
+    // deferred while this DC had them selected happen now.
+    super::reap_deferred_deletes(ctx);
     true
 }
 
@@ -789,7 +887,10 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
     let Some(dc) = state.dcs.get(hdc) else {
         return COLORREF(0xffff_ffff); // CLR_INVALID
     };
-    let (bitmap, rop2, bk, display) = (dc.bitmap().clone(), dc.rop2, dc.bk_color, dc.display);
+    // A window DC got before the host window (user32 new_window_dc) has the placeholder bitmap
+    // without pixels but stands for the window's part of the 32-bit screen, as a display DC.
+    let display = dc.display || (dc.hwnd != 0 && dc.bitmap().pixels == 0);
+    let (bitmap, rop2, bk) = (dc.bitmap().clone(), dc.rop2, dc.bk_color);
     let p = dc.mapping.lp_to_dp(POINT { x, y });
     drop(state);
     let rect = crate::RECT {
@@ -816,14 +917,20 @@ pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) ->
         });
     }
     if bitmap.pixels == 0 {
-        // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here whose 1x1
-        // bitmap has no pixels behind it: nothing to draw into (Wine draws on the screen).
+        // A memory DC (no window)'s 1x1 default bitmap has no pixels behind it here: nothing to draw
+        // into, but the answer is still the colour its pixel gets (Wine: dibdrv_SetPixel
+        // answers get_pixel_color then pixel_to_colorref first): black or white, the nearer.
         crate::faked::faked!(
             "gdi32",
-            "SetPixel into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            "SetPixel into a bitmap without pixels (a new memory DC's 1x1 default): nothing drawn"
         );
-        let [r, g, b] = color.to_rgb();
-        return COLORREF::from_rgb(r, g, b);
+        return super::fill::pixel_color(hdc, &bitmap, color.0, bk, false).map_or_else(
+            || {
+                let [r, g, b] = color.to_rgb();
+                COLORREF::from_rgb(r, g, b)
+            },
+            |pixel| super::fill::pixel_to_colorref(&bitmap, pixel),
+        );
     }
     let Some(pixel) = super::fill::pixel_color(hdc, &bitmap, color.0, bk, false) else {
         crate::faked::faked!(

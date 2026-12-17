@@ -2649,10 +2649,24 @@ pub mod IDirectSoundBuffer {
             // Wine: buffer.c hands a secondary CTRL3D buffer its IDirectSound3DBuffer;
             // primary.c hands the primary buffer the device's IDirectSound3DListener.
             Some("IID_IDirectSound3DBuffer") => {
-                let is_3d = lock()
-                    .buffers
-                    .get(&this)
-                    .is_some_and(|b| !b.primary && b.caps_flags.contains(DSBCAPS_FLAGS::CTRL3D));
+                let (live, is_3d) = {
+                    let state = lock();
+                    let b = state.buffers.get(&this);
+                    (
+                        b.is_some(),
+                        b.is_some_and(|b| {
+                            !b.primary && b.caps_flags.contains(DSBCAPS_FLAGS::CTRL3D)
+                        }),
+                    )
+                };
+                // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
+                // Wine: buffer.c:920-928 (no DSBCAPS_CTRL3D: E_NOINTERFACE) and primary.c (the
+                // primary buffer has none): Wine's answers for a live buffer, not fakes (issue
+                // 1985); a `this` that isn't one stays a logged refusal.
+                if live && !is_3d {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return 0x8000_4002; // E_NOINTERFACE
+                }
                 (is_3d
                     && dsound8_has(
                         unsafe {
@@ -2680,7 +2694,18 @@ pub mod IDirectSoundBuffer {
                 .then(|| crate::dsound8::IDirectSoundNotify::of_buffer(ctx, this))
             }
             Some("IID_IDirectSound3DListener") => {
-                let primary = lock().buffers.get(&this).is_some_and(|b| b.primary);
+                let (live, primary) = {
+                    let state = lock();
+                    let b = state.buffers.get(&this);
+                    (b.is_some(), b.is_some_and(|b| b.primary))
+                };
+                // Wine: buffer.c:930-933: a secondary buffer has no listener (E_NOINTERFACE),
+                // Wine's answer for a live buffer, not a fake (issue 1985); a `this` that isn't
+                // one stays a logged refusal.
+                if live && !primary {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return 0x8000_4002; // E_NOINTERFACE
+                }
                 (primary
                     && dsound8_has(
                         unsafe {
@@ -2722,12 +2747,14 @@ pub mod IDirectSoundBuffer {
             // The primary buffer is the device's: released to 0 it stays, and an AddRef
             // after that counts from 0 again (Wine: dlls/dsound/primary.c
             // PrimaryBufferImpl_Release, which only drops the device's reference count).
-            // A buffer whose IDirectSound3DBuffer is still referenced lives on (Wine's
-            // numIfaces: buffer.c IDirectSoundBufferImpl_Release, sound3d.c:419-430).
+            // A buffer whose IDirectSound3DBuffer, IDirectSoundNotify or IKsPropertySet is
+            // still referenced lives on (Wine's numIfaces: buffer.c
+            // IDirectSoundBufferImpl_Release, sound3d.c:419-430, IKsPropertySetImpl_AddRef).
             if buffer.refs > 0
                 || buffer.primary
                 || crate::dsound8::IDirectSound3DBuffer::holds(this)
                 || crate::dsound8::IDirectSoundNotify::holds(this)
+                || crate::dsound_propset::holds(this)
             {
                 return buffer.refs;
             }
@@ -2745,6 +2772,7 @@ pub mod IDirectSoundBuffer {
     fn destroy(ctx: &mut Context, state: &mut State, this: u32) {
         crate::dsound8::IDirectSound3DBuffer::forget(this);
         crate::dsound8::IDirectSoundNotify::forget(this);
+        crate::dsound_propset::forget(this);
         device::forget_buffer(this);
         if let Some(buffer) = state.buffers.remove(&this) {
             if crate::bot::on() {
@@ -2805,6 +2833,7 @@ pub mod IDirectSoundBuffer {
             .is_some_and(|b| b.refs == 0 && !b.primary)
             && !crate::dsound8::IDirectSound3DBuffer::holds(this)
             && !crate::dsound8::IDirectSoundNotify::holds(this)
+            && !crate::dsound_propset::holds(this)
         {
             destroy(ctx, &mut state, this);
             drop(state);
@@ -4251,6 +4280,11 @@ mod dsound_ending_tests;
 /// Whether `buffer` is the primary buffer.
 pub(crate) fn is_primary(buffer: u32) -> bool {
     lock().buffers.get(&buffer).is_some_and(|b| b.primary)
+}
+
+/// Whether `buffer` is a live (not yet destroyed) buffer.
+pub(crate) fn is_buffer(buffer: u32) -> bool {
+    lock().buffers.contains_key(&buffer)
 }
 
 /// Whether `buffer` is a live buffer created with `flags`.

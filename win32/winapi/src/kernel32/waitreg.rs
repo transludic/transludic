@@ -25,10 +25,14 @@ const WAIT_OBJECT_1: u32 = 1;
 const WAIT_TIMEOUT: u32 = 0x102;
 const WAIT_FAILED: u32 = 0xffff_ffff;
 const WT_EXECUTEONLYONCE: u32 = 8;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const INFINITE: u32 = u32::MAX;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+/// GetStdHandle's console handles (console.rs), which name no object.
+const STD_PSEUDO_FIRST: u32 = 0xF11E_0001;
+const STD_PSEUDO_LAST: u32 = 0xF11E_0003;
 
 /// SignalObjectAndWait: signal `hObjectToSignal` (SetEvent an event, ReleaseMutex a mutex,
 /// ReleaseSemaphore(1) a semaphore) and wait on `hObjectToWaitOn`, as one call. The wait
@@ -86,16 +90,19 @@ struct Wait {
     cancel: HANDLE,
     /// The wait thread's id (set by the thread before its first wait).
     thread_id: AtomicU32,
-    /// Whether the wait was unregistered and whether a callback is running, decided together:
-    /// the thread starts a callback only if not cancelled, and UnregisterWait cancels and sees a
-    /// running callback under the same lock (Wine's TpSetWait(NULL) then the pending and
-    /// running callback counts, RtlDeregisterWaitEx).
+    /// Whether the wait was unregistered and whether a callback is granted, decided together:
+    /// as its wait returns, the thread grants a callback only if the wait isn't cancelled yet,
+    /// and UnregisterWait cancels and sees a granted callback under the same lock, without
+    /// waiting for the thread (Wine's TpSetWait(NULL), then RtlDeregisterWaitEx's pending and
+    /// running callback counts).
     state: std::sync::Mutex<WaitState>,
 }
 
 #[derive(Default)]
 struct WaitState {
     cancelled: bool,
+    /// A callback was granted (the wait was satisfied or timed out before any cancel) and
+    /// hasn't returned.
     running: bool,
 }
 
@@ -129,7 +136,8 @@ fn find(h: u32) -> Option<Arc<Wait>> {
 /// `dwMilliseconds` pass without it (TRUE; INFINITE never times out), once with
 /// WT_EXECUTEONLYONCE; its handle, for UnregisterWait. STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and
 /// STD_ERROR_HANDLE stand for the standard handles. The handle isn't checked: NULL is a wait
-/// that never fires, and another handle that can't be waited on only times out. A thread that
+/// that never fires, and another handle that can't be waited on (or opened without SYNCHRONIZE)
+/// only times out. A thread that
 /// can't start is NULL with ERROR_NOT_ENOUGH_MEMORY. The other WT_ flags (which pool thread
 /// runs the callback) change nothing here: every wait has its own thread.
 // Wine: dlls/kernelbase/sync.c RegisterWaitForSingleObjectEx (normalize_std_handle) ->
@@ -215,10 +223,43 @@ fn register_wait(
         );
     }
     // What the thread waits on besides its cancel event, and for how long.
+    // A handle opened without SYNCHRONIZE (OpenMutex(GENERIC_READ | GENERIC_WRITE)): its wait
+    // fails with ERROR_ACCESS_DENIED, so the object is never seen signalled and only the timeout
+    // fires; the check is on the guest's handle, before it is resolved to the object's own.
+    // Wine: TpSetWait duplicates it with DUPLICATE_SAME_ACCESS, waitqueue_thread_proc's
+    // NtWaitForMultipleObjects fails (server/thread.c get_handle_obj(handle, SYNCHRONIZE)) and
+    // only its timeout check, made before the wait, ever fires it.
+    let no_sync = lock()
+        .objects
+        .alias_access(hObject)
+        .is_some_and(|a| a & SYNCHRONIZE == 0);
     let (object, ms) = if hObject.is_null() {
         (None, INFINITE)
+    } else if no_sync {
+        log::warn!(
+            "RegisterWaitForSingleObjectEx({:#x}): opened without SYNCHRONIZE; only the timeout fires (as Wine)",
+            hObject.to_raw()
+        );
+        (None, dwMilliseconds)
     } else if super::event::waitable(hObject) {
-        (Some(hObject), dwMilliseconds)
+        // The registration's own reference to the object, on its own handle (not an alias the
+        // guest may close), held until the thread ends: closing the guest's handle meanwhile
+        // doesn't end the object under the wait. Wine: dlls/ntdll/threadpool.c
+        // TpSetWait -> NtDuplicateObject(DUPLICATE_SAME_ACCESS) of the wait's handle (issue 1989).
+        let own = lock().objects.resolve(hObject);
+        super::add_ref(own);
+        (Some(own), dwMilliseconds)
+    } else if lock().objects.get(hObject).is_some()
+        || (STD_PSEUDO_FIRST..=STD_PSEUDO_LAST).contains(&hObject.to_raw())
+    {
+        // A file, pipe, mailslot or console handle: Windows signals these (an I/O completing,
+        // console input pending); here nothing can wait on them (issue 1988).
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "RegisterWaitForSingleObjectEx: a file, pipe or console handle is never signalled; only the timeout fires"
+        );
+        (None, dwMilliseconds)
     } else {
         log::warn!(
             "RegisterWaitForSingleObjectEx({:#x}): not a waitable object; only the timeout fires (as Wine)",
@@ -276,14 +317,41 @@ fn register_wait(
         // The cancel event first: an object that stays signalled can't hide it.
         let handles: Vec<HANDLE> = std::iter::once(w.cancel).chain(object).collect();
         loop {
+            if w.state().cancelled {
+                break;
+            }
             let r = super::event::wait_handles(ctx, &handles, false, ms);
+            // A satisfied wait (the object claimed: an auto-reset event reset, a mutex owned) or
+            // a timeout grants its callback here, unless UnregisterWait came first: a callback
+            // granted before it still runs, and UnregisterWait reports ERROR_IO_PENDING (issue
+            // 1987); one that comes out of its wait after it is dropped, the object consumed.
+            // Wine: dlls/ntdll/threadpool.c waitqueue_thread_proc submits a signalled wait only
+            // if its update_serial still matches (TpSetWait(NULL) changes it), under
+            // waitqueue.cs, as TpSetWait takes it; RtlDeregisterWaitEx counts what was
+            // submitted.
+            let granted = matches!(r, WAIT_OBJECT_1 | WAIT_TIMEOUT);
+            {
+                let mut s = w.state();
+                if s.cancelled {
+                    break;
+                }
+                s.running = granted;
+            }
+            #[cfg(test)]
+            if let Some(f) = *AFTER_WAIT.lock().unwrap() {
+                f(ctx);
+            }
             let fired = match r {
-                WAIT_OBJECT_0 => break, // unregistered
+                // Unregistered: also reached with cancelled false when the guest signals or
+                // closes the returned wait handle, which is the cancel event itself (a stale
+                // WAITS entry is left).
+                WAIT_OBJECT_0 => break,
                 WAIT_OBJECT_1 => 0u32,
                 WAIT_TIMEOUT => 1,
                 _ => {
-                    // WAIT_FAILED (the object closed under the wait: Wine waits on a duplicate
-                    // of the handle and goes on) or WAIT_ABANDONED_0 + 1 (an abandoned mutex).
+                    // WAIT_FAILED (not expected: the registration holds the object, waited on
+                    // through a handle with full access) or WAIT_ABANDONED_0 + 1 (an abandoned
+                    // mutex).
                     crate::faked::faked!(
                         kind: "differs",
                         "kernel32",
@@ -296,31 +364,35 @@ fn register_wait(
                     break;
                 }
             };
-            {
-                let mut s = w.state();
-                if s.cancelled {
-                    break;
-                }
-                s.running = true;
-            }
             let f = ctx.indirect32(Callback);
             ctx.call_guest(f, &[Context_, fired]);
             w.state().running = false;
             if once {
                 break;
             }
+            // An object that stays signalled satisfies the next wait at once, without handing
+            // over the turn: let a waiting thread run between callbacks, as the time slice
+            // would (issue 1986). (No state lock is held here.)
+            crate::gil::yield_now();
+        }
+        if let Some(o) = object {
+            super::event::close(o);
         }
         super::event::close(w.cancel);
     });
     if thread.is_null() {
         // Nothing will wait: no handle (create_thread set ERROR_NOT_ENOUGH_MEMORY), and both
-        // references to the cancel event go, with its registration, and `out` is as it was.
+        // references to the cancel event go, with its registration, as does the one taken on the
+        // object, and `out` is as it was.
         waits().retain(|(k, _)| *k != cancel.to_raw());
         if let Some((out, old)) = saved {
             crate::guest::write_user(&mut ctx.memory, out, &old);
         }
         super::event::close(cancel);
         super::event::close(cancel);
+        if let Some(o) = object {
+            super::event::close(o);
+        }
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return HANDLE::null();
     }
@@ -332,6 +404,11 @@ fn register_wait(
 /// Tests: run at the top of each wait thread (to install its ON_CALLBACK).
 #[cfg(test)]
 pub(super) static TEST_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// Tests: run on the wait thread as each wait returns, before its result is acted on.
+#[cfg(test)]
+pub(super) static AFTER_WAIT: std::sync::Mutex<Option<fn(&mut Context)>> =
+    std::sync::Mutex::new(None);
 
 /// Tests: whether registered wait `h`'s callback isn't running.
 #[cfg(test)]
@@ -345,11 +422,11 @@ pub(super) fn registered() -> usize {
     waits().len()
 }
 
-/// UnregisterWait: end the registered wait `WaitHandle`; no callback starts after it. TRUE,
-/// or, while its callback runs on another thread, FALSE with ERROR_IO_PENDING (the wait still
-/// ends once the callback returns); a handle that isn't a registered wait is FALSE with
-/// ERROR_INVALID_HANDLE. From the callback itself: TRUE (Windows; Wine's test marks it
-/// todo_wine).
+/// UnregisterWait: end the registered wait `WaitHandle`, without waiting for its thread; no
+/// callback is granted after it. TRUE, or, while a callback granted before it is pending or
+/// running on another thread, FALSE with ERROR_IO_PENDING (the wait still ends once the
+/// callback returns); a handle that isn't a registered wait is FALSE with ERROR_INVALID_HANDLE.
+/// From the callback itself: TRUE (Windows; Wine's test marks it todo_wine).
 // Wine: dlls/kernel32/sync.c UnregisterWait -> dlls/ntdll/threadpool.c RtlDeregisterWait
 // (TpSetWait(NULL), then STATUS_PENDING while a callback is pending or running);
 // kernel32/tests/thread.c test_RegisterWaitForSingleObject (UnregisterWait(NULL):
@@ -361,13 +438,18 @@ pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
         return false;
     };
     waits().retain(|(k, _)| *k != WaitHandle);
-    let busy = {
+    let own_thread = wait.thread_id.load(Ordering::Acquire) == ctx.thread_id;
+    // A callback granted as the wait is cancelled (decided under the same lock: the thread
+    // grants none after this). Nothing here waits for the thread, which may be held anywhere
+    // (a timer callback run inside its wait, a TerminateThread).
+    let was_running = {
         let mut s = wait.state();
         s.cancelled = true;
-        s.running && wait.thread_id.load(Ordering::Acquire) != ctx.thread_id
+        s.running
     };
     // (The thread's own reference keeps the event while it runs.)
     super::SetEvent(ctx, wait.cancel);
+    let busy = !own_thread && was_running;
     super::event::close(wait.cancel);
     if busy {
         set_last_error(ERROR_IO_PENDING);

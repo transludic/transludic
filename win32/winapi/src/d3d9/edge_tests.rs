@@ -289,6 +289,25 @@ fn desktop_mode_is_desktop_window() {
     assert!(MODES.iter().filter(|&&(mw, mh)| mw < w && mh < h).count() >= 4);
 }
 
+/// RasterCaps WFOG and ZFOG on GL, whose table fog goes by w under a perspective projection, as
+/// Wine reports (dlls/wined3d/directx.c wined3d_get_device_caps); ZFOG only on WebGPU, whose
+/// table fog goes by the window z (raster_caps). The device's caps are GL's here.
+#[test]
+fn raster_caps_wfog_on_gl_only() {
+    const ZFOG: u32 = 0x0020_0000;
+    assert_eq!(
+        raster_caps(false) & (RASTERCAPS_WFOG | ZFOG),
+        RASTERCAPS_WFOG | ZFOG
+    );
+    assert_eq!(raster_caps(true) & (RASTERCAPS_WFOG | ZFOG), ZFOG);
+    assert!(!backend::webgpu(), "tests run on the GL backend");
+    let mut ctx = context();
+    let at = 0x2000;
+    device_caps(&mut ctx, at);
+    assert_eq!(ctx.memory.read::<u32>(at + 9 * 4), raster_caps(false));
+    assert_ne!(ctx.memory.read::<u32>(at + 9 * 4) & RASTERCAPS_WFOG, 0);
+}
+
 /// Direct3DCreate9Ex isn't available (Wine's dlls/d3d9/tests/d3d9ex.c accepts
 /// D3DERR_NOTAVAILABLE and skips): the result and a null object, no IDirect3D9Ex.
 #[test]

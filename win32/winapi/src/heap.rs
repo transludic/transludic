@@ -887,15 +887,25 @@ impl FreeList {
                 cur = n.addr.wrapping_add(n.size);
             }
             // A binned free block right after the free space: back into the list (it coalesces
-            // with what's before it) and look again.
-            let binned = self.bins.iter_mut().find_map(|(&s, v)| {
-                let before = v.len();
-                v.retain(|&a| a != cur);
-                (v.len() != before).then_some(s)
-            });
-            let Some(s) = binned else {
+            // with what's before it) and look again. A binned block's header is its size |
+            // BINNED (free), so only that size's bin is searched; the word at `cur` may be no
+            // header at all (a segment's end), so the block must be found in the bin too.
+            if self.bins.is_empty() {
+                return false;
+            }
+            let header = mem.read::<u32>(cur);
+            if header & BINNED == 0 {
+                return false;
+            }
+            let s = header & !BINNED;
+            let Some(bin) = self.bins.get_mut(&s) else {
                 return false;
             };
+            let Some(pos) = bin.iter().position(|&a| a == cur) else {
+                return false;
+            };
+            // (Order kept: alloc pops the most recently freed block.)
+            bin.remove(pos);
             mem.write::<u32>(cur, s);
             self.release(mem, cur);
         }

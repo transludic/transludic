@@ -61,8 +61,8 @@ fn stem(name: &str) -> String {
 }
 
 /// Tests: make `mods` the program's modules, none loaded yet.
-#[cfg(test)]
-pub(crate) fn set_modules_for_tests(mods: &[&'static ModuleData]) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn set_modules_for_tests(mods: &[&'static ModuleData]) {
     *MODULES.lock().unwrap() = mods
         .iter()
         .map(|&data| Module {
@@ -661,8 +661,9 @@ pub fn run(
     crate::stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
-        crate::gil::yield_now();
+        crate::gil::spin();
     });
+    crate::gil::install();
     runtime::interrupt::set_max_depth(max_call_depth());
     // The page reports how much of the guest memory the program uses (telemetry).
     host::host().guest_top(&runtime::GUEST_TOP);

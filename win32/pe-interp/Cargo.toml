@@ -10,9 +10,11 @@ edition = "2024"
 
 [dependencies]
 envvar = { path = "../../envvar" }
+exe = { path = "../../exe" }
 log = "0.4"
 runtime = { path = "../../runtime" }
-winapi = { path = "../winapi", features = ["builtin-table"] }
+# The facade over winapi's crates (win32/winapi_facade), named `winapi` as before.
+winapi = { package = "winapi_facade", path = "../winapi_facade", features = ["builtin-table"] }
 
 [features]
 # The runtime's x64 feature: the XMM registers, so the interpreter runs SSE (programs tc

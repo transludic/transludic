@@ -91,6 +91,7 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     if ppv != 0
         && riid != 0
         && guid(ctx, riid) == IID_IDIRECTSOUNDBUFFER8
+        && dsound::is_buffer(this)
         && !dsound::is_primary(this)
     {
         dsound::IDirectSoundBuffer::AddRef(ctx, this);
@@ -100,14 +101,16 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     dsound::IDirectSoundBuffer::QueryInterface(ctx, this, riid, ppv)
 }
 
-/// QueryInterface of an interface a buffer handed out (3D, notify): as that buffer's own, by the
-/// vtable it has: a DirectSoundCreate8 buffer's (IDirectSoundBuffer8 granted), else a
-/// DirectSoundCreate one's (IDirectSoundBuffer8 refused: its vtable has 21 slots). Issue 0933:
-/// the 3D interface always answered as DS8, the notify interface always as DS1.
+/// QueryInterface of an interface a buffer handed out (3D, notify, IKsPropertySet): as that
+/// buffer's own, by the vtable it has: a DirectSoundCreate8 buffer's (IDirectSoundBuffer8
+/// granted), else a DirectSoundCreate one's (IDirectSoundBuffer8 refused: its vtable has 21
+/// slots). Those interfaces keep their buffer alive while referenced; a destroyed buffer gets no
+/// IDirectSoundBuffer8 (buffer_query checks it is live). Issue 0933: the 3D interface always
+/// answered as DS8, the notify interface always as DS1; issue 1984: IKsPropertySet as DS1.
 // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_QueryInterface, buffer.c
 // IDirectSoundNotifyImpl_QueryInterface (both the buffer's QueryInterface)
 // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_QueryInterface
-fn query_as_buffer(ctx: &mut Context, buffer: u32, riid: u32, ppv: u32) -> u32 {
+pub(crate) fn query_as_buffer(ctx: &mut Context, buffer: u32, riid: u32, ppv: u32) -> u32 {
     let ds8 = unsafe { *std::ptr::addr_of!(IDirectSoundBuffer8::VTABLE) };
     let is_ds8 = ds8 != 0 && crate::Ptr::<u32>::new(buffer).read(&ctx.memory) == Some(ds8);
     if is_ds8 {
@@ -2476,3 +2479,7 @@ mod dsound8_primary_qi_tests;
 #[cfg(test)]
 #[path = "dsound8_acquire_tests.rs"]
 mod dsound8_acquire_tests;
+
+#[cfg(test)]
+#[path = "dsound8_crysis_tests.rs"]
+mod dsound8_crysis_tests;

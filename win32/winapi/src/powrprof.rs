@@ -135,6 +135,91 @@ pub fn CallNtPowerInformation(
     }
 }
 
+/// GetActivePwrScheme, ReadProcessorPwrScheme, SetActivePwrScheme, WriteProcessorPwrScheme:
+/// no power schemes (there is no power-policy store): FALSE with Wine's errors,
+/// ERROR_FILE_NOT_FOUND for the three that read or select a scheme and
+/// ERROR_CALL_NOT_IMPLEMENTED for writing one. Windows has schemes: logged through faked.rs.
+// Wine: dlls/powrprof/powrprof.c GetActivePwrScheme, ReadProcessorPwrScheme,
+// SetActivePwrScheme (FIXME stubs: SetLastError(ERROR_FILE_NOT_FOUND), FALSE) and
+// WriteProcessorPwrScheme (ERROR_CALL_NOT_IMPLEMENTED, FALSE)
+fn no_scheme(error: u32) -> bool {
+    crate::kernel32::set_last_error(error);
+    false
+}
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+
+#[win32_derive::dllexport]
+pub fn GetActivePwrScheme(_ctx: &mut Context, puiID: u32) -> bool {
+    let _ = puiID;
+    crate::faked::faked!(kind: "differs", "powrprof", "GetActivePwrScheme: no power schemes (FALSE, ERROR_FILE_NOT_FOUND, as Wine)");
+    no_scheme(ERROR_FILE_NOT_FOUND)
+}
+
+#[win32_derive::dllexport]
+pub fn ReadProcessorPwrScheme(
+    _ctx: &mut Context,
+    uiID: u32,
+    pMachineProcessorPowerPolicy: u32,
+) -> bool {
+    let _ = (uiID, pMachineProcessorPowerPolicy);
+    crate::faked::faked!(kind: "differs", "powrprof", "ReadProcessorPwrScheme: no power schemes (FALSE, ERROR_FILE_NOT_FOUND, as Wine)");
+    no_scheme(ERROR_FILE_NOT_FOUND)
+}
+
+#[win32_derive::dllexport]
+pub fn SetActivePwrScheme(
+    _ctx: &mut Context,
+    uiID: u32,
+    lpGlobalPowerPolicy: u32,
+    lpPowerPolicy: u32,
+) -> bool {
+    let _ = (uiID, lpGlobalPowerPolicy, lpPowerPolicy);
+    crate::faked::faked!(kind: "differs", "powrprof", "SetActivePwrScheme: no power schemes (FALSE, ERROR_FILE_NOT_FOUND, as Wine)");
+    no_scheme(ERROR_FILE_NOT_FOUND)
+}
+
+#[win32_derive::dllexport]
+pub fn WriteProcessorPwrScheme(
+    _ctx: &mut Context,
+    ID: u32,
+    pMachineProcessorPowerPolicy: u32,
+) -> bool {
+    let _ = (ID, pMachineProcessorPowerPolicy);
+    crate::faked::faked!(kind: "differs", "powrprof", "WriteProcessorPwrScheme: no power schemes (FALSE, ERROR_CALL_NOT_IMPLEMENTED, as Wine)");
+    no_scheme(ERROR_CALL_NOT_IMPLEMENTED)
+}
+
+#[cfg(test)]
+mod scheme_tests {
+    use super::*;
+
+    // Wine: dlls/powrprof/powrprof.c (the scheme calls' FALSE and last errors).
+    #[test]
+    fn no_power_schemes() {
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        let err = |ctx: &mut Context| crate::kernel32::GetLastError(ctx);
+        assert!(!GetActivePwrScheme(ctx, 0x2000));
+        assert_eq!(err(ctx), 2);
+        assert!(!ReadProcessorPwrScheme(ctx, 0, 0x2000));
+        assert_eq!(err(ctx), 2);
+        assert!(!SetActivePwrScheme(ctx, 0, 0, 0));
+        assert_eq!(err(ctx), 2);
+        assert!(!WriteProcessorPwrScheme(ctx, 0, 0x2000));
+        assert_eq!(err(ctx), 120);
+        let snap = crate::faked::snapshot();
+        assert_eq!(
+            snap.iter()
+                .filter(|(k, a, _, _)| *k == "differs" && *a == "powrprof")
+                .count(),
+            4,
+            "{snap:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

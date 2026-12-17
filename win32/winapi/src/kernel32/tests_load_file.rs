@@ -201,13 +201,17 @@ fn dll_file_not_an_image_is_bad_format() {
     );
 }
 
-/// A DLL file whose ImageBase is taken and that has relocations is refused: faked "LoadLibrary
-/// of a DLL file whose ImageBase is taken and that has relocations" (relocating isn't done;
-/// Windows and Wine relocate it). Here ImageBase 0x10000000 lies past the 4 MiB of memory.
+/// A DLL file whose ImageBase is taken (here 0x10000000 lies past the 4 MiB of memory) loads
+/// elsewhere, its base relocations applied (Windows and Wine relocate it; tests_load_imports
+/// checks relocated values). Its relocation directory here is empty.
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_image (a taken base: map elsewhere, relocate)
 #[test]
-fn dll_file_needing_relocation_is_refused() {
+fn dll_file_whose_base_is_taken_loads_elsewhere() {
     in_own_process(
-        concat!(module_path!(), "::dll_file_needing_relocation_is_refused"),
+        concat!(
+            module_path!(),
+            "::dll_file_whose_base_is_taken_loads_elsewhere"
+        ),
         || {
             let mut image = dll_image();
             let oh = 0x40 + 24;
@@ -215,8 +219,11 @@ fn dll_file_needing_relocation_is_refused() {
             set32(&mut image, oh + 96 + 40, 0x1000); // .reloc RVA
             let (mut ctx, dir) = setup("winapi-k32loadreloc", image);
             put_a(&mut ctx, 0x1000, b"1\\winetestdll.dll\0");
-            assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0x1000)), 0);
-            assert_eq!(last_error(), 8);
+            let m = LoadLibraryA(&mut ctx, Ptr::new(0x1000));
+            assert_ne!(m, 0, "failed to load err {}", last_error());
+            assert_ne!(m, 0x1000_0000);
+            assert_eq!(ctx.memory.read::<u16>(m), 0x5a4d); // "MZ" at the module's base
+            assert!(FreeLibrary(&mut ctx, m));
             let _ = std::fs::remove_dir_all(&dir);
         },
     );

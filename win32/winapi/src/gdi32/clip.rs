@@ -53,6 +53,11 @@ fn to_device(hdc: HDC, p: POINT) -> Option<POINT> {
 /// The box is returned in logical units (dp_to_lp).
 #[win32_derive::dllexport]
 pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
+    // A WMF DC isn't a device context to win32u (NtGdiGetAppClipBox: get_dc_ptr fails): ERROR,
+    // the rectangle untouched.
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf) {
+        return gdi32::RGN_ERROR;
+    }
     let Some(v) = vis_rect(hdc) else {
         return gdi32::RGN_ERROR;
     };
@@ -185,9 +190,9 @@ pub(crate) fn forget_dc_levels(hdc: HDC) {
     gdi32::forget_dc_clip(hdc);
 }
 
-/// Wine: dlls/win32u/dc.c NtGdiSaveDC: the new save level (0 for an unknown DC). Of the state
-/// only the clip region is kept (faked: RestoreDC doesn't bring the DC's objects or attributes
-/// back).
+/// Wine: dlls/win32u/dc.c NtGdiSaveDC: the new save level (0 for an unknown DC). The DC's
+/// objects, attributes (DC::save_state) and clip region are kept; its palette and path aren't
+/// (faked).
 #[win32_derive::dllexport]
 pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
     // Wine: dlls/gdi32/dc.c SaveDC: a WMF DC records META_SAVEDC and answers TRUE (metadc.c
@@ -196,12 +201,13 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
     if let Some(r) = mf::record_setter(hdc, (mf::META_SAVEDC, &[]), (mf::EMR_SAVEDC, &[])) {
         return r as i32;
     }
-    if gdi32::lock().dcs.get(hdc).is_none() {
-        return 0;
+    match gdi32::lock().dcs.get_mut(hdc) {
+        Some(dc) => dc.save_state(),
+        None => return 0,
     }
     crate::faked::faked!(
         "gdi32",
-        "SaveDC/RestoreDC: the levels are counted and the clip region kept; the DC's other state isn't saved or restored"
+        "SaveDC/RestoreDC: the DC's palette and path aren't saved or restored"
     );
     gdi32::save_clip(hdc);
     let mut l = levels();
@@ -219,8 +225,8 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
 
 /// Wine: dlls/win32u/dc.c NtGdiRestoreDC: FALSE for an unknown DC, a level of 0 or one past
 /// the saved ones (a negative level counts back from the latest); else the level becomes the
-/// one before it, and the clip region saved with that level comes back. (The rest of the state
-/// isn't restored: SaveDC.)
+/// one before it, and the state saved with that level comes back (DC::restore_state, the clip
+/// region).
 #[win32_derive::dllexport]
 pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
     use super::metafile as mf;
@@ -259,7 +265,17 @@ pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
         // (Recorded after the levels' lock is let go: record_setter takes gdi32's.)
         mf::record_setter(hdc, (0, &[]), (mf::EMR_RESTOREDC, &[rel as u32]));
     }
-    gdi32::restore_clip(hdc, usize::try_from(to).unwrap_or(0));
+    let to = usize::try_from(to).unwrap_or(0);
+    {
+        let mut guard = gdi32::lock();
+        let state = &mut *guard;
+        let objects = &state.objects;
+        if let Some(dc) = state.dcs.get_mut(hdc) {
+            // A null handle is the DC's default (stock) object; others must still exist.
+            dc.restore_state(to, |h| h.is_null() || objects.get(h).is_some());
+        }
+    }
+    gdi32::restore_clip(hdc, to);
     true
 }
 

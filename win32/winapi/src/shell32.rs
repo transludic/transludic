@@ -488,11 +488,23 @@ pub fn FindExecutableA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("shell32!FindExecutableA", 0x2u32, a0, a1, a2)
 }
 
-// Wine: dlls/shell32/brsfolder.c SHBrowseForFolderA (not implemented here: unimplemented_call reports it)
+/// SHBrowseForFolderA: NULL, the answer when the user cancels the folder browser. Wine shows
+/// its folder-browser dialog; there is no shell namespace to browse here, so the dialog is
+/// refused as if cancelled (CryScriptSystem.dll imports it).
+// Wine: dlls/shell32/brsfolder.c SHBrowseForFolderA -> SHBrowseForFolderW (NULL when cancelled)
 #[win32_derive::dllexport]
-pub fn SHBrowseForFolderA(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("shell32!SHBrowseForFolderA", 0x0u32, a0)
+pub fn SHBrowseForFolderA(_ctx: &mut Context, lpbi: u32) -> u32 {
+    let _ = lpbi;
+    crate::faked::faked!(
+        "shell32",
+        "SHBrowseForFolderA: NULL as if cancelled (no folder-browser dialog or shell namespace here)"
+    );
+    0
 }
+
+#[cfg(test)]
+#[path = "shell32_browse_tests.rs"]
+mod browse_tests;
 
 // Wine: dlls/shell32/pidl.c SHGetPathFromIDListA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]

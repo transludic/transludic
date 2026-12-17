@@ -448,14 +448,18 @@ pub fn GetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>) -> u32 {
 #[win32_derive::dllexport]
 pub fn SetFileAttributesA(ctx: &mut Context, lpFileName: Ptr<u8>, dwFileAttributes: u32) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    set_file_attributes(&name, dwFileAttributes)
+    let r = set_file_attributes(&name, dwFileAttributes);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 // Wine: dlls/kernelbase/file.c SetFileAttributesW (set_file_attributes)
 #[win32_derive::dllexport]
 pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttributes: u32) -> bool {
     let name = wstr(ctx, lpFileName);
-    set_file_attributes(&name, dwFileAttributes)
+    let r = set_file_attributes(&name, dwFileAttributes);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 // Wine: dlls/kernelbase/file.c CreateFileW (the attributes on a created file; a read-only file
@@ -476,13 +480,15 @@ pub fn CreateFileW(
         return crate::HANDLE::invalid();
     };
     let name = wstr(ctx, lpFileName);
-    super::file::create_file_with_attributes(
+    let h = super::file::create_file_with_attributes(
         &name,
         dwDesiredAccess,
         dwShareMode,
         dwCreationDisposition,
         dwFlagsAndAttributes,
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    h
 }
 
 #[win32_derive::dllexport]
@@ -739,7 +745,9 @@ pub fn CreateDirectoryA(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = (lpPathName.addr != 0).then(|| ctx.memory.read_str(lpPathName.addr).to_string());
-    create_directory(name.as_deref(), "CreateDirectoryA")
+    let r = create_directory(name.as_deref(), "CreateDirectoryA");
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 // Wine: dlls/kernelbase/file.c CreateDirectoryW
@@ -750,7 +758,9 @@ pub fn CreateDirectoryW(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = (lpPathName.addr != 0).then(|| wstr(ctx, lpPathName));
-    create_directory(name.as_deref(), "CreateDirectoryW")
+    let r = create_directory(name.as_deref(), "CreateDirectoryW");
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 /// CreateDirectory of `name` (None: NULL), with Wine's errors (dlls/kernelbase/file.c
@@ -819,6 +829,7 @@ pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
+            super::dirchanges::deliver(ctx);
             true
         }
         Err(e) => ok_or_error(Err::<(), _>(e), "RemoveDirectoryA", &name),
@@ -836,6 +847,7 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     match remove_dir_guest(&name) {
         Ok(path) => {
             super::change::removed_dir(&path);
+            super::dirchanges::deliver(ctx);
             true
         }
         Err(e) => ok_or_error(Err::<(), _>(e), "RemoveDirectoryW", &name),
@@ -846,12 +858,21 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
-    match delete_file(&name) {
+    let r = delete_file_w(&name, "DeleteFileW");
+    super::dirchanges::deliver(ctx);
+    r
+}
+
+/// DeleteFileW's work on a name: the file deleted and the change notified, or FALSE with the
+/// error set (`call` names the caller in the log).
+// Wine: dlls/kernelbase/file.c DeleteFileW
+fn delete_file_w(name: &str, call: &str) -> bool {
+    match delete_file(name) {
         Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
             true
         }
-        Err(e) => ok_or_error(Err::<(), _>(e), "DeleteFileW", &name),
+        Err(e) => ok_or_error(Err::<(), _>(e), call, name),
     }
 }
 
@@ -873,8 +894,7 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
     };
     match move_guest(from, to, replace) {
         Ok((src, dst)) => {
-            super::change::notify(&src, kind);
-            super::change::notify(&dst, kind);
+            super::change::notify_moved(&src, &dst, kind);
             true
         }
         Err(MoveError::Exists) => {
@@ -893,21 +913,77 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
     }
 }
 
+// Wine: dlls/kernel32/path.c MoveFileA -> MoveFileWithProgressW (dlls/kernelbase/file.c)
 #[win32_derive::dllexport]
 pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: Ptr<u8>) -> bool {
     let (from, to) = (
         ctx.memory.read_str(lpExistingFileName.addr),
         ctx.memory.read_str(lpNewFileName.addr),
     );
-    move_file(&from, &to, false)
+    let r = move_file(&from, &to, false);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
+// Wine: dlls/kernel32/path.c MoveFileW -> MoveFileWithProgressW (dlls/kernelbase/file.c)
 #[win32_derive::dllexport]
 pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName: Ptr<u16>) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    move_file(&from, &to, false)
+    let r = move_file(&from, &to, false);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
+/// MoveFileExA: MoveFileExW's work on the ANSI names (Wine: dlls/kernel32/file.c MoveFileExA ->
+/// kernelbase MoveFileWithProgressA/W). MOVEFILE_REPLACE_EXISTING replaces; WRITE_THROUGH needs
+/// nothing more here (moves complete at once); COPY_ALLOWED is ignored (logged: a rename the host
+/// refuses across file systems isn't retried as a copy); DELAY_UNTIL_REBOOT records the move for
+/// a reboot that never comes, so nothing moves; a NULL target deletes the file.
+// Wine: dlls/kernel32/file.c MoveFileExA
+#[win32_derive::dllexport]
+pub fn MoveFileExA(
+    ctx: &mut Context,
+    lpExistingFileName: Ptr<u8>,
+    lpNewFileName: Ptr<u8>,
+    dwFlags: u32,
+) -> bool {
+    let from = ctx.memory.read_str(lpExistingFileName.addr);
+    let to = (lpNewFileName.addr != 0).then(|| ctx.memory.read_str(lpNewFileName.addr));
+    let r = move_file_ex(&from, to.as_deref(), dwFlags);
+    super::dirchanges::deliver(ctx);
+    r
+}
+
+/// MoveFileEx's flags (Wine: dlls/kernelbase/file.c MoveFileWithProgressW).
+fn move_file_ex(from: &str, to: Option<&str>, flags: u32) -> bool {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const MOVEFILE_COPY_ALLOWED: u32 = 2;
+    const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
+    if flags & MOVEFILE_DELAY_UNTIL_REBOOT != 0 {
+        // Wine: add_boot_rename_entry (PendingFileRenameOperations), done at the next boot.
+        crate::faked::faked!(
+            "kernel32",
+            "MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT): succeeds without moving or recording (no reboot happens)"
+        );
+        return true;
+    }
+    // A NULL target deletes the source (Wine: MoveFileWithProgressW,
+    // `if (!dest) return DeleteFileW( source );`, after the DELAY_UNTIL_REBOOT check above).
+    let Some(to) = to else {
+        return delete_file_w(from, "MoveFileEx");
+    };
+    // Wine: MoveFileWithProgressW copies and deletes when the rename fails with
+    // STATUS_NOT_SAME_DEVICE and COPY_ALLOWED is set; here the host's rename error stands.
+    crate::faked::flags(
+        "kernel32",
+        "MoveFileEx",
+        flags,
+        &[(MOVEFILE_COPY_ALLOWED, "MOVEFILE_COPY_ALLOWED")],
+    );
+    move_file(from, to, flags & MOVEFILE_REPLACE_EXISTING != 0)
+}
+
+// Wine: dlls/kernelbase/file.c MoveFileExW -> MoveFileWithProgressW
 #[win32_derive::dllexport]
 pub fn MoveFileExW(
     ctx: &mut Context,
@@ -915,8 +991,11 @@ pub fn MoveFileExW(
     lpNewFileName: Ptr<u16>,
     dwFlags: u32,
 ) -> bool {
-    let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    move_file(&from, &to, dwFlags & 1 != 0) // MOVEFILE_REPLACE_EXISTING
+    let from = wstr(ctx, lpExistingFileName);
+    let to = (lpNewFileName.addr != 0).then(|| wstr(ctx, lpNewFileName));
+    let r = move_file_ex(&from, to.as_deref(), dwFlags);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 /// ReplaceFile: `replacement` takes `replaced`'s name, `replaced` going to `backup` first when
@@ -1005,13 +1084,15 @@ pub fn ReplaceFileW(
         s(lpReplacementFileName),
         s(lpBackupFileName),
     );
-    replace_file(
+    let ok = replace_file(
         "ReplaceFileW",
         dwReplaceFlags,
         a.as_deref(),
         b.as_deref(),
         c.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 /// ReplaceFile: kernel32's export of ReplaceFileW under the plain name.
@@ -1054,13 +1135,15 @@ pub fn ReplaceFileA(
         s(lpReplacementFileName),
         s(lpBackupFileName),
     );
-    replace_file(
+    let ok = replace_file(
         "ReplaceFileA",
         dwReplaceFlags,
         a.as_deref(),
         b.as_deref(),
         c.as_deref(),
-    )
+    );
+    super::dirchanges::deliver(ctx);
+    ok
 }
 
 // Wine: dlls/kernelbase/file.c CopyFileW (copy_file)
@@ -1072,7 +1155,9 @@ pub fn CopyFileW(
     bFailIfExists: bool,
 ) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    copy_file("CopyFileW", &from, &to, bFailIfExists)
+    let r = copy_file("CopyFileW", &from, &to, bFailIfExists);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 #[win32_derive::dllexport]
@@ -1097,7 +1182,7 @@ pub fn SetErrorMode(_ctx: &mut Context, uMode: u32) -> u32 {
 pub(crate) static ERROR_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// SYSTEMTIME for now, UTC or local (host::wall_clock).
-pub(super) fn system_time(local: bool) -> [u16; 8] {
+pub(crate) fn system_time(local: bool) -> [u16; 8] {
     let (ms, offset_min) = host::wall_clock();
     let ms = ms as i64 + if local { offset_min as i64 * 60_000 } else { 0 };
     let (secs, ms) = (ms.div_euclid(1000), ms.rem_euclid(1000) as u16);
@@ -1207,7 +1292,9 @@ pub fn CopyFileA(
 ) -> bool {
     let from = ctx.memory.read_str(lpExistingFileName.addr);
     let to = ctx.memory.read_str(lpNewFileName.addr);
-    copy_file("CopyFileA", &from, &to, bFailIfExists)
+    let r = copy_file("CopyFileA", &from, &to, bFailIfExists);
+    super::dirchanges::deliver(ctx);
+    r
 }
 
 /// Write `s` plus a terminator into a buffer of `size` bytes (see put_wstr).
@@ -1234,6 +1321,38 @@ pub fn GetWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) ->
 #[win32_derive::dllexport]
 pub fn GetWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
     put_wstr(ctx, lpBuffer, uSize, WINDOWS_DIR)
+}
+
+/// GetSystemWindowsDirectoryA/W: the Windows directory (Wine: dlls/kernelbase/file.c
+/// GetSystemWindowsDirectoryW returns GetWindowsDirectoryW's; kernel32 file.c checks it the same
+/// way).
+// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryA
+#[win32_derive::dllexport]
+pub fn GetSystemWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {
+    GetWindowsDirectoryA(ctx, lpBuffer, uSize)
+}
+
+// Wine: dlls/kernelbase/file.c GetSystemWindowsDirectoryW
+#[win32_derive::dllexport]
+pub fn GetSystemWindowsDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) -> u32 {
+    GetWindowsDirectoryW(ctx, lpBuffer, uSize)
+}
+
+/// GetSystemWow64DirectoryA/W: this is a 32-bit Windows, not WoW64 (IsWow64Process says FALSE),
+/// so there's none: 0 with ERROR_CALL_NOT_IMPLEMENTED (Wine: dlls/kernelbase/file.c
+/// GetSystemWow64DirectoryA/W, !is_win64 && !is_wow64).
+// Wine: dlls/kernelbase/file.c GetSystemWow64DirectoryA
+#[win32_derive::dllexport]
+pub fn GetSystemWow64DirectoryA(_ctx: &mut Context, _lpBuffer: Ptr<u8>, _uSize: u32) -> u32 {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
+}
+
+// Wine: dlls/kernelbase/file.c GetSystemWow64DirectoryW
+#[win32_derive::dllexport]
+pub fn GetSystemWow64DirectoryW(_ctx: &mut Context, _lpBuffer: Ptr<u16>, _uSize: u32) -> u32 {
+    super::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    0
 }
 
 #[win32_derive::dllexport]
