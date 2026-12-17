@@ -90,7 +90,7 @@ pub(super) fn big_context() -> Context {
     ctx.memory = runtime::Memory::leak_new(0x100_0000);
     ctx.memory.null_page = false;
     crate::kernel32::init_state(0, 0..0);
-    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x2f_0000);
+    crate::kernel32::lock().process_heap = crate::Heap::new(0x10_0000, 0x2f_0000);
     // com::new_object looks vtables up in the program's layout, which a unit test has none
     // of: any address will do, nothing calls through them here.
     unsafe {

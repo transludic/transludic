@@ -1,5 +1,5 @@
-# win32/winapi/src/d3dx9_27/values.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/d3dx9_27/values.rs"
+# win32/winapi_d3dx9/src/d3dx9_27/values.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_d3dx9/src/d3dx9_27/values.rs"
 class = "wine-port"
 scope = "file"
 functions = []
