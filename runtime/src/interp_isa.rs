@@ -318,17 +318,36 @@ fn binop(ctx: &mut Context, i: &Instruction, m: Mnemonic) -> u32 {
 }
 
 pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
+    step_class(ctx, i).0
+}
+
+/// Which of step's handlers ran an instruction (`step_hinted`).
+pub mod class {
+    pub const UNKNOWN: u8 = 0;
+    pub const CONTROL: u8 = 1;
+    pub const DIVIDE: u8 = 2;
+    pub const SSE: u8 = 3;
+    pub const MATH: u8 = 4;
+    pub const STRING: u8 = 5;
+    pub const MISC: u8 = 6;
+    pub const FPU: u8 = 7;
+    pub const MMX: u8 = 8;
+}
+
+/// `step`, and which handler ran the instruction (`class`; UNKNOWN for a locked step).
+fn step_class(ctx: &mut Context, i: &Instruction) -> (Flow, u8) {
+    use class::*;
     if (i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg)
         && crate::interrupt::atomic_locked()
         && locked_step(ctx, i)
     {
-        return Flow::Next;
+        return (Flow::Next, UNKNOWN);
     }
     if let Some(flow) = control_flow(ctx, i) {
-        return flow;
+        return (flow, CONTROL);
     }
     if let Some(flow) = divide(ctx, i) {
-        return flow;
+        return (flow, DIVIDE);
     }
     let any_xmm =
         (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm());
@@ -344,13 +363,59 @@ pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
         )
     {
         if sse(ctx, i) {
-            return Flow::Next;
+            return (Flow::Next, SSE);
         }
     }
-    if math(ctx, i) || (!any_xmm && string(ctx, i)) || misc(ctx, i) || fpu(ctx, i) || mmx(ctx, i) {
-        return Flow::Next;
+    if math(ctx, i) {
+        return (Flow::Next, MATH);
+    }
+    if !any_xmm && string(ctx, i) {
+        return (Flow::Next, STRING);
+    }
+    if misc(ctx, i) {
+        return (Flow::Next, MISC);
+    }
+    if fpu(ctx, i) {
+        return (Flow::Next, FPU);
+    }
+    if mmx(ctx, i) {
+        return (Flow::Next, MMX);
     }
     unimplemented(ctx, i, "")
+}
+
+/// `step` for a predecoded instruction (interp.rs `Block`): `hint` is the handler that ran it
+/// before (`class`), called directly instead of trying step's handlers in turn. A handler that
+/// doesn't take an instruction changes nothing, and which one takes it depends only on the
+/// instruction, so this is step's result; should the hinted one decline, step's whole order
+/// runs and the hint is learned again.
+pub fn step_hinted(ctx: &mut Context, i: &Instruction, hint: &std::cell::Cell<u8>) -> Flow {
+    use class::*;
+    let h = hint.get();
+    if h != UNKNOWN
+        && !((i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg)
+            && crate::interrupt::atomic_locked())
+    {
+        let done = match h {
+            CONTROL => control_flow(ctx, i),
+            DIVIDE => divide(ctx, i),
+            SSE => sse(ctx, i).then_some(Flow::Next),
+            MATH => math(ctx, i).then_some(Flow::Next),
+            STRING => string(ctx, i).then_some(Flow::Next),
+            MISC => misc(ctx, i).then_some(Flow::Next),
+            FPU => fpu(ctx, i).then_some(Flow::Next),
+            MMX => mmx(ctx, i).then_some(Flow::Next),
+            _ => None,
+        };
+        if let Some(flow) = done {
+            return flow;
+        }
+    }
+    let (flow, c) = step_class(ctx, i);
+    if c != UNKNOWN {
+        hint.set(c);
+    }
+    flow
 }
 
 /// LOOP/LOOPE/LOOPNE with a 16-bit address size, which count in CX.

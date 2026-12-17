@@ -31,10 +31,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, RflagsBits};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, RflagsBits,
+};
 
 use crate::{Context, FuncFn};
 
@@ -473,17 +476,7 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     );
 }
 
-// ---- Decoding.
-
-/// A decoded instruction, its bytes (to revalidate the entry: nothing tells us when guest code
-/// is overwritten), and what the translation has there (`EXIT_*`).
-#[derive(Clone, Copy)]
-struct Decoded {
-    pc: u32,
-    instr: Instruction,
-    bytes: [u8; 15],
-    exit: u8,
-}
+// ---- Decoding: predecoded basic blocks (deusex-web issue 2134).
 
 /// No translated block starts here.
 const EXIT_NONE: u8 = 0;
@@ -492,15 +485,68 @@ const EXIT_OK: u8 = 1;
 /// A translated block starts here, but it may read flags set before it: keep interpreting.
 const EXIT_FLAGS: u8 = 2;
 
-/// Entries in the direct-mapped decode cache (per thread).
-const CACHE_SIZE: usize = 4096;
+/// A decoded instruction of a block, and whether it may write guest memory (then the rest of
+/// the block is checked against memory after it runs: x86 sees a store into the instruction
+/// stream at the next instruction, Intel SDM vol. 3A 8.1.3 "Handling Self- and Cross-Modifying
+/// Code").
+struct Ins {
+    instr: Instruction,
+    writes: bool,
+    /// The handler that ran it (isa::step_hinted).
+    class: std::cell::Cell<u8>,
+}
+
+/// Straight-line code decoded once: from `pc` up to and including the first instruction that
+/// isn't `FlowControl::Next`, stopping before an invalid instruction (which fails only when it
+/// is reached), before an address where a translated block starts (the hand-off is decided at
+/// block heads), and at MAX_BLOCK instructions. `bytes` are the code bytes it was decoded from:
+/// nothing tells the interpreter when guest code is overwritten (guest stores, host writes into
+/// guest memory, another thread), so each entry compares them with memory, once per block
+/// instead of once per instruction.
+struct Block {
+    pc: u32,
+    /// What the translation has at `pc` (`EXIT_*`).
+    exit: u8,
+    bytes: Box<[u8]>,
+    ins: Box<[Ins]>,
+}
+
+const MAX_BLOCK: usize = 64;
+
+impl Block {
+    /// Whether guest memory from block offset `off` on still holds the bytes decoded there.
+    #[inline(always)]
+    fn same_from(&self, ctx: &Context, off: usize) -> bool {
+        let (Some(want), Some(at)) = (
+            self.bytes.get(off..),
+            (crate::fold(self.pc) as usize).checked_add(off),
+        ) else {
+            return false;
+        };
+        let Some(end) = at.checked_add(want.len()) else {
+            return false;
+        };
+        ctx.memory.bytes.get(at..end) == Some(want)
+    }
+}
+
+/// Entries in the direct-mapped block cache (per thread).
+const CACHE_SIZE: usize = 8192;
 
 fn slot(pc: u32) -> usize {
     (pc.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_SIZE.trailing_zeros())) as usize
 }
 
 thread_local! {
-    static CACHE: RefCell<Vec<Option<Decoded>>> = RefCell::new(vec![None; CACHE_SIZE]);
+    /// Per thread, so guest threads running in parallel (THESEUS_THREADS=parallel) share
+    /// nothing here; a block another thread overwrites fails its byte check at the next entry.
+    /// The running block is held by its Rc, never by a borrow: a nested `run` (a call) may
+    /// replace or clear the entry.
+    static BLOCKS: RefCell<Vec<Option<Rc<Block>>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn clear_blocks() {
+    BLOCKS.with(|c| c.borrow_mut().clear());
 }
 
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
@@ -587,40 +633,98 @@ fn count_may_be_zero(i: &Instruction) -> bool {
     }
 }
 
-fn decode(ctx: &mut Context, pc: u32) -> (Instruction, u8) {
-    let hit = CACHE.with(|c| {
-        let c = c.borrow();
-        let d = c[slot(pc)].as_ref().filter(|d| d.pc == pc)?;
-        let len = d.instr.len();
-        (ctx.memory.read::<[u8; 15]>(pc)[..len] == d.bytes[..len]).then_some((d.instr, d.exit))
-    });
-    if let Some(h) = hit {
-        return h;
-    }
-    let (instr, bytes) = decode_at(ctx, pc);
-    if instr.is_invalid() {
-        ctx.dump();
-        crate::note_failure("interp-invalid", pc);
-        panic!("interp: invalid instruction at {pc:#x} ({bytes:02x?})");
-    }
+/// What the translation has at `pc` (`EXIT_*`).
+fn exit_at(ctx: &Context, pc: u32) -> u8 {
     // Not lookup_func: its cache also holds the interpreter's own entries (dispatch_slow).
     let known = ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some();
-    let exit = if !known {
+    if !known {
         EXIT_NONE
     } else if exit_ok(ctx, pc) {
         EXIT_OK
     } else {
         EXIT_FLAGS
-    };
-    CACHE.with(|c| {
-        c.borrow_mut()[slot(pc)] = Some(Decoded {
-            pc,
+    }
+}
+
+/// Whether `i` may write guest memory: an operand, the stack, a string destination.
+fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
+    i.stack_pointer_increment() < 0
+        || info.info(i).used_memory().iter().any(|m| {
+            matches!(
+                m.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            )
+        })
+}
+
+/// Decode the block at `pc` (see `Block`).
+fn decode_block(ctx: &Context, pc: u32) -> Block {
+    let (first, bytes) = decode_at(ctx, pc);
+    if first.is_invalid() {
+        ctx.dump();
+        crate::note_failure("interp-invalid", pc);
+        panic!("interp: invalid instruction at {pc:#x} ({bytes:02x?})");
+    }
+    let mut info = InstructionInfoFactory::new();
+    let mut code = Vec::with_capacity(32);
+    let mut ins = Vec::with_capacity(8);
+    let (mut instr, mut bytes) = (first, bytes);
+    loop {
+        let len = instr.len();
+        code.extend_from_slice(bytes.get(..len).unwrap_or(&[]));
+        let writes = may_write(&mut info, &instr);
+        let flow = instr.flow_control();
+        let next = instr.next_ip32();
+        ins.push(Ins {
             instr,
-            bytes,
-            exit,
+            writes,
+            class: std::cell::Cell::new(isa::class::UNKNOWN),
         });
+        if flow != FlowControl::Next || ins.len() >= MAX_BLOCK {
+            break;
+        }
+        (instr, bytes) = decode_at(ctx, next);
+        let total = (code.len() + instr.len()) as u32;
+        if instr.is_invalid()
+            || next.wrapping_sub(pc) != code.len() as u32
+            || !crate::memory::folds_contiguous(pc, total)
+            || exit_at(ctx, next) != EXIT_NONE
+        {
+            break;
+        }
+    }
+    Block {
+        pc,
+        exit: exit_at(ctx, pc),
+        bytes: code.into_boxed_slice(),
+        ins: ins.into_boxed_slice(),
+    }
+}
+
+/// The block at `pc`: cached if its bytes are unchanged, else decoded (again).
+fn block(ctx: &Context, pc: u32) -> Rc<Block> {
+    let hit = BLOCKS.with(|c| {
+        let c = c.borrow();
+        let b = c.get(slot(pc))?.as_ref()?;
+        (b.pc == pc && b.same_from(ctx, 0)).then(|| b.clone())
     });
-    (instr, exit)
+    if let Some(b) = hit {
+        return b;
+    }
+    let b = Rc::new(decode_block(ctx, pc));
+    BLOCKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_empty() {
+            c.resize(CACHE_SIZE, None);
+        }
+        if let Some(s) = c.get_mut(slot(pc)) {
+            *s = Some(b.clone());
+        }
+    });
+    b
 }
 
 // ---- Running.
@@ -685,7 +789,7 @@ fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
     if crate::cold::ready() && !df_set(ctx) && (crate::cold::is_entry(pc) || exit_ok(ctx, pc)) {
         ctx.func_cache = Context::new_func_cache();
         *ctx.cache.borrow_mut() = Default::default();
-        CACHE.with(|c| c.borrow_mut().iter_mut().for_each(|d| *d = None));
+        clear_blocks();
         return Some(ctx.dispatch(pc));
     }
     crate::cold::hit(pc);
@@ -713,7 +817,7 @@ fn df_set(ctx: &Context) -> bool {
 /// Whether `t` may be handed to the trampoline, which dispatches it: to the interpreter (no
 /// translation there), or to a translation that doesn't read flags set before it.
 fn resumable(ctx: &mut Context, t: u32) -> bool {
-    !df_set(ctx) && decode(ctx, t).1 != EXIT_FLAGS
+    !df_set(ctx) && block(ctx, t).exit != EXIT_FLAGS
 }
 
 /// How often an interpreted loop gives another thread the turn: every SPIN_EVERY backward jumps
@@ -742,9 +846,10 @@ fn back_edge() {
 
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
+    let count = stats::on();
     loop {
-        let (instr, exit) = decode(ctx, pc);
-        if exit == EXIT_OK && !first && !df_set(ctx) {
+        let blk = block(ctx, pc);
+        if blk.exit == EXIT_OK && !first && !df_set(ctx) {
             // Back on translated code: a tail call into it.
             if log_on() {
                 eprintln!("interp: exit to translated {pc:#x}");
@@ -752,42 +857,55 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
             return ctx.dispatch(pc);
         }
         first = false;
-        if stats::on() {
-            stats::instr();
-        }
-        let next = instr.next_ip32();
-        match isa::step(ctx, &instr) {
-            Flow::Next => pc = next,
-            Flow::Jump(t) => {
-                // A tail jump to a builtin (a COM method through its vtable, an import through a
-                // thunk), or out of the code the interpreter may run (copied code, or junk that
-                // should fail as unknown-addr): dispatch takes it from here.
-                if ctx.find_block(t).is_some() || !accepts(ctx, t) {
-                    return ctx.dispatch(t);
-                }
-                // A backward jump is a loop: let a pending interrupt in (the trampoline serves
-                // it and dispatches `t` again). Only where that dispatch may enter translated
-                // code (or the interpreter again): not onto a translation that reads flags set
-                // before it, or with DF set (see df_set). The interrupt waits for a later jump.
-                if t <= pc {
-                    back_edge();
-                }
-                if t <= pc && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
-                    note_resume(t);
-                    return t;
-                }
-                pc = t;
+        for d in blk.ins.iter() {
+            if count {
+                stats::instr();
             }
-            Flow::Call(t) => {
-                ctx.push32(next);
-                let r = ctx.dispatch(t);
-                if r != next {
-                    note_resume(next);
-                    return r;
+            let at = pc;
+            let next = d.instr.next_ip32();
+            match isa::step_hinted(ctx, &d.instr, &d.class) {
+                Flow::Next => {
+                    pc = next;
+                    // A store into the rest of this block: decode from here again.
+                    if d.writes && !blk.same_from(ctx, next.wrapping_sub(blk.pc) as usize) {
+                        break;
+                    }
                 }
-                pc = next;
+                Flow::Jump(t) => {
+                    // A tail jump to a builtin (a COM method through its vtable, an import
+                    // through a thunk), or out of the code the interpreter may run (copied
+                    // code, or junk that should fail as unknown-addr): dispatch takes it from
+                    // here.
+                    if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+                        return ctx.dispatch(t);
+                    }
+                    // A backward jump is a loop: let a pending interrupt in (the trampoline
+                    // serves it and dispatches `t` again). Only where that dispatch may enter
+                    // translated code (or the interpreter again): not onto a translation that
+                    // reads flags set before it, or with DF set (see df_set). The interrupt
+                    // waits for a later jump.
+                    if t <= at {
+                        back_edge();
+                    }
+                    if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                        note_resume(t);
+                        return t;
+                    }
+                    pc = t;
+                    break;
+                }
+                Flow::Call(t) => {
+                    ctx.push32(next);
+                    let r = ctx.dispatch(t);
+                    if r != next {
+                        note_resume(next);
+                        return r;
+                    }
+                    pc = next;
+                    break;
+                }
+                Flow::Ret(t) => return t,
             }
-            Flow::Ret(t) => return t,
         }
     }
 }
@@ -810,3 +928,5 @@ mod tests_real;
 mod tests_real_hlt;
 #[cfg(test)]
 mod tests_retro;
+#[cfg(test)]
+mod tests_smc;
