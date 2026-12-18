@@ -50,6 +50,27 @@ const VALS: [u32; 13] = [
     0xdead_beef,
 ];
 
+/// Single-precision values of interest: signs, zeros, infinities, quiet and signalling NaNs
+/// with payloads, denormals, the extremes.
+const FVALS: [u32; 16] = [
+    0x3f80_0000,
+    0xbfc0_0000,
+    0x0000_0000,
+    0x8000_0000,
+    0x7f80_0000,
+    0xff80_0000,
+    0x7fc0_0000,
+    0xffc1_2345,
+    0x7f80_0001,
+    0xffa0_0003,
+    0x0000_0001,
+    0x807f_ffff,
+    0x0080_0000,
+    0x7f7f_ffff,
+    0x3f00_0000,
+    0x4049_0fdb,
+];
+
 /// The starting state: eax ecx edx ebx esi edi ebp, then flags.
 #[derive(Clone, Copy, Debug)]
 struct Init {
@@ -152,6 +173,11 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
             (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (v0, v1, v2, v3, v4, v5, v6);
             r.esp = STACK;
             ctx.cpu.flags = Flags::from_bits_retain(init.flags);
+            // xmm0-7 lanes from FVALS, pairing each with others as k goes.
+            for (r, x) in ctx.cpu64.xmm.iter_mut().take(8).enumerate() {
+                let lane = |l: usize| FVALS[(k + (k / 16 + 5) * (r * 4 + l)) % 16] as u128;
+                *x = lane(0) | lane(1) << 32 | lane(2) << 64 | lane(3) << 96;
+            }
             ctx.memory.write::<u32>(STACK, DONE);
             let at = h.wrapping_sub(CODE) as usize;
             for (o, b) in code.iter().enumerate().skip(at).take(SPAN as usize) {
@@ -1630,4 +1656,226 @@ fn bit_string_logged() {
         }));
     }
     check(v, false);
+}
+
+/// movss in its three forms, the scalar arithmetic from registers and memory, the 128-bit
+/// moves, across blocks and around a fallback (mulps), with GPR code mixed in.
+#[test]
+fn sse() {
+    let v = vec![
+        case("movss forms", |a| {
+            a.movss(xmm0, xmm1)?;
+            a.movss(xmm2, dword_ptr(esi + 8))?;
+            a.movss(dword_ptr(edi + 4), xmm3)?;
+            a.movss(xmm3, xmm3)?;
+            a.ret()
+        }),
+        case("arith", |a| {
+            a.addss(xmm0, xmm1)?;
+            a.subss(xmm2, dword_ptr(esi + 12))?;
+            a.mulss(xmm3, xmm3)?;
+            a.mulss(xmm4, dword_ptr(esi))?;
+            a.subss(xmm5, xmm6)?;
+            a.addss(xmm7, dword_ptr(edi + 8))?;
+            a.ret()
+        }),
+        case("chain", |a| {
+            a.movss(xmm0, dword_ptr(esi))?;
+            a.addss(xmm0, dword_ptr(esi + 4))?;
+            a.mulss(xmm0, xmm1)?;
+            a.subss(xmm1, xmm0)?;
+            a.movss(dword_ptr(edi), xmm0)?;
+            a.mov(eax, dword_ptr(edi))?;
+            a.ret()
+        }),
+        case("moves 128", |a| {
+            a.movaps(xmm0, xmm1)?;
+            a.movups(xmm2, xmmword_ptr(esi + 4))?;
+            a.movdqa(xmmword_ptr(edi + 0x10), xmm3)?;
+            a.movdqu(xmm5, xmmword_ptr(esi + 0x20))?;
+            a.movaps(xmm6, xmmword_ptr(esi + 0x10))?;
+            a.movups(xmmword_ptr(edi + 0x21), xmm6)?;
+            a.movdqa(xmm7, xmm7)?;
+            a.movdqu(xmmword_ptr(esi + 0x30), xmm5)?;
+            a.mov(ebx, dword_ptr(edi + 0x14))?;
+            a.ret()
+        }),
+        case("across blocks", |a| {
+            let mut l = a.create_label();
+            a.movss(xmm0, dword_ptr(esi))?;
+            a.cmp(eax, ebx)?;
+            a.jl(l)?;
+            a.addss(xmm0, xmm1)?;
+            a.movaps(xmm2, xmm0)?;
+            a.set_label(&mut l)?;
+            a.mulss(xmm0, xmm0)?;
+            a.movss(dword_ptr(edi), xmm0)?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
+    let v = vec![case("around a fallback", |a| {
+        a.movss(xmm0, dword_ptr(esi))?;
+        a.addss(xmm1, xmm0)?;
+        a.mulps(xmm0, xmm1)?;
+        a.addss(xmm0, xmm2)?;
+        a.movaps(xmm1, xmm0)?;
+        a.mulps(xmm2, xmm1)?;
+        a.movss(dword_ptr(edi), xmm2)?;
+        a.ret()
+    })];
+    check(v, false);
+}
+
+/// The host CPU's addss/subss/mulss on a (in xmm0) and b, as bits: the oracle for the NaN and
+/// denormal cases (the interpreter computes with the host's floats too, so it can't be).
+#[cfg(target_arch = "x86_64")]
+fn hw_ss(op: usize, a: u32, b: u32) -> u32 {
+    use std::arch::x86_64::*;
+    use std::hint::black_box;
+    // SAFETY: SSE2 is baseline on x86_64.
+    unsafe {
+        let x = _mm_castsi128_ps(_mm_cvtsi32_si128(black_box(a) as i32));
+        let y = _mm_castsi128_ps(_mm_cvtsi32_si128(black_box(b) as i32));
+        let r = match black_box(op) {
+            0 => _mm_add_ss(x, y),
+            1 => _mm_sub_ss(x, y),
+            _ => _mm_mul_ss(x, y),
+        };
+        _mm_cvtsi128_si32(_mm_castps_si128(black_box(r))) as u32
+    }
+}
+
+/// An engine whose wasm NaN results are all the canonical 0x7fc00000 (as some hosts' are):
+/// what Bin::FAdd's x86 NaN must win over.
+fn canon_engine() -> &'static wasmtime::Engine {
+    static E: std::sync::OnceLock<wasmtime::Engine> = std::sync::OnceLock::new();
+    E.get_or_init(|| {
+        let mut c = crate::config();
+        c.cranelift_nan_canonicalization(true);
+        wasmtime::Engine::new(&c).expect("engine")
+    })
+}
+
+/// addss/subss/mulss, operand from a register and from memory, on every pair of FVALS and
+/// more, against the host CPU's bits; on the plain engine and on the NaN-canonicalising one.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn sse_hardware() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut vals = FVALS.to_vec();
+    vals.extend([
+        0x7fbf_ffff,
+        0xff80_1234,
+        0x7fd5_5555,
+        0x807f_fff0,
+        0x00ff_ffff,
+        0xff7f_ffff,
+    ]);
+    let mut cases = Vec::new();
+    for op in 0..3 {
+        for mem in [false, true] {
+            cases.push(case(format!("op {op} mem {mem}"), move |a| {
+                a.movss(xmm0, dword_ptr(esi))?;
+                if mem {
+                    match op {
+                        0 => a.addss(xmm0, dword_ptr(esi + 4)),
+                        1 => a.subss(xmm0, dword_ptr(esi + 4)),
+                        _ => a.mulss(xmm0, dword_ptr(esi + 4)),
+                    }?;
+                } else {
+                    a.movss(xmm1, dword_ptr(esi + 4))?;
+                    match op {
+                        0 => a.addss(xmm0, xmm1),
+                        1 => a.subss(xmm0, xmm1),
+                        _ => a.mulss(xmm0, xmm1),
+                    }?;
+                }
+                a.movss(dword_ptr(esi + 8), xmm0)?;
+                a.ret()
+            }));
+        }
+    }
+    for canon in [false, true] {
+        let mut ctx = test_ctx(cases.len() as u32);
+        let mut heads = Vec::new();
+        for (k, (name, f)) in cases.iter().enumerate() {
+            let at = CODE + k as u32 * SPAN;
+            put(&mut ctx, at, name, f);
+            heads.push(at);
+        }
+        let mut j = if canon {
+            Jit::new_in(&ctx, canon_engine())
+        } else {
+            Jit::new(&ctx)
+        }
+        .expect("a state slot");
+        j.sync = true;
+        j.pending = heads.clone();
+        while !j.pending.is_empty() {
+            j.compile_batch(&ctx);
+            j.collect(true);
+        }
+        let mut bad = Vec::new();
+        for (k, ((name, _), &h)) in cases.iter().zip(&heads).enumerate() {
+            let Some(&Ent::Done(i)) = j.map.get(&h) else {
+                panic!("{name}: not compiled");
+            };
+            assert_eq!(
+                j.regions[i].as_ref().unwrap().xmm,
+                if k % 2 == 1 { 1 } else { 3 },
+                "{name}: xmm mask"
+            );
+            for &x in &vals {
+                for &y in &vals {
+                    ctx.cpu.regs.esp = STACK;
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.memory.write::<u32>(STACK, DONE);
+                    ctx.memory.write::<u32>(DATA, x);
+                    ctx.memory.write::<u32>(DATA + 4, y);
+                    let _ = j.exec(&mut ctx, i);
+                    let (got, want) = (ctx.memory.read::<u32>(DATA + 8), hw_ss(k / 2, x, y));
+                    if got != want {
+                        bad.push(format!(
+                            "canon {canon} {name}: {x:#x}, {y:#x} -> {got:#x}, hw {want:#x}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} wrong: {}",
+            bad.len(),
+            bad[..bad.len().min(8)].join("; ")
+        );
+    }
+}
+
+/// SSE stores into the region's code ahead (`smc_exit`), each starting in bytes the region
+/// doesn't hold (a gap a jmp skips) and reaching the `mov` it runs next: a movups whose last
+/// lane rewrites the immediate, a movss whose last byte turns mov eax into mov ecx. Raw bytes,
+/// so the offsets are exact.
+#[test]
+fn smc_sse_stores() {
+    let c = CODE.to_le_bytes();
+    let gap = [0xCCu8; 12];
+    let mut up = vec![0xBA, c[0], c[1], c[2], c[3], 0xEB, 0x12];
+    up.extend(gap);
+    up.extend([0xB8, 1, 0, 0, 0, 0xC3]); // 19: mov eax, 1; ret
+    up.extend([0x0F, 0x10, 0x4A, 35]); // 25: movups xmm1, [edx + 35]
+    up.extend([0x0F, 0x11, 0x4A, 7]); // 29: movups [edx + 7], xmm1: 7..23
+    up.extend([0xEB, 0xF0]); // 33: jmp 19
+    up.extend(gap);
+    up.extend([0xB8, 0x2A, 0, 0]); // 35: the 16 bytes
+    let mut sc = vec![0xBA, c[0], c[1], c[2], c[3], 0xEB, 0x12];
+    sc.extend(gap);
+    sc.extend([0xB8, 1, 0, 0, 0, 0xC3]);
+    sc.extend([0xF3, 0x0F, 0x10, 0x42, 37]); // 25: movss xmm0, [edx + 37]
+    sc.extend([0xF3, 0x0F, 0x11, 0x42, 16]); // 30: movss [edx + 16], xmm0: 16..20
+    sc.extend([0xEB, 0xEE]); // 35: jmp 19
+    sc.extend([0xCC, 0xCC, 0xCC, 0xB9]); // 37
+    for (name, b) in [("movups into code", up), ("movss into code", sc)] {
+        check(vec![case(name, move |a| a.db(&b))], true);
+    }
 }

@@ -14,7 +14,8 @@ perfmap = ["wasmtime/profiling"]
 
 [dependencies]
 envvar = { path = "../../../envvar" }
-runtime = { path = "../../../runtime", features = ["interp"] }
+# x64: the XMM registers (ctx.cpu64.xmm), which the SSE lowerings read and write.
+runtime = { path = "../../../runtime", features = ["interp", "x64"] }
 iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }
 wasm-encoder = "0.245.1"
 wasmtime = { version = "47.0.4", default-features = false, features = ["cranelift", "runtime", "std"] }

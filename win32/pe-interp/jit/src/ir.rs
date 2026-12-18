@@ -50,6 +50,13 @@ pub enum Bin {
     Mul,
     /// The high 32 bits of the signed 64-bit product.
     MulHS,
+    /// Single-precision a + b, a - b, a * b on the values' bit patterns, round to nearest, by
+    /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
+    /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default
+    /// NaN 0xffc0_0000. Denormals in and out, as MXCSR's reset value has it.
+    FAdd,
+    FSub,
+    FMul,
 }
 
 /// A calling convention, where the producer knows it (tc's call analysis); `Unknown` for the JIT,
@@ -208,7 +215,15 @@ pub const S_NEXT: u32 = 72;
 pub const S_POLL: u32 = 76;
 /// `Op::Ext`: the address the builtin returned to.
 pub const S_RES: u32 = 80;
-pub const STATE_SIZE: u32 = 128;
+/// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
+/// the registers such a region uses in and out around it (front.rs Stats::xmm).
+pub const S_XMM: u32 = 128;
+pub const STATE_SIZE: u32 = 256;
+
+/// The state struct offset of xmm register `r`'s 32-bit lane `lane`.
+pub fn xmm_off(r: u32, lane: u32) -> u32 {
+    S_XMM + r * 16 + lane * 4
+}
 
 /// The state struct offset of block parameter k.
 pub fn param_off(k: u32) -> u32 {

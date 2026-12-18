@@ -125,6 +125,7 @@ static RETIRED: Mutex<(u64, u64, front::Stats, u64, u64)> = Mutex::new((
         lowered: 0,
         fallbacks: 0,
         ops: 0,
+        xmm: 0,
     },
     0,
     0,
@@ -150,6 +151,7 @@ fn retire_rec(execs: &Arc<AtomicU64>) {
     t.2.lowered += r.stats.lowered;
     t.2.fallbacks += r.stats.fallbacks;
     t.2.ops += r.stats.ops;
+    t.2.xmm |= r.stats.xmm;
     t.3 += r.execs.load(Relaxed);
     t.4 += r.instrs.load(Relaxed);
 }
@@ -275,7 +277,12 @@ pub fn set_guest_base(base: usize) {
 
 pub fn engine() -> &'static Engine {
     static E: OnceLock<Engine> = OnceLock::new();
-    E.get_or_init(|| {
+    E.get_or_init(|| Engine::new(&config()).expect("wasmtime engine"))
+}
+
+/// The engine's configuration.
+fn config() -> Config {
+    {
         let mut c = Config::new();
         c.memory_reservation(1 << 32)
             .memory_guard_size(64 << 10)
@@ -287,8 +294,8 @@ pub fn engine() -> &'static Engine {
         if envvar::var_os("THESEUS_JIT_PERFMAP").is_some() {
             c.profiler(wasmtime::ProfilingStrategy::PerfMap);
         }
-        Engine::new(&c).expect("wasmtime engine")
-    })
+        c
+    }
 }
 
 /// The guest memory as a wasm memory of `store`. Not `Memory::new`: wasmtime 47 creates host
@@ -333,6 +340,9 @@ struct HostData {
     /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
     calls_back: std::collections::HashSet<u32>,
     stop: Option<(u32, u32, Flow)>,
+    /// The running region's XMM registers (front::Stats::xmm), which live in the state struct
+    /// while it runs: `fallback` and `ext` copy them out to ctx and back around the host's step.
+    xmm: u8,
     /// The difftest's log of what the JIT wrote: address, bytes before.
     log: Option<Vec<(u32, Window)>>,
     info: InstructionInfoFactory,
@@ -354,6 +364,8 @@ struct Compiled {
     run: Arc<Run>,
     frames: Vec<Vec<u32>>,
     replayable: bool,
+    /// front::Stats::xmm.
+    xmm: u8,
     execs: Arc<AtomicU64>,
     count: Arc<AtomicU64>,
     /// Its module (`Jit::mods`) and export index there.
@@ -512,9 +524,9 @@ impl Drop for Jit {
 }
 
 /// A store for the slot at `slot`, with its guest memory, fallback and store-log imports.
-fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
+fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
     let mut store = Store::new(
-        engine(),
+        engine,
         HostData {
             ctx: std::ptr::null_mut(),
             slot,
@@ -525,6 +537,7 @@ fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
             }),
             calls_back: Default::default(),
             stop: None,
+            xmm: 0,
             log: None,
             info: InstructionInfoFactory::new(),
             limits: wasmtime::StoreLimitsBuilder::new()
@@ -719,6 +732,12 @@ fn log_writes(
 impl Jit {
     /// None if no state slot is free.
     fn new(ctx: &Context) -> Option<Jit> {
+        Jit::new_in(ctx, engine())
+    }
+
+    /// A Jit on another engine (the tests' NaN-canonicalising one), compiling in place only:
+    /// the compile threads build for `engine()`.
+    fn new_in(ctx: &Context, engine: &Engine) -> Option<Jit> {
         let base = ctx.memory.as_ptr() as usize;
         BASE.store(base, Relaxed);
         // The guest's top 64 KiB is past GUEST_SIZE, which winapi's guard (crash.rs guard_guest)
@@ -738,7 +757,8 @@ impl Jit {
             .unwrap_or_else(|e| e.into_inner())
             .alloc(MAX_SLOTS)?;
         let slot_addr = SLOT_BASE + k * ir::STATE_SIZE;
-        let (store, mem, fallback, ext, log) = new_store((base + slot_addr as usize) as *mut u8);
+        let (store, mem, fallback, ext, log) =
+            new_store(engine, (base + slot_addr as usize) as *mut u8);
         Some(Jit {
             store,
             mem,
@@ -779,7 +799,7 @@ impl Jit {
         };
         if self.sync {
             let t = Instant::now();
-            let module = Module::new(engine(), &bytes);
+            let module = Module::new(self.store.engine(), &bytes);
             NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             self.publish(batch, module);
             return;
@@ -913,6 +933,7 @@ impl Jit {
                 }),
                 frames: r.frames,
                 replayable,
+                xmm: r.stats.xmm,
                 execs,
                 count,
                 module: id,
@@ -976,7 +997,8 @@ impl Jit {
     /// with its store): the live regions' functions are taken from those.
     fn flush(&mut self) {
         FLUSHES.fetch_add(1, Relaxed);
-        let (mut store, mem, fallback, ext, log) = new_store(self.store.data().slot);
+        let (mut store, mem, fallback, ext, log) =
+            new_store(&self.store.engine().clone(), self.store.data().slot);
         let mut imports = vec![
             Extern::Memory(mem),
             Extern::Func(fallback),
@@ -1109,8 +1131,10 @@ impl Jit {
             (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         }
         let r = self.regions[i].as_ref().expect("JIT: a live region");
+        xmm_in(ctx, slot, r.xmm);
         let d = self.store.data_mut();
         d.ctx = ctx;
+        d.xmm = r.xmm;
         d.run = r.run.clone();
         d.stop = None;
         let res = match r.func.call(&mut self.store, self.slot_addr as i32) {
@@ -1123,6 +1147,8 @@ impl Jit {
                 (slot.add(ir::S_FLAGS as usize) as *const u32).read(),
             );
         }
+        let xmm = self.store.data().xmm;
+        xmm_out(slot, ctx, xmm);
         let rd = |o: u32| unsafe { (slot.add(o as usize) as *const u32).read() };
         let (kind, at, count, frame, next) = (
             rd(ir::S_KIND),
@@ -1171,6 +1197,29 @@ impl Jit {
     }
 }
 
+/// The XMM registers in `mask` from ctx into the state struct (ir::S_XMM).
+fn xmm_in(ctx: &Context, slot: *mut u8, mask: u8) {
+    for r in (0..8).filter(|r| mask & 1 << r != 0) {
+        let v = ctx.cpu64.xmm[r].to_le_bytes();
+        unsafe {
+            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), at, 16);
+        }
+    }
+}
+
+/// The XMM registers in `mask` from the state struct back to ctx.
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u8) {
+    for r in (0..8).filter(|r| mask & 1 << r != 0) {
+        let mut v = [0u8; 16];
+        unsafe {
+            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 16);
+        }
+        ctx.cpu64.xmm[r] = u128::from_le_bytes(v);
+    }
+}
+
 /// The fallback import: the interpreter steps the running region's instruction k.
 fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     FALLBACK_CALLS.fetch_add(1, Relaxed);
@@ -1182,6 +1231,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
         ctx.cpu.flags =
             runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
     }
+    xmm_out(slot, ctx, d.xmm);
     let Some(ins) = d.run.instrs.get(k as usize).copied() else {
         panic!("JIT: fallback {k} out of range");
     };
@@ -1203,6 +1253,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
     }
+    xmm_in(ctx, slot, d.xmm);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
     let smc = matches!(flow, Flow::Next) && near != Some(false) && !code_same(ctx, &d.run.code);
     match flow {
@@ -1244,6 +1295,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         ctx.cpu.flags =
             runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
     }
+    xmm_out(slot, ctx, d.xmm);
     let busy = BUSY.load(Relaxed);
     ctx.depth += 1;
     let r = ctx.dispatch(t);
@@ -1256,6 +1308,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
+    xmm_in(ctx, slot, d.xmm);
     EXT_RUNS.fetch_add(1, Relaxed);
     if code_same(ctx, &d.run.code) {
         1
@@ -1487,18 +1540,19 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
 /// Region `i` in the JIT, undone, then the interpreter for as many instructions: the JIT's exit
 /// (the interpreter's state is what carries on) and what differed.
 fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<String>) {
-    let cpu0 = ctx.cpu.clone();
+    let (cpu0, xmm0) = (ctx.cpu.clone(), ctx.cpu64.xmm);
     // 1. The JIT, its stores (and its fallbacks' writes) logged.
     j.store.data_mut().log = Some(Vec::new());
     let (x, frame) = j.exec(ctx, i);
     let jlog = j.store.data_mut().log.take().unwrap_or_default();
-    let (jregs, jflags) = (ctx.cpu.regs, ctx.cpu.flags);
+    let (jregs, jflags, jxmm) = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu64.xmm);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();
     // 2. Undo it.
     for (a, old) in jlog.iter().rev() {
         ctx.memory.write::<Window>(*a, *old);
     }
     ctx.cpu = cpu0;
+    ctx.cpu64.xmm = xmm0;
     // 3. The interpreter, for as many instructions.
     let mut info = InstructionInfoFactory::new();
     let mut ilog: Vec<(u32, Window)> = Vec::new();
@@ -1561,6 +1615,11 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
             ctx.cpu.flags.bits()
         ));
     }
+    for (r, (a, b)) in jxmm.iter().zip(&ctx.cpu64.xmm).enumerate().take(8) {
+        if a != b {
+            bad.push(format!("xmm{r} jit {a:#034x} interp {b:#034x}"));
+        }
+    }
     if back != j.back {
         bad.push(format!("back edges jit {} interp {back}", j.back));
     }
@@ -1618,6 +1677,7 @@ extern "C" fn report() {
         lowered: a.lowered + r.stats.lowered,
         fallbacks: a.fallbacks + r.stats.fallbacks,
         ops: a.ops + r.stats.ops,
+        xmm: a.xmm | r.stats.xmm,
     });
     let blocks: u64 = ret.1 + recs.iter().map(|r| r.blocks as u64).sum::<u64>();
     eprintln!(

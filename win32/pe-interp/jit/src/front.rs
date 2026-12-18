@@ -490,6 +490,10 @@ struct Fe<'a> {
     mem: Vec<(Aff, u8, V)>,
     /// The current instruction's stores (address, size), for the code check (`smc_exit`).
     stores: Vec<(V, u8)>,
+    /// XMM lanes (register * 4 + lane) known in this block: their value in the state struct.
+    xmm: [Option<V>; 32],
+    /// The XMM registers the lowered code used (bit r: xmm r).
+    xmm_used: u8,
     f: &'a Formed,
     live: &'a [u32],
     bi: usize,
@@ -778,6 +782,7 @@ impl Fe<'_> {
         self.applied = None;
         self.from_state = true;
         self.mem.clear();
+        self.xmm = [None; 32];
     }
 
     /// An indirect branch's target: its register or dword memory operand.
@@ -1055,6 +1060,95 @@ impl Fe<'_> {
         self.emit(Op::BrIf(h, Target::Out(x)));
     }
 
+    // ---- XMM registers: 32-bit lanes in the state struct (ir::S_XMM).
+
+    fn xget(&mut self, x: u32, lane: u32) -> V {
+        self.xmm_used |= 1 << x;
+        let k = (x * 4 + lane) as usize;
+        if let Some(v) = self.xmm[k] {
+            return v;
+        }
+        let v = self.emit(Op::LoadState(xmm_off(x, lane)));
+        self.xmm[k] = Some(v);
+        v
+    }
+
+    fn xset(&mut self, x: u32, lane: u32, v: V) {
+        self.xmm_used |= 1 << x;
+        self.emit(Op::StoreState(xmm_off(x, lane), v));
+        self.xmm[(x * 4 + lane) as usize] = Some(v);
+    }
+
+    /// The SSE forms `supported` admits (`is_sse`), as the interpreter runs them (runtime
+    /// interp_isa.rs sse): no alignment check for movaps/movdqa, round to nearest whatever
+    /// MXCSR says (ldmxcsr is a no-op there).
+    fn sse(&mut self, i: &Instruction, addr: Option<V>) {
+        use Mnemonic::*;
+        let m = i.mnemonic();
+        let xr = |r: Register| r as u32 - Register::XMM0 as u32;
+        let lanes = if is_sse_scalar(m) { 1 } else { 4 };
+        let at = |s: &mut Self, l: u32| {
+            let a = addr.expect("memory operand");
+            if l == 0 {
+                a
+            } else {
+                s.binc(Bin::Add, a, l * 4)
+            }
+        };
+        let src: Vec<V> = (0..lanes)
+            .map(|l| {
+                if i.op1_kind() == OpKind::Memory {
+                    let a = at(self, l);
+                    self.load(4, false, a)
+                } else {
+                    self.xget(xr(i.op1_register()), l)
+                }
+            })
+            .collect();
+        if i.op0_kind() == OpKind::Memory {
+            for (l, &v) in src.iter().enumerate() {
+                let a = at(self, l as u32);
+                self.store(4, a, v);
+            }
+            // One code check (`smc_exit`) for the 16 bytes, not one per lane.
+            if lanes == 4 {
+                let n = self.stores.len();
+                self.stores.truncate(n - 4);
+                self.stores.push((addr.expect("memory operand"), 16));
+            }
+            return;
+        }
+        let d = xr(i.op0_register());
+        match m {
+            Addss | Subss | Mulss => {
+                let a = self.xget(d, 0);
+                let op = match m {
+                    Addss => Bin::FAdd,
+                    Subss => Bin::FSub,
+                    _ => Bin::FMul,
+                };
+                // Not `bin`: no integer folding.
+                let r = self.emit(Op::Bin(op, a, src[0]));
+                self.xset(d, 0, r);
+            }
+            // From memory, movss zeroes the upper lanes; from a register it keeps them.
+            Movss => {
+                self.xset(d, 0, src[0]);
+                if i.op1_kind() == OpKind::Memory {
+                    let z = self.c(0);
+                    for l in 1..4 {
+                        self.xset(d, l, z);
+                    }
+                }
+            }
+            _ => {
+                for (l, &v) in src.iter().enumerate() {
+                    self.xset(d, l as u32, v);
+                }
+            }
+        }
+    }
+
     // ---- Operands.
 
     fn read(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>) -> V {
@@ -1173,6 +1267,7 @@ impl Fe<'_> {
             .then(|| if m == Lea { 0 } else { 1 })
             .map(|_| self.ea(i));
         match m {
+            _ if is_sse(m) => self.sse(i, addr),
             Mov => {
                 let v = self.read(i, 1, size, addr);
                 self.write(i, 0, size, addr, v);
@@ -1543,6 +1638,8 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             aff: HashMap::new(),
             mem: Vec::new(),
             stores: Vec::new(),
+            xmm: [None; 32],
+            xmm_used: 0,
             f,
             live: &live,
             bi,
@@ -1569,6 +1666,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             st.lowered += 1;
         }
         fe.terminate(b.end, instrs.last(), instrs.len() as u32);
+        st.xmm |= fe.xmm_used;
         r.blocks.push(Block {
             pc: b.pc,
             ops: fe.ops,
@@ -1585,6 +1683,9 @@ pub struct Stats {
     pub lowered: u32,
     pub fallbacks: u32,
     pub ops: u32,
+    /// The XMM registers the lowered code uses (bit r: xmm r), in the state struct
+    /// (`ir::S_XMM`): the host copies them in and out around the region and its fallbacks.
+    pub xmm: u8,
 }
 
 /// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
@@ -1621,6 +1722,7 @@ pub fn supported(i: &Instruction) -> bool {
         return false;
     }
     let m = i.mnemonic();
+    let sse = is_sse(m);
     // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
     if m == Leave && i.code() != Code::Leaved {
         return false;
@@ -1658,6 +1760,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Nop
     ) && !is_setcc(m)
         && !is_cmov(m)
+        && !sse
     {
         return false;
     }
@@ -1665,7 +1768,7 @@ pub fn supported(i: &Instruction) -> bool {
         match i.op_kind(n) {
             OpKind::Register => {
                 let r = i.op_register(n);
-                if !(r.is_gpr32() || r.is_gpr16() || r.is_gpr8()) {
+                if !(r.is_gpr32() || r.is_gpr16() || r.is_gpr8() || sse && r.is_xmm()) {
                     return false;
                 }
             }
@@ -1673,7 +1776,7 @@ pub fn supported(i: &Instruction) -> bool {
                 if !mem_ok(i) {
                     return false;
                 }
-                if !matches!(i.memory_size().size(), 1 | 2 | 4) && m != Lea {
+                if !matches!(i.memory_size().size(), 1 | 2 | 4) && m != Lea && !sse {
                     return false;
                 }
             }
@@ -1713,10 +1816,31 @@ pub fn supported(i: &Instruction) -> bool {
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
+        // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
+        _ if sse => {
+            i.op_count() == 2
+                && (0..2).all(|n| i.op_kind(n) != OpKind::Register || i.op_register(n).is_xmm())
+                && (0..2).all(|n| {
+                    i.op_kind(n) != OpKind::Memory
+                        || i.memory_size().size() == if is_sse_scalar(m) { 4 } else { 16 }
+                })
+        }
         Xchg => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register,
         _ if is_cmov(m) => i.op1_kind() == OpKind::Register && op_size(i, 0) != 1,
         _ => true,
     }
+}
+
+/// The SSE instructions lowered: movss and the 128-bit moves (bits, no rounding), and the
+/// single-precision scalar arithmetic (`Bin::FAdd`..).
+fn is_sse(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Movaps | Movups | Movdqa | Movdqu) || is_sse_scalar(m)
+}
+
+fn is_sse_scalar(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Movss | Addss | Subss | Mulss)
 }
 
 fn is_setcc(m: Mnemonic) -> bool {

@@ -209,6 +209,46 @@ impl Fx<'_> {
                     self.i(I::I32WrapI64);
                     self.i(I::LocalSet(lv));
                 }
+                Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul), x, y) => {
+                    let (lx, ly) = (self.l(*x), self.l(*y));
+                    self.i(I::LocalGet(lx));
+                    self.i(I::F32ReinterpretI32);
+                    self.i(I::LocalGet(ly));
+                    self.i(I::F32ReinterpretI32);
+                    self.i(match bo {
+                        Bin::FAdd => I::F32Add,
+                        Bin::FSub => I::F32Sub,
+                        _ => I::F32Mul,
+                    });
+                    self.i(I::I32ReinterpretF32);
+                    self.i(I::LocalSet(lv));
+                    // A NaN result: wasm leaves its bits to the host (an ARM's default NaN is
+                    // positive, and it prefers a signalling operand), so pick x86's. Rare: a
+                    // branch, off the common path.
+                    let nan = |s: &mut Self, l: u32| {
+                        s.i(I::LocalGet(l));
+                        s.i(I::I32Const(0x7fff_ffff));
+                        s.i(I::I32And);
+                        s.i(I::I32Const(0x7f80_0000));
+                        s.i(I::I32GtU);
+                    };
+                    nan(self, lv);
+                    self.i(I::If(wasm_encoder::BlockType::Empty));
+                    // nan(x) ? quiet(x) : nan(y) ? quiet(y) : 0xffc00000
+                    self.i(I::LocalGet(lx));
+                    self.i(I::I32Const(0x40_0000));
+                    self.i(I::I32Or);
+                    self.i(I::LocalGet(ly));
+                    self.i(I::I32Const(0x40_0000));
+                    self.i(I::I32Or);
+                    self.i(I::I32Const(0xffc0_0000u32 as i32));
+                    nan(self, ly);
+                    self.i(I::Select);
+                    nan(self, lx);
+                    self.i(I::Select);
+                    self.i(I::LocalSet(lv));
+                    self.i(I::End);
+                }
                 Op::Bin(bo, x, y) => {
                     let (lx, ly) = (self.l(*x), self.l(*y));
                     self.i(I::LocalGet(lx));
@@ -234,7 +274,7 @@ impl Fx<'_> {
                         Bin::GeS => I::I32GeS,
                         Bin::Mul => I::I32Mul,
                         // Above.
-                        Bin::MulHS => I::Unreachable,
+                        Bin::MulHS | Bin::FAdd | Bin::FSub | Bin::FMul => I::Unreachable,
                     });
                     self.i(I::LocalSet(lv));
                 }
