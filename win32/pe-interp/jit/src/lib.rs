@@ -187,6 +187,9 @@ static Q_LEN: AtomicU32 = AtomicU32::new(0);
 static Q_DONE: AtomicU64 = AtomicU64::new(0);
 static NS_WAIT: AtomicU64 = AtomicU64::new(0);
 static Q_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Heads made `Ent::Covered`, and their entries while covered (not counted toward HOT).
+static COVERED: AtomicU64 = AtomicU64::new(0);
+static COVERED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static STATS: AtomicU32 = AtomicU32::new(0);
 /// THESEUS_JIT_STATS=1: exits at the region's own level by flow (next, jump, call, ret), and
 /// those whose target is itself a compiled region (what linking regions would keep in wasm).
@@ -381,6 +384,10 @@ enum Ent {
     Pending(u32),
     /// Its batch's module is being compiled (`Jit::inflight`), entered this often since.
     InFlight(u32),
+    /// A block of a region whose batch is in flight starts here: entries don't count toward
+    /// HOT until it is published (else the head would be compiled again meanwhile, as a
+    /// region of its own: async over-compiling). Entered this often since.
+    Covered(u32),
     Never,
     Done(usize),
 }
@@ -394,11 +401,15 @@ struct Ready {
     frames: Vec<Vec<u32>>,
     /// The code bytes it was formed from, captured at formation (`same_code` checks them).
     code: Vec<(u32, Box<[u8]>)>,
+    /// Its blocks' addresses but its own: heads it covers (`Ent::Covered`).
+    covers: Vec<u32>,
 }
 
 /// One module's regions, in export order, and when it was requested.
 struct Batch {
     regions: Vec<Ready>,
+    /// The heads made `Ent::Covered` while it is in flight.
+    covered: Vec<u32>,
     asked: Instant,
 }
 
@@ -855,6 +866,17 @@ impl Jit {
         for r in &batch.regions {
             self.map.insert(r.pc, Ent::InFlight(0));
         }
+        let mut batch = batch;
+        for r in &batch.regions {
+            for &h in &r.covers {
+                let e = self.map.entry(h).or_insert(Ent::Count(0));
+                if let Ent::Count(_) = e {
+                    *e = Ent::Covered(0);
+                    batch.covered.push(h);
+                }
+            }
+        }
+        COVERED.fetch_add(batch.covered.len() as u64, Relaxed);
         self.inflight.insert(id, batch);
     }
 
@@ -877,7 +899,16 @@ impl Jit {
             };
             let (r, stats) = front::lower(&f);
             debug_assert!(ir::verify(&r).is_ok(), "{:?}", ir::verify(&r));
+            let mut covers: Vec<u32> = r
+                .blocks
+                .iter()
+                .map(|b| b.pc)
+                .filter(|&a| a != r.pc)
+                .collect();
+            covers.sort_unstable();
+            covers.dedup();
             regions.push(Ready {
+                covers,
                 pc: r.pc,
                 blocks: r.blocks.len() as u32,
                 stats,
@@ -902,6 +933,7 @@ impl Jit {
         WASM_BYTES.fetch_add(bytes.len() as u64, Relaxed);
         let batch = Batch {
             regions,
+            covered: Vec::new(),
             asked: Instant::now(),
         };
         Some((batch, bytes))
@@ -911,6 +943,12 @@ impl Jit {
     /// the heads' entries. A module that failed to build or instantiate makes its heads Never.
     fn publish(&mut self, batch: Batch, module: wasmtime::Result<Module>) {
         let t = Instant::now();
+        // The heads it covered count again (from 0): a region of their own may still pay.
+        for h in &batch.covered {
+            if let Some(e @ Ent::Covered(_)) = self.map.get_mut(h) {
+                *e = Ent::Count(0);
+            }
+        }
         let module = match module {
             Ok(m) => m,
             Err(e) => return self.fail(batch.regions.iter().map(|r| r.pc), "Module::new", &e),
@@ -1131,6 +1169,11 @@ impl Jit {
             Ent::InFlight(n) => {
                 *n += 1;
                 Q_ENTRIES.fetch_add(1, Relaxed);
+                return None;
+            }
+            Ent::Covered(n) => {
+                *n += 1;
+                COVERED_ENTRIES.fetch_add(1, Relaxed);
                 return None;
             }
         };
@@ -1790,6 +1833,11 @@ extern "C" fn report() {
         Q_FULL.load(Relaxed),
         NS_WAIT.load(Relaxed) as f64 / Q_DONE.load(Relaxed).max(1) as f64 / 1e6,
         Q_ENTRIES.load(Relaxed),
+    );
+    eprintln!(
+        "jit: {} heads covered by a region in flight, entered {} times meanwhile (not counted toward HOT)",
+        COVERED.load(Relaxed),
+        COVERED_ENTRIES.load(Relaxed)
     );
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
         let mut v: Vec<&Rec> = recs.iter().collect();

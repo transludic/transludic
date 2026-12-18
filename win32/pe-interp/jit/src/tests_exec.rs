@@ -1027,6 +1027,52 @@ fn queue_dedupe_and_publish() {
     assert!(j.same_code(&ctx, i));
 }
 
+/// A region in flight covers the heads its blocks start at: entering one meanwhile asks for
+/// nothing (no second region over the same code while the first compiles), and once the
+/// module is published it counts from 0 again.
+#[test]
+fn queue_covered_heads_wait() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let f = case("jmp into a loop", |a| {
+        let mut l = a.create_label();
+        a.mov(edx, 0i32)?;
+        a.jmp(l)?;
+        a.set_label(&mut l)?;
+        a.add(eax, ebx)?;
+        a.dec(ecx)?;
+        a.jne(l)?;
+        a.ret()
+    });
+    put(&mut ctx, CODE, &f.0, &f.1);
+    // The loop's head: after mov edx, 0 (5 bytes) and jmp short (2).
+    let inner = CODE + 7;
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..2 * hot {
+        assert!(j.lookup(&ctx, CODE).is_none(), "the compile waited");
+    }
+    assert_eq!((j.next_id, j.inflight.len()), (1, 1), "one request");
+    assert!(
+        matches!(j.map.get(&inner), Some(Ent::Covered(0))),
+        "the loop head isn't covered"
+    );
+    for _ in 0..4 * hot {
+        let _ = j.lookup(&ctx, inner);
+    }
+    assert_eq!(
+        j.next_id, 1,
+        "the covered head asked for a region of its own"
+    );
+    j.collect(true);
+    assert!(j.inflight.is_empty());
+    assert!(
+        matches!(j.map.get(&inner), Some(Ent::Count(0))),
+        "the loop head still covered after the publish"
+    );
+}
+
 /// Code bytes are captured when the region is formed: a write after the request (before the
 /// module is back) makes the published region stale, so `same_code` refuses it at entry.
 #[test]
