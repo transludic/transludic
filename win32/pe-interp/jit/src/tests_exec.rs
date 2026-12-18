@@ -78,24 +78,39 @@ fn inits() -> Vec<Init> {
 /// `lowered`: the cases must lower every instruction (no fallback), so the test covers the
 /// front end rather than the interpreter's step.
 fn check(cases: Vec<(String, Asm)>, lowered: bool) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_mode(cases, lowered, true);
+}
+
+/// A test Context (1 MiB of guest memory) with the cases' code range registered.
+fn test_ctx(n: u32) -> Context {
     set_enabled(true);
-    let n = cases.len() as u32;
     assert!(CODE + n * SPAN <= DATA, "too many cases");
     add_code_range(CODE, CODE + n * SPAN, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+}
+
+/// Assemble case `f` at `at` into ctx's memory.
+fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
+    let mut a = CodeAssembler::new(32).unwrap();
+    f(&mut a).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let bytes = a
+        .assemble(at as u64)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(bytes.len() < SPAN as usize, "{name}: {} bytes", bytes.len());
+    for (o, b) in bytes.iter().enumerate() {
+        ctx.memory.write::<u8>(at + o as u32, *b);
+    }
+}
+
+/// `check`, compiling in place (`sync`) or through the compile queue.
+fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let n = cases.len() as u32;
+    let mut ctx = test_ctx(n);
     let mut heads = Vec::new();
     for (k, (name, f)) in cases.iter().enumerate() {
         let at = CODE + k as u32 * SPAN;
-        let mut a = CodeAssembler::new(32).unwrap();
-        f(&mut a).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let bytes = a
-            .assemble(at as u64)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(bytes.len() < SPAN as usize, "{name}: {} bytes", bytes.len());
-        for (o, b) in bytes.iter().enumerate() {
-            ctx.memory.write::<u8>(at + o as u32, *b);
-        }
+        put(&mut ctx, at, name, f);
         if lowered {
             let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
             let plain = |a: u32| (at..at + SPAN).contains(&a);
@@ -107,8 +122,10 @@ fn check(cases: Vec<(String, Asm)>, lowered: bool) {
     }
     let mut j = Jit::new(&ctx);
     j.log_stores = true;
+    j.sync = sync;
     j.pending = heads.clone();
     j.compile_batch(&ctx);
+    j.collect(true);
     let inits = inits();
     for ((name, _), &h) in cases.iter().zip(&heads) {
         let Some(&Ent::Done(i)) = j.map.get(&h) else {
@@ -815,4 +832,87 @@ fn leave_66() {
         a.ret()
     })];
     check(v, false);
+}
+
+/// Regions compiled through the compile queue run exactly as compiled in place.
+#[test]
+fn queue_runs() {
+    let mut v = alu_cases(0);
+    v.truncate(40);
+    check_mode(v, true, false);
+}
+
+/// A loop: the region the queue tests compile.
+fn queue_case() -> (String, Asm) {
+    case("loop", |a| {
+        let mut l = a.create_label();
+        a.set_label(&mut l)?;
+        a.add(eax, ebx)?;
+        a.dec(ecx)?;
+        a.jne(l)?;
+        a.ret()
+    })
+}
+
+/// Through the queue: a head in flight is interpreted and never asked for twice, however
+/// often it is entered; once its module is back, a lookup publishes it.
+#[test]
+fn queue_dedupe_and_publish() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx);
+    j.sync = false;
+    let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..hot.saturating_sub(1) {
+        assert!(j.lookup(&ctx, CODE).is_none(), "compiled before HOT");
+    }
+    // The HOT-th entry joins a batch; HOT more flush it to the queue.
+    for _ in 0..=hot {
+        assert!(j.lookup(&ctx, CODE).is_none(), "the compile waited");
+    }
+    assert_eq!((j.next_id, j.inflight.len()), (1, 1), "one request");
+    assert!(matches!(j.map.get(&CODE), Some(Ent::InFlight(_))));
+    // Entries while in flight ask for nothing more (dedupe).
+    let mut published = None;
+    for _ in 0..10 * hot {
+        if let Some(i) = j.lookup(&ctx, CODE) {
+            published = Some(i);
+            break;
+        }
+    }
+    assert_eq!(j.next_id, 1, "asked twice");
+    if published.is_none() {
+        j.collect(true);
+        published = j.lookup(&ctx, CODE);
+    }
+    let i = published.expect("published");
+    assert!(j.inflight.is_empty());
+    assert!(j.same_code(&ctx, i));
+}
+
+/// Code bytes are captured when the region is formed: a write after the request (before the
+/// module is back) makes the published region stale, so `same_code` refuses it at entry.
+#[test]
+fn queue_stale_after_capture() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx);
+    j.sync = false;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    assert_eq!(j.inflight.len(), 1);
+    // add -> sub (opcode bit 3) while the module compiles.
+    let b = ctx.memory.read::<u8>(CODE);
+    ctx.memory.write::<u8>(CODE, b ^ 0x28);
+    j.collect(true);
+    let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
+        panic!("not published");
+    };
+    assert!(!j.same_code(&ctx, i), "stale code ran");
+    ctx.memory.write::<u8>(CODE, b);
+    assert!(j.same_code(&ctx, i));
 }

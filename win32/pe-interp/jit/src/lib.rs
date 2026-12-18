@@ -9,6 +9,15 @@
 //! lets the host poll. THESEUS_JIT_PERFMAP=1 writes /tmp/perf-<pid>.map (feature `perfmap`).
 //! THESEUS_JIT_DUMP=<file> writes the compiled regions at exit, hottest first.
 //!
+//! Compiles run in the background: a batch is formed, lowered and emitted on the guest thread
+//! (with its code bytes captured), and `Module::new` runs on THESEUS_JIT_THREADS (default 1)
+//! low-priority compile threads, from a queue of THESEUS_JIT_QUEUE (default 16) requests. The
+//! guest thread keeps interpreting the heads meanwhile and instantiates a finished module at
+//! its next region lookup. Nothing waits on a compile: a full queue drops the request (the
+//! heads count up to HOT again). THESEUS_JIT_SYNC=1 compiles in place instead, as before.
+//! THESEUS_JIT_STATS=1 classifies region exits for the report (a map lookup per exit: not for
+//! timed runs).
+//!
 //! Natively the wasm memory *is* the guest memory: wasmtime takes the runtime's 4 GiB
 //! allocation (plus its 64 KiB tail as the guard) through a MemoryCreator, so guest accesses
 //! compile to a plain load/store off the base with no bounds check. Each thread's CPU state
@@ -28,7 +37,7 @@ mod tests_ir;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 use iced_x86::{Instruction, InstructionInfoFactory, OpAccess, Register};
@@ -46,6 +55,9 @@ static MODE: AtomicU32 = AtomicU32::new(0);
 static HOT: AtomicU32 = AtomicU32::new(50);
 static BATCH: AtomicU32 = AtomicU32::new(8);
 static POLL: AtomicU32 = AtomicU32::new(64);
+static SYNC: AtomicU32 = AtomicU32::new(0);
+static THREADS: AtomicU32 = AtomicU32::new(1);
+static QUEUE: AtomicU32 = AtomicU32::new(16);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SLOTS: AtomicU32 = AtomicU32::new(0);
 const SLOT_BASE: u32 = 0xFFFF_0000;
@@ -76,6 +88,18 @@ static POLLS: AtomicU64 = AtomicU64::new(0);
 static DIFF_RUNS: AtomicU64 = AtomicU64::new(0);
 static DIFF_BAD: AtomicU64 = AtomicU64::new(0);
 static DIFF_SKIP: AtomicU64 = AtomicU64::new(0);
+/// Background compiles: batches queued, dropped (queue full) and published; the time from
+/// request to publish; region lookups that found their head still compiling.
+static Q_SENT: AtomicU64 = AtomicU64::new(0);
+static Q_FULL: AtomicU64 = AtomicU64::new(0);
+static Q_DONE: AtomicU64 = AtomicU64::new(0);
+static NS_WAIT: AtomicU64 = AtomicU64::new(0);
+static Q_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static STATS: AtomicU32 = AtomicU32::new(0);
+/// THESEUS_JIT_STATS=1: exits at the region's own level by flow (next, jump, call, ret), and
+/// those whose target is itself a compiled region (what linking regions would keep in wasm).
+static EXITS_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LINKABLE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn env_u32(name: &str) -> Option<u32> {
     envvar::var(name).ok().and_then(|v| v.parse().ok())
@@ -90,11 +114,21 @@ pub fn install() {
         ("THESEUS_JIT_HOT", &HOT),
         ("THESEUS_JIT_BATCH", &BATCH),
         ("THESEUS_JIT_POLL", &POLL),
+        ("THESEUS_JIT_THREADS", &THREADS),
+        ("THESEUS_JIT_QUEUE", &QUEUE),
     ] {
         if let Some(v) = env_u32(name) {
             var.store(v.max(1), Relaxed);
         }
     }
+    SYNC.store(
+        u32::from(env_u32("THESEUS_JIT_SYNC").unwrap_or(0) != 0),
+        Relaxed,
+    );
+    STATS.store(
+        u32::from(env_u32("THESEUS_JIT_STATS").unwrap_or(0) != 0),
+        Relaxed,
+    );
     MODE.store(mode, Relaxed);
     set_block_hook(hook);
     unsafe extern "C" {
@@ -229,8 +263,84 @@ enum Ent {
     Count(u32),
     /// Waiting for its batch, entered this often since.
     Pending(u32),
+    /// Its batch's module is being compiled (`Jit::inflight`), entered this often since.
+    InFlight(u32),
     Never,
     Done(usize),
+}
+
+/// A formed region, waiting for its module.
+struct Ready {
+    pc: u32,
+    blocks: u32,
+    stats: front::Stats,
+    instrs: Vec<Instruction>,
+    frames: Vec<Vec<u32>>,
+    /// The code bytes it was formed from, captured at formation (`same_code` checks them).
+    code: Vec<(u32, Box<[u8]>)>,
+}
+
+/// One module's regions, in export order, and when it was requested.
+struct Batch {
+    regions: Vec<Ready>,
+    asked: Instant,
+}
+
+// ---- The compile queue.
+
+/// A request to the compile threads: one module's wasm, and where its Module goes.
+struct Job {
+    id: u64,
+    bytes: Vec<u8>,
+    reply: mpsc::Sender<Built>,
+}
+
+struct Built {
+    id: u64,
+    module: wasmtime::Result<Module>,
+}
+
+/// The queue in front of the compile threads, which are started on first use: bounded at
+/// THESEUS_JIT_QUEUE requests, served by THESEUS_JIT_THREADS threads at nice 19.
+fn queue() -> &'static mpsc::SyncSender<Job> {
+    static Q: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
+    Q.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE.load(Relaxed).max(1) as usize);
+        let rx = Arc::new(Mutex::new(rx));
+        for n in 0..THREADS.load(Relaxed).max(1) {
+            let rx = rx.clone();
+            std::thread::Builder::new()
+                .name(format!("jit-compile-{n}"))
+                .spawn(move || {
+                    lower_priority();
+                    loop {
+                        let job = match rx.lock() {
+                            Ok(r) => r.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(job) = job else { return };
+                        let t = Instant::now();
+                        let module = Module::new(engine(), &job.bytes);
+                        NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                        // The guest thread may have gone: its module is dropped.
+                        let _ = job.reply.send(Built { id: job.id, module });
+                    }
+                })
+                .expect("JIT compile thread");
+        }
+        tx
+    })
+}
+
+/// The calling thread at nice 19 (Linux: PRIO_PROCESS with who 0 is the calling thread).
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        unsafe { setpriority(0, 0, 19) };
+    }
 }
 
 struct Jit {
@@ -244,6 +354,12 @@ struct Jit {
     fast: Vec<(u32, u32)>,
     regions: Vec<Compiled>,
     pending: Vec<u32>,
+    /// Compile in place (THESEUS_JIT_SYNC=1; the tests set it) instead of on the queue.
+    sync: bool,
+    /// Batches on the queue, by request id; their modules come back on `built`.
+    inflight: HashMap<u64, Batch>,
+    next_id: u64,
+    built: (mpsc::Sender<Built>, mpsc::Receiver<Built>),
     /// Compile with the difftest's store log (THESEUS_JIT=2; the tests set it).
     log_stores: bool,
     /// The back edges the last `exec` counted (`back_edges`), for the difftest.
@@ -357,55 +473,67 @@ impl Jit {
             fast: vec![(0, 0); FAST],
             regions: Vec::new(),
             pending: Vec::new(),
+            sync: SYNC.load(Relaxed) != 0,
+            inflight: HashMap::new(),
+            next_id: 0,
+            built: mpsc::channel(),
             log_stores: MODE.load(Relaxed) == 2,
             back: 0,
         }
     }
 
-    /// Compile the pending heads, as one module.
+    /// Compile the pending heads as one module: in place when `sync`, else as a request on the
+    /// compile queue (the heads are then `InFlight` until `collect` publishes it).
     fn compile_batch(&mut self, ctx: &Context) {
+        let Some((batch, bytes)) = self.form_batch(ctx) else {
+            return;
+        };
+        if self.sync {
+            let t = Instant::now();
+            let module = Module::new(engine(), &bytes).expect("wasm module");
+            NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            self.publish(batch, &module);
+            return;
+        }
+        let id = self.next_id;
+        let job = Job {
+            id,
+            bytes,
+            reply: self.built.0.clone(),
+        };
+        if queue().try_send(job).is_err() {
+            // Full: never wait. The heads are interpreted and ask again after HOT entries.
+            Q_FULL.fetch_add(1, Relaxed);
+            for r in &batch.regions {
+                self.map.insert(r.pc, Ent::Count(0));
+            }
+            return;
+        }
+        Q_SENT.fetch_add(1, Relaxed);
+        self.next_id = id.wrapping_add(1);
+        for r in &batch.regions {
+            self.map.insert(r.pc, Ent::InFlight(0));
+        }
+        self.inflight.insert(id, batch);
+    }
+
+    /// Form, lower and emit the pending heads: the batch and its wasm, or None if no head
+    /// forms a region (those become `Never`).
+    fn form_batch(&mut self, ctx: &Context) -> Option<(Batch, Vec<u8>)> {
         let t0 = Instant::now();
         let heads = std::mem::take(&mut self.pending);
         let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
         let plain = |a: u32| accepts(ctx, a) && !translated_at(ctx, a);
-        let mut formed = Vec::new();
+        let mut irs = Vec::new();
+        let mut regions = Vec::new();
         for &pc in &heads {
-            match front::form(pc, &read, &plain) {
-                Some(f) => {
-                    let (r, st) = front::lower(&f);
-                    debug_assert!(ir::verify(&r).is_ok(), "{:?}", ir::verify(&r));
-                    formed.push((f, r, st));
-                }
-                None => {
-                    self.map.insert(pc, Ent::Never);
-                    self.fast[fast_slot(pc)] = (pc, u32::MAX);
-                }
-            }
-        }
-        if formed.is_empty() {
-            return;
-        }
-        let difftest = self.log_stores;
-        let opts = wasm::Options {
-            guest_off: 0,
-            shared: false,
-            log_stores: difftest,
-            poll: POLL.load(Relaxed),
-        };
-        let regions: Vec<&ir::Region> = formed.iter().map(|(_, r, _)| r).collect();
-        let bytes = wasm::emit_module(&regions, &opts);
-        let t1 = Instant::now();
-        let module = Module::new(engine(), &bytes).expect("wasm module");
-        let t2 = Instant::now();
-        let mut imports = vec![Extern::Memory(self.mem), Extern::Func(self.fallback)];
-        if difftest {
-            imports.push(Extern::Func(self.log));
-        }
-        let inst = Instance::new(&mut self.store, &module, &imports).expect("instance");
-        for (k, (f, r, st)) in formed.into_iter().enumerate() {
-            let func = inst
-                .get_typed_func::<i32, i32>(&mut self.store, &format!("r{k}"))
-                .expect("region export");
+            let Some(f) = front::form(pc, &read, &plain) else {
+                self.map.insert(pc, Ent::Never);
+                self.fast[fast_slot(pc)] = (pc, u32::MAX);
+                continue;
+            };
+            let (r, stats) = front::lower(&f);
+            debug_assert!(ir::verify(&r).is_ok(), "{:?}", ir::verify(&r));
             let code = f
                 .ranges
                 .iter()
@@ -416,23 +544,66 @@ impl Jit {
                     (a, b)
                 })
                 .collect();
+            regions.push(Ready {
+                pc: r.pc,
+                blocks: r.blocks.len() as u32,
+                stats,
+                instrs: f.instrs,
+                frames: f.frames,
+                code,
+            });
+            irs.push(r);
+        }
+        if regions.is_empty() {
+            return None;
+        }
+        let opts = wasm::Options {
+            guest_off: 0,
+            shared: false,
+            log_stores: self.log_stores,
+            poll: POLL.load(Relaxed),
+        };
+        let refs: Vec<&ir::Region> = irs.iter().collect();
+        let bytes = wasm::emit_module(&refs, &opts);
+        NS_LOWER.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        WASM_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+        let batch = Batch {
+            regions,
+            asked: Instant::now(),
+        };
+        Some((batch, bytes))
+    }
+
+    /// Instantiate `module` (built from `batch`) in this thread's store and make its regions
+    /// the heads' entries.
+    fn publish(&mut self, batch: Batch, module: &Module) {
+        let t = Instant::now();
+        let mut imports = vec![Extern::Memory(self.mem), Extern::Func(self.fallback)];
+        if self.log_stores {
+            imports.push(Extern::Func(self.log));
+        }
+        let inst = Instance::new(&mut self.store, module, &imports).expect("instance");
+        for (k, r) in batch.regions.into_iter().enumerate() {
+            let func = inst
+                .get_typed_func::<i32, i32>(&mut self.store, &format!("r{k}"))
+                .expect("region export");
             let execs: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
             let count: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
             RECS.lock().unwrap().push(Rec {
                 pc: r.pc,
-                blocks: r.blocks.len() as u32,
-                instrs_static: f.instrs.len() as u32,
-                stats: st,
+                blocks: r.blocks,
+                instrs_static: r.instrs.len() as u32,
+                stats: r.stats,
                 execs,
                 instrs: count,
             });
-            let replayable = f.instrs.iter().all(replayable);
+            let replayable = r.instrs.iter().all(replayable);
             self.regions.push(Compiled {
                 pc: r.pc,
                 func,
-                code,
-                instrs: f.instrs.into(),
-                frames: f.frames,
+                code: r.code,
+                instrs: r.instrs.into(),
+                frames: r.frames,
                 replayable,
                 execs,
                 count,
@@ -442,12 +613,28 @@ impl Jit {
             self.fast[fast_slot(r.pc)] = (r.pc, i as u32 + 1);
             COMPILES.fetch_add(1, Relaxed);
         }
-        let t3 = Instant::now();
         MODULES.fetch_add(1, Relaxed);
-        NS_LOWER.fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
-        NS_MODULE.fetch_add((t2 - t1).as_nanos() as u64, Relaxed);
-        NS_INST.fetch_add((t3 - t2).as_nanos() as u64, Relaxed);
-        WASM_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+        NS_INST.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// Publish the modules the compile threads have finished; with `wait`, every batch in
+    /// flight (the tests and nothing else: the guest never waits on a compile).
+    fn collect(&mut self, wait: bool) {
+        while !self.inflight.is_empty() {
+            let b = if wait {
+                self.built.1.recv().ok()
+            } else {
+                self.built.1.try_recv().ok()
+            };
+            let Some(b) = b else { return };
+            let Some(batch) = self.inflight.remove(&b.id) else {
+                continue;
+            };
+            NS_WAIT.fetch_add(batch.asked.elapsed().as_nanos() as u64, Relaxed);
+            Q_DONE.fetch_add(1, Relaxed);
+            let module = b.module.expect("wasm module");
+            self.publish(batch, &module);
+        }
     }
 
     fn lookup(&mut self, ctx: &Context, pc: u32) -> Option<usize> {
@@ -457,6 +644,9 @@ impl Jit {
             && i != 0
         {
             return (i != u32::MAX).then(|| i as usize - 1);
+        }
+        if !self.inflight.is_empty() {
+            self.collect(false);
         }
         let hot = HOT.load(Relaxed);
         let e = self.map.entry(pc).or_insert(Ent::Count(0));
@@ -483,6 +673,11 @@ impl Jit {
                 // Hot enough not to wait for a full batch any longer.
                 *n += 1;
                 *n >= hot
+            }
+            Ent::InFlight(n) => {
+                *n += 1;
+                Q_ENTRIES.fetch_add(1, Relaxed);
+                return None;
             }
         };
         if !flush {
@@ -667,6 +862,22 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
         } else {
             j.exec(ctx, i)
         };
+        if frame == 0 && STATS.load(Relaxed) != 0 {
+            let (k, t) = match x.flow {
+                Flow::Next => (0, x.next),
+                Flow::Jump(t) => (1, t),
+                Flow::Call(t) => (2, t),
+                Flow::Ret(t) => (3, t),
+            };
+            if let Some(c) = EXITS_BY.get(k) {
+                c.fetch_add(1, Relaxed);
+            }
+            if matches!(j.map.get(&t), Some(Ent::Done(_)))
+                && let Some(c) = LINKABLE_BY.get(k)
+            {
+                c.fetch_add(1, Relaxed);
+            }
+        }
         let frames = if frame == 0 {
             Vec::new()
         } else {
@@ -946,6 +1157,35 @@ extern "C" fn report() {
         .map(|(n, m)| format!("{m:?} {n}"))
         .collect();
     eprintln!("jit: fallbacks by mnemonic: {}", top.join(", "));
+    if STATS.load(Relaxed) != 0 {
+        let v: Vec<String> = ["next", "jump", "call", "ret"]
+            .iter()
+            .zip(EXITS_BY.iter().zip(LINKABLE_BY.iter()))
+            .map(|(n, (e, l))| format!("{n} {} ({} to a region)", e.load(Relaxed), l.load(Relaxed)))
+            .collect();
+        eprintln!(
+            "jit: exits at the region's own level: {}; {} from inline frames",
+            v.join(", "),
+            FRAME_EXITS.load(Relaxed)
+        );
+    }
+    let sent = Q_SENT.load(Relaxed);
+    eprintln!(
+        "jit: compile queue ({}): {sent} batches queued, {} published, {} dropped (queue full); {:.2} ms from request to publish per batch; {} entries interpreted while in flight",
+        if SYNC.load(Relaxed) != 0 {
+            "off, THESEUS_JIT_SYNC=1".to_string()
+        } else {
+            format!(
+                "{} threads, {} deep",
+                THREADS.load(Relaxed).max(1),
+                QUEUE.load(Relaxed).max(1)
+            )
+        },
+        Q_DONE.load(Relaxed),
+        Q_FULL.load(Relaxed),
+        NS_WAIT.load(Relaxed) as f64 / Q_DONE.load(Relaxed).max(1) as f64 / 1e6,
+        Q_ENTRIES.load(Relaxed),
+    );
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
         let mut v: Vec<&Rec> = recs.iter().collect();
         v.sort_by_key(|r| std::cmp::Reverse(r.instrs.load(Relaxed)));
