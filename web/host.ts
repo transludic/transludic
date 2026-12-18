@@ -26,7 +26,7 @@ import { EVENTS_URL } from "./config.js";
 import { Presenter, unknownSurface } from "./present.js";
 import { isPostedFrame, Surfaces } from "./surfaces.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
-import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
+import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_CRYSIS, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
@@ -1992,8 +1992,9 @@ const PROGRAMS = new Map<string, Program>([
   // The Crysis single-player demo (deusex-web/crysis; CryEngine 2 on Direct3D 9): C:\ is
   // public/crysis (crysis/web_tree.sh: the demo's files in C:\Crysis, the shader store
   // theseus-fx and the player's profile and shader cache under C:\Users\Player), listed in
-  // crysis-index.json. Private: the user's own copy, never in a hosted build.
-  ...(HOSTED ? [] : [["cry_prog", {
+  // crysis-index.json. Private: the user's own copy; in a hosted build only behind SHIP_CRYSIS (a
+  // local/LAN preview build, publish/build.py; never the live site).
+  ...(SHIP_CRYSIS ? [["cry_prog", {
     title: "Crysis (SP demo)",
     files: tree("crysis"),
     d3d9: true,
@@ -2010,7 +2011,7 @@ const PROGRAMS = new Map<string, Program>([
       // HLSL compiled offline (tools/shadercap): no compiler runs in the page.
       ["THESEUS_FX_STORE", "C:\\Crysis\\theseus-fx"],
     ],
-  }] as [string, Program]]),
+  }] as [string, Program]] : []),
   // The Prey PC demo (deusex-web/prey; id Tech 4): the C:\ tree (the demo in C:\Prey: prey.exe
   // and base\demo00.pk4, as prey/extract.sh leaves them) served from public/prey, listed in
   // prey-index.json. OpenGL through the compatibility front end on WebGPU. Private: the user's own
