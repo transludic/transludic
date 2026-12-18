@@ -978,10 +978,15 @@ mod plock {
             }
         }
         WAITING.fetch_add(1, Ordering::Relaxed);
+        // Waiting for the lock (trace::LastCall::state 1, as turn mode's acquire_turn notes a
+        // wait for the turn): a stall report shows a thread stuck here as such, not as running
+        // or blocked. Only once the spins gave up, so the fast path and short waits pay nothing.
+        crate::trace::note_state(1);
         while WORD.swap(2, Ordering::Acquire) != 0 {
             wait(2);
         }
         WAITING.fetch_sub(1, Ordering::Relaxed);
+        crate::trace::note_state(0);
     }
 
     #[inline]
@@ -1517,3 +1522,7 @@ mod tests {
 #[cfg(test)]
 #[path = "gil_wait_tests.rs"]
 mod gil_wait_tests;
+
+#[cfg(test)]
+#[path = "gil_plock_state_tests.rs"]
+mod gil_plock_state_tests;
