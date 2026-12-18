@@ -97,13 +97,114 @@ fn plain_two_push_call_reads_the_first_push() {
 
 /// A builtin that ignores its arguments (the derive's IGNORES/IGNORES_FAILS heuristic) is
 /// reported as "builtin-ignores", which the gate counts and doesn't fail, as it does for
-/// imports of that kind; a stub on a path stays builtin-partial-stub (issue 2163).
+/// imports of that kind; a stub on a path stays builtin-partial-stub (issue 2163). This is the
+/// mapping the report uses for every GetProcAddress name a builtin has.
 #[test]
 fn ignores_kind_is_not_a_partial_stub() {
     use winapi::stub_kind as k;
-    assert_eq!(partial_status(k::IGNORES), "builtin-ignores");
-    assert_eq!(partial_status(k::IGNORES_FAILS), "builtin-ignores-fails");
-    assert_eq!(partial_status(k::PARTIAL_STUB), "builtin-partial-stub");
-    assert_eq!(partial_status(k::PARTIAL_TODO), "builtin-partial-stub");
-    assert_eq!(partial_status(k::PARTIAL_PANIC), "builtin-partial-stub");
+    assert_eq!(
+        gpa_builtin_status(Class::Partial(k::IGNORES)),
+        "builtin-ignores"
+    );
+    assert_eq!(
+        gpa_builtin_status(Class::Partial(k::IGNORES_FAILS)),
+        "builtin-ignores-fails"
+    );
+    for kind in [k::PARTIAL_STUB, k::PARTIAL_TODO, k::PARTIAL_PANIC] {
+        assert_eq!(
+            gpa_builtin_status(Class::Partial(kind)),
+            "builtin-partial-stub"
+        );
+    }
+    assert_eq!(gpa_builtin_status(Class::Stub(k::EXPLICIT)), "builtin-stub");
+    assert_eq!(gpa_builtin_status(Class::Implemented), "resolves");
+    assert!(gpa_builtin_status(Class::Missing).starts_with("builtin-missing"));
+}
+
+fn imp(dll: &str, func: &str, iat: u32) -> Imp {
+    Imp {
+        dll: dll.into(),
+        func: func.into(),
+        iat,
+        addr: 0,
+        module: false,
+        data: false,
+        stat: true,
+    }
+}
+
+/// CrySystem's IAT as the report builds it (summarize): its imports, their slots, and which one
+/// is GetProcAddress.
+struct Fixture {
+    imports: Vec<Imp>,
+    iat: HashMap<u32, usize>,
+    gpa: HashSet<usize>,
+    gpa_regs: HashSet<Register>,
+}
+
+impl Fixture {
+    fn crysystem() -> Self {
+        let imports = vec![
+            imp("kernel32", "GetModuleHandleA", 0x366b_5258),
+            imp("kernel32", "GetProcAddress", 0x366b_520c),
+        ];
+        let iat = imports
+            .iter()
+            .enumerate()
+            .map(|(k, i)| (i.iat, k))
+            .collect();
+        Fixture {
+            imports,
+            iat,
+            gpa: HashSet::from([1]),
+            gpa_regs: HashSet::new(),
+        }
+    }
+
+    /// The GetProcAddress sites the report reads in `code` (a block at 0x36503dec).
+    fn sites(&self, code: &[u8]) -> Vec<(u32, String)> {
+        let scan = GpaScan {
+            iat: &self.iat,
+            imports: &self.imports,
+            gpa: &self.gpa,
+            gpa_regs: &self.gpa_regs,
+        };
+        let insts = decode(code, 0x3650_3dec);
+        scan.sites(0x3650_3dec, insts.iter(), |a| match a {
+            0x366b_57a8 => Some("GetSystemWow64DirectoryA".into()),
+            0x366b_579c => Some("kernel32".into()),
+            _ => None,
+        })
+        .into_iter()
+        .map(|(ip, name, _)| (ip, name))
+        .collect()
+    }
+}
+
+/// The report's own scan (IAT slot to import to the push tracker) reads CrySystem's name past
+/// its GetModuleHandleA("kernel32") call, not the module name (issue 2162).
+#[test]
+fn report_reads_the_name_past_get_module_handle() {
+    let f = Fixture::crysystem();
+    assert_eq!(
+        f.sites(CRYSYSTEM_PROBE),
+        [(0x3650_3dfd, "GetSystemWow64DirectoryA".to_string())]
+    );
+}
+
+/// MSVC hoists the IAT load out of the calls: `mov esi, [GetModuleHandleA]` between the pushes
+/// isn't a call, so it takes nothing off the stack.
+#[test]
+fn a_load_of_the_get_module_handle_slot_pops_nothing() {
+    let code = [
+        0x68, 0xa8, 0x57, 0x6b, 0x36, // push 0x366b57a8 ("GetSystemWow64DirectoryA")
+        0x8b, 0x35, 0x58, 0x52, 0x6b, 0x36, // mov esi, [0x366b5258] (GetModuleHandleA)
+        0x57, // push edi (the module handle)
+        0xff, 0x15, 0x0c, 0x52, 0x6b, 0x36, // call [0x366b520c] (GetProcAddress)
+    ];
+    let f = Fixture::crysystem();
+    assert_eq!(
+        f.sites(&code),
+        [(0x3650_3df8, "GetSystemWow64DirectoryA".to_string())]
+    );
 }

@@ -187,7 +187,7 @@ struct Mod {
     imports: Vec<Imp>,
     /// GetProcAddress names at call sites: (site, name, and for `call reg` the block and the
     /// register, which must hold GetProcAddress: loaded from its slot in the same function).
-    gpa_sites: Vec<(u32, String, Option<(u32, Register)>)>,
+    gpa_sites: Vec<GpaSite>,
     /// Blocks loading GetProcAddress's IAT slot into a register.
     gpa_loads: Vec<(u32, Register)>,
     /// Strings in the module that are names of functions winapi has.
@@ -529,8 +529,6 @@ fn entries_path(layout_path: &str, file: &str) -> std::path::PathBuf {
         .join(format!("{stem}.entries"))
 }
 
-/// The absolute address an instruction's memory operand names, if it has one without base or
-/// index register (or RIP-relative).
 /// The values a block pushes, as far as they are known, to read GetProcAddress's name argument
 /// (pushed first of its two). A `push reg` pushes the constant last moved into it, else 0.
 #[derive(Default)]
@@ -598,6 +596,66 @@ fn stdcall_pops(dll: &str, func: &str) -> usize {
     }
 }
 
+/// A GetProcAddress call site: (call address, the name or "ordinal<n>", the block and register
+/// it calls through when that is a register loaded from GetProcAddress's IAT slot).
+type GpaSite = (u32, String, Option<(u32, Register)>);
+
+/// What a module's GetProcAddress call sites are read with: its IAT slots and imports, which of
+/// them is GetProcAddress, and the registers loaded from its slot anywhere in the module.
+struct GpaScan<'a> {
+    iat: &'a HashMap<u32, usize>,
+    imports: &'a [Imp],
+    gpa: &'a HashSet<usize>,
+    gpa_regs: &'a HashSet<Register>,
+}
+
+impl GpaScan<'_> {
+    /// The import a `call [IAT slot]` or another instruction's memory operand names.
+    fn import_at(&self, x: &iced_x86::Instruction) -> Option<(&str, &str)> {
+        abs_mem(x)
+            .and_then(|a| self.iat.get(&a))
+            .and_then(|&k| self.imports.get(k))
+            .map(|i| (i.dll.as_str(), i.func.as_str()))
+    }
+
+    /// The GetProcAddress calls in the block at `block` and the names they look up, read from
+    /// the block's pushes (`name_at` reads a pushed name's string).
+    fn sites<'i>(
+        &self,
+        block: u32,
+        code: impl IntoIterator<Item = &'i iced_x86::Instruction>,
+        name_at: impl Fn(u32) -> Option<String>,
+    ) -> Vec<GpaSite> {
+        let mut sites = Vec::new();
+        let mut pushes = PushTrack::default();
+        for x in code {
+            let indirect_call = x.flow_control() == FlowControl::IndirectCall;
+            let via_slot = indirect_call
+                && abs_mem(x)
+                    .is_some_and(|a| self.iat.get(&a).is_some_and(|k| self.gpa.contains(k)));
+            let via_reg = (indirect_call
+                && x.op0_kind() == OpKind::Register
+                && self.gpa_regs.contains(&x.op0_register()))
+            .then(|| (block, x.op0_register()));
+            // GetProcAddress(hModule, lpProcName): the name is pushed first.
+            pushes.step(x, self.import_at(x));
+            if via_slot || via_reg.is_some() {
+                if let Some(name) = pushes.gpa_name() {
+                    if let Some(s) = name_at(name) {
+                        sites.push((x.ip32(), s, via_reg));
+                    } else if name != 0 && name < 0x10000 {
+                        sites.push((x.ip32(), format!("ordinal{name}"), via_reg));
+                    }
+                }
+                pushes.clear();
+            }
+        }
+        sites
+    }
+}
+
+/// The absolute address an instruction's memory operand names, if it has one without base or
+/// index register (or RIP-relative).
 fn abs_mem(i: &iced_x86::Instruction) -> Option<u32> {
     if !(0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory) {
         return None;
@@ -750,6 +808,12 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
         }
     }
 
+    let gpa_scan = GpaScan {
+        iat: &iat,
+        imports: &imports,
+        gpa: &gpa,
+        gpa_regs: &gpa_regs,
+    };
     let mut blocks = HashMap::new();
     let mut gpa_sites = Vec::new();
     for (&addr, b) in &state.blocks {
@@ -757,19 +821,16 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             continue;
         };
         let mut blk = Blk::default();
-        let mut pushes = PushTrack::default();
+        gpa_sites.extend(gpa_scan.sites(addr, is.iter().map(|i| &i.iced), |a| {
+            ident_at(&state, base, image_end, a)
+        }));
         for i in is {
             let x = &i.iced;
             let ip = x.ip32();
             let mem = abs_mem(x);
-            let mut gpa_call = false;
-            let mut via_reg = None;
             if let Some(a) = mem {
                 if let Some(&k) = iat.get(&a) {
                     blk.refs.push((ip, k));
-                    if gpa.contains(&k) && matches!(x.flow_control(), FlowControl::IndirectCall) {
-                        gpa_call = true;
-                    }
                 } else if in_data(a) {
                     blk.ptrs.extend(table(a));
                 }
@@ -778,13 +839,6 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
                 && in_data(a)
             {
                 blk.ptrs.extend(table(a));
-            }
-            if x.flow_control() == FlowControl::IndirectCall
-                && x.op0_kind() == OpKind::Register
-                && gpa_regs.contains(&x.op0_register())
-            {
-                gpa_call = true;
-                via_reg = Some((addr, x.op0_register()));
             }
             for k in 0..x.op_count() {
                 if matches!(x.op_kind(k), OpKind::Immediate32 | OpKind::Immediate32to64) {
@@ -795,22 +849,6 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
                         blk.ptrs.extend(table(v));
                     }
                 }
-            }
-            // GetProcAddress(hModule, lpProcName): the name is pushed first.
-            let callee = mem
-                .and_then(|a| iat.get(&a))
-                .and_then(|&k| imports.get(k))
-                .map(|i| (i.dll.as_str(), i.func.as_str()));
-            pushes.step(x, callee);
-            if gpa_call {
-                if let Some(name) = pushes.gpa_name() {
-                    if let Some(s) = ident_at(&state, base, image_end, name) {
-                        gpa_sites.push((ip, s, via_reg));
-                    } else if name != 0 && name < 0x10000 {
-                        gpa_sites.push((ip, format!("ordinal{name}"), via_reg));
-                    }
-                }
-                pushes.clear();
             }
         }
         let last = is.last().unwrap();
@@ -1405,14 +1443,7 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             .collect();
         dlls.sort();
         if let Some(d) = dlls.first() {
-            let c = ctx.class(d, name);
-            let s = match c {
-                Class::Missing => "builtin-missing (GetProcAddress returns NULL)",
-                Class::Stub(_) => "builtin-stub",
-                Class::Partial(k) => partial_status(k),
-                Class::Implemented => "resolves",
-            };
-            return (s.into(), d.to_string());
+            return (gpa_builtin_status(ctx.class(d, name)).into(), d.to_string());
         }
         if let Some(ds) = ctx.known.get(name) {
             return (
@@ -2054,14 +2085,18 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A GetProcAddress name's status when its builtin is implemented but for some path (a stub or
-/// todo there), or only ignores its arguments (the derive's IGNORES heuristic, which the import
-/// gate counts and doesn't fail for imports either: issue 2163).
-fn partial_status(kind: u8) -> &'static str {
-    match kind {
-        winapi::stub_kind::IGNORES => "builtin-ignores",
-        winapi::stub_kind::IGNORES_FAILS => "builtin-ignores-fails",
-        _ => "builtin-partial-stub",
+/// A GetProcAddress name's status when a builtin of the layout has it, by its class. A builtin
+/// implemented but for some path (a stub or todo there) is a partial stub; one that only ignores
+/// its arguments (the derive's IGNORES heuristic, which the import gate counts and doesn't fail
+/// for imports either: issue 2163) is "builtin-ignores".
+fn gpa_builtin_status(c: Class) -> &'static str {
+    match c {
+        Class::Missing => "builtin-missing (GetProcAddress returns NULL)",
+        Class::Stub(_) => "builtin-stub",
+        Class::Partial(winapi::stub_kind::IGNORES) => "builtin-ignores",
+        Class::Partial(winapi::stub_kind::IGNORES_FAILS) => "builtin-ignores-fails",
+        Class::Partial(_) => "builtin-partial-stub",
+        Class::Implemented => "resolves",
     }
 }
 
