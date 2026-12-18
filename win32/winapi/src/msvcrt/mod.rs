@@ -39,6 +39,9 @@ mod dir_exports_tests;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
+mod error_mode;
+#[cfg(test)]
+mod error_mode_tests;
 #[cfg(test)]
 mod fd_review_tests;
 #[cfg(test)]
@@ -115,6 +118,7 @@ pub use cxx::*;
 pub use cxx_eh::*;
 pub use difftime::*;
 pub use environ::*;
+pub use error_mode::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
