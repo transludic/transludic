@@ -155,10 +155,21 @@ const CALLS_UNKNOWN: u8 = 0;
 const CALLS_OFF: u8 = 1;
 const CALLS_ON: u8 = 2;
 
-/// Read THESEUS_LAST_CALLS now (crash::install; the first call does it otherwise).
+/// Read THESEUS_LAST_CALLS now (crash::install; the first call does it otherwise). Unset, it
+/// leaves notes that enable_last_calls turned on as they are: THESEUS_STALL_SECS turns them on
+/// before crash::install runs (program::run).
 pub fn init_from_env() {
     let on = host::env_var("THESEUS_LAST_CALLS").is_some_and(|v| !v.is_empty() && v != "0");
-    CALLS.store(if on { CALLS_ON } else { CALLS_OFF }, Ordering::Relaxed);
+    if on {
+        CALLS.store(CALLS_ON, Ordering::Relaxed);
+    } else {
+        let _ = CALLS.compare_exchange(
+            CALLS_UNKNOWN,
+            CALLS_OFF,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Turn the call notes on whatever THESEUS_LAST_CALLS says (THESEUS_STALL_SECS natively).

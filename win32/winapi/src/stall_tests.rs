@@ -85,3 +85,26 @@ fn stall_table_names_each_threads_last_call() {
         },
     );
 }
+
+/// The report turns the call notes on before the program starts (program::run), and
+/// crash::install reads THESEUS_LAST_CALLS after that: the env var unset must not turn them off
+/// again. In crystc-stallcheck it did, and every THESEUS_STALL line came out with no threads.
+#[test]
+fn stall_notes_stay_on_after_crash_install_reads_env() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::stall_notes_stay_on_after_crash_install_reads_env"
+        ),
+        || {
+            // SAFETY: in its own process, before any thread reads the environment.
+            unsafe { envvar::remove_var("THESEUS_LAST_CALLS") };
+            crate::trace::enable_last_calls();
+            crate::trace::init_from_env();
+            note_call(3, "Sleep", 0x0040_3000);
+            let mut prev = [0u32; LAST_CALL_SLOTS];
+            let t = table(&mut prev, 0);
+            assert!(t.contains("t3 Sleep ret=0x403000 calls=1 (+1)"), "{t:?}");
+        },
+    );
+}
