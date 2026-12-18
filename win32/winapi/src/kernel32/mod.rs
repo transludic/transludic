@@ -171,6 +171,8 @@ mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;
 #[cfg(test)]
+mod tests_crys_refused;
+#[cfg(test)]
 mod tests_crysis_k32;
 #[cfg(test)]
 mod tests_datafile;
@@ -258,6 +260,8 @@ mod tests_rmdir;
 mod tests_rsrc_bounds;
 #[cfg(test)]
 mod tests_share;
+#[cfg(test)]
+mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startupinfo;
 #[cfg(test)]
