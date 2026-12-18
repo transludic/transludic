@@ -40,6 +40,8 @@ mod tests_ext;
 mod tests_flags;
 #[cfg(test)]
 mod tests_ir;
+#[cfg(test)]
+mod tests_spin;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -1683,6 +1685,10 @@ fn diff_regions() -> usize {
 /// Region `i` in the JIT, undone, then the interpreter for as many instructions: the JIT's exit
 /// (the interpreter's state is what carries on) and what differed.
 fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<String>) {
+    // No other thread may run between the two (a `pause`, or back edges passing SPIN_EVERY,
+    // would hand it the turn): its writes would read as the JIT's or the interpreter's. The one
+    // spin wait held back runs after the comparison.
+    let _spins = runtime::interrupt::defer_spins();
     let (cpu0, xmm0) = (ctx.cpu.clone(), ctx.cpu64.xmm);
     // 1. The JIT, its stores (and its fallbacks' writes) logged.
     j.store.data_mut().log = Some(Vec::new());
@@ -1800,7 +1806,25 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
         .collect();
     if !diffs.is_empty() {
         diffs.sort_unstable();
-        bad.push(format!("{} bytes differ from {:#x}", diffs.len(), diffs[0]));
+        // Each as address: before, the JIT's, the interpreter's (the first 8).
+        let shown: Vec<String> = diffs
+            .iter()
+            .take(8)
+            .map(|a| {
+                let j = jit.get(a).map_or("-".to_string(), |b| format!("{b:02x}"));
+                let m = m0.get(a).copied().unwrap_or(0);
+                format!(
+                    "{a:#x}: {m:02x} jit {j} interp {:02x}",
+                    ctx.memory.read::<u8>(*a)
+                )
+            })
+            .collect();
+        bad.push(format!(
+            "{} bytes differ from {:#x} ({})",
+            diffs.len(),
+            diffs[0],
+            shown.join(", ")
+        ));
     }
     ((x, frame), bad)
 }
