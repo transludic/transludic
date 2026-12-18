@@ -564,7 +564,8 @@ struct Buffer {
     volume: i32,
     pan: i32,
     /// Unlocks while playing since the last Play: a buffer refilled as it plays (streaming)
-    /// once it has more than one.
+    /// once it has more than one. A streaming buffer stopped and played again keeps its count
+    /// (`stays_streaming`).
     refills: u32,
     /// Source frames the program has written (Unlocks) that the mixer hasn't read yet, at most
     /// the buffer: past them a streaming buffer holds what it played already. An estimate: a
@@ -685,6 +686,26 @@ impl Buffer {
 
     fn frame_count(&self) -> f64 {
         (self.size / self.format.frame_bytes()) as f64
+    }
+
+    /// Whether Play, restarting this stopped buffer, keeps it streaming (`refills`), so the
+    /// mixer thread goes on holding it to what its program wrote (`fresh_frames`). It does unless
+    /// the program filled the whole buffer while it was stopped: then it starts over as any
+    /// buffer, played through until it is refilled as it plays.
+    ///
+    /// COMI's SMUSH player (issue 2147) stops its stream buffer when it runs low and plays it
+    /// again once it has written half a second more; it also stops it as the page is hidden and
+    /// plays it again as it is shown. Counted from 0 at each restart, the hold was off until
+    /// two more Unlocks: a program slow to come back (a page just shown) then heard what the
+    /// buffer played before, and the play cursor ran past what was written. SMUSH counts that
+    /// as played, sizes its next Lock from it, and asked for more than the buffer
+    /// (DSERR_INVALIDPARAM, its fatal "Error 80070057 while locking the sound buffer!").
+    // Wine has no hold: dlls/dsound/mixer.c DSOUND_MixInBuffer mixes whatever the buffer
+    // holds, as DirectSound's mixer does (see `mix_chunk`); this only keeps our hold's state
+    // across Stop and Play (buffer.c IDirectSoundBufferImpl_Play keeps the buffer's data and
+    // position as they are).
+    fn stays_streaming(&self) -> bool {
+        self.refills >= 2 && self.ahead < self.frame_count()
     }
 
     /// Stop, given the host's queued frames: the mixer's cursor goes back to the play cursor
@@ -3558,7 +3579,9 @@ pub mod IDirectSoundBuffer {
         if !buffer.playing {
             buffer.mixed = 0.0;
             buffer.played = 0.0;
-            buffer.refills = 0;
+            if !buffer.stays_streaming() {
+                buffer.refills = 0;
+            }
         }
         buffer.playing = true;
         buffer.looping = dwFlags & DSBPLAY_LOOPING != 0;
@@ -4532,6 +4555,10 @@ mod dsound_hist_tests;
 #[cfg(test)]
 #[path = "dsound_stop_tests.rs"]
 mod dsound_stop_tests;
+
+#[cfg(test)]
+#[path = "dsound_smush_tests.rs"]
+mod dsound_smush_tests;
 
 /// Whether `buffer` is the primary buffer.
 pub(crate) fn is_primary(buffer: u32) -> bool {
