@@ -108,7 +108,7 @@ pub(crate) fn start(secs: u64) {
                 if let Some(ms) = watch.tick(frames, now, secs) {
                     log::warn!(
                         "THESEUS_STALL: no frame for {} s (after frame {frames}); each guest thread's last winapi call:{}",
-                        ms / 1000,
+                        std::time::Duration::from_millis(ms).as_secs(),
                         table(&mut prev, host::host().time()),
                     );
                 }
