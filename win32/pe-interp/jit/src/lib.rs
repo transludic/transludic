@@ -45,6 +45,8 @@ mod tests_flags;
 mod tests_ir;
 #[cfg(test)]
 mod tests_spin;
+#[cfg(test)]
+mod tests_spin_edges;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -55,8 +57,8 @@ use std::time::Instant;
 use iced_x86::{Instruction, InstructionInfoFactory, OpAccess, Register};
 use runtime::Context;
 use runtime::interp_api::{
-    BlockExit, Flow, accepts, back_edges, resume, resumed, set_block_hook, set_thread_exit_hook,
-    step_instr, translated_at,
+    BlockExit, Flow, accepts, back_edges, edges_to_spin, resume, resumed, set_block_hook,
+    set_thread_exit_hook, step_instr, translated_at,
 };
 use wasmtime::{
     Caller, Config, Engine, Extern, Func, Instance, LinearMemory, Memory, MemoryCreator,
@@ -951,7 +953,6 @@ impl Jit {
             guest_off: 0,
             shared: false,
             log_stores: self.log_stores,
-            poll: POLL.load(Relaxed),
         };
         let refs: Vec<&ir::Region> = irs.iter().collect();
         let bytes = wasm::emit_module(&refs, &opts);
@@ -1228,6 +1229,11 @@ impl Jit {
             std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
             (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         }
+        // The poll countdown (wasm.rs reads it from S_POLL): POLL back edges, or fewer when the
+        // thread's back-edge count reaches a spin wait's sooner, so the region's poll exit is
+        // that edge and `body` hands the turn over there, as the interpreter does (issue 2209).
+        let poll = POLL.load(Relaxed).max(1).min(edges_to_spin());
+        unsafe { (slot.add(ir::S_POLL as usize) as *mut u32).write(poll) };
         let r = self.regions[i].as_ref().expect("JIT: a live region");
         xmm_in(ctx, slot, r.xmm);
         let d = self.store.data_mut();
@@ -1257,8 +1263,9 @@ impl Jit {
         );
         // The back edges the region took (each counts the poll countdown down; front.rs
         // EXIT_POLL). A poll's own edge is left to `body`, which counts it as the interpreter
-        // would and may serve an interrupt there.
-        let mut taken = POLL.load(Relaxed).max(1).saturating_sub(rd(ir::S_POLL));
+        // would, hands the turn over if it is a spin wait's (see `poll` above) and may serve an
+        // interrupt there; the others cross no spin wait's edge.
+        let mut taken = poll.saturating_sub(rd(ir::S_POLL));
         if kind == front::EXIT_POLL {
             taken = taken.saturating_sub(1);
         }

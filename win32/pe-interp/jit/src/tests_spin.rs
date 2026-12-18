@@ -20,16 +20,16 @@ use crate::tests_exec::{CODE, DATA, DONE, STACK, case, check, put, test_ctx};
 use crate::{Ent, Jit, diff_run};
 
 /// The spin hook acts only while armed (it is process-wide and set once).
-static ARMED: AtomicBool = AtomicBool::new(false);
+pub(crate) static ARMED: AtomicBool = AtomicBool::new(false);
 /// Spin waits the hook saw while armed.
-static SPINS: AtomicU32 = AtomicU32::new(0);
+pub(crate) static SPINS: AtomicU32 = AtomicU32::new(0);
 /// The test Context's guest memory base.
-static BASE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static BASE: AtomicUsize = AtomicUsize::new(0);
 /// What "the other thread" adds to the dword at DATA at each hand-over.
-const BUMP: u32 = 0x100;
+pub(crate) const BUMP: u32 = 0x100;
 
 /// Another thread, given the turn: it adds BUMP to the dword at DATA, the one the region updates.
-fn other_thread() {
+pub(crate) fn other_thread() {
     if !ARMED.load(Relaxed) {
         return;
     }
