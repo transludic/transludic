@@ -538,6 +538,28 @@ fn peb_mut<'a>(ctx: &'a mut Context) -> &'a mut PEB {
     peb
 }
 
+/// The address of the PEB's ProcessParameters->ConsoleFlags (bit 0: Ctrl+C ignored), if this
+/// 32-bit thread has a TEB and its PEB has parameters.
+pub(super) fn console_flags_addr(ctx: &Context) -> Option<u32> {
+    let fs = ctx.cpu.regs.fs_base;
+    if fs == 0 || ctx.cpu.long_mode() {
+        return None;
+    }
+    let peb = teb_of(ctx, fs)?;
+    let params = ctx
+        .memory
+        .read::<u32>(peb.wrapping_add(std::mem::offset_of!(PEB, ProcessParameters) as u32));
+    (params != 0).then(|| {
+        params.wrapping_add(std::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ConsoleFlags) as u32)
+    })
+}
+
+/// TEB->Peb of the TEB at `fs` (NULL: None).
+fn teb_of(ctx: &Context, fs: u32) -> Option<u32> {
+    let peb = ctx.memory.read::<u32>(fs.wrapping_add(0x30));
+    (peb != 0).then_some(peb)
+}
+
 #[win32_derive::dllexport]
 pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
     lock().process_heap.addr

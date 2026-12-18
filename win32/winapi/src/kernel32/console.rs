@@ -200,7 +200,14 @@ pub(super) fn with_console<T>(
         }
         Some(c) if k == want => f(c),
         None if k != Kind::None => {
+            // A GUI process gets this answer on Windows too (no console: ERROR_INVALID_HANDLE),
+            // and the CRT's _write probes GetConsoleMode(stdout) on every printf, since
+            // GetFileType says FILE_TYPE_CHAR: so the mark is soft, never a strict-mode stop,
+            // as CreateFile(CONOUT$)'s is (file.rs console_device; issue 2254).
+            // Wine: dlls/kernelbase/console.c GetConsoleMode (console_ioctl on a handle that is
+            // no console: STATUS_INVALID_HANDLE)
             crate::faked::faked!(
+                kind: "differs",
                 "kernel32",
                 "console call on a standard handle before AllocConsole: ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
             );

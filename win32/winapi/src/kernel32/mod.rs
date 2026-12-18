@@ -161,6 +161,8 @@ mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;
 #[cfg(test)]
+mod tests_console_fixes;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpconv;

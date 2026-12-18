@@ -1814,15 +1814,39 @@ pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     ok
 }
 
+/// FlushFileBuffers (issue 2250):
+/// - a file: its host file flushed;
+/// - the console's input: its pending input dropped, as FlushConsoleInputBuffer (kernel32 tests
+///   console.c 2692-2697);
+/// - a pipe end: TRUE at once (faked!: Windows waits until the reader has read what is buffered);
+/// - anything else, a console screen buffer included: FALSE, ERROR_INVALID_HANDLE (console.c
+///   2703-2705).
 // Wine: dlls/kernelbase/file.c FlushFileBuffers (NtFlushBuffersFile; I/O on a synchronous handle
-// is serialized: lock_io)
+// is serialized: lock_io); dlls/ntdll/unix/file.c NtFlushBuffersFileEx (non-file handles: the
+// server's flush, condrv's IOCTL_CONDRV_FLUSH for console input, server/named_pipe.c
+// pipe_end_flush waits for the reader)
 #[win32_derive::dllexport]
-pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
+pub fn FlushFileBuffers(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
+    if super::console::kind(hFile.to_raw()) == super::console::Kind::Input {
+        return super::FlushConsoleInputBuffer(ctx, hFile.to_raw());
+    }
     let mut kernel32 = lock_io(hFile.to_raw());
-    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
-        return false;
-    };
-    file.flush().is_ok()
+    match kernel32.objects.get_mut(hFile) {
+        Some(Object::File(file)) => file.flush().is_ok(),
+        Some(Object::Pipe(_)) => {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "FlushFileBuffers on a pipe: TRUE without waiting for the reader to drain it"
+            );
+            true
+        }
+        _ => {
+            drop(kernel32);
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            false
+        }
+    }
 }
 
 /// Handles that are open without an object in the handle table: the pseudo-handles -1 to -6
