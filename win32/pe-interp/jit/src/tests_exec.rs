@@ -717,6 +717,49 @@ fn shifts() {
     check(v, true);
 }
 
+/// 32-bit shifts by cl: counts 0 (flags and value kept), 1, 31 and the counts masked to 5 bits
+/// (32, 33, 0xff), in a register and in memory, after a cmp that sets every flag; then each
+/// condition the shift defines.
+#[test]
+fn shifts_cl() {
+    let mut v = Vec::new();
+    for op in 0..3 {
+        for form in 0..3 {
+            for n in [0u32, 1, 7, 31, 32, 33, 0xff] {
+                for cc in [0, 2, 4, 8, 10, 16] {
+                    let name = format!("shift cl {op} form {form} n {n} cc {cc}");
+                    v.push(case(name, move |a| {
+                        macro_rules! sh {
+                            ($x:expr) => {
+                                match op {
+                                    0 => a.shl($x, cl),
+                                    1 => a.shr($x, cl),
+                                    _ => a.sar($x, cl),
+                                }
+                            };
+                        }
+                        a.mov(ecx, n)?;
+                        a.cmp(ebx, edx)?;
+                        match form {
+                            0 => sh!(eax),
+                            1 => sh!(edx),
+                            _ => sh!(dword_ptr(esi + 4)),
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
 /// rcr by immediate counts (1 up to the width less 1), each size and memory, with CF in from
 /// the starting flags, from a pending add and from a pending shift; then a condition on CF/OF
 /// or on the ZF/SF it keeps.

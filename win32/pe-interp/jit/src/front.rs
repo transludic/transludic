@@ -1297,6 +1297,74 @@ impl Fe<'_> {
                     n: 0,
                 });
             }
+            Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
+                // A 32-bit operand by cl (supported()), so the count n = cl & 31 is below the
+                // width. Flags as runtime ops/shift.rs sets them (CF the last bit out; OF shl's
+                // top two operand bits, shr's top bit, sar's 0; SF, ZF, PF from the result; AF
+                // kept), computed at once and kept only when n != 0: a count of 0 changes nothing.
+                // Every shift count here is masked to 5 bits, so the LLVM backend's shifts stay
+                // defined at n = 0 too.
+                let a = self.read(i, 0, size, addr);
+                let cl = self.read(i, 1, 1, addr);
+                let n = self.binc(Bin::And, cl, 31);
+                let r = match m {
+                    Shr => self.bin(Bin::ShrU, a, n),
+                    Sar => self.bin(Bin::ShrS, a, n),
+                    _ => self.bin(Bin::Shl, a, n),
+                };
+                self.write(i, 0, size, addr, r);
+                let one = self.c(1);
+                let last = if matches!(m, Shr | Sar) {
+                    // Bit n-1.
+                    let k = self.bin(Bin::Sub, n, one);
+                    self.binc(Bin::And, k, 31)
+                } else {
+                    // Bit 32-n.
+                    let w = self.c(32);
+                    let k = self.bin(Bin::Sub, w, n);
+                    self.binc(Bin::And, k, 31)
+                };
+                let out = self.bin(Bin::ShrU, a, last);
+                let cf = self.binc(Bin::And, out, 1);
+                let of = match m {
+                    Shr => Some(self.binc(Bin::ShrU, a, 31)),
+                    Sar => None,
+                    _ => {
+                        let t1 = self.binc(Bin::ShrU, a, 31);
+                        let t2 = self.binc(Bin::ShrU, a, 30);
+                        let x = self.bin(Bin::Xor, t1, t2);
+                        Some(self.binc(Bin::And, x, 1))
+                    }
+                };
+                let zero = self.c(0);
+                let zf = self.bin(Bin::Eq, r, zero);
+                let sf = self.binc(Bin::ShrU, r, 31);
+                let lo = self.binc(Bin::And, r, 0xff);
+                let pc = self.emit(Op::Popcnt(lo));
+                let podd = self.binc(Bin::And, pc, 1);
+                let pf = self.emit(Op::Eqz(podd));
+                let mut nf = cf;
+                for (v, b) in [(pf, 2), (zf, 6), (sf, 7)] {
+                    let t = self.binc(Bin::Shl, v, b);
+                    nf = self.bin(Bin::Or, nf, t);
+                }
+                if let Some(of) = of {
+                    let t = self.binc(Bin::Shl, of, 11);
+                    nf = self.bin(Bin::Or, nf, t);
+                }
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let nf = self.bin(Bin::Or, kept, nf);
+                // all ones when n != 0, else 0: the new flags, or the old ones unchanged.
+                let nz = self.bin(Bin::Ne, n, zero);
+                let keep_new = self.bin(Bin::Sub, zero, nz);
+                let keep_old = self.binc(Bin::Xor, keep_new, u32::MAX);
+                let x = self.bin(Bin::And, nf, keep_new);
+                let y = self.bin(Bin::And, f, keep_old);
+                self.flags = Some(self.bin(Bin::Or, x, y));
+                self.pending = None;
+                self.applied = None;
+            }
             Shl | Sal | Shr | Sar => {
                 // An immediate count, below the width (supported()); 0 changes nothing.
                 let n = (i.immediate8() & 31) as u32;
@@ -1626,6 +1694,10 @@ pub fn supported(i: &Instruction) -> bool {
         }
         Pop => i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32(),
         Lea => i.op0_register().is_gpr32(),
+        Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
+            // By cl: 32-bit operands only (a count can then never reach the width).
+            i.op_count() == 2 && i.op1_register() == Register::CL && op_size(i, 0) == 4
+        }
         Shl | Sal | Shr | Sar => {
             let n = i.immediate8() as u32 & 31;
             i.op_count() == 2
