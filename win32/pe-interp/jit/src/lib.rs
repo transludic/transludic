@@ -542,7 +542,7 @@ fn code_same(ctx: &Context, code: &[(u32, Box<[u8]>)]) -> bool {
 /// Whether `i`'s memory write meets `code`, from the registers before it runs: None when that
 /// isn't simple (string ops, stack ops, no single explicit memory operand).
 fn write_hits(ctx: &Context, i: &Instruction, code: &[(u32, Box<[u8]>)]) -> Option<bool> {
-    if i.is_string_instruction() || i.stack_pointer_increment() != 0 {
+    if i.is_string_instruction() || i.stack_pointer_increment() != 0 || bit_string(i) {
         return None;
     }
     let n = (0..i.op_count()).find(|&n| i.op_kind(n) == iced_x86::OpKind::Memory)?;
@@ -552,6 +552,31 @@ fn write_hits(ctx: &Context, i: &Instruction, code: &[(u32, Box<[u8]>)]) -> Opti
         code.iter()
             .any(|(s, b)| a.wrapping_sub(s.wrapping_sub(k)) < (b.len() as u32).wrapping_add(k)),
     )
+}
+
+/// bts/btr/btc [mem], reg: the register's bit offset (signed) reaches past the operand, so the
+/// word written isn't at the operand's address (issue 2180).
+fn bit_string(i: &Instruction) -> bool {
+    use iced_x86::Mnemonic::*;
+    matches!(i.mnemonic(), Bts | Btr | Btc)
+        && i.op0_kind() == iced_x86::OpKind::Memory
+        && i.op1_kind() == iced_x86::OpKind::Register
+}
+
+/// The address `i` writes at for a memory access at `a` of `size` bytes: `a`, but for a bit
+/// string op (`bit_string`) the word its bit offset selects.
+fn write_addr(regs: &runtime::Regs, i: &Instruction, a: u32, size: u32) -> u32 {
+    if !bit_string(i) {
+        return a;
+    }
+    let v = reg_value(regs, i.op1_register()).unwrap_or(0) as u32;
+    let off = if size == 2 {
+        v as u16 as i16 as i32
+    } else {
+        v as i32
+    };
+    let words = off >> if size == 2 { 4 } else { 5 };
+    a.wrapping_add((words as u32).wrapping_mul(size))
 }
 
 /// Whether `i` may write memory.
@@ -667,6 +692,7 @@ fn log_writes(
             continue;
         };
         let size = m.memory_size().size().max(1) as u32;
+        let a = write_addr(regs, i, a as u32, size);
         let mut off = 0u32;
         while off < size {
             let w = (a as u32).wrapping_add(off);

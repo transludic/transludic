@@ -1256,3 +1256,283 @@ fn form_from_one_snapshot() {
         "captured bytes aren't the decoded ones"
     );
 }
+
+// ---- Reviewer round-2 probes (scratch only).
+
+fn le(v: u32) -> [u8; 4] {
+    v.to_le_bytes()
+}
+
+fn raw(name: &str, parts: Vec<Vec<u8>>) -> (String, Asm) {
+    let b: Vec<u8> = parts.concat();
+    case(name, move |a| a.db(&b))
+}
+
+/// A store through an address only known at run time ([esi] - [esi]) into the next
+/// instruction's immediate.
+#[test]
+fn r2_smc_unknown_addr() {
+    let v = vec![raw(
+        "unknown addr",
+        vec![
+            vec![0x8B, 0x16, 0x2B, 0x16],
+            [vec![0xC6, 0x82], le(CODE + 12).to_vec(), vec![0x2A]].concat(),
+            vec![0xB8, 1, 0, 0, 0, 0xC3],
+        ],
+    )];
+    check(v, true);
+}
+
+fn gap_to_0x20(from: usize) -> Vec<u8> {
+    let rel = 0x20u32.wrapping_sub(from as u32 + 5);
+    let mut v = vec![0xE9];
+    v.extend_from_slice(&le(rel));
+    v.resize(0x20 - from, 0xCC);
+    v
+}
+
+/// A dword store that starts in a gap between two code ranges and ends in the second's
+/// immediate (the range check's size adjustment), address unknown at formation.
+#[test]
+fn r2_smc_gap_dword_unknown() {
+    let head = [
+        vec![0x8B, 0x16, 0x2B, 0x16],
+        [
+            vec![0xC7, 0x82],
+            le(CODE + 0x1E).to_vec(),
+            le(0x2AB8_9090).to_vec(),
+        ]
+        .concat(),
+    ]
+    .concat();
+    let n = head.len();
+    let v = vec![raw(
+        "gap dword unknown",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, true);
+}
+
+/// The same with a constant address.
+#[test]
+fn r2_smc_gap_dword_const() {
+    let head = [
+        vec![0xC7, 0x05],
+        le(CODE + 0x1E).to_vec(),
+        le(0x2AB8_9090).to_vec(),
+    ]
+    .concat();
+    let n = head.len();
+    let v = vec![raw(
+        "gap dword const",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, true);
+}
+
+/// An inline call whose push writes the callee's immediate (esp constant).
+#[test]
+fn r2_smc_call_push_const() {
+    let mut head = vec![0x89, 0xE2, 0xBC];
+    head.extend_from_slice(&le(CODE + 0x25));
+    head.push(0xE8);
+    head.extend_from_slice(&le(0x20 - 12));
+    head.extend_from_slice(&[0x89, 0xD4, 0xC3]);
+    head.resize(0x20, 0xCC);
+    let v = vec![raw(
+        "call push const",
+        vec![head, vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3]],
+    )];
+    check(v, true);
+}
+
+/// The same with esp unknown at formation.
+#[test]
+fn r2_smc_call_push_unknown() {
+    let mut head = vec![0x89, 0xE2, 0x8B, 0x0E, 0x2B, 0x0E, 0x8D, 0xA1];
+    head.extend_from_slice(&le(CODE + 0x25));
+    head.push(0xE8);
+    head.extend_from_slice(&le(0x20 - 17));
+    head.extend_from_slice(&[0x89, 0xD4, 0xC3]);
+    head.resize(0x20, 0xCC);
+    let v = vec![raw(
+        "call push unknown",
+        vec![head, vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3]],
+    )];
+    check(v, true);
+}
+
+/// A fistp (fallback, address fast path) from a gap into the next range's immediate.
+#[test]
+fn r2_smc_fistp_gap() {
+    let mut head = vec![0xC7, 0x46, 0x7C];
+    head.extend_from_slice(&le(0x2AB8_9090));
+    head.extend_from_slice(&[0xDB, 0x46, 0x7C, 0x8B, 0x16, 0x2B, 0x16, 0xDB, 0x9A]);
+    head.extend_from_slice(&le(CODE + 0x1E));
+    let n = head.len();
+    let v = vec![raw(
+        "fistp gap",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, false);
+}
+
+/// A stosd (fallback, string op: compared after) from a gap into the next range.
+#[test]
+fn r2_smc_stosd_gap() {
+    let mut head = vec![0xBF];
+    head.extend_from_slice(&le(CODE + 0x1E));
+    head.push(0xB8);
+    head.extend_from_slice(&le(0x2AB8_9090));
+    head.push(0xAB);
+    let n = head.len();
+    let v = vec![raw(
+        "stosd gap",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, false);
+}
+
+/// A flush keeps the live regions runnable: two modules, one retired (flush_at 1), the other
+/// still runs on the new store.
+#[test]
+fn r2_flush_keeps_live() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(2);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    put(&mut ctx, CODE + SPAN, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.flush_at = 1;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    j.pending = vec![CODE + SPAN];
+    j.compile_batch(&ctx);
+    assert_eq!(j.insts, 2);
+    let Some(&Ent::Done(a)) = j.map.get(&CODE) else {
+        panic!("a")
+    };
+    let Some(&Ent::Done(b)) = j.map.get(&(CODE + SPAN)) else {
+        panic!("b")
+    };
+    j.retire(a);
+    assert_eq!(j.insts, 1, "no flush");
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ebx, r.ecx, r.esp) = (1, 2, 3, STACK);
+    ctx.memory.write::<u32>(STACK, DONE);
+    let (x, _) = j.exec(&mut ctx, b);
+    assert!(x.instrs > 0);
+    assert_eq!(ctx.cpu.regs.eax, 7);
+}
+
+/// bts [mem], reg (a fallback with one memory operand: the address fast path) whose bit
+/// offset selects a dword in the region's code, far from the operand's base (bit-string
+/// addressing, as the interpreter runs it).
+#[test]
+fn r2_smc_bts_bitstring() {
+    let off = ((CODE as i64 + 0x24 - DATA as i64) / 4 * 32 + 1) as i32 as u32;
+    let mut head = vec![0xB9];
+    head.extend_from_slice(&le(off));
+    head.extend_from_slice(&[0x0F, 0xAB, 0x0E]);
+    let n = head.len();
+    let (name, f) = raw(
+        "bts bit string",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    );
+    // Not through diff_run: its write log names iced's operand address, not the bit
+    // string's dword, so the replay would run on unrestored code.
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
+        panic!("not compiled")
+    };
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.esi, r.esp) = (0, DATA, STACK);
+    ctx.memory.write::<u32>(STACK, DONE);
+    let _ = j.exec(&mut ctx, i);
+    assert_eq!(
+        ctx.memory.read::<u8>(CODE + 0x24),
+        0x13,
+        "bts didn't write the code"
+    );
+    assert_ne!(
+        ctx.cpu.regs.eax, 0x1111_1111,
+        "ran the old mov eax after bts wrote it"
+    );
+}
+
+/// `install` sets the thread-exit hook (a mutant dropping it survived round 2): ExitThread's
+/// `thread_exiting` then drops this thread's Jit. In a child process, as install's hooks are
+/// process-wide and it runs only with THESEUS_JIT set.
+#[test]
+fn install_sets_exit_hook() {
+    if std::env::var_os("JIT_EXIT_HOOK_CHILD").is_some() {
+        let ctx = test_ctx(1);
+        crate::install();
+        hook_jit(&ctx, 64);
+        runtime::interp_api::thread_exiting();
+        assert!(
+            JIT.with(|j| j.borrow().is_none()),
+            "thread_exiting didn't reach the JIT"
+        );
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "tests_exec::install_sets_exit_hook",
+            "--test-threads=1",
+        ])
+        .env("JIT_EXIT_HOOK_CHILD", "1")
+        .env("THESEUS_JIT", "1")
+        .output()
+        .expect("child test");
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && so.contains("1 passed"),
+        "child: {so} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// btc [mem], reg with bit offsets inside, past and before the operand (issue 2180): the
+/// difftest logs the word the offset selects, so it undoes the JIT's write; else the replayed
+/// btc saw its own toggled bit and CF differed.
+#[test]
+fn bit_string_logged() {
+    let mut v = Vec::new();
+    for n in [3u32, 40, 0xffff_ffe0] {
+        v.push(case(format!("btc bit {n:#x}"), move |a| {
+            a.mov(ecx, n)?;
+            a.btc(dword_ptr(esi + 8), ecx)?;
+            a.ret()
+        }));
+    }
+    check(v, false);
+}
