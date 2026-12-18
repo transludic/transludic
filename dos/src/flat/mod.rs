@@ -679,12 +679,18 @@ pub fn exit(code: u8) -> ! {
     #[cfg(all(not(target_family = "wasm"), not(test)))]
     std::process::exit(code as i32);
     #[cfg(all(target_family = "wasm", not(test)))]
-    {
-        // The page shows "the game has ended" for an exit, and "stopped unexpectedly" for the
-        // trap a bare panic would look like (web/ended.ts): say which first.
-        report_exit(code);
-        panic!("program exited with code {code}");
-    }
+    end_web_run(code, std::process::exit);
+}
+
+/// The web build's end of the run after an exit. The page shows "the game has ended" for an
+/// exit, and "stopped unexpectedly" for the trap a bare panic would look like (web/ended.ts):
+/// say which first, then stop the way Win32's ExitProcess does (kernel32/process.rs),
+/// `std::process::exit`, a silent trap. Not a panic: its "panicked at ..." console line read as
+/// a crash to every log scanner (issue 2184: chaos failed Earthworm Jim's own quit as a panic).
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+fn end_web_run(code: u8, stop: fn(i32) -> !) -> ! {
+    report_exit(code);
+    stop(i32::from(code))
 }
 
 /// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
@@ -1061,6 +1067,9 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
 
 #[cfg(test)]
 mod svc_tests;
+
+#[cfg(test)]
+mod tests_exit;
 
 #[cfg(test)]
 mod tests {
