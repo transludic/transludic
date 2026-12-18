@@ -1209,6 +1209,8 @@ fn main() {
         std::process::exit(2);
     };
     let _ = ALIASES.set(read_aliases());
+    #[cfg(feature = "jit")]
+    theseus_jit::install();
     let path = std::path::PathBuf::from(path);
     // CreateProcess (issue 1459): children are more pe-interp processes.
     let _ = OWN_EXE.set(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));

@@ -1,0 +1,349 @@
+//! The LLVM IR back end (ahead of time; not used by the JIT at run time): a region -> one
+//! textual-.ll function `i32 @r_<pc>(ptr %st, ptr %mem)`, the next guest pc. Block parameters
+//! become phis, built from the edges. Guest memory and the state struct get distinct TBAA types.
+//! Helpers are `extern "C"`: `jit_fallback(ptr st, i32 k) -> i32` (non-zero: the step changed
+//! control flow), `jit_poll(ptr st) -> i32` (non-zero: take a back edge's poll exit) and
+//! `jit_call(ptr st, ptr mem, i32 target, i32 ret)` (a call with a continuation: runs the callee
+//! on the state struct). Exits write the block's own instruction count (the JIT's running
+//! total is wasm's). No bounds or overflow checks.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use crate::ir::*;
+
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\n";
+pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
+
+/// A whole module: HEADER, the regions, FOOTER.
+pub fn module(regions: &[&Region]) -> String {
+    let mut s = String::from(HEADER);
+    for r in regions {
+        emit(&mut s, r);
+    }
+    s += FOOTER;
+    s
+}
+
+struct Lx<'a> {
+    r: &'a Region,
+    bi: usize,
+    body: String,
+    /// The label code is being emitted under.
+    cur: String,
+    /// target block -> (predecessor label, argument operands)
+    incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
+    n: u32,
+}
+
+impl Lx<'_> {
+    fn val(&self, v: V) -> String {
+        let ops = &self.r.blocks[self.bi].ops;
+        match ops.get(v as usize) {
+            Some(Op::Const(c)) => format!("{}", *c as i32),
+            Some(Op::Param(k)) => format!("%b{}_p{k}", self.bi),
+            _ => format!("%b{}_v{v}", self.bi),
+        }
+    }
+    fn fresh(&mut self, what: &str) -> String {
+        self.n += 1;
+        format!("b{}_{what}{}", self.bi, self.n)
+    }
+    fn label(&mut self, l: String) {
+        let _ = writeln!(self.body, "{l}:");
+        self.cur = l;
+    }
+    fn store_state(&mut self, off: u32, val: &str) {
+        self.n += 1;
+        let p = format!("%b{}_s{}", self.bi, self.n);
+        let _ = writeln!(
+            self.body,
+            "  {p} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 {val}, ptr {p}, align 4, !tbaa !2"
+        );
+    }
+    fn load_state(&mut self, off: u32) -> String {
+        self.n += 1;
+        let (p, v) = (
+            format!("%b{}_s{}", self.bi, self.n),
+            format!("%b{}_l{}", self.bi, self.n),
+        );
+        let _ = writeln!(
+            self.body,
+            "  {p} = getelementptr inbounds i8, ptr %st, i64 {off}\n  {v} = load i32, ptr {p}, align 4, !tbaa !2"
+        );
+        v
+    }
+    fn exit(&mut self, x: &Exit) {
+        for (k, &v) in x.state.iter().enumerate() {
+            let s = self.val(v);
+            self.store_state(param_off(k as u32), &s);
+        }
+        for (off, val) in [
+            (S_KIND, x.kind),
+            (S_AT, x.at),
+            (S_COUNT, x.count),
+            (S_FRAME, x.frame),
+            (S_NEXT, x.next),
+        ] {
+            self.store_state(off, &format!("{}", val as i32));
+        }
+        let pc = self.val(x.pc);
+        let _ = writeln!(self.body, "  ret i32 {pc}");
+    }
+    fn edge(&mut self, to: B, args: Vec<String>) {
+        let _ = writeln!(self.body, "  br label %b{to}");
+        self.incoming
+            .entry(to as usize)
+            .or_default()
+            .push((self.cur.clone(), args));
+    }
+    fn target(&mut self, t: &Target) {
+        match t {
+            Target::Out(x) => self.exit(x),
+            Target::Block(e) => {
+                if let Some(p) = &e.poll {
+                    self.n += 1;
+                    let c = format!("%b{}_poll{}", self.bi, self.n);
+                    let (px, go) = (self.fresh("px"), self.fresh("go"));
+                    let _ = writeln!(
+                        self.body,
+                        "  {c}r = call i32 @jit_poll(ptr %st)\n  {c} = icmp ne i32 {c}r, 0\n  br i1 {c}, label %{px}, label %{go}"
+                    );
+                    self.label(px);
+                    self.exit(p);
+                    self.label(go);
+                }
+                let args = e.args.iter().map(|&a| self.val(a)).collect();
+                self.edge(e.to, args);
+            }
+        }
+    }
+
+    fn block(&mut self) {
+        let b = &self.r.blocks[self.bi];
+        for (v, op) in b.ops.iter().enumerate() {
+            let v = v as u32;
+            let me = format!("%b{}_v{v}", self.bi);
+            match op {
+                Op::Param(_) | Op::Const(_) => {}
+                Op::LoadState(off) => {
+                    let l = self.load_state(*off);
+                    let _ = writeln!(self.body, "  {me} = add i32 {l}, 0");
+                }
+                Op::StoreState(off, x) => {
+                    let s = self.val(*x);
+                    self.store_state(*off, &s);
+                }
+                Op::Bin(bo, x, y) => {
+                    let (x, y) = (self.val(*x), self.val(*y));
+                    let cmp = match bo {
+                        Bin::Eq => Some("eq"),
+                        Bin::Ne => Some("ne"),
+                        Bin::LtU => Some("ult"),
+                        Bin::LtS => Some("slt"),
+                        Bin::LeU => Some("ule"),
+                        Bin::LeS => Some("sle"),
+                        Bin::GtU => Some("ugt"),
+                        Bin::GtS => Some("sgt"),
+                        Bin::GeU => Some("uge"),
+                        Bin::GeS => Some("sge"),
+                        _ => None,
+                    };
+                    if *bo == Bin::MulHS {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
+                        );
+                    } else if let Some(c) = cmp {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}c = icmp {c} i32 {x}, {y}\n  {me} = zext i1 {me}c to i32"
+                        );
+                    } else {
+                        let o = match bo {
+                            Bin::Add => "add",
+                            Bin::Sub => "sub",
+                            Bin::And => "and",
+                            Bin::Or => "or",
+                            Bin::Xor => "xor",
+                            Bin::Shl => "shl",
+                            Bin::ShrU => "lshr",
+                            Bin::Mul => "mul",
+                            _ => "ashr",
+                        };
+                        let _ = writeln!(self.body, "  {me} = {o} i32 {x}, {y}");
+                    }
+                }
+                Op::Eqz(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = icmp eq i32 {x}, 0\n  {me} = zext i1 {me}c to i32"
+                    );
+                }
+                Op::Popcnt(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(self.body, "  {me} = call i32 @llvm.ctpop.i32(i32 {x})");
+                }
+                Op::Select(c, a, bb) => {
+                    let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = icmp ne i32 {c}, 0\n  {me} = select i1 {me}c, i32 {a}, i32 {bb}"
+                    );
+                }
+                Op::Load { size, signed, addr } => {
+                    let t = ["", "i8", "i16", "", "i32"][*size as usize];
+                    let a = self.val(*addr);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}l = load {t}, ptr {me}p, align 1, !tbaa !4"
+                    );
+                    if *size == 4 {
+                        let _ = writeln!(self.body, "  {me} = add i32 {me}l, 0");
+                    } else {
+                        let e = if *signed { "sext" } else { "zext" };
+                        let _ = writeln!(self.body, "  {me} = {e} {t} {me}l to i32");
+                    }
+                }
+                Op::Store { size, addr, val } => {
+                    let t = ["", "i8", "i16", "", "i32"][*size as usize];
+                    let (a, x) = (self.val(*addr), self.val(*val));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
+                    );
+                    if *size == 4 {
+                        let _ =
+                            writeln!(self.body, "  store i32 {x}, ptr {me}p, align 1, !tbaa !4");
+                    } else {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr {me}p, align 1, !tbaa !4"
+                        );
+                    }
+                }
+                Op::LoadSlot(s) => {
+                    let _ = writeln!(self.body, "  {me} = load i32, ptr %slot{s}, align 4");
+                }
+                Op::StoreSlot(s, x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(self.body, "  store i32 {x}, ptr %slot{s}, align 4");
+                }
+                Op::Fallback {
+                    k,
+                    count,
+                    frame,
+                    state,
+                } => {
+                    for (j, &x) in state.iter().enumerate() {
+                        let s = self.val(x);
+                        self.store_state(param_off(j as u32), &s);
+                    }
+                    let (stop, go) = (self.fresh("stop"), self.fresh("go"));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = call i32 @jit_fallback(ptr %st, i32 {k})\n  {me}c = icmp ne i32 {me}f, 0\n  br i1 {me}c, label %{stop}, label %{go}"
+                    );
+                    self.label(stop);
+                    self.store_state(S_COUNT, &format!("{count}"));
+                    self.store_state(S_FRAME, &format!("{frame}"));
+                    self.store_state(S_KIND, &format!("{EXIT_FLOW}"));
+                    let _ = writeln!(self.body, "  ret i32 0");
+                    self.label(go);
+                }
+                Op::BrIf(c, t) => {
+                    let c = self.val(*c);
+                    let (yes, no) = (self.fresh("t"), self.fresh("f"));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = icmp ne i32 {c}, 0\n  br i1 {me}c, label %{yes}, label %{no}"
+                    );
+                    self.label(yes);
+                    self.target(t);
+                    self.label(no);
+                }
+                Op::Br(t) => self.target(t),
+                Op::Call(c) => {
+                    let Some(cont) = c.cont else {
+                        self.exit(&c.exit);
+                        continue;
+                    };
+                    for (j, &x) in c.exit.state.iter().enumerate() {
+                        let s = self.val(x);
+                        self.store_state(param_off(j as u32), &s);
+                    }
+                    let t = self.val(c.exit.pc);
+                    let _ = writeln!(
+                        self.body,
+                        "  call void @jit_call(ptr %st, ptr %mem, i32 {t}, i32 {})",
+                        c.exit.next as i32
+                    );
+                    let args = (0..NP as u32)
+                        .map(|k| self.load_state(param_off(k)))
+                        .collect();
+                    self.edge(cont, args);
+                }
+            }
+        }
+    }
+}
+
+pub fn emit(out: &mut String, r: &Region) {
+    let mut bodies = Vec::new();
+    let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
+    // Entry: the parameters from the state struct.
+    let mut entry = String::new();
+    let mut eargs = Vec::new();
+    for k in 0..NP as u32 {
+        let off = param_off(k);
+        let _ = writeln!(
+            entry,
+            "  %e_p{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+        );
+        eargs.push(format!("%e{k}"));
+    }
+    for s in 0..r.slots {
+        let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
+    }
+    let _ = writeln!(entry, "  br label %b0");
+    incoming.entry(0).or_default().push(("entry".into(), eargs));
+    for bi in 0..r.blocks.len() {
+        let mut lx = Lx {
+            r,
+            bi,
+            body: String::new(),
+            cur: format!("b{bi}"),
+            incoming: HashMap::new(),
+            n: 0,
+        };
+        lx.block();
+        for (k, v) in lx.incoming {
+            incoming.entry(k).or_default().extend(v);
+        }
+        bodies.push(lx.body);
+    }
+    let _ = writeln!(
+        out,
+        "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{\nentry:\n{entry}",
+        r.pc
+    );
+    for (bi, body) in bodies.iter().enumerate() {
+        let _ = writeln!(out, "b{bi}:");
+        let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
+        for k in 0..NP {
+            if inc.is_empty() {
+                // Unreachable block: its parameters are undefined.
+                let _ = writeln!(out, "  %b{bi}_p{k} = add i32 0, 0");
+                continue;
+            }
+            let list: Vec<String> = inc
+                .iter()
+                .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
+                .collect();
+            let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
+        }
+        out.push_str(body);
+    }
+    let _ = writeln!(out, "}}\n");
+}

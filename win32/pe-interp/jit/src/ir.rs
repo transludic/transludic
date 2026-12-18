@@ -1,0 +1,253 @@
+//! The region IR (deusex-web traces/jit-NOTES.md, "IR shape for tc").
+//!
+//! A `Region` is a small control-flow graph of `Block`s compiled as one unit (one wasm function,
+//! one LLVM function). Inside a block, values are SSA: every op defines at most one value, its
+//! own index in the block's `ops`, once. Values never cross blocks: a block receives the guest
+//! state as **block parameters** (`Param(k)`: the eight GPRs in state-struct order, then the
+//! flags word), and every edge into a block passes all `NP` of them as arguments. There are no
+//! phis; a back end that wants them (LLVM) derives them from the edges.
+//!
+//! The CPU state struct (`LoadState`/`StoreState`, offsets below) is the region's interface with
+//! the interpreter: it is read at region entry (the entry block's parameters) and after a
+//! fallback, and written at every exit and before every fallback, so faults, the interpreter
+//! and other threads always see an ordinary Context at a region edge.
+//!
+//! Local slots (`LoadSlot`/`StoreSlot`) are for guest stack slots a frame analysis has promoted
+//! (tc's frame.rs); the JIT front end doesn't create any yet. `Call` carries its calling
+//! convention and stack adjustment, as tc knows them; the JIT passes `Conv::Unknown`.
+
+/// An SSA value: the index of the op that defines it, within its block.
+pub type V = u32;
+/// A block of the region.
+pub type B = u32;
+
+/// Block parameters: eax ecx edx ebx esi edi esp ebp (the state struct's first eight words, as
+/// runtime::Regs lays them out), then the flags word.
+pub const NP: usize = 9;
+pub const P_FLAGS: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bin {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrU,
+    ShrS,
+    Eq,
+    Ne,
+    LtU,
+    LtS,
+    LeU,
+    LeS,
+    GtU,
+    GtS,
+    GeU,
+    GeS,
+    /// The low 32 bits of the product.
+    Mul,
+    /// The high 32 bits of the signed 64-bit product.
+    MulHS,
+}
+
+/// A calling convention, where the producer knows it (tc's call analysis); `Unknown` for the JIT,
+/// which runs the callee by guest semantics (pushes and `ret n`) whatever it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conv {
+    Unknown,
+    Cdecl,
+    Stdcall,
+    Thiscall,
+    Fastcall,
+}
+
+/// Leaving the region: the state values to write back, how it leaves (`kind`), the last guest
+/// instruction run (`at`), the instructions run in this block (`count`; the back end adds the
+/// region's running total), the next guest pc (a value), the inline-call frame it leaves from
+/// (`Region::frames`), and for a call, its return address (`next`).
+#[derive(Clone, Debug)]
+pub struct Exit {
+    pub kind: u32,
+    pub at: u32,
+    pub count: u32,
+    pub pc: V,
+    pub frame: u32,
+    pub next: u32,
+    pub state: [V; NP],
+}
+
+/// Interpret on at `pc` (`at` was an ordinary instruction).
+pub const EXIT_NEXT: u32 = 0;
+/// The jump at `at` goes to `pc`.
+pub const EXIT_JUMP: u32 = 1;
+/// A fallback instruction changed control flow (the host keeps its Flow).
+pub const EXIT_FLOW: u32 = 2;
+/// The call at `at` calls `pc`, returning to `next` (the host pushes `next`).
+pub const EXIT_CALL: u32 = 3;
+/// The `ret` at `at` returned to `pc` (already popped).
+pub const EXIT_RET: u32 = 4;
+
+/// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
+/// this block up to and including the branch. A back edge has `poll`: the exit taken instead
+/// every so often (the host's interrupt, preemption and thread-yield checks), with the flags in
+/// its `state` materialised even where `args` leave them dead.
+#[derive(Clone, Debug)]
+pub struct Edge {
+    pub to: B,
+    pub args: [V; NP],
+    pub count: u32,
+    pub poll: Option<Box<Exit>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Target {
+    Block(Edge),
+    Out(Exit),
+}
+
+/// A guest call the region doesn't run inline. The state (`exit.state`) is written back first;
+/// `exit.pc` is the callee. With `cont`, the call returns into block `cont`, whose parameters are
+/// read back from the state struct (tc); without, the region exits with `EXIT_CALL` (the JIT).
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub conv: Conv,
+    /// Bytes the callee pops past its return address (`ret n`), when known.
+    pub stack_adj: Option<u32>,
+    pub exit: Exit,
+    pub cont: Option<B>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// Block parameter k (0..NP).
+    Param(u32),
+    Const(u32),
+    /// The 32-bit word of the state struct at this offset.
+    LoadState(u32),
+    StoreState(u32, V),
+    Bin(Bin, V, V),
+    Eqz(V),
+    Popcnt(V),
+    /// c ? a : b
+    Select(V, V, V),
+    /// Guest memory at a guest address, 1, 2 or 4 bytes.
+    Load {
+        size: u8,
+        signed: bool,
+        addr: V,
+    },
+    Store {
+        size: u8,
+        addr: V,
+        val: V,
+    },
+    /// A promoted local slot (tc: a guest stack slot).
+    LoadSlot(u32),
+    StoreSlot(u32, V),
+    /// `state` is written back, then the interpreter steps the region's instruction `k`; the
+    /// state struct then holds the state. If the step changed control flow, the region exits
+    /// (`EXIT_FLOW`) having run `count` instructions of this block, from inline frame `frame`.
+    Fallback {
+        k: u32,
+        count: u32,
+        frame: u32,
+        state: [V; NP],
+    },
+    /// If the value is non-zero, take the target; else carry on with the next op.
+    BrIf(V, Target),
+    /// Terminators.
+    Br(Target),
+    Call(Box<Call>),
+}
+
+impl Op {
+    pub fn is_terminator(&self) -> bool {
+        matches!(self, Op::Br(_) | Op::Call(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// The guest address it starts at (several blocks may share one: inline frames).
+    pub pc: u32,
+    pub ops: Vec<Op>,
+}
+
+/// Block 0 is the entry: its parameters come from the state struct.
+#[derive(Clone, Debug, Default)]
+pub struct Region {
+    pub pc: u32,
+    pub blocks: Vec<Block>,
+    /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).
+    pub slots: u32,
+    /// Inline-call frames: frame id -> the return addresses of the calls run inline, outermost
+    /// first (frame 0 is the region's own level, with none).
+    pub frames: Vec<Vec<u32>>,
+}
+
+// ---- The state struct: Regs' first eight words, then flags and the exit's fields.
+pub const S_FLAGS: u32 = 52;
+pub const S_KIND: u32 = 56;
+pub const S_AT: u32 = 60;
+pub const S_COUNT: u32 = 64;
+pub const S_FRAME: u32 = 68;
+pub const S_NEXT: u32 = 72;
+/// The JIT's poll countdown at the exit (the back edges taken are the start value less this).
+pub const S_POLL: u32 = 76;
+pub const STATE_SIZE: u32 = 128;
+
+/// The state struct offset of block parameter k.
+pub fn param_off(k: u32) -> u32 {
+    if k == P_FLAGS { S_FLAGS } else { k * 4 }
+}
+
+/// Checks the region's invariants (debug builds and tests): every block ends in exactly one
+/// terminator, values are defined before use, edges name existing blocks.
+pub fn verify(r: &Region) -> Result<(), String> {
+    let nb = r.blocks.len() as u32;
+    for (bi, b) in r.blocks.iter().enumerate() {
+        let n = b.ops.len();
+        if n == 0 || !b.ops[n - 1].is_terminator() {
+            return Err(format!("block {bi} doesn't end in a terminator"));
+        }
+        let ok_v = |v: V, at: usize| (v as usize) < at;
+        let ok_t = |t: &Target, at: usize| match t {
+            Target::Block(e) => {
+                e.to < nb
+                    && e.args.iter().all(|&a| ok_v(a, at))
+                    && e.poll
+                        .as_ref()
+                        .is_none_or(|x| x.state.iter().all(|&a| ok_v(a, at)))
+            }
+            Target::Out(x) => ok_v(x.pc, at) && x.state.iter().all(|&a| ok_v(a, at)),
+        };
+        for (i, op) in b.ops.iter().enumerate() {
+            let good = match op {
+                Op::Param(k) => (*k as usize) < NP,
+                Op::Const(_) | Op::LoadState(_) => true,
+                Op::LoadSlot(s) => *s < r.slots,
+                Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
+                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) => ok_v(*x, i),
+                Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
+                Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
+                Op::Load { addr, .. } => ok_v(*addr, i),
+                Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
+                Op::Fallback { state, .. } => state.iter().all(|&a| ok_v(a, i)),
+                Op::BrIf(c, t) => ok_v(*c, i) && ok_t(t, i),
+                Op::Br(t) => i + 1 == n && ok_t(t, i),
+                Op::Call(c) => {
+                    i + 1 == n
+                        && ok_v(c.exit.pc, i)
+                        && c.exit.state.iter().all(|&a| ok_v(a, i))
+                        && c.cont.is_none_or(|b| b < nb)
+                }
+            };
+            if !good {
+                return Err(format!("block {bi} op {i}: {op:?}"));
+            }
+        }
+    }
+    Ok(())
+}

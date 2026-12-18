@@ -44,7 +44,7 @@ use crate::{Context, FuncFn};
 #[path = "interp_isa.rs"]
 mod isa;
 mod real;
-use isa::Flow;
+pub use isa::Flow;
 pub use real::{RealHost, run_real};
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
@@ -142,6 +142,10 @@ mod stats {
         INSTRS.set(INSTRS.get() + 1);
     }
 
+    pub fn instrs(n: u32) {
+        INSTRS.set(INSTRS.get() + n as u64);
+    }
+
     /// Entering the interpreter: the start of an outermost call, if it is one.
     /// `at`: the entry, [esp] (a call's return address) and [ebp+4] (the frame's caller's).
     pub fn enter(at: (u32, u32, u32)) -> bool {
@@ -209,6 +213,7 @@ mod stats {
         false
     }
     pub fn instr() {}
+    pub fn instrs(_n: u32) {}
     pub fn enter(_at: (u32, u32, u32)) -> bool {
         false
     }
@@ -861,6 +866,55 @@ fn block(ctx: &Context, pc: u32) -> Rc<Block> {
     b
 }
 
+// ---- Block hook (JIT spike, deusex-web traces/jit-spike-2026-12-17.md).
+
+/// What a block hook ran: instructions from the block head up to `at`, the last one run, whose
+/// result is `flow` (as `isa::step` returns it) and whose successor is `next`; `instrs` counted.
+/// `Flow::Next` with `next` = `at`'s successor continues interpreting there.
+pub struct BlockExit {
+    pub at: u32,
+    pub next: u32,
+    pub flow: Flow,
+    pub instrs: u32,
+}
+
+/// Called when a guest thread ends without unwinding (kernel32's ExitThread and TerminateThread
+/// park the host thread for good, so its thread-locals are never dropped): a hook releases
+/// what it keeps per thread (the JIT: its state slot).
+static THREAD_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_thread_exit_hook(f: fn()) {
+    THREAD_EXIT_HOOK.store(f as *mut (), Ordering::Relaxed);
+}
+
+/// The calling thread is ending without unwinding (see THREAD_EXIT_HOOK).
+pub fn thread_exiting() {
+    let p = THREAD_EXIT_HOOK.load(Ordering::Relaxed);
+    if !p.is_null() {
+        let f: fn() = unsafe { std::mem::transmute(p) };
+        f();
+    }
+}
+
+/// Called at each block head the interpreter reaches (an entry, a jump target, a call's return
+/// address): `Some` if it ran the code there itself (a JIT), `None` to interpret.
+pub type BlockHookFn = fn(&mut Context, u32) -> Option<BlockExit>;
+static BLOCK_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_block_hook(f: BlockHookFn) {
+    BLOCK_HOOK.store(f as *mut (), Ordering::Relaxed);
+}
+
+/// One instruction's semantics, as the interpreter runs it (the JIT's fallback).
+pub fn step_instr(ctx: &mut Context, i: &Instruction) -> Flow {
+    isa::step(ctx, i)
+}
+
+/// Whether a translated block or function starts at `pc` (the interpreter hands over there).
+pub fn translated_at(ctx: &Context, pc: u32) -> bool {
+    ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some()
+}
+
 // ---- Running.
 
 /// Run the guest from `pc` (see the module comment). Checked against the depth bound like a
@@ -985,12 +1039,101 @@ fn back_edge() {
     });
 }
 
-fn body(ctx: &mut Context, mut pc: u32) -> u32 {
-    let mut first = true;
+/// Continue a guest function at a new interpreter level, from a JIT exit that happened inside a
+/// call the JIT ran inline (its region holds the callee): `x` is handled as `body` handles a
+/// block's exit, then interpreting carries on until the function returns. Returns what `run`
+/// returns: the return address, or an address to resume at (see `note_resume`).
+pub fn resume(ctx: &mut Context, x: BlockExit) -> u32 {
+    ctx.depth += 1;
+    let r = body_from(ctx, x.next, Some(x));
+    ctx.depth -= 1;
+    r
+}
+
+/// `n` backward jumps a JIT region took without coming back to `body` (it polls every so
+/// often): counted as `back_edge` counts them, with a spin wait for each SPIN_EVERY crossed.
+pub fn back_edges(n: u32) {
+    BACK_EDGES.with(|c| {
+        let old = c.get();
+        let new = old.wrapping_add(n);
+        c.set(new);
+        let crossed = (new / SPIN_EVERY).wrapping_sub(old / SPIN_EVERY);
+        for _ in 0..crossed.min(4) {
+            crate::interrupt::spin_wait();
+        }
+    });
+}
+
+/// A call returned somewhere else (`note_resume`), for a call the JIT ran inline.
+pub fn resumed(pc: u32) {
+    note_resume(pc);
+}
+
+fn body(ctx: &mut Context, pc: u32) -> u32 {
+    body_from(ctx, pc, None)
+}
+
+/// Where a block hook's exit goes, handled as the interpreter handles the same flow from a
+/// step (the block loop below; without its per-instruction `stay` cache): Ok(the next block
+/// head), or Err(what `body` returns).
+fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
+    match x.flow {
+        Flow::Next => Ok(x.next),
+        Flow::Jump(t) => {
+            if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+                return Err(ctx.dispatch(t));
+            }
+            if t <= x.at {
+                back_edge();
+            }
+            if t <= x.at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                note_resume(t);
+                return Err(t);
+            }
+            Ok(t)
+        }
+        Flow::Call(t) => {
+            ctx.push32(x.next);
+            let r = ctx.dispatch(t);
+            if r != x.next {
+                note_resume(x.next);
+                return Err(r);
+            }
+            Ok(x.next)
+        }
+        Flow::Ret(t) => Err(t),
+    }
+}
+
+fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 {
+    let mut first = pending.is_none();
     let count = stats::on();
+    let hook = BLOCK_HOOK.load(Ordering::Relaxed);
+    let mut pending = pending;
     // The block just run: its successor at `pc` may be linked (Block::succ).
     let mut last: Option<Rc<Block>> = None;
     loop {
+        // At a block head: a JIT exit to finish, or the hook (if any) is asked first.
+        let jit = if let Some(x) = pending.take() {
+            Some(x)
+        } else if !hook.is_null() {
+            let f: BlockHookFn = unsafe { std::mem::transmute(hook) };
+            f(ctx, pc)
+        } else {
+            None
+        };
+        if let Some(x) = jit {
+            first = false;
+            last = None;
+            if count {
+                stats::instrs(x.instrs);
+            }
+            match hook_exit(ctx, &x) {
+                Ok(next) => pc = next,
+                Err(r) => return r,
+            }
+            continue;
+        }
         let blk = match last.take() {
             Some(b) => successor(ctx, &b, pc),
             None => block(ctx, pc),

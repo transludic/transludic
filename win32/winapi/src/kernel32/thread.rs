@@ -217,6 +217,7 @@ pub fn stop_if_terminated() {
     log::info!("thread {tid}: stopped (TerminateThread from another thread)");
     crate::winmm::thread_exiting(tid);
     crate::gil::thread_gone();
+    runtime::interp_api::thread_exiting();
     host::exit_thread()
 }
 
@@ -736,6 +737,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
     end_thread(ctx, code);
     crate::winmm::thread_exiting(ctx.thread_id);
     crate::gil::thread_gone();
+    runtime::interp_api::thread_exiting();
     host::exit_thread()
 }
 

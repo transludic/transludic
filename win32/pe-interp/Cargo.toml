@@ -15,6 +15,8 @@ log = "0.4"
 runtime = { path = "../../runtime" }
 # The facade over winapi's crates (win32/winapi_facade), named `winapi` as before.
 winapi = { package = "winapi_facade", path = "../winapi_facade", features = ["builtin-table"] }
+# The wasm JIT (feature `jit`; deusex-web traces/jit-NOTES.md).
+theseus-jit = { path = "jit", optional = true }
 
 [features]
 # The runtime's x64 feature: the XMM registers, so the interpreter runs SSE (programs tc
@@ -25,6 +27,10 @@ x64 = ["winapi/x64", "runtime/x64"]
 # A 2 GB guest (native only): games' address spaces past 1 GB (Halo's static data alone is
 # 1.2 GB). Untouched pages cost nothing.
 guest-2g = ["runtime/guest-2g"]
+# JIT spike: THESEUS_JIT=1 runs hot interpreted blocks as wasm under wasmtime (=2: difftest).
+jit = ["dep:theseus-jit"]
+# The JIT with a perf map of its code (wasmtime profiling; ittapi, taken as BSD-3-Clause).
+jit-perfmap = ["jit", "theseus-jit/perfmap"]
 
 [workspace]
 

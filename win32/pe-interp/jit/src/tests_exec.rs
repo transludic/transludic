@@ -1,0 +1,1543 @@
+//! Regions run: each case is assembled into a test Context's guest memory, formed, lowered,
+//! compiled to wasm and run by wasmtime, then checked against the interpreter's own steps with
+//! the difftest's comparison (`diff_run`: registers, flags, the exit and every byte either side
+//! wrote), from many starting states. The interpreter is the oracle here, as in THESEUS_JIT=2.
+
+use std::sync::Mutex;
+
+use iced_x86::IcedError;
+use iced_x86::code_asm::*;
+use runtime::interp_api::{add_code_range, set_enabled};
+use runtime::{CPU, Context, Flags, Memory};
+
+use crate::{
+    Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, Slots, diff_run, form_region, front, hook,
+    thread_gone,
+};
+
+/// Case k is assembled at CODE + k * SPAN.
+pub(crate) const CODE: u32 = 0x1000;
+pub(crate) const SPAN: u32 = 0x100;
+pub(crate) const DATA: u32 = 0xC_0000;
+pub(crate) const STACK: u32 = 0xF_0000;
+/// The return address the stack holds on entry (a frame-0 `ret` leaves the region there).
+pub(crate) const DONE: u32 = 0xE_E000;
+
+pub(crate) type Asm = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
+
+/// The JIT's statics (the engine's memory base, the code ranges): one test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// One JIT test at a time (tests_flags too).
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starting values of interest for the operands.
+pub(crate) const VALS: [u32; 13] = [
+    0,
+    1,
+    0x7f,
+    0x80,
+    0xff,
+    0x7fff,
+    0x8000,
+    0xffff,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    0x1234_5678,
+    0xdead_beef,
+];
+
+/// The starting state: eax ecx edx ebx esi edi ebp, then flags.
+#[derive(Clone, Copy, Debug)]
+struct Init {
+    regs: [u32; 7],
+    flags: u32,
+}
+
+/// Every pair of VALS as (eax, ebx), the flags alternately clear and all set. esi and edi
+/// point at DATA (the memory cases); ecx is a small count.
+fn inits() -> Vec<Init> {
+    let mut v = Vec::new();
+    for (i, &a) in VALS.iter().enumerate() {
+        for (j, &b) in VALS.iter().enumerate() {
+            let set = (i + j) % 2 == 1;
+            v.push(Init {
+                regs: [
+                    a,
+                    (j as u32 % 5).wrapping_add(1),
+                    a ^ b.rotate_left(8),
+                    b,
+                    DATA,
+                    DATA + 0x40,
+                    0x0bad_f00d ^ a,
+                ],
+                // CF PF AF ZF SF OF, and bit 1 (always set).
+                flags: if set { 0x8d7 } else { 0x2 },
+            });
+        }
+    }
+    v
+}
+
+/// Compile every case as one module, then run each from every init through `diff_run`.
+/// `lowered`: the cases must lower every instruction (no fallback), so the test covers the
+/// front end rather than the interpreter's step.
+pub(crate) fn check(cases: Vec<(String, Asm)>, lowered: bool) {
+    check_mode(cases, lowered, true);
+}
+
+/// A test Context (1 MiB of guest memory) with the cases' code range registered.
+pub(crate) fn test_ctx(n: u32) -> Context {
+    set_enabled(true);
+    assert!(CODE + n * SPAN <= DATA, "too many cases");
+    add_code_range(CODE, CODE + n * SPAN, true);
+    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+}
+
+/// Assemble case `f` at `at` into ctx's memory.
+pub(crate) fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
+    let mut a = CodeAssembler::new(32).unwrap();
+    f(&mut a).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let bytes = a
+        .assemble(at as u64)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(bytes.len() < SPAN as usize, "{name}: {} bytes", bytes.len());
+    for (o, b) in bytes.iter().enumerate() {
+        ctx.memory.write::<u8>(at + o as u32, *b);
+    }
+}
+
+/// `check`, compiling in place (`sync`) or through the compile queue.
+fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let n = cases.len() as u32;
+    let mut ctx = test_ctx(n);
+    let mut heads = Vec::new();
+    for (k, (name, f)) in cases.iter().enumerate() {
+        let at = CODE + k as u32 * SPAN;
+        put(&mut ctx, at, name, f);
+        if lowered {
+            let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
+            let plain = |a: u32| (at..at + SPAN).contains(&a);
+            let f = front::form(at, &read, &plain).expect("region");
+            let (_, st) = front::lower(&f);
+            assert_eq!(st.fallbacks, 0, "{name}: falls back");
+        }
+        heads.push(at);
+    }
+    // Each run starts from the cases' own code (self-modifying cases change it).
+    let code: Vec<u8> = (0..n * SPAN)
+        .map(|o| ctx.memory.read::<u8>(CODE + o))
+        .collect();
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.log_stores = true;
+    j.sync = sync;
+    j.pending = heads.clone();
+    // BATCH heads per module.
+    while !j.pending.is_empty() {
+        j.compile_batch(&ctx);
+        j.collect(true);
+    }
+    let inits = inits();
+    for ((name, _), &h) in cases.iter().zip(&heads) {
+        let Some(&Ent::Done(i)) = j.map.get(&h) else {
+            panic!("{name}: not compiled");
+        };
+        for (k, init) in inits.iter().enumerate() {
+            let [v0, v1, v2, v3, v4, v5, v6] = init.regs;
+            let r = &mut ctx.cpu.regs;
+            (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (v0, v1, v2, v3, v4, v5, v6);
+            r.esp = STACK;
+            ctx.cpu.flags = Flags::from_bits_retain(init.flags);
+            ctx.memory.write::<u32>(STACK, DONE);
+            let at = h.wrapping_sub(CODE) as usize;
+            for (o, b) in code.iter().enumerate().skip(at).take(SPAN as usize) {
+                ctx.memory.write::<u8>(CODE + o as u32, *b);
+            }
+            for w in 0..0x40u32 {
+                let v = VALS[(k + w as usize) % VALS.len()] ^ w.wrapping_mul(0x0101_0101);
+                ctx.memory.write::<u32>(DATA + w * 4, v);
+            }
+            let ((x, _), bad) = diff_run(&mut j, &mut ctx, i);
+            assert!(
+                bad.is_empty(),
+                "{name}, init {k} {init:x?}: {}",
+                bad.join("; ")
+            );
+            assert!(x.instrs > 0, "{name}: ran nothing");
+        }
+    }
+}
+
+pub(crate) fn case(
+    name: impl Into<String>,
+    f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static,
+) -> (String, Asm) {
+    (name.into(), Box::new(f))
+}
+
+/// The 16 conditional jumps, by condition code (o no b ae e ne be a s ns p np l ge le g).
+fn jcc(a: &mut CodeAssembler, cc: usize, l: CodeLabel) -> Result<(), IcedError> {
+    match cc {
+        0 => a.jo(l),
+        1 => a.jno(l),
+        2 => a.jb(l),
+        3 => a.jae(l),
+        4 => a.je(l),
+        5 => a.jne(l),
+        6 => a.jbe(l),
+        7 => a.ja(l),
+        8 => a.js(l),
+        9 => a.jns(l),
+        10 => a.jp(l),
+        11 => a.jnp(l),
+        12 => a.jl(l),
+        13 => a.jge(l),
+        14 => a.jle(l),
+        _ => a.jg(l),
+    }
+}
+
+/// A two-operand ALU op in each operand form (register sizes, high bytes, immediates, memory).
+macro_rules! forms2 {
+    ($a:ident, $op:ident, $form:expr) => {
+        match $form {
+            0 => $a.$op(eax, ebx),
+            1 => $a.$op(ax, bx),
+            2 => $a.$op(al, bl),
+            3 => $a.$op(ah, bh),
+            4 => $a.$op(al, bh),
+            5 => $a.$op(eax, -3i32),
+            6 => $a.$op(ebx, 0x7fff_ff00i32),
+            7 => $a.$op(bl, 0x80i32),
+            8 => $a.$op(dword_ptr(esi + 4), eax),
+            9 => $a.$op(byte_ptr(edi + 3), bh),
+            _ => $a.$op(word_ptr(esi + 2), 0x7f00i32),
+        }
+    };
+}
+const FORMS2: usize = 11;
+
+/// Each ALU op, in each form, then each condition (the fused compare-and-branch paths).
+fn alu_cases(op: usize) -> Vec<(String, Asm)> {
+    let names = ["add", "sub", "and", "or", "xor", "cmp", "test"];
+    let mut v = Vec::new();
+    for form in 0..FORMS2 {
+        for cc in 0..17 {
+            let name = format!("{} form {form} cc {cc}", names[op]);
+            v.push(case(name, move |a| {
+                match op {
+                    0 => forms2!(a, add, form),
+                    1 => forms2!(a, sub, form),
+                    2 => forms2!(a, and, form),
+                    3 => forms2!(a, or, form),
+                    4 => forms2!(a, xor, form),
+                    5 => forms2!(a, cmp, form),
+                    _ => forms2!(a, test, form),
+                }?;
+                // cc 16: no branch (the flags materialised at the exit).
+                if cc < 16 {
+                    let mut l = a.create_label();
+                    jcc(a, cc, l)?;
+                    a.lea(edx, dword_ptr(edx + 1))?;
+                    a.set_label(&mut l)?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    v
+}
+
+#[test]
+fn alu_add_sub() {
+    check([0, 1].into_iter().flat_map(alu_cases).collect(), true);
+}
+
+#[test]
+fn alu_logic() {
+    check([2, 3, 4].into_iter().flat_map(alu_cases).collect(), true);
+}
+
+#[test]
+fn alu_cmp_test() {
+    check([5, 6].into_iter().flat_map(alu_cases).collect(), true);
+}
+
+/// The reg, mem form (not for `test`, which has none).
+#[test]
+fn alu_reg_mem() {
+    let mut v = Vec::new();
+    for op in 0..6 {
+        for cc in [2, 4, 12, 16] {
+            v.push(case(format!("op {op} reg,mem cc {cc}"), move |a| {
+                let m = dword_ptr(esi + 8);
+                match op {
+                    0 => a.add(eax, m),
+                    1 => a.sub(eax, m),
+                    2 => a.and(eax, m),
+                    3 => a.or(eax, m),
+                    4 => a.xor(eax, m),
+                    _ => a.cmp(eax, m),
+                }?;
+                if cc < 16 {
+                    let mut l = a.create_label();
+                    jcc(a, cc, l)?;
+                    a.lea(edx, dword_ptr(edx + 1))?;
+                    a.set_label(&mut l)?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    check(v, true);
+}
+
+/// inc/dec (CF kept) in each form, then each condition.
+#[test]
+fn inc_dec() {
+    let mut v = Vec::new();
+    for dec in [false, true] {
+        for form in 0..6 {
+            for cc in 0..17 {
+                v.push(case(
+                    format!("inc/dec {dec} form {form} cc {cc}"),
+                    move |a| {
+                        macro_rules! one {
+                            ($x:expr) => {
+                                if dec { a.dec($x) } else { a.inc($x) }
+                            };
+                        }
+                        match form {
+                            0 => one!(eax),
+                            1 => one!(ax),
+                            2 => one!(al),
+                            3 => one!(ah),
+                            4 => one!(dword_ptr(esi + 4)),
+                            _ => one!(byte_ptr(edi + 3)),
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    },
+                ));
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// The flags across block edges: an op, then all 16 conditions in a chain of blocks (each
+/// tests the flags word, not the fused operands; `lea` keeps the flags).
+#[test]
+fn flags_across_blocks() {
+    let mut v = Vec::new();
+    for op in 0..4 {
+        v.push(case(format!("chain {op}"), move |a| {
+            match op {
+                0 => a.add(eax, ebx),
+                1 => a.sub(al, bl),
+                2 => a.dec(eax),
+                _ => a.and(ax, bx),
+            }?;
+            for cc in 0..16 {
+                let mut l = a.create_label();
+                jcc(a, cc, l)?;
+                a.lea(edx, dword_ptr(edx + edx + 1))?;
+                a.set_label(&mut l)?;
+                a.lea(edx, dword_ptr(edx + edx))?;
+            }
+            a.ret()
+        }));
+    }
+    check(v, true);
+}
+
+/// mov, movzx, movsx, lea; loads, stores and forwarding of stores to later loads.
+#[test]
+fn moves() {
+    let v = vec![
+        case("mov r", |a| {
+            a.mov(ecx, eax)?;
+            a.mov(dx, bx)?;
+            a.mov(ah, bl)?;
+            a.mov(bl, ah)?;
+            a.mov(ch, 0x99i32)?;
+            a.mov(esi, 0x1234_5678i32)?;
+            a.ret()
+        }),
+        case("mov m", |a| {
+            a.mov(dword_ptr(edi + 4), eax)?;
+            a.mov(word_ptr(edi + 9), bx)?;
+            a.mov(byte_ptr(edi + 1), bh)?;
+            a.mov(ecx, dword_ptr(edi + 4))?;
+            a.mov(edx, dword_ptr(edi + 8))?;
+            a.mov(ah, byte_ptr(edi + 5))?;
+            a.mov(dword_ptr(esi), -1i32)?;
+            a.mov(byte_ptr(esi + 2), 0i32)?;
+            a.mov(ebx, dword_ptr(esi))?;
+            a.ret()
+        }),
+        case("forward", |a| {
+            // Overlapping stores of other sizes, and through another base register.
+            a.mov(dword_ptr(esi + 8), eax)?;
+            a.mov(byte_ptr(esi + 9), bl)?;
+            a.mov(ecx, dword_ptr(esi + 8))?;
+            a.mov(dword_ptr(edi - 0x38), ebx)?;
+            a.mov(edx, dword_ptr(esi + 8))?;
+            a.mov(ebp, dword_ptr(edi - 0x38))?;
+            a.ret()
+        }),
+        case("movzx movsx", |a| {
+            a.movzx(ecx, al)?;
+            a.movsx(edx, bl)?;
+            a.movzx(ebp, bx)?;
+            a.movsx(esi, ax)?;
+            a.movsx(cx, ah)?;
+            a.movzx(dx, bh)?;
+            a.movsx(eax, byte_ptr(edi + 1))?;
+            a.movzx(ebx, word_ptr(edi + 6))?;
+            a.movsx(ebx, word_ptr(edi + 7))?;
+            a.ret()
+        }),
+        case("lea", |a| {
+            a.lea(ecx, dword_ptr(eax + ebx * 4 + 0x10))?;
+            a.lea(edx, dword_ptr(ebx * 8 - 1))?;
+            a.lea(ebp, dword_ptr(eax + eax * 2))?;
+            a.lea(esi, dword_ptr(esi + edi - 0x1234))?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
+}
+
+/// push and pop, of registers, immediates and memory; esp itself.
+#[test]
+fn stack() {
+    let v = vec![
+        case("push pop", |a| {
+            a.push(eax)?;
+            a.push(-2i32)?;
+            a.push(dword_ptr(esi + 4))?;
+            a.pop(ecx)?;
+            a.pop(edx)?;
+            a.pop(ebx)?;
+            a.ret()
+        }),
+        case("esp", |a| {
+            a.push(esp)?;
+            a.pop(eax)?;
+            a.push(esp)?;
+            a.pop(esp)?;
+            a.mov(dword_ptr(esp - 4), ebx)?;
+            a.mov(ecx, dword_ptr(esp))?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
+}
+
+/// Calls the region runs inline: nested, `ret n`, a call in a loop, and a loop long enough to
+/// poll.
+#[test]
+fn calls_and_loops() {
+    let v = vec![
+        case("inline", |a| {
+            let mut f = a.create_label();
+            let mut g = a.create_label();
+            a.push(ebx)?;
+            a.call(f)?;
+            a.add(eax, 1i32)?;
+            a.ret()?;
+            a.set_label(&mut f)?;
+            a.add(eax, dword_ptr(esp + 4))?;
+            a.call(g)?;
+            a.ret_1(4i32)?;
+            a.set_label(&mut g)?;
+            a.sub(eax, ebx)?;
+            a.ret()
+        }),
+        case("call in loop", |a| {
+            let mut f = a.create_label();
+            let mut top = a.create_label();
+            a.mov(ecx, 100i32)?;
+            a.set_label(&mut top)?;
+            a.call(f)?;
+            a.dec(ecx)?;
+            a.jne(top)?;
+            a.ret()?;
+            a.set_label(&mut f)?;
+            a.add(eax, ecx)?;
+            a.xor(ebx, eax)?;
+            a.ret()
+        }),
+        case("poll", |a| {
+            let mut top = a.create_label();
+            a.mov(ecx, 300i32)?;
+            a.set_label(&mut top)?;
+            a.add(eax, ecx)?;
+            a.mov(byte_ptr(esi + 1), al)?;
+            a.sub(ecx, 1i32)?;
+            a.jne(top)?;
+            a.ret()
+        }),
+        case("indirect out", |a| {
+            a.mov(ecx, DONE as i32)?;
+            a.add(eax, ebx)?;
+            a.jmp(ecx)
+        }),
+    ];
+    check(v, true);
+}
+
+/// Instructions the front end leaves to the interpreter (fallbacks), between lowered ones: the
+/// state goes through the state struct both ways.
+#[test]
+fn fallbacks() {
+    let v = vec![
+        case("shift by cl, mul", |a| {
+            a.add(eax, ebx)?;
+            a.shl(edx, cl)?;
+            a.mul(ebx)?;
+            let mut l = a.create_label();
+            a.jb(l)?;
+            a.inc(ebp)?;
+            a.set_label(&mut l)?;
+            a.ret()
+        }),
+        case("cmov from memory, bsf", |a| {
+            a.cmp(eax, ebx)?;
+            a.cmovb(edx, dword_ptr(esi + 4))?;
+            a.bsf(ecx, ebx)?;
+            a.ret()
+        }),
+    ];
+    check(v, false);
+}
+
+/// Flag liveness counts only the flags an instruction surely writes as the interpreter runs
+/// it: imul keeps SF ZF PF, and a shift by a count of 0 keeps them all. Each case reads, after
+/// a block edge, a flag set before the edge.
+#[test]
+fn liveness_undefined_flags() {
+    let v = vec![
+        case("imul keeps zf", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.imul_2(ecx, edx)?;
+            a.je(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+        case("shift by 0 keeps flags", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.mov(ecx, 0i32)?;
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.shl(edx, cl)?;
+            a.jl(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+        case("repe cmpsb with ecx 0 keeps flags", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.mov(ecx, 0i32)?;
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.repe().cmpsb()?;
+            a.jbe(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+        case("repne scasb with ecx 0 keeps flags", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.xor(ecx, ecx)?;
+            a.test(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.repne().scasb()?;
+            a.js(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+        case("repe cmpsd with ecx > 0", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.repe().cmpsd()?;
+            a.jne(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+    ];
+    check(v, false);
+}
+
+/// One-operand ops (not, neg) in each form, then each condition.
+#[test]
+fn not_neg() {
+    let mut v = Vec::new();
+    for neg in [false, true] {
+        for form in 0..6 {
+            for cc in 0..17 {
+                v.push(case(format!("neg {neg} form {form} cc {cc}"), move |a| {
+                    macro_rules! one {
+                        ($x:expr) => {
+                            if neg { a.neg($x) } else { a.not($x) }
+                        };
+                    }
+                    // not leaves the flags: set them first.
+                    a.cmp(ebx, ecx)?;
+                    match form {
+                        0 => one!(eax),
+                        1 => one!(ax),
+                        2 => one!(al),
+                        3 => one!(ah),
+                        4 => one!(dword_ptr(esi + 4)),
+                        _ => one!(byte_ptr(edi + 3)),
+                    }?;
+                    if cc < 16 {
+                        let mut l = a.create_label();
+                        jcc(a, cc, l)?;
+                        a.lea(edx, dword_ptr(edx + 1))?;
+                        a.set_label(&mut l)?;
+                    }
+                    a.ret()
+                }));
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// adc and sbb in each form, then each condition; the carry in from the starting flags and
+/// from a pending add.
+#[test]
+fn adc_sbb() {
+    let mut v = Vec::new();
+    for sbb in [false, true] {
+        for pre in [false, true] {
+            for form in 0..FORMS2 {
+                for cc in [2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15, 0, 16] {
+                    let name = format!("sbb {sbb} pre {pre} form {form} cc {cc}");
+                    v.push(case(name, move |a| {
+                        if pre {
+                            a.add(edx, ebp)?;
+                        }
+                        if sbb {
+                            forms2!(a, sbb, form)
+                        } else {
+                            forms2!(a, adc, form)
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// Shifts by immediate counts (0, 1, up to the width less 1), each size and memory, then a
+/// condition.
+#[test]
+fn shifts() {
+    let mut v = Vec::new();
+    for op in 0..3 {
+        for (form, counts) in [
+            (0, &[0, 1, 2, 7, 16, 31][..]),
+            (1, &[1, 3, 15][..]),
+            (2, &[1, 4, 7][..]),
+            (3, &[1, 7][..]),
+            (4, &[1, 5, 31][..]),
+            (5, &[1, 6][..]),
+        ] {
+            for &n in counts {
+                for cc in [0, 2, 4, 8, 10, 12, 14, 16] {
+                    let name = format!("shift {op} form {form} n {n} cc {cc}");
+                    v.push(case(name, move |a| {
+                        macro_rules! sh {
+                            ($x:expr) => {
+                                match op {
+                                    0 => a.shl($x, n),
+                                    1 => a.shr($x, n),
+                                    _ => a.sar($x, n),
+                                }
+                            };
+                        }
+                        a.cmp(ebx, ecx)?;
+                        match form {
+                            0 => sh!(eax),
+                            1 => sh!(ax),
+                            2 => sh!(al),
+                            3 => sh!(bh),
+                            4 => sh!(dword_ptr(esi + 4)),
+                            _ => sh!(byte_ptr(edi + 3)),
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// imul's 2- and 3-operand forms; CF and OF from it, ZF and SF kept from the cmp before.
+#[test]
+fn imul() {
+    let mut v = Vec::new();
+    for form in 0..7 {
+        for cc in [0, 1, 2, 4, 8, 10, 12, 16] {
+            v.push(case(format!("imul form {form} cc {cc}"), move |a| {
+                a.cmp(ebx, ecx)?;
+                match form {
+                    0 => a.imul_2(eax, ebx),
+                    1 => a.imul_2(ax, bx),
+                    2 => a.imul_3(ecx, eax, -3i32),
+                    3 => a.imul_3(ecx, ebx, 0x1234_5678i32),
+                    4 => a.imul_3(cx, ax, 0x7f00i32),
+                    5 => a.imul_2(edx, dword_ptr(esi + 4)),
+                    _ => a.imul_3(ebp, dword_ptr(edi + 2), 100i32),
+                }?;
+                if cc < 16 {
+                    let mut l = a.create_label();
+                    jcc(a, cc, l)?;
+                    a.lea(edx, dword_ptr(edx + 1))?;
+                    a.set_label(&mut l)?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    check(v, true);
+}
+
+/// setcc and cmovcc on each condition, after a compare (fused) and after an add.
+#[test]
+fn setcc_cmov() {
+    let mut v = Vec::new();
+    for add in [false, true] {
+        for cc in 0..16usize {
+            v.push(case(format!("setcc/cmov add {add} cc {cc}"), move |a| {
+                if add {
+                    a.add(eax, ebx)?;
+                } else {
+                    a.cmp(eax, ebx)?;
+                }
+                let byte_regs = [
+                    cl, ch, dl, dh, cl, ch, dl, dh, cl, ch, dl, dh, cl, ch, dl, dh,
+                ];
+                match cc {
+                    0 => a.seto(byte_regs[cc]),
+                    1 => a.setno(byte_regs[cc]),
+                    2 => a.setb(byte_regs[cc]),
+                    3 => a.setae(byte_ptr(esi + 1)),
+                    4 => a.sete(byte_regs[cc]),
+                    5 => a.setne(byte_regs[cc]),
+                    6 => a.setbe(byte_regs[cc]),
+                    7 => a.seta(byte_ptr(edi + 7)),
+                    8 => a.sets(byte_regs[cc]),
+                    9 => a.setns(byte_regs[cc]),
+                    10 => a.setp(byte_regs[cc]),
+                    11 => a.setnp(byte_regs[cc]),
+                    12 => a.setl(byte_regs[cc]),
+                    13 => a.setge(byte_regs[cc]),
+                    14 => a.setle(byte_regs[cc]),
+                    _ => a.setg(byte_regs[cc]),
+                }?;
+                match cc {
+                    0 => a.cmovo(ebp, ebx),
+                    1 => a.cmovno(ebp, ebx),
+                    2 => a.cmovb(bp, bx),
+                    3 => a.cmovae(ebp, ebx),
+                    4 => a.cmove(ebp, ebx),
+                    5 => a.cmovne(bp, bx),
+                    6 => a.cmovbe(ebp, ebx),
+                    7 => a.cmova(ebp, ebx),
+                    8 => a.cmovs(ebp, ebx),
+                    9 => a.cmovns(ebp, ebx),
+                    10 => a.cmovp(ebp, ebx),
+                    11 => a.cmovnp(ebp, ebx),
+                    12 => a.cmovl(ebp, ebx),
+                    13 => a.cmovge(bp, bx),
+                    14 => a.cmovle(ebp, ebx),
+                    _ => a.cmovg(ebp, ebx),
+                }?;
+                a.ret()
+            }));
+        }
+    }
+    check(v, true);
+}
+
+/// xchg of registers, leave, cdq, cwde, nop.
+#[test]
+fn misc_ops() {
+    let v = vec![
+        case("xchg", |a| {
+            a.xchg(eax, ebx)?;
+            a.xchg(cl, ch)?;
+            a.xchg(dx, bx)?;
+            a.xchg(ah, al)?;
+            a.ret()
+        }),
+        case("frame", |a| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.sub(esp, 8i32)?;
+            a.mov(dword_ptr(ebp - 4), eax)?;
+            a.mov(ecx, dword_ptr(ebp - 4))?;
+            a.leave()?;
+            a.ret()
+        }),
+        case("cdq cwde nop", |a| {
+            a.cdq()?;
+            a.mov(ecx, edx)?;
+            a.mov(eax, ebx)?;
+            a.cwde()?;
+            a.nop()?;
+            a.cdq()?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
+}
+
+/// leave with a 66 prefix pops bp (and esp = ebp + 2): a fallback, not the 32-bit lowering.
+#[test]
+fn leave_66() {
+    let d = iced_x86::Decoder::new(32, &[0x66, 0xc9], 0).decode();
+    assert!(!front::supported(&d), "66 leave lowered");
+    let v = vec![case("leave with a 66 prefix", |a| {
+        a.mov(ebp, esp)?;
+        a.sub(esp, 8i32)?;
+        a.db(&[0x66, 0xc9])?;
+        a.sub(esp, 2i32)?;
+        a.ret()
+    })];
+    check(v, false);
+}
+
+/// Regions compiled through the compile queue run exactly as compiled in place.
+#[test]
+fn queue_runs() {
+    let mut v = alu_cases(0);
+    v.truncate(40);
+    check_mode(v, true, false);
+}
+
+/// A loop: the region the queue tests compile.
+fn queue_case() -> (String, Asm) {
+    case("loop", |a| {
+        let mut l = a.create_label();
+        a.set_label(&mut l)?;
+        a.add(eax, ebx)?;
+        a.dec(ecx)?;
+        a.jne(l)?;
+        a.ret()
+    })
+}
+
+/// Through the queue: a head in flight is interpreted and never asked for twice, however
+/// often it is entered; once its module is back, a lookup publishes it.
+#[test]
+fn queue_dedupe_and_publish() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..hot.saturating_sub(1) {
+        assert!(j.lookup(&ctx, CODE).is_none(), "compiled before HOT");
+    }
+    // The HOT-th entry joins a batch; HOT more flush it to the queue.
+    for _ in 0..=hot {
+        assert!(j.lookup(&ctx, CODE).is_none(), "the compile waited");
+    }
+    assert_eq!((j.next_id, j.inflight.len()), (1, 1), "one request");
+    assert!(matches!(j.map.get(&CODE), Some(Ent::InFlight(_))));
+    // Entries while in flight ask for nothing more (dedupe).
+    let mut published = None;
+    for _ in 0..10 * hot {
+        if let Some(i) = j.lookup(&ctx, CODE) {
+            published = Some(i);
+            break;
+        }
+    }
+    assert_eq!(j.next_id, 1, "asked twice");
+    if published.is_none() {
+        j.collect(true);
+        published = j.lookup(&ctx, CODE);
+    }
+    let i = published.expect("published");
+    assert!(j.inflight.is_empty());
+    assert!(j.same_code(&ctx, i));
+}
+
+/// Code bytes are captured when the region is formed: a write after the request (before the
+/// module is back) makes the published region stale, so `same_code` refuses it at entry.
+#[test]
+fn queue_stale_after_capture() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    assert_eq!(j.inflight.len(), 1);
+    // add -> sub (opcode bit 3) while the module compiles.
+    let b = ctx.memory.read::<u8>(CODE);
+    ctx.memory.write::<u8>(CODE, b ^ 0x28);
+    j.collect(true);
+    let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
+        panic!("not published");
+    };
+    assert!(!j.same_code(&ctx, i), "stale code ran");
+    ctx.memory.write::<u8>(CODE, b);
+    assert!(j.same_code(&ctx, i));
+}
+
+// ---- Self-modifying code inside one region run (review round 1, blocking 1).
+
+/// A store into code the region holds, ahead of it: the interpreter runs the new bytes
+/// (the reviewer's probe; a constant address).
+#[test]
+fn smc_store_ahead() {
+    let v = vec![case("patch ahead", |a| {
+        a.mov(edx, CODE as i32)?; // BA imm32: 0..5
+        a.mov(byte_ptr(edx + 10), 0x2Ai32)?; // C6 42 0A 2A: 5..9
+        a.mov(eax, 1i32)?; // B8 01 00 00 00: 9..14, imm at 10
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// A loop that patches its own immediate through a register address (not a constant).
+#[test]
+fn smc_self_patching_loop() {
+    let v = vec![case("self-patching loop", |a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 3i32)?; // B9 imm32: 0..5
+        a.mov(edx, ebx)?; // 89 DA: 5..7
+        a.and(edx, 0i32)?; // 83 E2 00: 7..10
+        a.set_label(&mut top)?;
+        a.mov(eax, 0i32)?; // B8 imm32: 10..15, imm at 11
+        a.inc(byte_ptr(edx + (CODE + 11) as i32))?;
+        a.dec(ecx)?;
+        a.jne(top)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// A callee run inline writes into its caller's code ahead of the return.
+#[test]
+fn smc_inline_callee() {
+    let v = vec![case("callee patches caller", |a| {
+        let mut f = a.create_label();
+        a.call(f)?; // E8 rel32: 0..5
+        a.mov(eax, 1i32)?; // B8 imm32: 5..10, imm at 6
+        a.ret()?;
+        a.set_label(&mut f)?;
+        a.mov(edx, ebx)?;
+        a.and(edx, 0i32)?;
+        a.mov(byte_ptr(edx + (CODE + 6) as i32), 0x2Ai32)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// A string-op fallback (movsb; the difftest can't replay rep) writes into the region's code ahead.
+#[test]
+fn smc_fallback_movsb() {
+    let v = vec![case("movsb ahead", |a| {
+        a.mov(esi, DATA as i32)?; // BE imm32: 0..5
+        a.mov(edi, (CODE + 17) as i32)?; // BF imm32: 5..10
+        a.mov(ecx, 1i32)?; // B9 imm32: 10..15
+        a.movsb()?; // A4: 15..16
+        a.mov(eax, 1i32)?; // B8 imm32: 16..21, imm at 17
+        a.ret()
+    })];
+    check(v, false);
+}
+
+/// A fallback with one memory operand (fistp, decided from its address) writes into the
+/// region's code ahead.
+#[test]
+fn smc_fallback_fistp() {
+    let v = vec![case("fistp ahead", |a| {
+        a.mov(edx, ebx)?; // 89 DA: 0..2
+        a.and(edx, 0i32)?; // 83 E2 00: 2..5
+        a.fild(dword_ptr(esi))?; // DB 06: 5..7
+        a.fistp(dword_ptr(edx + (CODE + 14) as i32))?; // DB 9A disp32: 7..13
+        a.mov(eax, 1i32)?; // B8 imm32: 13..18, imm at 14
+        a.ret()
+    })];
+    check(v, false);
+}
+
+// ---- Test gaps (review round 1).
+
+/// A callee that returns somewhere other than its call site (the ret check).
+#[test]
+fn ret_elsewhere() {
+    let v = vec![case("ret elsewhere", |a| {
+        let mut f = a.create_label();
+        a.call(f)?;
+        a.add(eax, 1i32)?; // 83 C0 01: skipped by the callee's return
+        a.ret()?;
+        a.set_label(&mut f)?;
+        a.add(dword_ptr(esp), 3i32)?;
+        a.add(ebx, eax)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// `same_code` checks every code range: a write into an inline callee's range, apart from the
+/// head's, makes the region stale.
+#[test]
+fn same_code_every_range() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    put(
+        &mut ctx,
+        CODE,
+        "two ranges",
+        &(Box::new(|a: &mut CodeAssembler| {
+            let mut f = a.create_label();
+            a.call(f)?;
+            a.ret()?;
+            a.db(&[0xCC; 32])?;
+            a.set_label(&mut f)?;
+            a.add(eax, 1i32)?;
+            a.ret()
+        }) as Asm),
+    );
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
+        panic!("not compiled");
+    };
+    let code = j.regions[i].as_ref().unwrap().run.code.clone();
+    assert!(code.len() >= 2, "one range: {code:x?}");
+    let (a, b) = (code[1].0, code[1].1[0]);
+    assert!(j.same_code(&ctx, i));
+    ctx.memory.write::<u8>(a, b ^ 0x28);
+    assert!(
+        !j.same_code(&ctx, i),
+        "a write into the second range unseen"
+    );
+    ctx.memory.write::<u8>(a, b);
+    assert!(j.same_code(&ctx, i));
+}
+
+// ---- Through `hook` (this thread's Jit).
+
+/// Make this thread's Jit (compiling in place, flushing at `flush_at` dead instances).
+fn hook_jit(ctx: &Context, flush_at: u32) {
+    JIT.with(|j| {
+        let mut n = Jit::new(ctx).expect("a state slot");
+        n.sync = true;
+        n.flush_at = flush_at;
+        *j.borrow_mut() = Some(n);
+    });
+}
+
+/// queue_case's loop through `hook` from a fresh state.
+fn hook_run(ctx: &mut Context) -> Option<runtime::interp_api::BlockExit> {
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ebx, r.ecx, r.esp) = (1, 2, 3, STACK);
+    ctx.memory.write::<u32>(STACK, DONE);
+    hook(ctx, CODE)
+}
+
+/// Enter until the head is compiled and runs.
+fn hook_until_run(ctx: &mut Context) -> bool {
+    let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
+    (0..3 * hot + 3).any(|_| hook_run(ctx).is_some())
+}
+
+fn with_jit<R>(f: impl FnOnce(&Jit) -> R) -> R {
+    JIT.with(|j| f(j.borrow().as_ref().expect("a Jit")))
+}
+
+/// Stale code through `hook`: the region is refused at entry and retired (its record and,
+/// past flush_at, its instance freed); after MAX_STALE stale entries the head is interpreted
+/// for good.
+#[test]
+fn hook_stale_retire_and_cap() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    hook_jit(&ctx, 1);
+    let b = ctx.memory.read::<u8>(CODE);
+    for round in 1..=MAX_STALE {
+        assert!(hook_until_run(&mut ctx), "round {round}: never ran");
+        with_jit(|j| assert_eq!(j.insts, 1, "round {round}: one instance"));
+        // add -> sub (opcode bit 3).
+        ctx.memory.write::<u8>(CODE, b ^ 0x28);
+        assert!(
+            hook_run(&mut ctx).is_none(),
+            "round {round}: the stale region ran"
+        );
+        with_jit(|j| {
+            assert_eq!(j.stale.get(&CODE), Some(&round));
+            assert_eq!(
+                j.regions.iter().flatten().count(),
+                0,
+                "a retired region kept"
+            );
+            assert_eq!(j.insts, 0, "its instance kept (no flush)");
+        });
+        let recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(recs.iter().all(|r| r.pc != CODE), "its record kept");
+        drop(recs);
+        ctx.memory.write::<u8>(CODE, b);
+    }
+    with_jit(|j| assert!(matches!(j.map.get(&CODE), Some(Ent::Never))));
+    assert!(!hook_until_run(&mut ctx), "compiled again past MAX_STALE");
+    JIT.with(|j| j.borrow_mut().take());
+}
+
+/// A pending interrupt: `hook` declines, so the interpreter serves it where it would.
+#[test]
+fn hook_declines_while_interrupt_pending() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    hook_jit(&ctx, 64);
+    assert!(hook_until_run(&mut ctx), "never ran");
+    runtime::interrupt::request();
+    let r = hook_run(&mut ctx);
+    runtime::interrupt::set_max_depth(u32::MAX);
+    assert!(r.is_none(), "a region ran with an interrupt pending");
+    assert!(hook_run(&mut ctx).is_some());
+    JIT.with(|j| j.borrow_mut().take());
+}
+
+// ---- State slots (review round 1, blocking 2).
+
+#[test]
+fn slots_alloc_release() {
+    let mut s = Slots::new();
+    let a = s.alloc(2).expect("first");
+    let b = s.alloc(2).expect("second");
+    assert_ne!(a, b);
+    assert_eq!(s.alloc(2), None, "past max");
+    s.release(a);
+    assert_eq!(s.alloc(2), Some(a), "a released slot is reused");
+}
+
+/// A dropped Jit (its thread gone) gives its slot back: more Jits than slots, one at a time.
+/// `thread_gone` (ExitThread: the thread never unwinds) drops this thread's.
+#[test]
+fn slots_come_back() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = test_ctx(1);
+    for k in 0..MAX_SLOTS + 8 {
+        let j = Jit::new(&ctx);
+        assert!(j.is_some(), "Jit {k}: out of state slots");
+    }
+    hook_jit(&ctx, 64);
+    thread_gone();
+    assert!(
+        JIT.with(|j| j.borrow().is_none()),
+        "thread_gone kept the Jit"
+    );
+    for k in 0..MAX_SLOTS + 8 {
+        assert!(Jit::new(&ctx).is_some(), "Jit {k} after thread_gone");
+    }
+}
+
+// ---- Compile failures (review round 1, should fix 5).
+
+/// A module that fails to build or to instantiate: its heads are interpreted, no panic.
+#[test]
+fn compile_failure_interprets() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.pending = vec![CODE];
+    let (batch, _) = j.form_batch(&ctx).expect("formed");
+    let bad = wasmtime::Module::new(crate::engine(), b"junk");
+    assert!(bad.is_err());
+    j.publish(batch, bad);
+    assert!(matches!(j.map.get(&CODE), Some(Ent::Never)));
+    assert!(j.lookup(&ctx, CODE).is_none());
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.store.data_mut().limits = wasmtime::StoreLimitsBuilder::new().instances(0).build();
+    // wasmtime reads the limits when the limiter is set.
+    j.store.limiter(|d| &mut d.limits);
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    assert!(
+        matches!(j.map.get(&CODE), Some(Ent::Never)),
+        "instantiation failure"
+    );
+}
+
+// ---- Formation reads one snapshot (review round 1, should fix 6).
+
+/// Another thread writes the code while the region forms: the bytes `same_code` keeps are the
+/// ones decoded (each chunk fetched once), so the change is seen at entry.
+#[test]
+fn form_from_one_snapshot() {
+    let (_, f) = queue_case();
+    let mut a = CodeAssembler::new(32).unwrap();
+    f(&mut a).unwrap();
+    let old = a.assemble(CODE as u64).unwrap();
+    let mut new = old.clone();
+    new[0] ^= 0x28; // add -> sub
+    let fetched = std::cell::RefCell::new(std::collections::HashMap::<u32, u32>::new());
+    let fetch = |base: u32| {
+        let mut m = fetched.borrow_mut();
+        let n = m.entry(base).or_insert(0);
+        let src = if *n == 0 { &old } else { &new };
+        *n += 1;
+        let mut c = [0xCCu8; 64];
+        for (k, x) in c.iter_mut().enumerate() {
+            if let Some(b) = (base + k as u32)
+                .checked_sub(CODE)
+                .and_then(|o| src.get(o as usize))
+            {
+                *x = *b;
+            }
+        }
+        c
+    };
+    let plain = |a: u32| (CODE..CODE + SPAN).contains(&a);
+    let (f, code) = form_region(CODE, fetch, &plain).expect("region");
+    assert_eq!(f.instrs[0].mnemonic(), iced_x86::Mnemonic::Add);
+    assert_eq!(code[0].0, CODE);
+    assert_eq!(
+        code[0].1[0], old[0],
+        "captured bytes aren't the decoded ones"
+    );
+}
+
+// ---- Reviewer round-2 probes (scratch only).
+
+fn le(v: u32) -> [u8; 4] {
+    v.to_le_bytes()
+}
+
+fn raw(name: &str, parts: Vec<Vec<u8>>) -> (String, Asm) {
+    let b: Vec<u8> = parts.concat();
+    case(name, move |a| a.db(&b))
+}
+
+/// A store through an address only known at run time ([esi] - [esi]) into the next
+/// instruction's immediate.
+#[test]
+fn r2_smc_unknown_addr() {
+    let v = vec![raw(
+        "unknown addr",
+        vec![
+            vec![0x8B, 0x16, 0x2B, 0x16],
+            [vec![0xC6, 0x82], le(CODE + 12).to_vec(), vec![0x2A]].concat(),
+            vec![0xB8, 1, 0, 0, 0, 0xC3],
+        ],
+    )];
+    check(v, true);
+}
+
+fn gap_to_0x20(from: usize) -> Vec<u8> {
+    let rel = 0x20u32.wrapping_sub(from as u32 + 5);
+    let mut v = vec![0xE9];
+    v.extend_from_slice(&le(rel));
+    v.resize(0x20 - from, 0xCC);
+    v
+}
+
+/// A dword store that starts in a gap between two code ranges and ends in the second's
+/// immediate (the range check's size adjustment), address unknown at formation.
+#[test]
+fn r2_smc_gap_dword_unknown() {
+    let head = [
+        vec![0x8B, 0x16, 0x2B, 0x16],
+        [
+            vec![0xC7, 0x82],
+            le(CODE + 0x1E).to_vec(),
+            le(0x2AB8_9090).to_vec(),
+        ]
+        .concat(),
+    ]
+    .concat();
+    let n = head.len();
+    let v = vec![raw(
+        "gap dword unknown",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, true);
+}
+
+/// The same with a constant address.
+#[test]
+fn r2_smc_gap_dword_const() {
+    let head = [
+        vec![0xC7, 0x05],
+        le(CODE + 0x1E).to_vec(),
+        le(0x2AB8_9090).to_vec(),
+    ]
+    .concat();
+    let n = head.len();
+    let v = vec![raw(
+        "gap dword const",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, true);
+}
+
+/// An inline call whose push writes the callee's immediate (esp constant).
+#[test]
+fn r2_smc_call_push_const() {
+    let mut head = vec![0x89, 0xE2, 0xBC];
+    head.extend_from_slice(&le(CODE + 0x25));
+    head.push(0xE8);
+    head.extend_from_slice(&le(0x20 - 12));
+    head.extend_from_slice(&[0x89, 0xD4, 0xC3]);
+    head.resize(0x20, 0xCC);
+    let v = vec![raw(
+        "call push const",
+        vec![head, vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3]],
+    )];
+    check(v, true);
+}
+
+/// The same with esp unknown at formation.
+#[test]
+fn r2_smc_call_push_unknown() {
+    let mut head = vec![0x89, 0xE2, 0x8B, 0x0E, 0x2B, 0x0E, 0x8D, 0xA1];
+    head.extend_from_slice(&le(CODE + 0x25));
+    head.push(0xE8);
+    head.extend_from_slice(&le(0x20 - 17));
+    head.extend_from_slice(&[0x89, 0xD4, 0xC3]);
+    head.resize(0x20, 0xCC);
+    let v = vec![raw(
+        "call push unknown",
+        vec![head, vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3]],
+    )];
+    check(v, true);
+}
+
+/// A fistp (fallback, address fast path) from a gap into the next range's immediate.
+#[test]
+fn r2_smc_fistp_gap() {
+    let mut head = vec![0xC7, 0x46, 0x7C];
+    head.extend_from_slice(&le(0x2AB8_9090));
+    head.extend_from_slice(&[0xDB, 0x46, 0x7C, 0x8B, 0x16, 0x2B, 0x16, 0xDB, 0x9A]);
+    head.extend_from_slice(&le(CODE + 0x1E));
+    let n = head.len();
+    let v = vec![raw(
+        "fistp gap",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, false);
+}
+
+/// A stosd (fallback, string op: compared after) from a gap into the next range.
+#[test]
+fn r2_smc_stosd_gap() {
+    let mut head = vec![0xBF];
+    head.extend_from_slice(&le(CODE + 0x1E));
+    head.push(0xB8);
+    head.extend_from_slice(&le(0x2AB8_9090));
+    head.push(0xAB);
+    let n = head.len();
+    let v = vec![raw(
+        "stosd gap",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    )];
+    check(v, false);
+}
+
+/// A flush keeps the live regions runnable: two modules, one retired (flush_at 1), the other
+/// still runs on the new store.
+#[test]
+fn r2_flush_keeps_live() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(2);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    put(&mut ctx, CODE + SPAN, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.flush_at = 1;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    j.pending = vec![CODE + SPAN];
+    j.compile_batch(&ctx);
+    assert_eq!(j.insts, 2);
+    let Some(&Ent::Done(a)) = j.map.get(&CODE) else {
+        panic!("a")
+    };
+    let Some(&Ent::Done(b)) = j.map.get(&(CODE + SPAN)) else {
+        panic!("b")
+    };
+    j.retire(a);
+    assert_eq!(j.insts, 1, "no flush");
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ebx, r.ecx, r.esp) = (1, 2, 3, STACK);
+    ctx.memory.write::<u32>(STACK, DONE);
+    let (x, _) = j.exec(&mut ctx, b);
+    assert!(x.instrs > 0);
+    assert_eq!(ctx.cpu.regs.eax, 7);
+}
+
+/// bts [mem], reg (a fallback with one memory operand: the address fast path) whose bit
+/// offset selects a dword in the region's code, far from the operand's base (bit-string
+/// addressing, as the interpreter runs it).
+#[test]
+fn r2_smc_bts_bitstring() {
+    let off = ((CODE as i64 + 0x24 - DATA as i64) / 4 * 32 + 1) as i32 as u32;
+    let mut head = vec![0xB9];
+    head.extend_from_slice(&le(off));
+    head.extend_from_slice(&[0x0F, 0xAB, 0x0E]);
+    let n = head.len();
+    let (name, f) = raw(
+        "bts bit string",
+        vec![
+            head,
+            gap_to_0x20(n),
+            vec![0xB8, 0x11, 0x11, 0x11, 0x11, 0xC3],
+        ],
+    );
+    // Not through diff_run: its write log names iced's operand address, not the bit
+    // string's dword, so the replay would run on unrestored code.
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
+        panic!("not compiled")
+    };
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.esi, r.esp) = (0, DATA, STACK);
+    ctx.memory.write::<u32>(STACK, DONE);
+    let _ = j.exec(&mut ctx, i);
+    assert_eq!(
+        ctx.memory.read::<u8>(CODE + 0x24),
+        0x13,
+        "bts didn't write the code"
+    );
+    assert_ne!(
+        ctx.cpu.regs.eax, 0x1111_1111,
+        "ran the old mov eax after bts wrote it"
+    );
+}
+
+/// `install` sets the thread-exit hook (a mutant dropping it survived round 2): ExitThread's
+/// `thread_exiting` then drops this thread's Jit. In a child process, as install's hooks are
+/// process-wide and it runs only with THESEUS_JIT set.
+#[test]
+fn install_sets_exit_hook() {
+    if std::env::var_os("JIT_EXIT_HOOK_CHILD").is_some() {
+        let ctx = test_ctx(1);
+        crate::install();
+        hook_jit(&ctx, 64);
+        runtime::interp_api::thread_exiting();
+        assert!(
+            JIT.with(|j| j.borrow().is_none()),
+            "thread_exiting didn't reach the JIT"
+        );
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "tests_exec::install_sets_exit_hook",
+            "--test-threads=1",
+        ])
+        .env("JIT_EXIT_HOOK_CHILD", "1")
+        .env("THESEUS_JIT", "1")
+        .output()
+        .expect("child test");
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && so.contains("1 passed"),
+        "child: {so} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// btc [mem], reg with bit offsets inside, past and before the operand (issue 2180): the
+/// difftest logs the word the offset selects, so it undoes the JIT's write; else the replayed
+/// btc saw its own toggled bit and CF differed.
+#[test]
+fn bit_string_logged() {
+    let mut v = Vec::new();
+    for n in [3u32, 40, 0xffff_ffe0] {
+        v.push(case(format!("btc bit {n:#x}"), move |a| {
+            a.mov(ecx, n)?;
+            a.btc(dword_ptr(esi + 8), ecx)?;
+            a.ret()
+        }));
+    }
+    check(v, false);
+}
