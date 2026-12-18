@@ -66,6 +66,7 @@ mod legacy;
 mod listbox;
 #[cfg(test)]
 mod loadstring_tests;
+mod mdi;
 mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
@@ -169,6 +170,8 @@ mod tests_legacy_create_faked;
 mod tests_listbox;
 #[cfg(test)]
 mod tests_load_keyboard_layout;
+#[cfg(test)]
+mod tests_mdi;
 #[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
@@ -277,6 +280,7 @@ pub use extra::*;
 pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;
+pub use mdi::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;

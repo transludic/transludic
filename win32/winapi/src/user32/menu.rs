@@ -609,6 +609,20 @@ fn insert(hmenu: u32, pos: u32, flags: u32, mii: &Mii, text: Option<Vec<u16>>) -
     })
 }
 
+/// A string or separator item inserted from winapi (mdi.rs: the Window menu's child entries),
+/// as InsertMenuW with `text` for its string.
+pub(crate) fn insert_item(h: u32, pos: u32, flags: u32, id: u32, text: Option<Vec<u16>>) -> bool {
+    let (mii, text) = mnu2mnuii(flags, id, 0, text, popup_id_is_menu(flags, id));
+    insert(h, pos, flags, &mii, text)
+}
+
+/// A bitmap item (MF_BITMAP, `bitmap` the handle or HBMMENU_* value) inserted from winapi
+/// (mdi.rs: a maximized MDI child's buttons on the frame's menu bar), as InsertMenuW.
+pub(crate) fn insert_bitmap_item(h: u32, pos: u32, flags: u32, id: u32, bitmap: u32) -> bool {
+    let (mii, text) = mnu2mnuii(flags, id, bitmap, None, popup_id_is_menu(flags, id));
+    insert(h, pos, flags, &mii, text)
+}
+
 fn insert_menu(ctx: &mut Context, h: u32, pos: u32, flags: u32, id: u32, s: u32, w: bool) -> bool {
     let text = item_text(ctx, flags, s, w);
     let (mii, text) = mnu2mnuii(flags, id, s, text, popup_id_is_menu(flags, id));

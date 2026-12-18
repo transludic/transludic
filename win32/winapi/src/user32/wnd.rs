@@ -931,6 +931,33 @@ pub fn create_window_ex(
     param: u32,
     wide: bool,
 ) -> Option<HWND> {
+    // An MDI child: its parent checked and its style, position, id and creation parameters
+    // fixed first (Wine: dlls/user32/win.c WIN_CreateWindowEx; mdi.rs).
+    if ex_style & super::mdi::WS_EX_MDICHILD != 0 {
+        return super::mdi::create_child(
+            ctx, ex_style, class, name, style, xywh, parent, hinstance, param, wide,
+        );
+    }
+    create_window_ex_plain(
+        ctx, ex_style, class, name, style, xywh, parent, menu, hinstance, param, wide,
+    )
+}
+
+/// CreateWindowEx once an MDI child's arguments are fixed (create_window_ex).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_window_ex_plain(
+    ctx: &mut Context,
+    ex_style: u32,
+    class: u32,
+    name: u32,
+    style: u32,
+    xywh: [i32; 4],
+    parent: u32,
+    menu: u32,
+    hinstance: u32,
+    param: u32,
+    wide: bool,
+) -> Option<HWND> {
     // (Taken at once: windows its WM_CREATE makes aren't the dialog.)
     let dialog = MAKING_DIALOG.with(|d| d.replace(false));
     let key = class_key(ctx, class, wide);
@@ -1231,6 +1258,9 @@ pub fn create_window_ex(
         (my as u32 & 0xffff) << 16 | (mx as u32 & 0xffff),
     );
     maximize_created(ctx, hwnd, style);
+    // The parent's WM_PARENTNOTIFY(WM_CREATE) (Wine: create_window's send_parent_notify): an MDI
+    // client's only, which tracks its children by it.
+    super::mdi::created(ctx, hwnd);
     // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
     // WS_VISIBLE window, which exposes it), and a top-level one activated (its show is a
     // set_window_pos without SWP_NOACTIVATE).
@@ -1300,6 +1330,9 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     if !cbt_destroy_allowed(ctx, h) {
         return false;
     }
+    // A child's parent is told first (Wine: NtUserDestroyWindow's send_parent_notify): an MDI
+    // client's only, which drops the child from its list.
+    super::mdi::destroying(ctx, h);
     destroy_window_tree(ctx, h, 0)
 }
 
