@@ -498,7 +498,8 @@ struct Ins {
     instr: Instruction,
     writes: bool,
     /// A jump target this instruction went to that the interpreter keeps (no translated block
-    /// there, and `accepts`; neither changes once true), so it isn't looked up again.
+    /// there: the block map doesn't change; and `accepts`, which stays true once a code range is
+    /// registered: see body), so it isn't looked up again.
     stay: std::cell::Cell<Option<u32>>,
     /// The handler that ran it (isa::step_hinted).
     class: std::cell::Cell<u8>,
@@ -511,9 +512,19 @@ struct Ins {
 /// nothing tells the interpreter when guest code is overwritten (guest stores, host writes into
 /// guest memory, another thread), so each entry compares them with memory, once per block
 /// instead of once per instruction.
+///
+/// A store by this thread into the running block is seen at the next instruction (`Ins::writes`).
+/// A store by another thread into it is seen at the next block entry or the next store of this
+/// thread, so up to MAX_BLOCK instructions later: x86 lets the executing processor run stale
+/// code until it serializes (Intel SDM vol. 3A 8.1.3, cross-modifying code: the modifying
+/// processor's write is guaranteed visible only after a serializing instruction on the
+/// executing one).
 struct Block {
     pc: u32,
-    /// What the translation has at `pc` (`EXIT_*`).
+    /// What the translation has at `pc` (`EXIT_*`). It can go stale when cold code becomes
+    /// callable (cold.rs: find_func then finds more): cold_entry clears this thread's cache,
+    /// but a block held by a suspended `body` frame keeps its old EXIT_NONE, which is safe:
+    /// that frame keeps interpreting, as it would have.
     exit: u8,
     bytes: Box<[u8]>,
     ins: Box<[Ins]>,
@@ -572,8 +583,16 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// Entries in the direct-mapped block cache (per thread).
+/// Entries in the direct-mapped block cache (per thread): a table of 64 KB.
 const CACHE_SIZE: usize = 8192;
+
+/// The most bytes the cached blocks of one thread may hold (`Block::cost`); past it the cache
+/// is emptied and refills. Without it, 8192 full blocks (64 instructions of about 56 bytes, and
+/// their code bytes) would be about 37 MB per thread, against 256 KB for the per-instruction
+/// cache before blocks; typical blocks of 5 to 8 instructions fill the table at about 4 MB.
+/// Each guest thread has its own cache, which on wasm with parallel threads (Crysis) all comes
+/// out of the one linear memory.
+const CACHE_BUDGET: usize = 4 << 20;
 
 fn slot(pc: u32) -> usize {
     (pc.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_SIZE.trailing_zeros())) as usize
@@ -585,10 +604,60 @@ thread_local! {
     /// The running block is held by its Rc, never by a borrow: a nested `run` (a call) may
     /// replace or clear the entry.
     static BLOCKS: RefCell<Vec<Option<Rc<Block>>>> = const { RefCell::new(Vec::new()) };
+    /// What the blocks in BLOCKS cost (`Block::cost`), and the budget (CACHE_BUDGET; tests
+    /// lower it).
+    static CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(CACHE_BUDGET) };
+    /// How often the budget emptied the cache (tests).
+    static FLUSHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn clear_blocks() {
     BLOCKS.with(|c| c.borrow_mut().clear());
+    CACHE_BYTES.set(0);
+}
+
+impl Block {
+    /// The heap bytes the block holds (its Rc, instructions and code bytes).
+    fn cost(&self) -> usize {
+        std::mem::size_of::<Block>()
+            + 2 * std::mem::size_of::<usize>()
+            + self.ins.len() * std::mem::size_of::<Ins>()
+            + self.bytes.len()
+    }
+}
+
+/// Put `b` in the cache at `pc`'s slot, within the budget.
+fn store_block(pc: u32, b: &Rc<Block>) {
+    BLOCKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_empty() {
+            c.resize(CACHE_SIZE, None);
+        }
+        let Some(s) = c.get_mut(slot(pc)) else {
+            return;
+        };
+        let old = s.replace(b.clone()).map_or(0, |o| o.cost());
+        let bytes = CACHE_BYTES.get().saturating_sub(old) + b.cost();
+        if bytes <= BUDGET.get() {
+            CACHE_BYTES.set(bytes);
+            return;
+        }
+        // Over budget: empty the cache (blocks being run are held by their Rc) and keep `b`.
+        c.iter_mut().for_each(|s| *s = None);
+        if let Some(s) = c.get_mut(slot(pc)) {
+            *s = Some(b.clone());
+        }
+        CACHE_BYTES.set(b.cost());
+        FLUSHES.set(FLUSHES.get().wrapping_add(1));
+    });
+}
+
+/// The cache's bytes and flushes on this thread (tests), after setting its budget.
+#[cfg(test)]
+fn cache_budget_stats(budget: usize) -> (usize, u64) {
+    BUDGET.set(budget);
+    (CACHE_BYTES.get(), FLUSHES.get())
 }
 
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
@@ -689,6 +758,9 @@ fn exit_at(ctx: &Context, pc: u32) -> u8 {
 }
 
 /// Whether `i` may write guest memory: an operand, the stack, a string destination.
+/// `stack_pointer_increment() < 0` is a deliberate backstop: iced's used_memory already lists
+/// push's and call's stack writes (so no test depends on it), but a stack write it might leave
+/// out would otherwise skip the in-block check.
 fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
     i.stack_pointer_increment() < 0
         || info.info(i).used_memory().iter().any(|m| {
@@ -782,15 +854,7 @@ fn block(ctx: &Context, pc: u32) -> Rc<Block> {
         return b;
     }
     let b = Rc::new(decode_block(ctx, pc));
-    BLOCKS.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.is_empty() {
-            c.resize(CACHE_SIZE, None);
-        }
-        if let Some(s) = c.get_mut(slot(pc)) {
-            *s = Some(b.clone());
-        }
-    });
+    store_block(pc, &b);
     b
 }
 
@@ -959,7 +1023,13 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                         if ctx.find_block(t).is_some() || !accepts(ctx, t) {
                             return ctx.dispatch(t);
                         }
-                        d.stay.set(Some(t));
+                        // Kept only once a code range is registered: before that, `plausible`
+                        // uses the spike's page_has_code rule, and the first add_code_range
+                        // switches it to CODE_PAGES, which may refuse `t` (then dispatch must
+                        // fail it as unknown-addr, as before). After it, pages are only added.
+                        if ANY_RANGE.load(Ordering::Relaxed) {
+                            d.stay.set(Some(t));
+                        }
                     }
                     // A backward jump is a loop: let a pending interrupt in (the trampoline
                     // serves it and dispatches `t` again). Only where that dispatch may enter
@@ -995,6 +1065,8 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cache;
 #[cfg(test)]
 mod tests_divide;
 #[cfg(test)]

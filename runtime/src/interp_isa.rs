@@ -419,6 +419,10 @@ fn step_class(ctx: &mut Context, i: &Instruction) -> (Flow, u8) {
 pub fn step_hinted(ctx: &mut Context, i: &Instruction, hint: &std::cell::Cell<u8>) -> Flow {
     use class::*;
     let h = hint.get();
+    // With parallel threads (atomic_locked), a lock-prefixed instruction or xchg always goes
+    // through step_class, so locked_step tries the atomic path first every time: where it
+    // declined once (an operand in the VGA window, a shape it doesn't take) a MATH or MISC hint
+    // was learned, and taking that hint at an ordinary address would skip the atomic path.
     if h != UNKNOWN
         && !((i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg)
             && crate::interrupt::atomic_locked())

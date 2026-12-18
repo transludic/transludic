@@ -112,7 +112,7 @@ fn push_into_the_running_block() {
 }
 
 /// A loop whose body patches itself on every pass: each pass runs the bytes the one before left
-/// (the block at L is decoded on the second pass and re-entered, cached, on the third).
+/// (L's bytes differ on every pass, so its block is decoded again each time).
 #[test]
 fn loop_patching_its_own_body() {
     let _serial = serial();
@@ -129,4 +129,26 @@ fn loop_patching_its_own_body() {
     let mut ctx = context(&code);
     run_code(&mut ctx);
     assert_eq!(ctx.cpu.regs.ebx, 1 + 2 + 3);
+}
+
+/// A block patching another block that it is linked to (Block::succ): `jmp B` reaches B through
+/// L's link, which must still see B's new bytes. B's immediate goes 2, 3, 4 over three passes.
+#[test]
+fn store_into_a_linked_successor() {
+    let _serial = serial();
+    // xor ebx, ebx; mov ecx, 3
+    // L: add byte [B+2], 1   (80 05 B+2 01)
+    //    jmp B               (eb 00)
+    // B: add ebx, 1          (83 c3 01)
+    //    dec ecx; jnz L; ret
+    let b = CODE + 16;
+    let mut code = vec![0x31, 0xdb, 0xb9];
+    code.extend_from_slice(&le(3));
+    code.extend_from_slice(&[0x80, 0x05]);
+    code.extend_from_slice(&le(b + 2));
+    code.extend_from_slice(&[0x01, 0xeb, 0x00, 0x83, 0xc3, 0x01, 0x49, 0x75, 0xf1, 0xc3]);
+    assert_eq!(code.len(), 23);
+    let mut ctx = context(&code);
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.ebx, 2 + 3 + 4);
 }
