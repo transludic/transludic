@@ -28,6 +28,11 @@ type Asm = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
 /// The JIT's statics (the engine's memory base, the code ranges): one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// One JIT test at a time (tests_ext too).
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Starting values of interest for the operands.
 const VALS: [u32; 13] = [
     0,

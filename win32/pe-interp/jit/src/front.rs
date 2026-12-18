@@ -234,8 +234,9 @@ pub fn form(
                     succ.push((last.near_branch32(), id));
                 }
             }
-            End::Ret if frame != 0 => {
-                // The continuation, in the caller's frame.
+            End::Ret | End::JmpInd if frame != 0 => {
+                // The continuation, in the caller's frame (a tail jump out of an inline call
+                // continues there when the host runs its builtin in place: Op::Ext).
                 if let Some(v) = f.frames.get(frame as usize)
                     && let Some((&n, outer)) = v.split_last()
                     && let Some(p) = f.frames.iter().position(|x| x == outer)
@@ -360,8 +361,8 @@ impl Formed {
                 add(self.block_of(t, b.frame), is_back(t, l.ip32()));
             }
             (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
-            (End::Ret, Some(_)) => {
-                // A mismatched return address leaves.
+            (End::Ret, Some(_)) | (End::JmpInd, Some(_)) if b.end == End::Ret || b.frame != 0 => {
+                // A mismatched return address (or a declined Op::Ext) leaves.
                 add(None, false);
                 if let Some(s) = self.continuation(b.frame) {
                     add(Some(s), false);
@@ -766,6 +767,11 @@ impl Fe<'_> {
             frame: self.frame,
             state,
         });
+        self.reload();
+    }
+
+    /// The host may have changed the state struct: read everything from it again.
+    fn reload(&mut self) {
         self.regs = [None; 8];
         self.flags = None;
         self.pending = None;
@@ -875,6 +881,34 @@ impl Fe<'_> {
                     self.emit(Op::BrIf(same, tg));
                 }
                 let x = self.exit(EXIT_RET, at, n, t, frame, 0);
+                self.emit(Op::Br(Target::Out(x)));
+            }
+            End::JmpInd if frame != 0 => {
+                // A tail jump out of an inline call (an import thunk's `jmp [iat]`): the host
+                // runs a builtin target in place, as the interpreter's jump would dispatch it,
+                // and the call's frame returns where the builtin returned (to the inline
+                // caller when that is the address its call pushed). Declined, the jump leaves.
+                let t = self.ind_target(i);
+                let state = self.state(true);
+                let done = self.emit(Op::Ext { target: t, state });
+                self.reload();
+                let declined = self.emit(Op::Eqz(done));
+                let x = self.exit(EXIT_JUMP, at, n, t, frame, 0);
+                self.emit(Op::BrIf(declined, Target::Out(x)));
+                let r = self.emit(Op::LoadState(S_RES));
+                if let Some(to) = self.f.continuation(frame)
+                    && let Some(b) = self.f.blocks.get(to)
+                {
+                    let (pc, cf) = (b.pc, b.frame);
+                    // 2: the region's code changed under the builtin; leave.
+                    let ok = self.binc(Bin::Eq, done, 1);
+                    let want = self.c(pc);
+                    let same = self.bin(Bin::Eq, r, want);
+                    let go = self.bin(Bin::And, ok, same);
+                    let tg = self.target(pc, cf, EXIT_RET, at, n);
+                    self.emit(Op::BrIf(go, tg));
+                }
+                let x = self.exit(EXIT_RET, at, n, r, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::JmpInd => {

@@ -33,6 +33,8 @@ pub mod wasm;
 #[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
+mod tests_ext;
+#[cfg(test)]
 mod tests_ir;
 
 use std::cell::{Cell, RefCell};
@@ -162,6 +164,12 @@ static FALLBACK_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Fallback calls by mnemonic (iced has 1894), for the report: what to lower next.
 static FALLBACK_BY: [AtomicU64; 2048] = [const { AtomicU64::new(0) }; 2048];
 static FRAME_EXITS: AtomicU64 = AtomicU64::new(0);
+/// Builtins the `ext` import ran from regions, of which the region's code had changed after.
+static EXT_RUNS: AtomicU64 = AtomicU64::new(0);
+static EXT_STALE: AtomicU64 = AtomicU64::new(0);
+/// Hook asks refused because the thread's JIT was busy (guest code run under a fallback or an
+/// `ext` builtin): that code was interpreted.
+static BUSY: AtomicU64 = AtomicU64::new(0);
 static POLLS: AtomicU64 = AtomicU64::new(0);
 static DIFF_RUNS: AtomicU64 = AtomicU64::new(0);
 static DIFF_BAD: AtomicU64 = AtomicU64::new(0);
@@ -321,6 +329,9 @@ struct HostData {
     slot: *mut u8,
     /// The running region's (fallbacks step its instructions and check its code).
     run: Arc<Run>,
+    /// Builtins that ran guest code while an `ext` ran them (the JIT was busy, so that code
+    /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
+    calls_back: std::collections::HashSet<u32>,
     stop: Option<(u32, u32, Flow)>,
     /// The difftest's log of what the JIT wrote: address, bytes before.
     log: Option<Vec<(u32, Window)>>,
@@ -439,6 +450,7 @@ struct Jit {
     store: Store<HostData>,
     mem: Memory,
     fallback: Func,
+    ext: Func,
     log: Func,
     slot_addr: u32,
     /// Its state slot (`SLOTS`), given back on drop.
@@ -500,7 +512,7 @@ impl Drop for Jit {
 }
 
 /// A store for the slot at `slot`, with its guest memory, fallback and store-log imports.
-fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func) {
+fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
     let mut store = Store::new(
         engine(),
         HostData {
@@ -511,6 +523,7 @@ fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func) {
                 code: Vec::new(),
                 writes: Vec::new(),
             }),
+            calls_back: Default::default(),
             stop: None,
             log: None,
             info: InstructionInfoFactory::new(),
@@ -525,8 +538,9 @@ fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func) {
     store.limiter(|d| &mut d.limits);
     let mem = guest_memory(&mut store);
     let fallback = Func::wrap(&mut store, fallback);
+    let ext = Func::wrap(&mut store, ext);
     let log = Func::wrap(&mut store, log_store);
-    (store, mem, fallback, log)
+    (store, mem, fallback, ext, log)
 }
 
 /// Whether guest memory still holds `code` (address, bytes).
@@ -724,11 +738,12 @@ impl Jit {
             .unwrap_or_else(|e| e.into_inner())
             .alloc(MAX_SLOTS)?;
         let slot_addr = SLOT_BASE + k * ir::STATE_SIZE;
-        let (store, mem, fallback, log) = new_store((base + slot_addr as usize) as *mut u8);
+        let (store, mem, fallback, ext, log) = new_store((base + slot_addr as usize) as *mut u8);
         Some(Jit {
             store,
             mem,
             fallback,
+            ext,
             log,
             slot_addr,
             slot: k,
@@ -851,7 +866,11 @@ impl Jit {
             Ok(m) => m,
             Err(e) => return self.fail(batch.regions.iter().map(|r| r.pc), "Module::new", &e),
         };
-        let mut imports = vec![Extern::Memory(self.mem), Extern::Func(self.fallback)];
+        let mut imports = vec![
+            Extern::Memory(self.mem),
+            Extern::Func(self.fallback),
+            Extern::Func(self.ext),
+        ];
         if self.log_stores {
             imports.push(Extern::Func(self.log));
         }
@@ -957,8 +976,12 @@ impl Jit {
     /// with its store): the live regions' functions are taken from those.
     fn flush(&mut self) {
         FLUSHES.fetch_add(1, Relaxed);
-        let (mut store, mem, fallback, log) = new_store(self.store.data().slot);
-        let mut imports = vec![Extern::Memory(mem), Extern::Func(fallback)];
+        let (mut store, mem, fallback, ext, log) = new_store(self.store.data().slot);
+        let mut imports = vec![
+            Extern::Memory(mem),
+            Extern::Func(fallback),
+            Extern::Func(ext),
+        ];
         if self.log_stores {
             imports.push(Extern::Func(log));
         }
@@ -984,6 +1007,7 @@ impl Jit {
         self.store = store;
         self.mem = mem;
         self.fallback = fallback;
+        self.ext = ext;
         self.log = log;
         // A module that didn't instantiate again (not expected): its heads are interpreted.
         for i in lost {
@@ -1195,6 +1219,52 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     }
 }
 
+/// The ext import (`ir::Op::Ext`): a region's tail jump to `target` out of an inline call,
+/// typically an import thunk's `jmp [iat]`. A builtin runs here, exactly as the interpreter's
+/// jump to it would run it (runtime interp.rs `hook_exit`: a jump to a builtin is
+/// `dispatch(t)`, and that level of `body` returns what it returns), at the inline call's
+/// level (`depth` + 1, as `resume` would run it). Returns 0, having run nothing, for anything
+/// else (guest code, translated code), under the difftest (which replays regions and can't
+/// undo a builtin) and for a builtin that ran guest code before (`calls_back`); 1 once run,
+/// with the state and the address returned to (S_RES) in the state struct; 2 if the region's
+/// code changed while it ran (the region then leaves).
+fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
+    let t = target as u32;
+    if MODE.load(Relaxed) == 2 {
+        return 0;
+    }
+    let d = caller.data_mut();
+    let ctx = unsafe { &mut *d.ctx };
+    if d.calls_back.contains(&t) || ctx.find_block(t).is_none() {
+        return 0;
+    }
+    let slot = d.slot;
+    unsafe {
+        std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
+        ctx.cpu.flags =
+            runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
+    }
+    let busy = BUSY.load(Relaxed);
+    ctx.depth += 1;
+    let r = ctx.dispatch(t);
+    ctx.depth -= 1;
+    if BUSY.load(Relaxed) != busy {
+        d.calls_back.insert(t);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
+        (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_RES as usize) as *mut u32).write(r);
+    }
+    EXT_RUNS.fetch_add(1, Relaxed);
+    if code_same(ctx, &d.run.code) {
+        1
+    } else {
+        EXT_STALE.fetch_add(1, Relaxed);
+        2
+    }
+}
+
 /// The difftest's store log: the bytes before a JIT store.
 fn log_store(mut caller: Caller<'_, HostData>, addr: i32, _size: i32) {
     let d = caller.data_mut();
@@ -1244,8 +1314,11 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             INTERRUPT_DECLINES.fetch_add(1, Relaxed);
             return None;
         }
-        // Busy (a fallback re-entered the interpreter): interpret.
-        let mut j = j.try_borrow_mut().ok()?;
+        // Busy (a fallback or an ext builtin re-entered the interpreter): interpret.
+        let Ok(mut j) = j.try_borrow_mut() else {
+            BUSY.fetch_add(1, Relaxed);
+            return None;
+        };
         if j.is_none() {
             if OFF.get() {
                 return None;
@@ -1581,6 +1654,12 @@ extern "C" fn report() {
         COMPILE_FAILS.load(Relaxed),
         INTERRUPT_DECLINES.load(Relaxed),
         NO_SLOT.load(Relaxed),
+    );
+    eprintln!(
+        "jit: ext: {} builtins run from regions ({} with the region's code changed after), {} hook asks while busy (interpreted)",
+        EXT_RUNS.load(Relaxed),
+        EXT_STALE.load(Relaxed),
+        BUSY.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()
         .filter_map(|m| Some((FALLBACK_BY.get(m as usize)?.load(Relaxed), m)))

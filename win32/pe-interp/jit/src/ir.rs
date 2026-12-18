@@ -155,6 +155,16 @@ pub enum Op {
         frame: u32,
         state: [V; NP],
     },
+    /// A tail jump to `target` out of an inline frame, which the host may run in place (a call
+    /// through an import thunk, `jmp [iat]`): `state` is written back, then the host runs
+    /// `target` if it is a builtin, as the interpreter's `jmp` to it would (dispatch), and
+    /// writes the state and the address it returned to (`S_RES`). The value: 0 if the host
+    /// declined (nothing ran; the jump leaves the region), 1 if it ran and the region may carry
+    /// on, 2 if it ran but the region's code changed meanwhile (leave at `S_RES`).
+    Ext {
+        target: V,
+        state: [V; NP],
+    },
     /// If the value is non-zero, take the target; else carry on with the next op.
     BrIf(V, Target),
     /// Terminators.
@@ -196,6 +206,8 @@ pub const S_FRAME: u32 = 68;
 pub const S_NEXT: u32 = 72;
 /// The JIT's poll countdown at the exit (the back edges taken are the start value less this).
 pub const S_POLL: u32 = 76;
+/// `Op::Ext`: the address the builtin returned to.
+pub const S_RES: u32 = 80;
 pub const STATE_SIZE: u32 = 128;
 
 /// The state struct offset of block parameter k.
@@ -235,6 +247,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Load { addr, .. } => ok_v(*addr, i),
                 Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
                 Op::Fallback { state, .. } => state.iter().all(|&a| ok_v(a, i)),
+                Op::Ext { target, state } => ok_v(*target, i) && state.iter().all(|&a| ok_v(a, i)),
                 Op::BrIf(c, t) => ok_v(*c, i) && ok_t(t, i),
                 Op::Br(t) => i + 1 == n && ok_t(t, i),
                 Op::Call(c) => {

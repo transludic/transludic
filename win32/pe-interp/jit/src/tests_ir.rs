@@ -215,6 +215,25 @@ fn op_fallback() {
     );
 }
 
+#[test]
+fn op_ext() {
+    both(
+        &one(
+            |o| {
+                push(
+                    o,
+                    Op::Ext {
+                        target: 1,
+                        state: std::array::from_fn(|k| k as V),
+                    },
+                )
+            },
+            0,
+        ),
+        "ext",
+    );
+}
+
 /// Two blocks: 0 branches to 1 (conditionally, else exits), 1 loops back to 0 with a poll.
 #[test]
 fn op_brif_br_poll() {
