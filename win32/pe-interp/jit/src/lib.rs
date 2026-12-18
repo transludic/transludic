@@ -362,9 +362,9 @@ struct HostData {
     /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
     calls_back: std::collections::HashSet<u32>,
     stop: Option<(u32, u32, Flow)>,
-    /// The running region's XMM registers (front::Stats::xmm), which live in the state struct
+    /// The running region's vector registers (XMM and MMX) (front::Stats::xmm), which live in the state struct
     /// while it runs: `fallback` and `ext` copy them out to ctx and back around the host's step.
-    xmm: u8,
+    xmm: u16,
     /// The difftest's log of what the JIT wrote: address, bytes before.
     log: Option<Vec<(u32, Window)>>,
     info: InstructionInfoFactory,
@@ -387,7 +387,7 @@ struct Compiled {
     frames: Vec<Vec<u32>>,
     replayable: bool,
     /// front::Stats::xmm.
-    xmm: u8,
+    xmm: u16,
     execs: Arc<AtomicU64>,
     count: Arc<AtomicU64>,
     /// Its module (`Jit::mods`) and export index there.
@@ -1287,8 +1287,9 @@ impl Jit {
     }
 }
 
-/// The XMM registers in `mask` from ctx into the state struct (ir::S_XMM).
-fn xmm_in(ctx: &Context, slot: *mut u8, mask: u8) {
+/// The vector registers in `mask` (front::Stats::xmm: bit r xmm r, bit 8 + r mm r) from ctx
+/// into the state struct (ir::S_XMM, ir::S_MM).
+fn xmm_in(ctx: &Context, slot: *mut u8, mask: u16) {
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         let v = ctx.cpu64.xmm[r].to_le_bytes();
         unsafe {
@@ -1296,10 +1297,18 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u8) {
             std::ptr::copy_nonoverlapping(v.as_ptr(), at, 16);
         }
     }
+    let mm = mm_regs(&ctx.cpu.mmx);
+    for r in (0..8).filter(|r| mask & 1 << (8 + r) != 0) {
+        let v = mm[r].to_le_bytes();
+        unsafe {
+            let at = slot.add(ir::xmm_off(8 + r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), at, 8);
+        }
+    }
 }
 
-/// The XMM registers in `mask` from the state struct back to ctx.
-fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u8) {
+/// The vector registers in `mask` from the state struct back to ctx.
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u16) {
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         let mut v = [0u8; 16];
         unsafe {
@@ -1308,6 +1317,28 @@ fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u8) {
         }
         ctx.cpu64.xmm[r] = u128::from_le_bytes(v);
     }
+    let m = &mut ctx.cpu.mmx;
+    let regs = [
+        &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
+        &mut m.mm7,
+    ];
+    for (r, reg) in regs
+        .into_iter()
+        .enumerate()
+        .filter(|(r, _)| mask & 1 << (8 + r) != 0)
+    {
+        let mut v = [0u8; 8];
+        unsafe {
+            let at = slot.add(ir::xmm_off(8 + r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 8);
+        }
+        *reg = runtime::m64(u64::from_le_bytes(v));
+    }
+}
+
+/// mm0-7 as u64s.
+fn mm_regs(m: &runtime::MMX) -> [u64; 8] {
+    [m.mm0, m.mm1, m.mm2, m.mm3, m.mm4, m.mm5, m.mm6, m.mm7].map(runtime::m64_to_u64)
 }
 
 /// The fallback import: the interpreter steps the running region's instruction k.
@@ -1658,6 +1689,7 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     let (x, frame) = j.exec(ctx, i);
     let jlog = j.store.data_mut().log.take().unwrap_or_default();
     let (jregs, jflags, jxmm) = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu64.xmm);
+    let jmm = mm_regs(&ctx.cpu.mmx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();
     // 2. Undo it.
     for (a, old) in jlog.iter().rev() {
@@ -1730,6 +1762,11 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     for (r, (a, b)) in jxmm.iter().zip(&ctx.cpu64.xmm).enumerate().take(8) {
         if a != b {
             bad.push(format!("xmm{r} jit {a:#034x} interp {b:#034x}"));
+        }
+    }
+    for (r, (a, b)) in jmm.iter().zip(&mm_regs(&ctx.cpu.mmx)).enumerate() {
+        if a != b {
+            bad.push(format!("mm{r} jit {a:#018x} interp {b:#018x}"));
         }
     }
     if back != j.back {

@@ -178,6 +178,16 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
                 let lane = |l: usize| FVALS[(k + (k / 16 + 5) * (r * 4 + l)) % 16] as u128;
                 *x = lane(0) | lane(1) << 32 | lane(2) << 64 | lane(3) << 96;
             }
+            // mm0-7 dwords from VALS.
+            let m = &mut ctx.cpu.mmx;
+            let mms = [
+                &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
+                &mut m.mm7,
+            ];
+            for (r, x) in mms.into_iter().enumerate() {
+                let lane = |l: usize| VALS[(k + 3 * (r * 2 + l) + 1) % VALS.len()] as u64;
+                *x = runtime::m64(lane(0) | lane(1) << 32);
+            }
             ctx.memory.write::<u32>(STACK, DONE);
             let at = h.wrapping_sub(CODE) as usize;
             for (o, b) in code.iter().enumerate().skip(at).take(SPAN as usize) {
@@ -1814,6 +1824,100 @@ fn sse_unpcklps() {
         a.ret()
     })];
     check(v, true);
+}
+
+/// The MMX and SSE integer forms (front.rs `vec_code`): movd and movq in every form, packssdw
+/// (signed saturation), cvttps2pi and cvttss2si (x86's 0x80000000 out of range), against the
+/// interpreter; mm0-7 start from VALS.
+#[test]
+fn vec_mmx() {
+    let v = vec![
+        case("movd movq mm", |a| {
+            a.movd(mm0, eax)?;
+            a.movd(mm1, dword_ptr(esi + 4))?;
+            a.movd(ebx, mm2)?;
+            a.movd(dword_ptr(edi), mm3)?;
+            a.movq(mm4, mm5)?;
+            a.movq(mm6, qword_ptr(esi + 8))?;
+            a.movq(qword_ptr(edi + 8), mm7)?;
+            a.mov(ecx, dword_ptr(edi + 12))?;
+            a.ret()
+        }),
+        case("movd movq xmm", |a| {
+            a.movd(xmm0, ecx)?;
+            a.movd(xmm1, dword_ptr(esi))?;
+            a.movd(edx, xmm2)?;
+            a.movd(dword_ptr(edi + 4), xmm3)?;
+            a.movq(xmm4, xmm5)?;
+            a.movq(xmm6, qword_ptr(esi + 0x10))?;
+            a.movq(qword_ptr(edi + 0x10), xmm7)?;
+            a.mov(ecx, dword_ptr(edi + 0x14))?;
+            a.ret()
+        }),
+        case("packssdw", |a| {
+            a.packssdw(mm0, mm1)?;
+            a.packssdw(mm2, qword_ptr(esi + 4))?;
+            a.packssdw(mm3, mm3)?;
+            a.movd(eax, mm0)?;
+            a.ret()
+        }),
+        case("cvtt", |a| {
+            a.cvttps2pi(mm0, xmm1)?;
+            a.cvttps2pi(mm2, qword_ptr(esi))?;
+            a.cvttss2si(eax, xmm2)?;
+            a.cvttss2si(ebx, dword_ptr(esi + 8))?;
+            a.cvttps2pi(mm5, xmm6)?;
+            a.cvttss2si(ecx, xmm7)?;
+            a.ret()
+        }),
+        // Around 2^31: in range to 0x4effffff (and -2^31 itself), indefinite from 0x4f000000.
+        case("cvtt bounds", |a| {
+            for (o, v) in [
+                0x4f00_0000u32,
+                0x4eff_ffff,
+                0xcf00_0000,
+                0xceff_ffff,
+                0xcf00_0001,
+                0xbf7f_ffff,
+                0x3fff_ffff,
+                0x4f80_0000,
+            ]
+            .iter()
+            .enumerate()
+            {
+                a.mov(dword_ptr(edi + 4 * o as i32), *v)?;
+            }
+            a.cvttps2pi(mm0, qword_ptr(edi))?;
+            a.cvttps2pi(mm1, qword_ptr(edi + 8))?;
+            a.cvttps2pi(mm2, qword_ptr(edi + 16))?;
+            a.cvttss2si(eax, dword_ptr(edi + 24))?;
+            a.cvttss2si(ebx, dword_ptr(edi + 28))?;
+            a.cvttss2si(ecx, dword_ptr(edi + 16))?;
+            a.ret()
+        }),
+        case("vector across blocks", |a| {
+            let mut l = a.create_label();
+            a.movq(mm0, qword_ptr(esi))?;
+            a.cmp(eax, ebx)?;
+            a.jl(l)?;
+            a.packssdw(mm0, mm1)?;
+            a.set_label(&mut l)?;
+            a.movd(eax, mm0)?;
+            a.movq(qword_ptr(edi), mm0)?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
+    let v = vec![case("vector around a fallback", |a| {
+        a.movd(mm0, eax)?;
+        a.paddd(mm0, mm1)?;
+        a.movd(ebx, mm0)?;
+        a.movq(mm2, mm0)?;
+        a.paddd(mm2, mm2)?;
+        a.movq(qword_ptr(edi), mm2)?;
+        a.ret()
+    })];
+    check(v, false);
 }
 
 /// The host CPU's addss/subss/mulss on a (in xmm0) and b, as bits: the oracle for the NaN and

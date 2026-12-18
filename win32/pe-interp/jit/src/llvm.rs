@@ -12,7 +12,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -198,6 +198,13 @@ impl Lx<'_> {
                     let _ = writeln!(
                         self.body,
                         "  {me}c = icmp eq i32 {x}, 0\n  {me} = zext i1 {me}c to i32"
+                    );
+                }
+                Op::F32ToI32(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
                     );
                 }
                 Op::Popcnt(x) => {

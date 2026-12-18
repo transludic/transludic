@@ -137,6 +137,9 @@ pub enum Op {
     Bin(Bin, V, V),
     Eqz(V),
     Popcnt(V),
+    /// The single (bits) truncated to a signed i32, saturating; NaN is 0 (wasm's
+    /// `i32.trunc_sat_f32_s`). x86's out-of-range result is the front end's.
+    F32ToI32(V),
     /// c ? a : b
     Select(V, V, V),
     /// Guest memory at a guest address, 1, 2 or 4 bytes.
@@ -218,11 +221,18 @@ pub const S_RES: u32 = 80;
 /// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
 /// the registers such a region uses in and out around it (front.rs Stats::xmm).
 pub const S_XMM: u32 = 128;
-pub const STATE_SIZE: u32 = 256;
+/// mm0-7, 8 bytes each (lane 0 first), as the XMM registers: front.rs's vector registers 8-15.
+pub const S_MM: u32 = 256;
+pub const STATE_SIZE: u32 = 320;
 
-/// The state struct offset of xmm register `r`'s 32-bit lane `lane`.
+/// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
+/// are 8-15.
 pub fn xmm_off(r: u32, lane: u32) -> u32 {
-    S_XMM + r * 16 + lane * 4
+    if r < 8 {
+        S_XMM + r * 16 + lane * 4
+    } else {
+        S_MM + (r - 8) * 8 + lane * 4
+    }
 }
 
 /// The state struct offset of block parameter k.
@@ -256,7 +266,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Const(_) | Op::LoadState(_) => true,
                 Op::LoadSlot(s) => *s < r.slots,
                 Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
-                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) => ok_v(*x, i),
+                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) | Op::F32ToI32(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Load { addr, .. } => ok_v(*addr, i),

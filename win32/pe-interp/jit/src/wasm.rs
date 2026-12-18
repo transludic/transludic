@@ -278,6 +278,13 @@ impl Fx<'_> {
                     });
                     self.i(I::LocalSet(lv));
                 }
+                Op::F32ToI32(x) => {
+                    let lx = self.l(*x);
+                    self.i(I::LocalGet(lx));
+                    self.i(I::F32ReinterpretI32);
+                    self.i(I::I32TruncSatF32S);
+                    self.i(I::LocalSet(lv));
+                }
                 Op::Eqz(x) | Op::Popcnt(x) => {
                     let lx = self.l(*x);
                     self.i(I::LocalGet(lx));

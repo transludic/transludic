@@ -493,10 +493,11 @@ struct Fe<'a> {
     mem: Vec<(Aff, u8, V)>,
     /// The current instruction's stores (address, size), for the code check (`smc_exit`).
     stores: Vec<(V, u8)>,
-    /// XMM lanes (register * 4 + lane) known in this block: their value in the state struct.
-    xmm: [Option<V>; 32],
-    /// The XMM registers the lowered code used (bit r: xmm r).
-    xmm_used: u8,
+    /// Vector register lanes (register * 4 + lane; xmm0-7, then mm0-7 as 8-15, `ir::xmm_off`)
+    /// known in this block: their value in the state struct.
+    xmm: [Option<V>; 64],
+    /// The vector registers the lowered code used (bit r: register r, as `xmm`).
+    xmm_used: u16,
     f: &'a Formed,
     live: &'a [u32],
     bi: usize,
@@ -791,7 +792,7 @@ impl Fe<'_> {
         self.applied = false;
         self.from_state = true;
         self.mem.clear();
-        self.xmm = [None; 32];
+        self.xmm = [None; 64];
     }
 
     /// An indirect branch's target: its register or dword memory operand.
@@ -1170,6 +1171,115 @@ impl Fe<'_> {
         }
     }
 
+    /// The forms `vec_code` admits, as the interpreter runs them (runtime interp_isa.rs mmx,
+    /// xmm_int, sse.rs cvt_i32): mm j is vector register 8 + j, two lanes in the state struct.
+    /// The interpreter keeps MMX apart from x87 (no tag word), so these touch only the lanes.
+    fn vec(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        let vr = |r: Register| {
+            if r.is_mm() {
+                8 + (r as u32 - Register::MM0 as u32)
+            } else {
+                r as u32 - Register::XMM0 as u32
+            }
+        };
+        // Lane l of operand n: a vector register's, or memory's.
+        let get = |s: &mut Self, n: u32, l: u32| {
+            if i.op_kind(n) == OpKind::Memory {
+                let a = addr.expect("memory operand");
+                let a = if l == 0 {
+                    a
+                } else {
+                    s.binc(Bin::Add, a, l * 4)
+                };
+                s.load(4, false, a)
+            } else {
+                s.xget(vr(i.op_register(n)), l)
+            }
+        };
+        // The destination register's lanes from `vals`; an XMM register's others are zeroed.
+        let put = |s: &mut Self, vals: &[V]| {
+            let d = vr(i.op0_register());
+            let z = s.c(0);
+            for l in 0..if d < 8 { 4 } else { 2 } {
+                s.xset(d, l, vals.get(l as usize).copied().unwrap_or(z));
+            }
+        };
+        match i.code() {
+            Movd_mm_rm32 | Movd_xmm_rm32 => {
+                let v = self.read(i, 1, 4, addr);
+                put(self, &[v]);
+            }
+            Movd_rm32_mm | Movd_rm32_xmm => {
+                let v = self.xget(vr(i.op1_register()), 0);
+                self.write(i, 0, 4, addr, v);
+            }
+            Movq_mm_mmm64 | Movq_mmm64_mm | Movq_xmm_xmmm64 | Movq_xmmm64_xmm => {
+                let (lo, hi) = (get(self, 1, 0), get(self, 1, 1));
+                if i.op0_kind() == OpKind::Memory {
+                    let a = addr.expect("memory operand");
+                    self.store(4, a, lo);
+                    let a4 = self.binc(Bin::Add, a, 4);
+                    self.store(4, a4, hi);
+                    // One code check for the 8 bytes.
+                    let n = self.stores.len();
+                    self.stores.truncate(n - 2);
+                    self.stores.push((a, 8));
+                } else {
+                    put(self, &[lo, hi]);
+                }
+            }
+            // Dwords to words, signed saturation: the destination's two, then the source's.
+            Packssdw_mm_mmm64 => {
+                let d = vr(i.op0_register());
+                let (d0, d1) = (self.xget(d, 0), self.xget(d, 1));
+                let (s0, s1) = (get(self, 1, 0), get(self, 1, 1));
+                let lo = self.pack16(d0, d1);
+                let hi = self.pack16(s0, s1);
+                put(self, &[lo, hi]);
+            }
+            Cvttps2pi_mm_xmmm64 => {
+                let (a, b) = (get(self, 1, 0), get(self, 1, 1));
+                let (x, y) = (self.cvtt(a), self.cvtt(b));
+                put(self, &[x, y]);
+            }
+            Cvttss2si_r32_xmmm32 => {
+                let a = get(self, 1, 0);
+                let v = self.cvtt(a);
+                self.set_reg(i.op0_register(), v);
+            }
+            c => unreachable!("vector form {c:?} (vec_code admits it)"),
+        }
+    }
+
+    /// Two dwords to two words with signed saturation, `a` in the low one.
+    fn pack16(&mut self, a: V, b: V) -> V {
+        let lo = self.sat16(a);
+        let hi = self.sat16(b);
+        let hi = self.binc(Bin::Shl, hi, 16);
+        self.bin(Bin::Or, lo, hi)
+    }
+
+    fn sat16(&mut self, x: V) -> V {
+        let (max, min) = (self.c(0x7fff), self.c(0xffff_8000));
+        let over = self.bin(Bin::GtS, x, max);
+        let x = self.emit(Op::Select(over, max, x));
+        let under = self.bin(Bin::LtS, x, min);
+        let x = self.emit(Op::Select(under, min, x));
+        self.binc(Bin::And, x, 0xffff)
+    }
+
+    /// A single (bits) truncated to i32 as x86 does: NaN and |x| >= 2^31 give 0x80000000, the
+    /// "integer indefinite" (-2^31 itself is that too). Out of range is an exponent test on the
+    /// bits (2^31 is 0x4f000000), wasm's saturating truncation the rest.
+    fn cvtt(&mut self, x: V) -> V {
+        let t = self.emit(Op::F32ToI32(x));
+        let mag = self.binc(Bin::And, x, 0x7fff_ffff);
+        let ok = self.binc(Bin::LtU, mag, 0x4f00_0000);
+        let indef = self.c(0x8000_0000);
+        self.emit(Op::Select(ok, t, indef))
+    }
+
     // ---- Operands.
 
     fn read(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>) -> V {
@@ -1288,6 +1398,7 @@ impl Fe<'_> {
             .then(|| if m == Lea { 0 } else { 1 })
             .map(|_| self.ea(i));
         match m {
+            _ if vec_code(i.code()) => self.vec(i, addr),
             _ if is_sse(m) => self.sse(i, addr),
             Mov => {
                 let v = self.read(i, 1, size, addr);
@@ -1659,7 +1770,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             aff: HashMap::new(),
             mem: Vec::new(),
             stores: Vec::new(),
-            xmm: [None; 32],
+            xmm: [None; 64],
             xmm_used: 0,
             f,
             live: &live,
@@ -1704,9 +1815,9 @@ pub struct Stats {
     pub lowered: u32,
     pub fallbacks: u32,
     pub ops: u32,
-    /// The XMM registers the lowered code uses (bit r: xmm r), in the state struct
-    /// (`ir::S_XMM`): the host copies them in and out around the region and its fallbacks.
-    pub xmm: u8,
+    /// The vector registers the lowered code uses (bit r: xmm r, bit 8 + r: mm r), in the state
+    /// struct (`ir::S_XMM`, `ir::S_MM`): the host copies them in and out around the region and its fallbacks.
+    pub xmm: u16,
 }
 
 /// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
@@ -1743,7 +1854,7 @@ pub fn supported(i: &Instruction) -> bool {
         return false;
     }
     let m = i.mnemonic();
-    let sse = is_sse(m);
+    let sse = is_sse(m) || vec_code(i.code());
     // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
     if m == Leave && i.code() != Code::Leaved {
         return false;
@@ -1789,7 +1900,11 @@ pub fn supported(i: &Instruction) -> bool {
         match i.op_kind(n) {
             OpKind::Register => {
                 let r = i.op_register(n);
-                if !(r.is_gpr32() || r.is_gpr16() || r.is_gpr8() || sse && r.is_xmm()) {
+                if !(r.is_gpr32()
+                    || r.is_gpr16()
+                    || r.is_gpr8()
+                    || sse && (r.is_xmm() || r.is_mm()))
+                {
                     return false;
                 }
             }
@@ -1837,6 +1952,8 @@ pub fn supported(i: &Instruction) -> bool {
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
+        // Its forms are the codes themselves.
+        _ if vec_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
         _ if sse => {
             i.op_count() == 2
@@ -1850,6 +1967,26 @@ pub fn supported(i: &Instruction) -> bool {
         _ if is_cmov(m) => i.op1_kind() == OpKind::Register && op_size(i, 0) != 1,
         _ => true,
     }
+}
+
+/// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, packssdw and the truncating
+/// conversions from singles.
+fn vec_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Movd_mm_rm32
+            | Movd_rm32_mm
+            | Movd_xmm_rm32
+            | Movd_rm32_xmm
+            | Movq_mm_mmm64
+            | Movq_mmm64_mm
+            | Movq_xmm_xmmm64
+            | Movq_xmmm64_xmm
+            | Packssdw_mm_mmm64
+            | Cvttps2pi_mm_xmmm64
+            | Cvttss2si_r32_xmmm32
+    )
 }
 
 /// The SSE instructions lowered: movss, the 128-bit moves and unpcklps (bits, no rounding),

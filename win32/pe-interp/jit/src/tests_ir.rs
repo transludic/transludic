@@ -119,6 +119,11 @@ fn op_load_store_state() {
 }
 
 #[test]
+fn op_f32_to_i32() {
+    both(&one(|o| push(o, Op::F32ToI32(0)), 0), "f32_to_i32");
+}
+
+#[test]
 fn op_bin_all() {
     use Bin::*;
     for b in [
