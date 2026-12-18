@@ -376,7 +376,9 @@ pub fn init(thread: u32, width: u32, height: u32) {
 }
 
 fn init_here(thread: u32, width: u32, height: u32) {
-    let mut b = BACKEND.lock().unwrap();
+    let mut b = BACKEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if b.is_some() {
         return;
     }
@@ -504,11 +506,13 @@ fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> 
 }
 
 fn with_cache_here<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
-    let mut g = BACKEND.lock().unwrap();
+    let mut g = BACKEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let b = g.as_mut()?;
     #[cfg(not(target_family = "wasm"))]
     if ctx.thread_id != b.thread {
-        b.skipped += 1;
+        b.skipped = b.skipped.saturating_add(1);
         if b.skipped.is_power_of_two() {
             log::warn!(
                 "d3d9: {} GL operations skipped on thread {} (the context is thread {}'s)",
@@ -541,7 +545,9 @@ fn with_cache_here<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Optio
     let start = host::host().time_ns();
     let out = f(b);
     if let Some(s) = b.stats.as_mut() {
-        s.backend_ns += host::host().time_ns() - start;
+        s.backend_ns = s
+            .backend_ns
+            .saturating_add(host::host().time_ns().saturating_sub(start));
     }
     Some(out)
 }
