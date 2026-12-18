@@ -1465,7 +1465,11 @@ impl Backend {
         unsafe {
             if old.map(|o| o.viewport) != Some(k.viewport) {
                 gl.viewport(x as i32, y as i32, w as i32, h as i32);
-                gl.depth_range_f32(f32::from_bits(minz), f32::from_bits(maxz));
+                // MaxZ at least MinZ + 0.001, as wined3d ("derived from tests"); GL clamps both
+                // to [0, 1] itself.
+                // Wine: dlls/wined3d/wined3d_private.h wined3d_viewport_get_z_range
+                let minz = f32::from_bits(minz);
+                gl.depth_range_f32(minz, f32::from_bits(maxz).max(minz + 0.001));
             }
             if old.map(|o| o.scissor) != Some(k.scissor) {
                 match k.scissor {
@@ -1544,7 +1548,11 @@ impl Backend {
                 match k.stencil {
                     Some(st) => {
                         gl.enable(STENCIL_TEST);
-                        let (sref, mask) = (st.reference as i32, st.mask);
+                        // The reference's bits of the 8-bit stencil (GL would clamp it to 255
+                        // instead): wined3d masks it with the depth-stencil format's stencil
+                        // size, and GL's stencil attachment here is always DEPTH24_STENCIL8.
+                        // Wine: dlls/wined3d/ffp_gl.c state_stencil
+                        let (sref, mask) = ((st.reference & 0xff) as i32, st.mask);
                         // Front faces (GL's back faces are Direct3D's counterclockwise ones).
                         let front = if st.ccw.is_some() {
                             FRONT
