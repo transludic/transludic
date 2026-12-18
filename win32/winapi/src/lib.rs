@@ -845,7 +845,11 @@ pub mod test_util {
     fn die_with_parent() {
         // SAFETY: plain syscalls on this process.
         unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                own_process_note(
+                    "in_own_process: PR_SET_PDEATHSIG failed; the child may outlive its parent",
+                );
+            }
             let parent = envvar::var(OWN_PROCESS_PARENT_VAR)
                 .ok()
                 .and_then(|p| p.parse::<i32>().ok());
@@ -857,6 +861,12 @@ pub mod test_util {
                 libc::_exit(1);
             }
         }
+    }
+
+    /// A line on stderr that can't panic (stderr may be a pipe nobody reads: issue 2144).
+    fn own_process_note(msg: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{msg}");
     }
 
     /// End this own-process child `secs` seconds from now, whatever the test does meanwhile.
@@ -879,17 +889,33 @@ pub mod test_util {
         #[cfg(unix)]
         {
             let alarm = secs.saturating_add(OWN_PROCESS_GRACE);
-            // Four cores busy for the whole limit, then the grace: a busy test isn't cut short.
+            // RLIMIT_CPU counts the CPU time of all the process's threads together: four cores
+            // busy for the whole limit, then the grace, so a busy test isn't cut short.
             let cpu = secs.saturating_mul(4).saturating_add(OWN_PROCESS_GRACE);
-            let lim = libc::rlimit {
-                rlim_cur: cpu as libc::rlim_t,
-                rlim_max: cpu.saturating_add(OWN_PROCESS_GRACE) as libc::rlim_t,
-            };
-            // SAFETY: plain syscalls on this process.
+            // SAFETY: plain syscalls on this process; getrlimit writes one rlimit.
             unsafe {
                 libc::signal(libc::SIGALRM, libc::SIG_DFL);
                 libc::alarm(u32::try_from(alarm).unwrap_or(u32::MAX));
-                libc::setrlimit(libc::RLIMIT_CPU, &lim);
+                // An unprivileged process can't raise its hard limit: stay within it.
+                let mut cur = libc::rlimit {
+                    rlim_cur: libc::RLIM_INFINITY,
+                    rlim_max: libc::RLIM_INFINITY,
+                };
+                if libc::getrlimit(libc::RLIMIT_CPU, &mut cur) != 0 {
+                    own_process_note("in_own_process: getrlimit(RLIMIT_CPU) failed");
+                }
+                let hard_cap = cur.rlim_max;
+                let soft = (cpu as libc::rlim_t).min(hard_cap);
+                let hard = (cpu.saturating_add(OWN_PROCESS_GRACE) as libc::rlim_t).min(hard_cap);
+                let lim = libc::rlimit {
+                    rlim_cur: soft,
+                    rlim_max: hard,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &lim) != 0 {
+                    own_process_note(
+                        "in_own_process: setrlimit(RLIMIT_CPU) failed: no CPU-time limit",
+                    );
+                }
             }
         }
     }
@@ -951,6 +977,98 @@ pub mod test_util {
         };
         assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
         assert!(start.elapsed() < std::time::Duration::from_secs(120));
+    }
+
+    /// A callback that pops the wrong number of arguments fails the test at RET (issue 2144's
+    /// spin): exit 101 with RET's message, not a hang (which the 2 s limit would end by a
+    /// signal).
+    #[cfg(unix)]
+    #[test]
+    fn own_process_unbalanced_callback_fails_at_ret() {
+        let Some(out) = own_process(
+            concat!(
+                module_path!(),
+                "::own_process_unbalanced_callback_fails_at_ret"
+            ),
+            Some(2),
+            || {
+                let mut ctx = context();
+                let f = ctx.try_indirect32(CALLBACK_0).unwrap();
+                // CALLBACK_0 pops no arguments: given one, esp stays 4 short of the caller's.
+                ctx.call_guest(f, &[7]);
+            },
+        ) else {
+            return;
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(101), "{out:?}");
+        assert!(text.contains("RET reached"), "{text}");
+    }
+
+    /// The CPU-time limit ends a spin that neither the watchdog thread (stderr's lock held) nor
+    /// the alarm (cancelled) can: SIGXCPU.
+    #[cfg(unix)]
+    #[test]
+    fn own_process_spin_ends_by_cpu_limit() {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(out) = own_process(
+            concat!(module_path!(), "::own_process_spin_ends_by_cpu_limit"),
+            Some(1),
+            || {
+                let _held = std::io::stderr().lock();
+                // SAFETY: cancels this process's alarm.
+                unsafe { libc::alarm(0) };
+                // Bounded by CPU time (not wall time, which an idle-weight run stretches): well
+                // past the limit (1 s x 4 + grace, hard + grace), the body returns, and a child
+                // that gets that far without SIGXCPU exits 0 and fails the test, not hangs.
+                let cpu_secs = || {
+                    let mut t = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: fills one timespec.
+                    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+                    t.tv_sec
+                };
+                while cpu_secs() < 60 {
+                    std::hint::spin_loop();
+                }
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(out.status.signal(), Some(libc::SIGXCPU), "{out:?}");
+    }
+
+    /// A child whose parent is already gone (its pid isn't THESEUS_OWN_PROCESS_PARENT) exits
+    /// before the test body: no PDEATHSIG would ever come.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_process_child_exits_when_its_parent_is_gone() {
+        let test = concat!(
+            module_path!(),
+            "::own_process_child_exits_when_its_parent_is_gone"
+        );
+        if own_process_child(test, || println!("BODY RAN")) {
+            return;
+        }
+        // Not our pid: as a child reparented to init or a subreaper sees it.
+        let out = own_process_command(test, None)
+            .env(OWN_PROCESS_PARENT_VAR, (std::process::id() + 1).to_string())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("the parent is gone"), "{text}");
+        assert!(!text.contains("BODY RAN"), "{text}");
     }
 
     /// An own-process child is killed when the thread that spawned it goes (issue 2144:
