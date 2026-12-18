@@ -218,6 +218,8 @@ mod tests_to_ascii;
 #[cfg(test)]
 mod tests_translate_time;
 #[cfg(test)]
+mod tests_unimpl_constants;
+#[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
 mod tests_wait_message;
