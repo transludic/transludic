@@ -371,6 +371,11 @@ static BACKEND: Mutex<Option<Backend>> = Mutex::new(None);
 
 /// Create the backend for a device whose back buffer is `width` x `height`.
 pub fn init(thread: u32, width: u32, height: u32) {
+    // THESEUS_D3D9_CS: the context is made (current) on the render thread (cs.rs).
+    super::cs::sync(|| init_here(thread, width, height))
+}
+
+fn init_here(thread: u32, width: u32, height: u32) {
     let mut b = BACKEND.lock().unwrap();
     if b.is_some() {
         return;
@@ -387,10 +392,13 @@ pub fn init(thread: u32, width: u32, height: u32) {
 /// back; the new one numbers its objects from the start and fills each from its guest copy when
 /// it makes it.
 pub fn recreate(thread: u32, width: u32, height: u32) {
-    if let Ok(mut b) = BACKEND.lock() {
-        b.take();
-    }
-    init(thread, width, height);
+    // (The old backend's GL objects are deleted where its context is current.)
+    super::cs::sync(|| {
+        if let Ok(mut b) = BACKEND.lock() {
+            b.take();
+        }
+        init_here(thread, width, height);
+    })
 }
 
 fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
@@ -489,8 +497,13 @@ fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     })
 }
 
-/// `with` for draws, which keep the state cache up to date.
+/// `with` for draws, which keep the state cache up to date. THESEUS_D3D9_CS: run on the render
+/// thread, the caller waiting (the sync class; cs.rs), so GL is only ever called there.
 fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
+    super::cs::sync(|| with_cache_here(ctx, f))
+}
+
+fn with_cache_here<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     let mut g = BACKEND.lock().unwrap();
     let b = g.as_mut()?;
     #[cfg(not(target_family = "wasm"))]
