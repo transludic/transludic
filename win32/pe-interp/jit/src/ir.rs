@@ -192,7 +192,8 @@ pub enum X87 {
     /// Push the single with these bits, widened (a NaN comes back quiet, its payload kept:
     /// Intel SDM vol. 1, 4.8.3.4 and table 4-7, as cvtss2sd and fld m32 do).
     PushF32(V),
-    /// Push the double with these low and high halves, as is (the interpreter's f64 load).
+    /// Push the double with these low and high halves, as is (the front end has made a
+    /// signalling NaN quiet, as fld m64 does).
     PushF64(V, V),
     /// Push st(i).
     PushSt(u32),
@@ -202,7 +203,7 @@ pub enum X87 {
     /// The value: st(0) narrowed to a single's bits, round to nearest (a NaN comes back quiet
     /// with its payload's top bits, as cvtsd2ss and fst m32 do).
     St0F32,
-    /// The value: st(0)'s low or high 32 bits.
+    /// The value: st(0)'s low or high 32 bits, as is (fst m64's quieting is the front end's).
     St0Lo,
     St0Hi,
 }

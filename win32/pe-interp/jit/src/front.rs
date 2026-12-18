@@ -550,6 +550,20 @@ impl Fe<'_> {
         let k = self.c(k);
         self.bin(op, a, k)
     }
+    /// The high half of the double (lo, hi) with a signalling NaN made quiet: the quiet bit (bit
+    /// 51, the half's bit 19) set when the exponent is all ones and the fraction isn't 0. The x87
+    /// loads and stores a double's signalling NaN so (Intel SDM vol. 1 4.8.3.4, invalid-operation
+    /// masked; deusex-web issue 2190); every other value passes as it is.
+    fn quiet_hi(&mut self, lo: V, hi: V) -> V {
+        let e = self.binc(Bin::And, hi, 0x7ff0_0000);
+        let e = self.binc(Bin::Eq, e, 0x7ff0_0000);
+        let f = self.binc(Bin::And, hi, 0x000f_ffff);
+        let f = self.bin(Bin::Or, f, lo);
+        let f = self.binc(Bin::Ne, f, 0);
+        let nan = self.bin(Bin::And, e, f);
+        let q = self.binc(Bin::Shl, nan, 19);
+        self.bin(Bin::Or, hi, q)
+    }
     /// `v` at an operand size (8 and 16 bits masked).
     fn mask(&mut self, v: V, size: u8) -> V {
         if size == 4 {
@@ -1198,6 +1212,7 @@ impl Fe<'_> {
                 let lo = self.load(4, false, a0);
                 let a4 = a(self, 4);
                 let hi = self.load(4, false, a4);
+                let hi = self.quiet_hi(lo, hi);
                 self.emit(Op::X87(X87::PushF64(lo, hi)));
             }
             Fld_sti => {
@@ -1211,6 +1226,7 @@ impl Fe<'_> {
             Fst_m64fp | Fstp_m64fp => {
                 let lo = self.emit(Op::X87(X87::St0Lo));
                 let hi = self.emit(Op::X87(X87::St0Hi));
+                let hi = self.quiet_hi(lo, hi);
                 let a0 = a(self, 0);
                 self.store(4, a0, lo);
                 let a4 = a(self, 4);
