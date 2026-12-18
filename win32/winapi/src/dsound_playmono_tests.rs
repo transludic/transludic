@@ -98,10 +98,102 @@ fn play_restarts_the_floor() {
     });
 }
 
+/// Through IDirectSoundBuffer::GetCurrentPosition itself (as a timer callback, so it reads without
+/// mixing first): with the host's queue full, then restarted empty, then full again while the
+/// buffer's cursor stands, the play cursor reported never steps back, and `played` follows it.
+#[test]
+fn get_current_position_never_steps_back() {
+    in_own_process(
+        concat!(module_path!(), "::get_current_position_never_steps_back"),
+        || {
+            let mut ctx = context();
+            init();
+            let this = 0x7000_0023;
+            let mut b = playing();
+            advance(&mut b, 3000.0);
+            lock().buffers.insert(this, b);
+            let full = vec![0u8; 4410 * HOST_FRAME_BYTES as usize];
+            let (pplay, pwrite) = (0x2000, 0x2004);
+            let mut poll = |ctx: &mut Context| {
+                crate::winmm::as_timer(1, || {
+                    assert_eq!(
+                        IDirectSoundBuffer::GetCurrentPosition(ctx, this, pplay, pwrite),
+                        DS_OK
+                    );
+                });
+                (ctx.memory.read::<u32>(pplay), lock().buffers[&this].played)
+            };
+            lock().stream().put_data(&full);
+            let (first, played_first) = poll(&mut ctx);
+            // The page's audio stops: the queue restarts empty (host::RingQueue).
+            lock().stream = None;
+            let (second, played_second) = poll(&mut ctx);
+            // It fills while this buffer's cursor stands (a stream held to what was written).
+            lock().stream().put_data(&full);
+            let (third, played_third) = poll(&mut ctx);
+            assert!(second > first, "{first} then {second}");
+            assert!(third >= second, "stepped back: {first} {second} {third}");
+            assert!(played_first > 0.0 && played_second > played_first);
+            assert!(played_third >= played_second);
+            lock().buffers.remove(&this);
+        },
+    );
+}
+
+/// A looping buffer polled across its end: after the wrap the play cursor is still the usual
+/// PLAY_LAG_MS behind the mixer's cursor, as a buffer that never wrapped.
+#[test]
+fn lag_holds_across_the_loop() {
+    let mut b = playing();
+    let frames = b.frame_count();
+    advance(&mut b, frames - 250.0);
+    let mut polls = vec![b.report_positions(4410)];
+    // Past the end: the cursor at 100, the play cursor still in the last loop.
+    for step in [350.0, 300.0, 300.0, 5000.0] {
+        advance(&mut b, step);
+        polls.push(b.report_positions(4410));
+        let mut fresh = playing();
+        (fresh.cursor, fresh.mixed) = (b.cursor, b.mixed);
+        assert_eq!(*polls.last().unwrap(), fresh.positions(4410), "{polls:?}");
+    }
+    let lag = (RATE as f64 * PLAY_LAG_MS / 1000.0).ceil() as u32;
+    let (play, _) = *polls.last().unwrap();
+    assert_eq!(b.cursor as u32 - play / 4, lag, "{polls:?}");
+}
+
+/// SetCurrentPosition while playing reports the position set, not the queue's lag behind it
+/// (Wine: buffer.c IDirectSoundBufferImpl_SetCurrentPosition sets sec_playpos to it).
+#[test]
+fn set_position_while_playing_reports_it() {
+    in_own_process(
+        concat!(module_path!(), "::set_position_while_playing_reports_it"),
+        || {
+            let mut ctx = context();
+            init();
+            let this = 0x7000_0024;
+            let mut b = playing();
+            advance(&mut b, 9000.0);
+            b.report_positions(4410);
+            lock().buffers.insert(this, b);
+            let at = 2000 * 4;
+            assert_eq!(
+                IDirectSoundBuffer::SetCurrentPosition(&mut ctx, this, at),
+                DS_OK
+            );
+            let mut state = lock();
+            let b = state.buffers.get_mut(&this).unwrap();
+            assert_eq!(b.report_positions(4410), (at, b.positions(0).1));
+            state.buffers.remove(&this);
+        },
+    );
+}
+
 /// COMI's SMUSH writer (COMI.EXE 0x4458e0, 0x445710): it counts a loop whenever the play cursor
 /// reads lower than at the last poll, and locks min(queued sound - 0x400, played - written +
 /// size - 0x1000) bytes at written % size. Through the hidden-tab queue above, every Lock it
-/// makes succeeds; then Lock's own rules, as Windows answers them.
+/// makes succeeds; then Lock's own rules, as Windows answers them. Not a regression test for
+/// issue 2147: it passes without the play cursor's floor too (one false loop still sizes a Lock
+/// within the buffer); play_cursor_never_steps_back and get_current_position_never_steps_back are.
 #[test]
 fn smush_writer_through_a_hidden_tab() {
     in_own_process(

@@ -3224,11 +3224,17 @@ pub mod IDirectSoundBuffer {
             .flat_map(|(_, b)| b.locks.iter())
             .any(|&held| new.iter().any(|&r| overlaps(held, r)))
         {
-            log::warn!(
-                "dsound: Lock {this:#x} of {len} B at {offset} overlaps a region still locked \
-                 ({:?}): DSERR_INVALIDPARAM",
-                buffer.locks
-            );
+            // The first 16, then every 1024th: a program retrying in a loop mustn't flood the log.
+            static OVERLAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = OVERLAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 || n % 1024 == 0 {
+                log::warn!(
+                    "dsound: Lock {this:#x} of {len} B at {offset} overlaps a region still \
+                     locked ({:?}): DSERR_INVALIDPARAM ({} so far)",
+                    buffer.locks,
+                    n.saturating_add(1)
+                );
+            }
             return DSERR_INVALIDPARAM;
         }
         // The wrap's second region is locked only when the caller can see it: Wine counts
@@ -3472,6 +3478,11 @@ pub mod IDirectSoundBuffer {
         let cursor = (dwNewPosition / buffer.format.frame_bytes()) as f64;
         // Clamped: a position past the end would sample outside the buffer.
         buffer.cursor = if frames > 0.0 { cursor % frames } else { 0.0 };
+        // The play cursor is then where it was set, not behind it by what the host queued
+        // before: nothing reported earlier holds it back (`played`).
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetCurrentPosition (sec_mixpos and
+        // sec_playpos both newpos)
+        buffer.played = buffer.mixed;
         DS_OK
     }
 
