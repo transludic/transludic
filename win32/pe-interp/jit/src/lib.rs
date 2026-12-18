@@ -30,8 +30,11 @@ pub mod ir;
 pub mod llvm;
 pub mod wasm;
 
+mod diffwin;
 #[cfg(test)]
 mod tests_defaults;
+#[cfg(test)]
+mod tests_diffwin;
 #[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
@@ -244,6 +247,9 @@ pub fn install() {
         Relaxed,
     );
     MODE.store(mode, Relaxed);
+    if mode == 2 {
+        diffwin::configure();
+    }
     set_block_hook(hook);
     set_thread_exit_hook(thread_gone);
     unsafe extern "C" {
@@ -1482,6 +1488,10 @@ fn finish(ctx: &mut Context, mut x: BlockExit, frames: &[u32]) -> BlockExit {
 }
 
 fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
+    // The difftest before its window (THESEUS_JIT_DIFF_FROM): interpret; nothing is compiled.
+    if MODE.load(Relaxed) == 2 && !diffwin::open() {
+        return None;
+    }
     let (x, frames) = JIT.with(|j| {
         // An interrupt is pending: interpret, so it is served where the interpreter serves it
         // (its next back edge or call). A region runs at most POLL back edges before it
@@ -1668,10 +1678,11 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
     let runs = DIFF_RUNS.load(Relaxed);
     if runs % DIFF_EVERY == 0 {
         eprintln!(
-            "jit difftest: {runs} compared, {} mismatched in {} regions, {} skipped",
+            "jit difftest: {runs} compared, {} mismatched in {} regions, {} skipped, at frame {}",
             DIFF_BAD.load(Relaxed),
             diff_regions(),
-            DIFF_SKIP.load(Relaxed)
+            DIFF_SKIP.load(Relaxed),
+            runtime::interrupt::frames_presented()
         );
     }
     x
@@ -1879,6 +1890,9 @@ extern "C" fn report() {
         diff_regions(),
         DIFF_SKIP.load(Relaxed)
     );
+    if let Some(w) = diffwin::summary() {
+        eprintln!("{w}");
+    }
     eprintln!(
         "jit: {} exits on a write into the region's own code, {} regions retired (stale or thread gone), {} heads interpreted after {MAX_STALE} stale, {} store flushes, {} heads failed to compile, {} hook asks declined for a pending interrupt, {} threads without a state slot, {} ended inside a region",
         SMC_EXITS.load(Relaxed),

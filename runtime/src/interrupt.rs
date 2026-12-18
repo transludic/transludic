@@ -9,7 +9,7 @@
 //! no calls isn't interrupted.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::Context;
 
@@ -235,4 +235,30 @@ fn safepoint() {
     if let Some(f) = SAFEPOINT_HOOK.get() {
         f();
     }
+}
+
+/// Frames the guest has presented (winapi counts each present here, as THESEUS_SHOT_DIR and
+/// THESEUS_EXIT_AFTER_FRAMES number them), and the frame of THESEUS_INPUT's first pixel match
+/// (0: none yet). The JIT's difftest window (THESEUS_JIT_DIFF_FROM) opens on them.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+static INPUT_MATCH: AtomicU64 = AtomicU64::new(0);
+
+/// A frame was presented: the count so far.
+pub fn frame_presented() -> u64 {
+    FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+pub fn frames_presented() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+/// THESEUS_INPUT matched a pixel: the first match keeps its frame (at least 1).
+pub fn input_matched() {
+    let f = frames_presented().max(1);
+    let _ = INPUT_MATCH.compare_exchange(0, f, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The frame of the first pixel match, if any.
+pub fn input_match_frame() -> Option<u64> {
+    Some(INPUT_MATCH.load(Ordering::Relaxed)).filter(|&f| f != 0)
 }

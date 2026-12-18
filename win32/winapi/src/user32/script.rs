@@ -376,6 +376,7 @@ pub fn due_events() -> Vec<Message> {
                     drop(w);
                     script.steps.pop_front();
                     log::info!("THESEUS_INPUT: pixel matched at {now} ms");
+                    runtime::interrupt::input_matched();
                     continue;
                 }
                 drop(w);
