@@ -93,14 +93,16 @@ fn difftest_holds_spin_waits() {
 /// The forms of the CrySystem allocator body (0x365796d0) against the interpreter: a spinlock
 /// (`pause`, `lock cmpxchg`), moffs loads and stores with one forwarded, `add dword
 /// [esi*4+disp], -1` then a load of it, a stack store forwarded into `lock add [edx], eax`.
-/// Indexes are masked to stay in the data area.
+/// Indexes are masked to stay in the data area. The lock is a dword `check` doesn't seed
+/// (DATA + 0x200, 0, which the closing `lock add` restores), so every run takes it and runs the
+/// whole body; the size (ebx) comes from every VALS value.
 #[test]
 fn allocator_forms() {
     check(
         vec![case("CrySystem allocator forms", |a| {
             let mut spin = a.create_label();
             a.mov(edx, 0x10000)?;
-            a.mov(ecx, DATA)?;
+            a.mov(ecx, DATA + 0x200)?;
             a.set_label(&mut spin)?;
             a.pause()?;
             a.mov(eax, 0)?;
@@ -115,7 +117,7 @@ fn allocator_forms() {
             a.lea(eax, ptr(esi * 8 + 8))?;
             a.sub(eax, edi)?;
             a.add(eax, dword_ptr(DATA + 8))?;
-            a.mov(dword_ptr(esp + 4), DATA)?;
+            a.mov(dword_ptr(esp + 4), DATA + 0x200)?;
             a.mov(dword_ptr(DATA + 8), eax)?;
             a.mov(edx, dword_ptr(DATA + 8))?;
             a.lea(eax, ptr(esi * 8))?;
