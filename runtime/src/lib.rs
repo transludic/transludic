@@ -265,6 +265,24 @@ pub fn tsc_resync() {
     TSC_LAST.with(|c| c.set((0, c.get().1)));
 }
 
+thread_local! {
+    static YIELDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread let other guest threads run (winapi's gil gave up the turn or the lock): they
+/// may have written any guest memory meanwhile.
+#[inline]
+pub fn note_yield() {
+    YIELDS.set(YIELDS.get().wrapping_add(1));
+}
+
+/// How often this thread has let other guest threads run (`note_yield`): unchanged across a
+/// builtin, no other guest thread ran during it.
+#[inline]
+pub fn yields() -> u64 {
+    YIELDS.get()
+}
+
 pub fn set_tsc_source(f: fn() -> u64) {
     let _ = TSC.set(f);
 }

@@ -736,6 +736,7 @@ fn pass_turn() {
         t
     };
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
+    runtime::note_yield(); // the others run until this thread's ticket comes up
     parked::wake(&parked::TURN_SEQ);
     wait_ticket(t);
 }
@@ -812,6 +813,7 @@ pub fn hold_suspended() {
 
 fn release() {
     OWN.set(false);
+    runtime::note_yield(); // the others may run (and write guest memory) until acquire
     if parallel() {
         lock_stats::let_go();
         plock::unlock();

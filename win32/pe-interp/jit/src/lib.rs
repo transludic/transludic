@@ -188,6 +188,31 @@ static FRAME_EXITS: AtomicU64 = AtomicU64::new(0);
 /// Builtins the `ext` import ran from regions, of which the region's code had changed after.
 static EXT_RUNS: AtomicU64 = AtomicU64::new(0);
 static EXT_STALE: AtomicU64 = AtomicU64::new(0);
+/// `ext`'s builtin lookups (its per-store cache missed: `find_block`, `calls_back`, NO_WRITE).
+static EXT_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+/// `ext` runs of a NO_WRITE builtin that skipped the region code check.
+static EXT_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// THESEUS_JIT_EXT_VERIFY: check the code after a NO_WRITE builtin anyway; a change counts
+/// here (the builtin is wrongly listed) and the region leaves as for any changed code.
+static EXT_VERIFY: AtomicU32 = AtomicU32::new(0);
+static EXT_NOWRITE_BAD: AtomicU64 = AtomicU64::new(0);
+/// Builtins (addresses) that write no guest memory but their return slot and run no guest code
+/// (winapi::NO_GUEST_WRITE, resolved by the host): `set_no_write`.
+static NO_WRITE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The builtins at `addrs` write no guest memory but the return slot their call pushes and run
+/// no guest code: `ext` skips the region code check after them (winapi::NO_GUEST_WRITE).
+pub fn set_no_write(mut addrs: Vec<u32>) {
+    addrs.sort_unstable();
+    *NO_WRITE.lock().unwrap_or_else(|e| e.into_inner()) = addrs;
+}
+
+/// A statistics counter's `+= 1` without a locked add: only the guest thread running JIT code
+/// bumps the hot ones, and a count lost to a race between guest threads is only a statistic.
+#[inline]
+fn bump(c: &AtomicU64) {
+    c.store(c.load(Relaxed).wrapping_add(1), Relaxed);
+}
 /// Hook asks refused because the thread's JIT was busy (guest code run under a fallback or an
 /// `ext` builtin): that code was interpreted.
 static BUSY: AtomicU64 = AtomicU64::new(0);
@@ -246,6 +271,10 @@ pub fn install() {
     );
     STATS.store(
         u32::from(env_u32("THESEUS_JIT_STATS").unwrap_or(0) != 0),
+        Relaxed,
+    );
+    EXT_VERIFY.store(
+        u32::from(env_u32("THESEUS_JIT_EXT_VERIFY").unwrap_or(0) != 0),
         Relaxed,
     );
     MODE.store(mode, Relaxed);
@@ -371,6 +400,8 @@ struct HostData {
     /// Builtins that ran guest code while an `ext` ran them (the JIT was busy, so that code
     /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
     calls_back: std::collections::HashSet<u32>,
+    /// `ext`'s targets, direct-mapped by address: what `ext_kind` found (EXT_*).
+    ext_cache: [(u32, u8); EXT_CACHE],
     stop: Option<(u32, u32, Flow)>,
     /// The running region's vector registers (XMM and MMX) (front::Stats::xmm), which live in the state struct
     /// while it runs: `fallback` and `ext` copy them out to ctx and back around the host's step.
@@ -605,6 +636,7 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
                 writes: Vec::new(),
             }),
             calls_back: Default::default(),
+            ext_cache: [(0, EXT_EMPTY); EXT_CACHE],
             stop: None,
             xmm: 0,
             log: None,
@@ -1433,7 +1465,7 @@ fn mm_regs(m: &runtime::MMX) -> [u64; 8] {
 
 /// The fallback import: the interpreter steps the running region's instruction k.
 fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
-    FALLBACK_CALLS.fetch_add(1, Relaxed);
+    bump(&FALLBACK_CALLS);
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
     let slot = d.slot;
@@ -1447,7 +1479,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
         panic!("JIT: fallback {k} out of range");
     };
     if let Some(c) = FALLBACK_BY.get(ins.mnemonic() as usize) {
-        c.fetch_add(1, Relaxed);
+        bump(c);
     }
     if let Some(log) = d.log.as_mut() {
         log_writes(&mut d.info, ctx, &ins, log);
@@ -1497,7 +1529,8 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     }
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
-    if (!d.calls_back.is_empty() && d.calls_back.contains(&t)) || ctx.find_block(t).is_none() {
+    let kind = ext_kind(d, ctx, t);
+    if kind == EXT_DECLINE {
         return 0;
     }
     let slot = d.slot;
@@ -1507,12 +1540,18 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
             runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
     }
     xmm_out(slot, ctx, d.xmm);
+    // The return slot the builtin's call rewrites (runtime run_builtin pops it, call_builtin
+    // pushes its marker there).
+    let ret_slot = ctx.cpu.regs.esp;
     let busy = BUSY.load(Relaxed);
+    let yields = runtime::yields();
     ctx.depth += 1;
     let r = ctx.dispatch(t);
     ctx.depth -= 1;
-    if BUSY.load(Relaxed) != busy {
+    let ran_guest = BUSY.load(Relaxed) != busy;
+    if ran_guest {
         d.calls_back.insert(t);
+        d.ext_cache[ext_index(t)] = (t, EXT_DECLINE);
     }
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
@@ -1520,13 +1559,70 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
     xmm_in(ctx, slot, d.xmm);
-    EXT_RUNS.fetch_add(1, Relaxed);
+    bump(&EXT_RUNS);
+    // A builtin that writes no guest memory leaves the code as it was, unless guest code ran
+    // under it, another guest thread ran meanwhile, or the code holds its return slot.
+    let skip = kind == EXT_NO_WRITE
+        && !ran_guest
+        && runtime::yields() == yields
+        && !d.run.code.iter().any(|(a, b)| {
+            ret_slot < a.wrapping_add(b.len() as u32) && *a < ret_slot.wrapping_add(4)
+        });
+    if skip && EXT_VERIFY.load(Relaxed) == 0 {
+        bump(&EXT_SKIPS);
+        return 1;
+    }
     if code_same(ctx, &d.run.code) {
         1
     } else {
+        if skip {
+            if EXT_NOWRITE_BAD.fetch_add(1, Relaxed) < 4 {
+                eprintln!(
+                    "jit: ext: builtin {t:#x} is listed as writing no guest memory, but the region's code changed"
+                );
+            }
+        }
         EXT_STALE.fetch_add(1, Relaxed);
         2
     }
+}
+
+/// `ext_cache`'s size and kinds: not run in place (guest or translated code, or a builtin that
+/// ran guest code: `calls_back`), a builtin, a NO_WRITE builtin, nothing cached.
+const EXT_CACHE: usize = 64;
+const EXT_DECLINE: u8 = 0;
+const EXT_BUILTIN: u8 = 1;
+const EXT_NO_WRITE: u8 = 2;
+const EXT_EMPTY: u8 = 3;
+
+#[inline]
+fn ext_index(t: u32) -> usize {
+    (t ^ (t >> 6)) as usize % EXT_CACHE
+}
+
+/// What `ext` does with a jump to `t` (EXT_*), from the cache or found and cached. `blocks` and
+/// NO_WRITE don't change while a program runs; `calls_back` only grows, and updates the cache.
+#[inline]
+fn ext_kind(d: &mut HostData, ctx: &Context, t: u32) -> u8 {
+    let e = &mut d.ext_cache[ext_index(t)];
+    if e.0 == t && e.1 != EXT_EMPTY {
+        return e.1;
+    }
+    bump(&EXT_LOOKUPS);
+    let kind = if d.calls_back.contains(&t) || ctx.find_block(t).is_none() {
+        EXT_DECLINE
+    } else if NO_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .binary_search(&t)
+        .is_ok()
+    {
+        EXT_NO_WRITE
+    } else {
+        EXT_BUILTIN
+    };
+    *e = (t, kind);
+    kind
 }
 
 /// The difftest's store log: the bytes before a JIT store.
@@ -1995,9 +2091,12 @@ extern "C" fn report() {
         GONE_IN_REGION.load(Relaxed),
     );
     eprintln!(
-        "jit: ext: {} builtins run from regions ({} with the region's code changed after), {} hook asks while busy (interpreted)",
+        "jit: ext: {} builtins run from regions ({} with the region's code changed after; {} code checks skipped for builtins that write no guest memory, {} of those wrongly listed; {} lookups), {} hook asks while busy (interpreted)",
         EXT_RUNS.load(Relaxed),
         EXT_STALE.load(Relaxed),
+        EXT_SKIPS.load(Relaxed),
+        EXT_NOWRITE_BAD.load(Relaxed),
+        EXT_LOOKUPS.load(Relaxed),
         BUSY.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()
