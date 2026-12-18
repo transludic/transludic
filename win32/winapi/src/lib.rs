@@ -590,8 +590,18 @@ pub mod test_util {
     /// The initial stack pointer: the stack grows down from here.
     pub const STACK: u32 = 0x8000;
 
-    fn ret(_ctx: &mut Context) -> Cont {
-        Cont(ret, 0)
+    /// RET's code. A call from the host (call_guest's cpu loop) ends when esp is back where it
+    /// started; reached instead, RET means the stack didn't get back there (a test callback
+    /// popped the wrong number of arguments), and nothing here ever moves esp again. It used to
+    /// continue at itself, so the loop spun a core until something killed it (issue 2144: six
+    /// own-process children, 6 h): fail the test with the stack's state instead.
+    fn ret(ctx: &mut Context) -> Cont {
+        panic!(
+            "test_util RET reached at esp {:#x}: the guest stack is off (a test callback \
+             popping the wrong number of arguments?), so the call from the host would never \
+             return",
+            ctx.cpu.regs.esp
+        )
     }
 
     /// Guest callbacks for tests: each runs the thread's ON_CALLBACK with its address and the
@@ -737,43 +747,9 @@ pub mod test_util {
 
     /// in_own_process, returning the child's output (stdout then stderr; empty in the child).
     pub fn in_own_process_output(test: &str, f: impl FnOnce()) -> String {
-        const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
-        let test = test.strip_prefix("winapi::").unwrap_or(test);
-        if envvar::var(VAR).as_deref() == Ok(test) {
-            // A bounded wait: a child that hangs (a guest callback popping the wrong number
-            // of arguments loops forever) ends itself and fails the test instead of holding a
-            // build slot.
-            // THESEUS_OWN_PROCESS_TIMEOUT: the limit in seconds (300; 0 for none), for a
-            // loaded host.
-            let secs = envvar::var("THESEUS_OWN_PROCESS_TIMEOUT")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(300);
-            if secs != 0 {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(secs));
-                    eprintln!("in_own_process: test still running after {secs} s, aborting");
-                    std::process::abort();
-                });
-            }
-            f();
+        let Some(out) = own_process(test, None, f) else {
             return String::new();
-        }
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        // The child reads UTSUSHI_X before THESEUS_X (envvar): an exported UTSUSHI_X mustn't
-        // shadow what's set here.
-        for (k, v) in [(VAR, test), ("THESEUS_HEADLESS", "1")] {
-            for other in envvar::other_names(k) {
-                cmd.env_remove(other);
-            }
-            cmd.env(k, v);
-        }
-        let out = cmd
-            .args([test, "--exact", "--test-threads=1", "--nocapture"])
-            .env("SDL_VIDEODRIVER", "dummy")
-            .env("SDL_AUDIODRIVER", "dummy")
-            .output()
-            .unwrap();
+        };
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -784,6 +760,353 @@ pub mod test_util {
             "{test}, in its own process:\n{text}"
         );
         text
+    }
+
+    const OWN_PROCESS_VAR: &str = "THESEUS_OWN_PROCESS_TEST";
+    const OWN_PROCESS_TIMEOUT_VAR: &str = "THESEUS_OWN_PROCESS_TIMEOUT";
+    /// How long past the watchdog thread's limit the kernel's timers end a child.
+    const OWN_PROCESS_GRACE: u64 = 5;
+
+    /// The parent's pid, for the child to tell whether it's still there.
+    const OWN_PROCESS_PARENT_VAR: &str = "THESEUS_OWN_PROCESS_PARENT";
+
+    /// In the child (THESEUS_OWN_PROCESS_TEST names `test`): bound it, run `f`, None. In the
+    /// parent: run `test` in a child, with THESEUS_OWN_PROCESS_TIMEOUT `timeout` if given (else
+    /// the caller's), and return how it went.
+    fn own_process(
+        test: &str,
+        timeout: Option<u64>,
+        f: impl FnOnce(),
+    ) -> Option<std::process::Output> {
+        if own_process_child(test, f) {
+            return None;
+        }
+        Some(own_process_command(test, timeout).output().unwrap())
+    }
+
+    /// If this process is `test`'s own-process child: bound it, run `f`, true.
+    fn own_process_child(test: &str, f: impl FnOnce()) -> bool {
+        let test = test.strip_prefix("winapi::").unwrap_or(test);
+        if envvar::var(OWN_PROCESS_VAR).as_deref() != Ok(test) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        die_with_parent();
+        // A bounded wait: a child that hangs (a guest callback popping the wrong number of
+        // arguments loops forever) ends itself and fails the test instead of holding a build
+        // slot.
+        // THESEUS_OWN_PROCESS_TIMEOUT: the limit in seconds (300; 0 for none), for a loaded
+        // host.
+        let secs = envvar::var(OWN_PROCESS_TIMEOUT_VAR)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(300);
+        if secs != 0 {
+            own_process_watchdog(secs);
+        }
+        f();
+        true
+    }
+
+    /// The command that runs `test` as an own-process child.
+    fn own_process_command(test: &str, timeout: Option<u64>) -> std::process::Command {
+        let test = test.strip_prefix("winapi::").unwrap_or(test);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        // The child reads UTSUSHI_X before THESEUS_X (envvar): an exported UTSUSHI_X mustn't
+        // shadow what's set here.
+        let timeout = timeout.map(|t| t.to_string());
+        let parent = std::process::id().to_string();
+        let vars = [
+            (OWN_PROCESS_VAR, Some(test)),
+            ("THESEUS_HEADLESS", Some("1")),
+            (OWN_PROCESS_PARENT_VAR, Some(parent.as_str())),
+            (OWN_PROCESS_TIMEOUT_VAR, timeout.as_deref()),
+        ];
+        for (k, v) in vars {
+            let Some(v) = v else { continue };
+            for other in envvar::other_names(k) {
+                cmd.env_remove(other);
+            }
+            cmd.env(k, v);
+        }
+        cmd.args([test, "--exact", "--test-threads=1", "--nocapture"])
+            .env("SDL_VIDEODRIVER", "dummy")
+            .env("SDL_AUDIODRIVER", "dummy");
+        cmd
+    }
+
+    /// In an own-process child: SIGKILL when the parent's thread that spawned this process ends
+    /// (issue 2144: six children spun on for 6 h after their cargo test was gone). That thread
+    /// waits for the child in output(), so it can't end first by itself. Set here, not in a
+    /// pre_exec: that forces fork() over posix_spawn, and a test process's leaked guest
+    /// memories make fork fail with ENOMEM. A parent gone before the prctl sends no signal,
+    /// so that case ends here.
+    #[cfg(target_os = "linux")]
+    fn die_with_parent() {
+        // SAFETY: plain syscalls on this process.
+        unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                own_process_note(
+                    "in_own_process: PR_SET_PDEATHSIG failed; the child may outlive its parent",
+                );
+            }
+            let parent = envvar::var(OWN_PROCESS_PARENT_VAR)
+                .ok()
+                .and_then(|p| p.parse::<i32>().ok());
+            if parent.is_some_and(|p| p != libc::getppid()) {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"in_own_process: the parent is gone; exiting\n",
+                );
+                libc::_exit(1);
+            }
+        }
+    }
+
+    /// A line on stderr that can't panic (stderr may be a pipe nobody reads: issue 2144).
+    fn own_process_note(msg: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{msg}");
+    }
+
+    /// End this own-process child `secs` seconds from now, whatever the test does meanwhile.
+    /// A thread says why and aborts; issue 2144: its eprintln! panicked on the broken pipe its
+    /// parent left (SIGPIPE is ignored, so the write failed with EPIPE), the thread ended and
+    /// abort never ran, so the children spun on for 6 h. Its write now can't end it, and the
+    /// kernel ends the process even if the thread never gets there (stuck on a lock the test
+    /// holds, say): SIGALRM, at its default action (terminate), OWN_PROCESS_GRACE seconds
+    /// later, and a CPU-time limit (SIGXCPU, then SIGKILL) for a spin that outlives both.
+    fn own_process_watchdog(secs: u64) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "in_own_process: test still running after {secs} s, aborting"
+            );
+            std::process::abort();
+        });
+        #[cfg(unix)]
+        {
+            let alarm = secs.saturating_add(OWN_PROCESS_GRACE);
+            // RLIMIT_CPU counts the CPU time of all the process's threads together: four cores
+            // busy for the whole limit, then the grace, so a busy test isn't cut short.
+            let cpu = secs.saturating_mul(4).saturating_add(OWN_PROCESS_GRACE);
+            // SAFETY: plain syscalls on this process; getrlimit writes one rlimit.
+            unsafe {
+                libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                libc::alarm(u32::try_from(alarm).unwrap_or(u32::MAX));
+                // An unprivileged process can't raise its hard limit: stay within it.
+                let mut cur = libc::rlimit {
+                    rlim_cur: libc::RLIM_INFINITY,
+                    rlim_max: libc::RLIM_INFINITY,
+                };
+                if libc::getrlimit(libc::RLIMIT_CPU, &mut cur) != 0 {
+                    own_process_note("in_own_process: getrlimit(RLIMIT_CPU) failed");
+                }
+                let hard_cap = cur.rlim_max;
+                let soft = (cpu as libc::rlim_t).min(hard_cap);
+                let hard = (cpu.saturating_add(OWN_PROCESS_GRACE) as libc::rlim_t).min(hard_cap);
+                let lim = libc::rlimit {
+                    rlim_cur: soft,
+                    rlim_max: hard,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &lim) != 0 {
+                    own_process_note(
+                        "in_own_process: setrlimit(RLIMIT_CPU) failed: no CPU-time limit",
+                    );
+                }
+            }
+        }
+    }
+
+    /// The kernel timer ends a hung own-process child whose watchdog thread can't (issue 2144):
+    /// the test holds stderr's lock, so the thread's message never gets written and its abort
+    /// never runs; SIGALRM ends the child within the limit and its grace.
+    #[cfg(unix)]
+    #[test]
+    fn own_process_hang_ends_by_alarm() {
+        use std::os::unix::process::ExitStatusExt;
+        let start = std::time::Instant::now();
+        let Some(out) = own_process(
+            concat!(module_path!(), "::own_process_hang_ends_by_alarm"),
+            Some(1),
+            || {
+                let _held = std::io::stderr().lock();
+                loop {
+                    std::hint::spin_loop();
+                }
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(out.status.signal(), Some(libc::SIGALRM), "{out:?}");
+        // Loose: gates run at the idle weight, and quiet.sh may freeze them; the signal is the proof.
+        assert!(start.elapsed() < std::time::Duration::from_secs(120));
+    }
+
+    /// Issue 2144's case: the child's stderr has no reader (its parent gone), so the watchdog's
+    /// message fails with EPIPE; the thread still aborts, at the limit.
+    #[cfg(unix)]
+    #[test]
+    fn own_process_hang_with_broken_stderr_aborts() {
+        use std::os::unix::process::ExitStatusExt;
+        let start = std::time::Instant::now();
+        let Some(out) = own_process(
+            concat!(
+                module_path!(),
+                "::own_process_hang_with_broken_stderr_aborts"
+            ),
+            Some(1),
+            || {
+                let mut fds = [0; 2];
+                // SAFETY: a pipe whose read end is closed, onto fd 2.
+                unsafe {
+                    assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                    libc::close(fds[0]);
+                    libc::dup2(fds[1], 2);
+                    // Only the thread may end this one: no kernel timer.
+                    libc::alarm(0);
+                }
+                loop {
+                    std::hint::spin_loop();
+                }
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(120));
+    }
+
+    /// A callback that pops the wrong number of arguments fails the test at RET (issue 2144's
+    /// spin): exit 101 with RET's message, not a hang (which the 2 s limit would end by a
+    /// signal).
+    #[cfg(unix)]
+    #[test]
+    fn own_process_unbalanced_callback_fails_at_ret() {
+        let Some(out) = own_process(
+            concat!(
+                module_path!(),
+                "::own_process_unbalanced_callback_fails_at_ret"
+            ),
+            Some(2),
+            || {
+                let mut ctx = context();
+                let f = ctx.try_indirect32(CALLBACK_0).unwrap();
+                // CALLBACK_0 pops no arguments: given one, esp stays 4 short of the caller's.
+                ctx.call_guest(f, &[7]);
+            },
+        ) else {
+            return;
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(101), "{out:?}");
+        assert!(text.contains("RET reached"), "{text}");
+    }
+
+    /// The CPU-time limit ends a spin that neither the watchdog thread (stderr's lock held) nor
+    /// the alarm (cancelled) can: SIGXCPU.
+    #[cfg(unix)]
+    #[test]
+    fn own_process_spin_ends_by_cpu_limit() {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(out) = own_process(
+            concat!(module_path!(), "::own_process_spin_ends_by_cpu_limit"),
+            Some(1),
+            || {
+                let _held = std::io::stderr().lock();
+                // SAFETY: cancels this process's alarm.
+                unsafe { libc::alarm(0) };
+                // Bounded by CPU time (not wall time, which an idle-weight run stretches): well
+                // past the limit (1 s x 4 + grace, hard + grace), the body returns, and a child
+                // that gets that far without SIGXCPU exits 0 and fails the test, not hangs.
+                let cpu_secs = || {
+                    let mut t = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: fills one timespec.
+                    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+                    t.tv_sec
+                };
+                while cpu_secs() < 60 {
+                    std::hint::spin_loop();
+                }
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(out.status.signal(), Some(libc::SIGXCPU), "{out:?}");
+    }
+
+    /// A child whose parent is already gone (its pid isn't THESEUS_OWN_PROCESS_PARENT) exits
+    /// before the test body: no PDEATHSIG would ever come.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_process_child_exits_when_its_parent_is_gone() {
+        let test = concat!(
+            module_path!(),
+            "::own_process_child_exits_when_its_parent_is_gone"
+        );
+        if own_process_child(test, || println!("BODY RAN")) {
+            return;
+        }
+        // Not our pid: as a child reparented to init or a subreaper sees it.
+        let out = own_process_command(test, None)
+            .env(OWN_PROCESS_PARENT_VAR, (std::process::id() + 1).to_string())
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("the parent is gone"), "{text}");
+        assert!(!text.contains("BODY RAN"), "{text}");
+    }
+
+    /// An own-process child is killed when the thread that spawned it goes (issue 2144:
+    /// own-process children outlived their cargo test by 6 h).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_process_child_dies_with_its_parent() {
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+        let test = concat!(module_path!(), "::own_process_child_dies_with_its_parent");
+        if own_process_child(test, || {
+            println!("\nPDEATHSIG armed");
+            std::thread::sleep(std::time::Duration::from_secs(120));
+        }) {
+            return;
+        }
+        let start = std::time::Instant::now();
+        // The spawning thread waits until the child has armed its signal, then ends.
+        let mut child = std::thread::spawn(move || {
+            let mut child = own_process_command(test, None)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let out = std::io::BufReader::new(child.stdout.take().unwrap());
+            for line in out.lines() {
+                // libtest's "test ... " has no newline yet: the mark starts its own line.
+                if line.unwrap() == "PDEATHSIG armed" {
+                    break;
+                }
+            }
+            child
+        })
+        .join()
+        .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(100));
     }
 
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
