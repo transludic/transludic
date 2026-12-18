@@ -304,6 +304,8 @@ pub struct Backend {
     samplers: Vec<Sampler>,
     /// Attribute arrays enabled now.
     enabled: u32,
+    /// Attribute arrays stepping once per instance now (vertex attrib divisor 1, set_divisors).
+    divisors: u32,
     /// Streams the last setup_vertices uploaded from guest memory (a flat draw needs one).
     uploaded_streams: usize,
     /// The size of the render target drawn to now.
@@ -454,6 +456,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             ibuf,
             samplers,
             enabled: 0,
+            divisors: 0,
             uploaded_streams: 0,
             rt_size: (w, h),
             frame: Vec::new(),
@@ -2044,7 +2047,10 @@ impl Backend {
         let mut uploaded: HashMap<u32, (u32, u32)> = HashMap::default();
         let mut uploaded_bytes = 0;
         let _ = elems;
+        let instances = instance_count(st, d);
+        let mut steps = 0u32;
         for &(loc, e) in locations {
+            let per_instance = instance_stream(st, d, e.stream);
             let (addr, stride) = if let Some((data, stride)) = d.up {
                 if e.stream != 0 {
                     continue;
@@ -2065,9 +2071,15 @@ impl Backend {
             let entry = match uploaded.get(&e.stream) {
                 Some(&entry) => entry,
                 None => {
-                    // The bytes of vertices first..first+count of this stream.
+                    // The bytes of vertices first..first+count of this stream (an instance
+                    // stream: its `instances` elements from its offset).
                     // In u64: a count or StartVertex of the program's that overflows is past
                     // the guest memory, like any other range it doesn't hold.
+                    let (first, count) = if per_instance {
+                        (0, instances)
+                    } else {
+                        (first, count)
+                    };
                     let start =
                         (addr as u64).saturating_add((first as u64).saturating_mul(stride as u64));
                     let len = (count as u64).saturating_mul(stride.max(1) as u64);
@@ -2108,6 +2120,9 @@ impl Backend {
                 gl.vertex_attrib_pointer_f32(loc, size, ty, norm, entry.1 as i32, e.offset as i32);
             }
             want |= 1 << loc;
+            if per_instance {
+                steps |= 1 << loc;
+            }
         }
         for loc in 0..16 {
             if self.enabled & (1 << loc) != 0 && want & (1 << loc) == 0 {
@@ -2115,6 +2130,7 @@ impl Backend {
             }
         }
         self.enabled = want;
+        self.set_divisors(steps);
         self.count_upload(uploaded_bytes);
         self.uploaded_streams = uploaded.len();
         want & 1 != 0 || !locations.is_empty()
@@ -2216,6 +2232,33 @@ impl Backend {
         Some(buf)
     }
 
+    // provenance: wine-informed dlls/wined3d/context_gl.c wined3d_context_gl_draw_primitive_arrays
+    /// glDrawElements, or glDrawElementsInstanced for more than one instance (Wine draws one
+    /// instance alike for a count of 0 or 1).
+    fn draw_elements(&self, mode: u32, count: u32, ty: u32, offset: u32, instances: u32) {
+        let gl = &self.r.gl;
+        unsafe {
+            if instances > 1 {
+                gl.draw_elements_instanced(mode, count as i32, ty, offset as i32, instances as i32);
+            } else {
+                gl.draw_elements(mode, count as i32, ty, offset as i32);
+            }
+        }
+    }
+
+    // provenance: wine-informed dlls/wined3d/context_gl.c wined3d_context_gl_load_numbered_arrays
+    /// The attribute arrays' divisors (VAO state): 1 for the locations in `steps` (instance
+    /// streams), 0 for the others.
+    fn set_divisors(&mut self, steps: u32) {
+        let gl = &self.r.gl;
+        for loc in 0..16u32 {
+            if (self.divisors ^ steps) & (1 << loc) != 0 {
+                unsafe { gl.vertex_attrib_divisor(loc, (steps >> loc) & 1) };
+            }
+        }
+        self.divisors = steps;
+    }
+
     /// Draw from the vertex and index buffers kept in GL buffers (sync_buffer), the base
     /// vertex folded into the attribute offsets (WebGL2 has no base-vertex draws). False if
     /// the draw doesn't qualify: user pointers, buffers in system memory (which the program
@@ -2259,11 +2302,15 @@ impl Backend {
                 0x1402 | 0x1403 | 0x140b => 2, // SHORT, UNSIGNED_SHORT, HALF_FLOAT
                 _ => 4,
             };
-            let at = offset as u64 + base as u64 * stride as u64 + e.offset as u64;
+            // An instance stream isn't offset by the base vertex (wined3d: GL's base vertex
+            // doesn't move instanced arrays).
+            let per_instance = instance_stream(st, d, e.stream);
+            let step = if per_instance { 0 } else { base as u64 };
+            let at = offset as u64 + step * stride as u64 + e.offset as u64;
             if at % unit != 0 || stride as u64 % unit != 0 || at > i32::MAX as u64 {
                 return false;
             }
-            attribs.push((loc, e, vb, at as u32, stride));
+            attribs.push((loc, e, vb, at as u32, stride, per_instance));
         }
         if attribs.is_empty() {
             return false;
@@ -2282,6 +2329,8 @@ impl Backend {
         };
         unsafe { self.r.gl.bind_vertex_array(Some(self.vao)) };
         let mut want = 0u32;
+        let instances = instance_count(st, d);
+        let mut steps = 0u32;
         // The vertices the draw reads: indexed, the range it declares (MinVertexIndex and
         // NumVertices, from its base vertex; all of the buffer if it declares none).
         let (first, count) = match d.indexed {
@@ -2289,17 +2338,25 @@ impl Backend {
             Some(_) => (0, u32::MAX as u64),
             None => (0, verts as u64),
         };
-        for &(loc, e, vb, at, stride) in &attribs {
+        for &(loc, e, vb, at, stride, per_instance) in &attribs {
             // `at` is the attribute's address in the buffer for vertex `base` (indexed) or 0;
-            // the draw reads whole vertices from there (`d.start` on for draw_arrays).
+            // the draw reads whole vertices from there (`d.start` on for draw_arrays), an
+            // instance stream its `instances` elements.
             let vertex0 = (at - e.offset) as u64;
-            let skip = if d.indexed.is_some() {
+            let skip = if per_instance {
+                0
+            } else if d.indexed.is_some() {
                 first
             } else {
                 d.start as u64
             };
+            let n = if per_instance {
+                instances as u64
+            } else {
+                count
+            };
             let start = (vertex0 + skip * stride as u64).min(u32::MAX as u64);
-            let len = (count * stride as u64).min(u32::MAX as u64);
+            let len = (n * stride as u64).min(u32::MAX as u64);
             let Some(buf) = self.sync_buffer(ctx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
             else {
                 return false;
@@ -2320,6 +2377,9 @@ impl Backend {
                 }
             }
             want |= 1 << loc;
+            if per_instance {
+                steps |= 1 << loc;
+            }
         }
         let gl = &self.r.gl;
         for loc in 0..16 {
@@ -2328,6 +2388,7 @@ impl Backend {
             }
         }
         self.enabled = want;
+        self.set_divisors(steps);
         match index {
             None if crate::bot::draws_skipped() => {}
             None => unsafe { self.r.gl.draw_arrays(mode, d.start, verts as i32) },
@@ -2346,11 +2407,7 @@ impl Backend {
                 }
                 let ty = if wide { UNSIGNED_INT } else { UNSIGNED_SHORT };
                 if !crate::bot::draws_skipped() {
-                    unsafe {
-                        self.r
-                            .gl
-                            .draw_elements(mode, verts as i32, ty, offset as i32)
-                    };
+                    self.draw_elements(mode, verts, ty, offset, instances);
                 }
             }
         }
@@ -2697,14 +2754,10 @@ impl Backend {
                 unsafe {
                     gl.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(self.ibuf));
                     gl.buffer_data_u8_slice(ELEMENT_ARRAY_BUFFER, &idx, STREAM_DRAW);
-                    if !crate::bot::draws_skipped() {
-                        gl.draw_elements(
-                            mode,
-                            verts as i32,
-                            if wide { UNSIGNED_INT } else { UNSIGNED_SHORT },
-                            0,
-                        );
-                    }
+                }
+                if !crate::bot::draws_skipped() {
+                    let ty = if wide { UNSIGNED_INT } else { UNSIGNED_SHORT };
+                    self.draw_elements(mode, verts, ty, 0, instance_count(st, d));
                 }
             }
         }
@@ -2977,6 +3030,29 @@ pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
 }
 
 // ---- Entry points for the device (d3d9 mod.rs), with the device state locked.
+
+// provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive
+/// Hardware instancing (SetStreamSourceFreq): the instances a draw draws. An indexed draw
+/// (DrawIndexedPrimitive, DrawIndexedPrimitiveUP) draws stream 0's frequency of them, whatever
+/// stream 0's flags (Wine passes streams[0].frequency as the instance count; 0 and 1 draw
+/// once); a plain draw draws one (Wine passes 0).
+fn instance_count(st: &State, d: &Draw) -> u32 {
+    if d.indexed.is_none() {
+        return 1;
+    }
+    (st.stream_freq[0] & 0x7f_ffff).max(1)
+}
+
+// provenance: wine-informed dlls/wined3d/context.c wined3d_stream_info_from_declaration
+/// Whether stream `stream` steps once per instance (D3DSTREAMSOURCE_INSTANCEDATA): its
+/// attributes take divisor 1 in every draw from the streams, a plain draw reading instance 0.
+fn instance_stream(st: &State, d: &Draw, stream: u32) -> bool {
+    d.up.is_none()
+        && st
+            .stream_freq
+            .get(stream as usize)
+            .is_some_and(|f| f & super::STREAMSOURCE_INSTANCEDATA != 0)
+}
 
 pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
     with_cache(ctx, |b| {
