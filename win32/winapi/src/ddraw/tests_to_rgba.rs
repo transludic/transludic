@@ -345,9 +345,9 @@ fn frame_is_to_rgba_in_a_reused_buffer() {
                 assert!(pitch as usize > row, "{bits}: pitch {pitch}");
                 let fill = rng.bytes(pitch as usize * h as usize);
                 crate::guest::write_bytes(&mut ctx.memory, p, &fill);
-                let packed: Vec<u8> = fill
-                    .chunks(pitch as usize)
-                    .flat_map(|r| r[..row].iter().copied())
+                // Each row's first `row` bytes, at a stride of pitch (non-zero: above).
+                let packed: Vec<u8> = (0..h as usize)
+                    .flat_map(|y| fill[y * pitch as usize..][..row].iter().copied())
                     .collect();
                 let want = old_to_rgba(&packed, bpp, r, g, b);
                 let (surf, _) = surface_of(s).expect("surface");
