@@ -1752,6 +1752,16 @@ pub(crate) fn test_register_waiter(tid: u32, h: HANDLE) {
     }
 }
 
+/// Tests: the threads registered as blocked waiters on event `h` (Event::waiters), in the order
+/// they blocked. A test orders its threads by this instead of a Sleep (issue 2133).
+#[cfg(test)]
+pub(crate) fn test_event_waiters(h: HANDLE) -> Vec<u32> {
+    match lock().objects.get(h) {
+        Some(Object::Event(e)) => e.waiters.clone(),
+        _ => Vec::new(),
+    }
+}
+
 /// Tests: whether event `h` handed thread `tid` a grant (taken).
 #[cfg(test)]
 pub(crate) fn test_take_grant(tid: u32, h: HANDLE) -> bool {

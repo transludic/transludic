@@ -4,7 +4,7 @@
 //! mode) keeps the null-page check and leaves the VGA window to the ordinary path.
 
 #[allow(unused_imports)]
-use super::isa::{locked_step, step};
+use super::isa::{locked_step_any as locked_step, step};
 #[allow(unused_imports)]
 use crate::{CPU, Context, Memory};
 

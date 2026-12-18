@@ -455,7 +455,13 @@ impl Pit {
                 let c = self.count2(now);
                 self.ch2.read(c)
             }
-            // The control port is write-only; channel 1 isn't emulated.
+            // The control word register can't be read: the 8254 datasheet's read/write summary
+            // (Table 1) makes a read with A1 A0 = 11 a no-operation that leaves the data bus
+            // 3-stated, and an undriven PC bus reads all ones. Nothing changes: no latch, status
+            // or read/write flip-flop of a counter. (The read-back command is a write here.)
+            // provenance: clean Intel 8254 datasheet (231164) Table 1, Read/Write Operations Summary
+            0x43 => 0xff,
+            // Channel 1 (DRAM refresh) isn't emulated.
             _ => {
                 todo_once(format!("pit: read of port {port:02x}h"));
                 0xff

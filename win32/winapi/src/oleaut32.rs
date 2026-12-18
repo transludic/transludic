@@ -14,6 +14,10 @@ pub use safearray::*;
 #[path = "oleaut32/tests_safearray.rs"]
 mod tests_safearray;
 
+#[cfg(test)]
+#[path = "oleaut32/tests_safearray_copy.rs"]
+mod tests_safearray_copy;
+
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
 /// 1121: it was a no-op, so every BSTR leaked.
@@ -312,8 +316,8 @@ fn valid_vartype(vt: u16) -> bool {
 /// VariantCopy (ordinal 10): DISP_E_BADVARTYPE for an invalid source type (or VT_CLSID); the
 /// same VARIANT is S_OK; otherwise the destination is cleared (an invalid destination type,
 /// or a clear that fails such as a locked array's, is returned) and gets a shallow copy, then a BSTR is copied into a new string and an
-/// interface AddRef'd. By reference, nothing more. Arrays and records aren't copied (no
-/// SafeArrayCopy or IRecordInfo here): refused, logged, the destination left VT_EMPTY.
+/// interface AddRef'd and an array deep-copied by SafeArrayCopy. By reference, nothing more.
+/// Records aren't copied (no IRecordInfo here): refused, logged, the destination left VT_EMPTY.
 // provenance: wine-informed dlls/oleaut32/variant.c VariantCopy
 // Wine: dlls/oleaut32/variant.c VariantCopy, VariantClear (VARIANT_ValidateType first)
 #[win32_derive::dllexport]
@@ -388,11 +392,13 @@ pub fn ordinal10(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
             }
             0
         }
-        _ if vt == VT_RECORD || vt & VT_ARRAY != 0 => {
+        // Wine: variant.c VariantCopy (V_ISARRAY: SafeArrayCopy into V_ARRAY(pvargDest)).
+        _ if vt & VT_ARRAY != 0 => SafeArrayCopy(ctx, value, pvargDest.wrapping_add(8)),
+        VT_RECORD => {
             crate::faked::faked!(
                 kind: "refused",
                 "oleaut32",
-                "VariantCopy: an array or record isn't copied (no SafeArrayCopy/IRecordInfo): E_NOTIMPL, the destination VT_EMPTY"
+                "VariantCopy: a record isn't copied (no IRecordInfo::GetSize/RecordCopy): E_NOTIMPL, the destination VT_EMPTY"
             );
             crate::guest::write_user(&mut ctx.memory, pvargDest, &0u16.to_le_bytes());
             E_NOTIMPL

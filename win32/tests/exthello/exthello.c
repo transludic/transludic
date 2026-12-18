@@ -6,7 +6,8 @@
  *   WSAStartup 0
  *   WSAGetLastError 10050
  *   done
- * (winapi's own WSAStartup returns 10091, WSASYSNOTREADY.) No C runtime: kernel32 only. */
+ * (winapi's own WSAStartup returns 0 too, its null network; 10091, WSASYSNOTREADY, with
+ * THESEUS_NET=off.) No C runtime: kernel32 only. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 

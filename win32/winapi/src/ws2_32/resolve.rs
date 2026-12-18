@@ -1,6 +1,6 @@
 //! ws2_32's address and service database lookups (gethostbyaddr, getservbyname, getservbyport),
-//! which Crysis imports through wsock32. Winsock never starts here (WSAStartup is refused, see
-//! ws2_32.rs), and Microsoft documents WSANOTINITIALISED for each of these before a successful
+//! which Crysis imports through wsock32. ws2_32's own WSAStartup is refused (see ws2_32.rs;
+//! wsock32's null network answers these itself while it runs), and Microsoft documents WSANOTINITIALISED for each of these before a successful
 //! WSAStartup, so each returns NULL with that last error, as gethostbyname and getaddrinfo do.
 //! Wine has no num_startup check in these three: it looks the address up and reads the services
 //! file without WSAStartup. Each is therefore registered as faked.

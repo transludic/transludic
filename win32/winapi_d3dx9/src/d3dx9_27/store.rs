@@ -9,7 +9,11 @@
 //!   layer as the game's own files, so it works in the browser from the per-user game files.
 //! - THESEUS_FX_CAPTURE=<host dir> (native only) saves what an ingest needs for each compile:
 //!   `<key>.fx` (the source), `<key>.txt` (defines and flags) and the files it includes, under
-//!   `inc/` by lower-cased name, read through the game's ID3DXInclude.
+//!   `inc/` by lower-cased name (an `include-collision <name>` line when inc/ already holds
+//!   another file by that name), read through the game's ID3DXInclude, or, for
+//!   D3DXCompileShaderFromFileA with none, from the including file's directory as D3DX's
+//!   file-system include does. (D3DXCreateEffectFromFileA with none records no includes.)
+//!   Failures are logged; "captured" is logged only once both files are written.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
@@ -200,6 +204,17 @@ fn call_open(
     v
 }
 
+/// Where a capture finds a compile's includes (as the D3DX call would).
+#[derive(Clone, Copy, Debug)]
+pub enum IncludeFrom<'a> {
+    /// The game's ID3DXInclude. 0: none (an in-memory call with a NULL include: D3DX passes
+    /// NULL on, so an `#include` fails there too and nothing is recorded).
+    Guest(u32),
+    /// A FromFile call with a NULL include: D3DX's file-system include
+    /// (d3dx_include_from_file), the main file being this guest path.
+    File(&'a str),
+}
+
 /// THESEUS_FX_CAPTURE: save a compile's source, defines, flags and includes.
 #[cfg(not(target_family = "wasm"))]
 pub fn capture(
@@ -210,40 +225,225 @@ pub fn capture(
     flags: u32,
     include: u32,
 ) {
+    capture_meta(
+        ctx,
+        key,
+        source,
+        defines,
+        flags,
+        IncludeFrom::Guest(include),
+        None,
+    );
+}
+
+/// THESEUS_FX_CAPTURE for a shader compile (`.cso`): also its function and profile, so
+/// tools/shadercap/replay.py can recompile it with the game's own d3dx9 under Wine. A NULL
+/// function or profile is a bare `function`/`profile` line, "" is `function ` (one space).
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+pub fn capture_shader(
+    ctx: &mut Context,
+    key: &str,
+    source: &[u8],
+    defines: &[(String, String)],
+    flags: u32,
+    function: Option<&str>,
+    profile: Option<&str>,
+    inc: IncludeFrom,
+) {
+    capture_meta(
+        ctx,
+        key,
+        source,
+        defines,
+        flags,
+        inc,
+        Some((function, profile)),
+    );
+}
+
+/// The file d3dx_include_from_file opens for `name` included from `parent`: the parent's
+/// path up to its last '\\', then the name with '/' turned into '\\' (deusex-web
+/// tools/shadercap/shim/shadercap.c fs_open does the same).
+// provenance: wine-informed dlls/d3dx9_36/shader.c d3dx_include_from_file_open
+#[cfg(not(target_family = "wasm"))]
+fn from_file_path(parent: &str, name: &str) -> String {
+    let dir = parent
+        .rfind('\\')
+        .and_then(|i| parent.get(..=i))
+        .unwrap_or("");
+    format!("{dir}{}", name.replace('/', "\\"))
+}
+
+/// The capture is read back a line at a time (replay.py reads in text mode, where '\r' ends a
+/// line too), so a string holding either can't be written.
+#[cfg(not(target_family = "wasm"))]
+fn one_line(s: &str) -> bool {
+    !s.contains(['\n', '\r'])
+}
+
+/// capture/capture_shader's work: true when both `<key>.fx` and `<key>.txt` were written.
+/// Every failure is logged; an include that can't be read or saved is logged but still
+/// recorded by name (so replay.py skips the request and says why).
+#[cfg(not(target_family = "wasm"))]
+fn capture_meta(
+    ctx: &mut Context,
+    key: &str,
+    source: &[u8],
+    defines: &[(String, String)],
+    flags: u32,
+    inc: IncludeFrom,
+    shader: Option<(Option<&str>, Option<&str>)>,
+) -> bool {
     let Ok(dir) = envvar::var("THESEUS_FX_CAPTURE") else {
-        return;
+        return false;
     };
-    let _ = std::fs::create_dir_all(format!("{dir}/inc"));
-    let _ = std::fs::write(format!("{dir}/{key}.fx"), source);
     let mut meta = format!("flags {flags:#x}\n");
-    for (n, v) in defines {
-        meta.push_str(&format!("define {n}={v}\n"));
-    }
-    if include != 0 {
-        let mut todo = includes(source);
-        let mut seen = std::collections::HashSet::new();
-        while let Some(name) = todo.pop() {
-            let lower = name.to_ascii_lowercase();
-            if !seen.insert(lower.clone()) {
-                continue;
-            }
-            meta.push_str(&format!("include {name}\n"));
-            let path = format!(
-                "{dir}/inc/{}",
-                lower.rsplit(['/', '\\']).next().unwrap_or(&lower)
-            );
-            if let Some(data) = open_include(ctx, include, name.as_bytes()) {
-                todo.extend(includes(&data));
-                let _ = std::fs::write(path, data);
+    if let Some((function, profile)) = shader {
+        for (word, s) in [("function", function), ("profile", profile)] {
+            match s {
+                None => meta.push_str(&format!("{word}\n")),
+                Some(s) if one_line(s) => meta.push_str(&format!("{word} {s}\n")),
+                Some(s) => {
+                    log::warn!("d3dx: capture {key}: not captured, line break in the {word} {s:?}");
+                    return false;
+                }
             }
         }
     }
-    let _ = std::fs::write(format!("{dir}/{key}.txt"), meta);
-    log::info!("d3dx: captured effect {key}");
+    for (n, v) in defines {
+        if !one_line(n) || !one_line(v) {
+            log::warn!("d3dx: capture {key}: not captured, line break in the define {n:?}={v:?}");
+            return false;
+        }
+        meta.push_str(&format!("define {n}={v}\n"));
+    }
+    let inc_dir = format!("{dir}/inc");
+    if let Err(e) = std::fs::create_dir_all(&inc_dir) {
+        log::warn!("d3dx: capture {key}: can't create {inc_dir}: {e}");
+    }
+    // (name, the path of the file that includes it: IncludeFrom::File only)
+    let mut todo: Vec<(String, String)> = match inc {
+        IncludeFrom::Guest(0) => Vec::new(),
+        IncludeFrom::Guest(_) => includes(source)
+            .into_iter()
+            .map(|n| (n, String::new()))
+            .collect(),
+        IncludeFrom::File(main) => {
+            let main = main.replace('/', "\\");
+            includes(source)
+                .into_iter()
+                .map(|n| (n, main.clone()))
+                .collect()
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut walked = 0usize;
+    while let Some((name, parent)) = todo.pop() {
+        if !one_line(&name) {
+            log::warn!("d3dx: capture {key}: not captured, line break in the include {name:?}");
+            return false;
+        }
+        let (data, path) = match inc {
+            IncludeFrom::Guest(include) => {
+                if !seen.insert(name.to_ascii_lowercase()) {
+                    continue;
+                }
+                (open_include(ctx, include, name.as_bytes()), String::new())
+            }
+            IncludeFrom::File(_) => {
+                let path = from_file_path(&parent, &name);
+                // Seen by the file it resolves to (".." applied), not by its text: a cycle
+                // through ".." (a.h -> sub/x.h -> ../a.h) spells each visit differently.
+                let host = kernel32::resolve_path(&path);
+                if !seen.insert(host.to_string_lossy().to_ascii_lowercase()) {
+                    continue;
+                }
+                (host::fs::read(&host).ok(), path)
+            }
+        };
+        walked = walked.saturating_add(1);
+        if walked > MAX_INCLUDES {
+            log::warn!(
+                "d3dx: capture {key}: more than {MAX_INCLUDES} includes; {name} and the rest not recorded"
+            );
+            meta.push_str(&format!("include {name}\n"));
+            break;
+        }
+        meta.push_str(&format!("include {name}\n"));
+        let Some(data) = data else {
+            log::warn!("d3dx: capture {key}: include {name} not read; recorded by name only");
+            continue;
+        };
+        todo.extend(includes(&data).into_iter().map(|n| (n, path.clone())));
+        if !save_include(key, &inc_dir, &name, &data) {
+            // inc/ holds another file under this name: the ingest would build against it.
+            meta.push_str(&format!("include-collision {name}\n"));
+        }
+    }
+    let fx = format!("{dir}/{key}.fx");
+    if let Err(e) = std::fs::write(&fx, source) {
+        log::warn!("d3dx: capture {key}: can't write {fx}: {e}");
+        return false;
+    }
+    let txt = format!("{dir}/{key}.txt");
+    if let Err(e) = std::fs::write(&txt, meta) {
+        log::warn!("d3dx: capture {key}: can't write {txt}: {e}");
+        return false;
+    }
+    log::info!("d3dx: captured compile {key}");
+    true
+}
+
+/// A capture's bound on the includes it walks (a backstop: a walk ends anyway, each file once).
+#[cfg(not(target_family = "wasm"))]
+const MAX_INCLUDES: usize = 256;
+
+/// An include's bytes as `inc/<its lower-cased file name>` (the name an ingest's include path
+/// finds). False: a different file is already there under that name (a collision: logged,
+/// the first one kept, and the caller marks it in the .txt).
+#[cfg(not(target_family = "wasm"))]
+fn save_include(key: &str, inc_dir: &str, name: &str, data: &[u8]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    if matches!(base, "" | "." | "..") {
+        log::warn!("d3dx: capture {key}: include {name} has no file name; not saved");
+        return true;
+    }
+    let path = format!("{inc_dir}/{base}");
+    match std::fs::read(&path) {
+        Ok(old) if old == data => true,
+        Ok(_) => {
+            log::warn!(
+                "d3dx: capture {key}: include {name}: {path} already holds a different file (name collision); kept the first"
+            );
+            false
+        }
+        Err(_) => {
+            if let Err(e) = std::fs::write(&path, data) {
+                log::warn!("d3dx: capture {key}: can't write {path}: {e}");
+            }
+            true
+        }
+    }
 }
 
 #[cfg(target_family = "wasm")]
 pub fn capture(_: &mut Context, _: &str, _: &[u8], _: &[(String, String)], _: u32, _: u32) {}
+
+#[cfg(target_family = "wasm")]
+#[allow(clippy::too_many_arguments)]
+pub fn capture_shader(
+    _: &mut Context,
+    _: &str,
+    _: &[u8],
+    _: &[(String, String)],
+    _: u32,
+    _: Option<&str>,
+    _: Option<&str>,
+    _: IncludeFrom,
+) {
+}
 
 #[cfg(test)]
 mod tests {

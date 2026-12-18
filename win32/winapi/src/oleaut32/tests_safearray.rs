@@ -7,7 +7,9 @@
 //! SafeArrayCreateEx here) by a check that a program-built record array is refused (faked!).
 
 use super::*;
-use crate::test_util::{CALLBACK_1, CALLBACK_3, ON_CALLBACK, context_with, in_own_process};
+use crate::test_util::{
+    CALLBACK_1, CALLBACK_2, CALLBACK_3, ON_CALLBACK, context_with, in_own_process,
+};
 
 const S_OK: u32 = 0;
 const E_INVALIDARG: u32 = 0x8007_0057;
@@ -26,19 +28,19 @@ const VT_CLSID: u16 = 72;
 
 // Scratch guest memory, clear of the test callbacks (0x1100..0x2900) and the stack (below
 // 0x8000); the heap from 0x10000.
-const SAB: u32 = 0x9000;
-const IDX: u32 = 0x9100;
-const VAL: u32 = 0x9200;
-const OUT: u32 = 0x9300;
+pub(super) const SAB: u32 = 0x9000;
+pub(super) const IDX: u32 = 0x9100;
+pub(super) const VAL: u32 = 0x9200;
+pub(super) const OUT: u32 = 0x9300;
 
-fn setup() -> Context {
+pub(super) fn setup() -> Context {
     let ctx = context_with(0x40000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x30000);
     ctx
 }
 
-fn set_bounds(ctx: &mut Context, b: &[(u32, i32)]) {
+pub(super) fn set_bounds(ctx: &mut Context, b: &[(u32, i32)]) {
     for (i, &(c, l)) in b.iter().enumerate() {
         ctx.memory.write::<u32>(SAB + 8 * i as u32, c);
         ctx.memory.write::<i32>(SAB + 8 * i as u32 + 4, l);
@@ -377,19 +379,34 @@ fn get_put_element_bstr_as_wine() {
 
 /// A guest IUnknown whose AddRef and Release are both CALLBACK_1 (the only one-argument stdcall
 /// test callback): the calls are counted, and which method each was follows from Wine's order.
-fn unknown_object(ctx: &mut Context) -> (u32, std::rc::Rc<std::cell::RefCell<Vec<u32>>>) {
+/// Which IUnknown method ran, and on which object.
+pub(super) type Calls = std::rc::Rc<std::cell::RefCell<Vec<(&'static str, u32)>>>;
+
+/// A guest IUnknown whose QueryInterface, AddRef and Release are distinct callbacks, each
+/// logged by name with its `this` (review round 2: one callback in both slots couldn't tell an
+/// AddRef from a Release).
+pub(super) fn unknown_object(ctx: &mut Context) -> (u32, Calls) {
     const OBJ: u32 = 0x9500;
     const VTBL: u32 = 0x9600;
     ctx.memory.write::<u32>(OBJ, VTBL);
-    for (i, f) in [CALLBACK_3, CALLBACK_1, CALLBACK_1].iter().enumerate() {
+    for (i, f) in [CALLBACK_3, CALLBACK_1, CALLBACK_2].iter().enumerate() {
         ctx.memory.write::<u32>(VTBL + 4 * i as u32, *f);
     }
-    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls: Calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let c2 = calls.clone();
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
-            c2.borrow_mut()
-                .push(if addr == CALLBACK_1 { a[0] } else { 0 });
+            let which = match addr {
+                CALLBACK_1 => "AddRef",
+                CALLBACK_2 => "Release",
+                _ => "QueryInterface",
+            };
+            c2.borrow_mut().push((which, a[0]));
+            // The set has one stdcall callback of one argument; Release borrows CALLBACK_2,
+            // which pops two, so it gives one slot back here (Release takes only `this`).
+            if addr == CALLBACK_2 {
+                ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(4);
+            }
             ctx.cpu.regs.eax = 1;
         }))
     });
@@ -412,21 +429,32 @@ fn get_put_element_iunknown_as_wine() {
             assert_eq!(ctx.memory.read::<u32>(sa + 4), 4, "LPUNKNOWN size");
             ctx.memory.write::<i32>(IDX, 1);
             assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, obj), S_OK);
-            assert_eq!(*calls.borrow(), [obj], "AddRef'd by Put");
+            assert_eq!(*calls.borrow(), [("AddRef", obj)], "AddRef'd by Put");
             ctx.memory.write::<u32>(OUT, 0);
             assert_eq!(SafeArrayGetElement(&mut ctx, sa, IDX, OUT), S_OK);
             assert_eq!(calls.borrow().len(), 2, "AddRef'd by Get");
             assert_eq!(ctx.memory.read::<u32>(OUT), obj);
             assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, obj), S_OK);
             assert_eq!(calls.borrow().len(), 4, "new AddRef'd, old Released");
+            assert_eq!(
+                calls.borrow()[1..],
+                [("AddRef", obj), ("AddRef", obj), ("Release", obj)],
+                "Get AddRefs; a Put over a stored one AddRefs the new, then Releases the old"
+            );
             // NULL replaces it: only the old one Released.
             assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, 0), S_OK);
             assert_eq!(calls.borrow().len(), 5);
+            assert_eq!(
+                calls.borrow()[4],
+                ("Release", obj),
+                "only the old one Released"
+            );
             assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, obj), S_OK);
             assert_eq!(calls.borrow().len(), 6);
             assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
             assert_eq!(calls.borrow().len(), 7, "Released by Destroy");
-            assert!(calls.borrow().iter().all(|&t| t == obj));
+            assert_eq!(calls.borrow()[6], ("Release", obj), "Released by Destroy");
+            assert!(calls.borrow().iter().all(|&(_, t)| t == obj));
         },
     );
 }
@@ -499,7 +527,7 @@ fn record_array_refused_as_faked() {
             set_bounds(&mut ctx, &[(1, 0)]);
             let sa = SafeArrayCreate(&mut ctx, VT_UI1, 1, SAB);
             assert_ne!(sa, 0);
-            ctx.memory.write::<u16>(sa + 2, 0x20); // FADF_RECORD
+            ctx.memory.write::<u16>(sa + 2, 0x20); // FADF_RECORD (its VARTYPE still at sa-4)
             ctx.memory.write::<i32>(IDX, 0);
             assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, VAL), 0x8000_4001);
             assert_eq!(SafeArrayGetElement(&mut ctx, sa, IDX, OUT), 0x8000_4001);
@@ -509,7 +537,19 @@ fn record_array_refused_as_faked() {
                     .any(|(_, area, what, _)| *area == "oleaut32"
                         && what.starts_with("SafeArray: a VT_RECORD array"))
             );
+            // The VARTYPE at sa-4 isn't Released as an IRecordInfo.
             assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "oleaut32"
+                        && what.starts_with("SafeArray: a record array's psa-4 DWORD"))
+            );
+            assert!(
+                !crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, _, what, _)| what.starts_with("a COM object whose vtable"))
+            );
         },
     );
 }
@@ -527,14 +567,14 @@ fn variant_init_clear_by_name() {
 }
 
 /// Whether the process heap block at `addr` is allocated now.
-fn live(ctx: &Context, addr: u32) -> bool {
+pub(super) fn live(ctx: &Context, addr: u32) -> bool {
     crate::kernel32::lock()
         .process_heap
         .is_live(&ctx.memory, addr)
 }
 
 /// A BSTR of "Test" (SysAllocString), for the element tests.
-fn test_bstr(ctx: &mut Context) -> u32 {
+pub(super) fn test_bstr(ctx: &mut Context) -> u32 {
     ctx.memory
         .write::<[u8; 10]>(0x9400, [b'T', 0, b'e', 0, b's', 0, b't', 0, 0, 0]);
     let b = super::ordinal2(ctx, 0x9400);
@@ -561,9 +601,13 @@ fn variant_element_interface_released_on_destroy() {
             ctx.memory
                 .write::<[u32; 4]>(VAL, [u32::from(VT_UNKNOWN), 0, obj, 0]);
             assert_eq!(SafeArrayPutElement(&mut ctx, sa, IDX, VAL), S_OK);
-            assert_eq!(*calls.borrow(), [obj], "AddRef'd by Put");
+            assert_eq!(*calls.borrow(), [("AddRef", obj)], "AddRef'd by Put");
             assert_eq!(SafeArrayDestroy(&mut ctx, sa), S_OK);
-            assert_eq!(*calls.borrow(), [obj, obj], "Released by Destroy");
+            assert_eq!(
+                *calls.borrow(),
+                [("AddRef", obj), ("Release", obj)],
+                "Released by Destroy"
+            );
         },
     );
 }
@@ -596,6 +640,7 @@ fn variant_clear_destroys_array_releases_interface() {
             assert!(!live(&ctx, sa - 16), "descriptor freed");
             assert!(!live(&ctx, data), "data freed");
             assert_eq!(calls.borrow().len(), 2, "the element Released");
+            assert_eq!(calls.borrow()[1], ("Release", obj));
 
             // A locked array: SafeArrayDestroy's DISP_E_ARRAYISLOCKED, still VT_EMPTY.
             let sa = SafeArrayCreate(&mut ctx, VT_I4, 1, SAB);
@@ -611,6 +656,7 @@ fn variant_clear_destroys_array_releases_interface() {
                 .write::<[u32; 4]>(VAL, [u32::from(VT_UNKNOWN), 0, obj, 0]);
             assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
             assert_eq!(calls.borrow().len(), 3);
+            assert_eq!(calls.borrow()[2], ("Release", obj));
             ctx.memory
                 .write::<[u32; 4]>(VAL, [0x4000 | u32::from(VT_UNKNOWN), 0, OUT, 0]);
             assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
@@ -677,7 +723,7 @@ fn destroy_clears_variant_elements() {
 }
 
 /// A vector's elements are cleared on SafeArrayDestroy (through SafeArrayDestroyData, which
-/// then marks the data deleted), and SafeArrayDestroyDescriptor clears a vector's elements
+/// then sets pvData NULL and clears FADF_CREATEVECTOR, as Windows), and SafeArrayDestroyDescriptor clears a vector's elements
 /// itself when the data wasn't destroyed first. Wine: safearray.c SafeArrayDestroyDescriptor
 /// (FADF_CREATEVECTOR && !FADF_DATADELETED: SAFEARRAY_DestroyData).
 #[test]
@@ -701,7 +747,10 @@ fn destroy_clears_vector_elements() {
             let stored = ctx.memory.read::<u32>(sa + 24);
             assert!(stored != 0 && live(&ctx, stored - 4));
             let d = super::safearray::desc(&ctx, "test", sa).unwrap();
-            assert_eq!(super::safearray::destroy_descriptor(&mut ctx, sa, d), S_OK);
+            assert_eq!(
+                super::safearray::destroy_descriptor(&mut ctx, "test", sa, d),
+                S_OK
+            );
             assert!(
                 !live(&ctx, stored - 4),
                 "vector element freed by DestroyDescriptor"

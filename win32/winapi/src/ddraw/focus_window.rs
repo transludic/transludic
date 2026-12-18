@@ -171,7 +171,7 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
                 crate::faked::faked!(
                     kind: "differs",
                     "ddraw",
-                    "the host page's focus loss and return keep an exclusive window's device: no display mode restore, minimize or lost surfaces (Windows: the application taking the foreground takes the screen; the page's game stays on it, deusex-web issue 1858)"
+                    "the host page's focus loss and return keep an exclusive window's device: no display mode restore, minimize or lost surfaces (Windows: the application taking the foreground takes the screen; the page's game stays on it, issue 1858)"
                 );
             }
             WM_ACTIVATEAPP => match e.dll {
