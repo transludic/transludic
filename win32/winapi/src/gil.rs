@@ -590,7 +590,14 @@ pub fn install() {
 /// while it is suspended, as at a winapi call. (In turn mode the other threads are waiting for
 /// the turn already, where the same check stops them.)
 fn safepoint() {
-    if parallel() && !OWN.get() && !ACQUIRING.get() {
+    // Only a suspended thread stops: the others check their own count, with no lock, and run
+    // on (issue 2199: every loop head of every thread took the lock while CRI's ADX thread in
+    // Crysis sat suspended).
+    if parallel()
+        && !OWN.get()
+        && !ACQUIRING.get()
+        && crate::kernel32::own_suspended() != Some(false)
+    {
         acquire();
         release();
     }
@@ -745,7 +752,15 @@ fn others_queued() -> bool {
     TURN.lock().unwrap().others_queued()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread took the turn (or the lock).
+    pub(crate) static ACQUIRES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn acquire() {
+    #[cfg(test)]
+    ACQUIRES.set(ACQUIRES.get() + 1);
     loop {
         if parallel() {
             plock::lock();
