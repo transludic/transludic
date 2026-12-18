@@ -527,9 +527,10 @@ fn install_jit(j: &mut Option<Jit>, n: Jit) {
 }
 
 /// The thread ends without unwinding (runtime thread_exiting): drop its Jit, giving back its
-/// state slot. If a region is running on this stack (the Jit is borrowed: an `ext` builtin,
-/// ExitThread or TerminateThread's stop, ends the thread inside it), the thread never comes
-/// back to it (kernel32 parks it for good), so the slot is given back now, without the Jit.
+/// state slot. If a region is running on this stack (the Jit is borrowed: ExitThread or
+/// TerminateThread's stop reached from an `ext` builtin, or from guest code a fallback runs,
+/// such as a divide error's handler), the thread never comes back to it (kernel32 parks it for
+/// good), so the slot is given back now, without the Jit.
 fn thread_gone() {
     let _ = JIT.try_with(|j| match j.try_borrow_mut() {
         Ok(mut j) => {
