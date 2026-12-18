@@ -1235,10 +1235,12 @@ impl Jit {
         d.xmm = r.xmm;
         d.run = r.run.clone();
         d.stop = None;
+        runtime::jit_region::set(r.pc);
         let res = match r.func.call(&mut self.store, self.slot_addr as i32) {
             Ok(x) => x as u32,
             Err(e) => panic!("JIT region {:#x}: {e:?}", r.pc),
         };
+        runtime::jit_region::set(0);
         unsafe {
             std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
             ctx.cpu.flags = runtime::Flags::from_bits_retain(
