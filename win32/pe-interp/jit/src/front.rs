@@ -481,8 +481,11 @@ struct Fe<'a> {
     regs: [Option<V>; 8],
     flags: Option<V>,
     pending: Option<Pending>,
-    /// The pending computation already folded into `flags` (by its result value).
-    applied: Option<V>,
+    /// `pending` is already folded into `flags`. Set only by `cur_flags`, cleared by every new
+    /// pending computation (`set_pending`). It was the folded computation's result value, which
+    /// two computations can share (issue 2185: `cmp x, 0` folds `x - 0` to `x`, the result of
+    /// the add before it, so the add's flags stood for the cmp's).
+    applied: bool,
     /// After a fallback the state struct holds the state (else the block parameters do).
     from_state: bool,
     aff: HashMap<V, Aff>,
@@ -602,7 +605,7 @@ impl Fe<'_> {
         let Some(p) = self.pending else {
             return self.old_flags();
         };
-        if self.applied == Some(p.r) {
+        if self.applied {
             return self.old_flags();
         }
         let sb = 1u32 << (p.size * 8 - 1);
@@ -694,8 +697,14 @@ impl Fe<'_> {
         let kept = self.binc(Bin::And, old, !mask);
         let f = self.bin(Bin::Or, kept, bits);
         self.flags = Some(f);
-        self.applied = Some(p.r);
+        self.applied = true;
         f
+    }
+
+    /// A new flag computation, not yet in `flags`.
+    fn set_pending(&mut self, p: Pending) {
+        self.pending = Some(p);
+        self.applied = false;
     }
 
     /// The state as block arguments (flags materialised when `flags_live`).
@@ -779,7 +788,7 @@ impl Fe<'_> {
         self.regs = [None; 8];
         self.flags = None;
         self.pending = None;
-        self.applied = None;
+        self.applied = false;
         self.from_state = true;
         self.mem.clear();
         self.xmm = [None; 32];
@@ -1308,7 +1317,7 @@ impl Fe<'_> {
                 if !matches!(m, Cmp | Test) {
                     self.write(i, 0, size, addr, r);
                 }
-                self.pending = Some(Pending {
+                self.set_pending(Pending {
                     kind,
                     size,
                     a,
@@ -1333,7 +1342,7 @@ impl Fe<'_> {
                 };
                 self.write(i, 0, size, addr, r);
                 let kind = if m == Inc { Fk::Add } else { Fk::Sub };
-                self.pending = Some(Pending {
+                self.set_pending(Pending {
                     kind,
                     size,
                     a,
@@ -1356,7 +1365,7 @@ impl Fe<'_> {
                 let r = self.bin(Bin::Sub, a, b);
                 let r = self.mask(r, size);
                 self.write(i, 0, size, addr, r);
-                self.pending = Some(Pending {
+                self.set_pending(Pending {
                     kind: Fk::Sub,
                     size,
                     a,
@@ -1381,7 +1390,7 @@ impl Fe<'_> {
                 };
                 let r = self.mask(r, size);
                 self.write(i, 0, size, addr, r);
-                self.pending = Some(Pending {
+                self.set_pending(Pending {
                     kind: if m == Adc { Fk::Adc } else { Fk::Sbb },
                     size,
                     a,
@@ -1458,7 +1467,7 @@ impl Fe<'_> {
                 let y = self.bin(Bin::And, f, keep_old);
                 self.flags = Some(self.bin(Bin::Or, x, y));
                 self.pending = None;
-                self.applied = None;
+                self.applied = false;
             }
             Shl | Sal | Shr | Sar => {
                 // An immediate count, below the width (supported()); 0 changes nothing.
@@ -1478,7 +1487,7 @@ impl Fe<'_> {
                 };
                 let r = self.mask(r, size);
                 self.write(i, 0, size, addr, r);
-                self.pending = Some(Pending {
+                self.set_pending(Pending {
                     kind,
                     size,
                     a,
@@ -1521,7 +1530,7 @@ impl Fe<'_> {
                 let f = self.bin(Bin::Or, f, o);
                 self.flags = Some(f);
                 self.pending = None;
-                self.applied = None;
+                self.applied = false;
             }
             Imul => {
                 // The 2- and 3-operand forms (16 and 32 bits): CF = OF = signed overflow, the
@@ -1552,7 +1561,7 @@ impl Fe<'_> {
                 let f = self.bin(Bin::Or, f, o);
                 self.flags = Some(f);
                 self.pending = None;
-                self.applied = None;
+                self.applied = false;
             }
             Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets
             | Setns | Seto | Setno | Setp | Setnp => {
@@ -1633,7 +1642,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             regs: [None; 8],
             flags: None,
             pending: None,
-            applied: None,
+            applied: false,
             from_state: false,
             aff: HashMap::new(),
             mem: Vec::new(),
