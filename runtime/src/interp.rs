@@ -878,6 +878,24 @@ pub struct BlockExit {
     pub instrs: u32,
 }
 
+/// Called when a guest thread ends without unwinding (kernel32's ExitThread and TerminateThread
+/// park the host thread for good, so its thread-locals are never dropped): a hook releases
+/// what it keeps per thread (the JIT: its state slot).
+static THREAD_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_thread_exit_hook(f: fn()) {
+    THREAD_EXIT_HOOK.store(f as *mut (), Ordering::Relaxed);
+}
+
+/// The calling thread is ending without unwinding (see THREAD_EXIT_HOOK).
+pub fn thread_exiting() {
+    let p = THREAD_EXIT_HOOK.load(Ordering::Relaxed);
+    if !p.is_null() {
+        let f: fn() = unsafe { std::mem::transmute(p) };
+        f();
+    }
+}
+
 /// Called at each block head the interpreter reaches (an entry, a jump target, a call's return
 /// address): `Some` if it ran the code there itself (a JIT), `None` to interpret.
 pub type BlockHookFn = fn(&mut Context, u32) -> Option<BlockExit>;

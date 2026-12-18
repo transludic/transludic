@@ -10,7 +10,10 @@ use iced_x86::code_asm::*;
 use runtime::interp_api::{add_code_range, set_enabled};
 use runtime::{CPU, Context, Flags, Memory};
 
-use crate::{Ent, Jit, diff_run, front};
+use crate::{
+    Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, Slots, diff_run, form_region, front, hook,
+    thread_gone,
+};
 
 /// Case k is assembled at CODE + k * SPAN.
 const CODE: u32 = 0x1000;
@@ -120,7 +123,11 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
         }
         heads.push(at);
     }
-    let mut j = Jit::new(&ctx);
+    // Each run starts from the cases' own code (self-modifying cases change it).
+    let code: Vec<u8> = (0..n * SPAN)
+        .map(|o| ctx.memory.read::<u8>(CODE + o))
+        .collect();
+    let mut j = Jit::new(&ctx).expect("a state slot");
     j.log_stores = true;
     j.sync = sync;
     j.pending = heads.clone();
@@ -141,6 +148,10 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
             r.esp = STACK;
             ctx.cpu.flags = Flags::from_bits_retain(init.flags);
             ctx.memory.write::<u32>(STACK, DONE);
+            let at = h.wrapping_sub(CODE) as usize;
+            for (o, b) in code.iter().enumerate().skip(at).take(SPAN as usize) {
+                ctx.memory.write::<u8>(CODE + o as u32, *b);
+            }
             for w in 0..0x40u32 {
                 let v = VALS[(k + w as usize) % VALS.len()] ^ w.wrapping_mul(0x0101_0101);
                 ctx.memory.write::<u32>(DATA + w * 4, v);
@@ -865,7 +876,7 @@ fn queue_dedupe_and_publish() {
     let mut ctx = test_ctx(1);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
-    let mut j = Jit::new(&ctx);
+    let mut j = Jit::new(&ctx).expect("a state slot");
     j.sync = false;
     let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
     for _ in 0..hot.saturating_sub(1) {
@@ -903,7 +914,7 @@ fn queue_stale_after_capture() {
     let mut ctx = test_ctx(1);
     let (name, f) = queue_case();
     put(&mut ctx, CODE, &name, &f);
-    let mut j = Jit::new(&ctx);
+    let mut j = Jit::new(&ctx).expect("a state slot");
     j.sync = false;
     j.pending = vec![CODE];
     j.compile_batch(&ctx);
@@ -918,4 +929,330 @@ fn queue_stale_after_capture() {
     assert!(!j.same_code(&ctx, i), "stale code ran");
     ctx.memory.write::<u8>(CODE, b);
     assert!(j.same_code(&ctx, i));
+}
+
+// ---- Self-modifying code inside one region run (review round 1, blocking 1).
+
+/// A store into code the region holds, ahead of it: the interpreter runs the new bytes
+/// (the reviewer's probe; a constant address).
+#[test]
+fn smc_store_ahead() {
+    let v = vec![case("patch ahead", |a| {
+        a.mov(edx, CODE as i32)?; // BA imm32: 0..5
+        a.mov(byte_ptr(edx + 10), 0x2Ai32)?; // C6 42 0A 2A: 5..9
+        a.mov(eax, 1i32)?; // B8 01 00 00 00: 9..14, imm at 10
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// A loop that patches its own immediate through a register address (not a constant).
+#[test]
+fn smc_self_patching_loop() {
+    let v = vec![case("self-patching loop", |a| {
+        let mut top = a.create_label();
+        a.mov(ecx, 3i32)?; // B9 imm32: 0..5
+        a.mov(edx, ebx)?; // 89 DA: 5..7
+        a.and(edx, 0i32)?; // 83 E2 00: 7..10
+        a.set_label(&mut top)?;
+        a.mov(eax, 0i32)?; // B8 imm32: 10..15, imm at 11
+        a.inc(byte_ptr(edx + (CODE + 11) as i32))?;
+        a.dec(ecx)?;
+        a.jne(top)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// A callee run inline writes into its caller's code ahead of the return.
+#[test]
+fn smc_inline_callee() {
+    let v = vec![case("callee patches caller", |a| {
+        let mut f = a.create_label();
+        a.call(f)?; // E8 rel32: 0..5
+        a.mov(eax, 1i32)?; // B8 imm32: 5..10, imm at 6
+        a.ret()?;
+        a.set_label(&mut f)?;
+        a.mov(edx, ebx)?;
+        a.and(edx, 0i32)?;
+        a.mov(byte_ptr(edx + (CODE + 6) as i32), 0x2Ai32)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// A string-op fallback (movsb; the difftest can't replay rep) writes into the region's code ahead.
+#[test]
+fn smc_fallback_movsb() {
+    let v = vec![case("movsb ahead", |a| {
+        a.mov(esi, DATA as i32)?; // BE imm32: 0..5
+        a.mov(edi, (CODE + 17) as i32)?; // BF imm32: 5..10
+        a.mov(ecx, 1i32)?; // B9 imm32: 10..15
+        a.movsb()?; // A4: 15..16
+        a.mov(eax, 1i32)?; // B8 imm32: 16..21, imm at 17
+        a.ret()
+    })];
+    check(v, false);
+}
+
+/// A fallback with one memory operand (fistp, decided from its address) writes into the
+/// region's code ahead.
+#[test]
+fn smc_fallback_fistp() {
+    let v = vec![case("fistp ahead", |a| {
+        a.mov(edx, ebx)?; // 89 DA: 0..2
+        a.and(edx, 0i32)?; // 83 E2 00: 2..5
+        a.fild(dword_ptr(esi))?; // DB 06: 5..7
+        a.fistp(dword_ptr(edx + (CODE + 14) as i32))?; // DB 9A disp32: 7..13
+        a.mov(eax, 1i32)?; // B8 imm32: 13..18, imm at 14
+        a.ret()
+    })];
+    check(v, false);
+}
+
+// ---- Test gaps (review round 1).
+
+/// A callee that returns somewhere other than its call site (the ret check).
+#[test]
+fn ret_elsewhere() {
+    let v = vec![case("ret elsewhere", |a| {
+        let mut f = a.create_label();
+        a.call(f)?;
+        a.add(eax, 1i32)?; // 83 C0 01: skipped by the callee's return
+        a.ret()?;
+        a.set_label(&mut f)?;
+        a.add(dword_ptr(esp), 3i32)?;
+        a.add(ebx, eax)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// `same_code` checks every code range: a write into an inline callee's range, apart from the
+/// head's, makes the region stale.
+#[test]
+fn same_code_every_range() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    put(
+        &mut ctx,
+        CODE,
+        "two ranges",
+        &(Box::new(|a: &mut CodeAssembler| {
+            let mut f = a.create_label();
+            a.call(f)?;
+            a.ret()?;
+            a.db(&[0xCC; 32])?;
+            a.set_label(&mut f)?;
+            a.add(eax, 1i32)?;
+            a.ret()
+        }) as Asm),
+    );
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
+        panic!("not compiled");
+    };
+    let code = j.regions[i].as_ref().unwrap().run.code.clone();
+    assert!(code.len() >= 2, "one range: {code:x?}");
+    let (a, b) = (code[1].0, code[1].1[0]);
+    assert!(j.same_code(&ctx, i));
+    ctx.memory.write::<u8>(a, b ^ 0x28);
+    assert!(
+        !j.same_code(&ctx, i),
+        "a write into the second range unseen"
+    );
+    ctx.memory.write::<u8>(a, b);
+    assert!(j.same_code(&ctx, i));
+}
+
+// ---- Through `hook` (this thread's Jit).
+
+/// Make this thread's Jit (compiling in place, flushing at `flush_at` dead instances).
+fn hook_jit(ctx: &Context, flush_at: u32) {
+    JIT.with(|j| {
+        let mut n = Jit::new(ctx).expect("a state slot");
+        n.sync = true;
+        n.flush_at = flush_at;
+        *j.borrow_mut() = Some(n);
+    });
+}
+
+/// queue_case's loop through `hook` from a fresh state.
+fn hook_run(ctx: &mut Context) -> Option<runtime::interp_api::BlockExit> {
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ebx, r.ecx, r.esp) = (1, 2, 3, STACK);
+    ctx.memory.write::<u32>(STACK, DONE);
+    hook(ctx, CODE)
+}
+
+/// Enter until the head is compiled and runs.
+fn hook_until_run(ctx: &mut Context) -> bool {
+    let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
+    (0..3 * hot + 3).any(|_| hook_run(ctx).is_some())
+}
+
+fn with_jit<R>(f: impl FnOnce(&Jit) -> R) -> R {
+    JIT.with(|j| f(j.borrow().as_ref().expect("a Jit")))
+}
+
+/// Stale code through `hook`: the region is refused at entry and retired (its record and,
+/// past flush_at, its instance freed); after MAX_STALE stale entries the head is interpreted
+/// for good.
+#[test]
+fn hook_stale_retire_and_cap() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    hook_jit(&ctx, 1);
+    let b = ctx.memory.read::<u8>(CODE);
+    for round in 1..=MAX_STALE {
+        assert!(hook_until_run(&mut ctx), "round {round}: never ran");
+        with_jit(|j| assert_eq!(j.insts, 1, "round {round}: one instance"));
+        // add -> sub (opcode bit 3).
+        ctx.memory.write::<u8>(CODE, b ^ 0x28);
+        assert!(
+            hook_run(&mut ctx).is_none(),
+            "round {round}: the stale region ran"
+        );
+        with_jit(|j| {
+            assert_eq!(j.stale.get(&CODE), Some(&round));
+            assert_eq!(
+                j.regions.iter().flatten().count(),
+                0,
+                "a retired region kept"
+            );
+            assert_eq!(j.insts, 0, "its instance kept (no flush)");
+        });
+        let recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(recs.iter().all(|r| r.pc != CODE), "its record kept");
+        drop(recs);
+        ctx.memory.write::<u8>(CODE, b);
+    }
+    with_jit(|j| assert!(matches!(j.map.get(&CODE), Some(Ent::Never))));
+    assert!(!hook_until_run(&mut ctx), "compiled again past MAX_STALE");
+    JIT.with(|j| j.borrow_mut().take());
+}
+
+/// A pending interrupt: `hook` declines, so the interpreter serves it where it would.
+#[test]
+fn hook_declines_while_interrupt_pending() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    hook_jit(&ctx, 64);
+    assert!(hook_until_run(&mut ctx), "never ran");
+    runtime::interrupt::request();
+    let r = hook_run(&mut ctx);
+    runtime::interrupt::set_max_depth(u32::MAX);
+    assert!(r.is_none(), "a region ran with an interrupt pending");
+    assert!(hook_run(&mut ctx).is_some());
+    JIT.with(|j| j.borrow_mut().take());
+}
+
+// ---- State slots (review round 1, blocking 2).
+
+#[test]
+fn slots_alloc_release() {
+    let mut s = Slots::new();
+    let a = s.alloc(2).expect("first");
+    let b = s.alloc(2).expect("second");
+    assert_ne!(a, b);
+    assert_eq!(s.alloc(2), None, "past max");
+    s.release(a);
+    assert_eq!(s.alloc(2), Some(a), "a released slot is reused");
+}
+
+/// A dropped Jit (its thread gone) gives its slot back: more Jits than slots, one at a time.
+/// `thread_gone` (ExitThread: the thread never unwinds) drops this thread's.
+#[test]
+fn slots_come_back() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = test_ctx(1);
+    for k in 0..MAX_SLOTS + 8 {
+        let j = Jit::new(&ctx);
+        assert!(j.is_some(), "Jit {k}: out of state slots");
+    }
+    hook_jit(&ctx, 64);
+    thread_gone();
+    assert!(
+        JIT.with(|j| j.borrow().is_none()),
+        "thread_gone kept the Jit"
+    );
+    for k in 0..MAX_SLOTS + 8 {
+        assert!(Jit::new(&ctx).is_some(), "Jit {k} after thread_gone");
+    }
+}
+
+// ---- Compile failures (review round 1, should fix 5).
+
+/// A module that fails to build or to instantiate: its heads are interpreted, no panic.
+#[test]
+fn compile_failure_interprets() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let (name, f) = queue_case();
+    put(&mut ctx, CODE, &name, &f);
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.pending = vec![CODE];
+    let (batch, _) = j.form_batch(&ctx).expect("formed");
+    let bad = wasmtime::Module::new(crate::engine(), b"junk");
+    assert!(bad.is_err());
+    j.publish(batch, bad);
+    assert!(matches!(j.map.get(&CODE), Some(Ent::Never)));
+    assert!(j.lookup(&ctx, CODE).is_none());
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.store.data_mut().limits = wasmtime::StoreLimitsBuilder::new().instances(0).build();
+    // wasmtime reads the limits when the limiter is set.
+    j.store.limiter(|d| &mut d.limits);
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    assert!(
+        matches!(j.map.get(&CODE), Some(Ent::Never)),
+        "instantiation failure"
+    );
+}
+
+// ---- Formation reads one snapshot (review round 1, should fix 6).
+
+/// Another thread writes the code while the region forms: the bytes `same_code` keeps are the
+/// ones decoded (each chunk fetched once), so the change is seen at entry.
+#[test]
+fn form_from_one_snapshot() {
+    let (_, f) = queue_case();
+    let mut a = CodeAssembler::new(32).unwrap();
+    f(&mut a).unwrap();
+    let old = a.assemble(CODE as u64).unwrap();
+    let mut new = old.clone();
+    new[0] ^= 0x28; // add -> sub
+    let fetched = std::cell::RefCell::new(std::collections::HashMap::<u32, u32>::new());
+    let fetch = |base: u32| {
+        let mut m = fetched.borrow_mut();
+        let n = m.entry(base).or_insert(0);
+        let src = if *n == 0 { &old } else { &new };
+        *n += 1;
+        let mut c = [0xCCu8; 64];
+        for (k, x) in c.iter_mut().enumerate() {
+            if let Some(b) = (base + k as u32)
+                .checked_sub(CODE)
+                .and_then(|o| src.get(o as usize))
+            {
+                *x = *b;
+            }
+        }
+        c
+    };
+    let plain = |a: u32| (CODE..CODE + SPAN).contains(&a);
+    let (f, code) = form_region(CODE, fetch, &plain).expect("region");
+    assert_eq!(f.instrs[0].mnemonic(), iced_x86::Mnemonic::Add);
+    assert_eq!(code[0].0, CODE);
+    assert_eq!(
+        code[0].1[0], old[0],
+        "captured bytes aren't the decoded ones"
+    );
 }

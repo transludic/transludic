@@ -39,6 +39,12 @@ pub const MAX_DEPTH: usize = 3;
 /// steps, of which only a jump can go back.
 pub const EXIT_POLL: u32 = 5;
 
+/// Exit kind of a store into the region's own code (self-modifying code): the region leaves at
+/// the next instruction, which the interpreter decodes from the new bytes (the host reports it
+/// as `Next`). The region is then stale at its next entry. As interpblk does after a store into
+/// the rest of its block (runtime interp.rs `same_from`).
+pub const EXIT_SMC: u32 = 6;
+
 /// The flags the IR models (iced's bit numbering), for liveness.
 const TRACKED: u32 =
     RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::CF | RflagsBits::PF;
@@ -481,6 +487,8 @@ struct Fe<'a> {
     aff: HashMap<V, Aff>,
     /// Stores still valid for forwarding: address, size, value stored.
     mem: Vec<(Aff, u8, V)>,
+    /// The current instruction's stores (address, size), for the code check (`smc_exit`).
+    stores: Vec<(V, u8)>,
     f: &'a Formed,
     live: &'a [u32],
     bi: usize,
@@ -818,6 +826,13 @@ impl Fe<'_> {
                     // Run the callee inline: push the return address and go on there.
                     let esp = self.reg32(Register::ESP);
                     let sp = self.binc(Bin::Sub, esp, 4);
+                    // Unless the push would write the region's code: then leave as a call the
+                    // region doesn't run inline (the host pushes).
+                    if let Some(h) = self.code_hit(sp, 4) {
+                        let t = self.c(i.near_branch32());
+                        let x = self.exit(EXIT_CALL, at, n, t, frame, next);
+                        self.emit(Op::BrIf(h, Target::Out(x)));
+                    }
                     let r = self.c(next);
                     self.store(4, sp, r);
                     self.set_reg32(Register::ESP, sp);
@@ -957,7 +972,53 @@ impl Fe<'_> {
             }
         });
         self.mem.push((f, size, val));
+        self.stores.push((addr, size));
         self.emit(Op::Store { size, addr, val });
+    }
+
+    /// Whether a store of `size` bytes at `addr` may write the region's code (`Formed::ranges`),
+    /// as a value; None where it can't (a constant address outside every range).
+    fn code_hit(&mut self, addr: V, size: u8) -> Option<V> {
+        let f = self.f;
+        let k = (size.max(1) - 1) as u32;
+        let mut hit: Option<V> = None;
+        for &(a, len) in &f.ranges {
+            // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
+            let (lo, span) = (a.wrapping_sub(k), len.wrapping_add(k));
+            if let Some(x) = self.const_of(addr) {
+                if x.wrapping_sub(lo) < span {
+                    return Some(self.c(1));
+                }
+                continue;
+            }
+            let t = self.binc(Bin::Sub, addr, lo);
+            let h = self.binc(Bin::LtU, t, span);
+            hit = Some(match hit {
+                Some(p) => self.bin(Bin::Or, p, h),
+                None => h,
+            });
+        }
+        hit
+    }
+
+    /// After instruction `i` (the block's `n`th, fully applied): if its stores wrote the
+    /// region's code, leave at the next instruction (EXIT_SMC).
+    fn smc_exit(&mut self, i: &Instruction, n: u32) {
+        let stores = std::mem::take(&mut self.stores);
+        let mut hit = None;
+        for (addr, size) in stores {
+            if let Some(h) = self.code_hit(addr, size) {
+                hit = Some(match hit {
+                    Some(p) => self.bin(Bin::Or, p, h),
+                    None => h,
+                });
+            }
+        }
+        let Some(h) = hit else { return };
+        let frame = self.frame;
+        let t = self.c(i.next_ip32());
+        let x = self.exit(EXIT_SMC, i.ip32(), n, t, frame, 0);
+        self.emit(Op::BrIf(h, Target::Out(x)));
     }
 
     // ---- Operands.
@@ -1345,6 +1406,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             from_state: false,
             aff: HashMap::new(),
             mem: Vec::new(),
+            stores: Vec::new(),
             f,
             live: &live,
             bi,
@@ -1360,6 +1422,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             if supported(i) {
                 st.lowered += 1;
                 fe.lower(i);
+                fe.smc_exit(i, k as u32 + 1);
             } else {
                 st.fallbacks += 1;
                 fe.fallback((b.from + k) as u32, k as u32 + 1);
