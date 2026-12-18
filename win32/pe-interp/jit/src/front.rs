@@ -19,7 +19,9 @@
 
 use std::collections::HashMap;
 
-use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits};
+use iced_x86::{
+    Code, ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits,
+};
 
 use crate::ir::*;
 
@@ -390,9 +392,13 @@ impl Formed {
 
 /// The tracked flags `i` surely writes, as the interpreter runs it: iced's modified set less
 /// the flags the SDM leaves undefined (the interpreter keeps some of those: imul's SF ZF PF),
-/// and nothing for a shift or rotate whose count may be 0 (no flag changes then).
+/// nothing for a shift or rotate whose count may be 0 (no flag changes then), and nothing for
+/// a rep/repe/repne-prefixed instruction (a repe cmps or repne scas with ecx 0 writes none).
 fn flags_defined(i: &Instruction) -> u32 {
     use Mnemonic::*;
+    if i.has_rep_prefix() || i.has_repne_prefix() {
+        return 0;
+    }
     let shift = matches!(
         i.mnemonic(),
         Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr | Shld | Shrd
@@ -1416,6 +1422,10 @@ pub fn supported(i: &Instruction) -> bool {
         return false;
     }
     let m = i.mnemonic();
+    // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
+    if m == Leave && i.code() != Code::Leaved {
+        return false;
+    }
     if !matches!(
         m,
         Mov | Movzx

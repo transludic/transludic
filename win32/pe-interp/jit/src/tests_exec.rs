@@ -517,6 +517,44 @@ fn liveness_undefined_flags() {
             a.set_label(&mut x)?;
             a.ret()
         }),
+        case("repe cmpsb with ecx 0 keeps flags", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.mov(ecx, 0i32)?;
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.repe().cmpsb()?;
+            a.jbe(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+        case("repne scasb with ecx 0 keeps flags", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.xor(ecx, ecx)?;
+            a.test(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.repne().scasb()?;
+            a.js(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+        case("repe cmpsd with ecx > 0", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.repe().cmpsd()?;
+            a.jne(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
     ];
     check(v, false);
 }
@@ -762,4 +800,19 @@ fn misc_ops() {
         }),
     ];
     check(v, true);
+}
+
+/// leave with a 66 prefix pops bp (and esp = ebp + 2): a fallback, not the 32-bit lowering.
+#[test]
+fn leave_66() {
+    let d = iced_x86::Decoder::new(32, &[0x66, 0xc9], 0).decode();
+    assert!(!front::supported(&d), "66 leave lowered");
+    let v = vec![case("leave with a 66 prefix", |a| {
+        a.mov(ebp, esp)?;
+        a.sub(esp, 8i32)?;
+        a.db(&[0x66, 0xc9])?;
+        a.sub(esp, 2i32)?;
+        a.ret()
+    })];
+    check(v, false);
 }

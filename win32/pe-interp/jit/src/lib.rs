@@ -706,11 +706,13 @@ fn reg_value(g: &runtime::Regs, r: Register) -> Option<u64> {
 }
 
 /// An instruction the difftest may run twice: its effects are the CPU state (snapshotted
-/// whole) and memory writes iced can name (logged).
+/// whole) and memory writes iced can name (logged). A rep-prefixed string op writes ecx
+/// elements, which iced doesn't name, except repe/repne cmps and scas: they only read memory,
+/// and the interpreter runs the whole loop in one step.
 fn replayable(i: &Instruction) -> bool {
     use iced_x86::Mnemonic::*;
-    !i.has_rep_prefix()
-        && !i.has_repne_prefix()
+    let reads_only = matches!(i.mnemonic(), Cmpsb | Cmpsw | Cmpsd | Scasb | Scasw | Scasd);
+    (reads_only || !i.has_rep_prefix() && !i.has_repne_prefix())
         && !matches!(
             i.mnemonic(),
             Rdtsc
