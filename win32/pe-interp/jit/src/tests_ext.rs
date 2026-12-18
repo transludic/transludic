@@ -32,6 +32,7 @@ const BREDIR: u32 = 0x7000_0020;
 const BPATCH: u32 = 0x7000_0030;
 const BYPATCH: u32 = 0x7000_0040;
 const BCALLS: u32 = 0x7000_0050;
+const BCPATCH: u32 = 0x7000_0060;
 const REDIRECT: u32 = 0x1234_5678;
 
 fn b77(ctx: &mut Context) -> Cont {
@@ -67,6 +68,11 @@ fn bcalls(ctx: &mut Context) -> Cont {
     ctx.cpu.regs.ebx = 99;
     Cont(Context::return_from_x86, 0)
 }
+/// `bpatch` having run guest code (`bcalls`).
+fn bcpatch(ctx: &mut Context) -> Cont {
+    crate::BUSY.fetch_add(1, Relaxed);
+    bpatch(ctx)
+}
 static BLOCKS: &[(u32, ContFn)] = &[
     (B77, b77),
     (B88, b88),
@@ -74,6 +80,7 @@ static BLOCKS: &[(u32, ContFn)] = &[
     (BPATCH, bpatch),
     (BYPATCH, bypatch),
     (BCALLS, bcalls),
+    (BCPATCH, bcpatch),
 ];
 
 /// `set_no_write(addrs)` and THESEUS_JIT_EXT_VERIFY = `verify` until dropped.
@@ -95,6 +102,11 @@ impl Drop for NoWrite {
 /// `call THUNK; add eax, 1; ret` at CODE, `jmp [IAT]` at THUNK, `ret` at GUEST; region formed
 /// at CODE and compiled.
 fn setup() -> (Context, Jit, usize) {
+    setup_with(1, false)
+}
+
+/// `setup` with `add eax, add`, and with `mov esp, edx` before the thunk's jump if `esp_edx`.
+fn setup_with(add: i32, esp_edx: bool) -> (Context, Jit, usize) {
     set_enabled(true);
     add_code_range(CODE, CODE + 0x100, true);
     let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[]);
@@ -107,12 +119,17 @@ fn setup() -> (Context, Jit, usize) {
     };
     put(CODE, &|a| {
         a.call(THUNK as u64)?;
-        a.add(eax, 1)?;
+        a.add(eax, add)?;
         a.ret()
     });
-    put(THUNK, &|a| a.jmp(dword_ptr(IAT)));
+    put(THUNK, &|a| {
+        if esp_edx {
+            a.mov(esp, edx)?;
+        }
+        a.jmp(dword_ptr(IAT))
+    });
     put(GUEST, &|a| a.ret());
-    assert_eq!(ctx.memory.read::<[u8; 2]>(CODE + 5), [0x05, 0x01]);
+    assert_eq!(ctx.memory.read::<[u8; 2]>(CODE + 5), [0x05, add as u8]);
     let mut j = Jit::new(&ctx).expect("a state slot");
     j.sync = true;
     j.pending = vec![CODE];
@@ -238,6 +255,51 @@ fn ext_no_write_checks_after_a_yield() {
     assert_eq!((flow, frame, va, n), ((RET, CODE + 5), 1, 10, 2));
     assert_eq!(EXT_STALE.load(Relaxed), stale + 1);
     assert_eq!(EXT_SKIPS.load(Relaxed), skips);
+}
+
+/// A listed builtin that ran guest code (which may write code) and patched the caller: checked
+/// (reviewer's mutant r1: the skip without `!ran_guest`).
+#[test]
+fn ext_no_write_checks_after_guest_code() {
+    let _serial = crate::tests_exec::serial();
+    let _nw = NoWrite::set(&[BCPATCH], false);
+    let (mut ctx, mut j, i) = setup();
+    let (stale, skips) = (EXT_STALE.load(Relaxed), EXT_SKIPS.load(Relaxed));
+    let (flow, frame, va, _, n) = run(&mut ctx, &mut j, i, BCPATCH);
+    assert_eq!((flow, frame, va, n), ((RET, CODE + 5), 1, 10, 2));
+    assert_eq!(EXT_STALE.load(Relaxed), stale + 1);
+    assert_eq!(EXT_SKIPS.load(Relaxed), skips);
+}
+
+/// A listed builtin whose return slot is in the region's code: the builtin's call writes its
+/// marker there, so the code changed and it is checked (reviewer's mutant r2: the skip without
+/// the return-slot condition). The region's own push into its code leaves before the push
+/// (front.rs, inline calls), so the thunk moves esp there: `mov esp, edx` with edx = CODE + 6,
+/// whose bytes (`add eax, CODE + 5`'s immediate) already hold the return address CODE + 5, so
+/// the builtin returns into the region as from its call.
+#[test]
+fn ext_no_write_checks_a_return_slot_in_the_code() {
+    let _serial = crate::tests_exec::serial();
+    let _nw = NoWrite::set(&[B77], false);
+    let (mut ctx, mut j, i) = setup_with((CODE + 5) as i32, true);
+    assert_eq!(ctx.memory.read::<u32>(CODE + 6), CODE + 5);
+    let (stale, skips) = (EXT_STALE.load(Relaxed), EXT_SKIPS.load(Relaxed));
+    ctx.memory.write::<u32>(IAT, B77);
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ebx, r.esp, r.edx) = (10, 0, STACK, CODE + 6);
+    ctx.memory.write::<u32>(STACK, DONE);
+    let (x, _) = j.exec(&mut ctx, i);
+    assert_ne!(
+        ctx.memory.read::<u32>(CODE + 6),
+        CODE + 5,
+        "the marker is in the code"
+    );
+    assert_eq!(EXT_STALE.load(Relaxed), stale + 1);
+    assert_eq!(EXT_SKIPS.load(Relaxed), skips);
+    assert_eq!(
+        (flow_key(0, &x.flow), ctx.cpu.regs.eax, ctx.cpu.regs.esp),
+        ((RET, CODE + 5), 10, CODE + 10)
+    );
 }
 
 /// A builtin that ran guest code runs in place once, then its jumps leave the region (cached).

@@ -1490,6 +1490,88 @@ mod tests {
         });
     }
 
+    /// `runtime::yields()` moves when this thread hands the turn or lock over (jit lib.rs `ext`
+    /// checks the region's code after a builtin then: other guest threads may have written it).
+    /// Another thread loops on `blocking` until told to stop, so `yield_now` has a waiter.
+    /// Asserts that `blocking` and `yield_now` both move it, then lets the other thread end.
+    fn yields_move_when_handing_over(parked: bool) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        watchdog(20);
+        if parked {
+            crate::tfork::enable();
+        }
+        super::first_thread();
+        // Parallel mode: this thread is in winapi, holding the lock.
+        let held = super::parallel().then(|| super::enter("test"));
+        let ticket = super::thread_created();
+        let (stop, ended) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (s, e) = (stop.clone(), ended.clone());
+        let t = std::thread::spawn(move || {
+            super::thread_body(ticket, || {
+                while !s.load(SeqCst) {
+                    super::blocking(|| std::thread::sleep(std::time::Duration::from_millis(1)));
+                }
+            });
+            e.store(true, SeqCst);
+        });
+        let y = runtime::yields();
+        super::blocking(|| ());
+        assert_ne!(runtime::yields(), y, "blocking");
+        // A waiter for yield_now (parked: a queued ticket; else WAITING).
+        let mut handed = false;
+        for _ in 0..10_000 {
+            let y = runtime::yields();
+            if super::yield_now() {
+                assert_ne!(runtime::yields(), y, "yield_now");
+                handed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        assert!(handed, "yield_now never found a waiter");
+        stop.store(true, SeqCst);
+        while !ended.load(SeqCst) {
+            super::blocking(|| std::thread::sleep(std::time::Duration::from_millis(1)));
+        }
+        t.join().unwrap();
+        drop(held);
+    }
+
+    /// Turn mode: release() moves yields (reviewer's mutant r4a).
+    #[test]
+    fn yields_move_when_handing_over_the_turn() {
+        in_own_process("gil::tests::yields_move_when_handing_over_the_turn", || {
+            yields_move_when_handing_over(false)
+        });
+    }
+
+    /// Parallel mode: release() moves yields as it unlocks (r4a).
+    #[test]
+    fn yields_move_when_letting_go_of_the_lock() {
+        in_own_process(
+            "gil::tests::yields_move_when_letting_go_of_the_lock",
+            || {
+                unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
+                assert!(super::parallel());
+                yields_move_when_handing_over(false);
+            },
+        );
+    }
+
+    /// Deterministic (parked) turns: pass_turn() moves yields (r4b).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn yields_move_when_passing_the_turn_parked() {
+        in_own_process(
+            "gil::tests::yields_move_when_passing_the_turn_parked",
+            || yields_move_when_handing_over(true),
+        );
+    }
+
     #[test]
     fn retired_ticket_in_the_middle_is_skipped() {
         // Ticket 0 runs; 1 is a thread that failed after 2 was taken by a thread that started.
