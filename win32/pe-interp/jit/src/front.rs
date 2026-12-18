@@ -1095,7 +1095,12 @@ impl Fe<'_> {
         use Mnemonic::*;
         let m = i.mnemonic();
         let xr = |r: Register| r as u32 - Register::XMM0 as u32;
-        let lanes = if is_sse_scalar(m) { 1 } else { 4 };
+        // unpcklps reads the source's low two lanes.
+        let lanes = match m {
+            _ if is_sse_scalar(m) => 1,
+            Unpcklps => 2,
+            _ => 4,
+        };
         let at = |s: &mut Self, l: u32| {
             let a = addr.expect("memory operand");
             if l == 0 {
@@ -1139,6 +1144,13 @@ impl Fe<'_> {
                 // Not `bin`: no integer folding.
                 let r = self.emit(Op::Bin(op, a, src[0]));
                 self.xset(d, 0, r);
+            }
+            // Interleaves the low lanes: d0, s0, d1, s1.
+            Unpcklps => {
+                let d1 = self.xget(d, 1);
+                self.xset(d, 1, src[0]);
+                self.xset(d, 2, d1);
+                self.xset(d, 3, src[1]);
             }
             // From memory, movss zeroes the upper lanes; from a register it keeps them.
             Movss => {
@@ -1840,11 +1852,11 @@ pub fn supported(i: &Instruction) -> bool {
     }
 }
 
-/// The SSE instructions lowered: movss and the 128-bit moves (bits, no rounding), and the
-/// single-precision scalar arithmetic (`Bin::FAdd`..).
+/// The SSE instructions lowered: movss, the 128-bit moves and unpcklps (bits, no rounding),
+/// and the single-precision scalar arithmetic (`Bin::FAdd`..).
 fn is_sse(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(m, Movaps | Movups | Movdqa | Movdqu) || is_sse_scalar(m)
+    matches!(m, Movaps | Movups | Movdqa | Movdqu | Unpcklps) || is_sse_scalar(m)
 }
 
 fn is_sse_scalar(m: Mnemonic) -> bool {

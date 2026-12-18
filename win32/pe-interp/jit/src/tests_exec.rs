@@ -1802,6 +1802,20 @@ fn sse() {
     check(v, false);
 }
 
+/// unpcklps from a register (itself too) and from memory: d0, s0, d1, s1.
+#[test]
+fn sse_unpcklps() {
+    let v = vec![case("unpcklps", |a| {
+        a.unpcklps(xmm0, xmm1)?;
+        a.unpcklps(xmm2, xmmword_ptr(esi + 4))?;
+        a.unpcklps(xmm3, xmm3)?;
+        a.movaps(xmmword_ptr(edi), xmm0)?;
+        a.unpcklps(xmm4, xmm0)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
 /// The host CPU's addss/subss/mulss on a (in xmm0) and b, as bits: the oracle for the NaN and
 /// denormal cases (the interpreter computes with the host's floats too, so it can't be).
 #[cfg(target_arch = "x86_64")]
