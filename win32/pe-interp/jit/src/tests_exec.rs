@@ -1172,15 +1172,23 @@ fn smc_fallback_movsb() {
     check(v, false);
 }
 
-/// A fallback with one memory operand (fistp, decided from its address) writes into the
+/// The instruction `bytes` starts with is one the front end leaves to the interpreter, so a test
+/// of the fallback's path keeps reaching it (fistp was such a one until it was lowered).
+fn assert_fallback(bytes: &[u8]) {
+    let i = iced_x86::Decoder::with_ip(32, bytes, 0, iced_x86::DecoderOptions::NONE).decode();
+    assert!(!front::supported(&i), "{:?} is lowered", i.code());
+}
+
+/// A fallback with one memory operand (fisttp, decided from its address) writes into the
 /// region's code ahead.
 #[test]
-fn smc_fallback_fistp() {
-    let v = vec![case("fistp ahead", |a| {
+fn smc_fallback_fisttp() {
+    assert_fallback(&[0xDB, 0x8A, 0, 0, 0, 0]);
+    let v = vec![case("fisttp ahead", |a| {
         a.mov(edx, ebx)?; // 89 DA: 0..2
         a.and(edx, 0i32)?; // 83 E2 00: 2..5
         a.fild(dword_ptr(esi))?; // DB 06: 5..7
-        a.fistp(dword_ptr(edx + (CODE + 14) as i32))?; // DB 9A disp32: 7..13
+        a.fisttp(dword_ptr(edx + (CODE + 14) as i32))?; // DB 8A disp32: 7..13
         a.mov(eax, 1i32)?; // B8 imm32: 13..18, imm at 14
         a.ret()
     })];
@@ -1576,16 +1584,17 @@ fn r2_smc_call_push_unknown() {
     check(v, true);
 }
 
-/// A fistp (fallback, address fast path) from a gap into the next range's immediate.
+/// A fisttp (fallback, address fast path) from a gap into the next range's immediate.
 #[test]
-fn r2_smc_fistp_gap() {
+fn r2_smc_fisttp_gap() {
+    assert_fallback(&[0xDB, 0x8A, 0, 0, 0, 0]);
     let mut head = vec![0xC7, 0x46, 0x7C];
     head.extend_from_slice(&le(0x2AB8_9090));
-    head.extend_from_slice(&[0xDB, 0x46, 0x7C, 0x8B, 0x16, 0x2B, 0x16, 0xDB, 0x9A]);
+    head.extend_from_slice(&[0xDB, 0x46, 0x7C, 0x8B, 0x16, 0x2B, 0x16, 0xDB, 0x8A]);
     head.extend_from_slice(&le(CODE + 0x1E));
     let n = head.len();
     let v = vec![raw(
-        "fistp gap",
+        "fisttp gap",
         vec![
             head,
             gap_to_0x20(n),

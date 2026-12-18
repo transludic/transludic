@@ -1239,7 +1239,8 @@ impl Fe<'_> {
             Fild_m16int | Fild_m32int => {
                 let a0 = a(self, 0);
                 let n = if c == Fild_m16int { 2 } else { 4 };
-                let v = self.load(n, true, a0);
+                // Unsigned at 4 bytes (the same value), so a store forwards.
+                let v = self.load(n, n == 2, a0);
                 self.emit(Op::X87(X87::PushI32(v)));
             }
             Fild_m64int => {

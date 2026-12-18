@@ -648,7 +648,8 @@ fn x87_int() {
                     ctx.memory.write::<u32>(STACK, DONE);
                     ctx.memory.write::<u64>(DATA, src);
                     for w in 1..4 {
-                        ctx.memory.write::<u64>(DATA + 8 * w, 0);
+                        // Not zero: a store wider than its operand shows.
+                        ctx.memory.write::<u64>(DATA + 8 * w, 0xa5a5_a5a5_a5a5_a5a5);
                     }
                     // fldcw's word: another rounding mode and precision, infinity control set.
                     let cw = 0x127f & !0xc00 | ((rc + 1) & 3) << 10;
