@@ -749,20 +749,75 @@ fn fast_slot(pc: u32) -> usize {
     (pc.wrapping_mul(0x9E37_79B1) >> 20) as usize
 }
 
-/// `a == b`, in 8-byte words (regions' code is a few hundred bytes: no call to memcmp).
+/// `a == b` with no call to memcmp. A region's code (a few hundred bytes in a handful of ranges)
+/// is compared at every region entry and after every ext builtin (43 M times in an Abe run), and
+/// the 8-byte loop plus memcmp for each range's tail cost ~280 cycles per check there. Now 32
+/// bytes per step (SSE2, baseline on x86-64) and the tail as overlapping loads.
 #[inline(always)]
 fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    let n = a.len();
+    if n != b.len() {
         return false;
     }
-    let mut ca = a.chunks_exact(8);
-    let mut cb = b.chunks_exact(8);
-    for (x, y) in (&mut ca).zip(&mut cb) {
-        if x != y {
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: every load below reads inside 0..n of both slices.
+    unsafe {
+        if n >= 16 {
+            return wide_same(pa, pb, n);
+        }
+        let rd64 = |p: *const u8, i: usize| (p.add(i) as *const u64).read_unaligned();
+        let rd32 = |p: *const u8, i: usize| (p.add(i) as *const u32).read_unaligned();
+        if n >= 8 {
+            return rd64(pa, 0) == rd64(pb, 0) && rd64(pa, n - 8) == rd64(pb, n - 8);
+        }
+        if n >= 4 {
+            return rd32(pa, 0) == rd32(pb, 0) && rd32(pa, n - 4) == rd32(pb, n - 4);
+        }
+        (0..n).all(|i| *pa.add(i) == *pb.add(i))
+    }
+}
+
+/// `same_bytes` for n >= 16: 32-byte steps, then the last 16 (overlapping) bytes.
+/// SAFETY: pa and pb are valid for n >= 16 bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn wide_same(pa: *const u8, pb: *const u8, n: usize) -> bool {
+    use std::arch::x86_64::*;
+    // The xor of the 16 bytes at i.
+    let x = |i: usize| unsafe {
+        _mm_xor_si128(
+            _mm_loadu_si128(pa.add(i) as *const __m128i),
+            _mm_loadu_si128(pb.add(i) as *const __m128i),
+        )
+    };
+    let zero =
+        |v: __m128i| unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) == 0xffff };
+    let mut i = 0;
+    while i + 32 <= n {
+        if !zero(unsafe { _mm_or_si128(x(i), x(i + 16)) }) {
             return false;
         }
+        i += 32;
     }
-    ca.remainder() == cb.remainder()
+    if n - i > 16 && !zero(x(i)) {
+        return false;
+    }
+    i == n || zero(x(n - 16))
+}
+
+/// `same_bytes` for n >= 16 elsewhere: 8-byte words, the last one overlapping.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn wide_same(pa: *const u8, pb: *const u8, n: usize) -> bool {
+    let rd = |p: *const u8, i: usize| unsafe { (p.add(i) as *const u64).read_unaligned() };
+    let mut i = 0;
+    while i + 8 <= n {
+        if rd(pa, i) != rd(pb, i) {
+            return false;
+        }
+        i += 8;
+    }
+    i == n || rd(pa, n - 8) == rd(pb, n - 8)
 }
 
 fn read_window(ctx: &Context, a: u32) -> Window {
@@ -1439,7 +1494,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     }
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
-    if d.calls_back.contains(&t) || ctx.find_block(t).is_none() {
+    if (!d.calls_back.is_empty() && d.calls_back.contains(&t)) || ctx.find_block(t).is_none() {
         return 0;
     }
     let slot = d.slot;

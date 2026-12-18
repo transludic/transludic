@@ -2072,3 +2072,30 @@ fn smc_sse_stores() {
         check(vec![case(name, move |a| a.db(&b))], true);
     }
 }
+
+/// same_bytes (the region code check) against `==`: every length up to 100 at unaligned
+/// offsets, equal and with one byte changed at each position (the SSE2 steps, the overlapping
+/// tails and the short cases).
+#[test]
+fn same_bytes_every_length_and_position() {
+    let buf: Vec<u8> = (0..200u32)
+        .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+        .collect();
+    for off in 0..3 {
+        for n in 0..=100 {
+            let a = &buf[off..off + n];
+            let mut b = buf[off + 7..off + 7 + n].to_vec();
+            assert_eq!(super::same_bytes(a, &b), a == &b[..], "n {n} off {off}");
+            b.copy_from_slice(a);
+            assert!(super::same_bytes(a, &b), "equal, n {n} off {off}");
+            for j in 0..n {
+                b[j] ^= 0x10;
+                assert!(!super::same_bytes(a, &b), "n {n} off {off} changed at {j}");
+                b[j] ^= 0x10;
+            }
+            if n > 0 {
+                assert!(!super::same_bytes(a, &b[..n - 1]), "lengths differ, n {n}");
+            }
+        }
+    }
+}
