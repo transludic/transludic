@@ -112,10 +112,10 @@ impl Stream {
             g = sh.wait(g);
         }
         if matches!(cmd, Cmd::Present(_)) {
-            g.frames += 1;
+            g.frames = g.frames.saturating_add(1);
         }
         g.cmds.push_back(cmd);
-        g.posted += 1;
+        g.posted = g.posted.saturating_add(1);
         g.max_depth = g.max_depth.max(g.cmds.len());
         sh.cv.notify_all();
         g
@@ -238,7 +238,7 @@ fn run(sh: &Shared) {
         if present {
             g.frames = g.frames.saturating_sub(1);
         }
-        g.run += 1;
+        g.run = g.run.saturating_add(1);
         sh.cv.notify_all();
     }
 }
