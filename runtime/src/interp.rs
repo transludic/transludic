@@ -1112,11 +1112,17 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
     let mut pending = pending;
     // The block just run: its successor at `pc` may be linked (Block::succ).
     let mut last: Option<Rc<Block>> = None;
+    // Whether `pc` is a block head the hook is asked at: an entry, a jump target, a call's
+    // return address, or where a hook's exit left off. Not a block that follows the last one
+    // by falling through (a jcc not taken, a block cut at MAX_BLOCK or by a store into it),
+    // as the instruction-at-a-time loop before interpblk asked: every extra ask is a lookup,
+    // and an entry the JIT counts towards HOT (deusex-web issue 2139).
+    let mut head = true;
     loop {
         // At a block head: a JIT exit to finish, or the hook (if any) is asked first.
         let jit = if let Some(x) = pending.take() {
             Some(x)
-        } else if !hook.is_null() {
+        } else if head && !hook.is_null() {
             let f: BlockHookFn = unsafe { std::mem::transmute(hook) };
             f(ctx, pc)
         } else {
@@ -1146,6 +1152,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             return ctx.dispatch(pc);
         }
         first = false;
+        head = false;
         for d in blk.ins.iter() {
             if count {
                 stats::instr();
@@ -1197,6 +1204,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                         return t;
                     }
                     pc = t;
+                    head = true;
                     break;
                 }
                 Flow::Call(t) => {
@@ -1207,6 +1215,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                         return r;
                     }
                     pc = next;
+                    head = true;
                     break;
                 }
                 Flow::Ret(t) => return t,
@@ -1228,6 +1237,8 @@ mod tests_divide_sizes;
 mod tests_dos_vif;
 #[cfg(test)]
 mod tests_exit_flags;
+#[cfg(test)]
+mod tests_hook_heads;
 #[cfg(test)]
 mod tests_locked;
 #[cfg(test)]
