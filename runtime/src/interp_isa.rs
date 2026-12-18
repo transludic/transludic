@@ -430,6 +430,19 @@ impl Pre {
     pub fn has_mem_recipe(&self) -> bool {
         self.mem.is_some()
     }
+
+    /// The segment whose base the predecoded address adds: "fs", "es", "gs", "ds" or "flat"
+    /// ("none" without a recipe).
+    pub fn seg(&self) -> &'static str {
+        match self.mem.map(|m| m.seg) {
+            Some(Seg::Fs) => "fs",
+            Some(Seg::Es) => "es",
+            Some(Seg::Gs) => "gs",
+            Some(Seg::Ds) => "ds",
+            Some(Seg::Flat) => "flat",
+            None => "none",
+        }
+    }
 }
 
 /// An instruction and its `Pre`: what the handlers take. Derefs to the `Instruction`, so

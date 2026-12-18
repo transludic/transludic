@@ -240,8 +240,15 @@ fn segment_overrides() {
             0x65 => 0x10 + base(g.gs),
             _ => 0x10 + base(g.ds),
         };
+        let seg = match prefix {
+            0x64 => "fs",
+            0x26 => "es",
+            0x65 => "gs",
+            _ => "ds",
+        };
         with(&i, |d, pre| {
             assert!(pre.has_mem_recipe());
+            assert_eq!(pre.seg(), seg, "{bytes:02x?}");
             assert_eq!(ea(&ctx, d), want, "{bytes:02x?}");
             assert_eq!(ea_any(&ctx, &i), want, "{bytes:02x?}");
         });
@@ -251,7 +258,45 @@ fn segment_overrides() {
         let mut bytes = vec![prefix, 0x8b, 0x05];
         bytes.extend_from_slice(&disp);
         let i = decode(&bytes);
-        with(&i, |d, _| assert_eq!(ea(&ctx, d), 0x10, "{bytes:02x?}"));
+        with(&i, |d, pre| {
+            assert_eq!(pre.seg(), "flat", "{bytes:02x?}");
+            assert_eq!(ea(&ctx, d), 0x10, "{bytes:02x?}");
+        });
+    }
+}
+
+/// With selector bases (runtime::dos, a flat DOS program's descriptors), each override adds its own
+/// selector's base, and fs's only while the thread block's base is 0.
+#[cfg(feature = "seg-bases")]
+#[test]
+fn segment_selector_bases() {
+    let _serial = serial();
+    let mut ctx = memory_context();
+    let g = &mut ctx.cpu.regs;
+    (g.fs, g.es, g.gs, g.ds, g.fs_base) = (0x18, 0x20, 0x28, 0x30, 0);
+    let bases = [
+        (0x18u16, 0x1000u32),
+        (0x20, 0x2000),
+        (0x28, 0x3000),
+        (0x30, 0x4000),
+    ];
+    for (sel, base) in bases {
+        crate::dos::set_seg_base(sel, base);
+    }
+    for (prefix, base) in [
+        (0x64u8, 0x1000u32),
+        (0x26, 0x2000),
+        (0x65, 0x3000),
+        (0x3e, 0x4000),
+    ] {
+        let i = decode(&[prefix, 0x8b, 0x05, 0x10, 0, 0, 0]);
+        with(&i, |d, _| {
+            assert_eq!(ea(&ctx, d), 0x10 + base, "{prefix:02x}");
+            assert_eq!(ea_any(&ctx, &i), 0x10 + base, "{prefix:02x}");
+        });
+    }
+    for (sel, _) in bases {
+        crate::dos::set_seg_base(sel, 0);
     }
 }
 
