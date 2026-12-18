@@ -31,7 +31,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -517,6 +517,10 @@ struct Block {
     exit: u8,
     bytes: Box<[u8]>,
     ins: Box<[Ins]>,
+    /// The blocks run after this one last time, (address, block), at its fall-through [0] and
+    /// elsewhere [1] (a jump's target): found again without the cache. Weak, so loops don't
+    /// keep each other alive; still byte-checked at each entry.
+    succ: [std::cell::Cell<Option<(u32, Weak<Block>)>>; 2],
 }
 
 const MAX_BLOCK: usize = 64;
@@ -559,7 +563,13 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
         }
         k += 8;
     }
-    a.get(k..) == b.get(k..)
+    while k < a.len() {
+        if a.get(k) != b.get(k) {
+            return false;
+        }
+        k += 1;
+    }
+    true
 }
 
 /// Entries in the direct-mapped block cache (per thread).
@@ -734,7 +744,31 @@ fn decode_block(ctx: &Context, pc: u32) -> Block {
         exit: exit_at(ctx, pc),
         bytes: code.into_boxed_slice(),
         ins: ins.into_boxed_slice(),
+        succ: Default::default(),
     }
+}
+
+/// The block run after `prev`, at `pc`: its link if that is still alive, at `pc` and unchanged;
+/// else `block`, then linked.
+#[inline(always)]
+fn successor(ctx: &Context, prev: &Block, pc: u32) -> Rc<Block> {
+    let fall = pc.wrapping_sub(prev.pc) as usize == prev.bytes.len();
+    let Some(link) = prev.succ.get(!fall as usize) else {
+        return block(ctx, pc);
+    };
+    let linked = link.take();
+    let hit = linked
+        .as_ref()
+        .filter(|(at, _)| *at == pc)
+        .and_then(|(_, w)| w.upgrade())
+        .filter(|b| b.same_from(ctx, 0));
+    if let Some(b) = hit {
+        link.set(linked);
+        return b;
+    }
+    let b = block(ctx, pc);
+    link.set(Some((pc, Rc::downgrade(&b))));
+    b
 }
 
 /// The block at `pc`: cached if its bytes are unchanged, else decoded (again).
@@ -887,12 +921,12 @@ fn back_edge() {
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
     let count = stats::on();
-    // The block just run: a loop back to its own start needs no cache lookup.
+    // The block just run: its successor at `pc` may be linked (Block::succ).
     let mut last: Option<Rc<Block>> = None;
     loop {
         let blk = match last.take() {
-            Some(b) if b.pc == pc && b.same_from(ctx, 0) => b,
-            _ => block(ctx, pc),
+            Some(b) => successor(ctx, &b, pc),
+            None => block(ctx, pc),
         };
         if blk.exit == EXIT_OK && !first && !df_set(ctx) {
             // Back on translated code: a tail call into it.
