@@ -531,6 +531,73 @@ fn entries_path(layout_path: &str, file: &str) -> std::path::PathBuf {
 
 /// The absolute address an instruction's memory operand names, if it has one without base or
 /// index register (or RIP-relative).
+/// The values a block pushes, as far as they are known, to read GetProcAddress's name argument
+/// (pushed first of its two). A `push reg` pushes the constant last moved into it, else 0.
+#[derive(Default)]
+struct PushTrack {
+    pushes: Vec<u32>,
+    consts: HashMap<Register, u32>,
+}
+
+impl PushTrack {
+    /// One instruction; `callee` is the import a `call [IAT slot]` goes through.
+    fn step(&mut self, x: &iced_x86::Instruction, callee: Option<(&str, &str)>) {
+        match x.mnemonic() {
+            Mnemonic::Push if x.op0_kind() == OpKind::Immediate32 => {
+                self.pushes.push(x.immediate32())
+            }
+            Mnemonic::Push if x.op0_kind() == OpKind::Immediate8to32 => {
+                self.pushes.push(x.immediate8to32() as u32)
+            }
+            Mnemonic::Push if x.op0_kind() == OpKind::Register => self
+                .pushes
+                .push(self.consts.get(&x.op0_register()).copied().unwrap_or(0)),
+            Mnemonic::Push => self.pushes.push(0),
+            Mnemonic::Mov
+                if x.op0_kind() == OpKind::Register && x.op1_kind() == OpKind::Immediate32 =>
+            {
+                self.consts.insert(x.op0_register(), x.immediate32());
+            }
+            Mnemonic::Mov | Mnemonic::Lea if x.op0_kind() == OpKind::Register => {
+                self.consts.remove(&x.op0_register());
+            }
+            _ => {}
+        }
+        // A call in the block takes its own arguments off the stack: `push name; push "kernel32";
+        // call [GetModuleHandleA]; push eax; call [GetProcAddress]` (issue 2162). Only calls whose
+        // stack effect is known pop; the others leave the pushes as they were.
+        if matches!(
+            x.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) && let Some((dll, func)) = callee
+        {
+            let n = stdcall_pops(dll, func);
+            self.pushes.truncate(self.pushes.len().saturating_sub(n));
+        }
+    }
+
+    /// GetProcAddress's name: the second-to-last push.
+    fn gpa_name(&self) -> Option<u32> {
+        let n = self.pushes.len().checked_sub(2)?;
+        self.pushes.get(n).copied()
+    }
+
+    fn clear(&mut self) {
+        self.pushes.clear();
+    }
+}
+
+/// How many pushed arguments a stdcall import between a GetProcAddress call's pushes takes off
+/// the stack: the one-argument module getters that yield its hModule. 0 for any other.
+fn stdcall_pops(dll: &str, func: &str) -> usize {
+    match (dll, func) {
+        ("kernel32", "GetModuleHandleA" | "GetModuleHandleW" | "LoadLibraryA" | "LoadLibraryW") => {
+            1
+        }
+        _ => 0,
+    }
+}
+
 fn abs_mem(i: &iced_x86::Instruction) -> Option<u32> {
     if !(0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory) {
         return None;
@@ -690,8 +757,7 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             continue;
         };
         let mut blk = Blk::default();
-        let mut consts: HashMap<Register, u32> = HashMap::new();
-        let mut pushes: Vec<u32> = Vec::new();
+        let mut pushes = PushTrack::default();
         for i in is {
             let x = &i.iced;
             let ip = x.ip32();
@@ -731,30 +797,13 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
                 }
             }
             // GetProcAddress(hModule, lpProcName): the name is pushed first.
-            match x.mnemonic() {
-                Mnemonic::Push if x.op0_kind() == OpKind::Immediate32 => {
-                    pushes.push(x.immediate32())
-                }
-                Mnemonic::Push if x.op0_kind() == OpKind::Immediate8to32 => {
-                    pushes.push(x.immediate8to32() as u32)
-                }
-                Mnemonic::Push if x.op0_kind() == OpKind::Register => {
-                    pushes.push(consts.get(&x.op0_register()).copied().unwrap_or(0))
-                }
-                Mnemonic::Push => pushes.push(0),
-                Mnemonic::Mov
-                    if x.op0_kind() == OpKind::Register && x.op1_kind() == OpKind::Immediate32 =>
-                {
-                    consts.insert(x.op0_register(), x.immediate32());
-                }
-                Mnemonic::Mov | Mnemonic::Lea if x.op0_kind() == OpKind::Register => {
-                    consts.remove(&x.op0_register());
-                }
-                _ => {}
-            }
+            let callee = mem
+                .and_then(|a| iat.get(&a))
+                .and_then(|&k| imports.get(k))
+                .map(|i| (i.dll.as_str(), i.func.as_str()));
+            pushes.step(x, callee);
             if gpa_call {
-                if pushes.len() >= 2 {
-                    let name = pushes[pushes.len() - 2];
+                if let Some(name) = pushes.gpa_name() {
                     if let Some(s) = ident_at(&state, base, image_end, name) {
                         gpa_sites.push((ip, s, via_reg));
                     } else if name != 0 && name < 0x10000 {
@@ -1360,7 +1409,7 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             let s = match c {
                 Class::Missing => "builtin-missing (GetProcAddress returns NULL)",
                 Class::Stub(_) => "builtin-stub",
-                Class::Partial(_) => "builtin-partial-stub",
+                Class::Partial(k) => partial_status(k),
                 Class::Implemented => "resolves",
             };
             return (s.into(), d.to_string());
@@ -2004,6 +2053,21 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     log::info!("import report: {txt}");
     Ok(())
 }
+
+/// A GetProcAddress name's status when its builtin is implemented but for some path (a stub or
+/// todo there), or only ignores its arguments (the derive's IGNORES heuristic, which the import
+/// gate counts and doesn't fail for imports either: issue 2163).
+fn partial_status(kind: u8) -> &'static str {
+    match kind {
+        winapi::stub_kind::IGNORES => "builtin-ignores",
+        winapi::stub_kind::IGNORES_FAILS => "builtin-ignores-fails",
+        _ => "builtin-partial-stub",
+    }
+}
+
+#[cfg(test)]
+#[path = "stubreport_tests_gpa_push.rs"]
+mod tests_gpa_push;
 
 #[cfg(test)]
 #[path = "stubreport_tests_guids.rs"]
