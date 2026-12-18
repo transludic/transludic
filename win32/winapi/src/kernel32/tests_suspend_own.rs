@@ -151,3 +151,40 @@ fn unsuspended_thread_takes_no_lock_to_check() {
         },
     );
 }
+
+/// A thread's bound count is its own alone: a context running another thread's id by hand on
+/// the same host thread (here the first thread posing as a suspended one) doesn't read the
+/// bound count as that thread's, and looks for that thread's object under the lock instead.
+#[test]
+fn bound_count_is_only_its_own_threads() {
+    in_own_process(
+        concat!(module_path!(), "::bound_count_is_only_its_own_threads"),
+        || {
+            let mut ctx = context_of(0x200_0000);
+            parallel_first_thread(&ctx);
+            let first = ctx.thread_id;
+            let (sleeper, sleeper_id) =
+                lock().create_thread(&mut ctx, "sleeper".into(), true, |_| {});
+            assert_ne!(sleeper_id, first);
+            assert_ne!(super::thread::SUSPENDED.load(Ordering::Relaxed), 0);
+            // This host thread's bound count (the first thread's, 0) isn't the sleeper's.
+            assert_eq!(own_suspended(), Some(false));
+            ctx.thread_id = sleeper_id;
+            assert_eq!(
+                own_suspended(),
+                None,
+                "the first thread's count read as the sleeper's"
+            );
+            assert!(
+                self_suspended(),
+                "the sleeper's own count (1) not looked up"
+            );
+            ctx.thread_id = first;
+            assert_eq!(own_suspended(), Some(false));
+            assert!(!self_suspended());
+            assert_eq!(ResumeThread(&mut ctx, sleeper), 1);
+            assert_eq!(WaitForSingleObject(&mut ctx, sleeper, 5000), 0);
+            assert_eq!(super::thread::SUSPENDED.load(Ordering::Relaxed), 0);
+        },
+    );
+}
