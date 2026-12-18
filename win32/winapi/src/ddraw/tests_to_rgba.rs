@@ -225,7 +225,8 @@ fn scratch_buffer_is_reused() {
     // Taken: the next take is a fresh, empty buffer.
     assert_eq!(take_scratch().capacity(), 0);
     give_scratch(back);
-    assert_eq!(take_scratch().as_ptr(), ptr);
+    let again = take_scratch();
+    assert_eq!(again.as_ptr(), ptr);
 }
 
 #[test]

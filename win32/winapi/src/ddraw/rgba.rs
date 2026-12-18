@@ -131,28 +131,27 @@ impl Format {
     pub(super) fn convert(&self, src: &[u8], out: &mut [u8]) {
         let out = out.as_chunks_mut::<4>().0;
         match *self {
+            // Each pixel is built as one little-endian u32 (R in the low byte), a form the
+            // compiler vectorizes; [r, g, b, 0xff] arrays per byte did not (2-3x slower).
+            // 5 bits widen as x << 3 | x >> 5 of that (= x << 3 | x >> 2), 6 as x << 2 | x >> 6.
             Format::Rgb565 => {
                 for (d, &s) in out.iter_mut().zip(src.as_chunks::<2>().0) {
                     let v = u16::from_le_bytes(s) as u32;
-                    let (r, g, b) = (v >> 11, (v >> 5) & 0x3f, v & 0x1f);
-                    *d = [
-                        (r << 3 | r >> 2) as u8,
-                        (g << 2 | g >> 4) as u8,
-                        (b << 3 | b >> 2) as u8,
-                        0xff,
-                    ];
+                    let r = (v >> 8) & 0xf8;
+                    let g = (v >> 3) & 0xfc;
+                    let b = (v << 3) & 0xf8;
+                    let (r, g, b) = (r | r >> 5, g | g >> 6, b | b >> 5);
+                    *d = (r | g << 8 | b << 16 | 0xff00_0000).to_le_bytes();
                 }
             }
             Format::Rgb555 => {
                 for (d, &s) in out.iter_mut().zip(src.as_chunks::<2>().0) {
                     let v = u16::from_le_bytes(s) as u32;
-                    let (r, g, b) = ((v >> 10) & 0x1f, (v >> 5) & 0x1f, v & 0x1f);
-                    *d = [
-                        (r << 3 | r >> 2) as u8,
-                        (g << 3 | g >> 2) as u8,
-                        (b << 3 | b >> 2) as u8,
-                        0xff,
-                    ];
+                    let r = (v >> 7) & 0xf8;
+                    let g = (v >> 2) & 0xf8;
+                    let b = (v << 3) & 0xf8;
+                    let (r, g, b) = (r | r >> 5, g | g >> 5, b | b >> 5);
+                    *d = (r | g << 8 | b << 16 | 0xff00_0000).to_le_bytes();
                 }
             }
             Format::Rgb888 => {
@@ -161,8 +160,10 @@ impl Format {
                 }
             }
             Format::Xrgb8888 => {
-                for (d, &[b, g, r, _]) in out.iter_mut().zip(src.as_chunks::<4>().0) {
-                    *d = [r, g, b, 0xff];
+                for (d, &s) in out.iter_mut().zip(src.as_chunks::<4>().0) {
+                    let v = u32::from_le_bytes(s);
+                    *d = ((v >> 16) & 0xff | v & 0xff00 | (v & 0xff) << 16 | 0xff00_0000)
+                        .to_le_bytes();
                 }
             }
             Format::Wide {
@@ -171,12 +172,12 @@ impl Format {
                 shift: [sr, sg, sb],
             } => {
                 let one = |v: u32| -> [u8; 4] {
-                    [
-                        ((v & mr) >> sr) as u8,
-                        ((v & mg) >> sg) as u8,
-                        ((v & mb) >> sb) as u8,
-                        0xff,
-                    ]
+                    let (r, g, b) = (
+                        (v & mr) >> sr & 0xff,
+                        (v & mg) >> sg & 0xff,
+                        (v & mb) >> sb & 0xff,
+                    );
+                    (r | g << 8 | b << 16 | 0xff00_0000).to_le_bytes()
                 };
                 for_each_pixel(bpp, src, out, one);
             }
