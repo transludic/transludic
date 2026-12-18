@@ -180,6 +180,13 @@ static POLLS: AtomicU64 = AtomicU64::new(0);
 static DIFF_RUNS: AtomicU64 = AtomicU64::new(0);
 static DIFF_BAD: AtomicU64 = AtomicU64::new(0);
 static DIFF_SKIP: AtomicU64 = AtomicU64::new(0);
+/// The regions with a mismatch (the first MAX_DIFF_PCS), each printed once: the first 20
+/// mismatches alone can all be one region's (issue 2185) and hide the others.
+static DIFF_PCS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+const MAX_DIFF_PCS: usize = 256;
+/// A progress line every this many compared executions: a run that ends by timeout prints no
+/// report.
+const DIFF_EVERY: u64 = 1 << 24;
 /// Background compiles: batches queued, dropped (queue full) and published; the time from
 /// request to publish; region lookups that found their head still compiling.
 static Q_SENT: AtomicU64 = AtomicU64::new(0);
@@ -1600,7 +1607,15 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
     let (x, bad) = diff_run(j, ctx, i);
     if !bad.is_empty() {
         let n = DIFF_BAD.fetch_add(1, Relaxed);
-        if n < 20 {
+        let new_pc = {
+            let mut pcs = DIFF_PCS.lock().unwrap_or_else(|e| e.into_inner());
+            let new = pcs.len() < MAX_DIFF_PCS && !pcs.contains(&pc);
+            if new {
+                pcs.push(pc);
+            }
+            new
+        };
+        if n < 20 || new_pc {
             eprintln!(
                 "jit difftest MISMATCH region {:#x} ({} instrs): {}",
                 pc,
@@ -1609,7 +1624,21 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
             );
         }
     }
+    let runs = DIFF_RUNS.load(Relaxed);
+    if runs % DIFF_EVERY == 0 {
+        eprintln!(
+            "jit difftest: {runs} compared, {} mismatched in {} regions, {} skipped",
+            DIFF_BAD.load(Relaxed),
+            diff_regions(),
+            DIFF_SKIP.load(Relaxed)
+        );
+    }
     x
+}
+
+/// The regions with a mismatch so far (at most MAX_DIFF_PCS).
+fn diff_regions() -> usize {
+    DIFF_PCS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Region `i` in the JIT, undone, then the interpreter for as many instructions: the JIT's exit
@@ -1770,7 +1799,7 @@ extern "C" fn report() {
         WASM_BYTES.load(Relaxed) as f64 / n as f64
     );
     eprintln!(
-        "jit: {execs} region executions, {instrs} guest instructions in JIT code ({:.2}/exec), {} fallback calls, {} polls, {} exits from inline frames, {} stale re-entries; difftest {} compared, {} mismatched, {} skipped",
+        "jit: {execs} region executions, {instrs} guest instructions in JIT code ({:.2}/exec), {} fallback calls, {} polls, {} exits from inline frames, {} stale re-entries; difftest {} compared, {} mismatched in {} regions, {} skipped",
         instrs as f64 / execs.max(1) as f64,
         FALLBACK_CALLS.load(Relaxed),
         POLLS.load(Relaxed),
@@ -1778,6 +1807,7 @@ extern "C" fn report() {
         STALE.load(Relaxed),
         DIFF_RUNS.load(Relaxed),
         DIFF_BAD.load(Relaxed),
+        diff_regions(),
         DIFF_SKIP.load(Relaxed)
     );
     eprintln!(
