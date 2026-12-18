@@ -441,12 +441,16 @@ fn histlog() -> bool {
 /// Note a GetCurrentPosition answer in the buffer's `Hist`, logging a play cursor that stepped
 /// back or jumped forward more than a quarter of a second since the last answer.
 fn hist_position(id: u32, b: &mut Buffer, play: u32, queued: u32, now: u32) {
-    b.hist.polls += 1;
+    b.hist.polls = b.hist.polls.saturating_add(1);
     if let Some(last) = b.hist.last_play.replace(play)
         && b.playing
     {
-        let quarter = b.format.rate * b.format.frame_bytes() / 4;
-        let step = (play + b.size - last) % b.size.max(1);
+        let quarter = b.format.rate.saturating_mul(b.format.frame_bytes()) >> 2;
+        let step = play
+            .wrapping_add(b.size)
+            .wrapping_sub(last)
+            .checked_rem(b.size)
+            .unwrap_or(0);
         if play < last || step > quarter {
             log::info!(
                 "dsound hist {id:#x} t{now}: play {last} -> {play}{} | {}",
@@ -1341,15 +1345,17 @@ impl State {
                 let step = buffer.format.rate as f64 / HOST_RATE as f64;
                 n = n.min((fresh / step) as usize);
                 if n < frames {
-                    STALLED_FRAMES
-                        .fetch_add((frames - n) as u32, std::sync::atomic::Ordering::Relaxed);
+                    STALLED_FRAMES.fetch_add(
+                        frames.saturating_sub(n) as u32,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     buffer.hist.held += (frames - n) as f64 * step;
                     if buffer.since_play < 2 && !buffer.kept_logged {
                         buffer.kept_logged = true;
                         log::info!(
                             "dsound {id:#x}: hold kept across restart: {} frames held back \
                              (issue 2147: before Buffer::stays_streaming it played on)",
-                            frames - n
+                            frames.saturating_sub(n)
                         );
                     }
                 }
@@ -1441,10 +1447,9 @@ impl State {
         }
         let now = host::host().time();
         let running = self.stream.as_ref().map(|s| s.is_playing());
-        let queued = self
-            .stream
-            .as_ref()
-            .map_or(0, |s| s.queued_bytes() / HOST_FRAME_BYTES);
+        let queued = self.stream.as_ref().map_or(0, |s| {
+            s.queued_bytes().checked_div(HOST_FRAME_BYTES).unwrap_or(0)
+        });
         for (&id, b) in self.buffers.iter_mut() {
             if b.primary || !b.looping || b.size == 0 {
                 continue;
@@ -3335,7 +3340,7 @@ pub mod IDirectSoundBuffer {
         let queued = host_queued_frames(&mut state);
         if let Some(b) = state.buffers.get_mut(&this) {
             b.trace.locks += 1;
-            b.hist.locks += 1;
+            b.hist.locks = b.hist.locks.saturating_add(1);
         }
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
@@ -3499,7 +3504,7 @@ pub mod IDirectSoundBuffer {
             // What follows is the mixer's estimate of what was written, whatever the regions
             // say (see `Buffer::fresh_frames`).
             let bytes = dwAudioBytes1.saturating_add(dwAudioBytes2).min(buffer.size);
-            buffer.hist.unlocked += u64::from(bytes);
+            buffer.hist.unlocked = buffer.hist.unlocked.saturating_add(u64::from(bytes));
             if bytes != 0 {
                 let frames = buffer.frame_count();
                 buffer.ahead =
@@ -3630,10 +3635,9 @@ pub mod IDirectSoundBuffer {
     pub fn Stop(_ctx: &mut Context, this: u32) -> u32 {
         let mut state = lock();
         // The host's queue, without opening an output for a buffer that never played.
-        let queued = state
-            .stream
-            .as_ref()
-            .map_or(0, |s| s.queued_bytes() / HOST_FRAME_BYTES);
+        let queued = state.stream.as_ref().map_or(0, |s| {
+            s.queued_bytes().checked_div(HOST_FRAME_BYTES).unwrap_or(0)
+        });
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };

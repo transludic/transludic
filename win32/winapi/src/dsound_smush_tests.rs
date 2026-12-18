@@ -1,4 +1,4 @@
-//! COMI's SMUSH sound driver (issue 2147), ported from COMI.EXE to drive our dsound through the
+//! COMI's SMUSH sound driver (issue 2147), modelled on COMI.EXE's code, to drive our dsound through the
 //! cursor sequences a hosted return visit gives it. Its stream buffer is 441000 B (5 s of 22050 Hz
 //! 16-bit stereo), looping. Two routines (the driver table at 0x46bd48):
 //! - poll (0x445710) reads GetCurrentPosition. A play cursor equal to the last one read is
@@ -21,6 +21,8 @@
 //! it plays 44.1 frames a ms, and the mixer thread tops it up every 10 ms while the page's
 //! audio runs.
 
+// Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Lock refuses more bytes than the buffer
+// holds (DSERR_INVALIDPARAM); Stop, Play and SetCurrentPosition as in dsound_stop_tests.
 use super::edge_tests::buffer;
 use super::*;
 use crate::test_util::{context_of, in_own_process};
