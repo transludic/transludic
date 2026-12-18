@@ -1354,12 +1354,14 @@ impl Jit {
 }
 
 /// The vector registers in `mask` (front::Stats::xmm: bit r xmm r, bit 8 + r mm r) from ctx
-/// into the state struct (ir::S_XMM, ir::S_MM).
+/// into the state struct (ir::S_XMM, ir::S_MM); with front::X87_USED, the x87 stack and control
+/// word (ir::S_FTOP, ir::S_ST, ir::S_FCW).
 fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
     if mask & front::X87_USED != 0 {
         let fpu = &ctx.cpu.fpu;
         unsafe {
             (slot.add(ir::S_FTOP as usize) as *mut u32).write(fpu.st_top as u32);
+            (slot.add(ir::S_FCW as usize) as *mut u32).write(fpu.control as u32);
             for (k, v) in fpu.st.iter().enumerate() {
                 (slot.add(ir::S_ST as usize + 8 * k) as *mut u64).write_unaligned(v.to_bits());
             }
@@ -1389,6 +1391,7 @@ fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
         unsafe {
             // The region keeps it in 0..=8 (ir::X87).
             fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
+            fpu.control = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
             for (k, v) in fpu.st.iter_mut().enumerate() {
                 *v = f64::from_bits(
                     (slot.add(ir::S_ST as usize + 8 * k) as *const u64).read_unaligned(),
@@ -1786,7 +1789,10 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     let jlog = j.store.data_mut().log.take().unwrap_or_default();
     let (jregs, jflags, jxmm) = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu64.xmm);
     let jmm = mm_regs(&ctx.cpu.mmx);
-    let fpu_key = |c: &Context| (c.cpu.fpu.st_top, c.cpu.fpu.st.map(f64::to_bits));
+    let fpu_key = |c: &Context| {
+        let f = &c.cpu.fpu;
+        (f.st_top, f.st.map(f64::to_bits), f.control)
+    };
     let jfpu = fpu_key(ctx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();
     // 2. Undo it.

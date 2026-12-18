@@ -12,7 +12,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -81,6 +81,19 @@ impl Lx<'_> {
         self.store_state(S_FTOP, &t);
     }
 
+    /// st(0) rounded by the control word's RC field (S_FCW bits 10-11: nearest even, floor,
+    /// ceil, trunc; runtime fpu.rs round) as `{me}r`, and whether it is in [lo, hi) (false for
+    /// NaN) as `{me}in`.
+    fn st0_round(&mut self, me: &str, lo: f64, hi: f64) {
+        self.st_ptr(0, &format!("{me}p"));
+        let cw = self.load_state(S_FCW);
+        let (lo, hi) = (lo.to_bits(), hi.to_bits());
+        let _ = writeln!(
+            self.body,
+            "  {me}d = load double, ptr {me}p, align 8\n  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}rn = call double @llvm.roundeven.f64(double {me}d)\n  {me}rf = call double @llvm.floor.f64(double {me}d)\n  {me}rk = call double @llvm.ceil.f64(double {me}d)\n  {me}rt = call double @llvm.trunc.f64(double {me}d)\n  {me}c2 = icmp eq i32 {me}rc, 2\n  {me}s2 = select i1 {me}c2, double {me}rk, double {me}rt\n  {me}c1 = icmp eq i32 {me}rc, 1\n  {me}s1 = select i1 {me}c1, double {me}rf, double {me}s2\n  {me}c0 = icmp eq i32 {me}rc, 0\n  {me}r = select i1 {me}c0, double {me}rn, double {me}s1\n  {me}ge = fcmp oge double {me}r, 0x{lo:016X}\n  {me}lt = fcmp olt double {me}r, 0x{hi:016X}\n  {me}in = and i1 {me}ge, {me}lt"
+        );
+    }
+
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::PushF32(v) => {
@@ -134,6 +147,51 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}w = load i64, ptr {me}p, align 8\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
+                );
+            }
+            X87::PushI32(v) => {
+                let v = self.val(v);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}d = sitofp i32 {v} to double\n  {me}w = bitcast double {me}d to i64"
+                );
+                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+            }
+            X87::PushI64(lo, hi) => {
+                let (lo, hi) = (self.val(lo), self.val(hi));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}i = or i64 {me}h2, {me}l\n  {me}d = sitofp i64 {me}i to double\n  {me}w = bitcast double {me}d to i64"
+                );
+                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+            }
+            X87::Xch(k) => {
+                self.st_ptr(0, &format!("{me}a"));
+                self.st_ptr(k, &format!("{me}b"));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}x = load i64, ptr {me}a, align 8\n  {me}y = load i64, ptr {me}b, align 8\n  store i64 {me}x, ptr {me}b, align 8\n  store i64 {me}y, ptr {me}a, align 8"
+                );
+            }
+            X87::St0I16 | X87::St0I32 => {
+                let (lo, hi, min) = if *x == X87::St0I16 {
+                    (-32768.0, 32768.0, i16::MIN as i32)
+                } else {
+                    (-2147483648.0, 2147483648.0, i32::MIN)
+                };
+                self.st0_round(me, lo, hi);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {min}"
+                );
+            }
+            X87::St0I64Lo | X87::St0I64Hi => {
+                self.st0_round(me, -9.223372036854775808e18, 9.223372036854775808e18);
+                let sh = if *x == X87::St0I64Hi { 32 } else { 0 };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}k = call i64 @llvm.fptosi.sat.i64.f64(double {me}r)\n  {me}v = select i1 {me}in, i64 {me}k, i64 {}\n  {me}h = lshr i64 {me}v, {sh}\n  {me} = trunc i64 {me}h to i32",
+                    i64::MIN
                 );
             }
         }

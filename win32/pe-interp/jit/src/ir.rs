@@ -206,12 +206,36 @@ pub enum X87 {
     /// The value: st(0)'s low or high 32 bits, as is (fst m64's quieting is the front end's).
     St0Lo,
     St0Hi,
+    /// Push the signed 32-bit integer (fild m16, sign-extended, and m32: exact).
+    PushI32(V),
+    /// Push the signed 64-bit integer with these low and high halves, rounded to nearest, ties
+    /// to even (fild m64; Rust's `i64 as f64`).
+    PushI64(V, V),
+    /// Swap st(0) and st(i) (fxch; both past the end are st[7]).
+    Xch(u32),
+    /// The values: st(0) rounded to an integer by the control word's rounding mode (S_FCW bits
+    /// 10-11: nearest even, down, up, toward zero), or the "integer indefinite" (the type's
+    /// minimum) when that is out of the type's range or NaN, as runtime fpu.rs to_i16, to_i32
+    /// and to_i64 (fist/fistp). An i16 comes sign-extended; an i64 as its low and high halves.
+    St0I16,
+    St0I32,
+    St0I64Lo,
+    St0I64Hi,
 }
 
 impl X87 {
     /// Whether the op defines a value.
     pub fn has_value(&self) -> bool {
-        matches!(self, X87::St0F32 | X87::St0Lo | X87::St0Hi)
+        matches!(
+            self,
+            X87::St0F32
+                | X87::St0Lo
+                | X87::St0Hi
+                | X87::St0I16
+                | X87::St0I32
+                | X87::St0I64Lo
+                | X87::St0I64Hi
+        )
     }
 }
 
@@ -260,7 +284,10 @@ pub const S_MM: u32 = 256;
 /// code uses them (front.rs Stats::xmm's X87 bit).
 pub const S_FTOP: u32 = 320;
 pub const S_ST: u32 = 328;
-pub const STATE_SIZE: u32 = 392;
+/// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
+/// move it, fist/fistp round by its RC field.
+pub const S_FCW: u32 = 392;
+pub const STATE_SIZE: u32 = 400;
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
 /// are 8-15.
@@ -307,9 +334,19 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::X87(X87::PushF32(x)) => ok_v(*x, i),
-                Op::X87(X87::PushF64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
-                Op::X87(X87::PushSt(k) | X87::SetSt(k)) => *k < 8,
-                Op::X87(_) => true,
+                Op::X87(X87::PushF64(x, y) | X87::PushI64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
+                Op::X87(X87::PushI32(x)) => ok_v(*x, i),
+                Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
+                Op::X87(
+                    X87::Pop
+                    | X87::St0F32
+                    | X87::St0Lo
+                    | X87::St0Hi
+                    | X87::St0I16
+                    | X87::St0I32
+                    | X87::St0I64Lo
+                    | X87::St0I64Hi,
+                ) => true,
                 Op::Load { addr, .. } => ok_v(*addr, i),
                 Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
                 Op::Fallback { state, .. } => state.iter().all(|&a| ok_v(a, i)),

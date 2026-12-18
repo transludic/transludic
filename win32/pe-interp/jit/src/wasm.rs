@@ -90,7 +90,8 @@ struct Fx<'a> {
     vb: u32,
     slots: u32,
     nblocks: u32,
-    /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`).
+    /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`) and one
+    /// f64 (`t + 3`).
     t: u32,
 }
 
@@ -131,6 +132,45 @@ impl Fx<'_> {
         self.i(I::I32Const(3));
         self.i(I::I32Shl);
         self.i(I::I32Add);
+    }
+
+    /// st(0) rounded to an integer by the control word's RC field (S_FCW bits 10-11: nearest
+    /// even, floor, ceil, trunc; runtime fpu.rs round), into f64 local `t + 3`. Uses `t`.
+    fn st0_round(&mut self) {
+        let (t, d) = (self.t, self.t + 3);
+        self.st_addr(0);
+        self.i(I::F64Load(ma(S_ST as u64, 3)));
+        self.i(I::LocalSet(d));
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        self.i(I::I32Const(10));
+        self.i(I::I32ShrU);
+        self.i(I::I32Const(3));
+        self.i(I::I32And);
+        self.i(I::LocalSet(t));
+        for r in [I::F64Nearest, I::F64Floor, I::F64Ceil, I::F64Trunc] {
+            self.i(I::LocalGet(d));
+            self.i(r);
+        }
+        // rc == 2 ? ceil : trunc, rc == 1 ? floor : that, rc == 0 ? nearest : that.
+        for k in [2, 1, 0] {
+            self.i(I::LocalGet(t));
+            self.i(I::I32Const(k));
+            self.i(I::I32Eq);
+            self.i(I::Select);
+        }
+        self.i(I::LocalSet(d));
+    }
+
+    /// Whether the f64 local `d` is in [lo, hi) (false for NaN), on the stack.
+    fn in_range(&mut self, d: u32, lo: f64, hi: f64) {
+        self.i(I::LocalGet(d));
+        self.i(I::F64Const(lo.into()));
+        self.i(I::F64Ge);
+        self.i(I::LocalGet(d));
+        self.i(I::F64Const(hi.into()));
+        self.i(I::F64Lt);
+        self.i(I::I32And);
     }
 
     /// x86's NaN test of the i64 (a double's bits) on the stack.
@@ -250,6 +290,76 @@ impl Fx<'_> {
                 self.st_addr(0);
                 self.i(I::I64Load(st));
                 if *x == X87::St0Hi {
+                    self.i(I::I64Const(32));
+                    self.i(I::I64ShrU);
+                }
+                self.i(I::I32WrapI64);
+                self.i(I::LocalSet(lv));
+            }
+            X87::PushI32(v) => {
+                let lx = self.l(v);
+                self.i(I::LocalGet(lx));
+                self.i(I::F64ConvertI32S);
+                self.i(I::I64ReinterpretF64);
+                self.i(I::LocalSet(w));
+                self.push(t, t2, w);
+            }
+            X87::PushI64(lo, hi) => {
+                let (ll, lh) = (self.l(lo), self.l(hi));
+                self.i(I::LocalGet(lh));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Const(32));
+                self.i(I::I64Shl);
+                self.i(I::LocalGet(ll));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Or);
+                // Round to nearest, ties to even (wasm's conversion, as Rust's `as`).
+                self.i(I::F64ConvertI64S);
+                self.i(I::I64ReinterpretF64);
+                self.i(I::LocalSet(w));
+                self.push(t, t2, w);
+            }
+            X87::Xch(k) => {
+                // t2 = &st(0), t = &st(k), w = st(k); st(k) = st(0); st(0) = w.
+                self.st_addr(0);
+                self.i(I::LocalSet(t2));
+                self.st_addr(k);
+                self.i(I::LocalSet(t));
+                self.i(I::LocalGet(t));
+                self.i(I::I64Load(st));
+                self.i(I::LocalSet(w));
+                self.i(I::LocalGet(t));
+                self.i(I::LocalGet(t2));
+                self.i(I::I64Load(st));
+                self.i(I::I64Store(st));
+                self.i(I::LocalGet(t2));
+                self.i(I::LocalGet(w));
+                self.i(I::I64Store(st));
+            }
+            X87::St0I16 | X87::St0I32 => {
+                let d = self.t + 3;
+                self.st0_round();
+                let (lo, hi, min) = if *x == X87::St0I16 {
+                    (-32768.0, 32768.0, i16::MIN as i32)
+                } else {
+                    (-2147483648.0, 2147483648.0, i32::MIN)
+                };
+                self.i(I::LocalGet(d));
+                self.i(I::I32TruncSatF64S);
+                self.i(I::I32Const(min));
+                self.in_range(d, lo, hi);
+                self.i(I::Select);
+                self.i(I::LocalSet(lv));
+            }
+            X87::St0I64Lo | X87::St0I64Hi => {
+                let d = self.t + 3;
+                self.st0_round();
+                self.i(I::LocalGet(d));
+                self.i(I::I64TruncSatF64S);
+                self.i(I::I64Const(i64::MIN));
+                self.in_range(d, -9.223372036854775808e18, 9.223372036854775808e18);
+                self.i(I::Select);
+                if *x == X87::St0I64Hi {
                     self.i(I::I64Const(32));
                     self.i(I::I64ShrU);
                 }
@@ -582,7 +692,11 @@ impl Fx<'_> {
 fn function(r: &Region, o: &Options) -> Function {
     let nvals = r.blocks.iter().map(|b| b.ops.len()).max().unwrap_or(0) as u32;
     let vb = L_SLOTS + r.slots;
-    let f = Function::new([(vb - 1 + nvals + 2, ValType::I32), (1, ValType::I64)]);
+    let f = Function::new([
+        (vb - 1 + nvals + 2, ValType::I32),
+        (1, ValType::I64),
+        (1, ValType::F64),
+    ]);
     let mut fx = Fx {
         f,
         o,

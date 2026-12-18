@@ -12,6 +12,13 @@
 //! `x87_stack`: the stack rules against the interpreter (`diff_run`, which compares the x87 stack),
 //! from every top 0..=8 (a push at 0 and a pop at 8 do nothing; st(i) past the end is st[7]), with
 //! a fallback (fadd) between lowered ops.
+//!
+//! `x87_int_lowered` and `x87_int`: fild m16/m32/m64, fist/fistp m16/m32, fistp m64, fxch st(i)
+//! (and its DD/DF aliases), fldcw, fnstcw, fstcw (wait + fnstcw) and wait lower with no fallback
+//! and match the interpreter (`diff_run`, which compares the control word too) in each rounding
+//! mode, from every top 0..=8: ties, the i16/i32/i64 edges, huge values, infinities, NaNs; frndint
+//! and fninit fallbacks between (Abe: fistp 9.86 M, fild 9.62 M, fxch 4.73 M, wait 0.83 M,
+//! fldcw 0.83 M, fnstcw 0.42 M fallbacks a run).
 
 use iced_x86::code_asm::*;
 use runtime::Flags;
@@ -378,4 +385,287 @@ fn x87_stack() {
         }
     }
     assert_eq!(runs, 4 * 9 * 6);
+}
+
+/// fist/fistp sources (bits): zeros, ties (positive and negative, to even and odd), the edges
+/// of i16/i32/i64 either side, values a double holds only as even integers, huge values,
+/// infinities, quiet and signalling NaNs, denormals.
+fn fist_srcs() -> Vec<u64> {
+    let f = [
+        0.0f64,
+        -0.0,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        -3.5,
+        0.499_999_999_999_999_94,
+        -0.499_999_999_999_999_94,
+        32767.5,
+        -32768.5,
+        32768.5,
+        -32769.0,
+        32768.0,
+        -32768.0,
+        32767.0,
+        2147483647.5,
+        -2147483648.5,
+        2147483648.0,
+        -2147483649.0,
+        2147483647.0,
+        4503599627370497.0,
+        9.223372036854775808e18,
+        -9.223372036854775808e18,
+        1e10,
+        -1e10,
+        1e300,
+        -1e300,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut v: Vec<u64> = f.iter().map(|x| x.to_bits()).collect();
+    v.extend([
+        0x43df_ffff_ffff_ffff, // the largest double below 2^63
+        0xc3df_ffff_ffff_ffff,
+        0xc3e0_0000_0000_0001, // just below -2^63
+        0x7ff8_0000_0000_0000,
+        0xfff8_1234_5678_9abc,
+        0x7ff0_0000_0000_0001,
+        0xfff4_0000_dead_beef,
+        0x0000_0000_0000_0001,
+        0x8000_0000_0000_0001,
+    ]);
+    v
+}
+
+/// fild sources: the low 2, 4 or 8 bytes are the integer. i16/i32/i64 extremes and their
+/// neighbours, and i64s a double can't hold (2^53 + 1 and 2^53 + 3 are ties, to even).
+const FILD_SRCS: [u64; 18] = [
+    0,
+    1,
+    u64::MAX,
+    0x7fff,
+    0x8000,
+    0xffff_8000,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff_8000_0000,
+    0x7fff_ffff_ffff_ffff,
+    0x8000_0000_0000_0000,
+    0x8000_0000_0000_0001,
+    (1 << 53) + 1,
+    (1 << 53) + 3,
+    (1u64 << 53).wrapping_add(1).wrapping_neg(),
+    0x1234_5678_9abc_def0,
+    0x0000_0001_0000_0000,
+    0x7fff_ffff_ffff_fdff,
+];
+
+/// fild, fist/fistp, fxch, fldcw/fnstcw/fstcw and wait: the forms the front end lowers (none
+/// may fall back), as (name, code, sources). The code reads [esi] (the source) and [esi+32] (a
+/// control word) and writes [esi+8..esi+32].
+fn int_cases() -> Vec<(String, Asm, bool)> {
+    let fist = true;
+    vec![
+        {
+            let (n, c) = case("fldcw; fld; fist m16, m32; fistp m64; fnstcw", |a| {
+                a.fldcw(word_ptr(esi + 32))?;
+                a.fld(qword_ptr(esi))?;
+                a.fist(word_ptr(esi + 8))?;
+                a.fist(dword_ptr(esi + 12))?;
+                a.fistp(qword_ptr(esi + 16))?;
+                a.fnstcw(word_ptr(esi + 24))?;
+                a.ret()
+            });
+            (n, c, fist)
+        },
+        {
+            // The rounding mode is ctx's (no fldcw): the host's copy in.
+            let (n, c) = case("fld; fld st0; fistp m16; fistp m32", |a| {
+                a.fld(qword_ptr(esi))?;
+                a.fld(st0)?;
+                a.fistp(word_ptr(esi + 8))?;
+                a.fistp(dword_ptr(esi + 12))?;
+                a.ret()
+            });
+            (n, c, fist)
+        },
+        {
+            let (n, c) = case("fild m16, m32, m64", |a| {
+                a.fild(word_ptr(esi))?;
+                a.fild(dword_ptr(esi))?;
+                a.fild(qword_ptr(esi))?;
+                a.fstp(qword_ptr(esi + 8))?;
+                a.fstp(qword_ptr(esi + 16))?;
+                a.fstp(qword_ptr(esi + 24))?;
+                a.ret()
+            });
+            (n, c, !fist)
+        },
+        {
+            let (n, c) = case("fild m64; fistp m64; fild m32; fistp m16", |a| {
+                a.fild(qword_ptr(esi))?;
+                a.fistp(qword_ptr(esi + 8))?;
+                a.fild(dword_ptr(esi))?;
+                a.fistp(word_ptr(esi + 16))?;
+                a.ret()
+            });
+            (n, c, !fist)
+        },
+        {
+            let (n, c) = case("fxch st(1..7) and its aliases", |a| {
+                a.fld(qword_ptr(esi))?;
+                a.fxch(st0, st1)?;
+                a.fxch(st0, st2)?;
+                a.fxch(st0, st3)?;
+                a.fxch(st0, st4)?;
+                a.fxch(st0, st5)?;
+                a.fxch(st0, st6)?;
+                a.fxch(st0, st7)?;
+                a.fxch(st0, st0)?;
+                a.db(&[0xdd, 0xca])?; // fxch st(2), DD C8+i
+                a.db(&[0xdf, 0xcd])?; // fxch st(5), DF C8+i
+                a.fstp(qword_ptr(esi + 8))?;
+                a.fxch(st0, st7)?;
+                a.ret()
+            });
+            (n, c, fist)
+        },
+        {
+            // fstcw is wait + fnstcw.
+            let (n, c) = case("wait; fstcw; fldcw; fnstcw", |a| {
+                a.wait()?;
+                a.fstcw(word_ptr(esi + 8))?;
+                a.fldcw(word_ptr(esi + 32))?;
+                a.wait()?;
+                a.fnstcw(word_ptr(esi + 10))?;
+                a.ret()
+            });
+            (n, c, fist)
+        },
+    ]
+}
+
+/// The same with fallbacks between: frndint reads the control word fldcw set, fninit resets it
+/// (fnstcw after must see the reset), fadd works on the stack fild made.
+fn int_fallback_cases() -> Vec<(String, Asm, bool)> {
+    vec![
+        {
+            let (n, c) = case(
+                "fldcw; frndint (fallback); fistp; fstcw; fninit (fallback); fnstcw",
+                |a| {
+                    a.fldcw(word_ptr(esi + 32))?;
+                    a.fld(qword_ptr(esi))?;
+                    a.frndint()?;
+                    a.fist(dword_ptr(esi + 8))?;
+                    a.fstp(qword_ptr(esi + 16))?;
+                    a.fstcw(word_ptr(esi + 24))?;
+                    a.fninit()?;
+                    a.fnstcw(word_ptr(esi + 26))?;
+                    a.fld(qword_ptr(esi))?;
+                    a.fistp(dword_ptr(esi + 28))?;
+                    a.ret()
+                },
+            );
+            (n, c, true)
+        },
+        {
+            let (n, c) = case("fild; fadd (fallback); fxch; fistp", |a| {
+                a.fild(dword_ptr(esi))?;
+                a.fld(qword_ptr(esi))?;
+                a.fadd_2(st0, st1)?;
+                a.fxch(st0, st1)?;
+                a.fistp(dword_ptr(esi + 8))?;
+                a.fistp(qword_ptr(esi + 16))?;
+                a.ret()
+            });
+            (n, c, true)
+        },
+    ]
+}
+
+/// The lowered forms leave nothing to the interpreter.
+#[test]
+fn x87_int_lowered() {
+    let _serial = crate::tests_exec::serial();
+    let mut bad = Vec::new();
+    for (name, f, _) in &int_cases() {
+        let mut ctx = test_ctx(1);
+        put(&mut ctx, CODE, name, f);
+        let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
+        let plain = |a: u32| (CODE..CODE + SPAN).contains(&a);
+        let fm = front::form(CODE, &read, &plain).expect("region");
+        let n = front::lower(&fm).1.fallbacks;
+        if n != 0 {
+            bad.push(format!("{name}: {n} fallbacks"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("; "));
+}
+
+/// fild, fist/fistp, fxch, fldcw/fnstcw and wait against the interpreter (`diff_run`, which
+/// compares the x87 stack and the control word), in each rounding mode (fldcw's, and ctx's
+/// for the code without one), from every top 0..=8.
+#[test]
+fn x87_int() {
+    let _serial = crate::tests_exec::serial();
+    let mut named = Vec::new();
+    let mut kinds = Vec::new();
+    for (n, c, is_fist) in int_cases().into_iter().chain(int_fallback_cases()) {
+        named.push((n, c));
+        kinds.push(is_fist);
+    }
+    let (mut ctx, mut j, idx) = compiled(&named, false);
+    let vals: [u64; 8] = [
+        0x4004_0000_0000_0000, // 2.5
+        0xbff8_0000_0000_0000, // -1.5
+        0x7ff8_0000_0000_0001,
+        0x41e0_0000_0000_0000, // 2^31
+        0x8000_0000_0000_0000,
+        0x3fe0_0000_0000_0000, // 0.5
+        0xfff0_0000_0000_0000,
+        0x40df_ffe0_0000_0000, // 32767.5
+    ];
+    let fist = fist_srcs();
+    let mut runs = 0;
+    let mut bad = Vec::new();
+    for (((name, _), &i), &is_fist) in named.iter().zip(&idx).zip(&kinds) {
+        let srcs: &[u64] = if is_fist { &fist } else { &FILD_SRCS };
+        for rc in 0..4u16 {
+            for top in 0..=8usize {
+                for (m, &src) in srcs.iter().enumerate() {
+                    let r = &mut ctx.cpu.regs;
+                    (r.esi, r.esp) = (DATA, STACK);
+                    ctx.cpu.flags = Flags::from_bits_retain(0x2);
+                    ctx.cpu.fpu = Default::default();
+                    ctx.cpu.fpu.control = 0x037f & !0xc00 | rc << 10;
+                    ctx.cpu.fpu.st_top = top;
+                    for (k, v) in ctx.cpu.fpu.st.iter_mut().enumerate() {
+                        *v = f64::from_bits(vals[(k + m) % 8]);
+                    }
+                    ctx.memory.write::<u32>(STACK, DONE);
+                    ctx.memory.write::<u64>(DATA, src);
+                    for w in 1..4 {
+                        ctx.memory.write::<u64>(DATA + 8 * w, 0);
+                    }
+                    // fldcw's word: another rounding mode and precision, infinity control set.
+                    let cw = 0x127f & !0xc00 | ((rc + 1) & 3) << 10;
+                    ctx.memory.write::<u64>(DATA + 32, cw as u64);
+                    let ((x, _), d) = diff_run(&mut j, &mut ctx, i);
+                    if !d.is_empty() && bad.len() < 8 {
+                        bad.push(format!(
+                            "{name}, rc {rc}, top {top}, src {src:#x}: {}",
+                            d.join("; ")
+                        ));
+                    }
+                    assert!(x.instrs > 0, "{name}: ran nothing");
+                    runs += 1;
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(runs > 8000, "{runs} runs");
 }

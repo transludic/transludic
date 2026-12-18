@@ -1185,9 +1185,10 @@ impl Fe<'_> {
         }
     }
 
-    /// The x87 loads and stores `x87_code` admits, as the interpreter runs them (runtime
-    /// interp_isa.rs fpu: fld, fst, fstp): on the stack in the state struct (`ir::X87`). A double
-    /// moves as two 4-byte halves.
+    /// The x87 forms `x87_code` admits, as the interpreter runs them (runtime interp_isa.rs fpu:
+    /// fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack and the control
+    /// word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves as two 4-byte
+    /// halves.
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -1232,12 +1233,61 @@ impl Fe<'_> {
                 let a4 = a(self, 4);
                 self.store(4, a4, hi);
             }
-            // Fst_sti | Fstp_sti
-            _ => {
+            Fst_sti | Fstp_sti => {
                 self.emit(Op::X87(X87::SetSt(sti(0))));
             }
+            Fild_m16int | Fild_m32int => {
+                let a0 = a(self, 0);
+                let n = if c == Fild_m16int { 2 } else { 4 };
+                let v = self.load(n, true, a0);
+                self.emit(Op::X87(X87::PushI32(v)));
+            }
+            Fild_m64int => {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                let a4 = a(self, 4);
+                let hi = self.load(4, false, a4);
+                self.emit(Op::X87(X87::PushI64(lo, hi)));
+            }
+            Fist_m16int | Fistp_m16int => {
+                let v = self.emit(Op::X87(X87::St0I16));
+                let a0 = a(self, 0);
+                self.store(2, a0, v);
+            }
+            Fist_m32int | Fistp_m32int => {
+                let v = self.emit(Op::X87(X87::St0I32));
+                let a0 = a(self, 0);
+                self.store(4, a0, v);
+            }
+            Fistp_m64int => {
+                let lo = self.emit(Op::X87(X87::St0I64Lo));
+                let hi = self.emit(Op::X87(X87::St0I64Hi));
+                let a0 = a(self, 0);
+                self.store(4, a0, lo);
+                let a4 = a(self, 4);
+                self.store(4, a4, hi);
+            }
+            // fxch st(0), st(i): the interpreter's fpu_get/fpu_set of both.
+            Fxch_st0_sti | Fxch_st0_sti_DDC8 | Fxch_st0_sti_DFC8 => {
+                self.emit(Op::X87(X87::Xch(sti(1))));
+            }
+            // Read where it's used: a fallback may change it.
+            Fldcw_m2byte => {
+                let a0 = a(self, 0);
+                let v = self.load(2, false, a0);
+                self.emit(Op::StoreState(S_FCW, v));
+            }
+            Fnstcw_m2byte => {
+                let v = self.emit(Op::LoadState(S_FCW));
+                let a0 = a(self, 0);
+                self.store(2, a0, v);
+            }
+            _ => unreachable!("x87_code admits {c:?}"),
         }
-        if matches!(c, Fstp_m32fp | Fstp_m64fp | Fstp_sti) {
+        if matches!(
+            c,
+            Fstp_m32fp | Fstp_m64fp | Fstp_sti | Fistp_m16int | Fistp_m32int | Fistp_m64int
+        ) {
             self.emit(Op::X87(X87::Pop));
         }
     }
@@ -1797,7 +1847,8 @@ impl Fe<'_> {
                 let s = self.sext(eax, 2);
                 self.set_reg32(Register::EAX, s);
             }
-            Nop => {}
+            // The interpreter's wait does nothing (no pending x87 exceptions).
+            Nop | Wait => {}
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -1888,8 +1939,9 @@ pub struct Stats {
     pub fallbacks: u32,
     pub ops: u32,
     /// The vector registers the lowered code uses (bit r: xmm r, bit 8 + r: mm r), in the state
-    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack (`ir::S_FTOP`,
-    /// `ir::S_ST`): the host copies them in and out around the region and its fallbacks.
+    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack and control word
+    /// (`ir::S_FTOP`, `ir::S_ST`, `ir::S_FCW`): the host copies them in and out around the region
+    /// and its fallbacks.
     pub xmm: u32,
 }
 
@@ -1929,7 +1981,7 @@ pub fn supported(i: &Instruction) -> bool {
     if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
         return false;
     }
-    // The memory forms take 4 or 8 bytes, which mem_ok's address forms cover.
+    // The memory forms take 2, 4 or 8 bytes, which mem_ok's address forms cover.
     if x87_code(i.code()) {
         return (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
     }
@@ -1970,6 +2022,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Cdq
             | Cwde
             | Nop
+            | Wait
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -2069,8 +2122,11 @@ fn vec_code(c: Code) -> bool {
     )
 }
 
-/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i). Not the
-/// 80-bit forms, nor fstp's aliases (DF D0+i, DF D8+i).
+/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i); fild of
+/// 16-, 32- and 64-bit integers, fist/fistp of 16- and 32-bit ones, fistp of 64-bit ones; fxch
+/// st(i) (its DD C8+i and DF C8+i aliases too, which the interpreter runs as fxch); fldcw and
+/// fnstcw (fstcw decodes as wait, then fnstcw). Not the 80-bit forms, fisttp, nor fstp's
+/// aliases (DF D0+i, DF D8+i).
 fn x87_code(c: Code) -> bool {
     use Code::*;
     matches!(
@@ -2084,6 +2140,19 @@ fn x87_code(c: Code) -> bool {
             | Fstp_m64fp
             | Fst_sti
             | Fstp_sti
+            | Fild_m16int
+            | Fild_m32int
+            | Fild_m64int
+            | Fist_m16int
+            | Fist_m32int
+            | Fistp_m16int
+            | Fistp_m32int
+            | Fistp_m64int
+            | Fxch_st0_sti
+            | Fxch_st0_sti_DDC8
+            | Fxch_st0_sti_DFC8
+            | Fldcw_m2byte
+            | Fnstcw_m2byte
     )
 }
 

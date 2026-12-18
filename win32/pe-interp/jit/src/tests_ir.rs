@@ -146,6 +146,31 @@ fn op_x87() {
 }
 
 #[test]
+fn op_x87_int() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::PushI32(0)));
+                push(o, Op::X87(X87::PushI64(0, 1)));
+                push(o, Op::X87(X87::Xch(5)));
+                push(o, Op::StoreState(S_FCW, 2));
+                let a = push(o, Op::X87(X87::St0I16));
+                let b = push(o, Op::X87(X87::St0I32));
+                let c = push(o, Op::X87(X87::St0I64Lo));
+                let d = push(o, Op::X87(X87::St0I64Hi));
+                let cw = push(o, Op::LoadState(S_FCW));
+                let x = push(o, Op::Bin(Bin::Xor, a, b));
+                let y = push(o, Op::Bin(Bin::Xor, c, d));
+                let z = push(o, Op::Bin(Bin::Xor, x, y));
+                push(o, Op::Bin(Bin::Xor, z, cw))
+            },
+            0,
+        ),
+        "x87_int",
+    );
+}
+
+#[test]
 fn op_bin_all() {
     use Bin::*;
     for b in [
