@@ -37,6 +37,8 @@ pub type ReportFn = fn(u32, &'static str);
 pub fn set_report(_: ReportFn) {}
 pub type EntryHookFn = fn(&mut Context, u32) -> Option<u32>;
 pub fn set_entry_hook(_: EntryHookFn) {}
+pub fn set_thread_exit_hook(_: fn()) {}
+pub fn thread_exiting() {}
 
 /// tc's translation gap (see interp.rs): without the interpreter, a failure naming the
 /// instruction tc couldn't translate.
