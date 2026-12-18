@@ -11,8 +11,8 @@ use runtime::interp_api::{add_code_range, set_enabled};
 use runtime::{CPU, Context, Flags, Memory};
 
 use crate::{
-    Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, Slots, diff_run, form_region, front, hook,
-    thread_gone,
+    Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, SLOT, SLOTS, Slots, diff_run, form_region, front,
+    hook, install_jit, thread_gone,
 };
 
 /// Case k is assembled at CODE + k * SPAN.
@@ -1197,7 +1197,7 @@ fn hook_jit(ctx: &Context, flush_at: u32) {
         let mut n = Jit::new(ctx).expect("a state slot");
         n.sync = true;
         n.flush_at = flush_at;
-        *j.borrow_mut() = Some(n);
+        install_jit(&mut j.borrow_mut(), n);
     });
 }
 
@@ -1304,9 +1304,38 @@ fn slots_come_back() {
         JIT.with(|j| j.borrow().is_none()),
         "thread_gone kept the Jit"
     );
+    assert_eq!(SLOT.get(), None, "thread_gone kept the slot's note");
     for k in 0..MAX_SLOTS + 8 {
         assert!(Jit::new(&ctx).is_some(), "Jit {k} after thread_gone");
     }
+}
+
+/// A thread that ends inside a region (an `ext` builtin running ExitThread: `thread_gone`
+/// while the region holds the Jit's borrow) gives its slot back then, and only then: the
+/// Jit's own drop later (a test thread does unwind) doesn't give it back a second time.
+#[test]
+fn slot_back_from_inside_a_region() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = test_ctx(1);
+    hook_jit(&ctx, 64);
+    let k = SLOT.get().expect("the hook Jit's slot");
+    let free = |k: u32| {
+        let s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        s.free.iter().filter(|&&x| x == k).count()
+    };
+    assert_eq!(free(k), 0);
+    JIT.with(|j| {
+        let _running = j.borrow_mut();
+        thread_gone();
+        assert_eq!(free(k), 1, "the slot isn't back while a region runs");
+    });
+    JIT.with(|j| j.borrow_mut().take());
+    assert_eq!(free(k), 1, "the slot came back twice");
+    // A Jit made on this thread later gives its own slot back as ever.
+    let n = Jit::new(&ctx).expect("a state slot");
+    let m = n.slot;
+    drop(n);
+    assert_eq!(free(m), 1, "a later Jit's slot didn't come back");
 }
 
 // ---- Compile failures (review round 1, should fix 5).

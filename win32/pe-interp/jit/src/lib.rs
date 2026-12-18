@@ -97,6 +97,8 @@ impl Slots {
 
 static SLOTS: Mutex<Slots> = Mutex::new(Slots::new());
 static NO_SLOT: AtomicU64 = AtomicU64::new(0);
+/// Threads that ended inside a region (`thread_gone` gave their slot back from there).
+static GONE_IN_REGION: AtomicU64 = AtomicU64::new(0);
 
 /// A stale head is compiled again at most this often; then it is interpreted for good.
 const MAX_STALE: u32 = 3;
@@ -499,14 +501,36 @@ thread_local! {
     static JIT: RefCell<Option<Jit>> = const { RefCell::new(None) };
     /// No state slot was free for this thread: it interprets for good.
     static OFF: Cell<bool> = const { Cell::new(false) };
+    /// The state slot of the Jit in JIT, readable while a region runs (the Jit is borrowed
+    /// then), so `thread_gone` can give it back from inside one.
+    static SLOT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The slot `thread_gone` gave back while its Jit was borrowed: that Jit's drop, if it ever
+    /// runs, doesn't give it back again.
+    static GIVEN: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Make `n` this thread's Jit (JIT's value `j`).
+fn install_jit(j: &mut Option<Jit>, n: Jit) {
+    SLOT.set(Some(n.slot));
+    *j = Some(n);
 }
 
 /// The thread ends without unwinding (runtime thread_exiting): drop its Jit, giving back its
-/// state slot. Not while a region runs on this stack (the Jit is borrowed then).
+/// state slot. If a region is running on this stack (the Jit is borrowed: an `ext` builtin,
+/// ExitThread or TerminateThread's stop, ends the thread inside it), the thread never comes
+/// back to it (kernel32 parks it for good), so the slot is given back now, without the Jit.
 fn thread_gone() {
-    let _ = JIT.try_with(|j| {
-        if let Ok(mut j) = j.try_borrow_mut() {
+    let _ = JIT.try_with(|j| match j.try_borrow_mut() {
+        Ok(mut j) => {
+            SLOT.set(None);
             j.take();
+        }
+        Err(_) => {
+            if let Some(k) = SLOT.take() {
+                GIVEN.set(Some(k));
+                GONE_IN_REGION.fetch_add(1, Relaxed);
+                SLOTS.lock().unwrap_or_else(|e| e.into_inner()).release(k);
+            }
         }
     });
 }
@@ -516,10 +540,15 @@ impl Drop for Jit {
         for r in self.regions.iter().flatten() {
             retire_rec(&r.execs);
         }
-        SLOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(self.slot);
+        let given = GIVEN
+            .try_with(|g| g.get() == Some(self.slot) && g.take().is_some())
+            .unwrap_or(false);
+        if !given {
+            SLOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(self.slot);
+        }
     }
 }
 
@@ -1377,7 +1406,7 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
                 return None;
             }
             match Jit::new(ctx) {
-                Some(n) => *j = Some(n),
+                Some(n) => install_jit(&mut *j, n),
                 None => {
                     // No state slot free: this thread interprets.
                     OFF.set(true);
@@ -1706,7 +1735,7 @@ extern "C" fn report() {
         DIFF_SKIP.load(Relaxed)
     );
     eprintln!(
-        "jit: {} exits on a write into the region's own code, {} regions retired (stale or thread gone), {} heads interpreted after {MAX_STALE} stale, {} store flushes, {} heads failed to compile, {} hook asks declined for a pending interrupt, {} threads without a state slot",
+        "jit: {} exits on a write into the region's own code, {} regions retired (stale or thread gone), {} heads interpreted after {MAX_STALE} stale, {} store flushes, {} heads failed to compile, {} hook asks declined for a pending interrupt, {} threads without a state slot, {} ended inside a region",
         SMC_EXITS.load(Relaxed),
         ret.0,
         NEVER_STALE.load(Relaxed),
@@ -1714,6 +1743,7 @@ extern "C" fn report() {
         COMPILE_FAILS.load(Relaxed),
         INTERRUPT_DECLINES.load(Relaxed),
         NO_SLOT.load(Relaxed),
+        GONE_IN_REGION.load(Relaxed),
     );
     eprintln!(
         "jit: ext: {} builtins run from regions ({} with the region's code changed after), {} hook asks while busy (interpreted)",
