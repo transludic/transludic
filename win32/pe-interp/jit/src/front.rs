@@ -497,7 +497,7 @@ struct Fe<'a> {
     /// known in this block: their value in the state struct.
     xmm: [Option<V>; 64],
     /// The vector registers the lowered code used (bit r: register r, as `xmm`).
-    xmm_used: u16,
+    xmm_used: u32,
     f: &'a Formed,
     live: &'a [u32],
     bi: usize,
@@ -1171,6 +1171,61 @@ impl Fe<'_> {
         }
     }
 
+    /// The x87 loads and stores `x87_code` admits, as the interpreter runs them (runtime
+    /// interp_isa.rs fpu: fld, fst, fstp): on the stack in the state struct (`ir::X87`). A double
+    /// moves as two 4-byte halves.
+    fn x87(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        self.xmm_used |= X87_USED;
+        let sti = |n: u32| i.op_register(n) as u32 - Register::ST0 as u32;
+        let a = |s: &mut Self, off: u32| {
+            let a = addr.expect("memory operand");
+            if off == 0 {
+                a
+            } else {
+                s.binc(Bin::Add, a, off)
+            }
+        };
+        let c = i.code();
+        match c {
+            Fld_m32fp => {
+                let a0 = a(self, 0);
+                let b = self.load(4, false, a0);
+                self.emit(Op::X87(X87::PushF32(b)));
+            }
+            Fld_m64fp => {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                let a4 = a(self, 4);
+                let hi = self.load(4, false, a4);
+                self.emit(Op::X87(X87::PushF64(lo, hi)));
+            }
+            Fld_sti => {
+                self.emit(Op::X87(X87::PushSt(sti(0))));
+            }
+            Fst_m32fp | Fstp_m32fp => {
+                let v = self.emit(Op::X87(X87::St0F32));
+                let a0 = a(self, 0);
+                self.store(4, a0, v);
+            }
+            Fst_m64fp | Fstp_m64fp => {
+                let lo = self.emit(Op::X87(X87::St0Lo));
+                let hi = self.emit(Op::X87(X87::St0Hi));
+                let a0 = a(self, 0);
+                self.store(4, a0, lo);
+                let a4 = a(self, 4);
+                self.store(4, a4, hi);
+            }
+            // Fst_sti | Fstp_sti
+            _ => {
+                self.emit(Op::X87(X87::SetSt(sti(0))));
+            }
+        }
+        if matches!(c, Fstp_m32fp | Fstp_m64fp | Fstp_sti) {
+            self.emit(Op::X87(X87::Pop));
+        }
+    }
+
     /// The forms `vec_code` admits, as the interpreter runs them (runtime interp_isa.rs mmx,
     /// xmm_int, sse.rs cvt_i32): mm j is vector register 8 + j, two lanes in the state struct.
     /// The interpreter keeps MMX apart from x87 (no tag word), so these touch only the lanes.
@@ -1399,6 +1454,7 @@ impl Fe<'_> {
             .map(|_| self.ea(i));
         match m {
             _ if vec_code(i.code()) => self.vec(i, addr),
+            _ if x87_code(i.code()) => self.x87(i, addr),
             _ if is_sse(m) => self.sse(i, addr),
             Mov => {
                 let v = self.read(i, 1, size, addr);
@@ -1816,9 +1872,13 @@ pub struct Stats {
     pub fallbacks: u32,
     pub ops: u32,
     /// The vector registers the lowered code uses (bit r: xmm r, bit 8 + r: mm r), in the state
-    /// struct (`ir::S_XMM`, `ir::S_MM`): the host copies them in and out around the region and its fallbacks.
-    pub xmm: u16,
+    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack (`ir::S_FTOP`,
+    /// `ir::S_ST`): the host copies them in and out around the region and its fallbacks.
+    pub xmm: u32,
 }
+
+/// Stats::xmm's bit for the x87 stack.
+pub const X87_USED: u32 = 1 << 16;
 
 /// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
 fn is_back(target: u32, at: u32) -> bool {
@@ -1852,6 +1912,10 @@ pub fn supported(i: &Instruction) -> bool {
     use Mnemonic::*;
     if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
         return false;
+    }
+    // The memory forms take 4 or 8 bytes, which mem_ok's address forms cover.
+    if x87_code(i.code()) {
+        return (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
     }
     let m = i.mnemonic();
     let sse = is_sse(m) || vec_code(i.code());
@@ -1986,6 +2050,24 @@ fn vec_code(c: Code) -> bool {
             | Packssdw_mm_mmm64
             | Cvttps2pi_mm_xmmm64
             | Cvttss2si_r32_xmmm32
+    )
+}
+
+/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i). Not the
+/// 80-bit forms, nor fstp's aliases (DF D0+i, DF D8+i).
+fn x87_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Fld_m32fp
+            | Fld_m64fp
+            | Fld_sti
+            | Fst_m32fp
+            | Fst_m64fp
+            | Fstp_m32fp
+            | Fstp_m64fp
+            | Fst_sti
+            | Fstp_sti
     )
 }
 

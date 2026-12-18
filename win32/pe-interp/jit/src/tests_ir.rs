@@ -124,6 +124,28 @@ fn op_f32_to_i32() {
 }
 
 #[test]
+fn op_x87() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::PushF32(0)));
+                push(o, Op::X87(X87::PushF64(0, 1)));
+                push(o, Op::X87(X87::PushSt(3)));
+                push(o, Op::X87(X87::SetSt(7)));
+                push(o, Op::X87(X87::Pop));
+                let lo = push(o, Op::X87(X87::St0Lo));
+                let hi = push(o, Op::X87(X87::St0Hi));
+                let f = push(o, Op::X87(X87::St0F32));
+                let x = push(o, Op::Bin(Bin::Xor, lo, hi));
+                push(o, Op::Bin(Bin::Xor, x, f))
+            },
+            0,
+        ),
+        "x87",
+    );
+}
+
+#[test]
 fn op_bin_all() {
     use Bin::*;
     for b in [

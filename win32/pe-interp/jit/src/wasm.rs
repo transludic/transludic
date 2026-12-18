@@ -90,6 +90,8 @@ struct Fx<'a> {
     vb: u32,
     slots: u32,
     nblocks: u32,
+    /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`).
+    t: u32,
 }
 
 // Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the store log.
@@ -108,6 +110,185 @@ const L_SLOTS: u32 = L_SEL + 1;
 impl Fx<'_> {
     fn i(&mut self, x: I) {
         self.f.instruction(&x);
+    }
+
+    /// The address of st(k) in the state struct (less S_ST), on the stack: st[top + k], st[7]
+    /// past the end (runtime fpu.rs st_offset). Uses scratch `t`.
+    fn st_addr(&mut self, k: u32) {
+        let t = self.t;
+        self.i(I::LocalGet(0));
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FTOP as u64, 2)));
+        self.i(I::I32Const(k as i32));
+        self.i(I::I32Add);
+        self.i(I::LocalSet(t));
+        self.i(I::I32Const(7));
+        self.i(I::LocalGet(t));
+        self.i(I::LocalGet(t));
+        self.i(I::I32Const(8));
+        self.i(I::I32GeU);
+        self.i(I::Select);
+        self.i(I::I32Const(3));
+        self.i(I::I32Shl);
+        self.i(I::I32Add);
+    }
+
+    /// x86's NaN test of the i64 (a double's bits) on the stack.
+    fn nan64(&mut self) {
+        self.i(I::I64Const(0x7fff_ffff_ffff_ffff));
+        self.i(I::I64And);
+        self.i(I::I64Const(0x7ff0_0000_0000_0000));
+        self.i(I::I64GtU);
+    }
+
+    /// The x87 ops (ir::X87), on the stack in the state struct, branch-free. Doubles move as i64
+    /// bits; a NaN from a conversion takes x86's bits (wasm leaves them to the host).
+    fn x87(&mut self, x: &X87, lv: u32) {
+        let (t, t2, w) = (self.t, self.t + 1, self.t + 2);
+        let st = ma(S_ST as u64, 3);
+        match *x {
+            X87::PushF32(v) => {
+                let lx = self.l(v);
+                // promote(x), or quiet(x) widened: sign, 0x7ff8.., the payload << 29.
+                self.i(I::LocalGet(lx));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Const(0x8000_0000));
+                self.i(I::I64And);
+                self.i(I::I64Const(32));
+                self.i(I::I64Shl);
+                self.i(I::I64Const(0x7ff8_0000_0000_0000));
+                self.i(I::I64Or);
+                self.i(I::LocalGet(lx));
+                self.i(I::I32Const(0x7f_ffff));
+                self.i(I::I32And);
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Const(29));
+                self.i(I::I64Shl);
+                self.i(I::I64Or);
+                self.i(I::LocalGet(lx));
+                self.i(I::F32ReinterpretI32);
+                self.i(I::F64PromoteF32);
+                self.i(I::I64ReinterpretF64);
+                self.i(I::LocalGet(lx));
+                self.i(I::I32Const(0x7fff_ffff));
+                self.i(I::I32And);
+                self.i(I::I32Const(0x7f80_0000));
+                self.i(I::I32GtU);
+                self.i(I::Select);
+                self.i(I::LocalSet(w));
+                self.push(t, t2, w);
+            }
+            X87::PushF64(lo, hi) => {
+                let (ll, lh) = (self.l(lo), self.l(hi));
+                self.i(I::LocalGet(lh));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Const(32));
+                self.i(I::I64Shl);
+                self.i(I::LocalGet(ll));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Or);
+                self.i(I::LocalSet(w));
+                self.push(t, t2, w);
+            }
+            X87::PushSt(k) => {
+                self.st_addr(k);
+                self.i(I::I64Load(st));
+                self.i(I::LocalSet(w));
+                self.push(t, t2, w);
+            }
+            X87::SetSt(k) => {
+                self.st_addr(k);
+                self.st_addr(0);
+                self.i(I::I64Load(st));
+                self.i(I::I64Store(st));
+            }
+            X87::Pop => {
+                // top == 8 ? 8 : top + 1
+                self.i(I::LocalGet(0));
+                self.i(I::LocalGet(0));
+                self.i(I::I32Load(ma(S_FTOP as u64, 2)));
+                self.i(I::LocalTee(t));
+                self.i(I::I32Const(1));
+                self.i(I::I32Add);
+                self.i(I::I32Const(8));
+                self.i(I::LocalGet(t));
+                self.i(I::I32Const(8));
+                self.i(I::I32Ne);
+                self.i(I::Select);
+                self.i(I::I32Store(ma(S_FTOP as u64, 2)));
+            }
+            X87::St0F32 => {
+                self.st_addr(0);
+                self.i(I::I64Load(st));
+                self.i(I::LocalSet(w));
+                // quiet: sign, 0x7fc00000, the payload's top 22 bits.
+                self.i(I::LocalGet(w));
+                self.i(I::I64Const(32));
+                self.i(I::I64ShrU);
+                self.i(I::I32WrapI64);
+                self.i(I::I32Const(0x8000_0000u32 as i32));
+                self.i(I::I32And);
+                self.i(I::I32Const(0x7fc0_0000));
+                self.i(I::I32Or);
+                self.i(I::LocalGet(w));
+                self.i(I::I64Const(29));
+                self.i(I::I64ShrU);
+                self.i(I::I32WrapI64);
+                self.i(I::I32Const(0x7f_ffff));
+                self.i(I::I32And);
+                self.i(I::I32Or);
+                self.i(I::LocalGet(w));
+                self.i(I::F64ReinterpretI64);
+                self.i(I::F32DemoteF64);
+                self.i(I::I32ReinterpretF32);
+                self.i(I::LocalGet(w));
+                self.nan64();
+                self.i(I::Select);
+                self.i(I::LocalSet(lv));
+            }
+            X87::St0Lo | X87::St0Hi => {
+                self.st_addr(0);
+                self.i(I::I64Load(st));
+                if *x == X87::St0Hi {
+                    self.i(I::I64Const(32));
+                    self.i(I::I64ShrU);
+                }
+                self.i(I::I32WrapI64);
+                self.i(I::LocalSet(lv));
+            }
+        }
+    }
+
+    /// Push the double (bits) in local `w`: top == 0 ? nothing (st[0] keeps its value) : st[top
+    /// - 1] = w, top - 1. Uses scratch `t`, `t2`.
+    fn push(&mut self, t: u32, t2: u32, w: u32) {
+        let st = ma(S_ST as u64, 3);
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FTOP as u64, 2)));
+        self.i(I::LocalTee(t));
+        self.i(I::I32Const(1));
+        self.i(I::I32Sub);
+        self.i(I::I32Const(0));
+        self.i(I::LocalGet(t));
+        self.i(I::Select);
+        self.i(I::LocalSet(t2));
+        // The address of st[t2], then t != 0 ? w : st[t2].
+        self.i(I::LocalGet(0));
+        self.i(I::LocalGet(t2));
+        self.i(I::I32Const(3));
+        self.i(I::I32Shl);
+        self.i(I::I32Add);
+        self.i(I::LocalGet(w));
+        self.i(I::LocalGet(0));
+        self.i(I::LocalGet(t2));
+        self.i(I::I32Const(3));
+        self.i(I::I32Shl);
+        self.i(I::I32Add);
+        self.i(I::I64Load(st));
+        self.i(I::LocalGet(t));
+        self.i(I::Select);
+        self.i(I::I64Store(st));
+        self.store_state(S_FTOP, |s| s.i(I::LocalGet(t2)));
     }
     fn l(&self, v: V) -> u32 {
         self.vb + v
@@ -295,6 +476,7 @@ impl Fx<'_> {
                     });
                     self.i(I::LocalSet(lv));
                 }
+                Op::X87(x) => self.x87(x, lv),
                 Op::Select(c, a, bb) => {
                     let (la, lb, lc) = (self.l(*a), self.l(*bb), self.l(*c));
                     self.i(I::LocalGet(la));
@@ -400,13 +582,14 @@ impl Fx<'_> {
 fn function(r: &Region, o: &Options) -> Function {
     let nvals = r.blocks.iter().map(|b| b.ops.len()).max().unwrap_or(0) as u32;
     let vb = L_SLOTS + r.slots;
-    let f = Function::new([(vb - 1 + nvals, ValType::I32)]);
+    let f = Function::new([(vb - 1 + nvals + 2, ValType::I32), (1, ValType::I64)]);
     let mut fx = Fx {
         f,
         o,
         vb,
         slots: r.slots,
         nblocks: r.blocks.len() as u32,
+        t: vb + nvals,
     };
     // Entry: the parameters from the state struct.
     for k in 0..NP as u32 {

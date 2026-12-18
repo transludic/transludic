@@ -142,6 +142,8 @@ pub enum Op {
     F32ToI32(V),
     /// c ? a : b
     Select(V, V, V),
+    /// The x87 register stack in the state struct (`X87`).
+    X87(X87),
     /// Guest memory at a guest address, 1, 2 or 4 bytes.
     Load {
         size: u8,
@@ -180,6 +182,36 @@ pub enum Op {
     /// Terminators.
     Br(Target),
     Call(Box<Call>),
+}
+
+/// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
+/// index at S_FTOP, 8 when empty. A push at top 0 and a pop at 8 do nothing; st(i) is st[top + i],
+/// st[7] past the end. Values in and out are bit patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87 {
+    /// Push the single with these bits, widened (a NaN comes back quiet, its payload kept:
+    /// Intel SDM vol. 1, 4.8.3.4 and table 4-7, as cvtss2sd and fld m32 do).
+    PushF32(V),
+    /// Push the double with these low and high halves, as is (the interpreter's f64 load).
+    PushF64(V, V),
+    /// Push st(i).
+    PushSt(u32),
+    /// st(i) = st(0).
+    SetSt(u32),
+    Pop,
+    /// The value: st(0) narrowed to a single's bits, round to nearest (a NaN comes back quiet
+    /// with its payload's top bits, as cvtsd2ss and fst m32 do).
+    St0F32,
+    /// The value: st(0)'s low or high 32 bits.
+    St0Lo,
+    St0Hi,
+}
+
+impl X87 {
+    /// Whether the op defines a value.
+    pub fn has_value(&self) -> bool {
+        matches!(self, X87::St0F32 | X87::St0Lo | X87::St0Hi)
+    }
 }
 
 impl Op {
@@ -223,7 +255,11 @@ pub const S_RES: u32 = 80;
 pub const S_XMM: u32 = 128;
 /// mm0-7, 8 bytes each (lane 0 first), as the XMM registers: front.rs's vector registers 8-15.
 pub const S_MM: u32 = 256;
-pub const STATE_SIZE: u32 = 320;
+/// The x87 stack's top index (runtime FPU::st_top), then st[0..8] as f64, for the regions whose
+/// code uses them (front.rs Stats::xmm's X87 bit).
+pub const S_FTOP: u32 = 320;
+pub const S_ST: u32 = 328;
+pub const STATE_SIZE: u32 = 392;
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
 /// are 8-15.
@@ -269,6 +305,10 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) | Op::F32ToI32(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
+                Op::X87(X87::PushF32(x)) => ok_v(*x, i),
+                Op::X87(X87::PushF64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
+                Op::X87(X87::PushSt(k) | X87::SetSt(k)) => *k < 8,
+                Op::X87(_) => true,
                 Op::Load { addr, .. } => ok_v(*addr, i),
                 Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
                 Op::Fallback { state, .. } => state.iter().all(|&a| ok_v(a, i)),

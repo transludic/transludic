@@ -45,6 +45,8 @@ mod tests_flags;
 mod tests_ir;
 #[cfg(test)]
 mod tests_spin;
+#[cfg(test)]
+mod tests_x87;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -372,7 +374,8 @@ struct HostData {
     stop: Option<(u32, u32, Flow)>,
     /// The running region's vector registers (XMM and MMX) (front::Stats::xmm), which live in the state struct
     /// while it runs: `fallback` and `ext` copy them out to ctx and back around the host's step.
-    xmm: u16,
+    /// The x87 stack too (front::X87_USED).
+    xmm: u32,
     /// The difftest's log of what the JIT wrote: address, bytes before.
     log: Option<Vec<(u32, Window)>>,
     info: InstructionInfoFactory,
@@ -395,7 +398,7 @@ struct Compiled {
     frames: Vec<Vec<u32>>,
     replayable: bool,
     /// front::Stats::xmm.
-    xmm: u16,
+    xmm: u32,
     execs: Arc<AtomicU64>,
     count: Arc<AtomicU64>,
     /// Its module (`Jit::mods`) and export index there.
@@ -1297,7 +1300,16 @@ impl Jit {
 
 /// The vector registers in `mask` (front::Stats::xmm: bit r xmm r, bit 8 + r mm r) from ctx
 /// into the state struct (ir::S_XMM, ir::S_MM).
-fn xmm_in(ctx: &Context, slot: *mut u8, mask: u16) {
+fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
+    if mask & front::X87_USED != 0 {
+        let fpu = &ctx.cpu.fpu;
+        unsafe {
+            (slot.add(ir::S_FTOP as usize) as *mut u32).write(fpu.st_top as u32);
+            for (k, v) in fpu.st.iter().enumerate() {
+                (slot.add(ir::S_ST as usize + 8 * k) as *mut u64).write_unaligned(v.to_bits());
+            }
+        }
+    }
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         let v = ctx.cpu64.xmm[r].to_le_bytes();
         unsafe {
@@ -1316,7 +1328,19 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u16) {
 }
 
 /// The vector registers in `mask` from the state struct back to ctx.
-fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u16) {
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
+    if mask & front::X87_USED != 0 {
+        let fpu = &mut ctx.cpu.fpu;
+        unsafe {
+            // The region keeps it in 0..=8 (ir::X87).
+            fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
+            for (k, v) in fpu.st.iter_mut().enumerate() {
+                *v = f64::from_bits(
+                    (slot.add(ir::S_ST as usize + 8 * k) as *const u64).read_unaligned(),
+                );
+            }
+        }
+    }
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         let mut v = [0u8; 16];
         unsafe {
@@ -1707,6 +1731,8 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     let jlog = j.store.data_mut().log.take().unwrap_or_default();
     let (jregs, jflags, jxmm) = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu64.xmm);
     let jmm = mm_regs(&ctx.cpu.mmx);
+    let fpu_key = |c: &Context| (c.cpu.fpu.st_top, c.cpu.fpu.st.map(f64::to_bits));
+    let jfpu = fpu_key(ctx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();
     // 2. Undo it.
     for (a, old) in jlog.iter().rev() {
@@ -1785,6 +1811,9 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
         if a != b {
             bad.push(format!("mm{r} jit {a:#018x} interp {b:#018x}"));
         }
+    }
+    if fpu_key(ctx) != jfpu {
+        bad.push(format!("x87 jit {jfpu:x?} interp {:x?}", fpu_key(ctx)));
     }
     if back != j.back {
         bad.push(format!("back edges jit {} interp {back}", j.back));

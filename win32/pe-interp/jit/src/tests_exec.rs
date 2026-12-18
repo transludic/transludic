@@ -1941,7 +1941,7 @@ fn hw_ss(op: usize, a: u32, b: u32) -> u32 {
 
 /// An engine whose wasm NaN results are all the canonical 0x7fc00000 (as some hosts' are):
 /// what Bin::FAdd's x86 NaN must win over.
-fn canon_engine() -> &'static wasmtime::Engine {
+pub(crate) fn canon_engine() -> &'static wasmtime::Engine {
     static E: std::sync::OnceLock<wasmtime::Engine> = std::sync::OnceLock::new();
     E.get_or_init(|| {
         let mut c = crate::config();

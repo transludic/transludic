@@ -61,6 +61,84 @@ impl Lx<'_> {
             "  {p} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 {val}, ptr {p}, align 4, !tbaa !2"
         );
     }
+    /// A pointer to st(k) in the state struct (`{p}`): st[top + k], st[7] past the end.
+    fn st_ptr(&mut self, k: u32, p: &str) {
+        let top = self.load_state(S_FTOP);
+        let _ = writeln!(
+            self.body,
+            "  {p}a = add i32 {top}, {k}\n  {p}o = icmp uge i32 {p}a, 8\n  {p}i = select i1 {p}o, i32 7, i32 {p}a\n  {p}x = zext i32 {p}i to i64\n  {p}y = shl i64 {p}x, 3\n  {p}z = add i64 {p}y, {S_ST}\n  {p} = getelementptr inbounds i8, ptr %st, i64 {p}z"
+        );
+    }
+
+    /// Push the double whose bits are `w` (ir::X87): nothing at top 0.
+    fn x87_push(&mut self, w: &str, me: &str) {
+        let top = self.load_state(S_FTOP);
+        let _ = writeln!(
+            self.body,
+            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {S_ST}\n  {me}p = getelementptr inbounds i8, ptr %st, i64 {me}z\n  {me}old = load i64, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, i64 {me}old, i64 {w}\n  store i64 {me}w, ptr {me}p, align 8"
+        );
+        let t = format!("{me}t");
+        self.store_state(S_FTOP, &t);
+    }
+
+    fn x87(&mut self, x: &X87, me: &str) {
+        match *x {
+            X87::PushF32(v) => {
+                let v = self.val(v);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double\n  {me}b = bitcast double {me}e to i64\n  {me}m = and i32 {v}, 2147483647\n  {me}nan = icmp ugt i32 {me}m, 2139095040\n  {me}u = zext i32 {v} to i64\n  {me}s = and i64 {me}u, 2147483648\n  {me}s2 = shl i64 {me}s, 32\n  {me}pl = and i64 {me}u, 8388607\n  {me}p2 = shl i64 {me}pl, 29\n  {me}q0 = or i64 {me}s2, 9221120237041090560\n  {me}q = or i64 {me}q0, {me}p2\n  {me}w = select i1 {me}nan, i64 {me}q, i64 {me}b"
+                );
+                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+            }
+            X87::PushF64(lo, hi) => {
+                let (lo, hi) = (self.val(lo), self.val(hi));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}w = or i64 {me}h2, {me}l"
+                );
+                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+            }
+            X87::PushSt(k) => {
+                self.st_ptr(k, &format!("{me}p"));
+                let _ = writeln!(self.body, "  {me}w = load i64, ptr {me}p, align 8");
+                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+            }
+            X87::SetSt(k) => {
+                self.st_ptr(0, &format!("{me}s"));
+                self.st_ptr(k, &format!("{me}d"));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}w = load i64, ptr {me}s, align 8\n  store i64 {me}w, ptr {me}d, align 8"
+                );
+            }
+            X87::Pop => {
+                let top = self.load_state(S_FTOP);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}e = icmp eq i32 {top}, 8\n  {me}i = add i32 {top}, 1\n  {me}t = select i1 {me}e, i32 8, i32 {me}i"
+                );
+                let t = format!("{me}t");
+                self.store_state(S_FTOP, &t);
+            }
+            X87::St0F32 => {
+                self.st_ptr(0, &format!("{me}p"));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}d = bitcast i64 {me}w to double\n  {me}f = fptrunc double {me}d to float\n  {me}b = bitcast float {me}f to i32\n  {me}m = and i64 {me}w, 9223372036854775807\n  {me}nan = icmp ugt i64 {me}m, 9218868437227405312\n  {me}h = lshr i64 {me}w, 32\n  {me}h2 = trunc i64 {me}h to i32\n  {me}s = and i32 {me}h2, -2147483648\n  {me}pl = lshr i64 {me}w, 29\n  {me}p2 = trunc i64 {me}pl to i32\n  {me}p3 = and i32 {me}p2, 8388607\n  {me}q0 = or i32 {me}s, 2143289344\n  {me}q = or i32 {me}q0, {me}p3\n  {me} = select i1 {me}nan, i32 {me}q, i32 {me}b"
+                );
+            }
+            X87::St0Lo | X87::St0Hi => {
+                self.st_ptr(0, &format!("{me}p"));
+                let sh = if *x == X87::St0Hi { 32 } else { 0 };
+                let _ = writeln!(
+                    self.body,
+                    "  {me}w = load i64, ptr {me}p, align 8\n  {me}h = lshr i64 {me}w, {sh}\n  {me} = trunc i64 {me}h to i32"
+                );
+            }
+        }
+    }
+
     fn load_state(&mut self, off: u32) -> String {
         self.n += 1;
         let (p, v) = (
@@ -211,6 +289,7 @@ impl Lx<'_> {
                     let x = self.val(*x);
                     let _ = writeln!(self.body, "  {me} = call i32 @llvm.ctpop.i32(i32 {x})");
                 }
+                Op::X87(x) => self.x87(x, &me),
                 Op::Select(c, a, bb) => {
                     let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
                     let _ = writeln!(
