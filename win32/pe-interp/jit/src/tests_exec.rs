@@ -717,6 +717,53 @@ fn shifts() {
     check(v, true);
 }
 
+/// rcr by immediate counts (1 up to the width less 1), each size and memory, with CF in from
+/// the starting flags, from a pending add and from a pending shift; then a condition on CF/OF
+/// or on the ZF/SF it keeps.
+#[test]
+fn rcr() {
+    let mut v = Vec::new();
+    for pre in 0..3 {
+        for (form, counts) in [
+            (0, &[1, 2, 16, 31][..]),
+            (1, &[1, 3, 15][..]),
+            (2, &[1, 4, 7][..]),
+            (3, &[1, 7][..]),
+            (4, &[1, 5, 31][..]),
+            (5, &[1, 6][..]),
+        ] {
+            for &n in counts {
+                for cc in [0, 2, 4, 8, 16] {
+                    let name = format!("rcr pre {pre} form {form} n {n} cc {cc}");
+                    v.push(case(name, move |a| {
+                        match pre {
+                            0 => a.cmp(ebx, ecx),
+                            1 => a.add(edx, ebp),
+                            _ => a.shr(edx, 1),
+                        }?;
+                        match form {
+                            0 => a.rcr(eax, n),
+                            1 => a.rcr(ax, n),
+                            2 => a.rcr(al, n),
+                            3 => a.rcr(bh, n),
+                            4 => a.rcr(dword_ptr(esi + 4), n),
+                            _ => a.rcr(byte_ptr(edi + 3), n),
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
 /// imul's 2- and 3-operand forms; CF and OF from it, ZF and SF kept from the cmp before.
 #[test]
 fn imul() {

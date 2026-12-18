@@ -1326,6 +1326,40 @@ impl Fe<'_> {
                     n,
                 });
             }
+            Rcr => {
+                // An immediate count n, 1 <= n < the width (supported()): the operand and CF
+                // rotated right as one width+1-bit value. Only CF and OF change, OF as the
+                // interpreter sets it for every count (runtime ops/shift.rs rcr: the result's top
+                // two bits differ).
+                let n = (i.immediate8() & 31) as u32;
+                let bits = size as u32 * 8;
+                let a = self.read(i, 0, size, addr);
+                let f = self.cur_flags();
+                let c = self.binc(Bin::And, f, CF);
+                let lo = self.binc(Bin::ShrU, a, n);
+                let top = self.binc(Bin::Shl, c, bits - n);
+                let mut r = self.bin(Bin::Or, lo, top);
+                if n >= 2 {
+                    // The bits rotated past CF (n = 1 rotates none: only CF wraps in).
+                    let wrap = self.binc(Bin::Shl, a, bits + 1 - n);
+                    r = self.bin(Bin::Or, r, wrap);
+                }
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                let out = self.binc(Bin::ShrU, a, n - 1);
+                let cf = self.binc(Bin::And, out, 1);
+                let r1 = self.binc(Bin::ShrU, r, bits - 1);
+                let r2 = self.binc(Bin::ShrU, r, bits - 2);
+                let x = self.bin(Bin::Xor, r1, r2);
+                let of = self.binc(Bin::And, x, 1);
+                let o = self.binc(Bin::Shl, of, 11);
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let f = self.bin(Bin::Or, kept, cf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = None;
+            }
             Imul => {
                 // The 2- and 3-operand forms (16 and 32 bits): CF = OF = signed overflow, the
                 // other flags kept (runtime ops/math.rs imul2_32, imul2_16).
@@ -1547,6 +1581,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Sal
             | Shr
             | Sar
+            | Rcr
             | Imul
             | Xchg
             | Leave
@@ -1595,6 +1630,14 @@ pub fn supported(i: &Instruction) -> bool {
             let n = i.immediate8() as u32 & 31;
             i.op_count() == 2
                 && i.op1_kind() == OpKind::Immediate8
+                && (n as usize) < op_size(i, 0) as usize * 8
+        }
+        // rcr by 0 changes nothing, flags included: lowered only from 1.
+        Rcr => {
+            let n = i.immediate8() as u32 & 31;
+            i.op_count() == 2
+                && i.op1_kind() == OpKind::Immediate8
+                && n >= 1
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
