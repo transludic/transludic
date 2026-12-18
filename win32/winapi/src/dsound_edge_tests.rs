@@ -48,6 +48,7 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
         refills: 0,
         ahead: 0.0,
         trace: Trace::default(),
+        hist: Hist::default(),
         written: Written::default(),
         plays_total: 0,
         created_ms: 0,
