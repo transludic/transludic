@@ -1,6 +1,6 @@
 //! An extern module standing in for one of winapi's DLLs (doc/extern-builtins.md, "Overriding a
-//! winapi DLL"), the fixture of win32/tests/exthello: its WSAStartup succeeds where winapi's
-//! fails with WSASYSNOTREADY. wsock32's other functions (WSAGetLastError...) stay winapi's.
+//! winapi DLL"), the fixture of win32/tests/exthello: its WSAStartup succeeds without starting
+//! winapi's null network (winapi's fails with WSASYSNOTREADY under THESEUS_NET=off). wsock32's other functions (WSAGetLastError...) stay winapi's.
 
 use runtime::Context;
 
