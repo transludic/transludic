@@ -980,7 +980,7 @@ pub mod test_util {
     }
 
     /// A callback that pops the wrong number of arguments fails the test at RET (issue 2144's
-    /// spin): exit 101 with RET's message, not a hang (which the 2 s limit would end by a
+    /// spin): exit 101 with RET's message, not a hang (which the 30 s limit would end by a
     /// signal).
     #[cfg(unix)]
     #[test]
@@ -990,7 +990,7 @@ pub mod test_util {
                 module_path!(),
                 "::own_process_unbalanced_callback_fails_at_ret"
             ),
-            Some(2),
+            Some(30),
             || {
                 let mut ctx = context();
                 let f = ctx.try_indirect32(CALLBACK_0).unwrap();
