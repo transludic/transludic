@@ -93,7 +93,9 @@ pub struct LastCall {
     pub at: AtomicU32,
 }
 
-pub const LAST_CALL_SLOTS: usize = 8;
+/// Slots for 32 threads (Crysis runs about 20; past that, threads share one by id). Was 8, which
+/// left most of Crysis's threads out of a stall report (issue 2186).
+pub const LAST_CALL_SLOTS: usize = 32;
 
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY: LastCall = LastCall {
@@ -107,6 +109,31 @@ const EMPTY: LastCall = LastCall {
     at: AtomicU32::new(0),
 };
 pub static LAST_CALLS: [LastCall; LAST_CALL_SLOTS] = [EMPTY; LAST_CALL_SLOTS];
+
+/// Natively, each slot's function name whole: LastCall::name keeps only the low 32 bits of the
+/// name's address, which is the whole address only in wasm32 (the page's reports). For the native
+/// stall report (stall.rs); a lock per slot, taken only while the notes are on.
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_NAME: std::sync::Mutex<&'static str> = std::sync::Mutex::new("");
+#[cfg(not(target_family = "wasm"))]
+static NAMES: [std::sync::Mutex<&'static str>; LAST_CALL_SLOTS] = [NO_NAME; LAST_CALL_SLOTS];
+
+/// A slot's latest function name (native runs; None in wasm, where the page reads it from memory,
+/// or for a slot not in LAST_CALLS).
+pub fn last_call_name(slot: &LastCall) -> Option<&'static str> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let i = LAST_CALLS.iter().position(|s| std::ptr::eq(s, slot))?;
+        let name = NAMES.get(i)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(*name)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = slot;
+        None
+    }
+}
 
 thread_local! {
     /// This host thread's slot in LAST_CALLS (usize::MAX: none yet).
@@ -132,6 +159,11 @@ const CALLS_ON: u8 = 2;
 pub fn init_from_env() {
     let on = host::env_var("THESEUS_LAST_CALLS").is_some_and(|v| !v.is_empty() && v != "0");
     CALLS.store(if on { CALLS_ON } else { CALLS_OFF }, Ordering::Relaxed);
+}
+
+/// Turn the call notes on whatever THESEUS_LAST_CALLS says (THESEUS_STALL_SECS natively).
+pub fn enable_last_calls() {
+    CALLS.store(CALLS_ON, Ordering::Relaxed);
 }
 
 /// A winapi call (every dllexport wrapper): this thread's slot notes it.
@@ -175,6 +207,10 @@ fn note_call_on(thread_id: u32, name: &'static str, ret: u32) {
     s.len.store(name.len() as u32, Ordering::Relaxed);
     s.ret.store(ret, Ordering::Relaxed);
     s.calls.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(n) = NAMES.get(i) {
+        *n.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    }
 }
 
 /// The last window messages delivered to the program's window procedures (user32 send_message),
