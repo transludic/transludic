@@ -33,6 +33,8 @@ pub mod wasm;
 #[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
+mod tests_flags;
+#[cfg(test)]
 mod tests_ir;
 
 use std::cell::{Cell, RefCell};

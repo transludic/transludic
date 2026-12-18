@@ -16,20 +16,25 @@ use crate::{
 };
 
 /// Case k is assembled at CODE + k * SPAN.
-const CODE: u32 = 0x1000;
-const SPAN: u32 = 0x100;
-const DATA: u32 = 0xC_0000;
-const STACK: u32 = 0xF_0000;
+pub(crate) const CODE: u32 = 0x1000;
+pub(crate) const SPAN: u32 = 0x100;
+pub(crate) const DATA: u32 = 0xC_0000;
+pub(crate) const STACK: u32 = 0xF_0000;
 /// The return address the stack holds on entry (a frame-0 `ret` leaves the region there).
-const DONE: u32 = 0xE_E000;
+pub(crate) const DONE: u32 = 0xE_E000;
 
-type Asm = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
+pub(crate) type Asm = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
 
 /// The JIT's statics (the engine's memory base, the code ranges): one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// One JIT test at a time (tests_flags too).
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Starting values of interest for the operands.
-const VALS: [u32; 13] = [
+pub(crate) const VALS: [u32; 13] = [
     0,
     1,
     0x7f,
@@ -80,12 +85,12 @@ fn inits() -> Vec<Init> {
 /// Compile every case as one module, then run each from every init through `diff_run`.
 /// `lowered`: the cases must lower every instruction (no fallback), so the test covers the
 /// front end rather than the interpreter's step.
-fn check(cases: Vec<(String, Asm)>, lowered: bool) {
+pub(crate) fn check(cases: Vec<(String, Asm)>, lowered: bool) {
     check_mode(cases, lowered, true);
 }
 
 /// A test Context (1 MiB of guest memory) with the cases' code range registered.
-fn test_ctx(n: u32) -> Context {
+pub(crate) fn test_ctx(n: u32) -> Context {
     set_enabled(true);
     assert!(CODE + n * SPAN <= DATA, "too many cases");
     add_code_range(CODE, CODE + n * SPAN, true);
@@ -93,7 +98,7 @@ fn test_ctx(n: u32) -> Context {
 }
 
 /// Assemble case `f` at `at` into ctx's memory.
-fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
+pub(crate) fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
     let mut a = CodeAssembler::new(32).unwrap();
     f(&mut a).unwrap_or_else(|e| panic!("{name}: {e}"));
     let bytes = a
@@ -167,7 +172,7 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
     }
 }
 
-fn case(
+pub(crate) fn case(
     name: impl Into<String>,
     f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static,
 ) -> (String, Asm) {
