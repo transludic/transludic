@@ -567,6 +567,11 @@ struct Buffer {
     /// once it has more than one. A streaming buffer stopped and played again keeps its count
     /// (`stays_streaming`).
     refills: u32,
+    /// Unlocks while playing since the last Play, whatever `stays_streaming` kept: under 2,
+    /// the hold is on only because Play kept `refills` (issue 2147), and the first chunk it holds
+    /// back then is logged once (`kept_logged`), so a hosted run counts how often it mattered.
+    since_play: u32,
+    kept_logged: bool,
     /// Source frames the program has written (Unlocks) that the mixer hasn't read yet, at most
     /// the buffer: past them a streaming buffer holds what it played already. An estimate: a
     /// program rewriting a region it wrote before counts it twice.
@@ -1339,6 +1344,14 @@ impl State {
                     STALLED_FRAMES
                         .fetch_add((frames - n) as u32, std::sync::atomic::Ordering::Relaxed);
                     buffer.hist.held += (frames - n) as f64 * step;
+                    if buffer.since_play < 2 && !buffer.kept_logged {
+                        buffer.kept_logged = true;
+                        log::info!(
+                            "dsound {id:#x}: hold kept across restart: {} frames held back \
+                             (issue 2147: before Buffer::stays_streaming it played on)",
+                            frames - n
+                        );
+                    }
                 }
                 if n == 0 {
                     continue;
@@ -2534,6 +2547,8 @@ pub mod IDirectSound {
                 volume: 0,
                 pan: 0,
                 refills: 0,
+                since_play: 0,
+                kept_logged: false,
                 ahead: 0.0,
                 trace: Trace::default(),
                 hist: Hist::default(),
@@ -2671,6 +2686,8 @@ pub mod IDirectSound {
             volume: original.volume,
             pan: original.pan,
             refills: 0,
+            since_play: 0,
+            kept_logged: false,
             ahead: 0.0,
             trace: Trace::default(),
             hist: Hist::default(),
@@ -3489,6 +3506,7 @@ pub mod IDirectSoundBuffer {
                     (buffer.ahead + (bytes / buffer.format.frame_bytes()) as f64).min(frames);
                 if buffer.playing {
                     buffer.refills = buffer.refills.saturating_add(1);
+                    buffer.since_play = buffer.since_play.saturating_add(1);
                 }
             }
         }
@@ -3582,6 +3600,8 @@ pub mod IDirectSoundBuffer {
             if !buffer.stays_streaming() {
                 buffer.refills = 0;
             }
+            buffer.since_play = 0;
+            buffer.kept_logged = false;
         }
         buffer.playing = true;
         buffer.looping = dwFlags & DSBPLAY_LOOPING != 0;
@@ -4118,6 +4138,8 @@ mod tests {
             volume: 0,
             pan: 0,
             refills: 0,
+            since_play: 0,
+            kept_logged: false,
             ahead: 0.0,
             trace: Trace::default(),
             hist: Hist::default(),

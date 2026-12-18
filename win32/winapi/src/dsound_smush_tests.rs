@@ -328,6 +328,8 @@ fn smush_stall_after_guard_restart_holds() {
                 }
                 assert!(!s.stopped);
                 idle(&mut sim, 2500);
+                // The hold Play kept is what held it: logged once, for hosted runs to count.
+                assert!(lock().buffers.get(&THIS).is_some_and(|b| b.kept_logged));
                 s.queued += 6 * BPS;
                 run(&mut sim, &mut s, 15_000, 70, BPS)
             })();
