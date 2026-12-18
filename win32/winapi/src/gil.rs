@@ -761,6 +761,10 @@ fn acquire() {
         ACQUIRING.set(false);
         if !suspended {
             OWN.set(true);
+            // Running again (trace::LastCall::state): acquire_turn notes it in turn mode, the
+            // lock doesn't in parallel mode, and a stall report then showed every thread
+            // "blocked" since its first wait.
+            crate::trace::note_state(0);
             return;
         }
         let seen = *SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);

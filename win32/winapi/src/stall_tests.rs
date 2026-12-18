@@ -108,3 +108,33 @@ fn stall_notes_stay_on_after_crash_install_reads_env() {
         },
     );
 }
+
+/// THESEUS_THREADS=parallel: a thread back from a blocking call (a wait or sleep, the lock
+/// handed over) is running again, and its line says so. In crystc-stallcheck2 every thread said
+/// "blocked", the main one too while it went on calling: parallel mode's acquire never noted
+/// the thread running again (turn mode's acquire_turn does).
+#[test]
+fn stall_state_running_again_after_a_blocking_call_in_parallel_mode() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::stall_state_running_again_after_a_blocking_call_in_parallel_mode"
+        ),
+        || {
+            // SAFETY: in its own process, before any thread reads the environment.
+            unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
+            crate::trace::enable_last_calls();
+            // A second guest thread exists, so a blocking call hands the lock over.
+            let _ = crate::gil::thread_created();
+            let _held = crate::gil::enter("WaitForSingleObject");
+            note_call(1, "WaitForSingleObject", 0x0040_4000);
+            crate::gil::blocking(|| ());
+            let mut prev = [0u32; LAST_CALL_SLOTS];
+            let t = table(&mut prev, 0);
+            assert!(
+                t.contains("t1 WaitForSingleObject ret=0x404000 calls=1 (+1) running"),
+                "{t:?}"
+            );
+        },
+    );
+}
