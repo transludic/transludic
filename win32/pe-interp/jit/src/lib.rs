@@ -4,7 +4,7 @@
 //! THESEUS_JIT=1 runs them; =2 is the difftest: each region execution runs in the JIT with its
 //! stores logged, is undone, and runs again in the interpreter for the same number of guest
 //! instructions; registers, flags, the exit and every byte either side wrote are compared.
-//! THESEUS_JIT_HOT (default 50) is the compile threshold, THESEUS_JIT_BATCH (default 8) the
+//! THESEUS_JIT_HOT (default HOT_DEFAULT, 1000) is the compile threshold, THESEUS_JIT_BATCH (default 8) the
 //! regions per module, THESEUS_JIT_POLL (default 64) the back edges a region takes before it
 //! lets the host poll. THESEUS_JIT_PERFMAP=1 writes /tmp/perf-<pid>.map (feature `perfmap`).
 //! THESEUS_JIT_DUMP=<file> writes the compiled regions at exit, hottest first.
@@ -30,6 +30,8 @@ pub mod ir;
 pub mod llvm;
 pub mod wasm;
 
+#[cfg(test)]
+mod tests_defaults;
 #[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
@@ -57,7 +59,13 @@ use wasmtime::{
 };
 
 static MODE: AtomicU32 = AtomicU32::new(0);
-static HOT: AtomicU32 = AtomicU32::new(50);
+/// The compile threshold's default: entries before a head is compiled. Measured on Abe at
+/// f90c446f, async compile with covered heads, 3 interleaved runs each (traces/jit-NOTES.md):
+/// HOT 50 9.83-9.86 s wall / ~18.1 s user, 200 8.95-9.01 / ~14.3, 1000 8.53-8.68 / ~11.7
+/// (interpreter 16.13 s). Below it the one compile thread can't keep up (Crysis at 50: 98.7 M
+/// flushes deferred, 398 ms from request to publish).
+const HOT_DEFAULT: u32 = 1000;
+static HOT: AtomicU32 = AtomicU32::new(HOT_DEFAULT);
 static BATCH: AtomicU32 = AtomicU32::new(8);
 static POLL: AtomicU32 = AtomicU32::new(64);
 static SYNC: AtomicU32 = AtomicU32::new(0);
