@@ -505,6 +505,14 @@ pub fn _rmdir(ctx: &mut Context, path: u32) -> i32 {
     }
 }
 
+/// The available drives as a bitmask, bit 0 for A: (Microsoft's documentation of _getdrives).
+/// Microsoft's msvcr80.dll imports it from msvcrt.dll (Crysis's CRT).
+// Wine: dlls/msvcrt/msvcrt.spec `@ cdecl _getdrives() kernel32.GetLogicalDrives` (a forward).
+#[win32_derive::dllexport(cdecl)]
+pub fn _getdrives(ctx: &mut Context) -> u32 {
+    kernel32::GetLogicalDrives(ctx)
+}
+
 /// Changes the current directory.
 // Wine: dlls/msvcrt/dir.c _chdir/_wchdir: SetCurrentDirectoryW; on failure
 // msvcrt_set_errno(GetLastError()), and ERROR_INVALID_NAME becomes ENOENT.

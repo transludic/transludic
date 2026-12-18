@@ -47,6 +47,8 @@ mod file_exports_tests;
 mod file_misc_tests;
 #[cfg(test)]
 mod finite_tests;
+#[cfg(test)]
+mod getdrives_tests;
 mod heap;
 #[cfg(test)]
 mod iob_controlfp_tests;
