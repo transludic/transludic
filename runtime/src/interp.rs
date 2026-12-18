@@ -31,10 +31,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, RflagsBits};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, RflagsBits,
+};
 
 use crate::{Context, FuncFn};
 
@@ -370,7 +373,12 @@ pub fn set_entry_hook(f: EntryHookFn) {
 /// Every address entered so far (process-wide), and how many.
 static ENTERED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
+const SEEN_FAST_SIZE: usize = 1024;
+
 thread_local! {
+    /// Recently entered addresses already in SEEN, direct-mapped (u32::MAX: none).
+    static SEEN_FAST: [std::cell::Cell<u32>; SEEN_FAST_SIZE] =
+        const { [const { std::cell::Cell::new(u32::MAX) }; SEEN_FAST_SIZE] };
     /// Addresses entered on this thread (a filter in front of ENTERED's lock).
     static SEEN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// Return addresses of interpreted calls that came back somewhere else (refused at the
@@ -473,17 +481,7 @@ pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
     );
 }
 
-// ---- Decoding.
-
-/// A decoded instruction, its bytes (to revalidate the entry: nothing tells us when guest code
-/// is overwritten), and what the translation has there (`EXIT_*`).
-#[derive(Clone, Copy)]
-struct Decoded {
-    pc: u32,
-    instr: Instruction,
-    bytes: [u8; 15],
-    exit: u8,
-}
+// ---- Decoding: predecoded basic blocks (deusex-web issue 2134).
 
 /// No translated block starts here.
 const EXIT_NONE: u8 = 0;
@@ -492,15 +490,174 @@ const EXIT_OK: u8 = 1;
 /// A translated block starts here, but it may read flags set before it: keep interpreting.
 const EXIT_FLAGS: u8 = 2;
 
-/// Entries in the direct-mapped decode cache (per thread).
-const CACHE_SIZE: usize = 4096;
+/// A decoded instruction of a block, and whether it may write guest memory (then the rest of
+/// the block is checked against memory after it runs: x86 sees a store into the instruction
+/// stream at the next instruction, Intel SDM vol. 3A 8.1.3 "Handling Self- and Cross-Modifying
+/// Code").
+struct Ins {
+    instr: Instruction,
+    writes: bool,
+    /// A jump target this instruction went to that the interpreter keeps (no translated block
+    /// there: the block map doesn't change; and `accepts`, which stays true once a code range is
+    /// registered: see body), so it isn't looked up again.
+    stay: std::cell::Cell<Option<u32>>,
+    /// The handler that ran it (isa::step_hinted).
+    class: std::cell::Cell<u8>,
+}
+
+/// Straight-line code decoded once: from `pc` up to and including the first instruction that
+/// isn't `FlowControl::Next`, stopping before an invalid instruction (which fails only when it
+/// is reached), before an address where a translated block starts (the hand-off is decided at
+/// block heads), and at MAX_BLOCK instructions. `bytes` are the code bytes it was decoded from:
+/// nothing tells the interpreter when guest code is overwritten (guest stores, host writes into
+/// guest memory, another thread), so each entry compares them with memory, once per block
+/// instead of once per instruction.
+///
+/// A store by this thread into the running block is seen at the next instruction (`Ins::writes`).
+/// A store by another thread into it is seen at the next block entry or the next store of this
+/// thread, so up to MAX_BLOCK instructions later: x86 lets the executing processor run stale
+/// code until it serializes (Intel SDM vol. 3A 8.1.3, cross-modifying code: the modifying
+/// processor's write is guaranteed visible only after a serializing instruction on the
+/// executing one).
+struct Block {
+    pc: u32,
+    /// What the translation has at `pc` (`EXIT_*`). It can go stale when cold code becomes
+    /// callable (cold.rs: find_func then finds more): cold_entry clears this thread's cache,
+    /// but a block held by a suspended `body` frame keeps its old EXIT_NONE, which is safe:
+    /// that frame keeps interpreting, as it would have.
+    exit: u8,
+    bytes: Box<[u8]>,
+    ins: Box<[Ins]>,
+    /// The blocks run after this one last time, (address, block), at its fall-through [0] and
+    /// elsewhere [1] (a jump's target): found again without the cache. Weak, so loops don't
+    /// keep each other alive; still byte-checked at each entry.
+    succ: [std::cell::Cell<Option<(u32, Weak<Block>)>>; 2],
+}
+
+const MAX_BLOCK: usize = 64;
+
+impl Block {
+    /// Whether guest memory from block offset `off` on still holds the bytes decoded there.
+    #[inline(always)]
+    fn same_from(&self, ctx: &Context, off: usize) -> bool {
+        let (Some(want), Some(at)) = (
+            self.bytes.get(off..),
+            (crate::fold(self.pc) as usize).checked_add(off),
+        ) else {
+            return false;
+        };
+        let Some(end) = at.checked_add(want.len()) else {
+            return false;
+        };
+        ctx.memory
+            .bytes
+            .get(at..end)
+            .is_some_and(|have| same_bytes(have, want))
+    }
+}
+
+/// `a == b`, inline in 8-byte words (blocks are a few dozen bytes: a call to memcmp cost more).
+#[inline(always)]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let word = |s: &[u8], k: usize| {
+        s.get(k..k + 8)
+            .and_then(|w| <[u8; 8]>::try_from(w).ok())
+            .map(u64::from_ne_bytes)
+    };
+    let mut k = 0;
+    while k + 8 <= a.len() {
+        if word(a, k) != word(b, k) {
+            return false;
+        }
+        k += 8;
+    }
+    while k < a.len() {
+        if a.get(k) != b.get(k) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Entries in the direct-mapped block cache (per thread): a table of 64 KB.
+const CACHE_SIZE: usize = 8192;
+
+/// The most bytes the cached blocks of one thread may hold (`Block::cost`); past it the cache
+/// is emptied and refills. Without it, 8192 full blocks (64 instructions of about 56 bytes, and
+/// their code bytes) would be about 37 MB per thread, against 256 KB for the per-instruction
+/// cache before blocks; typical blocks of 5 to 8 instructions fill the table at about 4 MB.
+/// Each guest thread has its own cache, which on wasm with parallel threads (Crysis) all comes
+/// out of the one linear memory.
+const CACHE_BUDGET: usize = 4 << 20;
 
 fn slot(pc: u32) -> usize {
     (pc.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_SIZE.trailing_zeros())) as usize
 }
 
 thread_local! {
-    static CACHE: RefCell<Vec<Option<Decoded>>> = RefCell::new(vec![None; CACHE_SIZE]);
+    /// Per thread, so guest threads running in parallel (THESEUS_THREADS=parallel) share
+    /// nothing here; a block another thread overwrites fails its byte check at the next entry.
+    /// The running block is held by its Rc, never by a borrow: a nested `run` (a call) may
+    /// replace or clear the entry.
+    static BLOCKS: RefCell<Vec<Option<Rc<Block>>>> = const { RefCell::new(Vec::new()) };
+    /// What the blocks in BLOCKS cost (`Block::cost`), and the budget (CACHE_BUDGET; tests
+    /// lower it).
+    static CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(CACHE_BUDGET) };
+    /// How often the budget emptied the cache (tests).
+    static FLUSHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn clear_blocks() {
+    BLOCKS.with(|c| c.borrow_mut().clear());
+    CACHE_BYTES.set(0);
+}
+
+impl Block {
+    /// The heap bytes the block holds (its Rc, instructions and code bytes).
+    fn cost(&self) -> usize {
+        std::mem::size_of::<Block>()
+            + 2 * std::mem::size_of::<usize>()
+            + self.ins.len() * std::mem::size_of::<Ins>()
+            + self.bytes.len()
+    }
+}
+
+/// Put `b` in the cache at `pc`'s slot, within the budget.
+fn store_block(pc: u32, b: &Rc<Block>) {
+    BLOCKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_empty() {
+            c.resize(CACHE_SIZE, None);
+        }
+        let Some(s) = c.get_mut(slot(pc)) else {
+            return;
+        };
+        let old = s.replace(b.clone()).map_or(0, |o| o.cost());
+        let bytes = CACHE_BYTES.get().saturating_sub(old) + b.cost();
+        if bytes <= BUDGET.get() {
+            CACHE_BYTES.set(bytes);
+            return;
+        }
+        // Over budget: empty the cache (blocks being run are held by their Rc) and keep `b`.
+        c.iter_mut().for_each(|s| *s = None);
+        if let Some(s) = c.get_mut(slot(pc)) {
+            *s = Some(b.clone());
+        }
+        CACHE_BYTES.set(b.cost());
+        FLUSHES.set(FLUSHES.get().wrapping_add(1));
+    });
+}
+
+/// The cache's bytes and flushes on this thread (tests), after setting its budget.
+#[cfg(test)]
+fn cache_budget_stats(budget: usize) -> (usize, u64) {
+    BUDGET.set(budget);
+    (CACHE_BYTES.get(), FLUSHES.get())
 }
 
 fn decode_at(ctx: &Context, pc: u32) -> (Instruction, [u8; 15]) {
@@ -587,40 +744,118 @@ fn count_may_be_zero(i: &Instruction) -> bool {
     }
 }
 
-fn decode(ctx: &mut Context, pc: u32) -> (Instruction, u8) {
-    let hit = CACHE.with(|c| {
-        let c = c.borrow();
-        let d = c[slot(pc)].as_ref().filter(|d| d.pc == pc)?;
-        let len = d.instr.len();
-        (ctx.memory.read::<[u8; 15]>(pc)[..len] == d.bytes[..len]).then_some((d.instr, d.exit))
-    });
-    if let Some(h) = hit {
-        return h;
-    }
-    let (instr, bytes) = decode_at(ctx, pc);
-    if instr.is_invalid() {
-        ctx.dump();
-        crate::note_failure("interp-invalid", pc);
-        panic!("interp: invalid instruction at {pc:#x} ({bytes:02x?})");
-    }
+/// What the translation has at `pc` (`EXIT_*`).
+fn exit_at(ctx: &Context, pc: u32) -> u8 {
     // Not lookup_func: its cache also holds the interpreter's own entries (dispatch_slow).
     let known = ctx.find_func(pc).is_some() || ctx.find_block(pc).is_some();
-    let exit = if !known {
+    if !known {
         EXIT_NONE
     } else if exit_ok(ctx, pc) {
         EXIT_OK
     } else {
         EXIT_FLAGS
-    };
-    CACHE.with(|c| {
-        c.borrow_mut()[slot(pc)] = Some(Decoded {
-            pc,
+    }
+}
+
+/// Whether `i` may write guest memory: an operand, the stack, a string destination.
+/// `stack_pointer_increment() < 0` is a deliberate backstop: iced's used_memory already lists
+/// push's and call's stack writes (so no test depends on it), but a stack write it might leave
+/// out would otherwise skip the in-block check.
+fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
+    i.stack_pointer_increment() < 0
+        || info.info(i).used_memory().iter().any(|m| {
+            matches!(
+                m.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            )
+        })
+}
+
+/// Decode the block at `pc` (see `Block`).
+fn decode_block(ctx: &Context, pc: u32) -> Block {
+    let (first, bytes) = decode_at(ctx, pc);
+    if first.is_invalid() {
+        ctx.dump();
+        crate::note_failure("interp-invalid", pc);
+        panic!("interp: invalid instruction at {pc:#x} ({bytes:02x?})");
+    }
+    let mut info = InstructionInfoFactory::new();
+    let mut code = Vec::with_capacity(32);
+    let mut ins = Vec::with_capacity(8);
+    let (mut instr, mut bytes) = (first, bytes);
+    loop {
+        let len = instr.len();
+        code.extend_from_slice(bytes.get(..len).unwrap_or(&[]));
+        let writes = may_write(&mut info, &instr);
+        let flow = instr.flow_control();
+        let next = instr.next_ip32();
+        ins.push(Ins {
             instr,
-            bytes,
-            exit,
+            writes,
+            stay: std::cell::Cell::new(None),
+            class: std::cell::Cell::new(isa::class::UNKNOWN),
         });
+        if flow != FlowControl::Next || ins.len() >= MAX_BLOCK {
+            break;
+        }
+        (instr, bytes) = decode_at(ctx, next);
+        let total = (code.len() + instr.len()) as u32;
+        if instr.is_invalid()
+            || next.wrapping_sub(pc) != code.len() as u32
+            || !crate::memory::folds_contiguous(pc, total)
+            || exit_at(ctx, next) != EXIT_NONE
+        {
+            break;
+        }
+    }
+    Block {
+        pc,
+        exit: exit_at(ctx, pc),
+        bytes: code.into_boxed_slice(),
+        ins: ins.into_boxed_slice(),
+        succ: Default::default(),
+    }
+}
+
+/// The block run after `prev`, at `pc`: its link if that is still alive, at `pc` and unchanged;
+/// else `block`, then linked.
+#[inline(always)]
+fn successor(ctx: &Context, prev: &Block, pc: u32) -> Rc<Block> {
+    let fall = pc.wrapping_sub(prev.pc) as usize == prev.bytes.len();
+    let Some(link) = prev.succ.get(!fall as usize) else {
+        return block(ctx, pc);
+    };
+    let linked = link.take();
+    let hit = linked
+        .as_ref()
+        .filter(|(at, _)| *at == pc)
+        .and_then(|(_, w)| w.upgrade())
+        .filter(|b| b.same_from(ctx, 0));
+    if let Some(b) = hit {
+        link.set(linked);
+        return b;
+    }
+    let b = block(ctx, pc);
+    link.set(Some((pc, Rc::downgrade(&b))));
+    b
+}
+
+/// The block at `pc`: cached if its bytes are unchanged, else decoded (again).
+fn block(ctx: &Context, pc: u32) -> Rc<Block> {
+    let hit = BLOCKS.with(|c| {
+        let c = c.borrow();
+        let b = c.get(slot(pc))?.as_ref()?;
+        (b.pc == pc && b.same_from(ctx, 0)).then(|| b.clone())
     });
-    (instr, exit)
+    if let Some(b) = hit {
+        return b;
+    }
+    let b = Rc::new(decode_block(ctx, pc));
+    store_block(pc, &b);
+    b
 }
 
 // ---- Running.
@@ -636,8 +871,15 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     {
         return r;
     }
-    if !SEEN.with(|s| s.borrow().contains(&pc)) {
-        note_entry(ctx, pc);
+    // SEEN_FAST filters SEEN's hash lookups (once an address is in SEEN, it stays).
+    let k = (pc.wrapping_mul(0x9E37_79B1) >> (32 - SEEN_FAST_SIZE.trailing_zeros())) as usize;
+    if !SEEN_FAST.with(|f| f.get(k).is_some_and(|c| c.get() == pc)) {
+        if !SEEN.with(|s| s.borrow().contains(&pc)) {
+            note_entry(ctx, pc);
+        }
+        if SEEN.with(|s| s.borrow().contains(&pc)) {
+            SEEN_FAST.with(|f| f.get(k).map(|c| c.set(pc)));
+        }
     }
     let hook = ENTRY_HOOK.load(Ordering::Relaxed);
     if !hook.is_null() {
@@ -685,7 +927,7 @@ fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
     if crate::cold::ready() && !df_set(ctx) && (crate::cold::is_entry(pc) || exit_ok(ctx, pc)) {
         ctx.func_cache = Context::new_func_cache();
         *ctx.cache.borrow_mut() = Default::default();
-        CACHE.with(|c| c.borrow_mut().iter_mut().for_each(|d| *d = None));
+        clear_blocks();
         return Some(ctx.dispatch(pc));
     }
     crate::cold::hit(pc);
@@ -713,7 +955,7 @@ fn df_set(ctx: &Context) -> bool {
 /// Whether `t` may be handed to the trampoline, which dispatches it: to the interpreter (no
 /// translation there), or to a translation that doesn't read flags set before it.
 fn resumable(ctx: &mut Context, t: u32) -> bool {
-    !df_set(ctx) && decode(ctx, t).1 != EXIT_FLAGS
+    !df_set(ctx) && block(ctx, t).exit != EXIT_FLAGS
 }
 
 /// How often an interpreted loop gives another thread the turn: every SPIN_EVERY backward jumps
@@ -742,9 +984,15 @@ fn back_edge() {
 
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
     let mut first = true;
+    let count = stats::on();
+    // The block just run: its successor at `pc` may be linked (Block::succ).
+    let mut last: Option<Rc<Block>> = None;
     loop {
-        let (instr, exit) = decode(ctx, pc);
-        if exit == EXIT_OK && !first && !df_set(ctx) {
+        let blk = match last.take() {
+            Some(b) => successor(ctx, &b, pc),
+            None => block(ctx, pc),
+        };
+        if blk.exit == EXIT_OK && !first && !df_set(ctx) {
             // Back on translated code: a tail call into it.
             if log_on() {
                 eprintln!("interp: exit to translated {pc:#x}");
@@ -752,48 +1000,73 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
             return ctx.dispatch(pc);
         }
         first = false;
-        if stats::on() {
-            stats::instr();
-        }
-        let next = instr.next_ip32();
-        match isa::step(ctx, &instr) {
-            Flow::Next => pc = next,
-            Flow::Jump(t) => {
-                // A tail jump to a builtin (a COM method through its vtable, an import through a
-                // thunk), or out of the code the interpreter may run (copied code, or junk that
-                // should fail as unknown-addr): dispatch takes it from here.
-                if ctx.find_block(t).is_some() || !accepts(ctx, t) {
-                    return ctx.dispatch(t);
-                }
-                // A backward jump is a loop: let a pending interrupt in (the trampoline serves
-                // it and dispatches `t` again). Only where that dispatch may enter translated
-                // code (or the interpreter again): not onto a translation that reads flags set
-                // before it, or with DF set (see df_set). The interrupt waits for a later jump.
-                if t <= pc {
-                    back_edge();
-                }
-                if t <= pc && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
-                    note_resume(t);
-                    return t;
-                }
-                pc = t;
+        for d in blk.ins.iter() {
+            if count {
+                stats::instr();
             }
-            Flow::Call(t) => {
-                ctx.push32(next);
-                let r = ctx.dispatch(t);
-                if r != next {
-                    note_resume(next);
-                    return r;
+            let at = pc;
+            let next = d.instr.next_ip32();
+            match isa::step_hinted(ctx, &d.instr, &d.class) {
+                Flow::Next => {
+                    pc = next;
+                    // A store into the rest of this block: decode from here again.
+                    if d.writes && !blk.same_from(ctx, next.wrapping_sub(blk.pc) as usize) {
+                        break;
+                    }
                 }
-                pc = next;
+                Flow::Jump(t) => {
+                    // A tail jump to a builtin (a COM method through its vtable, an import
+                    // through a thunk), or out of the code the interpreter may run (copied
+                    // code, or junk that should fail as unknown-addr): dispatch takes it from
+                    // here.
+                    if d.stay.get() != Some(t) {
+                        if ctx.find_block(t).is_some() || !accepts(ctx, t) {
+                            return ctx.dispatch(t);
+                        }
+                        // Kept only once a code range is registered: before that, `plausible`
+                        // uses the spike's page_has_code rule, and the first add_code_range
+                        // switches it to CODE_PAGES, which may refuse `t` (then dispatch must
+                        // fail it as unknown-addr, as before). After it, pages are only added.
+                        if ANY_RANGE.load(Ordering::Relaxed) {
+                            d.stay.set(Some(t));
+                        }
+                    }
+                    // A backward jump is a loop: let a pending interrupt in (the trampoline
+                    // serves it and dispatches `t` again). Only where that dispatch may enter
+                    // translated code (or the interpreter again): not onto a translation that
+                    // reads flags set before it, or with DF set (see df_set). The interrupt
+                    // waits for a later jump.
+                    if t <= at {
+                        back_edge();
+                    }
+                    if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                        note_resume(t);
+                        return t;
+                    }
+                    pc = t;
+                    break;
+                }
+                Flow::Call(t) => {
+                    ctx.push32(next);
+                    let r = ctx.dispatch(t);
+                    if r != next {
+                        note_resume(next);
+                        return r;
+                    }
+                    pc = next;
+                    break;
+                }
+                Flow::Ret(t) => return t,
             }
-            Flow::Ret(t) => return t,
         }
+        last = Some(blk);
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cache;
 #[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
@@ -809,4 +1082,8 @@ mod tests_real;
 #[cfg(test)]
 mod tests_real_hlt;
 #[cfg(test)]
+mod tests_regs;
+#[cfg(test)]
 mod tests_retro;
+#[cfg(test)]
+mod tests_smc;
