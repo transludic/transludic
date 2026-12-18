@@ -1526,7 +1526,7 @@ impl Surface {
     /// This surface's pixels as the host takes them: 8-bit ones as palette indices plus the
     /// palette's colors (the host looks them up as it draws, so a frame crosses as a quarter of
     /// the bytes), others as RGBA. None when there is nothing to show (see to_rgba).
-    fn frame<'a>(
+    pub(super) fn frame<'a>(
         &self,
         mem: &'a Memory,
         palette: &Option<Rc<RefCell<Palette>>>,
@@ -1795,7 +1795,7 @@ pub(crate) static TEXTURE_UPLOADS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// A surface's pixels for the host (Surface::frame).
-enum Frame<'a> {
+pub(super) enum Frame<'a> {
     /// Palette indices, and the palette as R, G, B, 0xff.
     Indexed(std::borrow::Cow<'a, [u8]>, [u8; 1024]),
     Rgba(std::borrow::Cow<'a, [u8]>),
@@ -1810,7 +1810,7 @@ impl Frame<'_> {
     }
 
     /// Hand an RGBA frame's converted buffer back for the next frame (Surface::frame).
-    fn recycle(self) {
+    pub(super) fn recycle(self) {
         if let Frame::Rgba(std::borrow::Cow::Owned(buf)) = self {
             super::rgba::give_scratch(buf);
         }

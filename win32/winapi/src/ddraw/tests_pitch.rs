@@ -9,27 +9,27 @@ use crate::test_util::{context_of, in_own_process};
 use runtime::Context;
 
 const HWND: u32 = 1;
-const OUT: u32 = 0x2010;
-const DESC: u32 = 0x2100; // DDSURFACEDESC
+pub(super) const OUT: u32 = 0x2010;
+pub(super) const DESC: u32 = 0x2100; // DDSURFACEDESC
 const IID: u32 = 0x2000;
 /// The program's own pixel memory, past the test heap (0x9000..0x1_9000).
 const USER: u32 = 0x1_a000;
 
-fn rd(ctx: &Context, at: u32) -> u32 {
+pub(super) fn rd(ctx: &Context, at: u32) -> u32 {
     ctx.memory.read::<u32>(at)
 }
 
-fn wr(ctx: &mut Context, at: u32, v: u32) {
+pub(super) fn wr(ctx: &mut Context, at: u32, v: u32) {
     ctx.memory.write::<u32>(at, v)
 }
 
-fn clear(ctx: &mut Context, at: u32, len: u32) {
+pub(super) fn clear(ctx: &mut Context, at: u32, len: u32) {
     if let Some(m) = crate::guest::bytes_mut(&mut ctx.memory, at, len as usize) {
         m.fill(0);
     }
 }
 
-fn setup() -> Context {
+pub(super) fn setup() -> Context {
     // 128 KiB of guest memory: the heap below holds two 63x63 32-bit surfaces (~0x7e00).
     let ctx = context_of(0x2_0000);
     crate::kernel32::init_state(0, 0..0);
@@ -54,7 +54,7 @@ fn setup() -> Context {
 }
 
 const VIDEOMEMORY: u32 = 0x4000;
-const SYSTEMMEMORY: u32 = 0x800;
+pub(super) const SYSTEMMEMORY: u32 = 0x800;
 
 /// A w x h X8R8G8B8 offscreen surface in `mem`.
 fn surface(ctx: &mut Context, dd: u32, w: u32, h: u32, mem: u32) -> u32 {
@@ -76,7 +76,7 @@ fn surface(ctx: &mut Context, dd: u32, w: u32, h: u32, mem: u32) -> u32 {
 }
 
 /// (lpSurface, lPitch) of a lock.
-fn map(ctx: &mut Context, s: u32) -> (u32, u32) {
+pub(super) fn map(ctx: &mut Context, s: u32) -> (u32, u32) {
     clear(ctx, DESC, 108);
     wr(ctx, DESC, 108);
     assert_eq!(IDirectDrawSurface::Lock(ctx, s, 0, DESC, 0x1, 0), DD::OK);
@@ -85,7 +85,7 @@ fn map(ctx: &mut Context, s: u32) -> (u32, u32) {
     m
 }
 
-fn new_ddraw(ctx: &mut Context) -> u32 {
+pub(super) fn new_ddraw(ctx: &mut Context) -> u32 {
     assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
     let dd = rd(ctx, OUT);
     assert_eq!(IDirectDraw::SetCooperativeLevel(ctx, dd, HWND, 8), DD::OK);

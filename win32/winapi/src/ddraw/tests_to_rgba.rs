@@ -301,6 +301,73 @@ fn reused_buffer_keeps_its_allocation() {
     assert_eq!(out.len(), 65536 * 4);
 }
 
+/// Surface::frame hands the host a 16 or 32-bit surface's pixels as to_rgba converts them (the
+/// old conversion's bytes), and Frame::recycle hands the buffer back for the next frame.
+#[test]
+fn frame_is_to_rgba_in_a_reused_buffer() {
+    use super::ddraw::{Frame, surface_of};
+    use super::tests_pitch::{DESC, OUT, SYSTEMMEMORY, clear, map, new_ddraw, rd, setup, wr};
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::frame_is_to_rgba_in_a_reused_buffer"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_ddraw(ctx);
+            let mut rng = Rng(0xf4a3e);
+            for (bits, r, g, b) in [
+                (16u32, 0xf800u32, 0x07e0u32, 0x001fu32),
+                (16, 0x7c00, 0x03e0, 0x001f),
+                (32, 0xff_0000, 0xff00, 0xff),
+            ] {
+                let (w, h) = (5u32, 3u32);
+                clear(ctx, DESC, 108);
+                wr(ctx, DESC, 108);
+                wr(ctx, DESC + 4, 0x1 | 0x2 | 0x4 | 0x1000); // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+                wr(ctx, DESC + 8, h);
+                wr(ctx, DESC + 12, w);
+                let pf = DESC + 72;
+                wr(ctx, pf, 32);
+                wr(ctx, pf + 4, 0x40); // DDPF_RGB
+                wr(ctx, pf + 12, bits);
+                wr(ctx, pf + 16, r);
+                wr(ctx, pf + 20, g);
+                wr(ctx, pf + 24, b);
+                wr(ctx, DESC + 104, 0x40 | SYSTEMMEMORY); // OFFSCREENPLAIN
+                assert_eq!(
+                    super::IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0),
+                    super::DD::OK
+                );
+                let s = rd(ctx, OUT);
+                let (p, pitch) = map(ctx, s);
+                let bpp = (bits / 8) as usize;
+                let row = w as usize * bpp;
+                // 5 pixels of 2 bytes are 10 of a 16-byte row: the frame skips the rest.
+                assert!(pitch as usize > row, "{bits}: pitch {pitch}");
+                let fill = rng.bytes(pitch as usize * h as usize);
+                crate::guest::write_bytes(&mut ctx.memory, p, &fill);
+                let packed: Vec<u8> = fill
+                    .chunks(pitch as usize)
+                    .flat_map(|r| r[..row].iter().copied())
+                    .collect();
+                let want = old_to_rgba(&packed, bpp, r, g, b);
+                let (surf, _) = surface_of(s).expect("surface");
+                let surf = surf.borrow();
+                let got = surf.to_rgba(&ctx.memory, &None).expect("to_rgba");
+                assert_eq!(&*got, &want[..], "{bits}: to_rgba");
+                let _ = take_scratch();
+                let Some(Frame::Rgba(px)) = surf.frame(&ctx.memory, &None) else {
+                    panic!("{bits}: no RGBA frame");
+                };
+                assert_eq!(&*px, &want[..], "{bits}: frame");
+                Frame::Rgba(px).recycle();
+                let back = take_scratch();
+                assert!(back.capacity() >= want.len(), "{bits}: not recycled");
+                give_scratch(back);
+            }
+        },
+    );
+}
+
 /// `cargo test --release -p winapi tests_to_rgba::bench -- --ignored --nocapture`: ns per
 /// 640x480 frame, old conversion vs new, for RGB565 and X8R8G8B8 (issue 2198's microbenchmark).
 #[test]
