@@ -339,3 +339,50 @@ fn smush_stall_after_guard_restart_holds() {
         },
     );
 }
+
+/// The escape in `Buffer::stays_streaming`: a streaming buffer stopped and then written whole
+/// while stopped (a looping buffer reused for a new sound) is played again as any looping
+/// buffer, with no hold: the mixer thread alone carries it past the loop's end, with no Unlock
+/// after Play and no polls.
+// Wine: dlls/dsound/mixer.c DSOUND_MixInBuffer mixes whatever a playing looping buffer holds,
+// round and round; buffer.c Play and Stop keep its data.
+#[test]
+fn restart_after_whole_refill_loops_freely() {
+    in_own_process(
+        concat!(module_path!(), "::restart_after_whole_refill_loops_freely"),
+        || {
+            let mut sim = Sim::new();
+            if let Some(b) = lock().buffers.get_mut(&THIS) {
+                // Streaming (refilled as it played), little written ahead.
+                (b.playing, b.looping, b.refills, b.ahead) = (true, true, 5, 100.0);
+                (b.cursor, b.mixed) = (50_000.0, 50_000.0);
+            }
+            let ctx = &mut sim.ctx;
+            assert_eq!(IDirectSoundBuffer::Stop(ctx, THIS), DS_OK);
+            assert_eq!(
+                IDirectSoundBuffer::Lock(
+                    ctx,
+                    THIS,
+                    0,
+                    SIZE,
+                    OUT,
+                    OUT + 4,
+                    OUT + 8,
+                    OUT + 12,
+                    DSBLOCK::empty()
+                ),
+                DS_OK
+            );
+            let [p1, b1, p2, b2] = [0, 4, 8, 12].map(|o| ctx.memory.read::<u32>(OUT + o));
+            assert_eq!(IDirectSoundBuffer::Unlock(ctx, THIS, p1, b1, p2, b2), DS_OK);
+            assert_eq!(IDirectSoundBuffer::Play(ctx, THIS, 0, 0, 1), DS_OK);
+            idle(&mut sim, 7000);
+            let mixed = lock().buffers.get(&THIS).map_or(0.0, |b| b.mixed);
+            let frames = f64::from(SIZE / 4);
+            assert!(
+                mixed > frames * 1.2,
+                "mixed {mixed:.0} frames of a {frames:.0}-frame loop in 7 s"
+            );
+        },
+    );
+}
