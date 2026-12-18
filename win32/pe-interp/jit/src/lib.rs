@@ -13,8 +13,9 @@
 //! (with its code bytes captured), and `Module::new` runs on THESEUS_JIT_THREADS (default 1)
 //! low-priority compile threads, from a queue of THESEUS_JIT_QUEUE (default 16) requests. The
 //! guest thread keeps interpreting the heads meanwhile and instantiates a finished module at
-//! its next region lookup. Nothing waits on a compile: a full queue drops the request (the
-//! heads count up to HOT again). THESEUS_JIT_SYNC=1 compiles in place instead, as before.
+//! its next region lookup. Nothing waits on a compile: while the queue is full, no batch is
+//! formed (the heads stay pending, interpreted) and the first BATCH pending heads go once there
+//! is room. THESEUS_JIT_SYNC=1 compiles in place instead, as before.
 //! THESEUS_JIT_STATS=1 classifies region exits for the report (a map lookup per exit: not for
 //! timed runs).
 //!
@@ -92,6 +93,8 @@ static DIFF_SKIP: AtomicU64 = AtomicU64::new(0);
 /// request to publish; region lookups that found their head still compiling.
 static Q_SENT: AtomicU64 = AtomicU64::new(0);
 static Q_FULL: AtomicU64 = AtomicU64::new(0);
+/// Requests on the queue not yet taken by a compile thread.
+static Q_LEN: AtomicU32 = AtomicU32::new(0);
 static Q_DONE: AtomicU64 = AtomicU64::new(0);
 static NS_WAIT: AtomicU64 = AtomicU64::new(0);
 static Q_ENTRIES: AtomicU64 = AtomicU64::new(0);
@@ -319,6 +322,7 @@ fn queue() -> &'static mpsc::SyncSender<Job> {
                             Err(_) => return,
                         };
                         let Ok(job) = job else { return };
+                        Q_LEN.fetch_sub(1, Relaxed);
                         let t = Instant::now();
                         let module = Module::new(engine(), &job.bytes);
                         NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
@@ -485,6 +489,11 @@ impl Jit {
     /// Compile the pending heads as one module: in place when `sync`, else as a request on the
     /// compile queue (the heads are then `InFlight` until `collect` publishes it).
     fn compile_batch(&mut self, ctx: &Context) {
+        if !self.sync && Q_LEN.load(Relaxed) >= QUEUE.load(Relaxed).max(1) {
+            // Full: never wait, and form nothing yet. The heads stay pending (interpreted).
+            Q_FULL.fetch_add(1, Relaxed);
+            return;
+        }
         let Some((batch, bytes)) = self.form_batch(ctx) else {
             return;
         };
@@ -501,8 +510,11 @@ impl Jit {
             bytes,
             reply: self.built.0.clone(),
         };
+        Q_LEN.fetch_add(1, Relaxed);
         if queue().try_send(job).is_err() {
-            // Full: never wait. The heads are interpreted and ask again after HOT entries.
+            // Full after all (another guest thread's request): never wait. The heads are
+            // interpreted and ask again after HOT entries.
+            Q_LEN.fetch_sub(1, Relaxed);
             Q_FULL.fetch_add(1, Relaxed);
             for r in &batch.regions {
                 self.map.insert(r.pc, Ent::Count(0));
@@ -521,7 +533,9 @@ impl Jit {
     /// forms a region (those become `Never`).
     fn form_batch(&mut self, ctx: &Context) -> Option<(Batch, Vec<u8>)> {
         let t0 = Instant::now();
-        let heads = std::mem::take(&mut self.pending);
+        // At most BATCH heads: the rest stay pending (the queue was full while they joined).
+        let take = self.pending.len().min(BATCH.load(Relaxed).max(1) as usize);
+        let heads: Vec<u32> = self.pending.drain(..take).collect();
         let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
         let plain = |a: u32| accepts(ctx, a) && !translated_at(ctx, a);
         let mut irs = Vec::new();
@@ -1171,7 +1185,7 @@ extern "C" fn report() {
     }
     let sent = Q_SENT.load(Relaxed);
     eprintln!(
-        "jit: compile queue ({}): {sent} batches queued, {} published, {} dropped (queue full); {:.2} ms from request to publish per batch; {} entries interpreted while in flight",
+        "jit: compile queue ({}): {sent} batches queued, {} published, {} flushes deferred (queue full); {:.2} ms from request to publish per batch; {} entries interpreted while in flight",
         if SYNC.load(Relaxed) != 0 {
             "off, THESEUS_JIT_SYNC=1".to_string()
         } else {

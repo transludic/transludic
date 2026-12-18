@@ -124,8 +124,11 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
     j.log_stores = true;
     j.sync = sync;
     j.pending = heads.clone();
-    j.compile_batch(&ctx);
-    j.collect(true);
+    // BATCH heads per module.
+    while !j.pending.is_empty() {
+        j.compile_batch(&ctx);
+        j.collect(true);
+    }
     let inits = inits();
     for ((name, _), &h) in cases.iter().zip(&heads) {
         let Some(&Ent::Done(i)) = j.map.get(&h) else {
