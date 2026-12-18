@@ -687,6 +687,31 @@ impl Buffer {
         (self.size / self.format.frame_bytes()) as f64
     }
 
+    /// Stop, given the host's queued frames: the mixer's cursor goes back to the play cursor
+    /// GetCurrentPosition would report now, so a stopped buffer reports play = write = where it
+    /// was heard to, and the next Play mixes again what the host's queue (or the resampler's
+    /// history) still held of it. Those frames count as unread again (`ahead`). Before this, the
+    /// play cursor jumped forward at Stop to the mixer's cursor (issue 2147: COMI's SMUSH player
+    /// stops its stream when it runs low, then restarts it at the play cursor it last read).
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop: sec_mixpos = sec_playpos for a
+    // buffer not already stopped; GetCurrentPosition then reports sec_playpos for both cursors.
+    fn stop(&mut self, host_queued_frames: u32) {
+        let frames = self.frame_count();
+        if self.playing
+            && frames > 0.0
+            && let Some(play) = self
+                .positions(host_queued_frames)
+                .0
+                .checked_div(self.format.frame_bytes())
+        {
+            let play = f64::from(play);
+            let back = (self.cursor - play).rem_euclid(frames);
+            self.ahead = (self.ahead + back).min(frames);
+            self.cursor = play;
+        }
+        self.playing = false;
+    }
+
     /// How far behind the mixer's cursor the play cursor is, given what `positions` would put it
     /// (`behind`): never more than was mixed, nor further back than a play cursor reported
     /// already (`played`). The host's queue can grow while this buffer's cursor stands: a
@@ -3561,15 +3586,20 @@ pub mod IDirectSoundBuffer {
     #[win32_derive::dllexport]
     pub fn Stop(_ctx: &mut Context, this: u32) -> u32 {
         let mut state = lock();
+        // The host's queue, without opening an output for a buffer that never played.
+        let queued = state
+            .stream
+            .as_ref()
+            .map_or(0, |s| s.queued_bytes() / HOST_FRAME_BYTES);
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        // Stop leaves the cursor alone; a later Play resumes from here. A one-shot being heard
-        // to its end stops now, signalling the events its end held (DSBPN_OFFSETSTOP among
-        // them), once.
+        // Stop leaves the play cursor where it is (`Buffer::stop`); a later Play resumes from
+        // there. A one-shot being heard to its end stops now, signalling the events its end
+        // held (DSBPN_OFFSETSTOP among them), once.
         let ended = buffer.end_now();
         let was_playing = buffer.playing;
-        buffer.playing = false;
+        buffer.stop(queued);
         buffer.trace.stops += 1;
         // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop
         // Wine: buffer.c IDirectSoundBufferImpl_Stop -> DSOUND_CheckEvent(This, 0, 0): a buffer
@@ -4498,6 +4528,10 @@ mod dsound_playmono_tests;
 #[cfg(test)]
 #[path = "dsound_hist_tests.rs"]
 mod dsound_hist_tests;
+
+#[cfg(test)]
+#[path = "dsound_stop_tests.rs"]
+mod dsound_stop_tests;
 
 /// Whether `buffer` is the primary buffer.
 pub(crate) fn is_primary(buffer: u32) -> bool {
