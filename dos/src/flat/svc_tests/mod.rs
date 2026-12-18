@@ -33,6 +33,7 @@ mod isrstack;
 mod mouse_batch;
 mod mouse_rmcode;
 mod pace;
+mod pit_control;
 mod planar;
 mod ports;
 mod real;
