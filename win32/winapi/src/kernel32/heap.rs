@@ -126,7 +126,8 @@ pub(super) fn heap_alloc(
         return 0;
     };
     // (The heap's block is guest memory: a range outside it is a heap bug, failed as a full heap.)
-    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && !crate::guest::fill(mem, addr, bytes as usize, 0)
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
+        && !crate::guest::fill(mem, addr, zeroed_size(bytes) as usize, 0)
     {
         log::error!("HeapAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
         heap.free(mem, addr);
@@ -134,6 +135,39 @@ pub(super) fn heap_alloc(
         return 0;
     }
     addr
+}
+
+/// The bytes HEAP_ZERO_MEMORY clears in a block of `bytes`: up to the next multiple of
+/// sizeof(void *), the block's tail slack included, so no stale data shows past the size
+/// (kernel32 tests heap.c 3478-3494, issue 2258). Every block has room for it: blocks are
+/// carved in ALIGN units (crate::heap).
+// Wine: dlls/ntdll/heap.c initialize_block (zeroes the block's whole rounded user size)
+fn zeroed_size(bytes: u32) -> u32 {
+    bytes.checked_add(3).map_or(bytes, |n| n & !3)
+}
+
+/// HeapValidate (issue 2261): a handle that is no heap is FALSE; a pointer is TRUE exactly when
+/// it is a busy block of that heap (not freed, not inside a block: kernel32 tests heap.c
+/// 278-301, 1390-1434); NULL asks for the whole heap, TRUE without checking its structures
+/// (faked!: Wine walks every block's header). The last error is never set.
+// Wine: dlls/ntdll/heap.c RtlValidateHeap (unsafe_heap_from_handle: NULL for no heap,
+// heap_validate_ptr, heap_validate); dlls/kernelbase/memory.c HeapValidate
+#[win32_derive::dllexport]
+pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) -> bool {
+    let _ = dwFlags; // HEAP_NO_SERIALIZE only: the heap's lock is the kernel32 one here.
+    let state = kernel32::lock();
+    let Some(heap) = state.heap(hHeap) else {
+        return false;
+    };
+    if lpMem == 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "HeapValidate(heap, NULL): TRUE without checking the heap's block headers"
+        );
+        return true;
+    }
+    heap.is_busy_block(&ctx.memory, lpMem)
 }
 
 // Wine: dlls/ntdll/heap.c RtlAllocateHeap. A handle that isn't a heap: NULL with
@@ -385,7 +419,7 @@ pub(super) fn heap_realloc(
                 if !crate::guest::fill(
                     mem,
                     addr.wrapping_add(old_size),
-                    bytes.saturating_sub(old_size) as usize,
+                    zeroed_size(bytes).saturating_sub(old_size) as usize,
                     0,
                 ) {
                     log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
@@ -421,7 +455,7 @@ pub(super) fn heap_realloc(
             && !crate::guest::fill(
                 mem,
                 addr.wrapping_add(old_size),
-                bytes.saturating_sub(old_size) as usize,
+                zeroed_size(bytes).saturating_sub(old_size) as usize,
                 0,
             )
         {
@@ -454,7 +488,7 @@ pub(super) fn heap_realloc(
         && !crate::guest::fill(
             mem,
             new_addr.wrapping_add(old_size),
-            bytes.saturating_sub(old_size) as usize,
+            zeroed_size(bytes).saturating_sub(old_size) as usize,
             0,
         )
     {

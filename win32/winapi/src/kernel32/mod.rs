@@ -205,6 +205,8 @@ mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
+mod tests_heap_validate;
+#[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
 mod tests_heapwalk;

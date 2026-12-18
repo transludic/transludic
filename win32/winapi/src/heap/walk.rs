@@ -240,6 +240,28 @@ impl Heap {
         ))
     }
 
+    /// Whether `addr` is the data address of a busy block of this heap (one of HeapWalk's BUSY
+    /// entries): HeapValidate's check of a pointer. A freed block, an address inside a block
+    /// and one of another heap are not.
+    // Wine: dlls/ntdll/heap.c heap_validate_ptr (find_main_block, then the block's own checks)
+    pub fn is_busy_block(&self, mem: &Memory, addr: u32) -> bool {
+        if !self.is_live(mem, addr) {
+            return false;
+        }
+        let mut entry = self.walk(mem, 0, 0);
+        // (Bounded: each step moves to a later entry, but a corrupt header mustn't spin.)
+        for _ in 0..0x100_0000u32 {
+            let Ok(e) = entry else {
+                return false;
+            };
+            if e.flags & BUSY != 0 && e.data == addr {
+                return true;
+            }
+            entry = self.walk(mem, e.data, e.flags);
+        }
+        false
+    }
+
     /// HeapWalk: the entry after the one at `data` with `flags` (data 0: the first), or
     /// Err(Win32 error): ERROR_NO_MORE_ITEMS past the last, ERROR_INVALID_PARAMETER for a
     /// position that isn't an entry of this heap.
