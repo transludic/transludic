@@ -180,7 +180,7 @@ fn interrupt(ctx: &mut Context, n: u8, next: u16) -> u16 {
 /// A far pointer in memory (offset, then segment) at the instruction's memory operand, with an
 /// offset of `size` bytes.
 fn far_ptr(ctx: &Context, i: &Instruction, size: u32) -> (u16, u32) {
-    let a = isa::ea(ctx, i);
+    let a = isa::ea_any(ctx, i);
     let ofs = if size == 4 {
         ctx.memory.read::<u32>(a)
     } else {
@@ -241,7 +241,7 @@ fn step(
                 ctx.cpu.regs.cs = seg;
                 ofs as u16
             }
-            _ => isa::get(ctx, i, 0) as u16,
+            _ => isa::get_any(ctx, i, 0) as u16,
         }),
         Call => {
             let (far, seg, ofs) = match i.op0_kind() {
@@ -253,7 +253,7 @@ fn step(
                     let (seg, ofs) = far_ptr(ctx, i, i.memory_size().size() as u32 - 2);
                     (true, seg, ofs as u16)
                 }
-                _ => (false, 0, isa::get(ctx, i, 0) as u16),
+                _ => (false, 0, isa::get_any(ctx, i, 0) as u16),
             };
             if far {
                 push(ctx, 2, ctx.cpu.regs.cs as u32);
@@ -343,7 +343,7 @@ fn step(
                 OpKind::Immediate8to32 => i.immediate8to32() as u32,
                 OpKind::Immediate16 => i.immediate16() as u32,
                 OpKind::Immediate32 => i.immediate32(),
-                _ => isa::get(ctx, i, 0),
+                _ => isa::get_any(ctx, i, 0),
             };
             push(ctx, size, v);
             None
@@ -357,7 +357,7 @@ fn step(
             };
             let v = pop(ctx, size);
             // pop [mem] addresses with SP already incremented (Intel SDM POP).
-            isa::set(ctx, i, 0, v);
+            isa::set_any(ctx, i, 0, v);
             None
         }
         Pusha | Pushad => {
@@ -457,7 +457,7 @@ fn step(
             None
         }
         Lea => {
-            let v = isa::ea(ctx, i)
+            let v = isa::ea_any(ctx, i)
                 .wrapping_sub(segofs(isa::reg_get(ctx, i.memory_segment()) as u16, 0));
             isa::reg_set(ctx, i.op0_register(), v);
             None
@@ -465,16 +465,16 @@ fn step(
 
         // ---- Ports (runtime::dos's hooks: the dos crate's devices).
         In => {
-            let port = isa::get(ctx, i, 1) as u16;
+            let port = isa::get_any(ctx, i, 1) as u16;
             let size = i.op0_register().size() * 8; // bits, as the hooks take them
             let v = crate::dos::port_in(ctx, port, size);
-            isa::set(ctx, i, 0, v);
+            isa::set_any(ctx, i, 0, v);
             None
         }
         Out => {
-            let port = isa::get(ctx, i, 0) as u16;
+            let port = isa::get_any(ctx, i, 0) as u16;
             let size = i.op1_register().size() * 8;
-            let v = isa::get(ctx, i, 1);
+            let v = isa::get_any(ctx, i, 1);
             crate::dos::port_out(ctx, port, size, v);
             None
         }

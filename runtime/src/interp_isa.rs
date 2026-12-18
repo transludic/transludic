@@ -144,18 +144,18 @@ pub fn reg_set(ctx: &mut Context, r: Register, v: u32) {
 
 // ---- Operands.
 
-/// The linear address of the memory operand: fs has the thread block's base; a flat DOS
+/// The linear address of the memory operand (the generic path; `ea` is the predecoded one): fs has the thread block's base; a flat DOS
 /// program's ds, es, fs and gs selectors may have bases (runtime::dos, 0 without the seg-bases
 /// feature); ss and cs are flat. ds counts because interpreted code is what loads other
 /// selectors into it: AIL/32's A32*.DLL drivers wait for retrace with ds = 0040h and read the
 /// CRTC port from [63h] (BIOS data area 0040:0063, RBIL MEM 0040h:0063h); tc adds ds's base in
 /// functions that move into ds (gen_addr_offset).
-pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
+pub fn ea_any(ctx: &Context, i: &Instruction) -> u32 {
     if ctx.cpu.real_mode {
         // Real mode (interp/real.rs): the segment register times 16 plus the offset, which
         // wraps at 64K with 16-bit addressing (Intel SDM vol. 1 3.3.6, 3.7.5).
         let seg = reg_get(ctx, i.memory_segment()) as u16;
-        return crate::segofs::segofs(seg, 0).wrapping_add(ea_offset(ctx, i));
+        return crate::segofs::segofs(seg, 0).wrapping_add(ea_offset_any(ctx, i));
     }
     let mut a = i.memory_displacement32();
     if i.memory_base() != Register::None {
@@ -175,7 +175,7 @@ pub fn ea(ctx: &Context, i: &Instruction) -> u32 {
 }
 
 /// Operand `n`'s size in bytes.
-pub fn size_of(i: &Instruction, n: u32) -> u32 {
+pub fn size_of_any(i: &Instruction, n: u32) -> u32 {
     match i.op_kind(n) {
         OpKind::Register => i.op_register(n).size() as u32,
         OpKind::Memory => i.memory_size().size() as u32,
@@ -192,15 +192,15 @@ thread_local! {
 }
 
 /// Operand `n` as an integer of up to 32 bits (zero-extended).
-pub fn get(ctx: &Context, i: &Instruction, n: u32) -> u32 {
+pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
     match i.op_kind(n) {
         OpKind::Register => reg_get(ctx, i.op_register(n)),
         OpKind::Memory => {
             if let Some((old, _)) = LOCKED.get() {
                 return old;
             }
-            let a = ea(ctx, i);
-            match size_of(i, n) {
+            let a = ea_any(ctx, i);
+            match size_of_any(i, n) {
                 1 => ctx.memory.read::<u8>(a) as u32,
                 2 => ctx.memory.read::<u16>(a) as u32,
                 4 => ctx.memory.read::<u32>(a),
@@ -216,7 +216,7 @@ pub fn get(ctx: &Context, i: &Instruction, n: u32) -> u32 {
     }
 }
 
-pub fn set(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
+pub fn set_any(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
     match i.op_kind(n) {
         OpKind::Register => reg_set(ctx, i.op_register(n), v),
         OpKind::Memory => {
@@ -224,8 +224,8 @@ pub fn set(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
                 LOCKED.set(Some((old, Some(v))));
                 return;
             }
-            let a = ea(ctx, i);
-            match size_of(i, n) {
+            let a = ea_any(ctx, i);
+            match size_of_any(i, n) {
                 1 => ctx.memory.write::<u8>(a, v as u8),
                 2 => ctx.memory.write::<u16>(a, v as u16),
                 4 => ctx.memory.write::<u32>(a, v),
@@ -236,14 +236,336 @@ pub fn set(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
     }
 }
 
+// ---- Predecoded operands (deusex-web issue 2134).
+//
+// `get_any`, `set_any`, `ea_any` and `size_of_any` look the operand's kind, register and
+// immediate up in the `Instruction` each time it runs. A block's instructions (interp.rs
+// `Block`) run many times, so `Pre` decides that once: each operand's register slot, immediate
+// value or memory size, and the memory operand's address recipe. Whatever it doesn't cover
+// (segment and other registers, 64-bit and wider memory, real mode, operands past the third)
+// takes the generic path, which fails as before on what it doesn't handle.
+
+/// The general registers as `Regs` lays them out (repr(C): eax ecx edx ebx esi edi esp ebp,
+/// eight u32 from offset 0), so a predecoded slot reads its register with one indexed load.
+const _: () = {
+    use std::mem::offset_of;
+    type R = crate::Regs;
+    assert!(offset_of!(R, eax) == 0 && offset_of!(R, ecx) == 4);
+    assert!(offset_of!(R, edx) == 8 && offset_of!(R, ebx) == 12);
+    assert!(offset_of!(R, esi) == 16 && offset_of!(R, edi) == 20);
+    assert!(offset_of!(R, esp) == 24 && offset_of!(R, ebp) == 28);
+};
+
+#[inline(always)]
+fn slots(g: &crate::Regs) -> &[u32; 8] {
+    // SAFETY: Regs is repr(C) and starts with eight u32 fields (checked above).
+    unsafe { &*(g as *const crate::Regs).cast::<[u32; 8]>() }
+}
+
+#[inline(always)]
+fn slots_mut(g: &mut crate::Regs) -> &mut [u32; 8] {
+    // SAFETY: as `slots`.
+    unsafe { &mut *(g as *mut crate::Regs).cast::<[u32; 8]>() }
+}
+
+/// A general register: its 32-bit register's slot in `slots`, the shift and the mask of its
+/// part (AH: 8, 0xff). `NO_GPR` (mask 0) reads as 0: an absent base or index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gpr {
+    slot: u8,
+    shift: u8,
+    mask: u32,
+}
+
+const NO_GPR: Gpr = Gpr {
+    slot: 0,
+    shift: 0,
+    mask: 0,
+};
+
+impl Gpr {
+    /// `r` as a general register (8-, 16- or 32-bit), or None.
+    fn of(r: Register) -> Option<Gpr> {
+        let (n, shift, mask) = gpr_part(r)?;
+        // x86 number (EAX ECX EDX EBX ESP EBP ESI EDI) to the slot in `Regs`.
+        const SLOT: [u8; 8] = [0, 1, 2, 3, 6, 7, 4, 5];
+        Some(Gpr {
+            slot: *SLOT.get(n as usize)?,
+            shift: shift as u8,
+            mask,
+        })
+    }
+
+    #[inline(always)]
+    fn get(self, g: &crate::Regs) -> u32 {
+        let v = slots(g).get((self.slot & 7) as usize).copied().unwrap_or(0);
+        (v >> (self.shift & 31)) & self.mask
+    }
+
+    #[inline(always)]
+    fn set(self, g: &mut crate::Regs, v: u32) {
+        let shift = self.shift & 31;
+        if let Some(r) = slots_mut(g).get_mut((self.slot & 7) as usize) {
+            *r = *r & !(self.mask << shift) | (v & self.mask) << shift;
+        }
+    }
+}
+
+/// An operand, predecoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opnd {
+    Gpr(Gpr),
+    /// An immediate, extended as `get_any` extends it.
+    Imm(u32),
+    /// The memory operand, of 1, 2 or 4 bytes.
+    Mem(u8),
+    /// The generic path (`get_any`, `set_any`).
+    Any,
+}
+
+/// The segment whose base `ea_any` adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seg {
+    Flat,
+    Fs,
+    Es,
+    Gs,
+    Ds,
+}
+
+/// The memory operand's address: disp + base + index * scale, plus the segment's base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemRecipe {
+    disp: u32,
+    base: Gpr,
+    index: Gpr,
+    scale: u32,
+    seg: Seg,
+    /// 16-bit addressing (`addr16`): lea's offset wraps at 64K.
+    addr16: bool,
+}
+
+/// How many operands are predecoded.
+const PRE_OPS: usize = 3;
+
+/// An instruction's operands, decided once (see above). Built by `Pre::new`.
+#[derive(Clone, Copy, Debug)]
+pub struct Pre {
+    ops: [Opnd; PRE_OPS],
+    /// Operand sizes in bytes (`size_of_any`), 0 past `op_count`.
+    sizes: [u8; PRE_OPS],
+    /// None: the generic path (`ea_any`, `ea_offset_any`).
+    mem: Option<MemRecipe>,
+    mnemonic: Mnemonic,
+    /// A lock prefix or xchg: `locked_step` may run it, with LOCKED set.
+    lockish: bool,
+}
+
+impl Pre {
+    pub fn new(i: &Instruction) -> Pre {
+        let count = (i.op_count() as usize).min(PRE_OPS);
+        let mut ops = [Opnd::Any; PRE_OPS];
+        let mut sizes = [0u8; PRE_OPS];
+        for (n, (op, size)) in ops.iter_mut().zip(sizes.iter_mut()).enumerate().take(count) {
+            let n = n as u32;
+            *size = size_of_any(i, n).min(255) as u8;
+            *op = match i.op_kind(n) {
+                OpKind::Register => Gpr::of(i.op_register(n)).map_or(Opnd::Any, Opnd::Gpr),
+                OpKind::Memory if matches!(*size, 1 | 2 | 4) => Opnd::Mem(*size),
+                OpKind::Immediate8 => Opnd::Imm(i.immediate8() as u32),
+                OpKind::Immediate16 => Opnd::Imm(i.immediate16() as u32),
+                OpKind::Immediate32 => Opnd::Imm(i.immediate32()),
+                OpKind::Immediate8to16 => Opnd::Imm(i.immediate8to16() as u16 as u32),
+                OpKind::Immediate8to32 => Opnd::Imm(i.immediate8to32() as u32),
+                _ => Opnd::Any,
+            };
+        }
+        let reg = |r: Register| {
+            if r == Register::None {
+                Some(NO_GPR)
+            } else {
+                Gpr::of(r)
+            }
+        };
+        let mem = match (reg(i.memory_base()), reg(i.memory_index())) {
+            (Some(base), Some(index)) => Some(MemRecipe {
+                disp: i.memory_displacement32(),
+                base,
+                index,
+                scale: i.memory_index_scale(),
+                seg: match i.memory_segment() {
+                    Register::FS => Seg::Fs,
+                    Register::ES => Seg::Es,
+                    Register::GS => Seg::Gs,
+                    Register::DS => Seg::Ds,
+                    _ => Seg::Flat,
+                },
+                addr16: addr16(i),
+            }),
+            _ => None,
+        };
+        Pre {
+            ops,
+            sizes,
+            mem,
+            mnemonic: i.mnemonic(),
+            lockish: i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Pre {
+    /// Operand `n`'s predecoded form: "gpr", "imm", "mem" or "any" (tests_operands).
+    pub fn form(&self, n: usize) -> &'static str {
+        match self.ops.get(n) {
+            Some(Opnd::Gpr(_)) => "gpr",
+            Some(Opnd::Imm(_)) => "imm",
+            Some(Opnd::Mem(_)) => "mem",
+            _ => "any",
+        }
+    }
+
+    /// Whether the memory operand's address is predecoded.
+    pub fn has_mem_recipe(&self) -> bool {
+        self.mem.is_some()
+    }
+
+    /// The segment whose base the predecoded address adds: "fs", "es", "gs", "ds" or "flat"
+    /// ("none" without a recipe).
+    pub fn seg(&self) -> &'static str {
+        match self.mem.map(|m| m.seg) {
+            Some(Seg::Fs) => "fs",
+            Some(Seg::Es) => "es",
+            Some(Seg::Gs) => "gs",
+            Some(Seg::Ds) => "ds",
+            Some(Seg::Flat) => "flat",
+            None => "none",
+        }
+    }
+}
+
+/// An instruction and its `Pre`: what the handlers take. Derefs to the `Instruction`, so
+/// everything else reads it as before.
+pub struct Dec<'a> {
+    pub instr: &'a Instruction,
+    pub pre: &'a Pre,
+}
+
+impl std::ops::Deref for Dec<'_> {
+    type Target = Instruction;
+    #[inline(always)]
+    fn deref(&self) -> &Instruction {
+        self.instr
+    }
+}
+
+impl Dec<'_> {
+    #[inline(always)]
+    pub fn mnemonic(&self) -> Mnemonic {
+        self.pre.mnemonic
+    }
+}
+
+/// The linear address of the memory operand (`ea_any`, predecoded).
+#[inline]
+pub fn ea(ctx: &Context, i: &Dec) -> u32 {
+    let Some(m) = i.pre.mem.filter(|_| !ctx.cpu.real_mode) else {
+        return ea_any(ctx, i.instr);
+    };
+    let g = &ctx.cpu.regs;
+    let a = m
+        .disp
+        .wrapping_add(m.base.get(g))
+        .wrapping_add(m.index.get(g).wrapping_mul(m.scale));
+    match m.seg {
+        Seg::Flat => a,
+        Seg::Fs if g.fs_base != 0 => a.wrapping_add(g.fs_base),
+        Seg::Fs => a.wrapping_add(crate::dos::seg_base_of(g.fs)),
+        Seg::Es => a.wrapping_add(crate::dos::seg_base_of(g.es)),
+        Seg::Gs => a.wrapping_add(crate::dos::seg_base_of(g.gs)),
+        Seg::Ds => a.wrapping_add(crate::dos::seg_base_of(g.ds)),
+    }
+}
+
+/// lea's address (`ea_offset_any`, predecoded).
+#[inline]
+fn ea_offset(ctx: &Context, i: &Dec) -> u32 {
+    let Some(m) = i.pre.mem else {
+        return ea_offset_any(ctx, i.instr);
+    };
+    let g = &ctx.cpu.regs;
+    let a = m
+        .disp
+        .wrapping_add(m.base.get(g))
+        .wrapping_add(m.index.get(g).wrapping_mul(m.scale));
+    if m.addr16 { a & 0xffff } else { a }
+}
+
+/// Operand `n`'s size in bytes (`size_of_any`, predecoded).
+#[inline(always)]
+pub fn size_of(i: &Dec, n: u32) -> u32 {
+    match i.pre.sizes.get(n as usize) {
+        Some(&s) if s != 0 => s as u32,
+        _ => size_of_any(i.instr, n),
+    }
+}
+
+/// Operand `n` as an integer of up to 32 bits, zero-extended (`get_any`, predecoded).
+#[inline(always)]
+pub fn get(ctx: &Context, i: &Dec, n: u32) -> u32 {
+    match i.pre.ops.get(n as usize) {
+        Some(Opnd::Gpr(r)) => r.get(&ctx.cpu.regs),
+        Some(&Opnd::Imm(v)) => v,
+        Some(&Opnd::Mem(size)) => {
+            // LOCKED is set only while locked_step runs a lock-prefixed instruction or xchg.
+            if i.pre.lockish
+                && let Some((old, _)) = LOCKED.get()
+            {
+                return old;
+            }
+            let a = ea(ctx, i);
+            match size {
+                1 => ctx.memory.read::<u8>(a) as u32,
+                2 => ctx.memory.read::<u16>(a) as u32,
+                _ => ctx.memory.read::<u32>(a),
+            }
+        }
+        _ => get_any(ctx, i.instr, n),
+    }
+}
+
+/// Write operand `n` (`set_any`, predecoded).
+#[inline(always)]
+pub fn set(ctx: &mut Context, i: &Dec, n: u32, v: u32) {
+    match i.pre.ops.get(n as usize) {
+        Some(Opnd::Gpr(r)) => r.set(&mut ctx.cpu.regs, v),
+        Some(&Opnd::Mem(size)) => {
+            if i.pre.lockish
+                && let Some((old, _)) = LOCKED.get()
+            {
+                LOCKED.set(Some((old, Some(v))));
+                return;
+            }
+            let a = ea(ctx, i);
+            match size {
+                1 => ctx.memory.write::<u8>(a, v as u8),
+                2 => ctx.memory.write::<u16>(a, v as u16),
+                _ => ctx.memory.write::<u32>(a, v),
+            }
+        }
+        _ => set_any(ctx, i.instr, n, v),
+    }
+}
+
 /// A 64-bit memory operand.
-fn get_mem64(ctx: &Context, i: &Instruction) -> u64 {
+fn get_mem64(ctx: &Context, i: &Dec) -> u64 {
     ctx.memory.read::<u64>(ea(ctx, i))
 }
 
 /// A 64-bit integer operand: memory, or a 32-bit operand (fild/fist's word and dword forms go
 /// through `get`).
-fn get_int(ctx: &Context, i: &Instruction, n: u32) -> i64 {
+fn get_int(ctx: &Context, i: &Dec, n: u32) -> i64 {
     match size_of(i, n) {
         2 => get(ctx, i, n) as u16 as i16 as i64,
         4 => get(ctx, i, n) as i32 as i64,
@@ -320,7 +642,7 @@ macro_rules! by_size {
 }
 
 /// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations).
-fn binop(ctx: &mut Context, i: &Instruction, m: Mnemonic) -> u32 {
+fn binop(ctx: &mut Context, i: &Dec, m: Mnemonic) -> u32 {
     let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
     let f = &mut ctx.cpu.flags;
     // Shift and rotate counts are a byte (cl or an immediate).
@@ -344,8 +666,17 @@ fn binop(ctx: &mut Context, i: &Instruction, m: Mnemonic) -> u32 {
     })
 }
 
+/// One instruction, decoded but not predecoded (real.rs, tests): its `Pre` is made here.
 pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
-    step_class(ctx, i).0
+    let pre = Pre::new(i);
+    step_class(
+        ctx,
+        &Dec {
+            instr: i,
+            pre: &pre,
+        },
+    )
+    .0
 }
 
 /// Which of step's handlers ran an instruction (`step_hinted`).
@@ -362,12 +693,9 @@ pub mod class {
 }
 
 /// `step`, and which handler ran the instruction (`class`; UNKNOWN for a locked step).
-fn step_class(ctx: &mut Context, i: &Instruction) -> (Flow, u8) {
+fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     use class::*;
-    if (i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg)
-        && crate::interrupt::atomic_locked()
-        && locked_step(ctx, i)
-    {
+    if i.pre.lockish && crate::interrupt::atomic_locked() && locked_step(ctx, i) {
         return (Flow::Next, UNKNOWN);
     }
     if let Some(flow) = control_flow(ctx, i) {
@@ -416,17 +744,14 @@ fn step_class(ctx: &mut Context, i: &Instruction) -> (Flow, u8) {
 /// doesn't take an instruction changes nothing, and which one takes it depends only on the
 /// instruction, so this is step's result; should the hinted one decline, step's whole order
 /// runs and the hint is learned again.
-pub fn step_hinted(ctx: &mut Context, i: &Instruction, hint: &std::cell::Cell<u8>) -> Flow {
+pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Flow {
     use class::*;
     let h = hint.get();
     // With parallel threads (atomic_locked), a lock-prefixed instruction or xchg always goes
     // through step_class, so locked_step tries the atomic path first every time: where it
     // declined once (an operand in the VGA window, a shape it doesn't take) a MATH or MISC hint
     // was learned, and taking that hint at an ordinary address would skip the atomic path.
-    if h != UNKNOWN
-        && !((i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg)
-            && crate::interrupt::atomic_locked())
-    {
+    if h != UNKNOWN && !(i.pre.lockish && crate::interrupt::atomic_locked()) {
         let done = match h {
             CONTROL => control_flow(ctx, i),
             DIVIDE => divide(ctx, i),
@@ -464,7 +789,7 @@ fn loop_counts_cx(i: &Instruction) -> bool {
 }
 
 /// jmp/call/ret, conditional jumps and loops (tc control_flow.rs and func.rs).
-fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
+fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
     let target = |ctx: &Context| match i.op0_kind() {
         OpKind::NearBranch32 => i.near_branch32(),
@@ -542,7 +867,7 @@ fn control_flow(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
 /// div and idiv (tc math.rs): a divide error goes to the program's handler
 /// (Context::divide_error), which resumes after the instruction or somewhere else; with none,
 /// an overflowing quotient is truncated as the translation has it.
-fn divide(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
+fn divide(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     let signed = match i.mnemonic() {
         Mnemonic::Div => false,
         Mnemonic::Idiv => true,
@@ -615,7 +940,7 @@ fn divide(ctx: &mut Context, i: &Instruction) -> Option<Flow> {
 }
 
 /// tc math.rs.
-fn math(ctx: &mut Context, i: &Instruction) -> bool {
+fn math(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     match m {
@@ -712,7 +1037,7 @@ fn math(ctx: &mut Context, i: &Instruction) -> bool {
 }
 
 /// String instructions through the runtime's own (tc string.rs, 32-bit code).
-fn string(ctx: &mut Context, i: &Instruction) -> bool {
+fn string(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let seg = || reg_get(ctx, i.memory_segment()) as u16;
     let rep = i.has_rep_prefix() || i.has_repne_prefix();
@@ -791,7 +1116,7 @@ fn string(ctx: &mut Context, i: &Instruction) -> bool {
 
 /// The bit offset of bt* with a memory operand and a register index: the register
 /// sign-extended (tc misc.rs bit_offset).
-fn bit_offset(ctx: &Context, i: &Instruction) -> i32 {
+fn bit_offset(ctx: &Context, i: &Dec) -> i32 {
     let r = i.op1_register();
     let v = reg_get(ctx, r);
     if r.size() == 2 {
@@ -810,7 +1135,7 @@ fn bit_offset(ctx: &Context, i: &Instruction) -> i32 {
 /// addresses another word than the operand's. False: not one of these (run as usual), or an
 /// operand in the VGA window while its planes are on (vga_planar: the ordinary path reaches the
 /// planes). The null-page check is Memory::atomic_*'s. Only in parallel mode (step).
-pub(crate) fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
+pub(crate) fn locked_step(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let Some(m) = (0..i.op_count()).find(|&n| i.op_kind(n) == OpKind::Memory) else {
         return false;
@@ -901,9 +1226,31 @@ pub(crate) fn locked_step(ctx: &mut Context, i: &Instruction) -> bool {
     }
 }
 
+/// Run `f` as locked_step runs an instruction: LOCKED holding `old` (tests). Returns what `f`
+/// returned and the value a `set` kept for the CAS.
+#[cfg(test)]
+pub(crate) fn with_locked<R>(old: u32, f: impl FnOnce() -> R) -> (R, Option<u32>) {
+    LOCKED.set(Some((old, None)));
+    let r = f();
+    (r, LOCKED.take().and_then(|(_, v)| v))
+}
+
+/// `locked_step` on an instruction that isn't predecoded (tests).
+#[cfg(test)]
+pub(crate) fn locked_step_any(ctx: &mut Context, i: &Instruction) -> bool {
+    let pre = Pre::new(i);
+    locked_step(
+        ctx,
+        &Dec {
+            instr: i,
+            pre: &pre,
+        },
+    )
+}
+
 /// tc misc.rs (32-bit Windows code; flat DOS's cli/sti/pushfd/popfd and port I/O forms aren't
 /// handled).
-fn misc(ctx: &mut Context, i: &Instruction) -> bool {
+fn misc(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     let flag = |ctx: &Context, f: Flags| ctx.cpu.flags.contains(f);
@@ -1242,7 +1589,7 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
 
 /// lea's address: the offset without a segment base (tc gen_addr_offset applies fs's base to
 /// lea too, but compilers never emit lea with an fs override).
-fn ea_offset(ctx: &Context, i: &Instruction) -> u32 {
+fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
     let mut a = i.memory_displacement32();
     if i.memory_base() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_base()));
@@ -1261,7 +1608,7 @@ fn addr16(i: &Instruction) -> bool {
 }
 
 /// cmp (`sub`) or test (`and`) for their flags.
-fn binop_flags(ctx: &mut Context, i: &Instruction, is_sub: bool) {
+fn binop_flags(ctx: &mut Context, i: &Dec, is_sub: bool) {
     let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
     let f = &mut ctx.cpu.flags;
     let _ = by_size!(size_of(i, 0), ctx, i, |T| if is_sub {
@@ -1277,7 +1624,7 @@ fn st_index(r: Register) -> usize {
     r as usize - Register::ST0 as usize
 }
 
-fn fpu_get(ctx: &Context, i: &Instruction, n: u32) -> f64 {
+fn fpu_get(ctx: &Context, i: &Dec, n: u32) -> f64 {
     match i.op_kind(n) {
         OpKind::Register => ctx.cpu.fpu.get(st_index(i.op_register(n))),
         OpKind::Memory => {
@@ -1293,7 +1640,7 @@ fn fpu_get(ctx: &Context, i: &Instruction, n: u32) -> f64 {
     }
 }
 
-fn fpu_set(ctx: &mut Context, i: &Instruction, n: u32, v: f64) {
+fn fpu_set(ctx: &mut Context, i: &Dec, n: u32, v: f64) {
     match i.op_kind(n) {
         OpKind::Register => ctx.cpu.fpu.set(st_index(i.op_register(n)), v),
         OpKind::Memory => {
@@ -1310,7 +1657,7 @@ fn fpu_set(ctx: &mut Context, i: &Instruction, n: u32, v: f64) {
 }
 
 /// fist/fistp/fisttp's store of an integer of the operand's size.
-fn fpu_store_int(ctx: &mut Context, i: &Instruction, v: i64) {
+fn fpu_store_int(ctx: &mut Context, i: &Dec, v: i64) {
     match size_of(i, 0) {
         8 => {
             let a = ea(ctx, i);
@@ -1320,7 +1667,7 @@ fn fpu_store_int(ctx: &mut Context, i: &Instruction, v: i64) {
     }
 }
 
-fn fpu(ctx: &mut Context, i: &Instruction) -> bool {
+fn fpu(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     let st0 = |ctx: &Context| ctx.cpu.fpu.get(0);
@@ -1582,12 +1929,12 @@ fn mm_set(ctx: &mut Context, k: usize, v: M64) {
 }
 
 /// An SSE2 form (an XMM operand) rather than MMX.
-fn is_wide(i: &Instruction) -> bool {
+fn is_wide(i: &Dec) -> bool {
     (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm())
 }
 
 /// Operand n of an MMX form: an MMX register or 64 bits of memory.
-fn mget(ctx: &Context, i: &Instruction, n: u32) -> M64 {
+fn mget(ctx: &Context, i: &Dec, n: u32) -> M64 {
     match i.op_kind(n) {
         OpKind::Register => match mm_index(i.op_register(n)) {
             Some(k) => mm_get(ctx, k),
@@ -1598,7 +1945,7 @@ fn mget(ctx: &Context, i: &Instruction, n: u32) -> M64 {
     }
 }
 
-fn mset(ctx: &mut Context, i: &Instruction, n: u32, v: M64) {
+fn mset(ctx: &mut Context, i: &Dec, n: u32, v: M64) {
     match i.op_kind(n) {
         OpKind::Register => match mm_index(i.op_register(n)) {
             Some(k) => mm_set(ctx, k, v),
@@ -1613,7 +1960,7 @@ fn mset(ctx: &mut Context, i: &Instruction, n: u32, v: M64) {
 }
 
 /// punpckl*'s source, whose MMX memory form reads only 32 bits.
-fn mget_low(ctx: &Context, i: &Instruction, n: u32) -> M64 {
+fn mget_low(ctx: &Context, i: &Dec, n: u32) -> M64 {
     if i.op_kind(n) == OpKind::Memory {
         return m64_from_u32(get(ctx, i, n));
     }
@@ -1621,7 +1968,7 @@ fn mget_low(ctx: &Context, i: &Instruction, n: u32) -> M64 {
 }
 
 /// A shift count: an immediate, or an MMX register or memory as a u64.
-fn mcount(ctx: &Context, i: &Instruction, n: u32) -> u64 {
+fn mcount(ctx: &Context, i: &Dec, n: u32) -> u64 {
     match i.op_kind(n) {
         OpKind::Immediate8 => i.immediate8() as u64,
         _ => m64_to_u64(mget(ctx, i, n)),
@@ -1713,7 +2060,7 @@ macro_rules! vector_unpackl {
 }
 
 /// The MMX forms; the XMM forms are `xmm_int`'s.
-fn mmx(ctx: &mut Context, i: &Instruction) -> bool {
+fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     // The SSE1 conversions between singles and an MMX register have an XMM operand too.
@@ -1833,7 +2180,7 @@ fn xmm_set_reg(ctx: &mut Context, r: Register, v: u128) {
 
 /// Operand n as a u128: an XMM register, or memory of the instruction's size, zero-extended.
 #[cfg(feature = "x64")]
-fn xget(ctx: &Context, i: &Instruction, n: u32) -> u128 {
+fn xget(ctx: &Context, i: &Dec, n: u32) -> u128 {
     match i.op_kind(n) {
         OpKind::Register if i.op_register(n).is_xmm() => xmm_reg(ctx, i.op_register(n)),
         OpKind::Memory => {
@@ -1851,7 +2198,7 @@ fn xget(ctx: &Context, i: &Instruction, n: u32) -> u128 {
 }
 
 #[cfg(feature = "x64")]
-fn xset(ctx: &mut Context, i: &Instruction, n: u32, v: u128) {
+fn xset(ctx: &mut Context, i: &Dec, n: u32, v: u128) {
     match i.op_kind(n) {
         OpKind::Register if i.op_register(n).is_xmm() => xmm_set_reg(ctx, i.op_register(n), v),
         OpKind::Memory => {
@@ -1864,7 +2211,7 @@ fn xset(ctx: &mut Context, i: &Instruction, n: u32, v: u128) {
 
 /// Operand n as a scalar float: an XMM register's low lane, or memory.
 #[cfg(feature = "x64")]
-fn xscalar(ctx: &Context, i: &Instruction, n: u32, double: bool) -> f64 {
+fn xscalar(ctx: &Context, i: &Dec, n: u32, double: bool) -> f64 {
     let is_reg = i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm();
     if double {
         f64::from_bits(if is_reg {
@@ -1883,7 +2230,7 @@ fn xscalar(ctx: &Context, i: &Instruction, n: u32, double: bool) -> f64 {
 
 /// Store a scalar into operand 0's low lane (f32 rounding for single precision).
 #[cfg(feature = "x64")]
-fn xset_scalar(ctx: &mut Context, i: &Instruction, double: bool, v: f64) {
+fn xset_scalar(ctx: &mut Context, i: &Dec, double: bool, v: f64) {
     let r = i.op0_register();
     let x = xmm_reg(ctx, r);
     let x = if double {
@@ -1895,7 +2242,7 @@ fn xset_scalar(ctx: &mut Context, i: &Instruction, double: bool, v: f64) {
 }
 
 #[cfg(not(feature = "x64"))]
-fn sse(ctx: &mut Context, i: &Instruction) -> bool {
+fn sse(ctx: &mut Context, i: &Dec) -> bool {
     unimplemented(
         ctx,
         i,
@@ -1904,12 +2251,12 @@ fn sse(ctx: &mut Context, i: &Instruction) -> bool {
 }
 
 #[cfg(not(feature = "x64"))]
-fn xmm_int(ctx: &mut Context, i: &Instruction) -> bool {
+fn xmm_int(ctx: &mut Context, i: &Dec) -> bool {
     sse(ctx, i)
 }
 
 #[cfg(feature = "x64")]
-fn sse(ctx: &mut Context, i: &Instruction) -> bool {
+fn sse(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     let is_xmm = |n: u32| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm();
@@ -2199,7 +2546,7 @@ fn sse(ctx: &mut Context, i: &Instruction) -> bool {
 
 /// The SSE2 integer forms of the MMX instructions, on XMM registers (tc mmx.rs, wide).
 #[cfg(feature = "x64")]
-fn xmm_int(ctx: &mut Context, i: &Instruction) -> bool {
+fn xmm_int(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
     let m = i.mnemonic();
     // A shift count: an immediate, or an XMM register or memory's low 64 bits.

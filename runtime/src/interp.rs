@@ -496,6 +496,8 @@ const EXIT_FLAGS: u8 = 2;
 /// Code").
 struct Ins {
     instr: Instruction,
+    /// Its operands, predecoded (isa::Pre).
+    pre: isa::Pre,
     writes: bool,
     /// A jump target this instruction went to that the interpreter keeps (no translated block
     /// there: the block map doesn't change; and `accepts`, which stays true once a code range is
@@ -794,6 +796,7 @@ fn decode_block(ctx: &Context, pc: u32) -> Block {
         let next = instr.next_ip32();
         ins.push(Ins {
             instr,
+            pre: isa::Pre::new(&instr),
             writes,
             stay: std::cell::Cell::new(None),
             class: std::cell::Cell::new(isa::class::UNKNOWN),
@@ -1006,7 +1009,14 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
             }
             let at = pc;
             let next = d.instr.next_ip32();
-            match isa::step_hinted(ctx, &d.instr, &d.class) {
+            match isa::step_hinted(
+                ctx,
+                &isa::Dec {
+                    instr: &d.instr,
+                    pre: &d.pre,
+                },
+                &d.class,
+            ) {
                 Flow::Next => {
                     pc = next;
                     // A store into the rest of this block: decode from here again.
@@ -1077,6 +1087,8 @@ mod tests_dos_vif;
 mod tests_exit_flags;
 #[cfg(test)]
 mod tests_locked;
+#[cfg(test)]
+mod tests_operands;
 #[cfg(test)]
 mod tests_real;
 #[cfg(test)]
