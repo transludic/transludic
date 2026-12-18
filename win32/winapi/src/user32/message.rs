@@ -432,8 +432,21 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
         let posted = thread_messages();
         let waiting = posted.iter().any(|(id, _)| *id == ctx.thread_id)
             || take_thread_quit(&posted, ctx.thread_id, false).is_some();
+        drop(posted);
         let bits = if waiting { QS_POSTED } else { 0 };
-        return (bits, bits);
+        // Messages other threads sent it (sent.rs, issue 2213): QS_SENDMESSAGE's wake bit
+        // while one waits, its changed bit once per arrival.
+        let sent_wake = if super::sent::waiting(ctx.thread_id) {
+            QS_SENDMESSAGE
+        } else {
+            0
+        };
+        let sent_changed = if super::sent::changed(ctx.thread_id) {
+            QS_SENDMESSAGE
+        } else {
+            0
+        };
+        return (bits | sent_wake, bits | sent_changed);
     }
     // Other processes' posts join the queue (QS_POSTMESSAGE), and their sent messages waiting
     // set QS_SENDMESSAGE (its changed bit once per arrival), so a wait ends for them. Wine:
@@ -446,9 +459,17 @@ pub(crate) fn queue_bits(ctx: &Context) -> (u32, u32) {
     if crate::kernel32::xproc::sent_arrived() {
         queue.changed |= QS_SENDMESSAGE;
     }
-    let (mut wake, changed) = queue.bits();
+    let (mut wake, mut changed) = queue.bits();
     if crate::kernel32::xproc::sends_waiting() {
         wake |= QS_SENDMESSAGE;
+    }
+    // Messages this process's other threads sent (sent.rs, issue 2213). Wine: server/queue.c
+    // send_message -> set_queue_bits(QS_SENDMESSAGE).
+    if super::sent::waiting(ctx.thread_id) {
+        wake |= QS_SENDMESSAGE;
+    }
+    if super::sent::changed(ctx.thread_id) {
+        changed |= QS_SENDMESSAGE;
     }
     (wake, changed)
 }
@@ -470,6 +491,9 @@ pub fn GetQueueStatus(ctx: &mut Context, flags: u32) -> u32 {
     let (wake, changed) = queue_bits(ctx);
     if ctx.thread_id == MAIN_THREAD_ID {
         state().message_queue.borrow_mut().changed &= !flags;
+    }
+    if flags & QS_SENDMESSAGE != 0 {
+        super::sent::clear_changed(ctx.thread_id);
     }
     ((wake & flags) << 16) | (changed & flags)
 }
@@ -1275,6 +1299,9 @@ fn peek_message_w(
             }
             deliver_host_focus(ctx);
         }
+        // And the messages other threads sent (sent.rs; Wine: process_sent_messages is a
+        // PM_QS_SENDMESSAGE peek).
+        super::sent::process(ctx);
         crate::gil::yield_now();
         return false;
     }
@@ -1283,6 +1310,8 @@ fn peek_message_w(
         // pumps one): it sees only what was posted to it. The windows, input and timers are
         // the main thread's, and the host's event queue may only be read there (SDL).
         state().input.borrow_mut().thread_has_queue(ctx.thread_id);
+        // Messages other threads sent it run first (sent.rs, issue 2213).
+        super::sent::process(ctx);
         let msg = peek_thread_message(ctx.thread_id, wMsgFilterMin, wMsgFilterMax, remove);
         if msg.is_none() {
             crate::gil::yield_now();
@@ -1407,7 +1436,8 @@ fn queue_due_timers(queue: &mut MessageQueue) {
 fn get_main_message() -> MSG {
     loop {
         queue_foreign_posts();
-        if crate::kernel32::xproc::sends_waiting() {
+        // (Also the messages other threads of this process sent: sent.rs, issue 2213.)
+        if crate::kernel32::xproc::sends_waiting() || super::sent::waiting(MAIN_THREAD_ID) {
             let mut m = <MSG as zerocopy::FromZeros>::new_zeroed();
             m.message = WM_FOREIGN_SENT;
             return m;
@@ -1429,10 +1459,28 @@ fn get_main_message() -> MSG {
             return msg;
         }
         drop(queue);
-        // Input is looked for again at least every 10 ms meanwhile; other threads run.
+        // Input is looked for again at least every 10 ms meanwhile; other threads run. A
+        // message another thread sends ends the wait at once.
         let ms = next.unwrap_or(10).clamp(1, 10);
-        crate::gil::sleep(ms);
+        nap(MAIN_THREAD_ID, ms);
     }
+}
+
+/// A GetMessage wait's pause of `ms`, other threads running meanwhile, ended early by a message
+/// another thread sends to thread `tid` (sent.rs signals; a plain sleep would make each
+/// inter-thread send wait for the next 10 ms look).
+fn nap(tid: u32, ms: u32) {
+    // (No other thread: nothing can send; the plain sleep, as before.)
+    if !crate::gil::threaded() {
+        crate::gil::sleep(ms);
+        return;
+    }
+    let end = host::host().time().wrapping_add(ms);
+    crate::gil::wait_until(
+        Some(end),
+        || super::sent::waiting(tid).then_some(()),
+        || None,
+    );
 }
 
 /// A message filter's window: none, the thread's messages (-1), or a window that exists.
@@ -1457,7 +1505,7 @@ fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Op
         }
         // Input is looked for again at least every 10 ms meanwhile; other threads run.
         let ms = super::misc::next_timer_in().unwrap_or(10).clamp(1, 10);
-        crate::gil::sleep(ms);
+        nap(ctx.thread_id, ms);
     }
 }
 
@@ -1493,6 +1541,8 @@ fn peek_message(
 ) -> Option<MSG> {
     pump_work(ctx);
     run_foreign_sends(ctx);
+    // Messages other threads sent run first (sent.rs; Wine: peek_message's sent messages).
+    super::sent::process(ctx);
     queue_foreign_posts();
 
     let mut queue = state().message_queue.borrow_mut();
@@ -1693,7 +1743,7 @@ pub fn GetMessageW(
     }
     if ctx.thread_id != MAIN_THREAD_ID {
         state().input.borrow_mut().thread_has_queue(ctx.thread_id);
-        let msg = read_thread_message(ctx.thread_id);
+        let msg = read_thread_message(ctx);
         note_consumed(&msg);
         let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
@@ -1725,6 +1775,7 @@ pub fn GetMessageW(
         // Messages other processes sent: run, and the wait goes on.
         if msg.message == WM_FOREIGN_SENT {
             run_foreign_sends(ctx);
+            super::sent::process(ctx);
             continue;
         }
         // A host focus change that ended the wait: delivered, and the wait goes on.
@@ -1755,34 +1806,62 @@ pub(crate) const MAIN_THREAD_ID: u32 = 1;
 static THREAD_MESSAGES: std::sync::Mutex<Vec<(u32, MSG)>> = std::sync::Mutex::new(Vec::new());
 static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 
-fn read_thread_message(thread_id: u32) -> MSG {
-    let take = || {
-        let mut queue = thread_messages();
-        match queue.iter().position(|(id, _)| *id == thread_id) {
-            Some(i) => Some(queue.remove(i).1),
-            None => take_thread_quit(&queue, thread_id, true),
+fn read_thread_message(ctx: &mut Context) -> MSG {
+    let thread_id = ctx.thread_id;
+    loop {
+        // Messages other threads sent this one run first, and a send ends the wait (sent.rs,
+        // issue 2213; Wine: peek_message's sent messages, then the wait for QS_SENDMESSAGE too).
+        super::sent::process(ctx);
+        let take = || {
+            let mut queue = thread_messages();
+            match queue.iter().position(|(id, _)| *id == thread_id) {
+                Some(i) => Some(Some(queue.remove(i).1)),
+                None => take_thread_quit(&queue, thread_id, true).map(Some),
+            }
+        };
+        // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
+        let got = if crate::gil::deterministic() {
+            crate::gil::wait_until(
+                None,
+                || take().or_else(|| super::sent::waiting(thread_id).then_some(None)),
+                || None,
+            )
+            .flatten()
+        } else {
+            // Other threads run while this one waits (crate::gil); the queue's lock is dropped
+            // before this thread takes its turn back. The sent-message queue's lock is taken
+            // inside this one (the order THREAD_MESSAGES -> SENT; senders notify after their
+            // push, under THREAD_MESSAGES: wake_thread_readers), so no send is missed.
+            crate::gil::blocking(|| {
+                let mut queue = thread_messages();
+                loop {
+                    if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
+                        return Some(queue.remove(i).1);
+                    }
+                    if let Some(quit) = take_thread_quit(&queue, thread_id, true) {
+                        return Some(quit);
+                    }
+                    if super::sent::waiting(thread_id) {
+                        return None;
+                    }
+                    queue = THREAD_MESSAGE_POSTED
+                        .wait(queue)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            })
+        };
+        if let Some(msg) = got {
+            return msg;
         }
-    };
-    // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
-    if crate::gil::deterministic() {
-        return crate::gil::wait_until(None, take, || None).unwrap();
     }
-    // Other threads run while this one waits (crate::gil); the queue's lock is dropped before
-    // this thread takes its turn back.
-    crate::gil::blocking(|| {
-        let mut queue = thread_messages();
-        loop {
-            if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
-                return queue.remove(i).1;
-            }
-            if let Some(quit) = take_thread_quit(&queue, thread_id, true) {
-                return quit;
-            }
-            queue = THREAD_MESSAGE_POSTED
-                .wait(queue)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    })
+}
+
+/// A message was sent to a thread (sent.rs): wake the threads waiting in GetMessage for their
+/// posted messages so the receiver runs it. Taken after the sender's push, under the lock its
+/// waiters check under.
+pub(super) fn wake_thread_readers() {
+    let _queue = thread_messages();
+    THREAD_MESSAGE_POSTED.notify_all();
 }
 
 /// Window `hwnd` is destroyed: the messages posted to it go, as its timers do (Wine:
@@ -1813,6 +1892,8 @@ pub fn thread_exited(thread_id: u32) {
             "user32: thread {thread_id:#x} ended while input was borrowed: its key state and cursor count stay"
         ),
     }
+    // What was sent to it fails, its senders going on with 0 (sent.rs).
+    super::sent::receiver_gone(thread_id);
     let mut queue = thread_messages();
     queue.retain(|(id, _)| *id != thread_id);
     THREAD_QUIT
@@ -2232,8 +2313,9 @@ pub(crate) fn run_foreign_sends(ctx: &mut Context) {
     });
 }
 
-/// SendNotifyMessage: a window of this process gets the message at once (its procedure runs,
-/// the result is dropped); another process's is queued there and nothing waits for it;
+/// SendNotifyMessage: a window of this thread gets the message at once (its procedure runs,
+/// the result is dropped); another thread's is queued for that thread (sent.rs) and another
+/// process's there, and nothing waits for either;
 /// HWND_BROADCAST goes to every top-level window; no window: FALSE, ERROR_INVALID_WINDOW_HANDLE.
 // Wine: dlls/win32u/message.c send_notify_message (NtUserSendNotifyMessage): is_pointer_message
 // fails ERROR_MESSAGE_SYNC_ONLY; then process_message (MSG_NOTIFY): HWND_BROADCAST
@@ -2277,12 +2359,17 @@ fn send_notify_message(
         return true;
     }
     if hwnd == super::DESKTOP_HWND || super::wnd::is_window(hwnd) {
-        if super::wnd::with_window(hWnd, |wi| wi.tid != ctx.thread_id) == Some(true) {
-            crate::faked::faked!(
-                kind: "differs",
-                "user32",
-                "SendNotifyMessage: a window of another thread of this process gets the call at once (Windows queues it for its thread)"
-            );
+        // Another thread's window: queued for its thread, nothing waits (sent.rs, issue 2213).
+        if let Some(owner) = super::wnd::with_window(hWnd, |wi| wi.tid) {
+            match super::sent::route(ctx, owner) {
+                super::sent::Route::Queue => {
+                    super::sent::post(ctx, owner, hwnd, msg, w, l, Some(wide), None);
+                    return true;
+                }
+                // Wine: process_message's is_exiting_thread: FALSE.
+                super::sent::Route::Gone => return false,
+                super::sent::Route::Direct => {}
+            }
         }
         super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
         return true;
