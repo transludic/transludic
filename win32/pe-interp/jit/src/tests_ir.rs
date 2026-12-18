@@ -175,7 +175,7 @@ fn op_bin_all() {
     use Bin::*;
     for b in [
         Add, Sub, And, Or, Xor, Shl, ShrU, ShrS, Eq, Ne, LtU, LtS, LeU, LeS, GtU, GtS, GeU, GeS,
-        Mul, MulHS,
+        Mul, MulHS, MulHU,
     ] {
         both(
             &one(|o| push(o, Op::Bin(b, 0, 1)), 0),

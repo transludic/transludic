@@ -873,6 +873,39 @@ fn imul() {
     check(v, true);
 }
 
+/// mul's one-operand forms (8, 16, 32 bits; register, high byte, memory); CF and OF from it,
+/// ZF and SF kept from the cmp before; lowered (no fallback).
+#[test]
+fn mul() {
+    let mut v = Vec::new();
+    for form in 0..9 {
+        for cc in [0, 2, 4, 8, 16] {
+            v.push(case(format!("mul form {form} cc {cc}"), move |a| {
+                a.cmp(ebx, ecx)?;
+                match form {
+                    0 => a.mul(ebx),
+                    1 => a.mul(eax),
+                    2 => a.mul(bx),
+                    3 => a.mul(cl),
+                    4 => a.mul(ch),
+                    5 => a.mul(dword_ptr(esi + 4)),
+                    6 => a.mul(word_ptr(edi + 2)),
+                    7 => a.mul(byte_ptr(esi + 1)),
+                    _ => a.mul(dl),
+                }?;
+                if cc < 16 {
+                    let mut l = a.create_label();
+                    jcc(a, cc, l)?;
+                    a.lea(ebp, dword_ptr(ebp + 1))?;
+                    a.set_label(&mut l)?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    check(v, true);
+}
+
 /// setcc and cmovcc on each condition, after a compare (fused) and after an add.
 #[test]
 fn setcc_cmov() {

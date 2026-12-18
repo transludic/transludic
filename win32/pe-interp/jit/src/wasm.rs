@@ -500,6 +500,18 @@ impl Fx<'_> {
                     self.i(I::I32WrapI64);
                     self.i(I::LocalSet(lv));
                 }
+                Op::Bin(Bin::MulHU, x, y) => {
+                    let (lx, ly) = (self.l(*x), self.l(*y));
+                    self.i(I::LocalGet(lx));
+                    self.i(I::I64ExtendI32U);
+                    self.i(I::LocalGet(ly));
+                    self.i(I::I64ExtendI32U);
+                    self.i(I::I64Mul);
+                    self.i(I::I64Const(32));
+                    self.i(I::I64ShrU);
+                    self.i(I::I32WrapI64);
+                    self.i(I::LocalSet(lv));
+                }
                 Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul), x, y) => {
                     let (lx, ly) = (self.l(*x), self.l(*y));
                     self.i(I::LocalGet(lx));
@@ -565,7 +577,9 @@ impl Fx<'_> {
                         Bin::GeS => I::I32GeS,
                         Bin::Mul => I::I32Mul,
                         // Above.
-                        Bin::MulHS | Bin::FAdd | Bin::FSub | Bin::FMul => I::Unreachable,
+                        Bin::MulHS | Bin::MulHU | Bin::FAdd | Bin::FSub | Bin::FMul => {
+                            I::Unreachable
+                        }
                     });
                     self.i(I::LocalSet(lv));
                 }

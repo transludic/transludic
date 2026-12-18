@@ -1809,6 +1809,46 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
+            Mul => {
+                // edx:eax = eax * src (dx:ax = ax * src, ax = al * src): CF = OF = the high
+                // half nonzero, the other flags kept (runtime interp_isa.rs Mul, ops/math.rs mul).
+                let y = self.read(i, 0, size, addr);
+                let hi = if size == 4 {
+                    let x = self.get_reg(Register::EAX);
+                    let lo = self.bin(Bin::Mul, x, y);
+                    let hi = self.bin(Bin::MulHU, x, y);
+                    self.set_reg(Register::EAX, lo);
+                    self.set_reg(Register::EDX, hi);
+                    hi
+                } else {
+                    let (r, bits) = if size == 2 {
+                        (Register::AX, 16)
+                    } else {
+                        (Register::AL, 8)
+                    };
+                    let x = self.get_reg(r);
+                    let p = self.bin(Bin::Mul, x, y);
+                    let hi = self.binc(Bin::ShrU, p, bits);
+                    if size == 2 {
+                        let lo = self.binc(Bin::And, p, 0xffff);
+                        self.set_reg(Register::AX, lo);
+                        self.set_reg(Register::DX, hi);
+                    } else {
+                        self.set_reg(Register::AX, p);
+                    }
+                    hi
+                };
+                let z = self.emit(Op::Eqz(hi));
+                let ovf = self.binc(Bin::Xor, z, 1);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let o = self.binc(Bin::Shl, ovf, 11);
+                let f = self.bin(Bin::Or, kept, ovf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
             Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets
             | Setns | Seto | Setno | Setp | Setnp => {
                 let v = self.cond(i.condition_code());
@@ -2018,6 +2058,7 @@ pub fn supported(i: &Instruction) -> bool {
             | Sar
             | Rcr
             | Imul
+            | Mul
             | Xchg
             | Leave
             | Cdq
@@ -2086,6 +2127,7 @@ pub fn supported(i: &Instruction) -> bool {
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
+        Mul => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.

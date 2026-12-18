@@ -50,6 +50,8 @@ pub enum Bin {
     Mul,
     /// The high 32 bits of the signed 64-bit product.
     MulHS,
+    /// The high 32 bits of the unsigned 64-bit product.
+    MulHU,
     /// Single-precision a + b, a - b, a * b on the values' bit patterns, round to nearest, by
     /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
     /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default

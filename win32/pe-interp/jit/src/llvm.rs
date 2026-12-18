@@ -304,6 +304,11 @@ impl Lx<'_> {
                             nan(&y, "ny"),
                             nan(&format!("{me}r"), "nr"),
                         );
+                    } else if *bo == Bin::MulHU {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}x = zext i32 {x} to i64\n  {me}y = zext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = lshr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
+                        );
                     } else if *bo == Bin::MulHS {
                         let _ = writeln!(
                             self.body,
