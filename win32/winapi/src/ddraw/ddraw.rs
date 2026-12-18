@@ -1460,95 +1460,67 @@ impl Surface {
     }
 
     /// Convert this surface's pixels to the RGBA the host wants, using
-    /// `palette` for palettized formats. Borrows the pixels directly when they
-    /// are already RGBA. Returns None when there is nothing to show, e.g. an
+    /// `palette` for palettized formats. Returns None when there is nothing to show, e.g. an
     /// 8-bit surface with no palette attached yet.
     pub(super) fn to_rgba<'a>(
         &self,
         mem: &'a Memory,
         palette: &Option<Rc<RefCell<Palette>>>,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        if self.bytes_per_pixel != 1 {
+            let mut buf = Vec::new();
+            return self.rgba_into(mem, &mut buf).then(|| buf.into());
+        }
         let pixels = self.packed_pixels(mem)?;
-        let pixels: &[u8] = &pixels;
-        Some(match self.bytes_per_pixel {
-            1 => {
-                let palette = palette.as_ref()?;
-                let palette = palette.borrow();
-                let mut buf = Vec::with_capacity(pixels.len() * 4);
-                for &p in pixels {
-                    // A palette of fewer than 256 entries (DDPCAPS_1BIT..4BIT on an 8-bit
-                    // surface, which SetPalette takes as Wine's does): wined3d's table past its
-                    // end (Palette::color).
-                    let (r, g, b) = palette.color(p as usize);
-                    // ABGR8888 layout: R,G,B,A in byte order, opaque (a web page's canvas
-                    // honors alpha).
-                    buf.push(r);
-                    buf.push(g);
-                    buf.push(b);
-                    buf.push(0xff);
-                }
-                buf.into()
-            }
-            2..=4 => {
-                // By the surface's channel masks (RGB565 and X1R5G5B5 at 16 bits, R8G8B8 and
-                // X8R8G8B8 at 24 and 32), each channel scaled to 8 bits.
-                let pf = &self.desc.ddpfPixelFormat;
-                let bpp = self.bytes_per_pixel as usize;
-                let chan = |mask: u32, v: u32| -> u8 {
-                    if mask == 0 {
-                        return 0;
-                    }
-                    let shift = mask.trailing_zeros();
-                    let bits = (mask >> shift).count_ones();
-                    let x = (v & mask) >> shift;
-                    if bits >= 8 {
-                        (x >> bits.saturating_sub(8)) as u8
-                    } else {
-                        // Replicate the high bits into the low ones so full scale stays full.
-                        let mut out = x << 8u32.saturating_sub(bits);
-                        let mut have = bits;
-                        while have < 8 {
-                            out |= out >> have;
-                            have = have.saturating_mul(2);
-                        }
-                        out as u8
-                    }
-                };
-                // bpp is 2, 3 or 4 here (1 is the palette's arm above).
-                let values: Vec<u32> = match bpp {
-                    2 => pixels
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&[a, b]| u32::from_le_bytes([a, b, 0, 0]))
-                        .collect(),
-                    3 => pixels
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|&[a, b, c]| u32::from_le_bytes([a, b, c, 0]))
-                        .collect(),
-                    _ => pixels
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&p| u32::from_le_bytes(p))
-                        .collect(),
-                };
-                let mut buf = Vec::with_capacity(values.len().saturating_mul(4));
-                for v in values {
-                    buf.push(chan(pf.dwRBitMask, v));
-                    buf.push(chan(pf.dwGBitMask, v));
-                    buf.push(chan(pf.dwBBitMask, v));
-                    buf.push(0xff);
-                }
-                buf.into()
-            }
-            bpp => {
-                log::warn!("unsupported surface format: {bpp} bytes per pixel");
-                return None;
-            }
-        })
+        let palette = palette.as_ref()?;
+        let palette = palette.borrow();
+        let mut buf = Vec::with_capacity(pixels.len().saturating_mul(4));
+        for &p in pixels.iter() {
+            // A palette of fewer than 256 entries (DDPCAPS_1BIT..4BIT on an 8-bit
+            // surface, which SetPalette takes as Wine's does): wined3d's table past its
+            // end (Palette::color).
+            let (r, g, b) = palette.color(p as usize);
+            // ABGR8888 layout: R,G,B,A in byte order, opaque (a web page's canvas
+            // honors alpha).
+            buf.push(r);
+            buf.push(g);
+            buf.push(b);
+            buf.push(0xff);
+        }
+        Some(buf.into())
+    }
+
+    /// A 16, 24 or 32-bit surface's pixels as RGBA into `out` (resized; a buffer reused from
+    /// frame to frame costs no allocation), by the surface's channel masks (RGB565 and X1R5G5B5
+    /// at 16 bits, R8G8B8 and X8R8G8B8 at 24 and 32), each channel scaled to 8 bits (rgba.rs).
+    /// Rows are read at the surface's pitch straight from guest memory. False when there is
+    /// nothing to show: no pixels, a row out of guest memory, or another pixel size.
+    fn rgba_into(&self, mem: &Memory, out: &mut Vec<u8>) -> bool {
+        let Some(addr) = self.pixels else {
+            return false;
+        };
+        let pf = &self.desc.ddpfPixelFormat;
+        let bpp = self.bytes_per_pixel;
+        let Some(format) =
+            super::rgba::Format::new(bpp as usize, pf.dwRBitMask, pf.dwGBitMask, pf.dwBBitMask)
+        else {
+            log::warn!("unsupported surface format: {bpp} bytes per pixel");
+            return false;
+        };
+        let row = self.width.saturating_mul(bpp) as usize;
+        let stride = self.stride() as usize;
+        let height = self.rows() as usize;
+        if stride == row {
+            let all = crate::guest::bytes(mem, addr, row.saturating_mul(height));
+            return super::rgba::convert_rows(&format, std::iter::once(all), out);
+        }
+        // An aligned video-memory pitch, or a program's own SetSurfaceDesc pitch (as
+        // packed_pixels steps it).
+        let rows = (0..height).map(|y| {
+            let at = (addr as usize).wrapping_add(y.wrapping_mul(stride));
+            crate::guest::bytes(mem, at as u32, row)
+        });
+        super::rgba::convert_rows(&format, rows, out)
     }
 
     /// This surface's pixels as the host takes them: 8-bit ones as palette indices plus the
@@ -1560,7 +1532,13 @@ impl Surface {
         palette: &Option<Rc<RefCell<Palette>>>,
     ) -> Option<Frame<'a>> {
         if self.bytes_per_pixel != 1 {
-            return self.to_rgba(mem, palette).map(Frame::Rgba);
+            // Converted into the buffer the last frame handed back (Frame::recycle).
+            let mut buf = super::rgba::take_scratch();
+            if !self.rgba_into(mem, &mut buf) {
+                super::rgba::give_scratch(buf);
+                return None;
+            }
+            return Some(Frame::Rgba(buf.into()));
         }
         let mut colors = [0u8; 1024];
         let palette = palette.as_ref()?.borrow();
@@ -1607,6 +1585,7 @@ impl Surface {
         if let Target::Texture(texture) = &mut self.target {
             frame.send(texture, width);
         }
+        frame.recycle();
     }
 
     /// Present this surface's own pixel buffer to the window it targets, used
@@ -1692,6 +1671,8 @@ impl Surface {
             .get_or_insert_with(|| window.host.create_surface(width, height));
         frame.send(screen, width);
         window.host.render(screen);
+        drop(window);
+        frame.recycle();
     }
 
     /// Show the back buffer (Flip). Only a primary flip chain's root shows anything: another
@@ -1825,6 +1806,13 @@ impl Frame<'_> {
         match self {
             Frame::Indexed(pixels, palette) => texture.set_indexed(pixels, width, palette),
             Frame::Rgba(pixels) => texture.set_pixels(pixels, width * 4),
+        }
+    }
+
+    /// Hand an RGBA frame's converted buffer back for the next frame (Surface::frame).
+    fn recycle(self) {
+        if let Frame::Rgba(std::borrow::Cow::Owned(buf)) = self {
+            super::rgba::give_scratch(buf);
         }
     }
 }
