@@ -201,6 +201,291 @@ pub fn RtlInitAnsiString(ctx: &mut Context, target: u32, source: u32) {
     ctx.memory.write::<u32>(target.wrapping_add(4), source);
 }
 
+const STATUS_NO_MEMORY: u32 = 0xc000_0017;
+const STATUS_INVALID_PARAMETER_2: u32 = 0xc000_00f0;
+const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+const STATUS_OBJECT_NAME_INVALID: u32 = 0xc000_0033;
+
+/// A block of `size` bytes from the process heap (RtlAllocateHeap(GetProcessHeap(), 0, size)):
+/// the heap RtlFreeUnicodeString gives Rtl*String buffers back to. 0 when it is full.
+fn process_heap_alloc(ctx: &mut Context, size: u32) -> u32 {
+    let heap = crate::kernel32::GetProcessHeap(ctx);
+    crate::kernel32::HeapAlloc(ctx, heap, crate::kernel32::HEAP_FLAGS::empty(), size)
+}
+
+/// The UTF-16 units of the NUL-terminated string at `addr`.
+fn read_wide(ctx: &Context, addr: u32) -> Vec<u16> {
+    let mut out = Vec::new();
+    loop {
+        let c = ctx
+            .memory
+            .read::<u16>(addr.wrapping_add((out.len() as u32).wrapping_mul(2)));
+        if c == 0 || out.len() >= 0x7fff {
+            return out;
+        }
+        out.push(c);
+    }
+}
+
+/// UNICODE_STRING at `target` over a new process-heap buffer holding `units` and a NUL.
+/// STATUS_OBJECT_NAME_INVALID past a 16-bit size, STATUS_NO_MEMORY on a full heap.
+fn alloc_unicode_string(ctx: &mut Context, target: u32, units: &[u16]) -> u32 {
+    let Some(max) = u16::try_from(units.len().saturating_add(1).saturating_mul(2)).ok() else {
+        return STATUS_OBJECT_NAME_INVALID;
+    };
+    let buf = process_heap_alloc(ctx, max.into());
+    if buf == 0 {
+        return STATUS_NO_MEMORY;
+    }
+    for (i, &u) in units.iter().chain(&[0]).enumerate() {
+        ctx.memory
+            .write::<u16>(buf.wrapping_add((i as u32).wrapping_mul(2)), u);
+    }
+    ctx.memory.write::<u16>(target, max.wrapping_sub(2));
+    ctx.memory.write::<u16>(target.wrapping_add(2), max);
+    ctx.memory.write::<u32>(target.wrapping_add(4), buf);
+    STATUS_SUCCESS
+}
+
+/// RtlAnsiStringToUnicodeString: the ANSI_STRING's bytes in the ANSI code page as UTF-16,
+/// NUL-terminated, in a new process-heap buffer (`alloc`) or the UNICODE_STRING's own one.
+/// The needed size (with the NUL) past 0xffff is STATUS_INVALID_PARAMETER_2; past the own
+/// buffer's MaximumLength STATUS_BUFFER_OVERFLOW (Length is set first either way).
+// provenance: wine-informed dlls/ntdll/rtlstr.c RtlAnsiStringToUnicodeString
+// Wine: dlls/ntdll/rtlstr.c RtlAnsiStringToUnicodeString, RtlAnsiStringToUnicodeSize
+#[win32_derive::dllexport]
+pub fn RtlAnsiStringToUnicodeString(ctx: &mut Context, uni: u32, ansi: u32, alloc: bool) -> u32 {
+    let len = ctx.memory.read::<u16>(ansi);
+    let src = ctx.memory.read::<u32>(ansi.wrapping_add(4));
+    let bytes: Vec<u8> = (0..u32::from(len))
+        .map(|i| ctx.memory.read::<u8>(src.wrapping_add(i)))
+        .collect();
+    let cp = crate::kernel32::thread_code_page(ctx, 0); // CP_ACP
+    let wide = crate::kernel32::mb_to_unicode(cp, 0, &bytes);
+    let total = wide.len().saturating_add(1).saturating_mul(2);
+    let Ok(total) = u16::try_from(total) else {
+        return STATUS_INVALID_PARAMETER_2;
+    };
+    ctx.memory.write::<u16>(uni, total.wrapping_sub(2));
+    let buf = if alloc {
+        let buf = process_heap_alloc(ctx, total.into());
+        if buf == 0 {
+            return STATUS_NO_MEMORY;
+        }
+        ctx.memory.write::<u16>(uni.wrapping_add(2), total);
+        ctx.memory.write::<u32>(uni.wrapping_add(4), buf);
+        buf
+    } else {
+        if total > ctx.memory.read::<u16>(uni.wrapping_add(2)) {
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        ctx.memory.read::<u32>(uni.wrapping_add(4))
+    };
+    for (i, &u) in wide.iter().chain(&[0]).enumerate() {
+        ctx.memory
+            .write::<u16>(buf.wrapping_add((i as u32).wrapping_mul(2)), u);
+    }
+    STATUS_SUCCESS
+}
+
+/// RtlFreeUnicodeString: the buffer back to the process heap and the UNICODE_STRING zeroed;
+/// nothing for a NULL buffer.
+// provenance: wine-informed dlls/ntdll/rtlstr.c RtlFreeUnicodeString
+// Wine: dlls/ntdll/rtlstr.c RtlFreeUnicodeString
+#[win32_derive::dllexport]
+pub fn RtlFreeUnicodeString(ctx: &mut Context, string: u32) {
+    let buf = ctx.memory.read::<u32>(string.wrapping_add(4));
+    if buf == 0 {
+        return;
+    }
+    let heap = crate::kernel32::GetProcessHeap(ctx);
+    crate::kernel32::HeapFree(ctx, heap, 0, crate::Ptr::new(buf));
+    ctx.memory.write::<u32>(string, 0);
+    ctx.memory.write::<u32>(string.wrapping_add(4), 0);
+}
+
+/// RtlDosPathNameToNtPathName_U: the NT name of a DOS path, "\??\" before its full path
+/// (GetFullPathName's: kernel32::full_path), in a new process-heap UNICODE_STRING:
+/// - "\\?\x" and "\??\x" are taken as they are, "\\?\" turned into "\??\";
+/// - a UNC path "\\server\share" becomes "\??\UNC\server\share", a "\\.\x" device "\??\x";
+/// - `file_part` (if asked) points at the last component in that buffer, NULL after a
+///   trailing separator; a CURDIR `cd` is zeroed (Wine doesn't fill it either).
+///
+/// NULL or "" is FALSE (STATUS_OBJECT_NAME_INVALID). Not modelled: DOS device names
+/// ("C:\x\nul" -> "\??\nul"; RtlIsDosDeviceName_U) go through as files.
+// provenance: wine-informed dlls/ntdll/path.c RtlDosPathNameToNtPathName_U_WithStatus
+// Wine: dlls/ntdll/path.c RtlDosPathNameToNtPathName_U, RtlDosPathNameToNtPathName_U_WithStatus
+#[win32_derive::dllexport]
+pub fn RtlDosPathNameToNtPathName_U(
+    ctx: &mut Context,
+    dos_path: u32,
+    ntpath: u32,
+    file_part: u32,
+    cd: u32,
+) -> bool {
+    if cd != 0 {
+        // CURDIR: UNICODE_STRING DosPath, HANDLE Handle (12 bytes on 32-bit).
+        for i in 0..3u32 {
+            ctx.memory
+                .write::<u32>(cd.wrapping_add(i.wrapping_mul(4)), 0);
+        }
+    }
+    if dos_path == 0 || ctx.memory.read::<u16>(dos_path) == 0 {
+        return false;
+    }
+    let units = read_wide(ctx, dos_path);
+    let text = String::from_utf16_lossy(&units);
+    let bs = u16::from(b'\\');
+    // The file part's length in characters: Wine takes it from the NT name itself for a
+    // passthrough (the text after its last '\'), else from the DOS full path, where the last
+    // '\' must be at index 2 or later (so "\\foo" has none), then points at that many
+    // characters before the NT name's end.
+    let (nt, part_len): (Vec<u16>, usize) =
+        if (text.starts_with("\\\\?\\") || text.starts_with("\\??\\")) && units.len() > 4
+            || text.eq_ignore_ascii_case("\\\\.\\CON")
+        {
+            let nt: Vec<u16> = units
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| if i == 1 || i == 2 { u16::from(b'?') } else { c })
+                .collect();
+            let len = nt
+                .iter()
+                .rposition(|&c| c == bs)
+                .map_or(0, |i| nt.len().saturating_sub(i).saturating_sub(1));
+            (nt, len)
+        } else {
+            let full = crate::kernel32::full_path(&text);
+            let wide: Vec<u16> = full.encode_utf16().collect();
+            let len = match wide.iter().rposition(|&c| c == bs) {
+                Some(i) if i >= 2 => wide.len().saturating_sub(i).saturating_sub(1),
+                _ => 0,
+            };
+            let tail = if let Some(dev) = full
+                .strip_prefix("\\\\.\\")
+                .or_else(|| full.strip_prefix("\\\\?\\"))
+            {
+                dev.to_string()
+            } else if let Some(unc) = full.strip_prefix("\\\\") {
+                format!("UNC\\{unc}")
+            } else {
+                full
+            };
+            (format!("\\??\\{tail}").encode_utf16().collect(), len)
+        };
+    if alloc_unicode_string(ctx, ntpath, &nt) != STATUS_SUCCESS {
+        return false;
+    }
+    if file_part != 0 {
+        // Wine: path.c RtlGetFullPathName_UEx "find file part" (ptr >= buffer + 2 && *++ptr),
+        // RtlDosPathNameToNtPathName_U_WithStatus (the same characters at the NT name's end).
+        let buf = ctx.memory.read::<u32>(ntpath.wrapping_add(4));
+        let part = if part_len == 0 {
+            0
+        } else {
+            let at = nt.len().saturating_sub(part_len) as u32;
+            buf.wrapping_add(at.wrapping_mul(2))
+        };
+        ctx.memory.write::<u32>(file_part, part);
+    }
+    true
+}
+
+/// NtCreateFile of a file or directory by its NT name: "\??\<DOS path>" (also "\DosDevices\",
+/// and "\??\UNC\server\share" for "\\server\share"), opened as CreateFileW opens it
+/// (kernel32::nt_create_file has the disposition, option and status rules). `*handle` and the
+/// IO_STATUS_BLOCK (Status, Information: FILE_OPENED, FILE_CREATED...) are written on success;
+/// the status is written to the block on failure too, except for the first parameter checks
+/// (no OBJECT_ATTRIBUTES or name; FILE_SYNCHRONOUS_IO_* without SYNCHRONIZE:
+/// STATUS_INVALID_PARAMETER, nothing written). The thread's last error is kept.
+///
+/// Not modelled (faked!): a RootDirectory-relative name and an extended-attribute buffer
+/// (STATUS_NOT_IMPLEMENTED); other object-namespace names such as "\Device\ConDrv\Output"
+/// (STATUS_OBJECT_PATH_NOT_FOUND: no device namespace here).
+// provenance: wine-informed dlls/ntdll/unix/file.c NtCreateFile
+// Wine: dlls/ntdll/unix/file.c NtCreateFile (a name without a leading backslash and no root:
+// STATUS_OBJECT_PATH_SYNTAX_BAD, nt_to_unix_file_name); server/fd.c open_fd
+#[win32_derive::dllexport]
+pub fn NtCreateFile(
+    ctx: &mut Context,
+    handle: u32,
+    access: u32,
+    attr: u32,
+    io: u32,
+    _alloc_size: u32,
+    attributes: u32,
+    sharing: u32,
+    disposition: u32,
+    options: u32,
+    ea_buffer: u32,
+    _ea_length: u32,
+) -> u32 {
+    const STATUS_OBJECT_PATH_SYNTAX_BAD: u32 = 0xc000_003b;
+    const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
+    const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    // OBJECT_ATTRIBUTES: Length, RootDirectory, ObjectName, Attributes, ...
+    let name_ptr = if attr != 0 {
+        ctx.memory.read::<u32>(attr.wrapping_add(8))
+    } else {
+        0
+    };
+    // Refused before anything is written (Wine's first checks): no attributes or name, and
+    // synchronous I/O without SYNCHRONIZE access.
+    if name_ptr == 0 || options & 0x30 != 0 && access & 0x10_0000 == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let status = 'open: {
+        let root = ctx.memory.read::<u32>(attr.wrapping_add(4));
+        if root != 0 || ea_buffer != 0 {
+            crate::faked::faked!(
+                "ntdll",
+                "NtCreateFile with a RootDirectory or an EA buffer: STATUS_NOT_IMPLEMENTED"
+            );
+            break 'open (STATUS_NOT_IMPLEMENTED, 0, 0);
+        }
+        let len = ctx.memory.read::<u16>(name_ptr) >> 1;
+        let buf = ctx.memory.read::<u32>(name_ptr.wrapping_add(4));
+        let units: Vec<u16> = (0..u32::from(len))
+            .map(|i| ctx.memory.read::<u16>(buf.wrapping_add(i.wrapping_mul(2))))
+            .collect();
+        let name = String::from_utf16_lossy(&units);
+        if !name.starts_with('\\') {
+            break 'open (STATUS_OBJECT_PATH_SYNTAX_BAD, 0, 0);
+        }
+        let dos = name.strip_prefix("\\??\\").or_else(|| {
+            name.get(..12)
+                .filter(|p| p.eq_ignore_ascii_case("\\DosDevices\\"))
+                .and_then(|_| name.get(12..))
+        });
+        let Some(dos) = dos else {
+            crate::faked::faked!(
+                "ntdll",
+                "NtCreateFile of an object-namespace name other than \\??\\ (\\Device\\...): STATUS_OBJECT_PATH_NOT_FOUND"
+            );
+            break 'open (STATUS_OBJECT_PATH_NOT_FOUND, 0, 0);
+        };
+        let dos = match dos.get(..4) {
+            Some(p) if p.eq_ignore_ascii_case("UNC\\") => {
+                format!("\\\\{}", dos.get(4..).unwrap_or(""))
+            }
+            _ => dos.to_string(),
+        };
+        crate::kernel32::nt_create_file(&dos, access, attributes, sharing, disposition, options)
+    };
+    let (status, h, info) = status;
+    if status == STATUS_SUCCESS {
+        crate::kernel32::deliver(ctx);
+        if handle != 0 {
+            ctx.memory.write::<u32>(handle, h);
+        }
+    }
+    if io != 0 {
+        ctx.memory.write::<u32>(io, status);
+        ctx.memory.write::<u32>(io.wrapping_add(4), info);
+    }
+    status
+}
+
 /// NtAllocateVirtualMemory: VirtualAlloc's allocation with NT's in/out base and size, in this
 /// process (NtCurrentProcess) or in a child process (the request runs there: kernel32/xproc.rs).
 // provenance: wine-informed dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory
@@ -252,6 +537,10 @@ pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
 #[cfg(test)]
 #[path = "ntdll_sysinfo_tests.rs"]
 mod sysinfo_tests;
+
+#[cfg(test)]
+#[path = "ntdll_file_tests.rs"]
+mod file_tests;
 
 /// The system memory figures as page counts, for NtQuerySystemInformation and
 /// NtQueryInformationProcess: kernel32's memory_status (GlobalMemoryStatusEx's made-up sizes,
