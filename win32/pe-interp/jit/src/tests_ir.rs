@@ -119,6 +119,11 @@ fn op_load_store_state() {
 }
 
 #[test]
+fn op_f32_to_i32() {
+    both(&one(|o| push(o, Op::F32ToI32(0)), 0), "f32_to_i32");
+}
+
+#[test]
 fn op_bin_all() {
     use Bin::*;
     for b in [
@@ -212,6 +217,25 @@ fn op_fallback() {
             0,
         ),
         "fallback",
+    );
+}
+
+#[test]
+fn op_ext() {
+    both(
+        &one(
+            |o| {
+                push(
+                    o,
+                    Op::Ext {
+                        target: 1,
+                        state: std::array::from_fn(|k| k as V),
+                    },
+                )
+            },
+            0,
+        ),
+        "ext",
     );
 }
 

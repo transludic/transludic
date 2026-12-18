@@ -1,6 +1,7 @@
 //! The wasm back end: regions -> one module, each region a function `(state: i32) -> i32` (the
 //! next guest pc) exported as "r<i>", importing the guest memory ("env" "mem"), the fallback
-//! ("env" "fallback", `(k: i32) -> i32`) and, for the difftest, a store log ("env" "log",
+//! ("env" "fallback", `(k: i32) -> i32`), the host's run of a tail jump ("env" "ext",
+//! `(target: i32) -> i32`, `Op::Ext`) and, for the difftest, a store log ("env" "log",
 //! `(addr: i32, size: i32)`, called before each store).
 //!
 //! A region's blocks share one function: the block parameters are locals (one per guest
@@ -56,11 +57,12 @@ pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
         }),
     );
     imports.import("env", "fallback", EntityType::Function(0));
+    imports.import("env", "ext", EntityType::Function(0));
     let nimp = if o.log_stores {
         imports.import("env", "log", EntityType::Function(1));
-        2
+        3
     } else {
-        1
+        2
     };
     m.section(&imports);
     let mut funcs = FunctionSection::new();
@@ -89,6 +91,11 @@ struct Fx<'a> {
     slots: u32,
     nblocks: u32,
 }
+
+// Imported functions: the fallback, the host's run of a tail jump (`Op::Ext`), the store log.
+const F_FALLBACK: u32 = 0;
+const F_EXT: u32 = 1;
+const F_LOG: u32 = 2;
 
 // Locals: 0 the state pointer, 1..=NP the block parameters, then the instruction count, the
 // poll countdown, the dispatch selector, the slots and the values.
@@ -202,6 +209,46 @@ impl Fx<'_> {
                     self.i(I::I32WrapI64);
                     self.i(I::LocalSet(lv));
                 }
+                Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul), x, y) => {
+                    let (lx, ly) = (self.l(*x), self.l(*y));
+                    self.i(I::LocalGet(lx));
+                    self.i(I::F32ReinterpretI32);
+                    self.i(I::LocalGet(ly));
+                    self.i(I::F32ReinterpretI32);
+                    self.i(match bo {
+                        Bin::FAdd => I::F32Add,
+                        Bin::FSub => I::F32Sub,
+                        _ => I::F32Mul,
+                    });
+                    self.i(I::I32ReinterpretF32);
+                    self.i(I::LocalSet(lv));
+                    // A NaN result: wasm leaves its bits to the host (an ARM's default NaN is
+                    // positive, and it prefers a signalling operand), so pick x86's. Rare: a
+                    // branch, off the common path.
+                    let nan = |s: &mut Self, l: u32| {
+                        s.i(I::LocalGet(l));
+                        s.i(I::I32Const(0x7fff_ffff));
+                        s.i(I::I32And);
+                        s.i(I::I32Const(0x7f80_0000));
+                        s.i(I::I32GtU);
+                    };
+                    nan(self, lv);
+                    self.i(I::If(wasm_encoder::BlockType::Empty));
+                    // nan(x) ? quiet(x) : nan(y) ? quiet(y) : 0xffc00000
+                    self.i(I::LocalGet(lx));
+                    self.i(I::I32Const(0x40_0000));
+                    self.i(I::I32Or);
+                    self.i(I::LocalGet(ly));
+                    self.i(I::I32Const(0x40_0000));
+                    self.i(I::I32Or);
+                    self.i(I::I32Const(0xffc0_0000u32 as i32));
+                    nan(self, ly);
+                    self.i(I::Select);
+                    nan(self, lx);
+                    self.i(I::Select);
+                    self.i(I::LocalSet(lv));
+                    self.i(I::End);
+                }
                 Op::Bin(bo, x, y) => {
                     let (lx, ly) = (self.l(*x), self.l(*y));
                     self.i(I::LocalGet(lx));
@@ -227,8 +274,15 @@ impl Fx<'_> {
                         Bin::GeS => I::I32GeS,
                         Bin::Mul => I::I32Mul,
                         // Above.
-                        Bin::MulHS => I::Unreachable,
+                        Bin::MulHS | Bin::FAdd | Bin::FSub | Bin::FMul => I::Unreachable,
                     });
+                    self.i(I::LocalSet(lv));
+                }
+                Op::F32ToI32(x) => {
+                    let lx = self.l(*x);
+                    self.i(I::LocalGet(lx));
+                    self.i(I::F32ReinterpretI32);
+                    self.i(I::I32TruncSatF32S);
                     self.i(I::LocalSet(lv));
                 }
                 Op::Eqz(x) | Op::Popcnt(x) => {
@@ -267,7 +321,7 @@ impl Fx<'_> {
                     if self.o.log_stores {
                         self.i(I::LocalGet(la));
                         self.i(I::I32Const(*size as i32));
-                        self.i(I::Call(1));
+                        self.i(I::Call(F_LOG));
                     }
                     self.i(I::LocalGet(la));
                     self.i(I::LocalGet(lx));
@@ -298,7 +352,7 @@ impl Fx<'_> {
                         self.store_state(param_off(j as u32), |s| s.i(I::LocalGet(lx)));
                     }
                     self.i(I::I32Const(*k as i32));
-                    self.i(I::Call(0));
+                    self.i(I::Call(F_FALLBACK));
                     self.i(I::If(BlockType::Empty));
                     // The host wrote the state and keeps the Flow; the count and frame here.
                     let c = *count as i32;
@@ -314,6 +368,16 @@ impl Fx<'_> {
                     self.i(I::I32Const(0));
                     self.i(I::Return);
                     self.i(I::End);
+                }
+                Op::Ext { target, state } => {
+                    for (j, &x) in state.iter().enumerate() {
+                        let lx = self.l(x);
+                        self.store_state(param_off(j as u32), |s| s.i(I::LocalGet(lx)));
+                    }
+                    let lt = self.l(*target);
+                    self.i(I::LocalGet(lt));
+                    self.i(I::Call(F_EXT));
+                    self.i(I::LocalSet(lv));
                 }
                 Op::BrIf(c, t) => {
                     let lc = self.l(*c);

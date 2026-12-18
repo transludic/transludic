@@ -12,7 +12,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -149,7 +149,26 @@ impl Lx<'_> {
                         Bin::GeS => Some("sge"),
                         _ => None,
                     };
-                    if *bo == Bin::MulHS {
+                    if let Some(f) = match bo {
+                        Bin::FAdd => Some("fadd"),
+                        Bin::FSub => Some("fsub"),
+                        Bin::FMul => Some("fmul"),
+                        _ => None,
+                    } {
+                        // ir::Bin::FAdd: x86's NaN when the result is one (LLVM leaves it open).
+                        let nan = |v: &str, n: &str| {
+                            format!(
+                                "  {me}{n}a = and i32 {v}, 2147483647\n  {me}{n} = icmp ugt i32 {me}{n}a, 2139095040\n"
+                            )
+                        };
+                        let _ = write!(
+                            self.body,
+                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}fr = {f} float {me}fx, {me}fy\n  {me}r = bitcast float {me}fr to i32\n{}{}{}  {me}qx = or i32 {x}, 4194304\n  {me}qy = or i32 {y}, 4194304\n  {me}dy = select i1 {me}ny, i32 {me}qy, i32 -4194304\n  {me}dx = select i1 {me}nx, i32 {me}qx, i32 {me}dy\n  {me} = select i1 {me}nr, i32 {me}dx, i32 {me}r\n",
+                            nan(&x, "nx"),
+                            nan(&y, "ny"),
+                            nan(&format!("{me}r"), "nr"),
+                        );
+                    } else if *bo == Bin::MulHS {
                         let _ = writeln!(
                             self.body,
                             "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
@@ -179,6 +198,13 @@ impl Lx<'_> {
                     let _ = writeln!(
                         self.body,
                         "  {me}c = icmp eq i32 {x}, 0\n  {me} = zext i1 {me}c to i32"
+                    );
+                }
+                Op::F32ToI32(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
                     );
                 }
                 Op::Popcnt(x) => {
@@ -251,6 +277,14 @@ impl Lx<'_> {
                     self.store_state(S_KIND, &format!("{EXIT_FLOW}"));
                     let _ = writeln!(self.body, "  ret i32 0");
                     self.label(go);
+                }
+                Op::Ext { target, state } => {
+                    for (j, &x) in state.iter().enumerate() {
+                        let s = self.val(x);
+                        self.store_state(param_off(j as u32), &s);
+                    }
+                    let t = self.val(*target);
+                    let _ = writeln!(self.body, "  {me} = call i32 @jit_ext(ptr %st, i32 {t})");
                 }
                 Op::BrIf(c, t) => {
                     let c = self.val(*c);

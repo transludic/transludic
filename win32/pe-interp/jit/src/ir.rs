@@ -50,6 +50,13 @@ pub enum Bin {
     Mul,
     /// The high 32 bits of the signed 64-bit product.
     MulHS,
+    /// Single-precision a + b, a - b, a * b on the values' bit patterns, round to nearest, by
+    /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
+    /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default
+    /// NaN 0xffc0_0000. Denormals in and out, as MXCSR's reset value has it.
+    FAdd,
+    FSub,
+    FMul,
 }
 
 /// A calling convention, where the producer knows it (tc's call analysis); `Unknown` for the JIT,
@@ -130,6 +137,9 @@ pub enum Op {
     Bin(Bin, V, V),
     Eqz(V),
     Popcnt(V),
+    /// The single (bits) truncated to a signed i32, saturating; NaN is 0 (wasm's
+    /// `i32.trunc_sat_f32_s`). x86's out-of-range result is the front end's.
+    F32ToI32(V),
     /// c ? a : b
     Select(V, V, V),
     /// Guest memory at a guest address, 1, 2 or 4 bytes.
@@ -153,6 +163,16 @@ pub enum Op {
         k: u32,
         count: u32,
         frame: u32,
+        state: [V; NP],
+    },
+    /// A tail jump to `target` out of an inline frame, which the host may run in place (a call
+    /// through an import thunk, `jmp [iat]`): `state` is written back, then the host runs
+    /// `target` if it is a builtin, as the interpreter's `jmp` to it would (dispatch), and
+    /// writes the state and the address it returned to (`S_RES`). The value: 0 if the host
+    /// declined (nothing ran; the jump leaves the region), 1 if it ran and the region may carry
+    /// on, 2 if it ran but the region's code changed meanwhile (leave at `S_RES`).
+    Ext {
+        target: V,
         state: [V; NP],
     },
     /// If the value is non-zero, take the target; else carry on with the next op.
@@ -196,7 +216,24 @@ pub const S_FRAME: u32 = 68;
 pub const S_NEXT: u32 = 72;
 /// The JIT's poll countdown at the exit (the back edges taken are the start value less this).
 pub const S_POLL: u32 = 76;
-pub const STATE_SIZE: u32 = 128;
+/// `Op::Ext`: the address the builtin returned to.
+pub const S_RES: u32 = 80;
+/// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
+/// the registers such a region uses in and out around it (front.rs Stats::xmm).
+pub const S_XMM: u32 = 128;
+/// mm0-7, 8 bytes each (lane 0 first), as the XMM registers: front.rs's vector registers 8-15.
+pub const S_MM: u32 = 256;
+pub const STATE_SIZE: u32 = 320;
+
+/// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
+/// are 8-15.
+pub fn xmm_off(r: u32, lane: u32) -> u32 {
+    if r < 8 {
+        S_XMM + r * 16 + lane * 4
+    } else {
+        S_MM + (r - 8) * 8 + lane * 4
+    }
+}
 
 /// The state struct offset of block parameter k.
 pub fn param_off(k: u32) -> u32 {
@@ -229,12 +266,13 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Const(_) | Op::LoadState(_) => true,
                 Op::LoadSlot(s) => *s < r.slots,
                 Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
-                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) => ok_v(*x, i),
+                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) | Op::F32ToI32(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Load { addr, .. } => ok_v(*addr, i),
                 Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
                 Op::Fallback { state, .. } => state.iter().all(|&a| ok_v(a, i)),
+                Op::Ext { target, state } => ok_v(*target, i) && state.iter().all(|&a| ok_v(a, i)),
                 Op::BrIf(c, t) => ok_v(*c, i) && ok_t(t, i),
                 Op::Br(t) => i + 1 == n && ok_t(t, i),
                 Op::Call(c) => {

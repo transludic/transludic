@@ -11,8 +11,8 @@ use runtime::interp_api::{add_code_range, set_enabled};
 use runtime::{CPU, Context, Flags, Memory};
 
 use crate::{
-    Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, Slots, diff_run, form_region, front, hook,
-    thread_gone,
+    Ent, JIT, Jit, MAX_SLOTS, MAX_STALE, RECS, SLOT, SLOTS, Slots, diff_run, form_region, front,
+    hook, install_jit, thread_gone,
 };
 
 /// Case k is assembled at CODE + k * SPAN.
@@ -28,7 +28,7 @@ pub(crate) type Asm = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
 /// The JIT's statics (the engine's memory base, the code ranges): one test at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// One JIT test at a time (tests_flags too).
+/// One JIT test at a time (tests_ext and tests_flags too).
 pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -48,6 +48,27 @@ pub(crate) const VALS: [u32; 13] = [
     0xffff_ffff,
     0x1234_5678,
     0xdead_beef,
+];
+
+/// Single-precision values of interest: signs, zeros, infinities, quiet and signalling NaNs
+/// with payloads, denormals, the extremes.
+const FVALS: [u32; 16] = [
+    0x3f80_0000,
+    0xbfc0_0000,
+    0x0000_0000,
+    0x8000_0000,
+    0x7f80_0000,
+    0xff80_0000,
+    0x7fc0_0000,
+    0xffc1_2345,
+    0x7f80_0001,
+    0xffa0_0003,
+    0x0000_0001,
+    0x807f_ffff,
+    0x0080_0000,
+    0x7f7f_ffff,
+    0x3f00_0000,
+    0x4049_0fdb,
 ];
 
 /// The starting state: eax ecx edx ebx esi edi ebp, then flags.
@@ -152,6 +173,21 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
             (r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.ebp) = (v0, v1, v2, v3, v4, v5, v6);
             r.esp = STACK;
             ctx.cpu.flags = Flags::from_bits_retain(init.flags);
+            // xmm0-7 lanes from FVALS, pairing each with others as k goes.
+            for (r, x) in ctx.cpu64.xmm.iter_mut().take(8).enumerate() {
+                let lane = |l: usize| FVALS[(k + (k / 16 + 5) * (r * 4 + l)) % 16] as u128;
+                *x = lane(0) | lane(1) << 32 | lane(2) << 64 | lane(3) << 96;
+            }
+            // mm0-7 dwords from VALS.
+            let m = &mut ctx.cpu.mmx;
+            let mms = [
+                &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
+                &mut m.mm7,
+            ];
+            for (r, x) in mms.into_iter().enumerate() {
+                let lane = |l: usize| VALS[(k + 3 * (r * 2 + l) + 1) % VALS.len()] as u64;
+                *x = runtime::m64(lane(0) | lane(1) << 32);
+            }
             ctx.memory.write::<u32>(STACK, DONE);
             let at = h.wrapping_sub(CODE) as usize;
             for (o, b) in code.iter().enumerate().skip(at).take(SPAN as usize) {
@@ -717,6 +753,96 @@ fn shifts() {
     check(v, true);
 }
 
+/// 32-bit shifts by cl: counts 0 (flags and value kept), 1, 31 and the counts masked to 5 bits
+/// (32, 33, 0xff), in a register and in memory, after a cmp that sets every flag; then each
+/// condition the shift defines.
+#[test]
+fn shifts_cl() {
+    let mut v = Vec::new();
+    for op in 0..3 {
+        for form in 0..3 {
+            for n in [0u32, 1, 7, 31, 32, 33, 0xff] {
+                for cc in [0, 2, 4, 8, 10, 16] {
+                    let name = format!("shift cl {op} form {form} n {n} cc {cc}");
+                    v.push(case(name, move |a| {
+                        macro_rules! sh {
+                            ($x:expr) => {
+                                match op {
+                                    0 => a.shl($x, cl),
+                                    1 => a.shr($x, cl),
+                                    _ => a.sar($x, cl),
+                                }
+                            };
+                        }
+                        a.mov(ecx, n)?;
+                        a.cmp(ebx, edx)?;
+                        match form {
+                            0 => sh!(eax),
+                            1 => sh!(edx),
+                            _ => sh!(dword_ptr(esi + 4)),
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// rcr by immediate counts (1 up to the width less 1), each size and memory, with CF in from
+/// the starting flags, from a pending add and from a pending shift; then a condition on CF/OF
+/// or on the ZF/SF it keeps.
+#[test]
+fn rcr() {
+    let mut v = Vec::new();
+    for pre in 0..3 {
+        for (form, counts) in [
+            (0, &[1, 2, 16, 31][..]),
+            (1, &[1, 3, 15][..]),
+            (2, &[1, 4, 7][..]),
+            (3, &[1, 7][..]),
+            (4, &[1, 5, 31][..]),
+            (5, &[1, 6][..]),
+        ] {
+            for &n in counts {
+                for cc in [0, 2, 4, 8, 16] {
+                    let name = format!("rcr pre {pre} form {form} n {n} cc {cc}");
+                    v.push(case(name, move |a| {
+                        match pre {
+                            0 => a.cmp(ebx, ecx),
+                            1 => a.add(edx, ebp),
+                            _ => a.shr(edx, 1),
+                        }?;
+                        match form {
+                            0 => a.rcr(eax, n),
+                            1 => a.rcr(ax, n),
+                            2 => a.rcr(al, n),
+                            3 => a.rcr(bh, n),
+                            4 => a.rcr(dword_ptr(esi + 4), n),
+                            _ => a.rcr(byte_ptr(edi + 3), n),
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
 /// imul's 2- and 3-operand forms; CF and OF from it, ZF and SF kept from the cmp before.
 #[test]
 fn imul() {
@@ -911,6 +1037,52 @@ fn queue_dedupe_and_publish() {
     assert!(j.same_code(&ctx, i));
 }
 
+/// A region in flight covers the heads its blocks start at: entering one meanwhile asks for
+/// nothing (no second region over the same code while the first compiles), and once the
+/// module is published it counts from 0 again.
+#[test]
+fn queue_covered_heads_wait() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    let f = case("jmp into a loop", |a| {
+        let mut l = a.create_label();
+        a.mov(edx, 0i32)?;
+        a.jmp(l)?;
+        a.set_label(&mut l)?;
+        a.add(eax, ebx)?;
+        a.dec(ecx)?;
+        a.jne(l)?;
+        a.ret()
+    });
+    put(&mut ctx, CODE, &f.0, &f.1);
+    // The loop's head: after mov edx, 0 (5 bytes) and jmp short (2).
+    let inner = CODE + 7;
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = false;
+    let hot = crate::HOT.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..2 * hot {
+        assert!(j.lookup(&ctx, CODE).is_none(), "the compile waited");
+    }
+    assert_eq!((j.next_id, j.inflight.len()), (1, 1), "one request");
+    assert!(
+        matches!(j.map.get(&inner), Some(Ent::Covered(0))),
+        "the loop head isn't covered"
+    );
+    for _ in 0..4 * hot {
+        let _ = j.lookup(&ctx, inner);
+    }
+    assert_eq!(
+        j.next_id, 1,
+        "the covered head asked for a region of its own"
+    );
+    j.collect(true);
+    assert!(j.inflight.is_empty());
+    assert!(
+        matches!(j.map.get(&inner), Some(Ent::Count(0))),
+        "the loop head still covered after the publish"
+    );
+}
+
 /// Code bytes are captured when the region is formed: a write after the request (before the
 /// module is back) makes the published region stale, so `same_code` refuses it at entry.
 #[test]
@@ -1081,7 +1253,7 @@ fn hook_jit(ctx: &Context, flush_at: u32) {
         let mut n = Jit::new(ctx).expect("a state slot");
         n.sync = true;
         n.flush_at = flush_at;
-        *j.borrow_mut() = Some(n);
+        install_jit(&mut j.borrow_mut(), n);
     });
 }
 
@@ -1188,9 +1360,38 @@ fn slots_come_back() {
         JIT.with(|j| j.borrow().is_none()),
         "thread_gone kept the Jit"
     );
+    assert_eq!(SLOT.get(), None, "thread_gone kept the slot's note");
     for k in 0..MAX_SLOTS + 8 {
         assert!(Jit::new(&ctx).is_some(), "Jit {k} after thread_gone");
     }
+}
+
+/// A thread that ends inside a region (an `ext` builtin running ExitThread: `thread_gone`
+/// while the region holds the Jit's borrow) gives its slot back then, and only then: the
+/// Jit's own drop later (a test thread does unwind) doesn't give it back a second time.
+#[test]
+fn slot_back_from_inside_a_region() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = test_ctx(1);
+    hook_jit(&ctx, 64);
+    let k = SLOT.get().expect("the hook Jit's slot");
+    let free = |k: u32| {
+        let s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        s.free.iter().filter(|&&x| x == k).count()
+    };
+    assert_eq!(free(k), 0);
+    JIT.with(|j| {
+        let _running = j.borrow_mut();
+        thread_gone();
+        assert_eq!(free(k), 1, "the slot isn't back while a region runs");
+    });
+    JIT.with(|j| j.borrow_mut().take());
+    assert_eq!(free(k), 1, "the slot came back twice");
+    // A Jit made on this thread later gives its own slot back as ever.
+    let n = Jit::new(&ctx).expect("a state slot");
+    let m = n.slot;
+    drop(n);
+    assert_eq!(free(m), 1, "a later Jit's slot didn't come back");
 }
 
 // ---- Compile failures (review round 1, should fix 5).
@@ -1540,4 +1741,334 @@ fn bit_string_logged() {
         }));
     }
     check(v, false);
+}
+
+/// movss in its three forms, the scalar arithmetic from registers and memory, the 128-bit
+/// moves, across blocks and around a fallback (mulps), with GPR code mixed in.
+#[test]
+fn sse() {
+    let v = vec![
+        case("movss forms", |a| {
+            a.movss(xmm0, xmm1)?;
+            a.movss(xmm2, dword_ptr(esi + 8))?;
+            a.movss(dword_ptr(edi + 4), xmm3)?;
+            a.movss(xmm3, xmm3)?;
+            a.ret()
+        }),
+        case("arith", |a| {
+            a.addss(xmm0, xmm1)?;
+            a.subss(xmm2, dword_ptr(esi + 12))?;
+            a.mulss(xmm3, xmm3)?;
+            a.mulss(xmm4, dword_ptr(esi))?;
+            a.subss(xmm5, xmm6)?;
+            a.addss(xmm7, dword_ptr(edi + 8))?;
+            a.ret()
+        }),
+        case("chain", |a| {
+            a.movss(xmm0, dword_ptr(esi))?;
+            a.addss(xmm0, dword_ptr(esi + 4))?;
+            a.mulss(xmm0, xmm1)?;
+            a.subss(xmm1, xmm0)?;
+            a.movss(dword_ptr(edi), xmm0)?;
+            a.mov(eax, dword_ptr(edi))?;
+            a.ret()
+        }),
+        case("moves 128", |a| {
+            a.movaps(xmm0, xmm1)?;
+            a.movups(xmm2, xmmword_ptr(esi + 4))?;
+            a.movdqa(xmmword_ptr(edi + 0x10), xmm3)?;
+            a.movdqu(xmm5, xmmword_ptr(esi + 0x20))?;
+            a.movaps(xmm6, xmmword_ptr(esi + 0x10))?;
+            a.movups(xmmword_ptr(edi + 0x21), xmm6)?;
+            a.movdqa(xmm7, xmm7)?;
+            a.movdqu(xmmword_ptr(esi + 0x30), xmm5)?;
+            a.mov(ebx, dword_ptr(edi + 0x14))?;
+            a.ret()
+        }),
+        case("across blocks", |a| {
+            let mut l = a.create_label();
+            a.movss(xmm0, dword_ptr(esi))?;
+            a.cmp(eax, ebx)?;
+            a.jl(l)?;
+            a.addss(xmm0, xmm1)?;
+            a.movaps(xmm2, xmm0)?;
+            a.set_label(&mut l)?;
+            a.mulss(xmm0, xmm0)?;
+            a.movss(dword_ptr(edi), xmm0)?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
+    let v = vec![case("around a fallback", |a| {
+        a.movss(xmm0, dword_ptr(esi))?;
+        a.addss(xmm1, xmm0)?;
+        a.mulps(xmm0, xmm1)?;
+        a.addss(xmm0, xmm2)?;
+        a.movaps(xmm1, xmm0)?;
+        a.mulps(xmm2, xmm1)?;
+        a.movss(dword_ptr(edi), xmm2)?;
+        a.ret()
+    })];
+    check(v, false);
+}
+
+/// unpcklps from a register (itself too) and from memory: d0, s0, d1, s1.
+#[test]
+fn sse_unpcklps() {
+    let v = vec![case("unpcklps", |a| {
+        a.unpcklps(xmm0, xmm1)?;
+        a.unpcklps(xmm2, xmmword_ptr(esi + 4))?;
+        a.unpcklps(xmm3, xmm3)?;
+        a.movaps(xmmword_ptr(edi), xmm0)?;
+        a.unpcklps(xmm4, xmm0)?;
+        a.ret()
+    })];
+    check(v, true);
+}
+
+/// The MMX and SSE integer forms (front.rs `vec_code`): movd and movq in every form, packssdw
+/// (signed saturation), cvttps2pi and cvttss2si (x86's 0x80000000 out of range), against the
+/// interpreter; mm0-7 start from VALS.
+#[test]
+fn vec_mmx() {
+    let v = vec![
+        case("movd movq mm", |a| {
+            a.movd(mm0, eax)?;
+            a.movd(mm1, dword_ptr(esi + 4))?;
+            a.movd(ebx, mm2)?;
+            a.movd(dword_ptr(edi), mm3)?;
+            a.movq(mm4, mm5)?;
+            a.movq(mm6, qword_ptr(esi + 8))?;
+            a.movq(qword_ptr(edi + 8), mm7)?;
+            a.mov(ecx, dword_ptr(edi + 12))?;
+            a.ret()
+        }),
+        case("movd movq xmm", |a| {
+            a.movd(xmm0, ecx)?;
+            a.movd(xmm1, dword_ptr(esi))?;
+            a.movd(edx, xmm2)?;
+            a.movd(dword_ptr(edi + 4), xmm3)?;
+            a.movq(xmm4, xmm5)?;
+            a.movq(xmm6, qword_ptr(esi + 0x10))?;
+            a.movq(qword_ptr(edi + 0x10), xmm7)?;
+            a.mov(ecx, dword_ptr(edi + 0x14))?;
+            a.ret()
+        }),
+        case("packssdw", |a| {
+            a.packssdw(mm0, mm1)?;
+            a.packssdw(mm2, qword_ptr(esi + 4))?;
+            a.packssdw(mm3, mm3)?;
+            a.movd(eax, mm0)?;
+            a.ret()
+        }),
+        case("cvtt", |a| {
+            a.cvttps2pi(mm0, xmm1)?;
+            a.cvttps2pi(mm2, qword_ptr(esi))?;
+            a.cvttss2si(eax, xmm2)?;
+            a.cvttss2si(ebx, dword_ptr(esi + 8))?;
+            a.cvttps2pi(mm5, xmm6)?;
+            a.cvttss2si(ecx, xmm7)?;
+            a.ret()
+        }),
+        // Around 2^31: in range to 0x4effffff (and -2^31 itself), indefinite from 0x4f000000.
+        case("cvtt bounds", |a| {
+            for (o, v) in [
+                0x4f00_0000u32,
+                0x4eff_ffff,
+                0xcf00_0000,
+                0xceff_ffff,
+                0xcf00_0001,
+                0xbf7f_ffff,
+                0x3fff_ffff,
+                0x4f80_0000,
+            ]
+            .iter()
+            .enumerate()
+            {
+                a.mov(dword_ptr(edi + 4 * o as i32), *v)?;
+            }
+            a.cvttps2pi(mm0, qword_ptr(edi))?;
+            a.cvttps2pi(mm1, qword_ptr(edi + 8))?;
+            a.cvttps2pi(mm2, qword_ptr(edi + 16))?;
+            a.cvttss2si(eax, dword_ptr(edi + 24))?;
+            a.cvttss2si(ebx, dword_ptr(edi + 28))?;
+            a.cvttss2si(ecx, dword_ptr(edi + 16))?;
+            a.ret()
+        }),
+        case("vector across blocks", |a| {
+            let mut l = a.create_label();
+            a.movq(mm0, qword_ptr(esi))?;
+            a.cmp(eax, ebx)?;
+            a.jl(l)?;
+            a.packssdw(mm0, mm1)?;
+            a.set_label(&mut l)?;
+            a.movd(eax, mm0)?;
+            a.movq(qword_ptr(edi), mm0)?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
+    let v = vec![case("vector around a fallback", |a| {
+        a.movd(mm0, eax)?;
+        a.paddd(mm0, mm1)?;
+        a.movd(ebx, mm0)?;
+        a.movq(mm2, mm0)?;
+        a.paddd(mm2, mm2)?;
+        a.movq(qword_ptr(edi), mm2)?;
+        a.ret()
+    })];
+    check(v, false);
+}
+
+/// The host CPU's addss/subss/mulss on a (in xmm0) and b, as bits: the oracle for the NaN and
+/// denormal cases (the interpreter computes with the host's floats too, so it can't be).
+#[cfg(target_arch = "x86_64")]
+fn hw_ss(op: usize, a: u32, b: u32) -> u32 {
+    use std::arch::x86_64::*;
+    use std::hint::black_box;
+    // SAFETY: SSE2 is baseline on x86_64.
+    unsafe {
+        let x = _mm_castsi128_ps(_mm_cvtsi32_si128(black_box(a) as i32));
+        let y = _mm_castsi128_ps(_mm_cvtsi32_si128(black_box(b) as i32));
+        let r = match black_box(op) {
+            0 => _mm_add_ss(x, y),
+            1 => _mm_sub_ss(x, y),
+            _ => _mm_mul_ss(x, y),
+        };
+        _mm_cvtsi128_si32(_mm_castps_si128(black_box(r))) as u32
+    }
+}
+
+/// An engine whose wasm NaN results are all the canonical 0x7fc00000 (as some hosts' are):
+/// what Bin::FAdd's x86 NaN must win over.
+fn canon_engine() -> &'static wasmtime::Engine {
+    static E: std::sync::OnceLock<wasmtime::Engine> = std::sync::OnceLock::new();
+    E.get_or_init(|| {
+        let mut c = crate::config();
+        c.cranelift_nan_canonicalization(true);
+        wasmtime::Engine::new(&c).expect("engine")
+    })
+}
+
+/// addss/subss/mulss, operand from a register and from memory, on every pair of FVALS and
+/// more, against the host CPU's bits; on the plain engine and on the NaN-canonicalising one.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn sse_hardware() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut vals = FVALS.to_vec();
+    vals.extend([
+        0x7fbf_ffff,
+        0xff80_1234,
+        0x7fd5_5555,
+        0x807f_fff0,
+        0x00ff_ffff,
+        0xff7f_ffff,
+    ]);
+    let mut cases = Vec::new();
+    for op in 0..3 {
+        for mem in [false, true] {
+            cases.push(case(format!("op {op} mem {mem}"), move |a| {
+                a.movss(xmm0, dword_ptr(esi))?;
+                if mem {
+                    match op {
+                        0 => a.addss(xmm0, dword_ptr(esi + 4)),
+                        1 => a.subss(xmm0, dword_ptr(esi + 4)),
+                        _ => a.mulss(xmm0, dword_ptr(esi + 4)),
+                    }?;
+                } else {
+                    a.movss(xmm1, dword_ptr(esi + 4))?;
+                    match op {
+                        0 => a.addss(xmm0, xmm1),
+                        1 => a.subss(xmm0, xmm1),
+                        _ => a.mulss(xmm0, xmm1),
+                    }?;
+                }
+                a.movss(dword_ptr(esi + 8), xmm0)?;
+                a.ret()
+            }));
+        }
+    }
+    for canon in [false, true] {
+        let mut ctx = test_ctx(cases.len() as u32);
+        let mut heads = Vec::new();
+        for (k, (name, f)) in cases.iter().enumerate() {
+            let at = CODE + k as u32 * SPAN;
+            put(&mut ctx, at, name, f);
+            heads.push(at);
+        }
+        let mut j = if canon {
+            Jit::new_in(&ctx, canon_engine())
+        } else {
+            Jit::new(&ctx)
+        }
+        .expect("a state slot");
+        j.sync = true;
+        j.pending = heads.clone();
+        while !j.pending.is_empty() {
+            j.compile_batch(&ctx);
+            j.collect(true);
+        }
+        let mut bad = Vec::new();
+        for (k, ((name, _), &h)) in cases.iter().zip(&heads).enumerate() {
+            let Some(&Ent::Done(i)) = j.map.get(&h) else {
+                panic!("{name}: not compiled");
+            };
+            assert_eq!(
+                j.regions[i].as_ref().unwrap().xmm,
+                if k % 2 == 1 { 1 } else { 3 },
+                "{name}: xmm mask"
+            );
+            for &x in &vals {
+                for &y in &vals {
+                    ctx.cpu.regs.esp = STACK;
+                    ctx.cpu.regs.esi = DATA;
+                    ctx.memory.write::<u32>(STACK, DONE);
+                    ctx.memory.write::<u32>(DATA, x);
+                    ctx.memory.write::<u32>(DATA + 4, y);
+                    let _ = j.exec(&mut ctx, i);
+                    let (got, want) = (ctx.memory.read::<u32>(DATA + 8), hw_ss(k / 2, x, y));
+                    if got != want {
+                        bad.push(format!(
+                            "canon {canon} {name}: {x:#x}, {y:#x} -> {got:#x}, hw {want:#x}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} wrong: {}",
+            bad.len(),
+            bad[..bad.len().min(8)].join("; ")
+        );
+    }
+}
+
+/// SSE stores into the region's code ahead (`smc_exit`), each starting in bytes the region
+/// doesn't hold (a gap a jmp skips) and reaching the `mov` it runs next: a movups whose last
+/// lane rewrites the immediate, a movss whose last byte turns mov eax into mov ecx. Raw bytes,
+/// so the offsets are exact.
+#[test]
+fn smc_sse_stores() {
+    let c = CODE.to_le_bytes();
+    let gap = [0xCCu8; 12];
+    let mut up = vec![0xBA, c[0], c[1], c[2], c[3], 0xEB, 0x12];
+    up.extend(gap);
+    up.extend([0xB8, 1, 0, 0, 0, 0xC3]); // 19: mov eax, 1; ret
+    up.extend([0x0F, 0x10, 0x4A, 35]); // 25: movups xmm1, [edx + 35]
+    up.extend([0x0F, 0x11, 0x4A, 7]); // 29: movups [edx + 7], xmm1: 7..23
+    up.extend([0xEB, 0xF0]); // 33: jmp 19
+    up.extend(gap);
+    up.extend([0xB8, 0x2A, 0, 0]); // 35: the 16 bytes
+    let mut sc = vec![0xBA, c[0], c[1], c[2], c[3], 0xEB, 0x12];
+    sc.extend(gap);
+    sc.extend([0xB8, 1, 0, 0, 0, 0xC3]);
+    sc.extend([0xF3, 0x0F, 0x10, 0x42, 37]); // 25: movss xmm0, [edx + 37]
+    sc.extend([0xF3, 0x0F, 0x11, 0x42, 16]); // 30: movss [edx + 16], xmm0: 16..20
+    sc.extend([0xEB, 0xEE]); // 35: jmp 19
+    sc.extend([0xCC, 0xCC, 0xCC, 0xB9]); // 37
+    for (name, b) in [("movups into code", up), ("movss into code", sc)] {
+        check(vec![case(name, move |a| a.db(&b))], true);
+    }
 }

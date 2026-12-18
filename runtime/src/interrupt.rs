@@ -9,7 +9,7 @@
 //! no calls isn't interrupted.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::Context;
 
@@ -120,7 +120,46 @@ pub fn set_spin_hook(f: fn()) {
 #[inline]
 pub fn spin_wait() {
     if let Some(f) = SPIN_HOOK.get() {
+        if SPIN_DEFER.with(|d| d.get()) != SpinDefer::Off {
+            SPIN_DEFER.with(|d| d.set(SpinDefer::Pending));
+            return;
+        }
         f();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpinDefer {
+    Off,
+    /// Spin waits are held back on this thread.
+    On,
+    /// ... and at least one was.
+    Pending,
+}
+
+thread_local! {
+    static SPIN_DEFER: std::cell::Cell<SpinDefer> = const { std::cell::Cell::new(SpinDefer::Off) };
+}
+
+/// Hold this thread's spin waits back until the guard drops, which then runs the hook once if
+/// any came. The JIT's difftest (THESEUS_JIT=2) runs a region, undoes it and replays it in the
+/// interpreter: a spin wait in either (a `pause`, every SPIN_EVERY back edges) could hand the
+/// turn to another thread, whose writes the comparison would take for the JIT's (deusex-web
+/// issues 2188, 2189). Not nested: an inner guard's drop ends the outer one's deferral.
+pub fn defer_spins() -> DeferSpins {
+    SPIN_DEFER.with(|d| d.set(SpinDefer::On));
+    DeferSpins(())
+}
+
+/// `defer_spins`' guard.
+pub struct DeferSpins(());
+
+impl Drop for DeferSpins {
+    fn drop(&mut self) {
+        let pending = SPIN_DEFER.with(|d| d.replace(SpinDefer::Off)) == SpinDefer::Pending;
+        if pending {
+            spin_wait();
+        }
     }
 }
 
@@ -196,4 +235,30 @@ fn safepoint() {
     if let Some(f) = SAFEPOINT_HOOK.get() {
         f();
     }
+}
+
+/// Frames the guest has presented (winapi counts each present here, as THESEUS_SHOT_DIR and
+/// THESEUS_EXIT_AFTER_FRAMES number them), and the frame of THESEUS_INPUT's first pixel match
+/// (0: none yet). The JIT's difftest window (THESEUS_JIT_DIFF_FROM) opens on them.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+static INPUT_MATCH: AtomicU64 = AtomicU64::new(0);
+
+/// A frame was presented: the count so far.
+pub fn frame_presented() -> u64 {
+    FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+pub fn frames_presented() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+/// THESEUS_INPUT matched a pixel: the first match keeps its frame (at least 1).
+pub fn input_matched() {
+    let f = frames_presented().max(1);
+    let _ = INPUT_MATCH.compare_exchange(0, f, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The frame of the first pixel match, if any.
+pub fn input_match_frame() -> Option<u64> {
+    Some(INPUT_MATCH.load(Ordering::Relaxed)).filter(|&f| f != 0)
 }

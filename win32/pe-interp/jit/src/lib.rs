@@ -4,7 +4,7 @@
 //! THESEUS_JIT=1 runs them; =2 is the difftest: each region execution runs in the JIT with its
 //! stores logged, is undone, and runs again in the interpreter for the same number of guest
 //! instructions; registers, flags, the exit and every byte either side wrote are compared.
-//! THESEUS_JIT_HOT (default 50) is the compile threshold, THESEUS_JIT_BATCH (default 8) the
+//! THESEUS_JIT_HOT (default HOT_DEFAULT, 1000) is the compile threshold, THESEUS_JIT_BATCH (default 8) the
 //! regions per module, THESEUS_JIT_POLL (default 64) the back edges a region takes before it
 //! lets the host poll. THESEUS_JIT_PERFMAP=1 writes /tmp/perf-<pid>.map (feature `perfmap`).
 //! THESEUS_JIT_DUMP=<file> writes the compiled regions at exit, hottest first.
@@ -30,12 +30,21 @@ pub mod ir;
 pub mod llvm;
 pub mod wasm;
 
+mod diffwin;
+#[cfg(test)]
+mod tests_defaults;
+#[cfg(test)]
+mod tests_diffwin;
 #[cfg(test)]
 mod tests_exec;
+#[cfg(test)]
+mod tests_ext;
 #[cfg(test)]
 mod tests_flags;
 #[cfg(test)]
 mod tests_ir;
+#[cfg(test)]
+mod tests_spin;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -55,7 +64,13 @@ use wasmtime::{
 };
 
 static MODE: AtomicU32 = AtomicU32::new(0);
-static HOT: AtomicU32 = AtomicU32::new(50);
+/// The compile threshold's default: entries before a head is compiled. Measured on Abe at
+/// f90c446f, async compile with covered heads, 3 interleaved runs each (traces/jit-NOTES.md):
+/// HOT 50 9.83-9.86 s wall / ~18.1 s user, 200 8.95-9.01 / ~14.3, 1000 8.53-8.68 / ~11.7
+/// (interpreter 16.13 s). Below it the one compile thread can't keep up (Crysis at 50: 98.7 M
+/// flushes deferred, 398 ms from request to publish).
+const HOT_DEFAULT: u32 = 1000;
+static HOT: AtomicU32 = AtomicU32::new(HOT_DEFAULT);
 static BATCH: AtomicU32 = AtomicU32::new(8);
 static POLL: AtomicU32 = AtomicU32::new(64);
 static SYNC: AtomicU32 = AtomicU32::new(0);
@@ -97,6 +112,8 @@ impl Slots {
 
 static SLOTS: Mutex<Slots> = Mutex::new(Slots::new());
 static NO_SLOT: AtomicU64 = AtomicU64::new(0);
+/// Threads that ended inside a region (`thread_gone` gave their slot back from there).
+static GONE_IN_REGION: AtomicU64 = AtomicU64::new(0);
 
 /// A stale head is compiled again at most this often; then it is interpreted for good.
 const MAX_STALE: u32 = 3;
@@ -125,6 +142,7 @@ static RETIRED: Mutex<(u64, u64, front::Stats, u64, u64)> = Mutex::new((
         lowered: 0,
         fallbacks: 0,
         ops: 0,
+        xmm: 0,
     },
     0,
     0,
@@ -150,6 +168,7 @@ fn retire_rec(execs: &Arc<AtomicU64>) {
     t.2.lowered += r.stats.lowered;
     t.2.fallbacks += r.stats.fallbacks;
     t.2.ops += r.stats.ops;
+    t.2.xmm |= r.stats.xmm;
     t.3 += r.execs.load(Relaxed);
     t.4 += r.instrs.load(Relaxed);
 }
@@ -164,10 +183,23 @@ static FALLBACK_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Fallback calls by mnemonic (iced has 1894), for the report: what to lower next.
 static FALLBACK_BY: [AtomicU64; 2048] = [const { AtomicU64::new(0) }; 2048];
 static FRAME_EXITS: AtomicU64 = AtomicU64::new(0);
+/// Builtins the `ext` import ran from regions, of which the region's code had changed after.
+static EXT_RUNS: AtomicU64 = AtomicU64::new(0);
+static EXT_STALE: AtomicU64 = AtomicU64::new(0);
+/// Hook asks refused because the thread's JIT was busy (guest code run under a fallback or an
+/// `ext` builtin): that code was interpreted.
+static BUSY: AtomicU64 = AtomicU64::new(0);
 static POLLS: AtomicU64 = AtomicU64::new(0);
 static DIFF_RUNS: AtomicU64 = AtomicU64::new(0);
 static DIFF_BAD: AtomicU64 = AtomicU64::new(0);
 static DIFF_SKIP: AtomicU64 = AtomicU64::new(0);
+/// The regions with a mismatch (the first MAX_DIFF_PCS), each printed once: the first 20
+/// mismatches alone can all be one region's (issue 2185) and hide the others.
+static DIFF_PCS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+const MAX_DIFF_PCS: usize = 256;
+/// A progress line every this many compared executions: a run that ends by timeout prints no
+/// report.
+const DIFF_EVERY: u64 = 1 << 24;
 /// Background compiles: batches queued, dropped (queue full) and published; the time from
 /// request to publish; region lookups that found their head still compiling.
 static Q_SENT: AtomicU64 = AtomicU64::new(0);
@@ -177,6 +209,9 @@ static Q_LEN: AtomicU32 = AtomicU32::new(0);
 static Q_DONE: AtomicU64 = AtomicU64::new(0);
 static NS_WAIT: AtomicU64 = AtomicU64::new(0);
 static Q_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Heads made `Ent::Covered`, and their entries while covered (not counted toward HOT).
+static COVERED: AtomicU64 = AtomicU64::new(0);
+static COVERED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static STATS: AtomicU32 = AtomicU32::new(0);
 /// THESEUS_JIT_STATS=1: exits at the region's own level by flow (next, jump, call, ret), and
 /// those whose target is itself a compiled region (what linking regions would keep in wasm).
@@ -212,6 +247,9 @@ pub fn install() {
         Relaxed,
     );
     MODE.store(mode, Relaxed);
+    if mode == 2 {
+        diffwin::configure();
+    }
     set_block_hook(hook);
     set_thread_exit_hook(thread_gone);
     unsafe extern "C" {
@@ -269,7 +307,12 @@ pub fn set_guest_base(base: usize) {
 
 pub fn engine() -> &'static Engine {
     static E: OnceLock<Engine> = OnceLock::new();
-    E.get_or_init(|| {
+    E.get_or_init(|| Engine::new(&config()).expect("wasmtime engine"))
+}
+
+/// The engine's configuration.
+fn config() -> Config {
+    {
         let mut c = Config::new();
         c.memory_reservation(1 << 32)
             .memory_guard_size(64 << 10)
@@ -281,8 +324,8 @@ pub fn engine() -> &'static Engine {
         if envvar::var_os("THESEUS_JIT_PERFMAP").is_some() {
             c.profiler(wasmtime::ProfilingStrategy::PerfMap);
         }
-        Engine::new(&c).expect("wasmtime engine")
-    })
+        c
+    }
 }
 
 /// The guest memory as a wasm memory of `store`. Not `Memory::new`: wasmtime 47 creates host
@@ -323,7 +366,13 @@ struct HostData {
     slot: *mut u8,
     /// The running region's (fallbacks step its instructions and check its code).
     run: Arc<Run>,
+    /// Builtins that ran guest code while an `ext` ran them (the JIT was busy, so that code
+    /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
+    calls_back: std::collections::HashSet<u32>,
     stop: Option<(u32, u32, Flow)>,
+    /// The running region's vector registers (XMM and MMX) (front::Stats::xmm), which live in the state struct
+    /// while it runs: `fallback` and `ext` copy them out to ctx and back around the host's step.
+    xmm: u16,
     /// The difftest's log of what the JIT wrote: address, bytes before.
     log: Option<Vec<(u32, Window)>>,
     info: InstructionInfoFactory,
@@ -345,6 +394,8 @@ struct Compiled {
     run: Arc<Run>,
     frames: Vec<Vec<u32>>,
     replayable: bool,
+    /// front::Stats::xmm.
+    xmm: u16,
     execs: Arc<AtomicU64>,
     count: Arc<AtomicU64>,
     /// Its module (`Jit::mods`) and export index there.
@@ -358,6 +409,10 @@ enum Ent {
     Pending(u32),
     /// Its batch's module is being compiled (`Jit::inflight`), entered this often since.
     InFlight(u32),
+    /// A block of a region whose batch is in flight starts here: entries don't count toward
+    /// HOT until it is published (else the head would be compiled again meanwhile, as a
+    /// region of its own: async over-compiling). Entered this often since.
+    Covered(u32),
     Never,
     Done(usize),
 }
@@ -371,11 +426,15 @@ struct Ready {
     frames: Vec<Vec<u32>>,
     /// The code bytes it was formed from, captured at formation (`same_code` checks them).
     code: Vec<(u32, Box<[u8]>)>,
+    /// Its blocks' addresses but its own: heads it covers (`Ent::Covered`).
+    covers: Vec<u32>,
 }
 
 /// One module's regions, in export order, and when it was requested.
 struct Batch {
     regions: Vec<Ready>,
+    /// The heads made `Ent::Covered` while it is in flight.
+    covered: Vec<u32>,
     asked: Instant,
 }
 
@@ -441,6 +500,7 @@ struct Jit {
     store: Store<HostData>,
     mem: Memory,
     fallback: Func,
+    ext: Func,
     log: Func,
     slot_addr: u32,
     /// Its state slot (`SLOTS`), given back on drop.
@@ -477,14 +537,37 @@ thread_local! {
     static JIT: RefCell<Option<Jit>> = const { RefCell::new(None) };
     /// No state slot was free for this thread: it interprets for good.
     static OFF: Cell<bool> = const { Cell::new(false) };
+    /// The state slot of the Jit in JIT, readable while a region runs (the Jit is borrowed
+    /// then), so `thread_gone` can give it back from inside one.
+    static SLOT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The slot `thread_gone` gave back while its Jit was borrowed: that Jit's drop, if it ever
+    /// runs, doesn't give it back again.
+    static GIVEN: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Make `n` this thread's Jit (JIT's value `j`).
+fn install_jit(j: &mut Option<Jit>, n: Jit) {
+    SLOT.set(Some(n.slot));
+    *j = Some(n);
 }
 
 /// The thread ends without unwinding (runtime thread_exiting): drop its Jit, giving back its
-/// state slot. Not while a region runs on this stack (the Jit is borrowed then).
+/// state slot. If a region is running on this stack (the Jit is borrowed: ExitThread or
+/// TerminateThread's stop reached from an `ext` builtin, or from guest code a fallback runs,
+/// such as a divide error's handler), the thread never comes back to it (kernel32 parks it for
+/// good), so the slot is given back now, without the Jit.
 fn thread_gone() {
-    let _ = JIT.try_with(|j| {
-        if let Ok(mut j) = j.try_borrow_mut() {
+    let _ = JIT.try_with(|j| match j.try_borrow_mut() {
+        Ok(mut j) => {
+            SLOT.set(None);
             j.take();
+        }
+        Err(_) => {
+            if let Some(k) = SLOT.take() {
+                GIVEN.set(Some(k));
+                GONE_IN_REGION.fetch_add(1, Relaxed);
+                SLOTS.lock().unwrap_or_else(|e| e.into_inner()).release(k);
+            }
         }
     });
 }
@@ -494,17 +577,22 @@ impl Drop for Jit {
         for r in self.regions.iter().flatten() {
             retire_rec(&r.execs);
         }
-        SLOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(self.slot);
+        let given = GIVEN
+            .try_with(|g| g.get() == Some(self.slot) && g.take().is_some())
+            .unwrap_or(false);
+        if !given {
+            SLOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(self.slot);
+        }
     }
 }
 
 /// A store for the slot at `slot`, with its guest memory, fallback and store-log imports.
-fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func) {
+fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, Func, Func) {
     let mut store = Store::new(
-        engine(),
+        engine,
         HostData {
             ctx: std::ptr::null_mut(),
             slot,
@@ -513,7 +601,9 @@ fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func) {
                 code: Vec::new(),
                 writes: Vec::new(),
             }),
+            calls_back: Default::default(),
             stop: None,
+            xmm: 0,
             log: None,
             info: InstructionInfoFactory::new(),
             limits: wasmtime::StoreLimitsBuilder::new()
@@ -527,8 +617,9 @@ fn new_store(slot: *mut u8) -> (Store<HostData>, Memory, Func, Func) {
     store.limiter(|d| &mut d.limits);
     let mem = guest_memory(&mut store);
     let fallback = Func::wrap(&mut store, fallback);
+    let ext = Func::wrap(&mut store, ext);
     let log = Func::wrap(&mut store, log_store);
-    (store, mem, fallback, log)
+    (store, mem, fallback, ext, log)
 }
 
 /// Whether guest memory still holds `code` (address, bytes).
@@ -707,6 +798,12 @@ fn log_writes(
 impl Jit {
     /// None if no state slot is free.
     fn new(ctx: &Context) -> Option<Jit> {
+        Jit::new_in(ctx, engine())
+    }
+
+    /// A Jit on another engine (the tests' NaN-canonicalising one), compiling in place only:
+    /// the compile threads build for `engine()`.
+    fn new_in(ctx: &Context, engine: &Engine) -> Option<Jit> {
         let base = ctx.memory.as_ptr() as usize;
         BASE.store(base, Relaxed);
         // The guest's top 64 KiB is past GUEST_SIZE, which winapi's guard (crash.rs guard_guest)
@@ -726,11 +823,13 @@ impl Jit {
             .unwrap_or_else(|e| e.into_inner())
             .alloc(MAX_SLOTS)?;
         let slot_addr = SLOT_BASE + k * ir::STATE_SIZE;
-        let (store, mem, fallback, log) = new_store((base + slot_addr as usize) as *mut u8);
+        let (store, mem, fallback, ext, log) =
+            new_store(engine, (base + slot_addr as usize) as *mut u8);
         Some(Jit {
             store,
             mem,
             fallback,
+            ext,
             log,
             slot_addr,
             slot: k,
@@ -766,7 +865,7 @@ impl Jit {
         };
         if self.sync {
             let t = Instant::now();
-            let module = Module::new(engine(), &bytes);
+            let module = Module::new(self.store.engine(), &bytes);
             NS_MODULE.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
             self.publish(batch, module);
             return;
@@ -793,6 +892,17 @@ impl Jit {
         for r in &batch.regions {
             self.map.insert(r.pc, Ent::InFlight(0));
         }
+        let mut batch = batch;
+        for r in &batch.regions {
+            for &h in &r.covers {
+                let e = self.map.entry(h).or_insert(Ent::Count(0));
+                if let Ent::Count(_) = e {
+                    *e = Ent::Covered(0);
+                    batch.covered.push(h);
+                }
+            }
+        }
+        COVERED.fetch_add(batch.covered.len() as u64, Relaxed);
         self.inflight.insert(id, batch);
     }
 
@@ -815,7 +925,16 @@ impl Jit {
             };
             let (r, stats) = front::lower(&f);
             debug_assert!(ir::verify(&r).is_ok(), "{:?}", ir::verify(&r));
+            let mut covers: Vec<u32> = r
+                .blocks
+                .iter()
+                .map(|b| b.pc)
+                .filter(|&a| a != r.pc)
+                .collect();
+            covers.sort_unstable();
+            covers.dedup();
             regions.push(Ready {
+                covers,
                 pc: r.pc,
                 blocks: r.blocks.len() as u32,
                 stats,
@@ -840,6 +959,7 @@ impl Jit {
         WASM_BYTES.fetch_add(bytes.len() as u64, Relaxed);
         let batch = Batch {
             regions,
+            covered: Vec::new(),
             asked: Instant::now(),
         };
         Some((batch, bytes))
@@ -849,11 +969,21 @@ impl Jit {
     /// the heads' entries. A module that failed to build or instantiate makes its heads Never.
     fn publish(&mut self, batch: Batch, module: wasmtime::Result<Module>) {
         let t = Instant::now();
+        // The heads it covered count again (from 0): a region of their own may still pay.
+        for h in &batch.covered {
+            if let Some(e @ Ent::Covered(_)) = self.map.get_mut(h) {
+                *e = Ent::Count(0);
+            }
+        }
         let module = match module {
             Ok(m) => m,
             Err(e) => return self.fail(batch.regions.iter().map(|r| r.pc), "Module::new", &e),
         };
-        let mut imports = vec![Extern::Memory(self.mem), Extern::Func(self.fallback)];
+        let mut imports = vec![
+            Extern::Memory(self.mem),
+            Extern::Func(self.fallback),
+            Extern::Func(self.ext),
+        ];
         if self.log_stores {
             imports.push(Extern::Func(self.log));
         }
@@ -896,6 +1026,7 @@ impl Jit {
                 }),
                 frames: r.frames,
                 replayable,
+                xmm: r.stats.xmm,
                 execs,
                 count,
                 module: id,
@@ -959,8 +1090,13 @@ impl Jit {
     /// with its store): the live regions' functions are taken from those.
     fn flush(&mut self) {
         FLUSHES.fetch_add(1, Relaxed);
-        let (mut store, mem, fallback, log) = new_store(self.store.data().slot);
-        let mut imports = vec![Extern::Memory(mem), Extern::Func(fallback)];
+        let (mut store, mem, fallback, ext, log) =
+            new_store(&self.store.engine().clone(), self.store.data().slot);
+        let mut imports = vec![
+            Extern::Memory(mem),
+            Extern::Func(fallback),
+            Extern::Func(ext),
+        ];
         if self.log_stores {
             imports.push(Extern::Func(log));
         }
@@ -986,6 +1122,7 @@ impl Jit {
         self.store = store;
         self.mem = mem;
         self.fallback = fallback;
+        self.ext = ext;
         self.log = log;
         // A module that didn't instantiate again (not expected): its heads are interpreted.
         for i in lost {
@@ -1060,6 +1197,11 @@ impl Jit {
                 Q_ENTRIES.fetch_add(1, Relaxed);
                 return None;
             }
+            Ent::Covered(n) => {
+                *n += 1;
+                COVERED_ENTRIES.fetch_add(1, Relaxed);
+                return None;
+            }
         };
         if !flush {
             return None;
@@ -1087,8 +1229,10 @@ impl Jit {
             (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
         }
         let r = self.regions[i].as_ref().expect("JIT: a live region");
+        xmm_in(ctx, slot, r.xmm);
         let d = self.store.data_mut();
         d.ctx = ctx;
+        d.xmm = r.xmm;
         d.run = r.run.clone();
         d.stop = None;
         let res = match r.func.call(&mut self.store, self.slot_addr as i32) {
@@ -1101,6 +1245,8 @@ impl Jit {
                 (slot.add(ir::S_FLAGS as usize) as *const u32).read(),
             );
         }
+        let xmm = self.store.data().xmm;
+        xmm_out(slot, ctx, xmm);
         let rd = |o: u32| unsafe { (slot.add(o as usize) as *const u32).read() };
         let (kind, at, count, frame, next) = (
             rd(ir::S_KIND),
@@ -1149,6 +1295,60 @@ impl Jit {
     }
 }
 
+/// The vector registers in `mask` (front::Stats::xmm: bit r xmm r, bit 8 + r mm r) from ctx
+/// into the state struct (ir::S_XMM, ir::S_MM).
+fn xmm_in(ctx: &Context, slot: *mut u8, mask: u16) {
+    for r in (0..8).filter(|r| mask & 1 << r != 0) {
+        let v = ctx.cpu64.xmm[r].to_le_bytes();
+        unsafe {
+            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), at, 16);
+        }
+    }
+    let mm = mm_regs(&ctx.cpu.mmx);
+    for r in (0..8).filter(|r| mask & 1 << (8 + r) != 0) {
+        let v = mm[r].to_le_bytes();
+        unsafe {
+            let at = slot.add(ir::xmm_off(8 + r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), at, 8);
+        }
+    }
+}
+
+/// The vector registers in `mask` from the state struct back to ctx.
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u16) {
+    for r in (0..8).filter(|r| mask & 1 << r != 0) {
+        let mut v = [0u8; 16];
+        unsafe {
+            let at = slot.add(ir::xmm_off(r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 16);
+        }
+        ctx.cpu64.xmm[r] = u128::from_le_bytes(v);
+    }
+    let m = &mut ctx.cpu.mmx;
+    let regs = [
+        &mut m.mm0, &mut m.mm1, &mut m.mm2, &mut m.mm3, &mut m.mm4, &mut m.mm5, &mut m.mm6,
+        &mut m.mm7,
+    ];
+    for (r, reg) in regs
+        .into_iter()
+        .enumerate()
+        .filter(|(r, _)| mask & 1 << (8 + r) != 0)
+    {
+        let mut v = [0u8; 8];
+        unsafe {
+            let at = slot.add(ir::xmm_off(8 + r as u32, 0) as usize);
+            std::ptr::copy_nonoverlapping(at, v.as_mut_ptr(), 8);
+        }
+        *reg = runtime::m64(u64::from_le_bytes(v));
+    }
+}
+
+/// mm0-7 as u64s.
+fn mm_regs(m: &runtime::MMX) -> [u64; 8] {
+    [m.mm0, m.mm1, m.mm2, m.mm3, m.mm4, m.mm5, m.mm6, m.mm7].map(runtime::m64_to_u64)
+}
+
 /// The fallback import: the interpreter steps the running region's instruction k.
 fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     FALLBACK_CALLS.fetch_add(1, Relaxed);
@@ -1160,6 +1360,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
         ctx.cpu.flags =
             runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
     }
+    xmm_out(slot, ctx, d.xmm);
     let Some(ins) = d.run.instrs.get(k as usize).copied() else {
         panic!("JIT: fallback {k} out of range");
     };
@@ -1181,6 +1382,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
     }
+    xmm_in(ctx, slot, d.xmm);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
     let smc = matches!(flow, Flow::Next) && near != Some(false) && !code_same(ctx, &d.run.code);
     match flow {
@@ -1194,6 +1396,54 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
             caller.data_mut().stop = Some((ins.ip32(), ins.next_ip32(), f));
             1
         }
+    }
+}
+
+/// The ext import (`ir::Op::Ext`): a region's tail jump to `target` out of an inline call,
+/// typically an import thunk's `jmp [iat]`. A builtin runs here, exactly as the interpreter's
+/// jump to it would run it (runtime interp.rs `hook_exit`: a jump to a builtin is
+/// `dispatch(t)`, and that level of `body` returns what it returns), at the inline call's
+/// level (`depth` + 1, as `resume` would run it). Returns 0, having run nothing, for anything
+/// else (guest code, translated code), under the difftest (which replays regions and can't
+/// undo a builtin) and for a builtin that ran guest code before (`calls_back`); 1 once run,
+/// with the state and the address returned to (S_RES) in the state struct; 2 if the region's
+/// code changed while it ran (the region then leaves).
+fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
+    let t = target as u32;
+    if MODE.load(Relaxed) == 2 {
+        return 0;
+    }
+    let d = caller.data_mut();
+    let ctx = unsafe { &mut *d.ctx };
+    if d.calls_back.contains(&t) || ctx.find_block(t).is_none() {
+        return 0;
+    }
+    let slot = d.slot;
+    unsafe {
+        std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
+        ctx.cpu.flags =
+            runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
+    }
+    xmm_out(slot, ctx, d.xmm);
+    let busy = BUSY.load(Relaxed);
+    ctx.depth += 1;
+    let r = ctx.dispatch(t);
+    ctx.depth -= 1;
+    if BUSY.load(Relaxed) != busy {
+        d.calls_back.insert(t);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
+        (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_RES as usize) as *mut u32).write(r);
+    }
+    xmm_in(ctx, slot, d.xmm);
+    EXT_RUNS.fetch_add(1, Relaxed);
+    if code_same(ctx, &d.run.code) {
+        1
+    } else {
+        EXT_STALE.fetch_add(1, Relaxed);
+        2
     }
 }
 
@@ -1238,6 +1488,10 @@ fn finish(ctx: &mut Context, mut x: BlockExit, frames: &[u32]) -> BlockExit {
 }
 
 fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
+    // The difftest before its window (THESEUS_JIT_DIFF_FROM): interpret; nothing is compiled.
+    if MODE.load(Relaxed) == 2 && !diffwin::open() {
+        return None;
+    }
     let (x, frames) = JIT.with(|j| {
         // An interrupt is pending: interpret, so it is served where the interpreter serves it
         // (its next back edge or call). A region runs at most POLL back edges before it
@@ -1246,14 +1500,17 @@ fn hook(ctx: &mut Context, pc: u32) -> Option<BlockExit> {
             INTERRUPT_DECLINES.fetch_add(1, Relaxed);
             return None;
         }
-        // Busy (a fallback re-entered the interpreter): interpret.
-        let mut j = j.try_borrow_mut().ok()?;
+        // Busy (a fallback or an ext builtin re-entered the interpreter): interpret.
+        let Ok(mut j) = j.try_borrow_mut() else {
+            BUSY.fetch_add(1, Relaxed);
+            return None;
+        };
         if j.is_none() {
             if OFF.get() {
                 return None;
             }
             match Jit::new(ctx) {
-                Some(n) => *j = Some(n),
+                Some(n) => install_jit(&mut *j, n),
                 None => {
                     // No state slot free: this thread interprets.
                     OFF.set(true);
@@ -1401,7 +1658,15 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
     let (x, bad) = diff_run(j, ctx, i);
     if !bad.is_empty() {
         let n = DIFF_BAD.fetch_add(1, Relaxed);
-        if n < 20 {
+        let new_pc = {
+            let mut pcs = DIFF_PCS.lock().unwrap_or_else(|e| e.into_inner());
+            let new = pcs.len() < MAX_DIFF_PCS && !pcs.contains(&pc);
+            if new {
+                pcs.push(pc);
+            }
+            new
+        };
+        if n < 20 || new_pc {
             eprintln!(
                 "jit difftest MISMATCH region {:#x} ({} instrs): {}",
                 pc,
@@ -1410,24 +1675,45 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
             );
         }
     }
+    let runs = DIFF_RUNS.load(Relaxed);
+    if runs % DIFF_EVERY == 0 {
+        eprintln!(
+            "jit difftest: {runs} compared, {} mismatched in {} regions, {} skipped, at frame {}",
+            DIFF_BAD.load(Relaxed),
+            diff_regions(),
+            DIFF_SKIP.load(Relaxed),
+            runtime::interrupt::frames_presented()
+        );
+    }
     x
+}
+
+/// The regions with a mismatch so far (at most MAX_DIFF_PCS).
+fn diff_regions() -> usize {
+    DIFF_PCS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Region `i` in the JIT, undone, then the interpreter for as many instructions: the JIT's exit
 /// (the interpreter's state is what carries on) and what differed.
 fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<String>) {
-    let cpu0 = ctx.cpu.clone();
+    // No other thread may run between the two (a `pause`, or back edges passing SPIN_EVERY,
+    // would hand it the turn): its writes would read as the JIT's or the interpreter's. The one
+    // spin wait held back runs after the comparison.
+    let _spins = runtime::interrupt::defer_spins();
+    let (cpu0, xmm0) = (ctx.cpu.clone(), ctx.cpu64.xmm);
     // 1. The JIT, its stores (and its fallbacks' writes) logged.
     j.store.data_mut().log = Some(Vec::new());
     let (x, frame) = j.exec(ctx, i);
     let jlog = j.store.data_mut().log.take().unwrap_or_default();
-    let (jregs, jflags) = (ctx.cpu.regs, ctx.cpu.flags);
+    let (jregs, jflags, jxmm) = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu64.xmm);
+    let jmm = mm_regs(&ctx.cpu.mmx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();
     // 2. Undo it.
     for (a, old) in jlog.iter().rev() {
         ctx.memory.write::<Window>(*a, *old);
     }
     ctx.cpu = cpu0;
+    ctx.cpu64.xmm = xmm0;
     // 3. The interpreter, for as many instructions.
     let mut info = InstructionInfoFactory::new();
     let mut ilog: Vec<(u32, Window)> = Vec::new();
@@ -1490,6 +1776,16 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
             ctx.cpu.flags.bits()
         ));
     }
+    for (r, (a, b)) in jxmm.iter().zip(&ctx.cpu64.xmm).enumerate().take(8) {
+        if a != b {
+            bad.push(format!("xmm{r} jit {a:#034x} interp {b:#034x}"));
+        }
+    }
+    for (r, (a, b)) in jmm.iter().zip(&mm_regs(&ctx.cpu.mmx)).enumerate() {
+        if a != b {
+            bad.push(format!("mm{r} jit {a:#018x} interp {b:#018x}"));
+        }
+    }
     if back != j.back {
         bad.push(format!("back edges jit {} interp {back}", j.back));
     }
@@ -1521,7 +1817,25 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
         .collect();
     if !diffs.is_empty() {
         diffs.sort_unstable();
-        bad.push(format!("{} bytes differ from {:#x}", diffs.len(), diffs[0]));
+        // Each as address: before, the JIT's, the interpreter's (the first 8).
+        let shown: Vec<String> = diffs
+            .iter()
+            .take(8)
+            .map(|a| {
+                let j = jit.get(a).map_or("-".to_string(), |b| format!("{b:02x}"));
+                let m = m0.get(a).copied().unwrap_or(0);
+                format!(
+                    "{a:#x}: {m:02x} jit {j} interp {:02x}",
+                    ctx.memory.read::<u8>(*a)
+                )
+            })
+            .collect();
+        bad.push(format!(
+            "{} bytes differ from {:#x} ({})",
+            diffs.len(),
+            diffs[0],
+            shown.join(", ")
+        ));
     }
     ((x, frame), bad)
 }
@@ -1547,6 +1861,7 @@ extern "C" fn report() {
         lowered: a.lowered + r.stats.lowered,
         fallbacks: a.fallbacks + r.stats.fallbacks,
         ops: a.ops + r.stats.ops,
+        xmm: a.xmm | r.stats.xmm,
     });
     let blocks: u64 = ret.1 + recs.iter().map(|r| r.blocks as u64).sum::<u64>();
     eprintln!(
@@ -1564,7 +1879,7 @@ extern "C" fn report() {
         WASM_BYTES.load(Relaxed) as f64 / n as f64
     );
     eprintln!(
-        "jit: {execs} region executions, {instrs} guest instructions in JIT code ({:.2}/exec), {} fallback calls, {} polls, {} exits from inline frames, {} stale re-entries; difftest {} compared, {} mismatched, {} skipped",
+        "jit: {execs} region executions, {instrs} guest instructions in JIT code ({:.2}/exec), {} fallback calls, {} polls, {} exits from inline frames, {} stale re-entries; difftest {} compared, {} mismatched in {} regions, {} skipped",
         instrs as f64 / execs.max(1) as f64,
         FALLBACK_CALLS.load(Relaxed),
         POLLS.load(Relaxed),
@@ -1572,10 +1887,14 @@ extern "C" fn report() {
         STALE.load(Relaxed),
         DIFF_RUNS.load(Relaxed),
         DIFF_BAD.load(Relaxed),
+        diff_regions(),
         DIFF_SKIP.load(Relaxed)
     );
+    if let Some(w) = diffwin::summary() {
+        eprintln!("{w}");
+    }
     eprintln!(
-        "jit: {} exits on a write into the region's own code, {} regions retired (stale or thread gone), {} heads interpreted after {MAX_STALE} stale, {} store flushes, {} heads failed to compile, {} hook asks declined for a pending interrupt, {} threads without a state slot",
+        "jit: {} exits on a write into the region's own code, {} regions retired (stale or thread gone), {} heads interpreted after {MAX_STALE} stale, {} store flushes, {} heads failed to compile, {} hook asks declined for a pending interrupt, {} threads without a state slot, {} ended inside a region",
         SMC_EXITS.load(Relaxed),
         ret.0,
         NEVER_STALE.load(Relaxed),
@@ -1583,6 +1902,13 @@ extern "C" fn report() {
         COMPILE_FAILS.load(Relaxed),
         INTERRUPT_DECLINES.load(Relaxed),
         NO_SLOT.load(Relaxed),
+        GONE_IN_REGION.load(Relaxed),
+    );
+    eprintln!(
+        "jit: ext: {} builtins run from regions ({} with the region's code changed after), {} hook asks while busy (interpreted)",
+        EXT_RUNS.load(Relaxed),
+        EXT_STALE.load(Relaxed),
+        BUSY.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()
         .filter_map(|m| Some((FALLBACK_BY.get(m as usize)?.load(Relaxed), m)))
@@ -1623,6 +1949,11 @@ extern "C" fn report() {
         Q_FULL.load(Relaxed),
         NS_WAIT.load(Relaxed) as f64 / Q_DONE.load(Relaxed).max(1) as f64 / 1e6,
         Q_ENTRIES.load(Relaxed),
+    );
+    eprintln!(
+        "jit: {} heads covered by a region in flight, entered {} times meanwhile (not counted toward HOT)",
+        COVERED.load(Relaxed),
+        COVERED_ENTRIES.load(Relaxed)
     );
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
         let mut v: Vec<&Rec> = recs.iter().collect();
