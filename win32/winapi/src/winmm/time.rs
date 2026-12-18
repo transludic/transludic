@@ -216,6 +216,16 @@ thread_local! {
     static CURRENT: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
+/// Run `f` as if timer `id`'s callback were running on this thread (tests: a DirectSound call
+/// then reads positions without mixing first, see dsound pump_with).
+#[cfg(test)]
+pub(crate) fn as_timer<R>(id: u32, f: impl FnOnce() -> R) -> R {
+    let was = CURRENT.replace(Some(id));
+    let r = f();
+    CURRENT.set(was);
+    r
+}
+
 /// Whether a timer callback is running on this thread.
 pub fn in_timer() -> bool {
     CURRENT.get().is_some()

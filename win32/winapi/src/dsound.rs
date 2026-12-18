@@ -510,6 +510,9 @@ struct Buffer {
     /// Source frames mixed since Play: the part of what the host has queued that came from
     /// this buffer, at most.
     mixed: f64,
+    /// Source frames since Play that the last GetCurrentPosition reported played (`mixed` less
+    /// what was behind then): the play cursor never steps back from it while the buffer plays.
+    played: f64,
     volume: i32,
     pan: i32,
     /// Unlocks while playing since the last Play: a buffer refilled as it plays (streaming)
@@ -621,6 +624,41 @@ impl Buffer {
         (self.size / self.format.frame_bytes()) as f64
     }
 
+    /// How far behind the mixer's cursor the play cursor is, given what `positions` would put it
+    /// (`behind`): never more than was mixed, nor further back than a play cursor reported
+    /// already (`played`). The host's queue can grow while this buffer's cursor stands: a
+    /// stream held to what the program wrote (`fresh_only`), or a queue that restarted empty
+    /// (the page's audio stopped or played again: host::RingQueue). Play is the cursor less
+    /// that queue, so it would step back, and a program counting the loops of its buffer
+    /// counts a backward step as a whole loop: COMI's SMUSH player (issue 2147) then locked
+    /// more than the buffer and stopped with DSERR_INVALIDPARAM.
+    // Wine: dlls/dsound/mixer.c cp_fields sets sec_playpos only to the mixer's sec_mixpos, which
+    // only moves forward while the buffer plays (buffer.c SetCurrentPosition and Stop set it
+    // otherwise), so a playing buffer's play cursor never steps back.
+    fn behind_reported(&self, behind: f64) -> f64 {
+        behind
+            .min(self.mixed)
+            .min((self.mixed - self.played).max(0.0))
+    }
+
+    /// GetCurrentPosition's cursors: `positions`, noting the play cursor reported (`played`).
+    fn report_positions(&mut self, host_queued_frames: u32) -> (u32, u32) {
+        let pos = self.positions(host_queued_frames);
+        if self.playing {
+            let frames = self.frame_count();
+            if let Some(play) = pos.0.checked_div(self.format.frame_bytes())
+                && frames > 0.0
+            {
+                // The play cursor `positions` gave, as frames since Play: `mixed` less how far
+                // it was behind the mixer's cursor, in the loop's frames.
+                let play = play as f64;
+                let gap = (self.cursor.floor() - play).rem_euclid(frames);
+                self.played = self.played.max(self.mixed - gap);
+            }
+        }
+        pos
+    }
+
     /// The play and write cursors, in bytes, given the host's queued frames. Play is what is
     /// being heard: the read position less what still waits in the host queue. Write is the
     /// read position, the first byte the mixer hasn't taken yet and so safe to change.
@@ -684,7 +722,7 @@ impl Buffer {
                 let history = resample::history(self.format.rate, HOST_RATE) as f64;
                 behind = behind.max(history + self.cursor.fract());
             }
-            play -= behind.min(self.mixed);
+            play -= self.behind_reported(behind);
             play = if self.looping {
                 play.rem_euclid(frames)
             } else {
@@ -2337,6 +2375,7 @@ pub mod IDirectSound {
                 looping: false,
                 cursor: 0.0,
                 mixed: 0.0,
+                played: 0.0,
                 volume: 0,
                 pan: 0,
                 refills: 0,
@@ -2472,6 +2511,7 @@ pub mod IDirectSound {
             looping: false,
             cursor: 0.0,
             mixed: 0.0,
+            played: 0.0,
             volume: original.volume,
             pan: original.pan,
             refills: 0,
@@ -2901,7 +2941,7 @@ pub mod IDirectSoundBuffer {
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        let (play, write) = buffer.positions(queued);
+        let (play, write) = buffer.report_positions(queued);
         if poslog() {
             log_position(this, buffer, (play, write), queued, now);
         }
@@ -3147,8 +3187,15 @@ pub mod IDirectSoundBuffer {
         } else {
             dwBytes
         };
-        // A cursor past the buffer or more bytes than it holds: refused, as Wine's.
+        // A cursor past the buffer or more bytes than it holds: refused, as Wine's. Logged with
+        // the cursors: a program that sizes its locks from them (issue 2147) shows why.
         if offset >= size || len > size {
+            let (play, write) = buffer.positions(queued);
+            log::warn!(
+                "dsound: Lock {this:#x} of {len} B at {offset} (flags {:#x}) on {size} B: \
+                 DSERR_INVALIDPARAM; play {play} write {write}, host queued {queued}",
+                dwFlags.bits()
+            );
             return DSERR_INVALIDPARAM;
         }
         // Zero bytes without DSBLOCK_ENTIREBUFFER: refused, every out-parameter left null and 0
@@ -3177,6 +3224,17 @@ pub mod IDirectSoundBuffer {
             .flat_map(|(_, b)| b.locks.iter())
             .any(|&held| new.iter().any(|&r| overlaps(held, r)))
         {
+            // The first 16, then every 1024th: a program retrying in a loop mustn't flood the log.
+            static OVERLAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = OVERLAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 16 || n % 1024 == 0 {
+                log::warn!(
+                    "dsound: Lock {this:#x} of {len} B at {offset} overlaps a region still \
+                     locked ({:?}): DSERR_INVALIDPARAM ({} so far)",
+                    buffer.locks,
+                    n.saturating_add(1)
+                );
+            }
             return DSERR_INVALIDPARAM;
         }
         // The wrap's second region is locked only when the caller can see it: Wine counts
@@ -3356,6 +3414,7 @@ pub mod IDirectSoundBuffer {
         }
         if !buffer.playing {
             buffer.mixed = 0.0;
+            buffer.played = 0.0;
             buffer.refills = 0;
         }
         buffer.playing = true;
@@ -3419,6 +3478,11 @@ pub mod IDirectSoundBuffer {
         let cursor = (dwNewPosition / buffer.format.frame_bytes()) as f64;
         // Clamped: a position past the end would sample outside the buffer.
         buffer.cursor = if frames > 0.0 { cursor % frames } else { 0.0 };
+        // The play cursor is then where it was set, not behind it by what the host queued
+        // before: nothing reported earlier holds it back (`played`).
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetCurrentPosition (sec_mixpos and
+        // sec_playpos both newpos)
+        buffer.played = buffer.mixed;
         DS_OK
     }
 
@@ -3849,6 +3913,7 @@ mod tests {
             looping,
             cursor: 0.0,
             mixed: 0.0,
+            played: 0.0,
             volume: 0,
             pan: 0,
             refills: 0,
@@ -4276,6 +4341,10 @@ mod dsound_waitpump_tests;
 #[cfg(test)]
 #[path = "dsound_ending_tests.rs"]
 mod dsound_ending_tests;
+
+#[cfg(test)]
+#[path = "dsound_playmono_tests.rs"]
+mod dsound_playmono_tests;
 
 /// Whether `buffer` is the primary buffer.
 pub(crate) fn is_primary(buffer: u32) -> bool {

@@ -42,6 +42,7 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
         looping: false,
         cursor: 0.0,
         mixed: 0.0,
+        played: 0.0,
         volume: 0,
         pan: 0,
         refills: 0,
