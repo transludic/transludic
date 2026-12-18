@@ -42,6 +42,8 @@ mod tests_ext;
 #[cfg(test)]
 mod tests_flags;
 #[cfg(test)]
+mod tests_hwrev;
+#[cfg(test)]
 mod tests_ir;
 #[cfg(test)]
 mod tests_spin;
