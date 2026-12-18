@@ -291,7 +291,7 @@ fn liveness(f: &Formed) -> Vec<u32> {
         let (mut u, mut d) = (0u32, 0u32);
         for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
             u |= i.rflags_read() & TRACKED & !d;
-            d |= i.rflags_modified() & TRACKED;
+            d |= flags_defined(i);
         }
         if let (Some(x), Some(y)) = (used.get_mut(bi), def.get_mut(bi)) {
             (*x, *y) = (u, d);
@@ -388,6 +388,22 @@ impl Formed {
     }
 }
 
+/// The tracked flags `i` surely writes, as the interpreter runs it: iced's modified set less
+/// the flags the SDM leaves undefined (the interpreter keeps some of those: imul's SF ZF PF),
+/// and nothing for a shift or rotate whose count may be 0 (no flag changes then).
+fn flags_defined(i: &Instruction) -> u32 {
+    use Mnemonic::*;
+    let shift = matches!(
+        i.mnemonic(),
+        Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr | Shld | Shrd
+    );
+    let last = i.op_count().saturating_sub(1);
+    if shift && (i.op_kind(last) != OpKind::Immediate8 || i.immediate8() & 31 == 0) {
+        return 0;
+    }
+    i.rflags_modified() & !i.rflags_undefined() & TRACKED
+}
+
 // ---- Lowering.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -395,6 +411,13 @@ enum Fk {
     Add,
     Sub,
     Logic,
+    /// add/sub with the carry in (`Pending::c`, 0 or 1).
+    Adc,
+    Sbb,
+    /// Shifts by `Pending::n` (1 to the width less 1).
+    Shl,
+    Shr,
+    Sar,
 }
 
 /// A flag computation not yet done: the op, its operand size, operands and (masked) result.
@@ -407,6 +430,10 @@ struct Pending {
     r: V,
     /// inc/dec: CF keeps its old value.
     keep_cf: bool,
+    /// adc/sbb: the carry in (0 or 1).
+    c: V,
+    /// Shifts: the count.
+    n: u32,
 }
 
 /// An address as an affine form: a root value plus a constant (alias analysis for forwarding).
@@ -500,6 +527,23 @@ impl Fe<'_> {
         let k = self.c(k);
         self.bin(op, a, k)
     }
+    /// `v` at an operand size (8 and 16 bits masked).
+    fn mask(&mut self, v: V, size: u8) -> V {
+        if size == 4 {
+            v
+        } else {
+            self.binc(Bin::And, v, mask_of(size))
+        }
+    }
+    /// The low `size` bytes of `v`, sign-extended to 32 bits.
+    fn sext(&mut self, v: V, size: u8) -> V {
+        if size == 4 {
+            return v;
+        }
+        let sh = 32 - size as u32 * 8;
+        let l = self.binc(Bin::Shl, v, sh);
+        self.binc(Bin::ShrS, l, sh)
+    }
 
     fn param(&mut self, k: u32) -> V {
         if self.from_state {
@@ -552,10 +596,38 @@ impl Fe<'_> {
         let pc = self.emit(Op::Popcnt(lo));
         let podd = self.binc(Bin::And, pc, 1);
         let pf = self.emit(Op::Eqz(podd));
+        let bits = p.size as u32 * 8;
+        // runtime ops/math.rs addc, sbb_impl; ops/shift.rs shl, shr, sar.
         let (cf, of) = match p.kind {
             Fk::Logic => (None, None),
-            Fk::Add => {
-                let cf = self.bin(Bin::LtU, p.r, p.a);
+            Fk::Shl => {
+                // CF: the last bit out; OF: the operand's top two bits differ.
+                let s = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(p.n));
+                let cf = self.binc(Bin::And, s, 1);
+                let t1 = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(1));
+                let t2 = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(2));
+                let x = self.bin(Bin::Xor, t1, t2);
+                (Some(cf), Some(self.binc(Bin::And, x, 1)))
+            }
+            Fk::Shr | Fk::Sar => {
+                let s = self.binc(Bin::ShrU, p.a, p.n.wrapping_sub(1));
+                let cf = self.binc(Bin::And, s, 1);
+                // shr: OF is the operand's top bit; sar: 0.
+                let of = (p.kind == Fk::Shr).then(|| {
+                    let t = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(1));
+                    self.binc(Bin::And, t, 1)
+                });
+                (Some(cf), of)
+            }
+            Fk::Add | Fk::Adc => {
+                let lt = self.bin(Bin::LtU, p.r, p.a);
+                let cf = if p.kind == Fk::Adc {
+                    let eq = self.bin(Bin::Eq, p.r, p.a);
+                    let ec = self.bin(Bin::And, eq, p.c);
+                    self.bin(Bin::Or, lt, ec)
+                } else {
+                    lt
+                };
                 let nb = self.binc(Bin::Xor, p.b, u32::MAX);
                 let x1 = self.bin(Bin::Xor, p.a, nb);
                 let x2 = self.bin(Bin::Xor, p.a, p.r);
@@ -563,8 +635,18 @@ impl Fe<'_> {
                 let o = self.bin(Bin::And, x, sbv);
                 (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
             }
-            Fk::Sub => {
-                let cf = self.bin(Bin::LtU, p.a, p.b);
+            Fk::Sub | Fk::Sbb => {
+                let cf = if p.kind == Fk::Sbb {
+                    // z = b + c at the width: a borrow, or a carry in with z wrapped to 0.
+                    let z = self.bin(Bin::Add, p.b, p.c);
+                    let z = self.binc(Bin::And, z, mask_of(p.size));
+                    let lt = self.bin(Bin::LtU, p.a, z);
+                    let z0 = self.emit(Op::Eqz(z));
+                    let zc = self.bin(Bin::And, z0, p.c);
+                    self.bin(Bin::Or, lt, zc)
+                } else {
+                    self.bin(Bin::LtU, p.a, p.b)
+                };
                 let x1 = self.bin(Bin::Xor, p.a, p.b);
                 let x2 = self.bin(Bin::Xor, p.a, p.r);
                 let x = self.bin(Bin::And, x1, x2);
@@ -934,7 +1016,7 @@ impl Fe<'_> {
                     let r = sext(self, p.r);
                     return self.bin(if cc == C::s { Bin::LtS } else { Bin::GeS }, r, zero);
                 }
-                (Fk::Logic, C::l | C::ge | C::le | C::g) => {
+                (Fk::Logic | Fk::Sar, C::l | C::ge | C::le | C::g) => {
                     // OF = 0: l is SF, le is ZF or SF.
                     let r = sext(self, p.r);
                     let op = match cc {
@@ -1037,6 +1119,8 @@ impl Fe<'_> {
                     b,
                     r,
                     keep_cf: false,
+                    c: 0,
+                    n: 0,
                 });
             }
             Inc | Dec => {
@@ -1060,8 +1144,158 @@ impl Fe<'_> {
                     b,
                     r,
                     keep_cf: true,
+                    c: 0,
+                    n: 0,
                 });
             }
+            Not => {
+                let a = self.read(i, 0, size, addr);
+                let r = self.binc(Bin::Xor, a, mask_of(size));
+                self.write(i, 0, size, addr, r);
+            }
+            Neg => {
+                // 0 - a, with sub's flags (runtime ops/math.rs neg: CF is r != 0, OF a & r).
+                let b = self.read(i, 0, size, addr);
+                let a = self.c(0);
+                let r = self.bin(Bin::Sub, a, b);
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                self.pending = Some(Pending {
+                    kind: Fk::Sub,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n: 0,
+                });
+            }
+            Adc | Sbb => {
+                let a = self.read(i, 0, size, addr);
+                let b = self.read(i, 1, size, addr);
+                let f = self.cur_flags();
+                let c = self.binc(Bin::And, f, CF);
+                let r = if m == Adc {
+                    let s = self.bin(Bin::Add, a, b);
+                    self.bin(Bin::Add, s, c)
+                } else {
+                    let z = self.bin(Bin::Add, b, c);
+                    self.bin(Bin::Sub, a, z)
+                };
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                self.pending = Some(Pending {
+                    kind: if m == Adc { Fk::Adc } else { Fk::Sbb },
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                    c,
+                    n: 0,
+                });
+            }
+            Shl | Sal | Shr | Sar => {
+                // An immediate count, below the width (supported()); 0 changes nothing.
+                let n = (i.immediate8() & 31) as u32;
+                if n == 0 {
+                    return;
+                }
+                let a = self.read(i, 0, size, addr);
+                let (r, kind) = match m {
+                    Shr => (self.binc(Bin::ShrU, a, n), Fk::Shr),
+                    Sar => {
+                        let sh = 32 - size as u32 * 8;
+                        let l = self.binc(Bin::Shl, a, sh);
+                        (self.binc(Bin::ShrS, l, sh.wrapping_add(n)), Fk::Sar)
+                    }
+                    _ => (self.binc(Bin::Shl, a, n), Fk::Shl),
+                };
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                self.pending = Some(Pending {
+                    kind,
+                    size,
+                    a,
+                    b: a,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n,
+                });
+            }
+            Imul => {
+                // The 2- and 3-operand forms (16 and 32 bits): CF = OF = signed overflow, the
+                // other flags kept (runtime ops/math.rs imul2_32, imul2_16).
+                let (x, y) = if i.op_count() == 3 {
+                    (self.read(i, 1, size, addr), self.read(i, 2, size, addr))
+                } else {
+                    (self.read(i, 0, size, addr), self.read(i, 1, size, addr))
+                };
+                let (lo, ovf) = if size == 4 {
+                    let lo = self.bin(Bin::Mul, x, y);
+                    let hi = self.bin(Bin::MulHS, x, y);
+                    let s = self.binc(Bin::ShrS, lo, 31);
+                    (lo, self.bin(Bin::Ne, hi, s))
+                } else {
+                    let sx = self.sext(x, size);
+                    let sy = self.sext(y, size);
+                    let p = self.bin(Bin::Mul, sx, sy);
+                    let lo = self.binc(Bin::And, p, 0xffff);
+                    let back = self.sext(lo, size);
+                    (lo, self.bin(Bin::Ne, p, back))
+                };
+                self.write(i, 0, size, addr, lo);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let o = self.binc(Bin::Shl, ovf, 11);
+                let f = self.bin(Bin::Or, kept, ovf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = None;
+            }
+            Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets
+            | Setns | Seto | Setno | Setp | Setnp => {
+                let v = self.cond(i.condition_code());
+                self.write(i, 0, 1, addr, v);
+            }
+            Cmove | Cmovne | Cmovb | Cmovae | Cmova | Cmovbe | Cmovs | Cmovns | Cmovl | Cmovge
+            | Cmovg | Cmovle | Cmovo | Cmovno | Cmovp | Cmovnp => {
+                // Registers only (supported()): the interpreter reads a memory source only
+                // when the condition holds.
+                let c = self.cond(i.condition_code());
+                let s = self.read(i, 1, size, addr);
+                let d = self.read(i, 0, size, addr);
+                let v = self.emit(Op::Select(c, s, d));
+                self.write(i, 0, size, addr, v);
+            }
+            Xchg => {
+                let (r0, r1) = (i.op0_register(), i.op1_register());
+                let a = self.get_reg(r0);
+                let b = self.get_reg(r1);
+                self.set_reg(r0, b);
+                self.set_reg(r1, a);
+            }
+            Leave => {
+                let ebp = self.reg32(Register::EBP);
+                let v = self.load(4, false, ebp);
+                let sp = self.binc(Bin::Add, ebp, 4);
+                self.set_reg32(Register::ESP, sp);
+                self.set_reg32(Register::EBP, v);
+            }
+            Cdq => {
+                let eax = self.reg32(Register::EAX);
+                let s = self.binc(Bin::ShrS, eax, 31);
+                self.set_reg32(Register::EDX, s);
+            }
+            Cwde => {
+                let eax = self.reg32(Register::EAX);
+                let s = self.sext(eax, 2);
+                self.set_reg32(Register::EAX, s);
+            }
+            Nop => {}
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -1198,7 +1432,23 @@ pub fn supported(i: &Instruction) -> bool {
             | Lea
             | Push
             | Pop
-    ) {
+            | Not
+            | Neg
+            | Adc
+            | Sbb
+            | Shl
+            | Sal
+            | Shr
+            | Sar
+            | Imul
+            | Xchg
+            | Leave
+            | Cdq
+            | Cwde
+            | Nop
+    ) && !is_setcc(m)
+        && !is_cmov(m)
+    {
         return false;
     }
     for n in 0..i.op_count() {
@@ -1234,6 +1484,60 @@ pub fn supported(i: &Instruction) -> bool {
         }
         Pop => i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32(),
         Lea => i.op0_register().is_gpr32(),
+        Shl | Sal | Shr | Sar => {
+            let n = i.immediate8() as u32 & 31;
+            i.op_count() == 2
+                && i.op1_kind() == OpKind::Immediate8
+                && (n as usize) < op_size(i, 0) as usize * 8
+        }
+        Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
+        Xchg => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register,
+        _ if is_cmov(m) => i.op1_kind() == OpKind::Register && op_size(i, 0) != 1,
         _ => true,
     }
+}
+
+fn is_setcc(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Sete | Setne
+            | Setg
+            | Setge
+            | Setl
+            | Setle
+            | Seta
+            | Setae
+            | Setb
+            | Setbe
+            | Sets
+            | Setns
+            | Seto
+            | Setno
+            | Setp
+            | Setnp
+    )
+}
+
+fn is_cmov(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Cmove
+            | Cmovne
+            | Cmovb
+            | Cmovae
+            | Cmova
+            | Cmovbe
+            | Cmovs
+            | Cmovns
+            | Cmovl
+            | Cmovge
+            | Cmovg
+            | Cmovle
+            | Cmovo
+            | Cmovno
+            | Cmovp
+            | Cmovnp
+    )
 }

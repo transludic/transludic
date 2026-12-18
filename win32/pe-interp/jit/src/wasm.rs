@@ -190,6 +190,18 @@ impl Fx<'_> {
                     let lx = self.l(*x);
                     self.store_state(*off, |s| s.i(I::LocalGet(lx)));
                 }
+                Op::Bin(Bin::MulHS, x, y) => {
+                    let (lx, ly) = (self.l(*x), self.l(*y));
+                    self.i(I::LocalGet(lx));
+                    self.i(I::I64ExtendI32S);
+                    self.i(I::LocalGet(ly));
+                    self.i(I::I64ExtendI32S);
+                    self.i(I::I64Mul);
+                    self.i(I::I64Const(32));
+                    self.i(I::I64ShrS);
+                    self.i(I::I32WrapI64);
+                    self.i(I::LocalSet(lv));
+                }
                 Op::Bin(bo, x, y) => {
                     let (lx, ly) = (self.l(*x), self.l(*y));
                     self.i(I::LocalGet(lx));
@@ -213,6 +225,9 @@ impl Fx<'_> {
                         Bin::GtS => I::I32GtS,
                         Bin::GeU => I::I32GeU,
                         Bin::GeS => I::I32GeS,
+                        Bin::Mul => I::I32Mul,
+                        // Above.
+                        Bin::MulHS => I::Unreachable,
                     });
                     self.i(I::LocalSet(lv));
                 }

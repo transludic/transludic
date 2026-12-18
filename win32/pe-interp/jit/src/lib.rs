@@ -69,6 +69,8 @@ static NS_INST: AtomicU64 = AtomicU64::new(0);
 static WASM_BYTES: AtomicU64 = AtomicU64::new(0);
 static STALE: AtomicU64 = AtomicU64::new(0);
 static FALLBACK_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Fallback calls by mnemonic (iced has 1894), for the report: what to lower next.
+static FALLBACK_BY: [AtomicU64; 2048] = [const { AtomicU64::new(0) }; 2048];
 static FRAME_EXITS: AtomicU64 = AtomicU64::new(0);
 static POLLS: AtomicU64 = AtomicU64::new(0);
 static DIFF_RUNS: AtomicU64 = AtomicU64::new(0);
@@ -586,6 +588,9 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     let Some(ins) = d.instrs.get(k as usize).copied() else {
         panic!("JIT: fallback {k} out of range");
     };
+    if let Some(c) = FALLBACK_BY.get(ins.mnemonic() as usize) {
+        c.fetch_add(1, Relaxed);
+    }
     if let Some(log) = d.log.as_mut() {
         log_writes(&mut d.info, ctx, &ins, log);
     }
@@ -928,6 +933,17 @@ extern "C" fn report() {
         DIFF_BAD.load(Relaxed),
         DIFF_SKIP.load(Relaxed)
     );
+    let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()
+        .filter_map(|m| Some((FALLBACK_BY.get(m as usize)?.load(Relaxed), m)))
+        .filter(|&(n, _)| n > 0)
+        .collect();
+    by.sort_unstable_by(|a, b| b.cmp(a));
+    let top: Vec<String> = by
+        .iter()
+        .take(16)
+        .map(|(n, m)| format!("{m:?} {n}"))
+        .collect();
+    eprintln!("jit: fallbacks by mnemonic: {}", top.join(", "));
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
         let mut v: Vec<&Rec> = recs.iter().collect();
         v.sort_by_key(|r| std::cmp::Reverse(r.instrs.load(Relaxed)));

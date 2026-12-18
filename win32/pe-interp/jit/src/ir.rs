@@ -46,6 +46,10 @@ pub enum Bin {
     GtS,
     GeU,
     GeS,
+    /// The low 32 bits of the product.
+    Mul,
+    /// The high 32 bits of the signed 64-bit product.
+    MulHS,
 }
 
 /// A calling convention, where the producer knows it (tc's call analysis); `Unknown` for the JIT,

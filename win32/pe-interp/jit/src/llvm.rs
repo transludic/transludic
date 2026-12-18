@@ -149,7 +149,12 @@ impl Lx<'_> {
                         Bin::GeS => Some("sge"),
                         _ => None,
                     };
-                    if let Some(c) = cmp {
+                    if *bo == Bin::MulHS {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
+                        );
+                    } else if let Some(c) = cmp {
                         let _ = writeln!(
                             self.body,
                             "  {me}c = icmp {c} i32 {x}, {y}\n  {me} = zext i1 {me}c to i32"
@@ -163,6 +168,7 @@ impl Lx<'_> {
                             Bin::Xor => "xor",
                             Bin::Shl => "shl",
                             Bin::ShrU => "lshr",
+                            Bin::Mul => "mul",
                             _ => "ashr",
                         };
                         let _ = writeln!(self.body, "  {me} = {o} i32 {x}, {y}");

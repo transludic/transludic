@@ -466,31 +466,300 @@ fn calls_and_loops() {
 #[test]
 fn fallbacks() {
     let v = vec![
-        case("adc sbb", |a| {
+        case("shift by cl, mul", |a| {
             a.add(eax, ebx)?;
-            a.adc(ecx, 0i32)?;
-            a.sub(edx, eax)?;
-            a.sbb(ebx, ecx)?;
+            a.shl(edx, cl)?;
+            a.mul(ebx)?;
             let mut l = a.create_label();
             a.jb(l)?;
             a.inc(ebp)?;
             a.set_label(&mut l)?;
             a.ret()
         }),
-        case("shifts imul neg not", |a| {
-            a.shl(eax, 3i32)?;
-            a.sar(ebx, 1i32)?;
-            a.imul_3(ecx, ebx, 7i32)?;
-            a.neg(edx)?;
-            a.not(ebp)?;
-            a.ret()
-        }),
-        case("setcc cmov", |a| {
+        case("cmov from memory, bsf", |a| {
             a.cmp(eax, ebx)?;
-            a.setl(cl)?;
-            a.cmovb(edx, ebx)?;
+            a.cmovb(edx, dword_ptr(esi + 4))?;
+            a.bsf(ecx, ebx)?;
             a.ret()
         }),
     ];
     check(v, false);
+}
+
+/// Flag liveness counts only the flags an instruction surely writes as the interpreter runs
+/// it: imul keeps SF ZF PF, and a shift by a count of 0 keeps them all. Each case reads, after
+/// a block edge, a flag set before the edge.
+#[test]
+fn liveness_undefined_flags() {
+    let v = vec![
+        case("imul keeps zf", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.imul_2(ecx, edx)?;
+            a.je(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+        case("shift by 0 keeps flags", |a| {
+            let mut b = a.create_label();
+            let mut x = a.create_label();
+            a.mov(ecx, 0i32)?;
+            a.cmp(eax, ebx)?;
+            a.jmp(b)?;
+            a.set_label(&mut b)?;
+            a.shl(edx, cl)?;
+            a.jl(x)?;
+            a.lea(edx, dword_ptr(edx + 1))?;
+            a.set_label(&mut x)?;
+            a.ret()
+        }),
+    ];
+    check(v, false);
+}
+
+/// One-operand ops (not, neg) in each form, then each condition.
+#[test]
+fn not_neg() {
+    let mut v = Vec::new();
+    for neg in [false, true] {
+        for form in 0..6 {
+            for cc in 0..17 {
+                v.push(case(format!("neg {neg} form {form} cc {cc}"), move |a| {
+                    macro_rules! one {
+                        ($x:expr) => {
+                            if neg { a.neg($x) } else { a.not($x) }
+                        };
+                    }
+                    // not leaves the flags: set them first.
+                    a.cmp(ebx, ecx)?;
+                    match form {
+                        0 => one!(eax),
+                        1 => one!(ax),
+                        2 => one!(al),
+                        3 => one!(ah),
+                        4 => one!(dword_ptr(esi + 4)),
+                        _ => one!(byte_ptr(edi + 3)),
+                    }?;
+                    if cc < 16 {
+                        let mut l = a.create_label();
+                        jcc(a, cc, l)?;
+                        a.lea(edx, dword_ptr(edx + 1))?;
+                        a.set_label(&mut l)?;
+                    }
+                    a.ret()
+                }));
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// adc and sbb in each form, then each condition; the carry in from the starting flags and
+/// from a pending add.
+#[test]
+fn adc_sbb() {
+    let mut v = Vec::new();
+    for sbb in [false, true] {
+        for pre in [false, true] {
+            for form in 0..FORMS2 {
+                for cc in [2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15, 0, 16] {
+                    let name = format!("sbb {sbb} pre {pre} form {form} cc {cc}");
+                    v.push(case(name, move |a| {
+                        if pre {
+                            a.add(edx, ebp)?;
+                        }
+                        if sbb {
+                            forms2!(a, sbb, form)
+                        } else {
+                            forms2!(a, adc, form)
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// Shifts by immediate counts (0, 1, up to the width less 1), each size and memory, then a
+/// condition.
+#[test]
+fn shifts() {
+    let mut v = Vec::new();
+    for op in 0..3 {
+        for (form, counts) in [
+            (0, &[0, 1, 2, 7, 16, 31][..]),
+            (1, &[1, 3, 15][..]),
+            (2, &[1, 4, 7][..]),
+            (3, &[1, 7][..]),
+            (4, &[1, 5, 31][..]),
+            (5, &[1, 6][..]),
+        ] {
+            for &n in counts {
+                for cc in [0, 2, 4, 8, 10, 12, 14, 16] {
+                    let name = format!("shift {op} form {form} n {n} cc {cc}");
+                    v.push(case(name, move |a| {
+                        macro_rules! sh {
+                            ($x:expr) => {
+                                match op {
+                                    0 => a.shl($x, n),
+                                    1 => a.shr($x, n),
+                                    _ => a.sar($x, n),
+                                }
+                            };
+                        }
+                        a.cmp(ebx, ecx)?;
+                        match form {
+                            0 => sh!(eax),
+                            1 => sh!(ax),
+                            2 => sh!(al),
+                            3 => sh!(bh),
+                            4 => sh!(dword_ptr(esi + 4)),
+                            _ => sh!(byte_ptr(edi + 3)),
+                        }?;
+                        if cc < 16 {
+                            let mut l = a.create_label();
+                            jcc(a, cc, l)?;
+                            a.lea(edx, dword_ptr(edx + 1))?;
+                            a.set_label(&mut l)?;
+                        }
+                        a.ret()
+                    }));
+                }
+            }
+        }
+    }
+    check(v, true);
+}
+
+/// imul's 2- and 3-operand forms; CF and OF from it, ZF and SF kept from the cmp before.
+#[test]
+fn imul() {
+    let mut v = Vec::new();
+    for form in 0..7 {
+        for cc in [0, 1, 2, 4, 8, 10, 12, 16] {
+            v.push(case(format!("imul form {form} cc {cc}"), move |a| {
+                a.cmp(ebx, ecx)?;
+                match form {
+                    0 => a.imul_2(eax, ebx),
+                    1 => a.imul_2(ax, bx),
+                    2 => a.imul_3(ecx, eax, -3i32),
+                    3 => a.imul_3(ecx, ebx, 0x1234_5678i32),
+                    4 => a.imul_3(cx, ax, 0x7f00i32),
+                    5 => a.imul_2(edx, dword_ptr(esi + 4)),
+                    _ => a.imul_3(ebp, dword_ptr(edi + 2), 100i32),
+                }?;
+                if cc < 16 {
+                    let mut l = a.create_label();
+                    jcc(a, cc, l)?;
+                    a.lea(edx, dword_ptr(edx + 1))?;
+                    a.set_label(&mut l)?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    check(v, true);
+}
+
+/// setcc and cmovcc on each condition, after a compare (fused) and after an add.
+#[test]
+fn setcc_cmov() {
+    let mut v = Vec::new();
+    for add in [false, true] {
+        for cc in 0..16usize {
+            v.push(case(format!("setcc/cmov add {add} cc {cc}"), move |a| {
+                if add {
+                    a.add(eax, ebx)?;
+                } else {
+                    a.cmp(eax, ebx)?;
+                }
+                let byte_regs = [
+                    cl, ch, dl, dh, cl, ch, dl, dh, cl, ch, dl, dh, cl, ch, dl, dh,
+                ];
+                match cc {
+                    0 => a.seto(byte_regs[cc]),
+                    1 => a.setno(byte_regs[cc]),
+                    2 => a.setb(byte_regs[cc]),
+                    3 => a.setae(byte_ptr(esi + 1)),
+                    4 => a.sete(byte_regs[cc]),
+                    5 => a.setne(byte_regs[cc]),
+                    6 => a.setbe(byte_regs[cc]),
+                    7 => a.seta(byte_ptr(edi + 7)),
+                    8 => a.sets(byte_regs[cc]),
+                    9 => a.setns(byte_regs[cc]),
+                    10 => a.setp(byte_regs[cc]),
+                    11 => a.setnp(byte_regs[cc]),
+                    12 => a.setl(byte_regs[cc]),
+                    13 => a.setge(byte_regs[cc]),
+                    14 => a.setle(byte_regs[cc]),
+                    _ => a.setg(byte_regs[cc]),
+                }?;
+                match cc {
+                    0 => a.cmovo(ebp, ebx),
+                    1 => a.cmovno(ebp, ebx),
+                    2 => a.cmovb(bp, bx),
+                    3 => a.cmovae(ebp, ebx),
+                    4 => a.cmove(ebp, ebx),
+                    5 => a.cmovne(bp, bx),
+                    6 => a.cmovbe(ebp, ebx),
+                    7 => a.cmova(ebp, ebx),
+                    8 => a.cmovs(ebp, ebx),
+                    9 => a.cmovns(ebp, ebx),
+                    10 => a.cmovp(ebp, ebx),
+                    11 => a.cmovnp(ebp, ebx),
+                    12 => a.cmovl(ebp, ebx),
+                    13 => a.cmovge(bp, bx),
+                    14 => a.cmovle(ebp, ebx),
+                    _ => a.cmovg(ebp, ebx),
+                }?;
+                a.ret()
+            }));
+        }
+    }
+    check(v, true);
+}
+
+/// xchg of registers, leave, cdq, cwde, nop.
+#[test]
+fn misc_ops() {
+    let v = vec![
+        case("xchg", |a| {
+            a.xchg(eax, ebx)?;
+            a.xchg(cl, ch)?;
+            a.xchg(dx, bx)?;
+            a.xchg(ah, al)?;
+            a.ret()
+        }),
+        case("frame", |a| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.sub(esp, 8i32)?;
+            a.mov(dword_ptr(ebp - 4), eax)?;
+            a.mov(ecx, dword_ptr(ebp - 4))?;
+            a.leave()?;
+            a.ret()
+        }),
+        case("cdq cwde nop", |a| {
+            a.cdq()?;
+            a.mov(ecx, edx)?;
+            a.mov(eax, ebx)?;
+            a.cwde()?;
+            a.nop()?;
+            a.cdq()?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
 }

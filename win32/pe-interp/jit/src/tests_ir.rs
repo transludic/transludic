@@ -123,6 +123,7 @@ fn op_bin_all() {
     use Bin::*;
     for b in [
         Add, Sub, And, Or, Xor, Shl, ShrU, ShrS, Eq, Ne, LtU, LtS, LeU, LeS, GtU, GtS, GeU, GeS,
+        Mul, MulHS,
     ] {
         both(
             &one(|o| push(o, Op::Bin(b, 0, 1)), 0),
@@ -341,7 +342,7 @@ fn op_call() {
 ///   0x100d: ret
 ///   0x1020: add eax, ecx
 ///   0x1022: cmp eax, 100
-///   0x1025: adc ebx, 0      (a fallback)
+///   0x1025: bsf ebx, eax    (a fallback)
 ///   0x1028: ret
 #[test]
 fn front_inline_loop() {
@@ -354,7 +355,7 @@ fn front_inline_loop() {
     put(0x100d, &[0xc3]);
     put(0x1020, &[0x01, 0xc8]);
     put(0x1022, &[0x83, 0xf8, 100]);
-    put(0x1025, &[0x83, 0xd3, 0x00]);
+    put(0x1025, &[0x0f, 0xbc, 0xd8]);
     put(0x1028, &[0xc3]);
     let read = |a: u32| {
         let mut b = [0u8; 15];
@@ -369,6 +370,6 @@ fn front_inline_loop() {
     // Blocks: the head, the callee, the continuation (and its loop back to the call).
     assert!(r.blocks.len() >= 3, "{} blocks", r.blocks.len());
     assert_eq!(r.frames.len(), 2, "one inline frame");
-    assert_eq!(st.fallbacks, 1, "adc is a fallback");
+    assert_eq!(st.fallbacks, 1, "bsf is a fallback");
     both(&r, "front_inline_loop");
 }
