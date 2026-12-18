@@ -154,13 +154,13 @@ fn crysis_absent_dll_probes_are_refused() {
     );
 }
 
+/// The own-module refusals keep to their module: DirectDrawCreate asked of kernel32 is
+/// GetProcAddress's generic miss ("no such builtin export"), not the any-module refusal of an
+/// absent DLL's function. Expected values: Windows' kernel32 has no DirectDrawCreate (127).
 #[test]
-fn set_thread_stack_guarantee_is_refused_as_on_xp() {
+fn own_module_refusals_stay_in_their_module() {
     crate::test_util::in_own_process(
-        concat!(
-            module_path!(),
-            "::set_thread_stack_guarantee_is_refused_as_on_xp"
-        ),
+        concat!(module_path!(), "::own_module_refusals_stay_in_their_module"),
         || {
             let mut ctx = crate::test_util::context();
             ctx.memory = runtime::Memory::leak_new(0x3_0000);
@@ -172,20 +172,23 @@ fn set_thread_stack_guarantee_is_refused_as_on_xp() {
                 k.dlls.load_library("kernel32.dll")
             };
             assert_ne!(k32, 0);
-            let name = "SetThreadStackGuarantee";
-            assert!(super::dll::REFUSED_PROCS.contains(&name));
-            let at = put(&mut ctx, 0x2_1000, name);
+            let at = put(&mut ctx, 0x2_1100, "DirectDrawCreate");
             set_last_error(0);
             assert_eq!(GetProcAddress(&mut ctx, k32, Ptr::new(at)), 0);
             assert_eq!(last_error(), 127);
-            assert_eq!(logged(name).map(|(k, _)| k), Some("missing-export"));
-            // The own-module refusals keep to their module: DirectDrawCreate asked of kernel32
-            // is the generic miss, not ddraw's refusal.
-            let at = put(&mut ctx, 0x2_1100, "DirectDrawCreate");
-            assert_eq!(GetProcAddress(&mut ctx, k32, Ptr::new(at)), 0);
-            assert!(!crate::faked::snapshot().iter().any(|(_, _, what, _)| {
-                what.contains("GetProcAddress(kernel32, DirectDrawCreate) where")
-            }));
+            let sites = crate::faked::snapshot();
+            let whats: Vec<&str> = sites
+                .iter()
+                .filter(|(_, area, what, _)| {
+                    *area == "kernel32" && what.contains("DirectDrawCreate")
+                })
+                .map(|(_, _, what, _)| *what)
+                .collect();
+            assert_eq!(
+                whats,
+                ["GetProcAddress(kernel32, DirectDrawCreate): no such builtin export, NULL"],
+                "{whats:?}"
+            );
         },
     );
 }

@@ -231,6 +231,63 @@ pub fn GetProcessTimes(
     true
 }
 
+/// Each thread's guaranteed stack bytes (Windows' TEB GuaranteedStackBytes, 0xf78 on x86), by
+/// thread id. Kept here rather than only in the TEB: the TEB model (thread.rs) is 0x218 bytes
+/// and a new thread's TEB page is zeroed only that far, so 0xf78 may hold an ended thread's
+/// bytes. Thread ids are never reused, so an ended thread's entry is never read again.
+static STACK_GUARANTEE: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+
+/// The TEB's GuaranteedStackBytes (x86 offset), written on every SetThreadStackGuarantee so the
+/// guest reads there what the call keeps.
+const TEB_GUARANTEED_STACK_BYTES: u32 = 0xf78;
+
+/// SetThreadStackGuarantee (Vista and later): the stack the running thread keeps for its
+/// stack-overflow handler. The request is rounded up to 4 KB; *StackSizeInBytes gets the
+/// previous guarantee (also on failure); a size that isn't below the thread's stack
+/// reservation fails with ERROR_INVALID_PARAMETER; the guarantee only ever grows. msvcr80's
+/// _resetstkoflw and MSVC 2005+ CRT startup call it.
+// Wine: dlls/kernelbase/thread.c SetThreadStackGuarantee. Wine compares with StackBase -
+// DeallocationStack (the whole reservation); here a thread's stack is all committed, so the
+// TEB's StackLimit is the reservation's bottom. Wine's 64-bit two-page minimum doesn't apply
+// to 32-bit code. The behaviour (rounding, the previous value written back even on failure, a
+// guarantee that never shrinks) is what Wine's kernel32/tests/thread.c test_SetThreadStackGuarantee
+// checks on Windows; the structure (a per-thread map mirrored into the TEB) is ours.
+// provenance: wine-informed dlls/kernelbase/thread.c SetThreadStackGuarantee
+#[win32_derive::dllexport]
+pub fn SetThreadStackGuarantee(ctx: &mut Context, StackSizeInBytes: u32) -> bool {
+    let requested = ctx.memory.read::<u32>(StackSizeInBytes);
+    let new_size = requested.wrapping_add(4095) & !4095;
+    let mut map = STACK_GUARANTEE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guarantee = map
+        .get_or_insert_with(HashMap::new)
+        .entry(ctx.thread_id)
+        .or_insert(0);
+    let prev = *guarantee;
+    ctx.memory.write::<u32>(StackSizeInBytes, prev);
+    let fs = ctx.cpu.regs.fs_base;
+    let reservation = if fs == 0 {
+        0
+    } else {
+        let base = ctx.memory.read::<u32>(fs.wrapping_add(4));
+        let limit = ctx.memory.read::<u32>(fs.wrapping_add(8));
+        base.wrapping_sub(limit)
+    };
+    let ok = new_size < reservation;
+    if ok && new_size > prev {
+        *guarantee = new_size;
+    }
+    if fs != 0 {
+        ctx.memory
+            .write::<u32>(fs.wrapping_add(TEB_GUARANTEED_STACK_BYTES), *guarantee);
+    }
+    if !ok {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+    }
+    ok
+}
+
 /// GetProcessId: the program's own id (GetCurrentProcessId) for its process handle; another
 /// handle isn't a process (ERROR_INVALID_HANDLE, 0). Wine: GetProcessId(GetCurrentProcess())
 /// is GetCurrentProcessId() (it was 1 here, another id than GetCurrentProcessId's).

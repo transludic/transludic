@@ -261,6 +261,8 @@ mod tests_rsrc_bounds;
 #[cfg(test)]
 mod tests_share;
 #[cfg(test)]
+mod tests_stack_guarantee;
+#[cfg(test)]
 mod tests_startupinfo;
 #[cfg(test)]
 mod tests_sweep;

@@ -705,8 +705,11 @@ pub const REFUSED_PROCS: &[&str] = &[
     // runtimes and vendor tools). Each game looks the DLL up with LoadLibrary first, which fails
     // (ERROR_MOD_NOT_FOUND), and does without; a layout that registers the module still gets NULL
     // here. CryRenderD3D9: CompressATI2.dll (ATI's texture compressor) and nvapi.dll (NVIDIA's
-    // SLI query); ATIMGPUD.DLL (ATI's multi-GPU count), which the game ships but the layout
-    // leaves out. CrySystem: VTuneApi.dll (-VTUNE), CryPhysicsGPU.dll (not in the demo).
+    // SLI query). CrySystem: VTuneApi.dll (-VTUNE), CryPhysicsGPU.dll (not in the demo).
+    // ATIMGPUD.DLL (ATI's multi-GPU count) is different: the game ships it in Bin32, so on
+    // Windows LoadLibrary finds it and AtiQueryMgpuCount runs. This refusal models the layout,
+    // which leaves it out (crysis.layout: an ATI driver query, with no ATI driver on the modelled
+    // system to answer it), so the renderer takes its path for a missing DLL, not Windows'.
     "CompressTextureATI",
     "DeCompressTextureATI",
     "DeleteDataATI",
@@ -719,12 +722,8 @@ pub const REFUSED_PROCS: &[&str] = &[
     // modules have neither (NULL on Windows too).
     "GetDLLHeap",
     "CryModuleGetAllocatedMemory",
-    // msvcr80's _resetstkoflw (after a stack overflow): Vista's kernel32 has it (Wine:
-    // dlls/kernelbase/thread.c SetThreadStackGuarantee); winapi doesn't, and the CRT takes its
-    // Windows XP path on NULL, as under pe-interp.
-    "SetThreadStackGuarantee",
     // fmodex's OpenAL output (openal32.dll, an optional runtime Windows doesn't ship; Wine dropped
-    // its openal32 thunk): the 62 names it looks up after a successful LoadLibrary.
+    // its openal32 thunk): the 67 names it looks up after a successful LoadLibrary.
     "alBufferData",
     "alDeleteBuffers",
     "alDeleteSources",
@@ -804,12 +803,14 @@ const REFUSED_IN_OWN_MODULE: &[&str] = &[
     "CreateDXGIFactory",
 ];
 
-/// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
-/// factories, dinput's DirectInputCreateA) that found nothing: one soft site per name
-/// ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
-/// it): every lookup is counted on that site, the first one logged. Returns whether the lookup
-/// was such a refusal (GetProcAddress's generic missing-export site is skipped then). A guest PE module, a handle that isn't a module, or
-/// another module asking for these names isn't this refusal.
+/// Log a builtin-module lookup of a REFUSED_PROCS name that found nothing: one soft site per
+/// name ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
+/// it), every lookup counted on that site and the first one logged. The REFUSED_IN_OWN_MODULE
+/// names are refusals only in their own module (ddraw's DirectDraw factories, dinput's
+/// DirectInputCreateA, d3d10's and dxgi's factories); another module asking for them is the
+/// generic miss. The other names are refused in any builtin module. Returns whether the lookup
+/// was such a refusal (GetProcAddress's generic missing-export site is skipped then). A guest PE
+/// module or a handle that isn't a module never gets here.
 pub fn note_refused(module: &str, name: &str) -> bool {
     if !REFUSED_PROCS.contains(&name) {
         return false;
@@ -845,24 +846,20 @@ pub fn note_refused(module: &str, name: &str) -> bool {
             "GetProcAddress(dxgi, CreateDXGIFactory) where the layout has no dynamic dxgi exports: NULL (no DXGI, as on Windows XP)"
         ),
         // The absent DLLs' functions (Crysis's vendor, profiler and OpenAL probes), wherever a
-        // layout made their module a builtin; Crytek's own module exports asked of a system
-        // module; Vista's SetThreadStackGuarantee.
+        // layout made their module a builtin, and Crytek's own module exports asked of a system
+        // module: a static site per REFUSED_PROCS name, so a lookup made every frame (CrySystem's
+        // memory statistics) costs an atomic add, not a format! and a map lookup.
         _ if !REFUSED_IN_OWN_MODULE.contains(&name) => {
-            if name == "SetThreadStackGuarantee" {
-                crate::faked::faked!(
-                    kind: "missing-export",
-                    "kernel32",
-                    "GetProcAddress(kernel32, SetThreadStackGuarantee): NULL, as on Windows XP (Vista and Wine have it; msvcr80 falls back)"
-                );
-            } else {
-                crate::faked::hit_dyn(
-                    "missing-export",
-                    "kernel32",
-                    &format!(
-                        "GetProcAddress({module}, {name}): a function of a DLL the modelled system doesn't have: NULL (the program does without it)"
-                    ),
-                );
-            }
+            static SITES: crate::faked::Sites<{ REFUSED_PROCS.len() }> = crate::faked::Sites::new();
+            let i = REFUSED_PROCS
+                .iter()
+                .position(|&n| n == name)
+                .unwrap_or(usize::MAX);
+            SITES.hit(i, "missing-export", "kernel32", || {
+                format!(
+                    "GetProcAddress({module}, {name}): a function of a DLL the modelled system doesn't have: NULL (the program does without it)"
+                )
+            });
         }
         _ => return false,
     }
