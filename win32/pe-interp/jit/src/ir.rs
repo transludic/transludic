@@ -190,6 +190,8 @@ pub const S_AT: u32 = 60;
 pub const S_COUNT: u32 = 64;
 pub const S_FRAME: u32 = 68;
 pub const S_NEXT: u32 = 72;
+/// The JIT's poll countdown at the exit (the back edges taken are the start value less this).
+pub const S_POLL: u32 = 76;
 pub const STATE_SIZE: u32 = 128;
 
 /// The state struct offset of block parameter k.

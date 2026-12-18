@@ -32,7 +32,8 @@ pub struct Options {
     pub shared: bool,
     /// Call "log" before each store (the difftest undoes them).
     pub log_stores: bool,
-    /// Back edges taken inside a region before it exits to let the host poll.
+    /// Back edges taken inside a region before it exits to let the host poll (front.rs
+    /// EXIT_POLL); every exit reports the countdown left (S_POLL).
     pub poll: u32,
 }
 
@@ -121,6 +122,7 @@ impl Fx<'_> {
             s.i(I::I32Const(count));
             s.i(I::I32Add);
         });
+        self.store_state(S_POLL, |s| s.i(I::LocalGet(L_POLL)));
         for (off, val) in [
             (S_KIND, x.kind),
             (S_AT, x.at),
@@ -292,6 +294,7 @@ impl Fx<'_> {
                     });
                     let fr = *frame as i32;
                     self.store_state(S_FRAME, |s| s.i(I::I32Const(fr)));
+                    self.store_state(S_POLL, |s| s.i(I::LocalGet(L_POLL)));
                     self.store_state(S_KIND, |s| s.i(I::I32Const(EXIT_FLOW as i32)));
                     self.i(I::I32Const(0));
                     self.i(I::Return);

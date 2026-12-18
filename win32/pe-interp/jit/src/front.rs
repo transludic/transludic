@@ -28,6 +28,13 @@ pub const MAX_BLOCKS: usize = 48;
 pub const MAX_INSTRS: usize = 768;
 pub const MAX_DEPTH: usize = 3;
 /// Exit kind of a back edge's poll (the host reports it as the jump, counting the back edges).
+///
+/// A back edge is what the interpreter counts as one (`body`: a jump whose target is at or before
+/// the jump): a `jcc`/`jmp` edge staying in the region with `target <= at`. Exactly those poll,
+/// so the region's back-edge count, and where the host may serve an interrupt, are the
+/// interpreter's. Every cycle of a region has one: match each inline call with its `ret`, and the
+/// edges left at the cycle's outermost frame are jumps, fall-throughs and call-to-continuation
+/// steps, of which only a jump can go back.
 pub const EXIT_POLL: u32 = 5;
 
 /// The flags the IR models (iced's bit numbering), for liveness.
@@ -290,16 +297,16 @@ fn liveness(f: &Formed) -> Vec<u32> {
             (*x, *y) = (u, d);
         }
     }
-    let succs: Vec<(Vec<usize>, bool)> = (0..n).map(|bi| f.succ(bi)).collect();
+    let succs: Vec<(Vec<(usize, bool)>, bool)> = (0..n).map(|bi| f.succ(bi)).collect();
     let mut live = vec![0u32; n];
     loop {
         let mut changed = false;
         for bi in (0..n).rev() {
             let (ss, exits) = &succs[bi];
             let mut out = if *exits { TRACKED } else { 0 };
-            for &s in ss {
+            for &(s, polls) in ss {
                 // A back edge may poll: its exit needs the flags.
-                out |= if s <= bi { TRACKED } else { live[s] };
+                out |= if polls { TRACKED } else { live[s] };
             }
             let v = used[bi] | (out & !def[bi]);
             if v != live[bi] {
@@ -318,8 +325,9 @@ impl Formed {
         self.index.get(&(pc, frame)).copied()
     }
 
-    /// Block `bi`'s successors in the region, and whether it may also leave the region.
-    fn succ(&self, bi: usize) -> (Vec<usize>, bool) {
+    /// Block `bi`'s successors in the region (and whether that edge is a back edge, which
+    /// polls), and whether it may also leave the region.
+    fn succ(&self, bi: usize) -> (Vec<(usize, bool)>, bool) {
         let Some(b) = self.blocks.get(bi) else {
             return (Vec::new(), true);
         };
@@ -329,25 +337,29 @@ impl Formed {
             .filter(|_| b.to > b.from);
         let mut v = Vec::new();
         let mut exits = false;
-        let mut add = |s: Option<usize>| match s {
-            Some(s) => v.push(s),
+        let mut add = |s: Option<usize>, polls: bool| match s {
+            Some(s) => v.push((s, polls)),
             None => exits = true,
         };
         match (b.end, last) {
             (End::Jcc, Some(l)) => {
-                add(self.block_of(l.near_branch32(), b.frame));
-                add(self.block_of(l.next_ip32(), b.frame));
+                let t = l.near_branch32();
+                add(self.block_of(t, b.frame), is_back(t, l.ip32()));
+                add(self.block_of(l.next_ip32(), b.frame), false);
             }
-            (End::Jmp, Some(l)) => add(self.block_of(l.near_branch32(), b.frame)),
-            (End::Call, Some(l)) => add(self.callee(b.frame, l)),
+            (End::Jmp, Some(l)) => {
+                let t = l.near_branch32();
+                add(self.block_of(t, b.frame), is_back(t, l.ip32()));
+            }
+            (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
             (End::Ret, Some(_)) => {
                 // A mismatched return address leaves.
-                add(None);
+                add(None, false);
                 if let Some(s) = self.continuation(b.frame) {
-                    add(Some(s));
+                    add(Some(s), false);
                 }
             }
-            _ => add(None),
+            _ => add(None, false),
         }
         (v, exits)
     }
@@ -626,11 +638,12 @@ impl Fe<'_> {
         }
     }
 
-    /// The edge to guest `pc` in `frame` (a block of the region, or out with `kind`).
+    /// The edge to guest `pc` in `frame` (a block of the region, or out with `kind`). A jump
+    /// (`kind` EXIT_JUMP) back to `at` or before polls (see EXIT_POLL).
     fn target(&mut self, pc: u32, frame: u32, kind: u32, at: u32, count: u32) -> Target {
         match self.f.block_of(pc, frame) {
             Some(to) => {
-                let poll = (to <= self.bi).then(|| {
+                let poll = (kind == EXIT_JUMP && is_back(pc, at)).then(|| {
                     let t = self.c(pc);
                     Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
                 });
@@ -1133,6 +1146,11 @@ pub struct Stats {
     pub lowered: u32,
     pub fallbacks: u32,
     pub ops: u32,
+}
+
+/// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
+fn is_back(target: u32, at: u32) -> bool {
+    target <= at
 }
 
 fn is_high_byte(r: Register) -> bool {

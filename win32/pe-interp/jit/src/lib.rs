@@ -21,6 +21,8 @@ pub mod llvm;
 pub mod wasm;
 
 #[cfg(test)]
+mod tests_exec;
+#[cfg(test)]
 mod tests_ir;
 
 use std::cell::RefCell;
@@ -240,6 +242,10 @@ struct Jit {
     fast: Vec<(u32, u32)>,
     regions: Vec<Compiled>,
     pending: Vec<u32>,
+    /// Compile with the difftest's store log (THESEUS_JIT=2; the tests set it).
+    log_stores: bool,
+    /// The back edges the last `exec` counted (`back_edges`), for the difftest.
+    back: u32,
 }
 
 thread_local! {
@@ -349,6 +355,8 @@ impl Jit {
             fast: vec![(0, 0); FAST],
             regions: Vec::new(),
             pending: Vec::new(),
+            log_stores: MODE.load(Relaxed) == 2,
+            back: 0,
         }
     }
 
@@ -375,7 +383,7 @@ impl Jit {
         if formed.is_empty() {
             return;
         }
-        let difftest = MODE.load(Relaxed) == 2;
+        let difftest = self.log_stores;
         let opts = wasm::Options {
             guest_off: 0,
             shared: false,
@@ -528,17 +536,27 @@ impl Jit {
             rd(ir::S_FRAME),
             rd(ir::S_NEXT),
         );
+        // The back edges the region took (each counts the poll countdown down; front.rs
+        // EXIT_POLL). A poll's own edge is left to `body`, which counts it as the interpreter
+        // would and may serve an interrupt there.
+        let mut taken = POLL.load(Relaxed).max(1).saturating_sub(rd(ir::S_POLL));
+        if kind == front::EXIT_POLL {
+            taken = taken.saturating_sub(1);
+        }
+        if taken > 0 {
+            back_edges(taken);
+        }
+        self.back = taken;
         r.execs.store(r.execs.load(Relaxed) + 1, Relaxed);
         r.count.store(r.count.load(Relaxed) + count as u64, Relaxed);
         let (at, next, flow) = match kind {
             ir::EXIT_NEXT => (at, res, Flow::Next),
             ir::EXIT_JUMP => (at, 0, Flow::Jump(res)),
             front::EXIT_POLL => {
-                // A back edge: `body` counts one and may serve an interrupt there (it checks
-                // `target <= at`); the others the region took are counted here.
+                // A back edge (`res <= at`): `body` counts it and may serve an interrupt there;
+                // the others the region took are counted here.
                 POLLS.fetch_add(1, Relaxed);
-                back_edges(POLL.load(Relaxed).saturating_sub(1));
-                (at.max(res), 0, Flow::Jump(res))
+                (at, 0, Flow::Jump(res))
             }
             ir::EXIT_CALL => (at, next, Flow::Call(res)),
             ir::EXIT_RET => (at, 0, Flow::Ret(res)),
@@ -733,6 +751,24 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
         DIFF_SKIP.fetch_add(1, Relaxed);
         return j.exec(ctx, i);
     }
+    let (x, bad) = diff_run(j, ctx, i);
+    if !bad.is_empty() {
+        let n = DIFF_BAD.fetch_add(1, Relaxed);
+        if n < 20 {
+            eprintln!(
+                "jit difftest MISMATCH region {:#x} ({} instrs): {}",
+                j.regions[i].pc,
+                x.0.instrs,
+                bad.join("; ")
+            );
+        }
+    }
+    x
+}
+
+/// Region `i` in the JIT, undone, then the interpreter for as many instructions: the JIT's exit
+/// (the interpreter's state is what carries on) and what differed.
+fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<String>) {
     let cpu0 = ctx.cpu.clone();
     // 1. The JIT, its stores (and its fallbacks' writes) logged.
     j.store.data_mut().log = Some(Vec::new());
@@ -751,6 +787,8 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
     let mut pc = j.regions[i].pc;
     let mut last: Option<(u32, Flow)> = None;
     let mut diverged = None;
+    // The back edges `body` would have counted before the exit (the exit's own is `body`'s).
+    let mut back = 0u32;
     for step in 0..x.instrs {
         let bytes = ctx.memory.read::<[u8; 15]>(pc);
         let mut d =
@@ -765,7 +803,13 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
         let flow = step_instr(ctx, &ins);
         match flow {
             Flow::Next => pc = next,
-            Flow::Jump(t) | Flow::Ret(t) => pc = t,
+            Flow::Jump(t) => {
+                if t <= ins.ip32() && step + 1 < x.instrs {
+                    back += 1;
+                }
+                pc = t;
+            }
+            Flow::Ret(t) => pc = t,
             Flow::Call(t) => {
                 if step + 1 < x.instrs {
                     // The region ran the call inline: the push it made.
@@ -799,6 +843,9 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
             ctx.cpu.flags.bits()
         ));
     }
+    if back != j.back {
+        bad.push(format!("back edges jit {} interp {back}", j.back));
+    }
     let got = flow_key(x.next, &x.flow);
     let want = last.as_ref().map(|(n, f)| flow_key(*n, f));
     if Some(got) != want {
@@ -829,18 +876,7 @@ fn difftest(j: &mut Jit, ctx: &mut Context, i: usize) -> (BlockExit, u32) {
         diffs.sort_unstable();
         bad.push(format!("{} bytes differ from {:#x}", diffs.len(), diffs[0]));
     }
-    if !bad.is_empty() {
-        let n = DIFF_BAD.fetch_add(1, Relaxed);
-        if n < 20 {
-            eprintln!(
-                "jit difftest MISMATCH region {:#x} ({} instrs): {}",
-                j.regions[i].pc,
-                x.instrs,
-                bad.join("; ")
-            );
-        }
-    }
-    (x, frame)
+    ((x, frame), bad)
 }
 
 // ---- Report.
