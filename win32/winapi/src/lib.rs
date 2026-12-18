@@ -126,6 +126,9 @@ pub mod shell32;
 pub mod shelllink;
 pub mod shfolder;
 pub mod shlwapi;
+pub(crate) mod stall;
+#[cfg(test)]
+mod stall_tests;
 pub mod starcraft;
 pub mod storm;
 pub(crate) mod stuck;
