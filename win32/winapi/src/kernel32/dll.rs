@@ -701,6 +701,107 @@ pub const REFUSED_PROCS: &[&str] = &[
     // exists, LoadLibrary fails with ERROR_MOD_NOT_FOUND and the game stays on Direct3D 9.
     "D3D10CreateDevice",
     "CreateDXGIFactory",
+    // Crysis's probes of DLLs that aren't on the modelled system (Windows without the optional
+    // runtimes and vendor tools). Each game looks the DLL up with LoadLibrary first, which fails
+    // (ERROR_MOD_NOT_FOUND), and does without; a layout that registers the module still gets NULL
+    // here. CryRenderD3D9: CompressATI2.dll (ATI's texture compressor) and nvapi.dll (NVIDIA's
+    // SLI query); ATIMGPUD.DLL (ATI's multi-GPU count), which the game ships but the layout
+    // leaves out. CrySystem: VTuneApi.dll (-VTUNE), CryPhysicsGPU.dll (not in the demo).
+    "CompressTextureATI",
+    "DeCompressTextureATI",
+    "DeleteDataATI",
+    "nvapi_QueryInterface",
+    "AtiQueryMgpuCount",
+    "VTPause",
+    "VTResume",
+    "CreateGPUPhysics",
+    // CrySystem's memory statistics ask every loaded module for Crytek's own exports; system
+    // modules have neither (NULL on Windows too).
+    "GetDLLHeap",
+    "CryModuleGetAllocatedMemory",
+    // msvcr80's _resetstkoflw (after a stack overflow): Vista's kernel32 has it (Wine:
+    // dlls/kernelbase/thread.c SetThreadStackGuarantee); winapi doesn't, and the CRT takes its
+    // Windows XP path on NULL, as under pe-interp.
+    "SetThreadStackGuarantee",
+    // fmodex's OpenAL output (openal32.dll, an optional runtime Windows doesn't ship; Wine dropped
+    // its openal32 thunk): the 62 names it looks up after a successful LoadLibrary.
+    "alBufferData",
+    "alDeleteBuffers",
+    "alDeleteSources",
+    "alDisable",
+    "alDistanceModel",
+    "alDopplerFactor",
+    "alDopplerVelocity",
+    "alEnable",
+    "alGenBuffers",
+    "alGenSources",
+    "alGetBoolean",
+    "alGetBooleanv",
+    "alGetBufferf",
+    "alGetBufferi",
+    "alGetDouble",
+    "alGetDoublev",
+    "alGetEnumValue",
+    "alGetError",
+    "alGetFloat",
+    "alGetFloatv",
+    "alGetInteger",
+    "alGetIntegerv",
+    "alGetListener3f",
+    "alGetListenerf",
+    "alGetListenerfv",
+    "alGetListeneri",
+    "alGetProcAddress",
+    "alGetSourcef",
+    "alGetSourcefv",
+    "alGetSourcei",
+    "alGetString",
+    "alIsBuffer",
+    "alIsEnabled",
+    "alIsExtensionPresent",
+    "alIsSource",
+    "alListener3f",
+    "alListenerf",
+    "alListenerfv",
+    "alListeneri",
+    "alSource3f",
+    "alSourcePause",
+    "alSourcePausev",
+    "alSourcePlay",
+    "alSourcePlayv",
+    "alSourceQueueBuffers",
+    "alSourceStop",
+    "alSourceStopv",
+    "alSourceUnqueueBuffers",
+    "alSourcef",
+    "alSourcefv",
+    "alSourcei",
+    "alSpeedOfSound",
+    "alcCloseDevice",
+    "alcCreateContext",
+    "alcDestroyContext",
+    "alcGetContextsDevice",
+    "alcGetCurrentContext",
+    "alcGetEnumValue",
+    "alcGetError",
+    "alcGetIntegerv",
+    "alcGetProcAddress",
+    "alcGetString",
+    "alcIsExtensionPresent",
+    "alcMakeContextCurrent",
+    "alcOpenDevice",
+    "alcProcessContext",
+    "alcSuspendContext",
+];
+
+/// The REFUSED_PROCS names refused only in their own module (the first five): another module
+/// asking for them isn't the refusal. The others are refused in any builtin module.
+const REFUSED_IN_OWN_MODULE: &[&str] = &[
+    "DirectDrawCreate",
+    "DirectDrawEnumerateA",
+    "DirectInputCreateA",
+    "D3D10CreateDevice",
+    "CreateDXGIFactory",
 ];
 
 /// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
@@ -743,6 +844,26 @@ pub fn note_refused(module: &str, name: &str) -> bool {
             "kernel32",
             "GetProcAddress(dxgi, CreateDXGIFactory) where the layout has no dynamic dxgi exports: NULL (no DXGI, as on Windows XP)"
         ),
+        // The absent DLLs' functions (Crysis's vendor, profiler and OpenAL probes), wherever a
+        // layout made their module a builtin; Crytek's own module exports asked of a system
+        // module; Vista's SetThreadStackGuarantee.
+        _ if !REFUSED_IN_OWN_MODULE.contains(&name) => {
+            if name == "SetThreadStackGuarantee" {
+                crate::faked::faked!(
+                    kind: "missing-export",
+                    "kernel32",
+                    "GetProcAddress(kernel32, SetThreadStackGuarantee): NULL, as on Windows XP (Vista and Wine have it; msvcr80 falls back)"
+                );
+            } else {
+                crate::faked::hit_dyn(
+                    "missing-export",
+                    "kernel32",
+                    &format!(
+                        "GetProcAddress({module}, {name}): a function of a DLL the modelled system doesn't have: NULL (the program does without it)"
+                    ),
+                );
+            }
+        }
         _ => return false,
     }
     true

@@ -171,6 +171,8 @@ mod tests_cpvol;
 #[cfg(test)]
 mod tests_critsec_debug;
 #[cfg(test)]
+mod tests_crys_refused;
+#[cfg(test)]
 mod tests_crysis_k32;
 #[cfg(test)]
 mod tests_datafile;
