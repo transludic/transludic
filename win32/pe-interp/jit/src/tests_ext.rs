@@ -252,3 +252,24 @@ fn ext_declines_a_builtin_that_called_back() {
     assert_eq!((flow, frame, va, n), ((JUMP, BCALLS), 1, 10, 2));
     assert_eq!(EXT_RUNS.load(Relaxed), runs + 1);
 }
+
+#[test]
+fn ext_declines_under_the_difftest() {
+    let _serial = crate::tests_exec::serial();
+    let (mut ctx, mut j, i) = setup();
+    let runs = EXT_RUNS.load(Relaxed);
+    /// MODE back to what it was, also when an assert fails.
+    struct Mode(u32);
+    impl Drop for Mode {
+        fn drop(&mut self) {
+            crate::MODE.store(self.0, Relaxed);
+        }
+    }
+    let _mode = Mode(crate::MODE.swap(2, Relaxed));
+    // THESEUS_JIT=2 replays a region in the interpreter and can't undo a builtin: the thunk's
+    // jump leaves from the inline frame, as for guest code, and the builtin doesn't run.
+    let (flow, frame, va, vb, n) = run(&mut ctx, &mut j, i, B77);
+    assert_eq!((flow, frame, va, vb, n), ((JUMP, B77), 1, 10, 0, 2));
+    assert_eq!(ctx.cpu.regs.esp, STACK - 4);
+    assert_eq!(EXT_RUNS.load(Relaxed), runs);
+}
