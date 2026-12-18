@@ -123,6 +123,21 @@ impl Window {
             .any(|&w| w == 0 || super::wnd::root_window(w) == host)
     }
 
+    /// A frame rendered elsewhere was presented but not read back (`present_unread`): it counts
+    /// as `show_pixels` counts one, with nothing to dump or show.
+    fn count_unread_frame(&mut self) {
+        if self.width == 0 || self.height == 0 || self.pixels.is_none() {
+            return;
+        }
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "THESEUS_HEADLESS: a Direct3D/OpenGL frame nothing looks at (no THESEUS_SHOT_DIR dump, script pixel wait, bot or THESEUS_FRAME_STATS) isn't read back into the window's pixels; GDI reads of the window see the last one that was"
+        );
+        dump_frame(self.width, self.height, || None);
+        crate::idle::progress(crate::idle::Progress::Frame);
+    }
+
     /// Show the window's pixels: GDI's, or a frame rendered elsewhere (present_rgba_bottom_up,
     /// natively), which is the screen's content even over a DirectDraw primary.
     fn show_pixels(&mut self, ctx: &mut Context) {
@@ -301,6 +316,57 @@ fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
     }
 }
 
+/// Whether frame `n` is one THESEUS_SHOT_DIR dumps: every THESEUS_SHOT_EVERY-th (default 250).
+fn is_shot(n: u64) -> bool {
+    let every: u64 = envvar::var("THESEUS_SHOT_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
+    n.checked_rem(every) == Some(0)
+}
+
+/// THESEUS_FRAME_STATS=1: every frame's share of near-white and of black pixels, logged when
+/// most of it is white (looking for flashes).
+fn frame_stats() -> bool {
+    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STATS.get_or_init(|| envvar::var_os("THESEUS_FRAME_STATS").is_some())
+}
+
+/// Natively, at a present whose frame is read back a frame late (opengl32 render.rs
+/// read_frame_late): whether its pixels will be wanted when it is shown, at the next present.
+/// Always with a window to show them in. Headless (THESEUS_HEADLESS: the host makes no window
+/// and shows nothing), only for what looks at them: the test bots, THESEUS_FRAME_STATS, a
+/// THESEUS_INPUT script that waits or will wait for a pixel, and THESEUS_SHOT_DIR's dumps. A
+/// frame presented now is shown as frame FRAMES (the first) or FRAMES + 1; one more frame of
+/// margin covers a frame shown elsewhere meanwhile (GDI, DirectDraw). Issue 2200: reading
+/// back and copying every frame headless cost Crysis 10-15% of its main thread.
+pub(crate) fn frame_pixels_wanted() -> bool {
+    if !host::env_var("THESEUS_HEADLESS").is_some_and(|v| !v.is_empty())
+        || crate::bot::on()
+        || frame_stats()
+        || super::script::pixels_wanted_ahead()
+    {
+        return true;
+    }
+    if envvar::var_os("THESEUS_SHOT_DIR").is_none() {
+        return false;
+    }
+    let n = super::script::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    (n..=n.saturating_add(2)).any(is_shot)
+}
+
+/// A frame presented natively but not read back (`frame_pixels_wanted` said no): counted as
+/// `present_rgba_bottom_up` counts one (THESEUS_EXIT_AFTER_FRAMES, the script's frame steps,
+/// the idle detector), without its pixels. Only headless, where nothing is shown: the window's
+/// pixels keep the last frame read back, which GDI reads of the window see (faked).
+pub fn present_unread(ctx: &mut Context) {
+    let w = state().window.borrow();
+    let Some(window) = w.as_ref() else { return };
+    let mut window = window.borrow_mut();
+    window.ensure_pixels(ctx);
+    window.count_unread_frame();
+}
+
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
 /// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
 /// `rgba` is only called for a frame that is dumped (8-bit surfaces reach the host as indices).
@@ -341,15 +407,8 @@ pub(crate) fn dump_frame<'a>(
         return;
     }
     let dir = envvar::var("THESEUS_SHOT_DIR").ok();
-    let every = envvar::var("THESEUS_SHOT_EVERY")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(250);
-    let shot = dir.is_some() && n % every == 0;
-    // THESEUS_FRAME_STATS=1: every frame's share of near-white and of black pixels, logged when
-    // most of it is white (looking for flashes).
-    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let stats = *STATS.get_or_init(|| envvar::var_os("THESEUS_FRAME_STATS").is_some());
+    let shot = dir.is_some() && is_shot(n);
+    let stats = frame_stats();
     if !shot && probe.is_none() && !stats {
         return;
     }

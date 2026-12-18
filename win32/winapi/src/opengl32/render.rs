@@ -193,6 +193,18 @@ pub enum ColorBuffer {
     None,
 }
 
+/// What `Renderer::read_frame_late` gave: the frame presented before this one.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Late {
+    /// None: this is the first frame.
+    First,
+    /// Presented at this size but not read back: nothing wanted its pixels.
+    Unread(u32, u32),
+    /// Read back, at this size.
+    Read(u32, u32),
+}
+
 /// Natively, frames are read back a frame late (see Renderer::read_frame_late).
 #[cfg(not(target_family = "wasm"))]
 struct Readback {
@@ -201,6 +213,11 @@ struct Readback {
     size: usize,
     /// The size of the frame in `pbo`, if its copy was started.
     pending: Option<(u32, u32)>,
+    /// The size of the frame presented last, read back or not (None before the first).
+    last: Option<(u32, u32)>,
+    /// Tests: the copies into `pbo` started.
+    #[cfg(test)]
+    copies: u32,
     /// THESEUS_READBACK=sync: read each frame back at once instead (waiting for the GPU to
     /// finish it).
     sync: bool,
@@ -312,6 +329,9 @@ impl Renderer {
                 pbo: gl.create_buffer()?,
                 size: 0,
                 pending: None,
+                last: None,
+                #[cfg(test)]
+                copies: 0,
                 sync: host::env_var("THESEUS_READBACK").as_deref() == Some("sync"),
             };
             Ok(Renderer {
@@ -920,18 +940,29 @@ impl Renderer {
         }
     }
 
-    /// Natively, the previous frame as RGBA rows, bottom row first, and its size (None for the
-    /// first). A frame read back at once makes the CPU wait until the GPU has drawn it, so the
-    /// two never work at the same time: instead this frame's copy into a pixel buffer starts
-    /// here, and is collected at the next call, long after the GPU finished it (one frame of
-    /// latency).
+    /// Natively, the previous frame as RGBA rows, bottom row first, and its size. A frame read
+    /// back at once makes the CPU wait until the GPU has drawn it, so the two never work at the
+    /// same time: instead this frame's copy into a pixel buffer starts here, and is collected
+    /// at the next call, long after the GPU finished it (one frame of latency). Only a frame
+    /// whose pixels are `wanted` (by the time the next call collects it) is copied: the others
+    /// come back `Unread` (issue 2200: headless, Crysis spent 10-15% of its main thread reading
+    /// back and copying frames nobody looked at; user32 frame_pixels_wanted).
     #[cfg(not(target_family = "wasm"))]
-    pub fn read_frame_late(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+    pub fn read_frame_late(&mut self, out: &mut Vec<u8>, wanted: bool) -> Late {
         let shown = self.shown();
         if self.readback.sync {
             out.resize((self.width * self.height * 4) as usize, 0);
             self.read_rect_of(shown, 0, 0, self.width as i32, self.height as i32, out);
-            return Some((self.width, self.height));
+            return Late::Read(self.width, self.height);
+        }
+        let late = match self.readback.last.replace((self.width, self.height)) {
+            Some((w, h)) => Late::Unread(w, h),
+            None => Late::First,
+        };
+        if self.readback.pending.is_none() && !wanted {
+            // Nothing to collect or start; the frame's commands still go to the GPU now.
+            unsafe { self.gl.flush() };
+            return late;
         }
         // The window shows frames at the program's size (its pixels are in guest memory, see
         // user32): drawn at a higher scale, they are downsampled first. (The browser's canvas
@@ -941,10 +972,10 @@ impl Renderer {
         }
         let gl = &self.gl;
         let rb = &mut self.readback;
-        let mut got = None;
+        let mut got = late;
         unsafe {
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(rb.pbo));
-            if let Some((w, h)) = rb.pending {
+            if let Some((w, h)) = rb.pending.take() {
                 out.resize((w * h * 4) as usize, 0);
                 // GLES has no glGetBufferSubData.
                 let p = gl.map_buffer_range(
@@ -957,30 +988,42 @@ impl Renderer {
                     std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), out.len());
                 }
                 gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
-                got = Some((w, h));
+                got = Late::Read(w, h);
             }
-            let size = (self.width * self.height * 4) as usize;
-            if size != rb.size {
-                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, size as i32, glow::STREAM_READ);
-                rb.size = size;
+            if wanted {
+                let size = (self.width * self.height * 4) as usize;
+                if size != rb.size {
+                    gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, size as i32, glow::STREAM_READ);
+                    rb.size = size;
+                }
+                let (w, h) = (self.width as i32, self.height as i32);
+                gl.read_pixels(
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::BufferOffset(0),
+                );
+                rb.pending = Some((self.width, self.height));
+                #[cfg(test)]
+                {
+                    rb.copies += 1;
+                }
             }
-            let (w, h) = (self.width as i32, self.height as i32);
-            gl.read_pixels(
-                0,
-                0,
-                w,
-                h,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::BufferOffset(0),
-            );
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
             // Send the copy on its own, so collecting it waits for nothing drawn after it.
             gl.flush();
         }
-        rb.pending = Some((self.width, self.height));
         self.done_reading();
         got
+    }
+
+    /// Tests: the frame copies `read_frame_late` started.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub fn readback_copies(&self) -> u32 {
+        self.readback.copies
     }
 
     /// A rectangle of what is drawn so far, in the program's pixels, as RGBA rows, bottom row
@@ -1024,3 +1067,6 @@ impl Renderer {
         self.done_reading();
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests_readback_late;

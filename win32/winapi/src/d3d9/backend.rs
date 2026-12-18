@@ -3857,9 +3857,19 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
 /// shows, and show it (natively the frame before, read back without waiting).
 /// A frame read back for the window (native), shown with `show` once the device state is
 /// unlocked: showing it may hand the turn to another guest thread (gil.rs).
-pub type Frame = Option<(Vec<u8>, u32, u32)>;
+pub enum Frame {
+    /// Nothing to show (in the browser, or the first frame natively).
+    None,
+    /// A frame presented but not read back: nothing wanted its pixels (headless; user32
+    /// frame_pixels_wanted). It still counts as shown.
+    Unread,
+    /// RGBA rows, bottom row first, and the size.
+    Pixels(Vec<u8>, u32, u32),
+}
 
 pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+    #[cfg(not(target_family = "wasm"))]
+    let wanted = crate::user32::frame_pixels_wanted();
     let frame = with(ctx, |b| {
         b.count_frame();
         // A program that changed resolution (Reset, then MoveWindow to the new size): frames
@@ -3894,31 +3904,39 @@ pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
         #[cfg(target_family = "wasm")]
         {
             b.r.present();
-            None::<(Vec<u8>, u32, u32)>
+            Some(Frame::None)
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            use crate::opengl32::render::Late;
             let mut frame = std::mem::take(&mut b.frame);
-            match b.r.read_frame_late(&mut frame) {
-                Some((w, h)) => Some((frame, w, h)),
-                None => {
+            Some(match b.r.read_frame_late(&mut frame, wanted) {
+                Late::Read(w, h) => Frame::Pixels(frame, w, h),
+                late => {
                     b.frame = frame;
-                    None
+                    match late {
+                        Late::Unread(..) => Frame::Unread,
+                        _ => Frame::None,
+                    }
                 }
-            }
+            })
         }
     })
     .flatten();
-    frame
+    frame.unwrap_or(Frame::None)
 }
 
 /// Show a frame `present` returned (no lock may be held).
 pub fn show(ctx: &mut Context, frame: Frame) {
-    if let Some((frame, w, h)) = frame {
-        crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
-        let mut g = BACKEND.lock().unwrap();
-        if let Some(b) = g.as_mut() {
-            b.frame = frame;
+    match frame {
+        Frame::None => {}
+        Frame::Unread => crate::user32::present_unread(ctx),
+        Frame::Pixels(frame, w, h) => {
+            crate::user32::present_rgba_bottom_up(ctx, &frame, w, h);
+            let mut g = BACKEND.lock().unwrap();
+            if let Some(b) = g.as_mut() {
+                b.frame = frame;
+            }
         }
     }
 }
