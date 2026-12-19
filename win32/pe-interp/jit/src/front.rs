@@ -1459,7 +1459,7 @@ impl Fe<'_> {
                 let dl: Vec<V> = (0..n).map(|l| self.xget(d, l)).collect();
                 // punpckl*'s MMX memory form reads 32 bits (runtime interp_isa.rs mget_low).
                 let sn = match c {
-                    Punpcklwd_mm_mmm32 | Punpckldq_mm_mmm32 => 1,
+                    Punpcklbw_mm_mmm32 | Punpcklwd_mm_mmm32 | Punpckldq_mm_mmm32 => 1,
                     _ if i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8 => 0,
                     _ => n,
                 };
@@ -1515,6 +1515,26 @@ impl Fe<'_> {
                     let hi = f.bin(op, ah, bh);
                     let lo = f.bin(op, a, b);
                     let lo = f.binc(Bin::And, lo, 0xffff);
+                    f.bin(Bin::Or, hi, lo)
+                })
+            }
+            // Signed words, saturating at -0x8000 and 0x7fff: each pair sign-extended, so the sum
+            // or difference can't overflow 32 bits, then clamped (`sat16`).
+            Paddsw_mm_mmm64 | Paddsw_xmm_xmmm128 | Psubsw_mm_mmm64 | Psubsw_xmm_xmmm128 => {
+                let op = if matches!(c, Paddsw_mm_mmm64 | Paddsw_xmm_xmmm128) {
+                    Bin::Add
+                } else {
+                    Bin::Sub
+                };
+                each(self, &|f, a, b| {
+                    let (al, bl) = (f.binc(Bin::Shl, a, 16), f.binc(Bin::Shl, b, 16));
+                    let (al, bl) = (f.binc(Bin::ShrS, al, 16), f.binc(Bin::ShrS, bl, 16));
+                    let lo = f.bin(op, al, bl);
+                    let lo = f.sat16(lo);
+                    let (ah, bh) = (f.binc(Bin::ShrS, a, 16), f.binc(Bin::ShrS, b, 16));
+                    let hi = f.bin(op, ah, bh);
+                    let hi = f.sat16(hi);
+                    let hi = f.binc(Bin::Shl, hi, 16);
                     f.bin(Bin::Or, hi, lo)
                 })
             }
@@ -1609,6 +1629,41 @@ impl Fe<'_> {
                         let lo = wlo(self, d, base + k);
                         let hi = whi(self, s, base + k);
                         self.bin(Bin::Or, lo, hi)
+                    })
+                    .collect()
+            }
+            // Bytes of the low (high) half interleaved: d, s, d, s.
+            Punpcklbw_mm_mmm32
+            | Punpcklbw_xmm_xmmm128
+            | Punpckhbw_mm_mmm64
+            | Punpckhbw_xmm_xmmm128 => {
+                let base = if matches!(c, Punpckhbw_mm_mmm64 | Punpckhbw_xmm_xmmm128) {
+                    2 * n
+                } else {
+                    0
+                };
+                // Byte b of x, moved to byte `to` of a lane.
+                let byte = |f: &mut Self, x: &[V], b: usize, to: usize| {
+                    let v = x[b / 4];
+                    let v = match (b % 4) as i32 - to as i32 {
+                        0 => v,
+                        k if k > 0 => f.binc(Bin::ShrU, v, 8 * k as u32),
+                        k => f.binc(Bin::Shl, v, 8 * (-k) as u32),
+                    };
+                    f.binc(Bin::And, v, 0xff << (8 * to))
+                };
+                (0..n)
+                    .map(|l| {
+                        let b = base + 2 * l;
+                        let parts = [
+                            byte(self, d, b, 0),
+                            byte(self, s, b, 1),
+                            byte(self, d, b + 1, 2),
+                            byte(self, s, b + 1, 3),
+                        ];
+                        let x = self.bin(Bin::Or, parts[0], parts[1]);
+                        let y = self.bin(Bin::Or, parts[2], parts[3]);
+                        self.bin(Bin::Or, x, y)
                     })
                     .collect()
             }
@@ -2176,10 +2231,55 @@ impl Fe<'_> {
                 self.set_reg32(Register::ESP, sp);
                 self.set_reg(i.op0_register(), v);
             }
+            // eax, ecx, edx, ebx, the esp it started with, ebp, esi, edi, downwards (runtime
+            // ops/misc.rs pushad; SDM vol. 2B PUSHA/PUSHAD).
+            Pushad => {
+                let esp = self.reg32(Register::ESP);
+                for (k, r) in PUSHAD.into_iter().enumerate() {
+                    let v = if r == Register::ESP {
+                        esp
+                    } else {
+                        self.reg32(r)
+                    };
+                    let a = self.binc(Bin::Sub, esp, 4 * (k as u32 + 1));
+                    self.store(4, a, v);
+                }
+                let sp = self.binc(Bin::Sub, esp, 32);
+                // One code check for the 32 bytes.
+                let n = self.stores.len();
+                self.stores.truncate(n.saturating_sub(PUSHAD.len()));
+                self.stores.push((sp, 32));
+                self.set_reg32(Register::ESP, sp);
+            }
+            // The reverse; the stacked esp is skipped (SDM: "ignored").
+            Popad => {
+                let esp = self.reg32(Register::ESP);
+                for (k, r) in PUSHAD.into_iter().enumerate() {
+                    if r != Register::ESP {
+                        let a = self.binc(Bin::Add, esp, 28 - 4 * k as u32);
+                        let v = self.load(4, false, a);
+                        self.set_reg32(r, v);
+                    }
+                }
+                let sp = self.binc(Bin::Add, esp, 32);
+                self.set_reg32(Register::ESP, sp);
+            }
             _ => unreachable!("supported() admits only these"),
         }
     }
 }
+
+/// pushad's order, first pushed first.
+const PUSHAD: [Register; 8] = [
+    Register::EAX,
+    Register::ECX,
+    Register::EDX,
+    Register::EBX,
+    Register::ESP,
+    Register::EBP,
+    Register::ESI,
+    Register::EDI,
+];
 
 /// Lower a formed region to the IR.
 pub fn lower(f: &Formed) -> (Region, Stats) {
@@ -2316,6 +2416,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Lea
             | Push
             | Pop
+            | Pushad
+            | Popad
             | Not
             | Neg
             | Adc
@@ -2481,6 +2583,14 @@ fn packed_code(c: Code) -> bool {
             | Addps_xmm_xmmm128
             | Subps_xmm_xmmm128
             | Mulps_xmm_xmmm128
+            | Paddsw_mm_mmm64
+            | Paddsw_xmm_xmmm128
+            | Psubsw_mm_mmm64
+            | Psubsw_xmm_xmmm128
+            | Punpcklbw_mm_mmm32
+            | Punpcklbw_xmm_xmmm128
+            | Punpckhbw_mm_mmm64
+            | Punpckhbw_xmm_xmmm128
     )
 }
 
