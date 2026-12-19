@@ -2178,7 +2178,7 @@ extern "C" fn report() {
     by.sort_unstable_by(|a, b| b.cmp(a));
     let top: Vec<String> = by
         .iter()
-        .take(16)
+        .take(40)
         .map(|(n, m)| format!("{m:?} {n}"))
         .collect();
     eprintln!("jit: fallbacks by mnemonic: {}", top.join(", "));

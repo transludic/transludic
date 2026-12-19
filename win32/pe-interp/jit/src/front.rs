@@ -1373,6 +1373,193 @@ impl Fe<'_> {
                 let v = self.cvtt(a);
                 self.set_reg(i.op0_register(), v);
             }
+            c => {
+                // The packed forms: every lane of both operands read before the first write
+                // (the destination may be the source).
+                let d = vr(i.op0_register());
+                let n = if d < 8 { 4 } else { 2 };
+                let dl: Vec<V> = (0..n).map(|l| self.xget(d, l)).collect();
+                // punpckl*'s MMX memory form reads 32 bits (runtime interp_isa.rs mget_low).
+                let sn = match c {
+                    Punpcklwd_mm_mmm32 | Punpckldq_mm_mmm32 => 1,
+                    _ if i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8 => 0,
+                    _ => n,
+                };
+                let sl: Vec<V> = (0..sn).map(|l| get(self, 1, l)).collect();
+                let r = self.packed(c, &dl, &sl, i);
+                put(self, &r);
+            }
+        }
+    }
+
+    /// The packed forms of `vec_code` (`packed_code`) on the destination's lanes `d` and the
+    /// source's `s` (mm: 2, xmm: 4; none for a shift by an immediate, the low one for punpckl*
+    /// from MMX memory), as runtime ops/mmx.rs and sse.rs compute them: the result's lanes.
+    fn packed(&mut self, c: Code, d: &[V], s: &[V], i: &Instruction) -> Vec<V> {
+        use Code::*;
+        let n = d.len();
+        // Word w of a register's lanes, in the low half / in the high half.
+        let wlo = |f: &mut Self, x: &[V], w: usize| {
+            if w % 2 == 0 {
+                f.binc(Bin::And, x[w / 2], 0xffff)
+            } else {
+                f.binc(Bin::ShrU, x[w / 2], 16)
+            }
+        };
+        let whi = |f: &mut Self, x: &[V], w: usize| {
+            if w % 2 == 0 {
+                f.binc(Bin::Shl, x[w / 2], 16)
+            } else {
+                f.binc(Bin::And, x[w / 2], 0xffff_0000)
+            }
+        };
+        let each = |f: &mut Self, op: &dyn Fn(&mut Self, V, V) -> V| -> Vec<V> {
+            (0..n).map(|l| op(f, d[l], s[l])).collect()
+        };
+        match c {
+            Por_mm_mmm64 | Por_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Or, a, b)),
+            Pand_mm_mmm64 | Pand_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::And, a, b)),
+            Pxor_mm_mmm64 | Pxor_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Xor, a, b)),
+            Paddd_mm_mmm64 | Paddd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Add, a, b)),
+            Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Sub, a, b)),
+            // Two words per lane, wrapping: the high words' sum drops its carry out.
+            Paddw_mm_mmm64 | Paddw_xmm_xmmm128 | Psubw_mm_mmm64 | Psubw_xmm_xmmm128 => {
+                let op = if matches!(c, Paddw_mm_mmm64 | Paddw_xmm_xmmm128) {
+                    Bin::Add
+                } else {
+                    Bin::Sub
+                };
+                each(self, &|f, a, b| {
+                    let (ah, bh) = (
+                        f.binc(Bin::And, a, 0xffff_0000),
+                        f.binc(Bin::And, b, 0xffff_0000),
+                    );
+                    let hi = f.bin(op, ah, bh);
+                    let lo = f.bin(op, a, b);
+                    let lo = f.binc(Bin::And, lo, 0xffff);
+                    f.bin(Bin::Or, hi, lo)
+                })
+            }
+            // Unsigned words, saturating at 0.
+            Psubusw_mm_mmm64 | Psubusw_xmm_xmmm128 => each(self, &|f, a, b| {
+                let sat = |f: &mut Self, x: V, y: V| {
+                    let z = f.c(0);
+                    let gt = f.bin(Bin::GtU, x, y);
+                    let v = f.bin(Bin::Sub, x, y);
+                    f.emit(Op::Select(gt, v, z))
+                };
+                let (al, bl) = (f.binc(Bin::And, a, 0xffff), f.binc(Bin::And, b, 0xffff));
+                let lo = sat(f, al, bl);
+                let (ah, bh) = (f.binc(Bin::ShrU, a, 16), f.binc(Bin::ShrU, b, 16));
+                let hi = sat(f, ah, bh);
+                let hi = f.binc(Bin::Shl, hi, 16);
+                f.bin(Bin::Or, hi, lo)
+            }),
+            // By an immediate: past 31 the logical shifts give 0 and psrad the sign.
+            Pslld_mm_imm8 | Pslld_xmm_imm8 | Psrld_mm_imm8 | Psrld_xmm_imm8 | Psrad_mm_imm8
+            | Psrad_xmm_imm8 => {
+                let k = i.immediate8() as u32;
+                let (op, k) = match c {
+                    Pslld_mm_imm8 | Pslld_xmm_imm8 => (Bin::Shl, k),
+                    Psrld_mm_imm8 | Psrld_xmm_imm8 => (Bin::ShrU, k),
+                    _ => (Bin::ShrS, k.min(31)),
+                };
+                if k > 31 {
+                    let z = self.c(0);
+                    vec![z; n]
+                } else {
+                    d.iter().map(|&x| self.binc(op, x, k)).collect()
+                }
+            }
+            // By the source's low 64 bits: 32 or more (any high bit) as for an immediate.
+            _ => {
+                let (op, count) = match c {
+                    Pslld_mm_mmm64 | Pslld_xmm_xmmm128 => (Bin::Shl, true),
+                    Psrld_mm_mmm64 | Psrld_xmm_xmmm128 => (Bin::ShrU, true),
+                    Psrad_mm_mmm64 | Psrad_xmm_xmmm128 => (Bin::ShrS, true),
+                    _ => (Bin::Add, false),
+                };
+                if count {
+                    let hi = self.binc(Bin::Ne, s[1], 0);
+                    let over = self.binc(Bin::GtU, s[0], 31);
+                    let big = self.bin(Bin::Or, hi, over);
+                    if op == Bin::ShrS {
+                        let k31 = self.c(31);
+                        let k = self.emit(Op::Select(big, k31, s[0]));
+                        d.iter().map(|&x| self.bin(op, x, k)).collect()
+                    } else {
+                        let z = self.c(0);
+                        d.iter()
+                            .map(|&x| {
+                                let v = self.bin(op, x, s[0]);
+                                self.emit(Op::Select(big, z, v))
+                            })
+                            .collect()
+                    }
+                } else {
+                    self.packed_moves(c, d, s, i, &wlo, &whi)
+                }
+            }
+        }
+    }
+
+    /// `packed`'s lane moves (unpacks, shufps) and single arithmetic.
+    fn packed_moves(
+        &mut self,
+        c: Code,
+        d: &[V],
+        s: &[V],
+        i: &Instruction,
+        wlo: &dyn Fn(&mut Self, &[V], usize) -> V,
+        whi: &dyn Fn(&mut Self, &[V], usize) -> V,
+    ) -> Vec<V> {
+        use Code::*;
+        let n = d.len();
+        match c {
+            // Words of the low (high) half interleaved: d, s, d, s.
+            Punpcklwd_mm_mmm32
+            | Punpcklwd_xmm_xmmm128
+            | Punpckhwd_mm_mmm64
+            | Punpckhwd_xmm_xmmm128 => {
+                let base = if matches!(c, Punpckhwd_mm_mmm64 | Punpckhwd_xmm_xmmm128) {
+                    n
+                } else {
+                    0
+                };
+                (0..n)
+                    .map(|k| {
+                        let lo = wlo(self, d, base + k);
+                        let hi = whi(self, s, base + k);
+                        self.bin(Bin::Or, lo, hi)
+                    })
+                    .collect()
+            }
+            // Dwords of the low (high) half interleaved.
+            Punpckldq_mm_mmm32
+            | Punpckldq_xmm_xmmm128
+            | Punpckhdq_mm_mmm64
+            | Punpckhdq_xmm_xmmm128 => {
+                let base = if matches!(c, Punpckhdq_mm_mmm64 | Punpckhdq_xmm_xmmm128) {
+                    n / 2
+                } else {
+                    0
+                };
+                (0..n).map(|k| [d, s][k % 2][base + k / 2]).collect()
+            }
+            Shufps_xmm_xmmm128_imm8 => {
+                let m = i.immediate8() as usize;
+                vec![d[m & 3], d[m >> 2 & 3], s[m >> 4 & 3], s[m >> 6 & 3]]
+            }
+            // Bin::FAdd..: x86's NaN per lane, as the interpreter's (issue 2278).
+            Addps_xmm_xmmm128 | Subps_xmm_xmmm128 | Mulps_xmm_xmmm128 => {
+                let op = match c {
+                    Addps_xmm_xmmm128 => Bin::FAdd,
+                    Subps_xmm_xmmm128 => Bin::FSub,
+                    _ => Bin::FMul,
+                };
+                // Not `bin`: no integer folding.
+                (0..n).map(|l| self.emit(Op::Bin(op, d[l], s[l]))).collect()
+            }
             c => unreachable!("vector form {c:?} (vec_code admits it)"),
         }
     }
@@ -2149,22 +2336,73 @@ pub fn supported(i: &Instruction) -> bool {
 }
 
 /// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, packssdw and the truncating
-/// conversions from singles.
+/// conversions from singles, and `packed_code`'s.
 fn vec_code(c: Code) -> bool {
+    use Code::*;
+    packed_code(c)
+        || matches!(
+            c,
+            Movd_mm_rm32
+                | Movd_rm32_mm
+                | Movd_xmm_rm32
+                | Movd_rm32_xmm
+                | Movq_mm_mmm64
+                | Movq_mmm64_mm
+                | Movq_xmm_xmmm64
+                | Movq_xmmm64_xmm
+                | Packssdw_mm_mmm64
+                | Cvttps2pi_mm_xmmm64
+                | Cvttss2si_r32_xmmm32
+        )
+}
+
+/// The packed forms lowered per lane (`Fe::packed`), MMX and XMM alike: the logic ops, dword and
+/// word adds and subtracts, psubusw, the dword shifts, the word and dword unpacks, shufps and
+/// the single add/sub/mul.
+fn packed_code(c: Code) -> bool {
     use Code::*;
     matches!(
         c,
-        Movd_mm_rm32
-            | Movd_rm32_mm
-            | Movd_xmm_rm32
-            | Movd_rm32_xmm
-            | Movq_mm_mmm64
-            | Movq_mmm64_mm
-            | Movq_xmm_xmmm64
-            | Movq_xmmm64_xmm
-            | Packssdw_mm_mmm64
-            | Cvttps2pi_mm_xmmm64
-            | Cvttss2si_r32_xmmm32
+        Por_mm_mmm64
+            | Por_xmm_xmmm128
+            | Pand_mm_mmm64
+            | Pand_xmm_xmmm128
+            | Pxor_mm_mmm64
+            | Pxor_xmm_xmmm128
+            | Paddd_mm_mmm64
+            | Paddd_xmm_xmmm128
+            | Psubd_mm_mmm64
+            | Psubd_xmm_xmmm128
+            | Paddw_mm_mmm64
+            | Paddw_xmm_xmmm128
+            | Psubw_mm_mmm64
+            | Psubw_xmm_xmmm128
+            | Psubusw_mm_mmm64
+            | Psubusw_xmm_xmmm128
+            | Pslld_mm_imm8
+            | Pslld_xmm_imm8
+            | Psrld_mm_imm8
+            | Psrld_xmm_imm8
+            | Psrad_mm_imm8
+            | Psrad_xmm_imm8
+            | Pslld_mm_mmm64
+            | Pslld_xmm_xmmm128
+            | Psrld_mm_mmm64
+            | Psrld_xmm_xmmm128
+            | Psrad_mm_mmm64
+            | Psrad_xmm_xmmm128
+            | Punpcklwd_mm_mmm32
+            | Punpcklwd_xmm_xmmm128
+            | Punpckhwd_mm_mmm64
+            | Punpckhwd_xmm_xmmm128
+            | Punpckldq_mm_mmm32
+            | Punpckldq_xmm_xmmm128
+            | Punpckhdq_mm_mmm64
+            | Punpckhdq_xmm_xmmm128
+            | Shufps_xmm_xmmm128_imm8
+            | Addps_xmm_xmmm128
+            | Subps_xmm_xmmm128
+            | Mulps_xmm_xmmm128
     )
 }
 

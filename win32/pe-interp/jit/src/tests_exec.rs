@@ -1787,7 +1787,7 @@ fn bit_string_logged() {
 }
 
 /// movss in its three forms, the scalar arithmetic from registers and memory, the 128-bit
-/// moves, across blocks and around a fallback (mulps), with GPR code mixed in.
+/// moves, across blocks and around a fallback (divps), with GPR code mixed in.
 #[test]
 fn sse() {
     let v = vec![
@@ -1845,10 +1845,10 @@ fn sse() {
     let v = vec![case("around a fallback", |a| {
         a.movss(xmm0, dword_ptr(esi))?;
         a.addss(xmm1, xmm0)?;
-        a.mulps(xmm0, xmm1)?;
+        a.divps(xmm0, xmm1)?;
         a.addss(xmm0, xmm2)?;
         a.movaps(xmm1, xmm0)?;
-        a.mulps(xmm2, xmm1)?;
+        a.divps(xmm2, xmm1)?;
         a.movss(dword_ptr(edi), xmm2)?;
         a.ret()
     })];
@@ -1953,14 +1953,169 @@ fn vec_mmx() {
     check(v, true);
     let v = vec![case("vector around a fallback", |a| {
         a.movd(mm0, eax)?;
-        a.paddd(mm0, mm1)?;
+        a.pmullw(mm0, mm1)?;
         a.movd(ebx, mm0)?;
         a.movq(mm2, mm0)?;
-        a.paddd(mm2, mm2)?;
+        a.pmullw(mm2, mm2)?;
         a.movq(qword_ptr(edi), mm2)?;
         a.ret()
     })];
     check(v, false);
+}
+
+/// The packed forms (front.rs `packed_code`) lowered, against the interpreter: each op in its
+/// MMX and XMM forms, from a register, itself and memory (mm0-7 from VALS, xmm0-7 from FVALS,
+/// memory from VALS; m128 operands aligned).
+#[test]
+fn packed_lowered() {
+    let v = vec![
+        case("logic", |a| {
+            a.por(mm0, mm1)?;
+            a.por(mm2, qword_ptr(esi + 4))?;
+            a.por(xmm0, xmm1)?;
+            a.por(xmm2, xmmword_ptr(esi + 0x10))?;
+            a.pand(mm3, mm4)?;
+            a.pand(mm6, qword_ptr(esi + 8))?;
+            a.pand(xmm3, xmmword_ptr(esi))?;
+            a.pand(xmm7, xmm7)?;
+            a.pxor(mm5, mm5)?;
+            a.pxor(mm7, qword_ptr(esi + 0xc))?;
+            a.pxor(xmm4, xmm5)?;
+            a.pxor(xmm6, xmmword_ptr(esi + 0x20))?;
+            a.ret()
+        }),
+        case("add sub", |a| {
+            a.paddd(mm0, mm1)?;
+            a.paddd(mm2, qword_ptr(esi + 4))?;
+            a.paddd(xmm0, xmm1)?;
+            a.paddd(xmm1, xmmword_ptr(esi))?;
+            a.psubd(mm3, mm3)?;
+            a.psubd(mm4, mm5)?;
+            a.psubd(xmm2, xmmword_ptr(esi + 0x10))?;
+            a.paddw(mm5, mm6)?;
+            a.paddw(mm6, qword_ptr(esi + 0xa))?;
+            a.paddw(mm7, mm7)?;
+            a.paddw(xmm3, xmm4)?;
+            a.paddw(xmm4, xmmword_ptr(esi + 0x20))?;
+            a.psubw(mm1, mm0)?;
+            a.psubw(mm0, qword_ptr(esi + 0x12))?;
+            a.psubw(xmm5, xmm6)?;
+            a.psubw(xmm6, xmmword_ptr(esi + 0x30))?;
+            a.psubd(xmm7, xmm0)?;
+            a.ret()
+        }),
+        case("psubusw", |a| {
+            a.psubusw(mm0, mm1)?;
+            a.psubusw(mm2, mm2)?;
+            a.psubusw(mm3, qword_ptr(esi + 6))?;
+            a.psubusw(mm4, mm7)?;
+            a.psubusw(mm7, mm5)?;
+            a.psubusw(xmm0, xmm1)?;
+            a.psubusw(xmm2, xmmword_ptr(esi + 0x10))?;
+            a.psubusw(xmm3, xmm3)?;
+            a.psubusw(xmm4, xmm6)?;
+            a.ret()
+        }),
+        case("shift imm", |a| {
+            a.pslld(mm0, 0)?;
+            a.pslld(mm1, 1)?;
+            a.pslld(mm2, 16)?;
+            a.pslld(mm3, 31)?;
+            a.pslld(mm4, 32)?;
+            a.psrld(mm5, 5)?;
+            a.psrld(mm6, 255)?;
+            a.psrad(mm7, 31)?;
+            a.psrad(mm0, 32)?;
+            a.pslld(xmm0, 7)?;
+            a.pslld(xmm1, 32)?;
+            a.psrld(xmm2, 31)?;
+            a.psrld(xmm3, 33)?;
+            a.psrad(xmm4, 3)?;
+            a.psrad(xmm5, 200)?;
+            a.ret()
+        }),
+        case("shift count", |a| {
+            // Counts from registers (VALS pairs: small, 31 < n, high dword set) and from memory.
+            a.pslld(mm0, mm1)?;
+            a.psrld(mm2, mm3)?;
+            a.psrad(mm4, mm5)?;
+            a.pslld(xmm0, xmm1)?;
+            a.psrld(mm1, qword_ptr(esi))?;
+            a.psrad(xmm2, xmmword_ptr(esi + 0x10))?;
+            for (o, lo, hi) in [(0, 31u32, 0u32), (8, 32, 0), (0x10, 1, 1), (0x18, 4, 0)] {
+                a.mov(dword_ptr(edi + o), lo)?;
+                a.mov(dword_ptr(edi + o + 4), hi)?;
+            }
+            a.pslld(mm6, qword_ptr(edi))?;
+            a.pslld(mm7, qword_ptr(edi + 8))?;
+            a.psrld(mm6, qword_ptr(edi + 0x10))?;
+            a.psrad(mm3, qword_ptr(edi + 0x10))?;
+            a.psrad(mm7, qword_ptr(edi + 0x18))?;
+            a.pslld(xmm3, xmmword_ptr(edi))?;
+            a.psrld(xmm4, xmmword_ptr(edi + 0x10))?;
+            a.psrad(xmm5, xmmword_ptr(edi + 0x10))?;
+            a.psrld(xmm6, xmm6)?;
+            a.ret()
+        }),
+        case("unpack", |a| {
+            a.punpcklwd(mm0, mm1)?;
+            a.punpcklwd(mm2, dword_ptr(esi + 4))?;
+            a.punpcklwd(mm3, mm3)?;
+            a.punpcklwd(xmm0, xmm1)?;
+            a.punpcklwd(xmm1, xmmword_ptr(esi))?;
+            a.punpckhwd(mm4, mm5)?;
+            a.punpckhwd(mm5, qword_ptr(esi + 6))?;
+            a.punpckhwd(xmm2, xmm3)?;
+            a.punpckhwd(xmm3, xmmword_ptr(esi + 0x10))?;
+            a.punpckhwd(xmm7, xmm7)?;
+            a.punpckldq(mm6, mm7)?;
+            a.punpckldq(mm7, dword_ptr(esi + 8))?;
+            a.punpckldq(xmm4, xmm4)?;
+            a.punpckldq(xmm5, xmmword_ptr(esi + 0x20))?;
+            a.punpckhdq(mm1, mm2)?;
+            a.punpckhdq(mm0, qword_ptr(esi + 0x18))?;
+            a.punpckhdq(xmm6, xmm0)?;
+            a.punpckhdq(xmm0, xmmword_ptr(esi + 0x30))?;
+            a.ret()
+        }),
+        case("shufps", |a| {
+            a.shufps(xmm0, xmm1, 0x1b)?;
+            a.shufps(xmm2, xmm2, 0xe4)?;
+            a.shufps(xmm3, xmmword_ptr(esi), 0x4e)?;
+            a.shufps(xmm4, xmm5, 0)?;
+            a.shufps(xmm6, xmm7, 0xff)?;
+            a.shufps(xmm7, xmm6, 0x93)?;
+            a.ret()
+        }),
+        case("ps arith", |a| {
+            a.addps(xmm0, xmm1)?;
+            a.mulps(xmm2, xmm3)?;
+            a.subps(xmm4, xmmword_ptr(esi))?;
+            a.mulps(xmm5, xmm5)?;
+            a.addps(xmm6, xmmword_ptr(esi + 0x10))?;
+            a.mulps(xmm7, xmmword_ptr(esi + 0x20))?;
+            a.subps(xmm1, xmm6)?;
+            a.addps(xmm3, xmm3)?;
+            a.ret()
+        }),
+        case("packed chain", |a| {
+            a.movq(mm0, qword_ptr(esi))?;
+            a.punpcklwd(mm0, mm1)?;
+            a.paddw(mm0, mm2)?;
+            a.psubusw(mm0, mm3)?;
+            a.pslld(mm0, 2)?;
+            a.por(mm0, mm4)?;
+            a.movq(qword_ptr(edi), mm0)?;
+            a.movd(eax, mm0)?;
+            a.mulps(xmm0, xmm1)?;
+            a.shufps(xmm0, xmm0, 0x93)?;
+            a.addps(xmm0, xmm2)?;
+            a.movaps(xmmword_ptr(edi + 0x10), xmm0)?;
+            a.mov(ebx, dword_ptr(edi + 0x14))?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
 }
 
 /// The host CPU's addss/subss/mulss on a (in xmm0) and b, as bits: the oracle for the NaN and
