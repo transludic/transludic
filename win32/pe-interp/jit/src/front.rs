@@ -20,7 +20,8 @@
 use std::collections::HashMap;
 
 use iced_x86::{
-    Code, ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits,
+    Code, ConditionCode, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register,
+    RflagsBits,
 };
 
 use crate::ir::*;
@@ -1189,9 +1190,9 @@ impl Fe<'_> {
     }
 
     /// The x87 forms `x87_code` admits, as the interpreter runs them (runtime interp_isa.rs fpu:
-    /// fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack and the control
-    /// word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves as two 4-byte
-    /// halves.
+    /// fadd ... fdivrp, fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack
+    /// and the control word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves
+    /// as two 4-byte halves.
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -1205,6 +1206,83 @@ impl Fe<'_> {
             }
         };
         let c = i.code();
+        // The m32fp/m64fp operand of a one-operand arithmetic or compare form.
+        let mem_src = |s: &mut Self| {
+            let a0 = a(s, 0);
+            let lo = s.load(4, false, a0);
+            if i.memory_size() == MemorySize::Float32 {
+                FSrc::F32(lo)
+            } else {
+                let a4 = a(s, 4);
+                let hi = s.load(4, false, a4);
+                FSrc::F64(lo, hi)
+            }
+        };
+        match i.mnemonic() {
+            // st(0) against m32/m64 or st(i) (fcompp, fucompp: st(1)), then 0-2 pops, as
+            // runtime interp_isa.rs fpu.
+            m @ (Mnemonic::Fcom
+            | Mnemonic::Fcomp
+            | Mnemonic::Fucom
+            | Mnemonic::Fucomp
+            | Mnemonic::Fcompp
+            | Mnemonic::Fucompp) => {
+                let src = match i.op_count() {
+                    0 => FSrc::St(1),
+                    1 => mem_src(self),
+                    _ => FSrc::St(sti(1)),
+                };
+                let cc = self.emit(Op::X87(X87::Com(src)));
+                self.emit(Op::StoreState(S_FCC, cc));
+                let pops = match m {
+                    Mnemonic::Fcompp | Mnemonic::Fucompp => 2,
+                    Mnemonic::Fcomp | Mnemonic::Fucomp => 1,
+                    _ => 0,
+                };
+                for _ in 0..pops {
+                    self.emit(Op::X87(X87::Pop));
+                }
+                return;
+            }
+            // The status word: the condition codes | (top & 7) << 11 (runtime fpu.rs
+            // FPU::status), to ax or m16.
+            Mnemonic::Fnstsw => {
+                let cc = self.emit(Op::LoadState(S_FCC));
+                let top = self.emit(Op::LoadState(S_FTOP));
+                let t7 = self.binc(Bin::And, top, 7);
+                let ts = self.binc(Bin::Shl, t7, 11);
+                let sw = self.bin(Bin::Or, cc, ts);
+                if c == Fnstsw_AX {
+                    self.set_reg(Register::AX, sw);
+                } else {
+                    let a0 = a(self, 0);
+                    self.store(2, a0, sw);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(op) = fop(i.mnemonic()) {
+            // st(0) op m32/m64 (one operand), or st(d) op st(s) with d or s 0.
+            let (d, src) = if i.op_count() == 1 {
+                (0, mem_src(self))
+            } else {
+                (sti(0), FSrc::St(sti(1)))
+            };
+            self.emit(Op::X87(X87::Arith(op, d, src)));
+            if matches!(
+                i.mnemonic(),
+                Mnemonic::Faddp
+                    | Mnemonic::Fsubp
+                    | Mnemonic::Fsubrp
+                    | Mnemonic::Fmulp
+                    | Mnemonic::Fdivp
+                    | Mnemonic::Fdivrp
+            ) {
+                self.emit(Op::X87(X87::Pop));
+            }
+            return;
+        }
         match c {
             Fld_m32fp => {
                 let a0 = a(self, 0);
@@ -2170,9 +2248,9 @@ pub struct Stats {
     pub fallbacks: u32,
     pub ops: u32,
     /// The vector registers the lowered code uses (bit r: xmm r, bit 8 + r: mm r), in the state
-    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack and control word
-    /// (`ir::S_FTOP`, `ir::S_ST`, `ir::S_FCW`): the host copies them in and out around the region
-    /// and its fallbacks.
+    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack, control word and
+    /// condition codes (`ir::S_FTOP`, `ir::S_ST`, `ir::S_FCW`, `ir::S_FCC`): the host copies
+    /// them in and out around the region and its fallbacks.
     pub xmm: u32,
 }
 
@@ -2406,16 +2484,77 @@ fn packed_code(c: Code) -> bool {
     )
 }
 
-/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i); fild of
-/// 16-, 32- and 64-bit integers, fist/fistp of 16- and 32-bit ones, fistp of 64-bit ones; fxch
-/// st(i) (its DD C8+i and DF C8+i aliases too, which the interpreter runs as fxch); fldcw and
-/// fnstcw (fstcw decodes as wait, then fnstcw). Not the 80-bit forms, fisttp, nor fstp's
-/// aliases (DF D0+i, DF D8+i).
+/// X87::Arith's operation for an x87 arithmetic mnemonic (fadd ... fdivrp).
+fn fop(m: Mnemonic) -> Option<FOp> {
+    use Mnemonic::*;
+    Some(match m {
+        Fadd | Faddp => FOp::Add,
+        Fsub | Fsubp => FOp::Sub,
+        Fsubr | Fsubrp => FOp::SubR,
+        Fmul | Fmulp => FOp::Mul,
+        Fdiv | Fdivp => FOp::Div,
+        Fdivr | Fdivrp => FOp::DivR,
+        _ => return None,
+    })
+}
+
+/// The x87 forms lowered (`Fe::x87`): fadd, fsub, fsubr, fmul, fdiv and fdivr of singles,
+/// doubles and st(i) (st(0), st(i) and st(i), st(0)), and their popping forms; fld, fst and
+/// fstp of singles, doubles and st(i); fild of 16-, 32- and 64-bit integers, fist/fistp of 16-
+/// and 32-bit ones, fistp of 64-bit ones; fxch st(i) (its DD C8+i and DF C8+i aliases too,
+/// which the interpreter runs as fxch); fldcw and fnstcw (fstcw decodes as wait, then fnstcw);
+/// fcom, fcomp, fucom, fucomp (m32fp, m64fp, st(i) and the DC D0+i, DC D8+i, DE D0+i
+/// aliases), fcompp, fucompp; fnstsw ax and m16. Not ficom, ftst, fxam, fcomi, the 80-bit forms, fisttp, fiadd and the like, nor fstp's aliases (DF D0+i, DF D8+i).
 fn x87_code(c: Code) -> bool {
     use Code::*;
     matches!(
         c,
-        Fld_m32fp
+        Fcom_m32fp
+            | Fcom_m64fp
+            | Fcom_st0_sti
+            | Fcom_st0_sti_DCD0
+            | Fcomp_m32fp
+            | Fcomp_m64fp
+            | Fcomp_st0_sti
+            | Fcomp_st0_sti_DCD8
+            | Fcomp_st0_sti_DED0
+            | Fucom_st0_sti
+            | Fucomp_st0_sti
+            | Fcompp
+            | Fucompp
+            | Fnstsw_AX
+            | Fnstsw_m2byte
+            | Fadd_m32fp
+            | Fadd_m64fp
+            | Fadd_st0_sti
+            | Fadd_sti_st0
+            | Faddp_sti_st0
+            | Fsub_m32fp
+            | Fsub_m64fp
+            | Fsub_st0_sti
+            | Fsub_sti_st0
+            | Fsubp_sti_st0
+            | Fsubr_m32fp
+            | Fsubr_m64fp
+            | Fsubr_st0_sti
+            | Fsubr_sti_st0
+            | Fsubrp_sti_st0
+            | Fmul_m32fp
+            | Fmul_m64fp
+            | Fmul_st0_sti
+            | Fmul_sti_st0
+            | Fmulp_sti_st0
+            | Fdiv_m32fp
+            | Fdiv_m64fp
+            | Fdiv_st0_sti
+            | Fdiv_sti_st0
+            | Fdivp_sti_st0
+            | Fdivr_m32fp
+            | Fdivr_m64fp
+            | Fdivr_st0_sti
+            | Fdivr_sti_st0
+            | Fdivrp_sti_st0
+            | Fld_m32fp
             | Fld_m64fp
             | Fld_sti
             | Fst_m32fp

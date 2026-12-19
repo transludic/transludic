@@ -11,7 +11,7 @@
 //!
 //! `x87_stack`: the stack rules against the interpreter (`diff_run`, which compares the x87 stack),
 //! from every top 0..=8 (a push at 0 and a pop at 8 do nothing; st(i) past the end is st[7]), with
-//! a fallback (fadd) between lowered ops.
+//! fallbacks (fsqrt, fchs) between lowered ops.
 //!
 //! `x87_int_lowered` and `x87_int`: fild m16/m32/m64, fist/fistp m16/m32, fistp m64, fxch st(i)
 //! (and its DD/DF aliases), fldcw, fnstcw, fstcw (wait + fnstcw) and wait lower with no fallback
@@ -19,6 +19,16 @@
 //! mode, from every top 0..=8: ties, the i16/i32/i64 edges, huge values, infinities, NaNs; frndint
 //! and fninit fallbacks between (Abe: fistp 9.86 M, fild 9.62 M, fxch 4.73 M, wait 0.83 M,
 //! fldcw 0.83 M, fnstcw 0.42 M fallbacks a run).
+//!
+//! `x87_arith_lowered` and `x87_arith`: fadd, fsub, fsubr, fmul, fdiv, fdivr in the m32fp,
+//! m64fp, st(0)/st(i), st(i)/st(0) and popping forms lower with no fallback and match the
+//! interpreter (plain f64 arithmetic, NaN results as its x86 host's) on both engines, from every
+//! top, over every pair of F64S (HBM: fmul 939 M, faddp 434 M, fadd 212 M, fsub 205 M fallbacks).
+//!
+//! `x87_com_lowered` and `x87_com`: fcom, fcomp, fucom, fucomp (m32fp, m64fp, st(i) and the
+//! aliases), fcompp, fucompp and fnstsw ax/m16 lower with no fallback and match the interpreter
+//! (runtime fpu.rs FPU::compared and FPU::status; `diff_run` compares the condition codes), with
+//! an fxam fallback between (HBM: fnstsw 141 M, fcomp 107 M fallbacks).
 
 use iced_x86::code_asm::*;
 use runtime::Flags;
@@ -335,12 +345,12 @@ fn x87_stack() {
             a.fst(dword_ptr(esi + 8))?;
             a.ret()
         }),
-        case("fadd (a fallback) between", |a| {
+        case("fsqrt, fchs (fallbacks) between", |a| {
             a.fld(dword_ptr(esi))?;
-            a.fadd_2(st0, st1)?;
+            a.fsqrt()?;
             a.fst(dword_ptr(esi + 8))?;
             a.fld(st2)?;
-            a.fmul_2(st0, st0)?;
+            a.fchs()?;
             a.fstp(qword_ptr(esi + 16))?;
             a.ret()
         }),
@@ -549,7 +559,7 @@ fn int_cases() -> Vec<(String, Asm, bool)> {
 }
 
 /// The same with fallbacks between: frndint reads the control word fldcw set, fninit resets it
-/// (fnstcw after must see the reset), fadd works on the stack fild made.
+/// (fnstcw after must see the reset), fchs works on the stack fild made.
 fn int_fallback_cases() -> Vec<(String, Asm, bool)> {
     vec![
         {
@@ -572,10 +582,10 @@ fn int_fallback_cases() -> Vec<(String, Asm, bool)> {
             (n, c, true)
         },
         {
-            let (n, c) = case("fild; fadd (fallback); fxch; fistp", |a| {
+            let (n, c) = case("fild; fchs (fallback); fxch; fistp", |a| {
                 a.fild(dword_ptr(esi))?;
                 a.fld(qword_ptr(esi))?;
-                a.fadd_2(st0, st1)?;
+                a.fchs()?;
                 a.fxch(st0, st1)?;
                 a.fistp(dword_ptr(esi + 8))?;
                 a.fistp(qword_ptr(esi + 16))?;
@@ -669,4 +679,299 @@ fn x87_int() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(runs > 8000, "{runs} runs");
+}
+
+/// fadd, fsub, fsubr, fmul, fdiv and fdivr in each form: m32fp, m64fp, `st(0), st(i)`,
+/// `st(i), st(0)` and the popping `st(i), st(0)` (faddp ...), plus chains of them with a
+/// fallback (fsqrt) between, as (name, code). The code reads [esi] (a double) and [esi+8] (a
+/// single); the stack is the test's.
+fn arith_cases() -> Vec<(String, Asm)> {
+    macro_rules! forms {
+        ($($n:literal $op:ident $op2:ident $opp:ident;)*) => {
+            vec![$(
+                case(concat!($n, " m32fp"), |a| {
+                    a.$op(dword_ptr(esi + 8))?;
+                    a.ret()
+                }),
+                case(concat!($n, " m64fp"), |a| {
+                    a.$op(qword_ptr(esi))?;
+                    a.ret()
+                }),
+                case(concat!($n, " st(0), st(3)"), |a| {
+                    a.$op2(st0, st3)?;
+                    a.ret()
+                }),
+                case(concat!($n, " st(3), st(0)"), |a| {
+                    a.$op2(st3, st0)?;
+                    a.ret()
+                }),
+                case(concat!($n, " st(0), st(0)"), |a| {
+                    a.$op2(st0, st0)?;
+                    a.ret()
+                }),
+                case(concat!($n, "p st(2), st(0)"), |a| {
+                    a.$opp(st2, st0)?;
+                    a.ret()
+                }),
+            )*]
+        };
+    }
+    let mut v = forms! {
+        "fadd" fadd fadd_2 faddp;
+        "fsub" fsub fsub_2 fsubp;
+        "fsubr" fsubr fsubr_2 fsubrp;
+        "fmul" fmul fmul_2 fmulp;
+        "fdiv" fdiv fdiv_2 fdivp;
+        "fdivr" fdivr fdivr_2 fdivrp;
+    };
+    v.push(case(
+        "fld; fmul m32; fadd st(1); fsubp; fdivr m64; fstp",
+        |a| {
+            a.fld(qword_ptr(esi))?;
+            a.fmul(dword_ptr(esi + 8))?;
+            a.fadd_2(st0, st1)?;
+            a.fsubp(st1, st0)?;
+            a.fdivr(qword_ptr(esi))?;
+            a.fmulp(st7, st0)?;
+            a.fstp(qword_ptr(esi + 16))?;
+            a.ret()
+        },
+    ));
+    v.push(case("fmul; fsqrt (fallback); faddp; fdivp; fsubrp", |a| {
+        a.fmul_2(st0, st1)?;
+        a.fsqrt()?;
+        a.faddp(st1, st0)?;
+        a.fdivp(st1, st0)?;
+        a.fsubrp(st1, st0)?;
+        a.fst(dword_ptr(esi + 16))?;
+        a.ret()
+    }));
+    v
+}
+
+/// The arithmetic forms leave nothing to the interpreter (HBM at 911976de: fmul 939 M, faddp
+/// 434 M, fadd 212 M, fsub 205 M fallbacks a run).
+#[test]
+fn x87_arith_lowered() {
+    let _serial = crate::tests_exec::serial();
+    let mut bad = Vec::new();
+    let cases = arith_cases();
+    for (name, f) in &cases[..cases.len() - 1] {
+        let mut ctx = test_ctx(1);
+        put(&mut ctx, CODE, name, f);
+        let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
+        let plain = |a: u32| (CODE..CODE + SPAN).contains(&a);
+        let fm = front::form(CODE, &read, &plain).expect("region");
+        let n = front::lower(&fm).1.fallbacks;
+        if n != 0 {
+            bad.push(format!("{name}: {n} fallbacks"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("; "));
+}
+
+/// The arithmetic against the interpreter (`diff_run`: the x87 stack, top, condition codes and
+/// control word), on the plain engine and the NaN-canonicalising one (wasm leaves a NaN
+/// result's bits to the host; the JIT must pick the interpreter's), from every top 0..=8 (st(i)
+/// past the end is st[7], so st(0) and st(3) alias at the bottom), with st(0) = a and the rest
+/// = b for each pair (a, b) of F64S, [esi] = b and [esi+8] = a single from F32S: zeros,
+/// infinities (inf - inf, 0 * inf: the default NaN), quiet and signalling NaNs with payloads
+/// either way round, denormals, overflow and underflow, x / 0.
+#[test]
+fn x87_arith() {
+    let _serial = crate::tests_exec::serial();
+    let cases = arith_cases();
+    let mut runs = 0;
+    let mut bad = Vec::new();
+    for canon in [false, true] {
+        let (mut ctx, mut j, idx) = compiled(&cases, canon);
+        for ((name, _), &i) in cases.iter().zip(&idx) {
+            for top in 0..=8usize {
+                for (ai, &a) in F64S.iter().enumerate() {
+                    for (bi, &b) in F64S.iter().enumerate() {
+                        let r = &mut ctx.cpu.regs;
+                        (r.esi, r.esp) = (DATA, STACK);
+                        ctx.cpu.flags = Flags::from_bits_retain(0x2);
+                        ctx.cpu.fpu = Default::default();
+                        ctx.cpu.fpu.st_top = top;
+                        // Not the reset C3: arithmetic leaves the condition codes alone.
+                        ctx.cpu.fpu.cc = 0x0500;
+                        ctx.cpu.fpu.st = [f64::from_bits(b); 8];
+                        ctx.cpu.fpu.st[top.min(7)] = f64::from_bits(a);
+                        ctx.memory.write::<u32>(STACK, DONE);
+                        ctx.memory.write::<u64>(DATA, b);
+                        ctx.memory
+                            .write::<u64>(DATA + 8, F32S[(ai + bi) % F32S.len()] as u64);
+                        ctx.memory.write::<u64>(DATA + 16, 0xa5a5_a5a5_a5a5_a5a5);
+                        let ((x, _), d) = diff_run(&mut j, &mut ctx, i);
+                        if !d.is_empty() && bad.len() < 12 {
+                            bad.push(format!(
+                                "{name}, canon {canon}, top {top}, a {a:#x}, b {b:#x}: {}",
+                                d.join("; ")
+                            ));
+                        }
+                        assert!(x.instrs > 0, "{name}: ran nothing");
+                        runs += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert_eq!(runs, 2 * cases.len() * 9 * F64S.len() * F64S.len());
+}
+
+/// fcom, fcomp, fucom, fucomp (m32fp, m64fp, st(i) and the DC D0+i, DC D8+i, DE D0+i aliases),
+/// fcompp, fucompp, then fnstsw ax and fnstsw m16, as (name, code): the condition codes and
+/// the top as the status word (HBM at 911976de: fnstsw 141 M, fcomp 107 M fallbacks a run).
+/// The code reads [esi] (a double) and [esi+8] (a single) and writes [esi+16..].
+fn com_cases() -> Vec<(String, Asm)> {
+    let sw = |a: &mut CodeAssembler| {
+        a.fnstsw(ax)?;
+        a.fnstsw(word_ptr(esi + 16))
+    };
+    let mut v = vec![
+        case("fcom m32fp", move |a| {
+            a.fcom(dword_ptr(esi + 8))?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fcom m64fp", move |a| {
+            a.fcom(qword_ptr(esi))?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fcomp m32fp", move |a| {
+            a.fcomp(dword_ptr(esi + 8))?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fcomp m64fp", move |a| {
+            a.fcomp(qword_ptr(esi))?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fcom st(3); fcomp st(1)", move |a| {
+            a.fcom_2(st0, st3)?;
+            a.fnstsw(word_ptr(esi + 18))?;
+            a.fcomp_2(st0, st1)?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fucom st(2); fucomp st(5)", move |a| {
+            a.fucom(st0, st2)?;
+            a.fnstsw(word_ptr(esi + 18))?;
+            a.fucomp(st0, st5)?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fcompp", move |a| {
+            a.fcompp()?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fucompp", move |a| {
+            a.fucompp()?;
+            sw(a)?;
+            a.ret()
+        }),
+        case("fcom/fcomp aliases DC D0+i, DC D8+i, DE D0+i", move |a| {
+            a.db(&[0xdc, 0xd3])?; // fcom st(3)
+            a.fnstsw(word_ptr(esi + 18))?;
+            a.db(&[0xdc, 0xd9])?; // fcomp st(1)
+            a.fnstsw(word_ptr(esi + 20))?;
+            a.db(&[0xde, 0xd2])?; // fcomp st(2)
+            sw(a)?;
+            a.ret()
+        }),
+        // The condition codes as the region found them (the host's copy in).
+        case("fnstsw (no compare)", move |a| {
+            sw(a)?;
+            a.ret()
+        }),
+        case("fcomp; fnstsw ax; test ah, 41h; setz", move |a| {
+            a.fcomp(dword_ptr(esi + 8))?;
+            a.fnstsw(ax)?;
+            a.test(ah, 0x41)?;
+            a.setz(byte_ptr(esi + 22))?;
+            a.ret()
+        }),
+    ];
+    v.push(case("fcom; fxam (fallback); fnstsw; fucompp", move |a| {
+        a.fcom(qword_ptr(esi))?;
+        a.fxam()?;
+        a.fnstsw(word_ptr(esi + 18))?;
+        a.fucompp()?;
+        sw(a)?;
+        a.ret()
+    }));
+    v
+}
+
+/// The compare forms and fnstsw leave nothing to the interpreter.
+#[test]
+fn x87_com_lowered() {
+    let _serial = crate::tests_exec::serial();
+    let mut bad = Vec::new();
+    let cases = com_cases();
+    for (name, f) in &cases[..cases.len() - 1] {
+        let mut ctx = test_ctx(1);
+        put(&mut ctx, CODE, name, f);
+        let read = |a: u32| ctx.memory.read::<[u8; 15]>(a);
+        let plain = |a: u32| (CODE..CODE + SPAN).contains(&a);
+        let fm = front::form(CODE, &read, &plain).expect("region");
+        let n = front::lower(&fm).1.fallbacks;
+        if n != 0 {
+            bad.push(format!("{name}: {n} fallbacks"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("; "));
+}
+
+/// The compares and fnstsw against the interpreter (`diff_run`: eax, the stores, the x87 stack,
+/// top and condition codes), from every top 0..=8 with each preset condition code pattern (C1
+/// too), over every pair (a, b) of F64S as in `x87_arith`: less, equal (+0 and -0 too),
+/// greater, and unordered with either operand a NaN; both engines.
+#[test]
+fn x87_com() {
+    let _serial = crate::tests_exec::serial();
+    let cases = com_cases();
+    let mut runs = 0;
+    let mut bad = Vec::new();
+    for canon in [false, true] {
+        let (mut ctx, mut j, idx) = compiled(&cases, canon);
+        for ((name, _), &i) in cases.iter().zip(&idx) {
+            for top in 0..=8usize {
+                for (ai, &a) in F64S.iter().enumerate() {
+                    for (bi, &b) in F64S.iter().enumerate() {
+                        let r = &mut ctx.cpu.regs;
+                        (r.esi, r.esp, r.eax) = (DATA, STACK, 0x1234_5678);
+                        ctx.cpu.flags = Flags::from_bits_retain(0x2);
+                        ctx.cpu.fpu = Default::default();
+                        ctx.cpu.fpu.st_top = top;
+                        // C1 (0x200) too: a compare clears it.
+                        ctx.cpu.fpu.cc = [0, 0x4000, 0x4500, 0x0100, 0x4700][(ai + bi + top) % 5];
+                        ctx.cpu.fpu.st = [f64::from_bits(b); 8];
+                        ctx.cpu.fpu.st[top.min(7)] = f64::from_bits(a);
+                        ctx.memory.write::<u32>(STACK, DONE);
+                        ctx.memory.write::<u64>(DATA, b);
+                        ctx.memory
+                            .write::<u64>(DATA + 8, F32S[(ai + bi) % F32S.len()] as u64);
+                        ctx.memory.write::<u64>(DATA + 16, 0xa5a5_a5a5_a5a5_a5a5);
+                        let ((x, _), d) = diff_run(&mut j, &mut ctx, i);
+                        if !d.is_empty() && bad.len() < 12 {
+                            bad.push(format!(
+                                "{name}, canon {canon}, top {top}, a {a:#x}, b {b:#x}: {}",
+                                d.join("; ")
+                            ));
+                        }
+                        assert!(x.instrs > 0, "{name}: ran nothing");
+                        runs += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert_eq!(runs, 2 * cases.len() * 9 * F64S.len() * F64S.len());
 }
