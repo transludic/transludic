@@ -369,6 +369,20 @@ unsafe impl Send for Backend {}
 
 static BACKEND: Mutex<Option<Backend>> = Mutex::new(None);
 
+/// BACKEND, recovered if a panic while it was held poisoned it (logged once; the panic itself
+/// was reported where it happened). The backend carries on with the state it had.
+fn backend_lock() -> std::sync::MutexGuard<'static, Option<Backend>> {
+    BACKEND.lock().unwrap_or_else(|e| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            log::error!(
+                "d3d9: an earlier panic poisoned the GL backend's lock; carrying on with its state"
+            )
+        });
+        e.into_inner()
+    })
+}
+
 /// Create the backend for a device whose back buffer is `width` x `height`.
 pub fn init(thread: u32, width: u32, height: u32) {
     // THESEUS_D3D9_CS: the context is made (current) on the render thread (cs.rs).
@@ -376,9 +390,7 @@ pub fn init(thread: u32, width: u32, height: u32) {
 }
 
 fn init_here(thread: u32, width: u32, height: u32) {
-    let mut b = BACKEND
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut b = backend_lock();
     if b.is_some() {
         return;
     }
@@ -396,9 +408,8 @@ fn init_here(thread: u32, width: u32, height: u32) {
 pub fn recreate(thread: u32, width: u32, height: u32) {
     // (The old backend's GL objects are deleted where its context is current.)
     super::cs::sync(|| {
-        if let Ok(mut b) = BACKEND.lock() {
-            b.take();
-        }
+        // A poisoned lock is taken too: a Reset after a panic makes the backend afresh.
+        backend_lock().take();
         init_here(thread, width, height);
     })
 }
@@ -506,9 +517,7 @@ fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> 
 }
 
 fn with_cache_here<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
-    let mut g = BACKEND
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut g = backend_lock();
     let b = g.as_mut()?;
     #[cfg(not(target_family = "wasm"))]
     if ctx.thread_id != b.thread {
@@ -3962,6 +3971,10 @@ pub fn set_palette(entries: &[[u8; 4]; 256]) {
         b.palette = *entries;
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "tests_backend_poison.rs"]
+mod tests_backend_poison;
 
 #[cfg(test)]
 mod tests {
