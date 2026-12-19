@@ -39,7 +39,7 @@ pub fn refreshes(interval: u32) -> u64 {
 /// The frame period THESEUS_FPS_CAP asks for (0: no cap).
 pub fn cap_period(cap: Option<u32>) -> u64 {
     match cap {
-        Some(n) if n > 0 => SEC / n as u64,
+        Some(n) => SEC.checked_div(u64::from(n)).unwrap_or(0),
         _ => 0,
     }
 }
@@ -59,13 +59,19 @@ pub fn deadline(
         .map(|d| d.saturating_add(cap));
     let by_vblank = last_shown
         .filter(|_| refreshes != 0 && refresh != 0)
-        .map(|s| s.saturating_add(refreshes * refresh - refresh / 2));
+        .map(|s| {
+            s.saturating_add(
+                refreshes
+                    .saturating_mul(refresh)
+                    .saturating_sub(refresh >> 1),
+            )
+        });
     by_cap.max(by_vblank)
 }
 
 /// How long to wait at `now` for `target`: None when it has passed (a slow frame never waits).
 pub fn wait(target: Option<u64>, now: u64) -> Option<u64> {
-    target.filter(|&t| t > now).map(|t| t - now)
+    target.and_then(|t| t.checked_sub(now)).filter(|&d| d != 0)
 }
 
 /// The cap's next deadline chain point: the deadline waited for, or `now` for a late frame (so
@@ -99,14 +105,16 @@ fn now_ns() -> u64 {
     };
     // SAFETY: clock_gettime writes the timespec it is given.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    (ts.tv_sec as u64).saturating_mul(SEC) + ts.tv_nsec as u64
+    (ts.tv_sec as u64)
+        .saturating_mul(SEC)
+        .saturating_add(ts.tv_nsec as u64)
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn sleep_until(t: u64) {
     let ts = libc::timespec {
-        tv_sec: (t / SEC) as libc::time_t,
-        tv_nsec: (t % SEC) as libc::c_long,
+        tv_sec: t.checked_div(SEC).unwrap_or(0) as libc::time_t,
+        tv_nsec: t.checked_rem(SEC).unwrap_or(0) as libc::c_long,
     };
     // SAFETY: an absolute sleep on the monotonic clock; EINTR just ends this step early.
     unsafe {
@@ -138,7 +146,8 @@ pub fn before_show(ctx: &mut Context, interval: u32, hz: u32) {
         if cap == 0 && n == 0 {
             return;
         }
-        let refresh = SEC / if hz == 0 { 60 } else { hz as u64 };
+        // hz 0 (unknown): 60 Hz.
+        let refresh = SEC.checked_div(u64::from(hz)).unwrap_or(16_666_666);
         let target = deadline(LAST_DEADLINE.get(), LAST_SHOWN.get(), cap, n, refresh);
         let start = now_ns();
         LAST_DEADLINE.set(Some(next_anchor(target, start)));
@@ -153,7 +162,7 @@ pub fn before_show(ctx: &mut Context, interval: u32, hz: u32) {
             if now >= t {
                 break;
             }
-            let step = t.min(now + STEP_NS);
+            let step = t.min(now.saturating_add(STEP_NS));
             crate::gil::blocking(|| sleep_until(step));
         }
     }

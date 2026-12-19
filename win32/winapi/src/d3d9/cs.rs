@@ -367,14 +367,20 @@ pub fn count_present() {
         return;
     }
     let n = s.presents;
+    // checked_div: n >= STATS_EVERY here, but no panic path on a log line.
+    let avg = |v: u64, unit: u64| {
+        v.checked_div(n)
+            .and_then(|a| a.checked_div(unit))
+            .unwrap_or(0)
+    };
     log::info!(
         "d3d9 cs: per present over {n}: diff {} us, {} fields, {} objects, {} KB copied, {} sync, {} deferred",
-        s.diff_ns / n / 1000,
-        s.sets / n,
-        s.objs / n,
-        s.bytes / n / 1024,
-        s.syncs / n,
-        s.defers / n
+        avg(s.diff_ns, 1000),
+        avg(s.sets, 1),
+        avg(s.objs, 1),
+        avg(s.bytes, 1024),
+        avg(s.syncs, 1),
+        avg(s.defers, 1)
     );
     *s = Stats::default();
 }
