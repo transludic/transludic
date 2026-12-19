@@ -250,6 +250,15 @@ include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
 #[cfg(any(test, feature = "builtin-table"))]
 include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 
+/// Builtins (`BUILTIN_TABLE` names) that write no guest memory but the return slot their call
+/// pushes, and run no guest code: the JIT skips its check of the calling region's code after
+/// one (theseus_jit::set_no_write), unless the thread let others run meanwhile
+/// (runtime::yields). `no_guest_write_builtins` checks each.
+pub const NO_GUEST_WRITE: &[&str] = &["winmm::timeGetTime", "kernel32::GetTickCount"];
+
+#[cfg(test)]
+mod no_guest_write_tests;
+
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).
 pub mod stub_kind {
