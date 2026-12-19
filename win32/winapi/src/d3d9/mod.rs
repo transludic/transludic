@@ -9704,6 +9704,8 @@ mod edge_tests_device_teardown;
 #[cfg(test)]
 mod edge_tests_gdi_window;
 #[cfg(test)]
+mod edge_tests_gl_state;
+#[cfg(test)]
 mod edge_tests_instancing;
 #[cfg(test)]
 mod edge_tests_locks;
