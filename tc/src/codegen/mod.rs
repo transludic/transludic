@@ -45,6 +45,8 @@ mod tests_smc;
 #[cfg(test)]
 mod tests_smcflow;
 #[cfg(test)]
+mod tests_sse;
+#[cfg(test)]
 mod tests_tcdos;
 #[cfg(test)]
 mod tests_wordframe;
