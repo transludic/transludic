@@ -289,10 +289,15 @@ pub(crate) fn send(
     wake();
     let deadline = timeout.map(|ms| host::host().time().wrapping_add(ms));
     let block = flags & SMTO_BLOCK != 0;
+    // On the main thread, messages other processes sent to this one's windows run meanwhile
+    // too (they arrive without a signal: looked for every few ms), so a cross-thread send
+    // waiting on a thread that is itself waiting on another process doesn't wait for good.
+    let foreign = me == super::message::MAIN_THREAD_ID && !block;
     enum Got {
         Reply(u32),
         Failed,
         Incoming,
+        Foreign,
     }
     loop {
         let got = crate::gil::wait_until(
@@ -310,14 +315,21 @@ pub(crate) fn send(
                         Some(Got::Failed)
                     }
                     None => Some(Got::Failed),
-                    Some(_) => (!block
-                        && q.entries
-                            .iter()
-                            .any(|e| e.to == me && e.state == State::Queued))
-                    .then_some(Got::Incoming),
+                    Some(_) => {
+                        if !block
+                            && q.entries
+                                .iter()
+                                .any(|e| e.to == me && e.state == State::Queued)
+                        {
+                            Some(Got::Incoming)
+                        } else {
+                            (foreign && crate::kernel32::xproc::sends_waiting())
+                                .then_some(Got::Foreign)
+                        }
+                    }
                 }
             },
-            || None,
+            || (foreign && crate::kernel32::xproc::linked()).then_some(5),
         );
         match got {
             Some(Got::Reply(r)) => return Some(r),
@@ -329,6 +341,11 @@ pub(crate) fn send(
             // process_sent_messages), so two threads sending to each other don't deadlock.
             Some(Got::Incoming) => {
                 process(ctx);
+            }
+            // (Wine: process_sent_messages runs other processes' sends too; review round 1,
+            // finding 6.)
+            Some(Got::Foreign) => {
+                super::message::run_foreign_sends(ctx);
             }
             None => {
                 // Timed out. Wine: server/queue.c result_timeout: a message the receiver hasn't

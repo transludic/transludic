@@ -2315,6 +2315,18 @@ pub(crate) fn run_foreign_sends(ctx: &mut Context) {
     });
 }
 
+/// A SendMessage to another process's window waiting for its reply: the messages other
+/// processes sent to this one run (run_foreign_sends), and, unless SMTO_BLOCK, those this
+/// process's other threads sent to this thread (sent.rs), so a send cycle through another
+/// process and another thread doesn't wait for good (review round 1 of issue 2213, finding 6).
+// Wine: dlls/win32u/message.c wait_message_reply (process_sent_messages, one queue for both)
+pub(crate) fn run_sends_while_waiting(ctx: &mut Context, flags: u32) {
+    run_foreign_sends(ctx);
+    if flags & super::sent::SMTO_BLOCK == 0 {
+        super::sent::process(ctx);
+    }
+}
+
 /// SendNotifyMessage: a window of this thread gets the message at once (its procedure runs,
 /// the result is dropped); another thread's is queued for that thread (sent.rs) and another
 /// process's there, and nothing waits for either;

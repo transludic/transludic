@@ -521,8 +521,8 @@ pub(crate) fn send_message_timeout(
         },
         _ => {
             // Another process's window (issue 1463): run there, its result (the messages
-            // other processes send to this one run meanwhile).
-            let mut run = || super::message::run_foreign_sends(ctx);
+            // other processes and this one's other threads send to this one run meanwhile).
+            let mut run = || super::message::run_sends_while_waiting(ctx, flags);
             if let Some(r) = crate::kernel32::xproc::send_foreign(hwnd, msg, w, l, &mut run) {
                 return Some(r);
             }
