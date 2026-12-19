@@ -34,12 +34,28 @@
 //! progress callback pumps messages), which looks like a spin to PeekMessage but reads no clock;
 //! its menus, which do spin, watch the clock between frames.
 //! THESEUS_IDLE_STATS=1 logs, every second, what the program polled and how long it waited.
+//!
+//! A yield (Sleep(0), SwitchToThread) that found no other thread to run is a poll too: a loop of
+//! them waits for another thread or the clock, and on Windows (Wine: NtYieldExecution's
+//! sched_yield) such a loop keeps a core busy when nothing else is runnable. Here, after `spin`
+//! of back-to-back yields (at most YIELD_GAP_US apart: a loop that does work between them never
+//! waits) with no message waiting, a yield sleeps for YIELD_WAIT_US (or until the next timer
+//! callback is due), so a yield returns at most ~0.5 ms late (the sleep plus the host's timer
+//! slack) while the core idles. In parallel mode another guest thread may be running beside the
+//! loop (gil::yield_now can't tell): it then sees the loop's reaction to it that much late, as
+//! with any wait here. Yields have their own streak, and don't wait under THESEUS_IDLE=clock.
 
 use std::cell::{Cell, RefCell};
 use std::sync::LazyLock;
 
 /// How long a program polls with nothing else going on before its polls wait (µs).
 const SPIN_US: u64 = 500;
+/// The longest wait at a yield (Sleep(0), SwitchToThread) in a spinning loop (µs): the most the
+/// loop sees what it waits for late.
+const YIELD_WAIT_US: u64 = 400;
+/// The most of the program's own time between two yields that still counts as one loop (µs): a
+/// loop that does real work between yields (20 µs and up) never waits.
+const YIELD_GAP_US: u64 = 15;
 
 struct Config {
     on: bool,
@@ -56,6 +72,8 @@ struct Limits {
     /// For PeekMessage, and for clock reads.
     gap_us: u64,
     clock_gap_us: u64,
+    /// Between two yields: a loop of yields that waits for a flag does next to nothing else.
+    yield_gap_us: u64,
 }
 
 /// The host clock's step (µs), measured: a browser may reduce performance.now()'s precision,
@@ -92,6 +110,7 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
             spin_us: next(SPIN_US),
             gap_us: next(100),
             clock_gap_us: 0,
+            yield_gap_us: YIELD_GAP_US,
         },
         wait_us: next(1000),
     };
@@ -99,6 +118,7 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
     let step = clock_step_us();
     config.limits.gap_us = config.limits.gap_us.max(2 * step);
     config.limits.clock_gap_us = config.limits.clock_gap_us.max(2 * step);
+    config.limits.yield_gap_us = config.limits.yield_gap_us.max(2 * step);
     if config.stats {
         log::info!(
             "idle: waiting {}, spin {} us, gap {} us, clock gap {} us (clock step {} us), wait {} us",
@@ -120,6 +140,8 @@ pub enum Poll {
     Peek,
     /// timeGetTime, GetTickCount, QueryPerformanceCounter.
     Clock,
+    /// Sleep(0) or SwitchToThread, which found no other thread to run.
+    Yield,
 }
 
 /// What a program did that isn't polling.
@@ -173,6 +195,7 @@ struct Stats {
     since: u64,
     peeks: u32,
     clocks: u32,
+    yields: u32,
     frames: u32,
     messages: u32,
     reads: u32,
@@ -187,6 +210,8 @@ struct Stats {
 
 thread_local! {
     static STREAK: Cell<Streak> = const { Cell::new(Streak::NEW) };
+    /// The thread's run of yields (Sleep(0), SwitchToThread): apart from STREAK's polls.
+    static YIELD_STREAK: Cell<Streak> = const { Cell::new(Streak::NEW) };
     static STATS: RefCell<Stats> = RefCell::new(Stats::default());
 }
 
@@ -331,6 +356,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
     let l = config.limits;
     let gap_limit = match what {
         Poll::Peek => l.gap_us,
+        Poll::Yield => l.yield_gap_us,
         Poll::Clock => l.clock_gap_us,
     };
     let (spinning, ended) = streak.poll(entered, l.spin_us, gap_limit);
@@ -339,14 +365,14 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
         record(what, now, gap, ended.unwrap_or(0));
     }
     let mut waited = false;
-    if config.on && spinning && (config.peek_waits || matches!(what, Poll::Clock)) {
-        // Until the next timer callback is due (its ms begins), at most `wait`.
+    if config.on && spinning && (config.peek_waits || !matches!(what, Poll::Peek)) {
         let now_ms = now / 1000;
-        let wait = match crate::winmm::next_timer_in(now_ms as u32) {
-            Some(due) => ((now_ms + due as u64) * 1000).saturating_sub(now),
-            None => config.wait_us,
-        }
-        .min(config.wait_us);
+        let wait = wait_us(
+            what,
+            now,
+            crate::winmm::next_timer_in(now_ms as u32),
+            config.wait_us,
+        );
         if wait > 0 {
             crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
             runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
@@ -364,11 +390,82 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
     waited
 }
 
+/// How long a spinning poll at `now` (µs) waits: until the next timer callback is due (its ms
+/// begins; `due`: ms from now's), at most `wait` (THESEUS_IDLE's), and at a yield at most
+/// YIELD_WAIT_US.
+fn wait_us(what: Poll, now: u64, due: Option<i32>, wait: u64) -> u64 {
+    let cap = match what {
+        Poll::Yield => wait.min(YIELD_WAIT_US),
+        Poll::Peek | Poll::Clock => wait,
+    };
+    let now_ms = now / 1000;
+    match due {
+        Some(due) => ((now_ms + due.max(0) as u64) * 1000).saturating_sub(now),
+        None => cap,
+    }
+    .min(cap)
+}
+
+/// A yield (Sleep(0), SwitchToThread) found no other thread to run. If the program has been
+/// yielding back to back (its own streak: at most `yield_gap` between yields, for `spin`), with
+/// no message waiting for it, wait (see the module comment) and return true. Yields keep a
+/// streak of their own, so they neither make nor break a spin of PeekMessage or clock reads.
+pub fn yielded(ctx: &runtime::Context) -> bool {
+    let config = &*CONFIG;
+    if !enabled() || crate::winmm::in_timer() {
+        return false;
+    }
+    let now = now_us();
+    let mut streak = YIELD_STREAK.get();
+    let gap = now.saturating_sub(streak.last);
+    let (spinning, ended) = streak.poll(now, config.limits.spin_us, config.limits.yield_gap_us);
+    if config.stats {
+        record(Poll::Yield, now, gap, ended.unwrap_or(0));
+    }
+    // Not under THESEUS_IDLE=clock (only clock reads wait there: see the module comment).
+    let mut waited = false;
+    if config.on && spinning && config.peek_waits && !messages_waiting(ctx) {
+        let due = crate::winmm::next_timer_in((now / 1000) as u32);
+        let wait = wait_us(Poll::Yield, now, due, config.wait_us);
+        if wait > 0 {
+            // Wine: dlls/ntdll/unix/sync.c NtDelayExecution: a zero timeout is NtYieldExecution
+            // (sched_yield), which returns at once when nothing else is runnable.
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "Sleep(0)/SwitchToThread: a loop of yields with nothing else to run sleeps up to \
+                 0.5 ms (Wine and Windows return at once and keep the core busy)"
+            );
+            crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
+            runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+            streak.last = now_us();
+            waited = true;
+            if config.stats {
+                STATS.with_borrow_mut(|st| {
+                    st.waits += 1;
+                    st.waited_us += streak.last - now;
+                });
+            }
+        }
+    }
+    YIELD_STREAK.set(streak);
+    waited
+}
+
+/// The main thread has a message or input waiting (user32's queue status): a yield doesn't
+/// wait then. Other threads' loops of yields don't read messages.
+fn messages_waiting(ctx: &runtime::Context) -> bool {
+    const MAIN_THREAD_ID: u32 = 1;
+    ctx.thread_id == MAIN_THREAD_ID
+        && crate::user32::queue_bits(ctx).0 & crate::user32::QS_ALLINPUT != 0
+}
+
 fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
     STATS.with_borrow_mut(|st| {
         match what {
             Poll::Peek => st.peeks += 1,
             Poll::Clock => st.clocks += 1,
+            Poll::Yield => st.yields += 1,
         }
         let bucket = [10, 50, 100, 250, 500, 1000, 2000]
             .iter()
@@ -383,12 +480,13 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
             let secs = (now - st.since) as f64 / 1e6;
             let (timers, dropped) = crate::winmm::take_timer_counts();
             log::info!(
-                "idle: {:.2}s: {} empty peeks, {} clock reads, {} frames, {} messages, {} reads; \
+                "idle: {:.2}s: {} empty peeks, {} clock reads, {} empty yields, {} frames, {} messages, {} reads; \
                  waited {} times, {:.1} ms; gaps <10/50/100/250/500/1000/2000/more us {:?}; \
                  longest run {:.1} ms; {} timer callbacks, {} ticks dropped",
                 secs,
                 st.peeks,
                 st.clocks,
+                st.yields,
                 st.frames,
                 st.messages,
                 st.reads,
@@ -406,6 +504,10 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
         }
     });
 }
+
+#[cfg(test)]
+#[path = "idle_tests_yield.rs"]
+mod tests_yield;
 
 #[cfg(test)]
 mod tests {
