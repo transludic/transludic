@@ -2306,7 +2306,9 @@ impl Backend {
             // doesn't move instanced arrays).
             let per_instance = instance_stream(st, d, e.stream);
             let step = if per_instance { 0 } else { base as u64 };
-            let at = offset as u64 + step * stride as u64 + e.offset as u64;
+            let at = (offset as u64)
+                .saturating_add(step.saturating_mul(stride as u64))
+                .saturating_add(e.offset as u64);
             if at % unit != 0 || stride as u64 % unit != 0 || at > i32::MAX as u64 {
                 return false;
             }
@@ -2356,7 +2358,7 @@ impl Backend {
                 count
             };
             let start = (vertex0 + skip * stride as u64).min(u32::MAX as u64);
-            let len = (n * stride as u64).min(u32::MAX as u64);
+            let len = n.saturating_mul(stride as u64).min(u32::MAX as u64);
             let Some(buf) = self.sync_buffer(ctx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
             else {
                 return false;
