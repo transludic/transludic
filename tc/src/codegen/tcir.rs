@@ -261,7 +261,7 @@ impl CodeGen<'_> {
 /// The generated crate's build.rs in IR mode.
 const BUILD_RS: &str = r#"// Written by tc (IR mode): compiles ir/*.ll with
 // rustup's llvm-tools (opt -O2, llc -O2; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
-// parallel, and links them as a static library.
+// parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links them as a static library.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -272,6 +272,7 @@ fn main() {
     let target = env("TARGET");
     println!("cargo:rerun-if-changed=ir");
     println!("cargo:rerun-if-env-changed=TCIR_LLVM_BIN");
+    println!("cargo:rerun-if-env-changed=TCIR_LLC_JOBS");
     let bin = match std::env::var("TCIR_LLVM_BIN") {
         Ok(b) => PathBuf::from(b),
         Err(_) => {
@@ -301,7 +302,14 @@ fn main() {
         llc_args.push("-relocation-model=pic".into());
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // At most cargo's job count (NUM_JOBS, from -j; TCIR_LLC_JOBS overrides): a big game's parts
+    // take GBs each in opt/llc, and its builds run at -j1 to bound memory.
+    let threads = std::env::var("TCIR_LLC_JOBS")
+        .or_else(|_| std::env::var("NUM_JOBS"))
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let objs: Vec<PathBuf> = lls.iter().map(|l| out.join(l.file_name().unwrap()).with_extension("o")).collect();
     std::thread::scope(|s| {
         for _ in 0..threads.min(lls.len()) {
