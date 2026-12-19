@@ -42,9 +42,13 @@ mod tests_ext;
 #[cfg(test)]
 mod tests_flags;
 #[cfg(test)]
+mod tests_hwrev;
+#[cfg(test)]
 mod tests_ir;
 #[cfg(test)]
 mod tests_spin;
+#[cfg(test)]
+mod tests_x87;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -186,6 +190,31 @@ static FRAME_EXITS: AtomicU64 = AtomicU64::new(0);
 /// Builtins the `ext` import ran from regions, of which the region's code had changed after.
 static EXT_RUNS: AtomicU64 = AtomicU64::new(0);
 static EXT_STALE: AtomicU64 = AtomicU64::new(0);
+/// `ext`'s builtin lookups (its per-store cache missed: `find_block`, `calls_back`, NO_WRITE).
+static EXT_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+/// `ext` runs of a NO_WRITE builtin that skipped the region code check.
+static EXT_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// THESEUS_JIT_EXT_VERIFY: check the code after a NO_WRITE builtin anyway; a change counts
+/// here (the builtin is wrongly listed) and the region leaves as for any changed code.
+static EXT_VERIFY: AtomicU32 = AtomicU32::new(0);
+static EXT_NOWRITE_BAD: AtomicU64 = AtomicU64::new(0);
+/// Builtins (addresses) that write no guest memory but their return slot and run no guest code
+/// (winapi::NO_GUEST_WRITE, resolved by the host): `set_no_write`.
+static NO_WRITE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The builtins at `addrs` write no guest memory but the return slot their call pushes and run
+/// no guest code: `ext` skips the region code check after them (winapi::NO_GUEST_WRITE).
+pub fn set_no_write(mut addrs: Vec<u32>) {
+    addrs.sort_unstable();
+    *NO_WRITE.lock().unwrap_or_else(|e| e.into_inner()) = addrs;
+}
+
+/// A statistics counter's `+= 1` without a locked add: only the guest thread running JIT code
+/// bumps the hot ones, and a count lost to a race between guest threads is only a statistic.
+#[inline]
+fn bump(c: &AtomicU64) {
+    c.store(c.load(Relaxed).wrapping_add(1), Relaxed);
+}
 /// Hook asks refused because the thread's JIT was busy (guest code run under a fallback or an
 /// `ext` builtin): that code was interpreted.
 static BUSY: AtomicU64 = AtomicU64::new(0);
@@ -244,6 +273,10 @@ pub fn install() {
     );
     STATS.store(
         u32::from(env_u32("THESEUS_JIT_STATS").unwrap_or(0) != 0),
+        Relaxed,
+    );
+    EXT_VERIFY.store(
+        u32::from(env_u32("THESEUS_JIT_EXT_VERIFY").unwrap_or(0) != 0),
         Relaxed,
     );
     MODE.store(mode, Relaxed);
@@ -369,10 +402,13 @@ struct HostData {
     /// Builtins that ran guest code while an `ext` ran them (the JIT was busy, so that code
     /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
     calls_back: std::collections::HashSet<u32>,
+    /// `ext`'s targets, direct-mapped by address: what `ext_kind` found (EXT_*).
+    ext_cache: [(u32, u8); EXT_CACHE],
     stop: Option<(u32, u32, Flow)>,
     /// The running region's vector registers (XMM and MMX) (front::Stats::xmm), which live in the state struct
     /// while it runs: `fallback` and `ext` copy them out to ctx and back around the host's step.
-    xmm: u16,
+    /// The x87 stack too (front::X87_USED).
+    xmm: u32,
     /// The difftest's log of what the JIT wrote: address, bytes before.
     log: Option<Vec<(u32, Window)>>,
     info: InstructionInfoFactory,
@@ -395,7 +431,7 @@ struct Compiled {
     frames: Vec<Vec<u32>>,
     replayable: bool,
     /// front::Stats::xmm.
-    xmm: u16,
+    xmm: u32,
     execs: Arc<AtomicU64>,
     count: Arc<AtomicU64>,
     /// Its module (`Jit::mods`) and export index there.
@@ -602,6 +638,7 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
                 writes: Vec::new(),
             }),
             calls_back: Default::default(),
+            ext_cache: [(0, EXT_EMPTY); EXT_CACHE],
             stop: None,
             xmm: 0,
             log: None,
@@ -746,20 +783,75 @@ fn fast_slot(pc: u32) -> usize {
     (pc.wrapping_mul(0x9E37_79B1) >> 20) as usize
 }
 
-/// `a == b`, in 8-byte words (regions' code is a few hundred bytes: no call to memcmp).
+/// `a == b` with no call to memcmp. A region's code (a few hundred bytes in a handful of ranges)
+/// is compared at every region entry and after every ext builtin (43 M times in an Abe run), and
+/// the 8-byte loop plus memcmp for each range's tail cost ~280 cycles per check there. Now 32
+/// bytes per step (SSE2, baseline on x86-64) and the tail as overlapping loads.
 #[inline(always)]
 fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    let n = a.len();
+    if n != b.len() {
         return false;
     }
-    let mut ca = a.chunks_exact(8);
-    let mut cb = b.chunks_exact(8);
-    for (x, y) in (&mut ca).zip(&mut cb) {
-        if x != y {
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: every load below reads inside 0..n of both slices.
+    unsafe {
+        if n >= 16 {
+            return wide_same(pa, pb, n);
+        }
+        let rd64 = |p: *const u8, i: usize| (p.add(i) as *const u64).read_unaligned();
+        let rd32 = |p: *const u8, i: usize| (p.add(i) as *const u32).read_unaligned();
+        if n >= 8 {
+            return rd64(pa, 0) == rd64(pb, 0) && rd64(pa, n - 8) == rd64(pb, n - 8);
+        }
+        if n >= 4 {
+            return rd32(pa, 0) == rd32(pb, 0) && rd32(pa, n - 4) == rd32(pb, n - 4);
+        }
+        (0..n).all(|i| *pa.add(i) == *pb.add(i))
+    }
+}
+
+/// `same_bytes` for n >= 16: 32-byte steps, then the last 16 (overlapping) bytes.
+/// SAFETY: pa and pb are valid for n >= 16 bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn wide_same(pa: *const u8, pb: *const u8, n: usize) -> bool {
+    use std::arch::x86_64::*;
+    // The xor of the 16 bytes at i.
+    let x = |i: usize| unsafe {
+        _mm_xor_si128(
+            _mm_loadu_si128(pa.add(i) as *const __m128i),
+            _mm_loadu_si128(pb.add(i) as *const __m128i),
+        )
+    };
+    let zero =
+        |v: __m128i| unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) == 0xffff };
+    let mut i = 0;
+    while i + 32 <= n {
+        if !zero(unsafe { _mm_or_si128(x(i), x(i + 16)) }) {
             return false;
         }
+        i += 32;
     }
-    ca.remainder() == cb.remainder()
+    if n - i > 16 && !zero(x(i)) {
+        return false;
+    }
+    i == n || zero(x(n - 16))
+}
+
+/// `same_bytes` for n >= 16 elsewhere: 8-byte words, the last one overlapping.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn wide_same(pa: *const u8, pb: *const u8, n: usize) -> bool {
+    let rd = |p: *const u8, i: usize| unsafe { (p.add(i) as *const u64).read_unaligned() };
+    let mut i = 0;
+    while i + 8 <= n {
+        if rd(pa, i) != rd(pb, i) {
+            return false;
+        }
+        i += 8;
+    }
+    i == n || rd(pa, n - 8) == rd(pb, n - 8)
 }
 
 fn read_window(ctx: &Context, a: u32) -> Window {
@@ -1298,8 +1390,19 @@ impl Jit {
 }
 
 /// The vector registers in `mask` (front::Stats::xmm: bit r xmm r, bit 8 + r mm r) from ctx
-/// into the state struct (ir::S_XMM, ir::S_MM).
-fn xmm_in(ctx: &Context, slot: *mut u8, mask: u16) {
+/// into the state struct (ir::S_XMM, ir::S_MM); with front::X87_USED, the x87 stack and control
+/// word (ir::S_FTOP, ir::S_ST, ir::S_FCW).
+fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
+    if mask & front::X87_USED != 0 {
+        let fpu = &ctx.cpu.fpu;
+        unsafe {
+            (slot.add(ir::S_FTOP as usize) as *mut u32).write(fpu.st_top as u32);
+            (slot.add(ir::S_FCW as usize) as *mut u32).write(fpu.control as u32);
+            for (k, v) in fpu.st.iter().enumerate() {
+                (slot.add(ir::S_ST as usize + 8 * k) as *mut u64).write_unaligned(v.to_bits());
+            }
+        }
+    }
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         let v = ctx.cpu64.xmm[r].to_le_bytes();
         unsafe {
@@ -1318,7 +1421,20 @@ fn xmm_in(ctx: &Context, slot: *mut u8, mask: u16) {
 }
 
 /// The vector registers in `mask` from the state struct back to ctx.
-fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u16) {
+fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
+    if mask & front::X87_USED != 0 {
+        let fpu = &mut ctx.cpu.fpu;
+        unsafe {
+            // The region keeps it in 0..=8 (ir::X87).
+            fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
+            fpu.control = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
+            for (k, v) in fpu.st.iter_mut().enumerate() {
+                *v = f64::from_bits(
+                    (slot.add(ir::S_ST as usize + 8 * k) as *const u64).read_unaligned(),
+                );
+            }
+        }
+    }
     for r in (0..8).filter(|r| mask & 1 << r != 0) {
         let mut v = [0u8; 16];
         unsafe {
@@ -1353,7 +1469,7 @@ fn mm_regs(m: &runtime::MMX) -> [u64; 8] {
 
 /// The fallback import: the interpreter steps the running region's instruction k.
 fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
-    FALLBACK_CALLS.fetch_add(1, Relaxed);
+    bump(&FALLBACK_CALLS);
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
     let slot = d.slot;
@@ -1367,7 +1483,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
         panic!("JIT: fallback {k} out of range");
     };
     if let Some(c) = FALLBACK_BY.get(ins.mnemonic() as usize) {
-        c.fetch_add(1, Relaxed);
+        bump(c);
     }
     if let Some(log) = d.log.as_mut() {
         log_writes(&mut d.info, ctx, &ins, log);
@@ -1417,7 +1533,8 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     }
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
-    if d.calls_back.contains(&t) || ctx.find_block(t).is_none() {
+    let kind = ext_kind(d, ctx, t);
+    if kind == EXT_DECLINE {
         return 0;
     }
     let slot = d.slot;
@@ -1427,12 +1544,18 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
             runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
     }
     xmm_out(slot, ctx, d.xmm);
+    // The return slot the builtin's call rewrites (runtime run_builtin pops it, call_builtin
+    // pushes its marker there).
+    let ret_slot = ctx.cpu.regs.esp;
     let busy = BUSY.load(Relaxed);
+    let yields = runtime::yields();
     ctx.depth += 1;
     let r = ctx.dispatch(t);
     ctx.depth -= 1;
-    if BUSY.load(Relaxed) != busy {
+    let ran_guest = BUSY.load(Relaxed) != busy;
+    if ran_guest {
         d.calls_back.insert(t);
+        d.ext_cache[ext_index(t)] = (t, EXT_DECLINE);
     }
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
@@ -1440,13 +1563,70 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
     xmm_in(ctx, slot, d.xmm);
-    EXT_RUNS.fetch_add(1, Relaxed);
+    bump(&EXT_RUNS);
+    // A builtin that writes no guest memory leaves the code as it was, unless guest code ran
+    // under it, another guest thread ran meanwhile, or the code holds its return slot.
+    let skip = kind == EXT_NO_WRITE
+        && !ran_guest
+        && runtime::yields() == yields
+        && !d.run.code.iter().any(|(a, b)| {
+            ret_slot < a.wrapping_add(b.len() as u32) && *a < ret_slot.wrapping_add(4)
+        });
+    if skip && EXT_VERIFY.load(Relaxed) == 0 {
+        bump(&EXT_SKIPS);
+        return 1;
+    }
     if code_same(ctx, &d.run.code) {
         1
     } else {
+        if skip {
+            if EXT_NOWRITE_BAD.fetch_add(1, Relaxed) < 4 {
+                eprintln!(
+                    "jit: ext: builtin {t:#x} is listed as writing no guest memory, but the region's code changed"
+                );
+            }
+        }
         EXT_STALE.fetch_add(1, Relaxed);
         2
     }
+}
+
+/// `ext_cache`'s size and kinds: not run in place (guest or translated code, or a builtin that
+/// ran guest code: `calls_back`), a builtin, a NO_WRITE builtin, nothing cached.
+const EXT_CACHE: usize = 64;
+const EXT_DECLINE: u8 = 0;
+const EXT_BUILTIN: u8 = 1;
+const EXT_NO_WRITE: u8 = 2;
+const EXT_EMPTY: u8 = 3;
+
+#[inline]
+fn ext_index(t: u32) -> usize {
+    (t ^ (t >> 6)) as usize % EXT_CACHE
+}
+
+/// What `ext` does with a jump to `t` (EXT_*), from the cache or found and cached. `blocks` and
+/// NO_WRITE don't change while a program runs; `calls_back` only grows, and updates the cache.
+#[inline]
+fn ext_kind(d: &mut HostData, ctx: &Context, t: u32) -> u8 {
+    let e = &mut d.ext_cache[ext_index(t)];
+    if e.0 == t && e.1 != EXT_EMPTY {
+        return e.1;
+    }
+    bump(&EXT_LOOKUPS);
+    let kind = if d.calls_back.contains(&t) || ctx.find_block(t).is_none() {
+        EXT_DECLINE
+    } else if NO_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .binary_search(&t)
+        .is_ok()
+    {
+        EXT_NO_WRITE
+    } else {
+        EXT_BUILTIN
+    };
+    *e = (t, kind);
+    kind
 }
 
 /// The difftest's store log: the bytes before a JIT store.
@@ -1709,6 +1889,11 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     let jlog = j.store.data_mut().log.take().unwrap_or_default();
     let (jregs, jflags, jxmm) = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu64.xmm);
     let jmm = mm_regs(&ctx.cpu.mmx);
+    let fpu_key = |c: &Context| {
+        let f = &c.cpu.fpu;
+        (f.st_top, f.st.map(f64::to_bits), f.control)
+    };
+    let jfpu = fpu_key(ctx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();
     // 2. Undo it.
     for (a, old) in jlog.iter().rev() {
@@ -1787,6 +1972,9 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
         if a != b {
             bad.push(format!("mm{r} jit {a:#018x} interp {b:#018x}"));
         }
+    }
+    if fpu_key(ctx) != jfpu {
+        bad.push(format!("x87 jit {jfpu:x?} interp {:x?}", fpu_key(ctx)));
     }
     if back != j.back {
         bad.push(format!("back edges jit {} interp {back}", j.back));
@@ -1907,9 +2095,12 @@ extern "C" fn report() {
         GONE_IN_REGION.load(Relaxed),
     );
     eprintln!(
-        "jit: ext: {} builtins run from regions ({} with the region's code changed after), {} hook asks while busy (interpreted)",
+        "jit: ext: {} builtins run from regions ({} with the region's code changed after; {} code checks skipped for builtins that write no guest memory, {} of those wrongly listed; {} lookups), {} hook asks while busy (interpreted)",
         EXT_RUNS.load(Relaxed),
         EXT_STALE.load(Relaxed),
+        EXT_SKIPS.load(Relaxed),
+        EXT_NOWRITE_BAD.load(Relaxed),
+        EXT_LOOKUPS.load(Relaxed),
         BUSY.load(Relaxed)
     );
     let mut by: Vec<(u64, iced_x86::Mnemonic)> = iced_x86::Mnemonic::values()

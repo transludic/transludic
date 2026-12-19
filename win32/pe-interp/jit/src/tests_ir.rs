@@ -124,11 +124,58 @@ fn op_f32_to_i32() {
 }
 
 #[test]
+fn op_x87() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::PushF32(0)));
+                push(o, Op::X87(X87::PushF64(0, 1)));
+                push(o, Op::X87(X87::PushSt(3)));
+                push(o, Op::X87(X87::SetSt(7)));
+                push(o, Op::X87(X87::Pop));
+                let lo = push(o, Op::X87(X87::St0Lo));
+                let hi = push(o, Op::X87(X87::St0Hi));
+                let f = push(o, Op::X87(X87::St0F32));
+                let x = push(o, Op::Bin(Bin::Xor, lo, hi));
+                push(o, Op::Bin(Bin::Xor, x, f))
+            },
+            0,
+        ),
+        "x87",
+    );
+}
+
+#[test]
+fn op_x87_int() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::PushI32(0)));
+                push(o, Op::X87(X87::PushI64(0, 1)));
+                push(o, Op::X87(X87::Xch(5)));
+                push(o, Op::StoreState(S_FCW, 2));
+                let a = push(o, Op::X87(X87::St0I16));
+                let b = push(o, Op::X87(X87::St0I32));
+                let c = push(o, Op::X87(X87::St0I64Lo));
+                let d = push(o, Op::X87(X87::St0I64Hi));
+                let cw = push(o, Op::LoadState(S_FCW));
+                let x = push(o, Op::Bin(Bin::Xor, a, b));
+                let y = push(o, Op::Bin(Bin::Xor, c, d));
+                let z = push(o, Op::Bin(Bin::Xor, x, y));
+                push(o, Op::Bin(Bin::Xor, z, cw))
+            },
+            0,
+        ),
+        "x87_int",
+    );
+}
+
+#[test]
 fn op_bin_all() {
     use Bin::*;
     for b in [
         Add, Sub, And, Or, Xor, Shl, ShrU, ShrS, Eq, Ne, LtU, LtS, LeU, LeS, GtU, GtS, GeU, GeS,
-        Mul, MulHS,
+        Mul, MulHS, MulHU,
     ] {
         both(
             &one(|o| push(o, Op::Bin(b, 0, 1)), 0),
