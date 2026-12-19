@@ -229,7 +229,7 @@ pub(crate) fn send(
             return None;
         }
         let id = q.next_id;
-        q.next_id += 1;
+        q.next_id = q.next_id.wrapping_add(1);
         push(
             &mut q,
             Entry {
@@ -337,7 +337,7 @@ pub(crate) fn post(
     {
         let mut q = queues();
         let id = q.next_id;
-        q.next_id += 1;
+        q.next_id = q.next_id.wrapping_add(1);
         push(
             &mut q,
             Entry {
@@ -442,7 +442,7 @@ fn reply(id: u64, result: u32) {
                 let (from, hwnd, msg) = (e.from, e.hwnd, e.msg);
                 q.entries.remove(i);
                 let id = q.next_id;
-                q.next_id += 1;
+                q.next_id = q.next_id.wrapping_add(1);
                 push(
                     &mut q,
                     Entry {
