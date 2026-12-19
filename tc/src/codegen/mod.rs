@@ -18,6 +18,7 @@ mod smc;
 mod sse;
 mod string;
 mod structure;
+mod tcir;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -1588,12 +1589,46 @@ regs.esp = {stack_pointer:#x};
         let mut cold_text = String::new();
         let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
+        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code.
+        let ir_sel = tcir::selection().filter(|_| {
+            !long_mode()
+                && !self.module.is_flat_dos()
+                && !coverage::on()
+                && !func::call_profile_on()
+                && !self.trace
+        });
+        let mut ir = tcir::Ir::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
         // messages out of the log.
         for f in &part.funcs {
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
-            static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
+            let lowered = match ir_sel {
+                Some(sel) if sel.wants(f.entry) && !self.cur_cold.get() => {
+                    match self.try_ir(f, &part, blocks) {
+                        Ok(r) => Some(r),
+                        Err((why, at)) => {
+                            ir.unlowered.push((f.entry, why, at));
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(r) = lowered {
+                let n = r.blocks.len();
+                let instrs = f
+                    .blocks
+                    .iter()
+                    .filter_map(|b| blocks.get(b).and_then(func::instrs))
+                    .map(|i| i.len())
+                    .sum();
+                ir.lowered.push((f.entry, n, instrs));
+                ir.regions.push(r);
+                self.gen_ir_wrapper(f);
+            } else {
+                static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
+            }
             *self.struct_stats.entry(self.struct_last).or_default() += 1;
             if self.cur_cold.get() {
                 cold_text.push_str(&self.buf.split_off(start));
@@ -1603,6 +1638,10 @@ regs.esp = {stack_pointer:#x};
             }
         }
         self.cur_cold.set(false);
+        if ir_sel.is_some() {
+            self.finish_ir(outdir, &ir, &part)?;
+            boundaries.push(self.buf.len());
+        }
         if !self.cold.is_empty() {
             log::info!(
                 "keep: {} direct references from hot to cold code dispatched",

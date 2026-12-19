@@ -79,6 +79,10 @@ pub struct Formed {
     pub frames: Vec<Vec<u32>>,
     /// The code bytes the region was formed from, as (address, length) ranges.
     pub ranges: Vec<(u32, u32)>,
+    /// A tc function (tcfn.rs): a fall-through into a block of the region is an edge, a direct
+    /// call with a block at its return address returns there (`Call::cont`), and back edges
+    /// don't poll.
+    tc: bool,
 }
 
 impl Formed {
@@ -184,6 +188,7 @@ pub fn form(
         index: HashMap::new(),
         frames: vec![Vec::new()],
         ranges: Vec::new(),
+        tc: false,
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -362,6 +367,15 @@ impl Formed {
             (End::Jmp, Some(l)) => {
                 let t = l.near_branch32();
                 add(self.block_of(t, b.frame), is_back(t, l.ip32()));
+            }
+            (End::Call | End::CallInd, Some(l)) if self.tc => {
+                add(None, false);
+                if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                    add(Some(s), false);
+                }
+            }
+            (End::Stop(pc), _) if self.tc && self.block_of(pc, b.frame).is_some() => {
+                add(self.block_of(pc, b.frame), false);
             }
             (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
             (End::Ret, Some(_)) | (End::JmpInd, Some(_)) if b.end == End::Ret || b.frame != 0 => {
@@ -771,7 +785,7 @@ impl Fe<'_> {
     fn target(&mut self, pc: u32, frame: u32, kind: u32, at: u32, count: u32) -> Target {
         match self.f.block_of(pc, frame) {
             Some(to) => {
-                let poll = (kind == EXIT_JUMP && is_back(pc, at)).then(|| {
+                let poll = (kind == EXIT_JUMP && is_back(pc, at) && !self.f.tc).then(|| {
                     let t = self.c(pc);
                     Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
                 });
@@ -834,6 +848,12 @@ impl Fe<'_> {
                 (End::Stop(pc), None) => (pc, pc),
                 _ => (0, 0),
             };
+            // tc: a fall-through into the function's next block.
+            if self.f.tc && self.f.block_of(pc, frame).is_some() {
+                let t = self.target(pc, frame, EXIT_NEXT, at, n);
+                self.emit(Op::Br(t));
+                return;
+            }
             // No block of the region can start at `pc` either: always out.
             let t = self.c(pc);
             let x = self.exit(EXIT_NEXT, at, n, t, frame, 0);
@@ -885,11 +905,16 @@ impl Fe<'_> {
                     self.ind_target(i)
                 };
                 let exit = self.exit(EXIT_CALL, at, n, target, frame, next);
+                let cont = if self.f.tc {
+                    self.f.block_of(next, frame).map(|b| b as B)
+                } else {
+                    None
+                };
                 self.emit(Op::Call(Box::new(Call {
                     conv: Conv::Unknown,
                     stack_adj: None,
                     exit,
-                    cont: None,
+                    cont,
                 })));
             }
             End::Ret => {
@@ -1924,6 +1949,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
         blocks: Vec::with_capacity(f.blocks.len()),
         slots: 0,
         frames: f.frames.clone(),
+        entries: Vec::new(),
     };
     let mut st = Stats::default();
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -2257,4 +2283,149 @@ fn is_cmov(m: Mnemonic) -> bool {
             | Cmovp
             | Cmovnp
     )
+}
+
+/// tc's whole functions (deusex-web traces/jit-NOTES.md, "tc IR v1"): a `Formed` from the
+/// function's own blocks instead of `form`'s budgeted search, lowered into one region with
+/// every block an entry.
+pub mod tcfn {
+    use super::*;
+
+    /// Why a function can't be lowered whole: the instruction, and what about it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reject {
+        pub at: u32,
+        pub mnemonic: Mnemonic,
+        pub why: &'static str,
+    }
+
+    /// How `i` ends a block (None: it doesn't), as `decode` classifies it; Err for control flow
+    /// the front end has no block end for (it would `Stop` there).
+    fn end_of(i: &Instruction) -> Option<Result<End, ()>> {
+        Some(Ok(match i.flow_control() {
+            FlowControl::Next => return None,
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+                if i.op0_kind() == OpKind::NearBranch32 && is_jcc_or_jmp(i.mnemonic()) =>
+            {
+                if i.mnemonic() == Mnemonic::Jmp {
+                    End::Jmp
+                } else {
+                    End::Jcc
+                }
+            }
+            FlowControl::Call if i.op0_kind() == OpKind::NearBranch32 => End::Call,
+            FlowControl::IndirectCall if ind_operand_ok(i) => End::CallInd,
+            FlowControl::IndirectBranch if ind_operand_ok(i) && i.mnemonic() == Mnemonic::Jmp => {
+                End::JmpInd
+            }
+            FlowControl::Return
+                if i.mnemonic() == Mnemonic::Ret
+                    && matches!(i.op_count(), 0 | 1)
+                    && (i.op_count() == 0 || i.op0_kind() == OpKind::Immediate16) =>
+            {
+                End::Ret
+            }
+            _ => return Some(Err(())),
+        }))
+    }
+
+    /// The function at `entry` from its blocks (start address, instructions; the entry's block
+    /// first is not required). A block runs on past calls (tc's builtin calls): it is split
+    /// after each, the next instruction starting a block of its own. All or nothing: Err names
+    /// the first instruction the front end would leave the region at or fall back on.
+    pub fn form(entry: u32, blocks: &[(u32, &[Instruction])]) -> Result<Formed, Reject> {
+        let mut f = Formed {
+            pc: entry,
+            instrs: Vec::new(),
+            blocks: Vec::new(),
+            index: HashMap::new(),
+            frames: vec![Vec::new()],
+            // No store checks against the function's code (Rust mode has its own SMC guards,
+            // and functions that need them stay in Rust mode).
+            ranges: Vec::new(),
+            tc: true,
+        };
+        let reject = |i: &Instruction, why| Reject {
+            at: i.ip32(),
+            mnemonic: i.mnemonic(),
+            why,
+        };
+        let mut order: Vec<(u32, &[Instruction])> = blocks.to_vec();
+        // The entry's block is block 0 (the region's pc).
+        order.sort_by_key(|&(pc, _)| (pc != entry, pc));
+        for (pc, ins) in order {
+            if ins.is_empty() {
+                continue;
+            }
+            let mut at = pc;
+            let mut from = f.instrs.len();
+            for (k, i) in ins.iter().enumerate() {
+                let end = match end_of(i) {
+                    None => {
+                        if !supported(i) {
+                            return Err(reject(i, "unsupported"));
+                        }
+                        f.instrs.push(*i);
+                        continue;
+                    }
+                    Some(Err(())) => return Err(reject(i, "control flow")),
+                    Some(Ok(e)) => e,
+                };
+                f.instrs.push(*i);
+                if f.index.insert((at, 0), f.blocks.len()).is_some() {
+                    return Err(reject(i, "block twice"));
+                }
+                f.blocks.push(SBlock {
+                    pc: at,
+                    frame: 0,
+                    from,
+                    to: f.instrs.len(),
+                    end,
+                });
+                at = i.next_ip32();
+                from = f.instrs.len();
+                if k + 1 < ins.len() && !matches!(end, End::Call | End::CallInd) {
+                    return Err(reject(i, "code after a branch"));
+                }
+            }
+            if from < f.instrs.len() {
+                // Falls through to the next block.
+                let next = f.instrs.last().map_or(at, |l| l.next_ip32());
+                if f.index.insert((at, 0), f.blocks.len()).is_some() {
+                    return Err(reject(&ins[0], "block twice"));
+                }
+                f.blocks.push(SBlock {
+                    pc: at,
+                    frame: 0,
+                    from,
+                    to: f.instrs.len(),
+                    end: End::Stop(next),
+                });
+            }
+        }
+        if f.blocks.first().is_none_or(|b| b.pc != entry) {
+            return Err(Reject {
+                at: entry,
+                mnemonic: Mnemonic::INVALID,
+                why: "no entry block",
+            });
+        }
+        // A fall-through (or a call's return) to an address that is no block of the function
+        // would leave it mid-way: Rust mode treats that as a jump out, so allowed; but an
+        // empty-bodied fall-through can't be (no instructions); nothing to check here.
+        Ok(f)
+    }
+
+    /// Lower a function formed by `form`: every block is an entry. The `Stats` say what state
+    /// beyond the GPRs and flags it uses (`xmm`) and whether anything fell back.
+    pub fn lower(f: &Formed) -> (Region, Stats) {
+        let (mut r, st) = super::lower(f);
+        r.entries = f
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(k, b)| (b.pc, k as B))
+            .collect();
+        (r, st)
+    }
 }

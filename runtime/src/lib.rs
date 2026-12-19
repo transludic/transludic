@@ -23,6 +23,7 @@ mod rcp_tables;
 mod registers;
 mod segofs;
 mod sse;
+pub mod tcir;
 pub mod vga_planar;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{

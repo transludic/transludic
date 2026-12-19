@@ -80,7 +80,7 @@ thread_local! {
 }
 
 /// TC_CALL_PROFILE=1: count calls at run time (runtime::call_profile).
-fn call_profile_on() -> bool {
+pub(super) fn call_profile_on() -> bool {
     std::env::var_os("TC_CALL_PROFILE").is_some()
 }
 
@@ -102,7 +102,7 @@ pub(super) fn loads_ds(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
         })
 }
 
-fn instrs(block: &Block) -> Option<&[Instr]> {
+pub(super) fn instrs(block: &Block) -> Option<&[Instr]> {
     match &block.ty {
         BlockType::Instrs(i) => Some(i),
         _ => None,
@@ -534,7 +534,7 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
 }
 
 /// TC_SPIN_CHECK=0 turns the spin checks (spin_heads) off.
-fn spin_checks() -> bool {
+pub(super) fn spin_checks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("TC_SPIN_CHECK").as_deref() != Ok("0"))
 }
@@ -554,7 +554,11 @@ const SPIN_MAX: usize = 8;
 ///   every 4096 times round, in case a loop of that shape that isn't waiting runs long.
 /// A loop is approximated by its head's address range: from the head to the furthest block that
 /// jumps back to it.
-fn spin_heads(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, bool> {
+pub(super) fn spin_heads(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> HashMap<u32, bool> {
     let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
     for &b in &f.blocks {
         if let Some(is) = blocks.get(&b).and_then(instrs) {
@@ -654,7 +658,7 @@ fn stores_memory(info: &mut iced_x86::InstructionInfoFactory, i: &iced_x86::Inst
 }
 
 /// CodeGen::needs_barrier's loop heads in `f`.
-fn barrier_heads(
+pub(super) fn barrier_heads(
     module: &crate::Module,
     f: &Func,
     part: &Partition,
@@ -752,7 +756,7 @@ fn shared_access(module: &crate::Module, i: &iced_x86::Instruction) -> bool {
 
 /// TC_LOOP_BARRIER (default: on with TC_ATOMICS): a compiler barrier at every loop head (see
 /// gen_block). =0 turns it off, =1 on without TC_ATOMICS.
-fn loop_barriers() -> bool {
+pub(super) fn loop_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
         Ok("0") => false,

@@ -7,6 +7,9 @@ use crate::Regs64;
 use crate::codemap::{self, Index};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
+/// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
+/// first and the flags word at 52.
+#[repr(C)]
 #[derive(Default, Clone)]
 pub struct CPU {
     pub regs: Regs,

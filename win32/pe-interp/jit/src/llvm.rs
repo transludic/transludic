@@ -3,16 +3,24 @@
 //! become phis, built from the edges. Guest memory and the state struct get distinct TBAA types.
 //! Helpers are `extern "C"`: `jit_fallback(ptr st, i32 k) -> i32` (non-zero: the step changed
 //! control flow), `jit_poll(ptr st) -> i32` (non-zero: take a back edge's poll exit) and
-//! `jit_call(ptr st, ptr mem, i32 target, i32 ret)` (a call with a continuation: runs the callee
-//! on the state struct). Exits write the block's own instruction count (the JIT's running
-//! total is wasm's). No bounds or overflow checks.
+//! `jit_call(ptr st, ptr mem, i32 target, i32 ret) -> i32` (a call with a continuation: pushes
+//! `ret`, runs the callee on the state struct, returns the address it returned to). Exits write
+//! the block's own instruction count (the JIT's running total is wasm's). No bounds or overflow
+//! checks.
+//!
+//! **tc functions** (`module_tc`; deusex-web traces/jit-NOTES.md "tc IR v1"): `i64 @t_<pc>(ptr %st,
+//! ptr %mem, i32 %pc_in)` where `%st` is the Context's `CPU` itself (runtime: the GPRs, then the
+//! flags at S_FLAGS, as ir.rs lays them out; nothing past them is touched), returning
+//! `(kind << 32) | pc`. The entry switches to the block `Region::entries` names for it. A call
+//! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
+//! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
 
 use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare void @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -34,6 +42,10 @@ struct Lx<'a> {
     /// target block -> (predecessor label, argument operands)
     incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
     n: u32,
+    /// tc: the C entry of the function owning a direct call's target, if any.
+    tc: Option<&'a dyn Fn(u32) -> Option<String>>,
+    /// tc: the C entries called (declared once per module).
+    decls: Vec<String>,
 }
 
 impl Lx<'_> {
@@ -209,10 +221,24 @@ impl Lx<'_> {
         );
         v
     }
+    /// tc: return `(kind << 32) | pc`.
+    fn ret_tc(&mut self, kind: u32, pc: &str) {
+        let r = self.fresh("rk");
+        let _ = writeln!(
+            self.body,
+            "  %{r}z = zext i32 {pc} to i64\n  %{r} = or i64 %{r}z, {}\n  ret i64 %{r}",
+            (kind as u64) << 32
+        );
+    }
     fn exit(&mut self, x: &Exit) {
         for (k, &v) in x.state.iter().enumerate() {
             let s = self.val(v);
             self.store_state(param_off(k as u32), &s);
+        }
+        if self.tc.is_some() {
+            let pc = self.val(x.pc);
+            self.ret_tc(x.kind, &pc);
+            return;
         }
         for (off, val) in [
             (S_KIND, x.kind),
@@ -441,6 +467,10 @@ impl Lx<'_> {
                 }
                 Op::Br(t) => self.target(t),
                 Op::Call(c) => {
+                    if self.tc.is_some() {
+                        self.call_tc(c, &me);
+                        continue;
+                    }
                     let Some(cont) = c.cont else {
                         self.exit(&c.exit);
                         continue;
@@ -450,11 +480,17 @@ impl Lx<'_> {
                         self.store_state(param_off(j as u32), &s);
                     }
                     let t = self.val(c.exit.pc);
+                    let next = c.exit.next as i32;
+                    let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
                     let _ = writeln!(
                         self.body,
-                        "  call void @jit_call(ptr %st, ptr %mem, i32 {t}, i32 {})",
-                        c.exit.next as i32
+                        "  {me}r = call i32 @jit_call(ptr %st, ptr %mem, i32 {t}, i32 {next})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
                     );
+                    // Returned elsewhere: leave with that address, the state as the callee left it.
+                    self.label(stop);
+                    self.store_state(S_KIND, &format!("{EXIT_RET}"));
+                    let _ = writeln!(self.body, "  ret i32 {me}r");
+                    self.label(go);
                     let args = (0..NP as u32)
                         .map(|k| self.load_state(param_off(k)))
                         .collect();
@@ -463,9 +499,105 @@ impl Lx<'_> {
             }
         }
     }
+
+    /// tc's call: the state to `%st`, the return address pushed, the callee run on `%st`; back
+    /// at the return address, on in `cont` (or out at it), anywhere else out with that address.
+    fn call_tc(&mut self, c: &Call, me: &str) {
+        for (j, &x) in c.exit.state.iter().enumerate() {
+            let s = self.val(x);
+            self.store_state(param_off(j as u32), &s);
+        }
+        let next = c.exit.next as i32;
+        let esp = self.val(c.exit.state[6]);
+        let _ = writeln!(
+            self.body,
+            "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {next}, ptr {me}spp, align 1, !tbaa !4"
+        );
+        self.store_state(param_off(6), &format!("{me}sp"));
+        let t = self.val(c.exit.pc);
+        let direct = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
+            Some(Op::Const(k)) => self.tc.and_then(|f| f(*k)),
+            _ => None,
+        };
+        let callee = match direct {
+            Some(sym) => {
+                if !self.decls.contains(&sym) {
+                    self.decls.push(sym.clone());
+                }
+                sym
+            }
+            None => "tcir_dispatch".to_string(),
+        };
+        let (stop, go) = (self.fresh("unwind"), self.fresh("ret"));
+        let _ = writeln!(
+            self.body,
+            "  {me}r = call i32 @{callee}(ptr %st, i32 {t})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
+        );
+        self.label(stop);
+        self.ret_tc(EXIT_RET, &format!("{me}r"));
+        self.label(go);
+        match c.cont {
+            Some(cont) => {
+                let args = (0..NP as u32)
+                    .map(|k| self.load_state(param_off(k)))
+                    .collect();
+                self.edge(cont, args);
+            }
+            None => self.ret_tc(EXIT_NEXT, &format!("{next}")),
+        }
+    }
 }
 
 pub fn emit(out: &mut String, r: &Region) {
+    emit_with(out, r, None, &mut Vec::new());
+}
+
+/// The state struct words tc's `%st` (the runtime CPU) has: the block parameters' only.
+fn tc_offset_ok(off: u32) -> bool {
+    (0..NP as u32).any(|k| param_off(k) == off)
+}
+
+/// Whether tc's flavour can take the region: no fallbacks, host calls, polls, x87 or vector
+/// state, nor state words beyond the parameters (`%st` is the runtime's CPU).
+pub fn tc_check(r: &Region) -> Result<(), String> {
+    for (bi, b) in r.blocks.iter().enumerate() {
+        for (i, op) in b.ops.iter().enumerate() {
+            let polls = |t: &Target| matches!(t, Target::Block(e) if e.poll.is_some());
+            let bad = match op {
+                Op::Fallback { .. } | Op::Ext { .. } | Op::X87(_) => true,
+                Op::LoadState(o) | Op::StoreState(o, _) => !tc_offset_ok(*o),
+                Op::BrIf(_, t) | Op::Br(t) => polls(t),
+                _ => false,
+            };
+            if bad {
+                return Err(format!("block {bi} op {i}: {op:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A module of tc functions (each region with `entries`); `resolve(target)` names the C entry
+/// (`i32 (ptr st, i32 entry)`) a direct call to `target` calls, None for `tcir_dispatch`.
+pub fn module_tc(regions: &[&Region], resolve: &dyn Fn(u32) -> Option<String>) -> String {
+    let mut s = String::from(HEADER);
+    let mut decls = Vec::new();
+    for r in regions {
+        emit_with(&mut s, r, Some(resolve), &mut decls);
+    }
+    for d in decls {
+        let _ = writeln!(s, "declare i32 @{d}(ptr, i32)");
+    }
+    s += FOOTER;
+    s
+}
+
+fn emit_with<'a>(
+    out: &mut String,
+    r: &'a Region,
+    tc: Option<&'a dyn Fn(u32) -> Option<String>>,
+    decls: &mut Vec<String>,
+) {
     let mut bodies = Vec::new();
     let mut incoming: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     // Entry: the parameters from the state struct.
@@ -482,8 +614,41 @@ pub fn emit(out: &mut String, r: &Region) {
     for s in 0..r.slots {
         let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
     }
-    let _ = writeln!(entry, "  br label %b0");
-    incoming.entry(0).or_default().push(("entry".into(), eargs));
+    if r.entries.is_empty() {
+        let _ = writeln!(entry, "  br label %b0");
+        incoming.entry(0).or_default().push(("entry".into(), eargs));
+    } else {
+        let cases: Vec<String> = r
+            .entries
+            .iter()
+            .map(|&(pc, b)| format!("i32 {}, label %b{b}", pc as i32))
+            .collect();
+        let _ = writeln!(
+            entry,
+            "  switch i32 %pc_in, label %noentry [ {} ]",
+            cases.join(" ")
+        );
+        for &(_, b) in &r.entries {
+            incoming
+                .entry(b as usize)
+                .or_default()
+                .push(("entry".into(), eargs.clone()));
+        }
+        // An entry none of the blocks is.
+        let _ = writeln!(entry, "noentry:");
+        if tc.is_some() {
+            let _ = writeln!(
+                entry,
+                "  %ne = zext i32 %pc_in to i64\n  %ner = or i64 %ne, {}\n  ret i64 %ner",
+                (EXIT_ENTRY as u64) << 32
+            );
+        } else {
+            let _ = writeln!(
+                entry,
+                "  %ne_p = getelementptr inbounds i8, ptr %st, i64 {S_KIND}\n  store i32 {EXIT_ENTRY}, ptr %ne_p, align 4, !tbaa !2\n  ret i32 %pc_in"
+            );
+        }
+    }
     for bi in 0..r.blocks.len() {
         let mut lx = Lx {
             r,
@@ -492,18 +657,28 @@ pub fn emit(out: &mut String, r: &Region) {
             cur: format!("b{bi}"),
             incoming: HashMap::new(),
             n: 0,
+            tc,
+            decls: std::mem::take(decls),
         };
         lx.block();
+        *decls = lx.decls;
         for (k, v) in lx.incoming {
             incoming.entry(k).or_default().extend(v);
         }
         bodies.push(lx.body);
     }
-    let _ = writeln!(
-        out,
-        "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{\nentry:\n{entry}",
-        r.pc
-    );
+    let head = match (tc.is_some(), r.entries.is_empty()) {
+        (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
+        (false, true) => format!(
+            "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{",
+            r.pc
+        ),
+        (false, false) => format!(
+            "define i32 @r_{:x}(ptr noalias %st, ptr %mem, i32 %pc_in) nounwind {{",
+            r.pc
+        ),
+    };
+    let _ = writeln!(out, "{head}\nentry:\n{entry}");
     for (bi, body) in bodies.iter().enumerate() {
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);

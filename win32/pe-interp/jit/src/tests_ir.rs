@@ -90,6 +90,7 @@ fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         blocks: vec![Block { pc: 0x1000, ops }],
         slots,
         frames: vec![vec![]],
+        entries: Vec::new(),
     }
 }
 
@@ -345,6 +346,7 @@ fn op_brif_br_poll() {
         ],
         slots: 0,
         frames: vec![vec![]],
+        entries: Vec::new(),
     };
     both(&r, "brif_br_poll");
 }
@@ -397,6 +399,7 @@ fn op_call() {
             blocks,
             slots: 0,
             frames: vec![vec![]],
+            entries: Vec::new(),
         }
     };
     both(&mk(None), "call_out");
@@ -476,4 +479,93 @@ fn front_empty_block_ranges() {
     let plain = |a: u32| (0x1000..0x1020).contains(&a);
     let f = front::form(0x1000, &read, &plain).expect("region");
     assert_eq!(f.ranges, vec![(0x1000, 4), (0x1005, 5), (0x1010, 1)]);
+}
+
+/// tc's blocks at `pc` (start, bytes) decoded.
+fn tc_blocks(blocks: &[(u32, &[u8])]) -> Vec<(u32, Vec<iced_x86::Instruction>)> {
+    blocks
+        .iter()
+        .map(|&(pc, bytes)| {
+            let mut d = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0);
+            let mut v = Vec::new();
+            while d.can_decode() {
+                v.push(d.decode());
+            }
+            (pc, v)
+        })
+        .collect()
+}
+
+/// A whole tc function (front::tcfn): every block an entry, a direct call returning into its
+/// continuation, a builtin call through the IAT mid-block (split after it), a fall-through edge
+/// and a back edge that doesn't poll; then both LLVM flavours compile.
+///   0x1000: mov ecx, 10           (falls through)
+///   0x1005: call 0x1020
+///   0x100a: dec ecx / jnz 0x1005
+///   0x100d: call [0x3000] / ret
+#[test]
+fn tc_function() {
+    let blocks = tc_blocks(&[
+        (0x1000, &[0xb9, 10, 0, 0, 0]),
+        (0x1005, &[0xe8, 0x16, 0, 0, 0]),
+        (0x100a, &[0x49, 0x75, 0xf8]),
+        (0x100d, &[0xff, 0x15, 0x00, 0x30, 0, 0, 0xc3]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    // 0x100d is split after its call: 0x1013 is a block of its own.
+    let pcs: Vec<u32> = r.blocks.iter().map(|b| b.pc).collect();
+    assert_eq!(pcs, [0x1000, 0x1005, 0x100a, 0x100d, 0x1013]);
+    assert_eq!(r.entries.len(), 5);
+    let conts: Vec<Option<B>> = r
+        .blocks
+        .iter()
+        .filter_map(|b| match b.ops.last() {
+            Some(Op::Call(c)) => Some(c.cont),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(conts, [Some(2), Some(4)]);
+    // No poll on the back edge (tc's loops don't poll), and the fall-through is an edge.
+    let polls = r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        matches!(op, Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.poll.is_some())
+    });
+    assert!(!polls);
+    assert!(matches!(
+        r.blocks[0].ops.last(),
+        Some(Op::Br(Target::Block(e))) if e.to == 1
+    ));
+    let resolve = |t: u32| (t == 0x1020).then(|| "tcc_1020".to_string());
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(ll.contains("call i32 @tcc_1020(ptr %st, i32 4128)"), "{ll}");
+    assert!(ll.contains("call i32 @tcir_dispatch("), "{ll}");
+    llc(&ll, "tc_function");
+    // The JIT's flavour takes entries too (`@r_<pc>(st, mem, entry)`).
+    llc(&llvm::module(&[&r]), "tc_function_jit");
+}
+
+/// tc functions are all or nothing: an instruction the front end would fall back on, or
+/// control flow it has no block end for, rejects the function.
+#[test]
+fn tc_function_rejects() {
+    let bsf = tc_blocks(&[(0x1000, &[0x0f, 0xbc, 0xd8, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        bsf.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
+    assert_eq!(
+        (e.at, e.mnemonic, e.why),
+        (0x1000, iced_x86::Mnemonic::Bsf, "unsupported")
+    );
+    let lp = tc_blocks(&[(0x1000, &[0xe2, 0xfe]), (0x1002, &[0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> = lp.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
+    assert_eq!(
+        (e.mnemonic, e.why),
+        (iced_x86::Mnemonic::Loop, "control flow")
+    );
 }

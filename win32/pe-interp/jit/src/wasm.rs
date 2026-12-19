@@ -39,6 +39,11 @@ pub struct Options {
 }
 
 pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
+    // Several entries are tc's whole functions, which go through llvm.rs.
+    debug_assert!(
+        regions.iter().all(|r| r.entries.is_empty()),
+        "wasm: regions with entries"
+    );
     let mut m = Module::new();
     let mut types = TypeSection::new();
     types.ty().function([ValType::I32], [ValType::I32]); // regions, fallback

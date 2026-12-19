@@ -97,6 +97,9 @@ pub const EXIT_FLOW: u32 = 2;
 pub const EXIT_CALL: u32 = 3;
 /// The `ret` at `at` returned to `pc` (already popped).
 pub const EXIT_RET: u32 = 4;
+/// A function with `Region::entries` (tc) was entered at an address none of them is: `pc` is it.
+/// (5 and 6 are front.rs's EXIT_POLL and EXIT_SMC.)
+pub const EXIT_ENTRY: u32 = 7;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -117,8 +120,11 @@ pub enum Target {
 }
 
 /// A guest call the region doesn't run inline. The state (`exit.state`) is written back first;
-/// `exit.pc` is the callee. With `cont`, the call returns into block `cont`, whose parameters are
-/// read back from the state struct (tc); without, the region exits with `EXIT_CALL` (the JIT).
+/// `exit.pc` is the callee. With `cont` (tc), the host pushes `exit.next`, runs the callee on the
+/// state struct and returns the address it returned to: `exit.next` goes on in block `cont`, whose
+/// parameters are read back from the state struct; any other address leaves the region with
+/// `EXIT_RET` and that pc, the state struct as the callee left it (an unwind, longjmp). Without
+/// `cont`, the region exits with `EXIT_CALL` (the JIT).
 #[derive(Clone, Debug)]
 pub struct Call {
     pub conv: Conv,
@@ -264,6 +270,11 @@ pub struct Region {
     /// Inline-call frames: frame id -> the return addresses of the calls run inline, outermost
     /// first (frame 0 is the region's own level, with none).
     pub frames: Vec<Vec<u32>>,
+    /// A whole function's entry points (tc): (guest pc, block). Empty: block 0 is the only entry
+    /// (the JIT). Otherwise the region takes the entry pc as an argument and starts at its block,
+    /// with that block's parameters from the state struct; an entry pc not listed leaves with
+    /// `EXIT_ENTRY`.
+    pub entries: Vec<(u32, B)>,
 }
 
 // ---- The state struct: Regs' first eight words, then flags and the exit's fields.
@@ -310,6 +321,9 @@ pub fn param_off(k: u32) -> u32 {
 /// terminator, values are defined before use, edges name existing blocks.
 pub fn verify(r: &Region) -> Result<(), String> {
     let nb = r.blocks.len() as u32;
+    if let Some((pc, b)) = r.entries.iter().find(|&&(_, b)| b >= nb) {
+        return Err(format!("entry {pc:#x} names block {b}"));
+    }
     for (bi, b) in r.blocks.iter().enumerate() {
         let n = b.ops.len();
         if n == 0 || !b.ops[n - 1].is_terminator() {

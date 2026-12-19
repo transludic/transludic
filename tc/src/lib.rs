@@ -3,11 +3,23 @@ use std::collections::HashMap;
 use crate::memory::Memory;
 
 mod codegen;
+// The JIT's region IR, x86 front end and LLVM back end (win32/pe-interp/jit/src), included rather
+// than depended on (theseus-jit brings wasmtime) for tc IR mode (codegen/tcir.rs). A shared crate
+// replaces these once the JIT lanes settle; the JIT lanes own the files.
 pub mod com;
 pub mod dosreport;
 pub mod exe;
+#[path = "../../win32/pe-interp/jit/src/front.rs"]
+#[allow(dead_code, clippy::all)]
+mod front;
 mod gather;
+#[path = "../../win32/pe-interp/jit/src/ir.rs"]
+#[allow(dead_code, clippy::all)]
+mod ir;
 pub mod layout;
+#[path = "../../win32/pe-interp/jit/src/llvm.rs"]
+#[allow(dead_code, clippy::all)]
+mod llvm;
 mod memory;
 pub mod stubreport;
 pub use codegen::{RUSTFMT, SSE32};
