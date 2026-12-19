@@ -284,9 +284,10 @@ pub fn form(
     Some(f)
 }
 
-/// The most code a region's ranges can cover: its instructions (up to a block past MAX_INSTRS,
-/// the last block formed before the check) at 15 bytes each.
-pub const MAX_CODE_BYTES: u32 = ((MAX_INSTRS + MAX_INSTRS_PER_BLOCK) * 15) as u32;
+/// The most code a region's ranges can cover: its instructions at 15 bytes each. MAX_INSTRS only
+/// stops new blocks being queued, and every block already queued is still formed, so a region
+/// holds up to MAX_BLOCKS blocks of MAX_INSTRS_PER_BLOCK instructions.
+pub const MAX_CODE_BYTES: u32 = (MAX_BLOCKS * MAX_INSTRS_PER_BLOCK * 15) as u32;
 
 /// The code ranges (address, length) of blocks' code spans (start, end), merged where they
 /// touch. None (the head is interpreted) if a span runs backwards, which is a front-end bug like

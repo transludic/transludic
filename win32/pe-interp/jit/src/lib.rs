@@ -770,20 +770,46 @@ impl<F: Fn(u32) -> [u8; 64]> Snap<F> {
     }
 }
 
+/// A formed region and its code ranges' bytes.
+type FormedCode = (front::Formed, Vec<(u32, Box<[u8]>)>);
+
 /// Form the region at `pc` from guest code read through `fetch` (64-byte chunks) in the `end`
 /// bytes of guest memory: the region and its code ranges' bytes, both from one snapshot
-/// (`Snap`). None if its code runs past `end` (an instruction completed by `Snap`'s zeros).
+/// (`Snap`). None (the head is interpreted) if `front::form` refuses it, or, logged, if its
+/// code runs past `end` (an instruction completed by `Snap`'s zeros).
 fn form_region(
     pc: u32,
     fetch: impl Fn(u32) -> [u8; 64],
     end: usize,
     plain: &dyn Fn(u32) -> bool,
-) -> Option<(front::Formed, Vec<(u32, Box<[u8]>)>)> {
+) -> Option<FormedCode> {
+    match form_region_or_why(pc, fetch, end, plain) {
+        Ok(r) => Some(r),
+        Err(why) => {
+            if let Some(line) = why {
+                eprintln!("{line}");
+            }
+            None
+        }
+    }
+}
+
+/// `form_region`, refusing with the line it logs: None if `front::form` refused the head
+/// (`code_ranges` logs its refusals there), or the line for code that runs past the end of
+/// guest memory.
+fn form_region_or_why(
+    pc: u32,
+    fetch: impl Fn(u32) -> [u8; 64],
+    end: usize,
+    plain: &dyn Fn(u32) -> bool,
+) -> Result<FormedCode, Option<String>> {
     let snap = Snap::new(fetch, end);
     let read = |a: u32| snap.read15(a);
-    let f = front::form(pc, &read, plain)?;
-    if !f.ranges.iter().all(|&(a, len)| snap.inside(a, len)) {
-        return None;
+    let f = front::form(pc, &read, plain).ok_or(None)?;
+    if let Some(&(a, len)) = f.ranges.iter().find(|&&(a, len)| !snap.inside(a, len)) {
+        return Err(Some(format!(
+            "jit: code at {pc:#x} runs past the end of guest memory ({a:#x}+{len} > {end:#x}); not formed"
+        )));
     }
     let code = f
         .ranges
@@ -793,7 +819,7 @@ fn form_region(
             (a, b)
         })
         .collect();
-    Some((f, code))
+    Ok((f, code))
 }
 
 const FAST: usize = 4096;
