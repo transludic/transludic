@@ -60,7 +60,6 @@ fn both(r: &Region, name: &str) {
                 guest_off: 0,
                 shared: false,
                 log_stores,
-                poll: 4,
             },
         );
         let engine = wasmtime::Engine::default();
