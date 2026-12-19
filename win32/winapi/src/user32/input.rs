@@ -853,12 +853,16 @@ impl Input {
     }
 
     /// Relative motion (under the browser's pointer lock) that user32's cursor didn't follow,
-    /// held at the window's edge: DirectInput still sees it. (Before the first position there
-    /// is no motion to report, as in move_to.)
+    /// held at the window's edge: DirectInput still sees it. MessageQueue calls this for every
+    /// relative host motion (MouseMotion), before the move_to that follows user32's cursor.
     pub fn motion_beyond(&mut self, dx: i32, dy: i32) {
-        if !self.mouse.have_position {
-            return;
-        }
+        // Relative motion moves from wherever user32's cursor is, so it is motion even with no
+        // position seen before it: anchor there, and the move_to after this reports the part
+        // inside the window too. Only an absolute first position (move_to alone) is no motion.
+        // Wine: dlls/dinput/mouse.c dinput_mouse_rawinput_hook adds every raw lLastX/lLastY to
+        // state->lX/lY (MS: DIMOUSESTATE relative axes report the change since the last read).
+        // A script's first look: was lost in Crysis (issue 2287).
+        self.mouse.have_position = true;
         if (dx, dy) != (0, 0) {
             self.mouse.buttons_first();
         }
