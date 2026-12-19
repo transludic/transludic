@@ -17,6 +17,9 @@ const EXIT_ENTRY: u32 = 7;
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
 const _: () = assert!(std::mem::offset_of!(CPU, regs) == 0);
 const _: () = assert!(std::mem::offset_of!(CPU, flags) == 52);
+// fs_base at 44 (ir::S_FS): `fs:` operands in IR-compiled code read it from the CPU.
+const _: () =
+    assert!(std::mem::offset_of!(CPU, regs) + std::mem::offset_of!(crate::Regs, fs_base) == 44);
 const _: () = assert!(std::mem::size_of::<crate::Flags>() == 4);
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit

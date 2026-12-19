@@ -569,6 +569,31 @@ fn tc_function_rejects() {
     );
 }
 
+/// A tc function with `fs:` operands (the SEH prologue's shape): fs_base (S_FS) is read from the
+/// runtime CPU (`%st` + 44), and tc_check takes it.
+///   0x1000: mov eax, fs:[0] / mov [ebx], eax / mov fs:[0], ebx / ret
+#[test]
+fn tc_function_fs() {
+    let code = tc_blocks(&[(
+        0x1000,
+        &[
+            0x64, 0xa1, 0, 0, 0, 0, 0x89, 0x03, 0x64, 0x89, 0x1d, 0, 0, 0, 0, 0xc3,
+        ],
+    )]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    assert_eq!(llvm::vec_mask(&r), 0);
+    let resolve = |_: u32| None;
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(ll.contains("ptr %st, i64 44"), "{ll}");
+    llc(&ll, "tc_function_fs");
+}
+
 /// A tc function with x87 and one with SSE (llvm.rs vec_copy): their state is in locals
 /// (`%vs`, `%vst`), copied in from the runtime at entry and after the call, out before the call
 /// and the exit; xmm through `@tcir_xmm_off`.

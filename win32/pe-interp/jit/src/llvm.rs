@@ -582,8 +582,10 @@ pub fn emit(out: &mut String, r: &Region) {
 
 /// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
 /// xmm0-7 and the x87 stack and control word (in its locals, `tc_base`). Not mm0-7.
+/// Also `fs_base` (S_FS, read for `fs:` operands): the runtime CPU's own Regs::fs_base, in `%st`.
 fn tc_offset_ok(off: u32) -> bool {
     (0..NP as u32).any(|k| param_off(k) == off)
+        || off == S_FS
         || (S_XMM..S_MM).contains(&off)
         || off == S_FTOP
         || off == S_FCW
