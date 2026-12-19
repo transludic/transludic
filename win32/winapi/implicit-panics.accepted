@@ -275,9 +275,7 @@ d3d9/backend.rs::Backend::draw::slice-api::.chunks_exact(iszasusize) 2
 d3d9/backend.rs::Backend::draw::unwrap::b.try_into().unwrap() 1
 d3d9/backend.rs::Backend::draw::unwrap::c.try_into().unwrap() 4
 d3d9/backend.rs::Backend::draw_buffers::arith::(at-e.offset) 1
-d3d9/backend.rs::Backend::draw_buffers::arith::(count*strideasu64) 1
 d3d9/backend.rs::Backend::draw_buffers::arith::(vertex0+skip*strideasu64) 1
-d3d9/backend.rs::Backend::draw_buffers::arith::offsetasu64+baseasu64*strideasu64+e.offsetasu64 1
 d3d9/backend.rs::Backend::draw_buffers::arith::start_index*isz 1
 d3d9/backend.rs::Backend::draw_buffers::arith::verts*ifwide{4}else{2} 1
 d3d9/backend.rs::Backend::draw_buffers::div::at%unit 1

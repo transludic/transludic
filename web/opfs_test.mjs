@@ -109,9 +109,11 @@ const server = {
   /** Per path: a body sent in this many pieces, this many ms apart. */
   slow: new Map(),
   log: [], // [path, range]
+  urls: [], // each request's URL as sent
 };
 globalThis.fetch = async (url, init = {}) => {
   const u = new URL(url, "http://x/");
+  server.urls.push(url);
   // (Offline, the page's service worker still answers with the index.)
   if (u.pathname === "/index.json") return new Response(JSON.stringify(server.index), { headers: { "Content-Type": "application/json" } });
   const path = decodeURIComponent(u.pathname.replace(/^\/files\//, ""));
@@ -182,7 +184,7 @@ function reset() {
   fs.writeDelay = 0;
   fs.writes = 0;
   Object.assign(fs, { noOpfs: false, syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0, syncOpens: 0, syncOpen: 0 });
-  Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
+  Object.assign(server, { ignoreRange: false, offline: false, log: [], urls: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
 }
@@ -311,6 +313,21 @@ await test("a small file whose Range answers keep coming short is fetched whole;
   assert(server.log.some(([p, r]) => p === "small.u" && !r), "small.u fetched whole");
   assert(await read(files, "big.u", 20 << 20, 1000), "big.u");
   assert(server.log.filter(([p]) => p === "big.u").every(([, r]) => r), "big.u by Range");
+});
+
+// Issue 2202: vite's dev server (sirv) maps a URL path to a file with decodeURI, which leaves
+// %40 (and %3A, %24, %26, %2C, %3B, %3D) encoded: Crysis's "WetLayer@WetPS.fxcb", sent as
+// WetLayer%40WetPS.fxcb, came back as the page's HTML, so the game recompiled its shader cache.
+await test("file names with @, ',', ';', '=', '$', '&' and spaces reach a decodeURI server as themselves", async () => {
+  reset();
+  const names = ["Shaders/Cache/D3D9/CGPShaders/WetLayer@WetPS.fxcb", "My Games/a,b;c=d$e&f.txt", "x+y#z%.bin"];
+  game(Object.fromEntries(names.map((n) => [n, 300])));
+  const files = await open();
+  for (const n of names) assert(await read(files, n, 0, 300), `read ${n}`);
+  const asked = server.urls.map((url) => new URL(url, "http://x/").pathname.replace(/^\/files\//, ""));
+  for (const n of names.slice(0, 2)) assert(asked.map((p) => decodeURI(p)).includes(n), `${n}: sent as ${asked.join(" | ")}`);
+  // '+', '#' and '%' stay encoded (a '+' may be read as a space; '#' would end the path).
+  assert(asked.includes("x%2By%23z%25.bin"), `x+y#z%.bin sent as ${asked.join(" | ")}`);
 });
 
 await test("a server ignoring Range: the whole file is fetched and stored once, chunks copied", async () => {
