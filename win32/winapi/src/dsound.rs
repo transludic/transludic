@@ -369,6 +369,25 @@ struct Trace {
     same: u32,
 }
 
+/// THESEUS_DSOUND_HIST=1 (issue 2147): a streaming buffer's cursors over time. Each Play, Stop
+/// and SetCurrentPosition, and each GetCurrentPosition whose play cursor stepped back or jumped
+/// forward more than a quarter of a second, is logged with the buffer's state; and once a
+/// second (host clock) what each side did since: polls, source frames the mixer thread and the
+/// program's pumps mixed, frames held for want of written data, bytes unlocked.
+#[derive(Default, Clone, Copy)]
+struct Hist {
+    /// Host ms of the last summary line (None before the first look).
+    since: Option<u32>,
+    polls: u32,
+    /// The play cursor GetCurrentPosition last reported (None before the first).
+    last_play: Option<u32>,
+    mix_thread: f64,
+    mix_app: f64,
+    held: f64,
+    unlocked: u64,
+    locks: u32,
+}
+
 /// What a buffer's program wrote into it since its creation (THESEUS_DSOUND_TRACE): bytes, and
 /// an FNV-1a hash of the first `Written::HASHED` of them, to compare one sound's samples between
 /// a native and a web run. (How much is written past the sound's end depends on timing, so the
@@ -411,6 +430,39 @@ fn trace_line(text: String) {
 fn poslog() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_POSLOG").as_deref() == Some("1"))
+}
+
+/// THESEUS_DSOUND_HIST=1: see `Hist`.
+fn histlog() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_HIST").as_deref() == Some("1"))
+}
+
+/// Note a GetCurrentPosition answer in the buffer's `Hist`, logging a play cursor that stepped
+/// back or jumped forward more than a quarter of a second since the last answer.
+fn hist_position(id: u32, b: &mut Buffer, play: u32, queued: u32, now: u32) {
+    b.hist.polls = b.hist.polls.saturating_add(1);
+    if let Some(last) = b.hist.last_play.replace(play)
+        && b.playing
+    {
+        let quarter = b.format.rate.saturating_mul(b.format.frame_bytes()) >> 2;
+        let step = play
+            .wrapping_add(b.size)
+            .wrapping_sub(last)
+            .checked_rem(b.size)
+            .unwrap_or(0);
+        if play < last || step > quarter {
+            log::info!(
+                "dsound hist {id:#x} t{now}: play {last} -> {play}{} | {}",
+                if play < last {
+                    " (back or wrapped)"
+                } else {
+                    ""
+                },
+                b.hist_state(queued)
+            );
+        }
+    }
 }
 
 fn log_position(id: u32, b: &mut Buffer, pos: (u32, u32), queued: u32, now: u32) {
@@ -516,13 +568,21 @@ struct Buffer {
     volume: i32,
     pan: i32,
     /// Unlocks while playing since the last Play: a buffer refilled as it plays (streaming)
-    /// once it has more than one.
+    /// once it has more than one. A streaming buffer stopped and played again keeps its count
+    /// (`stays_streaming`).
     refills: u32,
+    /// Unlocks while playing since the last Play, whatever `stays_streaming` kept: under 2,
+    /// the hold is on only because Play kept `refills` (issue 2147), and the first chunk it holds
+    /// back then is logged once (`kept_logged`), so a hosted run counts how often it mattered.
+    since_play: u32,
+    kept_logged: bool,
     /// Source frames the program has written (Unlocks) that the mixer hasn't read yet, at most
     /// the buffer: past them a streaming buffer holds what it played already. An estimate: a
     /// program rewriting a region it wrote before counts it twice.
     ahead: f64,
     trace: Trace,
+    /// THESEUS_DSOUND_HIST: see `Hist`.
+    hist: Hist,
     written: Written,
     /// For the test bots' `audio` report (bot_report): Plays since creation (never reset), and
     /// the virtual time of its creation.
@@ -611,6 +671,19 @@ impl Buffer {
         }
     }
 
+    /// The cursors and counts THESEUS_DSOUND_HIST lines and Lock refusals carry.
+    fn hist_state(&self, queued: u32) -> String {
+        format!(
+            "{} cursor {:.0} mixed {:.0} played {:.0} ahead {:.0} refills {}, host queued {queued}",
+            if self.playing { "playing" } else { "stopped" },
+            self.cursor,
+            self.mixed,
+            self.played,
+            self.ahead,
+            self.refills
+        )
+    }
+
     /// Source frames written ahead of the cursor by a streaming buffer the program refills as
     /// it plays (see `refills`), or None for any other buffer.
     fn fresh_frames(&self) -> Option<f64> {
@@ -622,6 +695,51 @@ impl Buffer {
 
     fn frame_count(&self) -> f64 {
         (self.size / self.format.frame_bytes()) as f64
+    }
+
+    /// Whether Play, restarting this stopped buffer, keeps it streaming (`refills`), so the
+    /// mixer thread goes on holding it to what its program wrote (`fresh_frames`). It does unless
+    /// the program filled the whole buffer while it was stopped: then it starts over as any
+    /// buffer, played through until it is refilled as it plays.
+    ///
+    /// COMI's SMUSH player (issue 2147) stops its stream buffer when it runs low and plays it
+    /// again once it has written half a second more; it also stops it as the page is hidden and
+    /// plays it again as it is shown. Counted from 0 at each restart, the hold was off until
+    /// two more Unlocks: a program slow to come back (a page just shown) then heard what the
+    /// buffer played before, and the play cursor ran past what was written. SMUSH counts that
+    /// as played, sizes its next Lock from it, and asked for more than the buffer
+    /// (DSERR_INVALIDPARAM, its fatal "Error 80070057 while locking the sound buffer!").
+    // Wine has no hold: dlls/dsound/mixer.c DSOUND_MixInBuffer mixes whatever the buffer
+    // holds, as DirectSound's mixer does (see `mix_chunk`); this only keeps our hold's state
+    // across Stop and Play (buffer.c IDirectSoundBufferImpl_Play keeps the buffer's data and
+    // position as they are).
+    fn stays_streaming(&self) -> bool {
+        self.refills >= 2 && self.ahead < self.frame_count()
+    }
+
+    /// Stop, given the host's queued frames: the mixer's cursor goes back to the play cursor
+    /// GetCurrentPosition would report now, so a stopped buffer reports play = write = where it
+    /// was heard to, and the next Play mixes again what the host's queue (or the resampler's
+    /// history) still held of it. Those frames count as unread again (`ahead`). Before this, the
+    /// play cursor jumped forward at Stop to the mixer's cursor (issue 2147: COMI's SMUSH player
+    /// stops its stream when it runs low, then restarts it at the play cursor it last read).
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop: sec_mixpos = sec_playpos for a
+    // buffer not already stopped; GetCurrentPosition then reports sec_playpos for both cursors.
+    fn stop(&mut self, host_queued_frames: u32) {
+        let frames = self.frame_count();
+        if self.playing
+            && frames > 0.0
+            && let Some(play) = self
+                .positions(host_queued_frames)
+                .0
+                .checked_div(self.format.frame_bytes())
+        {
+            let play = f64::from(play);
+            let back = (self.cursor - play).rem_euclid(frames);
+            self.ahead = (self.ahead + back).min(frames);
+            self.cursor = play;
+        }
+        self.playing = false;
     }
 
     /// How far behind the mixer's cursor the play cursor is, given what `positions` would put it
@@ -1227,8 +1345,19 @@ impl State {
                 let step = buffer.format.rate as f64 / HOST_RATE as f64;
                 n = n.min((fresh / step) as usize);
                 if n < frames {
-                    STALLED_FRAMES
-                        .fetch_add((frames - n) as u32, std::sync::atomic::Ordering::Relaxed);
+                    STALLED_FRAMES.fetch_add(
+                        frames.saturating_sub(n) as u32,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    buffer.hist.held += (frames - n) as f64 * step;
+                    if buffer.since_play < 2 && !buffer.kept_logged {
+                        buffer.kept_logged = true;
+                        log::info!(
+                            "dsound {id:#x}: hold kept across restart: {} frames held back \
+                             (issue 2147: before Buffer::stays_streaming it played on)",
+                            frames.saturating_sub(n)
+                        );
+                    }
                 }
                 if n == 0 {
                     continue;
@@ -1248,6 +1377,11 @@ impl State {
                 .or_insert_with(|| Filter::new(rate, HOST_RATE));
             let (before, first_event) = (buffer.mixed, buffer.events.len());
             buffer.mix(mem, &mut mixed[..n], filter, &mut self.scratch);
+            if fresh_only {
+                buffer.hist.mix_thread += buffer.mixed - before;
+            } else {
+                buffer.hist.mix_app += buffer.mixed - before;
+            }
             if !buffer.playing {
                 let step = buffer.format.rate as f64 / HOST_RATE as f64;
                 let frames = ((buffer.mixed - before) / step).ceil() as usize;
@@ -1306,6 +1440,44 @@ impl State {
 
     /// The notification events the last mixes passed, taken: the caller signals them once the
     /// lock is let go (signal_events).
+    /// THESEUS_DSOUND_HIST's line a second for each streaming buffer (see `Hist`).
+    fn hist_tick(&mut self) {
+        if !histlog() {
+            return;
+        }
+        let now = host::host().time();
+        let running = self.stream.as_ref().map(|s| s.is_playing());
+        let queued = self.stream.as_ref().map_or(0, |s| {
+            s.queued_bytes().checked_div(HOST_FRAME_BYTES).unwrap_or(0)
+        });
+        for (&id, b) in self.buffers.iter_mut() {
+            if b.primary || !b.looping || b.size == 0 {
+                continue;
+            }
+            let since = *b.hist.since.get_or_insert(now);
+            if now.wrapping_sub(since) < 1000 {
+                continue;
+            }
+            let h = b.hist;
+            log::info!(
+                "dsound hist {id:#x} t{now}: {} ms: polls {} locks {} unlocked {} B | mixed by thread {:.0} app {:.0}, held {:.0} | {} | page audio {running:?}",
+                now.wrapping_sub(since),
+                h.polls,
+                h.locks,
+                h.unlocked,
+                h.mix_thread,
+                h.mix_app,
+                h.held,
+                b.hist_state(queued)
+            );
+            b.hist = Hist {
+                since: Some(now),
+                last_play: h.last_play,
+                ..Hist::default()
+            };
+        }
+    }
+
     fn take_events(&mut self) -> Vec<u32> {
         self.buffers
             .values_mut()
@@ -1620,6 +1792,7 @@ fn top_up(mem: &Memory) {
         MIXER_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     events.extend(state.take_events());
+    state.hist_tick();
     drop(guard);
     signal_events(events);
 }
@@ -2379,8 +2552,11 @@ pub mod IDirectSound {
                 volume: 0,
                 pan: 0,
                 refills: 0,
+                since_play: 0,
+                kept_logged: false,
                 ahead: 0.0,
                 trace: Trace::default(),
+                hist: Hist::default(),
                 written: Written::default(),
                 plays_total: 0,
                 created_ms: vclock_ms(),
@@ -2515,8 +2691,11 @@ pub mod IDirectSound {
             volume: original.volume,
             pan: original.pan,
             refills: 0,
+            since_play: 0,
+            kept_logged: false,
             ahead: 0.0,
             trace: Trace::default(),
+            hist: Hist::default(),
             // The same samples: what was written to the original (and its hash).
             written: original.written,
             plays_total: 0,
@@ -2945,6 +3124,10 @@ pub mod IDirectSoundBuffer {
         if poslog() {
             log_position(this, buffer, (play, write), queued, now);
         }
+        if histlog() {
+            hist_position(this, buffer, play, queued, now);
+            state.hist_tick();
+        }
         drop(state);
 
         if pdwCurrentPlayCursor != 0 {
@@ -3157,6 +3340,7 @@ pub mod IDirectSoundBuffer {
         let queued = host_queued_frames(&mut state);
         if let Some(b) = state.buffers.get_mut(&this) {
             b.trace.locks += 1;
+            b.hist.locks = b.hist.locks.saturating_add(1);
         }
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
@@ -3193,8 +3377,9 @@ pub mod IDirectSoundBuffer {
             let (play, write) = buffer.positions(queued);
             log::warn!(
                 "dsound: Lock {this:#x} of {len} B at {offset} (flags {:#x}) on {size} B: \
-                 DSERR_INVALIDPARAM; play {play} write {write}, host queued {queued}",
-                dwFlags.bits()
+                 DSERR_INVALIDPARAM; play {play} write {write}, {}",
+                dwFlags.bits(),
+                buffer.hist_state(queued)
             );
             return DSERR_INVALIDPARAM;
         }
@@ -3319,12 +3504,14 @@ pub mod IDirectSoundBuffer {
             // What follows is the mixer's estimate of what was written, whatever the regions
             // say (see `Buffer::fresh_frames`).
             let bytes = dwAudioBytes1.saturating_add(dwAudioBytes2).min(buffer.size);
+            buffer.hist.unlocked = buffer.hist.unlocked.saturating_add(u64::from(bytes));
             if bytes != 0 {
                 let frames = buffer.frame_count();
                 buffer.ahead =
                     (buffer.ahead + (bytes / buffer.format.frame_bytes()) as f64).min(frames);
                 if buffer.playing {
                     buffer.refills = buffer.refills.saturating_add(1);
+                    buffer.since_play = buffer.since_play.saturating_add(1);
                 }
             }
         }
@@ -3415,12 +3602,26 @@ pub mod IDirectSoundBuffer {
         if !buffer.playing {
             buffer.mixed = 0.0;
             buffer.played = 0.0;
-            buffer.refills = 0;
+            if !buffer.stays_streaming() {
+                buffer.refills = 0;
+            }
+            buffer.since_play = 0;
+            buffer.kept_logged = false;
         }
         buffer.playing = true;
         buffer.looping = dwFlags & DSBPLAY_LOOPING != 0;
         if buffer.cursor >= buffer.frame_count() {
             buffer.cursor = 0.0;
+        }
+        if histlog() {
+            let queued = host_queued_frames(&mut state);
+            if let Some(b) = state.buffers.get(&this) {
+                log::info!(
+                    "dsound hist {this:#x} t{}: Play flags {dwFlags:#x}: {}",
+                    host::host().time(),
+                    b.hist_state(queued)
+                );
+            }
         }
         drop(state);
         signal_events(ended);
@@ -3433,15 +3634,19 @@ pub mod IDirectSoundBuffer {
     #[win32_derive::dllexport]
     pub fn Stop(_ctx: &mut Context, this: u32) -> u32 {
         let mut state = lock();
+        // The host's queue, without opening an output for a buffer that never played.
+        let queued = state.stream.as_ref().map_or(0, |s| {
+            s.queued_bytes().checked_div(HOST_FRAME_BYTES).unwrap_or(0)
+        });
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        // Stop leaves the cursor alone; a later Play resumes from here. A one-shot being heard
-        // to its end stops now, signalling the events its end held (DSBPN_OFFSETSTOP among
-        // them), once.
+        // Stop leaves the play cursor where it is (`Buffer::stop`); a later Play resumes from
+        // there. A one-shot being heard to its end stops now, signalling the events its end
+        // held (DSBPN_OFFSETSTOP among them), once.
         let ended = buffer.end_now();
         let was_playing = buffer.playing;
-        buffer.playing = false;
+        buffer.stop(queued);
         buffer.trace.stops += 1;
         // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop
         // Wine: buffer.c IDirectSoundBufferImpl_Stop -> DSOUND_CheckEvent(This, 0, 0): a buffer
@@ -3457,6 +3662,16 @@ pub mod IDirectSoundBuffer {
             Vec::new()
         };
         stops.extend(ended);
+        if histlog() {
+            let queued = host_queued_frames(&mut state);
+            if let Some(b) = state.buffers.get(&this) {
+                log::info!(
+                    "dsound hist {this:#x} t{}: Stop: {}",
+                    host::host().time(),
+                    b.hist_state(queued)
+                );
+            }
+        }
         drop(state);
         signal_events(stops);
         DS_OK
@@ -3483,6 +3698,16 @@ pub mod IDirectSoundBuffer {
         // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetCurrentPosition (sec_mixpos and
         // sec_playpos both newpos)
         buffer.played = buffer.mixed;
+        if histlog() {
+            let queued = host_queued_frames(&mut state);
+            if let Some(b) = state.buffers.get(&this) {
+                log::info!(
+                    "dsound hist {this:#x} t{}: SetCurrentPosition {dwNewPosition}: {}",
+                    host::host().time(),
+                    b.hist_state(queued)
+                );
+            }
+        }
         DS_OK
     }
 
@@ -3917,8 +4142,11 @@ mod tests {
             volume: 0,
             pan: 0,
             refills: 0,
+            since_play: 0,
+            kept_logged: false,
             ahead: 0.0,
             trace: Trace::default(),
+            hist: Hist::default(),
             written: Written::default(),
             plays_total: 0,
             created_ms: 0,
@@ -4345,6 +4573,18 @@ mod dsound_ending_tests;
 #[cfg(test)]
 #[path = "dsound_playmono_tests.rs"]
 mod dsound_playmono_tests;
+
+#[cfg(test)]
+#[path = "dsound_hist_tests.rs"]
+mod dsound_hist_tests;
+
+#[cfg(test)]
+#[path = "dsound_stop_tests.rs"]
+mod dsound_stop_tests;
+
+#[cfg(test)]
+#[path = "dsound_smush_tests.rs"]
+mod dsound_smush_tests;
 
 /// Whether `buffer` is the primary buffer.
 pub(crate) fn is_primary(buffer: u32) -> bool {

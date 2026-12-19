@@ -77,6 +77,16 @@ fn difftest_holds_spin_waits() {
         SPINS.store(0, Relaxed);
         ARMED.store(true, Relaxed);
         let ((x, _), bad) = diff_run(&mut j, &mut ctx, i);
+        // Outside diff_run a spin wait reaches the hook at once (the deferral ended).
+        runtime::interrupt::spin_wait();
+        assert_eq!(
+            SPINS.load(Relaxed),
+            2,
+            "m {m:#x}: spin waits deferred past diff_run"
+        );
+        SPINS.store(1, Relaxed);
+        ctx.memory
+            .write::<u32>(DATA, ctx.memory.read::<u32>(DATA).wrapping_sub(BUMP));
         ARMED.store(false, Relaxed);
         assert!(bad.is_empty(), "m {m:#x}: {}", bad.join("; "));
         assert_eq!(x.instrs, 4, "m {m:#x}: the whole region");

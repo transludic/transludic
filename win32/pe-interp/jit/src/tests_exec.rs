@@ -873,6 +873,39 @@ fn imul() {
     check(v, true);
 }
 
+/// mul's one-operand forms (8, 16, 32 bits; register, high byte, memory); CF and OF from it,
+/// ZF and SF kept from the cmp before; lowered (no fallback).
+#[test]
+fn mul() {
+    let mut v = Vec::new();
+    for form in 0..9 {
+        for cc in [0, 2, 4, 8, 16] {
+            v.push(case(format!("mul form {form} cc {cc}"), move |a| {
+                a.cmp(ebx, ecx)?;
+                match form {
+                    0 => a.mul(ebx),
+                    1 => a.mul(eax),
+                    2 => a.mul(bx),
+                    3 => a.mul(cl),
+                    4 => a.mul(ch),
+                    5 => a.mul(dword_ptr(esi + 4)),
+                    6 => a.mul(word_ptr(edi + 2)),
+                    7 => a.mul(byte_ptr(esi + 1)),
+                    _ => a.mul(dl),
+                }?;
+                if cc < 16 {
+                    let mut l = a.create_label();
+                    jcc(a, cc, l)?;
+                    a.lea(ebp, dword_ptr(ebp + 1))?;
+                    a.set_label(&mut l)?;
+                }
+                a.ret()
+            }));
+        }
+    }
+    check(v, true);
+}
+
 /// setcc and cmovcc on each condition, after a compare (fused) and after an add.
 #[test]
 fn setcc_cmov() {
@@ -1172,15 +1205,23 @@ fn smc_fallback_movsb() {
     check(v, false);
 }
 
-/// A fallback with one memory operand (fistp, decided from its address) writes into the
+/// The instruction `bytes` starts with is one the front end leaves to the interpreter, so a test
+/// of the fallback's path keeps reaching it (fistp was such a one until it was lowered).
+fn assert_fallback(bytes: &[u8]) {
+    let i = iced_x86::Decoder::with_ip(32, bytes, 0, iced_x86::DecoderOptions::NONE).decode();
+    assert!(!front::supported(&i), "{:?} is lowered", i.code());
+}
+
+/// A fallback with one memory operand (fisttp, decided from its address) writes into the
 /// region's code ahead.
 #[test]
-fn smc_fallback_fistp() {
-    let v = vec![case("fistp ahead", |a| {
+fn smc_fallback_fisttp() {
+    assert_fallback(&[0xDB, 0x8A, 0, 0, 0, 0]);
+    let v = vec![case("fisttp ahead", |a| {
         a.mov(edx, ebx)?; // 89 DA: 0..2
         a.and(edx, 0i32)?; // 83 E2 00: 2..5
         a.fild(dword_ptr(esi))?; // DB 06: 5..7
-        a.fistp(dword_ptr(edx + (CODE + 14) as i32))?; // DB 9A disp32: 7..13
+        a.fisttp(dword_ptr(edx + (CODE + 14) as i32))?; // DB 8A disp32: 7..13
         a.mov(eax, 1i32)?; // B8 imm32: 13..18, imm at 14
         a.ret()
     })];
@@ -1576,16 +1617,17 @@ fn r2_smc_call_push_unknown() {
     check(v, true);
 }
 
-/// A fistp (fallback, address fast path) from a gap into the next range's immediate.
+/// A fisttp (fallback, address fast path) from a gap into the next range's immediate.
 #[test]
-fn r2_smc_fistp_gap() {
+fn r2_smc_fisttp_gap() {
+    assert_fallback(&[0xDB, 0x8A, 0, 0, 0, 0]);
     let mut head = vec![0xC7, 0x46, 0x7C];
     head.extend_from_slice(&le(0x2AB8_9090));
-    head.extend_from_slice(&[0xDB, 0x46, 0x7C, 0x8B, 0x16, 0x2B, 0x16, 0xDB, 0x9A]);
+    head.extend_from_slice(&[0xDB, 0x46, 0x7C, 0x8B, 0x16, 0x2B, 0x16, 0xDB, 0x8A]);
     head.extend_from_slice(&le(CODE + 0x1E));
     let n = head.len();
     let v = vec![raw(
-        "fistp gap",
+        "fisttp gap",
         vec![
             head,
             gap_to_0x20(n),
@@ -1941,7 +1983,7 @@ fn hw_ss(op: usize, a: u32, b: u32) -> u32 {
 
 /// An engine whose wasm NaN results are all the canonical 0x7fc00000 (as some hosts' are):
 /// what Bin::FAdd's x86 NaN must win over.
-fn canon_engine() -> &'static wasmtime::Engine {
+pub(crate) fn canon_engine() -> &'static wasmtime::Engine {
     static E: std::sync::OnceLock<wasmtime::Engine> = std::sync::OnceLock::new();
     E.get_or_init(|| {
         let mut c = crate::config();
@@ -2070,5 +2112,32 @@ fn smc_sse_stores() {
     sc.extend([0xCC, 0xCC, 0xCC, 0xB9]); // 37
     for (name, b) in [("movups into code", up), ("movss into code", sc)] {
         check(vec![case(name, move |a| a.db(&b))], true);
+    }
+}
+
+/// same_bytes (the region code check) against `==`: every length up to 100 at unaligned
+/// offsets, equal and with one byte changed at each position (the SSE2 steps, the overlapping
+/// tails and the short cases).
+#[test]
+fn same_bytes_every_length_and_position() {
+    let buf: Vec<u8> = (0..200u32)
+        .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+        .collect();
+    for off in 0..3 {
+        for n in 0..=100 {
+            let a = &buf[off..off + n];
+            let mut b = buf[off + 7..off + 7 + n].to_vec();
+            assert_eq!(super::same_bytes(a, &b), a == &b[..], "n {n} off {off}");
+            b.copy_from_slice(a);
+            assert!(super::same_bytes(a, &b), "equal, n {n} off {off}");
+            for j in 0..n {
+                b[j] ^= 0x10;
+                assert!(!super::same_bytes(a, &b), "n {n} off {off} changed at {j}");
+                b[j] ^= 0x10;
+            }
+            if n > 0 {
+                assert!(!super::same_bytes(a, &b[..n - 1]), "lengths differ, n {n}");
+            }
+        }
     }
 }

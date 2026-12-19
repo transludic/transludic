@@ -597,6 +597,13 @@ pub fn run(
         ) {
             crate::user32::script::EXIT_AFTER_FRAMES.store(n, std::sync::atomic::Ordering::Relaxed);
         }
+        // THESEUS_STALL_SECS=<n>: when frames stop for n seconds, log each guest thread's last
+        // winapi call (stall.rs, issue 2186).
+        if let Some(secs) =
+            crate::stall::parse_secs(envvar::var("THESEUS_STALL_SECS").ok().as_deref())
+        {
+            crate::stall::start(secs);
+        }
     }
 
     // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE), or with
