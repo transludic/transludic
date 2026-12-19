@@ -80,11 +80,13 @@ pub(crate) fn active_window(thread: u32) -> u32 {
 /// Whether `hwnd`'s caption is drawn active (Wine's WIN_NCACTIVATED) on `thread`: its recorded
 /// active window; before any activation, the host window only once visible (a window never
 /// shown was never activated: an inactive hidden popup is FALSE on Windows in Wine's win.c
-/// test_FlashWindowEx, where the host-window fallback would say active).
-pub(crate) fn caption_active(ctx: &mut Context, thread: u32, hwnd: u32) -> bool {
+/// test_FlashWindowEx, where the host-window fallback would say active). The legacy host
+/// window (no table record: set_active never records it) is always shown, so it counts as
+/// active, as GetActiveWindow says (issue 2276).
+pub(crate) fn caption_active(thread: u32, hwnd: u32) -> bool {
     match recorded_active(thread) {
         Some(active) => active == hwnd,
-        None => host_window() == hwnd && super::IsWindowVisible(ctx, super::HWND::from_raw(hwnd)),
+        None => host_window() == hwnd && style_vis(hwnd).map_or(true, |(_, visible)| visible),
     }
 }
 

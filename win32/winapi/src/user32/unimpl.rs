@@ -114,7 +114,7 @@ pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
         return 1;
     }
     let active = if flags != 0 {
-        super::activate::caption_active(ctx, ctx.thread_id, hwnd)
+        super::activate::caption_active(ctx.thread_id, hwnd)
     } else {
         super::activate::foreground_window() == hwnd
     };

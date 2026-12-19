@@ -120,3 +120,43 @@ fn destroy_null_handles_fail() {
         },
     );
 }
+
+/// Issue 2276: the legacy host window (handle 1, no table record; sdl2's and the default
+/// RegisterClass path's) is always shown and is GetActiveWindow before any activation, so its
+/// caption was drawn active: TRUE ("nonzero if the window caption was drawn as active before
+/// the call", Microsoft's FlashWindowEx documentation; win.c test_FlashWindowEx's FALSE is for
+/// a hidden, never-activated popup).
+#[test]
+fn flash_window_ex_host_window_is_active() {
+    in_own_process(
+        concat!(module_path!(), "::flash_window_ex_host_window_is_active"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let hwnd = crate::user32::create_host_window("t", 16, 16).to_raw();
+            ctx.memory
+                .write::<[u32; 5]>(FINFO, [20, hwnd, FLASHW_TIMER, 3, 200]);
+            assert_eq!(flash(ctx, FINFO).0, 1, "host window caption active");
+        },
+    );
+}
+
+/// A shown table window made active: its caption was drawn active, TRUE (Microsoft's
+/// FlashWindowEx documentation); pins a caption_active that never says active.
+#[test]
+fn flash_window_ex_active_window_is_active() {
+    in_own_process(
+        concat!(module_path!(), "::flash_window_ex_active_window_is_active"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let hwnd = window(ctx);
+            ShowWindow(ctx, hwnd, 5); // SW_SHOW
+            SetActiveWindow(ctx, hwnd);
+            assert_eq!(GetActiveWindow(ctx).to_raw(), hwnd.to_raw());
+            ctx.memory
+                .write::<[u32; 5]>(FINFO, [20, hwnd.to_raw(), FLASHW_TIMER, 3, 200]);
+            assert_eq!(flash(ctx, FINFO).0, 1, "active window caption active");
+        },
+    );
+}
