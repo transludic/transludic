@@ -204,6 +204,7 @@ pub mod ss {
 }
 
 /// The arguments of a draw.
+#[derive(Clone, Copy, Debug)]
 pub struct Draw {
     pub prim: u32,
     pub count: u32,
@@ -490,8 +491,8 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
 
 /// Run `f` on the backend, if there is one and this thread may use its context: an operation
 /// that sets GL state its own way, so what the state cache knows is forgotten around it.
-fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
-    with_cache(ctx, |b| {
+fn with<R>(gx: &Gx<'_>, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
+    with_cache(gx, |b| {
         b.cache = GlState::default();
         let out = f(b);
         b.cache = GlState::default();
@@ -501,30 +502,30 @@ fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
 
 /// `with` for draws, which keep the state cache up to date. THESEUS_D3D9_CS: run on the render
 /// thread, the caller waiting (the sync class; cs.rs), so GL is only ever called there.
-fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
-    super::cs::sync(|| with_cache_here(ctx, f))
+fn with_cache<R>(gx: &Gx<'_>, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
+    super::cs::sync(|| with_cache_here(gx, f))
 }
 
-fn with_cache_here<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
+fn with_cache_here<R>(gx: &Gx<'_>, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     let mut g = BACKEND
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let b = g.as_mut()?;
     #[cfg(not(target_family = "wasm"))]
-    if ctx.thread_id != b.thread {
+    if gx.thread_id != b.thread {
         b.skipped = b.skipped.saturating_add(1);
         if b.skipped.is_power_of_two() {
             log::warn!(
                 "d3d9: {} GL operations skipped on thread {} (the context is thread {}'s)",
                 b.skipped,
-                ctx.thread_id,
+                gx.thread_id,
                 b.thread
             );
         }
         return None;
     }
     #[cfg(target_family = "wasm")]
-    let _ = ctx;
+    let _ = gx;
     if !b.trash.is_empty() {
         // Deleted objects come unbound, and natively their names may be given out again.
         b.cache = GlState::default();
@@ -645,8 +646,10 @@ impl Backend {
 
 /// An object was freed: drop what stands for it (its GL objects go when the context's thread
 /// next draws: this may run on any thread).
-pub fn forget(this: u32) {
-    let mut g = BACKEND.lock().unwrap();
+fn forget_here(this: u32) {
+    let mut g = BACKEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(b) = g.as_mut() else { return };
     if let Some(buf) = b.buffers.remove(&this) {
         b.trash.push(Trash::Buffer(buf));
@@ -654,10 +657,10 @@ pub fn forget(this: u32) {
     b.vs_dcls.remove(&this);
     b.decls.remove(&this);
     if let Some(t) = b.textures.remove(&this) {
-        b.tex_live.0 -= 1;
-        b.tex_live.1 -= t.bytes;
+        b.tex_live.0 = b.tex_live.0.saturating_sub(1);
+        b.tex_live.1 = b.tex_live.1.saturating_sub(t.bytes);
         if t.gl.convert == format::Convert::Blocks {
-            b.tex_live.2 -= t.bytes;
+            b.tex_live.2 = b.tex_live.2.saturating_sub(t.bytes);
         }
         b.trash.push(Trash::Texture(t.tex));
         let fitted: Vec<_> = b
@@ -1061,7 +1064,7 @@ impl Backend {
 
     /// The GL texture of `owner` (a texture, cube or volume texture, or a standalone surface),
     /// made on first use, with the levels changed in guest memory uploaded.
-    fn texture(&mut self, ctx: &Context, st: &mut State, owner: u32) -> Option<&Tex> {
+    fn texture(&mut self, gx: &Gx<'_>, st: &mut State, owner: u32) -> Option<&Tex> {
         let o = st.objects.get(&owner)?.clone();
         if !self.textures.contains_key(&owner) {
             let mut gl_fmt = texture_format(&o).unwrap_or_else(|| {
@@ -1211,7 +1214,7 @@ impl Backend {
             let start = self.stats.as_ref().map(|_| host::host().time_ns());
             if t.gl.convert == format::Convert::Blocks {
                 // Direct3D's level is GL's: rows of blocks, tightly packed (image_size).
-                let Some(src) = crate::guest::bytes(&ctx.memory, po.data, slice as usize) else {
+                let Some(src) = gx.bytes(po.data, slice as usize) else {
                     // (The level's own heap block, sized by its format: a range outside the guest
                     // memory is a bug of ours; the level isn't uploaded.)
                     log::error!("d3d9: texture level {part:#x}: its blocks isn't guest memory");
@@ -1250,9 +1253,7 @@ impl Backend {
                 && y0 <= y1
             {
                 let n = y1 - y0 + 1;
-                let Some(src) =
-                    crate::guest::bytes(&ctx.memory, po.data + y0 * pitch, (n * pitch) as usize)
-                else {
+                let Some(src) = gx.bytes(po.data + y0 * pitch, (n * pitch) as usize) else {
                     // (The level's own heap block, sized by its format: a range outside the guest
                     // memory is a bug of ours; the level isn't uploaded.)
                     log::error!(
@@ -1283,9 +1284,7 @@ impl Backend {
             }
             let mut all = Vec::new();
             for z in 0..depth {
-                let Some(src) =
-                    crate::guest::bytes(&ctx.memory, po.data + z * slice, slice as usize)
-                else {
+                let Some(src) = gx.bytes(po.data + z * slice, slice as usize) else {
                     // (The level's own heap block, sized by its format: a range outside the guest
                     // memory is a bug of ours; the level isn't uploaded.)
                     log::error!("d3d9: texture level {part:#x}: a slice isn't guest memory");
@@ -1360,7 +1359,7 @@ impl Backend {
     /// The framebuffer drawing into these color surfaces and depth surface.
     fn framebuffer(
         &mut self,
-        ctx: &Context,
+        gx: &Gx<'_>,
         st: &mut State,
         colors: [u32; 4],
         depth: u32,
@@ -1375,7 +1374,7 @@ impl Backend {
             let (owner, target, level) = surface_place(st, c)?;
             let o = st.objects.get(&c)?;
             size.get_or_insert((o.width, o.height));
-            let tex = self.texture(ctx, st, owner)?.tex;
+            let tex = self.texture(gx, st, owner)?.tex;
             key.0[i] = Some((owner, target << 8 | level));
             atts.push((COLOR_ATTACHMENT0 + i as u32, target, tex, level));
         }
@@ -1386,7 +1385,7 @@ impl Backend {
             if size.is_none() {
                 size = Some((o.width, o.height));
             }
-            let t = self.texture(ctx, st, owner)?;
+            let t = self.texture(gx, st, owner)?;
             let att = if t.gl.stencil {
                 DEPTH_STENCIL_ATTACHMENT
             } else {
@@ -1467,8 +1466,8 @@ impl Backend {
     }
 
     /// Bind the device's render targets; returns their size.
-    fn bind_targets(&mut self, ctx: &Context, st: &mut State) -> Option<(u32, u32)> {
-        let (_, size) = self.framebuffer(ctx, st, st.render_targets, st.depth_stencil)?;
+    fn bind_targets(&mut self, gx: &Gx<'_>, st: &mut State) -> Option<(u32, u32)> {
+        let (_, size) = self.framebuffer(gx, st, st.render_targets, st.depth_stencil)?;
         self.rt_size = size;
         Some(size)
     }
@@ -1747,14 +1746,14 @@ impl Backend {
     }
 
     /// Bind the textures of the stages in `samplers` and set their samplers' states.
-    fn bind_textures(&mut self, ctx: &Context, st: &mut State, samplers: u16) {
+    fn bind_textures(&mut self, gx: &Gx<'_>, st: &mut State, samplers: u16) {
         for i in 0..16usize {
             if samplers & (1 << i) == 0 {
                 continue;
             }
             let t = st.textures.get(&(i as u32)).copied().unwrap_or(0);
             let tex = if t != 0 {
-                self.texture(ctx, st, t)
+                self.texture(gx, st, t)
                     .map(|t| (t.tex, t.target, t.gl, t.levels))
             } else {
                 None
@@ -2045,7 +2044,7 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     fn setup_vertices(
         &mut self,
-        ctx: &Context,
+        gx: &Gx<'_>,
         st: &State,
         elems: &[Element],
         locations: &[(u32, Element)],
@@ -2103,7 +2102,7 @@ impl Backend {
                     // draws copy from the program's pointer, which faults past the memory. A
                     // range past the guest memory (a StartVertex or count of the program's)
                     // skips the draw instead of slicing past the memory.
-                    let Some(bytes) = crate::guest::bytes(&ctx.memory, start, len) else {
+                    let Some(bytes) = gx.bytes(start, len) else {
                         log::warn!(
                             "d3d9: draw skipped: stream {} vertices {start:#x}+{len:#x} aren't guest memory",
                             e.stream
@@ -2143,7 +2142,7 @@ impl Backend {
     /// filled on first use, then given the ranges locked since (Object::locked).
     fn sync_buffer(
         &mut self,
-        ctx: &Context,
+        gx: &Gx<'_>,
         st: &mut State,
         obj: u32,
         target: u32,
@@ -2181,9 +2180,7 @@ impl Backend {
                     }
                     // (a..b is inside the buffer's own heap block: a range outside the guest
                     // memory is a bug of ours, left for a later sync.)
-                    let Some(bytes) =
-                        crate::guest::bytes(&ctx.memory, o.data + a, (b - a) as usize)
-                    else {
+                    let Some(bytes) = gx.bytes(o.data + a, (b - a) as usize) else {
                         log::error!(
                             "d3d9: buffer {obj:#x} range {a:#x}..{b:#x} isn't guest memory"
                         );
@@ -2212,7 +2209,7 @@ impl Backend {
                 };
                 // (The buffer's own heap block: one outside the guest memory is a bug of ours;
                 // no GL buffer then.)
-                let Some(bytes) = crate::guest::bytes(&ctx.memory, o.data, o.size as usize) else {
+                let Some(bytes) = gx.bytes(o.data, o.size as usize) else {
                     log::error!("d3d9: buffer {obj:#x} at {:#x} isn't guest memory", o.data);
                     unsafe { gl.delete_buffer(buf) };
                     return None;
@@ -2242,7 +2239,7 @@ impl Backend {
     /// then it goes the per-draw upload way.
     fn draw_buffers(
         &mut self,
-        ctx: &Context,
+        gx: &Gx<'_>,
         st: &mut State,
         d: &Draw,
         locations: &[(u32, Element)],
@@ -2319,7 +2316,7 @@ impl Backend {
             };
             let start = (vertex0 + skip * stride as u64).min(u32::MAX as u64);
             let len = (count * stride as u64).min(u32::MAX as u64);
-            let Some(buf) = self.sync_buffer(ctx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
+            let Some(buf) = self.sync_buffer(gx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
             else {
                 return false;
             };
@@ -2353,7 +2350,7 @@ impl Backend {
             Some((ib, wide, offset)) => {
                 if self
                     .sync_buffer(
-                        ctx,
+                        gx,
                         st,
                         ib,
                         ELEMENT_ARRAY_BUFFER,
@@ -2376,8 +2373,8 @@ impl Backend {
         true
     }
 
-    fn draw(&mut self, ctx: &Context, st: &mut State, d: &Draw) {
-        let Some(size) = self.bind_targets(ctx, st) else {
+    fn draw(&mut self, gx: &Gx<'_>, st: &mut State, d: &Draw) {
+        let Some(size) = self.bind_targets(gx, st) else {
             return;
         };
         self.count_draw();
@@ -2502,7 +2499,7 @@ impl Backend {
             self.cache.program = Some(program);
         }
         self.set_uniforms(st, key, size, vs_consts, ps_consts);
-        self.bind_textures(ctx, st, samplers);
+        self.bind_textures(gx, st, samplers);
         // Attribute locations.
         let locations: Vec<(u32, Element)> = match vs {
             VsHalf::Ffp(_) => elems
@@ -2525,14 +2522,8 @@ impl Backend {
                 })
                 .collect(),
         };
-        let (mode, verts) = match d.prim {
-            1 => (0x0000, d.count),
-            2 => (0x0001, d.count * 2),
-            3 => (0x0003, d.count + 1),
-            4 => (0x0004, d.count * 3),
-            5 => (0x0005, d.count + 2),
-            6 => (0x0006, d.count + 2),
-            _ => return,
+        let Some((mode, verts)) = prim_mode(d.prim, d.count) else {
+            return;
         };
         // D3DSHADE_FLAT: the vertices go in the order that puts Direct3D's shading vertex last
         // (glsl::flat_order), from the upload path below.
@@ -2549,7 +2540,7 @@ impl Backend {
             );
             return;
         }
-        if self.caching && !flat && self.draw_buffers(ctx, st, d, &locations, mode, verts) {
+        if self.caching && !flat && self.draw_buffers(gx, st, d, &locations, mode, verts) {
             if let Some(s) = self.stats.as_mut() {
                 s.buffer_draws += 1;
             }
@@ -2561,15 +2552,8 @@ impl Backend {
         let gl = &self.r.gl;
         match (d.indexed, d.up_indices) {
             (None, None) => {
-                if !self.setup_vertices(
-                    ctx,
-                    st,
-                    &elems,
-                    &locations,
-                    d,
-                    d.start.max(0) as u32,
-                    verts,
-                ) {
+                if !self.setup_vertices(gx, st, &elems, &locations, d, d.start.max(0) as u32, verts)
+                {
                     return;
                 }
                 if flat && self.uploaded_streams == 0 {
@@ -2633,11 +2617,8 @@ impl Backend {
                 // Wine: d3d9_device_DrawIndexedPrimitive doesn't check the index range against
                 // the buffer (wined3d draws what is there); a range past the guest memory (a
                 // StartIndex of the program's) skips the draw instead of slicing past it.
-                let Some(ibytes) = crate::guest::bytes(
-                    &ctx.memory,
-                    index_addr + start_index * isz,
-                    (verts * isz) as usize,
-                ) else {
+                let Some(ibytes) = gx.bytes(index_addr + start_index * isz, (verts * isz) as usize)
+                else {
                     log::warn!(
                         "d3d9: draw skipped: indices from {start_index} aren't guest memory"
                     );
@@ -2708,7 +2689,7 @@ impl Backend {
                         (mode, order.len() as u32, out)
                     }
                 };
-                if !self.setup_vertices(ctx, st, &elems, &locations, d, first, num) {
+                if !self.setup_vertices(gx, st, &elems, &locations, d, first, num) {
                     return;
                 }
                 self.count_upload(idx.len());
@@ -2966,7 +2947,7 @@ fn dump_texture(part: u32, o: &Object, rgba: &[u8], f: &GlFormat) {
 
 /// THESEUS_D3D9_TEXDUMP: a texture's top level as the game unlocks it, converted on the CPU
 /// as an upload would (whether or not it is ever drawn).
-pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
+fn dump_unlocked_gx(gx: &Gx<'_>, st: &State, surface: u32) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| host::env_var("THESEUS_D3D9_TEXDUMP").is_some()) {
         return;
@@ -2981,7 +2962,7 @@ pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
         return;
     }
     let (pitch, size) = super::image_size(o.format, o.width, o.height);
-    let Some(level) = crate::guest::bytes(&ctx.memory, o.data, size as usize) else {
+    let Some(level) = gx.bytes(o.data, size as usize) else {
         return;
     };
     let rgba = format::convert(
@@ -2997,13 +2978,115 @@ pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
 
 // ---- Entry points for the device (d3d9 mod.rs), with the device state locked.
 
-pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
-    with_cache(ctx, |b| {
-        if !b.caching {
-            b.cache = GlState::default();
+/// A draw's GL mode and vertex count (D3DPRIMITIVETYPE 1-6), or None for another type.
+fn prim_mode(prim: u32, count: u32) -> Option<(u32, u32)> {
+    Some(match prim {
+        1 => (0x0000, count),
+        2 => (0x0001, count.wrapping_mul(2)),
+        3 => (0x0003, count.wrapping_add(1)),
+        4 => (0x0004, count.wrapping_mul(3)),
+        5 => (0x0005, count.wrapping_add(2)),
+        6 => (0x0006, count.wrapping_add(2)),
+        _ => return None,
+    })
+}
+
+/// Where the backend reads guest bytes from (cs.rs): the game's memory (flag off, or a sync
+/// command, whose caller is blocked until it has run), or a deferred command's copies
+/// (replica.rs Shadow), since by the time it runs the game may have written the memory again.
+pub struct Gx<'a> {
+    pub thread_id: u32,
+    mem: Option<&'a runtime::Memory<'static>>,
+    shadow: Option<&'a super::replica::Shadow>,
+}
+
+impl<'a> Gx<'a> {
+    pub fn of(ctx: &'a Context) -> Gx<'a> {
+        Gx {
+            thread_id: ctx.thread_id,
+            mem: Some(&ctx.memory),
+            shadow: None,
         }
-        b.draw(ctx, st, d)
-    });
+    }
+
+    pub fn shadow(thread_id: u32, shadow: &'a super::replica::Shadow) -> Gx<'a> {
+        Gx {
+            thread_id,
+            mem: None,
+            shadow: Some(shadow),
+        }
+    }
+
+    pub fn bytes(&self, addr: u32, len: usize) -> Option<&'a [u8]> {
+        if let Some(mem) = self.mem {
+            return crate::guest::bytes(mem, addr, len);
+        }
+        let b = self.shadow.and_then(|s| s.bytes(addr, len));
+        if b.is_none() {
+            // Guest memory would have answered a range past its buffer's end (a sloppy
+            // NumVertices); the copies hold only each object's own bytes.
+            crate::faked::faked!(
+                kind: "flag",
+                "d3d9",
+                "THESEUS_D3D9_CS: a deferred command read guest bytes outside the copied objects (that part of the draw skipped)"
+            );
+        }
+        b
+    }
+}
+
+/// A DrawPrimitiveUP's guest bytes, copied for a deferred draw (cs::defer): the indices and
+/// vertices `draw` reads (its index read, and setup_vertices with the same first and count).
+fn up_copies(gx: &Gx<'_>, d: &Draw) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let (Some((data, stride)), Some((_, verts))) = (d.up, prim_mode(d.prim, d.count)) else {
+        return out;
+    };
+    let (mut first, mut count) = (d.start.max(0) as u32, verts);
+    if let Some((index_data, fmt)) = d.up_indices {
+        let isz: u32 = if fmt == format::fmt::INDEX32 { 4 } else { 2 };
+        let (start_index, min, num) = d.indexed.unwrap_or((0, 0, 0));
+        let at = index_data.wrapping_add(start_index.wrapping_mul(isz));
+        let Some(ib) = gx.bytes(at, verts.wrapping_mul(isz) as usize) else {
+            return out;
+        };
+        first = d.start.wrapping_add(min as i32).max(0) as u32;
+        count = if num == 0 {
+            // (Index bytes as draw reads them: 16- or 32-bit little-endian.)
+            let hi = if isz == 4 {
+                ib.chunks_exact(4)
+                    .map(|c| <[u8; 4]>::try_from(c).map_or(0, u32::from_le_bytes))
+                    .max()
+            } else {
+                ib.chunks_exact(2)
+                    .map(|c| <[u8; 2]>::try_from(c).map_or(0, |b| u16::from_le_bytes(b) as u32))
+                    .max()
+            }
+            .unwrap_or(0);
+            hi.wrapping_add(1).wrapping_sub(min)
+        } else {
+            num
+        };
+        out.push((at, ib.to_vec()));
+    }
+    let start = (data as u64).saturating_add((first as u64).saturating_mul(stride as u64));
+    let len = (count as u64).saturating_mul(stride.max(1) as u64);
+    if let (Ok(start), Ok(len)) = (u32::try_from(start), usize::try_from(len))
+        && let Some(b) = gx.bytes(start, len)
+    {
+        out.push((start, b.to_vec()));
+    }
+    out
+}
+
+pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
+    let d = *d;
+    super::cs::defer(
+        ctx,
+        st,
+        |gx| up_copies(gx, &d),
+        move |gx, st| draw_gx(gx, st, &d),
+    );
 }
 
 /// IDirect3DDevice9::Clear: rects in render target pixels (empty: the whole viewport).
@@ -3016,13 +3099,155 @@ pub fn clear(
     z: f32,
     s: u32,
 ) {
-    with(ctx, |b| {
-        if b.bind_targets(ctx, st).is_none() {
+    let rects = rects.to_vec();
+    super::cs::defer(
+        ctx,
+        st,
+        |_| Vec::new(),
+        move |gx, st| clear_gx(gx, st, &rects, flags, c, z, s),
+    );
+}
+
+/// ColorFill. Deferred, so true even where the surface has no framebuffer (no caller reads it).
+pub fn color_fill(
+    ctx: &Context,
+    st: &mut State,
+    surface: u32,
+    rect: Option<[i32; 4]>,
+    c: u32,
+) -> bool {
+    if !super::cs::deferring() {
+        return color_fill_gx(&Gx::of(ctx), st, surface, rect, c);
+    }
+    super::cs::defer(
+        ctx,
+        st,
+        |_| Vec::new(),
+        move |gx, st| {
+            color_fill_gx(gx, st, surface, rect, c);
+        },
+    );
+    true
+}
+
+pub fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
+    super::cs::defer(
+        ctx,
+        st,
+        |_| Vec::new(),
+        move |gx, st| gen_mips_gx(gx, st, tex),
+    );
+}
+
+pub fn stretch_rect(
+    ctx: &Context,
+    st: &mut State,
+    src: u32,
+    src_rect: Option<[i32; 4]>,
+    dst: u32,
+    dst_rect: Option<[i32; 4]>,
+    filter: u32,
+) {
+    super::cs::defer(
+        ctx,
+        st,
+        |_| Vec::new(),
+        move |gx, st| stretch_rect_gx(gx, st, src, src_rect, dst, dst_rect, filter),
+    );
+}
+
+pub fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
+    super::cs::call(ctx, st, |gx, st| read_rgba_gx(gx, st, surface))
+}
+
+pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {
+    super::cs::call(ctx, st, |gx, st| read_depth_gx(gx, st, surface))
+}
+
+pub fn write_depth(
+    ctx: &Context,
+    st: &mut State,
+    surface: u32,
+    depth: &[u32],
+    stencil: Option<&[u8]>,
+) -> bool {
+    super::cs::call(ctx, st, |gx, st| {
+        write_depth_gx(gx, st, surface, depth, stencil)
+    })
+}
+
+/// THESEUS_D3D9_TEXDUMP: reads the game's memory only (no GL), so it runs here.
+pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
+    dump_unlocked_gx(&Gx::of(ctx), st, surface)
+}
+
+/// THESEUS_D3D9_RTDUMP (dump_surface_gx); without it, nothing reaches the render thread.
+pub fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
+    if rtdump_dir().is_none() {
+        return;
+    }
+    super::cs::call(ctx, st, |gx, st| dump_surface_gx(gx, st, surface, label))
+}
+
+pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
+    super::cs::call_mut(ctx, st, |ctx, st| read_back_here(ctx, st, surface, into))
+}
+
+/// Present stays sync (crender-NOTES "Stage 1b"): drain, then read the frame back. The
+/// replica's `uploaded` is cleared here: copy dropping (mod.rs drop_copies) is off with the
+/// stream, and the list would only grow.
+pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+    super::cs::call_mut(ctx, st, |ctx, st| {
+        let f = present_here(ctx, st, backbuffer);
+        if super::cs::on_render_thread() {
+            st.uploaded.clear();
+        }
+        f
+    })
+}
+
+/// An object was freed: its GL objects go after the commands already queued that use them.
+pub fn forget(this: u32) {
+    super::cs::post(move || forget_here(this));
+}
+
+pub fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {
+    let (entries, screen) = (*entries, screen.to_vec());
+    super::cs::post(move || set_screen_palette_here(&entries, &screen));
+}
+
+pub fn set_palette(entries: &[[u8; 4]; 256]) {
+    let entries = *entries;
+    super::cs::post(move || set_palette_here(&entries));
+}
+
+fn draw_gx(gx: &Gx<'_>, st: &mut State, d: &Draw) {
+    with_cache(gx, |b| {
+        if !b.caching {
+            b.cache = GlState::default();
+        }
+        b.draw(gx, st, d)
+    });
+}
+
+/// IDirect3DDevice9::Clear: rects in render target pixels (empty: the whole viewport).
+fn clear_gx(gx: &Gx<'_>, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32) {
+    with(gx, |b| {
+        if b.bind_targets(gx, st).is_none() {
             return;
         }
         let [x, y, w, h, _, _] = st.viewport;
-        let mut area = [x as i32, y as i32, (x + w) as i32, (y + h) as i32];
-        if st.render_states[rs::SCISSORTESTENABLE] != 0 {
+        let mut area = [
+            x as i32,
+            y as i32,
+            x.saturating_add(w) as i32,
+            y.saturating_add(h) as i32,
+        ];
+        if st
+            .render_states
+            .get(rs::SCISSORTESTENABLE)
+            .is_some_and(|&v| v != 0)
+        {
             let sc = st.scissor;
             area = [
                 area[0].max(sc[0]),
@@ -3042,15 +3267,15 @@ pub fn clear(
 
 /// IDirect3DDevice9::ColorFill of a GL-backed surface. Returns false when the surface lives in
 /// guest memory only (the caller fills that).
-pub fn color_fill(
-    ctx: &Context,
+fn color_fill_gx(
+    gx: &Gx<'_>,
     st: &mut State,
     surface: u32,
     rect: Option<[i32; 4]>,
     c: u32,
 ) -> bool {
-    with(ctx, |b| {
-        let Some((_, (w, h))) = b.framebuffer(ctx, st, [surface, 0, 0, 0], 0) else {
+    with(gx, |b| {
+        let Some((_, (w, h))) = b.framebuffer(gx, st, [surface, 0, 0, 0], 0) else {
             return false;
         };
         let r = rect.unwrap_or([0, 0, w as i32, h as i32]);
@@ -3064,9 +3289,9 @@ pub fn color_fill(
 /// An AUTOGENMIPMAP texture's levels below 0, generated from it (glGenerateMipmap: a box
 /// filter, as wined3d's GL path).
 // Wine: dlls/wined3d/texture.c wined3d_texture_gl_generate_mipmaps (glGenerateMipmap)
-pub fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
-    with(ctx, |b| {
-        let Some(t) = b.texture(ctx, st, tex) else {
+fn gen_mips_gx(gx: &Gx<'_>, st: &mut State, tex: u32) {
+    with(gx, |b| {
+        let Some(t) = b.texture(gx, st, tex) else {
             return;
         };
         if t.levels < 2 || t.gl.convert == format::Convert::Blocks {
@@ -3083,8 +3308,8 @@ pub fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
 }
 
 /// IDirect3DDevice9::StretchRect between GL-backed surfaces.
-pub fn stretch_rect(
-    ctx: &Context,
+fn stretch_rect_gx(
+    gx: &Gx<'_>,
     st: &mut State,
     src: u32,
     src_rect: Option<[i32; 4]>,
@@ -3092,7 +3317,7 @@ pub fn stretch_rect(
     dst_rect: Option<[i32; 4]>,
     filter: u32,
 ) {
-    with(ctx, |b| {
+    with(gx, |b| {
         let (sdepth, ddepth) = (
             st.objects.get(&src).is_some_and(|o| o.usage & 2 != 0),
             st.objects.get(&dst).is_some_and(|o| o.usage & 2 != 0),
@@ -3107,10 +3332,10 @@ pub fn stretch_rect(
         } else {
             ([dst, 0, 0, 0], 0)
         };
-        let Some((sf, (sw, sh))) = b.framebuffer(ctx, st, scol, sdep) else {
+        let Some((sf, (sw, sh))) = b.framebuffer(gx, st, scol, sdep) else {
             return;
         };
-        let Some((df, (dw, dh))) = b.framebuffer(ctx, st, dcol, ddep) else {
+        let Some((df, (dw, dh))) = b.framebuffer(gx, st, dcol, ddep) else {
             return;
         };
         let s = src_rect.unwrap_or([0, 0, sw as i32, sh as i32]);
@@ -3164,11 +3389,15 @@ fn copy_droppable(o: &Object, part: &Object, f: &GlFormat) -> bool {
 
 /// A texture level's texels read through a framebuffer, as RGBA bytes (a level that GL holds
 /// as R8 or RG8 reads with its other channels 0 and alpha 255), or None if there's no backend.
-pub fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
+fn read_rgba_gx(gx: &Gx<'_>, st: &mut State, surface: u32) -> Option<Vec<u8>> {
     let o = st.objects.get(&surface)?.clone();
-    let mut px = vec![0u8; (o.width * o.height * 4) as usize];
-    let ok = with(ctx, |b| {
-        if b.framebuffer(ctx, st, [surface, 0, 0, 0], 0).is_none() {
+    // (A level's size is the program's: one past the address space reads nothing.)
+    let n = (o.width as usize)
+        .checked_mul(o.height as usize)?
+        .checked_mul(4)?;
+    let mut px = vec![0u8; n];
+    let ok = with(gx, |b| {
+        if b.framebuffer(gx, st, [surface, 0, 0, 0], 0).is_none() {
             return false;
         }
         unsafe {
@@ -3196,7 +3425,7 @@ pub fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>
 /// temporary RGBA8 target, 8 bits of depth a channel, which is read instead. The device's GL
 /// state is applied afresh at its next draw (the cache is reset). None when the surface has no
 /// GL texture, or isn't a plain 2D one.
-pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {
+fn read_depth_gx(gx: &Gx<'_>, st: &mut State, surface: u32) -> Option<Vec<u32>> {
     const TRIANGLES: u32 = 0x0004;
     const RGBA8: i32 = 0x8058;
     const VS: &str = "#version 300 es\nvoid main() {\n    gl_Position = vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0);\n}\n";
@@ -3214,8 +3443,8 @@ pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32
     let mut px = Vec::new();
     px.try_reserve_exact(n.checked_mul(4)?).ok()?;
     px.resize(n.saturating_mul(4), 0u8);
-    let ok = with(ctx, |b| {
-        let tex = b.texture(ctx, st, owner)?.tex;
+    let ok = with(gx, |b| {
+        let tex = b.texture(gx, st, owner)?.tex;
         if b.depth_fit.keys().any(|k| k.0 == owner) {
             crate::faked::faked!(
                 "d3d9",
@@ -3332,8 +3561,8 @@ pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32
 /// depth 0.0 to 0xffffff for 1.0) and 8-bit stencil values, row by row as read_depth reads
 /// them: the inverse of read_depth, for a Z-buffer the CPU wrote (Lock, Blt, DDBLT_DEPTHFILL).
 /// False when the surface has no GL texture, isn't a plain 2D one, or `depth` is short.
-pub fn write_depth(
-    ctx: &Context,
+fn write_depth_gx(
+    gx: &Gx<'_>,
     st: &mut State,
     surface: u32,
     depth: &[u32],
@@ -3357,8 +3586,8 @@ pub fn write_depth(
     let Some(depth) = depth.get(..n) else {
         return false;
     };
-    with(ctx, |b| {
-        let t = b.texture(ctx, st, owner)?;
+    with(gx, |b| {
+        let t = b.texture(gx, st, owner)?;
         let (tex, gl_fmt) = (t.tex, t.gl);
         if !gl_fmt.depth {
             return None;
@@ -3376,7 +3605,7 @@ pub fn write_depth(
                 .flat_map(|&v| ((v & 0xff_ffff) >> 8).to_le_bytes().into_iter().take(2))
                 .collect(),
             format::GL_UNSIGNED_INT_24_8 if keep_stencil => {
-                return draw_depth(ctx, b, tex, level, w, h, depth);
+                return draw_depth(gx, b, tex, level, w, h, depth);
             }
             format::GL_UNSIGNED_INT_24_8 => depth
                 .iter()
@@ -3429,7 +3658,7 @@ pub fn write_depth(
 /// 2^24, or v + 1 - (v + 1) / 2^24, both within [v, v + 0.5), so v under either rule (v =
 /// 0xffffff gives 1.0).
 fn draw_depth(
-    ctx: &Context,
+    gx: &Gx<'_>,
     b: &mut Backend,
     tex: Texture,
     level: u32,
@@ -3442,7 +3671,7 @@ fn draw_depth(
     const ALWAYS: u32 = 0x0207;
     const VS: &str = "#version 300 es\nvoid main() {\n    gl_Position = vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0);\n}\n";
     const FS: &str = "#version 300 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D d;\nvoid main() {\n    uvec4 c = uvec4(round(texelFetch(d, ivec2(gl_FragCoord.xy), 0) * 255.0));\n    uint v = (c.r << 16u) | (c.g << 8u) | c.b;\n    gl_FragDepth = v >= 0x800000u ? float(v + 1u) * 5.9604644775390625e-8 : float(2u * v + 1u) * 2.98023223876953125e-8;\n}\n";
-    let _ = ctx;
+    let _ = gx;
     let px: Vec<u8> = depth
         .iter()
         .flat_map(|&v| [(v >> 16) as u8, (v >> 8) as u8, v as u8, 255])
@@ -3546,7 +3775,7 @@ fn draw_depth(
 
 /// Read a GL-backed surface back into its guest memory (LockRect of a render target,
 /// GetRenderTargetData), converting to its Direct3D layout (8-bit BGRA formats only).
-pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
+fn read_back_here(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
     let Some(o) = st.objects.get(&surface).cloned() else {
         return;
     };
@@ -3570,9 +3799,22 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
         read_back_rgb10a2(ctx, st, surface, &o, &dst);
         return;
     }
-    let mut px = vec![0u8; (o.width * o.height * 4) as usize];
-    let ok = with(ctx, |b| {
-        if b.framebuffer(ctx, st, [surface, 0, 0, 0], 0).is_none() {
+    let Some(n) = (o.width as usize)
+        .checked_mul(o.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        log::warn!(
+            "d3d9: read-back of {surface:#x} skipped: {}x{} is past the address space",
+            o.width,
+            o.height
+        );
+        return;
+    };
+    let mut px = vec![0u8; n];
+    let ok = with(&Gx::of(ctx), |b| {
+        if b.framebuffer(&Gx::of(ctx), st, [surface, 0, 0, 0], 0)
+            .is_none()
+        {
             return false;
         }
         unsafe {
@@ -3672,7 +3914,7 @@ fn dst_at(base: u32, pitch: u32, x: u32, y: u32, bytes: u32) -> u32 {
 
 /// Read `surface`'s framebuffer (`o`'s size) as RGBA/`ty`, `elem` bytes a channel.
 fn read_pixels(
-    ctx: &Context,
+    gx: &Gx<'_>,
     st: &mut State,
     surface: u32,
     o: &Object,
@@ -3684,8 +3926,8 @@ fn read_pixels(
         .checked_mul(4)?
         .checked_mul(elem)?;
     let mut px = vec![0u8; len];
-    let ok = with(ctx, |b| {
-        if b.framebuffer(ctx, st, [surface, 0, 0, 0], 0).is_none() {
+    let ok = with(gx, |b| {
+        if b.framebuffer(gx, st, [surface, 0, 0, 0], 0).is_none() {
             return false;
         }
         unsafe {
@@ -3808,7 +4050,7 @@ fn read_back_float(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, 
         );
         return;
     }
-    let Some(px) = read_pixels(ctx, st, surface, o, format::GL_FLOAT, 4) else {
+    let Some(px) = read_pixels(&Gx::of(ctx), st, surface, o, format::GL_FLOAT, 4) else {
         return;
     };
     let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
@@ -3849,7 +4091,7 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
         return;
     }
     let Some(px) = read_pixels(
-        ctx,
+        &Gx::of(ctx),
         st,
         surface,
         o,
@@ -3878,8 +4120,8 @@ fn read_back_rgb10a2(ctx: &mut Context, st: &mut State, surface: u32, o: &Object
 /// unlocked: showing it may hand the turn to another guest thread (gil.rs).
 pub type Frame = Option<(Vec<u8>, u32, u32)>;
 
-pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
-    let frame = with(ctx, |b| {
+fn present_here(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+    let frame = with(&Gx::of(ctx), |b| {
         b.count_frame();
         // A program that changed resolution (Reset, then MoveWindow to the new size): frames
         // are drawn at the window's new size, as the OpenGL path does (opengl32 front.rs
@@ -3887,9 +4129,12 @@ pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
         if let Some((ww, wh)) = crate::user32::host_window_size() {
             b.r.resize(ww, wh);
         }
-        let (fb, (w, h)) = b.framebuffer(ctx, st, [backbuffer, 0, 0, 0], 0)?;
+        let (fb, (w, h)) = b.framebuffer(&Gx::of(ctx), st, [backbuffer, 0, 0, 0], 0)?;
         let frame_fbo = b.r.frame_fbo();
-        let (fw_, fh) = (b.r.width * b.r.scale(), b.r.height * b.r.scale());
+        let (fw_, fh) = (
+            b.r.width.saturating_mul(b.r.scale()),
+            b.r.height.saturating_mul(b.r.scale()),
+        );
         let gl = b.gl();
         unsafe {
             gl.disable(SCISSOR_TEST);
@@ -3945,7 +4190,7 @@ pub fn show(ctx: &mut Context, frame: Frame) {
 // provenance: wine-informed dlls/wined3d/swapchain.c wined3d_swapchain_set_palette (LGPL-2.1-or-later)
 /// The screen's palette changed, or which objects are the screen (issue 503: P8 primaries and
 /// back buffers convert through it, textures through `set_palette`'s).
-pub fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {
+fn set_screen_palette_here(entries: &[[u8; 4]; 256], screen: &[u32]) {
     let mut g = BACKEND
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3956,8 +4201,10 @@ pub fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {
 }
 
 /// The device's current texture palette changed (P8 textures).
-pub fn set_palette(entries: &[[u8; 4]; 256]) {
-    let mut g = BACKEND.lock().unwrap();
+fn set_palette_here(entries: &[[u8; 4]; 256]) {
+    let mut g = BACKEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(b) = g.as_mut() {
         b.palette = *entries;
     }
@@ -4115,31 +4362,39 @@ mod tests {
     }
 }
 
+/// THESEUS_D3D9_RTDUMP: the directory render target dumps go to.
+fn rtdump_dir() -> Option<&'static str> {
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| host::env_var("THESEUS_D3D9_RTDUMP"))
+        .as_deref()
+}
+
 /// THESEUS_D3D9_RTDUMP=<dir> with THESEUS_D3D9_TRACE: during the traced frames, write each
 /// surface drawn to as <dir>/<n>-<label>x<ops>-<surface>.ppm (RGB; row 0 is the top row, as in
 /// Direct3D) when the operations move on to another surface, so each run of operations on one
 /// target gives one file (`ops` of them, the last being `label`). THESEUS_D3D9_RTDUMP_ALL=1
 /// writes one file per operation instead. Float targets are read as floats and scaled by their
 /// largest value (shadow maps hold depths above 1).
-pub fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
-    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+fn dump_surface_gx(gx: &Gx<'_>, st: &mut State, surface: u32, label: &str) {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static PENDING: Mutex<Option<(u32, String, u32)>> = Mutex::new(None);
-    let Some(dir) = DIR.get_or_init(|| host::env_var("THESEUS_D3D9_RTDUMP")) else {
+    let Some(dir) = rtdump_dir() else {
         return;
     };
     let all = *ALL.get_or_init(|| host::env_var("THESEUS_D3D9_RTDUMP_ALL").is_some());
     let tracing = super::tracing();
-    let mut pending = PENDING.lock().unwrap();
+    let mut pending = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if all {
         if tracing {
-            write_surface(ctx, st, dir, surface, label, 1);
+            write_surface(gx, st, dir, surface, label, 1);
         }
         return;
     }
     let same = tracing && pending.as_ref().is_some_and(|p| p.0 == surface);
     if !same && let Some((s, l, ops)) = pending.take() {
-        write_surface(ctx, st, dir, s, &l, ops);
+        write_surface(gx, st, dir, s, &l, ops);
     }
     if !tracing || surface == 0 {
         return;
@@ -4147,24 +4402,24 @@ pub fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
     match pending.as_mut() {
         Some(p) => {
             p.1 = label.to_string();
-            p.2 += 1;
+            p.2 = p.2.saturating_add(1);
         }
         None => *pending = Some((surface, label.to_string(), 1)),
     }
 }
 
-fn write_surface(ctx: &Context, st: &mut State, dir: &str, surface: u32, label: &str, ops: u32) {
+fn write_surface(gx: &Gx<'_>, st: &mut State, dir: &str, surface: u32, label: &str, ops: u32) {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if surface == 0 || st.objects.get(&surface).is_some_and(|o| o.usage & 2 != 0) {
         return;
     }
-    let px = with(ctx, |b| {
+    let px = with(gx, |b| {
         let (owner, _, _) = surface_place(st, surface)?;
         let float = matches!(
-            b.texture(ctx, st, owner)?.gl.ty,
+            b.texture(gx, st, owner)?.gl.ty,
             format::GL_HALF_FLOAT | 0x1406 // GL_FLOAT
         );
-        let (_, (w, h)) = b.framebuffer(ctx, st, [surface, 0, 0, 0], 0)?;
+        let (_, (w, h)) = b.framebuffer(gx, st, [surface, 0, 0, 0], 0)?;
         let n = (w * h) as usize;
         let mut px = vec![0u8; n * 4];
         unsafe {

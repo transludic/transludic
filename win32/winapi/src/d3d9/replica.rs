@@ -20,12 +20,26 @@ use super::{Object, State};
 use crate::fxhash::FxHashMap as HashMap;
 use std::collections::BTreeMap;
 
-/// `State::objects`: a map that records which ids were written (only with the stream on).
-#[derive(Default)]
+/// `State::objects`: a map that records which ids were written (only with the stream on, and
+/// only game side: the replica's own writes are its upload bookkeeping).
 pub struct Objects {
     map: HashMap<u32, Object>,
     touched: Vec<u32>,
     gone: Vec<u32>,
+    /// Which State this is: a Mirror that last saw another one starts over (tests make many).
+    epoch: u64,
+}
+
+impl Default for Objects {
+    fn default() -> Objects {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Objects {
+            map: HashMap::default(),
+            touched: Vec::new(),
+            gone: Vec::new(),
+            epoch: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
 }
 
 impl std::ops::Deref for Objects {
@@ -37,7 +51,7 @@ impl std::ops::Deref for Objects {
 
 impl Objects {
     fn touch(&mut self, k: u32) {
-        if super::cs::on() {
+        if super::cs::deferring() {
             self.touched.push(k);
         }
     }
@@ -50,17 +64,23 @@ impl Objects {
         self.map.insert(k, o)
     }
     pub fn remove(&mut self, k: &u32) -> Option<Object> {
-        if super::cs::on() {
+        if super::cs::deferring() {
             self.gone.push(*k);
         }
         self.map.remove(k)
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Object> {
-        if super::cs::on() {
+        if super::cs::deferring() {
             self.touched.extend(self.map.keys().copied());
         }
         self.map.values_mut()
     }
+}
+
+/// The part of `b` (copied from guest address `base`) at addr..addr+len, if it holds all of it.
+fn part(addr: u32, len: usize, base: u32, b: &[u8]) -> Option<&[u8]> {
+    let off = addr.checked_sub(base)? as usize;
+    b.get(off..off.checked_add(len)?)
 }
 
 /// Guest bytes copied for the render thread, by object: (guest address, bytes). Reads are
@@ -75,20 +95,18 @@ pub struct Shadow {
 
 impl Shadow {
     pub fn bytes(&self, addr: u32, len: usize) -> Option<&[u8]> {
-        let end = (addr as u64).checked_add(len as u64)?;
-        let fits = |base: u32, b: &[u8]| base <= addr && end <= base as u64 + b.len() as u64;
         for (base, b) in &self.extra {
-            if fits(*base, b) {
-                return Some(&b[(addr - base) as usize..][..len]);
+            if let Some(p) = part(addr, len, *base, b) {
+                return Some(p);
             }
         }
         // Objects starting at or below addr, nearest first (levels sit inside no other copy;
         // a few aliases at most).
         for (&(base, obj), _) in self.by_addr.range(..=(addr, u32::MAX)).rev().take(8) {
             if let Some((_, b)) = self.objs.get(&obj)
-                && fits(base, b)
+                && let Some(p) = part(addr, len, base, b)
             {
-                return Some(&b[(addr - base) as usize..][..len]);
+                return Some(p);
             }
         }
         None
@@ -108,10 +126,16 @@ impl Shadow {
             self.objs.insert(obj, (base, vec![0; size as usize]));
             self.by_addr.insert((base, obj), ());
         }
-        let v = &mut self.objs.get_mut(&obj).unwrap().1;
         let off = off as usize;
-        if let Some(dst) = v.get_mut(off..off + bytes.len()) {
-            dst.copy_from_slice(bytes);
+        if let Some((_, v)) = self.objs.get_mut(&obj)
+            && let Some(dst) = off
+                .checked_add(bytes.len())
+                .and_then(|end| v.get_mut(off..end))
+        {
+            // (Same length by construction: the range was cut to the bytes' length.)
+            for (d, b) in dst.iter_mut().zip(bytes) {
+                *d = *b;
+            }
         }
     }
 }
@@ -128,6 +152,8 @@ pub struct Replica {
 pub struct Mirror {
     last: State,
     known: std::collections::HashSet<u32>,
+    /// The `Objects::epoch` of the State last diffed (0: none yet).
+    epoch: u64,
 }
 
 type Set = Box<dyn FnOnce(&mut State) + Send>;
@@ -135,6 +161,8 @@ type Set = Box<dyn FnOnce(&mut State) + Send>;
 /// One ordered update of the replica.
 #[derive(Default)]
 pub struct Delta {
+    /// Another State than the last delta's (see Objects::epoch): the replica starts over.
+    reset: bool,
     sets: Vec<Set>,
     gone: Vec<u32>,
     objs: Vec<(u32, Object)>,
@@ -144,7 +172,7 @@ pub struct Delta {
 
 impl Delta {
     pub fn is_empty(&self) -> bool {
-        self.sets.is_empty() && self.gone.is_empty() && self.objs.is_empty()
+        !self.reset && self.sets.is_empty() && self.gone.is_empty() && self.objs.is_empty()
     }
 }
 
@@ -210,21 +238,34 @@ impl Mirror {
     /// sent (the replica uploads them). `mem` reads the guest bytes sent with them.
     pub fn diff(&mut self, st: &mut State, mem: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Delta {
         let mut d = Delta::default();
-        {
-            #[allow(unused_variables)]
-            let State {
-                objects: _,
-                queries: _,
-                cursor_visible: _,
-                cursor_set: _,
-                stateblocks: _,
-                recording: _,
-                private_data: _,
-                uploaded: _,
-                copies_dropped: _,
-                copies_restored: _,
-                ..
-            } = st;
+        // Every State field is either synced or named here: a new one is a compile error.
+        macro_rules! exhaustive {
+            ($($f:ident),*) => {
+                let State {
+                    objects: _,
+                    queries: _,
+                    cursor_visible: _,
+                    cursor_set: _,
+                    stateblocks: _,
+                    recording: _,
+                    private_data: _,
+                    uploaded: _,
+                    copies_dropped: _,
+                    copies_restored: _,
+                    $($f: _),*
+                } = st;
+            };
+        }
+        synced!(exhaustive);
+        if st.objects.epoch != self.epoch {
+            *self = Mirror {
+                epoch: st.objects.epoch,
+                ..Mirror::default()
+            };
+            d.reset = true;
+            let objs = &mut st.objects;
+            objs.gone.clear();
+            objs.touched = objs.map.keys().copied().collect();
         }
         macro_rules! each {
             ($($f:ident),*) => {$(
@@ -286,6 +327,9 @@ impl Replica {
     /// Apply a delta (render thread, in order). Dirty bookkeeping is merged: what the replica
     /// hasn't uploaded yet stays pending beside the new.
     pub fn apply(&mut self, d: Delta) {
+        if d.reset {
+            *self = Replica::default();
+        }
         for s in d.sets {
             s(&mut self.st);
         }
@@ -300,7 +344,8 @@ impl Replica {
                 o.dirty_rows = match (old.dirty_rows, o.dirty_rows) {
                     (Some((a, n)), Some((b, m))) => {
                         let lo = a.min(b);
-                        Some((lo, (a + n).max(b + m) - lo))
+                        let hi = a.saturating_add(n).max(b.saturating_add(m));
+                        Some((lo, hi.saturating_sub(lo)))
                     }
                     (x, y) => x.or(y),
                 };
@@ -309,8 +354,12 @@ impl Replica {
                 locked.extend_from_slice(&o.locked);
                 if locked.len() > 16 {
                     let lo = locked.iter().map(|l| l.0).min().unwrap_or(0);
-                    let hi = locked.iter().map(|l| l.0 + l.1).max().unwrap_or(0);
-                    locked = vec![(lo, hi - lo)];
+                    let hi = locked
+                        .iter()
+                        .map(|l| l.0.saturating_add(l.1))
+                        .max()
+                        .unwrap_or(0);
+                    locked = vec![(lo, hi.saturating_sub(lo))];
                 }
                 o.locked = locked;
             }
@@ -319,5 +368,58 @@ impl Replica {
         for (k, base, size, off, b) in d.bytes {
             self.shadow.write(k, base, size, off, &b);
         }
+    }
+}
+
+#[cfg(test)]
+impl Replica {
+    /// Where the replica differs from the game's State (tests_d3d9_replica.rs): synced fields,
+    /// objects (bar the dirty bookkeeping, which moves to the replica), and buffers whose
+    /// copied bytes aren't the guest memory's. Locked objects are the game's until Unlock.
+    pub fn mismatches(&self, game: &State, mem: &runtime::Memory<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        macro_rules! each {
+            ($($f:ident),*) => {$(
+                if game.$f != self.st.$f {
+                    out.push(stringify!($f).to_string());
+                }
+            )*};
+        }
+        synced!(each);
+        let plain = |o: &Object| {
+            let mut o = o.clone();
+            o.dirty = false;
+            o.dirty_rows = None;
+            o.dirty_rect = None;
+            o.locked.clear();
+            o.discarded = false;
+            format!("{o:?}")
+        };
+        for (k, o) in game.objects.iter() {
+            if o.locks != 0 {
+                continue;
+            }
+            match self.st.objects.get(k) {
+                None => out.push(format!("object {k:#x} missing")),
+                Some(r) if plain(r) != plain(o) => out.push(format!("object {k:#x} differs")),
+                Some(_) => {}
+            }
+            let buffer = matches!(
+                o.kind,
+                Some(super::Kind::VertexBuffer | super::Kind::IndexBuffer)
+            );
+            if buffer && o.data != 0 && o.size != 0 {
+                let guest = crate::guest::bytes(mem, o.data, o.size as usize);
+                if guest.is_some() && self.shadow.bytes(o.data, o.size as usize) != guest {
+                    out.push(format!("buffer {k:#x} bytes differ"));
+                }
+            }
+        }
+        for k in self.st.objects.keys() {
+            if !game.objects.contains_key(k) {
+                out.push(format!("object {k:#x} not freed"));
+            }
+        }
+        out
     }
 }

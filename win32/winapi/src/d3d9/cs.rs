@@ -16,6 +16,10 @@
 //! wasm: WebGL is bound to the worker's thread and opengl32/remote.rs already streams the calls
 //! to the page; the flag is a no-op that logs once.
 
+use super::State;
+use super::glbackend::Gx;
+use super::replica::{Delta, Mirror, Replica};
+use runtime::Context;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -285,4 +289,123 @@ pub fn sync<R>(f: impl FnOnce() -> R) -> R {
         Some(s) if !on_render_thread() => s.sync(f),
         _ => f(),
     }
+}
+
+/// Whether a call here would be queued (flag on, and not already on the render thread).
+pub fn deferring() -> bool {
+    stream().is_some() && !on_render_thread()
+}
+
+/// Run `job` on the render thread after everything already queued, without waiting (flag off,
+/// or on the render thread: right here). For backend work that reads no device state.
+pub fn post(job: impl FnOnce() + Send + 'static) {
+    match stream() {
+        Some(s) if !on_render_thread() => s.post(job),
+        _ => job(),
+    }
+}
+
+// ---- Phase 1b: the replica (replica.rs). ----
+
+/// Game side: what the replica was last sent. Held from the diff until its command is queued,
+/// so deltas reach the render thread in the order they were taken.
+static MIRROR: Mutex<Option<Mirror>> = Mutex::new(None);
+
+thread_local! {
+    /// The render thread's copy of the device state (only ever touched on that thread).
+    static REPLICA: std::cell::RefCell<Replica> = std::cell::RefCell::new(Replica::default());
+}
+
+fn mirror() -> MutexGuard<'static, Option<Mirror>> {
+    MIRROR.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn diff(m: &mut Option<Mirror>, mem: &runtime::Memory<'static>, st: &mut State) -> Delta {
+    let read = |addr: u32, len: usize| crate::guest::bytes(mem, addr, len).map(|b| b.to_vec());
+    m.get_or_insert_with(Mirror::default).diff(st, &read)
+}
+
+/// A sync backend call on the device state (reads, read-backs, Present): with the stream, the
+/// changes since the last command go first, then `f` runs on the render thread against the
+/// replica, with the game's memory (the caller waits, as in phase 1a). Flag off: right here.
+pub fn call<R>(ctx: &Context, st: &mut State, f: impl FnOnce(&Gx<'_>, &mut State) -> R) -> R {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return f(&Gx::of(ctx), st);
+    };
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    s.sync(|| {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            f(&Gx::of(ctx), &mut r.st)
+        })
+    })
+}
+
+/// `call` for the backend calls that write guest memory (read_back) or show (present).
+pub fn call_mut<R>(
+    ctx: &mut Context,
+    st: &mut State,
+    f: impl FnOnce(&mut Context, &mut State) -> R,
+) -> R {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return f(ctx, st);
+    };
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    s.sync(|| {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            f(ctx, &mut r.st)
+        })
+    })
+}
+
+/// A deferred backend call (draws, clears, fills, blits, mipmap generation): the changes since
+/// the last command and `f` are queued, and the game carries on. `f` reads guest bytes from the
+/// copies (the objects' in the delta, and `extra`'s: a DrawPrimitiveUP's own vertices), never
+/// the game's memory, which it may be writing meanwhile. Flag off: right here.
+pub fn defer(
+    ctx: &Context,
+    st: &mut State,
+    extra: impl FnOnce(&Gx<'_>) -> Vec<(u32, Vec<u8>)>,
+    f: impl FnOnce(&Gx<'_>, &mut State) + Send + 'static,
+) {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return f(&Gx::of(ctx), st);
+    };
+    let extra = extra(&Gx::of(ctx));
+    let thread_id = ctx.thread_id;
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    s.post(move || {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            r.shadow.extra = extra;
+            let Replica { st, shadow } = r;
+            f(&Gx::shadow(thread_id, shadow), st);
+            shadow.extra.clear();
+        })
+    });
+    drop(m);
+}
+
+/// Tests: send the changes, then run `f` on the render thread with the game's State (its
+/// caller is blocked) and the replica (None with the flag off).
+#[cfg(test)]
+pub fn with_replica<R>(
+    ctx: &Context,
+    st: &mut State,
+    f: impl FnOnce(&State, &Replica) -> R,
+) -> Option<R> {
+    let s = stream().filter(|_| !on_render_thread())?;
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    let game: &State = st;
+    Some(s.sync(|| {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            f(game, r)
+        })
+    }))
 }
