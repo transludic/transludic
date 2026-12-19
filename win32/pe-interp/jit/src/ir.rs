@@ -223,6 +223,35 @@ pub enum X87 {
     St0I32,
     St0I64Lo,
     St0I64Hi,
+    /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
+    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; no precision or
+    /// rounding control, the condition codes untouched). A NaN result takes the bits x86's
+    /// SSE arithmetic (the interpreter's host) gives: the first operand quiet if it is a NaN,
+    /// else the second, else the default NaN 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table
+    /// 4-7, as Bin::FAdd).
+    Arith(FOp, u32, FSrc),
+}
+
+/// X87::Arith's operation: fadd, fsub, fsubr, fmul, fdiv, fdivr (and their popping forms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FOp {
+    Add,
+    Sub,
+    SubR,
+    Mul,
+    Div,
+    DivR,
+}
+
+/// X87::Arith's source operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FSrc {
+    /// st(i).
+    St(u32),
+    /// A single's bits, widened as X87::PushF32 (a signalling NaN comes back quiet).
+    F32(V),
+    /// A double's low and high halves, as they are in memory.
+    F64(V, V),
 }
 
 impl X87 {
@@ -339,6 +368,14 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::X87(X87::PushF64(x, y) | X87::PushI64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
+                Op::X87(X87::Arith(_, d, src)) => {
+                    *d < 8
+                        && match *src {
+                            FSrc::St(k) => k < 8,
+                            FSrc::F32(x) => ok_v(x, i),
+                            FSrc::F64(x, y) => ok_v(x, i) && ok_v(y, i),
+                        }
+                }
                 Op::X87(
                     X87::Pop
                     | X87::St0F32

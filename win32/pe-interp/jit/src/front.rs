@@ -20,7 +20,8 @@
 use std::collections::HashMap;
 
 use iced_x86::{
-    Code, ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits,
+    Code, ConditionCode, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register,
+    RflagsBits,
 };
 
 use crate::ir::*;
@@ -1189,9 +1190,9 @@ impl Fe<'_> {
     }
 
     /// The x87 forms `x87_code` admits, as the interpreter runs them (runtime interp_isa.rs fpu:
-    /// fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack and the control
-    /// word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves as two 4-byte
-    /// halves.
+    /// fadd ... fdivrp, fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack
+    /// and the control word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves
+    /// as two 4-byte halves.
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -1205,6 +1206,35 @@ impl Fe<'_> {
             }
         };
         let c = i.code();
+        if let Some(op) = fop(i.mnemonic()) {
+            // st(0) op m32/m64 (one operand), or st(d) op st(s) with d or s 0.
+            let (d, src) = if i.op_count() == 1 {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                if i.memory_size() == MemorySize::Float32 {
+                    (0, FSrc::F32(lo))
+                } else {
+                    let a4 = a(self, 4);
+                    let hi = self.load(4, false, a4);
+                    (0, FSrc::F64(lo, hi))
+                }
+            } else {
+                (sti(0), FSrc::St(sti(1)))
+            };
+            self.emit(Op::X87(X87::Arith(op, d, src)));
+            if matches!(
+                i.mnemonic(),
+                Mnemonic::Faddp
+                    | Mnemonic::Fsubp
+                    | Mnemonic::Fsubrp
+                    | Mnemonic::Fmulp
+                    | Mnemonic::Fdivp
+                    | Mnemonic::Fdivrp
+            ) {
+                self.emit(Op::X87(X87::Pop));
+            }
+            return;
+        }
         match c {
             Fld_m32fp => {
                 let a0 = a(self, 0);
@@ -2168,16 +2198,61 @@ fn vec_code(c: Code) -> bool {
     )
 }
 
-/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i); fild of
-/// 16-, 32- and 64-bit integers, fist/fistp of 16- and 32-bit ones, fistp of 64-bit ones; fxch
-/// st(i) (its DD C8+i and DF C8+i aliases too, which the interpreter runs as fxch); fldcw and
-/// fnstcw (fstcw decodes as wait, then fnstcw). Not the 80-bit forms, fisttp, nor fstp's
-/// aliases (DF D0+i, DF D8+i).
+/// X87::Arith's operation for an x87 arithmetic mnemonic (fadd ... fdivrp).
+fn fop(m: Mnemonic) -> Option<FOp> {
+    use Mnemonic::*;
+    Some(match m {
+        Fadd | Faddp => FOp::Add,
+        Fsub | Fsubp => FOp::Sub,
+        Fsubr | Fsubrp => FOp::SubR,
+        Fmul | Fmulp => FOp::Mul,
+        Fdiv | Fdivp => FOp::Div,
+        Fdivr | Fdivrp => FOp::DivR,
+        _ => return None,
+    })
+}
+
+/// The x87 forms lowered (`Fe::x87`): fadd, fsub, fsubr, fmul, fdiv and fdivr of singles,
+/// doubles and st(i) (st(0), st(i) and st(i), st(0)), and their popping forms; fld, fst and
+/// fstp of singles, doubles and st(i); fild of 16-, 32- and 64-bit integers, fist/fistp of 16-
+/// and 32-bit ones, fistp of 64-bit ones; fxch st(i) (its DD C8+i and DF C8+i aliases too,
+/// which the interpreter runs as fxch); fldcw and fnstcw (fstcw decodes as wait, then fnstcw).
+/// Not the 80-bit forms, fisttp, fiadd and the like, nor fstp's aliases (DF D0+i, DF D8+i).
 fn x87_code(c: Code) -> bool {
     use Code::*;
     matches!(
         c,
-        Fld_m32fp
+        Fadd_m32fp
+            | Fadd_m64fp
+            | Fadd_st0_sti
+            | Fadd_sti_st0
+            | Faddp_sti_st0
+            | Fsub_m32fp
+            | Fsub_m64fp
+            | Fsub_st0_sti
+            | Fsub_sti_st0
+            | Fsubp_sti_st0
+            | Fsubr_m32fp
+            | Fsubr_m64fp
+            | Fsubr_st0_sti
+            | Fsubr_sti_st0
+            | Fsubrp_sti_st0
+            | Fmul_m32fp
+            | Fmul_m64fp
+            | Fmul_st0_sti
+            | Fmul_sti_st0
+            | Fmulp_sti_st0
+            | Fdiv_m32fp
+            | Fdiv_m64fp
+            | Fdiv_st0_sti
+            | Fdiv_sti_st0
+            | Fdivp_sti_st0
+            | Fdivr_m32fp
+            | Fdivr_m64fp
+            | Fdivr_st0_sti
+            | Fdivr_sti_st0
+            | Fdivrp_sti_st0
+            | Fld_m32fp
             | Fld_m64fp
             | Fld_sti
             | Fst_m32fp

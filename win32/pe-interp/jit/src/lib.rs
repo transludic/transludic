@@ -1891,7 +1891,7 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     let jmm = mm_regs(&ctx.cpu.mmx);
     let fpu_key = |c: &Context| {
         let f = &c.cpu.fpu;
-        (f.st_top, f.st.map(f64::to_bits), f.control)
+        (f.st_top, f.st.map(f64::to_bits), f.control, f.cc)
     };
     let jfpu = fpu_key(ctx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();

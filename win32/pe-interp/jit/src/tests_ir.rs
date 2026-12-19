@@ -146,6 +146,26 @@ fn op_x87() {
 }
 
 #[test]
+fn op_x87_arith() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::Arith(FOp::Add, 0, FSrc::F32(0))));
+                push(o, Op::X87(X87::Arith(FOp::SubR, 0, FSrc::F64(0, 1))));
+                push(o, Op::X87(X87::Arith(FOp::Mul, 3, FSrc::St(0))));
+                push(o, Op::X87(X87::Arith(FOp::Sub, 0, FSrc::St(7))));
+                push(o, Op::X87(X87::Arith(FOp::Div, 0, FSrc::F32(1))));
+                push(o, Op::X87(X87::Arith(FOp::DivR, 5, FSrc::St(0))));
+                push(o, Op::X87(X87::Pop));
+                push(o, Op::X87(X87::St0Lo))
+            },
+            0,
+        ),
+        "x87_arith",
+    );
+}
+
+#[test]
 fn op_x87_int() {
     both(
         &one(
