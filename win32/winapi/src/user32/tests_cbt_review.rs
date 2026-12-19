@@ -201,3 +201,83 @@ fn undelivered_cbt_codes_are_reported() {
         },
     );
 }
+
+/// Wine: dlls/user32/tests/win.c cbt_hook_proc (HCBT_CREATEWND): during the hook the window's
+/// GWL_STYLE is the CREATESTRUCT's style without WS_VISIBLE, and GW_HWNDPREV and GW_HWNDNEXT
+/// are 0 (dlls/win32u/window.c NtUserCreateWindowEx: style = cs.style & ~WS_VISIBLE, and
+/// server/window.c create_window keeps it on the parent's unlinked list until after
+/// WM_NCCREATE). Once made, the window is shown and linked: a child below its siblings, a
+/// top-level window above the others.
+#[test]
+fn hook_sees_window_hidden_and_unlinked() {
+    in_own_process(
+        concat!(module_path!(), "::hook_sees_window_hidden_and_unlinked"),
+        || {
+            const WS_CHILD: u32 = 0x4000_0000;
+            const WS_VISIBLE: u32 = 0x1000_0000;
+            const GWL_STYLE: i32 = -16;
+            const GW_HWNDNEXT: u32 = 2;
+            const GW_HWNDPREV: u32 = 3;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            // (lpcs->style, GWL_STYLE, GW_HWNDPREV, GW_HWNDNEXT) seen by the hook.
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<[u32; 4]>::new()));
+            let s = seen.clone();
+            reentrant(std::rc::Rc::new(move |ctx: &mut Context, addr, a| {
+                if addr == CALLBACK_3 {
+                    if a[0] == HCBT_CREATEWND {
+                        let lpcs = ctx.memory.read::<u32>(a[2]);
+                        let h = HWND::from_raw(a[1]);
+                        s.borrow_mut().push([
+                            ctx.memory.read::<u32>(lpcs + 32),
+                            GetWindowLongA(ctx, h, GWL_STYLE),
+                            GetWindow(ctx, a[1], GW_HWNDPREV),
+                            GetWindow(ctx, a[1], GW_HWNDNEXT),
+                        ]);
+                    }
+                    ctx.cpu.regs.eax = 0;
+                } else {
+                    ctx.cpu.regs.eax = (a[1] == WM_NCCREATE) as u32;
+                }
+            }));
+            register(ctx);
+            let make = |ctx: &mut Context, style: u32, parent: u32| {
+                CreateWindowExA(
+                    ctx,
+                    0,
+                    Ptr::new(STR + 0x400),
+                    Ptr::new(0),
+                    style,
+                    0,
+                    0,
+                    CW::from_abi(100),
+                    CW::from_abi(100),
+                    HWND::from_raw(parent),
+                    0,
+                    0x40_0000,
+                    Ptr::new(0),
+                )
+                .to_raw()
+            };
+            let top1 = make(ctx, WS_VISIBLE, 0);
+            let child1 = make(ctx, WS_CHILD | WS_VISIBLE, top1);
+            assert!(top1 != 0 && child1 != 0);
+            let tid = ctx.thread_id;
+            assert_ne!(SetWindowsHookExA(ctx, WH_CBT, CALLBACK_3, 0, tid), 0);
+            let child2 = make(ctx, WS_CHILD | WS_VISIBLE, top1);
+            let top2 = make(ctx, WS_VISIBLE, 0);
+            assert!(child2 != 0 && top2 != 0);
+            let seen = seen.borrow();
+            assert_eq!(seen.len(), 2);
+            for (i, [cs_style, style, prev, next]) in seen.iter().copied().enumerate() {
+                assert_eq!(cs_style & WS_VISIBLE, WS_VISIBLE, "window {i}: cs style");
+                assert_eq!(style, cs_style & !WS_VISIBLE, "window {i}: GWL_STYLE");
+                assert_eq!((prev, next), (0, 0), "window {i}: GW_HWNDPREV/NEXT");
+            }
+            assert!(IsWindowVisible(ctx, HWND::from_raw(child2)));
+            assert!(IsWindowVisible(ctx, HWND::from_raw(top2)));
+            assert_eq!(GetWindow(ctx, child2, GW_HWNDPREV), child1);
+            assert_eq!(GetWindow(ctx, top2, GW_HWNDNEXT), top1);
+        },
+    );
+}
