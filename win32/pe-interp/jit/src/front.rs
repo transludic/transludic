@@ -265,10 +265,13 @@ pub fn form(
             .enumerate()
             .all(|(i, b)| f.index.get(&(b.pc, b.frame)) == Some(&i))
     );
-    // The code ranges (merged where blocks touch).
+    // The code ranges (merged where blocks touch). A block that decoded to nothing (it stops at
+    // its first instruction) has none: its from..to is empty, and instrs[from] and instrs[to - 1]
+    // are other blocks' (issue 2208).
     let mut r: Vec<(u32, u32)> = f
         .blocks
         .iter()
+        .filter(|b| b.to > b.from)
         .filter_map(|b| {
             let first = f.instrs.get(b.from)?;
             let last = f.instrs.get(b.to.checked_sub(1)?)?;
