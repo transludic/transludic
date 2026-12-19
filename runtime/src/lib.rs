@@ -54,7 +54,9 @@ pub mod dos;
 pub mod interrupt;
 /// The compiled (JIT) region the thread is running, by its guest address; 0 outside one. While
 /// a region runs, the context's registers are still those it was entered with, so a crash
-/// report names the region (deusex-web issue 2208: a guest-range fault in compiled code).
+/// report names the region (deusex-web issue 2208: a guest-range fault in compiled code). The
+/// JIT's host calls out of a region (its fallbacks and builtins, which sync the registers first)
+/// set it to 0 for their duration (`enter`).
 pub mod jit_region {
     use std::cell::Cell;
     thread_local! {
@@ -67,6 +69,19 @@ pub mod jit_region {
     /// Allocates nothing and takes no lock (a signal handler reads it).
     pub fn get() -> u32 {
         PC.with(|c| c.get())
+    }
+    /// `set(pc)` until dropped, then the region before it again (also when unwinding).
+    #[must_use]
+    pub struct Enter(u32);
+    impl Drop for Enter {
+        #[inline(always)]
+        fn drop(&mut self) {
+            set(self.0);
+        }
+    }
+    #[inline(always)]
+    pub fn enter(pc: u32) -> Enter {
+        Enter(PC.with(|c| c.replace(pc)))
     }
 }
 pub use interrupt::max_depth;

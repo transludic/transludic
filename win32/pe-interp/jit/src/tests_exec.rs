@@ -1495,7 +1495,7 @@ fn form_from_one_snapshot() {
         c
     };
     let plain = |a: u32| (CODE..CODE + SPAN).contains(&a);
-    let (f, code) = form_region(CODE, fetch, &plain).expect("region");
+    let (f, code) = form_region(CODE, fetch, usize::MAX, &plain).expect("region");
     assert_eq!(f.instrs[0].mnemonic(), iced_x86::Mnemonic::Add);
     assert_eq!(code[0].0, CODE);
     assert_eq!(
