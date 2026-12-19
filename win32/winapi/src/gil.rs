@@ -1605,3 +1605,7 @@ mod tests {
 #[cfg(test)]
 #[path = "gil_wait_tests.rs"]
 mod gil_wait_tests;
+
+#[cfg(test)]
+#[path = "gil_plain_locks_tests.rs"]
+mod gil_plain_locks_tests;

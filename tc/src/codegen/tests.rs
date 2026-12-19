@@ -608,7 +608,7 @@ fn cold_functions_closure() {
 }
 
 /// gen_init of a layout DLL whose image is one header page and one section at 0x10000.
-fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
+pub(super) fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
     use crate::memory::Memory;
     let base = 0x10000u32;
     let mut mem = Memory::default();
