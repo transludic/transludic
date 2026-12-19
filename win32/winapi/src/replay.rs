@@ -309,7 +309,9 @@ pub fn apply_runs(mem: &mut [u8], runs: &[(u32, Vec<u8>)]) {
         let a = *a as usize;
         let n = b.len().min(mem.len().saturating_sub(a));
         if let (Some(d), Some(s)) = (mem.get_mut(a..a.wrapping_add(n)), b.get(..n)) {
-            d.copy_from_slice(s);
+            for (x, y) in d.iter_mut().zip(s) {
+                *x = *y;
+            }
         }
     }
 }
@@ -385,7 +387,7 @@ pub fn check(e: &Entry, pre: &[Vec<u8>], ret: u32, out: &State, mem: &[u8]) -> O
 pub fn median(v: &[u64]) -> u64 {
     let mut s = v.to_vec();
     s.sort_unstable();
-    s.get(s.len().saturating_sub(1) / 2).copied().unwrap_or(0)
+    s.get(s.len().saturating_sub(1) >> 1).copied().unwrap_or(0)
 }
 
 // ------------------------------------------------------------------------------- state access
@@ -562,7 +564,9 @@ fn record_hook(ctx: &mut Context, from: u32, func: ContFn) -> bool {
     let esp = ctx.cpu.regs.esp;
     let mut args = [0u32; 6];
     for (j, a) in args.iter_mut().enumerate() {
-        *a = ctx.memory.read::<u32>(esp.wrapping_add(4 * j as u32));
+        *a = ctx
+            .memory
+            .read::<u32>(esp.wrapping_add((j as u32).wrapping_mul(4)));
     }
     let n0 = touched_n();
     c.cur.clear();
@@ -708,7 +712,7 @@ pub fn install() -> bool {
         }
     }
     if cfg.site == 0 {
-        cfg.site = (cfg.k / 2).max(1);
+        cfg.site = (cfg.k >> 1).max(1);
     }
     let list = std::fs::read_to_string(format!("{}/functions.txt", cfg.dir)).unwrap_or_default();
     cfg.fns = list
@@ -1086,7 +1090,10 @@ pub fn run_corpus(ctx: &mut Context) -> ! {
     let mut table = String::from("function  entries  ok  mean_cycles  mean_instr  ipc\n");
     for (a, (k, ok, cy, ins)) in &per {
         let d = (*ok).max(1) as u64;
-        let (c, i) = (cy / d, ins / d);
+        let (c, i) = (
+            cy.checked_div(d).unwrap_or(0),
+            ins.checked_div(d).unwrap_or(0),
+        );
         let ipc = if c > 0 { i as f64 / c as f64 } else { 0.0 };
         let _ = writeln!(table, "{a:08x}  {k:7}  {ok:2}  {c:11}  {i:10}  {ipc:.2}");
     }
@@ -1260,7 +1267,7 @@ mod tests {
         let mut pre = Vec::new();
         for (a, l, _) in &e.pages {
             let p: Vec<u8> = (0..*l).map(|x| (x as u8).wrapping_mul(7)).collect();
-            mem[*a as usize..(*a + *l) as usize].copy_from_slice(&p);
+            apply_runs(&mut mem, &[(*a, p.clone())]);
             pre.push(p);
         }
         apply_runs(&mut mem, &e.writes);
