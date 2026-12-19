@@ -2809,8 +2809,6 @@ user32/window.rs::present_rgba_bottom_up::slice-api::.copy_from_slice(src) 1
 user32/window.rs::present_rgba_bottom_up::slice::rgba[(height-1-y)asusize*4*widthasusize..][..stride] 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*i 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*iasu32 1
-user32/wnd.rs::create_window_ex::arith::(saved_esp-0x40) 1
-user32/wnd.rs::create_window_ex::arith::cs+4*iasu32 1
 user32/wnd.rs::get_window_long::arith::(iasusize+4) 1
 user32/wnd.rs::get_window_long::arith::iasusize+4 1
 user32/wnd.rs::get_window_long::slice::w.extra[iasusize..iasusize+4] 1
