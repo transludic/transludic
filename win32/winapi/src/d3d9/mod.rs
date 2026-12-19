@@ -40,6 +40,7 @@ pub(crate) use format::fmt;
 pub(crate) mod cs;
 #[path = "backend.rs"]
 mod glbackend;
+pub(crate) mod replica;
 // glsl, shader, wgsl and gltest are pub for win32/winapi_d3dx9's tests of d3dx9 effects' shaders
 // (its d3d9_effect_tests.rs; deusex-web traces/winsplit/DESIGN.md).
 pub mod glsl;
@@ -302,7 +303,7 @@ fn set_autogen_filter(this: u32, filter: u32) -> u32 {
 
 #[derive(Default)]
 pub struct State {
-    pub objects: HashMap<u32, Object>,
+    pub objects: replica::Objects,
     pub d3d: u32,
     pub device: u32,
     pub swapchain: u32,
@@ -1796,6 +1797,17 @@ fn copies_mode() -> Option<&'static str> {
 /// Free the guest copies of uploaded managed texture levels unlocked for COPY_FRAMES frames
 /// (see COPY_FRAMES); called once a frame.
 fn drop_copies(ctx: &mut Context) {
+    if cs::on() {
+        // The backend's `uploaded` list is the render thread's replica's (cs.rs, replica.rs), so
+        // nothing reaches this one: the guest copies are all kept (Direct3D's own behaviour
+        // for MANAGED textures; dropping them is a memory saving of ours).
+        crate::faked::faked!(
+            kind: "flag",
+            "d3d9",
+            "THESEUS_D3D9_CS: managed texture copies aren't dropped (the uploads are the render thread's)"
+        );
+        return;
+    }
     let mut freed = Vec::new();
     {
         let mut st = lock();
@@ -1894,10 +1906,22 @@ fn read_level(ctx: &Context, st: &mut State, surface: u32, o: &Object) -> Option
 /// before the next draw. Games stream geometry through dynamic buffers used as rings (Hitman:
 /// Blood Money draws everything so, ~340 locks a frame): D3DLOCK_NOOVERWRITE appends, and
 /// D3DLOCK_DISCARD starts over, which declares the old contents dead.
+/// A buffer's Unlock: one map fewer (note_locked). Still D3D_OK without a Lock, as d3d9's
+/// d3d9_vertexbuffer_Unlock returns D3D_OK whatever wined3d_resource_unmap says (Wine:
+/// dlls/d3d9/buffer.c). The write marks the buffer for the command stream's next delta.
+fn unlock_buffer(this: u32) {
+    if let Some(o) = lock().objects.get_mut(&this) {
+        o.locks = o.locks.saturating_sub(1);
+    }
+}
+
 fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
     const D3DLOCK_DISCARD: u32 = 0x2000;
     const D3DUSAGE_DYNAMIC: u32 = 0x200;
     if let Some(o) = lock().objects.get_mut(&this) {
+        // Held until Unlock (unlock_buffer): the command stream sends a buffer's bytes only once
+        // it is unlocked (replica.rs), as wined3d counts a resource's maps (resource.map_count).
+        o.locks = o.locks.saturating_add(1);
         // Only a dynamic buffer can be discarded (wined3d ignores the flag otherwise).
         if flags & D3DLOCK_DISCARD != 0 && o.usage & D3DUSAGE_DYNAMIC != 0 {
             o.discarded = true;
@@ -2322,7 +2346,7 @@ fn lock_extent(format: u32, width: u32, height: u32, r: [i32; 4]) -> [u32; 4] {
 
 /// The dirty rectangle after another lock: `prev` the one so far (Some([0; 4]): nothing yet;
 /// None: all), `next` the lock's (None: all).
-fn union_rect(prev: Option<[u32; 4]>, next: Option<[u32; 4]>) -> Option<[u32; 4]> {
+pub(crate) fn union_rect(prev: Option<[u32; 4]>, next: Option<[u32; 4]>) -> Option<[u32; 4]> {
     match (prev, next) {
         (Some([0, 0, 0, 0]), n) => n,
         (Some(a), Some(b)) => Some([
@@ -8183,9 +8207,11 @@ pub mod IDirect3DVertexBuffer9 {
     }
 
     /// HRESULT ()
+    // Wine: dlls/d3d9/buffer.c d3d9_vertexbuffer_Unlock (wined3d_resource_unmap, then D3D_OK)
     #[win32_derive::dllexport]
-    pub fn Unlock(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn Unlock(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::Unlock");
+        unlock_buffer(this);
         S_OK
     }
 
@@ -8372,9 +8398,11 @@ pub mod IDirect3DIndexBuffer9 {
     }
 
     /// HRESULT ()
+    // Wine: dlls/d3d9/buffer.c d3d9_indexbuffer_Unlock (wined3d_resource_unmap, then D3D_OK)
     #[win32_derive::dllexport]
-    pub fn Unlock(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn Unlock(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::Unlock");
+        unlock_buffer(this);
         S_OK
     }
 
@@ -9688,6 +9716,8 @@ mod fog_source_tests;
 mod stateblock_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_cs;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests_d3d9_replica;
 #[cfg(test)]
 mod tests_fog_caps;
 

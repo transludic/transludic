@@ -1,0 +1,425 @@
+//! THESEUS_D3D9_CS phase 1b: the render thread's own copy of the device state, so deferred
+//! commands never read the game thread's `State` or guest memory (crender-NOTES.md "Where to cut").
+//!
+//! wined3d keeps the device state twice for the same reason (cs.c: the device's state is the
+//! application's view, `cs->state` the one the CS thread renders from, fed by ordered set_*
+//! commands; read for the design only, this is our own structure). Instead of a command per Set*
+//! (State has ~60 fields written from ~150 places), every command the backend runs is preceded
+//! by a delta posted in order:
+//! - device fields: compared with the copy last sent (a few KB of memcmp per draw), changed ones
+//!   cloned in;
+//! - objects: the ids written since the last delta (`Objects` records every `get_mut`, `insert`,
+//!   `remove`), cloned in with the guest bytes the backend will read for them (the "copy" class:
+//!   new objects whole, locked buffer ranges, written surfaces). Their dirty bookkeeping moves to
+//!   the replica with them (game side cleared), so the backend uploads them there, once.
+//!
+//! An object still locked (`locks != 0`, LockRect/LockBox/buffer Lock) is sent at its Unlock:
+//! its bytes aren't final until then, and D3D9 doesn't let a draw read a locked resource.
+
+use super::{Object, State};
+use crate::fxhash::FxHashMap as HashMap;
+use std::collections::BTreeMap;
+
+/// `State::objects`: a map that records which ids were written (only with the stream on, and
+/// only game side: the replica's own writes are its upload bookkeeping).
+pub struct Objects {
+    map: HashMap<u32, Object>,
+    touched: Vec<u32>,
+    gone: Vec<u32>,
+    /// Which State this is: a Mirror that last saw another one starts over (tests make many).
+    epoch: u64,
+}
+
+impl Default for Objects {
+    fn default() -> Objects {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Objects {
+            map: HashMap::default(),
+            touched: Vec::new(),
+            gone: Vec::new(),
+            epoch: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
+impl std::ops::Deref for Objects {
+    type Target = HashMap<u32, Object>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl Objects {
+    fn touch(&mut self, k: u32) {
+        if super::cs::deferring() {
+            self.touched.push(k);
+        }
+    }
+    pub fn get_mut(&mut self, k: &u32) -> Option<&mut Object> {
+        self.touch(*k);
+        self.map.get_mut(k)
+    }
+    pub fn insert(&mut self, k: u32, o: Object) -> Option<Object> {
+        self.touch(k);
+        self.map.insert(k, o)
+    }
+    pub fn remove(&mut self, k: &u32) -> Option<Object> {
+        if super::cs::deferring() {
+            self.gone.push(*k);
+        }
+        self.map.remove(k)
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Object> {
+        if super::cs::deferring() {
+            self.touched.extend(self.map.keys().copied());
+        }
+        self.map.values_mut()
+    }
+}
+
+/// The part of `b` (copied from guest address `base`) at addr..addr+len, if it holds all of it.
+fn part(addr: u32, len: usize, base: u32, b: &[u8]) -> Option<&[u8]> {
+    let off = addr.checked_sub(base)? as usize;
+    b.get(off..off.checked_add(len)?)
+}
+
+/// Guest bytes copied for the render thread, by object: (guest address, bytes). Reads are
+/// answered from the object whose copy holds the whole range.
+#[derive(Default)]
+pub struct Shadow {
+    objs: HashMap<u32, (u32, Vec<u8>)>,
+    by_addr: BTreeMap<(u32, u32), ()>,
+    /// The current command's own copies (a DrawPrimitiveUP's vertices and indices).
+    pub extra: Vec<(u32, Vec<u8>)>,
+}
+
+impl Shadow {
+    pub fn bytes(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        for (base, b) in &self.extra {
+            if let Some(p) = part(addr, len, *base, b) {
+                return Some(p);
+            }
+        }
+        // Objects starting at or below addr, nearest first (levels sit inside no other copy;
+        // a few aliases at most).
+        for (&(base, obj), _) in self.by_addr.range(..=(addr, u32::MAX)).rev().take(8) {
+            if let Some((_, b)) = self.objs.get(&obj)
+                && let Some(p) = part(addr, len, base, b)
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+    fn drop_obj(&mut self, obj: u32) {
+        if let Some((base, _)) = self.objs.remove(&obj) {
+            self.by_addr.remove(&(base, obj));
+        }
+    }
+    fn write(&mut self, obj: u32, base: u32, size: u32, off: u32, bytes: &[u8]) {
+        if self
+            .objs
+            .get(&obj)
+            .is_none_or(|(b, v)| *b != base || v.len() != size as usize)
+        {
+            self.drop_obj(obj);
+            self.objs.insert(obj, (base, vec![0; size as usize]));
+            self.by_addr.insert((base, obj), ());
+        }
+        let off = off as usize;
+        if let Some((_, v)) = self.objs.get_mut(&obj)
+            && let Some(dst) = off
+                .checked_add(bytes.len())
+                .and_then(|end| v.get_mut(off..end))
+        {
+            // (Same length by construction: the range was cut to the bytes' length.)
+            for (d, b) in dst.iter_mut().zip(bytes) {
+                *d = *b;
+            }
+        }
+    }
+}
+
+/// The render thread's state: the replica the backend draws from, and the guest bytes.
+#[derive(Default)]
+pub struct Replica {
+    pub st: State,
+    pub shadow: Shadow,
+}
+
+/// Game side: what was last sent (device fields) and which objects the replica has.
+#[derive(Default)]
+pub struct Mirror {
+    last: State,
+    known: std::collections::HashSet<u32>,
+    /// The `Objects::epoch` of the State last diffed (0: none yet).
+    epoch: u64,
+}
+
+type Set = Box<dyn FnOnce(&mut State) + Send>;
+
+/// One ordered update of the replica.
+#[derive(Default)]
+pub struct Delta {
+    /// Another State than the last delta's (see Objects::epoch): the replica starts over.
+    reset: bool,
+    sets: Vec<Set>,
+    gone: Vec<u32>,
+    objs: Vec<(u32, Object)>,
+    /// (object, guest base, object size, offset, bytes)
+    bytes: Vec<(u32, u32, u32, u32, Vec<u8>)>,
+}
+
+impl Delta {
+    pub fn is_empty(&self) -> bool {
+        !self.reset && self.sets.is_empty() && self.gone.is_empty() && self.objs.is_empty()
+    }
+}
+
+/// The device fields the replica copies (everything but the objects, the game-side-only
+/// bookkeeping and `uploaded`, which the render side writes). The destructuring in `diff` makes
+/// a new State field a compile error here until it is classed.
+macro_rules! synced {
+    ($m:ident) => {
+        $m!(
+            d3d,
+            device,
+            swapchain,
+            present_params,
+            creation,
+            backbuffer,
+            depth_stencil,
+            in_scene,
+            render_targets,
+            color_key,
+            render_states,
+            stage_states,
+            sampler_states,
+            transforms,
+            vs_const_f,
+            ps_const_f,
+            vs_const_i,
+            ps_const_i,
+            vs_const_b,
+            ps_const_b,
+            material,
+            autogen_dirty,
+            lights,
+            scissor,
+            clip_planes,
+            palettes,
+            screen_palette,
+            current_palette,
+            use_decl,
+            legacy_lighting,
+            auto_depth,
+            chain_presents,
+            textures,
+            streams,
+            stream_freq,
+            indices,
+            software_vp,
+            base_vertex_index,
+            d3d8,
+            vertex_declaration,
+            fvf,
+            fvf_decls,
+            vertex_shader,
+            pixel_shader,
+            viewport,
+            frames,
+            draws
+        )
+    };
+}
+
+impl Mirror {
+    /// The changes since the last delta; clears the game side's dirty bookkeeping of the objects
+    /// sent (the replica uploads them). `mem` reads the guest bytes sent with them.
+    pub fn diff(&mut self, st: &mut State, mem: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Delta {
+        let mut d = Delta::default();
+        // Every State field is either synced or named here: a new one is a compile error.
+        macro_rules! exhaustive {
+            ($($f:ident),*) => {
+                let State {
+                    objects: _,
+                    queries: _,
+                    cursor_visible: _,
+                    cursor_set: _,
+                    stateblocks: _,
+                    recording: _,
+                    private_data: _,
+                    uploaded: _,
+                    copies_dropped: _,
+                    copies_restored: _,
+                    $($f: _),*
+                } = st;
+            };
+        }
+        synced!(exhaustive);
+        if st.objects.epoch != self.epoch {
+            *self = Mirror {
+                epoch: st.objects.epoch,
+                ..Mirror::default()
+            };
+            d.reset = true;
+            let objs = &mut st.objects;
+            objs.gone.clear();
+            objs.touched = objs.map.keys().copied().collect();
+        }
+        macro_rules! each {
+            ($($f:ident),*) => {$(
+                if st.$f != self.last.$f {
+                    self.last.$f = st.$f.clone();
+                    let v = st.$f.clone();
+                    d.sets.push(Box::new(move |r: &mut State| r.$f = v));
+                }
+            )*};
+        }
+        synced!(each);
+        let objs = &mut st.objects;
+        for k in std::mem::take(&mut objs.gone) {
+            if self.known.remove(&k) {
+                d.gone.push(k);
+            }
+        }
+        let mut touched = std::mem::take(&mut objs.touched);
+        touched.sort_unstable();
+        touched.dedup();
+        for k in touched {
+            let Some(o) = objs.map.get_mut(&k) else {
+                continue;
+            };
+            if o.locks != 0 {
+                objs.touched.push(k);
+                continue;
+            }
+            let new = self.known.insert(k);
+            if o.data != 0 && o.size != 0 {
+                let mut put = |off: u32, len: u32| {
+                    let len = len.min(o.size.saturating_sub(off));
+                    if len != 0
+                        && let Some(b) = mem(o.data.wrapping_add(off), len as usize)
+                    {
+                        d.bytes.push((k, o.data, o.size, off, b));
+                    }
+                };
+                if new || (o.dirty && o.locked.is_empty()) {
+                    put(0, o.size);
+                } else {
+                    for &(off, len) in &o.locked {
+                        put(off, len);
+                    }
+                }
+            }
+            d.objs.push((k, o.clone()));
+            o.dirty = false;
+            o.dirty_rows = None;
+            o.dirty_rect = None;
+            o.locked.clear();
+            o.discarded = false;
+        }
+        d
+    }
+}
+
+impl Replica {
+    /// Apply a delta (render thread, in order). Dirty bookkeeping is merged: what the replica
+    /// hasn't uploaded yet stays pending beside the new.
+    pub fn apply(&mut self, d: Delta) {
+        if d.reset {
+            *self = Replica::default();
+        }
+        for s in d.sets {
+            s(&mut self.st);
+        }
+        for k in d.gone {
+            self.st.objects.map.remove(&k);
+            self.shadow.drop_obj(k);
+        }
+        for (k, mut o) in d.objs {
+            if let Some(old) = self.st.objects.map.get(&k) {
+                o.dirty |= old.dirty;
+                o.discarded |= old.discarded;
+                o.dirty_rows = match (old.dirty_rows, o.dirty_rows) {
+                    (Some((a, n)), Some((b, m))) => {
+                        let lo = a.min(b);
+                        let hi = a.saturating_add(n).max(b.saturating_add(m));
+                        Some((lo, hi.saturating_sub(lo)))
+                    }
+                    (x, y) => x.or(y),
+                };
+                o.dirty_rect = super::union_rect(old.dirty_rect, o.dirty_rect);
+                let mut locked = old.locked.clone();
+                locked.extend_from_slice(&o.locked);
+                if locked.len() > 16 {
+                    let lo = locked.iter().map(|l| l.0).min().unwrap_or(0);
+                    let hi = locked
+                        .iter()
+                        .map(|l| l.0.saturating_add(l.1))
+                        .max()
+                        .unwrap_or(0);
+                    locked = vec![(lo, hi.saturating_sub(lo))];
+                }
+                o.locked = locked;
+            }
+            self.st.objects.map.insert(k, o);
+        }
+        for (k, base, size, off, b) in d.bytes {
+            self.shadow.write(k, base, size, off, &b);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Replica {
+    /// Where the replica differs from the game's State (tests_d3d9_replica.rs): synced fields,
+    /// objects (bar the dirty bookkeeping, which moves to the replica), and buffers whose
+    /// copied bytes aren't the guest memory's. Locked objects are the game's until Unlock.
+    pub fn mismatches(&self, game: &State, mem: &runtime::Memory<'_>) -> Vec<String> {
+        let mut out = Vec::new();
+        macro_rules! each {
+            ($($f:ident),*) => {$(
+                if game.$f != self.st.$f {
+                    out.push(stringify!($f).to_string());
+                }
+            )*};
+        }
+        synced!(each);
+        let plain = |o: &Object| {
+            let mut o = o.clone();
+            o.dirty = false;
+            o.dirty_rows = None;
+            o.dirty_rect = None;
+            o.locked.clear();
+            o.discarded = false;
+            format!("{o:?}")
+        };
+        for (k, o) in game.objects.iter() {
+            if o.locks != 0 {
+                continue;
+            }
+            match self.st.objects.get(k) {
+                None => out.push(format!("object {k:#x} missing")),
+                Some(r) if plain(r) != plain(o) => out.push(format!("object {k:#x} differs")),
+                Some(_) => {}
+            }
+            let buffer = matches!(
+                o.kind,
+                Some(super::Kind::VertexBuffer | super::Kind::IndexBuffer)
+            );
+            if buffer && o.data != 0 && o.size != 0 {
+                let guest = crate::guest::bytes(mem, o.data, o.size as usize);
+                if guest.is_some() && self.shadow.bytes(o.data, o.size as usize) != guest {
+                    out.push(format!("buffer {k:#x} bytes differ"));
+                }
+            }
+        }
+        for k in self.st.objects.keys() {
+            if !game.objects.contains_key(k) {
+                out.push(format!("object {k:#x} not freed"));
+            }
+        }
+        out
+    }
+}

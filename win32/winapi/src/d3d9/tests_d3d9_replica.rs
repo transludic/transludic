@@ -1,0 +1,209 @@
+//! THESEUS_D3D9_CS phase 1b/1c: the render thread's replica of the device state (replica.rs)
+//! and the deferred draws (cs::defer). One scene drawn through the d3d9 API on the GL backend
+//! (EGL), in a process of its own with the flag on and with it off: the pixels are Direct3D's
+//! (a Clear, a DrawPrimitiveUP and a DrawPrimitive from a vertex buffer), identical both ways,
+//! and with the flag on the replica equals the game's State after every step.
+// provenance: clean (expected colours from the scene's own geometry: XYZRHW vertices are
+// pixel positions, D3DCLEAR_TARGET fills the viewport)
+
+use super::*;
+use crate::test_util::{context_with, in_own_process, in_own_process_output};
+
+const A: u32 = 0x2000;
+const OUT: u32 = 0x3000;
+const LR: u32 = 0x3010;
+const VERTS: u32 = 0x4000;
+const RECT: u32 = 0x3020;
+
+const RED: u32 = 0xffff_0000;
+const GREEN: u32 = 0xff00_ff00;
+const BLUE: u32 = 0xff00_00ff;
+const YELLOW: u32 = 0xffff_ff00;
+
+fn setup() -> Context {
+    let ctx = context_with(0x10_0000);
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::Heap::new(0x2_0000, 0xc_0000);
+    unsafe {
+        IDirect3D9::VTABLE = 0x7200;
+        IDirect3DDevice9::VTABLE = 0x7204;
+        IDirect3DSurface9::VTABLE = 0x7208;
+        IDirect3DSwapChain9::VTABLE = 0x720c;
+        IDirect3DVertexBuffer9::VTABLE = 0x7210;
+        let ret = crate::test_util::RET;
+        IDirect3DTexture9::VTABLE = ret;
+        IDirect3DVolumeTexture9::VTABLE = ret;
+        IDirect3DVolume9::VTABLE = ret;
+        IDirect3DVertexDeclaration9::VTABLE = ret;
+        IDirect3DStateBlock9::VTABLE = ret;
+    }
+    ctx
+}
+
+/// A 64x64 windowed device, no depth buffer.
+fn device(ctx: &mut Context) -> u32 {
+    let d3d = Direct3DCreate9(ctx, 32);
+    let host = crate::user32::create_host_window("t", 64, 64).to_raw();
+    let mut pp = [0u32; 14];
+    (pp[0], pp[1], pp[2], pp[3], pp[6], pp[8]) = (64, 64, D3DFMT_X8R8G8B8, 1, 1, 1);
+    ctx.memory.write(A, pp);
+    assert_eq!(
+        IDirect3D9::CreateDevice(ctx, d3d, 0, 1, host, 0x40, A, OUT),
+        S_OK
+    );
+    ctx.memory.read::<u32>(OUT)
+}
+
+/// Two D3DFVF_XYZRHW | D3DFVF_DIFFUSE triangles filling x0..x1, y0..y1 with `c`.
+fn quad(x0: f32, y0: f32, x1: f32, y1: f32, c: u32) -> Vec<u8> {
+    let v = |x: f32, y: f32| {
+        let mut b = Vec::new();
+        for f in [x, y, 0.5f32, 1.0] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        b.extend_from_slice(&c.to_le_bytes());
+        b
+    };
+    [(x0, y0), (x1, y0), (x0, y1), (x1, y0), (x1, y1), (x0, y1)]
+        .iter()
+        .flat_map(|&(x, y)| v(x, y))
+        .collect()
+}
+
+/// The replica equals the game's State (flag on; nothing to compare with it off).
+fn check_replica(ctx: &Context, step: &str) {
+    let mut st = lock();
+    if let Some(bad) = cs::with_replica(ctx, &mut st, |game, r| r.mismatches(game, &ctx.memory)) {
+        assert!(bad.is_empty(), "after {step}: replica differs: {bad:?}");
+    }
+}
+
+/// The scene: clear to red; a DrawPrimitiveUP fills the left half green; a vertex buffer quad
+/// fills the top right blue, and the buffer is then rewritten yellow (after the draw was made:
+/// it must not change). Returns the back buffer's 64x64 X8R8G8B8 pixels.
+fn scene(cs_flag: &str) -> Vec<u32> {
+    // Safety: the test's own process, before anything reads the environment.
+    unsafe { std::env::set_var("THESEUS_D3D9_CS", cs_flag) };
+    let mut ctx = setup();
+    let ctx = &mut ctx;
+    let dev = device(ctx);
+    assert_eq!(cs::on(), cs_flag == "1");
+    IDirect3DDevice9::SetRenderState(ctx, dev, 7, 0); // ZENABLE
+    IDirect3DDevice9::SetRenderState(ctx, dev, 137, 0); // LIGHTING
+    IDirect3DDevice9::SetRenderState(ctx, dev, 22, 1); // CULLMODE NONE
+    IDirect3DDevice9::SetFVF(ctx, dev, 0x44);
+    check_replica(ctx, "state");
+    assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
+    assert_eq!(
+        IDirect3DDevice9::Clear(ctx, dev, 0, 0, 1, RED, 1.0, 0),
+        S_OK
+    );
+    let up = quad(0.0, 0.0, 32.0, 64.0, GREEN);
+    assert!(crate::guest::write_bytes(&mut ctx.memory, VERTS, &up));
+    assert_eq!(
+        IDirect3DDevice9::DrawPrimitiveUP(ctx, dev, 4, 2, VERTS, 20),
+        S_OK
+    );
+    // The UP vertices are the program's to reuse once the call returns.
+    assert!(crate::guest::write_bytes(
+        &mut ctx.memory,
+        VERTS,
+        &quad(0.0, 0.0, 32.0, 64.0, YELLOW)
+    ));
+    check_replica(ctx, "DrawPrimitiveUP");
+    // D3DUSAGE_DYNAMIC | WRITEONLY, D3DPOOL_DEFAULT.
+    assert_eq!(
+        IDirect3DDevice9::CreateVertexBuffer(ctx, dev, 120, 0x208, 0x44, 0, OUT, 0),
+        S_OK
+    );
+    let vb = ctx.memory.read::<u32>(OUT);
+    let fill = |ctx: &mut Context, c: u32| {
+        assert_eq!(
+            IDirect3DVertexBuffer9::Lock(ctx, vb, 0, 0, OUT, 0x2000),
+            S_OK
+        );
+        let p = ctx.memory.read::<u32>(OUT);
+        let q = quad(32.0, 0.0, 64.0, 32.0, c);
+        let (a, b) = q.split_at(60);
+        assert!(crate::guest::write_bytes(&mut ctx.memory, p, a));
+        // A command while the buffer is locked (a red pixel cleared red): its delta must not
+        // send the half-written buffer.
+        ctx.memory.write(RECT, [63i32, 63, 64, 64]);
+        assert_eq!(
+            IDirect3DDevice9::Clear(ctx, dev, 1, RECT, 1, RED, 1.0, 0),
+            S_OK
+        );
+        assert!(crate::guest::write_bytes(&mut ctx.memory, p + 60, b));
+        assert_eq!(IDirect3DVertexBuffer9::Unlock(ctx, vb), S_OK);
+    };
+    fill(ctx, BLUE);
+    assert_eq!(
+        IDirect3DDevice9::SetStreamSource(ctx, dev, 0, vb, 0, 20),
+        S_OK
+    );
+    assert_eq!(IDirect3DDevice9::DrawPrimitive(ctx, dev, 4, 0, 2), S_OK);
+    fill(ctx, YELLOW);
+    check_replica(ctx, "DrawPrimitive");
+    assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
+    assert_eq!(
+        IDirect3DDevice9::GetBackBuffer(ctx, dev, 0, 0, 0, OUT),
+        S_OK
+    );
+    let bb = ctx.memory.read::<u32>(OUT);
+    assert_eq!(IDirect3DSurface9::LockRect(ctx, bb, LR, 0, 0x10), S_OK);
+    let (pitch, bits) = (ctx.memory.read::<u32>(LR), ctx.memory.read::<u32>(LR + 4));
+    let px: Vec<u32> = (0..64u32)
+        .flat_map(|y| (0..64u32).map(move |x| (x, y)))
+        .map(|(x, y)| ctx.memory.read::<u32>(bits + y * pitch + 4 * x) | 0xff00_0000)
+        .collect();
+    assert_eq!(IDirect3DSurface9::UnlockRect(ctx, bb), S_OK);
+    check_replica(ctx, "read back");
+    px
+}
+
+fn hash(px: &[u32]) -> u64 {
+    px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &p| {
+        (h ^ p as u64).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+fn scene_checked(cs_flag: &str) {
+    let px = scene(cs_flag);
+    let at = |x: usize, y: usize| px[y * 64 + x];
+    assert_eq!(at(8, 32), GREEN, "the DrawPrimitiveUP half");
+    assert_eq!(
+        at(48, 8),
+        BLUE,
+        "the vertex buffer quad (drawn before its rewrite)"
+    );
+    assert_eq!(at(48, 48), RED, "the Clear");
+    println!("PIXHASH {:016x}", hash(&px));
+}
+
+const OFF: &str = concat!(module_path!(), "::replica_scene_flag_off");
+const ON: &str = concat!(module_path!(), "::replica_scene_flag_on_matches_off");
+
+#[test]
+fn replica_scene_flag_off() {
+    in_own_process(OFF, || scene_checked("0"));
+}
+
+/// With the flag on: the replica equals the game's State after each step, the pixels are
+/// right, and the image is the flag-off one exactly.
+#[test]
+fn replica_scene_flag_on_matches_off() {
+    let on = in_own_process_output(ON, || scene_checked("1"));
+    if on.is_empty() {
+        return; // (the child)
+    }
+    let off = in_own_process_output(OFF, || scene_checked("0"));
+    let pixhash = |out: &str| {
+        // (After libtest's "test ... " on the same line.)
+        out.split("PIXHASH ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .map(str::to_string)
+    };
+    assert!(pixhash(&on).is_some(), "flag on printed no image:\n{on}");
+    assert_eq!(pixhash(&on), pixhash(&off), "flag on and off images differ");
+}
