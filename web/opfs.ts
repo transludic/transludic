@@ -168,6 +168,16 @@ interface Job {
   set: number;
 }
 
+/** A file name as a URL path segment: percent-encoded, except for the characters RFC 3986 allows
+ * in a segment as they are (pchar: sub-delims, ':' and '@'). The dev server (vite's sirv) maps a
+ * URL to a file with decodeURI, which leaves %40, %3A, %24, %26, %2C, %3B and %3D encoded:
+ * encodeURIComponent's "WetLayer%40WetPS.fxcb" was looked up literally and answered with the
+ * page's HTML (Crysis's shader cache, issue 2202). '+' stays encoded (some servers read it as a
+ * space), as do '#', '?' and '%'. */
+export function pathSegment(name: string): string {
+  return encodeURIComponent(name).replace(/%(40|3A|24|26|2C|3B|3D)/gi, (m) => decodeURIComponent(m));
+}
+
 export class ProgramFiles {
   /** What the program wrote, by path, with its size. */
   private written = new Map<string, number>();
@@ -1339,7 +1349,7 @@ export class ProgramFiles {
    * version. */
   private url(path: string, entry: Entry): string {
     if (entry.url) return `${entry.url}?v=${entry.hash ?? entry.size}`;
-    return `${this.base}/${path.split("/").map(encodeURIComponent).join("/")}?v=${entry.hash ?? entry.size}`;
+    return `${this.base}/${path.split("/").map(pathSegment).join("/")}?v=${entry.hash ?? entry.size}`;
   }
 
   /** Fill `into` from the download `name` in cache/ (`size` bytes when complete) at `at`; false
