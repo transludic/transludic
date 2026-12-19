@@ -15,7 +15,10 @@
 //!   the replica with them (game side cleared), so the backend uploads them there, once.
 //!
 //! An object still locked (`locks != 0`, LockRect/LockBox/buffer Lock) is sent at its Unlock:
-//! its bytes aren't final until then, and D3D9 doesn't let a draw read a locked resource.
+//! its bytes aren't final until then. A draw that reads a buffer still locked (a stream or the
+//! indices; the debug runtime refuses it, the retail one and Wine draw from the memory as it
+//! stands, and so does the flag-off path) gets that buffer's locked ranges as they stand
+//! (`diff_drawing`); its bookkeeping stays, so the Unlock's delta sends the final bytes.
 
 use super::{Object, State};
 use crate::fxhash::FxHashMap as HashMap;
@@ -310,6 +313,16 @@ impl Mirror {
     /// The changes since the last delta; clears the game side's dirty bookkeeping of the objects
     /// sent (the replica uploads them). `mem` reads the guest bytes sent with them.
     pub fn diff(&mut self, st: &mut State, mem: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Delta {
+        self.diff_drawing(st, mem, &[])
+    }
+
+    /// `diff` for a draw reading the objects `drawn`: those still locked go as they stand.
+    pub fn diff_drawing(
+        &mut self,
+        st: &mut State,
+        mem: &dyn Fn(u32, usize) -> Option<Vec<u8>>,
+        drawn: &[u32],
+    ) -> Delta {
         let mut d = Delta::default();
         // Every State field is either synced or named here: a new one is a compile error.
         macro_rules! exhaustive {
@@ -373,9 +386,12 @@ impl Mirror {
             let Some(o) = objs.map.get_mut(&k) else {
                 continue;
             };
-            if o.locks != 0 {
+            let held = o.locks != 0;
+            if held {
                 objs.touched.push(k);
-                continue;
+                if !drawn.contains(&k) {
+                    continue;
+                }
             }
             let new = self.known.insert(k);
             if o.data != 0 && o.size != 0 {
@@ -396,6 +412,10 @@ impl Mirror {
                 }
             }
             d.objs.push((k, o.clone()));
+            if held {
+                // (Sent as it stands for a draw; the Unlock's delta sends it again.)
+                continue;
+            }
             o.dirty = false;
             o.dirty_rows = None;
             o.dirty_rect = None;

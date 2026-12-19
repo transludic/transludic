@@ -93,3 +93,41 @@ fn recreated_object_keeps_its_new_bytes() {
     assert_eq!(r.shadow.bytes(0x5000, 4), None);
     RECORD.set(false);
 }
+
+/// A buffer still locked goes to no command but a draw reading it, which gets its bytes as
+/// they stand (the flag-off draw reads the memory); the game keeps the lock's bookkeeping, so
+/// the Unlock's delta sends the final bytes (edge_tests_instancing draws from locked buffers).
+#[test]
+fn locked_buffer_goes_only_to_a_draw_reading_it() {
+    let mut st = state();
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    st.objects.insert(
+        0x100,
+        Object {
+            data: 0x5000,
+            size: 4,
+            locks: 1,
+            locked: vec![(0, 4)],
+            ..Object::default()
+        },
+    );
+    r.apply(m.diff(&mut st, &|_, _| Some(vec![1, 1, 1, 1])));
+    assert!(r.st.objects.get(&0x100).is_none(), "sent while locked");
+    r.apply(m.diff_drawing(&mut st, &|_, _| Some(vec![2, 2, 2, 2]), &[0x200]));
+    assert!(
+        r.st.objects.get(&0x100).is_none(),
+        "sent to a draw not reading it"
+    );
+    r.apply(m.diff_drawing(&mut st, &|_, _| Some(vec![3, 3, 3, 3]), &[0x100]));
+    assert_eq!(r.shadow.bytes(0x5000, 4), Some(&[3u8, 3, 3, 3][..]));
+    assert!(r.st.objects.get(&0x100).is_some());
+    let o = st.objects.get(&0x100).unwrap();
+    assert_eq!(o.locked, vec![(0, 4)], "the lock's ranges stay the game's");
+    // Unlocked: the next delta sends the final bytes.
+    st.objects.get_mut(&0x100).unwrap().locks = 0;
+    r.apply(m.diff(&mut st, &|_, _| Some(vec![4, 4, 4, 4])));
+    assert_eq!(r.shadow.bytes(0x5000, 4), Some(&[4u8, 4, 4, 4][..]));
+    assert!(st.objects.get(&0x100).unwrap().locked.is_empty());
+    RECORD.set(false);
+}

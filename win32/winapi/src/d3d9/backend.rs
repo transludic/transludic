@@ -3176,9 +3176,22 @@ fn up_copies(gx: &Gx<'_>, d: &Draw) -> Vec<(u32, Vec<u8>)> {
 
 pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
     let d = *d;
-    super::cs::defer(
+    // The buffers it reads, sent even if still locked (replica.rs): only when one is.
+    let held = |k: &u32| st.objects.get(k).is_some_and(|o| o.locks != 0);
+    let drawn: Vec<u32> = if super::cs::deferring() {
+        st.streams
+            .values()
+            .map(|s| s.0)
+            .chain([st.indices])
+            .filter(held)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    super::cs::defer_drawing(
         ctx,
         st,
+        &drawn,
         |gx| up_copies(gx, &d),
         move |gx, st| draw_gx(gx, st, &d),
     );

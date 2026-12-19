@@ -380,9 +380,21 @@ pub fn count_present() {
 }
 
 fn diff(m: &mut Option<Mirror>, mem: &runtime::Memory<'static>, st: &mut State) -> Delta {
+    diff_drawing(m, mem, st, &[])
+}
+
+/// `diff` for a draw reading `drawn` (its streams' buffers and indices; replica.rs).
+fn diff_drawing(
+    m: &mut Option<Mirror>,
+    mem: &runtime::Memory<'static>,
+    st: &mut State,
+    drawn: &[u32],
+) -> Delta {
     let t = std::time::Instant::now();
     let read = |addr: u32, len: usize| crate::guest::bytes(mem, addr, len).map(|b| b.to_vec());
-    let d = m.get_or_insert_with(Mirror::default).diff(st, &read);
+    let d = m
+        .get_or_insert_with(Mirror::default)
+        .diff_drawing(st, &read, drawn);
     let (sets, objs, bytes) = d.size();
     let mut s = stats();
     s.diff_ns = s.diff_ns.saturating_add(t.elapsed().as_nanos() as u64);
@@ -449,6 +461,17 @@ pub fn defer(
     extra: impl FnOnce(&Gx<'_>) -> Vec<(u32, Vec<u8>)>,
     f: impl FnOnce(&Gx<'_>, &mut State) + Send + 'static,
 ) {
+    defer_drawing(ctx, st, &[], extra, f)
+}
+
+/// `defer` for a draw: `drawn` (its buffers) go as they stand even if still locked.
+pub fn defer_drawing(
+    ctx: &Context,
+    st: &mut State,
+    drawn: &[u32],
+    extra: impl FnOnce(&Gx<'_>) -> Vec<(u32, Vec<u8>)>,
+    f: impl FnOnce(&Gx<'_>, &mut State) + Send + 'static,
+) {
     let Some(s) = stream().filter(|_| !on_render_thread()) else {
         return f(&Gx::of(ctx), st);
     };
@@ -456,7 +479,7 @@ pub fn defer(
     let thread_id = ctx.thread_id;
     count(false);
     let mut m = mirror();
-    let d = diff(&mut m, &ctx.memory, st);
+    let d = diff_drawing(&mut m, &ctx.memory, st, drawn);
     s.post(move || {
         REPLICA.with_borrow_mut(|r| {
             r.apply(d);
