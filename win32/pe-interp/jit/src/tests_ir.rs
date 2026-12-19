@@ -444,3 +444,36 @@ fn front_inline_loop() {
     assert_eq!(st.fallbacks, 1, "bsf is a fallback");
     both(&r, "front_inline_loop");
 }
+
+/// A block that decodes to nothing (here an int3 at a jcc's fallthrough, queued after another
+/// block and before one further on) adds no code range (issue 2208). Its empty instruction span
+/// used to pair the next block's first instruction with the previous block's last, a range
+/// from 0x1010 back to 0x1009 whose length wrapped to almost 4 GiB: `form_region` then read the
+/// guest memory up to its end (Hitman: Blood Money and Crysis aborted with guest-range
+/// 0x80010ff0 at 9 GB RSS).
+///
+///   0x1000: test eax, eax / jne 0x1005
+///   0x1004: int3
+///   0x1005: test ebx, ebx / jne 0x1010
+///   0x1009: ret
+///   0x1010: ret
+#[test]
+fn front_empty_block_ranges() {
+    let mut mem = vec![0u8; 0x2000];
+    let mut put = |a: usize, b: &[u8]| mem[a..a + b.len()].copy_from_slice(b);
+    put(0x1000, &[0x85, 0xc0, 0x75, 0x01]);
+    put(0x1004, &[0xcc]);
+    put(0x1005, &[0x85, 0xdb, 0x75, 0x07]);
+    put(0x1009, &[0xc3]);
+    put(0x1010, &[0xc3]);
+    let read = |a: u32| {
+        let mut b = [0u8; 15];
+        for (k, x) in b.iter_mut().enumerate() {
+            *x = mem.get(a as usize + k).copied().unwrap_or(0);
+        }
+        b
+    };
+    let plain = |a: u32| (0x1000..0x1020).contains(&a);
+    let f = front::form(0x1000, &read, &plain).expect("region");
+    assert_eq!(f.ranges, vec![(0x1000, 4), (0x1005, 5), (0x1010, 1)]);
+}
