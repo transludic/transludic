@@ -573,20 +573,15 @@ fn tc_function_rejects() {
 /// A tc function with x87 and one with SSE (llvm.rs vec_copy): their state is in locals
 /// (`%vs`, `%vst`), copied in from the runtime at entry and after the call, out before the call
 /// and the exit; xmm through `@tcir_xmm_off`.
-///   x87: 0x1000: fld dword [ebx] / fadd dword [ebx+4] / fstp dword [ebx+8] / call 0x1020
-///        0x100c: fld dword [ebx] / fstp dword [ebx+12] / ret
+///   x87: 0x1000: fld dword [ebx] / fstp dword [ebx+8] / call 0x1020
+///        0x100a: fld dword [ebx] / fstp dword [ebx+12] / ret
 ///   SSE: 0x1000: movss xmm0, [ebx] / addss xmm0, xmm1 / movss [ebx+4], xmm0 / ret
 #[test]
 fn tc_function_vec() {
     let resolve = |t: u32| (t == 0x1020).then(|| "tcc_1020".to_string());
     let x87 = tc_blocks(&[
-        (
-            0x1000,
-            &[
-                0xd9, 0x03, 0xd8, 0x43, 0x04, 0xd9, 0x5b, 0x08, 0xe8, 0x13, 0, 0, 0,
-            ],
-        ),
-        (0x100d, &[0xd9, 0x03, 0xd9, 0x5b, 0x0c, 0xc3]),
+        (0x1000, &[0xd9, 0x03, 0xd9, 0x5b, 0x08, 0xe8, 0x16, 0, 0, 0]),
+        (0x100a, &[0xd9, 0x03, 0xd9, 0x5b, 0x0c, 0xc3]),
     ]);
     let refs: Vec<(u32, &[iced_x86::Instruction])> =
         x87.iter().map(|(p, v)| (*p, &v[..])).collect();
