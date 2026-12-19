@@ -15,7 +15,9 @@
  *    again (its managed resources come back from their guest copies) and stores DEVICE_OK.
  * The last resort, a short notice and a reload: a program with no such word (no Direct3D 9
  * device: an OpenGL game without the WebGL journal, d3d6), a device that can't be had again
- * within RECREATE_MS (WebGPU: then the reload falls back to WebGL), or a program that shows it
+ * within RECREATE_MS or, when it has a fallback, keeps being lost (more than MAX_LOSSES losses in
+ * LOSS_WINDOW_MS; WebGPU: the reload falls back to WebGL; a loss with no fallback, such as a WebGL
+ * context, keeps recovering in place), or a program that shows it
  * won't Reset: it polled (TestCooperativeLevel, Present) RESET_POLLS times since DEVICE_NOT_RESET
  * and RESET_MS of the page's running time passed (visible, not paused, not frozen). A program
  * that makes no d3d9 calls (paused, waiting for focus) is idle, not stuck: it's waited for. */
@@ -57,6 +59,13 @@ export class GpuLoss {
   /** More reloads than this within RELOAD_WINDOW_MS: stop, and say so. */
   static readonly MAX_RELOADS = 3;
   static readonly RELOAD_WINDOW_MS = 5 * 60_000;
+  /** More losses than this within LOSS_WINDOW_MS: the device can't hold (each new one is lost
+   * again within frames), so the page stops making new ones and reloads on its fallback (WebGPU:
+   * WebGL). Only a loss that has a fallback counts: reloading a WebGL page would come back on WebGL
+   * and only throw the session away. Headless Chrome on Linux lost every WebGPU device presenting to the canvas within
+   * five frames (deusex-web issue 2212: 285 losses in one run, nothing drawn). */
+  static readonly MAX_LOSSES = 3;
+  static readonly LOSS_WINDOW_MS = 60_000;
 
   private word: Uint32Array | undefined;
   /** A loss being handled. */
@@ -66,6 +75,8 @@ export class GpuLoss {
    * it the program's Reset would succeed onto a dead device and draw nothing (issue 502). */
   private pending: [string, () => Promise<boolean>, Record<string, string> | undefined] | undefined;
   private reloading = false;
+  /** The times of the losses handled lately (MAX_LOSSES). */
+  private losses: number[] = [];
   /** How the last loss ended: "in-place", "reload" or "stopped" (globalThis.gpuRecovery). */
   outcome: string | undefined;
 
@@ -99,6 +110,13 @@ export class GpuLoss {
     const env = this.env;
     const start = env.now();
     const word = this.word;
+    this.losses = [...this.losses.filter((t) => start - t < GpuLoss.LOSS_WINDOW_MS), start];
+    if (fallback && this.losses.length > GpuLoss.MAX_LOSSES) {
+      if (word) Atomics.store(word, 0, DEVICE_LOST);
+      env.log(`GPU recovery: the ${what} was lost ${this.losses.length} times in ${GpuLoss.LOSS_WINDOW_MS / 1000} s: reloading`
+        + (fallback ? ` (${Object.entries(fallback).map(([k, v]) => `${k}=${v}`).join(", ")})` : ""));
+      return this.reload(`The ${what} keeps failing. Reloading the game...`, fallback);
+    }
     if (!word) {
       env.log(`GPU recovery: the ${what} was lost, and the program has no Direct3D 9 device to rebuild: reloading`);
       return this.reload(`The ${what} was lost. Reloading the game...`);
