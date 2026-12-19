@@ -105,10 +105,15 @@ fn ind_operand_ok(i: &Instruction) -> bool {
 }
 
 fn mem_ok(i: &Instruction) -> bool {
-    // Flat: only ds/ss (bases 0 in Win32 code), 32-bit addressing.
-    if !matches!(i.memory_segment(), Register::DS | Register::SS)
-        || i.segment_prefix() != Register::None
-            && !matches!(i.segment_prefix(), Register::DS | Register::SS)
+    // Flat: ds/ss (bases 0 in Win32 code), or fs (the TEB: `ea` adds S_FS), 32-bit addressing.
+    if !matches!(
+        i.memory_segment(),
+        Register::DS | Register::SS | Register::FS
+    ) || i.segment_prefix() != Register::None
+        && !matches!(
+            i.segment_prefix(),
+            Register::DS | Register::SS | Register::FS
+        )
     {
         return false;
     }
@@ -490,6 +495,8 @@ const PF: u32 = 1 << 2;
 const ZF: u32 = 1 << 6;
 const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
+/// The direction flag (runtime Flags::DF): cld/std only, never a tracked flag.
+const DF: u32 = 1 << 10;
 
 /// iced's 32-bit register (EAX..EDI) -> its block parameter.
 fn gpr_param(r32: Register) -> u32 {
@@ -1036,6 +1043,10 @@ impl Fe<'_> {
                 n => self.binc(Bin::Shl, x, n.trailing_zeros()),
             };
             a = self.bin(Bin::Add, a, s);
+        }
+        if i.memory_segment() == Register::FS {
+            let fs = self.emit(Op::LoadState(S_FS));
+            a = self.bin(Bin::Add, a, fs);
         }
         a
     }
@@ -1919,6 +1930,17 @@ impl Fe<'_> {
             }
             // The interpreter's wait does nothing (no pending x87 exceptions).
             Nop | Wait => {}
+            // DF is outside the pending computation's flags (CF PF ZF SF OF): the word it applies
+            // to is cleared or set, and the computation stays pending.
+            Cld | Std => {
+                let f = self.old_flags();
+                let f = if m == Cld {
+                    self.binc(Bin::And, f, !DF)
+                } else {
+                    self.binc(Bin::Or, f, DF)
+                };
+                self.flags = Some(f);
+            }
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -2094,6 +2116,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Cwde
             | Nop
             | Wait
+            | Cld
+            | Std
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse

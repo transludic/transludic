@@ -267,6 +267,10 @@ pub struct Region {
 }
 
 // ---- The state struct: Regs' first eight words, then flags and the exit's fields.
+/// The FS segment base (runtime Regs::fs_base, the thread's TEB in Win32 code), read only: an
+/// `fs:` operand's address adds it. Regs' own offset, so tc's state struct (the CPU itself) has
+/// it in place; the JIT's host copies it in (lib.rs `exec`).
+pub const S_FS: u32 = 44;
 pub const S_FLAGS: u32 = 52;
 pub const S_KIND: u32 = 56;
 pub const S_AT: u32 = 60;
