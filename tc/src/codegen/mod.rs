@@ -192,17 +192,20 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
     format!("{:?}", instr.mnemonic()).to_ascii_lowercase()
 }
 
-/// TC_ATOMICS=1: lock-prefixed instructions and xchg with memory become atomic operations on
-/// guest memory (runtime Memory::atomic_*), for guest threads running in parallel (winapi
-/// gil.rs, THESEUS_THREADS=parallel). Off: they translate as the plain instruction, which only
-/// threads that take turns can rely on.
+/// TC_ATOMICS (default on; TC_ATOMICS=0 turns it off): lock-prefixed instructions and xchg
+/// with memory become atomic operations on guest memory (runtime Memory::atomic_*), for guest
+/// threads running in parallel (winapi gil.rs, THESEUS_THREADS=parallel). Off: they translate
+/// as the plain instruction, which only threads that take turns can rely on. On by default
+/// since issue 2011: a lock-prefixed instruction is a locked one on the CPU the game was made
+/// for (Intel SDM vol. 3A 9.1.2.2), and under turns it costs what it cost there (Crysis: no
+/// slower per present, crystc-NOTES cryslane6).
 fn atomics() -> bool {
     #[cfg(test)]
     if let Some(on) = ATOMICS_TEST.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TC_ATOMICS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("TC_ATOMICS").as_deref() != Ok("0"))
 }
 
 #[cfg(test)]
@@ -1306,8 +1309,12 @@ impl<'a> CodeGen<'a> {
 
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
         // Without TC_ATOMICS its lock-prefixed instructions are plain read-modify-writes: the
-        // module says so, and winapi keeps its threads taking turns (issue 2186).
-        if !atomics() {
+        // module says so, and winapi keeps its threads taking turns (issue 2186). With it the
+        // module says that instead: guest threads run in parallel by default only when every
+        // module did (issue 2011), so one translated before either note existed counts as plain.
+        if atomics() {
+            self.line("runtime::interrupt::note_atomic_locks(env!(\"CARGO_PKG_NAME\"));");
+        } else {
             self.line("runtime::interrupt::note_plain_locks(env!(\"CARGO_PKG_NAME\"));");
         }
         if self.functions && coverage::on() {

@@ -1,4 +1,4 @@
-//! cmpxchg8b (parallel2-fixes review): without TC_ATOMICS, the default, tc leaves it to the
+//! cmpxchg8b (parallel2-fixes review): with TC_ATOMICS=0 tc leaves it to the
 //! interpreter as before parallel threads; with it, plain cmpxchg8b translates as a compare and
 //! store, and the locked form as a 64-bit CAS (gen_locked).
 

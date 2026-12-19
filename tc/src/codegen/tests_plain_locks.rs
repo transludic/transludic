@@ -18,8 +18,19 @@ fn init_notes_plain_locks_without_tc_atomics() {
     assert_eq!(text.matches(NOTE).count(), 1, "{text}");
 }
 
+const ATOMIC_NOTE: &str = "runtime::interrupt::note_atomic_locks(env!(\"CARGO_PKG_NAME\"));";
+
 #[test]
 fn init_has_no_note_with_tc_atomics() {
     let text = init_text(true);
     assert!(!text.contains("note_plain_locks"), "{text}");
+}
+
+/// Issue 2011: the positive note, so a module translated before either note existed (no note at
+/// all) is never taken for an atomic one when winapi picks parallel threads by default.
+#[test]
+fn init_notes_atomic_locks_with_tc_atomics() {
+    let text = init_text(true);
+    assert_eq!(text.matches(ATOMIC_NOTE).count(), 1, "{text}");
+    assert!(!init_text(false).contains("note_atomic_locks"));
 }

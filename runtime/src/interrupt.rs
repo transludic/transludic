@@ -203,6 +203,29 @@ pub fn atomic_locked() -> bool {
     ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Translated modules whose lock-prefixed instructions (and xchg with memory) are atomic: tc
+/// with TC_ATOMICS (issue 2011). A module that notes neither this nor `note_plain_locks` was
+/// translated before the notes existed, so winapi can't tell: it counts as plain.
+static ATOMIC_LOCKS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Generated init of a module translated with TC_ATOMICS (its crate's name).
+pub fn note_atomic_locks(module: &'static str) {
+    let mut v = ATOMIC_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !v.contains(&module) {
+        v.push(module);
+    }
+}
+
+/// The modules `note_atomic_locks` named, in the order their inits ran.
+pub fn atomic_lock_modules() -> Vec<&'static str> {
+    ATOMIC_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Translated modules whose lock-prefixed instructions (and xchg with memory) are plain
 /// read-modify-writes: tc without TC_ATOMICS. They hold only while threads take turns; with
 /// guest threads in parallel two threads can both take a spinlock and one release can undo the

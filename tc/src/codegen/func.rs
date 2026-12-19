@@ -750,14 +750,14 @@ fn shared_access(module: &crate::Module, i: &iced_x86::Instruction) -> bool {
     !in_image || m.writable.iter().any(|r| r.contains(&at))
 }
 
-/// TC_LOOP_BARRIER (default: on with TC_ATOMICS): a compiler barrier at every loop head (see
-/// gen_block). =0 turns it off, =1 on without TC_ATOMICS.
+/// TC_LOOP_BARRIER (default: on with TC_ATOMICS, itself on unless TC_ATOMICS=0): a compiler
+/// barrier at every loop head (see gen_block). =0 turns it off, =1 on without TC_ATOMICS.
 fn loop_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => std::env::var("TC_ATOMICS").as_deref() == Ok("1"),
+        _ => std::env::var("TC_ATOMICS").as_deref() != Ok("0"),
     })
 }
 
