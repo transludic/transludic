@@ -142,8 +142,19 @@ impl Stream {
     /// Post a Present, then wait until at most `frames` presents are still queued (DXVK's
     /// maximum frame latency; remote.rs's two buffers), so the poster runs at most that far ahead.
     pub fn present(&self, frames: u32, job: impl FnOnce() + Send + 'static) {
+        self.post_present(job);
+        self.wait_frames(frames);
+    }
+
+    /// Queue a Present without waiting.
+    pub fn post_present(&self, job: impl FnOnce() + Send + 'static) {
+        drop(self.push(Cmd::Present(Box::new(job))));
+    }
+
+    /// Wait until at most `frames` presents are still queued.
+    pub fn wait_frames(&self, frames: u32) {
         let sh = &*self.shared;
-        let mut g = self.push(Cmd::Present(Box::new(job)));
+        let mut g = sh.lock();
         while g.frames > frames {
             g = sh.wait(g);
         }
@@ -320,9 +331,74 @@ fn mirror() -> MutexGuard<'static, Option<Mirror>> {
     MIRROR.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Game-side cost of the stream, summed per present and logged every STATS_EVERY presents
+/// (THESEUS_D3D9_CS=1): time taking deltas, what they carried, and the calls by class.
+#[derive(Default)]
+struct Stats {
+    diff_ns: u64,
+    sets: u64,
+    objs: u64,
+    bytes: u64,
+    syncs: u64,
+    defers: u64,
+    presents: u64,
+}
+
+const STATS_EVERY: u64 = 600;
+static STATS: Mutex<Stats> = Mutex::new(Stats {
+    diff_ns: 0,
+    sets: 0,
+    objs: 0,
+    bytes: 0,
+    syncs: 0,
+    defers: 0,
+    presents: 0,
+});
+
+fn stats() -> MutexGuard<'static, Stats> {
+    STATS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A present went through the stream: every STATS_EVERY, log the per-present averages.
+pub fn count_present() {
+    let mut s = stats();
+    s.presents = s.presents.saturating_add(1);
+    if s.presents < STATS_EVERY {
+        return;
+    }
+    let n = s.presents;
+    log::info!(
+        "d3d9 cs: per present over {n}: diff {} us, {} fields, {} objects, {} KB copied, {} sync, {} deferred",
+        s.diff_ns / n / 1000,
+        s.sets / n,
+        s.objs / n,
+        s.bytes / n / 1024,
+        s.syncs / n,
+        s.defers / n
+    );
+    *s = Stats::default();
+}
+
 fn diff(m: &mut Option<Mirror>, mem: &runtime::Memory<'static>, st: &mut State) -> Delta {
+    let t = std::time::Instant::now();
     let read = |addr: u32, len: usize| crate::guest::bytes(mem, addr, len).map(|b| b.to_vec());
-    m.get_or_insert_with(Mirror::default).diff(st, &read)
+    let d = m.get_or_insert_with(Mirror::default).diff(st, &read);
+    let (sets, objs, bytes) = d.size();
+    let mut s = stats();
+    s.diff_ns = s.diff_ns.saturating_add(t.elapsed().as_nanos() as u64);
+    s.sets = s.sets.saturating_add(sets as u64);
+    s.objs = s.objs.saturating_add(objs as u64);
+    s.bytes = s.bytes.saturating_add(bytes as u64);
+    d
+}
+
+fn count(sync: bool) {
+    let mut s = stats();
+    if sync {
+        s.syncs = s.syncs.saturating_add(1);
+    } else {
+        s.defers = s.defers.saturating_add(1);
+    }
 }
 
 /// A sync backend call on the device state (reads, read-backs, Present): with the stream, the
@@ -332,6 +408,7 @@ pub fn call<R>(ctx: &Context, st: &mut State, f: impl FnOnce(&Gx<'_>, &mut State
     let Some(s) = stream().filter(|_| !on_render_thread()) else {
         return f(&Gx::of(ctx), st);
     };
+    count(true);
     let mut m = mirror();
     let d = diff(&mut m, &ctx.memory, st);
     s.sync(|| {
@@ -351,6 +428,7 @@ pub fn call_mut<R>(
     let Some(s) = stream().filter(|_| !on_render_thread()) else {
         return f(ctx, st);
     };
+    count(true);
     let mut m = mirror();
     let d = diff(&mut m, &ctx.memory, st);
     s.sync(|| {
@@ -376,6 +454,7 @@ pub fn defer(
     };
     let extra = extra(&Gx::of(ctx));
     let thread_id = ctx.thread_id;
+    count(false);
     let mut m = mirror();
     let d = diff(&mut m, &ctx.memory, st);
     s.post(move || {
@@ -388,6 +467,47 @@ pub fn defer(
         })
     });
     drop(m);
+}
+
+/// Presents the game may run ahead of the render thread (THESEUS_D3D9_CS_FRAMES, 1 or 2;
+/// default 1): DXVK's maximum frame latency, remote.rs's two buffers.
+fn max_frames() -> u32 {
+    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        host::env_var("THESEUS_D3D9_CS_FRAMES")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1u32)
+            .clamp(1, 2)
+    })
+}
+
+/// A deferred Present (its frame's pixels aren't wanted): queued like `defer`, then the game
+/// waits only until at most `max_frames()` presents are still queued. Returns false with the
+/// stream off (the caller presents synchronously).
+pub fn defer_present(
+    ctx: &Context,
+    st: &mut State,
+    f: impl FnOnce(&Gx<'_>, &mut State) + Send + 'static,
+) -> bool {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return false;
+    };
+    let thread_id = ctx.thread_id;
+    count(false);
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    let job = move || {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            let Replica { st, shadow } = r;
+            f(&Gx::shadow(thread_id, shadow), st);
+        })
+    };
+    // The delta is queued in order under the mirror; the frame gate waits without it.
+    s.post_present(job);
+    drop(m);
+    s.wait_frames(max_frames());
+    true
 }
 
 /// Tests: send the changes, then run `f` on the render thread with the game's State (its

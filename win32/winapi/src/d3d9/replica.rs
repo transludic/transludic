@@ -6,8 +6,9 @@
 //! commands; read for the design only, this is our own structure). Instead of a command per Set*
 //! (State has ~60 fields written from ~150 places), every command the backend runs is preceded
 //! by a delta posted in order:
-//! - device fields: compared with the copy last sent (a few KB of memcmp per draw), changed ones
-//!   cloned in;
+//! - device fields: the small ones compared with the copy last sent; the big ones (constant
+//!   arrays, transforms, lights, per-stage states: `Synced`) sent only when written since, so a
+//!   draw that changed nothing costs no memcmp of KBs (DXVK d3d9's dirty flags, the same idea);
 //! - objects: the ids written since the last delta (`Objects` records every `get_mut`, `insert`,
 //!   `remove`), cloned in with the guest bytes the backend will read for them (the "copy" class:
 //!   new objects whole, locked buffer ranges, written surfaces). Their dirty bookkeeping moves to
@@ -19,6 +20,68 @@
 use super::{Object, State};
 use crate::fxhash::FxHashMap as HashMap;
 use std::collections::BTreeMap;
+
+/// A device field that marks itself written: `DerefMut` sets `dirty`, so `Mirror::diff` sends
+/// only the fields written since the last delta instead of comparing every field (the constant
+/// arrays, transforms, lights: KBs per draw, ~480 draws a frame in Crysis). DXVK's d3d9 does the
+/// same with its dirty flags (D3D9DeviceEx: Set* marks, the draw emits CS commands for the dirty
+/// state only). Reads (`Deref`) don't mark.
+#[derive(Default, Clone, Debug)]
+pub struct Synced<T> {
+    v: T,
+    dirty: bool,
+}
+
+impl<T> Synced<T> {
+    pub fn new(v: T) -> Synced<T> {
+        Synced { v, dirty: true }
+    }
+    /// Whether it was written since the last call; clears the mark.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+}
+
+impl<T> From<T> for Synced<T> {
+    fn from(v: T) -> Synced<T> {
+        Synced::new(v)
+    }
+}
+
+impl<T> std::ops::Deref for Synced<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.v
+    }
+}
+
+impl<T> std::ops::DerefMut for Synced<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.dirty = true;
+        &mut self.v
+    }
+}
+
+impl<T: PartialEq> PartialEq for Synced<T> {
+    fn eq(&self, o: &Synced<T>) -> bool {
+        self.v == o.v
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests (tests_replica_unit.rs): record object writes without a render thread.
+    pub static RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether object writes are recorded: game side with the stream on.
+fn recording() -> bool {
+    #[cfg(test)]
+    if RECORD.get() {
+        return true;
+    }
+    super::cs::deferring()
+}
 
 /// `State::objects`: a map that records which ids were written (only with the stream on, and
 /// only game side: the replica's own writes are its upload bookkeeping).
@@ -51,7 +114,7 @@ impl std::ops::Deref for Objects {
 
 impl Objects {
     fn touch(&mut self, k: u32) {
-        if super::cs::deferring() {
+        if recording() {
             self.touched.push(k);
         }
     }
@@ -64,13 +127,13 @@ impl Objects {
         self.map.insert(k, o)
     }
     pub fn remove(&mut self, k: &u32) -> Option<Object> {
-        if super::cs::deferring() {
+        if recording() {
             self.gone.push(*k);
         }
         self.map.remove(k)
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Object> {
-        if super::cs::deferring() {
+        if recording() {
             self.touched.extend(self.map.keys().copied());
         }
         self.map.values_mut()
@@ -171,6 +234,11 @@ pub struct Delta {
 }
 
 impl Delta {
+    /// (fields sent, objects sent, bytes copied): cs.rs's per-present counters.
+    pub fn size(&self) -> (usize, usize, usize) {
+        let bytes = self.bytes.iter().map(|b| b.4.len()).sum();
+        (self.sets.len(), self.objs.len(), bytes)
+    }
     pub fn is_empty(&self) -> bool {
         !self.reset && self.sets.is_empty() && self.gone.is_empty() && self.objs.is_empty()
     }
@@ -180,55 +248,60 @@ impl Delta {
 /// bookkeeping and `uploaded`, which the render side writes). The destructuring in `diff` makes
 /// a new State field a compile error here until it is classed.
 macro_rules! synced {
+    // (compared with the copy last sent: small values), (Synced<_>: sent when marked written)
     ($m:ident) => {
         $m!(
-            d3d,
-            device,
-            swapchain,
-            present_params,
-            creation,
-            backbuffer,
-            depth_stencil,
-            in_scene,
-            render_targets,
-            color_key,
-            render_states,
-            stage_states,
-            sampler_states,
-            transforms,
-            vs_const_f,
-            ps_const_f,
-            vs_const_i,
-            ps_const_i,
-            vs_const_b,
-            ps_const_b,
-            material,
-            autogen_dirty,
-            lights,
-            scissor,
-            clip_planes,
-            palettes,
-            screen_palette,
-            current_palette,
-            use_decl,
-            legacy_lighting,
-            auto_depth,
-            chain_presents,
-            textures,
-            streams,
-            stream_freq,
-            indices,
-            software_vp,
-            base_vertex_index,
-            d3d8,
-            vertex_declaration,
-            fvf,
-            fvf_decls,
-            vertex_shader,
-            pixel_shader,
-            viewport,
-            frames,
-            draws
+            (
+                d3d,
+                device,
+                swapchain,
+                present_params,
+                creation,
+                backbuffer,
+                depth_stencil,
+                in_scene,
+                render_targets,
+                color_key,
+                material,
+                scissor,
+                clip_planes,
+                current_palette,
+                use_decl,
+                legacy_lighting,
+                auto_depth,
+                chain_presents,
+                stream_freq,
+                indices,
+                software_vp,
+                base_vertex_index,
+                d3d8,
+                vertex_declaration,
+                fvf,
+                vertex_shader,
+                pixel_shader,
+                viewport,
+                frames,
+                draws
+            ),
+            (
+                render_states,
+                stage_states,
+                sampler_states,
+                transforms,
+                vs_const_f,
+                ps_const_f,
+                vs_const_i,
+                ps_const_i,
+                vs_const_b,
+                ps_const_b,
+                autogen_dirty,
+                lights,
+                palettes,
+                screen_palette,
+                textures,
+                streams,
+                fvf_decls
+            )
         )
     };
 }
@@ -240,7 +313,7 @@ impl Mirror {
         let mut d = Delta::default();
         // Every State field is either synced or named here: a new one is a compile error.
         macro_rules! exhaustive {
-            ($($f:ident),*) => {
+            (($($f:ident),*), ($($g:ident),*)) => {
                 let State {
                     objects: _,
                     queries: _,
@@ -252,7 +325,8 @@ impl Mirror {
                     uploaded: _,
                     copies_dropped: _,
                     copies_restored: _,
-                    $($f: _),*
+                    $($f: _,)*
+                    $($g: _),*
                 } = st;
             };
         }
@@ -267,14 +341,23 @@ impl Mirror {
             objs.gone.clear();
             objs.touched = objs.map.keys().copied().collect();
         }
+        let reset = d.reset;
         macro_rules! each {
-            ($($f:ident),*) => {$(
-                if st.$f != self.last.$f {
-                    self.last.$f = st.$f.clone();
-                    let v = st.$f.clone();
-                    d.sets.push(Box::new(move |r: &mut State| r.$f = v));
-                }
-            )*};
+            (($($f:ident),*), ($($g:ident),*)) => {
+                $(
+                    if reset || st.$f != self.last.$f {
+                        self.last.$f = st.$f.clone();
+                        let v = st.$f.clone();
+                        d.sets.push(Box::new(move |r: &mut State| r.$f = v));
+                    }
+                )*
+                $(
+                    if st.$g.take_dirty() || reset {
+                        let v = st.$g.clone();
+                        d.sets.push(Box::new(move |r: &mut State| r.$g = v));
+                    }
+                )*
+            };
         }
         synced!(each);
         let objs = &mut st.objects;
@@ -379,9 +462,13 @@ impl Replica {
     pub fn mismatches(&self, game: &State, mem: &runtime::Memory<'_>) -> Vec<String> {
         let mut out = Vec::new();
         macro_rules! each {
-            ($($f:ident),*) => {$(
+            (($($f:ident),*), ($($g:ident),*)) => {$(
                 if game.$f != self.st.$f {
                     out.push(stringify!($f).to_string());
+                }
+            )*$(
+                if game.$g != self.st.$g {
+                    out.push(stringify!($g).to_string());
                 }
             )*};
         }

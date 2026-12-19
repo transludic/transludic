@@ -2812,7 +2812,7 @@ impl Backend {
         self.set(key, "u_fogcolor", 3, &fw(&color(r[rs::FOGCOLOR])));
         let mut bump = Vec::new();
         let mut lum = Vec::new();
-        for s in &st.stage_states {
+        for s in st.stage_states.iter() {
             for k in 0..4 {
                 bump.push(s[tss::BUMPENVMAT00 + k]);
             }
@@ -3292,8 +3292,26 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
 /// replica's `uploaded` is cleared here: copy dropping (mod.rs drop_copies) is off with the
 /// stream, and the list would only grow.
 pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+    #[cfg(not(target_family = "wasm"))]
+    let wanted = crate::user32::frame_pixels_wanted();
+    #[cfg(target_family = "wasm")]
+    let wanted = true;
+    let win = crate::user32::host_window_size();
+    if super::cs::deferring() {
+        super::cs::count_present();
+        // Nothing wants this frame's pixels (no window, shot or dump due): the render thread
+        // presents it later, the game goes on (frame gate THESEUS_D3D9_CS_FRAMES).
+        if !wanted
+            && super::cs::defer_present(ctx, st, move |gx, st| {
+                let _ = present_here(gx, st, backbuffer, false, win);
+                st.uploaded.clear();
+            })
+        {
+            return Frame::Unread;
+        }
+    }
     super::cs::call_mut(ctx, st, |ctx, st| {
-        let f = present_here(ctx, st, backbuffer);
+        let f = present_here(&Gx::of(ctx), st, backbuffer, wanted, win);
         if super::cs::on_render_thread() {
             st.uploaded.clear();
         }
@@ -4223,18 +4241,25 @@ pub enum Frame {
     Pixels(Vec<u8>, u32, u32),
 }
 
-fn present_here(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
-    #[cfg(not(target_family = "wasm"))]
-    let wanted = crate::user32::frame_pixels_wanted();
-    let frame = with(&Gx::of(ctx), |b| {
+/// `wanted`: user32 frame_pixels_wanted; `win`: user32 host_window_size (both taken game side).
+fn present_here(
+    gx: &Gx<'_>,
+    st: &mut State,
+    backbuffer: u32,
+    wanted: bool,
+    win: Option<(u32, u32)>,
+) -> Frame {
+    #[cfg(target_family = "wasm")]
+    let _ = wanted;
+    let frame = with(gx, |b| {
         b.count_frame();
         // A program that changed resolution (Reset, then MoveWindow to the new size): frames
         // are drawn at the window's new size, as the OpenGL path does (opengl32 front.rs
         // follow_window_size). Halo at 1280x1024 natively showed its 640x480 frame in a corner.
-        if let Some((ww, wh)) = crate::user32::host_window_size() {
+        if let Some((ww, wh)) = win {
             b.r.resize(ww, wh);
         }
-        let (fb, (w, h)) = b.framebuffer(&Gx::of(ctx), st, [backbuffer, 0, 0, 0], 0)?;
+        let (fb, (w, h)) = b.framebuffer(gx, st, [backbuffer, 0, 0, 0], 0)?;
         let frame_fbo = b.r.frame_fbo();
         let (fw_, fh) = (
             b.r.width.saturating_mul(b.r.scale()),

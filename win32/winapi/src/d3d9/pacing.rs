@@ -1,0 +1,218 @@
+//! Present pacing (battery on handhelds): the game thread sleeps before showing a frame,
+//! instead of starting the next one at once.
+//!
+//! - PresentationInterval (D3DPRESENT_PARAMETERS): ONE (and DEFAULT) .. FOUR show a frame every
+//!   n display refreshes, IMMEDIATE as soon as it is done. Natively the display's vblank is the
+//!   refresh source: the SDL renderer presents with vsync (host sdl.rs, unless THESEUS_VSYNC=0).
+//!   The sleep here ends half a refresh before the n-th refresh after the last frame shown, so the
+//!   vsync'd present that follows lands on that refresh and nothing waits by spinning. Headless
+//!   runs and THESEUS_VSYNC=0 have no vblank: the interval doesn't wait there (today's behaviour).
+//! - THESEUS_FPS_CAP=<n>: at most n frames a second, headless too: deadlines `1/n` apart.
+//!
+//! The sleep is to an absolute deadline (clock_nanosleep TIMER_ABSTIME on CLOCK_MONOTONIC), in
+//! steps of at most STEP_NS with due timer callbacks run between steps, as pace.rs does for 2D;
+//! the game's clock is untouched. A frame that is late already (its deadline passed) never waits,
+//! and the next deadline restarts from it, so a slow frame never adds a wait.
+
+use runtime::Context;
+use std::cell::Cell;
+use std::sync::OnceLock;
+
+/// D3DPRESENT_INTERVAL_IMMEDIATE.
+pub const INTERVAL_IMMEDIATE: u32 = 0x8000_0000;
+/// The longest single sleep: timer callbacks come due at least this often while waiting.
+const STEP_NS: u64 = 4_000_000;
+const SEC: u64 = 1_000_000_000;
+
+/// Display refreshes between frames for a PresentationInterval (DEFAULT 0 and ONE: 1, TWO: 2,
+/// THREE: 3, FOUR: 4); 0 for IMMEDIATE (and an invalid value, which CreateDevice refused).
+pub fn refreshes(interval: u32) -> u64 {
+    match interval {
+        0 | 1 => 1,
+        2 => 2,
+        4 => 3,
+        8 => 4,
+        _ => 0,
+    }
+}
+
+/// The frame period THESEUS_FPS_CAP asks for (0: no cap).
+pub fn cap_period(cap: Option<u32>) -> u64 {
+    match cap {
+        Some(n) if n > 0 => SEC / n as u64,
+        _ => 0,
+    }
+}
+
+/// When the next frame may be shown: the cap's deadline (`last_deadline + cap`) and the
+/// interval's (`last_shown + (n - 1/2) refreshes`, vsync then ends it on the n-th refresh); the
+/// later of them, or None when neither applies. `refresh` is a refresh in ns.
+pub fn deadline(
+    last_deadline: Option<u64>,
+    last_shown: Option<u64>,
+    cap: u64,
+    refreshes: u64,
+    refresh: u64,
+) -> Option<u64> {
+    let by_cap = last_deadline
+        .filter(|_| cap != 0)
+        .map(|d| d.saturating_add(cap));
+    let by_vblank = last_shown
+        .filter(|_| refreshes != 0 && refresh != 0)
+        .map(|s| s.saturating_add(refreshes * refresh - refresh / 2));
+    by_cap.max(by_vblank)
+}
+
+/// How long to wait at `now` for `target`: None when it has passed (a slow frame never waits).
+pub fn wait(target: Option<u64>, now: u64) -> Option<u64> {
+    target.filter(|&t| t > now).map(|t| t - now)
+}
+
+/// The cap's next deadline chain point: the deadline waited for, or `now` for a late frame (so
+/// a slow frame doesn't make the next ones hurry to catch up).
+pub fn next_anchor(target: Option<u64>, now: u64) -> u64 {
+    target.filter(|&t| t > now).unwrap_or(now)
+}
+
+fn env_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        cap_period(host::env_var("THESEUS_FPS_CAP").and_then(|v| v.trim().parse().ok()))
+    })
+}
+
+/// A vsync'd display to pace the interval against (natively: not headless, THESEUS_VSYNC != 0).
+fn vblank() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(target_family = "wasm")
+            && host::env_var("THESEUS_VSYNC").as_deref() != Some("0")
+            && host::env_var("THESEUS_HEADLESS").as_deref() != Some("1")
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64).saturating_mul(SEC) + ts.tv_nsec as u64
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn sleep_until(t: u64) {
+    let ts = libc::timespec {
+        tv_sec: (t / SEC) as libc::time_t,
+        tv_nsec: (t % SEC) as libc::c_long,
+    };
+    // SAFETY: an absolute sleep on the monotonic clock; EINTR just ends this step early.
+    unsafe {
+        libc::clock_nanosleep(
+            libc::CLOCK_MONOTONIC,
+            libc::TIMER_ABSTIME,
+            &ts,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+thread_local! {
+    static LAST_DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
+    static LAST_SHOWN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Before showing a frame (Present, with the device state unlocked): sleep until it is due.
+/// `interval` is the PresentationInterval, `hz` the display's refresh rate (0: 60).
+pub fn before_show(ctx: &mut Context, interval: u32, hz: u32) {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (ctx, interval, hz);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let cap = env_cap();
+        let n = if vblank() { refreshes(interval) } else { 0 };
+        if cap == 0 && n == 0 {
+            return;
+        }
+        let refresh = SEC / if hz == 0 { 60 } else { hz as u64 };
+        let target = deadline(LAST_DEADLINE.get(), LAST_SHOWN.get(), cap, n, refresh);
+        let start = now_ns();
+        LAST_DEADLINE.set(Some(next_anchor(target, start)));
+        let Some(t) = target.filter(|_| wait(target, start).is_some()) else {
+            return;
+        };
+        loop {
+            if !crate::kernel32::in_critical_section() {
+                crate::winmm::run_timers(ctx);
+            }
+            let now = now_ns();
+            if now >= t {
+                break;
+            }
+            let step = t.min(now + STEP_NS);
+            crate::gil::blocking(|| sleep_until(step));
+        }
+    }
+}
+
+/// After the frame was shown (the vsync'd present returned): the interval counts from here.
+pub fn after_show() {
+    #[cfg(not(target_family = "wasm"))]
+    if vblank() || env_cap() != 0 {
+        LAST_SHOWN.set(Some(now_ns()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: u64 = SEC / 60;
+
+    #[test]
+    fn immediate_never_waits() {
+        assert_eq!(refreshes(INTERVAL_IMMEDIATE), 0);
+        let t = deadline(Some(0), Some(0), 0, refreshes(INTERVAL_IMMEDIATE), R);
+        assert_eq!(t, None);
+        assert_eq!(wait(t, 1), None);
+    }
+
+    #[test]
+    fn deadline_math() {
+        assert_eq!(cap_period(Some(60)), 16_666_666);
+        assert_eq!(cap_period(Some(0)), 0);
+        assert_eq!(cap_period(None), 0);
+        // Cap: the previous deadline plus the period, absolute (not now + period).
+        assert_eq!(deadline(Some(1_000), None, 10_000, 0, R), Some(11_000));
+        assert_eq!(wait(Some(11_000), 4_000), Some(7_000));
+        // Interval ONE: half a refresh after the last frame shown; TWO: one and a half.
+        assert_eq!(deadline(None, Some(0), 0, refreshes(1), R), Some(R - R / 2));
+        assert_eq!(
+            deadline(None, Some(0), 0, refreshes(2), R),
+            Some(2 * R - R / 2)
+        );
+        assert_eq!(refreshes(8), 4);
+        // Both: the later.
+        assert_eq!(
+            deadline(Some(0), Some(0), 20_000_000, 1, R),
+            Some(20_000_000)
+        );
+        // First frame: nothing to count from.
+        assert_eq!(deadline(None, None, 10_000, 1, R), None);
+    }
+
+    #[test]
+    fn slow_frame_never_adds_a_wait() {
+        let t = deadline(Some(0), Some(0), cap_period(Some(60)), 1, R);
+        // The frame took 30 ms: past both deadlines.
+        assert_eq!(wait(t, 30_000_000), None);
+        // And the next deadline counts from it, not from the missed one.
+        assert_eq!(next_anchor(t, 30_000_000), 30_000_000);
+        // An early frame anchors on the deadline it waited for.
+        assert_eq!(next_anchor(t, 1_000), t.unwrap());
+    }
+}

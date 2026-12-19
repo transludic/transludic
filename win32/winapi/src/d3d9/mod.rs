@@ -40,6 +40,7 @@ pub(crate) use format::fmt;
 pub(crate) mod cs;
 #[path = "backend.rs"]
 mod glbackend;
+pub mod pacing;
 pub(crate) mod replica;
 // glsl, shader, wgsl and gltest are pub for win32/winapi_d3dx9's tests of d3dx9 effects' shaders
 // (its d3d9_effect_tests.rs; deusex-web traces/winsplit/DESIGN.md).
@@ -325,23 +326,23 @@ pub struct State {
     pub color_key: Option<[f32; 8]>,
     /// Render states by D3DRENDERSTATETYPE, texture stage states by stage and type, sampler
     /// states by sampler (`sampler_index`) and type: Wine's defaults from CreateDevice/Reset.
-    pub render_states: Vec<u32>,
-    pub stage_states: Vec<[u32; 33]>,
-    pub sampler_states: Vec<[u32; 14]>,
-    pub transforms: HashMap<u32, [f32; 16]>,
+    pub render_states: replica::Synced<Vec<u32>>,
+    pub stage_states: replica::Synced<Vec<[u32; 33]>>,
+    pub sampler_states: replica::Synced<Vec<[u32; 14]>>,
+    pub transforms: replica::Synced<HashMap<u32, [f32; 16]>>,
     /// Shader constants (float, int, bool) of the vertex and pixel stages.
-    pub vs_const_f: Vec<[f32; 4]>,
-    pub ps_const_f: Vec<[f32; 4]>,
-    pub vs_const_i: Vec<[i32; 4]>,
-    pub ps_const_i: Vec<[i32; 4]>,
-    pub vs_const_b: Vec<u32>,
-    pub ps_const_b: Vec<u32>,
+    pub vs_const_f: replica::Synced<Vec<[f32; 4]>>,
+    pub ps_const_f: replica::Synced<Vec<[f32; 4]>>,
+    pub vs_const_i: replica::Synced<Vec<[i32; 4]>>,
+    pub ps_const_i: replica::Synced<Vec<[i32; 4]>>,
+    pub vs_const_b: replica::Synced<Vec<u32>>,
+    pub ps_const_b: replica::Synced<Vec<u32>>,
     /// D3DMATERIAL9, and D3DLIGHT9s with their enable flags.
     pub material: [f32; 17],
     /// AUTOGENMIPMAP textures whose level 0 was written since their mipmaps were generated:
     /// generated when next bound for a draw (`flag_autogen`).
-    pub autogen_dirty: std::collections::HashSet<u32>,
-    pub lights: HashMap<u32, ([u32; 26], bool)>,
+    pub autogen_dirty: replica::Synced<std::collections::HashSet<u32>>,
+    pub lights: replica::Synced<HashMap<u32, ([u32; 26], bool)>>,
     pub scissor: [i32; 4],
     /// User clip planes (Wine stores WINED3D_MAX_CLIP_DISTANCES; caps report 6), the floats'
     /// bits: world space for fixed function, clip space for vertex shaders. The WebGPU backend
@@ -356,10 +357,10 @@ pub struct State {
     /// The block BeginStateBlock is recording: the Set* methods record into it instead of
     /// setting the device's state (Wine: device->recording, device->update_state).
     pub recording: Option<Box<StateBlock>>,
-    pub palettes: HashMap<u32, [[u8; 4]; 256]>,
+    pub palettes: replica::Synced<HashMap<u32, [[u8; 4]; 256]>>,
     /// ddraw's screen palette (opaque) and the objects converted through it, as handed to the
     /// backend (backend::set_screen_palette; issue 503).
-    pub screen_palette: Option<([[u8; 4]; 256], Vec<u32>)>,
+    pub screen_palette: replica::Synced<Option<([[u8; 4]; 256], Vec<u32>)>>,
     pub current_palette: u32,
     /// The last of SetFVF / SetVertexDeclaration was the declaration.
     pub use_decl: bool,
@@ -370,8 +371,8 @@ pub struct State {
     pub auto_depth: u32,
     /// Additional swap chains presented since the device last did.
     pub chain_presents: u32,
-    pub textures: HashMap<u32, u32>,
-    pub streams: HashMap<u32, (u32, u32, u32)>,
+    pub textures: replica::Synced<HashMap<u32, u32>>,
+    pub streams: replica::Synced<HashMap<u32, (u32, u32, u32)>>,
     /// SetStreamSourceFreq per stream: D3DSTREAMSOURCE_INDEXEDDATA / INSTANCEDATA | frequency
     /// (`stream_freq`); 1 by default.
     pub stream_freq: [u32; 16],
@@ -392,7 +393,7 @@ pub struct State {
     /// The declarations SetFVF made (FVF -> declaration), kept for the device's life and shared
     /// by every SetFVF of that FVF, as Wine's `fvf_decls`. Device-owned (`implicit`): binding
     /// one holds no reference, so GetVertexDeclaration's are the program's only ones.
-    pub fvf_decls: HashMap<u32, u32>,
+    pub fvf_decls: replica::Synced<HashMap<u32, u32>>,
     /// SetPrivateData's entries: (resource, GUID) -> whether it holds an IUnknown, its bytes.
     pub private_data: HashMap<(u32, [u8; 16]), (bool, Vec<u8>)>,
     pub vertex_shader: u32,
@@ -519,7 +520,7 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     backend::recreate(ctx.thread_id, width, height);
     let mut st = lock();
     // The new backend starts without ddraw's screen palette (issue 503): hand it again.
-    if let Some((entries, objs)) = st.screen_palette.clone() {
+    if let Some((entries, objs)) = (*st.screen_palette).clone() {
         backend::set_screen_palette(&entries, &objs);
     }
     // Levels whose guest copy was freed (THESEUS_D3D9_COPIES=drop) have nothing to come back from.
@@ -987,7 +988,7 @@ pub fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     set(&mut r, 207, 2); // SRCBLENDALPHA one
     set(&mut r, 208, 1); // DESTBLENDALPHA zero
     set(&mut r, 209, 1); // BLENDOPALPHA add
-    st.render_states = r;
+    *st.render_states = r;
     // Wine: wined3d_stateblock_reset zeroes it with the rest of the state.
     st.base_vertex_index = 0;
     st.stage_states = (0..8)
@@ -1005,7 +1006,8 @@ pub fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
             t[28] = 1; // RESULTARG current
             t
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     st.sampler_states = (0..20)
         .map(|_| {
             let mut t = [0u32; 14];
@@ -1017,14 +1019,15 @@ pub fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
             t[10] = 1; // MAXANISOTROPY
             t
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     st.transforms.clear();
-    st.vs_const_f = vec![[0.0; 4]; 256];
-    st.ps_const_f = vec![[0.0; 4]; 224];
-    st.vs_const_i = vec![[0; 4]; 16];
-    st.ps_const_i = vec![[0; 4]; 16];
-    st.vs_const_b = vec![0; 16];
-    st.ps_const_b = vec![0; 16];
+    *st.vs_const_f = vec![[0.0; 4]; 256];
+    *st.ps_const_f = vec![[0.0; 4]; 224];
+    *st.vs_const_i = vec![[0; 4]; 16];
+    *st.ps_const_i = vec![[0; 4]; 16];
+    *st.vs_const_b = vec![0; 16];
+    *st.ps_const_b = vec![0; 16];
     st.material = [0.0; 17];
     st.lights.clear();
     st.scissor = [0, 0, width as i32, height as i32];
@@ -4630,8 +4633,11 @@ pub mod IDirect3DDevice9 {
         if !chained {
             let bb = st.backbuffer;
             let frame = backend::present(ctx, &mut st, bb);
+            let (interval, hz) = (st.present_params[13], st.present_params[12]);
             drop(st);
+            pacing::before_show(ctx, interval, hz);
             backend::show(ctx, frame);
+            pacing::after_show();
             frame_done(ctx);
         }
         S_OK
@@ -6217,7 +6223,7 @@ pub mod IDirect3DDevice9 {
         const D3DTEXF_POINT: u32 = 1;
         const D3DSAMP_MIPFILTER: usize = 7;
         let webgpu = backend::webgpu();
-        for (&stage, &tex) in &st.textures {
+        for (&stage, &tex) in st.textures.iter() {
             let Some(o) = st.objects.get(&tex) else {
                 continue;
             };
@@ -7596,8 +7602,11 @@ pub mod IDirect3DSwapChain9 {
         };
         st.chain_presents = 1;
         let frame = backend::present(ctx, &mut st, bb);
+        let (interval, hz) = (st.present_params[13], st.present_params[12]);
         drop(st);
+        pacing::before_show(ctx, interval, hz);
         backend::show(ctx, frame);
+        pacing::after_show();
         frame_done(ctx);
         S_OK
     }
@@ -9720,6 +9729,8 @@ mod tests_d3d9_cs;
 mod tests_d3d9_replica;
 #[cfg(test)]
 mod tests_fog_caps;
+#[cfg(test)]
+mod tests_replica_unit;
 
 #[cfg(test)]
 mod edge_tests_autogen;
