@@ -353,6 +353,17 @@ pub fn rdtsc() -> u64 {
     })
 }
 
+/// This thread's rdtsc state (calls since the last clock read, the value returned last): saved
+/// with a replay corpus entry and restored before it runs (winapi replay.rs), so frozen-clock
+/// reads give the values they gave when it was captured.
+pub fn tsc_state() -> (u32, u64) {
+    TSC_LAST.with(|c| c.get())
+}
+
+pub fn set_tsc_state(v: (u32, u64)) {
+    TSC_LAST.with(|c| c.set(v));
+}
+
 /// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.
 /// Out of line, so checked builds stay close in size to normal ones.
 #[inline]

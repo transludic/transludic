@@ -201,10 +201,10 @@ fn count(addr: u32, first: std::time::Instant, period: std::time::Duration) {
 
 /// A user-space hardware counter of this process (perf_event_open), on the P-core PMU of a
 /// hybrid CPU when there is one (run pinned to those cores).
-struct Counter(i32);
+pub(crate) struct Counter(i32);
 
 impl Counter {
-    fn new(event: u64) -> Option<Counter> {
+    pub(crate) fn new(event: u64) -> Option<Counter> {
         let pmu: u64 = std::fs::read_to_string("/sys/bus/event_source/devices/cpu_core/type")
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -217,13 +217,13 @@ impl Counter {
         let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, -1, 0) };
         (fd >= 0).then(|| Counter(fd as i32))
     }
-    fn start(&self) {
+    pub(crate) fn start(&self) {
         unsafe {
             libc::ioctl(self.0, 0x2403 /* RESET */, 0);
             libc::ioctl(self.0, 0x2400 /* ENABLE */, 0);
         }
     }
-    fn stop(&self) -> u64 {
+    pub(crate) fn stop(&self) -> u64 {
         let mut v = 0u64;
         unsafe {
             libc::ioctl(self.0, 0x2401 /* DISABLE */, 0);
@@ -237,7 +237,7 @@ impl Counter {
 /// handed back that isn't the return address (the next chunk of a function split into chunks,
 /// a call the depth bound deferred) is where to continue. From depth 0, so no nested call hands
 /// its work to the trampoline (which isn't there) by the depth bound.
-fn run_to_return(ctx: &mut Context, addr: u32, ret_addr: u32) -> u32 {
+pub(crate) fn run_to_return(ctx: &mut Context, addr: u32, ret_addr: u32) -> u32 {
     ctx.depth = 0;
     let mut ret = ctx.dispatch(addr);
     for _ in 0..1_000_000 {
@@ -251,7 +251,7 @@ fn run_to_return(ctx: &mut Context, addr: u32, ret_addr: u32) -> u32 {
 
 /// Fork, run `child` in the child (which writes its result to the given pipe fd and exits),
 /// and return everything it wrote.
-fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
+pub(crate) fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
     let mut fds = [0i32; 2];
     unsafe { libc::pipe(fds.as_mut_ptr()) };
     let pid = unsafe { libc::fork() };
@@ -281,7 +281,7 @@ fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
     out
 }
 
-fn write_all(fd: i32, mut b: &[u8]) {
+pub(crate) fn write_all(fd: i32, mut b: &[u8]) {
     while !b.is_empty() {
         let n = unsafe { libc::write(fd, b.as_ptr().cast(), b.len()) };
         if n <= 0 {

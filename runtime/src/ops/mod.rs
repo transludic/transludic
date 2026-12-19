@@ -12,6 +12,7 @@ mod tests_retro;
 #[cfg(test)]
 mod tests_stack16;
 
+pub use control_flow::{BuiltinHook, set_builtin_hook};
 pub use divide::*;
 pub use flags::*;
 pub use math::*;
