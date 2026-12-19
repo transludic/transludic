@@ -87,7 +87,7 @@ fn centre(ctx: &mut Context, backbuffer: u32) -> u32 {
 /// D3DRS_STENCILREF takes the stencil buffer's bits of the reference: a reference past them
 /// compares (and replaces) with its low bits. Wine masks it with the depth-stencil format's
 /// stencil size (dlls/wined3d/ffp_gl.c state_stencil); GL would clamp it to 255 instead.
-/// Ported from Wine's d3d9 visual.c stencil_cull_test: its 2nd pass compares references of
+/// Test from Wine's d3d9 visual.c stencil_cull_test: its 2nd pass compares references of
 /// 0x0000ff00 | i with the stencil values the 1st pass left (10663-10700), and its reference
 /// truncation pass replaces with 0x1cc and then tests LESS with 0xdb under mask 0x0f.
 #[test]
@@ -165,7 +165,7 @@ fn stencil_reference_masked() {
 }
 
 /// A viewport's MaxZ below MinZ + 0.001 draws with MaxZ = MinZ + 0.001 (wined3d
-/// wined3d_viewport_get_z_range, "derived from tests"). Ported from Wine's d3d9 visual.c
+/// wined3d_viewport_get_z_range, "derived from tests"). Test from Wine's d3d9 visual.c
 /// test_viewport (14094): viewport MinZ 0.5, MaxZ 0.0 puts a z = 1.0 quad at depth 0.501,
 /// GREATER than 0.501 - 0.0001 and LESS than 0.501 + 0.0001; MinZ = MaxZ = 0 puts it at 0.001.
 #[test]
