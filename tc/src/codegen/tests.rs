@@ -608,7 +608,7 @@ fn cold_functions_closure() {
 }
 
 /// gen_init of a layout DLL whose image is one header page and one section at 0x10000.
-fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
+pub(super) fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
     use crate::memory::Memory;
     let base = 0x10000u32;
     let mut mem = Memory::default();
@@ -648,7 +648,11 @@ fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
         layout: Some((layout, 1)),
         ..Default::default()
     };
-    let dir = std::env::temp_dir().join(format!("tc-split-image-{}-{tls}", std::process::id()));
+    // One directory per call: several tests run gen_init_dll in parallel threads of one process
+    // (split_image_init, init_text(false/true)), and a shared name let one remove another's files.
+    static CALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tc-split-image-{}-{tls}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut cg = CodeGen::new(&state, false, false, false);
     cg.gen_init(dir.to_str().unwrap()).unwrap();
