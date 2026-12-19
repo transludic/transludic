@@ -9722,6 +9722,8 @@ mod format_check_tests;
 mod glsl_stage_uniform_tests;
 #[cfg(test)]
 mod pipeline_depth_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod present_probe_tests;
 #[cfg(test)]
 mod shader_arity_tests;
 

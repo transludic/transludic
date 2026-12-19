@@ -746,11 +746,7 @@ impl Renderer {
         // frames. Natively the window's copy of each frame feeds it (user32 window.rs
         // probe_pixel); in the browser no frame comes back, so the wait never ended (issue 2204):
         // the one pixel is read here, while a wait is on (a read waits for the page).
-        if let Some((x, y)) = crate::user32::script::pixel_wanted()
-            && let Some(rgb) = self.pixel_at(x, y)
-        {
-            crate::user32::script::pixel_seen(rgb);
-        }
+        crate::user32::script::probe_present(|x, y| self.pixel_at(x, y));
         self.present_with(|fb, w, h| self.gl.present(fb, w, h));
     }
 
@@ -760,10 +756,12 @@ impl Renderer {
         if x >= self.width || y >= self.height {
             return None;
         }
-        // GL's rows go bottom first; a pixel of the program's is scale x scale of the frame's.
-        let gx = x.checked_mul(self.scale)?;
+        // GL's rows go bottom first (GL ES 3.0 4.3.1: ReadPixels' (x, y) is the lower left
+        // corner). read_rect_of reads the frame at the program's size (bind_read: at a scale
+        // above 1, a copy downsampled to it), so these are the program's pixels, unscaled.
+        let gx = x;
         // y < height (checked above), so height - 1 - y can't underflow.
-        let gy = (self.height.saturating_sub(1).saturating_sub(y)).checked_mul(self.scale)?;
+        let gy = self.height.saturating_sub(1).saturating_sub(y);
         let mut px = [0u8; 4];
         self.read_rect_of(
             self.shown(),

@@ -155,6 +155,9 @@ pub struct Gpu {
     posfix: [f32; 4],
     /// Owner -> (class, chunk index) of an arrayed texture, to free its layer.
     array_of: HashMap<u32, ((u32, u32, &'static str, u32), usize)>,
+    /// 1x1 textures (by format) a presented frame's pixel is copied into to be read back
+    /// (probe_present).
+    probe: HashMap<&'static str, H>,
 }
 
 unsafe impl Send for Gpu {}
@@ -713,6 +716,7 @@ impl Gpu {
             window: (w, h),
             posfix: [1.0, 1.0, 0.0, 0.0],
             array_of: HashMap::default(),
+            probe: HashMap::default(),
         }
     }
 
@@ -3130,6 +3134,10 @@ impl Backend for WebGpu {
     }
 
     fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+        // A scripted wait for a pixel (THESEUS_INPUT until:/tapuntil:) looks at presented frames:
+        // in the browser none comes back to the window, so the frame's pixel is read here, while
+        // a wait is on (issue 2204). Natively the window's copy feeds it too; the same pixel.
+        crate::user32::script::probe_present(|x, y| pixel_of(ctx, st, backbuffer, x, y));
         with(|g| {
             let Some((v, owner)) = g.attachment(ctx, st, backbuffer) else {
                 return;
@@ -3168,6 +3176,66 @@ impl Backend for WebGpu {
     fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
         gl::dump_unlocked(ctx, st, surface)
     }
+}
+
+/// `surface`'s color (0xRRGGBB) at its pixel (x, y) from the top left, for a scripted wait
+/// (probe_present): the texel copied into a 1x1 texture and that read back (the page waits for
+/// it), not the whole frame. WebGPU's texel coordinates count rows from the top, as
+/// Direct3D's surfaces do (WebGPU spec, texture coordinates: the origin is the top left
+/// texel); bgra8unorm's bytes are B, G, R, A and rgba8unorm's R, G, B, A (WebGPU spec, texture
+/// formats). None outside the surface, or for a target in another format (faked!).
+// provenance: clean (WebGPU spec copyTextureToTexture and texture formats)
+fn pixel_of(ctx: &Context, st: &mut State, surface: u32, x: u32, y: u32) -> Option<u32> {
+    let o = st.objects.get(&surface)?;
+    if x >= o.width || y >= o.height {
+        return None;
+    }
+    let mut px = [0u8; 4];
+    let format = with(|g| {
+        let (owner, target, level) = gl::surface_place(st, surface)?;
+        let t = g.texture(ctx, st, owner)?;
+        let (th, format, base) = (t.h, t.format, t.base);
+        if !matches!(format, "bgra8unorm" | "rgba8unorm") {
+            return Some(None);
+        }
+        let layer = target.checked_sub(0x8515).unwrap_or(0).wrapping_add(base);
+        let one = match g.probe.get(format) {
+            Some(&h) => h,
+            None => {
+                let h = g.core.rec.create(
+                    K::Texture,
+                    &format!(
+                        r#"{{"w":1,"h":1,"d":1,"levels":1,"format":"{format}","dim":"2d","usage":{},"label":"until probe"}}"#,
+                        TEX_USAGE_COPY_DST | TEX_USAGE_COPY_SRC
+                    ),
+                );
+                g.probe.insert(format, h);
+                h
+            }
+        };
+        g.core
+            .emit(Op::CopyTexture, &[th, level, layer, x, y, one, 0, 0, 0, 0, 1, 1]);
+        g.core.submit();
+        let at = g.core.rec.read_ptr(px.as_mut_ptr());
+        g.core.emit(Op::ReadTexture, &[one, 0, 0, 1, 1, 4, at]);
+        g.core.flush_run();
+        g.core.rec.sync();
+        Some(Some(format))
+    })
+    .flatten();
+    let [p0, p1, p2, _] = px;
+    let [r, g, b] = match format? {
+        Some("bgra8unorm") => [p2, p1, p0],
+        Some(_) => [p0, p1, p2],
+        None => {
+            crate::faked::faked!(
+                "d3d9",
+                "THESEUS_INPUT until: on the WebGPU backend: a frame not 8 bits a channel (bgra8unorm/rgba8unorm) isn't read, so the wait doesn't end"
+            );
+            return None;
+        }
+    };
+    Some(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
 }
 
 /// A render target's texels read back: raw, `bpt` 4 (its WebGPU format named), or why not.
