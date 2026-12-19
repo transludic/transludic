@@ -130,6 +130,9 @@ pub struct Windows {
     /// The foreground thread (Some(0): none, the desktop has it); None until a window is first
     /// activated, when the main thread's active window is the foreground one.
     pub foreground: Option<u32>,
+    /// Windows being created that aren't in their parent's z-order yet (cbt_create: during the
+    /// HCBT_CREATEWND hooks); children() leaves them out.
+    pub unlinked: std::collections::BTreeSet<u32>,
 }
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -874,7 +877,28 @@ fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option
     ctx.memory.write::<u32>(cbtc, at);
     ctx.memory.write::<u32>(cbtc.wrapping_add(4), 0); // HWND_TOP
     ctx.cpu.regs.esp = at;
+    // The hooks see the window not yet shown and not yet in its parent's z-order: Wine's
+    // dlls/win32u/window.c NtUserCreateWindowEx creates it with cs.style & ~WS_VISIBLE and
+    // server/window.c create_window puts it on the parent's unlinked list, linked (HWND_BOTTOM
+    // for a child, HWND_TOP otherwise) only after WM_NCCREATE, and shown after WM_CREATE (win.c
+    // cbt_hook_proc: GWL_STYLE is the CREATESTRUCT's style without WS_VISIBLE; GW_HWNDPREV and
+    // GW_HWNDNEXT are 0). Here both hold during the hooks only: from WM_NCCREATE on the window
+    // has its z-order place and WS_VISIBLE.
+    let shown = {
+        let mut ws = state().windows.borrow_mut();
+        ws.unlinked.insert(hwnd);
+        ws.windows
+            .get_mut(&hwnd)
+            .is_some_and(|w| std::mem::replace(&mut w.visible, false))
+    };
     let r = super::hooks::call_hooks(ctx, WH_CBT, HCBT_CREATEWND, hwnd, cbtc);
+    {
+        let mut ws = state().windows.borrow_mut();
+        ws.unlinked.remove(&hwnd);
+        if let Some(w) = ws.windows.get_mut(&hwnd).filter(|_| shown) {
+            w.visible = true;
+        }
+    }
     ctx.cpu.regs.esp = saved_esp;
     if r != 0 {
         return None;
@@ -3308,19 +3332,20 @@ pub(crate) fn set_z_order(hwnd: u32, after: u32) {
 /// set_parent_window: link_window(WINPTR_TOP) for top-level, user32 tests dialog.c
 /// test_GetDlgItem: the first child created is the top one); here z-order is creation order
 /// (handles grow, so creation order is handle order), until SetWindowPos moves one
-/// (set_z_order).
+/// (set_z_order). A window still being created (Windows::unlinked: during its HCBT_CREATEWND
+/// hooks) isn't listed, as Wine keeps it on the parent's unlinked list.
 pub(crate) fn children(parent: u32) -> Vec<u32> {
     let ws = state().windows.borrow();
     let top = parent == 0 || parent == super::DESKTOP_HWND;
     let mut list: Vec<u32> = ws
         .windows
         .iter()
-        .filter(|(_, w)| {
-            if top {
+        .filter(|(h, w)| {
+            (if top {
                 w.parent == 0
             } else {
                 w.parent == parent
-            }
+            }) && !ws.unlinked.contains(h)
         })
         .map(|(&h, _)| h)
         .collect();
