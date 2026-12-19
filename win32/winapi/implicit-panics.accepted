@@ -403,7 +403,6 @@ d3d9/backend.rs::fvf_elements::arith::(weights-1) 1
 d3d9/backend.rs::fvf_elements::arith::4*weights 1
 d3d9/backend.rs::fvf_elements::arith::off+=size 1
 d3d9/backend.rs::fvf_elements::arith::weights-=1 1
-d3d9/backend.rs::init::unwrap::BACKEND.lock().unwrap() 1
 d3d9/backend.rs::mat_mul::arith::k*4+c 1
 d3d9/backend.rs::mat_mul::arith::r*4+c 1
 d3d9/backend.rs::mat_mul::arith::r*4+k 1
@@ -424,9 +423,6 @@ d3d9/backend.rs::surface_place::div::(p.children.len()asu32/faces) 1
 d3d9/backend.rs::surface_place::div::TEXTURE_CUBE_MAP_POSITIVE_X+idx/levels 1
 d3d9/backend.rs::surface_place::div::idx%levels 1
 d3d9/backend.rs::surface_place::div::idx/levels 1
-d3d9/backend.rs::with_cache::arith::b.skipped+=1 1
-d3d9/backend.rs::with_cache::arith::s.backend_ns+=host::host().time_ns()-start 1
-d3d9/backend.rs::with_cache::unwrap::BACKEND.lock().unwrap() 1
 d3d9/backend.rs::write_surface::arith::(w*h) 1
 d3d9/backend.rs::write_surface::arith::n*4 2
 d3d9/backend.rs::write_surface::slice::p[..3] 1
