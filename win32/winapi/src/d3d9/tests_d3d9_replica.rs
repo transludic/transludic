@@ -207,3 +207,187 @@ fn replica_scene_flag_on_matches_off() {
     assert!(pixhash(&on).is_some(), "flag on printed no image:\n{on}");
     assert_eq!(pixhash(&on), pixhash(&off), "flag on and off images differ");
 }
+
+/// Hold the render thread until the returned sender fires (or 2 s pass, so a Present that
+/// wrongly waits for it fails the test's checks instead of hanging it).
+fn hold_render_thread() -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    cs::post(move || {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    });
+    tx
+}
+
+/// Let the held render thread go after 300 ms, setting RELEASED just before.
+fn release_later(release: std::sync::mpsc::Sender<()>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = release.send(());
+    })
+}
+
+/// Whether release_later let the thread go (and clear it for the next one).
+fn released() -> bool {
+    RELEASED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn presents_run() -> u64 {
+    cs::PRESENTS_RUN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Clear red, the left half green, EndScene.
+fn frame(ctx: &mut Context, dev: u32) {
+    IDirect3DDevice9::SetRenderState(ctx, dev, 7, 0); // ZENABLE
+    IDirect3DDevice9::SetRenderState(ctx, dev, 137, 0); // LIGHTING
+    IDirect3DDevice9::SetRenderState(ctx, dev, 22, 1); // CULLMODE NONE
+    IDirect3DDevice9::SetFVF(ctx, dev, 0x44);
+    assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
+    assert_eq!(
+        IDirect3DDevice9::Clear(ctx, dev, 0, 0, 1, RED, 1.0, 0),
+        S_OK
+    );
+    let up = quad(0.0, 0.0, 32.0, 64.0, GREEN);
+    assert!(crate::guest::write_bytes(&mut ctx.memory, VERTS, &up));
+    assert_eq!(
+        IDirect3DDevice9::DrawPrimitiveUP(ctx, dev, 4, 2, VERTS, 20),
+        S_OK
+    );
+    assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
+}
+
+/// Headless (no frame pixels wanted), so with the flag on Present is deferred: the game gets
+/// S_OK while the render thread still holds the frame. A back-buffer LockRect after it (a sync
+/// read-back) runs after the queued Present and sees the frame the program drew.
+fn deferred_present_then_lock(cs_flag: &str) {
+    // Safety: the test's own process, before anything reads the environment.
+    unsafe {
+        std::env::set_var("THESEUS_D3D9_CS", cs_flag);
+        std::env::set_var("THESEUS_HEADLESS", "1");
+    }
+    let mut ctx = setup();
+    let ctx = &mut ctx;
+    let dev = device(ctx);
+    assert_eq!(cs::on(), cs_flag == "1");
+    frame(ctx, dev);
+    let release = cs::on().then(hold_render_thread);
+    assert_eq!(IDirect3DDevice9::Present(ctx, dev, 0, 0, 0, 0), S_OK);
+    if let Some(release) = release {
+        assert_eq!(
+            presents_run(),
+            0,
+            "Present waited for the render thread (not deferred)"
+        );
+        let _ = release.send(());
+    }
+    assert_eq!(
+        IDirect3DDevice9::GetBackBuffer(ctx, dev, 0, 0, 0, OUT),
+        S_OK
+    );
+    let bb = ctx.memory.read::<u32>(OUT);
+    assert_eq!(IDirect3DSurface9::LockRect(ctx, bb, LR, 0, 0x10), S_OK);
+    if cs::on() {
+        assert_eq!(
+            presents_run(),
+            1,
+            "LockRect returned before the Present ran"
+        );
+    }
+    let (pitch, bits) = (ctx.memory.read::<u32>(LR), ctx.memory.read::<u32>(LR + 4));
+    let at = |x: u32, y: u32| ctx.memory.read::<u32>(bits + y * pitch + 4 * x) | 0xff00_0000;
+    assert_eq!(at(8, 32), GREEN, "the frame's DrawPrimitiveUP");
+    assert_eq!(at(48, 32), RED, "the frame's Clear");
+    assert_eq!(IDirect3DSurface9::UnlockRect(ctx, bb), S_OK);
+    check_replica(ctx, "read back after Present");
+}
+
+#[test]
+fn deferred_present_then_lockrect_flag_off() {
+    in_own_process(
+        concat!(module_path!(), "::deferred_present_then_lockrect_flag_off"),
+        || deferred_present_then_lock("0"),
+    );
+}
+
+#[test]
+fn deferred_present_then_lockrect_sees_frame() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::deferred_present_then_lockrect_sees_frame"
+        ),
+        || deferred_present_then_lock("1"),
+    );
+}
+
+/// With Present deferred, the sync entry points drain first: a sync call made while a Present
+/// is still queued (render thread held) observes it finished; and with THESEUS_D3D9_CS_FRAMES=1
+/// the next Present waits until the earlier one ran (the frame gate).
+#[test]
+fn sync_calls_drain_deferred_present() {
+    in_own_process(
+        concat!(module_path!(), "::sync_calls_drain_deferred_present"),
+        || {
+            // Safety: the test's own process, before anything reads the environment.
+            unsafe {
+                std::env::set_var("THESEUS_D3D9_CS", "1");
+                std::env::set_var("THESEUS_HEADLESS", "1");
+                std::env::set_var("THESEUS_D3D9_CS_FRAMES", "1");
+            }
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dev = device(ctx);
+            assert!(cs::on());
+            frame(ctx, dev);
+            let release = hold_render_thread();
+            assert_eq!(IDirect3DDevice9::Present(ctx, dev, 0, 0, 0, 0), S_OK);
+            assert_eq!(presents_run(), 0, "Present was not deferred");
+            // The sync path the read-back / getter entry points take (cs::call): it runs, and
+            // sees the queued Present done, only after the render thread is let go.
+            let r = release_later(release);
+            let seen = {
+                let mut st = lock();
+                cs::call(ctx, &mut st, |_, _| presents_run())
+            };
+            assert!(
+                released(),
+                "cs::call returned before the render thread was let go"
+            );
+            r.join().unwrap();
+            assert_eq!(seen, 1, "a sync call ran before the deferred Present");
+            // The phase-1a path (cs::sync: init, recreate, the backend cache): the same.
+            frame(ctx, dev);
+            let release = hold_render_thread();
+            assert_eq!(IDirect3DDevice9::Present(ctx, dev, 0, 0, 0, 0), S_OK);
+            assert_eq!(presents_run(), 1, "the second Present was not deferred");
+            let r = release_later(release);
+            assert_eq!(
+                cs::sync(presents_run),
+                2,
+                "cs::sync ran before the deferred Present"
+            );
+            assert!(
+                released(),
+                "cs::sync returned before the render thread was let go"
+            );
+            r.join().unwrap();
+            // The frame gate (THESEUS_D3D9_CS_FRAMES=1): one Present may be queued; the next
+            // waits until it ran.
+            frame(ctx, dev);
+            let release = hold_render_thread();
+            assert_eq!(IDirect3DDevice9::Present(ctx, dev, 0, 0, 0, 0), S_OK);
+            frame(ctx, dev);
+            assert_eq!(presents_run(), 2, "a Present ran while the thread was held");
+            let r = release_later(release);
+            assert_eq!(IDirect3DDevice9::Present(ctx, dev, 0, 0, 0, 0), S_OK);
+            assert!(
+                released(),
+                "the Present after a queued one returned before the render thread ran"
+            );
+            r.join().unwrap();
+            assert!(presents_run() >= 3, "the queued Present had not run");
+        },
+    );
+}

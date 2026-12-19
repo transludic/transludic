@@ -501,7 +501,9 @@ pub fn defer_present(
             r.apply(d);
             let Replica { st, shadow } = r;
             f(&Gx::shadow(thread_id, shadow), st);
-        })
+        });
+        #[cfg(test)]
+        PRESENTS_RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     };
     // The delta is queued in order under the mirror; the frame gate waits without it.
     s.post_present(job);
@@ -509,6 +511,10 @@ pub fn defer_present(
     s.wait_frames(max_frames());
     true
 }
+
+/// Tests: deferred Presents the render thread has finished.
+#[cfg(test)]
+pub static PRESENTS_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tests: send the changes, then run `f` on the render thread with the game's State (its
 /// caller is blocked) and the replica (None with the flag off).
