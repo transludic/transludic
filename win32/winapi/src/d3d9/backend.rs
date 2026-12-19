@@ -369,9 +369,28 @@ unsafe impl Send for Backend {}
 
 static BACKEND: Mutex<Option<Backend>> = Mutex::new(None);
 
+/// BACKEND, recovered if a panic while it was held poisoned it (logged once; the panic itself
+/// was reported where it happened). The backend carries on with the state it had.
+fn backend_lock() -> std::sync::MutexGuard<'static, Option<Backend>> {
+    BACKEND.lock().unwrap_or_else(|e| {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            log::error!(
+                "d3d9: an earlier panic poisoned the GL backend's lock; carrying on with its state"
+            )
+        });
+        e.into_inner()
+    })
+}
+
 /// Create the backend for a device whose back buffer is `width` x `height`.
 pub fn init(thread: u32, width: u32, height: u32) {
-    let mut b = BACKEND.lock().unwrap();
+    // THESEUS_D3D9_CS: the context is made (current) on the render thread (cs.rs).
+    super::cs::sync(|| init_here(thread, width, height))
+}
+
+fn init_here(thread: u32, width: u32, height: u32) {
+    let mut b = backend_lock();
     if b.is_some() {
         return;
     }
@@ -387,10 +406,12 @@ pub fn init(thread: u32, width: u32, height: u32) {
 /// back; the new one numbers its objects from the start and fills each from its guest copy when
 /// it makes it.
 pub fn recreate(thread: u32, width: u32, height: u32) {
-    if let Ok(mut b) = BACKEND.lock() {
-        b.take();
-    }
-    init(thread, width, height);
+    // (The old backend's GL objects are deleted where its context is current.)
+    super::cs::sync(|| {
+        // A poisoned lock is taken too: a Reset after a panic makes the backend afresh.
+        backend_lock().take();
+        init_here(thread, width, height);
+    })
 }
 
 fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
@@ -489,13 +510,18 @@ fn with<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     })
 }
 
-/// `with` for draws, which keep the state cache up to date.
+/// `with` for draws, which keep the state cache up to date. THESEUS_D3D9_CS: run on the render
+/// thread, the caller waiting (the sync class; cs.rs), so GL is only ever called there.
 fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
-    let mut g = BACKEND.lock().unwrap();
+    super::cs::sync(|| with_cache_here(ctx, f))
+}
+
+fn with_cache_here<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
+    let mut g = backend_lock();
     let b = g.as_mut()?;
     #[cfg(not(target_family = "wasm"))]
     if ctx.thread_id != b.thread {
-        b.skipped += 1;
+        b.skipped = b.skipped.saturating_add(1);
         if b.skipped.is_power_of_two() {
             log::warn!(
                 "d3d9: {} GL operations skipped on thread {} (the context is thread {}'s)",
@@ -528,7 +554,9 @@ fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> 
     let start = host::host().time_ns();
     let out = f(b);
     if let Some(s) = b.stats.as_mut() {
-        s.backend_ns += host::host().time_ns() - start;
+        s.backend_ns = s
+            .backend_ns
+            .saturating_add(host::host().time_ns().saturating_sub(start));
     }
     Some(out)
 }
@@ -3961,6 +3989,10 @@ pub fn set_palette(entries: &[[u8; 4]; 256]) {
         b.palette = *entries;
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "tests_backend_poison.rs"]
+mod tests_backend_poison;
 
 #[cfg(test)]
 mod tests {
