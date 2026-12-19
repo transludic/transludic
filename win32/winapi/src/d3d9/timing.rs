@@ -194,7 +194,7 @@ pub fn frame_done(frames: u64) {
         return;
     }
     let wall = u64::try_from(now.duration_since(at).as_nanos()).unwrap_or(u64::MAX);
-    let report = take_report(frames - from, wall);
+    let report = take_report(frames.saturating_sub(from), wall);
     *last = Some((frames, now));
     log::info!("d3d9 timing: frames {from}-{frames}: {report}");
 }
