@@ -3101,7 +3101,25 @@ pub(crate) fn set_focus_window_ex(ctx: &mut Context, hwnd: u32, notify_new: bool
         return previous;
     }
     state().windows.borrow_mut().focus = Some(hwnd);
-    if previous != 0 {
+    // Wine: the focus is per thread input (server/queue.c set_focus_window 3846 answers the
+    // caller's own queue's focus), so the WM_KILLFOCUS (win32u input.c set_focus_window 2095)
+    // goes to a window of this thread; another thread's window loses its focus in its own
+    // deactivation. The focus is one value here: another thread's old focus window isn't sent
+    // WM_KILLFOCUS, which as a cross-thread send would wait for that thread to pump, e.g. a
+    // thread whose SetForegroundWindow the main thread waits for (d3d8/d3d9 device.c
+    // test_wndproc's wndproc_thread).
+    let prev_thread = if previous != 0 {
+        super::activate::window_thread(previous)
+    } else {
+        0
+    };
+    if previous != 0 && prev_thread != 0 && prev_thread != ctx.thread_id {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "focus: another thread's focus window loses the focus without its WM_KILLFOCUS (one focus, not one per thread input)"
+        );
+    } else if previous != 0 {
         send_to_window(ctx, previous, WM_KILLFOCUS, hwnd, 0);
     }
     // (The old focus window's procedure may have moved the focus elsewhere meanwhile.)

@@ -390,3 +390,45 @@ fn receiver_terminated_with_a_queued_send_fails_it() {
         false,
     );
 }
+
+/// d3d8/d3d9 device.c test_wndproc: the main thread has the focus and waits
+/// (WaitForSingleObject, which runs no sent message) for a thread that makes a window and
+/// calls SetForegroundWindow on it. That thread must not wait on the main thread: Wine's focus
+/// is per thread input (server/queue.c set_focus_window 3846), so its WM_KILLFOCUS (win32u
+/// input.c set_focus_window 2095) never goes to the main thread's window from there.
+#[test]
+fn other_thread_set_foreground_doesnt_wait_for_the_old_focus_thread() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::other_thread_set_foreground_doesnt_wait_for_the_old_focus_thread"
+        ),
+        || {
+            watchdog(120);
+            crate::gil::first_thread();
+            let mut ctx = main_context();
+            let ctx = &mut ctx;
+            let log = log();
+            install(&log, |_, _, _| 0);
+            let mine = HWND::from_raw(window(ctx));
+            SetFocus(ctx, mine);
+            assert_eq!(GetFocus(ctx), mine);
+            let done = Arc::new(AtomicBool::new(false));
+            let fg = Arc::new(AtomicU32::new(0));
+            let (wl, f) = (log.clone(), fg.clone());
+            let t = spawn(WORKER, &done, move |ctx| {
+                install(&wl, |_, _, _| 0);
+                let w = HWND::from_raw(window(ctx));
+                f.store(SetForegroundWindow(ctx, w) as u32, Ordering::SeqCst);
+            });
+            // No pumping here: Sleep runs no sent message.
+            wait_for(ctx, &done);
+            join(t);
+            assert_eq!(fg.load(Ordering::SeqCst), 1);
+            assert!(
+                !super::sent::waiting(MAIN),
+                "a send to the main thread is pending"
+            );
+        },
+    );
+}
