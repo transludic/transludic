@@ -3213,9 +3213,11 @@ fn pixel_of(ctx: &Context, st: &mut State, surface: u32, x: u32, y: u32) -> Opti
                 h
             }
         };
+        // The frame's draws and their staged data go first (as read_texels'); ReadTexture
+        // submits the copy (web/webgpu.ts readTexture, webgpu/native.rs op 52).
+        g.core.submit();
         g.core
             .emit(Op::CopyTexture, &[th, level, layer, x, y, one, 0, 0, 0, 0, 1, 1]);
-        g.core.submit();
         let at = g.core.rec.read_ptr(px.as_mut_ptr());
         g.core.emit(Op::ReadTexture, &[one, 0, 0, 1, 1, 4, at]);
         g.core.flush_run();
