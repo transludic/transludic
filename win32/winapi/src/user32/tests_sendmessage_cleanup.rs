@@ -271,3 +271,122 @@ fn msg_wait_keeps_a_thread_from_being_hung() {
         },
     );
 }
+
+/// Main's SendMessageTimeout (30 s) to the worker's window, after the worker's thread ended
+/// (`end`): it must return 0 with ERROR_ACCESS_DENIED at once, woken by the end itself, not by
+/// timing out. The worker stays blocked until main's send has returned, so nothing but the
+/// thread's end can answer or wake it. The procedure ran only if `inside_procedure`.
+fn send_to_a_receiver_that_ends(name: &str, inside_procedure: bool) {
+    in_own_process(name, move || {
+        watchdog(120);
+        crate::gil::first_thread();
+        let mut ctx = main_context();
+        let ctx = &mut ctx;
+        let log = log();
+        let hwnd = Arc::new(AtomicU32::new(0));
+        let ended = Arc::new(AtomicBool::new(false));
+        let returned = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (h, wl, e, r) = (hwnd.clone(), log.clone(), ended.clone(), returned.clone());
+        let t = spawn(WORKER, &done, move |ctx| {
+            // Blocks (turn handed over, no signal) until main's send has returned.
+            let hold = |r: &AtomicBool| {
+                crate::gil::blocking(|| {
+                    while !r.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                })
+            };
+            let (e2, r2) = (e.clone(), r.clone());
+            install(&wl, move |ctx, _, _| {
+                // ExitThread inside the procedure (kernel32 end_thread): windows, then queue;
+                // the procedure never returns while the sender waits.
+                crate::user32::thread_ended(ctx, WORKER);
+                crate::user32::thread_exited(WORKER);
+                e2.store(true, Ordering::SeqCst);
+                hold(&r2);
+                1
+            });
+            h.store(window(ctx), Ordering::SeqCst);
+            if inside_procedure {
+                for _ in 0..4000 {
+                    PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
+                    if e.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    crate::kernel32::Sleep(ctx, 5);
+                }
+                panic!("the sent message never arrived");
+            } else {
+                // TerminateThread (kernel32 terminate_other): only the queue goes, the
+                // window outlives the thread, and the message was never taken.
+                super::tests_sendmessage::wait_for_sent(ctx);
+                crate::user32::thread_exited(WORKER);
+                e.store(true, Ordering::SeqCst);
+                hold(&r);
+            }
+        });
+        let w = HWND::from_raw(wait_hwnd(ctx, &hwnd));
+        let start = std::time::Instant::now();
+        let res = SendMessageTimeoutA(ctx, w, WM_USER, 0, 0, 0, 30_000, RES);
+        let err = crate::kernel32::last_error();
+        let took = start.elapsed();
+        returned.store(true, Ordering::SeqCst);
+        wait_for(ctx, &done);
+        join(t);
+        assert!(ended.load(Ordering::SeqCst));
+        assert_eq!(
+            (res, err),
+            (0, ERROR_ACCESS_DENIED),
+            "the ended thread's send"
+        );
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "the sender wasn't woken when the thread ended (returned after {took:?})"
+        );
+        assert!(
+            !super::sent::waiting(WORKER),
+            "still queued for the ended thread"
+        );
+        let ran = if inside_procedure {
+            vec![[WORKER, WM_USER, 0, ISMEX_SEND]]
+        } else {
+            vec![]
+        };
+        assert_eq!(entries(&log), ran);
+    });
+}
+
+/// The receiver ends (ExitThread) inside the procedure for a message another thread sent it:
+/// the sender's SendMessage fails at once, 0 with ERROR_ACCESS_DENIED. Wine: server/queue.c
+/// msg_queue_destroy 1302 -> cleanup_results 1268-1269 replies to the message being received with
+/// STATUS_ACCESS_DENIED (reply_message -> store_message_result 979-981 sets the sender's
+/// QS_SMRESULT, waking it); win32u message.c retrieve_reply 3850-3851 makes that
+/// ERROR_ACCESS_DENIED and FALSE. Destroying its windows leaves a message being run alone
+/// (queue_cleanup_window), so this is the thread's end alone (sent.rs receiver_gone).
+#[test]
+fn receiver_ending_inside_the_procedure_fails_the_send() {
+    send_to_a_receiver_that_ends(
+        concat!(
+            module_path!(),
+            "::receiver_ending_inside_the_procedure_fails_the_send"
+        ),
+        true,
+    );
+}
+
+/// The receiver is terminated (TerminateThread) with a sent message it hasn't taken, its window
+/// left behind: the sender fails at once, 0 with ERROR_ACCESS_DENIED, and the message never
+/// runs. Wine: server/queue.c msg_queue_destroy 1303 -> empty_msg_list 1240-1249 -> free_message
+/// 989-998 stores STATUS_ACCESS_DENIED (store_message_result 979-981 wakes the sender);
+/// win32u message.c retrieve_reply 3850-3851.
+#[test]
+fn receiver_terminated_with_a_queued_send_fails_it() {
+    send_to_a_receiver_that_ends(
+        concat!(
+            module_path!(),
+            "::receiver_terminated_with_a_queued_send_fails_it"
+        ),
+        false,
+    );
+}
