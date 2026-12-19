@@ -195,10 +195,12 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
 /// TC_ATOMICS (default on; TC_ATOMICS=0 turns it off): lock-prefixed instructions and xchg
 /// with memory become atomic operations on guest memory (runtime Memory::atomic_*), for guest
 /// threads running in parallel (winapi gil.rs, THESEUS_THREADS=parallel). Off: they translate
-/// as the plain instruction, which only threads that take turns can rely on. On by default
-/// since issue 2011: a lock-prefixed instruction is a locked one on the CPU the game was made
-/// for (Intel SDM vol. 3A 9.1.2.2), and under turns it costs what it cost there (Crysis: no
-/// slower per present, crystc-NOTES cryslane6).
+/// as the plain instruction, which only threads that take turns can rely on. A lock-prefixed
+/// instruction is a locked one on the CPU the game was made for (Intel SDM vol. 3A 9.1.2.2).
+/// Windows modules only: DOS ones (real mode and flat) keep the plain instruction whatever the
+/// setting (CodeGen::atomics_on). The loop barriers that parallel threads also need are a
+/// separate opt-in, TC_LOOP_BARRIER=1 (func.rs loop_barriers), until a Turn-mode A/B shows
+/// what they cost.
 fn atomics() -> bool {
     #[cfg(test)]
     if let Some(on) = ATOMICS_TEST.get() {
@@ -1135,7 +1137,7 @@ impl<'a> CodeGen<'a> {
         }
         // The first generator that handles the instruction emits it (in this order); under
         // TC_ATOMICS a locked read-modify-write comes first (gen_locked).
-        let handled = (atomics() && self.gen_locked(&instr.iced))
+        let handled = (self.atomics_on() && self.gen_locked(&instr.iced))
             || self.codegen_control_flow(instr)
             // SSE in 32-bit code stays untranslated unless tc --sse: its xmm registers live in
             // Context::cpu64, which only the x64 runtime has (other 32-bit programs keep the
@@ -1150,6 +1152,15 @@ impl<'a> CodeGen<'a> {
             anyhow::bail!("{:?} not implemented", instr.iced.mnemonic());
         }
         Ok(())
+    }
+
+    /// TC_ATOMICS for this module: never for DOS (issue 2309). Memory::atomic_* work on the
+    /// flat bytes and skip the VGA window (runtime memory.rs atomic_ptr), and the interpreter's
+    /// locked step backs off there too, while a plain read or write of A000 goes through
+    /// vga_planar: a Mode X game's xchg or lock op on video memory must reach the planes. DOS
+    /// programs have one thread, so they lose nothing by it.
+    fn atomics_on(&self) -> bool {
+        atomics() && !self.module.is_dos() && !self.module.is_flat_dos()
     }
 
     /// TC_ATOMICS: a locked read-modify-write of guest memory (a lock prefix, or xchg with a
@@ -1312,7 +1323,7 @@ impl<'a> CodeGen<'a> {
         // module says so, and winapi keeps its threads taking turns (issue 2186). With it the
         // module says that instead: guest threads run in parallel by default only when every
         // module did (issue 2011), so one translated before either note existed counts as plain.
-        if atomics() {
+        if self.atomics_on() {
             self.line("runtime::interrupt::note_atomic_locks(env!(\"CARGO_PKG_NAME\"));");
         } else {
             self.line("runtime::interrupt::note_plain_locks(env!(\"CARGO_PKG_NAME\"));");
