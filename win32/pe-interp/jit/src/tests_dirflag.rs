@@ -82,6 +82,12 @@ fn fs_operands_lowered() {
                 a.add(edx, dword_ptr(0x18).fs())?;
                 a.ret()
             }),
+            // LEA ignores the segment override: ebx + 4, not fs_base + ebx + 4 (review, tcir-front
+            // round 1: ea() added fs_base for lea too).
+            case("lea eax, fs:[ebx+4]", |a| {
+                a.lea(eax, dword_ptr(ebx + 4).fs())?;
+                a.ret()
+            }),
             case("fs: store then ds: load of the same byte", |a| {
                 a.mov(dword_ptr(0x20).fs(), esi)?;
                 a.mov(eax, dword_ptr(DATA_FS + 0x20))?;
@@ -93,3 +99,20 @@ fn fs_operands_lowered() {
 }
 
 const DATA_FS: u32 = crate::tests_exec::DATA + 0x80;
+
+/// DF set by std reaching a string op that falls back in the same region (the host's step reads
+/// the slot's flags word), then cleared by cld before the next: stosd stores downward, then up.
+#[test]
+fn df_reaches_fallback_string_op() {
+    check(
+        vec![case("std; stosd; cld; stosd", |a| {
+            a.mov(edi, crate::tests_exec::DATA + 0x40)?;
+            a.std()?;
+            a.stosd()?;
+            a.cld()?;
+            a.stosd()?;
+            a.ret()
+        })],
+        false,
+    );
+}

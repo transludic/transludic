@@ -1025,7 +1025,19 @@ impl Fe<'_> {
 
     // ---- Memory operands.
 
+    /// The address an operand names: its offset (`ea_offset`) plus the FS base for `fs:`.
     fn ea(&mut self, i: &Instruction) -> V {
+        let a = self.ea_offset(i);
+        if i.memory_segment() == Register::FS {
+            let fs = self.emit(Op::LoadState(S_FS));
+            return self.bin(Bin::Add, a, fs);
+        }
+        a
+    }
+
+    /// The operand's offset within its segment: what `lea` computes (it ignores segment
+    /// overrides, so `lea eax, fs:[ebx+4]` is ebx + 4; the interpreter's ea_offset).
+    fn ea_offset(&mut self, i: &Instruction) -> V {
         let mut a = self.c(i.memory_displacement32());
         if i.memory_base() != Register::None {
             let b = self.reg32(i.memory_base());
@@ -1043,10 +1055,6 @@ impl Fe<'_> {
                 n => self.binc(Bin::Shl, x, n.trailing_zeros()),
             };
             a = self.bin(Bin::Add, a, s);
-        }
-        if i.memory_segment() == Register::FS {
-            let fs = self.emit(Op::LoadState(S_FS));
-            a = self.bin(Bin::Add, a, fs);
         }
         a
     }
@@ -1558,7 +1566,13 @@ impl Fe<'_> {
         let addr = (0..i.op_count())
             .any(|n| i.op_kind(n) == OpKind::Memory)
             .then(|| if m == Lea { 0 } else { 1 })
-            .map(|_| self.ea(i));
+            .map(|_| {
+                if m == Lea {
+                    self.ea_offset(i)
+                } else {
+                    self.ea(i)
+                }
+            });
         match m {
             _ if vec_code(i.code()) => self.vec(i, addr),
             _ if x87_code(i.code()) => self.x87(i, addr),
