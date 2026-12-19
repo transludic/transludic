@@ -615,7 +615,7 @@ fn update_frame_text(
             if ci.maximized != 0 && frame_title.len().saturating_add(6) < MAX_TITLE_LENGTH {
                 let child = window_text(ci.active);
                 if !child.is_empty() {
-                    let room = MAX_TITLE_LENGTH.saturating_sub(frame_title.len() + 6);
+                    let room = MAX_TITLE_LENGTH.saturating_sub(frame_title.len().saturating_add(6));
                     text.extend(" - [".encode_utf16());
                     text.extend(child.into_iter().take(room));
                     text.push(u16::from(b']'));
