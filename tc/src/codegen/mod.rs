@@ -33,6 +33,8 @@ mod tests_farcall;
 #[cfg(test)]
 mod tests_farptr;
 #[cfg(test)]
+mod tests_long;
+#[cfg(test)]
 mod tests_lss;
 #[cfg(test)]
 mod tests_outs;

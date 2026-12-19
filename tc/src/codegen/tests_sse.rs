@@ -10,16 +10,21 @@ use std::collections::HashMap;
 
 /// The function-mode text of `code` (one block at 0x1000) in a 32-bit Windows module, --sse.
 fn function_text(code: &[u8]) -> String {
+    function_text_in(32, code)
+}
+
+/// The function-mode text of `code` (one block at 0x1000) in a `bits`-bit Windows module, --sse.
+fn function_text_in(bits: u32, code: &[u8]) -> String {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut state = State {
         module: Module::Windows(WindowsModule {
-            bits: 32,
+            bits,
             ..Default::default()
         }),
         ..Default::default()
     };
     let instrs: Vec<Instr> =
-        iced_x86::Decoder::with_ip(32, code, 0x1000, iced_x86::DecoderOptions::NONE)
+        iced_x86::Decoder::with_ip(bits, code, 0x1000, iced_x86::DecoderOptions::NONE)
             .into_iter()
             .map(|iced| Instr {
                 ip: crate::IP::Flat(iced.ip32()),
@@ -45,10 +50,15 @@ fn function_text(code: &[u8]) -> String {
 /// from its `// address instruction` comment to the next instruction's, plus the line before the
 /// comment when it's localize's full sync (which wraps the instruction, comment included).
 fn instr_text(code: &[u8]) -> String {
+    instr_text_in(32, code)
+}
+
+/// instr_text in a `bits`-bit module.
+pub(super) fn instr_text_in(bits: u32, code: &[u8]) -> String {
     let mut bytes = code.to_vec();
     bytes.push(0xc3); // ret
-    let text = function_text(&bytes);
-    let first = iced_x86::Decoder::with_ip(32, code, 0x1000, iced_x86::DecoderOptions::NONE)
+    let text = function_text_in(bits, &bytes);
+    let first = iced_x86::Decoder::with_ip(bits, code, 0x1000, iced_x86::DecoderOptions::NONE)
         .decode()
         .to_string();
     let at = text
