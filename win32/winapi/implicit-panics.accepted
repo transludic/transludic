@@ -2802,7 +2802,6 @@ user32/window.rs::Window::show_pixels::arith::self.width*4 1
 user32/window.rs::Window::show_pixels::slice::ctx.memory[pixels..][..(self.height*stride)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 user32/window.rs::dump_frame::arith::(pixels.len()/4) 1
 user32/window.rs::dump_frame::arith::white*3 1
-user32/window.rs::dump_frame::div::n%every 1
 user32/window.rs::dump_frame::div::white*100/total 1
 user32/window.rs::dump_frame::index::p[0] 1
 user32/window.rs::dump_frame::index::p[1] 1
