@@ -61,6 +61,8 @@ pub(crate) mod hooks;
 mod hooks_tests;
 mod input;
 #[cfg(test)]
+mod input_first_motion_tests;
+#[cfg(test)]
 mod keystate_tests;
 mod legacy;
 mod listbox;
