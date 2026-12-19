@@ -154,6 +154,8 @@ mod tests_foreground_lock;
 #[cfg(test)]
 mod tests_frame_control_rgn;
 #[cfg(test)]
+mod tests_frame_pixels_wanted;
+#[cfg(test)]
 mod tests_get_message_gone;
 #[cfg(test)]
 mod tests_get_message_threads;

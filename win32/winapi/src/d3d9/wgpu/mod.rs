@@ -3151,7 +3151,7 @@ impl Backend for WebGpu {
             g.core.flush_run();
             g.core.rec.send(true);
         });
-        None
+        Frame::None
     }
 
     fn show(_ctx: &mut Context, _frame: Frame) {
