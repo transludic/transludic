@@ -91,7 +91,7 @@ pub fn EnumThreadWindows(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 /// test_FlashWindowEx (an inactive window: FALSE, a todo_wine there, where Wine returns
 /// !WIN_NCACTIVATED for dwFlags set); dwFlags 0 is Wine's foreground test. Nothing flashes here
 /// and no WM_NCACTIVATE is sent (faked); the caption counts as active for the thread's active
-/// window.
+/// window (activate.rs caption_active: a never-shown host window isn't).
 #[win32_derive::dllexport]
 pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
     const ERROR_NOACCESS: u32 = 998;
@@ -114,7 +114,7 @@ pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
         return 1;
     }
     let active = if flags != 0 {
-        super::activate::active_window(ctx.thread_id) == hwnd
+        super::activate::caption_active(ctx, ctx.thread_id, hwnd)
     } else {
         super::activate::foreground_window() == hwnd
     };

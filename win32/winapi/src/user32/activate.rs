@@ -77,6 +77,17 @@ pub(crate) fn active_window(thread: u32) -> u32 {
     recorded_active(thread).unwrap_or_else(host_window)
 }
 
+/// Whether `hwnd`'s caption is drawn active (Wine's WIN_NCACTIVATED) on `thread`: its recorded
+/// active window; before any activation, the host window only once visible (a window never
+/// shown was never activated: an inactive hidden popup is FALSE on Windows in Wine's win.c
+/// test_FlashWindowEx, where the host-window fallback would say active).
+pub(crate) fn caption_active(ctx: &mut Context, thread: u32, hwnd: u32) -> bool {
+    match recorded_active(thread) {
+        Some(active) => active == hwnd,
+        None => host_window() == hwnd && super::IsWindowVisible(ctx, super::HWND::from_raw(hwnd)),
+    }
+}
+
 /// GetForegroundWindow: the active window of the foreground thread; 0 when the desktop (no
 /// thread) has the foreground; before any activation, the main thread's active window.
 pub(crate) fn foreground_window() -> u32 {
