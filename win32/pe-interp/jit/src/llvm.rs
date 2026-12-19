@@ -103,6 +103,30 @@ impl Lx<'_> {
         );
     }
 
+    /// The double (bits) X87::Arith's or X87::Com's source operand holds, as `{me}y`: st(k), a
+    /// single widened (`widen32`), or a double's halves joined.
+    fn x87_src(&mut self, src: FSrc, me: &str) {
+        match src {
+            FSrc::St(k) => {
+                let q = format!("{me}q");
+                self.st_ptr(k, &q);
+                let _ = writeln!(self.body, "  {me}y = load i64, ptr {q}, align 8");
+            }
+            FSrc::F32(v) => {
+                let v = self.val(v);
+                self.widen32(&v, &format!("{me}c"));
+                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+            }
+            FSrc::F64(lo, hi) => {
+                let (lo, hi) = (self.val(lo), self.val(hi));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}y = or i64 {me}yh2, {me}yl"
+                );
+            }
+        }
+    }
+
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::PushF32(v) => {
@@ -197,25 +221,7 @@ impl Lx<'_> {
                 let p = format!("{me}p");
                 self.st_ptr(d, &p);
                 let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
-                match src {
-                    FSrc::St(k) => {
-                        let q = format!("{me}q");
-                        self.st_ptr(k, &q);
-                        let _ = writeln!(self.body, "  {me}y = load i64, ptr {q}, align 8");
-                    }
-                    FSrc::F32(v) => {
-                        let v = self.val(v);
-                        self.widen32(&v, &format!("{me}c"));
-                        let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
-                    }
-                    FSrc::F64(lo, hi) => {
-                        let (lo, hi) = (self.val(lo), self.val(hi));
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}y = or i64 {me}yh2, {me}yl"
-                        );
-                    }
-                }
+                self.x87_src(src, me);
                 let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
                     (format!("{me}y"), format!("{me}x"))
                 } else {
@@ -236,6 +242,18 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}af = bitcast i64 {a} to double\n  {me}bf = bitcast i64 {b} to double\n  {me}rf = {ins} double {me}af, {me}bf\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {a}, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {b}, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {a}, {qb}\n  {me}bq = or i64 {b}, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}r = select i1 {me}rn, i64 {me}s2, i64 {me}r0\n  store i64 {me}r, ptr {p}, align 8"
+                );
+            }
+            X87::Com(src) => {
+                // x = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
+                // (unordered; runtime fpu.rs FPU::compared).
+                let p = format!("{me}p");
+                self.st_ptr(0, &p);
+                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
+                self.x87_src(src, me);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}af = bitcast i64 {me}x to double\n  {me}bf = bitcast i64 {me}y to double\n  {me}lt = fcmp olt double {me}af, {me}bf\n  {me}eq = fcmp oeq double {me}af, {me}bf\n  {me}gt = fcmp ogt double {me}af, {me}bf\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
                 );
             }
             X87::St0I64Lo | X87::St0I64Hi => {

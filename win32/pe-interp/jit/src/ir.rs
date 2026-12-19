@@ -230,6 +230,11 @@ pub enum X87 {
     /// else the second, else the default NaN 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table
     /// 4-7, as Bin::FAdd).
     Arith(FOp, u32, FSrc),
+    /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
+    /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)
+    /// if equal, 0 if greater, C3|C2|C0 (0x4500) if unordered. The front end stores it in
+    /// S_FCC.
+    Com(FSrc),
 }
 
 /// X87::Arith's operation: fadd, fsub, fsubr, fmul, fdiv, fdivr (and their popping forms).
@@ -243,7 +248,7 @@ pub enum FOp {
     DivR,
 }
 
-/// X87::Arith's source operand.
+/// X87::Arith's and X87::Com's source operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FSrc {
     /// st(i).
@@ -266,6 +271,7 @@ impl X87 {
                 | X87::St0I32
                 | X87::St0I64Lo
                 | X87::St0I64Hi
+                | X87::Com(_)
         )
     }
 }
@@ -314,6 +320,9 @@ pub const S_MM: u32 = 256;
 /// The x87 stack's top index (runtime FPU::st_top), then st[0..8] as f64, for the regions whose
 /// code uses them (front.rs Stats::xmm's X87 bit).
 pub const S_FTOP: u32 = 320;
+/// The x87 condition codes (runtime FPU::cc, zero-extended: C0, C1, C2, C3 in their status
+/// word bits), with the stack: the compares set them, fnstsw reads them with the top.
+pub const S_FCC: u32 = 324;
 pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
@@ -345,6 +354,11 @@ pub fn verify(r: &Region) -> Result<(), String> {
             return Err(format!("block {bi} doesn't end in a terminator"));
         }
         let ok_v = |v: V, at: usize| (v as usize) < at;
+        let fsrc_ok = |src: FSrc, at: usize| match src {
+            FSrc::St(k) => k < 8,
+            FSrc::F32(x) => ok_v(x, at),
+            FSrc::F64(x, y) => ok_v(x, at) && ok_v(y, at),
+        };
         let ok_t = |t: &Target, at: usize| match t {
             Target::Block(e) => {
                 e.to < nb
@@ -368,14 +382,8 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::X87(X87::PushF64(x, y) | X87::PushI64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
-                Op::X87(X87::Arith(_, d, src)) => {
-                    *d < 8
-                        && match *src {
-                            FSrc::St(k) => k < 8,
-                            FSrc::F32(x) => ok_v(x, i),
-                            FSrc::F64(x, y) => ok_v(x, i) && ok_v(y, i),
-                        }
-                }
+                Op::X87(X87::Arith(_, d, src)) => *d < 8 && fsrc_ok(*src, i),
+                Op::X87(X87::Com(src)) => fsrc_ok(*src, i),
                 Op::X87(
                     X87::Pop
                     | X87::St0F32

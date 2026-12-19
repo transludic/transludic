@@ -166,6 +166,23 @@ fn op_x87_arith() {
 }
 
 #[test]
+fn op_x87_com() {
+    both(
+        &one(
+            |o| {
+                let a = push(o, Op::X87(X87::Com(FSrc::F32(0))));
+                push(o, Op::StoreState(S_FCC, a));
+                push(o, Op::X87(X87::Com(FSrc::F64(0, 1))));
+                push(o, Op::X87(X87::Pop));
+                push(o, Op::X87(X87::Com(FSrc::St(7))))
+            },
+            0,
+        ),
+        "x87_com",
+    );
+}
+
+#[test]
 fn op_x87_int() {
     both(
         &one(

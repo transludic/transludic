@@ -203,6 +203,31 @@ impl Fx<'_> {
         self.i(I::Select);
     }
 
+    /// The double (bits) X87::Arith's or X87::Com's source operand holds, on the stack: st(k),
+    /// a single widened (`widen32`), or a double's halves joined. Uses scratch `t`.
+    fn x87_src(&mut self, src: FSrc) {
+        match src {
+            FSrc::St(k) => {
+                self.st_addr(k);
+                self.i(I::I64Load(ma(S_ST as u64, 3)));
+            }
+            FSrc::F32(v) => {
+                let lx = self.l(v);
+                self.widen32(lx);
+            }
+            FSrc::F64(lo, hi) => {
+                let (ll, lh) = (self.l(lo), self.l(hi));
+                self.i(I::LocalGet(lh));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Const(32));
+                self.i(I::I64Shl);
+                self.i(I::LocalGet(ll));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Or);
+            }
+        }
+    }
+
     /// x86's NaN test of the i64 (a double's bits) on the stack.
     fn nan64(&mut self) {
         self.i(I::I64Const(0x7fff_ffff_ffff_ffff));
@@ -365,26 +390,7 @@ impl Fx<'_> {
                 self.i(I::LocalGet(t2));
                 self.i(I::I64Load(st));
                 self.i(I::LocalSet(w));
-                match src {
-                    FSrc::St(k) => {
-                        self.st_addr(k);
-                        self.i(I::I64Load(st));
-                    }
-                    FSrc::F32(v) => {
-                        let lx = self.l(v);
-                        self.widen32(lx);
-                    }
-                    FSrc::F64(lo, hi) => {
-                        let (ll, lh) = (self.l(lo), self.l(hi));
-                        self.i(I::LocalGet(lh));
-                        self.i(I::I64ExtendI32U);
-                        self.i(I::I64Const(32));
-                        self.i(I::I64Shl);
-                        self.i(I::LocalGet(ll));
-                        self.i(I::I64ExtendI32U);
-                        self.i(I::I64Or);
-                    }
-                }
+                self.x87_src(src);
                 self.i(I::LocalSet(y));
                 let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
                     (y, w)
@@ -427,6 +433,29 @@ impl Fx<'_> {
                 self.i(I::LocalGet(t2));
                 self.i(I::LocalGet(r));
                 self.i(I::I64Store(st));
+            }
+            X87::Com(src) => {
+                // w = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
+                // (unordered; runtime fpu.rs FPU::compared).
+                let y = self.t + 4;
+                self.st_addr(0);
+                self.i(I::I64Load(st));
+                self.i(I::LocalSet(w));
+                self.x87_src(src);
+                self.i(I::LocalSet(y));
+                self.i(I::I32Const(0x100));
+                self.i(I::I32Const(0x4000));
+                self.i(I::I32Const(0));
+                self.i(I::I32Const(0x4500));
+                for c in [I::F64Gt, I::F64Eq, I::F64Lt] {
+                    self.i(I::LocalGet(w));
+                    self.i(I::F64ReinterpretI64);
+                    self.i(I::LocalGet(y));
+                    self.i(I::F64ReinterpretI64);
+                    self.i(c);
+                    self.i(I::Select);
+                }
+                self.i(I::LocalSet(lv));
             }
             X87::St0I64Lo | X87::St0I64Hi => {
                 let d = self.t + 3;
