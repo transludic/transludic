@@ -761,3 +761,207 @@ fn one_window_procedure_at_a_time_under_parallel() {
         },
     );
 }
+
+/// After ReplyMessage the procedure's own return value is dropped: the sender gets the
+/// replied value even when the procedure returns at once (MS docs: ReplyMessage "the value
+/// returned by the window procedure is ignored"; Wine: reply_message only while receive_info
+/// is still unreplied).
+#[test]
+fn reply_message_result_wins_over_the_return() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::reply_message_result_wins_over_the_return"
+        ),
+        || {
+            watchdog(30);
+            crate::gil::first_thread();
+            let mut ctx = main_context();
+            let ctx = &mut ctx;
+            let log = log();
+            install(&log, |ctx, _, _| {
+                assert!(ReplyMessage(ctx, 55));
+                99
+            });
+            let w = window(ctx);
+            let done = Arc::new(AtomicBool::new(false));
+            let result = Arc::new(AtomicU32::new(0));
+            let r = result.clone();
+            let t = spawn(WORKER, &done, move |ctx| {
+                r.store(
+                    SendMessageA(ctx, HWND::from_raw(w), WM_USER, 0, 0),
+                    Ordering::SeqCst,
+                );
+            });
+            wait_for_sent(ctx);
+            PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
+            wait_for(ctx, &done);
+            join(t);
+            assert_eq!(result.load(Ordering::SeqCst), 55);
+        },
+    );
+}
+
+/// QS_SENDMESSAGE is the receiving thread's alone: a notify the main thread sends to the
+/// worker's window doesn't show in the main thread's GetQueueStatus; and once the worker has
+/// run every sent message, both its QS_SENDMESSAGE bits are clear without a GetQueueStatus
+/// in between (Wine: server/queue.c send_message sets the receiver's bits; receive_message
+/// clear_queue_bits once its SEND_MESSAGE list is empty; msg.c 20725-20728).
+#[test]
+fn sent_bits_belong_to_the_receiver_and_clear_when_handled() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::sent_bits_belong_to_the_receiver_and_clear_when_handled"
+        ),
+        || {
+            watchdog(30);
+            crate::gil::first_thread();
+            let mut ctx = main_context();
+            let ctx = &mut ctx;
+            let log = log();
+            let hwnd = Arc::new(AtomicU32::new(0));
+            let go = Arc::new(AtomicBool::new(false));
+            let after = Arc::new(AtomicU32::new(u32::MAX));
+            let done = Arc::new(AtomicBool::new(false));
+            let (h, wl, g, a) = (hwnd.clone(), log.clone(), go.clone(), after.clone());
+            let t = spawn(WORKER, &done, move |ctx| {
+                install(&wl, |_, _, _| 0);
+                h.store(window(ctx), Ordering::SeqCst);
+                // (Sleep runs no sent message.)
+                wait_for(ctx, &g);
+                PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
+                a.store(GetQueueStatus(ctx, QS_SENDMESSAGE), Ordering::SeqCst);
+            });
+            let w = HWND::from_raw(wait_hwnd(ctx, &hwnd));
+            assert!(SendNotifyMessageA(ctx, w, WM_USER + 1, 3, 0));
+            assert!(
+                entries(&log).is_empty(),
+                "a notify to another thread ran at once"
+            );
+            assert_eq!(GetQueueStatus(ctx, QS_SENDMESSAGE), 0);
+            go.store(true, Ordering::SeqCst);
+            wait_for(ctx, &done);
+            join(t);
+            assert_eq!(entries(&log), vec![[WORKER, WM_USER + 1, 3, ISMEX_NOTIFY]]);
+            assert_eq!(after.load(Ordering::SeqCst), 0);
+        },
+    );
+}
+
+/// A window whose thread has ended (it outlived it): SendMessage returns 0 at once and
+/// SendNotifyMessage FALSE, nothing runs (Wine: process_message's is_exiting_thread).
+#[test]
+fn send_to_a_window_whose_thread_ended() {
+    in_own_process(
+        concat!(module_path!(), "::send_to_a_window_whose_thread_ended"),
+        || {
+            watchdog(30);
+            crate::gil::first_thread();
+            let mut ctx = main_context();
+            let ctx = &mut ctx;
+            let log = log();
+            install(&log, |_, _, _| 7);
+            let w = window(ctx);
+            // Thread 9 was never made (next_thread_id is 4): not alive.
+            super::state()
+                .windows
+                .borrow_mut()
+                .windows
+                .get_mut(&w)
+                .unwrap()
+                .tid = 9;
+            assert_eq!(SendMessageA(ctx, HWND::from_raw(w), WM_USER, 0, 0), 0);
+            assert!(!SendNotifyMessageA(ctx, HWND::from_raw(w), WM_USER, 0, 0));
+            assert!(entries(&log).is_empty());
+        },
+    );
+}
+
+/// The sender's kind travels with the message: SendMessageW of WM_CHAR '€' (U+20AC) from
+/// another thread reaches the window's ANSI procedure as the ANSI character (cp1252 0x80),
+/// as a same-thread SendMessageW does (Wine: WINPROC_CallProcWtoA map_wparam_char_WtoA).
+#[test]
+fn a_sent_message_keeps_its_kind() {
+    in_own_process(
+        concat!(module_path!(), "::a_sent_message_keeps_its_kind"),
+        || {
+            watchdog(30);
+            crate::gil::first_thread();
+            let mut ctx = main_context();
+            let ctx = &mut ctx;
+            const WM_CHAR: u32 = 0x102;
+            let chars = Arc::new(Mutex::new(Vec::new()));
+            let c = chars.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                    if a[1] == WM_CHAR {
+                        c.lock().unwrap().push((ctx.thread_id, a[2]));
+                    }
+                    ctx.cpu.regs.eax = u32::from(a[1] == WM_NCCREATE);
+                }))
+            });
+            let w = window(ctx);
+            let done = Arc::new(AtomicBool::new(false));
+            let t = spawn(WORKER, &done, move |ctx| {
+                SendMessageW(ctx, HWND::from_raw(w), WM_CHAR, 0x20ac, 0);
+            });
+            wait_for_sent(ctx);
+            PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
+            wait_for(ctx, &done);
+            join(t);
+            assert_eq!(*chars.lock().unwrap(), vec![(MAIN, 0x80)]);
+        },
+    );
+}
+
+/// SendMessageTimeout(SMTO_ABORTIFHUNG) to a thread that has had a sent message waiting
+/// and hasn't looked at its messages for over 5 seconds fails at once, ERROR_TIMEOUT, even
+/// with no timeout, and the message isn't queued (MS docs SMTO_ABORTIFHUNG; Wine:
+/// server/queue.c send_message's is_queue_hung, 5 s).
+#[test]
+fn abort_if_hung_fails_at_once() {
+    in_own_process(
+        concat!(module_path!(), "::abort_if_hung_fails_at_once"),
+        || {
+            watchdog(60);
+            crate::gil::first_thread();
+            let mut ctx = main_context();
+            let ctx = &mut ctx;
+            let log = log();
+            let hwnd = Arc::new(AtomicU32::new(0));
+            let go = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let (h, wl, g) = (hwnd.clone(), log.clone(), go.clone());
+            let t = spawn(WORKER, &done, move |ctx| {
+                install(&wl, |_, _, _| 1);
+                h.store(window(ctx), Ordering::SeqCst);
+                PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
+                // Hung: 6 s without a look at its messages, then it pumps until told.
+                for _ in 0..60 {
+                    crate::kernel32::Sleep(ctx, 100);
+                }
+                loop {
+                    PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
+                    if g.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    crate::kernel32::Sleep(ctx, 5);
+                }
+            });
+            let w = HWND::from_raw(wait_hwnd(ctx, &hwnd));
+            assert!(SendNotifyMessageA(ctx, w, WM_USER + 1, 0, 0));
+            for _ in 0..52 {
+                crate::kernel32::Sleep(ctx, 100);
+            }
+            assert!(!done.load(Ordering::SeqCst));
+            let r = SendMessageTimeoutA(ctx, w, WM_USER + 2, 0, 0, SMTO_ABORTIFHUNG, 0, RES);
+            assert_eq!((r, crate::kernel32::last_error()), (0, ERROR_TIMEOUT));
+            assert!(entries(&log).is_empty());
+            go.store(true, Ordering::SeqCst);
+            wait_for(ctx, &done);
+            join(t);
+            assert_eq!(entries(&log), vec![[WORKER, WM_USER + 1, 0, ISMEX_NOTIFY]]);
+        },
+    );
+}
