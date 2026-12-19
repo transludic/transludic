@@ -13,6 +13,9 @@ bitflags! {
     }
 }
 
+/// `repr(C)`: tc IR mode's compiled functions read and write st, st_top and control at fixed
+/// offsets from the CPU (tcir.rs).
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FPU {
     /// FPU ST0 through ST7 registers.

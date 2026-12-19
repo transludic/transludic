@@ -14,6 +14,11 @@
 //! `(kind << 32) | pc`. The entry switches to the block `Region::entries` names for it. A call
 //! pushes its return address itself and calls the callee's C entry (`resolve` names it; else
 //! `tcir_dispatch(ptr st, i32 target) -> i32`) on the same `%st`: no state is copied.
+//! **Their x87 and xmm state** lives in locals (`%vs`: xmm0-7 and the x87 top and control word at
+//! their ir.rs offsets; `%vst`: st[0..8]), so LLVM keeps the fixed-offset ones in registers
+//! across blocks: copied in from the runtime (`TC_FPU_*` from `%st`, xmm from
+//! `%st + @tcir_xmm_off`, runtime tcir.rs) at entry and after each call, and back before each
+//! call and exit (`vec_copy`). Only the registers the function uses (`vec_mask`). No mm.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -46,6 +51,8 @@ struct Lx<'a> {
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
     decls: Vec<String>,
+    /// tc: the vector and x87 state the function uses (`vec_mask`).
+    vmask: u32,
 }
 
 impl Lx<'_> {
@@ -65,29 +72,39 @@ impl Lx<'_> {
         let _ = writeln!(self.body, "{l}:");
         self.cur = l;
     }
+    /// The pointer and offset a state word is at: `%st`, or in tc functions the locals.
+    fn sbase(&self, off: u32) -> (&'static str, u32) {
+        match self.tc {
+            Some(_) => tc_base(off),
+            None => ("%st", off),
+        }
+    }
     fn store_state(&mut self, off: u32, val: &str) {
         self.n += 1;
         let p = format!("%b{}_s{}", self.bi, self.n);
+        let (base, off) = self.sbase(off);
         let _ = writeln!(
             self.body,
-            "  {p} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 {val}, ptr {p}, align 4, !tbaa !2"
+            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {off}\n  store i32 {val}, ptr {p}, align 4, !tbaa !2"
         );
     }
     /// A pointer to st(k) in the state struct (`{p}`): st[top + k], st[7] past the end.
     fn st_ptr(&mut self, k: u32, p: &str) {
         let top = self.load_state(S_FTOP);
+        let (base, bias) = self.sbase(S_ST);
         let _ = writeln!(
             self.body,
-            "  {p}a = add i32 {top}, {k}\n  {p}o = icmp uge i32 {p}a, 8\n  {p}i = select i1 {p}o, i32 7, i32 {p}a\n  {p}x = zext i32 {p}i to i64\n  {p}y = shl i64 {p}x, 3\n  {p}z = add i64 {p}y, {S_ST}\n  {p} = getelementptr inbounds i8, ptr %st, i64 {p}z"
+            "  {p}a = add i32 {top}, {k}\n  {p}o = icmp uge i32 {p}a, 8\n  {p}i = select i1 {p}o, i32 7, i32 {p}a\n  {p}x = zext i32 {p}i to i64\n  {p}y = shl i64 {p}x, 3\n  {p}z = add i64 {p}y, {bias}\n  {p} = getelementptr inbounds i8, ptr {base}, i64 {p}z"
         );
     }
 
     /// Push the double whose bits are `w` (ir::X87): nothing at top 0.
     fn x87_push(&mut self, w: &str, me: &str) {
         let top = self.load_state(S_FTOP);
+        let (base, bias) = self.sbase(S_ST);
         let _ = writeln!(
             self.body,
-            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {S_ST}\n  {me}p = getelementptr inbounds i8, ptr %st, i64 {me}z\n  {me}old = load i64, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, i64 {me}old, i64 {w}\n  store i64 {me}w, ptr {me}p, align 8"
+            "  {me}n0 = icmp eq i32 {top}, 0\n  {me}d = sub i32 {top}, 1\n  {me}t = select i1 {me}n0, i32 0, i32 {me}d\n  {me}x = zext i32 {me}t to i64\n  {me}y = shl i64 {me}x, 3\n  {me}z = add i64 {me}y, {bias}\n  {me}p = getelementptr inbounds i8, ptr {base}, i64 {me}z\n  {me}old = load i64, ptr {me}p, align 8\n  {me}w = select i1 {me}n0, i64 {me}old, i64 {w}\n  store i64 {me}w, ptr {me}p, align 8"
         );
         let t = format!("{me}t");
         self.store_state(S_FTOP, &t);
@@ -215,9 +232,10 @@ impl Lx<'_> {
             format!("%b{}_s{}", self.bi, self.n),
             format!("%b{}_l{}", self.bi, self.n),
         );
+        let (base, off) = self.sbase(off);
         let _ = writeln!(
             self.body,
-            "  {p} = getelementptr inbounds i8, ptr %st, i64 {off}\n  {v} = load i32, ptr {p}, align 4, !tbaa !2"
+            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {off}\n  {v} = load i32, ptr {p}, align 4, !tbaa !2"
         );
         v
     }
@@ -237,6 +255,8 @@ impl Lx<'_> {
         }
         if self.tc.is_some() {
             let pc = self.val(x.pc);
+            let tag = self.fresh("vo");
+            vec_copy(&mut self.body, self.vmask, false, &tag);
             self.ret_tc(x.kind, &pc);
             return;
         }
@@ -514,6 +534,12 @@ impl Lx<'_> {
             "  {me}sp = sub i32 {esp}, 4\n  {me}spz = zext i32 {me}sp to i64\n  {me}spp = getelementptr i8, ptr %mem, i64 {me}spz\n  store i32 {next}, ptr {me}spp, align 1, !tbaa !4"
         );
         self.store_state(param_off(6), &format!("{me}sp"));
+        vec_copy(
+            &mut self.body,
+            self.vmask,
+            false,
+            &format!("{}vo", &me[1..]),
+        );
         let t = self.val(c.exit.pc);
         let direct = match self.r.blocks[self.bi].ops.get(c.exit.pc as usize) {
             Some(Op::Const(k)) => self.tc.and_then(|f| f(*k)),
@@ -533,9 +559,11 @@ impl Lx<'_> {
             self.body,
             "  {me}r = call i32 @{callee}(ptr %st, i32 {t})\n  {me}c = icmp ne i32 {me}r, {next}\n  br i1 {me}c, label %{stop}, label %{go}"
         );
+        // Unwinding: the callee left the runtime's state as it should be; nothing to copy.
         self.label(stop);
         self.ret_tc(EXIT_RET, &format!("{me}r"));
         self.label(go);
+        vec_copy(&mut self.body, self.vmask, true, &format!("{}vi", &me[1..]));
         match c.cont {
             Some(cont) => {
                 let args = (0..NP as u32)
@@ -552,9 +580,104 @@ pub fn emit(out: &mut String, r: &Region) {
     emit_with(out, r, None, &mut Vec::new());
 }
 
-/// The state struct words tc's `%st` (the runtime CPU) has: the block parameters' only.
+/// The state words a tc function may touch: the block parameters' (in `%st`, the runtime CPU),
+/// xmm0-7 and the x87 stack and control word (in its locals, `tc_base`). Not mm0-7.
 fn tc_offset_ok(off: u32) -> bool {
     (0..NP as u32).any(|k| param_off(k) == off)
+        || (S_XMM..S_MM).contains(&off)
+        || off == S_FTOP
+        || off == S_FCW
+        || (S_ST..S_ST + 64).contains(&off)
+}
+
+/// The runtime CPU's x87 fields (runtime tcir.rs asserts them; native layout): st[0..8] as f64,
+/// st_top (a usize; its low 32 bits), control (u16).
+pub const TC_FPU_ST: u32 = 56;
+pub const TC_FPU_TOP: u32 = 120;
+pub const TC_FPU_CW: u32 = 130;
+/// `vec_mask`'s bit for the x87 state (bit r < 8: xmm r).
+pub const TC_X87: u32 = 1 << 16;
+
+/// Where a tc function keeps state word `off`: `%st` (the runtime CPU) for the GPRs and flags,
+/// its locals for the rest (`%vst`: st[0..8], `%vs`: the others at their ir.rs offsets).
+fn tc_base(off: u32) -> (&'static str, u32) {
+    if (S_ST..S_ST + 64).contains(&off) {
+        ("%vst", off - S_ST)
+    } else if off >= S_XMM {
+        ("%vs", off)
+    } else {
+        ("%st", off)
+    }
+}
+
+/// The vector and x87 state a tc function uses: bit r for xmm r, TC_X87 for the x87 stack.
+pub fn vec_mask(r: &Region) -> u32 {
+    let mut m = 0;
+    for op in r.blocks.iter().flat_map(|b| &b.ops) {
+        match op {
+            Op::LoadState(o) | Op::StoreState(o, _) if (S_XMM..S_MM).contains(o) => {
+                m |= 1 << ((o - S_XMM) / 16)
+            }
+            Op::LoadState(o) | Op::StoreState(o, _) if *o >= S_FTOP => m |= TC_X87,
+            Op::X87(_) => m |= TC_X87,
+            _ => {}
+        }
+    }
+    m
+}
+
+/// A tc function's vector and x87 state (`mask`) between the runtime and its locals: `into`
+/// the locals (entry, after a call), or back (before a call or exit). `tag` names the values.
+fn vec_copy(out: &mut String, mask: u32, into: bool, tag: &str) {
+    // (runtime base, runtime offset, local, local offset, runtime type)
+    let mut words: Vec<(&str, u32, &str, u32, &str)> = Vec::new();
+    if mask & TC_X87 != 0 {
+        words.push(("%st", TC_FPU_TOP, "%vs", S_FTOP, "i32"));
+        words.push(("%st", TC_FPU_CW, "%vs", S_FCW, "i16"));
+        for k in 0..8 {
+            words.push(("%st", TC_FPU_ST + 8 * k, "%vst", 8 * k, "i64"));
+        }
+    }
+    for r in (0..8).filter(|r| mask & 1 << r != 0) {
+        for l in 0..4 {
+            let o = 16 * r + 4 * l;
+            words.push(("%xmmb", o, "%vs", S_XMM + o, "i32"));
+        }
+    }
+    for (n, (rb, ro, lb, lo, ty)) in words.into_iter().enumerate() {
+        let (rp, lp, v) = (
+            format!("%{tag}_r{n}"),
+            format!("%{tag}_l{n}"),
+            format!("%{tag}_v{n}"),
+        );
+        let _ = writeln!(
+            out,
+            "  {rp} = getelementptr inbounds i8, ptr {rb}, i64 {ro}\n  {lp} = getelementptr inbounds i8, ptr {lb}, i64 {lo}"
+        );
+        // The control word is a u16 in the runtime, a word in the locals.
+        let (lty, wide, narrow) = match ty {
+            "i16" => ("i32", format!("%{tag}_w{n}"), format!("%{tag}_n{n}")),
+            _ => (ty, v.clone(), v.clone()),
+        };
+        let al = match ty {
+            "i16" => 2,
+            "i32" => 4,
+            _ => 8,
+        };
+        if into {
+            let _ = writeln!(out, "  {v} = load {ty}, ptr {rp}, align {al}, !tbaa !2");
+            if ty == "i16" {
+                let _ = writeln!(out, "  {wide} = zext i16 {v} to i32");
+            }
+            let _ = writeln!(out, "  store {lty} {wide}, ptr {lp}, align 4, !tbaa !2");
+        } else {
+            let _ = writeln!(out, "  {wide} = load {lty}, ptr {lp}, align 4, !tbaa !2");
+            if ty == "i16" {
+                let _ = writeln!(out, "  {narrow} = trunc i32 {wide} to i16");
+            }
+            let _ = writeln!(out, "  store {ty} {narrow}, ptr {rp}, align {al}, !tbaa !2");
+        }
+    }
 }
 
 /// Whether tc's flavour can take the region: no fallbacks, host calls, polls, x87 or vector
@@ -564,7 +687,7 @@ pub fn tc_check(r: &Region) -> Result<(), String> {
         for (i, op) in b.ops.iter().enumerate() {
             let polls = |t: &Target| matches!(t, Target::Block(e) if e.poll.is_some());
             let bad = match op {
-                Op::Fallback { .. } | Op::Ext { .. } | Op::X87(_) => true,
+                Op::Fallback { .. } | Op::Ext { .. } => true,
                 Op::LoadState(o) | Op::StoreState(o, _) => !tc_offset_ok(*o),
                 Op::BrIf(_, t) | Op::Br(t) => polls(t),
                 _ => false,
@@ -582,6 +705,9 @@ pub fn tc_check(r: &Region) -> Result<(), String> {
 pub fn module_tc(regions: &[&Region], resolve: &dyn Fn(u32) -> Option<String>) -> String {
     let mut s = String::from(HEADER);
     let mut decls = Vec::new();
+    if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
+        s += "@tcir_xmm_off = external global i64\n";
+    }
     for r in regions {
         emit_with(&mut s, r, Some(resolve), &mut decls);
     }
@@ -613,6 +739,20 @@ fn emit_with<'a>(
     }
     for s in 0..r.slots {
         let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
+    }
+    let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
+    if vmask != 0 {
+        let _ = writeln!(
+            entry,
+            "  %vs = alloca [{STATE_SIZE} x i8], align 16\n  %vst = alloca [64 x i8], align 8"
+        );
+        if vmask & 0xff != 0 {
+            let _ = writeln!(
+                entry,
+                "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+            );
+        }
+        vec_copy(&mut entry, vmask, true, "vin");
     }
     if r.entries.is_empty() {
         let _ = writeln!(entry, "  br label %b0");
@@ -659,6 +799,7 @@ fn emit_with<'a>(
             n: 0,
             tc,
             decls: std::mem::take(decls),
+            vmask,
         };
         lx.block();
         *decls = lx.decls;

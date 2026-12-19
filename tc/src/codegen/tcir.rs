@@ -80,17 +80,17 @@ pub struct Ir {
     pub unlowered: Vec<(u32, &'static str, Option<(u32, Mnemonic)>)>,
 }
 
-/// Whether `i` uses x87, MMX or SSE state (front.rs keeps those in the state struct, which in
-/// tc mode is the runtime's CPU: not there yet).
-fn vector_or_x87(i: &iced_x86::Instruction) -> bool {
-    let name = format!("{:?}", i.mnemonic());
-    name.starts_with('F')
-        || (0..i.op_count()).any(|k| {
-            i.op_kind(k) == iced_x86::OpKind::Register && {
-                let r = i.op_register(k);
-                r.is_xmm() || r.is_mm() || r.is_st()
-            }
-        })
+/// Whether `i` uses vector state IR mode doesn't take: MMX (front.rs's mm registers; llvm.rs
+/// keeps only xmm and the x87 stack in a tc function's locals), or SSE when Rust mode leaves it
+/// untranslated (no tc --sse in 32-bit code). x87 and translated SSE are lowered (llvm.rs
+/// vec_copy).
+fn vector_unsupported(i: &iced_x86::Instruction) -> bool {
+    (0..i.op_count()).any(|k| {
+        i.op_kind(k) == iced_x86::OpKind::Register && {
+            let r = i.op_register(k);
+            r.is_mm() || r.is_xmm() && !super::sse()
+        }
+    })
 }
 
 impl CodeGen<'_> {
@@ -125,8 +125,8 @@ impl CodeGen<'_> {
             }) {
                 return Err(("smc site", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
-            if let Some(i) = is.iter().find(|i| vector_or_x87(&i.iced)) {
-                return Err(("x87/vector", Some((i.ip.to_addr(), i.iced.mnemonic()))));
+            if let Some(i) = is.iter().find(|i| vector_unsupported(&i.iced)) {
+                return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
             let Some(last) = is.last() else { continue };
             if part.jump_targets.contains_key(&last.ip.to_addr()) {
@@ -158,8 +158,12 @@ impl CodeGen<'_> {
         let formed =
             front::tcfn::form(f.entry, &refs).map_err(|e| (e.why, Some((e.at, e.mnemonic))))?;
         let (r, st) = front::tcfn::lower(&formed);
-        if st.fallbacks != 0 || st.xmm != 0 {
+        if st.fallbacks != 0 {
             return Err(("fallback", None));
+        }
+        // mm0-7 (bits 8-15): not in llvm.rs's locals.
+        if st.xmm & 0xff00 != 0 {
+            return Err(("mmx", None));
         }
         llvm::tc_check(&r).map_err(|_| ("tc_check", None))?;
         ir::verify(&r).map_err(|_| ("verify", None))?;

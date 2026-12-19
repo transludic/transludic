@@ -569,3 +569,59 @@ fn tc_function_rejects() {
         (iced_x86::Mnemonic::Loop, "control flow")
     );
 }
+
+/// A tc function with x87 and one with SSE (llvm.rs vec_copy): their state is in locals
+/// (`%vs`, `%vst`), copied in from the runtime at entry and after the call, out before the call
+/// and the exit; xmm through `@tcir_xmm_off`.
+///   x87: 0x1000: fld dword [ebx] / fadd dword [ebx+4] / fstp dword [ebx+8] / call 0x1020
+///        0x100c: fld dword [ebx] / fstp dword [ebx+12] / ret
+///   SSE: 0x1000: movss xmm0, [ebx] / addss xmm0, xmm1 / movss [ebx+4], xmm0 / ret
+#[test]
+fn tc_function_vec() {
+    let resolve = |t: u32| (t == 0x1020).then(|| "tcc_1020".to_string());
+    let x87 = tc_blocks(&[
+        (
+            0x1000,
+            &[
+                0xd9, 0x03, 0xd8, 0x43, 0x04, 0xd9, 0x5b, 0x08, 0xe8, 0x13, 0, 0, 0,
+            ],
+        ),
+        (0x100d, &[0xd9, 0x03, 0xd9, 0x5b, 0x0c, 0xc3]),
+    ]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        x87.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    assert_eq!(llvm::vec_mask(&r), llvm::TC_X87);
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(ll.contains("%vst = alloca [64 x i8]"), "{ll}");
+    assert!(!ll.contains("tcir_xmm_off"), "{ll}");
+    // st[0..8] copied in at entry, out before the call and the exit, in after the call: 4 x 8.
+    assert!(ll.matches("load i64, ptr %").count() >= 16, "{ll}");
+    llc(&ll, "tc_function_x87");
+
+    let sse = tc_blocks(&[(
+        0x1000,
+        &[
+            0xf3, 0x0f, 0x10, 0x03, 0xf3, 0x0f, 0x58, 0xc1, 0xf3, 0x0f, 0x11, 0x43, 0x04, 0xc3,
+        ],
+    )]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        sse.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    assert_eq!(llvm::vec_mask(&r), 0b11);
+    let ll = llvm::module_tc(&[&r], &resolve);
+    assert!(ll.contains("@tcir_xmm_off = external global i64"), "{ll}");
+    assert!(
+        ll.contains("%xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"),
+        "{ll}"
+    );
+    llc(&ll, "tc_function_sse");
+}

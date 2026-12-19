@@ -19,6 +19,29 @@ const _: () = assert!(std::mem::offset_of!(CPU, regs) == 0);
 const _: () = assert!(std::mem::offset_of!(CPU, flags) == 52);
 const _: () = assert!(std::mem::size_of::<crate::Flags>() == 4);
 
+// The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
+// llvm.rs TC_FPU_*): st[0..8] as f64 bits, st_top's low 32 bits, the control word (u16).
+// Native only (a 64-bit usize st_top); wasm32 puts control elsewhere.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use crate::fpu::FPU;
+    use std::mem::offset_of;
+    assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st) == 56);
+    assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st_top) == 120);
+    assert!(offset_of!(CPU, fpu) + offset_of!(FPU, control) == 130);
+};
+
+/// The offset of `Context::cpu64.xmm` from `Context::cpu`: the compiled code's xmm0-7, which it
+/// copies into its own locals at entry and after calls and back before calls and exits
+/// (theseus-jit llvm.rs). Only programs with 32-bit SSE translated (tc --sse, the x64 feature)
+/// have functions that read it.
+#[cfg(feature = "x64")]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_xmm_off: u64 = (std::mem::offset_of!(Context, cpu64)
+    + std::mem::offset_of!(crate::machine::Cpu64, xmm)
+    - std::mem::offset_of!(Context, cpu)) as u64;
+
 /// A compiled function: (st, mem, entry) -> (exit kind << 32) | pc.
 pub type TFn = unsafe extern "C" fn(*mut u8, *mut u8, u32) -> u64;
 
