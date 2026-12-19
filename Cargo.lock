@@ -447,6 +447,7 @@ dependencies = [
  "console_error_panic_hook",
  "envvar",
  "js-sys",
+ "libc",
  "log",
  "logger",
  "sdl3-sys",
