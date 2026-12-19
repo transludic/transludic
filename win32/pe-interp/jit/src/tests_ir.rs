@@ -569,7 +569,6 @@ fn tc_function_rejects() {
     );
 }
 
-<<<<<<< HEAD
 /// A tc function with x87 and one with SSE (llvm.rs vec_copy): their state is in locals
 /// (`%vs`, `%vst`), copied in from the runtime at entry and after the call, out before the call
 /// and the exit; xmm through `@tcir_xmm_off`.
@@ -619,7 +618,8 @@ fn tc_function_vec() {
         "{ll}"
     );
     llc(&ll, "tc_function_sse");
-=======
+}
+
 /// A block whose last instruction ends at the top of the address space: its end wraps to 0, so
 /// it has no code range below 4 GiB and the region isn't formed (interpreted) rather than given a
 /// wrapped range (jit5-fixes; the 2208 class of bug).
@@ -784,5 +784,4 @@ fn front_wide_region_is_formed() {
     let bytes: u32 = f.ranges.iter().map(|r| r.1).sum();
     assert!(f.instrs.len() > front::MAX_INSTRS + front::MAX_INSTRS_PER_BLOCK);
     assert!(bytes > ((front::MAX_INSTRS + front::MAX_INSTRS_PER_BLOCK) * 15) as u32);
->>>>>>> tcir-fixes
 }
