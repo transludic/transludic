@@ -78,9 +78,9 @@ struct Entry {
     wide: Option<bool>,
     kind: Kind,
     state: State,
-    /// Nobody waits for the reply any more (the send timed out, or its sender ended): the
-    /// receiver still runs the message (Wine: result_timeout leaves it queued), and its reply
-    /// drops the entry.
+    /// Nobody waits for the reply any more (the send timed out while the receiver ran it, or
+    /// its sender ended): the receiver finishes it, and its reply drops the entry. (A send
+    /// that times out before the receiver took it is removed instead: Wine's result_timeout.)
     abandoned: bool,
 }
 
@@ -161,12 +161,34 @@ fn push(q: &mut Queues, e: Entry) {
     q.entries.push(e);
 }
 
+/// Thread `tid`'s sent queue is empty: its QS_SENDMESSAGE changed bit clears (Wine:
+/// server/queue.c remove_queue_message -> clear_queue_bits(QS_SENDMESSAGE)).
+fn clear_changed_if_empty(q: &mut Queues, tid: u32) {
+    if !q
+        .entries
+        .iter()
+        .any(|e| e.to == tid && e.state == State::Queued)
+    {
+        q.changed.retain(|&t| t != tid);
+    }
+}
+
 /// Whether a sent message waits for thread `tid` (QS_SENDMESSAGE's wake bit).
 pub(crate) fn waiting(tid: u32) -> bool {
     queues()
         .entries
         .iter()
         .any(|e| e.to == tid && e.state == State::Queued)
+}
+
+/// How many sent messages wait for thread `tid` (tests: a receiver waits until all arrived).
+#[cfg(test)]
+pub(crate) fn queued_for(tid: u32) -> usize {
+    queues()
+        .entries
+        .iter()
+        .filter(|e| e.to == tid && e.state == State::Queued)
+        .count()
 }
 
 /// QS_SENDMESSAGE's changed bit for thread `tid`.
@@ -193,6 +215,22 @@ fn hung(q: &Queues, tid: u32) -> bool {
             .iter()
             .find(|(t, _)| *t == tid)
             .is_some_and(|&(_, at)| now.wrapping_sub(at) > HUNG_MS)
+}
+
+/// Thread `tid` made its message queue (its first window): the queue counts as looked at
+/// from now, so a thread that never pumps becomes hung after HUNG_MS. Wine: server/window.c
+/// create_window -> init_thread_queue -> create_msg_queue (access_time = now).
+pub(crate) fn queue_created(tid: u32) {
+    let mut q = queues();
+    if !q.looked.iter().any(|(t, _)| *t == tid) {
+        note_looked(&mut q, tid);
+    }
+}
+
+/// Thread `tid` waits for its messages (MsgWaitForMultipleObjects, WaitMessage): it counts as
+/// looking at its queue. Wine: server/queue.c set_queue_mask (access_time = now).
+pub(crate) fn looked(tid: u32) {
+    note_looked(&mut queues(), tid);
 }
 
 fn note_looked(q: &mut Queues, tid: u32) {
@@ -293,18 +331,22 @@ pub(crate) fn send(
                 process(ctx);
             }
             None => {
-                // Timed out: the message stays queued for the receiver, its reply dropped.
+                // Timed out. Wine: server/queue.c result_timeout: a message the receiver hasn't
+                // taken yet is removed from its queue (remove_queue_message, which clears its
+                // QS_SENDMESSAGE bits once its sent list is empty), so it never runs; one it is
+                // running finishes, its reply dropped.
                 let mut q = queues();
                 if let Some(i) = q.entries.iter().position(|e| e.id == id) {
                     match q.entries.get(i).map(|e| e.state) {
-                        // (Replied just now, after the last look: dropped too.)
-                        Some(State::Replied(_) | State::Failed) => {
-                            q.entries.remove(i);
-                        }
-                        _ => {
+                        Some(State::Running) => {
                             if let Some(e) = q.entries.get_mut(i) {
                                 e.abandoned = true;
                             }
+                        }
+                        // Queued; or replied or failed just now, after the last look.
+                        _ => {
+                            q.entries.remove(i);
+                            clear_changed_if_empty(&mut q, to);
                         }
                     }
                 }
@@ -513,6 +555,73 @@ pub(crate) fn reply_message(result: u32) -> bool {
     });
     reply(id, result);
     true
+}
+
+/// Window `hwnd` was destroyed: the messages sent to it that its thread hasn't taken yet go.
+/// A send's sender gets 0 (FALSE, ERROR_ACCESS_DENIED), a SendMessageCallback's callback runs
+/// on its sender with result 0, a notify is dropped. One the thread is running goes on. Wine:
+/// server/window.c destroy_window -> server/queue.c queue_cleanup_window -> remove_queue_message
+/// -> free_message (store_message_result(result, 0, STATUS_ACCESS_DENIED), which queues a
+/// callback's result to its sender).
+pub(crate) fn window_destroyed(hwnd: u32) {
+    let mut wake_now = false;
+    {
+        let mut q = queues();
+        let mut results = Vec::new();
+        let mut receivers = Vec::new();
+        q.entries.retain_mut(|e| {
+            if e.hwnd != hwnd
+                || e.state != State::Queued
+                || matches!(e.kind, Kind::CallbackResult { .. })
+            {
+                return true;
+            }
+            receivers.push(e.to);
+            match e.kind {
+                Kind::Send if !e.abandoned => {
+                    e.state = State::Failed;
+                    wake_now = true;
+                    true
+                }
+                Kind::Callback { proc_, data } if !e.abandoned => {
+                    results.push((e.from, e.msg, proc_, data));
+                    false
+                }
+                _ => false,
+            }
+        });
+        for (from, msg, proc_, data) in results {
+            let id = q.next_id;
+            q.next_id = q.next_id.wrapping_add(1);
+            push(
+                &mut q,
+                Entry {
+                    id,
+                    from: 0,
+                    to: from,
+                    hwnd,
+                    msg,
+                    w: 0,
+                    l: 0,
+                    wide: None,
+                    kind: Kind::CallbackResult {
+                        proc_,
+                        data,
+                        result: 0,
+                    },
+                    state: State::Queued,
+                    abandoned: false,
+                },
+            );
+            wake_now = true;
+        }
+        for tid in receivers {
+            clear_changed_if_empty(&mut q, tid);
+        }
+    }
+    if wake_now {
+        wake();
+    }
 }
 
 /// Thread `tid` ended: what was sent to it fails (its senders get 0, Wine: msg_queue_destroy

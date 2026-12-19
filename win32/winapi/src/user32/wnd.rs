@@ -1048,6 +1048,7 @@ pub fn create_window_ex(
         let hwnd = ws.next_hwnd;
         // (Other processes' messages may reach it: kernel32 xproc.rs.)
         crate::kernel32::xproc::window_created(hwnd);
+        super::sent::queue_created(ctx.thread_id);
         ws.windows.insert(
             hwnd,
             WndInfo {
@@ -2803,6 +2804,7 @@ pub fn create_dialog(
         let hwnd = ws.next_hwnd;
         // (Other processes' messages may reach it: kernel32 xproc.rs.)
         crate::kernel32::xproc::window_created(hwnd);
+        super::sent::queue_created(ctx.thread_id);
         ws.windows.insert(
             hwnd,
             WndInfo {

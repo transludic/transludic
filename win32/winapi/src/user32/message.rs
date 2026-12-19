@@ -1873,6 +1873,8 @@ pub(crate) fn drop_window_messages(hwnd: u32) {
         .messages
         .retain(|m| m.msg.hwnd.to_raw() != hwnd);
     thread_messages().retain(|(_, m)| m.hwnd.to_raw() != hwnd);
+    // And the messages other threads sent it (Wine: queue_cleanup_window's SEND_MESSAGE list).
+    super::sent::window_destroyed(hwnd);
 }
 
 /// Queue the input the program synthesized (SendInput, keybd_event) now, from any thread (the

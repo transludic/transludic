@@ -38,8 +38,8 @@ const RES: u32 = 0x1_0a00;
 const MAIN: u32 = 1;
 const WORKER: u32 = 2;
 
-/// Ends the test process if it deadlocks.
-fn watchdog(secs: u64) {
+/// Ends the test process if it deadlocks (120 s: a loaded full run isn't read as one).
+pub(super) fn watchdog(secs: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(secs));
         eprintln!("deadlocked");
@@ -48,19 +48,19 @@ fn watchdog(secs: u64) {
 }
 
 /// (thread, message, wParam, InSendMessageEx) of each WM_USER+n the procedure ran.
-type Log = Arc<Mutex<Vec<[u32; 4]>>>;
+pub(super) type Log = Arc<Mutex<Vec<[u32; 4]>>>;
 
-fn log() -> Log {
+pub(super) fn log() -> Log {
     Arc::new(Mutex::new(Vec::new()))
 }
 
-fn entries(log: &Log) -> Vec<[u32; 4]> {
+pub(super) fn entries(log: &Log) -> Vec<[u32; 4]> {
     log.lock().unwrap().clone()
 }
 
 /// The window procedure on this host thread (ON_CALLBACK is per thread): WM_NCCREATE TRUE,
 /// other system messages 0, WM_USER+n logged and answered by `on_user(ctx, msg, wParam)`.
-fn install(log: &Log, on_user: impl Fn(&mut Context, u32, u32) -> u32 + 'static) {
+pub(super) fn install(log: &Log, on_user: impl Fn(&mut Context, u32, u32) -> u32 + 'static) {
     let log = log.clone();
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
@@ -84,7 +84,7 @@ fn cstr(ctx: &mut Context, at: u32, s: &str) -> u32 {
 }
 
 /// A hidden top-level window of the calling thread whose procedure is CALLBACK_4.
-fn window(ctx: &mut Context) -> u32 {
+pub(super) fn window(ctx: &mut Context) -> u32 {
     let name = cstr(ctx, STR, "SendMessageTest");
     let wcx: [u32; 12] = [48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 6, 0, name, 0];
     ctx.memory.write(WCX, wcx);
@@ -108,7 +108,7 @@ fn window(ctx: &mut Context) -> u32 {
     hwnd.to_raw()
 }
 
-fn main_context() -> Context {
+pub(super) fn main_context() -> Context {
     let mut ctx = context_of(0x20_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
@@ -119,7 +119,7 @@ fn main_context() -> Context {
 
 /// Start guest thread `tid` running `body` (with a context of its own); `done` is set when it
 /// returns.
-fn spawn(
+pub(super) fn spawn(
     tid: u32,
     done: &Arc<AtomicBool>,
     body: impl FnOnce(&mut Context) + Send + 'static,
@@ -137,7 +137,7 @@ fn spawn(
 }
 
 /// This thread lets the others run (Sleep, which runs no sent message) until `done`.
-fn wait_for(ctx: &mut Context, done: &AtomicBool) {
+pub(super) fn wait_for(ctx: &mut Context, done: &AtomicBool) {
     for _ in 0..2000 {
         if done.load(Ordering::SeqCst) {
             return;
@@ -148,7 +148,7 @@ fn wait_for(ctx: &mut Context, done: &AtomicBool) {
 }
 
 /// The window the other thread made, once it has.
-fn wait_hwnd(ctx: &mut Context, hwnd: &AtomicU32) -> u32 {
+pub(super) fn wait_hwnd(ctx: &mut Context, hwnd: &AtomicU32) -> u32 {
     for _ in 0..2000 {
         let h = hwnd.load(Ordering::SeqCst);
         if h != 0 {
@@ -159,12 +159,12 @@ fn wait_hwnd(ctx: &mut Context, hwnd: &AtomicU32) -> u32 {
     panic!("the other thread made no window");
 }
 
-fn join(t: std::thread::JoinHandle<()>) {
+pub(super) fn join(t: std::thread::JoinHandle<()>) {
     crate::gil::blocking(|| t.join().unwrap());
 }
 
 /// GetQueueStatus(QS_SENDMESSAGE) until a sent message has arrived (msg.c 20694-20701).
-fn wait_for_sent(ctx: &mut Context) {
+pub(super) fn wait_for_sent(ctx: &mut Context) {
     for _ in 0..2000 {
         if GetQueueStatus(ctx, QS_SENDMESSAGE) == (QS_SENDMESSAGE << 16) | QS_SENDMESSAGE {
             return;
@@ -217,7 +217,7 @@ fn send_waits_for_the_receivers_peek_turns() {
     in_own_process(
         concat!(module_path!(), "::send_waits_for_the_receivers_peek_turns"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             assert!(!crate::gil::parallel() && !crate::gil::deterministic());
             send_waits_for_the_receivers_peek();
@@ -233,7 +233,7 @@ fn send_waits_for_the_receivers_peek_parallel() {
             "::send_waits_for_the_receivers_peek_parallel"
         ),
         || {
-            watchdog(30);
+            watchdog(120);
             unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
             crate::gil::install();
             crate::gil::first_thread();
@@ -249,7 +249,7 @@ fn send_waits_for_the_receivers_peek_parked() {
     in_own_process(
         concat!(module_path!(), "::send_waits_for_the_receivers_peek_parked"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::tfork::enable();
             crate::gil::first_thread();
             assert!(crate::gil::deterministic());
@@ -266,7 +266,7 @@ fn get_message_runs_sent_before_posted() {
     in_own_process(
         concat!(module_path!(), "::get_message_runs_sent_before_posted"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -307,7 +307,7 @@ fn msg_wait_ends_for_a_send_without_running_it() {
             "::msg_wait_ends_for_a_send_without_running_it"
         ),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -355,7 +355,7 @@ fn reply_message_unblocks_the_sender_early() {
     in_own_process(
         concat!(module_path!(), "::reply_message_unblocks_the_sender_early"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -403,7 +403,7 @@ fn in_send_message_flags_per_kind() {
     in_own_process(
         concat!(module_path!(), "::in_send_message_flags_per_kind"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -489,14 +489,15 @@ fn log_callbacks() -> Callbacks {
 }
 
 /// SendMessageTimeout to a thread that doesn't look at its queue in time: FALSE, ERROR_TIMEOUT,
-/// the result not stored; the message stays queued and runs at the receiver's next look (Wine:
-/// server/queue.c result_timeout drops only the result).
+/// the result not stored; the message is taken off the receiver's queue and never runs (Wine:
+/// server/queue.c result_timeout removes a message not yet received; msg.c
+/// test_SendMessageTimeout 13497-13507 expects WmEmptySeq).
 #[test]
 fn send_message_timeout_times_out() {
     in_own_process(
         concat!(module_path!(), "::send_message_timeout_times_out"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -515,8 +516,12 @@ fn send_message_timeout_times_out() {
             join(t);
             assert_eq!(*outcome.lock().unwrap(), [0, ERROR_TIMEOUT, 0xdead]);
             assert!(entries(&log).is_empty());
+            // The timed-out message left the queue, and its QS_SENDMESSAGE bits with it
+            // (Wine: result_timeout -> remove_queue_message -> clear_queue_bits).
+            assert_eq!(GetQueueStatus(ctx, QS_SENDMESSAGE), 0);
+            // It never runs (msg.c test_SendMessageTimeout 13497-13507: WmEmptySeq).
             PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
-            assert_eq!(entries(&log), vec![[MAIN, WM_USER, 0, ISMEX_SEND]]);
+            assert!(entries(&log).is_empty(), "the timed-out send ran");
         },
     );
 }
@@ -529,7 +534,7 @@ fn receiver_that_ends_unblocks_the_sender() {
     in_own_process(
         concat!(module_path!(), "::receiver_that_ends_unblocks_the_sender"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -564,7 +569,7 @@ fn same_thread_send_is_a_direct_call() {
     in_own_process(
         concat!(module_path!(), "::same_thread_send_is_a_direct_call"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -607,7 +612,7 @@ fn a_waiting_sender_runs_sends_to_it() {
     in_own_process(
         concat!(module_path!(), "::a_waiting_sender_runs_sends_to_it"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -774,7 +779,7 @@ fn reply_message_result_wins_over_the_return() {
             "::reply_message_result_wins_over_the_return"
         ),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -815,21 +820,24 @@ fn sent_bits_belong_to_the_receiver_and_clear_when_handled() {
             "::sent_bits_belong_to_the_receiver_and_clear_when_handled"
         ),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
             let log = log();
             let hwnd = Arc::new(AtomicU32::new(0));
             let go = Arc::new(AtomicBool::new(false));
+            let before = Arc::new(AtomicU32::new(u32::MAX));
             let after = Arc::new(AtomicU32::new(u32::MAX));
             let done = Arc::new(AtomicBool::new(false));
             let (h, wl, g, a) = (hwnd.clone(), log.clone(), go.clone(), after.clone());
+            let b = before.clone();
             let t = spawn(WORKER, &done, move |ctx| {
                 install(&wl, |_, _, _| 0);
                 h.store(window(ctx), Ordering::SeqCst);
                 // (Sleep runs no sent message.)
                 wait_for(ctx, &g);
+                b.store(GetQueueStatus(ctx, QS_SENDMESSAGE), Ordering::SeqCst);
                 PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
                 a.store(GetQueueStatus(ctx, QS_SENDMESSAGE), Ordering::SeqCst);
             });
@@ -844,6 +852,12 @@ fn sent_bits_belong_to_the_receiver_and_clear_when_handled() {
             wait_for(ctx, &done);
             join(t);
             assert_eq!(entries(&log), vec![[WORKER, WM_USER + 1, 3, ISMEX_NOTIFY]]);
+            // The worker's own bits, wake and changed, while the notify waited (msg.c
+            // 20694-20701: MAKELONG(QS_SENDMESSAGE, QS_SENDMESSAGE)).
+            assert_eq!(
+                before.load(Ordering::SeqCst),
+                (QS_SENDMESSAGE << 16) | QS_SENDMESSAGE
+            );
             assert_eq!(after.load(Ordering::SeqCst), 0);
         },
     );
@@ -856,7 +870,7 @@ fn send_to_a_window_whose_thread_ended() {
     in_own_process(
         concat!(module_path!(), "::send_to_a_window_whose_thread_ended"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -871,8 +885,16 @@ fn send_to_a_window_whose_thread_ended() {
                 .get_mut(&w)
                 .unwrap()
                 .tid = 9;
-            assert_eq!(SendMessageA(ctx, HWND::from_raw(w), WM_USER, 0, 0), 0);
+            // Nothing is queued for the ended thread (the notify first: it doesn't wait).
             assert!(!SendNotifyMessageA(ctx, HWND::from_raw(w), WM_USER, 0, 0));
+            assert!(!super::sent::waiting(9), "queued for an ended thread");
+            // A send with a timeout returns at once, not by timing out.
+            crate::kernel32::set_last_error(0xdead);
+            let r = SendMessageTimeoutA(ctx, HWND::from_raw(w), WM_USER, 0, 0, 0, 5000, RES);
+            assert_eq!(r, 0);
+            assert_ne!(crate::kernel32::last_error(), ERROR_TIMEOUT);
+            assert!(!super::sent::waiting(9));
+            assert_eq!(SendMessageA(ctx, HWND::from_raw(w), WM_USER, 0, 0), 0);
             assert!(entries(&log).is_empty());
         },
     );
@@ -886,7 +908,7 @@ fn a_sent_message_keeps_its_kind() {
     in_own_process(
         concat!(module_path!(), "::a_sent_message_keeps_its_kind"),
         || {
-            watchdog(30);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;
@@ -924,7 +946,7 @@ fn abort_if_hung_fails_at_once() {
     in_own_process(
         concat!(module_path!(), "::abort_if_hung_fails_at_once"),
         || {
-            watchdog(60);
+            watchdog(120);
             crate::gil::first_thread();
             let mut ctx = main_context();
             let ctx = &mut ctx;

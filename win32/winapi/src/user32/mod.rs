@@ -201,6 +201,8 @@ mod tests_screen_coords;
 #[cfg(test)]
 mod tests_sendmessage;
 #[cfg(test)]
+mod tests_sendmessage_cleanup;
+#[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
 mod tests_set_parent;
