@@ -37,6 +37,7 @@ mod ffp_wgsl;
 #[allow(dead_code)]
 pub(crate) mod format;
 pub(crate) use format::fmt;
+pub(crate) mod cs;
 #[path = "backend.rs"]
 mod glbackend;
 // glsl, shader, wgsl and gltest are pub for win32/winapi_d3dx9's tests of d3dx9 effects' shaders
@@ -9685,6 +9686,8 @@ mod ffp_legacy_lighting_tests;
 mod fog_source_tests;
 #[cfg(test)]
 mod stateblock_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests_d3d9_cs;
 #[cfg(test)]
 mod tests_fog_caps;
 

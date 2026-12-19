@@ -144,6 +144,18 @@ pub(crate) fn pixel_wanted() -> Option<(u32, u32)> {
     *PIXEL_WANT.lock().unwrap()
 }
 
+/// Whether the script waits for a pixel now or will later (an until/tapuntil step to come):
+/// natively, frames are read back while it does (window.rs frame_pixels_wanted), so the wait
+/// sees every frame from its start.
+pub(crate) fn pixels_wanted_ahead() -> bool {
+    pixel_wanted().is_some()
+        || SCRIPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|s| s.steps.iter().any(|st| matches!(st, Step::Until { .. })))
+}
+
 /// The presented frame's color at the wanted pixel.
 pub(crate) fn pixel_seen(rgb: u32) {
     PIXEL_SEEN.store(

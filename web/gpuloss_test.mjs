@@ -404,5 +404,39 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   assert.equal(shown[0].id, "gpu-blocked");
   assert.match(shown[0].textContent, /turned off 3D graphics/);
 }
+// A device that can't hold (deusex-web issue 2212: headless Chrome lost each new WebGPU device within five
+// frames, 285 times in one run): more than MAX_LOSSES losses within LOSS_WINDOW_MS reload on the
+// fallback instead of making yet another device. Losses spread wider than the window don't, and
+// neither does a loss with no fallback to reload to (a WebGL context: the reload would come back on
+// WebGL and only throw the session away), which keeps recovering in place.
+{
+  const lossLoop = async (gapMs, what = "WebGPU device", fallback = { d3d9: "gl" }) => {
+    const e = env(), g = new GpuLoss(e), w = word();
+    g.attach(w);
+    let made = 0;
+    for (let i = 0; i <= GpuLoss.MAX_LOSSES && !e.reloaded.length; i++) {
+      // The new device is there at once; lost again (the program saw NOT_RESET, then LOST).
+      const done = g.lost(what, async () => (made++, true), fallback);
+      await flush();
+      await e.advance(gapMs);
+      Atomics.store(w, 0, DEVICE_LOST);
+      await e.advance(200);
+      await done;
+    }
+    return { e, made };
+  };
+  const fast = await lossLoop(150);
+  assert.equal(fast.made, GpuLoss.MAX_LOSSES, "no new device after MAX_LOSSES losses in the window");
+  assert.equal(fast.e.reloaded.length, 1);
+  assert.deepEqual(fast.e.reloaded[0].params, { d3d9: "gl" });
+  assert.ok(fast.e.logs.some((l) => /: reloading \(d3d9=gl\)/.test(l)), fast.e.logs.join("\n"));
+  const slow = await lossLoop(GpuLoss.LOSS_WINDOW_MS / GpuLoss.MAX_LOSSES + 1000);
+  assert.equal(slow.e.reloaded.length, 0, "losses spread past the window each recover in place");
+  assert.equal(slow.made, GpuLoss.MAX_LOSSES + 1);
+  const webgl = await lossLoop(150, "WebGL context", null);
+  assert.equal(webgl.e.reloaded.length, 0, "a loss with no fallback never reloads on the loss cap\n" + webgl.e.logs.join("\n"));
+  assert.equal(webgl.made, GpuLoss.MAX_LOSSES + 1, "each WebGL context loss recovers in place");
+}
+
 console.log("gpuloss_test: ok");
 process.exit(0);

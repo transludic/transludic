@@ -52,6 +52,23 @@ pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
 pub mod dos;
 pub mod interrupt;
+/// The compiled (JIT) region the thread is running, by its guest address; 0 outside one. While
+/// a region runs, the context's registers are still those it was entered with, so a crash
+/// report names the region (deusex-web issue 2208: a guest-range fault in compiled code).
+pub mod jit_region {
+    use std::cell::Cell;
+    thread_local! {
+        static PC: Cell<u32> = const { Cell::new(0) };
+    }
+    #[inline(always)]
+    pub fn set(pc: u32) {
+        PC.with(|c| c.set(pc));
+    }
+    /// Allocates nothing and takes no lock (a signal handler reads it).
+    pub fn get() -> u32 {
+        PC.with(|c| c.get())
+    }
+}
 pub use interrupt::max_depth;
 
 pub use exe::{
@@ -263,6 +280,24 @@ static TSC: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 #[inline]
 pub fn tsc_resync() {
     TSC_LAST.with(|c| c.set((0, c.get().1)));
+}
+
+thread_local! {
+    static YIELDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread let other guest threads run (winapi's gil gave up the turn or the lock): they
+/// may have written any guest memory meanwhile.
+#[inline]
+pub fn note_yield() {
+    YIELDS.set(YIELDS.get().wrapping_add(1));
+}
+
+/// How often this thread has let other guest threads run (`note_yield`): unchanged across a
+/// builtin, no other guest thread ran during it.
+#[inline]
+pub fn yields() -> u64 {
+    YIELDS.get()
 }
 
 pub fn set_tsc_source(f: fn() -> u64) {
