@@ -750,14 +750,23 @@ fn shared_access(module: &crate::Module, i: &iced_x86::Instruction) -> bool {
     !in_image || m.writable.iter().any(|r| r.contains(&at))
 }
 
-/// TC_LOOP_BARRIER=1: a compiler barrier at every loop head (see gen_block), which guest
-/// threads in parallel need so a spin on guest memory rereads it. Off by default: the barrier
+/// TC_LOOP_BARRIER: a compiler barrier at every loop head (see gen_block), which guest threads
+/// in parallel need so a spin on guest memory rereads it. =1 on, =0 off; unset, it follows an
+/// explicit TC_ATOMICS=1 (as before the TC_ATOMICS default) and is otherwise off: the barrier
 /// keeps LLVM from vectorizing heap-touching loops (PARALLEL.md, the cost of ordered plain
 /// accesses: pal_span 24x slower without vectorization), and no Turn-mode A/B has measured it
-/// yet (issue 2011 review).
-fn loop_barriers() -> bool {
+/// yet (issue 2011 review). A module without barriers never notes atomic locks (gen_init).
+pub(crate) fn loop_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::LOOP_BARRIER_TEST.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TC_LOOP_BARRIER").as_deref() == Ok("1"))
+    *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => std::env::var("TC_ATOMICS").as_deref() == Ok("1"),
+    })
 }
 
 // ---------------------------------------------------------------------------------------

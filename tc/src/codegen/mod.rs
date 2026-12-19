@@ -199,8 +199,8 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
 /// instruction is a locked one on the CPU the game was made for (Intel SDM vol. 3A 9.1.2.2).
 /// Windows modules only: DOS ones (real mode and flat) keep the plain instruction whatever the
 /// setting (CodeGen::atomics_on). The loop barriers that parallel threads also need are a
-/// separate opt-in, TC_LOOP_BARRIER=1 (func.rs loop_barriers), until a Turn-mode A/B shows
-/// what they cost.
+/// separate opt-in (TC_LOOP_BARRIER=1, or an explicit TC_ATOMICS=1: func.rs loop_barriers)
+/// until a Turn-mode A/B shows what they cost; only a module with both notes atomic locks.
 fn atomics() -> bool {
     #[cfg(test)]
     if let Some(on) = ATOMICS_TEST.get() {
@@ -214,6 +214,8 @@ fn atomics() -> bool {
 thread_local! {
     /// Tests: TC_ATOMICS for this thread's code generation (Some), whatever the environment.
     pub(super) static ATOMICS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: TC_LOOP_BARRIER for this thread's code generation (Some), whatever the environment.
+    pub(super) static LOOP_BARRIER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Translating a flat DOS module (Module::is_flat_dos): segment registers are selectors whose
@@ -1323,9 +1325,11 @@ impl<'a> CodeGen<'a> {
         // module says so, and winapi keeps its threads taking turns (issue 2186). With it the
         // module says that instead: guest threads run in parallel by default only when every
         // module did (issue 2011), so one translated before either note existed counts as plain.
-        if self.atomics_on() {
+        // Atomic locks without loop barriers note neither: a spin loop can still keep its load
+        // out of the loop, so such a module must not make parallel threads the default.
+        if self.atomics_on() && func::loop_barriers() {
             self.line("runtime::interrupt::note_atomic_locks(env!(\"CARGO_PKG_NAME\"));");
-        } else {
+        } else if !self.atomics_on() {
             self.line("runtime::interrupt::note_plain_locks(env!(\"CARGO_PKG_NAME\"));");
         }
         if self.functions && coverage::on() {
