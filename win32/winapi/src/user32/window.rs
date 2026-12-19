@@ -123,6 +123,22 @@ impl Window {
             .any(|&w| w == 0 || super::wnd::root_window(w) == host)
     }
 
+    /// A frame rendered elsewhere was presented but not read back (`present_unread`): it counts
+    /// as `show_pixels` counts one, with nothing to dump or show.
+    fn count_unread_frame(&mut self) {
+        if self.width == 0 || self.height == 0 || self.pixels.is_none() {
+            return;
+        }
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "THESEUS_HEADLESS: a Direct3D/OpenGL frame nothing looks at (no THESEUS_SHOT_DIR dump, script pixel wait, bot or THESEUS_FRAME_STATS) isn't read back into the window's pixels; GDI reads of the window see the last one that was"
+        );
+        warn_missed_shot("on a present that wasn't read back: no file written");
+        dump_frame(self.width, self.height, || None);
+        crate::idle::progress(crate::idle::Progress::Frame);
+    }
+
     /// Show the window's pixels: GDI's, or a frame rendered elsewhere (present_rgba_bottom_up,
     /// natively), which is the screen's content even over a DirectDraw primary.
     fn show_pixels(&mut self, ctx: &mut Context) {
@@ -132,6 +148,11 @@ impl Window {
         let Some(pixels) = self.pixels else { return };
         let stride = self.width * 4;
         let pixels = &mut ctx.memory[pixels..][..(self.height * stride) as usize];
+        if STALE_3D.load(std::sync::atomic::Ordering::Relaxed) {
+            warn_missed_shot(
+                "on a show of an older 3D frame than the last presented (not read back): the dump is stale",
+            );
+        }
         dump_frame(self.width, self.height, || Some((&*pixels).into()));
         let surface = self
             .surface
@@ -284,6 +305,7 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
         let dst = pixels + y * 4 * window.width;
         ctx.memory[dst..][..stride].copy_from_slice(src);
     }
+    STALE_3D.store(false, std::sync::atomic::Ordering::Relaxed);
     window.show_pixels(ctx);
 }
 
@@ -299,6 +321,116 @@ fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
     if let Some([r, g, b, ..]) = at.and_then(|i| pixels.get(i..)) {
         super::script::pixel_seen(u32::from(*r) << 16 | u32::from(*g) << 8 | u32::from(*b));
     }
+}
+
+/// THESEUS_SHOT_DIR dumps every THESEUS_SHOT_EVERY-th frame (default 250).
+fn shot_every() -> u64 {
+    envvar::var("THESEUS_SHOT_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250)
+}
+
+/// Whether frame `n` is one THESEUS_SHOT_DIR dumps.
+fn is_shot(n: u64) -> bool {
+    n.checked_rem(shot_every()) == Some(0)
+}
+
+/// Whether any frame in `span` is one THESEUS_SHOT_DIR dumps (without walking a long span).
+fn shot_in(span: std::ops::RangeInclusive<u64>) -> bool {
+    let (from, to) = span.into_inner();
+    let every = shot_every();
+    let Some(r) = from.checked_rem(every) else {
+        return false;
+    };
+    let first = match r {
+        0 => Some(from),
+        r => every.checked_sub(r).and_then(|k| from.checked_add(k)),
+    };
+    first.is_some_and(|f| f <= to)
+}
+
+/// FRAMES at frame_pixels_wanted's last THESEUS_SHOT_DIR decision (u64::MAX: none yet).
+pub(super) static LAST_DECIDED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The frames (FRAMES values) a frame presented while FRAMES is `n` may be shown as, the
+/// decision before at FRAMES `last`. Each present counts a frame, and so does each GDI show
+/// between presents (OpenGL: ReleaseDC, the message wait's flushes; Window::flush), so the
+/// frames from one present to the next are `d = n - last` (1 with none between): this frame
+/// is shown at the next present, about n + d, and by the shows up to the one after, n + 2d
+/// (n..=n + 2d; with d = 1, a frame of margin past n + 1). Review of issue 2200: a fixed
+/// n..=n + 2 missed shots once GDI shows interleaved with OpenGL presents.
+pub(super) fn shown_span(n: u64, last: u64) -> std::ops::RangeInclusive<u64> {
+    let d = n.checked_sub(last).filter(|&d| d > 0).unwrap_or(1);
+    n..=n.saturating_add(d.saturating_mul(2))
+}
+
+/// THESEUS_SHOT_DIR dumps that showed nothing new (each warned): due on a present that wasn't
+/// read back, which writes no file, or on a GDI show of an older 3D frame than the one last
+/// presented. frame_pixels_wanted's span should leave none.
+pub(super) static SHOTS_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Headless: the window's pixels hold an older 3D frame than the one last presented
+/// (`present_unread` sets it, `present_rgba_bottom_up` clears it).
+static STALE_3D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A THESEUS_SHOT_DIR dump due at the frame about to be counted lands on `what`: warn, as a
+/// missed shot (SHOTS_MISSED).
+fn warn_missed_shot(what: &str) {
+    let n = super::script::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    if envvar::var_os("THESEUS_SHOT_DIR").is_none() || !is_shot(n) {
+        return;
+    }
+    SHOTS_MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    log::warn!(
+        "THESEUS_SHOT_DIR: frame {n} is due {what} (issue 2200: frame_pixels_wanted didn't see it coming)"
+    );
+}
+
+/// THESEUS_FRAME_STATS=1: every frame's share of near-white and of black pixels, logged when
+/// most of it is white (looking for flashes).
+fn frame_stats() -> bool {
+    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STATS.get_or_init(|| envvar::var_os("THESEUS_FRAME_STATS").is_some())
+}
+
+/// Natively, at a present whose frame is read back a frame late (opengl32 render.rs
+/// read_frame_late): whether its pixels will be wanted when it is shown, at the next present.
+/// Always with a window to show them in. Headless (THESEUS_HEADLESS: the host makes no window
+/// and shows nothing), only for what looks at them: the test bots, THESEUS_FRAME_STATS, a
+/// THESEUS_INPUT script that waits or will wait for a pixel, and THESEUS_SHOT_DIR's dumps. A
+/// frame presented now is shown as frame FRAMES (the first) or FRAMES + 1; one more frame of
+/// margin covers a frame shown elsewhere meanwhile (GDI, DirectDraw), however many each
+/// present has had (`shown_span`). Issue 2200: reading back and copying every frame headless
+/// cost Crysis 10-15% of its main thread.
+pub(crate) fn frame_pixels_wanted() -> bool {
+    if !host::env_var("THESEUS_HEADLESS").is_some_and(|v| !v.is_empty())
+        || crate::bot::on()
+        || frame_stats()
+        || super::script::pixels_wanted_ahead()
+    {
+        return true;
+    }
+    if envvar::var_os("THESEUS_SHOT_DIR").is_none() {
+        return false;
+    }
+    let n = super::script::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let last = LAST_DECIDED.swap(n, std::sync::atomic::Ordering::Relaxed);
+    shot_in(shown_span(n, last))
+}
+
+/// A frame presented natively but not read back (`frame_pixels_wanted` said no): counted as
+/// `present_rgba_bottom_up` counts one (THESEUS_EXIT_AFTER_FRAMES, the script's frame steps,
+/// the idle detector), without its pixels. Only headless, where nothing is shown: the window's
+/// pixels keep the last frame read back, which GDI reads of the window see (faked).
+pub fn present_unread(ctx: &mut Context) {
+    let w = state().window.borrow();
+    let Some(window) = w.as_ref() else { return };
+    let mut window = window.borrow_mut();
+    window.ensure_pixels(ctx);
+    STALE_3D.store(true, std::sync::atomic::Ordering::Relaxed);
+    window.count_unread_frame();
 }
 
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
@@ -341,15 +473,8 @@ pub(crate) fn dump_frame<'a>(
         return;
     }
     let dir = envvar::var("THESEUS_SHOT_DIR").ok();
-    let every = envvar::var("THESEUS_SHOT_EVERY")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(250);
-    let shot = dir.is_some() && n % every == 0;
-    // THESEUS_FRAME_STATS=1: every frame's share of near-white and of black pixels, logged when
-    // most of it is white (looking for flashes).
-    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let stats = *STATS.get_or_init(|| envvar::var_os("THESEUS_FRAME_STATS").is_some());
+    let shot = dir.is_some() && is_shot(n);
+    let stats = frame_stats();
     if !shot && probe.is_none() && !stats {
         return;
     }
