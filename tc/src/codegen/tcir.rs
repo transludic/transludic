@@ -259,7 +259,7 @@ impl CodeGen<'_> {
 }
 
 /// The generated crate's build.rs in IR mode.
-const BUILD_RS: &str = r#"// Written by tc (IR mode; deusex-web traces/jit-NOTES.md "tc IR v1"): compiles ir/*.ll with
+const BUILD_RS: &str = r#"// Written by tc (IR mode): compiles ir/*.ll with
 // rustup's llvm-tools (opt -O2, llc -O2; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel, and links them as a static library.
 use std::path::{Path, PathBuf};
