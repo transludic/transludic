@@ -131,3 +131,61 @@ fn locked_buffer_goes_only_to_a_draw_reading_it() {
     assert!(st.objects.get(&0x100).unwrap().locked.is_empty());
     RECORD.set(false);
 }
+
+/// Memory an object gets after the replica first had it (made on first use, by a Lock with
+/// D3DLOCK_READONLY that marks nothing dirty) goes whole to the next delta: the replica's
+/// copy was of no memory (CS on: Wine's add_dirty_rect_test drew a managed texture filled
+/// under a read-only lock white).
+#[test]
+fn memory_made_after_the_object_was_sent_goes_whole() {
+    let mut st = state();
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    st.objects.insert(
+        0x100,
+        Object {
+            size: 4,
+            ..Object::default()
+        },
+    );
+    r.apply(m.diff(&mut st, &no_mem));
+    assert!(r.st.objects.get(&0x100).is_some());
+    assert_eq!(r.shadow.bytes(0x5000, 4), None);
+    // object_data's memory, written under a read-only lock: not dirty, no locked range.
+    let o = st.objects.get_mut(&0x100).unwrap();
+    o.data = 0x5000;
+    o.dirty = false;
+    r.apply(m.diff(&mut st, &|_, _| Some(vec![7, 7, 7, 7])));
+    assert_eq!(r.shadow.bytes(0x5000, 4), Some(&[7u8, 7, 7, 7][..]));
+    // Unchanged since: nothing more goes (no whole copy every delta).
+    st.objects.get_mut(&0x100).unwrap();
+    r.apply(m.diff(&mut st, &|_, _| Some(vec![8, 8, 8, 8])));
+    assert_eq!(r.shadow.bytes(0x5000, 4), Some(&[7u8, 7, 7, 7][..]));
+    RECORD.set(false);
+}
+
+/// A draw's vertex range past its buffer's copy (a NumVertices beyond the buffer, Wine's
+/// test_sysmem_draw) gets the copy up to the buffer's end, not nothing; a range starting
+/// outside every copy still gets nothing.
+#[test]
+fn vertex_range_past_the_buffer_is_cut_at_its_end() {
+    let mut st = state();
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    st.objects.insert(
+        0x100,
+        Object {
+            data: 0x5000,
+            size: 8,
+            ..Object::default()
+        },
+    );
+    r.apply(m.diff(&mut st, &|_, _| Some(vec![1, 2, 3, 4, 5, 6, 7, 8])));
+    assert_eq!(r.shadow.bytes(0x5004, 8), None);
+    assert_eq!(r.shadow.bytes_upto(0x5004, 8), Some(&[5u8, 6, 7, 8][..]));
+    assert_eq!(r.shadow.bytes_upto(0x5002, 2), Some(&[3u8, 4][..]));
+    assert_eq!(r.shadow.bytes_upto(0x5008, 4), None);
+    let gx = super::glbackend::Gx::shadow(0, &r.shadow);
+    assert_eq!(gx.vertex_bytes(0x5004, 8), Some(&[5u8, 6, 7, 8][..]));
+    RECORD.set(false);
+}

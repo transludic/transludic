@@ -2131,7 +2131,7 @@ impl Backend {
                     // draws copy from the program's pointer, which faults past the memory. A
                     // range past the guest memory (a StartVertex or count of the program's)
                     // skips the draw instead of slicing past the memory.
-                    let Some(bytes) = gx.bytes(start, len) else {
+                    let Some(bytes) = gx.vertex_bytes(start, len) else {
                         log::warn!(
                             "d3d9: draw skipped: stream {} vertices {start:#x}+{len:#x} aren't guest memory",
                             e.stream
@@ -2143,7 +2143,7 @@ impl Backend {
                         gl.bind_buffer(ARRAY_BUFFER, Some(self.vbufs[e.stream as usize & 15]));
                         gl.buffer_data_u8_slice(ARRAY_BUFFER, bytes, STREAM_DRAW);
                     }
-                    uploaded_bytes += len;
+                    uploaded_bytes += bytes.len();
                     uploaded.insert(e.stream, (start, stride));
                     (start, stride)
                 }
@@ -3127,6 +3127,31 @@ impl<'a> Gx<'a> {
             );
         }
         b
+    }
+
+    /// A draw's vertices first..first+count of a stream at `addr`: as `bytes`, but from the
+    /// copies a range running past its buffer's end is cut at that end. NumVertices is a hint
+    /// that may reach past the buffer (Wine's test_sysmem_draw: BaseVertexIndex 4 and 5
+    /// vertices of an 8-vertex buffer) while the indices read only vertices it holds; the
+    /// flag-off draw reads the guest memory after the buffer instead.
+    pub fn vertex_bytes(&self, addr: u32, len: usize) -> Option<&'a [u8]> {
+        if self.mem.is_some() {
+            return self.bytes(addr, len);
+        }
+        let shadow = self.shadow?;
+        if let Some(b) = shadow.bytes(addr, len) {
+            return Some(b);
+        }
+        let b = shadow.bytes_upto(addr, len);
+        if b.is_some() {
+            crate::faked::faked!(
+                kind: "flag",
+                "d3d9",
+                "THESEUS_D3D9_CS: a deferred draw's vertex range ran past its buffer's copy; the GL buffer gets the bytes up to the buffer's end (flag off: the guest memory after it)"
+            );
+            return b;
+        }
+        self.bytes(addr, len)
     }
 }
 

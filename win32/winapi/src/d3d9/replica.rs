@@ -177,6 +177,22 @@ impl Shadow {
         }
         None
     }
+    /// As `bytes`, but a range running past the end of the copy holding `addr` is cut at that
+    /// end (None if no copy holds `addr`).
+    pub fn bytes_upto(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        if let Some(b) = self.bytes(addr, len) {
+            return Some(b);
+        }
+        for (&(base, obj), _) in self.by_addr.range(..=(addr, u32::MAX)).rev().take(8) {
+            if let Some((_, b)) = self.objs.get(&obj)
+                && let Some(p) = b.get(addr.wrapping_sub(base) as usize..)
+                && !p.is_empty()
+            {
+                return Some(&p[..p.len().min(len)]);
+            }
+        }
+        None
+    }
     fn drop_obj(&mut self, obj: u32) {
         if let Some((base, _)) = self.objs.remove(&obj) {
             self.by_addr.remove(&(base, obj));
@@ -217,7 +233,8 @@ pub struct Replica {
 #[derive(Default)]
 pub struct Mirror {
     last: State,
-    known: std::collections::HashSet<u32>,
+    /// The objects the replica has, with the data address its copy is of (0: none yet).
+    known: HashMap<u32, u32>,
     /// The `Objects::epoch` of the State last diffed (0: none yet).
     epoch: u64,
 }
@@ -375,7 +392,7 @@ impl Mirror {
         synced!(each);
         let objs = &mut st.objects;
         for k in std::mem::take(&mut objs.gone) {
-            if self.known.remove(&k) {
+            if self.known.remove(&k).is_some() {
                 d.gone.push(k);
             }
         }
@@ -393,7 +410,11 @@ impl Mirror {
                     continue;
                 }
             }
-            let new = self.known.insert(k);
+            // New to the replica, or its memory came or moved since it was sent: memory made
+            // on first use (a first Lock with D3DLOCK_READONLY marks nothing dirty, and Wine's
+            // add_dirty_rect_test fills a managed texture so, then draws it) or a dropped copy
+            // restored. The replica's copy then is of the old address or none.
+            let new = self.known.insert(k, o.data) != Some(o.data);
             if o.data != 0 && o.size != 0 {
                 let mut put = |off: u32, len: u32| {
                     let len = len.min(o.size.saturating_sub(off));
