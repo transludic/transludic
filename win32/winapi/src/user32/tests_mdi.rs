@@ -234,3 +234,31 @@ fn mdi_child_needs_an_mdi_client() {
         },
     );
 }
+
+/// Wine: dlls/user32/mdi.c MDI_CalcDefaultChildPos (lines 235-257), its INT arithmetic: nstagger
+/// = height / (3 * spacing); size = client - nstagger * spacing; position = spacing *
+/// (total % (nstagger + 1)). Expected values worked from that formula; out-of-range values wrap
+/// as Wine's 32-bit int arithmetic does on x86 (and a zero divisor gives 0, not a fault).
+#[test]
+fn mdi_default_child_pos_staggers_as_wine() {
+    use super::mdi::stagger_pos;
+    // spacing 21 (e.g. SM_CYCAPTION 19 + SM_CYFRAME 3 - 1), client 600x400: nstagger 400/63 = 6.
+    assert_eq!(stagger_pos(21, 600, 400, 0), [0, 0, 474, 274]);
+    assert_eq!(stagger_pos(21, 600, 400, 3), [63, 63, 474, 274]);
+    // total wraps at nstagger + 1 = 7.
+    assert_eq!(stagger_pos(21, 600, 400, 8), [21, 21, 474, 274]);
+    // A client lower than 3 * spacing: no stagger, the whole client.
+    assert_eq!(stagger_pos(21, 100, 50, 5), [0, 0, 100, 50]);
+    // Extreme values wrap (no panic): width i32::MIN + 5 minus 1 * 21.
+    assert_eq!(
+        stagger_pos(21, i32::MIN + 5, 63, 1),
+        [21, 21, i32::MAX - 15, 42]
+    );
+    // A degenerate spacing of 0: the divisor is 0, no stagger.
+    assert_eq!(stagger_pos(0, 10, 10, 3), [0, 0, 10, 10]);
+    // i32::MAX spacing: 3 * spacing wraps to i32::MAX - 2 (as Wine's int multiply).
+    assert_eq!(
+        stagger_pos(i32::MAX, 10, i32::MAX, 1),
+        [i32::MAX, i32::MAX, 10i32.wrapping_sub(i32::MAX), 0]
+    );
+}

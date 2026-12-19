@@ -1196,7 +1196,7 @@ pub(crate) fn create_window_ex_plain(
         }
     }
     let saved_esp = ctx.cpu.regs.esp;
-    let cs = (saved_esp - 0x40) & !0xf;
+    let cs = saved_esp.wrapping_sub(0x40) & !0xf;
     ctx.cpu.regs.esp = cs;
     for (i, v) in [
         param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, cs_style, name,
@@ -1205,7 +1205,8 @@ pub(crate) fn create_window_ex_plain(
     .iter()
     .enumerate()
     {
-        ctx.memory.write::<u32>(cs + 4 * i as u32, *v);
+        ctx.memory
+            .write::<u32>(cs.wrapping_add((i as u32).wrapping_mul(4)), *v);
     }
     let ok = send_message(ctx, hwnd, WM_NCCREATE, 0, cs) != 0;
     state().windows.borrow_mut().creating_title = None;

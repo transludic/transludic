@@ -331,7 +331,7 @@ fn get_window(ctx: &mut Context, client: u32, hwnd: u32, next: bool, mask: u32) 
     let at = list.iter().position(|&c| c == hwnd);
     let (after, before) = match at {
         Some(i) => (
-            list.get(i + 1..).unwrap_or_default(),
+            list.get(i.saturating_add(1)..).unwrap_or_default(),
             list.get(..i).unwrap_or_default(),
         ),
         None => (&[][..], list.as_slice()),
@@ -464,9 +464,11 @@ fn refresh_menu(ctx: &mut Context, client: u32) -> u32 {
             // (Visio expects the separator's id to be 0: Wine's comment.)
             super::menu::insert_item(menu, u32::MAX, MF_SEPARATOR | MF_BYPOSITION, 0, None);
         }
-        visible += 1;
+        // UINT and WCHAR in Wine (MDI_RefreshMenu): wrapping (bounded by MORE_WINDOWS_LIMIT).
+        visible = visible.wrapping_add(1);
         super::SetWindowLongW(ctx, h(child), GWLP_ID, id);
-        let mut text: Vec<u16> = vec![u16::from(b'&'), u16::from(b'0') + visible as u16, 32];
+        let digit = u16::from(b'0').wrapping_add(visible as u16);
+        let mut text: Vec<u16> = vec![u16::from(b'&'), digit, 32];
         text.extend(window_text(child).into_iter().take(MAX_TITLE_LENGTH - 4));
         super::menu::insert_item(menu, u32::MAX, MF_STRING | MF_BYPOSITION, id, Some(text));
         if child == ci.active {
@@ -610,7 +612,7 @@ fn update_frame_text(
                 .copied()
                 .take(MAX_TITLE_LENGTH - 1)
                 .collect();
-            if ci.maximized != 0 && frame_title.len() + 6 < MAX_TITLE_LENGTH {
+            if ci.maximized != 0 && frame_title.len().saturating_add(6) < MAX_TITLE_LENGTH {
                 let child = window_text(ci.active);
                 if !child.is_empty() {
                     let room = MAX_TITLE_LENGTH.saturating_sub(frame_title.len() + 6);
@@ -672,14 +674,25 @@ fn default_child_pos(ctx: &mut Context, client: u32) -> ([i32; 4], u32) {
     let ci = info(client).unwrap_or_default();
     let total = ci.total_created as i32;
     let id = ci.id_first.wrapping_add(ci.children.len() as u32);
-    let spacing = system_metric(SM_CYCAPTION) + system_metric(SM_CYFRAME) - 1;
+    // INT arithmetic in Wine, so wrapping (x86 two's complement) rather than a panic.
+    let spacing = system_metric(SM_CYCAPTION)
+        .wrapping_add(system_metric(SM_CYFRAME))
+        .wrapping_sub(1);
     let _ = ctx;
     let (cw, ch) = super::wnd::client_size(client).unwrap_or((0, 0));
-    let nstagger = ch.checked_div(3 * spacing).unwrap_or(0);
-    let cx = cw - nstagger * spacing;
-    let cy = ch - nstagger * spacing;
-    let xy = spacing * total.checked_rem(nstagger + 1).unwrap_or(0);
-    ([xy, xy, cx, cy], id)
+    (stagger_pos(spacing, cw, ch, total), id)
+}
+
+/// Wine: dlls/user32/mdi.c MDI_CalcDefaultChildPos (lines 252-256): `[x, y, cx, cy]` for the
+/// `total`-th child of a `cw` x `ch` client. Wine's INT arithmetic wraps as on x86; where Wine
+/// would divide by zero (a 0 spacing or nstagger of -1) there is no stagger.
+pub(crate) fn stagger_pos(spacing: i32, cw: i32, ch: i32, total: i32) -> [i32; 4] {
+    let nstagger = ch.checked_div(spacing.wrapping_mul(3)).unwrap_or(0);
+    let shrink = nstagger.wrapping_mul(spacing);
+    let cx = cw.wrapping_sub(shrink);
+    let cy = ch.wrapping_sub(shrink);
+    let xy = spacing.wrapping_mul(total.checked_rem(nstagger.wrapping_add(1)).unwrap_or(0));
+    [xy, xy, cx, cy]
 }
 
 // --- CreateWindowEx and DestroyWindow ---
@@ -1035,7 +1048,7 @@ fn frame_proc(
             let count = ci.children.len() as u32;
             if id < ci.id_first || id >= ci.id_first.wrapping_add(count) {
                 // A system command for a maximized child (its buttons on the frame's menu bar).
-                if (id as i32 - 0xf000) & 0xf00f != 0 || ci.maximized == 0 {
+                if id.wrapping_sub(0xf000) & 0xf00f != 0 || ci.maximized == 0 {
                     return def_window_proc(ctx, hwnd, msg, w, l, wide);
                 }
                 let forward = match id {
