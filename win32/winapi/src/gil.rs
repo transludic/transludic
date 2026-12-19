@@ -112,6 +112,22 @@ pub fn mode() -> Mode {
             log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
             return Mode::Turn;
         }
+        // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
+        // and writes, which are atomic only while threads take turns; in parallel a spinlock
+        // can be taken twice or left set with no owner (issue 2186). Hardware LOCK is atomic
+        // across processors (Intel SDM vol. 3A 9.1.2.2), so turns keep Windows' semantics.
+        let plain = runtime::interrupt::plain_lock_modules();
+        if m != Mode::Turn && !plain.is_empty() {
+            crate::faked::faked!(
+                kind: "differs",
+                "threads",
+                "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
+            );
+            log::warn!(
+                "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
+            );
+            return Mode::Turn;
+        }
         if m != Mode::Turn {
             // Nobody holds the lock at the start: the first thread takes it at its first call.
             TURN.lock().unwrap_or_else(PoisonError::into_inner).next = 0;

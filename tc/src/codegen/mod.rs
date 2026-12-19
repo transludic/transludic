@@ -1305,6 +1305,11 @@ impl<'a> CodeGen<'a> {
         // file, maybe.
 
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
+        // Without TC_ATOMICS its lock-prefixed instructions are plain read-modify-writes: the
+        // module says so, and winapi keeps its threads taking turns (issue 2186).
+        if !atomics() {
+            self.line("runtime::interrupt::note_plain_locks(env!(\"CARGO_PKG_NAME\"));");
+        }
         if self.functions && coverage::on() {
             self.line("cov_register();");
         }
