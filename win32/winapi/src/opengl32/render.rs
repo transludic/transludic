@@ -762,7 +762,8 @@ impl Renderer {
         }
         // GL's rows go bottom first; a pixel of the program's is scale x scale of the frame's.
         let gx = x.checked_mul(self.scale)?;
-        let gy = (self.height - 1 - y).checked_mul(self.scale)?;
+        // y < height (checked above), so height - 1 - y can't underflow.
+        let gy = (self.height.saturating_sub(1).saturating_sub(y)).checked_mul(self.scale)?;
         let mut px = [0u8; 4];
         self.read_rect_of(
             self.shown(),
