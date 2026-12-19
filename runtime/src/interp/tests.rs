@@ -278,6 +278,67 @@ fn mmx() {
     assert_eq!(ctx.memory.read::<u64>(DATA + 0x20), 0x0403_0201_0403_0201);
 }
 
+/// `op xmm0, xmm1; ret` from these xmm0 and xmm1: xmm0 after.
+#[cfg(feature = "x64")]
+fn xmm_op(op: &[u8], x0: u128, x1: u128) -> u128 {
+    let mut code = op.to_vec();
+    code.extend_from_slice(&[0xc1, 0xc3]);
+    let mut ctx = context(&code);
+    ctx.cpu64.xmm[0] = x0;
+    ctx.cpu64.xmm[1] = x1;
+    run_code(&mut ctx);
+    ctx.cpu64.xmm[0]
+}
+
+/// A NaN result of SSE add/sub/mul/div is x86's (Intel SDM vol. 1 table 4-7), whatever the
+/// host and the build: the first operand quieted if it is a NaN, else the second, else the
+/// default NaN. Rust's `a * b` leaves the choice open, and a release build commuted the
+/// interpreter's mulss (0x7fffffff for 0x7f800001 * 0x7fffffff; issue 2278).
+#[cfg(feature = "x64")]
+#[test]
+fn sse_nan_results_are_x86s() {
+    let _serial = serial();
+    let d = |v: [u32; 4]| v.iter().rev().fold(0u128, |a, &x| a << 32 | x as u128);
+    let q = |v: [u64; 2]| v[0] as u128 | (v[1] as u128) << 64;
+    const INF: u32 = 0x7f80_0000;
+    const DINF: u64 = 0x7ff0_0000_0000_0000;
+    // Per op: the opcode bytes before the modrm and the last lane's second operand, which makes
+    // the operation invalid with inf (inf * 0, inf + -inf, inf - inf, inf / inf).
+    let ops: [(&[u8], u32, u64); 4] = [
+        (&[0x0f, 0x59], 0, 0),
+        (&[0x0f, 0x58], 0xff80_0000, 0xfff0_0000_0000_0000),
+        (&[0x0f, 0x5c], INF, DINF),
+        (&[0x0f, 0x5e], INF, DINF),
+    ];
+    // Lanes: signalling NaN with a quiet one; quiet with signalling; a number with a NaN;
+    // invalid.
+    let a = [0x7f80_0001, 0x7fc0_0002, 0x3f80_0000, INF];
+    let want = [0x7fc0_0001, 0x7fc0_0002, 0x7fd0_0000, 0xffc0_0000];
+    let da = [0x7ff0_0000_0000_0001, 0x3ff0_0000_0000_0000];
+    let dwant = [0x7ff8_0000_0000_0001, 0xfff8_0000_0000_0005];
+    for (op, b3, db1) in ops {
+        let b = [0xffc1_2345, 0xffa0_0003, 0x7fd0_0000, b3];
+        let ps = xmm_op(op, d(a), d(b));
+        assert_eq!(ps, d(want), "{op:02x?} ps");
+        for l in 0..4 {
+            let mut ss = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+            ss[0] = a[l];
+            let mut sb = ss;
+            sb[0] = b[l];
+            let got = xmm_op(&[&[0xf3][..], op].concat(), d(ss), d(sb));
+            ss[0] = want[l];
+            assert_eq!(got, d(ss), "{op:02x?} ss lane {l}");
+        }
+        let db = [0xfff8_0000_0000_1234, 0xfff0_0000_0000_0005];
+        let pd = xmm_op(&[&[0x66][..], op].concat(), q(da), q(db));
+        assert_eq!(pd, q(dwant), "{op:02x?} pd");
+        let sd = xmm_op(&[&[0xf2][..], op].concat(), q([DINF, 7]), q([db1, 9]));
+        assert_eq!(sd, q([0xfff8_0000_0000_0000, 7]), "{op:02x?} sd invalid");
+        let sd = xmm_op(&[&[0xf2][..], op].concat(), q([da[0], 7]), q([db[0], 9]));
+        assert_eq!(sd, q([dwant[0], 7]), "{op:02x?} sd");
+    }
+}
+
 #[cfg(feature = "x64")]
 #[test]
 fn sse() {
