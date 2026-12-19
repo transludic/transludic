@@ -1559,6 +1559,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
     }
     xmm_in(ctx, slot, d.xmm);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
@@ -1622,6 +1623,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
     xmm_in(ctx, slot, d.xmm);
