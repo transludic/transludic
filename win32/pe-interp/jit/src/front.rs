@@ -194,7 +194,9 @@ pub fn form(
         let end = decode(at, read, plain, &mut f.instrs);
         let to = f.instrs.len();
         if to == from {
-            // Nothing at all (only possible at the head: other blocks start where `plain`).
+            // Nothing at all. At the head there is no region. Elsewhere the block is kept: it
+            // exits to its pc (a block that stops at its first instruction, such as MSVC's
+            // `je +1; int3`, issue 2208), and it has no code range.
             if at == pc && frame == 0 {
                 return None;
             }
@@ -268,7 +270,7 @@ pub fn form(
     // The code ranges (merged where blocks touch). A block that decoded to nothing (it stops at
     // its first instruction) has none: its from..to is empty, and instrs[from] and instrs[to - 1]
     // are other blocks' (issue 2208).
-    let mut r: Vec<(u32, u32)> = f
+    let r: Vec<(u32, u32)> = f
         .blocks
         .iter()
         .filter(|b| b.to > b.from)
@@ -278,17 +280,40 @@ pub fn form(
             Some((first.ip32(), last.next_ip32()))
         })
         .collect();
-    r.sort_unstable();
-    for (a, e) in r {
-        match f.ranges.last_mut() {
-            Some((s, len)) if a <= s.wrapping_add(*len) && a >= *s => {
-                let end = (s.wrapping_add(*len)).max(e);
-                *len = end.wrapping_sub(*s);
-            }
-            _ => f.ranges.push((a, e.wrapping_sub(a))),
+    f.ranges = code_ranges(r)?;
+    Some(f)
+}
+
+/// The most code a region's ranges can cover: its instructions (up to a block past MAX_INSTRS,
+/// the last block formed before the check) at 15 bytes each.
+pub const MAX_CODE_BYTES: u32 = ((MAX_INSTRS + MAX_INSTRS_PER_BLOCK) * 15) as u32;
+
+/// The code ranges (address, length) of blocks' code spans (start, end), merged where they
+/// touch. None (the head is interpreted) if a span runs backwards, which is a front-end bug like
+/// 2208's or code that wraps past 4 GiB, or if the ranges cover more than MAX_CODE_BYTES:
+/// `form_region` snapshots every byte of them.
+pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
+    spans.sort_unstable();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (a, e) in spans {
+        let Some(len) = e.checked_sub(a) else {
+            eprintln!("jit: code span {a:#x}..{e:#x} runs backwards; not formed");
+            return None;
+        };
+        match ranges.last_mut() {
+            Some((s, n)) if a <= *s + *n => *n = (*s + *n).max(e) - *s,
+            _ => ranges.push((a, len)),
         }
     }
-    Some(f)
+    let total: u64 = ranges.iter().map(|&(_, n)| u64::from(n)).sum();
+    if total > u64::from(MAX_CODE_BYTES) {
+        eprintln!(
+            "jit: code ranges at {:#x} cover {total} bytes (more than {MAX_CODE_BYTES}); not formed",
+            ranges[0].0
+        );
+        return None;
+    }
+    Some(ranges)
 }
 
 // ---- Flag liveness.
@@ -827,8 +852,8 @@ impl Fe<'_> {
     fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
         let frame = self.frame;
         let Some(i) = last.filter(|_| !matches!(end, End::Stop(_))) else {
-            // Stopped before `pc`: the interpreter carries on there (an empty block can't be
-            // formed, and a block stopped before its first instruction isn't one).
+            // Stopped before `pc`: the interpreter carries on there. An empty block (stopped
+            // before its first instruction, never the head) exits to its own pc.
             let (pc, at) = match (end, last) {
                 (End::Stop(pc), Some(l)) => (pc, l.ip32()),
                 (End::Stop(pc), None) => (pc, pc),

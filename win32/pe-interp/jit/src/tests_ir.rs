@@ -477,3 +477,117 @@ fn front_empty_block_ranges() {
     let f = front::form(0x1000, &read, &plain).expect("region");
     assert_eq!(f.ranges, vec![(0x1000, 4), (0x1005, 5), (0x1010, 1)]);
 }
+
+/// A block whose last instruction ends at the top of the address space: its end wraps to 0, so
+/// it has no code range below 4 GiB and the region isn't formed (interpreted) rather than given a
+/// wrapped range (jit5-fixes; the 2208 class of bug).
+///
+///   0xffff_fffd: test eax, eax / ret
+#[test]
+fn front_wrapping_range_refused() {
+    let code = [0x85u8, 0xc0, 0xc3];
+    let read = |a: u32| {
+        let mut b = [0u8; 15];
+        for (k, x) in b.iter_mut().enumerate() {
+            let at = a.wrapping_add(k as u32).wrapping_sub(0xffff_fffd) as usize;
+            *x = code.get(at).copied().unwrap_or(0);
+        }
+        b
+    };
+    let plain = |a: u32| a >= 0xffff_fff0;
+    assert!(front::form(0xffff_fffd, &read, &plain).is_none());
+}
+
+/// The code ranges from blocks' (start, end) spans: merged where they touch, and refused when a
+/// span runs backwards (the spans 2208's bug gave: 0x1010 back to 0x1009) or the total is more
+/// than a region's instructions can cover.
+#[test]
+fn front_code_ranges_refuse_bad_spans() {
+    assert_eq!(
+        front::code_ranges(vec![(0x1005, 0x1009), (0x1000, 0x1004), (0x1004, 0x1005)]),
+        Some(vec![(0x1000, 9)])
+    );
+    assert_eq!(
+        front::code_ranges(vec![
+            (0x1000, 0x1004),
+            (0x1005, 0x1009),
+            (0x1010, 0x1009),
+            (0x1010, 0x1011)
+        ]),
+        None
+    );
+    let max = front::MAX_CODE_BYTES;
+    assert_eq!(
+        front::code_ranges(vec![(0x1000, 0x1000 + max)]),
+        Some(vec![(0x1000, max)])
+    );
+    assert_eq!(front::code_ranges(vec![(0x1000, 0x1001 + max)]), None);
+    // Disjoint spans count together.
+    assert_eq!(
+        front::code_ranges(vec![
+            (0x1000, 0x1000 + max / 2),
+            (0x9_0000, 0x9_0001 + max / 2)
+        ]),
+        None
+    );
+}
+
+/// `Snap` never fetches a chunk past the end of guest memory: an instruction read in the last
+/// 15 bytes gets zeros past the end (the fetch at the end would read the guard past it).
+#[test]
+fn snap_read15_stays_in_memory() {
+    let snap = crate::Snap::new(
+        |base: u32| {
+            assert!(
+                base < 0x1000,
+                "fetched the chunk at {base:#x}, past the end"
+            );
+            [0x90u8; 64]
+        },
+        0x1000,
+    );
+    let mut want = [0u8; 15];
+    want[..5].fill(0x90);
+    assert_eq!(snap.read15(0xffb), want);
+    assert_eq!(snap.read15(0xfc0), [0x90; 15]);
+    assert_eq!(snap.byte(0xfff), 0x90);
+    assert_eq!(snap.byte(0x1000), 0);
+}
+
+/// An instruction that runs past the end of guest memory (its tail read as the zeros `Snap`
+/// gives there) isn't formed: the region would hold bytes the guest doesn't have.
+///
+///   0x0ffc: nop / mov eax, imm32 (5 bytes: 0x0ffd..0x1002, past the end at 0x1000)
+#[test]
+fn form_region_refuses_code_past_the_end() {
+    let fetch = |base: u32| {
+        assert!(
+            base < 0x1000,
+            "fetched the chunk at {base:#x}, past the end"
+        );
+        let mut c = [0u8; 64];
+        if base == 0xfc0 {
+            c[0x3c] = 0x90;
+            c[0x3d] = 0xb8;
+            c[0x3e] = 0x01;
+            c[0x3f] = 0x00;
+        }
+        c
+    };
+    let plain = |a: u32| a < 0x1000;
+    assert!(crate::form_region(0xffc, fetch, 0x1000, &plain).is_none());
+    // The same code ending inside memory forms.
+    let fetch = |base: u32| {
+        let mut c = [0u8; 64];
+        if base == 0xfc0 {
+            c[0x30] = 0x90;
+            c[0x31] = 0xb8;
+            c[0x32] = 0x01;
+            c[0x36] = 0xc3;
+        }
+        c
+    };
+    let (f, code) = crate::form_region(0xff0, fetch, 0x1000, &plain).expect("region");
+    assert_eq!(f.ranges, vec![(0xff0, 7)]);
+    assert_eq!(code[0].1.len(), 7);
+}

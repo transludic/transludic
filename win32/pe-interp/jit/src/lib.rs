@@ -721,14 +721,30 @@ fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
 
 /// Guest code as formation reads it: each 64-byte chunk is fetched once, so the bytes decoded
 /// and the bytes captured for `same_code` are one snapshot, even while another guest thread
-/// writes code.
+/// writes code. Only chunks inside guest memory (`end`, its length) are fetched: past it is the
+/// guard (crash.rs guard_guest), so those read as zeros.
 struct Snap<F: Fn(u32) -> [u8; 64]> {
     fetch: F,
+    end: usize,
     chunks: RefCell<HashMap<u32, [u8; 64]>>,
 }
 
 impl<F: Fn(u32) -> [u8; 64]> Snap<F> {
+    fn new(fetch: F, end: usize) -> Snap<F> {
+        Snap {
+            fetch,
+            end,
+            chunks: RefCell::new(HashMap::new()),
+        }
+    }
+    /// Whether the `len` bytes at `a` are inside guest memory.
+    fn inside(&self, a: u32, len: u32) -> bool {
+        (runtime::fold(a) as usize).saturating_add(len as usize) <= self.end
+    }
     fn chunk(&self, base: u32) -> [u8; 64] {
+        if !self.inside(base, 64) {
+            return [0; 64];
+        }
         *self
             .chunks
             .borrow_mut()
@@ -754,19 +770,21 @@ impl<F: Fn(u32) -> [u8; 64]> Snap<F> {
     }
 }
 
-/// Form the region at `pc` from guest code read through `fetch` (64-byte chunks): the region
-/// and its code ranges' bytes, both from one snapshot (`Snap`).
+/// Form the region at `pc` from guest code read through `fetch` (64-byte chunks) in the `end`
+/// bytes of guest memory: the region and its code ranges' bytes, both from one snapshot
+/// (`Snap`). None if its code runs past `end` (an instruction completed by `Snap`'s zeros).
 fn form_region(
     pc: u32,
     fetch: impl Fn(u32) -> [u8; 64],
+    end: usize,
     plain: &dyn Fn(u32) -> bool,
 ) -> Option<(front::Formed, Vec<(u32, Box<[u8]>)>)> {
-    let snap = Snap {
-        fetch,
-        chunks: RefCell::new(HashMap::new()),
-    };
+    let snap = Snap::new(fetch, end);
     let read = |a: u32| snap.read15(a);
     let f = front::form(pc, &read, plain)?;
+    if !f.ranges.iter().all(|&(a, len)| snap.inside(a, len)) {
+        return None;
+    }
     let code = f
         .ranges
         .iter()
@@ -1010,7 +1028,7 @@ impl Jit {
         let mut irs = Vec::new();
         let mut regions = Vec::new();
         for &pc in &heads {
-            let Some((f, code)) = form_region(pc, fetch, &plain) else {
+            let Some((f, code)) = form_region(pc, fetch, ctx.memory.bytes.len(), &plain) else {
                 self.map.insert(pc, Ent::Never);
                 self.fast[fast_slot(pc)] = (pc, u32::MAX);
                 continue;
@@ -1327,12 +1345,13 @@ impl Jit {
         d.xmm = r.xmm;
         d.run = r.run.clone();
         d.stop = None;
-        runtime::jit_region::set(r.pc);
+        // Back to the region before (0) when the call returns or unwinds.
+        let region = runtime::jit_region::enter(r.pc);
         let res = match r.func.call(&mut self.store, self.slot_addr as i32) {
             Ok(x) => x as u32,
             Err(e) => panic!("JIT region {:#x}: {e:?}", r.pc),
         };
-        runtime::jit_region::set(0);
+        drop(region);
         unsafe {
             std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
             ctx.cpu.flags = runtime::Flags::from_bits_retain(
@@ -1470,6 +1489,8 @@ fn mm_regs(m: &runtime::MMX) -> [u64; 8] {
 /// The fallback import: the interpreter steps the running region's instruction k.
 fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     bump(&FALLBACK_CALLS);
+    // Not the region's code: a FAIL raised here isn't tagged with its entry registers.
+    let _host = runtime::jit_region::enter(0);
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
     let slot = d.slot;
@@ -1528,6 +1549,8 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
 /// code changed while it ran (the region then leaves).
 fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     let t = target as u32;
+    // Not the region's code: a FAIL raised in the builtin isn't tagged with its entry registers.
+    let _host = runtime::jit_region::enter(0);
     if MODE.load(Relaxed) == 2 {
         return 0;
     }

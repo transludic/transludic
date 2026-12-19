@@ -33,6 +33,7 @@ const BPATCH: u32 = 0x7000_0030;
 const BYPATCH: u32 = 0x7000_0040;
 const BCALLS: u32 = 0x7000_0050;
 const BCPATCH: u32 = 0x7000_0060;
+const BREGION: u32 = 0x7000_0070;
 const REDIRECT: u32 = 0x1234_5678;
 
 fn b77(ctx: &mut Context) -> Cont {
@@ -73,6 +74,12 @@ fn bcpatch(ctx: &mut Context) -> Cont {
     crate::BUSY.fetch_add(1, Relaxed);
     bpatch(ctx)
 }
+/// ebx = 77, noting the compiled region the crash report would name while it runs.
+static REGION_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+fn bregion(ctx: &mut Context) -> Cont {
+    REGION_SEEN.store(runtime::jit_region::get(), Relaxed);
+    b77(ctx)
+}
 static BLOCKS: &[(u32, ContFn)] = &[
     (B77, b77),
     (B88, b88),
@@ -81,6 +88,7 @@ static BLOCKS: &[(u32, ContFn)] = &[
     (BYPATCH, bypatch),
     (BCALLS, bcalls),
     (BCPATCH, bcpatch),
+    (BREGION, bregion),
 ];
 
 /// `set_no_write(addrs)` and THESEUS_JIT_EXT_VERIFY = `verify` until dropped.
@@ -334,4 +342,87 @@ fn ext_declines_under_the_difftest() {
     assert_eq!((flow, frame, va, vb, n), ((JUMP, B77), 1, 10, 0, 2));
     assert_eq!(ctx.cpu.regs.esp, STACK - 4);
     assert_eq!(EXT_RUNS.load(Relaxed), runs);
+}
+
+/// A builtin run in place isn't the region: a FAIL it raises (crash.rs) mustn't be tagged with
+/// the region and its entry registers. The region is 0 while the builtin runs, and after the run.
+#[test]
+fn ext_builtin_is_not_the_region() {
+    let _serial = crate::tests_exec::serial();
+    let (mut ctx, mut j, i) = setup();
+    REGION_SEEN.store(u32::MAX, Relaxed);
+    let (flow, _, va, vb, _) = run(&mut ctx, &mut j, i, BREGION);
+    assert_eq!((flow, va, vb), ((RET, DONE), 11, 77));
+    assert_eq!(REGION_SEEN.load(Relaxed), 0);
+    assert_eq!(runtime::jit_region::get(), 0);
+}
+
+/// `jit_region::enter` sets the region until dropped, then puts back the one before it, also
+/// when unwinding.
+#[test]
+fn jit_region_guard_restores() {
+    assert_eq!(runtime::jit_region::get(), 0);
+    {
+        let _r = runtime::jit_region::enter(0x1000);
+        assert_eq!(runtime::jit_region::get(), 0x1000);
+        {
+            let _h = runtime::jit_region::enter(0);
+            assert_eq!(runtime::jit_region::get(), 0);
+        }
+        assert_eq!(runtime::jit_region::get(), 0x1000);
+        let r = std::panic::catch_unwind(|| {
+            let _r = runtime::jit_region::enter(0x2000);
+            panic!("unwind");
+        });
+        assert!(r.is_err());
+        assert_eq!(runtime::jit_region::get(), 0x1000);
+    }
+    assert_eq!(runtime::jit_region::get(), 0);
+}
+
+/// A fallback that fails (here a divide by zero with no handler, which panics) isn't the
+/// region either: the panic hook (where crash.rs writes the FAIL) sees no region, and the
+/// region is 0 after the unwind out of `exec`.
+#[test]
+fn fallback_failure_is_not_the_region() {
+    let _serial = crate::tests_exec::serial();
+    set_enabled(true);
+    add_code_range(CODE, CODE + 0x100, true);
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[]);
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.xor(edx, edx).unwrap();
+    a.div(ecx).unwrap();
+    a.add(eax, 1).unwrap();
+    a.ret().unwrap();
+    for (o, b) in a.assemble(CODE as u64).unwrap().iter().enumerate() {
+        ctx.memory.write::<u8>(CODE + o as u32, *b);
+    }
+    let mut j = Jit::new(&ctx).expect("a state slot");
+    j.sync = true;
+    j.pending = vec![CODE];
+    j.compile_batch(&ctx);
+    j.collect(true);
+    let Some(&Ent::Done(i)) = j.map.get(&CODE) else {
+        panic!("not compiled");
+    };
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ecx, r.esp) = (10, 0, STACK);
+    ctx.memory.write::<u32>(STACK, DONE);
+    thread_local! {
+        static AT_PANIC: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {
+        AT_PANIC.with(|c| c.set(Some(runtime::jit_region::get())));
+    }));
+    let calls = crate::FALLBACK_CALLS.load(Relaxed);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| j.exec(&mut ctx, i)));
+    std::panic::set_hook(prev);
+    assert!(r.is_err(), "the divide by zero didn't fail");
+    assert!(
+        crate::FALLBACK_CALLS.load(Relaxed) > calls,
+        "div wasn't a fallback"
+    );
+    assert_eq!(AT_PANIC.with(|c| c.get()), Some(0));
+    assert_eq!(runtime::jit_region::get(), 0);
 }
