@@ -4,9 +4,12 @@
 
 use khronos_egl as egl;
 
-pub fn create() -> Result<glow::Context, String> {
-    // Defaults that keep it headless: no display server, and Mesa rather than a vendor
-    // library that may not support the surfaceless platform. Set before EGL loads.
+/// Defaults that keep it headless: no display server, and Mesa rather than a vendor library
+/// that may not support the surfaceless platform; plus NVIDIA's threaded GL. Set before EGL
+/// loads (the drivers read them when they initialize); a variable already set is kept.
+fn set_env_defaults() {
+    // SAFETY: before EGL loads, from the thread that creates the GL context (the host's), as
+    // the two callers always did inline.
     unsafe {
         if std::env::var_os("EGL_PLATFORM").is_none() {
             std::env::set_var("EGL_PLATFORM", "surfaceless");
@@ -22,7 +25,35 @@ pub fn create() -> Result<glow::Context, String> {
         {
             std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
         }
+        if let Some(v) = threaded_opt_default(std::env::var_os(THREADED_OPT).as_deref()) {
+            std::env::set_var(THREADED_OPT, v);
+        }
     }
+}
+
+/// NVIDIA's driver moves GL work onto a thread of its own with this set to 1 (NVIDIA Linux
+/// driver README, "Threaded Optimizations"; off by default). Measured on Crysis (issue 2302,
+/// deusex-web traces/crystc-NOTES.md, cryslane8): 35.9 -> 46.9 and 45.4 -> 53.9 presents/s,
+/// main thread 24.1 -> 17.6 ms/present, same frames. Other drivers ignore it. Interim until
+/// the d3d9 command stream (issue 2298) takes GL off the game thread. Mesa's glthread
+/// (mesa_glthread=true) is deliberately not set: no win on iris (cryslane10), radeonsi untested.
+const THREADED_OPT: &str = "__GL_THREADED_OPTIMIZATIONS";
+
+/// The value set_env_defaults gives __GL_THREADED_OPTIMIZATIONS: "1" when unset; any value
+/// already there ("0", or even "") is the user's choice and kept.
+fn threaded_opt_default(cur: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    match cur {
+        None => Some("1"),
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "egl_env_tests.rs"]
+mod egl_env_tests;
+
+pub fn create() -> Result<glow::Context, String> {
+    set_env_defaults();
     let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
         .map_err(|e| format!("libEGL: {e}"))?;
     // The library stays loaded for the life of the process.
@@ -97,22 +128,7 @@ fn mesa_render_node() -> Option<String> {
 /// A desktop OpenGL 4.5 core context (no display, as `create`), for the native WebGPU player
 /// (webgpu/native.rs), with a loader for entry points glow doesn't wrap.
 pub fn create_core() -> Result<(glow::Context, impl Fn(&str) -> *const std::ffi::c_void), String> {
-    unsafe {
-        if std::env::var_os("EGL_PLATFORM").is_none() {
-            std::env::set_var("EGL_PLATFORM", "surfaceless");
-        }
-        if std::env::var_os("DRI_PRIME").is_none() {
-            if let Some(slot) = mesa_render_node() {
-                std::env::set_var("DRI_PRIME", slot);
-            }
-        }
-        let mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none()
-            && std::path::Path::new(mesa).exists()
-        {
-            std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
-        }
-    }
+    set_env_defaults();
     let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
         .map_err(|e| format!("libEGL: {e}"))?;
     let egl: &'static egl::DynamicInstance<egl::EGL1_4> = Box::leak(Box::new(egl));
