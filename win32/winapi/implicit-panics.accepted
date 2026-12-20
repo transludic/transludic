@@ -2752,7 +2752,6 @@ user32/message.rs::dinput_reads::arith::v+=1 1 # cursor warp and tap ordering (H
 user32/message.rs::peek_message::index::queue.messages[i] 1
 user32/message.rs::peek_message::unwrap::queue.messages.remove(i).unwrap() 1
 user32/message.rs::peek_thread_message::index::queue[i] 1
-user32/message.rs::read_thread_message::unwrap::crate::gil::wait_until(None,take,||None).unwrap() 1
 user32/message.rs::run_pump_hooks::index::PUMP_HOOKS.lock().unwrap()[i] 1
 user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
