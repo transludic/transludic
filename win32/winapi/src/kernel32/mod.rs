@@ -167,6 +167,8 @@ mod tests_cname;
 #[cfg(test)]
 mod tests_console_cp;
 #[cfg(test)]
+mod tests_console_cp_nocon;
+#[cfg(test)]
 mod tests_console_fixes;
 #[cfg(test)]
 mod tests_console_inherit;

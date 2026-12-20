@@ -17,7 +17,13 @@ fn read_cp(get: fn(&super::console::Console) -> u32) -> u32 {
     match super::console::with_main(|c| get(c)) {
         Some(cp) => cp,
         None => {
+            // A GUI process gets this answer on Windows too (no console: 0), and the CRT probes
+            // GetConsoleCP at start (20 games import it): so the mark is soft, never a strict-mode
+            // stop, as GetConsoleMode's on a standard handle is (console.rs).
+            // Wine: dlls/kernelbase/console.c GetConsoleCP/GetConsoleOutputCP (0 when console_ioctl
+            // fails; on the NULL ConsoleHandle its default case is STATUS_INVALID_HANDLE)
             crate::faked::faked!(
+                kind: "differs",
                 "kernel32",
                 "GetConsoleCP/GetConsoleOutputCP before AllocConsole: 0, ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
             );
