@@ -323,6 +323,12 @@ impl Fx<'_> {
                 self.i(I::I64ExtendI32U);
                 self.i(I::I64Or);
             }
+            FSrc::I32(v) => {
+                let lx = self.l(v);
+                self.i(I::LocalGet(lx));
+                self.i(I::F64ConvertI32S);
+                self.i(I::I64ReinterpretF64);
+            }
         }
     }
 
@@ -587,6 +593,7 @@ impl Fx<'_> {
                 self.i(I::LocalSet(w));
                 self.push(t, t2, w);
             }
+            X87::PushF80(..) | X87::Patan => unreachable!("wasm: fld m80, fpatan are tc only"),
             X87::PushI64(lo, hi) => {
                 let (ll, lh) = (self.l(lo), self.l(hi));
                 self.i(I::LocalGet(lh));
@@ -713,6 +720,24 @@ impl Fx<'_> {
                         self.i(I::Select);
                         self.i(I::LocalSet(r));
                         self.i(I::End);
+                    }
+                    FUn::Round => {
+                        // r = st(0) rounded by RC (st0_round: t, t + 3), a NaN quieted.
+                        self.st0_round();
+                        self.i(I::LocalGet(self.t + 3));
+                        self.i(I::I64ReinterpretF64);
+                        self.i(I::LocalSet(r));
+                        self.i(I::LocalGet(w));
+                        self.i(I::I64Const(1 << 51));
+                        self.i(I::I64Or);
+                        self.i(I::LocalGet(r));
+                        self.i(I::LocalGet(w));
+                        self.nan64();
+                        self.i(I::Select);
+                        self.i(I::LocalSet(r));
+                    }
+                    FUn::Sin | FUn::Cos | FUn::Tan => {
+                        unreachable!("wasm: fsin, fcos, fptan are tc only")
                     }
                 }
                 self.i(I::LocalGet(t2));
@@ -903,6 +928,31 @@ impl Fx<'_> {
                     self.i(I::I32WrapI64);
                     self.i(I::LocalSet(lv));
                 }
+                Op::Bin(bo @ (Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno), x, y) => {
+                    let (lx, ly) = (self.l(*x), self.l(*y));
+                    if matches!(bo, Bin::FUno) {
+                        // x != x or y != y.
+                        for l in [lx, ly] {
+                            self.i(I::LocalGet(l));
+                            self.i(I::F32ReinterpretI32);
+                            self.i(I::LocalGet(l));
+                            self.i(I::F32ReinterpretI32);
+                            self.i(I::F32Ne);
+                        }
+                        self.i(I::I32Or);
+                    } else {
+                        self.i(I::LocalGet(lx));
+                        self.i(I::F32ReinterpretI32);
+                        self.i(I::LocalGet(ly));
+                        self.i(I::F32ReinterpretI32);
+                        self.i(match bo {
+                            Bin::FEq => I::F32Eq,
+                            Bin::FLt => I::F32Lt,
+                            _ => I::F32Le,
+                        });
+                    }
+                    self.i(I::LocalSet(lv));
+                }
                 Op::Bin(bo @ (Bin::FAdd | Bin::FSub | Bin::FMul), x, y) => {
                     let (lx, ly) = (self.l(*x), self.l(*y));
                     self.i(I::LocalGet(lx));
@@ -968,9 +1018,15 @@ impl Fx<'_> {
                         Bin::GeS => I::I32GeS,
                         Bin::Mul => I::I32Mul,
                         // Above.
-                        Bin::MulHS | Bin::MulHU | Bin::FAdd | Bin::FSub | Bin::FMul => {
-                            I::Unreachable
-                        }
+                        Bin::MulHS
+                        | Bin::MulHU
+                        | Bin::FAdd
+                        | Bin::FSub
+                        | Bin::FMul
+                        | Bin::FEq
+                        | Bin::FLt
+                        | Bin::FLe
+                        | Bin::FUno => I::Unreachable,
                     });
                     self.i(I::LocalSet(lv));
                 }
@@ -979,6 +1035,13 @@ impl Fx<'_> {
                     self.i(I::LocalGet(lx));
                     self.i(I::F32ReinterpretI32);
                     self.i(I::I32TruncSatF32S);
+                    self.i(I::LocalSet(lv));
+                }
+                Op::I32ToF32(x) => {
+                    let lx = self.l(*x);
+                    self.i(I::LocalGet(lx));
+                    self.i(I::F32ConvertI32S);
+                    self.i(I::I32ReinterpretF32);
                     self.i(I::LocalSet(lv));
                 }
                 Op::Eqz(x) | Op::Popcnt(x) => {
@@ -1033,6 +1096,7 @@ impl Fx<'_> {
                         _ => I::I32Store(a),
                     });
                 }
+                Op::Spin(_) => unreachable!("wasm: spin checks are tc only"),
                 Op::LoadSlot(s) => {
                     self.i(I::LocalGet(L_SLOTS + s));
                     self.i(I::LocalSet(lv));

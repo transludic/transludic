@@ -119,9 +119,16 @@ impl CodeGen<'_> {
             }
             code.push((b, is));
         }
-        let first = |is: &[crate::Instr]| is.first().map(|i| (i.ip.to_addr(), i.iced.mnemonic()));
         // Jump tables: the front end branches to their known targets (front::Formed::jumps).
         let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
+        // The spin checks, where Rust mode has them (gen_func_block_code): none in a flat DOS
+        // module; a read-only self-loop's every time round, then func::spin_heads'.
+        let dos = self.module.is_flat_dos();
+        let mut spins: HashMap<u32, bool> = if func::spin_checks() && !dos {
+            func::spin_heads(f, part, blocks)
+        } else {
+            HashMap::new()
+        };
         for &(b, is) in &code {
             if let Some(i) = is.iter().find(|i| {
                 let a = i.ip.to_addr();
@@ -137,15 +144,14 @@ impl CodeGen<'_> {
                 jumps.insert(last.ip.to_addr(), ts.clone());
             }
             // Rust mode's spin_wait() self-loop (gen_func_block_code).
-            if last.iced.flow_control() == FlowControl::ConditionalBranch
+            if !dos
+                && last.iced.flow_control() == FlowControl::ConditionalBranch
                 && func::near_target(&last.iced) == Some(b)
+                && last.iced.next_ip32() != b
                 && super::frame::is_spin_wait(is[..is.len() - 1].iter().map(|i| &i.iced))
             {
-                return Err(("spin wait", first(is)));
+                spins.insert(b, true);
             }
-        }
-        if func::spin_checks() && !func::spin_heads(f, part, blocks).is_empty() {
-            return Err(("spin loop", None));
         }
         if func::loop_barriers() && !func::barrier_heads(self.module, f, part, blocks).is_empty() {
             return Err(("loop barrier", None));
@@ -158,7 +164,8 @@ impl CodeGen<'_> {
             iced.iter().map(|(b, v)| (*b, &v[..])).collect();
         let formed = front::tcfn::form(f.entry, &refs)
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
-            .with_jumps(jumps);
+            .with_jumps(jumps)
+            .with_spins(spins);
         let (r, st) = front::tcfn::lower(&formed);
         if st.fallbacks != 0 {
             return Err(("fallback", None));

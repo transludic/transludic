@@ -135,6 +135,9 @@ pub(crate) struct Fun {
     /// doesn't know) and the interpreter carries on there, as `runtime::tcir::enter`'s dispatch
     /// does; at least one run must. Otherwise every run returns (EXIT_RET).
     pub leaves: bool,
+    /// Spin checks (front::Formed::with_spins) at the loop heads (blocks a branch jumps back
+    /// to), every time round or not; every run must call `tcir_spin` this many times.
+    pub spin: Option<(bool, u32)>,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -149,6 +152,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         callees,
         table: None,
         leaves: false,
+        spin: None,
     }
 }
 
@@ -184,6 +188,8 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 /// The compiled module, loaded: each function's t_X.
 struct Loaded {
     fns: Vec<TFn>,
+    /// The stubs' count of `tcir_spin` calls.
+    spins: *mut u32,
 }
 
 fn run_cmd(c: &mut std::process::Command, what: &str) -> Result<(), String> {
@@ -269,13 +275,17 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
         .collect();
     // The object stays loaded (the test process ends soon); the files go.
     let _ = std::fs::remove_dir_all(&dir);
-    Some(Loaded { fns })
+    let sname = CString::new("tcx_spins").unwrap();
+    let spins = unsafe { dlsym(h, sname.as_ptr()) } as *mut u32;
+    assert!(!spins.is_null(), "{name}: no tcx_spins");
+    Some(Loaded { fns, spins })
 }
 
 /// The second module: tcc_X for the callees, tcir_dispatch, and tcir_xmm_off, all through
 /// `tcx_cb` (which the test points at `callee`).
 fn stubs(callees: &BTreeSet<u32>) -> String {
-    let mut s = String::from("@tcx_cb = global ptr null\n");
+    let mut s = String::from("@tcx_cb = global ptr null\n@tcx_spins = global i32 0\n");
+    s += "define void @tcir_spin() {\n  %v = load i32, ptr @tcx_spins\n  %n = add i32 %v, 1\n  store i32 %n, ptr @tcx_spins\n  ret void\n}\n";
     s += &format!(
         "@tcir_xmm_off = global i64 {}\n",
         runtime::tcir::tcir_xmm_off
@@ -487,10 +497,27 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             }
             assert!(!jumps.is_empty(), "{}: no jmp reads the table", f.name);
         }
+        let mut spins = std::collections::HashMap::new();
+        if let Some((every, _)) = f.spin {
+            for i in blocks.iter().flat_map(|(_, v)| v) {
+                let fc = i.flow_control();
+                if matches!(
+                    fc,
+                    iced_x86::FlowControl::ConditionalBranch
+                        | iced_x86::FlowControl::UnconditionalBranch
+                ) && i.op0_kind() == OpKind::NearBranch32
+                    && i.near_branch32() <= i.ip32()
+                {
+                    spins.insert(i.near_branch32(), every);
+                }
+            }
+            assert!(!spins.is_empty(), "{}: no loop head", f.name);
+        }
         let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
         let formed = front::tcfn::form(at, &refs)
             .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
-            .with_jumps(jumps);
+            .with_jumps(jumps)
+            .with_spins(spins);
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
         ir::verify(&r).unwrap_or_else(|e| panic!("{}: {e}", f.name));
@@ -513,7 +540,12 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
         let mut left = 0;
         for k in 0..runs {
             init(&mut ctx, k);
+            unsafe { *m.spins = 0 };
             let x = unsafe { t(stp, mem, e) };
+            if let Some((_, n)) = f.spin {
+                let got = unsafe { *m.spins };
+                assert_eq!(got, n, "{}, run {k}: tcir_spin calls", f.name);
+            }
             let (kind, pc) = ((x >> 32) as u32, x as u32);
             let pc = match kind {
                 ir::EXIT_RET => pc,
@@ -542,6 +574,268 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
 
 fn b(f: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static) -> Asm {
     case("", f).1
+}
+
+/// Spin checks at loop heads (tc's func::spin_heads, Rust mode's `spin_wait`): every time
+/// round, or every 4096th by a count that starts at 0 on entry and the function's loops share.
+#[test]
+fn tc_spin() {
+    let mk = |name: &str, every: bool, n: u32, body: Asm| Fun {
+        spin: Some((every, n)),
+        ..fun(name, body, Vec::new())
+    };
+    let v = vec![
+        mk(
+            "pause loop, every time",
+            true,
+            300,
+            b(|a| {
+                let mut l = a.create_label();
+                a.mov(ecx, 300)?;
+                a.set_label(&mut l)?;
+                a.pause()?;
+                a.add(dword_ptr(edi), ecx)?;
+                a.dec(ecx)?;
+                a.jnz(l)?;
+                a.ret()
+            }),
+        ),
+        mk(
+            "10000 round, every 4096th",
+            false,
+            2,
+            b(|a| {
+                let mut l = a.create_label();
+                a.mov(ecx, 10000)?;
+                a.set_label(&mut l)?;
+                a.add(dword_ptr(edi), ecx)?;
+                a.dec(ecx)?;
+                a.jnz(l)?;
+                a.ret()
+            }),
+        ),
+        // Two loops: 3000 + 5192 = 8192 rounds share the count, so the second calls twice.
+        mk(
+            "two loops share the count",
+            false,
+            2,
+            b(|a| {
+                let mut l1 = a.create_label();
+                let mut l2 = a.create_label();
+                a.mov(ecx, 3000)?;
+                a.set_label(&mut l1)?;
+                a.add(dword_ptr(edi), ecx)?;
+                a.dec(ecx)?;
+                a.jnz(l1)?;
+                a.mov(ecx, 5192)?;
+                a.set_label(&mut l2)?;
+                a.xor(dword_ptr(edi + 4), ecx)?;
+                a.dec(ecx)?;
+                a.jnz(l2)?;
+                a.ret()
+            }),
+        ),
+        mk(
+            "4095 rounds, none",
+            false,
+            0,
+            b(|a| {
+                let mut l = a.create_label();
+                a.mov(ecx, 4095)?;
+                a.set_label(&mut l)?;
+                a.add(dword_ptr(edi), ecx)?;
+                a.dec(ecx)?;
+                a.jnz(l)?;
+                a.ret()
+            }),
+        ),
+    ];
+    check("tc_spin", v, 4);
+}
+
+/// The integer-operand x87 forms (fiadd .. fidivr, ficom, ficomp; m16int and m32int) on the
+/// starting stack and on loaded doubles (NaNs, infinities, zeros among them).
+fn x87_int_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("fiadd fisub fimul m32, m16", |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.fiadd(dword_ptr(esi))?;
+            a.fisub(word_ptr(esi + 6))?;
+            a.fimul(dword_ptr(esi + 8))?;
+            a.fimul(word_ptr(esi + 12))?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        }),
+        case("fisubr fidiv fidivr", |a| {
+            a.fld(qword_ptr(esi + 0x88))?;
+            a.fisubr(dword_ptr(esi + 4))?;
+            a.fidiv(word_ptr(esi + 2))?;
+            a.fidivr(dword_ptr(esi + 16))?;
+            a.fidivr(word_ptr(esi + 20))?;
+            a.fisubr(word_ptr(esi + 22))?;
+            a.fstp(qword_ptr(edi))?;
+            a.ret()
+        }),
+        case("frndint (every RC by run); fnclex, fnop", |a| {
+            a.fld(qword_ptr(esi + 0x80))?;
+            a.frndint()?;
+            a.fnclex()?;
+            a.fld(qword_ptr(esi + 0x98))?;
+            a.fmul(qword_ptr(esi + 0x88))?;
+            a.frndint()?;
+            a.fnop()?;
+            a.fstp(qword_ptr(edi))?;
+            a.fstp(qword_ptr(edi + 8))?;
+            a.ret()
+        }),
+        case("ficom ficomp; fnstsw", |a| {
+            a.fld(qword_ptr(esi + 0x90))?;
+            a.fild(dword_ptr(esi + 24))?;
+            a.ficom(dword_ptr(esi + 24))?;
+            a.fnstsw(ax)?;
+            a.mov(ebx, eax)?;
+            a.ficomp(word_ptr(esi + 28))?;
+            a.fnstsw(ax)?;
+            a.ficomp(dword_ptr(esi + 32))?;
+            a.fnstsw(word_ptr(edi + 8))?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_x87_int() {
+    let v = x87_int_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_x87_int", v, 32);
+}
+
+/// fstp m80 (tc and the JIT) on loaded doubles, a denormal, a zero, the starting stack.
+fn f80_store_cases() -> Vec<(String, Asm)> {
+    vec![case("fstp m80: doubles, a denormal, signed zeros", |a| {
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fstp(tword_ptr(edi))?;
+        a.fld(qword_ptr(esi + 0x88))?;
+        a.fmul(qword_ptr(esi + 0x90))?;
+        a.fstp(tword_ptr(edi + 0x10))?;
+        // The denormals 2^-1074 * (k + 1), and 2^-1074 * 0x8_0000_0000 (a top bit in the
+        // high half).
+        a.lea(eax, dword_ptr(ebx + 1))?;
+        a.mov(dword_ptr(edi + 0x40), eax)?;
+        a.mov(dword_ptr(edi + 0x44), 0)?;
+        a.fld(qword_ptr(edi + 0x40))?;
+        a.fstp(tword_ptr(edi + 0x20))?;
+        a.mov(dword_ptr(edi + 0x40), 0)?;
+        a.mov(dword_ptr(edi + 0x44), 8)?;
+        a.fld(qword_ptr(edi + 0x40))?;
+        a.fstp(tword_ptr(edi + 0x30))?;
+        a.fldz()?;
+        a.fchs()?;
+        a.fstp(tword_ptr(edi + 0x50))?;
+        a.fstp(tword_ptr(edi + 0x60))?;
+        a.ret()
+    })]
+}
+
+#[test]
+fn tc_f80_store() {
+    let v = f80_store_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_f80_store", v, 32);
+}
+
+#[test]
+fn jit_f80_store() {
+    crate::tests_exec::check(f80_store_cases(), true);
+}
+
+/// fld m80 (tc only): raw 80-bit patterns from the data (any exponent, sign, integer bit),
+/// and fstp m80's own output read back.
+#[test]
+fn tc_f80_load() {
+    let v = vec![fun(
+        "fld m80 raw and round trip",
+        b(|a| {
+            a.fld(tword_ptr(esi))?;
+            a.fstp(qword_ptr(edi))?;
+            a.fld(tword_ptr(esi + 0x16))?;
+            a.fstp(qword_ptr(edi + 8))?;
+            // A small exponent (a denormal or zero double), then a large one (inf).
+            a.mov(ax, word_ptr(esi + 0x28))?;
+            a.and(ax, 0x803f)?;
+            a.or(ax, 0x3bc0)?;
+            a.mov(word_ptr(edi + 0x48), ax)?;
+            a.mov(eax, dword_ptr(esi + 0x2c))?;
+            a.mov(dword_ptr(edi + 0x40), eax)?;
+            a.mov(eax, dword_ptr(esi + 0x30))?;
+            a.mov(dword_ptr(edi + 0x44), eax)?;
+            a.fld(tword_ptr(edi + 0x40))?;
+            a.fstp(qword_ptr(edi + 0x10))?;
+            a.or(word_ptr(edi + 0x48), 0x4400)?;
+            a.fld(tword_ptr(edi + 0x40))?;
+            a.fstp(qword_ptr(edi + 0x18))?;
+            a.fld(qword_ptr(esi + 0x98))?;
+            a.fstp(tword_ptr(edi + 0x20))?;
+            a.fld(tword_ptr(edi + 0x20))?;
+            a.fstp(qword_ptr(edi + 0x30))?;
+            a.ret()
+        }),
+        Vec::new(),
+    )];
+    check("tc_f80_load", v, 32);
+}
+
+/// fsin, fcos (tc only): the host's libm on loaded doubles and the starting stack.
+#[test]
+fn tc_x87_trig() {
+    let v = vec![
+        fun(
+            "fsin fcos",
+            b(|a| {
+                a.fld(qword_ptr(esi + 0x80))?;
+                a.fsin()?;
+                a.fld(qword_ptr(esi + 0x90))?;
+                a.fcos()?;
+                a.fadd_2(st0, st1)?;
+                a.fsin()?;
+                a.fstp(qword_ptr(edi))?;
+                a.fstp(qword_ptr(edi + 8))?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "fptan fsincos fpatan",
+            b(|a| {
+                a.fld(qword_ptr(esi + 0x80))?;
+                a.fptan()?;
+                a.fstp(qword_ptr(edi))?;
+                a.fsincos()?;
+                a.fstp(qword_ptr(edi + 8))?;
+                a.fstp(qword_ptr(edi + 0x10))?;
+                a.fld(qword_ptr(esi + 0x88))?;
+                a.fld(qword_ptr(esi + 0x90))?;
+                a.fpatan()?;
+                a.fld(qword_ptr(esi + 0x98))?;
+                a.fsincos()?;
+                a.fpatan()?;
+                a.fpatan()?;
+                a.fstp(qword_ptr(edi + 0x18))?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+    ];
+    check("tc_x87_trig", v, 32);
+}
+
+#[test]
+fn jit_x87_int() {
+    crate::tests_exec::check(x87_int_cases(), true);
 }
 
 /// The memory and register forms of the x87 arithmetic, loads and stores (m32, m64, st(i),
@@ -756,6 +1050,40 @@ fn divide_cases() -> Vec<(String, bool, Asm)> {
                 a.ret()
             }),
         ),
+        ok(
+            "div, idiv 16 and 8 bits that fit",
+            b(|a| {
+                a.mov(ebx, eax)?;
+                a.xor(edx, edx)?;
+                a.or(cx, -0x8000)?;
+                a.div(cx)?;
+                a.mov(dword_ptr(edi), eax)?;
+                a.mov(dword_ptr(edi + 4), edx)?;
+                a.mov(eax, ebx)?;
+                a.cwd()?;
+                a.or(cx, 0x4002)?;
+                a.idiv(cx)?;
+                a.mov(dword_ptr(edi + 8), eax)?;
+                a.mov(dword_ptr(edi + 12), edx)?;
+                a.movzx(eax, bl)?;
+                a.mov(cl, byte_ptr(esi + 5))?;
+                a.or(cl, 0x80)?;
+                a.div(cl)?;
+                a.mov(dword_ptr(edi + 16), eax)?;
+                a.movsx(ax, byte_ptr(esi + 6))?;
+                a.mov(cl, byte_ptr(esi + 7))?;
+                a.or(cl, 2)?;
+                a.idiv(cl)?;
+                a.mov(dword_ptr(edi + 20), eax)?;
+                // A memory divisor of magnitude 4 or more (an unconstrained one may be 0).
+                a.mov(cl, byte_ptr(esi + 9))?;
+                a.or(cl, 4)?;
+                a.mov(byte_ptr(edi + 24), cl)?;
+                a.movsx(ax, bh)?;
+                a.idiv(byte_ptr(edi + 24))?;
+                a.ret()
+            }),
+        ),
         leaves(
             "div ecx with edx as is",
             b(|a| {
@@ -806,6 +1134,198 @@ fn divide_cases() -> Vec<(String, bool, Asm)> {
 }
 
 /// One-operand imul, 8, 16 and 32 bits, register and memory: the products and CF = OF.
+/// shl/shr/sar of 8 and 16-bit operands by cl, at counts below, at and past the width (and
+/// 0): CF and OF as setcc bytes after each, the rest from the results and the final flags.
+fn shift_cl_cases() -> Vec<(String, Asm)> {
+    [[3u32, 8], [9, 31], [0, 16], [17, 15]]
+        .into_iter()
+        .map(|ks| {
+            case(format!("shl/shr/sar r8, m16 by cl {ks:?}"), move |a| {
+                let mut o = 0x40;
+                for k in ks {
+                    a.mov(ecx, k)?;
+                    a.cmp(eax, ebx)?;
+                    a.shl(dl, cl)?;
+                    a.setb(byte_ptr(edi + o))?;
+                    a.seto(byte_ptr(edi + o + 1))?;
+                    a.sar(word_ptr(esi + 6), cl)?;
+                    a.setb(byte_ptr(edi + o + 2))?;
+                    a.sets(byte_ptr(edi + o + 3))?;
+                    a.shr(dh, cl)?;
+                    a.setb(byte_ptr(edi + o + 4))?;
+                    a.seto(byte_ptr(edi + o + 5))?;
+                    a.shl(word_ptr(esi + 4), cl)?;
+                    a.setb(byte_ptr(edi + o + 6))?;
+                    a.seto(byte_ptr(edi + o + 7))?;
+                    a.sar(bl, cl)?;
+                    a.setb(byte_ptr(edi + o + 8))?;
+                    a.setp(byte_ptr(edi + o + 9))?;
+                    a.shr(word_ptr(esi + 8), cl)?;
+                    o += 10;
+                }
+                a.ret()
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn tc_shift_cl() {
+    let v = shift_cl_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_shift_cl", v, 32);
+}
+
+#[test]
+fn jit_shift_cl() {
+    crate::tests_exec::check(shift_cl_cases(), true);
+}
+
+/// movlps/movhps both ways, movhlps/movlhps, cvtsi2ss (exact and rounded), stmxcsr.
+fn sse_move_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("movlps movhps movhlps movlhps", |a| {
+            a.movups(xmm0, xmmword_ptr(esi))?;
+            a.movups(xmm1, xmmword_ptr(esi + 0x10))?;
+            a.movlps(xmm0, qword_ptr(esi + 0x20))?;
+            a.movhps(xmm1, qword_ptr(esi + 0x28))?;
+            a.movhlps(xmm2, xmm0)?;
+            a.movlhps(xmm3, xmm1)?;
+            a.movhlps(xmm1, xmm1)?;
+            a.movlps(qword_ptr(edi), xmm0)?;
+            a.movhps(qword_ptr(edi + 8), xmm1)?;
+            a.movups(xmmword_ptr(edi + 0x10), xmm2)?;
+            a.movups(xmmword_ptr(edi + 0x20), xmm3)?;
+            a.movups(xmmword_ptr(edi + 0x30), xmm1)?;
+            a.ret()
+        }),
+        case("cmpps every predicate, register and memory", |a| {
+            a.movups(xmm1, xmmword_ptr(esi + 0x10))?;
+            // Equal lanes too: lane 1 of the first operand copied from the second.
+            a.movups(xmm2, xmmword_ptr(esi))?;
+            a.movss(xmm3, xmm1)?;
+            a.unpcklps(xmm3, xmm2)?;
+            for p in 0..8u32 {
+                a.movaps(xmm0, xmm3)?;
+                if p % 2 == 0 {
+                    a.cmpps(xmm0, xmm1, p)?;
+                } else {
+                    a.cmpps(xmm0, xmmword_ptr(esi + 0x10), p)?;
+                }
+                a.movups(xmmword_ptr(edi + p * 16), xmm0)?;
+            }
+            a.ret()
+        }),
+        case("cvtsi2ss r32 m32, stmxcsr", |a| {
+            a.movups(xmm0, xmmword_ptr(esi))?;
+            a.cvtsi2ss(xmm0, eax)?;
+            a.cvtsi2ss(xmm1, dword_ptr(esi + 0x14))?;
+            a.cvtsi2ss(xmm2, edx)?;
+            a.mulss(xmm2, xmm0)?;
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.movss(dword_ptr(edi + 0x10), xmm1)?;
+            a.movss(dword_ptr(edi + 0x14), xmm2)?;
+            a.stmxcsr(dword_ptr(edi + 0x18))?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_sse_move() {
+    let v = sse_move_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_sse_move", v, 32);
+}
+
+#[test]
+fn jit_sse_move() {
+    crate::tests_exec::check(sse_move_cases(), true);
+}
+
+/// rol/ror by immediates at every size, a whole turn, flags kept and changed.
+fn rotate_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("rol r32 1, ror r32 7; adc, seto", |a| {
+            a.cmp(eax, ecx)?;
+            a.rol(eax, 1)?;
+            a.seto(dl)?;
+            a.ror(ecx, 7)?;
+            a.adc(ebx, 0)?;
+            a.seto(dh)?;
+            a.ret()
+        }),
+        case("rol r8 a whole turn, ror ah 12, rol m16 3", |a| {
+            a.cmp(ecx, eax)?;
+            a.rol(bl, 8)?;
+            a.setb(dl)?;
+            a.seto(dh)?;
+            a.ror(ah, 12)?;
+            a.rol(word_ptr(esi + 4), 3)?;
+            a.mov(cx, word_ptr(esi + 4))?;
+            a.ret()
+        }),
+        case("jecxz loop, flags through it", |a| {
+            let mut top = a.create_label();
+            let mut done = a.create_label();
+            a.and(ecx, 3)?;
+            a.cmp(eax, ebx)?;
+            a.set_label(&mut top)?;
+            a.jecxz(done)?;
+            a.adc(eax, ebx)?;
+            a.dec(ecx)?;
+            a.jmp(top)?;
+            a.set_label(&mut done)?;
+            a.setb(dl)?;
+            a.ret()
+        }),
+        case("pop m32, pop [esp+4] (esp already incremented)", |a| {
+            a.push(eax)?;
+            a.pop(dword_ptr(esi + 8))?;
+            a.push(ebx)?;
+            a.push(ecx)?;
+            a.push(edx)?;
+            a.pop(dword_ptr(esp + 4))?;
+            a.pop(eax)?;
+            a.pop(ecx)?;
+            a.ret()
+        }),
+        case("cmovl r32 m32, cmovge r16 m16, cmovb r32 m32", |a| {
+            a.cmp(eax, ebx)?;
+            a.cmovl(ecx, dword_ptr(esi + 0x10))?;
+            a.cmovge(dx, word_ptr(esi + 0x14))?;
+            a.cmovb(ebx, dword_ptr(esi + 0x18))?;
+            a.ret()
+        }),
+        case("ror m32 31, rol cx 15, ror r32 32 (a count of 0)", |a| {
+            a.sub(eax, ebx)?;
+            a.ror(dword_ptr(esi + 8), 31)?;
+            a.rol(cx, 15)?;
+            a.ror(edx, 32)?;
+            a.mov(ebx, dword_ptr(esi + 8))?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_rotate() {
+    let v = rotate_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_rotate", v, 32);
+}
+
+#[test]
+fn jit_rotate() {
+    crate::tests_exec::check(rotate_cases(), true);
+}
+
 fn imul1_cases() -> Vec<(String, Asm)> {
     vec![
         case("imul ecx; adc", |a| {
@@ -1170,6 +1690,7 @@ fn tc_jump_table() {
         callees: Vec::new(),
         table: Some((TABLE, labels)),
         leaves: false,
+        spin: None,
     }];
     check("tc_jump_table", cases, 32);
 }

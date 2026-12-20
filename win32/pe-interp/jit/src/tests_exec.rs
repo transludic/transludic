@@ -1012,7 +1012,7 @@ fn misc_ops() {
 #[test]
 fn leave_66() {
     let d = iced_x86::Decoder::new(32, &[0x66, 0xc9], 0).decode();
-    assert!(!front::supported(&d), "66 leave lowered");
+    assert!(!front::jit_supported(&d), "66 leave lowered");
     let v = vec![case("leave with a 66 prefix", |a| {
         a.mov(ebp, esp)?;
         a.sub(esp, 8i32)?;
@@ -1221,7 +1221,7 @@ fn smc_fallback_movsb() {
 /// of the fallback's path keeps reaching it (fistp was such a one until it was lowered).
 fn assert_fallback(bytes: &[u8]) {
     let i = iced_x86::Decoder::with_ip(32, bytes, 0, iced_x86::DecoderOptions::NONE).decode();
-    assert!(!front::supported(&i), "{:?} is lowered", i.code());
+    assert!(!front::jit_supported(&i), "{:?} is lowered", i.code());
 }
 
 /// A fallback with one memory operand (fisttp, decided from its address) writes into the
@@ -2352,13 +2352,8 @@ fn fallback_predecode_hinted() {
             (M::Cmpsd, SSE),
         ],
         &[(M::Bsr, MISC), (M::Bsf, MISC)],
-        &[
-            (M::Movsb, STRING),
-            (M::Stosb, STRING),
-            (M::Movsd, STRING),
-            (M::Cmpsd, STRING),
-            (M::Cmpsd, STRING),
-        ],
+        // The plain string forms are lowered (Fe::string_step); the JIT leaves the rep forms.
+        &[(M::Cmpsd, STRING)],
         &[(M::Xadd, MISC), (M::Cmpxchg, MISC), (M::Bswap, MISC)],
         // fld1 and fsqrt are lowered (X87::Un, fldz/fld1).
         &[(M::Fprem, FPU)],
@@ -2433,7 +2428,7 @@ fn fallback_predecode_hinted() {
         assert!(!pre.is_empty(), "{name}: no fallback predecoded");
         for (ins, _) in &pre {
             assert!(
-                !front::supported(ins),
+                !front::jit_supported(ins),
                 "{name}: {:?} predecoded but lowered",
                 ins.code()
             );

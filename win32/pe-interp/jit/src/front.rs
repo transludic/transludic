@@ -90,9 +90,17 @@ pub struct Formed {
     /// tc: the known targets of a jump-table `jmp` (by its address); its block branches to
     /// those that are blocks of the function, and any other address leaves with `EXIT_JUMP`.
     jumps: HashMap<u32, Vec<u32>>,
+    /// tc: the loop heads with a spin check (`ir::Op::Spin`), true for every time round.
+    spins: HashMap<u32, bool>,
 }
 
 impl Formed {
+    /// The loop heads that get a spin check (tc's func::spin_heads), true for every time round.
+    pub fn with_spins(mut self, spins: HashMap<u32, bool>) -> Self {
+        self.spins = spins;
+        self
+    }
+
     pub fn blocks(&self) -> usize {
         self.blocks.len()
     }
@@ -115,7 +123,23 @@ fn is_jcc_or_jmp(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
         m,
-        Jmp | Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg
+        Jmp | Jo
+            | Jno
+            | Jb
+            | Jae
+            | Je
+            | Jne
+            | Jbe
+            | Ja
+            | Js
+            | Jns
+            | Jp
+            | Jnp
+            | Jl
+            | Jge
+            | Jle
+            | Jg
+            | Jecxz
     )
 }
 
@@ -215,6 +239,7 @@ pub fn form(
         ranges: Vec::new(),
         tc: false,
         jumps: HashMap::new(),
+        spins: HashMap::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -360,10 +385,8 @@ fn liveness(f: &Formed) -> Vec<u32> {
         let (mut u, mut d) = (0u32, 0u32);
         for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
             u |= i.rflags_read() & TRACKED & !d;
-            // A rep block may run no iteration (ecx == 0): it defines nothing for sure.
-            if b.end != End::Rep {
-                d |= flags_defined(i);
-            }
+            // (A rep form defines nothing: it may run no iteration. flags_defined.)
+            d |= flags_defined(i);
         }
         if let (Some(x), Some(y)) = (used.get_mut(bi), def.get_mut(bi)) {
             (*x, *y) = (u, d);
@@ -937,7 +960,13 @@ impl Fe<'_> {
         let at = i.ip32();
         match end {
             End::Jcc => {
-                let c = self.cond(i.condition_code());
+                // jecxz: on ecx == 0, no flags.
+                let c = if i.mnemonic() == Mnemonic::Jecxz {
+                    let ecx = self.reg32(Register::ECX);
+                    self.emit(Op::Eqz(ecx))
+                } else {
+                    self.cond(i.condition_code())
+                };
                 let t = self.target(i.near_branch32(), frame, EXIT_JUMP, at, n);
                 self.emit(Op::BrIf(c, t));
                 let t = self.target(i.next_ip32(), frame, EXIT_NEXT, at, n);
@@ -1399,6 +1428,22 @@ impl Fe<'_> {
                 let r = self.emit(Op::Bin(op, a, src[0]));
                 self.xset(d, 0, r);
             }
+            // Each lane all ones or 0 by the predicate (runtime sse.rs cmpps, cmp_pred): eq, lt,
+            // le, unord, and their negations from 4.
+            Cmpps => {
+                let p = i.immediate8() & 7;
+                let base = [Bin::FEq, Bin::FLt, Bin::FLe, Bin::FUno][(p & 3) as usize];
+                let a: Vec<V> = (0..4).map(|l| self.xget(d, l)).collect();
+                for l in 0..4 {
+                    let mut c = self.emit(Op::Bin(base, a[l], src[l]));
+                    if p >= 4 {
+                        c = self.emit(Op::Eqz(c));
+                    }
+                    let z = self.c(0);
+                    let m = self.bin(Bin::Sub, z, c);
+                    self.xset(d, l as u32, m);
+                }
+            }
             // Interleaves the low lanes: d0, s0, d1, s1.
             Unpcklps => {
                 let d1 = self.xget(d, 1);
@@ -1468,13 +1513,13 @@ impl Fe<'_> {
         let c = i.code();
         match c {
             // To memory: the low 64 bits (movsd, movlpd), the high ones (movhpd), all 128.
-            Movsd_xmmm64_xmm | Movlpd_m64_xmm | Movhpd_m64_xmm | Movapd_xmmm128_xmm
-            | Movupd_xmmm128_xmm
+            Movsd_xmmm64_xmm | Movlpd_m64_xmm | Movhpd_m64_xmm | Movlps_m64_xmm
+            | Movhps_m64_xmm | Movapd_xmmm128_xmm | Movupd_xmmm128_xmm
                 if i.op0_kind() == OpKind::Memory =>
             {
                 let x = xr(i.op1_register());
                 let (from, n) = match c {
-                    Movhpd_m64_xmm => (2, 2),
+                    Movhpd_m64_xmm | Movhps_m64_xmm => (2, 2),
                     Movapd_xmmm128_xmm | Movupd_xmmm128_xmm => (0, 4),
                     _ => (0, 2),
                 };
@@ -1504,10 +1549,15 @@ impl Fe<'_> {
                     self.xset(d, l as u32, x);
                 }
             }
-            // movlpd / movhpd xmm, m64: the low / high 64 bits from memory, the others kept.
-            Movlpd_xmm_m64 | Movhpd_xmm_m64 => {
+            // movlpd / movhpd xmm, m64 (and the ps forms, the same bits): the low / high 64
+            // bits from memory, the others kept.
+            Movlpd_xmm_m64 | Movhpd_xmm_m64 | Movlps_xmm_m64 | Movhps_xmm_m64 => {
                 let d = xr(i.op0_register());
-                let from = if c == Movhpd_xmm_m64 { 2 } else { 0 };
+                let from = if matches!(c, Movhpd_xmm_m64 | Movhps_xmm_m64) {
+                    2
+                } else {
+                    0
+                };
                 let v: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
                 for (l, &x) in v.iter().enumerate() {
                     self.xset(d, from + l as u32, x);
@@ -1549,6 +1599,29 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
+            // movhlps: the source's high half to the low one; movlhps: its low half to the high.
+            Movhlps_xmm_xmm | Movlhps_xmm_xmm => {
+                let (d, s) = (xr(i.op0_register()), xr(i.op1_register()));
+                let (from, to) = if c == Movhlps_xmm_xmm { (2, 0) } else { (0, 2) };
+                let v: Vec<V> = (0..2).map(|l| self.xget(s, from + l)).collect();
+                for (l, &x) in v.iter().enumerate() {
+                    self.xset(d, to + l as u32, x);
+                }
+            }
+            // The i32 as a single, round to nearest (MXCSR isn't modelled: runtime
+            // interp_isa.rs `v as f32`), the other lanes kept.
+            Cvtsi2ss_xmm_rm32 => {
+                let d = xr(i.op0_register());
+                let v = self.read(i, 1, 4, addr);
+                let f = self.emit(Op::I32ToF32(v));
+                self.xset(d, 0, f);
+            }
+            // The interpreter's MXCSR is always the default (ldmxcsr is a no-op there).
+            Stmxcsr_m32 => {
+                let a = at(self, 0);
+                let v = self.c(0x1f80);
+                self.store(4, a, v);
+            }
             Cvttsd2si_r32_xmmm64 | Cvtsd2si_r32_xmmm64 => {
                 let s = src(self, 1);
                 let v = self.emit(Op::Sd(Sd::ToI32(s, c == Cvtsd2si_r32_xmmm64)));
@@ -1556,6 +1629,77 @@ impl Fe<'_> {
             }
             _ => unreachable!("sd_code admits {c:?}"),
         }
+    }
+
+    /// st(0) in the 80-bit format fstp m80 writes, as the mantissa's low and high halves and the
+    /// sign|exponent word: runtime fpu.rs f64_to_f80 (exact; a denormal normalised, inf and NaN
+    /// with exponent 0x7fff). Integer ops only, so every backend has it.
+    fn st0_f80(&mut self) -> (V, V, V) {
+        let lo = self.emit(Op::X87(X87::St0Lo));
+        let hi = self.emit(Op::X87(X87::St0Hi));
+        let sh = self.binc(Bin::ShrU, hi, 16);
+        let sign = self.binc(Bin::And, sh, 0x8000);
+        let e0 = self.binc(Bin::ShrU, hi, 20);
+        let exp = self.binc(Bin::And, e0, 0x7ff);
+        let fh = self.binc(Bin::And, hi, 0xfffff);
+        let den = self.emit(Op::Eqz(exp));
+        // f = the significand, with the integer bit (2^52) unless denormal or zero.
+        let fh1 = self.binc(Bin::Or, fh, 0x10_0000);
+        let fh = self.emit(Op::Select(den, fh, fh1));
+        // lz = the shift that puts f's top bit at bit 63: 11 when normal, clz64(f) when
+        // denormal (63 for zero, whose mantissa is 0 at any shift).
+        let zh = self.clz32(fh);
+        let zl = self.clz32(lo);
+        let zl32 = self.binc(Bin::Add, zl, 32);
+        let hz = self.emit(Op::Eqz(fh));
+        let z = self.emit(Op::Select(hz, zl32, zh));
+        let z63 = self.binc(Bin::LtU, z, 64);
+        let c63 = self.c(63);
+        let z = self.emit(Op::Select(z63, z, c63));
+        let c11 = self.c(11);
+        let lz = self.emit(Op::Select(den, z, c11));
+        // mant = f << lz, as halves: lz < 32 or not.
+        let s = self.binc(Bin::And, lz, 31);
+        // lz is 11 or more: 32 - s is a shift in range whenever lz < 32.
+        let c32 = self.c(32);
+        let r0 = self.bin(Bin::Sub, c32, s);
+        let r = self.binc(Bin::And, r0, 31);
+        let a = self.bin(Bin::Shl, fh, s);
+        let b = self.bin(Bin::ShrU, lo, r);
+        let mh_small = self.bin(Bin::Or, a, b);
+        let ml_small = self.bin(Bin::Shl, lo, s);
+        let mh_big = self.bin(Bin::Shl, lo, s);
+        let small = self.binc(Bin::LtU, lz, 32);
+        let zero = self.c(0);
+        let mh = self.emit(Op::Select(small, mh_small, mh_big));
+        let ml = self.emit(Op::Select(small, ml_small, zero));
+        // The exponent: 0 for zero, 15372 - lz for a denormal, 0x7fff for inf and NaN, else
+        // exp - 1023 + 16383.
+        let fz = self.bin(Bin::Or, fh, lo);
+        let is_zero = self.emit(Op::Eqz(fz));
+        let base = self.c(16383 + 63 - 1074);
+        let ed0 = self.bin(Bin::Sub, base, lz);
+        let ed = self.emit(Op::Select(is_zero, zero, ed0));
+        let en = self.binc(Bin::Add, exp, 16383 - 1023);
+        let top = self.binc(Bin::Eq, exp, 0x7ff);
+        let c7fff = self.c(0x7fff);
+        let en = self.emit(Op::Select(top, c7fff, en));
+        let e80 = self.emit(Op::Select(den, ed, en));
+        let se = self.bin(Bin::Or, sign, e80);
+        (ml, mh, se)
+    }
+
+    /// The leading zeros of a 32-bit value (32 for 0): the bits below the top one smeared
+    /// down, then counted.
+    fn clz32(&mut self, x: V) -> V {
+        let mut v = x;
+        for k in [1, 2, 4, 8, 16] {
+            let s = self.binc(Bin::ShrU, v, k);
+            v = self.bin(Bin::Or, v, s);
+        }
+        let n = self.emit(Op::Popcnt(v));
+        let c32 = self.c(32);
+        self.bin(Bin::Sub, c32, n)
     }
 
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
@@ -1574,6 +1718,11 @@ impl Fe<'_> {
         // The m32fp/m64fp operand of a one-operand arithmetic or compare form.
         let mem_src = |s: &mut Self| {
             let a0 = a(s, 0);
+            match i.memory_size() {
+                MemorySize::Int16 => return FSrc::I32(s.load(2, true, a0)),
+                MemorySize::Int32 => return FSrc::I32(s.load(4, false, a0)),
+                _ => {}
+            }
             let lo = s.load(4, false, a0);
             if i.memory_size() == MemorySize::Float32 {
                 FSrc::F32(lo)
@@ -1591,7 +1740,9 @@ impl Fe<'_> {
             | Mnemonic::Fucom
             | Mnemonic::Fucomp
             | Mnemonic::Fcompp
-            | Mnemonic::Fucompp) => {
+            | Mnemonic::Fucompp
+            | Mnemonic::Ficom
+            | Mnemonic::Ficomp) => {
                 let src = match i.op_count() {
                     0 => FSrc::St(1),
                     1 => mem_src(self),
@@ -1601,7 +1752,7 @@ impl Fe<'_> {
                 self.emit(Op::StoreState(S_FCC, cc));
                 let pops = match m {
                     Mnemonic::Fcompp | Mnemonic::Fucompp => 2,
-                    Mnemonic::Fcomp | Mnemonic::Fucomp => 1,
+                    Mnemonic::Fcomp | Mnemonic::Fucomp | Mnemonic::Ficomp => 1,
                     _ => 0,
                 };
                 for _ in 0..pops {
@@ -1680,6 +1831,38 @@ impl Fe<'_> {
             Fsqrt => {
                 self.emit(Op::X87(X87::Un(FUn::Sqrt)));
             }
+            Frndint => {
+                self.emit(Op::X87(X87::Un(FUn::Round)));
+            }
+            Fsin | Fcos => {
+                self.emit(Op::X87(X87::Un(if c == Fsin {
+                    FUn::Sin
+                } else {
+                    FUn::Cos
+                })));
+            }
+            // fptan: st(0) = tan st(0), then push 1.0 (runtime interp_isa.rs).
+            Fptan => {
+                self.emit(Op::X87(X87::Un(FUn::Tan)));
+                let lo = self.c(0);
+                let hi = self.c(0x3ff0_0000);
+                self.emit(Op::X87(X87::PushF64(lo, hi)));
+            }
+            // fsincos: st(0) = sin x, then push cos x: as a copy of x pushed, sin taken one
+            // below it, cos on top.
+            Fsincos => {
+                self.emit(Op::X87(X87::PushSt(0)));
+                self.emit(Op::X87(X87::Un(FUn::Sin)));
+                self.emit(Op::X87(X87::Xch(1)));
+                self.emit(Op::X87(X87::Un(FUn::Cos)));
+            }
+            // fpatan: st(1) = atan2(st(1), st(0)), pop.
+            Fpatan => {
+                self.emit(Op::X87(X87::Patan));
+                self.emit(Op::X87(X87::Pop));
+            }
+            // No exception flags in the model (runtime interp_isa.rs: Fnclex | Fnop => {}).
+            Fnclex | Fnop => {}
             Fst_m32fp | Fstp_m32fp => {
                 let v = self.emit(Op::X87(X87::St0F32));
                 let a0 = a(self, 0);
@@ -1697,6 +1880,15 @@ impl Fe<'_> {
             Fst_sti | Fstp_sti => {
                 self.emit(Op::X87(X87::SetSt(sti(0))));
             }
+            Fstp_m80fp => {
+                let (lo, hi, se) = self.st0_f80();
+                let a0 = a(self, 0);
+                self.store(4, a0, lo);
+                let a4 = a(self, 4);
+                self.store(4, a4, hi);
+                let a8 = a(self, 8);
+                self.store(2, a8, se);
+            }
             Fild_m16int | Fild_m32int => {
                 let a0 = a(self, 0);
                 let n = if c == Fild_m16int { 2 } else { 4 };
@@ -1710,6 +1902,15 @@ impl Fe<'_> {
                 let a4 = a(self, 4);
                 let hi = self.load(4, false, a4);
                 self.emit(Op::X87(X87::PushI64(lo, hi)));
+            }
+            Fld_m80fp => {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                let a4 = a(self, 4);
+                let hi = self.load(4, false, a4);
+                let a8 = a(self, 8);
+                let se = self.load(2, false, a8);
+                self.emit(Op::X87(X87::PushF80(lo, hi, se)));
             }
             Fist_m16int | Fistp_m16int => {
                 let v = self.emit(Op::X87(X87::St0I16));
@@ -1748,7 +1949,13 @@ impl Fe<'_> {
         }
         if matches!(
             c,
-            Fstp_m32fp | Fstp_m64fp | Fstp_sti | Fistp_m16int | Fistp_m32int | Fistp_m64int
+            Fstp_m32fp
+                | Fstp_m64fp
+                | Fstp_m80fp
+                | Fstp_sti
+                | Fistp_m16int
+                | Fistp_m32int
+                | Fistp_m64int
         ) {
             self.emit(Op::X87(X87::Pop));
         }
@@ -2506,41 +2713,60 @@ impl Fe<'_> {
                 // kept), computed at once and kept only when n != 0: a count of 0 changes nothing.
                 // Every shift count here is masked to 5 bits, so the LLVM backend's shifts stay
                 // defined at n = 0 too.
+                //
+                // An 8 or 16-bit operand is shifted in 32 bits (zero-extended; sar's
+                // sign-extended), where every count up to 31 gives the interpreter's result and
+                // CF: shl's CF is the wide result's bit `bits` (0 past the width), shr's and sar's
+                // bit n-1 of the extended operand (shr: 0 past the width, sar: the sign).
+                let bits = size as u32 * 8;
                 let a = self.read(i, 0, size, addr);
                 let cl = self.read(i, 1, 1, addr);
                 let n = self.binc(Bin::And, cl, 31);
+                let ext = if m == Sar && size < 4 {
+                    let l = self.binc(Bin::Shl, a, 32 - bits);
+                    self.binc(Bin::ShrS, l, 32 - bits)
+                } else {
+                    a
+                };
                 let r = match m {
                     Shr => self.bin(Bin::ShrU, a, n),
-                    Sar => self.bin(Bin::ShrS, a, n),
+                    Sar => self.bin(Bin::ShrS, ext, n),
                     _ => self.bin(Bin::Shl, a, n),
                 };
+                let r = self.mask(r, size);
                 self.write(i, 0, size, addr, r);
                 let one = self.c(1);
-                let last = if matches!(m, Shr | Sar) {
+                let cf = if matches!(m, Shr | Sar) {
                     // Bit n-1.
                     let k = self.bin(Bin::Sub, n, one);
-                    self.binc(Bin::And, k, 31)
-                } else {
+                    let k = self.binc(Bin::And, k, 31);
+                    let out = self.bin(Bin::ShrU, ext, k);
+                    self.binc(Bin::And, out, 1)
+                } else if size == 4 {
                     // Bit 32-n.
                     let w = self.c(32);
                     let k = self.bin(Bin::Sub, w, n);
-                    self.binc(Bin::And, k, 31)
+                    let k = self.binc(Bin::And, k, 31);
+                    let out = self.bin(Bin::ShrU, a, k);
+                    self.binc(Bin::And, out, 1)
+                } else {
+                    let wide = self.bin(Bin::Shl, a, n);
+                    let out = self.binc(Bin::ShrU, wide, bits);
+                    self.binc(Bin::And, out, 1)
                 };
-                let out = self.bin(Bin::ShrU, a, last);
-                let cf = self.binc(Bin::And, out, 1);
                 let of = match m {
-                    Shr => Some(self.binc(Bin::ShrU, a, 31)),
+                    Shr => Some(self.binc(Bin::ShrU, a, bits - 1)),
                     Sar => None,
                     _ => {
-                        let t1 = self.binc(Bin::ShrU, a, 31);
-                        let t2 = self.binc(Bin::ShrU, a, 30);
+                        let t1 = self.binc(Bin::ShrU, a, bits - 1);
+                        let t2 = self.binc(Bin::ShrU, a, bits - 2);
                         let x = self.bin(Bin::Xor, t1, t2);
                         Some(self.binc(Bin::And, x, 1))
                     }
                 };
                 let zero = self.c(0);
                 let zf = self.bin(Bin::Eq, r, zero);
-                let sf = self.binc(Bin::ShrU, r, 31);
+                let sf = self.binc(Bin::ShrU, r, bits - 1);
                 let lo = self.binc(Bin::And, r, 0xff);
                 let pc = self.emit(Op::Popcnt(lo));
                 let podd = self.binc(Bin::And, pc, 1);
@@ -2626,6 +2852,49 @@ impl Fe<'_> {
                 let kept = self.binc(Bin::And, f, !(CF | OF));
                 let f = self.bin(Bin::Or, kept, cf);
                 let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
+            Rol | Ror => {
+                // An immediate count, masked to 5 bits, then rotated modulo the width (runtime
+                // ops/shift.rs rol/ror): 0 changes nothing; else only CF and OF change (rol: CF
+                // the result's low bit, OF CF ^ its top bit; ror: CF the top bit, OF the top two
+                // bits differ), even when the rotation is a whole turn.
+                let n = (i.immediate8() & 31) as u32;
+                if n == 0 {
+                    return;
+                }
+                let bits = size as u32 * 8;
+                let k = n % bits;
+                let a = self.read(i, 0, size, addr);
+                let r = if k == 0 {
+                    a
+                } else {
+                    let (l, rr) = if m == Rol {
+                        (k, bits - k)
+                    } else {
+                        (bits - k, k)
+                    };
+                    let x = self.binc(Bin::Shl, a, l);
+                    let y = self.binc(Bin::ShrU, a, rr);
+                    let r = self.bin(Bin::Or, x, y);
+                    self.mask(r, size)
+                };
+                self.write(i, 0, size, addr, r);
+                let top = self.binc(Bin::ShrU, r, bits - 1);
+                let (cf, other) = if m == Rol {
+                    (self.binc(Bin::And, r, 1), top)
+                } else {
+                    let t2 = self.binc(Bin::ShrU, r, bits - 2);
+                    (top, self.binc(Bin::And, t2, 1))
+                };
+                let x = self.bin(Bin::Xor, cf, other);
+                let of = self.binc(Bin::Shl, x, 11);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let f = self.bin(Bin::Or, kept, cf);
+                let f = self.bin(Bin::Or, f, of);
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
@@ -2821,8 +3090,7 @@ impl Fe<'_> {
             }
             Cmove | Cmovne | Cmovb | Cmovae | Cmova | Cmovbe | Cmovs | Cmovns | Cmovl | Cmovge
             | Cmovg | Cmovle | Cmovo | Cmovno | Cmovp | Cmovnp => {
-                // Registers only (supported()): the interpreter reads a memory source only
-                // when the condition holds.
+                // A memory source is read whatever the condition (supported()).
                 let c = self.cond(i.condition_code());
                 let s = self.read(i, 1, size, addr);
                 let d = self.read(i, 0, size, addr);
@@ -2853,8 +3121,21 @@ impl Fe<'_> {
                 let s = self.sext(eax, 2);
                 self.set_reg32(Register::EAX, s);
             }
-            // The interpreter's wait does nothing (no pending x87 exceptions).
-            Nop | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
+            // cwd: dx = ax's sign; cbw: ax = al sign-extended.
+            Cwd => {
+                let eax = self.reg32(Register::EAX);
+                let l = self.binc(Bin::Shl, eax, 16);
+                let s = self.binc(Bin::ShrS, l, 31);
+                self.set_reg(Register::DX, s);
+            }
+            Cbw => {
+                let eax = self.reg32(Register::EAX);
+                let s = self.sext(eax, 1);
+                self.set_reg(Register::AX, s);
+            }
+            // The interpreter's wait does nothing (no pending x87 exceptions); pause is a hint
+            // (the spin check, ir::Op::Spin, is the loop head's).
+            Nop | Pause | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
             // DF is outside the pending computation's flags (CF PF ZF SF OF): the word it applies
             // to is cleared or set, and the computation stays pending.
             Cld | Std => {
@@ -2894,7 +3175,17 @@ impl Fe<'_> {
                 let v = self.load(4, false, esp);
                 let sp = self.binc(Bin::Add, esp, 4);
                 self.set_reg32(Register::ESP, sp);
-                self.set_reg(i.op0_register(), v);
+                if i.op0_kind() == OpKind::Memory {
+                    // pop m32 addresses with esp already incremented (Intel SDM vol. 2 POP;
+                    // runtime interp_isa.rs pop): `addr` was taken with the old esp, 4 lower.
+                    let mut a = addr.expect("memory operand");
+                    if i.memory_base() == Register::ESP {
+                        a = self.binc(Bin::Add, a, 4);
+                    }
+                    self.store(4, a, v);
+                } else {
+                    self.set_reg(i.op0_register(), v);
+                }
             }
             // eax, ecx, edx, ebx, the esp it started with, ebp, esi, edi, downwards (runtime
             // ops/misc.rs pushad; SDM vol. 2B PUSHA/PUSHAD).
@@ -2976,6 +3267,10 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             frame: b.frame,
             n: 0,
         };
+        // A spin check heads the loop's head block, before its code (Rust mode's place).
+        if let Some(&every) = f.spins.get(&b.pc) {
+            fe.emit(Op::Spin(every));
+        }
         let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
         let body = match b.end {
             End::Stop(_) => instrs,
@@ -2985,8 +3280,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             st.instrs += 1;
             // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
             // in a JIT region may be its first: the JIT falls back on them instead.
-            let tc_only = matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv);
-            if supported(i) && (f.tc || !tc_only) {
+            if if f.tc { supported(i) } else { jit_supported(i) } {
                 st.lowered += 1;
                 fe.n = k as u32;
                 fe.lower(i);
@@ -3101,6 +3395,24 @@ fn op_size(i: &Instruction, n: u32) -> u8 {
 }
 
 /// Whether the front end lowers `i` (else it is a fallback).
+/// What the JIT lowers: `supported` but for the tc-only forms. div and idiv: a divide error
+/// leaves at the instruction, which in a JIT region may be its first. fsin, fcos: the wasm
+/// backend has no libm.
+pub fn jit_supported(i: &Instruction) -> bool {
+    supported(i)
+        && !matches!(
+            i.mnemonic(),
+            Mnemonic::Div
+                | Mnemonic::Idiv
+                | Mnemonic::Fsin
+                | Mnemonic::Fcos
+                | Mnemonic::Fptan
+                | Mnemonic::Fsincos
+                | Mnemonic::Fpatan
+        )
+        && i.code() != Code::Fld_m80fp
+}
+
 pub fn supported(i: &Instruction) -> bool {
     use Mnemonic::*;
     if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
@@ -3151,6 +3463,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Shr
             | Sar
             | Rcr
+            | Rol
+            | Ror
             | Imul
             | Mul
             | Div
@@ -3159,7 +3473,10 @@ pub fn supported(i: &Instruction) -> bool {
             | Leave
             | Cdq
             | Cwde
+            | Cwd
+            | Cbw
             | Nop
+            | Pause
             | Wait
             | Cld
             | Std
@@ -3200,16 +3517,20 @@ pub fn supported(i: &Instruction) -> bool {
         }
     }
     match m {
-        // 32-bit pushes/pops of registers, immediates and memory (pop to memory: fallback).
+        // 32-bit pushes/pops of registers, immediates and memory.
         Push => {
             i.stack_pointer_increment() == -4
                 && !(i.op0_kind() == OpKind::Register && !i.op0_register().is_gpr32())
         }
-        Pop => i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32(),
+        Pop => {
+            i.stack_pointer_increment() == 4
+                && (i.op0_kind() == OpKind::Memory
+                    || i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32())
+        }
         Lea => i.op0_register().is_gpr32(),
         Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
-            // By cl: 32-bit operands only (a count can then never reach the width).
-            i.op_count() == 2 && i.op1_register() == Register::CL && op_size(i, 0) == 4
+            // By cl, at any size (8 and 16-bit counts can pass the width).
+            i.op_count() == 2 && i.op1_register() == Register::CL
         }
         Shl | Sal | Shr | Sar => {
             let n = i.immediate8() as u32 & 31;
@@ -3217,6 +3538,8 @@ pub fn supported(i: &Instruction) -> bool {
                 && i.op1_kind() == OpKind::Immediate8
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
+        // rol/ror by an immediate; a masked count of 0 changes nothing (no flags either).
+        Rol | Ror => i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8,
         // rcr by 0 changes nothing, flags included: lowered only from 1.
         Rcr => {
             let n = i.immediate8() as u32 & 31;
@@ -3231,8 +3554,10 @@ pub fn supported(i: &Instruction) -> bool {
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
+        // cmpps xmm, xmm/m128, imm8.
         _ if sse => {
-            i.op_count() == 2
+            i.op_count() == if m == Cmpps { 3 } else { 2 }
+                && (m != Cmpps || i.op0_kind() == OpKind::Register)
                 && (0..2).all(|n| i.op_kind(n) != OpKind::Register || i.op_register(n).is_xmm())
                 && (0..2).all(|n| {
                     i.op_kind(n) != OpKind::Memory
@@ -3240,7 +3565,10 @@ pub fn supported(i: &Instruction) -> bool {
                 })
         }
         Xchg => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register,
-        _ if is_cmov(m) => i.op1_kind() == OpKind::Register && op_size(i, 0) != 1,
+        // A memory source too: the processor reads it whatever the condition (Intel SDM vol. 2
+        // CMOVcc, Operation: temp := SRC first), so a program that runs natively has it
+        // mapped. (The interpreter reads it only when the condition holds: the same values.)
+        _ if is_cmov(m) => op_size(i, 0) != 1,
         _ => true,
     }
 }
@@ -3261,6 +3589,14 @@ fn sd_code(c: Code) -> bool {
             | Movlpd_m64_xmm
             | Movhpd_xmm_m64
             | Movhpd_m64_xmm
+            | Movlps_xmm_m64
+            | Movlps_m64_xmm
+            | Movhps_xmm_m64
+            | Movhps_m64_xmm
+            | Movhlps_xmm_xmm
+            | Movlhps_xmm_xmm
+            | Cvtsi2ss_xmm_rm32
+            | Stmxcsr_m32
             | Addsd_xmm_xmmm64
             | Subsd_xmm_xmmm64
             | Mulsd_xmm_xmmm64
@@ -3389,12 +3725,12 @@ fn packed_code(c: Code) -> bool {
 fn fop(m: Mnemonic) -> Option<FOp> {
     use Mnemonic::*;
     Some(match m {
-        Fadd | Faddp => FOp::Add,
-        Fsub | Fsubp => FOp::Sub,
-        Fsubr | Fsubrp => FOp::SubR,
-        Fmul | Fmulp => FOp::Mul,
-        Fdiv | Fdivp => FOp::Div,
-        Fdivr | Fdivrp => FOp::DivR,
+        Fadd | Faddp | Fiadd => FOp::Add,
+        Fsub | Fsubp | Fisub => FOp::Sub,
+        Fsubr | Fsubrp | Fisubr => FOp::SubR,
+        Fmul | Fmulp | Fimul => FOp::Mul,
+        Fdiv | Fdivp | Fidiv => FOp::Div,
+        Fdivr | Fdivrp | Fidivr => FOp::DivR,
         _ => return None,
     })
 }
@@ -3482,6 +3818,32 @@ fn x87_code(c: Code) -> bool {
             | Fchs
             | Fabs
             | Fsqrt
+            | Fiadd_m16int
+            | Fiadd_m32int
+            | Fisub_m16int
+            | Fisub_m32int
+            | Fisubr_m16int
+            | Fisubr_m32int
+            | Fimul_m16int
+            | Fimul_m32int
+            | Fidiv_m16int
+            | Fidiv_m32int
+            | Fidivr_m16int
+            | Fidivr_m32int
+            | Ficom_m16int
+            | Ficom_m32int
+            | Ficomp_m16int
+            | Ficomp_m32int
+            | Frndint
+            | Fsin
+            | Fcos
+            | Fnclex
+            | Fnop
+            | Fstp_m80fp
+            | Fld_m80fp
+            | Fptan
+            | Fsincos
+            | Fpatan
     )
 }
 
@@ -3489,7 +3851,7 @@ fn x87_code(c: Code) -> bool {
 /// and the single-precision scalar arithmetic (`Bin::FAdd`..).
 fn is_sse(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(m, Movaps | Movups | Movdqa | Movdqu | Unpcklps) || is_sse_scalar(m)
+    matches!(m, Movaps | Movups | Movdqa | Movdqu | Unpcklps | Cmpps) || is_sse_scalar(m)
 }
 
 fn is_sse_scalar(m: Mnemonic) -> bool {
@@ -3630,6 +3992,7 @@ pub mod tcfn {
             ranges: Vec::new(),
             tc: true,
             jumps: HashMap::new(),
+            spins: HashMap::new(),
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),

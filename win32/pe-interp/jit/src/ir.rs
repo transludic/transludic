@@ -59,6 +59,12 @@ pub enum Bin {
     FAdd,
     FSub,
     FMul,
+    /// Single-precision ordered compares on the bit patterns, 1 or 0: a == b, a < b, a <= b
+    /// (each false on a NaN), and unordered (either is a NaN).
+    FEq,
+    FLt,
+    FLe,
+    FUno,
 }
 
 /// A calling convention, where the producer knows it (tc's call analysis); `Unknown` for the JIT,
@@ -156,6 +162,8 @@ pub enum Op {
     /// The single (bits) truncated to a signed i32, saturating; NaN is 0 (wasm's
     /// `i32.trunc_sat_f32_s`). x86's out-of-range result is the front end's.
     F32ToI32(V),
+    /// The i32 as a single (bits), rounded to nearest even (Rust's `as f32`).
+    I32ToF32(V),
     /// c ? a : b
     Select(V, V, V),
     /// x86's division of the 64-bit `hi:lo` by `d` (div and idiv's edx:eax / src32), signed
@@ -184,6 +192,12 @@ pub enum Op {
         addr: V,
         val: V,
     },
+    /// A spin check at a loop head that may wait for another thread with no call in it (tc's
+    /// func::spin_heads, as Rust mode's `runtime::spin_wait()`, which hands the turn over):
+    /// true, every time round (a loop with `pause`, or a read-only self-loop); false, every
+    /// 4096th time, by a count from 0 at the function's entry that its loops share. tc only
+    /// (`tcir_spin`).
+    Spin(bool),
     /// A promoted local slot (tc: a guest stack slot).
     LoadSlot(u32),
     StoreSlot(u32, V),
@@ -240,6 +254,12 @@ pub enum X87 {
     /// Push the signed 64-bit integer with these low and high halves, rounded to nearest, ties
     /// to even (fild m64; Rust's `i64 as f64`).
     PushI64(V, V),
+    /// Push the 80-bit value with these mantissa halves and sign|exponent word (fld m80),
+    /// as runtime fpu.rs f80_to_f64 computes it (tc only: it calls llvm.powi).
+    PushF80(V, V, V),
+    /// fpatan's first step: st(1) = atan2(st(1), st(0)) by the host's libm, as the
+    /// interpreter's f64::atan2 (tc only); the pop follows.
+    Patan,
     /// Swap st(0) and st(i) (fxch; both past the end are st[7]).
     Xch(u32),
     /// The values: st(0) rounded to an integer by the control word's rounding mode (S_FCW bits
@@ -323,6 +343,14 @@ pub enum FUn {
     Chs,
     Abs,
     Sqrt,
+    /// frndint: by the control word's RC (runtime fpu.rs round); a NaN quieted.
+    Round,
+    /// fsin, fcos: the host's libm, as the interpreter's f64::sin, f64::cos (tc only: the
+    /// wasm JIT has no libm).
+    Sin,
+    Cos,
+    /// fptan's first step (st(0) = tan st(0)): the host's libm tan, as f64::tan (tc only).
+    Tan,
 }
 
 /// X87::Arith's operation: fadd, fsub, fsubr, fmul, fdiv, fdivr (and their popping forms).
@@ -346,6 +374,9 @@ pub enum FSrc {
     F32(V),
     /// A double's low and high halves, as they are in memory.
     F64(V, V),
+    /// An integer (fiadd .. ficom's m16int/m32int, sign-extended to 32 bits), converted
+    /// exactly (runtime interp_isa.rs: `get_int(..) as f64`).
+    I32(V),
 }
 
 impl X87 {
@@ -459,6 +490,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
             FSrc::St(k) => k < 8,
             FSrc::F32(x) => ok_v(x, at),
             FSrc::F64(x, y) => ok_v(x, at) && ok_v(y, at),
+            FSrc::I32(x) => ok_v(x, at),
         };
         let sdsrc_ok = |src: SdSrc, at: usize| match src {
             SdSrc::Xmm(k) => k < 8,
@@ -479,15 +511,21 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
+                Op::Spin(_) => true,
                 Op::LoadSlot(s) => *s < r.slots,
                 Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
-                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) | Op::F32ToI32(x) => ok_v(*x, i),
+                Op::StoreState(_, x)
+                | Op::Eqz(x)
+                | Op::Popcnt(x)
+                | Op::F32ToI32(x)
+                | Op::I32ToF32(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
                 Op::Div { hi, lo, d, .. } => ok_v(*hi, i) && ok_v(*lo, i) && ok_v(*d, i),
                 Op::X87(X87::PushF32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushF64(x, y) | X87::PushI64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),
+                Op::X87(X87::PushF80(x, y, z)) => ok_v(*x, i) && ok_v(*y, i) && ok_v(*z, i),
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
                 Op::X87(X87::Arith(_, d, src)) => *d < 8 && fsrc_ok(*src, i),
                 Op::X87(X87::Com(src)) => fsrc_ok(*src, i),
@@ -495,6 +533,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::Sd(Sd::ToI32(src, _)) => sdsrc_ok(*src, i),
                 Op::X87(
                     X87::Pop
+                    | X87::Patan
                     | X87::Un(_)
                     | X87::St0F32
                     | X87::St0Lo

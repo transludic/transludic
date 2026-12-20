@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -164,6 +164,13 @@ impl Lx<'_> {
                     "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}y = or i64 {me}yh2, {me}yl"
                 );
             }
+            FSrc::I32(v) => {
+                let v = self.val(v);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yi = sitofp i32 {v} to double\n  {me}y = bitcast double {me}yi to i64"
+                );
+            }
         }
     }
 
@@ -289,6 +296,15 @@ impl Lx<'_> {
                     "  {me}w = load i64, ptr {me}s, align 8\n  store i64 {me}w, ptr {me}d, align 8"
                 );
             }
+            X87::Patan => {
+                let (p0, p1) = (format!("{me}p0"), format!("{me}p1"));
+                self.st_ptr(0, &p0);
+                self.st_ptr(1, &p1);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {p1}, align 8\n  {me}r = call double @atan2(double {me}y, double {me}x)\n  store double {me}r, ptr {p1}, align 8"
+                );
+            }
             X87::Pop => {
                 let top = self.load_state(S_FTOP);
                 let _ = writeln!(
@@ -318,6 +334,17 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}d = sitofp i32 {v} to double\n  {me}w = bitcast double {me}d to i64"
+                );
+                self.x87_push(&format!("{me}w"), &format!("{me}_"));
+            }
+            X87::PushF80(lo, hi, se) => {
+                // f80_to_f64: exponent 0x7fff is inf (mantissa << 1 == 0) or the default NaN; a
+                // zero mantissa is a signed 0; else sign * (mant as f64) * 2^h * 2^(e - h), h
+                // = e / 2, e = exp - 16383 - 63 (two powi steps, as there).
+                let (lo, hi, se) = (self.val(lo), self.val(hi), self.val(se));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}h = zext i32 {hi} to i64\n  {me}h2 = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}m = or i64 {me}h2, {me}l\n  {me}ex = and i32 {se}, 32767\n  {me}sb = and i32 {se}, 32768\n  {me}neg = icmp ne i32 {me}sb, 0\n  {me}sg = select i1 {me}neg, double -1.0, double 1.0\n  {me}e = sub i32 {me}ex, 16446\n  {me}hf = sdiv i32 {me}e, 2\n  {me}hr = sub i32 {me}e, {me}hf\n  {me}mf = uitofp i64 {me}m to double\n  {me}p1 = call double @llvm.powi.f64.i32(double 2.0, i32 {me}hf)\n  {me}p2 = call double @llvm.powi.f64.i32(double 2.0, i32 {me}hr)\n  {me}v0 = fmul double {me}sg, {me}mf\n  {me}v1 = fmul double {me}v0, {me}p1\n  {me}v2 = fmul double {me}v1, {me}p2\n  {me}vb = bitcast double {me}v2 to i64\n  {me}z = icmp eq i64 {me}m, 0\n  {me}zs = select i1 {me}neg, i64 -9223372036854775808, i64 0\n  {me}vz = select i1 {me}z, i64 {me}zs, i64 {me}vb\n  {me}m1 = shl i64 {me}m, 1\n  {me}inf = icmp eq i64 {me}m1, 0\n  {me}is = select i1 {me}neg, i64 -4503599627370496, i64 9218868437227405312\n  {me}iv = select i1 {me}inf, i64 {me}is, i64 9221120237041090560\n  {me}top = icmp eq i32 {me}ex, 32767\n  {me}w = select i1 {me}top, i64 {me}iv, i64 {me}vz"
                 );
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
@@ -404,6 +431,25 @@ impl Lx<'_> {
                         let _ = writeln!(
                             self.body,
                             "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @llvm.sqrt.f64(double {me}xf)\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}xm = and i64 {me}x, {abs}\n  {me}xn = icmp ugt i64 {me}xm, {inf}\n  {me}xq = or i64 {me}x, {qb}\n  {me}s1 = select i1 {me}xn, i64 {me}xq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
+                        );
+                    }
+                    FUn::Round => {
+                        let cw = self.load_state(S_FCW);
+                        let (abs, inf, qb) = (i64::MAX, 0x7ff0_0000_0000_0000i64, 1i64 << 51);
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rc0 = lshr i32 {cw}, 10\n  {me}rc = and i32 {me}rc0, 3\n  {me}rn = call double @llvm.roundeven.f64(double {me}xf)\n  {me}rf = call double @llvm.floor.f64(double {me}xf)\n  {me}rk = call double @llvm.ceil.f64(double {me}xf)\n  {me}rt = call double @llvm.trunc.f64(double {me}xf)\n  {me}c2 = icmp eq i32 {me}rc, 2\n  {me}s2 = select i1 {me}c2, double {me}rk, double {me}rt\n  {me}c1 = icmp eq i32 {me}rc, 1\n  {me}s1 = select i1 {me}c1, double {me}rf, double {me}s2\n  {me}c0 = icmp eq i32 {me}rc, 0\n  {me}rd = select i1 {me}c0, double {me}rn, double {me}s1\n  {me}r0 = bitcast double {me}rd to i64\n  {me}xm = and i64 {me}x, {abs}\n  {me}xn = icmp ugt i64 {me}xm, {inf}\n  {me}xq = or i64 {me}x, {qb}\n  {me}r = select i1 {me}xn, i64 {me}xq, i64 {me}r0"
+                        );
+                    }
+                    FUn::Sin | FUn::Cos | FUn::Tan => {
+                        let f = match op {
+                            FUn::Sin => "llvm.sin.f64",
+                            FUn::Cos => "llvm.cos.f64",
+                            _ => "tan",
+                        };
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @{f}(double {me}xf)\n  {me}r = bitcast double {me}rf to i64"
                         );
                     }
                 }
@@ -538,7 +584,19 @@ impl Lx<'_> {
                         Bin::GeS => Some("sge"),
                         _ => None,
                     };
-                    if let Some(f) = match bo {
+                    let fcmp = match bo {
+                        Bin::FEq => Some("oeq"),
+                        Bin::FLt => Some("olt"),
+                        Bin::FLe => Some("ole"),
+                        Bin::FUno => Some("uno"),
+                        _ => None,
+                    };
+                    if let Some(p) = fcmp {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}fx = bitcast i32 {x} to float\n  {me}fy = bitcast i32 {y} to float\n  {me}c = fcmp {p} float {me}fx, {me}fy\n  {me} = zext i1 {me}c to i32"
+                        );
+                    } else if let Some(f) = match bo {
                         Bin::FAdd => Some("fadd"),
                         Bin::FSub => Some("fsub"),
                         Bin::FMul => Some("fmul"),
@@ -599,6 +657,13 @@ impl Lx<'_> {
                     let _ = writeln!(
                         self.body,
                         "  {me}f = bitcast i32 {x} to float\n  {me} = call i32 @llvm.fptosi.sat.i32.f32(float {me}f)"
+                    );
+                }
+                Op::I32ToF32(x) => {
+                    let x = self.val(*x);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}f = sitofp i32 {x} to float\n  {me} = bitcast float {me}f to i32"
                     );
                 }
                 Op::Popcnt(x) => {
@@ -686,6 +751,19 @@ impl Lx<'_> {
                             "  {me}t = trunc i32 {x} to {t}\n  store {t} {me}t, ptr {me}p, align 1, !tbaa !4"
                         );
                     }
+                }
+                Op::Spin(true) => {
+                    let _ = writeln!(self.body, "  call void @tcir_spin()");
+                }
+                Op::Spin(false) => {
+                    let (go, sp) = (self.fresh("spg"), self.fresh("sps"));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}c = load i32, ptr %spins, align 4\n  {me}n = add i32 {me}c, 1\n  store i32 {me}n, ptr %spins, align 4\n  {me}m = and i32 {me}n, 4095\n  {me}z = icmp eq i32 {me}m, 0\n  br i1 {me}z, label %{sp}, label %{go}"
+                    );
+                    self.label(sp);
+                    let _ = writeln!(self.body, "  call void @tcir_spin()\n  br label %{go}");
+                    self.label(go);
                 }
                 Op::LoadSlot(s) => {
                     let _ = writeln!(self.body, "  {me} = load i32, ptr %slot{s}, align 4");
@@ -995,6 +1073,16 @@ fn emit_with<'a>(
     }
     for s in 0..r.slots {
         let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
+    }
+    // The spin checks' count (ir::Op::Spin), from 0 at every entry.
+    if r.blocks
+        .iter()
+        .any(|b| b.ops.iter().any(|o| matches!(o, Op::Spin(false))))
+    {
+        let _ = writeln!(
+            entry,
+            "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
+        );
     }
     let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
     if vmask != 0 {

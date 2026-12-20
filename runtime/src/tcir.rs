@@ -101,6 +101,12 @@ pub unsafe fn shim(st: *mut u8, entry: u32, f: FuncFn) -> u32 {
     f(unsafe { ctx_of(st) }, entry)
 }
 
+/// A spin check (jit ir::Op::Spin): `spin_wait`, as Rust mode's loop heads call it.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_spin() {
+    crate::spin_wait();
+}
+
 /// A call from compiled code to an address it has no C entry for (an indirect call, a builtin,
 /// cold code): `dispatch`, the return address already pushed.
 ///
