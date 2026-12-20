@@ -39,8 +39,8 @@ pub mod interp_api {
     /// The block hook (JIT spike): only with the interpreter.
     #[cfg(feature = "interp")]
     pub use crate::interp::{
-        BlockExit, BlockHookFn, Flow, accepts, back_edges, edges_to_spin, resume, resumed,
-        set_block_hook, step_instr, translated_at,
+        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, resume,
+        resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,

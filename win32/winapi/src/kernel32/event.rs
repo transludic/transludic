@@ -50,10 +50,16 @@ impl Object {
 
     /// A running thread: its creator's handle, and its own until it ends.
     pub fn thread(id: u32, suspended: bool) -> Self {
+        Self::thread_counted(id, SuspendCount::new(suspended as u32))
+    }
+
+    /// A running thread with this suspend count, a clone of which the thread binds as its own
+    /// (thread.rs `bind_own_suspend`).
+    pub fn thread_counted(id: u32, suspend: SuspendCount) -> Self {
         Object::Thread(Thread {
             id,
             exit_code: None,
-            suspend: suspended as u32,
+            suspend,
             refs: 2,
         })
     }
@@ -64,8 +70,32 @@ pub struct Thread {
     /// Set when it ends: signalled.
     pub exit_code: Option<u32>,
     /// ResumeThread count (CREATE_SUSPENDED); it starts running at 0.
-    pub suspend: u32,
+    pub suspend: SuspendCount,
     refs: u32,
+}
+
+/// A thread's suspend count (SuspendThread/ResumeThread), which the thread itself reads without
+/// the kernel32 lock: its own clone (thread.rs `self_suspended`) is all it checks at each winapi
+/// entry and translated loop head while some thread is suspended (issue 2199: scanning every
+/// kernel32 object there under the lock cost Crysis 12% of its main thread). It changes only
+/// under the kernel32 lock. One count per thread, as Wine's server keeps `thread->suspend`
+/// and stops only that thread (server/thread.c suspend_thread/resume_thread, 929-950).
+#[derive(Clone, Default)]
+pub struct SuspendCount(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl SuspendCount {
+    pub fn new(n: u32) -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU32::new(n)))
+    }
+
+    #[inline]
+    pub fn get(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set(&self, n: u32) {
+        self.0.store(n, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub struct Event {
@@ -123,7 +153,7 @@ fn suspended_threads(k: &super::State) -> Vec<u32> {
     k.objects
         .iter()
         .filter_map(|(_, o)| match o {
-            Object::Thread(t) if t.suspend > 0 => Some(t.id),
+            Object::Thread(t) if t.suspend.get() > 0 => Some(t.id),
             _ => None,
         })
         .collect()

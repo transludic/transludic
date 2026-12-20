@@ -27,6 +27,7 @@ pub(crate) fn class_proc(name: &str) -> Option<u32> {
         "listbox" | "combolbox" => Some(LISTBOX_PROC),
         "edit" => Some(EDIT_PROC),
         "combobox" => Some(COMBO_PROC),
+        "mdiclient" => Some(super::mdi::MDICLIENT_PROC),
         _ => None,
     }
 }
@@ -50,13 +51,17 @@ pub(crate) fn dispatch(
     Some(super::message::in_window_proc(|| match wndproc {
         LISTBOX_PROC => super::listbox::proc(ctx, hwnd, msg, w, l, wide),
         EDIT_PROC => super::edit::proc(ctx, hwnd, msg, w, l, wide),
+        super::mdi::MDICLIENT_PROC => super::mdi::proc(ctx, hwnd, msg, w, l, wide),
         _ => super::combo::proc(ctx, hwnd, msg, w, l, wide),
     }))
 }
 
 /// Whether `wndproc` is one of the modelled controls' procedures.
 pub(crate) fn is_control_proc(wndproc: u32) -> bool {
-    matches!(wndproc, LISTBOX_PROC | EDIT_PROC | COMBO_PROC)
+    matches!(
+        wndproc,
+        LISTBOX_PROC | EDIT_PROC | COMBO_PROC | super::mdi::MDICLIENT_PROC
+    )
 }
 
 /// After SetWindowPos/MoveWindow sized a modelled control: WM_SIZE(SIZE_RESTORED, client

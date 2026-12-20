@@ -115,7 +115,10 @@ pub(crate) fn test_ctx(n: u32) -> Context {
     set_enabled(true);
     assert!(CODE + n * SPAN <= DATA, "too many cases");
     add_code_range(CODE, CODE + n * SPAN, true);
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    // A TEB inside the data the runs fill (tests_dirflag's fs: cases): DATA + 0x80.
+    ctx.cpu.regs.fs_base = DATA + 0x80;
+    ctx
 }
 
 /// Assemble case `f` at `at` into ctx's memory.
@@ -132,7 +135,7 @@ pub(crate) fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
 }
 
 /// `check`, compiling in place (`sync`) or through the compile queue.
-fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
+fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) -> Jit {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let n = cases.len() as u32;
     let mut ctx = test_ctx(n);
@@ -206,6 +209,7 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
             assert!(x.instrs > 0, "{name}: ran nothing");
         }
     }
+    j
 }
 
 pub(crate) fn case(
@@ -2140,4 +2144,231 @@ fn same_bytes_every_length_and_position() {
             }
         }
     }
+}
+
+// ---- Fallback predecode (Run::pre).
+
+/// Region `i`'s fallback predecodes made so far: (instruction, handler hint).
+fn predecoded(j: &Jit, i: usize) -> Vec<(iced_x86::Instruction, u8)> {
+    let run = &j.regions[i].as_ref().expect("a live region").run;
+    run.instrs
+        .iter()
+        .zip(run.pre.iter())
+        .filter_map(|(ins, p)| Some((*ins, p.get()?.hint())))
+        .collect()
+}
+
+/// Fallbacks step through a predecode and handler hint made at the instruction's first
+/// fallback and kept with the region: the later runs (every init after the first) take the
+/// hinted handler directly, and still match the interpreter's isa::step (diff_run) in each
+/// handler class: divide, SSE, string, misc, x87, MMX. (Not cpuid: the difftest's
+/// interpreter replay stops at it.) Each fallback learns the class of the handler that takes
+/// it in step's full order (interp_isa.rs step_class), so a hint learned wrong fails here even
+/// where the wrong handler would decline. movsd and cmpsd are the one place two handlers
+/// share mnemonics: string() takes them whatever their operands, so the SSE2 forms (any xmm
+/// operand) must stay with sse() and the string forms with string().
+#[test]
+fn fallback_predecode_hinted() {
+    use iced_x86::Mnemonic as M;
+    // isa::class (interp_isa.rs), which the runtime keeps private.
+    const DIVIDE: u8 = 2;
+    const SSE: u8 = 3;
+    const STRING: u8 = 5;
+    const MISC: u8 = 6;
+    const FPU: u8 = 7;
+    const MMX: u8 = 8;
+    // Per case, its fallbacks in order and the class step_class takes each with.
+    let want: &[&[(M, u8)]] = &[
+        &[(M::Div, DIVIDE)],
+        &[
+            (M::Rcpps, SSE),
+            (M::Sqrtps, SSE),
+            (M::Movsd, SSE),
+            (M::Movsd, SSE),
+            (M::Movsd, SSE),
+            (M::Cmpsd, SSE),
+            (M::Cmpsd, SSE),
+            (M::Cmpsd, SSE),
+        ],
+        &[(M::Bsr, MISC), (M::Bsf, MISC)],
+        &[
+            (M::Movsb, STRING),
+            (M::Stosb, STRING),
+            (M::Movsd, STRING),
+            (M::Cmpsd, STRING),
+            (M::Cmpsd, STRING),
+        ],
+        &[(M::Xadd, MISC), (M::Cmpxchg, MISC), (M::Bswap, MISC)],
+        &[(M::Fld1, FPU), (M::Fprem, FPU), (M::Fsqrt, FPU)],
+        &[(M::Pmaddwd, MMX), (M::Psadbw, MMX), (M::Emms, MMX)],
+    ];
+    let v = vec![
+        case("divide", |a| {
+            a.or(ebx, 1i32)?;
+            a.xor(edx, edx)?;
+            a.div(ebx)?;
+            a.ret()
+        }),
+        case("sse", |a| {
+            a.rcpps(xmm0, xmm1)?;
+            a.sqrtps(xmm2, xmm3)?;
+            // SSE2 movsd: load, store, and xmm to xmm.
+            a.movsd_2(xmm4, qword_ptr(esi))?;
+            a.movsd_2(qword_ptr(esi + 0x10), xmm5)?;
+            a.movsd_2(xmm6, xmm7)?;
+            // SSE2 cmpsd: lt, neq with a register, le with memory.
+            a.cmpsd_3(xmm0, xmm2, 1)?;
+            a.cmpsd_3(xmm1, xmm3, 4)?;
+            a.cmpsd_3(xmm2, qword_ptr(esi + 0x18), 2)?;
+            a.ret()
+        }),
+        case("bit scans", |a| {
+            a.bsr(ecx, ebx)?;
+            a.bsf(edx, eax)?;
+            a.ret()
+        }),
+        case("string", |a| {
+            a.movsb()?;
+            a.stosb()?;
+            // String movsd and cmpsd, and repe cmpsd (ecx is 1..5).
+            a.movsd()?;
+            a.cmpsd()?;
+            a.repe().cmpsd()?;
+            a.ret()
+        }),
+        case("exchanges", |a| {
+            a.xadd(ecx, edx)?;
+            a.cmpxchg(ebx, ecx)?;
+            a.bswap(edx)?;
+            a.ret()
+        }),
+        case("x87", |a| {
+            a.fld(dword_ptr(esi))?;
+            a.fld1()?;
+            a.fprem()?;
+            a.fsqrt()?;
+            a.fstp(dword_ptr(esi + 8))?;
+            a.fstp(st0)?;
+            a.ret()
+        }),
+        case("mmx", |a| {
+            a.pmaddwd(mm0, mm1)?;
+            a.psadbw(mm2, mm3)?;
+            a.emms()?;
+            a.ret()
+        }),
+    ];
+    let names: Vec<String> = v.iter().map(|(n, _)| n.clone()).collect();
+    assert_eq!(names.len(), want.len());
+    let j = check_mode(v, false, true);
+    for (k, name) in names.iter().enumerate() {
+        let Some(&Ent::Done(i)) = j.map.get(&(CODE + k as u32 * SPAN)) else {
+            panic!("{name}: not compiled");
+        };
+        let pre = predecoded(&j, i);
+        assert!(!pre.is_empty(), "{name}: no fallback predecoded");
+        for (ins, _) in &pre {
+            assert!(
+                !front::supported(ins),
+                "{name}: {:?} predecoded but lowered",
+                ins.code()
+            );
+        }
+        let got: Vec<(M, u8)> = pre.iter().map(|(ins, h)| (ins.mnemonic(), *h)).collect();
+        assert_eq!(got, want[k], "{name}: fallbacks and the classes learned");
+    }
+}
+
+/// The predecode goes with the region: a fallback instruction patched after its predecode was
+/// made (bsf -> bsr) makes the region stale, and the region compiled again steps the new
+/// instruction (a predecode kept by address would run bsf again).
+#[test]
+fn fallback_predecode_dropped_with_code() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    put(
+        &mut ctx,
+        CODE,
+        "bit scan",
+        &(Box::new(|a: &mut CodeAssembler| {
+            a.mov(ebx, 0x12i32)?; // BB imm32: 0..5
+            a.bsf(ecx, ebx)?; // 0F BC CB: 5..8
+            a.ret()
+        }) as Asm),
+    );
+    assert_eq!(ctx.memory.read::<u8>(CODE + 6), 0xBC);
+    hook_jit(&ctx, 1);
+    let mnemonics = || {
+        with_jit(|j| match j.map.get(&CODE) {
+            Some(&Ent::Done(i)) => predecoded(j, i)
+                .into_iter()
+                .map(|(ins, h)| (ins.mnemonic(), h != 0))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+    };
+    assert!(hook_until_run(&mut ctx), "never ran");
+    assert_eq!(ctx.cpu.regs.ecx, 1, "bsf");
+    assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsf, true)]);
+    ctx.memory.write::<u8>(CODE + 6, 0xBD);
+    assert!(hook_until_run(&mut ctx), "never ran after the patch");
+    assert_eq!(ctx.cpu.regs.ecx, 4, "bsr: the old predecode ran");
+    assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsr, true)]);
+    thread_gone();
+}
+
+// ---- The entry code check (`flat_same`).
+
+/// `flat_same` on `flat_code` decides as `code_same`: every range compared, a change in any
+/// one (first byte, last byte, a range of one byte) seen, ranges reaching past guest memory
+/// refused, and no ranges at all the same.
+#[test]
+fn flat_same_is_code_same() {
+    use crate::{code_same, flat_code, flat_same};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    for a in 0..0x200u32 {
+        ctx.memory.write::<u8>(CODE + a, (a * 7 + 3) as u8);
+    }
+    let size = ctx.memory.bytes.len() as u32;
+    let take = |ctx: &Context, a: u32, n: u32| -> (u32, Box<[u8]>) {
+        (a, (0..n).map(|o| ctx.memory.read::<u8>(a + o)).collect())
+    };
+    let shapes: Vec<Vec<(u32, u32)>> = vec![
+        vec![],
+        vec![(CODE, 1)],
+        vec![(CODE, 5), (CODE + 0x20, 70), (CODE + 0x100, 16)],
+        vec![
+            (CODE + 3, 33),
+            (CODE + 0x40, 7),
+            (CODE + 0x60, 1),
+            (CODE + 0x80, 200),
+        ],
+    ];
+    for ranges in &shapes {
+        let code: Vec<_> = ranges.iter().map(|&(a, n)| take(&ctx, a, n)).collect();
+        let flat = flat_code(&code);
+        assert!(flat_same(&ctx, &flat), "{ranges:x?}: unchanged");
+        for &(a, n) in ranges {
+            for at in [a, a + n / 2, a + n - 1] {
+                let b = ctx.memory.read::<u8>(at);
+                ctx.memory.write::<u8>(at, b ^ 0x40);
+                assert!(!code_same(&ctx, &code), "{ranges:x?} @{at:#x}");
+                assert!(
+                    !flat_same(&ctx, &flat),
+                    "{ranges:x?} @{at:#x}: change unseen"
+                );
+                ctx.memory.write::<u8>(at, b);
+                assert!(flat_same(&ctx, &flat), "{ranges:x?} @{at:#x}: restored");
+            }
+        }
+    }
+    // Past guest memory's end: refused, as code_same refuses it.
+    let past: Vec<(u32, Box<[u8]>)> =
+        vec![(CODE, vec![0u8; 4].into()), (size - 2, vec![0u8; 4].into())];
+    assert!(!code_same(&ctx, &past));
+    assert!(!flat_same(&ctx, &flat_code(&past)));
+    // A truncated buffer is never "the same".
+    let flat = flat_code(&[take(&ctx, CODE, 16)]);
+    assert!(!flat_same(&ctx, &flat[..flat.len() - 1]));
 }
