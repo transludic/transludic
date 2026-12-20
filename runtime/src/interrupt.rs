@@ -203,6 +203,31 @@ pub fn atomic_locked() -> bool {
     ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Translated modules whose lock-prefixed instructions (and xchg with memory) are atomic: tc
+/// with TC_ATOMICS (issue 2011). A module that notes neither this nor `note_plain_locks` was
+/// translated before the notes existed, so winapi can't tell: it counts as plain.
+static ATOMIC_LOCKS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Generated init of a module translated with TC_ATOMICS (its crate's name).
+pub fn note_atomic_locks(module: &'static str) {
+    let mut v = ATOMIC_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !v.contains(&module) {
+        v.push(module);
+    }
+}
+
+/// The modules `note_atomic_locks` named, in the order their inits ran. winapi's
+/// gil::default_mode reads it (par3-default): parallel by default only when every translated
+/// module is here and none is in `plain_lock_modules`.
+pub fn atomic_lock_modules() -> Vec<&'static str> {
+    ATOMIC_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Translated modules whose lock-prefixed instructions (and xchg with memory) are plain
 /// read-modify-writes: tc without TC_ATOMICS. They hold only while threads take turns; with
 /// guest threads in parallel two threads can both take a spinlock and one release can undo the
@@ -287,4 +312,33 @@ pub fn input_matched() {
 /// The frame of the first pixel match, if any.
 pub fn input_match_frame() -> Option<u64> {
     Some(INPUT_MATCH.load(Ordering::Relaxed)).filter(|&f| f != 0)
+}
+
+#[cfg(test)]
+mod lock_note_tests {
+    use super::*;
+
+    /// Each module's init notes itself once (a second init adds nothing), in init order, and
+    /// atomic and plain notes stay apart. The lists are process-wide: other tests' modules may
+    /// be in them too.
+    #[test]
+    fn lock_notes_keep_init_order_once_each() {
+        note_atomic_locks("lock_note_tests_a1");
+        note_atomic_locks("lock_note_tests_a2");
+        note_atomic_locks("lock_note_tests_a1");
+        note_plain_locks("lock_note_tests_p1");
+        let atomic = atomic_lock_modules();
+        let ours: Vec<_> = atomic
+            .iter()
+            .filter(|m| m.starts_with("lock_note_tests_"))
+            .collect();
+        assert_eq!(ours, [&"lock_note_tests_a1", &"lock_note_tests_a2"]);
+        let plain = plain_lock_modules();
+        assert!(plain.contains(&"lock_note_tests_p1"), "{plain:?}");
+        assert!(
+            !plain.iter().any(|m| m.starts_with("lock_note_tests_a")),
+            "{plain:?}"
+        );
+        assert!(!atomic.contains(&"lock_note_tests_p1"), "{atomic:?}");
+    }
 }

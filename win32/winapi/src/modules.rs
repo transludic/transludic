@@ -2,6 +2,7 @@
 //! state: program.rs fills and loads them, kernel32 (GetModuleHandle, the module's resources and
 //! images) and the other DLLs look them up here, below every DLL. program re-exports the lookups at
 //! their old paths. deusex-web traces/crate-split-map.md step C1.
+// provenance-default: wine-informed (moved from program.rs, crate split C1: its Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::Mutex;
 

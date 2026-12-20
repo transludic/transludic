@@ -981,7 +981,7 @@ const IID_IRUNNABLEOBJECT: [u8; 16] = [0x26, 0x01, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0,
 /// Call method `slot` of the guest COM object `obj` (stdcall, `obj` first); None when its
 /// vtable or the method can't be read, or the method isn't code (where Windows and Wine fault
 /// in the call: faked).
-pub(crate) fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+pub fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
     let r = try_guest_method(ctx, obj, slot, args);
     if r.is_none() {
         crate::faked::faked!(

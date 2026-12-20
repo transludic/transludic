@@ -200,7 +200,7 @@ impl<'a> CodeGen<'a> {
             // mfence orders stores before later loads, which x86's TSO doesn't by itself (Dekker:
             // each thread stores its flag, fences, reads the other's): a seq_cst fence when guest
             // threads run in parallel (TC_ATOMICS); nothing for one thread at a time.
-            Mfence if super::atomics() => {
+            Mfence if self.atomics_on() => {
                 self.line("std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);")
             }
             // Hints and the other fences: nothing to do (x86 orders loads and stores already).
@@ -210,7 +210,7 @@ impl<'a> CodeGen<'a> {
             // cmpxchg8b m64: EDX:EAX against m64; equal: ZF, m64 = ECX:EBX; else EDX:EAX = m64.
             // (With a lock prefix, gen_locked's 64-bit CAS instead.) Only with TC_ATOMICS:
             // without it the interpreter runs cmpxchg8b, as before parallel threads.
-            Cmpxchg8b if !long_mode() && super::atomics() => {
+            Cmpxchg8b if !long_mode() && self.atomics_on() => {
                 use iced_x86::Register::*;
                 let addr = self.gen_addr(instr);
                 self.line(format!(
