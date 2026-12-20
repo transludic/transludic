@@ -100,7 +100,14 @@ fn get() -> &'static Hooks {
         match HOOKS.get() {
             Some(h) => h,
             None => {
-                log::error!("hooks: used before program::hooks::install_all");
+                // Not log::error!: the logger is installed by host::init, right before install_all
+                // at both call sites, so a use this early always predates it and the line would
+                // vanish (issue 2441). Straight to stderr, as own_process_watchdog does (lib.rs).
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "hooks: used before program::hooks::install_all (startup-order bug), aborting"
+                );
                 std::process::abort()
             }
         }
