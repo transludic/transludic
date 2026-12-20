@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = "%VAR% expansion with Wine's exact short-buffer rules (environ.c's 49-row table), contained; system.rs ExpandEnvironmentStringsA/W only call it (issue 0759)"
-pending = "k32push-fixes"

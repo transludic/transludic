@@ -102,6 +102,7 @@ mod resource;
 pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
+mod sent;
 #[cfg(test)]
 mod tests_activate_owned;
 #[cfg(test)]
@@ -205,6 +206,10 @@ mod tests_retro_minor;
 #[cfg(test)]
 mod tests_screen_coords;
 #[cfg(test)]
+mod tests_sendmessage;
+#[cfg(test)]
+mod tests_sendmessage_cleanup;
+#[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
 mod tests_set_parent;
@@ -294,6 +299,7 @@ pub use msgbox_ex::*;
 pub use oem::*;
 pub use rect::*;
 pub use resource::*;
+pub use sent::*;
 pub use text::*;
 pub use window::*;
 pub use window_rgn::*;

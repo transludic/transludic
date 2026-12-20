@@ -940,6 +940,7 @@ pub(super) fn create_file(
     dwFlagsAndAttributes: u32,
     share: Option<u32>,
 ) -> crate::HANDLE {
+    crate::d3d9::trace_on::opened(name); // THESEUS_D3D9_TRACE_ON (issue 2170); a no-op unset.
     // An empty name isn't a file (it would resolve to the current directory, whose reads fail
     // forever): the Dark Engine opens "" for an unset path and reads until it gets data.
     if name.is_empty() {

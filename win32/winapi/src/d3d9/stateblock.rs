@@ -461,7 +461,7 @@ impl StateBlock {
         }
         copy_where(&mut v.clip_planes, &st.clip_planes, |i| has(s.clip, i));
         copy_where(&mut v.rs, &st.render_states, |i| s.render.has(i));
-        for ((dst, src), &mask) in v.tss.iter_mut().zip(&st.stage_states).zip(&s.tss) {
+        for ((dst, src), &mask) in v.tss.iter_mut().zip(st.stage_states.iter()).zip(&s.tss) {
             copy_where(dst, src, |t| has(mask, t));
         }
         for (i, cur) in v.textures.iter_mut().enumerate() {
@@ -471,7 +471,12 @@ impl StateBlock {
                 *cur = dev;
             }
         }
-        for ((dst, src), &mask) in v.samp.iter_mut().zip(&st.sampler_states).zip(&s.samplers) {
+        for ((dst, src), &mask) in v
+            .samp
+            .iter_mut()
+            .zip(st.sampler_states.iter())
+            .zip(&s.samplers)
+        {
             copy_where(dst, src, |t| has(mask, t));
         }
         if s.ps && v.ps != st.pixel_shader {

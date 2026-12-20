@@ -161,12 +161,12 @@ fn hw(form: u8, op: u8, a: u64, b: u64, b32: u32) -> u64 {
 #[test]
 fn x87_nan_hardware() {
     let _serial = crate::tests_exec::serial();
-    let (cs, forms) = cases();
+    let (list, forms) = cases();
     let mut bad = Vec::new();
     let mut nans = 0;
     for canon in [false, true] {
-        let (mut ctx, mut j, idx) = compiled(&cs, canon);
-        for (((name, _), &(form, op)), &i) in cs.iter().zip(&forms).zip(&idx) {
+        let (mut ctx, mut j, idx) = compiled(&list, canon);
+        for (((name, _), &(form, op)), &i) in list.iter().zip(&forms).zip(&idx) {
             for &a in &VALS {
                 for (bi, &b) in VALS.iter().enumerate() {
                     let b32 = VALS32[bi % VALS32.len()];
@@ -212,16 +212,16 @@ fn x87_nan_llvm_hardware() {
     use crate::tests_exec::{CODE, SPAN};
     use crate::{front, llvm};
     use std::process::Command;
-    let (cs, forms) = cases();
+    let (list, forms) = cases();
     let mut mem = vec![0u8; 0x10_0000];
-    let pcs: Vec<u32> = (0..cs.len() as u32).map(|k| CODE + k * SPAN).collect();
-    for ((name, f), &pc) in cs.iter().zip(&pcs) {
+    let pcs: Vec<u32> = (0..list.len() as u32).map(|k| CODE + k * SPAN).collect();
+    for ((name, f), &pc) in list.iter().zip(&pcs) {
         let mut a = CodeAssembler::new(32).unwrap();
         f(&mut a).unwrap_or_else(|e| panic!("{name}: {e}"));
         let bytes = a.assemble(pc as u64).unwrap();
         mem[pc as usize..pc as usize + bytes.len()].copy_from_slice(&bytes);
     }
-    let end = CODE + cs.len() as u32 * SPAN;
+    let end = CODE + list.len() as u32 * SPAN;
     let read = |a: u32| {
         let mut b = [0u8; 15];
         for (k, x) in b.iter_mut().enumerate() {
@@ -230,7 +230,7 @@ fn x87_nan_llvm_hardware() {
         b
     };
     let plain = |a: u32| (CODE..end).contains(&a);
-    let regions: Vec<_> = cs
+    let regions: Vec<_> = list
         .iter()
         .zip(&pcs)
         .map(|((name, _), &pc)| {
@@ -365,7 +365,7 @@ int main(int argc, char **argv) {{
         nans += usize::from(nan);
         // Ordinary results are the f64 model's (no 80-bit precision): NaNs only.
         if (next != DONE || nan && got != want) && bad.len() < 16 {
-            let name = &cs[k].0;
+            let name = &list[k].0;
             bad.push(format!(
                 "{name}, a {a:#x}, b {b:#x} / {b32:#x}: got {got:#x} (next {next:#x}), host {want:#x}"
             ));

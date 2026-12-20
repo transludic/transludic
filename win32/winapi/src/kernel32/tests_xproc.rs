@@ -536,7 +536,9 @@ mod gui {
 /// The child side of the user32 tests (a no-op run on its own): one window, whose procedure
 /// answers 0x401 with msg + wParam + lParam; on 0x402 sends 0x600 to the parent's window and
 /// answers its result + 1; posts 0x501 back for a posted 0x500, sends 0x601 for a posted 0x502,
-/// posts 0x504 back for 0x503 (SendNotifyMessage); and a GetMessageA/DispatchMessageA loop.
+/// posts 0x504 back for 0x503 (SendNotifyMessage); on 0x404 sends 0x602 to the parent's window
+/// until it answers nonzero (5 s at most) and answers that; and a GetMessageA/DispatchMessageA
+/// loop.
 #[test]
 fn gui_child() {
     if std::env::var_os("THESEUS_XPROC_TEST_CHILD").as_deref() != Some("gui".as_ref()) {
@@ -560,6 +562,18 @@ fn gui_child() {
         0x502 => {
             SendMessageA(ctx, parents, 0x601, w, l);
             Some(0)
+        }
+        0x404 => {
+            // Asks the parent's window (0x602) every 20 ms, for up to 5 s, until it answers.
+            let mut r = 0;
+            for _ in 0..250 {
+                r = SendMessageA(ctx, parents, 0x602, 0, 0);
+                if r != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Some(r)
         }
         _ => None,
     });
@@ -862,6 +876,134 @@ fn send_notify_to_own_window() {
                         .starts_with("SendNotifyMessage: a window of another thread")),
                 "a same-thread call logged as another thread's"
             );
+        },
+    );
+}
+
+/// This (main) thread as user32's threaded tests make it, so a guest thread 2 counts as alive
+/// (kernel32 thread_alive) and sends to its windows are queued for it (sent.rs).
+#[cfg(unix)]
+fn as_threaded_main(ctx: &mut runtime::Context) {
+    crate::gil::first_thread();
+    ctx.thread_id = 1;
+    let mut k = crate::kernel32::lock();
+    k.next_thread_id = k.next_thread_id.max(4);
+}
+
+/// A guest thread `tid` of this process running `body` (with a context of its own, and this
+/// file's gui window procedure on its host thread); `done` is set when it returns.
+#[cfg(unix)]
+fn spawn_guest(
+    tid: u32,
+    done: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    body: impl FnOnce(&mut runtime::Context) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let ticket = crate::gil::thread_created();
+    let done = done.clone();
+    std::thread::spawn(move || {
+        crate::gil::thread_body(ticket, || {
+            let mut ctx = crate::test_util::context_of(0x20_0000);
+            ctx.thread_id = tid;
+            body(&mut ctx);
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    })
+}
+
+/// A cycle through another process and another thread (review round 1 of issue 2213, finding
+/// 6): the main thread's SendMessageA to a worker's window waits while the worker's procedure
+/// sends to the child's window, whose procedure sends back to the main thread's window. The
+/// main thread's wait runs that send from the other process (Wine: wait_message_reply's
+/// process_sent_messages takes every sent message, from any thread or process), so the chain
+/// ends: the child's 0x600 answer 0x75 (0x70 + 5), + 1 from the child's 0x402.
+#[cfg(unix)]
+#[test]
+fn a_cross_thread_send_wait_runs_another_process_sends() {
+    use crate::user32::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+    with_gui_child(
+        concat!(
+            module_path!(),
+            "::a_cross_thread_send_wait_runs_another_process_sends"
+        ),
+        |_, [_, m, w, _]| (m == 0x600).then(|| 0x70 + w),
+        |ctx, theirs| {
+            as_threaded_main(ctx);
+            let (stop, hwnd) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU32::new(0)),
+            );
+            let done = Arc::new(AtomicBool::new(false));
+            let (s, h) = (stop.clone(), hwnd.clone());
+            let t = spawn_guest(2, &done, move |ctx| {
+                gui::wndproc(move |ctx, [_, m, w, _]| {
+                    (m == 0x700).then(|| SendMessageA(ctx, HWND::from_raw(theirs), 0x402, w, 0))
+                });
+                h.store(gui::window(ctx), Ordering::SeqCst);
+                while !s.load(Ordering::SeqCst) {
+                    PeekMessageA(ctx, Ptr::new(gui::MSGP), HWND::null(), 0, 0, 1);
+                    crate::kernel32::Sleep(ctx, 5);
+                }
+            });
+            while hwnd.load(Ordering::SeqCst) == 0 {
+                crate::kernel32::Sleep(ctx, 5);
+            }
+            let worker = HWND::from_raw(hwnd.load(Ordering::SeqCst));
+            assert_eq!(SendMessageA(ctx, worker, 0x700, 5, 0), 0x76);
+            stop.store(true, Ordering::SeqCst);
+            crate::gil::blocking(|| t.join().unwrap());
+            assert!(done.load(Ordering::SeqCst));
+        },
+    );
+}
+
+/// The other way round (finding 6): while the main thread's SendMessageA waits for the child's
+/// window, a worker's SendMessageA to the main thread's window runs (Wine: wait_message_reply's
+/// process_sent_messages). The child's 0x404 asks our window (0x602) until the worker's 0x701
+/// has run here: without it, it answers 0 after 5 s.
+#[cfg(unix)]
+#[test]
+fn another_process_send_wait_runs_this_process_sends() {
+    use crate::user32::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+    let ran = Arc::new(AtomicU32::new(0));
+    let seen = ran.clone();
+    with_gui_child(
+        concat!(
+            module_path!(),
+            "::another_process_send_wait_runs_this_process_sends"
+        ),
+        move |ctx, [_, m, w, _]| match m {
+            0x701 => {
+                assert_eq!(ctx.thread_id, 1); // the main thread
+                seen.store(w, Ordering::SeqCst);
+                Some(0x33)
+            }
+            0x602 => Some(seen.load(Ordering::SeqCst)),
+            _ => None,
+        },
+        |ctx, theirs| {
+            as_threaded_main(ctx);
+            let mine = gui::PARENTS;
+            let done = Arc::new(AtomicBool::new(false));
+            let got = Arc::new(AtomicU32::new(0));
+            let g = got.clone();
+            let t = spawn_guest(2, &done, move |ctx| {
+                g.store(
+                    SendMessageA(ctx, HWND::from_raw(mine), 0x701, 9, 0),
+                    Ordering::SeqCst,
+                );
+            });
+            assert_eq!(SendMessageA(ctx, HWND::from_raw(theirs), 0x404, 0, 0), 9);
+            crate::gil::blocking(|| t.join().unwrap());
+            assert_eq!(ran.load(Ordering::SeqCst), 9);
+            assert_eq!(got.load(Ordering::SeqCst), 0x33);
         },
     );
 }
