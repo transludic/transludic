@@ -188,7 +188,8 @@ impl Shadow {
                 && let Some(p) = b.get(addr.wrapping_sub(base) as usize..)
                 && !p.is_empty()
             {
-                return Some(&p[..p.len().min(len)]);
+                // A copy shorter than `len` is returned whole.
+                return Some(p.get(..len).unwrap_or(p));
             }
         }
         None

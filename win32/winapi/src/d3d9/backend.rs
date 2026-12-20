@@ -2080,7 +2080,7 @@ impl Backend {
         let mut want = 0u32;
         // Per stream: (base address in guest memory, stride).
         let mut uploaded: HashMap<u32, (u32, u32)> = HashMap::default();
-        let mut uploaded_bytes = 0;
+        let mut uploaded_bytes: usize = 0;
         let _ = elems;
         let instances = instance_count(st, d);
         let mut steps = 0u32;
@@ -2143,7 +2143,7 @@ impl Backend {
                         gl.bind_buffer(ARRAY_BUFFER, Some(self.vbufs[e.stream as usize & 15]));
                         gl.buffer_data_u8_slice(ARRAY_BUFFER, bytes, STREAM_DRAW);
                     }
-                    uploaded_bytes += bytes.len();
+                    uploaded_bytes = uploaded_bytes.saturating_add(bytes.len());
                     uploaded.insert(e.stream, (start, stride));
                     (start, stride)
                 }
