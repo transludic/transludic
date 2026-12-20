@@ -186,8 +186,7 @@ impl CodeGen<'_> {
     pub(super) fn finish_ir(&mut self, outdir: &str, ir: &Ir, part: &Partition) -> Result<()> {
         let dir = format!("{outdir}/ir");
         if ir.regions.is_empty() {
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_file(format!("{outdir}/build.rs"));
+            clear_ir(outdir);
             return Ok(());
         }
         std::fs::create_dir_all(&dir)?;
@@ -261,6 +260,19 @@ impl CodeGen<'_> {
         Ok(())
     }
 }
+
+/// Removes what an earlier IR-mode run left in `outdir` (its `ir/` and the build.rs tc wrote),
+/// so a run with nothing lowered, or a Rust-mode run, doesn't link stale IR objects.
+pub(super) fn clear_ir(outdir: &str) {
+    let _ = std::fs::remove_dir_all(format!("{outdir}/ir"));
+    let b = format!("{outdir}/build.rs");
+    if std::fs::read_to_string(&b).is_ok_and(|t| t.starts_with(BUILD_RS_MARK)) {
+        let _ = std::fs::remove_file(b);
+    }
+}
+
+/// How the build.rs tc writes starts (clear_ir removes only that one).
+const BUILD_RS_MARK: &str = "// Written by tc (IR mode)";
 
 /// The generated crate's build.rs in IR mode.
 const BUILD_RS: &str = r#"// Written by tc (IR mode): compiles ir/*.ll with
@@ -348,3 +360,26 @@ fn main() {
     println!("cargo:rustc-link-lib=static={name}");
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    /// F3: a Rust-mode run (or one with nothing lowered) removes an earlier IR run's `ir/` and
+    /// tc's build.rs, and keeps a build.rs tc didn't write.
+    #[test]
+    fn clear_ir_removes_stale_ir_only() {
+        let d = std::env::temp_dir().join(format!("tc-clear-ir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("ir")).unwrap();
+        std::fs::write(d.join("ir/part_000.ll"), "define").unwrap();
+        std::fs::write(d.join("build.rs"), super::BUILD_RS).unwrap();
+        let out = d.to_str().unwrap();
+        super::clear_ir(out);
+        assert!(!d.join("ir").exists());
+        assert!(!d.join("build.rs").exists());
+        std::fs::write(d.join("build.rs"), "fn main() {}\n").unwrap();
+        super::clear_ir(out);
+        assert!(d.join("build.rs").exists(), "not tc's: kept");
+        assert!(super::BUILD_RS.starts_with(super::BUILD_RS_MARK));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
