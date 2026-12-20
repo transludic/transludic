@@ -194,7 +194,9 @@ pub fn form(
         let end = decode(at, read, plain, &mut f.instrs);
         let to = f.instrs.len();
         if to == from {
-            // Nothing at all (only possible at the head: other blocks start where `plain`).
+            // Nothing at all. At the head there is no region. Elsewhere the block is kept: it
+            // exits to its pc (a block that stops at its first instruction, such as MSVC's
+            // `je +1; int3`, issue 2208), and it has no code range.
             if at == pc && frame == 0 {
                 return None;
             }
@@ -265,27 +267,54 @@ pub fn form(
             .enumerate()
             .all(|(i, b)| f.index.get(&(b.pc, b.frame)) == Some(&i))
     );
-    // The code ranges (merged where blocks touch).
-    let mut r: Vec<(u32, u32)> = f
+    // The code ranges (merged where blocks touch). A block that decoded to nothing (it stops at
+    // its first instruction) has none: its from..to is empty, and instrs[from] and instrs[to - 1]
+    // are other blocks' (issue 2208).
+    let r: Vec<(u32, u32)> = f
         .blocks
         .iter()
+        .filter(|b| b.to > b.from)
         .filter_map(|b| {
             let first = f.instrs.get(b.from)?;
             let last = f.instrs.get(b.to.checked_sub(1)?)?;
             Some((first.ip32(), last.next_ip32()))
         })
         .collect();
-    r.sort_unstable();
-    for (a, e) in r {
-        match f.ranges.last_mut() {
-            Some((s, len)) if a <= s.wrapping_add(*len) && a >= *s => {
-                let end = (s.wrapping_add(*len)).max(e);
-                *len = end.wrapping_sub(*s);
-            }
-            _ => f.ranges.push((a, e.wrapping_sub(a))),
+    f.ranges = code_ranges(r)?;
+    Some(f)
+}
+
+/// The most code a region's ranges can cover: its instructions at 15 bytes each. MAX_INSTRS only
+/// stops new blocks being queued, and every block already queued is still formed, so a region
+/// holds up to MAX_BLOCKS blocks of MAX_INSTRS_PER_BLOCK instructions.
+pub const MAX_CODE_BYTES: u32 = (MAX_BLOCKS * MAX_INSTRS_PER_BLOCK * 15) as u32;
+
+/// The code ranges (address, length) of blocks' code spans (start, end), merged where they
+/// touch. None (the head is interpreted) if a span runs backwards, which is a front-end bug like
+/// 2208's or code that wraps past 4 GiB, or if the ranges cover more than MAX_CODE_BYTES:
+/// `form_region` snapshots every byte of them.
+pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
+    spans.sort_unstable();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (a, e) in spans {
+        let Some(len) = e.checked_sub(a) else {
+            eprintln!("jit: code span {a:#x}..{e:#x} runs backwards; not formed");
+            return None;
+        };
+        match ranges.last_mut() {
+            Some((s, n)) if a <= *s + *n => *n = (*s + *n).max(e) - *s,
+            _ => ranges.push((a, len)),
         }
     }
-    Some(f)
+    let total: u64 = ranges.iter().map(|&(_, n)| u64::from(n)).sum();
+    if total > u64::from(MAX_CODE_BYTES) {
+        eprintln!(
+            "jit: code ranges at {:#x} cover {total} bytes (more than {MAX_CODE_BYTES}); not formed",
+            ranges[0].0
+        );
+        return None;
+    }
+    Some(ranges)
 }
 
 // ---- Flag liveness.
@@ -497,7 +526,7 @@ struct Fe<'a> {
     /// known in this block: their value in the state struct.
     xmm: [Option<V>; 64],
     /// The vector registers the lowered code used (bit r: register r, as `xmm`).
-    xmm_used: u16,
+    xmm_used: u32,
     f: &'a Formed,
     live: &'a [u32],
     bi: usize,
@@ -549,6 +578,20 @@ impl Fe<'_> {
     fn binc(&mut self, op: Bin, a: V, k: u32) -> V {
         let k = self.c(k);
         self.bin(op, a, k)
+    }
+    /// The high half of the double (lo, hi) with a signalling NaN made quiet: the quiet bit (bit
+    /// 51, the half's bit 19) set when the exponent is all ones and the fraction isn't 0. The x87
+    /// loads and stores a double's signalling NaN so (Intel SDM vol. 1 4.8.3.4, invalid-operation
+    /// masked; deusex-web issue 2190); every other value passes as it is.
+    fn quiet_hi(&mut self, lo: V, hi: V) -> V {
+        let e = self.binc(Bin::And, hi, 0x7ff0_0000);
+        let e = self.binc(Bin::Eq, e, 0x7ff0_0000);
+        let f = self.binc(Bin::And, hi, 0x000f_ffff);
+        let f = self.bin(Bin::Or, f, lo);
+        let f = self.binc(Bin::Ne, f, 0);
+        let nan = self.bin(Bin::And, e, f);
+        let q = self.binc(Bin::Shl, nan, 19);
+        self.bin(Bin::Or, hi, q)
     }
     /// `v` at an operand size (8 and 16 bits masked).
     fn mask(&mut self, v: V, size: u8) -> V {
@@ -810,8 +853,8 @@ impl Fe<'_> {
     fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
         let frame = self.frame;
         let Some(i) = last.filter(|_| !matches!(end, End::Stop(_))) else {
-            // Stopped before `pc`: the interpreter carries on there (an empty block can't be
-            // formed, and a block stopped before its first instruction isn't one).
+            // Stopped before `pc`: the interpreter carries on there. An empty block (stopped
+            // before its first instruction, never the head) exits to its own pc.
             let (pc, at) = match (end, last) {
                 (End::Stop(pc), Some(l)) => (pc, l.ip32()),
                 (End::Stop(pc), None) => (pc, pc),
@@ -1171,6 +1214,114 @@ impl Fe<'_> {
         }
     }
 
+    /// The x87 forms `x87_code` admits, as the interpreter runs them (runtime interp_isa.rs fpu:
+    /// fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack and the control
+    /// word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves as two 4-byte
+    /// halves.
+    fn x87(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        self.xmm_used |= X87_USED;
+        let sti = |n: u32| i.op_register(n) as u32 - Register::ST0 as u32;
+        let a = |s: &mut Self, off: u32| {
+            let a = addr.expect("memory operand");
+            if off == 0 {
+                a
+            } else {
+                s.binc(Bin::Add, a, off)
+            }
+        };
+        let c = i.code();
+        match c {
+            Fld_m32fp => {
+                let a0 = a(self, 0);
+                let b = self.load(4, false, a0);
+                self.emit(Op::X87(X87::PushF32(b)));
+            }
+            Fld_m64fp => {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                let a4 = a(self, 4);
+                let hi = self.load(4, false, a4);
+                let hi = self.quiet_hi(lo, hi);
+                self.emit(Op::X87(X87::PushF64(lo, hi)));
+            }
+            Fld_sti => {
+                self.emit(Op::X87(X87::PushSt(sti(0))));
+            }
+            Fst_m32fp | Fstp_m32fp => {
+                let v = self.emit(Op::X87(X87::St0F32));
+                let a0 = a(self, 0);
+                self.store(4, a0, v);
+            }
+            Fst_m64fp | Fstp_m64fp => {
+                let lo = self.emit(Op::X87(X87::St0Lo));
+                let hi = self.emit(Op::X87(X87::St0Hi));
+                let hi = self.quiet_hi(lo, hi);
+                let a0 = a(self, 0);
+                self.store(4, a0, lo);
+                let a4 = a(self, 4);
+                self.store(4, a4, hi);
+            }
+            Fst_sti | Fstp_sti => {
+                self.emit(Op::X87(X87::SetSt(sti(0))));
+            }
+            Fild_m16int | Fild_m32int => {
+                let a0 = a(self, 0);
+                let n = if c == Fild_m16int { 2 } else { 4 };
+                // Unsigned at 4 bytes (the same value), so a store forwards.
+                let v = self.load(n, n == 2, a0);
+                self.emit(Op::X87(X87::PushI32(v)));
+            }
+            Fild_m64int => {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                let a4 = a(self, 4);
+                let hi = self.load(4, false, a4);
+                self.emit(Op::X87(X87::PushI64(lo, hi)));
+            }
+            Fist_m16int | Fistp_m16int => {
+                let v = self.emit(Op::X87(X87::St0I16));
+                let a0 = a(self, 0);
+                self.store(2, a0, v);
+            }
+            Fist_m32int | Fistp_m32int => {
+                let v = self.emit(Op::X87(X87::St0I32));
+                let a0 = a(self, 0);
+                self.store(4, a0, v);
+            }
+            Fistp_m64int => {
+                let lo = self.emit(Op::X87(X87::St0I64Lo));
+                let hi = self.emit(Op::X87(X87::St0I64Hi));
+                let a0 = a(self, 0);
+                self.store(4, a0, lo);
+                let a4 = a(self, 4);
+                self.store(4, a4, hi);
+            }
+            // fxch st(0), st(i): the interpreter's fpu_get/fpu_set of both.
+            Fxch_st0_sti | Fxch_st0_sti_DDC8 | Fxch_st0_sti_DFC8 => {
+                self.emit(Op::X87(X87::Xch(sti(1))));
+            }
+            // Read where it's used: a fallback may change it.
+            Fldcw_m2byte => {
+                let a0 = a(self, 0);
+                let v = self.load(2, false, a0);
+                self.emit(Op::StoreState(S_FCW, v));
+            }
+            Fnstcw_m2byte => {
+                let v = self.emit(Op::LoadState(S_FCW));
+                let a0 = a(self, 0);
+                self.store(2, a0, v);
+            }
+            _ => unreachable!("x87_code admits {c:?}"),
+        }
+        if matches!(
+            c,
+            Fstp_m32fp | Fstp_m64fp | Fstp_sti | Fistp_m16int | Fistp_m32int | Fistp_m64int
+        ) {
+            self.emit(Op::X87(X87::Pop));
+        }
+    }
+
     /// The forms `vec_code` admits, as the interpreter runs them (runtime interp_isa.rs mmx,
     /// xmm_int, sse.rs cvt_i32): mm j is vector register 8 + j, two lanes in the state struct.
     /// The interpreter keeps MMX apart from x87 (no tag word), so these touch only the lanes.
@@ -1399,6 +1550,7 @@ impl Fe<'_> {
             .map(|_| self.ea(i));
         match m {
             _ if vec_code(i.code()) => self.vec(i, addr),
+            _ if x87_code(i.code()) => self.x87(i, addr),
             _ if is_sse(m) => self.sse(i, addr),
             Mov => {
                 let v = self.read(i, 1, size, addr);
@@ -1686,6 +1838,46 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
+            Mul => {
+                // edx:eax = eax * src (dx:ax = ax * src, ax = al * src): CF = OF = the high
+                // half nonzero, the other flags kept (runtime interp_isa.rs Mul, ops/math.rs mul).
+                let y = self.read(i, 0, size, addr);
+                let hi = if size == 4 {
+                    let x = self.get_reg(Register::EAX);
+                    let lo = self.bin(Bin::Mul, x, y);
+                    let hi = self.bin(Bin::MulHU, x, y);
+                    self.set_reg(Register::EAX, lo);
+                    self.set_reg(Register::EDX, hi);
+                    hi
+                } else {
+                    let (r, bits) = if size == 2 {
+                        (Register::AX, 16)
+                    } else {
+                        (Register::AL, 8)
+                    };
+                    let x = self.get_reg(r);
+                    let p = self.bin(Bin::Mul, x, y);
+                    let hi = self.binc(Bin::ShrU, p, bits);
+                    if size == 2 {
+                        let lo = self.binc(Bin::And, p, 0xffff);
+                        self.set_reg(Register::AX, lo);
+                        self.set_reg(Register::DX, hi);
+                    } else {
+                        self.set_reg(Register::AX, p);
+                    }
+                    hi
+                };
+                let z = self.emit(Op::Eqz(hi));
+                let ovf = self.binc(Bin::Xor, z, 1);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let o = self.binc(Bin::Shl, ovf, 11);
+                let f = self.bin(Bin::Or, kept, ovf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
             Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets
             | Setns | Seto | Setno | Setp | Setnp => {
                 let v = self.cond(i.condition_code());
@@ -1725,7 +1917,8 @@ impl Fe<'_> {
                 let s = self.sext(eax, 2);
                 self.set_reg32(Register::EAX, s);
             }
-            Nop => {}
+            // The interpreter's wait does nothing (no pending x87 exceptions).
+            Nop | Wait => {}
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -1816,9 +2009,14 @@ pub struct Stats {
     pub fallbacks: u32,
     pub ops: u32,
     /// The vector registers the lowered code uses (bit r: xmm r, bit 8 + r: mm r), in the state
-    /// struct (`ir::S_XMM`, `ir::S_MM`): the host copies them in and out around the region and its fallbacks.
-    pub xmm: u16,
+    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack and control word
+    /// (`ir::S_FTOP`, `ir::S_ST`, `ir::S_FCW`): the host copies them in and out around the region
+    /// and its fallbacks.
+    pub xmm: u32,
 }
+
+/// Stats::xmm's bit for the x87 stack.
+pub const X87_USED: u32 = 1 << 16;
 
 /// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
 fn is_back(target: u32, at: u32) -> bool {
@@ -1853,6 +2051,10 @@ pub fn supported(i: &Instruction) -> bool {
     if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
         return false;
     }
+    // The memory forms take 2, 4 or 8 bytes, which mem_ok's address forms cover.
+    if x87_code(i.code()) {
+        return (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
+    }
     let m = i.mnemonic();
     let sse = is_sse(m) || vec_code(i.code());
     // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
@@ -1885,11 +2087,13 @@ pub fn supported(i: &Instruction) -> bool {
             | Sar
             | Rcr
             | Imul
+            | Mul
             | Xchg
             | Leave
             | Cdq
             | Cwde
             | Nop
+            | Wait
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -1952,6 +2156,7 @@ pub fn supported(i: &Instruction) -> bool {
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
+        Mul => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
@@ -1986,6 +2191,40 @@ fn vec_code(c: Code) -> bool {
             | Packssdw_mm_mmm64
             | Cvttps2pi_mm_xmmm64
             | Cvttss2si_r32_xmmm32
+    )
+}
+
+/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i); fild of
+/// 16-, 32- and 64-bit integers, fist/fistp of 16- and 32-bit ones, fistp of 64-bit ones; fxch
+/// st(i) (its DD C8+i and DF C8+i aliases too, which the interpreter runs as fxch); fldcw and
+/// fnstcw (fstcw decodes as wait, then fnstcw). Not the 80-bit forms, fisttp, nor fstp's
+/// aliases (DF D0+i, DF D8+i).
+fn x87_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Fld_m32fp
+            | Fld_m64fp
+            | Fld_sti
+            | Fst_m32fp
+            | Fst_m64fp
+            | Fstp_m32fp
+            | Fstp_m64fp
+            | Fst_sti
+            | Fstp_sti
+            | Fild_m16int
+            | Fild_m32int
+            | Fild_m64int
+            | Fist_m16int
+            | Fist_m32int
+            | Fistp_m16int
+            | Fistp_m32int
+            | Fistp_m64int
+            | Fxch_st0_sti
+            | Fxch_st0_sti_DDC8
+            | Fxch_st0_sti_DFC8
+            | Fldcw_m2byte
+            | Fnstcw_m2byte
     )
 }
 
