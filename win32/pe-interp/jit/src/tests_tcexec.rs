@@ -220,7 +220,7 @@ fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option<Loaded> {
     let cb = CString::new("tcx_cb").unwrap();
     let slot = unsafe { dlsym(h, cb.as_ptr()) } as *mut usize;
     assert!(!slot.is_null(), "{name}: no tcx_cb");
-    unsafe { *slot = callee as usize };
+    unsafe { *slot = callee as *const () as usize };
     let fns = entries
         .iter()
         .map(|e| {
