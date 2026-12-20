@@ -1836,7 +1836,19 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.set(0, x.sin());
             ctx.cpu.fpu.push(x.cos());
         }
-        Fsqrt => ctx.cpu.fpu.set(0, st0(ctx).sqrt()),
+        // A NaN result is x86's, not the host's or the build's: quiet(x) for a NaN, else the
+        // default NaN (fsqrt of a negative); probed with the host's fsqrt (theseus-jit
+        // tests_lowered3 x87_sqrt_hardware).
+        Fsqrt => {
+            let x = st0(ctx);
+            let r = x.sqrt();
+            let r = if r.is_nan() {
+                f64::from_bits(x86_nan64(x.to_bits(), x.to_bits()))
+            } else {
+                r
+            };
+            ctx.cpu.fpu.set(0, r)
+        }
         Fxch => {
             let t = fpu_get(ctx, i, 0);
             let o = fpu_get(ctx, i, 1);
@@ -2418,8 +2430,10 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                     _ => (b as f32).sqrt() as f64,
                 }
             };
-            // A NaN from add/sub/mul/div is x86's, not the host's or the build's (issue 2278).
-            let v = if v.is_nan() && !matches!(m, Minss | Minsd | Maxss | Maxsd | Sqrtss | Sqrtsd) {
+            // A NaN from add/sub/mul/div/sqrt is x86's, not the host's or the build's (issue
+            // 2278). sqrt's one operand is the source (b): quiet(b), else the default NaN.
+            let a = if matches!(m, Sqrtss | Sqrtsd) { b } else { a };
+            let v = if v.is_nan() && !matches!(m, Minss | Minsd | Maxss | Maxsd) {
                 if double {
                     f64::from_bits(x86_nan64(a.to_bits(), b.to_bits()))
                 } else {

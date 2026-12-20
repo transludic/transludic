@@ -239,13 +239,98 @@ fn x87_unary() {
     assert_eq!(runs, 2 * cases.len() * 9 * F64S.len() * 4);
 }
 
-/// fsqrt's result bits from the JIT against the host's sqrtsd (the interpreter's model of
-/// fsqrt: f64 arithmetic, x86's NaN rules), so the expected values aren't only the
-/// interpreter's.
+/// The host x87's fsqrt of the double `a`: fld m64 (an SNaN comes in quieted), fsqrt at double
+/// precision (control word 0x027f, so a result is rounded once, as the f64 model rounds it),
+/// fstp m64.
+#[cfg(target_arch = "x86_64")]
+fn fsqrt_hw(a: u64) -> u64 {
+    use std::arch::asm;
+    let (mut r, mut cw, pcw) = (0u64, 0u16, 0x027fu16);
+    let (pa, pr, pc, pp) = (
+        &a as *const u64,
+        &mut r as *mut u64,
+        &mut cw as *mut u16,
+        &pcw as *const u16,
+    );
+    // SAFETY: the pointers are live locals; fninit then fldcw restore the control word, and
+    // the stack is left empty as the sequence found it.
+    unsafe {
+        asm!("fnstcw [{c}]", "fninit", "fldcw [{p}]", "fld qword ptr [{a}]", "fsqrt",
+            "fstp qword ptr [{r}]", "fnclex", "fldcw [{c}]",
+            a = in(reg) pa, r = in(reg) pr, c = in(reg) pc, p = in(reg) pp);
+        std::ptr::read_volatile(pr)
+    }
+}
+/// sqrtsd and sqrtss (register destination, memory source) against the host's SSE
+/// (_mm_sqrt_sd/_mm_sqrt_ss): the JIT's and the interpreter's bits must be the hardware's for
+/// every F64S value (and each one's single-precision high half), NaNs included: an SNaN source
+/// comes back quiet, a negative gives the default NaN.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn sse_sqrt_hardware() {
+    use std::arch::x86_64::{
+        _mm_castps_si128, _mm_castsi128_ps, _mm_cvtsd_f64, _mm_cvtsi128_si32, _mm_set_sd,
+        _mm_set1_epi32, _mm_setzero_pd, _mm_sqrt_sd, _mm_sqrt_ss,
+    };
+    let _serial = crate::tests_exec::serial();
+    let cases = vec![
+        case("sqrtsd m64; movsd m64", |a| {
+            a.sqrtsd(xmm0, qword_ptr(esi))?;
+            a.movsd_2(qword_ptr(esi + 8), xmm0)?;
+            a.ret()
+        }),
+        case("sqrtss m32; movss m32", |a| {
+            a.sqrtss(xmm1, dword_ptr(esi))?;
+            a.movss(dword_ptr(esi + 8), xmm1)?;
+            a.ret()
+        }),
+    ];
+    let mut bad = Vec::new();
+    for canon in [false, true] {
+        let (mut ctx, mut j, idx) = compiled(&cases, canon);
+        for &a in &F64S {
+            let a32 = (a >> 32) as u32;
+            // SAFETY: SSE2 is in the x86_64 baseline.
+            let want = unsafe {
+                [
+                    _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(f64::from_bits(a))))
+                        .to_bits(),
+                    _mm_cvtsi128_si32(_mm_castps_si128(_mm_sqrt_ss(_mm_castsi128_ps(
+                        _mm_set1_epi32(a32 as i32),
+                    )))) as u32 as u64,
+                ]
+            };
+            for (k, &i) in idx.iter().enumerate() {
+                let r = &mut ctx.cpu.regs;
+                (r.esi, r.esp) = (DATA, STACK);
+                ctx.memory.write::<u32>(STACK, DONE);
+                if k == 0 {
+                    ctx.memory.write::<u64>(DATA, a);
+                    ctx.memory.write::<u64>(DATA + 8, 0);
+                } else {
+                    ctx.memory.write::<u32>(DATA, a32);
+                    ctx.memory.write::<u64>(DATA + 8, 0);
+                }
+                let (_, d) = diff_run(&mut j, &mut ctx, i);
+                let got = ctx.memory.read::<u64>(DATA + 8);
+                if !d.is_empty() || got != want[k] {
+                    bad.push(format!(
+                        "{}, canon {canon}, {a:#x}: got {got:#x}, host {:#x} {d:?}",
+                        cases[k].0, want[k]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// fsqrt's result bits from the JIT and the interpreter against the host's own fsqrt
+/// (`fsqrt_hw`), so the expected values are the hardware's, not the interpreter's: a NaN comes
+/// back quiet, a negative gives the default NaN.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn x87_sqrt_hardware() {
-    use std::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_pd};
     let _serial = crate::tests_exec::serial();
     let cases = vec![case("fld m64; fsqrt; fstp m64", |a| {
         a.fld(qword_ptr(esi))?;
@@ -257,15 +342,7 @@ fn x87_sqrt_hardware() {
     for canon in [false, true] {
         let (mut ctx, mut j, idx) = compiled(&cases, canon);
         for &a in &F64S {
-            // fld m64 quiets a signalling NaN before the square root sees it.
-            let q = if (a & !(1 << 63)) > 0x7ff0_0000_0000_0000 {
-                a | 1 << 51
-            } else {
-                a
-            };
-            // SAFETY: SSE2 is in the x86_64 baseline.
-            let want =
-                unsafe { _mm_cvtsd_f64(_mm_sqrt_pd(_mm_set_sd(f64::from_bits(q)))) }.to_bits();
+            let want = fsqrt_hw(a);
             let r = &mut ctx.cpu.regs;
             (r.esi, r.esp) = (DATA, STACK);
             ctx.cpu.fpu = Default::default();
