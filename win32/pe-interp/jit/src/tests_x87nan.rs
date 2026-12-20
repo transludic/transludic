@@ -198,3 +198,179 @@ fn x87_nan_hardware() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(nans > 1000, "only {nans} NaN results");
 }
+
+/// The LLVM back end's half of the rule (llvm.rs X87::Arith), run and not only compiled: the
+/// same forms lowered (front::form, front::lower) into one llvm::module, built with rustup's
+/// opt and llc and linked by cc to a small C driver (state struct, 1 MiB of guest memory, the
+/// helpers aborting), which runs every (form, a, b) and returns st(0)'s stored bits. They must be
+/// the host x87's (`hw`). The tools are required: a missing one fails this test instead of
+/// skipping it.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x87_nan_llvm_hardware() {
+    use crate::ir::{S_FCW, S_FTOP, S_ST, STATE_SIZE};
+    use crate::tests_exec::{CODE, SPAN};
+    use crate::{front, llvm};
+    use std::process::Command;
+    let (cs, forms) = cases();
+    let mut mem = vec![0u8; 0x10_0000];
+    let pcs: Vec<u32> = (0..cs.len() as u32).map(|k| CODE + k * SPAN).collect();
+    for ((name, f), &pc) in cs.iter().zip(&pcs) {
+        let mut a = CodeAssembler::new(32).unwrap();
+        f(&mut a).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let bytes = a.assemble(pc as u64).unwrap();
+        mem[pc as usize..pc as usize + bytes.len()].copy_from_slice(&bytes);
+    }
+    let end = CODE + cs.len() as u32 * SPAN;
+    let read = |a: u32| {
+        let mut b = [0u8; 15];
+        for (k, x) in b.iter_mut().enumerate() {
+            *x = mem.get(a as usize + k).copied().unwrap_or(0);
+        }
+        b
+    };
+    let plain = |a: u32| (CODE..end).contains(&a);
+    let regions: Vec<_> = cs
+        .iter()
+        .zip(&pcs)
+        .map(|((name, _), &pc)| {
+            let f = front::form(pc, &read, &plain).unwrap_or_else(|| panic!("{name}: no region"));
+            let (r, st) = front::lower(&f);
+            assert_eq!(st.fallbacks, 0, "{name}: a fallback (the driver has none)");
+            r
+        })
+        .collect();
+    let ll = llvm::module(&regions.iter().collect::<Vec<_>>());
+    let tool = |n: &str| {
+        crate::tests_ir::tool(n).unwrap_or_else(|| {
+            panic!("{n}: not in the toolchain (rustup component add llvm-tools)")
+        })
+    };
+    let dir = std::env::temp_dir().join(format!("theseus-jit-x87nan-ll-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |n: &str| dir.join(n);
+    std::fs::write(p("r.ll"), &ll).unwrap();
+    let decls: String = pcs
+        .iter()
+        .map(|pc| format!("int32_t r_{pc:x}(void *, void *);\n"))
+        .collect();
+    let table: Vec<String> = pcs.iter().map(|pc| format!("r_{pc:x}")).collect();
+    let driver = format!(
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+{decls}
+static int32_t (*fns[])(void *, void *) = {{ {table} }};
+int32_t jit_fallback(void *s, int32_t k) {{ fprintf(stderr, "jit_fallback %d\n", k); exit(3); }}
+int32_t jit_ext(void *s, int32_t t) {{ fprintf(stderr, "jit_ext %d\n", t); exit(3); }}
+int32_t jit_poll(void *s) {{ return 0; }}
+void jit_call(void *s, void *m, int32_t t, int32_t r) {{ fprintf(stderr, "jit_call\n"); exit(3); }}
+/* Records in: u32 region, the state struct, the 24 data bytes at DATA; out: the u64 at DATA + 16
+   and the region's next pc. */
+int main(int argc, char **argv) {{
+    FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
+    uint8_t *mem = calloc(1, {memsz});
+    _Alignas(16) uint8_t st[{state}];
+    uint32_t k, done = {done};
+    if (!in || !out || !mem) return 2;
+    while (fread(&k, 4, 1, in) == 1) {{
+        if (fread(st, {state}, 1, in) != 1 || fread(mem + {data}, 24, 1, in) != 1 || k >= {n}) return 2;
+        memcpy(mem + {stack}, &done, 4);
+        int32_t next = fns[k](st, mem);
+        fwrite(mem + {data} + 16, 8, 1, out);
+        fwrite(&next, 4, 1, out);
+    }}
+    return fclose(out) != 0;
+}}
+"#,
+        table = table.join(", "),
+        memsz = mem.len(),
+        state = STATE_SIZE,
+        done = DONE,
+        data = DATA,
+        stack = STACK,
+        n = pcs.len(),
+    );
+    std::fs::write(p("driver.c"), driver).unwrap();
+    let run = |c: &mut Command, what: &str| {
+        let o = c.output().unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(
+            o.status.success(),
+            "{what}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    run(
+        Command::new(tool("opt"))
+            .args(["-O2", "-o"])
+            .arg(p("r.bc"))
+            .arg(p("r.ll")),
+        "opt",
+    );
+    run(
+        Command::new(tool("llc"))
+            .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+            .arg(p("r.o"))
+            .arg(p("r.bc")),
+        "llc",
+    );
+    run(
+        Command::new("cc")
+            .args(["-O1", "-o"])
+            .arg(p("drv"))
+            .arg(p("driver.c"))
+            .arg(p("r.o")),
+        "cc",
+    );
+    let mut input = Vec::new();
+    let mut want = Vec::new();
+    for (k, &(form, op)) in forms.iter().enumerate() {
+        for &a in &VALS {
+            for (bi, &b) in VALS.iter().enumerate() {
+                let b32 = VALS32[bi % VALS32.len()];
+                want.push((k, a, b, b32, hw(form, op, a, b, b32)));
+                let mut st = vec![0u8; STATE_SIZE as usize];
+                let w32 = |st: &mut [u8], o: usize, v: u32| {
+                    st[o..o + 4].copy_from_slice(&v.to_le_bytes())
+                };
+                w32(&mut st, std::mem::offset_of!(runtime::Regs, esi), DATA);
+                w32(&mut st, std::mem::offset_of!(runtime::Regs, esp), STACK);
+                w32(&mut st, S_FTOP as usize, 6);
+                w32(&mut st, S_FCW as usize, 0x37f);
+                let s6 = S_ST as usize + 6 * 8;
+                st[s6..s6 + 8].copy_from_slice(&a.to_le_bytes());
+                st[s6 + 8..s6 + 16].copy_from_slice(&b.to_le_bytes());
+                input.extend((k as u32).to_le_bytes());
+                input.extend(st);
+                input.extend(b.to_le_bytes());
+                input.extend(b32.to_le_bytes());
+                input.extend([0u8; 12]);
+            }
+        }
+    }
+    std::fs::write(p("in.bin"), input).unwrap();
+    run(
+        Command::new(p("drv")).arg(p("in.bin")).arg(p("out.bin")),
+        "driver",
+    );
+    let out = std::fs::read(p("out.bin")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.len(), want.len() * 12, "driver output");
+    let (mut bad, mut nans) = (Vec::new(), 0);
+    for (&(k, a, b, b32, want), rec) in want.iter().zip(out.chunks(12)) {
+        let got = u64::from_le_bytes(rec[..8].try_into().unwrap());
+        let next = u32::from_le_bytes(rec[8..].try_into().unwrap());
+        let nan = want & !(1 << 63) > 0x7ff0_0000_0000_0000;
+        nans += usize::from(nan);
+        // Ordinary results are the f64 model's (no 80-bit precision): NaNs only.
+        if (next != DONE || nan && got != want) && bad.len() < 16 {
+            let name = &cs[k].0;
+            bad.push(format!(
+                "{name}, a {a:#x}, b {b:#x} / {b32:#x}: got {got:#x} (next {next:#x}), host {want:#x}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "LLVM:\n{}", bad.join("\n"));
+    assert!(nans > 500, "only {nans} NaN results");
+}

@@ -5,7 +5,7 @@
 use crate::ir::*;
 use crate::{front, llvm, wasm};
 
-fn tool(name: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn tool(name: &str) -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()
