@@ -33,6 +33,15 @@ fn context() -> Context {
     ctx
 }
 
+/// Each test runs in a process of its own: context() replaces kernel32's process heap, global
+/// state, and a parallel test's init_state in between left CreateBitmap an empty heap (issue 2345).
+fn own(test: &str, f: impl FnOnce(&mut Context)) {
+    crate::test_util::in_own_process(test, || {
+        let mut ctx = context();
+        f(&mut ctx);
+    });
+}
+
 fn display_bpp(ctx: &mut Context) -> u32 {
     let hdc = GetDC(ctx, HWND::null());
     let bpp = gdi32::GetDeviceCaps(ctx, hdc, Ok(gdi32::GetDeviceCapsArg::BITSPIXEL)) as u32;
@@ -42,7 +51,12 @@ fn display_bpp(ctx: &mut Context) -> u32 {
 
 fn bitmap(ctx: &mut Context, w: i32, h: i32, bpp: u32) -> u32 {
     let b = CreateBitmap(ctx, w, h, 1, bpp, BITS).to_raw();
-    assert_ne!(b, 0, "CreateBitmap failed");
+    assert_ne!(
+        b,
+        0,
+        "CreateBitmap failed, error {}",
+        crate::kernel32::last_error()
+    );
     b
 }
 
@@ -124,87 +138,93 @@ fn icon_info(
 /// cursoricon.c 890-911: no mask (with or without a colour bitmap) fails, the last error kept.
 #[test]
 fn no_mask_fails_with_the_error_untouched() {
-    let mut ctx = context();
-    let ctx = &mut ctx;
-    let bpp = display_bpp(ctx);
-    let color = bitmap(ctx, 16, 16, bpp);
-    for c in [0, color] {
-        crate::kernel32::set_last_error(0xdeadbeaf);
-        assert_eq!(
-            create(ctx, true, 8, 0, c),
-            0,
-            "CreateIconIndirect should fail"
-        );
-        assert_eq!(crate::kernel32::last_error(), 0xdeadbeaf);
-    }
+    own(
+        concat!(module_path!(), "::no_mask_fails_with_the_error_untouched"),
+        |ctx| {
+            let bpp = display_bpp(ctx);
+            let color = bitmap(ctx, 16, 16, bpp);
+            for c in [0, color] {
+                crate::kernel32::set_last_error(0xdeadbeaf);
+                assert_eq!(
+                    create(ctx, true, 8, 0, c),
+                    0,
+                    "CreateIconIndirect should fail"
+                );
+                assert_eq!(crate::kernel32::last_error(), 0xdeadbeaf);
+            }
+        },
+    );
 }
 
 /// cursoricon.c 913-922: a 16x16 mask and display-depth colour bitmap: a 16x16 icon, hotspot
 /// at the centre (the 8, 8 given is ignored for an icon), the mask's bits kept.
 #[test]
 fn mask_and_color() {
-    let mut ctx = context();
-    let ctx = &mut ctx;
-    let bpp = display_bpp(ctx);
-    let (mask, color) = (bitmap(ctx, 16, 16, 1), bitmap(ctx, 16, 16, bpp));
-    let icon = create(ctx, true, 8, mask, color);
-    assert_ne!(icon, 0, "CreateIconIndirect failed");
-    icon_info(ctx, icon, 16, 16, 16, true, true);
-    assert_eq!(DestroyIcon(ctx, icon), 1);
+    own(concat!(module_path!(), "::mask_and_color"), |ctx| {
+        let bpp = display_bpp(ctx);
+        let (mask, color) = (bitmap(ctx, 16, 16, 1), bitmap(ctx, 16, 16, bpp));
+        let icon = create(ctx, true, 8, mask, color);
+        assert_ne!(icon, 0, "CreateIconIndirect failed");
+        icon_info(ctx, icon, 16, 16, 16, true, true);
+        assert_eq!(DestroyIcon(ctx, icon), 1);
+    });
 }
 
 /// cursoricon.c 927-946: a 16x32 mask alone is a 16x16 monochrome icon (AND over XOR, the
 /// whole mask kept); the same bitmap as mask and colour is a 16x32 colour icon.
 #[test]
 fn mask_only_and_mask_as_color() {
-    let mut ctx = context();
-    let ctx = &mut ctx;
-    let mask = bitmap(ctx, 16, 32, 1);
-    let icon = create(ctx, true, 8, mask, 0);
-    assert_ne!(icon, 0);
-    icon_info(ctx, icon, 16, 16, 32, true, false);
-    assert_eq!(DestroyIcon(ctx, icon), 1);
-    let icon = create(ctx, true, 8, mask, mask);
-    assert_ne!(icon, 0);
-    icon_info(ctx, icon, 16, 32, 32, true, true);
-    assert_eq!(DestroyIcon(ctx, icon), 1);
+    own(
+        concat!(module_path!(), "::mask_only_and_mask_as_color"),
+        |ctx| {
+            let mask = bitmap(ctx, 16, 32, 1);
+            let icon = create(ctx, true, 8, mask, 0);
+            assert_ne!(icon, 0);
+            icon_info(ctx, icon, 16, 16, 32, true, false);
+            assert_eq!(DestroyIcon(ctx, icon), 1);
+            let icon = create(ctx, true, 8, mask, mask);
+            assert_ne!(icon, 0);
+            icon_info(ctx, icon, 16, 32, 32, true, true);
+            assert_eq!(DestroyIcon(ctx, icon), 1);
+        },
+    );
 }
 
 /// cursoricon.c 951-978: 1 x i masks (i = 0..4; 0 is CreateBitmap's 1x1 default) and a 16-bit
 /// 16x32 mask, each without colour: 1 x i/2 and 16x16 icons, 1-bit masks of the full height.
 #[test]
 fn odd_masks() {
-    let mut ctx = context();
-    let ctx = &mut ctx;
-    for i in 0..=4u32 {
-        let mask = bitmap(ctx, 1, i as i32, 1);
-        let icon = create(ctx, true, 0, mask, 0);
-        assert_ne!(icon, 0, "1x{i}");
-        icon_info(ctx, icon, 1, i / 2, i.max(1), false, false);
-        DestroyIcon(ctx, icon);
-        DeleteObject(ctx, HANDLE::from_raw(mask));
-    }
-    let mask = bitmap(ctx, 16, 32, 16);
-    let icon = create(ctx, true, 8, mask, 0);
-    assert_ne!(icon, 0);
-    icon_info(ctx, icon, 16, 16, 32, false, false);
+    own(concat!(module_path!(), "::odd_masks"), |ctx| {
+        for i in 0..=4u32 {
+            let mask = bitmap(ctx, 1, i as i32, 1);
+            let icon = create(ctx, true, 0, mask, 0);
+            assert_ne!(icon, 0, "1x{i}");
+            icon_info(ctx, icon, 1, i / 2, i.max(1), false, false);
+            DestroyIcon(ctx, icon);
+            DeleteObject(ctx, HANDLE::from_raw(mask));
+        }
+        let mask = bitmap(ctx, 16, 32, 16);
+        let icon = create(ctx, true, 8, mask, 0);
+        assert_ne!(icon, 0);
+        icon_info(ctx, icon, 16, 16, 32, false, false);
+    });
 }
 
 /// cursoricon.c 980-1044: DIB sections (8-, 16- and 32-bit as the mask, a 1-bit one as the
 /// colour): 32x32 colour icons whose colour bitmap is display-depth.
 #[test]
 fn dib_sections() {
-    let mut ctx = context();
-    let ctx = &mut ctx;
-    let color = dib(ctx, 1);
-    for bpp in [8, 16, 32] {
-        let mask = dib(ctx, bpp);
-        let icon = create(ctx, true, 8, mask, color);
-        assert_ne!(icon, 0, "{bpp}-bit mask");
-        icon_info(ctx, icon, 32, 32, 32, false, true);
-        assert_eq!(DestroyIcon(ctx, icon), 1);
-        DeleteObject(ctx, HANDLE::from_raw(mask));
-    }
+    own(concat!(module_path!(), "::dib_sections"), |ctx| {
+        let color = dib(ctx, 1);
+        for bpp in [8, 16, 32] {
+            let mask = dib(ctx, bpp);
+            let icon = create(ctx, true, 8, mask, color);
+            assert_ne!(icon, 0, "{bpp}-bit mask");
+            icon_info(ctx, icon, 32, 32, 32, false, true);
+            assert_eq!(DestroyIcon(ctx, icon), 1);
+            DeleteObject(ctx, HANDLE::from_raw(mask));
+        }
+    });
 }
 
 /// A cursor keeps the hotspot given (dlls/user32/cursoricon.c CreateIconIndirect; test_CreateIcon
@@ -214,24 +234,27 @@ fn dib_sections() {
 /// DestroyIcon of it is TRUE.
 #[test]
 fn cursor_hotspot_and_destroy() {
-    let mut ctx = context();
-    let ctx = &mut ctx;
-    let mask = bitmap(ctx, 16, 32, 1);
-    let cursor = create(ctx, false, 3, mask, 0);
-    assert_ne!(cursor, 0);
-    assert!(GetIconInfo(ctx, cursor, OUT));
-    let [f_icon, x, y, ..]: [u32; 5] = ctx.memory.read(OUT);
-    assert_eq!((f_icon, x, y), (0, 3, 3));
-    assert_eq!(DestroyCursor(ctx, cursor), 1);
-    crate::kernel32::set_last_error(0xdeadbeef);
-    assert!(!GetIconInfo(ctx, cursor, OUT), "GetIconInfo succeeded");
-    assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_CURSOR_HANDLE);
+    own(
+        concat!(module_path!(), "::cursor_hotspot_and_destroy"),
+        |ctx| {
+            let mask = bitmap(ctx, 16, 32, 1);
+            let cursor = create(ctx, false, 3, mask, 0);
+            assert_ne!(cursor, 0);
+            assert!(GetIconInfo(ctx, cursor, OUT));
+            let [f_icon, x, y, ..]: [u32; 5] = ctx.memory.read(OUT);
+            assert_eq!((f_icon, x, y), (0, 3, 3));
+            assert_eq!(DestroyCursor(ctx, cursor), 1);
+            crate::kernel32::set_last_error(0xdeadbeef);
+            assert!(!GetIconInfo(ctx, cursor, OUT), "GetIconInfo succeeded");
+            assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_CURSOR_HANDLE);
 
-    let bpp = display_bpp(ctx);
-    let b = bitmap(ctx, 16, 16, bpp);
-    let icon = create(ctx, true, 0, b, b);
-    assert_ne!(icon, 0, "Failed to create icon");
-    assert_eq!(DestroyIcon(ctx, icon), 1, "Failed to destroy icon");
+            let bpp = display_bpp(ctx);
+            let b = bitmap(ctx, 16, 16, bpp);
+            let icon = create(ctx, true, 0, b, b);
+            assert_ne!(icon, 0, "Failed to create icon");
+            assert_eq!(DestroyIcon(ctx, icon), 1, "Failed to destroy icon");
+        },
+    );
 }
 
 /// test_DestroyCursor (2659-2726): DestroyCursor of the current cursor is FALSE, the last error
