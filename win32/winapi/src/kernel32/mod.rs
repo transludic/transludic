@@ -171,6 +171,8 @@ mod tests_console_fixes;
 #[cfg(test)]
 mod tests_console_inherit;
 #[cfg(test)]
+mod tests_console_peb;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpconv;

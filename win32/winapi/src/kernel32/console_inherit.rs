@@ -57,6 +57,22 @@ pub(super) fn for_child(flags: u32) -> Option<String> {
     })
 }
 
+/// The PEB's ProcessParameters->ConsoleHandle: `h`, the console's (its input event's handle: a
+/// handle no other object has, never NULL), or NULL once it is freed. Programs only test it
+/// against NULL (kernel32/tests/console.c 4585, 4643).
+// Wine: dlls/kernelbase/console.c alloc_console (ConsoleHandle = the condrv handle), FreeConsole
+// (ConsoleHandle = NULL)
+pub(super) fn set_peb_console(ctx: &mut Context, h: u32) {
+    match super::process::console_handle_addr(ctx) {
+        Some(at) => ctx.memory.write::<u32>(at, h),
+        None => crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "AllocConsole/FreeConsole before the PEB's ProcessParameters exist (or in 64-bit code): ProcessParameters->ConsoleHandle isn't kept"
+        ),
+    }
+}
+
 /// The console state VAR's value describes (for_child's format), if it is one.
 struct Inherited {
     cursor: (u32, u32),

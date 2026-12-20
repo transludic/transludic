@@ -278,10 +278,12 @@ pub fn AllocConsole(ctx: &mut Context) -> bool {
     drop(c);
     new.input_event =
         super::CreateEventA(ctx, crate::Ptr::new(0), true, false, crate::Ptr::new(0)).to_raw();
+    let reference = new.input_event;
     let mut c = console();
     *c = Some(new);
     log::info!("console: allocated ({WIDTH}x{HEIGHT})");
     drop(c);
+    super::console_inherit::set_peb_console(ctx, reference);
     // Wine: alloc_console ends SetLastError( ERROR_SUCCESS ).
     super::set_last_error(0);
     true
@@ -293,6 +295,7 @@ pub fn AllocConsole(ctx: &mut Context) -> bool {
 #[win32_derive::dllexport]
 pub fn FreeConsole(ctx: &mut Context) -> bool {
     let old = console().take();
+    super::console_inherit::set_peb_console(ctx, 0);
     if let Some(old) = old {
         log::info!("console: freed");
         buffers().clear();
