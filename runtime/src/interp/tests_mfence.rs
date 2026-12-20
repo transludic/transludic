@@ -11,8 +11,11 @@ use super::tests::{context, serial};
 use crate::Context;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+// The flags on cache lines of their own (128 bytes apart, past the adjacent-line prefetch): in
+// one line, a thread's store finds the line already local and drains at once, so the
+// reordering never shows (0 both-zero rounds in 4M at b00268886).
 const X: u32 = 0x30000;
-const Y: u32 = 0x30004;
+const Y: u32 = 0x30080;
 const OUT: u32 = 0xdead_0000;
 
 /// mov dword [mine], 1; mfence (or 3 nops); mov eax, [other]; ret
@@ -34,8 +37,20 @@ fn call(ctx: &mut Context, at: u32, esp: u32) -> u32 {
     ctx.cpu.regs.eax
 }
 
+/// Both threads arrive, then go on together: the later arrival's add lets both out, so they
+/// start a round within about one cache-line transfer of each other.
+fn meet(at: &AtomicU32, r: u32) {
+    at.fetch_add(1, Ordering::AcqRel);
+    while at.load(Ordering::Acquire) < 2 * r {
+        std::hint::spin_loop();
+    }
+}
+
 /// Rounds of the handshake on two host threads sharing guest memory: how many rounds both
-/// threads read 0.
+/// threads read 0. Each thread clears the other's flag before a round, so its own store has to
+/// fetch the line from the other core and waits in the store buffer while its load goes ahead
+/// (with the line it cleared itself, a store would drain at once). The two start together
+/// (meet) and both finish a round before either clears for the next.
 fn both_zero(fence: bool, rounds: u32) -> u32 {
     let a_at = 0x10000u32;
     let b_at = 0x10040u32;
@@ -50,28 +65,24 @@ fn both_zero(fence: bool, rounds: u32) -> u32 {
         super::tests::BLOCKS,
         super::tests::FUNCS,
     );
-    let go = AtomicU32::new(0);
-    let done = AtomicU32::new(0);
+    let start = AtomicU32::new(0);
+    let end = AtomicU32::new(0);
     let read_b = AtomicU32::new(0);
     let mut both = 0;
     std::thread::scope(|s| {
         s.spawn(|| {
             for r in 1..=rounds {
-                while go.load(Ordering::Acquire) != r {
-                    std::hint::spin_loop();
-                }
+                ctx_b.memory.write::<u32>(X, 0);
+                meet(&start, r);
                 read_b.store(call(&mut ctx_b, b_at, 0x70000), Ordering::Relaxed);
-                done.store(r, Ordering::Release);
+                meet(&end, r);
             }
         });
         for r in 1..=rounds {
-            ctx.memory.write::<u32>(X, 0);
             ctx.memory.write::<u32>(Y, 0);
-            go.store(r, Ordering::Release);
+            meet(&start, r);
             let a = call(&mut ctx, a_at, 0x80000);
-            while done.load(Ordering::Acquire) != r {
-                std::hint::spin_loop();
-            }
+            meet(&end, r);
             if a == 0 && read_b.load(Ordering::Relaxed) == 0 {
                 both += 1;
             }
