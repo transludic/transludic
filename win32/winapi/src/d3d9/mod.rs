@@ -5569,7 +5569,7 @@ pub mod IDirect3DDevice9 {
             if l >= rr || rr > o.width || t >= b || b > o.height {
                 return WINEDDERR_INVALIDRECT;
             }
-            let m = format_block(o.format).0 - 1;
+            let m = format_block(o.format).0.saturating_sub(1);
             if l & m != 0
                 || t & m != 0
                 || (rr & m != 0 && rr != o.width)
