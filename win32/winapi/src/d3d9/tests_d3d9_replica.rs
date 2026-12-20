@@ -322,6 +322,67 @@ fn deferred_present_then_lockrect_sees_frame() {
     );
 }
 
+/// THESEUS_D3D9_TIMING (timing.rs) times a draw where its work runs: with the flag on, `draw`
+/// is the render thread's and the game thread's share is `enqueue`; off, `draw` is the game
+/// thread's and nothing is `enqueue`.
+fn timed_where_the_work_runs(cs_flag: &str) {
+    // Safety: the test's own process, before anything reads the environment.
+    unsafe {
+        std::env::set_var("THESEUS_D3D9_CS", cs_flag);
+        std::env::set_var("THESEUS_HEADLESS", "1");
+        std::env::set_var("THESEUS_D3D9_TIMING", "1");
+    }
+    let mut ctx = setup();
+    let ctx = &mut ctx;
+    let dev = device(ctx);
+    assert_eq!(cs::on(), cs_flag == "1");
+    assert!(super::timing::on());
+    // Two frames: the first Present starts the report period (timing::frame_done restarts the
+    // totals), the second's are counted. After each, a back-buffer LockRect reads back in sync:
+    // every job queued before it has run.
+    for _ in 0..2 {
+        frame(ctx, dev);
+        assert_eq!(IDirect3DDevice9::Present(ctx, dev, 0, 0, 0, 0), S_OK);
+        assert_eq!(
+            IDirect3DDevice9::GetBackBuffer(ctx, dev, 0, 0, 0, OUT),
+            S_OK
+        );
+        let bb = ctx.memory.read::<u32>(OUT);
+        assert_eq!(IDirect3DSurface9::LockRect(ctx, bb, LR, 0, 0x10), S_OK);
+        assert_eq!(IDirect3DSurface9::UnlockRect(ctx, bb), S_OK);
+    }
+    use super::timing::{Phase, calls_for_tests as calls};
+    let (game, render) = (calls(false, Phase::Draw), calls(true, Phase::Draw));
+    let enqueued = calls(false, Phase::Enqueue);
+    if cs::on() {
+        assert!(render >= 1, "no draw timed on the render thread");
+        assert_eq!(game, 0, "a draw's enqueue timed as draw");
+        assert!(enqueued >= 1, "the game thread's hand-off untimed");
+        assert!(
+            calls(true, Phase::Present) >= 1,
+            "present not timed where it ran"
+        );
+    } else {
+        assert!(game >= 1, "no draw timed");
+        assert_eq!((render, enqueued), (0, 0));
+    }
+}
+
+#[test]
+fn timing_draw_flag_off() {
+    in_own_process(concat!(module_path!(), "::timing_draw_flag_off"), || {
+        timed_where_the_work_runs("0")
+    });
+}
+
+#[test]
+fn timing_draw_is_the_render_threads_work() {
+    in_own_process(
+        concat!(module_path!(), "::timing_draw_is_the_render_threads_work"),
+        || timed_where_the_work_runs("1"),
+    );
+}
+
 /// With Present deferred, the sync entry points drain first: a sync call made while a Present
 /// is still queued (render thread held) observes it finished; and with THESEUS_D3D9_CS_FRAMES=1
 /// the next Present waits until the earlier one ran (the frame gate).

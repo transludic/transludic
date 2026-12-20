@@ -3230,7 +3230,10 @@ pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
         st,
         &drawn,
         |gx| up_copies(gx, &d),
-        move |gx, st| draw_gx(gx, st, &d),
+        move |gx, st| {
+            let _t = super::timing::span(super::timing::Phase::Draw);
+            draw_gx(gx, st, &d)
+        },
     );
 }
 
@@ -3249,7 +3252,10 @@ pub fn clear(
         ctx,
         st,
         |_| Vec::new(),
-        move |gx, st| clear_gx(gx, st, &rects, flags, c, z, s),
+        move |gx, st| {
+            let _t = super::timing::span(super::timing::Phase::Clear);
+            clear_gx(gx, st, &rects, flags, c, z, s)
+        },
     );
 }
 
@@ -3262,6 +3268,7 @@ pub fn color_fill(
     c: u32,
 ) -> bool {
     if !super::cs::deferring() {
+        let _t = super::timing::span(super::timing::Phase::ColorFill);
         return color_fill_gx(&Gx::of(ctx), st, surface, rect, c);
     }
     super::cs::defer(
@@ -3269,6 +3276,7 @@ pub fn color_fill(
         st,
         |_| Vec::new(),
         move |gx, st| {
+            let _t = super::timing::span(super::timing::Phase::ColorFill);
             color_fill_gx(gx, st, surface, rect, c);
         },
     );
@@ -3280,7 +3288,10 @@ pub fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
         ctx,
         st,
         |_| Vec::new(),
-        move |gx, st| gen_mips_gx(gx, st, tex),
+        move |gx, st| {
+            let _t = super::timing::span(super::timing::Phase::GenMips);
+            gen_mips_gx(gx, st, tex)
+        },
     );
 }
 
@@ -3297,16 +3308,25 @@ pub fn stretch_rect(
         ctx,
         st,
         |_| Vec::new(),
-        move |gx, st| stretch_rect_gx(gx, st, src, src_rect, dst, dst_rect, filter),
+        move |gx, st| {
+            let _t = super::timing::span(super::timing::Phase::StretchRect);
+            stretch_rect_gx(gx, st, src, src_rect, dst, dst_rect, filter)
+        },
     );
 }
 
 pub fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
-    super::cs::call(ctx, st, |gx, st| read_rgba_gx(gx, st, surface))
+    super::cs::call(ctx, st, |gx, st| {
+        let _t = super::timing::span(super::timing::Phase::ReadBack);
+        read_rgba_gx(gx, st, surface)
+    })
 }
 
 pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {
-    super::cs::call(ctx, st, |gx, st| read_depth_gx(gx, st, surface))
+    super::cs::call(ctx, st, |gx, st| {
+        let _t = super::timing::span(super::timing::Phase::ReadBack);
+        read_depth_gx(gx, st, surface)
+    })
 }
 
 pub fn write_depth(
@@ -3335,7 +3355,10 @@ pub fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
 }
 
 pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
-    super::cs::call_mut(ctx, st, |ctx, st| read_back_here(ctx, st, surface, into))
+    super::cs::call_mut(ctx, st, |ctx, st| {
+        let _t = super::timing::span(super::timing::Phase::ReadBack);
+        read_back_here(ctx, st, surface, into)
+    })
 }
 
 /// Present stays sync (crender-NOTES "Stage 1b"): drain, then read the frame back. The
@@ -3353,6 +3376,7 @@ pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
         // presents it later, the game goes on (frame gate THESEUS_D3D9_CS_FRAMES).
         if !wanted
             && super::cs::defer_present(ctx, st, move |gx, st| {
+                let _t = super::timing::span(super::timing::Phase::Present);
                 let _ = present_here(gx, st, backbuffer, false, win);
                 st.uploaded.clear();
             })
@@ -3361,6 +3385,7 @@ pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
         }
     }
     super::cs::call_mut(ctx, st, |ctx, st| {
+        let _t = super::timing::span(super::timing::Phase::Present);
         let f = present_here(&Gx::of(ctx), st, backbuffer, wanted, win);
         if super::cs::on_render_thread() {
             st.uploaded.clear();
