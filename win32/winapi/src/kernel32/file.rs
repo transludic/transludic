@@ -379,6 +379,11 @@ pub(crate) fn walk(mut result: std::path::PathBuf, comps: &[String]) -> std::pat
                 }
             }
         }
+        // A short name (LONGDI~1) names the entry it is generated for.
+        if let Some(long) = super::shortname::long_in_dir(&result, comp) {
+            result = result.join(long);
+            continue;
+        }
         result = direct; // may not exist, e.g. a file about to be created
     }
     result
@@ -434,8 +439,11 @@ fn in_overlay(ov: &std::path::Path, rel: &std::path::Path) -> Option<std::path::
             direct
         } else {
             let entries = host::fs::read_dir(&path).ok()?;
-            let entry = entries.iter().find(|e| e.name.eq_ignore_ascii_case(comp))?;
-            path.join(&entry.name)
+            let name = match entries.iter().find(|e| e.name.eq_ignore_ascii_case(comp)) {
+                Some(e) => e.name.clone(),
+                None => super::shortname::long_in_dir(&path, comp)?,
+            };
+            path.join(name)
         };
     }
     Some(path)
@@ -2333,8 +2341,11 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let root = named_root || (on_cd && guest.comps.is_empty());
     let dir = guest.host();
     let mut entries = Vec::new();
-    for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
-        if !dos_match(file_pattern, &entry.name) {
+    let listing = list_dir(&dir, overlay().map(|ov| (ov, initial_cwd())));
+    // A pattern that is a short name (LONGDI~1) finds the entry it names.
+    let alias = super::shortname::long_for_pattern(file_pattern, &listing);
+    for entry in listing {
+        if !dos_match(file_pattern, &entry.name) && alias.as_deref() != Some(entry.name.as_str()) {
             continue;
         }
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
