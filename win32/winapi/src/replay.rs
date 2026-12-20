@@ -391,7 +391,14 @@ pub fn check(e: &Entry, pre: &[Vec<u8>], ret: u32, out: &State, mem: &[u8]) -> O
     let lo_of = |i: usize| e.pages.get(i).map_or(0u64, |p| p.0 as u64);
     order.sort_unstable_by_key(|&i| lo_of(i));
     for (wa, wb) in &e.writes {
-        let (start, end) = (*wa as u64, *wa as u64 + wb.len() as u64);
+        // An entry is read from a file: a run that would wrap is a corrupt entry, not a panic.
+        let start = *wa as u64;
+        let Some(end) = u64::try_from(wb.len())
+            .ok()
+            .and_then(|n| start.checked_add(n))
+        else {
+            return Some(format!("write run at {wa:x} (+{:x}) overflows", wb.len()));
+        };
         let first = order
             .partition_point(|&i| lo_of(i) <= start)
             .saturating_sub(1);
@@ -399,7 +406,10 @@ pub fn check(e: &Entry, pre: &[Vec<u8>], ret: u32, out: &State, mem: &[u8]) -> O
             let (Some(&(lo, l, _)), Some(page)) = (e.pages.get(i), want.get_mut(i)) else {
                 continue;
             };
-            let (lo, hi) = (lo as u64, lo as u64 + l as u64);
+            let lo = lo as u64;
+            let Some(hi) = lo.checked_add(l as u64) else {
+                return Some(format!("page {lo:x} (+{l:x}) overflows"));
+            };
             if lo >= end {
                 break;
             }
@@ -407,8 +417,18 @@ pub fn check(e: &Entry, pre: &[Vec<u8>], ret: u32, out: &State, mem: &[u8]) -> O
             if from >= to {
                 continue;
             }
-            let src = wb.get((from - start) as usize..(to - start) as usize);
-            let dst = page.get_mut((from - lo) as usize..(to - lo) as usize);
+            // from >= start and from >= lo (from is their max), so these never fail; checked
+            // rather than trusted all the same.
+            let (Some(s0), Some(s1), Some(d0), Some(d1)) = (
+                from.checked_sub(start),
+                to.checked_sub(start),
+                from.checked_sub(lo),
+                to.checked_sub(lo),
+            ) else {
+                continue;
+            };
+            let src = wb.get(s0 as usize..s1 as usize);
+            let dst = page.get_mut(d0 as usize..d1 as usize);
             if let (Some(src), Some(dst)) = (src, dst) {
                 for (d, s) in dst.iter_mut().zip(src) {
                     *d = *s;
@@ -1422,7 +1442,7 @@ fn replay_child(
         let end = h.wrapping_add(*l as usize);
         let one = *l > 0 && h & !0xfff == end.wrapping_sub(1) & !0xfff;
         let starts = h & 0xfff == 0 || *a == 0;
-        let ends = end & 0xfff == 0 || *a as u64 + *l as u64 == glen;
+        let ends = end & 0xfff == 0 || (*a as u64).checked_add(*l as u64) == Some(glen);
         if !(one && starts && ends) {
             return format!(
                 "{name} FAIL page {a:x} (+{l:x}) isn't a host page of this process's guest memory"
