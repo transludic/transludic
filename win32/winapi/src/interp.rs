@@ -174,6 +174,17 @@ fn register_image(memory: &Memory, name: &str, base: u32, size: u32) {
         log::debug!("interp: {name} code {lo:#x}-{hi:#x}");
         runtime::interp_api::add_code_range(lo, hi, true);
     }
+    if let Ok(mut v) = IMAGE_CODE.lock() {
+        v.extend_from_slice(&ranges);
+    }
+}
+
+/// The modules' executable sections as registered ([lo, hi) guest ranges).
+static IMAGE_CODE: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The modules' executable sections registered so far (the replay corpus opens them read-only).
+pub fn image_code() -> Vec<(u32, u32)> {
+    IMAGE_CODE.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
 fn exec_sections(memory: &Memory, base: u32, size: u32) -> Vec<(u32, u32)> {

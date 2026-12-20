@@ -87,8 +87,8 @@ struct Fx<'a> {
     vb: u32,
     slots: u32,
     nblocks: u32,
-    /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`) and one
-    /// f64 (`t + 3`).
+    /// Scratch locals for the x87 ops: two i32 (`t`, `t + 1`), then one i64 (`t + 2`), one f64
+    /// (`t + 3`) and two i64 (`t + 4`, `t + 5`).
     t: u32,
 }
 
@@ -170,6 +170,312 @@ impl Fx<'_> {
         self.i(I::I32And);
     }
 
+    /// The double (bits) a single in local `lx` widens to, on the stack: promote(x), or for a NaN
+    /// quiet(x) widened (sign, 0x7ff8.., the payload << 29; wasm leaves a NaN's bits to the host).
+    fn widen32(&mut self, lx: u32) {
+        self.i(I::LocalGet(lx));
+        self.i(I::I64ExtendI32U);
+        self.i(I::I64Const(0x8000_0000));
+        self.i(I::I64And);
+        self.i(I::I64Const(32));
+        self.i(I::I64Shl);
+        self.i(I::I64Const(0x7ff8_0000_0000_0000));
+        self.i(I::I64Or);
+        self.i(I::LocalGet(lx));
+        self.i(I::I32Const(0x7f_ffff));
+        self.i(I::I32And);
+        self.i(I::I64ExtendI32U);
+        self.i(I::I64Const(29));
+        self.i(I::I64Shl);
+        self.i(I::I64Or);
+        self.i(I::LocalGet(lx));
+        self.i(I::F32ReinterpretI32);
+        self.i(I::F64PromoteF32);
+        self.i(I::I64ReinterpretF64);
+        self.i(I::LocalGet(lx));
+        self.i(I::I32Const(0x7fff_ffff));
+        self.i(I::I32And);
+        self.i(I::I32Const(0x7f80_0000));
+        self.i(I::I32GtU);
+        self.i(I::Select);
+    }
+
+    /// The double (bits) a single in local `lx` widens to with a NaN kept signalling or quiet, on
+    /// the stack (runtime sse.rs widen_raw32): sign, 0x7ff0.., the payload << 29 for a NaN,
+    /// else promote(x).
+    fn widen_raw32(&mut self, lx: u32) {
+        self.i(I::LocalGet(lx));
+        self.i(I::I64ExtendI32U);
+        self.i(I::I64Const(0x8000_0000));
+        self.i(I::I64And);
+        self.i(I::I64Const(32));
+        self.i(I::I64Shl);
+        self.i(I::I64Const(0x7ff0_0000_0000_0000));
+        self.i(I::I64Or);
+        self.i(I::LocalGet(lx));
+        self.i(I::I32Const(0x7f_ffff));
+        self.i(I::I32And);
+        self.i(I::I64ExtendI32U);
+        self.i(I::I64Const(29));
+        self.i(I::I64Shl);
+        self.i(I::I64Or);
+        self.i(I::LocalGet(lx));
+        self.i(I::F32ReinterpretI32);
+        self.i(I::F64PromoteF32);
+        self.i(I::I64ReinterpretF64);
+        self.i(I::LocalGet(lx));
+        self.i(I::I32Const(0x7fff_ffff));
+        self.i(I::I32And);
+        self.i(I::I32Const(0x7f80_0000));
+        self.i(I::I32GtU);
+        self.i(I::Select);
+    }
+
+    /// The x87's NaN of an arithmetic op on the doubles (bits) in i64 locals `a` and `b`, on the
+    /// stack (runtime sse.rs x87_nan64): two NaNs: a QNaN over an SNaN, else the larger
+    /// significand, quieted (equal: quiet(a & b)); one NaN quieted; none: the default NaN.
+    fn x87_nan(&mut self, a: u32, b: u32) {
+        const Q: i64 = 1 << 51;
+        const M: i64 = (1 << 52) - 1;
+        let quiet = |s: &mut Self, x: u32| {
+            s.i(I::LocalGet(x));
+            s.i(I::I64Const(Q));
+            s.i(I::I64Or);
+        };
+        let frac = |s: &mut Self, x: u32| {
+            s.i(I::LocalGet(x));
+            s.i(I::I64Const(M));
+            s.i(I::I64And);
+        };
+        let snan = |s: &mut Self, x: u32| {
+            s.i(I::LocalGet(x));
+            s.i(I::I64Const(Q));
+            s.i(I::I64And);
+            s.i(I::I64Eqz);
+        };
+        // both ? (sa != sb ? (sa ? B : A) : fa > fb ? A : fb > fa ? B : quiet(a & b)) : single
+        quiet(self, b);
+        quiet(self, a);
+        snan(self, a);
+        self.i(I::Select);
+        quiet(self, a);
+        quiet(self, b);
+        self.i(I::LocalGet(a));
+        self.i(I::LocalGet(b));
+        self.i(I::I64And);
+        self.i(I::I64Const(Q));
+        self.i(I::I64Or);
+        frac(self, b);
+        frac(self, a);
+        self.i(I::I64GtU);
+        self.i(I::Select);
+        frac(self, a);
+        frac(self, b);
+        self.i(I::I64GtU);
+        self.i(I::Select);
+        snan(self, a);
+        snan(self, b);
+        self.i(I::I32Ne);
+        self.i(I::Select);
+        // single: nan(a) ? A : nan(b) ? B : the default NaN
+        quiet(self, a);
+        quiet(self, b);
+        self.i(I::I64Const(0xfff8_0000_0000_0000u64 as i64));
+        self.i(I::LocalGet(b));
+        self.nan64();
+        self.i(I::Select);
+        self.i(I::LocalGet(a));
+        self.nan64();
+        self.i(I::Select);
+        self.i(I::LocalGet(a));
+        self.nan64();
+        self.i(I::LocalGet(b));
+        self.nan64();
+        self.i(I::I32And);
+        self.i(I::Select);
+    }
+
+    /// The double (bits) X87::Arith's or X87::Com's source operand holds, on the stack: st(k),
+    /// a single widened keeping a NaN signalling (`widen_raw32`), or a double's halves joined.
+    /// Uses scratch `t`.
+    fn x87_src(&mut self, src: FSrc) {
+        match src {
+            FSrc::St(k) => {
+                self.st_addr(k);
+                self.i(I::I64Load(ma(S_ST as u64, 3)));
+            }
+            FSrc::F32(v) => {
+                let lx = self.l(v);
+                self.widen_raw32(lx);
+            }
+            FSrc::F64(lo, hi) => {
+                let (ll, lh) = (self.l(lo), self.l(hi));
+                self.i(I::LocalGet(lh));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Const(32));
+                self.i(I::I64Shl);
+                self.i(I::LocalGet(ll));
+                self.i(I::I64ExtendI32U);
+                self.i(I::I64Or);
+            }
+        }
+    }
+
+    /// An Sd op's source double (bits), on the stack.
+    fn sd_src(&mut self, src: SdSrc) {
+        match src {
+            SdSrc::Xmm(k) => {
+                self.i(I::LocalGet(0));
+                self.i(I::I64Load(ma(xmm_off(k, 0) as u64, 3)));
+            }
+            SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi)),
+            SdSrc::I32(v) => {
+                let lx = self.l(v);
+                self.i(I::LocalGet(lx));
+                self.i(I::F64ConvertI32S);
+                self.i(I::I64ReinterpretF64);
+            }
+        }
+    }
+
+    /// The scalar double ops (ir::Sd) on the state struct's XMM registers, branch-free but for
+    /// the rare NaN fix-up. Scratch: w = xmm(d)'s double, y = the source's, r = the result.
+    fn sd(&mut self, x: &Sd, lv: u32) {
+        let (w, f, y, r) = (self.t + 2, self.t + 3, self.t + 4, self.t + 5);
+        match *x {
+            Sd::Arith(op, d, src) => {
+                let at = xmm_off(d, 0) as u64;
+                self.i(I::LocalGet(0));
+                self.i(I::I64Load(ma(at, 3)));
+                self.i(I::LocalSet(w));
+                self.sd_src(src);
+                self.i(I::LocalSet(y));
+                match op {
+                    SdOp::Add | SdOp::Sub | SdOp::Mul | SdOp::Div => {
+                        self.i(I::LocalGet(w));
+                        self.i(I::F64ReinterpretI64);
+                        self.i(I::LocalGet(y));
+                        self.i(I::F64ReinterpretI64);
+                        self.i(match op {
+                            SdOp::Add => I::F64Add,
+                            SdOp::Sub => I::F64Sub,
+                            SdOp::Mul => I::F64Mul,
+                            _ => I::F64Div,
+                        });
+                        self.i(I::I64ReinterpretF64);
+                        self.i(I::LocalSet(r));
+                        // nan(w) ? quiet(w) : nan(y) ? quiet(y) : the default NaN (X87::Arith).
+                        self.i(I::LocalGet(r));
+                        self.nan64();
+                        self.i(I::If(wasm_encoder::BlockType::Empty));
+                        self.i(I::LocalGet(w));
+                        self.i(I::I64Const(1 << 51));
+                        self.i(I::I64Or);
+                        self.i(I::LocalGet(y));
+                        self.i(I::I64Const(1 << 51));
+                        self.i(I::I64Or);
+                        self.i(I::I64Const(0xfff8_0000_0000_0000u64 as i64));
+                        self.i(I::LocalGet(y));
+                        self.nan64();
+                        self.i(I::Select);
+                        self.i(I::LocalGet(w));
+                        self.nan64();
+                        self.i(I::Select);
+                        self.i(I::LocalSet(r));
+                        self.i(I::End);
+                    }
+                    SdOp::Min | SdOp::Max => {
+                        self.i(I::LocalGet(w));
+                        self.i(I::LocalGet(y));
+                        self.i(I::LocalGet(w));
+                        self.i(I::F64ReinterpretI64);
+                        self.i(I::LocalGet(y));
+                        self.i(I::F64ReinterpretI64);
+                        self.i(if op == SdOp::Min { I::F64Lt } else { I::F64Gt });
+                        self.i(I::Select);
+                        self.i(I::LocalSet(r));
+                    }
+                    SdOp::Sqrt => {
+                        self.i(I::LocalGet(y));
+                        self.i(I::F64ReinterpretI64);
+                        self.i(I::F64Sqrt);
+                        self.i(I::I64ReinterpretF64);
+                        self.i(I::LocalSet(r));
+                        self.i(I::LocalGet(r));
+                        self.nan64();
+                        self.i(I::If(wasm_encoder::BlockType::Empty));
+                        self.i(I::LocalGet(y));
+                        self.i(I::I64Const(1 << 51));
+                        self.i(I::I64Or);
+                        self.i(I::I64Const(0xfff8_0000_0000_0000u64 as i64));
+                        self.i(I::LocalGet(y));
+                        self.nan64();
+                        self.i(I::Select);
+                        self.i(I::LocalSet(r));
+                        self.i(I::End);
+                    }
+                    SdOp::Mov => {
+                        self.i(I::LocalGet(y));
+                        self.i(I::LocalSet(r));
+                    }
+                }
+                self.i(I::LocalGet(0));
+                self.i(I::LocalGet(r));
+                self.i(I::I64Store(ma(at, 3)));
+            }
+            Sd::Cmp(d, src) => {
+                self.i(I::LocalGet(0));
+                self.i(I::I64Load(ma(xmm_off(d, 0) as u64, 3)));
+                self.i(I::LocalSet(w));
+                self.sd_src(src);
+                self.i(I::LocalSet(y));
+                let fw = |s: &mut Self| {
+                    s.i(I::LocalGet(w));
+                    s.i(I::F64ReinterpretI64);
+                };
+                let fy = |s: &mut Self| {
+                    s.i(I::LocalGet(y));
+                    s.i(I::F64ReinterpretI64);
+                };
+                // unordered ? 0x45 : w < y ? 1 : w == y ? 0x40 : 0
+                self.i(I::I32Const(0x45));
+                self.i(I::I32Const(1));
+                self.i(I::I32Const(0x40));
+                self.i(I::I32Const(0));
+                fw(self);
+                fy(self);
+                self.i(I::F64Eq);
+                self.i(I::Select);
+                fw(self);
+                fy(self);
+                self.i(I::F64Lt);
+                self.i(I::Select);
+                fw(self);
+                fw(self);
+                self.i(I::F64Ne);
+                fy(self);
+                fy(self);
+                self.i(I::F64Ne);
+                self.i(I::I32Or);
+                self.i(I::Select);
+                self.i(I::LocalSet(lv));
+            }
+            Sd::ToI32(src, round) => {
+                self.sd_src(src);
+                self.i(I::F64ReinterpretI64);
+                self.i(if round { I::F64Nearest } else { I::F64Trunc });
+                self.i(I::LocalSet(f));
+                // in range ? the integer : 0x8000_0000 (NaN fails the range test).
+                self.i(I::LocalGet(f));
+                self.i(I::I32TruncSatF64S);
+                self.i(I::I32Const(i32::MIN));
+                self.in_range(f, -2147483648.0, 2147483648.0);
+                self.i(I::Select);
+                self.i(I::LocalSet(lv));
+            }
+        }
+    }
+
     /// x86's NaN test of the i64 (a double's bits) on the stack.
     fn nan64(&mut self) {
         self.i(I::I64Const(0x7fff_ffff_ffff_ffff));
@@ -186,32 +492,7 @@ impl Fx<'_> {
         match *x {
             X87::PushF32(v) => {
                 let lx = self.l(v);
-                // promote(x), or quiet(x) widened: sign, 0x7ff8.., the payload << 29.
-                self.i(I::LocalGet(lx));
-                self.i(I::I64ExtendI32U);
-                self.i(I::I64Const(0x8000_0000));
-                self.i(I::I64And);
-                self.i(I::I64Const(32));
-                self.i(I::I64Shl);
-                self.i(I::I64Const(0x7ff8_0000_0000_0000));
-                self.i(I::I64Or);
-                self.i(I::LocalGet(lx));
-                self.i(I::I32Const(0x7f_ffff));
-                self.i(I::I32And);
-                self.i(I::I64ExtendI32U);
-                self.i(I::I64Const(29));
-                self.i(I::I64Shl);
-                self.i(I::I64Or);
-                self.i(I::LocalGet(lx));
-                self.i(I::F32ReinterpretI32);
-                self.i(I::F64PromoteF32);
-                self.i(I::I64ReinterpretF64);
-                self.i(I::LocalGet(lx));
-                self.i(I::I32Const(0x7fff_ffff));
-                self.i(I::I32And);
-                self.i(I::I32Const(0x7f80_0000));
-                self.i(I::I32GtU);
-                self.i(I::Select);
+                self.widen32(lx);
                 self.i(I::LocalSet(w));
                 self.push(t, t2, w);
             }
@@ -346,6 +627,114 @@ impl Fx<'_> {
                 self.i(I::I32Const(min));
                 self.in_range(d, lo, hi);
                 self.i(I::Select);
+                self.i(I::LocalSet(lv));
+            }
+            X87::Arith(op, d, src) => {
+                // t2 = &st(d); x = st(d); y = the source; (a, b) = the interpreter's operands
+                // (reversed for fsubr/fdivr); r = a op b, a NaN fixed to x86's; st(d) = r.
+                let (y, r) = (self.t + 4, self.t + 5);
+                self.st_addr(d);
+                self.i(I::LocalSet(t2));
+                self.i(I::LocalGet(t2));
+                self.i(I::I64Load(st));
+                self.i(I::LocalSet(w));
+                self.x87_src(src);
+                self.i(I::LocalSet(y));
+                let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
+                    (y, w)
+                } else {
+                    (w, y)
+                };
+                self.i(I::LocalGet(a));
+                self.i(I::F64ReinterpretI64);
+                self.i(I::LocalGet(b));
+                self.i(I::F64ReinterpretI64);
+                self.i(match op {
+                    FOp::Add => I::F64Add,
+                    FOp::Sub | FOp::SubR => I::F64Sub,
+                    FOp::Mul => I::F64Mul,
+                    FOp::Div | FOp::DivR => I::F64Div,
+                });
+                self.i(I::I64ReinterpretF64);
+                self.i(I::LocalSet(r));
+                // A NaN result: wasm leaves its bits to the host, so pick the x87's (x87_nan;
+                // not SSE's rule). Rare: off the common path.
+                self.i(I::LocalGet(r));
+                self.nan64();
+                self.i(I::If(wasm_encoder::BlockType::Empty));
+                self.x87_nan(a, b);
+                self.i(I::LocalSet(r));
+                self.i(I::End);
+                self.i(I::LocalGet(t2));
+                self.i(I::LocalGet(r));
+                self.i(I::I64Store(st));
+            }
+            X87::Un(op) => {
+                // t2 = &st(0); w = st(0); st(0) = op w (ir::X87::Un).
+                let r = self.t + 5;
+                self.st_addr(0);
+                self.i(I::LocalSet(t2));
+                self.i(I::LocalGet(t2));
+                self.i(I::I64Load(st));
+                self.i(I::LocalSet(w));
+                match op {
+                    FUn::Chs | FUn::Abs => {
+                        self.i(I::LocalGet(w));
+                        if op == FUn::Chs {
+                            self.i(I::I64Const(i64::MIN));
+                            self.i(I::I64Xor);
+                        } else {
+                            self.i(I::I64Const(i64::MAX));
+                            self.i(I::I64And);
+                        }
+                        self.i(I::LocalSet(r));
+                    }
+                    FUn::Sqrt => {
+                        self.i(I::LocalGet(w));
+                        self.i(I::F64ReinterpretI64);
+                        self.i(I::F64Sqrt);
+                        self.i(I::I64ReinterpretF64);
+                        self.i(I::LocalSet(r));
+                        // A NaN result takes x86's bits: nan(w) ? quiet(w) : the default NaN.
+                        self.i(I::LocalGet(r));
+                        self.nan64();
+                        self.i(I::If(wasm_encoder::BlockType::Empty));
+                        self.i(I::LocalGet(w));
+                        self.i(I::I64Const(1 << 51));
+                        self.i(I::I64Or);
+                        self.i(I::I64Const(0xfff8_0000_0000_0000u64 as i64));
+                        self.i(I::LocalGet(w));
+                        self.nan64();
+                        self.i(I::Select);
+                        self.i(I::LocalSet(r));
+                        self.i(I::End);
+                    }
+                }
+                self.i(I::LocalGet(t2));
+                self.i(I::LocalGet(r));
+                self.i(I::I64Store(st));
+            }
+            X87::Com(src) => {
+                // w = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
+                // (unordered; runtime fpu.rs FPU::compared).
+                let y = self.t + 4;
+                self.st_addr(0);
+                self.i(I::I64Load(st));
+                self.i(I::LocalSet(w));
+                self.x87_src(src);
+                self.i(I::LocalSet(y));
+                self.i(I::I32Const(0x100));
+                self.i(I::I32Const(0x4000));
+                self.i(I::I32Const(0));
+                self.i(I::I32Const(0x4500));
+                for c in [I::F64Gt, I::F64Eq, I::F64Lt] {
+                    self.i(I::LocalGet(w));
+                    self.i(I::F64ReinterpretI64);
+                    self.i(I::LocalGet(y));
+                    self.i(I::F64ReinterpretI64);
+                    self.i(c);
+                    self.i(I::Select);
+                }
                 self.i(I::LocalSet(lv));
             }
             X87::St0I64Lo | X87::St0I64Hi => {
@@ -598,6 +987,7 @@ impl Fx<'_> {
                     self.i(I::LocalSet(lv));
                 }
                 Op::X87(x) => self.x87(x, lv),
+                Op::Sd(x) => self.sd(x, lv),
                 Op::Select(c, a, bb) => {
                     let (la, lb, lc) = (self.l(*a), self.l(*bb), self.l(*c));
                     self.i(I::LocalGet(la));
@@ -707,6 +1097,7 @@ fn function(r: &Region, o: &Options) -> Function {
         (vb - 1 + nvals + 2, ValType::I32),
         (1, ValType::I64),
         (1, ValType::F64),
+        (2, ValType::I64),
     ]);
     let mut fx = Fx {
         f,

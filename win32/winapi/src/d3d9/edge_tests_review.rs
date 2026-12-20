@@ -11,7 +11,7 @@ fn zbias_is_a_legacy_depth_offset() {
         pipeline::{DepthBias, pipeline_key},
     };
     let mut st = State::default();
-    st.render_states = vec![0; 256];
+    *st.render_states = vec![0; 256];
     st.render_states[195] = 5; // ZBIAS 5
     st.d3d8 = true;
     let units = -5.0f32;

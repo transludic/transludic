@@ -120,6 +120,10 @@ fn from_d(v: [u32; 4]) -> u128 {
 // symptom has pointed at NaN payloads; tools/difftest counts NaN-vs-NaN results as a match.
 // Detecting a program that inspects NaN bits would cost as much as the fix, so there's no
 // faked-registry entry. Revisit if a symptom does.
+// The interpreter is the exception: it puts x86's NaN back (x86_nan_ps..) after these helpers
+// and its scalar arithmetic, so its results don't depend on the build or the host (issue 2278:
+// a release build commuted its mulss). It's the JIT's oracle, and a check per op costs it
+// nothing next to its dispatch.
 macro_rules! packed {
     ($($ps:ident $pd:ident |$a:ident, $b:ident| $e:expr;)*) => {$(
         #[inline]
@@ -142,6 +146,104 @@ packed! {
     // Like the scalar forms: the second operand when unordered or both zero.
     minps minpd |a, b| if a < b { a } else { b };
     maxps maxpd |a, b| if a > b { a } else { b };
+}
+
+/// x86's NaN for a single-precision add/sub/mul/div of `a` and `b` whose result is a NaN
+/// (Intel SDM vol. 1 table 4-7): the first operand quieted if it is a NaN, else the second,
+/// else the default NaN (an invalid operation).
+#[inline]
+pub fn x86_nan32(a: u32, b: u32) -> u32 {
+    let nan = |x: u32| x & 0x7fff_ffff > 0x7f80_0000;
+    if nan(a) {
+        a | 0x40_0000
+    } else if nan(b) {
+        b | 0x40_0000
+    } else {
+        0xffc0_0000
+    }
+}
+
+/// x86_nan32 for doubles.
+#[inline]
+pub fn x86_nan64(a: u64, b: u64) -> u64 {
+    let nan = |x: u64| x & !(1 << 63) > 0x7ff0_0000_0000_0000;
+    if nan(a) {
+        a | 1 << 51
+    } else if nan(b) {
+        b | 1 << 51
+    } else {
+        0xfff8_0000_0000_0000
+    }
+}
+
+/// The x87's NaN for an add/sub/mul/div of the doubles `a` and `b` whose result is a NaN (Intel
+/// SDM vol. 1 table 4-7, x87 column; not SSE's first-operand rule): one NaN comes back quiet;
+/// of two, a QNaN beats an SNaN, else the one with the larger significand, quieted; equal
+/// significands give the positive one (both negative: negative); no NaN operand (inf - inf,
+/// 0 * inf, 0 / 0, inf / inf) gives the default NaN. Probed on the host's x87 (fld m80 keeps an
+/// SNaN signalling; every op, register and memory forms, either operand order:
+/// deusex-web traces/jit-NOTES.md "x87 NaN probe"; theseus-jit tests_x87nan checks it).
+#[inline]
+pub fn x87_nan64(a: u64, b: u64) -> u64 {
+    const Q: u64 = 1 << 51;
+    const M: u64 = (1 << 52) - 1;
+    let nan = |x: u64| x & !(1 << 63) > 0x7ff0_0000_0000_0000;
+    match (nan(a), nan(b)) {
+        (true, true) => {
+            let (qa, qb) = (a & Q != 0, b & Q != 0);
+            if qa != qb {
+                if qa { a } else { b }
+            } else if a & M > b & M {
+                a | Q
+            } else if b & M > a & M {
+                b | Q
+            } else {
+                (a & b) | Q
+            }
+        }
+        (true, false) => a | Q,
+        (false, true) => b | Q,
+        (false, false) => 0xfff8_0000_0000_0000,
+    }
+}
+
+/// A single's bits widened to a double's with a NaN kept as it is, signalling or quiet (sign,
+/// exponent all ones, the fraction shifted up 29): the x87 arithmetic's view of an m32 operand,
+/// whose NaN rule (x87_nan64) tells an SNaN from a QNaN. Other values widen exactly.
+#[inline]
+pub fn widen_raw32(x: u32) -> u64 {
+    if x & 0x7fff_ffff > 0x7f80_0000 {
+        u64::from(x >> 31) << 63 | 0x7ff0_0000_0000_0000 | u64::from(x & 0x7f_ffff) << 29
+    } else {
+        (f32::from_bits(x) as f64).to_bits()
+    }
+}
+
+/// Each NaN lane of `r` (addps/subps/mulps/divps of `x` and `y`) made x86's (x86_nan32).
+#[inline]
+pub fn x86_nan_ps(x: u128, y: u128, r: u128) -> u128 {
+    let (a, b, mut v) = (d(x), d(y), d(r));
+    for l in 0..4 {
+        if v[l] & 0x7fff_ffff > 0x7f80_0000 {
+            v[l] = x86_nan32(a[l], b[l]);
+        }
+    }
+    from_d(v)
+}
+
+/// x86_nan_ps for the two double lanes (addpd..).
+#[inline]
+pub fn x86_nan_pd(x: u128, y: u128, r: u128) -> u128 {
+    let lane = |v: u128, l: u32| (v >> (64 * l)) as u64;
+    (0..2).fold(0, |o, l| {
+        let v = lane(r, l);
+        let v = if v & !(1 << 63) > 0x7ff0_0000_0000_0000 {
+            x86_nan64(lane(x, l), lane(y, l))
+        } else {
+            v
+        };
+        o | (v as u128) << (64 * l)
+    })
 }
 
 #[inline]

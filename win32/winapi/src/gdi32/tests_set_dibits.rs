@@ -191,3 +191,61 @@ fn set_dibits_pal_indices_black_white() {
         },
     );
 }
+
+/// A 32-bit BI_BITFIELDS DIB section whose masks put red in the low byte (R=0xff, G=0xff00,
+/// B=0xff0000): SetDIBits and SetDIBitsToDevice pack each colour through the destination's
+/// masks (Wine: dlls/win32u/dibdrv/primitives.c convert_to_32 with put_field of each mask;
+/// BITMAPINFOHEADER BI_BITFIELDS: each colour's bits are where its mask says), so a BI_RGB
+/// red pixel (0x00ff0000, B,G,R,X bytes) lands as 0x000000ff and blue as 0x00ff0000.
+#[test]
+fn set_dibits_into_bitfields_masks() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::set_dibits_into_bitfields_masks"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            header(ctx, 3, 1, 32, 3);
+            ctx.memory
+                .write::<[u32; 3]>(INFO + 40, [0x0000ff, 0x00ff00, 0xff0000]);
+            let dib = gdi32::CreateDIBSection(
+                ctx,
+                HDC::null(),
+                Ptr::new(INFO),
+                0,
+                Ptr::new(BITS_OUT),
+                0,
+                0,
+            );
+            assert!(!dib.is_null());
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            // Source: a BI_RGB 3x1 image, red, green, blue.
+            header(ctx, 3, 1, 32, 0);
+            ctx.memory
+                .write::<[u32; 3]>(DATA, [0x00ff_0000, 0x0000_ff00, 0x0000_00ff]);
+            let want = [0x0000_00ff, 0x0000_ff00, 0x00ff_0000];
+            assert_eq!(set_dibits(ctx, dib, 0, 1, 0), 1);
+            assert_eq!(ctx.memory.read::<[u32; 3]>(bits), want, "SetDIBits");
+
+            ctx.memory.write::<[u32; 3]>(bits, [FILL; 3]);
+            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            gdi32::SelectObject(ctx, hdc, dib);
+            let n = gdi32::SetDIBitsToDevice(
+                ctx,
+                hdc,
+                0,
+                0,
+                3,
+                1,
+                0,
+                0,
+                0,
+                1,
+                Ptr::new(DATA),
+                Ptr::new(INFO),
+                0,
+            );
+            assert_eq!(n, 1);
+            assert_eq!(ctx.memory.read::<[u32; 3]>(bits), want, "SetDIBitsToDevice");
+        },
+    );
+}

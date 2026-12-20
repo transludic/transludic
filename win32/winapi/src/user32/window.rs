@@ -1517,6 +1517,14 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     if hwnd == 0 || hwnd == DESKTOP_HWND {
         return;
     }
+    // Wine: dlls/win32u/dce.c update_visible_region -> set_visible_region stores this window's
+    // client rectangle as the DC's vis_rect and redoes the DC's transforms (DC_UpdateXforms): a
+    // right-to-left layout mirrors across this window's client width, whether the window or
+    // the host moved, and whatever the pixels do.
+    let client = client_rect_of(HWND::from_raw(hwnd));
+    if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+        dc.mapping.vis_width = client.right.wrapping_sub(client.left);
+    }
     let state = state();
     let window = state.window.borrow();
     let Some(window) = window.as_ref() else {
@@ -2000,11 +2008,17 @@ fn is_cursor_handle(h: u32) -> bool {
 pub fn SetCursor(_ctx: &mut Context, hCursor: u32) -> u32 {
     const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
     HAS_SET_CURSOR.store(true, std::sync::atomic::Ordering::Relaxed);
-    if hCursor != 0 && !is_cursor_handle(hCursor) {
+    if hCursor != 0 && (!is_cursor_handle(hCursor) || super::cursoricon::is_freed(hCursor)) {
         crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
         return 0;
     }
-    CURSOR.swap(hCursor, std::sync::atomic::Ordering::Relaxed)
+    let old = CURSOR.swap(hCursor, std::sync::atomic::Ordering::Relaxed);
+    // A destroyed icon isn't answered (NtUserSetCursor: get_icon_ptr of the old one fails).
+    if super::cursoricon::is_freed(old) {
+        0
+    } else {
+        old
+    }
 }
 
 /// Wine: dlls/win32u/cursoricon.c NtUserGetCursor: before the first SetCursor, the IDC_WAIT
@@ -2289,6 +2303,8 @@ pub(super) fn msg_wait(
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return WAIT_FAILED;
     }
+    // The thread looks at its queue (SMTO_ABORTIFHUNG's clock; Wine: set_queue_mask).
+    super::sent::looked(ctx.thread_id);
     let alertable = flags & MWMO_ALERTABLE != 0;
     let wait_all = flags & MWMO_WAITALL != 0;
     // Wine: wait_objects(..., wake_mask, changed_mask): the queue's wake bits count only with

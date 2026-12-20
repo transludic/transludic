@@ -71,7 +71,7 @@ fn update_skip(frames_left: u32, shot: bool) {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| envvar::var("THESEUS_BOT_DRAWS").as_deref() == Ok("all"));
     // A scripted wait for a pixel (until/tapuntil) looks at frames the step doesn't end with.
-    let probing = crate::user32::script::pixel_wanted().is_some();
+    let probing = crate::hooks::script_pixel_wanted().is_some();
     SKIP_DRAWS.store(
         !all && frames_left > 2 && !shot && !probing,
         Ordering::Relaxed,
@@ -148,7 +148,7 @@ impl Scan {
             float,
             cands: Vec::new(),
         };
-        let regions: Vec<(u32, u32)> = crate::kernel32::mappings()
+        let regions: Vec<(u32, u32)> = crate::hooks::mappings()
             .vec()
             .iter()
             .map(|m| (m.addr, m.size))
@@ -334,10 +334,8 @@ fn call_name(p: usize) -> &'static str {
 fn threads_json() -> String {
     // kernel32's thread objects: ended (exit code) and suspend counts.
     let mut known: HashMap<u32, (Option<u32>, u32)> = HashMap::new();
-    for (_, o) in crate::kernel32::lock().objects.iter() {
-        if let crate::kernel32::Object::Thread(t) = o {
-            known.insert(t.id, (t.exit_code, t.suspend));
-        }
+    for t in crate::hooks::thread_objects() {
+        known.insert(t.id, (t.exit_code, t.suspend));
     }
     let mut items = Vec::new();
     for s in CALLS.iter() {
@@ -538,7 +536,7 @@ impl Bot {
                     let max_ms = it.next().and_then(|s| s.parse().ok()).unwrap_or(5000u64);
                     let input = it.next().unwrap_or("").trim();
                     if !input.is_empty() {
-                        crate::user32::script::push(input);
+                        crate::hooks::script_push(input);
                     }
                     self.frames_left = frames.max(1);
                     self.frames_run = 0;
@@ -615,7 +613,7 @@ impl Bot {
                     self.send(&json, &[]);
                 }
                 "audio" => {
-                    let json = crate::dsound::bot_report();
+                    let json = crate::hooks::dsound_bot_report();
                     self.send(&json, &[]);
                 }
                 // `faked`: what winapi faked for the program so far (faked.rs's table).

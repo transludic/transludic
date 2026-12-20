@@ -14,6 +14,7 @@ pub mod focus_window;
 pub mod methods;
 pub mod palette;
 mod present_origin;
+mod rgba;
 pub mod surface;
 mod surface1;
 mod surface7;
@@ -25,6 +26,8 @@ mod tests_caps;
 mod tests_clipper_vtable;
 #[cfg(test)]
 mod tests_color_key;
+#[cfg(test)]
+mod tests_coop_versions;
 #[cfg(test)]
 mod tests_cubemap;
 #[cfg(test)]
@@ -56,6 +59,8 @@ mod tests_getdc_lock;
 #[cfg(test)]
 mod tests_lock_desc_size;
 #[cfg(test)]
+mod tests_lock_rect;
+#[cfg(test)]
 mod tests_lost_device;
 #[cfg(test)]
 mod tests_lost_lock;
@@ -75,6 +80,8 @@ mod tests_replaced_teardown;
 mod tests_review_fixes;
 #[cfg(test)]
 mod tests_scanline_ifaces;
+#[cfg(test)]
+mod tests_to_rgba;
 #[cfg(test)]
 mod tests_two_objects;
 #[cfg(test)]

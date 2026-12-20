@@ -1,5 +1,20 @@
 use crate::{Cont, ContFn, Context, Flags, RETURN_FROM_X86_ADDR32};
 
+/// A hook on every 32-bit builtin call (`call_builtin`, which direct calls, call_builtin_at and
+/// dispatch to a builtin all reach): called with the call's `from` and builtin before the builtin
+/// runs (nothing pushed yet). Returning true means the hook did the call itself, or stood in for
+/// it: the stack and registers are as the builtin would leave them.
+pub type BuiltinHook = fn(&mut Context, u32, ContFn) -> bool;
+
+static BUILTIN_HOOK: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Set (or with None clear) the builtin hook. One relaxed load per builtin call while unset.
+pub fn set_builtin_hook(hook: Option<BuiltinHook>) {
+    let p = hook.map_or(std::ptr::null_mut(), |h| h as *mut ());
+    BUILTIN_HOOK.store(p, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Context {
     pub fn call32(&mut self, ret: u32, addr: Cont) -> Cont {
         self.push32(ret);
@@ -29,6 +44,15 @@ impl Context {
     }
 
     pub fn call_builtin(&mut self, from: u32, func: ContFn) {
+        // A replay corpus's capture or replay (winapi replay.rs) records or stubs the call.
+        let hook = BUILTIN_HOOK.load(std::sync::atomic::Ordering::Relaxed);
+        if !hook.is_null() {
+            // Safety: only set_builtin_hook stores here, from a BuiltinHook.
+            let hook: BuiltinHook = unsafe { std::mem::transmute(hook) };
+            if hook(self, from, func) {
+                return;
+            }
+        }
         // Because ContFn is stdcall it expects to pop a return address off the stack.
         // Ensure it is valid, though we ignore it.
         self.push32(RETURN_FROM_X86_ADDR32);

@@ -40,6 +40,11 @@ class WinapiHave(unittest.TestCase):
                 os.makedirs(os.path.join(t, "win32", crate, "src"))
                 with open(os.path.join(t, "win32", crate, "src", mod + ".rs"), "w") as f:
                     f.write(f"#[win32_derive::dllexport]\npub fn F{crate}(ctx: &mut Context) {{}}\n")
+                open(os.path.join(t, "win32", crate, "Cargo.toml"), "w").close()
+            # A winapi_* directory that isn't a crate (no Cargo.toml: a leftover) isn't a root.
+            os.makedirs(os.path.join(t, "win32", "winapi_old", "src"))
+            with open(os.path.join(t, "win32", "winapi_old", "src", "olddll.rs"), "w") as f:
+                f.write("#[win32_derive::dllexport]\npub fn Fold(ctx: &mut Context) {}\n")
             self.assertEqual(have(os.path.join(t, "win32", "winapi", "src")),
                              {"kernel32::Fwinapi", "leafdll::Fwinapi_leaf", "lib::Fwinapi_facade"})
             # Any other directory is its own only root.

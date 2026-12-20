@@ -591,6 +591,9 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Bitmap(bitmap) => {
             let prev = dc.bitmap.0;
             dc.bitmap = (h, bitmap.clone());
+            // Wine: NtGdiSelectBitmap sets vis_rect to the bitmap and DC_InitDC updates the
+            // transforms (an RTL layout mirrors in the new width).
+            dc.mapping.vis_width = i32::try_from(bitmap.width).unwrap_or(i32::MAX);
             prev
         }
         Object::Pen(pen) => {
@@ -606,7 +609,10 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Font(_) => HGDIOBJ::null(), // select_font, above
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),
-        Object::Region(r) => super::select_region(hdc, r),
+        Object::Region(r) => {
+            let rtl = (dc.mapping.layout & gdi32::LAYOUT_RTL != 0).then_some(dc.mapping.vis_width);
+            super::select_region(hdc, r, rtl)
+        }
         // A metafile isn't selected (Wine: no select function for OBJ_METAFILE).
         Object::Metafile(_) => HGDIOBJ::null(),
     }

@@ -20,7 +20,8 @@
 use std::collections::HashMap;
 
 use iced_x86::{
-    Code, ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits,
+    Code, ConditionCode, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register,
+    RflagsBits,
 };
 
 use crate::ir::*;
@@ -105,10 +106,15 @@ fn ind_operand_ok(i: &Instruction) -> bool {
 }
 
 fn mem_ok(i: &Instruction) -> bool {
-    // Flat: only ds/ss (bases 0 in Win32 code), 32-bit addressing.
-    if !matches!(i.memory_segment(), Register::DS | Register::SS)
-        || i.segment_prefix() != Register::None
-            && !matches!(i.segment_prefix(), Register::DS | Register::SS)
+    // Flat: ds/ss (bases 0 in Win32 code), or fs (the TEB: `ea` adds S_FS), 32-bit addressing.
+    if !matches!(
+        i.memory_segment(),
+        Register::DS | Register::SS | Register::FS
+    ) || i.segment_prefix() != Register::None
+        && !matches!(
+            i.segment_prefix(),
+            Register::DS | Register::SS | Register::FS
+        )
     {
         return false;
     }
@@ -490,6 +496,8 @@ const PF: u32 = 1 << 2;
 const ZF: u32 = 1 << 6;
 const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
+/// The direction flag (runtime Flags::DF): cld/std only, never a tracked flag.
+const DF: u32 = 1 << 10;
 
 /// iced's 32-bit register (EAX..EDI) -> its block parameter.
 fn gpr_param(r32: Register) -> u32 {
@@ -1018,7 +1026,19 @@ impl Fe<'_> {
 
     // ---- Memory operands.
 
+    /// The address an operand names: its offset (`ea_offset`) plus the FS base for `fs:`.
     fn ea(&mut self, i: &Instruction) -> V {
+        let a = self.ea_offset(i);
+        if i.memory_segment() == Register::FS {
+            let fs = self.emit(Op::LoadState(S_FS));
+            return self.bin(Bin::Add, a, fs);
+        }
+        a
+    }
+
+    /// The operand's offset within its segment: what `lea` computes (it ignores segment
+    /// overrides, so `lea eax, fs:[ebx+4]` is ebx + 4; the interpreter's ea_offset).
+    fn ea_offset(&mut self, i: &Instruction) -> V {
         let mut a = self.c(i.memory_displacement32());
         if i.memory_base() != Register::None {
             let b = self.reg32(i.memory_base());
@@ -1215,9 +1235,139 @@ impl Fe<'_> {
     }
 
     /// The x87 forms `x87_code` admits, as the interpreter runs them (runtime interp_isa.rs fpu:
-    /// fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack and the control
-    /// word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves as two 4-byte
-    /// halves.
+    /// fadd ... fdivrp, fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack
+    /// and the control word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves
+    /// as two 4-byte halves.
+    /// The scalar SSE2 double forms `sd_code` admits, as the interpreter runs them (runtime
+    /// interp_isa.rs sse): the arithmetic, compares and conversions as ir::Sd ops on the state
+    /// struct, the 64- and 128-bit moves as lanes.
+    fn sd(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        let xr = |r: Register| r as u32 - Register::XMM0 as u32;
+        let at = |s: &mut Self, off: u32| {
+            let a = addr.expect("memory operand");
+            if off == 0 {
+                a
+            } else {
+                s.binc(Bin::Add, a, off)
+            }
+        };
+        // Operand n's lane l (an XMM register's, or memory's dword l).
+        let lane = |s: &mut Self, n: u32, l: u32| {
+            if i.op_kind(n) == OpKind::Memory {
+                let a = at(s, l * 4);
+                s.load(4, false, a)
+            } else {
+                s.xget(xr(i.op_register(n)), l)
+            }
+        };
+        // Operand n as an Sd source.
+        let src = |s: &mut Self, n: u32| {
+            if i.op_kind(n) == OpKind::Memory {
+                let a0 = at(s, 0);
+                let lo = s.load(4, false, a0);
+                let a4 = at(s, 4);
+                let hi = s.load(4, false, a4);
+                SdSrc::Mem(lo, hi)
+            } else {
+                let k = xr(i.op_register(n));
+                s.xmm_used |= 1 << k;
+                SdSrc::Xmm(k)
+            }
+        };
+        let c = i.code();
+        match c {
+            // To memory: the low 64 bits (movsd, movlpd), the high ones (movhpd), all 128.
+            Movsd_xmmm64_xmm | Movlpd_m64_xmm | Movhpd_m64_xmm | Movapd_xmmm128_xmm
+            | Movupd_xmmm128_xmm
+                if i.op0_kind() == OpKind::Memory =>
+            {
+                let x = xr(i.op1_register());
+                let (from, n) = match c {
+                    Movhpd_m64_xmm => (2, 2),
+                    Movapd_xmmm128_xmm | Movupd_xmmm128_xmm => (0, 4),
+                    _ => (0, 2),
+                };
+                let vals: Vec<V> = (from..from + n).map(|l| self.xget(x, l)).collect();
+                for (k, &v) in vals.iter().enumerate() {
+                    let a = at(self, k as u32 * 4);
+                    self.store(4, a, v);
+                }
+            }
+            // movsd xmm, xmm: the low 64 bits, the rest kept; from memory: zero-extended.
+            Movsd_xmm_xmmm64 | Movsd_xmmm64_xmm => {
+                let d = xr(i.op0_register());
+                let v: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
+                for (l, &x) in v.iter().enumerate() {
+                    self.xset(d, l as u32, x);
+                }
+                if i.op1_kind() == OpKind::Memory {
+                    let z = self.c(0);
+                    self.xset(d, 2, z);
+                    self.xset(d, 3, z);
+                }
+            }
+            Movapd_xmm_xmmm128 | Movupd_xmm_xmmm128 | Movapd_xmmm128_xmm | Movupd_xmmm128_xmm => {
+                let d = xr(i.op0_register());
+                let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                for (l, &x) in v.iter().enumerate() {
+                    self.xset(d, l as u32, x);
+                }
+            }
+            // movlpd / movhpd xmm, m64: the low / high 64 bits from memory, the others kept.
+            Movlpd_xmm_m64 | Movhpd_xmm_m64 => {
+                let d = xr(i.op0_register());
+                let from = if c == Movhpd_xmm_m64 { 2 } else { 0 };
+                let v: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
+                for (l, &x) in v.iter().enumerate() {
+                    self.xset(d, from + l as u32, x);
+                }
+            }
+            Addsd_xmm_xmmm64 | Subsd_xmm_xmmm64 | Mulsd_xmm_xmmm64 | Divsd_xmm_xmmm64
+            | Minsd_xmm_xmmm64 | Maxsd_xmm_xmmm64 | Sqrtsd_xmm_xmmm64 | Cvtsi2sd_xmm_rm32 => {
+                let d = xr(i.op0_register());
+                let op = match c {
+                    Addsd_xmm_xmmm64 => SdOp::Add,
+                    Subsd_xmm_xmmm64 => SdOp::Sub,
+                    Mulsd_xmm_xmmm64 => SdOp::Mul,
+                    Divsd_xmm_xmmm64 => SdOp::Div,
+                    Minsd_xmm_xmmm64 => SdOp::Min,
+                    Maxsd_xmm_xmmm64 => SdOp::Max,
+                    Sqrtsd_xmm_xmmm64 => SdOp::Sqrt,
+                    _ => SdOp::Mov,
+                };
+                let s = if c == Cvtsi2sd_xmm_rm32 {
+                    SdSrc::I32(self.read(i, 1, 4, addr))
+                } else {
+                    src(self, 1)
+                };
+                self.xmm_used |= 1 << d;
+                self.emit(Op::Sd(Sd::Arith(op, d, s)));
+                // The state struct holds the new low lanes: reload them where used.
+                self.xmm[(d * 4) as usize] = None;
+                self.xmm[(d * 4 + 1) as usize] = None;
+            }
+            // ZF PF CF from the compare, OF SF cleared, the rest kept (runtime sse.rs ucomi).
+            Comisd_xmm_xmmm64 | Ucomisd_xmm_xmmm64 => {
+                let d = xr(i.op0_register());
+                let s = src(self, 1);
+                self.xmm_used |= 1 << d;
+                let v = self.emit(Op::Sd(Sd::Cmp(d, s)));
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                self.flags = Some(self.bin(Bin::Or, kept, v));
+                self.pending = None;
+                self.applied = false;
+            }
+            Cvttsd2si_r32_xmmm64 | Cvtsd2si_r32_xmmm64 => {
+                let s = src(self, 1);
+                let v = self.emit(Op::Sd(Sd::ToI32(s, c == Cvtsd2si_r32_xmmm64)));
+                self.set_reg(i.op0_register(), v);
+            }
+            _ => unreachable!("sd_code admits {c:?}"),
+        }
+    }
+
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -1231,6 +1381,83 @@ impl Fe<'_> {
             }
         };
         let c = i.code();
+        // The m32fp/m64fp operand of a one-operand arithmetic or compare form.
+        let mem_src = |s: &mut Self| {
+            let a0 = a(s, 0);
+            let lo = s.load(4, false, a0);
+            if i.memory_size() == MemorySize::Float32 {
+                FSrc::F32(lo)
+            } else {
+                let a4 = a(s, 4);
+                let hi = s.load(4, false, a4);
+                FSrc::F64(lo, hi)
+            }
+        };
+        match i.mnemonic() {
+            // st(0) against m32/m64 or st(i) (fcompp, fucompp: st(1)), then 0-2 pops, as
+            // runtime interp_isa.rs fpu.
+            m @ (Mnemonic::Fcom
+            | Mnemonic::Fcomp
+            | Mnemonic::Fucom
+            | Mnemonic::Fucomp
+            | Mnemonic::Fcompp
+            | Mnemonic::Fucompp) => {
+                let src = match i.op_count() {
+                    0 => FSrc::St(1),
+                    1 => mem_src(self),
+                    _ => FSrc::St(sti(1)),
+                };
+                let cc = self.emit(Op::X87(X87::Com(src)));
+                self.emit(Op::StoreState(S_FCC, cc));
+                let pops = match m {
+                    Mnemonic::Fcompp | Mnemonic::Fucompp => 2,
+                    Mnemonic::Fcomp | Mnemonic::Fucomp => 1,
+                    _ => 0,
+                };
+                for _ in 0..pops {
+                    self.emit(Op::X87(X87::Pop));
+                }
+                return;
+            }
+            // The status word: the condition codes | (top & 7) << 11 (runtime fpu.rs
+            // FPU::status), to ax or m16.
+            Mnemonic::Fnstsw => {
+                let cc = self.emit(Op::LoadState(S_FCC));
+                let top = self.emit(Op::LoadState(S_FTOP));
+                let t7 = self.binc(Bin::And, top, 7);
+                let ts = self.binc(Bin::Shl, t7, 11);
+                let sw = self.bin(Bin::Or, cc, ts);
+                if c == Fnstsw_AX {
+                    self.set_reg(Register::AX, sw);
+                } else {
+                    let a0 = a(self, 0);
+                    self.store(2, a0, sw);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(op) = fop(i.mnemonic()) {
+            // st(0) op m32/m64 (one operand), or st(d) op st(s) with d or s 0.
+            let (d, src) = if i.op_count() == 1 {
+                (0, mem_src(self))
+            } else {
+                (sti(0), FSrc::St(sti(1)))
+            };
+            self.emit(Op::X87(X87::Arith(op, d, src)));
+            if matches!(
+                i.mnemonic(),
+                Mnemonic::Faddp
+                    | Mnemonic::Fsubp
+                    | Mnemonic::Fsubrp
+                    | Mnemonic::Fmulp
+                    | Mnemonic::Fdivp
+                    | Mnemonic::Fdivrp
+            ) {
+                self.emit(Op::X87(X87::Pop));
+            }
+            return;
+        }
         match c {
             Fld_m32fp => {
                 let a0 = a(self, 0);
@@ -1247,6 +1474,21 @@ impl Fe<'_> {
             }
             Fld_sti => {
                 self.emit(Op::X87(X87::PushSt(sti(0))));
+            }
+            // fldz, fld1: push +0.0 / 1.0 (runtime interp_isa.rs fpu: push(0.0), push(1.0)).
+            Fldz | Fld1 => {
+                let lo = self.c(0);
+                let hi = self.c(if c == Fld1 { 0x3ff0_0000 } else { 0 });
+                self.emit(Op::X87(X87::PushF64(lo, hi)));
+            }
+            Fchs => {
+                self.emit(Op::X87(X87::Un(FUn::Chs)));
+            }
+            Fabs => {
+                self.emit(Op::X87(X87::Un(FUn::Abs)));
+            }
+            Fsqrt => {
+                self.emit(Op::X87(X87::Un(FUn::Sqrt)));
             }
             Fst_m32fp | Fstp_m32fp => {
                 let v = self.emit(Op::X87(X87::St0F32));
@@ -1399,11 +1641,393 @@ impl Fe<'_> {
                 let v = self.cvtt(a);
                 self.set_reg(i.op0_register(), v);
             }
+            // The sign bits of the singles (lanes 0-3) or doubles (lanes 1, 3) as bits 0-3 / 0-1
+            // (runtime sse.rs movmskps, movmskpd).
+            Movmskps_r32_xmm | Movmskpd_r32_xmm => {
+                let lanes: &[u32] = if i.code() == Movmskps_r32_xmm {
+                    &[0, 1, 2, 3]
+                } else {
+                    &[1, 3]
+                };
+                let mut r = None;
+                for (b, &l) in lanes.iter().enumerate() {
+                    let x = get(self, 1, l);
+                    let s = self.binc(Bin::ShrU, x, 31);
+                    let s = if b == 0 {
+                        s
+                    } else {
+                        self.binc(Bin::Shl, s, b as u32)
+                    };
+                    r = Some(match r {
+                        None => s,
+                        Some(p) => self.bin(Bin::Or, p, s),
+                    });
+                }
+                let v = r.unwrap_or_else(|| self.c(0));
+                self.set_reg(i.op0_register(), v);
+            }
+            c => {
+                // The packed forms: every lane of both operands read before the first write
+                // (the destination may be the source).
+                let d = vr(i.op0_register());
+                let n = if d < 8 { 4 } else { 2 };
+                let dl: Vec<V> = (0..n).map(|l| self.xget(d, l)).collect();
+                // punpckl*'s MMX memory form reads 32 bits (runtime interp_isa.rs mget_low).
+                let sn = match c {
+                    Punpcklbw_mm_mmm32 | Punpcklwd_mm_mmm32 | Punpckldq_mm_mmm32 => 1,
+                    _ if i.op_count() == 2 && i.op1_kind() == OpKind::Immediate8 => 0,
+                    _ => n,
+                };
+                let sl: Vec<V> = (0..sn).map(|l| get(self, 1, l)).collect();
+                let r = self.packed(c, &dl, &sl, i);
+                put(self, &r);
+            }
+        }
+    }
+
+    /// The packed forms of `vec_code` (`packed_code`) on the destination's lanes `d` and the
+    /// source's `s` (mm: 2, xmm: 4; none for a shift by an immediate, the low one for punpckl*
+    /// from MMX memory), as runtime ops/mmx.rs and sse.rs compute them: the result's lanes.
+    fn packed(&mut self, c: Code, d: &[V], s: &[V], i: &Instruction) -> Vec<V> {
+        use Code::*;
+        let n = d.len();
+        // Word w of a register's lanes, in the low half / in the high half.
+        let wlo = |f: &mut Self, x: &[V], w: usize| {
+            if w % 2 == 0 {
+                f.binc(Bin::And, x[w / 2], 0xffff)
+            } else {
+                f.binc(Bin::ShrU, x[w / 2], 16)
+            }
+        };
+        let whi = |f: &mut Self, x: &[V], w: usize| {
+            if w % 2 == 0 {
+                f.binc(Bin::Shl, x[w / 2], 16)
+            } else {
+                f.binc(Bin::And, x[w / 2], 0xffff_0000)
+            }
+        };
+        let each = |f: &mut Self, op: &dyn Fn(&mut Self, V, V) -> V| -> Vec<V> {
+            (0..n).map(|l| op(f, d[l], s[l])).collect()
+        };
+        match c {
+            Por_mm_mmm64 | Por_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Or, a, b)),
+            Pand_mm_mmm64 | Pand_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::And, a, b)),
+            Pxor_mm_mmm64 | Pxor_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Xor, a, b)),
+            Paddd_mm_mmm64 | Paddd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Add, a, b)),
+            Psubd_mm_mmm64 | Psubd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Sub, a, b)),
+            // Two words per lane, wrapping: the high words' sum drops its carry out.
+            Paddw_mm_mmm64 | Paddw_xmm_xmmm128 | Psubw_mm_mmm64 | Psubw_xmm_xmmm128 => {
+                let op = if matches!(c, Paddw_mm_mmm64 | Paddw_xmm_xmmm128) {
+                    Bin::Add
+                } else {
+                    Bin::Sub
+                };
+                each(self, &|f, a, b| {
+                    let (ah, bh) = (
+                        f.binc(Bin::And, a, 0xffff_0000),
+                        f.binc(Bin::And, b, 0xffff_0000),
+                    );
+                    let hi = f.bin(op, ah, bh);
+                    let lo = f.bin(op, a, b);
+                    let lo = f.binc(Bin::And, lo, 0xffff);
+                    f.bin(Bin::Or, hi, lo)
+                })
+            }
+            // Signed words, saturating at -0x8000 and 0x7fff: each pair sign-extended, so the sum
+            // or difference can't overflow 32 bits, then clamped (`sat16`).
+            Paddsw_mm_mmm64 | Paddsw_xmm_xmmm128 | Psubsw_mm_mmm64 | Psubsw_xmm_xmmm128 => {
+                let op = if matches!(c, Paddsw_mm_mmm64 | Paddsw_xmm_xmmm128) {
+                    Bin::Add
+                } else {
+                    Bin::Sub
+                };
+                each(self, &|f, a, b| {
+                    let (al, bl) = (f.binc(Bin::Shl, a, 16), f.binc(Bin::Shl, b, 16));
+                    let (al, bl) = (f.binc(Bin::ShrS, al, 16), f.binc(Bin::ShrS, bl, 16));
+                    let lo = f.bin(op, al, bl);
+                    let lo = f.sat16(lo);
+                    let (ah, bh) = (f.binc(Bin::ShrS, a, 16), f.binc(Bin::ShrS, b, 16));
+                    let hi = f.bin(op, ah, bh);
+                    let hi = f.sat16(hi);
+                    let hi = f.binc(Bin::Shl, hi, 16);
+                    f.bin(Bin::Or, hi, lo)
+                })
+            }
+            // Unsigned words, saturating at 0.
+            Psubusw_mm_mmm64 | Psubusw_xmm_xmmm128 => each(self, &|f, a, b| {
+                let sat = |f: &mut Self, x: V, y: V| {
+                    let z = f.c(0);
+                    let gt = f.bin(Bin::GtU, x, y);
+                    let v = f.bin(Bin::Sub, x, y);
+                    f.emit(Op::Select(gt, v, z))
+                };
+                let (al, bl) = (f.binc(Bin::And, a, 0xffff), f.binc(Bin::And, b, 0xffff));
+                let lo = sat(f, al, bl);
+                let (ah, bh) = (f.binc(Bin::ShrU, a, 16), f.binc(Bin::ShrU, b, 16));
+                let hi = sat(f, ah, bh);
+                let hi = f.binc(Bin::Shl, hi, 16);
+                f.bin(Bin::Or, hi, lo)
+            }),
+            // andps/andpd/andnps/andnpd/orps/orpd/xorps/xorpd are pand/pandn/por/pxor on the
+            // bits (runtime interp_isa.rs: one arm); pandn is !d & s.
+            Andps_xmm_xmmm128 | Andpd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::And, a, b)),
+            Orps_xmm_xmmm128 | Orpd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Or, a, b)),
+            Xorps_xmm_xmmm128 | Xorpd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Xor, a, b)),
+            Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128 | Andnpd_xmm_xmmm128 => {
+                each(self, &|f, a, b| {
+                    let na = f.binc(Bin::Xor, a, u32::MAX);
+                    f.bin(Bin::And, na, b)
+                })
+            }
+            // Words, low 16 bits of the product (pmullw), or the high 16 of the signed
+            // (pmulhw) or unsigned (pmulhuw) one (SDM vol. 2B PMULLW, PMULHW, PMULHUW; the
+            // interpreter's are the host's _mm_mullo/_mm_mulhi/_mm_mulhi_epu16, ops/mmx.rs).
+            // A 16x16 product fits 32 bits, so each word's is one Mul of the word pair.
+            Pmullw_mm_mmm64 | Pmullw_xmm_xmmm128 => each(self, &|f, a, b| {
+                // (ah << 16) * bh keeps ah * bh's low 16 bits in the high word.
+                let ah = f.binc(Bin::And, a, 0xffff_0000);
+                let bh = f.binc(Bin::ShrU, b, 16);
+                let hi = f.bin(Bin::Mul, ah, bh);
+                let lo = f.bin(Bin::Mul, a, b);
+                let lo = f.binc(Bin::And, lo, 0xffff);
+                f.bin(Bin::Or, hi, lo)
+            }),
+            Pmulhw_mm_mmm64 | Pmulhw_xmm_xmmm128 | Pmulhuw_mm_mmm64 | Pmulhuw_xmm_xmmm128 => {
+                let signed = matches!(c, Pmulhw_mm_mmm64 | Pmulhw_xmm_xmmm128);
+                each(self, &|f, a, b| {
+                    let (al, bl, ah, bh) = if signed {
+                        (
+                            f.sext(a, 2),
+                            f.sext(b, 2),
+                            f.binc(Bin::ShrS, a, 16),
+                            f.binc(Bin::ShrS, b, 16),
+                        )
+                    } else {
+                        (
+                            f.binc(Bin::And, a, 0xffff),
+                            f.binc(Bin::And, b, 0xffff),
+                            f.binc(Bin::ShrU, a, 16),
+                            f.binc(Bin::ShrU, b, 16),
+                        )
+                    };
+                    let pl = f.bin(Bin::Mul, al, bl);
+                    let lo = f.binc(Bin::ShrU, pl, 16);
+                    let ph = f.bin(Bin::Mul, ah, bh);
+                    let hi = f.binc(Bin::And, ph, 0xffff_0000);
+                    f.bin(Bin::Or, hi, lo)
+                })
+            }
+            // Word shifts by an immediate: past 15 the logical ones give 0 and psraw the sign.
+            Psllw_mm_imm8 | Psllw_xmm_imm8 | Psrlw_mm_imm8 | Psrlw_xmm_imm8 | Psraw_mm_imm8
+            | Psraw_xmm_imm8 => {
+                let k = i.immediate8() as u32;
+                let op = match c {
+                    Psllw_mm_imm8 | Psllw_xmm_imm8 => Bin::Shl,
+                    Psrlw_mm_imm8 | Psrlw_xmm_imm8 => Bin::ShrU,
+                    _ => Bin::ShrS,
+                };
+                if k > 15 && op != Bin::ShrS {
+                    let z = self.c(0);
+                    vec![z; n]
+                } else {
+                    let kv = self.c(k.min(15));
+                    d.iter().map(|&x| self.wshift(op, x, kv)).collect()
+                }
+            }
+            // By the source's low 64 bits: 16 or more (any high bit) as for an immediate.
+            Psllw_mm_mmm64 | Psllw_xmm_xmmm128 | Psrlw_mm_mmm64 | Psrlw_xmm_xmmm128
+            | Psraw_mm_mmm64 | Psraw_xmm_xmmm128 => {
+                let op = match c {
+                    Psllw_mm_mmm64 | Psllw_xmm_xmmm128 => Bin::Shl,
+                    Psrlw_mm_mmm64 | Psrlw_xmm_xmmm128 => Bin::ShrU,
+                    _ => Bin::ShrS,
+                };
+                let hi = self.binc(Bin::Ne, s[1], 0);
+                let over = self.binc(Bin::GtU, s[0], 15);
+                let big = self.bin(Bin::Or, hi, over);
+                let k15 = self.c(15);
+                let k = self.emit(Op::Select(big, k15, s[0]));
+                if op == Bin::ShrS {
+                    d.iter().map(|&x| self.wshift(op, x, k)).collect()
+                } else {
+                    let z = self.c(0);
+                    d.iter()
+                        .map(|&x| {
+                            let v = self.wshift(op, x, k);
+                            self.emit(Op::Select(big, z, v))
+                        })
+                        .collect()
+                }
+            }
+            // By an immediate: past 31 the logical shifts give 0 and psrad the sign.
+            Pslld_mm_imm8 | Pslld_xmm_imm8 | Psrld_mm_imm8 | Psrld_xmm_imm8 | Psrad_mm_imm8
+            | Psrad_xmm_imm8 => {
+                let k = i.immediate8() as u32;
+                let (op, k) = match c {
+                    Pslld_mm_imm8 | Pslld_xmm_imm8 => (Bin::Shl, k),
+                    Psrld_mm_imm8 | Psrld_xmm_imm8 => (Bin::ShrU, k),
+                    _ => (Bin::ShrS, k.min(31)),
+                };
+                if k > 31 {
+                    let z = self.c(0);
+                    vec![z; n]
+                } else {
+                    d.iter().map(|&x| self.binc(op, x, k)).collect()
+                }
+            }
+            // By the source's low 64 bits: 32 or more (any high bit) as for an immediate.
+            _ => {
+                let (op, count) = match c {
+                    Pslld_mm_mmm64 | Pslld_xmm_xmmm128 => (Bin::Shl, true),
+                    Psrld_mm_mmm64 | Psrld_xmm_xmmm128 => (Bin::ShrU, true),
+                    Psrad_mm_mmm64 | Psrad_xmm_xmmm128 => (Bin::ShrS, true),
+                    _ => (Bin::Add, false),
+                };
+                if count {
+                    let hi = self.binc(Bin::Ne, s[1], 0);
+                    let over = self.binc(Bin::GtU, s[0], 31);
+                    let big = self.bin(Bin::Or, hi, over);
+                    if op == Bin::ShrS {
+                        let k31 = self.c(31);
+                        let k = self.emit(Op::Select(big, k31, s[0]));
+                        d.iter().map(|&x| self.bin(op, x, k)).collect()
+                    } else {
+                        let z = self.c(0);
+                        d.iter()
+                            .map(|&x| {
+                                let v = self.bin(op, x, s[0]);
+                                self.emit(Op::Select(big, z, v))
+                            })
+                            .collect()
+                    }
+                } else {
+                    self.packed_moves(c, d, s, i, &wlo, &whi)
+                }
+            }
+        }
+    }
+
+    /// `packed`'s lane moves (unpacks, shufps) and single arithmetic.
+    fn packed_moves(
+        &mut self,
+        c: Code,
+        d: &[V],
+        s: &[V],
+        i: &Instruction,
+        wlo: &dyn Fn(&mut Self, &[V], usize) -> V,
+        whi: &dyn Fn(&mut Self, &[V], usize) -> V,
+    ) -> Vec<V> {
+        use Code::*;
+        let n = d.len();
+        match c {
+            // Words of the low (high) half interleaved: d, s, d, s.
+            Punpcklwd_mm_mmm32
+            | Punpcklwd_xmm_xmmm128
+            | Punpckhwd_mm_mmm64
+            | Punpckhwd_xmm_xmmm128 => {
+                let base = if matches!(c, Punpckhwd_mm_mmm64 | Punpckhwd_xmm_xmmm128) {
+                    n
+                } else {
+                    0
+                };
+                (0..n)
+                    .map(|k| {
+                        let lo = wlo(self, d, base + k);
+                        let hi = whi(self, s, base + k);
+                        self.bin(Bin::Or, lo, hi)
+                    })
+                    .collect()
+            }
+            // Bytes of the low (high) half interleaved: d, s, d, s.
+            Punpcklbw_mm_mmm32
+            | Punpcklbw_xmm_xmmm128
+            | Punpckhbw_mm_mmm64
+            | Punpckhbw_xmm_xmmm128 => {
+                let base = if matches!(c, Punpckhbw_mm_mmm64 | Punpckhbw_xmm_xmmm128) {
+                    2 * n
+                } else {
+                    0
+                };
+                // Byte b of x, moved to byte `to` of a lane.
+                let byte = |f: &mut Self, x: &[V], b: usize, to: usize| {
+                    let v = x[b / 4];
+                    let v = match (b % 4) as i32 - to as i32 {
+                        0 => v,
+                        k if k > 0 => f.binc(Bin::ShrU, v, 8 * k as u32),
+                        k => f.binc(Bin::Shl, v, 8 * (-k) as u32),
+                    };
+                    f.binc(Bin::And, v, 0xff << (8 * to))
+                };
+                (0..n)
+                    .map(|l| {
+                        let b = base + 2 * l;
+                        let parts = [
+                            byte(self, d, b, 0),
+                            byte(self, s, b, 1),
+                            byte(self, d, b + 1, 2),
+                            byte(self, s, b + 1, 3),
+                        ];
+                        let x = self.bin(Bin::Or, parts[0], parts[1]);
+                        let y = self.bin(Bin::Or, parts[2], parts[3]);
+                        self.bin(Bin::Or, x, y)
+                    })
+                    .collect()
+            }
+            // Dwords of the low (high) half interleaved.
+            Punpckldq_mm_mmm32
+            | Punpckldq_xmm_xmmm128
+            | Punpckhdq_mm_mmm64
+            | Punpckhdq_xmm_xmmm128 => {
+                let base = if matches!(c, Punpckhdq_mm_mmm64 | Punpckhdq_xmm_xmmm128) {
+                    n / 2
+                } else {
+                    0
+                };
+                (0..n).map(|k| [d, s][k % 2][base + k / 2]).collect()
+            }
+            Shufps_xmm_xmmm128_imm8 => {
+                let m = i.immediate8() as usize;
+                vec![d[m & 3], d[m >> 2 & 3], s[m >> 4 & 3], s[m >> 6 & 3]]
+            }
+            // Bin::FAdd..: x86's NaN per lane, as the interpreter's (issue 2278).
+            Addps_xmm_xmmm128 | Subps_xmm_xmmm128 | Mulps_xmm_xmmm128 => {
+                let op = match c {
+                    Addps_xmm_xmmm128 => Bin::FAdd,
+                    Subps_xmm_xmmm128 => Bin::FSub,
+                    _ => Bin::FMul,
+                };
+                // Not `bin`: no integer folding.
+                (0..n).map(|l| self.emit(Op::Bin(op, d[l], s[l]))).collect()
+            }
             c => unreachable!("vector form {c:?} (vec_code admits it)"),
         }
     }
 
     /// Two dwords to two words with signed saturation, `a` in the low one.
+    /// Both words of `x` shifted by `k` (0..=15): shl and shr drop the bits that cross into
+    /// the other word, sar shifts each word in its own sign.
+    fn wshift(&mut self, op: Bin, x: V, k: V) -> V {
+        match op {
+            Bin::ShrS => {
+                let h = self.bin(Bin::ShrS, x, k);
+                let h = self.binc(Bin::And, h, 0xffff_0000);
+                let l = self.binc(Bin::Shl, x, 16);
+                let l = self.bin(Bin::ShrS, l, k);
+                let l = self.binc(Bin::ShrU, l, 16);
+                self.bin(Bin::Or, h, l)
+            }
+            _ => {
+                let w = self.c(0xffff);
+                let m = self.bin(op, w, k);
+                let m = self.binc(Bin::And, m, 0xffff);
+                let m2 = self.binc(Bin::Shl, m, 16);
+                let m = self.bin(Bin::Or, m, m2);
+                let v = self.bin(op, x, k);
+                self.bin(Bin::And, v, m)
+            }
+        }
+    }
+
     fn pack16(&mut self, a: V, b: V) -> V {
         let lo = self.sat16(a);
         let hi = self.sat16(b);
@@ -1547,8 +2171,15 @@ impl Fe<'_> {
         let addr = (0..i.op_count())
             .any(|n| i.op_kind(n) == OpKind::Memory)
             .then(|| if m == Lea { 0 } else { 1 })
-            .map(|_| self.ea(i));
+            .map(|_| {
+                if m == Lea {
+                    self.ea_offset(i)
+                } else {
+                    self.ea(i)
+                }
+            });
         match m {
+            _ if sd_code(i.code()) => self.sd(i, addr),
             _ if vec_code(i.code()) => self.vec(i, addr),
             _ if x87_code(i.code()) => self.x87(i, addr),
             _ if is_sse(m) => self.sse(i, addr),
@@ -1918,7 +2549,18 @@ impl Fe<'_> {
                 self.set_reg32(Register::EAX, s);
             }
             // The interpreter's wait does nothing (no pending x87 exceptions).
-            Nop | Wait => {}
+            Nop | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
+            // DF is outside the pending computation's flags (CF PF ZF SF OF): the word it applies
+            // to is cleared or set, and the computation stays pending.
+            Cld | Std => {
+                let f = self.old_flags();
+                let f = if m == Cld {
+                    self.binc(Bin::And, f, !DF)
+                } else {
+                    self.binc(Bin::Or, f, DF)
+                };
+                self.flags = Some(f);
+            }
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -1937,10 +2579,55 @@ impl Fe<'_> {
                 self.set_reg32(Register::ESP, sp);
                 self.set_reg(i.op0_register(), v);
             }
+            // eax, ecx, edx, ebx, the esp it started with, ebp, esi, edi, downwards (runtime
+            // ops/misc.rs pushad; SDM vol. 2B PUSHA/PUSHAD).
+            Pushad => {
+                let esp = self.reg32(Register::ESP);
+                for (k, r) in PUSHAD.into_iter().enumerate() {
+                    let v = if r == Register::ESP {
+                        esp
+                    } else {
+                        self.reg32(r)
+                    };
+                    let a = self.binc(Bin::Sub, esp, 4 * (k as u32 + 1));
+                    self.store(4, a, v);
+                }
+                let sp = self.binc(Bin::Sub, esp, 32);
+                // One code check for the 32 bytes.
+                let n = self.stores.len();
+                self.stores.truncate(n.saturating_sub(PUSHAD.len()));
+                self.stores.push((sp, 32));
+                self.set_reg32(Register::ESP, sp);
+            }
+            // The reverse; the stacked esp is skipped (SDM: "ignored").
+            Popad => {
+                let esp = self.reg32(Register::ESP);
+                for (k, r) in PUSHAD.into_iter().enumerate() {
+                    if r != Register::ESP {
+                        let a = self.binc(Bin::Add, esp, 28 - 4 * k as u32);
+                        let v = self.load(4, false, a);
+                        self.set_reg32(r, v);
+                    }
+                }
+                let sp = self.binc(Bin::Add, esp, 32);
+                self.set_reg32(Register::ESP, sp);
+            }
             _ => unreachable!("supported() admits only these"),
         }
     }
 }
+
+/// pushad's order, first pushed first.
+const PUSHAD: [Register; 8] = [
+    Register::EAX,
+    Register::ECX,
+    Register::EDX,
+    Register::EBX,
+    Register::ESP,
+    Register::EBP,
+    Register::ESI,
+    Register::EDI,
+];
 
 /// Lower a formed region to the IR.
 pub fn lower(f: &Formed) -> (Region, Stats) {
@@ -2009,9 +2696,9 @@ pub struct Stats {
     pub fallbacks: u32,
     pub ops: u32,
     /// The vector registers the lowered code uses (bit r: xmm r, bit 8 + r: mm r), in the state
-    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack and control word
-    /// (`ir::S_FTOP`, `ir::S_ST`, `ir::S_FCW`): the host copies them in and out around the region
-    /// and its fallbacks.
+    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack, control word and
+    /// condition codes (`ir::S_FTOP`, `ir::S_ST`, `ir::S_FCW`, `ir::S_FCC`): the host copies
+    /// them in and out around the region and its fallbacks.
     pub xmm: u32,
 }
 
@@ -2056,7 +2743,11 @@ pub fn supported(i: &Instruction) -> bool {
         return (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
     }
     let m = i.mnemonic();
-    let sse = is_sse(m) || vec_code(i.code());
+    // Hints, no fault and no architectural effect (runtime interp_isa.rs: no-ops).
+    if matches!(m, Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta) {
+        return mem_ok(i);
+    }
+    let sse = is_sse(m) || vec_code(i.code()) || sd_code(i.code());
     // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
     if m == Leave && i.code() != Code::Leaved {
         return false;
@@ -2077,6 +2768,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Lea
             | Push
             | Pop
+            | Pushad
+            | Popad
             | Not
             | Neg
             | Adc
@@ -2094,6 +2787,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Cwde
             | Nop
             | Wait
+            | Cld
+            | Std
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
@@ -2158,7 +2853,7 @@ pub fn supported(i: &Instruction) -> bool {
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
         Mul => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
         // Its forms are the codes themselves.
-        _ if vec_code(i.code()) => true,
+        _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
         _ if sse => {
             i.op_count() == 2
@@ -2174,36 +2869,217 @@ pub fn supported(i: &Instruction) -> bool {
     }
 }
 
-/// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, packssdw and the truncating
-/// conversions from singles.
-fn vec_code(c: Code) -> bool {
+/// The scalar SSE2 double forms lowered (`Fe::sd`): movsd, movapd/movupd, movlpd/movhpd, the
+/// arithmetic, comisd/ucomisd, cvtsi2sd and cvt(t)sd2si.
+fn sd_code(c: Code) -> bool {
     use Code::*;
     matches!(
         c,
-        Movd_mm_rm32
-            | Movd_rm32_mm
-            | Movd_xmm_rm32
-            | Movd_rm32_xmm
-            | Movq_mm_mmm64
-            | Movq_mmm64_mm
-            | Movq_xmm_xmmm64
-            | Movq_xmmm64_xmm
-            | Packssdw_mm_mmm64
-            | Cvttps2pi_mm_xmmm64
-            | Cvttss2si_r32_xmmm32
+        Movsd_xmm_xmmm64
+            | Movsd_xmmm64_xmm
+            | Movapd_xmm_xmmm128
+            | Movapd_xmmm128_xmm
+            | Movupd_xmm_xmmm128
+            | Movupd_xmmm128_xmm
+            | Movlpd_xmm_m64
+            | Movlpd_m64_xmm
+            | Movhpd_xmm_m64
+            | Movhpd_m64_xmm
+            | Addsd_xmm_xmmm64
+            | Subsd_xmm_xmmm64
+            | Mulsd_xmm_xmmm64
+            | Divsd_xmm_xmmm64
+            | Minsd_xmm_xmmm64
+            | Maxsd_xmm_xmmm64
+            | Sqrtsd_xmm_xmmm64
+            | Comisd_xmm_xmmm64
+            | Ucomisd_xmm_xmmm64
+            | Cvtsi2sd_xmm_rm32
+            | Cvttsd2si_r32_xmmm64
+            | Cvtsd2si_r32_xmmm64
     )
 }
 
-/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i); fild of
-/// 16-, 32- and 64-bit integers, fist/fistp of 16- and 32-bit ones, fistp of 64-bit ones; fxch
-/// st(i) (its DD C8+i and DF C8+i aliases too, which the interpreter runs as fxch); fldcw and
-/// fnstcw (fstcw decodes as wait, then fnstcw). Not the 80-bit forms, fisttp, nor fstp's
-/// aliases (DF D0+i, DF D8+i).
+/// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, packssdw and the truncating
+/// conversions from singles, and `packed_code`'s.
+fn vec_code(c: Code) -> bool {
+    use Code::*;
+    packed_code(c)
+        || matches!(
+            c,
+            Movd_mm_rm32
+                | Movd_rm32_mm
+                | Movd_xmm_rm32
+                | Movd_rm32_xmm
+                | Movq_mm_mmm64
+                | Movq_mmm64_mm
+                | Movq_xmm_xmmm64
+                | Movq_xmmm64_xmm
+                | Packssdw_mm_mmm64
+                | Cvttps2pi_mm_xmmm64
+                | Cvttss2si_r32_xmmm32
+                | Movmskps_r32_xmm
+                | Movmskpd_r32_xmm
+        )
+}
+
+/// The packed forms lowered per lane (`Fe::packed`), MMX and XMM alike: the logic ops, dword and
+/// word adds and subtracts, psubusw, the dword shifts, the word and dword unpacks, shufps and
+/// the single add/sub/mul.
+fn packed_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Por_mm_mmm64
+            | Por_xmm_xmmm128
+            | Pand_mm_mmm64
+            | Pand_xmm_xmmm128
+            | Pxor_mm_mmm64
+            | Pxor_xmm_xmmm128
+            | Paddd_mm_mmm64
+            | Paddd_xmm_xmmm128
+            | Psubd_mm_mmm64
+            | Psubd_xmm_xmmm128
+            | Paddw_mm_mmm64
+            | Paddw_xmm_xmmm128
+            | Psubw_mm_mmm64
+            | Psubw_xmm_xmmm128
+            | Psubusw_mm_mmm64
+            | Psubusw_xmm_xmmm128
+            | Pslld_mm_imm8
+            | Pslld_xmm_imm8
+            | Psrld_mm_imm8
+            | Psrld_xmm_imm8
+            | Psrad_mm_imm8
+            | Psrad_xmm_imm8
+            | Pslld_mm_mmm64
+            | Pslld_xmm_xmmm128
+            | Psrld_mm_mmm64
+            | Psrld_xmm_xmmm128
+            | Psrad_mm_mmm64
+            | Psrad_xmm_xmmm128
+            | Punpcklwd_mm_mmm32
+            | Punpcklwd_xmm_xmmm128
+            | Punpckhwd_mm_mmm64
+            | Punpckhwd_xmm_xmmm128
+            | Punpckldq_mm_mmm32
+            | Punpckldq_xmm_xmmm128
+            | Punpckhdq_mm_mmm64
+            | Punpckhdq_xmm_xmmm128
+            | Shufps_xmm_xmmm128_imm8
+            | Addps_xmm_xmmm128
+            | Subps_xmm_xmmm128
+            | Mulps_xmm_xmmm128
+            | Paddsw_mm_mmm64
+            | Paddsw_xmm_xmmm128
+            | Psubsw_mm_mmm64
+            | Psubsw_xmm_xmmm128
+            | Punpcklbw_mm_mmm32
+            | Punpcklbw_xmm_xmmm128
+            | Punpckhbw_mm_mmm64
+            | Punpckhbw_xmm_xmmm128
+            | Andps_xmm_xmmm128
+            | Andpd_xmm_xmmm128
+            | Andnps_xmm_xmmm128
+            | Andnpd_xmm_xmmm128
+            | Orps_xmm_xmmm128
+            | Orpd_xmm_xmmm128
+            | Xorps_xmm_xmmm128
+            | Xorpd_xmm_xmmm128
+            | Pandn_mm_mmm64
+            | Pandn_xmm_xmmm128
+            | Pmullw_mm_mmm64
+            | Pmullw_xmm_xmmm128
+            | Pmulhw_mm_mmm64
+            | Pmulhw_xmm_xmmm128
+            | Pmulhuw_mm_mmm64
+            | Pmulhuw_xmm_xmmm128
+            | Psllw_mm_imm8
+            | Psllw_xmm_imm8
+            | Psrlw_mm_imm8
+            | Psrlw_xmm_imm8
+            | Psraw_mm_imm8
+            | Psraw_xmm_imm8
+            | Psllw_mm_mmm64
+            | Psllw_xmm_xmmm128
+            | Psrlw_mm_mmm64
+            | Psrlw_xmm_xmmm128
+            | Psraw_mm_mmm64
+            | Psraw_xmm_xmmm128
+    )
+}
+
+/// X87::Arith's operation for an x87 arithmetic mnemonic (fadd ... fdivrp).
+fn fop(m: Mnemonic) -> Option<FOp> {
+    use Mnemonic::*;
+    Some(match m {
+        Fadd | Faddp => FOp::Add,
+        Fsub | Fsubp => FOp::Sub,
+        Fsubr | Fsubrp => FOp::SubR,
+        Fmul | Fmulp => FOp::Mul,
+        Fdiv | Fdivp => FOp::Div,
+        Fdivr | Fdivrp => FOp::DivR,
+        _ => return None,
+    })
+}
+
+/// The x87 forms lowered (`Fe::x87`): fadd, fsub, fsubr, fmul, fdiv and fdivr of singles,
+/// doubles and st(i) (st(0), st(i) and st(i), st(0)), and their popping forms; fld, fst and
+/// fstp of singles, doubles and st(i); fild of 16-, 32- and 64-bit integers, fist/fistp of 16-
+/// and 32-bit ones, fistp of 64-bit ones; fxch st(i) (its DD C8+i and DF C8+i aliases too,
+/// which the interpreter runs as fxch); fldcw and fnstcw (fstcw decodes as wait, then fnstcw);
+/// fcom, fcomp, fucom, fucomp (m32fp, m64fp, st(i) and the DC D0+i, DC D8+i, DE D0+i
+/// aliases), fcompp, fucompp; fnstsw ax and m16. Not ficom, ftst, fxam, fcomi, the 80-bit forms, fisttp, fiadd and the like, nor fstp's aliases (DF D0+i, DF D8+i).
 fn x87_code(c: Code) -> bool {
     use Code::*;
     matches!(
         c,
-        Fld_m32fp
+        Fcom_m32fp
+            | Fcom_m64fp
+            | Fcom_st0_sti
+            | Fcom_st0_sti_DCD0
+            | Fcomp_m32fp
+            | Fcomp_m64fp
+            | Fcomp_st0_sti
+            | Fcomp_st0_sti_DCD8
+            | Fcomp_st0_sti_DED0
+            | Fucom_st0_sti
+            | Fucomp_st0_sti
+            | Fcompp
+            | Fucompp
+            | Fnstsw_AX
+            | Fnstsw_m2byte
+            | Fadd_m32fp
+            | Fadd_m64fp
+            | Fadd_st0_sti
+            | Fadd_sti_st0
+            | Faddp_sti_st0
+            | Fsub_m32fp
+            | Fsub_m64fp
+            | Fsub_st0_sti
+            | Fsub_sti_st0
+            | Fsubp_sti_st0
+            | Fsubr_m32fp
+            | Fsubr_m64fp
+            | Fsubr_st0_sti
+            | Fsubr_sti_st0
+            | Fsubrp_sti_st0
+            | Fmul_m32fp
+            | Fmul_m64fp
+            | Fmul_st0_sti
+            | Fmul_sti_st0
+            | Fmulp_sti_st0
+            | Fdiv_m32fp
+            | Fdiv_m64fp
+            | Fdiv_st0_sti
+            | Fdiv_sti_st0
+            | Fdivp_sti_st0
+            | Fdivr_m32fp
+            | Fdivr_m64fp
+            | Fdivr_st0_sti
+            | Fdivr_sti_st0
+            | Fdivrp_sti_st0
+            | Fld_m32fp
             | Fld_m64fp
             | Fld_sti
             | Fst_m32fp
@@ -2225,6 +3101,11 @@ fn x87_code(c: Code) -> bool {
             | Fxch_st0_sti_DFC8
             | Fldcw_m2byte
             | Fnstcw_m2byte
+            | Fldz
+            | Fld1
+            | Fchs
+            | Fabs
+            | Fsqrt
     )
 }
 

@@ -1287,6 +1287,8 @@ mod tests_hook_heads;
 #[cfg(test)]
 mod tests_locked;
 #[cfg(test)]
+mod tests_mfence;
+#[cfg(test)]
 mod tests_operands;
 #[cfg(test)]
 mod tests_real;

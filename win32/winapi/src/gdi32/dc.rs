@@ -351,10 +351,29 @@ pub fn SetMiterLimit(ctx: &mut Context, hdc: HDC, limit: f32, pold: u32) -> bool
     true
 }
 
+// Wine: dlls/gdi32/dc.c GetLayout: the DC_ATTR's layout; GDI_ERROR for an unknown DC or a
+// metafile DC (no DC_ATTR: get_dc_attr, ERROR_INVALID_HANDLE).
 #[win32_derive::dllexport]
-pub fn GetLayout(_ctx: &mut Context, _hdc: HDC) -> u32 {
-    0 // LTR
+pub fn GetLayout(_ctx: &mut Context, hdc: HDC) -> u32 {
+    let gdi = gdi32::lock();
+    match gdi.dcs.get(hdc) {
+        Some(dc)
+            if !matches!(
+                dc.meta.as_deref(),
+                Some(super::metafile::Recorder::Wmf { .. })
+            ) =>
+        {
+            dc.mapping.layout
+        }
+        _ => {
+            drop(gdi);
+            crate::kernel32::set_last_error(6);
+            GDI_ERROR
+        }
+    }
 }
+
+const GDI_ERROR: u32 = 0xffff_ffff;
 
 #[derive(Debug, Clone, Copy, win32_derive::ABIEnum)]
 pub enum R2 {
@@ -832,14 +851,35 @@ pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -
     true
 }
 
+// Wine: dlls/gdi32/dc.c SetLayout: a WMF DC records META_SETLAYOUT (metadc.c
+// METADC_SetLayout: the low word, then the high one) and answers TRUE; an EMF DC records
+// EMR_SETLAYOUT and goes on; then win32u/dc.c NtGdiSetLayout (the previous layout, GDI_ERROR for
+// an unknown DC; Mapping::set_layout).
 #[win32_derive::dllexport]
-pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
-    const LAYOUT_RTL: u32 = 1;
-    if l & LAYOUT_RTL != 0 {
-        // (Issue 1015: ignored silently.)
-        crate::faked::faked!("gdi32", "SetLayout(LAYOUT_RTL): drawing isn't mirrored");
+pub fn SetLayout(_ctx: &mut Context, hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
+    const META_SETLAYOUT: u16 = 0x0149;
+    const EMR_SETLAYOUT: u32 = 115;
+    if let Some(r) = super::metafile::record_setter(
+        hdc,
+        (META_SETLAYOUT, &[l as u16, (l >> 16) as u16]),
+        (EMR_SETLAYOUT, &[l]),
+    ) {
+        return r;
     }
-    0 // the previous layout: left to right
+    let width = super::clip::mirror_width(hdc);
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        drop(gdi);
+        crate::kernel32::set_last_error(6);
+        return GDI_ERROR;
+    };
+    if l & super::LAYOUT_RTL != 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "SetLayout(LAYOUT_RTL): drawing that ignores the mapping (BitBlt, PatBlt, fills) isn't mirrored"
+        );
+    }
+    dc.mapping.set_layout(l, width)
 }
 
 // provenance: wine-informed dlls/gdi32/dc.c SetPixelV

@@ -17,11 +17,6 @@ pub fn CreateIconFromResource(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3:
     crate::unimplemented_call!("user32!CreateIconFromResource", 0x0u32, a0, a1, a2, a3)
 }
 
-#[win32_derive::dllexport]
-pub fn CreateIconIndirect(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("user32!CreateIconIndirect", 0x0u32, a0)
-}
-
 /// Wine: dlls/win32u/menu.c NtUserDestroyAcceleratorTable: FALSE for a handle that isn't a
 /// table (NULL included), else the table is freed and TRUE. A table here is its module's
 /// RT_ACCELERATOR resource (LoadAcceleratorsA's handle is its address): nothing is freed, and
@@ -56,13 +51,21 @@ fn destroy_cursor(handle: u32, what: &str) -> u32 {
 
 /// Wine: dlls/user32/cursoricon.c DestroyCursor (NtUserDestroyCursor); see destroy_cursor.
 #[win32_derive::dllexport]
-pub fn DestroyCursor(_ctx: &mut Context, hCursor: u32) -> u32 {
+pub fn DestroyCursor(ctx: &mut Context, hCursor: u32) -> u32 {
+    // CreateIconIndirect's icons are freed (cursoricon.rs).
+    if let Some(r) = super::cursoricon::destroy(ctx, hCursor) {
+        return r as u32;
+    }
     destroy_cursor(hCursor, "DestroyCursor")
 }
 
 /// Wine: dlls/user32/cursoricon.c DestroyIcon (NtUserDestroyCursor); see destroy_cursor.
 #[win32_derive::dllexport]
-pub fn DestroyIcon(_ctx: &mut Context, hIcon: u32) -> u32 {
+pub fn DestroyIcon(ctx: &mut Context, hIcon: u32) -> u32 {
+    // CreateIconIndirect's icons are freed (cursoricon.rs).
+    if let Some(r) = super::cursoricon::destroy(ctx, hIcon) {
+        return r as u32;
+    }
     destroy_cursor(hIcon, "DestroyIcon")
 }
 

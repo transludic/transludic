@@ -16,6 +16,10 @@
 //! wasm: WebGL is bound to the worker's thread and opengl32/remote.rs already streams the calls
 //! to the page; the flag is a no-op that logs once.
 
+use super::State;
+use super::glbackend::Gx;
+use super::replica::{Delta, Mirror, Replica};
+use runtime::Context;
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -138,8 +142,19 @@ impl Stream {
     /// Post a Present, then wait until at most `frames` presents are still queued (DXVK's
     /// maximum frame latency; remote.rs's two buffers), so the poster runs at most that far ahead.
     pub fn present(&self, frames: u32, job: impl FnOnce() + Send + 'static) {
+        self.post_present(job);
+        self.wait_frames(frames);
+    }
+
+    /// Queue a Present without waiting.
+    pub fn post_present(&self, job: impl FnOnce() + Send + 'static) {
+        drop(self.push(Cmd::Present(Box::new(job))));
+    }
+
+    /// Wait until at most `frames` presents are still queued.
+    pub fn wait_frames(&self, frames: u32) {
         let sh = &*self.shared;
-        let mut g = self.push(Cmd::Present(Box::new(job)));
+        let mut g = sh.lock();
         while g.frames > frames {
             g = sh.wait(g);
         }
@@ -285,4 +300,267 @@ pub fn sync<R>(f: impl FnOnce() -> R) -> R {
         Some(s) if !on_render_thread() => s.sync(f),
         _ => f(),
     }
+}
+
+/// Whether a call here would be queued (flag on, and not already on the render thread).
+pub fn deferring() -> bool {
+    stream().is_some() && !on_render_thread()
+}
+
+/// Run `job` on the render thread after everything already queued, without waiting (flag off,
+/// or on the render thread: right here). For backend work that reads no device state.
+pub fn post(job: impl FnOnce() + Send + 'static) {
+    match stream() {
+        Some(s) if !on_render_thread() => s.post(job),
+        _ => job(),
+    }
+}
+
+// ---- Phase 1b: the replica (replica.rs). ----
+
+/// Game side: what the replica was last sent. Held from the diff until its command is queued,
+/// so deltas reach the render thread in the order they were taken.
+static MIRROR: Mutex<Option<Mirror>> = Mutex::new(None);
+
+thread_local! {
+    /// The render thread's copy of the device state (only ever touched on that thread).
+    static REPLICA: std::cell::RefCell<Replica> = std::cell::RefCell::new(Replica::default());
+}
+
+fn mirror() -> MutexGuard<'static, Option<Mirror>> {
+    MIRROR.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Game-side cost of the stream, summed per present and logged every STATS_EVERY presents
+/// (THESEUS_D3D9_CS=1): time taking deltas, what they carried, and the calls by class.
+#[derive(Default)]
+struct Stats {
+    diff_ns: u64,
+    sets: u64,
+    objs: u64,
+    bytes: u64,
+    syncs: u64,
+    defers: u64,
+    presents: u64,
+}
+
+const STATS_EVERY: u64 = 600;
+static STATS: Mutex<Stats> = Mutex::new(Stats {
+    diff_ns: 0,
+    sets: 0,
+    objs: 0,
+    bytes: 0,
+    syncs: 0,
+    defers: 0,
+    presents: 0,
+});
+
+fn stats() -> MutexGuard<'static, Stats> {
+    STATS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A present went through the stream: every STATS_EVERY, log the per-present averages.
+pub fn count_present() {
+    let mut s = stats();
+    s.presents = s.presents.saturating_add(1);
+    if s.presents < STATS_EVERY {
+        return;
+    }
+    let n = s.presents;
+    // checked_div: n >= STATS_EVERY here, but no panic path on a log line.
+    let avg = |v: u64, unit: u64| {
+        v.checked_div(n)
+            .and_then(|a| a.checked_div(unit))
+            .unwrap_or(0)
+    };
+    log::info!(
+        "d3d9 cs: per present over {n}: diff {} us, {} fields, {} objects, {} KB copied, {} sync, {} deferred",
+        avg(s.diff_ns, 1000),
+        avg(s.sets, 1),
+        avg(s.objs, 1),
+        avg(s.bytes, 1024),
+        avg(s.syncs, 1),
+        avg(s.defers, 1)
+    );
+    *s = Stats::default();
+}
+
+fn diff(m: &mut Option<Mirror>, mem: &runtime::Memory<'static>, st: &mut State) -> Delta {
+    diff_drawing(m, mem, st, &[])
+}
+
+/// `diff` for a draw reading `drawn` (its streams' buffers and indices; replica.rs).
+fn diff_drawing(
+    m: &mut Option<Mirror>,
+    mem: &runtime::Memory<'static>,
+    st: &mut State,
+    drawn: &[u32],
+) -> Delta {
+    let t = std::time::Instant::now();
+    let read = |addr: u32, len: usize| crate::guest::bytes(mem, addr, len).map(|b| b.to_vec());
+    let d = m
+        .get_or_insert_with(Mirror::default)
+        .diff_drawing(st, &read, drawn);
+    let (sets, objs, bytes) = d.size();
+    let mut s = stats();
+    s.diff_ns = s.diff_ns.saturating_add(t.elapsed().as_nanos() as u64);
+    s.sets = s.sets.saturating_add(sets as u64);
+    s.objs = s.objs.saturating_add(objs as u64);
+    s.bytes = s.bytes.saturating_add(bytes as u64);
+    d
+}
+
+fn count(sync: bool) {
+    let mut s = stats();
+    if sync {
+        s.syncs = s.syncs.saturating_add(1);
+    } else {
+        s.defers = s.defers.saturating_add(1);
+    }
+}
+
+/// A sync backend call on the device state (reads, read-backs, Present): with the stream, the
+/// changes since the last command go first, then `f` runs on the render thread against the
+/// replica, with the game's memory (the caller waits, as in phase 1a). Flag off: right here.
+pub fn call<R>(ctx: &Context, st: &mut State, f: impl FnOnce(&Gx<'_>, &mut State) -> R) -> R {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return f(&Gx::of(ctx), st);
+    };
+    count(true);
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    s.sync(|| {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            f(&Gx::of(ctx), &mut r.st)
+        })
+    })
+}
+
+/// `call` for the backend calls that write guest memory (read_back) or show (present).
+pub fn call_mut<R>(
+    ctx: &mut Context,
+    st: &mut State,
+    f: impl FnOnce(&mut Context, &mut State) -> R,
+) -> R {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return f(ctx, st);
+    };
+    count(true);
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    s.sync(|| {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            f(ctx, &mut r.st)
+        })
+    })
+}
+
+/// A deferred backend call (draws, clears, fills, blits, mipmap generation): the changes since
+/// the last command and `f` are queued, and the game carries on. `f` reads guest bytes from the
+/// copies (the objects' in the delta, and `extra`'s: a DrawPrimitiveUP's own vertices), never
+/// the game's memory, which it may be writing meanwhile. Flag off: right here.
+pub fn defer(
+    ctx: &Context,
+    st: &mut State,
+    extra: impl FnOnce(&Gx<'_>) -> Vec<(u32, Vec<u8>)>,
+    f: impl FnOnce(&Gx<'_>, &mut State) + Send + 'static,
+) {
+    defer_drawing(ctx, st, &[], extra, f)
+}
+
+/// `defer` for a draw: `drawn` (its buffers) go as they stand even if still locked.
+pub fn defer_drawing(
+    ctx: &Context,
+    st: &mut State,
+    drawn: &[u32],
+    extra: impl FnOnce(&Gx<'_>) -> Vec<(u32, Vec<u8>)>,
+    f: impl FnOnce(&Gx<'_>, &mut State) + Send + 'static,
+) {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return f(&Gx::of(ctx), st);
+    };
+    let extra = extra(&Gx::of(ctx));
+    let thread_id = ctx.thread_id;
+    count(false);
+    let mut m = mirror();
+    let d = diff_drawing(&mut m, &ctx.memory, st, drawn);
+    s.post(move || {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            r.shadow.extra = extra;
+            let Replica { st, shadow } = r;
+            f(&Gx::shadow(thread_id, shadow), st);
+            shadow.extra.clear();
+        })
+    });
+    drop(m);
+}
+
+/// Presents the game may run ahead of the render thread (THESEUS_D3D9_CS_FRAMES, 1 or 2;
+/// default 1): DXVK's maximum frame latency, remote.rs's two buffers.
+fn max_frames() -> u32 {
+    static F: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        host::env_var("THESEUS_D3D9_CS_FRAMES")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1u32)
+            .clamp(1, 2)
+    })
+}
+
+/// A deferred Present (its frame's pixels aren't wanted): queued like `defer`, then the game
+/// waits only until at most `max_frames()` presents are still queued. Returns false with the
+/// stream off (the caller presents synchronously).
+pub fn defer_present(
+    ctx: &Context,
+    st: &mut State,
+    f: impl FnOnce(&Gx<'_>, &mut State) + Send + 'static,
+) -> bool {
+    let Some(s) = stream().filter(|_| !on_render_thread()) else {
+        return false;
+    };
+    let thread_id = ctx.thread_id;
+    count(false);
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    let job = move || {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            let Replica { st, shadow } = r;
+            f(&Gx::shadow(thread_id, shadow), st);
+        });
+        #[cfg(test)]
+        PRESENTS_RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    // The delta is queued in order under the mirror; the frame gate waits without it.
+    s.post_present(job);
+    drop(m);
+    s.wait_frames(max_frames());
+    true
+}
+
+/// Tests: deferred Presents the render thread has finished.
+#[cfg(test)]
+pub static PRESENTS_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests: send the changes, then run `f` on the render thread with the game's State (its
+/// caller is blocked) and the replica (None with the flag off).
+#[cfg(test)]
+pub fn with_replica<R>(
+    ctx: &Context,
+    st: &mut State,
+    f: impl FnOnce(&State, &Replica) -> R,
+) -> Option<R> {
+    let s = stream().filter(|_| !on_render_thread())?;
+    let mut m = mirror();
+    let d = diff(&mut m, &ctx.memory, st);
+    let game: &State = st;
+    Some(s.sync(|| {
+        REPLICA.with_borrow_mut(|r| {
+            r.apply(d);
+            f(game, r)
+        })
+    }))
 }

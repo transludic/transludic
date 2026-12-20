@@ -199,7 +199,7 @@ fn now_us() -> u64 {
 /// the cursor 60 times a second while the game spins).
 #[inline]
 pub fn progress(what: Progress) {
-    if crate::winmm::in_timer() {
+    if crate::hooks::in_timer() {
         return;
     }
     STREAK.with(|s| {
@@ -276,7 +276,7 @@ thread_local! {
 #[inline]
 pub fn peek_enter() {
     // Not from a timer callback's PeekMessage, inside the program's.
-    if enabled() && !crate::winmm::in_timer() {
+    if enabled() && !crate::hooks::in_timer() {
         PEEK_ENTERED.set(now_us());
     }
 }
@@ -290,7 +290,7 @@ pub fn peek() -> bool {
 /// PeekMessage returns: the program's time to the next poll begins.
 #[inline]
 pub fn peek_leave() {
-    if enabled() && !crate::winmm::in_timer() {
+    if enabled() && !crate::hooks::in_timer() {
         STREAK.with(|s| {
             let mut streak = s.get();
             streak.last = now_us();
@@ -323,7 +323,7 @@ pub fn clock_ns() -> u64 {
 fn poll(what: Poll, entered: u64, now: u64) -> bool {
     let config = &*CONFIG;
     // A timer callback runs on the program's thread here: it can't wait for its own tick.
-    if crate::winmm::in_timer() {
+    if crate::hooks::in_timer() {
         return false;
     }
     let mut streak = STREAK.get();
@@ -342,7 +342,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
     if config.on && spinning && (config.peek_waits || matches!(what, Poll::Clock)) {
         // Until the next timer callback is due (its ms begins), at most `wait`.
         let now_ms = now / 1000;
-        let wait = match crate::winmm::next_timer_in(now_ms as u32) {
+        let wait = match crate::hooks::next_timer_in(now_ms as u32) {
             Some(due) => ((now_ms + due as u64) * 1000).saturating_sub(now),
             None => config.wait_us,
         }
@@ -381,7 +381,7 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
         }
         if now - st.since >= 1_000_000 {
             let secs = (now - st.since) as f64 / 1e6;
-            let (timers, dropped) = crate::winmm::take_timer_counts();
+            let (timers, dropped) = crate::hooks::take_timer_counts();
             log::info!(
                 "idle: {:.2}s: {} empty peeks, {} clock reads, {} frames, {} messages, {} reads; \
                  waited {} times, {:.1} ms; gaps <10/50/100/250/500/1000/2000/more us {:?}; \

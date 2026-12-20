@@ -1,5 +1,5 @@
-# win32/winapi/src/wintrust.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/wintrust.rs"
+# win32/winapi_misc/src/wintrust.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/wintrust.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["WinVerifyTrust"]
