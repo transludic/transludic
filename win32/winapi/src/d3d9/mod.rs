@@ -56,6 +56,7 @@ mod pipeline;
 #[allow(dead_code)]
 pub mod shader;
 pub mod stateblock;
+pub(crate) mod timing;
 use stateblock::StateBlock;
 mod wgpu;
 pub mod wgsl;
@@ -640,6 +641,7 @@ pub(crate) fn frame_done(ctx: &mut Context) {
     drop(state);
     drop_copies(ctx);
     trace_frame(frames);
+    timing::frame_done(frames);
     if tracing() {
         log::info!("trace Present frame {frames} thread {}", ctx.thread_id);
     }

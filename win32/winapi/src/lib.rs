@@ -82,10 +82,14 @@ pub mod imm32;
 mod interp;
 pub mod iphlpapi;
 pub mod kernel32;
+// The thread's last error, below every DLL (kernel32 re-exports it).
+pub mod last_error;
 // pub for the split-out DLL crates (win32/winapi_d3dx9).
 pub mod locked_state;
 pub mod mapi32;
 pub mod memstat;
+// The program's translated modules (program.rs loads them; kernel32 and others look them up).
+pub mod modules;
 pub mod mpr;
 pub mod msacm32;
 pub mod msacm32_adpcm_wine;
@@ -223,7 +227,7 @@ include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
 /// another one terminated stops (one more load when none was).
 #[inline(always)]
 pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
-    kernel32::flush_last_error(ctx);
+    last_error::flush_last_error(ctx);
     // A thread another one terminated (TerminateThread) runs none of its code again.
     kernel32::stop_if_terminated();
     #[cfg(target_os = "linux")]
@@ -471,7 +475,7 @@ macro_rules! unimplemented_call {
                 $crate::faked::Site::new("unimplemented", module_path!(), $name);
             $crate::faked::hit(&SITE);
         }
-        crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+        crate::last_error::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
         $ret
     }};
 }

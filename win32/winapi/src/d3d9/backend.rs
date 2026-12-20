@@ -2450,12 +2450,17 @@ impl Backend {
     }
 
     fn draw(&mut self, gx: &Gx<'_>, st: &mut State, d: &Draw) {
+        use super::timing::{Phase, span};
+        let targets = span(Phase::DrawTargets);
         let Some(size) = self.bind_targets(gx, st) else {
             return;
         };
+        drop(targets);
         self.count_draw();
+        let state = span(Phase::DrawState);
         self.apply_view(pipeline::view_key(st));
         self.apply_pipeline(pipeline::pipeline_key(st));
+        drop(state);
         // Vertex layout.
         let decl_obj = st.vertex_declaration;
         let elems = match st.objects.get(&decl_obj) {
@@ -2557,6 +2562,7 @@ impl Backend {
                 PsHalf::Ffp(k)
             }
         };
+        let program_span = span(Phase::DrawProgram);
         let Some(key) = self.program(st, vs, ps) else {
             return;
         };
@@ -2574,8 +2580,14 @@ impl Backend {
             unsafe { self.gl().use_program(Some(program)) };
             self.cache.program = Some(program);
         }
+        drop(program_span);
+        let uniforms = span(Phase::DrawUniforms);
         self.set_uniforms(st, key, size, vs_consts, ps_consts);
+        drop(uniforms);
+        let textures = span(Phase::DrawTextures);
         self.bind_textures(gx, st, samplers);
+        drop(textures);
+        let _rest = span(Phase::DrawRest);
         // Attribute locations.
         let locations: Vec<(u32, Element)> = match vs {
             VsHalf::Ffp(_) => elems
