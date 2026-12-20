@@ -557,9 +557,9 @@ pub(super) fn console_flags_addr(ctx: &Context) -> Option<u32> {
 /// The address of the PEB's ProcessParameters->ConsoleHandle (the console the process is attached
 /// to, NULL without one), as console_flags_addr finds the parameters.
 pub(super) fn console_handle_addr(ctx: &Context) -> Option<u32> {
-    let back = std::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ConsoleFlags)
-        - std::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ConsoleHandle);
-    console_flags_addr(ctx).map(|at| at.wrapping_sub(back as u32))
+    let flags = std::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ConsoleFlags) as u32;
+    let handle = std::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, ConsoleHandle) as u32;
+    console_flags_addr(ctx).map(|at| at.wrapping_sub(flags).wrapping_add(handle))
 }
 
 /// TEB->Peb of the TEB at `fs` (NULL: None).
