@@ -15,7 +15,7 @@ fn thread_cpu_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// Frames back to back each wait, asleep, for a refresh at least MIN_FRAME_MS after the last.
+/// Frames back to back each wait, asleep, for a refresh at least min_frame_ms after the last.
 #[test]
 fn native_frames_wait_for_the_next_refresh() {
     crate::test_util::in_own_process(
