@@ -94,3 +94,98 @@ fn zero_memory_clears_the_tail_slack() {
         },
     );
 }
+
+fn set_lfh(ctx: &mut runtime::Context, heap: u32) {
+    ctx.memory.write::<u32>(0x1_0200, 2); // HeapCompatibilityInformation: the LFH
+    assert!(HeapSetInformation(ctx, heap, 0, 0x1_0200, 4));
+}
+
+/// Wine: dlls/ntdll/heap.c heap_validate_ptr -> validate_used_block checks the one block: TRUE
+/// for a live block of any kind (one of the heap's segments, a large block in its own arena, an
+/// LFH block of a group: BLOCK_FLAG_LFH), FALSE once freed (BLOCK_FLAG_FREE / not
+/// BLOCK_TYPE_USED) or for an address inside a block (heap.c 283-285: not a block header).
+#[test]
+fn heap_validate_lfh_big_large_and_grown_segment_blocks() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::heap_validate_lfh_big_large_and_grown_segment_blocks"
+        ),
+        || {
+            let mut ctx = setup();
+            let heap = HeapCreate(&mut ctx, 0, 0, 0); // growable
+            assert_ne!(heap, 0);
+            set_lfh(&mut ctx, heap);
+            let check = |ctx: &mut runtime::Context, p: u32, what: &str| {
+                assert_ne!(p, 0, "{what}");
+                assert!(HeapValidate(ctx, heap, 0, p), "{what}: live");
+                assert!(!HeapValidate(ctx, heap, 0, p + 8), "{what}: inside");
+                assert!(HeapFree(ctx, heap, 0, crate::Ptr::new(p)), "{what}");
+                assert!(!HeapValidate(ctx, heap, 0, p), "{what}: freed");
+            };
+            // LFH blocks: the size in heavy use.
+            let lfh: Vec<u32> = (0..0x20)
+                .map(|_| HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 32))
+                .collect();
+            assert!(
+                lock().heap(heap).unwrap().is_lfh(*lfh.last().unwrap()),
+                "an LFH block"
+            );
+            check(&mut ctx, *lfh.last().unwrap(), "LFH");
+            // A large block (LARGE_BLOCK, of the free list) and a big one (a range of its own).
+            let large = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x8_0000);
+            assert!(lock().heap(heap).unwrap().is_large(large));
+            check(&mut ctx, large, "large");
+            let big = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 32 << 20);
+            assert!(lock().heap(heap).unwrap().big_blocks().0 > 0);
+            check(&mut ctx, big, "big");
+            // Blocks past the LFH's sizes until the heap has grown a second segment.
+            let mut blocks = Vec::new();
+            while lock().heap(heap).unwrap().segments().len() < 2 {
+                blocks.push(HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x5000));
+                assert!(blocks.len() < 0x1000, "the heap never grew");
+            }
+            let first = blocks[0];
+            let last = *blocks.last().unwrap();
+            assert!(HeapValidate(&mut ctx, heap, 0, first));
+            check(&mut ctx, last, "second segment");
+            // Blocks handed out after the first validation are found too (the index is kept),
+            // a freed one's reuse included, and a moved HeapReAlloc's old block isn't.
+            let p = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x5000);
+            assert!(HeapValidate(&mut ctx, heap, 0, p));
+            let q = HeapReAlloc(
+                &mut ctx,
+                heap,
+                HEAP_FLAGS::empty(),
+                crate::Ptr::new(p),
+                0x40_0000,
+            );
+            assert_ne!(q, 0);
+            assert_ne!(q, p, "moved");
+            assert!(!HeapValidate(&mut ctx, heap, 0, p));
+            assert!(HeapValidate(&mut ctx, heap, 0, q));
+            check(&mut ctx, blocks[1], "freed, then");
+            let again = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x5000);
+            assert!(HeapValidate(&mut ctx, heap, 0, again));
+            // A small block freed into a bin and handed out again from it.
+            let small = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 100);
+            assert!(HeapValidate(&mut ctx, heap, 0, small));
+            assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(small)));
+            assert!(!HeapValidate(&mut ctx, heap, 0, small));
+            let small2 = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 100);
+            assert_eq!(small2, small, "from the bin");
+            assert!(HeapValidate(&mut ctx, heap, 0, small2));
+            // Two neighbours freed and coalesced, then one block over both: the second's old
+            // address is inside it now.
+            let a = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x5000);
+            let b = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x5000);
+            assert!(HeapValidate(&mut ctx, heap, 0, b));
+            assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(a)));
+            assert!(HeapFree(&mut ctx, heap, 0, crate::Ptr::new(b)));
+            let c = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x9000);
+            assert!(c < b && b < c + 0x9000, "{c:#x} over {a:#x} and {b:#x}");
+            assert!(HeapValidate(&mut ctx, heap, 0, c));
+            assert!(!HeapValidate(&mut ctx, heap, 0, b), "inside c");
+        },
+    );
+}

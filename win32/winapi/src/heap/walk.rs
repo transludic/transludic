@@ -240,26 +240,68 @@ impl Heap {
         ))
     }
 
-    /// Whether `addr` is the data address of a busy block of this heap (one of HeapWalk's BUSY
-    /// entries): HeapValidate's check of a pointer. A freed block, an address inside a block
-    /// and one of another heap are not.
-    // Wine: dlls/ntdll/heap.c heap_validate_ptr (find_main_block, then the block's own checks)
+    /// Whether `addr` is the data address of a busy block of this heap: HeapValidate's check of
+    /// one pointer. A freed block, an address inside a block and one of another heap are not. A
+    /// big or LFH block is looked up in its own table; a block of the free list's in the busy
+    /// index the free list keeps (built here once, with one walk of the heap, the first time a
+    /// pointer of this heap is validated; then kept by alloc and free), so a debug CRT validating
+    /// every free costs a lookup each, not a walk.
+    // Wine: dlls/ntdll/heap.c heap_validate_ptr (find_subheap, then validate_used_block: the one
+    // block's own header, never a walk of the heap)
     pub fn is_busy_block(&self, mem: &Memory, addr: u32) -> bool {
-        if !self.is_live(mem, addr) {
+        if self.big.borrow().contains_key(&addr) {
+            return true;
+        }
+        if let Some(live) = self.lfh_is_live(addr) {
+            return live;
+        }
+        if !self.owns(addr) || !self.is_live(mem, addr) {
             return false;
         }
+        if self.freelist.borrow().busy.is_none() {
+            let index = self.busy_index(mem);
+            self.freelist.borrow_mut().busy = Some(index);
+        }
+        self.freelist
+            .borrow()
+            .busy
+            .as_ref()
+            .is_some_and(|b| b.contains(&addr))
+    }
+
+    /// The data addresses of every busy block of the free list's (HeapWalk's BUSY entries that
+    /// are neither big nor LFH blocks).
+    fn busy_index(&self, mem: &Memory) -> std::collections::BTreeSet<u32> {
+        let mut index = std::collections::BTreeSet::new();
+        // Bounded by the entries the heap's bytes can hold (each is at least 8 bytes, a few more
+        // per segment for its region entries): a corrupt header mustn't spin.
+        let bytes: u64 = self
+            .segments
+            .borrow()
+            .iter()
+            .map(|r| u64::from(r.end - r.start))
+            .chain(
+                self.big
+                    .borrow()
+                    .values()
+                    .map(|r| u64::from(r.end - r.start)),
+            )
+            .sum();
+        let cap = bytes / 8 + 4 * (self.segments.borrow().len() as u64 + 1);
         let mut entry = self.walk(mem, 0, 0);
-        // (Bounded: each step moves to a later entry, but a corrupt header mustn't spin.)
-        for _ in 0..0x100_0000u32 {
+        for _ in 0..cap {
             let Ok(e) = entry else {
-                return false;
+                break;
             };
-            if e.flags & BUSY != 0 && e.data == addr {
-                return true;
+            if e.flags & BUSY != 0
+                && !self.big.borrow().contains_key(&e.data)
+                && self.lfh_is_live(e.data).is_none()
+            {
+                index.insert(e.data);
             }
             entry = self.walk(mem, e.data, e.flags);
         }
-        false
+        index
     }
 
     /// HeapWalk: the entry after the one at `data` with `flags` (data 0: the first), or

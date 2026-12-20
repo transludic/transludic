@@ -148,8 +148,9 @@ fn zeroed_size(bytes: u32) -> u32 {
 
 /// HeapValidate (issue 2261): a handle that is no heap is FALSE; a pointer is TRUE exactly when
 /// it is a busy block of that heap (not freed, not inside a block: kernel32 tests heap.c
-/// 278-301, 1390-1434); NULL asks for the whole heap, TRUE without checking its structures
-/// (faked!: Wine walks every block's header). The last error is never set.
+/// 278-301, 1390-1434), looked up without walking the heap (Heap::is_busy_block); NULL asks for
+/// the whole heap, TRUE without checking its structures (faked!: Wine walks every block's
+/// header). The last error is never set.
 // Wine: dlls/ntdll/heap.c RtlValidateHeap (unsafe_heap_from_handle: NULL for no heap,
 // heap_validate_ptr, heap_validate); dlls/kernelbase/memory.c HeapValidate
 #[win32_derive::dllexport]
@@ -160,8 +161,8 @@ pub fn HeapValidate(ctx: &mut Context, hHeap: HANDLE, dwFlags: u32, lpMem: u32) 
         return false;
     };
     if lpMem == 0 {
+        // (Program-observable: _heapchk and _CrtCheckMemory report what it says.)
         crate::faked::faked!(
-            kind: "differs",
             "kernel32",
             "HeapValidate(heap, NULL): TRUE without checking the heap's block headers"
         );
