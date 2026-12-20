@@ -333,6 +333,12 @@ thread_local! {
     static MSG_KIND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// The kind of the message being sent, taken (an inter-thread send carries it to the
+/// receiving thread, sent.rs).
+pub(crate) fn take_msg_kind() -> Option<bool> {
+    MSG_KIND.with(|k| k.take())
+}
+
 /// Run `f` (a send or dispatch to a window procedure) as a message of kind `wide`: the API the
 /// program called, SendMessageA/W, SendMessageTimeoutW or DispatchMessageA/W. call_wndproc
 /// takes the kind; whatever wasn't taken is cleared afterwards (an outer value is always stale
@@ -481,26 +487,50 @@ fn call_wndproc_unrecorded(
     super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
 }
 
-/// SendMessage: run the window's procedure on this message now.
+/// SendMessage: run the window's procedure on this message now (this thread's window), or
+/// have its thread run it and wait for the result (sent.rs, issue 2213). 0 when it failed.
 pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    send_message_timeout(ctx, hwnd, msg, w, l, 0, None).unwrap_or(0)
+}
+
+/// SendMessageTimeout: `send_message` with SMTO_* `flags` and a timeout (ms, None: none) for a
+/// window of another thread. None when the send failed (the window's thread ended, the send
+/// timed out or the thread is hung: sent.rs set the last error). Wine: dlls/win32u/message.c
+/// process_message (dest_tid the caller's: call_window_proc; else send_inter_thread_message).
+pub(crate) fn send_message_timeout(
+    ctx: &mut Context,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+    flags: u32,
+    timeout: Option<u32>,
+) -> Option<u32> {
     crate::trace::note_message(msg, w);
-    let wndproc = state()
+    let target = state()
         .windows
         .borrow()
         .windows
         .get(&hwnd)
-        .map(|w| w.wndproc);
-    match wndproc {
-        Some(p) => call_wndproc(ctx, p, hwnd, msg, w, l),
+        .map(|w| (w.wndproc, w.tid));
+    match target {
+        Some((p, tid)) => match super::sent::route(ctx, tid) {
+            super::sent::Route::Direct => Some(call_wndproc(ctx, p, hwnd, msg, w, l)),
+            super::sent::Route::Queue => {
+                let wide = take_msg_kind();
+                super::sent::send(ctx, tid, hwnd, msg, w, l, wide, flags, timeout)
+            }
+            super::sent::Route::Gone => None,
+        },
         _ => {
             // Another process's window (issue 1463): run there, its result (the messages
-            // other processes send to this one run meanwhile).
-            let mut run = || super::message::run_foreign_sends(ctx);
+            // other processes and this one's other threads send to this one run meanwhile).
+            let mut run = || super::message::run_sends_while_waiting(ctx, flags);
             if let Some(r) = crate::kernel32::xproc::send_foreign(hwnd, msg, w, l, &mut run) {
-                return r;
+                return Some(r);
             }
             log::warn!("SendMessage({hwnd:#x}, {msg:#x}): no such window");
-            0
+            Some(0)
         }
     }
 }
@@ -1069,6 +1099,7 @@ pub(crate) fn create_window_ex_plain(
         let hwnd = ws.next_hwnd;
         // (Other processes' messages may reach it: kernel32 xproc.rs.)
         crate::kernel32::xproc::window_created(hwnd);
+        super::sent::queue_created(ctx.thread_id);
         ws.windows.insert(
             hwnd,
             WndInfo {
@@ -1344,11 +1375,18 @@ fn maximize_created(ctx: &mut Context, hwnd: u32, style: u32) {
 
 #[win32_derive::dllexport]
 pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
-    // Wine: dlls/win32u/window.c user_destroy_window: a handle that is no window of this thread,
-    // or the desktop, fails with ERROR_ACCESS_DENIED.
+    // Wine: dlls/win32u/window.c user_destroy_window 5576 (is_current_thread_window): a handle
+    // that is no window of this thread (another thread's included), or the desktop, fails with
+    // ERROR_ACCESS_DENIED.
     const ERROR_ACCESS_DENIED: u32 = 5;
     let h = hWnd.to_raw();
-    if h == super::DESKTOP_HWND || !state().windows.borrow().windows.contains_key(&h) {
+    let mine = state()
+        .windows
+        .borrow()
+        .windows
+        .get(&h)
+        .is_some_and(|w| w.tid == ctx.thread_id);
+    if h == super::DESKTOP_HWND || !mine {
         crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
@@ -2578,7 +2616,51 @@ pub fn IsIconic(_ctx: &mut Context, hWnd: HWND) -> bool {
     get_window_long(hWnd, -16) & WS_MINIMIZE != 0
 }
 
-/// SendMessage that can't time out: the target is always this thread's own window.
+/// SendMessageTimeout: a window of this thread gets the call at once (the timeout doesn't
+/// apply); another thread's is waited for at most `uTimeout` ms (0 and INFINITE: no limit),
+/// not at all when SMTO_ABORTIFHUNG finds its thread hung (sent.rs). TRUE with the result
+/// stored, FALSE (result not stored) on a timeout (ERROR_TIMEOUT), a thread that ended, or no
+/// such window. Wine: dlls/win32u/message.c send_client_message -> process_message;
+/// put_message_in_queue (timeout 0 or INFINITE is none, a negative one 0); SMTO_NORMAL,
+/// SMTO_BLOCK, SMTO_ABORTIFHUNG are honoured; SMTO_NOTIMEOUTIFNOTHUNG and
+/// SMTO_ERRORONEXIT are ignored, as Wine does.
+#[allow(clippy::too_many_arguments)]
+fn send_message_timeout_kind(
+    ctx: &mut Context,
+    hWnd: HWND,
+    msg: u32,
+    w: u32,
+    l: u32,
+    flags: u32,
+    timeout: u32,
+    result: u32,
+    wide: bool,
+) -> u32 {
+    if !state()
+        .windows
+        .borrow()
+        .windows
+        .contains_key(&hWnd.to_raw())
+    {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    }
+    let timeout = match timeout {
+        0 | u32::MAX => None,
+        t => Some((t as i32).max(0) as u32),
+    };
+    let r = send_kind(wide, || {
+        send_message_timeout(ctx, hWnd.to_raw(), msg, w, l, flags, timeout)
+    });
+    let Some(r) = r else {
+        return 0;
+    };
+    if result != 0 {
+        ctx.memory.write::<u32>(result, r);
+    }
+    1
+}
+
 // Wine: dlls/user32/message.c SendMessageTimeoutW
 #[win32_derive::dllexport]
 pub fn SendMessageTimeoutW(
@@ -2587,25 +2669,31 @@ pub fn SendMessageTimeoutW(
     Msg: u32,
     wParam: u32,
     lParam: u32,
-    _fuFlags: u32,
-    _uTimeout: u32,
+    fuFlags: u32,
+    uTimeout: u32,
     lpdwResult: u32,
 ) -> u32 {
-    if !state()
-        .windows
-        .borrow()
-        .windows
-        .contains_key(&hWnd.to_raw())
-    {
-        return 0;
-    }
-    let r = send_kind(true, || {
-        send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
-    });
-    if lpdwResult != 0 {
-        ctx.memory.write::<u32>(lpdwResult, r);
-    }
-    1
+    send_message_timeout_kind(
+        ctx, hWnd, Msg, wParam, lParam, fuFlags, uTimeout, lpdwResult, true,
+    )
+}
+
+// Wine: dlls/user32/message.c SendMessageTimeoutA (the A message: its kind goes to the
+// procedure, as SendMessageA's does)
+#[win32_derive::dllexport]
+pub fn SendMessageTimeoutA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: u32,
+    lParam: u32,
+    fuFlags: u32,
+    uTimeout: u32,
+    lpdwResult: u32,
+) -> u32 {
+    send_message_timeout_kind(
+        ctx, hWnd, Msg, wParam, lParam, fuFlags, uTimeout, lpdwResult, false,
+    )
 }
 
 /// FindWindow(Ex): the program's own windows under `parent` (0: the top-level ones) after
@@ -2781,6 +2869,7 @@ pub fn create_dialog(
         let hwnd = ws.next_hwnd;
         // (Other processes' messages may reach it: kernel32 xproc.rs.)
         crate::kernel32::xproc::window_created(hwnd);
+        super::sent::queue_created(ctx.thread_id);
         ws.windows.insert(
             hwnd,
             WndInfo {
@@ -3077,7 +3166,26 @@ pub(crate) fn set_focus_window_ex(ctx: &mut Context, hwnd: u32, notify_new: bool
         return previous;
     }
     state().windows.borrow_mut().focus = Some(hwnd);
-    if previous != 0 {
+    // Wine: the focus is per thread input (server/queue.c set_focus_window 3846 answers the
+    // caller's own queue's focus), so the WM_KILLFOCUS (win32u input.c set_focus_window 2095)
+    // goes to a window of this thread; another thread's window loses its focus in its own
+    // deactivation. The focus is one value here: another thread's old focus window isn't sent
+    // WM_KILLFOCUS, which as a cross-thread send would wait for that thread to pump, e.g. a
+    // thread whose SetForegroundWindow the main thread waits for (d3d8/d3d9 device.c
+    // test_wndproc's wndproc_thread).
+    // (The window's own thread, as route() takes it: activate's map misses some windows.)
+    let prev_thread = if previous != 0 {
+        with_window(HWND::from_raw(previous), |w| w.tid).unwrap_or(0)
+    } else {
+        0
+    };
+    if previous != 0 && prev_thread != 0 && prev_thread != ctx.thread_id {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "focus: another thread's focus window loses the focus without its WM_KILLFOCUS (one focus, not one per thread input)"
+        );
+    } else if previous != 0 {
         send_to_window(ctx, previous, WM_KILLFOCUS, hwnd, 0);
     }
     // (The old focus window's procedure may have moved the focus elsewhere meanwhile.)

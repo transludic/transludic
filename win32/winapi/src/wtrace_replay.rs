@@ -874,6 +874,7 @@ fn run_fixture(dll: &str, text: &str) {
             .or_default()
             .extend(d.iter().map(|d| compared(d).to_string()));
     }
+    require_replayed(dll, ran, &pending);
     let v = judge(KNOWN, dll, &ran_calls, &all_calls);
     println!(
         "wtrace {dll}: {ran} calls replayed, {} differences from Wine ({} known), pending (not implemented): {:?}",
@@ -1059,6 +1060,7 @@ fn run_seq_fixture(dll: &str, text: &str) {
         }
     }
     let _ = std::fs::remove_dir_all(&base);
+    require_replayed(&tag, ran, &pending);
     let v = judge(KNOWN, &tag, &ran_calls, &all_calls);
     println!(
         "wtrace {tag}: {seqs} sequences, {ran} calls replayed, {} differences from Wine ({} known), pending: {:?}",
@@ -1233,6 +1235,40 @@ fn report_stale(stale: &[String]) {
     }
 }
 
+/// Fixtures that replay no call today (issue 2341: ddraw's objects can't be made, the others'
+/// calls aren't builtins under the fixture's DLL name). Each fails once it replays one (then drop
+/// it here); the list only shrinks.
+const NOTHING_REPLAYED: &[&str] = &["ddraw", "ole32", "msvcr71", "d3dx9_33"];
+
+/// A fixture that replays no call checks nothing and would pass: every call pending (a builtin
+/// table without the DLL, as the core's lost comctl32 to winapi_misc, issue 2339) is a failure.
+fn require_replayed(dll: &str, ran: usize, pending: &std::collections::BTreeSet<String>) {
+    if NOTHING_REPLAYED.contains(&dll) {
+        assert!(
+            ran == 0,
+            "wtrace {dll}: {ran} calls replayed now: drop it from NOTHING_REPLAYED (issue 2341)"
+        );
+        return;
+    }
+    assert!(
+        ran > 0,
+        "wtrace {dll}: 0 calls replayed, so the fixture checks nothing (pending: {pending:?}); \
+         a builtin table without {dll}? (replay it where its crate's builtins are: set_builtin_table)"
+    );
+}
+
+#[test]
+#[should_panic(expected = "0 calls replayed")]
+fn zero_replayed_calls_fail() {
+    require_replayed("nosuchdll", 0, &["nosuchdll!Nope".to_string()].into());
+}
+
+#[test]
+#[should_panic(expected = "drop it from NOTHING_REPLAYED")]
+fn a_listed_fixture_that_replays_fails() {
+    require_replayed("ole32", 1, &Default::default());
+}
+
 /// Run a fixture's replay in its own process (the builtins' global state stays per fixture) and
 /// pass its stale-KNOWN report on (the child's output is otherwise dropped when it passes).
 pub fn replay_test(test: &str, dll: &str, text: &str) {
@@ -1275,15 +1311,6 @@ fn gdi32() {
         concat!(module_path!(), "::gdi32"),
         "gdi32",
         include_str!("../tests/wtrace/gdi32.json"),
-    );
-}
-
-#[test]
-fn comctl32() {
-    replay_test(
-        concat!(module_path!(), "::comctl32"),
-        "comctl32",
-        include_str!("../tests/wtrace/comctl32.json"),
     );
 }
 

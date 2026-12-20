@@ -1,12 +1,20 @@
 //! `winapi` as its users name it (tc, pe-interp, the generated program crates, build-wasm.sh): the
 //! core package (win32/winapi) re-exported whole, the split-out DLL crates' modules beside it
-//! (win32/winapi_d3dx9: `d3dx9_27`), and the registries that list builtins of every crate
+//! (win32/winapi_d3dx9: `d3dx9_27`; win32/winapi_misc: oleaut32, version and the other small
+//! leaf DLLs), and the registries that list builtins of every crate
 //! (deusex-web traces/winsplit/DESIGN.md). Its items shadow the core's of the same name.
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
 #![allow(non_upper_case_globals)]
 
 pub use d3dx9::d3dx9_27;
+// win32/winapi_misc: the small leaf DLLs (crate split X1).
+pub use misc::{
+    avifil32, avrt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep, imagehlp,
+    iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32, netapi32, oleacc,
+    oleaut32, pdh, powrprof, rpcrt4, setupapi, shfolder, shlwapi, tapi32, urlmon, uxtheme, version,
+    wininet, winspool, wintrust, wmvcore, wnaspi32, x3daudio1_1, xinput1_3,
+};
 pub use winapi_core::*;
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
@@ -287,6 +295,8 @@ mod export_kinds_tests {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n == "winapi" || n.starts_with("winapi_"))
             })
+            // A crate, not any directory of that name (a leftover target or src dir).
+            .filter(|p| p.join("Cargo.toml").is_file())
             .map(|p| p.join("src"))
             .filter(|p| p.is_dir())
             .collect();
@@ -324,6 +334,15 @@ mod export_kinds_tests {
                     let text = std::fs::read_to_string(&p).unwrap();
                     let lines: Vec<&str> = text.lines().collect();
                     for (i, l) in lines.iter().enumerate() {
+                        // A hand-written builtin (build_scan.rs's `pub fn <f>_stdcall(ctx: &mut
+                        // Context) -> Cont`) counts toward the root's floor; the listing check
+                        // below is the dllexports'.
+                        if l.trim_start().starts_with("pub fn ")
+                            && l.contains("_stdcall(ctx: &mut Context) -> Cont")
+                        {
+                            n += 1;
+                            continue;
+                        }
                         if !l.trim_start().starts_with(attr) {
                             continue;
                         }
@@ -389,11 +408,14 @@ mod export_kinds_tests {
         for keys in [&kinds, &table] {
             let (missing, seen) = unlisted(&roots, keys);
             for (r, n) in &seen {
-                // A split-out crate holds DLLs, so at least one builtin; the facade none.
+                // A split-out crate holds DLLs, so at least one builtin (dllexport or
+                // hand-written); the facade none.
                 let floor = if r.ends_with("winapi/src") {
                     500
                 } else if r.ends_with("winapi_d3dx9/src") {
                     300
+                } else if r.ends_with("winapi_misc/src") {
+                    200
                 } else if r.ends_with("winapi_facade/src") {
                     0
                 } else {
@@ -408,6 +430,20 @@ mod export_kinds_tests {
             assert!(
                 missing.is_empty(),
                 "builtins missing from EXPORT_KINDS/BUILTIN_TABLE: {missing:#?}"
+            );
+        }
+    }
+
+    /// Every ordinal Crysis's CryInput.dll imports from xinput1_3 (2, 3, 4) is a builtin export,
+    /// so an import by ordinal binds to it instead of a missing-import stub (issue 2120). Moved
+    /// here from win32/winapi_misc's xinput1_3_tests.rs: the table over every crate is this one.
+    #[test]
+    fn crysis_xinput_ordinals_are_builtins() {
+        for ord in ["ordinal2", "ordinal3", "ordinal4"] {
+            let key = format!("xinput1_3::{ord}");
+            assert!(
+                super::BUILTIN_TABLE.iter().any(|(n, _)| *n == key),
+                "{key} isn't a builtin"
             );
         }
     }
@@ -441,10 +477,12 @@ mod build_scan_tests {
 
     include!("../../winapi/build_scan.rs");
 
-    /// A fresh fixture tree under the target's temp dir: `roots` of (crate dir, [(file under src,
+    /// A fresh fixture tree under OUT_DIR: `roots` of (crate dir, [(file under src,
     /// contents)]); returns each crate's src.
     fn fixture(name: &str, roots: &[(&str, &[(&str, &str)])]) -> Vec<PathBuf> {
-        let base = std::env::temp_dir().join(format!("build_scan_{name}_{}", std::process::id()));
+        // Under this crate's OUT_DIR (the target dir), not the system temp dir.
+        let base =
+            Path::new(env!("OUT_DIR")).join(format!("build_scan_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         roots
             .iter()
@@ -517,6 +555,56 @@ mod build_scan_tests {
         );
         export_tables(&srcs);
     }
+
+    /// A module under two roots is refused even with no builtin in it (a file left behind in the
+    /// core by a split).
+    #[test]
+    #[should_panic(expected = "module util is defined under both")]
+    fn a_module_in_two_roots_is_refused() {
+        let srcs = fixture(
+            "dupmod",
+            &[
+                ("winapi", &[("util.rs", "pub fn f() {}\n"), ("lib.rs", "")]),
+                ("winapi_one", &[("util/mod.rs", ""), ("lib.rs", "")]),
+            ],
+        );
+        export_tables(&srcs);
+    }
+
+    /// Unit-test files (#[path]-included by their module) and data directories aren't modules:
+    /// one name in two roots is fine.
+    #[test]
+    fn test_files_and_data_dirs_in_two_roots_are_not_modules() {
+        let (a, b) = (export("One"), export("Two"));
+        let srcs = fixture(
+            "dupdata",
+            &[
+                (
+                    "winapi",
+                    &[
+                        ("adll.rs", &a),
+                        ("shared_tests.rs", ""),
+                        ("tests.rs", ""),
+                        ("data/x.txt", ""),
+                    ],
+                ),
+                (
+                    "winapi_one",
+                    &[
+                        ("bdll.rs", &b),
+                        ("shared_tests.rs", ""),
+                        ("tests.rs", ""),
+                        ("data/y.txt", ""),
+                    ],
+                ),
+            ],
+        );
+        let (kinds, _) = export_tables(&srcs);
+        assert!(
+            kinds.contains("adll::One") && kinds.contains("bdll::Two"),
+            "{kinds}"
+        );
+    }
 }
 
 // Tests of the registries over every crate, under their old names (test-only modules standing in
@@ -525,7 +613,8 @@ mod build_scan_tests {
 #[allow(hidden_glob_reexports)]
 mod wtrace_replay {
     /// The d3dx9_33 fixture, replayed with this crate's BUILTIN_TABLE (d3dx9_27's builtins with
-    /// the core's): the core's replay has only its own.
+    /// the core's): the core's replay has only its own. A fixture of a leaf crate's DLL replays
+    /// here; in the core its calls would all be pending, which fails (0 calls replayed).
     #[test]
     fn d3dx9_33() {
         winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
@@ -533,6 +622,17 @@ mod wtrace_replay {
             concat!(module_path!(), "::d3dx9_33"),
             "d3dx9_33",
             include_str!("../../winapi/tests/wtrace/d3dx9_33.json"),
+        );
+    }
+
+    /// The comctl32 fixture: comctl32 is winapi_misc's, not in the core's table (issue 2339).
+    #[test]
+    fn comctl32() {
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::comctl32"),
+            "comctl32",
+            include_str!("../../winapi/tests/wtrace/comctl32.json"),
         );
     }
 }

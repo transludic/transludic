@@ -1393,6 +1393,14 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // A spin-wait loop's pause: the turn to a thread waiting for it, as tc emits
         // runtime::spin_wait() for it.
         Pause => crate::interrupt::spin_wait(),
+        // mfence orders the stores before it with the loads after it, which x86's TSO alone
+        // doesn't (Intel SDM vol. 3A 9.2.3.4: Dekker's flags, each thread stores its own,
+        // fences, reads the other's). Guest stores are plain host stores here, so with threads
+        // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
+        // runs between them.
+        Mfence if crate::interrupt::atomic_locked() => {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)
+        }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}
         Cmp => {

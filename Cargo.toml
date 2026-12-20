@@ -39,6 +39,7 @@ members = [
   "win32/extract",
   "win32/winapi",
   "win32/winapi_d3dx9",
+  "win32/winapi_misc",
   "win32/winapi_facade",
 ]
 
@@ -72,6 +73,9 @@ debug-assertions = false
 overflow-checks = false
 
 [profile.release]
+# Thin LTO (deusex-web traces/crate-split-map.md §9, LTO A/B): JIT kernels -8% cycles, translated
+# HBM -2% instructions, and a one-line-edit release rebuild of pe-interp faster, not slower.
+lto = "thin"
 debug = true
 
 [profile.release.package.toy_toyexe]

@@ -133,7 +133,7 @@ fn copy_forward(ctx: &mut Context, _: u32) -> u32 {
 
 const COPY1: &[u8] = &[0xf3, 0xa4, 0xc3];
 
-static FUNCS: &[(u32, FuncFn)] = &[
+pub(super) static FUNCS: &[(u32, FuncFn)] = &[
     (0x20000, add_arg),
     (0x20100, tail2),
     (0x20200, tail1),
@@ -148,7 +148,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
-static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
+pub(super) static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
 
 pub(super) fn context(code: &[u8]) -> Context {
     let mut memory = Memory::leak_new(1 << 20);
