@@ -1648,6 +1648,21 @@ fn fpu_get(ctx: &Context, i: &Dec, n: u32) -> f64 {
     }
 }
 
+/// An x87 arithmetic instruction's operand n (fadd..fdivr): as fpu_get, but an m32/m64 NaN as
+/// it is in memory, signalling or quiet, for x87_nan64 (an SNaN loses to a QNaN there; fld
+/// quiets it, the arithmetic doesn't first: Intel SDM vol. 1 table 4-7).
+fn fpu_arith_src(ctx: &Context, i: &Dec, n: u32) -> f64 {
+    if i.op_kind(n) == OpKind::Memory {
+        let a = ea(ctx, i);
+        match i.memory_size() {
+            MemorySize::Float32 => return f64::from_bits(widen_raw32(ctx.memory.read::<u32>(a))),
+            MemorySize::Float64 => return f64::from_bits(ctx.memory.read::<u64>(a)),
+            _ => {}
+        }
+    }
+    fpu_get(ctx, i, n)
+}
+
 /// A double's signalling NaN made quiet (the top fraction bit set; sign and payload kept), as the
 /// x87 does when it loads or stores one with the invalid-operation exception masked (Intel SDM
 /// vol. 1 4.8.3.4; deusex-web issue 2190). The stack keeps f64s, so a raw copy kept it
@@ -1742,8 +1757,9 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         }
         Fadd | Faddp | Fsub | Fsubp | Fsubr | Fsubrp | Fmul | Fmulp | Fdivp | Fdivrp | Fdivr
         | Fdiv => {
+            // The operands as the x87 sees them: a memory NaN not yet quieted (fpu_arith_src).
             let (a, b) = if i.op_count() == 1 {
-                (st0(ctx), fpu_get(ctx, i, 0))
+                (st0(ctx), fpu_arith_src(ctx, i, 0))
             } else {
                 (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1))
             };
@@ -1757,6 +1773,12 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
                 Fsub | Fsubp | Fsubr | Fsubrp => a - b,
                 Fmul | Fmulp => a * b,
                 _ => a / b,
+            };
+            // A NaN result is the x87's, not the host's or the build's (sse.rs x87_nan64).
+            let v = if v.is_nan() {
+                f64::from_bits(x87_nan64(a.to_bits(), b.to_bits()))
+            } else {
+                v
             };
             if i.op_count() == 1 {
                 ctx.cpu.fpu.set(0, v);
@@ -1777,6 +1799,11 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
                 Fisubr => n - s,
                 Fidiv => s / n,
                 _ => n / s,
+            };
+            let v = if v.is_nan() {
+                f64::from_bits(x87_nan64(s.to_bits(), n.to_bits()))
+            } else {
+                v
             };
             ctx.cpu.fpu.set(0, v);
         }
@@ -1817,7 +1844,19 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.set(0, x.sin());
             ctx.cpu.fpu.push(x.cos());
         }
-        Fsqrt => ctx.cpu.fpu.set(0, st0(ctx).sqrt()),
+        // A NaN result is x86's, not the host's or the build's: quiet(x) for a NaN, else the
+        // default NaN (fsqrt of a negative); probed with the host's fsqrt (theseus-jit
+        // tests_lowered3 x87_sqrt_hardware).
+        Fsqrt => {
+            let x = st0(ctx);
+            let r = x.sqrt();
+            let r = if r.is_nan() {
+                f64::from_bits(x86_nan64(x.to_bits(), x.to_bits()))
+            } else {
+                r
+            };
+            ctx.cpu.fpu.set(0, r)
+        }
         Fxch => {
             let t = fpu_get(ctx, i, 0);
             let o = fpu_get(ctx, i, 1);
@@ -2399,8 +2438,10 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                     _ => (b as f32).sqrt() as f64,
                 }
             };
-            // A NaN from add/sub/mul/div is x86's, not the host's or the build's (issue 2278).
-            let v = if v.is_nan() && !matches!(m, Minss | Minsd | Maxss | Maxsd | Sqrtss | Sqrtsd) {
+            // A NaN from add/sub/mul/div/sqrt is x86's, not the host's or the build's (issue
+            // 2278). sqrt's one operand is the source (b): quiet(b), else the default NaN.
+            let a = if matches!(m, Sqrtss | Sqrtsd) { b } else { a };
+            let v = if v.is_nan() && !matches!(m, Minss | Minsd | Maxss | Maxsd) {
                 if double {
                     f64::from_bits(x86_nan64(a.to_bits(), b.to_bits()))
                 } else {

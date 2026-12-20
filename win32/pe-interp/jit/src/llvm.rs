@@ -25,7 +25,7 @@ use std::fmt::Write;
 
 use crate::ir::*;
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -123,14 +123,149 @@ impl Lx<'_> {
         );
     }
 
+    /// The double (bits) the single `v` widens to, as `{me}w`: fpext, or for a NaN quiet(v)
+    /// widened (sign, 0x7ff8.., the payload << 29).
+    fn widen32(&mut self, v: &str, me: &str) {
+        self.widen32_nan(v, me, 0x7ff8_0000_0000_0000);
+    }
+
+    /// widen32 keeping a NaN signalling or quiet (runtime sse.rs widen_raw32): X87::Arith's and
+    /// X87::Com's m32 source.
+    fn widen_raw32(&mut self, v: &str, me: &str) {
+        self.widen32_nan(v, me, 0x7ff0_0000_0000_0000);
+    }
+
+    /// A single widened as `{me}w`, a NaN as sign | `nan` | the payload << 29.
+    fn widen32_nan(&mut self, v: &str, me: &str, nan: u64) {
+        let _ = writeln!(
+            self.body,
+            "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double\n  {me}b = bitcast double {me}e to i64\n  {me}m = and i32 {v}, 2147483647\n  {me}nan = icmp ugt i32 {me}m, 2139095040\n  {me}u = zext i32 {v} to i64\n  {me}s = and i64 {me}u, 2147483648\n  {me}s2 = shl i64 {me}s, 32\n  {me}pl = and i64 {me}u, 8388607\n  {me}p2 = shl i64 {me}pl, 29\n  {me}q0 = or i64 {me}s2, {nan}\n  {me}q = or i64 {me}q0, {me}p2\n  {me}w = select i1 {me}nan, i64 {me}q, i64 {me}b"
+        );
+    }
+
+    /// The double (bits) X87::Arith's or X87::Com's source operand holds, as `{me}y`: st(k), a
+    /// single widened (`widen32`), or a double's halves joined.
+    fn x87_src(&mut self, src: FSrc, me: &str) {
+        match src {
+            FSrc::St(k) => {
+                let q = format!("{me}q");
+                self.st_ptr(k, &q);
+                let _ = writeln!(self.body, "  {me}y = load i64, ptr {q}, align 8");
+            }
+            FSrc::F32(v) => {
+                let v = self.val(v);
+                self.widen_raw32(&v, &format!("{me}c"));
+                let _ = writeln!(self.body, "  {me}y = or i64 {me}cw, 0");
+            }
+            FSrc::F64(lo, hi) => {
+                let (lo, hi) = (self.val(lo), self.val(hi));
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yh = zext i32 {hi} to i64\n  {me}yh2 = shl i64 {me}yh, 32\n  {me}yl = zext i32 {lo} to i64\n  {me}y = or i64 {me}yh2, {me}yl"
+                );
+            }
+        }
+    }
+
+    /// An Sd op's source double (bits) as `{me}y`.
+    fn sd_src(&mut self, src: SdSrc, me: &str) {
+        match src {
+            SdSrc::Xmm(k) => {
+                let off = xmm_off(k, 0);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yp = getelementptr inbounds i8, ptr %st, i64 {off}\n  {me}y = load i64, ptr {me}yp, align 8"
+                );
+            }
+            SdSrc::Mem(lo, hi) => self.x87_src(FSrc::F64(lo, hi), me),
+            SdSrc::I32(v) => {
+                let v = self.val(v);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yf = sitofp i32 {v} to double\n  {me}y = bitcast double {me}yf to i64"
+                );
+            }
+        }
+    }
+
+    /// The scalar double ops (ir::Sd) on the state struct's XMM registers.
+    fn sd(&mut self, x: &Sd, me: &str) {
+        let (abs, inf, qb, dn) = (
+            i64::MAX,
+            0x7ff0_0000_0000_0000i64,
+            1i64 << 51,
+            0xfff8_0000_0000_0000u64 as i64,
+        );
+        let load_d = |s: &mut Self, d: u32| {
+            let off = xmm_off(d, 0);
+            let _ = writeln!(
+                s.body,
+                "  {me}p = getelementptr inbounds i8, ptr %st, i64 {off}\n  {me}x = load i64, ptr {me}p, align 8\n  {me}xf = bitcast i64 {me}x to double"
+            );
+        };
+        match *x {
+            Sd::Arith(op, d, src) => {
+                load_d(self, d);
+                self.sd_src(src, me);
+                let _ = writeln!(self.body, "  {me}yd = bitcast i64 {me}y to double");
+                match op {
+                    SdOp::Add | SdOp::Sub | SdOp::Mul | SdOp::Div => {
+                        let ins = match op {
+                            SdOp::Add => "fadd",
+                            SdOp::Sub => "fsub",
+                            SdOp::Mul => "fmul",
+                            _ => "fdiv",
+                        };
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}rf = {ins} double {me}xf, {me}yd\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {me}x, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {me}y, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {me}x, {qb}\n  {me}bq = or i64 {me}y, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}r = select i1 {me}rn, i64 {me}s2, i64 {me}r0"
+                        );
+                    }
+                    SdOp::Min | SdOp::Max => {
+                        let c = if op == SdOp::Min { "olt" } else { "ogt" };
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}c = fcmp {c} double {me}xf, {me}yd\n  {me}r = select i1 {me}c, i64 {me}x, i64 {me}y"
+                        );
+                    }
+                    SdOp::Sqrt => {
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}rf = call double @llvm.sqrt.f64(double {me}yd)\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}bm = and i64 {me}y, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}bq = or i64 {me}y, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
+                        );
+                    }
+                    SdOp::Mov => {
+                        let _ = writeln!(self.body, "  {me}r = or i64 {me}y, 0");
+                    }
+                }
+                let _ = writeln!(self.body, "  store i64 {me}r, ptr {me}p, align 8");
+            }
+            Sd::Cmp(d, src) => {
+                load_d(self, d);
+                self.sd_src(src, me);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yd = bitcast i64 {me}y to double\n  {me}un = fcmp uno double {me}xf, {me}yd\n  {me}lt = fcmp olt double {me}xf, {me}yd\n  {me}eq = fcmp oeq double {me}xf, {me}yd\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
+                );
+            }
+            Sd::ToI32(src, round) => {
+                self.sd_src(src, me);
+                let f = if round { "roundeven" } else { "trunc" };
+                let (lo, hi) = ((-2147483648.0f64).to_bits(), 2147483648.0f64.to_bits());
+                let _ = writeln!(
+                    self.body,
+                    "  {me}yd = bitcast i64 {me}y to double\n  {me}r = call double @llvm.{f}.f64(double {me}yd)\n  {me}ge = fcmp oge double {me}r, 0x{lo:016X}\n  {me}lt = fcmp olt double {me}r, 0x{hi:016X}\n  {me}in = and i1 {me}ge, {me}lt\n  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {}",
+                    i32::MIN
+                );
+            }
+        }
+    }
+
     fn x87(&mut self, x: &X87, me: &str) {
         match *x {
             X87::PushF32(v) => {
                 let v = self.val(v);
-                let _ = writeln!(
-                    self.body,
-                    "  {me}f = bitcast i32 {v} to float\n  {me}e = fpext float {me}f to double\n  {me}b = bitcast double {me}e to i64\n  {me}m = and i32 {v}, 2147483647\n  {me}nan = icmp ugt i32 {me}m, 2139095040\n  {me}u = zext i32 {v} to i64\n  {me}s = and i64 {me}u, 2147483648\n  {me}s2 = shl i64 {me}s, 32\n  {me}pl = and i64 {me}u, 8388607\n  {me}p2 = shl i64 {me}pl, 29\n  {me}q0 = or i64 {me}s2, 9221120237041090560\n  {me}q = or i64 {me}q0, {me}p2\n  {me}w = select i1 {me}nan, i64 {me}q, i64 {me}b"
-                );
+                self.widen32(&v, me);
                 self.x87_push(&format!("{me}w"), &format!("{me}_"));
             }
             X87::PushF64(lo, hi) => {
@@ -212,6 +347,78 @@ impl Lx<'_> {
                 let _ = writeln!(
                     self.body,
                     "  {me}k = call i32 @llvm.fptosi.sat.i32.f64(double {me}r)\n  {me} = select i1 {me}in, i32 {me}k, i32 {min}"
+                );
+            }
+            X87::Arith(op, d, src) => {
+                // x = st(d), y = the source, (a, b) the interpreter's operands (reversed for
+                // fsubr/fdivr), r = a op b with a NaN fixed to x86's bits (ir::X87::Arith).
+                let p = format!("{me}p");
+                self.st_ptr(d, &p);
+                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
+                self.x87_src(src, me);
+                let (a, b) = if matches!(op, FOp::SubR | FOp::DivR) {
+                    (format!("{me}y"), format!("{me}x"))
+                } else {
+                    (format!("{me}x"), format!("{me}y"))
+                };
+                let ins = match op {
+                    FOp::Add => "fadd",
+                    FOp::Sub | FOp::SubR => "fsub",
+                    FOp::Mul => "fmul",
+                    FOp::Div | FOp::DivR => "fdiv",
+                };
+                let (abs, inf, qb, dn) = (
+                    i64::MAX,
+                    0x7ff0_0000_0000_0000i64,
+                    1i64 << 51,
+                    0xfff8_0000_0000_0000u64 as i64,
+                );
+                // The x87's NaN (runtime sse.rs x87_nan64): two NaNs: a QNaN over an SNaN,
+                // else the larger significand quieted (equal: quiet(a & b)); one: it quieted;
+                // none: the default NaN.
+                let fm = (1i64 << 52) - 1;
+                let _ = writeln!(
+                    self.body,
+                    "  {me}af = bitcast i64 {a} to double\n  {me}bf = bitcast i64 {b} to double\n  {me}rf = {ins} double {me}af, {me}bf\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}am = and i64 {a}, {abs}\n  {me}an = icmp ugt i64 {me}am, {inf}\n  {me}bm = and i64 {b}, {abs}\n  {me}bn = icmp ugt i64 {me}bm, {inf}\n  {me}aq = or i64 {a}, {qb}\n  {me}bq = or i64 {b}, {qb}\n  {me}s1 = select i1 {me}bn, i64 {me}bq, i64 {dn}\n  {me}s2 = select i1 {me}an, i64 {me}aq, i64 {me}s1\n  {me}ab = and i64 {a}, {b}\n  {me}tq = or i64 {me}ab, {qb}\n  {me}fa = and i64 {a}, {fm}\n  {me}fb = and i64 {b}, {fm}\n  {me}gb = icmp ugt i64 {me}fb, {me}fa\n  {me}t3 = select i1 {me}gb, i64 {me}bq, i64 {me}tq\n  {me}ga = icmp ugt i64 {me}fa, {me}fb\n  {me}t2 = select i1 {me}ga, i64 {me}aq, i64 {me}t3\n  {me}qa0 = and i64 {a}, {qb}\n  {me}sa = icmp eq i64 {me}qa0, 0\n  {me}qb0 = and i64 {b}, {qb}\n  {me}sb = icmp eq i64 {me}qb0, 0\n  {me}t1 = select i1 {me}sa, i64 {me}bq, i64 {me}aq\n  {me}df = xor i1 {me}sa, {me}sb\n  {me}t0 = select i1 {me}df, i64 {me}t1, i64 {me}t2\n  {me}nn = and i1 {me}an, {me}bn\n  {me}s3 = select i1 {me}nn, i64 {me}t0, i64 {me}s2\n  {me}r = select i1 {me}rn, i64 {me}s3, i64 {me}r0\n  store i64 {me}r, ptr {p}, align 8"
+                );
+            }
+            X87::Un(op) => {
+                // st(0) = op st(0), a sqrt NaN fixed to x86's bits (ir::X87::Un).
+                let p = format!("{me}p");
+                self.st_ptr(0, &p);
+                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
+                match op {
+                    FUn::Chs => {
+                        let _ = writeln!(self.body, "  {me}r = xor i64 {me}x, {}", i64::MIN);
+                    }
+                    FUn::Abs => {
+                        let _ = writeln!(self.body, "  {me}r = and i64 {me}x, {}", i64::MAX);
+                    }
+                    FUn::Sqrt => {
+                        let (abs, inf, qb, dn) = (
+                            i64::MAX,
+                            0x7ff0_0000_0000_0000i64,
+                            1i64 << 51,
+                            0xfff8_0000_0000_0000u64 as i64,
+                        );
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}xf = bitcast i64 {me}x to double\n  {me}rf = call double @llvm.sqrt.f64(double {me}xf)\n  {me}r0 = bitcast double {me}rf to i64\n  {me}rm = and i64 {me}r0, {abs}\n  {me}rn = icmp ugt i64 {me}rm, {inf}\n  {me}xm = and i64 {me}x, {abs}\n  {me}xn = icmp ugt i64 {me}xm, {inf}\n  {me}xq = or i64 {me}x, {qb}\n  {me}s1 = select i1 {me}xn, i64 {me}xq, i64 {dn}\n  {me}r = select i1 {me}rn, i64 {me}s1, i64 {me}r0"
+                        );
+                    }
+                }
+                let _ = writeln!(self.body, "  store i64 {me}r, ptr {p}, align 8");
+            }
+            X87::Com(src) => {
+                // x = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
+                // (unordered; runtime fpu.rs FPU::compared).
+                let p = format!("{me}p");
+                self.st_ptr(0, &p);
+                let _ = writeln!(self.body, "  {me}x = load i64, ptr {p}, align 8");
+                self.x87_src(src, me);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}af = bitcast i64 {me}x to double\n  {me}bf = bitcast i64 {me}y to double\n  {me}lt = fcmp olt double {me}af, {me}bf\n  {me}eq = fcmp oeq double {me}af, {me}bf\n  {me}gt = fcmp ogt double {me}af, {me}bf\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
                 );
             }
             X87::St0I64Lo | X87::St0I64Hi => {
@@ -399,6 +606,7 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  {me} = call i32 @llvm.ctpop.i32(i32 {x})");
                 }
                 Op::X87(x) => self.x87(x, &me),
+                Op::Sd(x) => self.sd(x, &me),
                 Op::Select(c, a, bb) => {
                     let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
                     let _ = writeln!(

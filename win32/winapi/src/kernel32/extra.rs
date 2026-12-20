@@ -155,11 +155,6 @@ pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
 // ---- heap extras
 
 #[win32_derive::dllexport]
-pub fn HeapValidate(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32, _lpMem: u32) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
 pub fn HeapCompact(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32) -> u32 {
     // Wine: dlls/kernelbase/memory.c HeapCompact (RtlCompactHeap): 0, the last error left
     // alone (recorded under Wine: tools/wineprobe/kernel32_k32cov.c).

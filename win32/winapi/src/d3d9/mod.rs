@@ -254,6 +254,9 @@ pub struct Object {
     pub discarded: bool,
     /// Surfaces: LockRect calls not yet matched by UnlockRect (the program may be writing).
     pub locks: u32,
+    /// Lock calls so far (wrapping): a new value is a new lock. The command stream sends a
+    /// locked level a draw samples once per lock (replica.rs Mirror::sent_held, issue 2387).
+    pub lock_gen: u32,
     /// A managed texture's level whose guest copy was freed after its upload (`drop_copies`):
     /// its contents are in GL only, read back if the program locks it again.
     pub dropped: bool,
@@ -1961,6 +1964,7 @@ fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
         // Held until Unlock (unlock_buffer): the command stream sends a buffer's bytes only once
         // it is unlocked (replica.rs), as wined3d counts a resource's maps (resource.map_count).
         o.locks = o.locks.saturating_add(1);
+        o.lock_gen = o.lock_gen.wrapping_add(1);
         // Only a dynamic buffer can be discarded (wined3d ignores the flag otherwise).
         if flags & D3DLOCK_DISCARD != 0 && o.usage & D3DUSAGE_DYNAMIC != 0 {
             o.discarded = true;
@@ -2134,9 +2138,11 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
             backend::read_back(ctx, &mut st, surface, surface);
             if let Some(o) = st.objects.get_mut(&surface) {
                 o.locks = o.locks.saturating_add(1);
+                o.lock_gen = o.lock_gen.wrapping_add(1);
             }
         } else if let Some(o) = st.objects.get_mut(&surface) {
             o.locks = o.locks.saturating_add(1);
+            o.lock_gen = o.lock_gen.wrapping_add(1);
             if !read_only {
                 let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
                 let was = o.dirty;
@@ -2646,6 +2652,7 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
     if let Some(o) = lock().objects.get_mut(&volume) {
         mark_dirty(o);
         o.locks = o.locks.saturating_add(1);
+        o.lock_gen = o.lock_gen.wrapping_add(1);
     }
     let (pitch, slice) = image_size(o.format, o.width, o.height);
     let mut bits = data;
@@ -4669,9 +4676,9 @@ pub mod IDirect3DDevice9 {
         if !chained {
             let bb = st.backbuffer;
             let frame = backend::present(ctx, &mut st, bb);
-            let (interval, hz) = (st.present_params[13], st.present_params[12]);
+            let (device, interval, hz) = (st.device, st.present_params[13], st.present_params[12]);
             drop(st);
-            pacing::before_show(ctx, interval, hz);
+            pacing::before_show(ctx, device, interval, hz);
             backend::show(ctx, frame);
             pacing::after_show();
             frame_done(ctx);
@@ -7638,9 +7645,9 @@ pub mod IDirect3DSwapChain9 {
         };
         st.chain_presents = 1;
         let frame = backend::present(ctx, &mut st, bb);
-        let (interval, hz) = (st.present_params[13], st.present_params[12]);
+        let (device, interval, hz) = (st.device, st.present_params[13], st.present_params[12]);
         drop(st);
-        pacing::before_show(ctx, interval, hz);
+        pacing::before_show(ctx, device, interval, hz);
         backend::show(ctx, frame);
         pacing::after_show();
         frame_done(ctx);

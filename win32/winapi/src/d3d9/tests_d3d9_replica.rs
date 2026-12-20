@@ -452,3 +452,136 @@ fn sync_calls_drain_deferred_present() {
         },
     );
 }
+
+/// A D3DPOOL_SYSTEMMEM vertex buffer (the per-draw upload path, setup_vertices) holding `b`.
+fn sysmem_vb(ctx: &mut Context, dev: u32, b: &[u8]) -> u32 {
+    assert_eq!(
+        IDirect3DDevice9::CreateVertexBuffer(ctx, dev, b.len() as u32, 0, 0, 2, OUT, 0),
+        S_OK
+    );
+    let vb = ctx.memory.read::<u32>(OUT);
+    assert_eq!(IDirect3DVertexBuffer9::Lock(ctx, vb, 0, 0, OUT, 0), S_OK);
+    let p = ctx.memory.read::<u32>(OUT);
+    assert!(crate::guest::write_bytes(&mut ctx.memory, p, b));
+    assert_eq!(IDirect3DVertexBuffer9::Unlock(ctx, vb), S_OK);
+    vb
+}
+
+/// Two streams read by one draw (issue 2386): stream 0 the positions, stream 1 the colours.
+/// Draw 1: both streams in one stride-24 buffer, stream 1 at offset 16, so its range (offset +
+/// 6 vertices x 24) runs 16 bytes past the buffer while every colour the draw reads is in it
+/// (wined3d loads the whole buffer and draws, dlls/wined3d/context.c
+/// wined3d_stream_info_from_declaration; nothing checks the range). Draw 2: stream 1 has
+/// stride 0, one colour for every vertex (wined3d: a constant attribute,
+/// dlls/wined3d/context_gl.c wined3d_context_gl_load_numbered_arrays). Returns the pixels.
+fn streams_scene(cs_flag: &str) -> Vec<u32> {
+    // Safety: the test's own process, before anything reads the environment.
+    unsafe { std::env::set_var("THESEUS_D3D9_CS", cs_flag) };
+    let mut ctx = setup();
+    let ctx = &mut ctx;
+    let dev = device(ctx);
+    assert_eq!(cs::on(), cs_flag == "1");
+    IDirect3DDevice9::SetRenderState(ctx, dev, 7, 0); // ZENABLE
+    IDirect3DDevice9::SetRenderState(ctx, dev, 137, 0); // LIGHTING
+    IDirect3DDevice9::SetRenderState(ctx, dev, 22, 1); // CULLMODE NONE
+    // D3DVERTEXELEMENT9 {Stream, Offset, Type, Method, Usage, UsageIndex}: FLOAT4 POSITIONT
+    // from stream 0, D3DCOLOR COLOR0 from stream 1, D3DDECL_END.
+    let mut decl = Vec::new();
+    for (stream, ty, usage) in [(0u16, 3u8, 9u8), (1, 4, 10), (0xff, 17, 0)] {
+        decl.extend_from_slice(&stream.to_le_bytes());
+        decl.extend_from_slice(&0u16.to_le_bytes());
+        decl.extend_from_slice(&[ty, 0, usage, 0]);
+    }
+    assert!(crate::guest::write_bytes(&mut ctx.memory, VERTS, &decl));
+    assert_eq!(
+        IDirect3DDevice9::CreateVertexDeclaration(ctx, dev, VERTS, OUT),
+        S_OK
+    );
+    let vdecl = ctx.memory.read::<u32>(OUT);
+    assert_eq!(
+        IDirect3DDevice9::SetVertexDeclaration(ctx, dev, vdecl),
+        S_OK
+    );
+    // quad()'s 20-byte vertices padded to 24.
+    let pad24 = |q: Vec<u8>| -> Vec<u8> {
+        q.chunks(20)
+            .flat_map(|v| v.iter().copied().chain([0u8; 4]))
+            .collect()
+    };
+    let shared = sysmem_vb(ctx, dev, &pad24(quad(32.0, 0.0, 64.0, 32.0, BLUE)));
+    let positions = sysmem_vb(ctx, dev, &pad24(quad(0.0, 32.0, 32.0, 64.0, RED)));
+    let colour = sysmem_vb(ctx, dev, &GREEN.to_le_bytes());
+    assert_eq!(IDirect3DDevice9::BeginScene(ctx, dev), S_OK);
+    assert_eq!(
+        IDirect3DDevice9::Clear(ctx, dev, 0, 0, 1, RED, 1.0, 0),
+        S_OK
+    );
+    for (s0, (s1, off1, stride1)) in [(shared, (shared, 16, 24)), (positions, (colour, 0, 0))] {
+        assert_eq!(
+            IDirect3DDevice9::SetStreamSource(ctx, dev, 0, s0, 0, 24),
+            S_OK
+        );
+        assert_eq!(
+            IDirect3DDevice9::SetStreamSource(ctx, dev, 1, s1, off1, stride1),
+            S_OK
+        );
+        assert_eq!(IDirect3DDevice9::DrawPrimitive(ctx, dev, 4, 0, 2), S_OK);
+        check_replica(ctx, "DrawPrimitive");
+    }
+    assert_eq!(IDirect3DDevice9::EndScene(ctx, dev), S_OK);
+    assert_eq!(
+        IDirect3DDevice9::GetBackBuffer(ctx, dev, 0, 0, 0, OUT),
+        S_OK
+    );
+    let bb = ctx.memory.read::<u32>(OUT);
+    assert_eq!(IDirect3DSurface9::LockRect(ctx, bb, LR, 0, 0x10), S_OK);
+    let (pitch, bits) = (ctx.memory.read::<u32>(LR), ctx.memory.read::<u32>(LR + 4));
+    let px: Vec<u32> = (0..64u32)
+        .flat_map(|y| (0..64u32).map(move |x| (x, y)))
+        .map(|(x, y)| ctx.memory.read::<u32>(bits + y * pitch + 4 * x) | 0xff00_0000)
+        .collect();
+    assert_eq!(IDirect3DSurface9::UnlockRect(ctx, bb), S_OK);
+    px
+}
+
+fn streams_scene_checked(cs_flag: &str) {
+    let px = streams_scene(cs_flag);
+    let at = |x: usize, y: usize| px[y * 64 + x];
+    assert_eq!(
+        at(48, 8),
+        BLUE,
+        "the shared buffer's draw (stream 1 at offset 16)"
+    );
+    assert_eq!(at(16, 48), GREEN, "the stride-0 colour, every vertex");
+    assert_eq!(at(48, 48), RED, "the Clear");
+    println!("PIXHASH {:016x}", hash(&px));
+}
+
+const STREAMS_OFF: &str = concat!(module_path!(), "::streams_past_the_buffer_flag_off");
+const STREAMS_ON: &str = concat!(
+    module_path!(),
+    "::streams_past_the_buffer_flag_on_matches_off"
+);
+
+#[test]
+fn streams_past_the_buffer_flag_off() {
+    in_own_process(STREAMS_OFF, || streams_scene_checked("0"));
+}
+
+/// Issue 2386: with the flag on, neither draw is skipped and the image is the flag-off one.
+#[test]
+fn streams_past_the_buffer_flag_on_matches_off() {
+    let on = in_own_process_output(STREAMS_ON, || streams_scene_checked("1"));
+    if on.is_empty() {
+        return; // (the child)
+    }
+    let off = in_own_process_output(STREAMS_OFF, || streams_scene_checked("0"));
+    let pixhash = |out: &str| {
+        out.split("PIXHASH ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .map(str::to_string)
+    };
+    assert!(pixhash(&on).is_some(), "flag on printed no image:\n{on}");
+    assert_eq!(pixhash(&on), pixhash(&off), "flag on and off images differ");
+}

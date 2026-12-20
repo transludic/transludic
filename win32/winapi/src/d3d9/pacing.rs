@@ -28,6 +28,7 @@
 use runtime::Context;
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// D3DPRESENT_INTERVAL_IMMEDIATE.
 pub const INTERVAL_IMMEDIATE: u32 = 0x8000_0000;
@@ -105,6 +106,15 @@ fn interval_pacing() -> bool {
     *ON.get_or_init(|| host::env_var("THESEUS_D3D9_PACE").as_deref() == Some("1"))
 }
 
+/// True for the first Present of `device` with `interval` (`noted` holds the last pair seen):
+/// note_interval_differs runs once per device and interval, not every Present (issue 2389:
+/// every headless D3D9 smoke's faked tally counted every Present).
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) fn first_present_of(noted: &AtomicU64, device: u32, interval: u32) -> bool {
+    let key = ((device as u64) << 32) | interval as u64;
+    noted.swap(key, Ordering::Relaxed) != key
+}
+
 /// The interval this Present gets differs from the driver swap interval Wine sets.
 #[cfg(not(target_family = "wasm"))]
 fn note_interval_differs(interval: u32, vblank: bool) {
@@ -177,18 +187,21 @@ thread_local! {
 }
 
 /// Before showing a frame (Present, with the device state unlocked): sleep until it is due.
-/// `interval` is the PresentationInterval, `hz` the display's refresh rate (0: 60; used only
-/// with THESEUS_D3D9_PACE=1).
-pub fn before_show(ctx: &mut Context, interval: u32, hz: u32) {
+/// `device` is the presenting device, `interval` the PresentationInterval, `hz` the
+/// display's refresh rate (0: 60; used only with THESEUS_D3D9_PACE=1).
+pub fn before_show(ctx: &mut Context, device: u32, interval: u32, hz: u32) {
     #[cfg(target_family = "wasm")]
     {
-        let _ = (ctx, interval, hz);
+        let _ = (ctx, device, interval, hz);
     }
     #[cfg(not(target_family = "wasm"))]
     {
+        static NOTED: AtomicU64 = AtomicU64::new(u64::MAX);
         let cap = env_cap();
         let vb = vblank();
-        note_interval_differs(interval, vb);
+        if first_present_of(&NOTED, device, interval) {
+            note_interval_differs(interval, vb);
+        }
         // Opt-in only: the windowed refresh rate isn't known here (module comment).
         let n = if vb && interval_pacing() {
             refreshes(interval)
@@ -240,6 +253,18 @@ mod tests {
         let t = deadline(Some(0), Some(0), 0, refreshes(INTERVAL_IMMEDIATE), R);
         assert_eq!(t, None);
         assert_eq!(wait(t, 1), None);
+    }
+
+    /// Issue 2389: the interval note once per device and interval, again for another of either.
+    #[test]
+    fn interval_noted_once_per_device() {
+        let noted = AtomicU64::new(u64::MAX);
+        assert!(first_present_of(&noted, 0x1000, 1));
+        assert!(!first_present_of(&noted, 0x1000, 1));
+        assert!(!first_present_of(&noted, 0x1000, 1));
+        assert!(first_present_of(&noted, 0x2000, 1));
+        assert!(first_present_of(&noted, 0x2000, 0x8000_0000));
+        assert!(!first_present_of(&noted, 0x2000, 0x8000_0000));
     }
 
     #[test]

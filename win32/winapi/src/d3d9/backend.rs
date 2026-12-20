@@ -307,6 +307,8 @@ pub struct Backend {
     enabled: u32,
     /// Attribute arrays stepping once per instance now (vertex attrib divisor 1, set_divisors).
     divisors: u32,
+    /// Attribute arrays of stride-0 streams (the largest divisor, set_divisors).
+    constants: u32,
     /// Streams the last setup_vertices uploaded from guest memory (a flat draw needs one).
     uploaded_streams: usize,
     /// The size of the render target drawn to now.
@@ -479,6 +481,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             samplers,
             enabled: 0,
             divisors: 0,
+            constants: 0,
             uploaded_streams: 0,
             rt_size: (w, h),
             frame: Vec::new(),
@@ -2084,6 +2087,16 @@ impl Backend {
         let _ = elems;
         let instances = instance_count(st, d);
         let mut steps = 0u32;
+        let mut constant = 0u32;
+        // Per stream: where its last element's bytes end in a vertex. GL reads a stream's
+        // vertices up to there, not whole strides: a stream at an offset into a buffer shared
+        // with another stream (or stride 0) ends short of `count` strides (issue 2386).
+        let mut elem_end: HashMap<u32, u32> = HashMap::default();
+        for &(_, e) in locations {
+            let end = e.offset.saturating_add(decl_type(e.ty).3);
+            let v = elem_end.entry(e.stream).or_default();
+            *v = (*v).max(end);
+        }
         for &(loc, e) in locations {
             let per_instance = instance_stream(st, d, e.stream);
             let (addr, stride) = if let Some((data, stride)) = d.up {
@@ -2117,7 +2130,8 @@ impl Backend {
                     };
                     let start =
                         (addr as u64).saturating_add((first as u64).saturating_mul(stride as u64));
-                    let len = (count as u64).saturating_mul(stride.max(1) as u64);
+                    let end = elem_end.get(&e.stream).copied().unwrap_or(0);
+                    let len = stream_read_len(count, stride, end);
                     let (Ok(start), Ok(len)) = (u32::try_from(start), usize::try_from(len)) else {
                         log::warn!(
                             "d3d9: draw skipped: stream {} vertex range overflows",
@@ -2127,14 +2141,17 @@ impl Backend {
                         return false;
                     };
                     // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive doesn't check the
-                    // vertex range against the buffer (wined3d draws what is there); the UP
-                    // draws copy from the program's pointer, which faults past the memory. A
-                    // range past the guest memory (a StartVertex or count of the program's)
-                    // skips the draw instead of slicing past the memory.
+                    // vertex range against the buffer: wined3d loads the whole buffer and points
+                    // the attribute into it (dlls/wined3d/context.c
+                    // wined3d_stream_info_from_declaration), then draws (cs.c
+                    // wined3d_cs_exec_draw), whatever the range. The UP draws copy from the
+                    // program's pointer, which faults past the memory. A range past the guest
+                    // memory (a StartVertex or count of the program's) skips the draw instead
+                    // of slicing past the memory.
                     let indexed = d.indexed.is_some() || d.up_indices.is_some();
                     let Some(bytes) = gx.draw_vertex_bytes(start, len, indexed) else {
                         log::warn!(
-                            "d3d9: draw skipped: stream {} vertices {start:#x}+{len:#x} aren't guest memory",
+                            "d3d9: draw skipped: stream {} vertices {start:#x}+{len:#x} aren't guest memory (THESEUS_D3D9_CS: or in no copied buffer)",
                             e.stream
                         );
                         self.enabled |= want;
@@ -2142,7 +2159,7 @@ impl Backend {
                     };
                     unsafe {
                         gl.bind_buffer(ARRAY_BUFFER, Some(self.vbufs[e.stream as usize & 15]));
-                        gl.buffer_data_u8_slice(ARRAY_BUFFER, bytes, STREAM_DRAW);
+                        gl.buffer_data_u8_slice(ARRAY_BUFFER, &bytes, STREAM_DRAW);
                     }
                     uploaded_bytes = uploaded_bytes.saturating_add(bytes.len());
                     uploaded.insert(e.stream, (start, stride));
@@ -2159,6 +2176,9 @@ impl Backend {
             if per_instance {
                 steps |= 1 << loc;
             }
+            if entry.1 == 0 {
+                constant |= 1 << loc;
+            }
         }
         for loc in 0..16 {
             if self.enabled & (1 << loc) != 0 && want & (1 << loc) == 0 {
@@ -2166,7 +2186,7 @@ impl Backend {
             }
         }
         self.enabled = want;
-        self.set_divisors(steps);
+        self.set_divisors(steps, constant);
         self.count_upload(uploaded_bytes);
         self.uploaded_streams = uploaded.len();
         want & 1 != 0 || !locations.is_empty()
@@ -2282,15 +2302,25 @@ impl Backend {
 
     // provenance: wine-informed dlls/wined3d/context_gl.c wined3d_context_gl_load_numbered_arrays
     /// The attribute arrays' divisors (VAO state): 1 for the locations in `steps` (instance
-    /// streams), 0 for the others.
-    fn set_divisors(&mut self, steps: u32) {
+    /// streams), 0 for the others. A location in `constant` (a stride-0 stream: every vertex
+    /// reads the same element, which wined3d sets as a constant attribute with glVertexAttrib*
+    /// from the element's bytes, context_gl.c wined3d_context_gl_load_numbered_arrays) gets
+    /// the largest divisor: every vertex and instance reads element 0. (GL's stride 0 means
+    /// tightly packed, not Direct3D's.)
+    fn set_divisors(&mut self, steps: u32, constant: u32) {
         let gl = &self.r.gl;
         for loc in 0..16u32 {
-            if (self.divisors ^ steps) & (1 << loc) != 0 {
-                unsafe { gl.vertex_attrib_divisor(loc, (steps >> loc) & 1) };
+            if ((self.divisors ^ steps) | (self.constants ^ constant)) & (1 << loc) != 0 {
+                let divisor = if constant & (1 << loc) != 0 {
+                    u32::MAX
+                } else {
+                    (steps >> loc) & 1
+                };
+                unsafe { gl.vertex_attrib_divisor(loc, divisor) };
             }
         }
         self.divisors = steps;
+        self.constants = constant;
     }
 
     /// Draw from the vertex and index buffers kept in GL buffers (sync_buffer), the base
@@ -2367,6 +2397,7 @@ impl Backend {
         let mut want = 0u32;
         let instances = instance_count(st, d);
         let mut steps = 0u32;
+        let mut constant = 0u32;
         // The vertices the draw reads: indexed, the range it declares (MinVertexIndex and
         // NumVertices, from its base vertex; all of the buffer if it declares none).
         let (first, count) = match d.indexed {
@@ -2392,7 +2423,8 @@ impl Backend {
                 count
             };
             let start = (vertex0 + skip * stride as u64).min(u32::MAX as u64);
-            let len = n.saturating_mul(stride as u64).min(u32::MAX as u64);
+            let len = stream_read_len(n as u32, stride, e.offset.saturating_add(decl_type(e.ty).3))
+                .min(u32::MAX as u64);
             let Some(buf) = self.sync_buffer(gx, st, vb, ARRAY_BUFFER, (start as u32, len as u32))
             else {
                 return false;
@@ -2416,6 +2448,9 @@ impl Backend {
             if per_instance {
                 steps |= 1 << loc;
             }
+            if stride == 0 {
+                constant |= 1 << loc;
+            }
         }
         let gl = &self.r.gl;
         for loc in 0..16 {
@@ -2424,7 +2459,7 @@ impl Backend {
             }
         }
         self.enabled = want;
-        self.set_divisors(steps);
+        self.set_divisors(steps, constant);
         match index {
             None if crate::bot::draws_skipped() => {}
             None => unsafe { self.r.gl.draw_arrays(mode, d.start, verts as i32) },
@@ -3167,16 +3202,71 @@ impl<'a> Gx<'a> {
         self.bytes(addr, len)
     }
 
-    /// The vertex bytes a draw reads: an indexed draw's range may be cut at its buffer's end
-    /// (vertex_bytes: its indices read only vertices the buffer holds); a non-indexed draw
-    /// reads every vertex of its range, so a cut copy would be a GL buffer shorter than
-    /// draw_arrays reads: `bytes` (None, faked! flag: the draw is skipped) instead.
-    pub fn draw_vertex_bytes(&self, addr: u32, len: usize, indexed: bool) -> Option<&'a [u8]> {
-        if indexed {
-            self.vertex_bytes(addr, len)
-        } else {
-            self.bytes(addr, len)
+    /// The `len` bytes a draw's stream reads from `addr` (stream_read_len). An indexed draw's
+    /// range may be cut at its buffer's end (vertex_bytes: its indices read only vertices the
+    /// buffer holds). A non-indexed draw reads every vertex of its range, so from the copies a
+    /// range past its buffer's copy is the copy up to the buffer's end and zeros after it, as
+    /// long as draw_arrays reads (issue 2386: wined3d draws it, its range unchecked,
+    /// dlls/wined3d/context.c wined3d_stream_info_from_declaration; flag off reads the guest
+    /// memory after the buffer). None only for a range starting in no copy (or past the
+    /// guest memory, flag off).
+    pub fn draw_vertex_bytes(
+        &self,
+        addr: u32,
+        len: usize,
+        indexed: bool,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        use std::borrow::Cow;
+        if indexed || self.mem.is_some() {
+            return self.vertex_bytes(addr, len).map(Cow::Borrowed);
         }
+        let shadow = self.shadow?;
+        if let Some(b) = shadow.bytes(addr, len) {
+            return Some(Cow::Borrowed(b));
+        }
+        let Some(b) = shadow.bytes_upto(addr, len) else {
+            crate::faked::faked!(
+                kind: "flag",
+                "d3d9",
+                "THESEUS_D3D9_CS: a deferred draw's stream starts in no copied buffer (the draw skipped; flag off: it reads the guest memory there)"
+            );
+            return None;
+        };
+        // (Bounded: the zeros stand for guest memory flag off reads, a range it holds.)
+        if len > MAX_ZERO_FILL {
+            crate::faked::faked!(
+                kind: "flag",
+                "d3d9",
+                "THESEUS_D3D9_CS: a deferred draw's vertex range ran more than 64 MiB past its buffer's copy (the draw skipped; flag off: it reads the guest memory after the buffer)"
+            );
+            return None;
+        }
+        crate::faked::faked!(
+            kind: "flag",
+            "d3d9",
+            "THESEUS_D3D9_CS: a deferred draw's vertex range ran past its buffer's copy: zeros after the buffer's end (flag off: the guest memory after it; Wine: GL's out-of-range vertex fetch)"
+        );
+        let mut v = Vec::with_capacity(len);
+        v.extend_from_slice(b);
+        v.resize(len, 0);
+        Some(Cow::Owned(v))
+    }
+}
+
+/// The most zeros draw_vertex_bytes puts after a buffer's copy for a deferred draw.
+const MAX_ZERO_FILL: usize = 64 << 20;
+
+/// The bytes GL reads of a stream for `count` vertices `stride` apart whose last element ends
+/// `end` bytes into a vertex: (count - 1) strides and one vertex's elements, not count whole
+/// strides (a stream at an offset into a buffer shared with another stream ends short of
+/// those). Stride 0 is one vertex (a constant attribute, set_divisors).
+pub(crate) fn stream_read_len(count: u32, stride: u32, end: u32) -> u64 {
+    if count == 0 {
+        0
+    } else {
+        (count.saturating_sub(1) as u64)
+            .saturating_mul(stride as u64)
+            .saturating_add(end as u64)
     }
 }
 
