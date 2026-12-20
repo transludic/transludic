@@ -474,7 +474,7 @@ fn is_dos_device_name(path: &str) -> bool {
     matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (up.len() == 4
             && (up.starts_with("COM") || up.starts_with("LPT"))
-            && matches!(up.as_bytes()[3], b'1'..=b'9'))
+            && matches!(up.as_bytes().get(3), Some(b'1'..=b'9')))
 }
 
 /// NtCreateFile of a file or directory by its NT name: "\??\<DOS path>" (also "\DosDevices\",
@@ -564,7 +564,8 @@ pub fn NtCreateFile(
         // After "\??\" comes a DOS device: a drive ("C:") or UNC. Another name is looked up as
         // a device in \?? (Wine: unix/file.c nt_to_unix_file_name_no_root -> get_dos_device, then
         // the server's object namespace): no such object, not a file of the current directory.
-        let drive = dos.as_bytes().get(1) == Some(&b':') && dos.as_bytes()[0].is_ascii_alphabetic();
+        let drive = dos.as_bytes().get(1) == Some(&b':')
+            && dos.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
         if !drive && !dos.starts_with("\\\\") {
             crate::faked::faked!(
                 "ntdll",

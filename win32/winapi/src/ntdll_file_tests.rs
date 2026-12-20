@@ -409,6 +409,16 @@ fn nt_create_file_review_rows() {
                 (STATUS_INVALID_PARAMETER, 0, 0xdead_beef)
             );
             assert!(dir.join("foo").exists(), "kept");
+            // A missing name is not found first (NtCreateFile's name lookup, before open_fd).
+            let missing = crate::kernel32::full_path("missing");
+            assert_eq!(
+                nt_open(&mut ctx, &missing, read, FILE_OPEN, doc).0,
+                0xc000_0034 // STATUS_OBJECT_NAME_NOT_FOUND
+            );
+            assert_eq!(
+                nt_open(&mut ctx, &missing, read, 4, FILE_DIRECTORY_FILE | 0x20).0,
+                0xc000_0034
+            );
             for disposition in [0, 4, 5] {
                 assert_eq!(
                     nt_open(

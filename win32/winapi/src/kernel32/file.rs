@@ -806,15 +806,19 @@ pub(crate) fn nt_create_file(
         4 => D::TRUNCATE_EXISTING, // FILE_OVERWRITE
         _ => return (STATUS_INVALID_PARAMETER, 0, 0),
     };
-    // FILE_DELETE_ON_CLOSE needs DELETE access (GENERIC_ALL includes it): open_fd's first check.
-    if options & FILE_DELETE_ON_CLOSE != 0 && access & (0x1_0000 | 0x1000_0000) == 0 {
-        return (STATUS_INVALID_PARAMETER, 0, 0);
-    }
     let real = resolve_real(name);
     let is_dir = is_merged_dir(&real);
     let path = resolve_path(name);
     let exists = is_dir || host::fs::exists(&path);
     let read_only = exists && !is_dir && super::wide::read_only_attr(&path) != 0;
+    // FILE_DELETE_ON_CLOSE needs DELETE access (GENERIC_ALL includes it): open_fd's first check,
+    // after NtCreateFile's name lookup has failed a missing FILE_OPEN / FILE_OVERWRITE target.
+    if options & FILE_DELETE_ON_CLOSE != 0
+        && access & (0x1_0000 | 0x1000_0000) == 0
+        && (exists || !matches!(disposition, 1 | 4))
+    {
+        return (STATUS_INVALID_PARAMETER, 0, 0);
+    }
     // (FILE_OVERWRITE and FILE_OVERWRITE_IF open for writing whatever the access asked:
     // open_fd adds FILE_WRITE_DATA to the host open.)
     if read_only && (access & WRITE_ACCESS != 0 || matches!(disposition, 4 | 5)) && disposition != 2
@@ -837,7 +841,7 @@ pub(crate) fn nt_create_file(
             return (STATUS_FILE_IS_A_DIRECTORY, 0, 0);
         }
     }
-    if options & FILE_DIRECTORY_FILE != 0 && !exists && disposition != 1 {
+    if options & FILE_DIRECTORY_FILE != 0 && !exists && !matches!(disposition, 1 | 4) {
         crate::faked::faked!(
             "ntdll",
             "NtCreateFile(FILE_DIRECTORY_FILE) creating a directory: STATUS_NOT_IMPLEMENTED"
