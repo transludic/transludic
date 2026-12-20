@@ -263,7 +263,7 @@ pub(super) fn take_scratch() -> Vec<u8> {
 /// frame is most likely the same size), and one holding more than twice its frame's bytes (the
 /// frame shrank, e.g. a smaller display mode) gives the rest back first.
 pub(super) fn give_scratch(mut buf: Vec<u8>) {
-    if buf.capacity() / 2 > buf.len() {
+    if buf.len().saturating_mul(2) < buf.capacity() {
         buf.shrink_to_fit();
     }
     SCRATCH.with(|s| *s.borrow_mut() = buf);
