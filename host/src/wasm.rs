@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 
 use web_sys::wasm_bindgen::prelude::*;
@@ -20,6 +20,23 @@ fn note_present() {
 
 pub struct Surface {
     id: i32,
+}
+
+impl Drop for Surface {
+    /// The page frees the surface's texture and framebuffer (or canvas): a game releasing
+    /// offscreen surfaces kept them for the session (deusex-web issue 1792). Sent after any
+    /// render naming it, on the same channel.
+    fn drop(&mut self) {
+        if self.id == FAILED {
+            return;
+        }
+        let args = js_sys::Array::of1(&JsValue::from(self.id));
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .send_async("free_surface", args);
+    }
 }
 
 impl Surface {
@@ -51,6 +68,18 @@ impl Surface {
             .lock()
             .unwrap()
             .set_indexed(self.id, pixels, palette);
+    }
+
+    /// As set_indexed, but the program doesn't wait for the page to take the frame (a copy goes):
+    /// false, and nothing sent, while the page hasn't taken the last one (it's busy: WebGL's
+    /// setup takes up to 160 ms in WebKit, and a DOS program's sound, made on this worker, ran
+    /// dry while it waited, issue 1916). The caller sends the frame again later.
+    pub fn post_indexed(&mut self, pixels: &[u8], _width: u32, palette: &[u8; 1024]) -> bool {
+        host::host()
+            .chan
+            .lock()
+            .unwrap()
+            .post_indexed(self.id, pixels, palette)
     }
 }
 
@@ -106,12 +135,18 @@ struct Ring {
     /// (browsers start audio only then), or while the browser suspends it, nothing plays and
     /// the stream drains on its own instead (see host::Drain).
     running: AtomicU32,
+    /// Set by the page once the closed stream's player has stopped and touches the ring no more
+    /// (web/audio.ts RELEASED): the ring can serve another stream (RINGS).
+    released: AtomicU32,
     data: std::cell::UnsafeCell<[u8; RING_BYTES]>,
 }
 unsafe impl Sync for Ring {}
 
 /// About 1.5 s of 44.1 kHz stereo.
 const RING_BYTES: usize = 1 << 18;
+
+/// Rings of closed streams, for the next one once the page let go of them (issue 963).
+static RINGS: crate::ringpool::RingPool<Ring> = crate::ringpool::RingPool::new();
 
 pub struct AudioStream {
     ring: &'static Ring,
@@ -129,6 +164,11 @@ impl AudioStream {
         true
     }
 
+    /// The stream's id in logs: its ring's address, as the page's audio lines give it.
+    pub fn id(&self) -> u32 {
+        self.ring as *const Ring as u32
+    }
+
     /// Whether the page is playing the stream now (its AudioContext runs): not before the user's
     /// first touch, nor while the page or the browser holds it suspended (a pause, a call).
     pub fn is_playing(&self) -> bool {
@@ -136,6 +176,11 @@ impl AudioStream {
     }
 
     pub fn queued_bytes(&self) -> u32 {
+        // Under the virtual clock a position read moves it as a clock read does (issue 964:
+        // the drain otherwise never ends for a program spinning on the position).
+        if crate::vclock::on() {
+            crate::vclock::advance(std::time::Duration::from_nanos(crate::vclock::QUERY_NS));
+        }
         let ring = self.ring;
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let (queued, switched) = queue.queued(
@@ -208,7 +253,8 @@ impl AudioStream {
 
 impl Drop for AudioStream {
     /// The page stops playing the ring. The ring itself stays: the page's player may still touch
-    /// its counters until it has stopped.
+    /// its counters until it has stopped, which it says through `released`; another stream
+    /// takes it then (RINGS).
     fn drop(&mut self) {
         let addr = self.ring as *const Ring as u32;
         let args = js_sys::Array::of1(&JsValue::from(addr));
@@ -217,6 +263,7 @@ impl Drop for AudioStream {
             .lock()
             .unwrap()
             .send_async("audio_close", args);
+        RINGS.retire(self.ring);
     }
 }
 
@@ -251,8 +298,14 @@ impl Host {
         self.chan.lock().unwrap().poll_message()
     }
 
+    /// Block until the page has input. Not under `chan` (issue 973): the wait lasts until the
+    /// player does something, and every other thread's file reads, saves and audio calls take
+    /// `chan`. The channel holds no state (each call has its own answer word); WAITING only
+    /// keeps one waiter at a time, as the page's queue answers one (web/host.ts MessageQueue).
     pub fn wait(&self) -> host::Message {
-        self.chan.lock().unwrap().wait_message()
+        static WAITING: Mutex<()> = Mutex::new(());
+        let _one = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        WebHostSendChannel::new().wait_message()
     }
 
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
@@ -260,8 +313,18 @@ impl Host {
     }
 
     pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {
-        // Zeroed in place: the ring is too big for a worker's stack.
-        let ring: &'static Ring = Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() });
+        // A closed stream's ring the page let go of, its counters back at 0 (the samples left
+        // in it are never read: the player reads from `read` to `write`); or a new one, zeroed
+        // in place (too big for a worker's stack).
+        let ring: &'static Ring = match RINGS.take(|r| r.released.load(Ordering::Acquire) != 0) {
+            Some(ring) => {
+                for c in [&ring.write, &ring.read, &ring.running, &ring.released] {
+                    c.store(0, Ordering::Release);
+                }
+                ring
+            }
+            None => Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() }),
+        };
         self.chan.lock().unwrap().audio_open(ring, spec);
         AudioStream {
             ring,
@@ -318,8 +381,17 @@ impl Host {
     /// Fill `buf` with a file's bytes from the page (see fs::mount_remote): all of it, or with an
     /// offset the part there (fs::File's reads on demand). The page writes straight into `buf`,
     /// which may be the guest's own buffer (ReadFile). False if the page couldn't.
-    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
-        self.chan.lock().unwrap().read_file(path, offset, buf)
+    /// 1 read, 2 failed; `local`: 3 instead of waiting for a download (fs::local_only). Not under
+    /// `chan` (as `wait`, issue 973): a read can wait for the network, and meanwhile the threads
+    /// whose turn it handed over (fs::fetch, issue 1880) open audio streams and log.
+    pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8], local: bool) -> i32 {
+        WebHostSendChannel::new().read_file(path, offset, buf, local)
+    }
+
+    /// Wait until the page has `len` bytes of the file from `offset` (None: all of it), copying
+    /// nothing (fs::fetch). Not under `chan` (see read_file).
+    pub fn fetch_file(&self, path: &str, offset: u64, len: Option<u64>) -> bool {
+        WebHostSendChannel::new().fetch_file(path, offset, len)
     }
 
     /// Whether the page has the whole file without downloading anything (code_module_ready).
@@ -357,8 +429,8 @@ impl Host {
     /// A named word in wasm memory for test harnesses on the page (globalThis.guestWords[name]()):
     /// the guest's cursor (host::note_cursor), the frames it sent (PRESENTS).
     pub fn word(&self, name: &str, word: &'static AtomicU32) {
-        // Straight to the page, not through `chan`: wait() holds it while it blocks for input,
-        // and a GL or input thread's first frame or cursor would then wait for the user.
+        // Straight to the page, not through `chan` (wait() once held it while it blocked for
+        // input, and a GL or input thread's first frame or cursor then waited for the user).
         let args = js_sys::Array::of2(&JsValue::from(name), &JsValue::from(word.as_ptr() as u32));
         send_to_host("word", args, 0);
     }
@@ -791,7 +863,25 @@ pub fn set_current_dir(path: &str) {
     }
 }
 
-struct WebHostSendChannel {}
+struct WebHostSendChannel {
+    posted: PostedFrame,
+}
+
+/// The frame post_indexed handed the page last: its copy (pixels, then the palette), which the
+/// page reads after the program has gone on, and the word the page sets (finishSync) once it has.
+struct PostedFrame {
+    buf: Vec<u8>,
+    /// 0 while the page hasn't taken `buf`; its address is the call's answer slot, so it is boxed
+    /// (fixed for good) and `buf` is only rewritten once it is nonzero.
+    taken: Box<AtomicI32>,
+    /// When it was sent (now_ms).
+    at: f64,
+}
+
+/// How long post_indexed lets a frame wait for the page before the program waits too, as
+/// set_indexed does: a page that holds its answers stops the program that way (web/lifecycle.ts:
+/// paused, hidden), and one this slow is better shown every frame than not at all.
+const POSTED_WAIT_MS: f64 = 250.0;
 
 /// The page's answer to a call the worker waits for that failed on the page (it threw): see
 /// web/host.ts SYNC_FAILED. Each call takes it for its own failure.
@@ -846,7 +936,13 @@ fn time_now() -> u32 {
 
 impl WebHostSendChannel {
     pub fn new() -> Self {
-        Self {}
+        Self {
+            posted: PostedFrame {
+                buf: Vec::new(),
+                taken: Box::new(AtomicI32::new(1)),
+                at: 0.0,
+            },
+        }
     }
 
     pub fn console_write(&mut self, text: &[u8]) {
@@ -926,16 +1022,31 @@ impl WebHostSendChannel {
     }
 
     /// `buf.len()` bytes of the file, from the start or from `offset`, into `buf`.
-    pub fn read_file(&mut self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
+    pub fn read_file(
+        &mut self,
+        path: &str,
+        offset: Option<u64>,
+        buf: &mut [u8],
+        local: bool,
+    ) -> i32 {
         let args = js_sys::Array::new();
         args.push(&JsValue::from(path));
         args.push(&JsValue::from(buf.as_mut_ptr() as u32));
         args.push(&JsValue::from(buf.len()));
-        if let Some(offset) = offset {
-            args.push(&JsValue::from(offset as f64));
-        }
-        // 1: filled in; 2 (or FAILED): the page couldn't get it.
-        self.send_sync("read_file", args) == 1
+        args.push(&offset.map_or(JsValue::UNDEFINED, |o| JsValue::from(o as f64)));
+        args.push(&JsValue::from(local));
+        // 1: filled in; 2 (or FAILED): the page couldn't get it; 3 (`local`): it would wait for
+        // a download (io.ts read_file).
+        self.send_sync("read_file", args)
+    }
+
+    /// 1: the page has the bytes (io.ts fetch_file).
+    pub fn fetch_file(&mut self, path: &str, offset: u64, len: Option<u64>) -> bool {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        args.push(&JsValue::from(offset as f64));
+        args.push(&len.map_or(JsValue::UNDEFINED, |l| JsValue::from(l as f64)));
+        self.send_sync("fetch_file", args) == 1
     }
 
     /// Whether the page has the whole file in its store (or memory): reading it needs no
@@ -978,6 +1089,35 @@ impl WebHostSendChannel {
         args.push(&JsValue::from(pixels.len()));
         args.push(&JsValue::from(palette.as_ptr() as u32));
         self.send_sync("set_indexed", args);
+    }
+
+    /// set_indexed without waiting (Surface::post_indexed): false while the page hasn't taken the
+    /// last frame posted, for up to POSTED_WAIT_MS; then this one goes as set_indexed (waited for).
+    pub fn post_indexed(&mut self, id: i32, pixels: &[u8], palette: &[u8; 1024]) -> bool {
+        let posted = &mut self.posted;
+        if posted.taken.load(Ordering::Acquire) == 0 {
+            if now_ms() - posted.at < POSTED_WAIT_MS {
+                return false;
+            }
+            self.set_indexed(id, pixels, palette);
+            return true;
+        }
+        posted.buf.clear();
+        posted.buf.extend_from_slice(pixels);
+        posted.buf.extend_from_slice(palette);
+        posted.taken.store(0, Ordering::Release);
+        posted.at = now_ms();
+        let base = posted.buf.as_ptr() as u32;
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(id));
+        args.push(&JsValue::from(base));
+        args.push(&JsValue::from(pixels.len()));
+        args.push(&JsValue::from(base + pixels.len() as u32));
+        // The page reads this as "not waited for" (web/host.ts onMessage: a pause doesn't count
+        // the program as stopped here); a page without it reads the frame as before.
+        args.push(&JsValue::from(1));
+        send_to_host("set_indexed", args, posted.taken.as_ptr() as u32);
+        true
     }
 
     /// A message from the page: [kind, a, b, c, age], where age is how many ms ago the browser's
@@ -1041,6 +1181,7 @@ impl WebHostSendChannel {
             9 => host::Message::MouseWheel(buf[1]),
             10 => host::Message::ViewScroll(buf[1], buf[2]),
             11 => host::Message::Activate,
+            12 => host::Message::Deactivate,
             msg => {
                 // A page newer than this module (or a corrupt message): skipped, and reported
                 // once per kind, rather than ending the program.

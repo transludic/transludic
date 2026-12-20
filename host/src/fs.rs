@@ -78,6 +78,88 @@ pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
     r
 }
 
+std::thread_local! {
+    static LOCAL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` (reads, an open) so that one that would wait for the page to download bytes (the
+/// web, files not here yet) fails at once with `ErrorKind::WouldBlock` (`would_wait`) instead,
+/// having read nothing more. The caller then waits for them (`fetch`) holding nothing another
+/// thread needs, and reads again: winapi hands its thread's turn over meanwhile, as a blocking
+/// read on Windows blocks only its own thread, so the program's audio and timer threads run on
+/// (issue 1880).
+pub fn local_only<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the flag back however `f` ends (a panic unwinding through it too).
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_ONLY.with(|l| l.set(self.0));
+        }
+    }
+    let _restore = Restore(LOCAL_ONLY.with(|l| l.replace(true)));
+    f()
+}
+
+fn is_local_only() -> bool {
+    LOCAL_ONLY.with(|l| l.get())
+}
+
+fn would_block() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "waits for a download (local_only)",
+    )
+}
+
+/// The error of a read or open that `local_only` stopped before it waited for a download.
+pub fn would_wait(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock
+}
+
+/// What a read (`File::fetch_for`) or an open (`Fetch::whole`) waits for the page to download.
+/// (Natively nothing is downloaded: only the web reads it.)
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub struct Fetch {
+    path: String,
+    offset: u64,
+    /// None: the whole file.
+    len: Option<u64>,
+}
+
+impl Fetch {
+    /// The whole file at `path` (an open, which reads a small file whole).
+    pub fn whole(path: &Path) -> Self {
+        Fetch {
+            path: imp::fetch_path(path),
+            offset: 0,
+            len: None,
+        }
+    }
+}
+
+/// Wait until the page has what `f` names (downloaded, nothing copied): the read or open that
+/// `local_only` stopped then finds it. Takes no lock that a reader holds (nor the host's
+/// channel), so other threads read, play audio and run meanwhile. False if the page couldn't
+/// get it (the read that follows says what's wrong).
+pub fn fetch(f: &Fetch) -> bool {
+    imp::fetch(f)
+}
+
+/// Natively: the next read in `local_only` waits for a download of `ms` (it fails with
+/// WouldBlock, and `fetch` takes `ms`); one outside `local_only` takes `ms` itself, as the web's
+/// reads did while their thread held its turn. Tests of the hand-over (winapi kernel32
+/// file_fetch_tests.rs); 0: off.
+#[cfg(not(target_family = "wasm"))]
+pub fn simulate_slow_fetch(ms: u32) {
+    imp::SLOW_FETCH_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// As `simulate_slow_fetch`, for the next open (the web's open of a small file reads it whole).
+#[cfg(not(target_family = "wasm"))]
+pub fn simulate_slow_open(ms: u32) {
+    imp::SLOW_OPEN_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn remove_file(path: &Path) -> Result<()> {
     let r = imp::remove_file(path);
     changed();
@@ -129,6 +211,74 @@ pub fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
         .read_to_end(&mut buf)?;
     Ok(buf)
 }
+
+/// The largest in-memory file (the browser's files, the native overlay): 4 GiB, what a FAT32
+/// volume holds and more than wasm32 memory. A write past it fails as a full disk would.
+const MEM_FILE_MAX: u64 = 1 << 32;
+
+fn disk_full() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        "write past what an in-memory file can hold",
+    )
+}
+
+/// Write `buf` at `pos` into an in-memory file's bytes, growing them with zeros as needed. A
+/// position the guest chose (SetFilePointerEx) past what memory holds is an error, as a full disk
+/// is: never a wrapped `pos + len` and a panic, a position cut to 32 bits, or an allocation abort
+/// (issue 958).
+fn mem_write_at(data: &mut Vec<u8>, pos: u64, buf: &[u8]) -> Result<usize> {
+    let end = pos
+        .checked_add(buf.len() as u64)
+        .filter(|&end| end <= MEM_FILE_MAX)
+        .and_then(|end| usize::try_from(end).ok())
+        .ok_or_else(disk_full)?;
+    let start = end - buf.len();
+    if data.len() < end {
+        data.try_reserve(end - data.len())
+            .map_err(|_| disk_full())?;
+        data.resize(end, 0);
+    }
+    data.get_mut(start..end)
+        .ok_or_else(disk_full)?
+        .copy_from_slice(buf);
+    Ok(buf.len())
+}
+
+/// Read from an in-memory file's bytes at `pos` into `buf`: how many bytes there were (0 at or
+/// past the end, whatever `pos` is).
+/// Set an in-memory file's length (SetEndOfFile), growing it with zeros: past what memory holds,
+/// an error as a full disk (issue 958), not a length cut to 32 bits or an allocation abort.
+fn mem_set_len(data: &mut Vec<u8>, len: u64) -> Result<()> {
+    let len = Some(len)
+        .filter(|&len| len <= MEM_FILE_MAX)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or_else(disk_full)?;
+    if len > data.len() {
+        data.try_reserve(len - data.len())
+            .map_err(|_| disk_full())?;
+    }
+    data.resize(len, 0);
+    Ok(())
+}
+
+fn mem_read_at(data: &[u8], pos: u64, buf: &mut [u8]) -> usize {
+    let start = usize::try_from(pos).unwrap_or(usize::MAX).min(data.len());
+    let src = data.get(start..).unwrap_or_default();
+    let n = buf.len().min(src.len());
+    if let (Some(dst), Some(src)) = (buf.get_mut(..n), src.get(..n)) {
+        dst.copy_from_slice(src);
+    }
+    n
+}
+
+#[cfg(test)]
+#[path = "fs_tests_pos.rs"]
+mod tests_pos;
+
+#[cfg(test)]
+#[path = "fs_tests_versions.rs"]
+mod tests_versions;
 
 #[cfg(not(target_family = "wasm"))]
 mod imp {
@@ -207,16 +357,52 @@ mod imp {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
             match self {
                 File::Disk(f, _) => f.set_len(len),
-                File::Mem(m, _) => {
-                    m.lock().unwrap().resize(len as usize, 0);
-                    Ok(())
-                }
+                File::Mem(m, _) => mem_set_len(&mut m.lock().unwrap(), len),
+            }
+        }
+    }
+
+    /// `super::simulate_slow_fetch`: a download the next read waits for (ms; 0: none).
+    pub static SLOW_FETCH_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// `super::simulate_slow_open`: a download the next open waits for (ms; 0: none).
+    pub static SLOW_OPEN_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Native files are all here: only `simulate_slow_fetch` and `simulate_slow_open` wait.
+    pub fn fetch(_: &Fetch) -> bool {
+        let ms = SLOW_FETCH_MS.swap(0, std::sync::atomic::Ordering::SeqCst)
+            + SLOW_OPEN_MS.swap(0, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        true
+    }
+
+    pub fn fetch_path(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    impl File {
+        /// What reading `n` bytes from here would download (see super::Fetch).
+        pub fn fetch_for(&self, n: usize) -> Fetch {
+            let pos = match self {
+                File::Disk(_, pos) | File::Mem(_, pos) => *pos,
+            };
+            Fetch {
+                path: String::new(),
+                offset: pos,
+                len: Some(n as u64),
             }
         }
     }
 
     impl Read for File {
         fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            // (simulate_slow_fetch: the download this read waits for.)
+            if SLOW_FETCH_MS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                if is_local_only() {
+                    return Err(would_block());
+                }
+                fetch(&self.fetch_for(buf.len()));
+            }
             match self {
                 File::Disk(f, pos) => {
                     let n = read_at(f, buf, *pos)?;
@@ -224,10 +410,7 @@ mod imp {
                     Ok(n)
                 }
                 File::Mem(m, pos) => {
-                    let m = m.lock().unwrap();
-                    let start = (*pos as usize).min(m.len());
-                    let n = buf.len().min(m.len() - start);
-                    buf[..n].copy_from_slice(&m[start..start + n]);
+                    let n = mem_read_at(&m.lock().unwrap(), *pos, buf);
                     *pos += n as u64;
                     Ok(n)
                 }
@@ -244,14 +427,9 @@ mod imp {
                     Ok(n)
                 }
                 File::Mem(m, pos) => {
-                    let mut m = m.lock().unwrap();
-                    let start = *pos as usize;
-                    if m.len() < start + buf.len() {
-                        m.resize(start + buf.len(), 0);
-                    }
-                    m[start..start + buf.len()].copy_from_slice(buf);
-                    *pos += buf.len() as u64;
-                    Ok(buf.len())
+                    let n = mem_write_at(&mut m.lock().unwrap(), *pos, buf)?;
+                    *pos += n as u64;
+                    Ok(n)
                 }
             }
         }
@@ -303,6 +481,13 @@ mod imp {
     }
 
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
+        // (simulate_slow_open: the download this open waits for.)
+        if SLOW_OPEN_MS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            if is_local_only() {
+                return Err(would_block());
+            }
+            fetch(&Fetch::whole(path));
+        }
         if overlay_on() {
             let writes = options.write || options.create || options.create_new || options.truncate;
             match lookup(path) {
@@ -509,7 +694,14 @@ mod mem {
     #[cfg(target_family = "wasm")]
     mod page {
         pub fn read_file(path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
-            crate::host().read_file(path, offset, buf)
+            crate::host().read_file(path, offset, buf, false) == 1
+        }
+        /// As read_file, but 3 instead of waiting for a download (super::super::local_only).
+        pub fn read_file_local(path: &str, offset: Option<u64>, buf: &mut [u8]) -> i32 {
+            crate::host().read_file(path, offset, buf, true)
+        }
+        pub fn fetch_file(path: &str, offset: u64, len: Option<u64>) -> bool {
+            crate::host().fetch_file(path, offset, len)
         }
         pub fn persist_file(path: &str, data: &[u8]) -> bool {
             crate::host().persist_file(path, data)
@@ -522,7 +714,10 @@ mod mem {
     /// A stand-in for the page in unit tests: the files it keeps, by path.
     #[cfg(not(target_family = "wasm"))]
     pub(super) mod page {
-        use std::{collections::BTreeMap, sync::Mutex};
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            sync::Mutex,
+        };
 
         pub static FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
@@ -538,7 +733,36 @@ mod mem {
             buf.copy_from_slice(&data[at..at + buf.len()]);
             true
         }
+        /// Paths whose local reads would wait for a download (3) until fetched (tests).
+        pub static NOT_HERE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+        /// 1 read, 2 not, 3 it would wait (NOT_HERE).
+        pub fn read_file_local(path: &str, offset: Option<u64>, buf: &mut [u8]) -> i32 {
+            if NOT_HERE.lock().unwrap().contains(path) {
+                return 3;
+            }
+            if read_file(path, offset, buf) { 1 } else { 2 }
+        }
+        pub fn fetch_file(path: &str, _offset: u64, _len: Option<u64>) -> bool {
+            NOT_HERE.lock().unwrap().remove(path);
+            true
+        }
+        /// A test's hook, run as the page is given a new version of the path it names, before
+        /// it replaces the old one.
+        pub type PersistHook = (String, Box<dyn FnOnce() + Send>);
+        pub static ON_PERSIST: Mutex<Option<PersistHook>> = Mutex::new(None);
+
         pub fn persist_file(path: &str, data: &[u8]) -> bool {
+            let hook = {
+                let mut hook = ON_PERSIST.lock().unwrap();
+                match hook.as_ref() {
+                    Some((p, _)) if p == path => hook.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, f)) = hook {
+                f();
+            }
             FILES
                 .lock()
                 .unwrap()
@@ -581,11 +805,43 @@ mod mem {
             Content::Remote(n, _) => *n,
         };
         let mut data = vec![0; len as usize];
-        Some(if page::read_file(path, None, &mut data) {
-            Ok(data)
+        Some(page_read(path, None, &mut data).map(|()| data))
+    }
+
+    /// page::read_file; under local_only, WouldBlock (and nothing read) instead of waiting for a
+    /// download.
+    fn page_read(path: &str, offset: Option<u64>, buf: &mut [u8]) -> Result<()> {
+        if is_local_only() {
+            return match page::read_file_local(path, offset, buf) {
+                1 => Ok(()),
+                3 => Err(would_block()),
+                _ => Err(not_found()),
+            };
+        }
+        if page::read_file(path, offset, buf) {
+            Ok(())
         } else {
             Err(not_found())
-        })
+        }
+    }
+
+    pub fn fetch(f: &Fetch) -> bool {
+        page::fetch_file(&f.path, f.offset, f.len)
+    }
+
+    pub fn fetch_path(path: &Path) -> String {
+        normalize(path)
+    }
+
+    /// Held while a file's contents change (its readers' version kept, the page given the new
+    /// one, the new version recorded: retire, persist, files.insert) and while open takes a
+    /// version. The fs lock isn't held across the page's calls, so without this a reader could
+    /// open the old version between retire, which found no readers, and persist, and then read
+    /// the new bytes, by path, into it (issue 974). Taken before the fs lock, never inside it.
+    static CHANGING: Mutex<()> = Mutex::new(());
+
+    fn changing() -> MutexGuard<'static, ()> {
+        CHANGING.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `path` now holds `data`: given to the page to keep, and then read back from it like the
@@ -636,16 +892,19 @@ mod mem {
 
     /// `buf.len()` bytes from `offset` of version `id` of the file at `path`: kept here if it
     /// was retired, else from the page.
-    fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> bool {
+    fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> Result<()> {
+        // (Not while the file is being rewritten: the page's copy could be the new version by
+        // the time it's read, cached as this one, issue 974. See CHANGING.)
+        let _changing = changing();
         if let Some(data) = fs().as_ref().unwrap().retired.get(&id) {
             let at = offset as usize;
             let Some(part) = data.get(at..at + buf.len()) else {
-                return false;
+                return Err(not_found());
             };
             buf.copy_from_slice(part);
-            return true;
+            return Ok(());
         }
-        page::read_file(path, Some(offset), buf)
+        page_read(path, Some(offset), buf)
     }
 
     /// An in-memory filesystem, keyed by absolute '/'-separated path.
@@ -818,6 +1077,17 @@ mod mem {
                     i
                 }
                 None => {
+                    // A read that would wait for a download (local_only) changes nothing here:
+                    // no block evicted for it, no ghost, no growth. It's read before a victim is
+                    // chosen (into a buffer of its own: a refused page read may have written part).
+                    let size = BLOCK.min(len - n * BLOCK) as usize;
+                    let fresh = if is_local_only() {
+                        let mut data = vec![0; size];
+                        read_version(path, id, n * BLOCK, &mut data)?;
+                        Some(data)
+                    } else {
+                        None
+                    };
                     self.misses += 1;
                     if self.size == 0 {
                         self.size = fixed_blocks().unwrap_or(MIN_BLOCKS);
@@ -859,11 +1129,15 @@ mod mem {
                     };
                     let block = &mut self.blocks[i];
                     block.key = (id, n);
-                    block.data.resize(BLOCK.min(len - n * BLOCK) as usize, 0);
-                    if !read_version(path, id, n * BLOCK, &mut block.data) {
-                        block.used = 0;
-                        block.key = (0, 0);
-                        return Err(not_found());
+                    if let Some(data) = fresh {
+                        block.data = data;
+                    } else {
+                        block.data.resize(size, 0);
+                        if let Err(e) = read_version(path, id, n * BLOCK, &mut block.data) {
+                            block.used = 0;
+                            block.key = (0, 0);
+                            return Err(e);
+                        }
                     }
                     self.index.insert((id, n), i);
                     i
@@ -895,7 +1169,7 @@ mod mem {
             if !self.writable {
                 return Err(not_writable());
             }
-            self.data.resize(len as usize, 0);
+            mem_set_len(&mut self.data, len)?;
             self.dirty = true;
             Ok(())
         }
@@ -907,6 +1181,7 @@ mod mem {
                 return;
             }
             self.dirty = false;
+            let _changing = changing();
             retire(&self.path);
             let content = persist(&self.path, &self.data);
             let existed = fs()
@@ -919,6 +1194,18 @@ mod mem {
             // change to which files exist).
             if !existed {
                 super::changed();
+            }
+        }
+    }
+
+    impl File {
+        /// What reading `n` bytes from here would download (see super::Fetch).
+        pub fn fetch_for(&self, n: usize) -> Fetch {
+            let len = self.remote.map_or(0, |(len, _)| len);
+            Fetch {
+                path: self.path.clone(),
+                offset: self.pos,
+                len: Some((n as u64).min(len.saturating_sub(self.pos))),
             }
         }
     }
@@ -950,9 +1237,7 @@ mod mem {
                 let buf = &mut buf[..n as usize];
                 if n >= DIRECT {
                     // Straight into the caller's buffer (for ReadFile, the guest's).
-                    if !read_version(&self.path, id, self.pos, buf) {
-                        return Err(not_found());
-                    }
+                    read_version(&self.path, id, self.pos, buf)?;
                 } else {
                     CACHE
                         .lock()
@@ -963,9 +1248,7 @@ mod mem {
                 self.pos += n;
                 return Ok(n as usize);
             }
-            let start = (self.pos as usize).min(self.data.len());
-            let n = buf.len().min(self.data.len() - start);
-            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            let n = mem_read_at(&self.data, self.pos, buf);
             self.pos += n as u64;
             Ok(n)
         }
@@ -976,14 +1259,10 @@ mod mem {
             if !self.writable {
                 return Err(not_writable());
             }
-            let start = self.pos as usize;
-            if self.data.len() < start + buf.len() {
-                self.data.resize(start + buf.len(), 0);
-            }
-            self.data[start..start + buf.len()].copy_from_slice(buf);
-            self.pos += buf.len() as u64;
+            let n = mem_write_at(&mut self.data, self.pos, buf)?;
+            self.pos += n as u64;
             self.dirty = true;
-            Ok(buf.len())
+            Ok(n)
         }
 
         fn flush(&mut self) -> Result<()> {
@@ -995,24 +1274,30 @@ mod mem {
     impl Seek for File {
         fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
             use std::io::SeekFrom::*;
+            // (Checked: positions are the guest's, issue 958.)
             let base = match pos {
-                Start(n) => n as i64,
-                Current(n) => self.pos as i64 + n,
-                End(n) => self.remote.map_or(self.data.len() as u64, |r| r.0) as i64 + n,
+                Start(n) => Some(n),
+                Current(n) => self.pos.checked_add_signed(n),
+                End(n) => self
+                    .remote
+                    .map_or(self.data.len() as u64, |r| r.0)
+                    .checked_add_signed(n),
             };
-            if base < 0 {
+            let Some(base) = base else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "seek before start",
                 ));
-            }
-            self.pos = base as u64;
+            };
+            self.pos = base;
             Ok(self.pos)
         }
     }
 
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
         let path = normalize(path);
+        // (Not while the file is being rewritten: see CHANGING.)
+        let _changing = changing();
         let exists = fs().as_ref().unwrap().files.contains_key(&path);
         if exists && options.create_new {
             return Err(std::io::Error::new(
@@ -1134,6 +1419,7 @@ mod mem {
 
     pub fn remove_file(path: &Path) -> Result<()> {
         let path = normalize(path);
+        let _changing = changing();
         retire(&path);
         let removed = {
             let mut fs = fs();
@@ -1210,6 +1496,7 @@ mod mem {
 
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
+        let _changing = changing();
         let data = contents(&from).ok_or_else(not_found)??;
         retire(&from);
         retire(&to);
@@ -1228,6 +1515,7 @@ mod mem {
 
     pub fn copy(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
+        let _changing = changing();
         let data = contents(&from).ok_or_else(not_found)??;
         retire(&to);
         let content = persist(&to, &data);
@@ -1246,6 +1534,45 @@ mod mem {
         }
         fs().as_mut().unwrap().cwd = path;
         Ok(())
+    }
+
+    /// Issue 1880 review: a read refused because it would wait for a download (local_only) took
+    /// a block for itself first: it evicted a live block and recorded a ghost of it.
+    #[cfg(test)]
+    #[test]
+    fn a_refused_block_read_evicts_nothing() {
+        let (a, b) = ("/t_probe_evict/a.u", "/t_probe_evict/b.u");
+        for path in [a, b] {
+            page::FILES
+                .lock()
+                .unwrap()
+                .insert(path.into(), vec![7; 2 * BLOCK as usize]);
+            mount_remote(path, 2 * BLOCK);
+        }
+        let mut cache = BlockCache {
+            size: 2,
+            ..Default::default()
+        };
+        let len = 2 * BLOCK;
+        cache.block(a, 901, len, 0).unwrap();
+        cache.block(a, 901, len, 1).unwrap();
+        page::NOT_HERE.lock().unwrap().insert(b.into());
+        let e = super::local_only(|| cache.block(b, 902, len, 0).map(|_| ())).unwrap_err();
+        assert!(super::would_wait(&e), "{e}");
+        assert!(
+            cache.index.contains_key(&(901, 0)) && cache.index.contains_key(&(901, 1)),
+            "the cached blocks stay"
+        );
+        assert!(cache.ghosts.is_empty(), "no ghost: {:?}", cache.ghosts);
+        assert_eq!(
+            (cache.size, cache.misses),
+            (2, 2),
+            "no growth, no miss counted"
+        );
+        // Once fetched, the read takes the least recently used block.
+        page::fetch_file(b, 0, None);
+        assert_eq!(cache.block(b, 902, len, 0).unwrap()[0], 7);
+        assert!(!cache.index.contains_key(&(901, 0)) && cache.index.contains_key(&(902, 0)));
     }
 }
 

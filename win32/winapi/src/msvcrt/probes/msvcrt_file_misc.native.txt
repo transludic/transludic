@@ -1,0 +1,22 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_file_misc\\msvcrt.dll" at 78000000: native (Microsoft 6.00.8797.0, sha256 887eb5ce93edb7192ca3e9220f07f9ca0f94db02af5862ebcbdfcb852db99fd1)
+3: _open=-1 errno=22 size=5
+3|TRUNC: _open=-1 errno=22 size=5
+3|CREAT: _open=-1 errno=22 size=5
+3|CREAT missing: _open=-1 errno=22 size=-1
+3|CREAT|TRUNC: _open=-1 errno=22 size=5
+3|TRUNC missing: _open=-1 errno=22 size=-1
+RDWR|TRUNC: _open=fd errno=22 size=0 read=0 errno=0 write=2 errno=0 size_after=2
+_getmaxstdio initial=512
+_setmaxstdio(512)=512 errno=0 _getmaxstdio=512
+_setmaxstdio(2048)=2048 errno=0 _getmaxstdio=2048
+_setmaxstdio(2049)=-1 errno=0 _getmaxstdio=2048
+_setmaxstdio(1000)=1000 errno=0 _getmaxstdio=1000
+_setmaxstdio(20)=20 errno=0 _getmaxstdio=20
+_setmaxstdio(19)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(0)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(-1)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(512)=512 errno=0 _getmaxstdio=512
+exports: _get_fmode=no _set_fmode=no fopen_s=no _wfopen_s=no
+_spawnvp(missing)=-1 errno=2
+_spawnvp(mode 99, missing)=-1 errno=2

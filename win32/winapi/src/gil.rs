@@ -18,10 +18,19 @@
 //! holding the turn.
 //!
 //! The program's first thread holds the turn from the start.
+//!
+//! **Parallel mode** (THESEUS_THREADS=parallel; threads/PARALLEL.md, a prototype): guest code
+//! runs in parallel and the turn becomes one big winapi lock, taken only inside winapi. Every
+//! builtin's wrapper (win32-derive's dllexport) takes it (`enter`), and it is let go while
+//! winapi runs guest code (a callback, a window procedure, a thread's body: runtime's guest
+//! hooks, `guest_enter`/`guest_leave`) and, as in turn mode, at every hand-over (blocking
+//! calls, yields). Nesting is counted per thread (`DEPTH`): only the outermost entry takes it.
+//! The test bots (THESEUS_BOT) always
+//! take turns: their replays need the deterministic order.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Tickets: the turn belongs to the holder of ticket `serving`; the next to ask gets `next`.
 /// `retired`: tickets taken for threads that never started (`thread_failed`), which nobody
@@ -82,28 +91,115 @@ impl Turn {
 /// The first thread holds ticket 0.
 static TURN: Mutex<Turn> = Mutex::new(Turn::new());
 static PASSED: Condvar = Condvar::new();
-/// Every builtin's wrapper (win32-derive's dllexport) enters winapi through `enter`, the guard
-/// living until the builtin returns: where the parallel-threads prototype (branch `parallel`,
-/// deusex-web threads/PARALLEL.md, THESEUS_THREADS=parallel) takes its winapi lock. Here, with
-/// turns only, a guard that does nothing.
-#[must_use]
-pub struct Enter;
+/// The threading mode (THESEUS_THREADS): turns (the default), or parallel guest code with
+/// winapi under one lock (see the module's doc).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Turn,
+    Parallel,
+}
 
-/// `name`: the builtin's (the prototype's per-builtin lock statistics).
-#[inline(always)]
-pub fn enter(_name: &'static str) -> Enter {
-    held::event(held::ENTER);
-    Enter
+static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+
+pub fn mode() -> Mode {
+    *MODE.get_or_init(|| {
+        let m = match host::env_var("THESEUS_THREADS").as_deref() {
+            Some("parallel") => Mode::Parallel,
+            _ => Mode::Turn,
+        };
+        // An empty THESEUS_BOT is no bot, as bot.rs reads it.
+        if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
+            log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
+            return Mode::Turn;
+        }
+        // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
+        // and writes, which are atomic only while threads take turns; in parallel a spinlock
+        // can be taken twice or left set with no owner (issue 2186). Hardware LOCK is atomic
+        // across processors (Intel SDM vol. 3A 9.1.2.2), so turns keep Windows' semantics.
+        let plain = runtime::interrupt::plain_lock_modules();
+        if m != Mode::Turn && !plain.is_empty() {
+            crate::faked::faked!(
+                kind: "differs",
+                "threads",
+                "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
+            );
+            log::warn!(
+                "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
+            );
+            return Mode::Turn;
+        }
+        if m != Mode::Turn {
+            // Nobody holds the lock at the start: the first thread takes it at its first call.
+            TURN.lock().unwrap_or_else(PoisonError::into_inner).next = 0;
+            log::warn!("threads: {m:?} (guest code in parallel, winapi under one lock)");
+        }
+        m
+    })
+}
+
+/// Whether guest threads run in parallel (THESEUS_THREADS=parallel).
+#[inline]
+pub fn parallel() -> bool {
+    mode() != Mode::Turn
+}
+
+thread_local! {
+    /// Parallel mode: how deep this thread is in winapi (nested `enter`s); it holds the lock
+    /// while this is above 0.
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds the turn (or the lock): always in turn mode, where only the
+/// running thread runs anything; in parallel mode, inside winapi.
+#[inline]
+fn holding() -> bool {
+    !parallel() || DEPTH.get() > 0
+}
+
+/// Parallel mode: winapi entered (a builtin's wrapper), the lock held until the guard drops.
+/// Nothing in turn mode.
+/// `name`: the builtin's, for THESEUS_THREAD_STATS's table of the longest holds and waits.
+#[must_use]
+pub struct Enter(Option<(&'static str, u64)>);
+
+#[inline]
+pub fn enter(name: &'static str) -> Enter {
+    if !parallel() {
+        held::event(held::ENTER);
+        return Enter(None);
+    }
+    let d = DEPTH.get();
+    if d == 0 {
+        LOCKS.fetch_add(1, Ordering::Relaxed);
+        let t0 = lock_stats::now();
+        lock_stats::HELD_NS.set(0);
+        acquire();
+        lock_stats::waited(name, lock_stats::now().saturating_sub(t0));
+    }
+    DEPTH.set(d.saturating_add(1));
+    Enter(Some((name, 0)))
 }
 
 impl Drop for Enter {
     /// The builtin returns to the program's code: where a thread that has run out its time
     /// slice hands the turn over (`time_slice`). One load when no thread waits for the turn.
+    /// In parallel mode, the outermost builtin's return lets go of the lock.
     #[inline(always)]
     fn drop(&mut self) {
-        held::event(held::RETURN);
-        if WAITING.load(Ordering::Relaxed) != 0 {
-            time_slice();
+        if let Some((name, _)) = self.0 {
+            // Let go only on the outermost return (1 -> 0), never at a DEPTH already 0.
+            let d = DEPTH.get();
+            DEPTH.set(d.saturating_sub(1));
+            if d == 1 {
+                release();
+                lock_stats::held(name, lock_stats::HELD_NS.get());
+                stats_tick();
+            }
+        } else {
+            held::event(held::RETURN);
+            if WAITING.load(Ordering::Relaxed) != 0 {
+                time_slice();
+            }
         }
     }
 }
@@ -299,6 +395,351 @@ fn time_slice() {
     }
 }
 
+/// Parallel mode, THESEUS_THREAD_STATS=1: per builtin (outermost entries), the time spent
+/// waiting for the lock and holding it (not counting blocking calls inside, which let it go),
+/// total and longest, in µs; the top lines with each stats line. Natively the clock is
+/// Instant, on the web performance.now() (a call out of wasm: only with the stats on).
+mod lock_stats {
+    use std::sync::{Mutex, PoisonError};
+
+    thread_local! {
+        /// When this thread last took the lock (ns), and how long it has held it since the
+        /// outermost `enter` (`acquire` and `release` add each stretch).
+        pub static HELD_SINCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        pub static HELD_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The lock was taken (parallel mode's acquire).
+    pub fn took() {
+        if on() {
+            HELD_SINCE.set(now());
+        }
+    }
+
+    /// The lock was let go (parallel mode's release).
+    pub fn let_go() {
+        if on() {
+            HELD_NS.set(
+                HELD_NS
+                    .get()
+                    .saturating_add(now().saturating_sub(HELD_SINCE.get())),
+            );
+        }
+    }
+    #[derive(Default, Clone, Copy)]
+    struct S {
+        n: u64,
+        wait: u64,
+        wait_max: u64,
+        hold: u64,
+        hold_max: u64,
+    }
+    static TABLE: Mutex<Vec<(&'static str, S)>> = Mutex::new(Vec::new());
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| host::env_var("THESEUS_THREAD_STATS").as_deref() == Some("1"))
+    }
+
+    /// ns on a monotonic clock (0 when off).
+    pub fn now() -> u64 {
+        if !on() {
+            return 0;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+        }
+        #[cfg(target_family = "wasm")]
+        host::host().real_time_ns()
+    }
+
+    fn with(name: &'static str, f: impl FnOnce(&mut S)) {
+        if !on() {
+            return;
+        }
+        let mut t = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+        match t.iter_mut().find(|e| std::ptr::eq(e.0, name)) {
+            Some(e) => f(&mut e.1),
+            None => {
+                let mut s = S::default();
+                f(&mut s);
+                t.push((name, s));
+            }
+        }
+    }
+
+    pub fn waited(name: &'static str, ns: u64) {
+        with(name, |s| {
+            s.n = s.n.saturating_add(1);
+            s.wait = s.wait.saturating_add(ns);
+            s.wait_max = s.wait_max.max(ns);
+        });
+    }
+
+    pub fn held(name: &'static str, ns: u64) {
+        with(name, |s| {
+            s.hold = s.hold.saturating_add(ns);
+            s.hold_max = s.hold_max.max(ns);
+        });
+    }
+
+    /// The table since the last call: the 6 longest total holds and the 6 longest total waits.
+    pub fn report() {
+        if !on() {
+            return;
+        }
+        let t = std::mem::take(&mut *TABLE.lock().unwrap_or_else(PoisonError::into_inner));
+        let us = |ns: u64| ns.checked_div(1000).unwrap_or(0);
+        let line = |(name, s): &(&str, S)| {
+            format!(
+                "{name} x{} hold {}us (max {}) wait {}us (max {})",
+                s.n,
+                us(s.hold),
+                us(s.hold_max),
+                us(s.wait),
+                us(s.wait_max)
+            )
+        };
+        let mut by_hold = t.clone();
+        by_hold.sort_by_key(|e| std::cmp::Reverse(e.1.hold));
+        let mut by_wait = t;
+        by_wait.sort_by_key(|e| std::cmp::Reverse(e.1.wait));
+        let h: Vec<String> = by_hold.iter().take(6).map(line).collect();
+        let w: Vec<String> = by_wait
+            .iter()
+            .take(6)
+            .filter(|e| e.1.wait > 0)
+            .map(line)
+            .collect();
+        log::info!("lock holds: {}", h.join("; "));
+        log::info!("lock waits: {}", w.join("; "));
+    }
+}
+
+/// THESEUS_THREAD_STATS=1: per host thread, how long it waited to get the winapi lock (parallel
+/// mode, plock's contended path: re-entries after callbacks and blocking calls included) or the
+/// turn (turn mode: the waits for a ticket), how often, and the longest wait; one line with each
+/// stats line, the threads that waited most since the last line first. The thread is the host's
+/// (Linux: the tid /proc lists, so the line joins a per-thread CPU sample). Nothing is timed with
+/// the stats off, and an uncontended lock is never timed.
+pub(crate) mod thread_waits {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    #[derive(Default)]
+    pub struct W {
+        pub tid: u64,
+        pub n: AtomicU64,
+        pub ns: AtomicU64,
+        pub max: AtomicU64,
+    }
+
+    static ALL: Mutex<Vec<Arc<W>>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        static MINE: Arc<W> = {
+            let w = Arc::new(W { tid: host_tid(), ..W::default() });
+            ALL.lock().unwrap_or_else(PoisonError::into_inner).push(w.clone());
+            w
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_tid() -> u64 {
+        // SAFETY: gettid has no preconditions.
+        u64::try_from(unsafe { libc::gettid() }).unwrap_or(0)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn host_tid() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Relaxed)
+    }
+
+    /// Start timing a wait: a clock reading, or None with the stats off.
+    #[inline]
+    pub fn start() -> Option<u64> {
+        super::lock_stats::on().then(super::lock_stats::now)
+    }
+
+    /// The wait that `start` began is over.
+    pub fn done(t0: Option<u64>) {
+        if let Some(t0) = t0 {
+            add(super::lock_stats::now().saturating_sub(t0));
+        }
+    }
+
+    pub fn add(ns: u64) {
+        // At thread exit the thread-local may be gone: that wait isn't counted.
+        let _ = MINE.try_with(|w| {
+            w.n.fetch_add(1, Relaxed);
+            w.ns.fetch_add(ns, Relaxed);
+            w.max.fetch_max(ns, Relaxed);
+        });
+    }
+
+    /// (tid, waits, ns, longest ns) per thread since the last call, most waited first; threads
+    /// that ended and have nothing new are dropped.
+    pub fn take() -> Vec<(u64, u64, u64, u64)> {
+        let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut v: Vec<_> = all
+            .iter()
+            .map(|w| {
+                (
+                    w.tid,
+                    w.n.swap(0, Relaxed),
+                    w.ns.swap(0, Relaxed),
+                    w.max.swap(0, Relaxed),
+                )
+            })
+            .filter(|e| e.1 > 0)
+            .collect();
+        all.retain(|w| Arc::strong_count(w) > 1);
+        v.sort_by_key(|e| std::cmp::Reverse(e.2));
+        v
+    }
+
+    pub fn report() {
+        if !super::lock_stats::on() {
+            return;
+        }
+        let v = take();
+        if v.is_empty() {
+            return;
+        }
+        let us = |ns: u64| ns.checked_div(1000).unwrap_or(0);
+        let total: u64 = v.iter().fold(0, |a, e| a.saturating_add(e.2));
+        let line: Vec<String> = v
+            .iter()
+            .take(10)
+            .map(|(tid, n, ns, max)| format!("{tid} x{n} {}us (max {})", us(*ns), us(*max)))
+            .collect();
+        log::info!(
+            "lock waits by thread ({}us in all): {}",
+            us(total),
+            line.join("; ")
+        );
+    }
+}
+
+/// Parallel mode: winapi runs guest code (runtime's guest hook): let go of the lock, returning
+/// the depth to restore.
+fn guest_enter() -> u32 {
+    let d = DEPTH.get();
+    if d > 0 {
+        DEPTH.set(0);
+        release();
+    }
+    d
+}
+
+/// The guest code returned to winapi: take the lock back.
+fn guest_leave(d: u32) {
+    if d > 0 {
+        acquire();
+        DEPTH.set(d);
+    }
+}
+
+thread_local! {
+    /// This host thread runs guest code (the first thread, CreateThread's): host threads of
+    /// winapi's own (the dsound mixer) don't, and take their own locks.
+    static GUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Inside `acquire`, the turn just taken.
+    static ACQUIRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread holds the turn (the lock) now: set when `acquire` returns, cleared by
+    /// `release`. Unlike DEPTH it is also clear while a blocking call inside winapi has let go.
+    static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Parallel mode: winapi state reached by a guest thread without the lock (an entry into
+/// winapi that bypasses the builtins' wrappers). Logged the first few times per `what`, with
+/// where from, then counted (THESEUS_THREAD_STATS).
+pub fn check_held(what: &'static str) {
+    if !parallel() || OWN.get() || !GUEST.get() || ACQUIRING.get() {
+        return;
+    }
+    static SEEN: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+    let n = {
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        match seen.iter_mut().find(|e| e.0 == what) {
+            Some(e) => {
+                e.1 = e.1.saturating_add(1);
+                e.1
+            }
+            None => {
+                seen.push((what, 1));
+                1
+            }
+        }
+    };
+    if n <= 3 || n.is_power_of_two() {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("winapi::") && !l.contains("gil::check_held"))
+            .take(4)
+            .collect();
+        log::warn!(
+            "parallel: {what} without the winapi lock (#{n}): {}",
+            frames.join(" <- ")
+        );
+    }
+}
+
+/// Install the parallel mode's guest hooks (at load, before any guest code runs).
+pub fn install() {
+    GUEST.set(true);
+    if parallel() && DEPTH.get() == 0 {
+        // The first thread is in winapi (loading, then starting the program) until its entry
+        // point runs: it holds the lock until then.
+        acquire();
+        DEPTH.set(1);
+    }
+    if parallel() {
+        // The interpreter's locked instructions become atomic only now (interp_isa locked_step).
+        runtime::interrupt::set_atomic_locked(true);
+        runtime::interrupt::set_guest_hooks(guest_enter, guest_leave);
+        runtime::interrupt::set_safepoint_hook(safepoint);
+    }
+}
+
+/// A loop head of guest code while some thread is suspended (runtime::loop_barrier): a thread
+/// running guest code without the lock takes it and lets it go, and `acquire` holds it there
+/// while it is suspended, as at a winapi call. (In turn mode the other threads are waiting for
+/// the turn already, where the same check stops them.)
+fn safepoint() {
+    // Only a suspended thread stops: the others check their own count, with no lock, and run
+    // on (issue 2199: every loop head of every thread took the lock while CRI's ADX thread in
+    // Crysis sat suspended).
+    if parallel()
+        && !OWN.get()
+        && !ACQUIRING.get()
+        && crate::kernel32::own_suspended() != Some(false)
+    {
+        acquire();
+        release();
+    }
+}
+
+/// The spin-wait hook (tc's `runtime::spin_wait()` in read-only loops): hand the turn over in
+/// turn mode; in parallel mode a CPU's PAUSE (the other thread runs anyway). It stays a call
+/// either way, which keeps the compiler from hoisting the loop's reads.
+pub fn spin() {
+    if holding() {
+        yield_now();
+    } else {
+        std::hint::spin_loop();
+    }
+}
+
+/// Parallel mode: lock acquisitions (outermost winapi entries) and those that waited.
+pub static LOCKS: AtomicU32 = AtomicU32::new(0);
+pub static CONTENDED: AtomicU32 = AtomicU32::new(0);
+
 /// Threads started besides the first: without any, nothing needs handing over.
 static OTHERS: AtomicU32 = AtomicU32::new(0);
 /// Threads waiting for their turn (ready to run).
@@ -324,12 +765,18 @@ fn stats_tick() {
     }
     LAST.store(now, Ordering::Relaxed);
     log::info!(
-        "turn stats: {} blocking calls, {} hand-overs, {} yields, {} preemptions",
+        "turn stats: {} blocking calls, {} hand-overs, {} yields, {} preemptions, {} lock entries ({} waited)",
         BLOCKING.swap(0, Ordering::Relaxed),
         HANDOVERS.swap(0, Ordering::Relaxed),
         YIELDS.swap(0, Ordering::Relaxed),
-        PREEMPTIONS.swap(0, Ordering::Relaxed)
+        PREEMPTIONS.swap(0, Ordering::Relaxed),
+        LOCKS.swap(0, Ordering::Relaxed),
+        CONTENDED.swap(0, Ordering::Relaxed)
     );
+    if parallel() {
+        lock_stats::report();
+    }
+    thread_waits::report();
 }
 
 /// The test bots' turn-taking (THESEUS_BOT, bot.rs; x86-64 Linux): deterministic, and
@@ -419,6 +866,7 @@ fn pass_turn() {
         t
     };
     HANDOVERS.fetch_add(1, Ordering::Relaxed);
+    runtime::note_yield(); // the others run until this thread's ticket comes up
     parked::wake(&parked::TURN_SEQ);
     wait_ticket(t);
 }
@@ -428,18 +876,44 @@ fn others_queued() -> bool {
     TURN.lock().unwrap().others_queued()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread took the turn (or the lock).
+    pub(crate) static ACQUIRES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn acquire() {
+    #[cfg(test)]
+    ACQUIRES.set(ACQUIRES.get() + 1);
     loop {
-        acquire_turn();
+        if parallel() {
+            plock::lock();
+            lock_stats::took();
+        } else {
+            acquire_turn();
+        }
         // A thread another one suspended (SuspendThread) runs no further until it's resumed:
         // it stops where it takes the turn back, the next point after which it would run.
-        if !crate::kernel32::self_suspended() {
+        // (It holds the turn here, though DEPTH doesn't count it yet: not a check_held case.)
+        ACQUIRING.set(true);
+        let suspended = crate::kernel32::self_suspended();
+        ACQUIRING.set(false);
+        if !suspended {
+            OWN.set(true);
+            // Running again (trace::LastCall::state): acquire_turn notes it in turn mode, the
+            // lock doesn't in parallel mode, and a stall report then showed every thread
+            // "blocked" since its first wait.
+            crate::trace::note_state(0);
             return;
         }
-        let seen = *SIGNALS.lock().unwrap();
+        let seen = *SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
         release();
-        let signals = SIGNALS.lock().unwrap();
-        drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap());
+        let signals = SIGNALS.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            SIGNALED
+                .wait_while(signals, |s| *s == seen)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }
 
@@ -451,6 +925,10 @@ fn acquire_turn() {
     WAITING.fetch_add(1, Ordering::Relaxed);
     // Waiting, check once a second that the holder isn't stuck in its own code (`held`).
     let mut seen = held::Seen::new(turn.serving, host::host().time());
+    if turn.serving != ticket && parallel() {
+        CONTENDED.fetch_add(1, Ordering::Relaxed);
+    }
+    let t0 = (turn.serving != ticket).then(thread_waits::start).flatten();
     while turn.serving != ticket {
         let (t, waited) = PASSED
             .wait_timeout(turn, std::time::Duration::from_secs(1))
@@ -462,6 +940,7 @@ fn acquire_turn() {
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
     drop(turn);
+    thread_waits::done(t0);
     TURN_AT.store(host::host().time(), Ordering::Relaxed);
     crate::trace::note_state(0);
 }
@@ -469,7 +948,7 @@ fn acquire_turn() {
 /// The calling thread suspended itself (SuspendThread of its own handle): hand the turn over
 /// until another thread resumes it.
 pub fn hold_suspended() {
-    if !threaded() || parked::on() {
+    if !threaded() || parked::on() || !holding() {
         return;
     }
     release();
@@ -477,6 +956,13 @@ pub fn hold_suspended() {
 }
 
 fn release() {
+    OWN.set(false);
+    runtime::note_yield(); // the others may run (and write guest memory) until acquire
+    if parallel() {
+        lock_stats::let_go();
+        plock::unlock();
+        return;
+    }
     TURN.lock().unwrap().advance();
     if parked::on() {
         parked::wake(&parked::TURN_SEQ);
@@ -541,7 +1027,7 @@ pub fn threaded() -> bool {
 /// deterministic turns `f` doesn't block: the virtual clock's sleeps return at once. It runs,
 /// then the turn goes round.)
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
-    if !threaded() {
+    if !threaded() || !holding() {
         return f();
     }
     BLOCKING.fetch_add(1, Ordering::Relaxed);
@@ -573,6 +1059,10 @@ pub fn sleep(ms: u32) {
 /// Let a thread that waits for its turn run first (Sleep(0), SwitchToThread). True if one
 /// did. One load when none waits.
 pub fn yield_now() -> bool {
+    if !holding() {
+        std::thread::yield_now();
+        return false;
+    }
     if parked::on() {
         if !threaded() || !others_queued() {
             return false;
@@ -587,8 +1077,114 @@ pub fn yield_now() -> bool {
     }
     YIELDS.fetch_add(1, Ordering::Relaxed);
     release();
+    if parallel() {
+        // The lock isn't fair: let the waiter in before taking it back.
+        std::thread::yield_now();
+    }
     acquire();
     true
+}
+
+/// Parallel mode's winapi lock (PARALLEL.md stage 2): one word, 0 free, 1 held, 2 held with
+/// waiters (the classic futex mutex). Not fair: a thread that lets go and comes straight back
+/// keeps going, where the turn's FIFO tickets handed the lock to a sleeping waiter on every
+/// release (a convoy: ~4 µs a builtin when two threads call builtins in a loop). A waiter spins
+/// briefly, then sleeps on the word: natively a futex (Linux) or a short sleep, on the web
+/// `memory.atomic.wait32` (workers only: the page never takes it).
+mod plock {
+    use super::{CONTENDED, WAITING};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    /// Spins before sleeping: winapi calls are mostly short.
+    const SPINS: u32 = 100;
+
+    #[inline]
+    pub fn lock() {
+        if WORD
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+        lock_slow();
+    }
+
+    #[cold]
+    fn lock_slow() {
+        CONTENDED.fetch_add(1, Ordering::Relaxed);
+        let t0 = super::thread_waits::start();
+        for _ in 0..SPINS {
+            std::hint::spin_loop();
+            if WORD.load(Ordering::Relaxed) == 0
+                && WORD
+                    .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                super::thread_waits::done(t0);
+                return;
+            }
+        }
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        // Waiting for the lock (trace::LastCall::state 1, as turn mode's acquire_turn notes a
+        // wait for the turn): a stall report shows a thread stuck here as such, not as running
+        // or blocked. Only once the spins gave up, so the fast path and short waits pay nothing.
+        crate::trace::note_state(1);
+        while WORD.swap(2, Ordering::Acquire) != 0 {
+            wait(2);
+        }
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+        super::thread_waits::done(t0);
+        // Running again is noted by gil::acquire, the only caller of lock().
+    }
+
+    #[inline]
+    pub fn unlock() {
+        if WORD.swap(0, Ordering::Release) == 2 {
+            wake_one();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait(val: u32) {
+        unsafe {
+            // FUTEX_WAIT | FUTEX_PRIVATE_FLAG
+            libc::syscall(
+                libc::SYS_futex,
+                WORD.as_ptr(),
+                128,
+                val,
+                std::ptr::null::<libc::timespec>(),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wake_one() {
+        unsafe {
+            // FUTEX_WAKE | FUTEX_PRIVATE_FLAG
+            libc::syscall(libc::SYS_futex, WORD.as_ptr(), 129, 1);
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn wait(val: u32) {
+        // Woken by unlock's notify, or after 10 ms to look again.
+        host::word_wait(&WORD, val, 10_000_000);
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn wake_one() {
+        host::word_wake(&WORD, 1);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
+    fn wait(_val: u32) {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+
+    #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
+    fn wake_one() {}
 }
 
 /// Deterministic turns: hand-overs in a row by threads with nothing to do (a wait that isn't
@@ -651,16 +1247,39 @@ static SIGNALS: Mutex<u64> = Mutex::new(0);
 static SIGNALED: Condvar = Condvar::new();
 
 /// Something a waiter may be waiting for changed: wake them all to look again (under their turn).
+///
+/// Also with one guest thread: a host thread (the web build's dsound mixer, dsound.rs top_up ->
+/// signal_events) sets events outside the turns, and that thread's wait must see it (issue 1740).
 pub fn signal() {
-    if !threaded() {
-        return;
-    }
-    if parked::on() {
+    if parked::on() && threaded() {
         // Waiters look again at each turn.
         return;
     }
-    *SIGNALS.lock().unwrap() += 1;
+    // A host thread (the dsound mixer, signal_event) gets here too: a poisoned count is
+    // still a count.
+    let mut signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    *signals = signals.wrapping_add(1);
+    drop(signals);
     SIGNALED.notify_all();
+}
+
+/// A test's stand-in for a host thread (signal_event) acting between a wait's `ready` and its
+/// deadline check: run once, after the next `ready` that says no.
+#[cfg(test)]
+pub(crate) mod after_ready {
+    thread_local! {
+        static HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn set(hook: fn()) {
+        HOOK.with(|h| h.set(Some(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|h| h.take()) {
+            hook();
+        }
+    }
 }
 
 /// Wait until `ready` gives a value, or until host time `deadline` (ms, `host().time()`), with
@@ -684,10 +1303,19 @@ pub fn wait_until<T>(
         }
     }
     let mut waiting = Waiting(false);
+    // The one-thread wait forever has said so (once a wait: each host signal looks again).
+    let mut warned = false;
     loop {
+        // A thread another one terminated stops here, before it claims anything it waited for.
+        crate::kernel32::stop_if_terminated();
+        // Read before `ready`: a signal between `ready` and the sleep below ends the sleep
+        // (issue 1740).
+        let seen = *SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = ready() {
             return Some(v);
         }
+        #[cfg(test)]
+        after_ready::run();
         let now = host::host().time();
         let left = match deadline {
             Some(d) => {
@@ -704,16 +1332,39 @@ pub fn wait_until<T>(
             (a, b) => a.or(b.map(|b| b.max(1))),
         };
         if !threaded() {
-            // Nobody else can signal: only time (a deadline, a timer callback) changes anything.
-            match cap {
-                Some(ms) => host::sleep(std::time::Duration::from_millis(ms as u64)),
-                None => {
-                    log::warn!("wait with no other thread and no timeout: waiting forever");
-                    loop {
-                        host::sleep(std::time::Duration::from_secs(3600));
+            // No other guest thread: time (a deadline, a timer callback) or a host thread's
+            // `signal` (the web dsound mixer, issue 1740) changes something. The virtual clock
+            // moves only through host::sleep, and no host thread signals under it (the mixer
+            // isn't started, dsound.rs).
+            if host::vclock::on() {
+                match cap {
+                    Some(ms) => host::sleep(std::time::Duration::from_millis(ms as u64)),
+                    None => {
+                        log::warn!("wait with no other thread and no timeout: waiting forever");
+                        loop {
+                            host::sleep(std::time::Duration::from_secs(3600));
+                        }
                     }
                 }
+                continue;
             }
+            if cap.is_none() && !std::mem::replace(&mut warned, true) {
+                log::warn!(
+                    "wait with no other thread and no timeout: waiting forever unless a host thread signals"
+                );
+            }
+            // Counted as waiting (the web's frame_busy_ms, host wasm.rs note_wait).
+            host::waiting(|| {
+                let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+                match cap {
+                    None => drop(
+                        SIGNALED
+                            .wait_while(signals, |s| *s == seen)
+                            .unwrap_or_else(|e| e.into_inner()),
+                    ),
+                    Some(ms) => drop(timed_wait(signals, seen, ms)),
+                }
+            });
             continue;
         }
         if parked::on() {
@@ -726,11 +1377,14 @@ pub fn wait_until<T>(
             pass_turn();
             continue;
         }
-        let seen = *SIGNALS.lock().unwrap();
         blocking(|| {
-            let signals = SIGNALS.lock().unwrap();
+            let signals = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
             match cap {
-                None => drop(SIGNALED.wait_while(signals, |s| *s == seen).unwrap()),
+                None => drop(
+                    SIGNALED
+                        .wait_while(signals, |s| *s == seen)
+                        .unwrap_or_else(|e| e.into_inner()),
+                ),
                 Some(ms) => drop(timed_wait(signals, seen, ms)),
             }
         });
@@ -752,7 +1406,7 @@ fn timed_wait(
         }
         signals = SIGNALED
             .wait_timeout(signals, std::time::Duration::from_millis(left as u64))
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .0;
     }
     signals
@@ -766,14 +1420,22 @@ pub fn thread_body(ticket: u64, body: impl FnOnce()) {
         fn drop(&mut self) {
             parked::unregister();
             OTHERS.fetch_sub(1, Ordering::Relaxed);
-            release();
+            if holding() {
+                DEPTH.set(0);
+                release();
+            }
         }
     }
     parked::register();
+    GUEST.set(true);
     if parked::on() {
         wait_ticket(ticket);
     } else {
         acquire();
+        if parallel() {
+            // The thread's start in winapi holds the lock; its body (call_guest) lets go.
+            DEPTH.set(1);
+        }
     }
     let _done = Done;
     // The thread's entry point: the program's code (`held`), as at a builtin's return.
@@ -786,7 +1448,10 @@ pub fn thread_body(ticket: u64, body: impl FnOnce()) {
 pub fn thread_gone() {
     parked::unregister();
     OTHERS.fetch_sub(1, Ordering::Relaxed);
-    release();
+    if holding() {
+        DEPTH.set(0);
+        release();
+    }
 }
 
 /// Called before a thread starts (so `blocking` hands over from then on), and
@@ -977,6 +1642,88 @@ mod tests {
         });
     }
 
+    /// `runtime::yields()` moves when this thread hands the turn or lock over (jit lib.rs `ext`
+    /// checks the region's code after a builtin then: other guest threads may have written it).
+    /// Another thread loops on `blocking` until told to stop, so `yield_now` has a waiter.
+    /// Asserts that `blocking` and `yield_now` both move it, then lets the other thread end.
+    fn yields_move_when_handing_over(parked: bool) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        watchdog(20);
+        if parked {
+            crate::tfork::enable();
+        }
+        super::first_thread();
+        // Parallel mode: this thread is in winapi, holding the lock.
+        let held = super::parallel().then(|| super::enter("test"));
+        let ticket = super::thread_created();
+        let (stop, ended) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (s, e) = (stop.clone(), ended.clone());
+        let t = std::thread::spawn(move || {
+            super::thread_body(ticket, || {
+                while !s.load(SeqCst) {
+                    super::blocking(|| std::thread::sleep(std::time::Duration::from_millis(1)));
+                }
+            });
+            e.store(true, SeqCst);
+        });
+        let y = runtime::yields();
+        super::blocking(|| ());
+        assert_ne!(runtime::yields(), y, "blocking");
+        // A waiter for yield_now (parked: a queued ticket; else WAITING).
+        let mut handed = false;
+        for _ in 0..10_000 {
+            let y = runtime::yields();
+            if super::yield_now() {
+                assert_ne!(runtime::yields(), y, "yield_now");
+                handed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        assert!(handed, "yield_now never found a waiter");
+        stop.store(true, SeqCst);
+        while !ended.load(SeqCst) {
+            super::blocking(|| std::thread::sleep(std::time::Duration::from_millis(1)));
+        }
+        t.join().unwrap();
+        drop(held);
+    }
+
+    /// Turn mode: release() moves yields (reviewer's mutant r4a).
+    #[test]
+    fn yields_move_when_handing_over_the_turn() {
+        in_own_process("gil::tests::yields_move_when_handing_over_the_turn", || {
+            yields_move_when_handing_over(false)
+        });
+    }
+
+    /// Parallel mode: release() moves yields as it unlocks (r4a).
+    #[test]
+    fn yields_move_when_letting_go_of_the_lock() {
+        in_own_process(
+            "gil::tests::yields_move_when_letting_go_of_the_lock",
+            || {
+                unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
+                assert!(super::parallel());
+                yields_move_when_handing_over(false);
+            },
+        );
+    }
+
+    /// Deterministic (parked) turns: pass_turn() moves yields (r4b).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn yields_move_when_passing_the_turn_parked() {
+        in_own_process(
+            "gil::tests::yields_move_when_passing_the_turn_parked",
+            || yields_move_when_handing_over(true),
+        );
+    }
+
     #[test]
     fn retired_ticket_in_the_middle_is_skipped() {
         // Ticket 0 runs; 1 is a thread that failed after 2 was taken by a thread that started.
@@ -1002,3 +1749,19 @@ mod tests {
         assert_eq!(turn.serving, b);
     }
 }
+
+#[cfg(test)]
+#[path = "gil_wait_tests.rs"]
+mod gil_wait_tests;
+
+#[cfg(test)]
+#[path = "gil_plock_state_tests.rs"]
+mod gil_plock_state_tests;
+
+#[cfg(test)]
+#[path = "gil_plain_locks_tests.rs"]
+mod gil_plain_locks_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "gil_thread_waits_tests.rs"]
+mod gil_thread_waits_tests;

@@ -663,7 +663,13 @@ fn sscanf_rand_time() {
         ctx.memory.write::<i32>(C, -1);
         set_errno0(&mut ctx);
         let tm = gmtime(&mut ctx, C);
-        wine(&format!("gmtime(-1)={tm:08x} errno={}", errno(&mut ctx)));
+        // msvcrt.dll sets no errno here, as Microsoft's 6.00 (probes/msvcrt_time.native.txt;
+        // issue 0794): Wine's errno 22 (msvcrt_batch2.wine.txt) is not followed.
+        assert_eq!(tm, 0);
+        super::tests::wine_in(
+            include_str!("probes/msvcrt_time.native.txt"),
+            &format!("gmtime(-1) errno={}", errno(&mut ctx)),
+        );
     });
 }
 

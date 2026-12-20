@@ -201,7 +201,7 @@ pub fn install(ctx: &Context) {
     if host::env_var("THESEUS_SCODE").as_deref() == Some("0") {
         return;
     }
-    let Some(storm) = crate::program::find_by_name("storm.dll") else {
+    let Some(storm) = crate::modules::find_by_name("storm.dll") else {
         return;
     };
     let base = storm.base;

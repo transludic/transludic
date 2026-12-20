@@ -149,6 +149,13 @@ pub fn webgpu() -> bool {
 macro_rules! dispatch {
     ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
         $(pub fn $name($($arg: $ty),*) $(-> $ret)? {
+            // THESEUS_D3D9_TIMING: the entry point's time, or for GL work timed inside its
+            // render-thread job only the hand-off (timing.rs entry_span).
+            let _span = if super::timing::on() {
+                super::timing::entry_span(stringify!($name), webgpu())
+            } else {
+                None
+            };
             if webgpu() {
                 <wgpu::WebGpu as Backend>::$name($($arg),*)
             } else {
@@ -176,4 +183,36 @@ dispatch! {
     set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]);
     dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str);
     dump_unlocked(ctx: &Context, st: &State, surface: u32);
+}
+
+/// A depth surface written from 24-bit values and 8-bit stencil (read_depth's layout; None: the
+/// GPU's stencil kept): the GL backend only (gl::write_depth); WebGPU answers false.
+pub fn write_depth(
+    ctx: &Context,
+    st: &mut State,
+    surface: u32,
+    depth: &[u32],
+    stencil: Option<&[u8]>,
+) -> bool {
+    if webgpu() {
+        crate::faked::faked!(
+            "d3d9",
+            "WebGPU: a depth surface isn't written from the CPU (depth24plus takes no copies in)"
+        );
+        return false;
+    }
+    gl::write_depth(ctx, st, surface, depth, stencil)
+}
+
+/// A depth surface read back as 24-bit values (0 for depth 0.0, 0xffffff for 1.0), row by row
+/// as read_back reads colour: the GL backend only (gl::read_depth); WebGPU answers None.
+pub fn read_depth(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u32>> {
+    if webgpu() {
+        crate::faked::faked!(
+            "d3d9",
+            "WebGPU: a depth surface isn't read back (depth24plus can't be copied out; GL reads it through a shader)"
+        );
+        return None;
+    }
+    gl::read_depth(ctx, st, surface)
 }

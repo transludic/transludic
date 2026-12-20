@@ -175,6 +175,23 @@ export interface TouchLayout {
   playTapsStay?: boolean;
 }
 
+// The Oddworld A.L.I.V.E. games' default keys (abe_prog, exo_prog: their layouts below).
+const ODDWORLD_KEYS: TouchLayout = {
+  stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"], runKey: "ShiftLeft" },
+  press: 100,
+  buttons: [
+    { label: "Jump", action: { key: "Space" }, at: ["br", 1.1, 1.3], big: true },
+    { label: "Action", action: { key: "ControlLeft" }, at: ["br", 2.5, 0.75] },
+    { label: "Throw", action: { key: "KeyZ" }, at: ["br", 0.75, 2.75] },
+    { label: "Sneak", action: { key: "AltLeft" }, at: ["br", 2.35, 2.2] },
+    { label: "Run", action: { key: "ShiftLeft" }, at: ["br", 3.6, 1.6] },
+    { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+    { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+  ],
+  // GameSpeak: 1-8, and 0 (chant).
+  strip: [..."123456780"].map((d) => ({ label: d, key: `Digit${d}` })),
+};
+
 export const LAYOUTS: Record<string, TouchLayout> = {
   // Deus Ex, its default bindings (User.ini). The stick walks and strafes (W/S/A/D), pulsed for a
   // partial lean (DodgeClickTime is 0, so pulses don't dodge; the pulses replace the Shift walk
@@ -332,6 +349,154 @@ export const LAYOUTS: Record<string, TouchLayout> = {
       { label: "Shift", action: { key: "ShiftLeft" }, at: ["tl", 1.95, 4.35], toggle: true },
     ],
   } } : {}),
+  // The Curse of Monkey Island demo (deusex-web comidemo): point and click, so touch stays a mouse
+  // (no stick, no look). A tap clicks (walk, use); a finger held still presses the left button, which
+  // opens the verb coin, and the drag to a verb and the lift pick it. The buttons add what a finger
+  // lacks: the right button (the inventory chest, again to close it) and Escape (skips the intro and
+  // a cutscene).
+  ...(HOSTED ? {} : { comi_prog: {
+    buttons: [
+      { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      { label: "Inventory", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+    ],
+  } }),
+  // The Oddworld: Abe's Oddysee demo (deusex-web abedemo), its default keys (the exe's key table at
+  // 0x4c1db8, names at 0x4c30c8): the arrows move Abe (Up hoists, Down crouches), Shift runs, Alt
+  // sneaks, Space jumps, Ctrl is Action (levers), Z throws, Escape pauses, and 1-8 and 0 are its
+  // GameSpeak words (each a Speak button with an action one; 0 chants). The menus are keyboard only
+  // (the arrows and Enter), so the controls stay up in them. The stick isn't pulsed: a lean holds the
+  // arrow (Abe walks) and the rim adds Shift (he runs). A tap holds its key for 100 ms, three of
+  // the game's frames: the game reads the keyboard once a frame (GetKeyboardState), so a shorter
+  // press can fall between two reads.
+  ...(HOSTED ? {} : { abe_prog: ODDWORLD_KEYS }),
+  // The Oddworld: Abe's Exoddus demo (deusex-web exoddusdemo), the same engine and the same default
+  // keys (the exe's key table at 0x550ea0: the arrows, Shift 0x10, Ctrl 0x20, Alt 0x40, Z 0x80, Space
+  // 0x100, X and Enter select, Escape, Tab, 1-8 and 0 its GameSpeak words; names at 0x5513f0).
+  ...(HOSTED ? {} : { exo_prog: ODDWORLD_KEYS }),
+  // The translated DOS demos (deusex-web demosweb/; dev page only, as their PROGRAMS entries). A tap
+  // puts the int 33h pointer under the finger and clicks there (dos Mouse::place, deusex-web issue
+  // 1657), so the point-and-click ones are played by tapping; their buttons add the right button
+  // and the keys a finger lacks. Presses are held 100 ms: these games poll the keyboard and the
+  // mouse once a frame, some at 3-15 frames a second (GK1, FoA).
+  ...(HOSTED ? {} : {
+    // Sam & Max Hit the Road (SCUMM 6): the right button cycles the cursor (walk, look, use, talk,
+    // pick up), the inventory is the box at the bottom left (a tap). Enter answers the start's
+    // "Sound drivers failed to initialize. Press Enter"; Escape skips cutscenes.
+    sam_prog: {
+      press: 100,
+      buttons: [
+        { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Cursor", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+      ],
+    },
+    // I Have No Mouth, and I Must Scream (SAGA): the verbs and the inventory are on the screen (taps);
+    // Right is its right button. Any tap or key leaves the rolling demo for
+    // the book; Escape skips a scene.
+    ihnm_prog: {
+      press: 100,
+      buttons: [
+        { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Right", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+      ],
+    },
+    // Indiana Jones and the Fate of Atlantis (SCUMM 5): the verbs, inventory and dialogue choices
+    // are on the screen (taps); Escape skips a cutscene, Enter picks (its keyboard menus).
+    foa_prog: {
+      press: 100,
+      buttons: [
+        { label: "Skip", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      ],
+    },
+    // Gabriel Knight: Sins of the Fathers (SCI 1.1): the right button cycles the cursor (look, hand,
+    // talk, walk; deusex-web gk1demo notes); the icon bar drops down at the top of the screen.
+    gk1_prog: {
+      press: 100,
+      buttons: [
+        { label: "Esc", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Cursor", action: { mouse: 2 }, at: ["br", 1.1, 1.1], big: true },
+      ],
+    },
+    // X-COM: UFO Defense (the battlescape demo): touch is its mouse (a tap selects or moves, a
+    // finger held still right-clicks where it lifts: turn, Program.holdRight; two fingers scroll the
+    // map, the cursor on its edge). Enter and Escape for its dialogs.
+    xcm_prog: {
+      press: 100,
+      buttons: [
+        { label: "Esc", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+      ],
+    },
+    // Shadow Warrior (shareware), its default keys (SETMAIN's key table: deusex-web swdemo/SW.CFG),
+    // the Build engine's as Duke's: the stick walks (Up/Down) and strafes (",", "."), runs at the
+    // rim; "Stick: turn" puts Left/Right on it. A drag turns (its mouse; Y walks, so it is dropped).
+    // Enter uses the selected inventory item and picks in menus.
+    sw_prog: {
+      stick: {
+        keys: ["ArrowUp", "ArrowDown", "Comma", "Period"],
+        turn: ["ArrowLeft", "ArrowRight"],
+        pulse: { period: 133, min: 50 },
+        runKey: "ShiftLeft",
+      },
+      look: 0.5,
+      lookY: 0,
+      lookStick: true,
+      // A tap fires where the view points (the dos driver would turn the view to put the
+      // counters under a landing finger: issue 1667).
+      playTapsStay: true,
+      buttons: [
+        { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
+        { label: "Open", action: { key: "Space" }, at: ["br", 2.5, 0.75], atLook: ["br", 4.95, 1.05] },
+        { label: "Jump", action: { key: "KeyA" }, at: ["br", 0.75, 2.75], atLook: ["br", 1.95, 4.15] },
+        { label: "Crouch", action: { key: "KeyZ" }, at: ["br", 2.35, 2.2], atLook: ["br", 3.15, 4.15] },
+        { label: "Weapon ›", action: { key: "Quote" }, at: ["br", 3.6, 1.6], atLook: ["br", 4.35, 4.15] }, // Next_Weapon
+        { label: "Map", action: { key: "Tab" }, at: ["tr", 0.75, 2.95] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      ],
+      // Weapon_1-9, 0.
+      strip: [..."1234567890"].map((d) => ({ label: d, key: `Digit${d}` })),
+    },
+    // Earthworm Jim (its README): the arrows move (Down ducks, Up aims up), Ctrl jumps, Alt fires,
+    // Shift whips, P pauses, Escape is the title; Enter picks in its menus. No mouse.
+    ewj_prog: {
+      stick: { keys: ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] },
+      press: 100,
+      buttons: [
+        { label: "Jump", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], big: true },
+        { label: "Fire", action: { key: "AltLeft" }, at: ["br", 2.5, 0.75], big: true },
+        { label: "Whip", action: { key: "ShiftLeft" }, at: ["br", 0.75, 2.75] },
+        { label: "Pause", action: { key: "KeyP" }, at: ["tl", 1.95, 0.75] },
+        { label: "Enter", action: { key: "Enter" }, at: ["tr", 0.75, 1.75] },
+        { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      ],
+    },
+    // System Shock (its SSHELP.TXT): S walks, X backs, A/D turn (on the stick, Shift at its rim
+    // runs and turns fast), Z/C sidestep, Enter fires, Space jumps, T/G stand and crouch, R/F/V look
+    // up, centre and down, Tab changes weapon, Escape is the options panel. The mouse is a cursor
+    // (taps: use, pick up, the MFD buttons), not a look. The start screen takes a typed name.
+    ssk_prog: {
+      stick: { keys: ["KeyS", "KeyX", "KeyA", "KeyD"], runKey: "ShiftLeft" },
+      press: 100,
+      keyboard: true,
+      buttons: [
+        { label: "Fire", action: { key: "Enter" }, at: ["br", 1.1, 1.3], big: true },
+        { label: "Jump", action: { key: "Space" }, at: ["br", 2.5, 0.75] },
+        { label: "Crouch", action: { key: "KeyG" }, at: ["br", 0.75, 2.75] },
+        { label: "Stand", action: { key: "KeyT" }, at: ["br", 2.35, 2.2] },
+        { label: "Weapon", action: { key: "Tab" }, at: ["br", 3.6, 1.6] },
+        { label: "‹ Step", action: { key: "KeyZ" }, at: ["bl", 0.75, 3.35] },
+        { label: "Step ›", action: { key: "KeyC" }, at: ["bl", 1.95, 3.35] },
+        { label: "Look ↑", action: { key: "KeyR" }, at: ["tr", 0.75, 2.95] },
+        { label: "Centre", action: { key: "KeyF" }, at: ["tr", 0.75, 4.15] },
+        { label: "Look ↓", action: { key: "KeyV" }, at: ["tr", 0.75, 5.35] },
+        { label: "Menu", action: { key: "Escape" }, at: ["tl", 0.75, 0.75] },
+      ],
+    },
+  }),
   // Duke Nukem 3D (DOS), its default keys (DUKE3D.CFG): the stick walks (Up/Down) and strafes
   // (Strafe_Left ",", Strafe_Right "."), pulsed for a partial lean (input is sampled every
   // 30 Hz tic: 133 ms is four tics), and runs (LShift) pushed to the rim; "Stick: turn" puts the
@@ -350,6 +515,9 @@ export const LAYOUTS: Record<string, TouchLayout> = {
     look: 0.5,
     lookY: 0,
     lookStick: true,
+    // A tap fires where the view points: homing the dos driver's counters under a landing finger
+    // (issue 1667) would turn the view.
+    playTapsStay: true,
     buttons: [
       // Fire also aims, as in Deus Ex and UT: a drag that starts on it turns.
       { label: "Fire", action: { key: "ControlLeft" }, at: ["br", 1.1, 1.3], atLook: ["br", 4.95, 2.75], big: true, aim: true },
@@ -1027,10 +1195,19 @@ export class TouchControls {
     let finger: number | undefined;
     let at: [number, number] = [0, 0];
     let downAt = 0;
+    // The fingers holding the button down (issue 1791): a second finger landing on a button already
+    // down presses nothing more, and only the last one's lift lets go.
+    const fingers = new Set<number>();
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       capture(el, e.pointerId);
+      if (el.classList.contains("down") && (b.mode || (b.action && !b.toggle && !b.opens && !(b.oneShot && this.latched.has(el))))) {
+        fingers.add(e.pointerId);
+        return;
+      }
+      fingers.clear();
       if (b.mode) {
+        fingers.add(e.pointerId);
         el.classList.add("down");
         this.sink.touchMode = b.mode;
       } else if (!b.action) {
@@ -1049,6 +1226,7 @@ export class TouchControls {
         this.unlatch(el);
       } else {
         el.classList.add("down");
+        fingers.add(e.pointerId);
         this.act(b.action, true);
         [finger, at, downAt] = [e.pointerId, [e.clientX, e.clientY], performance.now()];
       }
@@ -1061,9 +1239,10 @@ export class TouchControls {
         at = [e.clientX, e.clientY];
       });
     }
-    const up = () => {
-      finger = undefined;
-      if (!el.classList.contains("down")) return;
+    const up = (e: PointerEvent) => {
+      fingers.delete(e.pointerId);
+      if (e.pointerId === finger) finger = undefined;
+      if (fingers.size || !el.classList.contains("down")) return;
       el.classList.remove("down");
       if (b.mode) this.sink.touchMode = "select";
       else if (b.oneShot && b.action && performance.now() - downAt < ONE_SHOT_MS) {
@@ -1204,7 +1383,7 @@ export class TouchControls {
       const el = e.currentTarget as HTMLElement;
       if (el === zone && !floats()) return;
       finger = e.pointerId;
-      el.setPointerCapture(e.pointerId);
+      capture(el, e.pointerId);
       base.style.transition = "none";
       base.style.transform = "";
       const r = base.getBoundingClientRect();
@@ -1325,7 +1504,7 @@ export class TouchControls {
       e.preventDefault();
       if (finger !== undefined) return;
       finger = e.pointerId;
-      zone.setPointerCapture(e.pointerId);
+      capture(zone, e.pointerId);
       base.style.transform = "";
       base.classList.add("active");
       const r = base.getBoundingClientRect();
@@ -1432,8 +1611,16 @@ export class TouchControls {
   /** Typed keys, in order, each step after the last (shift, key down, key up). */
   private typing: Promise<void> = Promise.resolve();
   private typeKey(code: string, shift: boolean) {
+    // (A step that throws is logged, and the next still comes: issue 966.)
+    const run = (fn: () => void) => {
+      try {
+        fn();
+      } catch (e) {
+        console.error(`soft keyboard: ${e}`);
+      }
+    };
     const step = (fn: () => void, ms: number) =>
-      (this.typing = this.typing.then(() => new Promise((ok) => setTimeout(() => (fn(), ok()), ms))));
+      (this.typing = this.typing.then(() => new Promise((ok) => setTimeout(() => (run(fn), ok()), ms))));
     if (shift) step(() => this.sink.key("ShiftLeft", true), 0);
     step(() => this.sink.key(code, true), 10);
     step(() => this.sink.key(code, false), 20);
@@ -1455,7 +1642,9 @@ export class TouchControls {
     const id = "key" in action ? action.key : "mouse" in action ? `mouse${action.mouse}` : "";
     const before = id ? this.pendingAct.get(id) : undefined;
     const gen = this.actGen;
-    if (before) return this.chainAct(id, before.then(() => (down && gen !== this.actGen ? undefined : this.step(action, down, id))));
+    // (A step queued from before everything was let go (releaseAll) is dropped: a press would
+    // hold what was let go, a release would let go of a hold made since, issue 968.)
+    if (before) return this.chainAct(id, before.then(() => (gen !== this.actGen ? undefined : this.step(action, down, id))));
     const later = this.step(action, down, id);
     if (later) this.chainAct(id, later);
   }
@@ -1477,7 +1666,12 @@ export class TouchControls {
       const least = Math.max(MIN_PRESS_MS, this.layout.press ?? 0);
       const frame = this.pressedFrame.get(id) ?? 0;
       if (held < least || (framesShown() - frame < FRAMES && framesAwaited() && held < 2000)) {
-        return pressHeld(frame, at, least).then(() => this.apply(action, false, id));
+        // (Not once everything was let go meanwhile (releaseAll): this press was let go of
+        // then, and the button may be held again since, issue 968.)
+        const gen = this.actGen;
+        return pressHeld(frame, at, least).then(() => {
+          if (gen === this.actGen) this.apply(action, false, id);
+        });
       }
     }
     this.apply(action, down, id);
@@ -1541,7 +1735,7 @@ const SPECIAL_KEYS: Record<string, string> = {
 
 /** A character as a key on a US keyboard (KeyboardEvent.code) and whether Shift is held: the
  * program makes characters from keys and the Shift state (user32 char_for_key). */
-const UNSHIFTED = "`1234567890-=[]\;',./";
+const UNSHIFTED = "`1234567890-=[]\\;',./";
 const SHIFTED = "~!@#$%^&*()_+{}|:\"<>?";
 const CODES = ["Backquote", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0",
   "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash"];

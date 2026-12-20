@@ -40,14 +40,17 @@ fn by_lcid_exact(lcid: u32) -> Option<&'static Locale> {
 
 /// The locale an LCID names.
 // provenance: wine-informed dlls/kernelbase/locale.c NlsValidateLocale
-// Wine: dlls/kernelbase/locale.c NlsValidateLocale: LOCALE_NEUTRAL, LOCALE_USER_DEFAULT and
-// LOCALE_SYSTEM_DEFAULT are the user's/system's locale; a neutral language (SUBLANG_NEUTRAL) is
+// Wine: dlls/kernelbase/locale.c NlsValidateLocale: LOCALE_NEUTRAL, LOCALE_USER_DEFAULT,
+// LOCALE_SYSTEM_DEFAULT and LOCALE_CUSTOM_DEFAULT/UNSPECIFIED/UI_DEFAULT are the user's/system's
+// (UI) locale; a neutral language (SUBLANG_NEUTRAL) is
 // its default sublanguage's locale (recorded: GetLocaleInfo of 0x07 is de-DE's, of 0x09
 // en-US's); an LCID Wine doesn't know fails. Locales Wine knows but kernel32 doesn't carry fail
 // too, with a faked mark.
 pub fn by_lcid(lcid: u32) -> Option<&'static Locale> {
     let lcid = match lcid {
-        0 | 0x400 | 0x800 => LCID_DEFAULT,
+        // LOCALE_NEUTRAL, USER_DEFAULT, SYSTEM_DEFAULT, CUSTOM_DEFAULT, CUSTOM_UNSPECIFIED and
+        // CUSTOM_UI_DEFAULT: the one user/system/UI locale here (issue 1131).
+        0 | 0x400 | 0x800 | 0xc00 | 0x1000 | 0x1400 => LCID_DEFAULT,
         l => l,
     };
     if let Some(l) = by_lcid_exact(lcid) {
@@ -62,9 +65,16 @@ pub fn by_lcid(lcid: u32) -> Option<&'static Locale> {
     crate::faked::faked!(
         kind: "refuses",
         "kernel32",
-        "locales: an LCID other than en-US (0x409) and de-DE (0x407) (and their default/neutral aliases) is refused as invalid; Wine carries every locale"
+        "locales: an LCID other than de-DE, en-US, hi-IN, ja-JP, ka-GE, ru-RU and zh-CN (and their default/neutral aliases) is refused as invalid; Wine carries every locale"
     );
     None
+}
+
+/// The ANSI code page of a carried locale (its LOCALE_IDEFAULTANSICODEPAGE: 0 for a locale
+/// without one, such as hi-IN and ka-GE), None for an LCID kernel32 doesn't carry.
+pub fn ansi_code_page(lcid: u32) -> Option<u32> {
+    let loc = by_lcid(lcid)?;
+    row(loc, 0x1004).ok()?.num
 }
 
 /// The locale a name (LOCALE_SNAME, any case, '_' or '-') names.
@@ -84,7 +94,7 @@ fn by_name(name: &str) -> Option<&'static Locale> {
     crate::faked::faked!(
         kind: "refuses",
         "kernel32",
-        "locales: a locale name other than en-US/de-DE (a neutral name, the invariant \"\", any other locale) is refused for its data; Wine carries every locale"
+        "locales: a locale name other than de-DE, en-US, hi-IN, ja-JP, ka-GE, ru-RU and zh-CN (a neutral name, the invariant \"\", any other locale) is refused for its data; Wine carries every locale"
     );
     None
 }
@@ -341,7 +351,7 @@ fn enum_system_locales(ctx: &mut Context, proc_: u32, flags: u32, wide: bool) ->
     let flags = if flags == 0 { 2 } else { flags };
     crate::faked::faked!(
         "kernel32",
-        "EnumSystemLocales: only de-DE (00000407) and en-US (00000409) are enumerated, no alternate sorts; Wine lists every locale"
+        "EnumSystemLocales: only the carried locales (de-DE, en-US, hi-IN, ja-JP, ka-GE, ru-RU, zh-CN) are enumerated, no alternate sorts; Wine lists every locale"
     );
     if flags & 3 == 0 {
         return true;
@@ -439,7 +449,7 @@ pub fn LocaleNameToLCID(ctx: &mut Context, lpName: Ptr<u16>, dwFlags: u32) -> u3
     crate::faked::faked!(
         kind: "refuses",
         "kernel32",
-        "LocaleNameToLCID: a name other than en-US/de-DE (or en/de) gives 0; Wine knows every locale"
+        "LocaleNameToLCID: a name other than the carried locales (de-DE, en-US, hi-IN, ja-JP, ka-GE, ru-RU, zh-CN, or their languages) gives 0; Wine knows every locale"
     );
     set_last_error(ERROR_INVALID_PARAMETER);
     0

@@ -196,21 +196,33 @@ fn hex(b: &[u8]) -> String {
 
 // ---------------------------------------------------------------- replay
 
+/// The builtins the replay calls by name: winapi_facade's table (every crate's builtins) once its
+/// test sets it (set_builtin_table: the d3dx9_33 fixture), else the core's.
+static TABLE: std::sync::OnceLock<&'static [(&'static str, runtime::ContFn)]> =
+    std::sync::OnceLock::new();
+
+/// Replay with `table` (winapi_facade's BUILTIN_TABLE) instead of the core's.
+pub fn set_builtin_table(table: &'static [(&'static str, runtime::ContFn)]) {
+    let _ = TABLE.set(table);
+}
+
+fn table() -> &'static [(&'static str, runtime::ContFn)] {
+    TABLE.get().copied().unwrap_or(crate::BUILTIN_TABLE)
+}
+
 /// The builtin for "dll!Name" (or "dll!Interface::Method"). A COM method winapi keeps under
 /// another module (IDirectDraw4 lives in d3d6) is found by its "::Interface::Method" suffix.
 fn builtin(fn_key: &str) -> Option<runtime::ContFn> {
     let key = fn_key.replace('!', "::");
-    if let Ok(i) = crate::BUILTIN_TABLE.binary_search_by(|(k, _)| (*k).cmp(key.as_str())) {
-        return Some(crate::BUILTIN_TABLE[i].1);
+    if let Ok(i) = table().binary_search_by(|(k, _)| (*k).cmp(key.as_str())) {
+        return Some(table()[i].1);
     }
     let method = fn_key.split_once('!')?.1;
     if !method.contains("::") {
         return None;
     }
     let suffix = format!("::{method}");
-    let mut hits = crate::BUILTIN_TABLE
-        .iter()
-        .filter(|(k, _)| k.ends_with(&suffix));
+    let mut hits = table().iter().filter(|(k, _)| k.ends_with(&suffix));
     match (hits.next(), hits.next()) {
         (Some((_, f)), None) => Some(*f),
         _ => None,
@@ -825,7 +837,7 @@ fn run_fixture(dll: &str, text: &str) {
         // COM objects' vtables are built from the DLL's exports (com::new_object): give every
         // builtin an address, as a program's layout does. The harness calls methods by name, so
         // these addresses are never jumped to.
-        for (i, (key, _)) in crate::BUILTIN_TABLE.iter().enumerate() {
+        for (i, (key, _)) in table().iter().enumerate() {
             if let Some((module, name)) = key.split_once("::") {
                 crate::kernel32::register_export(module, name, 0xF000_0000 + 4 * i as u32);
             }
@@ -862,6 +874,7 @@ fn run_fixture(dll: &str, text: &str) {
             .or_default()
             .extend(d.iter().map(|d| compared(d).to_string()));
     }
+    require_replayed(dll, ran, &pending);
     let v = judge(KNOWN, dll, &ran_calls, &all_calls);
     println!(
         "wtrace {dll}: {ran} calls replayed, {} differences from Wine ({} known), pending (not implemented): {:?}",
@@ -918,13 +931,26 @@ fn guest_str(ctx: &mut Context, at: u32, s: &str) -> u32 {
     at
 }
 
+/// A setup name the oracle recorded as its bytes decoded as Latin-1 (tools/wtrace/seqs.py), back
+/// to those bytes, with a NUL, at `at` (an ANSI name for the A functions: "Uvwxy\u{d9}" is the
+/// byte 0xD9, not its UTF-8).
+fn guest_latin1(ctx: &mut Context, at: u32, s: &str) -> u32 {
+    for (k, c) in s.chars().chain(['\0']).enumerate() {
+        ctx.memory
+            .write::<u8>(at + k as u32, u8::try_from(u32::from(c)).unwrap_or(b'?'));
+    }
+    at
+}
+
 /// A sequence's setup, as the oracle driver makes it: files in a fresh current directory and keys
 /// and values under a fresh HKCU\Software\wtrace\s<n> (made through our own advapi32, as the
 /// driver makes Wine's through Wine's). None: something couldn't be made (the sequence is pending).
 fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> Option<u32> {
     let dir = base.join(format!("s{n}"));
     std::fs::create_dir_all(&dir).ok()?;
-    host::fs::set_current_dir(&dir).ok()?;
+    // Through kernel32, so a sequence's relative paths use it even after an earlier one's
+    // SetCurrentDirectory set kernel32's current directory.
+    crate::kernel32::change_dir(&dir).ok()?;
     for f in setup.get("files").arr() {
         let path = dir.join(f.get("name").str());
         if matches!(f.get("dir"), J::Bool(true)) {
@@ -947,7 +973,7 @@ fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> 
     }
     let root = ctx.memory.read::<u32>(out);
     let make_key = |ctx: &mut Context, path: &str| -> Option<u32> {
-        let p = guest_str(ctx, 0x6000, path);
+        let p = guest_latin1(ctx, 0x6000, path);
         let r = call_builtin(
             ctx,
             "advapi32!RegCreateKeyExA",
@@ -960,7 +986,7 @@ fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> 
     }
     for v in setup.get("values").arr() {
         let key = make_key(ctx, v.get("key").str())?;
-        let name = guest_str(ctx, 0x6000, v.get("name").str());
+        let name = guest_latin1(ctx, 0x6000, v.get("name").str());
         let ty = v.get("type").num()? as u32;
         let data = value_data(ty, v.get("size").num()? as usize);
         for (k, &b) in data.iter().enumerate() {
@@ -1034,6 +1060,7 @@ fn run_seq_fixture(dll: &str, text: &str) {
         }
     }
     let _ = std::fs::remove_dir_all(&base);
+    require_replayed(&tag, ran, &pending);
     let v = judge(KNOWN, &tag, &ran_calls, &all_calls);
     println!(
         "wtrace {tag}: {seqs} sequences, {ran} calls replayed, {} differences from Wine ({} known), pending: {:?}",
@@ -1208,9 +1235,43 @@ fn report_stale(stale: &[String]) {
     }
 }
 
+/// Fixtures that replay no call today (issue 2341: ddraw's objects can't be made, the others'
+/// calls aren't builtins under the fixture's DLL name). Each fails once it replays one (then drop
+/// it here); the list only shrinks.
+const NOTHING_REPLAYED: &[&str] = &["ddraw", "ole32", "msvcr71", "d3dx9_33"];
+
+/// A fixture that replays no call checks nothing and would pass: every call pending (a builtin
+/// table without the DLL, as the core's lost comctl32 to winapi_misc, issue 2339) is a failure.
+fn require_replayed(dll: &str, ran: usize, pending: &std::collections::BTreeSet<String>) {
+    if NOTHING_REPLAYED.contains(&dll) {
+        assert!(
+            ran == 0,
+            "wtrace {dll}: {ran} calls replayed now: drop it from NOTHING_REPLAYED (issue 2341)"
+        );
+        return;
+    }
+    assert!(
+        ran > 0,
+        "wtrace {dll}: 0 calls replayed, so the fixture checks nothing (pending: {pending:?}); \
+         a builtin table without {dll}? (replay it where its crate's builtins are: set_builtin_table)"
+    );
+}
+
+#[test]
+#[should_panic(expected = "0 calls replayed")]
+fn zero_replayed_calls_fail() {
+    require_replayed("nosuchdll", 0, &["nosuchdll!Nope".to_string()].into());
+}
+
+#[test]
+#[should_panic(expected = "drop it from NOTHING_REPLAYED")]
+fn a_listed_fixture_that_replays_fails() {
+    require_replayed("ole32", 1, &Default::default());
+}
+
 /// Run a fixture's replay in its own process (the builtins' global state stays per fixture) and
 /// pass its stale-KNOWN report on (the child's output is otherwise dropped when it passes).
-fn replay_test(test: &str, dll: &str, text: &str) {
+pub fn replay_test(test: &str, dll: &str, text: &str) {
     replay_test_with(test, || run_fixture(dll, text));
 }
 
@@ -1250,15 +1311,6 @@ fn gdi32() {
         concat!(module_path!(), "::gdi32"),
         "gdi32",
         include_str!("../tests/wtrace/gdi32.json"),
-    );
-}
-
-#[test]
-fn comctl32() {
-    replay_test(
-        concat!(module_path!(), "::comctl32"),
-        "comctl32",
-        include_str!("../tests/wtrace/comctl32.json"),
     );
 }
 
@@ -1482,14 +1534,7 @@ fn winmm() {
     );
 }
 
-#[test]
-fn d3dx9_33() {
-    replay_test(
-        concat!(module_path!(), "::d3dx9_33"),
-        "d3dx9_33",
-        include_str!("../tests/wtrace/d3dx9_33.json"),
-    );
-}
+// d3dx9_33: winapi_facade (src/wtrace_replay.rs), whose table has d3dx9_27's builtins.
 
 #[test]
 fn msvcr71() {

@@ -106,7 +106,7 @@ fn types_w(ctx: &mut runtime::Context, ty: u32, s: &[u16]) -> Vec<u16> {
     get_w(ctx, BUF, s.len())
 }
 
-// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW
 #[test]
 fn get_string_type_w() {
     let mut ctx = context();
@@ -878,8 +878,7 @@ fn semaphores() {
 /// ntdll/tests/rtl.c:3044-3052 (test_RtlInitializeCriticalSectionEx): a fresh section has
 /// LockCount -1, RecursionCount 0, LockSemaphore NULL and SpinCount 0 (one processor);
 /// kernel32/tests/sync.c:2996-3004: it can be entered, and DeleteCriticalSection leaves
-/// DebugInfo NULL. (rtl.c's DebugInfo == ~0 check after initializing is left out: winapi's
-/// sections have no debug info marker, which programs don't read.)
+/// DebugInfo NULL; after initializing it is the no-debug-info marker ~0 (rtl.c).
 #[test]
 fn delete_critical_section() {
     let mut ctx = context();
@@ -888,6 +887,7 @@ fn delete_critical_section() {
         ctx.memory.write::<u32>(cs + 4 * i, 0x1111_1111);
     }
     assert!(InitializeCriticalSectionAndSpinCount(&mut ctx, cs, 4000));
+    assert_eq!(ctx.memory.read::<u32>(cs), u32::MAX); // DebugInfo
     assert_eq!(ctx.memory.read::<u32>(cs + 4), u32::MAX); // LockCount
     assert_eq!(ctx.memory.read::<u32>(cs + 8), 0); // RecursionCount
     assert_eq!(ctx.memory.read::<u32>(cs + 16), 0); // LockSemaphore
@@ -1193,10 +1193,7 @@ fn output_debug_string() {
 /// A fresh directory of the test's own (in the host's temporary directory), made the current
 /// one: relative Windows names resolve in it.
 fn own_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("winapi-k32cov-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    dir
+    super::test_tmpdir::fresh_dir(&format!("winapi-k32cov-{tag}"))
 }
 
 // ---- file.c test_CopyFileW (911-952)
@@ -1754,7 +1751,7 @@ fn file_attributes_and_information() {
 /// - SetThreadExecutionState starts at 7 and returns the previous state; a state with
 ///   ES_CONTINUOUS is kept against a call without it (Wine: ntdll/unix/system.c);
 /// - GetProfileIntA of a missing key is the default with the last error cleared; a missing
-///   private file leaves ERROR_FILE_NOT_FOUND; values parse as RtlUnicodeStringToInteger base 0.
+///   private file leaves ERROR_FILE_NOT_FOUND (its values: tests_profile_wine.rs).
 #[test]
 fn wtrace_0506_0508() {
     in_own_process(concat!(module_path!(), "::wtrace_0506_0508"), || {
@@ -1809,34 +1806,9 @@ fn wtrace_0506_0508() {
             assert_eq!(last_error(), err);
         }
     });
-    for (v, want) in [
-        ("-1", u32::MAX),
-        ("1", 1),
-        ("+1", 1),
-        ("4294967296", 0),
-        ("4294967297", 1),
-        ("-4294967297", u32::MAX),
-        ("42A94967297", 42),
-        ("B4294967297", 0),
-        ("0x1F", 31),
-        ("0b101", 5),
-        ("0o17", 15),
-        ("  12", 12),
-        ("\t7", 7),
-        ("", 9),
-        ("abc", 0),
-        ("0x", 0),
-        // PROFILE_CopyEntry: matching surrounding quotes go; a buffer of 30 keeps 29 units.
-        ("\"5\"", 5),
-        ("'0x10'", 16),
-        ("\"7", 0),
-        ("123456789012345678901234567891", 1849262357),
-    ] {
-        assert_eq!(profile_int(Some(v), 9) as u32, want, "{v:?}");
-    }
 }
 
-// provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output
 // ---- CompareString (Wine: dlls/kernel32/tests/locale.c, and a Wine 12 probe)
 
 const CSTR_LESS: i32 = 1;
@@ -2012,92 +1984,13 @@ fn lstrcmp_a() {
     assert_eq!(lstrcmpiA(&mut ctx, p(0x4200), p(0x4300)), -1);
 }
 
-/// tools/wineprobe/kernel32_comparestring.c (deusex-web): CompareStringW over every pair of
-/// 92 strings (testdata/comparestring.units: punctuation, case, accents and combining marks,
-/// ligatures and their expansions, digits, kana, hangul jamo, CJK, PUA, other scripts) for 10
-/// flag sets, and CompareStringA over every pair of single bytes 0x20-0xff for 2, recorded
-/// under Wine 12.0-rc1 by tools/wine_probe.py (testdata/comparestring.wine: its provenance
-/// lines, then '<' '=' '>' per pair).
-#[test]
-#[ignore = "superseded by ms_sort_tests::wine_matrix: Microsoft's NT table decides; each Wine difference is listed with its reason there (issue 0834)"]
-fn compare_string_wine_matrix() {
-    let mut ctx = context();
-    let units: Vec<Vec<u16>> = include_str!("testdata/comparestring.units")
-        .lines()
-        .map(|l| {
-            l.split_whitespace()
-                .map(|h| u16::from_str_radix(h, 16).unwrap())
-                .collect()
-        })
-        .collect();
-    assert_eq!(units.len(), 92);
-    let (pa, pb) = (0x4000u32, 0x4800u32);
-    let mut checked = 0;
-    let data = include_str!("testdata/comparestring.wine");
-    // Provenance (deusex-web tools/wine_probe.py's header): Wine 12.0-rc1, with its builtin
-    // kernelbase.dll (where CompareStringW lives) loaded.
-    let mut head = data.lines().take_while(|l| l.starts_with('#'));
-    assert_eq!(head.next(), Some("# wine: wine-12.0-rc1"));
-    assert!(
-        head.any(|l| l.starts_with("# kernelbase: ")
-            && l.contains("system32\\\\kernelbase.dll")
-            && l.ends_with(": builtin")),
-        "kernelbase.dll loaded as Wine 12's builtin"
-    );
-    for line in data.lines().filter(|l| !l.starts_with('#')) {
-        let mut f = line.splitn(3, ' ');
-        let (kind, flags, res) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
-        let flags = u32::from_str_radix(flags, 16).unwrap();
-        let mut res = res.bytes();
-        let want = |c: u8| match c {
-            b'<' => CSTR_LESS,
-            b'=' => CSTR_EQ,
-            b'>' => CSTR_GREATER,
-            _ => panic!("bad result {c}"),
-        };
-        if kind == "W" {
-            for a in &units {
-                for b in &units {
-                    let w = want(res.next().unwrap());
-                    put_w(&mut ctx, pa, a);
-                    put_w(&mut ctx, pb, b);
-                    let got = CompareStringW(
-                        &mut ctx,
-                        0x409,
-                        flags,
-                        Ptr::new(pa),
-                        a.len() as i32,
-                        Ptr::new(pb),
-                        b.len() as i32,
-                    );
-                    assert_eq!(got, w, "W flags {flags:x}: {a:04x?} vs {b:04x?}");
-                    checked += 1;
-                }
-            }
-        } else {
-            for i in 0x20u8..=0xff {
-                for j in 0x20u8..=0xff {
-                    let w = want(res.next().unwrap());
-                    put_a(&mut ctx, pa, &[i]);
-                    put_a(&mut ctx, pb, &[j]);
-                    let got =
-                        CompareStringA(&mut ctx, 0x409, flags, Ptr::new(pa), 1, Ptr::new(pb), 1);
-                    assert_eq!(got, w, "A flags {flags:x}: {i:02x} vs {j:02x}");
-                    checked += 1;
-                }
-            }
-        }
-        assert!(res.next().is_none());
-    }
-    assert_eq!(checked, 10 * 92 * 92 + 2 * 224 * 224);
-}
-
-// provenance: wine-data dlls/kernel32/tests/file.c test_CreateFile td[] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/file.c test_CreateFile td[]
 /// file.c test_CreateFile (4526-4650), the td[] loop: each disposition and access on a temp file
 /// GetTempFileNameA made; a handle without GENERIC_WRITE fails WriteFile with
 /// ERROR_ACCESS_DENIED (issue 0612: CREATE_NEW and OPEN_ALWAYS open the host file writable for
 /// GENERIC_READ). Rows 22, 23 and 26 (TRUNCATE_EXISTING without GENERIC_WRITE) are todo_wine
-/// in Wine 12: left out. SetFileTime's access checks are todo_wine too.
+/// in Wine 12 but are Windows' results (ERROR_INVALID_PARAMETER): kept, Microsoft wins.
+/// SetFileTime's access checks are todo_wine too.
 #[test]
 fn create_file_access_and_write() {
     in_own_process(
@@ -2144,8 +2037,11 @@ fn create_file_access_and_write() {
                 (4, R, 0, false),
                 (4, W, 0, false),
                 (4, R | W, 0, false),
+                (5, 0, 87, false),
+                (5, R, 87, false),
                 (5, W, 0, false),
                 (5, R | W, 0, false),
+                (5, 2, 87, false), // FILE_WRITE_DATA
             ];
             for (i, &(disp, access, error, clean_up)) in td.iter().enumerate() {
                 set_last_error(0xdeadbeef);

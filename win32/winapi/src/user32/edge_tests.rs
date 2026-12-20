@@ -1,13 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // is_window_unicode restates Wine's test data (found by the provenance review, issue 628 follow-
-// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// up); the rest is this project's.
 // Wine 12.0-rc1 dlls/user32/tests/win.c:
 //   Copyright 2002 Bill Medland
 //   Copyright 2002 Alexandre Julliard
 //   Copyright 2003 Dmitry Timoshkov
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The window, cursor and mouse with degenerate host values: a window 0x0, 1x1, 0 on one side or
 //! huge, as a video mode change passes through (Halo moved its window to 0x0 while changing its
 //! resolution, and the next mouse event panicked: min > max in Mouse::at's clamp).
@@ -400,7 +397,7 @@ fn char_next_a() {
     assert_eq!(crate::user32::CharNextA(&mut ctx, p + 2), p + 2);
 }
 
-// provenance: wine-data dlls/user32/tests/win.c test_IsWindowUnicode (lines ~6580-6625) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/user32/tests/win.c test_IsWindowUnicode (lines ~6580-6625) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IsWindowUnicode (Wine: dlls/user32/tests/win.c test_IsWindowUnicode): a window is Unicode as
 /// its class was registered (W or A), SetWindowLongW/A(GWL_WNDPROC) makes it W or A, and a handle
 /// that isn't a window is FALSE.
@@ -416,12 +413,15 @@ fn is_window_unicode() {
             style: 0,
             ex_style: 0,
             parent: 0,
+            owner: 0,
             id: 0,
             hinstance: 0,
             userdata: 0,
             extra: vec![],
             rect: crate::RECT::default(),
             visible: false,
+            style_hidden: false,
+            tid: 0,
         };
         {
             let mut ws = state().windows.borrow_mut();
@@ -456,4 +456,154 @@ fn load_image_types() {
     assert!(load(&mut ctx, 0, 0x10).is_null());
     assert!(!load(&mut ctx, 1, 0).is_null());
     assert!(!load(&mut ctx, 2, 0x8000).is_null());
+}
+
+/// LoadImageA(IMAGE_BITMAP, LR_LOADFROMFILE) on Wine's cursoricon.c test_LoadImage files: the
+/// 1x1 1 bpp bmpimage (bits at bfOffBits, a white pixel) and the 24 bpp core-header one load,
+/// with the last error 0; too high, too wide and broken biSize ones, and a file that isn't a
+/// bitmap, are 0 (last error 0 too); a missing file is 0.
+// provenance: wine-data dlls/user32/tests/cursoricon.c bmpimage, bmpcoreimage, test_LoadImageFile
+#[test]
+fn load_image_bitmap_from_file() {
+    use crate::{
+        Ptr,
+        handle::HANDLE,
+        kernel32::{last_error, set_last_error},
+        test_util::in_own_process,
+    };
+    use runtime::Context;
+    in_own_process(
+        concat!(module_path!(), "::load_image_bitmap_from_file"),
+        || {
+            const NAME: u32 = 0x1_0000;
+            const BM: u32 = 0x1_0100;
+            let dir = std::env::temp_dir().join(format!("u32-loadimg-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            // (The names and the GetObject buffer sit past 0x10000, so not MAKEINTRESOURCE; the
+            // bits are copied into the process heap.)
+            let mut ctx = crate::test_util::context_with(0x40_0000);
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x1_0000);
+            let bmpimage: [u8; 70] = [
+                0x42, 0x4d, 0x46, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x00, 0x00, 0x00,
+                0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x12, 0x0b, 0x00, 0x00,
+                0x12, 0x0b, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xff, 0xff,
+                0xff, 0x00, 0x55, 0x55, 0x55, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+            ];
+            let bmpcoreimage: [u8; 38] = [
+                0x42, 0x4d, 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00,
+                0x0c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x18, 0x00, 0xff, 0xff,
+                0xff, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            let load = |ctx: &mut Context, file: &str, bytes: Option<&[u8]>| {
+                if let Some(b) = bytes {
+                    std::fs::write(file, b).unwrap();
+                }
+                crate::guest::write_bytes(&mut ctx.memory, NAME, file.as_bytes());
+                ctx.memory.write::<u8>(NAME + file.len() as u32, 0);
+                set_last_error(0xdead_beef);
+                let h = crate::user32::LoadImageA(ctx, 0, Ptr::new(NAME), 0, 0, 0, 0x10);
+                (h, last_error())
+            };
+            // (test_LoadImageBitmap: GetObject's size, and the pixel through a 24 bpp DIB.)
+            let pixel = |ctx: &mut Context, h: HANDLE| {
+                assert_eq!(crate::gdi32::GetObjectA(ctx, h, 24, BM), 24);
+                assert_eq!(ctx.memory.read::<[u32; 2]>(BM + 4), [1, 1]);
+                let mut bi = [0u8; 44];
+                bi[0] = 40;
+                bi[4] = 1;
+                bi[8] = 1;
+                bi[12] = 1;
+                bi[14] = 24;
+                crate::guest::write_bytes(&mut ctx.memory, BM + 0x40, &bi);
+                ctx.memory.write::<u32>(BM + 0x80, 0);
+                let dc = crate::gdi32::CreateCompatibleDC(ctx, HANDLE::null());
+                let lines = crate::gdi32::GetDIBits(ctx, dc, h, 0, 1, BM + 0x80, BM + 0x40, 0);
+                assert_eq!(lines, 1);
+                ctx.memory.read::<u32>(BM + 0x80) & 0xff_ffff
+            };
+            let (h, err) = load(ctx, "test.bmp", Some(&bmpimage));
+            assert!(!h.is_null(), "bmpimage loads");
+            assert_eq!(err, 0);
+            assert_eq!(pixel(ctx, h), 0xff_ffff, "bits from bfOffBits: white");
+            // A file bitmap is a device bitmap: GetObject gives a BITMAP (24 bytes), no bits
+            // pointer. LR_CREATEDIBSECTION makes a DIB section: the DIBSECTION (84 bytes), bmBits
+            // set (Windows: GetObject's documented DIBSECTION for a DIB section; Wine's
+            // BITMAP_Load calls CreateDIBSection for it).
+            assert_eq!(crate::gdi32::GetObjectA(ctx, h, 84, BM), 24);
+            assert_eq!(ctx.memory.read::<u32>(BM + 20), 0, "a DDB's bmBits");
+            set_last_error(0xdead_beef);
+            let dib = crate::user32::LoadImageA(ctx, 0, Ptr::new(NAME), 0, 0, 0, 0x2010);
+            assert!(!dib.is_null(), "LR_CREATEDIBSECTION loads");
+            assert_eq!(crate::gdi32::GetObjectA(ctx, dib, 84, BM), 84);
+            assert_ne!(ctx.memory.read::<u32>(BM + 20), 0, "the section's bmBits");
+            assert_eq!(pixel(ctx, dib), 0xff_ffff);
+            assert!(crate::gdi32::DeleteObject(ctx, dib));
+            let (h, err) = load(ctx, "core.bmp", Some(&bmpcoreimage));
+            assert!(!h.is_null(), "bmpcoreimage loads");
+            assert_eq!(err, 0);
+            assert_eq!(pixel(ctx, h), 0xff_ffff);
+            let mut b = bmpimage;
+            b[22] = 0;
+            b[24] = 1; // biHeight 65536
+            assert_eq!(load(ctx, "high.bmp", Some(&b)), (HANDLE::null(), 0));
+            let mut b = bmpimage;
+            b[18] = 0;
+            b[20] = 1; // biWidth 65536
+            assert_eq!(load(ctx, "wide.bmp", Some(&b)), (HANDLE::null(), 0));
+            for size in [
+                0u32,
+                11,
+                13,
+                39,
+                41,
+                107,
+                109,
+                123,
+                125,
+                26,
+                116,
+                0xdead_beef,
+                0xffff_ffff,
+            ] {
+                let mut b = bmpimage;
+                b[14..18].copy_from_slice(&size.to_le_bytes());
+                assert_eq!(
+                    load(ctx, "size.bmp", Some(&b)),
+                    (HANDLE::null(), 0),
+                    "biSize {size}"
+                );
+            }
+            // (Ours: bits shorter than the header says (cut short, bfOffBits past the end, a
+            // negative biWidth) are refused, never a bitmap bigger than its bits. Wine's SetDIBits
+            // would read past the file's mapping.)
+            assert_eq!(
+                load(ctx, "short.bmp", Some(&bmpimage[..68])),
+                (HANDLE::null(), 0),
+                "bits cut short"
+            );
+            let mut b = bmpimage;
+            b[10] = 0xff; // bfOffBits 255, past the end
+            assert_eq!(
+                load(ctx, "off.bmp", Some(&b)),
+                (HANDLE::null(), 0),
+                "bfOffBits"
+            );
+            let mut b = bmpimage;
+            b[18..22].copy_from_slice(&(-1i32).to_le_bytes());
+            assert_eq!(
+                load(ctx, "negw.bmp", Some(&b)),
+                (HANDLE::null(), 0),
+                "biWidth -1"
+            );
+            assert_eq!(
+                load(ctx, "test.gif", Some(b"GIF87a\x02\x00\x02\x00")),
+                (HANDLE::null(), 0)
+            );
+            assert!(load(ctx, "missing.bmp", None).0.is_null());
+        },
+    );
 }

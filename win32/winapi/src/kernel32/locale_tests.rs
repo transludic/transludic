@@ -299,14 +299,27 @@ fn enum_system_locales() {
     });
     assert!(EnumSystemLocalesA(&mut ctx, CALLBACK_1, 2));
     let got = names.borrow().clone();
-    assert_eq!(got, ["00000407", "00000409"]);
+    // The carried locales in Wine 12's order (the probe's "EnumSystemLocalesA carried" line:
+    // each name's place in Wine's enumeration).
+    let carried = PROBE
+        .lines()
+        .find_map(|l| l.strip_prefix("EnumSystemLocalesA carried "))
+        .expect("carried line");
+    let mut wine_order: Vec<(u32, &str)> = carried
+        .split(' ')
+        .filter_map(|f| f.split_once('@'))
+        .map(|(n, at)| (at.parse().expect("place"), n))
+        .collect();
+    wine_order.sort();
+    let wine_names: Vec<&str> = wine_order.iter().map(|&(_, n)| n).collect();
+    assert_eq!(got, wine_names);
     let i407 = got.iter().position(|n| n == "00000407");
     let i409 = got.iter().position(|n| n == "00000409");
     assert_eq!(
         ((i407 < i409) as i32).to_string(),
         wine_field("EnumSystemLocalesA=1", "407before409 ")
     );
-    // Wine lists hundreds (count>100 1): only the carried two here, with a faked mark.
+    // Wine lists hundreds (count>100 1): only the carried ones here, with a faked mark.
     assert_eq!(wine_field("EnumSystemLocalesA=1", "count>100 "), "1");
     assert!(faked("faked", "kernel32", "EnumSystemLocales:"));
     // A callback returning FALSE stops the enumeration.

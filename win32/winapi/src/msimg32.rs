@@ -48,6 +48,12 @@ pub fn TransparentBlt(
     let src = src.bitmap().clone();
     let dst = dst.bitmap().clone();
     drop(state);
+    if crate::gdi32::draw_clip::DrawClip::of(hdcDest).is_set() {
+        crate::faked::faked!(
+            "msimg32",
+            "TransparentBlt on a DC with a clip region: drawn unclipped (Wine clips to it)"
+        );
+    }
     if dst.bit_count != 32 {
         // winapi's GDI draws into 32-bit bitmaps only (the window surface and the DIBs games
         // select); Wine would convert into any format. Refused, not silently skipped.
@@ -58,6 +64,16 @@ pub fn TransparentBlt(
         return false;
     }
     if wDest == 0 || hDest == 0 || wSrc == 0 || hSrc == 0 {
+        return true;
+    }
+    if src.pixels == 0 || dst.pixels == 0 {
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) or a new memory DC's 1x1
+        // default has no pixels here: never read or write guest address 0 (issue 1857). TRUE, as BitBlt's
+        // (Windows draws on the screen).
+        crate::faked::faked!(
+            "msimg32",
+            "TransparentBlt from or into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
         return true;
     }
     blit(
@@ -210,6 +226,12 @@ pub fn AlphaBlend(
     let src = src_dc.bitmap().clone();
     let dst = dst_dc.bitmap().clone();
     drop(state);
+    if crate::gdi32::draw_clip::DrawClip::of(hdcDest).is_set() {
+        crate::faked::faked!(
+            "msimg32",
+            "AlphaBlend on a DC with a clip region: drawn unclipped (Wine clips to it)"
+        );
+    }
     let past = |at: i32, len: i32, size: u32| {
         i64::from(len) > i64::from(size).saturating_sub(i64::from(at))
     };
@@ -248,6 +270,15 @@ pub fn AlphaBlend(
         return false;
     }
     if wDest == 0 || hDest == 0 || wSrc == 0 || hSrc == 0 {
+        return true;
+    }
+    if src.pixels == 0 || dst.pixels == 0 {
+        // A screen DC's bitmap or a new memory DC's 1x1 default has no pixels here: never read
+        // or write guest address 0 (issue 1857). TRUE, as BitBlt's (Windows draws on the screen).
+        crate::faked::faked!(
+            "msimg32",
+            "AlphaBlend from or into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
         return true;
     }
     let cols = axis(xDest, wDest, dst.width, xSrc, wSrc);

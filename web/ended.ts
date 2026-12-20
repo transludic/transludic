@@ -41,7 +41,9 @@ export function showEnded(quit: boolean, detail?: string): void {
   button.textContent = quit ? "Play again" : "Reload";
   button.addEventListener("click", () => location.reload());
   dom.append(h2, p, button);
-  if (!quit && detail) {
+  // (A quit's report too: the exit code, the program's return addresses and its last window
+  // messages say who ended it, deusex-web issue 1858.)
+  if (detail) {
     const details = document.createElement("details");
     const summary = document.createElement("summary");
     summary.textContent = "Details";

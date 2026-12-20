@@ -22,9 +22,11 @@
 
 pub(crate) mod bios;
 mod dpmi;
+mod exc;
 pub(crate) mod files;
 mod fm;
 pub(crate) mod hw;
+pub(crate) mod idle;
 pub(crate) mod int21;
 mod opl3;
 mod pace;
@@ -45,6 +47,20 @@ pub const SEL_CODE: u16 = 0x170;
 pub const SEL_DATA: u16 = 0x178;
 pub const SEL_PSP: u16 = 0x24;
 pub const SEL_ENV: u16 = 0x2c;
+/// The BIOS data area (real-mode segment 0040h, linear 400h) at selector 0040h, as DOS/4GW
+/// and Windows' DPMI host (its KERNEL exports the selector as __0040H) give it: code written
+/// for real mode that loads 40h into a segment register keeps reading the BIOS data area. The
+/// IHNM demo's retrace wait (4299fdh) loads DS=40h and reads the CRTC port at 40h:63h; with
+/// base 0 it read the IVT and spun on a port no device answers. Below the first selector DPMI
+/// 0000h hands out, so never allocated.
+pub const SEL_BIOS_DATA: u16 = 0x40;
+/// The host's locked stack for hardware interrupts (ISR_STACK): base 0 like SEL_DATA, but a
+/// selector of its own. DPMI 0.9 ("Hardware Interrupts"): the host switches to a locked stack
+/// it provides, so a handler sees an SS that isn't the program's. Watcom's stack check
+/// (__CHK) relies on that: it reports "Stack Overflow!" only when SS is the program's own and
+/// ESP is below the program's stack (X-COM's timer handler, issue 1503). Below the first
+/// selector DPMI 0000h hands out, so never allocated.
+pub const SEL_ISR_STACK: u16 = 0x180;
 
 /// Real-mode memory.
 const PSP: u32 = 0x1000;
@@ -61,14 +77,29 @@ const ISR_STACK: (u32, u32) = (0x4000, 0xf000);
 const DOS_GUARD: u32 = 0x1000;
 /// The extended-memory heap (DPMI 0501h): from here to HEAP_MAX (capped by the guest size).
 /// The VBE framebuffer follows (vga::LFB_BASE).
-const HEAP_START: u32 = 0x80_0000;
+pub(crate) const HEAP_START: u32 = 0x80_0000;
 const HEAP_MAX: u32 = vga::LFB_BASE;
 
 /// Where translated code jumps to call a default ("BIOS") interrupt handler: a vector the
-/// program never set, but chained to (Watcom's _chain_intr) or saved and restored.
-pub const DEFAULT_HANDLER: u32 = 0xffff_fe00;
+/// program never set, but chained to (Watcom's _chain_intr) or saved and restored. Inside the
+/// guest (unused BIOS ROM space, F000:F000h, well below the real-mode stubs at F000:FE00h and
+/// their scratch stack just under them), because programs read the code a vector points at:
+/// I Have No Mouth's mouse check reads the first byte of vector 33h's handler and takes an
+/// IRET (CFh) for "no driver" (issue 1575; at 0xFFFFFE00 that read trapped on the web, past
+/// the guest). setup_bios puts DEFAULT_CODE there.
+pub const DEFAULT_HANDLER: u32 = 0x000f_f000;
 /// The default handler of IRQ0, which counts the BIOS ticks.
-pub const DEFAULT_TIMER: u32 = 0xffff_fe10;
+pub const DEFAULT_TIMER: u32 = 0x000f_f010;
+/// The host's default processor exception handler (DPMI 0202h for an exception no 0203h set):
+/// a program's handler that doesn't handle the exception chains here (exc.rs; issue 1535). Under
+/// 1 MB beside the others, for the same reason: a program may read the code 0202h points at.
+pub const DEFAULT_EXCEPTION: u32 = 0x000f_f020;
+/// The bytes at DEFAULT_HANDLER, DEFAULT_TIMER and DEFAULT_EXCEPTION. Never executed (the
+/// addresses are dispatch keys for default_handler, default_timer and default_exception); a
+/// program that looks sees a handler that isn't a bare IRET, as a DPMI host's default handlers,
+/// which reflect the interrupt to real mode (DPMI 0.9 spec, "Interrupts"), aren't. UD2 (0F 0B;
+/// Intel SDM vol. 2) in case anything ever does run them as code.
+pub const DEFAULT_CODE: [u8; 2] = [0x0f, 0x0b];
 
 static STATE: LazyLock<SingleThreader<RefCell<State>>> =
     LazyLock::new(|| SingleThreader::new(RefCell::new(State::new())));
@@ -80,8 +111,16 @@ pub fn state() -> RefMut<'static, State> {
 pub struct State {
     /// Protected-mode interrupt vectors (selector, offset).
     pub pm_vectors: Vec<(u16, u32)>,
+    /// Processor exception handlers (selector, offset) set with DPMI 0203h, exceptions
+    /// 00h-1Fh; None: the host's default (exc.rs).
+    pub exc_handlers: [Option<(u16, u32)>; 32],
+    /// Set by default_exception: the program's exception handler chained to the host's default.
+    pub exc_unhandled: bool,
     pub dos_mem: dpmi::Arena,
     pub heap: dpmi::Arena,
+    /// Where the program's objects end (page-aligned): its flat block (int 21h 4Ah on its
+    /// data selector) is always at least this large.
+    pub prog_top: u32,
     pub selectors: dpmi::Selectors,
     pub files: files::Files,
     pub hw: hw::Hardware,
@@ -104,12 +143,22 @@ pub struct State {
     pub tick_adjust: i64,
     /// int 21h 3701h: the switch character.
     pub switchar: u8,
+    /// int 21h 01h/06h/07h/08h: an extended key's scan code, which the next call returns
+    /// after this one returned 00h (RBIL INT 21/AH=07h; issue 887).
+    pub pending_scan: Option<u8>,
+    /// DPMI 0100h's conventional memory blocks: base -> their selector (freed with the block
+    /// by 0101h, or by int 21h 49h through DPMI 0300h).
+    pub dos_block_sels: std::collections::HashMap<u32, u16>,
+    /// int 1Ah 00h: the tick count it last returned (midnight is where it wraps).
+    pub last_1a_ticks: Option<u32>,
 }
 
 impl State {
     fn new() -> Self {
         let heap_end = heap_end();
         State {
+            exc_handlers: [None; 32],
+            exc_unhandled: false,
             pm_vectors: (0..256)
                 .map(|n| {
                     (
@@ -124,6 +173,7 @@ impl State {
                 .collect(),
             dos_mem: dpmi::Arena::new(DOS_ARENA.0, DOS_ARENA.1, 16, DOS_GUARD),
             heap: dpmi::Arena::new(HEAP_START, heap_end, 0x1000, 0),
+            prog_top: 0,
             selectors: dpmi::Selectors::new(),
             files: files::Files::new(),
             hw: hw::Hardware::default(),
@@ -138,12 +188,53 @@ impl State {
             phys_maps: Vec::new(),
             tick_adjust: 0,
             switchar: b'/',
+            pending_scan: None,
+            dos_block_sels: Default::default(),
+            last_1a_ticks: None,
         }
     }
 }
 
+/// The heap's end the guest allows (HEAP_MAX, under the guest's top MB).
 fn heap_end() -> u32 {
     HEAP_MAX.min(runtime::guest_size() as u32 - 0x10_0000)
+}
+
+/// The memory of the machine a DOS program runs on, in MB, unless THESEUS_DOS_RAM_MB says
+/// otherwise: an era-typical 16 MB (the Earthworm Jim demo's README: "8MB RAM (16 Mb RAM is
+/// preferred)"). A real DPMI host's pool is what the machine's memory leaves; a program that
+/// sizes itself from 0500h's free memory can break with more than its era had (issue 1860).
+pub(crate) const DEFAULT_RAM_MB: u32 = 16;
+
+/// The machine's memory in MB: `var` (THESEUS_DOS_RAM_MB) when it parses, else DEFAULT_RAM_MB.
+/// A value other than the default is logged once.
+pub(crate) fn ram_mb(var: Option<&str>) -> u32 {
+    let parsed = var.and_then(|v| v.trim().parse::<u32>().ok());
+    if let Some(mb) = parsed.filter(|&m| m != DEFAULT_RAM_MB) {
+        info_once(format!(
+            "dos: THESEUS_DOS_RAM_MB={mb}: the machine has {mb} MB"
+        ));
+    }
+    parsed.unwrap_or(DEFAULT_RAM_MB)
+}
+
+/// The machine's memory (THESEUS_DOS_RAM_MB, or the default).
+pub(crate) fn machine_ram_mb() -> u32 {
+    ram_mb(host::env_var("THESEUS_DOS_RAM_MB").as_deref())
+}
+
+/// The end of the extended-memory heap (DPMI 0501h, what 0500h reports free) starting at
+/// `start` for a program whose image ends at `image_top` on an `mb` MB machine: its extended
+/// memory, (mb - 1) MB (what CMOS reports: hw.rs), less what the image above the first MB
+/// takes, as DOS/4GW loads the image into extended memory and pools the rest; never past
+/// `guest_end` nor before `start`. Why a cap at all: the Earthworm Jim demo keeps 512 KB of
+/// 0500h's largest block for later and asks for the rest as 64 KB blocks that cost 68 KB each
+/// (0x11000), so with more than about 8.5 MB free (a 64 MB guest's 48 MB pool) the reserve is
+/// gone and a later 32 KB allocation fails ("ABNORMAL TERMINATION", issue 1860).
+pub(crate) fn pool_end(start: u32, image_top: u32, mb: u32, guest_end: u32) -> u32 {
+    let extended = mb.saturating_sub(1).saturating_mul(0x10_0000);
+    let pool = extended.saturating_sub(image_top.saturating_sub(0x10_0000));
+    start.saturating_add(pool).min(guest_end).max(start)
 }
 
 /// The extended-memory heap's range for a program whose objects end at `image_top`: from
@@ -213,9 +304,23 @@ fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
     setup_psp(memory, args, exe_path);
 }
 
+/// The bases of the fixed selectors that aren't flat: the PSP, the environment and the BIOS
+/// data area.
+pub(crate) fn set_fixed_bases() {
+    runtime::dos::set_seg_base(SEL_PSP, PSP);
+    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    runtime::dos::set_seg_base(SEL_BIOS_DATA, 0x400);
+}
+
 /// The BIOS's part of real-mode memory, the same for both layers: the IVT and the BIOS data
 /// area.
 pub(crate) fn setup_bios(memory: &mut Memory) {
+    // THESEUS_DOS_COUNTER_CURSOR=1: the program draws its cursor from the motion counters
+    // (Sam & Max, Fate of Atlantis), so a finger landing stages them (hw.rs counter_cursor).
+    // Read here, the set-up both loaders share (run_titled, and crate::load_path for a
+    // real-mode program: deusex-web issue 1691).
+    state().hw.counter_cursor =
+        host::env_var("THESEUS_DOS_COUNTER_CURSOR").is_some_and(|v| v == "1");
     // The IVT points each real-mode vector at an iret of its own in the BIOS area (F000:FE00h
     // + n). In a flat program no real-mode code runs, but DPMI 0301h/0302h calls to these
     // addresses run the vector's service (dpmi.rs real_mode_call); in a real-mode program
@@ -228,8 +333,16 @@ pub(crate) fn setup_bios(memory: &mut Memory) {
         memory.write::<u8>(seg as u32 * 16 + ofs as u32, 0xcf); // iret
     }
     memory.write::<u8>(0xfff53, 0xcf); // iret
+    // The flat layer's default protected-mode handlers (DEFAULT_HANDLER).
+    for at in [DEFAULT_HANDLER, DEFAULT_TIMER, DEFAULT_EXCEPTION] {
+        for (i, &b) in DEFAULT_CODE.iter().enumerate() {
+            memory.write::<u8>(at.wrapping_add(i as u32), b);
+        }
+    }
     // BIOS data area.
-    memory.write::<u16>(0x410, 0x0021); // equipment: 80x25 color, FPU
+    // Equipment (RBIL MEM 0040h:0010h): bit 0 a floppy, bit 1 a math coprocessor (DPMI 0E00h
+    // reports a 387 too; issue 1730), bits 5-4 10b an 80x25 color display.
+    memory.write::<u16>(0x410, 0x0023);
     memory.write::<u16>(0x413, 640); // KB of conventional memory
     memory.write::<u8>(0x449, 3); // video mode
     memory.write::<u16>(0x44a, 80); // columns
@@ -300,11 +413,88 @@ fn default_handler(ctx: &mut Context) -> Cont {
     ctx.indirect32(eip)
 }
 
+/// The default exception handler's code (see DEFAULT_EXCEPTION): reached by a jump with the
+/// DPMI 0.9 4.5 frame on the stack (return EIP, return CS, error code, ...), either from the
+/// trampoline or from dispatch, whose run_builtin has already taken the return EIP and put its
+/// own marker in its place (as default_handler). Marks the exception unhandled and returns to
+/// the host (exc.rs deliver), the stack at the frame's error code.
+pub(crate) fn default_exception(ctx: &mut Context) -> Cont {
+    state().exc_unhandled = true;
+    let eip = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
+    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8); // return eip, return cs
+    ctx.indirect32(eip)
+}
+
 fn default_timer(ctx: &mut Context) -> Cont {
-    // The BIOS tick count at 0040:006c.
-    let t = ctx.memory.read::<u32>(0x46c);
-    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+    bios_tick(&mut ctx.memory);
+    user_tick(ctx, true);
     default_handler(ctx)
+}
+
+/// The BIOS timer interrupt's count (RBIL INT 08): the tick count at 0040:006Ch goes up by
+/// one; at 1800B0h (24 hours) it starts again at 0 and the midnight flag at 0040:0070h is set.
+pub fn bios_tick(memory: &mut Memory) {
+    let t = memory.read::<u32>(0x46c).wrapping_add(1);
+    if t >= 0x18_00b0 {
+        memory.write::<u32>(0x46c, 0);
+        memory.write::<u8>(0x470, 1);
+    } else {
+        memory.write::<u32>(0x46c, t);
+    }
+}
+
+/// The BIOS timer interrupt's call of the user timer tick, int 1Ch (RBIL INT 08, INT 1C),
+/// after the count (issue 885): a flat program's protected-mode handler, if it installed one
+/// (DOS/4GW passes int 1Ch up to protected mode); else a real-mode handler in the IVT: the
+/// program's code, run in the interpreter (issue 1721), or one of its DPMI 0303h callbacks
+/// (whose procedure is protected-mode code); else the BIOS's iret.
+///
+/// `chained`: reached inside an interrupt handler (the program's int 08h handler chaining to
+/// the default timer, or DPMI 0300h's int 08h), whose stack may be its own: the 1Ch handler
+/// runs on the current stack, the registers saved around it. Otherwise (the IRQ itself) it
+/// runs as a hardware interrupt, on the host's interrupt stack.
+pub(super) fn user_tick(ctx: &mut Context, chained: bool) {
+    static UNRUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let user = (ctx.memory.read::<u16>(0x72), ctx.memory.read::<u16>(0x70)); // IVT[1Ch]
+    let real = user != bios_vector(0x1c);
+    let handler = state().pm_vectors.get(0x1c).map(|v| v.1);
+    if let Some(h) = handler.filter(|&h| h != DEFAULT_HANDLER && h != DEFAULT_TIMER) {
+        tick_call(ctx, chained, |ctx, hw| call_handler(ctx, h, hw));
+        // DOS/4GW passes 1Ch to the protected-mode handler; a real-mode one is reached only if
+        // that chains down to it, which a flat program can't do here.
+        if real && !UNRUN.swap(true, Ordering::Relaxed) {
+            todo_once(format!(
+                "int 1Ch: a protected-mode handler ran; the real-mode one at {:04x}:{:04x} isn't run",
+                user.0, user.1
+            ));
+        }
+        return;
+    }
+    if !real || dpmi::reflect_irq(ctx, 0x1c) {
+        return;
+    }
+    if !tick_call(ctx, chained, |ctx, hw| dpmi::run_callback(ctx, user, hw))
+        && !UNRUN.swap(true, Ordering::Relaxed)
+    {
+        todo_once(format!(
+            "int 1Ch: the real-mode handler {:04x}:{:04x} didn't run",
+            user.0, user.1
+        ));
+    }
+}
+
+/// Run `f` (a handler call, told whether it is a hardware interrupt's) for user_tick.
+fn tick_call<R>(ctx: &mut Context, chained: bool, f: impl FnOnce(&mut Context, bool) -> R) -> R {
+    if !chained {
+        return f(ctx, true);
+    }
+    let saved = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.fpu);
+    let saved_if = runtime::dos::interrupts_enabled();
+    runtime::dos::set_if(false);
+    let r = f(ctx, false);
+    (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.fpu) = saved;
+    runtime::dos::set_if(saved_if);
+    r
 }
 
 /// Run a translated flat DOS program. `exe_path` is its DOS path (for the environment block);
@@ -318,6 +508,8 @@ pub fn run(exe: &'static EXEData, exe_path: &str) {
 /// program's name).
 pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     host::init();
+    #[cfg(not(test))]
+    crate::install_panic_report();
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
     #[cfg(not(target_family = "wasm"))]
@@ -380,24 +572,34 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         .unwrap_or(0);
     memory.write::<u32>(PSP + 0x5c, top);
     // The heap starts above the image (objects and BSS), which may reach past HEAP_START.
-    let (heap_start, heap_end) = heap_range(top, heap_end());
-    state().heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+    let (heap_start, guest_end) = heap_range(top, heap_end());
+    let heap_end = pool_end(heap_start, top, machine_ram_mb(), guest_end);
+    {
+        let mut st = state();
+        st.heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
+        st.prog_top = top.checked_next_multiple_of(0x1000).unwrap_or(heap_end);
+    }
     log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
-    runtime::dos::set_seg_base(SEL_PSP, PSP);
-    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    set_fixed_bases();
     runtime::dos::set_hooks(runtime::dos::Hooks {
         int: interrupt,
         port_in: hw::port_in,
         port_out: hw::port_out,
     });
+    runtime::set_divide_error_hook(exc::divide_error);
 
     let mut blocks: Vec<(u32, runtime::ContFn)> = exe.blocks.to_vec();
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
     blocks.push((DEFAULT_HANDLER, default_handler));
     blocks.push((DEFAULT_TIMER, default_timer));
+    blocks.push((DEFAULT_EXCEPTION, default_exception));
     blocks.sort_by_key(|(a, _)| *a);
     let blocks: &'static [(u32, runtime::ContFn)] = Box::leak(blocks.into_boxed_slice());
+    // Nothing is laid out past the image, the heap and the VBE framebuffer: accesses there log
+    // natively what traps on the web (64 KB on, for reads that run a little past a block's end).
+    let layout_top = top.max(heap_end).max(vga::LFB_BASE + vga::VRAM);
+    crate::guard::install(&memory, layout_top.saturating_add(0x1_0000), blocks);
 
     let mut ctx = Context {
         cpu: CPU::default(),
@@ -429,6 +631,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         Cont(f, addr) if addr != 0 => Cont(f, addr),
         c => c,
     };
+    crate::guard::set_regs(&ctx.cpu.regs);
     ctx.call32_x86(entry, vec![]);
     let code = state().exit_code.unwrap_or(0);
     crate::services::flush();
@@ -476,16 +679,23 @@ pub fn exit(code: u8) -> ! {
     #[cfg(all(not(target_family = "wasm"), not(test)))]
     std::process::exit(code as i32);
     #[cfg(all(target_family = "wasm", not(test)))]
-    {
-        // The page shows "the game has ended" for an exit, and "stopped unexpectedly" for the
-        // trap a bare panic would look like (web/ended.ts): say which first.
-        report_exit(code);
-        panic!("program exited with code {code}");
-    }
+    end_web_run(code, std::process::exit);
+}
+
+/// The web build's end of the run after an exit. The page shows "the game has ended" for an
+/// exit, and "stopped unexpectedly" for the trap a bare panic would look like (web/ended.ts):
+/// say which first, then stop the way Win32's ExitProcess does (kernel32/process.rs),
+/// `std::process::exit`, a silent trap. Not a panic: its "panicked at ..." console line read as
+/// a crash to every log scanner (issue 2184: chaos failed Earthworm Jim's own quit as a panic).
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+fn end_web_run(code: u8, stop: fn(i32) -> !) -> ! {
+    report_exit(code);
+    stop(i32::from(code))
 }
 
 /// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
 pub fn report_exit(code: u8) {
+    crate::note_ended();
     host::report(
         "fail",
         &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"),
@@ -495,6 +705,7 @@ pub fn report_exit(code: u8) {
 /// `int n` from translated code.
 fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
     crate::services::note_int(n, ctx.cpu.regs.get_ax());
+    idle::io();
     if stats::on() {
         match n {
             0x1a => stats::count(stats::Stat::Int1a),
@@ -513,6 +724,14 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
         0x33 => bios::int33(ctx),
         0x2f => bios::int2f(ctx),
         0x15 => bios::int15(ctx),
+        // DOS idle (RBIL INT 28): no TSR hooks it unless the program did; the program is idle.
+        0x28 if state()
+            .pm_vectors
+            .get(0x28)
+            .is_some_and(|v| v.1 == DEFAULT_HANDLER) =>
+        {
+            idle::poll(ctx, idle::Poll::Yield)
+        }
         // int 6 (RBIL INT 06: the CPU's invalid-opcode exception). An `int 6` instruction is a
         // software interrupt, not the exception: it runs the protected-mode handler the
         // program installed, else is reflected to real mode, whose vector 6 is the BIOS's
@@ -527,7 +746,11 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
                 ));
             }
         }
-        0x11 => ctx.cpu.regs.set_ax(0x0021),
+        // Equipment list (RBIL INT 11): the BIOS data area's word.
+        0x11 => {
+            let w = ctx.memory.read::<u16>(0x410);
+            ctx.cpu.regs.set_ax(w);
+        }
         0x12 => ctx.cpu.regs.set_ax(640),
         0x03 => {}
         // The user interrupts (RBIL INT 60h-67h, "reserved for user interrupt"): TSR drivers'
@@ -568,11 +791,24 @@ pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
 /// `call_handler` with the procedure's DS and ES (a real-mode callback's: DPMI 0.9 0303h gives
 /// it DS:ESI and ES:EDI as selector:offset).
 pub fn call_handler_with(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
-    watch_check(ctx, "before handler");
+    // The program's state when interrupted, for the watch line: only with THESEUS_WATCH.
+    let interrupted = watch_addr().map(|_| {
+        let r = &ctx.cpu.regs;
+        format!(
+            "{:x} ecx={:x} edx={:x} esi={:x} edi={:x} trail {:x?}",
+            ctx.cont_pc,
+            r.ecx,
+            r.edx,
+            r.esi,
+            r.edi,
+            stack_trail(ctx)
+        )
+    });
+    watch_check(ctx, "before handler", interrupted.as_deref());
     let outer = HANDLER_NOW.swap(handler, Ordering::Relaxed);
     call_handler_inner(ctx, handler, hw, ds_es);
     HANDLER_NOW.store(outer, Ordering::Relaxed);
-    watch_check(ctx, "in handler");
+    watch_check(ctx, "in handler", interrupted.as_deref());
 }
 
 fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
@@ -584,7 +820,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
     // ESP may not point at a stack at all (Build's slopevlin walks ESP through a table).
     if hw && !(ISR_STACK.0..ISR_STACK.1).contains(&ctx.cpu.regs.esp) {
         ctx.cpu.regs.esp = ISR_STACK.1;
-        ctx.cpu.regs.ss = SEL_DATA;
+        ctx.cpu.regs.ss = SEL_ISR_STACK;
     }
     let esp = ctx.cpu.regs.esp;
     ctx.push32(saved_flags.bits() & !0x200 | runtime::dos::if_bit());
@@ -629,6 +865,8 @@ fn serve_interrupts(ctx: &mut Context) {
     deliver_pending(ctx);
     if frames > 0 {
         pace::frames_done(ctx, frames);
+    } else {
+        pace::serve_owed(ctx);
     }
 }
 
@@ -684,10 +922,17 @@ pub fn deliver_pending(ctx: &mut Context) {
     if DELIVERING.swap(1, Ordering::Relaxed) != 0 {
         return;
     }
+    // Not the program's own time between its polls (idle.rs).
+    let started = host::host().time_ns();
     hw::poll_host(ctx);
     status_log(ctx);
     loop {
         if !runtime::dos::interrupts_enabled() {
+            break;
+        }
+        // Interpreted real-mode code (DPMI 0300h-0302h) keeps its own IF in its flags (cli/sti
+        // run in the interpreter).
+        if dpmi::in_real_code() && ctx.cpu.real_mode && ctx.cpu.flags.bits() & 0x200 == 0 {
             break;
         }
         let next = {
@@ -721,17 +966,42 @@ pub fn deliver_pending(ctx: &mut Context) {
         // The one difference between the layers: where the interrupt goes. A real-mode
         // program's handlers are in the IVT (crate::irq16); a flat program's are its
         // protected-mode vectors.
-        if ctx.cpu.real_mode {
+        // A flat program's real-mode code running in the interpreter (DPMI 0300h-0302h, a
+        // reflected IRQ) is interrupted the DPMI way: the protected-mode handler if the program
+        // installed one, otherwise its real-mode handler (DPMI 0.9, "Interrupts").
+        let in_rm_code = dpmi::in_real_code();
+        if ctx.cpu.real_mode && !in_rm_code {
             crate::irq16(ctx, vector);
+        } else if handler == DEFAULT_HANDLER {
+            dpmi::reflect_irq(ctx, vector);
+        } else if handler == DEFAULT_TIMER && dpmi::reflect_irq(ctx, vector) {
+            // No protected-mode IRQ0 handler, a real-mode one in the IVT: it ran (DPMI 0.9
+            // "Interrupts"; issue 1720), chaining to the BIOS's for the tick count if it does.
         } else {
+            // Protected mode for the handler: segment registers that are selectors (the real-
+            // mode code's paragraphs come back after it).
+            let rm = (ctx.cpu.regs, ctx.cpu.real_mode);
+            // Whatever service delivered this, the handler's registers aren't real-mode code's.
+            let regs_at = dpmi::pm_regs_begin();
+            if in_rm_code {
+                let r = &mut ctx.cpu.regs;
+                (r.cs, r.ds, r.es, r.fs, r.gs) = (SEL_CODE, SEL_DATA, SEL_DATA, SEL_DATA, SEL_DATA);
+                // The real-mode stack's offset may fall inside ISR_STACK: start at its top (no
+                // handler is running: in_irq).
+                (r.ss, r.esp) = (SEL_ISR_STACK, ISR_STACK.1);
+                ctx.cpu.real_mode = false;
+            }
             match handler {
                 DEFAULT_TIMER => {
-                    let t = ctx.memory.read::<u32>(0x46c);
-                    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+                    bios_tick(&mut ctx.memory);
+                    user_tick(ctx, false);
                 }
-                DEFAULT_HANDLER => {}
                 h => call_handler(ctx, h, true),
             }
+            if in_rm_code {
+                (ctx.cpu.regs, ctx.cpu.real_mode) = rm;
+            }
+            dpmi::pm_regs_end(regs_at);
         }
         let mut st = state();
         st.in_irq = false;
@@ -739,6 +1009,23 @@ pub fn deliver_pending(ctx: &mut Context) {
     }
     DELIVERING.store(0, Ordering::Relaxed);
     hw::update_ticker(&state().hw);
+    idle::exclude(host::host().time_ns().saturating_sub(started));
+}
+
+/// Hardware interrupts delivered so far (idle.rs halt).
+pub(crate) fn irqs_delivered() -> u32 {
+    IRQS.load(Ordering::Relaxed)
+}
+
+/// Whether deliver_pending is running (an interrupt handler or the host's work).
+pub(crate) fn delivering() -> bool {
+    DELIVERING.load(Ordering::Relaxed) != 0
+}
+
+/// Mark deliver_pending as running (svc_tests: code inside a reflected interrupt).
+#[cfg(test)]
+pub(crate) fn set_delivering(on: bool) {
+    DELIVERING.store(u32::from(on), Ordering::Relaxed);
 }
 
 /// THESEUS_WATCH=hex: a guest address whose u32 is checked at every interrupt (debugging).
@@ -747,15 +1034,18 @@ pub fn watch_addr() -> Option<u32> {
     *W.get_or_init(|| host::env_var("THESEUS_WATCH").and_then(|v| u32::from_str_radix(&v, 16).ok()))
 }
 
-fn watch_check(ctx: &Context, when: &str) {
+/// `interrupted`: the program's address when the handler was called (after it runs, cont_pc is
+/// the handler's).
+fn watch_check(ctx: &Context, when: &str, interrupted: Option<&str>) {
     static LAST: AtomicU32 = AtomicU32::new(0);
     if let Some(w) = watch_addr() {
         let v = ctx.memory.read::<u32>(w);
         let old = LAST.swap(v, Ordering::Relaxed);
         if v != old {
             log::warn!(
-                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x})",
-                ctx.cont_pc
+                "watch: [{w:x}] {old:x} -> {v:x} ({when}, at {:x}{})",
+                ctx.cont_pc,
+                interrupted.map_or(String::new(), |i| format!(", interrupted at {i}"))
             );
         }
     }
@@ -777,6 +1067,9 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
 
 #[cfg(test)]
 mod svc_tests;
+
+#[cfg(test)]
+mod tests_exit;
 
 #[cfg(test)]
 mod tests {
@@ -807,5 +1100,30 @@ mod tests {
         let mut a = dpmi::Arena::new(s, e, 0x1000, 0);
         assert_eq!(a.total(), 0);
         assert_eq!(a.alloc(1), None);
+    }
+
+    /// The machine's memory: 16 MB unless THESEUS_DOS_RAM_MB parses (issue 1860).
+    #[test]
+    fn ram_mb_default_and_override() {
+        assert_eq!(ram_mb(None), DEFAULT_RAM_MB);
+        assert_eq!(ram_mb(Some("x")), DEFAULT_RAM_MB);
+        assert_eq!(ram_mb(Some(" 32 ")), 32);
+    }
+
+    /// The pool is the machine's extended memory less the image above 1 MB (issue 1860): a
+    /// 16 MB machine and Earthworm Jim's image (to 0x484000) leave 11.5 MB from 8 MB; never
+    /// past the guest's limit nor before the start, whatever the sizes.
+    #[test]
+    fn pool_end_is_extended_memory_less_the_image() {
+        let guest = 0x380_0000;
+        assert_eq!(
+            pool_end(HEAP_START, 0x48_4000, 16, guest),
+            0x80_0000 + 0xf0_0000 - 0x38_4000
+        );
+        assert_eq!(pool_end(HEAP_START, 0x48_4000, 64, guest), guest);
+        assert_eq!(pool_end(HEAP_START, 0x48_4000, 0, guest), HEAP_START);
+        assert_eq!(pool_end(HEAP_START, 0x2000_0000, 16, guest), HEAP_START);
+        assert_eq!(pool_end(HEAP_START, 0, u32::MAX, guest), guest);
+        assert_eq!(pool_end(u32::MAX - 0x1000, 0, 16, u32::MAX), u32::MAX);
     }
 }

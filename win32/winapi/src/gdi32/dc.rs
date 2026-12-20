@@ -30,6 +30,9 @@ impl State {
     pub fn release_dc(&mut self, hdc: HDC) {
         let mut hwnd = 0;
         if let Some(dc) = self.dcs.remove(hdc) {
+            super::forget_dc_palette(hdc);
+            super::metafile::forget_meta_dc(hdc);
+            super::forget_dc_levels(hdc);
             hwnd = dc.hwnd;
             if !dc.own_bitmap.is_null() {
                 self.objects.remove(dc.own_bitmap);
@@ -67,6 +70,15 @@ pub struct DC {
     pub bitmap: (HBITMAP, Arc<Bitmap>),
     pub pen: (HPEN, Pen),
     rop2: R2,
+    /// SetPolyFillMode's mode (ALTERNATE or WINDING) and SetBrushOrgEx's brush origin. Nothing here
+    /// fills polygons or tiles hatched/pattern brushes yet, so they are only kept and answered.
+    /// Wine: dlls/win32u/dc.c set_initial_dc_state (ALTERNATE, 0,0).
+    pub(crate) poly_fill_mode: i32,
+    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE). Nothing draws arcs
+    /// yet, so it is only kept and answered. Wine: dlls/win32u/dc.c set_initial_dc_state
+    /// (AD_COUNTERCLOCKWISE).
+    pub(crate) arc_direction: i32,
+    pub(crate) brush_org: POINT,
     pub(crate) pos: POINT,
     /// The selected font (null: the stock SYSTEM_FONT, a DC's default), and it realised
     /// (text.rs realize), dropped when another is selected.
@@ -97,6 +109,108 @@ pub struct DC {
     /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, BLACKONWHITE).
     pub stretch_mode: i32,
+    /// The selected brush; null is the stock WHITE_BRUSH, a new DC's (Wine: dlls/win32u/dc.c
+    /// set_initial_dc_state, GetStockObject(WHITE_BRUSH)). PatBlt fills with it (fill.rs).
+    pub(crate) brush: HGDIOBJ,
+    /// SetBoundsRect's accumulated bounds (device units; bounds.rs) and whether drawing adds to
+    /// them. Wine: dlls/win32u/dc.c alloc_dc_ptr (reset_bounds, disabled).
+    pub(crate) bounds: crate::RECT,
+    pub(crate) bounds_enabled: bool,
+    /// A metafile DC's recorder (CreateMetaFile, CreateEnhMetaFile: metafile.rs); None for others.
+    pub(crate) meta: Option<Box<super::metafile::Recorder>>,
+    /// The states SaveDC kept, oldest first (`saved[n]` is the one level n + 1 saved).
+    pub(crate) saved: Vec<SavedState>,
+}
+
+/// What SaveDC keeps and RestoreDC brings back. Wine: dlls/win32u/dc.c NtGdiRestoreDC (the
+/// attributes, then the bitmap, brush, font and pen selected again). (The palette and the path
+/// aren't kept: SaveDC's faked! says so.)
+#[derive(Clone)]
+pub(crate) struct SavedState {
+    bitmap: (HBITMAP, Arc<Bitmap>),
+    pen: (HPEN, Pen),
+    rop2: R2,
+    poly_fill_mode: i32,
+    arc_direction: i32,
+    brush_org: POINT,
+    pos: POINT,
+    font: HGDIOBJ,
+    realized: Option<super::text::DcFont>,
+    text_color: u32,
+    bk_color: u32,
+    bk_mode: i32,
+    text_align: u32,
+    char_extra: i32,
+    break_extra: i32,
+    break_rem: i32,
+    mapping: super::Mapping,
+    stretch_mode: i32,
+    brush: HGDIOBJ,
+}
+
+impl DC {
+    /// SaveDC: the state the new level keeps.
+    pub(crate) fn save_state(&mut self) {
+        let s = SavedState {
+            bitmap: self.bitmap.clone(),
+            pen: self.pen.clone(),
+            rop2: self.rop2,
+            poly_fill_mode: self.poly_fill_mode,
+            arc_direction: self.arc_direction,
+            brush_org: self.brush_org,
+            pos: self.pos,
+            font: self.font,
+            realized: self.realized.clone(),
+            text_color: self.text_color,
+            bk_color: self.bk_color,
+            bk_mode: self.bk_mode,
+            text_align: self.text_align,
+            char_extra: self.char_extra,
+            break_extra: self.break_extra,
+            break_rem: self.break_rem,
+            mapping: self.mapping,
+            stretch_mode: self.stretch_mode,
+            brush: self.brush,
+        };
+        self.saved.push(s);
+    }
+
+    /// RestoreDC back to `level` (0: none left): the state level `level` + 1 saved comes back,
+    /// and the levels after it are gone. A saved bitmap, pen, brush or font that `live` says is
+    /// gone (deleted since SaveDC) isn't put back: the current one stays (Wine: dc.c
+    /// NtGdiRestoreDC selects the saved handles again, and selecting a deleted one fails).
+    pub(crate) fn restore_state(&mut self, level: usize, live: impl Fn(HGDIOBJ) -> bool) {
+        if let Some(s) = self.saved.get(level).cloned() {
+            if live(s.bitmap.0) {
+                self.bitmap = s.bitmap;
+            }
+            if live(s.pen.0) {
+                self.pen = s.pen;
+            }
+            self.rop2 = s.rop2;
+            self.poly_fill_mode = s.poly_fill_mode;
+            self.arc_direction = s.arc_direction;
+            self.brush_org = s.brush_org;
+            self.pos = s.pos;
+            if live(s.font) {
+                self.font = s.font;
+                self.realized = s.realized;
+            }
+            self.text_color = s.text_color;
+            self.bk_color = s.bk_color;
+            self.bk_mode = s.bk_mode;
+            self.text_align = s.text_align;
+            self.char_extra = s.char_extra;
+            self.break_extra = s.break_extra;
+            self.break_rem = s.break_rem;
+            self.mapping = s.mapping;
+            self.stretch_mode = s.stretch_mode;
+            if live(s.brush) {
+                self.brush = s.brush;
+            }
+        }
+        self.saved.truncate(level);
+    }
 }
 
 impl DC {
@@ -105,6 +219,9 @@ impl DC {
             bitmap: (hbitmap, bitmap),
             pen: (HPEN::null(), Pen(COLORREF::default())),
             rop2: R2::COPYPEN,
+            poly_fill_mode: ALTERNATE,
+            arc_direction: AD_COUNTERCLOCKWISE,
+            brush_org: POINT::default(),
             pos: POINT::default(),
             font: HGDIOBJ::null(),
             realized: None,
@@ -121,6 +238,11 @@ impl DC {
             display: false,
             miter_limit: 10.0,
             stretch_mode: super::BLACKONWHITE,
+            brush: HGDIOBJ::null(),
+            bounds: super::bounds::RESET_BOUNDS,
+            bounds_enabled: false,
+            meta: None,
+            saved: Vec::new(),
         }
     }
 
@@ -142,7 +264,10 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
         pixels: 0,
         bgrx: false,
         masks: crate::bitmap_format::MASKS_555,
+        bitfields: false,
         dib: false,
+        foreign_bits: false,
+        pitch: None,
     };
     let new_hdc = gdi32::lock().new_memory_dc(bitmap);
     if hdc.is_null() {
@@ -156,14 +281,36 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 
 /// Wine: dlls/gdi32/dc.c DeleteDC (get_dc_attr: an unknown DC is FALSE with
 /// ERROR_INVALID_HANDLE) and dlls/win32u/dc.c DC_DeleteObject. A window's DC (GetDC) goes too:
-/// win32u/dce.c delete_dce frees a cached DCE (only a CS_OWNDC/CS_CLASSDC one is refused, and
-/// ours are all cached).
+/// win32u/dce.c delete_dce frees a cached DCE; a CS_OWNDC/CS_CLASSDC one stays and DeleteDC is
+/// TRUE, a released cache DC is FALSE (DC_DeleteObject).
 #[win32_derive::dllexport]
-pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
-    if gdi32::lock().dcs.remove(hdc).is_none() {
+pub fn DeleteDC(ctx: &mut Context, hdc: HDC) -> bool {
+    // A window's own or class DC isn't deleted (TRUE), a released cache DC is no DC (FALSE),
+    // a cache one in use leaves user32's list (Wine: dlls/win32u/dc.c DC_DeleteObject).
+    if let Some(ret) = crate::user32::dce::delete_dce(hdc) {
+        return ret;
+    }
+    // A disk metafile DC's file is closed (Wine: METADC_DeleteDC -> metadc_free).
+    super::metafile_disk::forget(ctx, hdc);
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.remove(hdc) else {
+        drop(gdi);
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
+    };
+    // A memory DC's own 1x1 bitmap (Wine's is the stock DEFAULT_BITMAP, never freed) goes with
+    // it, as release_dc's does, unless another DC has it selected (issue 1002: each
+    // CreateCompatibleDC/DeleteDC pair left one).
+    super::forget_dc_palette(hdc); // (issue 1003)
+    super::forget_dc_levels(hdc);
+    let own = dc.own_bitmap;
+    if !own.is_null() && !gdi.dcs.iter().any(|(_, d)| d.bitmap.0 == own) {
+        gdi.objects.remove(own);
     }
+    drop(gdi);
+    // Wine: dc.c free_dc_ptr's GDI_dec_ref_count of its objects: deletions DeleteObject
+    // deferred while this DC had them selected happen now.
+    super::reap_deferred_deletes(ctx);
     true
 }
 
@@ -246,12 +393,131 @@ pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: Result<R2, u32>) -> i32 {
     std::mem::replace(&mut dc.rop2, rop2) as i32
 }
 
+/// Wine: dlls/gdi32/dc.c get_dc_attr: an unknown DC sets ERROR_INVALID_HANDLE.
+fn with_dc<T>(hdc: HDC, none: T, f: impl FnOnce(&mut DC) -> T) -> T {
+    let mut state = gdi32::lock();
+    match state.dcs.get_mut(hdc) {
+        Some(dc) => f(dc),
+        None => {
+            drop(state);
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            none
+        }
+    }
+}
+
+/// Wine: dlls/gdi32/dc.c GetROP2 (an unknown DC is 0).
+#[win32_derive::dllexport]
+pub fn GetROP2(_ctx: &mut Context, hdc: HDC) -> i32 {
+    with_dc(hdc, 0, |dc| dc.rop2 as i32)
+}
+
+pub const ALTERNATE: i32 = 1;
+pub const WINDING: i32 = 2;
+
+/// Wine: dlls/gdi32/dc.c GetPolyFillMode (an unknown DC is 0).
+#[win32_derive::dllexport]
+pub fn GetPolyFillMode(_ctx: &mut Context, hdc: HDC) -> i32 {
+    with_dc(hdc, 0, |dc| dc.poly_fill_mode)
+}
+
+/// Wine: dlls/gdi32/dc.c SetPolyFillMode: a mode outside 1..=POLYFILL_LAST (2) is 0 with
+/// ERROR_INVALID_PARAMETER; else the previous mode.
+#[win32_derive::dllexport]
+pub fn SetPolyFillMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
+    if !(ALTERNATE..=WINDING).contains(&mode) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    with_dc(hdc, 0, |dc| std::mem::replace(&mut dc.poly_fill_mode, mode))
+}
+
+pub const AD_COUNTERCLOCKWISE: i32 = 1;
+pub const AD_CLOCKWISE: i32 = 2;
+
+// provenance: wine-informed dlls/gdi32/dc.c GetArcDirection
+/// Wine: dlls/gdi32/dc.c GetArcDirection: the DC's direction; 0 for an unknown DC or a WMF one
+/// (get_dc_attr: ERROR_INVALID_HANDLE, it has no DC attributes).
+#[win32_derive::dllexport]
+pub fn GetArcDirection(_ctx: &mut Context, hdc: HDC) -> i32 {
+    arc_direction(hdc, None)
+}
+
+// provenance: wine-informed dlls/gdi32/dc.c SetArcDirection, dlls/gdi32/emfdc.c EMFDC_SetArcDirection
+/// Wine: dlls/gdi32/dc.c SetArcDirection: a direction other than AD_COUNTERCLOCKWISE or
+/// AD_CLOCKWISE is 0 with ERROR_INVALID_PARAMETER; an unknown or WMF DC 0 (as GetArcDirection);
+/// an EMF DC records EMR_SETARCDIRECTION first; the previous direction.
+#[win32_derive::dllexport]
+pub fn SetArcDirection(_ctx: &mut Context, hdc: HDC, dir: i32) -> i32 {
+    if dir != AD_COUNTERCLOCKWISE && dir != AD_CLOCKWISE {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    arc_direction(hdc, Some(dir))
+}
+
+fn arc_direction(hdc: HDC, set: Option<i32>) -> i32 {
+    use super::metafile as mf;
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if matches!(dc.meta.as_deref(), Some(mf::Recorder::Wmf { .. })) {
+        drop(gdi);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if let (Some(rec), Some(dir)) = (dc.meta.as_deref_mut(), set) {
+        rec.emf_record(mf::EMR_SETARCDIRECTION, &[dir as u32]);
+    }
+    match set {
+        Some(dir) => std::mem::replace(&mut dc.arc_direction, dir),
+        None => dc.arc_direction,
+    }
+}
+
+/// Wine: dlls/gdi32/dc.c GetBrushOrgEx (an unknown DC is FALSE). A null or unwritable
+/// pointer is FALSE here, where Wine would fault.
+#[win32_derive::dllexport]
+pub fn GetBrushOrgEx(ctx: &mut Context, hdc: HDC, lppt: Ptr<POINT>) -> bool {
+    let Some(org) = with_dc(hdc, None, |dc| Some(dc.brush_org)) else {
+        return false;
+    };
+    lppt.addr != 0 && lppt.write(&mut ctx.memory, org).is_some()
+}
+
+/// Wine: dlls/gdi32/dc.c SetBrushOrgEx: the old origin to *oldorg when given, an unknown DC
+/// is FALSE.
+#[win32_derive::dllexport]
+pub fn SetBrushOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, oldorg: Ptr<POINT>) -> bool {
+    let Some(old) = with_dc(hdc, None, |dc| {
+        Some(std::mem::replace(&mut dc.brush_org, POINT { x, y }))
+    }) else {
+        return false;
+    };
+    if oldorg.addr != 0 {
+        let _ = oldorg.write(&mut ctx.memory, old);
+    }
+    true
+}
+
+/// Wine: dlls/gdi32/dc.c GetCurrentPositionEx (an unknown DC is FALSE). A null or unwritable
+/// pointer is FALSE here, where Wine would fault.
+#[win32_derive::dllexport]
+pub fn GetCurrentPositionEx(ctx: &mut Context, hdc: HDC, lppt: Ptr<POINT>) -> bool {
+    let Some(pos) = with_dc(hdc, None, |dc| Some(dc.pos)) else {
+        return false;
+    };
+    lppt.addr != 0 && lppt.write(&mut ctx.memory, pos).is_some()
+}
+
 /// One pixel (R, G, B, A bytes) of a line in ROP2 mode `rop2`. The mode's number less one is
 /// its truth table over pen bit P and destination bit D (bit 2P+D): Wine's table of the 16
 /// ROP2s (dlls/win32u/dibdrv/objects.c, the comment above rop2_and_array, and
-/// calc_and_xor_masks). The alpha byte stays opaque, as COLORREF::to_pixel's.
+/// calc_and_xor_masks), applied to all four bytes, as to a 32-bit DIB's whole pixel value.
 // provenance: wine-data dlls/win32u/dibdrv/objects.c rop2_and_array, rop2_xor_array (the ROP2 truth table) (LGPL-2.1-or-later)
-fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+fn rop2_pixel_32(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     let t = (rop2 as u32).wrapping_sub(1) & 0xf;
     let bit = |p: u8, d: u8| -> u8 {
         let mut v = 0u8;
@@ -269,9 +535,15 @@ fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         }
         v
     };
-    let [pr, pg, pb, _] = pen;
-    let [dr, dg, db, _] = dst;
-    [bit(pr, dr), bit(pg, dg), bit(pb, db), 0xff]
+    let [pr, pg, pb, pa] = pen;
+    let [dr, dg, db, da] = dst;
+    [bit(pr, dr), bit(pg, dg), bit(pb, db), bit(pa, da)]
+}
+
+/// rop2_pixel_32 with the alpha byte kept opaque (a host surface's pixels, R, G, B, A).
+fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let [r, g, b, _] = rop2_pixel_32(rop2, pen, dst);
+    [r, g, b, 0xff]
 }
 
 /// The first `i` in `a..b` where `pred` holds, `b` if none: `pred` is false, then true, over the
@@ -389,27 +661,123 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
     }
 }
 
+/// LineTo's drawing into a bitmap other than a 32-bit top-down one: each point of the line
+/// (the end point not drawn) inside the bitmap and the DC's clip region set to the pen's pixel
+/// under the ROP2. Nothing for a bitmap without pixels (issue 1857) or a pen colour the bitmap
+/// can't hold (8 bits or fewer without a colour table).
+// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, get_pixel_color
+fn line_any_depth(
+    ctx: &mut Context,
+    hdc: HDC,
+    bitmap: &super::Bitmap,
+    (from, to): (POINT, POINT),
+    color: u32,
+    bk: u32,
+    rop2: u32,
+) {
+    if bitmap.pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return;
+    }
+    let Some(pixel) = super::fill::pixel_color(hdc, bitmap, color, bk, true) else {
+        crate::faked::faked!(
+            "gdi32",
+            "LineTo into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
+        );
+        return;
+    };
+    let (and, xor) = super::fill::rop2_masks(rop2, pixel);
+    let clip = super::draw_clip::DrawClip::of(hdc);
+    let (w, h) = (i64::from(bitmap.width), i64::from(bitmap.height));
+    for_each_line_point(from, to, w, h, |px, py| {
+        let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
+            return;
+        };
+        if clip.contains(px, py) {
+            let r = (px, py, px.saturating_add(1), py.saturating_add(1));
+            super::fill::solid_rect(&mut ctx.memory, bitmap, r, and, xor);
+        }
+    });
+}
+
 // provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
+    // A PS_NULL pen draws nothing (Wine: dlls/win32u/dibdrv/objects.c null_pen_lines); the
+    // bounds and the position still move. (Before the lock: logpen_of takes it.)
+    let pen = gdi32::lock().dcs.get(hdc).map(|dc| dc.pen.0);
+    let null_pen = pen
+        .and_then(super::pen::logpen_of)
+        .is_some_and(|l| l.style & 0xf == 5); // PS_NULL
     let mut state = gdi32::lock();
     // Wine: dlls/gdi32/painting.c LineTo (an unknown DC: FALSE).
     let Some(dc) = state.dcs.get_mut(hdc) else {
         return false;
     };
+    // Wine: dibdrv_LineTo adds the line's extent to the bounds (add_pen_lines_bounds) whatever
+    // the bitmap and pen, a NULL pen too.
+    let line = super::bounds::line_bounds(&[
+        dc.mapping.lp_to_dp(dc.pos),
+        dc.mapping.lp_to_dp(POINT { x, y }),
+    ]);
+    let bounds_on = dc.bounds_enabled;
+    if bounds_on {
+        drop(state);
+        super::bounds::add_clipped_bounds(hdc, line);
+        state = gdi32::lock();
+    }
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        return false;
+    };
+    if null_pen {
+        dc.pos = POINT { x, y };
+        return true;
+    }
     let bitmap = dc.bitmap().clone();
-    if !bitmap.is_simple() {
-        // Only 32-bit top-down bitmaps are drawn into; the pen position still moves.
+    if bitmap.pixels == 0 {
+        // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
         crate::faked::faked!(
             "gdi32",
-            "LineTo into a bitmap that isn't 32-bit top-down: nothing drawn"
+            "LineTo into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
         dc.pos = POINT { x, y };
+        return true;
+    }
+    if !bitmap.is_simple() {
+        // Other depths (and bottom-up 32 bits): the pen's pixel as Wine's dibdrv pens take it
+        // (dlls/win32u/dibdrv/objects.c get_pixel_color(..., TRUE): at 1 bpp, a colour that
+        // isn't exactly black or white is the entry the background colour isn't), mixed by the
+        // ROP2's masks (solid_pen_line, calc_and_xor_masks) one pixel at a time.
+        let (from, color, bk, rop2) = (dc.pos, dc.pen.1.0.0, dc.bk_color, dc.rop2);
+        dc.pos = POINT { x, y };
+        drop(state);
+        line_any_depth(
+            ctx,
+            hdc,
+            &bitmap,
+            (from, POINT { x, y }),
+            color,
+            bk,
+            rop2 as u32,
+        );
         return true;
     }
 
     // Every ROP2 mix, as Wine's dibdrv applies it (rop2_pixel); R2_NOP leaves the pixels.
     let (pen, rop2) = (dc.pen.1.0.to_pixel(), dc.rop2);
+    // A DIB section's pixels are B, G, R, X, the pen's X byte 0 (Wine: dibdrv rgb_to_pixel), and
+    // the mix applies to all 32 bits (issue 1001: the pen went in as R, G, B, A, red and blue
+    // swapped).
+    let bgrx = bitmap.bgrx;
+    let pen = if bgrx {
+        let [r, g, b, _] = pen;
+        [b, g, r, 0]
+    } else {
+        pen
+    };
     let from = dc.pos;
     dc.pos = POINT { x, y };
     // (Like Windows, the end point itself isn't drawn; points outside the bitmap are clipped.)
@@ -418,8 +786,18 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         bitmap.height as i64,
         bitmap.stride() as i64,
     );
+    drop(state);
+    // Wine: dibdrv_LineTo draws only the parts of the line in the DC's region (solid_pen_line's
+    // get_clipped_rects); the position moves either way.
+    let clip = super::draw_clip::DrawClip::of(hdc);
     let pixels = bitmap.pixels_mut(&mut ctx.memory);
     for_each_line_point(from, POINT { x, y }, w, h, |px, py| {
+        if !clip.contains(
+            i32::try_from(px).unwrap_or(i32::MAX),
+            i32::try_from(py).unwrap_or(i32::MAX),
+        ) {
+            return;
+        }
         let i = py
             .saturating_mul(stride)
             .saturating_add(px.saturating_mul(4));
@@ -429,7 +807,11 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             .and_then(|p| p.get_mut(..4))
             .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
         {
-            *dst = rop2_pixel(rop2, pen, *dst);
+            *dst = if bgrx {
+                rop2_pixel_32(rop2, pen, *dst)
+            } else {
+                rop2_pixel(rop2, pen, *dst)
+            };
         }
     });
     true
@@ -451,14 +833,123 @@ pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -
 }
 
 #[win32_derive::dllexport]
-pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, _l: u32 /* DC_LAYOUT */) -> u32 {
+pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
+    const LAYOUT_RTL: u32 = 1;
+    if l & LAYOUT_RTL != 0 {
+        // (Issue 1015: ignored silently.)
+        crate::faked::faked!("gdi32", "SetLayout(LAYOUT_RTL): drawing isn't mirrored");
+    }
     0 // the previous layout: left to right
 }
 
+// provenance: wine-informed dlls/gdi32/dc.c SetPixelV
+/// Wine: dlls/gdi32/dc.c SetPixelV: SetPixel, TRUE unless it answered CLR_INVALID.
 #[win32_derive::dllexport]
-pub fn SetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _color: COLORREF) -> COLORREF {
-    log::warn!("SetPixel: not drawn");
-    _color
+pub fn SetPixelV(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> bool {
+    SetPixel(ctx, hdc, x, y, color).0 != 0xffff_ffff
+}
+
+// provenance: wine-informed dlls/win32u/painting.c NtGdiSetPixel, dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel
+/// Wine: dlls/win32u/painting.c NtGdiSetPixel (an unknown DC is CLR_INVALID) and
+/// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel, at every DIB depth: the point goes through the
+/// DC's mapping (lp_to_dp); its 1x1 rectangle joins the bounds (add_clipped_bounds); the colour
+/// becomes the bitmap's pixel without the 1-bpp background massaging (get_pixel_color(...,
+/// FALSE): PALETTEINDEX through the DC's palette, DIBINDEX the index itself); that pixel is
+/// filled with the DC's ROP2 where the clip region allows (fill_with_pixel); and the colour the
+/// pixel stands for (pixel_to_colorref) is returned whether or not anything was drawn. Issue
+/// 1015: it drew nothing, logged only as a warning; it drew only into 32-bit top-down bitmaps.
+#[win32_derive::dllexport]
+pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
+    // Wine: dlls/gdi32/dc.c SetPixel: a WMF DC records META_SETPIXEL (metadc.c METADC_SetPixel:
+    // parameters color low, color high, y, x) and answers TRUE (1); an EMF DC records
+    // EMR_SETPIXELV (emfdc.c EMFDC_SetPixel), then its driver (dlls/win32u/emfdrv.c
+    // EMFDRV_SetPixel) adds the point to the bounds, draws nothing and answers CLR_INVALID.
+    let [lo, hi] = super::metafile::color_words(color.0);
+    if let Some(r) = super::metafile::record_setter(
+        hdc,
+        (
+            super::metafile::META_SETPIXEL,
+            &[lo, hi, y as u16, x as u16],
+        ),
+        (
+            super::metafile::EMR_SETPIXELV,
+            &[x as u32, y as u32, color.0],
+        ),
+    ) {
+        return COLORREF(r);
+    }
+    if matches!(
+        super::metafile::meta_kind(hdc),
+        Some(super::metafile::MetaKind::Emf)
+    ) {
+        super::metafile::emf_update_bounds(hdc, [x, y, x, y]);
+        return COLORREF(0xffff_ffff); // CLR_INVALID
+    }
+    let state = gdi32::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
+        return COLORREF(0xffff_ffff); // CLR_INVALID
+    };
+    // A window DC got before the host window (user32 new_window_dc) has the placeholder bitmap
+    // without pixels but stands for the window's part of the 32-bit screen, as a display DC.
+    let display = dc.display || (dc.hwnd != 0 && dc.bitmap().pixels == 0);
+    let (bitmap, rop2, bk) = (dc.bitmap().clone(), dc.rop2, dc.bk_color);
+    let p = dc.mapping.lp_to_dp(POINT { x, y });
+    drop(state);
+    let rect = crate::RECT {
+        left: p.x,
+        top: p.y,
+        right: p.x.saturating_add(1),
+        bottom: p.y.saturating_add(1),
+    };
+    super::bounds::add_clipped_bounds(hdc, rect);
+    // A display DC (GetDC(NULL), GetDC before the host window) stands for the 32-bit screen:
+    // nothing is drawn into its placeholder bitmap, and its answer is the colour as a 32-bit
+    // DIB gives it (PALETTEINDEX through the DC's palette, DIBINDEX pixel 0, black).
+    if display {
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel on a display DC: nothing drawn (no screen surface), the colour answered"
+        );
+        return COLORREF(if color.0 >> 16 == 0x10ff {
+            0
+        } else if color.0 & (1 << 24) != 0 {
+            gdi32::dc_palette_rgb(hdc, color.0 as u16)
+        } else {
+            color.0 & 0x00ff_ffff
+        });
+    }
+    if bitmap.pixels == 0 {
+        // A memory DC (no window)'s 1x1 default bitmap has no pixels behind it here: nothing to draw
+        // into, but the answer is still the colour its pixel gets (Wine: dibdrv_SetPixel
+        // answers get_pixel_color then pixel_to_colorref first): black or white, the nearer.
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel into a bitmap without pixels (a new memory DC's 1x1 default): nothing drawn"
+        );
+        return super::fill::pixel_color(hdc, &bitmap, color.0, bk, false).map_or_else(
+            || {
+                let [r, g, b] = color.to_rgb();
+                COLORREF::from_rgb(r, g, b)
+            },
+            |pixel| super::fill::pixel_to_colorref(&bitmap, pixel),
+        );
+    }
+    let Some(pixel) = super::fill::pixel_color(hdc, &bitmap, color.0, bk, false) else {
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
+        );
+        let [r, g, b] = color.to_rgb();
+        return COLORREF::from_rgb(r, g, b);
+    };
+    let set = super::fill::pixel_to_colorref(&bitmap, pixel);
+    let (and, xor) = super::fill::rop2_masks(rop2 as u32, pixel);
+    // One pixel: inside the clip or not (Wine: get_clipped_rects of its 1x1 rectangle).
+    if super::draw_clip::DrawClip::of(hdc).contains(p.x, p.y) {
+        let r = (rect.left, rect.top, rect.right, rect.bottom);
+        super::fill::solid_rect(&mut ctx.memory, &bitmap, r, and, xor);
+    }
+    set
 }
 
 #[cfg(test)]

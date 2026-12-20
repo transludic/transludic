@@ -844,6 +844,20 @@ pub mod IDirect3DDevice8 {
         if Format == 0 {
             return D3DERR_INVALIDCALL;
         }
+        // No multisample type is available (CheckDeviceMultiSampleType), and d3d8 returns
+        // wined3d's refusal unmapped: D3DERR_NOTAVAILABLE after *ppSurface = NULL (Wine:
+        // d3d8/device.c d3d8_device_create_surface; tests/device.c test_invalid_multisample),
+        // where d3d9 maps it to D3DERR_INVALIDCALL.
+        if MultiSample != 0 {
+            crate::faked::faked!(
+                "d3d8",
+                "IDirect3DDevice8::CreateRenderTarget: multisampled surfaces refused with D3DERR_NOTAVAILABLE (no multisample type is available; Wine on GL would make one)"
+            );
+            if ppSurface != 0 {
+                ctx.memory.write::<u32>(ppSurface, 0);
+            }
+            return d3d9::D3DERR_NOTAVAILABLE;
+        }
         d3d9::IDirect3DDevice9::CreateRenderTarget(
             ctx,
             this,
@@ -873,6 +887,20 @@ pub mod IDirect3DDevice8 {
         // Wine: d3d8_device_CreateDepthStencilSurface (no discard flag in d3d8).
         if Format == 0 {
             return D3DERR_INVALIDCALL;
+        }
+        // No multisample type is available (CheckDeviceMultiSampleType), and d3d8 returns
+        // wined3d's refusal unmapped: D3DERR_NOTAVAILABLE after *ppSurface = NULL (Wine:
+        // d3d8/device.c d3d8_device_create_surface; tests/device.c test_invalid_multisample),
+        // where d3d9 maps it to D3DERR_INVALIDCALL.
+        if MultiSample != 0 {
+            crate::faked::faked!(
+                "d3d8",
+                "IDirect3DDevice8::CreateDepthStencilSurface: multisampled surfaces refused with D3DERR_NOTAVAILABLE (no multisample type is available; Wine on GL would make one)"
+            );
+            if ppSurface != 0 {
+                ctx.memory.write::<u32>(ppSurface, 0);
+            }
+            return d3d9::D3DERR_NOTAVAILABLE;
         }
         d3d9::IDirect3DDevice9::CreateDepthStencilSurface(
             ctx,
@@ -2034,7 +2062,7 @@ pub mod IDirect3DSurface8 {
     #[win32_derive::dllexport]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DSurface8::GetContainer");
-        d3d9::IDirect3DSurface9::GetContainer(ctx, this, riid, ppContainer)
+        super::get_container(ctx, this, riid, ppContainer)
     }
 
     /// HRESULT (D3DSURFACE_DESC * pDesc)
@@ -2168,7 +2196,7 @@ pub mod IDirect3DVolume8 {
     #[win32_derive::dllexport]
     pub fn GetContainer(ctx: &mut Context, this: u32, riid: u32, ppContainer: u32) -> u32 {
         note("IDirect3DVolume8::GetContainer");
-        d3d9::IDirect3DVolume9::GetContainer(ctx, this, riid, ppContainer)
+        super::get_container(ctx, this, riid, ppContainer)
     }
 
     /// HRESULT (D3DVOLUME_DESC * pDesc)
@@ -2969,20 +2997,14 @@ pub mod IDirect3DCubeTexture8 {
     #[win32_derive::dllexport]
     pub fn GetLevelDesc(ctx: &mut Context, this: u32, Level: u32, pDesc: u32) -> u32 {
         note("IDirect3DCubeTexture8::GetLevelDesc");
+        // Wine: wined3d_texture_get_sub_resource of level `Level` of the first face; a level
+        // past the texture's levels is D3DERR_INVALIDCALL (the children hold every face's
+        // levels, face by face, so a plain index ran into the other faces; issue 1041).
         // D3DSURFACE_DESC8 has Size.
-        let mut s = 0;
-        let level = d3d9::lock()
-            .objects
-            .get(&this)
-            .map(|o| o.children.clone())
-            .unwrap_or_default();
-        if let Some(&l) = level.get(Level as usize) {
-            s = l;
+        match d3d9::level(this, 0, Level) {
+            Some(s) => surface_desc(ctx, s, pDesc),
+            None => D3DERR_INVALIDCALL,
         }
-        if s == 0 {
-            return D3DERR_INVALIDCALL;
-        }
-        surface_desc(ctx, s, pDesc)
     }
 
     /// HRESULT (D3DCUBEMAP_FACES  FaceType; UINT  Level; IDirect3DSurface8 ** ppCubeMapSurface)

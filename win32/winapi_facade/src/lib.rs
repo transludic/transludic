@@ -1,0 +1,662 @@
+//! `winapi` as its users name it (tc, pe-interp, the generated program crates, build-wasm.sh): the
+//! core package (win32/winapi) re-exported whole, the split-out DLL crates' modules beside it
+//! (win32/winapi_d3dx9: `d3dx9_27`; win32/winapi_misc: oleaut32, version and the other small
+//! leaf DLLs), and the registries that list builtins of every crate
+//! (deusex-web traces/winsplit/DESIGN.md). Its items shadow the core's of the same name.
+#![allow(non_snake_case)]
+#![allow(non_camel_case_types)]
+#![allow(non_upper_case_globals)]
+
+pub use d3dx9::d3dx9_27;
+// win32/winapi_misc: the small leaf DLLs (crate split X1).
+pub use misc::{
+    avifil32, avrt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep, imagehlp,
+    iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32, netapi32, oleacc,
+    oleaut32, pdh, powrprof, rpcrt4, setupapi, shfolder, shlwapi, tapi32, urlmon, uxtheme, version,
+    wininet, winspool, wintrust, wmvcore, wnaspi32, x3daudio1_1, xinput1_3,
+};
+pub use winapi_core::*;
+
+/// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
+/// instead of importing statically. The translator reserves a callable address
+/// for each of these, so a call through the returned pointer lands somewhere.
+///
+/// Statically imported functions need no entry here; only add a name when a
+/// program is seen looking it up by hand.
+pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
+    // The Microsoft C runtime loads user32 on demand to report fatal errors.
+    (
+        "user32",
+        &["MessageBoxA", "GetActiveWindow", "GetLastActivePopup"],
+    ),
+    // OpenGL drivers load OpenGL and its GDI helpers by name (program layouts opt in with
+    // "dynamic opengl32").
+    ("opengl32", opengl32::EXPORTS),
+    // OpenGL 4.6 core profile, found through wglGetProcAddress (layouts opt in with
+    // "dynamic opengl32_core"; a separate list, so other programs' builtins keep their numbers).
+    ("opengl32_core", opengl32_core::EXPORTS),
+    // OpenGL extensions for the compatibility front end on WebGPU (gl/), found through
+    // wglGetProcAddress (layouts opt in with "dynamic opengl32_ext").
+    ("opengl32_ext", opengl32_ext::EXPORTS),
+    (
+        "gdi32",
+        &[
+            "ChoosePixelFormat",
+            "DescribePixelFormat",
+            "GetPixelFormat",
+            "SetPixelFormat",
+            "SwapBuffers",
+            // Smacker (smackw32.dll) looks these up by name (strict import gate, StarCraft).
+            "CreateDIBSection",
+            "SetDIBColorTable",
+        ],
+    ),
+    // DirectSound's COM methods, for programs that create its objects through
+    // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).
+    ("dsound", dsound::IDirectSound::EXPORTS),
+    ("dsound", dsound::IDirectSoundBuffer::EXPORTS),
+    // Found with GetProcAddress (Bink's binkw32 asks for DirectSoundCreate), last so the
+    // methods' numbering stays.
+    ("dsound", &["DirectSoundCreate"]),
+    // DirectDraw's COM methods (see com::new_object), for programs that import ddraw.
+    ("ddraw", ddraw::IDirectDraw::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawPalette::EXPORTS),
+    ("ddraw", ddraw::IDirectDraw7::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
+    // Direct3D 9, D3DX 9's effects, DirectInput 8 and DirectSound 8 (see com::new_object):
+    // programs that import d3d9, d3dx9_27 or dinput8 get them; DirectSound 8's interfaces are
+    // under "dsound8" (a layout opts in with "dynamic dsound8"), so dsound's numbering stays.
+    ("d3d9", d3d9::IDirect3D9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DDevice9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DSwapChain9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DSurface9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVolume9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVertexBuffer9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DIndexBuffer9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DTexture9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DCubeTexture9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVolumeTexture9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVertexDeclaration9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DVertexShader9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DPixelShader9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DStateBlock9::EXPORTS),
+    ("d3d9", d3d9::IDirect3DQuery9::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffect::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffectCompiler::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXBuffer::EXPORTS),
+    ("dinput8", dinput8::IDirectInput8::EXPORTS),
+    ("dinput8", dinput8::IDirectInputDevice8::EXPORTS),
+    ("dsound8", dsound8::IDirectSound8::EXPORTS),
+    ("dsound8", dsound8::IDirectSoundBuffer8::EXPORTS),
+    ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
+    ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
+    ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
+    // DirectSound's standard effects (dsdmo.rs), the DMOs SetFX makes: under "dsdmo" (a layout
+    // opts in with "dynamic dsdmo"), a DLL name of its own so no program's builtins renumber.
+    ("dsdmo", dsdmo::IMediaObject::EXPORTS),
+    ("dsdmo", dsdmo::IMediaObjectInPlace::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFX::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFXI3DL2Reverb::EXPORTS),
+    // The factories, for programs that load d3d9.dll or dinput8.dll by name and look them up
+    // (Halo; layouts opt in with "dynamic d3d9", "dynamic dinput8"). A program that imports
+    // these DLLs imports the factory too, so its builtins keep their numbering. DirectSoundCreate8
+    // is not here: dsound's importers (most of the other games) would gain a name and renumber;
+    // a program that needs it lists it in a layer file (halo/halo.layer).
+    ("d3d9", &["Direct3DCreate9"]),
+    ("dinput8", &["DirectInput8Create"]),
+    // DirectDraw 4 and Direct3D 3 (DirectX 6) on the Direct3D 9 device (d3d6.rs): their COM
+    // methods under the pseudo-DLL "d3d6", which a layout opts into with "dynamic d3d6", so
+    // ddraw's importers keep their builtin numbering. The factories (d3d6::DirectDrawCreate,
+    // DirectDrawEnumerateA) are named in a program's layer file as ddraw's.
+    ("d3d6", d3d6::IDirectDraw::EXPORTS),
+    ("d3d6", d3d6::IDirectDraw4::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawSurface4::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawPalette::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawClipper::EXPORTS),
+    ("d3d6", d3d6::IDirectDrawGammaControl::EXPORTS),
+    ("d3d6", d3d6::IDirect3D3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DDevice3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DViewport3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DTexture2::EXPORTS),
+    ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
+    ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
+    ("d3d6", d3d6::IDirect3DLight::EXPORTS),
+    // Direct3D 3 and 5 on crate::ddraw's surfaces (d3dim.rs): their COM methods under the
+    // pseudo-DLL "d3dim", which a layout opts into with "dynamic d3dim" (a DLL name of its own,
+    // so no other program's builtins renumber).
+    ("d3dim", d3dim::IDirect3D::EXPORTS),
+    ("d3dim", d3dim::IDirect3D2::EXPORTS),
+    ("d3dim", d3dim::IDirect3D3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DExecuteBuffer::EXPORTS),
+    ("d3dim", d3dim::IDirect3DViewport3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DLight::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice3::EXPORTS),
+    // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
+    // last, so no program's builtins renumber.
+    ("dsound8", dsound8::IClassFactory::EXPORTS),
+    // The DxDiag provider's interfaces (CoCreateInstance(CLSID_DxDiagProvider); Halo), for a
+    // layout that opts in with "dynamic dxdiagn".
+    ("dxdiagn", dxdiagn::IDxDiagProvider::EXPORTS),
+    ("dxdiagn", dxdiagn::IDxDiagContainer::EXPORTS),
+    // The stub shader validator (d3d9's Direct3DShaderValidatorCreate9), opt-in.
+    (
+        "d3d9_validator",
+        d3d9_validator::IDirect3DShaderValidator9::EXPORTS,
+    ),
+    // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
+    ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // IStream and ILockBytes on an HGLOBAL (ole32's CreateStreamOnHGlobal,
+    // CreateILockBytesOnHGlobal; ole32_stg.rs), opt-in with "dynamic ole32_stg".
+    ("ole32_stg", ole32_stg::IStream::EXPORTS),
+    ("ole32_stg", ole32_stg::ILockBytes::EXPORTS),
+    // IStorage, its IStream and IEnumSTATSTG (StgCreateDocfile, StgOpenStorage...;
+    // ole32_stg/storage.rs), the same opt-in.
+    ("ole32_stg", ole32_stg::IStorage::EXPORTS),
+    ("ole32_stg", ole32_stg::StgStream::EXPORTS),
+    ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
+    // OleGetClipboard's IDataObject (ole32_clip.rs), opt-in with "dynamic ole32_clip".
+    ("ole32_clip", ole32_clip::IDataObject::EXPORTS),
+    ("ole32_clip", ole32_clip::IEnumFORMATETC::EXPORTS),
+    // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
+    // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
+    ("wing32", wing32::EXPORTS),
+    // d3dx9_27's ID3DXConstantTable (D3DXGetShaderConstantTable). Its place in this list doesn't
+    // matter for numbering: tc numbers a program's builtins in sorted name order (layout.rs), so
+    // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
+    // name (as opengl32_core or d3d9_validator below) leaves other programs' numbers alone.
+    ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
+    // d3dx9_27's ID3DXMesh, ID3DXFont, ID3DXLine, ID3DXRenderToSurface and ID3DXEffectPool (the
+    // objects of D3DXCreateMesh/Box/..., D3DXCreateFont*, D3DXCreateLine,
+    // D3DXCreateRenderToSurface, D3DXCreateEffectPool). As above, every d3dx9_27 importer gains
+    // these builtins.
+    ("d3dx9_27", d3dx9_27::ID3DXMesh::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXFont::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXLine::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXRenderToSurface::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffectPool::EXPORTS),
+    // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
+    // program's builtins renumber.
+    ("dplayx", dplayx::IDirectPlay::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
+    ("dplayx", dplayx::IClassFactory::EXPORTS),
+    // The shell link object's interfaces (CoCreateInstance(CLSID_ShellLink); shelllink.rs), for a
+    // layout that opts in with "dynamic shelllink": a DLL name of its own, so no shell32
+    // importer's builtins renumber.
+    ("shelllink", shelllink::IShellLinkA::EXPORTS),
+    ("shelllink", shelllink::IShellLinkW::EXPORTS),
+    ("shelllink", shelllink::IPersistFile::EXPORTS),
+    // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
+    // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
+    // so no other program's builtins renumber.
+    ("d3d8", d3d8::IDirect3D8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DDevice8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DSwapChain8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DSurface8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVolume8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVertexBuffer8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DIndexBuffer8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DTexture8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DCubeTexture8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVolumeTexture8::EXPORTS),
+    (
+        "d3d8",
+        &[
+            "Direct3DCreate8",
+            "DebugSetMute",
+            "ValidateVertexShader",
+            "ValidatePixelShader",
+            "D3D8GetSWInfo",
+        ],
+    ),
+    // DirectDraw's other interfaces (IDirectDraw2, 4; IDirectDrawSurface2, 3, 4; the clipper,
+    // the gamma control) and DirectDrawCreateClipper, last, so no program's builtins renumber.
+    ("ddraw", ddraw::IDirectDraw2::EXPORTS),
+    ("ddraw", ddraw::IDirectDraw4::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface2::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface3::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface4::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawClipper::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
+    ("ddraw", &["DirectDrawCreateClipper"]),
+    ("ddraw", &["GetSurfaceFromDC"]),
+    // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
+    // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
+    ("dinput7", dinput7::IDirectInput7::EXPORTS),
+    // The exclusive-mode window procedure SetCooperativeLevel(DDSCL_EXCLUSIVE) subclasses the
+    // window with (ddraw/focus_window.rs; not a Windows export: it gives the procedure an
+    // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
+    ("ddraw", &["DDrawWindowProc"]),
+    ("d3d6", &["DDrawWindowProc"]),
+];
+
+/// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
+/// repeat names of DYNAMIC_EXPORTS: an extern module standing in for a winapi DLL).
+pub fn dynamic_exports() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    DYNAMIC_EXPORTS.iter().chain(EXTERN_EXPORTS).copied()
+}
+
+// Every builtin of the core and the split-out crates with what its body is (`EXPORT_KINDS`), from
+// build.rs (the core's scanner, win32/winapi/build_scan.rs, over every crate's src).
+include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
+// Every builtin with its entry (`BUILTIN_TABLE`), from build.rs: only for hosts that load
+// programs at run time (win32/pe-interp), so a translated program doesn't link all of them.
+// Unit tests have it too: the wtrace replay (wtrace_replay.rs) calls builtins by name.
+#[cfg(any(test, feature = "builtin-table"))]
+include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
+
+/// The stub kind of a builtin ("dll::func", or "dll::Interface::Method"), if winapi has it.
+pub fn export_kind(key: &str) -> Option<u8> {
+    EXPORT_KINDS
+        .binary_search_by(|(k, _)| (*k).cmp(key))
+        .ok()
+        .map(|i| EXPORT_KINDS[i].1)
+}
+
+/// The builtins whose whole body is a stub (`stub_kind::is_whole_stub`), with their kind.
+pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
+    EXPORT_KINDS
+        .iter()
+        .copied()
+        .filter(|(_, k)| stub_kind::is_whole_stub(*k))
+}
+
+// Issue 171's guard over every crate (the core's every_dllexport_is_listed sees only its own src).
+#[cfg(test)]
+mod export_kinds_tests {
+    use std::path::{Path, PathBuf};
+
+    include!("../leaves.rs");
+
+    /// Every winapi crate's src: win32/winapi/src and each win32/winapi_*/src, found on disk
+    /// (convert/winapi_roots.py's list), not taken from build.rs: a crate that build.rs doesn't
+    /// scan goes red below too.
+    fn roots() -> Vec<PathBuf> {
+        let win32 = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut out: Vec<PathBuf> = std::fs::read_dir(win32)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "winapi" || n.starts_with("winapi_"))
+            })
+            // A crate, not any directory of that name (a leftover target or src dir).
+            .filter(|p| p.join("Cargo.toml").is_file())
+            .map(|p| p.join("src"))
+            .filter(|p| p.is_dir())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The dllexport functions under `roots` that `keys` lacks ("<file>:<line> <name>"), and how
+    /// many each root has. The core's scan: line by line, the first line after the attribute that
+    /// isn't another attribute, a comment or blank names the function (not build_scan.rs's).
+    fn unlisted(roots: &[PathBuf], keys: &[&str]) -> (Vec<String>, Vec<(PathBuf, usize)>) {
+        let attr = concat!("#[win32_derive::", "dllexport");
+        let mut missing = vec![];
+        let mut seen = vec![];
+        for src in roots {
+            let mut n = 0;
+            let mut dirs = vec![src.clone()];
+            while let Some(d) = dirs.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                        continue;
+                    }
+                    if p.extension().is_none_or(|x| x != "rs") {
+                        continue;
+                    }
+                    let rel = p.strip_prefix(src).unwrap();
+                    let top = rel
+                        .iter()
+                        .next()
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace(".rs", "");
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let lines: Vec<&str> = text.lines().collect();
+                    for (i, l) in lines.iter().enumerate() {
+                        // A hand-written builtin (build_scan.rs's `pub fn <f>_stdcall(ctx: &mut
+                        // Context) -> Cont`) counts toward the root's floor; the listing check
+                        // below is the dllexports'.
+                        if l.trim_start().starts_with("pub fn ")
+                            && l.contains("_stdcall(ctx: &mut Context) -> Cont")
+                        {
+                            n += 1;
+                            continue;
+                        }
+                        if !l.trim_start().starts_with(attr) {
+                            continue;
+                        }
+                        let Some(def) = lines[i + 1..].iter().map(|l| l.trim()).find(|l| {
+                            !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//")
+                        }) else {
+                            continue;
+                        };
+                        let Some(name) = def
+                            .split("fn ")
+                            .nth(1)
+                            .and_then(|r| r.split(|c: char| c == '(' || c == '<').next())
+                        else {
+                            continue;
+                        };
+                        n += 1;
+                        let listed = keys.iter().any(|k| {
+                            k.starts_with(&format!("{top}::")) && k.ends_with(&format!("::{name}"))
+                        });
+                        if !listed {
+                            missing.push(format!("{}:{} {name}", p.display(), i + 1));
+                        }
+                    }
+                }
+            }
+            seen.push((src.clone(), n));
+        }
+        (missing, seen)
+    }
+
+    /// Every `#[win32_derive::dllexport]` function of every winapi crate is in the facade's
+    /// EXPORT_KINDS and BUILTIN_TABLE (issue 171: a function build.rs's scan misses has no
+    /// builtin, and tc stubs it with a panic).
+    #[test]
+    fn every_dllexport_is_listed() {
+        let roots = roots();
+        // build.rs scans the core and LEAF_CRATES: every winapi crate on disk but this one.
+        let mut on_disk: Vec<String> = roots
+            .iter()
+            .map(|r| {
+                r.parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .filter(|n| n != "winapi_facade")
+            .collect();
+        on_disk.sort();
+        let mut scanned: Vec<String> = std::iter::once("winapi")
+            .chain(LEAF_CRATES.iter().copied())
+            .map(String::from)
+            .collect();
+        scanned.sort();
+        assert_eq!(
+            on_disk, scanned,
+            "win32/winapi_* crates on disk vs leaves.rs's LEAF_CRATES (build.rs scans only those)"
+        );
+        let kinds: Vec<&str> = super::EXPORT_KINDS.iter().map(|(k, _)| *k).collect();
+        let table: Vec<&str> = super::BUILTIN_TABLE.iter().map(|(k, _)| *k).collect();
+        for keys in [&kinds, &table] {
+            let (missing, seen) = unlisted(&roots, keys);
+            for (r, n) in &seen {
+                // A split-out crate holds DLLs, so at least one builtin (dllexport or
+                // hand-written); the facade none.
+                let floor = if r.ends_with("winapi/src") {
+                    500
+                } else if r.ends_with("winapi_d3dx9/src") {
+                    300
+                } else if r.ends_with("winapi_misc/src") {
+                    200
+                } else if r.ends_with("winapi_facade/src") {
+                    0
+                } else {
+                    1
+                };
+                assert!(
+                    *n >= floor,
+                    "scanned only {n} builtins under {}",
+                    r.display()
+                );
+            }
+            assert!(
+                missing.is_empty(),
+                "builtins missing from EXPORT_KINDS/BUILTIN_TABLE: {missing:#?}"
+            );
+        }
+    }
+
+    /// Every ordinal Crysis's CryInput.dll imports from xinput1_3 (2, 3, 4) is a builtin export,
+    /// so an import by ordinal binds to it instead of a missing-import stub (issue 2120). Moved
+    /// here from win32/winapi_misc's xinput1_3_tests.rs: the table over every crate is this one.
+    #[test]
+    fn crysis_xinput_ordinals_are_builtins() {
+        for ord in ["ordinal2", "ordinal3", "ordinal4"] {
+            let key = format!("xinput1_3::{ord}");
+            assert!(
+                super::BUILTIN_TABLE.iter().any(|(n, _)| *n == key),
+                "{key} isn't a builtin"
+            );
+        }
+    }
+
+    /// The guard goes red on a d3dx9_27 builtin the tables lack.
+    #[test]
+    fn a_missing_d3dx9_builtin_is_reported() {
+        let gone = "d3dx9_27::D3DXCreateEffect";
+        let keys: Vec<&str> = super::EXPORT_KINDS
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| *k != gone)
+            .collect();
+        assert_eq!(keys.len() + 1, super::EXPORT_KINDS.len());
+        let (missing, _) = unlisted(&roots(), &keys);
+        assert_eq!(missing.len(), 1, "{missing:#?}");
+        assert!(
+            missing[0].contains("winapi_d3dx9/src/d3dx9_27/")
+                && missing[0].ends_with(" D3DXCreateEffect"),
+            "{missing:#?}"
+        );
+    }
+}
+
+// build.rs's scanner over several source roots, on fixture trees: the core's and N split-out
+// crates' keys merged into one sorted table, a builtin under two roots refused.
+#[cfg(test)]
+#[allow(dead_code)]
+mod build_scan_tests {
+    use std::path::{Path, PathBuf};
+
+    include!("../../winapi/build_scan.rs");
+
+    /// A fresh fixture tree under OUT_DIR: `roots` of (crate dir, [(file under src,
+    /// contents)]); returns each crate's src.
+    fn fixture(name: &str, roots: &[(&str, &[(&str, &str)])]) -> Vec<PathBuf> {
+        // Under this crate's OUT_DIR (the target dir), not the system temp dir.
+        let base =
+            Path::new(env!("OUT_DIR")).join(format!("build_scan_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        roots
+            .iter()
+            .map(|(dir, files)| {
+                let src = base.join(dir).join("src");
+                for (f, text) in files.iter() {
+                    let p = src.join(f);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(p, text).unwrap();
+                }
+                src
+            })
+            .collect()
+    }
+
+    fn export(func: &str) -> String {
+        format!(
+            "{}]\npub fn {func}() {{}}\n",
+            concat!("#[win32_derive::", "dllexport")
+        )
+    }
+
+    #[test]
+    fn three_roots_merge_sorted() {
+        let (a, b, c, d) = (
+            export("Zeta"),
+            export("Alpha"),
+            export("Mid"),
+            export("Beta"),
+        );
+        let srcs = fixture(
+            "merge",
+            &[
+                ("winapi", &[("zdll.rs", &a), ("lib.rs", "")]),
+                ("winapi_one", &[("adll/mod.rs", &b), ("lib.rs", "")]),
+                ("winapi_two", &[("mdll.rs", &c), ("adll2.rs", &d)]),
+            ],
+        );
+        let (kinds, table) = export_tables(&srcs);
+        let keys: Vec<&str> = kinds
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("(\""))
+            .map(|l| &l[..l.find('"').unwrap()])
+            .collect();
+        assert_eq!(
+            keys,
+            ["adll2::Beta", "adll::Alpha", "mdll::Mid", "zdll::Zeta"]
+        );
+        assert!(
+            kinds.contains("(\"adll::Alpha\", crate::adll::Alpha_STUB)"),
+            "{kinds}"
+        );
+        assert!(
+            table.contains("(\"mdll::Mid\", crate::mdll::Mid_stdcall as runtime::ContFn)"),
+            "{table}"
+        );
+        assert_eq!(table.lines().filter(|l| l.contains("_stdcall")).count(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "defined under both")]
+    fn a_builtin_in_two_roots_is_refused() {
+        let a = export("Same");
+        let srcs = fixture(
+            "dup",
+            &[
+                ("winapi", &[("dll.rs", &a)]),
+                ("winapi_one", &[("dll.rs", &a)]),
+            ],
+        );
+        export_tables(&srcs);
+    }
+
+    /// A module under two roots is refused even with no builtin in it (a file left behind in the
+    /// core by a split).
+    #[test]
+    #[should_panic(expected = "module util is defined under both")]
+    fn a_module_in_two_roots_is_refused() {
+        let srcs = fixture(
+            "dupmod",
+            &[
+                ("winapi", &[("util.rs", "pub fn f() {}\n"), ("lib.rs", "")]),
+                ("winapi_one", &[("util/mod.rs", ""), ("lib.rs", "")]),
+            ],
+        );
+        export_tables(&srcs);
+    }
+
+    /// Unit-test files (#[path]-included by their module) and data directories aren't modules:
+    /// one name in two roots is fine.
+    #[test]
+    fn test_files_and_data_dirs_in_two_roots_are_not_modules() {
+        let (a, b) = (export("One"), export("Two"));
+        let srcs = fixture(
+            "dupdata",
+            &[
+                (
+                    "winapi",
+                    &[
+                        ("adll.rs", &a),
+                        ("shared_tests.rs", ""),
+                        ("tests.rs", ""),
+                        ("data/x.txt", ""),
+                    ],
+                ),
+                (
+                    "winapi_one",
+                    &[
+                        ("bdll.rs", &b),
+                        ("shared_tests.rs", ""),
+                        ("tests.rs", ""),
+                        ("data/y.txt", ""),
+                    ],
+                ),
+            ],
+        );
+        let (kinds, _) = export_tables(&srcs);
+        assert!(
+            kinds.contains("adll::One") && kinds.contains("bdll::Two"),
+            "{kinds}"
+        );
+    }
+}
+
+// Tests of the registries over every crate, under their old names (test-only modules standing in
+// for the core's, which they re-export).
+#[cfg(test)]
+#[allow(hidden_glob_reexports)]
+mod wtrace_replay {
+    /// The d3dx9_33 fixture, replayed with this crate's BUILTIN_TABLE (d3dx9_27's builtins with
+    /// the core's): the core's replay has only its own. A fixture of a leaf crate's DLL replays
+    /// here; in the core its calls would all be pending, which fails (0 calls replayed).
+    #[test]
+    fn d3dx9_33() {
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::d3dx9_33"),
+            "d3dx9_33",
+            include_str!("../../winapi/tests/wtrace/d3dx9_33.json"),
+        );
+    }
+
+    /// The comctl32 fixture: comctl32 is winapi_misc's, not in the core's table (issue 2339).
+    #[test]
+    fn comctl32() {
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::comctl32"),
+            "comctl32",
+            include_str!("../../winapi/tests/wtrace/comctl32.json"),
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(hidden_glob_reexports)]
+mod dsound {
+    pub use winapi_core::dsound::*;
+
+    mod dsound_fix_tests {
+        /// The import sweep's gpa:DirectSoundCreate (Bink asks dsound for it with GetProcAddress): it is
+        /// one of dsound's dynamic exports, and that name is an implemented builtin.
+        #[test]
+        fn direct_sound_create_has_an_address() {
+            let names: Vec<&str> = crate::dynamic_exports()
+                .filter(|(d, _)| *d == "dsound")
+                .flat_map(|(_, n)| n.iter().copied())
+                .collect();
+            assert!(names.contains(&"DirectSoundCreate"));
+            assert!(
+                crate::BUILTIN_TABLE
+                    .binary_search_by(|(k, _)| (*k).cmp("dsound::DirectSoundCreate"))
+                    .is_ok()
+            );
+        }
+    }
+}

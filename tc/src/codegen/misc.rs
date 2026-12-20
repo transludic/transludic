@@ -26,26 +26,47 @@ fn cmov_cond(m: iced_x86::Mnemonic) -> Option<String> {
 }
 
 impl<'a> CodeGen<'a> {
+    /// The runtime's word push: ss:sp in real-mode code, esp flat in 32-bit code (issue 903).
+    fn push16(&self) -> &'static str {
+        if self.module.segment_addressed() {
+            "push16"
+        } else {
+            "push16_flat"
+        }
+    }
+
+    /// The word pop matching push16.
+    fn pop16(&self) -> &'static str {
+        if self.module.segment_addressed() {
+            "pop16"
+        } else {
+            "pop16_flat"
+        }
+    }
+
     pub fn codegen_misc(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
         match instr.mnemonic() {
-            // In 32-bit code, push/pop of a segment register moves 4 bytes.
+            // In 32-bit code, push/pop of a segment register moves 4 bytes; under a 66 prefix
+            // (pushw ds), 2, as the word forms below (issue 882).
             Push if self.module.bitness() == 32
                 && instr.op_kind(0) == iced_x86::OpKind::Register
-                && instr.op_register(0).is_segment_register() =>
+                && instr.op_register(0).is_segment_register()
+                && instr.stack_pointer_increment() == -4 =>
             {
                 self.line(format!("ctx.push32({} as u32);", self.get_op(instr, 0)));
             }
             Pop if self.module.bitness() == 32
                 && instr.op_kind(0) == iced_x86::OpKind::Register
-                && instr.op_register(0).is_segment_register() =>
+                && instr.op_register(0).is_segment_register()
+                && instr.stack_pointer_increment() == 4 =>
             {
                 self.line("let x = ctx.pop32();");
                 self.line(self.set_op(instr, 0, "x as u16".into()))
             }
             Push => {
                 let func = match op_size(instr, 0) {
-                    16 => "push16",
+                    16 => self.push16(),
                     32 => "push32",
                     64 => "push64",
                     _ => return false,
@@ -54,7 +75,7 @@ impl<'a> CodeGen<'a> {
             }
             Pop => {
                 let func = match op_size(instr, 0) {
-                    16 => "pop16",
+                    16 => self.pop16(),
                     32 => "pop32",
                     64 => "pop64",
                     _ => return false,
@@ -176,9 +197,37 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
-            // Hints and fences: nothing to do for one thread.
+            // mfence orders stores before later loads, which x86's TSO doesn't by itself (Dekker:
+            // each thread stores its flag, fences, reads the other's): a seq_cst fence when guest
+            // threads run in parallel (TC_ATOMICS); nothing for one thread at a time.
+            Mfence if self.atomics_on() => {
+                self.line("std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);")
+            }
+            // Hints and the other fences: nothing to do (x86 orders loads and stores already).
             Pause | Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1
             | Prefetcht2 | Prefetchw | Endbr64 => {}
+
+            // cmpxchg8b m64: EDX:EAX against m64; equal: ZF, m64 = ECX:EBX; else EDX:EAX = m64.
+            // (With a lock prefix, gen_locked's 64-bit CAS instead.) Only with TC_ATOMICS:
+            // without it the interpreter runs cmpxchg8b, as before parallel threads.
+            Cmpxchg8b if !long_mode() && self.atomics_on() => {
+                use iced_x86::Register::*;
+                let addr = self.gen_addr(instr);
+                self.line(format!(
+                    "let __a: u32 = {addr}; let __m = ctx.memory.read::<u64>(__a); \
+                     let __e = (({} as u64) << 32) | {} as u64;",
+                    get_reg(EDX),
+                    get_reg(EAX)
+                ));
+                self.line(format!(
+                    "if __m == __e {{ ctx.memory.write::<u64>(__a, (({} as u64) << 32) | {} as u64); }} \
+                     else {{ {} {} }} ctx.cpu.flags.set(Flags::ZF, __m == __e);",
+                    get_reg(ECX),
+                    get_reg(EBX),
+                    set_reg(EAX, "__m as u32".into()),
+                    set_reg(EDX, "(__m >> 32) as u32".into())
+                ));
+            }
 
             Cmp => {
                 let op0 = self.get_op(instr, 0);
@@ -194,8 +243,8 @@ impl<'a> CodeGen<'a> {
             }
 
             Lea => {
-                // Note: in 16-bit mode lea ignores segment registers.
-                let addr = self.gen_addr_offset(instr);
+                // lea ignores the segment (Intel SDM LEA), in every mode.
+                let addr = self.gen_effective_addr(instr);
                 // 64-bit code computes the address in u64; a smaller destination takes its
                 // low bits.
                 let addr = if long_mode() {
@@ -224,6 +273,24 @@ impl<'a> CodeGen<'a> {
                 self.line("let x = ctx.pop64();");
                 self.line("ctx.cpu64.regs.rbp = x;");
             }
+            // Real-mode code: BP as a word on SS:SP (Intel SDM ENTER/LEAVE, operand size 16;
+            // issue 1527). The 32-bit forms (66h prefix) there have no runtime op yet.
+            Leave if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Leavew {
+                    return false;
+                }
+                self.line("ctx.leave16();")
+            }
+            Enter if self.module.segment_addressed() => {
+                if instr.code() != iced_x86::Code::Enterw_imm16_imm8 {
+                    return false;
+                }
+                let level = instr.immediate8_2nd();
+                self.line(format!(
+                    "ctx.enter16({}, {level:#x});",
+                    self.get_op(instr, 0)
+                ));
+            }
             Leave => self.line("ctx.leave();"),
             Enter => {
                 assert!(instr.op1_kind() == iced_x86::OpKind::Immediate8_2nd);
@@ -246,20 +313,34 @@ impl<'a> CodeGen<'a> {
                 assert!(instr.op0_kind() == iced_x86::OpKind::Immediate8);
                 // A misidentified code pointer can land us on an `int` in
                 // non-DOS code, where there's nothing to call.
+                // A patched vector (DOS's `mov cs:[intn+1], al`) is read at run time (1766).
+                let patched = self.patched_imm(instr, "u8");
                 if self.module.is_dos() {
-                    self.line(format!(
-                        "dos::int(ctx, {:#x}, {:#x})",
-                        instr.next_ip32(),
-                        instr.immediate8()
-                    ));
+                    self.line(match patched {
+                        Some(v) => format!(
+                            "{{ let vector = {v}; ::dos::int(ctx, {:#x}, vector) }}",
+                            instr.next_ip32()
+                        ),
+                        None => format!(
+                            "::dos::int(ctx, {:#x}, {:#x})",
+                            instr.next_ip32(),
+                            instr.immediate8()
+                        ),
+                    });
                 } else if self.module.is_flat_dos() {
                     // A software interrupt into the emulated DOS extender; execution continues
                     // with the next instruction.
-                    self.line(format!(
-                        "runtime::dos::int(ctx, {:#x}, {:#x});",
-                        instr.immediate8(),
-                        instr.next_ip32()
-                    ));
+                    self.line(match patched {
+                        Some(v) => format!(
+                            "{{ let vector = {v}; runtime::dos::int(ctx, vector, {:#x}); }}",
+                            instr.next_ip32()
+                        ),
+                        None => format!(
+                            "runtime::dos::int(ctx, {:#x}, {:#x});",
+                            instr.immediate8(),
+                            instr.next_ip32()
+                        ),
+                    });
                 } else {
                     super::unsupported(format_args!("software interrupt in Windows code"));
                 }
@@ -397,11 +478,13 @@ impl<'a> CodeGen<'a> {
             Sti if self.module.is_flat_dos() || self.module.is_dos() => {
                 self.line("runtime::dos::set_if(true);")
             }
-            Pushf if self.module.is_dos() => self.line(
-                "ctx.push16(((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()) as u16);",
-            ),
-            Popf if self.module.is_dos() => {
-                self.line("let popped_flags = ctx.pop16();");
+            // pushf/popf with a 16-bit operand: flat DOS too (issue 893).
+            Pushf if self.module.is_flat_dos() || self.module.is_dos() => self.line(format!(
+                "ctx.{}(((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()) as u16);",
+                self.push16()
+            )),
+            Popf if self.module.is_flat_dos() || self.module.is_dos() => {
+                self.line(format!("let popped_flags = ctx.{}();", self.pop16()));
                 self.line(format!(
                     "runtime::dos::set_if_at(popped_flags & 0x200 != 0, {:#x});",
                     instr.ip32()
@@ -419,7 +502,10 @@ impl<'a> CodeGen<'a> {
                 ));
                 self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
             }
-            Pushf => self.line("ctx.push16(ctx.cpu.flags.bits() as u16);"),
+            Pushf => self.line(format!(
+                "ctx.{}(ctx.cpu.flags.bits() as u16);",
+                self.push16()
+            )),
             Pushfd => self.line("ctx.push32(ctx.cpu.flags.bits());"),
             Pushfq => self.line("ctx.push64(ctx.cpu.flags.bits() as u64);"),
             Popfq => {
@@ -427,7 +513,7 @@ impl<'a> CodeGen<'a> {
                 self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
             }
             Popf => {
-                self.line("let popped_flags = ctx.pop16();");
+                self.line(format!("let popped_flags = ctx.{}();", self.pop16()));
                 self.line("ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xFFFF_0000) | popped_flags as u32);");
             }
             Popfd => {
@@ -501,7 +587,7 @@ impl<'a> CodeGen<'a> {
             // Port I/O in a flat DOS program: the emulated hardware (runtime::dos).
             In if self.module.is_flat_dos() => {
                 let port = if instr.op1_kind() == iced_x86::OpKind::Immediate8 {
-                    format!("{:#x}u16", instr.immediate8())
+                    self.imm8_port(instr)
                 } else {
                     self.get_op(instr, 1)
                 };
@@ -513,7 +599,7 @@ impl<'a> CodeGen<'a> {
             }
             Out if self.module.is_flat_dos() => {
                 let port = if instr.op0_kind() == iced_x86::OpKind::Immediate8 {
-                    format!("{:#x}u16", instr.immediate8())
+                    self.imm8_port(instr)
                 } else {
                     self.get_op(instr, 0)
                 };
@@ -534,6 +620,7 @@ impl<'a> CodeGen<'a> {
             }
             Out if !self.module.is_dos() => {}
             // Port I/O in a real-mode program: dos::in_/out for bytes, dos::in16/out16 for words
+            // (the dos crate by its absolute path: `use runtime::*` brings in runtime::dos; issue 1520)
             // (`in ax,dx`, `out dx,ax`: two byte accesses, port then port + 1).
             In => {
                 assert_eq!(instr.op_count(), 2);
@@ -543,7 +630,7 @@ impl<'a> CodeGen<'a> {
                     "in_"
                 };
                 self.line(format!(
-                    "let input = dos::{f}(ctx, {} as u16);",
+                    "let input = ::dos::{f}(ctx, {} as u16);",
                     self.get_op(instr, 1)
                 ));
                 self.line(self.set_op(instr, 0, "input".into()));
@@ -552,7 +639,7 @@ impl<'a> CodeGen<'a> {
                 assert_eq!(instr.op_count(), 2);
                 let port = if instr.op0_kind() == iced_x86::OpKind::Immediate8 {
                     // The Imm8 form can only reference the first 256 ports, but otherwise it's the same call.
-                    format!("{:#x}u16", instr.immediate8())
+                    self.imm8_port(instr)
                 } else {
                     self.get_op(instr, 0)
                 };
@@ -561,12 +648,19 @@ impl<'a> CodeGen<'a> {
                 } else {
                     "out"
                 };
-                self.line(format!("dos::{f}(ctx, {port}, {});", self.get_op(instr, 1)));
+                self.line(format!(
+                    "::dos::{f}(ctx, {port}, {});",
+                    self.get_op(instr, 1)
+                ));
             }
 
             Lds | Les | Lfs | Lgs | Lss => {
                 assert_eq!(instr.op_count(), 2);
                 if self.module.bitness() != 16 {
+                    if self.module.is_flat_dos() {
+                        self.flat_far_pointer_load(instr);
+                        return true;
+                    }
                     // Usually a junk block from a misidentified code pointer.
                     super::unsupported(format_args!("far pointer load outside 16-bit code"));
                 }
@@ -594,11 +688,51 @@ impl<'a> CodeGen<'a> {
         }
         true
     }
+
+    /// lds/les/lfs/lgs/lss in a flat DOS program's 32-bit code: a far pointer (offset, then a
+    /// 16-bit selector) loaded into the register and the segment register (Intel SDM
+    /// LDS/LES/LFS/LGS/LSS: a 32-bit operand reads a 6-byte m16:32, a 16-bit one a 4-byte
+    /// m16:16; both parts are read before either register is written). Accesses through es, fs
+    /// and gs then add the selector's base; ds and ss keep base 0 for translated accesses, but
+    /// the selector is what DOS services read (X-COM: `lds edx,[saved int 08h vector]` before
+    /// int 21h AX=2508h). Watcom's runtime reads the environment through the PSP:2Ch selector
+    /// with lfs (samdemo; issue 1500).
+    fn flat_far_pointer_load(&mut self, instr: &iced_x86::Instruction) {
+        use iced_x86::Mnemonic::*;
+        use iced_x86::Register;
+        let sreg = match instr.mnemonic() {
+            Lds => Register::DS,
+            Les => Register::ES,
+            Lfs => Register::FS,
+            Lgs => Register::GS,
+            _ => Register::SS,
+        };
+        let wide = op_size(instr, 0) == 32;
+        let (typ, sel_at) = if wide { ("u32", 4u32) } else { ("u16", 2) };
+        self.line(format!("let fp_addr: u32 = {};", self.gen_addr(instr)));
+        self.line(format!(
+            "let fp_off = {}; let fp_sel = {};",
+            get_mem(typ.into(), "fp_addr".into()),
+            get_mem("u16".into(), format!("fp_addr.wrapping_add({sel_at})")),
+        ));
+        // The module, not the codegen-wide flat-DOS flag set_reg reads: the same text whichever
+        // module another CodeGen last set it for.
+        let n = super::sreg_index(sreg).unwrap_or(0);
+        self.line(format!("ctx.set_sreg({n}, fp_sel);"));
+        // `lss esp`: translated code addresses the stack linearly, so esp is the offset plus
+        // the new ss's base, as after `mov ss; mov esp` (gen_instr; issue 1767).
+        let off = if sreg == Register::SS && instr.op0_register() == Register::ESP {
+            "fp_off.wrapping_add(ctx.seg_base(2))"
+        } else {
+            "fp_off"
+        };
+        self.line(self.set_op(instr, 0, off.into()));
+    }
 }
 
 /// The signed bit offset of bt/bts/btr/btc with a memory operand and a register index: the
 /// register sign-extended (a 16-bit index ranges over -32768..32767 bits).
-fn bit_offset(reg: iced_x86::Register) -> String {
+pub(super) fn bit_offset(reg: iced_x86::Register) -> String {
     let r = get_reg(reg);
     if reg.size() == 2 {
         format!("{r} as i16 as i32")
@@ -618,5 +752,19 @@ mod tests {
         assert!(bit_offset(Register::CX).ends_with(" as i16 as i32"));
         assert!(bit_offset(Register::ECX).ends_with(" as i32"));
         assert!(!bit_offset(Register::ECX).contains("i16"));
+    }
+}
+
+impl CodeGen<'_> {
+    /// The port of `in`/`out` imm8: read at run time when the instruction is patched (issue
+    /// 1766), first into a local, since the port expression sits in a call taking ctx.
+    fn imm8_port(&mut self, instr: &iced_x86::Instruction) -> String {
+        match self.patched_imm(instr, "u8") {
+            Some(v) => {
+                self.line(format!("let port = {v} as u16;"));
+                "port".into()
+            }
+            None => format!("{:#x}u16", instr.immediate8()),
+        }
     }
 }

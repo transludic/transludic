@@ -81,6 +81,17 @@ pub mod ta {
 pub struct VsKey {
     /// XYZRHW positions: already in screen space (`u_screen` maps them).
     pub rhw: bool,
+    /// XYZRHW positions drawn without a depth test (no depth buffer, or ZENABLE off): a z
+    /// outside [0, 1] isn't clipped. Wine flattens z to 0 there and takes table fog from the
+    /// vertex's z (ffp_varying_fogcoord = ec_pos.z); z is clamped into the depth range instead
+    /// (WebGPU's table fog still reads the window depth), and the GL table fog reads the
+    /// vertex's own z under an orthogonal projection, or w = 1 / rhw under a perspective one
+    /// (fog_coord), so the fog of a z inside it is unchanged (d3d9 visual.c
+    /// test_table_fog_zw, test_fog's transformed table fog).
+    // provenance: wine-informed dlls/wined3d/glsl_shader.c get_projection_matrix
+    // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix (z_scale 0 when !zenable),
+    // shader_glsl_generate_ffp_vertex_shader (WINED3D_FFP_VS_FOG_DEPTH, transformed)
+    pub rhw_flat_z: bool,
     pub normal: bool,
     pub diffuse: bool,
     pub specular: bool,
@@ -91,9 +102,13 @@ pub struct VsKey {
     pub tex_dims: [u8; 8],
     pub lighting: bool,
     /// Light types of the enabled lights, in order (D3DLIGHTTYPE: 1 point, 2 spot, 3
-    /// directional), 0 after the last.
+    /// directional, 4 DirectDraw's D3DLIGHT_PARALLELPOINT), 0 after the last.
     pub lights: [u8; 8],
     pub local_viewer: bool,
+    /// DirectDraw before 7's lighting (Wine: WINED3D_LEGACY_FFP_LIGHTING, set by ddraw for
+    /// every interface but IDirectDraw7): point and spot attenuation over (range - d) / range,
+    /// not divided by, and no specular at power 0.
+    pub legacy_lighting: bool,
     pub normalize: bool,
     pub specular_enable: bool,
     /// D3DMATERIALCOLORSOURCE of diffuse, specular, ambient, emissive (0 material, 1 color1,
@@ -109,6 +124,8 @@ pub struct VsKey {
     /// factor of pretransformed vertices, or FOGVERTEXMODE none), 5 the eye depth itself (for
     /// table fog, which the pixel side computes).
     pub fog: u8,
+    /// Table fog (fog 5) coordinate: glsl::fog_coord (1 clip z, 2 clip w).
+    pub fog_coord: u8,
     pub range_fog: bool,
     pub point_size: bool,
     /// User clip planes enabled (bit per plane; WebGPU only, ffp_wgsl.rs).
@@ -141,6 +158,11 @@ pub struct PsKey {
     /// User clip planes: the clip distance interpolators to test (wgsl::clip_vec4s; WebGPU
     /// only).
     pub clip: u8,
+    /// Direct3D-immediate-mode colour keying (D3DRENDERSTATE_COLORKEYENABLE with a stage-0
+    /// texture that has a source colour key): stage 0's texel is discarded when it lies in the
+    /// key's range (State::color_key). Wine: wined3d_ffp_get_fs_settings color_key_enabled,
+    /// glsl_shader.c shader_glsl_generate_colour_key_test.
+    pub color_key: bool,
 }
 
 // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)
@@ -195,15 +217,21 @@ void main() {
         // interpolation.
         s.push_str(
             "    vec4 ec_pos = vec4(a_pos.xyz, 1.0);
+    float d3d_ez = a_pos.z;
     float w = (a_pos.w == 0.0) ? 1.0 : 1.0 / a_pos.w;
     vec4 clip = vec4((a_pos.x - u_screen.x) * u_screen.z - 1.0, (a_pos.y - u_screen.y) * u_screen.w + 1.0, a_pos.z, 1.0) * w;
-    gl_Position = d3d_fixup(clip);
 ",
         );
+        if k.rhw_flat_z {
+            s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
+        }
+        s.push_str("    gl_Position = d3d_fixup(clip);\n");
     } else {
         s.push_str(
             "    vec4 ec_pos = u_wv * vec4(a_pos.xyz, 1.0);
-    gl_Position = d3d_fixup(u_proj * ec_pos);
+    vec4 d3d_clip = u_proj * ec_pos;
+    gl_Position = d3d_fixup(d3d_clip);
+    float d3d_ez = ec_pos.z;
     ec_pos /= ec_pos.w;
 ",
         );
@@ -245,9 +273,14 @@ void main() {
                     );
                 }
                 if k.specular_enable {
+                    let power0 = if k.legacy_lighting {
+                        " && u_mat_power > 0.0"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         s,
-                        "        if (dot(dir, normal) > 0.0 && t > 0.0) specular += pow(t, u_mat_power) * u_light_specular[{i}] * att;"
+                        "        if (dot(dir, normal) > 0.0 && t > 0.0{power0}) specular += pow(t, u_mat_power) * u_light_specular[{i}] * att;"
                     );
                 }
             };
@@ -262,15 +295,41 @@ void main() {
                     }
                     s.push_str("    }\n");
                 }
+                4 => {
+                    // D3DLIGHT_PARALLELPOINT (DirectDraw's; Wine: parallel_point_light_count):
+                    // the direction to the light's position, unattenuated.
+                    let _ = writeln!(
+                        s,
+                        "    {{ ambient += u_light_ambient[{i}].xyz; att = 1.0; dir = ffp_normalize(u_light_pos[{i}].xyz);"
+                    );
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
                 _ => {
                     let _ = writeln!(
                         s,
                         "    dir = u_light_pos[{i}].xyz - ec_pos.xyz;
-    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;
-    if (dst.y <= u_light_att[{i}].x) {{
+    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;"
+                    );
+                    if k.legacy_lighting {
+                        // Wine: the range-relative distance, and no reciprocal (below).
+                        let _ = writeln!(
+                            s,
+                            "    dst.y = (u_light_att[{i}].x - dst.y) / u_light_att[{i}].x; dst.z = dst.y * dst.y;
+    if (dst.y > 0.0) {{
+        dir = ffp_normalize(dir);
+        att = dot(dst, u_light_att[{i}].yzw);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "    if (dst.y <= u_light_att[{i}].x) {{
         dir = ffp_normalize(dir);
         att = 1.0 / dot(dst, u_light_att[{i}].yzw);"
-                    );
+                        );
+                    }
                     if ty == 2 {
                         // u_light_spot: cos(theta / 2), cos(phi / 2), falloff.
                         let _ = writeln!(
@@ -304,7 +363,7 @@ void main() {
     // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
-    // provenance-end
+        // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4(normal, 1.0)".to_string(),
@@ -344,7 +403,10 @@ void main() {
     let depth = if k.range_fog {
         "length(ec_pos.xyz)"
     } else {
-        "abs(ec_pos.z)"
+        // The eye z before the divide by w: d3d9 visual.c test_fog (FFP, vertex fog, a view
+        // matrix with _44 = 2) expects 1 - exp(-0.6) at z 0.2 * 3, not z / w (Wine divides
+        // first and marks it todo_wine).
+        "abs(d3d_ez)"
     };
     match k.fog {
         1 => {
@@ -360,9 +422,16 @@ void main() {
             );
         }
         4 => s.push_str("    d3d_fog = specular_in.w;\n"),
-        5 => {
-            let _ = writeln!(s, "    d3d_fog = {depth};");
-        }
+        // Table fog's coordinate (glsl::fog_coord): an XYZRHW vertex's own z, or w = 1 / rhw.
+        // That is Windows' (d3d9 visual.c test_fog). Under a perspective projection Wine 12.0-rc1
+        // fogs fixed-function vertices by abs(ec_pos.z) and XYZRHW ones by ec_pos.z, their own z
+        // (glsl_shader.c:9432, 9436), the todo_wine_if at visual.c:28755.
+        5 => s.push_str(match (k.rhw, k.fog_coord) {
+            (true, 1) => "    d3d_fog = a_pos.z;\n",
+            (true, _) => "    d3d_fog = clip.w;\n",
+            (false, 1) => "    d3d_fog = d3d_clip.z;\n",
+            (false, _) => "    d3d_fog = d3d_clip.w;\n",
+        }),
         _ => s.push_str("    d3d_fog = 1.0;\n"),
     }
     // provenance-end
@@ -463,6 +532,12 @@ fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 
     let _ = writeln!(out, "    {d}{m} = {e};");
 }
 
+/// Stage `i` samples its texture: its ops read it, or (stage 0) the colour key tests it (Wine:
+/// shader_glsl_generate_ffp_fragment_shader samples stage 0 for color_key_enabled).
+pub(super) fn samples(k: &PsKey, i: usize, st: &Stage) -> bool {
+    uses_texture(st) || (i == 0 && k.color_key)
+}
+
 fn uses_texture(st: &Stage) -> bool {
     let any = |args: [u8; 3]| args.iter().any(|&a| a & ta::SELECTMASK == ta::TEXTURE);
     any(st.carg)
@@ -484,9 +559,12 @@ pub fn fragment(k: &PsKey) -> String {
     s.push_str(glsl::VARYINGS_IN);
     s.push_str(glsl::FRAG_COMMON_UNIFORMS);
     s.push_str("uniform vec4 u_tfactor;\nuniform vec4 u_tssconst[8];\nuniform vec4 u_bumpenv[8];\nuniform vec2 u_bumplum[8];\n");
+    if k.color_key {
+        s.push_str("uniform vec4 u_colorkey[2];\n");
+    }
     let n = (k.count as usize).min(8);
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if uses_texture(st) {
+        if samples(k, i, st) {
             let t = match st.tex_type {
                 1 => "samplerCube",
                 2 => "sampler3D",
@@ -500,7 +578,7 @@ pub fn fragment(k: &PsKey) -> String {
         "    vec4 ret = d3d_c0;\n    vec4 temp_reg = vec4(0.0);\n    vec4 arg0, arg1, arg2;\n",
     );
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if !uses_texture(st) {
+        if !samples(k, i, st) {
             let _ = writeln!(s, "    vec4 tex{i} = vec4(1.0);");
             continue;
         }
@@ -535,6 +613,12 @@ pub fn fragment(k: &PsKey) -> String {
                 "    tex{i}.rgb *= clamp(tex{b}.z * u_bumplum[{b}].x + u_bumplum[{b}].y, 0.0, 1.0);"
             );
         }
+    }
+    if k.color_key && n > 0 {
+        // Wine: shader_glsl_generate_colour_key_test (low and high carry the half-step slop).
+        s.push_str(
+            "    if (all(greaterThanEqual(tex0, u_colorkey[0])) && all(lessThan(tex0, u_colorkey[1])))\n        discard;\n",
+        );
     }
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {

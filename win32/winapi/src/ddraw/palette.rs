@@ -19,6 +19,7 @@ pub const DDPCAPS_PRIMARYSURFACE: u32 = 0x0000_0010;
 pub const DDPCAPS_ALLOW256: u32 = 0x0000_0040;
 pub const DDPCAPS_1BIT: u32 = 0x0000_0100;
 pub const DDPCAPS_2BIT: u32 = 0x0000_0200;
+pub const DDPCAPS_ALPHA: u32 = 0x0000_0400;
 
 pub struct Palette {
     /// The COM pointer.
@@ -200,6 +201,21 @@ pub fn palette_unref(palette: &Rc<RefCell<Palette>>) -> u32 {
         (p.refs, p.addr, p.holder)
     };
     if left == 0 {
+        // Wine: ddraw_palette_Release: a freed DDPCAPS_PRIMARYSURFACE palette is taken off the
+        // primary (ddraw->primary->palette = NULL), so its GetPalette is DDERR_NOPALETTEATTACHED.
+        if palette.borrow().flags & DDPCAPS_PRIMARYSURFACE != 0 {
+            // (try_borrow: a surface being torn down holds its own borrow and drops the palette
+            // itself.)
+            if let Ok(surfaces) = crate::ddraw::state().surf.try_borrow() {
+                for s in surfaces.values() {
+                    if let Ok(mut s) = s.try_borrow_mut() {
+                        if s.palette.as_ref().is_some_and(|p| Rc::ptr_eq(p, palette)) {
+                            s.palette = None;
+                        }
+                    }
+                }
+            }
+        }
         state().palette.borrow_mut().remove(&addr);
         if let Some(h) = holder {
             release_by_holder(h);
@@ -259,8 +275,10 @@ pub mod IDirectDrawPalette {
     /// Wine: dlls/ddraw/palette.c ddraw_palette_Release. (Surfaces it is set on hold their own
     /// references: it outlives the program's last one while it is set.)
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        palette_of(this).map_or(0, |p| palette_unref(&p))
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let left = palette_of(this).map_or(0, |p| palette_unref(&p));
+        crate::ddraw::ddraw::send_pending_display_change(ctx);
+        left
     }
 
     /// Wine: dlls/ddraw/palette.c ddraw_palette_GetCaps: the flags it was created with.
@@ -374,7 +392,14 @@ pub mod IDirectDrawPalette {
         };
         palette.borrow_mut().set(start, count, &src);
         // The screen shows the new colors (palette fades change nothing else).
-        let surfaces: Vec<_> = state().surf.borrow().values().cloned().collect();
+        // Each surface once: the table has it under each of its interfaces (issue 0927).
+        let surfaces: Vec<_> = state()
+            .surf
+            .borrow()
+            .iter()
+            .filter(|(a, s)| **a == s.borrow().addr)
+            .map(|(_, s)| s.clone())
+            .collect();
         for surface in surfaces {
             let mut surface = surface.borrow_mut();
             if surface

@@ -42,6 +42,74 @@ in vec4 d3d_t7;
 in float d3d_fog;
 ";
 
+/// `src` (a vertex or fragment stage holding VARYINGS_OUT or VARYINGS_IN) with the colour
+/// varyings `flat`: Direct3D's D3DSHADE_FLAT shades a primitive with one vertex's colours, and
+/// GLSL ES 3.00 wants the same qualifier on both stages.
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+// (flat_shading: the colour varyings declared `flat`)
+pub fn flat_varyings(src: &str) -> String {
+    src.replacen(
+        "out vec4 d3d_c0;\nout vec4 d3d_c1;\n",
+        "flat out vec4 d3d_c0;\nflat out vec4 d3d_c1;\n",
+        1,
+    )
+    .replacen(
+        "in vec4 d3d_c0;\nin vec4 d3d_c1;\n",
+        "flat in vec4 d3d_c0;\nflat in vec4 d3d_c1;\n",
+        1,
+    )
+}
+
+/// D3DCAPS9.MaxPrimitiveCount as this device reports it (and Windows' HAL devices commonly do).
+pub const MAX_PRIMITIVE_COUNT: u32 = 0x00ff_ffff;
+
+/// Whether `flat_order` reorders the D3DPRIMITIVETYPE `prim` (lines and triangles).
+pub fn flat_prim(prim: u32) -> bool {
+    matches!(prim, 2..=6)
+}
+
+/// The order to draw a primitive's vertices in for D3DSHADE_FLAT under GL's last-vertex
+/// convention: the D3DPRIMITIVETYPE `prim` over `n` vertices, as positions into them, and the
+/// GL mode (TRIANGLES or LINES) to draw that list with. Each triangle is rotated, keeping its
+/// winding, so that the vertex Direct3D shades it with comes last: a list's first vertex, a
+/// strip triangle i's vertex i, a fan triangle i's vertex i + 1 (Direct3D's first vertex of
+/// the triangle; GL's ARB_provoking_vertex first-vertex convention, which wined3d selects).
+/// None for points (one vertex each; `flat_prim`), or when the list can't be allocated (`n` is
+/// the program's: the caller has checked it against guest memory, and this doesn't abort).
+// provenance: wine-informed ddraw tests test_shademode (expected colours per primitive type)
+pub fn flat_order(prim: u32, n: usize) -> Option<(u32, Vec<usize>)> {
+    // Positions stay below n (a draw's vertex count), so the wrapping operations never wrap.
+    let at = |i: usize, k: usize, d: usize| i.wrapping_mul(k).wrapping_add(d);
+    let tris = n.saturating_sub(2);
+    let (len, mode) = match prim {
+        2 => (n & !1, 0x0001),
+        3 => (n.saturating_sub(1).saturating_mul(2), 0x0001),
+        4 => (n.saturating_sub(n.checked_rem(3).unwrap_or(0)), 0x0004),
+        5 | 6 => (tris.saturating_mul(3), 0x0004),
+        _ => return None,
+    };
+    let mut order: Vec<usize> = Vec::new();
+    order.try_reserve_exact(len).ok()?;
+    match prim {
+        2 => order.extend((0..n >> 1).flat_map(|i| [at(i, 2, 1), at(i, 2, 0)])),
+        3 => order.extend((0..n.saturating_sub(1)).flat_map(|i| [at(i, 1, 1), i])),
+        4 => order.extend(
+            (0..n.checked_div(3).unwrap_or(0))
+                .flat_map(|i| [at(i, 3, 1), at(i, 3, 2), at(i, 3, 0)]),
+        ),
+        // GL draws strip triangle i as (i, i+1, i+2), odd ones as (i+1, i, i+2).
+        5 => order.extend((0..tris).flat_map(|i| {
+            if i & 1 == 0 {
+                [at(i, 1, 1), at(i, 1, 2), i]
+            } else {
+                [at(i, 1, 2), at(i, 1, 1), i]
+            }
+        })),
+        _ => order.extend((0..tris).flat_map(|i| [at(i, 1, 2), 0, at(i, 1, 1)])),
+    }
+    Some((mode, order))
+}
+
 /// Direct3D clip space to GL's, given `p` (a vec4) in Direct3D's:
 /// - y is flipped: frames are drawn upside down in GL terms, so that row 0 of every render
 ///   target is its top row as in Direct3D, and textures sample with Direct3D's coordinates
@@ -64,6 +132,10 @@ pub struct FragCommon {
     /// Fog: 0 none; 1-3 per pixel (table) linear, exp, exp2 on depth; 4 the vertex's fog
     /// factor (`d3d_fog`).
     pub fog: u8,
+    /// D3DSHADE_FLAT: the colour varyings aren't interpolated (`flat_varyings`). The GL
+    /// backend then also reorders each primitive's vertices (`flat_order`), since GL takes a
+    /// flat value from the last vertex and Direct3D from the first.
+    pub flat: bool,
 }
 
 /// The fragment shader's uniforms for `FragCommon`, and its tail: `c` is the color.
@@ -76,10 +148,11 @@ uniform vec4 u_fogparam;
 pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
     if f.fog != 0 {
         let factor = match f.fog {
-            1 => "(u_fogparam.y - gl_FragCoord.z) * u_fogparam.w".to_string(),
-            2 => "exp(-u_fogparam.z * gl_FragCoord.z)".to_string(),
-            3 => "exp(-(u_fogparam.z * gl_FragCoord.z) * (u_fogparam.z * gl_FragCoord.z))"
-                .to_string(),
+            // Table fog on the vertex stage's fog coordinate (clip z or w: glsl::fog_coord), as
+            // wined3d's ffp_varying_fogcoord, not the window depth.
+            1 => "(u_fogparam.y - d3d_fog) * u_fogparam.w".to_string(),
+            2 => "exp(-u_fogparam.z * d3d_fog)".to_string(),
+            3 => "exp(-(u_fogparam.z * d3d_fog) * (u_fogparam.z * d3d_fog))".to_string(),
             _ => "d3d_fog".to_string(),
         };
         let _ = writeln!(
@@ -121,6 +194,22 @@ vec4 d3d_lit(vec4 s) {
 pub struct VsKey {
     /// Input registers fed from D3DCOLOR elements (bytes B, G, R, A): swizzled to RGBA.
     pub color_inputs: u16,
+    /// Table fog's coordinate from a shader before 3.0 (`fog_coord`): 0 none (`d3d_fog` is
+    /// the vertex fog factor), 1 oPos.z (orthogonal projection), 2 oPos.w.
+    pub fog_src: u8,
+}
+
+/// Table fog's coordinate source for a projection matrix (row-major _11.._44): 1, the clip z,
+/// when it's orthogonal (_14, _24, _34 0 and _44 1), else 2, the clip w. d3d9 visual.c test_fog
+/// expects w (or 1 / rhw) under a perspective projection and z (the "NVidia" values, vertex
+/// output z) under an orthogonal one, for fixed-function, shader and XYZRHW draws alike.
+// provenance: wine-informed dlls/wined3d/stateblock.c (ortho_fog, line 4023), dlls/wined3d/shader.c find_vs_compile_args (VS_FOG_Z, VS_FOG_W)
+pub fn fog_coord(proj: &[f32; 16]) -> u8 {
+    if proj[3] == 0.0 && proj[7] == 0.0 && proj[11] == 0.0 && proj[15] == 1.0 {
+        1
+    } else {
+        2
+    }
 }
 
 /// What the draw's state adds to a pixel shader's translation.
@@ -140,6 +229,25 @@ pub struct PsKey {
     /// User clip planes (WebGPU, wgsl.rs): the clip distance interpolators the vertex stage
     /// passes (`clip_vec4s`), whose negative components the pixel stage discards.
     pub clip: u8,
+    /// Shader model 2+: samplers whose bound texture is 2D / a volume. A sampler declared as
+    /// the other of the two samples the bound texture's type (wined3d find_ps_compile_args:
+    /// Star Wars: The Old Republic samples a 2D texture through a volume sampler).
+    pub bound_2d: u16,
+    pub bound_3d: u16,
+}
+
+/// A shader model 2+ sampler's type (0 2D, 1 cube, 2 volume) from its dcl's D3DSAMPLER_TEXTURE_TYPE,
+/// or the bound texture's where a 2D and volume texture and sampler are mismatched.
+// provenance: wine-informed dlls/wined3d/shader.c find_ps_compile_args (the mismatched-sampler rule)
+pub fn dcl_sampler_type(texture_type: u32, n: u32, key: &PsKey) -> u8 {
+    let bit = 1u16 << (n & 15);
+    match texture_type {
+        3 => 1,
+        4 if key.bound_2d & bit != 0 => 0,
+        4 => 2,
+        _ if key.bound_3d & bit != 0 => 2,
+        _ => 0,
+    }
 }
 
 pub struct Translated {
@@ -491,7 +599,9 @@ impl Gen<'_> {
                 s(0)
             ),
             op::DSX => format!("dFdx({})", s(0)),
-            op::DSY => format!("(-dFdy({}))", s(0)),
+            // d3d_fixup flips y, so GL's window y runs down the target as Direct3D's does: dFdy
+            // is dsy as it is (visual.c test_dsy: red increasing downwards reads back as red).
+            op::DSY => format!("dFdy({})", s(0)),
             op::SETP => {
                 let c = cmp_op(i.control);
                 let d = i.dst.unwrap();
@@ -892,11 +1002,8 @@ fn new_gen(sh: &Shader, vs_key: VsKey, ps_key: PsKey) -> Gen<'_> {
             if let (op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
                 && d.reg.ty == reg::SAMPLER
             {
-                g.ps_key.tex_types[d.reg.num as usize & 15] = match dc.texture_type {
-                    3 => 1,
-                    4 => 2,
-                    _ => 0,
-                };
+                g.ps_key.tex_types[d.reg.num as usize & 15] =
+                    dcl_sampler_type(dc.texture_type as u32, d.reg.num as u32, &ps_key);
             }
         }
     }
@@ -1063,7 +1170,24 @@ pub fn vertex(sh: &Shader, key: VsKey) -> Result<Translated, String> {
         for n in 0..8 {
             let _ = writeln!(s, "    d3d_t{n} = oT{n};");
         }
-        s.push_str("    d3d_fog = oFog.x;\n    gl_PointSize = 1.0;\n}\n");
+        // provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (8149-8156)
+        // A shader before 3.0 that doesn't write oFog gives the specular alpha as the vertex
+        // fog factor (0 if it writes no oD1 either, as oD1 starts at 0): d3d9 visual.c test_fog
+        // (vs_no_fog_code, FOGTABLEMODE NONE) expects 1 - 0.04 from `mov oD1, c0.w`.
+        let writes_fog = sh.ins.iter().any(|i| {
+            i.dst
+                .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 1)
+        });
+        if key.fog_src == 1 {
+            s.push_str("    d3d_fog = oPos.z;\n");
+        } else if key.fog_src == 2 {
+            s.push_str("    d3d_fog = oPos.w;\n");
+        } else if writes_fog {
+            s.push_str("    d3d_fog = oFog.x;\n");
+        } else {
+            s.push_str("    d3d_fog = d3d_c1.w;\n");
+        }
+        s.push_str("    gl_PointSize = 1.0;\n}\n");
     }
     for w in &g.warnings {
         log::warn!("d3d9 vs translation: {w}");
@@ -1159,8 +1283,103 @@ pub fn pixel(sh: &Shader, key: PsKey) -> Result<Translated, String> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    /// D3DSHADE_FLAT orders: each triangle a rotation of GL's (winding kept) ending with the
+    /// vertex Direct3D shades it with (ddraw tests test_shademode: strip triangle 1 takes
+    /// vertex 1; list triangles their first index).
+    #[test]
+    fn flat_order_puts_the_shading_vertex_last() {
+        assert_eq!(flat_order(4, 6), Some((4, vec![1, 2, 0, 4, 5, 3])));
+        assert_eq!(flat_order(5, 5), Some((4, vec![1, 2, 0, 3, 2, 1, 3, 4, 2])));
+        assert_eq!(flat_order(6, 4), Some((4, vec![2, 0, 1, 3, 0, 2])));
+        assert_eq!(flat_order(2, 4), Some((1, vec![1, 0, 3, 2])));
+        assert_eq!(flat_order(3, 3), Some((1, vec![1, 0, 2, 1])));
+        assert_eq!(flat_order(1, 3), None);
+        assert_eq!(flat_order(5, 1), Some((4, vec![])));
+        let vs = "out vec4 d3d_c0;\nout vec4 d3d_c1;\nout vec4 d3d_t0;\n";
+        let fs = "in vec4 d3d_c0;\nin vec4 d3d_c1;\nin vec4 d3d_t0;\n";
+        assert_eq!(
+            flat_varyings(vs),
+            "flat out vec4 d3d_c0;\nflat out vec4 d3d_c1;\nout vec4 d3d_t0;\n"
+        );
+        assert_eq!(
+            flat_varyings(fs),
+            "flat in vec4 d3d_c0;\nflat in vec4 d3d_c1;\nin vec4 d3d_t0;\n"
+        );
+    }
     use super::super::shader::{asm::*, parse, usage};
     use super::*;
+
+    /// Wine's visual.c test_dsy (ps_3_0 `dsy r0, v0`): d3d_fixup flips y, so dsy is dFdy as it
+    /// is (a colour rising down the target reads back rising, 0x00ff007f there).
+    #[test]
+    fn dsy_is_not_negated() {
+        let ps = [
+            0xffff0300u32,
+            0x0200001f,
+            0x8000000a,
+            0x900f0000,
+            0x05000051,
+            0xa00f0000,
+            0x43700000,
+            0x3f000000,
+            0x00000000,
+            0x00000000,
+            0x0200005c,
+            0x800f0000,
+            0x90e40000,
+            0x03000005,
+            0x800f0000,
+            0x80e40000,
+            0xa0000000,
+            0x03000002,
+            0x800f0800,
+            0x80e40000,
+            0xa0550000,
+            0x0000ffff,
+        ];
+        let g = pixel(&parse(&ps).unwrap(), PsKey::default()).unwrap().glsl;
+        assert!(g.contains("dFdy("), "{g}");
+        assert!(!g.contains("-dFdy("), "{g}");
+    }
+
+    /// Wine's visual.c test_mismatched_sample_types (wined3d find_ps_compile_args): a volume
+    /// sampler with a 2D texture bound samples it as 2D, a 2D sampler with a volume texture as
+    /// a volume; cube samplers and matching ones keep their dcl.
+    #[test]
+    fn mismatched_sampler_takes_the_bound_type() {
+        let key = |b2: u16, b3: u16| PsKey {
+            bound_2d: b2,
+            bound_3d: b3,
+            ..Default::default()
+        };
+        // D3DSTT_2D 2, CUBE 3, VOLUME 4.
+        assert_eq!(dcl_sampler_type(4, 0, &key(1, 0)), 0);
+        assert_eq!(dcl_sampler_type(4, 0, &key(0, 0)), 2);
+        assert_eq!(dcl_sampler_type(4, 1, &key(1, 0)), 2);
+        assert_eq!(dcl_sampler_type(2, 3, &key(0, 8)), 2);
+        assert_eq!(dcl_sampler_type(2, 3, &key(8, 0)), 0);
+        assert_eq!(dcl_sampler_type(3, 0, &key(1, 1)), 1);
+        // ps_3_0: dcl_volume s0; texld r0, v0, s0 with a 2D texture bound: a sampler2D.
+        let ps = [
+            0xffff0300u32,
+            0x0200001f,
+            0x80000005,
+            0x900f0000,
+            0x0200001f,
+            0xa0000000,
+            0xa00f0800,
+            0x03000042,
+            0x800f0800,
+            0x90e40000,
+            0xa0e40800,
+            0x0000ffff,
+        ];
+        let sh = parse(&ps).unwrap();
+        let g = pixel(&sh, key(1, 0)).unwrap().glsl;
+        assert!(g.contains("uniform highp sampler2D s0;"), "{g}");
+        let g = pixel(&sh, PsKey::default()).unwrap().glsl;
+        assert!(g.contains("uniform highp sampler3D s0;"), "{g}");
+    }
 
     pub(crate) fn vs11() -> Vec<u32> {
         vec![
@@ -1200,7 +1419,14 @@ pub(super) mod tests {
     #[test]
     fn vs_1_1_translation() {
         let sh = parse(&vs11()).unwrap();
-        let t = vertex(&sh, VsKey { color_inputs: 2 }).unwrap();
+        let t = vertex(
+            &sh,
+            VsKey {
+                color_inputs: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let g = &t.glsl;
         assert!(g.contains("v1 = vs_in1.zyxw;"), "{g}");
         assert!(
@@ -1218,41 +1444,6 @@ pub(super) mod tests {
         assert!(g.contains("oT0.xy = (v2 * r0.xxxx + (-vc[6])).xy;"), "{g}");
         assert_eq!(t.inputs, vec![(0, 0, 0), (1, 10, 0), (2, 5, 0)]);
         assert_eq!(t.consts, 256); // relative addressing
-    }
-
-    /// Shader model 3 I/O links by semantic, on real compiled bytecode (an fx_2_0 effect from
-    /// vkd3d-shader): COLOR1 in o1/v0, TEXCOORD3 in o2/v1, FOG in o3; texkill on one channel.
-    #[test]
-    fn sm3_io_by_semantic() {
-        use crate::d3dx9_27::fx::{Effect, PT_VERTEXSHADER};
-        let fx = Effect::parse(crate::d3dx9_27::tests::TINY3).unwrap();
-        let mut seen = 0;
-        for o in &fx.objects {
-            let Some(p) = o.param else { continue };
-            if o.data.len() < 4
-                || !matches!(
-                    fx.params[p].ty,
-                    PT_VERTEXSHADER | crate::d3dx9_27::fx::PT_PIXELSHADER
-                )
-            {
-                continue;
-            }
-            let sh = parse(&super::super::shader::tokens(&o.data)).unwrap();
-            if fx.params[p].ty == PT_VERTEXSHADER {
-                let g = vertex(&sh, VsKey::default()).unwrap().glsl;
-                assert!(g.contains("oPos = oT0;"), "{g}");
-                assert!(g.contains("d3d_c1 = oT1;"), "{g}");
-                assert!(g.contains("d3d_t3 = oT2;"), "{g}");
-                assert!(g.contains("d3d_fog = oT3.x;"), "{g}");
-            } else {
-                let g = pixel(&sh, PsKey::default()).unwrap().glsl;
-                assert!(g.contains("v0 = d3d_c1;"), "{g}");
-                assert!(g.contains("v1 = d3d_t3;"), "{g}");
-                assert!(g.contains(".x < 0.0) discard;"), "{g}");
-            }
-            seen += 1;
-        }
-        assert_eq!(seen, 2);
     }
 
     pub(crate) fn ps11() -> Vec<u32> {

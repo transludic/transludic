@@ -632,7 +632,8 @@ def layout_for(r, work):
 # gate
 
 def winapi_functions():
-    """winapi's function list (what the gate and the builtins table are made against)."""
+    """winapi's function list (what the gate and the builtins table are made against), from every
+    winapi crate's sources (winapi_have.py expands the core's src: convert/winapi_roots.py)."""
     r = subprocess.run([sys.executable, "-I", os.path.join(CONVERT, "winapi_have.py"), os.path.join(REPO, "win32", "winapi", "src")],
                        capture_output=True, text=True, check=True)
     return r.stdout
@@ -784,8 +785,8 @@ def credits(r, site):
 </head><body>
 <h1>Credits</h1>
 <p>This build of {title} was made on this computer with
-<a href="https://github.com/utsushiapp/utsushi">Utsushi</a> (Apache-2.0), which began as a fork of Evan Martin's
-<a href="https://github.com/evmar/theseus">Theseus</a>. Utsushi translated the game's own program into WebAssembly;
+<a href="https://github.com/transludic/transludic">Transludic</a> (Apache-2.0), which began as a fork of Evan Martin's
+<a href="https://github.com/evmar/theseus">Theseus</a>. Transludic translated the game's own program into WebAssembly;
 its runtime and web page are Apache-2.0 too, with the third-party notices kept in its source.</p>
 <p>The game and its files belong to their publisher and are under the game's own licence. This build is for the
 personal use of the person who owns the game.</p>

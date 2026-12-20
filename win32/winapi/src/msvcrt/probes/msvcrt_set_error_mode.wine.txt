@@ -1,0 +1,18 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AD30000: builtin
+export _set_error_mode: yes
+_set_error_mode(3)=0 errno=0
+_set_error_mode(1)=0 errno=0
+_set_error_mode(3)=1 errno=0
+_set_error_mode(2)=1 errno=0
+_set_error_mode(3)=2 errno=0
+_set_error_mode(0)=2 errno=0
+_set_error_mode(3)=0 errno=0
+_set_error_mode(4)=0 errno=0
+_set_error_mode(3)=4 errno=0
+_set_error_mode(-1)=4 errno=0
+_set_error_mode(3)=-1 errno=0
+_set_error_mode(16)=-1 errno=0
+_set_error_mode(3)=16 errno=0
+_set_error_mode(0)=16 errno=0
+_set_error_mode(3)=0 errno=0

@@ -38,7 +38,24 @@ class Pass {
   drawIndexed(...a) { this.draw(...a); }
   end() { this.check("end"); this.ended = true; }
 }
-for (const m of ["setBindGroup", "setViewport", "setScissorRect", "setStencilReference", "setBlendConstant", "setVertexBuffer", "setIndexBuffer"]) {
+// A viewport or scissor outside the pass's attachment fails WebGPU's validation (the command buffer).
+Pass.prototype.size = function () {
+  const a = this.desc.colorAttachments.find((c) => c) ?? this.desc.depthStencilAttachment;
+  return a?.view?.__size;
+};
+Pass.prototype.setViewport = function (x, y, w, h, ...rest) {
+  this.check("setViewport");
+  const sz = this.size();
+  if (sz && (x + w > sz[0] || y + h > sz[1])) errors.push(`viewport ${[x, y, w, h]} outside the ${sz} target`);
+  this.calls.push(["setViewport", x, y, w, h, ...rest]);
+};
+Pass.prototype.setScissorRect = function (x, y, w, h) {
+  this.check("setScissorRect");
+  const sz = this.size();
+  if (sz && (x + w > sz[0] || y + h > sz[1])) errors.push(`scissor ${[x, y, w, h]} outside the ${sz} target`);
+  this.calls.push(["setScissorRect", x, y, w, h]);
+};
+for (const m of ["setBindGroup", "setStencilReference", "setBlendConstant", "setVertexBuffer", "setIndexBuffer"]) {
   Pass.prototype[m] = function (...a) { this.check(m); this.calls.push([m, ...a]); };
 }
 class Encoder {
@@ -58,7 +75,7 @@ class Encoder {
 function texture(d) {
   const t = {
     format: d.format, width: d.size[0], height: d.size[1], dimension: d.dimension, label: d.label, destroyed: false,
-    createView: () => ({ __view: true }), destroy() { this.destroyed = true; },
+    createView: () => ({ __view: true, __size: [d.size[0], d.size[1]] }), destroy() { this.destroyed = true; },
   };
   return t;
 }
@@ -66,7 +83,16 @@ function device() {
   const dev = {
     passes: [], pipelines: [], buffers: [], submits: 0,
     queue: {
-      writeBuffer(b) { if (b.destroyed && b !== dev.aux) errors.push("write to a destroyed buffer"); },
+      writeBuffer(b, at, data, off = 0, size) {
+        if (b.destroyed && b !== dev.aux) errors.push("write to a destroyed buffer");
+        // A typed array's offset and size count its elements; past its end, or the buffer's, throws.
+        const k = ArrayBuffer.isView(data) ? data.BYTES_PER_ELEMENT ?? 1 : 1;
+        const n = size ?? (data.byteLength / k - off);
+        if (off + n > data.byteLength / k || at + n * k > b.size) {
+          errors.push(`writeBuffer of ${n} elements at ${off} from ${data.byteLength} bytes into ${b.size}`);
+          throw new DOMException("writeBuffer out of range", "OperationError");
+        }
+      },
       writeTexture() {},
       submit(cbs) { dev.submits++; for (const e of cbs) for (const p of e.passes) if (!p.ended) errors.push("submit with an open pass"); },
     },
@@ -117,7 +143,7 @@ writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./scre
 const { WebGPUPlayer, MAGIC, requestGpu } = await import(join(dir, "webgpu.mjs"));
 
 // ---- a command buffer (rec.rs's form)
-const Op = { Create: 1, Destroy: 2, WriteBuffer: 20, Discard: 22, Targets: 30, Clear: 31, SetPipeline: 32, SetBindGroup: 33, Draw: 36, Blit: 50, Present: 60, Submit: 62 };
+const Op = { Create: 1, Destroy: 2, WriteBuffer: 20, Discard: 22, Targets: 30, Clear: 31, SetPipeline: 32, SetBindGroup: 33, Draw: 36, Viewport: 38, Scissor: 39, Blit: 50, Present: 60, Submit: 62 };
 class Rec {
   constructor() { this.w = [MAGIC]; }
   op(op, ...args) { this.w.push(op, ...args); return this; }
@@ -187,6 +213,32 @@ await test("more clears and blits in a submit than its aux holds", () => {
   r.op(Op.Draw, 3, 1, 0, 0);
   for (let i = 0; i < 2100; i++) r.op(Op.Blit, 13, 11, 0, 0, 8, 8, 0, 0, 8, 8, 0); // rt1 into rt0
   r.op(Op.Submit);
+  play(player, memory, r);
+});
+
+// Issue 953: the aux upload's size was in bytes, so 513 clears or blits in a submit threw, and
+// every submit after it.
+await test("600 clears in a submit upload their aux, and the next frame submits", () => {
+  const { memory, dev, player } = setup();
+  const r = targets(scene(new Rec(), 1), [11]).op(Op.SetPipeline, 3).op(Op.Draw, 3, 1, 0, 0);
+  for (let i = 0; i < 600; i++) clear(r, [0, 0, 8, 8]);
+  r.op(Op.Submit);
+  play(player, memory, r);
+  const n = dev.submits;
+  play(player, memory, targets(new Rec(), [11]).op(Op.Draw, 3, 1, 0, 0).op(Op.Submit));
+  assert(n === 1 && dev.submits === 2, `submits ${n}, then ${dev.submits}`);
+});
+
+// Issue 959: a clear on a smaller target put back the program's viewport and scissor unclamped.
+await test("a rect clear on a smaller target after a larger one's scissor and viewport stays inside it", () => {
+  const { memory, player } = setup();
+  const r = scene(new Rec(), 1);
+  r.create(20, 5, { w: 16, h: 16, d: 1, levels: 1, format: "bgra8unorm", dim: "2d", usage: 16, label: "small" });
+  r.create(21, 6, { tex: 20, dim: "2d", mip: 0, mips: 1, layer: 0, layers: 1 });
+  targets(r, [11]).op(Op.SetPipeline, 3).op(Op.Draw, 3, 1, 0, 0);
+  r.op(Op.Viewport, r.f(0), r.f(0), r.f(64), r.f(64), r.f(0), r.f(1)).op(Op.Scissor, 0, 0, 64, 64);
+  r.op(Op.Targets, 16, 16, 21, 0, 0, 0, 0).op(Op.Draw, 3, 1, 0, 0);
+  clear(r, [0, 0, 8, 8]).op(Op.Draw, 3, 1, 0, 0).op(Op.Submit);
   play(player, memory, r);
 });
 

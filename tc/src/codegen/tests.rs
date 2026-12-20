@@ -5,7 +5,7 @@ use crate::{Instr, Module, State, WindowsModule};
 
 /// The text tc generates for the instruction in `bytes`, decoded as 32-bit code at 0x1000 in a
 /// Windows module, block mode, translated with --sse.
-fn gen32(bytes: &[u8]) -> String {
+pub(super) fn gen32(bytes: &[u8]) -> String {
     gen32_fpu(bytes, None)
 }
 
@@ -266,6 +266,74 @@ fn coverage_mark_inside_a_self_loop() {
     );
 }
 
+/// LOOP counts in the address size's register (Intel SDM vol. 2A, LOOP/LOOPcc): `addr16 loop`
+/// in 32-bit code decrements CX alone, keeping ECX's high word, in both forms tc generates
+/// (function mode's condition, block mode's Context::loop16); plain `loop` decrements ECX.
+/// RollerCoaster Tycoon 2's `mov cx, 7; addr16 loop` (deusex-web issue 1915).
+#[test]
+fn addr16_loop_counts_in_cx() {
+    use crate::{Block, BlockType};
+    use std::collections::HashMap;
+    // 0x1000: inc eax; [67] loop 0x1000 / ret
+    let func = |code: &[u8]| -> String {
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let n = code.len() - 1;
+        for (at, len) in [(0, n), (n, 1)] {
+            let instrs = iced_x86::Decoder::with_ip(
+                32,
+                &code[at..at + len],
+                0x1000 + at as u64,
+                iced_x86::DecoderOptions::NONE,
+            )
+            .into_iter()
+            .map(|iced| Instr {
+                ip: state.module.local_addr(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+            state.blocks.insert(
+                0x1000 + at as u32,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(instrs),
+                },
+            );
+        }
+        let part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
+        let mut cg = CodeGen::new(&state, false, true, false);
+        let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+        cg.gen_function(f, &part, &state.blocks, &HashMap::new());
+        cg.buf
+    };
+    let t = func(&[0x40, 0x67, 0xe2, 0xfc, 0xc3]);
+    assert!(
+        t.contains("let n = (regs.ecx as u16).wrapping_sub(1);")
+            && t.contains("regs.ecx = (regs.ecx & 0xffff_0000) | n as u32; n != 0"),
+        "{t}"
+    );
+    assert!(!t.contains("regs.ecx = regs.ecx.wrapping_sub(1)"), "{t}");
+    let t = func(&[0x40, 0xe2, 0xfd, 0xc3]);
+    assert!(
+        t.contains("regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0"),
+        "{t}"
+    );
+    // Block mode: the loop's own instruction.
+    assert!(
+        gen32(&[0x67, 0xe2, 0xfc]).contains("ctx.loop16("),
+        "{}",
+        gen32(&[0x67, 0xe2, 0xfc])
+    );
+    assert!(gen32(&[0x67, 0xe0, 0xfc]).contains("ctx.loopne16("));
+    assert!(gen32(&[0xe2, 0xfd]).contains("ctx.loop32("));
+}
+
 #[test]
 fn funcs_map() {
     // One function of two blocks: `xor eax, eax; call $+5` and `ret 8`. The map gives its
@@ -330,7 +398,7 @@ fn fnstsw_top_with_static_stack() {
 
 /// The text tc generates for the instruction in `bytes`, decoded as 16-bit real-mode code at
 /// 0823:0100h in a DOS (MZ/COM) module.
-fn gen16(bytes: &[u8]) -> String {
+pub(super) fn gen16(bytes: &[u8]) -> String {
     let state = State {
         module: Module::DOS(crate::DOSModule {
             is_com: true,
@@ -371,16 +439,16 @@ fn real_mode_port_io_sizes() {
     assert!(in16.contains("set_ax(input)"), "{in16}");
     let out8 = gen16(&[0xee]); // out dx,al
     assert!(
-        out8.starts_with("dos::out(ctx, ") && out8.contains("get_al()"),
+        out8.starts_with("::dos::out(ctx, ") && out8.contains("get_al()"),
         "{out8}"
     );
     let out16 = gen16(&[0xef]); // out dx,ax
     assert!(
-        out16.starts_with("dos::out16(ctx, ") && out16.contains("get_ax()"),
+        out16.starts_with("::dos::out16(ctx, ") && out16.contains("get_ax()"),
         "{out16}"
     );
     let out16i = gen16(&[0xe7, 0x40]); // out 40h,ax
-    assert_eq!(out16i, "dos::out16(ctx, 0x40u16, ctx.cpu.regs.get_ax());");
+    assert_eq!(out16i, "::dos::out16(ctx, 0x40u16, ctx.cpu.regs.get_ax());");
     let in8i = gen16(&[0xe4, 0x60]); // in al,60h
     assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }
@@ -450,7 +518,7 @@ fn real_mode_interrupt_flag() {
 }
 
 /// Blocks of 32-bit code, one per (address, bytes), decoded at their addresses.
-fn blocks32(code: &[(u32, &[u8])]) -> std::collections::HashMap<u32, crate::Block> {
+pub(super) fn blocks32(code: &[(u32, &[u8])]) -> std::collections::HashMap<u32, crate::Block> {
     code.iter()
         .map(|&(addr, bytes)| {
             let instrs =
@@ -540,7 +608,7 @@ fn cold_functions_closure() {
 }
 
 /// gen_init of a layout DLL whose image is one header page and one section at 0x10000.
-fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
+pub(super) fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
     use crate::memory::Memory;
     let base = 0x10000u32;
     let mut mem = Memory::default();
@@ -580,7 +648,11 @@ fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
         layout: Some((layout, 1)),
         ..Default::default()
     };
-    let dir = std::env::temp_dir().join(format!("tc-split-image-{}-{tls}", std::process::id()));
+    // One directory per call: several tests run gen_init_dll in parallel threads of one process
+    // (split_image_init, init_text(false/true)), and a shared name let one remove another's files.
+    static CALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tc-split-image-{}-{tls}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut cg = CodeGen::new(&state, false, false, false);
     cg.gen_init(dir.to_str().unwrap()).unwrap();

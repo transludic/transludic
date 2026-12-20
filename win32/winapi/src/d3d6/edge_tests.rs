@@ -259,7 +259,7 @@ fn palettized_primary_and_screen_palette() {
                 DD_OK
             );
             assert_eq!(lock().screen_palette, pal);
-            let screen = d3d9::lock().screen_palette.clone().unwrap();
+            let screen = (*d3d9::lock().screen_palette).clone().unwrap();
             assert_eq!(screen.0[7], [7, 0, 0, 0xff]);
             assert_eq!(screen.1, vec![primary, back]);
             // The screen's palette isn't the texture palette (issue 503): a P8 texture's own
@@ -283,7 +283,7 @@ fn palettized_primary_and_screen_palette() {
             for s in [primary, back] {
                 assert!(d3d9::lock().objects[&s].dirty, "{s:#x} not converted again");
             }
-            let screen = d3d9::lock().screen_palette.clone().unwrap();
+            let screen = (*d3d9::lock().screen_palette).clone().unwrap();
             assert_eq!(screen.0[0], [1, 2, 3, 0xff]);
             // A texture's palette set after the screen's leaves the screen's colors (issue 503).
             let tex = 0x3020;
@@ -301,7 +301,7 @@ fn palettized_primary_and_screen_palette() {
                 },
             );
             assert_eq!(IDirectDrawSurface4::SetPalette(&mut ctx, tex, other), DD_OK);
-            assert_eq!(d3d9::lock().screen_palette.clone().unwrap(), screen);
+            assert_eq!((*d3d9::lock().screen_palette).clone().unwrap(), screen);
             assert_eq!(
                 d3d9::lock().palettes[&0][0],
                 [1, 2, 3, 0],
@@ -316,7 +316,7 @@ fn palettized_primary_and_screen_palette() {
             );
             assert_eq!(d3d9::lock().palettes[&0][0], [9, 8, 7, 0]);
             assert_eq!(
-                d3d9::lock().screen_palette.clone().unwrap().0[0],
+                (*d3d9::lock().screen_palette).clone().unwrap().0[0],
                 [9, 8, 7, 0xff]
             );
             // The screen's objects follow the primary chain (F4): a back buffer attached later
@@ -331,7 +331,9 @@ fn palettized_primary_and_screen_palette() {
                 back2,
                 Surf {
                     refs: 1,
-                    caps: DDSCAPS_BACKBUFFER,
+                    // Offscreen plain: Wine's ddraw_surface4_AddAttachedSurface attaches only
+                    // primaries and offscreen plain surfaces to a primary (and Z buffers).
+                    caps: DDSCAPS_BACKBUFFER | DDSCAPS_OFFSCREENPLAIN,
                     width: 64,
                     height: 32,
                     format: fmt::P8,
@@ -344,7 +346,7 @@ fn palettized_primary_and_screen_palette() {
                 DD_OK
             );
             assert_eq!(
-                d3d9::lock().screen_palette.clone().unwrap().1,
+                (*d3d9::lock().screen_palette).clone().unwrap().1,
                 vec![primary, back, back2]
             );
             assert_eq!(
@@ -352,7 +354,7 @@ fn palettized_primary_and_screen_palette() {
                 DD_OK
             );
             assert_eq!(
-                d3d9::lock().screen_palette.clone().unwrap().1,
+                (*d3d9::lock().screen_palette).clone().unwrap().1,
                 vec![primary, back]
             );
             while lock().surfaces.contains_key(&primary) {

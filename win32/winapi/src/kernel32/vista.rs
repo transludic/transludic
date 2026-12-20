@@ -33,13 +33,27 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 // --- pointers, lists, CPU -------------------------------------------------------------------
 
 /// No pointer obfuscation: Encode/DecodePointer are the identity (they only have to round-trip).
+// Wine: dlls/ntdll/rtl.c RtlEncodePointer
 #[win32_derive::dllexport]
 pub fn EncodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
-    Ptr
+    pointer_identity(Ptr)
 }
+// Wine: dlls/ntdll/rtl.c RtlDecodePointer
 #[win32_derive::dllexport]
 pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
-    Ptr
+    pointer_identity(Ptr)
+}
+
+/// Encode/DecodePointer's shared identity, logged once for both.
+fn pointer_identity(ptr: u32) -> u32 {
+    // Wine: dlls/ntdll/rtl.c RtlEncodePointer/RtlDecodePointer rotate the pointer XORed with
+    // the process cookie; only the round trip is observable to a well-behaved program.
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "EncodePointer/DecodePointer: the identity, not Windows' process-cookie encoding"
+    );
+    ptr
 }
 
 /// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
@@ -145,13 +159,30 @@ pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
 /// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, pointers for strings): all zero.
 #[win32_derive::dllexport]
 pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
-    ctx.memory[lpStartupInfo..][..68].fill(0);
-    ctx.memory.write::<u32>(lpStartupInfo, 68);
+    // Wine: dlls/kernelbase/process.c GetStartupInfoW stores the structure (a bad pointer
+    // faults: guest::bad_pointer) (issue 1086: the store sliced guest memory raw).
+    let mut info = [0u8; 68];
+    info[..4].copy_from_slice(&68u32.to_le_bytes());
+    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo, &info) {
+        crate::guest::bad_pointer("GetStartupInfoW", lpStartupInfo);
+    }
 }
 
+/// GetConsoleOutputCP: the console's output code page, the OEM code page from AllocConsole on
+/// (SetConsoleOutputCP isn't modelled); without a console, 0 with ERROR_INVALID_HANDLE.
+// Wine: dlls/kernelbase/console.c GetConsoleOutputCP (0 when the condrv ioctl fails: no
+// console); programs/conhost/conhost.c 3059 (a console starts with output_cp = GetOEMCP())
 #[win32_derive::dllexport]
-pub fn GetConsoleOutputCP(_ctx: &mut Context) -> u32 {
-    437
+pub fn GetConsoleOutputCP(ctx: &mut Context) -> u32 {
+    if !super::console::exists() {
+        crate::faked::faked!(
+            "kernel32",
+            "GetConsoleOutputCP before AllocConsole: 0, ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
+        );
+        super::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    super::GetOEMCP(ctx)
 }
 
 #[win32_derive::dllexport]
@@ -200,9 +231,117 @@ pub fn GetProcessTimes(
     true
 }
 
+/// Each thread's guaranteed stack bytes (Windows' TEB GuaranteedStackBytes, 0xf78 on x86), by
+/// thread id. Kept here rather than only in the TEB: the TEB model (thread.rs) is 0x218 bytes
+/// and a new thread's TEB page is zeroed only that far, so 0xf78 may hold an ended thread's
+/// bytes. Thread ids are never reused, so an ended thread's entry is never read again.
+static STACK_GUARANTEE: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+
+/// The TEB's GuaranteedStackBytes (x86 offset), written on every SetThreadStackGuarantee so the
+/// guest reads there what the call keeps.
+const TEB_GUARANTEED_STACK_BYTES: u32 = 0xf78;
+
+/// SetThreadStackGuarantee (Vista and later): the stack the running thread keeps for its
+/// stack-overflow handler. The request is rounded up to 4 KB; *StackSizeInBytes gets the
+/// previous guarantee (also on failure); a size that isn't below the thread's stack
+/// reservation fails with ERROR_INVALID_PARAMETER; the guarantee only ever grows. msvcr80's
+/// _resetstkoflw and MSVC 2005+ CRT startup call it.
+// Wine: dlls/kernelbase/thread.c SetThreadStackGuarantee. Wine compares with StackBase -
+// DeallocationStack (the whole reservation); here a thread's stack is all committed, so the
+// TEB's StackLimit is the reservation's bottom. Wine's 64-bit two-page minimum doesn't apply
+// to 32-bit code. The behaviour (rounding, the previous value written back even on failure, a
+// guarantee that never shrinks) is what Wine's kernel32/tests/thread.c test_SetThreadStackGuarantee
+// checks on Windows; the structure (a per-thread map mirrored into the TEB) is ours.
+// provenance: wine-informed dlls/kernelbase/thread.c SetThreadStackGuarantee
 #[win32_derive::dllexport]
-pub fn GetProcessId(_ctx: &mut Context, Process: u32) -> u32 {
-    1
+pub fn SetThreadStackGuarantee(ctx: &mut Context, StackSizeInBytes: u32) -> bool {
+    let requested = ctx.memory.read::<u32>(StackSizeInBytes);
+    let new_size = requested.wrapping_add(4095) & !4095;
+    let mut map = STACK_GUARANTEE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guarantee = map
+        .get_or_insert_with(HashMap::new)
+        .entry(ctx.thread_id)
+        .or_insert(0);
+    let prev = *guarantee;
+    ctx.memory.write::<u32>(StackSizeInBytes, prev);
+    let fs = ctx.cpu.regs.fs_base;
+    let reservation = if fs == 0 {
+        0
+    } else {
+        let base = ctx.memory.read::<u32>(fs.wrapping_add(4));
+        let limit = ctx.memory.read::<u32>(fs.wrapping_add(8));
+        base.wrapping_sub(limit)
+    };
+    let ok = new_size < reservation;
+    if ok && new_size > prev {
+        *guarantee = new_size;
+    }
+    if fs != 0 {
+        ctx.memory
+            .write::<u32>(fs.wrapping_add(TEB_GUARANTEED_STACK_BYTES), *guarantee);
+    }
+    if !ok {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+    }
+    ok
+}
+
+/// GetProcessId: the program's own id (GetCurrentProcessId) for its process handle; another
+/// handle isn't a process (ERROR_INVALID_HANDLE, 0). Wine: GetProcessId(GetCurrentProcess())
+/// is GetCurrentProcessId() (it was 1 here, another id than GetCurrentProcessId's).
+// provenance: wine-informed dlls/kernelbase/process.c GetProcessId
+#[win32_derive::dllexport]
+pub fn GetProcessId(ctx: &mut Context, Process: u32) -> u32 {
+    if Process == super::process::CURRENT_PROCESS_HANDLE {
+        return super::GetCurrentProcessId(ctx);
+    }
+    // A child process (child.rs): the id CreateProcess reported.
+    match super::child::child_of(Process, false) {
+        Some(state) => state.lock().unwrap_or_else(|e| e.into_inner()).pid,
+        None => {
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            0
+        }
+    }
+}
+
+/// GetThreadTimes: as GetProcessTimes, for a thread handle (a bad one is ERROR_INVALID_HANDLE).
+/// Per-thread CPU times aren't measured: kernel time 0, user time the time since start
+/// (counted as faked).
+// provenance: wine-informed dlls/kernelbase/thread.c GetThreadTimes
+#[win32_derive::dllexport]
+pub fn GetThreadTimes(
+    ctx: &mut Context,
+    hThread: u32,
+    lpCreationTime: u32,
+    lpExitTime: u32,
+    lpKernelTime: u32,
+    lpUserTime: u32,
+) -> bool {
+    let is_thread = hThread == ctx.thread_handle
+        || hThread == 0xffff_fffe
+        || matches!(
+            super::lock().objects.get(crate::HANDLE::from_raw(hThread)),
+            Some(super::Object::Thread(_))
+        );
+    if !is_thread {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "GetThreadTimes: no per-thread CPU times (the process's)"
+    );
+    GetProcessTimes(
+        ctx,
+        super::process::CURRENT_PROCESS_HANDLE,
+        lpCreationTime,
+        lpExitTime,
+        lpKernelTime,
+        lpUserTime,
+    )
 }
 
 /// The memory figures GlobalMemoryStatusEx reports: (dwMemoryLoad, TotalPhys, AvailPhys,
@@ -275,15 +414,12 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 
 // --- memory and strings ---------------------------------------------------------------------
 
-/// Local memory is global memory (fixed: handle = pointer).
+/// LocalAlloc: a fixed block's pointer (a 0-byte one allowed) or a moveable block's handle
+/// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
+// Wine: dlls/kernelbase/memory.c LocalAlloc
 #[win32_derive::dllexport]
 pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
-    let ptr = lock().process_heap.alloc(&mut ctx.memory, uBytes);
-    if uFlags & 0x40 != 0 {
-        // LMEM_ZEROINIT
-        ctx.memory[ptr..][..uBytes as usize].fill(0);
-    }
-    ptr
+    super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
 
 #[win32_derive::dllexport]
@@ -327,7 +463,14 @@ pub fn LCMapStringEx(
 
 // --- modules ---------------------------------------------------------------------------------
 
-/// LoadLibraryW; the flags (LOAD_LIBRARY_AS_DATAFILE, the search-path ones) aren't honoured.
+/// LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE.
+const LOAD_LIBRARY_AS_DATAFILE_ANY: u32 = 0x2 | 0x40 | 0x20;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES.
+const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x1;
+
+/// LoadLibraryW; a data-file load of a path that doesn't exist fails (image_file::
+/// datafile_missing); otherwise the flags (LOAD_LIBRARY_AS_DATAFILE, the search-path ones) aren't honoured.
 // Wine: dlls/kernelbase/loader.c LoadLibraryExW
 #[win32_derive::dllexport]
 pub fn LoadLibraryExW(
@@ -336,6 +479,28 @@ pub fn LoadLibraryExW(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY != 0 && lpLibFileName.addr != 0 {
+        let name = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
+        if kernel32::image_file::datafile_missing(&name) {
+            kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+            return 0;
+        }
+    }
+    // Wine: kernel32 tests loader.c 2437-2456: DONT_RESOLVE_DLL_REFERENCES maps the DLL
+    // without resolving its imports or running its code; LoadLibrary of it later finds it as is.
+    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0
+        && dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY == 0
+        && lpLibFileName.addr != 0
+    {
+        if dwFlags & !DONT_RESOLVE_DLL_REFERENCES != 0 {
+            crate::faked::faked!(
+                "kernel32",
+                "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+            );
+        }
+        let name = ctx.memory.read_wstr(lpLibFileName.addr).to_string_lossy();
+        return super::dll::load_library_ex(ctx, super::dll::trim_trailing_spaces(&name), true);
+    }
     if dwFlags != 0 {
         crate::faked::faked!(
             "kernel32",
@@ -354,6 +519,26 @@ pub fn LoadLibraryExA(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY != 0 && lpLibFileName.addr != 0 {
+        let name = ctx.memory.read_str(lpLibFileName.addr);
+        if kernel32::image_file::datafile_missing(&name) {
+            kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+            return 0;
+        }
+    }
+    if dwFlags & DONT_RESOLVE_DLL_REFERENCES != 0
+        && dwFlags & LOAD_LIBRARY_AS_DATAFILE_ANY == 0
+        && lpLibFileName.addr != 0
+    {
+        if dwFlags & !DONT_RESOLVE_DLL_REFERENCES != 0 {
+            crate::faked::faked!(
+                "kernel32",
+                "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+            );
+        }
+        let name = ctx.memory.read_str(lpLibFileName.addr);
+        return super::dll::load_library_ex(ctx, super::dll::trim_trailing_spaces(&name), true);
+    }
     if dwFlags != 0 {
         crate::faked::faked!(
             "kernel32",
@@ -363,7 +548,32 @@ pub fn LoadLibraryExA(
     kernel32::LoadLibraryA(ctx, lpLibFileName)
 }
 
-/// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address in it: the exe's.
+/// The module whose image holds `addr`: a translated module's (the exe or a DLL), or, for a
+/// program translated as a single exe, the exe's image (its SizeOfImage from the PE header).
+fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
+    if let Some(m) = crate::program::module_of(addr) {
+        return Some(m.base);
+    }
+    // A builtin DLL's function (its export's address): that DLL's handle.
+    if let Some(h) = lock().dlls.module_of_address(addr) {
+        return Some(h);
+    }
+    let base = lock().image_base;
+    let e_lfanew = crate::guest::bytes(mem, base.wrapping_add(0x3c), 4)?;
+    let nt = base.wrapping_add(u32::from_le_bytes(e_lfanew.try_into().ok()?));
+    // SizeOfImage: the optional header's field at 0x38 (the NT header's 0x50).
+    let size = crate::guest::bytes(mem, nt.wrapping_add(0x50), 4)?;
+    let size = u32::from_le_bytes(size.try_into().ok()?);
+    (addr.wrapping_sub(base) < size).then_some(base)
+}
+
+/// GetModuleHandleExW. GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address
+/// in it; an address in no module is ERROR_MOD_NOT_FOUND with *phModule NULL; a NULL phModule
+/// is ERROR_INVALID_PARAMETER (issue 1087; kernel32 tests module.c 1210-1265). Unless
+/// GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT is given the module gets a reference
+/// (FreeLibrary's to undo), and GET_MODULE_HANDLE_EX_FLAG_PIN keeps it loaded for good; unknown
+/// flags, or PIN with UNCHANGED_REFCOUNT, are ERROR_INVALID_PARAMETER with *phModule NULL.
+// Wine: dlls/kernelbase/loader.c GetModuleHandleExW (392-433)
 #[win32_derive::dllexport]
 pub fn GetModuleHandleExW(
     ctx: &mut Context,
@@ -371,16 +581,46 @@ pub fn GetModuleHandleExW(
     lpModuleName: Ptr<u16>,
     phModule: u32,
 ) -> bool {
-    let h = if dwFlags & 4 != 0 {
-        lock().image_base
+    const PIN: u32 = 1; // GET_MODULE_HANDLE_EX_FLAG_PIN
+    const UNCHANGED_REFCOUNT: u32 = 2; // GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+    const FROM_ADDRESS: u32 = 4; // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+    if phModule == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    // Unknown flags, or PIN with UNCHANGED_REFCOUNT: *phModule NULL, ERROR_INVALID_PARAMETER.
+    if dwFlags & !(PIN | UNCHANGED_REFCOUNT | FROM_ADDRESS) != 0
+        || dwFlags & (PIN | UNCHANGED_REFCOUNT) == PIN | UNCHANGED_REFCOUNT
+    {
+        if !crate::guest::write_bytes(&mut ctx.memory, phModule, &0u32.to_le_bytes()) {
+            crate::guest::bad_pointer("GetModuleHandleExW", phModule);
+        }
+        set_last_error(87);
+        return false;
+    }
+    let h = if dwFlags & FROM_ADDRESS != 0 {
+        let found = module_holding(&ctx.memory, lpModuleName.addr);
+        if found.is_none() {
+            // A builtin DLL has no image here: only its exports' addresses name it.
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "GetModuleHandleEx(FROM_ADDRESS): an address in no translated module that isn't a builtin DLL's export (a builtin's own code or data) is ERROR_MOD_NOT_FOUND"
+            );
+        }
+        found.unwrap_or(0)
     } else {
         kernel32::GetModuleHandleW(ctx, lpModuleName)
     };
-    if phModule != 0 {
-        ctx.memory.write::<u32>(phModule, h);
+    if !crate::guest::write_bytes(&mut ctx.memory, phModule, &h.to_le_bytes()) {
+        crate::guest::bad_pointer("GetModuleHandleExW", phModule);
+        return false;
     }
     if h == 0 {
         set_last_error(126); // ERROR_MOD_NOT_FOUND
+    } else if dwFlags & UNCHANGED_REFCOUNT == 0 {
+        // A reference the caller frees with FreeLibrary (LdrGetDllHandleEx / LdrAddRefDll).
+        kernel32::dll::add_module_ref(h, dwFlags & PIN != 0);
     }
     h != 0
 }
@@ -396,10 +636,30 @@ pub fn find_resource_addr(
     name: exe::ResourceName,
     typ: exe::ResourceName,
 ) -> u32 {
-    let Some(buf) = kernel32::lock().find_resource_in(ctx, hmodule, typ, name) else {
-        set_last_error(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
+    // The lookup's error, as Windows sets it: ERROR_RESOURCE_DATA_NOT_FOUND (1812) without a
+    // resource directory, ERROR_RESOURCE_TYPE_NOT_FOUND (1813) without the type,
+    // ERROR_RESOURCE_NAME_NOT_FOUND (1814) without the name, ERROR_RESOURCE_LANG_NOT_FOUND
+    // (1815) without a language (issue 1558).
+    // Wine: dlls/kernelbase/loader.c FindResourceExW (LdrFindResource_U's status);
+    // dlls/kernel32/tests/resource.c test_find_resource.
+    fn copy<'a>(n: &exe::ResourceName<'a>) -> exe::ResourceName<'a> {
+        match *n {
+            exe::ResourceName::Id(id) => exe::ResourceName::Id(id),
+            exe::ResourceName::Name(s) => exe::ResourceName::Name(s),
+        }
+    }
+    let (typ2, name2) = (copy(&typ), copy(&name));
+    let k = kernel32::lock();
+    let Some(buf) = k.find_resource_in(ctx, hmodule, typ, name) else {
+        let err = k
+            .resource_languages_in(ctx, hmodule, Ok(typ2), Ok(name2))
+            .err()
+            .unwrap_or(1815); // the name without a language: ERROR_RESOURCE_LANG_NOT_FOUND
+        drop(k);
+        set_last_error(err);
         return 0;
     };
+    drop(k);
     let addr = unsafe { buf.as_ptr().byte_offset_from(ctx.memory.as_ptr()) as u32 };
     RESOURCE_SIZES
         .lock()
@@ -489,6 +749,8 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
 }
 
 /// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
+// Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
+// I/O on a synchronous handle is serialized: lock_io)
 #[win32_derive::dllexport]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
@@ -508,7 +770,7 @@ pub fn SetFilePointerEx(
             return false;
         }
     };
-    let mut k = lock();
+    let mut k = super::file::lock_io(hFile.to_raw());
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
@@ -532,6 +794,7 @@ pub fn SetFilePointerEx(
 }
 
 /// WIN32_FILE_ATTRIBUTE_DATA is the first 36 bytes of WIN32_FIND_DATAW.
+// Wine: dlls/kernelbase/file.c GetFileAttributesExW
 #[win32_derive::dllexport]
 pub fn GetFileAttributesExW(
     ctx: &mut Context,
@@ -546,14 +809,22 @@ pub fn GetFileAttributesExW(
     let entries = find_entries(&name);
     let Some(e) = entries.first() else {
         // A directory or root that a find doesn't list: attributes only.
-        ctx.memory[lpFileInformation..][..36].fill(0);
-        ctx.memory
-            .write::<u32>(lpFileInformation, file_attributes(&name));
-        return true;
+        let mut info = [0u8; 36];
+        info[..4].copy_from_slice(&file_attributes(&name).to_le_bytes());
+        return store_attribute_data(ctx, lpFileInformation, &info);
     };
     let data = find_data_w(e);
     let bytes = zerocopy::IntoBytes::as_bytes(&data);
-    ctx.memory[lpFileInformation..][..36].copy_from_slice(&bytes[..36]);
+    store_attribute_data(ctx, lpFileInformation, bytes.get(..36).unwrap_or(&[]))
+}
+
+/// GetFileAttributesExW's WIN32_FILE_ATTRIBUTE_DATA (36 bytes) at `at`. Wine: dlls/kernelbase/
+/// file.c GetFileAttributesExW stores it (a bad pointer faults: guest::bad_pointer, FALSE).
+fn store_attribute_data(ctx: &mut Context, at: u32, info: &[u8]) -> bool {
+    if !crate::guest::write_bytes(&mut ctx.memory, at, info) {
+        crate::guest::bad_pointer("GetFileAttributesExW", at);
+        return false;
+    }
     true
 }
 
@@ -591,6 +862,12 @@ const TEMP_DIR: &str = "C:\\TEMP\\";
 /// names exists (Wine: dlls/kernelbase/file.c GetTempPathW takes TMP/TEMP/USERPROFILE, which
 /// the prefix has), and programs create files in it without checking (Wine's imagehlp tests
 /// write C:\TEMP\testdll.dll). Ours is C:\TEMP under the guest drive.
+/// GetTempPath's directory ("C:\\TEMP\\"), made if missing: what Windows' TMP and TEMP name.
+pub(crate) fn temp_dir() -> &'static str {
+    ensure_temp_dir();
+    TEMP_DIR
+}
+
 fn ensure_temp_dir() {
     let path = super::resolve_path(TEMP_DIR.trim_end_matches('\\'));
     if !host::fs::is_dir(&path) {
@@ -607,12 +884,47 @@ fn ensure_temp_dir() {
     }
 }
 
+/// The temporary directory GetTempPath names, with a trailing '\': TMP, else TEMP, made
+/// absolute as GetFullPathName does; ERROR_FILENAME_EXCED_RANGE when it is longer than MAX_PATH.
+/// With neither set, C:\TEMP\ (created if missing): Wine goes on to USERPROFILE and then the
+/// Windows directory, but a Wine prefix sets TMP and TEMP, and so does Windows, so a program never
+/// sees those; C:\TEMP stands for the prefix's directory.
+// provenance: wine-informed dlls/kernelbase/file.c GetTempPathW
+fn temp_path() -> Result<String, u32> {
+    const MAX_PATH: usize = 260;
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    let var = ["TMP", "TEMP"]
+        .iter()
+        .find_map(|v| super::env::env_get(v).filter(|s| !s.is_empty()));
+    let Some(var) = var else {
+        ensure_temp_dir();
+        return Ok(TEMP_DIR.to_string());
+    };
+    if var.encode_utf16().count() >= MAX_PATH {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    let mut path = super::extra::full_path(&var);
+    if path.encode_utf16().count() > MAX_PATH - 2 {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    if !path.ends_with('\\') {
+        path.push('\\');
+    }
+    Ok(path)
+}
+
 // Wine: dlls/kernelbase/file.c GetTempPathA (GetTempPathW, then converted): the length without
-// the terminator, or the size needed with it when the buffer is too small.
+// the terminator, or the size needed with it when the buffer is too small (the buffer untouched).
 #[win32_derive::dllexport]
 pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32 {
-    ensure_temp_dir();
-    let s = TEMP_DIR.as_bytes();
+    let path = match temp_path() {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return 0;
+        }
+    };
+    let s = path.as_bytes();
     if (nBufferLength as usize) < s.len() + 1 {
         return s.len() as u32 + 1;
     }
@@ -629,15 +941,41 @@ pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32
     s.len() as u32
 }
 
-// Wine: dlls/kernelbase/file.c GetTempPathW
+/// GetTempPathW. Wine: dlls/kernelbase/file.c GetTempPathW: when the path fits, it is stored and
+/// the rest of the buffer zeroed (up to 32767 characters), the length without the terminator
+/// returned; when it doesn't, the whole buffer is zeroed and the size needed (with the
+/// terminator) returned.
+// provenance: wine-informed dlls/kernelbase/file.c GetTempPathW
 #[win32_derive::dllexport]
 pub fn GetTempPathW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -> u32 {
-    ensure_temp_dir();
-    put_wstr(ctx, lpBuffer, nBufferLength, TEMP_DIR)
+    let path = match temp_path() {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return 0;
+        }
+    };
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let len = units.len() as u32;
+    let need = len.saturating_add(1);
+    let (bytes, ret): (Vec<u8>, u32) = if nBufferLength >= need {
+        let total = nBufferLength.min(32767).max(need) as usize;
+        let mut b: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        b.resize(total.saturating_mul(2), 0);
+        (b, len)
+    } else {
+        (vec![0; (nBufferLength as usize).saturating_mul(2)], need)
+    };
+    if !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, lpBuffer.addr, &bytes) {
+        crate::guest::bad_pointer("GetTempPathW", lpBuffer.addr);
+        return 0;
+    }
+    ret
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_DIRECTORY: u32 = 267;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -651,9 +989,16 @@ static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 // ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique
 // (low 16 bits) only names the file ("%X.tmp"); with 0, numbers from the tick count are tried
 // (not within 10 of the last one used) until CreateFile(CREATE_NEW) makes a new file, stopping
-// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION (the number is returned
-// either way, as Wine does).
-fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION.
+// Where this differs from Wine, Microsoft's documentation wins: a directory longer than
+// MAX_PATH - 14 fails (ERROR_BUFFER_OVERFLOW; Wine copies it into a MAX_PATH buffer unchecked),
+// and when no file could be made (another error, or every number taken: ERROR_FILE_EXISTS) the
+// call fails with 0, where Wine returns the number of a name it didn't create.
+pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+    if dir.len() > 260 - 14 {
+        set_last_error(ERROR_BUFFER_OVERFLOW);
+        return (String::new(), 0);
+    }
     let attr = file_attributes(dir);
     if attr == u32::MAX || attr & FILE_ATTRIBUTE_DIRECTORY == 0 {
         set_last_error(ERROR_DIRECTORY);
@@ -683,6 +1028,8 @@ fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
             &name,
             0x4000_0000, /* GENERIC_WRITE */
             super::CreationDisposition::CREATE_NEW,
+            0x80, // FILE_ATTRIBUTE_NORMAL
+            None,
         );
         if !h.is_invalid() {
             super::event::close(h);
@@ -691,14 +1038,15 @@ fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
         }
         let err = kernel32::last_error();
         if err != ERROR_FILE_EXISTS && err != ERROR_SHARING_VIOLATION {
-            return (name, unique);
+            return (String::new(), 0);
         }
         unique = unique.wrapping_add(1);
         if unique & 0xffff == 0 {
             unique = 1;
         }
         if unique == num {
-            return (name, unique);
+            set_last_error(ERROR_FILE_EXISTS);
+            return (String::new(), 0);
         }
     }
 }
@@ -730,6 +1078,7 @@ pub fn GetTempFileNameA(
         z.push(0);
         crate::guest::write_bytes(&mut ctx.memory, lpTempFileName, &z);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 
@@ -757,6 +1106,7 @@ pub fn GetTempFileNameW(
         // MAX_PATH units, as Wine's swprintf bound.
         put_wstr(ctx, lpTempFileName, 260, &name);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 
@@ -770,24 +1120,148 @@ pub struct FileMapping {
     file: HANDLE,
     size: u64,
     memory: Option<u32>,
+    /// SEC_IMAGE: its views' pages are copy-on-write (issue 1515).
+    image: bool,
     /// Open handles to it (a named one is shared: CreateFileMapping of its name again).
     pub(super) refs: u32,
 }
 
+/// File objects kept alive for a mapping after the program closed their handle (see
+/// `keep_mapped_file`): their handles, which the program never saw.
+static KEPT_FILES: std::sync::Mutex<Vec<HANDLE>> = std::sync::Mutex::new(Vec::new());
+
+/// CloseHandle of a file (`file`, its object just removed from `objects` under `h`) that a
+/// mapping was made of: the section keeps the file referenced (Wine: the server's mapping holds
+/// the file; Windows likewise), so its object goes back under a new handle the program never
+/// saw, and the mappings follow it. Gives the object back if no mapping refers to `h`.
+pub(super) fn keep_mapped_file(
+    objects: &mut crate::handle::Handles<Object>,
+    h: HANDLE,
+    file: Object,
+) -> Option<Object> {
+    let mapped = objects
+        .iter()
+        .any(|(_, o)| matches!(o, Object::FileMapping(m) if m.file == h));
+    if !mapped {
+        return Some(file);
+    }
+    let kept = objects.add(file);
+    for (_, o) in objects.iter_mut() {
+        if let Object::FileMapping(m) = o
+            && m.file == h
+        {
+            m.file = kept;
+        }
+    }
+    KEPT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(kept);
+    None
+}
+
+/// A mapping (made of the file `file`) was closed: a file kept only for mappings goes when the
+/// last of them does.
+pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, file: HANDLE) {
+    let mut kept = KEPT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !kept.contains(&file)
+        || objects
+            .iter()
+            .any(|(_, o)| matches!(o, Object::FileMapping(m) if m.file == file))
+    {
+        return;
+    }
+    kept.retain(|&k| k != file);
+    objects.remove(file);
+}
+
 impl FileMapping {
+    /// The file it maps (NULL for shared memory).
+    pub(super) fn file(&self) -> HANDLE {
+        self.file
+    }
+
     /// Its shared memory (paging-file backed), if any: CloseHandle's last handle lets go of it.
     pub(super) fn shared_memory(&self) -> Option<u32> {
         self.memory
     }
 }
 
-/// The file views mapped: (address, length, mapping name for Mappings::remove).
-static VIEWS: Mutex<Vec<(u32, u32, String)>> = Mutex::new(Vec::new());
+/// The file views mapped: (address, length, mapping name for Mappings::remove, protection).
+static VIEWS: Mutex<Vec<(u32, u32, String, u32, bool)>> = Mutex::new(Vec::new());
 
 /// The views of shared memory handed out: (view address, the shared memory's base). Each
 /// holds the memory until UnmapViewOfFile lets go of it (issue 492: an unmap of an address
-/// that is no view must not drop a hold that another view or the mapping handle owns).
-static SHARED_VIEWS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// that is no view must not drop a hold that another view or the mapping handle owns), and
+/// the view's protection.
+static SHARED_VIEWS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+/// The protection a view is mapped with, from MapViewOfFile's access (issue 1515).
+// provenance: wine-port dlls/kernelbase/memory.c MapViewOfFileEx (LGPL-2.1-or-later)
+fn view_protection(access: u32) -> u32 {
+    const FILE_MAP_COPY: u32 = 1;
+    const FILE_MAP_WRITE: u32 = 2;
+    const FILE_MAP_READ: u32 = 4;
+    const FILE_MAP_EXECUTE: u32 = 0x20;
+    let exec = access & FILE_MAP_EXECUTE != 0;
+    let access = access & !FILE_MAP_EXECUTE;
+    let (plain, with_exec) = if access == FILE_MAP_COPY {
+        (0x08, 0x80) // PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY
+    } else if access & FILE_MAP_WRITE != 0 {
+        (0x04, 0x40) // PAGE_READWRITE, PAGE_EXECUTE_READWRITE
+    } else if access & FILE_MAP_READ != 0 {
+        (0x02, 0x20) // PAGE_READONLY, PAGE_EXECUTE_READ
+    } else {
+        (0x01, 0x01) // PAGE_NOACCESS
+    };
+    if exec { with_exec } else { plain }
+}
+
+/// The view holding `addr`: (view address, length, protection it was mapped with). A view of
+/// shared memory runs to the end of the memory.
+pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
+    let views = VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&(v, len, _, prot, _)) = views
+        .iter()
+        .find(|&&(v, len, _, _, _)| addr >= v && addr.wrapping_sub(v) < len)
+    {
+        return Some((v, len, prot));
+    }
+    drop(views);
+    let shared_views = SHARED_VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let size_of = |base: u32| shared().iter().find(|e| e.0 == base).map_or(0, |e| e.1);
+    shared_views
+        .iter()
+        .filter(|&&(v, base, _)| {
+            v <= addr && addr >= base && addr.wrapping_sub(base) < size_of(base)
+        })
+        .max_by_key(|&&(v, _, _)| v)
+        .map(|&(v, base, prot)| (v, base.wrapping_add(size_of(base)).wrapping_sub(v), prot))
+}
+
+/// Whether `addr` is in a view of a file's mapping (an image's too), not the paging file's.
+pub(super) fn file_view(addr: u32) -> bool {
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(v, len, _, _, _)| addr >= v && addr.wrapping_sub(v) < len)
+}
+
+/// Whether `addr` is in a view of a SEC_IMAGE mapping (issue 1515).
+pub(super) fn image_view(addr: u32) -> bool {
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(v, len, _, _, image)| image && addr >= v && addr.wrapping_sub(v) < len)
+}
 
 /// Paging-file backed mappings' memory: (address, size, holds). A mapping object holds its
 /// memory until its last handle is closed, and each view of it until unmapped; the memory is
@@ -920,6 +1394,30 @@ fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
     }
 }
 
+/// Whether CreateFileMapping takes this protection: with the SEC_* flags taken off, read-only,
+/// write-copy, read-write or their execute forms; anything else (PAGE_NOACCESS, PAGE_EXECUTE,
+/// combinations) is ERROR_INVALID_PARAMETER. 0 is read-only on a Windows 9x version.
+// Wine: dlls/kernelbase/sync.c CreateFileMappingW (sec_flags; "Win9x compatibility"; the protect
+// switch); kernel32 tests virtual.c 4216-4220 (PAGE_EXECUTE must fail, ERROR_INVALID_PARAMETER).
+// provenance: wine-port dlls/kernelbase/sync.c CreateFileMappingW (protection check) (LGPL-2.1-or-later)
+fn mapping_protect_valid(flProtect: u32) -> bool {
+    const SEC_FLAGS: u32 = 0x0080_0000 // SEC_FILE
+        | 0x0100_0000 // SEC_IMAGE
+        | 0x0400_0000 // SEC_RESERVE
+        | 0x0800_0000 // SEC_COMMIT
+        | 0x1000_0000 // SEC_NOCACHE
+        | 0x4000_0000 // SEC_WRITECOMBINE
+        | 0x8000_0000; // SEC_LARGE_PAGES
+    const VER_PLATFORM_WIN32_WINDOWS: u32 = 1;
+    let protect = flProtect & !SEC_FLAGS;
+    if protect == 0 {
+        return super::osversion::rtl_version().platform == VER_PLATFORM_WIN32_WINDOWS;
+    }
+    // PAGE_READONLY, PAGE_WRITECOPY, PAGE_READWRITE, PAGE_EXECUTE_READ, PAGE_EXECUTE_WRITECOPY,
+    // PAGE_EXECUTE_READWRITE
+    matches!(protect, 0x02 | 0x08 | 0x04 | 0x20 | 0x80 | 0x40)
+}
+
 fn create_file_mapping(
     ctx: &mut Context,
     hFile: HANDLE,
@@ -928,6 +1426,20 @@ fn create_file_mapping(
     dwMaximumSizeLow: u32,
     name: Option<String>,
 ) -> HANDLE {
+    if !mapping_protect_valid(flProtect) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HANDLE::null();
+    }
+    if super::share::recorded(hFile.to_raw()) {
+        // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
+        // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and
+        // writes to an image mapping's file. share.rs tracks handles, not mappings.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateFileMapping of a file: later CreateFile opens aren't checked against the mapping (Windows: ERROR_SHARING_VIOLATION / ERROR_USER_MAPPED_FILE)"
+        );
+    }
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
         let size = dwMaximumSizeLow;
@@ -956,6 +1468,7 @@ fn create_file_mapping(
             file: HANDLE::null(),
             size: size as u64,
             memory: Some(addr),
+            image: false,
             refs: 1,
         }));
         if let Some(name) = name {
@@ -984,6 +1497,15 @@ fn create_file_mapping(
         let _ = file.seek(SeekFrom::Start(pos));
         len
     };
+    const SEC_IMAGE: u32 = 0x0100_0000;
+    let image = flProtect & SEC_IMAGE != 0;
+    if image {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateFileMapping SEC_IMAGE: views are the file's bytes, not laid out by section (Windows: sections at their RVAs with their own protections, MEM_IMAGE)"
+        );
+    }
     if flProtect & 0x0e != 0 {
         log::warn!(
             "CreateFileMappingA: protect {flProtect:#x}: writes to views aren't written back"
@@ -993,6 +1515,7 @@ fn create_file_mapping(
         file: hFile,
         size,
         memory: None,
+        image,
         refs: 1,
     }));
     if let Some(name) = name {
@@ -1032,10 +1555,10 @@ pub fn MapViewOfFile(
         SHARED_VIEWS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((view, addr));
+            .push((view, addr, view_protection(dwDesiredAccess)));
         return view;
     }
-    let (file_h, size) = (m.file, m.size);
+    let (file_h, size, image) = (m.file, m.size, m.image);
     let len = if dwNumberOfBytesToMap != 0 {
         dwNumberOfBytesToMap as u64
     } else {
@@ -1049,14 +1572,22 @@ pub fn MapViewOfFile(
     }
     let len = len as u32;
     let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
-    let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
     let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    // (The address range is taken only once the view is certain: no early return after it.)
+    let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
     let pos = file.stream_position().unwrap_or(0);
-    let buf = &mut ctx.memory[addr..][..len as usize];
+    // (The mapping allocator handed out [addr, addr+len): guest memory, so the slice is
+    // there; taken checked all the same, issue 1086.)
+    let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, addr, len as usize) else {
+        drop(k);
+        super::state::mappings().remove(addr, &desc);
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    };
     buf.fill(0);
     let _ = file.seek(SeekFrom::Start(offset));
     let mut total = 0;
@@ -1068,7 +1599,16 @@ pub fn MapViewOfFile(
     }
     let _ = file.seek(SeekFrom::Start(pos));
     drop(k);
-    VIEWS.lock().unwrap().push((addr, len.max(1), desc));
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((
+            addr,
+            len.max(1),
+            desc,
+            view_protection(dwDesiredAccess),
+            image,
+        ));
     addr
 }
 
@@ -1086,10 +1626,12 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(i) = views
         .iter()
-        .position(|&(v, len, _)| a >= v && a.wrapping_sub(v) < len)
+        .position(|&(v, len, _, _, _)| a >= v && a.wrapping_sub(v) < len)
     {
-        let (addr, _, desc) = views.remove(i);
+        let (addr, len, desc, _, _) = views.remove(i);
         drop(views);
+        // A view's VirtualProtect ends with it (issue 1515).
+        super::system::forget_protections(addr, len);
         super::state::mappings().remove(addr, &desc);
         return true;
     }
@@ -1102,16 +1644,18 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     let found = shared_views
         .iter()
         .enumerate()
-        .filter(|&(_, &(v, base))| v <= a && a >= base && a.wrapping_sub(base) < size_of(base))
-        .max_by_key(|&(_, &(v, _))| v)
+        .filter(|&(_, &(v, base, _))| v <= a && a >= base && a.wrapping_sub(base) < size_of(base))
+        .max_by_key(|&(_, &(v, _, _))| v)
         .map(|(i, _)| i);
     let Some(i) = found else {
         drop(shared_views);
         set_last_error(ERROR_INVALID_ADDRESS);
         return false;
     };
-    let (_, base) = shared_views.remove(i);
+    let (view, base, _) = shared_views.remove(i);
     drop(shared_views);
+    let len = base.wrapping_add(size_of(base)).wrapping_sub(view);
+    super::system::forget_protections(view, len);
     shared_release(base)
 }
 

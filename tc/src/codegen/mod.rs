@@ -14,11 +14,46 @@ mod misc;
 mod mmx;
 mod regflow;
 mod regmask;
+mod smc;
 mod sse;
 mod string;
 mod structure;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_addr16;
+#[cfg(test)]
+mod tests_atomics;
+#[cfg(test)]
+mod tests_divide;
+#[cfg(test)]
+mod tests_dsbase;
+#[cfg(test)]
+mod tests_farcall;
+#[cfg(test)]
+mod tests_farptr;
+#[cfg(test)]
+mod tests_long;
+#[cfg(test)]
+mod tests_lss;
+#[cfg(test)]
+mod tests_outs;
+#[cfg(test)]
+mod tests_outs16;
+#[cfg(test)]
+mod tests_plain_locks;
+#[cfg(test)]
+mod tests_realmode;
+#[cfg(test)]
+mod tests_smc;
+#[cfg(test)]
+mod tests_smcflow;
+#[cfg(test)]
+mod tests_sse;
+#[cfg(test)]
+mod tests_tcdos;
+#[cfg(test)]
+mod tests_wordframe;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -79,10 +114,13 @@ fn install_quiet_hook() {
 
 /// Whether the module being translated is 64-bit (x86-64) code. tc translates one module per
 /// run, and the register helpers below are free functions used throughout codegen.
-static LONG_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per thread, like FLAT_DOS below (parallel unit tests).
+thread_local! {
+    static LONG_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub fn long_mode() -> bool {
-    LONG_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    LONG_MODE.with(|f| f.get())
 }
 
 /// tc --sse: translate SSE/SSE2/SSE3 in 32-bit code too (64-bit code always has it), and have
@@ -139,22 +177,72 @@ fn reg_name(r: iced_x86::Register) -> String {
     format!("{r:?}").to_ascii_lowercase()
 }
 
+/// LOOP/LOOPE/LOOPNE with a 16-bit address size, which count in CX (Intel SDM vol. 2A,
+/// LOOP/LOOPcc; runtime interp_isa.rs has the same test).
+fn loop_counts_cx(instr: &iced_x86::Instruction) -> bool {
+    use iced_x86::Code::*;
+    matches!(
+        instr.code(),
+        Loop_rel8_16_CX
+            | Loop_rel8_32_CX
+            | Loope_rel8_16_CX
+            | Loope_rel8_32_CX
+            | Loopne_rel8_16_CX
+            | Loopne_rel8_32_CX
+    )
+}
+
 fn instr_name(instr: &iced_x86::Instruction) -> String {
     format!("{:?}", instr.mnemonic()).to_ascii_lowercase()
+}
+
+/// TC_ATOMICS (default on; TC_ATOMICS=0 turns it off): lock-prefixed instructions and xchg
+/// with memory become atomic operations on guest memory (runtime Memory::atomic_*), for guest
+/// threads running in parallel (winapi gil.rs, THESEUS_THREADS=parallel). Off: they translate
+/// as the plain instruction, which only threads that take turns can rely on. A lock-prefixed
+/// instruction is a locked one on the CPU the game was made for (Intel SDM vol. 3A 9.1.2.2).
+/// Windows modules only: DOS ones (real mode and flat) keep the plain instruction whatever the
+/// setting (CodeGen::atomics_on). The loop barriers that parallel threads also need are a
+/// separate opt-in (TC_LOOP_BARRIER=1, or an explicit TC_ATOMICS=1: func.rs loop_barriers)
+/// until a Turn-mode A/B shows what they cost; only a module with both notes atomic locks.
+fn atomics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ATOMICS_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TC_ATOMICS").as_deref() != Ok("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: TC_ATOMICS for this thread's code generation (Some), whatever the environment.
+    pub(super) static ATOMICS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: TC_LOOP_BARRIER for this thread's code generation (Some), whatever the environment.
+    pub(super) static LOOP_BARRIER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Translating a flat DOS module (Module::is_flat_dos): segment registers are selectors whose
 /// bases matter (DOS/4GW's PSP and environment selectors), kept only in ctx (never in function
 /// locals), and accessed through Context methods so function mode syncs around them.
 thread_local! {
-    /// The instruction generated last was `mov ss, ...` (flat DOS stack switches).
-    static PREV_MOV_SS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// gen_locked is generating the body of an atomic loop: the memory operand reads as
+    /// `__old` and writes `__new`.
+    static ATOMIC_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The address after the instruction generated last, when it was `mov ss, ...` (flat DOS
+    /// stack switches): only the instruction there pairs with it (issue 891).
+    static PREV_MOV_SS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-static FLAT_DOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Per thread, not per process: CodeGen::new sets it and the same thread generates (tc's other
+// threads only format and write the parts). A process-wide flag let parallel unit tests reset it
+// under each other (codegen::tests_farptr failed on main 417a6cc8).
+thread_local! {
+    static FLAT_DOS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn flat_dos() -> bool {
-    FLAT_DOS.load(std::sync::atomic::Ordering::Relaxed)
+    FLAT_DOS.with(|f| f.get())
 }
 
 /// Index of a segment register for Context::get_sreg/set_sreg/seg_base (x86 encoding order).
@@ -217,15 +305,40 @@ pub fn set_reg(r: iced_x86::Register, expr: String) -> String {
     }
 }
 
+/// An instruction whose memory operand uses 16-bit addressing (bx/bp/si/di, or a 16-bit
+/// displacement alone).
+fn addr16(instr: &iced_x86::Instruction) -> bool {
+    (0..instr.op_count()).any(|n| instr.op_kind(n) == iced_x86::OpKind::Memory)
+        && (instr.memory_base().size() == 2
+            || instr.memory_index().size() == 2
+            || instr.memory_base() == iced_x86::Register::None
+                && instr.memory_index() == iced_x86::Register::None
+                && instr.memory_displ_size() == 2)
+}
+
 impl<'a> CodeGen<'a> {
     /// Code generate a memory address reference.
     pub fn gen_addr_offset(&self, instr: &iced_x86::Instruction) -> String {
+        self.addr_offset(instr, true)
+    }
+
+    /// The effective address of the memory operand without any segment base: what lea computes
+    /// (Intel SDM LEA: "the segment register is ignored"; issue 892).
+    pub fn gen_effective_addr(&self, instr: &iced_x86::Instruction) -> String {
+        self.addr_offset(instr, false)
+    }
+
+    /// gen_addr_offset; `seg`: add a flat program's non-zero segment base (es/fs/gs).
+    fn addr_offset(&self, instr: &iced_x86::Instruction, seg: bool) -> String {
         use iced_x86::Register::*;
         if long_mode() {
-            return self.gen_addr_offset64(instr);
+            return self.gen_addr_offset64(instr, seg);
+        }
+        if self.module.is_flat_dos() && addr16(instr) {
+            return self.addr16_offset(instr, seg);
         }
         let mut expr = Vec::new();
-        if !self.module.segment_addressed() {
+        if seg && !self.module.segment_addressed() {
             // 16-bit segments handled in gen_addr(), not here
             match instr.memory_segment() {
                 // A flat DOS program's ds/ss/cs have base 0; es, fs and gs may hold other
@@ -234,6 +347,11 @@ impl<'a> CodeGen<'a> {
                     "ctx.seg_base({})",
                     sreg_index(instr.memory_segment()).unwrap()
                 )),
+                // ds has base 0 except in a function that loads another selector into it
+                // (Watcom's startup reads the environment with ds = its selector).
+                DS if self.module.is_flat_dos() && self.ds_moves.get() => {
+                    expr.push("ctx.seg_base(3)".to_string())
+                }
                 CS | DS | ES | GS | SS => {}
                 FS => expr.push(format!("ctx.cpu.regs.fs_base")),
                 None => {}
@@ -284,9 +402,45 @@ impl<'a> CodeGen<'a> {
             .join("")
     }
 
+    /// 16-bit addressing (an 67h address-size prefix) in flat DOS 32-bit code. The offset is
+    /// base + index + displacement modulo 64 KB (Intel SDM Vol. 2, Table 2-1, 16-bit addressing
+    /// forms; Vol. 1, 3.7.5: the effective address wraps at 16 bits), and the segment's base
+    /// is added to it as for 32-bit addressing (addr_offset). The IHNM demo checks a VBE
+    /// mode's info block with `cmp byte ptr es:[bx],77h`.
+    fn addr16_offset(&self, instr: &iced_x86::Instruction, seg: bool) -> String {
+        use iced_x86::Register::*;
+        let mut parts = Vec::new();
+        for r in [instr.memory_base(), instr.memory_index()] {
+            if r != None {
+                parts.push(format!("({} as u32)", get_reg(r)));
+            }
+        }
+        let disp = instr.memory_displacement32() & 0xffff;
+        if disp != 0 || parts.is_empty() {
+            parts.push(format!("{disp:#x}u32"));
+        }
+        let sum = parts.iter().skip(1).fold(parts[0].clone(), |acc, p| {
+            format!("{acc}.wrapping_add({p})")
+        });
+        let off = format!("({sum} & 0xffff)");
+        let base = match instr.memory_segment() {
+            _ if !seg => Option::None,
+            ES | FS | GS => Some(format!(
+                "ctx.seg_base({})",
+                sreg_index(instr.memory_segment()).unwrap()
+            )),
+            DS if self.ds_moves.get() => Some("ctx.seg_base(3)".to_string()),
+            _ => Option::None,
+        };
+        match base {
+            Some(b) => format!("{off}.wrapping_add({b})"),
+            Option::None => off,
+        }
+    }
+
     /// 64-bit code: the effective address as the guest computes it, a u64 (u32 under an
     /// address-size override). RIP-relative operands are constants: iced resolves them.
-    fn gen_addr_offset64(&self, instr: &iced_x86::Instruction) -> String {
+    fn gen_addr_offset64(&self, instr: &iced_x86::Instruction, seg: bool) -> String {
         use iced_x86::Register::*;
         if instr.is_ip_rel_memory_operand() {
             return format!("{:#x}u64", instr.ip_rel_memory_address());
@@ -295,6 +449,7 @@ impl<'a> CodeGen<'a> {
         let ty = if a32 { "u32" } else { "u64" };
         let mut expr = Vec::new();
         match instr.memory_segment() {
+            _ if !seg => {}
             CS | DS | ES | SS | None => {}
             GS => expr.push(format!("(ctx.cpu64.regs.gs_base as {ty})")),
             r => unsupported(format_args!("segment {r:?} in {instr}")),
@@ -392,6 +547,10 @@ impl<'a> CodeGen<'a> {
 
     /// The memory operand's value as `typ` (u8..u64, f32, f64): a lifted slot or guest memory.
     pub fn read_mem(&self, instr: &iced_x86::Instruction, typ: &str) -> String {
+        if ATOMIC_OP.get() {
+            // gen_locked: the operand's value is the atomic loop's.
+            return "__old".into();
+        }
         let Some((name, bits)) = self.slot(instr) else {
             if self.low_operand(instr) {
                 return format!("ctx.memory.read_low::<{typ}>({})", self.gen_addr(instr));
@@ -415,6 +574,9 @@ impl<'a> CodeGen<'a> {
 
     /// Store `expr` (of type `typ`) to the memory operand: a lifted slot or guest memory.
     pub fn write_mem(&self, instr: &iced_x86::Instruction, typ: &str, expr: String) -> String {
+        if ATOMIC_OP.get() {
+            return format!("__new = {expr};");
+        }
         let Some((name, bits)) = self.slot(instr) else {
             if self.low_operand(instr) {
                 return format!(
@@ -458,7 +620,13 @@ impl<'a> CodeGen<'a> {
         if !m.writable.iter().any(|r| r.contains(&ip)) {
             return None;
         }
-        let bytes = &self.mem.bytes[ip as usize..ip as usize + instr.len()];
+        let overlay = self.smc_overlay.borrow();
+        let bytes = match overlay.as_ref() {
+            Some((at, b)) if ip >= *at && ip + instr.len() as u32 <= at + b.len() as u32 => {
+                &b[(ip - at) as usize..][..instr.len()]
+            }
+            _ => &self.mem.bytes[ip as usize..ip as usize + instr.len()],
+        };
         let mut d = iced_x86::Decoder::with_ip(
             self.module.bitness(),
             bytes,
@@ -469,8 +637,45 @@ impl<'a> CodeGen<'a> {
         Some(d.get_constant_offsets(&i))
     }
 
+    /// smc_offsets for real-mode code (detect_smc16): only its immediates are read (get_op).
+    fn smc_offsets16(&self, instr: &iced_x86::Instruction) -> Option<iced_x86::ConstantOffsets> {
+        // Only for the instruction gen_instr is at (by its offset): never another one's address.
+        let (lin, ofs) = self.smc_cur16.get()?;
+        if ofs != instr.ip32() {
+            return None;
+        }
+        if !self.smc_writable16.iter().any(|r| r.contains(&lin)) {
+            return None;
+        }
+        let bytes = self
+            .mem
+            .bytes
+            .get(lin as usize..lin as usize + instr.len())?;
+        let mut d = iced_x86::Decoder::with_ip(16, bytes, 0, iced_x86::DecoderOptions::NONE);
+        let i = d.decode();
+        Some(d.get_constant_offsets(&i))
+    }
+
+    /// The first immediate of a patched instruction (smc_offsets/smc_offsets16), read from
+    /// guest memory as `typ`; None when it isn't patched (the immediate is baked). For the
+    /// generators that don't go through get_op (int, in/out imm8, real-mode ret; issue 1766).
+    fn patched_imm(&self, instr: &iced_x86::Instruction, typ: &str) -> Option<String> {
+        let co = self
+            .smc_offsets(instr)
+            .or_else(|| self.smc_offsets16(instr))?;
+        co.has_immediate()
+            .then(|| Self::smc_read(instr, co.immediate_offset(), typ))
+    }
+
     /// A patchable constant: the bytes at `offset` within the instruction, as `typ`.
     fn smc_read(instr: &iced_x86::Instruction, offset: usize, typ: &str) -> String {
+        if !FLAT_DOS.with(|f| f.get()) && instr.code_size() == iced_x86::CodeSize::Code16 {
+            // Real mode: the instruction's segment is cs.
+            return format!(
+                "ctx.memory.read::<{typ}>(segofs(ctx.cpu.regs.get_cs(), {:#x}u16))",
+                instr.ip32().wrapping_add(offset as u32) as u16
+            );
+        }
         format!(
             "ctx.memory.read::<{typ}>({:#x})",
             instr.ip32() + offset as u32
@@ -479,7 +684,10 @@ impl<'a> CodeGen<'a> {
 
     pub fn get_op(&self, instr: &iced_x86::Instruction, n: u32) -> String {
         use iced_x86::OpKind::*;
-        if let Some(co) = self.smc_offsets(instr).filter(|c| c.has_immediate()) {
+        let co = self
+            .smc_offsets(instr)
+            .or_else(|| self.smc_offsets16(instr));
+        if let Some(co) = co.filter(|c| c.has_immediate()) {
             let o = co.immediate_offset();
             match instr.op_kind(n) {
                 Immediate8 => return Self::smc_read(instr, o, "u8"),
@@ -587,6 +795,9 @@ pub struct CodeGen<'a> {
     fpu_fallbacks: BTreeMap<&'static str, usize>,
     /// Instructions emitted as translation gaps (gen_instr_caught).
     gaps: usize,
+    /// The address of the last instruction gen_instr_caught emitted as a gap (cmp_cond must
+    /// not regenerate it, issue 881).
+    last_gap: Option<u32>,
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
@@ -637,16 +848,30 @@ pub struct CodeGen<'a> {
     cold: BTreeSet<u32>,
     cur_cold: std::cell::Cell<bool>,
     cold_edges: std::cell::Cell<usize>,
+    /// A flat DOS program's function that loads ds (mov/pop/lds): its ds-relative accesses
+    /// add ds's selector base, which the rest of the program's code takes as 0 (see
+    /// func::loads_ds).
+    ds_moves: std::cell::Cell<bool>,
+    /// Rewritten-instruction sites (State::smc_sites; see smc.rs).
+    smc_sites: &'a [crate::SmcSite],
+    /// While a site's variant is generated: its address and bytes, which smc_offsets decodes
+    /// instead of the image's.
+    smc_overlay: std::cell::RefCell<Option<(u32, Vec<u8>)>>,
+    /// State::smc_writable16, and the linear address of the real-mode instruction being
+    /// generated (gen_instr) with its offset, whose immediates smc_offsets16 checks against it.
+    smc_writable16: &'a [std::ops::Range<u32>],
+    smc_cur16: std::cell::Cell<Option<(u32, u32)>>,
+    /// TC_LOOP_BARRIER: the function whose loop heads that need `runtime::loop_barrier` this
+    /// holds, and those blocks (func::barrier_heads).
+    barrier_heads: std::cell::RefCell<(u32, std::collections::HashSet<u32>)>,
 }
 
 impl<'a> CodeGen<'a> {
     pub fn new(state: &'a State, trace: bool, functions: bool, abi_trust: bool) -> Self {
-        FLAT_DOS.store(
-            state.module.is_flat_dos(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        FLAT_DOS.with(|f| f.set(state.module.is_flat_dos()));
+        smc::set_site_ips(&state.smc_sites);
         let long = state.module.bitness() == 64;
-        LONG_MODE.store(long, std::sync::atomic::Ordering::Relaxed);
+        LONG_MODE.with(|f| f.set(long));
         // 64-bit code doesn't have --abi-trust's register rules or frame lifting (EBP-keyed)
         // yet: see x64/PLAN.md.
         let abi_trust = abi_trust && !long;
@@ -662,6 +887,7 @@ impl<'a> CodeGen<'a> {
             abi_trust,
             fpu_fallbacks: Default::default(),
             gaps: 0,
+            last_gap: None,
             unknown: Default::default(),
             layout: state.layout.as_ref(),
             builtin_addrs: match (&state.layout, &state.module) {
@@ -716,6 +942,12 @@ impl<'a> CodeGen<'a> {
             cold: Default::default(),
             cur_cold: Default::default(),
             cold_edges: Default::default(),
+            ds_moves: Default::default(),
+            smc_sites: &state.smc_sites,
+            smc_overlay: Default::default(),
+            smc_writable16: &state.smc_writable16,
+            smc_cur16: Default::default(),
+            barrier_heads: Default::default(),
         }
     }
 
@@ -756,11 +988,54 @@ impl<'a> CodeGen<'a> {
                     name = block.name()
                 ));
                 // self.line(format!("println!(\"{name}\");", name = block.name()));
-                for instr in instrs {
+                let mut skip = 0;
+                for (k, instr) in instrs.iter().enumerate() {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
                     // --trace (DOSBox-format state dumps) is DOS-only: main rejects it for
                     // Windows modules.
                     if self.trace && matches!(self.module, Module::DOS(_)) {
                         self.line(format!("ctx.dump_dosbox({:#x});", instr.iced.ip32()));
+                    }
+                    // Instructions the program rewrites (smc.rs).
+                    match self.smc_emit(instrs, k) {
+                        smc::SiteEmit::None => {}
+                        smc::SiteEmit::Check(site) => {
+                            // The interpreter resumes here: a jump into the middle of a site
+                            // must not run the instructions before it again.
+                            let what = Self::smc_what(site);
+                            let gap = format!(
+                                "return ctx.translation_gap_cont({:#x}, {what:?});",
+                                instr.iced.ip32()
+                            );
+                            self.gen_smc_check(site, instr.iced.ip32(), &gap, "ctx.memory");
+                        }
+                        smc::SiteEmit::Full(site, n) => {
+                            let what = Self::smc_what(site);
+                            let gap = format!(
+                                "return ctx.translation_gap_cont({:#x}, {what:?});",
+                                site.start
+                            );
+                            let mut emit = |cg: &mut Self, i: &Instr| {
+                                let start = cg.buf.len();
+                                if let Err(what) = cg.gen_instr_caught(i) {
+                                    cg.buf.truncate(start);
+                                    let line = cg.gap_line(i, &what);
+                                    cg.line(format!("return {line};"));
+                                }
+                            };
+                            self.gen_smc_site(
+                                site,
+                                &instrs[k..k + n],
+                                &mut emit,
+                                &gap,
+                                "ctx.memory",
+                            );
+                            skip = n - 1;
+                            continue;
+                        }
                     }
                     let start = self.buf.len();
                     if let Err(what) = self.gen_instr_caught(instr) {
@@ -772,6 +1047,9 @@ impl<'a> CodeGen<'a> {
                         self.line(format!("return {line};"));
                         break;
                     }
+                    let text = self.buf.split_off(start);
+                    self.buf
+                        .push_str(&math::expand_divide_errors(&text, math::block_divide_error));
                 }
 
                 let last = instrs.last().unwrap();
@@ -812,6 +1090,7 @@ impl<'a> CodeGen<'a> {
         let what = format!("{} {}: {msg}", instr.ip, instr.iced);
         log::warn!("translation gap: {what}");
         self.gaps += 1;
+        self.last_gap = Some(instr.ip.to_addr());
         Err(what)
     }
 
@@ -825,10 +1104,16 @@ impl<'a> CodeGen<'a> {
     }
 
     fn gen_instr(&mut self, instr: &Instr) -> anyhow::Result<()> {
+        self.smc_cur16.set(match instr.ip {
+            crate::IP::Seg(_) => Some((instr.ip.to_addr(), instr.iced.ip32())),
+            crate::IP::Flat(_) => None,
+        });
         // log::info!("gen: {:08x} {}", instr.iced.ip32(), instr.iced);
         self.line(format!("// {} {}", instr.ip, instr.iced));
-        // 16-bit addressing in flat 32-bit code only comes from data decoded as code.
+        // 16-bit addressing in flat 32-bit code only comes from data decoded as code, except in
+        // flat DOS programs, whose 32-bit code may use it (addr_offset: addr16_offset).
         if !self.module.segment_addressed()
+            && !self.module.is_flat_dos()
             && (0..instr.iced.op_count()).any(|n| instr.iced.op_kind(n) == iced_x86::OpKind::Memory)
             && (instr.iced.memory_base().size() == 2 || instr.iced.memory_index().size() == 2)
         {
@@ -841,10 +1126,10 @@ impl<'a> CodeGen<'a> {
         let is_reg = |n: u32, r: iced_x86::Register| {
             x.op_count() == 2 && x.op_kind(n) == iced_x86::OpKind::Register && x.op_register(n) == r
         };
-        let after_mov_ss = PREV_MOV_SS.with(|p| p.replace(false));
+        let after_mov_ss = PREV_MOV_SS.with(|p| p.replace(None)) == Some(x.ip32());
         if self.module.is_flat_dos() && x.mnemonic() == iced_x86::Mnemonic::Mov {
             if is_reg(0, iced_x86::Register::SS) {
-                PREV_MOV_SS.with(|p| p.set(true));
+                PREV_MOV_SS.with(|p| p.set(Some(x.next_ip32())));
             } else if after_mov_ss
                 && is_reg(0, iced_x86::Register::ESP)
                 && x.op_kind(1) == iced_x86::OpKind::Register
@@ -856,8 +1141,10 @@ impl<'a> CodeGen<'a> {
                 return Ok(());
             }
         }
-        // The first generator that handles the instruction emits it (in this order).
-        let handled = self.codegen_control_flow(instr)
+        // The first generator that handles the instruction emits it (in this order); under
+        // TC_ATOMICS a locked read-modify-write comes first (gen_locked).
+        let handled = (self.atomics_on() && self.gen_locked(&instr.iced))
+            || self.codegen_control_flow(instr)
             // SSE in 32-bit code stays untranslated unless tc --sse: its xmm registers live in
             // Context::cpu64, which only the x64 runtime has (other 32-bit programs keep the
             // data layout of a build without 64-bit support).
@@ -871,6 +1158,136 @@ impl<'a> CodeGen<'a> {
             anyhow::bail!("{:?} not implemented", instr.iced.mnemonic());
         }
         Ok(())
+    }
+
+    /// TC_ATOMICS for this module: never for DOS (issue 2309). Memory::atomic_* work on the
+    /// flat bytes and skip the VGA window (runtime memory.rs atomic_ptr), and the interpreter's
+    /// locked step backs off there too, while a plain read or write of A000 goes through
+    /// vga_planar: a Mode X game's xchg or lock op on video memory must reach the planes. DOS
+    /// programs have one thread, so they lose nothing by it.
+    fn atomics_on(&self) -> bool {
+        atomics() && !self.module.is_dos() && !self.module.is_flat_dos()
+    }
+
+    /// TC_ATOMICS: a locked read-modify-write of guest memory (a lock prefix, or xchg with a
+    /// memory operand, which x86 locks implicitly) as an atomic operation. xchg, xadd and
+    /// cmpxchg map to swap, fetch_add and compare-exchange; the rest (add, inc, or, bts, ...)
+    /// to a compare-exchange loop around the instruction's own code, its memory operand read
+    /// as `__old` and written to `__new`, the flags restored before each try. False if the
+    /// instruction isn't one (or its operand is a lifted frame slot: a local).
+    fn gen_locked(&mut self, x: &iced_x86::Instruction) -> bool {
+        use iced_x86::Mnemonic::*;
+        use iced_x86::OpKind;
+        let Some(m) = (0..x.op_count()).find(|&n| x.op_kind(n) == OpKind::Memory) else {
+            return false;
+        };
+        if !(x.has_lock_prefix() || x.mnemonic() == Xchg) || self.slot(x).is_some() {
+            return false;
+        }
+        let t = format!("u{}", mem_size(x));
+        let addr = self.gen_addr(x);
+        let other = 1 - m.min(1);
+        match x.mnemonic() {
+            Xchg => {
+                let r = x.op_register(other);
+                self.line(format!(
+                    "{{ let __t = ctx.memory.atomic_swap::<{t}>({addr}, {}); {} }}",
+                    get_reg(r),
+                    set_reg(r, "__t".into())
+                ));
+            }
+            Xadd if m == 0 => {
+                let r = x.op_register(1);
+                self.line(format!(
+                    "{{ let __s: {t} = {}; let __old = ctx.memory.atomic_fetch_add::<{t}>({addr}, __s); \
+                     add(__old, __s, &mut ctx.cpu.flags); {} }}",
+                    get_reg(r),
+                    set_reg(r, "__old".into())
+                ));
+            }
+            Cmpxchg if m == 0 => {
+                use iced_x86::Register::*;
+                let acc = match mem_size(x) {
+                    8 => AL,
+                    16 => AX,
+                    32 => EAX,
+                    _ => RAX,
+                };
+                self.line(format!(
+                    "{{ let (__a, __s): ({t}, {t}) = ({}, {}); \
+                     let __old = ctx.memory.atomic_cmpxchg::<{t}>({addr}, __a, __s); \
+                     sub(__a, __old, &mut ctx.cpu.flags); \
+                     if !ctx.cpu.flags.contains(Flags::ZF) {{ {} }} }}",
+                    get_reg(acc),
+                    get_reg(x.op_register(1)),
+                    set_reg(acc, "__old".into())
+                ));
+            }
+            Cmpxchg8b if !long_mode() => {
+                use iced_x86::Register::*;
+                // EDX:EAX against m64; equal: m64 = ECX:EBX; else EDX:EAX = m64 (misc.rs).
+                self.line(format!(
+                    "{{ let __e = (({} as u64) << 32) | {} as u64; \
+                     let __m = ctx.memory.atomic_cmpxchg::<u64>({addr}, __e, (({} as u64) << 32) | {} as u64); \
+                     if __m != __e {{ {} {} }} ctx.cpu.flags.set(Flags::ZF, __m == __e); }}",
+                    get_reg(EDX),
+                    get_reg(EAX),
+                    get_reg(ECX),
+                    get_reg(EBX),
+                    set_reg(EAX, "__m as u32".into()),
+                    set_reg(EDX, "(__m >> 32) as u32".into())
+                ));
+            }
+            // A bit string with a register offset: the word the offset reaches, not the operand's
+            // (misc.rs's addressing), changed with a CAS.
+            Bts | Btr | Btc
+                if m == 0
+                    && x.op1_kind() == OpKind::Register
+                    && !self.module.segment_addressed() =>
+            {
+                let new = match x.mnemonic() {
+                    Bts => "__old | (1 << bit)",
+                    Btr => "__old & !(1 << bit)",
+                    _ => "__old ^ (1 << bit)",
+                };
+                let off = misc::bit_offset(x.op1_register());
+                self.line(format!(
+                    "{{ let off = {off}; let __a = ({addr}).wrapping_add(((off >> 5) * 4) as u32); \
+                     let bit = (off & 31) as u32; let mut __old = ctx.memory.atomic_load::<u32>(__a); \
+                     loop {{ match ctx.memory.atomic_cas::<u32>(__a, __old, {new}) {{ Ok(_) => break, \
+                     Err(__c) => __old = __c }} }} ctx.cpu.flags.set(Flags::CF, (__old >> bit) & 1 != 0); }}"
+                ));
+            }
+            _ if m == 0 => {
+                let start = self.buf.len();
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        ATOMIC_OP.set(false);
+                    }
+                }
+                ATOMIC_OP.set(true);
+                let reset = Reset;
+                let ok = self.codegen_math(x) || self.codegen_misc(x);
+                drop(reset);
+                let body = self.buf.split_off(start);
+                if !ok {
+                    return false;
+                }
+                self.line(format!(
+                    "{{ let __a: u32 = {addr}; let __f0 = ctx.cpu.flags; \
+                     let mut __old: {t} = ctx.memory.atomic_load::<{t}>(__a); loop {{ \
+                     ctx.cpu.flags = __f0; #[allow(unused_assignments)] let mut __new: {t} = __old;"
+                ));
+                self.buf.push_str(&body);
+                self.line(format!(
+                    "match ctx.memory.atomic_cas::<{t}>(__a, __old, __new) {{ Ok(_) => break, \
+                     Err(__c) => __old = __c }} }} }}"
+                ));
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Whether this module's image may be placed when the program loads it (see gen_init):
@@ -908,8 +1325,28 @@ impl<'a> CodeGen<'a> {
         // file, maybe.
 
         self.line("fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut runtime::Mappings) {");
+        // Without TC_ATOMICS its lock-prefixed instructions are plain read-modify-writes: the
+        // module says so, and winapi keeps its threads taking turns (issue 2186). With it the
+        // module says that instead: guest threads run in parallel by default only when every
+        // module did (issue 2011), so one translated before either note existed counts as plain.
+        // Atomic locks without loop barriers note neither: a spin loop can still keep its load
+        // out of the loop, so such a module must not make parallel threads the default.
+        if self.atomics_on() && func::loop_barriers() {
+            self.line("runtime::interrupt::note_atomic_locks(env!(\"CARGO_PKG_NAME\"));");
+        } else if !self.atomics_on() {
+            self.line("runtime::interrupt::note_plain_locks(env!(\"CARGO_PKG_NAME\"));");
+        }
         if self.functions && coverage::on() {
             self.line("cov_register();");
+        }
+        // Code the program rewrites (smc.rs) runs in the interpreter when its bytes match no
+        // translation: the module's code is code it may run, there as anywhere else.
+        if !self.smc_sites.is_empty() {
+            let code = self.module.code_memory();
+            self.line(format!(
+                "runtime::interp_api::add_code_range({:#x}, {:#x}, true);",
+                code.start, code.end
+            ));
         }
 
         // A DLL of a program may have its image placed only when the program loads it (cargo
@@ -1128,7 +1565,16 @@ regs.esp = {stack_pointer:#x};
             log::warn!("funcs.map: {e}");
         }
         if self.module.is_flat_dos() {
-            func::find_flag_readers(&part, blocks);
+            let taken: std::collections::HashSet<u32> = match &self.module {
+                Module::Windows(m) => m
+                    .reloc_pointers
+                    .iter()
+                    .chain(&m.reloc_entries)
+                    .copied()
+                    .collect(),
+                Module::DOS(_) => Default::default(),
+            };
+            func::find_flag_readers(&part, blocks, &taken);
         }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.

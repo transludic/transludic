@@ -4,13 +4,18 @@ use zerocopy::FromBytes;
 
 use crate::{
     heap::Heap,
-    kernel32::{self, HANDLE, lock, teb},
+    kernel32::{self, HANDLE, Object, lock, teb},
 };
 
+// provenance: wine-informed dlls/kernel32/process.c ExitProcess (LGPL-2.1-or-later)
+/// Wine: dlls/kernel32/process.c ExitProcess (the process ends with `uExitCode`; the logging
+/// before it is ours).
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
     // Not a crash (the web build traps here): reported, so a run that ends is told apart.
     crate::crash::report_exit(uExitCode);
+    // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.
+    crate::d3dim::bridge::log_counters();
     std::process::exit(uExitCode as i32);
 }
 
@@ -30,6 +35,9 @@ pub struct PEB {
     pub ProcessHeap: u32,
     // TODO: more fields
 }
+
+/// sizeof(PEB), 32-bit: 0x210 on XP, 0x250 from Vista on (the larger is kept clear).
+const PEB_SIZE: u32 = 0x250;
 
 #[repr(C)]
 #[derive(Debug, zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::KnownLayout)]
@@ -81,21 +89,53 @@ fn align_to_4(x: usize) -> usize {
 
 impl kernel32::State {
     pub fn init_process(&mut self, ctx: &mut Context) {
-        let process_data_addr = kernel32::mappings().alloc("process data".into(), 0x1000);
-
-        let origin = ctx.memory.as_ptr() as usize;
-        let buf = &mut ctx.memory[process_data_addr..][..0x1000];
-
+        // A child started suspended: what its parent allocated in it meanwhile, before anything
+        // else takes the addresses (child_vm.rs).
+        super::child_vm::apply_handover(ctx);
         // THESEUS_CMDLINE (see host::env_var), else the quoted exe path, as Windows starts it.
-        let command_line = host::env_var("THESEUS_CMDLINE")
+        let mut command_line = host::env_var("THESEUS_CMDLINE")
             .or_else(|| {
                 crate::program::find_by_base(self.image_base).map(|m| format!("\"{}\"", m.path))
             })
             .unwrap_or_else(|| "TODO".into());
+        // Windows: a command line is at most 32767 characters with its NUL (CreateProcess's
+        // lpCommandLine limit, Microsoft docs); a longer one is cut (one byte per character here:
+        // the copies below widen bytes).
+        const MAX_CHARS: usize = 32766;
+        if command_line.len() > MAX_CHARS {
+            // (0 is always a boundary.)
+            let n = (0..=MAX_CHARS)
+                .rev()
+                .find(|&i| command_line.is_char_boundary(i))
+                .unwrap_or(0);
+            log::warn!("command line of {} bytes cut to {n}", command_line.len());
+            command_line.truncate(n);
+        }
         let command_line = format!("{command_line}\0");
         let command_line = command_line.as_str();
-
         let len = align_to_4(command_line.len());
+
+        // The command line (UTF-16 and ANSI), the environment, the process parameters and the
+        // PEB, sized to hold them.
+        let data_size = runtime::round_to_page(
+            len.saturating_mul(3)
+                .saturating_add(8)
+                .saturating_add(size_of::<RTL_USER_PROCESS_PARAMETERS>())
+                .saturating_add(size_of::<PEB>())
+                .saturating_add(PEB_SIZE.saturating_add(super::ldr::LDR_DATA_SIZE) as usize)
+                as u32,
+        );
+        let process_data_addr = kernel32::mappings().alloc("process data".into(), data_size);
+
+        let origin = ctx.memory.as_ptr() as usize;
+        // (Just mapped: always guest memory.)
+        let Some(buf) =
+            crate::guest::bytes_mut(&mut ctx.memory, process_data_addr, data_size as usize)
+        else {
+            log::error!("init_process: process data {process_data_addr:#x} isn't guest memory");
+            return;
+        };
+
         let (command_line_16, buf) = buf.split_at_mut(len * 2);
         let (command_line_8, buf) = buf.split_at_mut(len);
         let command_line_16: &mut [u16] = <[u16]>::mut_from_bytes(command_line_16).unwrap();
@@ -117,9 +157,28 @@ impl kernel32::State {
         let (params, buf) = RTL_USER_PROCESS_PARAMETERS::mut_from_prefix(buf).unwrap();
         params.hStdOutput = 0xF11E_0002;
         params.hStdError = 0xF11E_0003;
+        // GetCommandLineW is the PEB's command line (kernelbase caches the pointer at start:
+        // dlls/kernel32/tests/process.c 1166-1175).
+        let chars = command_line.len().saturating_sub(1); // without the NUL
+        params.CommandLine = UNICODE_STRING {
+            Length: chars.saturating_mul(2) as u16,
+            MaximumLength: command_line.len().saturating_mul(2) as u16, // with the NUL
+            Buffer: self.command_line.command_line_16,
+        };
 
         let (peb, _buf) = PEB::mut_from_prefix(buf).unwrap();
         peb.ProcessParameters = (params as *const _ as usize - origin) as u32;
+        // PEB->LdrData past the whole of a Windows PEB (sized in above; ldr.rs): the fields
+        // after ours stay zero, as before.
+        let peb_at = (peb as *const PEB as usize).wrapping_sub(origin) as u32;
+        let ldr_data = peb_at.wrapping_add(PEB_SIZE);
+        let room = (PEB_SIZE as usize)
+            .saturating_sub(size_of::<PEB>())
+            .saturating_add(super::ldr::LDR_DATA_SIZE as usize);
+        if _buf.len() >= room {
+            peb.LdrData = ldr_data;
+        }
+        let has_ldr = peb.LdrData != 0;
 
         // Games of this era load whole asset archives into the process heap. It grows as they
         // do (heap.rs), in large segments to keep it mostly contiguous.
@@ -128,7 +187,30 @@ impl kernel32::State {
         self.process_heap = process_heap;
 
         let peb_addr = (peb as *const _ as usize - origin) as u32;
+        if has_ldr && super::ldr::init(&mut ctx.memory, ldr_data) {
+            self.ldr_data = ldr_data;
+            self.list_exe(ctx);
+        }
         self.init_thread(ctx, peb_addr);
+        // A child process answers its parent's requests from here on (xproc.rs).
+        super::xproc::serve_parent(ctx);
+    }
+}
+
+impl kernel32::State {
+    /// The exe, first on PEB->LdrData's lists (as Windows lists it).
+    fn list_exe(&mut self, ctx: &mut Context) {
+        let Some(m) = crate::program::find_by_base(self.image_base) else {
+            return;
+        };
+        let module = super::ldr::Module {
+            base: m.base,
+            size: m.size,
+            entry_point: m.entry,
+            path: m.path,
+            dll: false,
+        };
+        super::ldr::add(&mut ctx.memory, &self.process_heap, self.ldr_data, &module);
     }
 }
 
@@ -140,9 +222,189 @@ pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }
 
+/// OpenProcess: the only process is the program (GetCurrentProcessId), opened as the
+/// current-process pseudo handle (CloseHandle accepts it; other processes aren't run here).
+/// Another id is ERROR_INVALID_PARAMETER, as Wine's NtOpenProcess of an unknown id
+/// (STATUS_INVALID_CID; tools/wineprobe/kernel32_push_missing.c).
+// provenance: wine-informed dlls/kernelbase/process.c OpenProcess
+// Wine: dlls/kernelbase/process.c OpenProcess
+#[win32_derive::dllexport]
+pub fn OpenProcess(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    bInheritHandle: bool,
+    dwProcessId: u32,
+) -> u32 {
+    let _ = (dwDesiredAccess, bInheritHandle);
+    if dwProcessId != kernel32::GetCurrentProcessId(ctx) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    CURRENT_PROCESS_HANDLE
+}
+
+/// GetThreadContext: a handle that isn't a thread is ERROR_INVALID_HANDLE (Wine); another
+/// thread's registers aren't kept where this could read them.
+// provenance: wine-informed dlls/kernelbase/thread.c GetThreadContext
+// Wine: dlls/kernelbase/thread.c GetThreadContext
+#[win32_derive::dllexport]
+pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> bool {
+    // NULL, or anything but a thread, is ERROR_INVALID_HANDLE (thread_id_of).
+    if super::thread::thread_id_of(ctx, crate::HANDLE::from_raw(hThread)).is_none() {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::unimplemented_call!("kernel32!GetThreadContext", 0u32, hThread, lpContext) != 0
+}
+
+/// UTRegister/UTUnRegister and ThunkConnect32: Win95's 32-to-16-bit thunks, through Wine's
+/// krnl386.exe16. There's no 16-bit code here, so the 16-bit DLL never loads: UTRegister fails
+/// with LoadLibrary16's ERROR_FILE_NOT_FOUND (Wine 12, a missing DLL), UTUnRegister has
+/// nothing to undo, and ThunkConnect32 reports failure (0).
+// provenance: wine-informed dlls/krnl386.exe16/utthunk.c UTRegister
+// Wine: dlls/krnl386.exe16/utthunk.c UTRegister
+#[win32_derive::dllexport]
+pub fn UTRegister(
+    ctx: &mut Context,
+    hModule: u32,
+    lpsz16BITDLL: u32,
+    lpszInitName: u32,
+    lpszProcName: u32,
+    ppfn32Thunk: u32,
+    pfnUT32CallBack: u32,
+    lpBuff: u32,
+) -> bool {
+    let _ = (
+        hModule,
+        lpszInitName,
+        lpszProcName,
+        ppfn32Thunk,
+        pfnUT32CallBack,
+        lpBuff,
+    );
+    let dll = if lpsz16BITDLL != 0 {
+        ctx.memory.read_str(lpsz16BITDLL).to_string()
+    } else {
+        String::new()
+    };
+    log::warn!("UTRegister({dll:?}): no 16-bit DLLs");
+    kernel32::set_last_error(2); // ERROR_FILE_NOT_FOUND
+    false
+}
+
+// provenance: wine-informed dlls/krnl386.exe16/utthunk.c UTUnRegister
+// Wine: dlls/krnl386.exe16/utthunk.c UTUnRegister
+#[win32_derive::dllexport]
+pub fn UTUnRegister(_ctx: &mut Context, _hModule: u32) {}
+
+/// ThunkConnect32: the 32-bit half of a Win95 flat thunk (a thunk-compiler DLL such as Red
+/// Alert's THIPX32.DLL, whose DllMain calls it) connecting to its 16-bit DLL. There is no 16-bit
+/// code here, so the 16-bit side never loads; Windows 9x and Wine then return 0 and the DLL's
+/// DllMain fails, which takes the program down with it (issue 1902: RA95.EXE imports
+/// THIPX32.DLL). Here the connection succeeds without a 16-bit side instead (faked!): for a
+/// 32-to-16 thunk ("LS01") the QT_Thunk and FT_Prolog relay stubs in its thunk data, which
+/// Win9x/Wine point at the 16-bit targets, are written as `xor eax, eax; ret`, so every call
+/// through the thunk returns 0 (the 16-bit function's AX: Red Alert's _IPX_Initialise then
+/// reports no IPX). A 16-to-32 thunk ("SL01") has nothing to write. Bad magic: 0, as Wine.
+// provenance: wine-informed dlls/krnl386.exe16/thunk.c ThunkConnect32
+// Wine: dlls/krnl386.exe16/thunk.c ThunkConnect32 (magic "SL01"/"LS01", ERR + 0 otherwise;
+// struct ThunkDataLS32 offsetQTThunk at 0x1C, offsetFTProlog at 0x20; _write_qtthunk,
+// _write_ftprolog)
+#[win32_derive::dllexport]
+pub fn ThunkConnect32(
+    ctx: &mut Context,
+    TD: u32,
+    thunkfun16: u32,
+    module16: u32,
+    module32: u32,
+    hmod32: u32,
+    dwReason: u32,
+) -> u32 {
+    let _ = (thunkfun16, hmod32);
+    let name = |ctx: &Context, p: u32| {
+        if p == 0 {
+            String::new()
+        } else {
+            ctx.memory.read_str(p).to_string()
+        }
+    };
+    let (m16, m32) = (name(ctx, module16), name(ctx, module32));
+    let Some(magic) = crate::guest::bytes(&ctx.memory, TD, 4).map(|b| b.to_vec()) else {
+        crate::guest::bad_pointer("ThunkConnect32", TD);
+        return 0;
+    };
+    let ls = match magic.as_slice() {
+        b"LS01" => true,
+        b"SL01" => false,
+        _ => {
+            log::error!("ThunkConnect32({m32:?} -> {m16:?}): invalid magic {magic:02x?}");
+            return 0;
+        }
+    };
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    if dwReason != DLL_PROCESS_ATTACH {
+        return 1;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "ThunkConnect32: no 16-bit side (16-bit DLLs don't load): connects anyway, calls through a 32-to-16 thunk return 0 (Win9x/Wine fail the connection)"
+    );
+    log::warn!("ThunkConnect32: {m32:?} -> {m16:?} connected without its 16-bit side");
+    if ls {
+        // xor eax, eax; ret
+        const RETURN_0: [u8; 3] = [0x31, 0xc0, 0xc3];
+        for field in [0x1c_u32, 0x20] {
+            let offset = crate::guest::bytes(&ctx.memory, TD.wrapping_add(field), 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes);
+            // (A relay inside the thunk data's page: the thunk compiler places it right after
+            // the structure.)
+            match offset {
+                Some(o) if (0x24..0x1000).contains(&o) => {
+                    if !crate::guest::write_bytes(&mut ctx.memory, TD.wrapping_add(o), &RETURN_0) {
+                        crate::guest::bad_pointer("ThunkConnect32", TD.wrapping_add(o));
+                        return 0;
+                    }
+                }
+                _ => {
+                    log::error!("ThunkConnect32({m32:?}): relay offset {offset:x?} at +{field:#x}");
+                    return 0;
+                }
+            }
+        }
+    }
+    1
+}
+
+/// GetHandleInformation: TRUE for an open handle, its HANDLE_FLAG_* in *lpdwFlags when that
+/// isn't NULL; a handle that names nothing is ERROR_INVALID_HANDLE. Handle flags aren't kept
+/// here (no handle is inheritable or protected from closing, as NtQueryObject reports), so the
+/// flags are 0, logged.
+// provenance: wine-informed dlls/kernelbase/process.c GetHandleInformation
+// Wine: dlls/kernelbase/process.c GetHandleInformation (NtQueryObject ObjectHandleFlagInformation)
+#[win32_derive::dllexport]
+pub fn GetHandleInformation(ctx: &mut Context, hObject: HANDLE, lpdwFlags: u32) -> bool {
+    if !crate::ntdll::handle_is_open(ctx, crate::HANDLE::from_raw(hObject)) {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "GetHandleInformation: handle flags aren't kept (HANDLE_FLAG_INHERIT and HANDLE_FLAG_PROTECT_FROM_CLOSE always 0)"
+    );
+    if lpdwFlags != 0 && !crate::guest::write_bytes(&mut ctx.memory, lpdwFlags, &0u32.to_le_bytes())
+    {
+        crate::guest::bad_pointer("GetHandleInformation", lpdwFlags);
+        return false;
+    }
+    true
+}
+
 /// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores
 /// live until it is closed as often as it was opened (other objects go at the first close).
 /// Programs duplicate their thread handle to keep one past the call.
+// Wine: dlls/kernelbase/process.c DuplicateHandle
 #[win32_derive::dllexport]
 pub fn DuplicateHandle(
     ctx: &mut Context,
@@ -150,15 +412,122 @@ pub fn DuplicateHandle(
     hSourceHandle: u32,
     _hTargetProcessHandle: u32,
     lpTargetHandle: u32,
-    _dwDesiredAccess: u32,
+    dwDesiredAccess: u32,
     _bInheritHandle: bool,
-    _dwOptions: u32,
+    dwOptions: u32,
 ) -> bool {
-    if lpTargetHandle != 0 {
-        ctx.memory.write::<u32>(lpTargetHandle, hSourceHandle);
+    // Wine: dlls/kernelbase/process.c DuplicateHandle -> NtDuplicateObject: a source that isn't
+    // a handle is ERROR_INVALID_HANDLE; DUPLICATE_CLOSE_SOURCE closes the source (issue 1077).
+    // Handles here name their objects directly, so a duplicate is the same handle with one
+    // more reference: closing one leaves the other open, for the objects that count references
+    // (events, mutexes, semaphores, timers, threads, mappings). Files have one handle, which
+    // the duplicate aliases: reported below. Searches aren't kernel handles: refused.
+    const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    const CURRENT_THREAD: u32 = 0xffff_fffe;
+    let src = hSourceHandle;
+    let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DuplicateHandle(GetCurrentProcess()): the pseudo-handle itself, not a real process handle"
+        );
+        (src, false)
+    } else if src == CURRENT_THREAD {
+        // The current thread's own handle (Windows and Wine give a real one).
+        (ctx.thread_handle, true)
+    } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
+        (src, false) // the standard handles: no object, always open
+    } else if let Some(dup) = if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
+        // A mutex, semaphore or timer: a handle with the requested access (issue 1654), one
+        // more reference to the object.
+        super::event::duplicate_with_access(crate::HANDLE::from_raw(src), dwDesiredAccess)
+    } else {
+        // An alias (OpenMutex & co. with less than all access): a new alias with the same
+        // access, one more reference to the object.
+        let mut k = lock();
+        let h = crate::HANDLE::from_raw(src);
+        let dup = k
+            .objects
+            .alias_access(h)
+            .and_then(|access| k.objects.alias(h, access));
+        drop(k);
+        if let Some(d) = dup {
+            kernel32::add_ref(d);
+        }
+        dup
+    } {
+        // DUPLICATE_CLOSE_SOURCE closes the source.
+        if lpTargetHandle != 0
+            && !crate::guest::write_bytes(
+                &mut ctx.memory,
+                lpTargetHandle,
+                &dup.to_raw().to_le_bytes(),
+            )
+        {
+            kernel32::close(dup);
+            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+            return false;
+        }
+        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 {
+            kernel32::close(crate::HANDLE::from_raw(src));
+        }
+        return true;
+    } else {
+        let mut k = lock();
+        match k.objects.get_mut(crate::HANDLE::from_raw(src)) {
+            // A FindFirstFile handle isn't a kernel object on Windows or Wine (kernelbase's is a
+            // heap pointer FindNextFile checks for FIND_FIRST_MAGIC): NtDuplicateObject refuses
+            // it, ERROR_INVALID_HANDLE (review of 4a2e02bb).
+            None | Some(Object::FindHandle(_)) => {
+                drop(k);
+                kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+                return false;
+            }
+            Some(o) => {
+                if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a mutex, semaphore or waitable timer keeps all access, not dwDesiredAccess"
+                    );
+                }
+                if o.refs().is_some() {
+                    // A counted object (event, semaphore, thread...): the duplicate is the same
+                    // handle value with one more reference (Windows gives a new one).
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "DuplicateHandle of an event, semaphore or thread: the duplicate has the source's value (each still needs its own CloseHandle)"
+                    );
+                }
+                (src, o.refs().is_some())
+            }
+        }
+    };
+    if lpTargetHandle != 0
+        && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
+    {
+        crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+        return false;
     }
-    // Both must be closed before the object goes.
-    kernel32::add_ref(crate::HANDLE::from_raw(hSourceHandle));
+    if !counted && src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
+        // The duplicate is the same handle value (Windows gives a new one): counted, so the
+        // file stays open until each copy is closed.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
+        );
+        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+            super::file::note_duplicate(src);
+        }
+    }
+    // DUPLICATE_CLOSE_SOURCE: the source's reference becomes the duplicate's, so the count stays
+    // (the same handle). Otherwise both must be closed before the object goes.
+    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD {
+        kernel32::add_ref(crate::HANDLE::from_raw(target));
+    }
     true
 }
 
@@ -174,6 +543,7 @@ pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
     lock().process_heap.addr
 }
 
+// Wine: dlls/kernelbase/process.c TerminateProcess (NULL: ERROR_INVALID_HANDLE)
 #[win32_derive::dllexport]
 pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> bool {
     // The program's own process (the CRT's abort path, or the end of a fatal error box) exits
@@ -181,7 +551,16 @@ pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> 
     if hProcess == CURRENT_PROCESS_HANDLE {
         ExitProcess(ctx, uExitCode);
     }
-    log::warn!("TerminateProcess({hProcess:?}): not this process");
+    // A child process (child.rs) ends with uExitCode.
+    if let Some(state) = super::child::child_of(hProcess, false) {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminate(uExitCode);
+        return true;
+    }
+    log::warn!("TerminateProcess({hProcess:?}): not a process");
+    kernel32::set_last_error(ERROR_INVALID_HANDLE);
     false
 }
 
@@ -228,8 +607,9 @@ pub fn SetPriorityClass(
     true
 }
 
-/// Other programs (a web browser for a menu's link, a tool, a chat client): there are none, as
-/// for ShellExecute. The program sees the file as missing.
+/// CreateProcess: another program runs as a child process (child.rs), when the host can start
+/// one (pe-interp); otherwise ERROR_FILE_NOT_FOUND, as for a missing program.
+// Wine: dlls/kernelbase/process.c CreateProcessA (the strings converted, then CreateProcessW)
 #[win32_derive::dllexport]
 pub fn CreateProcessA(
     ctx: &mut Context,
@@ -238,28 +618,25 @@ pub fn CreateProcessA(
     _lpProcessAttributes: u32,
     _lpThreadAttributes: u32,
     _bInheritHandles: bool,
-    _dwCreationFlags: u32,
-    _lpEnvironment: u32,
-    _lpCurrentDirectory: u32,
-    _lpStartupInfo: u32,
-    _lpProcessInformation: u32,
+    dwCreationFlags: u32,
+    lpEnvironment: u32,
+    lpCurrentDirectory: u32,
+    lpStartupInfo: u32,
+    lpProcessInformation: u32,
 ) -> bool {
-    let s = |p: u32| {
-        if p == 0 {
-            String::new()
-        } else {
-            ctx.memory.read_str(p)
-        }
+    let s = |p: u32| (p != 0).then(|| ctx.memory.read_str(p).to_string());
+    let req = super::child::Request {
+        application: s(lpApplicationName),
+        command_line: s(lpCommandLine),
+        current_directory: s(lpCurrentDirectory),
+        environment: read_environment(ctx, lpEnvironment, dwCreationFlags),
+        flags: dwCreationFlags,
+        startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
     };
-    log::warn!(
-        "CreateProcess({:?}, {:?}): no other programs",
-        s(lpApplicationName),
-        s(lpCommandLine)
-    );
-    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
-    false
+    create_process(ctx, &req, lpProcessInformation)
 }
 
+// Wine: dlls/kernelbase/process.c CreateProcessW (CreateProcessInternalW)
 #[win32_derive::dllexport]
 pub fn CreateProcessW(
     ctx: &mut Context,
@@ -268,26 +645,79 @@ pub fn CreateProcessW(
     _lpProcessAttributes: u32,
     _lpThreadAttributes: u32,
     _bInheritHandles: bool,
-    _dwCreationFlags: u32,
-    _lpEnvironment: u32,
-    _lpCurrentDirectory: u32,
-    _lpStartupInfo: u32,
-    _lpProcessInformation: u32,
+    dwCreationFlags: u32,
+    lpEnvironment: u32,
+    lpCurrentDirectory: u32,
+    lpStartupInfo: u32,
+    lpProcessInformation: u32,
 ) -> bool {
-    let s = |p: u32| {
-        if p == 0 {
-            String::new()
-        } else {
-            ctx.memory.read_wstr(p).to_string_lossy()
-        }
+    let s = |p: u32| (p != 0).then(|| ctx.memory.read_wstr(p).to_string_lossy());
+    let req = super::child::Request {
+        application: s(lpApplicationName),
+        command_line: s(lpCommandLine),
+        current_directory: s(lpCurrentDirectory),
+        environment: read_environment(ctx, lpEnvironment, dwCreationFlags),
+        flags: dwCreationFlags,
+        startf_usestdhandles: uses_std_handles(ctx, lpStartupInfo),
     };
-    log::warn!(
-        "CreateProcess({:?}, {:?}): no other programs",
-        s(lpApplicationName),
-        s(lpCommandLine)
-    );
-    kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
-    false
+    create_process(ctx, &req, lpProcessInformation)
+}
+
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
+const STARTF_USESTDHANDLES: u32 = 0x100;
+
+/// STARTUPINFO.dwFlags (offset 44) has STARTF_USESTDHANDLES.
+fn uses_std_handles(ctx: &Context, startup: u32) -> bool {
+    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(44)) & STARTF_USESTDHANDLES != 0
+}
+
+/// lpEnvironment's variables: ANSI, or UTF-16 with CREATE_UNICODE_ENVIRONMENT, up to the empty
+/// entry (at most 64K units read).
+fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String, String)>> {
+    if block == 0 {
+        return None;
+    }
+    let wide = flags & CREATE_UNICODE_ENVIRONMENT != 0;
+    let mut units = Vec::new();
+    let mut prev = 1u16;
+    for i in 0..0x1_0000u32 {
+        let u = if wide {
+            ctx.memory
+                .read::<u16>(block.wrapping_add(i.wrapping_mul(2)))
+        } else {
+            super::nls::cp1252_to_unicode(ctx.memory.read::<u8>(block.wrapping_add(i)))
+        };
+        if u == 0 && prev == 0 {
+            break;
+        }
+        units.push(u);
+        prev = u;
+    }
+    Some(super::child::parse_environment(&units))
+}
+
+fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> bool {
+    match super::child::create_process(req) {
+        Ok(started) => {
+            if info != 0 {
+                ctx.memory.write::<u32>(info, started.process);
+                ctx.memory
+                    .write::<u32>(info.wrapping_add(4), started.thread);
+                ctx.memory.write::<u32>(info.wrapping_add(8), started.pid);
+                ctx.memory.write::<u32>(info.wrapping_add(12), started.tid);
+            }
+            true
+        }
+        Err(code) => {
+            log::warn!(
+                "CreateProcess({:?}, {:?}): error {code}",
+                req.application,
+                req.command_line
+            );
+            kernel32::set_last_error(code);
+            false
+        }
+    }
 }
 
 /// IsWow64Process: FALSE. The program runs as on 32-bit Windows (GetSystemInfo reports an x86
@@ -307,43 +737,26 @@ pub fn IsWow64Process(ctx: &mut Context, hProcess: HANDLE, Wow64Process: u32) ->
     true
 }
 
-/// No process was ever started (CreateProcess), so no handle is one.
+/// A child's exit code, or STILL_ACTIVE (259) while it runs, as for this process itself.
+// Wine: dlls/kernelbase/process.c GetExitCodeProcess (NtQueryInformationProcess
+// ProcessBasicInformation's ExitStatus)
 #[win32_derive::dllexport]
-pub fn GetExitCodeProcess(_ctx: &mut Context, _hProcess: u32, _lpExitCode: u32) -> bool {
-    kernel32::set_last_error(ERROR_INVALID_HANDLE);
-    false
+pub fn GetExitCodeProcess(ctx: &mut Context, hProcess: u32, lpExitCode: u32) -> bool {
+    let code = if hProcess == CURRENT_PROCESS_HANDLE {
+        259 // STILL_ACTIVE
+    } else if let Some(state) = super::child::child_of(hProcess, false) {
+        super::child::exit_code_or_active(&state)
+    } else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    if lpExitCode != 0 {
+        ctx.memory.write::<u32>(lpExitCode, code);
+    }
+    true
 }
 
-/// Pipes connect to other programs' standard streams (CreateProcess): not supported.
-#[win32_derive::dllexport]
-pub fn CreatePipe(
-    _ctx: &mut Context,
-    _hReadPipe: u32,
-    _hWritePipe: u32,
-    _lpPipeAttributes: u32,
-    _nSize: u32,
-) -> bool {
-    kernel32::set_last_error(ERROR_NOT_SUPPORTED);
-    false
-}
-
-#[win32_derive::dllexport]
-pub fn PeekNamedPipe(
-    _ctx: &mut Context,
-    _hNamedPipe: u32,
-    _lpBuffer: u32,
-    _nBufferSize: u32,
-    _lpBytesRead: u32,
-    _lpTotalBytesAvail: u32,
-    _lpBytesLeftThisMessage: u32,
-) -> bool {
-    kernel32::set_last_error(ERROR_INVALID_HANDLE);
-    false
-}
-
-const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 
 #[cfg(test)]
 mod wow64_tests {
@@ -359,4 +772,33 @@ mod wow64_tests {
         assert_eq!(ctx.memory.read::<u32>(0x2000), 0);
         assert!(!IsWow64Process(&mut ctx, 0x1234, 0x2000));
     }
+}
+
+/// GetProcessVersion: the subsystem version the program's PE header asks for, minor in the low
+/// word and major in the high (0 and the current process's id are this process; there is no
+/// other: 0 with ERROR_INVALID_PARAMETER, as OpenProcess of an unknown id fails).
+// Wine: dlls/kernelbase/process.c GetProcessVersion (ProcessImageInformation's
+// Major/MinorSubsystemVersion)
+#[win32_derive::dllexport]
+pub fn GetProcessVersion(ctx: &mut Context, ProcessId: u32) -> u32 {
+    if ProcessId != 0 && ProcessId != super::GetCurrentProcessId(ctx) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let read16 = |ctx: &Context, addr: u32| crate::Ptr::<u16>::new(addr).read(&ctx.memory);
+    let version = (|| {
+        let base = kernel32::lock().image_base;
+        let e_lfanew = crate::guest::bytes(&ctx.memory, base.wrapping_add(0x3c), 4)?;
+        let nt = base.wrapping_add(u32::from_le_bytes(e_lfanew.try_into().ok()?));
+        // The optional header (after the 4-byte signature and 20-byte file header):
+        // MajorSubsystemVersion at 0x30, MinorSubsystemVersion at 0x32.
+        let opt = nt.wrapping_add(0x18);
+        let major = read16(ctx, opt.wrapping_add(0x30))?;
+        let minor = read16(ctx, opt.wrapping_add(0x32))?;
+        Some(u32::from(major) << 16 | u32::from(minor))
+    })();
+    version.unwrap_or_else(|| {
+        kernel32::set_last_error(87);
+        0
+    })
 }

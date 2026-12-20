@@ -133,7 +133,7 @@ fn copy_forward(ctx: &mut Context, _: u32) -> u32 {
 
 const COPY1: &[u8] = &[0xf3, 0xa4, 0xc3];
 
-static FUNCS: &[(u32, FuncFn)] = &[
+pub(super) static FUNCS: &[(u32, FuncFn)] = &[
     (0x20000, add_arg),
     (0x20100, tail2),
     (0x20200, tail1),
@@ -145,12 +145,12 @@ static FUNCS: &[(u32, FuncFn)] = &[
 /// turns, so one test's request doesn't refuse another's entry.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
-static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
+pub(super) static BLOCKS: &[(u32, ContFn)] = &[(0xfafb_fc00, builtin)];
 
-fn context(code: &[u8]) -> Context {
+pub(super) fn context(code: &[u8]) -> Context {
     let mut memory = Memory::leak_new(1 << 20);
     memory[CODE..][..code.len()].copy_from_slice(code);
     memory[0x20100..][..TAIL2.len()].copy_from_slice(TAIL2);
@@ -163,7 +163,7 @@ fn context(code: &[u8]) -> Context {
 }
 
 /// Run from CODE until the code returns to DONE.
-fn run_code(ctx: &mut Context) {
+pub(super) fn run_code(ctx: &mut Context) {
     ctx.push32(DONE);
     assert_eq!(run(ctx, CODE), DONE);
     assert_eq!(ctx.cpu.regs.esp, STACK);
@@ -179,6 +179,35 @@ fn integer() {
         (r.eax as i32, r.ebx, r.ecx, r.edx, r.esi, r.edi, r.ebp),
         (-56, 0x101, 99, 1, 55, 42, 1)
     );
+}
+
+/// LOOP counts in the address size's register (Intel SDM vol. 2A, LOOP/LOOPcc: CX with a 16-bit
+/// address size): `addr16 loop` in 32-bit code decrements CX and leaves ECX's high word alone,
+/// so `mov ecx, 0x50003` runs the body 3 times, not 0x50003 (RollerCoaster Tycoon 2's
+/// `mov cx, 7; addr16 loop` with a stack address's high word left in ECX ran ~0xd0000 times and
+/// overwrote a return address on the stack: deusex-web issue 1915). Plain `loop` uses ECX.
+#[test]
+fn addr16_loop_counts_in_cx() {
+    // mov ecx, 0x50003; xor eax, eax; l: inc eax; addr16 loop l; ret
+    const L16: &[u8] = &[
+        0xb9, 0x03, 0x00, 0x05, 0x00, 0x31, 0xc0, 0x40, 0x67, 0xe2, 0xfc, 0xc3,
+    ];
+    // mov ecx, 0x10002; xor eax, eax; l: inc eax; loop l; ret
+    const L32: &[u8] = &[
+        0xb9, 0x02, 0x00, 0x01, 0x00, 0x31, 0xc0, 0x40, 0xe2, 0xfd, 0xc3,
+    ];
+    // mov ecx, 0x70001; xor eax, eax; l: inc eax; cmp eax, 9; addr16 loopne l; ret
+    // (CX 1 -> 0 ends it after one pass, before ZF could)
+    const LNE16: &[u8] = &[
+        0xb9, 0x01, 0x00, 0x07, 0x00, 0x31, 0xc0, 0x40, 0x83, 0xf8, 0x09, 0x67, 0xe0, 0xf9, 0xc3,
+    ];
+    let _serial = serial();
+    for (code, eax, ecx) in [(L16, 3, 0x5_0000), (L32, 0x1_0002, 0), (LNE16, 1, 0x7_0000)] {
+        let mut ctx = context(code);
+        run_code(&mut ctx);
+        let r = &ctx.cpu.regs;
+        assert_eq!((r.eax, r.ecx), (eax, ecx), "{code:02x?}");
+    }
 }
 
 #[test]
@@ -247,6 +276,67 @@ fn mmx() {
     );
     assert_eq!(ctx.cpu.regs.eax, 0x0403_0201);
     assert_eq!(ctx.memory.read::<u64>(DATA + 0x20), 0x0403_0201_0403_0201);
+}
+
+/// `op xmm0, xmm1; ret` from these xmm0 and xmm1: xmm0 after.
+#[cfg(feature = "x64")]
+fn xmm_op(op: &[u8], x0: u128, x1: u128) -> u128 {
+    let mut code = op.to_vec();
+    code.extend_from_slice(&[0xc1, 0xc3]);
+    let mut ctx = context(&code);
+    ctx.cpu64.xmm[0] = x0;
+    ctx.cpu64.xmm[1] = x1;
+    run_code(&mut ctx);
+    ctx.cpu64.xmm[0]
+}
+
+/// A NaN result of SSE add/sub/mul/div is x86's (Intel SDM vol. 1 table 4-7), whatever the
+/// host and the build: the first operand quieted if it is a NaN, else the second, else the
+/// default NaN. Rust's `a * b` leaves the choice open, and a release build commuted the
+/// interpreter's mulss (0x7fffffff for 0x7f800001 * 0x7fffffff; issue 2278).
+#[cfg(feature = "x64")]
+#[test]
+fn sse_nan_results_are_x86s() {
+    let _serial = serial();
+    let d = |v: [u32; 4]| v.iter().rev().fold(0u128, |a, &x| a << 32 | x as u128);
+    let q = |v: [u64; 2]| v[0] as u128 | (v[1] as u128) << 64;
+    const INF: u32 = 0x7f80_0000;
+    const DINF: u64 = 0x7ff0_0000_0000_0000;
+    // Per op: the opcode bytes before the modrm and the last lane's second operand, which makes
+    // the operation invalid with inf (inf * 0, inf + -inf, inf - inf, inf / inf).
+    let ops: [(&[u8], u32, u64); 4] = [
+        (&[0x0f, 0x59], 0, 0),
+        (&[0x0f, 0x58], 0xff80_0000, 0xfff0_0000_0000_0000),
+        (&[0x0f, 0x5c], INF, DINF),
+        (&[0x0f, 0x5e], INF, DINF),
+    ];
+    // Lanes: signalling NaN with a quiet one; quiet with signalling; a number with a NaN;
+    // invalid.
+    let a = [0x7f80_0001, 0x7fc0_0002, 0x3f80_0000, INF];
+    let want = [0x7fc0_0001, 0x7fc0_0002, 0x7fd0_0000, 0xffc0_0000];
+    let da = [0x7ff0_0000_0000_0001, 0x3ff0_0000_0000_0000];
+    let dwant = [0x7ff8_0000_0000_0001, 0xfff8_0000_0000_0005];
+    for (op, b3, db1) in ops {
+        let b = [0xffc1_2345, 0xffa0_0003, 0x7fd0_0000, b3];
+        let ps = xmm_op(op, d(a), d(b));
+        assert_eq!(ps, d(want), "{op:02x?} ps");
+        for l in 0..4 {
+            let mut ss = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+            ss[0] = a[l];
+            let mut sb = ss;
+            sb[0] = b[l];
+            let got = xmm_op(&[&[0xf3][..], op].concat(), d(ss), d(sb));
+            ss[0] = want[l];
+            assert_eq!(got, d(ss), "{op:02x?} ss lane {l}");
+        }
+        let db = [0xfff8_0000_0000_1234, 0xfff0_0000_0000_0005];
+        let pd = xmm_op(&[&[0x66][..], op].concat(), q(da), q(db));
+        assert_eq!(pd, q(dwant), "{op:02x?} pd");
+        let sd = xmm_op(&[&[0xf2][..], op].concat(), q([DINF, 7]), q([db1, 9]));
+        assert_eq!(sd, q([0xfff8_0000_0000_0000, 7]), "{op:02x?} sd invalid");
+        let sd = xmm_op(&[&[0xf2][..], op].concat(), q([da[0], 7]), q([db[0], 9]));
+        assert_eq!(sd, q([dwant[0], 7]), "{op:02x?} sd");
+    }
 }
 
 #[cfg(feature = "x64")]
@@ -638,4 +728,70 @@ fn cold_code_until_ready() {
     assert_eq!(call(&mut ctx), 9, "translated once ready");
     assert_eq!(call(&mut ctx), 9, "and from then on");
     assert_eq!(hits(0x20100), before + 2);
+}
+
+/// A memory operand through ds uses ds's base: AIL/32's A32SBDG.DLL retrace wait does
+/// `mov ebx,63h; push ds; mov eax,40h; mov ds,ax; mov eax,[ebx]; pop ds` to read the CRTC port
+/// from the BIOS data area (RBIL MEM 0040h:0063h). Without the base it read linear 63h (the
+/// interrupt table) and polled port 19F6h forever (issue 1507).
+#[cfg(feature = "seg-bases")]
+#[test]
+fn ds_base_applies() {
+    const DS40: &[u8] = &[
+        0xbb, 0x63, 0x00, 0x00, 0x00, // mov ebx,63h
+        0x1e, // push ds
+        0xb8, 0x40, 0x00, 0x00, 0x00, // mov eax,40h
+        0x8e, 0xd8, // mov ds,ax
+        0x8b, 0x03, // mov eax,[ebx]
+        0x1f, // pop ds
+        0xc3, // ret
+    ];
+    let _serial = serial();
+    let mut ctx = context(DS40);
+    crate::dos::set_seg_base(0x40, 0x400);
+    ctx.memory[0x63..0x67].copy_from_slice(&[0xf0, 0x19, 0x00, 0xf0]);
+    ctx.memory[0x463..0x467].copy_from_slice(&[0xd4, 0x03, 0x00, 0x00]);
+    run_code(&mut ctx);
+    crate::dos::set_seg_base(0x40, 0);
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.ds), (0x3d4, 0));
+}
+
+/// iretd returns through a protected-mode interrupt frame (eip, cs, eflags) like translated
+/// iretd: an interpreted A32SBDG.DLL IRQ handler ends with it (issue 1507).
+#[test]
+fn iretd_pops_interrupt_frame() {
+    const IRET1: &[u8] = &[
+        0x9c, // pushfd
+        0x6a, 0x00, // push 0 (cs)
+        0xe8, 0x06, 0x00, 0x00, 0x00, // call handler
+        0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax,42
+        0xc3, // ret
+        0xbb, 0x07, 0x00, 0x00, 0x00, // handler: mov ebx,7
+        0xcf, // iretd
+    ];
+    let _serial = serial();
+    let mut ctx = context(IRET1);
+    run_code(&mut ctx);
+    assert_eq!((ctx.cpu.regs.eax, ctx.cpu.regs.ebx), (42, 7));
+}
+
+/// les/lfs load a far pointer (offset, then selector): A32SBDG.DLL's `les esi,[ebp+0Ch]`
+/// (issue 1507).
+#[test]
+fn far_pointer_loads() {
+    const LES1: &[u8] = &[
+        0xc4, 0x35, 0x00, 0x00, 0x03, 0x00, // les esi,[30000h]
+        0x0f, 0xb4, 0x3d, 0x08, 0x00, 0x03, 0x00, // lfs edi,[30008h]
+        0xc3, // ret
+    ];
+    let _serial = serial();
+    let mut ctx = context(LES1);
+    ctx.memory[0x30000..0x30006].copy_from_slice(&[0x78, 0x56, 0x34, 0x12, 0x40, 0x00]);
+    ctx.memory[0x30008..0x3000e].copy_from_slice(&[0x21, 0x43, 0x65, 0x87, 0x2f, 0x00]);
+    run_code(&mut ctx);
+    let r = &ctx.cpu.regs;
+    assert_eq!(
+        (r.esi, r.es, r.edi, r.fs),
+        (0x1234_5678, 0x40, 0x8765_4321, 0x2f)
+    );
 }

@@ -29,7 +29,15 @@ export class WakeLock {
     void this.request("start");
   }
 
-  private async request(why: string) {
+  /** A request under way: one tap fires pointerup, touchend and click, one request for them. */
+  private pending: Promise<void> | undefined;
+  private request(why: string): Promise<void> {
+    return (this.pending ??= this.ask(why).finally(() => (this.pending = undefined)));
+  }
+  /** The gesture listeners, while armed (removed when the lock is held, or released). */
+  private disarm: (() => void) | undefined;
+
+  private async ask(why: string) {
     if (!this.wanted || document.visibilityState !== "visible" || (this.lock && !this.lock.released)) return;
     try {
       this.lock = (await (navigator as any).wakeLock.request("screen")) as Sentinel;
@@ -46,11 +54,14 @@ export class WakeLock {
       if (!this.retryOnGesture) {
         this.retryOnGesture = true;
         const events = ["pointerup", "touchend", "click", "keydown"];
+        const disarm = (this.disarm = () => {
+          for (const t of events) window.removeEventListener(t, retry, true);
+          // (So a later refusal, after the browser let the lock go, listens again: issue 967.)
+          this.retryOnGesture = false;
+          this.disarm = undefined;
+        });
         const retry = () => {
-          if (this.lock && !this.lock.released) {
-            for (const t of events) window.removeEventListener(t, retry, true);
-            return;
-          }
+          if (this.lock && !this.lock.released) return disarm();
           void this.request("gesture");
         };
         for (const t of events) window.addEventListener(t, retry, true);
@@ -61,6 +72,7 @@ export class WakeLock {
   /** The program ended: the screen may sleep again. */
   release() {
     this.wanted = false;
+    this.disarm?.();
     void this.lock?.release().catch(() => {});
     this.lock = undefined;
   }

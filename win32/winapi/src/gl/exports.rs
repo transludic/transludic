@@ -325,8 +325,12 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
 pub fn glFrontFace(_ctx: &mut Context, mode: u32) {
     w(|f| f.st.front_face = mode)
 }
+// Mesa: main/blend.c _mesa_AlphaFunc: a func outside GL_NEVER..GL_ALWAYS is GL_INVALID_ENUM.
 pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
     w(|f| {
+        if !(0x0200..=0x0207).contains(&func) {
+            return f.set_error(0x0500);
+        }
         f.st.alpha_func = func;
         f.st.alpha_ref = r;
     })
@@ -803,9 +807,20 @@ pub fn glClientActiveTextureARB(_ctx: &mut Context, texture: u32) {
     })
 }
 pub fn glGenTextures(ctx: &mut Context, n: u32, textures: u32) {
-    let names = with(|f| f.gen_names(n as usize)).unwrap_or_default();
-    for (i, k) in names.iter().enumerate() {
-        ctx.memory.write::<u32>(textures + 4 * i as u32, *k);
+    // Mesa: main/texobj.c create_textures: n < 0 is GL_INVALID_VALUE.
+    if (n as i32) < 0 {
+        return w(|f| f.set_error(0x0501));
+    }
+    // Each name written as it's made (no host array of n names): an array past guest memory
+    // stops at the first name that doesn't fit, reported.
+    for i in 0..n {
+        let Some(k) = with(|f| f.gen_name()) else {
+            return;
+        };
+        let at = textures.wrapping_add(i.wrapping_mul(4));
+        if !crate::guest::write_user(&mut ctx.memory, at, &k.to_le_bytes()) {
+            return crate::guest::bad_pointer("glGenTextures", at);
+        }
     }
 }
 pub fn glDeleteTextures(ctx: &mut Context, n: u32, textures: u32) {
@@ -1006,7 +1021,14 @@ pub fn glGetTexLevelParameteriv(
     pname: u32,
     params: u32,
 ) {
-    let v = with(|f| f.level_parameter(target, level, pname)).unwrap_or(0);
+    // Mesa: main/texparam.c get_tex_level_parameter: a bad level is GL_INVALID_VALUE and
+    // writes nothing.
+    let Some(v) =
+        with(|f| (!f.bad_level(target, level)).then(|| f.level_parameter(target, level, pname)))
+            .flatten()
+    else {
+        return;
+    };
     ctx.memory.write::<i32>(params, v);
 }
 pub fn glGetTexImage(
@@ -1036,11 +1058,15 @@ pub fn glPixelStorei(_ctx: &mut Context, pname: u32, param: u32) {
 
 // ---- Texture environment and coordinate generation.
 
+// The scalar forms pass (param, 0, 0, 0), as Mesa's (main/texenv.c _mesa_TexEnvf/i): a vector
+// pname (GL_TEXTURE_ENV_COLOR) takes param and three zeros.
+// Mesa: src/mesa/main/texenv.c _mesa_TexEnvf
 pub fn glTexEnvf(_ctx: &mut Context, target: u32, pname: u32, param: f32) {
-    w(|f| tex_env(f, target, pname, &[param]))
+    w(|f| tex_env(f, target, pname, &[param, 0., 0., 0.]))
 }
+// Mesa: src/mesa/main/texenv.c _mesa_TexEnvi
 pub fn glTexEnvi(_ctx: &mut Context, target: u32, pname: u32, param: u32) {
-    w(|f| tex_env(f, target, pname, &[param as i32 as f32]))
+    w(|f| tex_env(f, target, pname, &[param as i32 as f32, 0., 0., 0.]))
 }
 pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     let v = f4(ctx, params);
@@ -1055,27 +1081,28 @@ pub fn glTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     w(|f| tex_env(f, target, pname, &v))
 }
 
-fn tex_env(f: &mut Front, target: u32, pname: u32, v: &[f32]) {
+fn tex_env(f: &mut Front, target: u32, pname: u32, v: &[f32; 4]) {
     let u = f.st.active;
     let env = &mut f.st.units[u].env;
-    let i = v[0] as u32;
+    let [v0, v1, v2, v3] = *v;
+    let i = v0 as u32;
     if target == 0x8500 {
         if pname == 0x8501 {
-            env.lod_bias = v[0];
+            env.lod_bias = v0;
         }
         return;
     }
     match pname {
         0x2200 => env.mode = i,
-        0x2201 => env.color = [v[0], v[1], v[2], v[3]],
+        0x2201 => env.color = [v0, v1, v2, v3],
         0x8571 => env.combine_rgb = i,
         0x8572 => env.combine_alpha = i,
         0x8580..=0x8582 => env.src_rgb[(pname - 0x8580) as usize] = i,
         0x8588..=0x858A => env.src_alpha[(pname - 0x8588) as usize] = i,
         0x8590..=0x8592 => env.op_rgb[(pname - 0x8590) as usize] = i,
         0x8598..=0x859A => env.op_alpha[(pname - 0x8598) as usize] = i,
-        0x8573 => env.scale_rgb = v[0],
-        0x0D1C => env.scale_alpha = v[0],
+        0x8573 => env.scale_rgb = v0,
+        0x0D1C => env.scale_alpha = v0,
         _ => {}
     }
 }
@@ -1117,8 +1144,10 @@ pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 pub fn glGenBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
     glGenTextures(ctx, n, buffers)
 }
+// Mesa: src/mesa/main/bufferobj.c _mesa_BindBuffer
 pub fn glBindBufferARB(_ctx: &mut Context, target: u32, buffer: u32) {
     w(|f| {
+        f.note_bound(buffer);
         if target == 0x8893 {
             f.st.element_buffer = buffer;
         } else {
@@ -1183,8 +1212,10 @@ pub fn glDeleteProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
 pub fn glIsProgramARB(_ctx: &mut Context, program: u32) -> u32 {
     with(|f| f.is_program(program) as u32).unwrap_or(0)
 }
+// Mesa: src/mesa/main/arbprogram.c _mesa_BindProgramARB
 pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
     w(|f| {
+        f.note_bound(program);
         if target == e::VERTEX_PROGRAM {
             f.st.vp = program;
         } else {
@@ -1369,6 +1400,10 @@ pub fn swap_buffers(ctx: &mut Context) {
     let _ = ctx;
 }
 
+/// The front end is one global: the tests that use it run one at a time.
+#[cfg(test)]
+static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// ARB_multitexture's and EXT_compiled_vertex_array's entry points against their specs and Mesa.
 #[cfg(test)]
 mod multitexture_tests {
@@ -1376,13 +1411,12 @@ mod multitexture_tests {
 
     const GL_TEXTURE0: u32 = 0x84C0;
 
-    /// The front end is one global: tests that use it run one at a time.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::TEST_SERIAL as SERIAL;
 
     fn setup() -> (std::sync::MutexGuard<'static, ()>, Context) {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = crate::test_util::context();
-        super::super::create(64, 64);
+        super::fresh();
         // A clean slate: unit 0 active, no pending error.
         with(|f| {
             f.st.active = 0;
@@ -1444,3 +1478,14 @@ mod multitexture_tests {
         assert_eq!(with(|f| f.st.active), Some(1));
     }
 }
+
+/// A new compat context, the old ones deleted.
+#[cfg(test)]
+fn fresh() {
+    with(|f| f.contexts = 0);
+    super::create(64, 64);
+}
+
+#[cfg(test)]
+#[path = "exports_tests_retro.rs"]
+mod tests_retro;

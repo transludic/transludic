@@ -1,40 +1,95 @@
 mod apc;
+mod change;
+mod child;
+mod child_image;
+mod child_vm;
+mod codepage_wine;
+mod comm;
 mod console;
 mod console_wine;
+mod cp1251;
+mod cp1252_bestfit;
+mod cp437;
+mod dirchanges;
+mod procmem;
+pub(crate) mod xproc;
+pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
+mod atom;
+mod builtin_refs;
+mod cwd;
+mod datetime_format;
+#[cfg(test)]
+mod datetime_format_tests;
+mod dbcs;
+#[cfg(test)]
+mod dbcs_tests;
+mod debug;
 mod dll;
+mod dosdev;
 mod env;
 mod event;
+mod expand_env_wine;
 mod extra;
 mod file;
 mod fls;
 mod format_msg;
+mod ftime;
 mod heap;
+mod hlocal;
+mod image_file;
+mod iocb;
+mod iocp;
+mod ldr;
 mod legacy;
+mod lfile;
 mod load_module;
 mod locale;
 mod locale_data;
+#[cfg(test)]
+mod lstrcatw_tests;
+pub(crate) mod mailslot;
 mod memstatus_wine;
 mod misc;
-pub(crate) mod ms_sort_table;
 pub(crate) mod ms_sort;
+pub(crate) mod ms_sort_table;
+mod mui;
 mod nls;
 pub mod osversion;
+pub(crate) mod pipe;
 mod process;
+mod profile_wine;
 mod resource;
 mod seh;
-mod sort;
+mod share;
 mod state;
 mod strings;
 mod sync;
+mod sysmsg;
+mod sysmsg_data;
 mod system;
 mod thread;
 mod time;
+mod toolhelp;
+mod verify_version_wine;
 mod vista;
+pub(crate) mod vprot;
+mod whiteout;
 mod wide;
 
 pub use apc::*;
+pub use atom::*;
+pub use change::*;
+pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
+pub(crate) use child::{Target as ChildTarget, suspended_child};
+pub(crate) use child_image::PEB as CHILD_PEB;
+pub use comm::*;
 pub use console::*;
+pub use datetime_format::*;
+pub use dbcs::*;
+pub use debug::*;
+pub use dirchanges::*;
 pub use dll::*;
+pub use dosdev::*;
 pub use env::*;
 pub use event::*;
 pub use extra::*;
@@ -42,27 +97,222 @@ pub use file::*;
 pub use fls::*;
 pub use format_msg::*;
 pub use heap::*;
+pub use iocb::*;
+pub use iocp::*;
 pub use legacy::*;
+pub use lfile::*;
 pub use load_module::*;
 pub use locale::*;
+pub use mailslot::*;
 pub use misc::*;
+pub use mui::*;
 pub use nls::*;
+pub use pipe::*;
 pub use process::*;
+pub use procmem::*;
+pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, init_state, lock, mappings};
+pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
 pub use thread::*;
 pub use time::*;
+pub use toolhelp::*;
 pub use vista::*;
 pub use wide::*;
 
 mod unimpl;
 pub use unimpl::*;
+mod console_rect;
+pub use console_rect::*;
+mod sysinfo2;
+pub use sysinfo2::*;
+mod waitreg;
+pub use waitreg::*;
+#[cfg(test)]
+mod tests_k32c;
+#[cfg(test)]
+mod tests_k32d;
 
 #[cfg(test)]
 mod locale_tests;
+#[cfg(test)]
+mod sort_locale_tests;
+#[cfg(test)]
+mod test_tmpdir;
+#[cfg(test)]
+mod tests_atom;
+#[cfg(test)]
+mod tests_barrier;
+#[cfg(test)]
+mod tests_builtin_unload;
+#[cfg(test)]
+mod tests_child;
+#[cfg(test)]
+mod tests_child_image;
+#[cfg(test)]
+mod tests_child_vm;
+#[cfg(test)]
+mod tests_child_vm_model;
+#[cfg(test)]
+mod tests_cmdline_peb;
+#[cfg(test)]
+mod tests_cname;
+#[cfg(test)]
+mod tests_cow;
+#[cfg(test)]
+mod tests_cpconv;
+#[cfg(test)]
+mod tests_cpsymbol;
+#[cfg(test)]
+mod tests_cpvol;
+#[cfg(test)]
+mod tests_critsec_debug;
+#[cfg(test)]
+mod tests_crys_refused;
+#[cfg(test)]
+mod tests_crysis_k32;
+#[cfg(test)]
+mod tests_datafile;
+#[cfg(test)]
+mod tests_debug_events;
+#[cfg(test)]
+mod tests_dont_resolve;
+#[cfg(test)]
+mod tests_dosdev;
+#[cfg(test)]
+mod tests_dots;
+#[cfg(test)]
+mod tests_drives;
+#[cfg(test)]
+mod tests_dup_access;
+#[cfg(test)]
+mod tests_env_defaults;
+#[cfg(test)]
+mod tests_event_handoff;
+#[cfg(test)]
+mod tests_format_eaten;
+#[cfg(test)]
+mod tests_format_sysmsg;
+#[cfg(test)]
+mod tests_gsize;
+#[cfg(test)]
+mod tests_handle_info;
+#[cfg(test)]
+mod tests_heap_grow;
+#[cfg(test)]
+mod tests_heap_inplace;
+#[cfg(test)]
+mod tests_heapcreate;
+#[cfg(test)]
+mod tests_heapwalk;
+#[cfg(test)]
+mod tests_hlocal;
+#[cfg(test)]
+mod tests_ini_mapping;
+#[cfg(test)]
+mod tests_k32con;
+#[cfg(test)]
+mod tests_k32e;
+#[cfg(test)]
+mod tests_k32e_cov;
+#[cfg(test)]
+mod tests_k32e_r1;
+#[cfg(test)]
+mod tests_k32e_refused;
+#[cfg(test)]
+mod tests_load_file;
+#[cfg(test)]
+mod tests_load_imports;
+#[cfg(test)]
+mod tests_mailslot;
+#[cfg(test)]
+mod tests_mapping_protect;
+#[cfg(test)]
+mod tests_minor;
+#[cfg(test)]
+mod tests_minor_review;
+#[cfg(test)]
+mod tests_minor_review2;
+#[cfg(test)]
+mod tests_module_file_name;
+#[cfg(test)]
+mod tests_mui;
+#[cfg(test)]
+mod tests_oem;
+#[cfg(test)]
+mod tests_profile_wine;
+#[cfg(test)]
+mod tests_pseudo;
+#[cfg(test)]
+mod tests_push25;
+#[cfg(test)]
+mod tests_qpc;
+#[cfg(test)]
+mod tests_retro;
+#[cfg(test)]
+mod tests_retro2;
+#[cfg(test)]
+mod tests_rmdir;
+#[cfg(test)]
+mod tests_rsrc_bounds;
+#[cfg(test)]
+mod tests_share;
+#[cfg(test)]
+mod tests_stack_guarantee;
+#[cfg(test)]
+mod tests_startupinfo;
+#[cfg(test)]
+mod tests_suspend_own;
+#[cfg(test)]
+mod tests_sweep;
+#[cfg(test)]
+mod tests_sweep2;
+#[cfg(test)]
+mod tests_sweep3;
+#[cfg(test)]
+mod tests_sync_alias;
+#[cfg(test)]
+mod tests_sync_open;
+#[cfg(test)]
+mod tests_teblocale;
+#[cfg(test)]
+mod tests_terminate;
+#[cfg(test)]
+mod tests_threadcp;
+#[cfg(test)]
+mod tests_thunkconnect;
+#[cfg(test)]
+mod tests_tlj3;
+#[cfg(test)]
+mod tests_tlj4;
+#[cfg(test)]
+mod tests_tlj5;
+#[cfg(test)]
+mod tests_tlj6;
+#[cfg(test)]
+mod tests_tlj_review;
+#[cfg(test)]
+mod tests_toolhelp;
+#[cfg(test)]
+mod tests_valloc_fileview;
+#[cfg(test)]
+mod tests_veh;
+#[cfg(test)]
+mod tests_volguid;
+#[cfg(test)]
+mod tests_volpath;
+#[cfg(test)]
+mod tests_vprot;
+#[cfg(test)]
+mod tests_vq;
+#[cfg(test)]
+mod tests_whiteout;
+#[cfg(test)]
+mod tests_whiteout2;
+#[cfg(test)]
+mod tests_xproc;
 #[cfg(test)]
 mod wine_ported_tests;

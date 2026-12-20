@@ -6,7 +6,7 @@
 //! (dlls/win32u/dibdrv/bitblt.c, with shrink_row/stretch_row's choice of source pixels from
 //! dlls/win32u/dibdrv/primitives.c), and the DC's stretch mode that drives it (dlls/gdi32/dc.c
 //! SetStretchBltMode, GetStretchBltMode). Copyright the Wine project authors; LGPL-2.1-or-later.
-// provenance-file: wine-port dlls/win32u/bitblt.c get_vis_rectangles, intersect_vis_rectangles, nulldrv_StretchBlt; dlls/win32u/dibdrv/bitblt.c dibdrv_StretchBlt, dibdrv_PutImage, calc_1d_stretch_params, stretch_bitmapinfo; dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_*; dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode (LGPL-2.1-or-later)
+// provenance-file: wine-port dlls/win32u/bitblt.c get_vis_rectangles, intersect_vis_rectangles, nulldrv_StretchBlt; dlls/win32u/dibdrv/bitblt.c dibdrv_StretchBlt, dibdrv_PutImage, calc_1d_stretch_params, stretch_bitmapinfo; dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_*; dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode; dlls/win32u/dib.c nulldrv_StretchDIBits (LGPL-2.1-or-later)
 
 // provenance: wine-port dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode (LGPL-2.1-or-later)
 /// SetStretchBltMode: the DC's previous mode. A mode outside BLACKONWHITE..=HALFTONE is 0 with
@@ -149,22 +149,47 @@ pub(super) struct Plan {
 // folded by the mode (shrink_row: AND for BLACKONWHITE, OR for WHITEONBLACK, the last pixel for
 // COLORONCOLOR; rows of a run likewise, COLORONCOLOR keeping the first)
 pub(super) fn plan(
+    dst: (i32, i32, i32, i32),
+    src: (i32, i32, i32, i32),
+    dst_size: (u32, u32),
+    src_size: (u32, u32),
+    mode: i32,
+) -> Option<Plan> {
+    plan_inner(dst, src, dst_size, src_size, mode, true)
+}
+
+// provenance: wine-port dlls/win32u/dibdrv/bitblt.c dibdrv_PutImage, stretch_bitmapinfo (LGPL-2.1-or-later)
+/// The plan of a PutImage (StretchDIBits' drawing step): plan's visible rectangles and copy or
+/// stretch, without dibdrv_StretchBlt's 1-wide trim (nulldrv_StretchDIBits trims for itself,
+/// before the visible rectangles: stretch_dibits_coords).
+pub(super) fn plan_put(
+    dst: (i32, i32, i32, i32),
+    src: (i32, i32, i32, i32),
+    dst_size: (u32, u32),
+    src_size: (u32, u32),
+    mode: i32,
+) -> Option<Plan> {
+    plan_inner(dst, src, dst_size, src_size, mode, false)
+}
+
+fn plan_inner(
     (xd, yd, wd, hd): (i32, i32, i32, i32),
     (xs, ys, ws, hs): (i32, i32, i32, i32),
     (dst_w, dst_h): (u32, u32),
     (src_w, src_h): (u32, u32),
     mode: i32,
+    trim: bool,
 ) -> Option<Plan> {
     let (i, u) = (|v: i32| i128::from(v), |v: u32| i128::from(v));
     let stretching = wd != ws || hd != hs;
     let x = vis_axis(stretching, i(xd), i(wd), u(dst_w), i(xs), i(ws), u(src_w))?;
     let y = vis_axis(stretching, i(yd), i(hd), u(dst_h), i(ys), i(hs), u(src_h))?;
-    let ws = if wd == 1 && ws > 1 {
+    let ws = if trim && wd == 1 && ws > 1 {
         ws.saturating_sub(1)
     } else {
         ws
     };
-    let hs = if hd == 1 && hs > 1 {
+    let hs = if trim && hd == 1 && hs > 1 {
         hs.saturating_sub(1)
     } else {
         hs
@@ -375,4 +400,62 @@ fn span_coords(s: &Span) -> impl Iterator<Item = u32> {
         (s.last, s.first)
     };
     lo..=hi
+}
+
+// provenance: wine-port dlls/win32u/dib.c nulldrv_StretchDIBits (LGPL-2.1-or-later)
+/// StretchDIBits' rectangles: the destination `dst` (device units) and the source `src` (as the
+/// caller gave it) adjusted as Wine's nulldrv_StretchDIBits does before drawing; the source then
+/// counts rows from the image's top. None: the source rectangle misses the image (StretchDIBits
+/// draws nothing and returns 0).
+// Wine: dlls/win32u/dib.c nulldrv_StretchDIBits: the 1-wide/high trim (unless a SRCCOPY that
+// stretches or doesn't start at the origin), a rop other than SRCCOPY un-mirrors an axis whose
+// sizes are equal and negative ("off-by-one, but that's what Windows does"), the source y
+// measured from the bottom for a bottom-up image (and for a top-down one in a SRCCOPY that
+// stretches or doesn't start at the origin), the clamp of a source far outside, then the
+// source's bounding rectangle intersected with the image.
+pub(super) fn stretch_dibits_coords(
+    dst: (i32, i32, i32, i32),
+    (xs, ys, ws, hs): (i32, i32, i32, i32),
+    (bi_width, bi_height): (i32, i32),
+    srccopy: bool,
+) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+    let (mut dx, mut dy, mut dw, mut dh) = dst;
+    let (mut sx, mut sy, mut sw, mut sh) = (xs, ys, ws, hs);
+    let height = bi_height.saturating_abs();
+    let top_down = bi_height < 0;
+    let from_origin = sx == 0 && sy == 0 && sw == dw && sh == dh;
+    if !srccopy || from_origin {
+        if dw == 1 && sw > 1 {
+            sw = sw.saturating_sub(1);
+        }
+        if dh == 1 && sh > 1 {
+            sh = sh.saturating_sub(1);
+        }
+    }
+    if !srccopy {
+        if dw < 0 && dw == sw {
+            dx = dx.saturating_add(dw);
+            sx = sx.saturating_add(sw);
+            dw = dw.saturating_neg();
+            sw = sw.saturating_neg();
+        }
+        if dh < 0 && dh == sh {
+            dy = dy.saturating_add(dh);
+            sy = sy.saturating_add(sh);
+            dh = dh.saturating_neg();
+            sh = sh.saturating_neg();
+        }
+    }
+    if !top_down || (srccopy && !from_origin) {
+        sy = height.saturating_sub(sy).saturating_sub(sh);
+    }
+    if sy >= height && sy.saturating_add(sh).saturating_add(1) < height {
+        sy = height.saturating_sub(1);
+    } else if sy > 0 && sy.saturating_add(sh).saturating_add(1) < 0 {
+        sy = sh.saturating_neg().saturating_sub(1);
+    }
+    let i = |v: i32| i128::from(v);
+    intersect(bounding(i(sx), i(sw)), (0, i(bi_width)))?;
+    intersect(bounding(i(sy), i(sh)), (0, i(height)))?;
+    Some(((dx, dy, dw, dh), (sx, sy, sw, sh)))
 }

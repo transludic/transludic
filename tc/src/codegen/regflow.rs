@@ -201,8 +201,9 @@ impl<'a> Stack<'_, 'a> {
             }
         }
         let (mut w_esp, mut w_ebp) = (false, false);
-        if m == Mnemonic::Int {
-            // A DOS software interrupt (flat DOS programs) may change any register but esp.
+        if m == Mnemonic::Int || super::smc::in_site(x.ip32()) {
+            // A DOS software interrupt (flat DOS programs) may change any register but esp, as
+            // may an instruction the program rewrites (smc.rs).
             s.orig &= 1 << 4;
         }
         for u in self.info.info(x).used_registers() {
@@ -400,7 +401,7 @@ impl Live<'_, '_> {
     fn step(&mut self, i: &Instr, live: u8, save: bool) -> u8 {
         let x = &i.iced;
         let (mut uses, mut defs) = (0, 0);
-        if x.mnemonic() == Mnemonic::Int {
+        if x.mnemonic() == Mnemonic::Int || super::smc::in_site(x.ip32()) {
             uses = ALL;
         }
         for u in self.info.info(x).used_registers() {
@@ -470,7 +471,7 @@ impl Analysis for Live<'_, '_> {
                     && i.iced.op_kind(0) == OpKind::Register
                     && r.size() == 4
                     && bit(r) & self.preserved & SAVED & !written != 0;
-                if i.iced.mnemonic() == Mnemonic::Int {
+                if i.iced.mnemonic() == Mnemonic::Int || super::smc::in_site(i.iced.ip32()) {
                     written |= ALL;
                 }
                 for u in self.info.info(&i.iced).used_registers() {

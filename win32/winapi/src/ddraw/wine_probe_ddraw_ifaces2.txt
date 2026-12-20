@@ -1,0 +1,44 @@
+# wine: wine-12.0-rc1
+# ddraw: build_module Loaded L"C:\\windows\\system32\\ddraw.dll" at 7ABF0000: builtin
+DirectDrawEnumerateA 0 some 1 primary_null_guid 1
+DirectDrawEnumerateA.nullcb 0x80070057
+DirectDrawEnumerateExA 0 some 1 primary_null_guid 1
+DirectDrawEnumerateExA.cancel 0 n 1
+DirectDrawEnumerateExA.badflags 0x80070057
+DirectDrawEnumerateExA.nullcb 0x80070057
+DirectDrawCreate 0
+QI.dd7 0
+dd1.EnumDisplayModes 0 many 1 640x480x8 0 x16 0 x32 0
+dd1.EnumDisplayModes.cancel 0 n 1
+dd1.EnumDisplayModes.filter 0 any 0 x16 0
+dd7.EnumDisplayModes 0 many 1 x16 0 x32 0
+dd1.GetDisplayMode 0 flags 0x4100e bpp 32 pitch_ok 1 refresh_flag 1
+dd1.GetDisplayMode.null 0x80070057
+dd1.GetDisplayMode.badsize 0x80070057
+dd7.GetDisplayMode 0 flags 0x4100e bpp 32
+dd7.GetDisplayMode.v1size 0
+dd1.GetFourCCCodes.count 0 some 1
+dd1.GetFourCCCodes 0 some 1
+dd1.GetFourCCCodes.short 0 n_gt1 1
+dd1.GetFourCCCodes.null 0
+dd7.GetFourCCCodes.count 0 some 0
+dd1.GetScanLine ok-in-range
+dd7.GetScanLine ok-or-vblank
+dd1.SetDisplayMode.nocoop 0x80004001
+dd1.SetCooperativeLevel 0
+dd1.SetDisplayMode 0x80004001
+dd1.SetDisplayMode.after 1024x768 bpp 32
+dd1.SetDisplayMode.badbpp 0x80004001
+dd1.SetDisplayMode.zero 0
+dd1.SetDisplayMode.32 0x80004001
+CreateSurface.chain 0
+s1.EnumAttachedSurfaces.front 0 n 1
+s1.EnumAttachedSurfaces.none 0 n 0
+s1.EnumOverlayZOrders 0 n 0
+s7.EnumAttachedSurfaces.front 0 n 1
+s7.EnumOverlayZOrders 0 n 0
+dd1.EnumSurfaces.all 0 n 4
+dd1.EnumSurfaces.nulldesc 0 n 4
+dd1.EnumSurfaces.match 0 n 0
+dd1.EnumSurfaces.badflags 0
+dd1.RestoreDisplayMode 0

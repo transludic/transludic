@@ -87,7 +87,10 @@ fn time_data(ctx: &mut Context) -> u32 {
 
 /// The strings str[i] of the time data at `td`.
 fn time_str(ctx: &Context, td: u32, i: u32) -> Vec<u8> {
-    let p = ctx.memory.read::<u32>(td.wrapping_add(i.wrapping_mul(4)));
+    let ps = super::ptr_size(ctx);
+    let p = ctx
+        .memory
+        .read::<u32>(td.wrapping_add(super::locale::td::str(ps, i)));
     ctx.memory.read_cstr(p).to_vec()
 }
 
@@ -137,17 +140,18 @@ pub fn _Gettnames(ctx: &mut Context) -> u32 {
     // msvcrt.dll's (and msvcr100's) struct has the wide pointers after the refcount; msvcr70-90's
     // ends at the refcount (msvcrt.h: wstr only for _MSVCR_VER == 0 || _MSVCR_VER >= 100).
     let ver = super::version::msvcr_ver();
+    let ps = super::ptr_size(ctx);
     let size = if ver == 0 || ver >= 100 {
-        super::locale::TIME_SIZE
+        super::locale::td::size(ps)
     } else {
-        43 * 4 + 12
+        super::locale::td::refcount(ps).wrapping_add(4)
     };
     let strs: Vec<Vec<u8>> = (0..43).map(|i| time_str(ctx, td, i)).collect();
     let total = strs
         .iter()
         .fold(0u32, |n, s| n.wrapping_add(s.len() as u32).wrapping_add(1));
     // sizeof(__lc_time_data) rounds data[1] up to the struct's alignment.
-    let ret = super::malloc(ctx, size.wrapping_add(4).wrapping_add(total));
+    let ret = super::malloc(ctx, size.wrapping_add(ps).wrapping_add(total));
     if ret == 0 {
         return 0;
     }
@@ -159,8 +163,11 @@ pub fn _Gettnames(ctx: &mut Context) -> u32 {
     for (i, s) in strs.iter().enumerate() {
         crate::guest::write_bytes(&mut ctx.memory, at, s);
         ctx.memory.write::<u8>(at.wrapping_add(s.len() as u32), 0);
-        ctx.memory
-            .write::<u32>(ret.wrapping_add((i as u32).wrapping_mul(4)), at);
+        super::write_ptr(
+            ctx,
+            ret.wrapping_add(super::locale::td::str(ps, i as u32)),
+            at,
+        );
         at = at.wrapping_add(s.len() as u32).wrapping_add(1);
     }
     ret

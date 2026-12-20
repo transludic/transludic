@@ -1233,11 +1233,11 @@ fn new_gen(sh: &Shader, ps_key: PsKey, gl: bool) -> Gen<'_> {
             if let (op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
                 && d.reg.ty == reg::SAMPLER
             {
-                g.ps_key.tex_types[d.reg.num as usize & 15] = match dc.texture_type {
-                    3 => 1,
-                    4 => 2,
-                    _ => 0,
-                };
+                g.ps_key.tex_types[d.reg.num as usize & 15] = super::glsl::dcl_sampler_type(
+                    dc.texture_type as u32,
+                    d.reg.num as u32,
+                    &ps_key,
+                );
             }
         }
     }
@@ -1523,7 +1523,17 @@ fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> 
         for n in 0..8 {
             let _ = writeln!(s, "    o.t{n} = oT{n};");
         }
-        s.push_str("    o.fog = oFog.x;\n");
+        // provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (8149-8156)
+        // No oFog write: the specular alpha is the fog factor (glsl.rs vertex, same rule).
+        let writes_fog = sh.ins.iter().any(|i| {
+            i.dst
+                .is_some_and(|d| d.reg.ty == reg::RASTOUT && d.reg.num == 1)
+        });
+        if writes_fog {
+            s.push_str("    o.fog = oFog.x;\n");
+        } else {
+            s.push_str("    o.fog = o.c1.w;\n");
+        }
     }
     s.push_str(&clip_distances(key.clip, "oPos", |n| {
         format!("D[vb + {}u]", clip_row + n)
@@ -1708,7 +1718,6 @@ fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::glsl::tests::{ps11, vs11};
-    use super::super::shader;
     use super::super::shader::parse;
     use super::*;
 
@@ -1717,78 +1726,6 @@ pub(crate) mod tests {
         if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
-    }
-
-    /// THESEUS_FX_DIR=<dir of compiled effects (.fxo)> [THESEUS_D3D9_DUMP_DIR=<vs-/ps-*.bin>]
-    /// THESEUS_WGSL_OUT=<dir>: translate every shader in them (with a few state keys) for a
-    /// WGSL validator. Does nothing without THESEUS_FX_DIR.
-    #[test]
-    fn corpus() {
-        use crate::d3dx9_27::fx::{Effect, PT_PIXELSHADER, PT_VERTEXSHADER};
-        let Ok(dir) = envvar::var("THESEUS_FX_DIR") else {
-            return;
-        };
-        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for e in std::fs::read_dir(&dir).unwrap().flatten() {
-            let path = e.path();
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(fx) = Effect::parse(&bytes) else {
-                eprintln!("{}: not an effect", path.display());
-                continue;
-            };
-            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
-            for (k, o) in fx.objects.iter().enumerate() {
-                let Some(p) = o.param else { continue };
-                if o.data.len() >= 4 && matches!(fx.params[p].ty, PT_VERTEXSHADER | PT_PIXELSHADER)
-                {
-                    blobs.push((format!("{stem}-{k}"), o.data.clone()));
-                }
-            }
-        }
-        if let Ok(d) = envvar::var("THESEUS_D3D9_DUMP_DIR") {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let path = e.path();
-                blobs.push((
-                    path.file_stem().unwrap().to_string_lossy().to_string(),
-                    std::fs::read(&path).unwrap(),
-                ));
-            }
-        }
-        let (mut n, mut failed) = (0, 0);
-        for (name, blob) in &blobs {
-            let Ok(sh) = parse(&shader::tokens(blob)) else {
-                failed += 1;
-                continue;
-            };
-            n += 1;
-            match sh.version.stage {
-                Stage::Vertex => {
-                    let mut key = VsKey {
-                        present: 0xffff,
-                        color_inputs: 0,
-                        kinds: [0; 16],
-                        fixups: [0; 4],
-                        clip: 0,
-                    };
-                    save(&format!("{name}-vs"), &vertex(&sh, key).unwrap().wgsl);
-                    key.present = 1;
-                    key.kinds[1] = 1;
-                    key.color_inputs = 4;
-                    save(&format!("{name}-vs2"), &vertex(&sh, key).unwrap().wgsl);
-                }
-                Stage::Pixel => {
-                    let mut key = PsKey::default();
-                    save(&format!("{name}-ps"), &pixel(&sh, key).unwrap().wgsl);
-                    key.common.alpha_func = 5;
-                    key.common.fog = 4;
-                    key.fixups = [6; 16];
-                    save(&format!("{name}-ps2"), &pixel(&sh, key).unwrap().wgsl);
-                }
-            }
-        }
-        eprintln!("corpus: {n} shaders translated, {failed} didn't parse");
     }
 
     /// Hand-assembled shader bytecode for the tests.

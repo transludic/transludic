@@ -1,0 +1,2324 @@
+//! The x86 front end: region formation (which guest blocks a region holds) and lowering to the
+//! region IR (ir.rs).
+//!
+//! **Formation.** From a hot head, guest basic blocks reachable by direct branches are added
+//! breadth-first, within a budget. A direct call to code the interpreter would run is followed
+//! inline (a new inline frame, up to MAX_DEPTH deep): the region pushes the return address and
+//! goes on in the callee; the callee's `ret` compares the popped address with the one pushed
+//! and, when they agree, goes on in the caller's continuation block. Everything else leaves the
+//! region: indirect jumps and calls, calls past the budget, `ret` at the region's own level,
+//! and instructions no block may hold (see `decode`). A block's key is its pc and inline frame.
+//!
+//! **Lowering.** Inside a block the front end forwards stores to later loads of the same
+//! address and computes flags lazily: an op records how its flags would be computed, a later
+//! flag writer replaces the record, and a reader, an exit or a live edge materialises it. A
+//! `jcc` after `cmp`/`sub`/`test` uses the operands directly. Flag liveness across the region
+//! (per flag, from iced's flag info) lets an edge into a block that writes the flags before
+//! reading them pass the flags unmaterialised. Instructions the front end doesn't lower become
+//! `Fallback(k)`: the interpreter's own step for the region's instruction `k`.
+
+use std::collections::HashMap;
+
+use iced_x86::{
+    Code, ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register, RflagsBits,
+};
+
+use crate::ir::*;
+
+pub const MAX_INSTRS_PER_BLOCK: usize = 64;
+pub const MAX_BLOCKS: usize = 48;
+pub const MAX_INSTRS: usize = 768;
+pub const MAX_DEPTH: usize = 3;
+/// Exit kind of a back edge's poll (the host reports it as the jump, counting the back edges).
+///
+/// A back edge is what the interpreter counts as one (`body`: a jump whose target is at or before
+/// the jump): a `jcc`/`jmp` edge staying in the region with `target <= at`. Exactly those poll,
+/// so the region's back-edge count, and where the host may serve an interrupt, are the
+/// interpreter's. Every cycle of a region has one: match each inline call with its `ret`, and the
+/// edges left at the cycle's outermost frame are jumps, fall-throughs and call-to-continuation
+/// steps, of which only a jump can go back.
+pub const EXIT_POLL: u32 = 5;
+
+/// Exit kind of a store into the region's own code (self-modifying code): the region leaves at
+/// the next instruction, which the interpreter decodes from the new bytes (the host reports it
+/// as `Next`). The region is then stale at its next entry. As interpblk does after a store into
+/// the rest of its block (runtime interp.rs `same_from`).
+pub const EXIT_SMC: u32 = 6;
+
+/// The flags the IR models (iced's bit numbering), for liveness.
+const TRACKED: u32 =
+    RflagsBits::OF | RflagsBits::SF | RflagsBits::ZF | RflagsBits::CF | RflagsBits::PF;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// Stopped before `pc` (an instruction no block holds, a translated block, the size limit).
+    Stop(u32),
+    Jcc,
+    Jmp,
+    Call,
+    CallInd,
+    Ret,
+    JmpInd,
+}
+
+struct SBlock {
+    pc: u32,
+    frame: u32,
+    /// The region's instructions [from, to).
+    from: usize,
+    to: usize,
+    end: End,
+}
+
+/// A region before lowering: its guest blocks, instructions and inline frames.
+pub struct Formed {
+    pub pc: u32,
+    pub instrs: Vec<Instruction>,
+    blocks: Vec<SBlock>,
+    index: HashMap<(u32, u32), usize>,
+    pub frames: Vec<Vec<u32>>,
+    /// The code bytes the region was formed from, as (address, length) ranges.
+    pub ranges: Vec<(u32, u32)>,
+}
+
+impl Formed {
+    pub fn blocks(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
+fn is_jcc_or_jmp(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Jmp | Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg
+    )
+}
+
+/// An indirect branch's operand the front end reads: a 32-bit register or flat dword memory.
+fn ind_operand_ok(i: &Instruction) -> bool {
+    match i.op0_kind() {
+        OpKind::Register => i.op0_register().is_gpr32(),
+        OpKind::Memory => mem_ok(i) && i.memory_size().size() == 4,
+        _ => false,
+    }
+}
+
+fn mem_ok(i: &Instruction) -> bool {
+    // Flat: ds/ss (bases 0 in Win32 code), or fs (the TEB: `ea` adds S_FS), 32-bit addressing.
+    if !matches!(
+        i.memory_segment(),
+        Register::DS | Register::SS | Register::FS
+    ) || i.segment_prefix() != Register::None
+        && !matches!(
+            i.segment_prefix(),
+            Register::DS | Register::SS | Register::FS
+        )
+    {
+        return false;
+    }
+    let ok = |r: Register| r == Register::None || r.is_gpr32();
+    ok(i.memory_base()) && ok(i.memory_index())
+}
+
+/// One guest block from `pc`: straight-line code up to and including its control-flow
+/// instruction, or stopping before an instruction no block may hold.
+fn decode(
+    pc: u32,
+    read: &dyn Fn(u32) -> [u8; 15],
+    plain: &dyn Fn(u32) -> bool,
+    out: &mut Vec<Instruction>,
+) -> End {
+    let mut at = pc;
+    for _ in 0..MAX_INSTRS_PER_BLOCK {
+        if at != pc && !plain(at) {
+            return End::Stop(at);
+        }
+        let bytes = read(at);
+        let mut d =
+            iced_x86::Decoder::with_ip(32, &bytes, at as u64, iced_x86::DecoderOptions::NONE);
+        let i = d.decode();
+        if i.is_invalid() {
+            return End::Stop(at);
+        }
+        let end = match i.flow_control() {
+            FlowControl::Next => None,
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+                if i.op0_kind() == OpKind::NearBranch32 && is_jcc_or_jmp(i.mnemonic()) =>
+            {
+                Some(if i.mnemonic() == Mnemonic::Jmp {
+                    End::Jmp
+                } else {
+                    End::Jcc
+                })
+            }
+            FlowControl::Call if i.op0_kind() == OpKind::NearBranch32 => Some(End::Call),
+            FlowControl::IndirectCall if ind_operand_ok(&i) => Some(End::CallInd),
+            FlowControl::IndirectBranch if ind_operand_ok(&i) && i.mnemonic() == Mnemonic::Jmp => {
+                Some(End::JmpInd)
+            }
+            FlowControl::Return
+                if i.mnemonic() == Mnemonic::Ret
+                    && matches!(i.op_count(), 0 | 1)
+                    && (i.op_count() == 0 || i.op0_kind() == OpKind::Immediate16) =>
+            {
+                Some(End::Ret)
+            }
+            _ => return End::Stop(at),
+        };
+        at = i.next_ip32();
+        out.push(i);
+        if let Some(e) = end {
+            return e;
+        }
+    }
+    End::Stop(at)
+}
+
+/// Form the region headed at `pc`. `plain(a)`: the interpreter would run guest code at `a`
+/// itself (no translation starts there). None if no block can start at `pc`.
+pub fn form(
+    pc: u32,
+    read: &dyn Fn(u32) -> [u8; 15],
+    plain: &dyn Fn(u32) -> bool,
+) -> Option<Formed> {
+    let mut f = Formed {
+        pc,
+        instrs: Vec::new(),
+        blocks: Vec::new(),
+        index: HashMap::new(),
+        frames: vec![Vec::new()],
+        ranges: Vec::new(),
+    };
+    let mut child: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut work = std::collections::VecDeque::new();
+    work.push_back((pc, 0u32));
+    f.index.insert((pc, 0), 0);
+    while let Some((at, frame)) = work.pop_front() {
+        let from = f.instrs.len();
+        let end = decode(at, read, plain, &mut f.instrs);
+        let to = f.instrs.len();
+        if to == from {
+            // Nothing at all. At the head there is no region. Elsewhere the block is kept: it
+            // exits to its pc (a block that stops at its first instruction, such as MSVC's
+            // `je +1; int3`, issue 2208), and it has no code range.
+            if at == pc && frame == 0 {
+                return None;
+            }
+        }
+        f.blocks.push(SBlock {
+            pc: at,
+            frame,
+            from,
+            to,
+            end,
+        });
+        let Some(last) = f
+            .instrs
+            .get(to.wrapping_sub(1))
+            .filter(|_| to > from)
+            .copied()
+        else {
+            continue;
+        };
+        let mut succ: Vec<(u32, u32)> = Vec::new();
+        match end {
+            End::Jcc => {
+                succ.push((last.near_branch32(), frame));
+                succ.push((last.next_ip32(), frame));
+            }
+            End::Jmp => succ.push((last.near_branch32(), frame)),
+            End::Call => {
+                let depth = f.frames.get(frame as usize).map_or(usize::MAX, |v| v.len());
+                if depth < MAX_DEPTH {
+                    let next = last.next_ip32();
+                    let id = *child.entry((frame, next)).or_insert_with(|| {
+                        let mut v = f.frames.get(frame as usize).cloned().unwrap_or_default();
+                        v.push(next);
+                        f.frames.push(v);
+                        (f.frames.len() - 1) as u32
+                    });
+                    succ.push((last.near_branch32(), id));
+                }
+            }
+            End::Ret | End::JmpInd if frame != 0 => {
+                // The continuation, in the caller's frame (a tail jump out of an inline call
+                // continues there when the host runs its builtin in place: Op::Ext).
+                if let Some(v) = f.frames.get(frame as usize)
+                    && let Some((&n, outer)) = v.split_last()
+                    && let Some(p) = f.frames.iter().position(|x| x == outer)
+                {
+                    succ.push((n, p as u32));
+                }
+            }
+            _ => {}
+        }
+        for k in succ {
+            if f.index.contains_key(&k)
+                || f.index.len() >= MAX_BLOCKS
+                || f.instrs.len() >= MAX_INSTRS
+                || !plain(k.0)
+            {
+                continue;
+            }
+            f.index.insert(k, f.index.len());
+            work.push_back(k);
+        }
+    }
+    // Blocks were numbered as they were queued, and are formed in the same order.
+    debug_assert!(
+        f.blocks
+            .iter()
+            .enumerate()
+            .all(|(i, b)| f.index.get(&(b.pc, b.frame)) == Some(&i))
+    );
+    // The code ranges (merged where blocks touch). A block that decoded to nothing (it stops at
+    // its first instruction) has none: its from..to is empty, and instrs[from] and instrs[to - 1]
+    // are other blocks' (issue 2208).
+    let r: Vec<(u32, u32)> = f
+        .blocks
+        .iter()
+        .filter(|b| b.to > b.from)
+        .filter_map(|b| {
+            let first = f.instrs.get(b.from)?;
+            let last = f.instrs.get(b.to.checked_sub(1)?)?;
+            Some((first.ip32(), last.next_ip32()))
+        })
+        .collect();
+    f.ranges = code_ranges(r)?;
+    Some(f)
+}
+
+/// The most code a region's ranges can cover: its instructions at 15 bytes each. MAX_INSTRS only
+/// stops new blocks being queued, and every block already queued is still formed, so a region
+/// holds up to MAX_BLOCKS blocks of MAX_INSTRS_PER_BLOCK instructions.
+pub const MAX_CODE_BYTES: u32 = (MAX_BLOCKS * MAX_INSTRS_PER_BLOCK * 15) as u32;
+
+/// The code ranges (address, length) of blocks' code spans (start, end), merged where they
+/// touch. None (the head is interpreted) if a span runs backwards, which is a front-end bug like
+/// 2208's or code that wraps past 4 GiB, or if the ranges cover more than MAX_CODE_BYTES:
+/// `form_region` snapshots every byte of them.
+pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
+    spans.sort_unstable();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (a, e) in spans {
+        let Some(len) = e.checked_sub(a) else {
+            eprintln!("jit: code span {a:#x}..{e:#x} runs backwards; not formed");
+            return None;
+        };
+        match ranges.last_mut() {
+            Some((s, n)) if a <= *s + *n => *n = (*s + *n).max(e) - *s,
+            _ => ranges.push((a, len)),
+        }
+    }
+    let total: u64 = ranges.iter().map(|&(_, n)| u64::from(n)).sum();
+    if total > u64::from(MAX_CODE_BYTES) {
+        eprintln!(
+            "jit: code ranges at {:#x} cover {total} bytes (more than {MAX_CODE_BYTES}); not formed",
+            ranges[0].0
+        );
+        return None;
+    }
+    Some(ranges)
+}
+
+// ---- Flag liveness.
+
+/// Per block: the tracked flags live on entry.
+fn liveness(f: &Formed) -> Vec<u32> {
+    let n = f.blocks.len();
+    // use: read before written in the block; def: written in it.
+    let mut used = vec![0u32; n];
+    let mut def = vec![0u32; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let (mut u, mut d) = (0u32, 0u32);
+        for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
+            u |= i.rflags_read() & TRACKED & !d;
+            d |= flags_defined(i);
+        }
+        if let (Some(x), Some(y)) = (used.get_mut(bi), def.get_mut(bi)) {
+            (*x, *y) = (u, d);
+        }
+    }
+    let succs: Vec<(Vec<(usize, bool)>, bool)> = (0..n).map(|bi| f.succ(bi)).collect();
+    let mut live = vec![0u32; n];
+    loop {
+        let mut changed = false;
+        for bi in (0..n).rev() {
+            let (ss, exits) = &succs[bi];
+            let mut out = if *exits { TRACKED } else { 0 };
+            for &(s, polls) in ss {
+                // A back edge may poll: its exit needs the flags.
+                out |= if polls { TRACKED } else { live[s] };
+            }
+            let v = used[bi] | (out & !def[bi]);
+            if v != live[bi] {
+                live[bi] = v;
+                changed = true;
+            }
+        }
+        if !changed {
+            return live;
+        }
+    }
+}
+
+impl Formed {
+    fn block_of(&self, pc: u32, frame: u32) -> Option<usize> {
+        self.index.get(&(pc, frame)).copied()
+    }
+
+    /// Block `bi`'s successors in the region (and whether that edge is a back edge, which
+    /// polls), and whether it may also leave the region.
+    fn succ(&self, bi: usize) -> (Vec<(usize, bool)>, bool) {
+        let Some(b) = self.blocks.get(bi) else {
+            return (Vec::new(), true);
+        };
+        let last = self
+            .instrs
+            .get(b.to.wrapping_sub(1))
+            .filter(|_| b.to > b.from);
+        let mut v = Vec::new();
+        let mut exits = false;
+        let mut add = |s: Option<usize>, polls: bool| match s {
+            Some(s) => v.push((s, polls)),
+            None => exits = true,
+        };
+        match (b.end, last) {
+            (End::Jcc, Some(l)) => {
+                let t = l.near_branch32();
+                add(self.block_of(t, b.frame), is_back(t, l.ip32()));
+                add(self.block_of(l.next_ip32(), b.frame), false);
+            }
+            (End::Jmp, Some(l)) => {
+                let t = l.near_branch32();
+                add(self.block_of(t, b.frame), is_back(t, l.ip32()));
+            }
+            (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
+            (End::Ret, Some(_)) | (End::JmpInd, Some(_)) if b.end == End::Ret || b.frame != 0 => {
+                // A mismatched return address (or a declined Op::Ext) leaves.
+                add(None, false);
+                if let Some(s) = self.continuation(b.frame) {
+                    add(Some(s), false);
+                }
+            }
+            _ => add(None, false),
+        }
+        (v, exits)
+    }
+
+    /// The callee's block of a direct call at frame `frame`, if the region runs it inline.
+    fn callee(&self, frame: u32, call: &Instruction) -> Option<usize> {
+        let next = call.next_ip32();
+        let id = self.frames.iter().position(|v| {
+            v.split_last().is_some_and(|(&n, outer)| {
+                n == next
+                    && self
+                        .frames
+                        .get(frame as usize)
+                        .is_some_and(|f| f[..] == outer[..])
+            })
+        })?;
+        self.block_of(call.near_branch32(), id as u32)
+    }
+
+    /// The caller's continuation block for a `ret` in frame `frame` (> 0).
+    fn continuation(&self, frame: u32) -> Option<usize> {
+        let v = self.frames.get(frame as usize)?;
+        let (&n, outer) = v.split_last()?;
+        let p = self.frames.iter().position(|x| x == outer)?;
+        self.block_of(n, p as u32)
+    }
+}
+
+/// The tracked flags `i` surely writes, as the interpreter runs it: iced's modified set less
+/// the flags the SDM leaves undefined (the interpreter keeps some of those: imul's SF ZF PF),
+/// nothing for a shift or rotate whose count may be 0 (no flag changes then), and nothing for
+/// a rep/repe/repne-prefixed instruction (a repe cmps or repne scas with ecx 0 writes none).
+fn flags_defined(i: &Instruction) -> u32 {
+    use Mnemonic::*;
+    if i.has_rep_prefix() || i.has_repne_prefix() {
+        return 0;
+    }
+    let shift = matches!(
+        i.mnemonic(),
+        Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr | Shld | Shrd
+    );
+    let last = i.op_count().saturating_sub(1);
+    if shift && (i.op_kind(last) != OpKind::Immediate8 || i.immediate8() & 31 == 0) {
+        return 0;
+    }
+    i.rflags_modified() & !i.rflags_undefined() & TRACKED
+}
+
+// ---- Lowering.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fk {
+    Add,
+    Sub,
+    Logic,
+    /// add/sub with the carry in (`Pending::c`, 0 or 1).
+    Adc,
+    Sbb,
+    /// Shifts by `Pending::n` (1 to the width less 1).
+    Shl,
+    Shr,
+    Sar,
+}
+
+/// A flag computation not yet done: the op, its operand size, operands and (masked) result.
+#[derive(Clone, Copy)]
+struct Pending {
+    kind: Fk,
+    size: u8,
+    a: V,
+    b: V,
+    r: V,
+    /// inc/dec: CF keeps its old value.
+    keep_cf: bool,
+    /// adc/sbb: the carry in (0 or 1).
+    c: V,
+    /// Shifts: the count.
+    n: u32,
+}
+
+/// An address as an affine form: a root value plus a constant (alias analysis for forwarding).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Aff {
+    root: V,
+    off: u32,
+}
+
+const CF: u32 = 1;
+const PF: u32 = 1 << 2;
+const ZF: u32 = 1 << 6;
+const SF: u32 = 1 << 7;
+const OF: u32 = 1 << 11;
+/// The direction flag (runtime Flags::DF): cld/std only, never a tracked flag.
+const DF: u32 = 1 << 10;
+
+/// iced's 32-bit register (EAX..EDI) -> its block parameter.
+fn gpr_param(r32: Register) -> u32 {
+    match r32 {
+        Register::EAX => 0,
+        Register::ECX => 1,
+        Register::EDX => 2,
+        Register::EBX => 3,
+        Register::ESI => 4,
+        Register::EDI => 5,
+        Register::ESP => 6,
+        _ => 7,
+    }
+}
+
+struct Fe<'a> {
+    ops: Vec<Op>,
+    regs: [Option<V>; 8],
+    flags: Option<V>,
+    pending: Option<Pending>,
+    /// `pending` is already folded into `flags`. Set only by `cur_flags`, cleared by every new
+    /// pending computation (`set_pending`). It was the folded computation's result value, which
+    /// two computations can share (issue 2185: `cmp x, 0` folds `x - 0` to `x`, the result of
+    /// the add before it, so the add's flags stood for the cmp's).
+    applied: bool,
+    /// After a fallback the state struct holds the state (else the block parameters do).
+    from_state: bool,
+    aff: HashMap<V, Aff>,
+    /// Stores still valid for forwarding: address, size, value stored.
+    mem: Vec<(Aff, u8, V)>,
+    /// The current instruction's stores (address, size), for the code check (`smc_exit`).
+    stores: Vec<(V, u8)>,
+    /// Vector register lanes (register * 4 + lane; xmm0-7, then mm0-7 as 8-15, `ir::xmm_off`)
+    /// known in this block: their value in the state struct.
+    xmm: [Option<V>; 64],
+    /// The vector registers the lowered code used (bit r: register r, as `xmm`).
+    xmm_used: u32,
+    f: &'a Formed,
+    live: &'a [u32],
+    bi: usize,
+    frame: u32,
+}
+
+impl Fe<'_> {
+    fn emit(&mut self, op: Op) -> V {
+        self.ops.push(op);
+        (self.ops.len() - 1) as V
+    }
+    fn c(&mut self, v: u32) -> V {
+        self.emit(Op::Const(v))
+    }
+    fn const_of(&self, v: V) -> Option<u32> {
+        match self.ops.get(v as usize) {
+            Some(Op::Const(c)) => Some(*c),
+            _ => None,
+        }
+    }
+    fn aff(&self, v: V) -> Aff {
+        self.aff.get(&v).copied().unwrap_or(Aff { root: v, off: 0 })
+    }
+    fn bin(&mut self, op: Bin, a: V, b: V) -> V {
+        // Fold constants and keep affine forms (addresses, esp).
+        match (op, self.const_of(a), self.const_of(b)) {
+            (Bin::Add, Some(x), Some(y)) => return self.c(x.wrapping_add(y)),
+            (Bin::Add, _, Some(0)) | (Bin::Sub, _, Some(0)) => return a,
+            _ => {}
+        }
+        let r = self.emit(Op::Bin(op, a, b));
+        let k = match (op, self.const_of(b)) {
+            (Bin::Add, Some(y)) => Some(y),
+            (Bin::Sub, Some(y)) => Some(y.wrapping_neg()),
+            _ => None,
+        };
+        if let Some(k) = k {
+            let f = self.aff(a);
+            self.aff.insert(
+                r,
+                Aff {
+                    root: f.root,
+                    off: f.off.wrapping_add(k),
+                },
+            );
+        }
+        r
+    }
+    fn binc(&mut self, op: Bin, a: V, k: u32) -> V {
+        let k = self.c(k);
+        self.bin(op, a, k)
+    }
+    /// The high half of the double (lo, hi) with a signalling NaN made quiet: the quiet bit (bit
+    /// 51, the half's bit 19) set when the exponent is all ones and the fraction isn't 0. The x87
+    /// loads and stores a double's signalling NaN so (Intel SDM vol. 1 4.8.3.4, invalid-operation
+    /// masked; deusex-web issue 2190); every other value passes as it is.
+    fn quiet_hi(&mut self, lo: V, hi: V) -> V {
+        let e = self.binc(Bin::And, hi, 0x7ff0_0000);
+        let e = self.binc(Bin::Eq, e, 0x7ff0_0000);
+        let f = self.binc(Bin::And, hi, 0x000f_ffff);
+        let f = self.bin(Bin::Or, f, lo);
+        let f = self.binc(Bin::Ne, f, 0);
+        let nan = self.bin(Bin::And, e, f);
+        let q = self.binc(Bin::Shl, nan, 19);
+        self.bin(Bin::Or, hi, q)
+    }
+    /// `v` at an operand size (8 and 16 bits masked).
+    fn mask(&mut self, v: V, size: u8) -> V {
+        if size == 4 {
+            v
+        } else {
+            self.binc(Bin::And, v, mask_of(size))
+        }
+    }
+    /// The low `size` bytes of `v`, sign-extended to 32 bits.
+    fn sext(&mut self, v: V, size: u8) -> V {
+        if size == 4 {
+            return v;
+        }
+        let sh = 32 - size as u32 * 8;
+        let l = self.binc(Bin::Shl, v, sh);
+        self.binc(Bin::ShrS, l, sh)
+    }
+
+    fn param(&mut self, k: u32) -> V {
+        if self.from_state {
+            self.emit(Op::LoadState(param_off(k)))
+        } else {
+            self.emit(Op::Param(k))
+        }
+    }
+    fn reg32(&mut self, r32: Register) -> V {
+        let k = gpr_param(r32);
+        if let Some(Some(v)) = self.regs.get(k as usize) {
+            return *v;
+        }
+        let v = self.param(k);
+        self.set_reg32(r32, v);
+        v
+    }
+    fn set_reg32(&mut self, r32: Register, v: V) {
+        if let Some(s) = self.regs.get_mut(gpr_param(r32) as usize) {
+            *s = Some(v);
+        }
+    }
+
+    /// The flags word without the pending computation.
+    fn old_flags(&mut self) -> V {
+        if let Some(f) = self.flags {
+            return f;
+        }
+        let f = self.param(P_FLAGS);
+        self.flags = Some(f);
+        f
+    }
+
+    /// The flags word with the pending computation done (CF PF ZF SF OF; the model has no
+    /// AF). The pending record stays, for fused conditions.
+    fn cur_flags(&mut self) -> V {
+        let Some(p) = self.pending else {
+            return self.old_flags();
+        };
+        if self.applied {
+            return self.old_flags();
+        }
+        let sb = 1u32 << (p.size * 8 - 1);
+        let zero = self.c(0);
+        let zf = self.bin(Bin::Eq, p.r, zero);
+        let sbv = self.c(sb);
+        let s = self.bin(Bin::And, p.r, sbv);
+        let sf = self.bin(Bin::Ne, s, zero);
+        let lo = self.binc(Bin::And, p.r, 0xff);
+        let pc = self.emit(Op::Popcnt(lo));
+        let podd = self.binc(Bin::And, pc, 1);
+        let pf = self.emit(Op::Eqz(podd));
+        let bits = p.size as u32 * 8;
+        // runtime ops/math.rs addc, sbb_impl; ops/shift.rs shl, shr, sar.
+        let (cf, of) = match p.kind {
+            Fk::Logic => (None, None),
+            Fk::Shl => {
+                // CF: the last bit out; OF: the operand's top two bits differ.
+                let s = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(p.n));
+                let cf = self.binc(Bin::And, s, 1);
+                let t1 = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(1));
+                let t2 = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(2));
+                let x = self.bin(Bin::Xor, t1, t2);
+                (Some(cf), Some(self.binc(Bin::And, x, 1)))
+            }
+            Fk::Shr | Fk::Sar => {
+                let s = self.binc(Bin::ShrU, p.a, p.n.wrapping_sub(1));
+                let cf = self.binc(Bin::And, s, 1);
+                // shr: OF is the operand's top bit; sar: 0.
+                let of = (p.kind == Fk::Shr).then(|| {
+                    let t = self.binc(Bin::ShrU, p.a, bits.wrapping_sub(1));
+                    self.binc(Bin::And, t, 1)
+                });
+                (Some(cf), of)
+            }
+            Fk::Add | Fk::Adc => {
+                let lt = self.bin(Bin::LtU, p.r, p.a);
+                let cf = if p.kind == Fk::Adc {
+                    let eq = self.bin(Bin::Eq, p.r, p.a);
+                    let ec = self.bin(Bin::And, eq, p.c);
+                    self.bin(Bin::Or, lt, ec)
+                } else {
+                    lt
+                };
+                let nb = self.binc(Bin::Xor, p.b, u32::MAX);
+                let x1 = self.bin(Bin::Xor, p.a, nb);
+                let x2 = self.bin(Bin::Xor, p.a, p.r);
+                let x = self.bin(Bin::And, x1, x2);
+                let o = self.bin(Bin::And, x, sbv);
+                (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
+            }
+            Fk::Sub | Fk::Sbb => {
+                let cf = if p.kind == Fk::Sbb {
+                    // z = b + c at the width: a borrow, or a carry in with z wrapped to 0.
+                    let z = self.bin(Bin::Add, p.b, p.c);
+                    let z = self.binc(Bin::And, z, mask_of(p.size));
+                    let lt = self.bin(Bin::LtU, p.a, z);
+                    let z0 = self.emit(Op::Eqz(z));
+                    let zc = self.bin(Bin::And, z0, p.c);
+                    self.bin(Bin::Or, lt, zc)
+                } else {
+                    self.bin(Bin::LtU, p.a, p.b)
+                };
+                let x1 = self.bin(Bin::Xor, p.a, p.b);
+                let x2 = self.bin(Bin::Xor, p.a, p.r);
+                let x = self.bin(Bin::And, x1, x2);
+                let o = self.bin(Bin::And, x, sbv);
+                (Some(cf), Some(self.bin(Bin::Ne, o, zero)))
+            }
+        };
+        let mut bits = zf;
+        bits = self.binc(Bin::Shl, bits, 6);
+        let s7 = self.binc(Bin::Shl, sf, 7);
+        bits = self.bin(Bin::Or, bits, s7);
+        let p2 = self.binc(Bin::Shl, pf, 2);
+        bits = self.bin(Bin::Or, bits, p2);
+        if let Some(of) = of {
+            let o = self.binc(Bin::Shl, of, 11);
+            bits = self.bin(Bin::Or, bits, o);
+        }
+        let mut mask = PF | ZF | SF | OF;
+        if !p.keep_cf {
+            mask |= CF;
+            if let Some(cf) = cf {
+                bits = self.bin(Bin::Or, bits, cf);
+            }
+        }
+        let old = self.old_flags();
+        let kept = self.binc(Bin::And, old, !mask);
+        let f = self.bin(Bin::Or, kept, bits);
+        self.flags = Some(f);
+        self.applied = true;
+        f
+    }
+
+    /// A new flag computation, not yet in `flags`.
+    fn set_pending(&mut self, p: Pending) {
+        self.pending = Some(p);
+        self.applied = false;
+    }
+
+    /// The state as block arguments (flags materialised when `flags_live`).
+    fn state(&mut self, flags_live: bool) -> [V; NP] {
+        let mut s = [0; NP];
+        for (k, r) in [
+            Register::EAX,
+            Register::ECX,
+            Register::EDX,
+            Register::EBX,
+            Register::ESI,
+            Register::EDI,
+            Register::ESP,
+            Register::EBP,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(x) = s.get_mut(k) {
+                *x = self.reg32(r);
+            }
+        }
+        s[P_FLAGS as usize] = if flags_live {
+            self.cur_flags()
+        } else {
+            self.old_flags()
+        };
+        s
+    }
+
+    fn exit(&mut self, kind: u32, at: u32, count: u32, pc: V, frame: u32, next: u32) -> Exit {
+        let state = self.state(true);
+        Exit {
+            kind,
+            at,
+            count,
+            pc,
+            frame,
+            next,
+            state,
+        }
+    }
+
+    /// The edge to guest `pc` in `frame` (a block of the region, or out with `kind`). A jump
+    /// (`kind` EXIT_JUMP) back to `at` or before polls (see EXIT_POLL).
+    fn target(&mut self, pc: u32, frame: u32, kind: u32, at: u32, count: u32) -> Target {
+        match self.f.block_of(pc, frame) {
+            Some(to) => {
+                let poll = (kind == EXIT_JUMP && is_back(pc, at)).then(|| {
+                    let t = self.c(pc);
+                    Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
+                });
+                let live = self.live.get(to).copied().unwrap_or(TRACKED) != 0;
+                Target::Block(Edge {
+                    to: to as B,
+                    args: self.state(live),
+                    count,
+                    poll,
+                })
+            }
+            None => {
+                let t = self.c(pc);
+                Target::Out(self.exit(kind, at, count, t, frame, 0))
+            }
+        }
+    }
+
+    fn fallback(&mut self, k: u32, count: u32) {
+        let state = self.state(true);
+        self.emit(Op::Fallback {
+            k,
+            count,
+            frame: self.frame,
+            state,
+        });
+        self.reload();
+    }
+
+    /// The host may have changed the state struct: read everything from it again.
+    fn reload(&mut self) {
+        self.regs = [None; 8];
+        self.flags = None;
+        self.pending = None;
+        self.applied = false;
+        self.from_state = true;
+        self.mem.clear();
+        self.xmm = [None; 64];
+    }
+
+    /// An indirect branch's target: its register or dword memory operand.
+    fn ind_target(&mut self, i: &Instruction) -> V {
+        match i.op0_kind() {
+            OpKind::Register => self.reg32(i.op0_register()),
+            _ => {
+                let a = self.ea(i);
+                self.load(4, false, a)
+            }
+        }
+    }
+
+    /// The block's control-flow instruction (its last), `n` instructions into the block.
+    fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
+        let frame = self.frame;
+        let Some(i) = last.filter(|_| !matches!(end, End::Stop(_))) else {
+            // Stopped before `pc`: the interpreter carries on there. An empty block (stopped
+            // before its first instruction, never the head) exits to its own pc.
+            let (pc, at) = match (end, last) {
+                (End::Stop(pc), Some(l)) => (pc, l.ip32()),
+                (End::Stop(pc), None) => (pc, pc),
+                _ => (0, 0),
+            };
+            // No block of the region can start at `pc` either: always out.
+            let t = self.c(pc);
+            let x = self.exit(EXIT_NEXT, at, n, t, frame, 0);
+            self.emit(Op::Br(Target::Out(x)));
+            return;
+        };
+        let at = i.ip32();
+        match end {
+            End::Jcc => {
+                let c = self.cond(i.condition_code());
+                let t = self.target(i.near_branch32(), frame, EXIT_JUMP, at, n);
+                self.emit(Op::BrIf(c, t));
+                let t = self.target(i.next_ip32(), frame, EXIT_NEXT, at, n);
+                self.emit(Op::Br(t));
+            }
+            End::Jmp => {
+                let t = self.target(i.near_branch32(), frame, EXIT_JUMP, at, n);
+                self.emit(Op::Br(t));
+            }
+            End::Call | End::CallInd => {
+                let next = i.next_ip32();
+                let inline = if end == End::Call {
+                    self.f.callee(frame, i)
+                } else {
+                    None
+                };
+                if let Some(to) = inline {
+                    // Run the callee inline: push the return address and go on there.
+                    let esp = self.reg32(Register::ESP);
+                    let sp = self.binc(Bin::Sub, esp, 4);
+                    // Unless the push would write the region's code: then leave as a call the
+                    // region doesn't run inline (the host pushes).
+                    if let Some(h) = self.code_hit(sp, 4) {
+                        let t = self.c(i.near_branch32());
+                        let x = self.exit(EXIT_CALL, at, n, t, frame, next);
+                        self.emit(Op::BrIf(h, Target::Out(x)));
+                    }
+                    let r = self.c(next);
+                    self.store(4, sp, r);
+                    self.set_reg32(Register::ESP, sp);
+                    let callee_frame = self.f.blocks.get(to).map_or(0, |b| b.frame);
+                    let t = self.target(i.near_branch32(), callee_frame, EXIT_CALL, at, n);
+                    self.emit(Op::Br(t));
+                    return;
+                }
+                let target = if end == End::Call {
+                    self.c(i.near_branch32())
+                } else {
+                    self.ind_target(i)
+                };
+                let exit = self.exit(EXIT_CALL, at, n, target, frame, next);
+                self.emit(Op::Call(Box::new(Call {
+                    conv: Conv::Unknown,
+                    stack_adj: None,
+                    exit,
+                    cont: None,
+                })));
+            }
+            End::Ret => {
+                let esp = self.reg32(Register::ESP);
+                let t = self.load(4, false, esp);
+                let imm = if i.op_count() == 1 {
+                    i.immediate16() as u32
+                } else {
+                    0
+                };
+                let sp = self.binc(Bin::Add, esp, 4u32.wrapping_add(imm));
+                self.set_reg32(Register::ESP, sp);
+                // Back into the inline caller when the address is the one its call pushed.
+                if let Some(to) = self.f.continuation(frame)
+                    && let Some(b) = self.f.blocks.get(to)
+                {
+                    let (pc, cf) = (b.pc, b.frame);
+                    let want = self.c(pc);
+                    let same = self.bin(Bin::Eq, t, want);
+                    let tg = self.target(pc, cf, EXIT_RET, at, n);
+                    self.emit(Op::BrIf(same, tg));
+                }
+                let x = self.exit(EXIT_RET, at, n, t, frame, 0);
+                self.emit(Op::Br(Target::Out(x)));
+            }
+            End::JmpInd if frame != 0 => {
+                // A tail jump out of an inline call (an import thunk's `jmp [iat]`): the host
+                // runs a builtin target in place, as the interpreter's jump would dispatch it,
+                // and the call's frame returns where the builtin returned (to the inline
+                // caller when that is the address its call pushed). Declined, the jump leaves.
+                let t = self.ind_target(i);
+                let state = self.state(true);
+                let done = self.emit(Op::Ext { target: t, state });
+                self.reload();
+                let declined = self.emit(Op::Eqz(done));
+                let x = self.exit(EXIT_JUMP, at, n, t, frame, 0);
+                self.emit(Op::BrIf(declined, Target::Out(x)));
+                let r = self.emit(Op::LoadState(S_RES));
+                if let Some(to) = self.f.continuation(frame)
+                    && let Some(b) = self.f.blocks.get(to)
+                {
+                    let (pc, cf) = (b.pc, b.frame);
+                    // 2: the region's code changed under the builtin; leave.
+                    let ok = self.binc(Bin::Eq, done, 1);
+                    let want = self.c(pc);
+                    let same = self.bin(Bin::Eq, r, want);
+                    let go = self.bin(Bin::And, ok, same);
+                    let tg = self.target(pc, cf, EXIT_RET, at, n);
+                    self.emit(Op::BrIf(go, tg));
+                }
+                let x = self.exit(EXIT_RET, at, n, r, frame, 0);
+                self.emit(Op::Br(Target::Out(x)));
+            }
+            End::JmpInd => {
+                let t = self.ind_target(i);
+                let x = self.exit(EXIT_JUMP, at, n, t, frame, 0);
+                self.emit(Op::Br(Target::Out(x)));
+            }
+            End::Stop(_) => {}
+        }
+    }
+    fn get_reg(&mut self, r: Register) -> V {
+        let full = self.reg32(r.full_register32());
+        match r.size() {
+            4 => full,
+            2 => self.binc(Bin::And, full, 0xffff),
+            _ if is_high_byte(r) => {
+                let s = self.binc(Bin::ShrU, full, 8);
+                self.binc(Bin::And, s, 0xff)
+            }
+            _ => self.binc(Bin::And, full, 0xff),
+        }
+    }
+    fn set_reg(&mut self, r: Register, v: V) {
+        let r32 = r.full_register32();
+        let v = match r.size() {
+            4 => v,
+            2 => {
+                let full = self.reg32(r32);
+                let hi = self.binc(Bin::And, full, 0xffff_0000);
+                let lo = self.binc(Bin::And, v, 0xffff);
+                self.bin(Bin::Or, hi, lo)
+            }
+            _ if is_high_byte(r) => {
+                let full = self.reg32(r32);
+                let keep = self.binc(Bin::And, full, !0xff00);
+                let lo = self.binc(Bin::And, v, 0xff);
+                let sh = self.binc(Bin::Shl, lo, 8);
+                self.bin(Bin::Or, keep, sh)
+            }
+            _ => {
+                let full = self.reg32(r32);
+                let keep = self.binc(Bin::And, full, !0xff);
+                let lo = self.binc(Bin::And, v, 0xff);
+                self.bin(Bin::Or, keep, lo)
+            }
+        };
+        self.set_reg32(r32, v);
+    }
+
+    // ---- Memory operands.
+
+    /// The address an operand names: its offset (`ea_offset`) plus the FS base for `fs:`.
+    fn ea(&mut self, i: &Instruction) -> V {
+        let a = self.ea_offset(i);
+        if i.memory_segment() == Register::FS {
+            let fs = self.emit(Op::LoadState(S_FS));
+            return self.bin(Bin::Add, a, fs);
+        }
+        a
+    }
+
+    /// The operand's offset within its segment: what `lea` computes (it ignores segment
+    /// overrides, so `lea eax, fs:[ebx+4]` is ebx + 4; the interpreter's ea_offset).
+    fn ea_offset(&mut self, i: &Instruction) -> V {
+        let mut a = self.c(i.memory_displacement32());
+        if i.memory_base() != Register::None {
+            let b = self.reg32(i.memory_base());
+            a = if self.const_of(a) == Some(0) {
+                b
+            } else {
+                let d = a;
+                self.bin(Bin::Add, b, d)
+            };
+        }
+        if i.memory_index() != Register::None {
+            let x = self.reg32(i.memory_index());
+            let s = match i.memory_index_scale() {
+                1 => x,
+                n => self.binc(Bin::Shl, x, n.trailing_zeros()),
+            };
+            a = self.bin(Bin::Add, a, s);
+        }
+        a
+    }
+
+    fn load(&mut self, size: u8, signed: bool, addr: V) -> V {
+        let f = self.aff(addr);
+        if !signed && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
+        {
+            return if size == 4 {
+                v
+            } else {
+                self.binc(Bin::And, v, if size == 1 { 0xff } else { 0xffff })
+            };
+        }
+        self.emit(Op::Load { size, signed, addr })
+    }
+
+    fn store(&mut self, size: u8, addr: V, val: V) {
+        let f = self.aff(addr);
+        // Drop what this store may overlap: other roots (unknown), overlapping ranges.
+        self.mem.retain(|(a, s, _)| {
+            a.root == f.root && {
+                let (x0, x1) = (a.off as i32 as i64, a.off as i32 as i64 + *s as i64);
+                let (y0, y1) = (f.off as i32 as i64, f.off as i32 as i64 + size as i64);
+                x1 <= y0 || y1 <= x0
+            }
+        });
+        self.mem.push((f, size, val));
+        self.stores.push((addr, size));
+        self.emit(Op::Store { size, addr, val });
+    }
+
+    /// Whether a store of `size` bytes at `addr` may write the region's code (`Formed::ranges`),
+    /// as a value; None where it can't (a constant address outside every range).
+    fn code_hit(&mut self, addr: V, size: u8) -> Option<V> {
+        let f = self.f;
+        let k = (size.max(1) - 1) as u32;
+        let mut hit: Option<V> = None;
+        for &(a, len) in &f.ranges {
+            // [addr, addr + size) meets [a, a + len) iff addr - (a - k) < len + k.
+            let (lo, span) = (a.wrapping_sub(k), len.wrapping_add(k));
+            if let Some(x) = self.const_of(addr) {
+                if x.wrapping_sub(lo) < span {
+                    return Some(self.c(1));
+                }
+                continue;
+            }
+            let t = self.binc(Bin::Sub, addr, lo);
+            let h = self.binc(Bin::LtU, t, span);
+            hit = Some(match hit {
+                Some(p) => self.bin(Bin::Or, p, h),
+                None => h,
+            });
+        }
+        hit
+    }
+
+    /// After instruction `i` (the block's `n`th, fully applied): if its stores wrote the
+    /// region's code, leave at the next instruction (EXIT_SMC).
+    fn smc_exit(&mut self, i: &Instruction, n: u32) {
+        let stores = std::mem::take(&mut self.stores);
+        let mut hit = None;
+        for (addr, size) in stores {
+            if let Some(h) = self.code_hit(addr, size) {
+                hit = Some(match hit {
+                    Some(p) => self.bin(Bin::Or, p, h),
+                    None => h,
+                });
+            }
+        }
+        let Some(h) = hit else { return };
+        let frame = self.frame;
+        let t = self.c(i.next_ip32());
+        let x = self.exit(EXIT_SMC, i.ip32(), n, t, frame, 0);
+        self.emit(Op::BrIf(h, Target::Out(x)));
+    }
+
+    // ---- XMM registers: 32-bit lanes in the state struct (ir::S_XMM).
+
+    fn xget(&mut self, x: u32, lane: u32) -> V {
+        self.xmm_used |= 1 << x;
+        let k = (x * 4 + lane) as usize;
+        if let Some(v) = self.xmm[k] {
+            return v;
+        }
+        let v = self.emit(Op::LoadState(xmm_off(x, lane)));
+        self.xmm[k] = Some(v);
+        v
+    }
+
+    fn xset(&mut self, x: u32, lane: u32, v: V) {
+        self.xmm_used |= 1 << x;
+        self.emit(Op::StoreState(xmm_off(x, lane), v));
+        self.xmm[(x * 4 + lane) as usize] = Some(v);
+    }
+
+    /// The SSE forms `supported` admits (`is_sse`), as the interpreter runs them (runtime
+    /// interp_isa.rs sse): no alignment check for movaps/movdqa, round to nearest whatever
+    /// MXCSR says (ldmxcsr is a no-op there).
+    fn sse(&mut self, i: &Instruction, addr: Option<V>) {
+        use Mnemonic::*;
+        let m = i.mnemonic();
+        let xr = |r: Register| r as u32 - Register::XMM0 as u32;
+        // unpcklps reads the source's low two lanes.
+        let lanes = match m {
+            _ if is_sse_scalar(m) => 1,
+            Unpcklps => 2,
+            _ => 4,
+        };
+        let at = |s: &mut Self, l: u32| {
+            let a = addr.expect("memory operand");
+            if l == 0 {
+                a
+            } else {
+                s.binc(Bin::Add, a, l * 4)
+            }
+        };
+        let src: Vec<V> = (0..lanes)
+            .map(|l| {
+                if i.op1_kind() == OpKind::Memory {
+                    let a = at(self, l);
+                    self.load(4, false, a)
+                } else {
+                    self.xget(xr(i.op1_register()), l)
+                }
+            })
+            .collect();
+        if i.op0_kind() == OpKind::Memory {
+            for (l, &v) in src.iter().enumerate() {
+                let a = at(self, l as u32);
+                self.store(4, a, v);
+            }
+            // One code check (`smc_exit`) for the 16 bytes, not one per lane.
+            if lanes == 4 {
+                let n = self.stores.len();
+                self.stores.truncate(n - 4);
+                self.stores.push((addr.expect("memory operand"), 16));
+            }
+            return;
+        }
+        let d = xr(i.op0_register());
+        match m {
+            Addss | Subss | Mulss => {
+                let a = self.xget(d, 0);
+                let op = match m {
+                    Addss => Bin::FAdd,
+                    Subss => Bin::FSub,
+                    _ => Bin::FMul,
+                };
+                // Not `bin`: no integer folding.
+                let r = self.emit(Op::Bin(op, a, src[0]));
+                self.xset(d, 0, r);
+            }
+            // Interleaves the low lanes: d0, s0, d1, s1.
+            Unpcklps => {
+                let d1 = self.xget(d, 1);
+                self.xset(d, 1, src[0]);
+                self.xset(d, 2, d1);
+                self.xset(d, 3, src[1]);
+            }
+            // From memory, movss zeroes the upper lanes; from a register it keeps them.
+            Movss => {
+                self.xset(d, 0, src[0]);
+                if i.op1_kind() == OpKind::Memory {
+                    let z = self.c(0);
+                    for l in 1..4 {
+                        self.xset(d, l, z);
+                    }
+                }
+            }
+            _ => {
+                for (l, &v) in src.iter().enumerate() {
+                    self.xset(d, l as u32, v);
+                }
+            }
+        }
+    }
+
+    /// The x87 forms `x87_code` admits, as the interpreter runs them (runtime interp_isa.rs fpu:
+    /// fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack and the control
+    /// word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves as two 4-byte
+    /// halves.
+    fn x87(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        self.xmm_used |= X87_USED;
+        let sti = |n: u32| i.op_register(n) as u32 - Register::ST0 as u32;
+        let a = |s: &mut Self, off: u32| {
+            let a = addr.expect("memory operand");
+            if off == 0 {
+                a
+            } else {
+                s.binc(Bin::Add, a, off)
+            }
+        };
+        let c = i.code();
+        match c {
+            Fld_m32fp => {
+                let a0 = a(self, 0);
+                let b = self.load(4, false, a0);
+                self.emit(Op::X87(X87::PushF32(b)));
+            }
+            Fld_m64fp => {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                let a4 = a(self, 4);
+                let hi = self.load(4, false, a4);
+                let hi = self.quiet_hi(lo, hi);
+                self.emit(Op::X87(X87::PushF64(lo, hi)));
+            }
+            Fld_sti => {
+                self.emit(Op::X87(X87::PushSt(sti(0))));
+            }
+            Fst_m32fp | Fstp_m32fp => {
+                let v = self.emit(Op::X87(X87::St0F32));
+                let a0 = a(self, 0);
+                self.store(4, a0, v);
+            }
+            Fst_m64fp | Fstp_m64fp => {
+                let lo = self.emit(Op::X87(X87::St0Lo));
+                let hi = self.emit(Op::X87(X87::St0Hi));
+                let hi = self.quiet_hi(lo, hi);
+                let a0 = a(self, 0);
+                self.store(4, a0, lo);
+                let a4 = a(self, 4);
+                self.store(4, a4, hi);
+            }
+            Fst_sti | Fstp_sti => {
+                self.emit(Op::X87(X87::SetSt(sti(0))));
+            }
+            Fild_m16int | Fild_m32int => {
+                let a0 = a(self, 0);
+                let n = if c == Fild_m16int { 2 } else { 4 };
+                // Unsigned at 4 bytes (the same value), so a store forwards.
+                let v = self.load(n, n == 2, a0);
+                self.emit(Op::X87(X87::PushI32(v)));
+            }
+            Fild_m64int => {
+                let a0 = a(self, 0);
+                let lo = self.load(4, false, a0);
+                let a4 = a(self, 4);
+                let hi = self.load(4, false, a4);
+                self.emit(Op::X87(X87::PushI64(lo, hi)));
+            }
+            Fist_m16int | Fistp_m16int => {
+                let v = self.emit(Op::X87(X87::St0I16));
+                let a0 = a(self, 0);
+                self.store(2, a0, v);
+            }
+            Fist_m32int | Fistp_m32int => {
+                let v = self.emit(Op::X87(X87::St0I32));
+                let a0 = a(self, 0);
+                self.store(4, a0, v);
+            }
+            Fistp_m64int => {
+                let lo = self.emit(Op::X87(X87::St0I64Lo));
+                let hi = self.emit(Op::X87(X87::St0I64Hi));
+                let a0 = a(self, 0);
+                self.store(4, a0, lo);
+                let a4 = a(self, 4);
+                self.store(4, a4, hi);
+            }
+            // fxch st(0), st(i): the interpreter's fpu_get/fpu_set of both.
+            Fxch_st0_sti | Fxch_st0_sti_DDC8 | Fxch_st0_sti_DFC8 => {
+                self.emit(Op::X87(X87::Xch(sti(1))));
+            }
+            // Read where it's used: a fallback may change it.
+            Fldcw_m2byte => {
+                let a0 = a(self, 0);
+                let v = self.load(2, false, a0);
+                self.emit(Op::StoreState(S_FCW, v));
+            }
+            Fnstcw_m2byte => {
+                let v = self.emit(Op::LoadState(S_FCW));
+                let a0 = a(self, 0);
+                self.store(2, a0, v);
+            }
+            _ => unreachable!("x87_code admits {c:?}"),
+        }
+        if matches!(
+            c,
+            Fstp_m32fp | Fstp_m64fp | Fstp_sti | Fistp_m16int | Fistp_m32int | Fistp_m64int
+        ) {
+            self.emit(Op::X87(X87::Pop));
+        }
+    }
+
+    /// The forms `vec_code` admits, as the interpreter runs them (runtime interp_isa.rs mmx,
+    /// xmm_int, sse.rs cvt_i32): mm j is vector register 8 + j, two lanes in the state struct.
+    /// The interpreter keeps MMX apart from x87 (no tag word), so these touch only the lanes.
+    fn vec(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        let vr = |r: Register| {
+            if r.is_mm() {
+                8 + (r as u32 - Register::MM0 as u32)
+            } else {
+                r as u32 - Register::XMM0 as u32
+            }
+        };
+        // Lane l of operand n: a vector register's, or memory's.
+        let get = |s: &mut Self, n: u32, l: u32| {
+            if i.op_kind(n) == OpKind::Memory {
+                let a = addr.expect("memory operand");
+                let a = if l == 0 {
+                    a
+                } else {
+                    s.binc(Bin::Add, a, l * 4)
+                };
+                s.load(4, false, a)
+            } else {
+                s.xget(vr(i.op_register(n)), l)
+            }
+        };
+        // The destination register's lanes from `vals`; an XMM register's others are zeroed.
+        let put = |s: &mut Self, vals: &[V]| {
+            let d = vr(i.op0_register());
+            let z = s.c(0);
+            for l in 0..if d < 8 { 4 } else { 2 } {
+                s.xset(d, l, vals.get(l as usize).copied().unwrap_or(z));
+            }
+        };
+        match i.code() {
+            Movd_mm_rm32 | Movd_xmm_rm32 => {
+                let v = self.read(i, 1, 4, addr);
+                put(self, &[v]);
+            }
+            Movd_rm32_mm | Movd_rm32_xmm => {
+                let v = self.xget(vr(i.op1_register()), 0);
+                self.write(i, 0, 4, addr, v);
+            }
+            Movq_mm_mmm64 | Movq_mmm64_mm | Movq_xmm_xmmm64 | Movq_xmmm64_xmm => {
+                let (lo, hi) = (get(self, 1, 0), get(self, 1, 1));
+                if i.op0_kind() == OpKind::Memory {
+                    let a = addr.expect("memory operand");
+                    self.store(4, a, lo);
+                    let a4 = self.binc(Bin::Add, a, 4);
+                    self.store(4, a4, hi);
+                    // One code check for the 8 bytes.
+                    let n = self.stores.len();
+                    self.stores.truncate(n - 2);
+                    self.stores.push((a, 8));
+                } else {
+                    put(self, &[lo, hi]);
+                }
+            }
+            // Dwords to words, signed saturation: the destination's two, then the source's.
+            Packssdw_mm_mmm64 => {
+                let d = vr(i.op0_register());
+                let (d0, d1) = (self.xget(d, 0), self.xget(d, 1));
+                let (s0, s1) = (get(self, 1, 0), get(self, 1, 1));
+                let lo = self.pack16(d0, d1);
+                let hi = self.pack16(s0, s1);
+                put(self, &[lo, hi]);
+            }
+            Cvttps2pi_mm_xmmm64 => {
+                let (a, b) = (get(self, 1, 0), get(self, 1, 1));
+                let (x, y) = (self.cvtt(a), self.cvtt(b));
+                put(self, &[x, y]);
+            }
+            Cvttss2si_r32_xmmm32 => {
+                let a = get(self, 1, 0);
+                let v = self.cvtt(a);
+                self.set_reg(i.op0_register(), v);
+            }
+            c => unreachable!("vector form {c:?} (vec_code admits it)"),
+        }
+    }
+
+    /// Two dwords to two words with signed saturation, `a` in the low one.
+    fn pack16(&mut self, a: V, b: V) -> V {
+        let lo = self.sat16(a);
+        let hi = self.sat16(b);
+        let hi = self.binc(Bin::Shl, hi, 16);
+        self.bin(Bin::Or, lo, hi)
+    }
+
+    fn sat16(&mut self, x: V) -> V {
+        let (max, min) = (self.c(0x7fff), self.c(0xffff_8000));
+        let over = self.bin(Bin::GtS, x, max);
+        let x = self.emit(Op::Select(over, max, x));
+        let under = self.bin(Bin::LtS, x, min);
+        let x = self.emit(Op::Select(under, min, x));
+        self.binc(Bin::And, x, 0xffff)
+    }
+
+    /// A single (bits) truncated to i32 as x86 does: NaN and |x| >= 2^31 give 0x80000000, the
+    /// "integer indefinite" (-2^31 itself is that too). Out of range is an exponent test on the
+    /// bits (2^31 is 0x4f000000), wasm's saturating truncation the rest.
+    fn cvtt(&mut self, x: V) -> V {
+        let t = self.emit(Op::F32ToI32(x));
+        let mag = self.binc(Bin::And, x, 0x7fff_ffff);
+        let ok = self.binc(Bin::LtU, mag, 0x4f00_0000);
+        let indef = self.c(0x8000_0000);
+        self.emit(Op::Select(ok, t, indef))
+    }
+
+    // ---- Operands.
+
+    fn read(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>) -> V {
+        match i.op_kind(n) {
+            OpKind::Register => self.get_reg(i.op_register(n)),
+            OpKind::Memory => self.load(size, false, addr.unwrap()),
+            OpKind::Immediate8 => self.c(i.immediate8() as u32),
+            OpKind::Immediate16 => self.c(i.immediate16() as u32),
+            OpKind::Immediate32 => self.c(i.immediate32()),
+            OpKind::Immediate8to16 => self.c(i.immediate8to16() as u16 as u32),
+            OpKind::Immediate8to32 => {
+                let v = i.immediate8to32() as u32;
+                self.c(v & mask_of(size))
+            }
+            k => unreachable!("operand kind {k:?} (supported() admits it)"),
+        }
+    }
+
+    fn write(&mut self, i: &Instruction, n: u32, size: u8, addr: Option<V>, v: V) {
+        match i.op_kind(n) {
+            OpKind::Register => self.set_reg(i.op_register(n), v),
+            OpKind::Memory => self.store(size, addr.unwrap(), v),
+            k => unreachable!("destination kind {k:?}"),
+        }
+    }
+
+    fn cond(&mut self, cc: ConditionCode) -> V {
+        use ConditionCode as C;
+        if let Some(p) = self.pending {
+            let sh = 32 - p.size as u32 * 8;
+            let sext = |fe: &mut Fe, v: V| {
+                if sh == 0 {
+                    v
+                } else {
+                    let l = fe.binc(Bin::Shl, v, sh);
+                    fe.binc(Bin::ShrS, l, sh)
+                }
+            };
+            let zero = self.c(0);
+            match (p.kind, cc) {
+                (Fk::Sub, C::e) if !p.keep_cf => return self.bin(Bin::Eq, p.a, p.b),
+                (Fk::Sub, C::ne) if !p.keep_cf => return self.bin(Bin::Ne, p.a, p.b),
+                (Fk::Sub, C::b) if !p.keep_cf => return self.bin(Bin::LtU, p.a, p.b),
+                (Fk::Sub, C::ae) if !p.keep_cf => return self.bin(Bin::GeU, p.a, p.b),
+                (Fk::Sub, C::be) if !p.keep_cf => return self.bin(Bin::LeU, p.a, p.b),
+                (Fk::Sub, C::a) if !p.keep_cf => return self.bin(Bin::GtU, p.a, p.b),
+                (Fk::Sub, C::l | C::ge | C::le | C::g) if !p.keep_cf => {
+                    let (a, b) = (sext(self, p.a), sext(self, p.b));
+                    let op = match cc {
+                        C::l => Bin::LtS,
+                        C::ge => Bin::GeS,
+                        C::le => Bin::LeS,
+                        _ => Bin::GtS,
+                    };
+                    return self.bin(op, a, b);
+                }
+                (_, C::e) => return self.bin(Bin::Eq, p.r, zero),
+                (_, C::ne) => return self.bin(Bin::Ne, p.r, zero),
+                (_, C::s | C::ns) => {
+                    let r = sext(self, p.r);
+                    return self.bin(if cc == C::s { Bin::LtS } else { Bin::GeS }, r, zero);
+                }
+                (Fk::Logic | Fk::Sar, C::l | C::ge | C::le | C::g) => {
+                    // OF = 0: l is SF, le is ZF or SF.
+                    let r = sext(self, p.r);
+                    let op = match cc {
+                        C::l => Bin::LtS,
+                        C::ge => Bin::GeS,
+                        C::le => Bin::LeS,
+                        _ => Bin::GtS,
+                    };
+                    return self.bin(op, r, zero);
+                }
+                _ => {}
+            }
+        }
+        let f = self.cur_flags();
+        let bit = |fe: &mut Fe, sh: u32| {
+            let s = fe.binc(Bin::ShrU, f, sh);
+            fe.binc(Bin::And, s, 1)
+        };
+        let (base, neg) = match cc {
+            C::o | C::no => (bit(self, 11), cc == C::no),
+            C::b | C::ae => (bit(self, 0), cc == C::ae),
+            C::e | C::ne => (bit(self, 6), cc == C::ne),
+            C::be | C::a => {
+                let c = bit(self, 0);
+                let z = bit(self, 6);
+                (self.bin(Bin::Or, c, z), cc == C::a)
+            }
+            C::s | C::ns => (bit(self, 7), cc == C::ns),
+            C::p | C::np => (bit(self, 2), cc == C::np),
+            C::l | C::ge => {
+                let s = bit(self, 7);
+                let o = bit(self, 11);
+                (self.bin(Bin::Ne, s, o), cc == C::ge)
+            }
+            C::le | C::g => {
+                let s = bit(self, 7);
+                let o = bit(self, 11);
+                let lt = self.bin(Bin::Ne, s, o);
+                let z = bit(self, 6);
+                (self.bin(Bin::Or, lt, z), cc == C::g)
+            }
+            C::None => unreachable!(),
+        };
+        if neg { self.emit(Op::Eqz(base)) } else { base }
+    }
+
+    fn lower(&mut self, i: &Instruction) {
+        use Mnemonic::*;
+        let m = i.mnemonic();
+        let size = if i.op_count() > 0 { op_size(i, 0) } else { 4 };
+        let addr = (0..i.op_count())
+            .any(|n| i.op_kind(n) == OpKind::Memory)
+            .then(|| if m == Lea { 0 } else { 1 })
+            .map(|_| {
+                if m == Lea {
+                    self.ea_offset(i)
+                } else {
+                    self.ea(i)
+                }
+            });
+        match m {
+            _ if vec_code(i.code()) => self.vec(i, addr),
+            _ if x87_code(i.code()) => self.x87(i, addr),
+            _ if is_sse(m) => self.sse(i, addr),
+            Mov => {
+                let v = self.read(i, 1, size, addr);
+                self.write(i, 0, size, addr, v);
+            }
+            Movzx | Movsx => {
+                let ss = op_size(i, 1);
+                let v = self.read(i, 1, ss, addr);
+                let v = if m == Movsx {
+                    let sh = 32 - ss as u32 * 8;
+                    let l = self.binc(Bin::Shl, v, sh);
+                    let s = self.binc(Bin::ShrS, l, sh);
+                    if size == 4 {
+                        s
+                    } else {
+                        self.binc(Bin::And, s, mask_of(size))
+                    }
+                } else {
+                    v
+                };
+                self.write(i, 0, size, addr, v);
+            }
+            Add | Sub | And | Or | Xor | Cmp | Test => {
+                let a = self.read(i, 0, size, addr);
+                let b = self.read(i, 1, size, addr);
+                let (op, kind) = match m {
+                    Add => (Bin::Add, Fk::Add),
+                    Sub | Cmp => (Bin::Sub, Fk::Sub),
+                    And | Test => (Bin::And, Fk::Logic),
+                    Or => (Bin::Or, Fk::Logic),
+                    _ => (Bin::Xor, Fk::Logic),
+                };
+                let r = self.bin(op, a, b);
+                let r = if size == 4 {
+                    r
+                } else {
+                    self.binc(Bin::And, r, mask_of(size))
+                };
+                if !matches!(m, Cmp | Test) {
+                    self.write(i, 0, size, addr, r);
+                }
+                self.set_pending(Pending {
+                    kind,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n: 0,
+                });
+            }
+            Inc | Dec => {
+                // CF is kept: whatever computes it now must be done first.
+                self.cur_flags();
+                self.pending = None;
+                let a = self.read(i, 0, size, addr);
+                let b = self.c(1);
+                let r = self.bin(if m == Inc { Bin::Add } else { Bin::Sub }, a, b);
+                let r = if size == 4 {
+                    r
+                } else {
+                    self.binc(Bin::And, r, mask_of(size))
+                };
+                self.write(i, 0, size, addr, r);
+                let kind = if m == Inc { Fk::Add } else { Fk::Sub };
+                self.set_pending(Pending {
+                    kind,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: true,
+                    c: 0,
+                    n: 0,
+                });
+            }
+            Not => {
+                let a = self.read(i, 0, size, addr);
+                let r = self.binc(Bin::Xor, a, mask_of(size));
+                self.write(i, 0, size, addr, r);
+            }
+            Neg => {
+                // 0 - a, with sub's flags (runtime ops/math.rs neg: CF is r != 0, OF a & r).
+                let b = self.read(i, 0, size, addr);
+                let a = self.c(0);
+                let r = self.bin(Bin::Sub, a, b);
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                self.set_pending(Pending {
+                    kind: Fk::Sub,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n: 0,
+                });
+            }
+            Adc | Sbb => {
+                let a = self.read(i, 0, size, addr);
+                let b = self.read(i, 1, size, addr);
+                let f = self.cur_flags();
+                let c = self.binc(Bin::And, f, CF);
+                let r = if m == Adc {
+                    let s = self.bin(Bin::Add, a, b);
+                    self.bin(Bin::Add, s, c)
+                } else {
+                    let z = self.bin(Bin::Add, b, c);
+                    self.bin(Bin::Sub, a, z)
+                };
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                self.set_pending(Pending {
+                    kind: if m == Adc { Fk::Adc } else { Fk::Sbb },
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                    c,
+                    n: 0,
+                });
+            }
+            Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
+                // A 32-bit operand by cl (supported()), so the count n = cl & 31 is below the
+                // width. Flags as runtime ops/shift.rs sets them (CF the last bit out; OF shl's
+                // top two operand bits, shr's top bit, sar's 0; SF, ZF, PF from the result; AF
+                // kept), computed at once and kept only when n != 0: a count of 0 changes nothing.
+                // Every shift count here is masked to 5 bits, so the LLVM backend's shifts stay
+                // defined at n = 0 too.
+                let a = self.read(i, 0, size, addr);
+                let cl = self.read(i, 1, 1, addr);
+                let n = self.binc(Bin::And, cl, 31);
+                let r = match m {
+                    Shr => self.bin(Bin::ShrU, a, n),
+                    Sar => self.bin(Bin::ShrS, a, n),
+                    _ => self.bin(Bin::Shl, a, n),
+                };
+                self.write(i, 0, size, addr, r);
+                let one = self.c(1);
+                let last = if matches!(m, Shr | Sar) {
+                    // Bit n-1.
+                    let k = self.bin(Bin::Sub, n, one);
+                    self.binc(Bin::And, k, 31)
+                } else {
+                    // Bit 32-n.
+                    let w = self.c(32);
+                    let k = self.bin(Bin::Sub, w, n);
+                    self.binc(Bin::And, k, 31)
+                };
+                let out = self.bin(Bin::ShrU, a, last);
+                let cf = self.binc(Bin::And, out, 1);
+                let of = match m {
+                    Shr => Some(self.binc(Bin::ShrU, a, 31)),
+                    Sar => None,
+                    _ => {
+                        let t1 = self.binc(Bin::ShrU, a, 31);
+                        let t2 = self.binc(Bin::ShrU, a, 30);
+                        let x = self.bin(Bin::Xor, t1, t2);
+                        Some(self.binc(Bin::And, x, 1))
+                    }
+                };
+                let zero = self.c(0);
+                let zf = self.bin(Bin::Eq, r, zero);
+                let sf = self.binc(Bin::ShrU, r, 31);
+                let lo = self.binc(Bin::And, r, 0xff);
+                let pc = self.emit(Op::Popcnt(lo));
+                let podd = self.binc(Bin::And, pc, 1);
+                let pf = self.emit(Op::Eqz(podd));
+                let mut nf = cf;
+                for (v, b) in [(pf, 2), (zf, 6), (sf, 7)] {
+                    let t = self.binc(Bin::Shl, v, b);
+                    nf = self.bin(Bin::Or, nf, t);
+                }
+                if let Some(of) = of {
+                    let t = self.binc(Bin::Shl, of, 11);
+                    nf = self.bin(Bin::Or, nf, t);
+                }
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let nf = self.bin(Bin::Or, kept, nf);
+                // all ones when n != 0, else 0: the new flags, or the old ones unchanged.
+                let nz = self.bin(Bin::Ne, n, zero);
+                let keep_new = self.bin(Bin::Sub, zero, nz);
+                let keep_old = self.binc(Bin::Xor, keep_new, u32::MAX);
+                let x = self.bin(Bin::And, nf, keep_new);
+                let y = self.bin(Bin::And, f, keep_old);
+                self.flags = Some(self.bin(Bin::Or, x, y));
+                self.pending = None;
+                self.applied = false;
+            }
+            Shl | Sal | Shr | Sar => {
+                // An immediate count, below the width (supported()); 0 changes nothing.
+                let n = (i.immediate8() & 31) as u32;
+                if n == 0 {
+                    return;
+                }
+                let a = self.read(i, 0, size, addr);
+                let (r, kind) = match m {
+                    Shr => (self.binc(Bin::ShrU, a, n), Fk::Shr),
+                    Sar => {
+                        let sh = 32 - size as u32 * 8;
+                        let l = self.binc(Bin::Shl, a, sh);
+                        (self.binc(Bin::ShrS, l, sh.wrapping_add(n)), Fk::Sar)
+                    }
+                    _ => (self.binc(Bin::Shl, a, n), Fk::Shl),
+                };
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                self.set_pending(Pending {
+                    kind,
+                    size,
+                    a,
+                    b: a,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n,
+                });
+            }
+            Rcr => {
+                // An immediate count n, 1 <= n < the width (supported()): the operand and CF
+                // rotated right as one width+1-bit value. Only CF and OF change, OF as the
+                // interpreter sets it for every count (runtime ops/shift.rs rcr: the result's top
+                // two bits differ).
+                let n = (i.immediate8() & 31) as u32;
+                let bits = size as u32 * 8;
+                let a = self.read(i, 0, size, addr);
+                let f = self.cur_flags();
+                let c = self.binc(Bin::And, f, CF);
+                let lo = self.binc(Bin::ShrU, a, n);
+                let top = self.binc(Bin::Shl, c, bits - n);
+                let mut r = self.bin(Bin::Or, lo, top);
+                if n >= 2 {
+                    // The bits rotated past CF (n = 1 rotates none: only CF wraps in).
+                    let wrap = self.binc(Bin::Shl, a, bits + 1 - n);
+                    r = self.bin(Bin::Or, r, wrap);
+                }
+                let r = self.mask(r, size);
+                self.write(i, 0, size, addr, r);
+                let out = self.binc(Bin::ShrU, a, n - 1);
+                let cf = self.binc(Bin::And, out, 1);
+                let r1 = self.binc(Bin::ShrU, r, bits - 1);
+                let r2 = self.binc(Bin::ShrU, r, bits - 2);
+                let x = self.bin(Bin::Xor, r1, r2);
+                let of = self.binc(Bin::And, x, 1);
+                let o = self.binc(Bin::Shl, of, 11);
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let f = self.bin(Bin::Or, kept, cf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
+            Imul => {
+                // The 2- and 3-operand forms (16 and 32 bits): CF = OF = signed overflow, the
+                // other flags kept (runtime ops/math.rs imul2_32, imul2_16).
+                let (x, y) = if i.op_count() == 3 {
+                    (self.read(i, 1, size, addr), self.read(i, 2, size, addr))
+                } else {
+                    (self.read(i, 0, size, addr), self.read(i, 1, size, addr))
+                };
+                let (lo, ovf) = if size == 4 {
+                    let lo = self.bin(Bin::Mul, x, y);
+                    let hi = self.bin(Bin::MulHS, x, y);
+                    let s = self.binc(Bin::ShrS, lo, 31);
+                    (lo, self.bin(Bin::Ne, hi, s))
+                } else {
+                    let sx = self.sext(x, size);
+                    let sy = self.sext(y, size);
+                    let p = self.bin(Bin::Mul, sx, sy);
+                    let lo = self.binc(Bin::And, p, 0xffff);
+                    let back = self.sext(lo, size);
+                    (lo, self.bin(Bin::Ne, p, back))
+                };
+                self.write(i, 0, size, addr, lo);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let o = self.binc(Bin::Shl, ovf, 11);
+                let f = self.bin(Bin::Or, kept, ovf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
+            Mul => {
+                // edx:eax = eax * src (dx:ax = ax * src, ax = al * src): CF = OF = the high
+                // half nonzero, the other flags kept (runtime interp_isa.rs Mul, ops/math.rs mul).
+                let y = self.read(i, 0, size, addr);
+                let hi = if size == 4 {
+                    let x = self.get_reg(Register::EAX);
+                    let lo = self.bin(Bin::Mul, x, y);
+                    let hi = self.bin(Bin::MulHU, x, y);
+                    self.set_reg(Register::EAX, lo);
+                    self.set_reg(Register::EDX, hi);
+                    hi
+                } else {
+                    let (r, bits) = if size == 2 {
+                        (Register::AX, 16)
+                    } else {
+                        (Register::AL, 8)
+                    };
+                    let x = self.get_reg(r);
+                    let p = self.bin(Bin::Mul, x, y);
+                    let hi = self.binc(Bin::ShrU, p, bits);
+                    if size == 2 {
+                        let lo = self.binc(Bin::And, p, 0xffff);
+                        self.set_reg(Register::AX, lo);
+                        self.set_reg(Register::DX, hi);
+                    } else {
+                        self.set_reg(Register::AX, p);
+                    }
+                    hi
+                };
+                let z = self.emit(Op::Eqz(hi));
+                let ovf = self.binc(Bin::Xor, z, 1);
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let o = self.binc(Bin::Shl, ovf, 11);
+                let f = self.bin(Bin::Or, kept, ovf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
+            Sete | Setne | Setg | Setge | Setl | Setle | Seta | Setae | Setb | Setbe | Sets
+            | Setns | Seto | Setno | Setp | Setnp => {
+                let v = self.cond(i.condition_code());
+                self.write(i, 0, 1, addr, v);
+            }
+            Cmove | Cmovne | Cmovb | Cmovae | Cmova | Cmovbe | Cmovs | Cmovns | Cmovl | Cmovge
+            | Cmovg | Cmovle | Cmovo | Cmovno | Cmovp | Cmovnp => {
+                // Registers only (supported()): the interpreter reads a memory source only
+                // when the condition holds.
+                let c = self.cond(i.condition_code());
+                let s = self.read(i, 1, size, addr);
+                let d = self.read(i, 0, size, addr);
+                let v = self.emit(Op::Select(c, s, d));
+                self.write(i, 0, size, addr, v);
+            }
+            Xchg => {
+                let (r0, r1) = (i.op0_register(), i.op1_register());
+                let a = self.get_reg(r0);
+                let b = self.get_reg(r1);
+                self.set_reg(r0, b);
+                self.set_reg(r1, a);
+            }
+            Leave => {
+                let ebp = self.reg32(Register::EBP);
+                let v = self.load(4, false, ebp);
+                let sp = self.binc(Bin::Add, ebp, 4);
+                self.set_reg32(Register::ESP, sp);
+                self.set_reg32(Register::EBP, v);
+            }
+            Cdq => {
+                let eax = self.reg32(Register::EAX);
+                let s = self.binc(Bin::ShrS, eax, 31);
+                self.set_reg32(Register::EDX, s);
+            }
+            Cwde => {
+                let eax = self.reg32(Register::EAX);
+                let s = self.sext(eax, 2);
+                self.set_reg32(Register::EAX, s);
+            }
+            // The interpreter's wait does nothing (no pending x87 exceptions).
+            Nop | Wait => {}
+            // DF is outside the pending computation's flags (CF PF ZF SF OF): the word it applies
+            // to is cleared or set, and the computation stays pending.
+            Cld | Std => {
+                let f = self.old_flags();
+                let f = if m == Cld {
+                    self.binc(Bin::And, f, !DF)
+                } else {
+                    self.binc(Bin::Or, f, DF)
+                };
+                self.flags = Some(f);
+            }
+            Lea => {
+                let a = addr.unwrap();
+                self.set_reg(i.op0_register(), a);
+            }
+            Push => {
+                let v = self.read(i, 0, 4, addr);
+                let esp = self.reg32(Register::ESP);
+                let sp = self.binc(Bin::Sub, esp, 4);
+                self.store(4, sp, v);
+                self.set_reg32(Register::ESP, sp);
+            }
+            Pop => {
+                let esp = self.reg32(Register::ESP);
+                let v = self.load(4, false, esp);
+                let sp = self.binc(Bin::Add, esp, 4);
+                self.set_reg32(Register::ESP, sp);
+                self.set_reg(i.op0_register(), v);
+            }
+            _ => unreachable!("supported() admits only these"),
+        }
+    }
+}
+
+/// Lower a formed region to the IR.
+pub fn lower(f: &Formed) -> (Region, Stats) {
+    let live = liveness(f);
+    let mut r = Region {
+        pc: f.pc,
+        blocks: Vec::with_capacity(f.blocks.len()),
+        slots: 0,
+        frames: f.frames.clone(),
+    };
+    let mut st = Stats::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut fe = Fe {
+            ops: Vec::new(),
+            regs: [None; 8],
+            flags: None,
+            pending: None,
+            applied: false,
+            from_state: false,
+            aff: HashMap::new(),
+            mem: Vec::new(),
+            stores: Vec::new(),
+            xmm: [None; 64],
+            xmm_used: 0,
+            f,
+            live: &live,
+            bi,
+            frame: b.frame,
+        };
+        let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
+        let body = match b.end {
+            End::Stop(_) => instrs,
+            _ => instrs.split_last().map_or(&[][..], |(_, rest)| rest),
+        };
+        for (k, i) in body.iter().enumerate() {
+            st.instrs += 1;
+            if supported(i) {
+                st.lowered += 1;
+                fe.lower(i);
+                fe.smc_exit(i, k as u32 + 1);
+            } else {
+                st.fallbacks += 1;
+                fe.fallback((b.from + k) as u32, k as u32 + 1);
+            }
+        }
+        if !matches!(b.end, End::Stop(_)) {
+            st.instrs += 1;
+            st.lowered += 1;
+        }
+        fe.terminate(b.end, instrs.last(), instrs.len() as u32);
+        st.xmm |= fe.xmm_used;
+        r.blocks.push(Block {
+            pc: b.pc,
+            ops: fe.ops,
+        });
+    }
+    st.ops = r.blocks.iter().map(|b| b.ops.len() as u32).sum();
+    (r, st)
+}
+
+/// Lowering statistics: guest instructions, lowered and fallbacks; IR ops.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub instrs: u32,
+    pub lowered: u32,
+    pub fallbacks: u32,
+    pub ops: u32,
+    /// The vector registers the lowered code uses (bit r: xmm r, bit 8 + r: mm r), in the state
+    /// struct (`ir::S_XMM`, `ir::S_MM`), and `X87_USED` for the x87 stack and control word
+    /// (`ir::S_FTOP`, `ir::S_ST`, `ir::S_FCW`): the host copies them in and out around the region
+    /// and its fallbacks.
+    pub xmm: u32,
+}
+
+/// Stats::xmm's bit for the x87 stack.
+pub const X87_USED: u32 = 1 << 16;
+
+/// A jump from `at` to `target` is a back edge (the interpreter's `body`: `t <= at`).
+fn is_back(target: u32, at: u32) -> bool {
+    target <= at
+}
+
+fn is_high_byte(r: Register) -> bool {
+    matches!(r, Register::AH | Register::CH | Register::DH | Register::BH)
+}
+
+fn mask_of(size: u8) -> u32 {
+    match size {
+        1 => 0xff,
+        2 => 0xffff,
+        _ => u32::MAX,
+    }
+}
+
+fn op_size(i: &Instruction, n: u32) -> u8 {
+    match i.op_kind(n) {
+        OpKind::Register => i.op_register(n).size() as u8,
+        OpKind::Memory => i.memory_size().size() as u8,
+        OpKind::Immediate8 => 1,
+        OpKind::Immediate16 | OpKind::Immediate8to16 => 2,
+        _ => 4,
+    }
+}
+
+/// Whether the front end lowers `i` (else it is a fallback).
+pub fn supported(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
+        return false;
+    }
+    // The memory forms take 2, 4 or 8 bytes, which mem_ok's address forms cover.
+    if x87_code(i.code()) {
+        return (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
+    }
+    let m = i.mnemonic();
+    let sse = is_sse(m) || vec_code(i.code());
+    // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
+    if m == Leave && i.code() != Code::Leaved {
+        return false;
+    }
+    if !matches!(
+        m,
+        Mov | Movzx
+            | Movsx
+            | Add
+            | Sub
+            | And
+            | Or
+            | Xor
+            | Cmp
+            | Test
+            | Inc
+            | Dec
+            | Lea
+            | Push
+            | Pop
+            | Not
+            | Neg
+            | Adc
+            | Sbb
+            | Shl
+            | Sal
+            | Shr
+            | Sar
+            | Rcr
+            | Imul
+            | Mul
+            | Xchg
+            | Leave
+            | Cdq
+            | Cwde
+            | Nop
+            | Wait
+            | Cld
+            | Std
+    ) && !is_setcc(m)
+        && !is_cmov(m)
+        && !sse
+    {
+        return false;
+    }
+    for n in 0..i.op_count() {
+        match i.op_kind(n) {
+            OpKind::Register => {
+                let r = i.op_register(n);
+                if !(r.is_gpr32()
+                    || r.is_gpr16()
+                    || r.is_gpr8()
+                    || sse && (r.is_xmm() || r.is_mm()))
+                {
+                    return false;
+                }
+            }
+            OpKind::Memory => {
+                if !mem_ok(i) {
+                    return false;
+                }
+                if !matches!(i.memory_size().size(), 1 | 2 | 4) && m != Lea && !sse {
+                    return false;
+                }
+            }
+            OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::NearBranch32 => {}
+            _ => return false,
+        }
+    }
+    match m {
+        // 32-bit pushes/pops of registers, immediates and memory (pop to memory: fallback).
+        Push => {
+            i.stack_pointer_increment() == -4
+                && !(i.op0_kind() == OpKind::Register && !i.op0_register().is_gpr32())
+        }
+        Pop => i.op0_kind() == OpKind::Register && i.op0_register().is_gpr32(),
+        Lea => i.op0_register().is_gpr32(),
+        Shl | Sal | Shr | Sar if i.op1_kind() == OpKind::Register => {
+            // By cl: 32-bit operands only (a count can then never reach the width).
+            i.op_count() == 2 && i.op1_register() == Register::CL && op_size(i, 0) == 4
+        }
+        Shl | Sal | Shr | Sar => {
+            let n = i.immediate8() as u32 & 31;
+            i.op_count() == 2
+                && i.op1_kind() == OpKind::Immediate8
+                && (n as usize) < op_size(i, 0) as usize * 8
+        }
+        // rcr by 0 changes nothing, flags included: lowered only from 1.
+        Rcr => {
+            let n = i.immediate8() as u32 & 31;
+            i.op_count() == 2
+                && i.op1_kind() == OpKind::Immediate8
+                && n >= 1
+                && (n as usize) < op_size(i, 0) as usize * 8
+        }
+        Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
+        Mul => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
+        // Its forms are the codes themselves.
+        _ if vec_code(i.code()) => true,
+        // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
+        _ if sse => {
+            i.op_count() == 2
+                && (0..2).all(|n| i.op_kind(n) != OpKind::Register || i.op_register(n).is_xmm())
+                && (0..2).all(|n| {
+                    i.op_kind(n) != OpKind::Memory
+                        || i.memory_size().size() == if is_sse_scalar(m) { 4 } else { 16 }
+                })
+        }
+        Xchg => i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register,
+        _ if is_cmov(m) => i.op1_kind() == OpKind::Register && op_size(i, 0) != 1,
+        _ => true,
+    }
+}
+
+/// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, packssdw and the truncating
+/// conversions from singles.
+fn vec_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Movd_mm_rm32
+            | Movd_rm32_mm
+            | Movd_xmm_rm32
+            | Movd_rm32_xmm
+            | Movq_mm_mmm64
+            | Movq_mmm64_mm
+            | Movq_xmm_xmmm64
+            | Movq_xmmm64_xmm
+            | Packssdw_mm_mmm64
+            | Cvttps2pi_mm_xmmm64
+            | Cvttss2si_r32_xmmm32
+    )
+}
+
+/// The x87 forms lowered (`Fe::x87`): fld, fst and fstp of singles, doubles and st(i); fild of
+/// 16-, 32- and 64-bit integers, fist/fistp of 16- and 32-bit ones, fistp of 64-bit ones; fxch
+/// st(i) (its DD C8+i and DF C8+i aliases too, which the interpreter runs as fxch); fldcw and
+/// fnstcw (fstcw decodes as wait, then fnstcw). Not the 80-bit forms, fisttp, nor fstp's
+/// aliases (DF D0+i, DF D8+i).
+fn x87_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Fld_m32fp
+            | Fld_m64fp
+            | Fld_sti
+            | Fst_m32fp
+            | Fst_m64fp
+            | Fstp_m32fp
+            | Fstp_m64fp
+            | Fst_sti
+            | Fstp_sti
+            | Fild_m16int
+            | Fild_m32int
+            | Fild_m64int
+            | Fist_m16int
+            | Fist_m32int
+            | Fistp_m16int
+            | Fistp_m32int
+            | Fistp_m64int
+            | Fxch_st0_sti
+            | Fxch_st0_sti_DDC8
+            | Fxch_st0_sti_DFC8
+            | Fldcw_m2byte
+            | Fnstcw_m2byte
+    )
+}
+
+/// The SSE instructions lowered: movss, the 128-bit moves and unpcklps (bits, no rounding),
+/// and the single-precision scalar arithmetic (`Bin::FAdd`..).
+fn is_sse(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Movaps | Movups | Movdqa | Movdqu | Unpcklps) || is_sse_scalar(m)
+}
+
+fn is_sse_scalar(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Movss | Addss | Subss | Mulss)
+}
+
+fn is_setcc(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Sete | Setne
+            | Setg
+            | Setge
+            | Setl
+            | Setle
+            | Seta
+            | Setae
+            | Setb
+            | Setbe
+            | Sets
+            | Setns
+            | Seto
+            | Setno
+            | Setp
+            | Setnp
+    )
+}
+
+fn is_cmov(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        m,
+        Cmove
+            | Cmovne
+            | Cmovb
+            | Cmovae
+            | Cmova
+            | Cmovbe
+            | Cmovs
+            | Cmovns
+            | Cmovl
+            | Cmovge
+            | Cmovg
+            | Cmovle
+            | Cmovo
+            | Cmovno
+            | Cmovp
+            | Cmovnp
+    )
+}

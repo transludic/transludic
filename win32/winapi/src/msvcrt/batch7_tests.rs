@@ -404,7 +404,7 @@ fn threads_and_time_names() {
             (p(&ctx, 0) > t && p(&ctx, 42) > p(&ctx, 0)) as i32
         ));
         // Wine: the strings follow the struct (sizeof(__lc_time_data)'s data[]).
-        assert_eq!(p(&ctx, 0), t + super::locale::TIME_SIZE);
+        assert_eq!(p(&ctx, 0), t + super::locale::td::size(4));
         free(&mut ctx, t);
 
         wine(&format!(

@@ -23,9 +23,9 @@
 //! Wine: dlls/kernelbase/locale.c FormatMessageA, FormatMessageW, get_message;
 //! dlls/ntdll/rtlstr.c RtlFormatMessageEx, add_format, get_arg. Inserts (%1!d! ...) are
 //! printed by msvcrt's printf engine (msvcrt/printf.rs), as Wine prints them with
-//! _snwprintf_s. Where we do less than Wine: there is no system message table
-//! (FORMAT_MESSAGE_FROM_SYSTEM finds no message, faked!), and a message table's language
-//! isn't matched (the first one found).
+//! _snwprintf_s. Where we do less than Wine: the system message table (sysmsg.rs) carries only
+//! some ids, in English (FORMAT_MESSAGE_FROM_SYSTEM finds no other message, faked!), and a
+//! message table's language isn't matched (the first one found).
 
 use runtime::Context;
 
@@ -84,7 +84,13 @@ impl ArgSource {
                 (ctx.memory.read::<u32>(at) as u64, 4)
             };
             self.list = Some(at.wrapping_add(step));
-            self.fetched.push(v);
+            // arglist[last++] = v: `last` can have been moved back (a '*' width), so the
+            // value goes at `last`, not after everything fetched so far.
+            if let Some(slot) = self.fetched.get_mut(self.last) {
+                *slot = v;
+            } else {
+                self.fetched.push(v);
+            }
             self.last = self.last.saturating_add(1);
         }
         nr.checked_sub(1)
@@ -511,9 +517,13 @@ fn get_message(
         }
     }
     if flags & FORMAT_MESSAGE_FROM_SYSTEM != 0 {
+        // The table and its lookup are this project's (sysmsg.rs, Apache-2.0).
+        if let Some(text) = super::sysmsg::system_message(id) {
+            return Ok(text.encode_utf16().collect());
+        }
         crate::faked::faked!(
             "kernel32",
-            "FormatMessage FROM_SYSTEM: no system message table (ERROR_MR_MID_NOT_FOUND)"
+            "FormatMessage FROM_SYSTEM: message id not in the system table (ERROR_MR_MID_NOT_FOUND)"
         );
         err = ERROR_MR_MID_NOT_FOUND;
     }
@@ -541,6 +551,24 @@ fn arg_source(ctx: &Context, flags: u32, args: u32, force_array: bool) -> ArgSou
         last: 0,
         fetched: Vec::new(),
         long_mode,
+    }
+}
+
+/// Store a va_list's advanced position back through `args` (the caller's va_list*): Wine's
+/// RtlFormatMessage reads its inserts with va_arg on the caller's own va_list, so the arguments
+/// it got through stay eaten (Wine: dlls/ntdll/rtlstr.c get_arg; kernel32/tests/format_msg.c
+/// test_message_arg_eaten). An argument array or a copied va_list (ALLOCATE_BUFFER) isn't moved,
+/// nor is a va_list nothing was read from (every read advances it and is kept in `fetched`).
+fn write_back_list(ctx: &mut Context, args: u32, src: &ArgSource) {
+    if let Some(pos) = src.list
+        && args != 0
+        && !src.fetched.is_empty()
+    {
+        if src.long_mode {
+            ctx.memory.write::<u64>(args, pos as u64);
+        } else {
+            ctx.memory.write::<u32>(args, pos);
+        }
     }
 }
 
@@ -606,6 +634,7 @@ pub fn FormatMessageA(
         &mut args,
         32768, // 65536 bytes
     );
+    write_back_list(ctx, Arguments, &args);
     match r {
         Err(Fail::Overflow) => {
             set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -683,18 +712,20 @@ pub fn FormatMessageW(
         }
     } else {
         let mut args = arg_source(ctx, dwFlags, Arguments, false);
-        format_message(ctx, &src, width, ignore, false, &mut args, nSize as usize)
+        let out = format_message(ctx, &src, width, ignore, false, &mut args, nSize as usize);
+        write_back_list(ctx, Arguments, &args);
+        out
     };
     match r {
         Err(Fail::Overflow) => {
             if !allocate {
-                // What fit is in the buffer, cut by a nul in its last unit.
+                // What fit is in the buffer, and buffer[size - 1] = 0 even when nothing did
+                // (Wine: FormatMessageW; format_msg.c test_message_arg_eaten).
                 let n = result.len().min(nSize as usize);
-                let mut part = result.get(..n).unwrap_or_default().to_vec();
-                if let Some(last) = part.last_mut() {
-                    *last = 0;
+                write_units(ctx, lpBuffer, result.get(..n).unwrap_or_default());
+                if let Some(last) = nSize.checked_sub(1) {
+                    write_units(ctx, lpBuffer.wrapping_add(last.wrapping_mul(2)), &[0]);
                 }
-                write_units(ctx, lpBuffer, &part);
             }
             set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return 0;

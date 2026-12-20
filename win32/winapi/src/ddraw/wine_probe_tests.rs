@@ -1129,7 +1129,7 @@ fn failed_set_clip_list_leaves_none() {
     );
 }
 
-// provenance: wine-data dlls/ddraw/tests/ddraw2.c create_device (LGPL-2.1-or-later)
+// provenance: wine-data dlls/ddraw/tests/ddraw2.c create_device
 /// A Z buffer attaches to a 3D device surface through IDirectDrawSurface (ported from Wine's
 /// dlls/ddraw/tests/ddraw2.c create_device: "Failed to attach depth buffer"), as
 /// ddraw_surface4_AddAttachedSurface's PRIMARYSURFACE|3DDEVICE + ZBUFFER arm allows; an
@@ -1210,7 +1210,10 @@ fn short_palette_on_8_bit_surface() {
             let (surf, _) = crate::ddraw::ddraw::surface_of(s).unwrap();
             let addr = surf.borrow_mut().lock(&mut ctx.memory);
             let surf = surf.borrow();
-            crate::guest::write_bytes(&mut ctx.memory, addr, &[1, 200, 3, 255]);
+            // Row by row: a system-memory surface's pitch is a multiple of 8 bytes (issue 1578).
+            let stride = surf.stride();
+            crate::guest::write_bytes(&mut ctx.memory, addr, &[1, 200]);
+            crate::guest::write_bytes(&mut ctx.memory, addr + stride, &[3, 255]);
             let rgba = surf.to_rgba(&ctx.memory, &surf.palette).unwrap();
             // Entry 1; 200 past the end (wined3d's zeroed table); entry 3; 255, white without
             // DDPCAPS_ALLOW256 whatever the palette's size (wined3d_palette_set_entries).
@@ -1285,9 +1288,8 @@ fn cube_map_faces_as_wine() {
     });
 }
 
-// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface,
-// ddraw_surface_delete_attached_surface, ddraw_surface_cleanup (the release counts are read from
-// Wine's source; the caps are test_surface_attachment's)
+// provenance: clean (values recorded by running tools/wineprobe/ddraw_flip.c under Wine 12: the
+// caps 0x30/0x14/0x10, SURFACEALREADYATTACHED, SURFACENOTATTACHED, b's references 2 then 1)
 /// A flip chain built with AddAttachedSurface from IDirectDraw surfaces, step by step as Wine's
 /// dlls/ddraw/surface.c ddraw_surface_attach_surface, ddraw_surface_delete_attached_surface and
 /// ddraw_surface_cleanup do it (ddraw1.c test_surface_attachment checks the same caps): the
@@ -1361,7 +1363,7 @@ fn explicit_flip_chain_as_wine() {
     );
 }
 
-// provenance: wine-data dlls/ddraw/tests/ddraw1.c test_surface_attachment (LGPL-2.1-or-later)
+// provenance: wine-data dlls/ddraw/tests/ddraw1.c test_surface_attachment
 /// Wine's ddraw1.c test_surface_attachment, the flip-chain part (lines 6365-6495): explicit
 /// back buffers added to and deleted from a COMPLEX|FLIP primary's chain, with the caps and
 /// back buffer counts Wine expects (issue 617).
@@ -1488,9 +1490,8 @@ fn primary_flip_chain_attachment_as_wine() {
     );
 }
 
-// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_create (is_flip_chain_start, line
-// 7134), ddraw_surface_delete_attached_surface (2290-2294): values read from Wine's source until
-// tools/wineprobe/ddraw_flip.c is recorded under Wine 12
+// provenance: clean (values recorded by running tools/wineprobe/ddraw_flip.c under Wine 12:
+// Delete.last_front 0x88760014, front.caps 0x8238 count 2, Flip 0)
 /// A CreateSurface flip chain's front is its start (Wine's is_flip_chain_start, issue 689):
 /// DeleteAttachedSurface of the front from the last back buffer is refused and changes
 /// nothing; over-releasing the last back buffer ends (no endless detach loop).

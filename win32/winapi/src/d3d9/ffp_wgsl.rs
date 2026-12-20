@@ -14,7 +14,7 @@
 //! ffp.rs (same keys, same math), with the conventions of wgsl.rs (constants from the frame's
 //! storage buffer at the draw's bases, textures in group 1, no y flip).
 
-use super::ffp::{PsKey, Stage, VsKey, attr, ta, top};
+use super::ffp::{PsKey, VsKey, attr, ta, top};
 use super::wgsl;
 use std::fmt::Write;
 
@@ -62,6 +62,19 @@ pub mod ps {
     /// The samplers' array layers (wgsl::layer).
     pub const LAYERS: u32 = 28;
     pub const SIZE: u32 = 32;
+    /// The colour key's low and high bounds (PsKey::color_key; State::color_key), after the
+    /// block: only a keyed shader's block is longer (SIZE_KEYED), the others keep SIZE.
+    pub const COLORKEY: u32 = 32;
+    pub const SIZE_KEYED: u32 = 34;
+}
+
+/// The size of a key's pixel constant block (vec4s).
+pub fn ps_size(k: &PsKey) -> u32 {
+    if k.color_key {
+        ps::SIZE_KEYED
+    } else {
+        ps::SIZE
+    }
 }
 
 /// The vertex attributes a draw provides, by fixed-function location (ffp::attr): which are
@@ -177,11 +190,16 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         let _ = writeln!(
             s,
             "    var ec_pos = vec4f(a_pos.xyz, 1.0);
+    let d3d_ez = a_pos.z;
     let w = select(1.0 / a_pos.w, 1.0, a_pos.w == 0.0);
     let scr = {sc};
-    let clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;
-    o.pos = d3d_fixup(clip, {pf});"
+    var clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;"
         );
+        // Without a depth test, z is clamped into the depth range (ffp.rs VsKey::rhw_flat_z).
+        if k.rhw_flat_z {
+            s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
+        }
+        let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {
         let _ = writeln!(
             s,
@@ -195,7 +213,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
         // (gl_ClipDistance[i] = dot(ec_pos, clip_planes[i]))
         s.push_str(&wgsl::clip_distances(clip, "ec_pos", |n| c(vs::CLIP + n)));
-        s.push_str("    ec_pos = ec_pos / ec_pos.w;\n");
+        s.push_str("    let d3d_ez = ec_pos.z;\n    ec_pos = ec_pos / ec_pos.w;\n");
     }
     s.push_str("    var normal = vec3f(0.0);\n");
     if k.normal && !k.rhw {
@@ -253,9 +271,14 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                     );
                 }
                 if k.specular_enable {
+                    let power0 = if k.legacy_lighting {
+                        format!(" && {power} > 0.0")
+                    } else {
+                        String::new()
+                    };
                     let _ = writeln!(
                         s,
-                        "        if (dot(dir, normal) > 0.0 && t > 0.0) {{ specular += pow(t, {power}) * {ls} * att; }}"
+                        "        if (dot(dir, normal) > 0.0 && t > 0.0{power0}) {{ specular += pow(t, {power}) * {ls} * att; }}"
                     );
                 }
             };
@@ -270,15 +293,40 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
                     }
                     s.push_str("    }\n");
                 }
+                4 => {
+                    // D3DLIGHT_PARALLELPOINT, as ffp.rs.
+                    let _ = writeln!(
+                        s,
+                        "    {{ ambient += {la}.xyz; att = 1.0; dir = ffp_normalize({lp}.xyz);"
+                    );
+                    if k.normal {
+                        footer(&mut s);
+                    }
+                    s.push_str("    }\n");
+                }
                 _ => {
                     let _ = writeln!(
                         s,
                         "    dir = {lp}.xyz - ec_pos.xyz;
-    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;
-    if (dst.y <= {lt}.x) {{
+    dst.z = dot(dir, dir); dst.y = sqrt(dst.z); dst.x = 1.0;"
+                    );
+                    if k.legacy_lighting {
+                        // As ffp.rs: Wine's legacy (ddraw before 7) attenuation.
+                        let _ = writeln!(
+                            s,
+                            "    dst.y = ({lt}.x - dst.y) / {lt}.x; dst.z = dst.y * dst.y;
+    if (dst.y > 0.0) {{
+        dir = ffp_normalize(dir);
+        att = dot(dst, {lt}.yzw);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            s,
+                            "    if (dst.y <= {lt}.x) {{
         dir = ffp_normalize(dir);
         att = 1.0 / dot(dst, {lt}.yzw);"
-                    );
+                        );
+                    }
                     if ty == 2 {
                         let _ = writeln!(
                             s,
@@ -311,7 +359,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     // provenance: wine-port dlls/wined3d/glsl_shader.c texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
-    // provenance-end
+        // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4f(normal, 1.0)".to_string(),
@@ -353,7 +401,8 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let depth = if k.range_fog {
         "length(ec_pos.xyz)"
     } else {
-        "abs(ec_pos.z)"
+        // The eye z before the divide by w (ffp.rs, d3d9 visual.c test_fog).
+        "abs(d3d_ez)"
     };
     match k.fog {
         1 => {
@@ -472,26 +521,12 @@ fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 
     }
 }
 
-fn uses_texture(st: &Stage) -> bool {
-    let any = |args: [u8; 3]| args.iter().any(|&a| a & ta::SELECTMASK == ta::TEXTURE);
-    any(st.carg)
-        || any(st.aarg)
-        || matches!(
-            st.cop,
-            top::BLENDTEXTUREALPHA
-                | top::BLENDTEXTUREALPHAPM
-                | top::BUMPENVMAP
-                | top::BUMPENVMAPLUMINANCE
-        )
-        || matches!(st.aop, top::BLENDTEXTUREALPHA | top::BLENDTEXTUREALPHAPM)
-}
-
 /// The stages whose texture the fragment shader samples (bit per stage).
 pub fn samplers(k: &PsKey) -> u16 {
     let n = (k.count as usize).min(8);
     let mut m = 0;
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if uses_texture(st) {
+        if super::ffp::samples(k, i, st) {
             m |= 1 << i;
         }
     }
@@ -519,7 +554,7 @@ pub fn fragment(k: &PsKey) -> String {
     s.push_str(wgsl::PS_INPUTS);
     s.push_str("    var ret = d3d_c0;\n    var temp_reg = vec4f(0.0);\n    var arg0 = vec4f(0.0);\n    var arg1 = vec4f(0.0);\n    var arg2 = vec4f(0.0);\n");
     for (i, st) in k.stages[..n].iter().enumerate() {
-        if !uses_texture(st) {
+        if !super::ffp::samples(k, i, st) {
             let _ = writeln!(s, "    var tex{i} = vec4f(1.0);");
             continue;
         }
@@ -560,6 +595,14 @@ pub fn fragment(k: &PsKey) -> String {
             );
         }
     }
+    if k.color_key && n > 0 {
+        // Wine: shader_glsl_generate_colour_key_test (low and high carry the half-step slop).
+        let (lo, hi) = (p(ps::COLORKEY), p(ps::COLORKEY + 1));
+        let _ = writeln!(
+            s,
+            "    if (all(tex0 >= {lo}) && all(tex0 < {hi})) {{ discard; }}"
+        );
+    }
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {
             break;
@@ -587,6 +630,7 @@ pub fn fragment(k: &PsKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::d3d9::ffp::Stage;
 
     fn save(name: &str, s: &str) {
         if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {

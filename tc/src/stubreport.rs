@@ -187,7 +187,7 @@ struct Mod {
     imports: Vec<Imp>,
     /// GetProcAddress names at call sites: (site, name, and for `call reg` the block and the
     /// register, which must hold GetProcAddress: loaded from its slot in the same function).
-    gpa_sites: Vec<(u32, String, Option<(u32, Register)>)>,
+    gpa_sites: Vec<GpaSite>,
     /// Blocks loading GetProcAddress's IAT slot into a register.
     gpa_loads: Vec<(u32, Register)>,
     /// Strings in the module that are names of functions winapi has.
@@ -258,14 +258,70 @@ fn guid_status(name: &str) -> (&'static str, usize, usize) {
     if r.0 == "missing"
         && let Some(bare) = iface.strip_suffix('A').or_else(|| iface.strip_suffix('W'))
     {
-        return iface_status(bare);
+        let r = iface_status(bare);
+        if r.0 != "missing" {
+            return r;
+        }
+    }
+    // An interface winapi hands out as another's object, whose vtable begins with its methods
+    // (issue 1140): scored on that prefix.
+    if r.0 == "missing"
+        && let Some(&(_, dll, by, count)) = SERVED_BY.iter().find(|(i, ..)| *i == iface)
+    {
+        return prefix_status(dll, by, count);
     }
     r
 }
 
+/// Interfaces winapi answers QueryInterface for with an object of another interface whose
+/// vtable begins with all of their methods: (interface, the serving object's DLL and
+/// interface, the interface's method count with IUnknown's, from dinput.h). A program
+/// translated whole gets dinput8.rs's IDirectInputDevice8 for every device (dinput.rs
+/// IDirectInputDevice::new), whose QueryInterface lists 2A and 7A. 2W and 7W aren't listed
+/// (it would hand the A object out for them): they stay missing.
+const SERVED_BY: &[(&str, &str, &str, usize)] = &[
+    ("IDirectInputDevice2A", "dinput8", "IDirectInputDevice8", 27),
+    ("IDirectInputDevice7A", "dinput8", "IDirectInputDevice8", 29),
+];
+
+/// The status of the first `count` methods (IUnknown's included) of `dll`'s `iface`, in vtable
+/// order (winapi's DYNAMIC_EXPORTS).
+fn prefix_status(dll: &str, iface: &str, count: usize) -> (&'static str, usize, usize) {
+    let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
+    let Some((_, order)) = interfaces(dll).into_iter().find(|(i, _)| i == iface) else {
+        return ("missing", 0, 0);
+    };
+    let own: Vec<&String> = order.iter().filter(|m| !unknown(m)).collect();
+    let want = count.saturating_sub(3);
+    if own.len() < want {
+        return ("missing", 0, 0);
+    }
+    let bad = own[..want]
+        .iter()
+        .filter(|m| {
+            let key = format!("{dll}::{iface}::{m}");
+            winapi::EXPORT_KINDS
+                .iter()
+                .any(|(k, kind)| *k == key && *kind != 0)
+        })
+        .count();
+    (status_of(want, bad), want, bad)
+}
+
+fn status_of(methods: usize, bad: usize) -> &'static str {
+    match (methods, bad) {
+        (0, _) => "missing",
+        (m, b) if b == m => "stub",
+        (_, 0) => "implemented",
+        _ => "partial",
+    }
+}
+
 fn iface_status(iface: &str) -> (&'static str, usize, usize) {
     let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
-    let (mut methods, mut bad) = (0, 0);
+    // Each method once: dinput's IDirectInputDevice is both exported (EXPORT_KINDS) and listed
+    // in its VTABLES.
+    let mut methods: HashMap<&str, bool> = HashMap::new();
     for (key, kind) in winapi::EXPORT_KINDS {
         let mut parts = key.split("::");
         if let (Some(_), Some(i), Some(m), None) =
@@ -273,24 +329,18 @@ fn iface_status(iface: &str) -> (&'static str, usize, usize) {
             && i == iface
             && !unknown(m)
         {
-            methods += 1;
-            if *kind != 0 {
-                bad += 1;
-            }
+            *methods.entry(m).or_default() |= *kind != 0;
         }
     }
     for (i, ms) in winapi::dinput::VTABLES.iter() {
         if *i == iface {
-            methods += ms.iter().filter(|m| !unknown(m)).count();
+            for m in ms.iter().filter(|m| !unknown(m)) {
+                methods.entry(m).or_default();
+            }
         }
     }
-    let status = match (methods, bad) {
-        (0, _) => "missing",
-        (m, b) if b == m => "stub",
-        (_, 0) => "implemented",
-        _ => "partial",
-    };
-    (status, methods, bad)
+    let bad = methods.values().filter(|&&b| b).count();
+    (status_of(methods.len(), bad), methods.len(), bad)
 }
 
 /// A known GUID in a module's image: its index in KNOWN, address, and the code addresses that
@@ -316,6 +366,66 @@ fn own_qi(text: &[u8], ofs: usize) -> bool {
     near(24, &[0xf3, 0xa7]) && near(64, &[0x02, 0x40, 0x00, 0x80])
 }
 
+/// The places in the code section `text` (at `start`) that refer to a GUID whose address is
+/// in `at` (address -> index): (site, index, whether it is the program's own QueryInterface,
+/// own_qi). A reference is an operand of a decoded instruction (`push offset IID_x`, `mov
+/// eax, offset`, `[IID_x]`), at the instruction's address; or a word at any offset in bytes
+/// no decoded instruction covers (undecoded code, data in the code section). Bytes that merely spell the address
+/// across instructions aren't one (issue 1139: Thief's CRT `mov edx,[esp+10h]; mov bl,[ebp]`
+/// spelled CLSID_DirectInput's).
+fn guid_sites<'a>(
+    text: &[u8],
+    start: u32,
+    instrs: impl Iterator<Item = &'a iced_x86::Instruction>,
+    at: &HashMap<u32, usize>,
+) -> Vec<(u32, usize, bool)> {
+    let mut covered = vec![false; text.len()];
+    let mut out = Vec::new();
+    for x in instrs {
+        let Some(ofs) = x.ip32().checked_sub(start).map(|o| o as usize) else {
+            continue;
+        };
+        if ofs >= text.len() {
+            continue;
+        }
+        let end = (ofs + x.len()).min(text.len());
+        covered[ofs..end].fill(true);
+        let mut vals = Vec::new();
+        if (0..x.op_count()).any(|k| x.op_kind(k) == OpKind::Memory) {
+            vals.push(x.memory_displacement32());
+        }
+        for k in 0..x.op_count() {
+            if matches!(x.op_kind(k), OpKind::Immediate32 | OpKind::Immediate32to64) {
+                vals.push(x.immediate32());
+            }
+        }
+        for v in vals {
+            if let Some(&i) = at.get(&v) {
+                // own_qi's windows start at the operand, as the byte scan's did.
+                let opnd = text[ofs..end]
+                    .windows(4)
+                    .position(|w| w == v.to_le_bytes())
+                    .map_or(ofs, |p| ofs + p);
+                out.push((x.ip32(), i, own_qi(text, opnd)));
+            }
+        }
+    }
+    // Bytes no decoded instruction covers (code gather didn't reach, data in the code
+    // section): every offset, as the byte scan was; their sites have no block, so no tier.
+    for ofs in 0..text.len().saturating_sub(3) {
+        if covered[ofs..ofs + 4].iter().any(|&c| c) {
+            continue;
+        }
+        let v = u32::from_le_bytes([text[ofs], text[ofs + 1], text[ofs + 2], text[ofs + 3]]);
+        if let Some(&i) = at.get(&v) {
+            out.push((start + ofs as u32, i, own_qi(text, ofs)));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// COM factories: (DLL the program gets it from, factory function or class id, winapi DLL of
 /// the interfaces it hands out).
 const FACTORIES: &[(&str, &str, &str)] = &[
@@ -332,7 +442,10 @@ const FACTORIES: &[(&str, &str, &str)] = &[
     ("dinput8", "CLSID_DirectInput8", "dinput8"),
     ("dinput", "DirectInputCreateA", "dinput"),
     ("dinput", "DirectInputCreateW", "dinput"),
-    ("dinput", "DirectInputCreateEx", "dinput"),
+    ("dinput", "DirectInputCreateEx", "dinput7"),
+    // With the "dynamic dinput7" opt-in, DirectInputCreateA hands out dinput7's object too
+    // (only counted for layouts that opt in, below).
+    ("dinput", "DirectInputCreateA", "dinput7"),
     ("dinput", "CLSID_DirectInput", "dinput"),
     ("d3dx9_27", "D3DXCreateEffect", "d3dx9_27"),
     ("d3dx9_27", "D3DXCreateEffectFromFileA", "d3dx9_27"),
@@ -343,29 +456,57 @@ const FACTORIES: &[(&str, &str, &str)] = &[
 
 /// The COM interfaces winapi implements for a DLL: (interface, methods in vtable order).
 fn interfaces(dll: &str) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    let mut add = |iface: &str, method: &str| match out.iter_mut().find(|(i, _)| i == iface) {
-        Some((_, v)) => v.push(method.to_string()),
-        None => out.push((iface.to_string(), vec![method.to_string()])),
+    interfaces_owned(dll)
+        .into_iter()
+        .map(|(iface, _, methods)| (iface, methods))
+        .collect()
+}
+
+/// `dll`'s interfaces as `interfaces`, each with the DLL whose exports hold its methods (the
+/// key prefix of its EXPORT_KINDS rows): dinput7's object makes DirectInput 8's devices, whose
+/// methods are dinput8's (review of dinput7-fixes cb086865: classified as dinput7's, every
+/// device method was reported missing).
+fn interfaces_owned(dll: &str) -> Vec<(String, &'static str, Vec<String>)> {
+    let mut out: Vec<(String, &'static str, Vec<String>)> = Vec::new();
+    let mut add = |iface: &str, owner: &'static str, method: &str| match out
+        .iter_mut()
+        .find(|(i, o, _)| i == iface && *o == owner)
+    {
+        Some((_, _, v)) => v.push(method.to_string()),
+        None => out.push((iface.to_string(), owner, vec![method.to_string()])),
     };
     for (d, funcs) in winapi::DYNAMIC_EXPORTS {
-        if *d != dll {
+        // dinput7's object makes DirectInput 8's devices (IDirectInputDevice8, under "dinput8").
+        let devices_of_dinput7 = dll == "dinput7" && *d == "dinput8";
+        if *d != dll && !devices_of_dinput7 {
             continue;
         }
         for f in funcs.iter() {
             if let Some((iface, method)) = f.split_once("::") {
-                add(iface, method);
+                if devices_of_dinput7 && iface != "IDirectInputDevice8" {
+                    continue;
+                }
+                add(iface, d, method);
             }
         }
     }
     if dll == "dinput" {
         for (iface, methods) in winapi::dinput::VTABLES.iter() {
             for m in methods.iter() {
-                add(iface, m);
+                add(iface, "dinput", m);
             }
         }
     }
     out
+}
+
+/// Whether a layout's DirectInputCreateA hands out dinput7's object, as winapi's
+/// dinput7::opted_in at run time: dinput7's methods and dinput8's device methods both have
+/// addresses ("dynamic dinput7" and "dynamic dinput8"; review of dinput7-fixes cb086865).
+fn dinput7_opted_in(dynamic: &[String]) -> bool {
+    ["dinput7", "dinput8"]
+        .iter()
+        .all(|d| dynamic.iter().any(|x| x == d))
 }
 
 /// The file name translate_program.sh gives a module's entries file: `<stem>.entries` beside
@@ -386,6 +527,131 @@ fn entries_path(layout_path: &str, file: &str) -> std::path::PathBuf {
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .join(format!("{stem}.entries"))
+}
+
+/// The values a block pushes, as far as they are known, to read GetProcAddress's name argument
+/// (pushed first of its two). A `push reg` pushes the constant last moved into it, else 0.
+#[derive(Default)]
+struct PushTrack {
+    pushes: Vec<u32>,
+    consts: HashMap<Register, u32>,
+}
+
+impl PushTrack {
+    /// One instruction; `callee` is the import a `call [IAT slot]` goes through.
+    fn step(&mut self, x: &iced_x86::Instruction, callee: Option<(&str, &str)>) {
+        match x.mnemonic() {
+            Mnemonic::Push if x.op0_kind() == OpKind::Immediate32 => {
+                self.pushes.push(x.immediate32())
+            }
+            Mnemonic::Push if x.op0_kind() == OpKind::Immediate8to32 => {
+                self.pushes.push(x.immediate8to32() as u32)
+            }
+            Mnemonic::Push if x.op0_kind() == OpKind::Register => self
+                .pushes
+                .push(self.consts.get(&x.op0_register()).copied().unwrap_or(0)),
+            Mnemonic::Push => self.pushes.push(0),
+            Mnemonic::Mov
+                if x.op0_kind() == OpKind::Register && x.op1_kind() == OpKind::Immediate32 =>
+            {
+                self.consts.insert(x.op0_register(), x.immediate32());
+            }
+            Mnemonic::Mov | Mnemonic::Lea if x.op0_kind() == OpKind::Register => {
+                self.consts.remove(&x.op0_register());
+            }
+            _ => {}
+        }
+        // A call in the block takes its own arguments off the stack: `push name; push "kernel32";
+        // call [GetModuleHandleA]; push eax; call [GetProcAddress]` (issue 2162). Only calls whose
+        // stack effect is known pop; the others leave the pushes as they were.
+        if matches!(
+            x.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) && let Some((dll, func)) = callee
+        {
+            let n = stdcall_pops(dll, func);
+            self.pushes.truncate(self.pushes.len().saturating_sub(n));
+        }
+    }
+
+    /// GetProcAddress's name: the second-to-last push.
+    fn gpa_name(&self) -> Option<u32> {
+        let n = self.pushes.len().checked_sub(2)?;
+        self.pushes.get(n).copied()
+    }
+
+    fn clear(&mut self) {
+        self.pushes.clear();
+    }
+}
+
+/// How many pushed arguments a stdcall import between a GetProcAddress call's pushes takes off
+/// the stack: the one-argument module getters that yield its hModule. 0 for any other.
+fn stdcall_pops(dll: &str, func: &str) -> usize {
+    match (dll, func) {
+        ("kernel32", "GetModuleHandleA" | "GetModuleHandleW" | "LoadLibraryA" | "LoadLibraryW") => {
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// A GetProcAddress call site: (call address, the name or "ordinal<n>", the block and register
+/// it calls through when that is a register loaded from GetProcAddress's IAT slot).
+type GpaSite = (u32, String, Option<(u32, Register)>);
+
+/// What a module's GetProcAddress call sites are read with: its IAT slots and imports, which of
+/// them is GetProcAddress, and the registers loaded from its slot anywhere in the module.
+struct GpaScan<'a> {
+    iat: &'a HashMap<u32, usize>,
+    imports: &'a [Imp],
+    gpa: &'a HashSet<usize>,
+    gpa_regs: &'a HashSet<Register>,
+}
+
+impl GpaScan<'_> {
+    /// The import a `call [IAT slot]` or another instruction's memory operand names.
+    fn import_at(&self, x: &iced_x86::Instruction) -> Option<(&str, &str)> {
+        abs_mem(x)
+            .and_then(|a| self.iat.get(&a))
+            .and_then(|&k| self.imports.get(k))
+            .map(|i| (i.dll.as_str(), i.func.as_str()))
+    }
+
+    /// The GetProcAddress calls in the block at `block` and the names they look up, read from
+    /// the block's pushes (`name_at` reads a pushed name's string).
+    fn sites<'i>(
+        &self,
+        block: u32,
+        code: impl IntoIterator<Item = &'i iced_x86::Instruction>,
+        name_at: impl Fn(u32) -> Option<String>,
+    ) -> Vec<GpaSite> {
+        let mut sites = Vec::new();
+        let mut pushes = PushTrack::default();
+        for x in code {
+            let indirect_call = x.flow_control() == FlowControl::IndirectCall;
+            let via_slot = indirect_call
+                && abs_mem(x)
+                    .is_some_and(|a| self.iat.get(&a).is_some_and(|k| self.gpa.contains(k)));
+            let via_reg = (indirect_call
+                && x.op0_kind() == OpKind::Register
+                && self.gpa_regs.contains(&x.op0_register()))
+            .then(|| (block, x.op0_register()));
+            // GetProcAddress(hModule, lpProcName): the name is pushed first.
+            pushes.step(x, self.import_at(x));
+            if via_slot || via_reg.is_some() {
+                if let Some(name) = pushes.gpa_name() {
+                    if let Some(s) = name_at(name) {
+                        sites.push((x.ip32(), s, via_reg));
+                    } else if name != 0 && name < 0x10000 {
+                        sites.push((x.ip32(), format!("ordinal{name}"), via_reg));
+                    }
+                }
+                pushes.clear();
+            }
+        }
+        sites
+    }
 }
 
 /// The absolute address an instruction's memory operand names, if it has one without base or
@@ -426,7 +692,7 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
         .map(|d| d.VirtualAddress);
     let mut state = State::default();
     state.layout = Some((layout, index));
-    state.module = crate::exe::load_exe_at(&mut state.mem, buf, None, Some(base));
+    state.module = crate::exe::load_exe_at(&mut state.mem, buf, None, Some(base))?;
     state.apply_layout()?;
     state.init_imports(None);
 
@@ -542,6 +808,12 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
         }
     }
 
+    let gpa_scan = GpaScan {
+        iat: &iat,
+        imports: &imports,
+        gpa: &gpa,
+        gpa_regs: &gpa_regs,
+    };
     let mut blocks = HashMap::new();
     let mut gpa_sites = Vec::new();
     for (&addr, b) in &state.blocks {
@@ -549,20 +821,16 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             continue;
         };
         let mut blk = Blk::default();
-        let mut consts: HashMap<Register, u32> = HashMap::new();
-        let mut pushes: Vec<u32> = Vec::new();
+        gpa_sites.extend(gpa_scan.sites(addr, is.iter().map(|i| &i.iced), |a| {
+            ident_at(&state, base, image_end, a)
+        }));
         for i in is {
             let x = &i.iced;
             let ip = x.ip32();
             let mem = abs_mem(x);
-            let mut gpa_call = false;
-            let mut via_reg = None;
             if let Some(a) = mem {
                 if let Some(&k) = iat.get(&a) {
                     blk.refs.push((ip, k));
-                    if gpa.contains(&k) && matches!(x.flow_control(), FlowControl::IndirectCall) {
-                        gpa_call = true;
-                    }
                 } else if in_data(a) {
                     blk.ptrs.extend(table(a));
                 }
@@ -571,13 +839,6 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
                 && in_data(a)
             {
                 blk.ptrs.extend(table(a));
-            }
-            if x.flow_control() == FlowControl::IndirectCall
-                && x.op0_kind() == OpKind::Register
-                && gpa_regs.contains(&x.op0_register())
-            {
-                gpa_call = true;
-                via_reg = Some((addr, x.op0_register()));
             }
             for k in 0..x.op_count() {
                 if matches!(x.op_kind(k), OpKind::Immediate32 | OpKind::Immediate32to64) {
@@ -588,39 +849,6 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
                         blk.ptrs.extend(table(v));
                     }
                 }
-            }
-            // GetProcAddress(hModule, lpProcName): the name is pushed first.
-            match x.mnemonic() {
-                Mnemonic::Push if x.op0_kind() == OpKind::Immediate32 => {
-                    pushes.push(x.immediate32())
-                }
-                Mnemonic::Push if x.op0_kind() == OpKind::Immediate8to32 => {
-                    pushes.push(x.immediate8to32() as u32)
-                }
-                Mnemonic::Push if x.op0_kind() == OpKind::Register => {
-                    pushes.push(consts.get(&x.op0_register()).copied().unwrap_or(0))
-                }
-                Mnemonic::Push => pushes.push(0),
-                Mnemonic::Mov
-                    if x.op0_kind() == OpKind::Register && x.op1_kind() == OpKind::Immediate32 =>
-                {
-                    consts.insert(x.op0_register(), x.immediate32());
-                }
-                Mnemonic::Mov | Mnemonic::Lea if x.op0_kind() == OpKind::Register => {
-                    consts.remove(&x.op0_register());
-                }
-                _ => {}
-            }
-            if gpa_call {
-                if pushes.len() >= 2 {
-                    let name = pushes[pushes.len() - 2];
-                    if let Some(s) = ident_at(&state, base, image_end, name) {
-                        gpa_sites.push((ip, s, via_reg));
-                    } else if name != 0 && name < 0x10000 {
-                        gpa_sites.push((ip, format!("ordinal{name}"), via_reg));
-                    }
-                }
-                pushes.clear();
             }
         }
         let last = is.last().unwrap();
@@ -728,20 +956,21 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             s = e + 1;
         }
     }
-    // Code holding a GUID's address (byte scan of the code section: over-approximates, the
-    // block's reach decides).
+    // Code holding a GUID's address: decoded instructions' operands, and words of data in
+    // the code section (the block's reach decides).
     if !guids.is_empty() {
         let at: HashMap<u32, usize> = guids.iter().enumerate().map(|(i, g)| (g.addr, i)).collect();
         let text = state.mem.slice(code.start, code.end - code.start);
-        for ofs in 0..text.len().saturating_sub(3) {
-            let v = u32::from_le_bytes([text[ofs], text[ofs + 1], text[ofs + 2], text[ofs + 3]]);
-            if let Some(&i) = at.get(&v)
-                && guids[i].sites.len() < 64
-            {
-                if own_qi(text, ofs) {
-                    guids[i].own.push(code.start + ofs as u32);
+        let instrs = state.blocks.values().flat_map(|b| match &b.ty {
+            BlockType::Instrs(is) => is.as_slice(),
+            _ => &[],
+        });
+        for (site, i, own) in guid_sites(text, code.start, instrs.map(|i| &i.iced), &at) {
+            if guids[i].sites.len() < 64 {
+                if own {
+                    guids[i].own.push(site);
                 } else {
-                    guids[i].sites.push(code.start + ofs as u32);
+                    guids[i].sites.push(site);
                 }
             }
         }
@@ -996,11 +1225,15 @@ fn ordinal_name(dll: &str, func: &str) -> Option<&'static str> {
         ("ws2_32" | "wsock32", 51) => "gethostbyaddr",
         ("ws2_32" | "wsock32", 52) => "gethostbyname",
         ("ws2_32" | "wsock32", 55) => "getservbyname",
+        ("ws2_32" | "wsock32", 56) => "getservbyport",
         ("ws2_32" | "wsock32", 57) => "gethostname",
         ("ws2_32" | "wsock32", 111) => "WSAGetLastError",
         ("ws2_32" | "wsock32", 115) => "WSAStartup",
         ("ws2_32" | "wsock32", 116) => "WSACleanup",
         ("ws2_32" | "wsock32", 151) => "__WSAFDIsSet",
+        // wsock32 only (dlls/wsock32/wsock32.spec: forwarded to mswsock).
+        ("wsock32", 1141) => "AcceptEx",
+        ("wsock32", 1142) => "GetAcceptExSockaddrs",
         ("oleaut32", 2) => "SysAllocString",
         ("oleaut32", 6) => "SysFreeString",
         ("oleaut32", 7) => "SysStringLen",
@@ -1210,14 +1443,7 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             .collect();
         dlls.sort();
         if let Some(d) = dlls.first() {
-            let c = ctx.class(d, name);
-            let s = match c {
-                Class::Missing => "builtin-missing (GetProcAddress returns NULL)",
-                Class::Stub(_) => "builtin-stub",
-                Class::Partial(_) => "builtin-partial-stub",
-                Class::Implemented => "resolves",
-            };
-            return (s.into(), d.to_string());
+            return (gpa_builtin_status(ctx.class(d, name)).into(), d.to_string());
         }
         if let Some(ds) = ctx.known.get(name) {
             return (
@@ -1364,6 +1590,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         .collect();
     let mut com: BTreeMap<&str, Vec<String>> = BTreeMap::new(); // iface dll -> evidence
     for &(dll, factory, ifaces) in FACTORIES {
+        // DirectInputCreateA: dinput7's object when the layout opts in, else dinput's.
+        if factory == "DirectInputCreateA" && (ifaces == "dinput7") != dinput7_opted_in(&dynamic) {
+            continue;
+        }
         let mut why = Vec::new();
         for m in &p.mods {
             if m.imports
@@ -1382,8 +1612,11 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             }
         }
         if !why.is_empty() {
-            if dynamic.iter().any(|d| d == dll) {
-                why.push(format!("layout: dynamic {dll}"));
+            for d in [dll, ifaces] {
+                let line = format!("layout: dynamic {d}");
+                if dynamic.iter().any(|x| x == d) && !why.contains(&line) {
+                    why.push(line);
+                }
             }
             let e = com.entry(ifaces).or_default();
             for w in why {
@@ -1401,10 +1634,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     }
     let mut com_rows: Vec<ComIface> = Vec::new();
     for dll in com.keys() {
-        for (iface, methods) in interfaces(dll) {
+        for (iface, owner, methods) in interfaces_owned(dll) {
             let bad: Vec<(String, Class)> = methods
                 .iter()
-                .map(|mth| (mth.clone(), ctx.class(dll, &format!("{iface}::{mth}"))))
+                .map(|mth| (mth.clone(), ctx.class(owner, &format!("{iface}::{mth}"))))
                 .filter(|(_, c)| c.reportable())
                 .collect();
             com_rows.push(ComIface {
@@ -1852,6 +2085,33 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A GetProcAddress name's status when a builtin of the layout has it, by its class. A builtin
+/// implemented but for some path (a stub or todo there) is a partial stub; one that only ignores
+/// its arguments (the derive's IGNORES heuristic, which the import gate counts and doesn't fail
+/// for imports either: issue 2163) is "builtin-ignores".
+fn gpa_builtin_status(c: Class) -> &'static str {
+    match c {
+        Class::Missing => "builtin-missing (GetProcAddress returns NULL)",
+        Class::Stub(_) => "builtin-stub",
+        Class::Partial(winapi::stub_kind::IGNORES) => "builtin-ignores",
+        Class::Partial(winapi::stub_kind::IGNORES_FAILS) => "builtin-ignores-fails",
+        Class::Partial(_) => "builtin-partial-stub",
+        Class::Implemented => "resolves",
+    }
+}
+
+#[cfg(test)]
+#[path = "stubreport_tests_gpa_push.rs"]
+mod tests_gpa_push;
+
+#[cfg(test)]
+#[path = "stubreport_tests_guids.rs"]
+mod tests_guids;
+
+#[cfg(test)]
+#[path = "stubreport_tests_dinput7.rs"]
+mod tests_dinput7;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1869,7 +2129,7 @@ mod tests {
         use winapi::stub_kind::*;
         // dllexport(stub): log-and-succeed.
         assert_eq!(
-            winapi::export_kind("advapi32::RegCreateKeyExW"),
+            winapi::export_kind("kernel32::RtlCaptureContext"),
             Some(EXPLICIT)
         );
         // An implemented function.
@@ -1881,7 +2141,7 @@ mod tests {
             .collect();
         let n = remove_stubs(&mut have);
         assert!(n > 50);
-        assert!(!have.contains("advapi32::RegCreateKeyExW"));
+        assert!(!have.contains("kernel32::RtlCaptureContext"));
         assert!(have.contains("kernel32::GetLastError"));
         // Sorted, for export_kind's binary search.
         assert!(winapi::EXPORT_KINDS.windows(2).all(|w| w[0].0 < w[1].0));

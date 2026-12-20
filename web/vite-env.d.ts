@@ -12,6 +12,7 @@ interface ImportMetaEnv {
   readonly VITE_THESEUS_SHIP_UT?: string;
   readonly VITE_THESEUS_SHIP_DUKE?: string;
   readonly VITE_THESEUS_SHIP_SC?: string;
+  readonly VITE_THESEUS_SHIP_CRYSIS?: string;
   readonly VITE_THESEUS_RELATIVE?: string;
   readonly VITE_THESEUS_BUILD?: string;
   readonly VITE_THESEUS_TELEMETRY_URL?: string;

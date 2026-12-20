@@ -165,8 +165,10 @@ fn lock_box_bounds_and_nesting() {
                     assert_eq!(IDirect3DVolume9::UnlockBox(&mut ctx, v), S_OK);
                 } else {
                     assert_eq!(hr, D3DERR_INVALIDCALL, "{b:?}");
-                    // A failed lock writes pBits NULL (test_volume_locking).
-                    assert_eq!([row, slice, bits], [16, 64, 0]);
+                    // A failed lock writes pBits NULL (test_volume_locking); the pitches are
+                    // left undefined.
+                    let _ = (row, slice);
+                    assert_eq!(bits, 0, "{b:?}");
                 }
             }
             assert_eq!(lock_at(&mut ctx, [0, 0, 2, 2, 0, 1]).0, S_OK);

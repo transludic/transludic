@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B070000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B4E0000: builtin
 GLI 0409 1 A=5 need=5 "0409" W=5 "0409" num=1033
 GLI 0409 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
 GLI 0409 3 A=4 need=4 "ENU" W=4 "ENU" num=err1004
@@ -302,6 +302,761 @@ GLI 0407 1018 A=0 err=1004 W=0 err=1004
 GLI 0407 1019 A=0 err=1004 W=0 err=1004
 GLI 0407 80000048 A=4 need=4 "Mai" W=4 "Mai" num=err1004
 GLI 0407 8000000e A=2 need=2 "," W=2 "," num=err1004
+GLI 0419 1 A=5 need=5 "0419" W=5 "0419" num=1049
+GLI 0419 2 A=17 need=17 "Russian (Russia)" W=17 "Russian (Russia)" num=err1004
+GLI 0419 3 A=4 need=4 "RUS" W=4 "RUS" num=err1004
+GLI 0419 4 A=8 need=8 "\xf0\xf3\xf1\xf1\xea\xe8\xe9" W=8 "\u0440\u0443\u0441\u0441\u043a\u0438\u0439" num=err1004
+GLI 0419 5 A=2 need=2 "7" W=2 "7" num=7
+GLI 0419 6 A=7 need=7 "Russia" W=7 "Russia" num=err1004
+GLI 0419 7 A=4 need=4 "RUS" W=4 "RUS" num=err1004
+GLI 0419 8 A=7 need=7 "\xd0\xee\xf1\xf1\xe8\xff" W=7 "\u0420\u043e\u0441\u0441\u0438\u044f" num=err1004
+GLI 0419 9 A=5 need=5 "0419" W=5 "0419" num=1049
+GLI 0419 a A=2 need=2 "7" W=2 "7" num=7
+GLI 0419 b A=4 need=4 "866" W=4 "866" num=866
+GLI 0419 c A=2 need=2 ";" W=2 ";" num=err1004
+GLI 0419 d A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 e A=2 need=2 "," W=2 "," num=err1004
+GLI 0419 f A=2 need=2 "\xa0" W=2 "\u00a0" num=err1004
+GLI 0419 10 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0419 11 A=2 need=2 "2" W=2 "2" num=2
+GLI 0419 12 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 13 A=11 need=11 "0123456789" W=11 "0123456789" num=err1004
+GLI 0419 14 A=2 need=2 "?" W=2 "\u20bd" num=err1004
+GLI 0419 15 A=4 need=4 "RUB" W=4 "RUB" num=err1004
+GLI 0419 16 A=2 need=2 "," W=2 "," num=err1004
+GLI 0419 17 A=2 need=2 "\xa0" W=2 "\u00a0" num=err1004
+GLI 0419 18 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0419 19 A=2 need=2 "2" W=2 "2" num=2
+GLI 0419 1a A=2 need=2 "2" W=2 "2" num=2
+GLI 0419 1b A=2 need=2 "3" W=2 "3" num=3
+GLI 0419 1c A=2 need=2 "8" W=2 "8" num=8
+GLI 0419 1d A=2 need=2 "." W=2 "." num=err1004
+GLI 0419 1e A=2 need=2 ":" W=2 ":" num=err1004
+GLI 0419 1f A=11 need=11 "dd.MM.yyyy" W=11 "dd.MM.yyyy" num=err1004
+GLI 0419 20 A=23 need=23 "dddd, d MMMM yyyy?'\xe3'." W=23 "dddd, d MMMM yyyy\u202f'\u0433'." num=err1004
+GLI 0419 21 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 22 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 23 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 24 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 25 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 26 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 27 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 28 A=3 need=3 "AM" W=3 "AM" num=err1004
+GLI 0419 29 A=3 need=3 "PM" W=3 "PM" num=err1004
+GLI 0419 2a A=12 need=12 "\xef\xee\xed\xe5\xe4\xe5\xeb\xfc\xed\xe8\xea" W=12 "\u043f\u043e\u043d\u0435\u0434\u0435\u043b\u044c\u043d\u0438\u043a" num=err1004
+GLI 0419 2b A=8 need=8 "\xe2\xf2\xee\xf0\xed\xe8\xea" W=8 "\u0432\u0442\u043e\u0440\u043d\u0438\u043a" num=err1004
+GLI 0419 2c A=6 need=6 "\xf1\xf0\xe5\xe4\xe0" W=6 "\u0441\u0440\u0435\u0434\u0430" num=err1004
+GLI 0419 2d A=8 need=8 "\xf7\xe5\xf2\xe2\xe5\xf0\xe3" W=8 "\u0447\u0435\u0442\u0432\u0435\u0440\u0433" num=err1004
+GLI 0419 2e A=8 need=8 "\xef\xff\xf2\xed\xe8\xf6\xe0" W=8 "\u043f\u044f\u0442\u043d\u0438\u0446\u0430" num=err1004
+GLI 0419 2f A=8 need=8 "\xf1\xf3\xe1\xe1\xee\xf2\xe0" W=8 "\u0441\u0443\u0431\u0431\u043e\u0442\u0430" num=err1004
+GLI 0419 30 A=12 need=12 "\xe2\xee\xf1\xea\xf0\xe5\xf1\xe5\xed\xfc\xe5" W=12 "\u0432\u043e\u0441\u043a\u0440\u0435\u0441\u0435\u043d\u044c\u0435" num=err1004
+GLI 0419 31 A=3 need=3 "\xef\xed" W=3 "\u043f\u043d" num=err1004
+GLI 0419 32 A=3 need=3 "\xe2\xf2" W=3 "\u0432\u0442" num=err1004
+GLI 0419 33 A=3 need=3 "\xf1\xf0" W=3 "\u0441\u0440" num=err1004
+GLI 0419 34 A=3 need=3 "\xf7\xf2" W=3 "\u0447\u0442" num=err1004
+GLI 0419 35 A=3 need=3 "\xef\xf2" W=3 "\u043f\u0442" num=err1004
+GLI 0419 36 A=3 need=3 "\xf1\xe1" W=3 "\u0441\u0431" num=err1004
+GLI 0419 37 A=3 need=3 "\xe2\xf1" W=3 "\u0432\u0441" num=err1004
+GLI 0419 38 A=7 need=7 "\xff\xed\xe2\xe0\xf0\xfc" W=7 "\u044f\u043d\u0432\u0430\u0440\u044c" num=err1004
+GLI 0419 39 A=8 need=8 "\xf4\xe5\xe2\xf0\xe0\xeb\xfc" W=8 "\u0444\u0435\u0432\u0440\u0430\u043b\u044c" num=err1004
+GLI 0419 3a A=5 need=5 "\xec\xe0\xf0\xf2" W=5 "\u043c\u0430\u0440\u0442" num=err1004
+GLI 0419 3b A=7 need=7 "\xe0\xef\xf0\xe5\xeb\xfc" W=7 "\u0430\u043f\u0440\u0435\u043b\u044c" num=err1004
+GLI 0419 3c A=4 need=4 "\xec\xe0\xe9" W=4 "\u043c\u0430\u0439" num=err1004
+GLI 0419 3d A=5 need=5 "\xe8\xfe\xed\xfc" W=5 "\u0438\u044e\u043d\u044c" num=err1004
+GLI 0419 3e A=5 need=5 "\xe8\xfe\xeb\xfc" W=5 "\u0438\u044e\u043b\u044c" num=err1004
+GLI 0419 3f A=7 need=7 "\xe0\xe2\xe3\xf3\xf1\xf2" W=7 "\u0430\u0432\u0433\u0443\u0441\u0442" num=err1004
+GLI 0419 40 A=9 need=9 "\xf1\xe5\xed\xf2\xff\xe1\xf0\xfc" W=9 "\u0441\u0435\u043d\u0442\u044f\u0431\u0440\u044c" num=err1004
+GLI 0419 41 A=8 need=8 "\xee\xea\xf2\xff\xe1\xf0\xfc" W=8 "\u043e\u043a\u0442\u044f\u0431\u0440\u044c" num=err1004
+GLI 0419 42 A=7 need=7 "\xed\xee\xff\xe1\xf0\xfc" W=7 "\u043d\u043e\u044f\u0431\u0440\u044c" num=err1004
+GLI 0419 43 A=8 need=8 "\xe4\xe5\xea\xe0\xe1\xf0\xfc" W=8 "\u0434\u0435\u043a\u0430\u0431\u0440\u044c" num=err1004
+GLI 0419 44 A=5 need=5 "\xff\xed\xe2." W=5 "\u044f\u043d\u0432." num=err1004
+GLI 0419 45 A=6 need=6 "\xf4\xe5\xe2\xf0." W=6 "\u0444\u0435\u0432\u0440." num=err1004
+GLI 0419 46 A=5 need=5 "\xec\xe0\xf0\xf2" W=5 "\u043c\u0430\u0440\u0442" num=err1004
+GLI 0419 47 A=5 need=5 "\xe0\xef\xf0." W=5 "\u0430\u043f\u0440." num=err1004
+GLI 0419 48 A=4 need=4 "\xec\xe0\xe9" W=4 "\u043c\u0430\u0439" num=err1004
+GLI 0419 49 A=5 need=5 "\xe8\xfe\xed\xfc" W=5 "\u0438\u044e\u043d\u044c" num=err1004
+GLI 0419 4a A=5 need=5 "\xe8\xfe\xeb\xfc" W=5 "\u0438\u044e\u043b\u044c" num=err1004
+GLI 0419 4b A=5 need=5 "\xe0\xe2\xe3." W=5 "\u0430\u0432\u0433." num=err1004
+GLI 0419 4c A=6 need=6 "\xf1\xe5\xed\xf2." W=6 "\u0441\u0435\u043d\u0442." num=err1004
+GLI 0419 4d A=5 need=5 "\xee\xea\xf2." W=5 "\u043e\u043a\u0442." num=err1004
+GLI 0419 4e A=6 need=6 "\xed\xee\xff\xe1." W=6 "\u043d\u043e\u044f\u0431." num=err1004
+GLI 0419 4f A=5 need=5 "\xe4\xe5\xea." W=5 "\u0434\u0435\u043a." num=err1004
+GLI 0419 50 A=1 need=1 "" W=1 "" num=err1004
+GLI 0419 51 A=2 need=2 "-" W=2 "-" num=err1004
+GLI 0419 52 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 53 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 54 A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 55 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 56 A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 57 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 58 A=32 need=32 "" W=16 "\u0200" num=err1004
+GLI 0419 59 A=3 need=3 "ru" W=3 "ru" num=err1004
+GLI 0419 5a A=3 need=3 "RU" W=3 "RU" num=err1004
+GLI 0419 5b A=4 need=4 "203" W=4 "203" num=203
+GLI 0419 5c A=6 need=6 "ru-RU" W=6 "ru-RU" num=err1004
+GLI 0419 5d A=9 need=9 "hh:mm:ss" W=9 "hh:mm:ss" num=err1004
+GLI 0419 5e A=14 need=14 "0409:00000409" W=14 "0409:00000409" num=err1004
+GLI 0419 5f A=0 err=1004 W=0 err=1004
+GLI 0419 60 A=3 need=3 "\xef\xed" W=3 "\u043f\u043d" num=err1004
+GLI 0419 61 A=3 need=3 "\xe2\xf2" W=3 "\u0432\u0442" num=err1004
+GLI 0419 62 A=3 need=3 "\xf1\xf0" W=3 "\u0441\u0440" num=err1004
+GLI 0419 63 A=3 need=3 "\xf7\xf2" W=3 "\u0447\u0442" num=err1004
+GLI 0419 64 A=3 need=3 "\xef\xf2" W=3 "\u043f\u0442" num=err1004
+GLI 0419 65 A=3 need=3 "\xf1\xe1" W=3 "\u0441\u0431" num=err1004
+GLI 0419 66 A=3 need=3 "\xe2\xf1" W=3 "\u0432\u0441" num=err1004
+GLI 0419 67 A=4 need=4 "rus" W=4 "rus" num=err1004
+GLI 0419 68 A=4 need=4 "RUS" W=4 "RUS" num=err1004
+GLI 0419 69 A=9 need=9 "\xed\xe5\xa0\xf7\xe8\xf1\xeb\xee" W=9 "\u043d\u0435\u00a0\u0447\u0438\u0441\u043b\u043e" num=err1004
+GLI 0419 6a A=2 need=2 "?" W=2 "\u221e" num=err1004
+GLI 0419 6b A=3 need=3 "-?" W=3 "-\u221e" num=err1004
+GLI 0419 6c A=6 need=6 "Cyrl;" W=6 "Cyrl;" num=err1004
+GLI 0419 6d A=3 need=3 "ru" W=3 "ru" num=err1004
+GLI 0419 6e A=6 need=6 "ru-RU" W=6 "ru-RU" num=err1004
+GLI 0419 6f A=8 need=8 "Russian" W=8 "Russian" num=err1004
+GLI 0419 70 A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 71 A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 72 A=17 need=17 "Russian (Russia)" W=17 "Russian (Russia)" num=err1004
+GLI 0419 73 A=17 need=17 "\xf0\xf3\xf1\xf1\xea\xe8\xe9 (\xd0\xee\xf1\xf1\xe8\xff)" W=17 "\u0440\u0443\u0441\u0441\u043a\u0438\u0439 (\u0420\u043e\u0441\u0441\u0438\u044f)" num=err1004
+GLI 0419 74 A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 75 A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 76 A=2 need=2 "%" W=2 "%" num=err1004
+GLI 0419 77 A=2 need=2 "\x89" W=2 "\u2030" num=err1004
+GLI 0419 78 A=7 need=7 "d MMMM" W=7 "d MMMM" num=err1004
+GLI 0419 79 A=0 need=0 "err1004" W=6 "HH:mm" num=err1004
+GLI 0419 7a A=5 need=5 "RUS " W=5 "RUS " num=err1004
+GLI 0419 7b A=6 need=6 "ru-RU" W=6 "ru-RU" num=err1004
+GLI 0419 7c A=13 need=13 "dddd, d MMMM" W=13 "dddd, d MMMM" num=err1004
+GLI 0419 7d A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 7e A=2 need=2 "a" W=2 "a" num=err1004
+GLI 0419 7f A=2 need=2 "p" W=2 "p" num=err1004
+GLI 0419 1001 A=8 need=8 "Russian" W=8 "Russian" num=err1004
+GLI 0419 1002 A=7 need=7 "Russia" W=7 "Russia" num=err1004
+GLI 0419 1003 A=9 need=9 "HH:mm:ss" W=9 "HH:mm:ss" num=err1004
+GLI 0419 1004 A=5 need=5 "1251" W=5 "1251" num=1251
+GLI 0419 1005 A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 1006 A=15 need=15 "MMMM yyyy?'\xe3'." W=15 "MMMM yyyy\u202f'\u0433'." num=err1004
+GLI 0419 1007 A=14 need=14 "Russian Ruble" W=14 "Russian Ruble" num=err1004
+GLI 0419 1008 A=17 need=17 "\xf0\xee\xf1\xf1\xe8\xe9\xf1\xea\xe8\xe9 \xf0\xf3\xe1\xeb\xfc" W=17 "\u0440\u043e\u0441\u0441\u0438\u0439\u0441\u043a\u0438\u0439 \u0440\u0443\u0431\u043b\u044c" num=err1004
+GLI 0419 1009 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 100a A=2 need=2 "9" W=2 "9" num=9
+GLI 0419 100b A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 100c A=2 need=2 "0" W=2 "0" num=0
+GLI 0419 1010 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 1011 A=6 need=6 "10007" W=6 "10007" num=10007
+GLI 0419 1012 A=6 need=6 "20880" W=6 "20880" num=20880
+GLI 0419 1013 A=8 need=8 "Default" W=8 "Default" num=err1004
+GLI 0419 1014 A=2 need=2 "1" W=2 "1" num=1
+GLI 0419 1015 A=0 err=1004 W=0 err=1004
+GLI 0419 1016 A=0 err=1004 W=0 err=1004
+GLI 0419 1017 A=0 err=1004 W=0 err=1004
+GLI 0419 1018 A=0 err=1004 W=0 err=1004
+GLI 0419 1019 A=0 err=1004 W=0 err=1004
+GLI 0419 80000048 A=4 need=4 "\xec\xe0\xe9" W=4 "\u043c\u0430\u0439" num=err1004
+GLI 0419 8000000e A=2 need=2 "," W=2 "," num=err1004
+GLI 0411 1 A=5 need=5 "0411" W=5 "0411" num=1041
+GLI 0411 2 A=17 need=17 "Japanese (Japan)" W=17 "Japanese (Japan)" num=err1004
+GLI 0411 3 A=4 need=4 "JPN" W=4 "JPN" num=err1004
+GLI 0411 4 A=7 need=7 "\x93\xfa\x96{\x8c\xea" W=4 "\u65e5\u672c\u8a9e" num=err1004
+GLI 0411 5 A=3 need=3 "81" W=3 "81" num=81
+GLI 0411 6 A=6 need=6 "Japan" W=6 "Japan" num=err1004
+GLI 0411 7 A=4 need=4 "JPN" W=4 "JPN" num=err1004
+GLI 0411 8 A=5 need=5 "\x93\xfa\x96{" W=3 "\u65e5\u672c" num=err1004
+GLI 0411 9 A=5 need=5 "0411" W=5 "0411" num=1041
+GLI 0411 a A=3 need=3 "81" W=3 "81" num=81
+GLI 0411 b A=4 need=4 "932" W=4 "932" num=932
+GLI 0411 c A=2 need=2 "," W=2 "," num=err1004
+GLI 0411 d A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 e A=2 need=2 "." W=2 "." num=err1004
+GLI 0411 f A=2 need=2 "," W=2 "," num=err1004
+GLI 0411 10 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0411 11 A=2 need=2 "2" W=2 "2" num=2
+GLI 0411 12 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 13 A=11 need=11 "0123456789" W=11 "0123456789" num=err1004
+GLI 0411 14 A=2 need=2 "\x5c" W=2 "\u00a5" num=err1004
+GLI 0411 15 A=4 need=4 "JPY" W=4 "JPY" num=err1004
+GLI 0411 16 A=2 need=2 "." W=2 "." num=err1004
+GLI 0411 17 A=2 need=2 "," W=2 "," num=err1004
+GLI 0411 18 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0411 19 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 1a A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 1b A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 1c A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 1d A=2 need=2 "/" W=2 "/" num=err1004
+GLI 0411 1e A=2 need=2 ":" W=2 ":" num=err1004
+GLI 0411 1f A=9 need=9 "yyyy/M/d" W=9 "yyyy/M/d" num=err1004
+GLI 0411 20 A=17 need=17 "yyyy\x94NM\x8c\x8ed\x93\xfadddd" W=14 "yyyy\u5e74M\u6708d\u65e5dddd" num=err1004
+GLI 0411 21 A=2 need=2 "2" W=2 "2" num=2
+GLI 0411 22 A=2 need=2 "2" W=2 "2" num=2
+GLI 0411 23 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 24 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 25 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 26 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 27 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 28 A=5 need=5 "\x8c\xdf\x91O" W=3 "\u5348\u524d" num=err1004
+GLI 0411 29 A=5 need=5 "\x8c\xdf\x8c\xe3" W=3 "\u5348\u5f8c" num=err1004
+GLI 0411 2a A=7 need=7 "\x8c\x8e\x97j\x93\xfa" W=4 "\u6708\u66dc\u65e5" num=err1004
+GLI 0411 2b A=7 need=7 "\x89\xce\x97j\x93\xfa" W=4 "\u706b\u66dc\u65e5" num=err1004
+GLI 0411 2c A=7 need=7 "\x90\x85\x97j\x93\xfa" W=4 "\u6c34\u66dc\u65e5" num=err1004
+GLI 0411 2d A=7 need=7 "\x96\xd8\x97j\x93\xfa" W=4 "\u6728\u66dc\u65e5" num=err1004
+GLI 0411 2e A=7 need=7 "\x8b\xe0\x97j\x93\xfa" W=4 "\u91d1\u66dc\u65e5" num=err1004
+GLI 0411 2f A=7 need=7 "\x93y\x97j\x93\xfa" W=4 "\u571f\u66dc\u65e5" num=err1004
+GLI 0411 30 A=7 need=7 "\x93\xfa\x97j\x93\xfa" W=4 "\u65e5\u66dc\u65e5" num=err1004
+GLI 0411 31 A=3 need=3 "\x8c\x8e" W=2 "\u6708" num=err1004
+GLI 0411 32 A=3 need=3 "\x89\xce" W=2 "\u706b" num=err1004
+GLI 0411 33 A=3 need=3 "\x90\x85" W=2 "\u6c34" num=err1004
+GLI 0411 34 A=3 need=3 "\x96\xd8" W=2 "\u6728" num=err1004
+GLI 0411 35 A=3 need=3 "\x8b\xe0" W=2 "\u91d1" num=err1004
+GLI 0411 36 A=3 need=3 "\x93y" W=2 "\u571f" num=err1004
+GLI 0411 37 A=3 need=3 "\x93\xfa" W=2 "\u65e5" num=err1004
+GLI 0411 38 A=4 need=4 "1\x8c\x8e" W=3 "1\u6708" num=err1004
+GLI 0411 39 A=4 need=4 "2\x8c\x8e" W=3 "2\u6708" num=err1004
+GLI 0411 3a A=4 need=4 "3\x8c\x8e" W=3 "3\u6708" num=err1004
+GLI 0411 3b A=4 need=4 "4\x8c\x8e" W=3 "4\u6708" num=err1004
+GLI 0411 3c A=4 need=4 "5\x8c\x8e" W=3 "5\u6708" num=err1004
+GLI 0411 3d A=4 need=4 "6\x8c\x8e" W=3 "6\u6708" num=err1004
+GLI 0411 3e A=4 need=4 "7\x8c\x8e" W=3 "7\u6708" num=err1004
+GLI 0411 3f A=4 need=4 "8\x8c\x8e" W=3 "8\u6708" num=err1004
+GLI 0411 40 A=4 need=4 "9\x8c\x8e" W=3 "9\u6708" num=err1004
+GLI 0411 41 A=5 need=5 "10\x8c\x8e" W=4 "10\u6708" num=err1004
+GLI 0411 42 A=5 need=5 "11\x8c\x8e" W=4 "11\u6708" num=err1004
+GLI 0411 43 A=5 need=5 "12\x8c\x8e" W=4 "12\u6708" num=err1004
+GLI 0411 44 A=4 need=4 "1\x8c\x8e" W=3 "1\u6708" num=err1004
+GLI 0411 45 A=4 need=4 "2\x8c\x8e" W=3 "2\u6708" num=err1004
+GLI 0411 46 A=4 need=4 "3\x8c\x8e" W=3 "3\u6708" num=err1004
+GLI 0411 47 A=4 need=4 "4\x8c\x8e" W=3 "4\u6708" num=err1004
+GLI 0411 48 A=4 need=4 "5\x8c\x8e" W=3 "5\u6708" num=err1004
+GLI 0411 49 A=4 need=4 "6\x8c\x8e" W=3 "6\u6708" num=err1004
+GLI 0411 4a A=4 need=4 "7\x8c\x8e" W=3 "7\u6708" num=err1004
+GLI 0411 4b A=4 need=4 "8\x8c\x8e" W=3 "8\u6708" num=err1004
+GLI 0411 4c A=4 need=4 "9\x8c\x8e" W=3 "9\u6708" num=err1004
+GLI 0411 4d A=5 need=5 "10\x8c\x8e" W=4 "10\u6708" num=err1004
+GLI 0411 4e A=5 need=5 "11\x8c\x8e" W=4 "11\u6708" num=err1004
+GLI 0411 4f A=5 need=5 "12\x8c\x8e" W=4 "12\u6708" num=err1004
+GLI 0411 50 A=1 need=1 "" W=1 "" num=err1004
+GLI 0411 51 A=2 need=2 "-" W=2 "-" num=err1004
+GLI 0411 52 A=2 need=2 "3" W=2 "3" num=3
+GLI 0411 53 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 54 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 55 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 56 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 57 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 58 A=32 need=32 "" W=16 "" num=err1004
+GLI 0411 59 A=3 need=3 "ja" W=3 "ja" num=err1004
+GLI 0411 5a A=3 need=3 "JP" W=3 "JP" num=err1004
+GLI 0411 5b A=4 need=4 "122" W=4 "122" num=122
+GLI 0411 5c A=6 need=6 "ja-JP" W=6 "ja-JP" num=err1004
+GLI 0411 5d A=8 need=8 "h:mm:ss" W=8 "h:mm:ss" num=err1004
+GLI 0411 5e A=14 need=14 "0409:00000409" W=14 "0409:00000409" num=err1004
+GLI 0411 5f A=0 err=1004 W=0 err=1004
+GLI 0411 60 A=3 need=3 "\x8c\x8e" W=2 "\u6708" num=err1004
+GLI 0411 61 A=3 need=3 "\x89\xce" W=2 "\u706b" num=err1004
+GLI 0411 62 A=3 need=3 "\x90\x85" W=2 "\u6c34" num=err1004
+GLI 0411 63 A=3 need=3 "\x96\xd8" W=2 "\u6728" num=err1004
+GLI 0411 64 A=3 need=3 "\x8b\xe0" W=2 "\u91d1" num=err1004
+GLI 0411 65 A=3 need=3 "\x93y" W=2 "\u571f" num=err1004
+GLI 0411 66 A=3 need=3 "\x93\xfa" W=2 "\u65e5" num=err1004
+GLI 0411 67 A=4 need=4 "jpn" W=4 "jpn" num=err1004
+GLI 0411 68 A=4 need=4 "JPN" W=4 "JPN" num=err1004
+GLI 0411 69 A=4 need=4 "NaN" W=4 "NaN" num=err1004
+GLI 0411 6a A=3 need=3 "\x81\x87" W=2 "\u221e" num=err1004
+GLI 0411 6b A=4 need=4 "-\x81\x87" W=3 "-\u221e" num=err1004
+GLI 0411 6c A=21 need=21 "Hani;Hira;Jpan;Kana;" W=21 "Hani;Hira;Jpan;Kana;" num=err1004
+GLI 0411 6d A=3 need=3 "ja" W=3 "ja" num=err1004
+GLI 0411 6e A=6 need=6 "ja-JP" W=6 "ja-JP" num=err1004
+GLI 0411 6f A=9 need=9 "Japanese" W=9 "Japanese" num=err1004
+GLI 0411 70 A=2 need=2 "2" W=2 "2" num=2
+GLI 0411 71 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 72 A=17 need=17 "Japanese (Japan)" W=17 "Japanese (Japan)" num=err1004
+GLI 0411 73 A=14 need=14 "\x93\xfa\x96{\x8c\xea (\x93\xfa\x96{)" W=9 "\u65e5\u672c\u8a9e (\u65e5\u672c)" num=err1004
+GLI 0411 74 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 75 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 76 A=2 need=2 "%" W=2 "%" num=err1004
+GLI 0411 77 A=3 need=3 "\x81\xf1" W=2 "\u2030" num=err1004
+GLI 0411 78 A=7 need=7 "M\x8c\x8ed\x93\xfa" W=5 "M\u6708d\u65e5" num=err1004
+GLI 0411 79 A=0 need=0 "err1004" W=5 "H:mm" num=err1004
+GLI 0411 7a A=5 need=5 "JAN " W=5 "JAN " num=err1004
+GLI 0411 7b A=6 need=6 "ja-JP" W=6 "ja-JP" num=err1004
+GLI 0411 7c A=13 need=13 "M\x8c\x8ed\x93\xfa(dddd)" W=11 "M\u6708d\u65e5(dddd)" num=err1004
+GLI 0411 7d A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 7e A=2 need=2 "a" W=2 "a" num=err1004
+GLI 0411 7f A=2 need=2 "p" W=2 "p" num=err1004
+GLI 0411 1001 A=9 need=9 "Japanese" W=9 "Japanese" num=err1004
+GLI 0411 1002 A=6 need=6 "Japan" W=6 "Japan" num=err1004
+GLI 0411 1003 A=8 need=8 "H:mm:ss" W=8 "H:mm:ss" num=err1004
+GLI 0411 1004 A=4 need=4 "932" W=4 "932" num=932
+GLI 0411 1005 A=2 need=2 "0" W=2 "0" num=0
+GLI 0411 1006 A=10 need=10 "yyyy\x94NM\x8c\x8e" W=8 "yyyy\u5e74M\u6708" num=err1004
+GLI 0411 1007 A=13 need=13 "Japanese Yen" W=13 "Japanese Yen" num=err1004
+GLI 0411 1008 A=7 need=7 "\x93\xfa\x96{\x89~" W=4 "\u65e5\u672c\u5186" num=err1004
+GLI 0411 1009 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 100a A=2 need=2 "9" W=2 "9" num=9
+GLI 0411 100b A=2 need=2 "3" W=2 "3" num=3
+GLI 0411 100c A=2 need=2 "6" W=2 "6" num=6
+GLI 0411 1010 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 1011 A=6 need=6 "10001" W=6 "10001" num=10001
+GLI 0411 1012 A=6 need=6 "20290" W=6 "20290" num=20290
+GLI 0411 1013 A=5 need=5 "XJIS" W=5 "XJIS" num=err1004
+GLI 0411 1014 A=2 need=2 "1" W=2 "1" num=1
+GLI 0411 1015 A=0 err=1004 W=0 err=1004
+GLI 0411 1016 A=0 err=1004 W=0 err=1004
+GLI 0411 1017 A=0 err=1004 W=0 err=1004
+GLI 0411 1018 A=0 err=1004 W=0 err=1004
+GLI 0411 1019 A=0 err=1004 W=0 err=1004
+GLI 0411 80000048 A=4 need=4 "5\x8c\x8e" W=3 "5\u6708" num=err1004
+GLI 0411 8000000e A=2 need=2 "." W=2 "." num=err1004
+GLI 0437 1 A=5 need=5 "0437" W=5 "0437" num=1079
+GLI 0437 2 A=19 need=19 "Georgian (Georgia)" W=19 "Georgian (Georgia)" num=err1004
+GLI 0437 3 A=4 need=4 "KAT" W=4 "KAT" num=err1004
+GLI 0437 4 A=8 need=8 "???????" W=8 "\u10e5\u10d0\u10e0\u10d7\u10e3\u10da\u10d8" num=err1004
+GLI 0437 5 A=4 need=4 "995" W=4 "995" num=995
+GLI 0437 6 A=8 need=8 "Georgia" W=8 "Georgia" num=err1004
+GLI 0437 7 A=4 need=4 "GEO" W=4 "GEO" num=err1004
+GLI 0437 8 A=11 need=11 "??????????" W=11 "\u10e1\u10d0\u10e5\u10d0\u10e0\u10d7\u10d5\u10d4\u10da\u10dd" num=err1004
+GLI 0437 9 A=5 need=5 "0437" W=5 "0437" num=1079
+GLI 0437 a A=4 need=4 "995" W=4 "995" num=995
+GLI 0437 b A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 c A=2 need=2 ";" W=2 ";" num=err1004
+GLI 0437 d A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 e A=2 need=2 "," W=2 "," num=err1004
+GLI 0437 f A=2 need=2 "\xa0" W=2 "\u00a0" num=err1004
+GLI 0437 10 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0437 11 A=2 need=2 "2" W=2 "2" num=2
+GLI 0437 12 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 13 A=11 need=11 "0123456789" W=11 "0123456789" num=err1004
+GLI 0437 14 A=2 need=2 "?" W=2 "\u20be" num=err1004
+GLI 0437 15 A=4 need=4 "GEL" W=4 "GEL" num=err1004
+GLI 0437 16 A=2 need=2 "," W=2 "," num=err1004
+GLI 0437 17 A=2 need=2 "\xa0" W=2 "\u00a0" num=err1004
+GLI 0437 18 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0437 19 A=2 need=2 "2" W=2 "2" num=2
+GLI 0437 1a A=2 need=2 "2" W=2 "2" num=2
+GLI 0437 1b A=2 need=2 "3" W=2 "3" num=3
+GLI 0437 1c A=2 need=2 "8" W=2 "8" num=8
+GLI 0437 1d A=2 need=2 "." W=2 "." num=err1004
+GLI 0437 1e A=2 need=2 ":" W=2 ":" num=err1004
+GLI 0437 1f A=9 need=9 "d.M.yyyy" W=9 "d.M.yyyy" num=err1004
+GLI 0437 20 A=20 need=20 "dddd, dd MMMM, yyyy" W=20 "dddd, dd MMMM, yyyy" num=err1004
+GLI 0437 21 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 22 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 23 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 24 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 25 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 26 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 27 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 28 A=3 need=3 "AM" W=3 "AM" num=err1004
+GLI 0437 29 A=3 need=3 "PM" W=3 "PM" num=err1004
+GLI 0437 2a A=9 need=9 "????????" W=9 "\u10dd\u10e0\u10e8\u10d0\u10d1\u10d0\u10d7\u10d8" num=err1004
+GLI 0437 2b A=10 need=10 "?????????" W=10 "\u10e1\u10d0\u10db\u10e8\u10d0\u10d1\u10d0\u10d7\u10d8" num=err1004
+GLI 0437 2c A=10 need=10 "?????????" W=10 "\u10dd\u10d7\u10ee\u10e8\u10d0\u10d1\u10d0\u10d7\u10d8" num=err1004
+GLI 0437 2d A=10 need=10 "?????????" W=10 "\u10ee\u10e3\u10d7\u10e8\u10d0\u10d1\u10d0\u10d7\u10d8" num=err1004
+GLI 0437 2e A=10 need=10 "?????????" W=10 "\u10de\u10d0\u10e0\u10d0\u10e1\u10d9\u10d4\u10d5\u10d8" num=err1004
+GLI 0437 2f A=7 need=7 "??????" W=7 "\u10e8\u10d0\u10d1\u10d0\u10d7\u10d8" num=err1004
+GLI 0437 30 A=6 need=6 "?????" W=6 "\u10d9\u10d5\u10d8\u10e0\u10d0" num=err1004
+GLI 0437 31 A=4 need=4 "???" W=4 "\u10dd\u10e0\u10e8" num=err1004
+GLI 0437 32 A=4 need=4 "???" W=4 "\u10e1\u10d0\u10db" num=err1004
+GLI 0437 33 A=4 need=4 "???" W=4 "\u10dd\u10d7\u10ee" num=err1004
+GLI 0437 34 A=4 need=4 "???" W=4 "\u10ee\u10e3\u10d7" num=err1004
+GLI 0437 35 A=4 need=4 "???" W=4 "\u10de\u10d0\u10e0" num=err1004
+GLI 0437 36 A=4 need=4 "???" W=4 "\u10e8\u10d0\u10d1" num=err1004
+GLI 0437 37 A=4 need=4 "???" W=4 "\u10d9\u10d5\u10d8" num=err1004
+GLI 0437 38 A=8 need=8 "???????" W=8 "\u10d8\u10d0\u10dc\u10d5\u10d0\u10e0\u10d8" num=err1004
+GLI 0437 39 A=10 need=10 "?????????" W=10 "\u10d7\u10d4\u10d1\u10d4\u10e0\u10d5\u10d0\u10da\u10d8" num=err1004
+GLI 0437 3a A=6 need=6 "?????" W=6 "\u10db\u10d0\u10e0\u10e2\u10d8" num=err1004
+GLI 0437 3b A=7 need=7 "??????" W=7 "\u10d0\u10de\u10e0\u10d8\u10da\u10d8" num=err1004
+GLI 0437 3c A=6 need=6 "?????" W=6 "\u10db\u10d0\u10d8\u10e1\u10d8" num=err1004
+GLI 0437 3d A=7 need=7 "??????" W=7 "\u10d8\u10d5\u10dc\u10d8\u10e1\u10d8" num=err1004
+GLI 0437 3e A=7 need=7 "??????" W=7 "\u10d8\u10d5\u10da\u10d8\u10e1\u10d8" num=err1004
+GLI 0437 3f A=8 need=8 "???????" W=8 "\u10d0\u10d2\u10d5\u10d8\u10e1\u10e2\u10dd" num=err1004
+GLI 0437 40 A=11 need=11 "??????????" W=11 "\u10e1\u10d4\u10e5\u10e2\u10d4\u10db\u10d1\u10d4\u10e0\u10d8" num=err1004
+GLI 0437 41 A=10 need=10 "?????????" W=10 "\u10dd\u10e5\u10e2\u10dd\u10db\u10d1\u10d4\u10e0\u10d8" num=err1004
+GLI 0437 42 A=9 need=9 "????????" W=9 "\u10dc\u10dd\u10d4\u10db\u10d1\u10d4\u10e0\u10d8" num=err1004
+GLI 0437 43 A=10 need=10 "?????????" W=10 "\u10d3\u10d4\u10d9\u10d4\u10db\u10d1\u10d4\u10e0\u10d8" num=err1004
+GLI 0437 44 A=4 need=4 "???" W=4 "\u10d8\u10d0\u10dc" num=err1004
+GLI 0437 45 A=4 need=4 "???" W=4 "\u10d7\u10d4\u10d1" num=err1004
+GLI 0437 46 A=4 need=4 "???" W=4 "\u10db\u10d0\u10e0" num=err1004
+GLI 0437 47 A=4 need=4 "???" W=4 "\u10d0\u10de\u10e0" num=err1004
+GLI 0437 48 A=4 need=4 "???" W=4 "\u10db\u10d0\u10d8" num=err1004
+GLI 0437 49 A=4 need=4 "???" W=4 "\u10d8\u10d5\u10dc" num=err1004
+GLI 0437 4a A=4 need=4 "???" W=4 "\u10d8\u10d5\u10da" num=err1004
+GLI 0437 4b A=4 need=4 "???" W=4 "\u10d0\u10d2\u10d5" num=err1004
+GLI 0437 4c A=4 need=4 "???" W=4 "\u10e1\u10d4\u10e5" num=err1004
+GLI 0437 4d A=4 need=4 "???" W=4 "\u10dd\u10e5\u10e2" num=err1004
+GLI 0437 4e A=4 need=4 "???" W=4 "\u10dc\u10dd\u10d4" num=err1004
+GLI 0437 4f A=4 need=4 "???" W=4 "\u10d3\u10d4\u10d9" num=err1004
+GLI 0437 50 A=1 need=1 "" W=1 "" num=err1004
+GLI 0437 51 A=2 need=2 "-" W=2 "-" num=err1004
+GLI 0437 52 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 53 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 54 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 55 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 56 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 57 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 58 A=32 need=32 "" W=16 "" num=err1004
+GLI 0437 59 A=3 need=3 "ka" W=3 "ka" num=err1004
+GLI 0437 5a A=3 need=3 "GE" W=3 "GE" num=err1004
+GLI 0437 5b A=3 need=3 "88" W=3 "88" num=88
+GLI 0437 5c A=6 need=6 "ka-GE" W=6 "ka-GE" num=err1004
+GLI 0437 5d A=9 need=9 "hh:mm:ss" W=9 "hh:mm:ss" num=err1004
+GLI 0437 5e A=14 need=14 "0409:00000409" W=14 "0409:00000409" num=err1004
+GLI 0437 5f A=0 err=1004 W=0 err=1004
+GLI 0437 60 A=3 need=3 "??" W=3 "\u10dd\u10e0" num=err1004
+GLI 0437 61 A=3 need=3 "??" W=3 "\u10e1\u10db" num=err1004
+GLI 0437 62 A=3 need=3 "??" W=3 "\u10dd\u10d7" num=err1004
+GLI 0437 63 A=3 need=3 "??" W=3 "\u10ee\u10d7" num=err1004
+GLI 0437 64 A=3 need=3 "??" W=3 "\u10de\u10e0" num=err1004
+GLI 0437 65 A=3 need=3 "??" W=3 "\u10e8\u10d1" num=err1004
+GLI 0437 66 A=3 need=3 "??" W=3 "\u10d9\u10d5" num=err1004
+GLI 0437 67 A=4 need=4 "kat" W=4 "kat" num=err1004
+GLI 0437 68 A=4 need=4 "GEO" W=4 "GEO" num=err1004
+GLI 0437 69 A=15 need=15 "??\xa0????\xa0??????" W=15 "\u10d0\u10e0\u00a0\u10d0\u10e0\u10d8\u10e1\u00a0\u10e0\u10d8\u10ea\u10ee\u10d5\u10d8" num=err1004
+GLI 0437 6a A=2 need=2 "8" W=2 "\u221e" num=err1004
+GLI 0437 6b A=3 need=3 "-8" W=3 "-\u221e" num=err1004
+GLI 0437 6c A=6 need=6 "Geor;" W=6 "Geor;" num=err1004
+GLI 0437 6d A=3 need=3 "ka" W=3 "ka" num=err1004
+GLI 0437 6e A=6 need=6 "ka-GE" W=6 "ka-GE" num=err1004
+GLI 0437 6f A=9 need=9 "Georgian" W=9 "Georgian" num=err1004
+GLI 0437 70 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 71 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 72 A=19 need=19 "Georgian (Georgia)" W=19 "Georgian (Georgia)" num=err1004
+GLI 0437 73 A=21 need=21 "??????? (??????????)" W=21 "\u10e5\u10d0\u10e0\u10d7\u10e3\u10da\u10d8 (\u10e1\u10d0\u10e5\u10d0\u10e0\u10d7\u10d5\u10d4\u10da\u10dd)" num=err1004
+GLI 0437 74 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 75 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 76 A=2 need=2 "%" W=2 "%" num=err1004
+GLI 0437 77 A=2 need=2 "\x89" W=2 "\u2030" num=err1004
+GLI 0437 78 A=7 need=7 "d MMMM" W=7 "d MMMM" num=err1004
+GLI 0437 79 A=0 need=0 "err1004" W=6 "HH:mm" num=err1004
+GLI 0437 7a A=5 need=5 "KAT " W=5 "KAT " num=err1004
+GLI 0437 7b A=6 need=6 "ka-GE" W=6 "ka-GE" num=err1004
+GLI 0437 7c A=13 need=13 "dddd, d MMMM" W=13 "dddd, d MMMM" num=err1004
+GLI 0437 7d A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 7e A=2 need=2 "a" W=2 "a" num=err1004
+GLI 0437 7f A=2 need=2 "p" W=2 "p" num=err1004
+GLI 0437 1001 A=9 need=9 "Georgian" W=9 "Georgian" num=err1004
+GLI 0437 1002 A=8 need=8 "Georgia" W=8 "Georgia" num=err1004
+GLI 0437 1003 A=9 need=9 "HH:mm:ss" W=9 "HH:mm:ss" num=err1004
+GLI 0437 1004 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 1005 A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 1006 A=11 need=11 "MMMM, yyyy" W=11 "MMMM, yyyy" num=err1004
+GLI 0437 1007 A=14 need=14 "Georgian Lari" W=14 "Georgian Lari" num=err1004
+GLI 0437 1008 A=13 need=13 "??????? ????" W=13 "\u10e5\u10d0\u10e0\u10d7\u10e3\u10da\u10d8 \u10da\u10d0\u10e0\u10d8" num=err1004
+GLI 0437 1009 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 100a A=2 need=2 "9" W=2 "9" num=9
+GLI 0437 100b A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 100c A=2 need=2 "0" W=2 "0" num=0
+GLI 0437 1010 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 1011 A=2 need=2 "2" W=2 "2" num=2
+GLI 0437 1012 A=4 need=4 "500" W=4 "500" num=500
+GLI 0437 1013 A=12 need=12 "Traditional" W=12 "Traditional" num=err1004
+GLI 0437 1014 A=2 need=2 "1" W=2 "1" num=1
+GLI 0437 1015 A=0 err=1004 W=0 err=1004
+GLI 0437 1016 A=0 err=1004 W=0 err=1004
+GLI 0437 1017 A=0 err=1004 W=0 err=1004
+GLI 0437 1018 A=0 err=1004 W=0 err=1004
+GLI 0437 1019 A=0 err=1004 W=0 err=1004
+GLI 0437 80000048 A=4 need=4 "???" W=4 "\u10db\u10d0\u10d8" num=err1004
+GLI 0437 8000000e A=2 need=2 "," W=2 "," num=err1004
+GLI 0439 1 A=5 need=5 "0439" W=5 "0439" num=1081
+GLI 0439 2 A=14 need=14 "Hindi (India)" W=14 "Hindi (India)" num=err1004
+GLI 0439 3 A=4 need=4 "HIN" W=4 "HIN" num=err1004
+GLI 0439 4 A=7 need=7 "??????" W=7 "\u0939\u093f\u0928\u094d\u0926\u0940" num=err1004
+GLI 0439 5 A=3 need=3 "91" W=3 "91" num=91
+GLI 0439 6 A=6 need=6 "India" W=6 "India" num=err1004
+GLI 0439 7 A=4 need=4 "IND" W=4 "IND" num=err1004
+GLI 0439 8 A=5 need=5 "????" W=5 "\u092d\u093e\u0930\u0924" num=err1004
+GLI 0439 9 A=5 need=5 "0439" W=5 "0439" num=1081
+GLI 0439 a A=3 need=3 "91" W=3 "91" num=91
+GLI 0439 b A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 c A=2 need=2 "," W=2 "," num=err1004
+GLI 0439 d A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 e A=2 need=2 "." W=2 "." num=err1004
+GLI 0439 f A=2 need=2 "," W=2 "," num=err1004
+GLI 0439 10 A=6 need=6 "3;2;0" W=6 "3;2;0" num=err1004
+GLI 0439 11 A=2 need=2 "2" W=2 "2" num=2
+GLI 0439 12 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 13 A=11 need=11 "??????????" W=11 "\u0966\u0967\u0968\u0969\u096a\u096b\u096c\u096d\u096e\u096f" num=err1004
+GLI 0439 14 A=2 need=2 "?" W=2 "\u20b9" num=err1004
+GLI 0439 15 A=4 need=4 "INR" W=4 "INR" num=err1004
+GLI 0439 16 A=2 need=2 "." W=2 "." num=err1004
+GLI 0439 17 A=2 need=2 "," W=2 "," num=err1004
+GLI 0439 18 A=6 need=6 "3;2;0" W=6 "3;2;0" num=err1004
+GLI 0439 19 A=2 need=2 "2" W=2 "2" num=2
+GLI 0439 1a A=2 need=2 "2" W=2 "2" num=2
+GLI 0439 1b A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 1c A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 1d A=2 need=2 "/" W=2 "/" num=err1004
+GLI 0439 1e A=2 need=2 ":" W=2 ":" num=err1004
+GLI 0439 1f A=9 need=9 "d/M/yyyy" W=9 "d/M/yyyy" num=err1004
+GLI 0439 20 A=18 need=18 "dddd, d MMMM yyyy" W=18 "dddd, d MMMM yyyy" num=err1004
+GLI 0439 21 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 22 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 23 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 24 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 25 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 26 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 27 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 28 A=3 need=3 "am" W=3 "am" num=err1004
+GLI 0439 29 A=3 need=3 "pm" W=3 "pm" num=err1004
+GLI 0439 2a A=7 need=7 "??????" W=7 "\u0938\u094b\u092e\u0935\u093e\u0930" num=err1004
+GLI 0439 2b A=8 need=8 "???????" W=8 "\u092e\u0902\u0917\u0932\u0935\u093e\u0930" num=err1004
+GLI 0439 2c A=7 need=7 "??????" W=7 "\u092c\u0941\u0927\u0935\u093e\u0930" num=err1004
+GLI 0439 2d A=8 need=8 "???????" W=8 "\u0917\u0941\u0930\u0941\u0935\u093e\u0930" num=err1004
+GLI 0439 2e A=9 need=9 "????????" W=9 "\u0936\u0941\u0915\u094d\u0930\u0935\u093e\u0930" num=err1004
+GLI 0439 2f A=7 need=7 "??????" W=7 "\u0936\u0928\u093f\u0935\u093e\u0930" num=err1004
+GLI 0439 30 A=7 need=7 "??????" W=7 "\u0930\u0935\u093f\u0935\u093e\u0930" num=err1004
+GLI 0439 31 A=4 need=4 "???" W=4 "\u0938\u094b\u092e" num=err1004
+GLI 0439 32 A=5 need=5 "????" W=5 "\u092e\u0902\u0917\u0932" num=err1004
+GLI 0439 33 A=4 need=4 "???" W=4 "\u092c\u0941\u0927" num=err1004
+GLI 0439 34 A=5 need=5 "????" W=5 "\u0917\u0941\u0930\u0941" num=err1004
+GLI 0439 35 A=6 need=6 "?????" W=6 "\u0936\u0941\u0915\u094d\u0930" num=err1004
+GLI 0439 36 A=4 need=4 "???" W=4 "\u0936\u0928\u093f" num=err1004
+GLI 0439 37 A=4 need=4 "???" W=4 "\u0930\u0935\u093f" num=err1004
+GLI 0439 38 A=6 need=6 "?????" W=6 "\u091c\u0928\u0935\u0930\u0940" num=err1004
+GLI 0439 39 A=7 need=7 "??????" W=7 "\u092b\u093c\u0930\u0935\u0930\u0940" num=err1004
+GLI 0439 3a A=6 need=6 "?????" W=6 "\u092e\u093e\u0930\u094d\u091a" num=err1004
+GLI 0439 3b A=7 need=7 "??????" W=7 "\u0905\u092a\u094d\u0930\u0948\u0932" num=err1004
+GLI 0439 3c A=3 need=3 "??" W=3 "\u092e\u0908" num=err1004
+GLI 0439 3d A=4 need=4 "???" W=4 "\u091c\u0942\u0928" num=err1004
+GLI 0439 3e A=6 need=6 "?????" W=6 "\u091c\u0941\u0932\u093e\u0908" num=err1004
+GLI 0439 3f A=6 need=6 "?????" W=6 "\u0905\u0917\u0938\u094d\u0924" num=err1004
+GLI 0439 40 A=7 need=7 "??????" W=7 "\u0938\u093f\u0924\u0902\u092c\u0930" num=err1004
+GLI 0439 41 A=8 need=8 "???????" W=8 "\u0905\u0915\u094d\u091f\u0942\u092c\u0930" num=err1004
+GLI 0439 42 A=6 need=6 "?????" W=6 "\u0928\u0935\u0902\u092c\u0930" num=err1004
+GLI 0439 43 A=7 need=7 "??????" W=7 "\u0926\u093f\u0938\u0902\u092c\u0930" num=err1004
+GLI 0439 44 A=4 need=4 "???" W=4 "\u091c\u0928\u0970" num=err1004
+GLI 0439 45 A=5 need=5 "????" W=5 "\u092b\u093c\u0930\u0970" num=err1004
+GLI 0439 46 A=6 need=6 "?????" W=6 "\u092e\u093e\u0930\u094d\u091a" num=err1004
+GLI 0439 47 A=7 need=7 "??????" W=7 "\u0905\u092a\u094d\u0930\u0948\u0932" num=err1004
+GLI 0439 48 A=3 need=3 "??" W=3 "\u092e\u0908" num=err1004
+GLI 0439 49 A=4 need=4 "???" W=4 "\u091c\u0942\u0928" num=err1004
+GLI 0439 4a A=5 need=5 "????" W=5 "\u091c\u0941\u0932\u0970" num=err1004
+GLI 0439 4b A=4 need=4 "???" W=4 "\u0905\u0917\u0970" num=err1004
+GLI 0439 4c A=5 need=5 "????" W=5 "\u0938\u093f\u0924\u0970" num=err1004
+GLI 0439 4d A=7 need=7 "??????" W=7 "\u0905\u0915\u094d\u091f\u0942\u0970" num=err1004
+GLI 0439 4e A=4 need=4 "???" W=4 "\u0928\u0935\u0970" num=err1004
+GLI 0439 4f A=5 need=5 "????" W=5 "\u0926\u093f\u0938\u0970" num=err1004
+GLI 0439 50 A=1 need=1 "" W=1 "" num=err1004
+GLI 0439 51 A=2 need=2 "-" W=2 "-" num=err1004
+GLI 0439 52 A=2 need=2 "3" W=2 "3" num=3
+GLI 0439 53 A=2 need=2 "3" W=2 "3" num=3
+GLI 0439 54 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 55 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 56 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 57 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 58 A=32 need=32 "" W=16 "" num=err1004
+GLI 0439 59 A=3 need=3 "hi" W=3 "hi" num=err1004
+GLI 0439 5a A=3 need=3 "IN" W=3 "IN" num=err1004
+GLI 0439 5b A=4 need=4 "113" W=4 "113" num=113
+GLI 0439 5c A=6 need=6 "hi-IN" W=6 "hi-IN" num=err1004
+GLI 0439 5d A=9 need=9 "hh:mm:ss" W=9 "hh:mm:ss" num=err1004
+GLI 0439 5e A=14 need=14 "0409:00000409" W=14 "0409:00000409" num=err1004
+GLI 0439 5f A=0 err=1004 W=0 err=1004
+GLI 0439 60 A=3 need=3 "??" W=3 "\u0938\u094b" num=err1004
+GLI 0439 61 A=3 need=3 "??" W=3 "\u092e\u0902" num=err1004
+GLI 0439 62 A=3 need=3 "??" W=3 "\u092c\u0941" num=err1004
+GLI 0439 63 A=3 need=3 "??" W=3 "\u0917\u0941" num=err1004
+GLI 0439 64 A=3 need=3 "??" W=3 "\u0936\u0941" num=err1004
+GLI 0439 65 A=2 need=2 "?" W=2 "\u0936" num=err1004
+GLI 0439 66 A=2 need=2 "?" W=2 "\u0930" num=err1004
+GLI 0439 67 A=4 need=4 "hin" W=4 "hin" num=err1004
+GLI 0439 68 A=4 need=4 "IND" W=4 "IND" num=err1004
+GLI 0439 69 A=4 need=4 "NaN" W=4 "NaN" num=err1004
+GLI 0439 6a A=2 need=2 "8" W=2 "\u221e" num=err1004
+GLI 0439 6b A=3 need=3 "-8" W=3 "-\u221e" num=err1004
+GLI 0439 6c A=6 need=6 "Deva;" W=6 "Deva;" num=err1004
+GLI 0439 6d A=3 need=3 "hi" W=3 "hi" num=err1004
+GLI 0439 6e A=6 need=6 "hi-IN" W=6 "hi-IN" num=err1004
+GLI 0439 6f A=6 need=6 "Hindi" W=6 "Hindi" num=err1004
+GLI 0439 70 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 71 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 72 A=14 need=14 "Hindi (India)" W=14 "Hindi (India)" num=err1004
+GLI 0439 73 A=14 need=14 "?????? (????)" W=14 "\u0939\u093f\u0928\u094d\u0926\u0940 (\u092d\u093e\u0930\u0924)" num=err1004
+GLI 0439 74 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 75 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 76 A=2 need=2 "%" W=2 "%" num=err1004
+GLI 0439 77 A=2 need=2 "\x89" W=2 "\u2030" num=err1004
+GLI 0439 78 A=7 need=7 "d MMMM" W=7 "d MMMM" num=err1004
+GLI 0439 79 A=0 need=0 "err1004" W=8 "h:mm tt" num=err1004
+GLI 0439 7a A=5 need=5 "HIN " W=5 "HIN " num=err1004
+GLI 0439 7b A=6 need=6 "hi-IN" W=6 "hi-IN" num=err1004
+GLI 0439 7c A=13 need=13 "dddd, d MMMM" W=13 "dddd, d MMMM" num=err1004
+GLI 0439 7d A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 7e A=2 need=2 "a" W=2 "a" num=err1004
+GLI 0439 7f A=2 need=2 "p" W=2 "p" num=err1004
+GLI 0439 1001 A=6 need=6 "Hindi" W=6 "Hindi" num=err1004
+GLI 0439 1002 A=6 need=6 "India" W=6 "India" num=err1004
+GLI 0439 1003 A=11 need=11 "h:mm:ss tt" W=11 "h:mm:ss tt" num=err1004
+GLI 0439 1004 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 1005 A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 1006 A=10 need=10 "MMMM yyyy" W=10 "MMMM yyyy" num=err1004
+GLI 0439 1007 A=13 need=13 "Indian Rupee" W=13 "Indian Rupee" num=err1004
+GLI 0439 1008 A=13 need=13 "?????? ?????" W=13 "\u092d\u093e\u0930\u0924\u0940\u092f \u0930\u0941\u092a\u092f\u093e" num=err1004
+GLI 0439 1009 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 100a A=2 need=2 "9" W=2 "9" num=9
+GLI 0439 100b A=2 need=2 "0" W=2 "0" num=0
+GLI 0439 100c A=2 need=2 "6" W=2 "6" num=6
+GLI 0439 1010 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 1011 A=2 need=2 "2" W=2 "2" num=2
+GLI 0439 1012 A=4 need=4 "500" W=4 "500" num=500
+GLI 0439 1013 A=8 need=8 "Default" W=8 "Default" num=err1004
+GLI 0439 1014 A=2 need=2 "1" W=2 "1" num=1
+GLI 0439 1015 A=0 err=1004 W=0 err=1004
+GLI 0439 1016 A=0 err=1004 W=0 err=1004
+GLI 0439 1017 A=0 err=1004 W=0 err=1004
+GLI 0439 1018 A=0 err=1004 W=0 err=1004
+GLI 0439 1019 A=0 err=1004 W=0 err=1004
+GLI 0439 80000048 A=3 need=3 "??" W=3 "\u092e\u0908" num=err1004
+GLI 0439 8000000e A=2 need=2 "." W=2 "." num=err1004
+GLI 0804 1 A=5 need=5 "0804" W=5 "0804" num=2052
+GLI 0804 2 A=28 need=28 "Chinese (Simplified, China)" W=28 "Chinese (Simplified, China)" num=err1004
+GLI 0804 3 A=4 need=4 "CHS" W=4 "CHS" num=err1004
+GLI 0804 4 A=12 need=12 "\xd6\xd0\xce\xc4 (\xbc\xf2\xcc\xe5)" W=8 "\u4e2d\u6587 (\u7b80\u4f53)" num=err1004
+GLI 0804 5 A=3 need=3 "86" W=3 "86" num=86
+GLI 0804 6 A=6 need=6 "China" W=6 "China" num=err1004
+GLI 0804 7 A=4 need=4 "CHN" W=4 "CHN" num=err1004
+GLI 0804 8 A=5 need=5 "\xd6\xd0\xb9\xfa" W=3 "\u4e2d\u56fd" num=err1004
+GLI 0804 9 A=5 need=5 "0804" W=5 "0804" num=2052
+GLI 0804 a A=3 need=3 "86" W=3 "86" num=86
+GLI 0804 b A=4 need=4 "936" W=4 "936" num=936
+GLI 0804 c A=2 need=2 "," W=2 "," num=err1004
+GLI 0804 d A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 e A=2 need=2 "." W=2 "." num=err1004
+GLI 0804 f A=2 need=2 "," W=2 "," num=err1004
+GLI 0804 10 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0804 11 A=2 need=2 "2" W=2 "2" num=2
+GLI 0804 12 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 13 A=11 need=11 "0123456789" W=11 "0123456789" num=err1004
+GLI 0804 14 A=3 need=3 "\xa3\xa4" W=2 "\u00a5" num=err1004
+GLI 0804 15 A=4 need=4 "CNY" W=4 "CNY" num=err1004
+GLI 0804 16 A=2 need=2 "." W=2 "." num=err1004
+GLI 0804 17 A=2 need=2 "," W=2 "," num=err1004
+GLI 0804 18 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0804 19 A=2 need=2 "2" W=2 "2" num=2
+GLI 0804 1a A=2 need=2 "2" W=2 "2" num=2
+GLI 0804 1b A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 1c A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 1d A=2 need=2 "/" W=2 "/" num=err1004
+GLI 0804 1e A=2 need=2 ":" W=2 ":" num=err1004
+GLI 0804 1f A=9 need=9 "yyyy/M/d" W=9 "yyyy/M/d" num=err1004
+GLI 0804 20 A=17 need=17 "yyyy\xc4\xeaM\xd4\xc2d\xc8\xd5dddd" W=14 "yyyy\u5e74M\u6708d\u65e5dddd" num=err1004
+GLI 0804 21 A=2 need=2 "2" W=2 "2" num=2
+GLI 0804 22 A=2 need=2 "2" W=2 "2" num=2
+GLI 0804 23 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 24 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 25 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 26 A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 27 A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 28 A=5 need=5 "\xc9\xcf\xce\xe7" W=3 "\u4e0a\u5348" num=err1004
+GLI 0804 29 A=5 need=5 "\xcf\xc2\xce\xe7" W=3 "\u4e0b\u5348" num=err1004
+GLI 0804 2a A=7 need=7 "\xd0\xc7\xc6\xda\xd2\xbb" W=4 "\u661f\u671f\u4e00" num=err1004
+GLI 0804 2b A=7 need=7 "\xd0\xc7\xc6\xda\xb6\xfe" W=4 "\u661f\u671f\u4e8c" num=err1004
+GLI 0804 2c A=7 need=7 "\xd0\xc7\xc6\xda\xc8\xfd" W=4 "\u661f\u671f\u4e09" num=err1004
+GLI 0804 2d A=7 need=7 "\xd0\xc7\xc6\xda\xcb\xc4" W=4 "\u661f\u671f\u56db" num=err1004
+GLI 0804 2e A=7 need=7 "\xd0\xc7\xc6\xda\xce\xe5" W=4 "\u661f\u671f\u4e94" num=err1004
+GLI 0804 2f A=7 need=7 "\xd0\xc7\xc6\xda\xc1\xf9" W=4 "\u661f\u671f\u516d" num=err1004
+GLI 0804 30 A=7 need=7 "\xd0\xc7\xc6\xda\xc8\xd5" W=4 "\u661f\u671f\u65e5" num=err1004
+GLI 0804 31 A=5 need=5 "\xd6\xdc\xd2\xbb" W=3 "\u5468\u4e00" num=err1004
+GLI 0804 32 A=5 need=5 "\xd6\xdc\xb6\xfe" W=3 "\u5468\u4e8c" num=err1004
+GLI 0804 33 A=5 need=5 "\xd6\xdc\xc8\xfd" W=3 "\u5468\u4e09" num=err1004
+GLI 0804 34 A=5 need=5 "\xd6\xdc\xcb\xc4" W=3 "\u5468\u56db" num=err1004
+GLI 0804 35 A=5 need=5 "\xd6\xdc\xce\xe5" W=3 "\u5468\u4e94" num=err1004
+GLI 0804 36 A=5 need=5 "\xd6\xdc\xc1\xf9" W=3 "\u5468\u516d" num=err1004
+GLI 0804 37 A=5 need=5 "\xd6\xdc\xc8\xd5" W=3 "\u5468\u65e5" num=err1004
+GLI 0804 38 A=5 need=5 "\xd2\xbb\xd4\xc2" W=3 "\u4e00\u6708" num=err1004
+GLI 0804 39 A=5 need=5 "\xb6\xfe\xd4\xc2" W=3 "\u4e8c\u6708" num=err1004
+GLI 0804 3a A=5 need=5 "\xc8\xfd\xd4\xc2" W=3 "\u4e09\u6708" num=err1004
+GLI 0804 3b A=5 need=5 "\xcb\xc4\xd4\xc2" W=3 "\u56db\u6708" num=err1004
+GLI 0804 3c A=5 need=5 "\xce\xe5\xd4\xc2" W=3 "\u4e94\u6708" num=err1004
+GLI 0804 3d A=5 need=5 "\xc1\xf9\xd4\xc2" W=3 "\u516d\u6708" num=err1004
+GLI 0804 3e A=5 need=5 "\xc6\xdf\xd4\xc2" W=3 "\u4e03\u6708" num=err1004
+GLI 0804 3f A=5 need=5 "\xb0\xcb\xd4\xc2" W=3 "\u516b\u6708" num=err1004
+GLI 0804 40 A=5 need=5 "\xbe\xc5\xd4\xc2" W=3 "\u4e5d\u6708" num=err1004
+GLI 0804 41 A=5 need=5 "\xca\xae\xd4\xc2" W=3 "\u5341\u6708" num=err1004
+GLI 0804 42 A=7 need=7 "\xca\xae\xd2\xbb\xd4\xc2" W=4 "\u5341\u4e00\u6708" num=err1004
+GLI 0804 43 A=7 need=7 "\xca\xae\xb6\xfe\xd4\xc2" W=4 "\u5341\u4e8c\u6708" num=err1004
+GLI 0804 44 A=4 need=4 "1\xd4\xc2" W=3 "1\u6708" num=err1004
+GLI 0804 45 A=4 need=4 "2\xd4\xc2" W=3 "2\u6708" num=err1004
+GLI 0804 46 A=4 need=4 "3\xd4\xc2" W=3 "3\u6708" num=err1004
+GLI 0804 47 A=4 need=4 "4\xd4\xc2" W=3 "4\u6708" num=err1004
+GLI 0804 48 A=4 need=4 "5\xd4\xc2" W=3 "5\u6708" num=err1004
+GLI 0804 49 A=4 need=4 "6\xd4\xc2" W=3 "6\u6708" num=err1004
+GLI 0804 4a A=4 need=4 "7\xd4\xc2" W=3 "7\u6708" num=err1004
+GLI 0804 4b A=4 need=4 "8\xd4\xc2" W=3 "8\u6708" num=err1004
+GLI 0804 4c A=4 need=4 "9\xd4\xc2" W=3 "9\u6708" num=err1004
+GLI 0804 4d A=5 need=5 "10\xd4\xc2" W=4 "10\u6708" num=err1004
+GLI 0804 4e A=5 need=5 "11\xd4\xc2" W=4 "11\u6708" num=err1004
+GLI 0804 4f A=5 need=5 "12\xd4\xc2" W=4 "12\u6708" num=err1004
+GLI 0804 50 A=1 need=1 "" W=1 "" num=err1004
+GLI 0804 51 A=2 need=2 "-" W=2 "-" num=err1004
+GLI 0804 52 A=2 need=2 "3" W=2 "3" num=3
+GLI 0804 53 A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 54 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 55 A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 56 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 57 A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 58 A=32 need=32 "" W=16 "" num=err1004
+GLI 0804 59 A=3 need=3 "zh" W=3 "zh" num=err1004
+GLI 0804 5a A=3 need=3 "CN" W=3 "CN" num=err1004
+GLI 0804 5b A=3 need=3 "45" W=3 "45" num=45
+GLI 0804 5c A=6 need=6 "zh-CN" W=6 "zh-CN" num=err1004
+GLI 0804 5d A=9 need=9 "hh:mm:ss" W=9 "hh:mm:ss" num=err1004
+GLI 0804 5e A=14 need=14 "0409:00000409" W=14 "0409:00000409" num=err1004
+GLI 0804 5f A=0 err=1004 W=0 err=1004
+GLI 0804 60 A=5 need=5 "\xd6\xdc\xd2\xbb" W=3 "\u5468\u4e00" num=err1004
+GLI 0804 61 A=5 need=5 "\xd6\xdc\xb6\xfe" W=3 "\u5468\u4e8c" num=err1004
+GLI 0804 62 A=5 need=5 "\xd6\xdc\xc8\xfd" W=3 "\u5468\u4e09" num=err1004
+GLI 0804 63 A=5 need=5 "\xd6\xdc\xcb\xc4" W=3 "\u5468\u56db" num=err1004
+GLI 0804 64 A=5 need=5 "\xd6\xdc\xce\xe5" W=3 "\u5468\u4e94" num=err1004
+GLI 0804 65 A=5 need=5 "\xd6\xdc\xc1\xf9" W=3 "\u5468\u516d" num=err1004
+GLI 0804 66 A=5 need=5 "\xd6\xdc\xc8\xd5" W=3 "\u5468\u65e5" num=err1004
+GLI 0804 67 A=4 need=4 "zho" W=4 "zho" num=err1004
+GLI 0804 68 A=4 need=4 "CHN" W=4 "CHN" num=err1004
+GLI 0804 69 A=4 need=4 "NaN" W=4 "NaN" num=err1004
+GLI 0804 6a A=3 need=3 "\xa1\xde" W=2 "\u221e" num=err1004
+GLI 0804 6b A=4 need=4 "-\xa1\xde" W=3 "-\u221e" num=err1004
+GLI 0804 6c A=11 need=11 "Hani;Hans;" W=11 "Hani;Hans;" num=err1004
+GLI 0804 6d A=8 need=8 "zh-Hans" W=8 "zh-Hans" num=err1004
+GLI 0804 6e A=6 need=6 "zh-CN" W=6 "zh-CN" num=err1004
+GLI 0804 6f A=21 need=21 "Chinese (Simplified)" W=21 "Chinese (Simplified)" num=err1004
+GLI 0804 70 A=2 need=2 "2" W=2 "2" num=2
+GLI 0804 71 A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 72 A=28 need=28 "Chinese (Simplified, China)" W=28 "Chinese (Simplified, China)" num=err1004
+GLI 0804 73 A=18 need=18 "\xd6\xd0\xce\xc4 (\xbc\xf2\xcc\xe5, \xd6\xd0\xb9\xfa)" W=12 "\u4e2d\u6587 (\u7b80\u4f53, \u4e2d\u56fd)" num=err1004
+GLI 0804 74 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 75 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 76 A=2 need=2 "%" W=2 "%" num=err1004
+GLI 0804 77 A=3 need=3 "\xa1\xeb" W=2 "\u2030" num=err1004
+GLI 0804 78 A=7 need=7 "M\xd4\xc2d\xc8\xd5" W=5 "M\u6708d\u65e5" num=err1004
+GLI 0804 79 A=0 need=0 "err1004" W=6 "HH:mm" num=err1004
+GLI 0804 7a A=5 need=5 "ZHS " W=5 "ZHS " num=err1004
+GLI 0804 7b A=6 need=6 "zh-CN" W=6 "zh-CN" num=err1004
+GLI 0804 7c A=11 need=11 "M\xd4\xc2d\xc8\xd5dddd" W=9 "M\u6708d\u65e5dddd" num=err1004
+GLI 0804 7d A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 7e A=2 need=2 "a" W=2 "a" num=err1004
+GLI 0804 7f A=2 need=2 "p" W=2 "p" num=err1004
+GLI 0804 1001 A=21 need=21 "Chinese (Simplified)" W=21 "Chinese (Simplified)" num=err1004
+GLI 0804 1002 A=6 need=6 "China" W=6 "China" num=err1004
+GLI 0804 1003 A=9 need=9 "HH:mm:ss" W=9 "HH:mm:ss" num=err1004
+GLI 0804 1004 A=4 need=4 "936" W=4 "936" num=936
+GLI 0804 1005 A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 1006 A=10 need=10 "yyyy\xc4\xeaM\xd4\xc2" W=8 "yyyy\u5e74M\u6708" num=err1004
+GLI 0804 1007 A=13 need=13 "Chinese Yuan" W=13 "Chinese Yuan" num=err1004
+GLI 0804 1008 A=7 need=7 "\xc8\xcb\xc3\xf1\xb1\xd2" W=4 "\u4eba\u6c11\u5e01" num=err1004
+GLI 0804 1009 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 100a A=2 need=2 "9" W=2 "9" num=9
+GLI 0804 100b A=2 need=2 "4" W=2 "4" num=4
+GLI 0804 100c A=2 need=2 "0" W=2 "0" num=0
+GLI 0804 1010 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 1011 A=6 need=6 "10008" W=6 "10008" num=10008
+GLI 0804 1012 A=4 need=4 "500" W=4 "500" num=500
+GLI 0804 1013 A=14 need=14 "Pronunciation" W=14 "Pronunciation" num=err1004
+GLI 0804 1014 A=2 need=2 "1" W=2 "1" num=1
+GLI 0804 1015 A=0 err=1004 W=0 err=1004
+GLI 0804 1016 A=0 err=1004 W=0 err=1004
+GLI 0804 1017 A=0 err=1004 W=0 err=1004
+GLI 0804 1018 A=0 err=1004 W=0 err=1004
+GLI 0804 1019 A=0 err=1004 W=0 err=1004
+GLI 0804 80000048 A=4 need=4 "5\xd4\xc2" W=3 "5\u6708" num=err1004
+GLI 0804 8000000e A=2 need=2 "." W=2 "." num=err1004
 GLI 0400 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
 GLI 0800 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
 GLI 0000 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
@@ -336,6 +1091,7 @@ LCIDToLocaleName(800)=6 err=57005 "en-US"
 LCIDToLocaleName(0)=6 err=57005 "en-US"
 LCIDToLocaleName(9999)=0 err=87 ""
 EnumSystemLocalesA=1 count>100 1 first=00000436,0000045e,00003801,00003c01,00001401,00000c01,00000801,00002c01, 407before409 1
+EnumSystemLocalesA carried 00000407@41 00000409@64 00000419@193 00000411@137 00000437@138 00000439@123 00000804@250
 [C] all=C
 [C] cat1=C id=0000/0000/0
 [C] cat2=C id=0000/0000/0

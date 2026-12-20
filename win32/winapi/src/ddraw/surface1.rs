@@ -68,7 +68,7 @@ pub mod IDirectDrawSurface {
     // Wine: dlls/ddraw/surface.c ddraw_surface1_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        crate::ddraw::ddraw::release_surface(ctx, this)
+        crate::ddraw::ddraw::release_surface_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/surface.c ddraw_surface1_AddAttachedSurface
@@ -422,7 +422,7 @@ pub mod IDirectDrawSurface2 {
     // Wine: dlls/ddraw/surface.c ddraw_surface2_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        crate::ddraw::ddraw::release_surface(ctx, this)
+        crate::ddraw::ddraw::release_surface_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/surface.c ddraw_surface2_AddAttachedSurface
@@ -795,7 +795,7 @@ pub mod IDirectDrawSurface3 {
     // Wine: dlls/ddraw/surface.c ddraw_surface3_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        crate::ddraw::ddraw::release_surface(ctx, this)
+        crate::ddraw::ddraw::release_surface_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/surface.c ddraw_surface3_AddAttachedSurface

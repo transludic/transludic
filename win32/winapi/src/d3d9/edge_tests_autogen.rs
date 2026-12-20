@@ -80,11 +80,15 @@ fn autogen_mipmaps() {
             st.objects.insert(level0, l);
         }
         assert_eq!(IDirect3DTexture9::GetLevelCount(&mut ctx, tex), 1);
+        // A locked level unlocked (an unlock of an unlocked one marks nothing: Wine flags the
+        // texture only when the unmap succeeds).
+        lock().objects.get_mut(&level0).unwrap().locks = 1;
         unlock_rect(level0);
         assert!(lock().autogen_dirty.contains(&tex));
         // Another texture's writes don't mark it; a texture without the flag isn't marked.
         lock().autogen_dirty.clear();
         lock().objects.get_mut(&tex).unwrap().gen_levels = 0;
+        lock().objects.get_mut(&level0).unwrap().locks = 1;
         unlock_rect(level0);
         assert!(lock().autogen_dirty.is_empty());
         lock().objects.get_mut(&tex).unwrap().gen_levels = 7;

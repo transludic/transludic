@@ -365,7 +365,7 @@ fn gethostname_arguments() {
 /// The probe's inet_addr inputs (tools/wineprobe/ws2_32_nostartup.c `addrs`) and Wine's
 /// results ("inet_addr(i) = ... err -559038737": the last error is left alone). Most inputs
 /// come from Wine's test_inet_addr table, in its order (values re-recorded under Wine 12).
-// provenance: wine-data dlls/ws2_32/tests/protocol.c test_inet_addr (LGPL-2.1-or-later)
+// provenance: wine-data dlls/ws2_32/tests/protocol.c test_inet_addr
 const INET_ADDR: &[(&[u8], u32)] = &[
     (b"1.2.3.4", 0x04030201),
     (b"1 2 3 4", 0x01000000),
@@ -517,15 +517,15 @@ fn fd_isset_at_edges() {
     let _ = ws2::__WSAFDIsSet(&mut ctx, 9, u32::MAX - 3);
 }
 
-/// WSAStartup is refused whatever the version: winapi's registered divergence (Wine succeeds:
-/// "WSAStartup(1.1): 0 ..."), so no Wine value applies; this pins the refusal.
+/// ws2_32's own WSAStartup is refused whatever the version: winapi's registered divergence (Wine
+/// succeeds: "WSAStartup(1.1): 0 ..."; issue 2127), so no Wine value applies; this pins the
+/// refusal. wsock32's WSAStartup starts the null network (a process-wide count, so its tests run
+/// in their own process: wsock32/tests_default_net.rs, tests_startup.rs).
 #[test]
 fn startup_refused() {
     let mut ctx = context();
     assert_eq!(ws2::WSAStartup(&mut ctx, 0x202, 0x2000), 10091);
     assert_eq!(ws2::ordinal115(&mut ctx, 0x101, 0), 10091);
-    assert_eq!(ws1::WSAStartup(&mut ctx, 0x101, 0x2000), 10091);
-    assert_eq!(ws1::ordinal115(&mut ctx, 0x101, 0x2000), 10091);
 }
 
 /// WSAAsyncGetHostByName in a fresh process (its handles count per process from Wine's 0xdead):

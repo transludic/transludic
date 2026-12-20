@@ -1,0 +1,375 @@
+//! The region IR (deusex-web traces/jit-NOTES.md, "IR shape for tc").
+//!
+//! A `Region` is a small control-flow graph of `Block`s compiled as one unit (one wasm function,
+//! one LLVM function). Inside a block, values are SSA: every op defines at most one value, its
+//! own index in the block's `ops`, once. Values never cross blocks: a block receives the guest
+//! state as **block parameters** (`Param(k)`: the eight GPRs in state-struct order, then the
+//! flags word), and every edge into a block passes all `NP` of them as arguments. There are no
+//! phis; a back end that wants them (LLVM) derives them from the edges.
+//!
+//! The CPU state struct (`LoadState`/`StoreState`, offsets below) is the region's interface with
+//! the interpreter: it is read at region entry (the entry block's parameters) and after a
+//! fallback, and written at every exit and before every fallback, so faults, the interpreter
+//! and other threads always see an ordinary Context at a region edge.
+//!
+//! Local slots (`LoadSlot`/`StoreSlot`) are for guest stack slots a frame analysis has promoted
+//! (tc's frame.rs); the JIT front end doesn't create any yet. `Call` carries its calling
+//! convention and stack adjustment, as tc knows them; the JIT passes `Conv::Unknown`.
+
+/// An SSA value: the index of the op that defines it, within its block.
+pub type V = u32;
+/// A block of the region.
+pub type B = u32;
+
+/// Block parameters: eax ecx edx ebx esi edi esp ebp (the state struct's first eight words, as
+/// runtime::Regs lays them out), then the flags word.
+pub const NP: usize = 9;
+pub const P_FLAGS: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bin {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrU,
+    ShrS,
+    Eq,
+    Ne,
+    LtU,
+    LtS,
+    LeU,
+    LeS,
+    GtU,
+    GtS,
+    GeU,
+    GeS,
+    /// The low 32 bits of the product.
+    Mul,
+    /// The high 32 bits of the signed 64-bit product.
+    MulHS,
+    /// The high 32 bits of the unsigned 64-bit product.
+    MulHU,
+    /// Single-precision a + b, a - b, a * b on the values' bit patterns, round to nearest, by
+    /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
+    /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default
+    /// NaN 0xffc0_0000. Denormals in and out, as MXCSR's reset value has it.
+    FAdd,
+    FSub,
+    FMul,
+}
+
+/// A calling convention, where the producer knows it (tc's call analysis); `Unknown` for the JIT,
+/// which runs the callee by guest semantics (pushes and `ret n`) whatever it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conv {
+    Unknown,
+    Cdecl,
+    Stdcall,
+    Thiscall,
+    Fastcall,
+}
+
+/// Leaving the region: the state values to write back, how it leaves (`kind`), the last guest
+/// instruction run (`at`), the instructions run in this block (`count`; the back end adds the
+/// region's running total), the next guest pc (a value), the inline-call frame it leaves from
+/// (`Region::frames`), and for a call, its return address (`next`).
+#[derive(Clone, Debug)]
+pub struct Exit {
+    pub kind: u32,
+    pub at: u32,
+    pub count: u32,
+    pub pc: V,
+    pub frame: u32,
+    pub next: u32,
+    pub state: [V; NP],
+}
+
+/// Interpret on at `pc` (`at` was an ordinary instruction).
+pub const EXIT_NEXT: u32 = 0;
+/// The jump at `at` goes to `pc`.
+pub const EXIT_JUMP: u32 = 1;
+/// A fallback instruction changed control flow (the host keeps its Flow).
+pub const EXIT_FLOW: u32 = 2;
+/// The call at `at` calls `pc`, returning to `next` (the host pushes `next`).
+pub const EXIT_CALL: u32 = 3;
+/// The `ret` at `at` returned to `pc` (already popped).
+pub const EXIT_RET: u32 = 4;
+
+/// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
+/// this block up to and including the branch. A back edge has `poll`: the exit taken instead
+/// every so often (the host's interrupt, preemption and thread-yield checks), with the flags in
+/// its `state` materialised even where `args` leave them dead.
+#[derive(Clone, Debug)]
+pub struct Edge {
+    pub to: B,
+    pub args: [V; NP],
+    pub count: u32,
+    pub poll: Option<Box<Exit>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Target {
+    Block(Edge),
+    Out(Exit),
+}
+
+/// A guest call the region doesn't run inline. The state (`exit.state`) is written back first;
+/// `exit.pc` is the callee. With `cont`, the call returns into block `cont`, whose parameters are
+/// read back from the state struct (tc); without, the region exits with `EXIT_CALL` (the JIT).
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub conv: Conv,
+    /// Bytes the callee pops past its return address (`ret n`), when known.
+    pub stack_adj: Option<u32>,
+    pub exit: Exit,
+    pub cont: Option<B>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// Block parameter k (0..NP).
+    Param(u32),
+    Const(u32),
+    /// The 32-bit word of the state struct at this offset.
+    LoadState(u32),
+    StoreState(u32, V),
+    Bin(Bin, V, V),
+    Eqz(V),
+    Popcnt(V),
+    /// The single (bits) truncated to a signed i32, saturating; NaN is 0 (wasm's
+    /// `i32.trunc_sat_f32_s`). x86's out-of-range result is the front end's.
+    F32ToI32(V),
+    /// c ? a : b
+    Select(V, V, V),
+    /// The x87 register stack in the state struct (`X87`).
+    X87(X87),
+    /// Guest memory at a guest address, 1, 2 or 4 bytes.
+    Load {
+        size: u8,
+        signed: bool,
+        addr: V,
+    },
+    Store {
+        size: u8,
+        addr: V,
+        val: V,
+    },
+    /// A promoted local slot (tc: a guest stack slot).
+    LoadSlot(u32),
+    StoreSlot(u32, V),
+    /// `state` is written back, then the interpreter steps the region's instruction `k`; the
+    /// state struct then holds the state. If the step changed control flow, the region exits
+    /// (`EXIT_FLOW`) having run `count` instructions of this block, from inline frame `frame`.
+    Fallback {
+        k: u32,
+        count: u32,
+        frame: u32,
+        state: [V; NP],
+    },
+    /// A tail jump to `target` out of an inline frame, which the host may run in place (a call
+    /// through an import thunk, `jmp [iat]`): `state` is written back, then the host runs
+    /// `target` if it is a builtin, as the interpreter's `jmp` to it would (dispatch), and
+    /// writes the state and the address it returned to (`S_RES`). The value: 0 if the host
+    /// declined (nothing ran; the jump leaves the region), 1 if it ran and the region may carry
+    /// on, 2 if it ran but the region's code changed meanwhile (leave at `S_RES`).
+    Ext {
+        target: V,
+        state: [V; NP],
+    },
+    /// If the value is non-zero, take the target; else carry on with the next op.
+    BrIf(V, Target),
+    /// Terminators.
+    Br(Target),
+    Call(Box<Call>),
+}
+
+/// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
+/// index at S_FTOP, 8 when empty. A push at top 0 and a pop at 8 do nothing; st(i) is st[top + i],
+/// st[7] past the end. Values in and out are bit patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X87 {
+    /// Push the single with these bits, widened (a NaN comes back quiet, its payload kept:
+    /// Intel SDM vol. 1, 4.8.3.4 and table 4-7, as cvtss2sd and fld m32 do).
+    PushF32(V),
+    /// Push the double with these low and high halves, as is (the front end has made a
+    /// signalling NaN quiet, as fld m64 does).
+    PushF64(V, V),
+    /// Push st(i).
+    PushSt(u32),
+    /// st(i) = st(0).
+    SetSt(u32),
+    Pop,
+    /// The value: st(0) narrowed to a single's bits, round to nearest (a NaN comes back quiet
+    /// with its payload's top bits, as cvtsd2ss and fst m32 do).
+    St0F32,
+    /// The value: st(0)'s low or high 32 bits, as is (fst m64's quieting is the front end's).
+    St0Lo,
+    St0Hi,
+    /// Push the signed 32-bit integer (fild m16, sign-extended, and m32: exact).
+    PushI32(V),
+    /// Push the signed 64-bit integer with these low and high halves, rounded to nearest, ties
+    /// to even (fild m64; Rust's `i64 as f64`).
+    PushI64(V, V),
+    /// Swap st(0) and st(i) (fxch; both past the end are st[7]).
+    Xch(u32),
+    /// The values: st(0) rounded to an integer by the control word's rounding mode (S_FCW bits
+    /// 10-11: nearest even, down, up, toward zero), or the "integer indefinite" (the type's
+    /// minimum) when that is out of the type's range or NaN, as runtime fpu.rs to_i16, to_i32
+    /// and to_i64 (fist/fistp). An i16 comes sign-extended; an i64 as its low and high halves.
+    St0I16,
+    St0I32,
+    St0I64Lo,
+    St0I64Hi,
+}
+
+impl X87 {
+    /// Whether the op defines a value.
+    pub fn has_value(&self) -> bool {
+        matches!(
+            self,
+            X87::St0F32
+                | X87::St0Lo
+                | X87::St0Hi
+                | X87::St0I16
+                | X87::St0I32
+                | X87::St0I64Lo
+                | X87::St0I64Hi
+        )
+    }
+}
+
+impl Op {
+    pub fn is_terminator(&self) -> bool {
+        matches!(self, Op::Br(_) | Op::Call(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// The guest address it starts at (several blocks may share one: inline frames).
+    pub pc: u32,
+    pub ops: Vec<Op>,
+}
+
+/// Block 0 is the entry: its parameters come from the state struct.
+#[derive(Clone, Debug, Default)]
+pub struct Region {
+    pub pc: u32,
+    pub blocks: Vec<Block>,
+    /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).
+    pub slots: u32,
+    /// Inline-call frames: frame id -> the return addresses of the calls run inline, outermost
+    /// first (frame 0 is the region's own level, with none).
+    pub frames: Vec<Vec<u32>>,
+}
+
+// ---- The state struct: Regs' first eight words, then flags and the exit's fields.
+/// The FS segment base (runtime Regs::fs_base, the thread's TEB in Win32 code), read only: an
+/// `fs:` operand's address adds it. Regs' own offset, so tc's state struct (the CPU itself) has
+/// it in place; the JIT's host copies it in (lib.rs `exec`).
+pub const S_FS: u32 = 44;
+pub const S_FLAGS: u32 = 52;
+pub const S_KIND: u32 = 56;
+pub const S_AT: u32 = 60;
+pub const S_COUNT: u32 = 64;
+pub const S_FRAME: u32 = 68;
+pub const S_NEXT: u32 = 72;
+/// The JIT's poll countdown at the exit (the back edges taken are the start value less this).
+pub const S_POLL: u32 = 76;
+/// `Op::Ext`: the address the builtin returned to.
+pub const S_RES: u32 = 80;
+/// xmm0-7, 16 bytes each (lane 0 first), for the regions whose code uses them; the host copies
+/// the registers such a region uses in and out around it (front.rs Stats::xmm).
+pub const S_XMM: u32 = 128;
+/// mm0-7, 8 bytes each (lane 0 first), as the XMM registers: front.rs's vector registers 8-15.
+pub const S_MM: u32 = 256;
+/// The x87 stack's top index (runtime FPU::st_top), then st[0..8] as f64, for the regions whose
+/// code uses them (front.rs Stats::xmm's X87 bit).
+pub const S_FTOP: u32 = 320;
+pub const S_ST: u32 = 328;
+/// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
+/// move it, fist/fistp round by its RC field.
+pub const S_FCW: u32 = 392;
+pub const STATE_SIZE: u32 = 400;
+
+/// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
+/// are 8-15.
+pub fn xmm_off(r: u32, lane: u32) -> u32 {
+    if r < 8 {
+        S_XMM + r * 16 + lane * 4
+    } else {
+        S_MM + (r - 8) * 8 + lane * 4
+    }
+}
+
+/// The state struct offset of block parameter k.
+pub fn param_off(k: u32) -> u32 {
+    if k == P_FLAGS { S_FLAGS } else { k * 4 }
+}
+
+/// Checks the region's invariants (debug builds and tests): every block ends in exactly one
+/// terminator, values are defined before use, edges name existing blocks.
+pub fn verify(r: &Region) -> Result<(), String> {
+    let nb = r.blocks.len() as u32;
+    for (bi, b) in r.blocks.iter().enumerate() {
+        let n = b.ops.len();
+        if n == 0 || !b.ops[n - 1].is_terminator() {
+            return Err(format!("block {bi} doesn't end in a terminator"));
+        }
+        let ok_v = |v: V, at: usize| (v as usize) < at;
+        let ok_t = |t: &Target, at: usize| match t {
+            Target::Block(e) => {
+                e.to < nb
+                    && e.args.iter().all(|&a| ok_v(a, at))
+                    && e.poll
+                        .as_ref()
+                        .is_none_or(|x| x.state.iter().all(|&a| ok_v(a, at)))
+            }
+            Target::Out(x) => ok_v(x.pc, at) && x.state.iter().all(|&a| ok_v(a, at)),
+        };
+        for (i, op) in b.ops.iter().enumerate() {
+            let good = match op {
+                Op::Param(k) => (*k as usize) < NP,
+                Op::Const(_) | Op::LoadState(_) => true,
+                Op::LoadSlot(s) => *s < r.slots,
+                Op::StoreSlot(s, x) => *s < r.slots && ok_v(*x, i),
+                Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) | Op::F32ToI32(x) => ok_v(*x, i),
+                Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
+                Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
+                Op::X87(X87::PushF32(x)) => ok_v(*x, i),
+                Op::X87(X87::PushF64(x, y) | X87::PushI64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
+                Op::X87(X87::PushI32(x)) => ok_v(*x, i),
+                Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
+                Op::X87(
+                    X87::Pop
+                    | X87::St0F32
+                    | X87::St0Lo
+                    | X87::St0Hi
+                    | X87::St0I16
+                    | X87::St0I32
+                    | X87::St0I64Lo
+                    | X87::St0I64Hi,
+                ) => true,
+                Op::Load { addr, .. } => ok_v(*addr, i),
+                Op::Store { addr, val, .. } => ok_v(*addr, i) && ok_v(*val, i),
+                Op::Fallback { state, .. } => state.iter().all(|&a| ok_v(a, i)),
+                Op::Ext { target, state } => ok_v(*target, i) && state.iter().all(|&a| ok_v(a, i)),
+                Op::BrIf(c, t) => ok_v(*c, i) && ok_t(t, i),
+                Op::Br(t) => i + 1 == n && ok_t(t, i),
+                Op::Call(c) => {
+                    i + 1 == n
+                        && ok_v(c.exit.pc, i)
+                        && c.exit.state.iter().all(|&a| ok_v(a, i))
+                        && c.cont.is_none_or(|b| b < nb)
+                }
+            };
+            if !good {
+                return Err(format!("block {bi} op {i}: {op:?}"));
+            }
+        }
+    }
+    Ok(())
+}

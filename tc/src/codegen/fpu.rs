@@ -465,7 +465,10 @@ impl<'a> CodeGen<'a> {
             Fninit => {
                 // Also empties the stack, which is how a program recovers from
                 // leaving values on it.
+                // The status word is cleared too, condition codes included (Intel SDM
+                // FNINIT; issue 908).
                 self.line("ctx.cpu.fpu.control = 0x037f;");
+                self.line("ctx.cpu.fpu.cc = 0;");
                 self.line("ctx.cpu.fpu.st_top = 8;");
                 if self.fpu_depth.get().is_some() {
                     self.fpu_depth.set(Some(0));
