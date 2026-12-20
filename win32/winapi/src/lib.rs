@@ -102,6 +102,8 @@ pub mod psapi;
 mod ptr;
 mod rect;
 pub mod region;
+#[cfg(target_os = "linux")]
+pub mod replay;
 mod resample;
 pub(crate) mod reserved;
 pub mod sdl2;
