@@ -599,6 +599,7 @@ pub fn GetLongPathNameW(
 /// as given, any other replaced by its short name (shortname.rs: NTFS's LONGDI~1 form; Wine's
 /// names are hashed).
 // provenance: wine-informed dlls/kernelbase/file.c GetShortPathNameW
+// Wine: dlls/kernelbase/file.c GetShortPathNameA, GetShortPathNameW
 #[win32_derive::dllexport]
 pub fn GetShortPathNameA(
     ctx: &mut Context,

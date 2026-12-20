@@ -12,8 +12,8 @@
 //! that collide get their numbers in the directory's name order (the order FindFirstFile lists),
 //! and a file made later that sorts first can take another's number (faked, kind differs). Past
 //! ~4 NTFS switches to a hashed form; here the number keeps counting.
-// provenance-default: own (Microsoft's documented rule; Wine's ntdll hash_short_file_name hashes
-// instead, so its names differ, and isn't used)
+// provenance-default: clean (written from Microsoft's documented rule; Wine's ntdll
+// hash_short_file_name hashes instead, so its names differ, and isn't used)
 
 use std::collections::HashSet;
 
@@ -32,10 +32,7 @@ fn short_char(c: char) -> Option<char> {
 /// and its extension (up to 3); None when nothing of the base is left (only spaces and periods).
 fn basis(long: &str) -> Option<(String, String)> {
     let name = long.trim_start_matches('.');
-    let (base, ext) = match name.rfind('.') {
-        Some(k) => (name.get(..k).unwrap_or(""), name.get(k + 1..).unwrap_or("")),
-        None => (name, ""),
-    };
+    let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     let base: String = base.chars().filter_map(short_char).collect();
     let ext: String = ext.chars().filter_map(short_char).take(3).collect();
     (!base.is_empty()).then_some((base, ext))

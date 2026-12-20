@@ -426,33 +426,34 @@ pub(crate) fn system_process_info(ctx: &mut Context, info: u32, size: u32) -> (u
     if size < len {
         return (STATUS_INFO_LENGTH_MISMATCH, len);
     }
-    let mut out = vec![0u8; len as usize];
-    let mut put = |off: u32, v: u32| {
-        if let Some(b) = out.get_mut(off as usize..off as usize + 4) {
-            b.copy_from_slice(&v.to_le_bytes());
-        }
-    };
-    put(0x04, count); // dwThreadCount (NextEntryOffset 0: the only entry)
-    // ProcessName: Length, MaximumLength (u16s), Buffer
-    put(0x38, (name_len * 2) | ((name_len * 2 + 2) << 16));
-    put(0x3c, info.wrapping_add(names_at));
-    put(0x40, NORMAL_BASE_PRIORITY); // dwBasePriority
-    put(0x44, me); // UniqueProcessId
-    put(0x48, super::child::parent_process_id()); // ParentProcessId
-    put(0x50, 1); // SessionId: Windows' interactive session (Vista on; 0 is the services')
-    for (i, &tid) in threads.iter().enumerate() {
-        let t = SPI_HEADER_SIZE + (i as u32) * STI_SIZE;
-        put(t + 0x20, me); // ClientId.UniqueProcess
-        put(t + 0x24, tid); // ClientId.UniqueThread
-        put(t + 0x28, NORMAL_BASE_PRIORITY); // dwCurrentPriority
-        put(t + 0x2c, NORMAL_BASE_PRIORITY); // dwBasePriority
-    }
-    for (i, u) in name.iter().enumerate() {
-        let at = names_at as usize + 2 * i;
-        if let Some(b) = out.get_mut(at..at + 2) {
-            b.copy_from_slice(&u.to_le_bytes());
+    // The header's u32 words (SPI_HEADER_SIZE / 4), then each thread's (STI_SIZE / 4), then the
+    // name and the padding to `len`.
+    let mut hdr = [0u32; 46];
+    for (word, v) in [
+        (1, count), // dwThreadCount (NextEntryOffset 0: the only entry)
+        // ProcessName: Length, MaximumLength (u16s), then Buffer
+        (14, (name_len << 1) | (name_len.wrapping_add(1) << 17)),
+        (15, info.wrapping_add(names_at)),
+        (16, NORMAL_BASE_PRIORITY),              // dwBasePriority
+        (17, me),                                // UniqueProcessId
+        (18, super::child::parent_process_id()), // ParentProcessId
+        (20, 1), // SessionId: Windows' interactive session (Vista on; 0 is the services')
+    ] {
+        if let Some(w) = hdr.get_mut(word) {
+            *w = v;
         }
     }
+    let mut out: Vec<u8> = hdr.iter().flat_map(|w| w.to_le_bytes()).collect();
+    for &tid in &threads {
+        // KernelTime, UserTime, CreateTime, dwTickCount, StartAddress (8 words), ClientId
+        // (UniqueProcess, UniqueThread), dwCurrentPriority, dwBasePriority, then 4 more words.
+        let words = std::iter::repeat_n(0u32, 8)
+            .chain([me, tid, NORMAL_BASE_PRIORITY, NORMAL_BASE_PRIORITY])
+            .chain(std::iter::repeat_n(0, 4));
+        out.extend(words.flat_map(u32::to_le_bytes));
+    }
+    out.extend(name.iter().chain(&[0]).flat_map(|u| u.to_le_bytes()));
+    out.resize(len as usize, 0);
     if info == 0 || !crate::guest::write_bytes(&mut ctx.memory, info, &out) {
         return (STATUS_ACCESS_VIOLATION, len);
     }
