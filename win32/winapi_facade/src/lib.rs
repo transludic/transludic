@@ -295,6 +295,8 @@ mod export_kinds_tests {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n == "winapi" || n.starts_with("winapi_"))
             })
+            // A crate, not any directory of that name (a leftover target or src dir).
+            .filter(|p| p.join("Cargo.toml").is_file())
             .map(|p| p.join("src"))
             .filter(|p| p.is_dir())
             .collect();
@@ -332,6 +334,15 @@ mod export_kinds_tests {
                     let text = std::fs::read_to_string(&p).unwrap();
                     let lines: Vec<&str> = text.lines().collect();
                     for (i, l) in lines.iter().enumerate() {
+                        // A hand-written builtin (build_scan.rs's `pub fn <f>_stdcall(ctx: &mut
+                        // Context) -> Cont`) counts toward the root's floor; the listing check
+                        // below is the dllexports'.
+                        if l.trim_start().starts_with("pub fn ")
+                            && l.contains("_stdcall(ctx: &mut Context) -> Cont")
+                        {
+                            n += 1;
+                            continue;
+                        }
                         if !l.trim_start().starts_with(attr) {
                             continue;
                         }
@@ -397,11 +408,14 @@ mod export_kinds_tests {
         for keys in [&kinds, &table] {
             let (missing, seen) = unlisted(&roots, keys);
             for (r, n) in &seen {
-                // A split-out crate holds DLLs, so at least one builtin; the facade none.
+                // A split-out crate holds DLLs, so at least one builtin (dllexport or
+                // hand-written); the facade none.
                 let floor = if r.ends_with("winapi/src") {
                     500
                 } else if r.ends_with("winapi_d3dx9/src") {
                     300
+                } else if r.ends_with("winapi_misc/src") {
+                    200
                 } else if r.ends_with("winapi_facade/src") {
                     0
                 } else {
@@ -463,10 +477,12 @@ mod build_scan_tests {
 
     include!("../../winapi/build_scan.rs");
 
-    /// A fresh fixture tree under the target's temp dir: `roots` of (crate dir, [(file under src,
+    /// A fresh fixture tree under OUT_DIR: `roots` of (crate dir, [(file under src,
     /// contents)]); returns each crate's src.
     fn fixture(name: &str, roots: &[(&str, &[(&str, &str)])]) -> Vec<PathBuf> {
-        let base = std::env::temp_dir().join(format!("build_scan_{name}_{}", std::process::id()));
+        // Under this crate's OUT_DIR (the target dir), not the system temp dir.
+        let base =
+            Path::new(env!("OUT_DIR")).join(format!("build_scan_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         roots
             .iter()
@@ -535,6 +551,21 @@ mod build_scan_tests {
             &[
                 ("winapi", &[("dll.rs", &a)]),
                 ("winapi_one", &[("dll.rs", &a)]),
+            ],
+        );
+        export_tables(&srcs);
+    }
+
+    /// A module under two roots is refused even with no builtin in it (a file left behind in the
+    /// core by a split).
+    #[test]
+    #[should_panic(expected = "module util is defined under both")]
+    fn a_module_in_two_roots_is_refused() {
+        let srcs = fixture(
+            "dupmod",
+            &[
+                ("winapi", &[("util.rs", "pub fn f() {}\n"), ("lib.rs", "")]),
+                ("winapi_one", &[("util/mod.rs", ""), ("lib.rs", "")]),
             ],
         );
         export_tables(&srcs);

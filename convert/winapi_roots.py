@@ -4,8 +4,9 @@ win32/winapi_*/src (the split-out leaf crates such as winapi_d3dx9, and the faca
 winapi_facade, which re-exports them all as `winapi`), sorted. A top-level file or directory
 under any root is a module of that one `winapi` ("d3dx9_27" in winapi_d3dx9 is `winapi::d3dx9_27`),
 so whatever reads winapi's sources reads every root: convert/winapi_have.py (tc's --builtins),
-audit-panics.py, audit-panic-tiers.py. win32/winapi_facade/build.rs names the crates it scans by
-hand; its every_dllexport_is_listed test globs the same roots and fails on one it misses."""
+audit-panics.py, audit-panic-tiers.py. win32/winapi_facade/build.rs scans the crates
+win32/winapi_facade/leaves.rs lists (LEAF_CRATES); its every_dllexport_is_listed test globs the
+same roots and fails on one the list misses."""
 import glob
 import os
 
