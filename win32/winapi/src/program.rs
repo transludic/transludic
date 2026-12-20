@@ -18,6 +18,8 @@ use crate::kernel32;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::modules::set_modules_for_tests;
 use crate::modules::{InitState, MODULES, Module, base_name, normalize, stem};
+
+pub mod hooks;
 pub use crate::modules::{bases, find_by_base, find_by_name, is_loaded, module_of};
 
 /// GetModuleHandle of a translated module: its handle once it is loaded, after any load another
@@ -469,6 +471,7 @@ pub fn run(
 ) {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
+    hooks::install_all();
     crate::trace::init(&host::trace_spec());
     // THESEUS_LIFT=0: lifted replacements of hooked functions off, the translations run (A/B of
     // one build, natively or on the web).

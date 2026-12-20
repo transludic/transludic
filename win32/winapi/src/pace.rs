@@ -90,8 +90,8 @@ pub fn before_peek(ctx: &mut Context) {
         return;
     }
     loop {
-        if !crate::kernel32::in_critical_section() {
-            crate::winmm::run_timers(ctx);
+        if !crate::hooks::in_critical_section() {
+            crate::hooks::run_timers(ctx);
         }
         let c = host::refresh_count().unwrap_or(count);
         let now = host::host().time();

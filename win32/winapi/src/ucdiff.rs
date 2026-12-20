@@ -796,7 +796,7 @@ pub fn run(ctx: &mut Context) -> ! {
         }
     };
     let (stack, heap) = {
-        let mut m = crate::kernel32::mappings();
+        let mut m = crate::hooks::mappings();
         (
             m.alloc("ucdiff stack".into(), STACK_SIZE),
             m.alloc("ucdiff stub heap".into(), STUB_HEAP_SIZE),
@@ -805,7 +805,7 @@ pub fn run(ctx: &mut Context) -> ! {
     let guest_len = ctx.memory.bytes.len();
     // The image: every mapping's bytes.
     {
-        let maps = crate::kernel32::mappings().vec().clone();
+        let maps = crate::hooks::mappings().vec().clone();
         let mut txt = create("image.txt");
         let mut bin = std::io::BufWriter::new(create("image.bin"));
         let _ = writeln!(txt, "guest_size {guest_len:x}");

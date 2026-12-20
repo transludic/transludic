@@ -612,7 +612,7 @@ fn safepoint() {
     if parallel()
         && !OWN.get()
         && !ACQUIRING.get()
-        && crate::kernel32::own_suspended() != Some(false)
+        && crate::hooks::own_thread_suspended() != Some(false)
     {
         acquire();
         release();
@@ -789,7 +789,7 @@ fn acquire() {
         // it stops where it takes the turn back, the next point after which it would run.
         // (It holds the turn here, though DEPTH doesn't count it yet: not a check_held case.)
         ACQUIRING.set(true);
-        let suspended = crate::kernel32::self_suspended();
+        let suspended = crate::hooks::self_suspended();
         ACQUIRING.set(false);
         if !suspended {
             OWN.set(true);
@@ -1195,7 +1195,7 @@ pub fn wait_until<T>(
     let mut warned = false;
     loop {
         // A thread another one terminated stops here, before it claims anything it waited for.
-        crate::kernel32::stop_if_terminated();
+        crate::hooks::stop_if_terminated();
         // Read before `ready`: a signal between `ready` and the sleep below ends the sleep
         // (issue 1740).
         let seen = *SIGNALS.lock().unwrap_or_else(|e| e.into_inner());

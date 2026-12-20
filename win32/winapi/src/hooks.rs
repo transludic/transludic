@@ -1,0 +1,185 @@
+//! Hook slots: what the core's diagnostics and scheduling (bot, crash, idle, pace, memstat, ucdiff,
+//! stall, gil, com) ask of the DLLs above them (kernel32, heap, winmm, user32, dsound, d3d9). The
+//! program fills every slot once, before anything runs (program::hooks::install_all), so these
+//! modules name no DLL module and can sit below the DLLs in a crate of their own (deusex-web
+//! traces/crate-split-map.md, step C2). A slot is a plain fn pointer: one struct, so a slot the
+//! program doesn't fill doesn't compile.
+
+use std::ops::Range;
+use std::sync::{MutexGuard, OnceLock};
+
+use runtime::{Context, Mappings, Memory};
+
+/// One heap's numbers, for memstat: heap::Heap's stats (size, free, top), segments (range, free
+/// bytes), big blocks' ranges and (count, bytes), with its address and description.
+pub struct HeapStat {
+    pub addr: u32,
+    pub desc: String,
+    pub stats: (u32, u32, u32),
+    pub segments: Vec<(Range<u32>, u32)>,
+    pub big_ranges: Vec<Range<u32>>,
+    pub big_blocks: (usize, u32),
+}
+
+/// A thread object's state, for bot's `threads`.
+pub struct ThreadObject {
+    pub id: u32,
+    pub exit_code: Option<u32>,
+    pub suspend: u32,
+}
+
+/// The slots. Each says whose function fills it.
+pub struct Hooks {
+    /// winmm: a timer callback is running on this thread.
+    pub in_timer: fn() -> bool,
+    /// winmm: ms from `now` until the next timer is due (0 if one is due), None without one that may run.
+    pub next_timer_in: fn(u32) -> Option<i32>,
+    /// winmm: (timer callbacks run, ticks dropped) since the last call.
+    pub take_timer_counts: fn() -> (u32, u32),
+    /// winmm: run the timers that are due (false if this thread couldn't).
+    pub run_timers: fn(&mut Context) -> bool,
+    /// kernel32: this thread holds a critical section.
+    pub in_critical_section: fn() -> bool,
+    /// kernel32: this thread's suspend count is above 0 (None: not a known thread).
+    pub own_suspended: fn() -> Option<bool>,
+    /// kernel32: this thread is suspended (and waits here until resumed).
+    pub self_suspended: fn() -> bool,
+    /// kernel32: a thread another one terminated stops here.
+    pub stop_if_terminated: fn(),
+    /// kernel32: ExitProcess.
+    pub exit_process: fn(&mut Context, u32) -> u32,
+    /// kernel32: the process's guest mappings.
+    pub mappings: fn() -> MutexGuard<'static, Mappings>,
+    /// kernel32: the address registered for a function with register_export, if any.
+    pub lookup_export: fn(&str, &str) -> Option<u32>,
+    /// kernel32: allocate from the process heap.
+    pub process_heap_alloc: fn(&mut Memory<'_>, u32) -> u32,
+    /// kernel32: each thread object's id, exit code and suspend count.
+    pub thread_objects: fn() -> Vec<ThreadObject>,
+    /// kernel32 and heap: the process heap, then the other heaps, by address.
+    pub heaps: fn() -> Vec<HeapStat>,
+    /// heap: the pool of freed big blocks (bytes, ranges).
+    pub heap_pool_stats: fn() -> (u32, usize),
+    /// user32: the last messages, as JSON.
+    pub recent_messages_json: fn() -> String,
+    /// user32: the pixel a scripted wait looks for.
+    pub script_pixel_wanted: fn() -> Option<(u32, u32)>,
+    /// user32: queue scripted input.
+    pub script_push: fn(&str),
+    /// user32: frames presented so far.
+    pub frames: fn() -> u64,
+    /// dsound: the bots' `audio` report.
+    pub dsound_bot_report: fn() -> String,
+    /// d3d9: memstat's lines.
+    pub d3d9_memstat: fn() -> Vec<String>,
+}
+
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+/// Fill the slots (program::hooks::install_all). Once: a second call keeps the first set.
+pub fn install(hooks: Hooks) {
+    let _ = HOOKS.set(hooks);
+}
+
+/// The slots. A test (this crate's, or one built with test-util) gets the program's set without a
+/// program start. Otherwise a use before install_all is a startup bug: say so and stop.
+fn get() -> &'static Hooks {
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        HOOKS.get_or_init(crate::program::hooks::all)
+    }
+    #[cfg(not(any(test, feature = "test-util")))]
+    {
+        match HOOKS.get() {
+            Some(h) => h,
+            None => {
+                log::error!("hooks: used before program::hooks::install_all");
+                std::process::abort()
+            }
+        }
+    }
+}
+
+pub fn in_timer() -> bool {
+    (get().in_timer)()
+}
+
+pub fn next_timer_in(now: u32) -> Option<i32> {
+    (get().next_timer_in)(now)
+}
+
+pub fn take_timer_counts() -> (u32, u32) {
+    (get().take_timer_counts)()
+}
+
+pub fn run_timers(ctx: &mut Context) -> bool {
+    (get().run_timers)(ctx)
+}
+
+pub fn in_critical_section() -> bool {
+    (get().in_critical_section)()
+}
+
+pub fn own_thread_suspended() -> Option<bool> {
+    (get().own_suspended)()
+}
+
+pub fn self_suspended() -> bool {
+    (get().self_suspended)()
+}
+
+pub fn stop_if_terminated() {
+    (get().stop_if_terminated)()
+}
+
+pub fn exit_process(ctx: &mut Context, code: u32) -> u32 {
+    (get().exit_process)(ctx, code)
+}
+
+pub fn mappings() -> MutexGuard<'static, Mappings> {
+    (get().mappings)()
+}
+
+pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
+    (get().lookup_export)(dll, func)
+}
+
+pub fn process_heap_alloc(mem: &mut Memory<'_>, size: u32) -> u32 {
+    (get().process_heap_alloc)(mem, size)
+}
+
+pub fn thread_objects() -> Vec<ThreadObject> {
+    (get().thread_objects)()
+}
+
+pub fn heaps() -> Vec<HeapStat> {
+    (get().heaps)()
+}
+
+pub fn heap_pool_stats() -> (u32, usize) {
+    (get().heap_pool_stats)()
+}
+
+pub fn recent_messages_json() -> String {
+    (get().recent_messages_json)()
+}
+
+pub fn script_pixel_wanted() -> Option<(u32, u32)> {
+    (get().script_pixel_wanted)()
+}
+
+pub fn script_push(text: &str) {
+    (get().script_push)(text)
+}
+
+pub fn frames() -> u64 {
+    (get().frames)()
+}
+
+pub fn dsound_bot_report() -> String {
+    (get().dsound_bot_report)()
+}
+
+pub fn d3d9_memstat() -> Vec<String> {
+    (get().d3d9_memstat)()
+}
