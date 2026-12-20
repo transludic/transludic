@@ -3264,7 +3264,7 @@ pub(crate) fn stream_read_len(count: u32, stride: u32, end: u32) -> u64 {
     if count == 0 {
         0
     } else {
-        ((count - 1) as u64)
+        (count.saturating_sub(1) as u64)
             .saturating_mul(stride as u64)
             .saturating_add(end as u64)
     }

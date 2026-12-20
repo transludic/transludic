@@ -193,8 +193,8 @@ impl Shadow {
             return Some(b);
         }
         for (base, b) in &self.extra {
-            if addr >= *base
-                && let Some(p) = b.get((addr - base) as usize..)
+            if let Some(off) = addr.checked_sub(*base)
+                && let Some(p) = b.get(off as usize..)
                 && !p.is_empty()
             {
                 return Some(p.get(..len).unwrap_or(p));
