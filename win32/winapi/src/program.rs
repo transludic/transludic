@@ -709,6 +709,8 @@ pub fn run(
     lock.init_process(&mut ctx);
     drop(lock);
     kernel32::set_startup_dir();
+    // A child's console, copied from its parent's (kernel32/console_inherit.rs).
+    kernel32::seed_inherited_console(&mut ctx);
     #[cfg(feature = "x64")]
     crate::data_imports::bind(&mut ctx);
     {

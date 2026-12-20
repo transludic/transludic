@@ -16,7 +16,8 @@
 //!   standard input its input;
 //! - a process starts without a console, as a GUI program does under Wine; a console program's
 //!   inherited console isn't modelled (it gets ERROR_INVALID_HANDLE from these calls until it
-//!   calls AllocConsole), reported once (CreateConsoleScreenBuffer's own line for it).
+//!   calls AllocConsole), reported once (CreateConsoleScreenBuffer's own line for it), except a
+//!   child of a process with a console here, which starts with a copy of it (console_inherit.rs).
 
 use runtime::Context;
 

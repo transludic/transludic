@@ -129,6 +129,8 @@ mod console_rect;
 pub use console_rect::*;
 mod console_cp;
 pub use console_cp::*;
+mod console_inherit;
+pub use console_inherit::seed_inherited_console;
 mod sysinfo2;
 pub use sysinfo2::*;
 mod waitreg;
@@ -166,6 +168,8 @@ mod tests_cname;
 mod tests_console_cp;
 #[cfg(test)]
 mod tests_console_fixes;
+#[cfg(test)]
+mod tests_console_inherit;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
