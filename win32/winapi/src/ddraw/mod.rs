@@ -33,6 +33,8 @@ mod tests_cubemap_release;
 #[cfg(test)]
 mod tests_dc_pitch;
 #[cfg(test)]
+mod tests_ddraw2;
+#[cfg(test)]
 mod tests_depth_fill;
 #[cfg(test)]
 mod tests_display_change;
