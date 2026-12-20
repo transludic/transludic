@@ -68,11 +68,18 @@ pub struct Hooks {
     pub script_push: fn(&str),
     /// user32: frames presented so far.
     pub frames: fn() -> u64,
+    /// user32: the calling thread's queue (wake bits, changed bits), GetQueueStatus's two halves.
+    pub queue_bits: fn(&Context) -> (u32, u32),
     /// dsound: the bots' `audio` report.
     pub dsound_bot_report: fn() -> String,
     /// d3d9: memstat's lines.
     pub d3d9_memstat: fn() -> Vec<String>,
 }
+
+/// GetQueueStatus/MsgWaitForMultipleObjects' "any input" mask, for testing queue_bits' wake bits
+/// here without naming user32 (program/hooks.rs checks it equals user32's).
+// Wine: include/winuser.h QS_ALLINPUT (QS_ALLEVENTS | QS_SENDMESSAGE, with QS_TOUCH and QS_POINTER).
+pub(crate) const QS_ALLINPUT: u32 = 0x1cff;
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
@@ -174,6 +181,10 @@ pub fn script_push(text: &str) {
 
 pub fn frames() -> u64 {
     (get().frames)()
+}
+
+pub fn queue_bits(ctx: &Context) -> (u32, u32) {
+    (get().queue_bits)(ctx)
 }
 
 pub fn dsound_bot_report() -> String {

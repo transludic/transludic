@@ -28,10 +28,14 @@ pub(crate) fn all() -> Hooks {
         script_pixel_wanted: crate::user32::script::pixel_wanted,
         script_push: crate::user32::script::push,
         frames,
+        queue_bits: crate::user32::queue_bits,
         dsound_bot_report: crate::dsound::bot_report,
         d3d9_memstat: crate::d3d9::memstat,
     }
 }
+
+// The core's copy of the mask is user32's.
+const _: () = assert!(crate::hooks::QS_ALLINPUT == crate::user32::QS_ALLINPUT);
 
 /// Fill the slots, before anything that uses them runs (program::run, load). Again: no change.
 pub fn install_all() {
@@ -73,4 +77,33 @@ fn heaps() -> Vec<HeapStat> {
 
 fn frames() -> u64 {
     crate::user32::script::FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests_queue_bits {
+    use crate::test_util::{context_of, in_own_process};
+
+    /// The queue_bits slot is filled and forwards to user32: a worker thread's own
+    /// PostQuitMessage sets its queue's posted bits.
+    // Wine: server/queue.c post_quit_message: set_queue_bits(queue, QS_POSTMESSAGE|QS_ALLPOSTMESSAGE).
+    #[test]
+    fn slot_forwards_to_user32() {
+        in_own_process(
+            "program::hooks::tests_queue_bits::slot_forwards_to_user32",
+            || {
+                const QS_POSTMESSAGE: u32 = 0x0008;
+                const QS_ALLPOSTMESSAGE: u32 = 0x0100;
+                let mut ctx = context_of(0x2_0000);
+                ctx.thread_id = 7; // a worker, not the main thread
+                assert_eq!(
+                    crate::hooks::queue_bits(&ctx).0 & crate::hooks::QS_ALLINPUT,
+                    0
+                );
+                crate::user32::PostQuitMessage(&mut ctx, 0);
+                let (wake, _) = crate::hooks::queue_bits(&ctx);
+                assert_eq!(wake, QS_POSTMESSAGE | QS_ALLPOSTMESSAGE);
+                assert_ne!(wake & crate::hooks::QS_ALLINPUT, 0);
+            },
+        );
+    }
 }
