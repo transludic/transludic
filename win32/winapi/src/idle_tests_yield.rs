@@ -147,7 +147,7 @@ fn switch_to_thread_loop_idles() {
 
 /// A Sleep(0) loop's own waits don't restart its streak: the first yield after a wait comes
 /// 15-30 µs after it (the wake-up's cost), past YIELD_GAP_US, and restarted the run about once
-/// in 12 waits, each restart another `spin` of busy yields (issue 2330). Allowed: one in 50
+/// in 12 waits, each restart another `spin` of busy yields (issue 2328). Allowed: one in 50
 /// (a preemption of more than WAKE_GAP_US right after a wake). PACE_DIAG=<file> logs each restart.
 #[test]
 fn sleep0_waits_keep_the_streak() {

@@ -186,7 +186,7 @@ impl Streak {
     /// The first poll after a wait may come up to WAKE_GAP_US late and still continue the run:
     /// the time from a wait's end to the next poll is mostly the wake-up's (a core coming out of
     /// idle, cold caches; 15-30 µs measured natively at a Sleep(0) after its 400 µs sleep, issue
-    /// 2330), not the program's work. Such an excused poll doesn't wait, so a loop that went from
+    /// 2328), not the program's work. Such an excused poll doesn't wait, so a loop that went from
     /// waiting to working stops waiting at its next poll (the gap then is its work).
     fn poll(&mut self, now: u64, spin: u64, gap: u64) -> (bool, Option<u64>) {
         let since = now.saturating_sub(self.last);
@@ -705,7 +705,7 @@ mod tests {
         s
     }
 
-    /// The first yield after a wait comes 25 µs after it (the wake-up's cost, issue 2330): the
+    /// The first yield after a wait comes 25 µs after it (the wake-up's cost, issue 2328): the
     /// loop goes on (the run isn't restarted) but that yield doesn't wait; the next, back to
     /// back, does.
     #[test]
