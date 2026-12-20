@@ -2131,7 +2131,8 @@ impl Backend {
                     // draws copy from the program's pointer, which faults past the memory. A
                     // range past the guest memory (a StartVertex or count of the program's)
                     // skips the draw instead of slicing past the memory.
-                    let Some(bytes) = gx.vertex_bytes(start, len) else {
+                    let indexed = d.indexed.is_some() || d.up_indices.is_some();
+                    let Some(bytes) = gx.draw_vertex_bytes(start, len, indexed) else {
                         log::warn!(
                             "d3d9: draw skipped: stream {} vertices {start:#x}+{len:#x} aren't guest memory",
                             e.stream
@@ -3165,6 +3166,18 @@ impl<'a> Gx<'a> {
         }
         self.bytes(addr, len)
     }
+
+    /// The vertex bytes a draw reads: an indexed draw's range may be cut at its buffer's end
+    /// (vertex_bytes: its indices read only vertices the buffer holds); a non-indexed draw
+    /// reads every vertex of its range, so a cut copy would be a GL buffer shorter than
+    /// draw_arrays reads: `bytes` (None, faked! flag: the draw is skipped) instead.
+    pub fn draw_vertex_bytes(&self, addr: u32, len: usize, indexed: bool) -> Option<&'a [u8]> {
+        if indexed {
+            self.vertex_bytes(addr, len)
+        } else {
+            self.bytes(addr, len)
+        }
+    }
 }
 
 /// A DrawPrimitiveUP's guest bytes, copied for a deferred draw (cs::defer): the indices and
@@ -3211,17 +3224,39 @@ fn up_copies(gx: &Gx<'_>, d: &Draw) -> Vec<(u32, Vec<u8>)> {
     out
 }
 
+/// The objects a draw reads that are still locked (CS: replica.rs sends them as they stand):
+/// its streams and indices, and the bound textures' levels.
+pub(crate) fn drawn_held(st: &State) -> Vec<u32> {
+    let held = |k: &u32| st.objects.get(k).is_some_and(|o| o.locks != 0);
+    let mut v: Vec<u32> = st
+        .streams
+        .values()
+        .map(|s| s.0)
+        .chain([st.indices])
+        .filter(held)
+        .collect();
+    // A texture level still locked that the draw samples goes as it stands too. Wine: a
+    // write map invalidates every location but the map binding (dlls/wined3d/texture.c
+    // texture_resource_sub_resource_map), and nothing at draw checks map_count, so the
+    // draw loads the level from system memory as it stands, as the flag-off draw reads it.
+    for k in st.objects.held() {
+        if !v.contains(&k)
+            && st
+                .textures
+                .values()
+                .any(|&t| t == k || st.objects.get(&t).is_some_and(|o| o.children.contains(&k)))
+        {
+            v.push(k);
+        }
+    }
+    v
+}
+
 pub fn draw(ctx: &Context, st: &mut State, d: &Draw) {
     let d = *d;
     // The buffers it reads, sent even if still locked (replica.rs): only when one is.
-    let held = |k: &u32| st.objects.get(k).is_some_and(|o| o.locks != 0);
     let drawn: Vec<u32> = if super::cs::deferring() {
-        st.streams
-            .values()
-            .map(|s| s.0)
-            .chain([st.indices])
-            .filter(held)
-            .collect()
+        drawn_held(st)
     } else {
         Vec::new()
     };

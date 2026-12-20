@@ -7,6 +7,17 @@
 //!   The sleep here ends half a refresh before the n-th refresh after the last frame shown, so the
 //!   vsync'd present that follows lands on that refresh and nothing waits by spinning. Headless
 //!   runs and THESEUS_VSYNC=0 have no vblank: the interval doesn't wait there (today's behaviour).
+//!   **Opt-in (THESEUS_D3D9_PACE=1):** the refresh comes from FullScreen_RefreshRateInHz, which
+//!   D3D requires to be 0 when windowed, so a windowed device would be paced at an assumed 60 Hz
+//!   and a game on a 120/144 Hz display would drop to 60/72 fps. Until the display's period is
+//!   known here (the pace lane's host refresh clock, `host::refresh::period_ns` on pace-fixes,
+//!   reads SDL's display mode), the default is vsync alone: every frame on the next refresh at
+//!   the display's real rate, as wined3d's swap interval 1 does.
+//!   Wine: dlls/d3d9/device.c wined3dswapinterval_from_d3d (IMMEDIATE 0, DEFAULT/ONE 1 .. FOUR
+//!   4) and dlls/wined3d/swapchain.c swapchain_gl_set_swap_interval (wglSwapIntervalEXT): the
+//!   driver's swap interval on the real display, never a sleep. Where we differ (the default:
+//!   TWO..FOUR shown every refresh, IMMEDIATE still vsync'd natively; headless and
+//!   THESEUS_VSYNC=0: no vblank at all) a faked!(differs) says so.
 //! - THESEUS_FPS_CAP=<n>: at most n frames a second, headless too: deadlines `1/n` apart.
 //!
 //! The sleep is to an absolute deadline (clock_nanosleep TIMER_ABSTIME on CLOCK_MONOTONIC), in
@@ -87,6 +98,39 @@ fn env_cap() -> u64 {
     })
 }
 
+/// THESEUS_D3D9_PACE=1: pace PresentationInterval by sleeping (see the module comment).
+#[cfg(not(target_family = "wasm"))]
+fn interval_pacing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_D3D9_PACE").as_deref() == Some("1"))
+}
+
+/// The interval this Present gets differs from the driver swap interval Wine sets.
+#[cfg(not(target_family = "wasm"))]
+fn note_interval_differs(interval: u32, vblank: bool) {
+    if !vblank {
+        if interval != INTERVAL_IMMEDIATE {
+            crate::faked::faked!(
+                kind: "differs",
+                "d3d9",
+                "Present: PresentationInterval not waited for (headless or THESEUS_VSYNC=0: no vblank; Wine: the driver's swap interval)"
+            );
+        }
+    } else if interval == INTERVAL_IMMEDIATE {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "Present: D3DPRESENT_INTERVAL_IMMEDIATE still waits for the host's vsync (Wine: swap interval 0)"
+        );
+    } else if refreshes(interval) > 1 && !interval_pacing() {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "Present: PresentationInterval TWO..FOUR shown every refresh (Wine: swap interval 2..4; THESEUS_D3D9_PACE=1 sleeps for it)"
+        );
+    }
+}
+
 /// A vsync'd display to pace the interval against (natively: not headless, THESEUS_VSYNC != 0).
 fn vblank() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -133,7 +177,8 @@ thread_local! {
 }
 
 /// Before showing a frame (Present, with the device state unlocked): sleep until it is due.
-/// `interval` is the PresentationInterval, `hz` the display's refresh rate (0: 60).
+/// `interval` is the PresentationInterval, `hz` the display's refresh rate (0: 60; used only
+/// with THESEUS_D3D9_PACE=1).
 pub fn before_show(ctx: &mut Context, interval: u32, hz: u32) {
     #[cfg(target_family = "wasm")]
     {
@@ -142,7 +187,14 @@ pub fn before_show(ctx: &mut Context, interval: u32, hz: u32) {
     #[cfg(not(target_family = "wasm"))]
     {
         let cap = env_cap();
-        let n = if vblank() { refreshes(interval) } else { 0 };
+        let vb = vblank();
+        note_interval_differs(interval, vb);
+        // Opt-in only: the windowed refresh rate isn't known here (module comment).
+        let n = if vb && interval_pacing() {
+            refreshes(interval)
+        } else {
+            0
+        };
         if cap == 0 && n == 0 {
             return;
         }
@@ -171,7 +223,7 @@ pub fn before_show(ctx: &mut Context, interval: u32, hz: u32) {
 /// After the frame was shown (the vsync'd present returned): the interval counts from here.
 pub fn after_show() {
     #[cfg(not(target_family = "wasm"))]
-    if vblank() || env_cap() != 0 {
+    if (vblank() && interval_pacing()) || env_cap() != 0 {
         LAST_SHOWN.set(Some(now_ns()));
     }
 }

@@ -1935,10 +1935,6 @@ fn read_level(ctx: &Context, st: &mut State, surface: u32, o: &Object) -> Option
     Some(out)
 }
 
-/// A buffer's range was handed out by Lock (`size` 0: to the end): the GL backend uploads it
-/// before the next draw. Games stream geometry through dynamic buffers used as rings (Hitman:
-/// Blood Money draws everything so, ~340 locks a frame): D3DLOCK_NOOVERWRITE appends, and
-/// D3DLOCK_DISCARD starts over, which declares the old contents dead.
 /// A buffer's Unlock: one map fewer (note_locked). Still D3D_OK without a Lock, as d3d9's
 /// d3d9_vertexbuffer_Unlock returns D3D_OK whatever wined3d_resource_unmap says (Wine:
 /// dlls/d3d9/buffer.c). The write marks the buffer for the command stream's next delta.
@@ -1948,6 +1944,10 @@ fn unlock_buffer(this: u32) {
     }
 }
 
+/// A buffer's range was handed out by Lock (`size` 0: to the end): the GL backend uploads it
+/// before the next draw. Games stream geometry through dynamic buffers used as rings (Hitman:
+/// Blood Money draws everything so, ~340 locks a frame): D3DLOCK_NOOVERWRITE appends, and
+/// D3DLOCK_DISCARD starts over, which declares the old contents dead.
 fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
     const D3DLOCK_DISCARD: u32 = 0x2000;
     const D3DUSAGE_DYNAMIC: u32 = 0x200;

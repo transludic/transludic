@@ -189,3 +189,135 @@ fn vertex_range_past_the_buffer_is_cut_at_its_end() {
     assert_eq!(gx.vertex_bytes(0x5004, 8), Some(&[5u8, 6, 7, 8][..]));
     RECORD.set(false);
 }
+
+/// A level's pending rows (first, last) meet a newer write in Replica::apply: a whole-level
+/// write (dirty, rows None) absorbs rows in either order, rows union as (min first, max last),
+/// and a clean pending side (the backend uploaded it) leaves the newer rows as they are.
+#[test]
+fn pending_rows_merge_with_a_whole_level_write() {
+    use super::replica::merge_rows;
+    assert_eq!(merge_rows((true, None), (true, Some((2, 3)))), None);
+    assert_eq!(merge_rows((true, Some((2, 3))), (true, None)), None);
+    assert_eq!(
+        merge_rows((true, Some((2, 3))), (true, Some((5, 6)))),
+        Some((2, 6))
+    );
+    assert_eq!(
+        merge_rows((true, Some((5, 9))), (true, Some((2, 6)))),
+        Some((2, 9))
+    );
+    assert_eq!(
+        merge_rows((false, None), (true, Some((2, 3)))),
+        Some((2, 3))
+    );
+    assert_eq!(merge_rows((false, Some((0, 7))), (true, None)), None);
+    assert_eq!(
+        merge_rows((true, Some((2, 3))), (false, None)),
+        Some((2, 3))
+    );
+    assert_eq!(merge_rows((false, None), (false, None)), None);
+    // Through apply, both orders: two deltas reach the replica before its next draw.
+    let rows_after = |first: Option<(u32, u32)>, then: Option<(u32, u32)>, upload: bool| {
+        let mut st = state();
+        let mut m = Mirror::default();
+        let mut r = Replica::default();
+        let level = |rows| Object {
+            data: 0x5000,
+            size: 64,
+            dirty: true,
+            dirty_rows: rows,
+            ..Object::default()
+        };
+        st.objects.insert(0x100, level(first));
+        r.apply(m.diff(&mut st, &|_, n| Some(vec![1; n])));
+        if upload {
+            // The backend uploaded it: the replica's copy is clean.
+            let o = r.st.objects.get_mut(&0x100).unwrap();
+            o.dirty = false;
+            o.dirty_rows = None;
+        }
+        let o = st.objects.get_mut(&0x100).unwrap();
+        o.dirty = true;
+        o.dirty_rows = then;
+        r.apply(m.diff(&mut st, &|_, n| Some(vec![2; n])));
+        let o = r.st.objects.get(&0x100).unwrap();
+        RECORD.set(false);
+        (o.dirty, o.dirty_rows)
+    };
+    assert_eq!(rows_after(None, Some((2, 3)), false), (true, None));
+    assert_eq!(rows_after(Some((2, 3)), None, false), (true, None));
+    assert_eq!(
+        rows_after(Some((2, 3)), Some((5, 6)), false),
+        (true, Some((2, 6)))
+    );
+    assert_eq!(rows_after(None, Some((2, 3)), true), (true, Some((2, 3))));
+}
+
+/// A texture level still locked when a draw samples it goes to that draw as it stands (Wine
+/// loads the level from system memory at draw time, map_count unchecked), as locked streams
+/// do; a locked level no bound texture holds doesn't.
+#[test]
+fn locked_level_a_draw_samples_goes_to_it() {
+    let mut st = state();
+    st.objects.insert(
+        0x200,
+        Object {
+            children: vec![0x201, 0x202],
+            ..Object::default()
+        },
+    );
+    for (k, locks) in [(0x201, 0), (0x202, 1), (0x301, 1)] {
+        st.objects.insert(
+            k,
+            Object {
+                data: 0x5000 + k,
+                size: 4,
+                locks,
+                dirty: true,
+                ..Object::default()
+            },
+        );
+    }
+    st.textures.insert(0, 0x200);
+    assert_eq!(super::glbackend::drawn_held(&st), vec![0x202]);
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    r.apply(m.diff_drawing(&mut st, &|_, _| Some(vec![5; 4]), &[0x202]));
+    assert_eq!(r.shadow.bytes(0x5202, 4), Some(&[5u8; 4][..]));
+    assert!(r.st.objects.get(&0x301).is_none(), "not sampled");
+    // Still locked: the drawn level stays held, so the Unlock's delta sends it again.
+    assert_eq!(super::glbackend::drawn_held(&st), vec![0x202]);
+    st.textures.clear();
+    assert!(super::glbackend::drawn_held(&st).is_empty());
+    RECORD.set(false);
+}
+
+/// CS: a non-indexed draw past its buffer's copy gets nothing (skipped, faked! flag), not a
+/// copy cut at the buffer's end that would be shorter than draw_arrays reads; an indexed draw
+/// still gets the cut copy (vertex_range_past_the_buffer_is_cut_at_its_end).
+#[test]
+fn non_indexed_draw_past_the_buffer_gets_no_cut_copy() {
+    let mut st = state();
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    st.objects.insert(
+        0x100,
+        Object {
+            data: 0x5000,
+            size: 8,
+            ..Object::default()
+        },
+    );
+    r.apply(m.diff(&mut st, &|_, _| Some(vec![1, 2, 3, 4, 5, 6, 7, 8])));
+    let gx = super::glbackend::Gx::shadow(0, &r.shadow);
+    assert_eq!(gx.draw_vertex_bytes(0x5004, 8, false), None);
+    assert_eq!(
+        gx.draw_vertex_bytes(0x5004, 8, true),
+        Some(&[5u8, 6, 7, 8][..])
+    );
+    assert_eq!(
+        gx.draw_vertex_bytes(0x5000, 8, false),
+        Some(&[1u8, 2, 3, 4, 5, 6, 7, 8][..])
+    );
+    RECORD.set(false);
+}

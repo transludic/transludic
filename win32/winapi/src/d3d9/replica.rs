@@ -116,6 +116,15 @@ impl std::ops::Deref for Objects {
 }
 
 impl Objects {
+    /// The objects still locked, while recording (a Lock touches its object, and diff keeps a
+    /// held one touched until its Unlock): a short list, cheap to scan per draw.
+    pub fn held(&self) -> impl Iterator<Item = u32> + '_ {
+        self.touched
+            .iter()
+            .copied()
+            .filter(|k| self.map.get(k).is_some_and(|o| o.locks != 0))
+    }
+
     fn touch(&mut self, k: u32) {
         if recording() {
             self.touched.push(k);
@@ -448,6 +457,22 @@ impl Mirror {
     }
 }
 
+/// The rows still to upload when an object's pending (dirty, rows) meets a newer one (Replica::
+/// apply): rows are (first, last), meaningful only with dirty; None with dirty is the whole
+/// level and absorbs any rows (as d3d6's Unlock merges them, d3d6/mod.rs). A clean side adds
+/// nothing.
+pub(crate) fn merge_rows(
+    old: (bool, Option<(u32, u32)>),
+    new: (bool, Option<(u32, u32)>),
+) -> Option<(u32, u32)> {
+    match (old, new) {
+        ((false, _), (_, n)) => n,
+        ((true, o), (false, _)) => o,
+        ((true, Some((a, b))), (true, Some((c, d)))) => Some((a.min(c), b.max(d))),
+        ((true, _), (true, _)) => None,
+    }
+}
+
 impl Replica {
     /// Apply a delta (render thread, in order). Dirty bookkeeping is merged: what the replica
     /// hasn't uploaded yet stays pending beside the new.
@@ -464,17 +489,14 @@ impl Replica {
         }
         for (k, mut o) in d.objs {
             if let Some(old) = self.st.objects.map.get(&k) {
+                o.dirty_rows = merge_rows((old.dirty, old.dirty_rows), (o.dirty, o.dirty_rows));
+                o.dirty_rect = match (old.dirty, o.dirty) {
+                    (false, _) => o.dirty_rect,
+                    (true, false) => old.dirty_rect,
+                    (true, true) => super::union_rect(old.dirty_rect, o.dirty_rect),
+                };
                 o.dirty |= old.dirty;
                 o.discarded |= old.discarded;
-                o.dirty_rows = match (old.dirty_rows, o.dirty_rows) {
-                    (Some((a, n)), Some((b, m))) => {
-                        let lo = a.min(b);
-                        let hi = a.saturating_add(n).max(b.saturating_add(m));
-                        Some((lo, hi.saturating_sub(lo)))
-                    }
-                    (x, y) => x.or(y),
-                };
-                o.dirty_rect = super::union_rect(old.dirty_rect, o.dirty_rect);
                 let mut locked = old.locked.clone();
                 locked.extend_from_slice(&o.locked);
                 if locked.len() > 16 {
