@@ -1008,7 +1008,7 @@ mod plock {
             wait(2);
         }
         WAITING.fetch_sub(1, Ordering::Relaxed);
-        crate::trace::note_state(0);
+        // Running again is noted by gil::acquire, the only caller of lock().
     }
 
     #[inline]

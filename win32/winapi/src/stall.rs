@@ -56,7 +56,8 @@ impl Watch {
     }
 }
 
-const STATES: [&str; 3] = ["running", "turn", "blocked"];
+// 1 is a wait for the turn (turn mode) or for the lock (parallel mode): gil.rs.
+const STATES: [&str; 3] = ["running", "waiting", "blocked"];
 
 /// One line per used slot of trace::LAST_CALLS: `t<id> <function> ret=<addr> calls=<n> (+<since
 /// the previous report>) <state> for <ms> spins=<n>`. `prev` keeps each slot's call count between
