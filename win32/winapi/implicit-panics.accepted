@@ -681,7 +681,6 @@ d3d9/mod.rs::sampler_index::arith::(s-241) 1
 d3d9/mod.rs::shader_words::arith::i+=(t>>16)&0x7fff 1
 d3d9/mod.rs::shader_words::arith::i+=(t>>24)&0xf 1
 d3d9/mod.rs::shader_words::arith::i+=1 1
-d3d9/mod.rs::trace_frame::arith::at+2 1
 d3d9/pipeline.rs::pipeline_key::index::r[fail] 1
 d3d9/pipeline.rs::pipeline_key::index::r[func] 1
 d3d9/pipeline.rs::pipeline_key::index::r[pass] 1
