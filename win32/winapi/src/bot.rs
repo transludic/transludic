@@ -662,12 +662,52 @@ impl Bot {
 /// From program::run, after the modules registered their coverage and before the program's
 /// code runs: connect and wait for the first step.
 pub fn init() {
-    let Some(path) = envvar::var("THESEUS_BOT").ok().filter(|p| !p.is_empty()) else {
+    let path = envvar::var("THESEUS_BOT").ok().filter(|p| !p.is_empty());
+    if !deterministic_init(path.is_some()) {
+        return;
+    }
+    let Some(path) = path else {
         return;
     };
-    if !host::vclock::on() {
-        log::warn!("THESEUS_BOT without THESEUS_VCLOCK=1: time runs at wall-clock speed");
+    ON.store(true, Ordering::Relaxed);
+    // The first process ends with the controller (its parent). Forked copies don't: their
+    // parent is the copy they were forked from, which ends whenever the explorer is done with
+    // it; they end at their connection's end of file, or by the controller.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    let mut bot = Bot::new(path, "root");
+    bot.serve();
+    *BOT.lock().unwrap() = Some(bot);
+}
+
+/// `THESEUS_DETERMINISTIC=1` (and always with THESEUS_BOT): the bots' deterministic turns
+/// without the bot. Guest threads take turns in a fixed order (gil.rs `parked`) and hand over
+/// only at points the guest's own work decides: its blocking calls and yields, the
+/// interpreter's and JIT's back-edge spin checks (runtime interp.rs SPIN_EVERY), and coverage
+/// counts builds' instruction quantum. With THESEUS_VCLOCK=1 a run is then a function of its
+/// input (THESEUS_INPUT), so two runs or two builds can be compared frame by frame (deusex-web
+/// issue 2480). Returns whether it is on; logs its state once.
+fn deterministic_init(bot: bool) -> bool {
+    let asked = envvar::var("THESEUS_DETERMINISTIC")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    if !bot && !asked {
+        log::info!("deterministic turns off (THESEUS_DETERMINISTIC unset)");
+        return false;
     }
+    let why = if bot {
+        "THESEUS_BOT"
+    } else {
+        "THESEUS_DETERMINISTIC=1"
+    };
+    if !host::vclock::on() {
+        log::warn!("{why} without THESEUS_VCLOCK=1: time runs at wall-clock speed");
+    }
+    if crate::gil::parallel() {
+        log::warn!(
+            "{why}: THESEUS_THREADS=parallel runs guest code in parallel, not deterministic"
+        );
+    }
+    log::warn!("deterministic turns on ({why})");
     crate::tfork::enable();
     crate::gil::first_thread();
     // A virtual CPU: every PREEMPT_BLOCKS instructions of guest code (coverage counts builds) the
@@ -684,14 +724,7 @@ pub fn init() {
         host::vclock::advance(std::time::Duration::from_nanos(PREEMPT_NS));
         crate::gil::preempt();
     });
-    ON.store(true, Ordering::Relaxed);
-    // The first process ends with the controller (its parent). Forked copies don't: their
-    // parent is the copy they were forked from, which ends whenever the explorer is done with
-    // it; they end at their connection's end of file, or by the controller.
-    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    let mut bot = Bot::new(path, "root");
-    bot.serve();
-    *BOT.lock().unwrap() = Some(bot);
+    true
 }
 
 /// Whether the frame being presented is wanted (`frame` will be given its pixels): the step's
