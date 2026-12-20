@@ -80,6 +80,12 @@ fn failure_names_the_exit_code() {
 fn failure_names_the_timeout() {
     let test = concat!(module_path!(), "::failure_names_the_timeout");
     let Some((out, elapsed)) = own_process_timed(test, Some(1), || {
+        // Only the watchdog thread may end it: no kernel timer, whose SIGALRM is 5 s behind it
+        // and could win on a frozen or loaded host.
+        // SAFETY: cancels this (child) process's alarm.
+        unsafe {
+            libc::alarm(0);
+        }
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
