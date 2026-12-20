@@ -1151,6 +1151,12 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
             return DD::ERR_HWNDALREADYSET;
         }
         dd.focus_window = hwnd;
+        // Wine: dlls/ddraw/ddraw.c ddraw1_SetCooperativeLevel sets DDRAW_SCL_DDRAW1 on any
+        // successful call, SETFOCUSWINDOW alone included (ddraw2.c test_coop_level_versions
+        // 4741-4744, ddraw4.c 5883, ddraw7.c 5789: no mode restore after it).
+        if iface == DdIface::V1 {
+            dd.scl_ddraw1 = true;
+        }
         return DD::OK;
     }
     let mut window = hwnd;

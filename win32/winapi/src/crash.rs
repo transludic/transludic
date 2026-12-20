@@ -215,7 +215,7 @@ pub fn note_quit_posted(ctx: &Context, code: i32, main_loop: bool) {
     let mut chain = String::new();
     let _ = write_chain(ctx, &mut chain);
     // (The poster's messages now: the exit may come on another thread, or after more messages.)
-    let msgs = crate::user32::recent_messages_json();
+    let msgs = crate::hooks::recent_messages_json();
     let tid = ctx.thread_id;
     log::warn!(
         "PostQuitMessage({code}) by thread {tid}, return addresses {chain}, last messages {msgs}"
@@ -250,7 +250,7 @@ pub fn report_exit(code: u32) {
         "exit",
         &format!(
             ",\"code\":{code},\"msg\":\"ExitProcess({code})\",\"last_msgs\":{},\"quit_posted\":{quit}",
-            crate::user32::recent_messages_json()
+            crate::hooks::recent_messages_json()
         ),
     );
     #[cfg(not(target_family = "wasm"))]
@@ -509,7 +509,7 @@ fn fail_test(ctx: &mut Context) {
             ctx.dispatch(0x0bad_c0de);
         }
         "exit" => {
-            crate::kernel32::ExitProcess(ctx, 3);
+            crate::hooks::exit_process(ctx, 3);
         }
         "fatal" => report_fatal("Critical Error", "THESEUS_FAIL_TEST"),
         "stack" => {

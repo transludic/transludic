@@ -10,7 +10,7 @@
 //!
 //! The formats: double-buffered RGBA8 for windows, with a 24-bit depth and 8-bit stencil
 //! buffer (what render.rs draws into) and without them (asked for by PFD_DEPTH_DONTCARE).
-// provenance: wine-informed dlls/opengl32/wgl.c wglDescribePixelFormat wglGetPixelFormat wglSwapBuffers; choose() is wine-port (marked there)
+// provenance: wine-informed dlls/opengl32/wgl.c wglDescribePixelFormat wglGetPixelFormat wglSwapBuffers; best_format() is wine-port (marked there)
 
 use crate::Context;
 use std::collections::HashMap;
