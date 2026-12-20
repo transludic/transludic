@@ -404,6 +404,28 @@ pub fn value(area: &'static str, call: &str, what: std::fmt::Arguments) {
     hit_dyn("flag", area, &format!("{call}: {what} ignored"));
 }
 
+/// `s` as a JSON string, at most `max` characters of it.
+pub fn json_str(s: &str, max: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len().min(max) + 2);
+    out.push('"');
+    for c in s.chars().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,28 +492,6 @@ mod tests {
         assert_eq!(n("indexed two"), Some(2));
         assert!(snapshot_json().contains("\"what\":\"dynamic one\",\"n\":2"));
     }
-}
-
-/// `s` as a JSON string, at most `max` characters of it.
-pub fn json_str(s: &str, max: usize) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len().min(max) + 2);
-    out.push('"');
-    for c in s.chars().take(max) {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

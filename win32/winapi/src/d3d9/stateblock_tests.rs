@@ -580,7 +580,7 @@ fn state_management() {
         use Data::*;
         use Event::*;
         let mut ctx = setup();
-        let defaults = lock().render_states.clone();
+        let defaults = (*lock().render_states).clone();
         let tests: Vec<Box<dyn StateTest>> = vec![
             Box::new(Constants { ps: false }),
             Box::new(Constants { ps: true }),

@@ -12,6 +12,13 @@ fn main() {
     // The core's src first, then each split-out crate's, in LEAF_CRATES order. An explicit list,
     // not every win32/winapi_* on disk: rerun-if-changed on win32/ itself would rerun this for
     // any file below it.
+    let mut seen = std::collections::HashSet::new();
+    for c in std::iter::once("winapi").chain(LEAF_CRATES.iter().copied()) {
+        assert!(
+            seen.insert(c),
+            "leaves.rs: {c} is listed twice (or is the core): each crate once"
+        );
+    }
     let srcs: Vec<PathBuf> = std::iter::once("winapi")
         .chain(LEAF_CRATES.iter().copied())
         .map(|c| win32.join(c).join("src"))

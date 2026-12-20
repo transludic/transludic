@@ -480,8 +480,11 @@ pub fn run(
     }
     #[cfg(not(target_family = "wasm"))]
     {
+        // THESEUS_REPLAY_CAPTURE's entry hook, else hookbench's (replay.rs, hookbench.rs).
         #[cfg(target_os = "linux")]
-        crate::hookbench::install();
+        if !crate::replay::install() {
+            crate::hookbench::install();
+        }
         #[cfg(target_os = "linux")]
         crate::ucdiff::install_snap();
         // THESEUS_EXIT_AFTER=<seconds>: exit normally after that long (atexit handlers run, e.g.
@@ -624,6 +627,11 @@ pub fn run(
     #[cfg(target_os = "linux")]
     if crate::ucdiff::active() {
         crate::ucdiff::run(&mut ctx);
+    }
+    // THESEUS_REPLAY: run a hot-path replay corpus instead of the program (replay.rs).
+    #[cfg(target_os = "linux")]
+    if crate::replay::active() {
+        crate::replay::run_corpus(&mut ctx);
     }
 
     // The exe's own imports load before it runs, as the Windows loader would do; one that

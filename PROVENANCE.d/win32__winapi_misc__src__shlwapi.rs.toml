@@ -1,5 +1,5 @@
-# win32/winapi/src/shlwapi.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/shlwapi.rs"
+# win32/winapi_misc/src/shlwapi.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/shlwapi.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["file_name_at", "PathFindExtensionA"]

@@ -9,7 +9,7 @@ use super::pipeline::pipeline_key;
 fn state(zenable: u32, zwrite: u32, depth_stencil: u32) -> State {
     let mut st = State {
         depth_stencil,
-        render_states: vec![0; 256],
+        render_states: vec![0; 256].into(),
         ..Default::default()
     };
     st.render_states[rs::ZENABLE] = zenable;
