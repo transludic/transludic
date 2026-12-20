@@ -258,10 +258,6 @@ d3d9/backend.rs::Backend::count_frame::arith::s.frames+=1 1
 d3d9/backend.rs::Backend::count_upload::arith::s.upload+=uploadasu64 1
 d3d9/backend.rs::Backend::draw::arith::(d.start+minasi32) 1
 d3d9/backend.rs::Backend::draw::arith::(verts*isz) 1
-d3d9/backend.rs::Backend::draw::arith::d.count*2 1
-d3d9/backend.rs::Backend::draw::arith::d.count*3 1
-d3d9/backend.rs::Backend::draw::arith::d.count+1 1
-d3d9/backend.rs::Backend::draw::arith::d.count+2 2
 d3d9/backend.rs::Backend::draw::arith::hi+1-min 1
 d3d9/backend.rs::Backend::draw::arith::index_addr+start_index*isz 1
 d3d9/backend.rs::Backend::draw::arith::s.buffer_draws+=1 1
@@ -337,7 +333,6 @@ d3d9/backend.rs::Backend::set_uniforms::index::view[c] 1
 d3d9/backend.rs::Backend::set_uniforms::slice::st.ps_const_f[..ps_consts.min(st.ps_const_f.len())] 1
 d3d9/backend.rs::Backend::set_uniforms::slice::st.vs_const_f[..vs_consts.min(st.vs_const_f.len())] 1
 d3d9/backend.rs::Backend::setup_vertices::arith::o.data+offset 1
-d3d9/backend.rs::Backend::setup_vertices::arith::uploaded_bytes+=len 1
 d3d9/backend.rs::Backend::setup_vertices::index::self.vbufs[e.streamasusize&15] 2
 d3d9/backend.rs::Backend::sync_buffer::arith::(b-a) 1
 d3d9/backend.rs::Backend::sync_buffer::arith::(offset+len) 1
@@ -372,9 +367,6 @@ d3d9/backend.rs::Backend::texture::arith::y1-y0+1 1
 d3d9/backend.rs::Backend::texture::index::self.textures[&owner] 1
 d3d9/backend.rs::Backend::texture::unwrap::format::gl_format(format::fmt::A8R8G8B8).unwrap() 1
 d3d9/backend.rs::bytemuck_f32::arith::f.len()*4 1
-d3d9/backend.rs::clear::arith::(x+w) 1
-d3d9/backend.rs::clear::arith::(y+h) 1
-d3d9/backend.rs::clear::index::st.render_states[rs::SCISSORTESTENABLE] 1
 d3d9/backend.rs::cmp_func::arith::0x0200+(f.clamp(1,8)-1) 1
 d3d9/backend.rs::create::unwrap::f.as_bytes().try_into().unwrap() 1
 d3d9/backend.rs::decl_elements::index::e[0] 2
@@ -384,16 +376,10 @@ d3d9/backend.rs::decl_elements::index::e[3] 1
 d3d9/backend.rs::decl_elements::index::e[4] 2
 d3d9/backend.rs::decl_elements::index::e[6] 1
 d3d9/backend.rs::decl_elements::index::e[7] 1
-d3d9/backend.rs::dump_surface::arith::p.2+=1 1
-d3d9/backend.rs::dump_surface::unwrap::PENDING.lock().unwrap() 1
 d3d9/backend.rs::dump_texture::arith::w*h 1
 d3d9/backend.rs::dump_texture::arith::w*h*4 1
 d3d9/backend.rs::dump_texture::slice::p[..3] 1
 d3d9/backend.rs::ffp_location::arith::ffp::attr::TEXCOORD0+iasu32 1
-d3d9/backend.rs::forget::arith::b.tex_live.0-=1 1
-d3d9/backend.rs::forget::arith::b.tex_live.1-=t.bytes 1
-d3d9/backend.rs::forget::arith::b.tex_live.2-=t.bytes 1
-d3d9/backend.rs::forget::unwrap::BACKEND.lock().unwrap() 1
 d3d9/backend.rs::fvf_elements::arith::(16+2*i) 1
 d3d9/backend.rs::fvf_elements::arith::(p-0x4)/2 1
 d3d9/backend.rs::fvf_elements::arith::(weights-1) 1
@@ -410,11 +396,6 @@ d3d9/backend.rs::normal_matrix::arith::r*4+c 1
 d3d9/backend.rs::normal_matrix::index::cof[k] 1
 d3d9/backend.rs::normal_matrix::index::m[r*4+c] 1
 d3d9/backend.rs::normal_matrix::index::out[k] 1
-d3d9/backend.rs::present::arith::b.r.height*b.r.scale() 1
-d3d9/backend.rs::present::arith::b.r.width*b.r.scale() 1
-d3d9/backend.rs::read_back::arith::(o.width*o.height*4) 1
-d3d9/backend.rs::read_rgba::arith::(o.width*o.height*4) 1
-d3d9/backend.rs::set_palette::unwrap::BACKEND.lock().unwrap() 1
 d3d9/backend.rs::show::unwrap::BACKEND.lock().unwrap() 1
 d3d9/backend.rs::surface_place::div::(p.children.len()asu32/faces) 1
 d3d9/backend.rs::surface_place::div::TEXTURE_CUBE_MAP_POSITIVE_X+idx/levels 1
@@ -1493,7 +1474,6 @@ hookbench.rs::difftest::unwrap::x.try_into().unwrap() 1
 hookbench.rs::difftest::unwrap::y.try_into().unwrap() 1
 hookbench.rs::hook::arith::CALLS.fetch_add(1,Ordering::Relaxed)+1 1
 hookbench.rs::hook::div::SEEN.fetch_add(1,Ordering::Relaxed)%diff.every 1
-hookbench.rs::in_child::slice::buf[..nasusize] 1
 hookbench.rs::interp_hook::div::SEEN.fetch_add(1,Ordering::Relaxed)%diff.every 1
 hookbench.rs::interp_hook::unwrap::cfg.diff.as_ref().unwrap() 1
 hookbench.rs::words::unwrap::w.try_into().unwrap() 1
