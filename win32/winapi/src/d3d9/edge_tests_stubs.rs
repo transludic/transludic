@@ -37,8 +37,9 @@ fn unimplemented_methods_answer_as_wine_and_are_flagged() {
             assert!(faked("SetClipStatus: clip status ignored"));
             ctx.memory.write::<[u32; 2]>(at, [0xdead_beef, 0xdead_beef]);
             assert_eq!(IDirect3DDevice9::GetClipStatus(&mut ctx, 0, at), S_OK);
-            assert_eq!(ctx.memory.read::<[u32; 2]>(at), [0, 0]);
-            assert!(faked("GetClipStatus: a zeroed D3DCLIPSTATUS9"));
+            // Wine: dlls/wined3d/device.c wined3d_device_get_clip_status leaves it untouched.
+            assert_eq!(ctx.memory.read::<[u32; 2]>(at), [0xdead_beef, 0xdead_beef]);
+            assert!(faked("GetClipStatus: D3DCLIPSTATUS9 left untouched"));
             // Patches: D3D_OK, nothing drawn.
             assert_eq!(IDirect3DDevice9::DrawRectPatch(&mut ctx, 0, 1, 0, 0), S_OK);
             assert!(faked("DrawRectPatch: nothing drawn"));

@@ -124,3 +124,49 @@ fn fill_refuses_what_wine_refuses() {
         },
     );
 }
+
+/// The rect: on 32x32 surfaces, {4,4,8,8} fills and {5,5,7,7} is D3DERR_INVALIDCALL for DXT1
+/// only (Windows: dlls/d3d9/tests/visual.c test_color_fill); an empty or out-of-bounds rect is
+/// WINEDDERR_INVALIDRECT (Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions,
+/// no Windows test), the surface left as it was.
+#[test]
+fn fill_checks_the_rect_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::fill_checks_the_rect_as_wine"),
+        || {
+            let mut ctx = context();
+            const RECT: u32 = 0x3000;
+            let mut fill = |ctx: &mut Context, s: u32, r: [i32; 4]| {
+                ctx.memory.write(RECT, r);
+                IDirect3DDevice9::ColorFill(ctx, 0, s, RECT, 0xdead_beef)
+            };
+            let (dxt, argb) = (0x9600_0020, 0x9600_0040);
+            put(
+                dxt,
+                surface(32, 32, fmt::DXT1, 0, D3DPOOL_DEFAULT, 0),
+                Kind::Surface,
+            );
+            put(
+                argb,
+                surface(32, 32, fmt::A8R8G8B8, 0, D3DPOOL_DEFAULT, 0),
+                Kind::Surface,
+            );
+            assert_eq!(fill(&mut ctx, dxt, [4, 4, 8, 8]), S_OK);
+            assert_eq!(fill(&mut ctx, dxt, [5, 5, 7, 7]), D3DERR_INVALIDCALL);
+            assert_eq!(fill(&mut ctx, argb, [4, 4, 8, 8]), S_OK);
+            assert_eq!(fill(&mut ctx, argb, [5, 5, 7, 7]), S_OK);
+            let at = DATA + (argb & 0xff) * 0x100;
+            ctx.memory[at..][..4].fill(0x5a);
+            for r in [
+                [1, 0, 1, 4],
+                [0, 4, 4, 4],
+                [0, 0, 33, 4],
+                [0, 0, 4, 33],
+                [-1, 0, 4, 4],
+            ] {
+                assert_eq!(fill(&mut ctx, argb, r), 0x8876_0096, "{r:?}");
+            }
+            assert_eq!(ctx.memory[at..][..4], [0x5a; 4]);
+        },
+    );
+}

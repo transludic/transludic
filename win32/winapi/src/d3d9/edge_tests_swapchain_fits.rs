@@ -94,3 +94,81 @@ fn additional_swapchain_refuses_beyond_memory() {
         },
     );
 }
+
+/// A 16x16 device with an automatic D24S8 depth buffer.
+fn device_with_depth(ctx: &mut Context) -> u32 {
+    crate::user32::create_host_window("t", 16, 16);
+    let d3d = Direct3DCreate9(ctx, 32);
+    ctx.memory
+        .write(A, params(16, 16, D3DFMT_X8R8G8B8, D3DFMT_D24S8));
+    assert_eq!(
+        IDirect3D9::CreateDevice(ctx, d3d, 0, 1, 0, 0x40, A, OUT),
+        S_OK
+    );
+    ctx.memory.read::<u32>(OUT)
+}
+
+/// Reset to 40000x40000 R5G6B5 with a D24S8 auto depth: the back buffer fits, the depth
+/// surface doesn't, and the Reset is D3DERR_INVALIDCALL (Wine: dlls/wined3d/device.c
+/// wined3d_device_reset fails when the auto depth texture can't be made). Only the HRESULT is
+/// asserted: Wine's device is left not reset (D3DERR_DEVICENOTRESET), ours as it was.
+#[test]
+fn reset_refuses_auto_depth_beyond_memory() {
+    in_own_process(
+        concat!(module_path!(), "::reset_refuses_auto_depth_beyond_memory"),
+        || {
+            let mut ctx = setup();
+            let dev = device_with_depth(&mut ctx);
+            ctx.memory
+                .write(A, params(40000, 40000, D3DFMT_R5G6B5, D3DFMT_D24S8));
+            assert_eq!(
+                IDirect3DDevice9::Reset(&mut ctx, dev, A),
+                D3DERR_INVALIDCALL
+            );
+        },
+    );
+}
+
+/// Reset without EnableAutoDepthStencil lets go of the automatic depth buffer, whatever
+/// AutoDepthStencilFormat says; one with it makes a new one. The HRESULTs are Wine's
+/// test_reset (dlls/d3d9/tests/device.c: Reset TRUE then GetDepthStencilSurface S_OK, Reset
+/// FALSE then D3DERR_NOTFOUND and NULL). No Wine test looks at the surface itself: that the
+/// old one goes is wined3d_device_reset's (dlls/wined3d/device.c, auto_depth_stencil_view
+/// decref'd on every Reset), so none is left at a size swapchain_fits never checked.
+#[test]
+fn reset_without_auto_depth_releases_it() {
+    in_own_process(
+        concat!(module_path!(), "::reset_without_auto_depth_releases_it"),
+        || {
+            let mut ctx = setup();
+            let dev = device_with_depth(&mut ctx);
+            let depth = lock().auto_depth;
+            assert_ne!(depth, 0);
+            // EnableAutoDepthStencil FALSE, AutoDepthStencilFormat still D24S8 (as Wine's test).
+            let mut pp = params(32, 32, D3DFMT_X8R8G8B8, D3DFMT_D24S8);
+            pp[9] = 0;
+            ctx.memory.write(A, pp);
+            assert_eq!(IDirect3DDevice9::Reset(&mut ctx, dev, A), S_OK);
+            ctx.memory.write::<u32>(OUT, 0xdead_beef);
+            assert_eq!(
+                IDirect3DDevice9::GetDepthStencilSurface(&mut ctx, dev, OUT),
+                D3DERR_NOTFOUND
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+            {
+                let st = lock();
+                assert_eq!(st.auto_depth, 0);
+                assert!(!st.objects.contains_key(&depth));
+            }
+            // Reset with it again: a new one (Wine: Reset TRUE, GetDepthStencilSurface S_OK).
+            ctx.memory
+                .write(A, params(16, 16, D3DFMT_X8R8G8B8, D3DFMT_D24S8));
+            assert_eq!(IDirect3DDevice9::Reset(&mut ctx, dev, A), S_OK);
+            assert_eq!(
+                IDirect3DDevice9::GetDepthStencilSurface(&mut ctx, dev, OUT),
+                S_OK
+            );
+            assert_ne!(ctx.memory.read::<u32>(OUT), 0);
+        },
+    );
+}

@@ -1598,6 +1598,9 @@ pub fn image_size(format: u32, width: u32, height: u32) -> (u32, u32) {
     (pitch, pitch.saturating_mul(height.div_ceil(block).max(1)))
 }
 
+/// wined3d's WINEDDERR_INVALIDRECT (MAKE_WINED3DHRESULT(150), DDERR_INVALIDRECT's value).
+const WINEDDERR_INVALIDRECT: u32 = 0x8876_0096;
+
 /// Whether an image of this size has a size in bytes at all (image_size doesn't overflow), with
 /// `depth` slices: a guest asking for a 100000x100000 surface gets D3DERR_INVALIDCALL, as from a
 /// driver, not a size that wrapped (a small buffer the program then writes far past) or, with
@@ -4523,7 +4526,13 @@ pub mod IDirect3DDevice9 {
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = dev[2];
         }
-        if !swapchain_fits(&pp) {
+        // Swap chains share the device's depth surface: one is made (so its size checked) only
+        // when the device has none (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_init).
+        let mut fits = pp;
+        if lock().auto_depth != 0 {
+            fits[9] = 0;
+        }
+        if !swapchain_fits(&fits) {
             return D3DERR_INVALIDCALL;
         }
         ctx.memory.write(pPresentationParameters, pp);
@@ -4615,6 +4624,14 @@ pub mod IDirect3DDevice9 {
             pp[2] = D3DFMT_X8R8G8B8;
         }
         if !swapchain_fits(&pp) {
+            // Wine: dlls/d3d9/device.c d3d9_device_reset leaves a failed Reset's device not
+            // reset (TestCooperativeLevel D3DERR_DEVICENOTRESET, dlls/d3d9/tests/device.c
+            // test_reset); here it stays as it was.
+            crate::faked::faked!(
+                kind: "differs",
+                "d3d9",
+                "Reset: a refused Reset leaves the device as it was, not D3DERR_DEVICENOTRESET"
+            );
             return D3DERR_INVALIDCALL;
         }
         // After a lost device the backend is made again. Wine fails the Reset
@@ -4635,9 +4652,10 @@ pub mod IDirect3DDevice9 {
         );
         note_fullscreen_mode(pp[8]);
         ctx.memory.write(pPresentationParameters, pp);
-        // A device made without an automatic depth buffer gets one when the Reset asks for it.
-        // Wine: dlls/wined3d/device.c wined3d_device_reset (auto_depth_stencil_view created when
-        // EnableAutoDepthStencil is set)
+        // Wine: dlls/wined3d/device.c wined3d_device_reset lets go of the automatic depth
+        // buffer and makes one when EnableAutoDepthStencil is set, of AutoDepthStencilFormat at
+        // the new size: here a device without one gets one, one it has takes the new size
+        // below, and one a Reset without EnableAutoDepthStencil drops is let go.
         let need_depth = pp[9] != 0 && lock().auto_depth == 0;
         if need_depth {
             let depth = create_implicit(
@@ -4674,6 +4692,19 @@ pub mod IDirect3DDevice9 {
         let rt = [state.backbuffer, 0, 0, 0];
         state.render_targets = rt;
         state.depth_stencil = if pp[9] != 0 { state.auto_depth } else { 0 };
+        // Without EnableAutoDepthStencil the device lets go of its automatic depth buffer
+        // (Wine: wined3d_device_reset decrefs auto_depth_stencil_view): one the program still
+        // holds stays, as a back buffer outliving its chain (detach_held), else it goes once
+        // unbound. Its AutoDepthStencilFormat at the new size was never checked (swapchain_fits).
+        let dropped_depth = if pp[9] == 0 {
+            std::mem::take(&mut state.auto_depth)
+        } else {
+            0
+        };
+        if let Some(o) = state.objects.get_mut(&dropped_depth) {
+            o.implicit = false;
+            o.detached = true;
+        }
         let bound = bindings(&state);
         // The back buffer and the automatic depth buffer take the new size: their GL storage
         // is made again at next use, their guest memory at next lock.
@@ -4703,6 +4734,13 @@ pub mod IDirect3DDevice9 {
         }
         for o in recording.map(|b| b.held()).unwrap_or_default() {
             bind_unref(ctx, o);
+        }
+        let unheld = lock()
+            .objects
+            .get(&dropped_depth)
+            .is_some_and(|o| o.refs == 0 && o.binds == 0);
+        if unheld {
+            free(ctx, dropped_depth);
         }
         S_OK
     }
@@ -5524,6 +5562,22 @@ pub mod IDirect3DDevice9 {
         {
             return D3DERR_INVALIDCALL;
         }
+        // Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions: an empty or
+        // out-of-bounds rect (taken unsigned) is WINEDDERR_INVALIDRECT, one off a block
+        // format's block boundaries D3DERR_INVALIDCALL (Windows: d3d9/tests/visual.c).
+        if let Some([l, t, rr, b]) = r.map(|r| r.map(|v| v as u32)) {
+            if l >= rr || rr > o.width || t >= b || b > o.height {
+                return WINEDDERR_INVALIDRECT;
+            }
+            let m = format_block(o.format).0 - 1;
+            if l & m != 0
+                || t & m != 0
+                || (rr & m != 0 && rr != o.width)
+                || (b & m != 0 && b != o.height)
+            {
+                return D3DERR_INVALIDCALL;
+            }
+        }
         if !gl_backed(&st, surface) {
             // A surface in guest memory (an offscreen plain one): fill it there, the colour
             // packed in its format.
@@ -5539,12 +5593,15 @@ pub mod IDirect3DDevice9 {
                         let le = v.to_le_bytes();
                         let px = le.get(..bytes as usize).unwrap_or(&le);
                         let [l, t, rr, b] = r.unwrap_or([0, 0, o.width as i32, o.height as i32]);
+                        let (x0, x1) = (l.max(0) as u32, (rr.max(0) as u32).min(o.width));
+                        let row = px.repeat(x1.saturating_sub(x0) as usize);
                         for y in t.max(0) as u32..(b.max(0) as u32).min(o.height) {
-                            for x in l.max(0) as u32..(rr.max(0) as u32).min(o.width) {
-                                let at = data
-                                    .wrapping_add(y.wrapping_mul(pitch))
-                                    .wrapping_add(x.wrapping_mul(bytes));
-                                let _ = crate::guest::write_bytes(&mut ctx.memory, at, px);
+                            let at = data
+                                .wrapping_add(y.wrapping_mul(pitch))
+                                .wrapping_add(x0.wrapping_mul(bytes));
+                            if !crate::guest::write_bytes(&mut ctx.memory, at, &row) {
+                                log::warn!("d3d9: ColorFill: row {y} at {at:#x} not writable");
+                                break;
                             }
                         }
                     }
@@ -6150,7 +6207,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DCLIPSTATUS9* pClipStatus)
     #[win32_derive::dllexport]
-    pub fn GetClipStatus(ctx: &mut Context, _this: u32, pClipStatus: u32) -> u32 {
+    pub fn GetClipStatus(_ctx: &mut Context, _this: u32, pClipStatus: u32) -> u32 {
         note("IDirect3DDevice9::GetClipStatus");
         if super::tracing() {
             log::info!(
@@ -6159,17 +6216,14 @@ pub mod IDirect3DDevice9 {
             );
         }
         // Wine: dlls/wined3d/device.c wined3d_device_get_clip_status (a FIXME stub: null is
-        // D3DERR_INVALIDCALL, else D3D_OK with the structure untouched). Here it is zeroed
-        // (no clip planes crossed, nothing clipped) rather than left as the program's garbage.
+        // D3DERR_INVALIDCALL, else D3D_OK with the structure untouched), as here.
         if pClipStatus == 0 {
             return D3DERR_INVALIDCALL;
         }
         crate::faked::faked!(
-            kind: "differs",
             "d3d9",
-            "GetClipStatus: a zeroed D3DCLIPSTATUS9, no clip status tracked (Wine leaves it untouched)"
+            "GetClipStatus: D3DCLIPSTATUS9 left untouched (a stub, as Wine)"
         );
-        ctx.memory.write::<[u32; 2]>(pClipStatus, [0, 0]);
         S_OK
     }
 
