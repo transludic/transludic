@@ -1631,12 +1631,25 @@ fn fpu_get(ctx: &Context, i: &Dec, n: u32) -> f64 {
             let a = ea(ctx, i);
             match i.memory_size() {
                 MemorySize::Float32 => ctx.memory.read::<f32>(a) as f64,
-                MemorySize::Float64 => ctx.memory.read::<f64>(a),
+                MemorySize::Float64 => quiet_f64(ctx.memory.read::<f64>(a)),
                 MemorySize::Float80 => crate::f80_to_f64(ctx.memory.read::<[u8; 10]>(a)),
                 _ => unimplemented(ctx, i, "x87 memory operand"),
             }
         }
         _ => unimplemented(ctx, i, "x87 operand"),
+    }
+}
+
+/// A double's signalling NaN made quiet (the top fraction bit set; sign and payload kept), as the
+/// x87 does when it loads or stores one with the invalid-operation exception masked (Intel SDM
+/// vol. 1 4.8.3.4; deusex-web issue 2190). The stack keeps f64s, so a raw copy kept it
+/// signalling. Singles go through the host's widening and narrowing (cvtss2sd and cvtsd2ss on
+/// x86), which quieten.
+fn quiet_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(v.to_bits() | 1 << 51)
+    } else {
+        v
     }
 }
 
@@ -1647,7 +1660,7 @@ fn fpu_set(ctx: &mut Context, i: &Dec, n: u32, v: f64) {
             let a = ea(ctx, i);
             match i.memory_size() {
                 MemorySize::Float32 => ctx.memory.write::<f32>(a, v as f32),
-                MemorySize::Float64 => ctx.memory.write::<f64>(a, v),
+                MemorySize::Float64 => ctx.memory.write::<f64>(a, quiet_f64(v)),
                 MemorySize::Float80 => ctx.memory.write::<[u8; 10]>(a, crate::f64_to_f80(v)),
                 _ => unimplemented(ctx, i, "x87 memory operand"),
             }

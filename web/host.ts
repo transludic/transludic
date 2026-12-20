@@ -26,7 +26,7 @@ import { EVENTS_URL } from "./config.js";
 import { Presenter, unknownSurface } from "./present.js";
 import { isPostedFrame, Surfaces } from "./surfaces.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
-import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
+import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_CRYSIS, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
@@ -1989,6 +1989,29 @@ const PROGRAMS = new Map<string, Program>([
       ["THESEUS_REGISTRY", "C:\\HaloTrial\\registry.txt"],
     ],
   }] as [string, Program]]),
+  // The Crysis single-player demo (deusex-web/crysis; CryEngine 2 on Direct3D 9): C:\ is
+  // public/crysis (crysis/web_tree.sh: the demo's files in C:\Crysis, the shader store
+  // theseus-fx and the player's profile and shader cache under C:\Users\Player), listed in
+  // crysis-index.json. Private: the user's own copy; in a hosted build only behind SHIP_CRYSIS (a
+  // local/LAN preview build, publish/build.py; never the live site).
+  ...(SHIP_CRYSIS ? [["cry_prog", {
+    title: "Crysis (SP demo)",
+    files: tree("crysis"),
+    d3d9: true,
+    // A 1280 MB guest (build-wasm.sh): the module's minimum is 1327 MB. In the island level the
+    // wasm memory reached 1451 MB after 600 s (deusex-web traces/crystc-NOTES.md, web2); its
+    // growth over a long play isn't known yet, so the maximum leaves room past Halo's 1536.
+    memory: [1344, 2048],
+    env: [
+      ["THESEUS_CMDLINE", "C:\\Crysis\\Bin32\\Crysis.exe -dx9 -DEVMODE +map island"],
+      ["THESEUS_CWD", "C:\\Crysis\\Bin32"],
+      // The environment of the native runs (deusex-web traces/crystc-NOTES.md, run 7 and on).
+      ["THESEUS_THREADS", "parallel"],
+      ["THESEUS_NET", "null"],
+      // HLSL compiled offline (tools/shadercap): no compiler runs in the page.
+      ["THESEUS_FX_STORE", "C:\\Crysis\\theseus-fx"],
+    ],
+  }] as [string, Program]] : []),
   // The Prey PC demo (deusex-web/prey; id Tech 4): the C:\ tree (the demo in C:\Prey: prey.exe
   // and base\demo00.pk4, as prey/extract.sh leaves them) served from public/prey, listed in
   // prey-index.json. OpenGL through the compatibility front end on WebGPU. Private: the user's own
@@ -2174,7 +2197,7 @@ async function main() {
     // No program named (a bookmark or home-screen icon of the bare page): a list of the games
     // instead of the old default, Minesweeper, which the dev server's exe/ may not have.
     // (A hosted build goes back to its landing page instead, below.)
-    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"], ["halo_prog", "Halo: Combat Evolved Trial"], ["sc_prog", "StarCraft (demo)"]];
+    const games: [string, string][] = [["rap_prog", "Red Alert"], ["utp_prog", "Unreal Tournament"], ["dxp_prog", "Deus Ex"], ["duk_prog", "Duke Nukem 3D (shareware)"], ["hbm_prog", "Hitman: Blood Money"], ["halo_prog", "Halo: Combat Evolved Trial"], ["cry_prog", "Crysis (SP demo)"], ["sc_prog", "StarCraft (demo)"]];
     const keep = params.toString();
     document.body.innerHTML =
       `<div style="font:20px system-ui;padding:2em;color:#ddd;background:#111;min-height:100vh">` +

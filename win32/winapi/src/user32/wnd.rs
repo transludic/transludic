@@ -130,6 +130,9 @@ pub struct Windows {
     /// The foreground thread (Some(0): none, the desktop has it); None until a window is first
     /// activated, when the main thread's active window is the foreground one.
     pub foreground: Option<u32>,
+    /// Windows being created that aren't in their parent's z-order yet (cbt_create: during the
+    /// HCBT_CREATEWND hooks); children() leaves them out.
+    pub unlinked: std::collections::BTreeSet<u32>,
 }
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -874,7 +877,28 @@ fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option
     ctx.memory.write::<u32>(cbtc, at);
     ctx.memory.write::<u32>(cbtc.wrapping_add(4), 0); // HWND_TOP
     ctx.cpu.regs.esp = at;
+    // The hooks see the window not yet shown and not yet in its parent's z-order: Wine's
+    // dlls/win32u/window.c NtUserCreateWindowEx creates it with cs.style & ~WS_VISIBLE and
+    // server/window.c create_window puts it on the parent's unlinked list, linked (HWND_BOTTOM
+    // for a child, HWND_TOP otherwise) only after WM_NCCREATE, and shown after WM_CREATE (win.c
+    // cbt_hook_proc: GWL_STYLE is the CREATESTRUCT's style without WS_VISIBLE; GW_HWNDPREV and
+    // GW_HWNDNEXT are 0). Here both hold during the hooks only: from WM_NCCREATE on the window
+    // has its z-order place and WS_VISIBLE.
+    let shown = {
+        let mut ws = state().windows.borrow_mut();
+        ws.unlinked.insert(hwnd);
+        ws.windows
+            .get_mut(&hwnd)
+            .is_some_and(|w| std::mem::replace(&mut w.visible, false))
+    };
     let r = super::hooks::call_hooks(ctx, WH_CBT, HCBT_CREATEWND, hwnd, cbtc);
+    {
+        let mut ws = state().windows.borrow_mut();
+        ws.unlinked.remove(&hwnd);
+        if let Some(w) = ws.windows.get_mut(&hwnd).filter(|_| shown) {
+            w.visible = true;
+        }
+    }
     ctx.cpu.regs.esp = saved_esp;
     if r != 0 {
         return None;
@@ -919,6 +943,33 @@ pub(crate) fn create_dialog_window(
 /// CreateWindowEx for a class registered with RegisterClassEx. Returns None for classes
 /// only window.rs knows (RegisterClass), which keep the old single-window path.
 pub fn create_window_ex(
+    ctx: &mut Context,
+    ex_style: u32,
+    class: u32,
+    name: u32,
+    style: u32,
+    xywh: [i32; 4],
+    parent: u32,
+    menu: u32,
+    hinstance: u32,
+    param: u32,
+    wide: bool,
+) -> Option<HWND> {
+    // An MDI child: its parent checked and its style, position, id and creation parameters
+    // fixed first (Wine: dlls/user32/win.c WIN_CreateWindowEx; mdi.rs).
+    if ex_style & super::mdi::WS_EX_MDICHILD != 0 {
+        return super::mdi::create_child(
+            ctx, ex_style, class, name, style, xywh, parent, hinstance, param, wide,
+        );
+    }
+    create_window_ex_plain(
+        ctx, ex_style, class, name, style, xywh, parent, menu, hinstance, param, wide,
+    )
+}
+
+/// CreateWindowEx once an MDI child's arguments are fixed (create_window_ex).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_window_ex_plain(
     ctx: &mut Context,
     ex_style: u32,
     class: u32,
@@ -1169,7 +1220,7 @@ pub fn create_window_ex(
         }
     }
     let saved_esp = ctx.cpu.regs.esp;
-    let cs = (saved_esp - 0x40) & !0xf;
+    let cs = saved_esp.wrapping_sub(0x40) & !0xf;
     ctx.cpu.regs.esp = cs;
     for (i, v) in [
         param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, cs_style, name,
@@ -1178,7 +1229,8 @@ pub fn create_window_ex(
     .iter()
     .enumerate()
     {
-        ctx.memory.write::<u32>(cs + 4 * i as u32, *v);
+        ctx.memory
+            .write::<u32>(cs.wrapping_add((i as u32).wrapping_mul(4)), *v);
     }
     let ok = send_message(ctx, hwnd, WM_NCCREATE, 0, cs) != 0;
     state().windows.borrow_mut().creating_title = None;
@@ -1231,6 +1283,9 @@ pub fn create_window_ex(
         (my as u32 & 0xffff) << 16 | (mx as u32 & 0xffff),
     );
     maximize_created(ctx, hwnd, style);
+    // The parent's WM_PARENTNOTIFY(WM_CREATE) (Wine: create_window's send_parent_notify): an MDI
+    // client's only, which tracks its children by it.
+    super::mdi::created(ctx, hwnd);
     // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
     // WS_VISIBLE window, which exposes it), and a top-level one activated (its show is a
     // set_window_pos without SWP_NOACTIVATE).
@@ -1300,6 +1355,9 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     if !cbt_destroy_allowed(ctx, h) {
         return false;
     }
+    // A child's parent is told first (Wine: NtUserDestroyWindow's send_parent_notify): an MDI
+    // client's only, which drops the child from its list.
+    super::mdi::destroying(ctx, h);
     destroy_window_tree(ctx, h, 0)
 }
 
@@ -3274,19 +3332,20 @@ pub(crate) fn set_z_order(hwnd: u32, after: u32) {
 /// set_parent_window: link_window(WINPTR_TOP) for top-level, user32 tests dialog.c
 /// test_GetDlgItem: the first child created is the top one); here z-order is creation order
 /// (handles grow, so creation order is handle order), until SetWindowPos moves one
-/// (set_z_order).
+/// (set_z_order). A window still being created (Windows::unlinked: during its HCBT_CREATEWND
+/// hooks) isn't listed, as Wine keeps it on the parent's unlinked list.
 pub(crate) fn children(parent: u32) -> Vec<u32> {
     let ws = state().windows.borrow();
     let top = parent == 0 || parent == super::DESKTOP_HWND;
     let mut list: Vec<u32> = ws
         .windows
         .iter()
-        .filter(|(_, w)| {
-            if top {
+        .filter(|(h, w)| {
+            (if top {
                 w.parent == 0
             } else {
                 w.parent == parent
-            }
+            }) && !ws.unlinked.contains(h)
         })
         .map(|(&h, _)| h)
         .collect();

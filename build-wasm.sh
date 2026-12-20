@@ -79,6 +79,11 @@ guest_feature() {
         # guest, half the declared memory (deusex-web halo/NOTES.md). HALO_GUEST=1280m: that one.
         halo_prog) if [ "${HALO_GUEST:-}" = 1280m ]; then echo "-F runtime/guest-1280m"
             else echo "-F runtime/guest-512m -F runtime/guest-fold"; fi ;;
+        # The Crysis SP demo: Crysis.exe is fixed at 0x39000000-0x392B0000 (915 MB) and its guest
+        # top stays there (deusex-web traces/crystc-NOTES.md "Web build 1": every allocation went
+        # below it), so it needs more than the default 1 GB; 1280 MB is the largest web guest
+        # (guest-2g, the native build's, is a compile_error on wasm32).
+        cry_prog) echo "-F runtime/guest-1280m" ;;
     esac
 }
 
