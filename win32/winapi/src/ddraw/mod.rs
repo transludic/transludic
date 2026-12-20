@@ -59,6 +59,8 @@ mod tests_getdc_lock;
 #[cfg(test)]
 mod tests_lock_desc_size;
 #[cfg(test)]
+mod tests_lock_rect;
+#[cfg(test)]
 mod tests_lost_device;
 #[cfg(test)]
 mod tests_lost_lock;
