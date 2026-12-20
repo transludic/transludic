@@ -1,0 +1,455 @@
+//! tc IR mode executed (issue 2424): tc functions (front::tcfn) through `llvm::module_tc`,
+//! compiled by rustup's opt and llc into a shared object, run through `runtime::tcir::enter` on
+//! a real Context, and compared with the interpreter stepping the same code: registers, the x87
+//! stack, top and control word, xmm0-7, the data and the stack, and the address returned. The
+//! callees run in the interpreter (Context::dispatch) behind the C entries, so a call's return
+//! address push, its unwind-or-continue compare, enter's exit kinds and vec_copy's copies at
+//! entry, before and after calls and at exits all show in the state. Unlike tests_ir's `llc`,
+//! a missing opt, llc or cc fails the test.
+
+use std::ffi::{CString, c_char, c_int, c_void};
+
+use iced_x86::code_asm::*;
+use iced_x86::{Decoder, DecoderOptions, Instruction};
+use runtime::Context;
+use runtime::interp_api::{Flow, step_instr};
+use runtime::tcir::{self, TFn};
+
+use crate::tests_exec::{DATA, STACK, serial, test_ctx};
+use crate::{front, ir, llvm};
+
+/// The return address the runs start with (no code: the interpreter stops there).
+const DONE: u32 = 0xE_E000;
+
+// The functions (lowered to IR) and their callees (interpreted).
+/// x87, SSE and the control word across a direct and an indirect call.
+const F_VEC: u32 = 0x1000;
+/// A direct call whose callee returns elsewhere (RESUME): the unwind.
+const F_UNWIND: u32 = 0x1100;
+/// A tail jump out of the function (EXIT_JUMP).
+const F_TAIL: u32 = 0x1200;
+/// A call whose return address is no block of the function (EXIT_NEXT).
+const F_NEXT: u32 = 0x1300;
+/// Reads the x87 state and xmm0 the caller left, changes them, sets a new control word.
+const C_DIRECT: u32 = 0x1400;
+/// Reached through `call ecx` (tcir_dispatch).
+const C_INDIRECT: u32 = 0x1480;
+/// Returns to RESUME instead of its caller.
+const C_UNWIND: u32 = 0x1500;
+/// F_TAIL's target.
+const C_TAIL: u32 = 0x1540;
+/// C_UNWIND's return address (never run).
+const RESUME: u32 = 0x1580;
+
+type Code = Box<dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>>;
+
+fn code() -> Vec<(u32, Code)> {
+    let d = |o: i32| dword_ptr(esi + o);
+    let w = |o: i32| word_ptr(esi + o);
+    vec![
+        (
+            F_VEC,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(0))?;
+                a.fld(d(4))?;
+                a.fxch(st0, st1)?;
+                a.fldcw(w(8))?;
+                a.addss(xmm0, d(12))?;
+                a.mov(eax, 7)?;
+                a.call(C_DIRECT as u64)?;
+                a.fstp(d(0x20))?;
+                a.fnstcw(w(0x24))?;
+                a.movss(d(0x28), xmm0)?;
+                a.mov(ecx, C_INDIRECT)?;
+                a.call(ecx)?;
+                a.fld(d(0x30))?;
+                a.addss(xmm1, d(0))?;
+                a.add(eax, ebx)?;
+                a.ret()
+            }) as Code,
+        ),
+        (
+            F_UNWIND,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(0))?;
+                a.fild(d(0x10))?;
+                a.addss(xmm2, d(12))?;
+                a.mov(eax, 1)?;
+                a.call(C_UNWIND as u64)?;
+                a.fstp(d(0x60))?;
+                a.ret()
+            }),
+        ),
+        (
+            F_TAIL,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(4))?;
+                a.addss(xmm3, d(0))?;
+                a.add(eax, 9)?;
+                a.jmp(C_TAIL as u64)
+            }),
+        ),
+        (
+            F_NEXT,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fld(d(0))?;
+                a.mov(eax, 4)?;
+                a.call(C_INDIRECT as u64)?;
+                // Not given to tcfn: what EXIT_NEXT resumes at.
+                a.fstp(d(0x78))?;
+                a.add(eax, ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_DIRECT,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fst(d(0x40))?;
+                a.fnstcw(w(0x44))?;
+                a.movss(d(0x48), xmm0)?;
+                a.fxch(st0, st1)?;
+                a.fld(d(12))?;
+                a.fldcw(w(0x4c))?;
+                a.mulss(xmm0, d(4))?;
+                a.add(eax, 3)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_INDIRECT,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fst(d(0x50))?;
+                a.movss(d(0x54), xmm1)?;
+                a.add(eax, 100)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_UNWIND,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fstp(d(0x64))?;
+                a.movss(d(0x68), xmm2)?;
+                a.addss(xmm2, d(4))?;
+                a.add(eax, 2)?;
+                a.mov(dword_ptr(esp), RESUME)?;
+                a.ret()
+            }),
+        ),
+        (
+            C_TAIL,
+            Box::new(move |a: &mut CodeAssembler| {
+                a.fstp(d(0x70))?;
+                a.movss(d(0x74), xmm3)?;
+                a.add(eax, 5)?;
+                a.ret()
+            }),
+        ),
+    ]
+}
+
+fn assemble(at: u32, f: &Code) -> Vec<u8> {
+    let mut a = CodeAssembler::new(32).unwrap();
+    f(&mut a).unwrap();
+    a.assemble(at as u64).unwrap()
+}
+
+fn decode(at: u32, bytes: &[u8]) -> Vec<Instruction> {
+    let mut d = Decoder::with_ip(32, bytes, at as u64, DecoderOptions::NONE);
+    let mut v = Vec::new();
+    while d.can_decode() {
+        v.push(d.decode());
+    }
+    v
+}
+
+fn tool(name: &str) -> std::path::PathBuf {
+    let out = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("rustc");
+    let root = String::from_utf8(out.stdout).unwrap();
+    let p = std::path::Path::new(root.trim())
+        .join("lib/rustlib/x86_64-unknown-linux-gnu/bin")
+        .join(name);
+    assert!(
+        p.exists(),
+        "{}: rustup's llvm-tools are needed (rustup component add llvm-tools)",
+        p.display()
+    );
+    p
+}
+
+fn run(cmd: &mut std::process::Command, what: &str) {
+    let o = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("{what}: {e} (opt, llc and cc are needed)"));
+    assert!(
+        o.status.success(),
+        "{what}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+unsafe extern "C" {
+    fn dlopen(path: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
+}
+
+/// What compiled code's direct calls (`tcc_X`) run: the callee in the interpreter, as tc's
+/// generated `tcc_X` runs its f_X.
+extern "C" fn tcc(st: *mut u8, entry: u32) -> u32 {
+    unsafe { tcir::shim(st, entry, |ctx, e| ctx.dispatch(e)) }
+}
+
+/// The C entries and offsets the module needs, which the test binary doesn't export: defined
+/// here, forwarding to the runtime's (and `tcc`).
+fn stubs(decls: &[String]) -> String {
+    let fwd = |name: &str, to: usize| {
+        format!(
+            "define i32 @{name}(ptr %st, i32 %t) {{\n  %f = inttoptr i64 {to} to ptr\n  %r = call i32 %f(ptr %st, i32 %t)\n  ret i32 %r\n}}\n"
+        )
+    };
+    let mut s = format!(
+        "@tcir_xmm_off = global i64 {}\n@tcir_fpu_cw_off = global i64 {}\n",
+        tcir::tcir_xmm_off,
+        tcir::tcir_fpu_cw_off
+    );
+    s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
+    for d in decls.iter().filter(|d| d.starts_with("tcc_")) {
+        s += &fwd(d, tcc as *const () as usize);
+    }
+    s
+}
+
+/// The module's .ll compiled with the stubs into a shared object, loaded.
+fn load(ll: &str, name: &str) -> *mut c_void {
+    let dir =
+        std::env::temp_dir().join(format!("theseus-jit-tcexec-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let decls: Vec<String> = ll
+        .lines()
+        .filter_map(|l| l.strip_prefix("declare i32 @"))
+        .filter_map(|l| l.split('(').next())
+        .map(str::to_string)
+        .collect();
+    let mut objs = Vec::new();
+    for (stem, text) in [("r", ll.to_string()), ("stubs", stubs(&decls))] {
+        let src = dir.join(format!("{stem}.ll"));
+        std::fs::write(&src, &text).unwrap();
+        let bc = dir.join(format!("{stem}.bc"));
+        let o = dir.join(format!("{stem}.o"));
+        run(
+            std::process::Command::new(tool("opt"))
+                .args(["-O2", "-o"])
+                .arg(&bc)
+                .arg(&src),
+            &format!("opt {stem}.ll"),
+        );
+        run(
+            std::process::Command::new(tool("llc"))
+                .args(["-O2", "-filetype=obj", "-relocation-model=pic", "-o"])
+                .arg(&o)
+                .arg(&bc),
+            &format!("llc {stem}.ll"),
+        );
+        objs.push(o);
+    }
+    let so = dir.join("tc.so");
+    run(
+        std::process::Command::new("cc")
+            .arg("-shared")
+            .arg("-o")
+            .arg(&so)
+            .args(&objs),
+        "cc -shared",
+    );
+    let path = CString::new(so.to_str().unwrap()).unwrap();
+    // RTLD_NOW | RTLD_LOCAL.
+    let h = unsafe { dlopen(path.as_ptr(), 2) };
+    assert!(!h.is_null(), "dlopen: {:?}", unsafe {
+        std::ffi::CStr::from_ptr(dlerror())
+    });
+    h
+}
+
+fn sym(h: *mut c_void, pc: u32) -> TFn {
+    let name = CString::new(format!("t_{pc:x}")).unwrap();
+    let p = unsafe { dlsym(h, name.as_ptr()) };
+    assert!(!p.is_null(), "no t_{pc:x}");
+    unsafe { std::mem::transmute::<*mut c_void, TFn>(p) }
+}
+
+/// The state compared after a run.
+#[derive(PartialEq, Debug)]
+struct Snap {
+    pc: u32,
+    regs: [u32; 8],
+    top: usize,
+    st: [u64; 8],
+    cw: u16,
+    xmm: [u128; 8],
+    data: Vec<u32>,
+    stack: Vec<u32>,
+}
+
+fn snap(ctx: &Context, pc: u32) -> Snap {
+    let r = &ctx.cpu.regs;
+    let f = &ctx.cpu.fpu;
+    Snap {
+        pc,
+        regs: [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi],
+        top: f.st_top,
+        st: f.st.map(f64::to_bits),
+        cw: f.control,
+        xmm: std::array::from_fn(|k| ctx.cpu64.xmm[k]),
+        data: (0..0x20)
+            .map(|k| ctx.memory.read::<u32>(DATA + 4 * k))
+            .collect(),
+        stack: (0..0x10)
+            .map(|k| ctx.memory.read::<u32>(STACK - 0x3c + 4 * k))
+            .collect(),
+    }
+}
+
+/// The starting state: non-default x87 (two values on the stack, a control word of its own),
+/// xmm0-7 and the data.
+fn reset(ctx: &mut Context) {
+    let r = &mut ctx.cpu.regs;
+    (r.eax, r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.edi) =
+        (0x10, 0x20, 0x30, 0x4000, 0x5000, DATA, DATA + 0x100);
+    r.esp = STACK;
+    ctx.cpu.flags = runtime::Flags::empty();
+    let f = &mut ctx.cpu.fpu;
+    f.st = [0.0; 8];
+    f.st_top = 6;
+    f.st[6] = 10.0;
+    f.st[7] = -20.5;
+    f.control = 0x037f;
+    for (k, x) in ctx.cpu64.xmm.iter_mut().take(8).enumerate() {
+        let l = |i: u32| (1.0f32 + k as f32 + i as f32 / 4.0).to_bits() as u128;
+        *x = l(0) | l(1) << 32 | l(2) << 64 | l(3) << 96;
+    }
+    for k in 0..0x40 {
+        ctx.memory.write::<u32>(DATA + 4 * k, 0);
+    }
+    for k in 0..0x10 {
+        ctx.memory.write::<u32>(STACK - 0x3c + 4 * k, 0);
+    }
+    ctx.memory.write::<u32>(STACK, DONE);
+    let mut fl = |a: u32, v: f32| ctx.memory.write::<u32>(a, v.to_bits());
+    fl(DATA, 1.5);
+    fl(DATA + 4, 2.25);
+    fl(DATA + 12, 0.5);
+    fl(DATA + 0x30, 3.0);
+    ctx.memory.write::<u32>(DATA + 0x10, 7);
+    ctx.memory.write::<u16>(DATA + 8, 0x027f);
+    ctx.memory.write::<u16>(DATA + 0x4c, 0x0e7f);
+    ctx.depth = 0;
+    ctx.unwinding = false;
+}
+
+/// The interpreter from `pc` until it reaches DONE or RESUME.
+fn interp(ctx: &mut Context, mut pc: u32) -> u32 {
+    for _ in 0..1000 {
+        if pc == DONE || pc == RESUME {
+            return pc;
+        }
+        let bytes = ctx.memory.read::<[u8; 15]>(pc);
+        let ins = Decoder::with_ip(32, &bytes, pc as u64, DecoderOptions::NONE).decode();
+        let next = ins.next_ip32();
+        match step_instr(ctx, &ins) {
+            Flow::Next => pc = next,
+            Flow::Jump(t) | Flow::Ret(t) => pc = t,
+            Flow::Call(t) => {
+                ctx.push32(next);
+                pc = t;
+            }
+        }
+    }
+    panic!("interpreter: no end at {pc:#x}");
+}
+
+/// An --abi-trust Rust caller's frame after its call returned `to` instead of `next`
+/// (tc func.rs: `if !ctx.unwinding { regs.spill(..); ctx.unwinding = true; }`): its locals
+/// (`stale`) go back only if nobody below wrote theirs.
+fn abi_trust_caller(ctx: &mut Context, to: u32, next: u32, stale: runtime::Regs) {
+    if to != next && !ctx.unwinding {
+        ctx.cpu.regs = stale;
+        ctx.unwinding = true;
+    }
+}
+
+/// Every function lowered, compiled, entered through `enter`, against the interpreter.
+#[test]
+fn tc_ir_executed() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let mut regions = Vec::new();
+    for (at, f) in code() {
+        let bytes = assemble(at, &f);
+        for (o, b) in bytes.iter().enumerate() {
+            ctx.memory.write::<u8>(at + o as u32, *b);
+        }
+        if at >= C_DIRECT {
+            continue;
+        }
+        let mut ins = decode(at, &bytes);
+        if at == F_NEXT {
+            // Up to its call: the call's return address is no block of the function.
+            let k = ins.iter().position(|i| i.is_call_near()).unwrap();
+            ins.truncate(k + 1);
+        }
+        let blocks: Vec<(u32, &[Instruction])> = vec![(at, &ins[..])];
+        let tf = front::tcfn::form(at, &blocks).unwrap_or_else(|e| panic!("{at:#x}: {e:?}"));
+        let (r, st) = front::tcfn::lower(&tf);
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        assert_eq!(st.fallbacks, 0, "{at:#x}");
+        regions.push(r);
+    }
+    assert_eq!(llvm::vec_mask(&regions[0]), llvm::TC_X87 | 0b11);
+    let resolve = |t: u32| {
+        [C_DIRECT, C_UNWIND]
+            .contains(&t)
+            .then(|| format!("tcc_{t:x}"))
+    };
+    let refs: Vec<&ir::Region> = regions.iter().collect();
+    let ll = llvm::module_tc(&refs, &resolve);
+    assert!(ll.contains("call i32 @tcc_1400(ptr %st"), "{ll}");
+    assert!(ll.contains("call i32 @tcir_dispatch(ptr %st"), "{ll}");
+    let h = load(&ll, "all");
+
+    let cases = [
+        (F_VEC, DONE),
+        (F_UNWIND, RESUME),
+        (F_TAIL, DONE),
+        (F_NEXT, DONE),
+    ];
+    for (f, end) in cases {
+        reset(&mut ctx);
+        let want_pc = interp(&mut ctx, f);
+        let want = snap(&ctx, want_pc);
+        assert_eq!(want_pc, end, "{f:#x}: interpreter");
+
+        reset(&mut ctx);
+        let got_pc = tcir::enter(&mut ctx, f, f, sym(h, f));
+        let got = snap(&ctx, got_pc);
+        assert_eq!(got, want, "{f:#x}: tc IR vs interpreter");
+        // Only an unwind leaves the Context unwinding (issue 2433).
+        assert_eq!(ctx.unwinding, end == RESUME, "{f:#x}: unwinding");
+
+        // An --abi-trust Rust frame above: after the unwind it must leave the state alone.
+        let stale = runtime::Regs {
+            esp: 0xdead_0000,
+            ebx: 0xdead_0001,
+            ..Default::default()
+        };
+        abi_trust_caller(&mut ctx, got_pc, DONE, stale);
+        assert_eq!(
+            snap(&ctx, got_pc),
+            want,
+            "{f:#x}: an abi-trust caller above"
+        );
+    }
+}

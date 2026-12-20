@@ -48,6 +48,8 @@ mod tests_hwrev;
 #[cfg(test)]
 mod tests_ir;
 #[cfg(test)]
+mod tests_tcexec;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;

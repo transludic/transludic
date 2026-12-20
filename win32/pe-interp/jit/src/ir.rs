@@ -100,6 +100,9 @@ pub const EXIT_RET: u32 = 4;
 /// A function with `Region::entries` (tc) was entered at an address none of them is: `pc` is it.
 /// (5 and 6 are front.rs's EXIT_POLL and EXIT_SMC.)
 pub const EXIT_ENTRY: u32 = 7;
+/// tc's flavour only: a call returned to `pc`, not its return address; out as EXIT_RET would
+/// (`pc` is where to go on), the runtime marking the unwind (runtime tcir.rs, issue 2433).
+pub const EXIT_UNWIND: u32 = 8;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead

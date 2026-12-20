@@ -23,6 +23,10 @@ mod rcp_tables;
 mod registers;
 mod segofs;
 mod sse;
+/// tc IR mode's glue. Its compiled functions add guest addresses to `mem` unfolded, so it isn't
+/// built with `guest-fold` (an IR-mode crate then fails to compile instead of running unfolded),
+/// nor with `null_page_check`, whose null-page reports their raw accesses would skip (issue 2435).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
 pub mod tcir;
 pub mod vga_planar;
 pub use callprof::{CallKind, call_profile};

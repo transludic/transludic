@@ -1628,13 +1628,17 @@ regs.esp = {stack_pointer:#x};
         let mut cold_text = String::new();
         let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
-        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code.
+        // tc IR mode (tcir.rs): not with the Rust-only instrumentation, 64-bit or flat DOS code,
+        // nor TC_FOLD_LOW (guest-fold: IR code adds addresses unfolded; issue 2425).
         let ir_sel = tcir::selection().filter(|_| {
-            !long_mode()
-                && !self.module.is_flat_dos()
-                && !coverage::on()
-                && !func::call_profile_on()
-                && !self.trace
+            tcir::ir_allowed(tcir::IrBlockers {
+                long: long_mode(),
+                flat_dos: self.module.is_flat_dos(),
+                coverage: coverage::on(),
+                call_profile: func::call_profile_on(),
+                trace: self.trace,
+                fold_low: self.fold_low,
+            })
         });
         let mut ir = tcir::Ir::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'
@@ -1665,10 +1669,12 @@ regs.esp = {stack_pointer:#x};
                 ir.lowered.push((f.entry, n, instrs));
                 ir.regions.push(r);
                 self.gen_ir_wrapper(f);
+                // Under their own key, not the last Rust function's (issue 2435).
+                *self.struct_stats.entry("ir").or_default() += 1;
             } else {
                 static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
+                *self.struct_stats.entry(self.struct_last).or_default() += 1;
             }
-            *self.struct_stats.entry(self.struct_last).or_default() += 1;
             if self.cur_cold.get() {
                 cold_text.push_str(&self.buf.split_off(start));
                 cold_boundaries.push(cold_text.len());
@@ -1680,6 +1686,8 @@ regs.esp = {stack_pointer:#x};
         if ir_sel.is_some() {
             self.finish_ir(outdir, &ir, &part)?;
             boundaries.push(self.buf.len());
+        } else {
+            tcir::clear_ir(outdir);
         }
         if !self.cold.is_empty() {
             log::info!(

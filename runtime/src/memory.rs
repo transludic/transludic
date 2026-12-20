@@ -226,7 +226,8 @@ static mut WASM_GUEST: WasmGuest = WasmGuest([0; WASM_GUEST_SIZE + SLACK]);
 
 impl Memory<'_> {
     /// Guest address 0 (tc IR mode's compiled functions take it as `mem`; addresses are added
-    /// unfolded, so not with `guest-fold`).
+    /// unfolded, so not with `guest-fold`; nor with `null_page_check`, which they'd bypass).
+    #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
     #[inline(always)]
     pub fn base_ptr(&self) -> *mut u8 {
         self.base()

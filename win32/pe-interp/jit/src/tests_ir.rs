@@ -618,6 +618,12 @@ fn tc_function_vec() {
     let ll = llvm::module_tc(&[&r], &resolve);
     assert!(ll.contains("%vst = alloca [64 x i8]"), "{ll}");
     assert!(!ll.contains("tcir_xmm_off"), "{ll}");
+    // The control word's offset is the runtime's (130 natively, 126 on wasm32; issue 2427).
+    assert!(
+        ll.contains("@tcir_fpu_cw_off = external global i64"),
+        "{ll}"
+    );
+    assert!(!ll.contains("ptr %st, i64 130"), "{ll}");
     // st[0..8] copied in at entry, out before the call and the exit, in after the call: 4 x 8.
     assert!(ll.matches("load i64, ptr %").count() >= 16, "{ll}");
     llc(&ll, "tc_function_x87");
