@@ -32,27 +32,53 @@ fn yield_wait_is_bounded() {
     assert_eq!(wait_us(Poll::Yield, 10_000_250, Some(-3), 1000), 0);
 }
 
-/// A Sleep(0) loop with no other thread: past the first `spin` it sleeps, so the core idles
-/// (thread CPU time, not wall time, says so: a frozen or loaded test machine only adds wall time).
+/// Yields back to back (`call`) for YIELD_LOOP_NS of wall time. Returns (calls, wall ns, thread
+/// CPU ns). By time, not by a count of calls: one call takes well under a microsecond, so a
+/// fixed 1000 of them could end before the first `spin` (500 µs) was up, and a loop that never
+/// waited looked like no sleep at all.
+fn yield_loop(mut call: impl FnMut()) -> (u64, u64, u64) {
+    let cpu = thread_cpu_ns();
+    let start = host::host().real_time_ns();
+    let mut calls = 0;
+    while host::host().real_time_ns() - start < YIELD_LOOP_NS {
+        call();
+        calls += 1;
+    }
+    (
+        calls,
+        host::host().real_time_ns() - start,
+        thread_cpu_ns() - cpu,
+    )
+}
+
+/// How long the yield-loop tests yield (ns): hundreds of `spin`s and yield waits.
+const YIELD_LOOP_NS: u64 = 300_000_000;
+
+/// Whether a yield loop's numbers say it idled: thread CPU time, not wall time, says so (a frozen
+/// or loaded test machine only adds wall time; a yield the scheduler delays past YIELD_GAP_US
+/// restarts the streak, which costs one more `spin` of CPU, a few percent). Spinning, the CPU
+/// time is the wall time and the calls come one or more a microsecond; idling, each call after
+/// `spin` waits YIELD_WAIT_US (~0.45 ms with the host's timer slack): under one per 10 µs
+/// leaves room for a few dozen restarted streaks (~1000 calls each).
+fn assert_idled(what: &str, (calls, wall, cpu): (u64, u64, u64)) {
+    assert!(
+        cpu * 4 < wall,
+        "a {what} loop kept the core busy: {cpu} ns CPU in {wall} ns ({calls} calls)"
+    );
+    assert!(
+        calls < wall / 10_000,
+        "a {what} loop made {calls} calls in {wall} ns: it hardly waited"
+    );
+}
+
+/// A Sleep(0) loop with no other thread: past the first `spin` it sleeps, so the core idles.
 #[test]
 fn sleep0_loop_idles() {
     crate::test_util::in_own_process(concat!(module_path!(), "::sleep0_loop_idles"), || {
         let mut ctx = crate::test_util::context();
-        let cpu = thread_cpu_ns();
-        let start = host::host().real_time_ns();
-        for _ in 0..1000 {
-            crate::kernel32::Sleep(&mut ctx, 0);
-        }
-        let wall = host::host().real_time_ns() - start;
-        let cpu = thread_cpu_ns() - cpu;
-        // Spinning, 1000 calls take well under a millisecond; sleeping, ~0.4 s.
-        assert!(
-            wall > 200_000_000,
-            "1000 Sleep(0)s took only {wall} ns: no sleep"
-        );
-        assert!(
-            cpu * 4 < wall,
-            "the loop kept the core busy: {cpu} ns CPU in {wall} ns"
+        assert_idled(
+            "Sleep(0)",
+            yield_loop(|| crate::kernel32::Sleep(&mut ctx, 0)),
         );
     });
 }
@@ -111,14 +137,10 @@ fn switch_to_thread_loop_idles() {
         concat!(module_path!(), "::switch_to_thread_loop_idles"),
         || {
             let mut ctx = crate::test_util::context();
-            let start = host::host().real_time_ns();
-            let cpu = thread_cpu_ns();
-            for _ in 0..1000 {
-                assert!(!crate::kernel32::SwitchToThread(&mut ctx));
-            }
-            let wall = host::host().real_time_ns() - start;
-            assert!(wall > 200_000_000, "no sleep: {wall} ns");
-            assert!((thread_cpu_ns() - cpu) * 4 < wall);
+            assert_idled(
+                "SwitchToThread",
+                yield_loop(|| assert!(!crate::kernel32::SwitchToThread(&mut ctx))),
+            );
         },
     );
 }

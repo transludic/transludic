@@ -398,9 +398,12 @@ fn wait_us(what: Poll, now: u64, due: Option<i32>, wait: u64) -> u64 {
         Poll::Yield => wait.min(YIELD_WAIT_US),
         Poll::Peek | Poll::Clock => wait,
     };
-    let now_ms = now / 1000;
+    let now_ms = now.div_euclid(1000);
     match due {
-        Some(due) => ((now_ms + due.max(0) as u64) * 1000).saturating_sub(now),
+        Some(due) => now_ms
+            .saturating_add(due.max(0) as u64)
+            .saturating_mul(1000)
+            .saturating_sub(now),
         None => cap,
     }
     .min(cap)
@@ -425,7 +428,7 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
     // Not under THESEUS_IDLE=clock (only clock reads wait there: see the module comment).
     let mut waited = false;
     if config.on && spinning && config.peek_waits && !messages_waiting(ctx) {
-        let due = crate::winmm::next_timer_in((now / 1000) as u32);
+        let due = crate::winmm::next_timer_in(now.div_euclid(1000) as u32);
         let wait = wait_us(Poll::Yield, now, due, config.wait_us);
         if wait > 0 {
             // Wine: dlls/ntdll/unix/sync.c NtDelayExecution: a zero timeout is NtYieldExecution
@@ -442,8 +445,8 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
             waited = true;
             if config.stats {
                 STATS.with_borrow_mut(|st| {
-                    st.waits += 1;
-                    st.waited_us += streak.last - now;
+                    st.waits = st.waits.saturating_add(1);
+                    st.waited_us = st.waited_us.saturating_add(streak.last.saturating_sub(now));
                 });
             }
         }
@@ -465,7 +468,7 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
         match what {
             Poll::Peek => st.peeks += 1,
             Poll::Clock => st.clocks += 1,
-            Poll::Yield => st.yields += 1,
+            Poll::Yield => st.yields = st.yields.saturating_add(1),
         }
         let bucket = [10, 50, 100, 250, 500, 1000, 2000]
             .iter()
