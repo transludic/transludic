@@ -126,7 +126,6 @@ crash.rs::guard_guest::arith::to-from 1
 crash.rs::guard_guest::unwrap::GUARD.lock().unwrap() 1
 crash.rs::install::arith::now_ms()+(secs*1000.0)asu64 1
 crash.rs::install::unwrap::FAIL_TEST.lock().unwrap() 1
-crash.rs::json_str::arith::s.len().min(max)+2 1
 crash.rs::recurse::arith::n+1 1
 d3d6/d3d.rs::IDirect3D3::EnumDevices::guest-mem::ctx.memory[guid..][..16] 1
 d3d6/d3d.rs::IDirect3DDevice3::AddViewport::arith::v.refs+=1 1
@@ -1032,6 +1031,7 @@ dsound.rs::target_queue_bytes::arith::ms.clamp(10,1000)*HOST_RATE/1000*HOST_FRAM
 dsound.rs::top_up::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
 faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
+faked.rs::json_str::arith::s.len().min(max)+2 1
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
@@ -1872,6 +1872,10 @@ memstat.rs::report::guest-mem::mem[m.addrasusize..end] 1
 memstat.rs::report::guest-mem::mem[prev..a] 1
 memstat.rs::report::guest-mem::mem[r.startasusize..(r.endasusize).min(mem.len())] 1
 memstat.rs::tick::arith::now+secs*1_000_000_000 2
+modules.rs::find_by_base::unwrap::MODULES.lock().unwrap() 1
+modules.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1
+modules.rs::is_loaded::unwrap::MODULES.lock().unwrap() 1
+modules.rs::module_of::unwrap::MODULES.lock().unwrap() 1
 msvcrt/heap.rs::_strdup::arith::bytes.len()asu32+1 1
 msvcrt/heap.rs::alloc::arith::(raw+8+15) 1
 msvcrt/heap.rs::alloc::arith::p-4 1
@@ -2496,11 +2500,7 @@ point.rs::POINT::mul::arith::self.x*o.x 1
 point.rs::POINT::mul::arith::self.y*o.y 1
 point.rs::POINT::sub::arith::self.x-delta.x 1
 point.rs::POINT::sub::arith::self.y-delta.y 1
-program.rs::find_by_base::unwrap::MODULES.lock().unwrap() 1
-program.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1
 program.rs::hook_split_code::arith::m.base+m.size 1
-program.rs::is_loaded::unwrap::MODULES.lock().unwrap() 1
-program.rs::module_of::unwrap::MODULES.lock().unwrap() 1
 program.rs::run::unwrap::MODULES.lock().unwrap() 2
 program.rs::run::unwrap::mods.iter_mut().find(|m|std::ptr::eq(m.data,exe)).unwrap() 1
 ptr.rs::T::advance::arith::self.addr+=std::mem::size_of::<T>()asu32 1
