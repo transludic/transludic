@@ -14,6 +14,7 @@ pub mod focus_window;
 pub mod methods;
 pub mod palette;
 mod present_origin;
+mod rgba;
 pub mod surface;
 mod surface1;
 mod surface7;
@@ -75,6 +76,8 @@ mod tests_replaced_teardown;
 mod tests_review_fixes;
 #[cfg(test)]
 mod tests_scanline_ifaces;
+#[cfg(test)]
+mod tests_to_rgba;
 #[cfg(test)]
 mod tests_two_objects;
 #[cfg(test)]
