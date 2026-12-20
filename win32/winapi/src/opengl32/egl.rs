@@ -5,11 +5,22 @@
 use khronos_egl as egl;
 
 /// Defaults that keep it headless: no display server, and Mesa rather than a vendor library
-/// that may not support the surfaceless platform; plus NVIDIA's threaded GL. Set before EGL
-/// loads (the drivers read them when they initialize); a variable already set is kept.
-fn set_env_defaults() {
-    // SAFETY: before EGL loads, from the thread that creates the GL context (the host's), as
-    // the two callers always did inline.
+/// that may not support the surfaceless platform; plus NVIDIA's threaded GL, which only takes
+/// effect when the user points __EGL_VENDOR_LIBRARY_FILENAMES at NVIDIA's vendor json (Mesa's
+/// is pinned here otherwise). Set before EGL loads (the drivers read them when they
+/// initialize); a variable already set is kept. Child processes (CreateProcess's pe-interp)
+/// inherit what is set here and log it as the user's.
+///
+/// Run once per process: program startup calls it (init_env_defaults, before host::init and
+/// any guest thread), and create/create_core call it again for the tests and tools that make a
+/// context without going through program startup, where it is a no-op if startup ran.
+fn set_env_defaults() -> EnvDefaults {
+    // SAFETY: setenv must not race a getenv on another thread. At program startup
+    // (winapi::run's load_bits, program::run) no guest thread exists yet and the host (SDL,
+    // audio) is not initialized; the only other threads then are pe-interp's parent-watch (it
+    // reads no environment) and, in pe-interp, the process's first thread, which is waiting in
+    // join. The create/create_core fallback runs this only when startup didn't (unit tests,
+    // gltest), where the caller owns that precondition, as before this was hoisted.
     unsafe {
         if std::env::var_os("EGL_PLATFORM").is_none() {
             std::env::set_var("EGL_PLATFORM", "surfaceless");
@@ -25,10 +36,58 @@ fn set_env_defaults() {
         {
             std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
         }
-        if let Some(v) = threaded_opt_default(std::env::var_os(THREADED_OPT).as_deref()) {
+        let cur = std::env::var_os(THREADED_OPT);
+        let defaulted = threaded_opt_default(cur.as_deref());
+        if let Some(v) = defaulted {
             std::env::set_var(THREADED_OPT, v);
         }
+        EnvDefaults {
+            threaded_opt: defaulted
+                .map(str::to_string)
+                .or_else(|| cur.map(|c| c.to_string_lossy().into_owned())),
+            threaded_opt_defaulted: defaulted.is_some(),
+            vendor: std::env::var("__EGL_VENDOR_LIBRARY_FILENAMES").ok(),
+        }
     }
+}
+
+/// What set_env_defaults found and did, for create/create_core's log line (it can't log
+/// itself: at program startup the logger isn't up yet).
+#[derive(Debug, PartialEq)]
+struct EnvDefaults {
+    /// __GL_THREADED_OPTIMIZATIONS's effective value (None: unset).
+    threaded_opt: Option<String>,
+    /// Whether set_env_defaults set it (else it was the user's, or the parent process's).
+    threaded_opt_defaulted: bool,
+    /// The EGL vendor json glvnd will load (None: glvnd's own search).
+    vendor: Option<String>,
+}
+
+static ENV_DEFAULTS: std::sync::OnceLock<EnvDefaults> = std::sync::OnceLock::new();
+
+fn env_defaults() -> &'static EnvDefaults {
+    ENV_DEFAULTS.get_or_init(set_env_defaults)
+}
+
+/// Program startup's call (issue 2302): the EGL environment defaults, before any guest thread
+/// exists, so the setenv can't race a getenv (see set_env_defaults).
+pub(crate) fn init_env_defaults() {
+    env_defaults();
+}
+
+/// The log line create/create_core write once EGL is up.
+fn log_env(api: &str) {
+    let d = env_defaults();
+    log::info!(
+        "EGL {api}: {THREADED_OPT}={} ({}); vendor {}",
+        d.threaded_opt.as_deref().unwrap_or("unset"),
+        if d.threaded_opt_defaulted {
+            "defaulted by Theseus"
+        } else {
+            "as set at launch"
+        },
+        d.vendor.as_deref().unwrap_or("glvnd's search")
+    );
 }
 
 /// NVIDIA's driver moves GL work onto a thread of its own with this set to 1 (NVIDIA Linux
@@ -53,7 +112,7 @@ fn threaded_opt_default(cur: Option<&std::ffi::OsStr>) -> Option<&'static str> {
 mod egl_env_tests;
 
 pub fn create() -> Result<glow::Context, String> {
-    set_env_defaults();
+    env_defaults();
     let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
         .map_err(|e| format!("libEGL: {e}"))?;
     // The library stays loaded for the life of the process.
@@ -99,6 +158,7 @@ pub fn create() -> Result<glow::Context, String> {
         unsafe { gl.get_parameter_string(glow::RENDERER) },
         unsafe { gl.get_parameter_string(glow::VERSION) }
     );
+    log_env("GLES");
     Ok(gl)
 }
 
@@ -128,7 +188,7 @@ fn mesa_render_node() -> Option<String> {
 /// A desktop OpenGL 4.5 core context (no display, as `create`), for the native WebGPU player
 /// (webgpu/native.rs), with a loader for entry points glow doesn't wrap.
 pub fn create_core() -> Result<(glow::Context, impl Fn(&str) -> *const std::ffi::c_void), String> {
-    set_env_defaults();
+    env_defaults();
     let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
         .map_err(|e| format!("libEGL: {e}"))?;
     let egl: &'static egl::DynamicInstance<egl::EGL1_4> = Box::leak(Box::new(egl));
@@ -168,5 +228,12 @@ pub fn create_core() -> Result<(glow::Context, impl Fn(&str) -> *const std::ffi:
     let gl = unsafe {
         glow::Context::from_loader_function_cstr(|name| load(name.to_str().unwrap_or("")))
     };
+    use glow::HasContext;
+    log::info!(
+        "EGL core: {} ({})",
+        unsafe { gl.get_parameter_string(glow::RENDERER) },
+        unsafe { gl.get_parameter_string(glow::VERSION) }
+    );
+    log_env("core");
     Ok((gl, load))
 }

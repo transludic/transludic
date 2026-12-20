@@ -513,6 +513,9 @@ pub(crate) fn init_guest_size() {
 }
 
 fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
+    // EGL's environment defaults before the host and any guest thread (issue 2302).
+    #[cfg(not(target_family = "wasm"))]
+    crate::opengl32::egl::init_env_defaults();
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);

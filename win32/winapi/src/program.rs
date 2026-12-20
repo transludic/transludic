@@ -564,6 +564,9 @@ pub fn run(
     builtins: &'static [(u32, ContFn)],
     register: fn(),
 ) {
+    // EGL's environment defaults before the host and any guest thread (issue 2302).
+    #[cfg(not(target_family = "wasm"))]
+    crate::opengl32::egl::init_env_defaults();
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     crate::trace::init(&host::trace_spec());
