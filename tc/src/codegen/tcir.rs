@@ -201,17 +201,14 @@ impl CodeGen<'_> {
             called.borrow_mut().insert(o);
             Some(format!("tcc_{o:x}"))
         };
-        // Parts of about 64 functions: llc's time grows with module size, and build.rs runs
-        // the parts in parallel.
-        let mut names = Vec::new();
-        for (k, chunk) in ir.regions.chunks(64).enumerate() {
-            let refs: Vec<&ir::Region> = chunk.iter().collect();
-            let ll = llvm::module_tc(&refs, &resolve);
-            let name = format!("part_{k:03}.ll");
+        // One module per function, named by its entry: build.rs caches each object under a hash
+        // of its module, so a translator change that touches a few functions recompiles only those.
+        let mut names = HashSet::new();
+        for (name, ll) in modules(&ir.regions, &resolve) {
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
-            names.push(name);
+            names.insert(name);
         }
-        // Stale parts from a larger earlier run.
+        // Stale modules: functions no longer lowered, and the per-part era's part_NNN.ll.
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
@@ -262,89 +259,17 @@ impl CodeGen<'_> {
     }
 }
 
-/// The generated crate's build.rs in IR mode.
-const BUILD_RS: &str = r#"// Written by tc (IR mode): compiles ir/*.ll with
-// rustup's llvm-tools (opt -O2, llc -O2; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
-// parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links them as a static library.
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn main() {
-    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("build.rs: no {k}"));
-    let dir = PathBuf::from(env("CARGO_MANIFEST_DIR")).join("ir");
-    let out = PathBuf::from(env("OUT_DIR"));
-    let target = env("TARGET");
-    println!("cargo:rerun-if-changed=ir");
-    println!("cargo:rerun-if-env-changed=TCIR_LLVM_BIN");
-    println!("cargo:rerun-if-env-changed=TCIR_LLC_JOBS");
-    let bin = match std::env::var("TCIR_LLVM_BIN") {
-        Ok(b) => PathBuf::from(b),
-        Err(_) => {
-            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-            let o = Command::new(rustc).args(["--print", "sysroot"]).output().expect("rustc");
-            let root = String::from_utf8(o.stdout).expect("sysroot");
-            Path::new(root.trim()).join("lib/rustlib").join(env("HOST")).join("bin")
-        }
-    };
-    let mut lls: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .expect("ir/")
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "ll"))
-        .collect();
-    lls.sort();
-    let wasm = target.starts_with("wasm32");
-    let triple = if wasm { "wasm32-unknown-unknown".to_string() } else { target.clone() };
-    let mut llc_args = vec![
-        "-O2".to_string(),
-        "-filetype=obj".to_string(),
-        format!("-mtriple={triple}"),
-    ];
-    if wasm {
-        llc_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
-    } else {
-        llc_args.push("-relocation-model=pic".into());
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    // At most cargo's job count (NUM_JOBS, from -j; TCIR_LLC_JOBS overrides): a big game's parts
-    // take GBs each in opt/llc, and its builds run at -j1 to bound memory.
-    let threads = std::env::var("TCIR_LLC_JOBS")
-        .or_else(|_| std::env::var("NUM_JOBS"))
-        .ok()
-        .and_then(|n| n.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let objs: Vec<PathBuf> = lls.iter().map(|l| out.join(l.file_name().unwrap()).with_extension("o")).collect();
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(lls.len()) {
-            s.spawn(|| loop {
-                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(ll) = lls.get(k) else { return };
-                let bc = objs[k].with_extension("bc");
-                let st = Command::new(bin.join("opt"))
-                    .args(["-O2", &format!("-mtriple={triple}"), "-o"])
-                    .arg(&bc)
-                    .arg(ll)
-                    .status()
-                    .expect("opt");
-                assert!(st.success(), "opt {}", ll.display());
-                let st = Command::new(bin.join("llc"))
-                    .args(&llc_args)
-                    .arg("-o")
-                    .arg(&objs[k])
-                    .arg(&bc)
-                    .status()
-                    .expect("llc");
-                assert!(st.success(), "llc {}", ll.display());
-            });
-        }
-    });
-    let name = format!("tcir_{}", env("CARGO_PKG_NAME").replace('-', "_"));
-    let lib = out.join(format!("lib{name}.a"));
-    let _ = std::fs::remove_file(&lib);
-    let st = Command::new(bin.join("llvm-ar")).arg("crs").arg(&lib).args(&objs).status().expect("llvm-ar");
-    assert!(st.success(), "llvm-ar");
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static={name}");
+/// `<crate>/ir/t_<entry>.ll` for each lowered function: a module of its own, so its text (the
+/// cache key's input) depends only on that function and the callees it names.
+/// Lazy: a big game's modules are GBs of text.
+pub(crate) fn modules<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    regions
+        .iter()
+        .map(move |r| (format!("t_{:x}.ll", r.pc), llvm::module_tc(&[r], resolve)))
 }
-"#;
+
+/// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
+const BUILD_RS: &str = include_str!("tcir_build.rs");

@@ -19,6 +19,10 @@ mod sse;
 mod string;
 mod structure;
 mod tcir;
+/// The generated build.rs (tcir.rs writes it verbatim), compiled here for its tests.
+#[cfg(test)]
+#[path = "tcir_build.rs"]
+mod tcir_build;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -47,6 +51,8 @@ mod tests_smc;
 mod tests_smcflow;
 #[cfg(test)]
 mod tests_tcdos;
+#[cfg(test)]
+mod tests_tcir_cache;
 #[cfg(test)]
 mod tests_wordframe;
 

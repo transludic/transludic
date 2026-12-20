@@ -1,0 +1,224 @@
+//! tc IR mode's per-function object cache: module texts (the key's input) depend only on their
+//! own function, and the key (tcir_build.rs, the generated build.rs) covers every input.
+
+use std::time::{Duration, SystemTime};
+
+use super::tcir::modules;
+use super::tcir_build::{Cache, Config, hash128, object_key};
+use crate::{front, ir};
+
+/// One tc function per (entry, bytes): a single block.
+fn region(pc: u32, bytes: &[u8]) -> ir::Region {
+    let mut d = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0);
+    let mut v = Vec::new();
+    while d.can_decode() {
+        v.push(d.decode());
+    }
+    let blocks = [(pc, &v[..])];
+    let f = front::tcfn::form(pc, &blocks).expect("formed");
+    front::tcfn::lower(&f).0
+}
+
+// 0x1000: mov eax, 1 / ret      0x2000: call 0x1000 / ret      0x3000: add eax, ebx / ret
+fn a() -> ir::Region {
+    region(0x1000, &[0xb8, 1, 0, 0, 0, 0xc3])
+}
+fn b() -> ir::Region {
+    // call rel32 to 0x1000 from 0x2005: 0x1000 - 0x2005 = -0x1005.
+    region(0x2000, &[0xe8, 0xfb, 0xef, 0xff, 0xff, 0xc3])
+}
+fn c() -> ir::Region {
+    region(0x3000, &[0x01, 0xd8, 0xc3])
+}
+
+fn resolve(t: u32) -> Option<String> {
+    (t == 0x1000).then(|| "tcc_1000".to_string())
+}
+
+fn texts(rs: &[ir::Region]) -> std::collections::BTreeMap<String, String> {
+    modules(rs, &resolve).collect()
+}
+
+#[test]
+fn modules_one_per_function_by_entry() {
+    let m = texts(&[a(), b(), c()]);
+    assert_eq!(
+        m.keys().cloned().collect::<Vec<_>>(),
+        ["t_1000.ll", "t_2000.ll", "t_3000.ll"]
+    );
+    assert!(
+        m["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"),
+        "{}",
+        m["t_2000.ll"]
+    );
+    assert!(!m["t_3000.ll"].contains("tcc_1000"));
+    for (n, t) in &m {
+        assert_eq!(
+            t.matches("\ndefine ").count(),
+            1,
+            "{n}: one function per module"
+        );
+    }
+}
+
+/// Reordering the functions or adding one changes no other function's module, so no other key.
+#[test]
+fn modules_stable_under_reorder_and_add() {
+    let ab = texts(&[a(), b()]);
+    let ba = texts(&[b(), a()]);
+    let abc = texts(&[c(), a(), b()]);
+    assert_eq!(ab, ba);
+    for (n, t) in &ab {
+        assert_eq!(&abc[n], t, "{n} changed when 0x3000 was added");
+    }
+}
+
+fn cfg() -> Config {
+    Config {
+        opt_args: vec!["-O2".into(), "-mtriple=x86_64-unknown-linux-gnu".into()],
+        llc_args: vec![
+            "-O2".into(),
+            "-filetype=obj".into(),
+            "-mtriple=x86_64-unknown-linux-gnu".into(),
+            "-relocation-model=pic".into(),
+        ],
+        version: "LLVM version 21.1.8-rust-1.94.1-stable\n".into(),
+    }
+}
+
+#[test]
+fn hash_is_fixed_and_length_prefixed() {
+    // A golden value: the key must not drift between builds of build.rs (SipHash-2-4 is specified).
+    assert_eq!(hash128(&[b"abc"]), hash128(&[b"abc"]));
+    assert_eq!(hash128(&[b"abc"]).len(), 32);
+    assert_eq!(hash128(&[b"abc"]), "10332531109e9a6081cc612ccf2ea377");
+    assert_ne!(hash128(&[b"ab", b"c"]), hash128(&[b"a", b"bc"]));
+}
+
+/// Every input of the object changes the key: the module bytes, the opt and llc arguments
+/// (triple, features) and the tool version.
+#[test]
+fn key_covers_every_input() {
+    let ll = texts(&[a()])["t_1000.ll"].clone();
+    let base = object_key(&cfg().key(), ll.as_bytes());
+    assert_eq!(base, object_key(&cfg().key(), ll.as_bytes()));
+    assert_ne!(
+        base,
+        object_key(&cfg().key(), ll.replace("i32 1", "i32 2").as_bytes())
+    );
+    let mut o = cfg();
+    o.opt_args[0] = "-O3".into();
+    let mut l = cfg();
+    l.llc_args.push("-mattr=+avx2".into());
+    let mut w = cfg();
+    w.llc_args[2] = "-mtriple=wasm32-unknown-unknown".into();
+    let mut v = cfg();
+    v.version = "LLVM version 22.1.0\n".into();
+    // An argument moved from opt to llc is a different configuration too.
+    let mut m = cfg();
+    m.llc_args.push(m.opt_args.pop().unwrap());
+    for (what, c) in [
+        ("opt", o),
+        ("llc", l),
+        ("triple", w),
+        ("version", v),
+        ("split", m),
+    ] {
+        assert_ne!(base, object_key(&c.key(), ll.as_bytes()), "{what}");
+    }
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("tc-tcir-cache-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn age(p: &std::path::Path, secs: u64) {
+    let f = std::fs::File::open(p).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[test]
+fn cache_put_get() {
+    let d = scratch("pg");
+    let cache = Cache {
+        dir: d.join("c"),
+        max_bytes: 1 << 20,
+    };
+    let obj = d.join("a.o");
+    std::fs::write(&obj, b"object a").unwrap();
+    let k = "0123456789abcdef0123456789abcdef";
+    let out = d.join("out.o");
+    assert!(!cache.get(k, &out), "empty cache");
+    assert!(cache.put(k, &obj));
+    assert_eq!(
+        cache.path(k),
+        d.join("c/01/0123456789abcdef0123456789abcdef.o")
+    );
+    age(&cache.path(k), 7200);
+    assert!(cache.get(k, &out));
+    assert_eq!(std::fs::read(&out).unwrap(), b"object a");
+    // A hit marks the entry used.
+    let t = std::fs::metadata(cache.path(k))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(SystemTime::now().duration_since(t).unwrap() < Duration::from_secs(600));
+    // A second hit at the same path replaces the old link instead of writing through it.
+    let k2 = "fedcba9876543210fedcba9876543210";
+    std::fs::write(&obj, b"object b").unwrap();
+    assert!(cache.put(k2, &obj));
+    assert!(cache.get(k2, &out));
+    assert_eq!(std::fs::read(&out).unwrap(), b"object b");
+    assert_eq!(std::fs::read(cache.path(k)).unwrap(), b"object a");
+    // No temp files left behind.
+    let left: Vec<_> = std::fs::read_dir(d.join("c/01"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cache_evicts_least_recently_used() {
+    let d = scratch("ev");
+    let cache = Cache {
+        dir: d.join("c"),
+        max_bytes: 3000,
+    };
+    let obj = d.join("x.o");
+    std::fs::write(&obj, vec![0u8; 1000]).unwrap();
+    let keys: Vec<String> = (0..5)
+        .map(|i| format!("{i:02x}{}", "0".repeat(30)))
+        .collect();
+    for (i, k) in keys.iter().enumerate() {
+        assert!(cache.put(k, &obj));
+        // keys[0] is the oldest, keys[4] the newest; keys[4] was used just now.
+        if i < 4 {
+            age(&cache.path(k), 10_000 - 1000 * i as u64);
+        }
+    }
+    let tmp = d.join("c/00/.tmp-1-0-dead");
+    std::fs::write(&tmp, b"x").unwrap();
+    age(&tmp, 7200);
+    // 5000 bytes over a 3000 cap: down to 2700 or less, oldest first, the fresh one kept.
+    assert_eq!(cache.evict(Duration::from_secs(3600)), (3, 3000));
+    let have: Vec<bool> = keys.iter().map(|k| cache.path(k).exists()).collect();
+    assert_eq!(have, [false, false, false, true, true]);
+    assert!(!tmp.exists(), "a dead build's temp file goes");
+    // Under the cap: nothing more.
+    assert_eq!(cache.evict(Duration::from_secs(3600)), (0, 0));
+    // Fresh entries are never evicted, even over the cap.
+    let small = Cache {
+        dir: d.join("c"),
+        max_bytes: 100,
+    };
+    age(&cache.path(&keys[3]), 0);
+    assert_eq!(small.evict(Duration::from_secs(3600)), (0, 0));
+    let _ = std::fs::remove_dir_all(&d);
+}
