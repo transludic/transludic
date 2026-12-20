@@ -1101,6 +1101,14 @@ pub fn back_edges(n: u32) {
     });
 }
 
+/// The back edges up to and including the next one that runs a spin wait (1..=SPIN_EVERY). A
+/// JIT region starts its poll countdown at most here, so that its poll exit lands on that edge
+/// and `body` counts it with `back_edge`: the hand-over comes where the interpreter's does, not
+/// at the region's exit (deusex-web issue 2209).
+pub fn edges_to_spin() -> u32 {
+    BACK_EDGES.with(|c| SPIN_EVERY - (c.get() & (SPIN_EVERY - 1)))
+}
+
 /// A call returned somewhere else (`note_resume`), for a call the JIT ran inline.
 pub fn resumed(pc: u32) {
     note_resume(pc);

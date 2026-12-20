@@ -626,4 +626,35 @@ mod tests {
             [1.0, 1.0, 0.0, 4.0]
         );
     }
+
+    /// comiss/ucomiss/comisd/ucomisd (Intel SDM vol. 2A, COMISS: "UNORDERED: ZF,PF,CF <- 111;
+    /// GREATER_THAN: 000; LESS_THAN: 001; EQUAL: 100; OF, AF, SF <- 0"), on the packed flags
+    /// of the CPU state and on function mode's flags locals (issue 2288: tc's function mode now
+    /// runs them on the locals), from every starting value of the flags they write.
+    #[test]
+    fn ucomi_flags_on_both_flag_sets() {
+        let (zf, pf, cf) = (Flags::ZF, Flags::PF, Flags::CF);
+        let cases: [(f64, f64, Flags); 8] = [
+            (f64::NAN, 1.0, zf | pf | cf),
+            (1.0, f64::NAN, zf | pf | cf),
+            (2.0, 1.0, Flags::empty()),
+            (1.0, 2.0, cf),
+            (1.5, 1.5, zf),
+            (0.0, -0.0, zf),
+            (f64::NEG_INFINITY, f64::MIN, cf),
+            (f64::INFINITY, f64::MAX, Flags::empty()),
+        ];
+        let written = zf | pf | cf | Flags::OF | Flags::SF;
+        for (a, b, want) in cases {
+            for start in [Flags::empty(), written, Flags::DF | Flags::ID | Flags::OF] {
+                let keep = start & !written;
+                let mut packed = start;
+                ucomi(a, b, &mut packed);
+                assert_eq!(packed, keep | want, "{a} {b} from {start:?}");
+                let mut local = crate::LFlags::from_flags(start);
+                ucomi(a, b, &mut local);
+                assert_eq!(local.to_flags(), keep | want, "{a} {b} from {start:?}");
+            }
+        }
+    }
 }

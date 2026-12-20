@@ -11,6 +11,20 @@
 /// Hand-written builtins (`pub fn <func>_stdcall(ctx: &mut Context) -> Cont`) count as
 /// implemented. Sorted by name.
 fn export_kinds(srcs: &[PathBuf]) {
+    let (out, table) = export_tables(srcs);
+    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("export_kinds.rs");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
+        std::fs::write(&path, out).unwrap();
+    }
+    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("builtin_table.rs");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(table.as_str()) {
+        std::fs::write(&path, table).unwrap();
+    }
+}
+
+/// export_kinds's two files (export_kinds.rs, builtin_table.rs) over `srcs`, as text: the keys of
+/// every root merged and sorted, a key defined under two roots a panic.
+fn export_tables(srcs: &[PathBuf]) -> (String, String) {
     let mut entries: Vec<(String, String)> = Vec::new();
     // Each source root's top-level files and directories (the core's src, then the split-out
     // crates': their modules are winapi's, under the facade).
@@ -75,10 +89,6 @@ fn export_kinds(srcs: &[PathBuf]) {
         out.push_str(&format!("    ({key:?}, {value}),\n"));
     }
     out.push_str("];\n");
-    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("export_kinds.rs");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
-        std::fs::write(&path, out).unwrap();
-    }
 
     // The same builtins with their 32-bit entries (feature builtin-table): for a host that
     // resolves a program's imports at run time instead of through tc (win32/pe-interp). The
@@ -94,10 +104,7 @@ fn export_kinds(srcs: &[PathBuf]) {
         ));
     }
     table.push_str("];\n");
-    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("builtin_table.rs");
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(table.as_str()) {
-        std::fs::write(&path, table).unwrap();
-    }
+    (out, table)
 }
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

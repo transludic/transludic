@@ -33,9 +33,6 @@ pub struct Options {
     pub shared: bool,
     /// Call "log" before each store (the difftest undoes them).
     pub log_stores: bool,
-    /// Back edges taken inside a region before it exits to let the host poll (front.rs
-    /// EXIT_POLL); every exit reports the countdown left (S_POLL).
-    pub poll: u32,
 }
 
 pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
@@ -915,7 +912,11 @@ fn function(r: &Region, o: &Options) -> Function {
         fx.i(I::I32Load(ma(param_off(k) as u64, 2)));
         fx.i(I::LocalSet(L_P + k));
     }
-    fx.i(I::I32Const(o.poll.max(1) as i32));
+    // The poll countdown: the back edges taken inside the region before it exits to let the
+    // host poll (front.rs EXIT_POLL), from S_POLL, which the host sets (at least 1) before each
+    // call (lib.rs exec); every exit reports the countdown left there.
+    fx.i(I::LocalGet(0));
+    fx.i(I::I32Load(ma(S_POLL as u64, 2)));
     fx.i(I::LocalSet(L_POLL));
     let _ = fx.slots;
     // loop { block_{n-1} { ... block_0 { br_table } code_0 } ... code_{n-1} }

@@ -140,8 +140,8 @@ fn child_window_from_point() {
 }
 
 /// Wine: dlls/user32/mdi.c CreateMDIWindowA/W are CreateWindowEx(WS_EX_MDICHILD, ...), which
-/// (dlls/user32/win.c WIN_CreateWindowEx) is NULL when the parent isn't an MDI client. There is
-/// no MDICLIENT class here, so no parent is one: NULL, and no window is made.
+/// (dlls/user32/win.c WIN_CreateWindowEx) is NULL when the parent isn't an MDI client, as this
+/// frame isn't: NULL, and no window is made (tests_mdi.rs has an MDI client's).
 #[test]
 fn create_mdi_window_needs_an_mdi_client() {
     in_own_process(

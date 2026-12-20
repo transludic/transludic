@@ -203,6 +203,32 @@ pub fn atomic_locked() -> bool {
     ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Translated modules whose lock-prefixed instructions (and xchg with memory) are plain
+/// read-modify-writes: tc without TC_ATOMICS. They hold only while threads take turns; with
+/// guest threads in parallel two threads can both take a spinlock and one release can undo the
+/// other's (issue 2186: Crysis translated without TC_ATOMICS, CrySystem's allocator lock left
+/// set with no owner). Each such module's generated init notes itself; winapi's gil.rs reads
+/// the list when it picks the threading mode.
+static PLAIN_LOCKS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Generated init of a module translated without TC_ATOMICS (its crate's name).
+pub fn note_plain_locks(module: &'static str) {
+    let mut v = PLAIN_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !v.contains(&module) {
+        v.push(module);
+    }
+}
+
+/// The modules `note_plain_locks` named, in the order their inits ran.
+pub fn plain_lock_modules() -> Vec<&'static str> {
+    PLAIN_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Requests for threads running guest code to stop at their next safepoint (a loop head of
 /// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
 /// threads here. 0, the common case, costs each loop head one load.

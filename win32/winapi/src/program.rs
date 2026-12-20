@@ -624,6 +624,15 @@ pub fn run(
     for m in &all {
         (m.init)(&mut regs, &mut memory, &mut mappings);
     }
+    // The threading mode is picked once every module has said whether its locked instructions
+    // are atomic (gil::mode refuses parallel for plain ones, issue 2186); one picked earlier
+    // can't have seen them.
+    if crate::gil::parallel() && !runtime::interrupt::plain_lock_modules().is_empty() {
+        log::error!(
+            "THESEUS_THREADS=parallel was picked before the module inits: {:?} have plain lock-prefixed instructions (no TC_ATOMICS)",
+            runtime::interrupt::plain_lock_modules()
+        );
+    }
     // Failure reports and (coverage builds) coverage readout, now that every module registered.
     crate::crash::install();
     // The test bots (THESEUS_BOT): connect, and wait for the first step.
@@ -656,9 +665,7 @@ pub fn run(
     *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
-        lock.objects
-            .add(kernel32::Object::thread(1, false))
-            .to_raw(),
+        lock.objects.add(kernel32::first_thread_object(1)).to_raw(),
         1,
         memory,
         blocks,

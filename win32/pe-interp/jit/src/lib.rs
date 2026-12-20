@@ -36,6 +36,8 @@ mod tests_defaults;
 #[cfg(test)]
 mod tests_diffwin;
 #[cfg(test)]
+mod tests_dirflag;
+#[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
 mod tests_ext;
@@ -50,6 +52,8 @@ mod tests_lowered2;
 #[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
+mod tests_spin_edges;
+#[cfg(test)]
 mod tests_x87;
 #[cfg(test)]
 mod tests_x87nan;
@@ -63,8 +67,8 @@ use std::time::Instant;
 use iced_x86::{Instruction, InstructionInfoFactory, OpAccess, Register};
 use runtime::Context;
 use runtime::interp_api::{
-    BlockExit, Flow, Predecoded, accepts, back_edges, resume, resumed, set_block_hook,
-    set_thread_exit_hook, step_instr, translated_at,
+    BlockExit, Flow, Predecoded, accepts, back_edges, edges_to_spin, resume, resumed,
+    set_block_hook, set_thread_exit_hook, step_instr, translated_at,
 };
 use wasmtime::{
     Caller, Config, Engine, Extern, Func, Instance, LinearMemory, Memory, MemoryCreator,
@@ -95,6 +99,9 @@ struct Slots {
     next: u32,
     free: Vec<u32>,
 }
+
+// ir::S_FS is Regs::fs_base's own offset (tc's state struct is the CPU itself).
+const _: () = assert!(std::mem::offset_of!(runtime::Regs, fs_base) == ir::S_FS as usize);
 
 impl Slots {
     const fn new() -> Slots {
@@ -794,14 +801,30 @@ fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
 
 /// Guest code as formation reads it: each 64-byte chunk is fetched once, so the bytes decoded
 /// and the bytes captured for `same_code` are one snapshot, even while another guest thread
-/// writes code.
+/// writes code. Only chunks inside guest memory (`end`, its length) are fetched: past it is the
+/// guard (crash.rs guard_guest), so those read as zeros.
 struct Snap<F: Fn(u32) -> [u8; 64]> {
     fetch: F,
+    end: usize,
     chunks: RefCell<HashMap<u32, [u8; 64]>>,
 }
 
 impl<F: Fn(u32) -> [u8; 64]> Snap<F> {
+    fn new(fetch: F, end: usize) -> Snap<F> {
+        Snap {
+            fetch,
+            end,
+            chunks: RefCell::new(HashMap::new()),
+        }
+    }
+    /// Whether the `len` bytes at `a` are inside guest memory.
+    fn inside(&self, a: u32, len: u32) -> bool {
+        (runtime::fold(a) as usize).saturating_add(len as usize) <= self.end
+    }
     fn chunk(&self, base: u32) -> [u8; 64] {
+        if !self.inside(base, 64) {
+            return [0; 64];
+        }
         *self
             .chunks
             .borrow_mut()
@@ -827,19 +850,47 @@ impl<F: Fn(u32) -> [u8; 64]> Snap<F> {
     }
 }
 
-/// Form the region at `pc` from guest code read through `fetch` (64-byte chunks): the region
-/// and its code ranges' bytes, both from one snapshot (`Snap`).
+/// A formed region and its code ranges' bytes.
+type FormedCode = (front::Formed, Vec<(u32, Box<[u8]>)>);
+
+/// Form the region at `pc` from guest code read through `fetch` (64-byte chunks) in the `end`
+/// bytes of guest memory: the region and its code ranges' bytes, both from one snapshot
+/// (`Snap`). None (the head is interpreted) if `front::form` refuses it, or, logged, if its
+/// code runs past `end` (an instruction completed by `Snap`'s zeros).
 fn form_region(
     pc: u32,
     fetch: impl Fn(u32) -> [u8; 64],
+    end: usize,
     plain: &dyn Fn(u32) -> bool,
-) -> Option<(front::Formed, Vec<(u32, Box<[u8]>)>)> {
-    let snap = Snap {
-        fetch,
-        chunks: RefCell::new(HashMap::new()),
-    };
+) -> Option<FormedCode> {
+    match form_region_or_why(pc, fetch, end, plain) {
+        Ok(r) => Some(r),
+        Err(why) => {
+            if let Some(line) = why {
+                eprintln!("{line}");
+            }
+            None
+        }
+    }
+}
+
+/// `form_region`, refusing with the line it logs: None if `front::form` refused the head
+/// (`code_ranges` logs its refusals there), or the line for code that runs past the end of
+/// guest memory.
+fn form_region_or_why(
+    pc: u32,
+    fetch: impl Fn(u32) -> [u8; 64],
+    end: usize,
+    plain: &dyn Fn(u32) -> bool,
+) -> Result<FormedCode, Option<String>> {
+    let snap = Snap::new(fetch, end);
     let read = |a: u32| snap.read15(a);
-    let f = front::form(pc, &read, plain)?;
+    let f = front::form(pc, &read, plain).ok_or(None)?;
+    if let Some(&(a, len)) = f.ranges.iter().find(|&&(a, len)| !snap.inside(a, len)) {
+        return Err(Some(format!(
+            "jit: code at {pc:#x} runs past the end of guest memory ({a:#x}+{len} > {end:#x}); not formed"
+        )));
+    }
     let code = f
         .ranges
         .iter()
@@ -848,7 +899,7 @@ fn form_region(
             (a, b)
         })
         .collect();
-    Some((f, code))
+    Ok((f, code))
 }
 
 const FAST: usize = 4096;
@@ -1083,7 +1134,7 @@ impl Jit {
         let mut irs = Vec::new();
         let mut regions = Vec::new();
         for &pc in &heads {
-            let Some((f, code)) = form_region(pc, fetch, &plain) else {
+            let Some((f, code)) = form_region(pc, fetch, ctx.memory.bytes.len(), &plain) else {
                 self.map.insert(pc, Ent::Never);
                 self.fast[fast_slot(pc)] = (pc, u32::MAX);
                 continue;
@@ -1116,7 +1167,6 @@ impl Jit {
             guest_off: 0,
             shared: false,
             log_stores: self.log_stores,
-            poll: POLL.load(Relaxed),
         };
         let refs: Vec<&ir::Region> = irs.iter().collect();
         let bytes = wasm::emit_module(&refs, &opts);
@@ -1386,7 +1436,13 @@ impl Jit {
         unsafe {
             std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
             (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+            (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         }
+        // The poll countdown (wasm.rs reads it from S_POLL): POLL back edges, or fewer when the
+        // thread's back-edge count reaches a spin wait's sooner, so the region's poll exit is
+        // that edge and `body` hands the turn over there, as the interpreter does (issue 2209).
+        let poll = POLL.load(Relaxed).max(1).min(edges_to_spin());
+        unsafe { (slot.add(ir::S_POLL as usize) as *mut u32).write(poll) };
         let r = self.regions[i].as_ref().expect("JIT: a live region");
         xmm_in(ctx, slot, r.xmm);
         let d = self.store.data_mut();
@@ -1394,12 +1450,13 @@ impl Jit {
         d.xmm = r.xmm;
         d.run = Arc::as_ptr(&r.run);
         d.stop = None;
-        runtime::jit_region::set(r.pc);
+        // Back to the region before (0) when the call returns or unwinds.
+        let region = runtime::jit_region::enter(r.pc);
         let res = match r.func.call(&mut self.store, self.slot_addr as i32) {
             Ok(x) => x as u32,
             Err(e) => panic!("JIT region {:#x}: {e:?}", r.pc),
         };
-        runtime::jit_region::set(0);
+        drop(region);
         unsafe {
             std::ptr::copy_nonoverlapping(slot, &mut ctx.cpu.regs as *mut _ as *mut u8, 32);
             ctx.cpu.flags = runtime::Flags::from_bits_retain(
@@ -1418,8 +1475,9 @@ impl Jit {
         );
         // The back edges the region took (each counts the poll countdown down; front.rs
         // EXIT_POLL). A poll's own edge is left to `body`, which counts it as the interpreter
-        // would and may serve an interrupt there.
-        let mut taken = POLL.load(Relaxed).max(1).saturating_sub(rd(ir::S_POLL));
+        // would, hands the turn over if it is a spin wait's (see `poll` above) and may serve an
+        // interrupt there; the others cross no spin wait's edge.
+        let mut taken = poll.saturating_sub(rd(ir::S_POLL));
         if kind == front::EXIT_POLL {
             taken = taken.saturating_sub(1);
         }
@@ -1541,6 +1599,8 @@ fn mm_regs(m: &runtime::MMX) -> [u64; 8] {
 /// The fallback import: the interpreter steps the running region's instruction k.
 fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     bump(&FALLBACK_CALLS);
+    // Not the region's code: a FAIL raised here isn't tagged with its entry registers.
+    let _host = runtime::jit_region::enter(0);
     let d = caller.data_mut();
     let ctx = unsafe { &mut *d.ctx };
     let slot = d.slot;
@@ -1572,6 +1632,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
     }
     xmm_in(ctx, slot, d.xmm);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
@@ -1601,6 +1662,8 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
 /// code changed while it ran (the region then leaves).
 fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     let t = target as u32;
+    // Not the region's code: a FAIL raised in the builtin isn't tagged with its entry registers.
+    let _host = runtime::jit_region::enter(0);
     if MODE.load(Relaxed) == 2 {
         return 0;
     }
@@ -1633,6 +1696,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
     xmm_in(ctx, slot, d.xmm);
