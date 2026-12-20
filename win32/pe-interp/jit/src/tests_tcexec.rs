@@ -198,13 +198,18 @@ unsafe extern "C" {
 
 /// What compiled code's direct calls (`tcc_X`) run: the callee in the interpreter, as tc's
 /// generated `tcc_X` runs its f_X.
-extern "C" fn tcc(st: *mut u8, entry: u32) -> u32 {
+extern "C-unwind" fn tcc(st: *mut u8, entry: u32) -> u32 {
     unsafe { tcir::shim(st, entry, |ctx, e| ctx.dispatch(e)) }
+}
+
+/// A direct callee that panics (issue 2429).
+extern "C-unwind" fn tcc_panic(st: *mut u8, entry: u32) -> u32 {
+    unsafe { tcir::shim(st, entry, |_, e| panic!("tcexec: callee {e:#x} panicked")) }
 }
 
 /// The C entries and offsets the module needs, which the test binary doesn't export: defined
 /// here, forwarding to the runtime's (and `tcc`).
-fn stubs(decls: &[String]) -> String {
+fn stubs(decls: &[String], tcc: usize) -> String {
     let fwd = |name: &str, to: usize| {
         format!(
             "define i32 @{name}(ptr %st, i32 %t) {{\n  %f = inttoptr i64 {to} to ptr\n  %r = call i32 %f(ptr %st, i32 %t)\n  ret i32 %r\n}}\n"
@@ -217,13 +222,13 @@ fn stubs(decls: &[String]) -> String {
     );
     s += &fwd("tcir_dispatch", tcir::tcir_dispatch as *const () as usize);
     for d in decls.iter().filter(|d| d.starts_with("tcc_")) {
-        s += &fwd(d, tcc as *const () as usize);
+        s += &fwd(d, tcc);
     }
     s
 }
 
 /// The module's .ll compiled with the stubs into a shared object, loaded.
-fn load(ll: &str, name: &str) -> *mut c_void {
+fn load(ll: &str, name: &str, tcc: usize) -> *mut c_void {
     let dir =
         std::env::temp_dir().join(format!("theseus-jit-tcexec-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -234,7 +239,7 @@ fn load(ll: &str, name: &str) -> *mut c_void {
         .map(str::to_string)
         .collect();
     let mut objs = Vec::new();
-    for (stem, text) in [("r", ll.to_string()), ("stubs", stubs(&decls))] {
+    for (stem, text) in [("r", ll.to_string()), ("stubs", stubs(&decls, tcc))] {
         let src = dir.join(format!("{stem}.ll"));
         std::fs::write(&src, &text).unwrap();
         let bc = dir.join(format!("{stem}.bc"));
@@ -380,11 +385,8 @@ fn abi_trust_caller(ctx: &mut Context, to: u32, next: u32, stale: runtime::Regs)
     }
 }
 
-/// Every function lowered, compiled, entered through `enter`, against the interpreter.
-#[test]
-fn tc_ir_executed() {
-    let _serial = serial();
-    let mut ctx = test_ctx(6);
+/// The functions lowered into one module (their code put in `ctx`).
+fn module(ctx: &mut Context) -> String {
     let mut regions = Vec::new();
     for (at, f) in code() {
         let bytes = assemble(at, &f);
@@ -418,7 +420,21 @@ fn tc_ir_executed() {
     let ll = llvm::module_tc(&refs, &resolve);
     assert!(ll.contains("call i32 @tcc_1400(ptr %st"), "{ll}");
     assert!(ll.contains("call i32 @tcir_dispatch(ptr %st"), "{ll}");
-    let h = load(&ll, "all");
+    // t_X may unwind (a panic below it, issue 2429).
+    assert!(
+        !ll.contains("@t_1000(ptr %st, ptr %mem, i32 %pc_in) nounwind"),
+        "{ll}"
+    );
+    ll
+}
+
+/// Every function lowered, compiled, entered through `enter`, against the interpreter.
+#[test]
+fn tc_ir_executed() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let ll = module(&mut ctx);
+    let h = load(&ll, "all", tcc as *const () as usize);
 
     let cases = [
         (F_VEC, DONE),
@@ -452,4 +468,22 @@ fn tc_ir_executed() {
             "{f:#x}: an abi-trust caller above"
         );
     }
+}
+
+/// A panic in a callee of compiled code unwinds through its frames and `enter` to the caller
+/// (catch_unwind here, the thread's handler in a game) instead of aborting (issue 2429).
+#[test]
+fn tc_ir_panic_unwinds() {
+    let _serial = serial();
+    let mut ctx = test_ctx(6);
+    let ll = module(&mut ctx);
+    let h = load(&ll, "panic", tcc_panic as *const () as usize);
+    reset(&mut ctx);
+    let t = sym(h, F_VEC);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tcir::enter(&mut ctx, F_VEC, F_VEC, t)
+    }));
+    let e = r.expect_err("the callee's panic reaches the caller");
+    let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(msg.contains("callee 0x1400 panicked"), "{msg}");
 }

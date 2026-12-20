@@ -569,6 +569,22 @@ fn tc_function_rejects() {
     );
 }
 
+/// tc_check takes only the state words tc_offset_ok names: an MMX register (mm0, past xmm0-7)
+/// is refused (tcir-fixes review mutant M3: tc_offset_ok accepting any offset).
+///   0x1000: movq mm0, [ebx] / movq [ebx+8], mm0 / ret
+#[test]
+fn tc_check_rejects_mmx() {
+    let code = tc_blocks(&[(0x1000, &[0x0f, 0x6f, 0x03, 0x0f, 0x7f, 0x43, 0x08, 0xc3])]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        code.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(0x1000, &refs).expect("formed");
+    let (r, st) = front::tcfn::lower(&f);
+    verify(&r).unwrap();
+    assert_eq!(st.fallbacks, 0);
+    let e = llvm::tc_check(&r).expect_err("mm0 refused");
+    assert!(e.contains("State"), "{e}");
+}
+
 /// A tc function with `fs:` operands (the SEH prologue's shape): fs_base (S_FS) is read from the
 /// runtime CPU (`%st` + 44), and tc_check takes it.
 ///   0x1000: mov eax, fs:[0] / mov [ebx], eax / mov fs:[0], ebx / ret

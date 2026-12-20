@@ -192,7 +192,7 @@ impl CodeGen<'_> {
     pub(super) fn gen_ir_wrapper(&mut self, f: &Func) {
         let name = Self::func_name(f.entry);
         self.line(format!(
-            "unsafe extern \"C\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
+            "unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
              pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ \
              if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
              let r = runtime::tcir::enter(ctx, entry, {e:#x}, t_{e:x}); ctx.depth -= 1; r }}\n",
@@ -237,7 +237,7 @@ impl CodeGen<'_> {
         for o in called.into_inner() {
             let name = Self::func_name(o);
             self.line(format!(
-                "#[unsafe(no_mangle)] pub extern \"C\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
+                "#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_{o:x}(st: *mut u8, entry: u32) -> u32 {{ \
                  unsafe {{ runtime::tcir::shim(st, entry, {name}) }} }}"
             ));
         }
