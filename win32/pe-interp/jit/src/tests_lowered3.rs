@@ -239,6 +239,78 @@ fn x87_unary() {
     assert_eq!(runs, 2 * cases.len() * 9 * F64S.len() * 4);
 }
 
+/// cvttsd2si and cvtsd2si (memory source) against the host's SSE2 (_mm_cvttsd_si32,
+/// _mm_cvtsd_si32 at the default MXCSR, round to nearest even): out of range, NaN and infinity
+/// give the integer indefinite 0x8000_0000 (SDM vol. 2A CVTSD2SI), on both engines. The values
+/// straddle both ends of the i32 range, by truncation and by rounding.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn cvtsd2si_hardware() {
+    use std::arch::x86_64::{_mm_cvtsd_si32, _mm_cvttsd_si32, _mm_set_sd};
+    let _serial = crate::tests_exec::serial();
+    let cases = vec![case("cvttsd2si m64; cvtsd2si m64", |a| {
+        a.cvttsd2si(eax, qword_ptr(esi))?;
+        a.mov(dword_ptr(esi + 8), eax)?;
+        a.cvtsd2si(ecx, qword_ptr(esi))?;
+        a.mov(dword_ptr(esi + 12), ecx)?;
+        a.ret()
+    })];
+    let vals: [f64; 22] = [
+        0.0,
+        -0.0,
+        1.5,
+        2.5,
+        -2.5,
+        2147483647.0,
+        2147483647.4,
+        2147483647.5,
+        2147483648.0,
+        3e9,
+        4294967295.0,
+        4294967296.0,
+        1e300,
+        -2147483648.0,
+        -2147483648.4,
+        -2147483648.5,
+        -2147483649.0,
+        -3e9,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0xfff4_0000_dead_beef),
+    ];
+    let mut bad = Vec::new();
+    for canon in [false, true] {
+        let (mut ctx, mut j, idx) = compiled(&cases, canon);
+        for &v in &vals {
+            // SAFETY: SSE2 is in the x86_64 baseline.
+            let want = unsafe {
+                [
+                    _mm_cvttsd_si32(_mm_set_sd(v)) as u32,
+                    _mm_cvtsd_si32(_mm_set_sd(v)) as u32,
+                ]
+            };
+            let r = &mut ctx.cpu.regs;
+            (r.eax, r.ecx, r.esi, r.esp) = (0, 0, DATA, STACK);
+            ctx.memory.write::<u32>(STACK, DONE);
+            ctx.memory.write::<u64>(DATA, v.to_bits());
+            ctx.memory.write::<u64>(DATA + 8, 0);
+            let (_, d) = diff_run(&mut j, &mut ctx, idx[0]);
+            let got = [
+                ctx.memory.read::<u32>(DATA + 8),
+                ctx.memory.read::<u32>(DATA + 12),
+            ];
+            if !d.is_empty() || got != want {
+                bad.push(format!(
+                    "canon {canon}, {v:e} ({:#x}): got {got:#x?}, host {want:#x?} {d:?}",
+                    v.to_bits()
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// The host x87's fsqrt of the double `a`: fld m64 (an SNaN comes in quieted), fsqrt at double
 /// precision (control word 0x027f, so a result is rounded once, as the f64 model rounds it),
 /// fstp m64.
@@ -303,6 +375,10 @@ fn sse_sqrt_hardware() {
             for (k, &i) in idx.iter().enumerate() {
                 let r = &mut ctx.cpu.regs;
                 (r.esi, r.esp) = (DATA, STACK);
+                // A QNaN in the destination's low lane (double and single): sqrt's NaN is the
+                // source's, never the destination's.
+                ctx.cpu64.xmm[0] = 0x7ffc_0000_7fc0_beef;
+                ctx.cpu64.xmm[1] = 0x7ffc_0000_7fc0_beef;
                 ctx.memory.write::<u32>(STACK, DONE);
                 if k == 0 {
                     ctx.memory.write::<u64>(DATA, a);
