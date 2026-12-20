@@ -43,7 +43,8 @@
 //! callback is due), so a yield returns at most ~0.5 ms late (the sleep plus the host's timer
 //! slack) while the core idles. In parallel mode another guest thread may be running beside the
 //! loop (gil::yield_now can't tell): it then sees the loop's reaction to it that much late, as
-//! with any wait here. Yields have their own streak, and don't wait under THESEUS_IDLE=clock.
+//! with any wait here. Yields have their own streak, and don't wait under THESEUS_IDLE=clock,
+//! nor on a host clock too coarse to measure YIELD_GAP_US (Limits::with_step).
 
 use std::cell::{Cell, RefCell};
 use std::sync::LazyLock;
@@ -77,6 +78,23 @@ struct Limits {
     clock_gap_us: u64,
     /// Between two yields: a loop of yields that waits for a flag does next to nothing else.
     yield_gap_us: u64,
+    /// Yields may wait: the clock is fine enough to tell a yield loop from work (with_step).
+    yields_wait: bool,
+}
+
+impl Limits {
+    /// Fit the gaps to a host clock with a `step` µs step. A coarse clock reads every short gap
+    /// between polls as 0 or one step, so a PeekMessage or clock gap of up to two steps isn't
+    /// taken for work. A yield gap isn't widened that way: YIELD_GAP_US is what tells a loop
+    /// that only yields (0.3-0.5 µs a call measured natively, issue 2328) from one that works
+    /// between yields (20 µs and up), and widening it to WebKit's two 20 µs steps would make a
+    /// loop with 30 µs of work between Sleep(0)s sleep 400 µs a yield. When two steps don't fit
+    /// in YIELD_GAP_US (WebKit's 20 µs; Chrome's 5 µs and native 1 µs do), yields don't wait.
+    fn with_step(&mut self, step: u64) {
+        self.gap_us = self.gap_us.max(step.saturating_mul(2));
+        self.clock_gap_us = self.clock_gap_us.max(step.saturating_mul(2));
+        self.yields_wait = step.saturating_mul(2) <= self.yield_gap_us;
+    }
 }
 
 /// The host clock's step (µs), measured: a browser may reduce performance.now()'s precision,
@@ -114,23 +132,27 @@ static CONFIG: LazyLock<Config> = LazyLock::new(|| {
             gap_us: next(100),
             clock_gap_us: 0,
             yield_gap_us: YIELD_GAP_US,
+            yields_wait: true,
         },
         wait_us: next(1000),
     };
     config.limits.clock_gap_us = next(20);
     let step = clock_step_us();
-    config.limits.gap_us = config.limits.gap_us.max(2 * step);
-    config.limits.clock_gap_us = config.limits.clock_gap_us.max(2 * step);
-    config.limits.yield_gap_us = config.limits.yield_gap_us.max(2 * step);
+    config.limits.with_step(step);
     if config.stats {
         log::info!(
-            "idle: waiting {}, spin {} us, gap {} us, clock gap {} us (clock step {} us), wait {} us",
+            "idle: waiting {}, spin {} us, gap {} us, clock gap {} us (clock step {} us), wait {} us, yields {}",
             if config.on { "on" } else { "off" },
             config.limits.spin_us,
             config.limits.gap_us,
             config.limits.clock_gap_us,
             step,
-            config.wait_us
+            config.wait_us,
+            if config.limits.yields_wait {
+                "wait"
+            } else {
+                "don't wait (coarse clock)"
+            }
         );
     }
     config
@@ -206,6 +228,18 @@ impl Streak {
     fn woke(&mut self, now: u64) {
         self.last = now;
         self.waited = true;
+    }
+
+    /// A `what` poll's wait ended at `now`. Only a yield's next poll is excused a late wake-up
+    /// (woke): a yield loop's gap is a few µs, so a slow wake-up would read as work, while a
+    /// clock or PeekMessage gap already allows 20-100 µs. Excusing those too would let a short
+    /// busy-wait right after the wait (work, then `while QPC() - t0 < 100 µs`) wait its second
+    /// read for up to THESEUS_IDLE's wait, where the run should restart and spin.
+    fn after_wait(&mut self, what: Poll, now: u64) {
+        match what {
+            Poll::Yield => self.woke(now),
+            Poll::Peek | Poll::Clock => self.last = now,
+        }
     }
 }
 
@@ -396,7 +430,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
         if wait > 0 {
             crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
             runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-            streak.woke(now_us());
+            streak.after_wait(what, now_us());
             waited = true;
             if config.stats {
                 STATS.with_borrow_mut(|st| {
@@ -447,7 +481,12 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
     }
     // Not under THESEUS_IDLE=clock (only clock reads wait there: see the module comment).
     let mut waited = false;
-    if config.on && spinning && config.peek_waits && !messages_waiting(ctx) {
+    if config.on
+        && config.limits.yields_wait
+        && spinning
+        && config.peek_waits
+        && !messages_waiting(ctx)
+    {
         let due = crate::winmm::next_timer_in(now.div_euclid(1000) as u32);
         let wait = wait_us(Poll::Yield, now, due, config.wait_us);
         if wait > 0 {
@@ -461,7 +500,7 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
             );
             crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
             runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-            streak.woke(now_us());
+            streak.after_wait(Poll::Yield, now_us());
             waited = true;
             if config.stats {
                 STATS.with_borrow_mut(|st| {
@@ -550,6 +589,10 @@ fn pace_diag(line: &str) {
 mod tests_yield;
 
 #[cfg(test)]
+#[path = "idle_tests_streak.rs"]
+mod tests_streak;
+
+#[cfg(test)]
 mod tests {
 
     /// The main thread's message loop is a heartbeat, except while it polls for another thread
@@ -588,14 +631,14 @@ mod tests {
 
     use super::*;
 
-    const SPIN: u64 = 500;
+    pub(super) const SPIN: u64 = 500;
     const GAP: u64 = 100;
     const CLOCK_GAP: u64 = 20;
 
     /// Polls every `every` µs from `from` until `until` (each allowed `gap` after the last), with
     /// progress before the polls at which `progress_at` is true; the time of the first poll that
     /// would wait.
-    fn first_wait(
+    pub(super) fn first_wait(
         s: &mut Streak,
         from: u64,
         until: u64,
@@ -691,53 +734,5 @@ mod tests {
             }
         }
         assert_eq!(waited_at, Some(1_001_000));
-    }
-
-    /// A yield loop (polls 2 µs apart, YIELD_GAP_US allowed) that has been spinning since `t`
-    /// and just waited until `t + SPIN + 400`.
-    fn yield_streak_after_a_wait(t: u64) -> Streak {
-        let mut s = Streak::NEW;
-        assert_eq!(
-            first_wait(&mut s, t, t + 10_000, 2, YIELD_GAP_US, |_| false),
-            Some(t + SPIN)
-        );
-        s.woke(t + SPIN + 400);
-        s
-    }
-
-    /// The first yield after a wait comes 25 µs after it (the wake-up's cost, issue 2328): the
-    /// loop goes on (the run isn't restarted) but that yield doesn't wait; the next, back to
-    /// back, does.
-    #[test]
-    fn a_slow_poll_after_a_wait_keeps_the_run() {
-        let t = 1_000_000;
-        let mut s = yield_streak_after_a_wait(t);
-        let first = t + SPIN + 425;
-        assert_eq!(s.poll(first, SPIN, YIELD_GAP_US), (false, None));
-        assert_eq!(s.start, t);
-        assert_eq!(s.poll(first + 2, SPIN, YIELD_GAP_US), (true, None));
-    }
-
-    /// A loop that waited and then works 30 µs between yields stops waiting: only the first
-    /// poll after the wait is excused, and it doesn't wait.
-    #[test]
-    fn work_after_a_wait_never_waits() {
-        let t = 1_000_000;
-        let mut s = yield_streak_after_a_wait(t);
-        let mut at = t + SPIN + 430;
-        for _ in 0..1000 {
-            assert!(!s.poll(at, SPIN, YIELD_GAP_US).0, "a yield at {at} waited");
-            at += 30;
-        }
-    }
-
-    /// More than WAKE_GAP_US after a wait is the program's own time: the run ends there.
-    #[test]
-    fn a_long_gap_after_a_wait_ends_the_run() {
-        let t = 1_000_000;
-        let mut s = yield_streak_after_a_wait(t);
-        let late = t + SPIN + 400 + WAKE_GAP_US + 1;
-        assert_eq!(s.poll(late, SPIN, YIELD_GAP_US), (false, Some(SPIN + 400)));
-        assert_eq!(s.start, late);
     }
 }
