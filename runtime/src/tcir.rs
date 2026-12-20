@@ -13,6 +13,9 @@ const EXIT_NEXT: u32 = 0;
 const EXIT_JUMP: u32 = 1;
 const EXIT_RET: u32 = 4;
 const EXIT_ENTRY: u32 = 7;
+/// A call in compiled code returned elsewhere (theseus-jit ir.rs EXIT_UNWIND): EXIT_RET, and
+/// the Context unwinding.
+const EXIT_UNWIND: u32 = 8;
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
 const _: () = assert!(std::mem::offset_of!(CPU, regs) == 0);
@@ -23,16 +26,23 @@ const _: () =
 const _: () = assert!(std::mem::size_of::<crate::Flags>() == 4);
 
 // The x87 state the compiled code copies between the CPU and its own locals (theseus-jit
-// llvm.rs TC_FPU_*): st[0..8] as f64 bits, st_top's low 32 bits, the control word (u16).
-// Native only (a 64-bit usize st_top); wasm32 puts control elsewhere.
-#[cfg(target_pointer_width = "64")]
+// llvm.rs TC_FPU_*): st[0..8] as f64 bits at 56, st_top's low 32 bits at 120, on every target;
+// the control word (u16) where `tcir_fpu_cw_off` says (st_top is a usize: 130 natively, 126 on
+// wasm32; issue 2427).
 const _: () = {
     use crate::fpu::FPU;
     use std::mem::offset_of;
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st) == 56);
     assert!(offset_of!(CPU, fpu) + offset_of!(FPU, st_top) == 120);
-    assert!(offset_of!(CPU, fpu) + offset_of!(FPU, control) == 130);
+    assert!(cfg!(target_endian = "little"));
 };
+
+/// The offset of the x87 control word in the CPU (`st`), which differs between targets: the
+/// compiled code (target-independent .ll) reads it from here (theseus-jit llvm.rs).
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static tcir_fpu_cw_off: u64 =
+    (std::mem::offset_of!(CPU, fpu) + std::mem::offset_of!(crate::fpu::FPU, control)) as u64;
 
 /// The offset of `Context::cpu64.xmm` from `Context::cpu`: the compiled code's xmm0-7, which it
 /// copies into its own locals at entry and after calls and back before calls and exits
@@ -80,6 +90,13 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     let (kind, pc) = ((r >> 32) as u32, r as u32);
     match kind {
         EXIT_RET => pc,
+        // A call returned elsewhere: up to the trampoline, as Rust mode's calls do. The compiled
+        // code's state is in the Context already, so it is the first frame to write its state
+        // back: frames above (an --abi-trust Rust caller) must not write theirs (issue 2433).
+        EXIT_UNWIND => {
+            ctx.unwinding = true;
+            pc
+        }
         // A jump out of the function (a tail call, an indirect jmp), or on past a call whose
         // return address is no block of it: on there, as Rust mode's `goto` does. (Calls are
         // made by the compiled code itself: never EXIT_CALL.)

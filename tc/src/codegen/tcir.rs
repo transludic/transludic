@@ -43,6 +43,24 @@ fn read_list(path: &str) -> HashSet<u32> {
         .collect()
 }
 
+/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit or flat DOS code, the Rust-only
+/// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW (runtime's guest-fold:
+/// IR code adds guest addresses to `mem` unfolded; issue 2425).
+#[derive(Clone, Copy, Default)]
+pub(super) struct IrBlockers {
+    pub long: bool,
+    pub flat_dos: bool,
+    pub coverage: bool,
+    pub call_profile: bool,
+    pub trace: bool,
+    pub fold_low: bool,
+}
+
+/// Whether a module may lower functions to IR.
+pub(super) fn ir_allowed(b: IrBlockers) -> bool {
+    !(b.long || b.flat_dos || b.coverage || b.call_profile || b.trace || b.fold_low)
+}
+
 /// TC_IR's selection, or None (Rust mode only).
 pub fn selection() -> Option<&'static Selection> {
     static SEL: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
@@ -363,6 +381,26 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// Each blocker alone keeps the module in Rust mode; TC_FOLD_LOW too (issue 2425).
+    #[test]
+    fn ir_blockers() {
+        use super::{IrBlockers, ir_allowed};
+        assert!(ir_allowed(IrBlockers::default()));
+        let each: [fn(&mut IrBlockers); 6] = [
+            |b| b.long = true,
+            |b| b.flat_dos = true,
+            |b| b.coverage = true,
+            |b| b.call_profile = true,
+            |b| b.trace = true,
+            |b| b.fold_low = true,
+        ];
+        for (k, set) in each.iter().enumerate() {
+            let mut b = IrBlockers::default();
+            set(&mut b);
+            assert!(!ir_allowed(b), "blocker {k}");
+        }
+    }
+
     /// F3: a Rust-mode run (or one with nothing lowered) removes an earlier IR run's `ir/` and
     /// tc's build.rs, and keeps a build.rs tc didn't write.
     #[test]
