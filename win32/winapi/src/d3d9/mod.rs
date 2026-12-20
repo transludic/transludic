@@ -24,7 +24,8 @@
 //! - Fixed-function drawing becomes generated GLSL (ffp.rs); vs/ps bytecode is translated
 //!   (shader.rs parses, glsl.rs writes GLSL ES 3.00).
 //! - Every method call is counted (`com::note`). THESEUS_D3D9_TRACE=<frame> logs two frames'
-//!   calls; with THESEUS_D3D9_RTDUMP=<dir> each of their operations' target is saved;
+//!   calls (<from>-<to>: frames from..=to); with THESEUS_D3D9_RTDUMP=<dir> each of their
+//!   operations' target is saved;
 //!   THESEUS_D3D9_DUMP=<dir> saves shader bytecode, THESEUS_D3D9_TEXDUMP=<dir> uploaded textures.
 //!
 //! Programs reach the methods through the "d3d9" dynamic exports (lib.rs DYNAMIC_EXPORTS).
@@ -37,6 +38,7 @@ mod ffp_wgsl;
 #[allow(dead_code)]
 pub(crate) mod format;
 pub(crate) use format::fmt;
+pub(crate) mod cs;
 #[path = "backend.rs"]
 mod glbackend;
 // glsl, shader, wgsl and gltest are pub for win32/winapi_d3dx9's tests of d3dx9 effects' shaders
@@ -412,20 +414,47 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 pub const MAX_CLIP_PLANES: usize = 6;
 
 /// THESEUS_D3D9_TRACE=<frame>: log every device call (with its arguments) of that frame and
-/// the next.
+/// the next. THESEUS_D3D9_TRACE=<from>-<to>: of frames from..=to (inclusive), for an event
+/// whose frame moves between runs (issue 2170's death view moves by ~300 frames). Frame n is
+/// the calls after the n-th Present.
 static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn tracing() -> bool {
     TRACE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The frames THESEUS_D3D9_TRACE names, inclusive: `<frame>` is that frame and the next,
+/// `<from>-<to>` is from..=to. None for anything else (a reversed range included).
+fn trace_frames(spec: &str) -> Option<std::ops::RangeInclusive<u64>> {
+    let spec = spec.trim();
+    match spec.split_once('-') {
+        Some((from, to)) => {
+            let (from, to): (u64, u64) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
+            (from <= to).then_some(from..=to)
+        }
+        None => {
+            let at: u64 = spec.parse().ok()?;
+            Some(at..=at.saturating_add(1))
+        }
+    }
+}
+
 fn trace_frame(frame: u64) {
-    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if let Some(at) =
-        *AT.get_or_init(|| host::env_var("THESEUS_D3D9_TRACE").and_then(|v| v.parse().ok()))
-    {
+    static AT: std::sync::OnceLock<Option<std::ops::RangeInclusive<u64>>> =
+        std::sync::OnceLock::new();
+    let frames = AT.get_or_init(|| {
+        let spec = host::env_var("THESEUS_D3D9_TRACE")?;
+        let frames = trace_frames(&spec);
+        if frames.is_none() {
+            log::warn!(
+                "THESEUS_D3D9_TRACE={spec:?}: not <frame> or <from>-<to> (from <= to); ignored"
+            );
+        }
+        frames
+    });
+    if let Some(frames) = frames {
         TRACE.store(
-            frame >= at && frame < at + 2,
+            frames.contains(&frame),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -9685,8 +9714,12 @@ mod ffp_legacy_lighting_tests;
 mod fog_source_tests;
 #[cfg(test)]
 mod stateblock_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests_d3d9_cs;
 #[cfg(test)]
 mod tests_fog_caps;
+#[cfg(test)]
+mod tests_trace_frames;
 
 #[cfg(test)]
 mod edge_tests_autogen;
@@ -9700,6 +9733,8 @@ mod edge_tests_device_refs;
 mod edge_tests_device_teardown;
 #[cfg(test)]
 mod edge_tests_gdi_window;
+#[cfg(test)]
+mod edge_tests_gl_state;
 #[cfg(test)]
 mod edge_tests_instancing;
 #[cfg(test)]
@@ -9722,6 +9757,8 @@ mod format_check_tests;
 mod glsl_stage_uniform_tests;
 #[cfg(test)]
 mod pipeline_depth_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod present_probe_tests;
 #[cfg(test)]
 mod shader_arity_tests;
 

@@ -60,7 +60,6 @@ fn both(r: &Region, name: &str) {
                 guest_off: 0,
                 shared: false,
                 log_stores,
-                poll: 4,
             },
         );
         let engine = wasmtime::Engine::default();
@@ -124,11 +123,58 @@ fn op_f32_to_i32() {
 }
 
 #[test]
+fn op_x87() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::PushF32(0)));
+                push(o, Op::X87(X87::PushF64(0, 1)));
+                push(o, Op::X87(X87::PushSt(3)));
+                push(o, Op::X87(X87::SetSt(7)));
+                push(o, Op::X87(X87::Pop));
+                let lo = push(o, Op::X87(X87::St0Lo));
+                let hi = push(o, Op::X87(X87::St0Hi));
+                let f = push(o, Op::X87(X87::St0F32));
+                let x = push(o, Op::Bin(Bin::Xor, lo, hi));
+                push(o, Op::Bin(Bin::Xor, x, f))
+            },
+            0,
+        ),
+        "x87",
+    );
+}
+
+#[test]
+fn op_x87_int() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::PushI32(0)));
+                push(o, Op::X87(X87::PushI64(0, 1)));
+                push(o, Op::X87(X87::Xch(5)));
+                push(o, Op::StoreState(S_FCW, 2));
+                let a = push(o, Op::X87(X87::St0I16));
+                let b = push(o, Op::X87(X87::St0I32));
+                let c = push(o, Op::X87(X87::St0I64Lo));
+                let d = push(o, Op::X87(X87::St0I64Hi));
+                let cw = push(o, Op::LoadState(S_FCW));
+                let x = push(o, Op::Bin(Bin::Xor, a, b));
+                let y = push(o, Op::Bin(Bin::Xor, c, d));
+                let z = push(o, Op::Bin(Bin::Xor, x, y));
+                push(o, Op::Bin(Bin::Xor, z, cw))
+            },
+            0,
+        ),
+        "x87_int",
+    );
+}
+
+#[test]
 fn op_bin_all() {
     use Bin::*;
     for b in [
         Add, Sub, And, Or, Xor, Shl, ShrU, ShrS, Eq, Ne, LtU, LtS, LeU, LeS, GtU, GtS, GeU, GeS,
-        Mul, MulHS,
+        Mul, MulHS, MulHU,
     ] {
         both(
             &one(|o| push(o, Op::Bin(b, 0, 1)), 0),
@@ -396,4 +442,203 @@ fn front_inline_loop() {
     assert_eq!(r.frames.len(), 2, "one inline frame");
     assert_eq!(st.fallbacks, 1, "bsf is a fallback");
     both(&r, "front_inline_loop");
+}
+
+/// A block that decodes to nothing (here an int3 at a jcc's fallthrough, queued after another
+/// block and before one further on) adds no code range (issue 2208). Its empty instruction span
+/// used to pair the next block's first instruction with the previous block's last, a range
+/// from 0x1010 back to 0x1009 whose length wrapped to almost 4 GiB: `form_region` then read the
+/// guest memory up to its end (Hitman: Blood Money and Crysis aborted with guest-range
+/// 0x80010ff0 at 9 GB RSS).
+///
+///   0x1000: test eax, eax / jne 0x1005
+///   0x1004: int3
+///   0x1005: test ebx, ebx / jne 0x1010
+///   0x1009: ret
+///   0x1010: ret
+#[test]
+fn front_empty_block_ranges() {
+    let mut mem = vec![0u8; 0x2000];
+    let mut put = |a: usize, b: &[u8]| mem[a..a + b.len()].copy_from_slice(b);
+    put(0x1000, &[0x85, 0xc0, 0x75, 0x01]);
+    put(0x1004, &[0xcc]);
+    put(0x1005, &[0x85, 0xdb, 0x75, 0x07]);
+    put(0x1009, &[0xc3]);
+    put(0x1010, &[0xc3]);
+    let read = |a: u32| {
+        let mut b = [0u8; 15];
+        for (k, x) in b.iter_mut().enumerate() {
+            *x = mem.get(a as usize + k).copied().unwrap_or(0);
+        }
+        b
+    };
+    let plain = |a: u32| (0x1000..0x1020).contains(&a);
+    let f = front::form(0x1000, &read, &plain).expect("region");
+    assert_eq!(f.ranges, vec![(0x1000, 4), (0x1005, 5), (0x1010, 1)]);
+}
+
+/// A block whose last instruction ends at the top of the address space: its end wraps to 0, so
+/// it has no code range below 4 GiB and the region isn't formed (interpreted) rather than given a
+/// wrapped range (jit5-fixes; the 2208 class of bug).
+///
+///   0xffff_fffd: test eax, eax / ret
+#[test]
+fn front_wrapping_range_refused() {
+    let code = [0x85u8, 0xc0, 0xc3];
+    let read = |a: u32| {
+        let mut b = [0u8; 15];
+        for (k, x) in b.iter_mut().enumerate() {
+            let at = a.wrapping_add(k as u32).wrapping_sub(0xffff_fffd) as usize;
+            *x = code.get(at).copied().unwrap_or(0);
+        }
+        b
+    };
+    let plain = |a: u32| a >= 0xffff_fff0;
+    assert!(front::form(0xffff_fffd, &read, &plain).is_none());
+}
+
+/// The code ranges from blocks' (start, end) spans: merged where they touch, and refused when a
+/// span runs backwards (the spans 2208's bug gave: 0x1010 back to 0x1009) or the total is more
+/// than a region's instructions can cover.
+#[test]
+fn front_code_ranges_refuse_bad_spans() {
+    assert_eq!(
+        front::code_ranges(vec![(0x1005, 0x1009), (0x1000, 0x1004), (0x1004, 0x1005)]),
+        Some(vec![(0x1000, 9)])
+    );
+    assert_eq!(
+        front::code_ranges(vec![
+            (0x1000, 0x1004),
+            (0x1005, 0x1009),
+            (0x1010, 0x1009),
+            (0x1010, 0x1011)
+        ]),
+        None
+    );
+    let max = front::MAX_CODE_BYTES;
+    assert_eq!(
+        front::code_ranges(vec![(0x1000, 0x1000 + max)]),
+        Some(vec![(0x1000, max)])
+    );
+    assert_eq!(front::code_ranges(vec![(0x1000, 0x1001 + max)]), None);
+    // Disjoint spans count together.
+    assert_eq!(
+        front::code_ranges(vec![
+            (0x1000, 0x1000 + max / 2),
+            (0x9_0000, 0x9_0001 + max / 2)
+        ]),
+        None
+    );
+}
+
+/// `Snap` never fetches a chunk past the end of guest memory: an instruction read in the last
+/// 15 bytes gets zeros past the end (the fetch at the end would read the guard past it).
+#[test]
+fn snap_read15_stays_in_memory() {
+    let snap = crate::Snap::new(
+        |base: u32| {
+            assert!(
+                base < 0x1000,
+                "fetched the chunk at {base:#x}, past the end"
+            );
+            [0x90u8; 64]
+        },
+        0x1000,
+    );
+    let mut want = [0u8; 15];
+    want[..5].fill(0x90);
+    assert_eq!(snap.read15(0xffb), want);
+    assert_eq!(snap.read15(0xfc0), [0x90; 15]);
+    assert_eq!(snap.byte(0xfff), 0x90);
+    assert_eq!(snap.byte(0x1000), 0);
+}
+
+/// An instruction that runs past the end of guest memory (its tail read as the zeros `Snap`
+/// gives there) isn't formed: the region would hold bytes the guest doesn't have. The refusal
+/// is logged, naming the head and the range, like `code_ranges`' refusals.
+///
+///   0x0ffc: nop / mov eax, imm32 (5 bytes: 0x0ffd..0x1002, past the end at 0x1000)
+#[test]
+fn form_region_refuses_code_past_the_end() {
+    let fetch = |base: u32| {
+        assert!(
+            base < 0x1000,
+            "fetched the chunk at {base:#x}, past the end"
+        );
+        let mut c = [0u8; 64];
+        if base == 0xfc0 {
+            c[0x3c] = 0x90;
+            c[0x3d] = 0xb8;
+            c[0x3e] = 0x01;
+            c[0x3f] = 0x00;
+        }
+        c
+    };
+    let plain = |a: u32| a < 0x1000;
+    assert_eq!(
+        crate::form_region_or_why(0xffc, fetch, 0x1000, &plain).err(),
+        Some(Some(
+            "jit: code at 0xffc runs past the end of guest memory (0xffc+6 > 0x1000); not formed"
+                .to_string()
+        ))
+    );
+    assert!(crate::form_region(0xffc, fetch, 0x1000, &plain).is_none());
+    // The same code ending inside memory forms.
+    let fetch = |base: u32| {
+        let mut c = [0u8; 64];
+        if base == 0xfc0 {
+            c[0x30] = 0x90;
+            c[0x31] = 0xb8;
+            c[0x32] = 0x01;
+            c[0x36] = 0xc3;
+        }
+        c
+    };
+    let (f, code) = crate::form_region(0xff0, fetch, 0x1000, &plain).expect("region");
+    assert_eq!(f.ranges, vec![(0xff0, 7)]);
+    assert_eq!(code[0].1.len(), 7);
+}
+
+/// Every block queued before MAX_INSTRS is reached is formed, so a region can hold up to
+/// MAX_BLOCKS blocks of MAX_INSTRS_PER_BLOCK instructions, not MAX_INSTRS plus one block.
+/// MAX_CODE_BYTES covers that: a wide region (a jcc tree, five levels deep, of 11-byte
+/// `mov dword [ebx+ebx*4+0x10], 1`s with 64 at each leaf) is formed, not refused.
+#[test]
+fn front_wide_region_is_formed() {
+    const FILL: [u8; 11] = [0xc7, 0x84, 0x9b, 0x10, 0, 0, 0, 1, 0, 0, 0];
+    fn node(level: u32, out: &mut Vec<u8>) {
+        if level == 5 {
+            for _ in 0..64 {
+                out.extend_from_slice(&FILL);
+            }
+            return;
+        }
+        for _ in 0..10 {
+            out.extend_from_slice(&FILL);
+        }
+        // jz rel32 to the right subtree; the left one falls through.
+        let jz = out.len();
+        out.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]);
+        node(level + 1, out);
+        let rel = (out.len() - (jz + 6)) as u32;
+        out[jz + 2..jz + 6].copy_from_slice(&rel.to_le_bytes());
+        node(level + 1, out);
+    }
+    let mut code = Vec::new();
+    node(0, &mut code);
+    let mut mem = vec![0u8; 0x1000 + code.len() + 0x100];
+    mem[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let read = |a: u32| {
+        let mut b = [0u8; 15];
+        for (k, x) in b.iter_mut().enumerate() {
+            *x = mem.get(a as usize + k).copied().unwrap_or(0);
+        }
+        b
+    };
+    let end = 0x1000 + code.len() as u32;
+    let plain = move |a: u32| (0x1000..end).contains(&a);
+    let f = front::form(0x1000, &read, &plain).expect("a wide region was refused");
+    let bytes: u32 = f.ranges.iter().map(|r| r.1).sum();
+    assert!(f.instrs.len() > front::MAX_INSTRS + front::MAX_INSTRS_PER_BLOCK);
+    assert!(bytes > ((front::MAX_INSTRS + front::MAX_INSTRS_PER_BLOCK) * 15) as u32);
 }

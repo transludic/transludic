@@ -1065,6 +1065,18 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     Ok(Program { modules, builtins })
 }
 
+/// winapi::NO_GUEST_WRITE's builtins' addresses (their BUILTIN_TABLE index past BUILTIN_BASE).
+#[cfg(feature = "jit")]
+fn no_write_builtins() -> Vec<u32> {
+    winapi::NO_GUEST_WRITE
+        .iter()
+        .filter_map(|name| {
+            let i = winapi::BUILTIN_TABLE.iter().position(|(n, _)| n == name)?;
+            Some(BUILTIN_BASE + i as u32)
+        })
+        .collect()
+}
+
 /// ModuleData::init of the exe: every module's image into guest memory (program::run calls each
 /// module's init; the DLLs' do nothing).
 fn init(_regs: &mut Regs, memory: &mut Memory, mappings: &mut Mappings) {
@@ -1210,7 +1222,10 @@ fn main() {
     };
     let _ = ALIASES.set(read_aliases());
     #[cfg(feature = "jit")]
-    theseus_jit::install();
+    {
+        theseus_jit::install();
+        theseus_jit::set_no_write(no_write_builtins());
+    }
     let path = std::path::PathBuf::from(path);
     // CreateProcess (issue 1459): children are more pe-interp processes.
     let _ = OWN_EXE.set(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));

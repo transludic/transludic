@@ -597,6 +597,13 @@ pub fn run(
         ) {
             crate::user32::script::EXIT_AFTER_FRAMES.store(n, std::sync::atomic::Ordering::Relaxed);
         }
+        // THESEUS_STALL_SECS=<n>: when frames stop for n seconds, log each guest thread's last
+        // winapi call (stall.rs, issue 2186).
+        if let Some(secs) =
+            crate::stall::parse_secs(envvar::var("THESEUS_STALL_SECS").ok().as_deref())
+        {
+            crate::stall::start(secs);
+        }
     }
 
     // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE), or with
@@ -616,6 +623,15 @@ pub fn run(
     let all: Vec<&'static ModuleData> = std::iter::once(exe).chain(dlls.iter().copied()).collect();
     for m in &all {
         (m.init)(&mut regs, &mut memory, &mut mappings);
+    }
+    // The threading mode is picked once every module has said whether its locked instructions
+    // are atomic (gil::mode refuses parallel for plain ones, issue 2186); one picked earlier
+    // can't have seen them.
+    if crate::gil::parallel() && !runtime::interrupt::plain_lock_modules().is_empty() {
+        log::error!(
+            "THESEUS_THREADS=parallel was picked before the module inits: {:?} have plain lock-prefixed instructions (no TC_ATOMICS)",
+            runtime::interrupt::plain_lock_modules()
+        );
     }
     // Failure reports and (coverage builds) coverage readout, now that every module registered.
     crate::crash::install();

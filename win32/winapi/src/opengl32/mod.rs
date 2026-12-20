@@ -34,6 +34,8 @@ mod legacy;
 mod lighting;
 pub(crate) mod list;
 pub(crate) mod pack;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod pixel_at_tests;
 pub(crate) mod pixelformat;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
