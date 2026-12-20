@@ -1388,6 +1388,20 @@ dependencies = [
  "runtime",
  "winapi 0.1.0",
  "winapi_d3dx9",
+ "winapi_misc",
+]
+
+[[package]]
+name = "winapi_misc"
+version = "0.1.0"
+dependencies = [
+ "envvar",
+ "exe",
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
 ]
 
 [[package]]

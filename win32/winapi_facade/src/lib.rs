@@ -1,12 +1,20 @@
 //! `winapi` as its users name it (tc, pe-interp, the generated program crates, build-wasm.sh): the
 //! core package (win32/winapi) re-exported whole, the split-out DLL crates' modules beside it
-//! (win32/winapi_d3dx9: `d3dx9_27`), and the registries that list builtins of every crate
+//! (win32/winapi_d3dx9: `d3dx9_27`; win32/winapi_misc: oleaut32, version and the other small
+//! leaf DLLs), and the registries that list builtins of every crate
 //! (deusex-web traces/winsplit/DESIGN.md). Its items shadow the core's of the same name.
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
 #![allow(non_upper_case_globals)]
 
 pub use d3dx9::d3dx9_27;
+// win32/winapi_misc: the small leaf DLLs (crate split X1).
+pub use misc::{
+    avifil32, avrt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep, imagehlp,
+    iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32, netapi32, oleacc,
+    oleaut32, pdh, powrprof, rpcrt4, setupapi, shfolder, shlwapi, tapi32, urlmon, uxtheme, version,
+    wininet, winspool, wintrust, wmvcore, wnaspi32, x3daudio1_1, xinput1_3,
+};
 pub use winapi_core::*;
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
@@ -408,6 +416,20 @@ mod export_kinds_tests {
             assert!(
                 missing.is_empty(),
                 "builtins missing from EXPORT_KINDS/BUILTIN_TABLE: {missing:#?}"
+            );
+        }
+    }
+
+    /// Every ordinal Crysis's CryInput.dll imports from xinput1_3 (2, 3, 4) is a builtin export,
+    /// so an import by ordinal binds to it instead of a missing-import stub (issue 2120). Moved
+    /// here from win32/winapi_misc's xinput1_3_tests.rs: the table over every crate is this one.
+    #[test]
+    fn crysis_xinput_ordinals_are_builtins() {
+        for ord in ["ordinal2", "ordinal3", "ordinal4"] {
+            let key = format!("xinput1_3::{ord}");
+            assert!(
+                super::BUILTIN_TABLE.iter().any(|(n, _)| *n == key),
+                "{key} isn't a builtin"
             );
         }
     }

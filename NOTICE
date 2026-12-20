@@ -152,7 +152,7 @@ Arm optimized-routines, as musl ships them: MIT, the notice in musl.rs.
 
 FAudio's F3DAudio: zlib (LICENSES/Zlib.txt, the notice in the file). This is
 an altered source version, marked as such in the file.
-  win32/winapi/src/x3daudio1_1.rs
+  win32/winapi_misc/src/x3daudio1_1.rs
     Copyright (c) 2011-2024 Ethan Lee, Luigi Auriemma, and the MonoGame Team
 
 Shaders in web/scalers.ts, each with its notice beside it:
