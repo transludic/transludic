@@ -168,22 +168,7 @@ pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
     }
 }
 
-/// GetConsoleOutputCP: the console's output code page, the OEM code page from AllocConsole on
-/// (SetConsoleOutputCP isn't modelled); without a console, 0 with ERROR_INVALID_HANDLE.
-// Wine: dlls/kernelbase/console.c GetConsoleOutputCP (0 when the condrv ioctl fails: no
-// console); programs/conhost/conhost.c 3059 (a console starts with output_cp = GetOEMCP())
-#[win32_derive::dllexport]
-pub fn GetConsoleOutputCP(ctx: &mut Context) -> u32 {
-    if !super::console::exists() {
-        crate::faked::faked!(
-            "kernel32",
-            "GetConsoleOutputCP before AllocConsole: 0, ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
-        );
-        super::set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    super::GetOEMCP(ctx)
-}
+// GetConsoleOutputCP: console_cp.rs.
 
 #[win32_derive::dllexport]
 pub fn AreFileApisANSI(_ctx: &mut Context) -> bool {

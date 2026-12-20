@@ -56,10 +56,7 @@ pub fn LocalHandle(ctx: &mut Context, pMem: u32) -> u32 {
 
 // ---- The console window id Tech 4 opens for its log: output goes to the log.
 
-#[win32_derive::dllexport]
-pub fn GetConsoleCP(_ctx: &mut Context) -> u32 {
-    437
-}
+// GetConsoleCP: console_cp.rs.
 
 /// WriteConsoleA: the text (code page 437, the console's output code page) written into the
 /// screen buffer at its cursor (console_wine::write_console) and logged; the count written is

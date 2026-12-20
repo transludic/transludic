@@ -127,6 +127,8 @@ mod unimpl;
 pub use unimpl::*;
 mod console_rect;
 pub use console_rect::*;
+mod console_cp;
+pub use console_cp::*;
 mod sysinfo2;
 pub use sysinfo2::*;
 mod waitreg;
@@ -160,6 +162,8 @@ mod tests_child_vm_model;
 mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;
+#[cfg(test)]
+mod tests_console_cp;
 #[cfg(test)]
 mod tests_console_fixes;
 #[cfg(test)]

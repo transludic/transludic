@@ -44,9 +44,9 @@ pub(super) struct Console {
     pub(super) attrs: Vec<u16>,
     pub(super) cursor: (u32, u32),
     pub(super) attr: u16,
-    cursor_size: u32,
-    cursor_visible: bool,
-    title: Vec<u8>,
+    pub(super) cursor_size: u32,
+    pub(super) cursor_visible: bool,
+    pub(super) title: Vec<u8>,
     /// The window onto the buffer: left, top, right, bottom (it follows the cursor).
     pub(super) win: [i16; 4],
     /// The screen buffer's mode (GetConsoleMode on it): conhost's processed output and wrap at
@@ -54,7 +54,11 @@ pub(super) struct Console {
     pub(super) mode: u32,
     /// The console input's mode (GetConsoleMode on the input handle; only the first buffer's
     /// is used).
-    input_mode: u32,
+    pub(super) input_mode: u32,
+    /// The console's input and output code pages (GetConsoleCP, GetConsoleOutputCP), GetOEMCP's
+    /// at first; SetConsoleCP / SetConsoleOutputCP change them (console_cp.rs).
+    pub(super) input_cp: u32,
+    pub(super) output_cp: u32,
     /// The input records WriteConsoleInputW queued (INPUT_RECORD, 20 bytes each).
     input: std::collections::VecDeque<[u8; 20]>,
     /// A manual-reset event, set while input is queued: waits on the input handle wait on it.
@@ -79,6 +83,10 @@ impl Console {
             win,
             mode: console_wine::ENABLE_PROCESSED_OUTPUT | console_wine::ENABLE_WRAP_AT_EOL_OUTPUT,
             input_mode: DEFAULT_INPUT_MODE,
+            // Wine: programs/conhost/conhost.c main (console.input_cp = console.output_cp =
+            // GetOEMCP(): 437 here, nls.rs)
+            input_cp: 437,
+            output_cp: 437,
             input: std::collections::VecDeque::new(),
             input_event: 0,
         }
@@ -152,6 +160,11 @@ fn console() -> std::sync::MutexGuard<'static, Option<Console>> {
     CONSOLE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `f` on the process's console (the one AllocConsole made), None without one.
+pub(super) fn with_main<T>(f: impl FnOnce(&mut Console) -> T) -> Option<T> {
+    console().as_mut().map(f)
 }
 
 /// What a handle is to the console: its screen buffer (the standard output or error handle it
