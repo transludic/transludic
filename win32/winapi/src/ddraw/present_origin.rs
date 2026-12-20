@@ -12,6 +12,38 @@ pub(super) fn shift(origin: (i32, i32)) -> Option<(usize, usize)> {
     ((ox, oy) != (0, 0)).then_some((ox, oy))
 }
 
+/// from_origin within `pixels` itself (a frame's own buffer, which then goes back for the next
+/// frame instead of a copy being made): every byte moves to a lower address or stays, so rows
+/// moved top-down never overwrite one still to be read.
+pub(super) fn shift_in_place(
+    pixels: &mut [u8],
+    row: usize,
+    height: usize,
+    bpp: usize,
+    ox: usize,
+    oy: usize,
+) {
+    let skip = ox.saturating_mul(bpp).min(row);
+    let keep = row.saturating_sub(skip);
+    let len = pixels.len();
+    for y in 0..height {
+        let dst = y.saturating_mul(row);
+        let src = y
+            .checked_add(oy)
+            .filter(|&v| v < height)
+            .map(|v| v.saturating_mul(row).saturating_add(skip))
+            .filter(|&s| s.saturating_add(keep) <= len && dst.saturating_add(keep) <= len);
+        let n = src.map_or(0, |s| {
+            pixels.copy_within(s..s.saturating_add(keep), dst);
+            keep
+        });
+        let end = dst.saturating_add(row).min(len);
+        if let Some(rest) = pixels.get_mut(dst.saturating_add(n).min(end)..end) {
+            rest.fill(0);
+        }
+    }
+}
+
 /// `pixels` (`height` rows of `row` bytes, `bpp` bytes a pixel) moved so the pixel at (ox, oy)
 /// is at (0,0), the same size, the rows and columns past the edge 0.
 pub(super) fn from_origin(

@@ -2,7 +2,11 @@
 //!
 //! Each channel is read by the surface's channel mask and scaled to 8 bits: a channel of 8 bits
 //! or more keeps its top 8, a narrower one has its high bits replicated into the low ones so full
-//! scale stays full (5 bits: `x << 3 | x >> 2`). The masks are worked out once per frame
+//! scale stays full (5 bits: `x << 3 | x >> 2`, 6 bits: `x << 2 | x >> 4`). That is GDI's rule as
+//! Wine's dlls/win32u/dibdrv/primitives.c converts 16-bit DIBs to 32 (convert_to_8888, get_field).
+//! wined3d's CPU converter (dlls/wined3d/surface.c convert_r5g6b5_x8r8g8b8) rounds x * 255 / 31
+//! (or 63) from tables instead, one apart at 5-bit 3, 7, 24, 28 and 6-bit 11..=15, 48..=52
+//! (tests_to_rgba.rs pins both). The masks are worked out once per frame
 //! (`Format::new`), and the common formats (RGB565, X1R5G5B5, R8G8B8, X8R8G8B8) have loops of
 //! their own; any other masks take the general per-channel path. The output is R, G, B, 0xff
 //! per pixel (ABGR8888 in byte order).
@@ -255,12 +259,12 @@ pub(super) fn take_scratch() -> Vec<u8> {
     SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
 
-/// Hand a frame's RGBA buffer back for the next one.
-pub(super) fn give_scratch(buf: Vec<u8>) {
-    SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        if buf.capacity() > s.capacity() {
-            *s = buf;
-        }
-    });
+/// Hand a frame's RGBA buffer back for the next one: the last one handed back is kept (the next
+/// frame is most likely the same size), and one holding more than twice its frame's bytes (the
+/// frame shrank, e.g. a smaller display mode) gives the rest back first.
+pub(super) fn give_scratch(mut buf: Vec<u8>) {
+    if buf.capacity() / 2 > buf.len() {
+        buf.shrink_to_fit();
+    }
+    SCRATCH.with(|s| *s.borrow_mut() = buf);
 }

@@ -1657,6 +1657,14 @@ impl Surface {
                         super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
                         c,
                     ),
+                    // The converted frame shifted in its own buffer, which Frame::recycle
+                    // then hands back for the next frame (a copy would cost a frame's
+                    // allocation and drop the recycled buffer).
+                    Frame::Rgba(std::borrow::Cow::Owned(mut buf)) => {
+                        let row = w.saturating_mul(4);
+                        super::present_origin::shift_in_place(&mut buf, row, h, 4, ox, oy);
+                        Frame::Rgba(buf.into())
+                    }
                     Frame::Rgba(p) => Frame::Rgba(
                         super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
                             .into(),
