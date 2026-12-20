@@ -19,7 +19,10 @@ def roots(src):
     if os.path.basename(src) != "src" or os.path.basename(crate) != "winapi":
         return [src]
     win32 = os.path.dirname(crate)
-    return [src] + sorted(d for d in glob.glob(os.path.join(win32, "winapi_*", "src")) if os.path.isdir(d))
+    # A crate (its Cargo.toml), not any directory of that name (a leftover target or src dir): the
+    # facade's every_dllexport_is_listed reads the same roots.
+    return [src] + sorted(d for d in glob.glob(os.path.join(win32, "winapi_*", "src"))
+                          if os.path.isdir(d) and os.path.isfile(os.path.join(os.path.dirname(d), "Cargo.toml")))
 
 
 def checkout_roots(checkout):

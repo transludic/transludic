@@ -410,12 +410,15 @@ def clippy_findings(paths, src_root, prefix="win32/winapi/src/"):
 
 
 
-def clippy_input_problems(paths, prefix):
-    """Why the clippy JSON can't vouch for the audited crate, or [] when it can. A crate with no
-    findings is clean only if each input checked it (a compiler-artifact whose source is under
-    `prefix`; target names don't tell the core from a leaf, both are `winapi`) and the audited
-    lints were active (some finding in any crate of the input: the core's, replayed when fresh)."""
-    problems, linted = [], False
+def clippy_input_problems(paths, src_root, prefix):
+    """Why the clippy JSON can't vouch for the audited crate, or [] when it can. Each input must
+    have checked the crate (a compiler-artifact whose source is under `prefix`; target names don't
+    tell the core from a leaf, both are `winapi`) and hold an audited-lint finding in the crate's
+    own files (issue 2340): one in another crate (the core's, replayed when fresh) says nothing of
+    this crate's lint config, and a crate-level allow, a [lints] table or RUSTFLAGS would turn the
+    lints off here alone. A crate with no finding of its own carries a cfg(clippy) probe
+    (win32/winapi_misc/src/lib.rs), accepted like any finding."""
+    problems = []
     for p in paths:
         checked = False
         with open(p) as f:
@@ -424,15 +427,16 @@ def clippy_input_problems(paths, prefix):
                     d = json.loads(raw)
                 except ValueError:
                     continue
-                r = d.get("reason")
-                if r == "compiler-artifact" and prefix in (d.get("target") or {}).get("src_path", ""):
+                if d.get("reason") == "compiler-artifact" and \
+                        "/" + prefix in "/" + (d.get("target") or {}).get("src_path", ""):
                     checked = True
-                elif r == "compiler-message" and ((d["message"].get("code") or {}).get("code")) in LINT_CAT:
-                    linted = True
+                    break
         if not checked:
             problems.append(f"{p}: no compiler-artifact of {prefix} (a build error?)")
-    if not linted:
-        problems.append("no audited-lint finding in any crate of the input (wrong lints?)")
+        elif not clippy_findings([p], src_root, prefix):
+            problems.append(f"{p}: no audited-lint finding in {prefix}: the lints were off in this crate "
+                            "(an allow of a lint group, a [lints] table, RUSTFLAGS?); a clean crate "
+                            "carries a probe, as win32/winapi_misc/src/lib.rs does")
     return problems
 
 # ---- ranking and the gate ---------------------------------------------------------------------
@@ -586,14 +590,13 @@ def main():
                                       "a guest value outside the enum panics in from_abi"))
 
     clip = clippy_findings(a.clippy, src_root, prefix)
-    # No finding in the crate is a clean crate (win32/winapi_misc's 37 DLLs have none), unless the
-    # input never checked it or ran without the lints.
-    if not clip:
-        problems = clippy_input_problems(a.clippy, prefix)
-        for why in problems:
-            print(f"audit-implicit-panics: {why}", file=sys.stderr)
-        if problems:
-            return 2
+    # Each input must show clippy checked this crate with the audited lints on (issue 2340), or
+    # its findings (or none) say nothing; --shrink would drop every accepted key.
+    problems = clippy_input_problems(a.clippy, src_root, prefix)
+    for why in problems:
+        print(f"audit-implicit-panics: {why}", file=sys.stderr)
+    if problems:
+        return 2
     raw = [(rel, line, col, cat, text, msg) for (rel, line, col), (cat, text, msg) in clip.items()]
     for rel, (lines, s, line_at) in files.items():
         for (line, cat, text, msg) in source_findings(rel, s, line_at):

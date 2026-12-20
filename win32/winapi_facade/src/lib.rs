@@ -570,6 +570,41 @@ mod build_scan_tests {
         );
         export_tables(&srcs);
     }
+
+    /// Unit-test files (#[path]-included by their module) and data directories aren't modules:
+    /// one name in two roots is fine.
+    #[test]
+    fn test_files_and_data_dirs_in_two_roots_are_not_modules() {
+        let (a, b) = (export("One"), export("Two"));
+        let srcs = fixture(
+            "dupdata",
+            &[
+                (
+                    "winapi",
+                    &[
+                        ("adll.rs", &a),
+                        ("shared_tests.rs", ""),
+                        ("tests.rs", ""),
+                        ("data/x.txt", ""),
+                    ],
+                ),
+                (
+                    "winapi_one",
+                    &[
+                        ("bdll.rs", &b),
+                        ("shared_tests.rs", ""),
+                        ("tests.rs", ""),
+                        ("data/y.txt", ""),
+                    ],
+                ),
+            ],
+        );
+        let (kinds, _) = export_tables(&srcs);
+        assert!(
+            kinds.contains("adll::One") && kinds.contains("bdll::Two"),
+            "{kinds}"
+        );
+    }
 }
 
 // Tests of the registries over every crate, under their old names (test-only modules standing in
@@ -578,7 +613,8 @@ mod build_scan_tests {
 #[allow(hidden_glob_reexports)]
 mod wtrace_replay {
     /// The d3dx9_33 fixture, replayed with this crate's BUILTIN_TABLE (d3dx9_27's builtins with
-    /// the core's): the core's replay has only its own.
+    /// the core's): the core's replay has only its own. A fixture of a leaf crate's DLL replays
+    /// here; in the core its calls would all be pending, which fails (0 calls replayed).
     #[test]
     fn d3dx9_33() {
         winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
@@ -586,6 +622,17 @@ mod wtrace_replay {
             concat!(module_path!(), "::d3dx9_33"),
             "d3dx9_33",
             include_str!("../../winapi/tests/wtrace/d3dx9_33.json"),
+        );
+    }
+
+    /// The comctl32 fixture: comctl32 is winapi_misc's, not in the core's table (issue 2339).
+    #[test]
+    fn comctl32() {
+        winapi_core::wtrace_replay::set_builtin_table(crate::BUILTIN_TABLE);
+        winapi_core::wtrace_replay::replay_test(
+            concat!(module_path!(), "::comctl32"),
+            "comctl32",
+            include_str!("../../winapi/tests/wtrace/comctl32.json"),
         );
     }
 }

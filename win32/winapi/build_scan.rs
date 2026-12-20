@@ -37,16 +37,20 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
         t.sort();
         tops.extend(t);
     }
-    // A module (a top-level .rs file or directory; lib.rs is each crate's root, not a module)
-    // under two roots would be two crates' `winapi::<name>`, of which the facade re-exports one.
+    // A module (a top-level .rs file, or a directory with a mod.rs; lib.rs is each crate's root,
+    // not a module) under two roots would be two crates' `winapi::<name>`, of which the facade
+    // re-exports one. A unit-test file (tests.rs, *_tests.rs, #[path]-included by its module) or a
+    // data directory is no `winapi::<name>`: two crates may each have one of a name.
     let mut module_root: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for (root, top) in &tops {
-        if !(top.is_dir() || top.extension().is_some_and(|e| e == "rs")) {
-            continue;
-        }
         let name = top.file_stem().unwrap().to_str().unwrap().to_string();
-        if name == "lib" {
+        let module = if top.is_dir() {
+            top.join("mod.rs").is_file()
+        } else {
+            top.extension().is_some_and(|e| e == "rs")
+        };
+        if !module || name == "lib" || name == "tests" || name.ends_with("_tests") {
             continue;
         }
         if let Some(&r) = module_root.get(&name) {

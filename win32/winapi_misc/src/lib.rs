@@ -11,6 +11,17 @@
 #[allow(unused_imports)]
 use ::winapi::*;
 
+/// The implicit-panic gate's probe (audit-implicit-panics.py, issue 2340): this crate has no
+/// finding of its own, so this one is what shows clippy ran the audited lints here. With them
+/// off (a crate-level allow, a [lints] table, RUSTFLAGS) it is missing and the audit exits 2
+/// instead of passing a crate it never checked. Accepted in implicit-panics.accepted; clippy
+/// builds only.
+#[cfg(clippy)]
+#[allow(dead_code)]
+fn implicit_panic_probe(v: &[u8], i: usize) -> u8 {
+    v[i]
+}
+
 pub mod avifil32;
 pub mod avrt;
 pub mod clientsdk;

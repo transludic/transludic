@@ -44,7 +44,11 @@ fi
 # A suppressed lint hides its findings from the gate: none of the audited lints may be allowed or
 # expected in an audited crate's sources (issue 489).
 AUDITED=$(printf '%s\n' "${LINTS[@]}" | sed -n 's/^clippy::\(.*\)/\1/p' | grep -vx all | paste -sd'|')
-SUPP=$(cd "$T" && grep -rnE "(allow|expect)\([^)]*clippy::($AUDITED)\b" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_misc/src dos/src)
+# A group allow turns them off too (issue 2340): warnings or clippy::restriction, at crate or
+# module level, and a [lints] table in the crate's Cargo.toml (or lints.workspace).
+SUPP=$(cd "$T" && { grep -rnE "(allow|expect)\([^)]*clippy::($AUDITED)\b" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_misc/src dos/src
+  grep -rnE "(allow|expect)\([^)]*(\bwarnings\b|clippy::restriction\b)" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_misc/src dos/src
+  grep -nHE "^[[:space:]]*(\[lints|lints[.[:space:]=])" win32/winapi/Cargo.toml win32/winapi_d3dx9/Cargo.toml win32/winapi_misc/Cargo.toml dos/Cargo.toml; } 2>/dev/null)
 if [ -n "$SUPP" ]; then
   echo "implicit-panic gate: FAILED, an audited lint is suppressed (fix the site instead):"; echo "$SUPP"
   rc=1

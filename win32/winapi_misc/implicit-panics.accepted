@@ -1,2 +1,3 @@
 # Implicit panics in winapi_misc, accepted (audit-implicit-panics.py): one key and its count
 # per line, '# why' after it. A finding not here (or more often) fails the gate.
+lib.rs::implicit_panic_probe::index::v[i] 1 # the gate's probe (issue 2340): proof the lints ran on this crate, cfg(clippy) only
