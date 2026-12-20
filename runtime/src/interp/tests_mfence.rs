@@ -91,7 +91,17 @@ fn both_zero(fence: bool, rounds: u32) -> u32 {
     both
 }
 
+// Release only (issue 2321). A debug interpreter runs so many host instructions between the
+// guest store and the guest load that the store has drained before the load: 0 unfenced
+// both-zero rounds in 4M in all 6 debug runs (interp and interp,x64), against 12, 2 and 468 in
+// release (par3 mfdebug, 2026-12-20). SDM 9.2.3.4 allows the reordering but never promises it,
+// so debug can't open the window. branch_gates' step 2c runs this in release for every branch
+// touching runtime/ or win32/pe-interp; merge-fixes' debug `-p runtime --features interp` skips it.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "debug interp too slow to open the store-buffer window; release gate 2c runs it (issue 2321)"
+)]
 fn mfence_orders_store_before_load_in_parallel() {
     let _serial = serial();
     crate::interrupt::set_atomic_locked(true);
