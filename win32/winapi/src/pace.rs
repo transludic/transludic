@@ -52,8 +52,12 @@ fn min_frame_ms_for(period_ns: u64) -> u32 {
     /// A hair over 1/60 s: a 59.94 Hz display's period still fits once.
     const FRAME_60_NS: u64 = 16_700_000;
     let p = period_ns.max(1);
-    let k = (FRAME_60_NS / p).max(1);
-    let ms = (2 * k - 1).saturating_mul(p) / 2 / 1_000_000;
+    let k = FRAME_60_NS.div_euclid(p).max(1);
+    let ms = k
+        .saturating_mul(2)
+        .saturating_sub(1)
+        .saturating_mul(p)
+        .div_euclid(2_000_000);
     u32::try_from(ms).unwrap_or(u32::MAX)
 }
 /// On the web, the longest single wait: the page's refresh wakes the wait, and this bounds how
