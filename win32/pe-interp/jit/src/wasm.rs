@@ -1001,6 +1001,9 @@ impl Fx<'_> {
                     self.i(I::Select);
                     self.i(I::LocalSet(lv));
                 }
+                // tc only: the JIT falls back on div and idiv (front.rs `lower`), whose divide
+                // error would leave a region before its first instruction.
+                Op::Div { .. } => unreachable!("wasm: ir::Op::Div is tc-only"),
                 Op::Load { size, signed, addr } => {
                     let la = self.l(*addr);
                     self.i(I::LocalGet(la));

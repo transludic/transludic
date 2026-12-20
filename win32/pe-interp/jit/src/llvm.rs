@@ -614,6 +614,48 @@ impl Lx<'_> {
                         "  {me}c = icmp ne i32 {c}, 0\n  {me} = select i1 {me}c, i32 {a}, i32 {bb}"
                     );
                 }
+                Op::Div {
+                    signed,
+                    part,
+                    hi,
+                    lo,
+                    d,
+                } => {
+                    // A divisor that can't trap (0, and -1 when signed: x / -1 is -x, which
+                    // wraps where the quotient doesn't fit, as `Ok` says); LLVM folds the parts'
+                    // common code.
+                    let (hi, lo, d) = (self.val(*hi), self.val(*lo), self.val(*d));
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}h = zext i32 {hi} to i64\n  {me}s = shl i64 {me}h, 32\n  {me}l = zext i32 {lo} to i64\n  {me}x = or i64 {me}s, {me}l"
+                    );
+                    let w = match (signed, part) {
+                        (false, DivPart::Ok) => format!(
+                            "  {me}k = icmp ult i32 {hi}, {d}\n  {me} = zext i1 {me}k to i32"
+                        ),
+                        (false, _) => format!(
+                            "  {me}z = icmp eq i32 {d}, 0\n  {me}e = zext i32 {d} to i64\n  {me}y = select i1 {me}z, i64 1, i64 {me}e\n  {me}q = {} i64 {me}x, {me}y\n  {me} = trunc i64 {me}q to i32",
+                            if *part == DivPart::Quot {
+                                "udiv"
+                            } else {
+                                "urem"
+                            }
+                        ),
+                        (true, _) => {
+                            let common = format!(
+                                "  {me}d1 = add i32 {d}, 1\n  {me}z = icmp ult i32 {me}d1, 2\n  {me}e = sext i32 {d} to i64\n  {me}y = select i1 {me}z, i64 1, i64 {me}e\n  {me}r = srem i64 {me}x, {me}y\n  {me}v = sdiv i64 {me}x, {me}y\n  {me}n = sub i64 0, {me}x\n  {me}m = icmp eq i32 {d}, -1\n  {me}q = select i1 {me}m, i64 {me}n, i64 {me}v\n"
+                            );
+                            match part {
+                                DivPart::Quot => format!("{common}  {me} = trunc i64 {me}q to i32"),
+                                DivPart::Rem => format!("{common}  {me} = trunc i64 {me}r to i32"),
+                                DivPart::Ok => format!(
+                                    "{common}  {me}t = trunc i64 {me}q to i32\n  {me}b = sext i32 {me}t to i64\n  {me}f = icmp eq i64 {me}b, {me}q\n  {me}nz = icmp ne i32 {d}, 0\n  {me}k = and i1 {me}f, {me}nz\n  {me} = zext i1 {me}k to i32"
+                                ),
+                            }
+                        }
+                    };
+                    let _ = writeln!(self.body, "{w}");
+                }
                 Op::Load { size, signed, addr } => {
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let a = self.val(*addr);

@@ -131,6 +131,10 @@ pub(crate) struct Fun {
     /// targets' labels here, in table order, after placing them; the harness writes their addresses there and
     /// hands them to `Formed::with_jumps` for the `jmp [..+addr]` that reads it.
     pub table: Option<(u32, Labels)>,
+    /// Some runs leave mid-way (EXIT_NEXT, EXIT_JUMP: a divide error, a jump the function
+    /// doesn't know) and the interpreter carries on there, as `runtime::tcir::enter`'s dispatch
+    /// does; at least one run must. Otherwise every run returns (EXIT_RET).
+    pub leaves: bool,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -144,6 +148,7 @@ pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
         body,
         callees,
         table: None,
+        leaves: false,
     }
 }
 
@@ -444,6 +449,9 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
     let mut entries = Vec::new();
     let mut regions = Vec::new();
     let mut callees = BTreeSet::new();
+    // Each case's block starts: its dispatch entries in the runtime (tc's FUNCS), where an
+    // exit to the interpreter (EXIT_NEXT) would come straight back into the function.
+    let mut starts = Vec::new();
     for f in &cases {
         let at = CODE + slot * SPAN;
         slot += 1;
@@ -463,6 +471,7 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             ctx.memory.write::<u8>(at + o as u32, *x);
         }
         let blocks = blocks_of(&b, at, &targets);
+        starts.push(blocks.iter().map(|(p, _)| *p).collect::<BTreeSet<u32>>());
         let mut jumps = std::collections::HashMap::new();
         if let Some((t, _)) = &f.table {
             for (o, x) in targets.iter().enumerate() {
@@ -500,17 +509,26 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
     let mem = ctx.memory.base_ptr();
     let stp =
         unsafe { (&mut ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
-    for (f, (&e, t)) in cases.iter().zip(entries.iter().zip(&m.fns)) {
+    for ((f, starts), (&e, t)) in cases.iter().zip(&starts).zip(entries.iter().zip(&m.fns)) {
+        let mut left = 0;
         for k in 0..runs {
             init(&mut ctx, k);
             let x = unsafe { t(stp, mem, e) };
             let (kind, pc) = ((x >> 32) as u32, x as u32);
-            assert_eq!(
-                kind,
-                ir::EXIT_RET,
-                "{}, run {k}: exit kind {kind} at {pc:#x}",
-                f.name
-            );
+            let pc = match kind {
+                ir::EXIT_RET => pc,
+                ir::EXIT_NEXT | ir::EXIT_JUMP if f.leaves => {
+                    assert!(
+                        kind != ir::EXIT_NEXT || !starts.contains(&pc),
+                        "{}, run {k}: leaves at {pc:#x}, a block start (dispatch would re-enter)",
+                        f.name
+                    );
+                    left += 1;
+                    interp(&mut ctx, pc, 100_000)
+                        .unwrap_or_else(|er| panic!("{}, run {k}: after the exit: {er}", f.name))
+                }
+                _ => panic!("{}, run {k}: exit kind {kind} at {pc:#x}", f.name),
+            };
             let c = out(&ctx, pc);
             init(&mut ctx, k);
             let ret = interp(&mut ctx, e, 100_000).unwrap_or_else(|er| panic!("{}: {er}", f.name));
@@ -518,6 +536,7 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             let bad = diff(&c, &i, ARITH);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
         }
+        assert!(!f.leaves || left > 0, "{}: no run left mid-way", f.name);
     }
 }
 
@@ -688,6 +707,415 @@ fn tc_x87_compare() {
 /// The call boundary (llvm.rs vec_copy): x87 values live across a call, a callee that returns
 /// a float in st0 (pushes), one that takes st0 (pops), one that changes the control word, and
 /// xmm across a call.
+/// div and idiv, 8, 16 and 32 bits, register and memory divisors (never 0: the interpreter's
+/// default handler panics there): defined divisions in place, and divide errors (quotients
+/// too wide, idiv's INT_MIN / -1) leaving at the instruction for the interpreter to deliver.
+#[test]
+fn tc_divide() {
+    let v = divide_cases()
+        .into_iter()
+        .map(|(name, leaves, body)| Fun {
+            leaves,
+            ..fun(&name, body, Vec::new())
+        })
+        .collect();
+    check("tc_divide", v, 32);
+}
+
+/// (name, whether some runs leave, body).
+fn divide_cases() -> Vec<(String, bool, Asm)> {
+    let ok = |name: &str, body: Asm| (name.to_string(), false, body);
+    let leaves = |name: &str, body: Asm| (name.to_string(), true, body);
+    vec![
+        ok(
+            "xor edx; div ecx; div m32",
+            b(|a| {
+                a.xor(edx, edx)?;
+                a.div(ecx)?;
+                a.mov(ebx, dword_ptr(esi + 4))?;
+                a.or(ebx, 0x10)?;
+                a.mov(dword_ptr(edi), ebx)?;
+                a.xor(edx, edx)?;
+                a.div(dword_ptr(edi))?;
+                a.ret()
+            }),
+        ),
+        ok(
+            "cdq; idiv ecx, -ecx, m32",
+            b(|a| {
+                a.cdq()?;
+                a.idiv(ecx)?;
+                a.neg(ecx)?;
+                a.cdq()?;
+                a.idiv(ecx)?;
+                a.mov(ebx, dword_ptr(esi + 8))?;
+                a.or(ebx, 3)?;
+                a.mov(dword_ptr(edi + 4), ebx)?;
+                a.cdq()?;
+                a.idiv(dword_ptr(edi + 4))?;
+                a.ret()
+            }),
+        ),
+        leaves(
+            "div ecx with edx as is",
+            b(|a| {
+                a.mov(ebx, ecx)?;
+                a.div(ebx)?;
+                a.add(eax, 1)?;
+                a.ret()
+            }),
+        ),
+        leaves(
+            "idiv by -1 and edx as is",
+            b(|a| {
+                a.mov(ebx, edx)?;
+                a.cdq()?;
+                a.or(ecx, -1)?;
+                a.idiv(ecx)?;
+                a.mov(edx, ebx)?;
+                a.mov(ecx, 7)?;
+                a.idiv(ecx)?;
+                a.ret()
+            }),
+        ),
+        leaves(
+            "div/idiv cx, cl (16, 8 bits)",
+            b(|a| {
+                a.mov(ebx, eax)?;
+                a.div(cx)?;
+                a.mov(dword_ptr(edi), eax)?;
+                a.mov(dword_ptr(edi + 4), edx)?;
+                a.mov(eax, ebx)?;
+                a.idiv(cx)?;
+                a.mov(dword_ptr(edi + 8), eax)?;
+                a.mov(eax, ebx)?;
+                a.div(cl)?;
+                a.mov(dword_ptr(edi + 12), eax)?;
+                a.mov(eax, ebx)?;
+                a.idiv(cl)?;
+                a.mov(dword_ptr(edi + 16), eax)?;
+                a.mov(dl, byte_ptr(esi + 3))?;
+                a.or(dl, 1)?;
+                a.mov(byte_ptr(edi + 20), dl)?;
+                a.movsx(eax, bl)?;
+                a.idiv(byte_ptr(edi + 20))?;
+                a.ret()
+            }),
+        ),
+    ]
+}
+
+/// One-operand imul, 8, 16 and 32 bits, register and memory: the products and CF = OF.
+fn imul1_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("imul ecx; adc", |a| {
+            a.imul(ecx)?;
+            a.adc(ebx, 0)?;
+            a.ret()
+        }),
+        case("imul m32; seto", |a| {
+            a.imul(dword_ptr(esi + 4))?;
+            a.seto(bl)?;
+            a.ret()
+        }),
+        case("imul cx; setc", |a| {
+            a.imul(cx)?;
+            a.setb(bl)?;
+            a.ret()
+        }),
+        case("imul m16", |a| {
+            a.imul(word_ptr(esi + 8))?;
+            a.ret()
+        }),
+        case("imul cl; adc", |a| {
+            a.imul(cl)?;
+            a.adc(ebx, 0)?;
+            a.ret()
+        }),
+        case("imul m8", |a| {
+            a.imul(byte_ptr(esi + 1))?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_imul1() {
+    let v = imul1_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_imul1", v, 32);
+}
+
+#[test]
+fn jit_imul1() {
+    crate::tests_exec::check(imul1_cases(), true);
+}
+
+/// A trap (ud2, int n) mid-block stops the block before it: the function lowers and runs when
+/// the trap's path isn't taken. One at the start of a block is refused (its address is a
+/// dispatch entry of the function: leaving there would come straight back).
+#[test]
+fn tc_trap() {
+    let v = vec![fun(
+        "jne past ud2, int 0x2e",
+        b(|a| {
+            let mut past = a.create_label();
+            let mut past2 = a.create_label();
+            a.cmp(esp, 0)?;
+            a.jne(past)?;
+            a.mov(eax, 1)?;
+            a.ud2()?;
+            a.set_label(&mut past)?;
+            a.add(eax, ecx)?;
+            a.cmp(esp, 0)?;
+            a.jne(past2)?;
+            a.inc(eax)?;
+            a.int(0x2e)?;
+            a.mov(ecx, 2)?;
+            a.set_label(&mut past2)?;
+            a.ret()
+        }),
+        Vec::new(),
+    )];
+    check("tc_trap", v, 8);
+    let code = assemble(
+        &b(|a| {
+            let mut l = a.create_label();
+            a.cmp(esp, 0)?;
+            a.jne(l)?;
+            a.set_label(&mut l)?;
+            a.ud2()?;
+            a.ret()
+        }),
+        CODE,
+        "trap first",
+    );
+    let blocks = blocks_of(&code, CODE, &[]);
+    let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let e = front::tcfn::form(CODE, &refs)
+        .err()
+        .expect("formed a trap at a block's start");
+    assert_eq!(e.why, "trap at a block's start");
+}
+
+/// A div first in a block is refused, as a trap is (its divide error would leave there).
+#[test]
+fn tc_div_first() {
+    let code = assemble(
+        &b(|a| {
+            let mut l = a.create_label();
+            a.cmp(esp, 0)?;
+            a.jne(l)?;
+            a.set_label(&mut l)?;
+            a.div(ecx)?;
+            a.ret()
+        }),
+        CODE,
+        "div first",
+    );
+    let blocks = blocks_of(&code, CODE, &[]);
+    let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let e = front::tcfn::form(CODE, &refs)
+        .err()
+        .expect("formed a div at a block's start");
+    assert_eq!(e.why, "div at a block's start");
+}
+
+/// The rep string forms (tc's End::Rep blocks): counts 0-5 from ecx, both directions, repe
+/// and repne stopping on ZF or the count, the flags kept through a rep that runs no iteration,
+/// a rep first in the function, code before and after.
+#[test]
+fn tc_rep_string() {
+    let v = vec![
+        fun(
+            "rep stosb first; rep movsd",
+            b(|a| {
+                a.rep().stosb()?;
+                a.mov(esi, DATA as i32)?;
+                a.mov(edi, (DATA + 0x100) as i32)?;
+                a.mov(ecx, ebx)?;
+                a.and(ecx, 7)?;
+                a.rep().movsd()?;
+                a.add(eax, ecx)?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "rep stosd, stosw; zero count",
+            b(|a| {
+                a.rep().stosd()?;
+                a.mov(ecx, 3)?;
+                a.rep().stosw()?;
+                a.mov(ecx, 0)?;
+                a.rep().movsd()?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "std; rep movsb; cld",
+            b(|a| {
+                a.add(esi, 0x20)?;
+                a.add(edi, 0x20)?;
+                a.std()?;
+                a.rep().movsb()?;
+                a.cld()?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "repe cmpsb (memcmp)",
+            b(|a| {
+                a.push(ecx)?;
+                a.mov(ecx, 8)?;
+                a.rep().movsb()?;
+                a.and(ebx, 7)?;
+                a.mov(edi, (DATA + 0x100) as i32)?;
+                a.mov(byte_ptr(edi + ebx), 0x77)?;
+                a.mov(esi, DATA as i32)?;
+                a.pop(ecx)?;
+                a.add(ecx, 4)?;
+                a.repe().cmpsb()?;
+                a.setb(bl)?;
+                a.setz(bh)?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "repne scasb (strlen)",
+            b(|a| {
+                a.and(ebx, 0x1f)?;
+                a.mov(byte_ptr(esi + ebx + 3), 0)?;
+                a.mov(edi, esi)?;
+                a.or(ecx, -1)?;
+                a.xor(eax, eax)?;
+                a.repne().scasb()?;
+                a.not(ecx)?;
+                a.dec(ecx)?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "rep last in a block; overlapping movsb (a smear)",
+            b(|a| {
+                let mut top = a.create_label();
+                let mut after = a.create_label();
+                a.and(ebx, 3)?;
+                a.inc(ebx)?;
+                a.mov(esi, DATA as i32)?;
+                // Never taken: makes the code after the rep a block of its own.
+                a.cmp(esp, 0)?;
+                a.je(after)?;
+                a.set_label(&mut top)?;
+                a.lea(edi, dword_ptr(esi + 1))?;
+                a.mov(ecx, 9)?;
+                a.rep().movsb()?;
+                a.set_label(&mut after)?;
+                a.dec(ebx)?;
+                a.jne(top)?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "std in a block before the string ops",
+            b(|a| {
+                let mut l = a.create_label();
+                a.add(esi, 0x20)?;
+                a.add(edi, 0x20)?;
+                a.std()?;
+                a.cmp(esp, 0)?;
+                a.jne(l)?;
+                a.nop()?;
+                a.set_label(&mut l)?;
+                a.lodsd()?;
+                a.stosb()?;
+                a.mov(ecx, 3)?;
+                a.rep().movsw()?;
+                a.cld()?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+        fun(
+            "flags through a rep of no iteration",
+            b(|a| {
+                a.cmp(eax, edx)?;
+                a.mov(ecx, 0)?;
+                a.repe().cmpsd()?;
+                a.setb(bl)?;
+                a.setz(bh)?;
+                a.cmp(edx, eax)?;
+                a.mov(ecx, 0)?;
+                a.repne().scasd()?;
+                a.ret()
+            }),
+            Vec::new(),
+        ),
+    ];
+    check("tc_rep_string", v, 32);
+}
+
+/// One iteration of each string instruction, both directions (tc and the JIT).
+fn string1_cases() -> Vec<(String, Asm)> {
+    let mut v = Vec::new();
+    for down in [false, true] {
+        v.push(case(format!("lods stos movs, df {down}"), move |a| {
+            if down {
+                a.std()?;
+            }
+            a.lodsd()?;
+            a.stosw()?;
+            a.movsb()?;
+            a.lodsw()?;
+            a.stosb()?;
+            a.movsd()?;
+            a.lodsb()?;
+            a.stosd()?;
+            a.movsw()?;
+            a.cld()?;
+            a.ret()
+        }));
+        v.push(case(format!("cmps scas; flags, df {down}"), move |a| {
+            if down {
+                a.std()?;
+            }
+            a.cmpsb()?;
+            a.setb(bl)?;
+            a.scasd()?;
+            a.seto(bh)?;
+            a.cmpsw()?;
+            a.adc(ecx, 0)?;
+            a.cmpsd()?;
+            a.sets(dl)?;
+            a.scasb()?;
+            a.cld()?;
+            a.ret()
+        }));
+    }
+    v
+}
+
+#[test]
+fn tc_string1() {
+    let v = string1_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check("tc_string1", v, 32);
+}
+
+#[test]
+fn jit_string1() {
+    crate::tests_exec::check(string1_cases(), true);
+}
+
 /// A jump table: every index (ebx & 7) through `cmp; ja; jmp [eax*4+table]`, cases that return,
 /// fall into the next, run x87 code, jump back to the dispatch (back edges into the table's
 /// block) or to the default; one target twice in the table.
@@ -741,6 +1169,7 @@ fn tc_jump_table() {
         body,
         callees: Vec::new(),
         table: Some((TABLE, labels)),
+        leaves: false,
     }];
     check("tc_jump_table", cases, 32);
 }

@@ -125,6 +125,14 @@ pub enum Target {
 /// parameters are read back from the state struct; any other address leaves the region with
 /// `EXIT_RET` and that pc, the state struct as the callee left it (an unwind, longjmp). Without
 /// `cont`, the region exits with `EXIT_CALL` (the JIT).
+/// Which result of an `Op::Div`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DivPart {
+    Ok,
+    Quot,
+    Rem,
+}
+
 #[derive(Clone, Debug)]
 pub struct Call {
     pub conv: Conv,
@@ -150,6 +158,17 @@ pub enum Op {
     F32ToI32(V),
     /// c ? a : b
     Select(V, V, V),
+    /// x86's division of the 64-bit `hi:lo` by `d` (div and idiv's edx:eax / src32), signed
+    /// or not: `DivPart::Ok` is 1 where it is defined (d != 0 and the quotient fits 32 bits),
+    /// else 0; `Quot` and `Rem` are its quotient and remainder there. Never traps: where it is
+    /// undefined, `Quot` and `Rem` are unspecified (the front end leaves before using them).
+    Div {
+        signed: bool,
+        part: DivPart,
+        hi: V,
+        lo: V,
+        d: V,
+    },
     /// The x87 register stack in the state struct (`X87`).
     X87(X87),
     /// Scalar SSE2 doubles in the state struct's XMM registers (`Sd`).
@@ -465,6 +484,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::StoreState(_, x) | Op::Eqz(x) | Op::Popcnt(x) | Op::F32ToI32(x) => ok_v(*x, i),
                 Op::Bin(_, x, y) => ok_v(*x, i) && ok_v(*y, i),
                 Op::Select(c, x, y) => ok_v(*c, i) && ok_v(*x, i) && ok_v(*y, i),
+                Op::Div { hi, lo, d, .. } => ok_v(*hi, i) && ok_v(*lo, i) && ok_v(*d, i),
                 Op::X87(X87::PushF32(x)) => ok_v(*x, i),
                 Op::X87(X87::PushF64(x, y) | X87::PushI64(x, y)) => ok_v(*x, i) && ok_v(*y, i),
                 Op::X87(X87::PushI32(x)) => ok_v(*x, i),

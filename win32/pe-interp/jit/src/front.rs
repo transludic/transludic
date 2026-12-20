@@ -60,6 +60,9 @@ enum End {
     CallInd,
     Ret,
     JmpInd,
+    /// tc: a rep-prefixed string instruction, alone in its block, which loops on itself: ecx
+    /// == 0 (or repe/repne's ZF) goes on to the next instruction.
+    Rep,
 }
 
 struct SBlock {
@@ -357,7 +360,10 @@ fn liveness(f: &Formed) -> Vec<u32> {
         let (mut u, mut d) = (0u32, 0u32);
         for i in f.instrs.get(b.from..b.to).unwrap_or(&[]) {
             u |= i.rflags_read() & TRACKED & !d;
-            d |= flags_defined(i);
+            // A rep block may run no iteration (ecx == 0): it defines nothing for sure.
+            if b.end != End::Rep {
+                d |= flags_defined(i);
+            }
         }
         if let (Some(x), Some(y)) = (used.get_mut(bi), def.get_mut(bi)) {
             (*x, *y) = (u, d);
@@ -423,10 +429,17 @@ impl Formed {
                     add(Some(s), false);
                 }
             }
-            (End::Stop(pc), _) if self.tc && self.block_of(pc, b.frame).is_some() => {
+            // Not to itself: an empty block stopped before its own pc (a trap) leaves.
+            (End::Stop(pc), _)
+                if self.tc && self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
+            {
                 add(self.block_of(pc, b.frame), false);
             }
             (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
+            (End::Rep, Some(l)) => {
+                add(self.block_of(l.ip32(), b.frame), true);
+                add(self.block_of(l.next_ip32(), b.frame), false);
+            }
             (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
                 add(None, false);
                 for &t in &self.jumps[&l.ip32()] {
@@ -578,6 +591,8 @@ struct Fe<'a> {
     live: &'a [u32],
     bi: usize,
     frame: u32,
+    /// The instructions of the block run before the one being lowered (an exit's `count`).
+    n: u32,
 }
 
 impl Fe<'_> {
@@ -908,7 +923,7 @@ impl Fe<'_> {
                 _ => (0, 0),
             };
             // tc: a fall-through into the function's next block.
-            if self.f.tc && self.f.block_of(pc, frame).is_some() {
+            if self.f.tc && self.f.block_of(pc, frame).is_some_and(|b| b != self.bi) {
                 let t = self.target(pc, frame, EXIT_NEXT, at, n);
                 self.emit(Op::Br(t));
                 return;
@@ -1044,7 +1059,120 @@ impl Fe<'_> {
                 let x = self.exit(EXIT_JUMP, at, n, t, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
+            End::Rep => {
+                // ecx == 0: on to the next instruction. Else one iteration, ecx - 1, and (repe,
+                // repne: cmps, scas) on while ZF says so; back to the block's own head.
+                let (pc, next) = (i.ip32(), i.next_ip32());
+                let ecx = self.reg32(Register::ECX);
+                let z = self.emit(Op::Eqz(ecx));
+                let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                self.emit(Op::BrIf(z, done));
+                self.string_step(i);
+                let c = self.binc(Bin::Sub, ecx, 1);
+                self.set_reg32(Register::ECX, c);
+                if is_cmps_scas(i.mnemonic()) {
+                    let f = self.cur_flags();
+                    let zf = self.binc(Bin::And, f, ZF);
+                    // repe goes on while ZF = 1, repne while ZF = 0.
+                    let stop = if i.has_repe_prefix() {
+                        self.emit(Op::Eqz(zf))
+                    } else {
+                        zf
+                    };
+                    let done = self.target(next, frame, EXIT_NEXT, pc, n);
+                    self.emit(Op::BrIf(stop, done));
+                }
+                let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                self.emit(Op::Br(again));
+            }
             End::Stop(_) => {}
+        }
+    }
+
+    /// One iteration of a string instruction (movs, stos, lods, cmps, scas; 32-bit addressing,
+    /// es = ds): its loads, store or compare, and esi/edi stepped by its size, down with DF.
+    fn string_step(&mut self, i: &Instruction) {
+        use Mnemonic::*;
+        let m = i.mnemonic();
+        let size = string_size(i);
+        let f = self.old_flags();
+        let df = self.binc(Bin::And, f, DF);
+        let down = self.c(0u32.wrapping_sub(size as u32));
+        let up = self.c(size as u32);
+        let d = self.emit(Op::Select(df, down, up));
+        let acc = match size {
+            1 => Register::AL,
+            2 => Register::AX,
+            _ => Register::EAX,
+        };
+        let (esi, edi) = (self.reg32(Register::ESI), self.reg32(Register::EDI));
+        let (src, dst) = (
+            matches!(
+                m,
+                Movsb | Movsw | Movsd | Lodsb | Lodsw | Lodsd | Cmpsb | Cmpsw | Cmpsd
+            ),
+            matches!(
+                m,
+                Movsb
+                    | Movsw
+                    | Movsd
+                    | Stosb
+                    | Stosw
+                    | Stosd
+                    | Cmpsb
+                    | Cmpsw
+                    | Cmpsd
+                    | Scasb
+                    | Scasw
+                    | Scasd
+            ),
+        );
+        match m {
+            Movsb | Movsw | Movsd => {
+                let v = self.load(size, false, esi);
+                self.store(size, edi, v);
+            }
+            Stosb | Stosw | Stosd => {
+                let v = self.get_reg(acc);
+                self.store(size, edi, v);
+            }
+            Lodsb | Lodsw | Lodsd => {
+                let v = self.load(size, false, esi);
+                self.set_reg(acc, v);
+            }
+            _ => {
+                // cmps: [esi] - [edi]; scas: acc - [edi]. Flags as cmp's.
+                let a = if src {
+                    self.load(size, false, esi)
+                } else {
+                    self.get_reg(acc)
+                };
+                let b = self.load(size, false, edi);
+                let r = self.bin(Bin::Sub, a, b);
+                let r = if size == 4 {
+                    r
+                } else {
+                    self.binc(Bin::And, r, mask_of(size))
+                };
+                self.set_pending(Pending {
+                    kind: Fk::Sub,
+                    size,
+                    a,
+                    b,
+                    r,
+                    keep_cf: false,
+                    c: 0,
+                    n: 0,
+                });
+            }
+        }
+        if src {
+            let v = self.bin(Bin::Add, esi, d);
+            self.set_reg32(Register::ESI, v);
+        }
+        if dst {
+            let v = self.bin(Bin::Add, edi, d);
+            self.set_reg32(Register::EDI, v);
         }
     }
     fn get_reg(&mut self, r: Register) -> V {
@@ -2241,6 +2369,8 @@ impl Fe<'_> {
                 }
             });
         match m {
+            // Before is_sse: the string movsd and cmpsd share the SSE mnemonics.
+            _ if is_string(i) => self.string_step(i),
             _ if sd_code(i.code()) => self.sd(i, addr),
             _ if vec_code(i.code()) => self.vec(i, addr),
             _ if x87_code(i.code()) => self.x87(i, addr),
@@ -2500,6 +2630,48 @@ impl Fe<'_> {
                 self.pending = None;
                 self.applied = false;
             }
+            Imul if i.op_count() == 1 => {
+                // edx:eax = eax * src signed (dx:ax, ax = al * src): CF = OF = the product
+                // doesn't fit the low half, the other flags kept (runtime interp_isa.rs).
+                let y = self.read(i, 0, size, addr);
+                let ovf = if size == 4 {
+                    let x = self.get_reg(Register::EAX);
+                    let lo = self.bin(Bin::Mul, x, y);
+                    let hi = self.bin(Bin::MulHS, x, y);
+                    self.set_reg(Register::EAX, lo);
+                    self.set_reg(Register::EDX, hi);
+                    let s = self.binc(Bin::ShrS, lo, 31);
+                    self.bin(Bin::Ne, hi, s)
+                } else {
+                    let r = if size == 2 {
+                        Register::AX
+                    } else {
+                        Register::AL
+                    };
+                    let x = self.get_reg(r);
+                    let sx = self.sext(x, size);
+                    let sy = self.sext(y, size);
+                    let p = self.bin(Bin::Mul, sx, sy);
+                    if size == 2 {
+                        let hi = self.binc(Bin::ShrU, p, 16);
+                        self.set_reg(Register::AX, p);
+                        self.set_reg(Register::DX, hi);
+                    } else {
+                        self.set_reg(Register::AX, p);
+                    }
+                    let low = self.binc(Bin::And, p, (1u32 << (size as u32 * 8)) - 1);
+                    let back = self.sext(low, size);
+                    self.bin(Bin::Ne, p, back)
+                };
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | OF));
+                let o = self.binc(Bin::Shl, ovf, 11);
+                let f = self.bin(Bin::Or, kept, ovf);
+                let f = self.bin(Bin::Or, f, o);
+                self.flags = Some(f);
+                self.pending = None;
+                self.applied = false;
+            }
             Imul => {
                 // The 2- and 3-operand forms (16 and 32 bits): CF = OF = signed overflow, the
                 // other flags kept (runtime ops/math.rs imul2_32, imul2_16).
@@ -2530,6 +2702,77 @@ impl Fe<'_> {
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
+            }
+            Div | Idiv => {
+                // edx:eax (dx:ax, ax) / src. A divide error (a zero divisor, a quotient too
+                // wide) leaves at the instruction before any register changes: the
+                // interpreter delivers it (runtime interp_isa.rs divide). Flags kept, as there.
+                let signed = m == Idiv;
+                let y = self.read(i, 0, size, addr);
+                let (hi, lo, d) = if size == 4 {
+                    (self.get_reg(Register::EDX), self.get_reg(Register::EAX), y)
+                } else {
+                    let x = if size == 2 {
+                        let dx = self.get_reg(Register::DX);
+                        let ax = self.get_reg(Register::AX);
+                        let h = self.binc(Bin::Shl, dx, 16);
+                        self.bin(Bin::Or, h, ax)
+                    } else {
+                        let ax = self.get_reg(Register::AX);
+                        if signed { self.sext(ax, 2) } else { ax }
+                    };
+                    if signed {
+                        let h = self.binc(Bin::ShrS, x, 31);
+                        let d = self.sext(y, size);
+                        (h, x, d)
+                    } else {
+                        (self.c(0), x, y)
+                    }
+                };
+                let div = |part| Op::Div {
+                    signed,
+                    part,
+                    hi,
+                    lo,
+                    d,
+                };
+                let ok = self.emit(div(DivPart::Ok));
+                let q = self.emit(div(DivPart::Quot));
+                let r = self.emit(div(DivPart::Rem));
+                let ok = if size == 4 {
+                    ok
+                } else {
+                    // The quotient fits the operand size too.
+                    let fits = if signed {
+                        let t = self.sext(q, size);
+                        self.bin(Bin::Eq, t, q)
+                    } else {
+                        self.binc(Bin::LtU, q, 1 << (size as u32 * 8))
+                    };
+                    self.bin(Bin::And, ok, fits)
+                };
+                let bad = self.emit(Op::Eqz(ok));
+                let (frame, n) = (self.frame, self.n);
+                let t = self.c(i.ip32());
+                let x = self.exit(EXIT_NEXT, i.ip32(), n, t, frame, 0);
+                self.emit(Op::BrIf(bad, Target::Out(x)));
+                match size {
+                    4 => {
+                        self.set_reg(Register::EAX, q);
+                        self.set_reg(Register::EDX, r);
+                    }
+                    2 => {
+                        self.set_reg(Register::AX, q);
+                        self.set_reg(Register::DX, r);
+                    }
+                    _ => {
+                        let qb = self.binc(Bin::And, q, 0xff);
+                        let rb = self.binc(Bin::And, r, 0xff);
+                        let rh = self.binc(Bin::Shl, rb, 8);
+                        let ax = self.bin(Bin::Or, qb, rh);
+                        self.set_reg(Register::AX, ax);
+                    }
+                }
             }
             Mul => {
                 // edx:eax = eax * src (dx:ax = ax * src, ax = al * src): CF = OF = the high
@@ -2731,6 +2974,7 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
             live: &live,
             bi,
             frame: b.frame,
+            n: 0,
         };
         let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
         let body = match b.end {
@@ -2739,8 +2983,12 @@ pub fn lower(f: &Formed) -> (Region, Stats) {
         };
         for (k, i) in body.iter().enumerate() {
             st.instrs += 1;
-            if supported(i) {
+            // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
+            // in a JIT region may be its first: the JIT falls back on them instead.
+            let tc_only = matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv);
+            if supported(i) && (f.tc || !tc_only) {
                 st.lowered += 1;
+                fe.n = k as u32;
                 fe.lower(i);
                 fe.smc_exit(i, k as u32 + 1);
             } else {
@@ -2797,6 +3045,51 @@ fn mask_of(size: u8) -> u32 {
     }
 }
 
+/// The string instructions `string_step` lowers: 32-bit addressing, no segment override (es is
+/// ds's base in Win32 code), not the SSE movsd/cmpsd (which share the mnemonics).
+fn is_string(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    matches!(
+        i.mnemonic(),
+        Movsb
+            | Movsw
+            | Movsd
+            | Stosb
+            | Stosw
+            | Stosd
+            | Lodsb
+            | Lodsw
+            | Lodsd
+            | Cmpsb
+            | Cmpsw
+            | Cmpsd
+            | Scasb
+            | Scasw
+            | Scasd
+    ) && (0..i.op_count()).all(|n| {
+        matches!(
+            i.op_kind(n),
+            OpKind::MemorySegESI | OpKind::MemoryESEDI | OpKind::Register
+        )
+    }) && (0..i.op_count())
+        .any(|n| matches!(i.op_kind(n), OpKind::MemorySegESI | OpKind::MemoryESEDI))
+        && i.segment_prefix() == Register::None
+}
+
+fn is_cmps_scas(m: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(m, Cmpsb | Cmpsw | Cmpsd | Scasb | Scasw | Scasd)
+}
+
+fn string_size(i: &Instruction) -> u8 {
+    use Mnemonic::*;
+    match i.mnemonic() {
+        Movsb | Stosb | Lodsb | Cmpsb | Scasb => 1,
+        Movsw | Stosw | Lodsw | Cmpsw | Scasw => 2,
+        _ => 4,
+    }
+}
+
 fn op_size(i: &Instruction, n: u32) -> u8 {
     match i.op_kind(n) {
         OpKind::Register => i.op_register(n).size() as u8,
@@ -2812,6 +3105,10 @@ pub fn supported(i: &Instruction) -> bool {
     use Mnemonic::*;
     if i.has_lock_prefix() || i.has_rep_prefix() || i.has_repne_prefix() {
         return false;
+    }
+    // One iteration (the rep forms: tc's End::Rep blocks).
+    if is_string(i) {
+        return true;
     }
     // The memory forms take 2, 4 or 8 bytes, which mem_ok's address forms cover.
     if x87_code(i.code()) {
@@ -2856,6 +3153,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Rcr
             | Imul
             | Mul
+            | Div
+            | Idiv
             | Xchg
             | Leave
             | Cdq
@@ -2926,8 +3225,9 @@ pub fn supported(i: &Instruction) -> bool {
                 && n >= 1
                 && (n as usize) < op_size(i, 0) as usize * 8
         }
+        Imul if i.op_count() == 1 => matches!(op_size(i, 0), 1 | 2 | 4),
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
-        Mul => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
+        Mul | Div | Idiv => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
         // Its forms are the codes themselves.
         _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
@@ -3286,12 +3586,26 @@ pub mod tcfn {
         }))
     }
 
+    /// rep/repe/repne with a string instruction `string_step` lowers.
+    fn is_rep_string(i: &Instruction) -> bool {
+        (i.has_rep_prefix() || i.has_repne_prefix()) && !i.has_lock_prefix() && is_string(i)
+    }
+
+    /// int3, int n, ud2, hlt: exceptions (or a privileged stop) the interpreter delivers.
+    fn is_trap(i: &Instruction) -> bool {
+        matches!(
+            i.mnemonic(),
+            Mnemonic::Int3 | Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt
+        )
+    }
+
     /// Every instruction of the blocks `form` refuses for itself ("unsupported", "control
     /// flow"), not only the first: what keeps a function out of IR mode (tc's coverage report).
     pub fn blockers(blocks: &[(u32, &[Instruction])]) -> Vec<(&'static str, Mnemonic)> {
         let mut v = Vec::new();
         for i in blocks.iter().flat_map(|(_, is)| is.iter()) {
             match end_of(i) {
+                _ if is_trap(i) || is_rep_string(i) => {}
                 None if !supported(i) => v.push(("unsupported", i.mnemonic())),
                 Some(Err(())) => v.push(("control flow", i.mnemonic())),
                 _ => {}
@@ -3332,6 +3646,63 @@ pub mod tcfn {
             let mut at = pc;
             let mut from = f.instrs.len();
             for (k, i) in ins.iter().enumerate() {
+                // A divide error leaves at the div (Op::Div): as for traps, not at a dispatch
+                // entry of this function.
+                if k == 0 && matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) {
+                    return Err(reject(i, "div at a block's start"));
+                }
+                if is_trap(i) {
+                    // The block stops before it: the interpreter runs it (the exception's
+                    // delivery). The code after it, where a handler may resume, starts a block.
+                    // Not at the start of one of tc's blocks: that address is a dispatch entry
+                    // of this function (tc's FUNCS), so leaving there would come straight back.
+                    if k == 0 {
+                        return Err(reject(i, "trap at a block's start"));
+                    }
+                    if f.index.insert((at, 0), f.blocks.len()).is_some() {
+                        return Err(reject(i, "block twice"));
+                    }
+                    f.blocks.push(SBlock {
+                        pc: at,
+                        frame: 0,
+                        from,
+                        to: f.instrs.len(),
+                        end: End::Stop(i.ip32()),
+                    });
+                    at = i.next_ip32();
+                    from = f.instrs.len();
+                    continue;
+                }
+                if is_rep_string(i) {
+                    // A block of its own, looping on itself (End::Rep); the block so far falls
+                    // into it, the code after it starts another.
+                    if at != i.ip32() {
+                        if f.index.insert((at, 0), f.blocks.len()).is_some() {
+                            return Err(reject(i, "block twice"));
+                        }
+                        f.blocks.push(SBlock {
+                            pc: at,
+                            frame: 0,
+                            from,
+                            to: f.instrs.len(),
+                            end: End::Stop(i.ip32()),
+                        });
+                    }
+                    if f.index.insert((i.ip32(), 0), f.blocks.len()).is_some() {
+                        return Err(reject(i, "block twice"));
+                    }
+                    f.instrs.push(*i);
+                    f.blocks.push(SBlock {
+                        pc: i.ip32(),
+                        frame: 0,
+                        from: f.instrs.len() - 1,
+                        to: f.instrs.len(),
+                        end: End::Rep,
+                    });
+                    at = i.next_ip32();
+                    from = f.instrs.len();
+                    continue;
+                }
                 let end = match end_of(i) {
                     None => {
                         if !supported(i) {
