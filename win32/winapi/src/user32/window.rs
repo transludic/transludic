@@ -735,6 +735,16 @@ pub fn ShowWindow(
         };
         (w.visible, w.style, parent)
     });
+    // Wine: dlls/win32u/window.c window_min_maximize: a minimize of the focus window first
+    // gives the focus to its parent (a child) or to none, before WS_MINIMIZE and the move
+    // (ddraw2.c test_coop_level_mode_set: WM_KILLFOCUS, then WM_WINDOWPOSCHANGING; issue 2412).
+    if let Some((_, _, parent)) = before
+        && matches!(_nCmdShow, 2 | 6 | 7 | 11)
+        && super::wnd::focus_window() == hWnd.to_raw()
+    {
+        let parent = if parent == DESKTOP_HWND { 0 } else { parent };
+        super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
+    }
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {

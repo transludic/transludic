@@ -184,6 +184,8 @@ mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
+mod tests_minimize_focus;
+#[cfg(test)]
 mod tests_monitor_from;
 #[cfg(test)]
 mod tests_mouse_ll;
