@@ -1393,6 +1393,14 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // A spin-wait loop's pause: the turn to a thread waiting for it, as tc emits
         // runtime::spin_wait() for it.
         Pause => crate::interrupt::spin_wait(),
+        // mfence orders the stores before it with the loads after it, which x86's TSO alone
+        // doesn't (Intel SDM vol. 3A 9.2.3.4: Dekker's flags, each thread stores its own,
+        // fences, reads the other's). Guest stores are plain host stores here, so with threads
+        // in parallel it is a SeqCst fence, as tc emits it (codegen misc.rs); with turns nothing
+        // runs between them.
+        Mfence if crate::interrupt::atomic_locked() => {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)
+        }
         Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}
         Cmp => {
@@ -2391,6 +2399,16 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                     _ => (b as f32).sqrt() as f64,
                 }
             };
+            // A NaN from add/sub/mul/div is x86's, not the host's or the build's (issue 2278).
+            let v = if v.is_nan() && !matches!(m, Minss | Minsd | Maxss | Maxsd | Sqrtss | Sqrtsd) {
+                if double {
+                    f64::from_bits(x86_nan64(a.to_bits(), b.to_bits()))
+                } else {
+                    f32::from_bits(x86_nan32((a as f32).to_bits(), (b as f32).to_bits())) as f64
+                }
+            } else {
+                v
+            };
             xset_scalar(ctx, i, double, v);
         }
         // The approximations, bit for bit as Intel's (runtime sse.rs).
@@ -2471,7 +2489,13 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                 Addsubps => addsubps,
                 _ => addsubpd,
             };
-            xmm_set_reg(ctx, i.op0_register(), f(a, b));
+            // NaN lanes from add/sub/mul/div are x86's (issue 2278).
+            let r = match m {
+                Addps | Subps | Mulps | Divps => x86_nan_ps(a, b, f(a, b)),
+                Addpd | Subpd | Mulpd | Divpd => x86_nan_pd(a, b, f(a, b)),
+                _ => f(a, b),
+            };
+            xmm_set_reg(ctx, i.op0_register(), r);
         }
         Sqrtps | Sqrtpd | Rcpps | Rsqrtps | Cvtps2pd | Cvtpd2ps | Cvtdq2ps | Cvttps2dq
         | Cvtps2dq | Cvtdq2pd | Cvttpd2dq | Cvtpd2dq | Movsldup | Movshdup => {

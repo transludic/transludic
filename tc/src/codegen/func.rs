@@ -345,8 +345,8 @@ impl CodeGen<'_> {
         heads.1.contains(&addr)
     }
 
-    /// Whether `addr` heads a loop that gets `runtime::loop_barrier()` (TC_LOOP_BARRIER, on with
-    /// TC_ATOMICS: guest threads in parallel). The barrier makes the loop's guest memory accesses
+    /// Whether `addr` heads a loop that gets `runtime::loop_barrier()` (TC_LOOP_BARRIER=1, for
+    /// guest threads in parallel). The barrier makes the loop's guest memory accesses
     /// happen in memory each time round, and is a safepoint (SuspendThread). Without it LLVM
     /// keeps guest words in registers across iterations of a loop with no call:
     /// `for (;;) counter++;` never stored at all, and `while (!stop) n++;` reads `stop` once
@@ -445,8 +445,18 @@ fn jcc_cond(m: Mnemonic) -> Option<String> {
 }
 
 /// Does generated statement text call a Context method that reads or writes the CPU state
-/// behind our back (anything but ctx.memory / ctx.cpu field access)?
+/// behind our back (anything but ctx.memory / ctx.cpu / ctx.cpu64.xmm field access, and
+/// ctx.cpu64.regs field access in 64-bit code)?
+///
+/// The XMM registers (`ctx.cpu64.xmm`) are never held in locals, and nothing else lives
+/// there: SSE text works on them in place while its general registers, flags (comiss's
+/// `&mut ctx.cpu.flags`) and memory are rewritten to the locals like any instruction's
+/// (issue 2288: the sync around every SSE instruction was over a quarter of Crysis's
+/// translated time). 64-bit code keeps rax..r15 (and gs_base) in `Regs64` locals, so its
+/// `ctx.cpu64.regs.<field>` is rewritten like 32-bit code's `ctx.cpu.regs.<field>`
+/// (issue 890: every 64-bit instruction was wrapped in a 16-register spill/reload).
 fn needs_sync(text: &str) -> bool {
+    let long = long_mode();
     let bytes = text.as_bytes();
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut i = 0;
@@ -460,7 +470,11 @@ fn needs_sync(text: &str) -> bool {
         let after = &text[end..];
         // Field accesses on memory and CPU state are rewritten or safe; anything else
         // (a method call, or ctx passed to a helper like `sahf(ctx)`) needs real state.
-        if !(after.starts_with(".memory") || after.starts_with(".cpu.")) {
+        if !(after.starts_with(".memory")
+            || after.starts_with(".cpu.")
+            || after.starts_with(".cpu64.xmm[")
+            || long && after.starts_with(".cpu64.regs."))
+        {
             return true;
         }
     }
@@ -754,9 +768,17 @@ fn shared_access(module: &crate::Module, i: &iced_x86::Instruction) -> bool {
     !in_image || m.writable.iter().any(|r| r.contains(&at))
 }
 
-/// TC_LOOP_BARRIER (default: on with TC_ATOMICS): a compiler barrier at every loop head (see
-/// gen_block). =0 turns it off, =1 on without TC_ATOMICS.
-pub(super) fn loop_barriers() -> bool {
+/// TC_LOOP_BARRIER: a compiler barrier at every loop head (see gen_block), which guest threads
+/// in parallel need so a spin on guest memory rereads it. =1 on, =0 off; unset, it follows an
+/// explicit TC_ATOMICS=1 (as before the TC_ATOMICS default) and is otherwise off: the barrier
+/// keeps LLVM from vectorizing heap-touching loops (PARALLEL.md, the cost of ordered plain
+/// accesses: pal_span 24x slower without vectorization), and no Turn-mode A/B has measured it
+/// yet (issue 2011 review). A module without barriers never notes atomic locks (gen_init).
+pub(crate) fn loop_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::LOOP_BARRIER_TEST.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
         Ok("0") => false,
@@ -2007,7 +2029,7 @@ impl<'a> CodeGen<'a> {
             && !self.module.is_flat_dos()
             && self.needs_barrier(f, part, blocks, addr)
         {
-            // Guest threads in parallel (TC_ATOMICS): see barrier_heads.
+            // Guest threads in parallel (TC_LOOP_BARRIER=1): see barrier_heads.
             self.line("runtime::loop_barrier();");
         }
         if self.module.is_flat_dos() && self.is_loop_head(f, part, blocks, addr) {

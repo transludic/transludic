@@ -112,6 +112,22 @@ pub fn mode() -> Mode {
             log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
             return Mode::Turn;
         }
+        // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
+        // and writes, which are atomic only while threads take turns; in parallel a spinlock
+        // can be taken twice or left set with no owner (issue 2186). Hardware LOCK is atomic
+        // across processors (Intel SDM vol. 3A 9.1.2.2), so turns keep Windows' semantics.
+        let plain = runtime::interrupt::plain_lock_modules();
+        if m != Mode::Turn && !plain.is_empty() {
+            crate::faked::faked!(
+                kind: "differs",
+                "threads",
+                "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
+            );
+            log::warn!(
+                "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
+            );
+            return Mode::Turn;
+        }
         if m != Mode::Turn {
             // Nobody holds the lock at the start: the first thread takes it at its first call.
             TURN.lock().unwrap_or_else(PoisonError::into_inner).next = 0;
@@ -420,7 +436,7 @@ mod lock_stats {
     }
     static TABLE: Mutex<Vec<(&'static str, S)>> = Mutex::new(Vec::new());
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| host::env_var("THESEUS_THREAD_STATS").as_deref() == Some("1"))
     }
@@ -499,6 +515,112 @@ mod lock_stats {
             .collect();
         log::info!("lock holds: {}", h.join("; "));
         log::info!("lock waits: {}", w.join("; "));
+    }
+}
+
+/// THESEUS_THREAD_STATS=1: per host thread, how long it waited to get the winapi lock (parallel
+/// mode, plock's contended path: re-entries after callbacks and blocking calls included) or the
+/// turn (turn mode: the waits for a ticket), how often, and the longest wait; one line with each
+/// stats line, the threads that waited most since the last line first. The thread is the host's
+/// (Linux: the tid /proc lists, so the line joins a per-thread CPU sample). Nothing is timed with
+/// the stats off, and an uncontended lock is never timed.
+pub(crate) mod thread_waits {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    #[derive(Default)]
+    pub struct W {
+        pub tid: u64,
+        pub n: AtomicU64,
+        pub ns: AtomicU64,
+        pub max: AtomicU64,
+    }
+
+    static ALL: Mutex<Vec<Arc<W>>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        static MINE: Arc<W> = {
+            let w = Arc::new(W { tid: host_tid(), ..W::default() });
+            ALL.lock().unwrap_or_else(PoisonError::into_inner).push(w.clone());
+            w
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_tid() -> u64 {
+        // SAFETY: gettid has no preconditions.
+        u64::try_from(unsafe { libc::gettid() }).unwrap_or(0)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn host_tid() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Relaxed)
+    }
+
+    /// Start timing a wait: a clock reading, or None with the stats off.
+    #[inline]
+    pub fn start() -> Option<u64> {
+        super::lock_stats::on().then(super::lock_stats::now)
+    }
+
+    /// The wait that `start` began is over.
+    pub fn done(t0: Option<u64>) {
+        if let Some(t0) = t0 {
+            add(super::lock_stats::now().saturating_sub(t0));
+        }
+    }
+
+    pub fn add(ns: u64) {
+        // At thread exit the thread-local may be gone: that wait isn't counted.
+        let _ = MINE.try_with(|w| {
+            w.n.fetch_add(1, Relaxed);
+            w.ns.fetch_add(ns, Relaxed);
+            w.max.fetch_max(ns, Relaxed);
+        });
+    }
+
+    /// (tid, waits, ns, longest ns) per thread since the last call, most waited first; threads
+    /// that ended and have nothing new are dropped.
+    pub fn take() -> Vec<(u64, u64, u64, u64)> {
+        let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut v: Vec<_> = all
+            .iter()
+            .map(|w| {
+                (
+                    w.tid,
+                    w.n.swap(0, Relaxed),
+                    w.ns.swap(0, Relaxed),
+                    w.max.swap(0, Relaxed),
+                )
+            })
+            .filter(|e| e.1 > 0)
+            .collect();
+        all.retain(|w| Arc::strong_count(w) > 1);
+        v.sort_by_key(|e| std::cmp::Reverse(e.2));
+        v
+    }
+
+    pub fn report() {
+        if !super::lock_stats::on() {
+            return;
+        }
+        let v = take();
+        if v.is_empty() {
+            return;
+        }
+        let us = |ns: u64| ns.checked_div(1000).unwrap_or(0);
+        let total: u64 = v.iter().fold(0, |a, e| a.saturating_add(e.2));
+        let line: Vec<String> = v
+            .iter()
+            .take(10)
+            .map(|(tid, n, ns, max)| format!("{tid} x{n} {}us (max {})", us(*ns), us(*max)))
+            .collect();
+        log::info!(
+            "lock waits by thread ({}us in all): {}",
+            us(total),
+            line.join("; ")
+        );
     }
 }
 
@@ -590,7 +712,14 @@ pub fn install() {
 /// while it is suspended, as at a winapi call. (In turn mode the other threads are waiting for
 /// the turn already, where the same check stops them.)
 fn safepoint() {
-    if parallel() && !OWN.get() && !ACQUIRING.get() {
+    // Only a suspended thread stops: the others check their own count, with no lock, and run
+    // on (issue 2199: every loop head of every thread took the lock while CRI's ADX thread in
+    // Crysis sat suspended).
+    if parallel()
+        && !OWN.get()
+        && !ACQUIRING.get()
+        && crate::kernel32::own_suspended() != Some(false)
+    {
         acquire();
         release();
     }
@@ -647,6 +776,7 @@ fn stats_tick() {
     if parallel() {
         lock_stats::report();
     }
+    thread_waits::report();
 }
 
 /// The test bots' turn-taking (THESEUS_BOT, bot.rs; x86-64 Linux): deterministic, and
@@ -746,7 +876,15 @@ fn others_queued() -> bool {
     TURN.lock().unwrap().others_queued()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread took the turn (or the lock).
+    pub(crate) static ACQUIRES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn acquire() {
+    #[cfg(test)]
+    ACQUIRES.set(ACQUIRES.get() + 1);
     loop {
         if parallel() {
             plock::lock();
@@ -790,6 +928,7 @@ fn acquire_turn() {
     if turn.serving != ticket && parallel() {
         CONTENDED.fetch_add(1, Ordering::Relaxed);
     }
+    let t0 = (turn.serving != ticket).then(thread_waits::start).flatten();
     while turn.serving != ticket {
         let (t, waited) = PASSED
             .wait_timeout(turn, std::time::Duration::from_secs(1))
@@ -801,6 +940,7 @@ fn acquire_turn() {
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
     drop(turn);
+    thread_waits::done(t0);
     TURN_AT.store(host::host().time(), Ordering::Relaxed);
     crate::trace::note_state(0);
 }
@@ -973,6 +1113,7 @@ mod plock {
     #[cold]
     fn lock_slow() {
         CONTENDED.fetch_add(1, Ordering::Relaxed);
+        let t0 = super::thread_waits::start();
         for _ in 0..SPINS {
             std::hint::spin_loop();
             if WORD.load(Ordering::Relaxed) == 0
@@ -980,14 +1121,21 @@ mod plock {
                     .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
             {
+                super::thread_waits::done(t0);
                 return;
             }
         }
         WAITING.fetch_add(1, Ordering::Relaxed);
+        // Waiting for the lock (trace::LastCall::state 1, as turn mode's acquire_turn notes a
+        // wait for the turn): a stall report shows a thread stuck here as such, not as running
+        // or blocked. Only once the spins gave up, so the fast path and short waits pay nothing.
+        crate::trace::note_state(1);
         while WORD.swap(2, Ordering::Acquire) != 0 {
             wait(2);
         }
         WAITING.fetch_sub(1, Ordering::Relaxed);
+        super::thread_waits::done(t0);
+        // Running again is noted by gil::acquire, the only caller of lock().
     }
 
     #[inline]
@@ -1605,3 +1753,15 @@ mod tests {
 #[cfg(test)]
 #[path = "gil_wait_tests.rs"]
 mod gil_wait_tests;
+
+#[cfg(test)]
+#[path = "gil_plock_state_tests.rs"]
+mod gil_plock_state_tests;
+
+#[cfg(test)]
+#[path = "gil_plain_locks_tests.rs"]
+mod gil_plain_locks_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "gil_thread_waits_tests.rs"]
+mod gil_thread_waits_tests;

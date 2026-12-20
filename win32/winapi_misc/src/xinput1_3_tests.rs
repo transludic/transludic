@@ -13,18 +13,8 @@ const XINPUT_FLAG_GAMEPAD: u32 = 1;
 const CAPS_SIZE: usize = 20;
 const CAPS: u32 = 0x2000;
 
-/// Every ordinal CryInput.dll imports (2, 3, 4) is a builtin export, so an import by ordinal
-/// binds to it instead of a missing-import stub.
-#[test]
-fn crysis_ordinals_are_builtins() {
-    for ord in ["ordinal2", "ordinal3", "ordinal4"] {
-        let key = format!("xinput1_3::{ord}");
-        assert!(
-            crate::BUILTIN_TABLE.iter().any(|(n, _)| *n == key),
-            "{key} isn't a builtin"
-        );
-    }
-}
+// That ordinals 2, 3 and 4 are builtins is win32/winapi_facade's test (crysis_xinput_ordinals_are_builtins):
+// BUILTIN_TABLE over every crate is the facade's.
 
 /// Wine's tests/xinput.c test_get_capabilities with no controller: ERROR_DEVICE_NOT_CONNECTED
 /// for pads 0-3 (XINPUT_FLAG_GAMEPAD), ERROR_BAD_ARGUMENTS for XUSER_MAX_COUNT+1. The zeroed

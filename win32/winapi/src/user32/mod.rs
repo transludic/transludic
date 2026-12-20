@@ -61,11 +61,14 @@ pub(crate) mod hooks;
 mod hooks_tests;
 mod input;
 #[cfg(test)]
+mod input_first_motion_tests;
+#[cfg(test)]
 mod keystate_tests;
 mod legacy;
 mod listbox;
 #[cfg(test)]
 mod loadstring_tests;
+mod mdi;
 mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
@@ -99,6 +102,7 @@ mod resource;
 pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
+mod sent;
 #[cfg(test)]
 mod tests_activate_owned;
 #[cfg(test)]
@@ -172,6 +176,8 @@ mod tests_listbox;
 #[cfg(test)]
 mod tests_load_keyboard_layout;
 #[cfg(test)]
+mod tests_mdi;
+#[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
@@ -200,6 +206,10 @@ mod tests_retro_minor;
 #[cfg(test)]
 mod tests_screen_coords;
 #[cfg(test)]
+mod tests_sendmessage;
+#[cfg(test)]
+mod tests_sendmessage_cleanup;
+#[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
 mod tests_set_parent;
@@ -219,6 +229,8 @@ mod tests_thread_quit;
 mod tests_to_ascii;
 #[cfg(test)]
 mod tests_translate_time;
+#[cfg(test)]
+mod tests_unimpl_constants;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
@@ -279,6 +291,7 @@ pub use extra::*;
 pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;
+pub use mdi::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;
@@ -286,6 +299,7 @@ pub use msgbox_ex::*;
 pub use oem::*;
 pub use rect::*;
 pub use resource::*;
+pub use sent::*;
 pub use text::*;
 pub use window::*;
 pub use window_rgn::*;

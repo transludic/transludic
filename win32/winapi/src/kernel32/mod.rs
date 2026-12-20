@@ -265,6 +265,8 @@ mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startupinfo;
 #[cfg(test)]
+mod tests_suspend_own;
+#[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]
 mod tests_sweep2;

@@ -1,6 +1,6 @@
 # `winapi` as its users name it: the workspace's `winapi` dependency (tc, the generated program
 # crates) and pe-interp's. The core package (win32/winapi) re-exported whole, with the split-out
-# DLL crates' modules (win32/winapi_d3dx9) and the registries over all of them (DYNAMIC_EXPORTS,
+# DLL crates' modules (win32/winapi_d3dx9, win32/winapi_misc) and the registries over all of them (DYNAMIC_EXPORTS,
 # EXPORT_KINDS, BUILTIN_TABLE). deusex-web traces/winsplit/DESIGN.md.
 [package]
 name = "winapi_facade"
@@ -13,6 +13,7 @@ name = "winapi"
 [dependencies]
 winapi_core = { package = "winapi", path = "../winapi", default-features = false }
 d3dx9 = { package = "winapi_d3dx9", path = "../winapi_d3dx9" }
+misc = { package = "winapi_misc", path = "../winapi_misc" }
 # BUILTIN_TABLE's entries are runtime::ContFn.
 runtime = { workspace = true }
 
@@ -23,7 +24,7 @@ winapi_core = { package = "winapi", path = "../winapi", default-features = false
 # The core's features (win32/winapi/Cargo.toml says what each does).
 default = ["interp"]
 interp = ["winapi_core/interp"]
-x64 = ["winapi_core/x64", "d3dx9/x64"]
+x64 = ["winapi_core/x64", "d3dx9/x64", "misc/x64"]
 host-heap-stats = ["winapi_core/host-heap-stats"]
 # This crate's BUILTIN_TABLE (every crate's builtins), for win32/pe-interp; the core's own table
 # isn't needed.

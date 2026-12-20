@@ -40,8 +40,8 @@ pub mod interp_api {
     /// The block hook (JIT spike): only with the interpreter.
     #[cfg(feature = "interp")]
     pub use crate::interp::{
-        BlockExit, BlockHookFn, Flow, accepts, back_edges, edges_to_spin, resume, resumed,
-        set_block_hook, step_instr, translated_at,
+        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, resume,
+        resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
@@ -352,6 +352,17 @@ pub fn rdtsc() -> u64 {
         c.set((n.wrapping_add(1), t));
         t
     })
+}
+
+/// This thread's rdtsc state (calls since the last clock read, the value returned last): saved
+/// with a replay corpus entry and restored before it runs (winapi replay.rs), so frozen-clock
+/// reads give the values they gave when it was captured.
+pub fn tsc_state() -> (u32, u64) {
+    TSC_LAST.with(|c| c.get())
+}
+
+pub fn set_tsc_state(v: (u32, u64)) {
+    TSC_LAST.with(|c| c.set(v));
 }
 
 /// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.

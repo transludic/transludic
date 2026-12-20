@@ -1,5 +1,5 @@
-# win32/winapi/src/x3daudio1_1.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/x3daudio1_1.rs"
+# win32/winapi_misc/src/x3daudio1_1.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/x3daudio1_1.rs"
 class = "other-Zlib"
 scope = "file"
 functions = []

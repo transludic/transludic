@@ -2289,6 +2289,8 @@ pub(super) fn msg_wait(
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return WAIT_FAILED;
     }
+    // The thread looks at its queue (SMTO_ABORTIFHUNG's clock; Wine: set_queue_mask).
+    super::sent::looked(ctx.thread_id);
     let alertable = flags & MWMO_ALERTABLE != 0;
     let wait_all = flags & MWMO_WAITALL != 0;
     // Wine: wait_objects(..., wake_mask, changed_mask): the queue's wake bits count only with
