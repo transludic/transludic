@@ -4,7 +4,7 @@
 // rustup's llvm-tools (`opt -O2 | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
 //
-// Object cache (deusex-web traces/jit-NOTES.md, "IR build cache"): every object is kept in
+// Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
 // the exact bytes opt reads (the function and its callee declarations), the opt and llc arguments
 // (target triple and features included) and both tools' `--version`. A hit links or copies that
