@@ -1295,7 +1295,7 @@ pub(crate) fn free_surface(ctx: &mut Context, this: u32) {
             st.screen_palette = 0;
         }
         // No screen: no screen palette (issue 503's slot is cleared, not left on stale objects).
-        d3d9::lock().screen_palette = None;
+        *d3d9::lock().screen_palette = None;
         backend::set_screen_palette(&[[0; 4]; 256], &[]);
         crate::user32::clear_ddraw_primary();
     }
@@ -1869,7 +1869,7 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     // primary, wined3d_swapchain_set_palette; issue 503).
     let objs = screen_objects();
     backend::set_screen_palette(&opaque, &objs);
-    d3d9::lock().screen_palette = Some((opaque, objs));
+    *d3d9::lock().screen_palette = Some((opaque, objs));
     for s in &chain {
         if surf(*s).is_some_and(|x| x.format == fmt::P8) {
             // Converted again at its next upload.

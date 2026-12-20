@@ -149,9 +149,10 @@ pub fn webgpu() -> bool {
 macro_rules! dispatch {
     ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
         $(pub fn $name($($arg: $ty),*) $(-> $ret)? {
-            // THESEUS_D3D9_TIMING: the entry point's time (timing.rs).
+            // THESEUS_D3D9_TIMING: the entry point's time, or for GL work timed inside its
+            // render-thread job only the hand-off (timing.rs entry_span).
             let _span = if super::timing::on() {
-                super::timing::span(super::timing::Phase::of_entry(stringify!($name)))
+                super::timing::entry_span(stringify!($name), webgpu())
             } else {
                 None
             };
