@@ -227,10 +227,11 @@ pub enum X87 {
     St0I64Hi,
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
     /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; no precision or
-    /// rounding control, the condition codes untouched). A NaN result takes the bits x86's
-    /// SSE arithmetic (the interpreter's host) gives: the first operand quiet if it is a NaN,
-    /// else the second, else the default NaN 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table
-    /// 4-7, as Bin::FAdd).
+    /// rounding control, the condition codes untouched). A NaN result takes the x87's bits
+    /// (runtime sse.rs x87_nan64, probed on hardware; not SSE's first-operand rule): of two
+    /// NaNs a QNaN over an SNaN, else the larger significand, quieted (equal significands: the
+    /// positive one); one NaN quieted; none, the default NaN 0xfff8_0000_0000_0000 (Intel SDM
+    /// vol. 1 table 4-7, x87 column).
     Arith(FOp, u32, FSrc),
     /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
     /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)
@@ -315,7 +316,8 @@ pub enum FOp {
 pub enum FSrc {
     /// st(i).
     St(u32),
-    /// A single's bits, widened as X87::PushF32 (a signalling NaN comes back quiet).
+    /// A single's bits, widened with a NaN kept signalling or quiet (runtime sse.rs
+    /// widen_raw32: the arithmetic's NaN rule tells them apart; X87::PushF32 quiets).
     F32(V),
     /// A double's low and high halves, as they are in memory.
     F64(V, V),
@@ -364,6 +366,10 @@ pub struct Region {
 }
 
 // ---- The state struct: Regs' first eight words, then flags and the exit's fields.
+/// The FS segment base (runtime Regs::fs_base, the thread's TEB in Win32 code), read only: an
+/// `fs:` operand's address adds it. Regs' own offset, so tc's state struct (the CPU itself) has
+/// it in place; the JIT's host copies it in (lib.rs `exec`).
+pub const S_FS: u32 = 44;
 pub const S_FLAGS: u32 = 52;
 pub const S_KIND: u32 = 56;
 pub const S_AT: u32 = 60;

@@ -33,9 +33,6 @@ pub struct Options {
     pub shared: bool,
     /// Call "log" before each store (the difftest undoes them).
     pub log_stores: bool,
-    /// Back edges taken inside a region before it exits to let the host poll (front.rs
-    /// EXIT_POLL); every exit reports the countdown left (S_POLL).
-    pub poll: u32,
 }
 
 pub fn emit_module(regions: &[&Region], o: &Options) -> Vec<u8> {
@@ -203,8 +200,104 @@ impl Fx<'_> {
         self.i(I::Select);
     }
 
+    /// The double (bits) a single in local `lx` widens to with a NaN kept signalling or quiet, on
+    /// the stack (runtime sse.rs widen_raw32): sign, 0x7ff0.., the payload << 29 for a NaN,
+    /// else promote(x).
+    fn widen_raw32(&mut self, lx: u32) {
+        self.i(I::LocalGet(lx));
+        self.i(I::I64ExtendI32U);
+        self.i(I::I64Const(0x8000_0000));
+        self.i(I::I64And);
+        self.i(I::I64Const(32));
+        self.i(I::I64Shl);
+        self.i(I::I64Const(0x7ff0_0000_0000_0000));
+        self.i(I::I64Or);
+        self.i(I::LocalGet(lx));
+        self.i(I::I32Const(0x7f_ffff));
+        self.i(I::I32And);
+        self.i(I::I64ExtendI32U);
+        self.i(I::I64Const(29));
+        self.i(I::I64Shl);
+        self.i(I::I64Or);
+        self.i(I::LocalGet(lx));
+        self.i(I::F32ReinterpretI32);
+        self.i(I::F64PromoteF32);
+        self.i(I::I64ReinterpretF64);
+        self.i(I::LocalGet(lx));
+        self.i(I::I32Const(0x7fff_ffff));
+        self.i(I::I32And);
+        self.i(I::I32Const(0x7f80_0000));
+        self.i(I::I32GtU);
+        self.i(I::Select);
+    }
+
+    /// The x87's NaN of an arithmetic op on the doubles (bits) in i64 locals `a` and `b`, on the
+    /// stack (runtime sse.rs x87_nan64): two NaNs: a QNaN over an SNaN, else the larger
+    /// significand, quieted (equal: quiet(a & b)); one NaN quieted; none: the default NaN.
+    fn x87_nan(&mut self, a: u32, b: u32) {
+        const Q: i64 = 1 << 51;
+        const M: i64 = (1 << 52) - 1;
+        let quiet = |s: &mut Self, x: u32| {
+            s.i(I::LocalGet(x));
+            s.i(I::I64Const(Q));
+            s.i(I::I64Or);
+        };
+        let frac = |s: &mut Self, x: u32| {
+            s.i(I::LocalGet(x));
+            s.i(I::I64Const(M));
+            s.i(I::I64And);
+        };
+        let snan = |s: &mut Self, x: u32| {
+            s.i(I::LocalGet(x));
+            s.i(I::I64Const(Q));
+            s.i(I::I64And);
+            s.i(I::I64Eqz);
+        };
+        // both ? (sa != sb ? (sa ? B : A) : fa > fb ? A : fb > fa ? B : quiet(a & b)) : single
+        quiet(self, b);
+        quiet(self, a);
+        snan(self, a);
+        self.i(I::Select);
+        quiet(self, a);
+        quiet(self, b);
+        self.i(I::LocalGet(a));
+        self.i(I::LocalGet(b));
+        self.i(I::I64And);
+        self.i(I::I64Const(Q));
+        self.i(I::I64Or);
+        frac(self, b);
+        frac(self, a);
+        self.i(I::I64GtU);
+        self.i(I::Select);
+        frac(self, a);
+        frac(self, b);
+        self.i(I::I64GtU);
+        self.i(I::Select);
+        snan(self, a);
+        snan(self, b);
+        self.i(I::I32Ne);
+        self.i(I::Select);
+        // single: nan(a) ? A : nan(b) ? B : the default NaN
+        quiet(self, a);
+        quiet(self, b);
+        self.i(I::I64Const(0xfff8_0000_0000_0000u64 as i64));
+        self.i(I::LocalGet(b));
+        self.nan64();
+        self.i(I::Select);
+        self.i(I::LocalGet(a));
+        self.nan64();
+        self.i(I::Select);
+        self.i(I::LocalGet(a));
+        self.nan64();
+        self.i(I::LocalGet(b));
+        self.nan64();
+        self.i(I::I32And);
+        self.i(I::Select);
+    }
+
     /// The double (bits) X87::Arith's or X87::Com's source operand holds, on the stack: st(k),
-    /// a single widened (`widen32`), or a double's halves joined. Uses scratch `t`.
+    /// a single widened keeping a NaN signalling (`widen_raw32`), or a double's halves joined.
+    /// Uses scratch `t`.
     fn x87_src(&mut self, src: FSrc) {
         match src {
             FSrc::St(k) => {
@@ -213,7 +306,7 @@ impl Fx<'_> {
             }
             FSrc::F32(v) => {
                 let lx = self.l(v);
-                self.widen32(lx);
+                self.widen_raw32(lx);
             }
             FSrc::F64(lo, hi) => {
                 let (ll, lh) = (self.l(lo), self.l(hi));
@@ -564,25 +657,12 @@ impl Fx<'_> {
                 });
                 self.i(I::I64ReinterpretF64);
                 self.i(I::LocalSet(r));
-                // A NaN result: wasm leaves its bits to the host, so pick x86's (as Bin::FAdd):
-                // nan(a) ? quiet(a) : nan(b) ? quiet(b) : the default NaN. Rare: off the
-                // common path.
+                // A NaN result: wasm leaves its bits to the host, so pick the x87's (x87_nan;
+                // not SSE's rule). Rare: off the common path.
                 self.i(I::LocalGet(r));
                 self.nan64();
                 self.i(I::If(wasm_encoder::BlockType::Empty));
-                self.i(I::LocalGet(a));
-                self.i(I::I64Const(1 << 51));
-                self.i(I::I64Or);
-                self.i(I::LocalGet(b));
-                self.i(I::I64Const(1 << 51));
-                self.i(I::I64Or);
-                self.i(I::I64Const(0xfff8_0000_0000_0000u64 as i64));
-                self.i(I::LocalGet(b));
-                self.nan64();
-                self.i(I::Select);
-                self.i(I::LocalGet(a));
-                self.nan64();
-                self.i(I::Select);
+                self.x87_nan(a, b);
                 self.i(I::LocalSet(r));
                 self.i(I::End);
                 self.i(I::LocalGet(t2));
@@ -1033,7 +1113,11 @@ fn function(r: &Region, o: &Options) -> Function {
         fx.i(I::I32Load(ma(param_off(k) as u64, 2)));
         fx.i(I::LocalSet(L_P + k));
     }
-    fx.i(I::I32Const(o.poll.max(1) as i32));
+    // The poll countdown: the back edges taken inside the region before it exits to let the
+    // host poll (front.rs EXIT_POLL), from S_POLL, which the host sets (at least 1) before each
+    // call (lib.rs exec); every exit reports the countdown left there.
+    fx.i(I::LocalGet(0));
+    fx.i(I::I32Load(ma(S_POLL as u64, 2)));
     fx.i(I::LocalSet(L_POLL));
     let _ = fx.slots;
     // loop { block_{n-1} { ... block_0 { br_table } code_0 } ... code_{n-1} }

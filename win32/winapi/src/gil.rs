@@ -112,6 +112,22 @@ pub fn mode() -> Mode {
             log::warn!("THESEUS_THREADS={m:?} ignored: the test bots take turns");
             return Mode::Turn;
         }
+        // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
+        // and writes, which are atomic only while threads take turns; in parallel a spinlock
+        // can be taken twice or left set with no owner (issue 2186). Hardware LOCK is atomic
+        // across processors (Intel SDM vol. 3A 9.1.2.2), so turns keep Windows' semantics.
+        let plain = runtime::interrupt::plain_lock_modules();
+        if m != Mode::Turn && !plain.is_empty() {
+            crate::faked::faked!(
+                kind: "differs",
+                "threads",
+                "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
+            );
+            log::warn!(
+                "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
+            );
+            return Mode::Turn;
+        }
         if m != Mode::Turn {
             // Nobody holds the lock at the start: the first thread takes it at its first call.
             TURN.lock().unwrap_or_else(PoisonError::into_inner).next = 0;
@@ -590,7 +606,14 @@ pub fn install() {
 /// while it is suspended, as at a winapi call. (In turn mode the other threads are waiting for
 /// the turn already, where the same check stops them.)
 fn safepoint() {
-    if parallel() && !OWN.get() && !ACQUIRING.get() {
+    // Only a suspended thread stops: the others check their own count, with no lock, and run
+    // on (issue 2199: every loop head of every thread took the lock while CRI's ADX thread in
+    // Crysis sat suspended).
+    if parallel()
+        && !OWN.get()
+        && !ACQUIRING.get()
+        && crate::kernel32::own_suspended() != Some(false)
+    {
         acquire();
         release();
     }
@@ -746,7 +769,15 @@ fn others_queued() -> bool {
     TURN.lock().unwrap().others_queued()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread took the turn (or the lock).
+    pub(crate) static ACQUIRES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn acquire() {
+    #[cfg(test)]
+    ACQUIRES.set(ACQUIRES.get() + 1);
     loop {
         if parallel() {
             plock::lock();
@@ -1605,3 +1636,7 @@ mod tests {
 #[cfg(test)]
 #[path = "gil_wait_tests.rs"]
 mod gil_wait_tests;
+
+#[cfg(test)]
+#[path = "gil_plain_locks_tests.rs"]
+mod gil_plain_locks_tests;

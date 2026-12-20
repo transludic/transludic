@@ -275,9 +275,7 @@ d3d9/backend.rs::Backend::draw::slice-api::.chunks_exact(iszasusize) 2
 d3d9/backend.rs::Backend::draw::unwrap::b.try_into().unwrap() 1
 d3d9/backend.rs::Backend::draw::unwrap::c.try_into().unwrap() 4
 d3d9/backend.rs::Backend::draw_buffers::arith::(at-e.offset) 1
-d3d9/backend.rs::Backend::draw_buffers::arith::(count*strideasu64) 1
 d3d9/backend.rs::Backend::draw_buffers::arith::(vertex0+skip*strideasu64) 1
-d3d9/backend.rs::Backend::draw_buffers::arith::offsetasu64+baseasu64*strideasu64+e.offsetasu64 1
 d3d9/backend.rs::Backend::draw_buffers::arith::start_index*isz 1
 d3d9/backend.rs::Backend::draw_buffers::arith::verts*ifwide{4}else{2} 1
 d3d9/backend.rs::Backend::draw_buffers::div::at%unit 1
@@ -683,7 +681,6 @@ d3d9/mod.rs::sampler_index::arith::(s-241) 1
 d3d9/mod.rs::shader_words::arith::i+=(t>>16)&0x7fff 1
 d3d9/mod.rs::shader_words::arith::i+=(t>>24)&0xf 1
 d3d9/mod.rs::shader_words::arith::i+=1 1
-d3d9/mod.rs::trace_frame::arith::at+2 1
 d3d9/pipeline.rs::pipeline_key::index::r[fail] 1
 d3d9/pipeline.rs::pipeline_key::index::r[func] 1
 d3d9/pipeline.rs::pipeline_key::index::r[pass] 1
@@ -1731,7 +1728,6 @@ kernel32/sync.rs::cs_try::arith::n+1 1
 kernel32/sync.rs::lock_taken::arith::HELD.get()+1 1
 kernel32/sync.rs::srw_try::arith::v+2 1
 kernel32/system.rs::VerSetConditionMask::arith::(3*bit) 1
-kernel32/thread.rs::SuspendThread::arith::t.suspend+=1 1
 kernel32/thread.rs::TlsFree::index::Ptr::<TEB>::new(teb_addr).aligned_mut(&mutctx.memory).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::TlsGetValue::index::teb(ctx).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::TlsSetValue::index::teb_mut(ctx).TlsSlots[dwTlsIndexasusize] 1
@@ -2811,8 +2807,6 @@ user32/window.rs::present_rgba_bottom_up::slice-api::.copy_from_slice(src) 1
 user32/window.rs::present_rgba_bottom_up::slice::rgba[(height-1-y)asusize*4*widthasusize..][..stride] 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*i 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*iasu32 1
-user32/wnd.rs::create_window_ex::arith::(saved_esp-0x40) 1
-user32/wnd.rs::create_window_ex::arith::cs+4*iasu32 1
 user32/wnd.rs::get_window_long::arith::(iasusize+4) 1
 user32/wnd.rs::get_window_long::arith::iasusize+4 1
 user32/wnd.rs::get_window_long::slice::w.extra[iasusize..iasusize+4] 1

@@ -107,7 +107,8 @@ fn inits() -> Vec<Init> {
 /// `lowered`: the cases must lower every instruction (no fallback), so the test covers the
 /// front end rather than the interpreter's step.
 pub(crate) fn check(cases: Vec<(String, Asm)>, lowered: bool) {
-    check_mode(cases, lowered, true);
+    let serial = serial();
+    drop(check_mode(cases, lowered, true, &serial));
 }
 
 /// A test Context (1 MiB of guest memory) with the cases' code range registered.
@@ -115,7 +116,10 @@ pub(crate) fn test_ctx(n: u32) -> Context {
     set_enabled(true);
     assert!(CODE + n * SPAN <= DATA, "too many cases");
     add_code_range(CODE, CODE + n * SPAN, true);
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    // A TEB inside the data the runs fill (tests_dirflag's fs: cases): DATA + 0x80.
+    ctx.cpu.regs.fs_base = DATA + 0x80;
+    ctx
 }
 
 /// Assemble case `f` at `at` into ctx's memory.
@@ -131,9 +135,15 @@ pub(crate) fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
     }
 }
 
-/// `check`, compiling in place (`sync`) or through the compile queue.
-fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) -> Jit {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+/// `check`, compiling in place (`sync`) or through the compile queue. The caller holds the
+/// SERIAL lock (`_serial`) until it has dropped the returned Jit: Jit::drop retires its regions'
+/// records and frees its state slot, which other JIT tests must not see half done.
+fn check_mode(
+    cases: Vec<(String, Asm)>,
+    lowered: bool,
+    sync: bool,
+    _serial: &std::sync::MutexGuard<'static, ()>,
+) -> Jit {
     let n = cases.len() as u32;
     let mut ctx = test_ctx(n);
     let mut heads = Vec::new();
@@ -1018,7 +1028,8 @@ fn leave_66() {
 fn queue_runs() {
     let mut v = alu_cases(0);
     v.truncate(40);
-    check_mode(v, true, false);
+    let serial = serial();
+    drop(check_mode(v, true, false, &serial));
 }
 
 /// A loop: the region the queue tests compile.
@@ -1496,7 +1507,7 @@ fn form_from_one_snapshot() {
         c
     };
     let plain = |a: u32| (CODE..CODE + SPAN).contains(&a);
-    let (f, code) = form_region(CODE, fetch, &plain).expect("region");
+    let (f, code) = form_region(CODE, fetch, usize::MAX, &plain).expect("region");
     assert_eq!(f.instrs[0].mnemonic(), iced_x86::Mnemonic::Add);
     assert_eq!(code[0].0, CODE);
     assert_eq!(
@@ -2313,10 +2324,46 @@ fn predecoded(j: &Jit, i: usize) -> Vec<(iced_x86::Instruction, u8)> {
 /// Fallbacks step through a predecode and handler hint made at the instruction's first
 /// fallback and kept with the region: the later runs (every init after the first) take the
 /// hinted handler directly, and still match the interpreter's isa::step (diff_run) in each
-/// handler class: divide, SSE, math, string, misc, x87, MMX. (Not cpuid: the difftest's
-/// interpreter replay stops at it.)
+/// handler class: divide, SSE, string, misc, x87, MMX. (Not cpuid: the difftest's
+/// interpreter replay stops at it.) Each fallback learns the class of the handler that takes
+/// it in step's full order (interp_isa.rs step_class), so a hint learned wrong fails here even
+/// where the wrong handler would decline. movsd and cmpsd are the one place two handlers
+/// share mnemonics: string() takes them whatever their operands, so the SSE2 forms (any xmm
+/// operand) must stay with sse() and the string forms with string().
 #[test]
 fn fallback_predecode_hinted() {
+    use iced_x86::Mnemonic as M;
+    // isa::class (interp_isa.rs), which the runtime keeps private.
+    const DIVIDE: u8 = 2;
+    const SSE: u8 = 3;
+    const STRING: u8 = 5;
+    const MISC: u8 = 6;
+    const FPU: u8 = 7;
+    const MMX: u8 = 8;
+    // Per case, its fallbacks in order and the class step_class takes each with.
+    let want: &[&[(M, u8)]] = &[
+        &[(M::Div, DIVIDE)],
+        &[
+            (M::Rcpps, SSE),
+            (M::Sqrtps, SSE),
+            // SSE2 movsd is lowered (ir::Sd lanes): no fallback, so no class to learn.
+            (M::Cmpsd, SSE),
+            (M::Cmpsd, SSE),
+            (M::Cmpsd, SSE),
+        ],
+        &[(M::Bsr, MISC), (M::Bsf, MISC)],
+        &[
+            (M::Movsb, STRING),
+            (M::Stosb, STRING),
+            (M::Movsd, STRING),
+            (M::Cmpsd, STRING),
+            (M::Cmpsd, STRING),
+        ],
+        &[(M::Xadd, MISC), (M::Cmpxchg, MISC), (M::Bswap, MISC)],
+        // fld1 and fsqrt are lowered (X87::Un, fldz/fld1).
+        &[(M::Fprem, FPU)],
+        &[(M::Pmaddwd, MMX), (M::Psadbw, MMX), (M::Emms, MMX)],
+    ];
     let v = vec![
         case("divide", |a| {
             a.or(ebx, 1i32)?;
@@ -2327,6 +2374,14 @@ fn fallback_predecode_hinted() {
         case("sse", |a| {
             a.rcpps(xmm0, xmm1)?;
             a.sqrtps(xmm2, xmm3)?;
+            // SSE2 movsd: load, store, and xmm to xmm.
+            a.movsd_2(xmm4, qword_ptr(esi))?;
+            a.movsd_2(qword_ptr(esi + 0x10), xmm5)?;
+            a.movsd_2(xmm6, xmm7)?;
+            // SSE2 cmpsd: lt, neq with a register, le with memory.
+            a.cmpsd_3(xmm0, xmm2, 1)?;
+            a.cmpsd_3(xmm1, xmm3, 4)?;
+            a.cmpsd_3(xmm2, qword_ptr(esi + 0x18), 2)?;
             a.ret()
         }),
         case("bit scans", |a| {
@@ -2337,6 +2392,10 @@ fn fallback_predecode_hinted() {
         case("string", |a| {
             a.movsb()?;
             a.stosb()?;
+            // String movsd and cmpsd, and repe cmpsd (ecx is 1..5).
+            a.movsd()?;
+            a.cmpsd()?;
+            a.repe().cmpsd()?;
             a.ret()
         }),
         case("exchanges", |a| {
@@ -2362,25 +2421,26 @@ fn fallback_predecode_hinted() {
         }),
     ];
     let names: Vec<String> = v.iter().map(|(n, _)| n.clone()).collect();
-    let j = check_mode(v, false, true);
-    let mut classes = std::collections::BTreeSet::new();
+    assert_eq!(names.len(), want.len());
+    // j is declared after the lock, so it drops first, still serialised.
+    let serial = serial();
+    let j = check_mode(v, false, true, &serial);
     for (k, name) in names.iter().enumerate() {
         let Some(&Ent::Done(i)) = j.map.get(&(CODE + k as u32 * SPAN)) else {
             panic!("{name}: not compiled");
         };
         let pre = predecoded(&j, i);
         assert!(!pre.is_empty(), "{name}: no fallback predecoded");
-        for (ins, hint) in pre {
+        for (ins, _) in &pre {
             assert!(
-                !front::supported(&ins),
+                !front::supported(ins),
                 "{name}: {:?} predecoded but lowered",
                 ins.code()
             );
-            assert_ne!(hint, 0, "{name}: {:?} learned no handler", ins.code());
-            classes.insert(hint);
         }
+        let got: Vec<(M, u8)> = pre.iter().map(|(ins, h)| (ins.mnemonic(), *h)).collect();
+        assert_eq!(got, want[k], "{name}: fallbacks and the classes learned");
     }
-    assert!(classes.len() >= 6, "handler classes reached: {classes:?}");
 }
 
 /// The predecode goes with the region: a fallback instruction patched after its predecode was

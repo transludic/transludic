@@ -106,10 +106,15 @@ fn ind_operand_ok(i: &Instruction) -> bool {
 }
 
 fn mem_ok(i: &Instruction) -> bool {
-    // Flat: only ds/ss (bases 0 in Win32 code), 32-bit addressing.
-    if !matches!(i.memory_segment(), Register::DS | Register::SS)
-        || i.segment_prefix() != Register::None
-            && !matches!(i.segment_prefix(), Register::DS | Register::SS)
+    // Flat: ds/ss (bases 0 in Win32 code), or fs (the TEB: `ea` adds S_FS), 32-bit addressing.
+    if !matches!(
+        i.memory_segment(),
+        Register::DS | Register::SS | Register::FS
+    ) || i.segment_prefix() != Register::None
+        && !matches!(
+            i.segment_prefix(),
+            Register::DS | Register::SS | Register::FS
+        )
     {
         return false;
     }
@@ -195,7 +200,9 @@ pub fn form(
         let end = decode(at, read, plain, &mut f.instrs);
         let to = f.instrs.len();
         if to == from {
-            // Nothing at all (only possible at the head: other blocks start where `plain`).
+            // Nothing at all. At the head there is no region. Elsewhere the block is kept: it
+            // exits to its pc (a block that stops at its first instruction, such as MSVC's
+            // `je +1; int3`, issue 2208), and it has no code range.
             if at == pc && frame == 0 {
                 return None;
             }
@@ -269,7 +276,7 @@ pub fn form(
     // The code ranges (merged where blocks touch). A block that decoded to nothing (it stops at
     // its first instruction) has none: its from..to is empty, and instrs[from] and instrs[to - 1]
     // are other blocks' (issue 2208).
-    let mut r: Vec<(u32, u32)> = f
+    let r: Vec<(u32, u32)> = f
         .blocks
         .iter()
         .filter(|b| b.to > b.from)
@@ -279,17 +286,41 @@ pub fn form(
             Some((first.ip32(), last.next_ip32()))
         })
         .collect();
-    r.sort_unstable();
-    for (a, e) in r {
-        match f.ranges.last_mut() {
-            Some((s, len)) if a <= s.wrapping_add(*len) && a >= *s => {
-                let end = (s.wrapping_add(*len)).max(e);
-                *len = end.wrapping_sub(*s);
-            }
-            _ => f.ranges.push((a, e.wrapping_sub(a))),
+    f.ranges = code_ranges(r)?;
+    Some(f)
+}
+
+/// The most code a region's ranges can cover: its instructions at 15 bytes each. MAX_INSTRS only
+/// stops new blocks being queued, and every block already queued is still formed, so a region
+/// holds up to MAX_BLOCKS blocks of MAX_INSTRS_PER_BLOCK instructions.
+pub const MAX_CODE_BYTES: u32 = (MAX_BLOCKS * MAX_INSTRS_PER_BLOCK * 15) as u32;
+
+/// The code ranges (address, length) of blocks' code spans (start, end), merged where they
+/// touch. None (the head is interpreted) if a span runs backwards, which is a front-end bug like
+/// 2208's or code that wraps past 4 GiB, or if the ranges cover more than MAX_CODE_BYTES:
+/// `form_region` snapshots every byte of them.
+pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
+    spans.sort_unstable();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (a, e) in spans {
+        let Some(len) = e.checked_sub(a) else {
+            eprintln!("jit: code span {a:#x}..{e:#x} runs backwards; not formed");
+            return None;
+        };
+        match ranges.last_mut() {
+            Some((s, n)) if a <= *s + *n => *n = (*s + *n).max(e) - *s,
+            _ => ranges.push((a, len)),
         }
     }
-    Some(f)
+    let total: u64 = ranges.iter().map(|&(_, n)| u64::from(n)).sum();
+    if total > u64::from(MAX_CODE_BYTES) {
+        eprintln!(
+            "jit: code ranges at {:#x} cover {total} bytes (more than {MAX_CODE_BYTES}); not formed",
+            ranges[0].0
+        );
+        return None;
+    }
+    Some(ranges)
 }
 
 // ---- Flag liveness.
@@ -465,6 +496,8 @@ const PF: u32 = 1 << 2;
 const ZF: u32 = 1 << 6;
 const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
+/// The direction flag (runtime Flags::DF): cld/std only, never a tracked flag.
+const DF: u32 = 1 << 10;
 
 /// iced's 32-bit register (EAX..EDI) -> its block parameter.
 fn gpr_param(r32: Register) -> u32 {
@@ -828,8 +861,8 @@ impl Fe<'_> {
     fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
         let frame = self.frame;
         let Some(i) = last.filter(|_| !matches!(end, End::Stop(_))) else {
-            // Stopped before `pc`: the interpreter carries on there (an empty block can't be
-            // formed, and a block stopped before its first instruction isn't one).
+            // Stopped before `pc`: the interpreter carries on there. An empty block (stopped
+            // before its first instruction, never the head) exits to its own pc.
             let (pc, at) = match (end, last) {
                 (End::Stop(pc), Some(l)) => (pc, l.ip32()),
                 (End::Stop(pc), None) => (pc, pc),
@@ -993,7 +1026,19 @@ impl Fe<'_> {
 
     // ---- Memory operands.
 
+    /// The address an operand names: its offset (`ea_offset`) plus the FS base for `fs:`.
     fn ea(&mut self, i: &Instruction) -> V {
+        let a = self.ea_offset(i);
+        if i.memory_segment() == Register::FS {
+            let fs = self.emit(Op::LoadState(S_FS));
+            return self.bin(Bin::Add, a, fs);
+        }
+        a
+    }
+
+    /// The operand's offset within its segment: what `lea` computes (it ignores segment
+    /// overrides, so `lea eax, fs:[ebx+4]` is ebx + 4; the interpreter's ea_offset).
+    fn ea_offset(&mut self, i: &Instruction) -> V {
         let mut a = self.c(i.memory_displacement32());
         if i.memory_base() != Register::None {
             let b = self.reg32(i.memory_base());
@@ -2126,7 +2171,13 @@ impl Fe<'_> {
         let addr = (0..i.op_count())
             .any(|n| i.op_kind(n) == OpKind::Memory)
             .then(|| if m == Lea { 0 } else { 1 })
-            .map(|_| self.ea(i));
+            .map(|_| {
+                if m == Lea {
+                    self.ea_offset(i)
+                } else {
+                    self.ea(i)
+                }
+            });
         match m {
             _ if sd_code(i.code()) => self.sd(i, addr),
             _ if vec_code(i.code()) => self.vec(i, addr),
@@ -2499,6 +2550,17 @@ impl Fe<'_> {
             }
             // The interpreter's wait does nothing (no pending x87 exceptions).
             Nop | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
+            // DF is outside the pending computation's flags (CF PF ZF SF OF): the word it applies
+            // to is cleared or set, and the computation stays pending.
+            Cld | Std => {
+                let f = self.old_flags();
+                let f = if m == Cld {
+                    self.binc(Bin::And, f, !DF)
+                } else {
+                    self.binc(Bin::Or, f, DF)
+                };
+                self.flags = Some(f);
+            }
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -2725,6 +2787,8 @@ pub fn supported(i: &Instruction) -> bool {
             | Cwde
             | Nop
             | Wait
+            | Cld
+            | Std
     ) && !is_setcc(m)
         && !is_cmov(m)
         && !sse
