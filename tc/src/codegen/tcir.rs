@@ -120,6 +120,8 @@ impl CodeGen<'_> {
             code.push((b, is));
         }
         let first = |is: &[crate::Instr]| is.first().map(|i| (i.ip.to_addr(), i.iced.mnemonic()));
+        // Jump tables: the front end branches to their known targets (front::Formed::jumps).
+        let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
         for &(b, is) in &code {
             if let Some(i) = is.iter().find(|i| {
                 let a = i.ip.to_addr();
@@ -131,11 +133,8 @@ impl CodeGen<'_> {
                 return Err(("mmx/sse", Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
             let Some(last) = is.last() else { continue };
-            if part.jump_targets.contains_key(&last.ip.to_addr()) {
-                return Err((
-                    "jump table",
-                    Some((last.ip.to_addr(), last.iced.mnemonic())),
-                ));
+            if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
+                jumps.insert(last.ip.to_addr(), ts.clone());
             }
             // Rust mode's spin_wait() self-loop (gen_func_block_code).
             if last.iced.flow_control() == FlowControl::ConditionalBranch
@@ -157,8 +156,9 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             iced.iter().map(|(b, v)| (*b, &v[..])).collect();
-        let formed =
-            front::tcfn::form(f.entry, &refs).map_err(|e| (e.why, Some((e.at, e.mnemonic))))?;
+        let formed = front::tcfn::form(f.entry, &refs)
+            .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
+            .with_jumps(jumps);
         let (r, st) = front::tcfn::lower(&formed);
         if st.fallbacks != 0 {
             return Err(("fallback", None));

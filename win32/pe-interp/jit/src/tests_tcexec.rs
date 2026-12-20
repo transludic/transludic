@@ -12,12 +12,14 @@
 //!
 //! Skipped with a note when the toolchain has no llvm-tools or the host no cc.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::rc::Rc;
 
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 use runtime::interp_api::{Flow, step_instr};
 use runtime::{CPU, Context, Flags, Memory};
 
@@ -81,7 +83,8 @@ unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
 
 /// The function's blocks as tc's partition gives them: starts at the entry, each branch target
 /// inside it and after each jcc/jmp/ret; a block runs on past calls.
-fn blocks_of(code: &[u8], at: u32) -> Vec<(u32, Vec<Instruction>)> {
+/// `extra`: more leaders (a jump table's targets).
+fn blocks_of(code: &[u8], at: u32, extra: &[u32]) -> Vec<(u32, Vec<Instruction>)> {
     let mut all = Vec::new();
     let mut d = Decoder::with_ip(32, code, at as u64, DecoderOptions::NONE);
     while d.can_decode() {
@@ -107,6 +110,7 @@ fn blocks_of(code: &[u8], at: u32) -> Vec<(u32, Vec<Instruction>)> {
             _ => {}
         }
     }
+    leaders.extend(extra.iter().copied());
     let mut out: Vec<(u32, Vec<Instruction>)> = Vec::new();
     for i in all {
         if leaders.contains(&i.ip32()) || out.is_empty() {
@@ -123,25 +127,53 @@ pub(crate) struct Fun {
     pub name: String,
     pub body: Asm,
     pub callees: Vec<Asm>,
+    /// A jump table at this address (outside the compared windows): the body pushes its
+    /// targets' labels here, in table order, after placing them; the harness writes their addresses there and
+    /// hands them to `Formed::with_jumps` for the `jmp [..+addr]` that reads it.
+    pub table: Option<(u32, Labels)>,
 }
+
+pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
+
+/// Where jump tables go: past the data window, never reset by `init` nor compared.
+const TABLE: u32 = DATA + 0x400;
 
 pub(crate) fn fun(name: &str, body: Asm, callees: Vec<Asm>) -> Fun {
     Fun {
         name: name.into(),
         body,
         callees,
+        table: None,
     }
 }
 
 fn assemble(f: &Asm, at: u32, what: &str) -> Vec<u8> {
+    assemble_labels(f, at, what, None).0
+}
+
+/// The code, and the addresses of the labels `f` pushed onto `labels`.
+fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Vec<u8>, Vec<u32>) {
+    if let Some(l) = labels {
+        l.borrow_mut().clear();
+    }
     let mut a = CodeAssembler::new(32).unwrap();
     f(&mut a).unwrap_or_else(|e| panic!("{what}: {e}"));
-    let mut b = a
-        .assemble(at as u64)
+    let r = a
+        .assemble_options(
+            at as u64,
+            BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
         .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let ips = labels.map_or(Vec::new(), |l| {
+        l.borrow()
+            .iter()
+            .map(|x| r.label_ip(x).unwrap_or_else(|e| panic!("{what}: {e}")) as u32)
+            .collect()
+    });
+    let mut b = r.inner.code_buffer;
     assert!(b.len() < SPAN as usize, "{what}: {} bytes", b.len());
     b.resize(SPAN as usize, 0xcc);
-    b
+    (b, ips)
 }
 
 /// The compiled module, loaded: each function's t_X.
@@ -426,14 +458,30 @@ pub(crate) fn check(name: &str, cases: Vec<Fun>, runs: usize) {
             cal_at.push(a);
         }
         assert!(CODE + slot * SPAN <= DATA, "too many cases");
-        let b = assemble(&f.body, at, &f.name);
+        let (b, targets) = assemble_labels(&f.body, at, &f.name, f.table.as_ref().map(|t| &t.1));
         for (o, x) in b.iter().enumerate() {
             ctx.memory.write::<u8>(at + o as u32, *x);
         }
-        let blocks = blocks_of(&b, at);
+        let blocks = blocks_of(&b, at, &targets);
+        let mut jumps = std::collections::HashMap::new();
+        if let Some((t, _)) = &f.table {
+            for (o, x) in targets.iter().enumerate() {
+                ctx.memory.write::<u32>(t + 4 * o as u32, *x);
+            }
+            for i in blocks.iter().flat_map(|(_, v)| v) {
+                if i.mnemonic() == iced_x86::Mnemonic::Jmp
+                    && i.op0_kind() == OpKind::Memory
+                    && i.memory_displacement32() == *t
+                {
+                    jumps.insert(i.ip32(), targets.clone());
+                }
+            }
+            assert!(!jumps.is_empty(), "{}: no jmp reads the table", f.name);
+        }
         let refs: Vec<(u32, &[Instruction])> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
         let formed = front::tcfn::form(at, &refs)
-            .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name));
+            .unwrap_or_else(|e| panic!("{}: not formed: {e:?}", f.name))
+            .with_jumps(jumps);
         let (r, st) = front::tcfn::lower(&formed);
         assert_eq!(st.fallbacks, 0, "{}: falls back", f.name);
         ir::verify(&r).unwrap_or_else(|e| panic!("{}: {e}", f.name));
@@ -640,6 +688,63 @@ fn tc_x87_compare() {
 /// The call boundary (llvm.rs vec_copy): x87 values live across a call, a callee that returns
 /// a float in st0 (pushes), one that takes st0 (pops), one that changes the control word, and
 /// xmm across a call.
+/// A jump table: every index (ebx & 7) through `cmp; ja; jmp [eax*4+table]`, cases that return,
+/// fall into the next, run x87 code, jump back to the dispatch (back edges into the table's
+/// block) or to the default; one target twice in the table.
+#[test]
+fn tc_jump_table() {
+    let labels: Labels = Rc::new(RefCell::new(Vec::new()));
+    let l = labels.clone();
+    let body: Asm = Box::new(move |a| {
+        let mut top = a.create_label();
+        let mut dflt = a.create_label();
+        let mut c: Vec<CodeLabel> = (0..6).map(|_| a.create_label()).collect();
+        a.mov(eax, ebx)?;
+        a.and(eax, 7)?;
+        a.set_label(&mut top)?;
+        a.cmp(eax, 6)?;
+        a.ja(dflt)?;
+        a.jmp(dword_ptr(eax * 4 + TABLE as i32))?;
+        a.set_label(&mut c[0])?;
+        a.add(edx, 1)?;
+        a.ret()?;
+        a.set_label(&mut c[1])?;
+        a.fld(qword_ptr(esi + 0x80))?;
+        a.fadd(qword_ptr(esi + 0x88))?;
+        a.fstp(qword_ptr(edi + 8))?;
+        a.set_label(&mut c[2])?;
+        a.xor(edx, ecx)?;
+        a.mov(dword_ptr(edi), edx)?;
+        a.ret()?;
+        a.set_label(&mut c[3])?;
+        a.dec(ecx)?;
+        a.mov(eax, ecx)?;
+        a.and(eax, 1)?;
+        a.jmp(top)?;
+        a.set_label(&mut c[4])?;
+        a.lea(edx, edx + eax * 2)?;
+        a.jmp(dflt)?;
+        a.set_label(&mut c[5])?;
+        a.mov(eax, 4)?;
+        a.jmp(top)?;
+        a.set_label(&mut dflt)?;
+        a.sub(edx, 7)?;
+        a.ret()?;
+        // The table, once the labels are placed (a CodeLabel copy taken earlier stays unset).
+        let mut v = l.borrow_mut();
+        v.extend(c.iter().copied());
+        v.push(c[2]);
+        Ok(())
+    });
+    let cases = vec![Fun {
+        name: "switch".into(),
+        body,
+        callees: Vec::new(),
+        table: Some((TABLE, labels)),
+    }];
+    check("tc_jump_table", cases, 32);
+}
+
 #[test]
 fn tc_x87_calls() {
     let mut v = Vec::new();

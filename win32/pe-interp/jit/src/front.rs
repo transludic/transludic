@@ -84,11 +84,27 @@ pub struct Formed {
     /// call with a block at its return address returns there (`Call::cont`), and back edges
     /// don't poll.
     tc: bool,
+    /// tc: the known targets of a jump-table `jmp` (by its address); its block branches to
+    /// those that are blocks of the function, and any other address leaves with `EXIT_JUMP`.
+    jumps: HashMap<u32, Vec<u32>>,
 }
 
 impl Formed {
     pub fn blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// The known targets of the function's jump-table `jmp`s, by the jump's address (tc).
+    pub fn with_jumps(mut self, jumps: HashMap<u32, Vec<u32>>) -> Self {
+        self.jumps = jumps
+            .into_iter()
+            .map(|(at, mut v)| {
+                v.sort_unstable();
+                v.dedup();
+                (at, v)
+            })
+            .collect();
+        self
     }
 }
 
@@ -195,6 +211,7 @@ pub fn form(
         frames: vec![Vec::new()],
         ranges: Vec::new(),
         tc: false,
+        jumps: HashMap::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
     let mut work = std::collections::VecDeque::new();
@@ -410,6 +427,14 @@ impl Formed {
                 add(self.block_of(pc, b.frame), false);
             }
             (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
+            (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
+                add(None, false);
+                for &t in &self.jumps[&l.ip32()] {
+                    if let Some(s) = self.block_of(t, 0) {
+                        add(Some(s), is_back(t, l.ip32()));
+                    }
+                }
+            }
             (End::Ret, Some(_)) | (End::JmpInd, Some(_)) if b.end == End::Ret || b.frame != 0 => {
                 // A mismatched return address (or a declined Op::Ext) leaves.
                 add(None, false);
@@ -1004,6 +1029,18 @@ impl Fe<'_> {
             }
             End::JmpInd => {
                 let t = self.ind_target(i);
+                // A jump table (tc): the known targets that are blocks, by compare and branch
+                // (LLVM makes the chain a switch); any other address leaves.
+                let known = self.f.jumps.get(&i.ip32()).cloned().unwrap_or_default();
+                for pc in known {
+                    if self.f.block_of(pc, frame).is_none() {
+                        continue;
+                    }
+                    let want = self.c(pc);
+                    let same = self.bin(Bin::Eq, t, want);
+                    let tg = self.target(pc, frame, EXIT_JUMP, at, n);
+                    self.emit(Op::BrIf(same, tg));
+                }
                 let x = self.exit(EXIT_JUMP, at, n, t, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
@@ -3278,6 +3315,7 @@ pub mod tcfn {
             // and functions that need them stay in Rust mode).
             ranges: Vec::new(),
             tc: true,
+            jumps: HashMap::new(),
         };
         let reject = |i: &Instruction, why| Reject {
             at: i.ip32(),
