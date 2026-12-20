@@ -170,6 +170,22 @@ impl Region {
         }
     }
 
+    /// The region mirrored in a `width`-wide area, x becoming width - x (Wine:
+    /// dlls/win32u/region.c REGION_MirrorRegion, for LAYOUT_RTL DCs).
+    pub fn mirror(&self, width: i32) -> Region {
+        let rects: Vec<RECT> = self
+            .rects
+            .iter()
+            .map(|r| RECT {
+                left: width.saturating_sub(r.right),
+                top: r.top,
+                right: width.saturating_sub(r.left),
+                bottom: r.bottom,
+            })
+            .collect();
+        Region::from_rects(&rects)
+    }
+
     pub fn contains(&self, x: i32, y: i32) -> bool {
         self.rects
             .iter()

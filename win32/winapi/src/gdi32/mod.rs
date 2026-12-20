@@ -118,6 +118,8 @@ mod tests_bounds;
 #[cfg(test)]
 mod tests_decode_rle;
 #[cfg(test)]
+mod tests_layout;
+#[cfg(test)]
 mod tests_region_create;
 #[cfg(test)]
 mod tests_set_dibits;
