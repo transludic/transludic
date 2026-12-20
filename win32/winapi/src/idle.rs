@@ -528,6 +528,23 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
     });
 }
 
+/// Tests' diagnostics: with PACE_DIAG=<file>, appends `line` to it (a test run in its own process
+/// shows its output only when it fails).
+#[cfg(test)]
+fn pace_diag(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("PACE_DIAG") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 #[cfg(test)]
 #[path = "idle_tests_yield.rs"]
 mod tests_yield;
