@@ -5,7 +5,7 @@
 use crate::ir::*;
 use crate::{front, llvm, wasm};
 
-fn tool(name: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn tool(name: &str) -> Option<std::path::PathBuf> {
     let out = std::process::Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()
@@ -51,7 +51,7 @@ fn llc(ll: &str, name: &str) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn both(r: &Region, name: &str) {
+pub(crate) fn both(r: &Region, name: &str) {
     verify(r).unwrap_or_else(|e| panic!("{name}: {e}"));
     for log_stores in [false, true] {
         let bytes = wasm::emit_module(
@@ -71,7 +71,7 @@ fn both(r: &Region, name: &str) {
 
 /// A one-block region: params, then `body` (given the params' values), then an exit with pc
 /// `pc` and the state `state` (defaults to the params).
-fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
+pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
     let mut ops: Vec<Op> = (0..NP as u32).map(Op::Param).collect();
     let pc = body(&mut ops);
     let state = std::array::from_fn(|k| k as V);
@@ -92,7 +92,7 @@ fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
     }
 }
 
-fn push(ops: &mut Vec<Op>, op: Op) -> V {
+pub(crate) fn push(ops: &mut Vec<Op>, op: Op) -> V {
     ops.push(op);
     (ops.len() - 1) as V
 }
@@ -141,6 +141,43 @@ fn op_x87() {
             0,
         ),
         "x87",
+    );
+}
+
+#[test]
+fn op_x87_arith() {
+    both(
+        &one(
+            |o| {
+                push(o, Op::X87(X87::Arith(FOp::Add, 0, FSrc::F32(0))));
+                push(o, Op::X87(X87::Arith(FOp::SubR, 0, FSrc::F64(0, 1))));
+                push(o, Op::X87(X87::Arith(FOp::Mul, 3, FSrc::St(0))));
+                push(o, Op::X87(X87::Arith(FOp::Sub, 0, FSrc::St(7))));
+                push(o, Op::X87(X87::Arith(FOp::Div, 0, FSrc::F32(1))));
+                push(o, Op::X87(X87::Arith(FOp::DivR, 5, FSrc::St(0))));
+                push(o, Op::X87(X87::Pop));
+                push(o, Op::X87(X87::St0Lo))
+            },
+            0,
+        ),
+        "x87_arith",
+    );
+}
+
+#[test]
+fn op_x87_com() {
+    both(
+        &one(
+            |o| {
+                let a = push(o, Op::X87(X87::Com(FSrc::F32(0))));
+                push(o, Op::StoreState(S_FCC, a));
+                push(o, Op::X87(X87::Com(FSrc::F64(0, 1))));
+                push(o, Op::X87(X87::Pop));
+                push(o, Op::X87(X87::Com(FSrc::St(7))))
+            },
+            0,
+        ),
+        "x87_com",
     );
 }
 
