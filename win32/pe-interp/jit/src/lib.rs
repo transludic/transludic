@@ -36,6 +36,8 @@ mod tests_defaults;
 #[cfg(test)]
 mod tests_diffwin;
 #[cfg(test)]
+mod tests_dirflag;
+#[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
 mod tests_ext;
@@ -93,6 +95,9 @@ struct Slots {
     next: u32,
     free: Vec<u32>,
 }
+
+// ir::S_FS is Regs::fs_base's own offset (tc's state struct is the CPU itself).
+const _: () = assert!(std::mem::offset_of!(runtime::Regs, fs_base) == ir::S_FS as usize);
 
 impl Slots {
     const fn new() -> Slots {
@@ -1427,6 +1432,7 @@ impl Jit {
         unsafe {
             std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
             (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+            (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         }
         // The poll countdown (wasm.rs reads it from S_POLL): POLL back edges, or fewer when the
         // thread's back-edge count reaches a spin wait's sooner, so the region's poll exit is
@@ -1620,6 +1626,7 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
     }
     xmm_in(ctx, slot, d.xmm);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
@@ -1683,6 +1690,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
     xmm_in(ctx, slot, d.xmm);

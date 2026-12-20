@@ -11,7 +11,7 @@ use runtime::Context;
 /// The RT_VERSION resource of the program's module at `path` (the exe or a translated DLL):
 /// what Windows reads from the file.
 fn module_version_resource(ctx: &Context, name: &str) -> Option<Vec<u8>> {
-    let module = crate::program::find_by_name(name)?;
+    let module = crate::modules::find_by_name(name)?;
     let state = crate::kernel32::lock();
     let res = state.find_resource_in(
         ctx,
