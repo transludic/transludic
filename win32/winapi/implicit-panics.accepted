@@ -953,7 +953,6 @@ d3d9/wgsl.rs::vertex_conv::arith::1+k 1 # OpenGL front end / WebGPU layer (Prey,
 d3d9/wgsl.rs::vertex_conv::arith::1+missing.len()asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 d3d9/wgsl.rs::vertex_conv::index::key.kinds[nasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 ddraw/ddraw.rs::Frame::send::arith::width*4 1
-ddraw/ddraw.rs::Surface::to_rgba::arith::pixels.len()*4 1
 ddraw/mod.rs::GUID::fmt::unwrap::self.0.3[..2].try_into().unwrap() 1
 dinput.rs::IDirectInputDevice::GetDeviceData::arith::rgdod+iasu32*cbObjectData 1
 dinput.rs::IDirectInputDevice::GetDeviceState::arith::12+index 2
