@@ -152,9 +152,9 @@ pub fn CreateCursor(
     new_cursor_handle()
 }
 
-/// A new HCURSOR/HICON (one kind of object in Windows) for CreateCursor and CreateIcon. (Above
-/// LoadCursorA's and LoadIconA's 0xc_0000 | id range.)
-fn new_cursor_handle() -> u32 {
+/// A new HCURSOR/HICON (one kind of object in Windows) for CreateCursor, CreateIcon and
+/// CreateIconIndirect (cursoricon.rs). (Above LoadCursorA's and LoadIconA's 0xc_0000 | id range.)
+pub(super) fn new_cursor_handle() -> u32 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     0xd_0000 | (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff)
 }

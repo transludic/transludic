@@ -53,6 +53,7 @@ mod tests_registry_mode;
 mod window_tree_tests;
 pub use mfc::*;
 pub use rawinput::*;
+mod cursoricon;
 #[cfg(test)]
 mod fillrect_tests;
 pub(crate) mod guestmem;
@@ -86,6 +87,7 @@ mod menu_tests;
 mod menu_track_tests;
 mod menubar;
 mod message;
+pub use cursoricon::*;
 mod misc;
 #[cfg(test)]
 mod monitorinfo_tests;
@@ -134,6 +136,8 @@ mod tests_create_styles;
 mod tests_cursor_info;
 #[cfg(test)]
 mod tests_cursor_thread;
+#[cfg(test)]
+mod tests_cursoricon;
 #[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]

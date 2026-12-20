@@ -2000,11 +2000,17 @@ fn is_cursor_handle(h: u32) -> bool {
 pub fn SetCursor(_ctx: &mut Context, hCursor: u32) -> u32 {
     const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
     HAS_SET_CURSOR.store(true, std::sync::atomic::Ordering::Relaxed);
-    if hCursor != 0 && !is_cursor_handle(hCursor) {
+    if hCursor != 0 && (!is_cursor_handle(hCursor) || super::cursoricon::is_freed(hCursor)) {
         crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
         return 0;
     }
-    CURSOR.swap(hCursor, std::sync::atomic::Ordering::Relaxed)
+    let old = CURSOR.swap(hCursor, std::sync::atomic::Ordering::Relaxed);
+    // A destroyed icon isn't answered (NtUserSetCursor: get_icon_ptr of the old one fails).
+    if super::cursoricon::is_freed(old) {
+        0
+    } else {
+        old
+    }
 }
 
 /// Wine: dlls/win32u/cursoricon.c NtUserGetCursor: before the first SetCursor, the IDC_WAIT
