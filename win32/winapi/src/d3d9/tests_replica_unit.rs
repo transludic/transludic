@@ -292,11 +292,12 @@ fn locked_level_a_draw_samples_goes_to_it() {
     RECORD.set(false);
 }
 
-/// CS: a non-indexed draw past its buffer's copy gets nothing (skipped, faked! flag), not a
-/// copy cut at the buffer's end that would be shorter than draw_arrays reads; an indexed draw
-/// still gets the cut copy (vertex_range_past_the_buffer_is_cut_at_its_end).
+/// CS: a non-indexed draw past its buffer's copy gets the copy up to the buffer's end and
+/// zeros after it, as long as draw_arrays reads (issue 2386: wined3d draws it, the range
+/// unchecked; before, the draw was skipped); an indexed draw still gets the cut copy
+/// (vertex_range_past_the_buffer_is_cut_at_its_end); a range in no copy gets nothing.
 #[test]
-fn non_indexed_draw_past_the_buffer_gets_no_cut_copy() {
+fn non_indexed_draw_past_the_buffer_gets_zeros_after_its_copy() {
     let mut st = state();
     let mut m = Mirror::default();
     let mut r = Replica::default();
@@ -310,14 +311,119 @@ fn non_indexed_draw_past_the_buffer_gets_no_cut_copy() {
     );
     r.apply(m.diff(&mut st, &|_, _| Some(vec![1, 2, 3, 4, 5, 6, 7, 8])));
     let gx = super::glbackend::Gx::shadow(0, &r.shadow);
-    assert_eq!(gx.draw_vertex_bytes(0x5004, 8, false), None);
     assert_eq!(
-        gx.draw_vertex_bytes(0x5004, 8, true),
+        gx.draw_vertex_bytes(0x5004, 8, false).as_deref(),
+        Some(&[5u8, 6, 7, 8, 0, 0, 0, 0][..])
+    );
+    assert_eq!(
+        gx.draw_vertex_bytes(0x5004, 8, true).as_deref(),
         Some(&[5u8, 6, 7, 8][..])
     );
     assert_eq!(
-        gx.draw_vertex_bytes(0x5000, 8, false),
+        gx.draw_vertex_bytes(0x5000, 8, false).as_deref(),
         Some(&[1u8, 2, 3, 4, 5, 6, 7, 8][..])
     );
+    assert_eq!(gx.draw_vertex_bytes(0x5008, 4, false), None);
+    RECORD.set(false);
+}
+
+/// Issue 2386: what GL reads of a stream is (count - 1) strides and the stream's elements of
+/// one vertex: a colour stream at offset 16 of a stride-24 buffer of 6 vertices reads 124
+/// bytes from there (inside the 144-byte buffer), not 6 x 24 (16 past it); stride 0 reads one
+/// vertex whatever the count.
+#[test]
+fn stream_read_len_ends_at_the_last_element() {
+    use super::glbackend::stream_read_len;
+    assert_eq!(stream_read_len(6, 24, 4), 124);
+    assert!(16 + stream_read_len(6, 24, 4) <= 144);
+    assert_eq!(stream_read_len(6, 24, 20), 140);
+    assert_eq!(stream_read_len(6, 0, 4), 4);
+    assert_eq!(stream_read_len(1, 24, 16), 16);
+    assert_eq!(stream_read_len(0, 24, 16), 0);
+    assert_eq!(
+        stream_read_len(u32::MAX, u32::MAX, u32::MAX),
+        u64::from(u32::MAX) * u64::from(u32::MAX)
+    );
+}
+
+/// A locked level (surface) a draw samples, as the replica's backend sees it: the delta's
+/// bytes, and whether the replica must upload it (its object dirty).
+fn held_level(st: &mut State) {
+    st.objects.insert(
+        0x200,
+        Object {
+            children: vec![0x201],
+            kind: Some(super::Kind::Texture),
+            ..Object::default()
+        },
+    );
+    st.objects.insert(
+        0x201,
+        Object {
+            data: 0x5201,
+            size: 4,
+            locks: 1,
+            lock_gen: 1,
+            dirty: true,
+            kind: Some(super::Kind::Surface),
+            parent: 0x200,
+            ..Object::default()
+        },
+    );
+    st.textures.insert(0, 0x200);
+}
+
+/// Issue 2387: a level still locked that three draws sample is copied (and uploaded) once,
+/// at the first, as flag off uploads it once; the replica's object stays uploaded after.
+#[test]
+fn locked_level_goes_once_per_lock() {
+    let mut st = state();
+    held_level(&mut st);
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    let copies = std::cell::Cell::new(0);
+    let mem = |_: u32, n: usize| {
+        copies.set(copies.get() + 1);
+        Some(vec![7; n])
+    };
+    let mut uploads = 0;
+    for _ in 0..3 {
+        let drawn = super::glbackend::drawn_held(&st);
+        assert_eq!(drawn, vec![0x201]);
+        r.apply(m.diff_drawing(&mut st, &mem, &drawn));
+        // The replica's backend uploads a dirty level and clears it.
+        if let Some(o) = r.st.objects.get_mut(&0x201)
+            && std::mem::take(&mut o.dirty)
+        {
+            uploads += 1;
+        }
+    }
+    assert_eq!((copies.get(), uploads), (1, 1));
+    assert_eq!(r.shadow.bytes(0x5201, 4), Some(&[7u8; 4][..]));
+    RECORD.set(false);
+}
+
+/// Issue 2387: an Unlock and a new Lock with no command between them (no delta saw it
+/// unlocked) is a new lock: the next draw gets the level again.
+#[test]
+fn locked_level_goes_again_after_a_relock() {
+    let mut st = state();
+    held_level(&mut st);
+    let mut m = Mirror::default();
+    let mut r = Replica::default();
+    let drawn = super::glbackend::drawn_held(&st);
+    r.apply(m.diff_drawing(&mut st, &|_, n| Some(vec![1; n]), &drawn));
+    assert_eq!(r.shadow.bytes(0x5201, 4), Some(&[1u8; 4][..]));
+    // UnlockRect, LockRect (as mod.rs does), new bytes written.
+    let o = st.objects.get_mut(&0x201).unwrap();
+    o.lock_gen = o.lock_gen.wrapping_add(1);
+    o.dirty = true;
+    r.apply(m.diff_drawing(&mut st, &|_, n| Some(vec![2; n]), &drawn));
+    assert_eq!(r.shadow.bytes(0x5201, 4), Some(&[2u8; 4][..]));
+    // Unlocked: the Unlock's delta sends it, and a later lock's first draw sends it again.
+    st.objects.get_mut(&0x201).unwrap().locks = 0;
+    st.objects.get_mut(&0x201).unwrap().dirty = true;
+    r.apply(m.diff(&mut st, &|_, n| Some(vec![3; n])));
+    assert_eq!(r.shadow.bytes(0x5201, 4), Some(&[3u8; 4][..]));
     RECORD.set(false);
 }
