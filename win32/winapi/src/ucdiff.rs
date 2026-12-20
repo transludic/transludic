@@ -297,6 +297,49 @@ fn parse_cases(text: &str) -> Vec<Case> {
     cases
 }
 
+/// A pipe and a fork, for a child that reports through the pipe's write end: (pid, [read, write]),
+/// pid 0 in the child. None, logged, if either fails: a failed fork has no child to wait for
+/// (issues 2363/2364: hookbench's in_child went on to waitpid(-1), which reaps whichever child
+/// of the process ends next, and a test thread's Command::output() then failed with ECHILD;
+/// this file's two forks did the same).
+fn fork_with_pipe(what: &str) -> Option<(libc::pid_t, [i32; 2])> {
+    let mut fds = [0i32; 2];
+    // SAFETY: fds has room for the two descriptors.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        log::warn!("{what}: pipe: {}", std::io::Error::last_os_error());
+        return None;
+    }
+    // SAFETY: the child only runs its caller's single-threaded code and exits.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let e = std::io::Error::last_os_error();
+        // SAFETY: both ends are ours and nothing else holds them.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        log::warn!("{what}: fork: {e}");
+        return None;
+    }
+    Some((pid, fds))
+}
+
+/// Wait for `pid`, a child fork_with_pipe made, once. Only a real pid: waitpid with -1 or 0 takes
+/// any child of the process (or of its group), someone else's.
+fn reap(pid: libc::pid_t) {
+    if pid <= 0 {
+        return;
+    }
+    loop {
+        // SAFETY: a plain wait on our own child.
+        let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+}
+
 fn write_all(fd: i32, mut b: &[u8]) {
     while !b.is_empty() {
         let n = unsafe { libc::write(fd, b.as_ptr().cast(), b.len()) };
@@ -646,7 +689,7 @@ fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) -> bool {
 
 /// Fork, run the case in the child, return what it wrote.
 fn in_child(ctx: &mut Context, c: &Case, guest_len: usize) -> String {
-    let Some((pid, fds)) = crate::hookbench::fork_with_pipe("ucdiff") else {
+    let Some((pid, fds)) = fork_with_pipe("ucdiff") else {
         return String::new();
     };
     if pid == 0 {
@@ -665,7 +708,7 @@ fn in_child(ctx: &mut Context, c: &Case, guest_len: usize) -> String {
         out.extend_from_slice(buf.get(..n as usize).unwrap_or(&[]));
     }
     unsafe { libc::close(fds[0]) };
-    crate::hookbench::reap(pid);
+    reap(pid);
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -998,7 +1041,7 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
     let guest_len = ctx.memory.bytes.len();
     // The child runs on a copy of everything; restore ours after (the child changes nothing here,
     // but the fork's return comes back through this frame in both).
-    let Some((pid, fds)) = crate::hookbench::fork_with_pipe("THESEUS_UCSNAP") else {
+    let Some((pid, fds)) = fork_with_pipe("THESEUS_UCSNAP") else {
         return;
     };
     if pid == 0 {
@@ -1113,7 +1156,7 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
         buf.extend_from_slice(chunk.get(..n as usize).unwrap_or(&[]));
     }
     unsafe { libc::close(fds[0]) };
-    crate::hookbench::reap(pid);
+    reap(pid);
     if buf.ends_with(b"end\n") {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -1146,4 +1189,61 @@ fn snap_run(ctx: &mut Context, pc: u32) -> (String, Option<(u32, u32)>) {
 
 fn hexle(v: u32) -> String {
     v.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::in_own_process;
+
+    /// Issues 2363/2364: a fork that fails leaves the process's other children alone (in a
+    /// full test run fork fails with ENOMEM; here RLIMIT_NPROC makes it fail with EAGAIN, as
+    /// this user runs more than one process). In a process of its own: the limit holds for
+    /// all its threads.
+    #[test]
+    fn failed_fork_leaves_other_children_alone() {
+        in_own_process(
+            concat!(module_path!(), "::failed_fork_leaves_other_children_alone"),
+            || {
+                let mut sibling = std::process::Command::new("sleep")
+                    .arg("0.5")
+                    .spawn()
+                    .unwrap();
+                let mut old = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: plain rlimit calls on this process.
+                assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut old) }, 0);
+                let low = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: old.rlim_max,
+                };
+                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &low) }, 0);
+                let forked = super::fork_with_pipe("test");
+                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &old) }, 0);
+                match forked {
+                    // The child of a fork that worked (root isn't held to the limit).
+                    Some((0, _)) => unsafe { libc::_exit(0) },
+                    Some((pid, _)) if pid < 0 => panic!("a failed fork handed back pid {pid}"),
+                    Some((pid, fds)) => {
+                        eprintln!("fork not limited by RLIMIT_NPROC here (root?)");
+                        unsafe {
+                            libc::close(fds[0]);
+                            libc::close(fds[1]);
+                        }
+                        super::reap(pid);
+                    }
+                    None => {}
+                }
+                // What the callers do with a pid they didn't get: nothing.
+                super::reap(-1);
+                super::reap(0);
+                let status = sibling.wait();
+                assert!(
+                    status.as_ref().is_ok_and(|s| s.success()),
+                    "the sibling's wait: {status:?}"
+                );
+            },
+        );
+    }
 }

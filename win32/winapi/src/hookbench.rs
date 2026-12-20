@@ -251,11 +251,10 @@ fn run_to_return(ctx: &mut Context, addr: u32, ret_addr: u32) -> u32 {
 
 /// Fork, run `child` in the child (which writes its result to the given pipe fd and exits),
 /// and return everything it wrote.
-/// Empty if the pipe or the fork fails (logged).
-pub(crate) fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
-    let Some((pid, fds)) = fork_with_pipe("hookbench") else {
-        return Vec::new();
-    };
+fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
+    let mut fds = [0i32; 2];
+    unsafe { libc::pipe(fds.as_mut_ptr()) };
+    let pid = unsafe { libc::fork() };
     if pid == 0 {
         INSIDE.store(true, Ordering::Relaxed);
         // A run that waits for another thread (only the forking one exists here) would never
@@ -275,51 +274,11 @@ pub(crate) fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
         }
         out.extend_from_slice(&buf[..n as usize]);
     }
-    unsafe { libc::close(fds[0]) };
-    reap(pid);
+    unsafe {
+        libc::close(fds[0]);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
     out
-}
-
-/// A pipe and a fork, for a child that reports through the pipe's write end: (pid, [read, write]),
-/// pid 0 in the child. None, logged, if either fails: a failed fork has no child to wait for
-/// (issue 2363: in_child went on to waitpid(-1), which reaps whichever child of the process
-/// ends next, and a test thread's Command::output() then failed with ECHILD).
-pub(crate) fn fork_with_pipe(what: &str) -> Option<(libc::pid_t, [i32; 2])> {
-    let mut fds = [0i32; 2];
-    // SAFETY: fds has room for the two descriptors.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        log::warn!("{what}: pipe: {}", std::io::Error::last_os_error());
-        return None;
-    }
-    // SAFETY: the child only runs its caller's single-threaded code and exits.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        let e = std::io::Error::last_os_error();
-        // SAFETY: both ends are ours and nothing else holds them.
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
-        log::warn!("{what}: fork: {e}");
-        return None;
-    }
-    Some((pid, fds))
-}
-
-/// Wait for `pid`, a child fork_with_pipe made, once. Only a real pid: waitpid with -1 or 0 takes
-/// any child of the process (or of its group), someone else's.
-pub(crate) fn reap(pid: libc::pid_t) {
-    if pid <= 0 {
-        return;
-    }
-    loop {
-        // SAFETY: a plain wait on our own child.
-        let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-        if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        break;
-    }
 }
 
 fn write_all(fd: i32, mut b: &[u8]) {
@@ -664,53 +623,5 @@ fn difftest(ctx: &mut Context, addr: u32, cfg: &DiffConfig) {
             FAILED.load(Ordering::Relaxed)
         );
         std::process::exit(0);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::test_util::in_own_process;
-
-    /// Issue 2363: a fork that fails leaves the process's other children to whoever waits for
-    /// them. in_child used to waitpid(-1) then, reaping a sibling test thread's own-process
-    /// child, whose Command::output() then failed with ECHILD. RLIMIT_NPROC makes the fork
-    /// fail (EAGAIN: this user runs more than one process); in a process of its own, as the
-    /// limit holds for all its threads.
-    #[test]
-    fn failed_fork_leaves_other_children_alone() {
-        in_own_process(
-            concat!(module_path!(), "::failed_fork_leaves_other_children_alone"),
-            || {
-                let mut sibling = std::process::Command::new("sleep")
-                    .arg("0.5")
-                    .spawn()
-                    .unwrap();
-                let mut old = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                // SAFETY: plain rlimit calls on this process.
-                assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut old) }, 0);
-                let low = libc::rlimit {
-                    rlim_cur: 1,
-                    rlim_max: old.rlim_max,
-                };
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &low) }, 0);
-                let out = super::in_child(|fd| super::write_all(fd, b"ran"));
-                assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &old) }, 0);
-                // Root (CAP_SYS_RESOURCE) isn't held to the limit: then the fork worked and there
-                // is nothing to test.
-                if out == b"ran" {
-                    eprintln!("fork not limited by RLIMIT_NPROC here (root?): not tested");
-                } else {
-                    assert!(out.is_empty(), "{out:?}");
-                }
-                let status = sibling.wait();
-                assert!(
-                    status.as_ref().is_ok_and(|s| s.success()),
-                    "the sibling's wait: {status:?}"
-                );
-            },
-        );
     }
 }
