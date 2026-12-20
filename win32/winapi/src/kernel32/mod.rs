@@ -161,6 +161,8 @@ mod tests_cmdline_peb;
 #[cfg(test)]
 mod tests_cname;
 #[cfg(test)]
+mod tests_console_fixes;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpconv;
@@ -204,6 +206,8 @@ mod tests_handle_info;
 mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
+#[cfg(test)]
+mod tests_heap_validate;
 #[cfg(test)]
 mod tests_heapcreate;
 #[cfg(test)]
@@ -264,6 +268,8 @@ mod tests_share;
 mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startupinfo;
+#[cfg(test)]
+mod tests_suspend_own;
 #[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]

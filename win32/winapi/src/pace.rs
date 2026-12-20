@@ -127,9 +127,9 @@ pub fn before_peek(ctx: &mut Context) {
         return;
     }
     loop {
-        let timers = !crate::kernel32::in_critical_section();
+        let timers = !crate::hooks::in_critical_section();
         if timers {
-            crate::winmm::run_timers(ctx);
+            crate::hooks::run_timers(ctx);
         }
         let c = host::pace_refresh_count().unwrap_or(count);
         let now = host::host().time();
@@ -147,7 +147,7 @@ pub fn before_peek(ctx: &mut Context) {
         // Until the refresh, or the next timer callback's due time if that comes first (a timer
         // another thread sets meanwhile runs at the refresh, at most one refresh late).
         let due = timers
-            .then(|| crate::winmm::next_timer_in(now))
+            .then(|| crate::hooks::next_timer_in(now))
             .flatten()
             .map(|d| d.max(0) as u32);
         let step = due.map_or(MAX_WAIT_MS, |d| d.min(MAX_WAIT_MS));

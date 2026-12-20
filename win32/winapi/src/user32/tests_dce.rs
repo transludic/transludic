@@ -225,6 +225,42 @@ fn scroll_window_ex_invalidates_the_clip_area() {
     );
 }
 
+/// A right-to-left own DC mirrors across its window's current client area: Wine's
+/// set_visible_region (dlls/win32u/clipping.c) stores the resized window's vis_rect and redoes
+/// the transforms (DC_UpdateXforms; construct_window_to_viewport: eDx = vis width - 1 under
+/// LAYOUT_RTL), so after a resize the next GetDC maps x = 0 to the new client width - 1.
+#[test]
+fn rtl_own_dc_follows_a_resized_window() {
+    in_own_process(
+        concat!(module_path!(), "::rtl_own_dc_follows_a_resized_window"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let own = class(ctx, b"owndc_rtl\0", CS_OWNDC, 0);
+            let hwnd = create(ctx, own);
+            let hdc = GetDC(ctx, hwnd);
+            assert_eq!(gdi32::SetLayout(ctx, hdc, 1), 0); // LAYOUT_RTL
+            let x0 = |ctx: &mut Context| {
+                ctx.memory.write::<[i32; 2]>(RC, [0, 0]);
+                assert!(gdi32::LPtoDP(ctx, hdc, RC, 1));
+                ctx.memory.read::<[i32; 2]>(RC)[0]
+            };
+            let client_width = |ctx: &mut Context| {
+                assert!(GetClientRect(ctx, hwnd, Ptr::new(RC)));
+                ctx.memory.read::<[i32; 4]>(RC)[2]
+            };
+            let before = client_width(ctx);
+            assert_eq!(x0(ctx), before - 1);
+            ReleaseDC(ctx, hwnd, hdc);
+            assert!(MoveWindow(ctx, hwnd, 0, 0, 200, 100, false));
+            let after = client_width(ctx);
+            assert_ne!(after, before);
+            assert_eq!(GetDC(ctx, hwnd), hdc);
+            assert_eq!(x0(ctx), after - 1);
+        },
+    );
+}
+
 /// tools/wineprobe/gdi32_delete_selected.c wmf_and_cache_dc() (Wine 12): a pen and font
 /// selected into a DCX_NORESETATTRS cache DC and deleted stay alive after ReleaseDC (Wine keeps
 /// the disabled DC and its selcount), are still its selections when it is got again, and go when

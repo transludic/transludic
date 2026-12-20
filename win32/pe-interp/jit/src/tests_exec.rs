@@ -107,7 +107,8 @@ fn inits() -> Vec<Init> {
 /// `lowered`: the cases must lower every instruction (no fallback), so the test covers the
 /// front end rather than the interpreter's step.
 pub(crate) fn check(cases: Vec<(String, Asm)>, lowered: bool) {
-    check_mode(cases, lowered, true);
+    let serial = serial();
+    drop(check_mode(cases, lowered, true, &serial));
 }
 
 /// A test Context (1 MiB of guest memory) with the cases' code range registered.
@@ -115,7 +116,10 @@ pub(crate) fn test_ctx(n: u32) -> Context {
     set_enabled(true);
     assert!(CODE + n * SPAN <= DATA, "too many cases");
     add_code_range(CODE, CODE + n * SPAN, true);
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[])
+    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    // A TEB inside the data the runs fill (tests_dirflag's fs: cases): DATA + 0x80.
+    ctx.cpu.regs.fs_base = DATA + 0x80;
+    ctx
 }
 
 /// Assemble case `f` at `at` into ctx's memory.
@@ -131,9 +135,15 @@ pub(crate) fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
     }
 }
 
-/// `check`, compiling in place (`sync`) or through the compile queue.
-fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+/// `check`, compiling in place (`sync`) or through the compile queue. The caller holds the
+/// SERIAL lock (`_serial`) until it has dropped the returned Jit: Jit::drop retires its regions'
+/// records and frees its state slot, which other JIT tests must not see half done.
+fn check_mode(
+    cases: Vec<(String, Asm)>,
+    lowered: bool,
+    sync: bool,
+    _serial: &std::sync::MutexGuard<'static, ()>,
+) -> Jit {
     let n = cases.len() as u32;
     let mut ctx = test_ctx(n);
     let mut heads = Vec::new();
@@ -206,6 +216,7 @@ fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) {
             assert!(x.instrs > 0, "{name}: ran nothing");
         }
     }
+    j
 }
 
 pub(crate) fn case(
@@ -1017,7 +1028,8 @@ fn leave_66() {
 fn queue_runs() {
     let mut v = alu_cases(0);
     v.truncate(40);
-    check_mode(v, true, false);
+    let serial = serial();
+    drop(check_mode(v, true, false, &serial));
 }
 
 /// A loop: the region the queue tests compile.
@@ -1786,7 +1798,7 @@ fn bit_string_logged() {
 }
 
 /// movss in its three forms, the scalar arithmetic from registers and memory, the 128-bit
-/// moves, across blocks and around a fallback (mulps), with GPR code mixed in.
+/// moves, across blocks and around a fallback (divps), with GPR code mixed in.
 #[test]
 fn sse() {
     let v = vec![
@@ -1844,10 +1856,10 @@ fn sse() {
     let v = vec![case("around a fallback", |a| {
         a.movss(xmm0, dword_ptr(esi))?;
         a.addss(xmm1, xmm0)?;
-        a.mulps(xmm0, xmm1)?;
+        a.divps(xmm0, xmm1)?;
         a.addss(xmm0, xmm2)?;
         a.movaps(xmm1, xmm0)?;
-        a.mulps(xmm2, xmm1)?;
+        a.divps(xmm2, xmm1)?;
         a.movss(dword_ptr(edi), xmm2)?;
         a.ret()
     })];
@@ -1952,14 +1964,169 @@ fn vec_mmx() {
     check(v, true);
     let v = vec![case("vector around a fallback", |a| {
         a.movd(mm0, eax)?;
-        a.paddd(mm0, mm1)?;
+        a.pmullw(mm0, mm1)?;
         a.movd(ebx, mm0)?;
         a.movq(mm2, mm0)?;
-        a.paddd(mm2, mm2)?;
+        a.pmullw(mm2, mm2)?;
         a.movq(qword_ptr(edi), mm2)?;
         a.ret()
     })];
     check(v, false);
+}
+
+/// The packed forms (front.rs `packed_code`) lowered, against the interpreter: each op in its
+/// MMX and XMM forms, from a register, itself and memory (mm0-7 from VALS, xmm0-7 from FVALS,
+/// memory from VALS; m128 operands aligned).
+#[test]
+fn packed_lowered() {
+    let v = vec![
+        case("logic", |a| {
+            a.por(mm0, mm1)?;
+            a.por(mm2, qword_ptr(esi + 4))?;
+            a.por(xmm0, xmm1)?;
+            a.por(xmm2, xmmword_ptr(esi + 0x10))?;
+            a.pand(mm3, mm4)?;
+            a.pand(mm6, qword_ptr(esi + 8))?;
+            a.pand(xmm3, xmmword_ptr(esi))?;
+            a.pand(xmm7, xmm7)?;
+            a.pxor(mm5, mm5)?;
+            a.pxor(mm7, qword_ptr(esi + 0xc))?;
+            a.pxor(xmm4, xmm5)?;
+            a.pxor(xmm6, xmmword_ptr(esi + 0x20))?;
+            a.ret()
+        }),
+        case("add sub", |a| {
+            a.paddd(mm0, mm1)?;
+            a.paddd(mm2, qword_ptr(esi + 4))?;
+            a.paddd(xmm0, xmm1)?;
+            a.paddd(xmm1, xmmword_ptr(esi))?;
+            a.psubd(mm3, mm3)?;
+            a.psubd(mm4, mm5)?;
+            a.psubd(xmm2, xmmword_ptr(esi + 0x10))?;
+            a.paddw(mm5, mm6)?;
+            a.paddw(mm6, qword_ptr(esi + 0xa))?;
+            a.paddw(mm7, mm7)?;
+            a.paddw(xmm3, xmm4)?;
+            a.paddw(xmm4, xmmword_ptr(esi + 0x20))?;
+            a.psubw(mm1, mm0)?;
+            a.psubw(mm0, qword_ptr(esi + 0x12))?;
+            a.psubw(xmm5, xmm6)?;
+            a.psubw(xmm6, xmmword_ptr(esi + 0x30))?;
+            a.psubd(xmm7, xmm0)?;
+            a.ret()
+        }),
+        case("psubusw", |a| {
+            a.psubusw(mm0, mm1)?;
+            a.psubusw(mm2, mm2)?;
+            a.psubusw(mm3, qword_ptr(esi + 6))?;
+            a.psubusw(mm4, mm7)?;
+            a.psubusw(mm7, mm5)?;
+            a.psubusw(xmm0, xmm1)?;
+            a.psubusw(xmm2, xmmword_ptr(esi + 0x10))?;
+            a.psubusw(xmm3, xmm3)?;
+            a.psubusw(xmm4, xmm6)?;
+            a.ret()
+        }),
+        case("shift imm", |a| {
+            a.pslld(mm0, 0)?;
+            a.pslld(mm1, 1)?;
+            a.pslld(mm2, 16)?;
+            a.pslld(mm3, 31)?;
+            a.pslld(mm4, 32)?;
+            a.psrld(mm5, 5)?;
+            a.psrld(mm6, 255)?;
+            a.psrad(mm7, 31)?;
+            a.psrad(mm0, 32)?;
+            a.pslld(xmm0, 7)?;
+            a.pslld(xmm1, 32)?;
+            a.psrld(xmm2, 31)?;
+            a.psrld(xmm3, 33)?;
+            a.psrad(xmm4, 3)?;
+            a.psrad(xmm5, 200)?;
+            a.ret()
+        }),
+        case("shift count", |a| {
+            // Counts from registers (VALS pairs: small, 31 < n, high dword set) and from memory.
+            a.pslld(mm0, mm1)?;
+            a.psrld(mm2, mm3)?;
+            a.psrad(mm4, mm5)?;
+            a.pslld(xmm0, xmm1)?;
+            a.psrld(mm1, qword_ptr(esi))?;
+            a.psrad(xmm2, xmmword_ptr(esi + 0x10))?;
+            for (o, lo, hi) in [(0, 31u32, 0u32), (8, 32, 0), (0x10, 1, 1), (0x18, 4, 0)] {
+                a.mov(dword_ptr(edi + o), lo)?;
+                a.mov(dword_ptr(edi + o + 4), hi)?;
+            }
+            a.pslld(mm6, qword_ptr(edi))?;
+            a.pslld(mm7, qword_ptr(edi + 8))?;
+            a.psrld(mm6, qword_ptr(edi + 0x10))?;
+            a.psrad(mm3, qword_ptr(edi + 0x10))?;
+            a.psrad(mm7, qword_ptr(edi + 0x18))?;
+            a.pslld(xmm3, xmmword_ptr(edi))?;
+            a.psrld(xmm4, xmmword_ptr(edi + 0x10))?;
+            a.psrad(xmm5, xmmword_ptr(edi + 0x10))?;
+            a.psrld(xmm6, xmm6)?;
+            a.ret()
+        }),
+        case("unpack", |a| {
+            a.punpcklwd(mm0, mm1)?;
+            a.punpcklwd(mm2, dword_ptr(esi + 4))?;
+            a.punpcklwd(mm3, mm3)?;
+            a.punpcklwd(xmm0, xmm1)?;
+            a.punpcklwd(xmm1, xmmword_ptr(esi))?;
+            a.punpckhwd(mm4, mm5)?;
+            a.punpckhwd(mm5, qword_ptr(esi + 6))?;
+            a.punpckhwd(xmm2, xmm3)?;
+            a.punpckhwd(xmm3, xmmword_ptr(esi + 0x10))?;
+            a.punpckhwd(xmm7, xmm7)?;
+            a.punpckldq(mm6, mm7)?;
+            a.punpckldq(mm7, dword_ptr(esi + 8))?;
+            a.punpckldq(xmm4, xmm4)?;
+            a.punpckldq(xmm5, xmmword_ptr(esi + 0x20))?;
+            a.punpckhdq(mm1, mm2)?;
+            a.punpckhdq(mm0, qword_ptr(esi + 0x18))?;
+            a.punpckhdq(xmm6, xmm0)?;
+            a.punpckhdq(xmm0, xmmword_ptr(esi + 0x30))?;
+            a.ret()
+        }),
+        case("shufps", |a| {
+            a.shufps(xmm0, xmm1, 0x1b)?;
+            a.shufps(xmm2, xmm2, 0xe4)?;
+            a.shufps(xmm3, xmmword_ptr(esi), 0x4e)?;
+            a.shufps(xmm4, xmm5, 0)?;
+            a.shufps(xmm6, xmm7, 0xff)?;
+            a.shufps(xmm7, xmm6, 0x93)?;
+            a.ret()
+        }),
+        case("ps arith", |a| {
+            a.addps(xmm0, xmm1)?;
+            a.mulps(xmm2, xmm3)?;
+            a.subps(xmm4, xmmword_ptr(esi))?;
+            a.mulps(xmm5, xmm5)?;
+            a.addps(xmm6, xmmword_ptr(esi + 0x10))?;
+            a.mulps(xmm7, xmmword_ptr(esi + 0x20))?;
+            a.subps(xmm1, xmm6)?;
+            a.addps(xmm3, xmm3)?;
+            a.ret()
+        }),
+        case("packed chain", |a| {
+            a.movq(mm0, qword_ptr(esi))?;
+            a.punpcklwd(mm0, mm1)?;
+            a.paddw(mm0, mm2)?;
+            a.psubusw(mm0, mm3)?;
+            a.pslld(mm0, 2)?;
+            a.por(mm0, mm4)?;
+            a.movq(qword_ptr(edi), mm0)?;
+            a.movd(eax, mm0)?;
+            a.mulps(xmm0, xmm1)?;
+            a.shufps(xmm0, xmm0, 0x93)?;
+            a.addps(xmm0, xmm2)?;
+            a.movaps(xmmword_ptr(edi + 0x10), xmm0)?;
+            a.mov(ebx, dword_ptr(edi + 0x14))?;
+            a.ret()
+        }),
+    ];
+    check(v, true);
 }
 
 /// The host CPU's addss/subss/mulss on a (in xmm0) and b, as bits: the oracle for the NaN and
@@ -2140,4 +2307,232 @@ fn same_bytes_every_length_and_position() {
             }
         }
     }
+}
+
+// ---- Fallback predecode (Run::pre).
+
+/// Region `i`'s fallback predecodes made so far: (instruction, handler hint).
+fn predecoded(j: &Jit, i: usize) -> Vec<(iced_x86::Instruction, u8)> {
+    let run = &j.regions[i].as_ref().expect("a live region").run;
+    run.instrs
+        .iter()
+        .zip(run.pre.iter())
+        .filter_map(|(ins, p)| Some((*ins, p.get()?.hint())))
+        .collect()
+}
+
+/// Fallbacks step through a predecode and handler hint made at the instruction's first
+/// fallback and kept with the region: the later runs (every init after the first) take the
+/// hinted handler directly, and still match the interpreter's isa::step (diff_run) in each
+/// handler class: divide, SSE, string, misc, x87, MMX. (Not cpuid: the difftest's
+/// interpreter replay stops at it.) Each fallback learns the class of the handler that takes
+/// it in step's full order (interp_isa.rs step_class), so a hint learned wrong fails here even
+/// where the wrong handler would decline. movsd and cmpsd are the one place two handlers
+/// share mnemonics: string() takes them whatever their operands, so the SSE2 forms (any xmm
+/// operand) must stay with sse() and the string forms with string().
+#[test]
+fn fallback_predecode_hinted() {
+    use iced_x86::Mnemonic as M;
+    // isa::class (interp_isa.rs), which the runtime keeps private.
+    const DIVIDE: u8 = 2;
+    const SSE: u8 = 3;
+    const STRING: u8 = 5;
+    const MISC: u8 = 6;
+    const FPU: u8 = 7;
+    const MMX: u8 = 8;
+    // Per case, its fallbacks in order and the class step_class takes each with.
+    let want: &[&[(M, u8)]] = &[
+        &[(M::Div, DIVIDE)],
+        &[
+            (M::Rcpps, SSE),
+            (M::Sqrtps, SSE),
+            // SSE2 movsd is lowered (ir::Sd lanes): no fallback, so no class to learn.
+            (M::Cmpsd, SSE),
+            (M::Cmpsd, SSE),
+            (M::Cmpsd, SSE),
+        ],
+        &[(M::Bsr, MISC), (M::Bsf, MISC)],
+        &[
+            (M::Movsb, STRING),
+            (M::Stosb, STRING),
+            (M::Movsd, STRING),
+            (M::Cmpsd, STRING),
+            (M::Cmpsd, STRING),
+        ],
+        &[(M::Xadd, MISC), (M::Cmpxchg, MISC), (M::Bswap, MISC)],
+        // fld1 and fsqrt are lowered (X87::Un, fldz/fld1).
+        &[(M::Fprem, FPU)],
+        &[(M::Pmaddwd, MMX), (M::Psadbw, MMX), (M::Emms, MMX)],
+    ];
+    let v = vec![
+        case("divide", |a| {
+            a.or(ebx, 1i32)?;
+            a.xor(edx, edx)?;
+            a.div(ebx)?;
+            a.ret()
+        }),
+        case("sse", |a| {
+            a.rcpps(xmm0, xmm1)?;
+            a.sqrtps(xmm2, xmm3)?;
+            // SSE2 movsd: load, store, and xmm to xmm.
+            a.movsd_2(xmm4, qword_ptr(esi))?;
+            a.movsd_2(qword_ptr(esi + 0x10), xmm5)?;
+            a.movsd_2(xmm6, xmm7)?;
+            // SSE2 cmpsd: lt, neq with a register, le with memory.
+            a.cmpsd_3(xmm0, xmm2, 1)?;
+            a.cmpsd_3(xmm1, xmm3, 4)?;
+            a.cmpsd_3(xmm2, qword_ptr(esi + 0x18), 2)?;
+            a.ret()
+        }),
+        case("bit scans", |a| {
+            a.bsr(ecx, ebx)?;
+            a.bsf(edx, eax)?;
+            a.ret()
+        }),
+        case("string", |a| {
+            a.movsb()?;
+            a.stosb()?;
+            // String movsd and cmpsd, and repe cmpsd (ecx is 1..5).
+            a.movsd()?;
+            a.cmpsd()?;
+            a.repe().cmpsd()?;
+            a.ret()
+        }),
+        case("exchanges", |a| {
+            a.xadd(ecx, edx)?;
+            a.cmpxchg(ebx, ecx)?;
+            a.bswap(edx)?;
+            a.ret()
+        }),
+        case("x87", |a| {
+            a.fld(dword_ptr(esi))?;
+            a.fld1()?;
+            a.fprem()?;
+            a.fsqrt()?;
+            a.fstp(dword_ptr(esi + 8))?;
+            a.fstp(st0)?;
+            a.ret()
+        }),
+        case("mmx", |a| {
+            a.pmaddwd(mm0, mm1)?;
+            a.psadbw(mm2, mm3)?;
+            a.emms()?;
+            a.ret()
+        }),
+    ];
+    let names: Vec<String> = v.iter().map(|(n, _)| n.clone()).collect();
+    assert_eq!(names.len(), want.len());
+    // j is declared after the lock, so it drops first, still serialised.
+    let serial = serial();
+    let j = check_mode(v, false, true, &serial);
+    for (k, name) in names.iter().enumerate() {
+        let Some(&Ent::Done(i)) = j.map.get(&(CODE + k as u32 * SPAN)) else {
+            panic!("{name}: not compiled");
+        };
+        let pre = predecoded(&j, i);
+        assert!(!pre.is_empty(), "{name}: no fallback predecoded");
+        for (ins, _) in &pre {
+            assert!(
+                !front::supported(ins),
+                "{name}: {:?} predecoded but lowered",
+                ins.code()
+            );
+        }
+        let got: Vec<(M, u8)> = pre.iter().map(|(ins, h)| (ins.mnemonic(), *h)).collect();
+        assert_eq!(got, want[k], "{name}: fallbacks and the classes learned");
+    }
+}
+
+/// The predecode goes with the region: a fallback instruction patched after its predecode was
+/// made (bsf -> bsr) makes the region stale, and the region compiled again steps the new
+/// instruction (a predecode kept by address would run bsf again).
+#[test]
+fn fallback_predecode_dropped_with_code() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    put(
+        &mut ctx,
+        CODE,
+        "bit scan",
+        &(Box::new(|a: &mut CodeAssembler| {
+            a.mov(ebx, 0x12i32)?; // BB imm32: 0..5
+            a.bsf(ecx, ebx)?; // 0F BC CB: 5..8
+            a.ret()
+        }) as Asm),
+    );
+    assert_eq!(ctx.memory.read::<u8>(CODE + 6), 0xBC);
+    hook_jit(&ctx, 1);
+    let mnemonics = || {
+        with_jit(|j| match j.map.get(&CODE) {
+            Some(&Ent::Done(i)) => predecoded(j, i)
+                .into_iter()
+                .map(|(ins, h)| (ins.mnemonic(), h != 0))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+    };
+    assert!(hook_until_run(&mut ctx), "never ran");
+    assert_eq!(ctx.cpu.regs.ecx, 1, "bsf");
+    assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsf, true)]);
+    ctx.memory.write::<u8>(CODE + 6, 0xBD);
+    assert!(hook_until_run(&mut ctx), "never ran after the patch");
+    assert_eq!(ctx.cpu.regs.ecx, 4, "bsr: the old predecode ran");
+    assert_eq!(mnemonics(), [(iced_x86::Mnemonic::Bsr, true)]);
+    thread_gone();
+}
+
+// ---- The entry code check (`flat_same`).
+
+/// `flat_same` on `flat_code` decides as `code_same`: every range compared, a change in any
+/// one (first byte, last byte, a range of one byte) seen, ranges reaching past guest memory
+/// refused, and no ranges at all the same.
+#[test]
+fn flat_same_is_code_same() {
+    use crate::{code_same, flat_code, flat_same};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = test_ctx(1);
+    for a in 0..0x200u32 {
+        ctx.memory.write::<u8>(CODE + a, (a * 7 + 3) as u8);
+    }
+    let size = ctx.memory.bytes.len() as u32;
+    let take = |ctx: &Context, a: u32, n: u32| -> (u32, Box<[u8]>) {
+        (a, (0..n).map(|o| ctx.memory.read::<u8>(a + o)).collect())
+    };
+    let shapes: Vec<Vec<(u32, u32)>> = vec![
+        vec![],
+        vec![(CODE, 1)],
+        vec![(CODE, 5), (CODE + 0x20, 70), (CODE + 0x100, 16)],
+        vec![
+            (CODE + 3, 33),
+            (CODE + 0x40, 7),
+            (CODE + 0x60, 1),
+            (CODE + 0x80, 200),
+        ],
+    ];
+    for ranges in &shapes {
+        let code: Vec<_> = ranges.iter().map(|&(a, n)| take(&ctx, a, n)).collect();
+        let flat = flat_code(&code);
+        assert!(flat_same(&ctx, &flat), "{ranges:x?}: unchanged");
+        for &(a, n) in ranges {
+            for at in [a, a + n / 2, a + n - 1] {
+                let b = ctx.memory.read::<u8>(at);
+                ctx.memory.write::<u8>(at, b ^ 0x40);
+                assert!(!code_same(&ctx, &code), "{ranges:x?} @{at:#x}");
+                assert!(
+                    !flat_same(&ctx, &flat),
+                    "{ranges:x?} @{at:#x}: change unseen"
+                );
+                ctx.memory.write::<u8>(at, b);
+                assert!(flat_same(&ctx, &flat), "{ranges:x?} @{at:#x}: restored");
+            }
+        }
+    }
+    // Past guest memory's end: refused, as code_same refuses it.
+    let past: Vec<(u32, Box<[u8]>)> =
+        vec![(CODE, vec![0u8; 4].into()), (size - 2, vec![0u8; 4].into())];
+    assert!(!code_same(&ctx, &past));
+    assert!(!flat_same(&ctx, &flat_code(&past)));
+    // A truncated buffer is never "the same".
+    let flat = flat_code(&[take(&ctx, CODE, 16)]);
+    assert!(!flat_same(&ctx, &flat[..flat.len() - 1]));
 }

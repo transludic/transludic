@@ -36,4 +36,7 @@ jit-perfmap = ["jit", "theseus-jit/perfmap"]
 
 # As the root manifest's, so a shared target directory reuses its dependencies' builds.
 [profile.release]
+# Thin LTO (deusex-web traces/crate-split-map.md §9, LTO A/B): JIT kernels -8% cycles, translated
+# HBM -2% instructions, and a one-line-edit release rebuild of pe-interp faster, not slower.
+lto = "thin"
 debug = true

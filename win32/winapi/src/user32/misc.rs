@@ -149,14 +149,7 @@ pub fn CreateCursor(
     _pvXORPlane: Ptr<u8>,
 ) -> HCURSOR {
     crate::faked::faked!("user32", "CreateCursor: a handle whose cursor isn't drawn");
-    new_cursor_handle()
-}
-
-/// A new HCURSOR/HICON (one kind of object in Windows) for CreateCursor and CreateIcon. (Above
-/// LoadCursorA's and LoadIconA's 0xc_0000 | id range.)
-fn new_cursor_handle() -> u32 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    0xd_0000 | (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff)
+    super::cursoricon::new_cursor_handle()
 }
 
 /// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of a mask and color bitmap
@@ -174,53 +167,7 @@ pub fn CreateIcon(
     _lpbXORbits: u32,
 ) -> u32 {
     crate::faked::faked!("user32", "CreateIcon: a handle whose icon isn't drawn");
-    new_cursor_handle()
-}
-
-/// Wine: dlls/user32/mdi.c CreateMDIWindowA is CreateWindowExA(WS_EX_MDICHILD, ...), and
-/// dlls/user32/win.c WIN_CreateWindowEx returns NULL when the parent isn't an MDI client. There
-/// is no MDICLIENT class here, so no parent is one: NULL (faked, Wine's result for such a parent).
-#[win32_derive::dllexport]
-pub fn CreateMDIWindowA(
-    _ctx: &mut Context,
-    _lpClassName: u32,
-    _lpWindowName: u32,
-    _dwStyle: u32,
-    _X: i32,
-    _Y: i32,
-    _nWidth: i32,
-    _nHeight: i32,
-    _hWndParent: u32,
-    _hInstance: u32,
-    _lParam: u32,
-) -> u32 {
-    crate::faked::faked!(
-        "user32",
-        "CreateMDIWindowA: no MDICLIENT class, so no MDI child (NULL)"
-    );
-    0
-}
-
-/// Wine: dlls/user32/mdi.c CreateMDIWindowW, as CreateMDIWindowA (NULL here: no MDI client).
-#[win32_derive::dllexport]
-pub fn CreateMDIWindowW(
-    _ctx: &mut Context,
-    _lpClassName: u32,
-    _lpWindowName: u32,
-    _dwStyle: u32,
-    _X: i32,
-    _Y: i32,
-    _nWidth: i32,
-    _nHeight: i32,
-    _hWndParent: u32,
-    _hInstance: u32,
-    _lParam: u32,
-) -> u32 {
-    crate::faked::faked!(
-        "user32",
-        "CreateMDIWindowW: no MDICLIENT class, so no MDI child (NULL)"
-    );
-    0
+    super::cursoricon::new_cursor_handle()
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA
@@ -1099,31 +1046,6 @@ pub fn TrackPopupMenuEx(
     _lptpm: u32,
 ) -> u32 {
     super::menu::track_popup_menu(ctx, hMenu, uFlags, hWnd.to_raw())
-}
-
-#[win32_derive::dllexport]
-pub fn DefMDIChildProcA(
-    ctx: &mut Context,
-    hWnd: HWND,
-    msg: Result<WM, u32>,
-    wParam: u32,
-    lParam: u32,
-) -> u32 {
-    // Wine: dlls/user32/mdi.c DefMDIChildProcA ends in DefWindowProcA: an ANSI child's text
-    // messages are ANSI (issue 1016: it went to DefWindowProcW, WM_GETTEXT wrote UTF-16 into
-    // an ANSI buffer).
-    super::DefWindowProcA(ctx, hWnd, msg, wParam, lParam)
-}
-
-#[win32_derive::dllexport]
-pub fn DefMDIChildProcW(
-    ctx: &mut Context,
-    hWnd: HWND,
-    msg: Result<WM, u32>,
-    wParam: u32,
-    lParam: u32,
-) -> u32 {
-    DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
 }
 
 /// Wine: dlls/user32/tests/wsprintf.c wsprintfATest and wsprintfWTest (their single-byte code

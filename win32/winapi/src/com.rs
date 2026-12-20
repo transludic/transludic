@@ -3,8 +3,6 @@
 
 use runtime::Context;
 
-use crate::kernel32;
-
 /// A COM interface's method names in vtable order (`VTABLE_ENTRIES`), and the same qualified
 /// with the interface (`EXPORTS`, "IDirectSound::QueryInterface"): the names the methods'
 /// addresses are registered under in a program translated whole (see `new_object`).
@@ -32,7 +30,7 @@ pub fn can_make(dll: &str, vtable: u32, methods: &[&str]) -> bool {
     vtable != 0
         || methods
             .iter()
-            .all(|m| kernel32::lookup_export(dll, m).is_some())
+            .all(|m| crate::hooks::lookup_export(dll, m).is_some())
 }
 
 /// REGDB_E_CLASSNOTREG: what CoCreateInstance returns for a class it can't make.
@@ -75,18 +73,16 @@ pub fn try_new_object(
 /// objects (so the layout has it); a path that isn't (CoCreateInstance) uses `try_new_object`.
 pub fn new_object(ctx: &mut Context, dll: &str, vtable: &mut u32, methods: &[&str]) -> u32 {
     if *vtable == 0 {
-        let addr = kernel32::lock()
-            .process_heap
-            .alloc(&mut ctx.memory, 4 * methods.len() as u32);
+        let addr = crate::hooks::process_heap_alloc(&mut ctx.memory, 4 * methods.len() as u32);
         for (i, name) in methods.iter().enumerate() {
-            let method = kernel32::lookup_export(dll, name).unwrap_or_else(|| {
+            let method = crate::hooks::lookup_export(dll, name).unwrap_or_else(|| {
                 panic!("{dll}: no address for {name}; add \"dynamic {dll}\" to the layout")
             });
             ctx.memory.write::<u32>(addr + 4 * i as u32, method);
         }
         *vtable = addr;
     }
-    let addr = kernel32::lock().process_heap.alloc(&mut ctx.memory, 4);
+    let addr = crate::hooks::process_heap_alloc(&mut ctx.memory, 4);
     ctx.memory.write(addr, *vtable);
     addr
 }

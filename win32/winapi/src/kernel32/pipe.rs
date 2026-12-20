@@ -34,6 +34,13 @@ pub struct PipeEnd {
     pub(super) refs: u32,
 }
 
+impl PipeEnd {
+    /// Whether this is the pipe's write end (CreatePipe's hWritePipe).
+    pub(super) fn is_write_end(&self) -> bool {
+        self.write
+    }
+}
+
 fn guard(buf: &Mutex<PipeBuf>) -> std::sync::MutexGuard<'_, PipeBuf> {
     buf.lock().unwrap_or_else(|e| e.into_inner())
 }

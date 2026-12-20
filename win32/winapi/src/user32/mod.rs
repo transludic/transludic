@@ -21,6 +21,8 @@ pub(crate) mod dce;
 #[cfg(test)]
 mod tests_dce;
 #[cfg(test)]
+mod tests_dce_layout;
+#[cfg(test)]
 mod tests_dce_review;
 pub use dce::*;
 mod dde;
@@ -53,6 +55,7 @@ mod tests_registry_mode;
 mod window_tree_tests;
 pub use mfc::*;
 pub use rawinput::*;
+mod cursoricon;
 #[cfg(test)]
 mod fillrect_tests;
 pub(crate) mod guestmem;
@@ -68,6 +71,7 @@ mod legacy;
 mod listbox;
 #[cfg(test)]
 mod loadstring_tests;
+mod mdi;
 mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
@@ -85,6 +89,7 @@ mod menu_tests;
 mod menu_track_tests;
 mod menubar;
 mod message;
+pub use cursoricon::*;
 mod misc;
 #[cfg(test)]
 mod monitorinfo_tests;
@@ -101,6 +106,7 @@ mod resource;
 pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
+mod sent;
 #[cfg(test)]
 mod tests_activate_owned;
 #[cfg(test)]
@@ -133,6 +139,8 @@ mod tests_create_styles;
 mod tests_cursor_info;
 #[cfg(test)]
 mod tests_cursor_thread;
+#[cfg(test)]
+mod tests_cursoricon;
 #[cfg(test)]
 mod tests_default_screen;
 #[cfg(test)]
@@ -174,6 +182,8 @@ mod tests_listbox;
 #[cfg(test)]
 mod tests_load_keyboard_layout;
 #[cfg(test)]
+mod tests_mdi;
+#[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
@@ -202,6 +212,10 @@ mod tests_retro_minor;
 #[cfg(test)]
 mod tests_screen_coords;
 #[cfg(test)]
+mod tests_sendmessage;
+#[cfg(test)]
+mod tests_sendmessage_cleanup;
+#[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
 mod tests_set_parent;
@@ -221,6 +235,8 @@ mod tests_thread_quit;
 mod tests_to_ascii;
 #[cfg(test)]
 mod tests_translate_time;
+#[cfg(test)]
+mod tests_unimpl_constants;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
@@ -281,6 +297,7 @@ pub use extra::*;
 pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;
+pub use mdi::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;
@@ -288,6 +305,7 @@ pub use msgbox_ex::*;
 pub use oem::*;
 pub use rect::*;
 pub use resource::*;
+pub use sent::*;
 pub use text::*;
 pub use window::*;
 pub use window_rgn::*;

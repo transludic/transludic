@@ -2134,13 +2134,19 @@ mod tests {
         );
         // An implemented function.
         assert_eq!(winapi::export_kind("kernel32::GetLastError"), Some(NONE));
-        assert!(winapi::stub_exports().count() > 50);
+        // The stub set shrinks as stubs get implemented (issue 2438: the k32console + u32icon batch took it
+        // to 50 and failed a fixed "> 50"), so check membership, not a count of our own data.
+        let stubs = winapi::stub_exports().count();
+        assert!(stubs > 0);
+        assert!(winapi::stub_exports().any(|(k, _)| k == "kernel32::RtlCaptureContext"));
+        assert!(!winapi::stub_exports().any(|(k, _)| k == "kernel32::GetLastError"));
         let mut have: HashSet<String> = winapi::EXPORT_KINDS
             .iter()
             .map(|(k, _)| k.to_string())
             .collect();
         let n = remove_stubs(&mut have);
-        assert!(n > 50);
+        // EXPORT_KINDS keys are unique, so every whole stub is removed once.
+        assert_eq!(n, stubs);
         assert!(!have.contains("kernel32::RtlCaptureContext"));
         assert!(have.contains("kernel32::GetLastError"));
         // Sorted, for export_kind's binary search.

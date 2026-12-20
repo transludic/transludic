@@ -36,6 +36,8 @@ mod tests_defaults;
 #[cfg(test)]
 mod tests_diffwin;
 #[cfg(test)]
+mod tests_dirflag;
+#[cfg(test)]
 mod tests_exec;
 #[cfg(test)]
 mod tests_ext;
@@ -46,13 +48,19 @@ mod tests_hwrev;
 #[cfg(test)]
 mod tests_ir;
 #[cfg(test)]
+mod tests_lowered2;
+#[cfg(test)]
+mod tests_lowered3;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
 #[cfg(test)]
 mod tests_x87;
+#[cfg(test)]
+mod tests_x87nan;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -61,8 +69,8 @@ use std::time::Instant;
 use iced_x86::{Instruction, InstructionInfoFactory, OpAccess, Register};
 use runtime::Context;
 use runtime::interp_api::{
-    BlockExit, Flow, accepts, back_edges, edges_to_spin, resume, resumed, set_block_hook,
-    set_thread_exit_hook, step_instr, translated_at,
+    BlockExit, Flow, Predecoded, accepts, back_edges, edges_to_spin, resume, resumed,
+    set_block_hook, set_thread_exit_hook, step_instr, translated_at,
 };
 use wasmtime::{
     Caller, Config, Engine, Extern, Func, Instance, LinearMemory, Memory, MemoryCreator,
@@ -93,6 +101,9 @@ struct Slots {
     next: u32,
     free: Vec<u32>,
 }
+
+// ir::S_FS is Regs::fs_base's own offset (tc's state struct is the CPU itself).
+const _: () = assert!(std::mem::offset_of!(runtime::Regs, fs_base) == ir::S_FS as usize);
 
 impl Slots {
     const fn new() -> Slots {
@@ -133,8 +144,16 @@ struct Rec {
     blocks: u32,
     instrs_static: u32,
     stats: front::Stats,
-    execs: Arc<AtomicU64>,
-    instrs: Arc<AtomicU64>,
+    counts: Arc<Counts>,
+}
+
+/// A region's executions and the guest instructions they ran, shared by its `Compiled` (which
+/// counts) and its `Rec` (the report). One allocation: `exec` bumps both at each entry, and as
+/// two Arcs they were two cache misses there.
+#[derive(Default)]
+struct Counts {
+    execs: AtomicU64,
+    instrs: AtomicU64,
 }
 
 static RECS: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
@@ -159,10 +178,10 @@ static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static COMPILE_FAILS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_DECLINES: AtomicU64 = AtomicU64::new(0);
 
-/// Take region `execs`' record out of RECS, its numbers into RETIRED.
-fn retire_rec(execs: &Arc<AtomicU64>) {
+/// Take the record whose counts are `counts` out of RECS, its numbers into RETIRED.
+fn retire_rec(counts: &Arc<Counts>) {
     let mut recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(k) = recs.iter().position(|r| Arc::ptr_eq(&r.execs, execs)) else {
+    let Some(k) = recs.iter().position(|r| Arc::ptr_eq(&r.counts, counts)) else {
         return;
     };
     let r = recs.swap_remove(k);
@@ -175,8 +194,8 @@ fn retire_rec(execs: &Arc<AtomicU64>) {
     t.2.fallbacks += r.stats.fallbacks;
     t.2.ops += r.stats.ops;
     t.2.xmm |= r.stats.xmm;
-    t.3 += r.execs.load(Relaxed);
-    t.4 += r.instrs.load(Relaxed);
+    t.3 += r.counts.execs.load(Relaxed);
+    t.4 += r.counts.instrs.load(Relaxed);
 }
 static COMPILES: AtomicU64 = AtomicU64::new(0);
 static MODULES: AtomicU64 = AtomicU64::new(0);
@@ -399,8 +418,11 @@ type Window = [u8; 16];
 struct HostData {
     ctx: *mut Context,
     slot: *mut u8,
-    /// The running region's (fallbacks step its instructions and check its code).
-    run: Arc<Run>,
+    /// The running region's (fallbacks step its instructions and check its code). Set by
+    /// `exec` for the call: valid while the region runs, as the Jit is borrowed then and nothing
+    /// retires a region (null before the first). A pointer, not an Arc clone: the clone and the
+    /// old one's drop (two locked ops) were 40% of `exec` on HBM.
+    run: *const Run,
     /// Builtins that ran guest code while an `ext` ran them (the JIT was busy, so that code
     /// was interpreted): `ext` declines them from then on, leaving the jump to the host.
     calls_back: std::collections::HashSet<u32>,
@@ -424,18 +446,47 @@ struct Run {
     code: Vec<(u32, Box<[u8]>)>,
     /// Per instruction: it may write memory (a fallback that does checks the code after it).
     writes: Vec<bool>,
+    /// Per instruction, made at its first fallback: its predecode and handler hint, so a
+    /// fallback doesn't redo `Pre::new` and the handler search each time (they were 9% of
+    /// HBM's guest thread). They go with the region: changed code is a new region.
+    pre: Box<[OnceCell<Box<Predecoded>>]>,
+}
+
+impl Run {
+    fn new(instrs: Vec<Instruction>, code: Vec<(u32, Box<[u8]>)>, writes: Vec<bool>) -> Run {
+        let pre = instrs.iter().map(|_| OnceCell::new()).collect();
+        Run {
+            instrs,
+            code,
+            writes,
+            pre,
+        }
+    }
+
+    /// Step instruction `k` as `step_instr` would.
+    fn step(&self, ctx: &mut Context, k: usize, ins: &Instruction) -> Flow {
+        match self.pre.get(k) {
+            Some(p) => p
+                .get_or_init(|| Box::new(Predecoded::new(ins)))
+                .step(ctx, ins),
+            None => step_instr(ctx, ins),
+        }
+    }
 }
 
 struct Compiled {
     pc: u32,
     func: TypedFunc<i32, i32>,
     run: Arc<Run>,
+    /// `run.code` in one allocation (`flat_code`) for `same_code` at each entry: there the
+    /// hops to the Run, its code vector and each range's bytes were cache misses (a third of
+    /// same_code on HBM, 125 cycles per entry).
+    check: Box<[u8]>,
     frames: Vec<Vec<u32>>,
     replayable: bool,
     /// front::Stats::xmm.
     xmm: u32,
-    execs: Arc<AtomicU64>,
-    count: Arc<AtomicU64>,
+    counts: Arc<Counts>,
     /// Its module (`Jit::mods`) and export index there.
     module: u64,
     export: u32,
@@ -613,7 +664,7 @@ fn thread_gone() {
 impl Drop for Jit {
     fn drop(&mut self) {
         for r in self.regions.iter().flatten() {
-            retire_rec(&r.execs);
+            retire_rec(&r.counts);
         }
         let given = GIVEN
             .try_with(|g| g.get() == Some(self.slot) && g.take().is_some())
@@ -634,11 +685,7 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
         HostData {
             ctx: std::ptr::null_mut(),
             slot,
-            run: Arc::new(Run {
-                instrs: Vec::new(),
-                code: Vec::new(),
-                writes: Vec::new(),
-            }),
+            run: std::ptr::null(),
             calls_back: Default::default(),
             ext_cache: [(0, EXT_EMPTY); EXT_CACHE],
             stop: None,
@@ -662,6 +709,39 @@ fn new_store(engine: &Engine, slot: *mut u8) -> (Store<HostData>, Memory, Func, 
 }
 
 /// Whether guest memory still holds `code` (address, bytes).
+/// `code` as one buffer for `flat_same`: per range, its address and length (u32 LE each), then
+/// its bytes.
+fn flat_code(code: &[(u32, Box<[u8]>)]) -> Box<[u8]> {
+    let mut f = Vec::with_capacity(code.iter().map(|(_, b)| 8 + b.len()).sum());
+    for (a, b) in code {
+        f.extend_from_slice(&a.to_le_bytes());
+        f.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        f.extend_from_slice(b);
+    }
+    f.into_boxed_slice()
+}
+
+/// `code_same` on `flat_code(code)`.
+fn flat_same(ctx: &Context, mut f: &[u8]) -> bool {
+    while let Some((h, rest)) = f.split_first_chunk::<8>() {
+        let a = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+        let n = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+        let Some((b, rest)) = rest.split_at_checked(n) else {
+            return false;
+        };
+        let at = runtime::fold(a) as usize;
+        let same = at
+            .checked_add(n)
+            .and_then(|end| ctx.memory.bytes.get(at..end))
+            .is_some_and(|have| same_bytes(have, b));
+        if !same {
+            return false;
+        }
+        f = rest;
+    }
+    f.is_empty()
+}
+
 fn code_same(ctx: &Context, code: &[(u32, Box<[u8]>)]) -> bool {
     code.iter().all(|(a, b)| {
         let at = runtime::fold(*a) as usize;
@@ -1141,31 +1221,25 @@ impl Jit {
                     continue;
                 }
             };
-            let execs = Arc::new(AtomicU64::new(0));
-            let count = Arc::new(AtomicU64::new(0));
+            let counts = Arc::new(Counts::default());
             RECS.lock().unwrap_or_else(|e| e.into_inner()).push(Rec {
                 pc: r.pc,
                 blocks: r.blocks,
                 instrs_static: r.instrs.len() as u32,
                 stats: r.stats,
-                execs: execs.clone(),
-                instrs: count.clone(),
+                counts: counts.clone(),
             });
             let replayable = r.instrs.iter().all(replayable);
             let writes = r.instrs.iter().map(|i| may_write(&mut info, i)).collect();
             let c = Compiled {
                 pc: r.pc,
                 func,
-                run: Arc::new(Run {
-                    instrs: r.instrs,
-                    code: r.code,
-                    writes,
-                }),
+                check: flat_code(&r.code),
+                run: Arc::new(Run::new(r.instrs, r.code, writes)),
                 frames: r.frames,
                 replayable,
                 xmm: r.stats.xmm,
-                execs,
-                count,
+                counts,
                 module: id,
                 export: k as u32,
             };
@@ -1211,7 +1285,7 @@ impl Jit {
             return;
         };
         self.free.push(i);
-        retire_rec(&r.execs);
+        retire_rec(&r.counts);
         if let Some(m) = self.mods.get_mut(&r.module) {
             m.1 = m.1.saturating_sub(1);
             if m.1 == 0 {
@@ -1265,7 +1339,7 @@ impl Jit {
         for i in lost {
             if let Some(r) = self.regions.get_mut(i).and_then(Option::take) {
                 self.free.push(i);
-                retire_rec(&r.execs);
+                retire_rec(&r.counts);
                 self.map.insert(r.pc, Ent::Never);
                 self.fast[fast_slot(r.pc)] = (r.pc, u32::MAX);
                 self.mods.remove(&r.module);
@@ -1355,7 +1429,7 @@ impl Jit {
         self.regions
             .get(i)
             .and_then(Option::as_ref)
-            .is_some_and(|r| code_same(ctx, &r.run.code))
+            .is_some_and(|r| flat_same(ctx, &r.check))
     }
 
     /// Run region `i` on ctx: the exit, and the inline frame it left from.
@@ -1364,6 +1438,7 @@ impl Jit {
         unsafe {
             std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
             (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+            (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         }
         // The poll countdown (wasm.rs reads it from S_POLL): POLL back edges, or fewer when the
         // thread's back-edge count reaches a spin wait's sooner, so the region's poll exit is
@@ -1375,7 +1450,7 @@ impl Jit {
         let d = self.store.data_mut();
         d.ctx = ctx;
         d.xmm = r.xmm;
-        d.run = r.run.clone();
+        d.run = Arc::as_ptr(&r.run);
         d.stop = None;
         // Back to the region before (0) when the call returns or unwinds.
         let region = runtime::jit_region::enter(r.pc);
@@ -1412,8 +1487,10 @@ impl Jit {
             back_edges(taken);
         }
         self.back = taken;
-        r.execs.store(r.execs.load(Relaxed) + 1, Relaxed);
-        r.count.store(r.count.load(Relaxed) + count as u64, Relaxed);
+        let c = &r.counts;
+        c.execs.store(c.execs.load(Relaxed) + 1, Relaxed);
+        c.instrs
+            .store(c.instrs.load(Relaxed) + count as u64, Relaxed);
         let (at, next, flow) = match kind {
             ir::EXIT_NEXT => (at, res, Flow::Next),
             ir::EXIT_JUMP => (at, 0, Flow::Jump(res)),
@@ -1443,13 +1520,14 @@ impl Jit {
 
 /// The vector registers in `mask` (front::Stats::xmm: bit r xmm r, bit 8 + r mm r) from ctx
 /// into the state struct (ir::S_XMM, ir::S_MM); with front::X87_USED, the x87 stack and control
-/// word (ir::S_FTOP, ir::S_ST, ir::S_FCW).
+/// word and condition codes (ir::S_FTOP, ir::S_ST, ir::S_FCW, ir::S_FCC).
 fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
     if mask & front::X87_USED != 0 {
         let fpu = &ctx.cpu.fpu;
         unsafe {
             (slot.add(ir::S_FTOP as usize) as *mut u32).write(fpu.st_top as u32);
             (slot.add(ir::S_FCW as usize) as *mut u32).write(fpu.control as u32);
+            (slot.add(ir::S_FCC as usize) as *mut u32).write(fpu.cc as u32);
             for (k, v) in fpu.st.iter().enumerate() {
                 (slot.add(ir::S_ST as usize + 8 * k) as *mut u64).write_unaligned(v.to_bits());
             }
@@ -1480,6 +1558,7 @@ fn xmm_out(slot: *const u8, ctx: &mut Context, mask: u32) {
             // The region keeps it in 0..=8 (ir::X87).
             fpu.st_top = ((slot.add(ir::S_FTOP as usize) as *const u32).read() as usize).min(8);
             fpu.control = (slot.add(ir::S_FCW as usize) as *const u32).read() as u16;
+            fpu.cc = (slot.add(ir::S_FCC as usize) as *const u32).read() as u16;
             for (k, v) in fpu.st.iter_mut().enumerate() {
                 *v = f64::from_bits(
                     (slot.add(ir::S_ST as usize + 8 * k) as *const u64).read_unaligned(),
@@ -1533,7 +1612,9 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
             runtime::Flags::from_bits_retain((slot.add(ir::S_FLAGS as usize) as *const u32).read());
     }
     xmm_out(slot, ctx, d.xmm);
-    let Some(ins) = d.run.instrs.get(k as usize).copied() else {
+    // SAFETY: set by `exec`, which is running this region (HostData::run).
+    let run = unsafe { &*d.run };
+    let Some(ins) = run.instrs.get(k as usize).copied() else {
         panic!("JIT: fallback {k} out of range");
     };
     if let Some(c) = FALLBACK_BY.get(ins.mnemonic() as usize) {
@@ -1544,19 +1625,20 @@ fn fallback(mut caller: Caller<'_, HostData>, k: i32) -> i32 {
     }
     // Whether it may write the region's code, from the registers before it runs: Some(false)
     // decided (its one memory operand is outside), else the code is compared after.
-    let near = if d.run.writes.get(k as usize).copied().unwrap_or(true) {
-        write_hits(ctx, &ins, &d.run.code)
+    let near = if run.writes.get(k as usize).copied().unwrap_or(true) {
+        write_hits(ctx, &ins, &run.code)
     } else {
         Some(false)
     };
-    let flow = step_instr(ctx, &ins);
+    let flow = run.step(ctx, k as usize, &ins);
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
     }
     xmm_in(ctx, slot, d.xmm);
     // A write into the region's own code: leave at the next instruction (front.rs EXIT_SMC).
-    let smc = matches!(flow, Flow::Next) && near != Some(false) && !code_same(ctx, &d.run.code);
+    let smc = matches!(flow, Flow::Next) && near != Some(false) && !code_same(ctx, &run.code);
     match flow {
         Flow::Next if !smc => 0,
         Flow::Next => {
@@ -1616,6 +1698,7 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     unsafe {
         std::ptr::copy_nonoverlapping(&ctx.cpu.regs as *const _ as *const u8, slot, 32);
         (slot.add(ir::S_FLAGS as usize) as *mut u32).write(ctx.cpu.flags.bits());
+        (slot.add(ir::S_FS as usize) as *mut u32).write(ctx.cpu.regs.fs_base);
         (slot.add(ir::S_RES as usize) as *mut u32).write(r);
     }
     xmm_in(ctx, slot, d.xmm);
@@ -1625,14 +1708,15 @@ fn ext(mut caller: Caller<'_, HostData>, target: i32) -> i32 {
     let skip = kind == EXT_NO_WRITE
         && !ran_guest
         && runtime::yields() == yields
-        && !d.run.code.iter().any(|(a, b)| {
+        // SAFETY: set by `exec`, which is running this region (HostData::run).
+        && !unsafe { &*d.run }.code.iter().any(|(a, b)| {
             ret_slot < a.wrapping_add(b.len() as u32) && *a < ret_slot.wrapping_add(4)
         });
     if skip && EXT_VERIFY.load(Relaxed) == 0 {
         bump(&EXT_SKIPS);
         return 1;
     }
-    if code_same(ctx, &d.run.code) {
+    if code_same(ctx, &unsafe { &*d.run }.code) {
         1
     } else {
         if skip {
@@ -1947,7 +2031,7 @@ fn diff_run(j: &mut Jit, ctx: &mut Context, i: usize) -> ((BlockExit, u32), Vec<
     let jmm = mm_regs(&ctx.cpu.mmx);
     let fpu_key = |c: &Context| {
         let f = &c.cpu.fpu;
-        (f.st_top, f.st.map(f64::to_bits), f.control)
+        (f.st_top, f.st.map(f64::to_bits), f.control, f.cc)
     };
     let jfpu = fpu_key(ctx);
     let jvals: Vec<Window> = jlog.iter().map(|(a, _)| read_window(ctx, *a)).collect();
@@ -2093,8 +2177,8 @@ extern "C" fn report() {
     let ret = *RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let (mut execs, mut instrs) = (ret.3, ret.4);
     for r in recs.iter() {
-        execs += r.execs.load(Relaxed);
-        instrs += r.instrs.load(Relaxed);
+        execs += r.counts.execs.load(Relaxed);
+        instrs += r.counts.instrs.load(Relaxed);
     }
     let n = COMPILES.load(Relaxed).max(1);
     let (lo, mo, ins) = (
@@ -2166,7 +2250,7 @@ extern "C" fn report() {
     by.sort_unstable_by(|a, b| b.cmp(a));
     let top: Vec<String> = by
         .iter()
-        .take(16)
+        .take(40)
         .map(|(n, m)| format!("{m:?} {n}"))
         .collect();
     eprintln!("jit: fallbacks by mnemonic: {}", top.join(", "));
@@ -2206,14 +2290,14 @@ extern "C" fn report() {
     );
     if let Some(path) = envvar::var_os("THESEUS_JIT_DUMP") {
         let mut v: Vec<&Rec> = recs.iter().collect();
-        v.sort_by_key(|r| std::cmp::Reverse(r.instrs.load(Relaxed)));
+        v.sort_by_key(|r| std::cmp::Reverse(r.counts.instrs.load(Relaxed)));
         let mut s = String::new();
         for r in v {
             s += &format!(
                 "{:#x} execs={} instrs={} blocks={} n={} lowered={} fallbacks={} ops={}\n",
                 r.pc,
-                r.execs.load(Relaxed),
-                r.instrs.load(Relaxed),
+                r.counts.execs.load(Relaxed),
+                r.counts.instrs.load(Relaxed),
                 r.blocks,
                 r.instrs_static,
                 r.stats.lowered,

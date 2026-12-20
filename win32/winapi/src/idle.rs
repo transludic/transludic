@@ -278,7 +278,7 @@ fn now_us() -> u64 {
 /// the cursor 60 times a second while the game spins).
 #[inline]
 pub fn progress(what: Progress) {
-    if crate::winmm::in_timer() {
+    if crate::hooks::in_timer() {
         return;
     }
     STREAK.with(|s| {
@@ -355,7 +355,7 @@ thread_local! {
 #[inline]
 pub fn peek_enter() {
     // Not from a timer callback's PeekMessage, inside the program's.
-    if enabled() && !crate::winmm::in_timer() {
+    if enabled() && !crate::hooks::in_timer() {
         PEEK_ENTERED.set(now_us());
     }
 }
@@ -369,7 +369,7 @@ pub fn peek() -> bool {
 /// PeekMessage returns: the program's time to the next poll begins.
 #[inline]
 pub fn peek_leave() {
-    if enabled() && !crate::winmm::in_timer() {
+    if enabled() && !crate::hooks::in_timer() {
         STREAK.with(|s| {
             let mut streak = s.get();
             streak.last = now_us();
@@ -402,7 +402,7 @@ pub fn clock_ns() -> u64 {
 fn poll(what: Poll, entered: u64, now: u64) -> bool {
     let config = &*CONFIG;
     // A timer callback runs on the program's thread here: it can't wait for its own tick.
-    if crate::winmm::in_timer() {
+    if crate::hooks::in_timer() {
         return false;
     }
     let mut streak = STREAK.get();
@@ -424,7 +424,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
         let wait = wait_us(
             what,
             now,
-            crate::winmm::next_timer_in(now_ms as u32),
+            crate::hooks::next_timer_in(now_ms as u32),
             config.wait_us,
         );
         if wait > 0 {
@@ -469,7 +469,7 @@ fn wait_us(what: Poll, now: u64, due: Option<i32>, wait: u64) -> u64 {
 /// streak of their own, so they neither make nor break a spin of PeekMessage or clock reads.
 pub fn yielded(ctx: &runtime::Context) -> bool {
     let config = &*CONFIG;
-    if !enabled() || crate::winmm::in_timer() {
+    if !enabled() || crate::hooks::in_timer() {
         return false;
     }
     let now = now_us();
@@ -487,7 +487,7 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
         && config.peek_waits
         && !messages_waiting(ctx)
     {
-        let due = crate::winmm::next_timer_in(now.div_euclid(1000) as u32);
+        let due = crate::hooks::next_timer_in(now.div_euclid(1000) as u32);
         let wait = wait_us(Poll::Yield, now, due, config.wait_us);
         if wait > 0 {
             // Wine: dlls/ntdll/unix/sync.c NtDelayExecution: a zero timeout is NtYieldExecution
@@ -519,7 +519,7 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
 fn messages_waiting(ctx: &runtime::Context) -> bool {
     const MAIN_THREAD_ID: u32 = 1;
     ctx.thread_id == MAIN_THREAD_ID
-        && crate::user32::queue_bits(ctx).0 & crate::user32::QS_ALLINPUT != 0
+        && crate::hooks::queue_bits(ctx).0 & crate::hooks::QS_ALLINPUT != 0
 }
 
 fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
@@ -540,7 +540,7 @@ fn record(what: Poll, now: u64, gap: u64, ended_us: u64) {
         }
         if now - st.since >= 1_000_000 {
             let secs = (now - st.since) as f64 / 1e6;
-            let (timers, dropped) = crate::winmm::take_timer_counts();
+            let (timers, dropped) = crate::hooks::take_timer_counts();
             log::info!(
                 "idle: {:.2}s: {} empty peeks, {} clock reads, {} empty yields, {} frames, {} messages, {} reads; \
                  waited {} times, {:.1} ms; gaps <10/50/100/250/500/1000/2000/more us {:?}; \

@@ -122,7 +122,15 @@ pub struct Mapping {
     pub vport_ext: (i32, i32),
     pub graphics_mode: i32,
     pub world: Xform,
+    /// SetLayout's layout (Wine: DC_ATTR layout; LAYOUT_RTL mirrors x) and the width of the
+    /// DC's visible rectangle the mirror uses (Wine reads vis_rect in DC_UpdateXforms; here it is
+    /// taken when SetLayout runs and when a bitmap is selected).
+    pub layout: u32,
+    pub vis_width: i32,
 }
+
+/// SetLayout's flags (Wine: include/wingdi.h).
+pub const LAYOUT_RTL: u32 = 1;
 
 impl Default for Mapping {
     fn default() -> Self {
@@ -134,6 +142,8 @@ impl Default for Mapping {
             vport_ext: (1, 1),
             graphics_mode: GM_COMPATIBLE,
             world: Xform::IDENTITY,
+            layout: 0,
+            vis_width: 0,
         }
     }
 }
@@ -194,6 +204,7 @@ impl Mapping {
             == Mapping {
                 mode: self.mode,
                 graphics_mode: self.graphics_mode,
+                vis_width: self.vis_width,
                 ..Mapping::default()
             }
     }
@@ -222,8 +233,23 @@ impl Mapping {
         };
         self.wnd_ext = wnd;
         self.vport_ext = vport;
-        self.mode = mode;
+        // Wine: an RTL layout is always MM_ANISOTROPIC; the mode's extents still apply.
+        if self.layout & LAYOUT_RTL == 0 {
+            self.mode = mode;
+        }
         true
+    }
+
+    /// Wine: dlls/win32u/dc.c NtGdiSetLayout: the layout as given, the previous one back; a
+    /// change to a right-to-left layout makes the mode MM_ANISOTROPIC. `vis_width` is the DC's
+    /// visible width now (DC_UpdateXforms' vis_rect).
+    pub fn set_layout(&mut self, layout: u32, vis_width: i32) -> u32 {
+        let old = std::mem::replace(&mut self.layout, layout);
+        self.vis_width = vis_width;
+        if layout != old && layout & LAYOUT_RTL != 0 {
+            self.mode = MM_ANISOTROPIC;
+        }
+        old
     }
 
     /// Wine: dlls/win32u/mapping.c MAPPING_FixIsotropic: the viewport extent shrunk on one axis
@@ -258,17 +284,25 @@ impl Mapping {
         }
     }
 
-    /// Wine: dlls/win32u/dc.c construct_window_to_viewport (doubles stored as FLOATs; no
-    /// right-to-left layout here).
+    /// Wine: dlls/win32u/dc.c construct_window_to_viewport (doubles stored as FLOATs). A
+    /// right-to-left layout negates the x scale and mirrors the x offset in the visible width.
     fn wnd_to_vport(&self) -> Xform {
-        let sx = self.vport_ext.0 as f64 / self.wnd_ext.0 as f64;
+        let rtl = self.layout & LAYOUT_RTL != 0;
+        let mut sx = self.vport_ext.0 as f64 / self.wnd_ext.0 as f64;
+        if rtl {
+            sx = -sx;
+        }
         let sy = self.vport_ext.1 as f64 / self.wnd_ext.1 as f64;
+        let mut dx = self.vport_org.0 as f64 - sx * self.wnd_org.0 as f64;
+        if rtl {
+            dx = f64::from(self.vis_width) - 1.0 - dx;
+        }
         Xform {
             m11: sx as f32,
             m12: 0.0,
             m21: 0.0,
             m22: sy as f32,
-            dx: (self.vport_org.0 as f64 - sx * self.wnd_org.0 as f64) as f32,
+            dx: dx as f32,
             dy: (self.vport_org.1 as f64 - sy * self.wnd_org.1 as f64) as f32,
         }
     }
