@@ -1,5 +1,5 @@
-# win32/winapi/src/urlmon.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/urlmon.rs"
+# win32/winapi_misc/src/urlmon.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/urlmon.rs"
 class = "wine-port"
 scope = "partial"
 functions = ["CopyStgMedium"]

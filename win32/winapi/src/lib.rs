@@ -8,8 +8,6 @@
 extern crate self as winapi;
 
 pub mod advapi32;
-pub mod avifil32;
-pub mod avrt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod bot;
 /// The test bots run natively on x86-64 Linux only (bot.rs).
@@ -37,20 +35,14 @@ pub mod bot {
     pub fn failure(_: &str, _: &str) {}
 }
 pub mod bitmap_format;
-pub mod clientsdk;
 pub mod com;
-pub mod comctl32;
-pub mod comdlg32;
 pub mod crash;
-pub mod crtdll;
-pub mod crypt32;
 pub mod d3d6;
 pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
 pub mod d3dim;
 mod data_imports;
-pub mod dbghelp;
 pub mod ddraw;
 pub mod dinput;
 pub mod dinput7;
@@ -63,7 +55,6 @@ pub mod dsound8;
 pub mod dsound_propset;
 pub mod dxdiagn;
 pub mod faked;
-pub mod faultrep;
 pub mod fxhash;
 pub mod gdi32;
 pub mod gil;
@@ -71,33 +62,25 @@ pub mod gl;
 pub mod glu32;
 pub mod guest;
 mod handle;
-mod heap;
+// pub for the split-out DLL crates (win32/winapi_misc: oleaut32, rpcrt4, imagehlp).
+pub mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
 pub mod host_texture;
 pub mod idle;
 pub mod iids;
-pub mod imagehlp;
 pub mod imm32;
 mod interp;
-pub mod iphlpapi;
 pub mod kernel32;
 // The thread's last error, below every DLL (kernel32 re-exports it).
 pub mod last_error;
 // pub for the split-out DLL crates (win32/winapi_d3dx9).
 pub mod locked_state;
-pub mod mapi32;
 pub mod memstat;
 // The program's translated modules (program.rs loads them; kernel32 and others look them up).
 pub mod modules;
-pub mod mpr;
-pub mod msacm32;
-pub mod msacm32_adpcm_wine;
-pub mod mscoree;
 pub mod msimg32;
 pub mod msvcrt;
-pub mod msvfw32;
-pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
 /// The compound file format (structured storage's container), from [MS-CFB].
@@ -107,17 +90,13 @@ mod ole32_inproc;
 #[cfg(test)]
 mod ole32_inproc_tests;
 pub mod ole32_stg;
-pub mod oleacc;
-pub mod oleaut32;
 pub mod opengl32;
 pub mod opengl32_core;
 pub mod opengl32_ext;
 #[cfg(all(test, unix))]
 mod own_process_status_tests;
 pub mod pace;
-pub mod pdh;
 mod point;
-pub mod powrprof;
 pub mod program;
 pub mod psapi;
 mod ptr;
@@ -125,41 +104,26 @@ mod rect;
 pub mod region;
 mod resample;
 pub(crate) mod reserved;
-pub mod rpcrt4;
 pub mod sdl2;
-pub mod setupapi;
 pub mod shell32;
 pub mod shelllink;
-pub mod shfolder;
-pub mod shlwapi;
 pub(crate) mod stall;
 #[cfg(test)]
 mod stall_tests;
 pub mod starcraft;
 pub mod storm;
 pub(crate) mod stuck;
-pub mod tapi32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
 pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod ucdiff;
-pub mod urlmon;
 pub mod user32;
-pub mod uxtheme;
-pub mod version;
 pub mod webgpu;
 pub mod wing32;
-pub mod wininet;
 pub mod winmm;
-pub mod winspool;
-pub mod wintrust;
-pub mod wmvcore;
-pub mod wnaspi32;
 pub mod ws2_32;
 pub mod wsock32;
-pub mod x3daudio1_1;
-pub mod xinput1_3;
 
 /// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as
 /// an import names it; the winapi module). tc binds such imports to the module
@@ -458,6 +422,8 @@ macro_rules! stub {
 }
 /// A function winapi doesn't implement: report the call (the first few times, then at powers
 /// of two), set ERROR_CALL_NOT_IMPLEMENTED and return `ret`, the function's failure value.
+// Exported (at the crate root) for the split-out DLL crates (win32/winapi_misc).
+#[macro_export]
 macro_rules! unimplemented_call {
     ($name:expr, $ret:expr $(, $arg:expr)*) => {{
         static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -477,13 +443,12 @@ macro_rules! unimplemented_call {
                 $crate::faked::Site::new("unimplemented", module_path!(), $name);
             $crate::faked::hit(&SITE);
         }
-        crate::last_error::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+        $crate::last_error::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
         $ret
     }};
 }
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
-pub(crate) use unimplemented_call;
 
 /// 64-bit code's stack pointer (the low half: guest memory is below 4 GB). Only for
 /// `ctx.cpu.long_mode()`, which is never true without the x64 feature.
