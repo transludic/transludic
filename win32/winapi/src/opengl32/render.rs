@@ -761,8 +761,38 @@ impl Renderer {
 
     /// In the browser: the frame is done, and the page shows it.
     #[cfg(target_family = "wasm")]
-    pub fn present(&self) {
+    pub fn present(&mut self) {
+        // A scripted wait for a pixel (THESEUS_INPUT until:/tapuntil:) looks at presented
+        // frames. Natively the window's copy of each frame feeds it (user32 window.rs
+        // probe_pixel); in the browser no frame comes back, so the wait never ended (issue 2204):
+        // the one pixel is read here, while a wait is on (a read waits for the page).
+        crate::user32::script::probe_present(|x, y| self.pixel_at(x, y));
         self.present_with(|fb, w, h| self.gl.present(fb, w, h));
+    }
+
+    /// The shown frame's color (0xRRGGBB) at the program's pixel (x, y), counted from the top
+    /// left as the window's are, read back at once; None outside the frame.
+    pub fn pixel_at(&mut self, x: u32, y: u32) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        // GL's rows go bottom first (GL ES 3.0 4.3.1: ReadPixels' (x, y) is the lower left
+        // corner). read_rect_of reads the frame at the program's size (bind_read: at a scale
+        // above 1, a copy downsampled to it), so these are the program's pixels, unscaled.
+        let gx = x;
+        // y < height (checked above), so height - 1 - y can't underflow.
+        let gy = self.height.saturating_sub(1).saturating_sub(y);
+        let mut px = [0u8; 4];
+        self.read_rect_of(
+            self.shown(),
+            i32::try_from(gx).ok()?,
+            i32::try_from(gy).ok()?,
+            1,
+            1,
+            &mut px,
+        );
+        let [r, g, b, _] = px;
+        Some(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
     }
 
     /// `present` through `show` (the page's Present op, web/webgl.ts case 48, which leaves the

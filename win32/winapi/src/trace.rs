@@ -85,7 +85,8 @@ pub struct LastCall {
     pub ret: AtomicU32,
     /// Calls made so far.
     pub calls: AtomicU32,
-    /// 0 running, 1 waiting for its turn, 2 blocked (a wait or sleep, the turn handed over).
+    /// 0 running, 1 waiting for its turn (or, in parallel mode, the lock), 2 blocked (a wait or
+    /// sleep, the turn handed over).
     pub state: AtomicU32,
     /// Translated spin-wait loops gone round (runtime::spin_wait).
     pub spins: AtomicU32,

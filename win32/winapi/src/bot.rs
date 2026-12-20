@@ -336,7 +336,7 @@ fn threads_json() -> String {
     let mut known: HashMap<u32, (Option<u32>, u32)> = HashMap::new();
     for (_, o) in crate::kernel32::lock().objects.iter() {
         if let crate::kernel32::Object::Thread(t) = o {
-            known.insert(t.id, (t.exit_code, t.suspend));
+            known.insert(t.id, (t.exit_code, t.suspend.get()));
         }
     }
     let mut items = Vec::new();

@@ -184,26 +184,8 @@ fn null_jump_fields(fields: &mut String) {
     }
 }
 
-/// `s` as a JSON string, at most `max` characters of it.
-pub fn json_str(s: &str, max: usize) -> String {
-    let mut out = String::with_capacity(s.len().min(max) + 2);
-    out.push('"');
-    for c in s.chars().take(max) {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+// In the core now (faked.rs, which uses it); its old path.
+pub use crate::faked::json_str;
 
 /// Report a failure: `fields` are its JSON fields after the kind (each preceded by a comma).
 /// The guest's state is added.

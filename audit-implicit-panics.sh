@@ -1,10 +1,10 @@
 #!/bin/bash
 # audit-implicit-panics.sh [--accept] [report-file]: run clippy's restriction lints on each audited
-# crate, winapi (the core), winapi_d3dx9 and dos (natively, and for wasm32 when that target is
+# crate, winapi (the core), winapi_d3dx9, winapi_misc and dos (natively, and for wasm32 when that target is
 # installed), then audit-implicit-panics.py on the result: implicit panics (computed clamp bounds,
 # indexing, slicing, unwrap, division, underflow feeding an index) ranked by reachability, and a
 # gate that fails on findings not in the crate's implicit-panics.accepted (win32/winapi/,
-# win32/winapi_d3dx9/, dos/). A few minutes (a clippy check of each crate and its deps).
+# win32/winapi_d3dx9/, win32/winapi_misc/, dos/). A few minutes (a clippy check of each crate and its deps).
 #   --accept      rewrite the accepted lists with the current findings (after review only)
 #   --shrink      no clippy run: from the last run's JSON (target-panic/implicit-panics/), drop the
 #                 accepted keys with no finding and lower counts above the findings' (merge-fixes
@@ -31,7 +31,7 @@ LINTS=(-A clippy::all -W clippy::indexing_slicing -W clippy::arithmetic_side_eff
 DOS_ENTRY='int|in_|in16|out|out16|service|bios_stub|irq16|interrupt|port_in|port_out|int21|int21_real|int10|int10_real|int16|int1a|int33|int2f|int15|int31|services|real_mode_call|deliver_pending|poll_host|mouse_events'
 rc=0
 if [ "$ACCEPT" = --shrink ]; then
-  for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "dos:dos:$DOS_ENTRY"; do
+  for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "winapi_misc:win32/winapi_misc:" "dos:dos:$DOS_ENTRY"; do
     IFS=: read -r PKG CRATE ENTRY <<< "$spec"
     JSONS=()
     for j in "$OUT/$PKG-native.json" "$OUT/$PKG-wasm32.json"; do [ -s "$j" ] && JSONS+=("$j"); done
@@ -44,12 +44,16 @@ fi
 # A suppressed lint hides its findings from the gate: none of the audited lints may be allowed or
 # expected in an audited crate's sources (issue 489).
 AUDITED=$(printf '%s\n' "${LINTS[@]}" | sed -n 's/^clippy::\(.*\)/\1/p' | grep -vx all | paste -sd'|')
-SUPP=$(cd "$T" && grep -rnE "(allow|expect)\([^)]*clippy::($AUDITED)\b" win32/winapi/src win32/winapi_d3dx9/src dos/src)
+# A group allow turns them off too (issue 2340): warnings or clippy::restriction, at crate or
+# module level, and a [lints] table in the crate's Cargo.toml (or lints.workspace).
+SUPP=$(cd "$T" && { grep -rnE "(allow|expect)\([^)]*clippy::($AUDITED)\b" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_misc/src dos/src
+  grep -rnE "(allow|expect)\([^)]*(\bwarnings\b|clippy::restriction\b)" win32/winapi/src win32/winapi_d3dx9/src win32/winapi_misc/src dos/src
+  grep -nHE "^[[:space:]]*(\[lints|lints[.[:space:]=])" win32/winapi/Cargo.toml win32/winapi_d3dx9/Cargo.toml win32/winapi_misc/Cargo.toml dos/Cargo.toml; } 2>/dev/null)
 if [ -n "$SUPP" ]; then
   echo "implicit-panic gate: FAILED, an audited lint is suppressed (fix the site instead):"; echo "$SUPP"
   rc=1
 fi
-for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "dos:dos:$DOS_ENTRY"; do
+for spec in "winapi:win32/winapi:" "winapi_d3dx9:win32/winapi_d3dx9:" "winapi_misc:win32/winapi_misc:" "dos:dos:$DOS_ENTRY"; do
   IFS=: read -r PKG CRATE ENTRY <<< "$spec"
   JSONS=()
   run() {  # run <name> [cargo args]: clippy's JSON into $OUT/<name>.json

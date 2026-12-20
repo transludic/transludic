@@ -36,7 +36,7 @@ const FFP: FogVs = FogVs {
 fn fog_state(table: u32, proj: [f32; 16]) -> State {
     let mut st = State::default();
     st.depth_stencil = 0x2000;
-    st.render_states = vec![0; 256];
+    *st.render_states = vec![0; 256];
     st.render_states[rs::FOGENABLE] = 1;
     st.render_states[rs::FOGTABLEMODE] = table;
     st.transforms.insert(3, proj);

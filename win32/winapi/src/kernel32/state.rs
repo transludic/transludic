@@ -88,5 +88,13 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
 pub type Lock = LockedState<State>;
 pub fn lock() -> Lock {
     crate::gil::check_held("kernel32 state");
+    #[cfg(test)]
+    LOCKS_TAKEN.set(LOCKS_TAKEN.get() + 1);
     LockedState::from(&STATE)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread took the kernel32 lock.
+    pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

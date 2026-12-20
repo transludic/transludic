@@ -35,12 +35,12 @@ impl DevState {
         };
         let st = crate::d3d9::lock();
         DevState {
-            render_states: st.render_states.clone(),
-            stage_states: st.stage_states.clone(),
-            sampler_states: st.sampler_states.clone(),
-            transforms: st.transforms.clone(),
+            render_states: (*st.render_states).clone(),
+            stage_states: (*st.stage_states).clone(),
+            sampler_states: (*st.sampler_states).clone(),
+            transforms: (*st.transforms).clone(),
             material: st.material,
-            lights: st.lights.clone(),
+            lights: (*st.lights).clone(),
             clip_planes: st.clip_planes,
             viewport: st.viewport,
             scissor: st.scissor,
@@ -54,12 +54,12 @@ impl DevState {
     fn load(self) {
         {
             let mut st = crate::d3d9::lock();
-            st.render_states = self.render_states;
-            st.stage_states = self.stage_states;
-            st.sampler_states = self.sampler_states;
-            st.transforms = self.transforms;
+            *st.render_states = self.render_states;
+            *st.stage_states = self.stage_states;
+            *st.sampler_states = self.sampler_states;
+            *st.transforms = self.transforms;
             st.material = self.material;
-            st.lights = self.lights;
+            *st.lights = self.lights;
             st.clip_planes = self.clip_planes;
             st.viewport = self.viewport;
             st.scissor = self.scissor;
