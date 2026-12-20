@@ -646,9 +646,9 @@ fn dirty_pages(ctx: &Context, fd: i32, guest_len: usize) -> bool {
 
 /// Fork, run the case in the child, return what it wrote.
 fn in_child(ctx: &mut Context, c: &Case, guest_len: usize) -> String {
-    let mut fds = [0i32; 2];
-    unsafe { libc::pipe(fds.as_mut_ptr()) };
-    let pid = unsafe { libc::fork() };
+    let Some((pid, fds)) = crate::hookbench::fork_with_pipe("ucdiff") else {
+        return String::new();
+    };
     if pid == 0 {
         unsafe { libc::close(fds[0]) };
         run_case(ctx, c, fds[1], guest_len);
@@ -664,10 +664,8 @@ fn in_child(ctx: &mut Context, c: &Case, guest_len: usize) -> String {
         }
         out.extend_from_slice(buf.get(..n as usize).unwrap_or(&[]));
     }
-    unsafe {
-        libc::close(fds[0]);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
-    }
+    unsafe { libc::close(fds[0]) };
+    crate::hookbench::reap(pid);
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -1000,9 +998,9 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
     let guest_len = ctx.memory.bytes.len();
     // The child runs on a copy of everything; restore ours after (the child changes nothing here,
     // but the fork's return comes back through this frame in both).
-    let mut fds = [0i32; 2];
-    unsafe { libc::pipe(fds.as_mut_ptr()) };
-    let pid = unsafe { libc::fork() };
+    let Some((pid, fds)) = crate::hookbench::fork_with_pipe("THESEUS_UCSNAP") else {
+        return;
+    };
     if pid == 0 {
         unsafe {
             libc::close(fds[0]);
@@ -1114,10 +1112,8 @@ pub fn snap(ctx: &mut Context, return_addr: u32) {
         }
         buf.extend_from_slice(chunk.get(..n as usize).unwrap_or(&[]));
     }
-    unsafe {
-        libc::close(fds[0]);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
-    }
+    unsafe { libc::close(fds[0]) };
+    crate::hookbench::reap(pid);
     if buf.ends_with(b"end\n") {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
