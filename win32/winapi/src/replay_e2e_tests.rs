@@ -119,11 +119,10 @@ fn replay(ctx: &mut Context, dir: &str, file: &str, mode: u32) -> String {
         crate::hookbench::write_all(fd, line.as_bytes());
     });
     MODE.store(OK, Relaxed);
-    let s = String::from_utf8_lossy(&out).to_string();
-    if s.is_empty() {
-        "crash or timeout".into()
-    } else {
-        s
+    match out.map(|o| String::from_utf8_lossy(&o).to_string()) {
+        Err(why) => why,
+        Ok(s) if s.is_empty() => "crash or timeout".into(),
+        Ok(s) => s,
     }
 }
 

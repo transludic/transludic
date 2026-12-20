@@ -1160,11 +1160,10 @@ fn capture(
         let r = capture_child(ctx, cfg, addr, ret_addr, n, frame, calls, tsc);
         crate::hookbench::write_all(fd, r.as_bytes());
     });
-    let s = String::from_utf8_lossy(&out).to_string();
-    if s.is_empty() {
-        "drop crash or timeout".to_string()
-    } else {
-        s
+    match out.map(|o| String::from_utf8_lossy(&o).to_string()) {
+        Err(why) => format!("drop {why}"),
+        Ok(s) if s.is_empty() => "drop crash or timeout".to_string(),
+        Ok(s) => s,
     }
 }
 
@@ -1367,11 +1366,10 @@ pub fn run_corpus(ctx: &mut Context) -> ! {
             let line = replay_child(ctx, fd, &dir, f, reps, code);
             crate::hookbench::write_all(fd, line.as_bytes());
         });
-        let line = String::from_utf8_lossy(&res).to_string();
-        let line = if line.is_empty() {
-            format!("{name} FAIL crash or timeout")
-        } else {
-            line
+        let line = match res.map(|o| String::from_utf8_lossy(&o).to_string()) {
+            Err(why) => format!("{name} FAIL {why}"),
+            Ok(line) if line.is_empty() => format!("{name} FAIL crash or timeout"),
+            Ok(line) => line,
         };
         println!("replay {}", line.trim_end());
         let _ = writeln!(report, "{}", line.trim_end());

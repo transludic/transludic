@@ -250,11 +250,25 @@ pub(crate) fn run_to_return(ctx: &mut Context, addr: u32, ret_addr: u32) -> u32 
 }
 
 /// Fork, run `child` in the child (which writes its result to the given pipe fd and exits),
-/// and return everything it wrote.
-pub(crate) fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
+/// and return everything it wrote. Err when the fork fails ("fork failed: <errno>"; a test
+/// process's leaked guest memories make it fail with ENOMEM, see test_util's die_with_parent)
+/// or when the child wrote nothing and died of a signal ("crash or timeout (signal <n>)").
+/// Only a child that was forked is waited for: waitpid(-1) would reap any of this process's
+/// children (another test's), whose own wait then fails with ECHILD.
+pub(crate) fn in_child(child: impl FnOnce(i32)) -> Result<Vec<u8>, String> {
     let mut fds = [0i32; 2];
-    unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe failed: {}", std::io::Error::last_os_error()));
+    }
     let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(format!("fork failed: {e}"));
+    }
     if pid == 0 {
         INSIDE.store(true, Ordering::Relaxed);
         // A run that waits for another thread (only the forking one exists here) would never
@@ -269,16 +283,28 @@ pub(crate) fn in_child(child: impl FnOnce(i32)) -> Vec<u8> {
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            break;
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
         }
-        out.extend_from_slice(&buf[..n as usize]);
+        let Some(got) = usize::try_from(n).ok().filter(|&n| n > 0) else {
+            break;
+        };
+        out.extend_from_slice(buf.get(..got).unwrap_or(&[]));
     }
+    let mut status = 0;
     unsafe {
         libc::close(fds[0]);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
+        while libc::waitpid(pid, &mut status, 0) < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
     }
-    out
+    if out.is_empty() && libc::WIFSIGNALED(status) {
+        return Err(format!(
+            "crash or timeout (signal {})",
+            libc::WTERMSIG(status)
+        ));
+    }
+    Ok(out)
 }
 
 pub(crate) fn write_all(fd: i32, mut b: &[u8]) {
@@ -315,7 +341,8 @@ fn written_chunks(
             .map(|(k, _)| k as u64)
             .collect();
         write_all(fd, changed.as_bytes());
-    });
+    })
+    .unwrap_or_default();
     words(&out).into_iter().map(|k| k as usize).collect()
 }
 
@@ -368,7 +395,8 @@ fn bench(ctx: &mut Context, addr: u32, children: u32, ab: bool) -> ! {
                 }
             }
             write_all(fd, r.as_bytes());
-        });
+        })
+        .unwrap_or_default();
         let mut r = [0u64; 4];
         if out.len() == 32 {
             r.as_mut_bytes().copy_from_slice(&out);
@@ -503,6 +531,7 @@ fn diff_child(
             }
         }
     })
+    .unwrap_or_default()
 }
 
 fn words(b: &[u8]) -> Vec<u64> {
@@ -623,5 +652,57 @@ fn difftest(ctx: &mut Context, addr: u32, cfg: &DiffConfig) {
             FAILED.load(Ordering::Relaxed)
         );
         std::process::exit(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::in_own_process;
+
+    /// A fork that fails (here RLIMIT_NPROC; in a full test run, ENOMEM from the leaked guest
+    /// memories) is reported, and reaps nothing: waitpid(-1) took another test's child, which
+    /// then failed with ECHILD (replay-fixes 7bb8fca6d gates).
+    #[test]
+    fn failed_fork_is_reported_and_reaps_nothing() {
+        in_own_process(
+            concat!(
+                module_path!(),
+                "::failed_fork_is_reported_and_reaps_nothing"
+            ),
+            || unsafe {
+                let other = libc::fork();
+                if other == 0 {
+                    libc::_exit(7);
+                }
+                assert!(other > 0);
+                let mut lim: libc::rlimit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NPROC, &mut lim), 0);
+                let low = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: lim.rlim_max,
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NPROC, &low), 0);
+                let r = super::in_child(|_| {});
+                libc::setrlimit(libc::RLIMIT_NPROC, &lim);
+                let why = r.expect_err("the fork can't succeed");
+                assert!(why.starts_with("fork failed"), "{why}");
+                let mut status = 0;
+                assert_eq!(libc::waitpid(other, &mut status, 0), other);
+                assert_eq!(libc::WEXITSTATUS(status), 7);
+            },
+        );
+    }
+
+    /// Own process: a fork from the full test process can itself fail (above).
+    #[test]
+    fn child_output_and_signal() {
+        in_own_process(concat!(module_path!(), "::child_output_and_signal"), || {
+            let out = super::in_child(|fd| super::write_all(fd, b"hi"));
+            assert_eq!(out.as_deref(), Ok(&b"hi"[..]));
+            let out = super::in_child(|_| unsafe {
+                libc::raise(libc::SIGKILL);
+            });
+            assert_eq!(out, Err("crash or timeout (signal 9)".to_string()));
+        });
     }
 }
