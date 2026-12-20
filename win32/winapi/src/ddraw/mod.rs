@@ -27,6 +27,8 @@ mod tests_clipper_vtable;
 #[cfg(test)]
 mod tests_color_key;
 #[cfg(test)]
+mod tests_coop_versions;
+#[cfg(test)]
 mod tests_cubemap;
 #[cfg(test)]
 mod tests_cubemap_release;
