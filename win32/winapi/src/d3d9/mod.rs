@@ -54,7 +54,11 @@ mod pipeline;
 #[allow(dead_code)]
 pub mod shader;
 pub mod stateblock;
+pub(crate) mod timing;
 use stateblock::StateBlock;
+#[cfg(test)]
+mod tests_trace_on;
+pub mod trace_on;
 mod wgpu;
 pub mod wgsl;
 
@@ -452,9 +456,12 @@ fn trace_frame(frame: u64) {
         }
         frames
     });
-    if let Some(frames) = frames {
+    // THESEUS_D3D9_TRACE_ON's window (trace_on.rs), beside the fixed frames.
+    let armed = trace_on::at_frame(frame);
+    if frames.is_some() || armed.is_some() {
+        let fixed = frames.as_ref().is_some_and(|f| f.contains(&frame));
         TRACE.store(
-            frames.contains(&frame),
+            fixed || armed == Some(true),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -638,6 +645,7 @@ pub(crate) fn frame_done(ctx: &mut Context) {
     drop(state);
     drop_copies(ctx);
     trace_frame(frames);
+    timing::frame_done(frames);
     if tracing() {
         log::info!("trace Present frame {frames} thread {}", ctx.thread_id);
     }
