@@ -1818,7 +1818,10 @@ pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
 /// - a file: its host file flushed;
 /// - the console's input: its pending input dropped, as FlushConsoleInputBuffer (kernel32 tests
 ///   console.c 2692-2697);
-/// - a pipe end: TRUE at once (faked!: Windows waits until the reader has read what is buffered);
+/// - a pipe's write end: TRUE at once (faked!: Windows waits until the reader has read what is
+///   buffered); its read end: FALSE, ERROR_ACCESS_DENIED (the flush needs FILE_WRITE_DATA or
+///   FILE_APPEND_DATA access, which a read end hasn't: Wine ntdll/unix/file.c
+///   NtFlushBuffersFileEx's server_get_unix_fd calls);
 /// - anything else, a console screen buffer included: FALSE, ERROR_INVALID_HANDLE (console.c
 ///   2703-2705).
 // Wine: dlls/kernelbase/file.c FlushFileBuffers (NtFlushBuffersFile; I/O on a synchronous handle
@@ -1833,6 +1836,11 @@ pub fn FlushFileBuffers(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock_io(hFile.to_raw());
     match kernel32.objects.get_mut(hFile) {
         Some(Object::File(file)) => file.flush().is_ok(),
+        Some(Object::Pipe(p)) if !p.is_write_end() => {
+            drop(kernel32);
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
+            false
+        }
         Some(Object::Pipe(_)) => {
             crate::faked::faked!(
                 kind: "differs",

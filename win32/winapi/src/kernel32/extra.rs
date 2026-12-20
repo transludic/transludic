@@ -123,6 +123,15 @@ pub fn IsBadStringPtrW(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
 /// The handlers SetConsoleCtrlHandler added, most recent last.
 static CTRL_HANDLERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
+/// init_state: a new process starts with no handlers of its own (Wine: kernelbase console.c's
+/// list is per process, holding only its default handler).
+pub(crate) fn reset_ctrl_handlers() {
+    CTRL_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 // provenance: wine-informed dlls/kernelbase/console.c SetConsoleCtrlHandler
 /// SetConsoleCtrlHandler (issue 2247):
 /// - NULL: Ctrl+C ignored (`add`) or handled again, bit 0 of the PEB's
@@ -138,10 +147,18 @@ static CTRL_HANDLERS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::ne
 #[win32_derive::dllexport]
 pub fn SetConsoleCtrlHandler(ctx: &mut Context, HandlerRoutine: u32, Add: bool) -> bool {
     if HandlerRoutine == 0 {
-        if let Some(at) = super::process::console_flags_addr(ctx) {
-            let flags = ctx.memory.read::<u32>(at);
-            ctx.memory
-                .write::<u32>(at, if Add { flags | 1 } else { flags & !1 });
+        match super::process::console_flags_addr(ctx) {
+            Some(at) => {
+                let flags = ctx.memory.read::<u32>(at);
+                ctx.memory
+                    .write::<u32>(at, if Add { flags | 1 } else { flags & !1 });
+            }
+            // Wine always has the PEB's ProcessParameters (console.c 1504-1505).
+            None => crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "SetConsoleCtrlHandler(NULL) before the PEB's ProcessParameters exist: the Ctrl+C-ignored flag isn't kept"
+            ),
         }
         return true;
     }

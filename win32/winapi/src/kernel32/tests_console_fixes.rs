@@ -124,3 +124,69 @@ fn flush_file_buffers_on_console_handles() {
         },
     );
 }
+
+/// FlushFileBuffers on an anonymous pipe: the write end flushes (TRUE; Wine's tests pipe.c
+/// 2861-2862 flush a pipe the writer holds); the read end hasn't FILE_WRITE_DATA or
+/// FILE_APPEND_DATA access, so it fails with ERROR_ACCESS_DENIED (Wine: dlls/ntdll/unix/file.c
+/// NtFlushBuffersFileEx, server_get_unix_fd(FILE_WRITE_DATA, then FILE_APPEND_DATA)).
+#[test]
+fn flush_file_buffers_on_pipe_ends() {
+    in_own_process(
+        concat!(module_path!(), "::flush_file_buffers_on_pipe_ends"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            assert!(CreatePipe(&mut ctx, 0x3000, 0x3004, 0, 0));
+            let r = crate::HANDLE::from_raw(ctx.memory.read::<u32>(0x3000));
+            let w = crate::HANDLE::from_raw(ctx.memory.read::<u32>(0x3004));
+            set_last_error(0xdead_beef);
+            assert!(!FlushFileBuffers(&mut ctx, r));
+            assert_eq!(last_error(), 5); // ERROR_ACCESS_DENIED
+            assert!(FlushFileBuffers(&mut ctx, w));
+        },
+    );
+}
+
+/// The handler list is the process's: a new process (init_state) has none of the old one's, so
+/// removing a handler it never added fails (console.c 791-792: ERROR_INVALID_PARAMETER).
+#[test]
+fn ctrl_handlers_go_with_the_process() {
+    in_own_process(
+        concat!(module_path!(), "::ctrl_handlers_go_with_the_process"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let mch = 0x0040_1000;
+            assert!(SetConsoleCtrlHandler(&mut ctx, mch, true));
+            init_state(0x40_0000, 0..0);
+            set_last_error(0);
+            assert!(!SetConsoleCtrlHandler(&mut ctx, mch, false));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        },
+    );
+}
+
+/// SetConsoleCtrlHandler(NULL) with no ProcessParameters to keep the flag in (no TEB here) is
+/// still TRUE, and says so in the faked registry (Wine always has them: console.c 1504-1505).
+#[test]
+fn ctrl_handler_null_without_process_parameters_is_faked() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::ctrl_handler_null_without_process_parameters_is_faked"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            assert!(SetConsoleCtrlHandler(&mut ctx, 0, true));
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "kernel32"
+                        && what.contains("SetConsoleCtrlHandler(NULL) before")),
+                "{:?}",
+                crate::faked::snapshot()
+            );
+        },
+    );
+}
