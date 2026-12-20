@@ -760,6 +760,9 @@ fn error_to_status(error: u32) -> u32 {
 ///   then the share check; then FILE_DELETE_ON_CLOSE on an existing read-only file
 ///   STATUS_CANNOT_DELETE. Wine gives that only for FILE_OPEN and FILE_OVERWRITE; Windows for
 ///   FILE_OPEN_IF too (kernel32 tests file.c 384-386, todo_wine), followed here.
+/// - FILE_DELETE_ON_CLOSE without DELETE access, and FILE_DIRECTORY_FILE with FILE_SUPERSEDE or
+///   FILE_OVERWRITE(_IF), are STATUS_INVALID_PARAMETER; a directory opens without
+///   FILE_DIRECTORY_FILE; FILE_OVERWRITE truncates without write access.
 /// - Not modelled (faked!): FILE_DIRECTORY_FILE creating a directory (STATUS_NOT_IMPLEMENTED).
 // provenance: wine-informed server/fd.c open_fd, dlls/kernelbase/file.c CreateFileW
 // Wine: server/fd.c open_fd; dlls/kernelbase/file.c CreateFileW (flag and disposition mapping)
@@ -803,13 +806,28 @@ pub(crate) fn nt_create_file(
         4 => D::TRUNCATE_EXISTING, // FILE_OVERWRITE
         _ => return (STATUS_INVALID_PARAMETER, 0, 0),
     };
+    // FILE_DELETE_ON_CLOSE needs DELETE access (GENERIC_ALL includes it): open_fd's first check.
+    if options & FILE_DELETE_ON_CLOSE != 0 && access & (0x1_0000 | 0x1000_0000) == 0 {
+        return (STATUS_INVALID_PARAMETER, 0, 0);
+    }
     let real = resolve_real(name);
     let is_dir = is_merged_dir(&real);
     let path = resolve_path(name);
     let exists = is_dir || host::fs::exists(&path);
     let read_only = exists && !is_dir && super::wide::read_only_attr(&path) != 0;
-    if read_only && access & WRITE_ACCESS != 0 && disposition != 2 {
+    // (FILE_OVERWRITE and FILE_OVERWRITE_IF open for writing whatever the access asked:
+    // open_fd adds FILE_WRITE_DATA to the host open.)
+    if read_only && (access & WRITE_ACCESS != 0 || matches!(disposition, 4 | 5)) && disposition != 2
+    {
         return (STATUS_ACCESS_DENIED, 0, 0);
+    }
+    // FILE_DIRECTORY_FILE can't supersede or overwrite (open_fd: STATUS_INVALID_PARAMETER); a
+    // missing name for FILE_OVERWRITE is not found before that (NtCreateFile's name lookup).
+    if options & FILE_DIRECTORY_FILE != 0
+        && matches!(disposition, 0 | 4 | 5)
+        && (exists || disposition != 4)
+    {
+        return (STATUS_INVALID_PARAMETER, 0, 0);
     }
     if exists && disposition != 2 {
         if options & FILE_DIRECTORY_FILE != 0 && !is_dir {
@@ -855,12 +873,24 @@ pub(crate) fn nt_create_file(
             flags |= flag;
         }
     }
+    // A directory opens without FILE_DIRECTORY_FILE too (open_fd's open_file_or_dir).
+    if is_dir {
+        flags |= 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+    }
     if options & FILE_SYNCHRONOUS_IO == 0 {
         flags |= 0x4000_0000; // FILE_FLAG_OVERLAPPED
     }
-    // FILE_OVERWRITE is a truncation with write access of any kind (CreateFile's
-    // TRUNCATE_EXISTING rule wants GENERIC_WRITE itself).
-    let access = if matches!(disp, D::TRUNCATE_EXISTING) && access & WRITE_ACCESS != 0 {
+    // FILE_OVERWRITE truncates whatever the access (open_fd opens the host file with
+    // FILE_WRITE_DATA added; CreateFile's TRUNCATE_EXISTING wants GENERIC_WRITE itself). The
+    // handle keeps only the access asked for there; here it can write too.
+    let access = if matches!(disp, D::TRUNCATE_EXISTING) {
+        if access & WRITE_ACCESS == 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "ntdll",
+                "NtCreateFile(FILE_OVERWRITE) without write access: the handle can write too"
+            );
+        }
         access | 0x4000_0000
     } else {
         access

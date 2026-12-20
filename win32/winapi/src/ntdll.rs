@@ -250,11 +250,15 @@ fn alloc_unicode_string(ctx: &mut Context, target: u32, units: &[u16]) -> u32 {
 /// RtlAnsiStringToUnicodeString: the ANSI_STRING's bytes in the ANSI code page as UTF-16,
 /// NUL-terminated, in a new process-heap buffer (`alloc`) or the UNICODE_STRING's own one.
 /// The needed size (with the NUL) past 0xffff is STATUS_INVALID_PARAMETER_2; past the own
-/// buffer's MaximumLength STATUS_BUFFER_OVERFLOW (Length is set first either way).
+/// buffer's MaximumLength STATUS_BUFFER_OVERFLOW (Length is set first either way). With
+/// `doalloc`, MaximumLength and Buffer are stored before the allocation is checked: a failed one
+/// leaves Buffer NULL (STATUS_NO_MEMORY), so RtlFreeUnicodeString frees nothing. `doalloc` is a
+/// BOOLEAN, one byte: only the low byte of its stack slot counts.
 // provenance: wine-informed dlls/ntdll/rtlstr.c RtlAnsiStringToUnicodeString
-// Wine: dlls/ntdll/rtlstr.c RtlAnsiStringToUnicodeString, RtlAnsiStringToUnicodeSize
+// Wine: dlls/ntdll/rtlstr.c RtlAnsiStringToUnicodeString (572-575), RtlAnsiStringToUnicodeSize
 #[win32_derive::dllexport]
-pub fn RtlAnsiStringToUnicodeString(ctx: &mut Context, uni: u32, ansi: u32, alloc: bool) -> u32 {
+pub fn RtlAnsiStringToUnicodeString(ctx: &mut Context, uni: u32, ansi: u32, doalloc: u32) -> u32 {
+    let alloc = doalloc & 0xff != 0;
     let len = ctx.memory.read::<u16>(ansi);
     let src = ctx.memory.read::<u32>(ansi.wrapping_add(4));
     let bytes: Vec<u8> = (0..u32::from(len))
@@ -268,12 +272,12 @@ pub fn RtlAnsiStringToUnicodeString(ctx: &mut Context, uni: u32, ansi: u32, allo
     };
     ctx.memory.write::<u16>(uni, total.wrapping_sub(2));
     let buf = if alloc {
+        ctx.memory.write::<u16>(uni.wrapping_add(2), total);
         let buf = process_heap_alloc(ctx, total.into());
+        ctx.memory.write::<u32>(uni.wrapping_add(4), buf);
         if buf == 0 {
             return STATUS_NO_MEMORY;
         }
-        ctx.memory.write::<u16>(uni.wrapping_add(2), total);
-        ctx.memory.write::<u32>(uni.wrapping_add(4), buf);
         buf
     } else {
         if total > ctx.memory.read::<u16>(uni.wrapping_add(2)) {
@@ -311,8 +315,8 @@ pub fn RtlFreeUnicodeString(ctx: &mut Context, string: u32) {
 /// - `file_part` (if asked) points at the last component in that buffer, NULL after a
 ///   trailing separator; a CURDIR `cd` is zeroed (Wine doesn't fill it either).
 ///
-/// NULL or "" is FALSE (STATUS_OBJECT_NAME_INVALID). Not modelled: DOS device names
-/// ("C:\x\nul" -> "\??\nul"; RtlIsDosDeviceName_U) go through as files.
+/// NULL, "" or spaces only is FALSE (STATUS_OBJECT_NAME_INVALID). Not modelled (faked!): DOS
+/// device names ("C:\x\nul" -> "\??\nul"; RtlIsDosDeviceName_U) go through as files.
 // provenance: wine-informed dlls/ntdll/path.c RtlDosPathNameToNtPathName_U_WithStatus
 // Wine: dlls/ntdll/path.c RtlDosPathNameToNtPathName_U, RtlDosPathNameToNtPathName_U_WithStatus
 #[win32_derive::dllexport]
@@ -335,44 +339,65 @@ pub fn RtlDosPathNameToNtPathName_U(
     }
     let units = read_wide(ctx, dos_path);
     let text = String::from_utf16_lossy(&units);
+    // A name of spaces only has no full path (Wine: ntdll tests path.c error_paths 579-591).
+    if text.chars().all(|c| c == ' ') {
+        return false;
+    }
     let bs = u16::from(b'\\');
     // The file part's length in characters: Wine takes it from the NT name itself for a
     // passthrough (the text after its last '\'), else from the DOS full path, where the last
     // '\' must be at index 2 or later (so "\\foo" has none), then points at that many
     // characters before the NT name's end.
-    let (nt, part_len): (Vec<u16>, usize) =
-        if (text.starts_with("\\\\?\\") || text.starts_with("\\??\\")) && units.len() > 4
-            || text.eq_ignore_ascii_case("\\\\.\\CON")
-        {
-            let nt: Vec<u16> = units
-                .iter()
-                .enumerate()
-                .map(|(i, &c)| if i == 1 || i == 2 { u16::from(b'?') } else { c })
-                .collect();
-            let len = nt
-                .iter()
-                .rposition(|&c| c == bs)
-                .map_or(0, |i| nt.len().saturating_sub(i).saturating_sub(1));
-            (nt, len)
+    let (nt, part_len): (Vec<u16>, usize) = if (text.starts_with("\\\\?\\")
+        || text.starts_with("\\??\\"))
+        && units.len() > 4
+        || text.eq_ignore_ascii_case("\\\\.\\CON")
+    {
+        let nt: Vec<u16> = units
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| if i == 1 || i == 2 { u16::from(b'?') } else { c })
+            .collect();
+        let len = nt
+            .iter()
+            .rposition(|&c| c == bs)
+            .map_or(0, |i| nt.len().saturating_sub(i).saturating_sub(1));
+        (nt, len)
+    } else if let Some(dev) = local_device_path(&text) {
+        // "\\.\x" and "//./x" (and "\\?" with a '/'): the device path, collapsed.
+        let len = if dev.is_empty() || dev.ends_with('\\') {
+            0
         } else {
-            let full = crate::kernel32::full_path(&text);
-            let wide: Vec<u16> = full.encode_utf16().collect();
-            let len = match wide.iter().rposition(|&c| c == bs) {
-                Some(i) if i >= 2 => wide.len().saturating_sub(i).saturating_sub(1),
-                _ => 0,
-            };
-            let tail = if let Some(dev) = full
-                .strip_prefix("\\\\.\\")
-                .or_else(|| full.strip_prefix("\\\\?\\"))
-            {
-                dev.to_string()
-            } else if let Some(unc) = full.strip_prefix("\\\\") {
-                format!("UNC\\{unc}")
-            } else {
-                full
-            };
-            (format!("\\??\\{tail}").encode_utf16().collect(), len)
+            dev.rsplit('\\')
+                .next()
+                .map_or(0, |p| p.encode_utf16().count())
         };
+        (format!("\\??\\{dev}").encode_utf16().collect(), len)
+    } else {
+        if is_dos_device_name(&text) {
+            crate::faked::faked!(
+                "ntdll",
+                "RtlDosPathNameToNtPathName_U of a DOS device name (NUL, CON, COM1...): a file path, not \\??\\<device>"
+            );
+        }
+        let full = crate::kernel32::full_path(&text);
+        let wide: Vec<u16> = full.encode_utf16().collect();
+        let len = match wide.iter().rposition(|&c| c == bs) {
+            Some(i) if i >= 2 => wide.len().saturating_sub(i).saturating_sub(1),
+            _ => 0,
+        };
+        let tail = if let Some(dev) = full
+            .strip_prefix("\\\\.\\")
+            .or_else(|| full.strip_prefix("\\\\?\\"))
+        {
+            dev.to_string()
+        } else if let Some(unc) = full.strip_prefix("\\\\") {
+            format!("UNC\\{unc}")
+        } else {
+            full
+        };
+        (format!("\\??\\{tail}").encode_utf16().collect(), len)
+    };
     if alloc_unicode_string(ctx, ntpath, &nt) != STATUS_SUCCESS {
         return false;
     }
@@ -389,6 +414,67 @@ pub fn RtlDosPathNameToNtPathName_U(
         ctx.memory.write::<u32>(file_part, part);
     }
     true
+}
+
+/// A local-device path's device part ("\\\\.\\x", "//./x", "//?/x": two separators, '.' or '?',
+/// then the end or a separator), as RtlGetFullPathName_U collapses it: separators to '\\', "."
+/// and ".." components taken out, the last one's trailing dots and spaces dropped, a trailing
+/// separator kept after a component (ntdll tests path.c 497-534). None for other paths.
+// provenance: wine-informed dlls/ntdll/path.c RtlDosPathNameToNtPathName_U_WithStatus (the
+// RtlPathTypeLocalDevice case: offset 4), collapse_path
+fn local_device_path(text: &str) -> Option<String> {
+    let sep = |c: char| c == '\\' || c == '/';
+    let mut chars = text.chars();
+    let (a, b, c) = (chars.next()?, chars.next()?, chars.next()?);
+    let rest = chars.as_str();
+    if !sep(a) || !sep(b) || !(c == '.' || c == '?') || !(rest.is_empty() || rest.starts_with(sep))
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for p in rest.split(sep) {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let trailing = rest.ends_with(sep) && rest.split(sep).last() == Some("");
+    let last = parts.pop().map(|p| p.trim_end_matches(['.', ' ']));
+    let mut out = parts.join("\\");
+    if let Some(last) = last {
+        if !out.is_empty() {
+            out.push('\\');
+        }
+        out.push_str(last);
+        if trailing {
+            out.push('\\');
+        }
+    }
+    Some(out)
+}
+
+/// Whether the last component of `path` is a DOS device name (CON, PRN, AUX, NUL, COM1-9,
+/// LPT1-9; an extension or a trailing ':' allowed, case-insensitive).
+// provenance: wine-informed dlls/ntdll/path.c RtlIsDosDeviceName_U (the names)
+fn is_dos_device_name(path: &str) -> bool {
+    let last = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let last = last
+        .get(2..)
+        .filter(|_| last.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(last);
+    let base = last
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    let up = base.to_ascii_uppercase();
+    matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (up.len() == 4
+            && (up.starts_with("COM") || up.starts_with("LPT"))
+            && matches!(up.as_bytes()[3], b'1'..=b'9'))
 }
 
 /// NtCreateFile of a file or directory by its NT name: "\??\<DOS path>" (also "\DosDevices\",
@@ -423,6 +509,11 @@ pub fn NtCreateFile(
     const STATUS_OBJECT_PATH_SYNTAX_BAD: u32 = 0xc000_003b;
     const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
     const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+    // *handle is 0 before any check (Wine: unix/file.c NtCreateFile's first statement).
+    if handle != 0 {
+        ctx.memory.write::<u32>(handle, 0);
+    }
     // OBJECT_ATTRIBUTES: Length, RootDirectory, ObjectName, Attributes, ...
     let name_ptr = if attr != 0 {
         ctx.memory.read::<u32>(attr.wrapping_add(8))
@@ -470,6 +561,22 @@ pub fn NtCreateFile(
             }
             _ => dos.to_string(),
         };
+        // After "\??\" comes a DOS device: a drive ("C:") or UNC. Another name is looked up as
+        // a device in \?? (Wine: unix/file.c nt_to_unix_file_name_no_root -> get_dos_device, then
+        // the server's object namespace): no such object, not a file of the current directory.
+        let drive = dos.as_bytes().get(1) == Some(&b':') && dos.as_bytes()[0].is_ascii_alphabetic();
+        if !drive && !dos.starts_with("\\\\") {
+            crate::faked::faked!(
+                "ntdll",
+                "NtCreateFile of a \\??\\ device name other than a drive or UNC (CONIN$, NUL, COM1...): not found"
+            );
+            let status = if dos.contains('\\') {
+                STATUS_OBJECT_PATH_NOT_FOUND
+            } else {
+                STATUS_OBJECT_NAME_NOT_FOUND
+            };
+            break 'open (status, 0, 0);
+        }
         crate::kernel32::nt_create_file(&dos, access, attributes, sharing, disposition, options)
     };
     let (status, h, info) = status;
@@ -479,9 +586,13 @@ pub fn NtCreateFile(
             ctx.memory.write::<u32>(handle, h);
         }
     }
+    // The block's Status either way; its Information only on success (Wine: `done:` stores
+    // io->Status alone).
     if io != 0 {
         ctx.memory.write::<u32>(io, status);
-        ctx.memory.write::<u32>(io.wrapping_add(4), info);
+        if status == STATUS_SUCCESS {
+            ctx.memory.write::<u32>(io.wrapping_add(4), info);
+        }
     }
     status
 }
