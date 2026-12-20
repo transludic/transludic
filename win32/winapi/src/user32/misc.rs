@@ -149,14 +149,7 @@ pub fn CreateCursor(
     _pvXORPlane: Ptr<u8>,
 ) -> HCURSOR {
     crate::faked::faked!("user32", "CreateCursor: a handle whose cursor isn't drawn");
-    new_cursor_handle()
-}
-
-/// A new HCURSOR/HICON (one kind of object in Windows) for CreateCursor, CreateIcon and
-/// CreateIconIndirect (cursoricon.rs). (Above LoadCursorA's and LoadIconA's 0xc_0000 | id range.)
-pub(super) fn new_cursor_handle() -> u32 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    0xd_0000 | (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff)
+    super::cursoricon::new_cursor_handle()
 }
 
 /// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of a mask and color bitmap
@@ -174,7 +167,7 @@ pub fn CreateIcon(
     _lpbXORbits: u32,
 ) -> u32 {
     crate::faked::faked!("user32", "CreateIcon: a handle whose icon isn't drawn");
-    new_cursor_handle()
+    super::cursoricon::new_cursor_handle()
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA

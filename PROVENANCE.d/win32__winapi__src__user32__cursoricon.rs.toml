@@ -2,12 +2,12 @@
 path = "win32/winapi/src/user32/cursoricon.rs"
 class = "wine-port"
 scope = "file"
-functions = ["CreateIconIndirect", "stretch_blt_icon", "create_color_bitmap", "GetIconInfo (NtUserGetIconInfo, copy_bitmap)"]
+functions = ["CreateIconIndirect", "stretch_blt_icon", "GetIconInfo (NtUserGetIconInfo)", "copy_bitmap"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/user32/cursoricon.c CreateIconIndirect, stretch_blt_icon, create_color_bitmap", "wine-12.0-rc1 dlls/win32u/cursoricon.c NtUserGetIconInfo, copy_bitmap"]
+upstream = ["wine-12.0-rc1 dlls/user32/cursoricon.c CreateIconIndirect, stretch_blt_icon", "wine-12.0-rc1 dlls/win32u/cursoricon.c NtUserGetIconInfo, copy_bitmap"]
 introduced_by = []
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
-note = "contained in its own file (issue 2295); DestroyIcon/DestroyCursor bookkeeping is ours"
+note = "contained in its own file (issue 2295); new_cursor_handle and the DestroyIcon/DestroyCursor bookkeeping are ours"
 pending = "u32icon-fixes"

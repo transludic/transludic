@@ -3,9 +3,10 @@
 //! the caller's mask and colour bitmaps, GetIconInfo hands out copies of those, and DestroyIcon
 //! / DestroyCursor free them. Nothing draws them here (DrawIcon and SetCursor show nothing), so
 //! no alpha bitmap is made for drawing (Wine: create_alpha_bitmap).
-// provenance: wine-port dlls/user32/cursoricon.c CreateIconIndirect, stretch_blt_icon, create_color_bitmap; dlls/win32u/cursoricon.c NtUserGetIconInfo, copy_bitmap (LGPL-2.1-or-later)
+// provenance: wine-port dlls/user32/cursoricon.c CreateIconIndirect, stretch_blt_icon; dlls/win32u/cursoricon.c NtUserGetIconInfo, copy_bitmap (LGPL-2.1-or-later)
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use runtime::Context;
@@ -47,6 +48,34 @@ fn freed() -> MutexGuard<'static, BTreeSet<u32>> {
 /// it and doesn't answer it as the previous cursor; window.rs).
 pub(crate) fn is_freed(h: u32) -> bool {
     h != 0 && freed().contains(&h)
+}
+
+/// The next of the 0x1_0000 ids new_cursor_handle tries (it wraps).
+static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+/// A new HCURSOR/HICON (one kind of object in Windows) for CreateCursor, CreateIcon (misc.rs)
+/// and CreateIconIndirect: 0xd_0000 | a 16-bit id (above LoadCursorA's and LoadIconA's
+/// 0xc_0000 | id range). Wrapping, it skips the ids of live icons, and an id handed out again
+/// is no destroyed icon any more; NULL when every id is a live icon. (Wine: server/user.c
+/// alloc_user_entry reuses only freed entries, with a new generation in the handle's high word;
+/// the high word here says what kind of handle it is, so a reused id is the same handle.)
+// Ours (bookkeeping), not Wine's.
+pub(super) fn new_cursor_handle() -> u32 {
+    for _ in 0..0x1_0000 {
+        let h = 0xd_0000 | (NEXT_ID.fetch_add(1, Ordering::Relaxed) & 0xffff);
+        if !icons().contains_key(&h) {
+            freed().remove(&h);
+            return h;
+        }
+    }
+    log::warn!("CreateIcon/CreateCursor: all 0x10000 handles are live icons");
+    0
+}
+
+/// Tests: the id new_cursor_handle tries next (to wrap it without 0x10000 creations).
+#[cfg(test)]
+pub(super) fn set_next_cursor_id(id: u32) {
+    NEXT_ID.store(id, Ordering::Relaxed);
 }
 
 /// Bitmap `h`'s width, height and bits a pixel, if it is a bitmap.
@@ -103,6 +132,14 @@ pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
     } else {
         None
     };
+    let handle = new_cursor_handle();
+    if handle == 0 {
+        return 0;
+    }
+    crate::faked::faked!(
+        "user32",
+        "CreateIconIndirect: a handle whose icon/cursor isn't drawn"
+    );
     let (w, mut h) = color_size.unwrap_or((mw, mh));
     let (wi, hi) = (w as i32, h as i32);
     let color = if color_size.is_some() {
@@ -129,8 +166,6 @@ pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
     } else {
         [x_hot, y_hot]
     };
-    let handle = super::misc::new_cursor_handle();
-    freed().remove(&handle);
     icons().insert(
         handle,
         Icon {
@@ -180,7 +215,13 @@ pub fn GetIconInfo(ctx: &mut Context, hIcon: u32, piconinfo: u32) -> bool {
         .get(&hIcon)
         .map(|i| (i.is_icon, i.hotspot, i.mask, i.color));
     let Some((is_icon, [x, y], mask, color)) = found else {
-        if matches!(hIcon >> 16, 0xc | 0xd) && !is_freed(hIcon) {
+        if super::cursor_file::is_file_cursor(hIcon) {
+            // (Its 0xd0_xxxx handles aren't the 0xd_xxxx ones below.)
+            crate::faked::faked!(
+                "user32",
+                "GetIconInfo: FALSE for a LoadCursorFromFile cursor (no bitmaps kept for it)"
+            );
+        } else if matches!(hIcon >> 16, 0xc | 0xd) && !is_freed(hIcon) {
             // LoadIcon/LoadCursor's and CreateIcon/CreateCursor's stand-ins have no bitmaps.
             crate::faked::faked!(
                 "user32",

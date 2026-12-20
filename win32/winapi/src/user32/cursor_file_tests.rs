@@ -14,7 +14,7 @@ use crate::{
 const NAME: u32 = 0x1_0000;
 
 /// The probe's 32x32 1 bpp cursor, hotspot (5, 7).
-fn cur() -> Vec<u8> {
+pub(super) fn cur() -> Vec<u8> {
     let mut c = vec![0u8; 22 + 40 + 8 + 128 + 128];
     let dib = (c.len() - 22) as u32;
     c[2..4].copy_from_slice(&2u16.to_le_bytes());

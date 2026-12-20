@@ -303,3 +303,135 @@ fn destroying_the_current_cursor() {
         },
     );
 }
+
+/// GetIconInfo makes new bitmaps for the caller each time ("GetIconInfo creates bitmaps for the
+/// hbmMask and hbmColor members of ICONINFO. The calling application must manage these bitmaps
+/// and delete them": MSDN GetIconInfo; Wine: dlls/win32u/cursoricon.c NtUserGetIconInfo,
+/// copy_bitmap). Two calls' bitmaps differ, and deleting the first's leaves the second's (and
+/// the icon's own) whole.
+#[test]
+fn get_icon_info_hands_out_new_copies() {
+    own(
+        concat!(module_path!(), "::get_icon_info_hands_out_new_copies"),
+        |ctx| {
+            let bpp = display_bpp(ctx);
+            let (mask, color) = (bitmap(ctx, 16, 16, 1), bitmap(ctx, 16, 16, bpp));
+            let icon = create(ctx, true, 8, mask, color);
+            assert_ne!(icon, 0, "CreateIconIndirect failed");
+            let mut got = [[0u32; 2]; 2];
+            for g in &mut got {
+                assert!(GetIconInfo(ctx, icon, OUT), "GetIconInfo failed");
+                let [.., hbm_mask, hbm_color]: [u32; 5] = ctx.memory.read(OUT);
+                *g = [hbm_mask, hbm_color];
+            }
+            for i in 0..2 {
+                assert_ne!(got[0][i], got[1][i], "the same bitmap handed out twice");
+                assert_ne!(
+                    got[0][i],
+                    [mask, color][i],
+                    "the caller's bitmap handed out"
+                );
+            }
+            for b in got.iter().flatten() {
+                assert!(DeleteObject(ctx, HANDLE::from_raw(*b)));
+            }
+            icon_info(ctx, icon, 16, 16, 16, true, true);
+            assert_eq!(DestroyIcon(ctx, icon), 1);
+        },
+    );
+}
+
+/// The ids wrap at 0x10000: a live icon's id is skipped (it keeps its bitmaps), and a destroyed
+/// icon's id handed out again by CreateCursor, CreateIcon or CreateIconIndirect is a live handle
+/// (SetCursor takes it). cursoricon.rs new_cursor_handle (ours; Wine: server/user.c
+/// alloc_user_entry reuses only freed entries).
+#[test]
+fn handle_ids_wrap_past_live_and_destroyed_icons() {
+    own(
+        concat!(
+            module_path!(),
+            "::handle_ids_wrap_past_live_and_destroyed_icons"
+        ),
+        |ctx| {
+            let bpp = display_bpp(ctx);
+            let (mask, color) = (bitmap(ctx, 16, 16, 1), bitmap(ctx, 16, 16, bpp));
+            let live = create(ctx, true, 0, mask, color);
+            let dead = create(ctx, true, 0, mask, color);
+            assert!(live != 0 && dead != 0);
+            assert_eq!(DestroyIcon(ctx, dead), 1);
+            let (live_id, dead_id) = (live & 0xffff, dead & 0xffff);
+            // `h` (a stand-in or an icon) gone, and a destroyed icon at dead's id again.
+            let refree = |ctx: &mut Context, h: u32, is_icon: bool| {
+                if is_icon {
+                    assert_eq!(DestroyIcon(ctx, h), 1);
+                } else {
+                    DestroyCursor(ctx, h);
+                }
+                super::cursoricon::set_next_cursor_id(dead_id);
+                assert_eq!(create(ctx, true, 0, mask, color), dead);
+                assert_eq!(DestroyIcon(ctx, dead), 1);
+            };
+            for which in 0..3 {
+                let new = |ctx: &mut Context| match which {
+                    0 => CreateCursor(ctx, 0, 0, 0, 32, 32, Ptr::new(0), Ptr::new(0)),
+                    1 => CreateIcon(ctx, 0, 32, 32, 1, 1, 0, 0),
+                    _ => create(ctx, true, 0, mask, color),
+                };
+                super::cursoricon::set_next_cursor_id(0x1_0000 + live_id);
+                let h = new(ctx);
+                assert!(
+                    h != 0 && h != live,
+                    "{which}: live icon {live:#x} handed out again"
+                );
+                refree(ctx, h, which == 2);
+                super::cursoricon::set_next_cursor_id(0x1_0000 + dead_id);
+                let h = new(ctx);
+                assert_eq!(h, dead, "{which}: the destroyed icon's id");
+                crate::kernel32::set_last_error(0xdeadbeef);
+                SetCursor(ctx, h);
+                assert_eq!(
+                    crate::kernel32::last_error(),
+                    0xdeadbeef,
+                    "{which}: SetCursor refused it"
+                );
+                SetCursor(ctx, 0);
+                refree(ctx, h, which == 2);
+                assert_eq!(DestroyIcon(ctx, dead), 0);
+            }
+            icon_info(ctx, live, 16, 16, 16, true, true);
+            assert_eq!(DestroyIcon(ctx, live), 1);
+        },
+    );
+}
+
+/// GetIconInfo of a LoadCursorFromFile cursor: FALSE, ERROR_INVALID_CURSOR_HANDLE, logged
+/// faked! (no bitmaps are kept for it here; Wine answers its frame's).
+#[test]
+fn get_icon_info_of_a_file_cursor_is_logged() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::get_icon_info_of_a_file_cursor_is_logged"),
+        || {
+            let dir = std::env::temp_dir().join(format!("u32icon-curfile-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            std::fs::write("good.cur", super::cursor_file_tests::cur()).unwrap();
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let name = b"good.cur\0";
+            assert!(crate::guest::write_bytes(&mut ctx.memory, RET, name));
+            let cursor = LoadCursorFromFileA(ctx, RET);
+            assert_ne!(cursor, 0, "LoadCursorFromFileA failed");
+            crate::kernel32::set_last_error(0xdeadbeef);
+            assert!(!GetIconInfo(ctx, cursor, OUT), "GetIconInfo succeeded");
+            assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_CURSOR_HANDLE);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, n)| *area == "user32"
+                        && what.starts_with("GetIconInfo: FALSE for a LoadCursorFromFile")
+                        && *n > 0)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
