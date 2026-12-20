@@ -787,7 +787,7 @@ impl FreeList {
         if let Some(addr) = self.bins.get_mut(&size).and_then(|b| b.pop()) {
             mem.write::<u32>(addr, header);
             if let Some(busy) = &mut self.busy {
-                busy.insert(addr + 4);
+                busy.insert(addr.wrapping_add(4));
             }
             return Some(addr + 4);
         }
@@ -861,7 +861,7 @@ impl FreeList {
             self.large.insert(addr);
         }
         if let Some(busy) = &mut self.busy {
-            busy.insert(addr + 4);
+            busy.insert(addr.wrapping_add(4));
         }
         Some(addr + 4)
     }
@@ -936,7 +936,7 @@ impl FreeList {
             return;
         }
         if let Some(busy) = &mut self.busy {
-            busy.remove(&(addr + 4));
+            busy.remove(&addr.wrapping_add(4));
         }
         if !self.large.is_empty() {
             self.large.remove(&addr);

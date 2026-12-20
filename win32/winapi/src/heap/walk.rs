@@ -279,15 +279,16 @@ impl Heap {
             .segments
             .borrow()
             .iter()
-            .map(|r| u64::from(r.end - r.start))
+            .map(|r| u64::from(r.end.saturating_sub(r.start)))
             .chain(
                 self.big
                     .borrow()
                     .values()
-                    .map(|r| u64::from(r.end - r.start)),
+                    .map(|r| u64::from(r.end.saturating_sub(r.start))),
             )
-            .sum();
-        let cap = bytes / 8 + 4 * (self.segments.borrow().len() as u64 + 1);
+            .fold(0u64, u64::saturating_add);
+        let regions = (self.segments.borrow().len() as u64).saturating_add(1);
+        let cap = (bytes >> 3).saturating_add(regions.saturating_mul(4));
         let mut entry = self.walk(mem, 0, 0);
         for _ in 0..cap {
             let Ok(e) = entry else {

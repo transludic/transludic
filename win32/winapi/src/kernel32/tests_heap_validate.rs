@@ -96,8 +96,8 @@ fn zero_memory_clears_the_tail_slack() {
 }
 
 fn set_lfh(ctx: &mut runtime::Context, heap: u32) {
-    ctx.memory.write::<u32>(0x1_0200, 2); // HeapCompatibilityInformation: the LFH
-    assert!(HeapSetInformation(ctx, heap, 0, 0x1_0200, 4));
+    ctx.memory.write::<u32>(0x200, 2); // HeapCompatibilityInformation: the LFH
+    assert!(HeapSetInformation(ctx, heap, 0, 0x200, 4));
 }
 
 /// Wine: dlls/ntdll/heap.c heap_validate_ptr -> validate_used_block checks the one block: TRUE
@@ -145,6 +145,7 @@ fn heap_validate_lfh_big_large_and_grown_segment_blocks() {
                 blocks.push(HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x5000));
                 assert!(blocks.len() < 0x1000, "the heap never grew");
             }
+            assert!(blocks.len() >= 2, "{} blocks", blocks.len());
             let first = blocks[0];
             let last = *blocks.last().unwrap();
             assert!(HeapValidate(&mut ctx, heap, 0, first));
