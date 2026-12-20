@@ -63,7 +63,7 @@ fn ext(d: u64) -> [u8; 10] {
     let (e2, m) = match e {
         0x7ff => (0x7fff, 1u64 << 63 | f << 11),
         0 => (0, f << 11),
-        _ => (e - 1023 + 16383, 1u64 << 63 | f << 11),
+        _ => (e + (16383 - 1023), 1u64 << 63 | f << 11),
     };
     let mut o = [0u8; 10];
     o[..8].copy_from_slice(&m.to_le_bytes());
@@ -75,9 +75,9 @@ fn ext(d: u64) -> [u8; 10] {
 fn cases() -> (Vec<(String, Asm)>, Vec<(u8, u8)>) {
     let (mut v, mut k) = (Vec::new(), Vec::new());
     macro_rules! ops {
-        ($($n:literal $op:ident;)*) => {$(
+        ($($n:literal $op:ident $op2:ident;)*) => {$(
             v.push(case(concat!(stringify!($op), " st(0), st(1)"), |a| {
-                a.$op(st0, st1)?;
+                a.$op2(st0, st1)?;
                 a.fstp(qword_ptr(esi + 16))?;
                 a.ret()
             }));
@@ -95,12 +95,12 @@ fn cases() -> (Vec<(String, Asm)>, Vec<(u8, u8)>) {
         )*};
     }
     ops! {
-        0 fadd;
-        1 fsub;
-        2 fsubr;
-        3 fmul;
-        4 fdiv;
-        5 fdivr;
+        0 fadd fadd_2;
+        1 fsub fsub_2;
+        2 fsubr fsubr_2;
+        3 fmul fmul_2;
+        4 fdiv fdiv_2;
+        5 fdivr fdivr_2;
     }
     (v, k)
 }
