@@ -11,16 +11,13 @@ use khronos_egl as egl;
 /// initialize); a variable already set is kept. Child processes (CreateProcess's pe-interp)
 /// inherit what is set here and log it as the user's.
 ///
-/// Run once per process: program startup calls it (init_env_defaults, before host::init and
-/// any guest thread), and create/create_core call it again for the tests and tools that make a
-/// context without going through program startup, where it is a no-op if startup ran.
+/// Run once per process, from create/create_core when the first EGL context is made (not at
+/// program startup: SDL's own window renderer, made by CreateWindow before that, must not see
+/// these variables, or its present could move to another GPU; review round 2, issue 2302).
 fn set_env_defaults() -> EnvDefaults {
-    // SAFETY: setenv must not race a getenv on another thread. At program startup
-    // (winapi::run's load_bits, program::run) no guest thread exists yet and the host (SDL,
-    // audio) is not initialized; the only other threads then are pe-interp's parent-watch (it
-    // reads no environment) and, in pe-interp, the process's first thread, which is waiting in
-    // join. The create/create_core fallback runs this only when startup didn't (unit tests,
-    // gltest), where the caller owns that precondition, as before this was hoisted.
+    // SAFETY: setenv must not race a getenv on another thread. The caller (create/create_core,
+    // on the thread making the first context) owns that precondition, as before issue 2302:
+    // other threads may exist then, which is the open race of issue 2337.
     unsafe {
         if std::env::var_os("EGL_PLATFORM").is_none() {
             std::env::set_var("EGL_PLATFORM", "surfaceless");
@@ -69,8 +66,8 @@ fn env_defaults() -> &'static EnvDefaults {
     ENV_DEFAULTS.get_or_init(set_env_defaults)
 }
 
-/// Program startup's call (issue 2302): the EGL environment defaults, before any guest thread
-/// exists, so the setenv can't race a getenv (see set_env_defaults).
+/// The tests' entry: the EGL environment defaults without making a context.
+#[cfg(test)]
 pub(crate) fn init_env_defaults() {
     env_defaults();
 }
