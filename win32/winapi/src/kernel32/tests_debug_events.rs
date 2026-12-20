@@ -191,10 +191,12 @@ fn wait_covers_all_debuggees_whatever_handles_are_closed() {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
-            // The first child runs on; the second exits (5) a moment after it starts.
+            // The first child runs on; the second exits (5) a moment after it starts. (`exec`:
+            // TerminateProcess below ends the sleep itself, not just the shell, so no orphan holds
+            // this child's output pipe open for the rest of its sleep.)
             let marker = dir.join("first-started");
             let script = format!(
-                "if [ -e '{m}' ]; then sleep 0.3; exit 5; else touch '{m}'; sleep 30; fi",
+                "if [ -e '{m}' ]; then sleep 0.3; exit 5; else touch '{m}'; exec sleep 120; fi",
                 m = marker.display()
             );
             set_spawner(sh(Box::leak(script.into_boxed_str())));
@@ -211,9 +213,14 @@ fn wait_covers_all_debuggees_whatever_handles_are_closed() {
                 debugger_hp.push((pid, ev(&ctx, 4)));
                 assert!(ContinueDebugEvent(&mut ctx, pid, tid, DBG_CONTINUE));
             }
-            let t0 = std::time::Instant::now();
-            assert!(WaitForDebugEvent(&mut ctx, EV, 10_000));
-            assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+            // One wait with no budget, and the first child must still be running when it
+            // returns: a wait on the first debuggee alone (the bug) ends only with its exit, 120 s
+            // on. Not a wall-clock bound (it was `< 5 s`): a test job can be frozen for minutes
+            // (tools/quiet.sh freezes dxbulk.slice, where buildq runs the gates), which failed it
+            // with the wait correct (issue 2352). A real hang is ended by in_own_process's watchdog.
+            assert!(WaitForDebugEvent(&mut ctx, EV, u32::MAX));
+            let still_running = WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp1), 0);
+            assert_eq!(still_running, 0x102); // WAIT_TIMEOUT
             assert_eq!(
                 (ev(&ctx, 0), ev(&ctx, 1), ev(&ctx, 3)),
                 (EXIT_PROCESS_DEBUG_EVENT, pid2, 5)
@@ -231,7 +238,7 @@ fn wait_covers_all_debuggees_whatever_handles_are_closed() {
             assert!(!WaitForDebugEvent(&mut ctx, EV, 50));
             assert_eq!(GetLastError(&mut ctx), 121);
             assert!(TerminateProcess(&mut ctx, hp1, 9));
-            assert!(WaitForDebugEvent(&mut ctx, EV, 10_000));
+            assert!(WaitForDebugEvent(&mut ctx, EV, u32::MAX));
             assert_eq!(
                 (ev(&ctx, 0), ev(&ctx, 1), ev(&ctx, 3)),
                 (EXIT_PROCESS_DEBUG_EVENT, pid1, 9)

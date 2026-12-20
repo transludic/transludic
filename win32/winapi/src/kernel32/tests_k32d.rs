@@ -107,6 +107,13 @@ fn wait_until(ctx: &mut Context, what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+/// The liveness waits below (an event the other thread will set) have no budget of their own:
+/// a test job can be frozen whole for minutes (tools/quiet.sh freezes dxbulk.slice, where buildq
+/// runs the gates, for each timing run), and a wait whose timeout ran out while frozen returned
+/// WAIT_TIMEOUT at the thaw, before the thread that sets the event got a turn (issue 2352). A
+/// real hang is ended by in_own_process's watchdog. What each test checks is unchanged.
+const INFINITE: u32 = u32::MAX;
+
 fn event(ctx: &mut Context, manual: bool, set: bool) -> HANDLE {
     super::CreateEventW(ctx, Ptr::new(0), manual, set, Ptr::new(0))
 }
@@ -139,14 +146,14 @@ fn signalled_wait_does_not_starve_others() {
             );
             assert!(!w.is_null());
             WAIT_H.store(w.to_raw(), SeqCst);
-            assert_eq!(super::WaitForSingleObject(ctx, first, 30_000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, first, INFINITE), 0);
             let seen = COUNT.load(SeqCst);
             assert!(seen > 0, "the wait thread never ran");
             assert!(
                 seen < LIMIT,
                 "the main thread got no turn until the wait ended ({seen} callbacks)"
             );
-            assert_eq!(super::WaitForSingleObject(ctx, done, 30_000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, done, INFINITE), 0);
         },
     );
 }
@@ -177,13 +184,13 @@ fn granted_callback_survives_unregister() {
             );
             assert!(!w.is_null());
             assert!(super::SetEvent(ctx, handle));
-            assert_eq!(super::WaitForSingleObject(ctx, started, 5000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, started, INFINITE), 0);
             // The wait has claimed the event and been granted it (AFTER_WAIT runs after the
             // grant decision), so UnregisterWait reports ERROR_IO_PENDING.
             set_last_error(0);
             let r = super::UnregisterWait(ctx, w.to_raw());
             assert_eq!((r, last_error()), (false, 997));
-            assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, complete, INFINITE), 0);
             // (The event stays reset: the wait consumed it.)
             assert_eq!(super::WaitForSingleObject(ctx, handle, 0), 0x102);
         },
