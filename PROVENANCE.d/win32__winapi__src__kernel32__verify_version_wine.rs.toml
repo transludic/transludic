@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = "VerifyVersionInfo's field comparison, contained; system.rs VerifyVersionInfoA/W read the structure and call it (was an always-true stub; version.c:673)"
-pending = "k32push-fixes"
