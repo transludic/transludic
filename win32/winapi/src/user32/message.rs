@@ -1266,9 +1266,10 @@ fn peek_message_w(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
-    // PM_QS_* (the high word: QS_* bits) limits what is looked at. Sent messages aren't queued
-    // here (SendMessage calls the procedure at once), so a mask with none of the posted, input,
-    // paint, timer or hotkey kinds (PM_QS_SENDMESSAGE alone) finds nothing. Wine:
+    // PM_QS_* (the high word: QS_* bits) limits what is looked at. Sent messages run whatever
+    // the mask (other threads' and processes' sends, sent.rs), so a mask with none of the
+    // posted, input, paint, timer or hotkey kinds (PM_QS_SENDMESSAGE alone) runs those and
+    // returns no message. Wine:
     // dlls/win32u/message.c peek_message (the server's get_message: only the kinds in the
     // mask); user32 tests msg.c test_quit_message (WM_QUIT isn't seen with PM_QS_SENDMESSAGE).
     const QS_QUEUED: u32 =
@@ -1435,6 +1436,9 @@ fn queue_due_timers(queue: &mut MessageQueue) {
 /// (a GetMessage loop gets its timers as a PeekMessage one does); without, it waits for input.
 fn get_main_message() -> MSG {
     loop {
+        // Each look counts for SMTO_ABORTIFHUNG (Wine: server/queue.c get_message sets the
+        // queue's access_time on every call; review round 2, finding 4).
+        super::sent::looked(MAIN_THREAD_ID);
         queue_foreign_posts();
         // (Also the messages other threads of this process sent: sent.rs, issue 2213.)
         if crate::kernel32::xproc::sends_waiting() || super::sent::waiting(MAIN_THREAD_ID) {
@@ -2315,16 +2319,39 @@ pub(crate) fn run_foreign_sends(ctx: &mut Context) {
     });
 }
 
-/// A SendMessage to another process's window waiting for its reply: the messages other
-/// processes sent to this one run (run_foreign_sends), and, unless SMTO_BLOCK, those this
-/// process's other threads sent to this thread (sent.rs), so a send cycle through another
-/// process and another thread doesn't wait for good (review round 1 of issue 2213, finding 6).
-// Wine: dlls/win32u/message.c wait_message_reply (process_sent_messages, one queue for both)
+/// A SendMessage to another process's window waiting for its reply: unless SMTO_BLOCK, the
+/// messages other processes sent to this one run (run_foreign_sends) and those this process's
+/// other threads sent to this thread (sent.rs), so a send cycle through another process and
+/// another thread doesn't wait for good (review round 1 of issue 2213, finding 6); under
+/// SMTO_BLOCK neither runs. (SendMessageTimeout refuses another process's window before this,
+/// send_message_timeout_kind, so only SendMessage's flags 0 come here today.)
+// Wine: dlls/win32u/message.c wait_message_reply (process_sent_messages, one queue for both,
+// only without SMTO_BLOCK)
 pub(crate) fn run_sends_while_waiting(ctx: &mut Context, flags: u32) {
-    run_foreign_sends(ctx);
-    if flags & super::sent::SMTO_BLOCK == 0 {
-        super::sent::process(ctx);
+    if flags & super::sent::SMTO_BLOCK != 0 {
+        return;
     }
+    run_foreign_sends(ctx);
+    super::sent::process(ctx);
+}
+
+/// SendNotifyMessage to one window (or the desktop) of this process: this thread's gets the
+/// message at once; another thread's is queued for its thread, nothing waits (sent.rs, issue
+/// 2213); a window whose thread has ended: FALSE.
+fn notify_one(ctx: &mut Context, hwnd: u32, msg: u32, w: WPARAM, l: LPARAM, wide: bool) -> bool {
+    if let Some(owner) = super::wnd::with_window(HWND::from_raw(hwnd), |wi| wi.tid) {
+        match super::sent::route(ctx, owner) {
+            super::sent::Route::Queue => {
+                super::sent::post(ctx, owner, hwnd, msg, w, l, Some(wide), None);
+                return true;
+            }
+            // Wine: process_message's is_exiting_thread: FALSE.
+            super::sent::Route::Gone => return false,
+            super::sent::Route::Direct => {}
+        }
+    }
+    super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
+    true
 }
 
 /// SendNotifyMessage: a window of this thread gets the message at once (its procedure runs,
@@ -2366,27 +2393,16 @@ fn send_notify_message(
                 .filter(|(_, wi)| wi.style & 0xc000_0000 != 0x4000_0000)
                 .map(|(&h, _)| h)
                 .collect();
+            // Each one as SendNotifyMessage to it: another thread's queued, nothing waits
+            // (Wine: broadcast_message -> send_notify_message per window).
             for h in tops {
-                super::wnd::send_kind(wide, || super::send_message(ctx, h, msg, w, l));
+                notify_one(ctx, h, msg, w, l, wide);
             }
         }
         return true;
     }
     if hwnd == super::DESKTOP_HWND || super::wnd::is_window(hwnd) {
-        // Another thread's window: queued for its thread, nothing waits (sent.rs, issue 2213).
-        if let Some(owner) = super::wnd::with_window(hWnd, |wi| wi.tid) {
-            match super::sent::route(ctx, owner) {
-                super::sent::Route::Queue => {
-                    super::sent::post(ctx, owner, hwnd, msg, w, l, Some(wide), None);
-                    return true;
-                }
-                // Wine: process_message's is_exiting_thread: FALSE.
-                super::sent::Route::Gone => return false,
-                super::sent::Route::Direct => {}
-            }
-        }
-        super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
-        return true;
+        return notify_one(ctx, hwnd, msg, w, l, wide);
     }
     // Another process's window (issue 1463): queued there.
     if crate::kernel32::xproc::notify_foreign(hwnd, msg, w, l) {

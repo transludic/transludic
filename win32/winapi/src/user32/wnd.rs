@@ -1320,11 +1320,18 @@ fn maximize_created(ctx: &mut Context, hwnd: u32, style: u32) {
 
 #[win32_derive::dllexport]
 pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
-    // Wine: dlls/win32u/window.c user_destroy_window: a handle that is no window of this thread,
-    // or the desktop, fails with ERROR_ACCESS_DENIED.
+    // Wine: dlls/win32u/window.c user_destroy_window 5576 (is_current_thread_window): a handle
+    // that is no window of this thread (another thread's included), or the desktop, fails with
+    // ERROR_ACCESS_DENIED.
     const ERROR_ACCESS_DENIED: u32 = 5;
     let h = hWnd.to_raw();
-    if h == super::DESKTOP_HWND || !state().windows.borrow().windows.contains_key(&h) {
+    let mine = state()
+        .windows
+        .borrow()
+        .windows
+        .get(&h)
+        .is_some_and(|w| w.tid == ctx.thread_id);
+    if h == super::DESKTOP_HWND || !mine {
         crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
@@ -3108,8 +3115,9 @@ pub(crate) fn set_focus_window_ex(ctx: &mut Context, hwnd: u32, notify_new: bool
     // WM_KILLFOCUS, which as a cross-thread send would wait for that thread to pump, e.g. a
     // thread whose SetForegroundWindow the main thread waits for (d3d8/d3d9 device.c
     // test_wndproc's wndproc_thread).
+    // (The window's own thread, as route() takes it: activate's map misses some windows.)
     let prev_thread = if previous != 0 {
-        super::activate::window_thread(previous)
+        with_window(HWND::from_raw(previous), |w| w.tid).unwrap_or(0)
     } else {
         0
     };

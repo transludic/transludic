@@ -161,6 +161,41 @@ fn push(q: &mut Queues, e: Entry) {
     q.entries.push(e);
 }
 
+/// A SendMessageCallback's reply `result`, queued to its sender `to`: the callback runs there
+/// (Wine: server/queue.c store_message_result queues it as a MSG_CALLBACK_RESULT).
+fn push_callback_result(
+    q: &mut Queues,
+    to: u32,
+    hwnd: u32,
+    msg: u32,
+    proc_: u32,
+    data: u32,
+    result: u32,
+) {
+    let id = q.next_id;
+    q.next_id = q.next_id.wrapping_add(1);
+    push(
+        q,
+        Entry {
+            id,
+            from: 0,
+            to,
+            hwnd,
+            msg,
+            w: 0,
+            l: 0,
+            wide: None,
+            kind: Kind::CallbackResult {
+                proc_,
+                data,
+                result,
+            },
+            state: State::Queued,
+            abandoned: false,
+        },
+    );
+}
+
 /// Thread `tid`'s sent queue is empty: its QS_SENDMESSAGE changed bit clears (Wine:
 /// server/queue.c remove_queue_message -> clear_queue_bits(QS_SENDMESSAGE)).
 fn clear_changed_if_empty(q: &mut Queues, tid: u32) {
@@ -500,28 +535,7 @@ fn reply(id: u64, result: u32) {
             Kind::Callback { proc_, data } if !e.abandoned => {
                 let (from, hwnd, msg) = (e.from, e.hwnd, e.msg);
                 q.entries.remove(i);
-                let id = q.next_id;
-                q.next_id = q.next_id.wrapping_add(1);
-                push(
-                    &mut q,
-                    Entry {
-                        id,
-                        from: 0,
-                        to: from,
-                        hwnd,
-                        msg,
-                        w: 0,
-                        l: 0,
-                        wide: None,
-                        kind: Kind::CallbackResult {
-                            proc_,
-                            data,
-                            result,
-                        },
-                        state: State::Queued,
-                        abandoned: false,
-                    },
-                );
+                push_callback_result(&mut q, from, hwnd, msg, proc_, data, result);
                 wake_now = true;
             }
             _ => {
@@ -608,28 +622,7 @@ pub(crate) fn window_destroyed(hwnd: u32) {
             }
         });
         for (from, msg, proc_, data) in results {
-            let id = q.next_id;
-            q.next_id = q.next_id.wrapping_add(1);
-            push(
-                &mut q,
-                Entry {
-                    id,
-                    from: 0,
-                    to: from,
-                    hwnd,
-                    msg,
-                    w: 0,
-                    l: 0,
-                    wide: None,
-                    kind: Kind::CallbackResult {
-                        proc_,
-                        data,
-                        result: 0,
-                    },
-                    state: State::Queued,
-                    abandoned: false,
-                },
-            );
+            push_callback_result(&mut q, from, hwnd, msg, proc_, data, 0);
             wake_now = true;
         }
         for tid in receivers {
@@ -647,6 +640,19 @@ pub(crate) fn window_destroyed(hwnd: u32) {
 pub(crate) fn receiver_gone(tid: u32) {
     {
         let mut q = queues();
+        // A SendMessageCallback to it that nobody gave up on, taken or not: its callback runs on
+        // its sender with result 0 (Wine: msg_queue_destroy -> empty_msg_list -> free_message and
+        // cleanup_results -> reply_message, both store_message_result, which queues the callback
+        // to the sender; as window_destroyed does).
+        let results: Vec<(u32, u32, u32, u32, u32)> = q
+            .entries
+            .iter()
+            .filter(|e| e.to == tid && e.from != tid && !e.abandoned)
+            .filter_map(|e| match e.kind {
+                Kind::Callback { proc_, data } => Some((e.from, e.hwnd, e.msg, proc_, data)),
+                _ => None,
+            })
+            .collect();
         q.entries.retain(|e| {
             !(e.to == tid && (e.kind != Kind::Send || e.abandoned))
                 && !(e.from == tid && matches!(e.state, State::Replied(_) | State::Failed))
@@ -661,6 +667,9 @@ pub(crate) fn receiver_gone(tid: u32) {
         }
         q.changed.retain(|&t| t != tid);
         q.looked.retain(|&(t, _)| t != tid);
+        for (from, hwnd, msg, proc_, data) in results {
+            push_callback_result(&mut q, from, hwnd, msg, proc_, data, 0);
+        }
     }
     wake();
 }
