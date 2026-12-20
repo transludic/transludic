@@ -7,7 +7,9 @@
 //! with tc TC_HOOK=<the functions in <dir>/functions.txt> (one hex address first on each line):
 //! from presented frame `after` (default 0), at most every `gap` frames (default 30) per function
 //! and up to `k` (default 8) per function, at most `site` (default k/2, at least 1) per return
-//! address, a hooked call forks a child that
+//! address (failed samples have their own cap per site, `site` doubled, so a site whose samples
+//! keep failing stops costing forks but doesn't use up the function's quota), a hooked call forks
+//! a child that
 //!   1. protects all guest memory and runs the function to its return with rdtsc frozen,
 //!      recording every page it touches as it was before (the inputs), every builtin it calls
 //!      (target, esp, the state after it and the guest bytes it wrote), and the state after it
@@ -15,26 +17,52 @@
 //!   2. puts the inputs back and runs it again with the builtins stubbed from the record, with
 //!      only the recorded pages accessible: the outputs must match (`check`) and it must touch
 //!      no other page;
-//!   3. writes the entry: `<dir>/entries/<addr>-<n>.txt` and the touched pages, deduplicated by
-//!      content, under `<dir>/pages/`. A dropped sample is a line in `<dir>/capture.log`.
+//!   3. writes the entry: `<dir>/entries/<addr>-<n>.txt` (the first n not taken yet, so a second
+//!      capture into the same dir adds to it) and the touched pages, deduplicated by content,
+//!      under `<dir>/pages/`. A dropped sample is a line in `<dir>/capture.log`.
+//!
+//! Builtins in a capture child: only those in `PURE_BUILTINS` run (no file, socket, GPU or audio
+//! I/O, no waiting on another thread); a call to any other is a dropped sample ("impure builtin
+//! <address>"), and the builtin never runs. That is what makes sharing the game's open file
+//! descriptions and shared mappings with the child safe: nothing in it uses them, so a ReadFile
+//! can't move the game's file offset or a GPU call write to its command stream. Grow the list
+//! from capture.log. A builtin runs with all guest memory closed, and the pages it touches are
+//! copied on their first touch, so recording a call costs the pages it touches, not every page
+//! the sample has touched. A syscall that fails with EFAULT (a guest buffer the kernel found
+//! closed) drops the sample too.
 //!
 //! Every 600 frames `<dir>/counts.txt` gets a line of calls per function so far (weights).
-//! Calls nested inside a sampled call to other listed functions are in its entry (`nested`).
+//! Calls nested inside a sampled call to other listed functions are in its entry (`nested`; the
+//! sampled call itself isn't one).
 //!
-//! THESEUS_REPLAY=<dir>[,reps=<R>][,fn=<hex addr>][,out=<file>]: once the program's modules are
-//! mapped (before any DllMain or its entry point), run every entry of the corpus instead: in a
-//! child per entry, R times (default 11) from its inputs, builtins stubbed; the first run's outputs
-//! are checked, and user cycles and instructions on the performance cores are counted for each.
-//! Prints a line per entry and a table per function (medians of runs 2..R), then exits.
+//! THESEUS_REPLAY=<dir>[,reps=<R>][,fn=<hex addr>][,out=<file>][,code=0]: once the program's
+//! modules are mapped (before any DllMain or its entry point), run every entry of the corpus
+//! instead: in a child per entry, R times (default 11) from its inputs, builtins stubbed, the
+//! translations run (never a lifted replacement: as in capture). Only the entry's pages are open
+//! (read-write), plus the modules' executable sections read-only (a JIT or the interpreter reads
+//! code; `code=0` closes them too); a read of any other guest page fails the entry ("unrecorded
+//! page at <addr>"), and so does a write to a page it didn't record ("stray write"). A builtin
+//! call the record doesn't have, or one from another place, to another builtin, with another esp
+//! or other stack arguments, fails it at once (the real builtin never runs). Every run is
+//! checked, not only the first: a check costs about what putting the inputs back does, runs after
+//! the counters stop, and a JIT may tier up to new code on any run. User cycles and instructions
+//! on the performance cores are counted for each run. Prints a line per entry and a table per
+//! function (medians of runs 2..R), then exits.
 //!
 //! What a check compares (as THESEUS_DIFFTEST does): where the function returned, eax ebx esi edi
 //! ebp esp, the x87 stack, DF, and the bytes of every recorded page except the dead stack below
 //! the entry esp. Flags, ecx/edx and xmm aren't compared (code generators may leave them
-//! differently: tc's Rust mode doesn't write flags at `ret`), but are recorded.
+//! differently: tc's Rust mode doesn't write flags at `ret`), but are recorded. The dead stack
+//! is left out because each code generator leaves its own scratch there; the stack arguments of
+//! a builtin call, which sit there, are compared at the call instead: as many words as the
+//! builtin popped (stdcall; at most the 6 recorded), none for a builtin that pops none (cdecl:
+//! its argument count isn't known, and the words past the arguments are generator scratch).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 
 use runtime::{ContFn, Context};
 
@@ -356,24 +384,47 @@ pub fn check(e: &Entry, pre: &[Vec<u8>], ret: u32, out: &State, mem: &[u8]) -> O
         return Some("DF differs".to_string());
     }
     let dead = dead_range(e.input.r[ESP]);
-    for ((a, l, _), p) in e.pages.iter().zip(pre) {
-        let mut want = p.clone();
-        for (wa, wb) in &e.writes {
-            // The part of the run inside this page.
-            for (k, b) in wb.iter().enumerate() {
-                let x = wa.wrapping_add(k as u32);
-                if x >= *a && x < a.wrapping_add(*l) {
-                    if let Some(slot) = want.get_mut(x.wrapping_sub(*a) as usize) {
-                        *slot = *b;
-                    }
+    // The expected bytes: the pages before, with the written runs placed by binary search over
+    // the pages sorted by address (each run costs its own length, not pages x length).
+    let mut want: Vec<Vec<u8>> = pre.to_vec();
+    let mut order: Vec<usize> = (0..e.pages.len().min(want.len())).collect();
+    let lo_of = |i: usize| e.pages.get(i).map_or(0u64, |p| p.0 as u64);
+    order.sort_unstable_by_key(|&i| lo_of(i));
+    for (wa, wb) in &e.writes {
+        let (start, end) = (*wa as u64, *wa as u64 + wb.len() as u64);
+        let first = order
+            .partition_point(|&i| lo_of(i) <= start)
+            .saturating_sub(1);
+        for &i in order.get(first..).unwrap_or(&[]) {
+            let (Some(&(lo, l, _)), Some(page)) = (e.pages.get(i), want.get_mut(i)) else {
+                continue;
+            };
+            let (lo, hi) = (lo as u64, lo as u64 + l as u64);
+            if lo >= end {
+                break;
+            }
+            let (from, to) = (start.max(lo), end.min(hi));
+            if from >= to {
+                continue;
+            }
+            let src = wb.get((from - start) as usize..(to - start) as usize);
+            let dst = page.get_mut((from - lo) as usize..(to - lo) as usize);
+            if let (Some(src), Some(dst)) = (src, dst) {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = *s;
                 }
             }
         }
+    }
+    for ((a, l, _), want) in e.pages.iter().zip(&want) {
         let got = mem.get(*a as usize..(*a as usize).wrapping_add(*l as usize));
         let Some(got) = got else {
             return Some(format!("page {a:x} outside guest memory"));
         };
-        for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        if got == want.as_slice() {
+            continue;
+        }
+        for (k, (g, w)) in got.iter().zip(want).enumerate() {
             let x = a.wrapping_add(k as u32);
             if g != w && !dead.contains(&x) {
                 return Some(format!("memory {x:x}: {g:02x}, expected {w:02x}"));
@@ -449,35 +500,166 @@ static mut T_LEN: usize = 0;
 static mut T_N: usize = 0;
 static mut T_ADDR: [usize; TOUCH_MAX] = [0; TOUCH_MAX];
 static mut T_BUF: *mut u8 = std::ptr::null_mut();
-/// Set when a page is touched while `T_STRICT` (the verifying run: only recorded pages may be).
+/// A byte per host page of the guest span: nonzero once the page is touched (in T_ADDR).
+static mut T_MAP: *mut u8 = std::ptr::null_mut();
+/// While a builtin runs in a capture child: the pages it touches, each one's bytes before.
+static mut D_N: usize = 0;
+static mut D_ADDR: [usize; TOUCH_MAX] = [0; TOUCH_MAX];
+static mut D_BUF: *mut u8 = std::ptr::null_mut();
+static T_IN_BUILTIN: AtomicBool = AtomicBool::new(false);
+/// A verifying or replaying run: only the recorded pages are open, and a fault on any other
+/// page of the guest span ends the child with "unrecorded page" or "stray write".
 static T_STRICT: AtomicBool = AtomicBool::new(false);
-static T_ESCAPED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_touch(_sig: i32, info: *mut libc::siginfo_t, _uctx: *mut libc::c_void) {
+// ------------------------------------------------------------------------------- failing at once
+
+/// Where a child's report goes (its pipe), and the prefix of a failure line ("drop verify ",
+/// "<entry> FAIL "): `fail` writes them and ends the child.
+static FAIL_FD: AtomicI32 = AtomicI32::new(-1);
+static mut FAIL_PREFIX: [u8; 160] = [0; 160];
+static FAIL_PREFIX_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn set_fail(fd: i32, prefix: &str) {
+    let b = prefix.as_bytes();
+    let n = b.len().min(160);
+    unsafe {
+        #[allow(static_mut_refs)]
+        for (d, s) in FAIL_PREFIX.iter_mut().zip(b.get(..n).unwrap_or(&[])) {
+            *d = *s;
+        }
+    }
+    FAIL_PREFIX_LEN.store(n, Relaxed);
+    FAIL_FD.store(fd, Relaxed);
+}
+
+/// End the child with a failure line: the prefix, `parts`, a newline. Allocates nothing, so the
+/// fault handler can call it. Without a report pipe (not in a child: can't happen, the hooks
+/// that call it are only installed in one), to stderr.
+fn fail(parts: &[&[u8]]) -> ! {
+    let fd = FAIL_FD.load(Relaxed);
+    let fd = if fd < 0 { 2 } else { fd };
+    let n = FAIL_PREFIX_LEN.load(Relaxed);
+    unsafe {
+        #[allow(static_mut_refs)]
+        let prefix = FAIL_PREFIX.get(..n).unwrap_or(&[]);
+        for p in std::iter::once(prefix).chain(parts.iter().copied()) {
+            crate::hookbench::write_all(fd, p);
+        }
+        crate::hookbench::write_all(fd, b"\n");
+        libc::_exit(0)
+    }
+}
+
+fn fail_msg(msg: &str) -> ! {
+    fail(&[msg.as_bytes()])
+}
+
+/// `v` in lower-case hex, no leading zeros, into `buf`.
+fn hex_into(buf: &mut [u8; 16], v: usize) -> &[u8] {
+    let mut i = 16usize;
+    let mut v = v;
+    loop {
+        i = i.wrapping_sub(1);
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = b"0123456789abcdef".get(v & 15).copied().unwrap_or(b'?');
+        }
+        v >>= 4;
+        if v == 0 || i == 0 {
+            break;
+        }
+    }
+    buf.get(i..).unwrap_or(&[])
+}
+
+/// Whether the fault in `uctx` was a write (x86-64's page-fault error code, bit 1).
+fn fault_was_write(uctx: *mut libc::c_void) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let uc = &*(uctx as *const libc::ucontext_t);
+        uc.uc_mcontext
+            .gregs
+            .get(libc::REG_ERR as usize)
+            .is_some_and(|e| e & 2 != 0)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = uctx;
+        false
+    }
+}
+
+extern "C" fn on_touch(_sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
     unsafe {
         let at = (*info).si_addr() as usize;
-        let lo = T_BASE & !0xfff;
-        if at < lo || at.wrapping_sub(T_BASE) >= T_LEN.wrapping_add(4096) || T_N >= TOUCH_MAX {
-            // Not ours (or too many pages): die of it as without the handler.
+        let (lo, len) = guest_span();
+        if at < lo || at.wrapping_sub(lo) >= len {
+            // Not ours: die of it as without the handler.
             libc::signal(libc::SIGSEGV, libc::SIG_DFL);
             libc::signal(libc::SIGBUS, libc::SIG_DFL);
             return;
         }
+        if T_STRICT.load(Relaxed) {
+            let mut b = [0u8; 16];
+            let what: &[u8] = if fault_was_write(uctx) {
+                b"stray write to unrecorded page at "
+            } else {
+                b"unrecorded page at "
+            };
+            fail(&[what, hex_into(&mut b, at.wrapping_sub(T_BASE))]);
+        }
         let page = at & !0xfff;
+        let slot = T_MAP.wrapping_add(page.wrapping_sub(lo) >> 12);
+        let seen = *slot != 0;
+        if !seen && T_N >= TOUCH_MAX {
+            fail(&[b"too many pages"]);
+        }
+        let in_builtin = T_IN_BUILTIN.load(Relaxed);
+        if in_builtin && D_N >= TOUCH_MAX {
+            fail(&[b"builtin touched too many pages"]);
+        }
         libc::mprotect(
             page as *mut libc::c_void,
             4096,
             libc::PROT_READ | libc::PROT_WRITE,
         );
-        std::ptr::copy_nonoverlapping(page as *const u8, T_BUF.wrapping_add(T_N << 12), 4096);
-        #[allow(static_mut_refs)]
-        if let Some(slot) = T_ADDR.get_mut(T_N) {
-            *slot = page;
+        if !seen {
+            std::ptr::copy_nonoverlapping(page as *const u8, T_BUF.wrapping_add(T_N << 12), 4096);
+            #[allow(static_mut_refs)]
+            if let Some(a) = T_ADDR.get_mut(T_N) {
+                *a = page;
+            }
+            T_N = T_N.wrapping_add(1);
+            *slot = 1;
         }
-        T_N = T_N.wrapping_add(1);
-        if T_STRICT.load(Relaxed) {
-            T_ESCAPED.store(true, Relaxed);
+        if in_builtin {
+            std::ptr::copy_nonoverlapping(page as *const u8, D_BUF.wrapping_add(D_N << 12), 4096);
+            #[allow(static_mut_refs)]
+            if let Some(a) = D_ADDR.get_mut(D_N) {
+                *a = page;
+            }
+            D_N = D_N.wrapping_add(1);
         }
+    }
+}
+
+/// Set up page tracking over the context's guest memory and install the fault handler.
+fn track(ctx: &Context, buffers: bool) {
+    unsafe {
+        T_BASE = ctx.memory.as_ptr() as usize;
+        T_LEN = ctx.memory.bytes.len();
+        T_N = 0;
+        D_N = 0;
+        if buffers {
+            let pages = guest_span().1 >> 12;
+            T_BUF = Box::leak(vec![0u8; TOUCH_MAX * 4096].into_boxed_slice()).as_mut_ptr();
+            D_BUF = Box::leak(vec![0u8; TOUCH_MAX * 4096].into_boxed_slice()).as_mut_ptr();
+            T_MAP = Box::leak(vec![0u8; pages.max(1)].into_boxed_slice()).as_mut_ptr();
+        }
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_touch as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO;
+        libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
     }
 }
 
@@ -495,11 +677,21 @@ fn protect_all(prot: i32) {
     unsafe { libc::mprotect(lo as *mut libc::c_void, len, prot) };
 }
 
-/// Touched page j: its guest range [glo, ghi) and its bytes before (from the buffer).
-fn touched(j: usize) -> Option<(u32, u32, &'static [u8])> {
+/// Open the host pages holding guest range [glo, glo + len) with `prot`.
+fn open_guest(glo: u32, len: u32, prot: i32) {
+    let (lo, span) = guest_span();
+    let a = unsafe { T_BASE }.wrapping_add(glo as usize);
+    let from = (a & !0xfff).max(lo);
+    let to = (a.wrapping_add(len as usize).wrapping_add(0xfff) & !0xfff).min(lo.wrapping_add(span));
+    if to > from {
+        unsafe { libc::mprotect(from as *mut libc::c_void, to.wrapping_sub(from), prot) };
+    }
+}
+
+/// Guest page range [glo, ghi) of host page `host`, and the guest bytes it holds from `buf`
+/// (a copy of the whole host page).
+fn guest_part(host: usize, buf: *const u8) -> Option<(u32, u32, &'static [u8])> {
     unsafe {
-        #[allow(static_mut_refs)]
-        let host = *T_ADDR.get(j)?;
         let glo = host.max(T_BASE).wrapping_sub(T_BASE);
         let ghi = host
             .wrapping_add(4096)
@@ -508,9 +700,18 @@ fn touched(j: usize) -> Option<(u32, u32, &'static [u8])> {
         if glo >= ghi {
             return None;
         }
-        let from = (j << 12).wrapping_add(glo.wrapping_add(T_BASE).wrapping_sub(host));
-        let b = std::slice::from_raw_parts(T_BUF.wrapping_add(from), ghi.wrapping_sub(glo));
+        let from = glo.wrapping_add(T_BASE).wrapping_sub(host);
+        let b = std::slice::from_raw_parts(buf.wrapping_add(from), ghi.wrapping_sub(glo));
         Some((glo as u32, ghi as u32, b))
+    }
+}
+
+/// Touched page j: its guest range [glo, ghi) and its bytes before (from the buffer).
+fn touched(j: usize) -> Option<(u32, u32, &'static [u8])> {
+    unsafe {
+        #[allow(static_mut_refs)]
+        let host = *T_ADDR.get(j)?;
+        guest_part(host, T_BUF.wrapping_add(j << 12))
     }
 }
 
@@ -525,22 +726,13 @@ fn touched_n() -> usize {
 struct Calls {
     rec: Vec<Call>,
     next: usize,
-    diverged: Option<String>,
     inside: bool,
-    callback: bool,
-    redirect: bool,
-    /// Copies of the touched pages before a recorded call.
-    cur: Vec<u8>,
 }
 
 static mut CALLS: Calls = Calls {
     rec: Vec::new(),
     next: 0,
-    diverged: None,
     inside: false,
-    callback: false,
-    redirect: false,
-    cur: Vec::new(),
 };
 
 #[allow(static_mut_refs)]
@@ -549,18 +741,68 @@ fn calls() -> &'static mut Calls {
     unsafe { &mut CALLS }
 }
 
+/// The builtins a capture child may run (see the module doc): no I/O on a file, socket or device,
+/// no wait on another thread. Each only reads clocks, the thread's own state, or guest memory
+/// (the heap and interlocked functions write guest memory, which the record has).
+fn pure_builtins() -> &'static [ContFn] {
+    &[
+        crate::kernel32::GetTickCount_stdcall,
+        crate::kernel32::QueryPerformanceCounter_stdcall,
+        crate::kernel32::QueryPerformanceFrequency_stdcall,
+        crate::kernel32::GetCurrentThreadId_stdcall,
+        crate::kernel32::GetCurrentProcessId_stdcall,
+        crate::kernel32::GetCurrentThread_stdcall,
+        crate::kernel32::GetCurrentProcess_stdcall,
+        crate::kernel32::GetLastError_stdcall,
+        crate::kernel32::SetLastError_stdcall,
+        crate::kernel32::TlsGetValue_stdcall,
+        crate::kernel32::TlsSetValue_stdcall,
+        crate::kernel32::InterlockedIncrement_stdcall,
+        crate::kernel32::InterlockedDecrement_stdcall,
+        crate::kernel32::InterlockedExchange_stdcall,
+        crate::kernel32::InterlockedCompareExchange_stdcall,
+        crate::kernel32::InterlockedExchangeAdd_stdcall,
+        // Waits only on a section another thread holds, which the child (one thread) times
+        // out on: a dropped sample, nothing shared touched.
+        crate::kernel32::EnterCriticalSection_stdcall,
+        crate::kernel32::LeaveCriticalSection_stdcall,
+        crate::kernel32::GetProcessHeap_stdcall,
+        crate::kernel32::HeapAlloc_stdcall,
+        crate::kernel32::HeapFree_stdcall,
+        crate::kernel32::HeapReAlloc_stdcall,
+        crate::kernel32::HeapSize_stdcall,
+        crate::winmm::timeGetTime_stdcall,
+    ]
+}
+
+/// A builtin the tests' guest function calls, allowed as if it were in `pure_builtins`.
+#[cfg(test)]
+static TEST_PURE: AtomicUsize = AtomicUsize::new(0);
+
+fn is_pure(func: ContFn) -> bool {
+    #[cfg(test)]
+    if TEST_PURE.load(Relaxed) == func as usize {
+        return true;
+    }
+    pure_builtins().iter().any(|&f| f as usize == func as usize)
+}
+
 /// Capture: run the builtin, recording what it did.
 fn record_hook(ctx: &mut Context, from: u32, func: ContFn) -> bool {
     let c = calls();
-    if c.inside {
-        // A builtin called from guest code a builtin called back: not replayable.
-        c.callback = true;
-        return false;
-    }
     let builtin = builtin_addrs(ctx)
         .get(&(func as usize))
         .copied()
         .unwrap_or(0);
+    if c.inside {
+        // A builtin called from guest code a builtin called back: not replayable.
+        fail_msg(&format!(
+            "builtin {builtin:x} called from guest code a builtin called"
+        ));
+    }
+    if !is_pure(func) {
+        fail_msg(&format!("impure builtin {builtin:x} from {from:x}"));
+    }
     let esp = ctx.cpu.regs.esp;
     let mut args = [0u32; 6];
     for (j, a) in args.iter_mut().enumerate() {
@@ -568,38 +810,36 @@ fn record_hook(ctx: &mut Context, from: u32, func: ContFn) -> bool {
             .memory
             .read::<u32>(esp.wrapping_add((j as u32).wrapping_mul(4)));
     }
-    let n0 = touched_n();
-    c.cur.clear();
-    for j in 0..n0 {
-        if let Some((lo, hi, _)) = touched(j) {
-            c.cur.extend_from_slice(
-                ctx.memory
-                    .bytes
-                    .get(lo as usize..hi as usize)
-                    .unwrap_or(&[]),
-            );
-        }
-    }
     c.inside = true;
     ctx.push32(runtime::RETURN_FROM_X86_ADDR32);
     ctx.cpu.regs.eip_context = from;
+    // All guest memory closed: the pages the builtin touches are copied as they were before it
+    // (and recorded as inputs if new), the rest reopen on the guest's next touch.
+    unsafe { D_N = 0 };
+    T_IN_BUILTIN.store(true, Relaxed);
+    protect_all(libc::PROT_NONE);
+    unsafe { *libc::__errno_location() = 0 };
     func(ctx);
+    let err = unsafe { *libc::__errno_location() };
+    T_IN_BUILTIN.store(false, Relaxed);
     c.inside = false;
+    if err == libc::EFAULT {
+        fail_msg(&format!(
+            "builtin {builtin:x} from {from:x}: a syscall found guest memory closed (EFAULT)"
+        ));
+    }
     if ctx.redirect != 0 {
-        c.redirect = true;
+        fail_msg(&format!("builtin {builtin:x} redirected control"));
     }
     let mut writes = Vec::new();
-    let mut off = 0usize;
-    for j in 0..touched_n() {
-        let Some((lo, hi, pre)) = touched(j) else {
+    for j in 0..unsafe { D_N } {
+        #[allow(static_mut_refs)]
+        let Some(&host) = (unsafe { D_ADDR.get(j) }) else {
             continue;
         };
-        let len = hi.wrapping_sub(lo) as usize;
-        let before = if j < n0 {
-            off = off.wrapping_add(len);
-            c.cur.get(off.wrapping_sub(len)..off).unwrap_or(&[])
-        } else {
-            pre
+        let Some((lo, hi, before)) = guest_part(host, unsafe { D_BUF.wrapping_add(j << 12) })
+        else {
+            continue;
         };
         let now = ctx
             .memory
@@ -619,25 +859,48 @@ fn record_hook(ctx: &mut Context, from: u32, func: ContFn) -> bool {
     true
 }
 
-/// Replay: stand in for the builtin with the recorded call's effects.
+/// How many stack words of a recorded call to compare: as many as the builtin popped (stdcall),
+/// at most the 6 recorded; none if it popped none (cdecl, see the module doc).
+fn stack_args(r: &Call) -> usize {
+    let popped = r.post.r[ESP].wrapping_sub(r.esp);
+    if popped > 6 * 4 {
+        return 6;
+    }
+    (popped >> 2) as usize
+}
+
+/// Replay: stand in for the builtin with the recorded call's effects. Anything but the recorded
+/// call ends the run at once (`fail`): the real builtin never runs.
 fn replay_hook(ctx: &mut Context, from: u32, func: ContFn) -> bool {
     let c = calls();
     let builtin = builtin_addrs(ctx)
         .get(&(func as usize))
         .copied()
         .unwrap_or(0);
+    let esp = ctx.cpu.regs.esp;
     let Some(r) = c.rec.get(c.next) else {
-        c.diverged
-            .get_or_insert_with(|| format!("extra builtin call {builtin:x} from {from:x}"));
-        return false;
+        fail_msg(&format!(
+            "extra builtin call {}: {builtin:x} from {from:x} esp {esp:x}",
+            c.next
+        ));
     };
-    if r.from != from || r.builtin != builtin || r.esp != ctx.cpu.regs.esp {
-        c.diverged.get_or_insert_with(|| {
-            format!(
-                "builtin call {}: {builtin:x} from {from:x} esp {:x}, recorded {:x} from {:x} esp {:x}",
-                c.next, ctx.cpu.regs.esp, r.builtin, r.from, r.esp
-            )
-        });
+    if r.from != from || r.builtin != builtin || r.esp != esp {
+        fail_msg(&format!(
+            "builtin call {}: {builtin:x} from {from:x} esp {esp:x}, recorded {:x} from {:x} esp {:x}",
+            c.next, r.builtin, r.from, r.esp
+        ));
+    }
+    for j in 0..stack_args(r) {
+        let got = ctx
+            .memory
+            .read::<u32>(esp.wrapping_add((j as u32).wrapping_mul(4)));
+        let want = r.args.get(j).copied().unwrap_or(0);
+        if got != want {
+            fail_msg(&format!(
+                "builtin call {}: {builtin:x} from {from:x} stack argument {j} {got:x}, recorded {want:x}",
+                c.next
+            ));
+        }
     }
     c.next = c.next.wrapping_add(1);
     apply_runs(ctx.memory.bytes, &r.writes);
@@ -677,7 +940,11 @@ static CAPTURE: std::sync::OnceLock<(CaptureCfg, Vec<FnState>)> = std::sync::Onc
 /// In a capture child: hooked calls go straight to the translation (counted in NESTED).
 static CHILD: AtomicBool = AtomicBool::new(false);
 static NESTED: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
-static SITES: std::sync::Mutex<Option<HashMap<(u32, u32), u32>>> = std::sync::Mutex::new(None);
+/// Per (function, return address): samples taken, samples dropped.
+static SITES: std::sync::Mutex<Option<HashMap<(u32, u32), (u32, u32)>>> =
+    std::sync::Mutex::new(None);
+/// In a capture child: the sampled function, whose own entry isn't a nested call.
+static SELF_SKIP: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static COUNTS_AT: AtomicU64 = AtomicU64::new(600);
 
@@ -722,6 +989,22 @@ pub fn install() -> bool {
         .collect();
     cfg.fns.sort_unstable();
     cfg.fns.dedup();
+    for v in [
+        "THESEUS_HOOKBENCH",
+        "THESEUS_DIFFTEST",
+        "THESEUS_HOOKCOUNT",
+        "THESEUS_INTERP_DIFF",
+    ] {
+        if envvar::var_os(v).is_some() {
+            log::warn!("THESEUS_REPLAY_CAPTURE is set: {v} is ignored (one entry hook)");
+        }
+    }
+    install_cfg(cfg);
+    true
+}
+
+/// Install capture with `cfg` (parsed from THESEUS_REPLAY_CAPTURE, or a test's).
+fn install_cfg(cfg: CaptureCfg) {
     let _ = std::fs::create_dir_all(format!("{}/entries", cfg.dir));
     let _ = std::fs::create_dir_all(format!("{}/pages", cfg.dir));
     log::info!(
@@ -744,7 +1027,6 @@ pub fn install() -> bool {
         .collect();
     let _ = CAPTURE.set((cfg, st));
     runtime::set_entry_hook(capture_hook);
-    true
 }
 
 fn log_line(dir: &str, file: &str, line: &str) {
@@ -766,6 +1048,12 @@ fn capture_hook(ctx: &mut Context, addr: u32) -> Option<u32> {
         return None;
     };
     if CHILD.load(Relaxed) {
+        if SELF_SKIP
+            .compare_exchange(addr, 0, Relaxed, Relaxed)
+            .is_ok()
+        {
+            return None;
+        }
         if let Ok(mut n) = NESTED.lock() {
             match n.iter_mut().find(|(a, _)| *a == addr) {
                 Some(x) => x.1 = x.1.wrapping_add(1),
@@ -797,13 +1085,13 @@ fn capture_hook(ctx: &mut Context, addr: u32) -> Option<u32> {
         return None;
     }
     let ret_addr = ctx.memory.read::<u32>(ctx.cpu.regs.esp);
+    // Taken samples count against the site's quota, dropped ones against their own cap.
     let site_ok = SITES.lock().is_ok_and(|mut m| {
-        let n = m
+        let (ok, bad) = *m
             .get_or_insert_with(HashMap::new)
             .entry((addr, ret_addr))
-            .or_insert(0);
-        *n = n.wrapping_add(1);
-        *n <= cfg.site
+            .or_insert((0, 0));
+        ok < cfg.site && bad < cfg.site.saturating_mul(2)
     });
     if site_ok {
         s.next_frame.store(frame.wrapping_add(cfg.gap), Relaxed);
@@ -812,6 +1100,15 @@ fn capture_hook(ctx: &mut Context, addr: u32) -> Option<u32> {
         let ok = report.starts_with("ok");
         if ok {
             s.taken.fetch_add(1, Relaxed);
+        }
+        if let Ok(mut m) = SITES.lock() {
+            if let Some(x) = m.as_mut().and_then(|m| m.get_mut(&(addr, ret_addr))) {
+                if ok {
+                    x.0 = x.0.wrapping_add(1);
+                } else {
+                    x.1 = x.1.wrapping_add(1);
+                }
+            }
         }
         log_line(
             &cfg.dir,
@@ -839,6 +1136,7 @@ fn capture(
     let tsc = runtime::tsc_state();
     let out = crate::hookbench::in_child(|fd| {
         CHILD.store(true, Relaxed);
+        set_fail(fd, "drop ");
         let r = capture_child(ctx, cfg, addr, ret_addr, n, frame, calls, tsc);
         crate::hookbench::write_all(fd, r.as_bytes());
     });
@@ -864,23 +1162,13 @@ fn capture_child(
     std::panic::set_hook(Box::new(|_| {}));
     let input = state_of(ctx);
     let saved = ctx.cpu.clone();
-    unsafe {
-        T_BASE = ctx.memory.as_ptr() as usize;
-        T_LEN = ctx.memory.bytes.len();
-        T_N = 0;
-        T_BUF = Box::leak(vec![0u8; TOUCH_MAX * 4096].into_boxed_slice()).as_mut_ptr();
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_touch as *const () as usize;
-        sa.sa_flags = libc::SA_SIGINFO;
-        libc::sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGBUS, &sa, std::ptr::null_mut());
-    }
+    track(ctx, true);
     runtime::set_tsc_frozen(true);
     runtime::set_tsc_state(tsc);
     let _ = builtin_addrs(ctx);
-    calls().cur.reserve(TOUCH_MAX * 4096);
     runtime::set_builtin_hook(Some(record_hook));
     // 1. The recording run.
+    SELF_SKIP.store(addr, Relaxed);
     protect_all(libc::PROT_NONE);
     let r1 = run(ctx, addr, ret_addr);
     protect_all(libc::PROT_READ | libc::PROT_WRITE);
@@ -891,15 +1179,6 @@ fn capture_child(
     };
     if ret != ret_addr {
         return format!("drop returned to {ret:x}");
-    }
-    if c.callback {
-        return "drop builtin called back into guest code".into();
-    }
-    if c.redirect {
-        return "drop builtin redirected control".into();
-    }
-    if touched_n() >= TOUCH_MAX {
-        return "drop too many pages".into();
     }
     let output = state_of(ctx);
     let dead = dead_range(input.r[ESP]);
@@ -934,29 +1213,21 @@ fn capture_child(
         pre.push(p.to_vec());
     }
     e.calls = std::mem::take(&mut c.rec);
-    // 2. The verifying run: inputs back, builtins stubbed, only the recorded pages accessible.
+    // 2. The verifying run: inputs back, builtins stubbed, only the recorded pages accessible
+    // (a touch of any other ends the child: "drop verify unrecorded page ...").
     for ((a, _, _), p) in e.pages.iter().zip(&pre) {
         apply_runs(ctx.memory.bytes, &[(*a, p.clone())]);
     }
     protect_all(libc::PROT_NONE);
-    for j in 0..touched_n() {
-        unsafe {
-            #[allow(static_mut_refs)]
-            if let Some(&h) = T_ADDR.get(j) {
-                libc::mprotect(
-                    h as *mut libc::c_void,
-                    4096,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                );
-            }
-        }
+    for (a, l, _) in &e.pages {
+        open_guest(*a, *l, libc::PROT_READ | libc::PROT_WRITE);
     }
     ctx.cpu = saved;
     set_state(ctx, &input);
     runtime::set_tsc_state(tsc);
     c.rec = e.calls.clone();
     c.next = 0;
-    c.diverged = None;
+    set_fail(FAIL_FD.load(Relaxed), "drop verify ");
     T_STRICT.store(true, Relaxed);
     runtime::set_builtin_hook(Some(replay_hook));
     let r2 = run(ctx, addr, ret_addr);
@@ -966,12 +1237,6 @@ fn capture_child(
     let Some(ret2) = r2 else {
         return "drop verify panic".into();
     };
-    if T_ESCAPED.load(Relaxed) {
-        return "drop verify touched an unrecorded page".into();
-    }
-    if let Some(d) = &c.diverged {
-        return format!("drop verify diverged: {d}");
-    }
     if c.next != e.calls.len() {
         return format!(
             "drop verify made {} of {} builtin calls",
@@ -982,7 +1247,7 @@ fn capture_child(
     if let Some(why) = check(&e, &pre, ret2, &state_of(ctx), ctx.memory.bytes) {
         return format!("drop verify mismatch: {why}");
     }
-    // 3. Write it.
+    // 3. Write it: the pages, then the entry under the first free number (create_new).
     for ((_, l, h), p) in e.pages.iter().zip(&pre) {
         let f = page_file(&cfg.dir, *l, *h);
         if std::fs::metadata(&f).is_err() {
@@ -992,16 +1257,30 @@ fn capture_child(
             }
         }
     }
-    let path = format!("{}/entries/{addr:08x}-{n}.txt", cfg.dir);
-    if std::fs::write(&path, e.to_text()).is_err() {
-        return "drop entry write failed".into();
+    use std::io::Write as _;
+    for m in n..n.saturating_add(1 << 16) {
+        let path = format!("{}/entries/{addr:08x}-{m}.txt", cfg.dir);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path);
+        let mut f = match f {
+            Ok(f) => f,
+            Err(x) if x.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return "drop entry write failed".into(),
+        };
+        e.n = m;
+        if f.write_all(e.to_text().as_bytes()).is_err() {
+            return "drop entry write failed".into();
+        }
+        return format!(
+            "ok {m}: {} pages, {} builtin calls, {} bytes written",
+            e.pages.len(),
+            e.calls.len(),
+            e.writes.iter().map(|(_, b)| b.len()).sum::<usize>()
+        );
     }
-    format!(
-        "ok {n}: {} pages, {} builtin calls, {} bytes written",
-        e.pages.len(),
-        e.calls.len(),
-        e.writes.iter().map(|(_, b)| b.len()).sum::<usize>()
-    )
+    "drop no free entry number".into()
 }
 
 // ------------------------------------------------------------------------------- replay
@@ -1031,13 +1310,14 @@ pub fn run_corpus(ctx: &mut Context) -> ! {
     let v = envvar::var("THESEUS_REPLAY").unwrap_or_default();
     let mut it = v.split(',');
     let dir = it.next().unwrap_or(".").to_string();
-    let (mut reps, mut only, mut out) = (11u32, None, None);
+    let (mut reps, mut only, mut out, mut code) = (11u32, None, None, true);
     for kv in it {
         let (key, val) = kv.split_once('=').unwrap_or((kv, ""));
         match key {
             "reps" => reps = val.parse().unwrap_or(11).max(1),
             "fn" => only = u32::from_str_radix(val.trim_start_matches("0x"), 16).ok(),
             "out" => out = Some(val.to_string()),
+            "code" => code = val != "0",
             _ => eprintln!("THESEUS_REPLAY: unknown setting {kv}"),
         }
     }
@@ -1064,7 +1344,7 @@ pub fn run_corpus(ctx: &mut Context) -> ! {
             continue;
         }
         let res = crate::hookbench::in_child(|fd| {
-            let line = replay_child(ctx, &dir, f, reps);
+            let line = replay_child(ctx, fd, &dir, f, reps, code);
             crate::hookbench::write_all(fd, line.as_bytes());
         });
         let line = String::from_utf8_lossy(&res).to_string();
@@ -1104,9 +1384,22 @@ pub fn run_corpus(ctx: &mut Context) -> ! {
     std::process::exit(0);
 }
 
+/// The translation runs (never a lifted replacement), as in a capture child.
+fn translation(_: &mut Context, _: u32) -> Option<u32> {
+    None
+}
+
 /// One entry, in a forked child: "<name> ok <median cycles> <median instructions> <min cycles>
-/// <reps> <builtin calls>" or "<name> FAIL <why>".
-fn replay_child(ctx: &mut Context, dir: &str, file: &str, reps: u32) -> String {
+/// <reps> <builtin calls>" or "<name> FAIL <why>". `fd` is the report pipe (a failure inside a
+/// run ends the child with its line there); `code`: the modules' code sections open read-only.
+fn replay_child(
+    ctx: &mut Context,
+    fd: i32,
+    dir: &str,
+    file: &str,
+    reps: u32,
+    code: bool,
+) -> String {
     std::panic::set_hook(Box::new(|_| {}));
     let name = file
         .rsplit('/')
@@ -1118,12 +1411,42 @@ fn replay_child(ctx: &mut Context, dir: &str, file: &str, reps: u32) -> String {
         Ok(x) => x,
         Err(m) => return format!("{name} FAIL {m}"),
     };
+    set_fail(fd, &format!("{name} FAIL "));
+    track(ctx, false);
+    // A recorded page must be a whole host page here too (or the clipped first or last one of
+    // the guest memory), or opening it would open guest bytes next to it.
+    let base = ctx.memory.as_ptr() as usize;
+    let glen = ctx.memory.bytes.len() as u64;
+    for (a, l, _) in &e.pages {
+        let h = base.wrapping_add(*a as usize);
+        let end = h.wrapping_add(*l as usize);
+        let one = *l > 0 && h & !0xfff == end.wrapping_sub(1) & !0xfff;
+        let starts = h & 0xfff == 0 || *a == 0;
+        let ends = end & 0xfff == 0 || *a as u64 + *l as u64 == glen;
+        if !(one && starts && ends) {
+            return format!(
+                "{name} FAIL page {a:x} (+{l:x}) isn't a host page of this process's guest memory"
+            );
+        }
+    }
     let cycles = crate::hookbench::Counter::new(0 /* CPU_CYCLES */);
     let instrs = crate::hookbench::Counter::new(1 /* INSTRUCTIONS */);
     runtime::set_tsc_frozen(true);
+    runtime::set_entry_hook(translation);
     calls().rec = e.calls.clone();
-    runtime::set_builtin_hook(Some(replay_hook));
     let saved = ctx.cpu.clone();
+    // Only the recorded pages open (and the code, read-only): see the module doc.
+    protect_all(libc::PROT_NONE);
+    if code {
+        for (lo, hi) in crate::interp::image_code() {
+            open_guest(lo, hi.wrapping_sub(lo), libc::PROT_READ);
+        }
+    }
+    for (a, l, _) in &e.pages {
+        open_guest(*a, *l, libc::PROT_READ | libc::PROT_WRITE);
+    }
+    T_STRICT.store(true, Relaxed);
+    runtime::set_builtin_hook(Some(replay_hook));
     let (mut cy, mut ins) = (Vec::new(), Vec::new());
     for rep in 0..reps {
         for ((a, _, _), p) in e.pages.iter().zip(&pre) {
@@ -1132,9 +1455,7 @@ fn replay_child(ctx: &mut Context, dir: &str, file: &str, reps: u32) -> String {
         ctx.cpu = saved.clone();
         set_state(ctx, &e.input);
         runtime::set_tsc_state(e.tsc);
-        let c = calls();
-        c.next = 0;
-        c.diverged = None;
+        calls().next = 0;
         if let (Some(a), Some(b)) = (&cycles, &instrs) {
             a.start();
             b.start();
@@ -1147,21 +1468,16 @@ fn replay_child(ctx: &mut Context, dir: &str, file: &str, reps: u32) -> String {
         let Some(ret) = r else {
             return format!("{name} FAIL panic (run {rep})");
         };
-        let c = calls();
-        if let Some(d) = &c.diverged {
-            return format!("{name} FAIL diverged: {d}");
+        // Every run is checked (module doc), after the counters stop.
+        let made = calls().next;
+        if made != e.calls.len() {
+            return format!(
+                "{name} FAIL made {made} of {} builtin calls (run {rep})",
+                e.calls.len()
+            );
         }
-        if rep == 0 {
-            if c.next != e.calls.len() {
-                return format!(
-                    "{name} FAIL made {} of {} builtin calls",
-                    c.next,
-                    e.calls.len()
-                );
-            }
-            if let Some(why) = check(&e, &pre, ret, &state_of(ctx), ctx.memory.bytes) {
-                return format!("{name} FAIL mismatch: {why}");
-            }
+        if let Some(why) = check(&e, &pre, ret, &state_of(ctx), ctx.memory.bytes) {
+            return format!("{name} FAIL mismatch (run {rep}): {why}");
         }
         cy.push(c1);
         ins.push(i1);
@@ -1181,6 +1497,10 @@ fn replay_child(ctx: &mut Context, dir: &str, file: &str, reps: u32) -> String {
         e.calls.len()
     )
 }
+
+#[cfg(test)]
+#[path = "replay_e2e_tests.rs"]
+mod e2e_tests;
 
 #[cfg(test)]
 mod tests {
