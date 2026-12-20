@@ -703,7 +703,7 @@ const CP1252_HIGH: [u16; 32] = [
 
 const CP_UTF8: u32 = 65001;
 
-pub(crate) fn cp1252_to_unicode(b: u8) -> u16 {
+pub fn cp1252_to_unicode(b: u8) -> u16 {
     match b {
         0x80..=0x9f => match CP1252_HIGH[(b - 0x80) as usize] {
             0 => b as u16,
@@ -713,7 +713,7 @@ pub(crate) fn cp1252_to_unicode(b: u8) -> u16 {
     }
 }
 
-pub(crate) fn unicode_to_cp1252(u: u16) -> Option<u8> {
+pub fn unicode_to_cp1252(u: u16) -> Option<u8> {
     match u {
         0..=0x7f | 0xa0..=0xff => Some(u as u8),
         // The five bytes 1252 leaves undefined (0x81, 0x8d, 0x8f, 0x90, 0x9d) are U+0081...

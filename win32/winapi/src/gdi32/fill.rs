@@ -39,11 +39,12 @@ pub(crate) fn rop2_masks(rop2: u32, p: u32) -> (u32, u32) {
 }
 
 /// The colour table a bitmap of 8 bits or fewer maps colours with: its own, or black and white
-/// for a monochrome device bitmap (Wine: get_dib_color_table's default for 1 bpp).
+/// for a monochrome device bitmap without both entries (Wine: get_dib_color_table's default
+/// for 1 bpp), as a new memory DC's 1x1 default bitmap, whose table here is black alone.
 /// Borrowed, not copied: it is looked up on every pixel colour.
 pub(super) fn color_table(bmp: &Bitmap) -> &[COLORREF] {
     static MONO: [COLORREF; 2] = [COLORREF(0), COLORREF(0x00ff_ffff)];
-    if bmp.bit_count == 1 && !bmp.dib && bmp.palette.is_empty() {
+    if bmp.bit_count == 1 && !bmp.dib && bmp.palette.len() < 2 {
         &MONO
     } else {
         &bmp.palette
@@ -161,6 +162,16 @@ pub(crate) fn pixel_color(
 /// GetPixel reads it (the pixel is put into a one-pixel row and read back). Wine: dlls/win32u/
 /// dibdrv/primitives.c pixel_to_colorref_*.
 pub(crate) fn pixel_to_colorref(bmp: &Bitmap, pixel: u32) -> COLORREF {
+    if bmp.bit_count <= 8 {
+        // The entry of the table pixels map through (a 1-bit DDB's black and white whatever
+        // its own table), black past it.
+        let entry = usize::try_from(pixel)
+            .ok()
+            .and_then(|i| color_table(bmp).get(i).copied())
+            .unwrap_or_default();
+        let [r, g, b] = entry.to_rgb();
+        return COLORREF::from_rgb(r, g, b);
+    }
     let mut row = [0u8; 4];
     set_px(&mut row, 0, u32::from(bmp.bit_count), pixel);
     let mut rgba = [0u8; 4];
@@ -179,6 +190,38 @@ fn selected_logbrush(brush: HGDIOBJ) -> Option<LogBrush> {
         });
     }
     gdi32::logbrush_of(brush)
+}
+
+/// The pixel `hdc`'s selected brush draws in `bmp` when it is a solid brush; Err(what) for one
+/// a blit's ternary raster operation can't use here (hatched, pattern or null brush, a deleted
+/// one, a palette-less low-depth bitmap). Wine: dlls/win32u/dibdrv/objects.c solid_brush.
+pub(crate) fn solid_brush_pixel(hdc: HDC, bmp: &Bitmap) -> Result<u32, &'static str> {
+    let Some((brush, bk)) = gdi32::lock().dcs.get(hdc).map(|dc| (dc.brush, dc.bk_color)) else {
+        return Err("no DC");
+    };
+    match selected_logbrush(brush) {
+        Some(lb) if lb.style == BS_SOLID => {
+            pixel_color(hdc, bmp, lb.color, bk, true).ok_or("a bitmap without a colour table")
+        }
+        Some(lb) if lb.style == BS_NULL => Err("a null brush"),
+        Some(_) => Err("a hatched or pattern brush"),
+        None => Err("a deleted brush"),
+    }
+}
+
+/// A ternary raster operation's result for pattern, source and destination bits `p`, `s`, `d`:
+/// bit (p, s, d) = 4p + 2s + d of the ROP3 index `code` is the result there ("Ternary Raster
+/// Operations", Microsoft docs: PATCOPY 0xF0 is P, SRCCOPY 0xCC S, DSTINVERT 0x55 ~D), for each
+/// bit of the words at once.
+pub(crate) fn rop3(code: u8, p: u32, s: u32, d: u32) -> u32 {
+    let mut out = 0;
+    for i in 0..8u8 {
+        if code & (1 << i) != 0 {
+            let pick = |v: u32, bit: u8| if i & bit != 0 { v } else { !v };
+            out |= pick(p, 4) & pick(s, 2) & pick(d, 1);
+        }
+    }
+    out
 }
 
 /// Fills the device rectangle from (x0, y0) to (x1, y1) (either corner first) of `hdc`'s bitmap

@@ -282,7 +282,6 @@ flat/mod.rs::bios_vector::arith::0xfe00+nasu16 1  # baseline
 flat/mod.rs::deliver_pending::arith::0x70+irq-8 1  # baseline
 flat/mod.rs::deliver_pending::arith::8+irq 1  # baseline
 flat/mod.rs::deliver_pending::index::st.pm_vectors[vectorasusize] 1  # baseline
-flat/mod.rs::exit::explicit::panic!("programexitedwithcode{code}") 1  # deliberate: wasm ends the program by a panic after reporting the exit
 flat/mod.rs::heap_end::arith::runtime::guest_size()asu32-0x10_0000 1  # baseline
 flat/mod.rs::interrupt::index::state().pm_vectors[6] 1  # baseline
 flat/mod.rs::interrupt::index::state().pm_vectors[nasusize] 2  # baseline

@@ -40,6 +40,26 @@ pub fn sleep(duration: std::time::Duration) {
     wasm::note_wait(wasm::now_ms() - start);
 }
 
+/// Blocks so far through `waiting` (on every target; the web also counts their time).
+static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Run `f`, a block until another thread does something (a condvar wait), counted as time the
+/// program waited rather than worked, as `sleep` is.
+pub fn waiting<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_family = "wasm")]
+    let start = wasm::now_ms();
+    let r = f();
+    #[cfg(target_family = "wasm")]
+    wasm::note_wait(wasm::now_ms() - start);
+    WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// How many blocks `waiting` has counted (for tests: a wait that blocks is counted as one).
+pub fn waits_counted() -> u64 {
+    WAITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `sleep`, but on the web it ends early when the page has input for the program (natively,
 /// input waits for the sleep to end). Counted as waiting, as `sleep` is.
 pub fn sleep_or_input(duration: std::time::Duration) {
@@ -679,4 +699,28 @@ mod ring_queue_tests {
         let (n, _) = q.queued(false, 0, 0, 5);
         assert!((870..=890).contains(&n), "{n}");
     }
+}
+
+/// Wait while `*word` is `val`, at most `timeout_ns`, or until `word_wake` (web workers:
+/// `memory.atomic.wait32`; without the worker build, return at once). For winapi's parallel-mode
+/// lock (gil.rs plock).
+#[cfg(target_family = "wasm")]
+pub fn word_wait(word: &std::sync::atomic::AtomicU32, val: u32, timeout_ns: i64) {
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_wait32(word.as_ptr() as *mut i32, val as i32, timeout_ns);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    let _ = (word, val, timeout_ns);
+}
+
+/// Wake up to `n` waiters in `word_wait` on `word`.
+#[cfg(target_family = "wasm")]
+pub fn word_wake(word: &std::sync::atomic::AtomicU32, n: u32) {
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_notify(word.as_ptr() as *mut i32, n);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    let _ = (word, n);
 }

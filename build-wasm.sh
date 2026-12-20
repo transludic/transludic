@@ -79,6 +79,11 @@ guest_feature() {
         # guest, half the declared memory (deusex-web halo/NOTES.md). HALO_GUEST=1280m: that one.
         halo_prog) if [ "${HALO_GUEST:-}" = 1280m ]; then echo "-F runtime/guest-1280m"
             else echo "-F runtime/guest-512m -F runtime/guest-fold"; fi ;;
+        # The Crysis SP demo: Crysis.exe is fixed at 0x39000000-0x392B0000 (915 MB) and its guest
+        # top stays there (deusex-web traces/crystc-NOTES.md "Web build 1": every allocation went
+        # below it), so it needs more than the default 1 GB; 1280 MB is the largest web guest
+        # (guest-2g, the native build's, is a compile_error on wasm32).
+        cry_prog) echo "-F runtime/guest-1280m" ;;
     esac
 }
 
@@ -114,6 +119,7 @@ desired="$1"
 # CARGO_TARGET_DIR=<dir>: build elsewhere than target/, e.g. so a long wasm build doesn't hold
 # the lock native builds in target/ wait for.
 target_dir=${CARGO_TARGET_DIR:-target}
+# WASM_FEATURES="-F runtime/tso-atomic": more cargo features (threads/PARALLEL.md's measurement).
 # WASM_OUT=<dir>: where the page's modules go (default web/exe, which the dev server serves), e.g.
 # to stage a build while pages still run the one there.
 out_dir=${WASM_OUT:-${WASM_OUT_DIR:-web/exe}}  # WASM_OUT_DIR: the pgo lane's name for it
@@ -212,7 +218,7 @@ for package in $packages; do
     # functions of a crate, a hot one into a cold one: the same "null function" as wasm-opt's
     # duplicate-function-elimination; issue 0763). Only builds with a cold list change.
     RUSTFLAGS="$RUSTFLAGS $remap ${cold_list:+-Zmerge-functions=disabled}" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
-    cargo +nightly build "${manifest[@]}" -F wasm_worker "${image_features[@]}" $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
+    cargo +nightly build "${manifest[@]}" -F wasm_worker "${image_features[@]}" $(guest_feature $package) ${WASM_FEATURES:-} --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 

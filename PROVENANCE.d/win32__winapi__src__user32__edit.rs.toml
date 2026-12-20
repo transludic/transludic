@@ -1,0 +1,13 @@
+# win32/winapi/src/user32/edit.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/edit.rs"
+class = "wine-port"
+scope = "file"
+functions = ["create (style fix-ups)", "Edit::set_rect", "replace_sel", "char_msg", "proc (EM_* and WM_* handlers)"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/edit.c EDIT_WM_NCCreate, EDIT_SetRectNP, EDIT_AdjustFormatRect, EDIT_EM_SetLimitText, EDIT_EM_ReplaceSel, EDIT_WM_SetText, EDIT_WM_Char, EditWndProc_common"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; controls.rs (Apache) dispatches the Edit class's procedure to it"
+pending = "u32ctl-fixes"

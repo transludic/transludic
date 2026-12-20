@@ -160,13 +160,21 @@ pub fn ReadFileEx(
 
 /// The id of the thread `h` names (the calling thread's own handle included).
 pub(crate) fn thread_of(ctx: &Context, h: HANDLE) -> Option<u32> {
-    if h.to_raw() == ctx.thread_handle {
+    if h.to_raw() == ctx.thread_handle || h.to_raw() == super::thread::CURRENT_THREAD {
         return Some(ctx.thread_id);
     }
     match super::lock().objects.get(h) {
         Some(super::Object::Thread(t)) => Some(t.id),
         _ => None,
     }
+}
+
+/// Whether thread handle `h` names a thread that has ended (it takes no APC).
+pub(crate) fn thread_has_ended(ctx: &Context, h: HANDLE) -> bool {
+    matches!(
+        super::lock().objects.get(super::thread::real_thread_handle(ctx, h)),
+        Some(super::Object::Thread(t)) if t.exit_code.is_some()
+    )
 }
 
 // Wine: dlls/kernelbase/thread.c QueueUserAPC (NtQueueApcThread with the function as argument)
@@ -181,11 +189,7 @@ pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32
     // A thread that has ended takes no APC (it would never run): Wine's server queue_apc
     // returns 0 for a TERMINATED thread and the queue_apc handler sets STATUS_UNSUCCESSFUL,
     // ERROR_GEN_FAILURE (31) (issue 1081).
-    let ended = matches!(
-        super::lock().objects.get(hThread),
-        Some(super::Object::Thread(t)) if t.exit_code.is_some()
-    );
-    if ended {
+    if thread_has_ended(ctx, hThread) {
         set_last_error(31);
         return 0;
     }

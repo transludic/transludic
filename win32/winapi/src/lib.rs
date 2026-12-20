@@ -8,7 +8,6 @@
 extern crate self as winapi;
 
 pub mod advapi32;
-pub mod avifil32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod bot;
 /// The test bots run natively on x86-64 Linux only (bot.rs).
@@ -36,21 +35,14 @@ pub mod bot {
     pub fn failure(_: &str, _: &str) {}
 }
 pub mod bitmap_format;
-pub mod clientsdk;
 pub mod com;
-pub mod comctl32;
-pub mod comdlg32;
 pub mod crash;
-pub mod crtdll;
-pub mod crypt32;
 pub mod d3d6;
 pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
 pub mod d3dim;
-pub mod d3dx9_27;
 mod data_imports;
-pub mod dbghelp;
 pub mod ddraw;
 pub mod dinput;
 pub mod dinput7;
@@ -63,7 +55,6 @@ pub mod dsound8;
 pub mod dsound_propset;
 pub mod dxdiagn;
 pub mod faked;
-pub mod faultrep;
 pub mod fxhash;
 pub mod gdi32;
 pub mod gil;
@@ -71,26 +62,25 @@ pub mod gl;
 pub mod glu32;
 pub mod guest;
 mod handle;
-mod heap;
+// pub for the split-out DLL crates (win32/winapi_misc: oleaut32, rpcrt4, imagehlp).
+pub mod heap;
 #[cfg(target_os = "linux")]
 pub mod hookbench;
 pub mod host_texture;
 pub mod idle;
 pub mod iids;
-pub mod imagehlp;
 pub mod imm32;
 mod interp;
-pub mod iphlpapi;
 pub mod kernel32;
-mod locked_state;
+// The thread's last error, below every DLL (kernel32 re-exports it).
+pub mod last_error;
+// pub for the split-out DLL crates (win32/winapi_d3dx9).
+pub mod locked_state;
 pub mod memstat;
-pub mod mpr;
-pub mod msacm32;
-pub mod msacm32_adpcm_wine;
+// The program's translated modules (program.rs loads them; kernel32 and others look them up).
+pub mod modules;
 pub mod msimg32;
 pub mod msvcrt;
-pub mod msvfw32;
-pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
 /// The compound file format (structured storage's container), from [MS-CFB].
@@ -100,51 +90,42 @@ mod ole32_inproc;
 #[cfg(test)]
 mod ole32_inproc_tests;
 pub mod ole32_stg;
-pub mod oleacc;
-pub mod oleaut32;
 pub mod opengl32;
 pub mod opengl32_core;
 pub mod opengl32_ext;
+#[cfg(all(test, unix))]
+mod own_process_status_tests;
 pub mod pace;
 mod point;
-pub mod powrprof;
 pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
 pub mod region;
+#[cfg(target_os = "linux")]
+pub mod replay;
 mod resample;
 pub(crate) mod reserved;
-pub mod rpcrt4;
 pub mod sdl2;
-pub mod setupapi;
 pub mod shell32;
 pub mod shelllink;
-pub mod shfolder;
-pub mod shlwapi;
+pub(crate) mod stall;
+#[cfg(test)]
+mod stall_tests;
 pub mod starcraft;
 pub mod storm;
 pub(crate) mod stuck;
-pub mod tapi32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
 pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod ucdiff;
-pub mod urlmon;
 pub mod user32;
-pub mod uxtheme;
-pub mod version;
 pub mod webgpu;
 pub mod wing32;
-pub mod wininet;
 pub mod winmm;
-pub mod winspool;
-pub mod wintrust;
 pub mod ws2_32;
 pub mod wsock32;
-pub mod x3daudio1_1;
-pub mod xinput1_3;
 
 /// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as
 /// an import names it; the winapi module). tc binds such imports to the module
@@ -201,232 +182,9 @@ pub fn winapi_dll(stem: &str) -> &str {
         .map_or(stem, |(_, to)| *to)
 }
 
-/// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
-/// instead of importing statically. The translator reserves a callable address
-/// for each of these, so a call through the returned pointer lands somewhere.
-///
-/// Statically imported functions need no entry here; only add a name when a
-/// program is seen looking it up by hand.
-pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
-    // The Microsoft C runtime loads user32 on demand to report fatal errors.
-    (
-        "user32",
-        &["MessageBoxA", "GetActiveWindow", "GetLastActivePopup"],
-    ),
-    // OpenGL drivers load OpenGL and its GDI helpers by name (program layouts opt in with
-    // "dynamic opengl32").
-    ("opengl32", opengl32::EXPORTS),
-    // OpenGL 4.6 core profile, found through wglGetProcAddress (layouts opt in with
-    // "dynamic opengl32_core"; a separate list, so other programs' builtins keep their numbers).
-    ("opengl32_core", opengl32_core::EXPORTS),
-    // OpenGL extensions for the compatibility front end on WebGPU (gl/), found through
-    // wglGetProcAddress (layouts opt in with "dynamic opengl32_ext").
-    ("opengl32_ext", opengl32_ext::EXPORTS),
-    (
-        "gdi32",
-        &[
-            "ChoosePixelFormat",
-            "DescribePixelFormat",
-            "GetPixelFormat",
-            "SetPixelFormat",
-            "SwapBuffers",
-            // Smacker (smackw32.dll) looks these up by name (strict import gate, StarCraft).
-            "CreateDIBSection",
-            "SetDIBColorTable",
-        ],
-    ),
-    // DirectSound's COM methods, for programs that create its objects through
-    // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).
-    ("dsound", dsound::IDirectSound::EXPORTS),
-    ("dsound", dsound::IDirectSoundBuffer::EXPORTS),
-    // Found with GetProcAddress (Bink's binkw32 asks for DirectSoundCreate), last so the
-    // methods' numbering stays.
-    ("dsound", &["DirectSoundCreate"]),
-    // DirectDraw's COM methods (see com::new_object), for programs that import ddraw.
-    ("ddraw", ddraw::IDirectDraw::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawPalette::EXPORTS),
-    ("ddraw", ddraw::IDirectDraw7::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface7::EXPORTS),
-    // Direct3D 9, D3DX 9's effects, DirectInput 8 and DirectSound 8 (see com::new_object):
-    // programs that import d3d9, d3dx9_27 or dinput8 get them; DirectSound 8's interfaces are
-    // under "dsound8" (a layout opts in with "dynamic dsound8"), so dsound's numbering stays.
-    ("d3d9", d3d9::IDirect3D9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DDevice9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DSwapChain9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DSurface9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVolume9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVertexBuffer9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DIndexBuffer9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DTexture9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DCubeTexture9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVolumeTexture9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVertexDeclaration9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DVertexShader9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DPixelShader9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DStateBlock9::EXPORTS),
-    ("d3d9", d3d9::IDirect3DQuery9::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXEffect::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXEffectCompiler::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXBuffer::EXPORTS),
-    ("dinput8", dinput8::IDirectInput8::EXPORTS),
-    ("dinput8", dinput8::IDirectInputDevice8::EXPORTS),
-    ("dsound8", dsound8::IDirectSound8::EXPORTS),
-    ("dsound8", dsound8::IDirectSoundBuffer8::EXPORTS),
-    ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
-    ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
-    ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
-    // DirectSound's standard effects (dsdmo.rs), the DMOs SetFX makes: under "dsdmo" (a layout
-    // opts in with "dynamic dsdmo"), a DLL name of its own so no program's builtins renumber.
-    ("dsdmo", dsdmo::IMediaObject::EXPORTS),
-    ("dsdmo", dsdmo::IMediaObjectInPlace::EXPORTS),
-    ("dsdmo", dsdmo::IDirectSoundFX::EXPORTS),
-    ("dsdmo", dsdmo::IDirectSoundFXI3DL2Reverb::EXPORTS),
-    // The factories, for programs that load d3d9.dll or dinput8.dll by name and look them up
-    // (Halo; layouts opt in with "dynamic d3d9", "dynamic dinput8"). A program that imports
-    // these DLLs imports the factory too, so its builtins keep their numbering. DirectSoundCreate8
-    // is not here: dsound's importers (most of the other games) would gain a name and renumber;
-    // a program that needs it lists it in a layer file (halo/halo.layer).
-    ("d3d9", &["Direct3DCreate9"]),
-    ("dinput8", &["DirectInput8Create"]),
-    // DirectDraw 4 and Direct3D 3 (DirectX 6) on the Direct3D 9 device (d3d6.rs): their COM
-    // methods under the pseudo-DLL "d3d6", which a layout opts into with "dynamic d3d6", so
-    // ddraw's importers keep their builtin numbering. The factories (d3d6::DirectDrawCreate,
-    // DirectDrawEnumerateA) are named in a program's layer file as ddraw's.
-    ("d3d6", d3d6::IDirectDraw::EXPORTS),
-    ("d3d6", d3d6::IDirectDraw4::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawSurface4::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawPalette::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawClipper::EXPORTS),
-    ("d3d6", d3d6::IDirectDrawGammaControl::EXPORTS),
-    ("d3d6", d3d6::IDirect3D3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DDevice3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DViewport3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DTexture2::EXPORTS),
-    ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
-    ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
-    ("d3d6", d3d6::IDirect3DLight::EXPORTS),
-    // Direct3D 3 and 5 on crate::ddraw's surfaces (d3dim.rs): their COM methods under the
-    // pseudo-DLL "d3dim", which a layout opts into with "dynamic d3dim" (a DLL name of its own,
-    // so no other program's builtins renumber).
-    ("d3dim", d3dim::IDirect3D::EXPORTS),
-    ("d3dim", d3dim::IDirect3D2::EXPORTS),
-    ("d3dim", d3dim::IDirect3D3::EXPORTS),
-    ("d3dim", d3dim::IDirect3DDevice::EXPORTS),
-    ("d3dim", d3dim::IDirect3DDevice2::EXPORTS),
-    ("d3dim", d3dim::IDirect3DExecuteBuffer::EXPORTS),
-    ("d3dim", d3dim::IDirect3DViewport3::EXPORTS),
-    ("d3dim", d3dim::IDirect3DMaterial::EXPORTS),
-    ("d3dim", d3dim::IDirect3DMaterial2::EXPORTS),
-    ("d3dim", d3dim::IDirect3DMaterial3::EXPORTS),
-    ("d3dim", d3dim::IDirect3DLight::EXPORTS),
-    ("d3dim", d3dim::IDirect3DTexture::EXPORTS),
-    ("d3dim", d3dim::IDirect3DTexture2::EXPORTS),
-    ("d3dim", d3dim::IDirect3DDevice3::EXPORTS),
-    // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
-    // last, so no program's builtins renumber.
-    ("dsound8", dsound8::IClassFactory::EXPORTS),
-    // The DxDiag provider's interfaces (CoCreateInstance(CLSID_DxDiagProvider); Halo), for a
-    // layout that opts in with "dynamic dxdiagn".
-    ("dxdiagn", dxdiagn::IDxDiagProvider::EXPORTS),
-    ("dxdiagn", dxdiagn::IDxDiagContainer::EXPORTS),
-    // The stub shader validator (d3d9's Direct3DShaderValidatorCreate9), opt-in.
-    (
-        "d3d9_validator",
-        d3d9_validator::IDirect3DShaderValidator9::EXPORTS,
-    ),
-    // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
-    ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
-    // IStream and ILockBytes on an HGLOBAL (ole32's CreateStreamOnHGlobal,
-    // CreateILockBytesOnHGlobal; ole32_stg.rs), opt-in with "dynamic ole32_stg".
-    ("ole32_stg", ole32_stg::IStream::EXPORTS),
-    ("ole32_stg", ole32_stg::ILockBytes::EXPORTS),
-    // IStorage, its IStream and IEnumSTATSTG (StgCreateDocfile, StgOpenStorage...;
-    // ole32_stg/storage.rs), the same opt-in.
-    ("ole32_stg", ole32_stg::IStorage::EXPORTS),
-    ("ole32_stg", ole32_stg::StgStream::EXPORTS),
-    ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
-    // OleGetClipboard's IDataObject (ole32_clip.rs), opt-in with "dynamic ole32_clip".
-    ("ole32_clip", ole32_clip::IDataObject::EXPORTS),
-    ("ole32_clip", ole32_clip::IEnumFORMATETC::EXPORTS),
-    // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
-    // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
-    ("wing32", wing32::EXPORTS),
-    // d3dx9_27's ID3DXConstantTable (D3DXGetShaderConstantTable). Its place in this list doesn't
-    // matter for numbering: tc numbers a program's builtins in sorted name order (layout.rs), so
-    // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
-    // name (as opengl32_core or d3d9_validator below) leaves other programs' numbers alone.
-    ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
-    // d3dx9_27's ID3DXMesh, ID3DXFont, ID3DXLine, ID3DXRenderToSurface and ID3DXEffectPool (the
-    // objects of D3DXCreateMesh/Box/..., D3DXCreateFont*, D3DXCreateLine,
-    // D3DXCreateRenderToSurface, D3DXCreateEffectPool). As above, every d3dx9_27 importer gains
-    // these builtins.
-    ("d3dx9_27", d3dx9_27::ID3DXMesh::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXFont::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXLine::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXRenderToSurface::EXPORTS),
-    ("d3dx9_27", d3dx9_27::ID3DXEffectPool::EXPORTS),
-    // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
-    // program's builtins renumber.
-    ("dplayx", dplayx::IDirectPlay::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay2A::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay2::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay3A::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay3::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay4A::EXPORTS),
-    ("dplayx", dplayx::IDirectPlay4::EXPORTS),
-    ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
-    ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
-    ("dplayx", dplayx::IClassFactory::EXPORTS),
-    // The shell link object's interfaces (CoCreateInstance(CLSID_ShellLink); shelllink.rs), for a
-    // layout that opts in with "dynamic shelllink": a DLL name of its own, so no shell32
-    // importer's builtins renumber.
-    ("shelllink", shelllink::IShellLinkA::EXPORTS),
-    ("shelllink", shelllink::IShellLinkW::EXPORTS),
-    ("shelllink", shelllink::IPersistFile::EXPORTS),
-    // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
-    // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
-    // so no other program's builtins renumber.
-    ("d3d8", d3d8::IDirect3D8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DDevice8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DSwapChain8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DSurface8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DVolume8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DVertexBuffer8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DIndexBuffer8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DTexture8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DCubeTexture8::EXPORTS),
-    ("d3d8", d3d8::IDirect3DVolumeTexture8::EXPORTS),
-    (
-        "d3d8",
-        &[
-            "Direct3DCreate8",
-            "DebugSetMute",
-            "ValidateVertexShader",
-            "ValidatePixelShader",
-            "D3D8GetSWInfo",
-        ],
-    ),
-    // DirectDraw's other interfaces (IDirectDraw2, 4; IDirectDrawSurface2, 3, 4; the clipper,
-    // the gamma control) and DirectDrawCreateClipper, last, so no program's builtins renumber.
-    ("ddraw", ddraw::IDirectDraw2::EXPORTS),
-    ("ddraw", ddraw::IDirectDraw4::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface2::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface3::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawSurface4::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawClipper::EXPORTS),
-    ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
-    ("ddraw", &["DirectDrawCreateClipper"]),
-    ("ddraw", &["GetSurfaceFromDC"]),
-    // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
-    // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
-    ("dinput7", dinput7::IDirectInput7::EXPORTS),
-    // The exclusive-mode window procedure SetCooperativeLevel(DDSCL_EXCLUSIVE) subclasses the
-    // window with (ddraw/focus_window.rs; not a Windows export: it gives the procedure an
-    // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
-    ("ddraw", &["DDrawWindowProc"]),
-    ("d3d6", &["DDrawWindowProc"]),
-];
+// DYNAMIC_EXPORTS and dynamic_exports(), the functions a program may resolve at run time, are
+// win32/winapi_facade's: the list names the split-out crates' interfaces (d3dx9_27's) between the
+// core's, and tc numbers builtins in its order (deusex-web traces/winsplit/DESIGN.md).
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
 // the glue build.rs generates for this checkout's setting (empty without one).
@@ -437,7 +195,7 @@ include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
 /// another one terminated stops (one more load when none was).
 #[inline(always)]
 pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
-    kernel32::flush_last_error(ctx);
+    last_error::flush_last_error(ctx);
     // A thread another one terminated (TerminateThread) runs none of its code again.
     kernel32::stop_if_terminated();
     #[cfg(target_os = "linux")]
@@ -446,12 +204,6 @@ pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (ctx, return_addr);
-}
-
-/// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
-/// repeat names of DYNAMIC_EXPORTS: an extern module standing in for a winapi DLL).
-pub fn dynamic_exports() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    DYNAMIC_EXPORTS.iter().chain(EXTERN_EXPORTS).copied()
 }
 
 /// Whether an extern module provides `dll`'s `func`; then it is the builtin, ahead of winapi's
@@ -469,6 +221,15 @@ include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
 // Unit tests have it too: the wtrace replay (wtrace_replay.rs) calls builtins by name.
 #[cfg(any(test, feature = "builtin-table"))]
 include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
+
+/// Builtins (`BUILTIN_TABLE` names) that write no guest memory but the return slot their call
+/// pushes, and run no guest code: the JIT skips its check of the calling region's code after
+/// one (theseus_jit::set_no_write), unless the thread let others run meanwhile
+/// (runtime::yields). `no_guest_write_builtins` checks each.
+pub const NO_GUEST_WRITE: &[&str] = &["winmm::timeGetTime", "kernel32::GetTickCount"];
+
+#[cfg(test)]
+mod no_guest_write_tests;
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).
@@ -521,8 +282,9 @@ pub mod stub_kind {
 
 #[cfg(test)]
 mod bad_input_tests;
-#[cfg(test)]
-mod wtrace_replay;
+// Also for win32/winapi_facade's replay of d3dx9_33 (feature test-util).
+#[cfg(any(test, feature = "test-util"))]
+pub mod wtrace_replay;
 #[cfg(test)]
 mod export_kinds_tests {
     /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE
@@ -662,6 +424,8 @@ macro_rules! stub {
 }
 /// A function winapi doesn't implement: report the call (the first few times, then at powers
 /// of two), set ERROR_CALL_NOT_IMPLEMENTED and return `ret`, the function's failure value.
+// Exported (at the crate root) for the split-out DLL crates (win32/winapi_misc).
+#[macro_export]
 macro_rules! unimplemented_call {
     ($name:expr, $ret:expr $(, $arg:expr)*) => {{
         static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -681,13 +445,12 @@ macro_rules! unimplemented_call {
                 $crate::faked::Site::new("unimplemented", module_path!(), $name);
             $crate::faked::hit(&SITE);
         }
-        crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+        $crate::last_error::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
         $ret
     }};
 }
 use runtime::{CPU, Context, EXEData, Mappings, Memory, Regs};
 pub(crate) use stub;
-pub(crate) use unimplemented_call;
 
 /// 64-bit code's stack pointer (the low half: guest memory is below 4 GB). Only for
 /// `ctx.cpu.long_mode()`, which is never true without the x64 feature.
@@ -748,9 +511,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
-        lock.objects
-            .add(kernel32::Object::thread(1, false))
-            .to_raw(),
+        lock.objects.add(kernel32::first_thread_object(1)).to_raw(),
         1,
         memory,
         // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
@@ -780,8 +541,9 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
-        gil::yield_now();
+        crate::gil::spin();
     });
+    crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
     ctx.call_guest(exe.entry_point, &[]);
@@ -802,16 +564,27 @@ pub fn run(exe: &EXEData) {
 
 /// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
 /// only code is a return address (`RET`) for the wrappers to jump to.
-#[cfg(test)]
-pub(crate) mod test_util {
+// Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util {
     use runtime::{CPU, Cont, ContFn, Context, Memory};
 
     pub const RET: u32 = 0x1000;
     /// The initial stack pointer: the stack grows down from here.
     pub const STACK: u32 = 0x8000;
 
-    fn ret(_ctx: &mut Context) -> Cont {
-        Cont(ret, 0)
+    /// RET's code. A call from the host (call_guest's cpu loop) ends when esp is back where it
+    /// started; reached instead, RET means the stack didn't get back there (a test callback
+    /// popped the wrong number of arguments), and nothing here ever moves esp again. It used to
+    /// continue at itself, so the loop spun a core until something killed it (issue 2144: six
+    /// own-process children, 6 h): fail the test with the stack's state instead.
+    fn ret(ctx: &mut Context) -> Cont {
+        panic!(
+            "test_util RET reached at esp {:#x}: the guest stack is off (a test callback \
+             popping the wrong number of arguments?), so the call from the host would never \
+             return",
+            ctx.cpu.regs.esp
+        )
     }
 
     /// Guest callbacks for tests: each runs the thread's ON_CALLBACK with its address and the
@@ -957,41 +730,388 @@ pub(crate) mod test_util {
 
     /// in_own_process, returning the child's output (stdout then stderr; empty in the child).
     pub fn in_own_process_output(test: &str, f: impl FnOnce()) -> String {
-        const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
-        let test = test.strip_prefix("winapi::").unwrap_or(test);
-        if envvar::var(VAR).as_deref() == Ok(test) {
-            // A bounded wait: a child that hangs (a guest callback popping the wrong number
-            // of arguments loops forever) ends itself and fails the test instead of holding a
-            // build slot.
-            // THESEUS_OWN_PROCESS_TIMEOUT: the limit in seconds (300; 0 for none), for a
-            // loaded host.
-            let secs = envvar::var("THESEUS_OWN_PROCESS_TIMEOUT")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(300);
-            if secs != 0 {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(secs));
-                    eprintln!("in_own_process: test still running after {secs} s, aborting");
-                    std::process::abort();
-                });
-            }
-            f();
+        let Some((out, elapsed)) = own_process_timed(test, None, f) else {
             return String::new();
+        };
+        let result = own_process_result(test, &out, elapsed);
+        assert!(
+            result.is_ok(),
+            "{}",
+            result.as_ref().err().map_or("", String::as_str)
+        );
+        result.unwrap_or_default()
+    }
+
+    /// own_process, with how long the child took (None in the child).
+    pub(crate) fn own_process_timed(
+        test: &str,
+        timeout: Option<u64>,
+        f: impl FnOnce(),
+    ) -> Option<(std::process::Output, std::time::Duration)> {
+        let start = std::time::Instant::now();
+        let out = own_process(test, timeout, f)?;
+        Some((out, start.elapsed()))
+    }
+
+    /// A finished own-process child's output (stdout then stderr) if it passed, else the
+    /// failure message: how the child ended and when, then its output (issue 2311: 35 children
+    /// went silent with no panic or watchdog line, and the bare assert hid whether a signal
+    /// ended them).
+    pub(crate) fn own_process_result(
+        test: &str,
+        out: &std::process::Output,
+        elapsed: std::time::Duration,
+    ) -> Result<String, String> {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let passed = text.contains("1 passed");
+        if out.status.success() && passed {
+            return Ok(text);
         }
+        Err(format!(
+            "{test}, in its own process: {} after {:.1} s\n{text}",
+            own_process_ending(&out.status, passed),
+            elapsed.as_secs_f64()
+        ))
+    }
+
+    /// How an own-process child ended, for a failure message: its exit code, or the signal
+    /// that ended it (by name for the ones the watchdog, the kernel's limits and the OOM killer
+    /// send), and whether it dumped core.
+    pub(crate) fn own_process_ending(status: &std::process::ExitStatus, passed: bool) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig) = status.signal() {
+                let name = match sig {
+                    libc::SIGKILL => "SIGKILL",
+                    libc::SIGABRT => "SIGABRT",
+                    libc::SIGALRM => "SIGALRM",
+                    libc::SIGXCPU => "SIGXCPU",
+                    libc::SIGSEGV => "SIGSEGV",
+                    libc::SIGBUS => "SIGBUS",
+                    libc::SIGILL => "SIGILL",
+                    libc::SIGFPE => "SIGFPE",
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGPIPE => "SIGPIPE",
+                    libc::SIGTRAP => "SIGTRAP",
+                    _ => "?",
+                };
+                let core = if status.core_dumped() {
+                    ", core dumped"
+                } else {
+                    ""
+                };
+                return format!("killed by signal {sig} ({name}{core})");
+            }
+        }
+        match status.code() {
+            Some(0) if !passed => "exited 0 without \"1 passed\"".to_string(),
+            Some(code) => format!("exited with code {code}"),
+            None => format!("ended with status {status}"),
+        }
+    }
+
+    const OWN_PROCESS_VAR: &str = "THESEUS_OWN_PROCESS_TEST";
+    const OWN_PROCESS_TIMEOUT_VAR: &str = "THESEUS_OWN_PROCESS_TIMEOUT";
+    /// How long past the watchdog thread's limit the kernel's timers end a child.
+    const OWN_PROCESS_GRACE: u64 = 5;
+
+    /// The parent's pid, for the child to tell whether it's still there.
+    const OWN_PROCESS_PARENT_VAR: &str = "THESEUS_OWN_PROCESS_PARENT";
+
+    /// In the child (THESEUS_OWN_PROCESS_TEST names `test`): bound it, run `f`, None. In the
+    /// parent: run `test` in a child, with THESEUS_OWN_PROCESS_TIMEOUT `timeout` if given (else
+    /// the caller's), and return how it went.
+    fn own_process(
+        test: &str,
+        timeout: Option<u64>,
+        f: impl FnOnce(),
+    ) -> Option<std::process::Output> {
+        if own_process_child(test, f) {
+            return None;
+        }
+        Some(own_process_command(test, timeout).output().unwrap())
+    }
+
+    /// If this process is `test`'s own-process child: bound it, run `f`, true.
+    fn own_process_child(test: &str, f: impl FnOnce()) -> bool {
+        let test = test.strip_prefix("winapi::").unwrap_or(test);
+        if envvar::var(OWN_PROCESS_VAR).as_deref() != Ok(test) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        die_with_parent();
+        // A bounded wait: a child that hangs (a guest callback popping the wrong number of
+        // arguments loops forever) ends itself and fails the test instead of holding a build
+        // slot.
+        // THESEUS_OWN_PROCESS_TIMEOUT: the limit in seconds (300; 0 for none), for a loaded
+        // host.
+        let secs = envvar::var(OWN_PROCESS_TIMEOUT_VAR)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(300);
+        if secs != 0 {
+            own_process_watchdog(secs);
+        }
+        f();
+        true
+    }
+
+    /// The command that runs `test` as an own-process child.
+    fn own_process_command(test: &str, timeout: Option<u64>) -> std::process::Command {
+        let test = test.strip_prefix("winapi::").unwrap_or(test);
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         // The child reads UTSUSHI_X before THESEUS_X (envvar): an exported UTSUSHI_X mustn't
         // shadow what's set here.
-        for (k, v) in [(VAR, test), ("THESEUS_HEADLESS", "1")] {
+        let timeout = timeout.map(|t| t.to_string());
+        let parent = std::process::id().to_string();
+        let vars = [
+            (OWN_PROCESS_VAR, Some(test)),
+            ("THESEUS_HEADLESS", Some("1")),
+            (OWN_PROCESS_PARENT_VAR, Some(parent.as_str())),
+            (OWN_PROCESS_TIMEOUT_VAR, timeout.as_deref()),
+        ];
+        for (k, v) in vars {
+            let Some(v) = v else { continue };
             for other in envvar::other_names(k) {
                 cmd.env_remove(other);
             }
             cmd.env(k, v);
         }
-        let out = cmd
-            .args([test, "--exact", "--test-threads=1", "--nocapture"])
+        cmd.args([test, "--exact", "--test-threads=1", "--nocapture"])
             .env("SDL_VIDEODRIVER", "dummy")
-            .env("SDL_AUDIODRIVER", "dummy")
+            .env("SDL_AUDIODRIVER", "dummy");
+        cmd
+    }
+
+    /// In an own-process child: SIGKILL when the parent's thread that spawned this process ends
+    /// (issue 2144: six children spun on for 6 h after their cargo test was gone). That thread
+    /// waits for the child in output(), so it can't end first by itself. Set here, not in a
+    /// pre_exec: that forces fork() over posix_spawn, and a test process's leaked guest
+    /// memories make fork fail with ENOMEM. A parent gone before the prctl sends no signal,
+    /// so that case ends here.
+    #[cfg(target_os = "linux")]
+    fn die_with_parent() {
+        // SAFETY: plain syscalls on this process.
+        unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                own_process_note(
+                    "in_own_process: PR_SET_PDEATHSIG failed; the child may outlive its parent",
+                );
+            }
+            let parent = envvar::var(OWN_PROCESS_PARENT_VAR)
+                .ok()
+                .and_then(|p| p.parse::<i32>().ok());
+            if parent.is_some_and(|p| p != libc::getppid()) {
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"in_own_process: the parent is gone; exiting\n",
+                );
+                libc::_exit(1);
+            }
+        }
+    }
+
+    /// A line on stderr that can't panic (stderr may be a pipe nobody reads: issue 2144).
+    fn own_process_note(msg: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{msg}");
+    }
+
+    /// End this own-process child `secs` seconds from now, whatever the test does meanwhile.
+    /// A thread says why and aborts; issue 2144: its eprintln! panicked on the broken pipe its
+    /// parent left (SIGPIPE is ignored, so the write failed with EPIPE), the thread ended and
+    /// abort never ran, so the children spun on for 6 h. Its write now can't end it, and the
+    /// kernel ends the process even if the thread never gets there (stuck on a lock the test
+    /// holds, say): SIGALRM, at its default action (terminate), OWN_PROCESS_GRACE seconds
+    /// later, and a CPU-time limit (SIGXCPU, then SIGKILL) for a spin that outlives both.
+    fn own_process_watchdog(secs: u64) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "in_own_process: test still running after {secs} s, aborting"
+            );
+            std::process::abort();
+        });
+        #[cfg(unix)]
+        {
+            let alarm = secs.saturating_add(OWN_PROCESS_GRACE);
+            // RLIMIT_CPU counts the CPU time of all the process's threads together: four cores
+            // busy for the whole limit, then the grace, so a busy test isn't cut short.
+            let cpu = secs.saturating_mul(4).saturating_add(OWN_PROCESS_GRACE);
+            // SAFETY: plain syscalls on this process; getrlimit writes one rlimit.
+            unsafe {
+                libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                libc::alarm(u32::try_from(alarm).unwrap_or(u32::MAX));
+                // An unprivileged process can't raise its hard limit: stay within it.
+                let mut cur = libc::rlimit {
+                    rlim_cur: libc::RLIM_INFINITY,
+                    rlim_max: libc::RLIM_INFINITY,
+                };
+                if libc::getrlimit(libc::RLIMIT_CPU, &mut cur) != 0 {
+                    own_process_note("in_own_process: getrlimit(RLIMIT_CPU) failed");
+                }
+                let hard_cap = cur.rlim_max;
+                let soft = (cpu as libc::rlim_t).min(hard_cap);
+                let hard = (cpu.saturating_add(OWN_PROCESS_GRACE) as libc::rlim_t).min(hard_cap);
+                let lim = libc::rlimit {
+                    rlim_cur: soft,
+                    rlim_max: hard,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &lim) != 0 {
+                    own_process_note(
+                        "in_own_process: setrlimit(RLIMIT_CPU) failed: no CPU-time limit",
+                    );
+                }
+            }
+        }
+    }
+
+    /// The kernel timer ends a hung own-process child whose watchdog thread can't (issue 2144):
+    /// the test holds stderr's lock, so the thread's message never gets written and its abort
+    /// never runs; SIGALRM ends the child within the limit and its grace.
+    #[cfg(unix)]
+    #[test]
+    fn own_process_hang_ends_by_alarm() {
+        use std::os::unix::process::ExitStatusExt;
+        let start = std::time::Instant::now();
+        let Some(out) = own_process(
+            concat!(module_path!(), "::own_process_hang_ends_by_alarm"),
+            Some(1),
+            || {
+                let _held = std::io::stderr().lock();
+                loop {
+                    std::hint::spin_loop();
+                }
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(out.status.signal(), Some(libc::SIGALRM), "{out:?}");
+        // Loose: gates run at the idle weight, and quiet.sh may freeze them; the signal is the proof.
+        assert!(start.elapsed() < std::time::Duration::from_secs(120));
+    }
+
+    /// Issue 2144's case: the child's stderr has no reader (its parent gone), so the watchdog's
+    /// message fails with EPIPE; the thread still aborts, at the limit.
+    #[cfg(unix)]
+    #[test]
+    fn own_process_hang_with_broken_stderr_aborts() {
+        use std::os::unix::process::ExitStatusExt;
+        let start = std::time::Instant::now();
+        let Some(out) = own_process(
+            concat!(
+                module_path!(),
+                "::own_process_hang_with_broken_stderr_aborts"
+            ),
+            Some(1),
+            || {
+                let mut fds = [0; 2];
+                // SAFETY: a pipe whose read end is closed, onto fd 2.
+                unsafe {
+                    assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                    libc::close(fds[0]);
+                    libc::dup2(fds[1], 2);
+                    // Only the thread may end this one: no kernel timer.
+                    libc::alarm(0);
+                }
+                loop {
+                    std::hint::spin_loop();
+                }
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(120));
+    }
+
+    /// A callback that pops the wrong number of arguments fails the test at RET (issue 2144's
+    /// spin): exit 101 with RET's message, not a hang (which the 30 s limit would end by a
+    /// signal).
+    #[cfg(unix)]
+    #[test]
+    fn own_process_unbalanced_callback_fails_at_ret() {
+        let Some(out) = own_process(
+            concat!(
+                module_path!(),
+                "::own_process_unbalanced_callback_fails_at_ret"
+            ),
+            Some(30),
+            || {
+                let mut ctx = context();
+                let f = ctx.try_indirect32(CALLBACK_0).unwrap();
+                // CALLBACK_0 pops no arguments: given one, esp stays 4 short of the caller's.
+                ctx.call_guest(f, &[7]);
+            },
+        ) else {
+            return;
+        };
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(101), "{out:?}");
+        assert!(text.contains("RET reached"), "{text}");
+    }
+
+    /// The CPU-time limit ends a spin that neither the watchdog thread (stderr's lock held) nor
+    /// the alarm (cancelled) can: SIGXCPU.
+    #[cfg(unix)]
+    #[test]
+    fn own_process_spin_ends_by_cpu_limit() {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(out) = own_process(
+            concat!(module_path!(), "::own_process_spin_ends_by_cpu_limit"),
+            Some(1),
+            || {
+                let _held = std::io::stderr().lock();
+                // SAFETY: cancels this process's alarm.
+                unsafe { libc::alarm(0) };
+                // Bounded by CPU time (not wall time, which an idle-weight run stretches): well
+                // past the limit (1 s x 4 + grace, hard + grace), the body returns, and a child
+                // that gets that far without SIGXCPU exits 0 and fails the test, not hangs.
+                let cpu_secs = || {
+                    let mut t = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    // SAFETY: fills one timespec.
+                    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+                    t.tv_sec
+                };
+                while cpu_secs() < 60 {
+                    std::hint::spin_loop();
+                }
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(out.status.signal(), Some(libc::SIGXCPU), "{out:?}");
+    }
+
+    /// A child whose parent is already gone (its pid isn't THESEUS_OWN_PROCESS_PARENT) exits
+    /// before the test body: no PDEATHSIG would ever come.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_process_child_exits_when_its_parent_is_gone() {
+        let test = concat!(
+            module_path!(),
+            "::own_process_child_exits_when_its_parent_is_gone"
+        );
+        if own_process_child(test, || println!("BODY RAN")) {
+            return;
+        }
+        // Not our pid: as a child reparented to init or a subreaper sees it.
+        let out = own_process_command(test, None)
+            .env(OWN_PROCESS_PARENT_VAR, (std::process::id() + 1).to_string())
             .output()
             .unwrap();
         let text = format!(
@@ -999,11 +1119,47 @@ pub(crate) mod test_util {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(
-            out.status.success() && text.contains("1 passed"),
-            "{test}, in its own process:\n{text}"
-        );
-        text
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("the parent is gone"), "{text}");
+        assert!(!text.contains("BODY RAN"), "{text}");
+    }
+
+    /// An own-process child is killed when the thread that spawned it goes (issue 2144:
+    /// own-process children outlived their cargo test by 6 h).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_process_child_dies_with_its_parent() {
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+        let test = concat!(module_path!(), "::own_process_child_dies_with_its_parent");
+        if own_process_child(test, || {
+            println!("\nPDEATHSIG armed");
+            std::thread::sleep(std::time::Duration::from_secs(120));
+        }) {
+            return;
+        }
+        let start = std::time::Instant::now();
+        // The spawning thread waits until the child has armed its signal, then ends.
+        let mut child = std::thread::spawn(move || {
+            let mut child = own_process_command(test, None)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let out = std::io::BufReader::new(child.stdout.take().unwrap());
+            for line in out.lines() {
+                // libtest's "test ... " has no newline yet: the mark starts its own line.
+                if line.unwrap() == "PDEATHSIG armed" {
+                    break;
+                }
+            }
+            child
+        })
+        .join()
+        .unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(100));
     }
 
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller

@@ -271,12 +271,21 @@ fn blit_without_source() {
         assert_eq!(ctx.memory.read::<u32>(bits), 0xffff_ffff);
         assert_eq!(ctx.memory.read::<u32>(bits + 4), 0xffff_ffff);
         assert_eq!(ctx.memory.read::<u32>(bits + 8), 0, "outside the rectangle");
-        // A negative width extends left of x.
+        // A negative width covers x + w + 1 ..= x: column 2 only (NtGdiStretchBlt hands it to
+        // NtGdiPatBlt; Wine: dlls/win32u/ntgdi_private.h get_bounding_rect, left 2 - 1 + 1,
+        // right 2 + 1; issue 2076). Columns 0 and 1 stay white.
         assert!(gdi32::StretchBlt(
             ctx, dc, 2, 0, -1, 1, none, 0, 0, 0, 0, BLACKNESS
         ));
-        assert_eq!(ctx.memory.read::<u32>(bits + 4), 0);
+        assert_eq!(ctx.memory.read::<u32>(bits + 4), 0xffff_ffff);
         assert_eq!(ctx.memory.read::<u32>(bits), 0xffff_ffff);
+        assert_eq!(ctx.memory.read::<u32>(bits + 8), 0);
+        assert!(gdi32::BitBlt(ctx, dc, 2, 0, 1, 1, none, 0, 0, WHITENESS));
+        assert!(gdi32::StretchBlt(
+            ctx, dc, 2, 0, -1, 1, none, 0, 0, 0, 0, BLACKNESS
+        ));
+        assert_eq!(ctx.memory.read::<u32>(bits + 8), 0);
+        assert_eq!(ctx.memory.read::<u32>(bits + 4), 0xffff_ffff);
         assert!(!gdi32::BitBlt(ctx, dc, 0, 0, 2, 2, none, 0, 0, SRCCOPY));
         assert!(!gdi32::PatBlt(ctx, dc, 0, 0, 2, 2, SRCCOPY));
         assert!(!gdi32::PatBlt(ctx, none, 0, 0, 2, 2, BLACKNESS));

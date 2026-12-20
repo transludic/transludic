@@ -69,13 +69,18 @@ fn worker_post_quit_message_is_the_workers() {
     );
 }
 
-/// A window procedure a worker's SendMessage runs is the window's thread's code: every window
-/// here is the main thread's (GetWindowThreadProcessId), as on Windows, where the procedure runs
-/// on that thread. Its PostQuitMessage (a WM_DESTROY handler's, from a worker's DestroyWindow
+/// A window procedure a worker's SendMessage runs is the window's thread's code: the window is
+/// the main thread's (GetWindowThreadProcessId), and the procedure runs on that thread, as on
+/// Windows. Its PostQuitMessage (a WM_DESTROY handler's, from a worker's DestroyWindow
 /// or SendMessage(WM_CLOSE)) quits the main thread's loop, not the worker's.
 #[test]
 fn window_procedure_quit_is_the_windows_thread() {
+    use super::tests_sendmessage::{join, spawn, watchdog};
     use crate::test_util::{CALLBACK_4, ON_CALLBACK};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     const WM_NCCREATE: u32 = 0x0081;
     in_own_process(
         concat!(
@@ -83,10 +88,15 @@ fn window_procedure_quit_is_the_windows_thread() {
             "::window_procedure_quit_is_the_windows_thread"
         ),
         || {
+            watchdog(120);
+            crate::gil::first_thread();
             let mut ctx = context_of(0x20_0000);
             crate::kernel32::init_state(0, 0..0);
             crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+            // (Threads 2..=WORKER exist, as if CreateThread had made them.)
+            crate::kernel32::lock().next_thread_id = WORKER + 1;
             let ctx = &mut ctx;
+            ctx.thread_id = MAIN;
             ON_CALLBACK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, _addr, a| {
                     if a[1] == WM_USER {
@@ -117,12 +127,32 @@ fn window_procedure_quit_is_the_windows_thread() {
             );
             assert!(!hwnd.is_null());
 
-            ctx.thread_id = WORKER;
-            SendMessageA(ctx, hwnd, WM_USER, 0, 0);
-            assert!(!peek(ctx, 0, 0, PM_REMOVE), "the quit went to the worker");
-
-            ctx.thread_id = MAIN;
+            // The worker, a real thread: its SendMessage runs the procedure here, on the
+            // window's thread, while this thread pumps (issue 2213).
+            let raw = hwnd.to_raw();
+            let worker_quit = Arc::new(AtomicBool::new(true));
+            let done = Arc::new(AtomicBool::new(false));
+            let wq = worker_quit.clone();
+            let t = spawn(WORKER, &done, move |ctx| {
+                SendMessageA(ctx, HWND::from_raw(raw), WM_USER, 0, 0);
+                wq.store(peek(ctx, 0, 0, PM_REMOVE), Ordering::SeqCst);
+            });
+            // (This loop takes the WM_QUIT the procedure posts while it serves the send.)
             let mut quit = false;
+            for _ in 0..4000 {
+                while peek(ctx, 0, 0, PM_REMOVE) {
+                    quit |= read_msg(ctx)[1..] == [WM_QUIT, 9];
+                }
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
+                crate::kernel32::Sleep(ctx, 5);
+            }
+            join(t);
+            assert!(
+                !worker_quit.load(Ordering::SeqCst),
+                "the quit went to the worker"
+            );
             for _ in 0..100 {
                 if !peek(ctx, 0, 0, PM_REMOVE) {
                     break;

@@ -171,6 +171,9 @@ fn on_interrupt(ctx: &mut Context) {
         return;
     }
     if esp_on_stack(ctx) {
+        // Served from guest code (runtime's trampoline): outside winapi in parallel mode. Under
+        // the turn, nothing: no held event and no hand-over inside the interrupt.
+        let _lock = crate::gil::parallel().then(|| crate::gil::enter("winmm timer interrupt"));
         run_timers(ctx);
     } else {
         // Deferred, not dropped: the next run catches the ticks missed meanwhile up (`run`).
@@ -211,6 +214,16 @@ pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
 thread_local! {
     /// The timer whose callback is running on this thread.
     static CURRENT: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Run `f` as if timer `id`'s callback were running on this thread (tests: a DirectSound call
+/// then reads positions without mixing first, see dsound pump_with).
+#[cfg(test)]
+pub(crate) fn as_timer<R>(id: u32, f: impl FnOnce() -> R) -> R {
+    let was = CURRENT.replace(Some(id));
+    let r = f();
+    CURRENT.set(was);
+    r
 }
 
 /// Whether a timer callback is running on this thread.

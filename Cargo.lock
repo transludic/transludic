@@ -67,7 +67,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -77,7 +77,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -87,7 +87,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -97,7 +97,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -196,7 +196,7 @@ name = "chillin"
 version = "0.1.0"
 dependencies = [
  "runtime",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -206,7 +206,7 @@ dependencies = [
  "log",
  "runtime",
  "tc",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -395,7 +395,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -436,7 +436,7 @@ name = "hello6"
 version = "0.1.0"
 dependencies = [
  "runtime",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -481,7 +481,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -587,7 +587,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -625,7 +625,7 @@ name = "mofo"
 version = "0.1.0"
 dependencies = [
  "runtime",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -635,7 +635,7 @@ dependencies = [
  "log",
  "runtime",
  "tc",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -713,7 +713,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -723,7 +723,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -733,7 +733,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -1021,7 +1021,7 @@ dependencies = [
  "log",
  "logger",
  "runtime",
- "winapi 0.1.0",
+ "winapi_facade",
  "zerocopy",
 ]
 
@@ -1059,7 +1059,7 @@ name = "thread-exe"
 version = "0.1.0"
 dependencies = [
  "runtime",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -1069,7 +1069,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -1090,7 +1090,7 @@ dependencies = [
  "toy_toydll",
  "toy_toyexe",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -1323,7 +1323,6 @@ dependencies = [
  "widestring",
  "win32-derive",
  "zerocopy",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -1343,7 +1342,7 @@ dependencies = [
  "host",
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -1366,6 +1365,44 @@ name = "winapi-x86_64-pc-windows-gnu"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+
+[[package]]
+name = "winapi_d3dx9"
+version = "0.1.0"
+dependencies = [
+ "envvar",
+ "host",
+ "libm 0.2.16",
+ "log",
+ "png",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "winapi_facade"
+version = "0.1.0"
+dependencies = [
+ "runtime",
+ "winapi 0.1.0",
+ "winapi_d3dx9",
+ "winapi_misc",
+]
+
+[[package]]
+name = "winapi_misc"
+version = "0.1.0"
+dependencies = [
+ "envvar",
+ "exe",
+ "host",
+ "log",
+ "runtime",
+ "win32-derive",
+ "winapi 0.1.0",
+]
 
 [[package]]
 name = "windows-link"
@@ -1394,7 +1431,7 @@ version = "0.1.0"
 dependencies = [
  "runtime",
  "wasm-bindgen",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]
@@ -1422,7 +1459,7 @@ name = "zig-hello-exe"
 version = "0.1.0"
 dependencies = [
  "runtime",
- "winapi 0.1.0",
+ "winapi_facade",
 ]
 
 [[package]]

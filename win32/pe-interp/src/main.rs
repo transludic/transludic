@@ -318,16 +318,6 @@ struct Import {
     slot: u32,
 }
 
-/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the size a section is mapped with,
-/// its VirtualSize (SizeOfRawData without one) rounded up to max(SectionAlignment - 1, page
-/// mask) + 1; at most that much of its raw data is loaded.
-/// Duplicated as tc's exe.rs section_map_size (issue 1912).
-fn section_map_size(vsize: u32, raw_size: u32, section_alignment: u32) -> u64 {
-    let mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
-    let size = u64::from(if vsize != 0 { vsize } else { raw_size });
-    (size + mask) & !mask
-}
-
 /// A PE file mapped as an image at its preferred base (not yet placed, relocated or bound).
 struct Pe {
     /// The file name, e.g. "Core.dll".
@@ -399,7 +389,7 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         const SECTOR: u64 = 0x1ff;
         let round = |addr: u64, size: u64, mask: u64| ((addr & mask) + size + mask) & !mask;
         let align_mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
-        let map_size = section_map_size(vsize, raw_size, section_alignment);
+        let map_size = exe::pe::section_map_size(vsize, raw_size, section_alignment);
         if u64::from(va) + round(u64::from(va), map_size, align_mask) > u64::from(size) {
             // (load_program's callers log it)
             return Err(format!(
@@ -598,12 +588,43 @@ fn is_builtin_dll(dll: &str) -> bool {
             .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem))
 }
 
+/// The winapi module serving a DLL stem: THESEUS_PE_ALIAS's or THESEUS_PE_LAYER's when they name
+/// one, else winapi::DLL_ALIASES's (d3dx9_34 -> d3dx9_27...), as tc's layout binds imports (issue
+/// 2119). A DLL a layout lists as the program's own keeps its name all the same (FROM_LAYOUT, as
+/// tc's winapi_dll keeps a program module's): is_builtin_dll answers false for it first.
 fn alias(stem: &str) -> Option<&'static str> {
-    ALIASES
-        .get()?
-        .iter()
+    alias_in(env_aliases(), stem)
+}
+
+/// THESEUS_PE_ALIAS's and THESEUS_PE_LAYER's aliases (none before main reads them, as in tests).
+fn env_aliases() -> &'static [(String, String)] {
+    ALIASES.get().map_or(&[], Vec::as_slice)
+}
+
+/// `alias` given the environment's aliases, which come first.
+fn alias_in<'a>(env: &'a [(String, String)], stem: &str) -> Option<&'a str> {
+    env.iter()
         .find(|(d, _)| d == stem)
         .map(|(_, m)| m.as_str())
+        .or_else(|| {
+            winapi::DLL_ALIASES
+                .iter()
+                .find(|(d, _)| *d == stem)
+                .map(|(_, m)| *m)
+        })
+}
+
+/// The aliases `register` exports under the aliased name: the environment's, then the
+/// winapi::DLL_ALIASES ones for DLLs the program imports from winapi (`imported`). Only those, so
+/// GetModuleHandle of an aliased DLL nobody imports stays NULL, as before.
+fn registered_aliases(env: &[(String, String)], imported: &[String]) -> Vec<(String, String)> {
+    let mut out = env.to_vec();
+    for (d, m) in winapi::DLL_ALIASES {
+        if imported.iter().any(|i| i == d) && !out.iter().any(|(e, _)| e == d) {
+            out.push((d.to_string(), m.to_string()));
+        }
+    }
+    out
 }
 
 /// THESEUS_PE_ALIAS (`dll=module,...`) and THESEUS_PE_LAYER's `module <dll> winapi::<module>`.
@@ -711,7 +732,10 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
                 continue;
             }
             let name = file_name(&host);
-            if alias(&dll_name(&name)).is_some() || have(&pes, &name) {
+            // The environment's aliases only: a DLL the layout lists that winapi::DLL_ALIASES
+            // names is the program's own module, as in tc (winapi_dll_in).
+            let stem = dll_name(&name);
+            if env_aliases().iter().any(|(d, _)| *d == stem) || have(&pes, &name) {
                 continue;
             }
             FROM_LAYOUT
@@ -1041,6 +1065,18 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     Ok(Program { modules, builtins })
 }
 
+/// winapi::NO_GUEST_WRITE's builtins' addresses (their BUILTIN_TABLE index past BUILTIN_BASE).
+#[cfg(feature = "jit")]
+fn no_write_builtins() -> Vec<u32> {
+    winapi::NO_GUEST_WRITE
+        .iter()
+        .filter_map(|name| {
+            let i = winapi::BUILTIN_TABLE.iter().position(|(n, _)| n == name)?;
+            Some(BUILTIN_BASE + i as u32)
+        })
+        .collect()
+}
+
 /// ModuleData::init of the exe: every module's image into guest memory (program::run calls each
 /// module's init; the DLLs' do nothing).
 fn init(_regs: &mut Regs, memory: &mut Memory, mappings: &mut Mappings) {
@@ -1078,7 +1114,8 @@ fn register() {
     if SOFT.get().is_some_and(|s| !s.is_empty()) {
         winapi::kernel32::lock().dlls = Box::new(SoftExports(Default::default()));
     }
-    for (dll, module) in ALIASES.get().into_iter().flatten() {
+    let imported = IMPORTED_DLLS.get().map_or(&[][..], Vec::as_slice);
+    for (dll, module) in &registered_aliases(env_aliases(), imported) {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
@@ -1184,6 +1221,11 @@ fn main() {
         std::process::exit(2);
     };
     let _ = ALIASES.set(read_aliases());
+    #[cfg(feature = "jit")]
+    {
+        theseus_jit::install();
+        theseus_jit::set_no_write(no_write_builtins());
+    }
     let path = std::path::PathBuf::from(path);
     // CreateProcess (issue 1459): children are more pe-interp processes.
     let _ = OWN_EXE.set(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
@@ -1259,6 +1301,35 @@ mod tests {
             ("ntdll!NtCreateFile".into(), Some((44, 0xc000_0002)))
         );
         assert_eq!(super::stub_entry(0).1, None);
+    }
+
+    /// Issue 2119: with no THESEUS_PE_ALIAS or THESEUS_PE_LAYER (ALIASES unset, as in a test), an
+    /// import from d3dx9_34 (Crysis's CryRenderD3D9.dll) binds to d3dx9_27's builtins through
+    /// winapi::DLL_ALIASES, as tc's layout binds it (issue 951).
+    #[test]
+    fn static_dll_aliases() {
+        assert_eq!(super::alias("d3dx9_34"), Some("d3dx9_27"));
+        assert!(super::is_builtin_dll("D3DX9_34.dll"));
+        assert!(
+            winapi::BUILTIN_TABLE
+                .iter()
+                .any(|(n, _)| *n == "d3dx9_27::D3DXCreateEffect")
+        );
+        assert_eq!(super::alias("sdl264"), Some("sdl2"));
+        assert_eq!(super::alias("d3dx9_27"), None);
+        assert_eq!(super::alias("kernel32"), None);
+        // THESEUS_PE_ALIAS and THESEUS_PE_LAYER keep priority over the static table.
+        let env = [("d3dx9_34".to_string(), "d3dx9_36".to_string())];
+        assert_eq!(super::alias_in(&env, "d3dx9_34"), Some("d3dx9_36"));
+        assert_eq!(super::alias_in(&env, "d3dx9_35"), Some("d3dx9_27"));
+        // GetProcAddress finds d3dx9_34's functions when the program imports it, and only then.
+        let regs = super::registered_aliases(&[], &["d3dx9_34".to_string()]);
+        assert_eq!(regs, [("d3dx9_34".to_string(), "d3dx9_27".to_string())]);
+        assert!(super::registered_aliases(&[], &[]).is_empty());
+        assert_eq!(
+            super::registered_aliases(&env, &["d3dx9_34".to_string()]),
+            env
+        );
     }
 
     #[test]

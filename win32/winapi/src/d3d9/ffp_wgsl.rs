@@ -190,6 +190,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         let _ = writeln!(
             s,
             "    var ec_pos = vec4f(a_pos.xyz, 1.0);
+    let d3d_ez = a_pos.z;
     let w = select(1.0 / a_pos.w, 1.0, a_pos.w == 0.0);
     let scr = {sc};
     var clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;"
@@ -212,7 +213,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
         // (gl_ClipDistance[i] = dot(ec_pos, clip_planes[i]))
         s.push_str(&wgsl::clip_distances(clip, "ec_pos", |n| c(vs::CLIP + n)));
-        s.push_str("    ec_pos = ec_pos / ec_pos.w;\n");
+        s.push_str("    let d3d_ez = ec_pos.z;\n    ec_pos = ec_pos / ec_pos.w;\n");
     }
     s.push_str("    var normal = vec3f(0.0);\n");
     if k.normal && !k.rhw {
@@ -400,7 +401,8 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let depth = if k.range_fog {
         "length(ec_pos.xyz)"
     } else {
-        "abs(ec_pos.z)"
+        // The eye z before the divide by w (ffp.rs, d3d9 visual.c test_fog).
+        "abs(d3d_ez)"
     };
     match k.fog {
         1 => {

@@ -260,3 +260,87 @@ fn rtl_own_dc_follows_a_resized_window() {
         },
     );
 }
+
+/// tools/wineprobe/gdi32_delete_selected.c wmf_and_cache_dc() (Wine 12): a pen and font
+/// selected into a DCX_NORESETATTRS cache DC and deleted stay alive after ReleaseDC (Wine keeps
+/// the disabled DC and its selcount), are still its selections when it is got again, and go when
+/// it deselects them.
+#[test]
+fn released_noresetattrs_cache_dc_keeps_deleted_selections() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::released_noresetattrs_cache_dc_keeps_deleted_selections"
+        ),
+        || {
+            const DCX_CACHE: u32 = 0x2;
+            const DCX_NORESETATTRS: u32 = 0x4;
+            const OBJ_PEN: u32 = 1;
+            const OBJ_FONT: u32 = 6;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let cache = class(ctx, b"noreset_class\0", 0, 0);
+            let hwnd = create(ctx, cache);
+            let mem = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let pen = gdi32::HGDIOBJ::from_raw(
+                gdi32::CreatePen(ctx, 0, 1, gdi32::COLORREF::from_rgb(4, 5, 6)).to_raw(),
+            );
+            let font = gdi32::CreateFontA(ctx, 12, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let dc = GetDCEx(ctx, hwnd, 0, DCX_CACHE | DCX_NORESETATTRS);
+            assert!(!dc.is_null(), "cache GetDCEx");
+            gdi32::SelectObject(ctx, dc, pen);
+            gdi32::SelectObject(ctx, dc, font);
+            assert!(
+                gdi32::DeleteObject(ctx, pen),
+                "cache pen DeleteObject while selected"
+            );
+            assert!(
+                gdi32::DeleteObject(ctx, font),
+                "cache font DeleteObject while selected"
+            );
+            assert_eq!(ReleaseDC(ctx, hwnd, dc), 1, "cache ReleaseDC");
+            // Selections elsewhere run the deferred deletes: the released DC still holds these.
+            let white = gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_PEN));
+            gdi32::SelectObject(ctx, mem, white);
+            let system = gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::SYSTEM_FONT));
+            gdi32::SelectObject(ctx, mem, system);
+            assert_eq!(
+                gdi32::GetObjectType(ctx, pen),
+                OBJ_PEN,
+                "cache pen type after release"
+            );
+            assert_eq!(
+                gdi32::GetObjectType(ctx, font),
+                OBJ_FONT,
+                "cache font type after release"
+            );
+            let dc2 = GetDCEx(ctx, hwnd, 0, DCX_CACHE | DCX_NORESETATTRS);
+            assert_eq!(dc2, dc, "cache same dc again");
+            assert_eq!(
+                gdi32::GetCurrentObject(ctx, dc2, OBJ_PEN),
+                pen,
+                "cache pen still current"
+            );
+            assert_eq!(
+                gdi32::GetCurrentObject(ctx, dc2, OBJ_FONT),
+                font,
+                "cache font still current"
+            );
+            let black = gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::BLACK_PEN));
+            gdi32::SelectObject(ctx, dc2, black);
+            gdi32::SelectObject(ctx, dc2, system);
+            assert_eq!(
+                gdi32::GetObjectType(ctx, pen),
+                0,
+                "cache pen type after deselect"
+            );
+            assert_eq!(
+                gdi32::GetObjectType(ctx, font),
+                0,
+                "cache font type after deselect"
+            );
+            ReleaseDC(ctx, hwnd, dc2);
+            gdi32::DeleteDC(ctx, mem);
+        },
+    );
+}

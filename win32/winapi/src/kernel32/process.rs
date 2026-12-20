@@ -89,6 +89,9 @@ fn align_to_4(x: usize) -> usize {
 
 impl kernel32::State {
     pub fn init_process(&mut self, ctx: &mut Context) {
+        // A child started suspended: what its parent allocated in it meanwhile, before anything
+        // else takes the addresses (child_vm.rs).
+        super::child_vm::apply_handover(ctx);
         // THESEUS_CMDLINE (see host::env_var), else the quoted exe path, as Windows starts it.
         let mut command_line = host::env_var("THESEUS_CMDLINE")
             .or_else(|| {
@@ -487,6 +490,15 @@ pub fn DuplicateHandle(
                         kind: "differs",
                         "kernel32",
                         "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a mutex, semaphore or waitable timer keeps all access, not dwDesiredAccess"
+                    );
+                }
+                if o.refs().is_some() {
+                    // A counted object (event, semaphore, thread...): the duplicate is the same
+                    // handle value with one more reference (Windows gives a new one).
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "DuplicateHandle of an event, semaphore or thread: the duplicate has the source's value (each still needs its own CloseHandle)"
                     );
                 }
                 (src, o.refs().is_some())

@@ -48,6 +48,7 @@ const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
 const STATUS_NO_MEMORY: u32 = 0xc000_0017;
 const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
+const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
 const STATUS_ALREADY_COMMITTED: u32 = 0xc000_0021;
 const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xc000_0024;
 const STATUS_FREE_VM_NOT_AT_BASE: u32 = 0xc000_009f;
@@ -630,7 +631,11 @@ fn alloc_size(alloc_base: u32) -> u32 {
 /// Which process a process handle is: this one, a child (its id), or a status (not a process).
 enum Target {
     Own,
-    Child(u32),
+    /// A child: its id and state (a suspended one's address space is modelled there).
+    Child(
+        u32,
+        std::sync::Arc<std::sync::Mutex<super::child::ChildState>>,
+    ),
     Bad(u32),
 }
 
@@ -655,7 +660,9 @@ fn target(process: u32) -> Target {
     if s.exit_code().is_some() {
         return Target::Bad(STATUS_PROCESS_IS_TERMINATING);
     }
-    Target::Child(s.pid)
+    let pid = s.pid;
+    drop(s);
+    Target::Child(pid, state)
 }
 
 /// Request `kind` of child `pid`: its reply's (status, base, size), or the status of no answer
@@ -716,22 +723,43 @@ pub(crate) fn nt_allocate(
     let (Some(base), Some(size)) = (read_user(ctx, base_ptr), read_user(ctx, size_ptr)) else {
         return STATUS_ACCESS_VIOLATION;
     };
-    if size == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if zero_bits > 21 {
-        return STATUS_INVALID_PARAMETER_3;
-    }
-    let [status, got, n] = match target(process) {
-        Target::Own => alloc_local(ctx, base, size, ty, prot, zero_bits),
-        Target::Child(pid) => remote(pid, VM_ALLOC, &[base, size, ty, prot, zero_bits]),
-        Target::Bad(status) => return status,
-    };
+    let [status, got, n] = allocate(ctx, process, base, size, zero_bits, ty, prot);
     if status == STATUS_SUCCESS {
         write_user(ctx, base_ptr, got);
         write_user(ctx, size_ptr, n);
     }
     status
+}
+
+/// NtAllocateVirtualMemory's work, on values: (status, base, size). A CREATE_SUSPENDED child
+/// not yet resumed has no host process to ask: its address space is the parent's model of it
+/// (child.rs, child_vm.rs) until its first ResumeThread hands the allocations over.
+pub(crate) fn allocate(
+    ctx: &mut Context,
+    process: u32,
+    base: u32,
+    size: u32,
+    zero_bits: u32,
+    ty: u32,
+    prot: u32,
+) -> [u32; 3] {
+    if size == 0 {
+        return [STATUS_INVALID_PARAMETER, base, size];
+    }
+    if zero_bits > 21 {
+        return [STATUS_INVALID_PARAMETER_3, base, size];
+    }
+    match target(process) {
+        Target::Own => alloc_local(ctx, base, size, ty, prot, zero_bits),
+        Target::Child(pid, state) => {
+            let modelled = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .suspended_alloc(base, size, ty, prot, zero_bits);
+            modelled.unwrap_or_else(|| remote(pid, VM_ALLOC, &[base, size, ty, prot, zero_bits]))
+        }
+        Target::Bad(status) => [status, base, size],
+    }
 }
 
 /// ntdll NtFreeVirtualMemory: in this process or a child's.
@@ -747,16 +775,49 @@ pub(crate) fn nt_free(
     let (Some(addr), Some(size)) = (read_user(ctx, base_ptr), read_user(ctx, size_ptr)) else {
         return STATUS_ACCESS_VIOLATION;
     };
-    let [status, base, n] = match target(process) {
-        Target::Own => free_local(ctx, addr, size, ty),
-        Target::Child(pid) => remote(pid, VM_FREE, &[addr, size, ty]),
-        Target::Bad(status) => return status,
-    };
+    let [status, base, n] = free(ctx, process, addr, size, ty);
     if status == STATUS_SUCCESS {
         write_user(ctx, base_ptr, base);
         write_user(ctx, size_ptr, n);
     }
     status
+}
+
+/// NtFreeVirtualMemory's work, on values: (status, base, size); a suspended child's in the
+/// parent's model of it (see `allocate`).
+pub(crate) fn free(ctx: &mut Context, process: u32, addr: u32, size: u32, ty: u32) -> [u32; 3] {
+    match target(process) {
+        Target::Own => free_local(ctx, addr, size, ty),
+        Target::Child(pid, state) => {
+            let modelled = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .suspended_free(addr, size, ty);
+            modelled.unwrap_or_else(|| remote(pid, VM_FREE, &[addr, size, ty]))
+        }
+        Target::Bad(status) => [status, addr, size],
+    }
+}
+
+/// The Win32 error for one of NtAllocateVirtualMemory's or NtFreeVirtualMemory's statuses
+/// (VirtualAllocEx, VirtualFreeEx: kernelbase's set_ntstatus).
+// Wine: dlls/ntdll/error.h (the rows of the statuses these return)
+pub(crate) fn status_error(status: u32) -> u32 {
+    match status {
+        STATUS_SUCCESS => 0,
+        STATUS_ACCESS_VIOLATION => 998, // ERROR_NOACCESS
+        STATUS_INVALID_HANDLE | STATUS_OBJECT_TYPE_MISMATCH => 6, // ERROR_INVALID_HANDLE
+        STATUS_NO_MEMORY => 8,          // ERROR_NOT_ENOUGH_MEMORY
+        STATUS_CONFLICTING_ADDRESSES
+        | STATUS_NOT_MAPPED_VIEW
+        | STATUS_FREE_VM_NOT_AT_BASE
+        | STATUS_MEMORY_NOT_ALLOCATED => 487, // ERROR_INVALID_ADDRESS
+        STATUS_ALREADY_COMMITTED | STATUS_PROCESS_IS_TERMINATING => 5, // ERROR_ACCESS_DENIED
+        STATUS_NOT_SUPPORTED => 50,     // ERROR_NOT_SUPPORTED
+        STATUS_UNSUCCESSFUL => 31,      // ERROR_GEN_FAILURE
+        // STATUS_INVALID_PARAMETER(_3), STATUS_UNABLE_TO_FREE_VM, STATUS_INVALID_PAGE_PROTECTION
+        _ => 87, // ERROR_INVALID_PARAMETER
+    }
 }
 
 // ---- windows of other processes (issue 1463)

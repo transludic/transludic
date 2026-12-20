@@ -33,11 +33,15 @@ mod cxx_eh;
 mod cxx_eh_tests;
 #[cfg(test)]
 mod d3dx_imports_tests;
+mod difftime;
 #[cfg(test)]
 mod dir_exports_tests;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
+mod error_mode;
+#[cfg(test)]
+mod error_mode_tests;
 #[cfg(test)]
 mod fd_review_tests;
 #[cfg(test)]
@@ -46,6 +50,8 @@ mod file_exports_tests;
 mod file_misc_tests;
 #[cfg(test)]
 mod finite_tests;
+#[cfg(test)]
+mod getdrives_tests;
 mod heap;
 #[cfg(test)]
 mod iob_controlfp_tests;
@@ -110,7 +116,9 @@ mod wide;
 
 pub use cxx::*;
 pub use cxx_eh::*;
+pub use difftime::*;
 pub use environ::*;
+pub use error_mode::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;

@@ -231,6 +231,63 @@ pub fn GetProcessTimes(
     true
 }
 
+/// Each thread's guaranteed stack bytes (Windows' TEB GuaranteedStackBytes, 0xf78 on x86), by
+/// thread id. Kept here rather than only in the TEB: the TEB model (thread.rs) is 0x218 bytes
+/// and a new thread's TEB page is zeroed only that far, so 0xf78 may hold an ended thread's
+/// bytes. Thread ids are never reused, so an ended thread's entry is never read again.
+static STACK_GUARANTEE: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+
+/// The TEB's GuaranteedStackBytes (x86 offset), written on every SetThreadStackGuarantee so the
+/// guest reads there what the call keeps.
+const TEB_GUARANTEED_STACK_BYTES: u32 = 0xf78;
+
+/// SetThreadStackGuarantee (Vista and later): the stack the running thread keeps for its
+/// stack-overflow handler. The request is rounded up to 4 KB; *StackSizeInBytes gets the
+/// previous guarantee (also on failure); a size that isn't below the thread's stack
+/// reservation fails with ERROR_INVALID_PARAMETER; the guarantee only ever grows. msvcr80's
+/// _resetstkoflw and MSVC 2005+ CRT startup call it.
+// Wine: dlls/kernelbase/thread.c SetThreadStackGuarantee. Wine compares with StackBase -
+// DeallocationStack (the whole reservation); here a thread's stack is all committed, so the
+// TEB's StackLimit is the reservation's bottom. Wine's 64-bit two-page minimum doesn't apply
+// to 32-bit code. The behaviour (rounding, the previous value written back even on failure, a
+// guarantee that never shrinks) is what Wine's kernel32/tests/thread.c test_SetThreadStackGuarantee
+// checks on Windows; the structure (a per-thread map mirrored into the TEB) is ours.
+// provenance: wine-informed dlls/kernelbase/thread.c SetThreadStackGuarantee
+#[win32_derive::dllexport]
+pub fn SetThreadStackGuarantee(ctx: &mut Context, StackSizeInBytes: u32) -> bool {
+    let requested = ctx.memory.read::<u32>(StackSizeInBytes);
+    let new_size = requested.wrapping_add(4095) & !4095;
+    let mut map = STACK_GUARANTEE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guarantee = map
+        .get_or_insert_with(HashMap::new)
+        .entry(ctx.thread_id)
+        .or_insert(0);
+    let prev = *guarantee;
+    ctx.memory.write::<u32>(StackSizeInBytes, prev);
+    let fs = ctx.cpu.regs.fs_base;
+    let reservation = if fs == 0 {
+        0
+    } else {
+        let base = ctx.memory.read::<u32>(fs.wrapping_add(4));
+        let limit = ctx.memory.read::<u32>(fs.wrapping_add(8));
+        base.wrapping_sub(limit)
+    };
+    let ok = new_size < reservation;
+    if ok && new_size > prev {
+        *guarantee = new_size;
+    }
+    if fs != 0 {
+        ctx.memory
+            .write::<u32>(fs.wrapping_add(TEB_GUARANTEED_STACK_BYTES), *guarantee);
+    }
+    if !ok {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+    }
+    ok
+}
+
 /// GetProcessId: the program's own id (GetCurrentProcessId) for its process handle; another
 /// handle isn't a process (ERROR_INVALID_HANDLE, 0). Wine: GetProcessId(GetCurrentProcess())
 /// is GetCurrentProcessId() (it was 1 here, another id than GetCurrentProcessId's).
@@ -1021,6 +1078,7 @@ pub fn GetTempFileNameA(
         z.push(0);
         crate::guest::write_bytes(&mut ctx.memory, lpTempFileName, &z);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 
@@ -1048,6 +1106,7 @@ pub fn GetTempFileNameW(
         // MAX_PATH units, as Wine's swprintf bound.
         put_wstr(ctx, lpTempFileName, 260, &name);
     }
+    super::dirchanges::deliver(ctx);
     n
 }
 
@@ -1335,6 +1394,30 @@ fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
     }
 }
 
+/// Whether CreateFileMapping takes this protection: with the SEC_* flags taken off, read-only,
+/// write-copy, read-write or their execute forms; anything else (PAGE_NOACCESS, PAGE_EXECUTE,
+/// combinations) is ERROR_INVALID_PARAMETER. 0 is read-only on a Windows 9x version.
+// Wine: dlls/kernelbase/sync.c CreateFileMappingW (sec_flags; "Win9x compatibility"; the protect
+// switch); kernel32 tests virtual.c 4216-4220 (PAGE_EXECUTE must fail, ERROR_INVALID_PARAMETER).
+// provenance: wine-port dlls/kernelbase/sync.c CreateFileMappingW (protection check) (LGPL-2.1-or-later)
+fn mapping_protect_valid(flProtect: u32) -> bool {
+    const SEC_FLAGS: u32 = 0x0080_0000 // SEC_FILE
+        | 0x0100_0000 // SEC_IMAGE
+        | 0x0400_0000 // SEC_RESERVE
+        | 0x0800_0000 // SEC_COMMIT
+        | 0x1000_0000 // SEC_NOCACHE
+        | 0x4000_0000 // SEC_WRITECOMBINE
+        | 0x8000_0000; // SEC_LARGE_PAGES
+    const VER_PLATFORM_WIN32_WINDOWS: u32 = 1;
+    let protect = flProtect & !SEC_FLAGS;
+    if protect == 0 {
+        return super::osversion::rtl_version().platform == VER_PLATFORM_WIN32_WINDOWS;
+    }
+    // PAGE_READONLY, PAGE_WRITECOPY, PAGE_READWRITE, PAGE_EXECUTE_READ, PAGE_EXECUTE_WRITECOPY,
+    // PAGE_EXECUTE_READWRITE
+    matches!(protect, 0x02 | 0x08 | 0x04 | 0x20 | 0x80 | 0x40)
+}
+
 fn create_file_mapping(
     ctx: &mut Context,
     hFile: HANDLE,
@@ -1343,6 +1426,10 @@ fn create_file_mapping(
     dwMaximumSizeLow: u32,
     name: Option<String>,
 ) -> HANDLE {
+    if !mapping_protect_valid(flProtect) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HANDLE::null();
+    }
     if super::share::recorded(hFile.to_raw()) {
         // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
         // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and

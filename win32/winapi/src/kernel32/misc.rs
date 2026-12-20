@@ -10,56 +10,13 @@ use crate::{Ptr, kernel32};
 // Wine: dlls/ntdll/error.c RtlGetLastWin32Error / RtlSetLastWin32Error (NtCurrentTeb()->LastErrorValue)
 #[win32_derive::dllexport]
 pub fn GetLastError(ctx: &mut Context) -> u32 {
-    flush_last_error(ctx);
-    match teb_last_error(ctx) {
-        Some(at) => {
-            let v = ctx.memory.read::<u32>(at);
-            LAST_ERROR.with(|e| e.set(v));
-            v
-        }
-        None => LAST_ERROR.with(|e| e.get()),
-    }
+    crate::last_error::read_last_error(ctx)
 }
 
-thread_local! {
-    static LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// set_last_error since the last flush_last_error.
-    static LAST_ERROR_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn set_last_error(code: u32) {
-    LAST_ERROR.with(|e| e.set(code));
-    LAST_ERROR_DIRTY.with(|d| d.set(true));
-}
-
-/// The address of the running thread's TEB LastErrorValue (32-bit code with a TEB).
-fn teb_last_error(ctx: &Context) -> Option<u32> {
-    let fs = ctx.cpu.regs.fs_base;
-    (fs != 0 && !ctx.cpu.long_mode()).then(|| fs.wrapping_add(0x34))
-}
-
-/// Copy an error set_last_error set to the TEB (after every builtin: lib.rs ucsnap).
-#[inline(always)]
-pub fn flush_last_error(ctx: &mut Context) {
-    if LAST_ERROR_DIRTY.with(|d| d.replace(false)) {
-        if let Some(at) = teb_last_error(ctx) {
-            let v = LAST_ERROR.with(|e| e.get());
-            ctx.memory.write::<u32>(at, v);
-        }
-    }
-}
-
-/// This thread's last error (GetLastError).
-pub fn last_error() -> u32 {
-    LAST_ERROR.with(|e| e.get())
-}
-
-/// Put back the last error `code` saved before a builtin that must not change it (ntdll's Nt*
-/// functions, which never set it, over kernel32 calls that do): nothing reaches the TEB.
-pub(crate) fn restore_last_error(code: u32) {
-    LAST_ERROR.with(|e| e.set(code));
-    LAST_ERROR_DIRTY.with(|d| d.set(false));
-}
+// The slot itself is in the core (last_error.rs), below every DLL that sets it; these are its
+// old paths.
+pub(crate) use crate::last_error::restore_last_error;
+pub use crate::last_error::{flush_last_error, last_error, set_last_error};
 
 /// The Windows error code for a host I/O error.
 pub fn io_error_code(err: &std::io::Error) -> u32 {
@@ -87,7 +44,7 @@ pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
 pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -> bool {
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
-    let name = b"THESEUS";
+    let name = super::COMPUTER_NAME.as_bytes();
     // The size the name needs with its NUL (a constant: no arithmetic on guest values).
     let needed = b"THESEUS\0".len() as u32;
     let Some(size) = nSize.read(&ctx.memory) else {
@@ -127,6 +84,7 @@ pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<
 // provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread)
 #[win32_derive::dllexport]
 pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u32) -> bool {
+    let hThread = super::thread::real_thread_handle(ctx, hThread);
     if hThread.to_raw() == ctx.thread_handle {
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }

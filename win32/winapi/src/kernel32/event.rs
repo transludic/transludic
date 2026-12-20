@@ -50,10 +50,16 @@ impl Object {
 
     /// A running thread: its creator's handle, and its own until it ends.
     pub fn thread(id: u32, suspended: bool) -> Self {
+        Self::thread_counted(id, SuspendCount::new(suspended as u32))
+    }
+
+    /// A running thread with this suspend count, a clone of which the thread binds as its own
+    /// (thread.rs `bind_own_suspend`).
+    pub fn thread_counted(id: u32, suspend: SuspendCount) -> Self {
         Object::Thread(Thread {
             id,
             exit_code: None,
-            suspend: suspended as u32,
+            suspend,
             refs: 2,
         })
     }
@@ -64,8 +70,32 @@ pub struct Thread {
     /// Set when it ends: signalled.
     pub exit_code: Option<u32>,
     /// ResumeThread count (CREATE_SUSPENDED); it starts running at 0.
-    pub suspend: u32,
+    pub suspend: SuspendCount,
     refs: u32,
+}
+
+/// A thread's suspend count (SuspendThread/ResumeThread), which the thread itself reads without
+/// the kernel32 lock: its own clone (thread.rs `self_suspended`) is all it checks at each winapi
+/// entry and translated loop head while some thread is suspended (issue 2199: scanning every
+/// kernel32 object there under the lock cost Crysis 12% of its main thread). It changes only
+/// under the kernel32 lock. One count per thread, as Wine's server keeps `thread->suspend`
+/// and stops only that thread (server/thread.c suspend_thread/resume_thread, 929-950).
+#[derive(Clone, Default)]
+pub struct SuspendCount(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl SuspendCount {
+    pub fn new(n: u32) -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU32::new(n)))
+    }
+
+    #[inline]
+    pub fn get(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set(&self, n: u32) {
+        self.0.store(n, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub struct Event {
@@ -76,8 +106,15 @@ pub struct Event {
     /// they blocked: SetEvent of an auto-reset event hands its signal to the first of them.
     waiters: Vec<u32>,
     /// Threads an auto-reset event's signal was handed to, which their wait claims: the event
-    /// itself stays unsignaled, so a second SetEvent before they run sets it again.
+    /// itself stays unsignaled, so a second SetEvent before they run sets it again. Also the
+    /// threads a PulseEvent released (Event::pulse).
     granted: Vec<u32>,
+    /// Those of `granted` whose grant came from a PulseEvent: one left unclaimed isn't handed
+    /// back, since after a pulse nothing stays signalled (EventWaiter's drop).
+    pulsed: Vec<u32>,
+    /// PulseEvents so far: a wait for all of some objects isn't registered as a waiter, and
+    /// says (faked!) when one of its events was pulsed meanwhile.
+    pulses: u32,
 }
 
 /// The threads holding a signal an auto-reset event handed them (Event::granted) that their
@@ -103,10 +140,7 @@ pub(super) fn thread_terminated(tid: u32) {
     for (_, o) in k.objects.iter_mut() {
         if let Object::Event(e) = o {
             e.waiters.retain(|&t| t != tid);
-            if let Some(i) = e.granted.iter().position(|&t| t == tid) {
-                e.granted.remove(i);
-                granted_threads().remove(&tid);
-            }
+            e.take_grant(tid);
         }
     }
 }
@@ -119,7 +153,7 @@ fn suspended_threads(k: &super::State) -> Vec<u32> {
     k.objects
         .iter()
         .filter_map(|(_, o)| match o {
-            Object::Thread(t) if t.suspend > 0 => Some(t.id),
+            Object::Thread(t) if t.suspend.get() > 0 => Some(t.id),
             _ => None,
         })
         .collect()
@@ -150,6 +184,49 @@ impl Event {
             }
         }
         self.signaled = true;
+    }
+
+    /// PulseEvent: release the threads waiting on it now, all of them for a manual-reset event,
+    /// the first for an auto-reset one, and leave it unsignaled; with no waiter it only ends up
+    /// reset. Each released thread gets a grant its wait claims however late it runs (issue
+    /// 1738: a waiter woken by a set-then-reset hadn't looked yet when the reset came). Waiters
+    /// passed over are those Event::set passes over: one released by another event already
+    /// (GRANTED) and a suspended one, which misses the pulse; a thread that ended is dropped.
+    // Wine: server/event.c event_op PULSE_EVENT: set_event then reset_event; set_event ->
+    // event_sync_signal -> wake_up(obj, !manual): every waiter for a manual-reset event, the
+    // first for an auto-reset one (whose event_satisfied resets it); check_wait skips a suspended
+    // thread ("if (thread->process->suspend + thread->suspend > 0) return -1").
+    fn pulse(&mut self, suspended: &[u32]) {
+        self.pulses = self.pulses.wrapping_add(1);
+        self.waiters.retain(|&t| !super::thread::has_ended(t));
+        let mut granted = granted_threads();
+        let mut released = false;
+        let manual = self.manual_reset;
+        let (grants, pulsed) = (&mut self.granted, &mut self.pulsed);
+        self.waiters.retain(|&tid| {
+            if (released && !manual) || granted.contains(&tid) || suspended.contains(&tid) {
+                return true;
+            }
+            released = true;
+            granted.insert(tid);
+            grants.push(tid);
+            pulsed.push(tid);
+            false
+        });
+        self.signaled = false;
+    }
+
+    /// Take back the signal this event handed thread `tid`, if any: Some(true) if a PulseEvent
+    /// handed it.
+    fn take_grant(&mut self, tid: u32) -> Option<bool> {
+        let i = self.granted.iter().position(|&t| t == tid)?;
+        self.granted.remove(i);
+        granted_threads().remove(&tid);
+        let pulsed = self.pulsed.iter().position(|&t| t == tid);
+        if let Some(j) = pulsed {
+            self.pulsed.remove(j);
+        }
+        Some(pulsed.is_some())
     }
 }
 
@@ -230,6 +307,16 @@ pub fn close(handle: HANDLE) -> bool {
                     drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
                     None
                 }
+                // A grant it holds goes with it: its thread is released by other events again
+                // (Wine: a wait holds its objects, end_wait releases them, so a satisfied wait
+                // never outlives its event).
+                Some(Object::Event(e)) => {
+                    let mut granted = granted_threads();
+                    for tid in &e.granted {
+                        granted.remove(tid);
+                    }
+                    None
+                }
                 _ => None,
             };
             // Its name goes with it (a later object of that name is a new one).
@@ -259,10 +346,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// event, own a mutex, take a semaphore count). None: not waitable.
 /// Take the signal `e` handed thread `tid`.
 fn try_claim_granted(e: &mut Event, tid: u32) {
-    if let Some(i) = e.granted.iter().position(|&t| t == tid) {
-        e.granted.remove(i);
-        granted_threads().remove(&tid);
-    }
+    e.take_grant(tid);
 }
 
 fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
@@ -271,11 +355,10 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
         // A child process (or its thread): signalled once it has exited.
         Object::Process(p) => p.exit_code().is_some(),
         Object::Event(e) => {
-            // The signal a SetEvent handed this thread (Event::set).
-            if let Some(i) = e.granted.iter().position(|&t| t == tid) {
+            // The signal a SetEvent or PulseEvent handed this thread (Event::set, Event::pulse).
+            if e.granted.contains(&tid) {
                 if claim {
-                    e.granted.remove(i);
-                    granted_threads().remove(&tid);
+                    e.take_grant(tid);
                 }
                 return Some(true);
             }
@@ -346,6 +429,16 @@ pub fn wait_handles_ex(
     ms: u32,
     alertable: bool,
 ) -> u32 {
+    let console_input: Vec<HANDLE>;
+    let handles = if handles.iter().any(|h| console_input_event(*h).is_some()) {
+        console_input = handles
+            .iter()
+            .map(|&h| console_input_event(h).unwrap_or(h))
+            .collect();
+        &console_input[..]
+    } else {
+        handles
+    };
     // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
     // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
     // object under the waiter (issue 0670); end_wait releases them before user APCs run.
@@ -362,7 +455,71 @@ pub fn wait_handles_ex(
         return WAIT_FAILED;
     }
     let held = WaitRefs::take(handles);
-    wait_handles_held(ctx, handles, all, ms, alertable, held)
+    wait_handles_held(ctx, handles, all, ms, alertable, held, None)
+}
+
+/// A wait for any of `handles` (`ms` long, by thread `tid`) that its caller makes in several
+/// calls (MsgWaitForMultipleObjects' slices), registered as a waiter on their events for the
+/// whole of it, also between the calls: a SetEvent or PulseEvent meanwhile releases it (Wine:
+/// one server select over the handles and the queue; issue 1738). None for a zero timeout,
+/// which never blocks.
+pub(crate) fn wait_registration(
+    tid: u32,
+    handles: &[HANDLE],
+    ms: u32,
+) -> Option<WaitRegistration<'_>> {
+    if ms == 0 || handles.is_empty() {
+        return None;
+    }
+    // Its references first: an event set and closed while the caller pumps stays until the
+    // wait has claimed its grant (Wine: server/thread.c wait_on grab_object, end_wait).
+    let refs = WaitRefs::take(handles);
+    let waiter = EventWaiter::new(tid, handles);
+    waiter.register(&mut lock());
+    Some(WaitRegistration {
+        waiter,
+        _refs: refs,
+    })
+}
+
+/// A wait_registration: the thread registered on the events, and the references it holds on
+/// the objects. Dropped, the registration ends first (a SetEvent grant it didn't claim goes
+/// back to its event), then the references go.
+pub(crate) struct WaitRegistration<'a> {
+    waiter: EventWaiter<'a>,
+    _refs: WaitRefs,
+}
+
+impl WaitRegistration<'_> {
+    /// End the wait here (an APC is about to run, or the timeout has come): the index of the
+    /// event whose grant satisfied it already, claimed, or None, with the thread off every
+    /// event's waiters, so a set or pulse from now on goes to another waiter (Wine:
+    /// server/thread.c check_wait looks at the objects before the user APCs and the timeout,
+    /// and end_wait takes the thread off every queue).
+    pub(crate) fn end(mut self) -> Option<u32> {
+        self.waiter.end(true)
+    }
+}
+
+/// wait_handles (a wait for any of them) under `outer`, a registration from
+/// `wait_registration` over the same handles, rather than one of its own.
+pub(crate) fn wait_handles_registered(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    ms: u32,
+    outer: &WaitRegistration,
+) -> u32 {
+    if handles.iter().any(|&h| {
+        lock()
+            .objects
+            .alias_access(h)
+            .is_some_and(|a| a & SYNCHRONIZE == 0)
+    }) {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return WAIT_FAILED;
+    }
+    let held = WaitRefs::take(handles);
+    wait_handles_held(ctx, handles, false, ms, false, held, Some(&outer.waiter))
 }
 
 /// The references a wait holds on its objects, released when the wait ends (before its APCs
@@ -399,49 +556,113 @@ impl Drop for WaitRefs {
 }
 
 /// A blocked wait's registration with the events it waits for (Event::waiters). Dropped when
-/// the wait ends: a signal handed to it that it didn't claim (it returned for another object,
-/// or timed out) goes back to its event, to the next waiter or set.
-struct EventWaiter<'a> {
+/// the wait ends: a SetEvent signal handed to it that it didn't claim (MsgWaitForMultipleObjects
+/// returned for its queue) goes back to its event, to the next waiter or set; a PulseEvent's is
+/// dropped, as nothing stays signalled after a pulse.
+pub(crate) struct EventWaiter<'a> {
     tid: u32,
     handles: &'a [HANDLE],
+    /// The events this registration put the thread on. One it was on already belongs to an
+    /// enclosing wait of the same thread (a wait in a callback MsgWaitForMultipleObjects' pump
+    /// ran): ending this one leaves it there, with any signal it was handed.
+    added: std::cell::Cell<Vec<HANDLE>>,
 }
 
-impl EventWaiter<'_> {
+impl<'a> EventWaiter<'a> {
+    fn new(tid: u32, handles: &'a [HANDLE]) -> Self {
+        EventWaiter {
+            tid,
+            handles,
+            added: Default::default(),
+        }
+    }
+
     fn register(&self, k: &mut super::State) {
+        let mut added = self.added.take();
         for &h in self.handles {
             if let Some(Object::Event(e)) = k.objects.get_mut(h)
                 && !e.waiters.contains(&self.tid)
             {
                 e.waiters.push(self.tid);
+                if !added.contains(&h) {
+                    added.push(h);
+                }
             }
         }
+        self.added.set(added);
     }
-}
 
-impl Drop for EventWaiter<'_> {
-    fn drop(&mut self) {
-        if self.handles.is_empty() {
-            return;
+    /// End the registration: off the events it put the thread on. A signal one of them handed
+    /// the thread is claimed if `claim` (its index returned), else a SetEvent's goes back to
+    /// its event (to the next waiter, or set) and a PulseEvent's is dropped. A signal handed to
+    /// the enclosing wait is left to it unless claimed. All under one lock: a host thread's
+    /// set can't fall between the look and the end.
+    fn end(&mut self, claim: bool) -> Option<u32> {
+        let handles = std::mem::take(&mut self.handles);
+        let added = self.added.take();
+        if handles.is_empty() {
+            return None;
         }
         let mut k = lock();
         let suspended = suspended_threads(&k);
-        let mut handed_back = false;
-        for &h in self.handles {
-            if let Some(Object::Event(e)) = k.objects.get_mut(h) {
+        let (mut claimed, mut handed_back) = (None, false);
+        for (i, &h) in (0u32..).zip(handles) {
+            let ours = added.contains(&h);
+            let Some(Object::Event(e)) = k.objects.get_mut(h) else {
+                continue;
+            };
+            if ours {
                 e.waiters.retain(|&t| t != self.tid);
-                if let Some(i) = e.granted.iter().position(|&t| t == self.tid) {
-                    e.granted.remove(i);
-                    granted_threads().remove(&self.tid);
-                    e.set(&suspended);
-                    handed_back = true;
-                }
+            }
+            if !e.granted.contains(&self.tid) {
+                continue;
+            }
+            if claim && claimed.is_none() {
+                try_claim_granted(e, self.tid);
+                claimed = Some(i);
+            } else if ours && e.take_grant(self.tid) == Some(false) {
+                e.set(&suspended);
+                handed_back = true;
             }
         }
         drop(k);
         if handed_back {
             crate::gil::signal();
         }
+        claimed
     }
+}
+
+impl Drop for EventWaiter<'_> {
+    fn drop(&mut self) {
+        self.end(false);
+    }
+}
+
+/// The index among `handles` of an event that handed thread `tid` a signal, which it claims.
+fn granted_index(handles: &[HANDLE], tid: u32) -> Option<u32> {
+    let mut k = lock();
+    for (i, &h) in (0u32..).zip(handles) {
+        if let Some(Object::Event(e)) = k.objects.get_mut(h)
+            && e.granted.contains(&tid)
+        {
+            try_claim_granted(e, tid);
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Each handle's PulseEvent count (None: not an event).
+fn pulse_counts(handles: &[HANDLE]) -> Vec<Option<u32>> {
+    let mut k = lock();
+    handles
+        .iter()
+        .map(|&h| match k.objects.get_mut(h) {
+            Some(Object::Event(e)) => Some(e.pulses),
+            _ => None,
+        })
+        .collect()
 }
 
 fn wait_handles_held(
@@ -451,35 +672,53 @@ fn wait_handles_held(
     ms: u32,
     alertable: bool,
     held: WaitRefs,
+    outer: Option<&EventWaiter>,
 ) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
     let mut first = true;
     let timers = !crate::kernel32::in_critical_section();
     // A wait for any of them that blocks registers with its events (Event::set hands an
-    // auto-reset one's signal to it); the registration ends with the wait.
-    let registered = EventWaiter {
+    // auto-reset one's signal to it); the registration ends with the wait. Under an `outer`
+    // registration (the caller's, for several waits) it registers nothing of its own: dropping
+    // its own would end the outer one too.
+    let registered = EventWaiter::new(
         tid,
-        handles: if all || ms == 0 { &[] } else { handles },
+        if all || ms == 0 || outer.is_some() {
+            &[]
+        } else {
+            handles
+        },
+    );
+    // A wait for all of them isn't registered, so a pulse doesn't release it (on Windows it
+    // does if the other objects are signalled at that moment): seen at the end, faked! then.
+    let pulses_before = if all && ms != 0 {
+        pulse_counts(handles)
+    } else {
+        Vec::new()
     };
     let r = crate::gil::wait_until(
         deadline(ms),
         || {
-            if alertable && crate::kernel32::apc_pending(tid) {
-                return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
-            }
             if timers && ms != 0 && !std::mem::take(&mut first) {
                 crate::winmm::run_timers(ctx);
                 crate::dsound::wait_pump(ctx);
             }
+            // The objects first, then the user APCs (Wine: server/thread.c check_wait): a
+            // signalled object, or a grant a SetEvent or PulseEvent made, satisfies the wait
+            // even with an APC queued, which then waits for the next alertable wait.
             let mut k = lock();
             if all {
+                let mut ready = true;
                 for &h in handles {
                     match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, false)) {
                         None => return Some(Err(h)),
-                        Some(false) => return None,
-                        Some(true) => {}
+                        Some(signalled) => ready &= signalled,
                     }
+                }
+                if !ready {
+                    return (alertable && crate::kernel32::apc_pending(tid))
+                        .then_some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
                 }
                 // An abandoned mutex among them: exactly WAIT_ABANDONED_0, whichever it was (Wine:
                 // server/thread.c check_wait gives a wait-all STATUS_WAIT_0 and end_wait adds
@@ -521,7 +760,10 @@ fn wait_handles_held(
                     Some(false) => {}
                 }
             }
-            registered.register(&mut k);
+            if alertable && crate::kernel32::apc_pending(tid) {
+                return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
+            }
+            outer.unwrap_or(&registered).register(&mut k);
             None
         },
         || {
@@ -551,6 +793,23 @@ fn wait_handles_held(
             [winmm, due, child].into_iter().flatten().min()
         },
     );
+    // A grant made after the last look at the handles, as the deadline passed, still satisfied
+    // the wait (it was made while the thread was registered, which ends only here). Only a host
+    // thread can make one then (signal_event: dsound's mixer), between wait_until's `ready` and
+    // its deadline check; guest threads set events only with the turn, which this thread holds
+    // from its look to here (issue 1973).
+    let r = match r {
+        None if !all && ms != 0 => {
+            granted_index(handles, tid).map(|i| Ok(WAIT_OBJECT_0.wrapping_add(i)))
+        }
+        r => r,
+    };
+    if !pulses_before.is_empty() && pulse_counts(handles) != pulses_before {
+        crate::faked::faked!(
+            "kernel32",
+            "PulseEvent during a wait-all (WaitForMultipleObjects bWaitAll): the pulse doesn't release it"
+        );
+    }
     // The wait is over: give back its references before any APC runs (one may never return).
     drop(registered);
     drop(held);
@@ -587,6 +846,10 @@ fn wait_handles_held(
 pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
+    // GetCurrentThread()'s pseudo-handle waits on the calling thread, which is never signalled
+    // while it waits (Wine: kernel32 tests sync.c:1404-1409, WAIT_TIMEOUT; WaitForMultipleObjects
+    // refuses pseudo-handles, sync.c test_WaitForMultipleObjects).
+    let hHandle = super::thread::real_thread_handle(ctx, hHandle);
     wait_handles(ctx, &[hHandle], false, dwMilliseconds)
 }
 
@@ -599,12 +862,20 @@ pub fn WaitForSingleObjectEx(
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
+    let hHandle = super::thread::real_thread_handle(ctx, hHandle); // (as WaitForSingleObject)
     wait_handles_ex(ctx, &[hHandle], false, dwMilliseconds, bAlertable)
+}
+
+/// The console's input handle waits on the event console.rs sets while input is queued (Wine:
+/// conhost signals the input object then; kernel32 tests console.c testWaitForConsoleInput).
+fn console_input_event(h: HANDLE) -> Option<HANDLE> {
+    super::console::input_wait_handle(h.to_raw()).map(HANDLE::from_raw)
 }
 
 /// Whether `h` is an object wait_handles can wait on (an event, mutex, semaphore, waitable
 /// timer or thread); anything else makes the wait fail with WAIT_FAILED.
 pub(crate) fn waitable(h: HANDLE) -> bool {
+    let h = console_input_event(h).unwrap_or(h);
     lock()
         .objects
         .get_mut(h)
@@ -1007,6 +1278,8 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
         refs: 1,
         waiters: Vec::new(),
         granted: Vec::new(),
+        pulsed: Vec::new(),
+        pulses: 0,
     })
 }
 
@@ -1088,17 +1361,15 @@ pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
     set_event(hEvent, |e, _| e.signaled = false)
 }
 
-/// Set, let the threads waiting now go (all of them, or one for an auto-reset event), reset.
-/// Threads hand over only as they block, so "waiting now" is those blocked on it: give each
-/// a turn, then reset.
+/// Let the threads waiting now go (all of them, or one for an auto-reset event) and leave it
+/// reset: Event::pulse hands each a grant, which its wait claims however late it runs.
 // Wine: dlls/kernelbase/sync.c PulseEvent (NtPulseEvent), server/event.c event_op PULSE_EVENT
 // (set_event then reset_event)
 #[win32_derive::dllexport]
 pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let ok = set_event(hEvent, Event::set);
+    let ok = set_event(hEvent, Event::pulse);
     crate::gil::signal();
     crate::gil::yield_now();
-    set_event(hEvent, |e, _| e.signaled = false);
     ok
 }
 
@@ -1495,3 +1766,41 @@ mod wait_ref_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests_pulse_event.rs"]
+mod tests_pulse_event;
+
+/// Tests: thread `tid` registered as a waiter on event `h`, as another thread's blocked wait
+/// is.
+#[cfg(test)]
+pub(crate) fn test_register_waiter(tid: u32, h: HANDLE) {
+    if let Some(Object::Event(e)) = lock().objects.get_mut(h)
+        && !e.waiters.contains(&tid)
+    {
+        e.waiters.push(tid);
+    }
+}
+
+/// Tests: the threads registered as blocked waiters on event `h` (Event::waiters), in the order
+/// they blocked. A test orders its threads by this instead of a Sleep (issue 2133).
+#[cfg(test)]
+pub(crate) fn test_event_waiters(h: HANDLE) -> Vec<u32> {
+    match lock().objects.get(h) {
+        Some(Object::Event(e)) => e.waiters.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Tests: whether event `h` handed thread `tid` a grant (taken).
+#[cfg(test)]
+pub(crate) fn test_take_grant(tid: u32, h: HANDLE) -> bool {
+    match lock().objects.get_mut(h) {
+        Some(Object::Event(e)) => e.take_grant(tid).is_some(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "tests_wait_review.rs"]
+mod tests_wait_review;

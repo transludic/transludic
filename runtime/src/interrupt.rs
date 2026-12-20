@@ -9,7 +9,7 @@
 //! no calls isn't interrupted.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::Context;
 
@@ -120,6 +120,225 @@ pub fn set_spin_hook(f: fn()) {
 #[inline]
 pub fn spin_wait() {
     if let Some(f) = SPIN_HOOK.get() {
+        if SPIN_DEFER.with(|d| d.get()) != SpinDefer::Off {
+            SPIN_DEFER.with(|d| d.set(SpinDefer::Pending));
+            return;
+        }
         f();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpinDefer {
+    Off,
+    /// Spin waits are held back on this thread.
+    On,
+    /// ... and at least one was.
+    Pending,
+}
+
+thread_local! {
+    static SPIN_DEFER: std::cell::Cell<SpinDefer> = const { std::cell::Cell::new(SpinDefer::Off) };
+}
+
+/// Hold this thread's spin waits back until the guard drops, which then runs the hook once if
+/// any came. The JIT's difftest (THESEUS_JIT=2) runs a region, undoes it and replays it in the
+/// interpreter: a spin wait in either (a `pause`, every SPIN_EVERY back edges) could hand the
+/// turn to another thread, whose writes the comparison would take for the JIT's (deusex-web
+/// issues 2188, 2189). Not nested: an inner guard's drop ends the outer one's deferral.
+pub fn defer_spins() -> DeferSpins {
+    SPIN_DEFER.with(|d| d.set(SpinDefer::On));
+    DeferSpins(())
+}
+
+/// `defer_spins`' guard.
+pub struct DeferSpins(());
+
+impl Drop for DeferSpins {
+    fn drop(&mut self) {
+        let pending = SPIN_DEFER.with(|d| d.replace(SpinDefer::Off)) == SpinDefer::Pending;
+        if pending {
+            spin_wait();
+        }
+    }
+}
+
+/// Hooks around guest code run from the host (Context::cpu_loop, call_x64): winapi's parallel
+/// threads (gil.rs, THESEUS_THREADS=parallel) let go of the winapi lock while the guest runs a
+/// callback and take it back after. `enter` returns what `leave` needs to restore.
+static GUEST_HOOKS: OnceLock<(fn() -> u32, fn(u32))> = OnceLock::new();
+
+pub fn set_guest_hooks(enter: fn() -> u32, leave: fn(u32)) {
+    let _ = GUEST_HOOKS.set((enter, leave));
+}
+
+/// Running guest code from the host until the guard drops (also on an unwind).
+pub struct GuestRun(u32);
+
+#[inline]
+pub fn guest_run() -> Option<GuestRun> {
+    GUEST_HOOKS.get().map(|h| GuestRun((h.0)()))
+}
+
+impl Drop for GuestRun {
+    fn drop(&mut self) {
+        if let Some(h) = GUEST_HOOKS.get() {
+            (h.1)(self.0);
+        }
+    }
+}
+
+/// Guest threads run in parallel (winapi gil.rs install, THESEUS_THREADS=parallel): the
+/// interpreter runs lock-prefixed instructions and xchg with memory as atomic operations
+/// (interp_isa locked_step). Off, the default (threads take turns), they take the ordinary memory
+/// path, as before parallel threads.
+static ATOMIC_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_atomic_locked(on: bool) {
+    ATOMIC_LOCKED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn atomic_locked() -> bool {
+    ATOMIC_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Translated modules whose lock-prefixed instructions (and xchg with memory) are atomic: tc
+/// with TC_ATOMICS (issue 2011). A module that notes neither this nor `note_plain_locks` was
+/// translated before the notes existed, so winapi can't tell: it counts as plain.
+static ATOMIC_LOCKS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Generated init of a module translated with TC_ATOMICS (its crate's name).
+pub fn note_atomic_locks(module: &'static str) {
+    let mut v = ATOMIC_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !v.contains(&module) {
+        v.push(module);
+    }
+}
+
+/// The modules `note_atomic_locks` named, in the order their inits ran. winapi's
+/// gil::default_mode reads it (par3-default): parallel by default only when every translated
+/// module is here and none is in `plain_lock_modules`.
+pub fn atomic_lock_modules() -> Vec<&'static str> {
+    ATOMIC_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Translated modules whose lock-prefixed instructions (and xchg with memory) are plain
+/// read-modify-writes: tc without TC_ATOMICS. They hold only while threads take turns; with
+/// guest threads in parallel two threads can both take a spinlock and one release can undo the
+/// other's (issue 2186: Crysis translated without TC_ATOMICS, CrySystem's allocator lock left
+/// set with no owner). Each such module's generated init notes itself; winapi's gil.rs reads
+/// the list when it picks the threading mode.
+static PLAIN_LOCKS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Generated init of a module translated without TC_ATOMICS (its crate's name).
+pub fn note_plain_locks(module: &'static str) {
+    let mut v = PLAIN_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !v.contains(&module) {
+        v.push(module);
+    }
+}
+
+/// The modules `note_plain_locks` named, in the order their inits ran.
+pub fn plain_lock_modules() -> Vec<&'static str> {
+    PLAIN_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Requests for threads running guest code to stop at their next safepoint (a loop head of
+/// code translated with tc's TC_LOOP_BARRIER, or a winapi call): kernel32 counts its suspended
+/// threads here. 0, the common case, costs each loop head one load.
+pub static SAFEPOINT_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+static SAFEPOINT_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// What a thread does at a safepoint while requests are pending (winapi: a suspended thread
+/// waits there until it is resumed).
+pub fn set_safepoint_hook(f: fn()) {
+    let _ = SAFEPOINT_HOOK.set(f);
+}
+
+/// At every loop head of code translated for parallel guest threads (tc TC_ATOMICS /
+/// TC_LOOP_BARRIER):
+/// - a compiler barrier, so a loop's guest memory accesses happen in memory each time round
+///   rather than in registers across iterations (`for (;;) n++;` never stored at all);
+/// - a safepoint, so a loop with no call still stops for SuspendThread.
+#[inline(always)]
+pub fn loop_barrier() {
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    if SAFEPOINT_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        safepoint();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn safepoint() {
+    if let Some(f) = SAFEPOINT_HOOK.get() {
+        f();
+    }
+}
+
+/// Frames the guest has presented (winapi counts each present here, as THESEUS_SHOT_DIR and
+/// THESEUS_EXIT_AFTER_FRAMES number them), and the frame of THESEUS_INPUT's first pixel match
+/// (0: none yet). The JIT's difftest window (THESEUS_JIT_DIFF_FROM) opens on them.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+static INPUT_MATCH: AtomicU64 = AtomicU64::new(0);
+
+/// A frame was presented: the count so far.
+pub fn frame_presented() -> u64 {
+    FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+pub fn frames_presented() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
+/// THESEUS_INPUT matched a pixel: the first match keeps its frame (at least 1).
+pub fn input_matched() {
+    let f = frames_presented().max(1);
+    let _ = INPUT_MATCH.compare_exchange(0, f, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The frame of the first pixel match, if any.
+pub fn input_match_frame() -> Option<u64> {
+    Some(INPUT_MATCH.load(Ordering::Relaxed)).filter(|&f| f != 0)
+}
+
+#[cfg(test)]
+mod lock_note_tests {
+    use super::*;
+
+    /// Each module's init notes itself once (a second init adds nothing), in init order, and
+    /// atomic and plain notes stay apart. The lists are process-wide: other tests' modules may
+    /// be in them too.
+    #[test]
+    fn lock_notes_keep_init_order_once_each() {
+        note_atomic_locks("lock_note_tests_a1");
+        note_atomic_locks("lock_note_tests_a2");
+        note_atomic_locks("lock_note_tests_a1");
+        note_plain_locks("lock_note_tests_p1");
+        let atomic = atomic_lock_modules();
+        let ours: Vec<_> = atomic
+            .iter()
+            .filter(|m| m.starts_with("lock_note_tests_"))
+            .collect();
+        assert_eq!(ours, [&"lock_note_tests_a1", &"lock_note_tests_a2"]);
+        let plain = plain_lock_modules();
+        assert!(plain.contains(&"lock_note_tests_p1"), "{plain:?}");
+        assert!(
+            !plain.iter().any(|m| m.starts_with("lock_note_tests_a")),
+            "{plain:?}"
+        );
+        assert!(!atomic.contains(&"lock_note_tests_p1"), "{atomic:?}");
     }
 }

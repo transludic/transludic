@@ -144,12 +144,73 @@ pub(crate) fn pixel_wanted() -> Option<(u32, u32)> {
     *PIXEL_WANT.lock().unwrap()
 }
 
+/// Whether the script waits for a pixel now or will later (an until/tapuntil step to come):
+/// natively, frames are read back while it does (window.rs frame_pixels_wanted), so the wait
+/// sees every frame from its start.
+pub(crate) fn pixels_wanted_ahead() -> bool {
+    pixel_wanted().is_some()
+        || SCRIPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|s| s.steps.iter().any(|st| matches!(st, Step::Until { .. })))
+}
+
 /// The presented frame's color at the wanted pixel.
 pub(crate) fn pixel_seen(rgb: u32) {
     PIXEL_SEEN.store(
         0xff00_0000 | (rgb & 0xff_ffff),
         std::sync::atomic::Ordering::Relaxed,
     );
+}
+
+/// A presented frame's part in a waiting `until` step (THESEUS_INPUT until:/tapuntil:): while
+/// one waits, `read(x, y)` gives the frame's color (0xRRGGBB) at its pixel (the window's
+/// coordinates, from the top left), None where it can't be read; with none waiting, `read`
+/// isn't called. For the presents whose frames don't come back to the window (the browser's,
+/// issue 2204); natively the window's copy of each frame feeds the wait (window.rs probe_pixel).
+pub(crate) fn probe_present(read: impl FnOnce(u32, u32) -> Option<u32>) {
+    if let Some((x, y)) = pixel_wanted()
+        && let Some(rgb) = read(x, y)
+    {
+        pixel_seen(rgb);
+    }
+}
+
+#[cfg(test)]
+mod probe_present_tests {
+    use super::*;
+
+    /// An `until` step ends once a present reads its color at its pixel (issue 2204), and not
+    /// before: a present reading another color, or nothing, leaves it waiting.
+    #[test]
+    fn probe_present_ends_until() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::probe_present_ends_until"),
+            || {
+                let _ctx = crate::test_util::context();
+                probe_present(|_, _| panic!("read with no wait on"));
+                push("until:3,4,ff0000");
+                due_events();
+                assert_eq!(pixel_wanted(), Some((3, 4)));
+                let mut at = None;
+                probe_present(|x, y| {
+                    at = Some((x, y));
+                    Some(0x00_ff00)
+                });
+                assert_eq!(at, Some((3, 4)), "the step's pixel is read");
+                due_events();
+                assert_eq!(pixel_wanted(), Some((3, 4)), "another color: still waiting");
+                probe_present(|_, _| None);
+                due_events();
+                assert_eq!(pixel_wanted(), Some((3, 4)), "nothing read: still waiting");
+                probe_present(|_, _| Some(0xff_0000));
+                due_events();
+                assert_eq!(pixel_wanted(), None, "the color: the step is done");
+                probe_present(|_, _| panic!("read after the wait"));
+            },
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -376,6 +437,7 @@ pub fn due_events() -> Vec<Message> {
                     drop(w);
                     script.steps.pop_front();
                     log::info!("THESEUS_INPUT: pixel matched at {now} ms");
+                    runtime::interrupt::input_matched();
                     continue;
                 }
                 drop(w);

@@ -206,15 +206,62 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
     DISP_CHANGE_SUCCESSFUL
 }
 
+/// The adapter EnumDisplaySettings(Ex) names: NULL (the primary) or \\.\DISPLAY1, the only
+/// one (EnumDisplayDevices); a monitor's name (\\.\DISPLAY1\Monitor0) or anything else is no
+/// adapter. An empty name is the primary too. Wine: dlls/win32u/sysparams.c
+/// NtUserEnumDisplaySettings (find_source: the primary for NULL or an empty name, else FALSE
+/// with the last error unchanged).
+fn settings_device_ok(ctx: &Context, device: u32, wide: bool) -> bool {
+    if device == 0 {
+        return true;
+    }
+    let name = if wide {
+        super::guestmem::str_w(&ctx.memory, device)
+    } else {
+        super::guestmem::str_a(&ctx.memory, device)
+    };
+    // An empty name is the primary, as NULL (find_source: name->Length == 0).
+    name.is_some_and(|n| n.is_empty() || n.eq_ignore_ascii_case("\\\\.\\DISPLAY1"))
+}
+
+const DM_POSITION: u32 = 0x20;
+const DM_DISPLAYORIENTATION: u32 = 0x80;
+const DM_DISPLAYFLAGS: u32 = 0x20_0000;
+const DM_DISPLAYFREQUENCY: u32 = 0x40_0000;
+/// A listed mode's fields (Wine: dlls/win32u/sysparams.c's default modes).
+const MODE_FIELDS: u32 = DM_DISPLAYORIENTATION
+    | DM_BITSPERPEL
+    | DM_PELSWIDTH
+    | DM_PELSHEIGHT
+    | DM_DISPLAYFLAGS
+    | DM_DISPLAYFREQUENCY;
+const DM_SPECVERSION: u16 = 0x401;
+
 /// Fill a DEVMODE: `name_units` is the byte size of a 32-character name (32 for A, 64 for W).
-fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units: u32) -> bool {
+/// Wine: dlls/win32u/sysparams.c NtUserEnumDisplaySettings: dmSpecVersion and dmDriverVersion
+/// DM_SPECVERSION, dmSize offsetof(DEVMODE, dmICMMethod) (124 A, 188 W) whatever it was (the
+/// caller's dmSize isn't checked), dmDriverExtra 0; the current and registry settings have
+/// DM_POSITION (0,0, the primary's place) besides a mode's fields (user32 tests sysparams.c
+/// test_EnumDisplaySettings: setting_fields). Nothing past dmSize is written.
+fn enum_display_settings(
+    ctx: &mut Context,
+    device: u32,
+    mode: u32,
+    devmode: u32,
+    name_units: u32,
+) -> bool {
+    if !settings_device_ok(ctx, device, name_units == 64) {
+        return false;
+    }
     let mut bpp = 32;
+    let mut fields = MODE_FIELDS;
     let (w, h) = match mode {
         // The current mode: ChangeDisplaySettings' if one is set, else THESEUS_SCREEN
         // (user32::screen); SDL reads it as the desktop.
         ENUM_CURRENT_SETTINGS => {
             let (cw, ch, cb) = display_mode();
             bpp = cb;
+            fields |= DM_POSITION;
             let current = (cw, ch);
             if current != crate::user32::desktop_size() {
                 // As GetSystemMetrics: the current mode isn't the desktop window's size yet.
@@ -231,6 +278,7 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
         ENUM_REGISTRY_SETTINGS => {
             let (rw, rh, rb) = registry_mode();
             bpp = rb;
+            fields |= DM_POSITION;
             (rw, rh)
         }
         m => match modes().get(m as usize) {
@@ -238,25 +286,66 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
             None => return false,
         },
     };
-    let fields = devmode + name_units; // dmSpecVersion
-    ctx.memory
-        .write::<u32>(fields + 8, 0x0004_0000 | 0x0008_0000 | 0x0010_0000); // BITSPERPEL|PELSWIDTH|PELSHEIGHT
-    let tail = fields + 38 + name_units; // after dmFormName: dmLogPixels
-    ctx.memory.write::<u32>(tail + 2, bpp); // dmBitsPerPel
-    ctx.memory.write::<u32>(tail + 6, w);
-    ctx.memory.write::<u32>(tail + 10, h);
-    ctx.memory.write::<u32>(tail + 18, 60); // dmDisplayFrequency
+    let spec = devmode.wrapping_add(name_units); // dmSpecVersion
+    let size: u16 = if name_units == 64 { 188 } else { 124 };
+    let tail = spec.wrapping_add(38).wrapping_add(name_units); // after dmFormName: dmLogPixels
+    let ok = crate::Ptr::<[u16; 4]>::new(spec)
+        .write(&mut ctx.memory, [DM_SPECVERSION, DM_SPECVERSION, size, 0])
+        .and_then(|_| {
+            // dmFields, dmPosition, dmDisplayOrientation.
+            crate::Ptr::<[u32; 4]>::new(spec.wrapping_add(8))
+                .write(&mut ctx.memory, [fields, 0, 0, 0])
+        })
+        .and_then(|_| {
+            // dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency.
+            crate::Ptr::<[u32; 5]>::new(tail.wrapping_add(2))
+                .write(&mut ctx.memory, [bpp, w, h, 0, 60])
+        });
+    if ok.is_none() {
+        crate::guest::bad_pointer("EnumDisplaySettings", devmode);
+        return false;
+    }
     true
 }
 
+/// Wine: dlls/user32/sysparams.c EnumDisplaySettingsA (EnumDisplaySettingsExA, flags 0).
 #[win32_derive::dllexport]
 pub fn EnumDisplaySettingsA(ctx: &mut Context, device: u32, mode: u32, devmode: u32) -> bool {
-    enum_display_settings(ctx, mode, devmode, 32)
+    enum_display_settings(ctx, device, mode, devmode, 32)
 }
 
+/// Wine: dlls/user32/sysparams.c EnumDisplaySettingsW (EnumDisplaySettingsExW, flags 0).
 #[win32_derive::dllexport]
 pub fn EnumDisplaySettingsW(ctx: &mut Context, device: u32, mode: u32, devmode: u32) -> bool {
-    enum_display_settings(ctx, mode, devmode, 64)
+    enum_display_settings(ctx, device, mode, devmode, 64)
+}
+
+/// Wine: dlls/user32/sysparams.c EnumDisplaySettingsExA. The flags (EDS_RAWMODE,
+/// EDS_ROTATEDMODE) pick among modes Wine's driver may hide; every mode here is listed either
+/// way. (Windows keeps a dmSize under dmFields + 1 and writes no field past it: Wine's tests
+/// mark that todo_wine, and Wine writes them as here.)
+#[win32_derive::dllexport]
+pub fn EnumDisplaySettingsExA(
+    ctx: &mut Context,
+    device: u32,
+    mode: u32,
+    devmode: u32,
+    flags: u32,
+) -> bool {
+    enum_display_settings(ctx, device, mode, devmode, 32)
+}
+
+/// Wine: dlls/user32/sysparams.c EnumDisplaySettingsExW (NtUserEnumDisplaySettings); as
+/// EnumDisplaySettingsExA.
+#[win32_derive::dllexport]
+pub fn EnumDisplaySettingsExW(
+    ctx: &mut Context,
+    device: u32,
+    mode: u32,
+    devmode: u32,
+    flags: u32,
+) -> bool {
+    enum_display_settings(ctx, device, mode, devmode, 64)
 }
 
 #[win32_derive::dllexport]
@@ -281,19 +370,96 @@ fn monitor_rect() -> (u32, u32) {
     crate::user32::screen()
 }
 
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+/// The monitor for a screen rect (left, top, right, bottom). Wine: dlls/win32u/sysparams.c
+/// get_monitor_from_rect: an empty rect counts as the 1x1 one at its top left; the monitor it
+/// overlaps, else (MONITOR_DEFAULTTOPRIMARY or MONITOR_DEFAULTTONEAREST) the primary, which is
+/// the nearest too with one monitor, else NULL (MONITOR_DEFAULTTONULL).
+fn monitor_from_rect(r: (i32, i32, i32, i32), flags: u32) -> u32 {
+    let (left, top, mut right, mut bottom) = r;
+    if right <= left || bottom <= top {
+        right = left.saturating_add(1);
+        bottom = top.saturating_add(1);
+    }
+    let (w, h) = monitor_rect();
+    let (w, h) = (w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32);
+    let overlaps = left.max(0) < right.min(w) && top.max(0) < bottom.min(h);
+    if overlaps || flags & (MONITOR_DEFAULTTOPRIMARY | MONITOR_DEFAULTTONEAREST) != 0 {
+        HMONITOR
+    } else {
+        0
+    }
+}
+
+/// A window's rect on the screen: the desktop's, a top-level window's, or a child's moved by
+/// its parent's client origin (as GetWindowRect); the legacy host window's is the screen. None
+/// for no such window.
+fn window_screen_rect(hwnd: u32) -> Option<(i32, i32, i32, i32)> {
+    const WS_CHILD: u32 = 0x4000_0000;
+    if hwnd == 0 {
+        return None;
+    }
+    if hwnd == super::DESKTOP_HWND {
+        let r = super::desktop_rect();
+        return Some((r.left, r.top, r.right, r.bottom));
+    }
+    let Some((r, style, parent)) =
+        super::wnd::with_window(super::HWND::from_raw(hwnd), |w| (w.rect, w.style, w.parent))
+    else {
+        // The legacy host window (no table window, IsWindow TRUE) covers the screen, so it is
+        // on the monitor (Wine: monitor_from_window gives any valid window's monitor).
+        if super::wnd::is_window(hwnd) {
+            let (w, h) = monitor_rect();
+            return Some((
+                0,
+                0,
+                w.min(i32::MAX as u32) as i32,
+                h.min(i32::MAX as u32) as i32,
+            ));
+        }
+        return None;
+    };
+    let (dx, dy) = (style & WS_CHILD != 0)
+        .then(|| super::wnd::client_offset(parent))
+        .flatten()
+        .unwrap_or((0, 0));
+    Some((
+        r.left.wrapping_add(dx),
+        r.top.wrapping_add(dy),
+        r.right.wrapping_add(dx),
+        r.bottom.wrapping_add(dy),
+    ))
+}
+
+/// Wine: dlls/win32u/sysparams.c monitor_from_window: the monitor of the window's rect; for no
+/// such window NULL, or with MONITOR_DEFAULTTOPRIMARY/NEAREST the primary. (Wine takes a
+/// minimized window's normal position; windows here keep their rect when minimized.)
 #[win32_derive::dllexport]
 pub fn MonitorFromWindow(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> u32 {
-    HMONITOR
+    match window_screen_rect(hwnd) {
+        Some(r) => monitor_from_rect(r, dwFlags),
+        None if dwFlags & (MONITOR_DEFAULTTOPRIMARY | MONITOR_DEFAULTTONEAREST) != 0 => HMONITOR,
+        None => 0,
+    }
 }
 
+/// Wine: dlls/win32u/sysparams.c monitor_from_point: the 1x1 rect at the point.
 #[win32_derive::dllexport]
 pub fn MonitorFromPoint(_ctx: &mut Context, x: i32, y: i32, dwFlags: u32) -> u32 {
-    HMONITOR
+    monitor_from_rect((x, y, x.saturating_add(1), y.saturating_add(1)), dwFlags)
 }
 
+/// Wine: dlls/win32u/sysparams.c monitor_from_rect (get_monitor_from_rect). A RECT that can't
+/// be read: NULL (Wine faults).
 #[win32_derive::dllexport]
-pub fn MonitorFromRect(_ctx: &mut Context, lprc: u32, dwFlags: u32) -> u32 {
-    HMONITOR
+pub fn MonitorFromRect(ctx: &mut Context, lprc: u32, dwFlags: u32) -> u32 {
+    let Some(r) = crate::Ptr::<crate::rect::RECT>::new(lprc).read(&ctx.memory) else {
+        crate::guest::bad_pointer("MonitorFromRect", lprc);
+        return 0;
+    };
+    monitor_from_rect((r.left, r.top, r.right, r.bottom), dwFlags)
 }
 
 /// The one monitor's MONITORINFO into `lpmi` (`size` bytes, its cbSize: 40, or MONITORINFOEXA's

@@ -1,0 +1,38 @@
+# winapi's d3dx9 (the d3dx9_27 module), split out of win32/winapi so an edit here rebuilds this crate
+# and not the core (deusex-web traces/winsplit/DESIGN.md). Users name neither package: they depend
+# on win32/winapi_facade, the `winapi` that re-exports the core and this crate's module.
+[package]
+name = "winapi_d3dx9"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The core's crate name: module_path!() (faked-feature keys, trace call names, log targets) stays
+# "winapi::d3dx9_27::...". It names the core `winapi` (`::winapi::...`, which win32-derive's
+# expansions use) and glob-imports it at its root, so the module's `crate::kernel32`... resolve.
+name = "winapi"
+# No doctests (it has none): rustdoc would get two crates named `winapi`, this one and the core,
+# and fail every `cargo test -p winapi_d3dx9` with E0464.
+doctest = false
+
+[dependencies]
+winapi = { path = "../winapi", default-features = false }
+envvar = { workspace = true }
+host = { workspace = true }
+libm = { path = "../../third_party/libm" }
+log = { workspace = true }
+# image.rs: PNG and JPEG decoding where Wine's d3dx9 uses windowscodecs (libpng, libjpeg). png
+# gives the palette indices and 16-bit samples WIC hands D3DX; zune-jpeg is the image crate's JPEG
+# decoder, without its SIMD paths so native and wasm decode alike.
+png = { version = "0.17.16", default-features = false }
+zune-jpeg = { version = "0.4.21", default-features = false, features = ["std"] }
+runtime = { workspace = true }
+win32-derive = { path = "../derive" }
+
+[dev-dependencies]
+# The core's test helpers (test_util, set_modules_for_tests) and its test behaviour switches.
+winapi = { path = "../winapi", default-features = false, features = ["test-util"] }
+
+[features]
+# The core's x64 (pixel.rs reads it).
+x64 = ["winapi/x64"]

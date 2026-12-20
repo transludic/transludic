@@ -87,3 +87,5 @@ export const SHIP_RA = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_RA === "1";
 export const SHIP_UT = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_UT === "1";
 export const SHIP_DUKE = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_DUKE === "1";
 export const SHIP_SC = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_SC === "1";
+// The Crysis SP demo (cry_prog) in a hosted build: only a local/LAN preview build sets it (publish/build.py).
+export const SHIP_CRYSIS = !HOSTED || import.meta.env.VITE_THESEUS_SHIP_CRYSIS === "1";

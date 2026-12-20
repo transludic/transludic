@@ -3,8 +3,8 @@
 //! active, foreground and focus windows), and the message order of dlls/user32/tests/msg.c
 //! WmSWP_ShowOverlappedSeq (activation: WM_QUERYNEWPALETTE, WM_ACTIVATEAPP(1), WM_NCACTIVATE,
 //! WM_ACTIVATE(1), WM_SETFOCUS) and the minimize sequence there (deactivation: WM_NCACTIVATE(0),
-//! WM_ACTIVATE, WM_ACTIVATEAPP(0)). Another thread's window is made with the context's
-//! thread_id set to that thread, as CreateWindowEx on it would.
+//! WM_ACTIVATE, WM_ACTIVATEAPP(0)). Another thread's window is made on a second host thread
+//! that pumps, since activation sends to the other thread's windows (issue 2213).
 //!
 //! Each test runs in a process of its own (user32's state is the process's).
 
@@ -347,20 +347,52 @@ fn activation_messages() {
 #[test]
 fn other_thread_foreground() {
     in_own_process(concat!(module_path!(), "::other_thread_foreground"), || {
+        use super::tests_sendmessage::{join, spawn, wait_for, watchdog};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32, Ordering},
+        };
+        watchdog(120);
+        crate::gil::first_thread();
         let mut ctx = context();
         let ctx = &mut ctx;
         let calls = Calls::default();
         wndproc(&calls);
         register(ctx, "WineTestActivate");
         let main = ctx.thread_id;
+        // (Thread main + 7 exists, as if CreateThread had made it.)
+        crate::kernel32::lock().next_thread_id = main + 8;
         let w = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
         check(ctx, w, w, w);
 
-        ctx.thread_id = main + 7;
-        let fg = create(ctx, WS_POPUP | WS_VISIBLE, 0);
-        assert_eq!(GetForegroundWindow(ctx).to_raw(), fg, "ddraw1.c:135");
-        assert_eq!(GetActiveWindow(ctx).to_raw(), fg);
-        ctx.thread_id = main;
+        // The other thread, a real one: its window's activation sends this thread's window
+        // WM_ACTIVATEAPP (Wine: win32u/input.c set_active_window sends it), which runs here
+        // while this thread pumps. It pumps too until the test ends.
+        let fg_made = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (made, st) = (fg_made.clone(), stop.clone());
+        let t = spawn(main + 7, &done, move |ctx| {
+            wndproc(&Calls::default());
+            let fg = create(ctx, WS_POPUP | WS_VISIBLE, 0);
+            assert_eq!(GetForegroundWindow(ctx).to_raw(), fg, "ddraw1.c:135");
+            assert_eq!(GetActiveWindow(ctx).to_raw(), fg);
+            made.store(fg, Ordering::SeqCst);
+            while !st.load(Ordering::SeqCst) {
+                PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, 0);
+                crate::kernel32::Sleep(ctx, 5);
+            }
+        });
+        let mut fg = 0;
+        for _ in 0..4000 {
+            PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, 0);
+            fg = fg_made.load(Ordering::SeqCst);
+            if fg != 0 || done.load(Ordering::SeqCst) {
+                break;
+            }
+            crate::kernel32::Sleep(ctx, 5);
+        }
+        assert_ne!(fg, 0, "the other thread made no window");
         assert!(
             GetActiveWindow(ctx).is_null(),
             "this thread lost the activation"
@@ -394,6 +426,9 @@ fn other_thread_foreground() {
         );
         assert_eq!(GetForegroundWindow(ctx).to_raw(), fg);
         assert!(GetActiveWindow(ctx).is_null());
+        stop.store(true, Ordering::SeqCst);
+        wait_for(ctx, &done);
+        join(t);
     });
 }
 

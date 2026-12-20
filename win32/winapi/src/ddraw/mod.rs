@@ -14,6 +14,7 @@ pub mod focus_window;
 pub mod methods;
 pub mod palette;
 mod present_origin;
+mod rgba;
 pub mod surface;
 mod surface1;
 mod surface7;
@@ -75,6 +76,8 @@ mod tests_replaced_teardown;
 mod tests_review_fixes;
 #[cfg(test)]
 mod tests_scanline_ifaces;
+#[cfg(test)]
+mod tests_to_rgba;
 #[cfg(test)]
 mod tests_two_objects;
 #[cfg(test)]
@@ -190,5 +193,6 @@ unsafe impl Sync for StaticState {}
 static STATE: StaticState = StaticState(OnceCell::new());
 
 pub fn state() -> &'static State {
+    crate::gil::check_held("ddraw state");
     STATE.0.get_or_init(|| Default::default())
 }

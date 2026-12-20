@@ -3,7 +3,7 @@ use runtime::Context;
 
 use crate::{
     HANDLE, Ptr,
-    kernel32::{self, Object},
+    kernel32::{self, Object, SuspendCount},
 };
 
 #[repr(C)]
@@ -136,9 +136,11 @@ pub fn thread_alive(id: u32) -> bool {
 }
 
 /// Threads that TerminateThread ended from another thread and that haven't stopped yet (their
-/// ids). Threads take turns (gil.rs), so the target isn't running when it's terminated: the
-/// caller does what others can see at once (`terminate_other`), and the target stops for good
-/// at its next resume point (`stop_if_terminated`), running no more of its code.
+/// ids). When threads take turns (gil.rs, the default), the target isn't running when it's
+/// terminated: the caller does what others can see at once (`terminate_other`), and the target
+/// stops for good at its next resume point (`stop_if_terminated`), running no more of its code.
+/// In parallel mode the target may be running its own code: it stops only at its next winapi
+/// call (faked!, `terminate_other`).
 static TERMINATED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 /// TERMINATED's length: none, the common case, costs one load per resume point.
 static TERMINATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -151,8 +153,18 @@ static TERMINATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// TerminateThread doesn't notify DLLs or free the initial stack).
 // provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread), kill_thread
 pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
+    if crate::gil::parallel() {
+        crate::faked::faked!(
+            "kernel32",
+            "TerminateThread (THESEUS_THREADS=parallel): the target's handle is signalled while it may still run its own code; it stops at its next winapi call, so a call-free loop never stops (the interpreter has no safepoint)"
+        );
+    }
     let was_suspended = match kernel32::lock().objects.get_mut(handle) {
-        Some(Object::Thread(t)) => std::mem::replace(&mut t.suspend, 0) > 0,
+        Some(Object::Thread(t)) => {
+            let was = t.suspend.get();
+            t.suspend.set(0);
+            was > 0
+        }
         _ => false,
     };
     if was_suspended {
@@ -209,12 +221,13 @@ pub fn stop_if_terminated() {
     log::info!("thread {tid}: stopped (TerminateThread from another thread)");
     crate::winmm::thread_exiting(tid);
     crate::gil::thread_gone();
+    runtime::interp_api::thread_exiting();
     host::exit_thread()
 }
 
 /// Tests: the host fails to start the next threads (as the web does with its worker pool used
 /// up).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(super) static FAIL_SPAWN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -235,7 +248,10 @@ impl kernel32::State {
     ) -> (HANDLE, u32) {
         let thread_id = self.next_thread_id;
         self.next_thread_id += 1;
-        let handle = self.objects.add(Object::thread(thread_id, suspended));
+        let count = SuspendCount::new(u32::from(suspended));
+        let handle = self
+            .objects
+            .add(Object::thread_counted(thread_id, count.clone()));
         if suspended {
             SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -278,11 +294,12 @@ impl kernel32::State {
             crate::gil::thread_body(ticket, || {
                 let ctx = &mut *new_ctx;
                 crate::crash::set_context(ctx);
+                bind_own_suspend(thread_id, count);
                 if suspended {
                     crate::gil::wait_until(
                         None,
                         || match kernel32::lock().objects.get(handle) {
-                            Some(Object::Thread(t)) if t.suspend > 0 => None,
+                            Some(Object::Thread(t)) if t.suspend.get() > 0 => None,
                             _ => Some(()),
                         },
                         || None,
@@ -295,13 +312,13 @@ impl kernel32::State {
                 end_thread(ctx, code);
             })
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let spawned = if FAIL_SPAWN.load(std::sync::atomic::Ordering::Relaxed) {
             Err("FAIL_SPAWN (test)".to_string())
         } else {
             host::spawn_thread(name.clone(), body)
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-util")))]
         let spawned = host::spawn_thread(name.clone(), body);
         if let Err(err) = spawned {
             // No thread: no handle (a waiter on it would wait forever) and no suspend count;
@@ -357,6 +374,9 @@ impl kernel32::State {
         *teb = zerocopy::FromZeros::new_zeroed();
         teb.Peb = peb_addr;
         teb.Tib._Self = teb_addr;
+        // Wine's tests inline GetCurrentProcessId() as this field's read (fs:[0x20]), as do
+        // some CRTs (Wine: include/processthreadsapi.h under __WINESRC__; process.c:451).
+        teb.ClientId_UniqueProcess = super::extra::current_process_id();
         teb.ClientId_UniqueThread = ctx.thread_id;
         // Windows' kernel fills a new TEB's CurrentLocale with the default thread locale when it
         // creates the thread (k32cp review: nonzero before any call), so CP_THREAD_ACP is right
@@ -393,7 +413,7 @@ impl kernel32::State {
         m.write::<u64>(teb + 0x08, stack_hi as u64); // StackBase
         m.write::<u64>(teb + 0x10, stack_lo as u64); // StackLimit
         m.write::<u64>(teb + 0x30, teb as u64); // Self
-        m.write::<u64>(teb + 0x40, 1); // ClientId.UniqueProcess
+        m.write::<u64>(teb + 0x40, super::extra::current_process_id() as u64); // ClientId.UniqueProcess
         m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
         // TODO: a PEB64 (this is the 32-bit layout's address).
         m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
@@ -437,6 +457,11 @@ impl kernel32::State {
                 );
                 continue;
             };
+            // No data: no block (a slot an unloaded DLL freed reads NULL).
+            // Wine: dlls/ntdll/loader.c alloc_thread_tls ("if (!size && !dir->SizeOfZeroFill) continue")
+            if len == 0 && t.zero_fill == 0 {
+                continue;
+            }
             let Some(block) = len
                 .checked_add(t.zero_fill)
                 .and_then(|size| self.process_heap.try_alloc(&mut ctx.memory, size))
@@ -476,6 +501,97 @@ impl kernel32::State {
             return;
         }
         teb_mut(ctx).ThreadLocalStoragePointer = array;
+    }
+}
+
+impl kernel32::State {
+    /// A TLS slot for a DLL loaded at run time (image_file.rs): the first free slot (one an
+    /// unloaded DLL left) or a new one, and in every running thread's ThreadLocalStoragePointer
+    /// array a copy of the template there (the array grown when the slot is new; a thread
+    /// without an array, as when no module had TLS, gets one). Threads made later get theirs
+    /// from alloc_static_tls. None when the process heap is full. 32-bit threads only.
+    // Wine: dlls/ntdll/loader.c alloc_tls_slot (the old array isn't freed: another thread may
+    // still be reading it)
+    // provenance: wine-informed dlls/ntdll/loader.c alloc_tls_slot (slot reuse, per-thread copy)
+    pub(super) fn alloc_tls_slot(&mut self, ctx: &mut Context, t: TlsTemplate) -> Option<u32> {
+        let len = t.end.checked_sub(t.start)?;
+        let size = len.checked_add(t.zero_fill)?;
+        // (A slot is free only when free_tls_slot listed it: an all-zero template is in use.)
+        let old_n = self.static_tls.len() as u32;
+        let free = self.free_tls_slots.iter().copied().find(|&i| i < old_n);
+        let (slot, n) = match free {
+            Some(i) => (i, old_n),
+            None => (old_n, old_n.checked_add(1)?),
+        };
+        for teb in self.tebs.clone() {
+            let at = teb.wrapping_add(0x2c);
+            let old = ctx.memory.read::<u32>(at);
+            let array = if old == 0 || n > old_n {
+                let new = self
+                    .process_heap
+                    .try_alloc(&mut ctx.memory, n.checked_mul(4)?)?;
+                if !crate::guest::fill(&mut ctx.memory, new, n.saturating_mul(4) as usize, 0)
+                    || (old != 0
+                        && !crate::guest::copy(
+                            &mut ctx.memory,
+                            new,
+                            old,
+                            old_n.saturating_mul(4) as usize,
+                        ))
+                {
+                    log::error!("TLS slot {slot}: array {new:#x} or {old:#x} isn't guest memory");
+                }
+                ctx.memory.write::<u32>(at, new);
+                new
+            } else {
+                old
+            };
+            let block = self.process_heap.try_alloc(&mut ctx.memory, size.max(1))?;
+            if !crate::guest::copy(&mut ctx.memory, block, t.start, len as usize)
+                || !crate::guest::fill(
+                    &mut ctx.memory,
+                    block.wrapping_add(len),
+                    t.zero_fill as usize,
+                    0,
+                )
+            {
+                log::error!(
+                    "TLS slot {slot}: template {:#x}+{len:#x} isn't guest memory",
+                    t.start
+                );
+            }
+            let entry = array.wrapping_add(slot.wrapping_mul(4));
+            let prev = ctx.memory.read::<u32>(entry);
+            ctx.memory.write::<u32>(entry, block);
+            if prev != 0 {
+                self.process_heap.free(&mut ctx.memory, prev);
+            }
+        }
+        match self.static_tls.get_mut(slot as usize) {
+            Some(s) => *s = t,
+            None => self.static_tls.push(t),
+        }
+        self.free_tls_slots.retain(|&i| i != slot);
+        Some(slot)
+    }
+
+    /// FreeLibrary of a DLL that had a TLS slot: the slot is free for the next one (threads
+    /// keep their blocks, as Wine's do).
+    // Wine: dlls/ntdll/loader.c free_tls_slot
+    pub(super) fn free_tls_slot(&mut self, slot: u32) {
+        if let Some(s) = self.static_tls.get_mut(slot as usize) {
+            *s = TlsTemplate {
+                start: 0,
+                end: 0,
+                zero_fill: 0,
+                callbacks: 0,
+                base: 0,
+                wide: false,
+            };
+            if !self.free_tls_slots.contains(&slot) {
+                self.free_tls_slots.push(slot);
+            }
+        }
     }
 }
 
@@ -544,6 +660,7 @@ pub fn init_static_tls(ctx: &mut Context, bases: &[u32]) {
     }
     let mut lock = kernel32::lock();
     lock.static_tls = templates;
+    lock.free_tls_slots.clear();
     lock.alloc_static_tls(ctx);
 }
 
@@ -628,6 +745,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
     end_thread(ctx, code);
     crate::winmm::thread_exiting(ctx.thread_id);
     crate::gil::thread_gone();
+    runtime::interp_api::thread_exiting();
     host::exit_thread()
 }
 
@@ -694,9 +812,27 @@ pub fn CreateThread(
     handle
 }
 
+/// GetCurrentThread()'s pseudo-handle, NtCurrentThread() (HANDLE)~1.
+pub(crate) const CURRENT_THREAD: u32 = 0xffff_fffe;
+
+/// The handle-table handle `h` names: the calling thread's own handle for the pseudo-handle
+/// (Wine: server/thread.c get_thread_from_handle takes ~1 as the current thread), `h` otherwise.
+pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
+    if h.to_raw() == CURRENT_THREAD && ctx.thread_handle != 0 {
+        HANDLE::from_raw(ctx.thread_handle)
+    } else {
+        h
+    }
+}
+
+/// The pseudo-handle (HANDLE)~1, as Windows and Wine give it (dlls/kernelbase/thread.c
+/// kernelbase_GetCurrentThread): CloseHandle of it is a no-op, and every thread call resolves it
+/// to the caller (real_thread_handle, thread_id_of); DuplicateHandle turns it into a real one.
+// Wine: dlls/kernelbase/thread.c GetCurrentThread
+// provenance: wine-informed dlls/kernelbase/thread.c GetCurrentThread
 #[win32_derive::dllexport]
-pub fn GetCurrentThread(ctx: &mut Context) -> HANDLE {
-    HANDLE::from_raw(ctx.thread_handle)
+pub fn GetCurrentThread(_ctx: &mut Context) -> HANDLE {
+    HANDLE::from_raw(CURRENT_THREAD)
 }
 
 #[win32_derive::dllexport]
@@ -706,6 +842,7 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
+    let hThread = real_thread_handle(ctx, hThread);
     let code = match kernel32::lock().objects.get(hThread) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
         // A child process's thread: it ends with the process (child.rs).
@@ -852,7 +989,8 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 /// count. A child process's thread handle keeps its own count (child.rs).
 // Wine: dlls/kernelbase/thread.c ResumeThread (server/thread.c resume_thread)
 #[win32_derive::dllexport]
-pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
+pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let hThread = real_thread_handle(ctx, hThread);
     let prev = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             return p
@@ -862,8 +1000,8 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
                 .resume_thread();
         }
         Some(Object::Thread(t)) => {
-            let prev = t.suspend;
-            t.suspend = prev.saturating_sub(1);
+            let prev = t.suspend.get();
+            t.suspend.set(prev.saturating_sub(1));
             prev
         }
         _ => {
@@ -878,10 +1016,50 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
     prev
 }
 
-/// Threads with a suspend count above 0: none, the common case, costs one load per hand-over.
-pub(super) static SUSPENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// Threads with a suspend count above 0: none, the common case, costs one load per hand-over
+// (and per loop head of code translated for parallel threads, which stops at its next one:
+// gil::safepoint).
+pub(super) use runtime::interrupt::SAFEPOINT_REQUESTS as SUSPENDED;
+
+thread_local! {
+    /// This host thread's guest thread id and that thread's own suspend count (a clone of its
+    /// Thread object's), bound when it starts: `self_suspended` reads it without the kernel32
+    /// lock (issue 2199).
+    static OWN_SUSPEND: std::cell::RefCell<Option<(u32, SuspendCount)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The calling host thread runs guest thread `id`, whose Thread object has `count`: from here
+/// on it checks that count alone. (create_thread's threads at their start, the first thread
+/// with its object: `first_thread_object`.)
+pub fn bind_own_suspend(id: u32, count: SuspendCount) {
+    OWN_SUSPEND.with_borrow_mut(|o| *o = Some((id, count)));
+}
+
+/// The program's first thread's object (id `id`), made on the host thread that runs it, which
+/// binds its suspend count as its own (create_thread binds the others').
+pub fn first_thread_object(id: u32) -> Object {
+    let count = SuspendCount::default();
+    bind_own_suspend(id, count.clone());
+    Object::thread_counted(id, count)
+}
+
+/// Guest thread `id`'s suspend count, if it is this host thread's own (bound).
+fn own_count(id: u32) -> Option<u32> {
+    OWN_SUSPEND.with_borrow(|o| {
+        o.as_ref()
+            .filter(|(own, _)| *own == id)
+            .map(|(_, c)| c.get())
+    })
+}
 
 /// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
+/// While no thread is, one load. Otherwise the thread reads its own count, with no lock: a
+/// SuspendThread sets its target's count under the kernel32 lock, which the target took and
+/// let go of (the GIL) before it gets here, so it stops at its next check. (Crysis: CRI's ADX
+/// thread in CryRenderD3D9 suspends itself after every round of work and another thread
+/// resumes it, so some thread is suspended nearly all the time; issue 2199.) A context whose
+/// count isn't bound (tests that run a thread id by hand) looks for its object under the lock.
 pub fn self_suspended() -> bool {
     if SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         return false;
@@ -889,20 +1067,33 @@ pub fn self_suspended() -> bool {
     let Some(id) = crate::crash::thread_id() else {
         return false;
     };
+    if let Some(n) = own_count(id) {
+        return n > 0;
+    }
     kernel32::lock()
         .objects
         .iter()
-        .any(|(_, o)| matches!(o, Object::Thread(t) if t.id == id && t.suspend > 0))
+        .any(|(_, o)| matches!(o, Object::Thread(t) if t.id == id && t.suspend.get() > 0))
 }
 
-/// The count goes up. Threads take turns (gil.rs), so another thread isn't running now: it
-/// stays where it is (in a wait, or waiting for its turn) until ResumeThread brings the count
-/// back to 0. A thread suspending itself hands the turn over now. Returns the previous count.
+/// A translated loop head's check (gil::safepoint), with no lock: whether the calling thread is
+/// suspended, or None when its count isn't bound (the safepoint then takes the GIL, where
+/// `self_suspended` looks).
+pub fn own_suspended() -> Option<bool> {
+    let id = crate::crash::thread_id()?;
+    own_count(id).map(|n| n > 0)
+}
+
+/// The count goes up. When threads take turns (gil.rs, the default), another thread isn't
+/// running now: it stays where it is (in a wait, or waiting for its turn) until ResumeThread
+/// brings the count back to 0. In parallel mode it may be running: it stops at its next winapi
+/// call or translated loop head (gil::safepoint), not at once (faked!). A thread suspending itself hands the turn over now. Returns the previous count.
 /// (The Dark Engine's worker threads suspend themselves when told to stop.) A child process's
 /// thread handle keeps its own count (child.rs).
 // Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let hThread = real_thread_handle(ctx, hThread);
     let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             let r = p
@@ -922,8 +1113,8 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             return u32::MAX;
         }
         Some(Object::Thread(t)) => {
-            let prev = t.suspend;
-            t.suspend += 1;
+            let prev = t.suspend.get();
+            t.suspend.set(prev.saturating_add(1));
             (prev, t.id == ctx.thread_id)
         }
         _ => {
@@ -931,6 +1122,12 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             return u32::MAX;
         }
     };
+    if !own && crate::gil::parallel() {
+        crate::faked::faked!(
+            "kernel32",
+            "SuspendThread of another thread (THESEUS_THREADS=parallel): it returns while the target still runs; the target stops at its next winapi call or translated loop head, never inside the interpreter (no safepoint there)"
+        );
+    }
     if prev == 0 {
         SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

@@ -14,7 +14,7 @@ const MAT: u32 = 0x2100;
 
 fn setup() -> Context {
     let ctx = context();
-    d3d9::lock().render_states = vec![0; 256];
+    *d3d9::lock().render_states = vec![0; 256];
     ctx
 }
 

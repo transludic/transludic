@@ -26,6 +26,9 @@ pub struct State {
     pub names: HashMap<String, crate::HANDLE>,
     /// The static TLS (.tls) templates of the program's modules, by TLS index.
     pub static_tls: Vec<kernel32::TlsTemplate>,
+    /// static_tls indexes an unloaded DLL left free (free_tls_slot), for alloc_tls_slot. A
+    /// slot is free only when listed here: a template can be all zero and still in use.
+    pub free_tls_slots: Vec<u32>,
     pub dlls: Box<dyn kernel32::DLLs>,
     pub objects: Handles<Object>,
     /// host::time_ns at init_state: the process's start (msvcrt's clock counts from it).
@@ -42,6 +45,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static MAPPINGS: Mutex<Mappings> = Mutex::new(Mappings::new());
 
 pub fn mappings() -> std::sync::MutexGuard<'static, Mappings> {
+    crate::gil::check_held("kernel32 mappings");
     MAPPINGS.lock().unwrap()
 }
 
@@ -73,6 +77,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         tebs: Vec::new(),
         names: HashMap::default(),
         static_tls: Vec::new(),
+        free_tls_slots: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
         objects: Handles::new(0x1000),
         start_ns: host::host().time_ns(),
@@ -82,5 +87,14 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
 
 pub type Lock = LockedState<State>;
 pub fn lock() -> Lock {
+    crate::gil::check_held("kernel32 state");
+    #[cfg(test)]
+    LOCKS_TAKEN.set(LOCKS_TAKEN.get() + 1);
     LockedState::from(&STATE)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread took the kernel32 lock.
+    pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

@@ -598,6 +598,12 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
     } else {
         ctx.memory.read_str(lpProcName.addr)
     };
+    proc_address(ctx, hModule, name)
+}
+
+/// GetProcAddress of `name` ("ordinal<n>" for an ordinal), already read: the image loader
+/// binds imports with names read from the image itself.
+pub(super) fn proc_address(ctx: &mut Context, hModule: HMODULE, name: String) -> u32 {
     if let Some(m) = crate::program::find_by_base(hModule) {
         let addr = crate::program::get_proc_address(hModule, &name).unwrap_or(0);
         log_lookup(lookup_line(
@@ -691,14 +697,120 @@ pub const REFUSED_PROCS: &[&str] = &[
     "DirectDrawCreate",
     "DirectDrawEnumerateA",
     "DirectInputCreateA",
+    // CrySystem's probes for Direct3D 10 (Vista's d3d10.dll, dxgi.dll): on Windows XP neither DLL
+    // exists, LoadLibrary fails with ERROR_MOD_NOT_FOUND and the game stays on Direct3D 9.
+    "D3D10CreateDevice",
+    "CreateDXGIFactory",
+    // Crysis's probes of DLLs that aren't on the modelled system (Windows without the optional
+    // runtimes and vendor tools). Each game looks the DLL up with LoadLibrary first, which fails
+    // (ERROR_MOD_NOT_FOUND), and does without; a layout that registers the module still gets NULL
+    // here. CryRenderD3D9: CompressATI2.dll (ATI's texture compressor) and nvapi.dll (NVIDIA's
+    // SLI query). CrySystem: VTuneApi.dll (-VTUNE), CryPhysicsGPU.dll (not in the demo).
+    // ATIMGPUD.DLL (ATI's multi-GPU count) is different: the game ships it in Bin32, so on
+    // Windows LoadLibrary finds it and AtiQueryMgpuCount runs. This refusal models the layout,
+    // which leaves it out (crysis.layout: an ATI driver query, with no ATI driver on the modelled
+    // system to answer it), so the renderer takes its path for a missing DLL, not Windows'.
+    "CompressTextureATI",
+    "DeCompressTextureATI",
+    "DeleteDataATI",
+    "nvapi_QueryInterface",
+    "AtiQueryMgpuCount",
+    "VTPause",
+    "VTResume",
+    "CreateGPUPhysics",
+    // CrySystem's memory statistics ask every loaded module for Crytek's own exports; system
+    // modules have neither (NULL on Windows too).
+    "GetDLLHeap",
+    "CryModuleGetAllocatedMemory",
+    // fmodex's OpenAL output (openal32.dll, an optional runtime Windows doesn't ship; Wine dropped
+    // its openal32 thunk): the 67 names it looks up after a successful LoadLibrary.
+    "alBufferData",
+    "alDeleteBuffers",
+    "alDeleteSources",
+    "alDisable",
+    "alDistanceModel",
+    "alDopplerFactor",
+    "alDopplerVelocity",
+    "alEnable",
+    "alGenBuffers",
+    "alGenSources",
+    "alGetBoolean",
+    "alGetBooleanv",
+    "alGetBufferf",
+    "alGetBufferi",
+    "alGetDouble",
+    "alGetDoublev",
+    "alGetEnumValue",
+    "alGetError",
+    "alGetFloat",
+    "alGetFloatv",
+    "alGetInteger",
+    "alGetIntegerv",
+    "alGetListener3f",
+    "alGetListenerf",
+    "alGetListenerfv",
+    "alGetListeneri",
+    "alGetProcAddress",
+    "alGetSourcef",
+    "alGetSourcefv",
+    "alGetSourcei",
+    "alGetString",
+    "alIsBuffer",
+    "alIsEnabled",
+    "alIsExtensionPresent",
+    "alIsSource",
+    "alListener3f",
+    "alListenerf",
+    "alListenerfv",
+    "alListeneri",
+    "alSource3f",
+    "alSourcePause",
+    "alSourcePausev",
+    "alSourcePlay",
+    "alSourcePlayv",
+    "alSourceQueueBuffers",
+    "alSourceStop",
+    "alSourceStopv",
+    "alSourceUnqueueBuffers",
+    "alSourcef",
+    "alSourcefv",
+    "alSourcei",
+    "alSpeedOfSound",
+    "alcCloseDevice",
+    "alcCreateContext",
+    "alcDestroyContext",
+    "alcGetContextsDevice",
+    "alcGetCurrentContext",
+    "alcGetEnumValue",
+    "alcGetError",
+    "alcGetIntegerv",
+    "alcGetProcAddress",
+    "alcGetString",
+    "alcIsExtensionPresent",
+    "alcMakeContextCurrent",
+    "alcOpenDevice",
+    "alcProcessContext",
+    "alcSuspendContext",
 ];
 
-/// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
-/// factories, dinput's DirectInputCreateA) that found nothing: one soft site per name
-/// ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
-/// it): every lookup is counted on that site, the first one logged. Returns whether the lookup
-/// was such a refusal (GetProcAddress's generic missing-export site is skipped then). A guest PE module, a handle that isn't a module, or
-/// another module asking for these names isn't this refusal.
+/// The REFUSED_PROCS names refused only in their own module (the first five): another module
+/// asking for them isn't the refusal. The others are refused in any builtin module.
+const REFUSED_IN_OWN_MODULE: &[&str] = &[
+    "DirectDrawCreate",
+    "DirectDrawEnumerateA",
+    "DirectInputCreateA",
+    "D3D10CreateDevice",
+    "CreateDXGIFactory",
+];
+
+/// Log a builtin-module lookup of a REFUSED_PROCS name that found nothing: one soft site per
+/// name ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
+/// it), every lookup counted on that site and the first one logged. The REFUSED_IN_OWN_MODULE
+/// names are refusals only in their own module (ddraw's DirectDraw factories, dinput's
+/// DirectInputCreateA, d3d10's and dxgi's factories); another module asking for them is the
+/// generic miss. The other names are refused in any builtin module. Returns whether the lookup
+/// was such a refusal (GetProcAddress's generic missing-export site is skipped then). A guest PE
+/// module or a handle that isn't a module never gets here.
 pub fn note_refused(module: &str, name: &str) -> bool {
     if !REFUSED_PROCS.contains(&name) {
         return false;
@@ -721,6 +833,34 @@ pub fn note_refused(module: &str, name: &str) -> bool {
             "kernel32",
             "GetProcAddress(dinput, DirectInputCreateA) where the layout has no dynamic dinput exports: NULL (the program does without it)"
         ),
+        // Wine has d3d10.dll and dxgi.dll; Crysis's XP-era path (no Direct3D 10) is the one
+        // modelled: these factories are refused, so the game keeps to Direct3D 9.
+        ("d3d10", "D3D10CreateDevice") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(d3d10, D3D10CreateDevice) where the layout has no dynamic d3d10 exports: NULL (no Direct3D 10, as on Windows XP)"
+        ),
+        ("dxgi", "CreateDXGIFactory") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(dxgi, CreateDXGIFactory) where the layout has no dynamic dxgi exports: NULL (no DXGI, as on Windows XP)"
+        ),
+        // The absent DLLs' functions (Crysis's vendor, profiler and OpenAL probes), wherever a
+        // layout made their module a builtin, and Crytek's own module exports asked of a system
+        // module: a static site per REFUSED_PROCS name, so a lookup made every frame (CrySystem's
+        // memory statistics) costs an atomic add, not a format! and a map lookup.
+        _ if !REFUSED_IN_OWN_MODULE.contains(&name) => {
+            static SITES: crate::faked::Sites<{ REFUSED_PROCS.len() }> = crate::faked::Sites::new();
+            let i = REFUSED_PROCS
+                .iter()
+                .position(|&n| n == name)
+                .unwrap_or(usize::MAX);
+            SITES.hit(i, "missing-export", "kernel32", || {
+                format!(
+                    "GetProcAddress({module}, {name}): a function of a DLL the modelled system doesn't have: NULL (the program does without it)"
+                )
+            });
+        }
         _ => return false,
     }
     true

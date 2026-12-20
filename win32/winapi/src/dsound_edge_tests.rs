@@ -42,11 +42,15 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
         looping: false,
         cursor: 0.0,
         mixed: 0.0,
+        played: 0.0,
         volume: 0,
         pan: 0,
         refills: 0,
+        since_play: 0,
+        kept_logged: false,
         ahead: 0.0,
         trace: Trace::default(),
+        hist: Hist::default(),
         written: Written::default(),
         plays_total: 0,
         created_ms: 0,
@@ -806,7 +810,12 @@ fn buffer_initialize_restore_stop_body() {
         DS_OK
     );
     assert_eq!(ctx.memory.read::<u32>(status_at) & 1, 1); // DSBSTATUS_PLAYING
-    lock().buffers.get_mut(&this).unwrap().cursor = 100.0;
+    // The play cursor has been reported at frame 100 (nothing behind it to hold back): Stop
+    // leaves both cursors there (Wine: buffer.c IDirectSoundBufferImpl_Stop sets sec_mixpos =
+    // sec_playpos; dsound_stop_tests has the case with frames behind it).
+    if let Some(b) = lock().buffers.get_mut(&this) {
+        (b.cursor, b.mixed, b.played) = (100.0, 100.0, 100.0);
+    }
     assert_eq!(IDirectSoundBuffer::Stop(&mut ctx, this), DS_OK);
     assert_eq!(
         IDirectSoundBuffer::GetStatus(&mut ctx, this, status_at),

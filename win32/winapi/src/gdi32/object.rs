@@ -40,15 +40,15 @@ pub fn CreatePen(
     if style == PS_NULL {
         return GetStockObject(_ctx, Ok(GetStockObjectArg::NULL_PEN));
     }
-    if style != 0 || cWidth > 1 {
+    if style != 0 || cWidth.unsigned_abs() > 1 {
         crate::faked::faked!(
             kind: "flag",
             "gdi32",
             "CreatePen style other than PS_SOLID, or wider than 1: drawn solid, 1 pixel wide"
         );
     }
-    let pen = Pen(color);
-    gdi32::lock().objects.add(Object::Pen(pen))
+    // Its LOGPEN as Wine's create_pen keeps it (pen.rs).
+    gdi32::create_pen(style, cWidth, color)
 }
 
 pub enum Object {
@@ -179,14 +179,24 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bo
         }
         return n;
     }
+    // Wine: dlls/win32u/pen.c PEN_GetObject (pen.rs). A buffer the program can't have (the
+    // null page) is 0, ERROR_NOACCESS (gdi32 tests gdiobj.c 87-91).
+    if let Some((n, bytes)) = gdi32::pen_object(handle, count, out != 0) {
+        if out != 0 && !bytes.is_empty() && !crate::guest::write_user(&mut ctx.memory, out, &bytes)
+        {
+            crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+            return 0;
+        }
+        return n;
+    }
     let state = gdi32::lock();
-    // Bitmaps, fonts and brushes are described; other objects aren't yet (0, as for an invalid
-    // handle).
+    // Bitmaps, fonts, brushes and pens are described; other objects aren't yet (0, as for an
+    // invalid handle).
     let (ret, bytes) = match state.objects.get(handle) {
         Some(Object::Bitmap(bitmap)) => bitmap_object(bitmap, count, out),
         Some(Object::Font(raw)) => gdi32::font_object(raw, count, out, ansi),
         _ => {
-            crate::faked::faked!("gdi32", "GetObject of a pen or palette: 0");
+            crate::faked::faked!("gdi32", "GetObject of a palette or region: 0");
             return 0;
         }
     };
@@ -305,9 +315,12 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
 }
 
 /// Wine: dlls/win32u/gdiobj.c NtGdiDeleteObjectApp: an unknown handle is FALSE (no last error);
-/// a stock object is kept (TRUE); one selected into a DC is deleted when deselected (TRUE: here
-/// it is kept, faked); a DIB section's bits are released (dib.c dib_DeleteObject's
-/// NtFreeVirtualMemory). A DC handle is deleted as DeleteDC deletes it.
+/// a stock object is kept (TRUE); one selected into a DC (a released cache DC included) answers
+/// TRUE and is deleted when the last DC deselects it or goes (a palette too, though Wine deletes
+/// a selected palette at once: faked!); one selected only into a WMF DC is deleted at once, as
+/// Wine's client-side metafile DC takes no selcount; HMETAFILE/HENHMETAFILE answer TRUE and stay;
+/// a DIB section's bits are released (dib.c dib_DeleteObject's NtFreeVirtualMemory). A DC handle
+/// is deleted as DeleteDC deletes it.
 #[win32_derive::dllexport]
 pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     if ho.is_null() {
@@ -324,27 +337,37 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         }
         return false;
     }
+    // Wine: HMETAFILE and HENHMETAFILE are client objects (gdi32 metafile.c/enhmetafile.c
+    // NtGdiCreateClientObj) with no gdi_obj_funcs, so win32u gdiobj.c NtGdiDeleteObjectApp
+    // answers TRUE and frees nothing: the handle stays valid and a disk metafile's file stays
+    // held until DeleteMetaFile/DeleteEnhMetaFile.
+    if let Some(Object::Metafile(_)) = state.objects.get(ho) {
+        return true;
+    }
     super::metafile::forget_object(&mut state, ho);
-    let selected = state
-        .dcs
-        .iter()
-        .any(|(_, dc)| dc.bitmap.0 == ho || dc.pen.0 == ho || dc.font == ho)
-        || SELECTED_PALETTES
+    // Wine: win32u gdiobj.c NtGdiDeleteObjectApp: an object selected into a DC (selcount) is
+    // marked deleted and answers TRUE; it stays valid, and usable, until no DC has it selected
+    // (GDI_dec_ref_count then deletes it: reap_deferred_deletes).
+    if is_selected(&state, ho) {
+        if matches!(state.objects.get(ho), Some(Object::Palette(_))) {
+            crate::faked::faked!(
+                "gdi32",
+                "DeleteObject of a selected palette: kept until deselected (Wine deletes it at once)"
+            );
+        }
+        let mut pending = PENDING_DELETE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|&(_, p)| p == ho);
-    if selected {
-        crate::faked::faked!(
-            "gdi32",
-            "DeleteObject of an object selected into a DC: kept, not deleted on deselection"
-        );
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending.contains(&ho) {
+            pending.push(ho);
+        }
         return true;
     }
     // A DIB over memory it doesn't own (a DirectDraw surface's DC: Wine's
     // NtGdiDdDDICreateDCFromMemory bitmap, whose memory_dib_DeleteObject frees only the handle)
     // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
     gdi32::forget_logbrush(ho);
+    gdi32::forget_logpen(ho);
     let dib_bits = match state.objects.remove(ho) {
         Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
@@ -381,6 +404,18 @@ pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> H
     let h = stock_object(ctx, i);
     if !h.is_null() {
         stock().insert(h.to_raw());
+        // The stock pens' LOGPENs (Wine: dlls/win32u/gdiobj.c init_gdi_objects create_pen).
+        let white = COLORREF::from_rgb(0xff, 0xff, 0xff);
+        match i {
+            Ok(GetStockObjectArg::WHITE_PEN) => gdi32::note_stock_pen(h, gdi32::PS_SOLID, white),
+            Ok(GetStockObjectArg::BLACK_PEN | GetStockObjectArg::DC_PEN) => {
+                gdi32::note_stock_pen(h, gdi32::PS_SOLID, COLORREF::default())
+            }
+            Ok(GetStockObjectArg::NULL_PEN) => {
+                gdi32::note_stock_pen(h, gdi32::PS_NULL, COLORREF::default())
+            }
+            _ => {}
+        }
         if null_brush {
             // Wine: dlls/win32u/gdiobj.c init_gdi_objects (NULL_BRUSH: BS_NULL, colour 0).
             gdi32::note_logbrush(
@@ -427,8 +462,93 @@ fn stock_object(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOB
     gdi32::lock().objects.add(object)
 }
 
+/// Objects DeleteObject deferred because a DC had them selected.
+static PENDING_DELETE: std::sync::Mutex<Vec<HGDIOBJ>> = std::sync::Mutex::new(Vec::new());
+
+/// What the released (disabled) cache DCs still have selected. user32 takes such a DC out of
+/// gdi32's table (DCHF_DISABLEDC), but Wine keeps the DC and its selcount, so an object it holds
+/// stays alive (DCX_NORESETATTRS keeps the selections) until the DC is got again and deselects it.
+static PARKED: std::sync::Mutex<Vec<(HDC, [HGDIOBJ; 4])>> = std::sync::Mutex::new(Vec::new());
+
+/// user32 disabled `hdc` (a released cache DC): remember what it holds. Lock order: gdi32, then
+/// PARKED (as is_selected).
+pub(crate) fn park_selections(hdc: HDC, dc: &gdi32::DC) {
+    let held = [
+        HGDIOBJ::from_raw(dc.bitmap.0.to_raw()),
+        dc.pen.0,
+        dc.font,
+        dc.brush,
+    ];
+    let mut parked = PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    parked.retain(|&(h, _)| h != hdc);
+    parked.push((hdc, held));
+}
+
+/// user32 enabled `hdc` again: it is back in gdi32's table, which is_selected looks at.
+pub(crate) fn unpark_selections(hdc: HDC) {
+    PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(h, _)| h != hdc);
+}
+
+/// Whether a DC has `h` selected (its bitmap, pen, brush, font or palette), a released cache
+/// DC included. A WMF DC doesn't count: Wine's METADC_SelectObject is client side and takes no
+/// selcount, so DeleteObject frees the object at once (metadc.c METADC_DeleteObject keeps only
+/// its record slot).
+fn is_selected(state: &gdi32::State, h: HGDIOBJ) -> bool {
+    state.dcs.iter().any(|(_, dc)| {
+        !matches!(
+            dc.meta.as_deref(),
+            Some(super::metafile::Recorder::Wmf { .. })
+        ) && (dc.bitmap.0 == h || dc.pen.0 == h || dc.font == h || dc.brush == h)
+    }) || PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(_, held)| held.contains(&h))
+        || SELECTED_PALETTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|&(_, p)| p == h)
+}
+
+/// Wine: win32u gdiobj.c GDI_dec_ref_count: a deferred DeleteObject runs once no DC has the
+/// object selected any more (after a selection replaces it or its DC goes).
+pub(crate) fn reap_deferred_deletes(ctx: &mut Context) {
+    let due: Vec<HGDIOBJ> = {
+        let state = gdi32::lock();
+        let mut pending = PENDING_DELETE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.is_empty() {
+            return;
+        }
+        let (due, kept): (Vec<HGDIOBJ>, Vec<HGDIOBJ>) =
+            pending.iter().partition(|&&h| !is_selected(&state, h));
+        *pending = kept;
+        due
+    };
+    for h in due {
+        DeleteObject(ctx, h);
+    }
+}
+
+/// SelectObject: the object selected into the DC, the previous one returned; objects deleted
+/// while selected are freed once deselected.
+// Wine: dlls/gdi32/objects.c SelectObject; dlls/win32u/gdiobj.c GDI_dec_ref_count (a pending
+// delete happens when the last selection goes)
 #[win32_derive::dllexport]
 pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
+    let prev = select_object(ctx, hdc, h);
+    reap_deferred_deletes(ctx);
+    prev
+}
+
+fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC is NULL with ERROR_INVALID_HANDLE
     // (gdi32/dc.c get_dc_attr); an unknown object selects nothing (NULL).
     // A new DC's brush, handed back by its first brush selection (before the lock: GetStockObject
@@ -445,6 +565,20 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     }
     if h.is_null_or_invalid() {
         log::warn!("SelectObject: ignoring null select, likely from a prior stub");
+        return HGDIOBJ::null();
+    }
+    // Wine: dlls/gdi32/metadc.c METADC_SelectObject: a WMF DC selects pens, brushes and fonts;
+    // anything else is NULL with ERROR_INVALID_FUNCTION.
+    if state.dcs.get(hdc).is_some_and(|dc| {
+        matches!(
+            dc.meta.as_deref(),
+            Some(super::metafile::Recorder::Wmf { .. })
+        )
+    }) && !matches!(
+        state.objects.get(h),
+        Some(Object::Pen(_) | Object::Brush(_) | Object::Font(_))
+    ) {
+        crate::kernel32::set_last_error(1); // ERROR_INVALID_FUNCTION
         return HGDIOBJ::null();
     }
     if let Some(Object::Font(_)) = state.objects.get(h) {
@@ -614,7 +748,7 @@ pub fn SetPaletteEntries(
 /// `hdc` isn't a DC. Wine: dlls/win32u/palette.c NtUserSelectPalette (issue 1003: an unknown
 /// DC took an entry; the entries outlived their DCs).
 #[win32_derive::dllexport]
-pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
+pub fn SelectPalette(ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
     // A metafile DC records it; a WMF DC answers TRUE (metafile.rs).
     if let Some(r) = super::metafile::record_select_palette(hdc, hpal) {
         return HGDIOBJ::from_raw(r);
@@ -641,6 +775,8 @@ pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: b
     if hpal != default {
         selected.push((hdc, hpal));
     }
+    drop(selected);
+    reap_deferred_deletes(ctx);
     prev
 }
 

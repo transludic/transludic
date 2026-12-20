@@ -11,6 +11,8 @@ mod caret;
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod combo;
+mod controls;
 mod cursor_clip;
 mod cursor_file;
 #[cfg(test)]
@@ -32,11 +34,19 @@ mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
 mod display;
+mod edit;
 mod extra;
+mod frame_control;
 pub(crate) mod fullscreen;
 #[cfg(test)]
 mod host_focus_tests;
 mod mfc;
+#[cfg(test)]
+mod tests_combo;
+#[cfg(test)]
+mod tests_controls_review;
+#[cfg(test)]
+mod tests_edit;
 #[cfg(test)]
 mod tests_fullscreen;
 #[cfg(test)]
@@ -53,10 +63,14 @@ pub(crate) mod hooks;
 mod hooks_tests;
 mod input;
 #[cfg(test)]
+mod input_first_motion_tests;
+#[cfg(test)]
 mod keystate_tests;
 mod legacy;
+mod listbox;
 #[cfg(test)]
 mod loadstring_tests;
+mod mdi;
 mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
@@ -90,6 +104,7 @@ mod resource;
 pub(crate) mod script;
 #[cfg(test)]
 mod scrollinfo_tests;
+mod sent;
 #[cfg(test)]
 mod tests_activate_owned;
 #[cfg(test)]
@@ -137,7 +152,15 @@ mod tests_dialog_modal;
 #[cfg(test)]
 mod tests_dialog_proc;
 #[cfg(test)]
+mod tests_dialog_show;
+#[cfg(test)]
+mod tests_enum_display_settings;
+#[cfg(test)]
 mod tests_foreground_lock;
+#[cfg(test)]
+mod tests_frame_control_rgn;
+#[cfg(test)]
+mod tests_frame_pixels_wanted;
 #[cfg(test)]
 mod tests_get_message_gone;
 #[cfg(test)]
@@ -151,17 +174,25 @@ mod tests_key_state;
 #[cfg(test)]
 mod tests_legacy_create_faked;
 #[cfg(test)]
+mod tests_listbox;
+#[cfg(test)]
 mod tests_load_keyboard_layout;
+#[cfg(test)]
+mod tests_mdi;
 #[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
+#[cfg(test)]
+mod tests_monitor_from;
 #[cfg(test)]
 mod tests_mouse_ll;
 #[cfg(test)]
 mod tests_msg_char_ansi;
 #[cfg(test)]
 mod tests_msgbox_modal;
+#[cfg(test)]
+mod tests_msgwait_grants;
 #[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]
@@ -176,6 +207,10 @@ mod tests_retro_fixes;
 mod tests_retro_minor;
 #[cfg(test)]
 mod tests_screen_coords;
+#[cfg(test)]
+mod tests_sendmessage;
+#[cfg(test)]
+mod tests_sendmessage_cleanup;
 #[cfg(test)]
 mod tests_set_cursor;
 #[cfg(test)]
@@ -196,6 +231,8 @@ mod tests_thread_quit;
 mod tests_to_ascii;
 #[cfg(test)]
 mod tests_translate_time;
+#[cfg(test)]
+mod tests_unimpl_constants;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
@@ -227,6 +264,7 @@ mod tlj_basics_tests;
 #[cfg(test)]
 mod tljgaps_tests;
 mod window;
+mod window_rgn;
 #[cfg(test)]
 mod wine_tests;
 mod winstation;
@@ -241,14 +279,21 @@ use std::{
 
 pub use broadcast::*;
 pub use caret::*;
+pub use combo::*;
+pub use controls::{
+    COMBO_PROC, EDIT_PROC, LISTBOX_PROC, combo_proc_stdcall, edit_proc_stdcall,
+    listbox_proc_stdcall,
+};
 pub use cursor_clip::*;
 pub use cursor_file::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
+pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;
+pub use mdi::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;
@@ -256,8 +301,10 @@ pub use msgbox_ex::*;
 pub use oem::*;
 pub use rect::*;
 pub use resource::*;
+pub use sent::*;
 pub use text::*;
 pub use window::*;
+pub use window_rgn::*;
 pub use winstation::*;
 pub use wnd::*;
 
@@ -288,6 +335,7 @@ unsafe impl Sync for StaticState {}
 static STATE: StaticState = StaticState(OnceCell::new());
 
 pub fn state() -> &'static State {
+    crate::gil::check_held("user32 state");
     STATE.0.get_or_init(|| State {
         window: Default::default(),
         wndclass: Default::default(),
@@ -302,3 +350,11 @@ mod legacy_stubs;
 pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
+mod wininfo;
+pub use wininfo::*;
+#[cfg(test)]
+mod tests_char_buff;
+#[cfg(test)]
+mod tests_load_accel_a;
+#[cfg(test)]
+mod tests_wininfo;

@@ -160,4 +160,5 @@ WSAGetLastError 10050
 done
 ```
 
-Without the wsock32 module, WSAStartup is winapi's: 10091 (WSASYSNOTREADY).
+Without the wsock32 module, WSAStartup is winapi's: 0 as well (its null network, issue 2116), or
+10091 (WSASYSNOTREADY) with THESEUS_NET=off.

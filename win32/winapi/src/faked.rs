@@ -117,7 +117,11 @@ pub fn strict() -> bool {
         Some(_) => true,
         // Off until the games' baselines (deusex-web <game>/strict.accepted) are wired into
         // their launchers; then natively on (DEFAULT_STRICT).
-        None => DEFAULT_STRICT && !cfg!(target_family = "wasm") && !cfg!(test),
+        None => {
+            DEFAULT_STRICT
+                && !cfg!(target_family = "wasm")
+                && !cfg!(any(test, feature = "test-util"))
+        }
     })
 }
 
@@ -249,8 +253,11 @@ impl<const N: usize> Default for Sites<N> {
 }
 
 /// A faked feature at a fixed site: `faked!(area, what)` (kind "faked"), or
-/// `faked!(kind: "flag", area, what)`. One atomic add per hit after the first.
-macro_rules! faked {
+/// `faked!(kind: "flag", area, what)`. One atomic add per hit after the first. Exported (as
+/// `faked::faked`) for the split-out DLL crates (win32/winapi_d3dx9).
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __faked {
     (kind: $kind:expr, $area:expr, $what:expr) => {{
         static SITE: $crate::faked::Site = $crate::faked::Site::new($kind, $area, $what);
         $crate::faked::hit(&SITE);
@@ -260,7 +267,7 @@ macro_rules! faked {
         $crate::faked::hit(&SITE);
     }};
 }
-pub(crate) use faked;
+pub use crate::__faked as faked;
 
 /// From `#[dllexport]`'s wrapper of a builtin whose body is a stub (win32-derive's stub kind
 /// EXPLICIT or IGNORES): `site` is the wrapper's own.
@@ -292,9 +299,9 @@ pub fn snapshot() -> Vec<(&'static str, &'static str, &'static str, u64)> {
 fn entry_json(s: &Site, n: u64) -> String {
     format!(
         "{{\"kind\":{},\"area\":{},\"what\":{},\"n\":{n}}}",
-        crate::crash::json_str(s.kind, 40),
-        crate::crash::json_str(s.area, 40),
-        crate::crash::json_str(s.what, 300)
+        json_str(s.kind, 40),
+        json_str(s.area, 40),
+        json_str(s.what, 300)
     )
 }
 
@@ -397,6 +404,28 @@ pub fn value(area: &'static str, call: &str, what: std::fmt::Arguments) {
     hit_dyn("flag", area, &format!("{call}: {what} ignored"));
 }
 
+/// `s` as a JSON string, at most `max` characters of it.
+pub fn json_str(s: &str, max: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len().min(max) + 2);
+    out.push('"');
+    for c in s.chars().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +491,15 @@ mod tests {
         assert_eq!(n("dynamic one"), Some(2));
         assert_eq!(n("indexed two"), Some(2));
         assert!(snapshot_json().contains("\"what\":\"dynamic one\",\"n\":2"));
+    }
+}
+
+#[cfg(test)]
+mod json_str_tests {
+    /// Quotes, escapes and truncates to `max` characters; crash.rs's old path is the same function.
+    #[test]
+    fn escapes_and_truncates() {
+        assert_eq!(super::json_str("a\"b\nc", 4), "\"a\\\"b\\n\"");
+        assert_eq!(crate::crash::json_str("\u{1}", 9), "\"\\u0001\"");
     }
 }

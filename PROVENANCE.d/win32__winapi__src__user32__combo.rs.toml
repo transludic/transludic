@@ -1,0 +1,13 @@
+# win32/winapi/src/user32/combo.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/combo.rs"
+class = "wine-port"
+scope = "file"
+functions = ["nc_create", "text_area_height", "calc_placement", "reset_pos", "force_dummy_resize", "create", "update_lbox", "update_edit", "drop_down", "roll_up", "flip", "set_focus", "kill_focus", "command", "paint_text", "paint", "size", "set_font", "set_item_height", "get_text", "lbutton_down", "lbutton_up", "mouse_move", "GetComboBoxInfo", "proc", "edit_key"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/combo.c COMBO_NCCreate, COMBO_Create, CBGetTextAreaHeight, CBCalcPlacement, CBResetPos, CBForceDummyResize, CBUpdateLBox, CBUpdateEdit, CBDropDown, CBRollUp, COMBO_FlipListbox, COMBO_SetFocus, COMBO_KillFocus, COMBO_Command, COMBO_ItemOp, CBPaintText, COMBO_Paint, COMBO_Size, COMBO_Font, COMBO_SetItemHeight, COMBO_GetTextW, COMBO_LButtonDown, COMBO_LButtonUp, COMBO_MouseMove, GetComboBoxInfo, ComboWndProc_common; dlls/user32/edit.c EDIT_CheckCombo"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained; controls.rs (Apache) dispatches the ComboBox class procedure to it; listbox.rs and edit.rs call its part hooks"
+pending = "u32ctl2-fixes"
