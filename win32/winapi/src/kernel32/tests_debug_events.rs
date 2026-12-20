@@ -32,6 +32,24 @@ fn sh(script: &'static str) -> Spawner {
     }
 }
 
+/// A child script that runs until TerminateProcess with no timer, however long the test job is
+/// frozen: it blocks reading a FIFO whose only writer is the File returned, this process's
+/// descriptor (O_CLOEXEC, so no child inherits it; keep it alive for the test). `exec`, so
+/// TerminateProcess ends the reader itself; if a failed assert ends this process first, the
+/// reader sees EOF and exits, and nothing is left holding the child's output pipe.
+fn held_fifo(dir: &std::path::Path) -> (String, std::fs::File) {
+    let fifo = dir.join("hold");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    // Read-write: an open for writing alone blocks until a reader opens the FIFO.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    (format!("exec cat '{}'", fifo.display()), f)
+}
+
 /// A PE32 header with ImageBase 0x5000_0000 and nothing else.
 fn tiny_pe() -> Vec<u8> {
     let put = |d: &mut Vec<u8>, at: usize, bytes: &[u8]| {
@@ -121,16 +139,20 @@ fn wait_times_out_while_running() {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
-            set_spawner(sh("sleep 30"));
+            let (script, _hold) = held_fifo(&dir);
+            set_spawner(sh(Box::leak(script.into_boxed_str())));
             let (hp, _ht, pid, tid) = start(&mut ctx);
             assert!(WaitForDebugEvent(&mut ctx, EV, 0));
             assert_eq!(ev(&ctx, 0), CREATE_PROCESS_DEBUG_EVENT);
             assert!(ContinueDebugEvent(&mut ctx, pid, tid, DBG_CONTINUE));
+            // The timeout is what this checks: the child can't exit by itself, so the wait
+            // runs out however long the job is frozen.
             set_last_error(0xdead_beef);
             assert!(!WaitForDebugEvent(&mut ctx, EV, 50));
             assert_eq!(GetLastError(&mut ctx), 121);
             assert!(TerminateProcess(&mut ctx, hp, 3));
-            assert!(WaitForDebugEvent(&mut ctx, EV, 10_000));
+            // A liveness wait: no budget (a real hang is in_own_process's watchdog's).
+            assert!(WaitForDebugEvent(&mut ctx, EV, u32::MAX));
             assert_eq!((ev(&ctx, 0), ev(&ctx, 3)), (EXIT_PROCESS_DEBUG_EVENT, 3));
             assert!(ContinueDebugEvent(&mut ctx, pid, tid, DBG_CONTINUE));
             let _ = std::fs::remove_dir_all(&dir);
@@ -191,12 +213,12 @@ fn wait_covers_all_debuggees_whatever_handles_are_closed() {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
-            // The first child runs on; the second exits (5) a moment after it starts. (`exec`:
-            // TerminateProcess below ends the sleep itself, not just the shell, so no orphan holds
-            // this child's output pipe open for the rest of its sleep.)
+            // The first child runs until TerminateProcess below (held_fifo: no timer); the
+            // second exits (5) a moment after it starts.
             let marker = dir.join("first-started");
+            let (hold, _hold) = held_fifo(&dir);
             let script = format!(
-                "if [ -e '{m}' ]; then sleep 0.3; exit 5; else touch '{m}'; exec sleep 120; fi",
+                "if [ -e '{m}' ]; then sleep 0.3; exit 5; else touch '{m}'; {hold}; fi",
                 m = marker.display()
             );
             set_spawner(sh(Box::leak(script.into_boxed_str())));
@@ -214,10 +236,11 @@ fn wait_covers_all_debuggees_whatever_handles_are_closed() {
                 assert!(ContinueDebugEvent(&mut ctx, pid, tid, DBG_CONTINUE));
             }
             // One wait with no budget, and the first child must still be running when it
-            // returns: a wait on the first debuggee alone (the bug) ends only with its exit, 120 s
-            // on. Not a wall-clock bound (it was `< 5 s`): a test job can be frozen for minutes
-            // (tools/quiet.sh freezes dxbulk.slice, where buildq runs the gates), which failed it
-            // with the wait correct (issue 2352). A real hang is ended by in_own_process's watchdog.
+            // returns. The first child can't exit before TerminateProcess, so this has no
+            // wall-clock bound (it was `< 5 s`, then the 120 s of a `sleep 120`): a test job can
+            // be frozen for minutes (tools/quiet.sh froze dxbulk.slice, where buildq runs the
+            // gates), which failed it with the wait correct (issue 2352). A wait on the first
+            // debuggee alone (the bug) never returns: in_own_process's watchdog (300 s) ends it.
             assert!(WaitForDebugEvent(&mut ctx, EV, u32::MAX));
             let still_running = WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp1), 0);
             assert_eq!(still_running, 0x102); // WAIT_TIMEOUT
@@ -234,6 +257,7 @@ fn wait_covers_all_debuggees_whatever_handles_are_closed() {
                 .find(|&(p, _)| p == pid1)
                 .unwrap();
             assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dhp1)));
+            // The timeout is what this checks (the first child can't exit by itself).
             set_last_error(0xdead_beef);
             assert!(!WaitForDebugEvent(&mut ctx, EV, 50));
             assert_eq!(GetLastError(&mut ctx), 121);

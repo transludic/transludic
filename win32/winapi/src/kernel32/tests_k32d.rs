@@ -40,6 +40,8 @@ static WAIT_H: AtomicU32 = AtomicU32::new(u32::MAX);
 static UNREGISTERED: std::sync::Mutex<Vec<(u32, bool, u32)>> = std::sync::Mutex::new(Vec::new());
 /// The AFTER_WAIT hook's event (set as a wait returns; 0: the hook does nothing).
 static AFTER_WAIT_EVENT: AtomicU32 = AtomicU32::new(0);
+/// The event the AFTER_WAIT hook then holds its thread on, until the test sets it.
+static AFTER_WAIT_RELEASE: AtomicU32 = AtomicU32::new(0);
 /// SPIN: the event the first callback sets (0: none).
 static FIRST: AtomicU32 = AtomicU32::new(0);
 /// SIGNAL: the last callback's TimerOrWaitFired (u32::MAX before any).
@@ -88,12 +90,15 @@ fn install_callback() {
     });
 }
 
-/// AFTER_WAIT: tell the test the wait returned, then hold the thread there a while.
+/// AFTER_WAIT: tell the test the wait returned, then hold the thread there until the test
+/// releases it (an event, not a Sleep: a freeze longer than the Sleep let the callback finish
+/// before the test's UnregisterWait).
 fn after_wait(ctx: &mut Context) {
     let started = AFTER_WAIT_EVENT.swap(0, SeqCst);
     if started != 0 {
         super::SetEvent(ctx, HANDLE::from_raw(started));
-        super::Sleep(ctx, 200);
+        let release = HANDLE::from_raw(AFTER_WAIT_RELEASE.load(SeqCst));
+        super::WaitForSingleObject(ctx, release, INFINITE);
     }
 }
 
@@ -107,11 +112,14 @@ fn wait_until(ctx: &mut Context, what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// The liveness waits below (an event the other thread will set) have no budget of their own:
-/// a test job can be frozen whole for minutes (tools/quiet.sh freezes dxbulk.slice, where buildq
-/// runs the gates, for each timing run), and a wait whose timeout ran out while frozen returned
-/// WAIT_TIMEOUT at the thaw, before the thread that sets the event got a turn (issue 2352). A
-/// real hang is ended by in_own_process's watchdog. What each test checks is unchanged.
+/// Every liveness wait in this file (an event another thread will set) is INFINITE, or counts
+/// iterations (wait_until), with no wall-clock budget of its own: a test job can be frozen whole
+/// for minutes (tools/quiet.sh froze dxbulk.slice, where buildq runs the gates, before deusex-web
+/// a8079af1), and a wait whose timeout ran out while frozen returned WAIT_TIMEOUT at the thaw,
+/// before the thread that sets the event got a turn (issue 2352). A real hang is ended by
+/// in_own_process's watchdog (300 s, wall-clock). The other waits are 0 ms polls of a state
+/// already settled, and the registered waits' own timeouts (0, 200 ms) are what those tests check;
+/// a freeze only makes them fire later. What each test checks is unchanged.
 const INFINITE: u32 = u32::MAX;
 
 fn event(ctx: &mut Context, manual: bool, set: bool) -> HANDLE {
@@ -173,6 +181,8 @@ fn granted_callback_survives_unregister() {
             let handle = event(ctx, false, false);
             let complete = event(ctx, false, false);
             let started = event(ctx, false, false);
+            let release = event(ctx, true, false);
+            AFTER_WAIT_RELEASE.store(release.to_raw(), SeqCst);
             AFTER_WAIT_EVENT.store(started.to_raw(), SeqCst);
             let w = super::RegisterWaitForSingleObjectEx(
                 ctx,
@@ -190,6 +200,7 @@ fn granted_callback_survives_unregister() {
             set_last_error(0);
             let r = super::UnregisterWait(ctx, w.to_raw());
             assert_eq!((r, last_error()), (false, 997));
+            assert!(super::SetEvent(ctx, release));
             assert_eq!(super::WaitForSingleObject(ctx, complete, INFINITE), 0);
             // (The event stays reset: the wait consumed it.)
             assert_eq!(super::WaitForSingleObject(ctx, handle, 0), 0x102);
@@ -223,7 +234,7 @@ fn file_and_console_waits_are_faked() {
                     8,
                 );
                 assert!(!w.is_null());
-                assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+                assert_eq!(super::WaitForSingleObject(ctx, complete, INFINITE), 0);
                 wait_until(ctx, "the callback to finish", || {
                     super::waitreg::idle(w.to_raw())
                 });
@@ -288,7 +299,7 @@ fn registration_holds_its_object() {
             assert!(super::CloseHandle(ctx, handle));
             for round in 0..2 {
                 assert!(super::SetEvent(ctx, dup), "round {round}");
-                assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+                assert_eq!(super::WaitForSingleObject(ctx, complete, INFINITE), 0);
                 wait_until(ctx, "the callback to finish", || {
                     super::waitreg::idle(w.to_raw())
                 });
@@ -332,7 +343,11 @@ fn unregister_from_the_callback() {
                 );
                 assert!(!w.is_null());
                 WAIT_H.store(w.to_raw(), SeqCst);
-                assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0, "{i}");
+                assert_eq!(
+                    super::WaitForSingleObject(ctx, complete, INFINITE),
+                    0,
+                    "{i}"
+                );
                 let seen = UNREGISTERED.lock().unwrap().last().copied();
                 assert_eq!(seen, Some((w.to_raw(), true, 0)), "{i}");
             }
@@ -379,11 +394,11 @@ fn unregister_does_not_wait_for_the_wait_thread() {
             crate::winmm::hold_pass_with_a_due_timer(99, crate::test_util::CALLBACK_A);
             crate::winmm::thread_exiting(99);
             // The wait thread runs the due timer, whose callback blocks on the section.
-            assert_eq!(super::WaitForSingleObject(ctx, entered, 30_000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, entered, INFINITE), 0);
             set_last_error(0xdead_beef);
             assert!(super::UnregisterWait(ctx, w.to_raw()));
             super::LeaveCriticalSection(ctx, CS);
-            assert_eq!(super::WaitForSingleObject(ctx, done, 30_000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, done, INFINITE), 0);
             // No wait callback ran (the object never signalled).
             assert_eq!(super::WaitForSingleObject(ctx, complete, 0), 0x102);
         },
@@ -432,7 +447,7 @@ fn wait_without_synchronize_only_times_out() {
                 8, // WT_EXECUTEONLYONCE
             );
             assert!(!w.is_null());
-            assert_eq!(super::WaitForSingleObject(ctx, complete, 5000), 0);
+            assert_eq!(super::WaitForSingleObject(ctx, complete, INFINITE), 0);
             assert_eq!(FIRED.load(SeqCst), 1, "the timeout fired it, not the mutex");
             // The mutex is still free: this thread takes it (not WAIT_ABANDONED, not a timeout).
             assert_eq!(super::WaitForSingleObject(ctx, created, 0), 0);
