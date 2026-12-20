@@ -176,6 +176,49 @@ pub fn x86_nan64(a: u64, b: u64) -> u64 {
     }
 }
 
+/// The x87's NaN for an add/sub/mul/div of the doubles `a` and `b` whose result is a NaN (Intel
+/// SDM vol. 1 table 4-7, x87 column; not SSE's first-operand rule): one NaN comes back quiet;
+/// of two, a QNaN beats an SNaN, else the one with the larger significand, quieted; equal
+/// significands give the positive one (both negative: negative); no NaN operand (inf - inf,
+/// 0 * inf, 0 / 0, inf / inf) gives the default NaN. Probed on the host's x87 (fld m80 keeps an
+/// SNaN signalling; every op, register and memory forms, either operand order:
+/// deusex-web traces/jit-NOTES.md "x87 NaN probe"; theseus-jit tests_x87nan checks it).
+#[inline]
+pub fn x87_nan64(a: u64, b: u64) -> u64 {
+    const Q: u64 = 1 << 51;
+    const M: u64 = (1 << 52) - 1;
+    let nan = |x: u64| x & !(1 << 63) > 0x7ff0_0000_0000_0000;
+    match (nan(a), nan(b)) {
+        (true, true) => {
+            let (qa, qb) = (a & Q != 0, b & Q != 0);
+            if qa != qb {
+                if qa { a } else { b }
+            } else if a & M > b & M {
+                a | Q
+            } else if b & M > a & M {
+                b | Q
+            } else {
+                (a & b) | Q
+            }
+        }
+        (true, false) => a | Q,
+        (false, true) => b | Q,
+        (false, false) => 0xfff8_0000_0000_0000,
+    }
+}
+
+/// A single's bits widened to a double's with a NaN kept as it is, signalling or quiet (sign,
+/// exponent all ones, the fraction shifted up 29): the x87 arithmetic's view of an m32 operand,
+/// whose NaN rule (x87_nan64) tells an SNaN from a QNaN. Other values widen exactly.
+#[inline]
+pub fn widen_raw32(x: u32) -> u64 {
+    if x & 0x7fff_ffff > 0x7f80_0000 {
+        u64::from(x >> 31) << 63 | 0x7ff0_0000_0000_0000 | u64::from(x & 0x7f_ffff) << 29
+    } else {
+        (f32::from_bits(x) as f64).to_bits()
+    }
+}
+
 /// Each NaN lane of `r` (addps/subps/mulps/divps of `x` and `y`) made x86's (x86_nan32).
 #[inline]
 pub fn x86_nan_ps(x: u128, y: u128, r: u128) -> u128 {

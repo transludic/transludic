@@ -107,7 +107,8 @@ fn inits() -> Vec<Init> {
 /// `lowered`: the cases must lower every instruction (no fallback), so the test covers the
 /// front end rather than the interpreter's step.
 pub(crate) fn check(cases: Vec<(String, Asm)>, lowered: bool) {
-    check_mode(cases, lowered, true);
+    let serial = serial();
+    drop(check_mode(cases, lowered, true, &serial));
 }
 
 /// A test Context (1 MiB of guest memory) with the cases' code range registered.
@@ -131,9 +132,15 @@ pub(crate) fn put(ctx: &mut Context, at: u32, name: &str, f: &Asm) {
     }
 }
 
-/// `check`, compiling in place (`sync`) or through the compile queue.
-fn check_mode(cases: Vec<(String, Asm)>, lowered: bool, sync: bool) -> Jit {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+/// `check`, compiling in place (`sync`) or through the compile queue. The caller holds the
+/// SERIAL lock (`_serial`) until it has dropped the returned Jit: Jit::drop retires its regions'
+/// records and frees its state slot, which other JIT tests must not see half done.
+fn check_mode(
+    cases: Vec<(String, Asm)>,
+    lowered: bool,
+    sync: bool,
+    _serial: &std::sync::MutexGuard<'static, ()>,
+) -> Jit {
     let n = cases.len() as u32;
     let mut ctx = test_ctx(n);
     let mut heads = Vec::new();
@@ -1018,7 +1025,8 @@ fn leave_66() {
 fn queue_runs() {
     let mut v = alu_cases(0);
     v.truncate(40);
-    check_mode(v, true, false);
+    let serial = serial();
+    drop(check_mode(v, true, false, &serial));
 }
 
 /// A loop: the region the queue tests compile.
@@ -2362,7 +2370,9 @@ fn fallback_predecode_hinted() {
         }),
     ];
     let names: Vec<String> = v.iter().map(|(n, _)| n.clone()).collect();
-    let j = check_mode(v, false, true);
+    // j is declared after the lock, so it drops first, still serialised.
+    let serial = serial();
+    let j = check_mode(v, false, true, &serial);
     let mut classes = std::collections::BTreeSet::new();
     for (k, name) in names.iter().enumerate() {
         let Some(&Ent::Done(i)) = j.map.get(&(CODE + k as u32 * SPAN)) else {

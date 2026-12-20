@@ -58,7 +58,7 @@ const F32S: [u32; 14] = [
 
 /// Doubles of interest (bits): the above's kinds, plus values a single can't hold (rounding,
 /// overflow to infinity, underflow to a denormal or zero).
-const F64S: [u64; 16] = [
+pub(crate) const F64S: [u64; 16] = [
     0x3ff0_0000_0000_0000,
     0xbff8_0000_0000_0000,
     0x0000_0000_0000_0000,
@@ -139,7 +139,10 @@ fn hw(k: usize, src: u64) -> u64 {
 }
 
 /// Compile `cases` at CODE + k * SPAN, on the NaN-canonicalising engine if `canon`.
-fn compiled(cases: &[(String, Asm)], canon: bool) -> (runtime::Context, Jit, Vec<usize>) {
+pub(crate) fn compiled(
+    cases: &[(String, Asm)],
+    canon: bool,
+) -> (runtime::Context, Jit, Vec<usize>) {
     let mut ctx = test_ctx(cases.len() as u32);
     let mut heads = Vec::new();
     for (k, (name, f)) in cases.iter().enumerate() {

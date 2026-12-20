@@ -51,6 +51,8 @@ mod tests_lowered2;
 mod tests_spin;
 #[cfg(test)]
 mod tests_x87;
+#[cfg(test)]
+mod tests_x87nan;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -167,7 +169,7 @@ static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static COMPILE_FAILS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_DECLINES: AtomicU64 = AtomicU64::new(0);
 
-/// Take region `execs`' record out of RECS, its numbers into RETIRED.
+/// Take the record whose counts are `counts` out of RECS, its numbers into RETIRED.
 fn retire_rec(counts: &Arc<Counts>) {
     let mut recs = RECS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(k) = recs.iter().position(|r| Arc::ptr_eq(&r.counts, counts)) else {
