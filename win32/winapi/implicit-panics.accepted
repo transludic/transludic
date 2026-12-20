@@ -1031,7 +1031,7 @@ dsound.rs::target_queue_bytes::arith::ms.clamp(10,1000)*HOST_RATE/1000*HOST_FRAM
 dsound.rs::top_up::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
 faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
-faked.rs::json_str::arith::s.len().min(max)+2 1
+faked.rs::json_str::arith::s.len().min(max)+2 1  # moved from crash.rs (crate split C1), unchanged: capacity hint on a host string length
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
@@ -1872,10 +1872,10 @@ memstat.rs::report::guest-mem::mem[m.addrasusize..end] 1
 memstat.rs::report::guest-mem::mem[prev..a] 1
 memstat.rs::report::guest-mem::mem[r.startasusize..(r.endasusize).min(mem.len())] 1
 memstat.rs::tick::arith::now+secs*1_000_000_000 2
-modules.rs::find_by_base::unwrap::MODULES.lock().unwrap() 1
-modules.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1
-modules.rs::is_loaded::unwrap::MODULES.lock().unwrap() 1
-modules.rs::module_of::unwrap::MODULES.lock().unwrap() 1
+modules.rs::find_by_base::unwrap::MODULES.lock().unwrap() 1  # moved from program.rs (crate split C1), unchanged: a poisoned module-table lock means a host panic already happened
+modules.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1  # moved from program.rs (crate split C1), unchanged: a poisoned module-table lock means a host panic already happened
+modules.rs::is_loaded::unwrap::MODULES.lock().unwrap() 1  # moved from program.rs (crate split C1), unchanged: a poisoned module-table lock means a host panic already happened
+modules.rs::module_of::unwrap::MODULES.lock().unwrap() 1  # moved from program.rs (crate split C1), unchanged: a poisoned module-table lock means a host panic already happened
 msvcrt/heap.rs::_strdup::arith::bytes.len()asu32+1 1
 msvcrt/heap.rs::alloc::arith::(raw+8+15) 1
 msvcrt/heap.rs::alloc::arith::p-4 1
