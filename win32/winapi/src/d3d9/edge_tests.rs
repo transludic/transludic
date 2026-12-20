@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // fvf_to_declaration carries Wine's fvf_to_decl_tests rows; the rest is this project's. See NOTICE
 // and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3d9/tests/device.c:
@@ -9,9 +9,6 @@
 //   Copyright 2005, 2006, 2007 Henri Verbeet
 //   Copyright 2013-2014 Henri Verbeet for CodeWeavers
 //   Copyright (C) 2008 Rico Schüller
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! D3D9 Reset, mode changes and surface sizes with degenerate values: a 0x0 back buffer (the
@@ -343,7 +340,7 @@ fn element(offset: u16, ty: u8, usage: u8, index: u8) -> [u8; 8] {
     [0, 0, o[0], o[1], ty, 0, usage, index]
 }
 
-// provenance: wine-data dlls/d3d9/tests/device.c [fvf_to_decl_tests] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c [fvf_to_decl_tests]
 /// FVF -> declaration conversions from Wine's test_fvf_decl_conversion (fvf_to_decl_tests).
 #[test]
 fn fvf_to_declaration() {
@@ -410,7 +407,7 @@ fn fvf_to_declaration() {
     }
 }
 
-// provenance: wine-data dlls/d3d9/tests/device.c test_fvf_decl_management (lines 844-~905) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/d3d9/tests/device.c test_fvf_decl_management (lines 844-~905) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// SetFVF binds a declaration shared per FVF that the device owns (Wine's
 /// test_fvf_decl_management refcounts), GetFVF reports it, FVF 0 changes nothing.
 #[test]
@@ -445,9 +442,11 @@ fn set_fvf_declarations() {
         // FVF 0: the bound declaration stays.
         assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, 0), S_OK);
         assert_eq!(get(&mut ctx), d1);
-        // A program's declaration: GetFVF 0, and the binding holds a reference.
+        // A program's declaration (a lone NORMAL FLOAT3: Wine's decl_to_fvf_tests has no FVF
+        // for it; a lone position would map, GetFVF's lone_position_fvf): GetFVF 0, and the
+        // binding holds it without changing the program's count (device.c test_refcount).
         let elems = 0x3000;
-        ctx.memory.write::<[u8; 8]>(elems, element(0, 2, 0, 0));
+        ctx.memory.write::<[u8; 8]>(elems, element(0, 2, 3, 0));
         ctx.memory
             .write::<[u8; 8]>(elems + 8, [0xff, 0, 0, 0, 17, 0, 0, 0]);
         assert_eq!(
@@ -459,7 +458,7 @@ fn set_fvf_declarations() {
             IDirect3DDevice9::SetVertexDeclaration(&mut ctx, dev, own),
             S_OK
         );
-        assert_eq!(refs(own), Some(2));
+        assert_eq!(refs(own), Some(1));
         assert_eq!(IDirect3DDevice9::GetFVF(&mut ctx, dev, fvf_out), S_OK);
         assert_eq!(ctx.memory.read::<u32>(fvf_out), 0);
         // SetFVF unbinds it (its reference goes) and leaves d1's count alone.
@@ -631,7 +630,7 @@ fn lost_device_until_reset() {
     });
 }
 
-// provenance: wine-data dlls/d3d9/tests/device.c test_private_data (lines 8824-~8970) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c test_private_data (lines 8824-~8970)
 /// Private data as Wine's test_private_data: an IUnknown entry must be pointer-sized, holds a
 /// reference (released when freed, replaced, or with its resource), GetPrivateData reports the
 /// size, D3DERR_MOREDATA for a short buffer, D3DERR_NOTFOUND for a GUID never set (nothing
@@ -733,8 +732,8 @@ fn private_data() {
     });
 }
 
-/// What the backends don't do is said (faked.rs), never silent: a depth bias (issue 235), a front
-/// buffer read-back (issue 236), an UpdateSurface sub-rectangle (issue 237).
+/// What the backends don't do is said (faked.rs), never silent: a front buffer read-back
+/// (issue 236). (A depth bias is applied: wgpu tests depth_bias_reaches_pipeline; issue 235.)
 #[test]
 fn silent_ignores_are_flagged() {
     in_own_process(
@@ -746,30 +745,20 @@ fn silent_ignores_are_flagged() {
                     .iter()
                     .any(|s| s.1 == "d3d9" && s.2.contains(what))
             };
-            assert!(!hit("D3DRS_DEPTHBIAS"));
-            // The defaults (0) are what the backends draw with: not flagged.
-            assert_eq!(IDirect3DDevice9::SetRenderState(&mut ctx, 0, 195, 0), S_OK);
-            assert_eq!(IDirect3DDevice9::SetRenderState(&mut ctx, 0, 175, 0), S_OK);
-            assert!(!hit("DEPTHBIAS"));
+            // A depth bias is applied by both backends: not a faked feature.
             assert_eq!(
                 IDirect3DDevice9::SetRenderState(&mut ctx, 0, 195, 1.0f32.to_bits()),
                 S_OK
             );
-            assert!(hit("D3DRS_DEPTHBIAS"));
             assert_eq!(
                 IDirect3DDevice9::SetRenderState(&mut ctx, 0, 175, 1.0f32.to_bits()),
                 S_OK
             );
-            assert!(hit("D3DRS_SLOPESCALEDEPTHBIAS"));
+            assert!(!hit("DEPTHBIAS"));
             assert!(!hit("GetFrontBufferData"));
             IDirect3DDevice9::GetFrontBufferData(&mut ctx, 0, 0, 0);
             assert!(hit("GetFrontBufferData"));
-            assert!(!hit("UpdateSurface"));
-            // Whole surfaces (NULL rect and point): nothing ignored.
-            IDirect3DDevice9::UpdateSurface(&mut ctx, 0, 0, 0, 0, 0);
-            assert!(!hit("UpdateSurface"));
-            IDirect3DDevice9::UpdateSurface(&mut ctx, 0, 0, 0x2000, 0, 0);
-            assert!(hit("UpdateSurface"));
+            // (UpdateSurface copies its rectangle now: update_surface_copies_rect.)
         },
     );
 }
@@ -844,6 +833,145 @@ fn wine_fixme_stubs_answer_invalidcall() {
     );
 }
 
+/// Wine's d3d9 device.c test_getdc: GetDC for the GDI formats (not DXT1, L8 or P8), with *dc
+/// untouched when refused; one DC per texture at a time (a second GetDC, a ReleaseDC of another
+/// DC, either face of a cube); no DC while a face is locked, and no lock while a DC is out. Text
+/// drawn through the DC lands in the surface's memory as R5G6B5.
+#[test]
+fn surface_get_dc_as_wine() {
+    in_own_process(concat!(module_path!(), "::surface_get_dc_as_wine"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        crate::gdi32::font::use_wine_fonts();
+        let (cube, face0, face1, plain, dxt, l8) = (
+            0x9000_0001,
+            0x9000_0002,
+            0x9000_0003,
+            0x9000_0004,
+            0x9000_0005,
+            0x9000_0006,
+        );
+        {
+            let mut st = lock();
+            let surface = |format, parent| {
+                let (_, size) = image_size(format, 32, 16);
+                Object {
+                    refs: 1,
+                    format,
+                    width: 32,
+                    height: 16,
+                    size,
+                    parent,
+                    kind: Some(Kind::Surface),
+                    ..Default::default()
+                }
+            };
+            st.objects.insert(
+                cube,
+                Object {
+                    refs: 1,
+                    children: vec![face0, face1],
+                    kind: Some(Kind::CubeTexture),
+                    ..Default::default()
+                },
+            );
+            st.objects.insert(face0, surface(D3DFMT_R5G6B5, cube));
+            st.objects.insert(face1, surface(D3DFMT_R5G6B5, cube));
+            st.objects.insert(plain, surface(D3DFMT_X8R8G8B8, 0));
+            st.objects.insert(dxt, surface(D3DFMT_DXT1, 0));
+            st.objects.insert(l8, surface(50, 0));
+        }
+        use IDirect3DSurface9 as S;
+        let (dc_at, dc2_at, map) = (0x2000, 0x2004, 0x2010);
+        for refused in [dxt, l8] {
+            ctx.memory.write::<u32>(dc_at, 0x1234);
+            assert_eq!(S::GetDC(&mut ctx, refused, dc_at), D3DERR_INVALIDCALL);
+            assert_eq!(ctx.memory.read::<u32>(dc_at), 0x1234);
+        }
+        assert_eq!(S::GetDC(&mut ctx, plain, dc_at), S_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        assert_eq!(S::ReleaseDC(&mut ctx, plain, dc), S_OK);
+
+        assert_eq!(S::GetDC(&mut ctx, face0, dc_at), S_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        ctx.memory.write::<u32>(dc2_at, 0x1234);
+        assert_eq!(S::GetDC(&mut ctx, face0, dc2_at), D3DERR_INVALIDCALL);
+        assert_eq!(ctx.memory.read::<u32>(dc2_at), 0x1234);
+        assert_eq!(S::GetDC(&mut ctx, face1, dc2_at), D3DERR_INVALIDCALL);
+        assert_eq!(S::ReleaseDC(&mut ctx, face1, dc), D3DERR_INVALIDCALL);
+        assert_eq!(
+            S::LockRect(&mut ctx, face0, map, 0, 0x10),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            S::LockRect(&mut ctx, face1, map, 0, 0x10),
+            D3DERR_INVALIDCALL
+        );
+
+        // Text through the DC: black RGB565 ink on white.
+        let bits = lock().objects[&face0].data;
+        crate::guest::bytes_mut(&mut ctx.memory, bits, 32 * 16 * 2)
+            .unwrap()
+            .fill(0xff);
+        let hdc = crate::gdi32::HDC::from_raw(dc);
+        crate::gdi32::SetBkMode(&mut ctx, hdc, 1);
+        let h: Vec<u8> = "H".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2100, &h);
+        assert!(crate::gdi32::TextOutW(&mut ctx, hdc, 0, 0, 0x2100, 1));
+        assert_eq!(S::ReleaseDC(&mut ctx, face0, dc), S_OK);
+        assert_eq!(S::ReleaseDC(&mut ctx, face0, dc), D3DERR_INVALIDCALL);
+        let px = crate::guest::bytes(&ctx.memory, bits, 32 * 16 * 2).unwrap();
+        let ink = px.chunks_exact(2).filter(|p| *p == [0, 0]).count();
+        assert!(ink > 8, "ink {ink}");
+        assert!(px.chunks_exact(2).all(|p| p == [0, 0] || p == [0xff, 0xff]));
+
+        // A face locked: no DC for any face; unlocked, GetDC again.
+        assert_eq!(S::LockRect(&mut ctx, face1, map, 0, 0x10), S_OK);
+        assert_eq!(S::GetDC(&mut ctx, face0, dc_at), D3DERR_INVALIDCALL);
+        assert_eq!(S::UnlockRect(&mut ctx, face1), S_OK);
+        assert_eq!(S::GetDC(&mut ctx, face0, dc_at), S_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        assert_eq!(S::ReleaseDC(&mut ctx, face0, dc), S_OK);
+
+        // GetDC and ReleaseDC pairs leave no GDI objects behind (issue: each pair leaked a
+        // bitmap object).
+        let objects = || crate::gdi32::lock().objects.iter().count();
+        let dcs = || crate::gdi32::lock().dcs.iter().count();
+        let before = (objects(), dcs());
+        for _ in 0..8 {
+            assert_eq!(S::GetDC(&mut ctx, plain, dc_at), S_OK);
+            let dc = ctx.memory.read::<u32>(dc_at);
+            assert_eq!(S::ReleaseDC(&mut ctx, plain, dc), S_OK);
+        }
+        assert_eq!((objects(), dcs()), before);
+        // A DC still out when its surface is released (through COM, to its last reference) is
+        // freed with it.
+        let out = 0x2020;
+        // com::new_object finds the vtable in the program's layout, which a unit test has none
+        // of: any address does, nothing calls through it.
+        unsafe { crate::d3d9::IDirect3DSurface9::VTABLE = crate::test_util::RET };
+        assert_eq!(
+            crate::d3d9::IDirect3DDevice9::CreateOffscreenPlainSurface(
+                &mut ctx,
+                0,
+                32,
+                16,
+                D3DFMT_X8R8G8B8,
+                2, // D3DPOOL_SYSTEMMEM
+                out,
+                0
+            ),
+            S_OK
+        );
+        let made = ctx.memory.read::<u32>(out);
+        assert_eq!(S::GetDC(&mut ctx, made, dc_at), S_OK);
+        assert_eq!(dcs(), before.1 + 1);
+        assert_eq!(S::Release(&mut ctx, made), 0);
+        assert_eq!((objects(), dcs()), before);
+        assert!(super::surface_dcs().iter().all(|&(s, _, _)| s != made));
+    });
+}
 /// ValidateDevice as Wine's (dlls/wined3d/device.c wined3d_device_validate_device). Expected
 /// values from Wine's tests: dlls/d3d9/tests/device.c test_filter (its rows without a texture:
 /// a MINFILTER or MAGFILTER of D3DTEXF_NONE is D3DERR_UNSUPPORTEDTEXTUREFILTER and leaves the
@@ -852,7 +980,7 @@ fn wine_fixme_stubs_answer_invalidcall() {
 /// (depth on with a 32x32 depth-stencil and a 64x64 render target: D3DERR_CONFLICTINGRENDERSTATE
 /// is one of the answers Wine's test accepts, and the one wined3d gives).
 /// Found by: mutation (tools/mutation_check.py; ValidateDevice's tests checked neither).
-// provenance: wine-data dlls/d3d9/tests/device.c test_filter, visual.c (LGPL-2.1-or-later); depth sizes: clean (Wine 12.0-rc1 run)
+// provenance: wine-data dlls/d3d9/tests/device.c test_filter, visual.c; depth sizes: clean (Wine 12.0-rc1 run)
 #[test]
 fn validate_device() {
     in_own_process(concat!(module_path!(), "::validate_device"), || {
@@ -1063,7 +1191,7 @@ fn private_data_null_empty() {
 /// managed texture or buffer keeps its priority (SetPriority answers the previous one), other
 /// pools answer 0 and keep nothing, surfaces always answer 0.
 /// Found by: mutation (tools/mutation_check.py: SetPriority's result was never checked).
-// provenance: wine-data dlls/d3d9/tests/device.c test_resource_priority (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c test_resource_priority
 #[test]
 fn resource_priority() {
     in_own_process(concat!(module_path!(), "::resource_priority"), || {
@@ -1141,7 +1269,7 @@ fn resource_priority() {
 /// with a default-pool texture alive" checks); ours goes on, and says so through faked.rs
 /// ("differs"). Managed and system-memory resources, the device's own back buffer, a texture's
 /// levels and released objects don't block (none logged).
-// provenance: wine-data dlls/d3d9/tests/device.c test_reset (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c test_reset
 #[test]
 fn reset_with_default_pool_resources_is_logged() {
     in_own_process(

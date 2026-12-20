@@ -22,7 +22,7 @@ pub fn int21(ctx: &mut Context) {
     let ds = ctx.seg_base(3);
     let es = ctx.seg_base(0);
     let ax = ctx.cpu.regs.get_ax();
-    services(ctx, ds, es, true);
+    services(ctx, ds, es, None);
     log::trace!(
         "int 21h ax={ax:04x} -> eax={:08x} cf={}",
         ctx.cpu.regs.eax,
@@ -30,18 +30,186 @@ pub fn int21(ctx: &mut Context) {
     );
 }
 
-/// int 21h simulated from real mode (DPMI 0300h): pointers are seg:ofs in 16 bits.
+/// int 21h from real mode: pointers are seg:ofs in 16 bits. A real-mode program's (crate's
+/// service_body, ctx.cpu.real_mode): its segment registers are the real ones.
 pub fn int21_real(ctx: &mut Context, real: &bios::Real) {
     ctx.cpu.regs.edx &= 0xffff;
     ctx.cpu.regs.esi &= 0xffff;
     ctx.cpu.regs.edi &= 0xffff;
-    services(ctx, real.ds, real.es, false);
+    services(ctx, real.ds, real.es, None);
 }
 
-fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
+/// The real-mode segment registers of an int 21h a protected-mode program simulates through
+/// DPMI 0300h (the call structure's DS and ES; ES comes back as the function leaves it).
+pub struct SimSegs {
+    pub ds: u16,
+    pub es: u16,
+}
+
+/// int 21h simulated from real mode (DPMI 0300h) for a protected-mode program: real-mode
+/// semantics, as DOS itself would see the call (issue 884): vectors are the IVT's (25h/35h),
+/// memory is conventional memory by segment (48h-4Ah), far pointers come back in ES (2Fh,
+/// 35h), and counts are 16-bit.
+pub fn int21_sim(ctx: &mut Context, segs: &mut SimSegs) {
+    let real = bios::Real {
+        ds: u32::from(segs.ds).wrapping_mul(16),
+        es: u32::from(segs.es).wrapping_mul(16),
+    };
+    // The high words of ECX, EDX, ESI and EDI are the caller's: DOS sees and changes only
+    // the low ones.
+    let r = &mut ctx.cpu.regs;
+    let high = [r.ecx, r.edx, r.esi, r.edi].map(|v| v & 0xffff_0000);
+    for v in [&mut r.ecx, &mut r.edx, &mut r.esi, &mut r.edi] {
+        *v &= 0xffff;
+    }
+    services(ctx, real.ds, real.es, Some(segs));
+    let r = &mut ctx.cpu.regs;
+    for (v, h) in [&mut r.ecx, &mut r.edx, &mut r.esi, &mut r.edi]
+        .into_iter()
+        .zip(high)
+    {
+        *v = (*v & 0xffff) | h;
+    }
+}
+
+/// int 21h's functions that differ in a DPMI 0300h simulation (int21_sim); None for those
+/// that don't.
+fn sim_service(ctx: &mut Context, ah: u8, al: u8, segs: &mut SimSegs) -> Option<()> {
+    let dx = ctx.cpu.regs.get_dx();
+    match ah {
+        // Set interrupt vector AL to DS:DX: the IVT (RBIL INT 21/AH=25h).
+        0x25 => {
+            log::info!(
+                "dos: real-mode vector {al:02x}h -> {:04x}:{dx:04x}",
+                segs.ds
+            );
+            let at = u32::from(al).wrapping_mul(4);
+            ctx.memory.write::<u16>(at, dx);
+            ctx.memory.write::<u16>(at | 2, segs.ds);
+        }
+        // Get interrupt vector AL -> ES:BX, from the IVT (RBIL INT 21/AH=35h).
+        0x35 => {
+            let at = u32::from(al).wrapping_mul(4);
+            let bx = ctx.memory.read::<u16>(at);
+            segs.es = ctx.memory.read::<u16>(at | 2);
+            ctx.cpu.regs.set_bx(bx);
+        }
+        // Get the DTA -> ES:BX (RBIL INT 21/AH=2Fh): the DTA as a real-mode far pointer. One
+        // above the first megabyte (set from protected mode) has none: refused, logged.
+        0x2f => {
+            let dta = state().dta;
+            // As 1Ah set it (seg:ofs), or the PSP's at PSP:0080h.
+            let (seg, ofs) = crate::state().dta;
+            if u32::from(seg).wrapping_mul(16).wrapping_add(u32::from(ofs)) == dta {
+                segs.es = seg;
+                ctx.cpu.regs.set_bx(ofs);
+            } else if dta == PSP + 0x80 {
+                segs.es = (PSP >> 4) as u16;
+                ctx.cpu.regs.set_bx(0x80);
+            } else if dta < 0x10_0000 {
+                segs.es = (dta >> 4) as u16;
+                ctx.cpu.regs.set_bx((dta & 0xf) as u16);
+            } else {
+                log::warn!(
+                    "dos: DPMI 0300h int 21h 2Fh: the DTA at {dta:#x} has no real-mode address"
+                );
+                segs.es = 0;
+                ctx.cpu.regs.set_bx(0);
+            }
+        }
+        // Allocate BX paragraphs of conventional memory -> AX segment (RBIL INT 21/AH=48h): the
+        // pool DPMI 0100h allocates from; BX = the largest block on failure (08h).
+        0x48 => {
+            let size = u32::from(ctx.cpu.regs.get_bx()).wrapping_mul(16);
+            let mut st = state();
+            match st.dos_mem.alloc(size) {
+                Some(addr) => {
+                    drop(st);
+                    ctx.cpu.regs.set_ax((addr >> 4) as u16);
+                    ok(ctx);
+                }
+                None => {
+                    let largest = (st.dos_mem.largest_alloc() >> 4).min(0xffff) as u16;
+                    drop(st);
+                    ctx.cpu.regs.set_bx(largest);
+                    err(ctx, 8);
+                }
+            }
+        }
+        // Free the conventional memory block at segment ES (RBIL INT 21/AH=49h): 09h if it
+        // isn't one.
+        // A block DPMI 0100h allocated loses its selector with it.
+        0x49 => {
+            let base = u32::from(segs.es).wrapping_mul(16);
+            let mut st = state();
+            if st.dos_mem.free(base) {
+                if let Some(sel) = st.dos_block_sels.remove(&base) {
+                    st.selectors.free(sel);
+                }
+                drop(st);
+                ok(ctx);
+            } else {
+                err(ctx, 9);
+            }
+        }
+        // Resize the block at segment ES to BX paragraphs, in place (RBIL INT 21/AH=4Ah): BX =
+        // the most it can have on failure (08h), 09h if it isn't a block.
+        0x4a => {
+            let base = u32::from(segs.es).wrapping_mul(16);
+            let size = u32::from(ctx.cpu.regs.get_bx()).wrapping_mul(16);
+            let mut st = state();
+            if st.dos_mem.resize_in_place(base, size) {
+                drop(st);
+                ok(ctx);
+            } else {
+                let max = st.dos_mem.max_in_place(base);
+                drop(st);
+                match max {
+                    Some(max) => {
+                        ctx.cpu.regs.set_bx((max >> 4).min(0xffff) as u16);
+                        err(ctx, 8);
+                    }
+                    None => err(ctx, 9),
+                }
+            }
+        }
+        // The PSP's segment (RBIL INT 21/AH=51h, 62h).
+        0x51 | 0x62 => ctx.cpu.regs.set_bx((PSP >> 4) as u16),
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The next character for int 21h's character input: a pending extended scan code first; an
+/// extended key (ASCII 00h, or E0h from the gray keys) gives 00h now and its scan code on the
+/// next call (RBIL INT 21/AH=07h, 08h, 06h; issue 887). `wait`: block for a key; else None
+/// when there is none.
+fn next_char(ctx: &mut Context, wait: bool) -> Option<u8> {
+    if let Some(scan) = state().pending_scan.take() {
+        return Some(scan);
+    }
+    let (scan, ascii) = if wait {
+        bios::wait_key(ctx)
+    } else {
+        state().bios_keys.pop_front()?
+    };
+    if (ascii == 0 || ascii == 0xe0) && scan != 0 {
+        state().pending_scan = Some(scan);
+        return Some(0);
+    }
+    Some(ascii)
+}
+
+fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) {
     let ah = ctx.cpu.regs.get_ah();
     let al = ctx.cpu.regs.get_al();
     let edx = ctx.cpu.regs.edx;
+    super::idle::dos_call(ah);
+    if let Some(segs) = sim.as_deref_mut() {
+        if sim_service(ctx, ah, al, segs).is_some() {
+            return;
+        }
+    }
     match ah {
         // Character output; AL = the character (RBIL INT 21/AH=02h: "AL = last character
         // output", despite the official documentation).
@@ -51,9 +219,9 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.set_al(c);
         }
         // Direct console I/O: dl = ff reads a key (ZF set if none).
-        0x06 if ctx.cpu.regs.get_dl() == 0xff => match state().bios_keys.pop_front() {
-            Some((_, ascii)) => {
-                ctx.cpu.regs.set_al(ascii);
+        0x06 if ctx.cpu.regs.get_dl() == 0xff => match next_char(ctx, false) {
+            Some(c) => {
+                ctx.cpu.regs.set_al(c);
                 ctx.cpu.flags.remove(runtime::Flags::ZF);
             }
             None => {
@@ -69,11 +237,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         }
         // Character input (waits); 01h echoes it to standard output (RBIL INT 21/AH=01h).
         0x01 | 0x07 | 0x08 => {
-            let (_, ascii) = bios::wait_key(ctx);
-            if ah == 0x01 {
-                console(&[ascii]);
+            // An extended key's two halves aren't characters: no echo.
+            let second = state().pending_scan.is_some();
+            let c = next_char(ctx, true).unwrap_or(0);
+            if ah == 0x01 && c != 0 && !second {
+                console(&[c]);
             }
-            ctx.cpu.regs.set_al(ascii);
+            ctx.cpu.regs.set_al(c);
         }
         // String output, '$'-terminated.
         0x09 => {
@@ -88,15 +258,16 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
         // Check standard input status: al = ff if a key waits.
         0x0b => {
             super::hw::poll_host(ctx);
-            let any = !state().bios_keys.is_empty();
+            let any = !state().bios_keys.is_empty() || state().pending_scan.is_some();
             ctx.cpu.regs.set_al(if any { 0xff } else { 0 });
         }
         // Flush input buffer, then run function al.
         0x0c => {
             state().bios_keys.clear();
+            state().pending_scan = None;
             if matches!(al, 0x01 | 0x06 | 0x07 | 0x08 | 0x0a) {
                 ctx.cpu.regs.set_ah(al);
-                services(ctx, ds, es, _pm);
+                services(ctx, ds, es, sim);
             }
         }
         // Select drive: there is only C:.
@@ -109,6 +280,8 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             state().dta = ds.wrapping_add(edx);
             if ctx.cpu.real_mode {
                 crate::state().dta = (ctx.cpu.regs.ds, ctx.cpu.regs.get_dx());
+            } else if let Some(segs) = &sim {
+                crate::state().dta = (segs.ds, ctx.cpu.regs.get_dx());
             }
         }
         // A real-mode program's vectors are the IVT's (crate::dosapi).
@@ -148,11 +321,13 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ctx.cpu.regs.ebx = state().dta;
             ctx.set_sreg(0, super::SEL_DATA);
         }
-        // DOS version 6.20; with ebx = 'PHAR' asked by Watcom's startup, DOS/4GW answers with
-        // 'DX' in eax's high word.
+        // DOS version 6.20 (RBIL INT 21/AH=30h), whatever ebx holds. Watcom's startup asks with
+        // ebx = 'PHAR' for Phar Lap 386|DOS-Extender, which answers 'DX' in eax's high word;
+        // DOS/4GW passes the call to DOS, so eax's high word is 0 and the startup goes on to its
+        // DOS/4G check (FF00h). A 'DX' answer made it set up as under Phar Lap, leaving its
+        // B8000h screen pointer 0 (issue 1734: Shadow Warrior's banner over the IVT).
         0x30 => {
-            let phar = ctx.cpu.regs.ebx == 0x5048_4152;
-            ctx.cpu.regs.eax = if phar { 0x4458_1406 } else { 0x1406 };
+            ctx.cpu.regs.eax = 0x1406;
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(0);
         }
@@ -276,18 +451,46 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             }
             let n =
                 (ctx.cpu.regs.ecx as usize).min(ctx.memory.bytes.len().saturating_sub(at)) as u32;
+            // An invalid handle first (06h); then a buffer starting past the end of memory:
+            // refused as access denied (05h, logged), never a panic (issue 883); one running
+            // past it is cut short there (logged).
+            if h != files::STDIN && !state().files.is_open(h) {
+                err(ctx, 6);
+                return;
+            }
+            if n == 0 && ctx.cpu.regs.ecx != 0 {
+                log::warn!("dos: int 21h 3Fh: buffer at {at:#x} past the end of memory");
+                err(ctx, 5);
+                return;
+            }
+            if n < ctx.cpu.regs.ecx {
+                log::warn!(
+                    "dos: int 21h 3Fh: buffer at {at:#x} cut to {n:#x} bytes at the end of memory"
+                );
+            }
             if h == files::STDIN {
-                let (_, ascii) = bios::wait_key(ctx);
-                ctx.memory.bytes[at] = ascii;
-                ctx.cpu.regs.eax = 1;
+                // CX = 0: nothing read, no key taken.
+                let mut got = 0;
+                if n > 0 {
+                    // A pending extended scan code first (see next_char).
+                    let ascii = next_char(ctx, true).unwrap_or(0);
+                    if let Some(b) = ctx.memory.bytes.get_mut(at) {
+                        *b = ascii;
+                        got = 1;
+                    }
+                }
+                ctx.cpu.regs.eax = got;
                 ok(ctx);
                 return;
             }
             let mut st = state();
+            let mut none: [u8; 0] = [];
+            let buf = match ctx.memory.bytes.get_mut(at..at + n as usize) {
+                Some(b) => b,
+                None => &mut none[..], // n = 0 (CX = 0) with a pointer past the end
+            };
             let res = match st.files.get(h) {
-                Some(f) => f
-                    .read(&mut ctx.memory.bytes[at..at + n as usize])
-                    .map_err(|_| 5),
+                Some(f) => f.read(buf).map_err(|_| 5),
                 None => Err(6),
             };
             drop(st);
@@ -311,7 +514,27 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             // Past the end of guest memory: as much as fits (DOS would fault or wrap).
             let n =
                 (ctx.cpu.regs.ecx as usize).min(ctx.memory.bytes.len().saturating_sub(at)) as u32;
-            let buf = ctx.memory.bytes[at..at + n as usize].to_vec();
+            // A buffer starting past the end of memory: refused as access denied (05h, logged),
+            // never a panic (issue 883). CX = 0 writes nothing from anywhere.
+            if !(h < 5 || state().files.is_open(h)) {
+                err(ctx, 6);
+                return;
+            }
+            if n == 0 && ctx.cpu.regs.ecx != 0 {
+                log::warn!("dos: int 21h 40h: buffer at {at:#x} past the end of memory");
+                err(ctx, 5);
+                return;
+            }
+            if n < ctx.cpu.regs.ecx {
+                log::warn!(
+                    "dos: int 21h 40h: buffer at {at:#x} cut to {n:#x} bytes at the end of memory"
+                );
+            }
+            let buf = ctx
+                .memory
+                .bytes
+                .get(at..at + n as usize)
+                .map_or_else(Vec::new, <[u8]>::to_vec);
             if h == files::STDOUT || h == files::STDERR {
                 console(&buf);
                 ctx.cpu.regs.eax = n;
@@ -373,6 +596,12 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 if al == 0 {
                     let dir = host::fs::is_dir(&host);
                     ctx.cpu.regs.set_cx(if dir { 0x10 } else { 0x20 });
+                } else {
+                    // Set (01h): the host file keeps its own (logged; issue 901).
+                    super::info_once(format!(
+                        "int 21h 43{al:02x}h: attributes {:04x}h not applied",
+                        ctx.cpu.regs.get_cx()
+                    ));
                 }
                 ok(ctx);
             }
@@ -396,7 +625,15 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 ctx.cpu.regs.set_ax(info);
                 ok(ctx);
             }
-            0x01 => ok(ctx),
+            // Set device information (RBIL INT 21/AX=4401h): accepted, nothing changes (the
+            // console has no raw/cooked mode here; logged, issue 901).
+            0x01 => {
+                super::info_once(format!(
+                    "int 21h 4401h: device information {:04x}h not applied",
+                    ctx.cpu.regs.get_dx()
+                ));
+                ok(ctx);
+            }
             // Output status (RBIL INT 21/AX=4407h): AL = FFh, ready (the console and files
             // are always ready to take output); 06h for a handle not open.
             0x07 => {
@@ -471,15 +708,16 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 err(ctx, 9);
             }
         }
-        // Resize memory (selector es) to ebx paragraphs. The program's own block (es = the
-        // PSP or the flat selectors: Watcom's startup and heap pass its data selector) always
-        // fits; a block from 48h grows or shrinks in place, else fails with error 8 and ebx =
-        // the most it can have.
+        // Resize memory (selector es) to ebx paragraphs. The PSP (Watcom's startup shrinks the
+        // program's block) always fits; a block from 48h grows or shrinks in place, else fails
+        // with error 8 and ebx = the most it can have (RBIL INT 21/AH=4Ah).
         0x4a => {
             let sel = ctx.get_sreg(0);
             let paras = ctx.cpu.regs.ebx;
             log::debug!("dos: resize es={sel:x} to {paras:#x} paragraphs/pages");
-            if matches!(sel, SEL_PSP | super::SEL_DATA | super::SEL_CODE) {
+            if matches!(sel, super::SEL_DATA | super::SEL_CODE) {
+                resize_break(ctx, paras);
+            } else if sel == SEL_PSP {
                 ok(ctx);
             } else {
                 match dpmi::dos_resize(sel, paras) {
@@ -499,6 +737,11 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             let path = ctx.memory.read_str(ds.wrapping_add(edx));
             log::warn!("dos: exec {path:?}: not supported");
             err(ctx, 2);
+        }
+        // Terminate (RBIL INT 21/AH=00h: as INT 20h, return code 00h; issue 886).
+        0x00 => {
+            state().exit_code = Some(0);
+            super::exit(0);
         }
         // Exit.
         0x4c => {
@@ -568,16 +811,30 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
                 Err(_) => err(ctx, 5),
             }
         }
-        // File date and time: get -> cx time, dx date; set: accepted.
+        // File date and time of handle BX (RBIL INT 21/AX=5700h, 5701h): get -> CX time, DX
+        // date; set from CX/DX; 06h for a handle not open, 01h for another AL. The host's
+        // times aren't used: every file reads 1996-01-01 00:00, and a set isn't applied
+        // (logged; issue 901).
         0x57 => {
-            if al == 0 {
+            let h = ctx.cpu.regs.get_bx();
+            if !(h < 5 || state().files.is_open(h)) {
+                err(ctx, 6);
+            } else if al == 0 {
+                super::info_once("int 21h 5700h: file times read as 1996-01-01 00:00".into());
                 ctx.cpu.regs.set_cx(0);
                 ctx.cpu.regs.set_dx((16 << 9) | (1 << 5) | 1);
+                ok(ctx);
+            } else if al == 1 {
+                super::info_once("int 21h 5701h: file time not applied".into());
+                ok(ctx);
+            } else {
+                err(ctx, 1);
             }
-            ok(ctx);
         }
-        // Extended error information.
+        // Extended error information (RBIL INT 21/AH=59h): no error is kept, so AX = 0000h
+        // (no error), BX, CX = 0 (logged; issue 901).
         0x59 => {
+            super::info_once("int 21h 59h: no extended error kept: AX = 0".into());
             ctx.cpu.regs.set_ax(0);
             ctx.cpu.regs.set_bx(0);
             ctx.cpu.regs.set_cx(0);
@@ -669,6 +926,42 @@ fn dump_on_open(ctx: &Context, path: &str) {
     let _ = (ctx, path);
 }
 
+/// int 21h 4Ah on the program's flat block (es = its data or code selector): Watcom's DOS/4G
+/// sbrk passes the block's new size in 4 KB pages from linear 0 (its first call is the image's
+/// end). The break and DPMI 0501h's blocks share the extended memory below the VBE framebuffer
+/// (State::heap): the break may grow up to the lowest 0501h block (or the heap's end, which is
+/// below LFB_BASE and the guest's end), and 0501h then allocates only above the break. Past
+/// that: CF, AX = 08h (insufficient memory) and EBX = the most the block can have, in its
+/// pages (RBIL INT 21/AH=4Ah; DPMI 0.9 0501h), the break unchanged (issue 1510).
+fn resize_break(ctx: &mut Context, pages: u32) {
+    let mut st = state();
+    let limit = st.heap.ceiling().max(st.prog_top);
+    match pages.checked_mul(0x1000) {
+        Some(end) if end <= limit => {
+            // set_floor also gives the heap back on a shrink; an image reaching past the
+            // heap's first block needs nothing reserved.
+            let floored = st.heap.set_floor(end) || end <= st.prog_top;
+            drop(st);
+            if floored {
+                runtime::note_guest_top(end);
+                ok(ctx);
+            } else {
+                ctx.cpu.regs.ebx = limit >> 12;
+                err(ctx, 8);
+            }
+        }
+        _ => {
+            drop(st);
+            log::debug!(
+                "dos: break refused at {pages:#x} pages; at most {:#x}",
+                limit >> 12
+            );
+            ctx.cpu.regs.ebx = limit >> 12;
+            err(ctx, 8);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,8 +972,8 @@ mod tests {
         Context::new(CPU::default(), 0, 1, Memory::leak_new(1 << 20), &[], &[])
     }
 
-    /// int21:30 (get DOS version): 6.20, and DOS/4GW's 'DX' in eax's high word when asked with
-    /// ebx = 'PHAR' (Watcom's startup).
+    /// int21:30 (get DOS version): 6.20 whatever ebx holds. ebx = 'PHAR' (Watcom's startup) asks
+    /// for Phar Lap, which DOS/4GW isn't: no 'DX' in eax's high word (issue 1734).
     #[test]
     fn int21_30_version() {
         let mut c = ctx();
@@ -692,6 +985,7 @@ mod tests {
         c.cpu.regs.eax = 0x3000;
         c.cpu.regs.ebx = 0x5048_4152;
         int21(&mut c);
-        assert_eq!(c.cpu.regs.eax, 0x4458_1406);
+        assert_eq!(c.cpu.regs.eax, 0x1406);
+        assert_eq!(c.cpu.regs.get_bx(), 0);
     }
 }

@@ -1,10 +1,11 @@
 mod callprof;
-pub use interrupt::spin_wait;
+pub use interrupt::{loop_barrier, spin_wait};
 mod code_copy;
 mod codemap;
 mod cold;
 mod coverage;
 mod exe;
+mod fault;
 mod flags;
 mod fpu;
 mod hooks;
@@ -22,6 +23,7 @@ mod rcp_tables;
 mod registers;
 mod segofs;
 mod sse;
+pub mod vga_planar;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
     CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure, set_cov_quantum,
@@ -34,15 +36,54 @@ pub use hooks::{
 /// The interpreter fallback (feature `interp`; without it these do nothing): configuration and
 /// reports, set by the platform layer.
 pub mod interp_api {
+    /// The block hook (JIT spike): only with the interpreter.
+    #[cfg(feature = "interp")]
     pub use crate::interp::{
-        EntryHookFn, ReportFn, add_code_range, interp_enabled, set_enabled, set_entry_hook,
-        set_force, set_force_suspended, set_heap_code, set_log, set_report,
+        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, resume,
+        resumed, set_block_hook, step_instr, translated_at,
+    };
+    pub use crate::interp::{
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
+        set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
+        set_thread_exit_hook, thread_exiting,
     };
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
 pub mod dos;
 pub mod interrupt;
+/// The compiled (JIT) region the thread is running, by its guest address; 0 outside one. While
+/// a region runs, the context's registers are still those it was entered with, so a crash
+/// report names the region (deusex-web issue 2208: a guest-range fault in compiled code). The
+/// JIT's host calls out of a region (its fallbacks and builtins, which sync the registers first)
+/// set it to 0 for their duration (`enter`).
+pub mod jit_region {
+    use std::cell::Cell;
+    thread_local! {
+        static PC: Cell<u32> = const { Cell::new(0) };
+    }
+    #[inline(always)]
+    pub fn set(pc: u32) {
+        PC.with(|c| c.set(pc));
+    }
+    /// Allocates nothing and takes no lock (a signal handler reads it).
+    pub fn get() -> u32 {
+        PC.with(|c| c.get())
+    }
+    /// `set(pc)` until dropped, then the region before it again (also when unwinding).
+    #[must_use]
+    pub struct Enter(u32);
+    impl Drop for Enter {
+        #[inline(always)]
+        fn drop(&mut self) {
+            set(self.0);
+        }
+    }
+    #[inline(always)]
+    pub fn enter(pc: u32) -> Enter {
+        Enter(PC.with(|c| c.replace(pc)))
+    }
+}
 pub use interrupt::max_depth;
 
 pub use exe::{
@@ -50,6 +91,7 @@ pub use exe::{
 };
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
+pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
     FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
@@ -172,14 +214,17 @@ impl Context {
         // The callee's `ret` pops the marker: rsp is then sp + 8.
         let target = sp + 8;
         let mut f = f;
+        let guest = interrupt::guest_run();
         while self.cpu64.regs.rsp != target {
             self.cont_pc = f.1;
             f = f.0(self);
         }
+        drop(guest);
         self.cpu64.regs.rsp = rsp;
     }
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
+        let _guest = interrupt::guest_run();
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;
@@ -203,6 +248,9 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
         self.depth = depth;
+        if interrupt::take_after_return() {
+            interrupt::request();
+        }
         self.indirect32(ret)
     }
 
@@ -249,6 +297,24 @@ pub fn tsc_resync() {
     TSC_LAST.with(|c| c.set((0, c.get().1)));
 }
 
+thread_local! {
+    static YIELDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread let other guest threads run (winapi's gil gave up the turn or the lock): they
+/// may have written any guest memory meanwhile.
+#[inline]
+pub fn note_yield() {
+    YIELDS.set(YIELDS.get().wrapping_add(1));
+}
+
+/// How often this thread has let other guest threads run (`note_yield`): unchanged across a
+/// builtin, no other guest thread ran during it.
+#[inline]
+pub fn yields() -> u64 {
+    YIELDS.get()
+}
+
 pub fn set_tsc_source(f: fn() -> u64) {
     let _ = TSC.set(f);
 }
@@ -285,6 +351,17 @@ pub fn rdtsc() -> u64 {
         c.set((n.wrapping_add(1), t));
         t
     })
+}
+
+/// This thread's rdtsc state (calls since the last clock read, the value returned last): saved
+/// with a replay corpus entry and restored before it runs (winapi replay.rs), so frozen-clock
+/// reads give the values they gave when it was captured.
+pub fn tsc_state() -> (u32, u64) {
+    TSC_LAST.with(|c| c.get())
+}
+
+pub fn set_tsc_state(v: (u32, u64)) {
+    TSC_LAST.with(|c| c.set(v));
 }
 
 /// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.

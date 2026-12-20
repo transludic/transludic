@@ -1,6 +1,8 @@
-//! ws2_32.dll (Winsock 2): no network. WSAStartup is refused (there are no sockets in the
-//! browser), so everything after it meets Winsock as Wine leaves it when WSAStartup never
-//! succeeded: no socket can be created (WSANOTINITIALISED), every socket a program passes is
+//! ws2_32.dll (Winsock 2). Its own WSAStartup is refused (issue 2127: Hitman: Blood Money's online
+//! code relies on it). wsock32's WSAStartup starts a null network (wsock32.rs; issue 2116), and
+//! while it runs the calls Crysis's CryNetwork makes here on its sockets (WSAIoctl, WSASend,
+//! WSARecv, WSASendTo, WSARecvFrom) answer on it. Otherwise everything meets Winsock as Wine leaves
+//! it when WSAStartup never succeeded: no socket can be created (WSANOTINITIALISED), every socket a program passes is
 //! not one (WSAENOTSOCK), name lookups aren't started (WSANOTINITIALISED). Each of those results
 //! was recorded under Wine 12 by deusex-web tools/wineprobe/ws2_32_nostartup.c (its .wine.txt);
 //! the edge tests below check them. Address and byte-order helpers need no network and work.
@@ -16,7 +18,10 @@ const WSAEFAULT: u32 = 10014;
 const WSAEINVAL: u32 = 10022;
 const WSAENOTSOCK: u32 = 10038;
 const WSANOTINITIALISED: u32 = 10093;
-const WSAHOST_NOT_FOUND: i32 = 11001;
+/// ERROR_INVALID_PARAMETER as Winsock names it.
+const WSA_INVALID_PARAMETER: u32 = 87;
+const WSA_WAIT_FAILED: u32 = 0xffff_ffff;
+const WSA_MAXIMUM_WAIT_EVENTS: u32 = 64;
 /// INVALID_SOCKET and SOCKET_ERROR: all ones (sign-extended to 64 bits for x64 code).
 const FAIL: i32 = -1;
 const INADDR_NONE: u32 = !0;
@@ -33,8 +38,8 @@ fn not_a_socket() -> i32 {
     fail_with(WSAENOTSOCK)
 }
 
-/// WSAStartup: WSASYSNOTREADY ("the network subsystem is unavailable"), always: there are no
-/// sockets in the browser. Wine fills the WSADATA and succeeds for any version with a nonzero
+/// WSAStartup: WSASYSNOTREADY ("the network subsystem is unavailable"), always (issue 2127; wsock32's
+/// starts the null network). Wine fills the WSADATA and succeeds for any version with a nonzero
 /// major (WSAVERNOTSUPPORTED for major 0, WSAEFAULT for a NULL WSADATA); here every call is
 /// refused, registered as faked.
 // provenance: wine-informed dlls/ws2_32/socket.c WSAStartup
@@ -48,11 +53,18 @@ pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) ->
     WSASYSNOTREADY
 }
 
-/// WSACleanup with no successful WSAStartup: SOCKET_ERROR, WSANOTINITIALISED.
+/// WSACleanup: ends one of wsock32's null-network startups (0); the last one closes every socket
+/// (as Wine's); with none left, SOCKET_ERROR, WSANOTINITIALISED.
 // provenance: wine-informed dlls/ws2_32/socket.c WSACleanup
-// Wine: dlls/ws2_32/socket.c WSACleanup (num_startup 0)
+// Wine: dlls/ws2_32/socket.c WSACleanup (num_startup: decremented, or 0: WSANOTINITIALISED)
 #[win32_derive::dllexport]
 pub fn WSACleanup(_ctx: &mut Context) -> i32 {
+    if crate::wsock32::end_startup() {
+        if !crate::wsock32::null() {
+            null_net::close_all(_ctx);
+        }
+        return 0;
+    }
     fail_with(WSANOTINITIALISED)
 }
 
@@ -74,7 +86,8 @@ pub fn WSASetLastError(_ctx: &mut Context, iError: i32) {
 // provenance: wine-informed dlls/ws2_32/socket.c WSAIoctl
 // Wine: dlls/ws2_32/socket.c WSAIoctl (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 /// WSAIoctl, ioctlsocket and the other calls on a socket: WSAENOTSOCK, their out-parameters
-/// untouched (Wine 12, never started: tools/wineprobe/ws2_32_nostartup.wine.txt).
+/// untouched (Wine 12, never started: tools/wineprobe/ws2_32_nostartup.wine.txt). While the null
+/// network runs, its sockets answer there (null_net::ioctl).
 #[win32_derive::dllexport]
 pub fn WSAIoctl(
     _ctx: &mut Context,
@@ -88,6 +101,18 @@ pub fn WSAIoctl(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    if crate::wsock32::null() {
+        return null_net::ioctl(
+            _ctx,
+            s,
+            dwIoControlCode,
+            lpvInBuffer,
+            cbInBuffer,
+            lpvOutBuffer,
+            cbOutBuffer,
+            lpcbBytesReturned,
+        );
+    }
     not_a_socket()
 }
 /// socket: INVALID_SOCKET, WSANOTINITIALISED, whatever the family, type and protocol.
@@ -284,18 +309,48 @@ pub fn gethostbyname(_ctx: &mut Context, name: u32) -> u32 {
     crate::kernel32::set_last_error(WSANOTINITIALISED);
     0
 }
+/// getaddrinfo before a successful WSAStartup (always, here): *ppResult NULL, then
+/// WSANOTINITIALISED, returned and as the last error, as Microsoft documents it. Wine starts
+/// with `*info = NULL` too and fails no-name-no-service with WSAHOST_NOT_FOUND, but resolves
+/// names without WSAStartup (refused through faked!). Issue 1104: *ppResult was left unset.
+// provenance: wine-informed dlls/ws2_32/protocol.c getaddrinfo
+// Wine: dlls/ws2_32/protocol.c getaddrinfo (*info = NULL; SetLastError(ret))
 #[win32_derive::dllexport]
 pub fn getaddrinfo(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     pNodeName: u32,
     pServiceName: u32,
     pHints: u32,
     ppResult: u32,
 ) -> i32 {
-    WSAHOST_NOT_FOUND
+    if ppResult != 0 && !crate::guest::write_user(&mut ctx.memory, ppResult, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("getaddrinfo", ppResult);
+    }
+    // Microsoft first: WSANOTINITIALISED before WSAStartup, whatever the arguments (Windows
+    // checks startup first). Wine fails no name and no service with WSAHOST_NOT_FOUND before
+    // anything else, and resolves names without WSAStartup.
+    if pNodeName == 0 && pServiceName == 0 {
+        crate::kernel32::set_last_error(WSANOTINITIALISED);
+        return WSANOTINITIALISED as i32;
+    }
+    crate::faked::faked!(
+        "ws2_32",
+        "getaddrinfo: WSANOTINITIALISED, no name is resolved (Wine resolves without WSAStartup)"
+    );
+    crate::kernel32::set_last_error(WSANOTINITIALISED);
+    WSANOTINITIALISED as i32
 }
+/// freeaddrinfo: getaddrinfo never hands out a list here, so there is nothing to free.
+// Wine: dlls/ws2_32/protocol.c freeaddrinfo (walks and frees the list; NULL is nothing)
 #[win32_derive::dllexport]
-pub fn freeaddrinfo(_ctx: &mut Context, pAddrInfo: u32) {}
+pub fn freeaddrinfo(_ctx: &mut Context, pAddrInfo: u32) {
+    if pAddrInfo != 0 {
+        log::warn!("freeaddrinfo({pAddrInfo:#x}): not a list getaddrinfo made");
+    }
+}
+/// getnameinfo before WSAStartup: WSANOTINITIALISED (Microsoft's documented error), set as the
+/// last error too; no lookup is made (Wine's goes to the host: refused through faked!).
+// Wine: dlls/ws2_32/protocol.c getnameinfo
 #[win32_derive::dllexport]
 pub fn getnameinfo(
     _ctx: &mut Context,
@@ -307,7 +362,12 @@ pub fn getnameinfo(
     ServiceBufferSize: u32,
     Flags: i32,
 ) -> i32 {
-    WSAHOST_NOT_FOUND
+    crate::faked::faked!(
+        "ws2_32",
+        "getnameinfo: WSANOTINITIALISED, no lookup (Wine looks up without WSAStartup)"
+    );
+    crate::kernel32::set_last_error(WSANOTINITIALISED);
+    WSANOTINITIALISED as i32
 }
 
 // The WSAAsync* calls (wsock32 exports them too). Wine answers each request by posting the
@@ -456,9 +516,37 @@ pub fn ordinal116(ctx: &mut Context) -> i32 {
     WSACleanup(ctx)
 }
 
+/// connect (ordinal 4).
+// provenance: wine-informed dlls/ws2_32/socket.c connect
+// Wine: dlls/ws2_32/ws2_32.spec (ordinal 4 is connect)
+#[win32_derive::dllexport]
+pub fn ordinal4(ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    connect(ctx, s, name, namelen)
+}
+
 // Hitman: Blood Money's imports (its online features; WSAStartup failing keeps them off).
+/// WSASocketA: as WSASocketW (Wine converts the protocol info and calls it).
+// provenance: wine-informed dlls/ws2_32/socket.c WSASocketA
+// Wine: dlls/ws2_32/socket.c WSASocketA
 #[win32_derive::dllexport]
 pub fn WSASocketA(
+    ctx: &mut Context,
+    af: i32,
+    ty: i32,
+    protocol: i32,
+    lpProtocolInfo: u32,
+    g: u32,
+    dwFlags: u32,
+) -> i32 {
+    WSASocketW(ctx, af, ty, protocol, lpProtocolInfo, g, dwFlags)
+}
+
+/// WSASocketW: WSAStartup never succeeded, so INVALID_SOCKET with WSANOTINITIALISED, before
+/// any argument is looked at (as socket).
+// provenance: wine-informed dlls/ws2_32/socket.c WSASocketW
+// Wine: dlls/ws2_32/socket.c WSASocketW (num_startup 0: WSANOTINITIALISED, -1)
+#[win32_derive::dllexport]
+pub fn WSASocketW(
     _ctx: &mut Context,
     af: i32,
     ty: i32,
@@ -467,31 +555,114 @@ pub fn WSASocketA(
     g: u32,
     dwFlags: u32,
 ) -> i32 {
-    FAIL
+    fail_with(WSANOTINITIALISED)
 }
+
+/// WSASend: before startup no socket exists, so SOCKET_ERROR with WSAENOTSOCK (checked first,
+/// before the NULL byte count's WSAEFAULT); nothing is written. On the null network: null_net::send.
+// provenance: wine-informed dlls/ws2_32/socket.c WSASend
+// Wine: dlls/ws2_32/socket.c WSASend -> WS2_sendto (is_valid_socket fails: WSAENOTSOCK)
 #[win32_derive::dllexport]
-pub fn WSACreateEvent(_ctx: &mut Context) -> u32 {
-    0 // WSA_INVALID_EVENT
+pub fn WSASend(
+    _ctx: &mut Context,
+    s: u32,
+    lpBuffers: u32,
+    dwBufferCount: u32,
+    lpNumberOfBytesSent: u32,
+    dwFlags: u32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> i32 {
+    if crate::wsock32::null() {
+        return null_net::send(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesSent,
+            lpOverlapped,
+            lpCompletionRoutine,
+        );
+    }
+    not_a_socket()
 }
+
+/// WSARecv: no buffers is WSAEINVAL, checked before the socket; before startup the socket isn't
+/// one: SOCKET_ERROR with WSAENOTSOCK, nothing written. On the null network: null_net::recv.
+// provenance: wine-informed dlls/ws2_32/socket.c WSARecv
+// Wine: dlls/ws2_32/socket.c WSARecv (dwBufferCount 0: WSAEINVAL) -> WS2_recv_base (the
+// device call on a handle that isn't a socket: STATUS_INVALID_HANDLE, mapped to WSAENOTSOCK)
 #[win32_derive::dllexport]
-pub fn WSACloseEvent(_ctx: &mut Context, hEvent: u32) -> bool {
-    true
+pub fn WSARecv(
+    _ctx: &mut Context,
+    s: u32,
+    lpBuffers: u32,
+    dwBufferCount: u32,
+    lpNumberOfBytesRecvd: u32,
+    lpFlags: u32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> i32 {
+    if dwBufferCount == 0 {
+        return fail_with(WSAEINVAL);
+    }
+    if crate::wsock32::null() {
+        return null_net::recv(_ctx, s, dwBufferCount, lpOverlapped, lpCompletionRoutine);
+    }
+    not_a_socket()
 }
+/// WSACreateEvent: a manual-reset event, not signalled (kernel32's), as Wine's.
+// provenance: wine-informed dlls/ws2_32/socket.c WSACreateEvent
+// Wine: dlls/ws2_32/socket.c WSACreateEvent (CreateEventW(NULL, TRUE, FALSE, NULL))
 #[win32_derive::dllexport]
-pub fn WSAResetEvent(_ctx: &mut Context, hEvent: u32) -> bool {
-    true
+pub fn WSACreateEvent(ctx: &mut Context) -> u32 {
+    crate::kernel32::CreateEventW(ctx, crate::Ptr::new(0), true, false, crate::Ptr::new(0)).to_raw()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c WSACloseEvent
+// Wine: dlls/ws2_32/socket.c WSACloseEvent (CloseHandle)
+#[win32_derive::dllexport]
+pub fn WSACloseEvent(ctx: &mut Context, hEvent: u32) -> bool {
+    crate::kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(hEvent))
+}
+// provenance: wine-informed dlls/ws2_32/socket.c WSAResetEvent
+// Wine: dlls/ws2_32/socket.c WSAResetEvent (ResetEvent)
+#[win32_derive::dllexport]
+pub fn WSAResetEvent(ctx: &mut Context, hEvent: u32) -> bool {
+    crate::kernel32::ResetEvent(ctx, crate::HANDLE::from_raw(hEvent))
+}
+/// WSAWaitForMultipleEvents: kernel32's wait on the events (WSA_WAIT_TIMEOUT is WAIT_TIMEOUT),
+/// honouring the timeout; it returned WSA_WAIT_TIMEOUT at once, so wait loops spun.
+// provenance: wine-informed dlls/ws2_32/socket.c WSAWaitForMultipleEvents
+// Wine: dlls/ws2_32/socket.c WSAWaitForMultipleEvents (WaitForMultipleObjectsEx)
 #[win32_derive::dllexport]
 pub fn WSAWaitForMultipleEvents(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     cEvents: u32,
     lphEvents: u32,
     fWaitAll: bool,
     dwTimeout: u32,
     fAlertable: bool,
 ) -> u32 {
-    0x102 // WSA_WAIT_TIMEOUT
+    // No events (an infinite wait never returned) or more than a wait takes (they were cut to
+    // 64): WSA_WAIT_FAILED, WSA_INVALID_PARAMETER, as Wine's WaitForMultipleObjectsEx answers
+    // (our kernel32 doesn't check the count yet: deusex-web issue 1234).
+    if cEvents == 0 || cEvents > WSA_MAXIMUM_WAIT_EVENTS {
+        crate::kernel32::set_last_error(WSA_INVALID_PARAMETER);
+        return WSA_WAIT_FAILED;
+    }
+    crate::kernel32::WaitForMultipleObjectsEx(
+        ctx,
+        cEvents,
+        crate::Ptr::new(lphEvents),
+        fWaitAll,
+        dwTimeout,
+        fAlertable,
+    )
 }
+/// WSAGetOverlappedResult: before startup no socket exists, so no overlapped operation was ever
+/// started on one: FALSE, WSAENOTSOCK. On the null network: the OVERLAPPED's status
+/// (null_net::overlapped_result).
+// Wine: dlls/ws2_32/socket.c WSAGetOverlappedResult
 #[win32_derive::dllexport]
 pub fn WSAGetOverlappedResult(
     _ctx: &mut Context,
@@ -501,8 +672,25 @@ pub fn WSAGetOverlappedResult(
     fWait: bool,
     lpdwFlags: u32,
 ) -> bool {
+    // Wine: no OVERLAPPED is WSA_INVALID_PARAMETER before anything else.
+    if lpOverlapped == 0 {
+        crate::kernel32::set_last_error(WSA_INVALID_PARAMETER);
+        return false;
+    }
+    if crate::wsock32::null() {
+        return null_net::overlapped_result(_ctx, s, lpOverlapped, lpcbTransfer, fWait, lpdwFlags);
+    }
+    not_a_socket();
     false
 }
+/// WSARecvFrom: before startup no socket exists, so `s` isn't one: SOCKET_ERROR, WSAENOTSOCK (Wine's answer for
+/// a handle that isn't a socket; recorded for the other socket calls in ws2_32_nostartup, which
+/// all answer so). Microsoft documents WSANOTINITIALISED before a successful WSAStartup; this
+/// keeps the file's socket calls on one model (Wine's, from the probe) rather than mixing two,
+/// and the move of all of them to Microsoft's is deusex-web issue 1235. On the null network:
+/// null_net::recv.
+// provenance: wine-informed dlls/ws2_32/socket.c WSARecvFrom
+// Wine: dlls/ws2_32/socket.c WSARecvFrom (WSAENOTSOCK for a non-socket handle)
 #[win32_derive::dllexport]
 pub fn WSARecvFrom(
     _ctx: &mut Context,
@@ -516,8 +704,19 @@ pub fn WSARecvFrom(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
-    FAIL
+    if crate::wsock32::null() {
+        if dwBufferCount == 0 {
+            return fail_with(WSAEINVAL);
+        }
+        return null_net::recv(_ctx, s, dwBufferCount, lpOverlapped, lpCompletionRoutine);
+    }
+    not_a_socket()
 }
+/// WSASendTo: before startup no socket exists, so `s` isn't one: SOCKET_ERROR, WSAENOTSOCK (Wine's answer for
+/// a handle that isn't a socket; recorded for the other socket calls in ws2_32_nostartup). On the
+/// null network: null_net::send.
+// provenance: wine-informed dlls/ws2_32/socket.c WSASendTo
+// Wine: dlls/ws2_32/socket.c WSASendTo (WSAENOTSOCK for a non-socket handle)
 #[win32_derive::dllexport]
 pub fn WSASendTo(
     _ctx: &mut Context,
@@ -531,7 +730,18 @@ pub fn WSASendTo(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
-    FAIL
+    if crate::wsock32::null() {
+        return null_net::send(
+            _ctx,
+            s,
+            lpBuffers,
+            dwBufferCount,
+            lpNumberOfBytesSent,
+            lpOverlapped,
+            lpCompletionRoutine,
+        );
+    }
+    not_a_socket()
 }
 
 /// inet_addr: an IPv4 address in dotted form ("a.b.c.d", or "a.b.c" with c a 16-bit part,
@@ -671,12 +881,6 @@ pub fn ordinal15(_ctx: &mut Context, netshort: u32) -> u32 {
     (netshort as u16).swap_bytes() as u32
 }
 
-/// gethostbyaddr (ordinal 51): no host.
-#[win32_derive::dllexport]
-pub fn ordinal51(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("ws2_32!gethostbyaddr", 0u32, a0, a1, a2)
-}
-
 /// WSASetLastError (ordinal 112).
 #[win32_derive::dllexport]
 pub fn ordinal112(ctx: &mut Context, iError: i32) {
@@ -697,13 +901,29 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
     __WSAFDIsSet(ctx, s, set)
 }
 
+// gethostbyaddr, getservbyname, getservbyport: ws2_32/resolve.rs.
+mod resolve;
+
+// The null network's sockets, for wsock32's calls and ws2_32's WSAIoctl, WSASend, WSARecv,
+// WSASendTo, WSARecvFrom and WSAGetOverlappedResult.
+pub(crate) mod null_net;
+pub use resolve::*;
+
+#[cfg(test)]
+#[path = "ws2_32_retro_tests.rs"]
+mod retro_tests;
+
 #[cfg(test)]
 #[path = "ws2_32_tests.rs"]
 mod wine_tests;
 
 #[cfg(test)]
+#[path = "ws2_32_wsa_tests.rs"]
+mod wsa_tests;
+
+#[cfg(test)]
 mod edge_tests {
-    // provenance: wine-data dlls/ws2_32/tests (test_gethostname) (LGPL-2.1-or-later)
+    // provenance: wine-data dlls/ws2_32/tests (test_gethostname)
     /// gethostname: Wine's protocol.c refuses a NULL buffer, a short one and a negative length
     /// with SOCKET_ERROR and WSAEFAULT, leaving the buffer as it was (tests/protocol.c
     /// test_gethostname: NULL, and a length of strlen(name), are WSAEFAULT; strlen + 1 succeeds);

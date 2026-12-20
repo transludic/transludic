@@ -231,6 +231,10 @@ pub(crate) fn stock_font(state: &mut State, i: u32) -> HGDIOBJ {
             .objects
             .add(Object::Font(Box::new(stock_logfont(i))))
             .to_raw();
+        // A system object however it is reached (GetStockObject, or a DC's default font that
+        // SelectObject or GetCurrentObject hands back): DeleteObject keeps it (Wine:
+        // dlls/win32u/gdiobj.c make_gdi_object_system; issue 0999).
+        super::make_stock(HGDIOBJ::from_raw(*slot));
     }
     HGDIOBJ::from_raw(*slot)
 }
@@ -316,6 +320,18 @@ pub(crate) fn font_object(raw: &LogFontW, count: u32, out: u32, ansi: bool) -> (
 
 // --- strings ---------------------------------------------------------------------------------
 
+/// An "A" string's characters converted through the DC font's code page, and that code page.
+// Wine: dlls/gdi32/text.c text_mbtowc (GdiGetCodePage, then MultiByteToWideChar)
+fn text_a(mem: &Memory, hdc: HDC, addr: u32, count: usize) -> (Vec<u32>, u32) {
+    let cp = dc_code_page(hdc);
+    let bytes = guest::bytes(mem, addr, count).unwrap_or_default();
+    let text = crate::kernel32::mb_to_unicode(cp, 0, bytes)
+        .into_iter()
+        .map(u32::from)
+        .collect();
+    (text, cp)
+}
+
 fn read_a(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
     guest::bytes(mem, addr, count)
         .unwrap_or_default()
@@ -330,6 +346,30 @@ fn read_w(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([byte(c, 0), byte(c, 1)]) as u32)
         .collect()
+}
+
+/// The characters of the string at `addr` up to its NUL (not included), at most `max`, read one
+/// at a time: a string near the end of a mapping reads as far as it goes (issue 1011: a fixed
+/// `max`-character read failed whole there, and the string read as empty).
+fn read_upto(mem: &Memory, addr: u32, max: u32, wide: bool) -> Vec<u32> {
+    let unit = if wide { 2u32 } else { 1 };
+    let mut out = Vec::new();
+    for i in 0..max {
+        let at = addr.wrapping_add(i.wrapping_mul(unit));
+        let Some(b) = guest::bytes(mem, at, unit as usize) else {
+            break;
+        };
+        let c = if wide {
+            u32::from(u16::from_le_bytes([byte(b, 0), byte(b, 1)]))
+        } else {
+            u32::from(crate::kernel32::cp1252_to_unicode(byte(b, 0)))
+        };
+        if c == 0 {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A guest string of `len` bytes Windows would fault reading (unmapped): logged, and the caller
@@ -549,6 +589,15 @@ fn set_dc_value(hdc: HDC, invalid: u32, f: impl FnOnce(&mut gdi32::DC) -> u32) -
 // Wine: dlls/gdi32/dc.c SetTextColor (CLR_INVALID for an invalid DC)
 #[win32_derive::dllexport]
 pub fn SetTextColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
+    use super::metafile as mf;
+    let w = mf::color_words(color);
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETTEXTCOLOR, &w),
+        (mf::EMR_SETTEXTCOLOR, &[color]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, CLR_INVALID, |dc| {
         std::mem::replace(&mut dc.text_color, color)
     })
@@ -563,6 +612,15 @@ pub fn GetTextColor(_ctx: &mut Context, hdc: HDC) -> u32 {
 // Wine: dlls/gdi32/dc.c SetBkColor
 #[win32_derive::dllexport]
 pub fn SetBkColor(_ctx: &mut Context, hdc: HDC, color: u32) -> u32 {
+    use super::metafile as mf;
+    let w = mf::color_words(color);
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETBKCOLOR, &w),
+        (mf::EMR_SETBKCOLOR, &[color]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, CLR_INVALID, |dc| {
         std::mem::replace(&mut dc.bk_color, color)
     })
@@ -581,6 +639,15 @@ pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    use super::metafile as mf;
+    let m = mode as u32;
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETBKMODE, &[m as u16]),
+        (mf::EMR_SETBKMODE, &[m]),
+    ) {
+        return r as i32;
+    }
     set_dc_value(hdc, 0, |dc| std::mem::replace(&mut dc.bk_mode, mode) as u32) as i32
 }
 
@@ -593,6 +660,17 @@ pub fn GetBkMode(_ctx: &mut Context, hdc: HDC) -> i32 {
 // Wine: dlls/gdi32/dc.c SetTextAlign (GDI_ERROR for an invalid DC)
 #[win32_derive::dllexport]
 pub fn SetTextAlign(_ctx: &mut Context, hdc: HDC, align: u32) -> u32 {
+    use super::metafile as mf;
+    // Wine: dlls/gdi32/metadc.c METADC_SetTextAlign: metadc_param2(HIWORD, LOWORD), a 5-word
+    // record whose rdParm[0] is the low word.
+    let w = [align as u16, (align >> 16) as u16];
+    if let Some(r) = mf::record_setter(
+        hdc,
+        (mf::META_SETTEXTALIGN, &w),
+        (mf::EMR_SETTEXTALIGN, &[align]),
+    ) {
+        return r;
+    }
     set_dc_value(hdc, GDI_ERROR, |dc| {
         std::mem::replace(&mut dc.text_align, align)
     })
@@ -673,10 +751,12 @@ fn get_text_metrics(ctx: &mut Context, hdc: HDC, out: u32, ansi: bool) -> bool {
     if out == 0 {
         return false;
     }
+    let DcFont::Real(r, _) = &f;
+    let tm = with_realized_charset(r);
     let bytes = if ansi {
-        textmetric_a(f.tm())
+        textmetric_a(&tm)
     } else {
-        textmetric_w(f.tm())
+        textmetric_w(&tm)
     };
     guest::write_bytes(&mut ctx.memory, out, &bytes)
 }
@@ -971,7 +1051,16 @@ pub fn GetTextExtentExPointA(
     ) {
         return false;
     }
-    let text = read_a(&ctx.memory, lpszString, cchString as usize);
+    let (text, _) = text_a(&ctx.memory, hdc, lpszString, cchString as usize);
+    if text.len() != cchString as usize && (lpnFit != 0 || lpnDx != 0) {
+        // Wine copies each double-byte character's extent to both its bytes, and counts the fit
+        // in bytes (WideCharToMultiByte).
+        crate::faked::faked!(
+            kind: "differs",
+            "gdi32",
+            "GetTextExtentExPointA: a double-byte string's lpnFit and lpnDx are per character, not per byte"
+        );
+    }
     text_extent(ctx, hdc, &text, false, nMaxExtent, lpnFit, lpnDx, lpSize)
 }
 
@@ -1041,8 +1130,8 @@ pub fn GetCharWidthW(ctx: &mut Context, hdc: HDC, iFirst: u32, iLast: u32, lpBuf
     GetCharWidth32W(ctx, hdc, iFirst, iLast, lpBuffer)
 }
 
-// Wine: dlls/gdi32/text.c GetCharWidth32A (the bytes first..last through the ANSI code page,
-// get_chars_by_range)
+// Wine: dlls/gdi32/text.c GetCharWidth32A (the bytes first..last through the DC font's code
+// page, get_chars_by_range)
 #[win32_derive::dllexport]
 pub fn GetCharWidth32A(
     ctx: &mut Context,
@@ -1051,12 +1140,9 @@ pub fn GetCharWidth32A(
     iLast: u32,
     lpBuffer: u32,
 ) -> bool {
-    if iLast < iFirst || iLast > 0xff {
+    let Some(chars) = chars_by_range(hdc, iFirst, iLast) else {
         return false;
-    }
-    let chars: Vec<u32> = (iFirst..=iLast)
-        .map(|b| crate::kernel32::cp1252_to_unicode(b as u8) as u32)
-        .collect();
+    };
     char_widths(ctx, hdc, &chars, lpBuffer)
 }
 
@@ -1127,8 +1213,87 @@ pub fn GetGlyphIndicesA(ctx: &mut Context, hdc: HDC, lpstr: u32, c: i32, pgi: u3
     if unreadable_string(&ctx.memory, "GetGlyphIndicesA", lpstr, c.max(0) as usize) {
         return GDI_ERROR;
     }
-    let text = read_a(&ctx.memory, lpstr, c.max(0) as usize);
+    // Wine: dlls/gdi32/text.c GetGlyphIndicesA converts with text_mbtowc, through the DC font's
+    // code page (GdiGetCodePage), not the ANSI one (issue 1651).
+    let bytes = guest::bytes(&ctx.memory, lpstr, c.max(0) as usize).unwrap_or_default();
+    let text: Vec<u32> = crate::kernel32::mb_to_unicode(dc_code_page(hdc), 0, bytes)
+        .into_iter()
+        .map(u32::from)
+        .collect();
     glyph_indices(ctx, hdc, &text, pgi, fl)
+}
+
+/// The charset a font realizes with: the LOGFONT's when the face's code page bits (fsCsb[0])
+/// cover it, else the face's own (ANSI_CHARSET, or SYMBOL_CHARSET for a symbol face). Wine picks
+/// the requested charset when the face supports it (gdi32 font.c test_font_charset: Arial with
+/// RUSSIAN_CHARSET reports RUSSIAN_CHARSET and code page 1251; issue 1651).
+// Wine: dlls/win32u/font.c select_font / freetype.c get_nearest_charset
+fn realized_charset(r: &font::Realized, f: Option<&ttf_parser::Face>) -> u32 {
+    const SYMBOL_CHARSET: u32 = 2;
+    let own = u32::from(r.tm.charset);
+    let want = u32::from(r.lf.charset);
+    if own == SYMBOL_CHARSET || want == SYMBOL_CHARSET {
+        return own;
+    }
+    match CHARSET_INFO.iter().find(|&&(cs, _, _)| cs == want) {
+        Some(&(_, _, bit)) if r.font_signature(f)[4] & bit != 0 => want,
+        _ => own,
+    }
+}
+
+/// The charset `r` realized with (realized_charset), cached on the font (issue 1671: the A text
+/// functions ask on every call). The face is parsed only when the LOGFONT asks for another
+/// charset than the face's own that has code page bits to check: ANSI and DEFAULT fonts, and
+/// symbol ones, never parse it.
+// Wine: dlls/win32u/font.c select_font (font->charset, set once when the font is selected)
+fn charset_of(r: &Realized) -> u32 {
+    const SYMBOL_CHARSET: u8 = 2;
+    *r.charset.get_or_init(|| {
+        let (own, want) = (r.tm.charset, r.lf.charset);
+        if own == want
+            || own == SYMBOL_CHARSET
+            || want == SYMBOL_CHARSET
+            || !CHARSET_INFO.iter().any(|&(cs, _, _)| cs == u32::from(want))
+        {
+            return realized_charset(r, None);
+        }
+        let data = r.data();
+        let face = data
+            .as_deref()
+            .and_then(|d| ttf_parser::Face::parse(d, 0).ok());
+        realized_charset(r, face.as_ref())
+    })
+}
+
+/// The font's TEXTMETRIC with tmCharSet the charset it realized with (charset_of; Wine sets
+/// font->charset in select_font and reports it as tmCharSet).
+// Wine: dlls/win32u/font.c select_font, freetype.c get_nearest_charset
+fn with_realized_charset(r: &Realized) -> TextMetric {
+    let mut tm = r.tm.clone();
+    tm.charset = charset_of(r) as u8;
+    tm
+}
+
+/// The DC font's code page (Wine's dc_attr->font_code_page): its charset's ANSI code page
+/// (CHARSET_INFO), CP_OEMCP for OEM_CHARSET, else CP_ACP (DEFAULT_CHARSET and the made-up
+/// ones); CP_ACP for a DC without a font.
+// Wine: dlls/win32u/font.c update_font_code_page; dlls/gdi32/text.c GdiGetCodePage
+fn dc_code_page(hdc: HDC) -> u32 {
+    const CP_ACP: u32 = 0;
+    const CP_OEMCP: u32 = 1;
+    const OEM_CHARSET: u32 = 255;
+    let Some(DcFont::Real(r, _)) = realize(&mut gdi32::lock(), hdc) else {
+        return CP_ACP;
+    };
+    let charset = charset_of(&r);
+    if let Some(&(_, cp, _)) = CHARSET_INFO.iter().find(|&&(cs, _, _)| cs == charset) {
+        return cp;
+    }
+    if charset == OEM_CHARSET {
+        CP_OEMCP
+    } else {
+        CP_ACP
+    }
 }
 
 /// GLYPHMETRICS: gmBlackBoxX, gmBlackBoxY (UINT), gmptGlyphOrigin (POINT), gmCellIncX,
@@ -1245,8 +1410,8 @@ pub fn GetGlyphOutlineW(
     ret
 }
 
-// Wine: dlls/gdi32/text.c GetGlyphOutlineA (a character, not an index, through the ANSI code
-// page; 1252 has no lead bytes)
+// Wine: dlls/gdi32/text.c GetGlyphOutlineA (a character, not an index, through the DC font's
+// code page, GdiGetCodePage)
 #[win32_derive::dllexport]
 pub fn GetGlyphOutlineA(
     ctx: &mut Context,
@@ -1264,7 +1429,15 @@ pub fn GetGlyphOutlineA(
     let ch = if fuFormat & GGO_GLYPH_INDEX != 0 {
         uChar
     } else {
-        crate::kernel32::cp1252_to_unicode(uChar as u8) as u32
+        // A lead byte in bits 8-15 makes a two-byte character; else the low byte alone.
+        let cp = dc_code_page(hdc);
+        let bytes = if crate::kernel32::is_lead_byte(cp, (uChar >> 8) as u8) {
+            vec![(uChar >> 8) as u8, uChar as u8]
+        } else {
+            vec![uChar as u8]
+        };
+        let w = crate::kernel32::mb_to_unicode(cp, 0, &bytes);
+        u32::from(w.first().copied().unwrap_or(0))
     };
     GetGlyphOutlineW(ctx, hdc, ch, fuFormat, lpgm, cjBuffer, pvBuffer, lpmat2)
 }
@@ -1324,15 +1497,34 @@ fn char_range(first: u32, last: u32) -> Option<Vec<u32>> {
     (last >= first).then(|| (first..=last.min(first.saturating_add(0xffff))).collect())
 }
 
-/// The A functions' ranges: bytes, through the ANSI code page. Wine: dlls/gdi32/text.c
-/// get_chars_by_range (an empty range or a last past 0xff: FALSE).
-fn ansi_range(first: u32, last: u32) -> Option<Vec<u32>> {
-    if last < first || last > 0xff {
+/// The A functions' ranges: first..=last as bytes (a double-byte code page's characters above
+/// 0xff as a lead and a trail byte, all in one lead byte's row; a single-byte one's up to 0xff),
+/// converted through the DC font's code page.
+// Wine: dlls/gdi32/text.c get_chars_by_range (a lone lead byte is 0x1f there: its FIXME)
+fn chars_by_range(hdc: HDC, first: u32, last: u32) -> Option<Vec<u32>> {
+    if last < first {
         return None;
     }
+    let cp = dc_code_page(hdc);
+    let dbcs = matches!(cp, 932 | 936 | 949 | 950 | 1361);
+    if dbcs && (last > 0xffff || (first ^ last) > 0xff) || !dbcs && last > 0xff {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for c in first..=last {
+        if dbcs && c > 0xff {
+            bytes.push((c >> 8) as u8);
+        }
+        if dbcs && c <= 0xff && crate::kernel32::is_lead_byte(cp, c as u8) {
+            bytes.push(0x1f);
+        } else {
+            bytes.push(c as u8);
+        }
+    }
     Some(
-        (first..=last)
-            .map(|b| crate::kernel32::cp1252_to_unicode(b as u8) as u32)
+        crate::kernel32::mb_to_unicode(cp, 0, &bytes)
+            .into_iter()
+            .map(u32::from)
             .collect(),
     )
 }
@@ -1359,7 +1551,7 @@ pub fn GetCharABCWidthsW(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, l
 // Wine: dlls/gdi32/text.c GetCharABCWidthsA
 #[win32_derive::dllexport]
 pub fn GetCharABCWidthsA(ctx: &mut Context, hdc: HDC, wFirst: u32, wLast: u32, lpABC: u32) -> bool {
-    let chars = ansi_range(wFirst, wLast);
+    let chars = chars_by_range(hdc, wFirst, wLast);
     get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, false)
 }
 
@@ -1385,7 +1577,7 @@ pub fn GetCharABCWidthsFloatA(
     iLast: u32,
     lpABC: u32,
 ) -> bool {
-    let chars = ansi_range(iFirst, iLast);
+    let chars = chars_by_range(hdc, iFirst, iLast);
     get_abc(ctx, hdc, chars.as_deref().map(Glyphs::Chars), lpABC, true)
 }
 
@@ -1479,7 +1671,7 @@ pub fn GetCharWidthFloatA(
     iLast: u32,
     pxBuffer: u32,
 ) -> bool {
-    char_widths_float(ctx, hdc, ansi_range(iFirst, iLast), pxBuffer)
+    char_widths_float(ctx, hdc, chars_by_range(hdc, iFirst, iLast), pxBuffer)
 }
 
 /// Wine: dlls/win32u/font.c NtGdiGetFontData, freetype.c freetype_get_font_data: the table's
@@ -1575,8 +1767,7 @@ pub fn GetKerningPairsW(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u3
 }
 
 // Wine: dlls/gdi32/text.c GetKerningPairsA: the pairs whose characters both have a byte in the
-// ANSI code page (not its default character, '?'), as bytes. WideCharToMultiByte's best-fit
-// mappings aren't made here: such a pair is left out.
+// DC font's code page (kerning_pairs_a), as bytes.
 #[win32_derive::dllexport]
 pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u32) -> u32 {
     if nPairs == 0 && lpKernPair != 0 {
@@ -1586,15 +1777,29 @@ pub fn GetKerningPairsA(ctx: &mut Context, hdc: HDC, nPairs: u32, lpKernPair: u3
     let Some(pairs) = kerning_pairs(hdc) else {
         return 0;
     };
-    let byte = |c: u16| font::ansi_byte(c as u32).filter(|&b| b != b'?' as u32);
-    let ansi: Vec<(u16, u16, i32)> = pairs
-        .iter()
-        .filter_map(|&(a, b, k)| Some((byte(a)? as u16, byte(b)? as u16, k)))
-        .collect();
+    let ansi = kerning_pairs_a(dc_code_page(hdc), &pairs);
     if lpKernPair == 0 {
         return ansi.len() as u32;
     }
     write_kerning_pairs(ctx, &ansi, nPairs, lpKernPair)
+}
+
+/// GetKerningPairsA's pairs: those whose characters both convert to one byte in code page `cp`
+/// that isn't its default character ('?'; CP_SYMBOL has none, and fails a character without a
+/// byte), as bytes.
+// Wine: dlls/gdi32/text.c GetKerningPairsA (WideCharToMultiByte into a 1-byte buffer,
+// GetCPInfo's DefaultChar[0])
+pub(super) fn kerning_pairs_a(cp: u32, pairs: &[(u16, u16, i32)]) -> Vec<(u16, u16, i32)> {
+    const CP_SYMBOL: u32 = 42;
+    let default = if cp == CP_SYMBOL { 0 } else { b'?' };
+    let byte = |c: u16| match crate::kernel32::unicode_char_to_mb(cp, c)?.as_slice() {
+        &[b] if b != default => Some(u16::from(b)),
+        _ => None,
+    };
+    pairs
+        .iter()
+        .filter_map(|&(a, b, k)| Some((byte(a)?, byte(b)?, k)))
+        .collect()
 }
 
 const GCP_REORDER: u32 = 0x0002;
@@ -1643,7 +1848,7 @@ fn character_placement(
     text: &[u32],
     results: u32,
     flags: u32,
-    ansi: bool,
+    ansi: Option<u32>,
 ) -> u32 {
     if text.is_empty() {
         return 0;
@@ -1714,10 +1919,10 @@ fn character_placement(
         );
     }
     if r.out_string != 0 {
-        let bytes: Vec<u8> = if ansi {
-            set.iter()
-                .map(|&c| font::ansi_byte(c).map_or(b'?', |b| b as u8))
-                .collect()
+        // Wine: GetCharacterPlacementA converts lpOutString back with the font's code page.
+        let bytes: Vec<u8> = if let Some(cp) = ansi {
+            let units: Vec<u16> = set.iter().map(|&c| c as u16).collect();
+            crate::kernel32::unicode_to_mb(cp, &units)
         } else {
             set.iter().flat_map(|&c| (c as u16).to_le_bytes()).collect()
         };
@@ -1785,7 +1990,7 @@ pub fn GetCharacterPlacementW(
         return 0;
     }
     let text = read_w(&ctx.memory, lpString, nCount.max(0) as usize);
-    character_placement(ctx, hdc, &text, lpResults, dwFlags, false)
+    character_placement(ctx, hdc, &text, lpResults, dwFlags, None)
 }
 
 // Wine: dlls/gdi32/text.c GetCharacterPlacementA (the string through the ANSI code page,
@@ -1805,8 +2010,8 @@ pub fn GetCharacterPlacementA(
     if unreadable_string(&ctx.memory, "GetCharacterPlacementA", lpString, len) {
         return 0;
     }
-    let text = read_a(&ctx.memory, lpString, nCount.max(0) as usize);
-    character_placement(ctx, hdc, &text, lpResults, dwFlags, true)
+    let (text, cp) = text_a(&ctx.memory, hdc, lpString, nCount.max(0) as usize);
+    character_placement(ctx, hdc, &text, lpResults, dwFlags, Some(cp))
 }
 
 // --- font resources --------------------------------------------------------------------------
@@ -1816,15 +2021,9 @@ fn read_str(mem: &Memory, addr: u32, wide: bool) -> Option<String> {
     if addr == 0 {
         return None;
     }
-    let chars = if wide {
-        read_w(mem, addr, 1024)
-    } else {
-        read_a(mem, addr, 1024)
-    };
     Some(
-        chars
+        read_upto(mem, addr, 1024, wide)
             .into_iter()
-            .take_while(|&c| c != 0)
             .map(|c| char::from_u32(c).unwrap_or('\u{fffd}'))
             .collect(),
     )
@@ -1885,14 +2084,12 @@ fn add_font_resource(name: Option<String>, flags: u32) -> i32 {
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return 0;
     };
-    let n = add_font_file_named(&name, flags);
-    if n != 0 {
-        return n;
-    }
+    // A .fot names its TrueType file: that is added. Checked first, so the .fot itself isn't
+    // tried as a font, which logged a false "not added" refusal (issue 1013).
     let Some((target, hidden)) =
         font_resource_file(&name).and_then(|(_, d)| super::fon::fot_target(&d))
     else {
-        return 0;
+        return add_font_file_named(&name, flags);
     };
     let flags = if hidden {
         flags | FR_PRIVATE | FR_NOT_ENUM
@@ -2182,7 +2379,7 @@ pub fn TranslateCharsetInfo(ctx: &mut Context, lpSrc: u32, lpCs: u32, dwFlags: u
 #[win32_derive::dllexport]
 pub fn GetTextCharsetInfo(ctx: &mut Context, hdc: HDC, lpSig: u32, dwFlags: u32) -> u32 {
     let _ = dwFlags;
-    let Some(info) = with_face(hdc, |r, f| (r.tm.charset as u32, r.font_signature(f))) else {
+    let Some(info) = with_face(hdc, |r, f| (charset_of(r), r.font_signature(f))) else {
         return 1; // DEFAULT_CHARSET
     };
     if lpSig != 0 {
@@ -2196,6 +2393,45 @@ pub fn GetTextCharsetInfo(ctx: &mut Context, hdc: HDC, lpSig: u32, dwFlags: u32)
 #[win32_derive::dllexport]
 pub fn GetTextCharset(ctx: &mut Context, hdc: HDC) -> u32 {
     GetTextCharsetInfo(ctx, hdc, 0, 0)
+}
+
+/// GetFontLanguageInfo: the GCP_* features GetCharacterPlacement would use for the DC's font,
+/// read off its FONTSIGNATURE's code-page bits (fsCsb[0]): GCP_DBCS for a CJK code page,
+/// GCP_GLYPHSHAPE for Arabic, GCP_REORDER for Hebrew or Arabic when the DC reads right to left
+/// (TA_RTLREADING), and GCP_USEKERNING when the font has kerning pairs. A bad DC is GCP_ERROR.
+// Wine: dlls/gdi32/text.c GetFontLanguageInfo (its DIACRITIC, GLYPHS, KASHIDA and LIGATE masks
+// are 0: never set). Microsoft's d3dx9_27 imports it.
+#[win32_derive::dllexport]
+pub fn GetFontLanguageInfo(ctx: &mut Context, hdc: HDC) -> u32 {
+    const GCP_DBCS: u32 = 0x0001;
+    const GCP_GLYPHSHAPE: u32 = 0x0010;
+    const TA_RTLREADING: u32 = 0x0100;
+    const FS_HEBREW: u32 = 0x20;
+    const FS_ARABIC: u32 = 0x40;
+    // FS_JISJAPAN, FS_CHINESESIMP, FS_WANSUNG, FS_CHINESETRAD, FS_JOHAB
+    const DBCS_MASK: u32 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x0020_0000;
+    const GCP_ERROR: u32 = 0x8000;
+    // FONTSIGNATURE: fsUsb[4], then fsCsb[2].
+    let Some(sig) = with_face(hdc, |r, f| r.font_signature(f)) else {
+        // Microsoft documents GCP_ERROR when the call fails; Wine reads an uninitialized
+        // FONTSIGNATURE for a bad DC.
+        return GCP_ERROR;
+    };
+    let csb0 = sig.get(4).copied().unwrap_or(0);
+    let mut result = 0;
+    if csb0 & DBCS_MASK != 0 {
+        result |= GCP_DBCS;
+    }
+    if csb0 & FS_ARABIC != 0 {
+        result |= GCP_GLYPHSHAPE;
+    }
+    if GetKerningPairsW(ctx, hdc, 0, 0) != 0 {
+        result |= GCP_USEKERNING;
+    }
+    if GetTextAlign(ctx, hdc) & TA_RTLREADING != 0 && csb0 & (FS_HEBREW | FS_ARABIC) != 0 {
+        result |= GCP_REORDER;
+    }
+    result
 }
 
 // Wine: dlls/win32u/font.c NtGdiGetFontUnicodeRanges, font_GetFontUnicodeRanges: the
@@ -2258,12 +2494,39 @@ struct Canvas<'a, 'm> {
     bmp: &'a Bitmap,
     mem: &'a mut Memory<'m>,
     clip: (i32, i32, i32, i32),
+    /// The DC's clip region (draw_clip.rs), on top of `clip`.
+    region: super::draw_clip::DrawClip,
 }
 
 impl<'a, 'm> Canvas<'a, 'm> {
     fn new(bmp: &'a Bitmap, mem: &'a mut Memory<'m>) -> Self {
-        let clip = (0, 0, bmp.width as i32, bmp.height as i32);
-        Canvas { bmp, mem, clip }
+        // A screen DC's bitmap (GetDC(NULL), CreateDC("DISPLAY")) and a new memory DC's 1x1
+        // default have no pixels: an empty clip, so nothing writes through guest address 0.
+        let clip = if bmp.pixels == 0 {
+            crate::faked::faked!(
+                "gdi32",
+                "text or fill drawn into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+            );
+            (0, 0, 0, 0)
+        } else {
+            (0, 0, bmp.width as i32, bmp.height as i32)
+        };
+        let region = super::draw_clip::DrawClip::none();
+        Canvas {
+            bmp,
+            mem,
+            clip,
+            region,
+        }
+    }
+
+    /// The canvas of `hdc`'s bitmap, clipped to its clip region too. Wine: dibdrv_ExtTextOut
+    /// fills and draws glyphs through get_clipped_rects of the DC's region.
+    fn of_dc(hdc: HDC, bmp: &'a Bitmap, mem: &'a mut Memory<'m>) -> Self {
+        Canvas {
+            region: super::draw_clip::DrawClip::of(hdc),
+            ..Canvas::new(bmp, mem)
+        }
     }
 
     fn row(&self, y: i32) -> u32 {
@@ -2293,7 +2556,7 @@ impl<'a, 'm> Canvas<'a, 'm> {
     /// Blend `rgb` over (x, y) by coverage `cov` (255: replace).
     fn put(&mut self, x: i32, y: i32, rgb: [u8; 3], cov: u8) {
         let (l, t, r, b) = self.clip;
-        if x < l || y < t || x >= r || y >= b || cov == 0 {
+        if x < l || y < t || x >= r || y >= b || cov == 0 || !self.region.contains(x, y) {
             return;
         }
         let rgb = if cov == 255 {
@@ -2399,7 +2662,14 @@ pub(crate) fn dc_bk_mode(hdc: HDC) -> i32 {
     gdi32::lock().dcs.get(hdc).map_or(0, |dc| dc.bk_mode)
 }
 
-pub(crate) fn read_text_a(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
+/// An "A" string through the DC font's code page (user32 DrawTextExA; Wine: GdiGetCodePage).
+pub(crate) fn read_text_a(mem: &Memory, hdc: HDC, addr: u32, count: usize) -> Vec<u32> {
+    text_a(mem, hdc, addr, count).0
+}
+
+/// An "A" string through CP_ACP (user32 TabbedTextOutA, GetTabbedTextExtentA: Wine's
+/// MultiByteToWideChar(CP_ACP)).
+pub(crate) fn read_text_acp(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
     read_a(mem, addr, count)
 }
 
@@ -2416,7 +2686,7 @@ pub(crate) fn draw_text_hline(ctx: &mut Context, hdc: HDC, x0: i32, x1: i32, y: 
     };
     let (rgb, bmp, hwnd) = (colorref_rgb(dc.text_color), dc.bitmap().clone(), dc.hwnd);
     drop(state);
-    Canvas::new(&bmp, &mut ctx.memory)
+    Canvas::of_dc(hdc, &bmp, &mut ctx.memory)
         .fill((x0, y, x1.saturating_add(1), y.saturating_add(1)), rgb);
     if hwnd != 0 {
         WINDOW_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2495,7 +2765,8 @@ pub(crate) fn ext_text_out(
                 dc.pos = crate::POINT { x, y };
             }
         }
-        _ => {
+        0 => {
+            // TA_LEFT.
             if align & TA_UPDATECP != 0 {
                 dc.pos = crate::POINT {
                     x: x.saturating_add(width),
@@ -2503,11 +2774,15 @@ pub(crate) fn ext_text_out(
                 };
             }
         }
+        // (Wine: font.c NtGdiExtTextOutW's switch has no case for the other value, 4: the
+        // point stays and the position doesn't move; issue 1014.)
+        _ => {}
     }
     match align & TA_BASELINE {
         TA_BASELINE => {}
         TA_BOTTOM => y = y.saturating_sub(tm.descent),
-        _ => y = y.saturating_add(tm.ascent),
+        0 => y = y.saturating_add(tm.ascent), // TA_TOP
+        _ => {}                               // (16: no case in Wine's switch either.)
     }
     let (text_rgb, bk_rgb, bk_mode, hwnd) = (
         colorref_rgb(dc.text_color),
@@ -2518,7 +2793,7 @@ pub(crate) fn ext_text_out(
     let bmp = dc.bitmap().clone();
     drop(state);
 
-    let mut canvas = Canvas::new(&bmp, &mut ctx.memory);
+    let mut canvas = Canvas::of_dc(hdc, &bmp, &mut ctx.memory);
     // Wine: win32u/font.c NtGdiExtTextOutW orders the rect (order_rect) before using it.
     let rect = rect.map(|(l, t, r, b)| (l.min(r), t.min(b), l.max(r), t.max(b)));
     let rc = if let Some(rc) = rect.filter(|_| flags & (ETO_OPAQUE | ETO_CLIPPED) != 0) {
@@ -2647,11 +2922,44 @@ pub fn ExtTextOutA(
     if unreadable_string(&ctx.memory, "ExtTextOutA", lpString, c as usize) {
         return false;
     }
-    let text = read_a(&ctx.memory, lpString, c as usize);
+    let (text, cp) = text_a(&ctx.memory, hdc, lpString, c as usize);
     let n = if options & ETO_PDY != 0 { 2 } else { 1 };
-    let dx = (lpDx != 0).then(|| read_ints(&ctx.memory, lpDx, (c as usize).saturating_mul(n)));
+    let dx = (lpDx != 0).then(|| {
+        let dx = read_ints(&ctx.memory, lpDx, (c as usize).saturating_mul(n));
+        if text.len() == c as usize {
+            return dx;
+        }
+        let bytes = guest::bytes(&ctx.memory, lpString, c as usize).unwrap_or_default();
+        fold_dbcs_dx(cp, &bytes, &dx, n)
+    });
     let rect = read_rect(&ctx.memory, lprect);
     ext_text_out(ctx, hdc, x, y, options, rect, &text, dx)
+}
+
+/// ExtTextOutA's lpDx for the converted string: a double-byte character's offset is the sum of
+/// its two bytes' (each pair with ETO_PDY, `n` = 2); a single byte's is its own.
+// Wine: dlls/gdi32/text.c ExtTextOutA (the lpDxW loop)
+pub(super) fn fold_dbcs_dx(cp: u32, bytes: &[u8], dx: &[i32], n: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(dx.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let step = if bytes
+            .get(i)
+            .is_some_and(|&b| crate::kernel32::is_lead_byte(cp, b))
+        {
+            2
+        } else {
+            1
+        };
+        for k in 0..n {
+            let sum = (0..step)
+                .filter_map(|j| dx.get(i.saturating_add(j).saturating_mul(n).saturating_add(k)))
+                .fold(0i32, |a, &v| a.wrapping_add(v));
+            out.push(sum);
+        }
+        i = i.saturating_add(step);
+    }
+    out
 }
 
 // Wine: dlls/gdi32/text.c TextOutW
@@ -2777,10 +3085,11 @@ fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool)
     let Some((rest, names)) = outline_fields(r) else {
         return 0;
     };
+    let realized = with_realized_charset(r);
     let (tm, base) = if ansi {
-        (textmetric_a(&r.tm), OTM_A_SIZE)
+        (textmetric_a(&realized), OTM_A_SIZE)
     } else {
-        (textmetric_w(&r.tm), OTM_W_SIZE)
+        (textmetric_w(&realized), OTM_W_SIZE)
     };
     let encoded: Vec<Vec<u8>> = names
         .iter()
@@ -2865,10 +3174,35 @@ const OBJ_PAL: u32 = 5;
 const OBJ_FONT: u32 = 6;
 const OBJ_BITMAP: u32 = 7;
 const OBJ_MEMDC: u32 = 10;
+const OBJ_EXTPEN: u32 = 11;
 
 // Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
 #[win32_derive::dllexport]
-pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+    // A WMF DC isn't a DC to win32u: NtGdiGetDCObject finds none behind its handle, so every
+    // type is NULL (Wine: dlls/gdi32/objects.c GetCurrentObject; metafile.c 4531-4532).
+    if matches!(
+        super::metafile::meta_kind(hdc),
+        Some(super::metafile::MetaKind::Wmf)
+    ) {
+        return HGDIOBJ::null();
+    }
+    // A new DC's brush (before the lock: GetStockObject takes it).
+    let default_obj = match type_ {
+        OBJ_BRUSH => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH)),
+        // A new DC's pen: the stock BLACK_PEN.
+        OBJ_PEN | OBJ_EXTPEN => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::BLACK_PEN)),
+        _ => HGDIOBJ::null(),
+    };
+    // The selected palette, the stock DEFAULT_PALETTE for a DC that selected none (Wine:
+    // dlls/win32u/dc.c set_initial_dc_state; dlls/gdi32/objects.c GetCurrentObject OBJ_PAL).
+    // (Before the lock: default_palette takes it.)
+    if type_ == OBJ_PAL {
+        if gdi32::lock().dcs.get(hdc).is_none() {
+            return HGDIOBJ::null();
+        }
+        return gdi32::dc_selected_palette(hdc).unwrap_or_else(gdi32::default_palette);
+    }
     let state = &mut *gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return HGDIOBJ::null();
@@ -2883,11 +3217,13 @@ pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
             }
         }
         OBJ_BITMAP => dc.bitmap.0,
-        OBJ_PEN => dc.pen.0,
-        _ => {
-            crate::faked::faked!("gdi32", "GetCurrentObject of a brush or palette: NULL");
-            HGDIOBJ::null()
-        }
+        // Wine: dlls/win32u/gdiobj.c NtGdiGetDCObject: OBJ_EXTPEN is the pen too.
+        OBJ_PEN | OBJ_EXTPEN if dc.pen.0.is_null() => default_obj,
+        OBJ_PEN | OBJ_EXTPEN => dc.pen.0,
+        OBJ_BRUSH if dc.brush.is_null() => default_obj,
+        OBJ_BRUSH => dc.brush,
+        // (OBJ_PAL: above.) Wine: NtGdiGetDCObject's unknown types are NULL.
+        _ => HGDIOBJ::null(),
     }
 }
 
@@ -2896,6 +3232,12 @@ pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
 pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
     let state = gdi32::lock();
     if let Some(dc) = state.dcs.get(h) {
+        // A metafile DC: OBJ_METADC (4) or OBJ_ENHMETADC (12) (Wine: dlls/gdi32/objects.c GetObjectType).
+        match dc.meta.as_deref() {
+            Some(super::metafile::Recorder::Wmf { .. }) => return 4,
+            Some(super::metafile::Recorder::Emf { .. }) => return 12,
+            None => {}
+        }
         // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.)
         return if dc.hwnd == 0 && !dc.display {
             OBJ_MEMDC
@@ -2904,11 +3246,21 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
         };
     }
     match state.objects.get(h) {
+        // Wine: dlls/win32u/pen.c NtGdiExtCreatePen makes NTGDI_OBJ_EXTPEN objects (pen.rs).
+        Some(Object::Pen(_)) if gdi32::is_ext_pen(h) => OBJ_EXTPEN,
         Some(Object::Pen(_)) => OBJ_PEN,
         Some(Object::Brush(_)) => OBJ_BRUSH,
         Some(Object::Palette(_)) => OBJ_PAL,
         Some(Object::Font(_)) => OBJ_FONT,
         Some(Object::Bitmap(_)) => OBJ_BITMAP,
+        Some(Object::Region(_)) => 8, // OBJ_REGION
+        Some(Object::Metafile(m)) => {
+            if m.enhanced {
+                13 // OBJ_ENHMETAFILE
+            } else {
+                9 // OBJ_METAFILE
+            }
+        }
         None => {
             crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
             0
@@ -3025,7 +3377,9 @@ fn enum_entry(
         ..Default::default()
     };
     lf.charset = charset;
-    let r = Realized::new(&lf);
+    // The enumerated face itself, not the one find_face would pick for its family (issue 1009:
+    // a family's bold or italic face was enumerated with the regular face's metrics).
+    let r = Realized::with_face(&lf, face, false, false, font::metrics(face));
     let big = &r.tm;
     let cell_height = big.height;
     let mut tm = big.clone();
@@ -3111,10 +3465,15 @@ fn bitmap_enum_entry(
 ) -> EnumEntry {
     let lf = LogFont {
         height: s.height,
+        weight: face.weight as i32,
+        italic: face.italic as u8,
         face_name: face.family.to_string(),
         ..Default::default()
     };
-    let mut tm = Realized::new(&lf).tm.clone();
+    // This face's strike, not the family's regular face's (issue 1009).
+    let mut tm = Realized::with_face(&lf, face, false, false, font::metrics(face))
+        .tm
+        .clone();
     tm.charset = charset;
     let bold = tm.weight > font::FW_NORMAL as i32;
     let name: Vec<u16> = subst.unwrap_or(family).encode_utf16().collect();
@@ -3146,6 +3505,10 @@ fn bitmap_enum_entry(
         font_type: RASTER_FONTTYPE,
     }
 }
+
+#[cfg(test)]
+#[path = "tests_enum_faces.rs"]
+mod tests_enum_faces;
 
 fn wide_field(s: &str, chars: usize) -> Vec<u8> {
     let mut v: Vec<u8> = s
@@ -3348,10 +3711,9 @@ fn family_logfont(name: Option<String>) -> Result<Option<LogFont>, i32> {
 
 fn read_cstr_w(ctx: &Context, addr: u32) -> Option<String> {
     (addr != 0).then(|| {
-        let chars: Vec<u16> = read_w(&ctx.memory, addr, 64)
+        let chars: Vec<u16> = read_upto(&ctx.memory, addr, 64, true)
             .into_iter()
             .map(|c| c as u16)
-            .take_while(|&c| c != 0)
             .collect();
         String::from_utf16_lossy(&chars)
     })
@@ -3359,9 +3721,8 @@ fn read_cstr_w(ctx: &Context, addr: u32) -> Option<String> {
 
 fn read_cstr_a(ctx: &Context, addr: u32) -> Option<String> {
     (addr != 0).then(|| {
-        read_a(&ctx.memory, addr, 64)
+        read_upto(&ctx.memory, addr, 64, false)
             .into_iter()
-            .take_while(|&c| c != 0)
             .filter_map(char::from_u32)
             .collect()
     })
@@ -3431,7 +3792,10 @@ mod tests {
             pixels: PIXELS,
             bgrx: true,
             masks: MASKS_555,
+            bitfields: false,
             dib: true,
+            foreign_bits: false,
+            pitch: None,
         }
     }
 
@@ -4575,68 +4939,92 @@ mod tests {
         assert_eq!((size & 0xffff, size >> 16), (ext[0] as u32, ext[1] as u32));
     }
 
+    /// A fresh directory made the current one (C:\\ to kernel32), holding copies of the named
+    /// fonts from Wine's dlls/gdi32/tests; for a test in its own process.
+    fn own_font_root(fonts: &[&str]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("theseus-fontroot-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tests = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+        );
+        for f in fonts {
+            std::fs::copy(format!("{tests}{f}"), root.join(f)).unwrap();
+        }
+        std::env::set_current_dir(&root).unwrap();
+        root
+    }
+
     /// Wine's gdi32 font.c test_AddFontMemResource (bad arguments are ERROR_INVALID_PARAMETER;
     /// wine_test.ttf adds one face, enumerated as Wine does) and test_long_names
     /// (AddFontResourceExA by path; the family's name is its first 31 characters;
     /// RemoveFontResourceExA by the same path, once).
     #[test]
     fn font_resources_as_wine() {
-        let mut ctx = context();
-        font::use_wine_fonts();
-        let tests = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
-        );
-        for (ptr, size, count) in [(0, 0, 0), (0, 10, 0), (0, 0, OUT), (0, 10, OUT)] {
-            crate::kernel32::set_last_error(0xdead_beef);
-            assert_eq!(AddFontMemResourceEx(&mut ctx, ptr, size, 0, count), 0);
-            assert_eq!(
-                crate::kernel32::GetLastError(&mut ctx),
-                ERROR_INVALID_PARAMETER
-            );
-        }
-        let data = std::fs::read(format!("{tests}wine_test.ttf")).unwrap();
-        guest::write_bytes(&mut ctx.memory, BUF, &data);
-        ctx.memory.write::<u32>(OUT, 0xdead_beef);
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert_eq!(
-            AddFontMemResourceEx(&mut ctx, BUF, 10, 0, OUT),
-            0,
-            "10 bytes aren't a font"
-        );
-        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdead_beef);
-        assert_eq!(read_ints(&ctx.memory, OUT, 1)[0] as u32, 0xdead_beef);
-        let h = AddFontMemResourceEx(&mut ctx, BUF, data.len() as u32, 0, OUT);
-        assert_ne!(h, 0);
-        assert_eq!(read_ints(&ctx.memory, OUT, 1)[0], 1);
-        assert!(
-            families().iter().any(|(n, _)| n == "wine_test"),
-            "enumerated (todo_wine)"
-        );
-        let hdc = glyph_dc(&mut ctx, "wine_test", 20, 0, false);
-        assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 9);
-        assert_eq!(guest::bytes(&ctx.memory, OUT, 10).unwrap(), b"wine_test\0");
-        assert!(RemoveFontMemResourceEx(&mut ctx, h));
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::font_resources_as_wine"),
+            || {
+                // C:\ is a fresh directory holding copies of Wine's test fonts: a path can't climb
+                // above C:\ (as on Windows), so the fonts are reached inside it.
+                own_font_root(&["wine_longname.ttf"]);
+                let mut ctx = context();
+                font::use_wine_fonts();
+                let tests = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+                );
+                for (ptr, size, count) in [(0, 0, 0), (0, 10, 0), (0, 0, OUT), (0, 10, OUT)] {
+                    crate::kernel32::set_last_error(0xdead_beef);
+                    assert_eq!(AddFontMemResourceEx(&mut ctx, ptr, size, 0, count), 0);
+                    assert_eq!(
+                        crate::kernel32::GetLastError(&mut ctx),
+                        ERROR_INVALID_PARAMETER
+                    );
+                }
+                let data = std::fs::read(format!("{tests}wine_test.ttf")).unwrap();
+                guest::write_bytes(&mut ctx.memory, BUF, &data);
+                ctx.memory.write::<u32>(OUT, 0xdead_beef);
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert_eq!(
+                    AddFontMemResourceEx(&mut ctx, BUF, 10, 0, OUT),
+                    0,
+                    "10 bytes aren't a font"
+                );
+                assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdead_beef);
+                assert_eq!(read_ints(&ctx.memory, OUT, 1)[0] as u32, 0xdead_beef);
+                let h = AddFontMemResourceEx(&mut ctx, BUF, data.len() as u32, 0, OUT);
+                assert_ne!(h, 0);
+                assert_eq!(read_ints(&ctx.memory, OUT, 1)[0], 1);
+                assert!(
+                    families().iter().any(|(n, _)| n == "wine_test"),
+                    "enumerated (todo_wine)"
+                );
+                let hdc = glyph_dc(&mut ctx, "wine_test", 20, 0, false);
+                assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 9);
+                assert_eq!(guest::bytes(&ctx.memory, OUT, 10).unwrap(), b"wine_test\0");
+                assert!(RemoveFontMemResourceEx(&mut ctx, h));
 
-        // A relative path, from the current directory (the crate's).
-        let path = b"..\\..\\..\\wine\\wine-12.0-rc1\\dlls\\gdi32\\tests\\wine_longname.ttf\0";
-        guest::write_bytes(&mut ctx.memory, STR, path);
-        assert_eq!(
-            AddFontResourceExA(&mut ctx, STR, 0x10 /* FR_PRIVATE */, 0),
-            1
+                // A relative path, from the current directory (C:\\).
+                let path = b"wine_longname.ttf\0";
+                guest::write_bytes(&mut ctx.memory, STR, path);
+                assert_eq!(
+                    AddFontResourceExA(&mut ctx, STR, 0x10 /* FR_PRIVATE */, 0),
+                    1
+                );
+                let names: Vec<String> = families().into_iter().map(|(n, _)| n).collect();
+                assert!(
+                    names.iter().any(|n| n == "wine_3_this_is_a_very_long_name"),
+                    "{names:?}"
+                );
+                let hdc = glyph_dc(&mut ctx, "wine_3_this_is_a_very_long_name", 20, 0, false);
+                assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 31);
+                assert!(RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
+                assert!(!RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
+                assert!(!families().iter().any(|(n, _)| n.starts_with("wine_3")));
+                guest::write_bytes(&mut ctx.memory, STR, b"no_such_font.ttf\0");
+                assert_eq!(AddFontResourceA(&mut ctx, STR), 0);
+            },
         );
-        let names: Vec<String> = families().into_iter().map(|(n, _)| n).collect();
-        assert!(
-            names.iter().any(|n| n == "wine_3_this_is_a_very_long_name"),
-            "{names:?}"
-        );
-        let hdc = glyph_dc(&mut ctx, "wine_3_this_is_a_very_long_name", 20, 0, false);
-        assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 31);
-        assert!(RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
-        assert!(!RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
-        assert!(!families().iter().any(|(n, _)| n.starts_with("wine_3")));
-        guest::write_bytes(&mut ctx.memory, STR, b"no_such_font.ttf\0");
-        assert_eq!(AddFontResourceA(&mut ctx, STR), 0);
     }
 
     /// Wine's gdi32 font.c test_text_metrics' NEWTEXTMETRIC checks: tmHeight is
@@ -4766,33 +5154,38 @@ mod tests {
     /// NTM_BOLD and by the weight for synthesised bold.
     #[test]
     fn font_weight_as_wine() {
-        let mut ctx = context();
-        font::use_wine_fonts();
-        let path = b"..\\..\\..\\wine\\wine-12.0-rc1\\dlls\\gdi32\\tests\\wine_heavy.ttf\0";
-        guest::write_bytes(&mut ctx.memory, STR, path);
-        assert_eq!(AddFontResourceExA(&mut ctx, STR, 0, 0), 1);
-        let (_, faces) = families()
-            .into_iter()
-            .find(|(n, _)| n == "wine_heavy")
-            .unwrap();
-        let e = enum_entry("wine_heavy", faces[0], None, 0, None);
-        assert_eq!(e.ntm_flags & (NTM_REGULAR | NTM_BOLD), NTM_REGULAR);
-        assert_eq!(e.tm.weight, 700);
-        let max_width = |ctx: &mut Context, weight: i32| {
-            let name: Vec<u16> = "wine_heavy".encode_utf16().collect();
-            guest::write_bytes(
-                &mut ctx.memory,
-                LF,
-                &logfont_w([90, 0, 0, 0, weight], [0, 0, 0, 1, 0, 0, 0, 0], &name),
-            );
-            let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
-            let f = CreateFontIndirectW(ctx, LF);
-            gdi32::SelectObject(ctx, hdc, f);
-            assert!(GetTextMetricsW(ctx, hdc, OUT));
-            read_ints(&ctx.memory, OUT, 7)[6]
-        };
-        assert_eq!(max_width(&mut ctx, 400), max_width(&mut ctx, 700));
-        assert!(RemoveFontResourceExA(&mut ctx, STR, 0, 0));
+        crate::test_util::in_own_process(concat!(module_path!(), "::font_weight_as_wine"), || {
+            // C:\ is a fresh directory holding copies of Wine's test fonts: a path can't climb
+            // above C:\ (as on Windows), so the fonts are reached inside it.
+            own_font_root(&["wine_heavy.ttf"]);
+            let mut ctx = context();
+            font::use_wine_fonts();
+            let path = b"wine_heavy.ttf\0";
+            guest::write_bytes(&mut ctx.memory, STR, path);
+            assert_eq!(AddFontResourceExA(&mut ctx, STR, 0, 0), 1);
+            let (_, faces) = families()
+                .into_iter()
+                .find(|(n, _)| n == "wine_heavy")
+                .unwrap();
+            let e = enum_entry("wine_heavy", faces[0], None, 0, None);
+            assert_eq!(e.ntm_flags & (NTM_REGULAR | NTM_BOLD), NTM_REGULAR);
+            assert_eq!(e.tm.weight, 700);
+            let max_width = |ctx: &mut Context, weight: i32| {
+                let name: Vec<u16> = "wine_heavy".encode_utf16().collect();
+                guest::write_bytes(
+                    &mut ctx.memory,
+                    LF,
+                    &logfont_w([90, 0, 0, 0, weight], [0, 0, 0, 1, 0, 0, 0, 0], &name),
+                );
+                let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
+                let f = CreateFontIndirectW(ctx, LF);
+                gdi32::SelectObject(ctx, hdc, f);
+                assert!(GetTextMetricsW(ctx, hdc, OUT));
+                read_ints(&ctx.memory, OUT, 7)[6]
+            };
+            assert_eq!(max_width(&mut ctx, 400), max_width(&mut ctx, 700));
+            assert!(RemoveFontResourceExA(&mut ctx, STR, 0, 0));
+        });
     }
 
     /// Wine's gdi32 font.c test_SetTextJustification (MM_TEXT part): breaks share the extra
@@ -4859,92 +5252,92 @@ mod tests {
     /// was added, once for each add; a hidden .fot's file is added FR_PRIVATE.
     #[test]
     fn scalable_font_resource_as_wine() {
-        let mut ctx = context();
-        font::use_wine_fonts();
-        let dir = std::env::temp_dir().join(format!("theseus-fot-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tests = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
-        );
-        std::fs::copy(format!("{tests}wine_vdmx.ttf"), dir.join("wine_vdmx.ttf")).unwrap();
-        // DOS paths to `dir`, relative to the current directory (as the guest sees it).
-        let up = "..\\".repeat(std::env::current_dir().unwrap().components().count() - 1);
-        let dos = |name: &str| {
-            let rel: Vec<String> = dir
-                .components()
-                .skip(1)
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            format!("{up}{}\\{name}", rel.join("\\"))
-        };
-        let (fot, ttf, dpath) = (
-            dos("x.fot"),
-            dos("wine_vdmx.ttf"),
-            dos("").trim_end_matches('\\').to_string(),
-        );
-        const FOT: u32 = 0x5000;
-        const TTF: u32 = 0x5400;
-        const DIR: u32 = 0x5800;
-        const NAME: u32 = 0x5c00;
-        for (at, v) in [(FOT, &fot), (TTF, &ttf), (DIR, &dpath)] {
-            guest::write_bytes(&mut ctx.memory, at, format!("{v}\0").as_bytes());
-        }
-        let installed = || families().iter().any(|(n, _)| n == "wine_vdmx");
-        std::fs::write(dir.join("x.fot"), b"").unwrap();
-        for (file, path) in [(TTF, 0), (TTF, NAME)] {
-            guest::write_bytes(&mut ctx.memory, NAME, b"\0");
-            crate::kernel32::set_last_error(0xdead_beef);
-            assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, file, path));
-            assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
-        }
-        guest::write_bytes(&mut ctx.memory, NAME, b"wine_vdmx.ttf\0");
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
-        assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
-        guest::write_bytes(&mut ctx.memory, NAME, b"random file name\0");
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
-        assert_eq!(
-            crate::kernel32::GetLastError(&mut ctx),
-            ERROR_INVALID_PARAMETER
-        );
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, 0, TTF));
-        assert_eq!(
-            crate::kernel32::GetLastError(&mut ctx),
-            ERROR_INVALID_PARAMETER
-        );
-        std::fs::remove_file(dir.join("x.fot")).unwrap();
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::scalable_font_resource_as_wine"),
+            || {
+                let mut ctx = context();
+                font::use_wine_fonts();
+                // C:\\ is a fresh directory (a path can't climb above C:\\, as on Windows); the font
+                // goes in its "fonts" directory.
+                let root = own_font_root(&[]);
+                let dir = root.join("fonts");
+                std::fs::create_dir_all(&dir).unwrap();
+                let tests = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+                );
+                std::fs::copy(format!("{tests}wine_vdmx.ttf"), dir.join("wine_vdmx.ttf")).unwrap();
+                // DOS paths to `dir`, relative to the current directory (C:\\).
+                let dos = |name: &str| format!("fonts\\{name}");
+                let (fot, ttf, dpath) = (
+                    dos("x.fot"),
+                    dos("wine_vdmx.ttf"),
+                    dos("").trim_end_matches('\\').to_string(),
+                );
+                const FOT: u32 = 0x5000;
+                const TTF: u32 = 0x5400;
+                const DIR: u32 = 0x5800;
+                const NAME: u32 = 0x5c00;
+                for (at, v) in [(FOT, &fot), (TTF, &ttf), (DIR, &dpath)] {
+                    guest::write_bytes(&mut ctx.memory, at, format!("{v}\0").as_bytes());
+                }
+                let installed = || families().iter().any(|(n, _)| n == "wine_vdmx");
+                std::fs::write(dir.join("x.fot"), b"").unwrap();
+                for (file, path) in [(TTF, 0), (TTF, NAME)] {
+                    guest::write_bytes(&mut ctx.memory, NAME, b"\0");
+                    crate::kernel32::set_last_error(0xdead_beef);
+                    assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, file, path));
+                    assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
+                }
+                guest::write_bytes(&mut ctx.memory, NAME, b"wine_vdmx.ttf\0");
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
+                assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
+                guest::write_bytes(&mut ctx.memory, NAME, b"random file name\0");
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
+                assert_eq!(
+                    crate::kernel32::GetLastError(&mut ctx),
+                    ERROR_INVALID_PARAMETER
+                );
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, 0, TTF));
+                assert_eq!(
+                    crate::kernel32::GetLastError(&mut ctx),
+                    ERROR_INVALID_PARAMETER
+                );
+                std::fs::remove_file(dir.join("x.fot")).unwrap();
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
 
-        // A public .fot.
-        assert!(CreateScalableFontResourceA(&mut ctx, 0, FOT, TTF, 0));
-        assert!(!installed());
-        assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
-        assert!(installed());
-        assert!(
-            !RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0),
-            "not matching flags"
-        );
-        assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        assert!(!installed());
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        for _ in 0..5 {
-            assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
-        }
-        for _ in 0..5 {
-            assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        }
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        std::fs::remove_file(dir.join("x.fot")).unwrap();
+                // A public .fot.
+                assert!(CreateScalableFontResourceA(&mut ctx, 0, FOT, TTF, 0));
+                assert!(!installed());
+                assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+                assert!(installed());
+                assert!(
+                    !RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0),
+                    "not matching flags"
+                );
+                assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                assert!(!installed());
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                for _ in 0..5 {
+                    assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+                }
+                for _ in 0..5 {
+                    assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                }
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                std::fs::remove_file(dir.join("x.fot")).unwrap();
 
-        // A hidden one: its file is added FR_PRIVATE (and enumerated, as in Wine: todo_wine).
-        assert!(CreateScalableFontResourceA(&mut ctx, 1, FOT, TTF, 0));
-        assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
-        assert!(RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0));
-        assert!(!installed());
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        std::fs::remove_dir_all(&dir).unwrap();
+                // A hidden one: its file is added FR_PRIVATE (and enumerated, as in Wine: todo_wine).
+                assert!(CreateScalableFontResourceA(&mut ctx, 1, FOT, TTF, 0));
+                assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+                assert!(RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0));
+                assert!(!installed());
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                std::fs::remove_dir_all(&dir).unwrap();
+            },
+        );
     }
 }

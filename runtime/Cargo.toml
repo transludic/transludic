@@ -48,10 +48,20 @@ guest-fold = []
 # init_guest_size), not by a guest-<n> feature; the module's own minimum is then its static data.
 guest-dynamic = []
 null_page_check = []
+# Guest loads acquire and stores release, when aligned (memory.rs ordered_read/ordered_write):
+# x86's TSO for guest threads running in parallel on a weakly ordered host (ARM, wasm on ARM).
+# On wasm, whose atomics are all seq_cst, each is an atomic instruction. A measurement switch
+# (threads/PARALLEL.md), not for shipping as is.
+tso-atomic = []
 # Segment bases for string instructions in protected mode (dos.rs SEG_BASES): only flat DOS
 # programs' extenders hand out selectors with nonzero bases. The dos crate turns it on; off, the
 # bases are a constant 0 and string ops cost what they did before.
 seg-bases = []
+# VGA planar (mode X) memory (vga_planar.rs; issue 1538): Memory::read/write and the bulk string
+# paths send accesses to A0000h-AFFFFh to the four planes while the dos crate has them on. Off by
+# default: a DOS program that draws unchained turns it on in its own workspace; off, every access
+# is what it was.
+vga_planar = []
 serde = ["dep:serde", "dep:ts-rs", "dep:schemars"]
 # 64-bit (x86-64) programs: `Context::cpu64`, `CPU::long_mode` and the 64-bit ops. Off, the
 # runtime's data (Context, statics, TLS) is laid out as a 32-bit-only build's; tc-generated

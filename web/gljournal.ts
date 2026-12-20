@@ -176,11 +176,12 @@ export class GlJournal {
         const o = this.objs.get(this.textures.get(u[a]!) ?? 0);
         if (!o || u[a + 8] === NONE) return;
         const level = u[a + 1]!;
-        const image = o.defs.get(`image ${level}`);
-        // One that covers the whole level replaces the parts before it.
-        if (image && u[a + 2] === 0 && u[a + 3] === 0 && u[a + 4] === image[7] && u[a + 5] === image[8] && o.subs) {
-          o.subs = o.subs.filter(([l, d]) => l !== level || ((this.bytes -= d.byteLength), false));
-        }
+        // It replaces the parts of its level before it that it covers (a region streamed every
+        // frame grew the journal until it overflowed, issue 971); one that covers the whole
+        // level, all of them. (A part's x, y, width and height: words 6-9, after the bind.)
+        const [x, y, w, h] = [u[a + 2]!, u[a + 3]!, u[a + 4]!, u[a + 5]!];
+        const inside = (d: Uint32Array) => d[6]! >= x && d[7]! >= y && d[6]! + d[8]! <= x + w && d[7]! + d[9]! <= y + h;
+        if (o.subs) o.subs = o.subs.filter(([l, d]) => l !== level || !inside(d) || ((this.bytes -= d.byteLength), false));
         const words = new Uint32Array(3 + end - at);
         words.set(tex(u[a]!));
         words.set(u.subarray(at, end), 3);

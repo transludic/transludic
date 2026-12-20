@@ -14,6 +14,7 @@
 
 mod dosapi;
 pub mod flat;
+pub mod guard;
 pub mod services;
 
 use std::{
@@ -24,6 +25,75 @@ use std::{
 use host::SingleThreader;
 use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
+
+/// Set once the run's end was reported (the program's exit, or a panic): the wasm exit's own
+/// panic (flat::exit) and panics after the first aren't new failures.
+static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Report a Rust panic as a failure, once, before it aborts: `host::report("fail")` with kind
+/// "panic", its message and source location (`at`), the JSON winapi's crash.rs reports for a
+/// Windows program. Natively a `THESEUS_FAIL {json}` line on stderr; on the web a message to the
+/// page, which shows it and sends it to telemetry instead of the bare "RuntimeError: unreachable
+/// executed" the abort's trap would leave (issue 1860: a DOS program had no such hook). The hook
+/// before it (the host's: the message on the console) still runs. Installed once.
+pub(crate) fn install_panic_report() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !ENDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                host::report("fail", &panic_json(info));
+            }
+            prev(info);
+        }));
+    });
+}
+
+/// The run's end was reported by other means (the program exited): later panics aren't failures.
+pub(crate) fn note_ended() {
+    ENDED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A panic's failure JSON (`fail_json`) from its payload and location.
+fn panic_json(info: &std::panic::PanicHookInfo) -> String {
+    let payload = info.payload();
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(a panic without a message)");
+    let at = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_default();
+    fail_json(msg, &at)
+}
+
+/// {"kind":"panic","msg":<msg>,"at":<at>}.
+fn fail_json(msg: &str, at: &str) -> String {
+    format!(
+        "{{\"kind\":\"panic\",\"msg\":{},\"at\":{}}}",
+        json_str(msg, 1000),
+        json_str(at, 300)
+    )
+}
+
+/// `s` as a JSON string, at most `max` characters of it.
+fn json_str(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max).saturating_add(2));
+    out.push('"');
+    for c in s.chars().take(max) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// The segment a COM file was observed loaded at in a running DOS environment.
 pub const DOSBOX_SEG: u16 = 0x813;
@@ -75,13 +145,31 @@ impl PSP {
 }
 
 pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
+    load_path(exe, command_line, "S:\\READ.EXE")
+}
+
+/// `load` with the program's DOS path (`C:\PLAYFATE.EXE`), which the environment block ends
+/// with (RBIL INT 21/AH=4Bh: DOS 3+ appends the program's full name). C start-ups take argv[0]
+/// from it, and programs such as LucasArts' SCUMM open their data files by it (issue 1529).
+pub fn load_path(exe: &EXEData, command_line: Option<&str>, exe_path: &str) -> Context {
     host::init();
-    load_image(exe, command_line)
+    #[cfg(not(test))]
+    install_panic_report();
+    load_image_path(exe, command_line, exe_path)
 }
 
 /// `load` after the host's set-up: memory, the IVT and BIOS data, the arena, the environment
 /// and the PSP, the program's image and registers.
 pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
+    load_image_path(exe, command_line, "S:\\READ.EXE")
+}
+
+/// `load_image` with the program's DOS path for the environment block.
+pub(crate) fn load_image_path(
+    exe: &EXEData,
+    command_line: Option<&str>,
+    exe_path: &str,
+) -> Context {
     let mut memory = Memory::leak_new(REAL_MEMORY);
     // programs can write to memory address zero to overwrite the IVT
     memory.null_page = false;
@@ -107,7 +195,7 @@ pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
         b"BLASTER=A220 I5 D1 H5 P330 T6",
         b"",     // list terminator
         b"\x01", // count of following strings
-        b"S:\\READ.EXE",
+        exe_path.as_bytes(),
         //b"UNT.COM\0",  // observed in a running DOS environment's memory, but likely not needed
     ]
     .join(b"\0".as_slice());
@@ -172,6 +260,14 @@ pub(crate) fn with_bios(blocks: &[(u32, runtime::ContFn)]) -> &'static [(u32, ru
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(ctx.cpu.real_mode);
+    // A real-mode program reaches at most 1 MB + 64 KB: accesses past its memory log natively
+    // what traps on the web.
+    guard::install(
+        &ctx.memory,
+        (REAL_MEMORY as u32).saturating_add(0x1_0000),
+        ctx.blocks,
+    );
+    guard::set_regs(&ctx.cpu.regs);
     let exited = state().exited.clone();
     run_loop(ctx, exe.entry_point, true, |_ctx| {
         !exited.load(std::sync::atomic::Ordering::Relaxed)
@@ -188,6 +284,8 @@ pub fn run_loop(
     let mut i = 0;
     while cond(ctx) {
         if allow_interrupts && i % 0x2000 == 0 {
+            // A program spinning on memory only an interrupt changes waits for it (idle.rs).
+            flat::idle::memory_spin(ctx, &mut f);
             // The hardware interrupts that came due (the shared machine's: flat/hw.rs), and
             // the host's input, frames and audio.
             flat::deliver_pending(ctx);
@@ -214,11 +312,16 @@ fn is_bios(v: SegOfs, n: u8) -> bool {
     (v.seg, v.ofs) == flat::bios_vector(n)
 }
 
-/// The BIOS's handler of hardware interrupt `vector`, with the PIC handled by the caller.
+/// The BIOS's handler of hardware interrupt `vector`, with the PIC handled by the caller. The
+/// timer (08h) counts its tick, then calls the user timer tick, int 1Ch, when the program
+/// hooked it (RBIL INT 08, INT 1C; issue 885).
 fn bios_irq_default(ctx: &mut Context, vector: u8) {
     if vector == 0x08 {
-        let t = ctx.memory.read::<u32>(0x46c);
-        ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+        flat::bios_tick(&mut ctx.memory);
+        let user = ivt(&mut ctx.memory).get(0x1c).copied();
+        if let Some(user) = user.filter(|&u| !is_bios(u, 0x1c)) {
+            call_interrupt(ctx, user);
+        }
     }
 }
 
@@ -418,6 +521,7 @@ fn real_bases(ctx: &Context) -> flat::bios::Real {
 /// `int` (it ended).
 pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
     services::note_int(n, ctx.cpu.regs.get_ax());
+    flat::idle::io();
     as_bios(ctx, |ctx| service_body(ctx, n))
 }
 
@@ -477,6 +581,8 @@ fn service_body(ctx: &mut Context, n: u8) -> Option<Cont> {
             // ignore the error; RBIL INT 24).
             0x03 | 0x1b | 0x1c | 0x23 => {}
             0x24 => ctx.cpu.regs.set_al(0),
+            // DOS idle (RBIL INT 28): the program is idle (idle.rs).
+            0x28 => flat::idle::poll(ctx, flat::idle::Poll::Yield),
             // int 20h (RBIL INT 20, the PSP's first bytes): terminate with code 0.
             0x20 => flat::exit(0),
             _ => flat::info_once(format!(
@@ -527,4 +633,20 @@ pub fn exit(_ctx: &mut Context) -> runtime::Cont {
         .exited
         .store(true, std::sync::atomic::Ordering::Relaxed);
     runtime::Cont(Context::return_from_x86, 0)
+}
+
+#[cfg(test)]
+mod panic_report_tests {
+    use super::*;
+
+    /// A panic's report names its message and where it was raised, as JSON the page parses
+    /// (issue 1860: the page only had "RuntimeError: unreachable executed").
+    #[test]
+    fn fail_json_escapes_message_and_location() {
+        assert_eq!(
+            fail_json("mouse \"x\"\n\\3\u{1}", "dos/src/flat/hw.rs:12:5"),
+            "{\"kind\":\"panic\",\"msg\":\"mouse \\\"x\\\"\\n\\\\3\\u0001\",\"at\":\"dos/src/flat/hw.rs:12:5\"}"
+        );
+        assert_eq!(json_str("abcdef", 3), "\"abc\"");
+    }
 }

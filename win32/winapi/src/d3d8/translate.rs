@@ -395,7 +395,6 @@ pub fn d3d8_only_state(state: u32) -> Option<(&'static str, u32)> {
         10 => ("D3DRS_LINEPATTERN", 0),
         30 => ("D3DRS_ZVISIBLE", 0),
         40 => ("D3DRS_EDGEANTIALIAS", 0),
-        47 => ("D3DRS_ZBIAS", 0),
         153 => ("D3DRS_SOFTWAREVERTEXPROCESSING", 0),
         164 => ("D3DRS_PATCHSEGMENTS", 1.0f32.to_bits()),
         _ => return None,

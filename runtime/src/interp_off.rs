@@ -37,6 +37,8 @@ pub type ReportFn = fn(u32, &'static str);
 pub fn set_report(_: ReportFn) {}
 pub type EntryHookFn = fn(&mut Context, u32) -> Option<u32>;
 pub fn set_entry_hook(_: EntryHookFn) {}
+pub fn set_thread_exit_hook(_: fn()) {}
+pub fn thread_exiting() {}
 
 /// tc's translation gap (see interp.rs): without the interpreter, a failure naming the
 /// instruction tc couldn't translate.
@@ -48,4 +50,37 @@ pub fn translation_gap(_: &mut Context, pc: u32, what: &'static str) -> u32 {
         "translation gap at {pc:#x}: {what} (tc couldn't translate it; built without the \
          interpreter fallback, feature `interp`)"
     );
+}
+
+/// Real-mode code (interp/real.rs) needs the interpreter.
+pub trait RealHost {
+    fn int(&mut self, ctx: &mut Context, n: u8) -> bool;
+    /// interp/real.rs's RealHost::host_code, never called here.
+    fn host_code(
+        &mut self,
+        _ctx: &mut Context,
+        _cs: u16,
+        _ip: u16,
+    ) -> Option<Result<(u16, u16), String>> {
+        None
+    }
+    /// interp/real.rs's RealHost::poll, never called here.
+    fn poll(&mut self, _ctx: &mut Context, _ip: u16) {}
+    /// interp/real.rs's RealHost::halt, never called here.
+    fn halt(&mut self, _ctx: &mut Context, _ip: u16) -> bool {
+        false
+    }
+}
+
+pub fn run_real(
+    _: &mut Context,
+    cs: u16,
+    ip: u16,
+    _: (u16, u16),
+    _: &mut dyn RealHost,
+    _: u64,
+) -> Result<u64, String> {
+    Err(format!(
+        "real-mode code at {cs:04x}:{ip:04x}: built without the interpreter (feature `interp`)"
+    ))
 }

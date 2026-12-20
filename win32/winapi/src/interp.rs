@@ -106,9 +106,9 @@ const COLD_REPORT_FRAMES: u64 = 600;
 /// reports the interpreted entries at cold addresses, when there are new ones (configure_cold).
 pub(crate) fn cold_report() {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static FRAMES: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let frame = FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    // The runtime's count (the JIT's difftest window reads it too).
+    let frame = runtime::interrupt::frame_presented();
     if frame % COLD_REPORT_FRAMES != 0 || !runtime::cold_active() {
         return;
     }
@@ -174,6 +174,17 @@ fn register_image(memory: &Memory, name: &str, base: u32, size: u32) {
         log::debug!("interp: {name} code {lo:#x}-{hi:#x}");
         runtime::interp_api::add_code_range(lo, hi, true);
     }
+    if let Ok(mut v) = IMAGE_CODE.lock() {
+        v.extend_from_slice(&ranges);
+    }
+}
+
+/// The modules' executable sections as registered ([lo, hi) guest ranges).
+static IMAGE_CODE: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The modules' executable sections registered so far (the replay corpus opens them read-only).
+pub fn image_code() -> Vec<(u32, u32)> {
+    IMAGE_CODE.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
 fn exec_sections(memory: &Memory, base: u32, size: u32) -> Vec<(u32, u32)> {
@@ -188,18 +199,29 @@ fn exec_sections(memory: &Memory, base: u32, size: u32) -> Vec<(u32, u32)> {
     }
     let count = memory.read::<u16>(pe + 6) as u32;
     let table = pe + 24 + memory.read::<u16>(pe + 20) as u32;
+    // OptionalHeader.SectionAlignment (the same offset in PE32 and PE32+).
+    let section_alignment = memory.read::<u32>(pe.wrapping_add(24 + 32));
     (0..count.min(96))
         .filter_map(|k| {
             let s = table + k * 40;
-            let (vsize, rva, flags) = (
+            let (vsize, rva, raw_size, flags) = (
                 memory.read::<u32>(s + 8),
                 memory.read::<u32>(s + 12),
+                memory.read::<u32>(s.wrapping_add(16)),
                 memory.read::<u32>(s + 36),
             );
-            (flags & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) != 0 && rva < size).then(|| {
-                let lo = base + rva;
-                (lo, lo + vsize.max(1).min(size - rva))
-            })
+            if flags & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE) == 0 || rva >= size {
+                return None;
+            }
+            // Wine: dlls/ntdll/unix/virtual.c map_image_into_view (its protection loop) and
+            // server/mapping.c get_section_sizes: a section is mapped and protected for its
+            // VirtualSize, or its SizeOfRawData when VirtualSize is 0 (Watcom-linked images:
+            // Falldemo.exe, C&C95.EXE, SMACKW32.DLL; issue 2104), rounded to the alignment; the
+            // same size the loaders map it with.
+            let len = exe::pe::section_map_size(vsize, raw_size, section_alignment)
+                .min(u64::from(size.saturating_sub(rva))) as u32;
+            let lo = base + rva;
+            (len != 0).then_some((lo, lo.wrapping_add(len)))
         })
         .collect()
 }
@@ -209,5 +231,54 @@ pub fn note_protection(addr: u32, size: u32, protect: u32) {
     const EXECUTE_ANY: u32 = 0x10 | 0x20 | 0x40 | 0x80;
     if protect & EXECUTE_ANY != 0 && addr != 0 && size != 0 {
         runtime::interp_api::add_code_range(addr, addr.saturating_add(size), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exec_sections;
+
+    /// An image at 0x40_0000 of 0x1_0000 bytes, SectionAlignment 0x1000, with one code
+    /// section per (VirtualAddress, VirtualSize, SizeOfRawData).
+    fn image(sections: &[(u32, u32, u32)]) -> runtime::Memory<'static> {
+        const BASE: u32 = 0x40_0000;
+        let mut m = runtime::Memory::leak_new(0x42_0000);
+        m.null_page = false;
+        m.write::<u16>(BASE, 0x5a4d);
+        m.write::<u32>(BASE + 0x3c, 0x80);
+        let pe = BASE + 0x80;
+        m.write::<u32>(pe, 0x4550);
+        m.write::<u16>(pe + 6, sections.len() as u16);
+        m.write::<u16>(pe + 20, 0xe0);
+        m.write::<u32>(pe + 0x38, 0x1000);
+        let table = pe + 24 + 0xe0;
+        for (k, &(rva, vsize, raw)) in sections.iter().enumerate() {
+            let s = table + k as u32 * 40;
+            m.write::<u32>(s + 8, vsize);
+            m.write::<u32>(s + 12, rva);
+            m.write::<u32>(s + 16, raw);
+            m.write::<u32>(s + 36, 0x6000_0020); // CNT_CODE | MEM_EXECUTE | MEM_READ
+        }
+        m
+    }
+
+    /// Issue 2104: Watcom-linked images (Falldemo.exe, C&C95.EXE, SMACKW32.DLL) leave
+    /// VirtualSize 0; Wine maps and protects such a section by SizeOfRawData (server/mapping.c
+    /// get_section_sizes, ntdll/unix/virtual.c map_image_into_view), rounded to the section
+    /// alignment.
+    #[test]
+    fn zero_virtual_size_uses_raw_size() {
+        let m = image(&[(0x1000, 0, 0x1234), (0x4000, 0x0100, 0x0200)]);
+        assert_eq!(
+            exec_sections(&m, 0x40_0000, 0x1_0000),
+            vec![(0x40_1000, 0x40_3000), (0x40_4000, 0x40_5000)]
+        );
+    }
+
+    /// A section with neither size maps nothing: no code range for it.
+    #[test]
+    fn empty_section_has_no_range() {
+        let m = image(&[(0x1000, 0, 0)]);
+        assert_eq!(exec_sections(&m, 0x40_0000, 0x1_0000), vec![]);
     }
 }

@@ -16,6 +16,8 @@ pub fn DdeInitializeA(
     if pidInst != 0 {
         ctx.memory.write::<u32>(pidInst, 0);
     }
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!("user32", "DdeInitialize: no DDE (DMLERR_SYS_ERROR)");
     DMLERR_SYS_ERROR
 }
 

@@ -1,0 +1,32 @@
+# winapi's small leaf DLLs (the `misc` group: oleaut32, version, dbghelp, comctl32...), split out
+# of win32/winapi so an edit here rebuilds this crate and not the core (deusex-web
+# traces/crate-split-map.md step X1; traces/winsplit/DESIGN.md for the recipe). Users name neither
+# package: they depend on win32/winapi_facade, the `winapi` that re-exports these modules.
+[package]
+name = "winapi_misc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+# The core's crate name, as winapi_d3dx9's: module_path!() stays "winapi::<dll>::...".
+name = "winapi"
+# No doctests: rustdoc would get two crates named `winapi` (E0464), as winapi_d3dx9.
+doctest = false
+
+[dependencies]
+winapi = { path = "../winapi", default-features = false }
+envvar = { workspace = true }
+# version.rs: the resource names of a module image.
+exe = { workspace = true }
+host = { workspace = true }
+log = { workspace = true }
+runtime = { workspace = true }
+win32-derive = { path = "../derive" }
+
+[dev-dependencies]
+# The core's test helpers (test_util, set_modules_for_tests) and its test behaviour switches.
+winapi = { path = "../winapi", default-features = false, features = ["test-util"] }
+
+[features]
+# The core's x64.
+x64 = ["winapi/x64"]

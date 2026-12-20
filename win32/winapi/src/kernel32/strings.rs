@@ -39,11 +39,12 @@ pub fn lstrcpyA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u3
     // Wine: dlls/kernel32/virtual.c lstrcpyA: strcpy under __TRY; a fault is NULL with
     // ERROR_INVALID_PARAMETER.
     // (a NULL source faults in strlen too: the same answer)
-    let bytes = ctx.memory.read_cstr(lpString2.addr).to_vec();
-    if lpString1.addr == 0
-        || lpString2.addr == 0
-        || !crate::guest::write_cstr(&mut ctx.memory, lpString1.addr, &bytes)
-    {
+    // (a source without a terminator before the end of memory faults too: issue 1130)
+    let Some(bytes) = crate::guest::cstr(&ctx.memory, lpString2.addr).map(<[u8]>::to_vec) else {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    if lpString1.addr == 0 || !crate::guest::write_cstr(&mut ctx.memory, lpString1.addr, &bytes) {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
@@ -54,14 +55,16 @@ pub fn lstrcpyA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u3
 pub fn lstrcatA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u32 {
     // Wine: dlls/kernel32/virtual.c lstrcatA: strcat under __TRY; a fault is NULL with
     // ERROR_INVALID_PARAMETER.
-    let dst_len = ctx.memory.read_cstr(lpString1.addr).len() as u32;
-    let bytes = ctx.memory.read_cstr(lpString2.addr).to_vec();
+    // (a NULL or unterminated string faults in strcat: the same answer, issue 1130)
+    let (Some(dst_len), Some(bytes)) = (
+        crate::guest::cstr(&ctx.memory, lpString1.addr).map(|d| d.len() as u32),
+        crate::guest::cstr(&ctx.memory, lpString2.addr).map(<[u8]>::to_vec),
+    ) else {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
     let end = lpString1.addr.checked_add(dst_len);
-    // (a NULL source faults in strcat too: the same answer)
-    if lpString1.addr == 0
-        || lpString2.addr == 0
-        || !end.is_some_and(|end| crate::guest::write_cstr(&mut ctx.memory, end, &bytes))
-    {
+    if !end.is_some_and(|end| crate::guest::write_cstr(&mut ctx.memory, end, &bytes)) {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
@@ -81,19 +84,32 @@ fn read_counted_a(ctx: &Context, addr: u32, count: i32) -> Option<Vec<u8>> {
 // provenance: wine-informed dlls/kernelbase/locale.c get_sort_locale_name
 /// The sort an LCID compares with. Wine: dlls/kernelbase/locale.c get_sort_locale_name, then
 /// get_language_sort: the neutral and default LCIDs, US English and the invariant locale all
-/// use the default sort (Wine's Sorting\Ids has no entry for them). Other locales have sorts
-/// of their own in Wine (or are unknown: ERROR_INVALID_PARAMETER); here they use the default
-/// sort, through the faked registry.
+/// use the default sort (Wine's Sorting\Ids has no entry for them). A locale with a section
+/// of its own in the sort table (ms_sort.rs: Czech, Hungarian, French, German phone book...)
+/// sorts with it; any other compares with the default sort, through the faked registry.
 fn sort_for_lcid(lcid: u32) {
     match lcid {
         // LOCALE_NEUTRAL, _USER_DEFAULT, _SYSTEM_DEFAULT, _CUSTOM_DEFAULT,
         // _CUSTOM_UNSPECIFIED, _CUSTOM_UI_DEFAULT, en-US, LOCALE_INVARIANT
         0 | 0x400 | 0x800 | 0xc00 | 0x1000 | 0x1400 | 0x409 | 0x7f => {}
+        l if has_sort_section(l) => {}
         _ => crate::faked::faked!(
             "kernel32",
-            "CompareString: a locale other than en-US compares with the default sort"
+            "CompareString: a locale with no section of its own in the sort table compares with the default sort"
         ),
     }
+}
+
+/// Whether Microsoft's sort table has a section (exceptions or compressions) for `lcid`'s sort
+/// locale (its LANGID and SORTID bits); without one, Windows sorts the locale with the default
+/// table.
+fn has_sort_section(lcid: u32) -> bool {
+    let locale = lcid & 0x000f_ffff;
+    let t = super::ms_sort_table::table();
+    t.exception
+        .iter()
+        .any(|g| g.lcids.iter().any(|(id, _)| *id == locale))
+        || t.compression.iter().any(|g| g.lcids.contains(&locale))
 }
 
 /// A UTF-16 string of `count` units (or nul-terminated for a negative count, Wine's
@@ -134,12 +150,21 @@ fn cstr_result(ord: std::cmp::Ordering) -> i32 {
     }
 }
 
+/// CompareStringW(locale, NORM_IGNORECASE) on host strings, for user32's sorted controls
+/// (Wine: dlls/user32/listbox.c LISTBOX_lstrcmpiW): <0, 0 or >0 (CSTR_* less 2).
+pub(crate) fn compare_nocase(locale: u32, a: &[u16], b: &[u16]) -> i32 {
+    sort_for_lcid(locale);
+    super::ms_sort::set_locale(locale);
+    compare_string_ex(1, Some(a), Some(b)).wrapping_sub(2)
+}
+
 // provenance: wine-informed dlls/kernelbase/locale.c CompareStringEx
 /// CompareStringEx's work, from its flag check on. Wine: dlls/kernelbase/locale.c
 /// CompareStringEx: unsupported flags are ERROR_INVALID_FLAGS, then NULL strings
-/// ERROR_INVALID_PARAMETER; the strings compare with compare_string (sort.rs).
+/// ERROR_INVALID_PARAMETER; the strings compare in the thread's sort locale (ms_sort.rs
+/// compare).
 fn compare_string_ex(flags: u32, a: Option<&[u16]>, b: Option<&[u16]>) -> i32 {
-    if flags & !super::sort::SUPPORTED_FLAGS != 0 {
+    if super::ms_sort::invalid_flags(flags) {
         super::set_last_error(1004); // ERROR_INVALID_FLAGS
         return 0;
     }
@@ -147,7 +172,7 @@ fn compare_string_ex(flags: u32, a: Option<&[u16]>, b: Option<&[u16]>) -> i32 {
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    cstr_result(super::sort::compare(flags, a, b))
+    cstr_result(super::ms_sort::compare(flags, a, b))
 }
 
 // provenance: wine-informed dlls/kernelbase/locale.c CompareStringA
@@ -168,7 +193,7 @@ pub fn CompareStringA(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    if dwCmpFlags & super::sort::SORT_DIGITSASNUMBERS != 0 {
+    if super::ms_sort::invalid_flags(dwCmpFlags & super::ms_sort::SORT_DIGITSASNUMBERS) {
         super::set_last_error(1004); // ERROR_INVALID_FLAGS
         return 0;
     }
@@ -192,6 +217,7 @@ pub fn CompareStringA(
     }
     let wide = |s: &[u8]| -> Vec<u16> { s.iter().map(|&c| super::cp1252_to_unicode(c)).collect() };
     sort_for_lcid(Locale);
+    super::ms_sort::set_locale(Locale);
     compare_string_ex(dwCmpFlags, Some(&wide(&a)), Some(&wide(&b)))
 }
 
@@ -209,7 +235,8 @@ pub fn CompareStringW(
     cchCount2: i32,
 ) -> i32 {
     sort_for_lcid(Locale);
-    if dwCmpFlags & !super::sort::SUPPORTED_FLAGS != 0 {
+    super::ms_sort::set_locale(Locale);
+    if super::ms_sort::invalid_flags(dwCmpFlags) {
         super::set_last_error(1004); // ERROR_INVALID_FLAGS
         return 0;
     }
@@ -238,7 +265,7 @@ pub fn CompareStringW(
 pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
     lstrcmp_a(
         ctx,
-        NORM_IGNORECASE | super::sort::LOCALE_USE_CP_ACP,
+        NORM_IGNORECASE | super::ms_sort::LOCALE_USE_CP_ACP,
         lpString1,
         lpString2,
     )
@@ -248,7 +275,7 @@ pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i
 /// lstrcmpA. Wine: dlls/kernelbase/string.c lstrcmpA: as lstrcmpiA, with LOCALE_USE_CP_ACP.
 #[win32_derive::dllexport]
 pub fn lstrcmpA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
-    lstrcmp_a(ctx, super::sort::LOCALE_USE_CP_ACP, lpString1, lpString2)
+    lstrcmp_a(ctx, super::ms_sort::LOCALE_USE_CP_ACP, lpString1, lpString2)
 }
 
 // provenance: wine-informed dlls/kernelbase/string.c lstrcmpW

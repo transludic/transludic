@@ -79,6 +79,8 @@ fn title(ctx: &mut Context, s: &[u8]) -> u32 {
 fn console_as_wine() {
     crate::test_util::in_own_process(concat!(module_path!(), "::console_as_wine"), || {
         let mut ctx = crate::test_util::context();
+        // The console's input event lives in kernel32's handle table, as in a running program.
+        crate::kernel32::init_state(0, 0..0);
         let ctx = &mut ctx;
         let stdin = super::super::GetStdHandle(ctx, -10i32 as u32);
         let out = super::super::GetStdHandle(ctx, -11i32 as u32);
@@ -174,6 +176,28 @@ fn console_as_wine() {
         call(ctx, "cursorinfo_101", |c| SetConsoleCursorInfo(c, out, ci));
         let ci = cursor_info(ctx, 100, 1);
         call(ctx, "cursorinfo_100", |c| SetConsoleCursorInfo(c, out, ci));
+        // The size goes to conhost as a short: 0x10019 is 25, 0x10000 is 0 (refused).
+        let ci = cursor_info(ctx, 0x10019, 1);
+        call(ctx, "cursorinfo_wrap25", |c| {
+            SetConsoleCursorInfo(c, out, ci)
+        });
+        {
+            let con = console();
+            let con = con.as_ref().unwrap();
+            assert_eq!(
+                format!(
+                    "size={} visible={}",
+                    con.cursor_size, con.cursor_visible as i32
+                ),
+                probe("getcursorinfo_wrap")
+            );
+        }
+        let ci = cursor_info(ctx, 0x10000, 1);
+        call(ctx, "cursorinfo_wrap0", |c| {
+            SetConsoleCursorInfo(c, out, ci)
+        });
+        let ci = cursor_info(ctx, 100, 1);
+        assert!(SetConsoleCursorInfo(ctx, out, ci));
         {
             let con = console();
             let con = con.as_ref().unwrap();

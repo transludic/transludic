@@ -10,6 +10,8 @@
 use std::sync::LazyLock;
 
 pub mod fs;
+#[cfg(any(target_family = "wasm", test))]
+mod ringpool;
 #[cfg(not(target_family = "wasm"))]
 mod sdl;
 mod single_thread;
@@ -36,6 +38,26 @@ pub fn sleep(duration: std::time::Duration) {
     std::thread::sleep(duration);
     #[cfg(target_family = "wasm")]
     wasm::note_wait(wasm::now_ms() - start);
+}
+
+/// Blocks so far through `waiting` (on every target; the web also counts their time).
+static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Run `f`, a block until another thread does something (a condvar wait), counted as time the
+/// program waited rather than worked, as `sleep` is.
+pub fn waiting<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_family = "wasm")]
+    let start = wasm::now_ms();
+    let r = f();
+    #[cfg(target_family = "wasm")]
+    wasm::note_wait(wasm::now_ms() - start);
+    WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// How many blocks `waiting` has counted (for tests: a wait that blocks is counted as one).
+pub fn waits_counted() -> u64 {
+    WAITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `sleep`, but on the web it ends early when the page has input for the program (natively,
@@ -335,11 +357,17 @@ pub enum Message {
     ViewScroll(i32, i32),
     KeyDown(KeyMessage),
     KeyUp(KeyMessage),
-    /// The page is shown and focused again (web): user32 tells the program it is the active,
-    /// focused application again. A program that went inactive (Halo: on WM_KILLFOCUS,
-    /// WM_ACTIVATEAPP 0, a minimizing WM_SIZE) stops drawing until it hears so, and nothing
-    /// else would say it.
+    /// The host window or page has the focus again (SDL WINDOW_FOCUS_GAINED; web focus or shown
+    /// again) after a Deactivate: user32 tells the program it is the active, focused application
+    /// again, as Windows does when the user switches back to it (WM_ACTIVATEAPP(TRUE),
+    /// WM_NCACTIVATE, WM_ACTIVATE, WM_SETFOCUS). A program that went inactive (Halo: on
+    /// WM_KILLFOCUS, WM_ACTIVATEAPP 0, a minimizing WM_SIZE) stops drawing until it hears so.
+    /// Without a Deactivate before it, nothing changes.
     Activate,
+    /// The host window or page lost the focus (SDL WINDOW_FOCUS_LOST; web blur or hidden):
+    /// user32 tells the program another application took the foreground (WM_NCACTIVATE(FALSE),
+    /// WM_ACTIVATE(WA_INACTIVE), WM_ACTIVATEAPP(FALSE), WM_KILLFOCUS). Issue 1626.
+    Deactivate,
 }
 
 /// A report for test runs (winapi crash.rs): `kind` "fail" (a failure: a JSON object) or
@@ -671,4 +699,28 @@ mod ring_queue_tests {
         let (n, _) = q.queued(false, 0, 0, 5);
         assert!((870..=890).contains(&n), "{n}");
     }
+}
+
+/// Wait while `*word` is `val`, at most `timeout_ns`, or until `word_wake` (web workers:
+/// `memory.atomic.wait32`; without the worker build, return at once). For winapi's parallel-mode
+/// lock (gil.rs plock).
+#[cfg(target_family = "wasm")]
+pub fn word_wait(word: &std::sync::atomic::AtomicU32, val: u32, timeout_ns: i64) {
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_wait32(word.as_ptr() as *mut i32, val as i32, timeout_ns);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    let _ = (word, val, timeout_ns);
+}
+
+/// Wake up to `n` waiters in `word_wait` on `word`.
+#[cfg(target_family = "wasm")]
+pub fn word_wake(word: &std::sync::atomic::AtomicU32, n: u32) {
+    #[cfg(feature = "wasm_worker")]
+    unsafe {
+        std::arch::wasm32::memory_atomic_notify(word.as_ptr() as *mut i32, n);
+    }
+    #[cfg(not(feature = "wasm_worker"))]
+    let _ = (word, n);
 }

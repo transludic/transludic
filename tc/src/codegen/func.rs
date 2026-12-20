@@ -84,6 +84,24 @@ fn call_profile_on() -> bool {
     std::env::var_os("TC_CALL_PROFILE").is_some()
 }
 
+/// Whether a flat DOS function loads ds (mov ds,r/m; pop ds; lds): Watcom's startup points ds
+/// at the environment's selector to scan it (Intel SDM: ds is the default segment of every
+/// access not through esp/ebp), so that function's ds-relative accesses must add the base.
+pub(super) fn loads_ds(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    f.blocks
+        .iter()
+        .filter_map(|a| blocks.get(a).and_then(instrs))
+        .flatten()
+        .any(|i| {
+            let i = &i.iced;
+            i.mnemonic() == Mnemonic::Lds
+                || matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Pop)
+                    && i.op_count() >= 1
+                    && i.op0_kind() == iced_x86::OpKind::Register
+                    && i.op0_register() == iced_x86::Register::DS
+        })
+}
+
 fn instrs(block: &Block) -> Option<&[Instr]> {
     match &block.ty {
         BlockType::Instrs(i) => Some(i),
@@ -102,7 +120,8 @@ pub(super) fn near_target(instr: &iced_x86::Instruction) -> Option<u32> {
 }
 
 /// Intra-procedural successors and direct call targets of a block. `jump_targets` gives the
-/// switch-table targets of indirect jumps, when gather found the table.
+/// switch-table targets of indirect jumps, when gather found the table, and the other targets
+/// of a direct branch the program retargets (State::add_smc_retarget_edges).
 pub(super) fn edges(
     block: &[Instr],
     jump_targets: &HashMap<u32, Vec<u32>>,
@@ -123,8 +142,12 @@ pub(super) fn edges(
         FlowControl::ConditionalBranch => {
             succ.extend(near_target(&last.iced));
             succ.push(next);
+            succ.extend(jump_targets.get(&last.ip.to_addr()).into_iter().flatten());
         }
-        FlowControl::UnconditionalBranch => succ.extend(near_target(&last.iced)),
+        FlowControl::UnconditionalBranch => {
+            succ.extend(near_target(&last.iced));
+            succ.extend(jump_targets.get(&last.ip.to_addr()).into_iter().flatten());
+        }
         FlowControl::IndirectBranch => {
             if let Some(t) = jump_targets.get(&last.ip.to_addr()) {
                 succ.extend(t.iter().copied());
@@ -322,6 +345,43 @@ impl CodeGen<'_> {
         heads.1.contains(&addr)
     }
 
+    /// Whether `addr` heads a loop that gets `runtime::loop_barrier()` (TC_LOOP_BARRIER=1, for
+    /// guest threads in parallel). The barrier makes the loop's guest memory accesses
+    /// happen in memory each time round, and is a safepoint (SuspendThread). Without it LLVM
+    /// keeps guest words in registers across iterations of a loop with no call:
+    /// `for (;;) counter++;` never stored at all, and `while (!stop) n++;` reads `stop` once
+    /// (deusex-web threads/PARALLEL.md, hangs.c counting and suspend).
+    ///
+    /// But any barrier in a loop also stops LLVM unrolling, vectorizing and keeping values in
+    /// registers there (the benchmark's palette loop took 2x as long), so only loops that may
+    /// wait on or be watched by another thread get one:
+    /// - a loop with no exit (it ends only when another thread changes something, if ever);
+    /// - a loop that accesses memory at an absolute address outside the module's read-only
+    ///   sections: the globals threads share as flags and counters;
+    /// - a loop with a call or an interrupt (the barrier costs nothing beside it, and an inlined
+    ///   callee may touch anything);
+    /// - a loop with `pause` (a spin-wait by its own account);
+    /// - a loop of the spin-wait shape (spin_shape: at most SPIN_MAX instructions, no store, not a
+    ///   scan; `while (obj->state == BUSY) {}` through a pointer).
+    ///
+    /// Others, the counted loops over pointers that are most of a game's hot loops, end on their
+    /// own: their stores are in memory when they do, and a SuspendThread waits for the next
+    /// safepoint after. A loop is approximated by its head's address range: from the head to
+    /// the furthest block that jumps back to it.
+    fn needs_barrier(
+        &self,
+        f: &Func,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        addr: u32,
+    ) -> bool {
+        let mut heads = self.barrier_heads.borrow_mut();
+        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
+            *heads = (f.entry, barrier_heads(self.module, f, part, blocks));
+        }
+        heads.1.contains(&addr)
+    }
+
     /// Whether `addr` heads a loop that may wait for another thread with no call in it, and so
     /// gets a spin check (spin_heads): Some(true) for a loop with `pause`.
     fn spin_kind(
@@ -385,8 +445,18 @@ fn jcc_cond(m: Mnemonic) -> Option<String> {
 }
 
 /// Does generated statement text call a Context method that reads or writes the CPU state
-/// behind our back (anything but ctx.memory / ctx.cpu field access)?
+/// behind our back (anything but ctx.memory / ctx.cpu / ctx.cpu64.xmm field access, and
+/// ctx.cpu64.regs field access in 64-bit code)?
+///
+/// The XMM registers (`ctx.cpu64.xmm`) are never held in locals, and nothing else lives
+/// there: SSE text works on them in place while its general registers, flags (comiss's
+/// `&mut ctx.cpu.flags`) and memory are rewritten to the locals like any instruction's
+/// (issue 2288: the sync around every SSE instruction was over a quarter of Crysis's
+/// translated time). 64-bit code keeps rax..r15 (and gs_base) in `Regs64` locals, so its
+/// `ctx.cpu64.regs.<field>` is rewritten like 32-bit code's `ctx.cpu.regs.<field>`
+/// (issue 890: every 64-bit instruction was wrapped in a 16-register spill/reload).
 fn needs_sync(text: &str) -> bool {
+    let long = long_mode();
     let bytes = text.as_bytes();
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut i = 0;
@@ -400,7 +470,11 @@ fn needs_sync(text: &str) -> bool {
         let after = &text[end..];
         // Field accesses on memory and CPU state are rewritten or safe; anything else
         // (a method call, or ctx passed to a helper like `sahf(ctx)`) needs real state.
-        if !(after.starts_with(".memory") || after.starts_with(".cpu.")) {
+        if !(after.starts_with(".memory")
+            || after.starts_with(".cpu.")
+            || after.starts_with(".cpu64.xmm[")
+            || long && after.starts_with(".cpu64.regs."))
+        {
             return true;
         }
     }
@@ -409,7 +483,7 @@ fn needs_sync(text: &str) -> bool {
 
 /// Rewrite block-mode instruction text to operate on the function's local registers/flags
 /// (and MMX registers, when the function keeps them in locals).
-fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
+pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
     let mut text = if mmx {
         text.replace("ctx.cpu.mmx", "mmx")
     } else {
@@ -590,6 +664,122 @@ fn stores_memory(info: &mut iced_x86::InstructionInfoFactory, i: &iced_x86::Inst
                 | iced_x86::OpAccess::ReadWrite
                 | iced_x86::OpAccess::ReadCondWrite
         )
+    })
+}
+
+/// CodeGen::needs_barrier's loop heads in `f`.
+fn barrier_heads(
+    module: &crate::Module,
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> std::collections::HashSet<u32> {
+    // Each loop head and the furthest block that jumps back to it.
+    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
+    for &b in &f.blocks {
+        if let Some(is) = blocks.get(&b).and_then(instrs) {
+            for t in edges(is, &part.jump_targets).0 {
+                if t <= b && f.blocks.contains(&t) {
+                    let e = ends.entry(t).or_insert(b);
+                    *e = (*e).max(b);
+                }
+            }
+        }
+    }
+    let mut set = std::collections::HashSet::new();
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    for (&head, &last) in &ends {
+        let body: Vec<&[Instr]> = f
+            .blocks
+            .range(head..=last)
+            .filter_map(|b| blocks.get(b).and_then(instrs))
+            .collect();
+        let end = body
+            .last()
+            .and_then(|is| is.last())
+            .map_or(last, |i| i.next_ip().to_addr());
+        let inside = |t: u32| t >= head && t < end;
+        let mut exits = false;
+        let mut needs = false;
+        for is in &body {
+            let lastf = is.last().map(|i| i.iced.flow_control());
+            if matches!(
+                lastf,
+                Some(FlowControl::Return | FlowControl::Exception | FlowControl::IndirectBranch)
+            ) || edges(is, &part.jump_targets)
+                .0
+                .into_iter()
+                .any(|t| !inside(t))
+            {
+                exits = true;
+            }
+            for i in is.iter() {
+                let fc = i.iced.flow_control();
+                if matches!(
+                    fc,
+                    FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
+                ) || shared_access(module, &i.iced)
+                    || i.iced.mnemonic() == Mnemonic::Pause
+                {
+                    needs = true;
+                }
+            }
+        }
+        // The spin-wait shape (spin_shape: a few instructions that only read, and not a scan;
+        // `while (obj->state == BUSY) {}` through a pointer): LLVM may read the flag once.
+        let flat: Vec<&iced_x86::Instruction> = body
+            .iter()
+            .flat_map(|is| is.iter())
+            .map(|i| &i.iced)
+            .collect();
+        if spin_shape(&mut info, &flat) {
+            needs = true;
+        }
+        if needs || !exits {
+            set.insert(head);
+        }
+    }
+    set
+}
+
+/// A memory operand at a fixed address that may be shared: not `fs:`'s thread block, not
+/// `lea`, and not in the module's read-only sections (x87 code's float constants).
+fn shared_access(module: &crate::Module, i: &iced_x86::Instruction) -> bool {
+    if i.mnemonic() == Mnemonic::Lea
+        || matches!(
+            i.memory_segment(),
+            iced_x86::Register::FS | iced_x86::Register::GS
+        )
+        || !(0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+        || i.memory_base() != iced_x86::Register::None
+        || i.memory_index() != iced_x86::Register::None
+    {
+        return false;
+    }
+    let crate::Module::Windows(m) = module else {
+        return true;
+    };
+    let at = i.memory_displacement32();
+    let in_image = at.wrapping_sub(m.image_base) < m.image_size;
+    !in_image || m.writable.iter().any(|r| r.contains(&at))
+}
+
+/// TC_LOOP_BARRIER: a compiler barrier at every loop head (see gen_block), which guest threads
+/// in parallel need so a spin on guest memory rereads it. =1 on, =0 off; unset, it follows an
+/// explicit TC_ATOMICS=1 (as before the TC_ATOMICS default) and is otherwise off: the barrier
+/// keeps LLVM from vectorizing heap-touching loops (PARALLEL.md, the cost of ordered plain
+/// accesses: pal_span 24x slower without vectorization), and no Turn-mode A/B has measured it
+/// yet (issue 2011 review). A module without barriers never notes atomic locks (gen_init).
+pub(crate) fn loop_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::LOOP_BARRIER_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => std::env::var("TC_ATOMICS").as_deref() == Ok("1"),
     })
 }
 
@@ -1157,30 +1347,117 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
 
 /// Per-function codegen settings.
 /// Flat DOS: the functions that read flags at their entry (see flaglive::CallFlags): those that
-/// do themselves, then those that call one of them first, until nothing changes.
-pub fn find_flag_readers(part: &Partition, blocks: &HashMap<u32, Block>) {
-    use super::flaglive::{CALL_FLAGS, CallFlags};
-    let mut readers = std::collections::HashSet::new();
+/// do themselves, then those that call one of them first; and the functions whose callers
+/// read the flags they return (their ret keeps the flags live, issue 880); until nothing
+/// changes.
+pub fn find_flag_readers(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+) {
+    let mode = flag_modes(part, blocks, taken);
+    *super::flaglive::CALL_FLAGS
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+/// find_flag_readers' fixpoint, without setting CALL_FLAGS. `taken`: the code addresses the
+/// program stores (an LE's fixups to code): the callees a call through a pointer may reach.
+pub fn flag_modes(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+) -> super::flaglive::CallFlags {
+    use super::flaglive::CallFlags;
+    use std::collections::HashSet;
+    // A function that hands its flags back hands back those of the functions it tail-jumps
+    // to (their ret is its ret); through a jump with no known target, those of any function
+    // whose address is taken, as for a call through a pointer.
+    let exits: HashMap<u32, (Vec<u32>, bool)> = part
+        .funcs
+        .iter()
+        .map(|f| {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            (f.entry, super::flaglive::exits(&cfg))
+        })
+        .collect();
+    // The functions a taken address belongs to (a block or chunk of one counts as it).
+    let taken_funcs: HashSet<u32> = taken
+        .iter()
+        .filter_map(|t| part.owner.get(t))
+        .map(|&o| part.split.get(&o).copied().unwrap_or(o))
+        .collect();
+    let mut readers = HashSet::new();
+    let mut returners: HashSet<u32> = HashSet::new();
     loop {
-        *CALL_FLAGS.lock().unwrap() = CallFlags::Readers(readers.clone());
-        let next: std::collections::HashSet<u32> = part
-            .funcs
-            .iter()
-            .filter(|f| {
-                flags_live_in(f, part, blocks)
-                    .get(&f.entry)
-                    .copied()
-                    .unwrap_or(1)
-                    != 0
-            })
-            .map(|f| f.entry)
-            .collect();
-        if next == readers {
-            break;
+        let mode = CallFlags::Readers {
+            entry: readers.clone(),
+            ret: returners.clone(),
+        };
+        let mut next = HashSet::new();
+        let mut consumed = HashSet::new();
+        let mut indirect = false;
+        for f in &part.funcs {
+            let (live, c, ind) = flags_live_in_calls(f, part, blocks, &mode);
+            if live.get(&f.entry).copied().unwrap_or(1) != 0 {
+                next.insert(f.entry);
+            }
+            consumed.extend(c);
+            indirect |= ind;
+        }
+        // Close over chunks split from a returning function (they return for it), the
+        // functions a returning one tail-jumps to, and, once flags are live after a call or
+        // jump through a pointer, every function whose address is taken (issue 880).
+        let mut work: Vec<u32> = consumed.iter().copied().collect();
+        let mut taken_added = false;
+        loop {
+            if indirect && !taken_added {
+                taken_added = true;
+                work.extend(taken_funcs.iter().copied().filter(|&f| consumed.insert(f)));
+            }
+            let Some(f) = work.pop() else {
+                break;
+            };
+            let chunks = part
+                .split
+                .iter()
+                .filter(|&(_, &parent)| parent == f)
+                .map(|(&c, _)| c);
+            let (targets, unknown) = exits.get(&f).cloned().unwrap_or_default();
+            indirect |= unknown;
+            let owners = targets
+                .into_iter()
+                .map(|t| part.owner.get(&t).copied().unwrap_or(t));
+            for g in chunks.chain(owners).collect::<Vec<_>>() {
+                if consumed.insert(g) {
+                    work.push(g);
+                }
+            }
+        }
+        if next == readers && consumed == returners {
+            log::info!(
+                "flags: {} functions read flags at entry, {} hand them back at ret",
+                readers.len(),
+                returners.len()
+            );
+            return mode;
         }
         readers = next;
+        returners = consumed;
     }
-    log::info!("flags: {} functions read flags at entry", readers.len());
+}
+
+/// flaglive::live_in_calls of one function (TC_FLAGS_LIVE=0: everything live).
+pub fn flags_live_in_calls(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    mode: &super::flaglive::CallFlags,
+) -> (HashMap<u32, u32>, std::collections::HashSet<u32>, bool) {
+    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
+        return (HashMap::new(), Default::default(), false);
+    }
+    super::flaglive::live_in_calls(&Cfg::new(f, blocks, &part.jump_targets), mode)
 }
 
 fn flags_live_in(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u32> {
@@ -1393,6 +1670,49 @@ impl<'a> CodeGen<'a> {
         )
     }
 
+    /// Function mode's divide-error path (see math.rs codegen_divide): all of the function's
+    /// state to ctx, as for a translation gap, for the handler to see and change; then either
+    /// the division completes truncated (no handler: nothing changed), the code carries on
+    /// after the instruction with the state the handler left, or it leaves for where the
+    /// handler resumed. Lifted frame slots are written through (frame.rs); a handler that
+    /// writes the faulting function's locals isn't covered.
+    pub(super) fn func_divide_error(
+        &self,
+        mode: &FnMode,
+        ip: u32,
+        next: u32,
+        trunc: &str,
+    ) -> String {
+        let (mut pre, mut back, mut fpu_back) = (String::new(), String::new(), String::new());
+        if let Some(d) = self.fpu_depth.get() {
+            pre.push_str(&Self::fpu_to_ctx(d));
+            pre.push(' ');
+            fpu_back = Self::fpu_from_ctx(d);
+        }
+        if mode.fpu.is_some() {
+            pre.push_str("ctx.cpu.fpu.cc = fcc; ");
+            back.push_str("fcc = ctx.cpu.fpu.cc; ");
+        }
+        let reload = if long_mode() {
+            "regs.reload64(&ctx.cpu64.regs);"
+        } else {
+            "regs.reload(&ctx.cpu.regs);"
+        };
+        let mmx = if mode.mmx {
+            " mmx.reload(&ctx.cpu.mmx);"
+        } else {
+            ""
+        };
+        format!(
+            "{pre}{} ctx.cpu.flags = flags.to_flags(); \
+             match ctx.divide_error({ip:#x}, {next:#x}, y == 0) {{ \
+             None => {{ {fpu_back} {trunc}(x, y) }} \
+             Some(to) if to == {next:#x} => {{ {reload}{mmx} flags = LFlags::from_flags(ctx.cpu.flags); {fpu_back} {back}break 'de }} \
+             Some(to) => {{ ctx.unwinding = true; return to; }} }}",
+            self.spill_full(mode)
+        )
+    }
+
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
@@ -1439,7 +1759,9 @@ impl<'a> CodeGen<'a> {
             ),
             None => {
                 log::warn!("function-mode jump to unknown block {t:08x}");
-                format!("{spill} return ctx.dispatch({t:#x});")
+                // The flags too: the code there may read them (SSHOCK.EXE's divide-error
+                // handler jumps to an instruction it writes, then branches on its own flags).
+                format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
             }
         }
     }
@@ -1511,8 +1833,11 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let text = self.buf.split_off(start);
-        self.buf
-            .push_str(&localize(&text, mode.mmx, mode.fpu.is_some()));
+        let text = localize(&text, mode.mmx, mode.fpu.is_some());
+        let text = super::math::expand_divide_errors(&text, |ip, next, trunc| {
+            self.func_divide_error(mode, ip, next, trunc)
+        });
+        self.buf.push_str(&text);
         let check = self.frame_store_check(&instr.iced);
         self.buf.push_str(&check);
     }
@@ -1521,7 +1846,7 @@ impl<'a> CodeGen<'a> {
     /// flags (SF == OF) LLVM computes the sign and the overflow of a - b, six instructions
     /// where one compare does. The flags are still set for anyone else reading them.
     /// TC_CMP=check evaluates both and checks they agree (runtime::check_cmp).
-    fn cmp_cond(&self, body: &[Instr], jcc: &Instr) -> Option<String> {
+    pub(super) fn cmp_cond(&self, body: &[Instr], jcc: &Instr) -> Option<String> {
         let m = jcc.iced.mnemonic();
         let op = match m {
             Mnemonic::Jl => "<",
@@ -1530,12 +1855,25 @@ impl<'a> CodeGen<'a> {
             Mnemonic::Jle => "<=",
             _ => return None,
         };
-        let cmp = &body.last()?.iced;
-        if cmp.mnemonic() != Mnemonic::Cmp {
+        let last = body.last()?;
+        // A compare the program may rewrite (smc.rs) isn't the one to regenerate.
+        if super::smc::in_site(last.iced.ip32()) {
+            return None;
+        }
+        let cmp = &last.iced;
+        // A cmp that became a translation gap has no operands to compare (issue 881).
+        if cmp.mnemonic() != Mnemonic::Cmp || self.last_gap == Some(last.ip.to_addr()) {
             return None;
         }
         let size = super::op_size(cmp, 0);
-        let (a, b) = (self.get_op(cmp, 0), self.get_op(cmp, 1));
+        // The operands translated with the cmp; should one still be a codegen gap, fall back to
+        // the flags rather than unwind out of the translation.
+        let outer = CATCHING.with(|c| c.replace(true));
+        let ops = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.get_op(cmp, 0), self.get_op(cmp, 1))
+        }));
+        CATCHING.with(|c| c.set(outer));
+        let (a, b) = ops.ok()?;
         let mut cond = format!("((({a}) as i{size}) {op} (({b}) as i{size}))")
             .replace("ctx.memory.", "mem.")
             .replace("ctx.cpu64.regs", "regs")
@@ -1683,6 +2021,13 @@ impl<'a> CodeGen<'a> {
             let mark = cov.mark(addr);
             self.line(mark);
         }
+        if loop_barriers()
+            && !self.module.is_flat_dos()
+            && self.needs_barrier(f, part, blocks, addr)
+        {
+            // Guest threads in parallel (TC_LOOP_BARRIER=1): see barrier_heads.
+            self.line("runtime::loop_barrier();");
+        }
         if self.module.is_flat_dos() && self.is_loop_head(f, part, blocks, addr) {
             // Flat DOS programs busy-wait on what their interrupt handlers change (the timer
             // tick, the keyboard state) in loops without calls, where runtime interrupts can't
@@ -1719,7 +2064,31 @@ impl<'a> CodeGen<'a> {
                 None => {}
             }
         }
-        for instr in body {
+        let mut skip = 0;
+        for (k, instr) in body.iter().enumerate() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            // Instructions the program rewrites (smc.rs). The interpreter's exit is appended
+            // as is: localize would rewrite its spill to ctx.
+            match self.smc_emit(body, k) {
+                super::smc::SiteEmit::None => {}
+                super::smc::SiteEmit::Check(site) => {
+                    let what = Self::smc_what(site);
+                    // Resume at this instruction (a jump may enter a site in its middle).
+                    let exit = format!("{};", self.gap_exit(mode, instr.iced.ip32(), &what));
+                    self.gen_smc_check(site, instr.iced.ip32(), &exit, "mem");
+                }
+                super::smc::SiteEmit::Full(site, n) => {
+                    let what = Self::smc_what(site);
+                    let exit = format!("{};", self.gap_exit(mode, site.start, &what));
+                    let mut emit = |cg: &mut Self, i: &Instr| cg.gen_func_instr(i, mode);
+                    self.gen_smc_site(site, &body[k..k + n], &mut emit, &exit, "mem");
+                    skip = n - 1;
+                    continue;
+                }
+            }
             self.gen_func_instr(instr, mode);
         }
         if !is_terminator {
@@ -1728,22 +2097,80 @@ impl<'a> CodeGen<'a> {
             self.line(close);
             return;
         }
+        // A rewritten terminator (a jcc patched into jmp, a branch's displacement, ret's count;
+        // issues 1764/1765): its bytes are checked as block mode checks them, the interpreter
+        // running it otherwise. A site that starts in `body` was checked there (None here).
+        // A site that is only this branch, with variants that retarget it (another
+        // displacement: Thief II's span loop), is checked below, once its condition is known.
+        let mut retargets = None;
+        match self.smc_emit(instrs, instrs.len() - 1) {
+            super::smc::SiteEmit::None => {}
+            super::smc::SiteEmit::Check(site) | super::smc::SiteEmit::Full(site, _) => {
+                let what = Self::smc_what(site);
+                let exit = format!("{};", self.gap_exit(mode, last.iced.ip32(), &what));
+                let alts = self.smc_retargets(site, last.iced.ip32(), "mem");
+                if alts.is_empty() {
+                    self.gen_smc_check(site, last.iced.ip32(), &exit, "mem");
+                } else {
+                    retargets = Some((site, alts, exit));
+                }
+            }
+        }
         self.line(format!("// {} {}", last.ip, last.iced));
         let c = if long_mode() { "rcx" } else { "ecx" };
+        // The count register is the address size's (Intel SDM vol. 2A, LOOP/LOOPcc): with a 0x67
+        // prefix in 32-bit code, CX alone, ECX's high word untouched (deusex-web issue 1915).
+        let dec = if super::loop_counts_cx(&last.iced) {
+            "let n = (regs.ecx as u16).wrapping_sub(1); \
+             regs.ecx = (regs.ecx & 0xffff_0000) | n as u32; n != 0"
+                .to_string()
+        } else {
+            format!("regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0")
+        };
         let cond = match m {
-            Mnemonic::Loop => Some(format!(
-                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 }}"
-            )),
-            Mnemonic::Loopne => Some(format!(
-                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 && !{} }}",
-                flag("ZF")
-            )),
-            Mnemonic::Loope => Some(format!(
-                "{{ regs.{c} = regs.{c}.wrapping_sub(1); regs.{c} != 0 && {} }}",
-                flag("ZF")
-            )),
+            Mnemonic::Loop => Some(format!("{{ {dec} }}")),
+            Mnemonic::Loopne => Some(format!("{{ {dec} && !{} }}", flag("ZF"))),
+            Mnemonic::Loope => Some(format!("{{ {dec} && {} }}", flag("ZF"))),
             _ => self.cmp_cond(body, last).or_else(|| jcc_cond(m)),
         };
+        // A retargeted branch: its condition decides between the variant's target and the
+        // fall-through, both reached through goto (the targets are edges of the function:
+        // State::add_smc_retarget_edges), never a nested dispatch call that a long loop would
+        // grow the stack with; bytes no variant has run in the interpreter.
+        if let Some((site, alts, exit)) = retargets {
+            let mut arms = String::new();
+            for (c, t) in &alts {
+                // Only a jump inside the function: a goto elsewhere is a call (another
+                // function) or ctx.dispatch, so those run in the interpreter instead.
+                let inside = |a: u32| f.blocks.contains(&a);
+                // The dispatcher form's goto only sets pc: `continue` takes it to the loop's
+                // match before the original terminator, emitted next, sets pc again. In a
+                // self-loop block the innermost loop is the block's own, so that exits instead.
+                let leave = if mode.structured { "" } else { " continue;" };
+                let go = match (flow, &cond) {
+                    _ if !inside(*t) || self_loop => exit.clone(),
+                    (FlowControl::ConditionalBranch, _) if !inside(next) => exit.clone(),
+                    (FlowControl::UnconditionalBranch, _) => {
+                        format!("{{ {}{leave} }}", self.goto(f, part, mode, *t))
+                    }
+                    (FlowControl::ConditionalBranch, Some(cond)) => {
+                        let (taken, not) =
+                            (self.goto(f, part, mode, *t), self.goto(f, part, mode, next));
+                        format!("if {cond} {{ {taken}{leave} }} else {{ {not}{leave} }}")
+                    }
+                    _ => exit.clone(),
+                };
+                arms.push_str(&format!("if {c} {{ {go} }} else "));
+            }
+            self.line(format!(
+                "// smc: {:x}..{:x} rewritten at run time ({} retargets)",
+                site.start,
+                site.end,
+                alts.len()
+            ));
+            let orig = self.smc_check_cond(site, last.iced.ip32(), "mem");
+            self.line(format!("if !({orig}) {{ {arms}{{ {exit} }} }}"));
+        }
         let spill = self.spill_at(mode, last.iced.ip32());
         let spill_df = self.spill_flags();
         match flow {
@@ -1933,8 +2360,19 @@ impl<'a> CodeGen<'a> {
                     call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
                     (reload, check) = (String::new(), String::new());
                 }
+                let far = last.iced.op0_kind() == OpKind::Memory
+                    && last.iced.memory_size() == iced_x86::MemorySize::SegPtr32;
                 let push = if long_mode() {
                     format!("push64(&mut regs, &mut mem, {next:#x})")
+                } else if far && self.module.is_flat_dos() {
+                    // `call fword ptr [m]` (m16:32) in a flat DOS program: Intel SDM CALL, far
+                    // call: CS then EIP, 4 bytes each, which the callee's retf or iretd pops
+                    // (X-COM's timer handler chains to the old int 08h vector with `pushfd;
+                    // call fword ptr [old]`; issue 1505). The offset is the target; CS stays the
+                    // flat code selector's, as every flat code segment has base 0.
+                    format!(
+                        "push32(&mut regs, &mut mem, ctx.get_sreg(1) as u32); push32(&mut regs, &mut mem, {next:#x})"
+                    )
                 } else {
                     format!("push32(&mut regs, &mut mem, {next:#x})")
                 };
@@ -2040,6 +2478,8 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
+        self.ds_moves
+            .set(self.module.is_flat_dos() && loads_ds(f, blocks));
         self.ebp_frame.set(
             self.fold_low
                 && !part.split.contains_key(&f.entry)
@@ -2390,8 +2830,10 @@ impl<'a> CodeGen<'a> {
         for &b in &layout.inner {
             // A jump out of the inner blocks enters f_X there, with the state in ctx.
             let handoff = |t: u32| {
+                // `continue`: a retargeted branch's arm (see gen_block) is followed by the
+                // original branch, which would set pc again.
                 if inner.contains(&t) {
-                    return format!("pc = {t:#x};");
+                    return format!("pc = {t:#x}; continue;");
                 }
                 let fpu = match &mode.fpu {
                     Some(plan) => format!(
@@ -2687,6 +3129,28 @@ mod spin_tests {
 
     fn decode(bytes: &[u8]) -> iced_x86::Instruction {
         iced_x86::Decoder::with_ip(32, bytes, 0x401000, iced_x86::DecoderOptions::NONE).decode()
+    }
+
+    /// The globals a loop may share with other threads get a barrier: a writable section's,
+    /// or outside the image. A read-only section's (x87 float constants), a register-based
+    /// address, `lea` and the thread block (`fs:`) don't.
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)] // one writable section: a Vec of ranges, not of addresses
+    fn shared_access_is_writable_globals() {
+        let module = crate::Module::Windows(crate::WindowsModule {
+            image_base: 0x400000,
+            image_size: 0x5000,
+            writable: vec![0x403000..0x404000],
+            ..Default::default()
+        });
+        let shared = |bytes: &[u8]| shared_access(&module, &decode(bytes));
+        assert!(shared(&[0xff, 0x05, 0x0c, 0x30, 0x40, 0x00])); // inc dword [40300Ch]
+        assert!(shared(&[0x83, 0x3d, 0x10, 0x30, 0x40, 0x00, 0x00])); // cmp dword [403010h],0
+        assert!(shared(&[0xa1, 0x00, 0x00, 0x80, 0x00])); // mov eax,[800000h]: outside
+        assert!(!shared(&[0xd8, 0x0d, 0x08, 0x20, 0x40, 0x00])); // fmul dword [402008h]
+        assert!(!shared(&[0x8b, 0x06])); // mov eax,[esi]
+        assert!(!shared(&[0x8d, 0x05, 0x0c, 0x30, 0x40, 0x00])); // lea eax,[40300Ch]
+        assert!(!shared(&[0x64, 0xa1, 0x18, 0x00, 0x00, 0x00])); // mov eax,fs:[18h]
     }
 
     /// Stores, read-modify-writes and pushes write memory (no spin check: spin_heads); loads,

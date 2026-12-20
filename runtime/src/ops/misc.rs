@@ -8,9 +8,28 @@ impl Context {
         self.memory.write_low::<u32>(self.cpu.regs.esp, x);
     }
 
+    /// A word push in 32-bit protected-mode code (`push ax`, `pushw ds`, `pushfw`): esp drops
+    /// by 2 and the word goes at ss:esp, flat (Intel SDM PUSH: the stack-address size is the
+    /// SS descriptor's B bit, 32 here); push16 is the real-mode ss:sp form (issue 903).
+    #[inline]
+    pub fn push16_flat(&mut self, x: u16) {
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_sub(2);
+        self.memory.write_low::<u16>(self.cpu.regs.esp, x);
+    }
+
+    /// pop16 in 32-bit protected-mode code (see push16_flat).
+    #[inline]
+    pub fn pop16_flat(&mut self) -> u16 {
+        let x = self.memory.read_low::<u16>(self.cpu.regs.esp);
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_add(2);
+        x
+    }
+
     #[inline]
     pub fn push16(&mut self, x: u16) {
-        self.cpu.regs.esp -= 2;
+        // A 16-bit stack: SP wraps within the segment, ESP's high half stays (Intel SDM PUSH,
+        // StackAddrSize 16).
+        self.cpu.regs.set_sp(self.cpu.regs.get_sp().wrapping_sub(2));
         self.memory
             .write::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()), x);
     }
@@ -118,7 +137,7 @@ impl Context {
         let x = self
             .memory
             .read::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()));
-        self.cpu.regs.esp += 2;
+        self.cpu.regs.set_sp(self.cpu.regs.get_sp().wrapping_add(2));
         x
     }
 
@@ -218,6 +237,38 @@ impl Context {
     pub fn leave(self: &mut Context) {
         self.cpu.regs.esp = self.cpu.regs.ebp;
         self.cpu.regs.ebp = self.pop32();
+    }
+
+    /// `enter size, level` in 16-bit (real-mode) code: operand and stack size 16, so BP is
+    /// pushed as a word on SS:SP, the frame pointer is SP's word and only SP and BP's low
+    /// halves change (Intel SDM ENTER, the operand-size-16 path). Level L > 0 copies L - 1
+    /// enclosing frame pointers from SS:BP down, then pushes the new frame's.
+    pub fn enter16(&mut self, size: u16, level: u8) {
+        let level = level % 32;
+        self.push16(self.cpu.regs.get_bp());
+        let frame = self.cpu.regs.get_sp();
+        if level > 0 {
+            let mut bp = self.cpu.regs.get_bp();
+            for _ in 1..level {
+                bp = bp.wrapping_sub(2);
+                let v = self.memory.read::<u16>(segofs(self.cpu.regs.ss, bp));
+                self.push16(v);
+            }
+            self.push16(frame);
+        }
+        self.cpu.regs.set_bp(frame);
+        self.cpu
+            .regs
+            .set_sp(self.cpu.regs.get_sp().wrapping_sub(size));
+    }
+
+    /// `leave` in 16-bit (real-mode) code: SP = BP, then BP popped as a word from SS:SP
+    /// (Intel SDM LEAVE, stack and operand size 16).
+    #[inline]
+    pub fn leave16(&mut self) {
+        self.cpu.regs.set_sp(self.cpu.regs.get_bp());
+        let bp = self.pop16();
+        self.cpu.regs.set_bp(bp);
     }
 
     #[inline]

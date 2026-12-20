@@ -24,13 +24,14 @@ pub fn start() {
 }
 
 fn report(ctx: &mut Context) {
+    let _lock = crate::gil::parallel().then(|| crate::gil::enter("THESEUS_STUCK report"));
     let esp = ctx.cpu.regs.esp;
     let mut chain = Vec::new();
     // Words on the stack that point into a module's image (a crude call chain: return
     // addresses, also stray code pointers).
     for i in 0..256u32 {
         let v = ctx.memory.read::<u32>(esp.wrapping_add(4 * i));
-        if crate::program::module_of(v).is_some() {
+        if crate::modules::module_of(v).is_some() {
             chain.push(format!("{v:#x}"));
             if chain.len() == 24 {
                 break;

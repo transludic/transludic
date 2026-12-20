@@ -90,9 +90,14 @@ struct Module {
     /// The stage's block size (vec4s) and layout.
     size: u32,
     layout: wgsl::Layout,
-    /// Pixel modules: the samplers used and their texture types.
+    /// The samplers used and their texture types (vertex modules: vertex samplers 0-3, at
+    /// wgsl::VERTEX_SAMPLER_SLOT).
     samplers: u16,
     tex_types: [u8; 16],
+    /// Pixel modules: the colour outputs written (wgsl::Translated::outputs).
+    outputs: u8,
+    /// vs_3_0 modules: the semantics in the extra interpolators (wgsl::sm3_links).
+    links: [u16; wgsl::LINKS],
     /// Translated vertex shaders: their input registers.
     inputs: Vec<(u8, u8, u8)>,
 }
@@ -107,10 +112,16 @@ struct PipeKey {
     /// Per slot: (stride); attributes.
     strides: Vec<u32>,
     attrs: Vec<Attr>,
+    /// Slots stepped per instance (bit per slot; SetStreamSourceFreq's INSTANCEDATA).
+    steps: u8,
     topology: u8,
     strip_index: u8,
     state: PipelineKey,
     colors: [Option<&'static str>; 4],
+    /// Targets whose Direct3D format has no alpha (bit per target, no_alpha_target).
+    no_alpha: u8,
+    /// The pixel module's colour outputs (bit per location).
+    outputs: u8,
     depth: Option<&'static str>,
     layout: H,
 }
@@ -118,13 +129,16 @@ struct PipeKey {
 pub struct Gpu {
     /// The neutral layer (crate::webgpu::neutral).
     core: Core,
+    /// The page (or the native player) steps vertex buffers per instance ("step":"instance"):
+    /// SetStreamSourceFreq instancing is drawn (the "theseus-instancing" feature).
+    instancing: bool,
     bc: bool,
     textures: HashMap<u32, Tex>,
     /// Attachment views: (texture owner, level, layer) -> view.
     att_views: HashMap<(u32, u32, u32), H>,
     /// Depth surfaces standing in at another size: (depth owner, width, height) -> texture.
     depth_subst: HashMap<(u32, u32, u32), (H, H)>,
-    samplers: HashMap<[u32; 8], H>,
+    samplers: HashMap<[u32; 9], H>,
     buffers: HashMap<u32, (H, u32)>,
     modules: HashMap<ModKey, Module>,
     pipelines: HashMap<PipeKey, H>,
@@ -141,6 +155,9 @@ pub struct Gpu {
     posfix: [f32; 4],
     /// Owner -> (class, chunk index) of an arrayed texture, to free its layer.
     array_of: HashMap<u32, ((u32, u32, &'static str, u32), usize)>,
+    /// 1x1 textures (by format) a presented frame's pixel is copied into to be read back
+    /// (probe_present).
+    probe: HashMap<&'static str, H>,
 }
 
 unsafe impl Send for Gpu {}
@@ -165,6 +182,377 @@ const CMP: [&str; 8] = [
 
 fn cmp(f: u32) -> &'static str {
     CMP[(f.clamp(1, 8) - 1) as usize]
+}
+
+/// Render target formats with no alpha in Direct3D, which WebGPU may store in a format that has
+/// one (X8R8G8B8 as bgra8unorm): blending reads their alpha as 1, whatever was written.
+fn no_alpha_target(format: u32) -> bool {
+    matches!(
+        format,
+        fmt::X8R8G8B8 | fmt::X8B8G8R8 | fmt::R8G8B8 | fmt::R5G6B5 | fmt::X1R5G5B5 | fmt::X4R4G4B4
+    )
+}
+
+// provenance: wine-informed dlls/wined3d/context_vk.c vk_blend_factor_from_wined3d
+/// A blend factor (D3DBLEND) as it is against a target whose alpha is 1: DESTALPHA is ONE,
+/// INVDESTALPHA ZERO, SRCALPHASAT (min(As, 1 - Ad)) ZERO.
+// Wine: dlls/wined3d/context_vk.c vk_blend_factor_from_wined3d (dst_format->alpha_size)
+fn opaque_dst_factor(b: u32) -> u32 {
+    match b {
+        7 => 2,
+        8 | 11 => 1,
+        b => b,
+    }
+}
+
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_device_apply_stateblock
+/// Target `i`'s blend (None: off) and write mask in a pipeline: Direct3D 9 has one blend state
+/// for every target, a write mask per target (COLORWRITEENABLE1-3); a target the pixel stage
+/// doesn't write gets mask 0 (WebGPU wants that), a 32-bit float target no blending (it needs a
+/// feature; CheckDeviceFormat refuses QUERY_POSTPIXELSHADER_BLENDING for them), a target without
+/// alpha DESTALPHA as ONE.
+// Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (desc.rt[i]),
+// dlls/wined3d/context_vk.c wined3d_context_vk_update_blend_state
+fn target_state(
+    s: &PipelineKey,
+    i: usize,
+    format: &str,
+    no_alpha: bool,
+    outputs: u8,
+) -> (Option<pipeline::Blend>, u32) {
+    let mask = if outputs & (1 << i) != 0 {
+        (s.color_mask >> (4 * i)) as u32 & 15
+    } else {
+        0
+    };
+    let blend = s.blend.filter(|_| blendable(format)).map(|mut b| {
+        if no_alpha {
+            for f in [&mut b.src, &mut b.dst, &mut b.src_alpha, &mut b.dst_alpha] {
+                *f = opaque_dst_factor(*f);
+            }
+        }
+        b
+    });
+    (blend, mask)
+}
+
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_sampler_desc_from_sampler_states
+/// A sampler's maximum anisotropy (1: none): D3DSAMP_MAXANISOTROPY (up to 16, MaxAnisotropy) when
+/// a filter is D3DTEXF_ANISOTROPIC, on a filterable texture with linear mipmaps (WebGPU
+/// requires every filter linear for anisotropy).
+// Wine: dlls/wined3d/stateblock.c wined3d_sampler_desc_from_sampler_states (max_anisotropy)
+fn anisotropy(s: &[u32; 14], levels: u32, filterable: bool) -> u32 {
+    let asked = [ss::MAGFILTER, ss::MINFILTER, ss::MIPFILTER]
+        .iter()
+        .any(|&f| s[f] == 3);
+    let linear_mips = levels > 1 && s[ss::MIPFILTER] >= 2;
+    if asked && filterable && linear_mips {
+        s[ss::MAXANISOTROPY].clamp(1, 16)
+    } else {
+        1
+    }
+}
+
+// provenance: wine-informed dlls/wined3d/wined3d_private.h wined3d_viewport_get_z_range
+/// A viewport's depth range (MinZ, MaxZ as float bits) as WebGPU takes it: inside [0, 1], and
+/// MaxZ at least MinZ + 0.001 as in wined3d (from tests of Windows): WebGPU refuses a MinZ
+/// above MaxZ, and a refused setViewport loses the frame.
+// Wine: dlls/wined3d/wined3d_private.h wined3d_viewport_get_z_range
+fn depth_range(minz: u32, maxz: u32) -> (f32, f32) {
+    let finite = |v: f32| if v.is_nan() { 0.0 } else { v };
+    let minz = finite(f32::from_bits(minz)).clamp(0.0, 1.0);
+    let maxz = finite(f32::from_bits(maxz))
+        .max(minz + 0.001)
+        .clamp(minz, 1.0);
+    (minz, maxz)
+}
+
+/// A part of a level to upload: the region (x, y, width, height) of the texture, and the
+/// guest bytes from `offset` (`len` of them, `rows` rows or block rows at the level's pitch).
+#[derive(Debug, PartialEq)]
+struct SubRect {
+    region: [u32; 4],
+    offset: u32,
+    len: u32,
+    rows: u32,
+}
+
+/// The upload of rectangle `r` (left, top, right, bottom) of a `size` level of `format` at
+/// `pitch`; for BC blocks uploaded as they are (`blocks`), the region is in whole blocks (WebGPU
+/// copies them so, up to the level's block-rounded size). None when the rectangle is empty or
+/// is the whole level (the whole upload does).
+fn sub_rect(
+    format: u32,
+    size: (u32, u32),
+    pitch: u32,
+    r: [u32; 4],
+    blocks: bool,
+) -> Option<SubRect> {
+    let (block, bytes) = super::format_block(format);
+    let [l, t, rr, b] = r;
+    if l >= rr || t >= b || rr > size.0 || b > size.1 || (l, t, rr, b) == (0, 0, size.0, size.1) {
+        return None;
+    }
+    // (From guest sizes and a locked rect: computed checked, an overflow uploading the level whole.)
+    let (bl, bt) = (l / block, t / block);
+    let (bw, bh) = (
+        rr.div_ceil(block).checked_sub(bl)?,
+        b.div_ceil(block).checked_sub(bt)?,
+    );
+    let offset = bt.checked_mul(pitch)?.checked_add(bl.checked_mul(bytes)?)?;
+    let len = bh
+        .checked_sub(1)?
+        .checked_mul(pitch)?
+        .checked_add(bw.checked_mul(bytes)?)?;
+    let region = if blocks {
+        [
+            bl.checked_mul(block)?,
+            bt.checked_mul(block)?,
+            bw.checked_mul(block)?,
+            bh.checked_mul(block)?,
+        ]
+    } else {
+        [l, t, rr.checked_sub(l)?, b.checked_sub(t)?]
+    };
+    Some(SubRect {
+        region,
+        offset,
+        len,
+        rows: bh,
+    })
+}
+
+/// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
+/// when it is singular.
+fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
+    let m: [f64; 16] = m.map(|v| v as f64);
+    let mut inv = [0f64; 16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14]
+        + m[13] * m[6] * m[11]
+        - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+        - m[8] * m[7] * m[14]
+        - m[12] * m[6] * m[11]
+        + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13]
+        + m[12] * m[5] * m[11]
+        - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+        - m[8] * m[6] * m[13]
+        - m[12] * m[5] * m[10]
+        + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
+        - m[9] * m[3] * m[14]
+        - m[13] * m[2] * m[11]
+        + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
+        + m[8] * m[3] * m[14]
+        + m[12] * m[2] * m[11]
+        - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
+        - m[8] * m[3] * m[13]
+        - m[12] * m[1] * m[11]
+        + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
+        + m[8] * m[2] * m[13]
+        + m[12] * m[1] * m[10]
+        - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
+        + m[5] * m[3] * m[14]
+        + m[13] * m[2] * m[7]
+        - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
+        - m[4] * m[3] * m[14]
+        - m[12] * m[2] * m[7]
+        + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
+        + m[4] * m[3] * m[13]
+        + m[12] * m[1] * m[7]
+        - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
+        - m[4] * m[2] * m[13]
+        - m[12] * m[1] * m[6]
+        + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+        - m[5] * m[3] * m[10]
+        - m[9] * m[2] * m[7]
+        + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+        + m[4] * m[3] * m[10]
+        + m[8] * m[2] * m[7]
+        - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
+        - m[4] * m[3] * m[9]
+        - m[8] * m[1] * m[7]
+        + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
+        + m[4] * m[2] * m[9]
+        + m[8] * m[1] * m[6]
+        - m[8] * m[2] * m[5];
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if det.abs() < 1e-30 {
+        return None;
+    }
+    Some(inv.map(|v| (v / det) as f32))
+}
+
+fn transpose(m: &[f32; 16]) -> [f32; 16] {
+    let mut t = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            t[c * 4 + r] = m[r * 4 + c];
+        }
+    }
+    t
+}
+
+/// Row vector `v` times matrix `m` (Direct3D's convention: v' = v M).
+fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
+    let mut o = [0.0; 4];
+    for (c, oc) in o.iter_mut().enumerate() {
+        *oc = (0..4).map(|r| v[r] * m[r * 4 + c]).sum();
+    }
+    o
+}
+
+/// The pipeline's vertex buffers as the page takes them: per slot its stride, attributes
+/// (location, format, offset) and, for slots in `steps`, "step":"instance".
+fn buffers_json(strides: &[u32], attrs: &[Attr], steps: u8) -> String {
+    let mut bufs = String::new();
+    for (slot, stride) in strides.iter().enumerate() {
+        let mut a = String::new();
+        for x in attrs.iter().filter(|x| x.1 as usize == slot) {
+            if !a.is_empty() {
+                a.push(',');
+            }
+            let _ = write!(a, r#"[{},"{}",{}]"#, x.0, x.2, x.3);
+        }
+        if !bufs.is_empty() {
+            bufs.push(',');
+        }
+        let step = if steps & (1 << slot) != 0 {
+            r#","step":"instance""#
+        } else {
+            ""
+        };
+        let _ = write!(bufs, r#"{{"stride":{stride},"attrs":[{a}]{step}}}"#);
+    }
+    bufs
+}
+
+/// A cube texture's child `i`: its (level, face). The children are each face's levels in turn,
+/// `per_face` of them: the texture's levels, but for an AUTOGENMIPMAP texture's one (its
+/// texture has the generated chain under it).
+pub(super) fn child_place(i: u32, per_face: u32) -> (u32, u32) {
+    let n = per_face.max(1);
+    (i % n, i / n)
+}
+
+/// Whether an instanced draw of `n` instances fits the frame part's buffers: its `n` headers
+/// after the `hd_len` there are, and its instance streams (padded `strides`) copied to scratch at
+/// an offset of at least (the header index) × (the largest stride), after the `scratch_len` bytes
+/// there are, with 1 MB to spare. `n` is the guest's instance count (up to 2^23) and a stride up
+/// to 2^16, so the sizes are computed checked: one that overflows has no room.
+fn inst_room(hd_len: usize, scratch_len: usize, n: u32, strides: &[u32]) -> bool {
+    let fits = || -> Option<bool> {
+        let hd = u64::try_from(hd_len).ok()?.checked_add(n as u64)?;
+        let max = strides.iter().copied().max().unwrap_or(0) as u64;
+        let sum = strides
+            .iter()
+            .try_fold(0u64, |a, &s| a.checked_add(s as u64))?;
+        let back = hd.checked_mul(max)?;
+        let copies = (n as u64).checked_mul(sum)?;
+        let need = u64::try_from(scratch_len)
+            .ok()?
+            .max(back)
+            .checked_add(copies)?
+            .checked_add(1 << 20)?;
+        Some(
+            hd.checked_mul(16)?.checked_add(16)? <= HD_BYTES as u64 && need <= SCRATCH_BYTES as u64,
+        )
+    };
+    fits().unwrap_or(false)
+}
+
+/// The blits that generate a `levels`-level chain of a `w`x`h` texture: per level from 1, the
+/// level above's size and its own.
+fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
+    (1..levels)
+        .map(|l| {
+            let s = |v: u32, l: u32| (v >> l).max(1);
+            (s(w, l - 1), s(h, l - 1), s(w, l), s(h, l))
+        })
+        .collect()
+}
+
+// provenance: wine-informed dlls/wined3d/ffp_gl.c state_depthbias
+/// A pipeline's depthBias and depthBiasSlopeScale from D3DRS_DEPTHBIAS and
+/// D3DRS_SLOPESCALEDEPTHBIAS (`bias`, float bits): Direct3D's bias is in depth units of [0, 1],
+/// WebGPU's in the depth format's steps; triangles only (WebGPU refuses it for points and lines).
+// Wine: dlls/wined3d/ffp_gl.c state_depthbias (the scale for the format's depth bits)
+fn depth_bias(bias: Option<super::pipeline::DepthBias>, format: &str, tri: bool) -> (i32, f32) {
+    match bias.filter(|_| tri) {
+        // Direct3D's bias is in depth units; WebGPU's in the format's steps (a d3d8 ZBIAS
+        // already is: DepthBias::steps_of).
+        Some(b) => {
+            let max = if format.starts_with("depth16") {
+                65535.0
+            } else {
+                16777215.0
+            };
+            (b.steps_of(max).round() as i32, f32::from_bits(b.slope))
+        }
+        None => (0, 0.0),
+    }
+}
+
+/// Whether a draw is DrawIndexedPrimitive(UP): the draws SetStreamSourceFreq instances.
+fn indexed_draw(d: &Draw) -> bool {
+    d.indexed.is_some() || d.up_indices.is_some()
+}
+
+/// The first vertex a direct draw reads: an indexed draw's base vertex `start` (which may be
+/// negative) plus its lowest index `first`; a plain draw's `first`.
+fn first_vertex(start: i32, first: u64, indexed: bool) -> u64 {
+    if indexed {
+        (start as i64 + first as i64).max(0) as u64
+    } else {
+        first
+    }
+}
+
+/// A vertex stream's bytes re-strided to `to` bytes a vertex (WebGPU wants strides that are a
+/// multiple of 4; Direct3D allows any, MaxStreamStride 255): each vertex's `from` bytes, then
+/// zeros.
+fn restride(bytes: &[u8], from: u32, to: u32) -> Vec<u8> {
+    if from == 0 || from == to {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len() / from as usize * to as usize + to as usize);
+    for v in bytes.chunks(from as usize) {
+        out.extend_from_slice(v);
+        out.resize(out.len() + (to as usize - v.len()), 0);
+    }
+    out
+}
+
+/// A shader's sampler types from its dcls: 0 2D, 1 cube, 2 volume.
+fn sampler_types(sh: &shader::Shader) -> [u8; 16] {
+    let mut tex_types = [0; 16];
+    for i in &sh.ins {
+        if let (shader::op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
+            && d.reg.ty == shader::reg::SAMPLER
+        {
+            tex_types[d.reg.num as usize & 15] = match dc.texture_type {
+                3 => 1,
+                4 => 2,
+                _ => 0,
+            };
+        }
+    }
+    tex_types
 }
 
 fn blend_factor(b: u32) -> &'static str {
@@ -264,6 +652,7 @@ impl Gpu {
         let features = host::env_var("THESEUS_WEBGPU_FEATURES").unwrap_or_default();
         #[cfg(not(target_family = "wasm"))]
         let features = crate::webgpu::native::features().join(",");
+        let instancing = features.split(',').any(|f| f == "theseus-instancing");
         let bc = features.split(',').any(|f| f == "texture-compression-bc")
             && host::env_var("THESEUS_D3D9_DXT").as_deref() != Some("decode");
         log::info!(
@@ -309,6 +698,7 @@ impl Gpu {
         }
         Gpu {
             core,
+            instancing,
             bc,
             textures: HashMap::default(),
             att_views: HashMap::default(),
@@ -326,6 +716,7 @@ impl Gpu {
             window: (w, h),
             posfix: [1.0, 1.0, 0.0, 0.0],
             array_of: HashMap::default(),
+            probe: HashMap::default(),
         }
     }
 
@@ -348,7 +739,7 @@ impl Gpu {
                 if let Some(co) = st.objects.get_mut(&c)
                     && co.data != 0
                 {
-                    co.dirty = true;
+                    super::mark_dirty(co);
                 }
             }
         }
@@ -356,6 +747,12 @@ impl Gpu {
             vec![owner]
         } else {
             o.children.clone()
+        };
+        // (A cube's children: each face's levels in turn.)
+        let per_face = if o.kind == Some(Kind::CubeTexture) {
+            parts.len() as u32 / 6
+        } else {
+            parts.len() as u32
         };
         for (i, part) in parts.iter().enumerate() {
             let Some(po) = st.objects.get_mut(part) else {
@@ -365,8 +762,9 @@ impl Gpu {
                 continue;
             }
             po.dirty = false;
+            let rect = po.dirty_rect.take();
             let po = po.clone();
-            self.upload_level(ctx, owner, i as u32, &po);
+            self.upload_level(ctx, owner, i as u32, per_face, &po, rect);
         }
         self.textures.get(&owner)
     }
@@ -378,7 +776,8 @@ impl Gpu {
             Some(Kind::VolumeTexture) => (2, o.children.len() as u32),
             _ => (0, 1),
         };
-        let levels = levels.max(1);
+        // AUTOGENMIPMAP: the generated chain under the one level the program sees.
+        let levels = levels.max(o.gen_levels).max(1);
         let render = o.usage & (super::D3DUSAGE_RENDERTARGET | super::D3DUSAGE_DEPTHSTENCIL) != 0
             || o.kind == Some(Kind::Surface);
         let whole_blocks = o.width % 4 == 0 && o.height % 4 == 0;
@@ -437,6 +836,7 @@ impl Gpu {
         if self.core.texarray
             && ty == 0
             && o.kind == Some(Kind::Texture)
+            && o.gen_levels == 0
             && !render
             && !is_depth
             && o.usage & 0x200 == 0
@@ -514,9 +914,19 @@ impl Gpu {
     }
 
     /// Upload part `i` of `owner` (a level, or a cube face's level) from guest memory.
-    fn upload_level(&mut self, ctx: &Context, owner: u32, i: u32, po: &Object) {
+    /// Upload level (or cube face level) `i` of `owner` from guest memory: all of it, or the
+    /// rectangle LockRect handed out (`rect`, Object::dirty_rect; whole blocks for DXT).
+    fn upload_level(
+        &mut self,
+        ctx: &Context,
+        owner: u32,
+        i: u32,
+        per_face: u32,
+        po: &Object,
+        rect: Option<[u32; 4]>,
+    ) {
         let t = &self.textures[&owner];
-        let (h, upload, bpt, block, ty, levels) = (t.h, t.upload, t.bpt, t.block, t.ty, t.levels);
+        let (h, upload, bpt, block, ty) = (t.h, t.upload, t.bpt, t.block, t.ty);
         if upload != Upload::None && self.core.used_tex.contains(&h) {
             if let Some(s) = self.core.stats.as_mut() {
                 s.hazard_submits += 1;
@@ -525,7 +935,7 @@ impl Gpu {
         }
         let t = &self.textures[&owner];
         let (level, layer) = if ty == 1 {
-            (i % levels, i / levels)
+            child_place(i, per_face)
         } else {
             (i, t.base)
         };
@@ -533,6 +943,48 @@ impl Gpu {
         let (w, hgt) = (po.width.max(1), po.height.max(1));
         let depth = if ty == 2 { po.depth.max(1) } else { 1 };
         let mem = &ctx.memory;
+        // Part of a 2D level (a volume's upload is whole).
+        if let Some(r) = rect.filter(|_| depth == 1 && upload != Upload::None)
+            && let Some(sub) = sub_rect(po.format, (w, hgt), pitch, r, block)
+        {
+            // (Within the level's guest bytes, sub_rect's; else nothing is uploaded.)
+            let Some(src) = po
+                .data
+                .checked_add(sub.offset)
+                .and_then(|a| mem.bytes.get(a as usize..)?.get(..sub.len as usize))
+            else {
+                return;
+            };
+            let [x, y, sw, sh] = sub.region;
+            match upload {
+                Upload::Raw => {
+                    self.core.emit_bytes(
+                        Op::WriteTexture,
+                        &[h, level, layer, x, y, sw, sh, 1, pitch, sub.rows],
+                        src,
+                    );
+                    self.core.count_write(src.len());
+                }
+                Upload::Convert(f) => {
+                    let px = format::convert(&f, src, pitch as usize, sw, sh, &self.palette);
+                    let px = if f.internal == format::GL_RGB8 {
+                        px.chunks_exact(3)
+                            .flat_map(|p| [p[0], p[1], p[2], 255])
+                            .collect()
+                    } else {
+                        px
+                    };
+                    self.core.emit_bytes(
+                        Op::WriteTexture,
+                        &[h, level, layer, x, y, sw, sh, 1, sw.saturating_mul(bpt), sh],
+                        &px,
+                    );
+                    self.core.count_write(px.len());
+                }
+                Upload::None => {}
+            }
+            return;
+        }
         match upload {
             Upload::None => {}
             Upload::Raw if block => {
@@ -626,6 +1078,55 @@ impl Gpu {
         );
         self.att_views.insert((owner, level, layer), v);
         Some((v, owner))
+    }
+
+    /// A view of one level and layer of `owner`'s texture (attachment views, cached).
+    fn level_view(&mut self, owner: u32, th: H, level: u32, layer: u32) -> H {
+        if let Some(&v) = self.att_views.get(&(owner, level, layer)) {
+            return v;
+        }
+        let v = self.core.rec.create(
+            K::View,
+            &format!(
+                r#"{{"tex":{th},"dim":"2d","mip":{level},"mips":1,"layer":{layer},"layers":1}}"#
+            ),
+        );
+        self.att_views.insert((owner, level, layer), v);
+        v
+    }
+
+    // provenance: wine-informed dlls/wined3d/texture.c wined3d_texture_generate_mipmaps
+    /// Generate an AUTOGENMIPMAP texture's levels 1.. from level 0: each level drawn from the
+    /// one above through the linear blit (a 2x2 box filter at half size, as wined3d's
+    /// D3DTEXF_LINEAR generation).
+    // Wine: dlls/wined3d/texture.c wined3d_texture_generate_mipmaps (blitter, linear filter)
+    fn gen_mips(&mut self, ctx: &Context, st: &mut State, tex: u32) {
+        let faces = if st
+            .objects
+            .get(&tex)
+            .is_some_and(|o| o.kind == Some(Kind::CubeTexture))
+        {
+            6
+        } else {
+            1
+        };
+        let Some(t) = self.texture(ctx, st, tex) else {
+            return;
+        };
+        if t.levels < 2 || t.block || t.ty == 2 {
+            return;
+        }
+        let (th, levels, base, w, h) = (t.h, t.levels, t.base, t.width, t.height);
+        self.core.used_tex.insert(th);
+        for face in 0..faces {
+            for (l, &(sw, sh, dw, dh)) in mip_chain(w, h, levels).iter().enumerate() {
+                let l = l as u32 + 1;
+                let sv = self.level_view(tex, th, l - 1, base + face);
+                let dv = self.level_view(tex, th, l, base + face);
+                self.core
+                    .emit(Op::Blit, &[sv, dv, 0, 0, sw, sh, 0, 0, dw, dh, 1]);
+            }
+        }
     }
 
     // ---- Passes.
@@ -731,13 +1232,14 @@ impl Gpu {
         let y = y.min(sh);
         let w = w.min(sw - x);
         let h = h.min(sh - y);
+        let (minz, maxz) = depth_range(minz, maxz);
         let vp = [
             (x as f32).to_bits(),
             (y as f32).to_bits(),
             (w as f32).to_bits(),
             (h as f32).to_bits(),
-            f32::from_bits(minz).clamp(0.0, 1.0).to_bits(),
-            f32::from_bits(maxz).clamp(0.0, 1.0).to_bits(),
+            minz.to_bits(),
+            maxz.to_bits(),
         ];
         // WebGPU's viewport must lie inside the target; Direct3D's may run past it (Blood Money
         // draws 640x360 targets with a 1280x720 viewport). The vertex stages map positions from
@@ -790,8 +1292,10 @@ impl Gpu {
                         h: 0,
                         size,
                         layout: t.layout,
-                        samplers: 0,
-                        tex_types: [0; 16],
+                        samplers: t.samplers,
+                        tex_types: sampler_types(&sh),
+                        outputs: 0,
+                        links: t.links,
                         inputs: t.inputs,
                     },
                 )
@@ -804,17 +1308,7 @@ impl Gpu {
                 // Texture types as the translation saw them (shader model 2+: its dcls).
                 let mut tex_types = k.tex_types;
                 if tex_types == [0; 16] {
-                    for i in &sh.ins {
-                        if let (shader::op::DCL, Some(d), Some(dc)) = (i.op, i.dst, i.decl)
-                            && d.reg.ty == shader::reg::SAMPLER
-                        {
-                            tex_types[d.reg.num as usize & 15] = match dc.texture_type {
-                                3 => 1,
-                                4 => 2,
-                                _ => 0,
-                            };
-                        }
-                    }
+                    tex_types = sampler_types(&sh);
                 }
                 let size = t.layout.size;
                 (
@@ -825,6 +1319,8 @@ impl Gpu {
                         layout: t.layout,
                         samplers: t.samplers,
                         tex_types,
+                        outputs: t.outputs,
+                        links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                     },
                 )
@@ -839,6 +1335,8 @@ impl Gpu {
                         layout: wgsl::Layout::default(),
                         samplers: 0,
                         tex_types: [0; 16],
+                        outputs: 0,
+                        links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                     },
                 )
@@ -852,10 +1350,12 @@ impl Gpu {
                     ffp_wgsl::fragment(&k),
                     Module {
                         h: 0,
-                        size: ffp_wgsl::ps::SIZE,
+                        size: ffp_wgsl::ps_size(&k),
                         layout: wgsl::Layout::default(),
                         samplers: ffp_wgsl::samplers(&k),
                         tex_types,
+                        outputs: 1,
+                        links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                     },
                 )
@@ -882,20 +1382,7 @@ impl Gpu {
         if let Some(&p) = self.pipelines.get(&k) {
             return p;
         }
-        let mut bufs = String::new();
-        for (slot, stride) in k.strides.iter().enumerate() {
-            let mut attrs = String::new();
-            for a in k.attrs.iter().filter(|a| a.1 as usize == slot) {
-                if !attrs.is_empty() {
-                    attrs.push(',');
-                }
-                let _ = write!(attrs, r#"[{},"{}",{}]"#, a.0, a.2, a.3);
-            }
-            if !bufs.is_empty() {
-                bufs.push(',');
-            }
-            let _ = write!(bufs, r#"{{"stride":{stride},"attrs":[{attrs}]}}"#);
-        }
+        let bufs = buffers_json(&k.strides, &k.attrs, k.steps);
         let topo = [
             "point-list",
             "line-list",
@@ -945,21 +1432,7 @@ impl Gpu {
                         0,
                     ),
                 };
-                let (bias, slope) = match s.bias.filter(|_| tri) {
-                    Some((b, sl)) => {
-                        // Direct3D's bias is in depth units; WebGPU's in the format's steps.
-                        let steps = if f.starts_with("depth16") {
-                            65535.0
-                        } else {
-                            16777215.0
-                        };
-                        (
-                            (f32::from_bits(b) * steps).round() as i32,
-                            f32::from_bits(sl),
-                        )
-                    }
-                    None => (0, 0.0),
-                };
+                let (bias, slope) = depth_bias(s.bias, f, tri);
                 format!(
                     r#"{{"format":"{f}","write":{},"compare":"{}","bias":{bias},"slope":{slope},"front":{front},"back":{back},"rmask":{rmask},"wmask":{wmask}}}"#,
                     s.depth.write,
@@ -982,7 +1455,16 @@ impl Gpu {
                 targets.push_str("null");
                 continue;
             };
-            let blend = match s.blend.filter(|_| blendable(f) && i == 0) {
+            let (blend, mask) = target_state(s, i, f, k.no_alpha & (1 << i) != 0, k.outputs);
+            if blend.is_none() && s.blend.is_some() && mask != 0 {
+                // CheckDeviceFormat refuses QUERY_POSTPIXELSHADER_BLENDING for these.
+                crate::faked::faked!(
+                    kind: "flag",
+                    "d3d9",
+                    "ALPHABLENDENABLE on a 32-bit float render target ignored"
+                );
+            }
+            let blend = match blend {
                 Some(b) => {
                     // Min and max ignore the factors in Direct3D; WebGPU wants them one.
                     let f = |op: u32, x: u32| {
@@ -1004,9 +1486,6 @@ impl Gpu {
                 }
                 None => "null".into(),
             };
-            // Only target 0 is written (the shaders have one output).
-            let mask = if i == 0 { s.color_mask as u32 } else { 0 };
-
             let _ = write!(
                 targets,
                 r#"{{"format":"{f}","blend":{blend},"mask":{mask}}}"#
@@ -1024,15 +1503,31 @@ impl Gpu {
     fn sampler(&mut self, s: &[u32; 14], levels: u32, filterable: bool) -> H {
         let lin = |v: u32| filterable && v >= 2;
         let mip = if levels > 1 { s[ss::MIPFILTER] } else { 0 };
+        let aniso = anisotropy(s, levels, filterable);
+        if aniso == 1
+            && filterable
+            && [ss::MAGFILTER, ss::MINFILTER, ss::MIPFILTER]
+                .iter()
+                .any(|&f| s[f] == 3)
+            && s[ss::MAXANISOTROPY] > 1
+        {
+            // WebGPU filters anisotropically only with linear mipmaps.
+            crate::faked::faked!(
+                kind: "flag",
+                "d3d9",
+                "D3DTEXF_ANISOTROPIC without a linear mip filter (or mipmaps) filtered without anisotropy"
+            );
+        }
         let key = [
-            lin(s[ss::MAGFILTER]) as u32,
-            lin(s[ss::MINFILTER]) as u32,
+            (lin(s[ss::MAGFILTER]) || aniso > 1) as u32,
+            (lin(s[ss::MINFILTER]) || aniso > 1) as u32,
             (filterable && mip >= 2) as u32,
             s[ss::ADDRESSU],
             s[ss::ADDRESSV],
             s[ss::ADDRESSW],
             if mip == 0 { 0 } else { s[ss::MAXMIPLEVEL] + 1 },
             filterable as u32,
+            aniso,
         ];
         if let Some(&h) = self.samplers.get(&key) {
             return h;
@@ -1052,7 +1547,7 @@ impl Gpu {
         let h = self.core.rec.create(
             K::Sampler,
             &format!(
-                r#"{{"mag":"{}","min":"{}","mip":"{}","u":"{}","v":"{}","w":"{}","lodMin":{lmin},"lodMax":{lmax}}}"#,
+                r#"{{"mag":"{}","min":"{}","mip":"{}","u":"{}","v":"{}","w":"{}","lodMin":{lmin},"lodMax":{lmax},"aniso":{aniso}}}"#,
                 f(key[0]),
                 f(key[1]),
                 f(key[2]),
@@ -1189,13 +1684,48 @@ impl Gpu {
 
     // ---- Draws.
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive
     fn draw(&mut self, ctx: &Context, st: &mut State, d: &Draw) {
-        // Room for this draw's blocks, header and scratch, or submit first.
+        // Hardware instancing (SetStreamSourceFreq): an indexed draw draws stream 0's frequency
+        // of instances, INSTANCEDATA streams stepping once per instance.
+        // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive (streams[0].frequency),
+        // dlls/wined3d/context.c (INSTANCEDATA: divisor 1)
+        let asked = if indexed_draw(d) {
+            (st.stream_freq[0] & 0x7f_ffff).max(1)
+        } else {
+            1
+        };
+        // The instance streams bound (padded strides): what the instances' copies may take.
+        let inst_strides: Vec<u32> = (1..16u32)
+            .filter(|&s| {
+                d.up.is_none()
+                    && st
+                        .stream_freq
+                        .get(s as usize)
+                        .is_some_and(|f| f & super::STREAMSOURCE_INSTANCEDATA != 0)
+            })
+            .filter_map(|s| st.streams.get(&s).map(|v| v.2.saturating_add(3) & !3))
+            .collect();
+        let mut instances = if self.instancing { asked } else { 1 };
+        let inst_room =
+            |core: &Core, n: u32| inst_room(core.hd.len(), core.scratch.len(), n, &inst_strides);
+        // Room for this draw's blocks, headers and scratch, or submit first (before anything of
+        // the draw is recorded: a submit forgets what the frame part's draws use).
         if self.core.data.len() * 16 + 16384 > DATA_BYTES as usize
             || self.core.hd.len() * 16 + 16 > HD_BYTES as usize
             || self.core.scratch.len() + (1 << 20) > SCRATCH_BYTES as usize
+            || !inst_room(&self.core, instances)
         {
             self.core.submit();
+        }
+        while instances > 1 && !inst_room(&self.core, instances) {
+            instances /= 2;
+        }
+        if instances < asked && self.instancing {
+            crate::faked::faked!(
+                "d3d9",
+                "instanced draw beyond the frame's buffers: fewer instances drawn"
+            );
         }
         let Some((size, colors, dformat, owners)) =
             self.targets(ctx, st, st.render_targets, st.depth_stencil)
@@ -1214,23 +1744,30 @@ impl Gpu {
                 .clone(),
             _ => fvf_elements(st.fvf).0,
         };
-        let vs_obj = st
-            .objects
-            .get(&st.vertex_shader)
-            .filter(|o| o.kind == Some(Kind::VertexShader) && !o.blob.is_empty())
-            .map(|_| st.vertex_shader);
+        // User clip planes enabled (D3DRS_CLIPPING and D3DRS_CLIPPLANEENABLE).
+        // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (WINED3D_RS_CLIPPING)
+        let clip_mask = if st.render_states[rs::CLIPPING] != 0 {
+            (st.render_states[rs::CLIPPLANEENABLE] & 0x3f) as u8
+        } else {
+            0
+        };
+        let vs_obj = gl::vertex_shader_in_use(st, &elems);
         let ps_obj = st
             .objects
             .get(&st.pixel_shader)
             .filter(|o| o.kind == Some(Kind::PixelShader) && !o.blob.is_empty())
             .map(|_| st.pixel_shader);
         // Attribute locations: (location, element).
-        let (vs_key, locations): (ModKey, Vec<(u32, Element)>) = match vs_obj {
+        let (mut vs_key, locations): (ModKey, Vec<(u32, Element)>) = match vs_obj {
             Some(obj) => {
                 let dcls = self
                     .vs_dcls
                     .entry(obj)
-                    .or_insert_with(|| gl::vs_input_dcls(&st.objects[&obj].blob))
+                    .or_insert_with(|| {
+                        st.objects
+                            .get(&obj)
+                            .map_or(Vec::new(), |o| gl::vs_input_dcls(&o.blob))
+                    })
                     .clone();
                 let mut key = wgsl::VsKey::default();
                 let mut locs = Vec::new();
@@ -1254,10 +1791,17 @@ impl Gpu {
                     }
                     locs.push((r as u32, *e));
                 }
+                // Vertex texture samplers (D3DVERTEXTEXTURESAMPLER0-3 at 16-19).
+                for n in 0..4 {
+                    key.fixups[n] = self.stage_fixup(st, wgsl::VERTEX_SAMPLER_SLOT as usize + n);
+                }
+                key.clip = clip_mask;
                 (ModKey::Vs(obj, key), locs)
             }
             None => {
-                let k = gl::Backend::ffp_vs_key(st, &elems);
+                let mut k = gl::Backend::ffp_vs_key(st, &elems);
+                // Pretransformed vertices aren't clipped by user planes.
+                k.clip = if k.rhw { 0 } else { clip_mask };
                 let mut inp = ffp_wgsl::Inputs::default();
                 let mut locs = Vec::new();
                 for e in &elems {
@@ -1276,23 +1820,27 @@ impl Gpu {
         let vertex_fog = matches!(vs_key, ModKey::Vs(..))
             || matches!(vs_key, ModKey::FfpVs(k, _) if k.fog != 0 && k.fog != 5);
         let mut arr_mask = 0u16;
+        let mut ps_sm3 = false;
+        let (common, ver) = frag_state(st, ps_obj, vertex_fog);
         let ps_key = match ps_obj {
             Some(obj) => {
                 let mut key = glsl::PsKey {
-                    common: gl::Backend::frag_common(st, vertex_fog),
+                    common,
                     ..Default::default()
                 };
-                let ver = st.objects[&obj]
-                    .blob
-                    .get(..4)
-                    .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) & 0xffff);
-                if ver >= 0x0300 {
-                    key.common.fog = 0;
-                }
+                ps_sm3 = ver >= 0x0300;
                 for i in 0..16 {
                     if let Some((ty, _)) = gl::Backend::stage_texture(st, i) {
                         if ver < 0x0200 {
                             key.tex_types[i] = ty;
+                        }
+                        // Only where the dcl and the bound texture disagree (2D vs volume),
+                        // so matching draws share one program.
+                        let (vol, two_d) = st.objects[&obj].sampler_dcls;
+                        match ty {
+                            0 if vol & (1 << i) != 0 => key.bound_2d |= 1 << i,
+                            2 if two_d & (1 << i) != 0 => key.bound_3d |= 1 << i,
+                            _ => {}
                         }
                         key.fixups[i] = self.stage_fixup(st, i);
                         if self.arrayed_stage(ctx, st, i) {
@@ -1311,7 +1859,7 @@ impl Gpu {
             }
             None => {
                 let mut k = gl::Backend::ffp_ps_key(st);
-                k.common = gl::Backend::frag_common(st, vertex_fog);
+                k.common = common;
                 for i in 0..k.count as usize {
                     k.stages[i].fixup = self.stage_fixup(st, i);
                     if self.arrayed_stage(ctx, st, i) {
@@ -1322,27 +1870,93 @@ impl Gpu {
                 ModKey::FfpPs(k)
             }
         };
+        let fog_vs = FogVs {
+            shader: matches!(vs_key, ModKey::Vs(..)),
+            rhw_flat_z: matches!(vs_key, ModKey::FfpVs(k, _) if k.rhw_flat_z),
+        };
+        note_table_fog(st, common.fog, fog_vs);
         let Some(vm) = self.module(st, vs_key) else {
             return;
         };
-        let (vs_h, vs_size, vs_layout) = (vm.h, vm.size, vm.layout);
+        // The extra interpolators: a vs_3_0's links and the clip distances share LINKS
+        // locations; past them, the clip planes are left out.
+        if let ModKey::Vs(o, mut k) = vs_key
+            && k.clip != 0
+            && vm.links.iter().filter(|&&c| c != 0).count() + wgsl::clip_vec4s(k.clip) > wgsl::LINKS
+        {
+            crate::faked::faked!(
+                "d3d9",
+                "user clip planes with a vs_3_0 using every extra interpolator: not clipped"
+            );
+            k.clip = 0;
+            vs_key = ModKey::Vs(o, k);
+        }
+        let Some(vm) = self.module(st, vs_key) else {
+            return;
+        };
+        // The clip distance interpolators the pixel stage tests.
+        let clip = match vs_key {
+            ModKey::Vs(_, k) => wgsl::clip_vec4s(k.clip) as u8,
+            ModKey::FfpVs(k, _) => wgsl::clip_vec4s(k.clip) as u8,
+            _ => 0,
+        };
+        let ps_key = match ps_key {
+            ModKey::Ps(o, mut k) => {
+                k.clip = clip;
+                ModKey::Ps(o, k)
+            }
+            ModKey::FfpPs(mut k) => {
+                k.clip = clip;
+                ModKey::FfpPs(k)
+            }
+            k => k,
+        };
+        let (vs_h, vs_size, vs_layout, vs_samplers, vs_tex_types, vs_links) = (
+            vm.h,
+            vm.size,
+            vm.layout,
+            vm.samplers,
+            vm.tex_types,
+            vm.links,
+        );
+        // A ps_3_0 finds the vertex shader's extra interpolators by semantic (wgsl::LINKS).
+        let ps_key = match ps_key {
+            ModKey::Ps(o, mut k) if ps_sm3 => {
+                k.links = vs_links;
+                ModKey::Ps(o, k)
+            }
+            k => k,
+        };
         let Some(pm) = self.module(st, ps_key) else {
             return;
         };
-        let (ps_h, ps_size, ps_layout, samplers, tex_types) =
-            (pm.h, pm.size, pm.layout, pm.samplers, pm.tex_types);
+        let (ps_h, ps_size, ps_layout, samplers, tex_types, outputs) = (
+            pm.h,
+            pm.size,
+            pm.layout,
+            pm.samplers,
+            pm.tex_types,
+            pm.outputs,
+        );
 
         // Textures: the signature, views and samplers.
         let mut sig: Sig = Vec::new();
         let mut entries: Vec<(H, H)> = Vec::new();
         let dump = keydump(st.frames);
         let mut tex_info = String::new();
-        for n in 0..16usize {
-            if samplers & (1 << n) == 0 {
-                continue;
-            }
-            let ty = tex_types[n];
-            let want_arr = arr_mask & (1 << n) != 0;
+        // The pixel stage's samplers (slots 0-15), then the vertex stage's (vertex texture
+        // fetch: D3DVERTEXTEXTURESAMPLER0-3, slots 16-19, never arrayed).
+        let pixel = (0..16usize).filter(|&n| samplers & (1 << n) != 0);
+        let vertex = (0..4usize)
+            .filter(|&n| vs_samplers & (1 << n) != 0)
+            .map(|n| wgsl::VERTEX_SAMPLER_SLOT as usize + n);
+        for n in pixel.chain(vertex).collect::<Vec<_>>() {
+            let ty = if n >= 16 {
+                vs_tex_types[n - 16]
+            } else {
+                tex_types[n]
+            };
+            let want_arr = n < 16 && arr_mask & (1 << n) != 0;
             let dim = if want_arr { 3 } else { ty };
             let t = st.textures.get(&(n as u32)).copied().unwrap_or(0);
             let mut chosen = None;
@@ -1363,6 +1977,12 @@ impl Gpu {
                     self.core.used_tex.insert(th);
                     let smp = self.sampler(&sstate, levels, filt);
                     chosen = Some((view, smp, filt));
+                } else if n >= 16 && self.textures.get(&t).is_some_and(|x| x.arrayed) {
+                    crate::faked::faked!(
+                        "d3d9",
+                        "vertex texture fetch from a texture array layer (THESEUS_D3D9_TEXARRAY) \
+                         sampled as a blank texture"
+                    );
                 }
             }
             let (view, smp, filt) = chosen.unwrap_or_else(|| {
@@ -1430,10 +2050,27 @@ impl Gpu {
             };
             strides.push(stride);
         }
-        if strides.iter().any(|s| s % 4 != 0) {
-            self.core
-                .warn_once(format!("vertex stride not a multiple of 4: {strides:?}"));
-            return;
+        // Streams whose stride isn't a multiple of 4 go through the scratch buffer re-strided
+        // (`restride`); the pipeline reads them at the padded stride.
+        let restrided = strides.iter().any(|s| s % 4 != 0);
+        // (A guest stride: rounded up saturating, as one past u32 is no real stride.)
+        let pad = |s: u32| s.saturating_add(3) & !3;
+        // The instance streams among the draw's (bit per slot).
+        let mut steps = 0u8;
+        if d.up.is_none() && indexed_draw(d) {
+            for (slot, &s) in streams.iter().enumerate() {
+                let f = st.stream_freq.get(s as usize).copied().unwrap_or(1);
+                if f & super::STREAMSOURCE_INSTANCEDATA != 0 {
+                    steps |= 1 << slot;
+                }
+            }
+        }
+        if (asked > 1 || steps != 0) && !self.instancing {
+            crate::faked::faked!(
+                "d3d9",
+                "SetStreamSourceFreq instancing drawn once (the page doesn't step vertex buffers per instance)"
+            );
+            steps = 0;
         }
         let mut attrs: Vec<Attr> = Vec::new();
         for &(loc, e) in &locations {
@@ -1457,6 +2094,7 @@ impl Gpu {
         let direct = d.up.is_none()
             && d.up_indices.is_none()
             && !fan
+            && !restrided
             && streams.iter().all(|s| {
                 st.streams
                     .get(s)
@@ -1475,15 +2113,15 @@ impl Gpu {
                 Some(_) => (0, u32::MAX as u64),
                 None => (d.start.max(0) as u64, verts as u64),
             };
-            let base = if d.indexed.is_some() {
-                d.start.max(0) as u64
-            } else {
-                0
-            };
+            let lo = first_vertex(d.start, first, d.indexed.is_some());
             for (slot, &s) in streams.iter().enumerate() {
+                if steps & (1 << slot) != 0 {
+                    continue;
+                }
                 let (vb, off, stride) = st.streams[&s];
-                let start = off as u64 + (base + first) * stride as u64;
-                let len = (num * stride as u64).min(u32::MAX as u64);
+                // (Guest values: saturating, past u32 being clamped below anyway.)
+                let start = (off as u64).saturating_add(lo.saturating_mul(stride as u64));
+                let len = num.saturating_mul(stride as u64).min(u32::MAX as u64);
                 let Some(h) = self.sync_buffer(
                     ctx,
                     st,
@@ -1570,6 +2208,9 @@ impl Gpu {
                 num = if fan { d.count + 2 } else { verts };
             }
             for (slot, &s) in streams.iter().enumerate() {
+                if steps & (1 << slot) != 0 {
+                    continue;
+                }
                 let (addr, stride) = match d.up {
                     Some((p, stride)) => (p, stride),
                     None => {
@@ -1583,13 +2224,17 @@ impl Gpu {
                         (o.data + off, stride)
                     }
                 };
-                let start = addr as usize + (first * stride) as usize;
-                let mem_len = ctx.memory.bytes.len();
-                let len = (num * stride) as usize;
-                if start + len > mem_len {
+                // The guest's vertices, or nothing drawn if they aren't all in its memory.
+                let range = (addr as u64 + first as u64 * stride as u64) as usize;
+                let len = (num as u64 * stride as u64) as usize;
+                let Some(src) = ctx.memory.bytes.get(range..).and_then(|m| m.get(..len)) else {
+                    return;
+                };
+                // (More than the scratch buffer holds can't be drawn from it.)
+                if src.len() > SCRATCH_BYTES as usize {
                     return;
                 }
-                let bytes = ctx.memory.bytes[start..][..len].to_vec();
+                let bytes = restride(src, stride, pad(stride));
                 let Some(at) = self.core.scratch(&bytes, 4) else {
                     return;
                 };
@@ -1637,12 +2282,22 @@ impl Gpu {
         let pk = PipeKey {
             vs: vs_h,
             ps: ps_h,
-            strides,
+            strides: strides.iter().map(|&s| pad(s)).collect(),
             attrs,
+            steps,
             topology,
             strip_index: if is_indexed { strip_index } else { 0 },
             state,
             colors,
+            no_alpha: (0..4).fold(0u8, |m, i| {
+                let na = owners[i] != 0
+                    && st
+                        .objects
+                        .get(&owners[i])
+                        .is_some_and(|o| no_alpha_target(o.format));
+                m | (na as u8) << i
+            }),
+            outputs,
             depth: dformat,
             layout,
         };
@@ -1696,7 +2351,51 @@ impl Gpu {
         let vbase = self.core.block(vb, true);
         let pbase = self.core.block(pb, false);
         let did = self.core.hd.len() as u32;
-        self.core.hd.push([vbase, pbase, 0, 0]);
+        // One header per instance (the instance index is the header's index): all the same.
+        for _ in 0..instances {
+            self.core.hd.push([vbase, pbase, 0, 0]);
+        }
+        // Instance streams: copied to the scratch buffer at an offset of at least
+        // did * stride and bound did records earlier, so that instance i (firstInstance + i)
+        // reads record i.
+        for (slot, &s) in streams.iter().enumerate() {
+            if steps & (1 << slot) == 0 {
+                continue;
+            }
+            let Some(&(vb, off, stride)) = st.streams.get(&s) else {
+                return;
+            };
+            let Some(o) = st.objects.get(&vb).filter(|o| o.data != 0) else {
+                return;
+            };
+            // (inst_room made room for these: a range that doesn't fit usize draws nothing.)
+            let start = (o.data as u64).checked_add(off as u64).map(usize::try_from);
+            let len = (instances as u64)
+                .checked_mul(stride as u64)
+                .map(usize::try_from);
+            let (Some(Ok(start)), Some(Ok(len))) = (start, len) else {
+                return;
+            };
+            let Some(src) = ctx.memory.bytes.get(start..).and_then(|m| m.get(..len)) else {
+                return;
+            };
+            let ps = pad(stride);
+            if src.len() > SCRATCH_BYTES as usize {
+                return;
+            }
+            let bytes = restride(src, stride, ps);
+            let Some(Ok(back)) = (did as u64).checked_mul(ps as u64).map(usize::try_from) else {
+                return;
+            };
+            let Some(at) = self.core.scratch_from(&bytes, back) else {
+                return;
+            };
+            let Some(base) = u32::try_from(back).ok().and_then(|b| at.checked_sub(b)) else {
+                return;
+            };
+            let sh = self.core.scratch_buf;
+            self.core.set_vb(slot, sh, base);
+        }
 
         if dump {
             let t = self.core.cur.targets.unwrap_or_default();
@@ -1735,6 +2434,8 @@ impl Gpu {
             s.draws += 1;
         }
         let mergeable = self.core.merge
+            && instances == 1
+            && steps == 0
             && direct
             && topology == 3
             && d.indexed.is_some_and(|(_, _, num)| num != 0)
@@ -1769,7 +2470,7 @@ impl Gpu {
         }
         if is_indexed {
             self.core
-                .draw_now(true, count, first_index, base_vertex, did);
+                .draw_instances(true, count, instances, first_index, base_vertex, did);
         } else {
             let first = if direct { d.start.max(0) as u32 } else { 0 };
             self.core.draw_now(false, count, first, 0, did);
@@ -1804,6 +2505,7 @@ impl Gpu {
         gl::texture_format(o).map_or(0, |f| f.fixup.code())
     }
 
+    // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_device_apply_stateblock
     fn vs_block(&self, st: &State, key: ModKey, size: u32, l: &wgsl::Layout) -> Vec<[u32; 4]> {
         let mut b = vec![[0u32; 4]; size as usize];
         let [vx, vy, vw, vh, _, _] = st.viewport;
@@ -1811,7 +2513,20 @@ impl Gpu {
         b[0] = f4(self.posfix);
         let r = &st.render_states;
         match key {
-            ModKey::Vs(..) => {
+            ModKey::Vs(_, k) => {
+                // User clip planes, as they are (clip space), after the position fixup.
+                if k.clip != 0 {
+                    for (n, p) in st
+                        .clip_planes
+                        .iter()
+                        .take(super::MAX_CLIP_PLANES)
+                        .enumerate()
+                    {
+                        if let Some(d) = b.get_mut(1 + n) {
+                            *d = *p;
+                        }
+                    }
+                }
                 let n = (l.consts as usize).min(st.vs_const_f.len());
                 for (k, c) in st.vs_const_f[..n].iter().enumerate() {
                     b[l.c as usize + k] = c.map(f32::to_bits);
@@ -1869,6 +2584,22 @@ impl Gpu {
                 b[vs::MAT_POWER as usize] = f4([m[16], 0.0, 0.0, 0.0]);
                 b[vs::AMBIENT as usize] = f4(gl::color(r[rs::AMBIENT]));
                 b[vs::FOG as usize] = f4(fog_param(st));
+                // User clip planes in eye space: (V⁻¹)ᵀ c, so that dot(c', V M p) = dot(c, M p).
+                // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (clip planes
+                // of the fixed-function pipeline)
+                if k.clip != 0 && size >= vs::CLIP_SIZE {
+                    let it = transpose(&invert(&view).unwrap_or(ident));
+                    for (n, p) in st
+                        .clip_planes
+                        .iter()
+                        .take(super::MAX_CLIP_PLANES)
+                        .enumerate()
+                    {
+                        if let Some(d) = b.get_mut((vs::CLIP as usize).saturating_add(n)) {
+                            *d = f4(transform4(&it, p.map(f32::from_bits)));
+                        }
+                    }
+                }
                 b[vs::POINTSIZE as usize] = [
                     r[rs::POINTSIZE],
                     r[rs::POINTSIZE_MIN],
@@ -1972,8 +2703,16 @@ impl Gpu {
                     b[bo as usize][0] = bits;
                 }
             }
-            ModKey::FfpPs(_) => {
+            ModKey::FfpPs(k) => {
                 use ffp_wgsl::ps;
+                if k.color_key {
+                    let ck = st.color_key.unwrap_or_default();
+                    let at = ps::COLORKEY as usize;
+                    if let Some([lo, hi, ..]) = b.get_mut(at..) {
+                        *lo = f4([ck[0], ck[1], ck[2], ck[3]]);
+                        *hi = f4([ck[4], ck[5], ck[6], ck[7]]);
+                    }
+                }
                 b[ps::TFACTOR as usize] = f4(gl::color(r[rs::TEXTUREFACTOR]));
                 for (i, s) in st.stage_states.iter().take(8).enumerate() {
                     b[ps::TSSCONST as usize + i] = f4(gl::color(s[tss::CONSTANT]));
@@ -2070,17 +2809,11 @@ impl Backend for WebGpu {
                         true
                     }
                 });
-                let gone: Vec<_> = g
-                    .core
-                    .bind_groups
-                    .keys()
-                    .filter(|k| k.1.iter().any(|e| dead.contains(&e.0)))
-                    .cloned()
-                    .collect();
-                for k in gone {
-                    if let Some(b) = g.core.bind_groups.remove(&k) {
-                        g.core.emit(Op::Destroy, &[b]);
+                for b in g.core.bind_groups.forget_views(&dead) {
+                    if g.core.cur.bg1 == b {
+                        g.core.cur.bg1 = 0;
                     }
+                    g.core.emit(Op::Destroy, &[b]);
                 }
                 let subst: Vec<_> = g
                     .depth_subst
@@ -2241,6 +2974,10 @@ impl Backend for WebGpu {
         .unwrap_or(false)
     }
 
+    fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
+        with(|g| g.gen_mips(ctx, st, tex));
+    }
+
     fn stretch_rect(
         ctx: &Context,
         st: &mut State,
@@ -2324,65 +3061,83 @@ impl Backend for WebGpu {
     }
 
     fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
-        let o = st.objects.get(&surface)?.clone();
-        let mut px = vec![0u8; (o.width * o.height * 4) as usize];
-        let fmt_ = with(|g| {
-            let (owner, target, level) = gl::surface_place(st, surface)?;
-            let t = g.texture(ctx, st, owner)?;
-            if t.bpt != 4 || t.block {
-                return None;
+        let Texels::Read(mut px, fmt_) = read_texels(ctx, st, surface) else {
+            return None;
+        };
+        match fmt_ {
+            "bgra8unorm" => {
+                for p in px.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
             }
-            let (h, f) = (t.h, t.format);
-            let layer = if target >= 0x8515 { target - 0x8515 } else { 0 } + t.base;
-            g.core.submit();
-            g.core.emit(
-                Op::ReadTexture,
-                &[
-                    h,
-                    level,
-                    layer,
-                    o.width,
-                    o.height,
-                    4,
-                    g.core.rec.read_ptr(px.as_mut_ptr()),
-                ],
-            );
-            g.core.flush_run();
-            g.core.rec.sync();
-            Some(f)
-        })??;
-        if fmt_ == "bgra8unorm" {
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2);
-            }
+            "rgba8unorm" => {}
+            // (Raw float/10-bit texels aren't RGBA8: read_back takes those.)
+            _ => return None,
         }
         Some(px)
     }
 
+    // Wine: dlls/wined3d/texture.c wined3d_texture_download_data (the target read in its own
+    // format, then in the destination's: dlls/d3d9/device.c d3d9_device_GetRenderTargetData)
     fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
-        let Some(mut px) = Self::read_rgba(ctx, st, surface) else {
-            return;
+        let (px, src) = match read_texels(ctx, st, surface) {
+            Texels::Read(px, src) => (px, src),
+            Texels::Unread => return,
+            Texels::NotFourBytes => {
+                crate::faked::faked!(
+                    "d3d9",
+                    "GetRenderTargetData/LockRect of a render target (WebGPU backend): a target other than 32 bits a texel leaves the destination unwritten"
+                );
+                return;
+            }
         };
         let (Some(o), Some(dst)) = (st.objects.get(&surface), st.objects.get(&into)) else {
             return;
         };
-        if dst.data == 0 || super::format_block(dst.format).1 != 4 {
+        if dst.data == 0 {
             return;
         }
+        let Some(how) = read_back_layout(src, dst.format) else {
+            crate::faked::faked!(
+                "d3d9",
+                "GetRenderTargetData/LockRect of a render target (WebGPU backend): a destination format other than the target's (or its R/B-swapped twin) leaves the destination unwritten"
+            );
+            return;
+        };
         let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
-        for p in px.chunks_exact_mut(4) {
-            p.swap(0, 2);
-        }
+        let dst_format = dst.format;
         for y in 0..o.height.min(dst.height) {
             for x in 0..o.width.min(dst.width) {
-                let s = &px[((y * o.width + x) * 4) as usize..][..4];
-                let at = dst.data + y * pitch + x * 4;
-                ctx.memory[at..][..4].copy_from_slice(s);
+                let Some(i) = y
+                    .checked_mul(o.width)
+                    .and_then(|i| i.checked_add(x))
+                    .and_then(|i| i.checked_mul(4))
+                else {
+                    return;
+                };
+                let Some(&[b0, b1, b2, b3]) = px
+                    .get(i as usize..(i as usize).saturating_add(4))
+                    .and_then(|s| <&[u8; 4]>::try_from(s).ok())
+                else {
+                    return;
+                };
+                let Some(v) = raw_texel(how, dst_format, [b0, b1, b2, b3]) else {
+                    return;
+                };
+                let at = dst
+                    .data
+                    .wrapping_add(y.wrapping_mul(pitch))
+                    .wrapping_add(x.wrapping_mul(4));
+                ctx.memory.write::<[u8; 4]>(at, v);
             }
         }
     }
 
     fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
+        // A scripted wait for a pixel (THESEUS_INPUT until:/tapuntil:) looks at presented frames:
+        // in the browser none comes back to the window, so the frame's pixel is read here, while
+        // a wait is on (issue 2204). Natively the window's copy feeds it too; the same pixel.
+        crate::user32::script::probe_present(|x, y| pixel_of(ctx, st, backbuffer, x, y));
         with(|g| {
             let Some((v, owner)) = g.attachment(ctx, st, backbuffer) else {
                 return;
@@ -2396,7 +3151,7 @@ impl Backend for WebGpu {
             g.core.flush_run();
             g.core.rec.send(true);
         });
-        None
+        Frame::None
     }
 
     fn show(_ctx: &mut Context, _frame: Frame) {
@@ -2420,5 +3175,577 @@ impl Backend for WebGpu {
 
     fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
         gl::dump_unlocked(ctx, st, surface)
+    }
+}
+
+/// `surface`'s color (0xRRGGBB) at its pixel (x, y) from the top left, for a scripted wait
+/// (probe_present): the texel copied into a 1x1 texture and that read back (the page waits for
+/// it), not the whole frame. WebGPU's texel coordinates count rows from the top, as
+/// Direct3D's surfaces do (WebGPU spec, texture coordinates: the origin is the top left
+/// texel); bgra8unorm's bytes are B, G, R, A and rgba8unorm's R, G, B, A (WebGPU spec, texture
+/// formats). None outside the surface, or for a target in another format (faked!).
+// provenance: clean (WebGPU spec copyTextureToTexture and texture formats)
+fn pixel_of(ctx: &Context, st: &mut State, surface: u32, x: u32, y: u32) -> Option<u32> {
+    let o = st.objects.get(&surface)?;
+    if x >= o.width || y >= o.height {
+        return None;
+    }
+    let mut px = [0u8; 4];
+    let format = with(|g| {
+        let (owner, target, level) = gl::surface_place(st, surface)?;
+        let t = g.texture(ctx, st, owner)?;
+        let (th, format, base) = (t.h, t.format, t.base);
+        if !matches!(format, "bgra8unorm" | "rgba8unorm") {
+            return Some(None);
+        }
+        let layer = target.checked_sub(0x8515).unwrap_or(0).wrapping_add(base);
+        let one = match g.probe.get(format) {
+            Some(&h) => h,
+            None => {
+                let h = g.core.rec.create(
+                    K::Texture,
+                    &format!(
+                        r#"{{"w":1,"h":1,"d":1,"levels":1,"format":"{format}","dim":"2d","usage":{},"label":"until probe"}}"#,
+                        TEX_USAGE_COPY_DST | TEX_USAGE_COPY_SRC
+                    ),
+                );
+                g.probe.insert(format, h);
+                h
+            }
+        };
+        // The frame's draws and their staged data go first (as read_texels'); ReadTexture
+        // submits the copy (web/webgpu.ts readTexture, webgpu/native.rs op 52).
+        g.core.submit();
+        g.core
+            .emit(Op::CopyTexture, &[th, level, layer, x, y, one, 0, 0, 0, 0, 1, 1]);
+        let at = g.core.rec.read_ptr(px.as_mut_ptr());
+        g.core.emit(Op::ReadTexture, &[one, 0, 0, 1, 1, 4, at]);
+        g.core.flush_run();
+        g.core.rec.sync();
+        Some(Some(format))
+    })
+    .flatten();
+    let [p0, p1, p2, _] = px;
+    let [r, g, b] = match format? {
+        Some("bgra8unorm") => [p2, p1, p0],
+        Some(_) => [p0, p1, p2],
+        None => {
+            crate::faked::faked!(
+                "d3d9",
+                "THESEUS_INPUT until: on the WebGPU backend: a frame not 8 bits a channel (bgra8unorm/rgba8unorm) isn't read, so the wait doesn't end"
+            );
+            return None;
+        }
+    };
+    Some(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
+}
+
+/// A render target's texels read back: raw, `bpt` 4 (its WebGPU format named), or why not.
+enum Texels {
+    Read(Vec<u8>, &'static str),
+    /// No such surface, or the read failed.
+    Unread,
+    /// A target not 32 bits a texel (or block-compressed): not read.
+    NotFourBytes,
+}
+
+/// `surface`'s level as stored (WebGPU's ReadTexture copies the texels' raw bytes).
+fn read_texels(ctx: &Context, st: &mut State, surface: u32) -> Texels {
+    let Some(o) = st.objects.get(&surface).cloned() else {
+        return Texels::Unread;
+    };
+    let Some(len) = (o.width as usize)
+        .checked_mul(o.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Texels::Unread;
+    };
+    let mut px = vec![0u8; len];
+    let read = with(|g| {
+        let (owner, target, level) = gl::surface_place(st, surface)?;
+        let t = g.texture(ctx, st, owner)?;
+        if t.bpt != 4 || t.block {
+            return Some(None);
+        }
+        let (h, f) = (t.h, t.format);
+        let layer = target.checked_sub(0x8515).unwrap_or(0).wrapping_add(t.base);
+        g.core.submit();
+        g.core.emit(
+            Op::ReadTexture,
+            &[
+                h,
+                level,
+                layer,
+                o.width,
+                o.height,
+                4,
+                g.core.rec.read_ptr(px.as_mut_ptr()),
+            ],
+        );
+        g.core.flush_run();
+        g.core.rec.sync();
+        Some(Some(f))
+    })
+    .flatten();
+    match read {
+        Some(Some(f)) => Texels::Read(px, f),
+        Some(None) => Texels::NotFourBytes,
+        None => Texels::Unread,
+    }
+}
+
+/// How a raw texel of a WebGPU target becomes a destination's 4 bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layout {
+    /// The same layout: copied.
+    Same,
+    /// 8-bit RGBA one way, BGRA the other: bytes 0 and 2 swapped.
+    SwapRB8,
+    /// rgb10a2unorm (A2B10G10R10's layout) into 10-bit D3D formats (gl::rgb10a2_texel).
+    Ten,
+}
+
+/// The way texels of WebGPU format `src` read back into D3D format `dst` (by the formats'
+/// layouts, MS docs D3DFORMAT and the WebGPU spec's texture formats: bgra8unorm is
+/// A8R8G8B8/X8R8G8B8's bytes, rgba8unorm A8B8G8R8/X8B8G8R8's, r32float R32F's, rg16float
+/// G16R16F's, rgb10a2unorm A2B10G10R10's), None where they differ in more than R/B order.
+// provenance: clean (MS docs D3DFORMAT; WebGPU spec texture formats)
+fn read_back_layout(src: &str, dst: u32) -> Option<Layout> {
+    let rgba8 = matches!(dst, fmt::A8B8G8R8 | fmt::X8B8G8R8);
+    let bgra8 = matches!(dst, fmt::A8R8G8B8 | fmt::X8R8G8B8);
+    Some(match src {
+        "bgra8unorm" if bgra8 => Layout::Same,
+        "rgba8unorm" if rgba8 => Layout::Same,
+        "bgra8unorm" | "rgba8unorm" if rgba8 || bgra8 => Layout::SwapRB8,
+        "r32float" if dst == fmt::R32F => Layout::Same,
+        "rg16float" if dst == fmt::G16R16F => Layout::Same,
+        "rgb10a2unorm" if matches!(dst, fmt::A2B10G10R10 | fmt::A2R10G10B10) => Layout::Ten,
+        _ => return None,
+    })
+}
+
+/// One raw texel `b` read back in `dst`'s bytes, by `how` (read_back_layout).
+fn raw_texel(how: Layout, dst: u32, b: [u8; 4]) -> Option<[u8; 4]> {
+    Some(match how {
+        Layout::Same => b,
+        Layout::SwapRB8 => [b[2], b[1], b[0], b[3]],
+        Layout::Ten => gl::rgb10a2_texel(dst, u32::from_le_bytes(b))?.to_le_bytes(),
+    })
+}
+
+/// A pixel shader's version (0x0300 for ps_3_0) from its token stream's first dword.
+fn ps_version(st: &State, obj: u32) -> u32 {
+    st.objects
+        .get(&obj)
+        .and_then(|o| o.blob.first_chunk::<4>())
+        .map_or(0, |b| u32::from_le_bytes(*b) & 0xffff)
+}
+
+/// A draw's fragment state and its pixel shader's version (ps_version; 0 without one). The
+/// fog (glsl::FragCommon::fog: 1..=3 table fog LINEAR, EXP, EXP2, 4 the vertex fog factor) is
+/// none behind a ps_3_0, which does its own fog, as on GL.
+fn frag_state(st: &State, ps_obj: Option<u32>, vertex_fog: bool) -> (glsl::FragCommon, u32) {
+    let ver = ps_obj.map_or(0, |obj| ps_version(st, obj));
+    let mut common = gl::Backend::frag_common(st, vertex_fog);
+    if ver >= 0x0300 {
+        common.fog = 0;
+    }
+    (common, ver)
+}
+
+/// The fog a draw's pixel stage applies (frag_state).
+pub(super) fn frag_fog(st: &State, ps_obj: Option<u32>, vertex_fog: bool) -> u8 {
+    frag_state(st, ps_obj, vertex_fog).0.fog
+}
+
+/// What a draw's vertex stage adds to `table_fog_differs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct FogVs {
+    /// A vertex shader is bound (ModKey::Vs): its oPos.w is unknown on the CPU.
+    pub shader: bool,
+    /// XYZRHW vertices without a depth test (ffp.rs VsKey::rhw_flat_z): z clamped into 0..w.
+    pub rhw_flat_z: bool,
+}
+
+/// Where a draw's table fog here differs from GL's (`table_fog_differs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableFogDiff {
+    /// A perspective projection: the window z, not w.
+    Perspective,
+    /// An orthogonal projection: the window z adds DEPTHBIAS (with a depth attachment) or the
+    /// viewport's depth range.
+    OrthoShifted,
+    /// A vertex shader under an orthogonal projection: the window z is oPos.z / oPos.w, GL's
+    /// fog coordinate oPos.z, and oPos.w is unknown on the CPU.
+    VertexShaderW,
+    /// XYZRHW vertices without a depth test (FogVs::rhw_flat_z) under an orthogonal projection:
+    /// the window z is clamped into 0..1, GL's fog coordinate the vertex's own z.
+    RhwFlatZ,
+}
+
+/// How a draw whose pixel stage applies the fog `fog` (frag_fog) fogs differently here.
+pub(super) fn table_fog_differs(st: &State, fog: u8, vs: FogVs) -> Option<TableFogDiff> {
+    if !(1..=3).contains(&fog) {
+        return None;
+    }
+    let proj = st.transforms.get(&3).copied().unwrap_or(super::IDENTITY);
+    if glsl::fog_coord(&proj) == 2 {
+        return Some(TableFogDiff::Perspective);
+    }
+    if vs.shader {
+        return Some(TableFogDiff::VertexShaderW);
+    }
+    if vs.rhw_flat_z {
+        return Some(TableFogDiff::RhwFlatZ);
+    }
+    let r = &st.render_states;
+    // A pipeline's depthBias is in its depth-stencil state (WebGpu::pipeline): only a draw with
+    // a depth attachment has one.
+    let bias =
+        |i: usize| st.depth_stencil != 0 && r.get(i).is_some_and(|&v| f32::from_bits(v) != 0.0);
+    let [.., minz, maxz] = st.viewport;
+    let shifted = bias(rs::DEPTHBIAS)
+        || bias(rs::SLOPESCALEDEPTHBIAS)
+        || depth_range(minz, maxz) != (0.0, 1.0);
+    shifted.then_some(TableFogDiff::OrthoShifted)
+}
+
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+/// Reports a draw's table fog where it differs from GL's (table_fog_differs; issues 2053, 2111).
+/// Here table fog goes by the fragment's window z, which includes DEPTHBIAS (wgsl.rs
+/// frag_epilogue, ffp_wgsl.rs fog 5). Under a perspective projection GL goes by w (1 / rhw for
+/// XYZRHW: glsl::fog_coord), as d3d9 visual.c test_fog expects from Windows, and the caps carry
+/// WFOG; here they leave it out (raster_caps), and the program sees the difference in readback
+/// and in the caps, hence "faked". (Wine 12.0-rc1 fogs a pre-3.0 vertex shader by w,
+/// fixed-function vertices by abs(ec_pos.z) and XYZRHW ones by ec_pos.z: glsl_shader.c:8146,
+/// 9432, 9436, the todo_wine_if at visual.c:28755.) Under an orthogonal projection GL and Wine
+/// fog fixed-function vertices by gl_Position.z (glsl_shader.c:9425), which is the window z
+/// here only for w = 1 and z within 0..1. Each other case is a soft "differs": DEPTHBIAS or
+/// SLOPESCALEDEPTHBIAS with a depth attachment, or a viewport depth range other than 0..1, shift
+/// it by a bias-sized fraction of the fog range; a vertex shader may output oPos.w != 1 (its own
+/// perspective), and the window z is then oPos.z / oPos.w while GL fogs by oPos.z, with w unknown
+/// on the CPU; XYZRHW vertices without a depth test (rhw_flat_z) have z clamped into 0..1
+/// while GL fogs by their own z (ffp.rs a_pos.z).
+pub(super) fn note_table_fog(st: &State, fog: u8, vs: FogVs) {
+    match table_fog_differs(st, fog, vs) {
+        Some(TableFogDiff::Perspective) => crate::faked::faked!(
+            kind: "faked",
+            "d3d9",
+            "WebGPU table fog goes by the fragment's window z (DEPTHBIAS included), not w (1 / rhw for XYZRHW) as on GL and in Windows; WFOG not reported"
+        ),
+        Some(TableFogDiff::OrthoShifted) => crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "WebGPU orthogonal table fog goes by the fragment's window z, which adds DEPTHBIAS and the viewport's MinZ..MaxZ to the vertex z GL fogs by"
+        ),
+        Some(TableFogDiff::VertexShaderW) => crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "WebGPU table fog behind a vertex shader under an orthogonal projection goes by the window z oPos.z / oPos.w, GL by oPos.z (oPos.w unknown on the CPU)"
+        ),
+        Some(TableFogDiff::RhwFlatZ) => crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "WebGPU table fog of XYZRHW vertices without a depth test goes by the window z clamped into 0..1, GL by the vertex's own z"
+        ),
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(color_mask: u16, blend: bool) -> PipelineKey {
+        PipelineKey {
+            depth: pipeline::Depth {
+                func: None,
+                write: false,
+            },
+            blend: blend.then_some(pipeline::Blend {
+                src: 7,
+                dst: 8,
+                src_alpha: 5,
+                dst_alpha: 6,
+                op: 1,
+                op_alpha: 1,
+                factor: 0,
+            }),
+            cull: 1,
+            color_mask,
+            stencil: None,
+            bias: None,
+        }
+    }
+
+    /// Each target takes its own COLORWRITEENABLE(n) mask; a target the pixel stage doesn't
+    /// write gets 0; every target shares the one blend state, but for float targets (none) and
+    /// targets without alpha (DESTALPHA as ONE).
+    #[test]
+    fn mrt_target_state() {
+        let k = key(0x8_3_1_f, true);
+        assert_eq!(target_state(&k, 0, "bgra8unorm", false, 0b1111).1, 0xf);
+        assert_eq!(target_state(&k, 1, "bgra8unorm", false, 0b1111).1, 0x1);
+        assert_eq!(target_state(&k, 2, "bgra8unorm", false, 0b1111).1, 0x3);
+        assert_eq!(target_state(&k, 3, "bgra8unorm", false, 0b1111).1, 0x8);
+        // Location 2 not written: masked.
+        assert_eq!(target_state(&k, 2, "bgra8unorm", false, 0b1011).1, 0);
+        let b = target_state(&k, 1, "rgba16float", false, 0b11).0.unwrap();
+        assert_eq!((b.src, b.dst), (7, 8));
+        let b = target_state(&k, 1, "bgra8unorm", true, 0b11).0.unwrap();
+        assert_eq!((b.src, b.dst, b.src_alpha, b.dst_alpha), (2, 1, 5, 6));
+        assert!(target_state(&k, 2, "r32float", false, 0b111).0.is_none());
+        assert!(
+            target_state(&key(0xffff, false), 0, "bgra8unorm", false, 1)
+                .0
+                .is_none()
+        );
+    }
+
+    /// D3DTEXF_ANISOTROPIC filters with MAXANISOTROPY (clamped to 16) on filterable textures
+    /// with linear mipmaps, as WebGPU allows; otherwise 1.
+    #[test]
+    fn sampler_anisotropy() {
+        let mut s = [0u32; 14];
+        s[ss::MAGFILTER] = 2;
+        s[ss::MINFILTER] = 3;
+        s[ss::MIPFILTER] = 2;
+        s[ss::MAXANISOTROPY] = 8;
+        assert_eq!(anisotropy(&s, 10, true), 8);
+        s[ss::MAXANISOTROPY] = 64;
+        assert_eq!(anisotropy(&s, 10, true), 16);
+        s[ss::MAXANISOTROPY] = 0;
+        assert_eq!(anisotropy(&s, 10, true), 1);
+        s[ss::MAXANISOTROPY] = 8;
+        assert_eq!(anisotropy(&s, 10, false), 1);
+        assert_eq!(anisotropy(&s, 1, true), 1);
+        s[ss::MIPFILTER] = 1;
+        assert_eq!(anisotropy(&s, 10, true), 1);
+        s[ss::MIPFILTER] = 2;
+        s[ss::MINFILTER] = 2;
+        assert_eq!(anisotropy(&s, 10, true), 1);
+    }
+
+    /// MinZ above MaxZ (or equal) gives MaxZ = MinZ + 0.001, as wined3d; both stay in [0, 1].
+    #[test]
+    fn viewport_depth_range() {
+        let r = |a: f32, b: f32| depth_range(a.to_bits(), b.to_bits());
+        assert_eq!(r(0.0, 1.0), (0.0, 1.0));
+        assert_eq!(r(0.25, 0.5), (0.25, 0.5));
+        let (lo, hi) = r(0.75, 0.25);
+        assert!(lo == 0.75 && (hi - 0.751).abs() < 1e-6);
+        assert_eq!(r(1.0, 0.0), (1.0, 1.0));
+        assert_eq!(r(-1.0, 2.0), (0.0, 1.0));
+        let (lo, hi) = r(f32::NAN, f32::NAN);
+        assert!(lo <= hi && (0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi));
+    }
+
+    /// Fixed-function clip planes go to eye space by the inverse transpose of the view: the
+    /// distance of an eye-space point to the moved plane is the world-space one.
+    #[test]
+    fn clip_plane_to_eye_space() {
+        // A view that translates by (0, 0, 5) and scales x by 2.
+        let mut view = [0.0f32; 16];
+        (view[0], view[5], view[10], view[15]) = (2.0, 1.0, 1.0, 1.0);
+        view[14] = 5.0;
+        let inv = invert(&view).unwrap();
+        let id = super::super::IDENTITY;
+        let prod = super::gl::mat_mul(&view, &inv);
+        for i in 0..16 {
+            assert!((prod[i] - id[i]).abs() < 1e-6, "{prod:?}");
+        }
+        assert!(invert(&[0.0; 16]).is_none());
+        let plane = [1.0, 2.0, 3.0, -4.0];
+        let world = [0.5, -1.0, 2.0, 1.0];
+        let eye = transform4(&view, world);
+        let eplane = transform4(&transpose(&inv), plane);
+        let dot = |a: [f32; 4], b: [f32; 4]| (0..4).map(|i| a[i] * b[i]).sum::<f32>();
+        assert!((dot(eplane, eye) - dot(plane, world)).abs() < 1e-5);
+    }
+
+    /// A locked rectangle's upload: the region, and the guest bytes from its first texel to its
+    /// last at the level's pitch; BC levels in whole blocks; the whole level or an empty
+    /// rectangle isn't a part.
+    #[test]
+    fn sub_rect_upload() {
+        // 64x32 A8R8G8B8 (pitch 256): (8, 4)-(24, 6).
+        let s = sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 24, 6], false).unwrap();
+        assert_eq!(
+            s,
+            SubRect {
+                region: [8, 4, 16, 2],
+                offset: 4 * 256 + 32,
+                len: 256 + 64,
+                rows: 2
+            }
+        );
+        // DXT5 (16-byte blocks) 64x32, pitch 256: (4, 8)-(12, 16) is 2x2 blocks.
+        let s = sub_rect(fmt::DXT5, (64, 32), 256, [4, 8, 12, 16], true).unwrap();
+        assert_eq!(s.region, [4, 8, 8, 8]);
+        assert_eq!((s.offset, s.len, s.rows), (2 * 256 + 16, 256 + 32, 2));
+        // A 6x6 DXT1 level: the last partial block is copied whole.
+        let s = sub_rect(fmt::DXT1, (6, 6), 16, [4, 4, 6, 6], true).unwrap();
+        assert_eq!(s.region, [4, 4, 4, 4]);
+        assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [0, 0, 64, 32], false).is_none());
+        assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 8, 6], false).is_none());
+        assert!(sub_rect(fmt::A8R8G8B8, (64, 32), 256, [8, 4, 65, 6], false).is_none());
+    }
+
+    /// A cube's children map to (level, face) by the levels the program sees, not the texture's
+    /// (an AUTOGENMIPMAP cube: one child per face, its texture with a whole chain).
+    #[test]
+    fn cube_child_place() {
+        assert_eq!(child_place(1, 1), (0, 1));
+        assert_eq!(child_place(5, 1), (0, 5));
+        assert_eq!(child_place(4, 3), (1, 1));
+        assert_eq!(child_place(2, 3), (2, 0));
+    }
+
+    /// The instancing room check with the guest's largest instance count (0x7fffff) and stride
+    /// (65536): no room, whatever the word size (it overflowed 32 bits on wasm32, issue 0807);
+    /// small draws fit; a frame part near its header or scratch limit doesn't.
+    #[test]
+    fn inst_room_largest() {
+        assert!(!inst_room(0, 0, 0x7f_ffff, &[65536]));
+        assert!(!inst_room(0, 0, 0x7f_ffff, &[65536; 15]));
+        assert!(!inst_room(usize::MAX, 0, 1, &[16]));
+        assert!(!inst_room(0, usize::MAX, 1, &[16]));
+        assert!(inst_room(0, 0, 1000, &[64]));
+        assert!(inst_room(10, 1 << 16, 2, &[16, 32]));
+        let headers = HD_BYTES as usize / 16;
+        assert!(!inst_room(headers - 1, 0, 2, &[16]));
+        assert!(!inst_room(0, SCRATCH_BYTES as usize - (1 << 20), 1, &[16]));
+    }
+
+    /// The generated chain's blits: each level from the one above, halved down to 1x1.
+    #[test]
+    fn mip_chain_sizes() {
+        assert_eq!(
+            mip_chain(8, 2, 4),
+            vec![(8, 2, 4, 1), (4, 1, 2, 1), (2, 1, 1, 1)]
+        );
+        assert!(mip_chain(8, 8, 1).is_empty());
+    }
+
+    /// D3DRS_DEPTHBIAS and SLOPESCALEDEPTHBIAS reach the pipeline key and the WebGPU pipeline's
+    /// depthBias (in the format's steps) and depthBiasSlopeScale; 0 and -0.0 don't bias.
+    #[test]
+    fn depth_bias_reaches_pipeline() {
+        let mut st = super::super::State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+        assert_eq!(super::super::pipeline::pipeline_key(&st).bias, None);
+        st.render_states[rs::SLOPESCALEDEPTHBIAS] = (-0.0f32).to_bits();
+        assert_eq!(super::super::pipeline::pipeline_key(&st).bias, None);
+        let b = 2.0f32.powi(-20);
+        st.render_states[rs::DEPTHBIAS] = b.to_bits();
+        st.render_states[rs::SLOPESCALEDEPTHBIAS] = 1.5f32.to_bits();
+        let k = super::super::pipeline::pipeline_key(&st).bias;
+        assert_eq!(
+            k,
+            Some(super::super::pipeline::DepthBias {
+                bias: b.to_bits(),
+                slope: 1.5f32.to_bits(),
+                steps: false,
+            })
+        );
+        assert_eq!(depth_bias(k, "depth24plus-stencil8", true), (16, 1.5));
+        assert_eq!(depth_bias(k, "depth16unorm", true), (0, 1.5));
+        assert_eq!(depth_bias(k, "depth32float", false), (0, 0.0));
+    }
+
+    /// An INSTANCEDATA stream's buffer steps per instance in the pipeline's JSON; others don't.
+    #[test]
+    fn instance_step_json() {
+        let attrs: Vec<Attr> = vec![(0, 0, "float32x3", 0), (4, 1, "float32x4", 16)];
+        assert_eq!(
+            buffers_json(&[12, 64], &attrs, 0b10),
+            r#"{"stride":12,"attrs":[[0,"float32x3",0]]},{"stride":64,"attrs":[[4,"float32x4",16]],"step":"instance"}"#
+        );
+        assert!(!buffers_json(&[12, 64], &attrs, 0).contains("step"));
+    }
+
+    /// A negative base vertex reads from base + lowest index, not from the lowest index alone.
+    #[test]
+    fn negative_base_vertex_range() {
+        assert_eq!(first_vertex(-100, 150, true), 50);
+        assert_eq!(first_vertex(-100, 50, true), 0);
+        assert_eq!(first_vertex(20, 5, true), 25);
+        assert_eq!(first_vertex(0, 7, false), 7);
+    }
+
+    /// A stream of stride 6 is re-strided to 8: each vertex's bytes, then zeros.
+    #[test]
+    fn restride_pads_vertices() {
+        let v: Vec<u8> = (1..=12).collect();
+        assert_eq!(
+            restride(&v, 6, 8),
+            [1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]
+        );
+        assert_eq!(restride(&v, 4, 4), v);
+        assert_eq!(restride(&v, 0, 0), v);
+    }
+
+    /// Against an X8R8G8B8 target, the destination's alpha is 1: DESTALPHA blends as ONE,
+    /// INVDESTALPHA and SRCALPHASAT as ZERO; other factors don't change, nor do targets with
+    /// alpha.
+    #[test]
+    fn x8r8g8b8_target_alpha_reads_one() {
+        assert!(no_alpha_target(fmt::X8R8G8B8));
+        assert!(!no_alpha_target(fmt::A8R8G8B8));
+        assert!(!no_alpha_target(fmt::A16B16G16R16F));
+        assert_eq!(opaque_dst_factor(7), 2);
+        assert_eq!(opaque_dst_factor(8), 1);
+        assert_eq!(opaque_dst_factor(11), 1);
+        for b in [1, 2, 3, 4, 5, 6, 9, 10, 12, 13, 14, 15] {
+            assert_eq!(opaque_dst_factor(b), b);
+        }
+    }
+
+    /// WebGPU read-backs into D3D formats by layout (MS docs D3DFORMAT; WebGPU spec formats):
+    /// bgra8unorm is A8R8G8B8's bytes, rgba8unorm A8B8G8R8's; r32float, rg16float and
+    /// rgb10a2unorm are R32F's, G16R16F's and A2B10G10R10's; A2R10G10B10 swaps R and B (B in
+    /// bits 0-9); anything else isn't written.
+    #[test]
+    fn read_back_layouts() {
+        use Layout::*;
+        assert_eq!(read_back_layout("bgra8unorm", fmt::A8R8G8B8), Some(Same));
+        assert_eq!(read_back_layout("bgra8unorm", fmt::X8R8G8B8), Some(Same));
+        assert_eq!(read_back_layout("rgba8unorm", fmt::A8B8G8R8), Some(Same));
+        assert_eq!(read_back_layout("rgba8unorm", fmt::A8R8G8B8), Some(SwapRB8));
+        assert_eq!(read_back_layout("bgra8unorm", fmt::X8B8G8R8), Some(SwapRB8));
+        assert_eq!(read_back_layout("r32float", fmt::R32F), Some(Same));
+        assert_eq!(read_back_layout("rg16float", fmt::G16R16F), Some(Same));
+        assert_eq!(
+            read_back_layout("rgb10a2unorm", fmt::A2B10G10R10),
+            Some(Ten)
+        );
+        assert_eq!(
+            read_back_layout("rgb10a2unorm", fmt::A2R10G10B10),
+            Some(Ten)
+        );
+        assert_eq!(read_back_layout("r32float", fmt::A8R8G8B8), None);
+        assert_eq!(read_back_layout("bgra8unorm", fmt::R32F), None);
+        assert_eq!(read_back_layout("rg16float", fmt::R32F), None);
+        // 1.0 as an R32F texel stays 0x3f800000; G16R16F (R 1.0, G -2.0) stays as stored.
+        let one = 1.0f32.to_bits().to_le_bytes();
+        assert_eq!(raw_texel(Same, fmt::R32F, one), Some(one));
+        assert_eq!(
+            raw_texel(Same, fmt::G16R16F, [0x00, 0x3c, 0x00, 0xc0]),
+            Some([0x00, 0x3c, 0x00, 0xc0])
+        );
+        assert_eq!(
+            raw_texel(SwapRB8, fmt::A8R8G8B8, [1, 2, 3, 4]),
+            Some([3, 2, 1, 4])
+        );
+        // R 0x3ff, G 0x155, B 1, A 3.
+        let v: u32 = 3 << 30 | 1 << 20 | 0x155 << 10 | 0x3ff;
+        assert_eq!(
+            raw_texel(Ten, fmt::A2R10G10B10, v.to_le_bytes()),
+            Some((3u32 << 30 | 0x3ff << 20 | 0x155 << 10 | 1).to_le_bytes())
+        );
+        assert_eq!(
+            raw_texel(Ten, fmt::A2B10G10R10, v.to_le_bytes()),
+            Some(v.to_le_bytes())
+        );
     }
 }

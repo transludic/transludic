@@ -35,6 +35,8 @@
 //! - **Missing imports** panic when called, unless THESEUS_SOFT_IMPORTS gives their argument
 //!   size: then they fail softly (0, or the failure value THESEUS_SOFT_FAIL gives, and
 //!   ERROR_CALL_NOT_IMPLEMENTED) with a `THESEUS_MISSING` line, so the rest of a test still runs.
+//!   Under THESEUS_SOFT_IMPORTS and THESEUS_SOFT_GPA, GetProcAddress of such a name in a module
+//!   winapi has answers with a soft stub too, not NULL (`SoftExports`).
 //! - **Data imports** (msvcrt's `_acmdln`, ...) are bound by winapi with its x64 feature
 //!   (pe-interp's default feature x64, which also gives the interpreter SSE and cpuid SSE2);
 //!   without it their slots stay 0 and the loader says so.
@@ -54,8 +56,9 @@ const STUB_BASE: u32 = 0xfaf0_0000;
 
 /// The modules' images, as they go into guest memory (`init`).
 static IMAGES: OnceLock<Vec<Image>> = OnceLock::new();
-/// The names of the imports nothing provides, by stub index ("dll!func").
-static MISSING: OnceLock<Vec<String>> = OnceLock::new();
+/// The names of the imports nothing provides, by stub index ("dll!func"): the static imports
+/// first (at load), then the GetProcAddress misses `SoftExports` hands a stub as they're looked up.
+static MISSING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// The winapi DLLs the modules import from (registered as loaded, as tc does).
 static IMPORTED_DLLS: OnceLock<Vec<String>> = OnceLock::new();
 /// The DLLs a layout (THESEUS_PE_LAYOUT) lists: the game's own, even where winapi has the
@@ -66,16 +69,37 @@ static DATA_IMPORTS: OnceLock<Vec<(u32, &'static str, &'static str)>> = OnceLock
 /// DLL -> winapi module (THESEUS_PE_ALIAS, THESEUS_PE_LAYER).
 static ALIASES: OnceLock<Vec<(String, String)>> = OnceLock::new();
 
-/// Soft missing imports (THESEUS_SOFT_IMPORTS): the bytes of arguments each missing import's
-/// callee pops and the value it returns (by stub index), for those whose signature is known.
-static SOFT: OnceLock<Vec<Option<(u32, u32)>>> = OnceLock::new();
+/// Soft missing imports (THESEUS_SOFT_IMPORTS, THESEUS_SOFT_FAIL): "dll!func" -> the bytes of
+/// arguments its callee pops and the value it returns, for those whose signature is known.
+/// Empty without THESEUS_SOFT_IMPORTS.
+static SOFT: OnceLock<std::collections::HashMap<String, (u32, u32)>> = OnceLock::new();
+
+/// THESEUS_SOFT_GPA set (to anything): GetProcAddress also answers a soft-list miss with a soft
+/// stub (`SoftExports`). Opt-in per test file: most Wine tests win_skip a NULL lookup and lose
+/// checks when they call a stub instead (issue 1405), so the harness sets it only where it helps.
+static SOFT_GPA: OnceLock<bool> = OnceLock::new();
+
+/// Stub index N's name and, when it fails softly, (bytes popped, failure value).
+fn stub_entry(n: usize) -> (String, Option<(u32, u32)>) {
+    let missing = MISSING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(name) = missing.get(n) else {
+        return ("?".into(), None);
+    };
+    let soft = SOFT.get().and_then(|s| s.get(name.as_str()).copied());
+    (name.clone(), soft)
+}
 
 fn missing<const N: usize>(ctx: &mut Context) -> Cont {
-    let name = MISSING
-        .get()
-        .and_then(|m| m.get(N))
-        .map_or("?", |s| s.as_str());
-    let Some((pop, fail)) = SOFT.get().and_then(|s| s.get(N).copied().flatten()) else {
+    missing_call(N, ctx)
+}
+
+/// missing::<N>'s body, once (one call count per stub index, as before). Inlined into each of the
+/// 4096 instances it was most of pe-interp's own release compile: 4097 of its 4275 functions,
+/// ~75 s of LLVM in one codegen unit, now ~10 s.
+#[inline(never)]
+fn missing_call(index: usize, ctx: &mut Context) -> Cont {
+    let (name, soft) = stub_entry(index);
+    let Some((pop, fail)) = soft else {
         panic!("import {name} is not implemented")
     };
     // Soft: fail the call as an unimplemented function does (its failure value: 0, or the one
@@ -84,13 +108,13 @@ fn missing<const N: usize>(ctx: &mut Context) -> Cont {
     static CALLS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
     let n = {
         let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-        match calls.iter_mut().find(|(k, _)| *k == N) {
+        match calls.iter_mut().find(|(k, _)| *k == index) {
             Some((_, n)) => {
                 *n += 1;
                 *n
             }
             None => {
-                calls.push((N, 1));
+                calls.push((index, 1));
                 1
             }
         }
@@ -111,26 +135,84 @@ fn missing<const N: usize>(ctx: &mut Context) -> Cont {
 /// and the argument bytes each pops (0 for cdecl). THESEUS_SOFT_FAIL=<file>: lines
 /// `<dll>!<func> <value>`, what those whose 0 means success return instead (decimal or 0x hex;
 /// default 0). deusex-web's conformance harness writes both from Wine's .spec files.
-fn soft_imports(missing: &[String]) -> Vec<Option<(u32, u32)>> {
+fn soft_imports() -> std::collections::HashMap<String, (u32, u32)> {
     let Some(text) = env_file("THESEUS_SOFT_IMPORTS") else {
-        return Vec::new();
+        return Default::default();
     };
     let fail_text = env_file("THESEUS_SOFT_FAIL").unwrap_or_default();
-    let known: std::collections::HashMap<&str, u32> = text
-        .lines()
-        .filter_map(|l| soft_line(l, |v| v.parse().ok()))
-        .collect();
     let fail: std::collections::HashMap<&str, u32> = fail_text
         .lines()
         .filter_map(|l| soft_line(l, parse_u32))
         .collect();
-    missing
-        .iter()
-        .map(|m| {
-            let pop = *known.get(m.as_str())?;
-            Some((pop, fail.get(m.as_str()).copied().unwrap_or(0)))
+    text.lines()
+        .filter_map(|l| soft_line(l, |v| v.parse().ok()))
+        .map(|(name, pop)| {
+            let f = fail.get(name).copied().unwrap_or(0);
+            (name.to_string(), (pop, f))
         })
         .collect()
+}
+
+/// GetProcAddress under THESEUS_SOFT_IMPORTS (Wine's conformance tests): a name winapi lacks in
+/// a module it has gets a soft stub when the soft list knows its signature, as a static import
+/// of it does, instead of NULL. Wine's tests call much of what they look up without checking
+/// for NULL (`pNtCreateFile = (void *)GetProcAddress(hntdll, "NtCreateFile")`, then called),
+/// and a NULL ends the whole test file (issue 1405); the stub fails the call with a
+/// THESEUS_MISSING line and the file goes on. Without THESEUS_SOFT_IMPORTS (games), a miss
+/// stays NULL, which probes such as the CRT's FlsAlloc expect.
+struct SoftExports(winapi::kernel32::Exports);
+
+impl SoftExports {
+    /// A stub for `module!name`: the one it already has, or the next free one (None when the
+    /// soft list doesn't know it or the pool is used up).
+    fn soft_stub(module: &str, name: &str) -> Option<u32> {
+        if !SOFT_GPA.get().copied().unwrap_or(false) {
+            return None;
+        }
+        let key = format!("{module}!{name}");
+        SOFT.get()?.get(key.as_str())?;
+        let mut missing = MISSING.lock().unwrap_or_else(|e| e.into_inner());
+        let k = match missing.iter().position(|m| *m == key) {
+            Some(k) => k,
+            None if missing.len() < STUBS.len() => {
+                missing.push(key);
+                missing.len() - 1
+            }
+            None => return None,
+        };
+        Some(STUB_BASE + u32::try_from(k).ok()?)
+    }
+}
+
+impl winapi::kernel32::DLLs for SoftExports {
+    fn register_export(&mut self, dll: &str, func: &str, addr: u32) {
+        self.0.register_export(dll, func, addr)
+    }
+    fn register_module(&mut self, dll: &str) {
+        self.0.register_module(dll)
+    }
+    fn load_library(&mut self, filename: &str) -> winapi::kernel32::HMODULE {
+        self.0.load_library(filename)
+    }
+    fn module_handle(&self, dll: &str) -> Option<winapi::kernel32::HMODULE> {
+        self.0.module_handle(dll)
+    }
+    fn module_name(&self, hmodule: winapi::kernel32::HMODULE) -> Option<String> {
+        self.0.module_name(hmodule)
+    }
+    fn get_proc_address(&mut self, hmodule: winapi::kernel32::HMODULE, proc_name: &str) -> u32 {
+        let addr = self.0.get_proc_address(hmodule, proc_name);
+        if addr != 0 {
+            return addr;
+        }
+        self.0
+            .module_name(hmodule)
+            .and_then(|module| Self::soft_stub(&module, proc_name))
+            .unwrap_or(0)
+    }
+    fn module_of_address(&self, addr: u32) -> Option<winapi::kernel32::HMODULE> {
+        self.0.module_of_address(addr)
+    }
 }
 
 /// The text of the file an environment variable names (None when unset; empty, with a note,
@@ -273,7 +355,13 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
     }
     let entry = rd32(f, opt + 16)?;
     let preferred = rd32(f, opt + 28)?;
-    let size = runtime::round_to_page(rd32(f, opt + 56)?);
+    let section_alignment = rd32(f, opt + 32)?;
+    // SizeOfImage rounded up to max(SectionAlignment - 1, page mask) + 1, as a section is
+    // (Wine: server/mapping.c get_image_params' map_size).
+    let size_mask = section_alignment.saturating_sub(1).max(0xfff);
+    let size = rd32(f, opt + 56)?
+        .checked_add(size_mask)
+        .map_or(0, |s| s & !size_mask);
     let header_size = rd32(f, opt + 60)?;
     let ndirs = rd32(f, opt + 92)?.min(16);
     let dirs = (0..ndirs)
@@ -296,14 +384,44 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         let va = rd32(f, s + 12)?;
         let raw_size = rd32(f, s + 16)?;
         let raw_off = rd32(f, s + 20)?;
-        let flags = rd32(f, s + 36)?;
-        // As tc's load_pe: a section's raw data is loaded for code and initialized data.
-        if flags & (0x20 | 0x40) != 0 && raw_size != 0 {
-            let lo = (raw_off as usize).min(f.len());
-            let hi = (lo + raw_size as usize).min(f.len());
-            let at = va as usize;
-            let n = (hi - lo).min(image.len().saturating_sub(at));
-            image[at..at + n].copy_from_slice(&f[lo..lo + n]);
+        // Wine: dlls/ntdll/unix/virtual.c map_image_into_view (and tc's section_file_range):
+        // the image fails to load when a section's mapped size reaches past SizeOfImage...
+        const SECTOR: u64 = 0x1ff;
+        let round = |addr: u64, size: u64, mask: u64| ((addr & mask) + size + mask) & !mask;
+        let align_mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+        let map_size = exe::pe::section_map_size(vsize, raw_size, section_alignment);
+        if u64::from(va) + round(u64::from(va), map_size, align_mask) > u64::from(size) {
+            // (load_program's callers log it)
+            return Err(format!(
+                "section {sname} at {va:#x} (mapped size {map_size:#x}) is past SizeOfImage {size:#x}: Wine refuses the image"
+            ));
+        }
+        // ...its raw data is mapped whatever its IMAGE_SCN_CNT_* flags say, read in 0x200-byte
+        // sectors whatever FileAlignment says (PointerToRawData rounded down; its offset in the
+        // sector plus SizeOfRawData rounded up), at most the mapped size; only a section without
+        // a file offset or raw size stays zero. An unpacked dump keeps its packer's
+        // UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903)...
+        let ptr = u64::from(raw_off);
+        let file_size = round(ptr, u64::from(raw_size), SECTOR).min(map_size);
+        if ptr != 0 && file_size != 0 {
+            let file_start = ptr & !SECTOR;
+            let len = f.len() as u64;
+            // ...and the image fails to load when that data is past the file's end (the part
+            // of its last sector past the end reads as zeros).
+            if ptr >= len || file_start + file_size > (len + SECTOR) & !SECTOR {
+                return Err(format!(
+                    "section {sname}: raw data {raw_off:#x}+{raw_size:#x} is past the file's end ({len:#x}): Wine refuses the image"
+                ));
+            }
+            let src = f.get(file_start as usize..(file_start + file_size).min(len) as usize);
+            // In bounds: va + map_size is inside the image (checked above).
+            let dst = image
+                .get_mut(va as usize..)
+                .and_then(|d| d.get_mut(..src?.len()));
+            match (dst, src) {
+                (Some(dst), Some(src)) => dst.copy_from_slice(src),
+                _ => return Err(format!("section {sname}: can't place its raw data")),
+            }
         }
         let mapped = runtime::round_to_page(raw_size.max(vsize)).min(size.saturating_sub(va));
         sections.push((va, mapped, sname));
@@ -470,12 +588,43 @@ fn is_builtin_dll(dll: &str) -> bool {
             .any(|(n, _)| n.split_once("::").is_some_and(|(d, _)| d == stem))
 }
 
+/// The winapi module serving a DLL stem: THESEUS_PE_ALIAS's or THESEUS_PE_LAYER's when they name
+/// one, else winapi::DLL_ALIASES's (d3dx9_34 -> d3dx9_27...), as tc's layout binds imports (issue
+/// 2119). A DLL a layout lists as the program's own keeps its name all the same (FROM_LAYOUT, as
+/// tc's winapi_dll keeps a program module's): is_builtin_dll answers false for it first.
 fn alias(stem: &str) -> Option<&'static str> {
-    ALIASES
-        .get()?
-        .iter()
+    alias_in(env_aliases(), stem)
+}
+
+/// THESEUS_PE_ALIAS's and THESEUS_PE_LAYER's aliases (none before main reads them, as in tests).
+fn env_aliases() -> &'static [(String, String)] {
+    ALIASES.get().map_or(&[], Vec::as_slice)
+}
+
+/// `alias` given the environment's aliases, which come first.
+fn alias_in<'a>(env: &'a [(String, String)], stem: &str) -> Option<&'a str> {
+    env.iter()
         .find(|(d, _)| d == stem)
         .map(|(_, m)| m.as_str())
+        .or_else(|| {
+            winapi::DLL_ALIASES
+                .iter()
+                .find(|(d, _)| *d == stem)
+                .map(|(_, m)| *m)
+        })
+}
+
+/// The aliases `register` exports under the aliased name: the environment's, then the
+/// winapi::DLL_ALIASES ones for DLLs the program imports from winapi (`imported`). Only those, so
+/// GetModuleHandle of an aliased DLL nobody imports stays NULL, as before.
+fn registered_aliases(env: &[(String, String)], imported: &[String]) -> Vec<(String, String)> {
+    let mut out = env.to_vec();
+    for (d, m) in winapi::DLL_ALIASES {
+        if imported.iter().any(|i| i == d) && !out.iter().any(|(e, _)| e == d) {
+            out.push((d.to_string(), m.to_string()));
+        }
+    }
+    out
 }
 
 /// THESEUS_PE_ALIAS (`dll=module,...`) and THESEUS_PE_LAYER's `module <dll> winapi::<module>`.
@@ -583,7 +732,10 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
                 continue;
             }
             let name = file_name(&host);
-            if alias(&dll_name(&name)).is_some() || have(&pes, &name) {
+            // The environment's aliases only: a DLL the layout lists that winapi::DLL_ALIASES
+            // names is the program's own module, as in tc (winapi_dll_in).
+            let stem = dll_name(&name);
+            if env_aliases().iter().any(|(d, _)| *d == stem) || have(&pes, &name) {
                 continue;
             }
             FROM_LAYOUT
@@ -897,13 +1049,32 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
         .enumerate()
         .map(|(i, &(_, f))| (BUILTIN_BASE + i as u32, f))
         .collect();
-    builtins.extend((0..missing.len()).map(|k| (STUB_BASE + k as u32, STUBS[k])));
+    // The whole pool: GetProcAddress misses take stubs past the static imports' (SoftExports).
+    builtins.extend(
+        STUBS
+            .iter()
+            .enumerate()
+            .map(|(k, &f)| (STUB_BASE + k as u32, f)),
+    );
     builtins.sort_by_key(|(a, _)| *a);
-    let _ = SOFT.set(soft_imports(&missing));
-    let _ = MISSING.set(missing);
+    let _ = SOFT.set(soft_imports());
+    let _ = SOFT_GPA.set(envvar::var_os("THESEUS_SOFT_GPA").is_some());
+    *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
     let _ = IMPORTED_DLLS.set(builtin_dlls);
     let _ = IMAGES.set(images);
     Ok(Program { modules, builtins })
+}
+
+/// winapi::NO_GUEST_WRITE's builtins' addresses (their BUILTIN_TABLE index past BUILTIN_BASE).
+#[cfg(feature = "jit")]
+fn no_write_builtins() -> Vec<u32> {
+    winapi::NO_GUEST_WRITE
+        .iter()
+        .filter_map(|name| {
+            let i = winapi::BUILTIN_TABLE.iter().position(|(n, _)| n == name)?;
+            Some(BUILTIN_BASE + i as u32)
+        })
+        .collect()
 }
 
 /// ModuleData::init of the exe: every module's image into guest memory (program::run calls each
@@ -940,7 +1111,11 @@ fn init_none(_regs: &mut Regs, _memory: &mut Memory, _mappings: &mut Mappings) {
 /// program::run's `register`: what GetProcAddress and GetModuleHandle find (see the module
 /// comment). Aliases first, so GetProcAddress on an aliased DLL finds its module's builtins.
 fn register() {
-    for (dll, module) in ALIASES.get().into_iter().flatten() {
+    if SOFT.get().is_some_and(|s| !s.is_empty()) {
+        winapi::kernel32::lock().dlls = Box::new(SoftExports(Default::default()));
+    }
+    let imported = IMPORTED_DLLS.get().map_or(&[][..], Vec::as_slice);
+    for (dll, module) in &registered_aliases(env_aliases(), imported) {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
@@ -1001,13 +1176,61 @@ fn register() {
     }
 }
 
+/// The program this process runs (its host path, absolute): a CreateProcess of its own name
+/// re-runs it.
+static OWN_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// winapi's spawner (kernel32 child.rs): this interpreter on `exe`, or on the program it runs.
+fn spawn(exe: Option<&std::path::Path>) -> Option<std::process::Command> {
+    let me = std::env::current_exe().ok()?;
+    let exe = match exe {
+        Some(p) => p.to_path_buf(),
+        None => OWN_EXE.get()?.clone(),
+    };
+    let mut cmd = std::process::Command::new(me);
+    cmd.arg(exe);
+    Some(cmd)
+}
+
+/// A child process (THESEUS_PARENT_PID) exits once its parent has: Windows would keep it
+/// running, but a harness that stops a test program must not leave its children behind
+/// (counted as faked by kernel32's CreateProcess).
+fn watch_parent() {
+    #[cfg(unix)]
+    if let Some(parent) = envvar::var(winapi::kernel32::PARENT_PID_VAR)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        let _ = std::thread::Builder::new()
+            .name("parent-watch".into())
+            .spawn(move || {
+                loop {
+                    if std::os::unix::process::parent_id() != parent {
+                        eprintln!("pe-interp: parent process {parent} has exited; exiting");
+                        std::process::exit(1);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+    }
+}
+
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
         eprintln!("usage: pe-interp <exe>  (the guest's command line: THESEUS_CMDLINE)");
         std::process::exit(2);
     };
     let _ = ALIASES.set(read_aliases());
+    #[cfg(feature = "jit")]
+    {
+        theseus_jit::install();
+        theseus_jit::set_no_write(no_write_builtins());
+    }
     let path = std::path::PathBuf::from(path);
+    // CreateProcess (issue 1459): children are more pe-interp processes.
+    let _ = OWN_EXE.set(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+    winapi::kernel32::set_spawner(spawn);
+    watch_parent();
     let program = match load_program(&path) {
         Ok(p) => p,
         Err(e) => {
@@ -1043,8 +1266,71 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "tests_sections.rs"]
+mod tests_sections;
+
+#[cfg(test)]
 mod tests {
-    use super::{parse_u32, soft_line};
+    use super::{MISSING, SOFT, SOFT_GPA, STUB_BASE, SoftExports, parse_u32, soft_line};
+    use winapi::kernel32::DLLs;
+
+    /// Issue 1405: under THESEUS_SOFT_IMPORTS and THESEUS_SOFT_GPA a GetProcAddress miss on the
+    /// soft list gets a stub (the same one each time, after the static imports'); a name off the
+    /// list, a module not loaded and an export winapi has answer as before. Without
+    /// THESEUS_SOFT_GPA the miss is NULL, as before. (Statics: one test sets them.)
+    #[test]
+    fn soft_get_proc_address() {
+        let soft = [("ntdll!NtCreateFile".to_string(), (44, 0xc000_0002))];
+        assert!(SOFT.set(soft.into_iter().collect()).is_ok());
+        *MISSING.lock().unwrap() = vec!["kernel32!Static".into()];
+        let mut dlls = SoftExports(Default::default());
+        dlls.register_export("ntdll", "RtlGetVersion", 0xfafb_0010);
+        let ntdll = dlls.load_library("ntdll.dll");
+        assert_ne!(ntdll, 0);
+        // THESEUS_SOFT_GPA unset: NULL, and no stub taken.
+        assert_eq!(dlls.get_proc_address(ntdll, "NtCreateFile"), 0);
+        assert_eq!(MISSING.lock().unwrap().len(), 1);
+        assert!(SOFT_GPA.set(true).is_ok());
+        assert_eq!(dlls.get_proc_address(ntdll, "RtlGetVersion"), 0xfafb_0010);
+        assert_eq!(dlls.get_proc_address(ntdll, "NtCreateFile"), STUB_BASE + 1);
+        assert_eq!(dlls.get_proc_address(ntdll, "NtCreateFile"), STUB_BASE + 1);
+        assert_eq!(dlls.get_proc_address(ntdll, "NtNotOnTheList"), 0);
+        assert_eq!(dlls.get_proc_address(0x1234, "NtCreateFile"), 0);
+        assert_eq!(
+            super::stub_entry(1),
+            ("ntdll!NtCreateFile".into(), Some((44, 0xc000_0002)))
+        );
+        assert_eq!(super::stub_entry(0).1, None);
+    }
+
+    /// Issue 2119: with no THESEUS_PE_ALIAS or THESEUS_PE_LAYER (ALIASES unset, as in a test), an
+    /// import from d3dx9_34 (Crysis's CryRenderD3D9.dll) binds to d3dx9_27's builtins through
+    /// winapi::DLL_ALIASES, as tc's layout binds it (issue 951).
+    #[test]
+    fn static_dll_aliases() {
+        assert_eq!(super::alias("d3dx9_34"), Some("d3dx9_27"));
+        assert!(super::is_builtin_dll("D3DX9_34.dll"));
+        assert!(
+            winapi::BUILTIN_TABLE
+                .iter()
+                .any(|(n, _)| *n == "d3dx9_27::D3DXCreateEffect")
+        );
+        assert_eq!(super::alias("sdl264"), Some("sdl2"));
+        assert_eq!(super::alias("d3dx9_27"), None);
+        assert_eq!(super::alias("kernel32"), None);
+        // THESEUS_PE_ALIAS and THESEUS_PE_LAYER keep priority over the static table.
+        let env = [("d3dx9_34".to_string(), "d3dx9_36".to_string())];
+        assert_eq!(super::alias_in(&env, "d3dx9_34"), Some("d3dx9_36"));
+        assert_eq!(super::alias_in(&env, "d3dx9_35"), Some("d3dx9_27"));
+        // GetProcAddress finds d3dx9_34's functions when the program imports it, and only then.
+        let regs = super::registered_aliases(&[], &["d3dx9_34".to_string()]);
+        assert_eq!(regs, [("d3dx9_34".to_string(), "d3dx9_27".to_string())]);
+        assert!(super::registered_aliases(&[], &[]).is_empty());
+        assert_eq!(
+            super::registered_aliases(&env, &["d3dx9_34".to_string()]),
+            env
+        );
+    }
 
     #[test]
     fn soft_lines() {

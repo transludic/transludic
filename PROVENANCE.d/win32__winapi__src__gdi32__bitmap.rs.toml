@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/bitmap.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/bitmap.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["SetDIBitsToDevice", "SetDIBits", "pal_indices_table", "put_rle", "decode_rle"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice, set_di_bits, bitmapinfo_from_user_bitmapinfo, build_rle_bitmap", "wine-12.0-rc1 dlls/gdi32/dc.c SetDIBitsToDevice"]
+introduced_by = ["0babfa37", "7dac831a", "c5e2393c", "4916e1ee", "5e9de4a7", "8a60e04c"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "the functions listed are wine-port (put_rle and decode_rle: the RLE8/RLE4 decoding of dib.c build_rle_bitmap and nulldrv_SetDIBitsToDevice, decode_rle's absolute-run padding as MS documents it); the rest of bitmap.rs is wine-informed"

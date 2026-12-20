@@ -58,6 +58,36 @@ pub fn reset() {
     with(|s| *s = State::default());
 }
 
+/// A share group's display lists (wglShareLists shares them; contexts.rs).
+pub type Lists = HashMap<u32, Rc<Vec<Command>>>;
+
+/// A context's own list state (contexts.rs keeps it while another context is current): the
+/// error flag, glBegin/glEnd, an open glNewList, glListBase and glCallList's depth.
+#[derive(Default)]
+pub struct ListContext {
+    error: u32,
+    inside: bool,
+    compiling: Option<(u32, u32, Vec<Command>)>,
+    base: u32,
+    depth: u32,
+}
+
+/// Exchange the current context's list state with `o`'s.
+pub fn swap_context(o: &mut ListContext) {
+    with(|s| {
+        std::mem::swap(&mut s.error, &mut o.error);
+        std::mem::swap(&mut s.inside, &mut o.inside);
+        std::mem::swap(&mut s.compiling, &mut o.compiling);
+        std::mem::swap(&mut s.base, &mut o.base);
+        std::mem::swap(&mut s.depth, &mut o.depth);
+    });
+}
+
+/// Exchange the current share group's lists with `o`.
+pub fn swap_lists(o: &mut Lists) {
+    with(|s| std::mem::swap(&mut s.lists, o));
+}
+
 /// Record `e` unless an error is already pending (GL 1.1 spec 2.5: the flag keeps the first).
 pub fn error(e: u32) {
     with(|s| {
@@ -80,6 +110,7 @@ pub fn get_error() -> u32 {
 /// False, with GL_INVALID_OPERATION, between glBegin and glEnd: for every command 2.6.3 doesn't
 /// allow there.
 pub fn outside_begin_end() -> bool {
+    super::contexts::check_current();
     let inside = with(|s| s.inside);
     if inside {
         error(GL_INVALID_OPERATION);
@@ -167,6 +198,9 @@ pub fn end_list() {
         s.lists.insert(name, Rc::new(cmds));
         Some(())
     });
+    if done.is_some() {
+        super::contexts::touch();
+    }
     if done.is_none() {
         error(GL_INVALID_OPERATION);
     }
@@ -225,6 +259,7 @@ pub fn gen_lists(range: i32) -> u32 {
                     for n in first..end {
                         s.lists.insert(n, Rc::new(Vec::new()));
                     }
+                    super::contexts::touch();
                     return first;
                 }
             }
@@ -246,6 +281,7 @@ pub fn delete_lists(list: u32, range: i32) {
             s.lists.remove(&list.wrapping_add(i));
         }
     });
+    super::contexts::touch();
 }
 
 /// The number of commands in list `name` (tests: what a command records).

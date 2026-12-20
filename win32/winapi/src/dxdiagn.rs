@@ -1,12 +1,20 @@
-//! dxdiagn.dll: the DxDiag provider (CoCreateInstance(CLSID_DxDiagProvider)) with the part of
-//! Wine's information tree a game here asks for: DxDiag_DirectSound, whose DxDiag_SoundDevices
-//! holds the one playback device DirectSoundEnumerate reports, and an empty
-//! DxDiag_SoundCaptureDevices (there is no capture device). Halo reads each sound device's
-//! szGuidDeviceID, szDescription, szHardwareID and szDriverVersion to pick its sound setup.
+//! dxdiagn.dll: the DxDiag provider (CoCreateInstance(CLSID_DxDiagProvider)) and Wine's
+//! information tree, built at Initialize: the root's ten children in Wine's order;
+//! DxDiag_SystemInfo from what kernel32 reports (GetVersionExW, GlobalMemoryStatusEx,
+//! GetSystemInfo, the Windows directory, the computer name); DxDiag_DisplayDevices' adapter 0
+//! from what IDirect3D9 reports (GetAdapterIdentifier, GetAdapterDisplayMode, GetDeviceCaps)
+//! and the texture memory IDirect3DDevice9::GetAvailableTextureMem reports; DxDiag_DirectSound,
+//! whose DxDiag_SoundDevices holds the one playback device DirectSoundEnumerate reports, and an
+//! empty DxDiag_SoundCaptureDevices (there is no capture device). Halo reads each sound
+//! device's szGuidDeviceID, szDescription, szHardwareID and szDriverVersion to pick its sound
+//! setup; Crysis (CrySystem.dll) reads DxDiag_SystemInfo's dwDirectXVersionMajor,
+//! dwDirectXVersionMinor and szDirectXVersionLetter.
 //!
-//! Wine's root also has the system, display, DirectInput, DirectMusic, DirectPlay, device, file,
-//! filter and disk containers; they are left out (logged through faked! at Initialize, and each
-//! container or property asked for that isn't here, by name). szHardwareID is what Wine makes
+//! What isn't filled as Wine fills it is logged through faked! where the tree is built:
+//! DxDiag_DirectXFiles and DxDiag_DirectShowFilters are empty, and szProcessorEnglish has no
+//! brand name or clock. Wine's DirectMusic, DirectInput, DirectPlay, SystemDevices and
+//! LogicalDisks are empty too. tree_wine.rs (a contained Wine port) has the properties.
+//! szHardwareID is what Wine makes
 //! of the endpoint's device path for a device on neither PCI nor USB (winepulse's
 //! get_device_path: "{1}.ROOT\MEDIA\<index>", dsound_enum keeps a ROOT path whole): the output
 //! here is SDL's, no bus device.
@@ -33,7 +41,11 @@ const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
 /// MAKE_DXDIAGHRESULT(0x007A): MAKE_HRESULT(1, _FACDXDIAG (0x007), 0x7a).
 const DXDIAG_E_INSUFFICIENT_BUFFER: u32 = 0x8007_007a;
 const DXDIAG_DX9_SDK_VERSION: u32 = 111;
+const E_OUTOFMEMORY: u32 = 0x8007_000e;
+const VT_I4: u16 = 3;
 const VT_BSTR: u16 = 8;
+const VT_BOOL: u16 = 11;
+const VT_UI4: u16 = 19;
 
 const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
 const IID_IDXDIAGPROVIDER: u128 = 0x9c6b4cb0_23f8_49cc_a3ed_45a55000a6d2;
@@ -65,41 +77,251 @@ fn guid_text(b: &[u8; 16]) -> String {
     )
 }
 
+/// A property's VARIANT, of the types Wine's tree uses.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Value {
+    Bstr(String),
+    Ui4(u32),
+    I4(i32),
+    Bool(bool),
+}
+
 struct Node {
     name: String,
-    props: Vec<(&'static str, String)>,
+    props: Vec<(&'static str, Value)>,
     children: Vec<usize>,
 }
 
-// provenance: wine-data/fact dlls/dxdiagn/provider.c build_information_tree, build_directsound_tree, dsound_enum (lines 1260-1350); dlls/winepulse.drv/pulse.c get_device_path (borderline: see plans/PROVENANCE_INVENTORY.md)
-/// The information tree (node 0 the root), as build_information_tree makes it, DirectSound only.
-fn build_tree() -> Vec<Node> {
-    let node = |name: &str, props, children| Node {
+#[cfg(test)]
+mod tests_tree;
+mod tree_wine;
+
+/// The root's children, in Wine's order (build_information_tree's root_children).
+pub(crate) const ROOT_CHILDREN: [&str; 10] = [
+    "DxDiag_SystemInfo",
+    "DxDiag_DisplayDevices",
+    "DxDiag_DirectSound",
+    "DxDiag_DirectMusic",
+    "DxDiag_DirectInput",
+    "DxDiag_DirectPlay",
+    "DxDiag_SystemDevices",
+    "DxDiag_DirectXFiles",
+    "DxDiag_DirectShowFilters",
+    "DxDiag_LogicalDisks",
+];
+
+fn add(
+    tree: &mut Vec<Node>,
+    parent: usize,
+    name: &str,
+    props: Vec<(&'static str, Value)>,
+) -> usize {
+    let at = tree.len();
+    tree.push(Node {
         name: name.to_string(),
         props,
-        children,
+        children: vec![],
+    });
+    if let Some(p) = tree.get_mut(parent) {
+        p.children.push(at);
+    }
+    at
+}
+
+/// The OS product name for the szOS* strings. Wine writes "Windows XP Professional" whatever
+/// the version (its FIXME); the name here follows the version GetVersionExW reports instead,
+/// so the two agree.
+fn os_name(major: u32, minor: u32, platform: u32) -> &'static str {
+    match (platform, major, minor) {
+        (1, 4, 0) => "Windows 95",
+        (1, 4, 10) => "Windows 98",
+        (1, 4, 90) => "Windows Millennium Edition",
+        (_, 5, 0) => "Windows 2000 Professional",
+        (_, 5, 1) => "Windows XP Professional",
+        (_, 5, 2) => "Windows Server 2003",
+        (_, 6, 0) => "Windows Vista",
+        (_, 6, 1) => "Windows 7",
+        (_, 6, 2) => "Windows 8",
+        (_, 6, 3) => "Windows 8.1",
+        (_, 10, _) => "Windows 10",
+        _ => "Windows XP Professional",
+    }
+}
+
+/// DxDiag_SystemInfo's inputs, from what kernel32 reports to the program.
+fn system_inputs(ctx: &Context) -> tree_wine::SystemInputs {
+    use crate::kernel32 as k;
+    let os = k::osversion::reported(k::osversion::pe_os_version(ctx));
+    // GlobalMemoryStatusEx's figures: [total phys, avail phys, total page, avail page, ...].
+    let (_, mem) = k::memory_status();
+    let (level, revision) = k::PROCESSOR_LEVEL_REVISION;
+    // Wine reads WMI's Win32_Processor (Name, NumberOfLogicalProcessors, MaxClockSpeed). The
+    // cpuid here has no brand string or clock: the name is the family/model/stepping
+    // GetSystemInfo reports, as Windows' PROCESSOR_IDENTIFIER spells it, and the clock 0.
+    crate::faked::faked!(
+        "dxdiagn",
+        "DxDiag_SystemInfo szProcessorEnglish: no CPU brand string or clock speed (~0MHz)"
+    );
+    let cpu_name = format!(
+        "x86 Family {level} Model {} Stepping {}, GenuineIntel",
+        revision >> 8,
+        revision & 0xff
+    );
+    let t = k::system_time(true);
+    tree_wine::SystemInputs {
+        os: (
+            os.major,
+            os.minor,
+            os.build,
+            os.platform,
+            os.csd.to_string(),
+        ),
+        os_name: os_name(os.major, os.minor, os.platform).to_string(),
+        mem: (mem[0], mem[2], mem[3]),
+        windows_dir: k::WINDOWS_DIR.to_string(),
+        computer_name: k::COMPUTER_NAME.to_string(),
+        cpu_name,
+        cpu_count: k::NUMBER_OF_PROCESSORS,
+        cpu_mhz: 0,
+        // The locale is en-US (kernel32 locale_data: LOCALE_SENGLANGUAGE "English").
+        language: "English".to_string(),
+        time: [t[0], t[1], t[2], t[3], t[4], t[5], t[6]],
+    }
+}
+
+/// Adapter 0's inputs, from what IDirect3D9 reports to the program (as Wine's
+/// fill_display_information_d3d asks Direct3D 9), read through scratch memory on the process
+/// heap. None when the heap can't give it.
+fn display_inputs(ctx: &mut Context) -> Option<tree_wine::DisplayInputs> {
+    use crate::d3d9::{IDirect3D9 as D3D, IDirect3DDevice9 as Dev};
+    const ID_SIZE: u32 = 1100; // sizeof(D3DADAPTER_IDENTIFIER9)
+    const CAPS_SIZE: u32 = 304; // sizeof(D3DCAPS9)
+    let buf = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, ID_SIZE + CAPS_SIZE)?;
+    let ok_id = D3D::GetAdapterIdentifier(ctx, 0, 0, 0, buf) == S_OK;
+    let id: [u8; ID_SIZE as usize] = ctx.memory.read(buf);
+    let mut mode = [0u32; 4];
+    if D3D::GetAdapterDisplayMode(ctx, 0, 0, buf) == S_OK {
+        mode = ctx.memory.read(buf);
+    }
+    // D3DDEVTYPE_HAL
+    let hardware_accel = D3D::GetDeviceCaps(ctx, 0, 0, 1, buf) == S_OK;
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, buf);
+    let text = |range: std::ops::Range<usize>| -> String {
+        let b = id.get(range).unwrap_or(&[]);
+        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        b.iter().take(n).map(|&c| c as char).collect()
     };
+    let word = |at: usize| -> u32 {
+        id.get(at..at.saturating_add(4))
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
+    };
+    let guid: [u8; 16] = id
+        .get(1080..1096)
+        .and_then(|g| g.try_into().ok())
+        .unwrap_or([0; 16]);
+    // depth_for_pixelformat (Wine, reversed from wined3d): D3DFMT_P8 8, X1R5G5B5 15,
+    // R5G6B5 16, else 32.
+    let bpp = match mode[3] {
+        41 => 8,
+        24 => 15,
+        23 => 16,
+        _ => 32,
+    };
+    if !ok_id {
+        log::warn!("dxdiagn: IDirect3D9::GetAdapterIdentifier failed");
+    }
+    Some(tree_wine::DisplayInputs {
+        index: 0,
+        driver: text(0..512),
+        description: text(512..1024),
+        device_name: text(1024..1056),
+        driver_version: (word(1056), word(1060)),
+        vendor_id: word(1064),
+        device_id: word(1068),
+        subsys_id: word(1072),
+        revision: word(1076),
+        // StringFromGUID2: braces, uppercase.
+        device_identifier: format!("{{{}}}", guid_text(&guid).to_uppercase()),
+        mode: (mode[0], mode[1], mode[2], bpp),
+        // Wine asks DirectDraw 7's GetAvailableVidMem; the figure here is the texture memory
+        // IDirect3DDevice9::GetAvailableTextureMem reports, so the two APIs agree.
+        available_mem: Dev::GetAvailableTextureMem(ctx, 0),
+        hardware_accel,
+    })
+}
+
+// provenance: wine-data/fact dlls/dxdiagn/provider.c build_information_tree, build_directsound_tree, dsound_enum (lines 1260-1350); dlls/winepulse.drv/pulse.c get_device_path (borderline: see plans/PROVENANCE_INVENTORY.md)
+/// The information tree (node 0 the root), as build_information_tree makes it at Initialize.
+fn build_tree(ctx: &mut Context) -> Vec<Node> {
+    let mut tree = vec![Node {
+        name: String::new(),
+        props: vec![],
+        children: vec![],
+    }];
+    for name in ROOT_CHILDREN {
+        let node = add(&mut tree, 0, name, vec![]);
+        match name {
+            "DxDiag_SystemInfo" => {
+                if let Some(n) = tree.get_mut(node) {
+                    n.props = tree_wine::system_info(&system_inputs(ctx));
+                }
+            }
+            "DxDiag_DisplayDevices" => match display_inputs(ctx) {
+                Some(d) => {
+                    add(&mut tree, node, "0", tree_wine::display_device(&d));
+                }
+                None => log::warn!("dxdiagn: no heap for the display device's inputs"),
+            },
+            "DxDiag_DirectSound" => sound_tree(&mut tree, node),
+            // Wine fills these from the DLL files' version resources and DirectShow's filter
+            // categories (build_directxfiles_tree, build_directshowfilters_tree); empty here.
+            "DxDiag_DirectXFiles" => crate::faked::faked!(
+                "dxdiagn",
+                "DxDiag_DirectXFiles: empty (Wine lists the DirectX DLLs' file versions)"
+            ),
+            "DxDiag_DirectShowFilters" => crate::faked::faked!(
+                "dxdiagn",
+                "DxDiag_DirectShowFilters: empty (Wine lists the registered DirectShow filters)"
+            ),
+            // DirectMusic, DirectInput, DirectPlay, SystemDevices, LogicalDisks: empty in Wine
+            // too (their build_*_tree return S_OK and add nothing).
+            _ => {}
+        }
+    }
+    tree
+}
+
+/// DxDiag_DirectSound: DxDiag_SoundDevices with the one playback device DirectSoundEnumerate
+/// reports, and an empty DxDiag_SoundCaptureDevices.
+fn sound_tree(tree: &mut Vec<Node>, node: usize) {
     let module = crate::dsound::DEVICE_MODULE;
     // dsound_enum: szDriverName is the module after its last '\' or '/'.
     let driver_name = module.rsplit(['\\', '/']).next().unwrap_or(module);
-    vec![
-        node("", vec![], vec![1]),
-        node("DxDiag_DirectSound", vec![], vec![2, 4]),
-        node("DxDiag_SoundDevices", vec![], vec![3]),
-        node(
-            "0",
-            vec![
-                ("szGuidDeviceID", guid_text(&crate::dsound::PLAYBACK_DEVICE)),
-                ("szDescription", crate::dsound::DEVICE_NAME.to_string()),
-                ("szDriverPath", module.to_string()),
-                ("szDriverName", driver_name.to_string()),
-                // Wine: dlls/winepulse.drv/pulse.c get_device_path (no bus: ROOT\MEDIA\%04u)
-                ("szHardwareID", "ROOT\\MEDIA\\0000".to_string()),
-            ],
-            vec![],
-        ),
-        node("DxDiag_SoundCaptureDevices", vec![], vec![]),
-    ]
+    let devices = add(tree, node, "DxDiag_SoundDevices", vec![]);
+    let b = |s: &str| Value::Bstr(s.to_string());
+    add(
+        tree,
+        devices,
+        "0",
+        vec![
+            (
+                "szGuidDeviceID",
+                Value::Bstr(guid_text(&crate::dsound::PLAYBACK_DEVICE)),
+            ),
+            ("szDescription", b(crate::dsound::DEVICE_NAME)),
+            ("szDriverPath", b(module)),
+            ("szDriverName", b(driver_name)),
+            // Wine: dlls/winepulse.drv/pulse.c get_device_path (no bus: ROOT\MEDIA\%04u)
+            ("szHardwareID", b("ROOT\\MEDIA\\0000")),
+        ],
+    );
+    add(tree, node, "DxDiag_SoundCaptureDevices", vec![]);
 }
 
 #[derive(Default)]
@@ -116,10 +338,7 @@ static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 
 fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let s = guard.get_or_insert_with(|| State {
-        tree: build_tree(),
-        ..Default::default()
-    });
+    let s = guard.get_or_insert_with(State::default);
     f(s)
 }
 
@@ -185,12 +404,12 @@ fn copy_name(ctx: &mut Context, out: u32, cch: u32, name: &str) -> u32 {
 fn alloc_bstr(ctx: &mut Context, s: &str) -> u32 {
     let units: Vec<u16> = s.encode_utf16().collect();
     let bytes = (units.len() as u32).saturating_mul(2);
-    let p = crate::kernel32::lock()
+    let Some(p) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, bytes.saturating_add(6));
-    if p == 0 {
+        .try_alloc(&mut ctx.memory, bytes.saturating_add(6))
+    else {
         return 0;
-    }
+    };
     ctx.memory.write::<u32>(p, bytes);
     let mut at = p.wrapping_add(4);
     for u in units {
@@ -267,10 +486,15 @@ pub mod IDxDiagProvider {
         if size != 16 || version != DXDIAG_DX9_SDK_VERSION {
             return E_INVALIDARG;
         }
-        crate::faked::faked!(
-            "dxdiagn",
-            "DxDiag: only DxDiag_DirectSound (no system, display, input, files...)"
-        );
+        // Wine builds the tree once, at the first Initialize.
+        if state(|s| s.tree.is_empty()) {
+            let tree = build_tree(ctx);
+            state(|s| {
+                if s.tree.is_empty() {
+                    s.tree = tree;
+                }
+            });
+        }
         state(|s| s.providers.insert(this, true));
         S_OK
     }
@@ -426,12 +650,7 @@ pub mod IDxDiagContainer {
             Some(at)
         });
         let Some(found) = found else {
-            // Wine has most containers this tree leaves out: name the one asked for.
-            crate::faked::hit_dyn(
-                "refused",
-                "dxdiagn",
-                &format!("GetChildContainer({path}): not in the tree"),
-            );
+            log::debug!("dxdiagn: GetChildContainer({path}): no such container");
             return E_INVALIDARG;
         };
         let obj = new_container(ctx, found);
@@ -473,7 +692,7 @@ pub mod IDxDiagContainer {
         }
     }
 
-    /// GetProp: a copy of the property's VARIANT (all are VT_BSTR here: a new BSTR).
+    /// GetProp: a copy of the property's VARIANT (a BSTR property: a new BSTR).
     // Wine: dlls/dxdiagn/container.c IDxDiagContainerImpl_GetProp (VariantInit + VariantCopy)
     #[win32_derive::dllexport]
     pub fn GetProp(ctx: &mut Context, this: u32, pwszPropName: u32, pvarProp: u32) -> u32 {
@@ -491,16 +710,25 @@ pub mod IDxDiagContainer {
                 .map(|p| p.1.clone())
         });
         let Some(value) = value else {
-            crate::faked::hit_dyn(
-                "refused",
-                "dxdiagn",
-                &format!("GetProp({name}): not in the tree"),
-            );
+            log::debug!("dxdiagn: GetProp({name}): no such property");
             return E_INVALIDARG;
         };
-        let bstr = alloc_bstr(ctx, &value);
+        // VariantInit, then VariantCopy into the VT_EMPTY variant (nothing it held is
+        // cleared, as in Wine).
+        let (vt, data) = match value {
+            Value::Bstr(v) => {
+                let bstr = alloc_bstr(ctx, &v);
+                if bstr == 0 {
+                    return E_OUTOFMEMORY;
+                }
+                (VT_BSTR, bstr)
+            }
+            Value::Ui4(v) => (VT_UI4, v),
+            Value::I4(v) => (VT_I4, v as u32),
+            Value::Bool(v) => (VT_BOOL, if v { 0xffff } else { 0 }),
+        };
         ctx.memory
-            .write::<[u32; 4]>(pvarProp, [VT_BSTR as u32, 0, bstr, 0]);
+            .write::<[u32; 4]>(pvarProp, [vt as u32, 0, data, 0]);
         S_OK
     }
 }
@@ -628,7 +856,8 @@ mod tests {
                 DXDIAG_E_INSUFFICIENT_BUFFER
             );
             assert_eq!(read_wide(&ctx, name), "szD");
-            let path = wide(&mut ctx, 0x3000, "DxDiag_DisplayDevices");
+            // A name Wine's tree doesn't have either.
+            let path = wide(&mut ctx, 0x3000, "DxDiag_Nonexistent");
             assert_eq!(
                 IDxDiagContainer::GetChildContainer(&mut ctx, root, path, out),
                 E_INVALIDARG

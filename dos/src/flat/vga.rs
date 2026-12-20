@@ -47,6 +47,11 @@ pub struct Vga {
     pub vesa: Option<Vesa>,
     /// The window, its surface and the surface's size.
     window: Option<(host::Window, host::Surface, (u32, u32))>,
+    /// The window's size in pixels (the surface's at its scale): the native window's.
+    pub window_size: (u32, u32),
+    /// The surface's size in pixels: the frame the web page shows (it maps a touch to the
+    /// frame's pixels, screen.ts frameBox), which host::Message::MouseTo's position is in.
+    pub frame_size: (u32, u32),
     /// The window's title (see super::window_title).
     pub title: String,
     /// The DAC: 6-bit R, G, B.
@@ -66,6 +71,11 @@ pub struct Vga {
     pub gc: [u8; 9],
     pub attr_flip: bool,
     pub attr_index: u8,
+    /// The attribute controller's registers (10h mode control, 13h horizontal pel panning...).
+    pub attr: [u8; 0x15],
+    /// The frame composed from the planes in planar (mode X) memory (present, ppm).
+    planar_frame: Vec<u8>,
+    planar_planes: Vec<u8>,
     /// Host time (ms) of the last frame presented, and how many have been.
     last_present: u32,
     pub frames: u64,
@@ -76,6 +86,13 @@ pub struct Vga {
     shown: Vec<u8>,
     shown_palette: Vec<u8>,
     palette_dirty: bool,
+    /// The host didn't take the last frame (the web page was busy: Surface::post_indexed): the
+    /// next periodic present shows the frame, whatever frame_done's gate says.
+    owed: bool,
+    /// The frame refused (pixels, palette, width), as it was then: the owed present sends this
+    /// copy, not video memory, which a program drawing straight into A000h (no page flip) has
+    /// half redrawn by then (a torn frame).
+    owed_frame: (Vec<u8>, Vec<u8>, u32),
     warned_unchained: bool,
 }
 
@@ -90,6 +107,8 @@ impl Vga {
             mode: 3,
             vesa: None,
             window: None,
+            window_size: (640, 400),
+            frame_size: (320, 200),
             title: String::new(),
             dac,
             write_index: (0, 0),
@@ -104,18 +123,25 @@ impl Vga {
             gc: [0; 9],
             attr_flip: false,
             attr_index: 0,
+            attr: [0; 0x15],
+            planar_frame: Vec::new(),
+            planar_planes: Vec::new(),
             last_present: 0,
             frames: 0,
             frame_done_at: None,
             shown: Vec::new(),
             shown_palette: Vec::new(),
             palette_dirty: true,
+            owed: false,
+            owed_frame: (Vec::new(), Vec::new(), 0),
             warned_unchained: false,
         }
     }
 
     /// The window and a surface of `width` x `height` pixels, shown at `scale`.
     fn ensure_window(&mut self, width: u32, height: u32, scale: u32) {
+        self.window_size = (width.saturating_mul(scale), height.saturating_mul(scale));
+        self.frame_size = (width, height);
         match &mut self.window {
             Some((window, surface, size)) => {
                 if *size != (width, height) {
@@ -138,8 +164,28 @@ impl Vga {
         self.vesa = None;
         match mode {
             0x13 => {
+                // Chain 4 again: the planes (if mode X had them on) back into plain memory.
+                if let Some(window) = memory.bytes.get_mut(0xa0000..0xb0000) {
+                    runtime::vga_planar::set_active(false, window);
+                }
                 self.seq[4] = 0x0e; // chain 4
                 self.seq[2] = 0x0f;
+                runtime::vga_planar::set_seq(2, 0x0f);
+                // Mode 13h's CRTC as the BIOS programs it (IBM VGA Technical Reference, BIOS
+                // mode 13h parameter table): 40 characters (320 pixels), 400 scan lines shown
+                // as 200 rows (maximum scan line 1), offset 28h, doubleword addressing.
+                self.crtc[0x01] = 0x4f;
+                self.crtc[0x07] = 0x1f;
+                self.crtc[0x09] = 0x41;
+                self.crtc[0x12] = 0x8f;
+                self.crtc[0x13] = 0x28;
+                self.crtc[0x14] = 0x40;
+                self.crtc[0x17] = 0xa3;
+                self.crtc[0x18] = 0xff;
+                self.attr[0x10] = 0x41;
+                self.attr[0x13] = 0;
+                self.crtc[0x0c] = 0;
+                self.crtc[0x0d] = 0;
                 if clear {
                     memory.bytes[0xa0000..0xb0000].fill(0);
                 }
@@ -276,6 +322,179 @@ impl Vga {
         p
     }
 
+    /// Sequencer data (3C5h) at the current index. Memory Mode (04h) bit 3 is Chain 4: clearing
+    /// it in a 256-colour mode turns planar (mode X) memory on, when the program's build has the
+    /// runtime's vga_planar feature (vga_planar.rs); setting it turns it off again.
+    pub fn seq_out(&mut self, v: u8, memory: &mut Memory) {
+        let Some(i) = vga_reg("sequencer", self.seq_index, SEQ_REGS) else {
+            return;
+        };
+        if let Some(r) = self.seq.get_mut(i) {
+            *r = v;
+        }
+        if !runtime::vga_planar::HOOKED {
+            return;
+        }
+        runtime::vga_planar::set_seq(i as u8, v);
+        if i == 4 && self.mode == 0x13 && self.vesa.is_none() {
+            if v & 4 == 0 {
+                // Odd/even host addressing (text modes' plane pairs) isn't modelled.
+                super::todo_once(
+                    "vga: odd/even host addressing (sequencer 04h bit 2 clear) with planar memory"
+                        .into(),
+                );
+            }
+            if let Some(window) = memory.bytes.get_mut(0xa0000..0xb0000) {
+                runtime::vga_planar::set_active(v & 8 == 0, window);
+            }
+        }
+    }
+
+    /// Sequencer data read (3C5h) at the current index.
+    pub fn seq_in(&self) -> u8 {
+        vga_reg("sequencer", self.seq_index, SEQ_REGS)
+            .and_then(|i| self.seq.get(i).copied())
+            .unwrap_or(0xff)
+    }
+
+    /// Graphics controller data read (3CFh) at the current index.
+    pub fn gc_in(&self) -> u8 {
+        vga_reg("graphics controller", self.gc_index, GC_REGS)
+            .and_then(|i| self.gc.get(i).copied())
+            .unwrap_or(0xff)
+    }
+
+    /// CRT controller data read (3D5h) at the current index.
+    pub fn crtc_in(&self) -> u8 {
+        vga_reg("CRT controller", self.crtc_index, CRTC_REGS)
+            .and_then(|i| self.crtc.get(i).copied())
+            .unwrap_or(0xff)
+    }
+
+    /// Graphics controller data (3CFh) at the current index.
+    pub fn gc_out(&mut self, v: u8) {
+        let Some(i) = vga_reg("graphics controller", self.gc_index, GC_REGS) else {
+            return;
+        };
+        if let Some(r) = self.gc.get_mut(i) {
+            *r = v;
+        }
+        if runtime::vga_planar::HOOKED {
+            runtime::vga_planar::set_gc(i as u8, v);
+            // Miscellaneous (06h) bits 2-3: the window. Planar memory is modelled at A0000h-AFFFFh
+            // only (memory map 01b, as mode 13h and mode X set it).
+            if i == 6 && (v >> 2) & 3 != 1 && runtime::vga_planar::active() {
+                super::todo_once(format!(
+                    "vga: graphics controller memory map {}b with planar memory (only A0000h 64 KB is modelled)",
+                    (v >> 2) & 3
+                ));
+            }
+        }
+    }
+
+    /// CRT controller data (3D5h) at the current index. In planar memory the program flips pages
+    /// and scrolls by the start address (0Ch/0Dh), not by copying a frame in: the low byte, which
+    /// it writes last, finishes a frame (pace.rs, as a copy into A0000h does in chained mode).
+    pub fn crtc_out(&mut self, v: u8) {
+        let Some(i) = vga_reg("CRT controller", self.crtc_index, CRTC_REGS) else {
+            return;
+        };
+        if let Some(r) = self.crtc.get_mut(i) {
+            *r = v;
+        }
+        if i == 0x0d && runtime::vga_planar::active() {
+            runtime::dos::note_frame();
+        }
+    }
+
+    /// Attribute controller data (the 3C0h write after the index).
+    pub fn attr_out(&mut self, v: u8) {
+        if let Some(r) = self.attr.get_mut((self.attr_index & 0x1f) as usize) {
+            *r = v;
+        }
+    }
+
+    /// 3C1h: the attribute controller register at the current index.
+    pub fn attr_in(&self) -> u8 {
+        self.attr
+            .get((self.attr_index & 0x1f) as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The frame planar memory shows, composed into `planar_frame`: (width, height). From the
+    /// CRT controller as the IBM VGA Technical Reference describes its registers: Horizontal
+    /// Display End (01h) characters of 4 pixels in 256-colour mode, Vertical Display End (12h,
+    /// overflow 07h bits 1 and 6) scan lines, Maximum Scan Line (09h bits 0-4, bit 7 double
+    /// scan) scan lines a row, Offset (13h) times 2 address units a row, Start Address (0Ch/0Dh),
+    /// Line Compare (18h, 07h bit 4, 09h bit 6: the scan line after which the address restarts
+    /// at 0), byte/word/doubleword addressing (17h bit 6, 14h bit 6), and the attribute
+    /// controller's Horizontal Pel Panning (13h; in 256-colour mode in steps of 2 = 1 pixel),
+    /// which Mode Control (10h) bit 5 resets below the line compare.
+    // provenance: clean IBM VGA Technical Reference (CRT Controller and Attribute Controller registers)
+    pub fn compose_planar(&mut self) -> (u32, u32) {
+        let c = |i: usize| self.crtc.get(i).copied().unwrap_or(0) as u32;
+        let width = (c(0x01).saturating_add(1).saturating_mul(4)).clamp(8, 1024);
+        let lines = c(0x12) | ((c(0x07) & 2) << 7) | ((c(0x07) & 0x40) << 3);
+        let lines = lines.saturating_add(1);
+        let per_row = (c(0x09) & 0x1f).wrapping_add(1).wrapping_shl(c(0x09) >> 7);
+        let height = lines.checked_div(per_row).unwrap_or(lines).clamp(1, 1024);
+        let line_compare = c(0x18) | ((c(0x07) & 0x10) << 4) | ((c(0x09) & 0x40) << 3);
+        let shift = if c(0x14) & 0x40 != 0 {
+            2
+        } else if c(0x17) & 0x40 == 0 {
+            super::todo_once("vga: word addressing (CRTC 17h bit 6 clear) with planar memory: shown without the address rotation".into());
+            1
+        } else {
+            0
+        };
+        let stride = c(0x13).wrapping_mul(2);
+        let start = (c(0x0c) << 8) | c(0x0d);
+        let pan_reg = self.attr.get(0x13).copied().unwrap_or(0) as u32 & 0x0f;
+        let pan = if pan_reg < 8 { pan_reg >> 1 } else { 0 };
+        let pan_resets = self.attr.get(0x10).copied().unwrap_or(0) & 0x20 != 0;
+        runtime::vga_planar::snapshot(&mut self.planar_planes);
+        let planes = &self.planar_planes;
+        let size = runtime::vga_planar::PLANE_SIZE as u32;
+        const PLANE_MASK: u32 = runtime::vga_planar::PLANE_SIZE as u32 - 1;
+        self.planar_frame.clear();
+        self.planar_frame
+            .resize(width.saturating_mul(height) as usize, 0);
+        let mut split_row = None;
+        for row in 0..height {
+            let scan = row.saturating_mul(per_row);
+            if split_row.is_none() && scan > line_compare {
+                split_row = Some(row);
+            }
+            let (base, pan) = match split_row {
+                Some(r) => (
+                    row.wrapping_sub(r).wrapping_mul(stride),
+                    if pan_resets { 0 } else { pan },
+                ),
+                None => (start.wrapping_add(row.wrapping_mul(stride)), pan),
+            };
+            let out = row.wrapping_mul(width);
+            for x in 0..width {
+                let px = x.wrapping_add(pan);
+                let addr = base.wrapping_add(px >> 2).wrapping_shl(shift) & PLANE_MASK;
+                let plane = (px & 3).wrapping_mul(size);
+                let v = planes
+                    .get(plane.wrapping_add(addr) as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(o) = self.planar_frame.get_mut(out.wrapping_add(x) as usize) {
+                    *o = v;
+                }
+            }
+        }
+        (width, height)
+    }
+
+    /// The frame compose_planar made last.
+    pub fn planar_frame(&self) -> &[u8] {
+        &self.planar_frame
+    }
+
     /// The frame shown now as a PPM image (debugging).
     pub fn ppm(&self, memory: &Memory) -> Vec<u8> {
         let palette = self.palette();
@@ -309,31 +528,27 @@ impl Vga {
         if self.mode != 0x13 && self.vesa.is_none() {
             return;
         }
-        if !force {
-            if now.wrapping_sub(self.last_present) < 1000 / 70 {
-                return;
-            }
-            // Frames come as the program finishes them (frame_done): in between, only a palette
-            // change (a fade) is shown, at most every 25 ms.
-            if self
-                .frame_done_at
-                .is_some_and(|t| now.wrapping_sub(t) < 250)
-                && (!self.palette_dirty || now.wrapping_sub(self.last_present) < 25)
-            {
-                return;
-            }
+        if !self.due(now, force) {
+            return;
         }
+        let planar = self.vesa.is_none() && runtime::vga_planar::active();
         let (width, height, base) = match self.vesa {
             Some(v) => {
                 let size = v.width * v.height;
                 let start = v.start.min(VRAM - size);
                 (v.width, v.height, (LFB_BASE + start) as usize)
             }
+            None if planar => {
+                let (w, h) = self.compose_planar();
+                self.ensure_window(w, h, 2);
+                (w, h, 0)
+            }
             None => {
                 if self.seq[4] & 8 == 0 && !self.warned_unchained {
                     self.warned_unchained = true;
                     log::warn!(
-                        "vga: unchained (mode X) memory is not emulated; frames show chained"
+                        "vga: unchained (mode X) memory is not emulated (the program's build lacks the \
+                         runtime's vga_planar feature); frames show chained"
                     );
                 }
                 // The CRTC start address (pages in chained mode are 4-byte units).
@@ -343,7 +558,12 @@ impl Vga {
             }
         };
         self.last_present = now;
-        let mut pixels = &memory.bytes[base..][..(width * height) as usize];
+        let frame = std::mem::take(&mut self.planar_frame);
+        let mut pixels = if planar {
+            &frame[..]
+        } else {
+            &memory.bytes[base..][..(width * height) as usize]
+        };
         // The mouse cursor (int 33h), over the frame in mode 13h.
         let with_cursor;
         if let (Some((at, shape)), None) = (cursor, self.vesa) {
@@ -352,26 +572,84 @@ impl Vga {
             with_cursor = buf;
             pixels = &with_cursor;
         }
-        let palette = self.palette();
+        let mut palette = self.palette();
         self.palette_dirty = false;
-        if super::pace::on() {
-            // The same frame again (a still screen the program keeps drawing): nothing to show.
-            if self.shown == pixels && self.shown_palette == palette {
-                super::stats::count(super::stats::Stat::Unchanged);
-                return;
+        // A refused frame, owed: the copy taken then (see owed_frame), if it still fits the
+        // window. A finished frame (`force`) replaces it.
+        let owed = std::mem::take(&mut self.owed_frame);
+        if sends_owed(self.owed, force, &owed, width, pixels.len()) {
+            pixels = &owed.0;
+            if let Ok(p) = <[u8; 1024]>::try_from(owed.1.as_slice()) {
+                palette = p;
             }
-            self.shown.clear();
-            self.shown.extend_from_slice(pixels);
-            self.shown_palette.clear();
-            self.shown_palette.extend_from_slice(&palette);
+        }
+        // The same frame again (a still screen the program keeps drawing): nothing to show.
+        if super::pace::on() && self.unchanged(pixels, &palette) {
+            super::stats::count(super::stats::Stat::Unchanged);
+            return;
         }
         if let Some((window, surface, _)) = &mut self.window {
-            surface.set_indexed(pixels, width, &palette);
+            if !surface.post_indexed(pixels, width, &palette) {
+                self.refused(pixels, &palette, width);
+                self.planar_frame = frame;
+                return;
+            }
             window.render(surface);
         }
+        self.owed = false;
         self.frames += 1;
         super::stats::count(super::stats::Stat::Presented);
         dump_frame(self.frames, width, height, pixels, &palette);
+        dump_memory(self.frames, &memory.bytes);
+        self.planar_frame = frame;
+    }
+
+    /// Whether present shows a frame now: `force` (frame_done) always; else at most 70 times a
+    /// second, and while the program finishes frames (frame_done), only a palette change (a fade)
+    /// in between, at most every 25 ms, or a frame the host didn't take (owed).
+    fn due(&self, now: u32, force: bool) -> bool {
+        if force {
+            return true;
+        }
+        if now.wrapping_sub(self.last_present) < PRESENT_MS {
+            return false;
+        }
+        self.owed
+            || !self
+                .frame_done_at
+                .is_some_and(|t| now.wrapping_sub(t) < 250)
+            || (self.palette_dirty && now.wrapping_sub(self.last_present) >= 25)
+    }
+
+    /// Whether this frame (pixels and palette) is the one shown last; if not, it is now.
+    fn unchanged(&mut self, pixels: &[u8], palette: &[u8]) -> bool {
+        if self.shown == pixels && self.shown_palette == palette {
+            return true;
+        }
+        self.shown.clear();
+        self.shown.extend_from_slice(pixels);
+        self.shown_palette.clear();
+        self.shown_palette.extend_from_slice(palette);
+        false
+    }
+
+    /// The host didn't take the frame (post_indexed: the web page is busy, issue 1916): it
+    /// isn't shown, so the next periodic present sends it again, even unchanged.
+    fn refused(&mut self, pixels: &[u8], palette: &[u8], width: u32) {
+        self.shown.clear();
+        self.shown_palette.clear();
+        self.owed = true;
+        let (frame, pal, w) = &mut self.owed_frame;
+        frame.clear();
+        frame.extend_from_slice(pixels);
+        pal.clear();
+        pal.extend_from_slice(palette);
+        *w = width;
+        super::stats::count(super::stats::Stat::Refused);
+        log::debug!(
+            "vga: frame {} refused by the host (page busy): owed",
+            self.frames.wrapping_add(1)
+        );
     }
 
     /// The program finished a frame (pace.rs): show it now.
@@ -384,6 +662,19 @@ impl Vga {
         self.frame_done_at = Some(now);
         self.present(memory, now, true, cursor);
     }
+}
+
+/// Whether a present re-sends the owed copy of a refused frame (`owed`: Vga::owed_frame), not
+/// video memory: a periodic present while a frame is owed (a finished frame, `force`, replaces
+/// it), when the copy fits the window (`width`, `len` bytes: no mode change since).
+fn sends_owed(
+    owed: bool,
+    force: bool,
+    copy: &(Vec<u8>, Vec<u8>, u32),
+    width: u32,
+    len: usize,
+) -> bool {
+    owed && !force && copy.2 == width && copy.0.len() == len
 }
 
 /// Draw the mouse cursor over a frame (`width` x `height`, a byte a pixel) with its top-left
@@ -426,7 +717,7 @@ fn dump_frame(n: u64, width: u32, height: u32, pixels: &[u8], palette: &[u8; 102
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(70u64);
-        if n % every.max(1) != 0 {
+        if n.checked_rem(every.max(1)) != Some(0) {
             return;
         }
         let _ = std::fs::write(
@@ -436,6 +727,41 @@ fn dump_frame(n: u64, width: u32, height: u32, pixels: &[u8], palette: &[u8; 102
     }
     #[cfg(target_family = "wasm")]
     let _ = (n, width, height, pixels, palette);
+}
+
+/// THESEUS_MEMDUMP=<dir> (native): guest memory's first 16 MB to <dir>/mem-<frame>.bin every
+/// THESEUS_MEMDUMP_EVERY (350) presented frames. A diff of the dumps against the image finds the
+/// instructions the program rewrites at run time (deusex-web tools/smcsites.py, which writes
+/// tc's --smc-sites-file; issue 1591).
+fn dump_memory(n: u64, bytes: &[u8]) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let Ok(dir) = envvar::var("THESEUS_MEMDUMP") else {
+            return;
+        };
+        let every = envvar::var("THESEUS_MEMDUMP_EVERY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(350u64);
+        if n.checked_rem(every.max(1)) != Some(0) {
+            return;
+        }
+        // At most THESEUS_MEMDUMP_MAX (40) dumps of up to 16 MB each.
+        let max = envvar::var("THESEUS_MEMDUMP_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40u64);
+        if n.checked_div(every.max(1)).is_none_or(|k| k > max) {
+            return;
+        }
+        let len = bytes.len().min(16 << 20);
+        let _ = std::fs::write(
+            format!("{dir}/mem-{n:05}.bin"),
+            bytes.get(..len).unwrap_or(&[]),
+        );
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = (n, bytes);
 }
 
 fn ppm(width: u32, height: u32, pixels: &[u8], palette: &[u8; 1024]) -> Vec<u8> {
@@ -476,5 +802,88 @@ pub fn flush_log() {
     if !buf.is_empty() {
         log::info!("console: {}", String::from_utf8_lossy(&buf));
         buf.clear();
+    }
+}
+
+/// The least time (ms) between two periodic presents: at most 70 a second.
+const PRESENT_MS: u32 = 14; // 1000 / 70
+
+/// The VGA's register counts (IBM VGA Technical Reference: sequencer 00h-04h, graphics
+/// controller 00h-08h, CRT controller 00h-18h).
+const SEQ_REGS: u8 = 5;
+const GC_REGS: u8 = 9;
+const CRTC_REGS: u8 = 0x19;
+
+/// The register at `index` if a plain VGA has it. Past the last one (an SVGA chipset's
+/// extension registers, which programs probe: Paradise GC 0Fh, S3 CRTC 38h) there is nothing:
+/// writes go nowhere, reads give FFh, and neither aliases onto a real register (issue 1732).
+fn vga_reg(unit: &str, index: u8, count: u8) -> Option<usize> {
+    if index < count {
+        Some(index as usize)
+    } else {
+        super::info_once(format!(
+            "vga: {unit} register {index:02x}h: none on a plain VGA (writes ignored, reads FFh)"
+        ));
+        None
+    }
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::Vga;
+
+    /// A frame the host didn't take (the web page busy with WebGL's setup, issue 1916) is sent
+    /// again by the next periodic present: a still screen isn't skipped as unchanged, and the
+    /// gate that holds periodic presents back between finished frames lets it through.
+    #[test]
+    fn refused_frame_is_sent_again() {
+        let mut vga = Vga::new();
+        let (pixels, palette) = (vec![7u8; 64], vec![1u8; 1024]);
+        // A finished frame shown at 1000 (frame_done: forced).
+        assert!(vga.due(1000, true));
+        vga.last_present = 1000;
+        vga.frame_done_at = Some(1000);
+        vga.palette_dirty = false;
+        assert!(!vga.unchanged(&pixels, &palette));
+        // Taken: the periodic presents after it wait for the next finished frame, and the same
+        // frame again is unchanged.
+        assert!(!vga.due(1020, false));
+        assert!(vga.unchanged(&pixels, &palette));
+        // Refused: due at the next 70 Hz tick (not before), and not unchanged.
+        vga.refused(&pixels, &palette, 8);
+        assert!(!vga.due(1010, false));
+        assert!(vga.due(1020, false));
+        assert!(!vga.unchanged(&pixels, &palette));
+    }
+
+    /// Review of 1916: the owed present re-sends the refused frame as it was, not video memory,
+    /// which a program drawing straight into A000h has half redrawn by then (a torn frame). A
+    /// finished frame, or a mode change (another size), replaces it.
+    #[test]
+    fn owed_present_sends_the_refused_copy() {
+        let mut vga = Vga::new();
+        let mut live = vec![7u8; 64];
+        let palette = vec![1u8; 1024];
+        vga.refused(&live, &palette, 8);
+        // The program draws on into video memory.
+        live[..32].fill(9);
+        let copy = &vga.owed_frame;
+        assert_eq!(
+            (copy.0.as_slice(), copy.1.as_slice(), copy.2),
+            (&[7u8; 64][..], &palette[..], 8)
+        );
+        assert!(super::sends_owed(vga.owed, false, copy, 8, live.len()));
+        assert!(
+            !super::sends_owed(vga.owed, true, copy, 8, live.len()),
+            "a finished frame"
+        );
+        assert!(
+            !super::sends_owed(vga.owed, false, copy, 16, 256),
+            "another mode"
+        );
+        assert!(
+            !super::sends_owed(false, false, copy, 8, live.len()),
+            "nothing owed"
+        );
     }
 }

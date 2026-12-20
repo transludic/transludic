@@ -48,7 +48,31 @@ impl Host {
     /// state belong to that thread, and there is none to read here (Wine's tests create
     /// windows and pump messages on threads of their own).
     fn headless_elsewhere(&self) -> bool {
-        self.headless && !self.main_thread.is_current()
+        self.headless && self.elsewhere()
+    }
+
+    /// On a thread other than SDL's, headless or not: SDL's event queue is that thread's alone
+    /// (issue 1588: the Curse of Monkey Island demo's input thread calls GetCursorPos). Such a
+    /// thread reads no host input itself; user32's input state, which SDL's thread updates
+    /// as it pumps, is shared by every thread, so its GetCursorPos still sees the cursor where
+    /// the last pump left it: Windows' cursor position is the desktop's, not a thread's
+    /// (Wine: dlls/win32u/input.c NtUserGetCursorPos reads the shared desktop cursor, for any
+    /// thread).
+    fn elsewhere(&self) -> bool {
+        let elsewhere = !self.main_thread.is_current();
+        if elsewhere && !self.headless {
+            // Windowed, a program whose message loop runs on another thread gets no host input
+            // there and may look hung: say so once (headless runs have no host input anyway).
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "host input polled on thread {:?}: host input is read only on SDL's thread; \
+                     this thread sees user32's shared input state, never SDL events itself",
+                    std::thread::current().id()
+                )
+            });
+        }
+        elsewhere
     }
 }
 
@@ -200,6 +224,11 @@ impl MainThread {
             let typ: sdl::events::SDL_EventType = std::mem::transmute(event.r#type);
             match typ {
                 SDL_EventType::WINDOW_EXPOSED => return Some(host::Message::Paint),
+                // The window lost or got the keyboard focus (another application took it, or
+                // the user switched back): user32 delivers the activation change (issue 1626).
+                // user32 ignores a gain without a loss before it (the first show's).
+                SDL_EventType::WINDOW_FOCUS_LOST => return Some(host::Message::Deactivate),
+                SDL_EventType::WINDOW_FOCUS_GAINED => return Some(host::Message::Activate),
                 SDL_EventType::MOUSE_MOTION => {
                     let event = &event.motion;
                     // Motion events do carry the mask, so resync from them.
@@ -328,6 +357,13 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// As set_indexed (the web host's doesn't wait for the page: false when it's busy); here it is
+    /// always taken.
+    pub fn post_indexed(&mut self, pixels: &[u8], width: u32, palette: &[u8; 1024]) -> bool {
+        self.set_indexed(pixels, width, palette);
+        true
+    }
+
     /// 8-bit pixels, `width` to a row, and their palette (256 entries of R, G, B and a flags
     /// byte), shown as RGBA (headless: not at all).
     pub fn set_indexed(&mut self, pixels: &[u8], width: u32, palette: &[u8; 1024]) {
@@ -480,6 +516,11 @@ impl AudioStream {
         !self.0.is_null()
     }
 
+    /// The stream's id in logs (its SDL stream's address).
+    pub fn id(&self) -> u32 {
+        self.0 as usize as u32
+    }
+
     /// Whether the stream plays now (the web's may wait for a touch or be suspended).
     pub fn is_playing(&self) -> bool {
         self.is_open()
@@ -487,6 +528,12 @@ impl AudioStream {
 
     pub fn queued_bytes(&self) -> u32 {
         if self.0.is_null() {
+            // Under the virtual clock time moves only when the program waits or reads a clock:
+            // the play position is a clock too, read as one (winapi idle::clock_ns), so a
+            // program spinning on it until a sound ends gets there (issue 964).
+            if crate::vclock::on() {
+                crate::vclock::advance(std::time::Duration::from_nanos(crate::vclock::QUERY_NS));
+            }
             return self.1.lock().unwrap().queued(host::host().time());
         }
         unsafe { sdl::audio::SDL_GetAudioStreamQueued(self.0) as u32 }
@@ -518,12 +565,22 @@ impl AudioStream {
 
 impl Host {
     pub fn poll(&self) -> Option<host::Message> {
-        if self.headless_elsewhere() {
+        if self.elsewhere() {
             return None;
         }
         self.main_thread.get().poll()
     }
     pub fn wait(&self) -> host::Message {
+        if self.elsewhere() {
+            // On another thread (headless or not): SDL's queue isn't this thread's to read, and
+            // no host input ever comes here (see `poll`, `elsewhere`). A message that does nothing (no view scroll)
+            // after a moment, so the caller looks at its own queue again (other threads' posts,
+            // scripted input) rather than blocking for good (issue 962).
+            // (A real sleep, also under the virtual clock: advancing it here would let a
+            // thread in GetMessage push every thread's clock forward without bound.)
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            return host::Message::ViewScroll(0, 0);
+        }
         self.main_thread.get().wait()
     }
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
@@ -634,3 +691,11 @@ impl Host {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sdl_tests_headless.rs"]
+mod tests_headless;
+
+#[cfg(test)]
+#[path = "sdl_tests_elsewhere.rs"]
+mod tests_elsewhere;

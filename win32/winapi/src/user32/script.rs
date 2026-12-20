@@ -15,7 +15,10 @@
 //! seconds until it does (a button that only takes clicks once the game is ready for them).
 //! The frame steps need presented frames to go through user32's frame hook (dump_frame).
 //! `view:DX,DY` scrolls a program's view (host::Message::ViewScroll); `snap` asks for a snapshot
-//! of guest memory (THESEUS_SNAP_DIR, a debugging aid).
+//! of guest memory (THESEUS_SNAP_DIR, a debugging aid). `deactivate` and `activate` are the host
+//! window losing and getting back the focus (another application taking the foreground, the
+//! user switching back: host::Message::Deactivate and Activate); e.g. `deactivate wait:3
+//! activate` (a paused game may present no frames meanwhile: wait on the clock, not frames).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -50,6 +53,9 @@ enum Step {
     Snap,
     /// Scroll the view (host::Message::ViewScroll).
     View(i32, i32),
+    /// The host window loses (false) or gets back (true) the focus: host::Message::Deactivate
+    /// or Activate (issue 1626).
+    Focus(bool),
 }
 
 /// Snapshots asked for (`snap` steps) and not yet taken: THESEUS_SNAP_DIR/snap-<n>.bin, the
@@ -78,6 +84,56 @@ const TAP_EVERY_MS: u32 = 2000;
 
 /// Presented frames so far (dump_frame counts them).
 pub(crate) static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// THESEUS_EXIT_AFTER_FRAMES=<n> (native runs): exit normally once n frames have been presented
+/// (0: off). Set by program::run; checked by dump_frame.
+pub(crate) static EXIT_AFTER_FRAMES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// THESEUS_EXIT_AFTER_FRAMES's value: a frame count above 0, else None (unset, 0 or not a number).
+pub(crate) fn parse_exit_after_frames(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Whether the run should exit now that `presented` frames have been presented, with the limit
+/// `limit` (0: no limit).
+pub(crate) fn exit_after_frames_due(limit: u64, presented: u64) -> bool {
+    limit != 0 && presented >= limit
+}
+
+#[cfg(test)]
+mod focus_step_tests {
+    use super::*;
+
+    /// `deactivate` and `activate` (issue 1626) parse to the host's focus loss and return.
+    #[test]
+    fn focus_steps_parse() {
+        let steps = parse("deactivate wait:3 activate");
+        assert!(matches!(steps[0], Step::Focus(false)));
+        assert!(matches!(steps[1], Step::Wait(3000)));
+        assert!(matches!(steps[2], Step::Focus(true)));
+    }
+}
+
+#[cfg(test)]
+mod exit_after_frames_tests {
+    use super::*;
+
+    /// THESEUS_EXIT_AFTER_FRAMES (issue 1200): the value parses to a frame count, and the run is
+    /// due to exit on the frame that reaches it, not before; 0 or no value never exits.
+    #[test]
+    fn exit_after_frames() {
+        assert_eq!(parse_exit_after_frames(Some("3000")), Some(3000));
+        assert_eq!(parse_exit_after_frames(Some(" 12 ")), Some(12));
+        assert_eq!(parse_exit_after_frames(Some("0")), None);
+        assert_eq!(parse_exit_after_frames(Some("abc")), None);
+        assert_eq!(parse_exit_after_frames(None), None);
+        assert!(!exit_after_frames_due(3000, 2999));
+        assert!(exit_after_frames_due(3000, 3000));
+        assert!(exit_after_frames_due(3000, 3001));
+        assert!(!exit_after_frames_due(0, 1_000_000));
+    }
+}
 /// The pixel a waiting `until` step looks at, and the color last seen there (0xff000000 set
 /// when seen).
 static PIXEL_WANT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
@@ -88,12 +144,73 @@ pub(crate) fn pixel_wanted() -> Option<(u32, u32)> {
     *PIXEL_WANT.lock().unwrap()
 }
 
+/// Whether the script waits for a pixel now or will later (an until/tapuntil step to come):
+/// natively, frames are read back while it does (window.rs frame_pixels_wanted), so the wait
+/// sees every frame from its start.
+pub(crate) fn pixels_wanted_ahead() -> bool {
+    pixel_wanted().is_some()
+        || SCRIPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|s| s.steps.iter().any(|st| matches!(st, Step::Until { .. })))
+}
+
 /// The presented frame's color at the wanted pixel.
 pub(crate) fn pixel_seen(rgb: u32) {
     PIXEL_SEEN.store(
         0xff00_0000 | (rgb & 0xff_ffff),
         std::sync::atomic::Ordering::Relaxed,
     );
+}
+
+/// A presented frame's part in a waiting `until` step (THESEUS_INPUT until:/tapuntil:): while
+/// one waits, `read(x, y)` gives the frame's color (0xRRGGBB) at its pixel (the window's
+/// coordinates, from the top left), None where it can't be read; with none waiting, `read`
+/// isn't called. For the presents whose frames don't come back to the window (the browser's,
+/// issue 2204); natively the window's copy of each frame feeds the wait (window.rs probe_pixel).
+pub(crate) fn probe_present(read: impl FnOnce(u32, u32) -> Option<u32>) {
+    if let Some((x, y)) = pixel_wanted()
+        && let Some(rgb) = read(x, y)
+    {
+        pixel_seen(rgb);
+    }
+}
+
+#[cfg(test)]
+mod probe_present_tests {
+    use super::*;
+
+    /// An `until` step ends once a present reads its color at its pixel (issue 2204), and not
+    /// before: a present reading another color, or nothing, leaves it waiting.
+    #[test]
+    fn probe_present_ends_until() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::probe_present_ends_until"),
+            || {
+                let _ctx = crate::test_util::context();
+                probe_present(|_, _| panic!("read with no wait on"));
+                push("until:3,4,ff0000");
+                due_events();
+                assert_eq!(pixel_wanted(), Some((3, 4)));
+                let mut at = None;
+                probe_present(|x, y| {
+                    at = Some((x, y));
+                    Some(0x00_ff00)
+                });
+                assert_eq!(at, Some((3, 4)), "the step's pixel is read");
+                due_events();
+                assert_eq!(pixel_wanted(), Some((3, 4)), "another color: still waiting");
+                probe_present(|_, _| None);
+                due_events();
+                assert_eq!(pixel_wanted(), Some((3, 4)), "nothing read: still waiting");
+                probe_present(|_, _| Some(0xff_0000));
+                due_events();
+                assert_eq!(pixel_wanted(), None, "the color: the step is done");
+                probe_present(|_, _| panic!("read after the wait"));
+            },
+        );
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -196,6 +313,8 @@ fn parse(spec: &str) -> VecDeque<Step> {
             "wheel" => arg.parse().ok().map(Step::Wheel),
             "frames" => arg.parse().ok().map(|n| Step::Frames(n, None)),
             "snap" => Some(Step::Snap),
+            "deactivate" => Some(Step::Focus(false)),
+            "activate" => Some(Step::Focus(true)),
             "view" => arg
                 .split_once(',')
                 .and_then(|(x, y)| Some(Step::View(x.parse().ok()?, y.parse().ok()?))),
@@ -318,6 +437,7 @@ pub fn due_events() -> Vec<Message> {
                     drop(w);
                     script.steps.pop_front();
                     log::info!("THESEUS_INPUT: pixel matched at {now} ms");
+                    runtime::interrupt::input_matched();
                     continue;
                 }
                 drop(w);
@@ -421,6 +541,8 @@ pub fn due_events() -> Vec<Message> {
             }
             Step::Wheel(n) => out.push(Message::MouseWheel(120 * n)),
             Step::View(dx, dy) => out.push(Message::ViewScroll(dx, dy)),
+            Step::Focus(true) => out.push(Message::Activate),
+            Step::Focus(false) => out.push(Message::Deactivate),
             Step::Snap => {
                 SNAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

@@ -27,6 +27,7 @@ pub fn int10_real(ctx: &mut Context, real: Option<&Real>) {
         0x00 => {
             let mode = al & 0x7f;
             log::info!("int 10h: set mode {mode:02x}h");
+            super::idle::mode_set();
             state().vga.set_mode(mode, al & 0x80 == 0, &mut ctx.memory);
             // The BIOS data area: the mode and its text columns.
             ctx.memory.write::<u8>(0x449, mode);
@@ -169,6 +170,28 @@ const VBE_ROM: u32 = 0xc0000;
 /// 0301h calls run as 4F05h (dpmi.rs real_mode_call).
 pub const VBE_WINDOW_FN: (u16, u16) = (0xc000, 0x0100);
 
+/// Whether `len` bytes at `buf` are in guest memory; logged when not (VBE refuses the call,
+/// AX = 014Fh, rather than panic: issue 889).
+fn fits(m: &runtime::Memory, buf: u32, len: usize) -> bool {
+    let fits = (buf as usize)
+        .checked_add(len)
+        .is_some_and(|end| end <= m.bytes.len());
+    if !fits {
+        log::warn!("int 10h 4Fh: buffer {buf:#x}+{len:#x} past the end of memory: refused");
+    }
+    fits
+}
+
+/// The VbeInfoBlock's size: 512 bytes if the caller asked for "VBE2" in it, else 256.
+fn vbe_info_len(m: &runtime::Memory, buf: u32) -> usize {
+    let at = buf as usize;
+    if m.bytes.get(at..at.saturating_add(4)) == Some(&b"VBE2"[..]) {
+        512
+    } else {
+        256
+    }
+}
+
 /// int 10h 4Fxx, function `al`; `buf` the linear address of es:di.
 fn vbe(ctx: &mut Context, al: u8, buf: u32) {
     use super::vga::{LFB_BASE, LFB_PHYS, VESA_MODES, VRAM, Vesa};
@@ -185,6 +208,7 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
     let m = &mut ctx.memory;
     let ok = match al {
         // Controller info (VbeInfoBlock, 512 bytes if the caller asked for "VBE2").
+        0x00 if !fits(m, buf, vbe_info_len(m, buf)) => false,
         0x00 => {
             let len = if &m.bytes[buf as usize..][..4] == b"VBE2" {
                 512
@@ -212,6 +236,7 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         }
         // Mode info (ModeInfoBlock, 256 bytes).
         0x01 => match mode_of(ctx.cpu.regs.get_cx()) {
+            Some(_) if !fits(m, buf, 256) => false,
             Some((_, w, h)) => {
                 m.bytes[buf as usize..][..256].fill(0);
                 // Supported, optional info, color, graphics, VGA compatible, linear framebuffer.
@@ -243,11 +268,13 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         0x02 => {
             let bx = ctx.cpu.regs.get_bx();
             if bx & 0x1ff < 0x100 {
+                super::idle::mode_set();
                 state()
                     .vga
                     .set_mode(bx as u8 & 0x7f, bx & 0x8000 == 0, &mut ctx.memory);
                 true
             } else if let Some((mode, width, height)) = mode_of(bx) {
+                super::idle::mode_set();
                 // Without bit 14: banked, through window A (4F05h).
                 let v = Vesa {
                     mode,
@@ -395,19 +422,25 @@ pub fn int16(ctx: &mut Context) {
     let ah = ctx.cpu.regs.get_ah();
     match ah {
         0x00 | 0x10 => {
+            super::idle::progress();
             let (scan, ascii) = wait_key(ctx);
             ctx.cpu.regs.set_ah(scan);
             ctx.cpu.regs.set_al(ascii);
         }
         0x01 | 0x11 => {
             super::hw::poll_host(ctx);
-            match state().bios_keys.front().copied() {
+            let key = state().bios_keys.front().copied();
+            match key {
                 Some((scan, ascii)) => {
+                    super::idle::progress();
                     ctx.cpu.regs.set_ah(scan);
                     ctx.cpu.regs.set_al(ascii);
                     ctx.cpu.flags.remove(runtime::Flags::ZF);
                 }
-                None => ctx.cpu.flags.insert(runtime::Flags::ZF),
+                None => {
+                    ctx.cpu.flags.insert(runtime::Flags::ZF);
+                    super::idle::poll(ctx, super::idle::Poll::Key);
+                }
             }
         }
         0x02 | 0x12 => {
@@ -442,6 +475,12 @@ pub fn int2f(ctx: &mut Context) {
         // MS Windows - enhanced mode installation check: AL = 00h, neither Windows 3+ enhanced
         // mode nor Windows/386 2.x running.
         0x1600 => ctx.cpu.regs.set_al(0),
+        // MS Windows, DPMI - release current virtual machine time slice (RBIL INT 2F/AX=1680h):
+        // AL = 00h, supported. The program is idle: wait for the next interrupt (idle.rs).
+        0x1680 => {
+            ctx.cpu.regs.set_al(0);
+            super::idle::poll(ctx, super::idle::Poll::Yield);
+        }
         // MS Windows - get device API entry point (BX = VxD ID): ES:DI = 0000h:0000h, none.
         0x1684 => {
             ctx.set_sreg(0, 0);
@@ -540,14 +579,19 @@ fn clock() -> (u64, u32) {
 pub fn int1a(ctx: &mut Context) {
     let ah = ctx.cpu.regs.get_ah();
     match ah {
-        // Ticks since midnight (CX:DX; AL nonzero if midnight passed since the last read:
-        // never here).
+        // Ticks since midnight (CX:DX); AL nonzero if midnight passed since the last read,
+        // which the read clears (RBIL INT 1A/AH=00h). The count comes from the host's clock,
+        // so midnight is where that count wrapped since the last read (the BDA's flag at
+        // 0040:0070h, which the timer interrupt's own count sets, is cleared with it).
         0x00 => {
             let adjust = state().tick_adjust;
             let ticks = (clock_ticks() as i64 + adjust).rem_euclid(TICKS_PER_DAY as i64) as u32;
             ctx.cpu.regs.set_cx((ticks >> 16) as u16);
             ctx.cpu.regs.set_dx(ticks as u16);
-            ctx.cpu.regs.set_al(0);
+            let last = state().last_1a_ticks.replace(ticks);
+            let midnight = last.is_some_and(|l| ticks < l);
+            ctx.memory.write::<u8>(0x470, 0);
+            ctx.cpu.regs.set_al(midnight as u8);
         }
         // Set the tick count to CX:DX (RBIL INT 1A/AH=01h): 00h counts on from it; the BIOS
         // data area's count (006Ch) too.
@@ -643,7 +687,34 @@ pub struct Mouse {
     /// Fractions of a pixel carried between motions, and the host time (ms) of the last one.
     frac: (f32, f32),
     last_ms: Option<u32>,
+    /// Whether the last motion was doubled: a motion at the same host time as it (a batch split
+    /// by a button) takes the same decision rather than looking instantaneous (issue 1868).
+    last_double: bool,
+    /// Buttons pressed that the program hasn't read yet (0003h, 0005h, the handler), and
+    /// releases held back until it has: a tap's press and release can come in one host batch, or
+    /// faster than a slow program polls 0003h (a frame at 5 fps), and a program that polls the
+    /// button state would never see the click.
+    unseen: u16,
+    held_up: u16,
+    /// The program has read the motion counters (000Bh): it may draw its cursor from them (Sam
+    /// & Max), so a touch must move the counters, not only the position.
+    reads_counters: bool,
+    /// Motion for the next 000Bh reads, one each, after a finger landed (place): far up and left,
+    /// which pins a cursor the program drives from the counters in the top-left corner however
+    /// it scales them, then from there to the finger. `stage_polls` counts the button reads
+    /// while it waits, so a program that stopped reading the counters gets its buttons anyway.
+    staged: std::collections::VecDeque<(i32, i32)>,
+    stage_polls: u32,
+    /// Button events that came while motion was staged: the press goes where the cursor ends.
+    held_buttons: Vec<(usize, bool)>,
 }
+
+/// A move larger than any screen in mickeys, within 000Bh's 16 bits.
+const PIN_MICKEYS: i32 = 16000;
+/// Button reads (0003h, 0005h, 0006h) after which staged motion no longer holds buttons back.
+const STAGE_POLLS: u32 = 16;
+/// Button events held behind staged motion at most: one more ends the staging.
+const HELD_MAX: usize = 16;
 
 impl Default for Mouse {
     fn default() -> Self {
@@ -669,6 +740,13 @@ impl Default for Mouse {
             threshold: 64,
             frac: (0.0, 0.0),
             last_ms: None,
+            last_double: false,
+            unseen: 0,
+            held_up: 0,
+            reads_counters: false,
+            staged: Default::default(),
+            stage_polls: 0,
+            held_buttons: Vec::new(),
         }
     }
 }
@@ -682,13 +760,21 @@ impl Mouse {
     pub fn motion_at(&mut self, dx: i32, dy: i32, now: u32) {
         self.mickeys.0 += dx;
         self.mickeys.1 += dy;
-        let dt = self
-            .last_ms
-            .map_or(u32::MAX, |t| now.wrapping_sub(t))
-            .max(1);
+        let dt = self.last_ms.map_or(u32::MAX, |t| now.wrapping_sub(t));
         self.last_ms = Some(now);
-        let speed = ((dx.abs().max(dy.abs()) as u64) * 1000 / dt as u64) as u32;
-        let double = if speed > self.threshold { 2.0 } else { 1.0 };
+        let speed = u64::from(dx.unsigned_abs().max(dy.unsigned_abs()))
+            .saturating_mul(1000)
+            .checked_div(u64::from(dt.max(1)))
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
+        // Same host time as the last motion: part of its report, split off (by a button).
+        let doubled = if dt == 0 {
+            self.last_double
+        } else {
+            speed > self.threshold
+        };
+        self.last_double = doubled;
+        let double = if doubled { 2.0 } else { 1.0 };
         let sx = 8.0 / self.ratio.0 as f32 * self.sensitivity.0 as f32 / 50.0 * double;
         let sy = 16.0 / self.ratio.1 as f32 * self.sensitivity.1 as f32 / 50.0 * double;
         let fx = self.frac.0 + dx as f32 * sx;
@@ -701,10 +787,149 @@ impl Mouse {
         if (self.x, self.y) != (ox, oy) || dx != 0 || dy != 0 {
             self.events |= 1;
         }
+        if mouse_trace() {
+            log::info!(
+                "mouse: motion t={now} dt={dt} d=({dx},{dy}) speed={speed} x{double} -> ({},{})",
+                self.x,
+                self.y
+            );
+        }
     }
 
     pub fn motion(&mut self, dx: i32, dy: i32) {
         self.motion_at(dx, dy, host::host().time())
+    }
+
+    /// Put the pointer at pixel (fx, fy) of the page's `size` (w, h) frame: a touch, or a pointer
+    /// without lock (host::Message::MouseTo). The frame maps linearly onto the range (0007h/0008h,
+    /// or the reset's 640x200), so a program that reads the position (0003h, the handler's CX/DX)
+    /// draws its cursor under the finger and a tap clicks what is there; a mouse has no absolute
+    /// position, but a real driver's pointer sits where the user moved it, which is what this
+    /// stands for. `mickeys` is the motion counters' share as before (the frame pixels moved since
+    /// the last position; none when a finger lands, which must not turn a 3D view: Duke).
+    ///
+    /// `stage` (a finger landing, for a program opted in with THESEUS_DOS_COUNTER_CURSOR: hw.rs
+    /// counter_cursor) for a program that reads the counters (000Bh): the counters are staged
+    /// instead (see `staged`), as user32's cursor_to homes a DirectInput cursor: the
+    /// way from the range's top-left corner to the pointer is in mickeys at the program's mickey
+    /// ratio (000Fh; RBIL INT 33/AX=000Fh: mickeys per 8 pixels, 8 and 16 after a reset), what a
+    /// driver's counters would have counted for that motion: twice the pixels vertically by
+    /// default. (Sam & Max halves both counters for its 320x200 cursor: the finger's 640x200
+    /// point is 2x and 1x of its pixels, which only these ratios give.) Buttons wait for it
+    /// (`held_buttons`).
+    pub fn place(
+        &mut self,
+        (fx, fy): (i32, i32),
+        (w, h): (u32, u32),
+        mickeys: (i32, i32),
+        stage: bool,
+    ) {
+        let map = |f: i32, n: u32, (a, b): (i32, i32)| -> i32 {
+            // (i64 from 32-bit values: no overflow; max/min, not clamp: no bounds to cross.)
+            let n = i64::from(n.max(1));
+            let (a, b) = (i64::from(a), i64::from(b));
+            let span = b.saturating_sub(a).saturating_add(1);
+            let at = i64::from(f)
+                .min(n.saturating_sub(1))
+                .max(0)
+                .saturating_mul(span)
+                .checked_div(n)
+                .unwrap_or(0);
+            a.saturating_add(at).min(b).max(a) as i32
+        };
+        self.mickeys.0 = self.mickeys.0.wrapping_add(mickeys.0);
+        self.mickeys.1 = self.mickeys.1.wrapping_add(mickeys.1);
+        let (x, y) = (map(fx, w, self.range_x), map(fy, h, self.range_y));
+        if (x, y) != (self.x, self.y) || mickeys != (0, 0) {
+            self.events |= 1;
+        }
+        (self.x, self.y) = (x, y);
+        self.frac = (0.0, 0.0);
+        if stage && self.reads_counters {
+            super::info_once(
+                "int 33h: a finger landing stages synthetic motion counters (top-left, then to \
+                 the finger) for a cursor drawn from them (THESEUS_DOS_COUNTER_CURSOR)"
+                    .into(),
+            );
+            let to = |d: i32, ratio: i32, per: i32| -> i32 {
+                i64::from(d)
+                    .saturating_mul(i64::from(ratio.max(1)))
+                    .checked_div(i64::from(per))
+                    .unwrap_or(0)
+                    .min(i64::from(PIN_MICKEYS))
+                    .max(0) as i32
+            };
+            self.staged.clear();
+            self.staged.push_back((-PIN_MICKEYS, -PIN_MICKEYS));
+            self.staged.push_back((
+                to(x.saturating_sub(self.range_x.0), self.ratio.0, 8),
+                to(y.saturating_sub(self.range_y.0), self.ratio.1, 8),
+            ));
+            self.stage_polls = 0;
+            self.events |= 1;
+        }
+    }
+
+    /// int 33h 000Bh: the motion counters since the last read, or the next staged motion.
+    pub fn read_counters(&mut self) -> (i32, i32) {
+        self.reads_counters = true;
+        let moved = std::mem::take(&mut self.mickeys);
+        let Some(step) = self.staged.pop_front() else {
+            return moved;
+        };
+        // (Motion that came while staging is dropped: the staged motion already ends under the
+        // finger.)
+        if moved != (0, 0) {
+            super::info_once(
+                "int 33h: motion that came while the counters were staged is dropped".into(),
+            );
+        }
+        if self.staged.is_empty() {
+            self.release_held();
+        }
+        step
+    }
+
+    /// A button read (0003h, 0005h, 0006h) while motion is staged: after STAGE_POLLS of them
+    /// without the counters read, the program isn't reading them now and gets its buttons.
+    fn button_poll(&mut self) {
+        if self.staged.is_empty() {
+            return;
+        }
+        self.stage_polls = self.stage_polls.saturating_add(1);
+        if self.stage_polls >= STAGE_POLLS {
+            super::info_once(format!(
+                "int 33h: staged counters ended after {STAGE_POLLS} button reads without 000Bh: \
+                 the held buttons go now"
+            ));
+            self.end_staging();
+        }
+    }
+
+    /// The program has a handler for buttons (000Ch, a mask with button bits): it takes its
+    /// buttons from the handler, not after counter reads it may never make, so staged motion
+    /// holds nothing back from it.
+    fn handler_poll(&mut self) {
+        if self.staged.is_empty() {
+            return;
+        }
+        super::info_once(
+            "int 33h: staged counters ended for a button handler (000Ch): the held buttons go \
+             now"
+            .into(),
+        );
+        self.end_staging();
+    }
+
+    fn end_staging(&mut self) {
+        self.staged.clear();
+        self.release_held();
+    }
+
+    fn release_held(&mut self) {
+        for (index, down) in std::mem::take(&mut self.held_buttons) {
+            self.button(index, down);
+        }
     }
 
     /// int 33h 07h/08h: the range of x (or y), the bounds in either order; the pointer moves
@@ -721,8 +946,32 @@ impl Mouse {
     }
 
     pub fn button(&mut self, index: usize, down: bool) {
+        if !self.staged.is_empty() {
+            if self.held_buttons.len() < HELD_MAX {
+                // The cursor is still on its way under the finger: the click waits for it.
+                self.held_buttons.push((index, down));
+                return;
+            }
+            super::info_once(format!(
+                "int 33h: {HELD_MAX} button events held behind staged counters: the staging \
+                 ends and they go now"
+            ));
+            self.end_staging();
+        }
         let bit = 1 << index;
+        if down && self.held_up & bit != 0 {
+            // A held-back release goes first: the program sees this press as a new one.
+            self.held_up &= !bit;
+            self.unseen &= !bit;
+            self.button(index, false);
+        }
+        if !down && self.unseen & bit != 0 {
+            // Not read yet: the button stays down until the program has seen it (seen).
+            self.held_up |= bit;
+            return;
+        }
         if down {
+            self.unseen |= bit;
             self.buttons |= bit;
             let p = &mut self.presses[index];
             *p = (p.0.wrapping_add(1), self.x, self.y);
@@ -733,6 +982,24 @@ impl Mouse {
         }
         // Event bits: 1/2 left pressed/released, 3/4 right, 5/6 middle.
         self.events |= 1 << (1 + index * 2 + if down { 0 } else { 1 });
+    }
+
+    /// Button events queued behind staged motion.
+    #[cfg(test)]
+    pub fn held_count(&self) -> usize {
+        self.held_buttons.len()
+    }
+
+    /// The program read the buttons (0003h, 0005h, its handler): the releases held back for it
+    /// happen now.
+    pub fn seen(&mut self) {
+        self.unseen = 0;
+        let held = std::mem::take(&mut self.held_up);
+        for index in 0..3 {
+            if held & (1 << index) != 0 {
+                self.button(index, false);
+            }
+        }
     }
 
     /// The cursor to draw over the frame, if shown: its top-left pixel in a 320-pixel mode
@@ -750,11 +1017,28 @@ impl Mouse {
     }
 }
 
+/// THESEUS_DOS_MOUSE_TRACE=1: log each motion the driver takes (its speed and whether it was
+/// doubled), each 0003h read and each handler call (issue 1868).
+pub fn mouse_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host::env_var("THESEUS_DOS_MOUSE_TRACE").is_some_and(|v| v != "0"))
+}
+
 /// Call the program's mouse event handler (000Ch) if events it asked for happened: a far
 /// call (it returns with retf) with AX = the events, BX the buttons, CX/DX the position, SI/DI
 /// the motion counters (RBIL INT 33/AX=000Ch). Not again while one runs.
 pub fn mouse_events(ctx: &mut Context) {
     static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+        // One runs: the events wait for the next call after it.
+        return;
+    }
+    // A flat program's real-mode code runs in the interpreter (DPMI 0300h-0302h, a reflected
+    // IRQ): its handler is protected-mode code, which can't be called from there as a real-mode
+    // far call (issue 1725). The events wait until the real-mode code is done.
+    if super::dpmi::in_real_code() {
+        return;
+    }
     let call = {
         let mut st = state();
         let m = &mut st.mouse;
@@ -762,12 +1046,29 @@ pub fn mouse_events(ctx: &mut Context) {
             m.events = 0;
             return;
         };
+        // RBIL INT 33/AX=000Ch: mask bits 1-6 are the button presses and releases.
+        let buttons_mask = mask & 0x7e != 0;
+        if buttons_mask {
+            m.handler_poll();
+        }
         let events = std::mem::take(&mut m.events) & mask;
-        (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, seg, ofs))
+        let call = (events != 0).then(|| (events, m.buttons, m.x, m.y, m.mickeys, seg, ofs));
+        if call.is_some() && buttons_mask {
+            // The handler sees the buttons now; a release held back comes as the next event.
+            // (A motion-only handler isn't a button read: 0003h still has to see the press.)
+            m.seen();
+        }
+        call
     };
     let Some((events, buttons, x, y, mickeys, seg, ofs)) = call else {
         return;
     };
+    if mouse_trace() {
+        log::info!(
+            "mouse: handler t={} events={events:x} buttons={buttons} at ({x},{y}) mickeys {mickeys:?}",
+            host::host().time()
+        );
+    }
     if RUNNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -792,6 +1093,16 @@ pub fn mouse_events(ctx: &mut Context) {
 pub fn int33(ctx: &mut Context) {
     super::hw::poll_host(ctx);
     let ax = ctx.cpu.regs.get_ax();
+    // Which driver functions a program uses (once each): how it reads the mouse decides what a
+    // touch must change (the position, the motion counters, the handler's registers).
+    static SEEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    if ax < 64 {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if *seen & (1 << ax) == 0 {
+            *seen |= 1 << ax;
+            log::info!("int 33h {ax:04x}h: first call");
+        }
+    }
 
     let mut st = state();
     let m = &mut st.mouse;
@@ -799,6 +1110,7 @@ pub fn int33(ctx: &mut Context) {
         // Reset (0000h hardware and software, 0021h software): installed (AX FFFFh), 3
         // buttons; the cursor hidden, centred, the arrow; no handler; default ratios.
         0x0000 | 0x0021 => {
+            log::debug!("int 33h {ax:04x}h: reset");
             *m = Mouse::default();
             ctx.cpu.regs.set_ax(0xffff);
             ctx.cpu.regs.set_bx(3);
@@ -810,13 +1122,29 @@ pub fn int33(ctx: &mut Context) {
         // Hide it.
         0x0002 => m.cursor_flag -= 1,
         0x0003 => {
+            if mouse_trace() {
+                log::info!(
+                    "mouse: 0003h t={} -> ({},{}) buttons {}",
+                    host::host().time(),
+                    m.x,
+                    m.y,
+                    m.buttons
+                );
+            }
             ctx.cpu.regs.set_bx(m.buttons);
             ctx.cpu.regs.set_cx(m.x as u16);
             ctx.cpu.regs.set_dx(m.y as u16);
+            m.seen();
+            m.button_poll();
+            drop(st);
+            super::idle::poll(ctx, super::idle::Poll::Mouse);
         }
         0x0004 => {
             m.x = ctx.cpu.regs.get_cx() as i16 as i32;
             m.y = ctx.cpu.regs.get_dx() as i16 as i32;
+            if mouse_trace() {
+                log::info!("mouse: 0004h to ({},{})", m.x, m.y);
+            }
         }
         0x0005 | 0x0006 => {
             let b = (ctx.cpu.regs.get_bx() as usize).min(2);
@@ -826,6 +1154,9 @@ pub fn int33(ctx: &mut Context) {
                 std::mem::take(&mut m.releases[b])
             };
             ctx.cpu.regs.set_ax(m.buttons);
+            // (A release held back for this read counts in the next 0006h.)
+            m.seen();
+            m.button_poll();
             ctx.cpu.regs.set_bx(n);
             ctx.cpu.regs.set_cx(x as u16);
             ctx.cpu.regs.set_dx(y as u16);
@@ -851,7 +1182,7 @@ pub fn int33(ctx: &mut Context) {
         }
         // Motion counters since the last call.
         0x000b => {
-            let (dx, dy) = std::mem::take(&mut m.mickeys);
+            let (dx, dy) = m.read_counters();
             ctx.cpu.regs.set_cx(dx.clamp(-32768, 32767) as u16);
             ctx.cpu.regs.set_dx(dy.clamp(-32768, 32767) as u16);
         }
@@ -874,11 +1205,21 @@ pub fn int33(ctx: &mut Context) {
                 (ctx.cpu.regs.get_cx() as i32).max(1),
                 (ctx.cpu.regs.get_dx() as i32).max(1),
             );
+            let ratio = m.ratio;
+            drop(st);
+            super::info_once(format!(
+                "int 33h 000fh: mickey ratio {ratio:?} per 8 pixels"
+            ));
         }
         // Double-speed threshold (0013h): DX mickeys a second, 0 the default (64).
         0x0013 => {
             let t = ctx.cpu.regs.get_dx() as u32;
             m.threshold = if t == 0 { 64 } else { t };
+            let t = m.threshold;
+            drop(st);
+            super::info_once(format!(
+                "int 33h 0013h: double-speed threshold {t} mickeys/s"
+            ));
         }
         // Set sensitivity (001Ah): BX horizontal, CX vertical (1-100), DX the double-speed
         // threshold's.

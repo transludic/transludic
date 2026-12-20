@@ -83,6 +83,18 @@ pub fn shr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
         return x; // Don't affect flags.
     }
 
+    // An 8- or 16-bit operand takes counts up to 31 (Intel SDM SAL/SAR/SHL/SHR: the count is
+    // masked to 5 bits, not to the width): at the width or past it every bit is shifted out.
+    // CF is the last bit out: bit width-1 at a count of the width; past it the SDM leaves CF
+    // undefined, and 0 (a zero shifted out) is what an 8086-style shifter gives (issue 904).
+    if y as usize >= I::bits() {
+        flags.set(Flags::CF, y as usize == I::bits() && x.high_bit().is_one());
+        flags.set(Flags::SF, false);
+        flags.set(Flags::ZF, true);
+        flags.set(Flags::OF, x.high_bit().is_one());
+        flags.set(Flags::PF, true);
+        return I::zero();
+    }
     let val = x >> y as usize;
     flags.set(Flags::CF, ((x >> (y - 1) as usize) & I::one()).is_one());
     flags.set(Flags::SF, false); // ?
@@ -101,11 +113,19 @@ pub fn sar<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
         return x;
     }
 
-    flags.set(Flags::CF, x.shr(y as usize - 1).bitand(I::one()).is_one());
+    // Counts at or past an 8- or 16-bit width (see shr): the result is the sign everywhere,
+    // and so is the last bit shifted out (issue 904).
+    let n = (y as usize).min(I::bits() - 1);
+    let cf = if (y as usize) < I::bits() {
+        x.shr(y as usize - 1).bitand(I::one()).is_one()
+    } else {
+        x.high_bit().is_one()
+    };
+    flags.set(Flags::CF, cf);
     // Note: OF only defined for 1-bit rotates.
     flags.set(Flags::OF, false);
     // There's a random "u32" type in the num-traits signed_shr signature, so cast here.
-    let result = x.signed_shr(y as u32);
+    let result = x.signed_shr(n as u32);
 
     flags.set(Flags::SF, result.high_bit().is_one());
     flags.set(Flags::ZF, result.is_zero());

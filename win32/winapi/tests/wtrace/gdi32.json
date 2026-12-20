@@ -1,11 +1,27 @@
 {
   "oracle": "wine-12.0-rc1",
   "driver": "winex11 on Xvfb 1024x768x24",
-  "date": "2026-12-08",
+  "date": "2026-12-09",
   "generator": "deusex-web tools/wtrace/wtrace.py oracle",
   "calls": [
-    {"fn":"gdi32!GdiFlush","bufs":[],"slots":[],"games":1,"conv":"stdcall","ret":"nz","wine":{"pop":0,"err":null,"ret":1}},
+    {"fn":"gdi32!GdiFlush","bufs":[],"slots":[],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":0,"err":null,"ret":1}},
     {"fn":"gdi32!GetSystemPaletteUse","bufs":[],"slots":[["h","hdc"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":4,"err":null,"ret":1}},
-    {"fn":"gdi32!SetSystemPaletteUse","bufs":[],"slots":[["h","hdc"],["u","00000001"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":8,"err":null,"ret":0}}
+    {"fn":"gdi32!SetSystemPaletteUse","bufs":[],"slots":[["h","hdc"],["u","00000001"]],"games":2,"conv":"stdcall","ret":"u32","wine":{"pop":8,"err":null,"ret":0}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"41","size":1}],"slots":[["h","hdc"],["u","00000201"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"41","size":1}],"slots":[["h","hdc"],["u","0000020d"],["u","00000001"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"41","size":1}],"slots":[["h","hdc"],["u","00000129"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"30","size":1}],"slots":[["h","hdc"],["u","00000090"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"41","size":1}],"slots":[["h","hdc"],["u","0000014f"],["u","00000001"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"30","size":1}],"slots":[["h","hdc"],["u","00000097"],["u","00000001"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"2b","size":1}],"slots":[["h","hdc"],["u","00000063"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"2c","size":1}],"slots":[["h","hdc"],["u","0000006c"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"2d","size":1}],"slots":[["h","hdc"],["u","00000075"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"2e","size":1}],"slots":[["h","hdc"],["u","0000007e"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"2f","size":1}],"slots":[["h","hdc"],["u","00000087"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"3a","size":1}],"slots":[["h","hdc"],["u","000000ea"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"3b","size":1}],"slots":[["h","hdc"],["u","000000f3"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"3c","size":1}],"slots":[["h","hdc"],["u","000000fc"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"3d","size":1}],"slots":[["h","hdc"],["u","00000105"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}},
+    {"fn":"gdi32!TextOutA","bufs":[{"cmp":false,"fill":"cc","init":"3e","size":1}],"slots":[["h","hdc"],["u","0000010e"],["u","00000000"],["b",0,0],["u","00000001"]],"games":2,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1}}
   ]
 }

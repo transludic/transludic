@@ -10,7 +10,7 @@ use super::shader::{self, asm::*, op, reg, srcmod, usage};
 use super::{ffp, glsl};
 use glow::HasContext;
 
-fn context() -> Option<glow::Context> {
+pub fn context() -> Option<glow::Context> {
     match crate::opengl32::egl::create() {
         Ok(gl) => Some(gl),
         Err(e) => {
@@ -20,7 +20,7 @@ fn context() -> Option<glow::Context> {
     }
 }
 
-unsafe fn link(
+pub(super) unsafe fn link(
     gl: &glow::Context,
     vs: &str,
     fs: &str,
@@ -48,7 +48,7 @@ unsafe fn link(
     }
 }
 
-fn ffp_attribs() -> Vec<(&'static str, u32)> {
+pub(super) fn ffp_attribs() -> Vec<(&'static str, u32)> {
     ffp::ATTRIB_NAMES.to_vec()
 }
 
@@ -136,7 +136,10 @@ fn generated_shaders_compile() {
         // Translated halves, alone and mixed with fixed-function ones.
         let tvs = glsl::vertex(
             &shader::parse(&glsl::tests::vs11()).unwrap(),
-            glsl::VsKey { color_inputs: 2 },
+            glsl::VsKey {
+                color_inputs: 2,
+                ..Default::default()
+            },
         )
         .unwrap();
         let attribs: Vec<(String, u32)> = tvs
@@ -151,6 +154,7 @@ fn generated_shaders_compile() {
         key.common = glsl::FragCommon {
             alpha_func: 4,
             fog: 1,
+            ..Default::default()
         };
         let tps = glsl::pixel(&shader::parse(&glsl::tests::ps11()).unwrap(), key).unwrap();
         link(&gl, &tvs.glsl, &tps.glsl, &attribs).unwrap();
@@ -166,7 +170,7 @@ fn generated_shaders_compile() {
 }
 
 /// Translate a shader and link it with a fixed-function partner stage.
-fn compile_shader(gl: &glow::Context, bytes: &[u8]) -> Result<String, String> {
+pub fn compile_shader(gl: &glow::Context, bytes: &[u8]) -> Result<String, String> {
     let sh = shader::parse(&shader::tokens(bytes))?;
     unsafe {
         if sh.version.stage == shader::Stage::Vertex {
@@ -205,51 +209,10 @@ fn dumped_shaders_compile() {
     eprintln!("{n} shaders compiled");
 }
 
-/// The shaders of compiled effects (fx_2_0, from vkd3d-shader at ingest): the test effect's,
-/// and with THESEUS_FX_TEST_DIR=<dir>, every *.fxo's there (an effect store: game data).
-#[test]
-fn effect_shaders_compile() {
-    use crate::d3dx9_27::fx::{Effect, PT_PIXELSHADER, PT_VERTEXSHADER};
-    let Some(gl) = context() else { return };
-    let mut effects = vec![("tiny".to_string(), crate::d3dx9_27::tests::TINY.to_vec())];
-    if let Some(dir) = envvar::var_os("THESEUS_FX_TEST_DIR") {
-        for e in std::fs::read_dir(dir).unwrap().flatten() {
-            if e.path().extension().is_some_and(|x| x == "fxo") {
-                effects.push((
-                    e.path().display().to_string(),
-                    std::fs::read(e.path()).unwrap(),
-                ));
-            }
-        }
-    }
-    let (mut n, mut failed) = (0, Vec::new());
-    for (name, data) in &effects {
-        let fx = Effect::parse(data).unwrap_or_else(|e| panic!("{name}: {}", e.0));
-        for (id, o) in fx.objects.iter().enumerate() {
-            let shader = o
-                .param
-                .is_some_and(|p| matches!(fx.params[p].ty, PT_VERTEXSHADER | PT_PIXELSHADER));
-            if !shader || o.data.len() < 4 {
-                continue;
-            }
-            n += 1;
-            if let Err(e) = compile_shader(&gl, &o.data) {
-                failed.push(format!("{name} object {id}: {e}"));
-            }
-        }
-    }
-    eprintln!(
-        "{n} effect shaders from {} effects compiled, {} failed",
-        effects.len(),
-        failed.len()
-    );
-    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
-}
-
 /// Draw `verts` (with `stride` bytes per vertex and the given attributes) as a triangle strip
 /// into an 8x8 RGBA8 target with `tex` bound on unit 0; return the target's pixels, row 0
 /// first (Direct3D's top row: frames are drawn flipped).
-unsafe fn draw_quad(
+pub(super) unsafe fn draw_quad(
     gl: &glow::Context,
     program: glow::Program,
     verts: &[u8],
@@ -309,7 +272,7 @@ unsafe fn draw_quad(
 }
 
 /// An 8x8 texture of distinct texels, row 0 first.
-unsafe fn test_texture(gl: &glow::Context) -> (glow::Texture, Vec<u8>) {
+pub(super) unsafe fn test_texture(gl: &glow::Context) -> (glow::Texture, Vec<u8>) {
     let texels: Vec<u8> = (0..64u32)
         .flat_map(|i| {
             [
@@ -347,7 +310,7 @@ unsafe fn test_texture(gl: &glow::Context) -> (glow::Texture, Vec<u8>) {
     }
 }
 
-fn f32s(v: &[f32]) -> Vec<u8> {
+pub(super) fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 

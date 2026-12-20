@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// map_blend and fixup_modulate follow Wine's TEXTUREMAPBLEND handling; the rest is this project's.
-// See NOTICE and doc/LICENSING.md.
+// map_blend and fixup_modulate follow Wine's TEXTUREMAPBLEND handling (dlls/ddraw/device.c), and
+// get_viewport (IDirect3DViewport3::GetViewport and GetViewport2) is ported from Wine's
+// d3d_viewport_GetViewport and d3d_viewport_GetViewport2 (dlls/ddraw/viewport.c); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/ddraw/device.c:
 //   Copyright (c) 1998-2004 Lionel Ulmer
 //   Copyright (c) 2002-2005 Christian Costa
 //   Copyright (c) 2006-2009, 2011-2013 Stefan Dösinger
 //   Copyright (c) 2008 Alexander Dorofeyev
+// Wine 12.0-rc1 dlls/ddraw/viewport.c:
+//   Copyright (c) 1998 Lionel Ulmer
+//   Copyright (c) 2006-2007 Stefan Dösinger
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -41,15 +46,16 @@ fn device_desc(ctx: &mut Context, at: u32) {
     d[6] = 1; // bClipping
     d[7..11].copy_from_slice(&[16, 0xf, 1, 8]); // dlcLightingCaps: all lights, RGB model, 8
     // D3DPRIMCAPS (lines at 11, triangles at 25): dwSize, MiscCaps (MASKZ, CULL*), RasterCaps
-    // (DITHER, ZTEST, SUBPIXEL, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, ZBIAS, FOGRANGE, WFOG,
-    // ZFOG), ZCmpCaps, Src/DestBlendCaps, AlphaCmpCaps, ShadeCaps (RGB flat/gouraud, specular,
+    // (DITHER, ZTEST, SUBPIXEL, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, ZBIAS, FOGRANGE, ZFOG, and
+    // WFOG where d3d9's raster_caps has it: not on WebGPU, whose table fog goes by window z),
+    // ZCmpCaps, Src/DestBlendCaps, AlphaCmpCaps, ShadeCaps (RGB flat/gouraud, specular,
     // alpha flat/gouraud blend, fog), TextureCaps (PERSPECTIVE, POW2, ALPHA, TRANSPARENCY,
     // TEXREPEATNOTSCALEDBYSIZE), TextureFilterCaps (the DirectX 5 and 6 filters), TextureBlendCaps
     // (all), TextureAddressCaps (all), stipple 0x0.
     let prim = [
         56,
         0x72,
-        0x31_63b1,
+        prim_raster_caps(d3d9::backend::webgpu()),
         0xff,
         0x1fff,
         0x1fff,
@@ -95,6 +101,12 @@ const TEXTURE_FORMATS: [u32; 5] = [
 ];
 
 /// Enumerate DDPIXELFORMATs to LPD3DENUMPIXELFORMATSCALLBACK (pf, context).
+/// D3DPRIMCAPS RasterCaps for `webgpu` (device_desc): WFOG only where d3d9's raster_caps has
+/// it, on GL.
+pub(crate) fn prim_raster_caps(webgpu: bool) -> u32 {
+    0x21_63b1 | (d3d9::raster_caps(webgpu) & d3d9::RASTERCAPS_WFOG)
+}
+
 fn enum_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) {
     let pf = heap_alloc(ctx, 32);
     for &f in formats {
@@ -107,7 +119,7 @@ fn enum_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) {
 }
 
 /// The number of primitives `n` vertices (or indices) make.
-fn prim_count(prim: u32, n: u32) -> u32 {
+pub(crate) fn prim_count(prim: u32, n: u32) -> u32 {
     match prim {
         1 => n,                       // POINTLIST
         2 => n / 2,                   // LINELIST
@@ -119,7 +131,7 @@ fn prim_count(prim: u32, n: u32) -> u32 {
 }
 
 /// Draw from guest memory: `verts` of `fvf`, optionally indexed by 16-bit `indices`.
-fn draw(
+pub(crate) fn draw(
     ctx: &mut Context,
     prim: u32,
     fvf: u32,
@@ -148,6 +160,9 @@ fn draw(
         up_indices: indices.map(|(at, _)| (at, 101)), // D3DFMT_INDEX16
     };
     backend::draw(ctx, &mut st, &d);
+    // The colour key is the draw's own (d3dim sets it right before; issue 1623): it never
+    // carries over to a later draw.
+    st.color_key = None;
     let rt = st.render_targets[0];
     drop(st);
     mark_gl(rt);
@@ -170,7 +185,7 @@ fn set_stage(stage: u32, ty: usize, v: u32) {
 // provenance: wine-port dlls/ddraw/device.c [fixup_texture_alpha_op] (LGPL-2.1-or-later)
 /// D3DTBLEND_MODULATE takes the texture's alpha when it has one, the diffuse's otherwise
 /// (Wine's fixup_texture_alpha_op): stage 0's alpha op follows the bound texture.
-fn fixup_modulate() {
+pub(crate) fn fixup_modulate() {
     if lock().map_blend != Some(TBLEND_MODULATE) {
         return;
     }
@@ -185,7 +200,7 @@ fn fixup_modulate() {
 
 // provenance: wine-port dlls/ddraw/device.c [d3d_device3_SetRenderState D3DRENDERSTATE_TEXTUREMAPBLEND] (LGPL-2.1-or-later)
 /// D3DRENDERSTATE_TEXTUREMAPBLEND on stage 0 (Wine's d3d_device3_SetRenderState).
-fn map_blend(v: u32) {
+pub(crate) fn map_blend(v: u32) {
     lock().map_blend = Some(v);
     // D3DTOP: DISABLE 1, SELECTARG1 2, SELECTARG2 3, MODULATE 4, ADD 7, BLENDTEXTUREALPHA 13;
     // D3DTA: CURRENT 1, TEXTURE 2.
@@ -237,7 +252,7 @@ fn map_blend(v: u32) {
 
 // provenance: wine-informed dlls/ddraw/device.c d3d_device3_SetTexture (lines 4722-4750) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Bind a texture (by its IDirect3DTexture2 or surface) to a stage.
-fn set_texture(stage: u32, tex2: u32) {
+pub(crate) fn set_texture(stage: u32, tex2: u32) {
     let surface = surface_of(tex2);
     let tex = surf(surface).map_or(0, |s| if s.tex != 0 { s.tex } else { s.obj });
     {
@@ -255,7 +270,7 @@ fn set_texture(stage: u32, tex2: u32) {
 
 // provenance: wine-data dlls/ddraw/device.c d3d_device7_SetRenderState TEXTUREMAG/TEXTUREMIN/TEXTUREADDRESS (lines 2568-2645) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirect3DDevice3::SetRenderState, DirectX 6's states onto d3d9's (Wine's ddraw device.c).
-fn set_render_state(state: u32, v: u32) {
+pub(crate) fn set_render_state(state: u32, v: u32) {
     match state {
         1 => {
             // TEXTUREHANDLE: the handle is the texture's IDirect3DTexture2 (GetHandle).
@@ -301,7 +316,7 @@ fn set_render_state(state: u32, v: u32) {
     }
 }
 
-fn render_state(state: u32) -> u32 {
+pub(crate) fn render_state(state: u32) -> u32 {
     match state {
         1 => lock().texture_handle,
         21 => lock().map_blend.unwrap_or(TBLEND_MODULATE),
@@ -314,7 +329,7 @@ fn render_state(state: u32) -> u32 {
 }
 
 /// IDirect3DDevice3::SetTextureStageState: DirectX 6's states 13-21 are d3d9's sampler states.
-fn set_stage_state(stage: u32, ty: u32, v: u32) {
+pub(crate) fn set_stage_state(stage: u32, ty: u32, v: u32) {
     match ty {
         12 => {
             set_sampler(stage, 1, v);
@@ -344,7 +359,7 @@ fn set_stage_state(stage: u32, ty: u32, v: u32) {
     }
 }
 
-fn stage_state(stage: u32, ty: u32) -> u32 {
+pub(crate) fn stage_state(stage: u32, ty: u32) -> u32 {
     let st = d3d9::lock();
     let samp = |t: usize| st.sampler_states.get(stage as usize).map_or(0, |s| s[t]);
     match ty {
@@ -378,7 +393,28 @@ fn apply_viewport(vp: u32) {
 }
 
 /// D3DTRANSFORMSTATETYPE (DirectX 6: WORLD 1, VIEW 2, PROJECTION 3) as d3d9's.
-fn transform_state(s: u32) -> u32 {
+/// D3DLIGHTSTATE_AMBIENT 2, FOGMODE 4, FOGSTART 5, FOGEND 6, FOGDENSITY 7, COLORVERTEX 8:
+/// the render states they stand for (AMBIENT, FOGVERTEXMODE, FOGSTART, FOGEND, FOGDENSITY,
+/// COLORVERTEX). Wine: dlls/ddraw/device.c d3d_device3_SetLightState.
+fn light_state_render_state(t: u32) -> Option<usize> {
+    Some(match t {
+        2 => 139,
+        4 => 140,
+        5 => 36,
+        6 => 37,
+        7 => 38,
+        8 => 141,
+        _ => return None,
+    })
+}
+
+/// The device's viewport (x, y, width, height), as d3d9 keeps it.
+pub(super) fn clip_status_viewport() -> (u32, u32, u32, u32) {
+    let v = d3d9::lock().viewport;
+    (v[0], v[1], v[2], v[3])
+}
+
+pub(super) fn transform_state(s: u32) -> u32 {
     match s {
         1 => 256,
         s => s,
@@ -459,11 +495,22 @@ pub mod IDirect3D3 {
     #[win32_derive::dllexport]
     pub fn EnumDevices(ctx: &mut Context, _this: u32, cb: u32, context: u32) -> u32 {
         note("IDirect3D3::EnumDevices");
+        // Wine: dlls/ddraw/ddraw.c d3d3_EnumDevices (enum_devices_d3d3): the RGB emulation device,
+        // then the HAL one. Here the HAL device only (this d3d6 path serves the thief layouts;
+        // d3dim::caps has the full list).
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3D3::EnumDevices lists the HAL device only (Windows and Wine also list RGB emulation)"
+        );
         // One device, the hardware (HAL) one: LPD3DENUMDEVICESCALLBACK (GUID*, description,
         // name, HAL desc, HEL desc, context).
         let guid = heap_alloc(ctx, 16);
         ctx.memory[guid..][..16].copy_from_slice(&IID_HAL_DEVICE);
-        let desc = guest_str(ctx, "Theseus Direct3D HAL");
+        // Windows' description (d3dim.dll; d3dim::caps::device_description).
+        let desc = guest_str(
+            ctx,
+            "Microsoft Direct3D Hardware acceleration through Direct3D HAL",
+        );
         let name = guest_str(ctx, "Direct3D HAL");
         let hal = heap_alloc(ctx, 252);
         let hel = heap_alloc(ctx, 252);
@@ -523,13 +570,53 @@ pub mod IDirect3D3 {
 
     /// HRESULT (D3DFINDDEVICESEARCH *search; D3DFINDDEVICERESULT *result)
     #[win32_derive::dllexport]
-    pub fn FindDevice(ctx: &mut Context, _this: u32, _search: u32, result: u32) -> u32 {
+    // Wine: dlls/ddraw/ddraw.c d3d3_FindDevice (ddraw_find_device): a NULL search or result,
+    // a D3DFINDDEVICESEARCH whose dwSize isn't 92 or a D3DFINDDEVICERESULT whose dwSize isn't
+    // one of its three versions' (524, 428 and 364 bytes) is DDERR_INVALIDPARAMS; a D3DFDS_GUID
+    // search for a device that isn't there DDERR_NOTFOUND. The device's GUID, then the hardware
+    // and software descriptions, each in the result version's size (D3DDEVICEDESC 252, _V2 204,
+    // _V1 172 bytes) with dwSize set to 252, as Windows does (issue 1040: 524 bytes were written
+    // whatever the caller's dwSize).
+    // provenance: wine-informed dlls/ddraw/ddraw.c ddraw_find_device
+    pub fn FindDevice(ctx: &mut Context, _this: u32, search: u32, result: u32) -> u32 {
         note("IDirect3D3::FindDevice");
-        // D3DFINDDEVICERESULT { dwSize, guid, ddHwDesc, ddSwDesc }.
-        ctx.memory[result + 4..][..16].copy_from_slice(&IID_HAL_DEVICE);
-        for d in [result + 20, result + 20 + 252] {
-            ctx.memory.write::<u32>(d, 252);
+        const D3DFDS_GUID: u32 = 2;
+        // IID_IDirect3DRGBDevice {A4665C60-2673-11CF-A31A-00AA00B93356}.
+        const IID_RGB_DEVICE: [u8; 16] = [
+            0x60, 0x5c, 0x66, 0xa4, 0x73, 0x26, 0xcf, 0x11, 0xa3, 0x1a, 0x00, 0xaa, 0x00, 0xb9,
+            0x33, 0x56,
+        ];
+        let (Some(fds), Some(fdr_size)) = (
+            crate::Ptr::<[u32; 8]>::new(search).read(&ctx.memory),
+            crate::Ptr::<u32>::new(result).read(&ctx.memory),
+        ) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        let [fds_size, fds_flags, ..] = fds;
+        if fds_size != 92 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let desc_size = match fdr_size {
+            524 => 252,
+            428 => 204,
+            364 => 172,
+            _ => return DDERR_INVALIDPARAMS,
+        };
+        if fds_flags & D3DFDS_GUID != 0 {
+            let want: Option<[u8; 16]> =
+                crate::Ptr::<[u8; 16]>::new(search.wrapping_add(16)).read(&ctx.memory);
+            if !want.is_some_and(|g| g == IID_HAL_DEVICE || g == IID_RGB_DEVICE) {
+                return DDERR_NOTFOUND;
+            }
+        }
+        if !crate::guest::write_bytes(&mut ctx.memory, result.wrapping_add(4), &IID_HAL_DEVICE) {
+            return DDERR_INVALIDPARAMS;
+        }
+        let hw = result.wrapping_add(20);
+        for d in [hw, hw.wrapping_add(desc_size)] {
+            ctx.memory.write::<u32>(d, desc_size);
             device_desc(ctx, d);
+            ctx.memory.write::<u32>(d, 252);
         }
         DD_OK
     }
@@ -567,6 +654,12 @@ pub mod IDirect3D3 {
         let dev = {
             let have = lock().device;
             if have != 0 {
+                // Wine makes a new device each time, holding its own target; ours is one
+                // device, whose target (and the reference on it) moves to this surface.
+                crate::faked::faked!(
+                    "d3d6",
+                    "IDirect3D3::CreateDevice again: the one device is handed out again, its render target reference moved to the new surface"
+                );
                 obj_addref(have);
                 have
             } else {
@@ -583,9 +676,16 @@ pub mod IDirect3D3 {
             st.render_targets = [s.obj, 0, 0, 0];
             st.depth_stencil = z;
             st.device = dev;
+            // Wine: dlls/ddraw/main.c DDRAW_Create: WINED3D_LEGACY_FFP_LIGHTING unless the
+            // object was made as IDirectDraw7; d3d6's DirectDraw has no DirectDrawCreateEx.
+            st.legacy_lighting = true;
         }
+        // Wine: dlls/ddraw/device.c d3d_device_init: the device holds a reference on its target.
+        set_device_target(ctx, target);
         {
             let mut st = lock();
+            // Wine: dlls/ddraw/device.c d3d_device_create (device->target is the surface).
+            st.rt_surface = target;
             st.map_blend = None;
             st.viewport = 0;
             st.device_viewports.clear();
@@ -605,18 +705,49 @@ pub mod IDirect3D3 {
         desc: u32,
         buffer: u32,
         _flags: u32,
-        _outer: u32,
+        outer: u32,
     ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
+        // Wine: dlls/ddraw/ddraw.c d3d3_CreateVertexBuffer: aggregation is CLASS_E_NOAGGREGATION,
+        // a NULL buffer or description DDERR_INVALIDPARAMS, before anything is made;
+        // d3d_vertex_buffer_create makes stride * count bytes, and a size wined3d can't make
+        // fails (DDERR_INVALIDPARAMS here for one past 64 MB, or that wraps: issue 1036).
+        // provenance: wine-informed dlls/ddraw/ddraw.c d3d3_CreateVertexBuffer
+        if outer != 0 {
+            return CLASS_E_NOAGGREGATION;
+        }
+        if buffer == 0 || desc == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         // D3DVERTEXBUFFERDESC { dwSize, dwCaps, dwFVF, dwNumVertices }.
-        let [_, _, fvf, count]: [u32; 4] = ctx.memory.read(desc);
+        let Some([_, caps, fvf, count]) = crate::Ptr::<[u32; 4]>::new(desc).read(&ctx.memory)
+        else {
+            return DDERR_INVALIDPARAMS;
+        };
         let (_, stride) = backend::fvf_elements(fvf);
-        let data = heap_alloc(ctx, stride * count);
+        let Some(size) = stride.checked_mul(count).filter(|&n| n <= 64 << 20) else {
+            // Windows' limit is the driver's memory, not a fixed size: logged as faked.
+            crate::faked::faked!(
+                "d3d6",
+                "CreateVertexBuffer past 64 MB (or wrapping) fails with DDERR_INVALIDPARAMS"
+            );
+            return DDERR_INVALIDPARAMS;
+        };
+        let Some(data) = kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, size.max(4))
+        else {
+            return DDERR_OUTOFMEMORY;
+        };
+        if let Some(m) = crate::guest::bytes_mut(&mut ctx.memory, data, size as usize) {
+            m.fill(0);
+        }
         let vb = IDirect3DVertexBuffer::new(ctx);
         lock().vbs.insert(
             vb,
             Vb {
                 refs: 1,
+                caps,
                 fvf,
                 count,
                 stride,
@@ -628,6 +759,9 @@ pub mod IDirect3D3 {
     }
 
     /// HRESULT (REFCLSID device_iid; LPD3DENUMPIXELFORMATSCALLBACK cb; void *ctx)
+    /// Wine: d3d3_EnumZBufferFormats -> d3d7_EnumZBufferFormats, as crate::d3dim's: a NULL
+    /// callback is DDERR_INVALIDPARAMS; D16, D24X8, D24S8, then X8D24 again with
+    /// dwZBufferBitDepth 24 (the Vista+ tail, issue 1852), stopping when the callback does.
     #[win32_derive::dllexport]
     pub fn EnumZBufferFormats(
         ctx: &mut Context,
@@ -637,8 +771,7 @@ pub mod IDirect3D3 {
         context: u32,
     ) -> u32 {
         note("IDirect3D3::EnumZBufferFormats");
-        enum_formats(ctx, &[fmt::D16, fmt::D24X8, fmt::D24S8], cb, context);
-        DD_OK
+        crate::d3dim::enum_z_formats(ctx, cb, context)
     }
 
     /// HRESULT ()
@@ -714,15 +847,39 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device_inner_QueryInterface: a NULL iid is
+    // DDERR_INVALIDPARAMS; IUnknown and (a version 3 device's) IDirect3DDevice3 get the device
+    // with a reference; anything else is E_NOINTERFACE, *out cleared (issue 1035: every IID got
+    // this vtable). Wine also hands out IDirect3DDevice2 and IDirect3DDevice, which this device
+    // doesn't have (a refusal, logged).
+    // provenance: wine-informed dlls/ddraw/device.c d3d_device_inner_QueryInterface
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DDevice3::QueryInterface");
-        log::warn!(
-            "d3d6: IDirect3DDevice3 QueryInterface {:#010x}",
-            iid(ctx, riid)
-        );
-        obj_addref(this);
-        out_ptr(ctx, ppvObject, this);
-        DD_OK
+        if riid == 0 {
+            out_ptr(ctx, ppvObject, 0);
+            return DDERR_INVALIDPARAMS;
+        }
+        match iid_name(ctx, riid) {
+            Some("IUnknown" | "IDirect3DDevice3") => {
+                obj_addref(this);
+                out_ptr(ctx, ppvObject, this);
+                DD_OK
+            }
+            name => {
+                if matches!(name, Some("IDirect3DDevice2" | "IDirect3DDevice")) {
+                    crate::faked::faked!(
+                        "d3d6",
+                        "IDirect3DDevice3::QueryInterface refuses IDirect3DDevice2/IDirect3DDevice (Wine hands them out)"
+                    );
+                }
+                log::warn!(
+                    "d3d6: IDirect3DDevice3::QueryInterface({:#010x}): E_NOINTERFACE",
+                    iid(ctx, riid)
+                );
+                out_ptr(ctx, ppvObject, 0);
+                E_NOINTERFACE
+            }
+        }
     }
 
     /// ULONG ()
@@ -734,9 +891,20 @@ pub mod IDirect3DDevice3 {
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    // Wine: dlls/ddraw/device.c d3d_device_inner_Release: the last reference releases the
+    // render target (rt_iface).
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice3::Release");
-        obj_release(this)
+        let left = obj_release(this);
+        if left == 0 {
+            set_device_target(ctx, 0);
+            // The next CreateDevice makes a new device, as Wine's does.
+            let mut st = lock();
+            if st.device == this {
+                st.device = 0;
+            }
+        }
+        left
     }
 
     /// HRESULT (D3DDEVICEDESC *hal_desc; D3DDEVICEDESC *hel_desc)
@@ -760,8 +928,13 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirect3DViewport3 *viewport)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device3_AddViewport (NULL: DDERR_INVALIDPARAMS; the device
+    // holds a reference on each viewport it has)
     pub fn AddViewport(_ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice3::AddViewport");
+        if viewport == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let mut st = lock();
         if !st.device_viewports.contains(&viewport) {
             st.device_viewports.push(viewport);
@@ -774,12 +947,21 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirect3DViewport3 *viewport)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device3_DeleteViewport (NULL, or a viewport the device
+    // doesn't have: DDERR_INVALIDPARAMS; the current one is unset; AddViewport's reference is
+    // released)
     pub fn DeleteViewport(_ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice3::DeleteViewport");
         let mut st = lock();
+        if viewport == 0 || !st.device_viewports.contains(&viewport) {
+            return DDERR_INVALIDPARAMS;
+        }
         st.device_viewports.retain(|v| *v != viewport);
         if st.viewport == viewport {
             st.viewport = 0;
+        }
+        if let Some(v) = st.viewports.get_mut(&viewport) {
+            v.refs = v.refs.saturating_sub(1);
         }
         DD_OK
     }
@@ -868,7 +1050,9 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirectDrawSurface4 *surface; DWORD flags)
     #[win32_derive::dllexport]
-    pub fn SetRenderTarget(_ctx: &mut Context, _this: u32, surface: u32, _flags: u32) -> u32 {
+    // Wine: dlls/ddraw/device.c d3d_device3_SetRenderTarget, d3d_device_set_render_target (a
+    // reference on the new target, the old one released)
+    pub fn SetRenderTarget(ctx: &mut Context, _this: u32, surface: u32, _flags: u32) -> u32 {
         note("IDirect3DDevice3::SetRenderTarget");
         let target = surface_of(surface);
         let Some(s) = surf(target) else {
@@ -881,9 +1065,14 @@ pub mod IDirect3DDevice3 {
             .find(|a| surf(*a).is_some_and(|x| x.caps & DDSCAPS_ZBUFFER != 0))
             .and_then(surf)
             .map_or(0, |x| x.obj);
-        let mut st = d3d9::lock();
-        st.render_targets[0] = s.obj;
-        st.depth_stencil = z;
+        // Wine: dlls/ddraw/device.c d3d_device3_SetRenderTarget (target_public).
+        lock().rt_surface = target;
+        {
+            let mut st = d3d9::lock();
+            st.render_targets[0] = s.obj;
+            st.depth_stencil = z;
+        }
+        set_device_target(ctx, target);
         DD_OK
     }
 
@@ -891,7 +1080,14 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetRenderTarget(ctx: &mut Context, _this: u32, surface: u32) -> u32 {
         note("IDirect3DDevice3::GetRenderTarget");
-        let rt = d3d9::lock().render_targets[0];
+        // Wine: dlls/ddraw/device.c d3d_device3_GetRenderTarget: no out is DDERR_INVALIDPARAMS.
+        if surface == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        // The surface, not d3d9's render target object: after a Flip the back buffer's object
+        // is the old front buffer's, and the program still draws into the back buffer
+        // (Wine: dlls/ddraw/device.c d3d_device3_GetRenderTarget returns target_public).
+        let rt = lock().rt_surface;
         surface_addref(rt);
         out_ptr(ctx, surface, rt);
         DD_OK
@@ -974,20 +1170,41 @@ pub mod IDirect3DDevice3 {
         if d3d9::tracing() {
             log::info!("trace d3d6 SetRenderState {dwRenderStateType} {dwRenderState:#x}");
         }
+        // COLORKEYENABLE is kept, but this device's draws don't key (d3dim's do: issue 1623;
+        // issue 1641).
+        if dwRenderStateType == 41 && dwRenderState != 0 {
+            crate::faked::faked!(
+                "d3d6",
+                "IDirect3DDevice3 COLORKEYENABLE: colour-keyed textures draw their keyed texels (Wine discards them)"
+            );
+        }
         set_render_state(dwRenderStateType, dwRenderState);
         DD_OK
     }
 
+    // Wine: dlls/ddraw/device.c d3d_device3_GetLightState
     /// HRESULT (D3DLIGHTSTATETYPE dwLightStateType; LPDWORD lpdwLightState)
     #[win32_derive::dllexport]
     pub fn GetLightState(
         ctx: &mut Context,
         _this: u32,
-        _dwLightStateType: u32,
+        dwLightStateType: u32,
         lpdwLightState: u32,
     ) -> u32 {
         note("IDirect3DDevice3::GetLightState");
-        out_ptr(ctx, lpdwLightState, 0);
+        // A type outside MATERIAL..=COLORVERTEX, or no out pointer: DDERR_INVALIDPARAMS.
+        if !(1..=8).contains(&dwLightStateType) || lpdwLightState == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let v = match dwLightStateType {
+            1 => lock().light_material,
+            3 => 2, // D3DCOLOR_RGB: the only colour model
+            t => {
+                let rs = light_state_render_state(t).unwrap_or(0);
+                d3d9::lock().render_states.get(rs).copied().unwrap_or(0)
+            }
+        };
+        out_ptr(ctx, lpdwLightState, v);
         DD_OK
     }
 
@@ -1001,23 +1218,45 @@ pub mod IDirect3DDevice3 {
         dwLightState: u32,
     ) -> u32 {
         note("IDirect3DDevice3::SetLightState");
-        // D3DLIGHTSTATE_AMBIENT 2, FOGMODE 4, FOGSTART 5, FOGEND 6, FOGDENSITY 7,
-        // COLORVERTEX 8 onto d3d9's render states (Wine's d3d_device3_SetLightState).
-        let rs = match dwLightStateType {
-            2 => Some(139),
-            4 => Some(140),
-            5 => Some(36),
-            6 => Some(37),
-            7 => Some(38),
-            8 => Some(141),
-            _ => None,
-        };
-        // (The render-state table is filled when the device is set up; before that there is
-        // nothing to record into.)
-        if let Some(rs) = rs
-            && let Some(v) = d3d9::lock().render_states.get_mut(rs)
-        {
-            *v = dwLightState;
+        match dwLightStateType {
+            // MATERIAL: a handle CreateMaterial made (GetHandle's), or 0.
+            1 => {
+                let mut st = lock();
+                let m = match dwLightState {
+                    0 => None,
+                    h => match st.materials.get(&h) {
+                        Some(m) => Some(*m),
+                        None => return DDERR_INVALIDPARAMS,
+                    },
+                };
+                st.light_material = dwLightState;
+                drop(st);
+                // Wine: dlls/ddraw/material.c material_activate: the material's diffuse,
+                // ambient, specular, emissive and power become the device's material
+                // (D3DMATERIAL's dwords 1..=17, D3DMATERIAL9's order).
+                if let Some(m) = m {
+                    let mut d = d3d9::lock();
+                    for (dst, v) in d.material.iter_mut().zip(m.iter().skip(1).take(17)) {
+                        *dst = f32::from_bits(*v);
+                    }
+                }
+            }
+            // COLORMODEL: D3DCOLOR_MONO (1, an ERR in Wine) and D3DCOLOR_RGB (2) change nothing.
+            3 => {
+                if !(1..=2).contains(&dwLightState) {
+                    return DDERR_INVALIDPARAMS;
+                }
+            }
+            t => {
+                let Some(rs) = light_state_render_state(t) else {
+                    return DDERR_INVALIDPARAMS;
+                };
+                // (The render-state table is filled when the device is set up; before that
+                // there is nothing to record into.)
+                if let Some(v) = d3d9::lock().render_states.get_mut(rs) {
+                    *v = dwLightState;
+                }
+            }
         }
         DD_OK
     }
@@ -1035,6 +1274,10 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice3::GetTransform");
+        // Wine: dlls/ddraw/device.c d3d_device3_GetTransform: no matrix is DDERR_INVALIDPARAMS.
+        if matrix == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let m = d3d9::lock()
             .transforms
             .get(&transform_state(state))
@@ -1117,6 +1360,8 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn SetClipStatus(_ctx: &mut Context, _this: u32, _clip_status: u32) -> u32 {
         note("IDirect3DDevice3::SetClipStatus");
+        // Wine: dlls/ddraw/device.c d3d_device7_SetClipStatus: a FIXME stub returning D3D_OK.
+        crate::faked::faked!("d3d6", "SetClipStatus: ignored (as Wine)");
         DD_OK
     }
 
@@ -1124,7 +1369,30 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetClipStatus(ctx: &mut Context, _this: u32, clip_status: u32) -> u32 {
         note("IDirect3DDevice3::GetClipStatus");
-        ctx.memory[clip_status..][..24].fill(0);
+        // Wine: dlls/ddraw/device.c d3d_device7_GetClipStatus (a stub there too): the
+        // viewport's extents, z 0, dwFlags D3DCLIPSTATUS_EXTENTS2, dwStatus 0.
+        crate::faked::faked!(
+            "d3d6",
+            "GetClipStatus: the viewport's extents, not the clip status of what was drawn (as Wine)"
+        );
+        let (x, y, w, h) = clip_status_viewport();
+        let v: [u32; 8] = [
+            2, // D3DCLIPSTATUS_EXTENTS2
+            0,
+            (x as f32).to_bits(),
+            (x as f32 + w as f32).to_bits(),
+            (y as f32).to_bits(),
+            (y as f32 + h as f32).to_bits(),
+            0f32.to_bits(),
+            0f32.to_bits(),
+        ];
+        if !crate::guest::write_bytes(
+            &mut ctx.memory,
+            clip_status,
+            &v.iter().flat_map(|d| d.to_le_bytes()).collect::<Vec<u8>>(),
+        ) {
+            crate::guest::bad_pointer("IDirect3DDevice3::GetClipStatus", clip_status);
+        }
         DD_OK
     }
 
@@ -1228,6 +1496,8 @@ pub mod IDirect3DDevice3 {
         ret: u32,
     ) -> u32 {
         note("IDirect3DDevice3::ComputeSphereVisibility");
+        // Soft (review ddcov5-fixes ae6dd819): does less than Wine, which clip-tests each sphere.
+        crate::faked::faked!(kind: "differs", "d3d6", "IDirect3DDevice3::ComputeSphereVisibility: every sphere is reported visible (no clip test; Wine tests each)");
         for i in 0..sphere_count {
             ctx.memory.write::<u32>(ret + 4 * i, 0);
         }
@@ -1293,6 +1563,23 @@ pub mod IDirect3DDevice3 {
     }
 }
 
+/// Clear's and Clear2's refusals before any clearing: no rects (a NULL array or a count of 0)
+/// clears nothing and is D3D_OK; a viewport no device has (AddViewport) is
+/// D3DERR_VIEWPORTHASNODEVICE. None: go on and clear.
+// Wine: dlls/ddraw/viewport.c d3d_viewport_Clear and d3d_viewport_Clear2 ("ignoring clear",
+// then "Trying to clear a viewport not attached to a device"); tests: ddraw4.c test_clear
+// (Clear2 with 0 rects or NULL leaves the earlier clear's colour).
+// provenance: wine-informed dlls/ddraw/viewport.c d3d_viewport_Clear2
+fn clear_refused(vp: u32, count: u32, rects: u32) -> Option<u32> {
+    if rects == 0 || count == 0 {
+        return Some(DD_OK);
+    }
+    if !lock().device_viewports.contains(&vp) {
+        return Some(D3DERR_VIEWPORTHASNODEVICE);
+    }
+    None
+}
+
 /// The viewport's clear: its rectangle (or `rects`) in the device's render target.
 #[allow(clippy::too_many_arguments)]
 fn clear(
@@ -1305,8 +1592,13 @@ fn clear(
     z: f32,
     stencil: u32,
 ) {
-    let r: Vec<[i32; 4]> = (0..if rects == 0 { 0 } else { count })
-        .map(|i| ctx.memory.read::<[i32; 4]>(rects + 16 * i))
+    // Only the rects that are in guest memory (issue 1037: a count from the program was
+    // collected whole, however large; Windows would fault reading past the memory).
+    let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, count))
+        .map(|i| {
+            ctx.memory
+                .read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16)))
+        })
         .collect();
     let saved = d3d9::lock().viewport;
     apply_viewport(vp);
@@ -1365,11 +1657,25 @@ pub mod IDirect3DViewport3 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/viewport.c d3d_viewport_QueryInterface: IDirect3DViewport3, 2, 1 and
+    // IUnknown get the viewport with a reference added (issue 1034: none was); anything else is
+    // E_NOINTERFACE, *out cleared.
+    // provenance: wine-informed dlls/ddraw/viewport.c d3d_viewport_QueryInterface
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DViewport3", riid, &[]);
         note("IDirect3DViewport3::QueryInterface");
-        out_ptr(ctx, ppvObject, this);
-        DD_OK
+        match iid_name(ctx, riid) {
+            Some(
+                "IDirect3DViewport3" | "IDirect3DViewport2" | "IDirect3DViewport" | "IUnknown",
+            ) => {
+                AddRef(ctx, this);
+                out_ptr(ctx, ppvObject, this);
+                DD_OK
+            }
+            _ => {
+                out_ptr(ctx, ppvObject, 0);
+                E_NOINTERFACE
+            }
+        }
     }
 
     /// ULONG ()
@@ -1402,26 +1708,65 @@ pub mod IDirect3DViewport3 {
     /// HRESULT (D3DVIEWPORT *data)
     #[win32_derive::dllexport]
     pub fn GetViewport(ctx: &mut Context, this: u32, data: u32) -> u32 {
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_GetViewport
         note("IDirect3DViewport3::GetViewport");
+        get_viewport(ctx, this, data, 1)
+    }
+
+    // provenance: wine-port dlls/ddraw/viewport.c d3d_viewport_GetViewport, d3d_viewport_GetViewport2 (LGPL-2.1-or-later)
+    /// GetViewport (`version` 1, D3DVIEWPORT) and GetViewport2 (2, D3DVIEWPORT2): the viewport
+    /// as set, or the other version converted from it (Wine: d3d_viewport_GetViewport and
+    /// GetViewport2; issue 1700). Nothing set is D3DERR_VIEWPORTDATANOTSET. A dwSize other
+    /// than 44 is DDERR_INVALIDPARAMS, as on Windows (ddraw4.c 1899-1916 todo_wine; Wine
+    /// copies dwSize bytes).
+    fn get_viewport(ctx: &mut Context, this: u32, data: u32, version: u8) -> u32 {
+        if data == 0 || crate::Ptr::<u32>::new(data).read(&ctx.memory) != Some(44) {
+            return DDERR_INVALIDPARAMS;
+        }
         let v = lock().viewports.get(&this).copied().unwrap_or_default();
-        // D3DVIEWPORT { dwSize, dwX, dwY, dwWidth, dwHeight, dvScaleX, dvScaleY, dvMaxX,
-        // dvMaxY, dvMinZ, dvMaxZ }.
-        ctx.memory.write::<[u32; 11]>(
-            data,
+        if v.version == 0 {
+            return D3DERR_VIEWPORTDATANOTSET;
+        }
+        let p = v.raw;
+        let f = f32::from_bits;
+        let b = f32::to_bits;
+        let out = if v.version == version {
+            p
+        } else if version == 1 {
+            // From a D3DVIEWPORT2: dvScale = size / clip size, dvMaxX = clip width + clip x,
+            // dvMaxY = clip y, z 0..1.
             [
                 44,
-                v.x,
-                v.y,
-                v.w,
-                v.h,
-                (v.w as f32 / 2.0).to_bits(),
-                (v.h as f32 / 2.0).to_bits(),
-                1f32.to_bits(),
-                1f32.to_bits(),
-                v.min_z.to_bits(),
-                v.max_z.to_bits(),
-            ],
-        );
+                p[1],
+                p[2],
+                p[3],
+                p[4],
+                b(p[3] as f32 / f(p[7])),
+                b(p[4] as f32 / f(p[8])),
+                b(f(p[7]) + f(p[5])),
+                p[6],
+                b(0.0),
+                b(1.0),
+            ]
+        } else {
+            // From a D3DVIEWPORT: clip size = size / dvScale, centred on 0, z 0..1.
+            let cw = p[3] as f32 / f(p[5]);
+            let ch = p[4] as f32 / f(p[6]);
+            [
+                44,
+                p[1],
+                p[2],
+                p[3],
+                p[4],
+                b(-cw / 2.0),
+                b(ch / 2.0),
+                b(cw),
+                b(ch),
+                b(0.0),
+                b(1.0),
+            ]
+        };
+        ctx.memory.write::<[u32; 11]>(data, out);
         DD_OK
     }
 
@@ -1430,10 +1775,22 @@ pub mod IDirect3DViewport3 {
     pub fn SetViewport(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport3::SetViewport");
         let d: [u32; 11] = ctx.memory.read(data);
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport: a dwSize other than
+        // sizeof(D3DVIEWPORT) is DDERR_INVALIDPARAMS (ddraw4.c 2051-2052, Windows too).
+        if d[0] != 44 {
+            return DDERR_INVALIDPARAMS;
+        }
         {
             let mut st = lock();
             let v = st.viewports.entry(this).or_default();
             (v.x, v.y, v.w, v.h) = (d[1], d[2], d[3], d[4]);
+            // D3DVIEWPORT { dwSize, dwX, dwY, dwWidth, dwHeight, dvScaleX, dvScaleY, dvMaxX,
+            // dvMaxY, dvMinZ, dvMaxZ }: the scale and the z range as given, for ProcessVertices
+            // (Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport keeps the D3DVIEWPORT).
+            v.scale = [d[5], d[6]].map(f32::from_bits);
+            v.raw_z = [d[9], d[10]].map(f32::from_bits);
+            v.version = 1;
+            v.raw = d;
             (v.min_z, v.max_z) = (f32::from_bits(d[9]), f32::from_bits(d[10]));
             if v.max_z <= v.min_z {
                 (v.min_z, v.max_z) = (0.0, 1.0);
@@ -1505,6 +1862,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn Clear(ctx: &mut Context, this: u32, count: u32, rects: u32, flags: u32) -> u32 {
         note("IDirect3DViewport3::Clear");
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_Clear (early-outs in clear_refused).
+        if let Some(hr) = clear_refused(this, count, rects) {
+            return hr;
+        }
         // The background material's diffuse color (black without one).
         let color = {
             let st = lock();
@@ -1523,6 +1884,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn AddLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::AddLight");
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3DViewport3::AddLight: accepted, but the viewport's lights don't light anything"
+        );
         DD_OK
     }
 
@@ -1530,6 +1895,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn DeleteLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::DeleteLight");
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3DViewport3::DeleteLight: accepted; the viewport keeps no lights"
+        );
         DD_OK
     }
 
@@ -1543,25 +1912,9 @@ pub mod IDirect3DViewport3 {
     /// HRESULT (D3DVIEWPORT2 *data)
     #[win32_derive::dllexport]
     pub fn GetViewport2(ctx: &mut Context, this: u32, data: u32) -> u32 {
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_GetViewport2
         note("IDirect3DViewport3::GetViewport2");
-        let v = lock().viewports.get(&this).copied().unwrap_or_default();
-        ctx.memory.write::<[u32; 11]>(
-            data,
-            [
-                44,
-                v.x,
-                v.y,
-                v.w,
-                v.h,
-                v.clip[0].to_bits(),
-                v.clip[1].to_bits(),
-                v.clip[2].to_bits(),
-                v.clip[3].to_bits(),
-                v.min_z.to_bits(),
-                v.max_z.to_bits(),
-            ],
-        );
-        DD_OK
+        get_viewport(ctx, this, data, 2)
     }
 
     /// HRESULT (D3DVIEWPORT2 *data)
@@ -1571,11 +1924,21 @@ pub mod IDirect3DViewport3 {
         // D3DVIEWPORT2 { dwSize, dwX, dwY, dwWidth, dwHeight, dvClipX, dvClipY, dvClipWidth,
         // dvClipHeight, dvMinZ, dvMaxZ }.
         let d: [u32; 11] = ctx.memory.read(data);
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport2: a dwSize other than
+        // sizeof(D3DVIEWPORT2) is DDERR_INVALIDPARAMS (ddraw4.c 2053-2054, Windows too).
+        if d[0] != 44 {
+            return DDERR_INVALIDPARAMS;
+        }
         {
             let mut st = lock();
             let v = st.viewports.entry(this).or_default();
             (v.x, v.y, v.w, v.h) = (d[1], d[2], d[3], d[4]);
             v.clip = [d[5], d[6], d[7], d[8]].map(f32::from_bits);
+            // Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport2 keeps the D3DVIEWPORT2 as
+            // given (viewport_activate maps its z range unclamped).
+            v.raw_z = [d[9], d[10]].map(f32::from_bits);
+            v.version = 2;
+            v.raw = d;
             (v.min_z, v.max_z) = (f32::from_bits(d[9]), f32::from_bits(d[10]));
             if v.max_z <= v.min_z {
                 (v.min_z, v.max_z) = (0.0, 1.0);
@@ -1617,6 +1980,10 @@ pub mod IDirect3DViewport3 {
         stencil: u32,
     ) -> u32 {
         note("IDirect3DViewport3::Clear2");
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_Clear2 (early-outs in clear_refused).
+        if let Some(hr) = clear_refused(this, count, rects) {
+            return hr;
+        }
         clear(
             ctx,
             this,
@@ -1703,11 +2070,60 @@ pub mod IDirect3DTexture2 {
         note("IDirect3DTexture2::Load");
         // Copy the source's levels into this texture's (a system-memory texture into the
         // video-memory one): level by level down both mip chains, where the sizes match.
-        let (mut dst, mut src) = (surface_of(this), surface_of(texture));
+        let (dst, src) = (surface_of(this), surface_of(texture));
+        // Wine: dlls/ddraw/surface.c d3d_texture2_Load: loading a texture into itself is D3D_OK.
+        if dst == src {
+            return DD_OK;
+        }
+        // The destination palettes: each is shown once, after the levels (review ddcov5-fixes
+        // ae6dd819: a SetEntries per level re-converted the screen chain or rewrote the texture
+        // palette slot for every mip level), on every Load, even one that copied no entries
+        // (shared or equal): the one texture palette slot (d3d9 palettes[0], what mark_written's
+        // re-upload converts P8 with) may hold another palette's colours since (review 2efd4455).
+        let mut changed: Vec<u32> = Vec::new();
+        let result = load_levels(ctx, dst, src, &mut changed);
+        for pal in changed {
+            let entries = lock().palettes.get(&pal).copied();
+            if let Some(entries) = entries {
+                super::ddraw::palette_changed(ctx, pal, &entries);
+            }
+        }
+        result
+    }
+
+    /// Load's level-by-level copy; the destination palettes it loaded go in `changed`.
+    // Wine: dlls/ddraw/surface.c d3d_texture2_Load
+    fn load_levels(ctx: &mut Context, mut dst: u32, mut src: u32, changed: &mut Vec<u32>) -> u32 {
         loop {
             let (Some(d), Some(s)) = (surf(dst), surf(src)) else {
                 break;
             };
+            // Each level: the source's palette entries go into the destination's palette
+            // (none there: DDERR_NOPALETTEATTACHED), and the source's blit color key, if it
+            // has one, becomes the destination's (one it lacks leaves the destination's).
+            if s.palette != 0 {
+                if d.palette == 0 {
+                    return DDERR_NOPALETTEATTACHED;
+                }
+                // Shared with the source: nothing to copy. Otherwise the entries, straight
+                // into the destination palette (Wine: IDirectDrawPalette_SetEntries of all 256).
+                if s.palette != d.palette {
+                    let mut st = lock();
+                    let entries = st.palettes.get(&s.palette).copied();
+                    if let (Some(entries), Some(to)) = (entries, st.palettes.get_mut(&d.palette)) {
+                        *to = entries;
+                    }
+                }
+                // Wine's SetEntries shows the palette on every Load, copied or not.
+                if !changed.contains(&d.palette) {
+                    changed.push(d.palette);
+                }
+            }
+            if let Some(k) = s.ckey
+                && let Some(x) = lock().surfaces.get_mut(&dst)
+            {
+                x.ckey = Some(k);
+            }
             // Levels of different sizes fail the load, as in Wine (dlls/ddraw/surface.c
             // d3d_texture2_Load: "Error in surface sizes", D3DERR_TEXTURE_LOAD_FAILED).
             if (d.width, d.height) != (s.width, s.height) {
@@ -1725,9 +2141,14 @@ pub mod IDirect3DTexture2 {
                     (d3d9::object_data(ctx, s.obj), d3d9::object_data(ctx, d.obj))
                 {
                     let size = d3d9::image_size(s.format, s.width, s.height).1 as usize;
-                    let bytes = ctx.memory[sd..][..size].to_vec();
-                    ctx.memory[dd..][..size].copy_from_slice(&bytes);
-                    mark_written(dst);
+                    // Guest memory read and written through checked helpers: a level past the
+                    // end of memory is left as it was (never a panic).
+                    let bytes = crate::guest::bytes(&ctx.memory, sd, size).map(|b| b.to_vec());
+                    if let Some(bytes) = bytes
+                        && crate::guest::write_bytes(&mut ctx.memory, dd, &bytes)
+                    {
+                        mark_written(dst);
+                    }
                 }
             } else {
                 // Wine copies the bytes whatever the two formats are ("Should also check for
@@ -1749,14 +2170,12 @@ pub mod IDirect3DTexture2 {
                 _ => break,
             }
         }
-        if let Some(k) = surf(src).and_then(|s| s.ckey)
-            && let Some(d) = lock().surfaces.get_mut(&surface_of(this))
-        {
-            d.ckey = Some(k);
-        }
         DD_OK
     }
 }
+
+/// MAKE_DDHRESULT(643) (Wine: include/ddraw.h).
+pub const DDERR_NOPALETTEATTACHED: u32 = 0x8876_0283;
 
 /// MAKE_DDHRESULT(725) (Wine: include/d3d.h).
 const D3DERR_TEXTURE_LOAD_FAILED: u32 = 0x8876_02d5;
@@ -1792,11 +2211,21 @@ pub mod IDirect3DVertexBuffer {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_QueryInterface: *out is cleared;
+    // IUnknown and (a version 3 buffer's) IDirect3DVertexBuffer get the buffer with a reference
+    // added (issue 1034: none was); anything else is E_NOINTERFACE.
+    // provenance: wine-informed dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_QueryInterface
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DVertexBuffer", riid, &[]);
         note("IDirect3DVertexBuffer::QueryInterface");
-        out_ptr(ctx, ppvObject, this);
-        DD_OK
+        out_ptr(ctx, ppvObject, 0);
+        match iid_name(ctx, riid) {
+            Some("IUnknown" | "IDirect3DVertexBuffer") => {
+                AddRef(ctx, this);
+                out_ptr(ctx, ppvObject, this);
+                DD_OK
+            }
+            _ => E_NOINTERFACE,
+        }
     }
 
     /// ULONG ()
@@ -1849,38 +2278,59 @@ pub mod IDirect3DVertexBuffer {
 
     /// HRESULT (DWORD vertex_op; DWORD dst_idx; DWORD count; IDirect3DVertexBuffer *src_buffer; DWORD src_idx; IDirect3DDevice3 *device; DWORD flags)
     #[win32_derive::dllexport]
+    /// Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_ProcessVertices (process_vertices.rs;
+    /// issue 1677). The device is the current one (one device here); flags are ignored, as
+    /// Wine's are (dlls/wined3d/device.c process_vertices_strided never reads them).
     pub fn ProcessVertices(
-        _ctx: &mut Context,
-        _this: u32,
-        _vertex_op: u32,
-        _dst_idx: u32,
-        _count: u32,
-        _src_buffer: u32,
-        _src_idx: u32,
+        ctx: &mut Context,
+        this: u32,
+        vertex_op: u32,
+        dst_idx: u32,
+        count: u32,
+        src_buffer: u32,
+        src_idx: u32,
         _device: u32,
         _flags: u32,
     ) -> u32 {
         note("IDirect3DVertexBuffer::ProcessVertices");
-        log::warn!("d3d6: ProcessVertices: not supported");
-        crate::faked::faked!("d3d6", "ProcessVertices: not supported");
-        DDERR_UNSUPPORTED
+        super::process_vertices::process(ctx, this, vertex_op, dst_idx, count, src_buffer, src_idx)
     }
 
     /// HRESULT (D3DVERTEXBUFFERDESC *desc)
     #[win32_derive::dllexport]
     pub fn GetVertexBufferDesc(ctx: &mut Context, this: u32, desc: u32) -> u32 {
         note("IDirect3DVertexBuffer::GetVertexBufferDesc");
+        // Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_GetVertexBufferDesc: a NULL
+        // description is DDERR_INVALIDPARAMS; dwCaps (the creation caps, OPTIMIZED after
+        // Optimize), dwFVF and dwNumVertices are filled and dwSize is left as it was
+        // (dlls/ddraw/tests/ddraw4.c test_vb_desc: "ok(!desc.dwSize)" after a memset).
+        // provenance: wine-informed dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_GetVertexBufferDesc
+        if desc == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let Some(v) = lock().vbs.get(&this).copied() else {
             return DDERR_INVALIDOBJECT;
         };
-        ctx.memory.write::<[u32; 4]>(desc, [16, 0, v.fvf, v.count]);
+        if crate::Ptr::<[u32; 3]>::new(desc.wrapping_add(4))
+            .write(&mut ctx.memory, [v.caps, v.fvf, v.count])
+            .is_none()
+        {
+            return DDERR_INVALIDPARAMS;
+        }
         DD_OK
     }
 
     /// HRESULT (IDirect3DDevice3 *device; DWORD flags)
     #[win32_derive::dllexport]
-    pub fn Optimize(_ctx: &mut Context, _this: u32, _device: u32, _flags: u32) -> u32 {
+    // Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_Optimize: a stub that marks the
+    // buffer D3DVBCAPS_OPTIMIZED (GetVertexBufferDesc reports it) and returns DD_OK, whatever
+    // the device and flags.
+    // provenance: wine-informed dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_Optimize
+    pub fn Optimize(_ctx: &mut Context, this: u32, _device: u32, _flags: u32) -> u32 {
         note("IDirect3DVertexBuffer::Optimize");
+        if let Some(v) = lock().vbs.get_mut(&this) {
+            v.caps |= D3DVBCAPS_OPTIMIZED;
+        }
         DD_OK
     }
 }

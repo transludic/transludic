@@ -1,9 +1,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32, stub};
-
-const ERROR_FILE_NOT_FOUND: u32 = 2;
+use crate::{Ptr, kernel32};
 
 /// The thread's last error is its TEB's LastErrorValue, as on Windows: code may read and write
 /// it there directly (Wine's own headers inline GetLastError/SetLastError that way). Builtins
@@ -12,49 +10,13 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 // Wine: dlls/ntdll/error.c RtlGetLastWin32Error / RtlSetLastWin32Error (NtCurrentTeb()->LastErrorValue)
 #[win32_derive::dllexport]
 pub fn GetLastError(ctx: &mut Context) -> u32 {
-    flush_last_error(ctx);
-    match teb_last_error(ctx) {
-        Some(at) => {
-            let v = ctx.memory.read::<u32>(at);
-            LAST_ERROR.with(|e| e.set(v));
-            v
-        }
-        None => LAST_ERROR.with(|e| e.get()),
-    }
+    crate::last_error::read_last_error(ctx)
 }
 
-thread_local! {
-    static LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// set_last_error since the last flush_last_error.
-    static LAST_ERROR_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn set_last_error(code: u32) {
-    LAST_ERROR.with(|e| e.set(code));
-    LAST_ERROR_DIRTY.with(|d| d.set(true));
-}
-
-/// The address of the running thread's TEB LastErrorValue (32-bit code with a TEB).
-fn teb_last_error(ctx: &Context) -> Option<u32> {
-    let fs = ctx.cpu.regs.fs_base;
-    (fs != 0 && !ctx.cpu.long_mode()).then(|| fs.wrapping_add(0x34))
-}
-
-/// Copy an error set_last_error set to the TEB (after every builtin: lib.rs ucsnap).
-#[inline(always)]
-pub fn flush_last_error(ctx: &mut Context) {
-    if LAST_ERROR_DIRTY.with(|d| d.replace(false)) {
-        if let Some(at) = teb_last_error(ctx) {
-            let v = LAST_ERROR.with(|e| e.get());
-            ctx.memory.write::<u32>(at, v);
-        }
-    }
-}
-
-/// This thread's last error (GetLastError).
-pub fn last_error() -> u32 {
-    LAST_ERROR.with(|e| e.get())
-}
+// The slot itself is in the core (last_error.rs), below every DLL that sets it; these are its
+// old paths.
+pub(crate) use crate::last_error::restore_last_error;
+pub use crate::last_error::{flush_last_error, last_error, set_last_error};
 
 /// The Windows error code for a host I/O error.
 pub fn io_error_code(err: &std::io::Error) -> u32 {
@@ -75,11 +37,23 @@ pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
     flush_last_error(ctx);
 }
 
+// Wine: dlls/kernel32/computername.c GetComputerNameA: a buffer smaller than the name and its
+// NUL fails with ERROR_BUFFER_OVERFLOW and *nSize = the size needed (with the NUL), as Microsoft
+// documents; an unreadable nSize faults, which Wine turns into ERROR_INVALID_PARAMETER.
 #[win32_derive::dllexport]
 pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -> bool {
-    let name = b"THESEUS";
-    let size = nSize.read(&ctx.memory).unwrap_or(0);
-    if (size as usize) < name.len() + 1 {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    let name = super::COMPUTER_NAME.as_bytes();
+    // The size the name needs with its NUL (a constant: no arithmetic on guest values).
+    let needed = b"THESEUS\0".len() as u32;
+    let Some(size) = nSize.read(&ctx.memory) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if size < needed {
+        nSize.write(&mut ctx.memory, needed);
+        set_last_error(ERROR_BUFFER_OVERFLOW);
         return false;
     }
     // Wine: dlls/kernel32/computername.c GetComputerNameA stores the string (a bad pointer faults: guest::bad_pointer).
@@ -91,23 +65,62 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     true
 }
 
+// Wine: dlls/kernelbase/process.c SetEnvironmentVariableA (the name and value converted from
+// the ANSI code page)
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpName.addr).to_string();
-    let value = (lpValue.addr != 0).then(|| ctx.memory.read_str(lpValue.addr).to_string());
+    // ANSI bytes decoded as the code page (issue 1129; GetEnvironmentVariableA encodes back).
+    let value =
+        (lpValue.addr != 0).then(|| super::env::from_ansi(ctx.memory.read_cstr(lpValue.addr)));
     super::env_set(&name, value);
     true
 }
 
-/// TerminateThread: the calling thread exits; another thread can't be stopped from outside
-/// here (threads take turns, gil.rs), so it is left running and the call reports success.
-/// Halo stops its helper threads this way on the way out.
+/// TerminateThread: the calling thread exits here. Another one ends at once as the others see it
+/// (signalled with the code, its mutexes abandoned) and stops for good where it next resumes
+/// (thread.rs terminate_other). An ended thread: TRUE, and the code replaced, as Wine's server
+/// does. Halo stops its helper threads this way on the way out.
+// provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread)
 #[win32_derive::dllexport]
 pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u32) -> bool {
+    let hThread = super::thread::real_thread_handle(ctx, hThread);
     if hThread.to_raw() == ctx.thread_handle {
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }
-    log::warn!("TerminateThread({hThread:?}, {dwExitCode}): another thread isn't stopped");
+    let (tid, ended) = match crate::kernel32::lock().objects.get_mut(hThread) {
+        Some(crate::kernel32::Object::Thread(t)) => {
+            let ended = t.exit_code.is_some();
+            if ended {
+                t.exit_code = Some(dwExitCode);
+            }
+            (t.id, ended)
+        }
+        _ => {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return false;
+        }
+    };
+    if ended {
+        return true;
+    }
+    if tid == ctx.thread_id {
+        // Its own thread through another handle (DuplicateHandle).
+        crate::kernel32::exit_thread(ctx, dwExitCode);
+    }
+    if tid == 1 {
+        // The first thread's end is the process's here (exit_thread).
+        log::warn!(
+            "TerminateThread(first thread, {dwExitCode}) from thread {}",
+            ctx.thread_id
+        );
+        crate::faked::faked!(
+            "kernel32",
+            "TerminateThread of the first thread from another: TRUE, but it keeps running (its end would end the process here)"
+        );
+        return true;
+    }
+    super::thread::terminate_other(hThread, tid, dwExitCode);
     true
 }
 
@@ -265,16 +278,22 @@ const GRANULARITY: u32 = 0x1_0000;
 
 /// A free, GRANULARITY-aligned range of `size` bytes (rounded up to whole units), from 64 KiB
 /// up as on Windows.
-fn find_aligned(mappings: &runtime::Mappings, size: u32) -> u32 {
-    let up = |a: u32| (a + GRANULARITY - 1) & !(GRANULARITY - 1);
-    let mut start = GRANULARITY;
+/// The lowest GRANULARITY-aligned address with `size` free bytes after it, if there is one
+/// below 4 GB (computed in 64 bits: a mapping ending at the top doesn't wrap, issue 1128).
+fn find_aligned(mappings: &runtime::Mappings, size: u64) -> Option<u32> {
+    let g = u64::from(GRANULARITY);
+    let up = |a: u64| a.div_ceil(g).saturating_mul(g);
+    let mut start = g;
     for m in mappings.vec() {
-        if m.addr >= start && m.addr - start >= size {
+        let addr = u64::from(m.addr);
+        if addr >= start && addr.saturating_sub(start) >= size {
             break;
         }
-        start = start.max(up(m.addr + m.size));
+        start = start.max(up(addr.saturating_add(u64::from(m.size))));
     }
-    start
+    u32::try_from(start)
+        .ok()
+        .filter(|&s| u64::from(s).saturating_add(size) <= 1 << 32)
 }
 
 // Wine: dlls/kernelbase/memory.c VirtualAlloc (NtAllocateVirtualMemory: a reservation at an
@@ -287,21 +306,101 @@ pub fn VirtualAlloc(
     _flAllocationType: u32, /* VIRTUAL_ALLOCATION_TYPE */
     flProtect: u32,         /* PAGE_PROTECTION_FLAGS */
 ) -> u32 {
+    virtual_alloc_ex(ctx, lpAddress, dwSize, _flAllocationType, flProtect, false)
+}
+
+/// VirtualAlloc; with `new_only`, an address inside a mapping is ERROR_INVALID_ADDRESS instead
+/// of a commit there, decided under the same lock as the reservation (ntdll's
+/// NtAllocateVirtualMemory with MEM_RESERVE at an address, STATUS_CONFLICTING_ADDRESSES:
+/// xproc.rs, whose requests from a parent run on a host thread beside the guest's).
+// Wine: dlls/ntdll/unix/virtual.c allocate_virtual_memory (map_view at a taken address)
+pub(crate) fn virtual_alloc_ex(
+    ctx: &mut Context,
+    lpAddress: Ptr<()>,
+    dwSize: u32,
+    _flAllocationType: u32,
+    flProtect: u32,
+    new_only: bool,
+) -> u32 {
     // trace, not debug: allocators call this per allocation (StarCraft's Storm), and a debug line
     // is a console call on the web (a third of the demo's busy main thread in a mission).
     log::trace!(
         "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {flProtect:#x})",
         lpAddress.addr
     );
-    let addr = if lpAddress.addr != 0 {
-        virtual_alloc_at(
-            &mut ctx.memory,
-            &mut kernel32::mappings(),
-            lpAddress.addr,
-            dwSize,
-        )
+    // A new allocation of 0 bytes: NULL with ERROR_INVALID_PARAMETER (kernel32 tests
+    // virtual.c 369-373). (At an address, a 0-byte commit of what is there keeps succeeding.)
+    if lpAddress.addr == 0 && dwSize == 0 {
+        kernel32::set_last_error(87);
+        return 0;
+    }
+    // One base protection, no write-copy (virtual.c test_VirtualAlloc_protection, 3773-3774):
+    // ERROR_INVALID_PARAMETER. A commit inside a mapped view (not VirtualAlloc's memory) may ask
+    // for write-copy (virtual.c 4371-4378). Wine: dlls/ntdll/unix/virtual.c
+    // allocate_virtual_memory (a new reservation refuses VPROT_WRITECOPY) and set_protection (a
+    // commit refuses it only in a valloc view).
+    let commit_in_view = lpAddress.addr != 0
+        && _flAllocationType & super::vprot::MEM_RESERVE == 0
+        && super::vprot::query(lpAddress.addr).is_none()
+        && kernel32::mappings().find(lpAddress.addr).is_some();
+    let valid = if commit_in_view {
+        super::vprot::valid_mapped_protection(flProtect)
     } else {
-        virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
+        super::vprot::valid_protection(flProtect)
+    };
+    if !valid {
+        kernel32::set_last_error(87);
+        return 0;
+    }
+    // A commit inside a view of a file: its pages are the file's, already committed
+    // (STATUS_ALREADY_COMMITTED), ERROR_ACCESS_DENIED whatever the protection (kernel32 tests
+    // virtual.c 3879-3881, 4402-4404). Wine: dlls/ntdll/unix/virtual.c allocate_virtual_memory
+    // (a SEC_FILE view).
+    if commit_in_view
+        && _flAllocationType & super::vprot::MEM_COMMIT != 0
+        && super::vista::file_view(lpAddress.addr)
+    {
+        kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    let addr = if lpAddress.addr != 0 {
+        // One lock from the check to the reservation: another thread's allocation can't land
+        // between them.
+        let mut k = kernel32::mappings();
+        let inside = k.find(lpAddress.addr).is_some();
+        if inside && new_only {
+            drop(k);
+            kernel32::set_last_error(487); // ERROR_INVALID_ADDRESS
+            return 0;
+        }
+        // A commit inside a reservation must stay inside it (vprot::commit), checked before
+        // anything is allocated.
+        if inside && _flAllocationType & super::vprot::MEM_COMMIT != 0 {
+            if let Err(e) = super::vprot::commit(lpAddress.addr, dwSize, flProtect) {
+                drop(k);
+                kernel32::set_last_error(e);
+                return 0;
+            }
+        }
+        let addr = virtual_alloc_at(&mut ctx.memory, &mut k, lpAddress.addr, dwSize);
+        drop(k);
+        if !inside && addr != 0 {
+            // A new reservation from the 64 KiB boundary through the last page asked for.
+            let end = u64::from(lpAddress.addr)
+                .saturating_add(u64::from(dwSize.max(1)))
+                .saturating_add(0xfff)
+                & !0xfff;
+            let size = u32::try_from(end.saturating_sub(u64::from(addr))).unwrap_or(u32::MAX);
+            super::vprot::reserved(addr, size, _flAllocationType, flProtect);
+        }
+        addr
+    } else {
+        let addr = virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize);
+        if addr != 0 {
+            // The allocation is its pages; the rest of the 64 KiB unit isn't part of it.
+            super::vprot::reserved(addr, dwSize, _flAllocationType, flProtect);
+        }
+        addr
     };
     // Executable memory: code made at run time, which the interpreter may run.
     let (at, len) = protected_range(lpAddress.addr, dwSize, addr);
@@ -372,27 +471,55 @@ fn virtual_alloc_at(
 /// 256 MB and commits a few MB of it; the clear made the whole 256 MB resident, on wasm for
 /// good).
 fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u32) -> u32 {
-    let size = (dwSize.max(1) + GRANULARITY - 1) & !(GRANULARITY - 1);
-    let addr = find_aligned(k, size);
-    let end = addr as usize + dwSize as usize;
+    reserve_aligned(mem, k, dwSize, "VirtualAlloc")
+}
+
+/// A new GRANULARITY-aligned reservation of `dwSize` bytes mapped as `desc`, reading as zeros
+/// (VirtualAlloc's; also HeapCreate's, whose heaps start on 64 KiB boundaries as Windows'
+/// do), or 0 with ERROR_NOT_ENOUGH_MEMORY when the guest memory is full.
+pub(crate) fn reserve_aligned(
+    mem: &mut runtime::Memory,
+    k: &mut runtime::Mappings,
+    dwSize: u32,
+    desc: &str,
+) -> u32 {
+    // In 64 bits: a size near 4 GB rounds past 32 bits, which wrapped to a 0-byte reservation
+    // that "succeeded" (issue 1128). Wine: NtAllocateVirtualMemory's STATUS_NO_MEMORY,
+    // ERROR_NOT_ENOUGH_MEMORY.
+    let g = u64::from(GRANULARITY);
+    let size = u64::from(dwSize.max(1)).div_ceil(g).saturating_mul(g);
+    let fail = || {
+        log::warn!("{desc}({dwSize:#x}): out of guest memory");
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        0
+    };
+    let Some(addr) = find_aligned(k, size) else {
+        return fail();
+    };
+    let end = u64::from(addr).saturating_add(u64::from(dwSize));
+    let (Ok(size32), Ok(end)) = (u32::try_from(size), usize::try_from(end)) else {
+        return fail();
+    };
     if end > mem.bytes.len() {
-        log::warn!("VirtualAlloc({dwSize:#x}): out of guest memory");
-        return 0;
+        return fail();
     }
     let clean_from = k.never_mapped_from() as usize;
     k.reserve(runtime::Mapping {
-        desc: "VirtualAlloc".into(),
+        desc: desc.into(),
         addr,
-        size,
+        size: size32,
         section: false,
     });
     let used_end = end.min(clean_from);
-    if used_end > addr as usize {
-        mem.bytes[addr as usize..used_end].fill(0);
+    if let Some(bytes) = mem.bytes.get_mut(addr as usize..used_end) {
+        bytes.fill(0);
     }
     addr
 }
 
+// Wine: dlls/kernelbase/memory.c VirtualFree (NtFreeVirtualMemory: MEM_DECOMMIT keeps the
+// pages reserved, MEM_RELEASE frees the whole region, any other type is
+// STATUS_INVALID_PARAMETER: ERROR_INVALID_PARAMETER with nothing freed).
 #[win32_derive::dllexport]
 pub fn VirtualFree(
     _ctx: &mut Context,
@@ -400,12 +527,26 @@ pub fn VirtualFree(
     _dwSize: u32,
     dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
 ) -> bool {
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
-    if dwFreeType & MEM_RELEASE == 0 {
-        return true; // MEM_DECOMMIT: memory stays committed
+    if dwFreeType == MEM_DECOMMIT {
+        // The memory stays usable here; VirtualQuery reports the pages reserved.
+        if let Err(e) = super::vprot::decommit(lpAddress.addr, _dwSize) {
+            kernel32::set_last_error(e);
+            return false;
+        }
+        return true;
+    }
+    if dwFreeType != MEM_RELEASE {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
-    kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc")
+    let released = kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc");
+    if released {
+        super::vprot::released(lpAddress.addr);
+    }
+    released
 }
 
 #[cfg(test)]
@@ -543,6 +684,38 @@ pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
     lpString1.addr
 }
 
+/// lstrcatW: the source appended to the destination's string; the destination. Wine:
+/// dlls/kernel32/virtual.c lstrcatW: wcscat under __TRY; a fault (NULL, a string without a
+/// terminator in memory) is NULL with ERROR_INVALID_PARAMETER.
+#[win32_derive::dllexport]
+pub fn lstrcatW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> u32 /* WSTR */ {
+    let wlen = |ctx: &Context, addr: u32| -> Option<u32> {
+        if addr == 0 {
+            return None;
+        }
+        let units = ctx.memory.bytes.get(runtime::fold(addr) as usize..)?;
+        units
+            .chunks_exact(2)
+            .position(|c| c == [0, 0])
+            .map(|n| n as u32)
+    };
+    let Some(dst_len) = wlen(ctx, lpString1.addr) else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    let Some(end) = dst_len
+        .checked_mul(2)
+        .and_then(|n| lpString1.addr.checked_add(n))
+    else {
+        kernel32::set_last_error(87);
+        return 0;
+    };
+    if lstrcpyW(ctx, Ptr::new(end), lpString2) == 0 {
+        return 0; // (lstrcpyW set ERROR_INVALID_PARAMETER)
+    }
+    lpString1.addr
+}
+
 #[win32_derive::dllexport]
 pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
     // Wine: dlls/kernelbase/string.c KERNELBASE_lstrlenW: 0 with ERROR_INVALID_PARAMETER for a
@@ -559,28 +732,4 @@ pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
             0
         }
     }
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetPrivateProfileIntW(
-    _ctx: &mut Context,
-    _lpAppName: Ptr<u16>,
-    _lpKeyName: Ptr<u16>,
-    nDefault: i32,
-    _lpFileName: Ptr<u16>,
-) -> i32 {
-    stub!(nDefault)
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetPrivateProfileStringW(
-    _ctx: &mut Context,
-    _lpAppName: Ptr<u16>,
-    _lpKeyName: Ptr<u16>,
-    _lpDefault: Ptr<u16>,
-    _lpReturnedString: Ptr<u16>,
-    _nSize: u32,
-    _lpFileName: Ptr<u16>,
-) -> u32 {
-    stub!(ERROR_FILE_NOT_FOUND)
 }

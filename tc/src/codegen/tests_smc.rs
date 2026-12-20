@@ -1,0 +1,313 @@
+//! Self-modifying code that rewrites instructions (issue 1591, smc.rs): the program's constant
+//! stores into opcode and ModRM bytes give translated variants, picked by the guest bytes at
+//! run time; bytes no translation matches run in the interpreter.
+
+use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
+
+/// A flat DOS module with code at 1000h..2000h: the writer at 1000h (`stores`), then each
+/// (address, bytes) of `blocks` as a block of its own.
+pub(super) fn state(stores: &[u8], blocks: &[(u32, &[u8])]) -> State {
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            flat_dos: true,
+            code_memory: 0x1000..0x2000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x1000);
+    let mut all = vec![(0x1000u32, stores)];
+    all.extend_from_slice(blocks);
+    for (addr, bytes) in all {
+        state.mem.write_bytes(addr, bytes);
+        let instrs: Vec<Instr> =
+            iced_x86::Decoder::with_ip(32, bytes, addr as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: state.module.local_addr(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        state.blocks.insert(
+            addr,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+    }
+    state.detect_smc();
+    state
+}
+
+/// The block-mode text of the block at `addr`.
+pub(super) fn block_text(state: &State, addr: u32) -> String {
+    let mut cg = super::CodeGen::new(state, false, false, false);
+    cg.gen_block(&state.blocks[&addr]);
+    cg.buf.clone()
+}
+
+/// System Shock's u/v setup (f_46cd54) patches `imul esi; dec edx` into `shl eax, N`:
+/// `mov word [46d1f3], 0E0C1h; mov [46d1f5], bl`. The translation runs whichever is there.
+#[test]
+fn opcode_rewrite_gets_a_variant() {
+    let s = state(
+        &[
+            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
+            0x88, 0x1d, 0x02, 0x18, 0x00, 0x00, // mov [1802h], bl
+            0xc3,
+        ],
+        &[(0x1800, &[0xf7, 0xee, 0x4a, 0xc3])], // imul esi; dec edx; ret
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let site = &s.smc_sites[0];
+    assert_eq!((site.start, site.end), (0x1800, 0x1803));
+    assert_eq!(
+        site.variants,
+        vec![vec![0xf7, 0xee, 0x4a], vec![0xc1, 0xe0, 0x4a]]
+    );
+    let text = block_text(&s, 0x1800);
+    // The original's bytes (all three decide it), then the shift's opcode and ModRM; its
+    // count (1802h, written from bl) is read from memory.
+    assert!(
+        text.contains("if ctx.memory.read::<u32>(0x1800) & 0xffffff == 0x4aeef7 {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("} else if ctx.memory.read::<u32>(0x1800) & 0xffff == 0xe0c1 {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shl(ctx.cpu.regs.eax, ctx.memory.read::<u8>(0x1802)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
+        "{text}"
+    );
+}
+
+/// Build's mappers swap the registers of their ModRM bytes (`mov byte [m+1], 0C1h`):
+/// `mov al, dl` becomes `mov al, cl`.
+#[test]
+fn modrm_swap_gets_a_variant() {
+    let s = state(
+        &[0xc6, 0x05, 0x21, 0x18, 0x00, 0x00, 0xc1, 0xc3], // mov byte [1821h], 0C1h
+        &[(0x1820, &[0x8a, 0xc2, 0xc3])],                  // mov al, dl; ret
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let text = block_text(&s, 0x1820);
+    assert!(
+        text.contains("if ctx.memory.read::<u16>(0x1820) == 0xc28a {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("} else if ctx.memory.read::<u16>(0x1820) == 0xc18a {"),
+        "{text}"
+    );
+    assert!(text.contains("set_al(ctx.cpu.regs.get_cl())"), "{text}");
+}
+
+/// A shift count of 20h or more is a placeholder (the processor masks counts to 5 bits): it's
+/// read from memory, not baked.
+#[test]
+fn placeholder_shift_count_is_read() {
+    let s = state(&[0xc3], &[(0x1840, &[0xc1, 0xe0, 0x20, 0xc3])]); // shl eax, 20h
+    let text = block_text(&s, 0x1840);
+    assert!(text.contains("ctx.memory.read::<u8>(0x1842)"), "{text}");
+    // An ordinary count stays baked.
+    let s = state(&[0xc3], &[(0x1840, &[0xc1, 0xe0, 0x08, 0xc3])]); // shl eax, 8
+    assert!(!block_text(&s, 0x1840).contains("read::<u8>(0x1842)"));
+}
+
+/// Bytes no translation matches run in the interpreter: here the only rewrite is a jump
+/// (`mov ebx, [ebx+8]` -> `jmp short`), which isn't translated in place.
+#[test]
+fn unknown_bytes_fall_back_to_the_interpreter() {
+    let s = state(
+        &[
+            0x66, 0xc7, 0x05, 0x30, 0x18, 0x00, 0x00, 0xeb, 0x01, // mov word [1830h], 01EBh
+            0xc3,
+        ],
+        &[(0x1830, &[0x8b, 0x5b, 0x08, 0xc3])], // mov ebx, [ebx+8]; ret
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let text = block_text(&s, 0x1830);
+    assert!(
+        text.contains("if ctx.memory.read::<u32>(0x1830) & 0xffff == 0x5b8b {"),
+        "{text}"
+    );
+    assert!(!text.contains("} else if"), "{text}");
+    assert!(
+        text.contains("return ctx.translation_gap_cont(0x1830, \"smc: "),
+        "{text}"
+    );
+}
+
+/// Function mode: the same choice on its locals, the interpreter's exit with every register
+/// spilled to ctx (not localized), and the site's registers all synced (regmask).
+#[test]
+fn function_mode_site() {
+    use std::collections::HashMap;
+    let s = state(
+        &[
+            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
+            0xc3,
+        ],
+        &[(0x1800, &[0xf7, 0xee, 0x4a, 0xc3])], // imul esi; dec edx; ret
+    );
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1800, &[]);
+    let mut cg = super::CodeGen::new(&s, false, true, false);
+    let f = part.funcs.iter().find(|f| f.entry == 0x1800).unwrap();
+    cg.gen_function(f, &part, &s.blocks, &HashMap::new());
+    let text = &cg.buf;
+    assert!(
+        text.contains("if mem.read::<u32>(0x1800) & 0xffffff == 0x4aeef7 {"),
+        "{text}"
+    );
+    assert!(
+        text.contains("shl(regs.eax, mem.read::<u8>(0x1802)"),
+        "{text}"
+    );
+    assert!(text.contains("regs.spill(&mut ctx.cpu.regs);"), "{text}");
+    assert!(
+        text.contains("translation_gap(ctx, 0x1800, \"smc: "),
+        "{text}"
+    );
+}
+
+/// A jump into the middle of a site (here to `dec edx`, the second instruction of 1800..1803):
+/// when the bytes don't match, the interpreter resumes at that instruction, so the ones
+/// before it don't run twice.
+#[test]
+fn mid_site_entry_resumes_at_its_own_address() {
+    let s = state(
+        &[
+            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
+            0xc3,
+        ],
+        &[
+            (0x1800, &[0xf7, 0xee, 0x4a, 0xc3]), // imul esi; dec edx; ret
+            (0x1802, &[0x4a, 0xc3]),             // the same dec edx; ret, entered by a jump
+        ],
+    );
+    let text = block_text(&s, 0x1802);
+    assert!(text.contains("checked only"), "{text}");
+    assert!(
+        text.contains("return ctx.translation_gap_cont(0x1802, \"smc: "),
+        "{text}"
+    );
+    assert!(!text.contains("translation_gap_cont(0x1800"), "{text}");
+}
+
+/// Flag liveness treats a site's instructions like `int` (a variant or the interpreter runs
+/// there and may read any flag): the flags are live into the site, though the original
+/// `imul` writes them all. A placeholder shift count (Build's 0FFh, patched at run time,
+/// maybe to 0) may keep the flags.
+#[test]
+fn flags_are_live_into_a_site() {
+    let s = state(
+        &[
+            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
+            0xc3,
+        ],
+        &[(0x1800, &[0xf7, 0xee, 0x4a, 0xc3])], // imul esi; dec edx; ret
+    );
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1800, &[]);
+    let _cg = super::CodeGen::new(&s, false, true, false); // registers the sites (in_site)
+    let f = part.funcs.iter().find(|f| f.entry == 0x1800).unwrap();
+    let live =
+        super::flaglive::live_in(&super::dataflow::Cfg::new(f, &s.blocks, &part.jump_targets));
+    let all = iced_x86::RflagsBits::CF
+        | iced_x86::RflagsBits::PF
+        | iced_x86::RflagsBits::ZF
+        | iced_x86::RflagsBits::SF
+        | iced_x86::RflagsBits::OF;
+    assert_eq!(
+        live.get(&0x1800).copied().unwrap_or(0) & all,
+        all,
+        "{live:x?}"
+    );
+    let shl = |count: u8| {
+        iced_x86::Decoder::with_ip(32, &[0xc1, 0xe0, count], 0, iced_x86::DecoderOptions::NONE)
+            .decode()
+    };
+    assert!(super::flaglive::may_keep_flags(&shl(0xff)));
+    assert!(!super::flaglive::may_keep_flags(&shl(8)));
+}
+
+/// Real-mode code (Fate of Atlantis's image decoders, issue 1597): a `cs:[abs]` store into an
+/// instruction's immediate makes the translation read it from memory through cs; a store into
+/// an opcode byte leaves the instruction as the image has it (logged).
+#[test]
+fn real_mode_patched_immediate() {
+    let mut state = State {
+        module: Module::DOS(crate::DOSModule {
+            is_com: true,
+            psp_segment: 0x813,
+            load_segment: 0x823,
+            stack_segment: 0x823,
+            stack_pointer: 0xfffe,
+            entry_point: 0x100,
+            code_memory: 0x8230..0x18230,
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x8230, 0x10000);
+    let blocks: [(u16, &[u8]); 2] = [
+        // mov byte ptr cs:[010Ch],3; mov byte ptr cs:[010Dh],90h
+        (
+            0x100,
+            &[
+                0x2e, 0xc6, 0x06, 0x0c, 0x01, 0x03, 0x2e, 0xc6, 0x06, 0x0d, 0x01, 0x90,
+            ],
+        ),
+        // shr bl,4; and al,0Fh
+        (0x10a, &[0xc0, 0xeb, 0x04, 0x24, 0x0f]),
+    ];
+    for (ofs, bytes) in blocks {
+        let ip = state.module.local_addr(ofs as u32);
+        state.mem.write_bytes(ip.to_addr(), bytes);
+        let instrs: Vec<Instr> =
+            iced_x86::Decoder::with_ip(16, bytes, ofs as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: ip.with_local(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        state.blocks.insert(
+            ip.to_addr(),
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+    }
+    state.detect_smc();
+    assert_eq!(state.smc_writable16, vec![0x833a..0x833d]);
+    let text = block_text(&state, 0x833a);
+    assert!(
+        text.contains("shr(ctx.cpu.regs.get_bl(), ctx.memory.read::<u8>(segofs(ctx.cpu.regs.get_cs(), 0x10cu16))"),
+        "{text}"
+    );
+    assert!(text.contains("and(ctx.cpu.regs.get_al(), 0xfu8"), "{text}");
+}
+
+/// A variant with a memory operand is translated: System Shock's mappers swap the source
+/// register of their texel stores (`mov [ebx+disp], dl` -> `cl`; issue 1591), and the
+/// memory operand's implicit ds isn't a reason to interpret it.
+#[test]
+fn memory_operand_variant_is_translated() {
+    let s = state(
+        &[0xc6, 0x05, 0x21, 0x18, 0x00, 0x00, 0x8b, 0xc3], // mov byte [1821h], 8Bh
+        &[(0x1820, &[0x88, 0x93, 0xef, 0xbe, 0xad, 0xde, 0xc3])], // mov [ebx-21524111h], dl; ret
+    );
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let text = block_text(&s, 0x1820);
+    assert!(text.contains("} else if "), "{text}");
+    assert!(text.contains("ctx.cpu.regs.get_cl()"), "{text}");
+}

@@ -6,7 +6,11 @@ use crate::{DOSModule, Import, Module, WindowsModule, memory::Memory};
 
 // TODO: change load api to first load a dos exe then a windows one
 // so we don't have this weird load param
-pub fn load_exe(mem: &mut Memory, buf: Vec<u8>, load_segment: Option<u16>) -> Module {
+pub fn load_exe(
+    mem: &mut Memory,
+    buf: Vec<u8>,
+    load_segment: Option<u16>,
+) -> anyhow::Result<Module> {
     load_exe_at(mem, buf, load_segment, None)
 }
 
@@ -17,12 +21,53 @@ pub fn load_exe_at(
     buf: Vec<u8>,
     load_segment: Option<u16>,
     base: Option<u32>,
-) -> Module {
-    match exe::parse(&buf).unwrap() {
-        exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe, base)),
-        exe::Parse::LE(le) => Module::Windows(load_le(mem, le)),
+) -> anyhow::Result<Module> {
+    Ok(match exe::parse(&buf)? {
+        exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe, base)?),
+        exe::Parse::LE(le) => Module::Windows(load_le(mem, le)?),
         exe::Parse::DOS(dos) => Module::DOS(load_dos(mem, &buf, dos, load_segment)),
+    })
+}
+
+/// Code a DOS program loads at run time (tc --load seg:path), placed at `seg`:0 where the
+/// program puts it: an MZ image (relocated to `seg`), or raw code copied as is (a Sierra SCI
+/// .DRV driver, which its interpreter reads into a block of its own and enters at its first
+/// byte). Returns the linear range the part occupies. A raw part must fit in one segment and
+/// may not overlap memory already loaded.
+pub fn load_runtime_part(
+    mem: &mut Memory,
+    buf: Vec<u8>,
+    seg: u16,
+) -> anyhow::Result<std::ops::Range<u32>> {
+    if buf.starts_with(b"MZ") {
+        return Ok(load_exe(mem, buf, Some(seg))?.code_memory());
     }
+    let len = u32::try_from(buf.len())
+        .ok()
+        .filter(|&l| l > 0 && l <= 0x1_0000)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--load {seg:04x}: raw code of {} bytes (1..=64K)",
+                buf.len()
+            )
+        })?;
+    let addr = segofs(seg, 0);
+    let end = addr + len;
+    if let Some(m) = mem
+        .mappings
+        .vec()
+        .iter()
+        .find(|m| m.addr < end && addr < m.addr + m.size)
+    {
+        anyhow::bail!(
+            "--load {seg:04x}: {addr:#x}..{end:#x} overlaps {} at {:#x}",
+            m.desc,
+            m.addr
+        );
+    }
+    mem.reserve(format!("loaded code {seg:04x}"), addr, len);
+    mem.write_bytes(addr, &buf);
+    Ok(addr..end)
 }
 
 fn load_dos(
@@ -66,7 +111,69 @@ fn load_dos(
 /// (see x64/PLAN.md), so the image is rebased with its relocations.
 pub const X64_EXE_BASE: u32 = 0x40_0000;
 
-fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> WindowsModule {
+/// Wine: dlls/ntdll/unix/virtual.c map_image_into_view: the file range a section's raw data is
+/// read from, in 0x200-byte sectors whatever FileAlignment says: PointerToRawData rounded down,
+/// its offset in that sector plus SizeOfRawData rounded up, at most the mapped size. None
+/// without a file offset or raw data (the section stays zero). Wine refuses the image (fails
+/// the load) when a section lies past SizeOfImage or its raw data past the file's end.
+fn section_file_range(
+    sec: &exe::pe::IMAGE_SECTION_HEADER,
+    section_alignment: u32,
+    image_size: u32,
+    file_len: usize,
+) -> anyhow::Result<Option<std::ops::Range<usize>>> {
+    const SECTOR: u64 = 0x1ff;
+    let round = |addr: u64, size: u64, mask: u64| ((addr & mask) + size + mask) & !mask;
+    let align_mask = u64::from(section_alignment.saturating_sub(1).max(0xfff));
+    let map_size = exe::pe::section_map_size(sec.VirtualSize, sec.SizeOfRawData, section_alignment);
+    // The image's size: SizeOfImage rounded up as a section is (Wine: server/mapping.c
+    // get_image_params' map_size).
+    let total = round(0, u64::from(image_size), align_mask);
+    let va = u64::from(sec.VirtualAddress);
+    if va + round(va, map_size, align_mask) > total {
+        anyhow::bail!(
+            "section {} at {va:#x} (mapped size {map_size:#x}) is past SizeOfImage {total:#x}: Wine refuses the image",
+            sec.name().unwrap_or("?")
+        );
+    }
+    let ptr = u64::from(sec.PointerToRawData);
+    let file_size = round(ptr, u64::from(sec.SizeOfRawData), SECTOR).min(map_size);
+    if ptr == 0 || file_size == 0 {
+        return Ok(None);
+    }
+    let file_start = ptr & !SECTOR;
+    let len = file_len as u64;
+    if ptr >= len || file_start + file_size > (len + SECTOR) & !SECTOR {
+        anyhow::bail!(
+            "section {}: raw data {ptr:#x}+{:#x} is past the file's end ({len:#x}): Wine refuses the image",
+            sec.name().unwrap_or("?"),
+            sec.SizeOfRawData
+        );
+    }
+    Ok(Some(
+        file_start as usize..file_start as usize + file_size as usize,
+    ))
+}
+
+fn load_pe(
+    mem: &mut Memory,
+    buf: &[u8],
+    f: exe::PE,
+    base: Option<u32>,
+) -> anyhow::Result<WindowsModule> {
+    // Wine checks every section before an image is used (map_image_into_view).
+    let file_ranges = f
+        .sections
+        .iter()
+        .map(|sec| {
+            section_file_range(
+                sec,
+                f.opt_header.SectionAlignment,
+                f.opt_header.SizeOfImage,
+                buf.len(),
+            )
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     mem.mappings.alloc("null page".into(), 0x1000);
 
     let preferred_base = f.image_base;
@@ -78,9 +185,10 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
     let mut code_range = None;
     let mut writable = Vec::new();
-    for sec in &f.sections {
+    for (sec, file_range) in f.sections.iter().zip(file_ranges) {
         let addr = image_base + sec.VirtualAddress;
-        let size = runtime::round_to_page(sec.SizeOfRawData.max(sec.VirtualSize));
+        let file_size = file_range.as_ref().map_or(0, |r| r.len() as u32);
+        let size = runtime::round_to_page(sec.SizeOfRawData.max(sec.VirtualSize).max(file_size));
         mem.reserve(sec.name().unwrap().into(), addr, size);
 
         use exe::pe::IMAGE_SCN;
@@ -88,10 +196,11 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         if flags.contains(IMAGE_SCN::MEM_WRITE) {
             writable.push(addr..addr + size);
         }
-        let load_data =
-            flags.contains(IMAGE_SCN::CODE) || flags.contains(IMAGE_SCN::INITIALIZED_DATA);
-        if load_data {
-            let data = &buf[sec.PointerToRawData as usize..][..sec.SizeOfRawData as usize];
+        // Wine: dlls/ntdll/unix/virtual.c map_image_into_view: a section's raw data is mapped
+        // whatever its IMAGE_SCN_CNT_* flags say (section_file_range). An unpacked dump keeps
+        // its packer's UNINITIALIZED_DATA-only .rdata/.data (rct2demo, issue 1903). The part
+        // of the file's last sector past its end reads as zeros.
+        if let Some(data) = file_range.and_then(|r| buf.get(r.start..r.end.min(buf.len()))) {
             mem.write_bytes(addr, data);
         }
         if flags.contains(IMAGE_SCN::CODE) || flags.contains(IMAGE_SCN::MEM_EXECUTE) {
@@ -245,7 +354,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
     reloc_entries.sort();
     reloc_entries.dedup();
 
-    WindowsModule {
+    Ok(WindowsModule {
         imports,
         image_base,
         entry_point: image_base + f.opt_header.AddressOfEntryPoint,
@@ -265,7 +374,7 @@ fn load_pe(mem: &mut Memory, buf: &[u8], f: exe::PE, base: Option<u32>) -> Windo
         initial_esp: 0,
         bits: f.bits,
         func_starts,
-    }
+    })
 }
 
 /// An import of a variable (msvcrt's `_acmdln`, ...): the loader points its slot at the
@@ -325,14 +434,67 @@ pub fn le_bases(le: &exe::LE) -> Vec<u32> {
     } else {
         0
     };
-    le.objects.iter().map(|o| o.base + delta).collect()
+    le.objects
+        .iter()
+        .map(|o| o.base.wrapping_add(delta))
+        .collect()
 }
 
 /// A 32-bit LE program (DOS/4GW): every object at its base (see le_bases) with the fixups
 /// applied, as one flat module. Executable objects are code; code found in data objects
 /// (Watcom links some asm there) is reached through the pointers the fixups give.
-fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
+fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
     let bases = le_bases(&le);
+    // Malformed files are errors, not panics (issue 900): every object inside the 32-bit
+    // address space and apart from the others, the entry and stack objects real (exe::LE::parse
+    // checks the numbers), every fixup inside its objects.
+    let mut ranges = Vec::new();
+    for (i, o) in le.objects.iter().enumerate() {
+        let raw = o.size.max(u32::try_from(o.data.len()).unwrap_or(u32::MAX));
+        let end = (raw <= 0xffff_f000)
+            .then(|| runtime::round_to_page(raw))
+            .and_then(|size| bases[i].checked_add(size));
+        // le_bases moves low objects up; one that wrapped past 4 GB doing so is out too.
+        let Some(end) = end.filter(|_| bases[i] >= o.base) else {
+            anyhow::bail!("LE: object {} at {:#x}+{raw:#x} past 4 GB", i + 1, bases[i]);
+        };
+        ranges.push((bases[i], end));
+    }
+    let mut sorted = ranges.clone();
+    sorted.sort();
+    if sorted.windows(2).any(|w| w[1].0 < w[0].1) {
+        anyhow::bail!("LE: objects overlap: {sorted:x?}");
+    }
+    for f in &le.fixups {
+        let (Some(&(start, end)), Some(_)) = (ranges.get(f.src_obj), ranges.get(f.target_obj))
+        else {
+            anyhow::bail!("LE: fixup object out of range");
+        };
+        let width = match f.kind {
+            0 => 1,
+            2 | 5 => 2,
+            3 | 7 | 8 => 4,
+            6 => 6,
+            _ => 0,
+        };
+        let at = (start as i64).saturating_add(f.src_off);
+        // A fixup that straddles the object's start (src_off < 0) writes partly into the
+        // object before it: its first and last bytes must be in objects, and two different
+        // ones must touch.
+        let last = at.saturating_add(width.max(1) - 1);
+        let holder = |a: i64| ranges.iter().find(|&&(s, e)| a >= s as i64 && a < e as i64);
+        let inside = match (holder(at), holder(last)) {
+            (Some(r1), Some(r2)) => r1 == r2 || r1.1 == r2.0,
+            _ => false,
+        };
+        if !inside {
+            anyhow::bail!("LE: fixup at {at:#x} outside its object {start:#x}..{end:#x}");
+        }
+    }
+    let (Some(&entry_base), Some(&stack_base)) = (bases.get(le.entry.0), bases.get(le.stack.0))
+    else {
+        anyhow::bail!("LE: entry or stack object out of range");
+    };
     for (i, o) in le.objects.iter().enumerate() {
         let size = runtime::round_to_page(o.size.max(o.data.len() as u32));
         mem.reserve(format!("le object {}", i + 1), bases[i], size);
@@ -352,8 +514,13 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
         }
     }
     code_objs.sort();
-    let obj_range = |i: usize| bases[i]..bases[i] + le.objects[i].size;
-    let first = obj_range(code_objs[0]);
+    code_objs.dedup();
+    code_objs.retain(|&i| i < le.objects.len());
+    let obj_range = |i: usize| bases[i]..bases[i].saturating_add(le.objects[i].size);
+    let Some(&first) = code_objs.first() else {
+        anyhow::bail!("LE: no code object (none executable, no call or jmp fixup)");
+    };
+    let first = obj_range(first);
     let code = code_objs.iter().fold(first, |r, &i| {
         r.start.min(obj_range(i).start)..r.end.max(obj_range(i).end)
     });
@@ -390,11 +557,11 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
     reloc_entries.sort();
     reloc_entries.dedup();
 
-    let image_base = bases.iter().copied().min().unwrap();
+    let image_base = bases.iter().copied().min().unwrap_or(0);
     let image_end = (0..le.objects.len())
-        .map(|i| bases[i] + runtime::round_to_page(le.objects[i].size))
+        .map(|i| bases[i].saturating_add(runtime::round_to_page(le.objects[i].size)))
         .max()
-        .unwrap();
+        .unwrap_or(0);
     log::info!(
         "LE: {} objects at {:x?}, code {:x}..{:x}, {} fixups",
         le.objects.len(),
@@ -403,16 +570,28 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
         code.end,
         le.fixups.len()
     );
-    WindowsModule {
+    Ok(WindowsModule {
         image_base,
-        entry_point: bases[le.entry.0] + le.entry.1,
+        entry_point: entry_base.wrapping_add(le.entry.1),
         code_memory: code,
         reloc_pointers,
         reloc_entries,
         image_size: image_end - image_base,
         flat_dos: true,
-        initial_esp: bases[le.stack.0] + le.stack.1,
+        initial_esp: stack_base.wrapping_add(le.stack.1),
         bits: 32,
         ..Default::default()
-    }
+    })
 }
+
+#[cfg(test)]
+#[path = "exe_tests_le.rs"]
+mod tests_le;
+
+#[cfg(test)]
+#[path = "exe_tests_load.rs"]
+mod tests_load;
+
+#[cfg(test)]
+#[path = "exe_tests_pe.rs"]
+mod tests_pe;

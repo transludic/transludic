@@ -10,6 +10,7 @@ import { setGameSize } from "./screen.js";
 import { GlJournal } from "./gljournal.js";
 import { gpuLoss, showGpuBlocked, verifyWebGL, watchRestore } from "./gpuloss.js";
 import { hasEnvParam } from "./envname.js";
+import { readPixelsInto } from "./readpixels.js";
 
 /** Time texture uploads (?env.THESEUS_GL_STATS, or UTSUSHI_GL_STATS): performance.now() around each. */
 const TEX_STATS = hasEnvParam(new URLSearchParams(location.search), "THESEUS_GL_STATS");
@@ -628,12 +629,18 @@ export class WebGL {
           p += 1;
           break;
         case 46: // Clear(mask)
-          gl.clear(u[p]!);
+          // An empty mask clears nothing (GL ES 3.0 4.2.3), but Chrome answers each with a
+          // "clear() called with no buffers" warning, which counts against its 256 messages per
+          // context: then real GL errors go unreported (issue 2203; d3d9's Clear of the depth and
+          // stencil planes with no depth surface bound comes here empty).
+          if (u[p]!) gl.clear(u[p]!);
           p += 1;
           break;
         case 47: { // ReadPixels(x, y, width, height, format, type, at, len): into wasm memory.
+          // (A float or 10-bit target reads as FLOAT or UNSIGNED_INT_2_10_10_10_REV: readpixels.ts.)
           const at = u[p + 6]!;
-          gl.readPixels(i[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, u[p + 4]!, u[p + 5]!, u8.subarray(at, at + u[p + 7]!));
+          const err = readPixelsInto(gl, i[p]!, i[p + 1]!, i[p + 2]!, i[p + 3]!, u[p + 4]!, u[p + 5]!, u8.subarray(at, at + u[p + 7]!));
+          if (err) this.log(`WebGL: readPixels(format 0x${u[p + 4]!.toString(16)}, type 0x${u[p + 5]!.toString(16)}): GL error 0x${err.toString(16)}`);
           p += 8;
           break;
         }
@@ -648,8 +655,11 @@ export class WebGL {
           // after it, the canvas and the bound read framebuffer both read black, and Thief's
           // menus and mission showed black (Deus Ex didn't). Headless screenshots and
           // ?glpreserve never showed it.
+          // The touch clears the depth plane, which the canvas doesn't have (depth: false), so
+          // it changes nothing: an empty mask did the same, but Chrome warns at each one and
+          // stops reporting GL errors after 256 (issue 2203: every presented frame).
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-          gl.clear(0);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
           gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
           gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
           gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);

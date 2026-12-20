@@ -1,0 +1,25 @@
+# The wasm JIT (deusex-web traces/jit-NOTES.md): x86 regions -> the region IR -> wasm
+# (wasm-encoder) -> wasmtime (Cranelift) natively; on the web the same bytes would go to the
+# browser's own wasm compiler. pe-interp's `jit` feature only, off by default.
+# wasmtime, wasm-encoder: Apache-2.0 WITH LLVM-exception. wasmtime's `profiling` feature (which
+# brings in ittapi, GPL-2.0-only OR BSD-3-Clause) only with this crate's `perfmap` feature.
+[package]
+name = "theseus-jit"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# THESEUS_JIT_PERFMAP=1: a perf map of the JIT code (wasmtime's profiling).
+perfmap = ["wasmtime/profiling"]
+
+[dependencies]
+envvar = { path = "../../../envvar" }
+# x64: the XMM registers (ctx.cpu64.xmm), which the SSE lowerings read and write.
+runtime = { path = "../../../runtime", features = ["interp", "x64"] }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "no_evex", "no_vex", "no_xop", "no_d3now"] }
+wasm-encoder = "0.245.1"
+wasmtime = { version = "47.0.4", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+# The tests assemble their cases (code_asm).
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "code_asm", "no_evex", "no_vex", "no_xop", "no_d3now"] }

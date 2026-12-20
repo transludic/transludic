@@ -409,6 +409,10 @@ fn port_70_71_cmos() {
         assert_eq!(reg(&mut c, 0x0a), 0x26);
         assert_eq!(reg(&mut c, 0x0b), 0x02);
         assert_eq!((reg(&mut c, 0x15), reg(&mut c, 0x16)), (0x80, 0x02));
+        // Extended memory: the default 16 MB machine's 15 MB (3C00h KB), as the DPMI heap is
+        // sized (issue 1860), in 17h/18h and 30h/31h alike.
+        assert_eq!((reg(&mut c, 0x17), reg(&mut c, 0x18)), (0x00, 0x3c));
+        assert_eq!((reg(&mut c, 0x30), reg(&mut c, 0x31)), (0x00, 0x3c));
         for i in [0x00, 0x02, 0x04, 0x07, 0x08, 0x09] {
             let v = reg(&mut c, i);
             assert!(
@@ -495,5 +499,61 @@ fn port_ffff_w2_word_out_wraps() {
         let lo = inp(&mut c, 0x0000);
         let hi = inp(&mut c, 0x0000);
         assert_eq!((lo, hi), (0x5a, 0x12));
+    });
+}
+
+/// Issue 1733: a doubleword port access covers four consecutive byte ports (Intel SDM vol. 1
+/// ch. 19): out dx,eax at 3C8h sets the DAC write index (3C8h) and writes one component (3C9h),
+/// and the higher bytes go to 3CAh/3CBh; in eax,dx at 3C4h reads the sequencer index and data
+/// and the DAC mask and state, not one byte.
+#[test]
+fn port_dword_access_is_four_byte_ports() {
+    run(|| {
+        let mut c = ctx();
+        out(&mut c, 0x3c4, 0x02);
+        out(&mut c, 0x3c5, 0x0f);
+        port_out(&mut c, 0x3c8, 32, 0x0000_2a05);
+        // DAC entry 5's red is 2Ah: read it back through 3C7h/3C9h.
+        out(&mut c, 0x3c7, 0x05);
+        assert_eq!(inp(&mut c, 0x3c9), 0x2a);
+        let v = port_in(&mut c, 0x3c4, 32);
+        assert_eq!(v & 0xffff, 0x0f02, "sequencer index 02h and map mask 0Fh");
+        assert_eq!(
+            (v >> 16) & 0xff,
+            inp(&mut c, 0x3c6) as u32,
+            "DAC mask in byte 2"
+        );
+    });
+}
+
+/// Issue 1732: indices past a plain VGA's registers (SVGA probes: Paradise GC 0Fh, S3 CRTC
+/// 38h, sequencer 06h) don't alias onto real ones (bit mask, line compare, memory mode) and
+/// don't read back what was written.
+#[test]
+fn vga_out_of_range_indices_dont_alias() {
+    run(|| {
+        let mut c = ctx();
+        let reg = |c: &mut Context, idx: u16, i: u8, v: u8| {
+            out(c, idx, i);
+            out(c, idx + 1, v);
+        };
+        let read = |c: &mut Context, idx: u16, i: u8| {
+            out(c, idx, i);
+            inp(c, idx + 1)
+        };
+        reg(&mut c, 0x3ce, 0x08, 0xaa);
+        reg(&mut c, 0x3ce, 0x0f, 0x05);
+        assert_eq!(read(&mut c, 0x3ce, 0x08), 0xaa, "bit mask kept");
+        assert_ne!(read(&mut c, 0x3ce, 0x0f), 0x05, "no Paradise PR5");
+        reg(&mut c, 0x3d4, 0x18, 0x77);
+        reg(&mut c, 0x3d4, 0x38, 0x48);
+        assert_eq!(read(&mut c, 0x3d4, 0x18), 0x77, "line compare kept");
+        assert_ne!(read(&mut c, 0x3d4, 0x38), 0x48, "no S3 lock register");
+        reg(&mut c, 0x3c4, 0x06, 0x12);
+        assert_ne!(
+            read(&mut c, 0x3c4, 0x06),
+            0x12,
+            "no extension sequencer register"
+        );
     });
 }

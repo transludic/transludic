@@ -623,7 +623,12 @@ fn window_tree() {
             0,
         );
         assert_eq!(GetLastActivePopup(ctx, w(owner)).to_raw(), p2);
+        // Destroying the active popup activates its owner (Wine: dlls/win32u/window.c
+        // activate_other_window), which becomes the last active popup; once that is gone too,
+        // the owner is activated: itself.
         DestroyWindow(ctx, w(p2));
+        assert_eq!(GetLastActivePopup(ctx, w(owner)).to_raw(), p1);
+        DestroyWindow(ctx, w(p1));
         assert_eq!(
             GetLastActivePopup(ctx, w(owner)).to_raw(),
             owner,
@@ -1007,7 +1012,7 @@ fn show_cursor() {
     });
 }
 
-/// MessageBox with no one to answer it: its default button, as pressing Enter at once would
+/// MessageBox under THESEUS_DIALOG=fake (no one to answer it): its default button, as pressing Enter at once would
 /// (Wine: dlls/user32/msgbox.c MSGBOX_OnInit: the (MB_DEFMASK >> 8)th button in buttonOrder;
 /// user32 tests dialog.c test_MessageBox answers IDCANCEL to MB_OKCANCEL by pressing it, which
 /// can't happen here).
@@ -1016,6 +1021,8 @@ fn message_box_default_button() {
     in_own_process(
         concat!(module_path!(), "::message_box_default_button"),
         || {
+            // SAFETY: in its own process (in_own_process), single-threaded here.
+            unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
             let mut ctx = context();
             let ctx = &mut ctx;
             let text = cstr(ctx, STR, "Text");
@@ -1124,6 +1131,14 @@ fn class_info() {
             wc,
             [0x3, CALLBACK_4, 4, 8, 0x40_0000, 0x11, 0x22, 6, 0, name]
         );
+        // GetClassInfoEx leaves cbSize as the caller set it, whatever it is (Wine class.c
+        // 461, 1162-1178).
+        for size in [DEADBEEF, 0, 47, 49] {
+            ctx.memory.write::<u32>(out, size);
+            assert_eq!(GetClassInfoExA(ctx, 0x40_0000, name, out), atom as u32);
+            assert_eq!(ctx.memory.read::<u32>(out), size);
+            assert_eq!(ctx.memory.read::<u32>(out + 4), 0x3, "style");
+        }
         let dialog = cstr(ctx, STR + 0x100, "#32770");
         assert_ne!(GetClassInfoA(ctx, 0, dialog, out), 0, "the dialog class");
         let none = cstr(ctx, STR + 0x200, "WineTestNoSuchClass");
@@ -1238,7 +1253,7 @@ fn hooks_set_and_unhook() {
                 assert!(UnhookWindowsHookEx(ctx, h), "{id}");
             }
         }
-        // (A hook is never called here, so CallNextHookEx has no next hook: 0.)
+        // (Outside a hook, CallNextHookEx has no next hook: 0.)
         assert_eq!(CallNextHookEx(ctx, 0, 0, 0, 0), 0);
     });
 }
@@ -1951,7 +1966,7 @@ fn system_palette_use() {
     });
 }
 
-// provenance: wine-data dlls/user32/tests/win.c test_GetMessagePos (LGPL-2.1-or-later)
+// provenance: wine-data dlls/user32/tests/win.c test_GetMessagePos
 /// Wine: dlls/user32/tests/win.c test_GetMessagePos (its posted-message checks): the position
 /// is the cursor's when the message taken was posted: unchanged by SetCursorPos or
 /// SendMessage, updated by GetMessage. GetMessageTime is that message's time (input.c:2541-2560:
@@ -2011,7 +2026,7 @@ fn read_msg_time(ctx: &Context) -> u32 {
     m[4]
 }
 
-// provenance: wine-informed dlls/user32/uitools.c UnionRect (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/user32/uitools.c UnionRect
 /// UnionRect and CopyRect. Wine: dlls/user32/uitools.c UnionRect (no destination: FALSE; both
 /// empty: the destination emptied, FALSE; one empty: the other; else the bounding box) and
 /// CopyRect (FALSE for a NULL one).
@@ -2040,7 +2055,7 @@ fn union_and_copy_rect() {
     assert!(!CopyRect(ctx, Ptr::new(0), Ptr::new(a)));
 }
 
-// provenance: wine-informed dlls/user32/win.c IsZoomed (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/user32/win.c IsZoomed
 /// IsZoomed is WS_MAXIMIZE in the style (Wine: dlls/user32/win.c IsZoomed); BringWindowToTop is
 /// SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE) (win.c): TRUE, the window unmoved; a handle
 /// that isn't a window: FALSE.
@@ -2067,7 +2082,7 @@ fn is_zoomed_bring_to_top() {
     });
 }
 
-// provenance: wine-data dlls/win32u/sysparams.c system_colors (LGPL-2.1-or-later)
+// provenance: wine-data dlls/win32u/sysparams.c system_colors
 /// GetSysColor and SetSysColors. Wine: dlls/win32u/sysparams.c get_sys_color (indices 0-30;
 /// COLOR_MENUBAR, 30, is RGB(212, 208, 200) and COLOR_HOTLIGHT, 26, RGB(0, 0, 200) by default;
 /// 31 and -1: 0) and NtUserSetSysColors (each index in range set, others skipped; an

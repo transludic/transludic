@@ -19,11 +19,32 @@ use runtime::{CPU, Context, Flags, Memory};
 use super::{SEL_DATA, State, state};
 
 mod bios;
+mod biossel;
+mod default_vectors;
 mod dpmi;
+mod dpmi_realcode;
+mod dpmi_rmirq;
+mod dpmi_rmtick;
+mod exc;
+mod idle;
+mod idle_memspin;
 mod int21;
+mod isrstack;
+mod mouse_batch;
+mod mouse_rmcode;
+mod pace;
+mod pit_control;
+mod planar;
 mod ports;
 mod real;
+mod real_setargv;
+mod retrace;
+mod retro;
+mod sb_dsp;
+mod sb_music;
 mod stubs;
+mod touch_handler;
+mod touch_mouse;
 
 /// The payload of `super::exit` in tests: the exit code.
 #[derive(Debug)]
@@ -49,6 +70,16 @@ static WORKER: LazyLock<Mutex<mpsc::Sender<(Job, Done)>>> = LazyLock::new(|| {
                 // The real-mode layer's state too (real.rs).
                 *crate::state() = crate::State::new();
                 runtime::dos::set_if(true);
+                // The host's clock unless the test sets its own (idle.rs clock_ns).
+                crate::flat::idle::set_test_clock(None);
+                crate::flat::idle::set_pit_on_test_clock(false);
+                crate::flat::pace::reset();
+                // The runtime's frame count and watch are process globals (runtime dos.rs): a
+                // frame a test finished and never took (a VBE 4F07 flip, a planar CRTC 0Dh write)
+                // was found at the next test's first serve_interrupts, as if that test had drawn
+                // it (issue 1990: a pace test waited a whole frame where it owed none).
+                let _ = runtime::dos::take_frames();
+                runtime::dos::watch_frame_copies(0, u32::MAX);
                 let r = std::panic::catch_unwind(AssertUnwindSafe(job));
                 let _ = done.send(r);
             }

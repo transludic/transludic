@@ -89,6 +89,10 @@ pub enum DD {
     ERR_HWNDSUBCLASSED = 0x8876023a,
     ERR_HWNDALREADYSET = 0x8876023b,
     ERR_NOPALETTEATTACHED = 0x8876023c,
+    // provenance: wine-data/fact include/d3d.h D3DERR_SURFACENOTINVIDMEM
+    /// Direct3D's D3DERR_SURFACENOTINVIDMEM (a HAL device on a surface not in video memory),
+    /// which surface QueryInterface for a device GUID passes on (d3dim).
+    D3DERR_SURFACENOTINVIDMEM = 0x887602eb,
     ERR_NOPALETTEHW = 0x8876023d,
     ERR_BLTFASTCANTCLIP = 0x8876023e,
     ERR_NOBLTHW = 0x8876023f,
@@ -130,9 +134,9 @@ pub enum DD {
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation
 /// refers to.
-pub const DDCKEY_DESTOVERLAY: u32 = 0x0001;
+pub const DDCKEY_DESTOVERLAY: u32 = 0x0004;
 pub const DDCKEY_DESTBLT: u32 = 0x0002;
-pub const DDCKEY_SRCOVERLAY: u32 = 0x0004;
+pub const DDCKEY_SRCOVERLAY: u32 = 0x0010;
 pub const DDCKEY_SRCBLT: u32 = 0x0008;
 
 impl Into<ABIReturn> for DD {

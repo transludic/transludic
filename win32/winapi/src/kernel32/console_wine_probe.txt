@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B540000: builtin
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B4B0000: builtin
 start
 free1 ret=1 err=0
 free2 ret=1 err=0
@@ -44,6 +44,9 @@ getcursorinfo_val size=25 visible=0
 cursorinfo_0 ret=0 err=87
 cursorinfo_101 ret=0 err=87
 cursorinfo_100 ret=1 err=0
+cursorinfo_wrap25 ret=1 err=0
+getcursorinfo_wrap size=25 visible=1
+cursorinfo_wrap0 ret=0 err=87
 getcursorinfo_val2 size=100 visible=1
 cursorinfo_input ret=0 err=6
 fill ret=1 err=0

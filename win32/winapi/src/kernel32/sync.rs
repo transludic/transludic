@@ -72,12 +72,27 @@ fn cs_try(ctx: &mut Context, cs: u32) -> bool {
     true
 }
 
+/// DebugInfo with no debug info: (void*)-1, as Windows 8 and later leave it.
+const NO_DEBUG_INFO_MARKER: u32 = u32::MAX;
+/// RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO (winnt.h).
+const FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+/// sizeof(RTL_CRITICAL_SECTION_DEBUG), 32-bit.
+const DEBUG_INFO_SIZE: u32 = 32;
+
+/// The RTL_CRITICAL_SECTION_DEBUG blocks InitializeCriticalSectionEx made (DeleteCriticalSection
+/// frees only these).
+static DEBUG_INFOS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+// Wine: dlls/ntdll/sync.c RtlInitializeCriticalSectionEx (DebugInfo = no_debug_info_marker, (void*)-1)
 #[win32_derive::dllexport]
 pub fn InitializeCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
-    for i in 0..6 {
-        ctx.memory.write::<u32>(lpCriticalSection + 4 * i, 0);
+    let cs = lpCriticalSection;
+    for off in [0u32, 4, 8, 12, 16, 20] {
+        ctx.memory.write::<u32>(cs.wrapping_add(off), 0);
     }
-    ctx.memory.write::<u32>(lpCriticalSection + 4, u32::MAX); // LockCount -1: free
+    ctx.memory.write::<u32>(cs, NO_DEBUG_INFO_MARKER);
+    ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount -1: free
 }
 
 #[win32_derive::dllexport]
@@ -92,14 +107,32 @@ pub fn InitializeCriticalSectionAndSpinCount(
     true
 }
 
+/// RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO gets a real RTL_CRITICAL_SECTION_DEBUG (Type 0,
+/// CriticalSection pointing back, an empty ProcessLocksList); without it DebugInfo is (void*)-1.
+// Wine: dlls/ntdll/sync.c RtlInitializeCriticalSectionEx
 #[win32_derive::dllexport]
 pub fn InitializeCriticalSectionEx(
     ctx: &mut Context,
     lpCriticalSection: u32,
     _dwSpinCount: u32,
-    _Flags: u32,
+    Flags: u32,
 ) -> bool {
-    InitializeCriticalSection(ctx, lpCriticalSection);
+    let cs = lpCriticalSection;
+    InitializeCriticalSection(ctx, cs);
+    if Flags & FORCE_DEBUG_INFO != 0 {
+        let d = crate::d3dim::heap_alloc(ctx, DEBUG_INFO_SIZE);
+        if d != 0 {
+            ctx.memory.write::<u32>(d.wrapping_add(4), cs); // CriticalSection
+            let list = d.wrapping_add(8); // ProcessLocksList: empty, pointing at itself
+            ctx.memory.write::<u32>(list, list);
+            ctx.memory.write::<u32>(list.wrapping_add(4), list);
+            ctx.memory.write::<u32>(cs, d);
+            DEBUG_INFOS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(d);
+        }
+    }
     true
 }
 
@@ -113,14 +146,22 @@ pub fn SetCriticalSectionSpinCount(
 }
 
 /// DeleteCriticalSection. Wine: dlls/ntdll/sync.c RtlDeleteCriticalSection: LockCount -1,
-/// RecursionCount 0, OwningThread 0, DebugInfo NULL, LockSemaphore 0 (the SpinCount stays).
-/// A section this thread still held stops counting as held.
+/// RecursionCount 0, OwningThread 0, DebugInfo NULL (one it made is freed), LockSemaphore 0
+/// (the SpinCount stays). A section this thread still held stops counting as held.
 #[win32_derive::dllexport]
 pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     let cs = lpCriticalSection;
     if ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
         let n = ctx.memory.read::<u32>(cs.wrapping_add(CS_RECURSION));
         HELD.set(HELD.get().saturating_sub(n));
+    }
+    let d = ctx.memory.read::<u32>(cs);
+    let ours = DEBUG_INFOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&d);
+    if ours {
+        crate::d3dim::heap_free(ctx, d);
     }
     ctx.memory.write::<u32>(cs, 0); // DebugInfo
     ctx.memory.write::<u32>(cs.wrapping_add(4), u32::MAX); // LockCount
@@ -129,8 +170,82 @@ pub fn DeleteCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     ctx.memory.write::<u32>(cs.wrapping_add(16), 0); // LockSemaphore
 }
 
+/// CRITICAL_SECTION.LockCount and LockSemaphore offsets.
+const CS_LOCK_COUNT: u32 = 4;
+const CS_SEMAPHORE: u32 = 16;
+/// STATUS_INVALID_HANDLE (ntstatus.h).
+const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+/// EXCEPTION_NONCONTINUABLE (winnt.h): RtlRaiseStatus's records.
+const EXCEPTION_NONCONTINUABLE: u32 = 1;
+
+/// The status Wine's RtlEnterCriticalSection raises for `cs`, if any. Wine counts entries in
+/// LockCount (-1: free) and waits on LockSemaphore when the incremented count is nonzero and the
+/// section isn't the caller's; a LockSemaphore that isn't a handle fails that wait
+/// (STATUS_INVALID_HANDLE, raised by RtlRaiseStatus). Ours keeps LockCount at -1 (OwningThread
+/// decides who waits), so only a program that wrote LockCount gets here; it is then incremented,
+/// as Wine's is before the wait. A NULL (or 1) LockSemaphore, Wine's wait on the address, and a
+/// real handle are left to our wait on OwningThread (faked!).
+// provenance: wine-informed dlls/ntdll/sync.c RtlEnterCriticalSection, RtlpWaitForCriticalSection,
+// get_semaphore
+// Wine: InterlockedIncrement(&crit->LockCount) nonzero, OwningThread not the caller ->
+// RtlpWaitForCriticalSection -> NtWaitForSingleObject(LockSemaphore) -> RtlRaiseStatus(status).
+fn cs_semaphore_failure(ctx: &mut Context, cs: u32) -> Option<u32> {
+    let count = ctx.memory.read::<u32>(cs.wrapping_add(CS_LOCK_COUNT));
+    if count == u32::MAX || ctx.memory.read::<u32>(cs.wrapping_add(CS_OWNER)) == ctx.thread_id {
+        return None;
+    }
+    let sem = ctx.memory.read::<u32>(cs.wrapping_add(CS_SEMAPHORE));
+    // (Pseudo-handles, -1 to -6, name the process or thread: a wait on them, not a failure.)
+    let handle = sem > 1
+        && sem < 0xffff_fffa
+        && crate::kernel32::lock()
+            .objects
+            .get(crate::HANDLE::from_raw(sem))
+            .is_some();
+    if sem <= 1 || sem >= 0xffff_fffa || handle || ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            "kernel32",
+            "EnterCriticalSection: LockCount says held: our OwningThread wait, not Wine's LockSemaphore wait"
+        );
+        return None;
+    }
+    ctx.memory
+        .write::<u32>(cs.wrapping_add(CS_LOCK_COUNT), count.wrapping_add(1));
+    log::warn!(
+        "EnterCriticalSection({cs:#x}): LockSemaphore {sem:#x} isn't a handle: raising STATUS_INVALID_HANDLE"
+    );
+    Some(STATUS_INVALID_HANDLE)
+}
+
+/// EnterCriticalSection, which can raise (cs_semaphore_failure): the exception's dispatch starts
+/// through ctx.redirect, as longjmp's jump does.
+// Wine: dlls/ntdll/sync.c RtlEnterCriticalSection
 #[win32_derive::dllexport]
 pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+    if let Some(status) = cs_semaphore_failure(ctx, lpCriticalSection) {
+        // esp is the wrapper's marker return address, the argument above it; the caller's own
+        // return address is eip_context. RtlRaiseStatus: no parameters, noncontinuable.
+        let esp = ctx.cpu.regs.esp;
+        let ret = ctx.cpu.regs.eip_context;
+        // RtlRaiseStatus never returns: a vectored handler continuing it gets it again.
+        let handler = super::seh::raise_status(
+            ctx,
+            status,
+            EXCEPTION_NONCONTINUABLE,
+            &[],
+            ret,
+            esp.wrapping_add(8),
+        );
+        // The wrapper pops 8 bytes (its return address and the argument) when this returns.
+        ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(8);
+        ctx.redirect = handler;
+        return;
+    }
+    enter_critical_section(ctx, lpCriticalSection);
+}
+
+/// Enter `cs`, waiting while another thread owns it (winapi's own callers: no exception).
+pub fn enter_critical_section(ctx: &mut Context, lpCriticalSection: u32) {
     if LOCK_YIELD.1 {
         crate::gil::yield_now();
     }
@@ -179,7 +294,7 @@ fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
     if n == 0 {
         return;
     }
-    EnterCriticalSection(ctx, cs);
+    enter_critical_section(ctx, cs);
     ctx.memory.write::<u32>(cs + CS_RECURSION, n);
     HELD.set(HELD.get() + n - 1);
 }
@@ -189,7 +304,11 @@ fn cs_reacquire(ctx: &mut Context, cs: u32, n: u32) {
 
 fn srw_try(ctx: &mut Context, srw: u32, exclusive: bool) -> bool {
     let v = ctx.memory.read::<u32>(srw);
-    let ok = if exclusive { v == 0 } else { v & 1 == 0 };
+    let ok = if exclusive {
+        v == 0
+    } else {
+        v & 1 == 0 && !srw_exclusive_waiting(srw)
+    };
     if ok {
         ctx.memory
             .write::<u32>(srw, if exclusive { 1 } else { v + 2 });
@@ -217,7 +336,54 @@ fn srw_acquire(ctx: &mut Context, srw: u32, exclusive: bool) {
         crate::gil::yield_now();
     }
     if !srw_try(ctx, srw, exclusive) {
+        let _queued = exclusive.then(|| SrwExclusiveWaiter::new(srw));
         wait_for_lock(ctx, |ctx| srw_try(ctx, srw, exclusive));
+    }
+}
+
+/// Exclusive waiters per SRW lock (its address). A thread waiting for exclusive access is
+/// preferred: while one waits, shared acquires (and TryAcquireSRWLockShared) wait too, as Wine's
+/// srw_lock.exclusive_waiters makes them (dlls/ntdll/sync.c RtlAcquireSRWLockShared,
+/// RtlTryAcquireSRWLockShared; kernel32 tests sync.c 2610/2630 "thread waiting for exclusive
+/// access to the SHMLock was not preferred", which pass on Windows).
+// provenance: wine-informed dlls/ntdll/sync.c RtlAcquireSRWLockShared (exclusive waiters block shared owners)
+static SRW_EXCLUSIVE_WAITERS: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn srw_exclusive_waiters() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, u32>> {
+    SRW_EXCLUSIVE_WAITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn srw_exclusive_waiting(srw: u32) -> bool {
+    srw_exclusive_waiters().contains_key(&srw)
+}
+
+/// A thread queued for exclusive access, until it has the lock (or is terminated waiting).
+struct SrwExclusiveWaiter(u32);
+
+impl SrwExclusiveWaiter {
+    fn new(srw: u32) -> Self {
+        let mut w = srw_exclusive_waiters();
+        let n = w.entry(srw).or_insert(0);
+        *n = n.saturating_add(1);
+        SrwExclusiveWaiter(srw)
+    }
+}
+
+impl Drop for SrwExclusiveWaiter {
+    fn drop(&mut self) {
+        let mut w = srw_exclusive_waiters();
+        if let Some(n) = w.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                w.remove(&self.0);
+            }
+        }
+        drop(w);
+        // Shared waiters held back by it look again.
+        lock_freed();
     }
 }
 
@@ -423,4 +589,154 @@ mod interlocked_tests {
             assert_eq!(InterlockedDecrement(&mut ctx, a), u32::MAX);
         }
     }
+}
+
+// ---- synchronization barriers (Windows 8): SYNCHRONIZATION_BARRIER in the program's memory, laid
+// out as Wine's barrier_impl (dlls/ntdll/sync.c): spin count, thread count, threads reached,
+// structure lock count (threads in the barrier that DeleteSynchronizationBarrier waits for),
+// threads still in the wait, wait complete. Waiting hands the turn over (gil::wait_until), so
+// the spin count and the SPIN_ONLY/BLOCK_ONLY hints change nothing here (Wine: FIXME, the same).
+
+const BARRIER_TOTAL: u32 = 4;
+const BARRIER_REACHED: u32 = 8;
+const BARRIER_LOCKS: u32 = 12;
+const BARRIER_WAITING: u32 = 16;
+const BARRIER_COMPLETE: u32 = 20;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const SYNCHRONIZATION_BARRIER_FLAGS_SPIN_ONLY: u32 = 1;
+const SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY: u32 = 2;
+const SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE: u32 = 4;
+
+/// The barrier's thread count, as the signed LONG it is.
+fn barrier_total(ctx: &Context, barrier: u32) -> i32 {
+    ctx.memory.read::<i32>(barrier.wrapping_add(BARRIER_TOTAL))
+}
+
+// Wine: dlls/kernelbase/sync.c InitializeSynchronizationBarrier (a thread count <= 0 or a spin
+// count below -1 is ERROR_INVALID_PARAMETER) and dlls/ntdll/sync.c RtlInitBarrier (NULL is
+// STATUS_INVALID_PARAMETER; every count zeroed). Expected values: kernel32 tests sync.c 3194-3245.
+// provenance: wine-port dlls/kernelbase/sync.c InitializeSynchronizationBarrier; dlls/ntdll/sync.c RtlInitBarrier (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn InitializeSynchronizationBarrier(
+    ctx: &mut Context,
+    lpBarrier: u32,
+    lTotalThreads: i32,
+    lSpinCount: i32,
+) -> bool {
+    if lTotalThreads <= 0 || lSpinCount < -1 || lpBarrier == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    for (offset, value) in [
+        (0, lSpinCount as u32),
+        (BARRIER_TOTAL, lTotalThreads as u32),
+        (BARRIER_REACHED, 0),
+        (BARRIER_LOCKS, 0),
+        (BARRIER_WAITING, 0),
+        (BARRIER_COMPLETE, 0),
+    ] {
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(offset), value);
+    }
+    true
+}
+
+// Wine: dlls/kernelbase/sync.c EnterSynchronizationBarrier (a flag other than SPIN_ONLY,
+// BLOCK_ONLY and NO_DELETE raises STATUS_INVALID_PARAMETER; without NO_DELETE the thread counts
+// as in the barrier for DeleteSynchronizationBarrier) and dlls/ntdll/sync.c RtlBarrier: wait
+// for the previous round to finish, count in, the last thread of the round completes it and
+// returns TRUE (the others FALSE), and the last one out starts the next round.
+// provenance: wine-port dlls/kernelbase/sync.c EnterSynchronizationBarrier; dlls/ntdll/sync.c RtlBarrier (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn EnterSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32, dwFlags: u32) -> bool {
+    const VALID: u32 = SYNCHRONIZATION_BARRIER_FLAGS_SPIN_ONLY
+        | SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY
+        | SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE;
+    if dwFlags & !VALID != 0 {
+        // Windows raises STATUS_INVALID_PARAMETER here; a builtin can't raise yet (issue 1898).
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "EnterSynchronizationBarrier with an invalid flag: FALSE, not the STATUS_INVALID_PARAMETER exception (issue 1898)"
+        );
+        return false;
+    }
+    if lpBarrier == 0 {
+        return false;
+    }
+    let locked = dwFlags & SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE == 0;
+    if locked {
+        ctx.memory
+            .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_LOCKS), 1);
+    }
+    // The previous round's threads haven't all left yet.
+    let reached = |ctx: &Context| {
+        ctx.memory
+            .read::<i32>(lpBarrier.wrapping_add(BARRIER_REACHED))
+    };
+    if reached(ctx) >= barrier_total(ctx, lpBarrier) {
+        crate::gil::wait_until(
+            None,
+            || (reached(ctx) < barrier_total(ctx, lpBarrier)).then_some(()),
+            || None,
+        );
+    }
+    ctx.memory
+        .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_WAITING), 1);
+    let n = ctx
+        .memory
+        .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_REACHED), 1)
+        .wrapping_add(1) as i32;
+    let last = n >= barrier_total(ctx, lpBarrier);
+    if last {
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(BARRIER_COMPLETE), 1);
+        crate::gil::signal();
+    } else {
+        crate::gil::wait_until(
+            None,
+            || (reached(ctx) >= barrier_total(ctx, lpBarrier)).then_some(()),
+            || None,
+        );
+    }
+    let waiting = ctx
+        .memory
+        .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_WAITING), u32::MAX)
+        .wrapping_sub(1);
+    if waiting == 0 {
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(BARRIER_COMPLETE), 0);
+        ctx.memory
+            .write::<u32>(lpBarrier.wrapping_add(BARRIER_REACHED), 0);
+        crate::gil::signal();
+    }
+    if locked {
+        let left = ctx
+            .memory
+            .atomic_fetch_add::<u32>(lpBarrier.wrapping_add(BARRIER_LOCKS), u32::MAX)
+            .wrapping_sub(1);
+        if left == 0 {
+            crate::gil::signal();
+        }
+    }
+    last
+}
+
+// Wine: dlls/kernelbase/sync.c DeleteSynchronizationBarrier (always TRUE) and dlls/ntdll/sync.c
+// RtlDeleteBarrier: it waits until no thread that entered without NO_DELETE is still in the
+// barrier (kernel32 tests sync.c 3324-3331, 3352-3362).
+// provenance: wine-port dlls/kernelbase/sync.c DeleteSynchronizationBarrier; dlls/ntdll/sync.c RtlDeleteBarrier (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn DeleteSynchronizationBarrier(ctx: &mut Context, lpBarrier: u32) -> bool {
+    if lpBarrier == 0 {
+        return true;
+    }
+    let locks = |ctx: &Context| {
+        ctx.memory
+            .read::<u32>(lpBarrier.wrapping_add(BARRIER_LOCKS))
+    };
+    if locks(ctx) != 0 {
+        crate::gil::wait_until(None, || (locks(ctx) == 0).then_some(()), || None);
+    }
+    true
 }

@@ -31,9 +31,9 @@
 //!   declaration), as wined3d's does, and one on the device (dlls/d3d9/stateblock.c
 //!   stateblock_init). Callers take the (old, new) pairs `Refs` collects and `rebind` them with
 //!   the state unlocked.
-//! - Left out, as the device does: stream source frequencies (SetStreamSourceFreq ignores a
-//!   divider other than 1 and reports it as a faked flag), so blocks don't hold them. Clip
-//!   planes are held, but drawing doesn't clip by them (D3DRS_CLIPPLANEENABLE is a faked flag).
+//! - Left out: stream source frequencies (Wine's blocks hold them: changed.streamFreq);
+//!   SetStreamSourceFreq while recording is a faked flag. Clip planes are held (the WebGPU
+//!   backend clips by them; GL doesn't, a faked site).
 
 use super::*;
 
@@ -88,7 +88,31 @@ pub(crate) const TRANSFORMS: usize = 512;
 pub(crate) const STAGES: usize = 8;
 pub(crate) const SAMPLERS: usize = 20;
 pub(crate) const STREAMS: usize = 16;
-pub(crate) const CLIP_PLANES: usize = 8;
+pub(crate) const CLIP_PLANES: usize = 64;
+
+/// The clip planes' slots (D3DMAXUSERCLIPPLANES * 2: an index isn't clamped when the caps have
+/// no planes; d3d9 clip_plane_slot). A slice by Deref.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipPlanes(pub [[u32; 4]; CLIP_PLANES]);
+
+impl Default for ClipPlanes {
+    fn default() -> Self {
+        Self([[0; 4]; CLIP_PLANES])
+    }
+}
+
+impl std::ops::Deref for ClipPlanes {
+    type Target = [[u32; 4]];
+    fn deref(&self) -> &[[u32; 4]] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ClipPlanes {
+    fn deref_mut(&mut self) -> &mut [[u32; 4]] {
+        &mut self.0
+    }
+}
 
 /// Wine: wined3d/stateblock.c pixel_states_render (D3DRS_ numbers are wined3d's).
 const PIXEL_RS: [u32; 60] = [
@@ -149,7 +173,7 @@ pub struct Saved {
     pub ps_b: u16,
     pub streams: u16,
     pub textures: u32,
-    pub clip: u8,
+    pub clip: u64,
     pub indices: bool,
     pub material: bool,
     pub viewport: bool,
@@ -184,7 +208,7 @@ pub struct Values {
     pub lights: std::collections::BTreeMap<u32, ([u32; 26], bool)>,
     pub viewport: [u32; 6],
     pub scissor: [i32; 4],
-    pub clip_planes: [[u32; 4]; CLIP_PLANES],
+    pub clip_planes: ClipPlanes,
     pub textures: [u32; SAMPLERS],
     /// (vertex buffer, offset, stride).
     pub streams: [(u32, u32, u32); STREAMS],
@@ -249,7 +273,7 @@ impl Default for Values {
             lights: Default::default(),
             viewport: [0; 6],
             scissor: [0; 4],
-            clip_planes: [[0; 4]; CLIP_PLANES],
+            clip_planes: ClipPlanes::default(),
             textures: [0; SAMPLERS],
             streams: [(0, 0, 0); STREAMS],
             indices: 0,
@@ -327,7 +351,7 @@ impl StateBlock {
                 s.render.fill(RENDER_STATES);
                 s.tss = [tss_mask(&ALL_TSS); STAGES];
                 s.samplers = [ALL_SAMP; SAMPLERS];
-                s.clip = 0xff;
+                s.clip = u64::MAX;
                 (s.vs_i, s.vs_b, s.ps_i, s.ps_b) = (0xffff, 0xffff, 0xffff, 0xffff);
                 s.vs_f.fill(256);
                 s.ps_f.fill(224);
@@ -437,7 +461,7 @@ impl StateBlock {
         }
         copy_where(&mut v.clip_planes, &st.clip_planes, |i| has(s.clip, i));
         copy_where(&mut v.rs, &st.render_states, |i| s.render.has(i));
-        for ((dst, src), &mask) in v.tss.iter_mut().zip(&st.stage_states).zip(&s.tss) {
+        for ((dst, src), &mask) in v.tss.iter_mut().zip(st.stage_states.iter()).zip(&s.tss) {
             copy_where(dst, src, |t| has(mask, t));
         }
         for (i, cur) in v.textures.iter_mut().enumerate() {
@@ -447,7 +471,12 @@ impl StateBlock {
                 *cur = dev;
             }
         }
-        for ((dst, src), &mask) in v.samp.iter_mut().zip(&st.sampler_states).zip(&s.samplers) {
+        for ((dst, src), &mask) in v
+            .samp
+            .iter_mut()
+            .zip(st.sampler_states.iter())
+            .zip(&s.samplers)
+        {
             copy_where(dst, src, |t| has(mask, t));
         }
         if s.ps && v.ps != st.pixel_shader {
@@ -626,7 +655,7 @@ impl StateBlock {
     pub fn record_clip_plane(&mut self, index: usize, plane: [u32; 4]) {
         if let Some(d) = self.v.clip_planes.get_mut(index) {
             *d = plane;
-            self.saved.clip |= bit(index) as u8;
+            self.saved.clip |= bit(index);
         }
     }
     /// d3d8's SetIndices base vertex index. Like Wine's wined3d_stateblock_set_base_vertex_index it

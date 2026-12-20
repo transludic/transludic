@@ -13,90 +13,12 @@ use runtime::{CPU, Cont, ContFn, Context, FuncFn, Mappings, Memory, ModuleData, 
 
 use crate::kernel32;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum InitState {
-    NotLoaded,
-    /// Its DllMain (or an import's) is running, on this thread.
-    Initializing(u32),
-    Ready,
-}
-
-struct Module {
-    data: &'static ModuleData,
-    state: InitState,
-}
-
-static MODULES: Mutex<Vec<Module>> = Mutex::new(Vec::new());
-
-/// A module's file name as Windows matches it: lowercased, without the path, ".dll" when it has
-/// no extension (a trailing dot means none). The extension counts: the Deus Ex demo has both
-/// DeusEx.exe and DeusEx.dll, and LoadLibrary("DeusEx") is the DLL.
-fn normalize(name: &str) -> String {
-    let name = base_name(name);
-    if let Some(stem) = name.strip_suffix('.') {
-        stem.to_string()
-    } else if name.contains('.') {
-        name
-    } else {
-        format!("{name}.dll")
-    }
-}
-
-/// Lowercased, without the path.
-fn base_name(name: &str) -> String {
-    name.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase()
-}
-
-/// The name without a .dll or .exe extension: what tc's module stems (ModuleData::imports) and
-/// split code modules (web/wasm_split.py) go by.
-fn stem(name: &str) -> String {
-    let name = base_name(name);
-    match name.rsplit_once('.') {
-        Some((stem, "dll" | "exe")) => stem.to_string(),
-        _ => name,
-    }
-}
-
-/// The translated module with this file name, if the program has one; else a DLL with this stem
-/// (a name with a dot of its own, as tc's stems may have).
-pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
-    let want = normalize(name);
-    let mods = MODULES.lock().unwrap();
-    mods.iter()
-        .map(|m| m.data)
-        .find(|d| normalize(d.name) == want)
-        .or_else(|| {
-            let want = stem(name);
-            mods.iter()
-                .map(|m| m.data)
-                .find(|d| d.is_dll && stem(d.name) == want)
-        })
-}
-
-/// Every translated module's image base (the exe and its DLLs; empty for a single-exe program).
-pub fn bases() -> Vec<u32> {
-    MODULES
-        .lock()
-        .map(|mods| mods.iter().map(|m| m.data.base).collect())
-        .unwrap_or_default()
-}
-
-/// The translated module whose image starts at `base` (an HMODULE).
-pub fn find_by_base(base: u32) -> Option<&'static ModuleData> {
-    let mods = MODULES.lock().unwrap();
-    mods.iter().map(|m| m.data).find(|d| d.base == base)
-}
-
-/// The translated module whose image holds `addr`.
-pub fn module_of(addr: u32) -> Option<&'static ModuleData> {
-    let mods = MODULES.lock().unwrap();
-    mods.iter()
-        .map(|m| m.data)
-        .find(|d| addr.wrapping_sub(d.base) < d.size)
-}
+// The module table is in the core (modules.rs), where DLLs look modules up; these are its old
+// paths.
+#[cfg(any(test, feature = "test-util"))]
+pub use crate::modules::set_modules_for_tests;
+use crate::modules::{InitState, MODULES, Module, base_name, normalize, stem};
+pub use crate::modules::{bases, find_by_base, find_by_name, is_loaded, module_of};
 
 /// GetModuleHandle of a translated module: its handle once it is loaded, after any load another
 /// thread is running has finished (Wine: dlls/ntdll/loader.c LdrGetDllHandleEx takes the loader
@@ -105,13 +27,6 @@ pub fn module_of(addr: u32) -> Option<&'static ModuleData> {
 pub fn loaded_handle(ctx: &Context, data: &'static ModuleData) -> Option<u32> {
     let _lock = LoaderLock::take(ctx.thread_id);
     is_loaded(data).then_some(data.base)
-}
-
-/// Whether this module's DllMain has run (GetModuleHandle only finds loaded modules).
-pub fn is_loaded(data: &'static ModuleData) -> bool {
-    let mods = MODULES.lock().unwrap();
-    mods.iter()
-        .any(|m| std::ptr::eq(m.data, data) && m.state != InitState::NotLoaded)
 }
 
 /// Why a translated module didn't load, as Wine's loader says it (dlls/ntdll/loader.c).
@@ -562,8 +477,11 @@ pub fn run(
     }
     #[cfg(not(target_family = "wasm"))]
     {
+        // THESEUS_REPLAY_CAPTURE's entry hook, else hookbench's (replay.rs, hookbench.rs).
         #[cfg(target_os = "linux")]
-        crate::hookbench::install();
+        if !crate::replay::install() {
+            crate::hookbench::install();
+        }
         #[cfg(target_os = "linux")]
         crate::ucdiff::install_snap();
         // THESEUS_EXIT_AFTER=<seconds>: exit normally after that long (atexit handlers run, e.g.
@@ -577,6 +495,20 @@ pub fn run(
                 log::info!("THESEUS_EXIT_AFTER: exiting");
                 std::process::exit(0);
             });
+        }
+        // THESEUS_EXIT_AFTER_FRAMES=<n>: exit normally once n frames have been presented (dump_frame
+        // checks it), e.g. pe_smoke's Halo gate instead of running to its time cap.
+        if let Some(n) = crate::user32::script::parse_exit_after_frames(
+            envvar::var("THESEUS_EXIT_AFTER_FRAMES").ok().as_deref(),
+        ) {
+            crate::user32::script::EXIT_AFTER_FRAMES.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        // THESEUS_STALL_SECS=<n>: when frames stop for n seconds, log each guest thread's last
+        // winapi call (stall.rs, issue 2186).
+        if let Some(secs) =
+            crate::stall::parse_secs(envvar::var("THESEUS_STALL_SECS").ok().as_deref())
+        {
+            crate::stall::start(secs);
         }
     }
 
@@ -598,6 +530,15 @@ pub fn run(
     for m in &all {
         (m.init)(&mut regs, &mut memory, &mut mappings);
     }
+    // The threading mode is picked once every module has said whether its locked instructions
+    // are atomic (gil::mode refuses parallel for plain ones, issue 2186); one picked earlier
+    // can't have seen them.
+    if crate::gil::parallel() && !runtime::interrupt::plain_lock_modules().is_empty() {
+        log::error!(
+            "THESEUS_THREADS=parallel was picked before the module inits: {:?} have plain lock-prefixed instructions (no TC_ATOMICS)",
+            runtime::interrupt::plain_lock_modules()
+        );
+    }
     // Failure reports and (coverage builds) coverage readout, now that every module registered.
     crate::crash::install();
     // The test bots (THESEUS_BOT): connect, and wait for the first step.
@@ -607,25 +548,9 @@ pub fn run(
     let mut blocks: Vec<(u32, ContFn)> =
         all.iter().flat_map(|m| m.blocks.iter().copied()).collect();
     blocks.extend_from_slice(builtins);
-    blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
-    blocks.push((kernel32::SEH_AFTER_HANDLER, kernel32::seh_after_handler));
-    blocks.push((kernel32::SEH_NESTED_HANDLER, kernel32::seh_nested_handler));
-    // msvcrt's C++ exception handling: a catch block's return, its nested-exception frame's
-    // handler, and type_info's vector deleting destructor (msvcrt/cxx_eh.rs, rtti.rs).
-    blocks.push((
-        crate::msvcrt::CXX_AFTER_CATCH,
-        crate::msvcrt::cxx_after_catch,
-    ));
-    blocks.push((
-        crate::msvcrt::CXX_CATCH_NESTED_HANDLER,
-        crate::msvcrt::cxx_catch_nested_handler,
-    ));
-    blocks.push((
-        crate::msvcrt::TYPE_INFO_VECTOR_DTOR,
-        crate::msvcrt::type_info_vector_dtor,
-    ));
-    blocks.sort_by_key(|(a, _)| *a);
-    blocks.dedup_by_key(|(a, _)| *a);
+    // The builtins at reserved addresses (return_from_x86, SEH and C++ EH handlers...):
+    // reserved.rs, shared with lib.rs load_bits.
+    let blocks = crate::reserved::with_reserved(blocks);
     let mut funcs: Vec<(u32, FuncFn)> = all.iter().flat_map(|m| m.funcs.iter().copied()).collect();
     funcs.sort_by_key(|(a, _)| *a);
     funcs.dedup_by_key(|(a, _)| *a);
@@ -646,9 +571,7 @@ pub fn run(
     *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
-        lock.objects
-            .add(kernel32::Object::thread(1, false))
-            .to_raw(),
+        lock.objects.add(kernel32::first_thread_object(1)).to_raw(),
         1,
         memory,
         blocks,
@@ -658,8 +581,9 @@ pub fn run(
     crate::stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
-        crate::gil::yield_now();
+        crate::gil::spin();
     });
+    crate::gil::install();
     runtime::interrupt::set_max_depth(max_call_depth());
     // The page reports how much of the guest memory the program uses (telemetry).
     host::host().guest_top(&runtime::GUEST_TOP);
@@ -700,6 +624,11 @@ pub fn run(
     #[cfg(target_os = "linux")]
     if crate::ucdiff::active() {
         crate::ucdiff::run(&mut ctx);
+    }
+    // THESEUS_REPLAY: run a hot-path replay corpus instead of the program (replay.rs).
+    #[cfg(target_os = "linux")]
+    if crate::replay::active() {
+        crate::replay::run_corpus(&mut ctx);
     }
 
     // The exe's own imports load before it runs, as the Windows loader would do; one that

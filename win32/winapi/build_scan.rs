@@ -1,0 +1,274 @@
+// winapi's builtin scanner (EXPORT_KINDS, BUILTIN_TABLE), `include!`d by win32/winapi/build.rs over
+// the core's src and by win32/winapi_facade/build.rs over every winapi crate's (deusex-web
+// traces/winsplit/DESIGN.md). The including file imports std::path::{Path, PathBuf}.
+
+/// OUT_DIR/export_kinds.rs: `EXPORT_KINDS`, every builtin of winapi as "dll::func" (as
+/// tools/winapi_have.py names them: the top-level file or directory under src/, then the
+/// function, with a COM interface's methods, in a top-level `pub mod <Interface> {` of their
+/// file, as "dll::Interface::Method"), with what its body is: the `<func>_STUB` constant
+/// `#[win32_derive::dllexport]` emits beside the function (win32-derive's stub_kind), so the
+/// macro classifies and this only enumerates. A path this gets wrong fails winapi's build.
+/// Hand-written builtins (`pub fn <func>_stdcall(ctx: &mut Context) -> Cont`) count as
+/// implemented. Sorted by name.
+fn export_kinds(srcs: &[PathBuf]) {
+    let (out, table) = export_tables(srcs);
+    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("export_kinds.rs");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
+        std::fs::write(&path, out).unwrap();
+    }
+    let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("builtin_table.rs");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(table.as_str()) {
+        std::fs::write(&path, table).unwrap();
+    }
+}
+
+/// export_kinds's two files (export_kinds.rs, builtin_table.rs) over `srcs`, as text: the keys of
+/// every root merged and sorted, a key defined under two roots a panic.
+fn export_tables(srcs: &[PathBuf]) -> (String, String) {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    // Each source root's top-level files and directories (the core's src, then the split-out
+    // crates': their modules are winapi's, under the facade).
+    let mut tops: Vec<(usize, PathBuf)> = Vec::new();
+    for (root, src) in srcs.iter().enumerate() {
+        let mut t: Vec<_> = std::fs::read_dir(src)
+            .unwrap()
+            .map(|e| (root, e.unwrap().path()))
+            .collect();
+        t.sort();
+        tops.extend(t);
+    }
+    // A module (a top-level .rs file, or a directory with a mod.rs; lib.rs is each crate's root,
+    // not a module) under two roots would be two crates' `winapi::<name>`, of which the facade
+    // re-exports one. A unit-test file (tests.rs, *_tests.rs, #[path]-included by its module) or a
+    // data directory is no `winapi::<name>`: two crates may each have one of a name.
+    let mut module_root: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (root, top) in &tops {
+        let name = top.file_stem().unwrap().to_str().unwrap().to_string();
+        let module = if top.is_dir() {
+            top.join("mod.rs").is_file()
+        } else {
+            top.extension().is_some_and(|e| e == "rs")
+        };
+        if !module || name == "lib" || name == "tests" || name.ends_with("_tests") {
+            continue;
+        }
+        if let Some(&r) = module_root.get(&name) {
+            if r != *root {
+                panic!(
+                    "module {name} is defined under both {} and {}: one crate per module",
+                    srcs[r].display(),
+                    srcs[*root].display()
+                );
+            }
+        }
+        module_root.insert(name, *root);
+    }
+    // The root each key came from: a key twice in one root is one builtin (cfg-paired
+    // definitions); in two roots it is two crates defining the same builtin, and the table would
+    // keep one of them silently.
+    let mut root_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (root, top) in tops {
+        let name = top.file_stem().unwrap().to_str().unwrap().to_string();
+        let mut files = Vec::new();
+        if top.is_dir() {
+            rs_files(&top, &mut files);
+        } else if top.extension().is_some_and(|e| e == "rs") {
+            files.push(top.clone());
+        }
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (iface, func, derived) in builtins_in(&text) {
+                let (key, path) = match &iface {
+                    Some(i) => (
+                        format!("{name}::{i}::{func}"),
+                        format!("{name}::{i}::{func}"),
+                    ),
+                    None => (format!("{name}::{func}"), format!("{name}::{func}")),
+                };
+                let value = if derived {
+                    format!("crate::{path}_STUB")
+                } else {
+                    "0".to_string()
+                };
+                if let Some(&r) = root_of.get(&key) {
+                    if r != root {
+                        panic!(
+                            "builtin {key} is defined under both {} and {}: one crate per builtin",
+                            srcs[r].display(),
+                            srcs[root].display()
+                        );
+                    }
+                }
+                root_of.insert(key.clone(), root);
+                entries.push((key, value));
+            }
+        }
+    }
+    entries.sort();
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let mut out = String::from(
+        "// Generated by winapi's build.rs (export_kinds).\n\
+         /// Every builtin (\"dll::func\"), sorted, with its stub kind (`stub_kind`).\n\
+         pub const EXPORT_KINDS: &[(&str, u8)] = &[\n",
+    );
+    for (key, value) in &entries {
+        out.push_str(&format!("    ({key:?}, {value}),\n"));
+    }
+    out.push_str("];\n");
+
+    // The same builtins with their 32-bit entries (feature builtin-table): for a host that
+    // resolves a program's imports at run time instead of through tc (win32/pe-interp). The
+    // name is the function's path in winapi, as tc's generated code calls it.
+    let mut table = String::from(
+        "// Generated by winapi's build.rs (export_kinds).\n\
+         /// Every builtin (\"dll::func\"), sorted, with its stdcall entry (feature builtin-table).\n\
+         pub const BUILTIN_TABLE: &[(&str, runtime::ContFn)] = &[\n",
+    );
+    for (key, _) in &entries {
+        table.push_str(&format!(
+            "    ({key:?}, crate::{key}_stdcall as runtime::ContFn),\n"
+        ));
+    }
+    table.push_str("];\n");
+    (out, table)
+}
+
+fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    v.sort();
+    for p in v {
+        if p.is_dir() {
+            rs_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// The builtins defined in a source file: (interface module, function, whether through
+/// `#[win32_derive::dllexport]`). The same patterns as tools/winapi_have.py.
+fn builtins_in(text: &str) -> Vec<(Option<String>, String, bool)> {
+    let b = text.as_bytes();
+    // Top-level inline modules (`pub mod X {` at the start of a line): COM interfaces.
+    let mut mods: Vec<(usize, usize, String)> = Vec::new();
+    let mut at = 0;
+    while let Some(k) = text[at..].find("\npub mod ") {
+        let start = at + k + "\npub mod ".len();
+        at = start;
+        let ident: String = text[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !text[start + ident.len()..].starts_with(" {") {
+            continue;
+        }
+        let open = start + ident.len() + 2;
+        mods.push((open, matching_brace(b, open), ident));
+    }
+    let iface_at = |pos: usize| {
+        mods.iter()
+            .find(|(s, e, _)| (*s..*e).contains(&pos))
+            .map(|(_, _, n)| n.clone())
+    };
+    let mut found = Vec::new();
+    const ATTR: &str = "#[win32_derive::dllexport";
+    let mut at = 0;
+    while let Some(k) = text[at..].find(ATTR) {
+        let pos = at + k;
+        at = pos + ATTR.len();
+        let Some(close) = text[at..].find(']') else {
+            break;
+        };
+        let mut i = at + close + 1;
+        // Further attributes, comments and whitespace, then `pub [unsafe] fn <name>` (a doc
+        // comment between the attribute and the function must not hide the builtin).
+        loop {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if text[i..].starts_with("//") {
+                i += text[i..].find('\n').unwrap_or(text.len() - i);
+            } else if text[i..].starts_with("#[") {
+                match text[i..].find(']') {
+                    Some(c) => i += c + 1,
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        let mut rest = &text[i..];
+        let Some(r) = rest.strip_prefix("pub ") else {
+            continue;
+        };
+        rest = r.strip_prefix("unsafe ").unwrap_or(r);
+        let Some(r) = rest.strip_prefix("fn ") else {
+            continue;
+        };
+        let name: String = r
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        found.push((iface_at(pos), name, true));
+    }
+    // Hand-written builtins.
+    const HAND: &str = "(ctx: &mut Context) -> Cont";
+    let mut at = 0;
+    while let Some(k) = text[at..].find("pub fn ") {
+        let start = at + k + "pub fn ".len();
+        at = start;
+        let name: String = text[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if let Some(func) = name.strip_suffix("_stdcall") {
+            // A `pub fn *_stdcall` spelled any other way would be left out of the builtin
+            // table without a word (issue 0581: `-> runtime::Cont` kept _CxxThrowException
+            // unbound): refuse to build instead.
+            assert!(
+                text[start + name.len()..].starts_with(HAND),
+                "winapi build.rs: hand-written builtin `{name}` must be declared exactly \
+                 `pub fn {name}(ctx: &mut Context) -> Cont` to be listed (issue 0581)"
+            );
+            found.push((None, func.to_string(), false));
+        }
+    }
+    found
+}
+
+/// The index after the `}` closing the brace before `open` (skipping strings, character
+/// literals of braces and line comments).
+fn matching_brace(b: &[u8], open: usize) -> usize {
+    let mut depth = 1;
+    let mut i = open;
+    while i < b.len() && depth > 0 {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' if matches!(b.get(i + 1), Some(b'{' | b'}')) && b.get(i + 2) == Some(&b'\'') => {
+                i += 2;
+            }
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}

@@ -1,0 +1,4 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AC50000: builtin
+freopen(stdout) ok=1 fileno=1
+_msize(NULL) next

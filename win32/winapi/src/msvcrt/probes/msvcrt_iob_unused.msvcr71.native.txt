@@ -1,0 +1,11 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_iob_unused.msvcr71\\msvcr71.dll" at 7C340000: native (Microsoft 7.10.3052.4, sha256 8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe)
+unused fgetc=-1 errno=0 flag=0
+unused fread=0 errno=0 flag=0
+unused fseek=-1 errno=22
+unused ftell=0 errno=0
+unused fputc=-1 errno=0 flag=20
+fopen file>2=1
+after fclose file=3 flag=0
+_chsize(99, -1)=-1 errno=9
+done

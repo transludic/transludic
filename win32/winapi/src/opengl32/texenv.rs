@@ -7,6 +7,7 @@
 //!
 //! Also glGetTexLevelParameter*, the texture images' state (6.1.3, table 6.15; front.rs
 //! tex_level_parameter).
+// provenance: other-MIT src/mesa/main/texenv.c (the functions marked below; the rest from the GL 1.1 spec 3.8.5, table 3.11)
 
 use super::front;
 use super::list;
@@ -57,17 +58,20 @@ impl TexEnv {
 
 /// Table 2.6, GLint: (2c + 1) / (2^32 - 2) (Mesa: main/macros.h INT_TO_FLOAT, as glTexEnviv
 /// converts GL_TEXTURE_ENV_COLOR).
+// provenance: other-MIT src/mesa/main/macros.h INT_TO_FLOAT
 fn int_to_float(c: i32) -> f32 {
     ((2. * c as f64 + 1.) / 4294967294.) as f32
 }
 
 /// 6.1.2: a color component returned as an integer (Mesa: main/macros.h FLOAT_TO_INT).
+// provenance: other-MIT src/mesa/main/macros.h FLOAT_TO_INT
 fn float_to_int(x: f32) -> i32 {
     (2147483647.0 * x as f64) as i32
 }
 
 /// glTexEnvfv's work, with the values as Mesa passes them on (a scalar form's value first,
 /// the rest 0).
+// provenance: other-MIT src/mesa/main/texenv.c _mesa_texenvfv_indexed set_env_mode set_env_color
 fn set(target: u32, pname: u32, p: [f32; 4]) {
     if target != GL_TEXTURE_ENV {
         // GL_TEXTURE_FILTER_CONTROL_EXT (EXT_texture_lod_bias) and GL_POINT_SPRITE are
@@ -189,6 +193,7 @@ enum Value {
     Color([f32; 4]),
 }
 
+// provenance: other-MIT src/mesa/main/texenv.c _mesa_GetTexEnvfv
 fn get(target: u32, pname: u32) -> Option<Value> {
     if !list::outside_begin_end() {
         return None;

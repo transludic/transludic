@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::flat::dpmi::{CALLBACKS, callback_address, int31};
-use crate::flat::{DEFAULT_HANDLER, SEL_CODE};
+use crate::flat::{DEFAULT_EXCEPTION, SEL_CODE};
 
 fn call(c: &mut Context, ax: u16) {
     c.cpu.regs.set_ax(ax);
@@ -229,7 +229,7 @@ fn int31_0202_0203_0204_0205_pm_vectors() {
         assert!(!cf(&c));
         assert_eq!(
             (c.cpu.regs.get_cx(), c.cpu.regs.edx),
-            (SEL_CODE, DEFAULT_HANDLER)
+            (SEL_CODE, DEFAULT_EXCEPTION)
         );
         call(&mut c, 0x0203);
         assert!(!cf(&c));
@@ -511,5 +511,102 @@ fn int31_0a00_0e00_0e01() {
         assert_eq!(c.cpu.regs.get_ax(), 0x0045);
         call(&mut c, 0x0e01);
         assert!(!cf(&c));
+    });
+}
+
+/// A DOS/4G-style client sizing a pool from 0500h (issue 1860: the Earthworm Jim demo, replayed):
+/// after its 0x8000 and 0x65e000 blocks it reads 0500h (RBIL INT 31/AX=0500h: 00h the largest
+/// free block in bytes, 14h the free pages, 18h the total), keeps 512 KB of the largest block
+/// and asks for the rest as 64 KB blocks that each cost 0x11000; its C heap's later 0x8000
+/// block must still fit. The default 16 MB machine (its pool: 15 MB less the image) leaves that
+/// reserve; a 48 MB pool
+/// (a 64 MB guest's heap, the old default) doesn't, and the game stopped ("ABNORMAL
+/// TERMINATION"). The fields agree with the cap: free pages cover the largest block, the total
+/// fits under the machine's memory.
+#[test]
+fn int31_0500_sized_pool_keeps_its_reserve() {
+    fn replay(end: u32) -> (u32, bool) {
+        let mut c = ctx();
+        state().heap = crate::flat::dpmi::Arena::new(crate::flat::HEAP_START, end, 0x1000, 0);
+        let alloc = |c: &mut Context, size: u32| -> bool {
+            c.cpu.regs.set_bx((size >> 16) as u16);
+            c.cpu.regs.set_cx(size as u16);
+            call(c, 0x0501);
+            !cf(c)
+        };
+        assert!(alloc(&mut c, 0x1000) && alloc(&mut c, 0x8000) && alloc(&mut c, 0x65e000));
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x0500);
+        let largest = c.memory.read::<u32>(0x2000);
+        let free_pages = c.memory.read::<u32>(0x2014);
+        let total_pages = c.memory.read::<u32>(0x2018);
+        assert!(
+            free_pages * 4096 >= largest,
+            "free pages cover the largest block"
+        );
+        assert!(
+            crate::flat::HEAP_START + total_pages * 4096 <= end,
+            "the total fits under the machine's memory"
+        );
+        let blocks = largest.saturating_sub(0x8_0000) / 0x1_0000;
+        let failed = (0..blocks).filter(|_| !alloc(&mut c, 0x11000)).count() as u32;
+        let later = alloc(&mut c, 0x8000);
+        (failed, later)
+    }
+    run(|| {
+        let start = crate::flat::HEAP_START;
+        let end = crate::flat::pool_end(start, 0x48_4000, crate::flat::ram_mb(None), 0x380_0000);
+        assert_eq!(
+            end - start,
+            0xb7_c000,
+            "15 MB of extended memory less the image's 3.5 MB"
+        );
+        assert_eq!(
+            replay(end),
+            (0, true),
+            "a 16 MB machine: every block fits, the reserve holds"
+        );
+    });
+    run(|| {
+        let (failed, later) = replay(0x380_0000);
+        assert!(
+            failed > 0 && !later,
+            "48 MB: the blocks eat the reserve ({failed} failed)"
+        );
+    });
+}
+
+/// 0500h and CMOS describe one machine (issue 1860): on the default 16 MB machine with
+/// Earthworm Jim's image (to 0x484000), CMOS 17h/18h and 30h/31h say 15 MB of extended memory
+/// and 0500h's total pages (18h, 0Ch) are that less the image above 1 MB, all of it free and
+/// the largest block (00h) all of it, as a fresh DOS/4G host reports it.
+#[test]
+fn int31_0500_agrees_with_cmos() {
+    run(|| {
+        let mut c = ctx();
+        let start = crate::flat::HEAP_START;
+        let image_top = 0x48_4000;
+        let end =
+            crate::flat::pool_end(start, image_top, crate::flat::machine_ram_mb(), 0x380_0000);
+        state().heap = crate::flat::dpmi::Arena::new(start, end, 0x1000, 0);
+        let cmos = |c: &mut Context, i: u8| {
+            crate::flat::hw::port_out(c, 0x70, 8, i as u32);
+            crate::flat::hw::port_in(c, 0x71, 8)
+        };
+        let ext_kb = cmos(&mut c, 0x17) | cmos(&mut c, 0x18) << 8;
+        assert_eq!(ext_kb, cmos(&mut c, 0x30) | cmos(&mut c, 0x31) << 8);
+        assert_eq!(ext_kb, 15 * 1024, "the default machine: 16 MB");
+        c.cpu.regs.edi = 0x2000;
+        call(&mut c, 0x0500);
+        let field = |c: &Context, off: u32| c.memory.read::<u32>(0x2000 + off);
+        let image_kb = (image_top - 0x10_0000) / 1024;
+        assert_eq!(
+            field(&c, 0x18) * 4,
+            ext_kb - image_kb,
+            "total = CMOS less the image"
+        );
+        assert_eq!(field(&c, 0x0c), field(&c, 0x18));
+        assert_eq!(field(&c, 0x14), field(&c, 0x18), "all of it free");
+        assert_eq!(field(&c, 0x00), field(&c, 0x18) * 4096, "one block");
     });
 }
