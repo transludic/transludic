@@ -272,6 +272,8 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
 mod export_kinds_tests {
     use std::path::{Path, PathBuf};
 
+    include!("../leaves.rs");
+
     /// Every winapi crate's src: win32/winapi/src and each win32/winapi_*/src, found on disk
     /// (convert/winapi_roots.py's list), not taken from build.rs: a crate that build.rs doesn't
     /// scan goes red below too.
@@ -358,22 +360,44 @@ mod export_kinds_tests {
     #[test]
     fn every_dllexport_is_listed() {
         let roots = roots();
-        assert!(
-            roots.iter().any(|r| r.ends_with("winapi/src"))
-                && roots.iter().any(|r| r.ends_with("winapi_d3dx9/src")),
-            "{roots:?}"
+        // build.rs scans the core and LEAF_CRATES: every winapi crate on disk but this one.
+        let mut on_disk: Vec<String> = roots
+            .iter()
+            .map(|r| {
+                r.parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .filter(|n| n != "winapi_facade")
+            .collect();
+        on_disk.sort();
+        let mut scanned: Vec<String> = std::iter::once("winapi")
+            .chain(LEAF_CRATES.iter().copied())
+            .map(String::from)
+            .collect();
+        scanned.sort();
+        assert_eq!(
+            on_disk, scanned,
+            "win32/winapi_* crates on disk vs leaves.rs's LEAF_CRATES (build.rs scans only those)"
         );
         let kinds: Vec<&str> = super::EXPORT_KINDS.iter().map(|(k, _)| *k).collect();
         let table: Vec<&str> = super::BUILTIN_TABLE.iter().map(|(k, _)| *k).collect();
         for keys in [&kinds, &table] {
             let (missing, seen) = unlisted(&roots, keys);
             for (r, n) in &seen {
+                // A split-out crate holds DLLs, so at least one builtin; the facade none.
                 let floor = if r.ends_with("winapi/src") {
                     500
                 } else if r.ends_with("winapi_d3dx9/src") {
                     300
-                } else {
+                } else if r.ends_with("winapi_facade/src") {
                     0
+                } else {
+                    1
                 };
                 assert!(
                     *n >= floor,
@@ -405,6 +429,93 @@ mod export_kinds_tests {
                 && missing[0].ends_with(" D3DXCreateEffect"),
             "{missing:#?}"
         );
+    }
+}
+
+// build.rs's scanner over several source roots, on fixture trees: the core's and N split-out
+// crates' keys merged into one sorted table, a builtin under two roots refused.
+#[cfg(test)]
+#[allow(dead_code)]
+mod build_scan_tests {
+    use std::path::{Path, PathBuf};
+
+    include!("../../winapi/build_scan.rs");
+
+    /// A fresh fixture tree under the target's temp dir: `roots` of (crate dir, [(file under src,
+    /// contents)]); returns each crate's src.
+    fn fixture(name: &str, roots: &[(&str, &[(&str, &str)])]) -> Vec<PathBuf> {
+        let base = std::env::temp_dir().join(format!("build_scan_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        roots
+            .iter()
+            .map(|(dir, files)| {
+                let src = base.join(dir).join("src");
+                for (f, text) in files.iter() {
+                    let p = src.join(f);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(p, text).unwrap();
+                }
+                src
+            })
+            .collect()
+    }
+
+    fn export(func: &str) -> String {
+        format!(
+            "{}]\npub fn {func}() {{}}\n",
+            concat!("#[win32_derive::", "dllexport")
+        )
+    }
+
+    #[test]
+    fn three_roots_merge_sorted() {
+        let (a, b, c, d) = (
+            export("Zeta"),
+            export("Alpha"),
+            export("Mid"),
+            export("Beta"),
+        );
+        let srcs = fixture(
+            "merge",
+            &[
+                ("winapi", &[("zdll.rs", &a), ("lib.rs", "")]),
+                ("winapi_one", &[("adll/mod.rs", &b), ("lib.rs", "")]),
+                ("winapi_two", &[("mdll.rs", &c), ("adll2.rs", &d)]),
+            ],
+        );
+        let (kinds, table) = export_tables(&srcs);
+        let keys: Vec<&str> = kinds
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("(\""))
+            .map(|l| &l[..l.find('"').unwrap()])
+            .collect();
+        assert_eq!(
+            keys,
+            ["adll2::Beta", "adll::Alpha", "mdll::Mid", "zdll::Zeta"]
+        );
+        assert!(
+            kinds.contains("(\"adll::Alpha\", crate::adll::Alpha_STUB)"),
+            "{kinds}"
+        );
+        assert!(
+            table.contains("(\"mdll::Mid\", crate::mdll::Mid_stdcall as runtime::ContFn)"),
+            "{table}"
+        );
+        assert_eq!(table.lines().filter(|l| l.contains("_stdcall")).count(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "defined under both")]
+    fn a_builtin_in_two_roots_is_refused() {
+        let a = export("Same");
+        let srcs = fixture(
+            "dup",
+            &[
+                ("winapi", &[("dll.rs", &a)]),
+                ("winapi_one", &[("dll.rs", &a)]),
+            ],
+        );
+        export_tables(&srcs);
     }
 }
 

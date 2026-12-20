@@ -4,12 +4,20 @@
 use std::path::{Path, PathBuf};
 
 include!("../winapi/build_scan.rs");
+include!("leaves.rs");
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let win32 = manifest.parent().unwrap();
-    let srcs = [win32.join("winapi/src"), win32.join("winapi_d3dx9/src")];
+    // The core's src first, then each split-out crate's, in LEAF_CRATES order. An explicit list,
+    // not every win32/winapi_* on disk: rerun-if-changed on win32/ itself would rerun this for
+    // any file below it.
+    let srcs: Vec<PathBuf> = std::iter::once("winapi")
+        .chain(LEAF_CRATES.iter().copied())
+        .map(|c| win32.join(c).join("src"))
+        .collect();
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=leaves.rs");
     println!(
         "cargo:rerun-if-changed={}",
         win32.join("winapi/build_scan.rs").display()
