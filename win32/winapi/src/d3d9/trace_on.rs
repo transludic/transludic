@@ -4,8 +4,9 @@
 //! (8 when not given). For an event whose frame moves between runs but that opens a file of its
 //! own, e.g. Crysis's death view (issue 2170: `death_00`, frame ~5488 in one run, ~300 frames
 //! off in the next): pair it with THESEUS_D3D9_RTDUMP=<dir> (+ THESEUS_D3D9_RTDUMP_ALL=1) for
-//! the targets of those frames. kernel32's CreateFileA/W call `opened` (one line in
-//! create_file_with_attributes); the frame count comes from super::trace_frame.
+//! the targets of those frames. kernel32's create_file, under CreateFileA/W, CreateFile2,
+//! OpenFile/_lopen and the overlapped opens, calls `opened` (one line); the frame count comes
+//! from super::trace_frame.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +56,7 @@ pub(super) fn arm_end(spec: &(String, u64), path: &str, frame: u64) -> Option<u6
         .then(|| frame.saturating_add(spec.1).saturating_add(1))
 }
 
-/// The program opened `path` (CreateFileA/W, whether or not the open succeeds): arm the
+/// The program opened `path` (kernel32 create_file, whether or not the open succeeds): arm the
 /// trace if it matches THESEUS_D3D9_TRACE_ON. A later match extends the window.
 pub fn opened(path: &str) {
     let Some(spec) = spec() else {
