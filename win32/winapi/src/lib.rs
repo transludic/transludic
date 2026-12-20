@@ -112,6 +112,8 @@ pub mod oleaut32;
 pub mod opengl32;
 pub mod opengl32_core;
 pub mod opengl32_ext;
+#[cfg(all(test, unix))]
+mod own_process_status_tests;
 pub mod pace;
 pub mod pdh;
 mod point;
@@ -761,19 +763,89 @@ pub mod test_util {
 
     /// in_own_process, returning the child's output (stdout then stderr; empty in the child).
     pub fn in_own_process_output(test: &str, f: impl FnOnce()) -> String {
-        let Some(out) = own_process(test, None, f) else {
+        let Some((out, elapsed)) = own_process_timed(test, None, f) else {
             return String::new();
         };
+        let result = own_process_result(test, &out, elapsed);
+        assert!(
+            result.is_ok(),
+            "{}",
+            result.as_ref().err().map_or("", String::as_str)
+        );
+        result.unwrap_or_default()
+    }
+
+    /// own_process, with how long the child took (None in the child).
+    pub(crate) fn own_process_timed(
+        test: &str,
+        timeout: Option<u64>,
+        f: impl FnOnce(),
+    ) -> Option<(std::process::Output, std::time::Duration)> {
+        let start = std::time::Instant::now();
+        let out = own_process(test, timeout, f)?;
+        Some((out, start.elapsed()))
+    }
+
+    /// A finished own-process child's output (stdout then stderr) if it passed, else the
+    /// failure message: how the child ended and when, then its output (issue 2311: 35 children
+    /// went silent with no panic or watchdog line, and the bare assert hid whether a signal
+    /// ended them).
+    pub(crate) fn own_process_result(
+        test: &str,
+        out: &std::process::Output,
+        elapsed: std::time::Duration,
+    ) -> Result<String, String> {
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(
-            out.status.success() && text.contains("1 passed"),
-            "{test}, in its own process:\n{text}"
-        );
-        text
+        let passed = text.contains("1 passed");
+        if out.status.success() && passed {
+            return Ok(text);
+        }
+        Err(format!(
+            "{test}, in its own process: {} after {:.1} s\n{text}",
+            own_process_ending(&out.status, passed),
+            elapsed.as_secs_f64()
+        ))
+    }
+
+    /// How an own-process child ended, for a failure message: its exit code, or the signal
+    /// that ended it (by name for the ones the watchdog, the kernel's limits and the OOM killer
+    /// send), and whether it dumped core.
+    pub(crate) fn own_process_ending(status: &std::process::ExitStatus, passed: bool) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig) = status.signal() {
+                let name = match sig {
+                    libc::SIGKILL => "SIGKILL",
+                    libc::SIGABRT => "SIGABRT",
+                    libc::SIGALRM => "SIGALRM",
+                    libc::SIGXCPU => "SIGXCPU",
+                    libc::SIGSEGV => "SIGSEGV",
+                    libc::SIGBUS => "SIGBUS",
+                    libc::SIGILL => "SIGILL",
+                    libc::SIGFPE => "SIGFPE",
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGPIPE => "SIGPIPE",
+                    libc::SIGTRAP => "SIGTRAP",
+                    _ => "?",
+                };
+                let core = if status.core_dumped() {
+                    ", core dumped"
+                } else {
+                    ""
+                };
+                return format!("killed by signal {sig} ({name}{core})");
+            }
+        }
+        match status.code() {
+            Some(0) if !passed => "exited 0 without \"1 passed\"".to_string(),
+            Some(code) => format!("exited with code {code}"),
+            None => format!("ended with status {status}"),
+        }
     }
 
     const OWN_PROCESS_VAR: &str = "THESEUS_OWN_PROCESS_TEST";
