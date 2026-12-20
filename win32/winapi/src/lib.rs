@@ -542,9 +542,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     *kernel32::mappings() = mappings;
     let mut ctx = Context::new(
         CPU::default(),
-        lock.objects
-            .add(kernel32::Object::thread(1, false))
-            .to_raw(),
+        lock.objects.add(kernel32::first_thread_object(1)).to_raw(),
         1,
         memory,
         // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
