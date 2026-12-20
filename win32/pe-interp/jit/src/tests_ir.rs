@@ -51,7 +51,7 @@ fn llc(ll: &str, name: &str) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn both(r: &Region, name: &str) {
+pub(crate) fn both(r: &Region, name: &str) {
     verify(r).unwrap_or_else(|e| panic!("{name}: {e}"));
     for log_stores in [false, true] {
         let bytes = wasm::emit_module(
@@ -72,7 +72,7 @@ fn both(r: &Region, name: &str) {
 
 /// A one-block region: params, then `body` (given the params' values), then an exit with pc
 /// `pc` and the state `state` (defaults to the params).
-fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
+pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
     let mut ops: Vec<Op> = (0..NP as u32).map(Op::Param).collect();
     let pc = body(&mut ops);
     let state = std::array::from_fn(|k| k as V);
@@ -93,7 +93,7 @@ fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
     }
 }
 
-fn push(ops: &mut Vec<Op>, op: Op) -> V {
+pub(crate) fn push(ops: &mut Vec<Op>, op: Op) -> V {
     ops.push(op);
     (ops.len() - 1) as V
 }

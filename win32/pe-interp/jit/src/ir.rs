@@ -146,6 +146,8 @@ pub enum Op {
     Select(V, V, V),
     /// The x87 register stack in the state struct (`X87`).
     X87(X87),
+    /// Scalar SSE2 doubles in the state struct's XMM registers (`Sd`).
+    Sd(Sd),
     /// Guest memory at a guest address, 1, 2 or 4 bytes.
     Load {
         size: u8,
@@ -235,6 +237,66 @@ pub enum X87 {
     /// if equal, 0 if greater, C3|C2|C0 (0x4500) if unordered. The front end stores it in
     /// S_FCC.
     Com(FSrc),
+    /// st(0) = op st(0) (fchs, fabs, fsqrt), as the interpreter's (runtime interp_isa.rs fpu):
+    /// fchs flips and fabs clears the sign bit of the double's bits (a NaN too); fsqrt is the
+    /// f64 square root with x86's NaN (Intel SDM vol. 1 table 4-7: a NaN operand comes back
+    /// quiet, a negative non-zero one gives the default NaN 0xfff8_0000_0000_0000; -0 stays -0).
+    /// The condition codes are left as they are.
+    Un(FUn),
+}
+
+/// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
+/// front end reloads lanes it holds after one), as the interpreter's (runtime interp_isa.rs sse:
+/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sd {
+    /// xmm(d)'s low double = op(it, the source); its high 64 bits are untouched. Add/Sub/Mul/
+    /// Div: a NaN result takes x86's bits (Intel SDM vol. 1 table 4-7, as X87::Arith): the
+    /// destination quiet if it is a NaN, else the source quiet, else the default NaN
+    /// 0xfff8_0000_0000_0000. Min/Max: d < s ? d : s / d > s ? d : s (so the source when either
+    /// is a NaN or both are zeros: SDM vol. 2B MINSD, MAXSD). Sqrt: the source's square root, a
+    /// NaN quiet, the default NaN for a negative non-zero. Mov: the source as is.
+    Arith(SdOp, u32, SdSrc),
+    /// The value: ucomisd/comisd's flags bits comparing xmm(d)'s low double with the source,
+    /// as runtime sse.rs ucomi: ZF|PF|CF (0x45) unordered, CF (1) less, ZF (0x40) equal, 0
+    /// greater. The front end merges them into the flags word, OF and SF cleared.
+    Cmp(u32, SdSrc),
+    /// The value: the source rounded to an i32, to nearest (ties to even) when `true`, else
+    /// toward zero; the "integer indefinite" 0x8000_0000 when that is out of range or NaN
+    /// (runtime sse.rs cvt_i32: cvtsd2si, cvttsd2si).
+    ToI32(SdSrc, bool),
+}
+
+/// Sd::Arith's operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+    Sqrt,
+    Mov,
+}
+
+/// An Sd op's source double.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdSrc {
+    /// xmm(k)'s low 64 bits.
+    Xmm(u32),
+    /// A double's low and high halves, as they are in memory.
+    Mem(V, V),
+    /// The signed 32-bit integer, converted (exact: cvtsi2sd).
+    I32(V),
+}
+
+/// X87::Un's operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FUn {
+    Chs,
+    Abs,
+    Sqrt,
 }
 
 /// X87::Arith's operation: fadd, fsub, fsubr, fmul, fdiv, fdivr (and their popping forms).
@@ -359,6 +421,11 @@ pub fn verify(r: &Region) -> Result<(), String> {
             FSrc::F32(x) => ok_v(x, at),
             FSrc::F64(x, y) => ok_v(x, at) && ok_v(y, at),
         };
+        let sdsrc_ok = |src: SdSrc, at: usize| match src {
+            SdSrc::Xmm(k) => k < 8,
+            SdSrc::I32(x) => ok_v(x, at),
+            SdSrc::Mem(x, y) => ok_v(x, at) && ok_v(y, at),
+        };
         let ok_t = |t: &Target, at: usize| match t {
             Target::Block(e) => {
                 e.to < nb
@@ -384,8 +451,11 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::X87(X87::PushSt(k) | X87::SetSt(k) | X87::Xch(k)) => *k < 8,
                 Op::X87(X87::Arith(_, d, src)) => *d < 8 && fsrc_ok(*src, i),
                 Op::X87(X87::Com(src)) => fsrc_ok(*src, i),
+                Op::Sd(Sd::Arith(_, d, src) | Sd::Cmp(d, src)) => *d < 8 && sdsrc_ok(*src, i),
+                Op::Sd(Sd::ToI32(src, _)) => sdsrc_ok(*src, i),
                 Op::X87(
                     X87::Pop
+                    | X87::Un(_)
                     | X87::St0F32
                     | X87::St0Lo
                     | X87::St0Hi

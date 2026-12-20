@@ -1193,6 +1193,136 @@ impl Fe<'_> {
     /// fadd ... fdivrp, fld, fst, fstp, fild, fist, fistp, fxch, fldcw, fnstcw): on the stack
     /// and the control word in the state struct (`ir::X87`, `S_FCW`). A double or an i64 moves
     /// as two 4-byte halves.
+    /// The scalar SSE2 double forms `sd_code` admits, as the interpreter runs them (runtime
+    /// interp_isa.rs sse): the arithmetic, compares and conversions as ir::Sd ops on the state
+    /// struct, the 64- and 128-bit moves as lanes.
+    fn sd(&mut self, i: &Instruction, addr: Option<V>) {
+        use Code::*;
+        let xr = |r: Register| r as u32 - Register::XMM0 as u32;
+        let at = |s: &mut Self, off: u32| {
+            let a = addr.expect("memory operand");
+            if off == 0 {
+                a
+            } else {
+                s.binc(Bin::Add, a, off)
+            }
+        };
+        // Operand n's lane l (an XMM register's, or memory's dword l).
+        let lane = |s: &mut Self, n: u32, l: u32| {
+            if i.op_kind(n) == OpKind::Memory {
+                let a = at(s, l * 4);
+                s.load(4, false, a)
+            } else {
+                s.xget(xr(i.op_register(n)), l)
+            }
+        };
+        // Operand n as an Sd source.
+        let src = |s: &mut Self, n: u32| {
+            if i.op_kind(n) == OpKind::Memory {
+                let a0 = at(s, 0);
+                let lo = s.load(4, false, a0);
+                let a4 = at(s, 4);
+                let hi = s.load(4, false, a4);
+                SdSrc::Mem(lo, hi)
+            } else {
+                let k = xr(i.op_register(n));
+                s.xmm_used |= 1 << k;
+                SdSrc::Xmm(k)
+            }
+        };
+        let c = i.code();
+        match c {
+            // To memory: the low 64 bits (movsd, movlpd), the high ones (movhpd), all 128.
+            Movsd_xmmm64_xmm | Movlpd_m64_xmm | Movhpd_m64_xmm | Movapd_xmmm128_xmm
+            | Movupd_xmmm128_xmm
+                if i.op0_kind() == OpKind::Memory =>
+            {
+                let x = xr(i.op1_register());
+                let (from, n) = match c {
+                    Movhpd_m64_xmm => (2, 2),
+                    Movapd_xmmm128_xmm | Movupd_xmmm128_xmm => (0, 4),
+                    _ => (0, 2),
+                };
+                let vals: Vec<V> = (from..from + n).map(|l| self.xget(x, l)).collect();
+                for (k, &v) in vals.iter().enumerate() {
+                    let a = at(self, k as u32 * 4);
+                    self.store(4, a, v);
+                }
+            }
+            // movsd xmm, xmm: the low 64 bits, the rest kept; from memory: zero-extended.
+            Movsd_xmm_xmmm64 | Movsd_xmmm64_xmm => {
+                let d = xr(i.op0_register());
+                let v: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
+                for (l, &x) in v.iter().enumerate() {
+                    self.xset(d, l as u32, x);
+                }
+                if i.op1_kind() == OpKind::Memory {
+                    let z = self.c(0);
+                    self.xset(d, 2, z);
+                    self.xset(d, 3, z);
+                }
+            }
+            Movapd_xmm_xmmm128 | Movupd_xmm_xmmm128 | Movapd_xmmm128_xmm | Movupd_xmmm128_xmm => {
+                let d = xr(i.op0_register());
+                let v: Vec<V> = (0..4).map(|l| lane(self, 1, l)).collect();
+                for (l, &x) in v.iter().enumerate() {
+                    self.xset(d, l as u32, x);
+                }
+            }
+            // movlpd / movhpd xmm, m64: the low / high 64 bits from memory, the others kept.
+            Movlpd_xmm_m64 | Movhpd_xmm_m64 => {
+                let d = xr(i.op0_register());
+                let from = if c == Movhpd_xmm_m64 { 2 } else { 0 };
+                let v: Vec<V> = (0..2).map(|l| lane(self, 1, l)).collect();
+                for (l, &x) in v.iter().enumerate() {
+                    self.xset(d, from + l as u32, x);
+                }
+            }
+            Addsd_xmm_xmmm64 | Subsd_xmm_xmmm64 | Mulsd_xmm_xmmm64 | Divsd_xmm_xmmm64
+            | Minsd_xmm_xmmm64 | Maxsd_xmm_xmmm64 | Sqrtsd_xmm_xmmm64 | Cvtsi2sd_xmm_rm32 => {
+                let d = xr(i.op0_register());
+                let op = match c {
+                    Addsd_xmm_xmmm64 => SdOp::Add,
+                    Subsd_xmm_xmmm64 => SdOp::Sub,
+                    Mulsd_xmm_xmmm64 => SdOp::Mul,
+                    Divsd_xmm_xmmm64 => SdOp::Div,
+                    Minsd_xmm_xmmm64 => SdOp::Min,
+                    Maxsd_xmm_xmmm64 => SdOp::Max,
+                    Sqrtsd_xmm_xmmm64 => SdOp::Sqrt,
+                    _ => SdOp::Mov,
+                };
+                let s = if c == Cvtsi2sd_xmm_rm32 {
+                    SdSrc::I32(self.read(i, 1, 4, addr))
+                } else {
+                    src(self, 1)
+                };
+                self.xmm_used |= 1 << d;
+                self.emit(Op::Sd(Sd::Arith(op, d, s)));
+                // The state struct holds the new low lanes: reload them where used.
+                self.xmm[(d * 4) as usize] = None;
+                self.xmm[(d * 4 + 1) as usize] = None;
+            }
+            // ZF PF CF from the compare, OF SF cleared, the rest kept (runtime sse.rs ucomi).
+            Comisd_xmm_xmmm64 | Ucomisd_xmm_xmmm64 => {
+                let d = xr(i.op0_register());
+                let s = src(self, 1);
+                self.xmm_used |= 1 << d;
+                let v = self.emit(Op::Sd(Sd::Cmp(d, s)));
+                let f = self.cur_flags();
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                self.flags = Some(self.bin(Bin::Or, kept, v));
+                self.pending = None;
+                self.applied = false;
+            }
+            Cvttsd2si_r32_xmmm64 | Cvtsd2si_r32_xmmm64 => {
+                let s = src(self, 1);
+                let v = self.emit(Op::Sd(Sd::ToI32(s, c == Cvtsd2si_r32_xmmm64)));
+                self.set_reg(i.op0_register(), v);
+            }
+            _ => unreachable!("sd_code admits {c:?}"),
+        }
+    }
+
     fn x87(&mut self, i: &Instruction, addr: Option<V>) {
         use Code::*;
         self.xmm_used |= X87_USED;
@@ -1299,6 +1429,21 @@ impl Fe<'_> {
             }
             Fld_sti => {
                 self.emit(Op::X87(X87::PushSt(sti(0))));
+            }
+            // fldz, fld1: push +0.0 / 1.0 (runtime interp_isa.rs fpu: push(0.0), push(1.0)).
+            Fldz | Fld1 => {
+                let lo = self.c(0);
+                let hi = self.c(if c == Fld1 { 0x3ff0_0000 } else { 0 });
+                self.emit(Op::X87(X87::PushF64(lo, hi)));
+            }
+            Fchs => {
+                self.emit(Op::X87(X87::Un(FUn::Chs)));
+            }
+            Fabs => {
+                self.emit(Op::X87(X87::Un(FUn::Abs)));
+            }
+            Fsqrt => {
+                self.emit(Op::X87(X87::Un(FUn::Sqrt)));
             }
             Fst_m32fp | Fstp_m32fp => {
                 let v = self.emit(Op::X87(X87::St0F32));
@@ -1451,6 +1596,31 @@ impl Fe<'_> {
                 let v = self.cvtt(a);
                 self.set_reg(i.op0_register(), v);
             }
+            // The sign bits of the singles (lanes 0-3) or doubles (lanes 1, 3) as bits 0-3 / 0-1
+            // (runtime sse.rs movmskps, movmskpd).
+            Movmskps_r32_xmm | Movmskpd_r32_xmm => {
+                let lanes: &[u32] = if i.code() == Movmskps_r32_xmm {
+                    &[0, 1, 2, 3]
+                } else {
+                    &[1, 3]
+                };
+                let mut r = None;
+                for (b, &l) in lanes.iter().enumerate() {
+                    let x = get(self, 1, l);
+                    let s = self.binc(Bin::ShrU, x, 31);
+                    let s = if b == 0 {
+                        s
+                    } else {
+                        self.binc(Bin::Shl, s, b as u32)
+                    };
+                    r = Some(match r {
+                        None => s,
+                        Some(p) => self.bin(Bin::Or, p, s),
+                    });
+                }
+                let v = r.unwrap_or_else(|| self.c(0));
+                self.set_reg(i.op0_register(), v);
+            }
             c => {
                 // The packed forms: every lane of both operands read before the first write
                 // (the destination may be the source).
@@ -1553,6 +1723,97 @@ impl Fe<'_> {
                 let hi = f.binc(Bin::Shl, hi, 16);
                 f.bin(Bin::Or, hi, lo)
             }),
+            // andps/andpd/andnps/andnpd/orps/orpd/xorps/xorpd are pand/pandn/por/pxor on the
+            // bits (runtime interp_isa.rs: one arm); pandn is !d & s.
+            Andps_xmm_xmmm128 | Andpd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::And, a, b)),
+            Orps_xmm_xmmm128 | Orpd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Or, a, b)),
+            Xorps_xmm_xmmm128 | Xorpd_xmm_xmmm128 => each(self, &|f, a, b| f.bin(Bin::Xor, a, b)),
+            Pandn_mm_mmm64 | Pandn_xmm_xmmm128 | Andnps_xmm_xmmm128 | Andnpd_xmm_xmmm128 => {
+                each(self, &|f, a, b| {
+                    let na = f.binc(Bin::Xor, a, u32::MAX);
+                    f.bin(Bin::And, na, b)
+                })
+            }
+            // Words, low 16 bits of the product (pmullw), or the high 16 of the signed
+            // (pmulhw) or unsigned (pmulhuw) one (SDM vol. 2B PMULLW, PMULHW, PMULHUW; the
+            // interpreter's are the host's _mm_mullo/_mm_mulhi/_mm_mulhi_epu16, ops/mmx.rs).
+            // A 16x16 product fits 32 bits, so each word's is one Mul of the word pair.
+            Pmullw_mm_mmm64 | Pmullw_xmm_xmmm128 => each(self, &|f, a, b| {
+                // (ah << 16) * bh keeps ah * bh's low 16 bits in the high word.
+                let ah = f.binc(Bin::And, a, 0xffff_0000);
+                let bh = f.binc(Bin::ShrU, b, 16);
+                let hi = f.bin(Bin::Mul, ah, bh);
+                let lo = f.bin(Bin::Mul, a, b);
+                let lo = f.binc(Bin::And, lo, 0xffff);
+                f.bin(Bin::Or, hi, lo)
+            }),
+            Pmulhw_mm_mmm64 | Pmulhw_xmm_xmmm128 | Pmulhuw_mm_mmm64 | Pmulhuw_xmm_xmmm128 => {
+                let signed = matches!(c, Pmulhw_mm_mmm64 | Pmulhw_xmm_xmmm128);
+                each(self, &|f, a, b| {
+                    let (al, bl, ah, bh) = if signed {
+                        (
+                            f.sext(a, 2),
+                            f.sext(b, 2),
+                            f.binc(Bin::ShrS, a, 16),
+                            f.binc(Bin::ShrS, b, 16),
+                        )
+                    } else {
+                        (
+                            f.binc(Bin::And, a, 0xffff),
+                            f.binc(Bin::And, b, 0xffff),
+                            f.binc(Bin::ShrU, a, 16),
+                            f.binc(Bin::ShrU, b, 16),
+                        )
+                    };
+                    let pl = f.bin(Bin::Mul, al, bl);
+                    let lo = f.binc(Bin::ShrU, pl, 16);
+                    let ph = f.bin(Bin::Mul, ah, bh);
+                    let hi = f.binc(Bin::And, ph, 0xffff_0000);
+                    f.bin(Bin::Or, hi, lo)
+                })
+            }
+            // Word shifts by an immediate: past 15 the logical ones give 0 and psraw the sign.
+            Psllw_mm_imm8 | Psllw_xmm_imm8 | Psrlw_mm_imm8 | Psrlw_xmm_imm8 | Psraw_mm_imm8
+            | Psraw_xmm_imm8 => {
+                let k = i.immediate8() as u32;
+                let op = match c {
+                    Psllw_mm_imm8 | Psllw_xmm_imm8 => Bin::Shl,
+                    Psrlw_mm_imm8 | Psrlw_xmm_imm8 => Bin::ShrU,
+                    _ => Bin::ShrS,
+                };
+                if k > 15 && op != Bin::ShrS {
+                    let z = self.c(0);
+                    vec![z; n]
+                } else {
+                    let kv = self.c(k.min(15));
+                    d.iter().map(|&x| self.wshift(op, x, kv)).collect()
+                }
+            }
+            // By the source's low 64 bits: 16 or more (any high bit) as for an immediate.
+            Psllw_mm_mmm64 | Psllw_xmm_xmmm128 | Psrlw_mm_mmm64 | Psrlw_xmm_xmmm128
+            | Psraw_mm_mmm64 | Psraw_xmm_xmmm128 => {
+                let op = match c {
+                    Psllw_mm_mmm64 | Psllw_xmm_xmmm128 => Bin::Shl,
+                    Psrlw_mm_mmm64 | Psrlw_xmm_xmmm128 => Bin::ShrU,
+                    _ => Bin::ShrS,
+                };
+                let hi = self.binc(Bin::Ne, s[1], 0);
+                let over = self.binc(Bin::GtU, s[0], 15);
+                let big = self.bin(Bin::Or, hi, over);
+                let k15 = self.c(15);
+                let k = self.emit(Op::Select(big, k15, s[0]));
+                if op == Bin::ShrS {
+                    d.iter().map(|&x| self.wshift(op, x, k)).collect()
+                } else {
+                    let z = self.c(0);
+                    d.iter()
+                        .map(|&x| {
+                            let v = self.wshift(op, x, k);
+                            self.emit(Op::Select(big, z, v))
+                        })
+                        .collect()
+                }
+            }
             // By an immediate: past 31 the logical shifts give 0 and psrad the sign.
             Pslld_mm_imm8 | Pslld_xmm_imm8 | Psrld_mm_imm8 | Psrld_xmm_imm8 | Psrad_mm_imm8
             | Psrad_xmm_imm8 => {
@@ -1698,6 +1959,30 @@ impl Fe<'_> {
     }
 
     /// Two dwords to two words with signed saturation, `a` in the low one.
+    /// Both words of `x` shifted by `k` (0..=15): shl and shr drop the bits that cross into
+    /// the other word, sar shifts each word in its own sign.
+    fn wshift(&mut self, op: Bin, x: V, k: V) -> V {
+        match op {
+            Bin::ShrS => {
+                let h = self.bin(Bin::ShrS, x, k);
+                let h = self.binc(Bin::And, h, 0xffff_0000);
+                let l = self.binc(Bin::Shl, x, 16);
+                let l = self.bin(Bin::ShrS, l, k);
+                let l = self.binc(Bin::ShrU, l, 16);
+                self.bin(Bin::Or, h, l)
+            }
+            _ => {
+                let w = self.c(0xffff);
+                let m = self.bin(op, w, k);
+                let m = self.binc(Bin::And, m, 0xffff);
+                let m2 = self.binc(Bin::Shl, m, 16);
+                let m = self.bin(Bin::Or, m, m2);
+                let v = self.bin(op, x, k);
+                self.bin(Bin::And, v, m)
+            }
+        }
+    }
+
     fn pack16(&mut self, a: V, b: V) -> V {
         let lo = self.sat16(a);
         let hi = self.sat16(b);
@@ -1843,6 +2128,7 @@ impl Fe<'_> {
             .then(|| if m == Lea { 0 } else { 1 })
             .map(|_| self.ea(i));
         match m {
+            _ if sd_code(i.code()) => self.sd(i, addr),
             _ if vec_code(i.code()) => self.vec(i, addr),
             _ if x87_code(i.code()) => self.x87(i, addr),
             _ if is_sse(m) => self.sse(i, addr),
@@ -2212,7 +2498,7 @@ impl Fe<'_> {
                 self.set_reg32(Register::EAX, s);
             }
             // The interpreter's wait does nothing (no pending x87 exceptions).
-            Nop | Wait => {}
+            Nop | Wait | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta => {}
             Lea => {
                 let a = addr.unwrap();
                 self.set_reg(i.op0_register(), a);
@@ -2395,7 +2681,11 @@ pub fn supported(i: &Instruction) -> bool {
         return (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Memory || mem_ok(i));
     }
     let m = i.mnemonic();
-    let sse = is_sse(m) || vec_code(i.code());
+    // Hints, no fault and no architectural effect (runtime interp_isa.rs: no-ops).
+    if matches!(m, Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchnta) {
+        return mem_ok(i);
+    }
+    let sse = is_sse(m) || vec_code(i.code()) || sd_code(i.code());
     // The lowering is leave's 32-bit form; 66-prefixed leave pops bp.
     if m == Leave && i.code() != Code::Leaved {
         return false;
@@ -2499,7 +2789,7 @@ pub fn supported(i: &Instruction) -> bool {
         Imul => i.op_count() >= 2 && matches!(op_size(i, 0), 2 | 4),
         Mul => i.op_count() == 1 && matches!(op_size(i, 0), 1 | 2 | 4),
         // Its forms are the codes themselves.
-        _ if vec_code(i.code()) => true,
+        _ if vec_code(i.code()) || sd_code(i.code()) => true,
         // xmm, xmm/mem or mem, xmm: 4 bytes of memory for the scalar ones, 16 for the moves.
         _ if sse => {
             i.op_count() == 2
@@ -2513,6 +2803,37 @@ pub fn supported(i: &Instruction) -> bool {
         _ if is_cmov(m) => i.op1_kind() == OpKind::Register && op_size(i, 0) != 1,
         _ => true,
     }
+}
+
+/// The scalar SSE2 double forms lowered (`Fe::sd`): movsd, movapd/movupd, movlpd/movhpd, the
+/// arithmetic, comisd/ucomisd, cvtsi2sd and cvt(t)sd2si.
+fn sd_code(c: Code) -> bool {
+    use Code::*;
+    matches!(
+        c,
+        Movsd_xmm_xmmm64
+            | Movsd_xmmm64_xmm
+            | Movapd_xmm_xmmm128
+            | Movapd_xmmm128_xmm
+            | Movupd_xmm_xmmm128
+            | Movupd_xmmm128_xmm
+            | Movlpd_xmm_m64
+            | Movlpd_m64_xmm
+            | Movhpd_xmm_m64
+            | Movhpd_m64_xmm
+            | Addsd_xmm_xmmm64
+            | Subsd_xmm_xmmm64
+            | Mulsd_xmm_xmmm64
+            | Divsd_xmm_xmmm64
+            | Minsd_xmm_xmmm64
+            | Maxsd_xmm_xmmm64
+            | Sqrtsd_xmm_xmmm64
+            | Comisd_xmm_xmmm64
+            | Ucomisd_xmm_xmmm64
+            | Cvtsi2sd_xmm_rm32
+            | Cvttsd2si_r32_xmmm64
+            | Cvtsd2si_r32_xmmm64
+    )
 }
 
 /// The MMX and SSE integer forms lowered (`Fe::vec`): movd, movq, packssdw and the truncating
@@ -2533,6 +2854,8 @@ fn vec_code(c: Code) -> bool {
                 | Packssdw_mm_mmm64
                 | Cvttps2pi_mm_xmmm64
                 | Cvttss2si_r32_xmmm32
+                | Movmskps_r32_xmm
+                | Movmskpd_r32_xmm
         )
 }
 
@@ -2591,6 +2914,34 @@ fn packed_code(c: Code) -> bool {
             | Punpcklbw_xmm_xmmm128
             | Punpckhbw_mm_mmm64
             | Punpckhbw_xmm_xmmm128
+            | Andps_xmm_xmmm128
+            | Andpd_xmm_xmmm128
+            | Andnps_xmm_xmmm128
+            | Andnpd_xmm_xmmm128
+            | Orps_xmm_xmmm128
+            | Orpd_xmm_xmmm128
+            | Xorps_xmm_xmmm128
+            | Xorpd_xmm_xmmm128
+            | Pandn_mm_mmm64
+            | Pandn_xmm_xmmm128
+            | Pmullw_mm_mmm64
+            | Pmullw_xmm_xmmm128
+            | Pmulhw_mm_mmm64
+            | Pmulhw_xmm_xmmm128
+            | Pmulhuw_mm_mmm64
+            | Pmulhuw_xmm_xmmm128
+            | Psllw_mm_imm8
+            | Psllw_xmm_imm8
+            | Psrlw_mm_imm8
+            | Psrlw_xmm_imm8
+            | Psraw_mm_imm8
+            | Psraw_xmm_imm8
+            | Psllw_mm_mmm64
+            | Psllw_xmm_xmmm128
+            | Psrlw_mm_mmm64
+            | Psrlw_xmm_xmmm128
+            | Psraw_mm_mmm64
+            | Psraw_xmm_xmmm128
     )
 }
 
@@ -2686,6 +3037,11 @@ fn x87_code(c: Code) -> bool {
             | Fxch_st0_sti_DFC8
             | Fldcw_m2byte
             | Fnstcw_m2byte
+            | Fldz
+            | Fld1
+            | Fchs
+            | Fabs
+            | Fsqrt
     )
 }
 

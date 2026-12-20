@@ -48,6 +48,8 @@ mod tests_ir;
 #[cfg(test)]
 mod tests_lowered2;
 #[cfg(test)]
+mod tests_lowered3;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_x87;
