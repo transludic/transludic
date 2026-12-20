@@ -122,17 +122,17 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3d8/translate.rs | `register_usage`, `type_size`, `token_len`, `convert_declaration`, `stage_state`, `caps_8` (port, in part; provenance review; has borderline items) | dlls/d3d8/device.c, dlls/d3d8/shader.c, dlls/d3d8/vertexdeclaration.c |
 | win32/winapi/src/d3d9/backend.rs | `ffp_ps_key` (port, in part; provenance review; has borderline items) | dlls/wined3d/utils.c |
 | win32/winapi/src/dsound8.rs | `SetOrientation`, `UNSERVED_CLASSES` (port, in part; provenance review; has borderline items) | dlls/dsound/dsound_main.c, dlls/dsound/sound3d.c |
-| win32/winapi/src/imagehlp.rs | `map_and_load_at`, `pe_bytes`, `image_load_unload` (port, in part; provenance review) | dlls/imagehlp/access.c, dlls/imagehlp/tests/image.c |
+| win32/winapi_misc/src/imagehlp.rs | `map_and_load_at`, `pe_bytes`, `image_load_unload` (port, in part; provenance review) | dlls/imagehlp/access.c, dlls/imagehlp/tests/image.c |
 | win32/winapi/src/kernel32/dll.rs | `loader_errors_as_wine`, `trim_tests` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/kernel32/tests/module.c |
 | win32/winapi/src/msvcrt/stdio.rs | `open` (port, in part; provenance review; has borderline items) | dlls/msvcrt/file.c |
 | win32/winapi/src/msvcrt/time.rs | `civil`, `asctime` (port, in part; provenance review; has borderline items) | dlls/msvcrt/time.c |
-| win32/winapi/src/netapi32.rs | `netbios` (port, in part; provenance review; has borderline items) | dlls/netapi32/netbios.c |
-| win32/winapi/src/powrprof.rs | `CANNED_MHZ`, `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
-| win32/winapi/src/rpcrt4.rs | `hex2bin`, `parse_uuid` (port, in part; provenance review; has borderline items) | dlls/rpcrt4/rpcrt4_main.c |
-| win32/winapi/src/shlwapi.rs | `file_name_at`, `PathFindExtensionA` (port, in part; provenance review; has borderline items) | dlls/kernelbase/path.c |
-| win32/winapi/src/urlmon.rs | `CopyStgMedium` (port, in part; provenance review) | dlls/urlmon/urlmon_main.c |
+| win32/winapi_misc/src/netapi32.rs | `netbios` (port, in part; provenance review; has borderline items) | dlls/netapi32/netbios.c |
+| win32/winapi_misc/src/powrprof.rs | `CANNED_MHZ`, `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
+| win32/winapi_misc/src/rpcrt4.rs | `hex2bin`, `parse_uuid` (port, in part; provenance review; has borderline items) | dlls/rpcrt4/rpcrt4_main.c |
+| win32/winapi_misc/src/shlwapi.rs | `file_name_at`, `PathFindExtensionA` (port, in part; provenance review; has borderline items) | dlls/kernelbase/path.c |
+| win32/winapi_misc/src/urlmon.rs | `CopyStgMedium` (port, in part; provenance review) | dlls/urlmon/urlmon_main.c |
 | win32/winapi/src/winmm/wave.rs | `waveOutGetDevCapsA` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/winmm/waveform.c |
-| win32/winapi/src/wintrust.rs | `WinVerifyTrust` (port, in part; provenance review; has borderline items) | dlls/wintrust/wintrust_main.c |
+| win32/winapi_misc/src/wintrust.rs | `WinVerifyTrust` (port, in part; provenance review; has borderline items) | dlls/wintrust/wintrust_main.c |
 | win32/winapi/src/d3dim/caps.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c, dlls/ddraw/device.c |
 | win32/winapi/src/d3dim/d3d.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c |
 | win32/winapi/src/d3dim/device.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/device.c |
@@ -170,7 +170,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/kernel32/profile_wine.rs | (port; k32crys1-fixes) | dlls/kernel32/profile.c |
 | win32/winapi/src/dxdiagn/tree_wine.rs | `system_info`, `display_device` (port; crysdx-fixes) | dlls/dxdiagn/provider.c |
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |
-| win32/winapi/src/msacm32_adpcm_wine.rs (when present) | (port; comes with misccov-fixes) | dlls/msadp32.acm/msadp32.c |
+| win32/winapi_misc/src/msacm32_adpcm_wine.rs (when present) | (port; comes with misccov-fixes) | dlls/msadp32.acm/msadp32.c |
 | win32/winapi/src/winmm/mmio_wine.rs (when present) | (port; comes with jksw4-fixes) | dlls/winmm/mmio.c |
 | win32/winapi/src/dsound_wine.rs | `check_desc` (port) | dlls/dsound/dsound.c |
 | win32/winapi/src/program.rs | `LoadError::win32_error` (two status-to-error entries; data) | dlls/ntdll/error.c |
@@ -194,7 +194,7 @@ names, scoring constants or copied comments, so the file is listed.
 | dos/src/flat/opl3.rs | ymfm (Aaron Giles), commit 81aec25c | BSD-3-Clause |
 | win32/winapi/src/msvcrt/printf.rs, scanf.rs, qsort.rs; string.rs (`parse_int`) | FreeBSD libc vfprintf.c, vfscanf.c, qsort.c, strtoll.c | BSD-3-Clause (in part) |
 | win32/winapi/src/msvcrt/musl.rs, musl_data.rs | Arm optimized-routines as musl ships them (read from Wine's libs/musl) | MIT |
-| win32/winapi/src/x3daudio1_1.rs | FAudio F3DAudio (altered source version) | Zlib |
+| win32/winapi_misc/src/x3daudio1_1.rs | FAudio F3DAudio (altered source version) | Zlib |
 | web/scalers.ts | xBR (Hyllian), ScaleFX (Sp00kyFox), MMPX (McGuire & Gagiu), FSR 1 (AMD, via libretro), crt-lottes, sharp bilinear (libretro sharp-bilinear-simple, rsn8887 after TheMaister) | MIT; crt-lottes and sharp bilinear public domain |
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
 | win32/winapi/src/msvcrt/undname.rs | LLVM's MicrosoftDemangle (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp); replaced the Wine undname.c port in 629e60b4, a clean-room rewrite whose evidence (the specification, the transcripts and their audit) is kept by the project | Apache-2.0 WITH LLVM-exception (LICENSES/LLVM-exception.txt) |

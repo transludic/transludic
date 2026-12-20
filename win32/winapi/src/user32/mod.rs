@@ -68,6 +68,7 @@ mod legacy;
 mod listbox;
 #[cfg(test)]
 mod loadstring_tests;
+mod mdi;
 mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
@@ -174,6 +175,8 @@ mod tests_listbox;
 #[cfg(test)]
 mod tests_load_keyboard_layout;
 #[cfg(test)]
+mod tests_mdi;
+#[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
 mod tests_mfc;
@@ -221,6 +224,8 @@ mod tests_thread_quit;
 mod tests_to_ascii;
 #[cfg(test)]
 mod tests_translate_time;
+#[cfg(test)]
+mod tests_unimpl_constants;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
@@ -281,6 +286,7 @@ pub use extra::*;
 pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;
+pub use mdi::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;

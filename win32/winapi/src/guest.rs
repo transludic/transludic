@@ -42,7 +42,7 @@ pub fn bad_pointer(call: &str, addr: u32) {
         "guest",
         "bad guest pointer: the call fails with ERROR_NOACCESS instead of an access violation (SEH around it isn't run)"
     );
-    crate::kernel32::set_last_error(ERROR_NOACCESS);
+    crate::last_error::set_last_error(ERROR_NOACCESS);
 }
 
 /// The `len` bytes at guest address `addr`, if all of them are guest memory.

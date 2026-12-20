@@ -1,5 +1,5 @@
-# win32/winapi/src/msacm32_adpcm_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
-path = "win32/winapi/src/msacm32_adpcm_wine.rs"
+# win32/winapi_misc/src/msacm32_adpcm_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/msacm32_adpcm_wine.rs"
 class = "wine-port"
 scope = "file"
 functions = ["ADPCM_GetFormatIndex", "ADPCM_StreamOpen", "ADPCM_StreamSize", "cvtMMms16K", "cvtSSms16K", "process_nibble", "MS_Delta and coefficient tables"]

@@ -445,8 +445,18 @@ fn jcc_cond(m: Mnemonic) -> Option<String> {
 }
 
 /// Does generated statement text call a Context method that reads or writes the CPU state
-/// behind our back (anything but ctx.memory / ctx.cpu field access)?
+/// behind our back (anything but ctx.memory / ctx.cpu / ctx.cpu64.xmm field access, and
+/// ctx.cpu64.regs field access in 64-bit code)?
+///
+/// The XMM registers (`ctx.cpu64.xmm`) are never held in locals, and nothing else lives
+/// there: SSE text works on them in place while its general registers, flags (comiss's
+/// `&mut ctx.cpu.flags`) and memory are rewritten to the locals like any instruction's
+/// (issue 2288: the sync around every SSE instruction was over a quarter of Crysis's
+/// translated time). 64-bit code keeps rax..r15 (and gs_base) in `Regs64` locals, so its
+/// `ctx.cpu64.regs.<field>` is rewritten like 32-bit code's `ctx.cpu.regs.<field>`
+/// (issue 890: every 64-bit instruction was wrapped in a 16-register spill/reload).
 fn needs_sync(text: &str) -> bool {
+    let long = long_mode();
     let bytes = text.as_bytes();
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut i = 0;
@@ -460,7 +470,11 @@ fn needs_sync(text: &str) -> bool {
         let after = &text[end..];
         // Field accesses on memory and CPU state are rewritten or safe; anything else
         // (a method call, or ctx passed to a helper like `sahf(ctx)`) needs real state.
-        if !(after.starts_with(".memory") || after.starts_with(".cpu.")) {
+        if !(after.starts_with(".memory")
+            || after.starts_with(".cpu.")
+            || after.starts_with(".cpu64.xmm[")
+            || long && after.starts_with(".cpu64.regs."))
+        {
             return true;
         }
     }
