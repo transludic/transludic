@@ -20,7 +20,7 @@
 //! stands, and so does the flag-off path) gets that buffer's locked ranges as they stand
 //! (`diff_drawing`); its bookkeeping stays, so the Unlock's delta sends the final bytes.
 
-use super::{Object, State};
+use super::{Kind, Object, State};
 use crate::fxhash::FxHashMap as HashMap;
 use std::collections::BTreeMap;
 
@@ -192,6 +192,14 @@ impl Shadow {
         if let Some(b) = self.bytes(addr, len) {
             return Some(b);
         }
+        for (base, b) in &self.extra {
+            if addr >= *base
+                && let Some(p) = b.get((addr - base) as usize..)
+                && !p.is_empty()
+            {
+                return Some(p.get(..len).unwrap_or(p));
+            }
+        }
         for (&(base, obj), _) in self.by_addr.range(..=(addr, u32::MAX)).rev().take(8) {
             if let Some((_, b)) = self.objs.get(&obj)
                 && let Some(p) = b.get(addr.wrapping_sub(base) as usize..)
@@ -247,6 +255,11 @@ pub struct Mirror {
     known: HashMap<u32, u32>,
     /// The `Objects::epoch` of the State last diffed (0: none yet).
     epoch: u64,
+    /// Locked levels (surfaces, volumes) sent for a draw that samples them, by the lock
+    /// (`Object::lock_gen`) they were sent in: the next draws under the same lock get nothing
+    /// (issue 2387: a level sampled by 200 draws was copied and uploaded 200 times; flag off
+    /// uploads it once, at the first). Cleared when its unlocked state is sent.
+    sent_held: HashMap<u32, u32>,
 }
 
 type Set = Box<dyn FnOnce(&mut State) + Send>;
@@ -402,6 +415,7 @@ impl Mirror {
         synced!(each);
         let objs = &mut st.objects;
         for k in std::mem::take(&mut objs.gone) {
+            self.sent_held.remove(&k);
             if self.known.remove(&k).is_some() {
                 d.gone.push(k);
             }
@@ -414,11 +428,22 @@ impl Mirror {
                 continue;
             };
             let held = o.locks != 0;
+            // A level, not a buffer: a locked buffer a draw reads still goes to every such
+            // draw (its locked ranges, Object::locked, not the whole buffer).
+            let level = matches!(o.kind, Some(Kind::Surface | Kind::Volume));
             if held {
                 objs.touched.push(k);
                 if !drawn.contains(&k) {
                     continue;
                 }
+                if level
+                    && self.sent_held.get(&k) == Some(&o.lock_gen)
+                    && self.known.get(&k) == Some(&o.data)
+                {
+                    continue;
+                }
+            } else {
+                self.sent_held.remove(&k);
             }
             // New to the replica, or its memory came or moved since it was sent: memory made
             // on first use (a first Lock with D3DLOCK_READONLY marks nothing dirty, and Wine's
@@ -445,6 +470,9 @@ impl Mirror {
             d.objs.push((k, o.clone()));
             if held {
                 // (Sent as it stands for a draw; the Unlock's delta sends it again.)
+                if level {
+                    self.sent_held.insert(k, o.lock_gen);
+                }
                 continue;
             }
             o.dirty = false;
