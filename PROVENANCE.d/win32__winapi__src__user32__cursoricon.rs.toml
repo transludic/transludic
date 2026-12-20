@@ -1,0 +1,13 @@
+# win32/winapi/src/user32/cursoricon.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/cursoricon.rs"
+class = "wine-port"
+scope = "file"
+functions = ["CreateIconIndirect", "stretch_blt_icon", "create_color_bitmap", "GetIconInfo (NtUserGetIconInfo, copy_bitmap)"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/cursoricon.c CreateIconIndirect, stretch_blt_icon, create_color_bitmap", "wine-12.0-rc1 dlls/win32u/cursoricon.c NtUserGetIconInfo, copy_bitmap"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "contained in its own file (issue 2295); DestroyIcon/DestroyCursor bookkeeping is ours"
+pending = "u32icon-fixes"

@@ -62,12 +62,13 @@ fn bitmap(ctx: &mut Context, w: i32, h: i32, bpp: u32) -> u32 {
 
 /// A 32x32 DIB section of `bpp` bits, filled with 0x55 (test_CreateIcon's).
 fn dib(ctx: &mut Context, bpp: u16) -> u32 {
-    let mut bmi = [0u8; 40 + 256 * 4];
-    bmi[0..4].copy_from_slice(&40u32.to_le_bytes());
-    bmi[4..8].copy_from_slice(&32i32.to_le_bytes());
-    bmi[8..12].copy_from_slice(&32i32.to_le_bytes());
-    bmi[12..14].copy_from_slice(&1u16.to_le_bytes());
-    bmi[14..16].copy_from_slice(&bpp.to_le_bytes());
+    let mut bmi = Vec::with_capacity(40 + 256 * 4);
+    bmi.extend_from_slice(&40u32.to_le_bytes());
+    bmi.extend_from_slice(&32i32.to_le_bytes());
+    bmi.extend_from_slice(&32i32.to_le_bytes());
+    bmi.extend_from_slice(&1u16.to_le_bytes());
+    bmi.extend_from_slice(&bpp.to_le_bytes());
+    bmi.resize(40 + 256 * 4, 0);
     assert!(crate::guest::write_bytes(&mut ctx.memory, BMI, &bmi));
     let hdc = GetDC(ctx, HWND::null());
     let h = CreateDIBSection(ctx, hdc, Ptr::new(BMI), 0, Ptr::new(PPV), 0, 0).to_raw();

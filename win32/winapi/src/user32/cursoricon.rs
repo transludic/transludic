@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! Icons and cursors made from bitmaps (issue 2295): CreateIconIndirect keeps its own copies of
 //! the caller's mask and colour bitmaps, GetIconInfo hands out copies of those, and DestroyIcon
 //! / DestroyCursor free them. Nothing draws them here (DrawIcon and SetCursor show nothing), so
@@ -123,7 +124,8 @@ pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
     DeleteDC(ctx, hdc);
 
     let hotspot = if f_icon != 0 {
-        [w / 2, h / 2]
+        // Wine: dlls/user32/cursoricon.c CreateIconIndirect, xHotspot = width / 2 (C truncation).
+        [w.checked_div(2).unwrap_or(0), h.checked_div(2).unwrap_or(0)]
     } else {
         [x_hot, y_hot]
     };
