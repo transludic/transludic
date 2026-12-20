@@ -90,12 +90,14 @@ in their comments.
   win32/winapi/src/kernel32/:
     codepage_wine.rs (when present)
     console_wine.rs (when present)
+    expand_env_wine.rs
     file.rs
     format_msg.rs
     hlocal.rs
     memstatus_wine.rs
     profile_wine.rs
     sync.rs
+    verify_version_wine.rs
     vista.rs
   win32/winapi/src/msvcrt/:
     cxx_eh.rs
