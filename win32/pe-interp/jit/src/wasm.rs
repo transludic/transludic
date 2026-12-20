@@ -159,6 +159,66 @@ impl Fx<'_> {
         self.i(I::LocalSet(d));
     }
 
+    /// fst m32's single (st(0)'s bits in i64 local `w`) rounded by the control word's RC (runtime
+    /// fpu_pc.rs x87_to_f32, deusex-web issue 2463), into i32 local `b`: the nearest single, one
+    /// toward zero when it lies beyond st(0) under chop (floor of a positive, ceil of a
+    /// negative), one away from zero when it lies short under floor of a negative or ceil of a
+    /// positive. Uses `rc` and the f64 local `t + 3`.
+    fn st0_f32_rc(&mut self, rc: u32, b: u32, w: u32) {
+        let d = self.t + 3;
+        self.i(I::LocalGet(w));
+        self.i(I::F64ReinterpretI64);
+        self.i(I::LocalTee(d));
+        self.i(I::F32DemoteF64);
+        self.i(I::I32ReinterpretF32);
+        self.i(I::LocalSet(b));
+        self.i(I::LocalGet(0));
+        self.i(I::I32Load(ma(S_FCW as u64, 2)));
+        self.i(I::I32Const(10));
+        self.i(I::I32ShrU);
+        self.i(I::I32Const(3));
+        self.i(I::I32And);
+        self.i(I::LocalSet(rc));
+        // (rc == k) & (d `cmp` 0), on the stack.
+        let mode = |s: &mut Self, k: i32, cmp: I<'static>| {
+            s.i(I::LocalGet(rc));
+            s.i(I::I32Const(k));
+            s.i(I::I32Eq);
+            s.i(I::LocalGet(d));
+            s.i(I::F64Const(0f64.into()));
+            s.i(cmp);
+            s.i(I::I32And);
+        };
+        // |single| `cmp` |d|, on the stack.
+        let mag = |s: &mut Self, cmp: I<'static>| {
+            s.i(I::LocalGet(b));
+            s.i(I::F32ReinterpretI32);
+            s.i(I::F64PromoteF32);
+            s.i(I::F64Abs);
+            s.i(I::LocalGet(d));
+            s.i(I::F64Abs);
+            s.i(cmp);
+        };
+        self.i(I::LocalGet(b));
+        mode(self, 1, I::F64Lt);
+        mode(self, 2, I::F64Gt);
+        self.i(I::I32Or);
+        mag(self, I::F64Lt);
+        self.i(I::I32And);
+        self.i(I::I32Add);
+        mode(self, 1, I::F64Gt);
+        mode(self, 2, I::F64Lt);
+        self.i(I::I32Or);
+        self.i(I::LocalGet(rc));
+        self.i(I::I32Const(3));
+        self.i(I::I32Eq);
+        self.i(I::I32Or);
+        mag(self, I::F64Gt);
+        self.i(I::I32And);
+        self.i(I::I32Sub);
+        self.i(I::LocalSet(b));
+    }
+
     /// Whether the f64 local `d` is in [lo, hi) (false for NaN), on the stack.
     fn in_range(&mut self, d: u32, lo: f64, hi: f64) {
         self.i(I::LocalGet(d));
@@ -258,6 +318,7 @@ impl Fx<'_> {
                 self.st_addr(0);
                 self.i(I::I64Load(st));
                 self.i(I::LocalSet(w));
+                self.st0_f32_rc(t, t2, w);
                 // quiet: sign, 0x7fc00000, the payload's top 22 bits.
                 self.i(I::LocalGet(w));
                 self.i(I::I64Const(32));
@@ -274,10 +335,7 @@ impl Fx<'_> {
                 self.i(I::I32Const(0x7f_ffff));
                 self.i(I::I32And);
                 self.i(I::I32Or);
-                self.i(I::LocalGet(w));
-                self.i(I::F64ReinterpretI64);
-                self.i(I::F32DemoteF64);
-                self.i(I::I32ReinterpretF32);
+                self.i(I::LocalGet(t2));
                 self.i(I::LocalGet(w));
                 self.nan64();
                 self.i(I::Select);

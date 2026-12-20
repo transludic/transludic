@@ -1667,7 +1667,10 @@ fn fpu_set(ctx: &mut Context, i: &Dec, n: u32, v: f64) {
         OpKind::Memory => {
             let a = ea(ctx, i);
             match i.memory_size() {
-                MemorySize::Float32 => ctx.memory.write::<f32>(a, v as f32),
+                MemorySize::Float32 => {
+                    let f = crate::x87_to_f32(ctx.cpu.fpu.control, v);
+                    ctx.memory.write::<f32>(a, f)
+                }
                 MemorySize::Float64 => ctx.memory.write::<f64>(a, quiet_f64(v)),
                 MemorySize::Float80 => ctx.memory.write::<[u8; 10]>(a, crate::f64_to_f80(v)),
                 _ => unimplemented(ctx, i, "x87 memory operand"),
@@ -1752,11 +1755,13 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             } else {
                 (a, b)
             };
+            // PC and RC (fpu_pc.rs, issue 2463).
+            let cw = ctx.cpu.fpu.control;
             let v = match m {
-                Fadd | Faddp => a + b,
-                Fsub | Fsubp | Fsubr | Fsubrp => a - b,
-                Fmul | Fmulp => a * b,
-                _ => a / b,
+                Fadd | Faddp => crate::x87_add(cw, a, b),
+                Fsub | Fsubp | Fsubr | Fsubrp => crate::x87_sub(cw, a, b),
+                Fmul | Fmulp => crate::x87_mul(cw, a, b),
+                _ => crate::x87_div(cw, a, b),
             };
             if i.op_count() == 1 {
                 ctx.cpu.fpu.set(0, v);
@@ -1770,13 +1775,14 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Fimul | Fiadd | Fisub | Fisubr | Fidiv | Fidivr => {
             let n = get_int(ctx, i, 0) as f64;
             let s = st0(ctx);
+            let cw = ctx.cpu.fpu.control;
             let v = match m {
-                Fimul => s * n,
-                Fiadd => s + n,
-                Fisub => s - n,
-                Fisubr => n - s,
-                Fidiv => s / n,
-                _ => n / s,
+                Fimul => crate::x87_mul(cw, s, n),
+                Fiadd => crate::x87_add(cw, s, n),
+                Fisub => crate::x87_sub(cw, s, n),
+                Fisubr => crate::x87_sub(cw, n, s),
+                Fidiv => crate::x87_div(cw, s, n),
+                _ => crate::x87_div(cw, n, s),
             };
             ctx.cpu.fpu.set(0, v);
         }
@@ -1817,7 +1823,10 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.set(0, x.sin());
             ctx.cpu.fpu.push(x.cos());
         }
-        Fsqrt => ctx.cpu.fpu.set(0, st0(ctx).sqrt()),
+        Fsqrt => {
+            let v = crate::x87_sqrt(ctx.cpu.fpu.control, st0(ctx));
+            ctx.cpu.fpu.set(0, v);
+        }
         Fxch => {
             let t = fpu_get(ctx, i, 0);
             let o = fpu_get(ctx, i, 1);
@@ -1889,7 +1898,7 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
         Ffree => {}
         // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
         Fninit => {
-            ctx.cpu.fpu.control = 0x037f;
+            ctx.cpu.fpu.set_control(0x037f);
             ctx.cpu.fpu.cc = 0;
             ctx.cpu.fpu.st_top = 8;
         }
@@ -1917,7 +1926,10 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             let v = ctx.cpu.fpu.control as u32;
             set(ctx, i, 0, v);
         }
-        Fldcw => ctx.cpu.fpu.control = get(ctx, i, 0) as u16,
+        Fldcw => {
+            let cw = get(ctx, i, 0) as u16;
+            ctx.cpu.fpu.set_control(cw);
+        }
         Fpatan => {
             let t = st0(ctx);
             ctx.cpu.fpu.pop();

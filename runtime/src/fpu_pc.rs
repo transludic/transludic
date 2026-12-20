@@ -1,0 +1,296 @@
+//! The x87 control word's precision (PC, bits 8-9) and rounding (RC, bits 10-11) control in
+//! arithmetic and in fst m32 (deusex-web issue 2463).
+//!
+//! The stack keeps f64s, so the f64 operation's result is right as it is when RC is nearest and
+//! PC is 53 or 64 bits (`x87_cw_plain`, one test on the control word; PC = 64 is computed at 53
+//! bits, an approximation reported once by `note_control`). Otherwise the result is rounded again
+//! (`round_cw`), to 24 significand bits when PC = 00, by RC:
+//! - Intel SDM vol. 1 8.1.5.2: PC affects only fadd, fsub, fsubr, fmul, fdiv, fdivr (and their
+//!   p, m32, m64 and fi* forms) and fsqrt; loads (fld, fild), stores and fist keep the operand.
+//!   The host x87 agrees (`x87oracle fild32 07f 01000001` keeps all 25 bits).
+//! - PC = 24 rounds the significand only: the extended exponent range stays, so a result is
+//!   never rounded to a single's range. The f64 stack can't hold the extended range (results
+//!   outside a double's normal range stay approximate), noted by `note_control`.
+//! - The reserved PC = 01 computes like PC = 64 on the host x87 (x87oracle fdiv 17f 1 3:
+//!   3ffdaaaaaaaaaaaaaaab), so it is treated as 64.
+//!
+//! Rounding the f64 result x again is exact given the sign of the exact result's distance from x
+//! (`delta`, computed only when it decides): the 24-bit values and their midpoints are all
+//! doubles, and x is the nearest double to the exact result, so the exact result lies on the
+//! same side of each of them as x, unless x is one. If x is a 24-bit value (or, rounding to
+//! nearest, a midpoint), the sign decides: chop, floor and ceil move one 24-bit step when the
+//! exact result lies beyond x that way (x87oracle fsub c7f 1 2^-60 -> 3fefffffe0000000), and
+//! nearest goes to the exact result's side. (Round-to-nearest twice is also innocuous by
+//! itself for 24-bit operands, since 53 >= 2*24+2, but x87 operands may have 53 bits.) The
+//! sign comes from an exact residual: TwoSum for a sum, fma for a product, quotient and root.
+//! PC = 53 (and 64) with a directed RC is the same with no bits dropped.
+
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+
+/// Whether the f64 operation's result is the x87's (RC nearest, PC 53 or 64 bits or the
+/// reserved 01): the common control words 0x027f and 0x037f.
+#[inline(always)]
+pub fn x87_cw_plain(cw: u16) -> bool {
+    matches!(cw & 0xf00, 0x100..=0x300)
+}
+
+/// fadd and its forms: `a + b` under the control word `cw`.
+#[inline(always)]
+pub fn x87_add(cw: u16, a: f64, b: f64) -> f64 {
+    let x = a + b;
+    if x87_cw_plain(cw) {
+        x
+    } else {
+        add_slow(cw, a, b, x)
+    }
+}
+
+/// fsub and its forms (fsubr swaps the operands): `a - b` under `cw`.
+#[inline(always)]
+pub fn x87_sub(cw: u16, a: f64, b: f64) -> f64 {
+    let x = a - b;
+    if x87_cw_plain(cw) {
+        x
+    } else {
+        add_slow(cw, a, -b, x)
+    }
+}
+
+/// fmul and its forms: `a * b` under `cw`.
+#[inline(always)]
+pub fn x87_mul(cw: u16, a: f64, b: f64) -> f64 {
+    let x = a * b;
+    if x87_cw_plain(cw) {
+        x
+    } else {
+        mul_slow(cw, a, b, x)
+    }
+}
+
+/// fdiv and its forms (fdivr swaps the operands): `a / b` under `cw`.
+#[inline(always)]
+pub fn x87_div(cw: u16, a: f64, b: f64) -> f64 {
+    let x = a / b;
+    if x87_cw_plain(cw) {
+        x
+    } else {
+        div_slow(cw, a, b, x)
+    }
+}
+
+/// fsqrt: the square root of `a` under `cw`.
+#[inline(always)]
+pub fn x87_sqrt(cw: u16, a: f64) -> f64 {
+    let x = a.sqrt();
+    if x87_cw_plain(cw) {
+        x
+    } else {
+        sqrt_slow(cw, a, x)
+    }
+}
+
+/// fst/fstp m32: `v` rounded to a single by RC (PC doesn't apply; SDM vol. 1 4.8.4).
+#[inline(always)]
+pub fn x87_to_f32(cw: u16, v: f64) -> f32 {
+    let f = v as f32;
+    if cw & 0xc00 == 0 {
+        f
+    } else {
+        f32_slow(cw, v, f)
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn add_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
+    if x == 0.0 {
+        // An exact zero sum of operands of opposite signs is +0, -0 rounding down (SDM vol. 1
+        // 4.8.3.2 / IEEE 754 6.3; x87oracle fsub 67f 1 1 -> -0). Zeros of the same sign keep it.
+        return if cw & 0xc00 == 0x400 && (a.is_sign_negative() || b.is_sign_negative()) {
+            -0.0
+        } else {
+            x
+        };
+    }
+    round_cw(cw, x, || {
+        // TwoSum (Knuth): the exact error of x = a + b, for finite x.
+        let bb = x - a;
+        (a - (x - bb)) + (b - bb)
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub fn mul_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
+    round_cw(cw, x, || a.mul_add(b, -x))
+}
+
+#[cold]
+#[inline(never)]
+pub fn div_slow(cw: u16, a: f64, b: f64, x: f64) -> f64 {
+    // a/b - x = (a - x*b) / b: the residual's sign, flipped for a negative divisor.
+    round_cw(cw, x, || {
+        let r = (-x).mul_add(b, a);
+        if b < 0.0 { -r } else { r }
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub fn sqrt_slow(cw: u16, a: f64, x: f64) -> f64 {
+    // sqrt(a) - x = (a - x*x) / (sqrt(a) + x): the residual's sign.
+    round_cw(cw, x, || (-x).mul_add(x, a))
+}
+
+#[cold]
+#[inline(never)]
+pub fn f32_slow(cw: u16, v: f64, f: f32) -> f32 {
+    let back = f as f64;
+    if v.is_nan() || back == v {
+        return f;
+    }
+    // f is v rounded to nearest; step it one single toward the side RC asks for.
+    let toward_zero = match (cw >> 10) & 3 {
+        3 => true,
+        1 => v > 0.0,
+        _ => v < 0.0,
+    };
+    let above = back.abs() > v.abs();
+    let b = f.to_bits();
+    f32::from_bits(if toward_zero && above {
+        b - 1
+    } else if !toward_zero && !above {
+        b + 1
+    } else {
+        b
+    })
+}
+
+/// `x` (a result rounded to nearest double) rounded by the control word's PC and RC, given
+/// `delta`: a value with the sign of (exact result - x), 0 when x is exact; called only when the
+/// sign decides. NaN, infinities and zeros pass through.
+#[inline]
+pub fn round_cw(cw: u16, x: f64, delta: impl FnOnce() -> f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let bits = x.to_bits();
+    let sign = bits & 1 << 63;
+    let neg = sign != 0;
+    let mag = bits ^ sign;
+    // The significand bits PC = 24 drops: 29 of a normal double's 53; of a subnormal's, all
+    // past its 24th significant bit (approximate: the x87 keeps 24 there too).
+    let drop = if cw & 0x300 == 0 {
+        let width = if mag >> 52 != 0 {
+            53
+        } else {
+            64 - mag.leading_zeros()
+        };
+        width.saturating_sub(24)
+    } else {
+        0
+    };
+    let one = 1u64 << drop;
+    let lo = mag & (one - 1);
+    let base = mag - lo;
+    // Whether the exact result's magnitude lies above |x|.
+    let beyond = |d: f64| -> core::cmp::Ordering {
+        if d == 0.0 {
+            core::cmp::Ordering::Equal
+        } else if (d < 0.0) == neg {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Less
+        }
+    };
+    use core::cmp::Ordering::*;
+    let m = match (cw >> 10) & 3 {
+        0 => {
+            if drop == 0 {
+                return x;
+            }
+            let half = one >> 1;
+            let up = match lo.cmp(&half) {
+                Greater => true,
+                Less => false,
+                Equal => match beyond(delta()) {
+                    Greater => true,
+                    Less => false,
+                    Equal => base & one != 0,
+                },
+            };
+            if up { base + one } else { base }
+        }
+        // Away from zero: ceil of a positive, floor of a negative.
+        rc if rc != 3 && (rc == 2) != neg => {
+            if lo != 0 || beyond(delta()) == Greater {
+                base + one
+            } else {
+                base
+            }
+        }
+        // Toward zero: chop, floor of a positive, ceil of a negative. One step below a power of
+        // two is the integer one below on the bits (the exponent borrows, the kept bits fill).
+        _ => {
+            if lo == 0 && beyond(delta()) == Less {
+                base - one
+            } else {
+                base
+            }
+        }
+    };
+    f64::from_bits(sign | m)
+}
+
+/// The platform's notice for what the x87 model computes differently (winapi: the faked
+/// registry, kind "differs"): (kind, area, what).
+pub type NoticeFn = fn(&'static str, &'static str, &str);
+
+static NOTICE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+/// The notices already given (bit per `Approx`): each once per process.
+static NOTED: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_x87_notice(f: NoticeFn) {
+    NOTICE.store(f as *mut (), Ordering::Relaxed);
+}
+
+/// A control word loaded (fldcw, fldenv, frstor, fxrstor, fninit): report once what stays
+/// approximate under it. Costs one test unless PC is 24 or 64 bits.
+#[inline]
+pub fn note_control(cw: u16) {
+    let bit = match cw & 0x300 {
+        0x000 => 1,
+        0x200 => return,
+        _ => 2,
+    };
+    if NOTED.load(Ordering::Relaxed) & bit == 0 {
+        note_slow(bit, cw);
+    }
+}
+
+#[cold]
+fn note_slow(bit: u8, cw: u16) {
+    if NOTED.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    let what = if bit == 1 {
+        format!(
+            "x87 precision control 24 bits (fldcw {cw:#06x}): significands rounded to 24 bits; \
+             the extended exponent range is not modelled (f64 stack: results outside a double's \
+             normal range differ)"
+        )
+    } else {
+        format!(
+            "x87 precision control 64 bits (control word {cw:#06x}): arithmetic computed at 53 \
+             bits (f64 stack), so results can differ in the last bits"
+        )
+    };
+    let f = NOTICE.load(Ordering::Relaxed);
+    if f.is_null() {
+        log::warn!("THESEUS x87 differs: {what}");
+    } else {
+        // SAFETY: only `set_x87_notice` stores, a NoticeFn.
+        let f: NoticeFn = unsafe { std::mem::transmute::<*mut (), NoticeFn>(f) };
+        f("differs", "x87", &what);
+    }
+}

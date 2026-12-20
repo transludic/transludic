@@ -1300,3 +1300,7 @@ mod tests_regs;
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
+#[cfg(test)]
+mod tests_x87pc;
+#[cfg(test)]
+mod tests_x87pc_vectors;

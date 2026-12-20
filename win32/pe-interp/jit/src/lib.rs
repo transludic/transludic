@@ -53,6 +53,8 @@ mod tests_spin;
 mod tests_spin_edges;
 #[cfg(test)]
 mod tests_x87;
+#[cfg(test)]
+mod tests_x87pc;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
