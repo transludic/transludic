@@ -144,3 +144,43 @@ fn switch_to_thread_loop_idles() {
         },
     );
 }
+
+/// A Sleep(0) loop's own waits don't restart its streak: the first yield after a wait comes
+/// 15-30 µs after it (the wake-up's cost), past YIELD_GAP_US, and restarted the run about once
+/// in 12 waits, each restart another `spin` of busy yields (issue 2330). Allowed: one in 50
+/// (a preemption of more than WAKE_GAP_US right after a wake). PACE_DIAG=1 prints each restart.
+#[test]
+fn sleep0_waits_keep_the_streak() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::sleep0_waits_keep_the_streak"),
+        || {
+            let mut ctx = crate::test_util::context();
+            let diag = std::env::var_os("PACE_DIAG").is_some();
+            let (mut waits, mut restarts) = (0u32, 0u32);
+            let mut prev = YIELD_STREAK.get();
+            for i in 0..20_000 {
+                crate::kernel32::Sleep(&mut ctx, 0);
+                let s = YIELD_STREAK.get();
+                if prev.waited && s.start != prev.start {
+                    restarts += 1;
+                    if diag {
+                        eprintln!(
+                            "PACE_DIAG restart at yield {i}: {} us after the wait",
+                            s.start.saturating_sub(prev.last)
+                        );
+                    }
+                }
+                waits += s.waited as u32;
+                prev = s;
+            }
+            if diag {
+                eprintln!("PACE_DIAG {waits} waits, {restarts} restarts right after one");
+            }
+            assert!(waits > 0, "a Sleep(0) loop never waited");
+            assert!(
+                restarts * 50 <= waits,
+                "{restarts} of {waits} waits restarted the yield streak"
+            );
+        },
+    );
+}

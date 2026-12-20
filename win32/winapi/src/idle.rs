@@ -56,6 +56,9 @@ const YIELD_WAIT_US: u64 = 400;
 /// The most of the program's own time between two yields that still counts as one loop (µs): a
 /// loop that does real work between yields (20 µs and up) never waits.
 const YIELD_GAP_US: u64 = 15;
+/// The longest gap from the end of a wait to the next poll that is taken for the wake-up's own
+/// cost, not the program's work (µs; see Streak::poll).
+const WAKE_GAP_US: u64 = 100;
 
 struct Config {
     on: bool,
@@ -164,6 +167,8 @@ struct Streak {
     last: u64,
     /// Something not a poll happened since the last poll.
     progress: bool,
+    /// The last poll waited (`last` is when the wait ended).
+    waited: bool,
 }
 
 impl Streak {
@@ -171,21 +176,36 @@ impl Streak {
         start: 0,
         last: 0,
         progress: false,
+        waited: false,
     };
 
     /// A poll at `now`, which counts as part of the run if it came at most `gap` after the last.
     /// Returns whether the program has been spinning (it should wait), and the length of the
     /// run this poll ended, if it ended one.
+    ///
+    /// The first poll after a wait may come up to WAKE_GAP_US late and still continue the run:
+    /// the time from a wait's end to the next poll is mostly the wake-up's (a core coming out of
+    /// idle, cold caches; 15-30 µs measured natively at a Sleep(0) after its 400 µs sleep, issue
+    /// 2330), not the program's work. Such an excused poll doesn't wait, so a loop that went from
+    /// waiting to working stops waiting at its next poll (the gap then is its work).
     fn poll(&mut self, now: u64, spin: u64, gap: u64) -> (bool, Option<u64>) {
         let since = now.saturating_sub(self.last);
-        let ended = self.progress || since > gap;
+        let excused = self.waited && since > gap && since <= WAKE_GAP_US.max(gap);
+        self.waited = false;
+        let ended = self.progress || (since > gap && !excused);
         let run = ended.then(|| self.last.saturating_sub(self.start));
         if ended {
             self.start = now;
             self.progress = false;
         }
         self.last = now;
-        (now.saturating_sub(self.start) >= spin, run)
+        (!excused && now.saturating_sub(self.start) >= spin, run)
+    }
+
+    /// The poll's wait ended at `now`.
+    fn woke(&mut self, now: u64) {
+        self.last = now;
+        self.waited = true;
     }
 }
 
@@ -376,7 +396,7 @@ fn poll(what: Poll, entered: u64, now: u64) -> bool {
         if wait > 0 {
             crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
             runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-            streak.last = now_us();
+            streak.woke(now_us());
             waited = true;
             if config.stats {
                 STATS.with_borrow_mut(|st| {
@@ -441,7 +461,7 @@ pub fn yielded(ctx: &runtime::Context) -> bool {
             );
             crate::gil::blocking(|| host::sleep_or_input(std::time::Duration::from_micros(wait)));
             runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
-            streak.last = now_us();
+            streak.woke(now_us());
             waited = true;
             if config.stats {
                 STATS.with_borrow_mut(|st| {
@@ -654,5 +674,53 @@ mod tests {
             }
         }
         assert_eq!(waited_at, Some(1_001_000));
+    }
+
+    /// A yield loop (polls 2 µs apart, YIELD_GAP_US allowed) that has been spinning since `t`
+    /// and just waited until `t + SPIN + 400`.
+    fn yield_streak_after_a_wait(t: u64) -> Streak {
+        let mut s = Streak::NEW;
+        assert_eq!(
+            first_wait(&mut s, t, t + 10_000, 2, YIELD_GAP_US, |_| false),
+            Some(t + SPIN)
+        );
+        s.woke(t + SPIN + 400);
+        s
+    }
+
+    /// The first yield after a wait comes 25 µs after it (the wake-up's cost, issue 2330): the
+    /// loop goes on (the run isn't restarted) but that yield doesn't wait; the next, back to
+    /// back, does.
+    #[test]
+    fn a_slow_poll_after_a_wait_keeps_the_run() {
+        let t = 1_000_000;
+        let mut s = yield_streak_after_a_wait(t);
+        let first = t + SPIN + 425;
+        assert_eq!(s.poll(first, SPIN, YIELD_GAP_US), (false, None));
+        assert_eq!(s.start, t);
+        assert_eq!(s.poll(first + 2, SPIN, YIELD_GAP_US), (true, None));
+    }
+
+    /// A loop that waited and then works 30 µs between yields stops waiting: only the first
+    /// poll after the wait is excused, and it doesn't wait.
+    #[test]
+    fn work_after_a_wait_never_waits() {
+        let t = 1_000_000;
+        let mut s = yield_streak_after_a_wait(t);
+        let mut at = t + SPIN + 430;
+        for _ in 0..1000 {
+            assert!(!s.poll(at, SPIN, YIELD_GAP_US).0, "a yield at {at} waited");
+            at += 30;
+        }
+    }
+
+    /// More than WAKE_GAP_US after a wait is the program's own time: the run ends there.
+    #[test]
+    fn a_long_gap_after_a_wait_ends_the_run() {
+        let t = 1_000_000;
+        let mut s = yield_streak_after_a_wait(t);
+        let late = t + SPIN + 400 + WAKE_GAP_US + 1;
+        assert_eq!(s.poll(late, SPIN, YIELD_GAP_US), (false, Some(SPIN + 400)));
+        assert_eq!(s.start, late);
     }
 }
