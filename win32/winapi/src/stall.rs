@@ -53,7 +53,7 @@ impl Watch {
         if let Some(last) = self.last_tick_ms.replace(now_ms) {
             let gap = now_ms.saturating_sub(last);
             if gap > SUSPEND_GAP_MS {
-                let excess = gap - TICK_MS;
+                let excess = gap.saturating_sub(TICK_MS); // gap > SUSPEND_GAP_MS > TICK_MS
                 self.since_ms = self.since_ms.saturating_add(excess);
                 self.reported_ms = self.reported_ms.map(|r| r.saturating_add(excess));
             }
